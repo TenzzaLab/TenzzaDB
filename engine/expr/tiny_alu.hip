@@ -9,6 +9,7 @@
 #include "tenzza_join_api.h"
 #include "expr/tiny_alu_device.hpp"
 #include "expr/jit_codegen/fused_agg_jit.hpp"
+#include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 
 #include <atomic>
@@ -432,6 +433,9 @@ extern "C" int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *progra
         return TENZZA_EXPR_ERR_INVALID_ARG;
     }
     if (dst_out->storage_kind != TENZZA_STORAGE_FLAT) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    if (tenzza::runtime::IsSpecializationsDisabledEffective(program)) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
 
     uint64_t row_count = 0ULL;
     if (num_inputs > 0u) {
@@ -619,6 +623,9 @@ extern "C" int32_t tenzza_expr_eval_bitmask_sip(
 
     const int32_t dev_rc = ValidateDevice(device_id);
     if (dev_rc != TENZZA_EXPR_OK) return dev_rc;
+    if (tenzza::runtime::IsSpecializationsDisabledEffective(program)) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
     if (row_count == 0ULL) return TENZZA_EXPR_OK;
 
     if (sip_bloom_or_null != nullptr && sip_bloom_or_null->device_id != device_id) {

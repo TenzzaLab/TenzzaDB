@@ -6,11 +6,12 @@
 #include <string>
 #include "tenzza_version.h"
 #include "tenzza_types.h"
+#include "tenzza_expr_api.h"
 
 namespace m8 {
 std::shared_ptr<void> pinFixed(TenzzaColumnView &view);
 id<MTLDevice> device();
-bool specializationsDisabled();
+bool specializationsDisabled(const TenzzaExprProgramDesc *prog = nullptr);
 const char *softMathSource();
 
 struct BatchScope {

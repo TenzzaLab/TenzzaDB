@@ -20,7 +20,9 @@ All queries are verified 100% against stock DuckDB CPU (config={"threads": "2"})
 
 from __future__ import annotations
 
+import ctypes as ct
 from decimal import Decimal
+import json
 import math
 import shutil
 from pathlib import Path
@@ -913,3 +915,379 @@ def test_p0_3_star_join_sip_does_not_push_past_topn_limit_or_window(
     finally:
         gpu_con.close()
         cpu_con.close()
+
+
+class _TenzzaExprJitStats(ct.Structure):
+    _fields_ = [
+        ("cache_hits", ct.c_uint64),
+        ("cache_misses", ct.c_uint64),
+        ("async_enqueued", ct.c_uint64),
+        ("compile_succeeded", ct.c_uint64),
+        ("compile_failed", ct.c_uint64),
+        ("evictions", ct.c_uint64),
+        ("resident_modules", ct.c_uint32),
+        ("rtc_available", ct.c_uint32),
+        ("total_compile_us", ct.c_uint64),
+    ]
+
+
+def _read_engine_jit_stats() -> _TenzzaExprJitStats | None:
+    so_path = PROJECT_ROOT / "engine" / "build" / "libtenzza_engine.so"
+    if not so_path.exists():
+        return None
+    lib = ct.CDLL(str(so_path))
+    fn = getattr(lib, "tenzza_expr_jit_stats", None)
+    if fn is None:
+        return None
+    fn.argtypes = [ct.POINTER(_TenzzaExprJitStats)]
+    fn.restype = ct.c_int32
+    stats = _TenzzaExprJitStats()
+    if fn(ct.byref(stats)) != 0:
+        return None
+    return stats
+
+
+def test_session_only_disable_specializations_zero_jit_and_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Session-only SET tenzza_disable_specializations = true (env unset) must disable E5/TinyAlu
+    with 0 JIT compiles/hits and exact DuckDB CPU parity across expr, filter, and grouped agg.
+    """
+    device = _require_gpu()
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    monkeypatch.setenv("TENZZA_E5_FUSED_AGG_MIN_ROWS", "1000")
+    jit_cache_dir = tmp_path / "e5_jit_disabled_cache"
+    jit_cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("TENZZA_JIT_DISK_CACHE_DIR", str(jit_cache_dir))
+
+    db_path = tmp_path / "session_disable_spec.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE s_t AS
+            SELECT
+                i::BIGINT AS id,
+                (i % 13)::INTEGER AS g1,
+                (i % 29)::INTEGER AS g2,
+                CASE WHEN i % 19 = 0 THEN NULL ELSE (i % 100)::INTEGER END AS a,
+                CASE WHEN i % 23 = 0 THEN NULL ELSE ((i * 7) % 100)::INTEGER END AS b,
+                CASE WHEN i % 17 = 0 THEN NULL ELSE (((i * 11) % 500) - 200)::BIGINT END AS val
+            FROM range(0, 8192) r(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    queries = [
+        (
+            "session_disable_scalar_expr",
+            """
+            SELECT
+                id,
+                (a * 3 + b) AS x,
+                CASE WHEN a > 20 THEN b - 5 ELSE a + 1 END AS y
+            FROM s_t
+            WHERE id < 256
+            ORDER BY id
+            """,
+        ),
+        (
+            "session_disable_bitmask_filter",
+            """
+            SELECT COUNT(*) AS cnt, SUM(val) AS sv
+            FROM s_t
+            WHERE a > 10 AND b < 80 AND ((a + b) % 7) = 0
+            """,
+        ),
+        (
+            "session_disable_grouped_agg",
+            """
+            SELECT g1, COUNT(*) AS cnt, SUM(val) AS sv, AVG(val) AS av
+            FROM s_t
+            WHERE a >= 5 AND b <= 90
+            GROUP BY g1
+            ORDER BY g1
+            """,
+        ),
+        (
+            "session_disable_multikey_expr_agg",
+            """
+            SELECT (g1 % 4) AS k1, (g2 % 5) AS k2, COUNT(*) AS cnt, SUM(val) AS sv
+            FROM s_t
+            WHERE a > 0
+            GROUP BY 1, 2
+            ORDER BY 1, 2
+            """,
+        ),
+    ]
+
+    forbidden_variants = (
+        "expr.e5_jit",
+        "expr.tiny_alu",
+        "agg.a0_",
+        "agg.a1_",
+        "agg.a2_",
+        "agg.a3_",
+        "agg.a7_",
+        "agg.a8_",
+        "res_fixed",
+    )
+
+    gpu_con, cpu_con = _open_isolated_pair(db_path, device)
+    try:
+        gpu_con.execute("SET tenzza_disable_specializations = true")
+        gpu_con.execute("SET tenzza_profile = true")
+        before = _read_engine_jit_stats()
+
+        for label, sql in queries:
+            _assert_gpu_parity(gpu_con, cpu_con, sql, label=label)
+            prof_row = gpu_con.execute("SELECT tenzza_last_profile_json()").fetchone()
+            assert prof_row is not None and prof_row[0]
+            prof = json.loads(prof_row[0])
+            for node in prof.get("nodes", []):
+                chosen = str(node.get("chosen_variant", ""))
+                for bad in forbidden_variants:
+                    assert bad not in chosen, (
+                        f"[{label}] specialized/JIT variant leaked under session disable: {chosen!r}"
+                    )
+
+        after = _read_engine_jit_stats()
+        if before is not None and after is not None:
+            assert after.cache_hits == before.cache_hits, (
+                f"Expected 0 JIT cache hits, got +{after.cache_hits - before.cache_hits}"
+            )
+            assert after.cache_misses == before.cache_misses, (
+                f"Expected 0 JIT cache misses, got +{after.cache_misses - before.cache_misses}"
+            )
+            assert after.compile_succeeded == before.compile_succeeded, (
+                f"Expected 0 JIT compiles, got +{after.compile_succeeded - before.compile_succeeded}"
+            )
+            assert after.async_enqueued == before.async_enqueued, (
+                f"Expected 0 async JIT enqueues, got +{after.async_enqueued - before.async_enqueued}"
+            )
+        assert list(jit_cache_dir.glob("*.bin")) == [], (
+            f"Unexpected E5 JIT binaries written while session-disabled: {list(jit_cache_dir.glob('*.bin'))}"
+        )
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+
+
+def test_temporal_multikey_groupby_pre1970_and_nulls_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Temporal multi-key GROUP BY (DATE_TRUNC day/hour, 5-key EXTRACT year/month/day/hour/dow)
+    with pre-1970 negative timestamps, leap days, epoch boundary, and NULLs must match DuckDB CPU.
+    """
+    device = _require_gpu()
+    monkeypatch.setenv("TENZZA_E5_FUSED_AGG_MIN_ROWS", "1000")
+
+    db_path = tmp_path / "temporal_multikey_pre1970.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE ts_t AS
+            SELECT
+                i::BIGINT AS id,
+                CASE
+                    WHEN i % 19 = 0 THEN NULL
+                    WHEN i % 13 = 0 THEN TIMESTAMP '1969-12-31 23:59:59.999999'
+                    WHEN i % 13 = 1 THEN TIMESTAMP '1969-12-31 00:00:00'
+                    WHEN i % 13 = 2 THEN TIMESTAMP '1969-12-30 23:59:59.000001'
+                    WHEN i % 13 = 3 THEN TIMESTAMP '1968-02-29 14:35:45.123456'
+                    WHEN i % 13 = 4 THEN TIMESTAMP '1950-01-01 00:00:00' + INTERVAL ((i % 48) || ' hours')
+                    WHEN i % 13 = 5 THEN TIMESTAMP '1920-02-29 23:15:00'
+                    WHEN i % 13 = 6 THEN TIMESTAMP '1900-01-01 06:15:30'
+                    WHEN i % 13 = 7 THEN TIMESTAMP '1970-01-01 00:00:00'
+                    WHEN i % 13 = 8 THEN TIMESTAMP '2000-02-29 12:30:45'
+                    WHEN i % 13 = 9 THEN TIMESTAMP '2024-02-29 23:59:59'
+                    ELSE TIMESTAMP '2020-01-01 00:00:00' + INTERVAL (((i * 37) % 12000) || ' hours')
+                END AS ts,
+                CASE WHEN i % 11 = 0 THEN NULL ELSE (((i * 17) % 400) - 150)::BIGINT END AS val,
+                (i % 25 - 12)::INTEGER AS tag
+            FROM range(0, 8192) r(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    queries = [
+        (
+            "temporal_date_trunc_day",
+            """
+            SELECT DATE_TRUNC('day', ts) AS d, COUNT(*) AS cnt, SUM(val) AS sv
+            FROM ts_t
+            GROUP BY 1
+            ORDER BY 1 NULLS LAST
+            """,
+        ),
+        (
+            "temporal_date_trunc_hour",
+            """
+            SELECT DATE_TRUNC('hour', ts) AS h, COUNT(*) AS cnt, SUM(val) AS sv
+            FROM ts_t
+            GROUP BY 1
+            ORDER BY 1 NULLS LAST
+            """,
+        ),
+        (
+            "temporal_5key_extract_ymdhw",
+            """
+            SELECT
+                EXTRACT(year FROM ts) AS yr,
+                EXTRACT(month FROM ts) AS mo,
+                EXTRACT(day FROM ts) AS dy,
+                EXTRACT(hour FROM ts) AS hr,
+                EXTRACT(dow FROM ts) AS dw,
+                COUNT(*) AS cnt,
+                SUM(val) AS sv
+            FROM ts_t
+            GROUP BY 1, 2, 3, 4, 5
+            ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3 NULLS LAST, 4 NULLS LAST, 5 NULLS LAST
+            """,
+        ),
+        (
+            "temporal_3key_date_trunc_ts_plus_extract",
+            """
+            SELECT
+                DATE_TRUNC('day', ts) AS d_ts,
+                EXTRACT(hour FROM ts) AS hr,
+                EXTRACT(dow FROM ts) AS dw,
+                COUNT(*) AS cnt,
+                SUM(val) AS sv
+            FROM ts_t
+            GROUP BY 1, 2, 3
+            ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3 NULLS LAST
+            """,
+        ),
+        (
+            "temporal_5key_date_cast_extract_and_signed_mod",
+            """
+            SELECT
+                CAST(DATE_TRUNC('day', ts) AS DATE) AS d,
+                EXTRACT(hour FROM ts) AS hr,
+                EXTRACT(dow FROM ts) AS dw,
+                EXTRACT(quarter FROM ts) AS qtr,
+                (tag % 5) AS m5,
+                COUNT(*) AS cnt,
+                SUM(val) AS sv
+            FROM ts_t
+            GROUP BY 1, 2, 3, 4, 5
+            ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3 NULLS LAST, 4 NULLS LAST, 5 NULLS LAST
+            """,
+        ),
+    ]
+
+    gpu_con, cpu_con = _open_isolated_pair(db_path, device)
+    try:
+        # Upstream DuckDB 1.3.0 DateTruncStatistics (date_trunc.cpp:613) copies validity from
+        # child_stats[0] (constant unit string) instead of child_stats[1] (timestamp input),
+        # causing CPU PhysicalOrder to mis-order NULLs first on single-key DATE_TRUNC ORDER BY.
+        # Disable statistics_propagation on the CPU oracle only so it honors SQL NULLS LAST
+        # while gpu_con executes with full default optimizers.
+        cpu_con.execute("SET disabled_optimizers = 'statistics_propagation'")
+        for mode_tag, disable_spec in (("default", False), ("disable_spec", True)):
+            gpu_con.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            for label, sql in queries:
+                _assert_gpu_parity(gpu_con, cpu_con, sql, label=f"{mode_tag}:{label}")
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+
+
+def test_mixed_numeric_varchar_conjunction_bitmask_pushdown_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed numeric + VARCHAR conjunction predicates (Stage 0 popcount + Stage >0 input-bitmask
+    pushdown & fused popcount) must match DuckDB CPU both by default and with specializations disabled.
+    """
+    device = _require_gpu()
+    monkeypatch.setenv("TENZZA_E5_FUSED_AGG_MIN_ROWS", "1000")
+
+    db_path = tmp_path / "mixed_num_varchar_preds.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE mix_t AS
+            SELECT
+                i::BIGINT AS id,
+                CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 100)::INTEGER END AS num_a,
+                CASE WHEN i % 23 = 0 THEN NULL ELSE ((i * 13) % 100)::INTEGER END AS num_b,
+                ((i * 5) % 40)::INTEGER AS num_c,
+                CASE
+                    WHEN i % 29 = 0 THEN NULL
+                    WHEN i % 6 = 0 THEN 'grp_' || (i % 9)::VARCHAR || '_alpha_hit'
+                    WHEN i % 6 = 1 THEN 'grp_' || (i % 9)::VARCHAR || '_beta_ok'
+                    ELSE 'other_' || (i % 50)::VARCHAR || '_tail'
+                END AS str_col,
+                CASE WHEN i % 13 = 0 THEN NULL ELSE (((i * 19) % 700) - 250)::BIGINT END AS val
+            FROM range(0, 12000) r(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+    queries = [
+        (
+            "mixed_num_like_num_agg",
+            """
+            SELECT COUNT(*) AS cnt, SUM(val) AS sv, MIN(num_a) AS min_a, MAX(num_b) AS max_b
+            FROM mix_t
+            WHERE num_a > 15 AND str_col LIKE '%alpha%' AND num_b < 70
+            """,
+        ),
+        (
+            "mixed_num_like_num_rows",
+            """
+            SELECT id, num_a, num_b, str_col
+            FROM mix_t
+            WHERE num_a >= 10 AND num_a <= 85
+              AND str_col LIKE 'grp_%_hit%'
+              AND num_b < 60
+              AND ((num_a + num_c) % 3) = 0
+            ORDER BY id
+            """,
+        ),
+        (
+            "mixed_num_like_num_zero_rows",
+            """
+            SELECT COUNT(*) AS cnt, SUM(val) AS sv
+            FROM mix_t
+            WHERE num_a > 50 AND str_col LIKE '%never_matches%' AND num_b < 10
+            """,
+        ),
+        (
+            "mixed_num_like_num_grouped",
+            """
+            SELECT (num_c % 7) AS g, COUNT(*) AS cnt, SUM(val) AS sv
+            FROM mix_t
+            WHERE num_a > 20 AND str_col LIKE '%beta%' AND num_b < 55
+            GROUP BY 1
+            ORDER BY 1
+            """,
+        ),
+    ]
+
+    gpu_con, cpu_con = _open_isolated_pair(db_path, device)
+    try:
+        for mode_tag, disable_spec in (("default", False), ("disable_spec", True)):
+            gpu_con.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            for label, sql in queries:
+                _assert_gpu_parity(gpu_con, cpu_con, sql, label=f"{mode_tag}:{label}")
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+

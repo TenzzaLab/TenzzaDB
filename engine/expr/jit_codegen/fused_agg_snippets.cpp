@@ -481,13 +481,40 @@ __device__ __forceinline__ Int divideDown(Int v, Int u) { return v / u - (v % u 
 __device__ __forceinline__ Int positiveMod(Int v, Int u) { Int r = v % u; return r < 0 ? r + u : r; }
 struct Civil { Int year, month, day; };
 __device__ __forceinline__ Civil civil(Int days) {
-    Int era = divideDown(days + 719468, 146097), off = days + 719468 - era * 146097;
-    Int y = (off - off / 1460 + off / 36524 - off / 146096) / 365, ord = off - (365 * y + y / 4 - y / 100), idx = (5 * ord + 2) / 153;
-    return {y + 400 * era + (idx >= 10), idx < 10 ? idx + 3 : idx - 9, ord - (153 * idx + 2) / 5 + 1};
+    const Int z = days + 719468LL;
+    Int era;
+    unsigned int off;
+    if (z >= 0) {
+        const Word uz = static_cast<Word>(z);
+        const Word ue = uz / 146097ULL;
+        era = static_cast<Int>(ue);
+        off = static_cast<unsigned int>(uz - ue * 146097ULL);
+    } else {
+        era = divideDown(z, 146097LL);
+        off = static_cast<unsigned int>(z - era * 146097LL);
+    }
+    const unsigned int y = (off - off / 1460u + off / 36524u - off / 146096u) / 365u;
+    const unsigned int ord = off - (365u * y + y / 4u - y / 100u);
+    const unsigned int idx = (5u * ord + 2u) / 153u;
+    const unsigned int day = ord - (153u * idx + 2u) / 5u + 1u;
+    const unsigned int mon = idx < 10u ? (idx + 3u) : (idx - 9u);
+    return {Int(y) + 400LL * era + Int(idx >= 10u), Int(mon), Int(day)};
 }
 __device__ __forceinline__ Int daysFrom(Int y, Int m, Int d) {
-    y -= m <= 2; Int era = divideDown(y, 400), off = y - 400 * era;
-    return era * 146097 + 365 * off + off / 4 - off / 100 + (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 719469;
+    y -= m <= 2;
+    Int era;
+    unsigned int off;
+    if (y >= 0) {
+        const Word uy = static_cast<Word>(y);
+        const Word ue = uy / 400ULL;
+        era = static_cast<Int>(ue);
+        off = static_cast<unsigned int>(uy - ue * 400ULL);
+    } else {
+        era = divideDown(y, 400LL);
+        off = static_cast<unsigned int>(y - 400LL * era);
+    }
+    const unsigned int mp = static_cast<unsigned int>(m > 2 ? (m - 3) : (m + 9));
+    return era * 146097LL + Int(365u * off + off / 4u - off / 100u + (153u * mp + 2u) / 5u) + d - 719469LL;
 }
 __device__ __forceinline__ Int lengthOfMonth(Int y, Int m) { return daysFrom(y + (m == 12), m == 12 ? 1 : m + 1, 1) - daysFrom(y, m, 1); }
 template<class Dest> __device__ __forceinline__ Cell<Dest> makeDate(Int y, Int m, Int d) {
@@ -496,19 +523,47 @@ template<class Dest> __device__ __forceinline__ Cell<Dest> makeDate(Int y, Int m
 }
 template<class Dest, class Src> __device__ __forceinline__ Cell<Dest> temporal(int op, Src input, Int months = 0) {
     constexpr bool is_date = (sizeof(Src) == 4); constexpr Int limit = is_date ? dateMax : timeMax;
-    Int raw = input, days = is_date ? raw : divideDown(raw, dayUnit), clock = is_date ? 0 : positiveMod(raw, dayUnit);
+    const Int raw = input;
     if (magnitude(raw) >= Word(limit)) {
         if (op == 18 || op == 20 || (op >= 46 && op <= 54)) return missing<Dest>();
         Int b = sizeof(Dest) == 4 ? dateMax : timeMax;
         return good(Dest(raw > 0 ? b : -b - (raw < -limit && !(op == 83 && is_date && sizeof(Dest) == 8))));
     }
     if (op == 54) return good(Dest(is_date ? double(raw) * 86400.0 : double(raw) / 1e6));
-    if (op == 19 || op == 39 || op == 40) { Int u = op == 19 ? 60000000LL : op == 39 ? 1000000LL : 3600000000LL; return good(Dest(Int(is_date ? Word(days) * dayUnit : Word(divideDown(raw, u)) * u))); }
+    if (op == 39) {
+        if (is_date) return good(Dest(Int(Word(raw) * Word(dayUnit))));
+        if (raw >= 0) { const Word u = static_cast<Word>(raw); return good(Dest(Int((u / 1000000ULL) * 1000000ULL))); }
+        return good(Dest(Int(Word(divideDown(raw, 1000000LL)) * 1000000ULL)));
+    }
+    if (op == 19) {
+        if (is_date) return good(Dest(Int(Word(raw) * Word(dayUnit))));
+        if (raw >= 0) { const Word u = static_cast<Word>(raw); return good(Dest(Int((u / 60000000ULL) * 60000000ULL))); }
+        return good(Dest(Int(Word(divideDown(raw, 60000000LL)) * 60000000ULL)));
+    }
+    if (op == 40) {
+        if (is_date) return good(Dest(Int(Word(raw) * Word(dayUnit))));
+        if (raw >= 0) { const Word u = static_cast<Word>(raw); return good(Dest(Int((u / 3600000000ULL) * 3600000000ULL))); }
+        return good(Dest(Int(Word(divideDown(raw, 3600000000LL)) * 3600000000ULL)));
+    }
+    Int days = raw, clock = 0;
+    if (!is_date) {
+        if (raw >= 0) {
+            const Word u = static_cast<Word>(raw);
+            const Word ud = u / 86400000000ULL;
+            days = static_cast<Int>(ud);
+            clock = static_cast<Int>(u - ud * 86400000000ULL);
+        } else {
+            const Int q = raw / dayUnit;
+            const Int r = raw - q * dayUnit;
+            days = q - (r < 0);
+            clock = (r < 0) ? (r + dayUnit) : r;
+        }
+    }
     if (op == 41 || op == 55) return good(Dest(days));
-    if (op == 46) return good(Dest(clock / 1000000 % 60));
-    if (op == 20) return good(Dest(clock / 60000000 % 60));
-    if (op == 47) return good(Dest(clock / 3600000000LL));
-    if (op == 51) return good(Dest(positiveMod(days + 4, 7)));
+    if (op == 46) return good(Dest((static_cast<Word>(clock) / 1000000ULL) % 60ULL));
+    if (op == 20) return good(Dest((static_cast<Word>(clock) / 60000000ULL) % 60ULL));
+    if (op == 47) return good(Dest(static_cast<Word>(clock) / 3600000000ULL));
+    if (op == 51) { const Int d4 = days + 4; return good(Dest(d4 >= 0 ? Int(static_cast<Word>(d4) % 7ULL) : positiveMod(d4, 7))); }
     Int mon = days - positiveMod(days + 3, 7), thu = mon + 3;
     if (op == 42) return good(Dest(sizeof(Dest) == 4 ? mon : Int(Word(mon) * dayUnit)));
     if (op == 53) return good(Dest((thu - daysFrom(civil(thu).year, 1, 1)) / 7 + 1));

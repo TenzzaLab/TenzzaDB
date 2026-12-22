@@ -57,9 +57,10 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                                            const Expression &expr, ExprLoweringSite site);
 
 // Collapses a chain of 1..8 pure value string transforms (UPPER, LOWER, TRIM, LTRIM, RTRIM,
-// SUBSTRING) over a VARCHAR_DICT_REF / VARCHAR_NATIVE_REF (LOCAL_DICT) / VARCHAR_DICT_TRANSIENT
-// column into a single dictionary-domain GPU call returning TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT
-// with canonical codes (no flat materialization).
+// SUBSTRING, LEFT) over a VARCHAR_DICT_REF / VARCHAR_NATIVE_REF (LOCAL_DICT) /
+// VARCHAR_DICT_TRANSIENT column into a single dictionary-domain GPU call returning
+// TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT (canonicalized only for GROUP_BY_KEY; all downstream
+// consumers either inspect dict_is_canonical or operate identically on non-canonical dicts).
 bool TryEvalTransientDictStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                           const BoundFunctionExpression &fn, ExprLoweringSite site,
                                           DeviceColumn &out_col) {
@@ -121,6 +122,22 @@ bool TryEvalTransientDictStringChainOnGpu(ExecRuntimeState &state, const DeviceT
             desc.op_kind = TENZZA_TDICT_OP_SUBSTRING_UTF8;
             desc.param0 = start_pos;
             desc.param1 = (cfn.children.size() == 2u) ? -1LL : slice_len;
+        } else if (cname == "left" && cfn.children.size() == 2u && cfn.children[1]) {
+            bool l_null = false;
+            int64_t k_len = 0LL;
+            if (!TryExtractConstInt64Value(*cfn.children[1], l_null, k_len)) {
+                break;
+            }
+            if (l_null) {
+                out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+                return true;
+            }
+            if (k_len < 0LL) {
+                break;
+            }
+            desc.op_kind = TENZZA_TDICT_OP_SUBSTRING_UTF8;
+            desc.param0 = 1LL;
+            desc.param1 = k_len;
         } else {
             break;
         }
@@ -174,8 +191,9 @@ bool TryEvalTransientDictStringChainOnGpu(ExecRuntimeState &state, const DeviceT
     TenzzaColumnView dst_view;
     std::memset(&dst_view, 0, sizeof(dst_view));
     uint8_t owns_codes = 0u;
+    const uint8_t canonicalize = (site == ExprLoweringSite::GROUP_BY_KEY) ? 1u : 0u;
     const int32_t rc = sapi.expr_eval_transient_dict_string(
-        &src_view, ops.data(), static_cast<uint32_t>(ops.size()), /*canonicalize=*/1u, &dst_view,
+        &src_view, ops.data(), static_cast<uint32_t>(ops.size()), canonicalize, &dst_view,
         &owns_codes, state.device_id);
     if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
         return false;

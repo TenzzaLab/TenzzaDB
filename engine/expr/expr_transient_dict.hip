@@ -798,7 +798,8 @@ __global__ void BuildLocalDictRowCodesKernel(tenzza::storage::internal::VNativeC
             (seg.valid_kind == TENZZA_VALID_BITMASK && vn.d_valid_bits != nullptr)
                 ? (vn.d_valid_bits + (seg.valid_off >> 3u))
                 : nullptr;
-        if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vwords, r_in_seg)) {
+        if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vwords, r_in_seg) ||
+            seg.num_entries <= 1u) {
             dst_codes[r] = kNullDictCode;
             local_null = 1u;
             continue;
@@ -1306,12 +1307,16 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         if (canonicalize != 0u) {
             OwnedDictBuf canon;
             ScopedDevMem old_to_new(device_id);
-            bool already_unique = false;
-            const int32_t crc = CanonicalizeDictEntries(
-                xform.data.As<uint8_t>(), xform.offs.As<uint32_t>(), xform.lens.As<uint32_t>(),
-                src_col->d_dict_valid_bits, m, can_share_codes, device_id, stream, canon,
-                old_to_new, already_unique);
-            if (crc != TENZZA_EXPR_OK) return crc;
+            bool already_unique =
+                (all_identity && src_col->dict_is_canonical != 0u &&
+                 src_col->d_dict_valid_bits == nullptr);
+            if (!already_unique) {
+                const int32_t crc = CanonicalizeDictEntries(
+                    xform.data.As<uint8_t>(), xform.offs.As<uint32_t>(), xform.lens.As<uint32_t>(),
+                    src_col->d_dict_valid_bits, m, /*allow_already_unique_shortcut=*/true,
+                    device_id, stream, canon, old_to_new, already_unique);
+                if (crc != TENZZA_EXPR_OK) return crc;
+            }
 
             if (already_unique && can_share_codes && src_col->d_dict_valid_bits == nullptr) {
                 guard.dirty = false;
@@ -1334,6 +1339,8 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
                 return TENZZA_EXPR_OK;
             }
 
+            OwnedDictBuf &out_dict = already_unique ? xform : canon;
+            const uint32_t *remap_ptr = already_unique ? nullptr : old_to_new.As<uint32_t>();
             ScopedDevMem d_new_codes(device_id);
             ScopedDevMem d_any_null(device_id);
             if (!d_new_codes.AllocCount<uint32_t>(n, device_id) ||
@@ -1346,8 +1353,8 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             RemapRowCodesKernel<<<std::max<uint32_t>(1u, GridBlocksFor(n)), kBlockThreads, 0,
                                   stream>>>(
                 src_col->d_dict_codes, src_col->d_valid_bits, src_col->d_indexed_row_ids,
-                src_col->d_dict_valid_bits, old_to_new.As<uint32_t>(), m, n,
-                d_new_codes.As<uint32_t>(), d_any_null.As<uint32_t>());
+                src_col->d_dict_valid_bits, remap_ptr, m, n, d_new_codes.As<uint32_t>(),
+                d_any_null.As<uint32_t>());
             uint32_t h_any_null = 0u;
             if (HipFail(hipGetLastError()) ||
                 HipFail(hipMemcpyAsync(&h_any_null, d_any_null.ptr, sizeof(uint32_t),
@@ -1359,14 +1366,17 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             dst_out->dtype = TENZZA_DTYPE_VARCHAR;
             dst_out->storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
             dst_out->row_count = n;
-            dst_out->byte_count = canon.byte_count;
-            dst_out->d_data = canon.data.Release();
-            dst_out->d_offs = static_cast<uint32_t *>(canon.offs.Release());
-            dst_out->d_lens = static_cast<uint32_t *>(canon.lens.Release());
+            dst_out->byte_count = out_dict.byte_count;
+            dst_out->d_data = out_dict.data.Release();
+            dst_out->d_offs = static_cast<uint32_t *>(out_dict.offs.Release());
+            dst_out->d_lens = static_cast<uint32_t *>(out_dict.lens.Release());
             dst_out->d_dict_codes = static_cast<const uint32_t *>(d_new_codes.Release());
-            dst_out->dict_cardinality = canon.cardinality;
+            dst_out->dict_cardinality = out_dict.cardinality;
             dst_out->dict_is_canonical = 1u;
-            dst_out->dict_is_sorted_lex = (canon.cardinality <= 1u) ? 1u : 0u;
+            dst_out->dict_is_sorted_lex =
+                (already_unique && all_identity)
+                    ? src_col->dict_is_sorted_lex
+                    : ((out_dict.cardinality <= 1u) ? 1u : 0u);
             dst_out->has_nulls = (h_any_null != 0u) ? 1u : 0u;
             *owns_codes_out = 1u;
             return TENZZA_EXPR_OK;
@@ -1463,6 +1473,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             return TENZZA_EXPR_ERR_UNSUPPORTED;
         }
         const uint32_t m = vd.num_unique + 1u; // entry 0 = "", entries 1..num_unique = strings
+        if (num_ops == 1u && ops[0].op_kind == TENZZA_TDICT_OP_IDENTITY && ops[0].param0 > 0LL &&
+            static_cast<uint64_t>(m) > static_cast<uint64_t>(ops[0].param0)) {
+            return TENZZA_EXPR_ERR_UNSUPPORTED;
+        }
 
         // Extract global dict into compact flat M-entry buffer, then apply op chain.
         OwnedDictBuf raw_dict;
@@ -1505,92 +1519,39 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         }
 
         OwnedDictBuf xform;
-        const int32_t trc = ApplyOpChainToDict(
-            raw_dict.data.As<uint8_t>(), raw_dict.offs.As<uint32_t>(), raw_dict.lens.As<uint32_t>(),
-            nullptr, m, ops, num_ops, device_id, stream, xform);
-        if (trc != TENZZA_EXPR_OK) return trc;
-        raw_dict = OwnedDictBuf{};
+        if (all_identity) {
+            xform = std::move(raw_dict);
+        } else {
+            const int32_t trc = ApplyOpChainToDict(
+                raw_dict.data.As<uint8_t>(), raw_dict.offs.As<uint32_t>(),
+                raw_dict.lens.As<uint32_t>(), nullptr, m, ops, num_ops, device_id, stream, xform);
+            if (trc != TENZZA_EXPR_OK) return trc;
+            raw_dict = OwnedDictBuf{};
+        }
 
         const bool can_share_codes =
             (src_col->d_valid_bits == nullptr) && (src_col->d_indexed_row_ids == nullptr);
 
-        if (canonicalize != 0u) {
-            OwnedDictBuf canon;
-            ScopedDevMem old_to_new(device_id);
+        OwnedDictBuf canon;
+        ScopedDevMem old_to_new(device_id);
+        bool use_canon_buf = false;
+        uint8_t out_is_canon = all_identity ? 1u : 0u;
+        if (canonicalize != 0u && !all_identity) {
             bool already_unique = false;
             const int32_t crc = CanonicalizeDictEntries(
                 xform.data.As<uint8_t>(), xform.offs.As<uint32_t>(), xform.lens.As<uint32_t>(),
-                nullptr, m, can_share_codes, device_id, stream, canon, old_to_new, already_unique);
+                nullptr, m, /*allow_already_unique_shortcut=*/true, device_id, stream, canon,
+                old_to_new, already_unique);
             if (crc != TENZZA_EXPR_OK) return crc;
-
-            if (already_unique && can_share_codes) {
-                // Copy resident store row_codes into an owned slab buffer while `entry` is held
-                // so downstream VARCHAR_DICT_TRANSIENT ops are 100% immune to Store LRU eviction;
-                // subsequent chained VARCHAR_DICT_TRANSIENT transforms share this buffer zero-copy.
-                ScopedDevMem d_owned_codes(device_id);
-                if (!d_owned_codes.AllocCount<uint32_t>(n, device_id)) {
-                    return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-                }
-                if (HipFail(hipMemcpyAsync(d_owned_codes.ptr, vd.d_row_codes,
-                                           static_cast<size_t>(n) * sizeof(uint32_t),
-                                           hipMemcpyDeviceToDevice, stream)) ||
-                    HipFail(hipStreamSynchronize(stream))) {
-                    return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-                }
-                guard.dirty = false;
-                dst_out->dtype = TENZZA_DTYPE_VARCHAR;
-                dst_out->storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
-                dst_out->row_count = n;
-                dst_out->byte_count = xform.byte_count;
-                dst_out->d_data = xform.data.Release();
-                dst_out->d_offs = static_cast<uint32_t *>(xform.offs.Release());
-                dst_out->d_lens = static_cast<uint32_t *>(xform.lens.Release());
-                dst_out->d_dict_codes = static_cast<const uint32_t *>(d_owned_codes.Release());
-                dst_out->dict_cardinality = xform.cardinality;
-                dst_out->dict_is_canonical = 1u;
-                dst_out->dict_is_sorted_lex = (xform.cardinality <= 1u) ? 1u : 0u;
-                dst_out->has_nulls = (vd.null_rows > 0ULL || src_col->has_nulls != 0u) ? 1u : 0u;
-                *owns_codes_out = 1u;
-                return TENZZA_EXPR_OK;
-            }
-
-            ScopedDevMem d_new_codes(device_id);
-            ScopedDevMem d_any_null(device_id);
-            if (!d_new_codes.AllocCount<uint32_t>(n, device_id) ||
-                !d_any_null.Alloc(sizeof(uint32_t), device_id) ||
-                HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
-                return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-            }
-            RemapRowCodesKernel<<<std::max<uint32_t>(1u, GridBlocksFor(n)), kBlockThreads, 0,
-                                  stream>>>(
-                vd.d_row_codes, src_col->d_valid_bits, src_col->d_indexed_row_ids, nullptr,
-                old_to_new.As<uint32_t>(), m, n, d_new_codes.As<uint32_t>(),
-                d_any_null.As<uint32_t>());
-            uint32_t h_any_null = 0u;
-            if (HipFail(hipGetLastError()) ||
-                HipFail(hipMemcpyAsync(&h_any_null, d_any_null.ptr, sizeof(uint32_t),
-                                       hipMemcpyDeviceToHost, stream)) ||
-                HipFail(hipStreamSynchronize(stream))) {
-                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-            }
-            guard.dirty = false;
-            dst_out->dtype = TENZZA_DTYPE_VARCHAR;
-            dst_out->storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
-            dst_out->row_count = n;
-            dst_out->byte_count = canon.byte_count;
-            dst_out->d_data = canon.data.Release();
-            dst_out->d_offs = static_cast<uint32_t *>(canon.offs.Release());
-            dst_out->d_lens = static_cast<uint32_t *>(canon.lens.Release());
-            dst_out->d_dict_codes = static_cast<const uint32_t *>(d_new_codes.Release());
-            dst_out->dict_cardinality = canon.cardinality;
-            dst_out->dict_is_canonical = 1u;
-            dst_out->dict_is_sorted_lex = (canon.cardinality <= 1u) ? 1u : 0u;
-            dst_out->has_nulls = (h_any_null != 0u) ? 1u : 0u;
-            *owns_codes_out = 1u;
-            return TENZZA_EXPR_OK;
+            use_canon_buf = !already_unique;
+            out_is_canon = 1u;
         }
+        OwnedDictBuf &out_dict = use_canon_buf ? canon : xform;
 
-        if (can_share_codes) {
+        // Skip RemapRowCodesKernel whenever codes require no remapping and no validity/gather
+        // folding; copy resident store row_codes into a caller-owned slab buffer while `entry` is
+        // pinned so downstream ops are 100% immune to Store LRU eviction (zero UAF / double-free).
+        if (!use_canon_buf && can_share_codes) {
             ScopedDevMem d_owned_codes(device_id);
             if (!d_owned_codes.AllocCount<uint32_t>(n, device_id)) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
@@ -1605,14 +1566,14 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             dst_out->dtype = TENZZA_DTYPE_VARCHAR;
             dst_out->storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
             dst_out->row_count = n;
-            dst_out->byte_count = xform.byte_count;
-            dst_out->d_data = xform.data.Release();
-            dst_out->d_offs = static_cast<uint32_t *>(xform.offs.Release());
-            dst_out->d_lens = static_cast<uint32_t *>(xform.lens.Release());
+            dst_out->byte_count = out_dict.byte_count;
+            dst_out->d_data = out_dict.data.Release();
+            dst_out->d_offs = static_cast<uint32_t *>(out_dict.offs.Release());
+            dst_out->d_lens = static_cast<uint32_t *>(out_dict.lens.Release());
             dst_out->d_dict_codes = static_cast<const uint32_t *>(d_owned_codes.Release());
-            dst_out->dict_cardinality = xform.cardinality;
-            dst_out->dict_is_canonical = all_identity ? 1u : 0u;
-            dst_out->dict_is_sorted_lex = 0u;
+            dst_out->dict_cardinality = out_dict.cardinality;
+            dst_out->dict_is_canonical = out_is_canon;
+            dst_out->dict_is_sorted_lex = (out_is_canon != 0u && out_dict.cardinality <= 1u) ? 1u : 0u;
             dst_out->has_nulls = (vd.null_rows > 0ULL || src_col->has_nulls != 0u) ? 1u : 0u;
             *owns_codes_out = 1u;
             return TENZZA_EXPR_OK;
@@ -1625,9 +1586,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
+        const uint32_t *remap_ptr = use_canon_buf ? old_to_new.As<uint32_t>() : nullptr;
         RemapRowCodesKernel<<<std::max<uint32_t>(1u, GridBlocksFor(n)), kBlockThreads, 0, stream>>>(
-            vd.d_row_codes, src_col->d_valid_bits, src_col->d_indexed_row_ids, nullptr, nullptr, m,
-            n, d_new_codes.As<uint32_t>(), d_any_null.As<uint32_t>());
+            vd.d_row_codes, src_col->d_valid_bits, src_col->d_indexed_row_ids, nullptr, remap_ptr,
+            m, n, d_new_codes.As<uint32_t>(), d_any_null.As<uint32_t>());
         uint32_t h_any_null = 0u;
         if (HipFail(hipGetLastError()) ||
             HipFail(hipMemcpyAsync(&h_any_null, d_any_null.ptr, sizeof(uint32_t),
@@ -1639,14 +1601,14 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         dst_out->dtype = TENZZA_DTYPE_VARCHAR;
         dst_out->storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
         dst_out->row_count = n;
-        dst_out->byte_count = xform.byte_count;
-        dst_out->d_data = xform.data.Release();
-        dst_out->d_offs = static_cast<uint32_t *>(xform.offs.Release());
-        dst_out->d_lens = static_cast<uint32_t *>(xform.lens.Release());
+        dst_out->byte_count = out_dict.byte_count;
+        dst_out->d_data = out_dict.data.Release();
+        dst_out->d_offs = static_cast<uint32_t *>(out_dict.offs.Release());
+        dst_out->d_lens = static_cast<uint32_t *>(out_dict.lens.Release());
         dst_out->d_dict_codes = static_cast<const uint32_t *>(d_new_codes.Release());
-        dst_out->dict_cardinality = xform.cardinality;
-        dst_out->dict_is_canonical = all_identity ? 1u : 0u;
-        dst_out->dict_is_sorted_lex = 0u;
+        dst_out->dict_cardinality = out_dict.cardinality;
+        dst_out->dict_is_canonical = out_is_canon;
+        dst_out->dict_is_sorted_lex = (out_is_canon != 0u && out_dict.cardinality <= 1u) ? 1u : 0u;
         dst_out->has_nulls = (h_any_null != 0u) ? 1u : 0u;
         *owns_codes_out = 1u;
         return TENZZA_EXPR_OK;
@@ -1678,11 +1640,14 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         uint64_t total_m = 0ULL;
         for (uint32_t s = 0u; s < vn.num_segs; ++s) {
             const auto &seg = vn.h_segs[s];
+            h_seg_prefix[s] = static_cast<uint32_t>(total_m);
+            if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
+                continue;
+            }
             if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.num_entries == 0u) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             }
             const uint32_t valid_ents = (seg.num_entries > 1u) ? (seg.num_entries - 1u) : 0u;
-            h_seg_prefix[s] = static_cast<uint32_t>(total_m);
             total_m += static_cast<uint64_t>(valid_ents);
             if (total_m > static_cast<uint64_t>(kMaxLocalDictEntries)) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;

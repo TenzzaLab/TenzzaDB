@@ -260,7 +260,7 @@ int evaluate(const TenzzaExprProgramDesc *prog, const TenzzaColumnView *inputs, 
     VmParams args{};
     args.program = *prog;
     args.rows = rows;
-    int jitRc = (rows >= 1024u && out->dtype != TENZZA_DTYPE_VARCHAR)
+    int jitRc = (!m8::specializationsDisabled(prog) && rows >= 1024u && out->dtype != TENZZA_DTYPE_VARCHAR)
                     ? m8::jitEvalExpr(prog, inputs, count, predicates, numPreds, nullptr, out)
                     : 1;
     rc = (jitRc <= 0) ? jitRc : run(args, inputs, count, needed, predicates, out, tiled);
@@ -319,6 +319,9 @@ extern "C" int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *prog,
     if (device || !prog || !dst_out || (count && !inputs) || count > 256u) {
         return TENZZA_EXPR_ERR_INVALID_ARG;
     }
+    if (m8::specializationsDisabled(prog)) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
     if (dst_out->dtype == TENZZA_DTYPE_BOOL && !dst_out->d_data && dst_out->d_valid_bits) {
         const uint64_t rows = count ? inputs[0].row_count : dst_out->row_count;
         int brc = tenzza_expr_eval_bitmask_sip(prog, inputs, count, rows, d_filter_bits_or_null,
@@ -354,8 +357,10 @@ extern "C" int32_t tenzza_expr_eval_bitmask_sip(const TenzzaExprProgramDesc *pro
     if (h_popcount_out_or_null) *h_popcount_out_or_null = 0ull;
     if (!row_count) return TENZZA_EXPR_OK;
 
-    int jrc = m8::jitEvalBitmask(prog, inputs, count, row_count, d_in_filter_bits_or_null,
-                                 sip_bloom_or_null, sip_key_col_idx, d_dst_bits, h_popcount_out_or_null);
+    int jrc = m8::specializationsDisabled(prog)
+                  ? 1
+                  : m8::jitEvalBitmask(prog, inputs, count, row_count, d_in_filter_bits_or_null,
+                                       sip_bloom_or_null, sip_key_col_idx, d_dst_bits, h_popcount_out_or_null);
     if (jrc <= 0) return jrc;
 
     // General fallback: evaluate VM -> pack bool to bitmask -> intersect input & SIP bloom masks

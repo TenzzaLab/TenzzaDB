@@ -9,6 +9,7 @@
 #include "tenzza_expr_api.h"
 #include "tenzza_sort_api.h"
 #include "runtime/cancellation.hpp"
+#include "runtime/runtime_policy.hpp"
 #include "runtime/gpu_compat.hpp"
 
 #include <cstddef>
@@ -133,22 +134,26 @@ inline int32_t EvalSortKeyExprToFlatView(const TenzzaExprProgramDesc *prog,
         (prog->num_inputs > 0u) ? static_cast<uint32_t>(prog->num_inputs) : input_table->num_cols;
     const TenzzaColumnView *eff_inputs = (eff_num_inputs > 0u) ? input_table->cols : nullptr;
 
-    int32_t erc = tenzza_expr_eval_tiny_alu(prog, eff_inputs, eff_num_inputs,
-                                            d_filter_bitmask_or_null, &view_out, device_id);
-    if (erc == TENZZA_EXPR_ERR_UNSUPPORTED) {
-        const int32_t jrc = tenzza_expr_jit_eval(prog, eff_inputs, eff_num_inputs, nullptr, 0u,
-                                                 /*block_for_compile=*/0u, &view_out, device_id);
-        if (jrc == TENZZA_EXPR_JIT_HIT_EXECUTED) {
-            erc = TENZZA_EXPR_OK;
-        } else if (jrc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE ||
-                   jrc == TENZZA_EXPR_ERR_NON_BINARY_COLLATION ||
-                   jrc == TENZZA_EXPR_ERR_DEVICE_ALLOC ||
-                   jrc == TENZZA_EXPR_ERR_INVALID_ARG) {
-            erc = jrc;
-        } else {
-            erc = tenzza_expr_eval_vm(prog, eff_inputs, eff_num_inputs, nullptr, 0u, &view_out,
-                                      device_id);
+    int32_t erc = TENZZA_EXPR_ERR_UNSUPPORTED;
+    if (!tenzza::runtime::IsSpecializationsDisabledEffective(prog)) {
+        erc = tenzza_expr_eval_tiny_alu(prog, eff_inputs, eff_num_inputs,
+                                        d_filter_bitmask_or_null, &view_out, device_id);
+        if (erc == TENZZA_EXPR_ERR_UNSUPPORTED) {
+            const int32_t jrc = tenzza_expr_jit_eval(prog, eff_inputs, eff_num_inputs, nullptr, 0u,
+                                                     /*block_for_compile=*/0u, &view_out, device_id);
+            if (jrc == TENZZA_EXPR_JIT_HIT_EXECUTED) {
+                erc = TENZZA_EXPR_OK;
+            } else if (jrc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE ||
+                       jrc == TENZZA_EXPR_ERR_NON_BINARY_COLLATION ||
+                       jrc == TENZZA_EXPR_ERR_DEVICE_ALLOC ||
+                       jrc == TENZZA_EXPR_ERR_INVALID_ARG) {
+                erc = jrc;
+            }
         }
+    }
+    if (erc == TENZZA_EXPR_ERR_UNSUPPORTED) {
+        erc = tenzza_expr_eval_vm(prog, eff_inputs, eff_num_inputs, nullptr, 0u, &view_out,
+                                  device_id);
     }
     return MapExprStatusToSortStatus(erc);
 }

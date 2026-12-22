@@ -87,10 +87,26 @@ static Pipeline pipeline(const char *name) {
     return state;
 }
 
-bool specializationsDisabled() {
+static thread_local uint32_t t_disable_specializations = 0u;
+
+bool specializationsDisabled(const TenzzaExprProgramDesc *prog) {
+    if (t_disable_specializations != 0u) return true;
+    if (prog != nullptr && (prog->flags & TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS) != 0u) {
+        return true;
+    }
     const char *env = std::getenv("TENZZA_DISABLE_SPECIALIZATIONS");
     if (!env || !env[0]) return false;
-    return env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y';
+    if (env[0] == '1' && env[1] == '\0') return true;
+    char low[8]{};
+    size_t len = 0u;
+    for (; env[len] != '\0' && len < 7u; ++len) {
+        const unsigned char ch = static_cast<unsigned char>(env[len]);
+        low[len] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A'))
+                                            : static_cast<char>(ch);
+    }
+    if (env[len] != '\0') return false;
+    return std::strcmp(low, "true") == 0 || std::strcmp(low, "yes") == 0 ||
+           std::strcmp(low, "on") == 0;
 }
 
 const char *softMathSource() {
@@ -491,4 +507,14 @@ int32_t tenzza_device_available(int32_t index, char *error, size_t capacity) {
 
 int32_t tenzza_warmup_runtime() {
     return tenzza_device_available(0, nullptr, 0) ? 0 : -1;
+}
+
+extern "C" uint32_t tenzza_runtime_set_disable_specializations_thread(uint32_t disable) {
+    const uint32_t prev = m8::t_disable_specializations;
+    m8::t_disable_specializations = (disable != 0u) ? 1u : 0u;
+    return prev;
+}
+
+extern "C" uint32_t tenzza_runtime_get_disable_specializations_thread(void) {
+    return m8::t_disable_specializations;
 }

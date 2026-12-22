@@ -1,5 +1,6 @@
 #include "runtime/gpu_compat.hpp"
 #include "runtime/cancellation.hpp"
+#include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "expr/expr_bytecode_vm.hpp"
 #include "cuda_hip_emitter.hpp"
@@ -155,6 +156,9 @@ extern "C" int32_t tenzza_expr_jit_eval(const TenzzaExprProgramDesc *program,
     if (hipGetDeviceCount(&dev_count) != hipSuccess || device >= dev_count) {
         (void)hipGetLastError();
         return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
+    if (runtime::IsSpecializationsDisabledEffective(program)) {
+        return TENZZA_EXPR_JIT_UNAVAILABLE;
     }
     if (output->storage_kind != TENZZA_STORAGE_FLAT || output->d_indexed_row_ids != nullptr) {
         return TENZZA_EXPR_JIT_UNAVAILABLE;

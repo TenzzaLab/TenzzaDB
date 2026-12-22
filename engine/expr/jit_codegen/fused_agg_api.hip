@@ -15,6 +15,7 @@
 #include "runtime/gpu_compat.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "storage/column_store_internal.hpp"
 #include "tenzza_primitives_api.h"
@@ -30,6 +31,11 @@
 #include <vector>
 
 namespace tenzza::jit {
+uint64_t EstimateExprStaticDomainBoundWithLiterals(const FusedExprIR &expr,
+                                                   const std::vector<FusedColDesc> &cols,
+                                                   const std::vector<FusedColBounds> &bounds,
+                                                   const FusedAggLiteralPack *literals);
+
 namespace {
 
 using StoreSegDesc = tenzza::storage::internal::FixedCompSegDesc;
@@ -1015,7 +1021,7 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
             ki.is_expr = 1u;
             ki.dtype = ki.expr.output_dtype;
             ki.nullable = 1u;
-            key_static_ndv[k] = EstimateExprStaticDomainBound(ki.expr, ir.cols, col_bounds);
+            key_static_ndv[k] = EstimateExprStaticDomainBoundWithLiterals(ki.expr, ir.cols, col_bounds, &literals);
         } else {
             if (plan->keys[k].col_idx >= input_table->num_cols) return TENZZA_AGG_OK;
             const TenzzaColumnView &cv = input_table->cols[plan->keys[k].col_idx];
@@ -1030,7 +1036,7 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
                 ki.unified_col_idx = ucol;
                 if (col_bounds[ucol].is_dict_card) {
                     const uint64_t card = static_cast<uint64_t>(col_bounds[ucol].dict_max_code) + 2ULL;
-                    if (card <= 65536ULL) key_static_ndv[k] = card;
+                    if (card <= 262144ULL) key_static_ndv[k] = card;
                 }
             } else {
                 if (!IsKeyFixedDType(cv.dtype)) return TENZZA_AGG_OK;
@@ -1045,7 +1051,7 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
                 if (col_bounds[ucol].has_bounds && col_bounds[ucol].max_val >= col_bounds[ucol].min_val) {
                     const uint64_t sp = static_cast<uint64_t>(col_bounds[ucol].max_val) -
                                         static_cast<uint64_t>(col_bounds[ucol].min_val) + 1ULL;
-                    if (sp <= 65536ULL) key_static_ndv[k] = sp;
+                    if (sp <= 262144ULL) key_static_ndv[k] = sp;
                 } else if (ki.dtype == TENZZA_DTYPE_BOOL) {
                     key_static_ndv[k] = 2ULL;
                 } else if (ki.dtype == TENZZA_DTYPE_I8 || ki.dtype == TENZZA_DTYPE_U8) {
@@ -1141,6 +1147,20 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
     uint32_t *d_ext_ovf =
         fused_expr_or_null ? fused_expr_or_null->d_overflow_flag_or_null : nullptr;
 
+    // Hardware-parameterized L2/VRAM target HT cap: 75% of device L2 cache (up to 524,288 slots).
+    const bool is_128 = (ir.key_is_128 != 0u);
+    const uint64_t l2_target = (prof.l2_cache_bytes * 3ULL) / 4ULL;
+    const uint64_t bps = (is_128 ? 24ULL : 12ULL) + EstimateModeBSoaBytesPerSlot(ir);
+    uint64_t max_ht_cap = PrevPow2(std::max<uint64_t>(65536ULL, l2_target / std::max<uint64_t>(16ULL, bps)));
+    max_ht_cap = std::clamp<uint64_t>(max_ht_cap, 65536ULL, 524288ULL);
+    if (plan->vram_budget_bytes > 0ULL) {
+        const uint64_t budget_slots = plan->vram_budget_bytes / std::max<uint64_t>(16ULL, bps);
+        if (budget_slots < max_ht_cap) {
+            max_ht_cap = (budget_slots >= 65536ULL) ? PrevPow2(budget_slots) : 65536ULL;
+        }
+    }
+    const uint64_t max_b3_ndv = std::max<uint64_t>(65536ULL, max_ht_cap / 2ULL);
+
     // Route Mode A0 vs Mode B1/B2/B3 + Lane Refill decision + structural signature.
     uint64_t est_ndv = 0ULL;
     if (plan->num_keys == 0u) {
@@ -1153,8 +1173,8 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
             uint64_t static_ndv = 1ULL;
             bool static_ok = true;
             for (uint32_t k = 0u; k < plan->num_keys; ++k) {
-                if (key_static_ndv[k] == 0ULL || key_static_ndv[k] > 65536ULL ||
-                    static_ndv > 65536ULL / key_static_ndv[k]) {
+                if (key_static_ndv[k] == 0ULL || key_static_ndv[k] > max_b3_ndv ||
+                    static_ndv > max_b3_ndv / key_static_ndv[k]) {
                     static_ok = false;
                     break;
                 }
@@ -1166,10 +1186,10 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
             for (uint32_t k = 0u; k < plan->num_keys; ++k) {
                 if (ir.keys[k].is_expr != 0u) all_plain_keys = false;
             }
-            if (static_ndv > 0ULL && static_ndv <= 65536ULL) {
+            if (static_ndv > 0ULL && static_ndv <= max_b3_ndv) {
                 est_ndv = (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(static_ndv, plan->ndv_hint) : static_ndv;
                 est_ndv = std::min<uint64_t>(est_ndv, std::max<uint64_t>(1ULL, rows));
-            } else if (plan->ndv_hint > 0ULL && plan->ndv_hint <= 65536ULL) {
+            } else if (plan->ndv_hint > 0ULL && plan->ndv_hint <= max_b3_ndv) {
                 est_ndv = std::min<uint64_t>(plan->ndv_hint, std::max<uint64_t>(1ULL, rows));
             } else if (all_plain_keys && rows > 0ULL) {
                 const auto samp = SamplePlainKeysNdv(
@@ -1178,11 +1198,11 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
                 est_ndv = std::min<uint64_t>(samp.est_ndv, std::max<uint64_t>(1ULL, rows));
             } else if (!all_plain_keys) {
                 if (plan->ndv_hint > 524288ULL) return TENZZA_AGG_OK;
-                est_ndv = (plan->ndv_hint > 65536ULL) ? 65536ULL : 0ULL;
+                est_ndv = (plan->ndv_hint > max_b3_ndv) ? max_b3_ndv : 0ULL;
             } else {
                 est_ndv = 1ULL;
             }
-            if (est_ndv > 65536ULL) return TENZZA_AGG_OK;
+            if (est_ndv > max_b3_ndv) return TENZZA_AGG_OK;
         }
         // Check preliminary layout & lane refill jointly so SMEM cap accounts for LaneRefillSmem.
         ir.use_lane_refill = 0u;
@@ -1380,15 +1400,8 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
         return TENZZA_AGG_OK;
     }
 
-    const bool is_128 = (ir.key_is_128 != 0u);
     const bool need_null_sent = (ir.key_pack.single_direct != 0u && ir.key_has_nulls != 0u);
     const uint32_t extra_slots = is_128 ? 0u : (need_null_sent ? 2u : 1u);
-
-    // Hardware-parameterized L2 target HT cap: 75% of device L2 cache!
-    const uint64_t l2_target = (prof.l2_cache_bytes * 3ULL) / 4ULL;
-    const uint64_t bps = (is_128 ? 24ULL : 12ULL) + EstimateModeBSoaBytesPerSlot(ir);
-    uint64_t max_ht_cap = PrevPow2(std::max<uint64_t>(65536ULL, l2_target / std::max<uint64_t>(16ULL, bps)));
-    max_ht_cap = std::clamp<uint64_t>(max_ht_cap, 65536ULL, 524288ULL);
 
     const bool reuse_shared_ht = (shared_ht_or_null != nullptr && shared_ht_or_null->initialized);
     uint64_t ht_cap = reuse_shared_ht ? shared_ht_or_null->ht_cap : 32768ULL;
@@ -1682,17 +1695,44 @@ TenzzaAggStatus TryRunE5FusedAgg(
     if (!out_handled) return TENZZA_AGG_ERR_INVALID_ARG;
     *out_handled = false;
 
-    if (!fused_plan || IsFusedAggJitDisabledByEnv() || !RtcAvailable()) return TENZZA_AGG_OK;
+    if (!fused_plan || tenzza::runtime::IsSpecializationsDisabledEffective(nullptr) || !RtcAvailable()) {
+        return TENZZA_AGG_OK;
+    }
     const TenzzaTableDesc *input_table = fused_plan->input_table;
     const TenzzaAggPlanDesc *plan = fused_plan->plan;
     const TenzzaAggFusedExprInput *fused_expr = fused_plan->fused_expr_or_null;
     if (!input_table || !plan || !result_inout || !plan->aggs || !result_inout->out_agg_cols) {
         return TENZZA_AGG_OK;
     }
-    if (plan->has_limit != 0u || plan->num_keys > kFusedMaxGroupedKeys || plan->num_aggs == 0u) {
+    if (plan->has_limit != 0u || plan->num_keys > kFusedMaxGroupedKeys || plan->num_aggs == 0u ||
+        (plan->num_keys > 0u && !plan->keys)) {
         return TENZZA_AGG_OK;
     }
     if (fused_expr != nullptr && fused_expr->flags != 0u) return TENZZA_AGG_OK;
+    if (fused_expr != nullptr && fused_expr->filter_prog_or_null != nullptr &&
+        tenzza::runtime::IsSpecializationsDisabledEffective(fused_expr->filter_prog_or_null)) {
+        return TENZZA_AGG_OK;
+    }
+    for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+        const TenzzaExprProgramDesc *kp =
+            (fused_expr != nullptr && fused_expr->key_progs_or_null != nullptr &&
+             fused_expr->key_progs_or_null[k] != nullptr)
+                ? fused_expr->key_progs_or_null[k]
+                : (plan->keys[k].is_expr != 0u ? plan->keys[k].expr_program_or_null : nullptr);
+        if (kp != nullptr && tenzza::runtime::IsSpecializationsDisabledEffective(kp)) {
+            return TENZZA_AGG_OK;
+        }
+    }
+    for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+        const TenzzaExprProgramDesc *ap =
+            (fused_expr != nullptr && fused_expr->agg_progs_or_null != nullptr &&
+             fused_expr->agg_progs_or_null[a] != nullptr)
+                ? fused_expr->agg_progs_or_null[a]
+                : (plan->aggs[a].has_expr_input != 0u ? plan->aggs[a].expr_input_or_null : nullptr);
+        if (ap != nullptr && tenzza::runtime::IsSpecializationsDisabledEffective(ap)) {
+            return TENZZA_AGG_OK;
+        }
+    }
 
     const uint64_t rows = input_table->row_count;
     if (rows < FusedAggMinRowsThreshold() || rows >= static_cast<uint64_t>(detail::kFusedEmptyRow)) {
@@ -1862,7 +1902,9 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     if (!out_handled) return TENZZA_EXPR_ERR_INVALID_ARG;
     *out_handled = false;
 
-    if (IsFusedAggJitDisabledByEnv() || !RtcAvailable()) return TENZZA_EXPR_OK;
+    if (tenzza::runtime::IsSpecializationsDisabledEffective(prog) || !RtcAvailable()) {
+        return TENZZA_EXPR_OK;
+    }
     if (!prog || !dst_bits) return TENZZA_EXPR_OK;
     if (num_cols > 0u && !cols) return TENZZA_EXPR_OK;
     if (prog->collation_is_non_binary != 0u || prog->output_dtype != TENZZA_DTYPE_BOOL) {

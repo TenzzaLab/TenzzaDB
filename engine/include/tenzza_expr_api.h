@@ -18,7 +18,9 @@ extern "C" {
 
 #define TENZZA_EXPR_ABI_VERSION 1u
 #define TENZZA_EXPR_OPCODE_COUNT 87u
-#define TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS (1u << 0)
+#define TENZZA_EXPR_FLAG_USES_INT128             (1u << 0)
+#define TENZZA_EXPR_FLAG_PRODUCES_VARCHAR        (1u << 1)
+#define TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS (1u << 2)
 #define TENZZA_EXPR_MAX_PROGRAM_BYTES 2048u
 #define TENZZA_EXPR_MAX_INSTRUCTIONS 64u
 #define TENZZA_EXPR_MAX_REGISTERS 16u
@@ -165,7 +167,7 @@ typedef struct TenzzaExprProgramDesc {
     uint8_t num_string_lits;
     uint8_t collation_is_non_binary; /* non-zero = fail closed */
     uint32_t string_pool_bytes;
-    uint32_t flags;                  /* bit 0: uses INT128/DECIMAL128, bit 1: produces VARCHAR */
+    uint32_t flags;                  /* bit 0: USES_INT128, bit 1: PRODUCES_VARCHAR, bit 2: DISABLE_SPECIALIZATIONS */
     TenzzaExprStringLit string_lits[TENZZA_EXPR_MAX_CONST_STRINGS]; /* 64 bytes */
     uint8_t string_pool[TENZZA_EXPR_CONST_STRING_POOL_BYTES];       /* 256 bytes */
     TenzzaExprInstr instructions[TENZZA_EXPR_MAX_INSTRUCTIONS];     /* 1,536 bytes */

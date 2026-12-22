@@ -61,6 +61,41 @@ bool numeric(int type) {
     return (type >= TENZZA_DTYPE_I8 && type <= TENZZA_DTYPE_BOOL) || type == TENZZA_DTYPE_I128;
 }
 
+bool aggSpecializationsDisabled(const TenzzaAggPlanDesc &plan,
+                                const TenzzaAggFusedExprInput *fusion) {
+    if (m8::specializationsDisabled()) return true;
+    if (fusion) {
+        if (m8::specializationsDisabled(fusion->filter_prog_or_null)) return true;
+        if (fusion->key_progs_or_null && plan.num_keys <= TENZZA_AGG_MAX_KEYS) {
+            for (U32 k = 0; k < plan.num_keys; ++k) {
+                if (m8::specializationsDisabled(fusion->key_progs_or_null[k])) return true;
+            }
+        }
+        if (fusion->agg_progs_or_null && plan.num_aggs <= TENZZA_AGG_MAX_AGGS) {
+            for (U32 a = 0; a < plan.num_aggs; ++a) {
+                if (m8::specializationsDisabled(fusion->agg_progs_or_null[a])) return true;
+            }
+        }
+    }
+    if (plan.keys && plan.num_keys <= TENZZA_AGG_MAX_KEYS) {
+        for (U32 k = 0; k < plan.num_keys; ++k) {
+            if (plan.keys[k].is_expr &&
+                m8::specializationsDisabled(plan.keys[k].expr_program_or_null)) {
+                return true;
+            }
+        }
+    }
+    if (plan.aggs && plan.num_aggs <= TENZZA_AGG_MAX_AGGS) {
+        for (U32 a = 0; a < plan.num_aggs; ++a) {
+            if (plan.aggs[a].has_expr_input &&
+                m8::specializationsDisabled(plan.aggs[a].expr_input_or_null)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool compatible(int op, int src, int dst) {
     bool fp = src == TENZZA_DTYPE_F32 || src == TENZZA_DTYPE_F64;
     switch (op) {
@@ -2002,10 +2037,11 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
     }
     table.cols = columns.data();
     table.num_cols = U32(columns.size());
-    if (!work.num_keys) {
+    const bool disableSpec = aggSpecializationsDisabled(work, fusion);
+    if (!disableSpec && !work.num_keys) {
         int jrc = m8::jitEvalFusedAggUngrouped(table, work, fusion, nullptr, 0u, *out);
         if (jrc <= 0) return jrc;
-    } else if (work.num_keys <= 4u && !work.has_limit) {
+    } else if (!disableSpec && work.num_keys <= 4u && !work.has_limit) {
         bool anySub = false;
         for (U32 k = 0; k < work.num_keys; ++k) {
             if (work.keys[k].col_idx < isCanonDictKey.size() && isCanonDictKey[work.keys[k].col_idx]) anySub = true;
@@ -2161,11 +2197,12 @@ extern "C" int32_t tenzza_agg_eval_fused_sip(const TenzzaTableDesc *input,
     }
     if (sip_key_col_idx >= input->num_cols) return invalid;
 
+    const bool disableSpec = aggSpecializationsDisabled(*plan, fusion);
     // Fast path: single-pass Metal 4 JIT with inline SIP Bloom probe
-    if (!plan->num_keys) {
+    if (!disableSpec && !plan->num_keys) {
         int jrc = m8::jitEvalFusedAggUngrouped(*input, *plan, fusion, sip_bloom_or_null, sip_key_col_idx, *out);
         if (jrc <= 0) return jrc;
-    } else if (plan->num_keys <= 4u && !plan->has_limit) {
+    } else if (!disableSpec && plan->num_keys <= 4u && !plan->has_limit) {
         int jrc = m8::jitEvalFusedAggGrouped(*input, *plan, fusion, sip_bloom_or_null, sip_key_col_idx, *out);
         if (jrc <= 0) return jrc;
     }

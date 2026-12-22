@@ -1501,6 +1501,10 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
         eff_prog.output_dtype <= TENZZA_DTYPE_BOOL && inputs_tiny_ok &&
         ((eff_prog.flags & 3u) == 0u);
 
+    if (state.disable_specializations) {
+        eff_prog.flags |= TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS;
+    }
+
     auto invoke_vm = [&]() -> int32_t {
         if (use_e4) {
             return api.expr_eval_microtile(

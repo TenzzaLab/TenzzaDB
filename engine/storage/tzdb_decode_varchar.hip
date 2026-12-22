@@ -573,57 +573,68 @@ __device__ __forceinline__ void DevPackTile1024ToBitpacked(const uint32_t *s_cod
 __global__ void BatchDecodeVarcharByteSplitCodesKernel(
     const VarcharBatchJob *jobs, uint32_t num_jobs, uint32_t total_row_tiles,
     const uint8_t *inner_base, uint32_t *d_codes, uint32_t *d_weights, uint32_t *d_err) {
+    struct alignas(16) DecodeTileMeta {
+        uint32_t job_idx;
+        uint32_t local_tile;
+        uint32_t code_bytes;
+        uint32_t dict_entries;
+        uint64_t off_codes;
+        uint32_t status;
+        uint32_t pad;
+    };
+    struct alignas(16) HotCodeSlot {
+        uint32_t code;
+        uint32_t pad[3];
+    };
     __shared__ uint32_t s_codes[kDecodeTileRows];
     __shared__ uint32_t s_hist[kBlockThreads];
     __shared__ uint32_t s_hot_cnt[kBlockThreads];
-    __shared__ uint32_t s_hot_code;
-    __shared__ uint32_t s_job_idx;
-    __shared__ uint32_t s_local_tile;
-    __shared__ uint32_t s_code_bytes;
-    __shared__ uint32_t s_dict_entries;
-    __shared__ uint64_t s_off_codes;
-    __shared__ uint32_t s_status;
+    // Isolate phase-2-written s_hot from phase-1 read-only s_meta so 128-bit
+    // vectorized SMEM loads of s_meta cannot alias s_hot across warps.
+    __shared__ DecodeTileMeta s_meta;
+    __shared__ HotCodeSlot s_hot;
     const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
 
     for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_row_tiles;
          tile_id += static_cast<uint32_t>(gridDim.x)) {
         if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
         if (tx == 0u) {
-            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
-            const VarcharBatchJob &job = jobs[s_job_idx];
+            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_meta.job_idx, s_meta.local_tile);
+            const VarcharBatchJob &job = jobs[s_meta.job_idx];
             TzdbInnerVarcharDictSubstreamHeader sh{};
             const uint32_t st = DevValidateDictSubstreamHdr(job, inner_base + job.in_off, sh);
-            s_status = st;
+            s_meta.status = st;
             if (st == 0u) {
-                s_code_bytes = sh.code_bytes;
-                s_dict_entries = sh.dict_entries;
+                s_meta.code_bytes = sh.code_bytes;
+                s_meta.dict_entries = sh.dict_entries;
                 const uint64_t ends_padded = (static_cast<uint64_t>(sh.ends_bytes) + 7ULL) & ~7ULL;
                 const uint64_t mid_padded =
                     (sh.ends_mode == 2u)
                         ? ((static_cast<uint64_t>(sh.fc_stream_bytes) + 7ULL) & ~7ULL)
                         : ((static_cast<uint64_t>(sh.total_dict_bytes) + 7ULL) & ~7ULL);
-                s_off_codes = static_cast<uint64_t>(sizeof(sh)) + ends_padded + mid_padded;
+                s_meta.off_codes = static_cast<uint64_t>(sizeof(sh)) + ends_padded + mid_padded;
             }
-            s_hot_code = 0xFFFFFFFFu;
+            s_hot.code = 0xFFFFFFFFu;
         }
         if (d_weights != nullptr) {
             s_hist[tx] = 0u;
             s_hot_cnt[tx] = 0u;
         }
         __syncthreads();
-        if (s_status != 0u) continue;
+        if (s_meta.status != 0u) continue;
 
-        const VarcharBatchJob job = jobs[s_job_idx];
+        const VarcharBatchJob job = jobs[s_meta.job_idx];
         const bool bitpacked = ((job.flags & 0x200u) != 0u);
         const uint32_t dst_bw = (job.flags >> 16u) & 0x3Fu;
         const bool pack_smem = (bitpacked && dst_bw > 0u && dst_bw < 32u);
-        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t local_tile = s_meta.local_tile;
+        const uint32_t r_begin = local_tile * kDecodeTileRows;
         const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
                                    ? (r_begin + kDecodeTileRows)
                                    : job.row_count;
-        const uint8_t *code_planes = inner_base + job.in_off + s_off_codes;
-        const uint32_t code_bytes = s_code_bytes;
-        const uint32_t dict_entries = s_dict_entries;
+        const uint8_t *code_planes = inner_base + job.in_off + s_meta.off_codes;
+        const uint32_t code_bytes = s_meta.code_bytes;
+        const uint32_t dict_entries = s_meta.dict_entries;
         uint32_t *rg_codes = d_codes + job.codes_off;
         uint32_t *rg_weights = d_weights ? (d_weights + job.dict_ends_off) : nullptr;
 
@@ -658,7 +669,7 @@ __global__ void BatchDecodeVarcharByteSplitCodesKernel(
                     }
                     v_reg[k] = true;
                     c_reg[k] = code;
-                    if (k == 0u && tx == 0u) s_hot_code = code;
+                    if (k == 0u && tx == 0u && rg_weights != nullptr) s_hot.code = code;
                 }
             } else {
                 v_reg[k] = false;
@@ -672,11 +683,11 @@ __global__ void BatchDecodeVarcharByteSplitCodesKernel(
         if (pack_smem) {
             DevPackTile1024ToBitpacked(
                 s_codes, r_end - r_begin, dst_bw, tx,
-                rg_codes + static_cast<size_t>(s_local_tile) * 32u * static_cast<size_t>(dst_bw));
+                rg_codes + static_cast<size_t>(local_tile) * 32u * static_cast<size_t>(dst_bw));
         }
 
         if (rg_weights != nullptr) {
-            const uint32_t hot = s_hot_code;
+            const uint32_t hot = s_hot.code;
             uint32_t local_hot = 0u;
             #pragma unroll
             for (uint32_t k = 0u; k < 4u; ++k) {
@@ -1080,33 +1091,43 @@ __global__ void BatchDecodeVarcharFcCodesKernel(const VarcharBatchJob *jobs, uin
                                                 uint32_t total_row_tiles, const uint8_t *inner_base,
                                                 uint32_t *d_codes, uint32_t *d_weights,
                                                 uint32_t *d_err) {
+    struct alignas(16) DecodeTileMeta {
+        uint32_t job_idx;
+        uint32_t local_tile;
+        uint32_t bit_width;
+        uint32_t dict_entries;
+        uint64_t off_codes;
+        uint32_t status;
+        uint32_t pad;
+    };
+    struct alignas(16) HotCodeSlot {
+        uint32_t code;
+        uint32_t pad[3];
+    };
     __shared__ uint32_t s_codes[kDecodeTileRows];
     __shared__ uint32_t s_hist[kBlockThreads];
     __shared__ uint32_t s_hot_cnt[kBlockThreads];
-    __shared__ uint32_t s_hot_code;
-    __shared__ uint32_t s_job_idx;
-    __shared__ uint32_t s_local_tile;
-    __shared__ uint32_t s_bit_width;
-    __shared__ uint32_t s_dict_entries;
-    __shared__ uint64_t s_off_codes;
-    __shared__ uint32_t s_status;
+    // Isolate phase-2-written s_hot from phase-1 read-only s_meta so 128-bit
+    // vectorized SMEM loads of s_meta cannot alias s_hot across warps.
+    __shared__ DecodeTileMeta s_meta;
+    __shared__ HotCodeSlot s_hot;
     const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
 
     for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_row_tiles;
          tile_id += static_cast<uint32_t>(gridDim.x)) {
         if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
         if (tx == 0u) {
-            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
-            const VarcharBatchJob &job = jobs[s_job_idx];
-            s_status = 0u;
-            s_hot_code = 0xFFFFFFFFu;
+            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_meta.job_idx, s_meta.local_tile);
+            const VarcharBatchJob &job = jobs[s_meta.job_idx];
+            s_meta.status = 0u;
+            s_hot.code = 0xFFFFFFFFu;
             if (job.in_len < sizeof(TzdbInnerVarcharFcDictHeader)) {
-                s_status = 1u;
+                s_meta.status = 1u;
             } else {
                 TzdbInnerVarcharFcDictHeader fh{};
                 __builtin_memcpy(&fh, inner_base + job.in_off, sizeof(fh));
                 if (fh.dict_entries == 0u || fh.restart_interval == 0u || fh.bit_width > 32u) {
-                    s_status = 1u;
+                    s_meta.status = 1u;
                 } else {
                     const uint32_t ng =
                         (fh.dict_entries + fh.restart_interval - 1u) / fh.restart_interval;
@@ -1116,16 +1137,16 @@ __global__ void BatchDecodeVarcharFcCodesKernel(const VarcharBatchJob *jobs, uin
                     if (off_codes + static_cast<uint64_t>(fh.codes_bytes) >
                             static_cast<uint64_t>(job.in_len) ||
                         fh.codes_bytes < DevBitpackBytesU32(job.row_count, fh.bit_width)) {
-                        s_status = 1u;
+                        s_meta.status = 1u;
                     } else if ((job.flags & 0x100u) != 0u &&
                                (fh.dict_entries != job.dict_entries ||
                                 fh.total_dict_bytes != job.bytes_len ||
                                 fh.restart_interval != TZDB_FC_RESTART_INTERVAL)) {
-                        s_status = 2u;
+                        s_meta.status = 2u;
                     } else {
-                        s_bit_width = fh.bit_width;
-                        s_dict_entries = fh.dict_entries;
-                        s_off_codes = off_codes;
+                        s_meta.bit_width = fh.bit_width;
+                        s_meta.dict_entries = fh.dict_entries;
+                        s_meta.off_codes = off_codes;
                     }
                 }
             }
@@ -1135,19 +1156,20 @@ __global__ void BatchDecodeVarcharFcCodesKernel(const VarcharBatchJob *jobs, uin
             s_hot_cnt[tx] = 0u;
         }
         __syncthreads();
-        if (s_status != 0u) continue;
+        if (s_meta.status != 0u) continue;
 
-        const VarcharBatchJob job = jobs[s_job_idx];
+        const VarcharBatchJob job = jobs[s_meta.job_idx];
         const bool bitpacked = ((job.flags & 0x200u) != 0u);
         const uint32_t dst_bw = (job.flags >> 16u) & 0x3Fu;
         const bool pack_smem = (bitpacked && dst_bw > 0u && dst_bw < 32u);
-        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t local_tile = s_meta.local_tile;
+        const uint32_t r_begin = local_tile * kDecodeTileRows;
         const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
                                    ? (r_begin + kDecodeTileRows)
                                    : job.row_count;
-        const uint8_t *packed_codes = inner_base + job.in_off + s_off_codes;
-        const uint32_t bw = s_bit_width;
-        const uint32_t dict_entries = s_dict_entries;
+        const uint8_t *packed_codes = inner_base + job.in_off + s_meta.off_codes;
+        const uint32_t bw = s_meta.bit_width;
+        const uint32_t dict_entries = s_meta.dict_entries;
         uint32_t *rg_codes = d_codes + job.codes_off;
         uint32_t *rg_weights = d_weights ? (d_weights + job.dict_ends_off) : nullptr;
 
@@ -1172,7 +1194,7 @@ __global__ void BatchDecodeVarcharFcCodesKernel(const VarcharBatchJob *jobs, uin
                     }
                     v_reg[k] = true;
                     c_reg[k] = code;
-                    if (k == 0u && tx == 0u) s_hot_code = code;
+                    if (k == 0u && tx == 0u && rg_weights != nullptr) s_hot.code = code;
                 }
             } else {
                 v_reg[k] = false;
@@ -1186,11 +1208,11 @@ __global__ void BatchDecodeVarcharFcCodesKernel(const VarcharBatchJob *jobs, uin
         if (pack_smem) {
             DevPackTile1024ToBitpacked(
                 s_codes, r_end - r_begin, dst_bw, tx,
-                rg_codes + static_cast<size_t>(s_local_tile) * 32u * static_cast<size_t>(dst_bw));
+                rg_codes + static_cast<size_t>(local_tile) * 32u * static_cast<size_t>(dst_bw));
         }
 
         if (rg_weights != nullptr) {
-            const uint32_t hot = s_hot_code;
+            const uint32_t hot = s_hot.code;
             uint32_t local_hot = 0u;
             #pragma unroll
             for (uint32_t k = 0u; k < 4u; ++k) {

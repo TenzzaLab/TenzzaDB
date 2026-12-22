@@ -201,6 +201,14 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
     state.table.cancel_token_destroy = ResolveSym<decltype(state.table.cancel_token_destroy)>(
         loaded, "tenzza_cancel_token_destroy");
 
+    // Runtime native specialization policy (2 optional symbols)
+    state.table.runtime_set_disable_specializations_thread =
+        ResolveSym<decltype(state.table.runtime_set_disable_specializations_thread)>(
+            loaded, "tenzza_runtime_set_disable_specializations_thread");
+    state.table.runtime_get_disable_specializations_thread =
+        ResolveSym<decltype(state.table.runtime_get_disable_specializations_thread)>(
+            loaded, "tenzza_runtime_get_disable_specializations_thread");
+
     // M3 VRAM-Aware GpuAdmissionGate (3 symbols)
     state.table.admission_acquire = ResolveSym<decltype(state.table.admission_acquire)>(
         loaded, "tenzza_admission_acquire");

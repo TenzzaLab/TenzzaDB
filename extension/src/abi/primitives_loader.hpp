@@ -132,6 +132,12 @@ struct PrimitivesApiTable {
     decltype(&tenzza_cancel_token_bind_thread) cancel_token_bind_thread;
     decltype(&tenzza_cancel_token_destroy) cancel_token_destroy;
 
+    // Runtime native specialization policy (2 optional symbols)
+    decltype(&tenzza_runtime_set_disable_specializations_thread)
+        runtime_set_disable_specializations_thread;
+    decltype(&tenzza_runtime_get_disable_specializations_thread)
+        runtime_get_disable_specializations_thread;
+
     // M3 VRAM-Aware GpuAdmissionGate (3 symbols)
     decltype(&tenzza_admission_acquire) admission_acquire;
     decltype(&tenzza_admission_release) admission_release;
@@ -207,6 +213,8 @@ struct PrimitivesApiTable {
           cancel_token_device_flag(nullptr),
           cancel_token_bind_thread(nullptr),
           cancel_token_destroy(nullptr),
+          runtime_set_disable_specializations_thread(nullptr),
+          runtime_get_disable_specializations_thread(nullptr),
           admission_acquire(nullptr),
           admission_release(nullptr),
           admission_stats(nullptr),

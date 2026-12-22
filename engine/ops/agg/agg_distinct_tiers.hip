@@ -1517,6 +1517,141 @@ int32_t TryComputeDistinctDirectFixed64InlineKey(
 // 3-Tier COUNT(DISTINCT) Orchestrator
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Converts verified column [mn, mx] integer bounds into exact EncodeTotalOrderKey64Fixed
+// order-key bounds [min_ord_out, max_ord_out] with zero signed/unsigned wraparound or overflow.
+bool TryEncodeExactIntDomainOrd(int32_t dtype, int64_t mn, int64_t mx, uint64_t &min_ord_out,
+                                uint64_t &max_ord_out) {
+    if (mn > mx) return false;
+    switch (dtype) {
+    case TENZZA_DTYPE_BOOL:
+        min_ord_out = 0ULL;
+        max_ord_out = 1ULL;
+        return true;
+    case TENZZA_DTYPE_I8:
+        if (mn < -128LL || mx > 127LL) return false;
+        min_ord_out = tenzza::expr::inlined::SignedOrderBits<uint8_t>(mn);
+        max_ord_out = tenzza::expr::inlined::SignedOrderBits<uint8_t>(mx);
+        return min_ord_out <= max_ord_out;
+    case TENZZA_DTYPE_I16:
+        if (mn < -32768LL || mx > 32767LL) return false;
+        min_ord_out = tenzza::expr::inlined::SignedOrderBits<uint16_t>(mn);
+        max_ord_out = tenzza::expr::inlined::SignedOrderBits<uint16_t>(mx);
+        return min_ord_out <= max_ord_out;
+    case TENZZA_DTYPE_I32:
+        if (mn < static_cast<int64_t>(INT32_MIN) || mx > static_cast<int64_t>(INT32_MAX)) {
+            return false;
+        }
+        min_ord_out = tenzza::expr::inlined::SignedOrderBits<uint32_t>(mn);
+        max_ord_out = tenzza::expr::inlined::SignedOrderBits<uint32_t>(mx);
+        return min_ord_out <= max_ord_out;
+    case TENZZA_DTYPE_I64:
+        min_ord_out = tenzza::expr::inlined::SignedOrderBits<uint64_t>(mn);
+        max_ord_out = tenzza::expr::inlined::SignedOrderBits<uint64_t>(mx);
+        return min_ord_out <= max_ord_out;
+    case TENZZA_DTYPE_U8:
+        if (mn < 0LL || mx > 255LL) return false;
+        min_ord_out = static_cast<uint64_t>(mn);
+        max_ord_out = static_cast<uint64_t>(mx);
+        return true;
+    case TENZZA_DTYPE_U16:
+        if (mn < 0LL || mx > 65535LL) return false;
+        min_ord_out = static_cast<uint64_t>(mn);
+        max_ord_out = static_cast<uint64_t>(mx);
+        return true;
+    case TENZZA_DTYPE_U32:
+        if (mn < 0LL || mx > 0xFFFFFFFFLL) return false;
+        min_ord_out = static_cast<uint64_t>(mn);
+        max_ord_out = static_cast<uint64_t>(mx);
+        return true;
+    case TENZZA_DTYPE_U64:
+        if (mn < 0LL) return false;
+        min_ord_out = static_cast<uint64_t>(mn);
+        max_ord_out = static_cast<uint64_t>(mx);
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Resolves exact column-wide order-key domain [min_ord, max_ord] from resident GpuFixedCompCol /
+// GpuFixedCol metadata (or BOOL type domain) to short-circuit DistinctFindIntDomainKernel.
+bool TryLookupResidentIntDomainOrd(const GaggAggDesc &agg, uint64_t &min_ord_out,
+                                   uint64_t &max_ord_out, bool &all_null_out,
+                                   uint64_t &col_rows_out) {
+    min_ord_out = 0ULL;
+    max_ord_out = 0ULL;
+    all_null_out = false;
+    col_rows_out = 0ULL;
+    if (agg.val_transform != TENZZA_AGG_VAL_IDENTITY ||
+        agg.val_col.val_transform != TENZZA_AGG_VAL_IDENTITY ||
+        agg.val_col.is_flex_varchar != 0u) {
+        return false;
+    }
+    if (agg.val_col.dtype == TENZZA_DTYPE_BOOL) {
+        min_ord_out = 0ULL;
+        max_ord_out = 1ULL;
+        col_rows_out = agg.val_col.row_count;
+        return true;
+    }
+    if (agg.val_col.fixed_width == 0u || agg.val_col.data == nullptr ||
+        !IsIntegerDType(agg.val_col.dtype)) {
+        return false;
+    }
+    auto &store = tenzza::storage::internal::Store();
+    tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
+        tenzza::runtime::lock_order::kStoreMu);
+    std::lock_guard<std::mutex> lk(store.mu);
+    for (const auto &kv : store.cols) {
+        const auto &entry = kv.second;
+        if (!entry) continue;
+        if (entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp &&
+            entry->fixed_comp->total_rows >= agg.val_col.row_count &&
+            (entry->fixed_comp->d_payload == agg.val_col.data ||
+             (entry->fixed_comp->lazy_flat &&
+              entry->fixed_comp->lazy_flat->d_data == agg.val_col.data))) {
+            const auto &fc = *entry->fixed_comp;
+            if (fc.num_segs > 0u && fc.h_segs.size() == fc.num_segs) {
+                bool all_null = true;
+                for (const auto &seg : fc.h_segs) {
+                    if (seg.encoding != TENZZA_FIXED_SEG_CONST_ALL_NULL &&
+                        seg.valid_kind != TENZZA_VALID_ALL_NULL) {
+                        all_null = false;
+                        break;
+                    }
+                }
+                if (all_null) {
+                    all_null_out = true;
+                    col_rows_out = fc.total_rows;
+                    return true;
+                }
+            }
+            if (fc.has_minmax &&
+                TryEncodeExactIntDomainOrd(agg.val_col.dtype, fc.min_val, fc.max_val, min_ord_out,
+                                           max_ord_out)) {
+                col_rows_out = fc.total_rows;
+                return true;
+            }
+            return false;
+        }
+        if (entry->layout == TENZZA_COL_FIXED && entry->fixed &&
+            entry->fixed->d_data == agg.val_col.data &&
+            entry->fixed->rows >= agg.val_col.row_count) {
+            const auto &fg = *entry->fixed;
+            if (TryEncodeExactIntDomainOrd(agg.val_col.dtype, fg.min_val, fg.max_val, min_ord_out,
+                                           max_ord_out)) {
+                col_rows_out = fg.rows;
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &agg,
                                       const uint64_t *d_global_filter,
                                       const uint32_t *d_row_ids_or_null,
@@ -1648,51 +1783,84 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         if (ld_rc != TENZZA_AGG_OK || ld_done) return ld_rc;
     }
 
-    // Tier 1: Universal Small-Domain Bitmask (64-bit / 256-bit) & General Dense Bitset
-    // Skip wasted domain scan in AUTO mode only on compressed 8-byte integer columns
-    // (fixed_width == 8 is already proven wider than 32-bit by the column store).
-    const bool skip_auto_bitset_domain =
-        (hint == TENZZA_AGG_DISTINCT_AUTO) && (num_rows >= 65536ULL) &&
-        (agg.val_col.fixed_width == 8u);
-    if (is_int_or_bool && !skip_auto_bitset_domain &&
+    // Tier 1: Universal Small-Domain Bitmask (64-bit / 256-bit) & General Dense Bitset.
+    // Short-circuit the full-column DistinctFindIntDomainKernel scan whenever resident
+    // GpuFixedCompCol / GpuFixedCol metadata (or BOOL type) already provides exact [min_ord, max_ord].
+    if (is_int_or_bool &&
         (hint == TENZZA_AGG_DISTINCT_BITSET || hint == TENZZA_AGG_DISTINCT_AUTO)) {
-        DeviceBuf d_dom;
-        if (!d_dom.Alloc(sizeof(uint64_t) * 2u + sizeof(uint32_t), &tracker)) {
-            return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        }
-        auto *d_min = d_dom.As<uint64_t>();
-        auto *d_max = d_min + 1u;
-        auto *d_any = reinterpret_cast<uint32_t *>(d_min + 2u);
-        if (HipFail(hipMemsetAsync(d_min, 0xFF, sizeof(uint64_t), stream)) ||
-            HipFail(hipMemsetAsync(d_max, 0x00, sizeof(uint64_t) + sizeof(uint32_t), stream))) {
-            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        }
-        const uint32_t grid = std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
-        DistinctFindIntDomainKernel<<<grid, kBlockThreads, 0, stream>>>(
-            agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, d_min, d_max, d_any);
+        const uint64_t max_dom = (hint == TENZZA_AGG_DISTINCT_BITSET) ? 262144ULL : 16384ULL;
         struct DomOut {
             uint64_t min_ord;
             uint64_t max_ord;
             uint32_t has_any;
         };
         DomOut h_dom{};
-        if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(h_meta, d_min, sizeof(uint64_t) * 2u + sizeof(uint32_t),
-                                   hipMemcpyDeviceToHost, stream)) ||
-            !SyncStream(stream)) {
-            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        }
-        std::memcpy(&h_dom.min_ord, h_meta, sizeof(uint64_t));
-        std::memcpy(&h_dom.max_ord, h_meta + sizeof(uint64_t), sizeof(uint64_t));
-        std::memcpy(&h_dom.has_any, h_meta + sizeof(uint64_t) * 2u, sizeof(uint32_t));
-        if (h_dom.has_any == 0u) return TENZZA_AGG_OK;
-        d_dom.Reset();
+        bool have_dom = false;
+        bool skip_tier1 = false;
 
-        const uint64_t diff = h_dom.max_ord - h_dom.min_ord;
+        uint64_t meta_min = 0ULL;
+        uint64_t meta_max = 0ULL;
+        uint64_t meta_col_rows = 0ULL;
+        bool meta_all_null = false;
+        if (TryLookupResidentIntDomainOrd(agg, meta_min, meta_max, meta_all_null, meta_col_rows)) {
+            if (meta_all_null) return TENZZA_AGG_OK;
+            const uint64_t meta_diff = meta_max - meta_min;
+            if (meta_diff < max_dom) {
+                h_dom.min_ord = meta_min;
+                h_dom.max_ord = meta_max;
+                h_dom.has_any = 1u;
+                have_dom = true;
+            } else if (d_global_filter == nullptr && agg.has_filter == 0u &&
+                       d_row_ids_or_null == nullptr && d_row_gids == nullptr &&
+                       meta_col_rows == num_rows) {
+                skip_tier1 = true;
+            }
+        }
+        if (!have_dom && !skip_tier1) {
+            // Skip wasted domain scan in AUTO mode only on compressed 8-byte integer columns
+            // (fixed_width == 8 is already proven wider than 32-bit by the column store).
+            const bool skip_auto_bitset_domain =
+                (hint == TENZZA_AGG_DISTINCT_AUTO) && (num_rows >= 65536ULL) &&
+                (agg.val_col.fixed_width == 8u);
+            if (skip_auto_bitset_domain) {
+                skip_tier1 = true;
+            }
+        }
+        if (!have_dom && !skip_tier1) {
+            DeviceBuf d_dom;
+            if (!d_dom.Alloc(sizeof(uint64_t) * 2u + sizeof(uint32_t), &tracker)) {
+                return TENZZA_AGG_ERR_DEVICE_ALLOC;
+            }
+            auto *d_min = d_dom.As<uint64_t>();
+            auto *d_max = d_min + 1u;
+            auto *d_any = reinterpret_cast<uint32_t *>(d_min + 2u);
+            if (HipFail(hipMemsetAsync(d_min, 0xFF, sizeof(uint64_t), stream)) ||
+                HipFail(hipMemsetAsync(d_max, 0x00, sizeof(uint64_t) + sizeof(uint32_t), stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            const uint32_t grid =
+                std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+            DistinctFindIntDomainKernel<<<grid, kBlockThreads, 0, stream>>>(
+                agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, d_min, d_max, d_any);
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(h_meta, d_min, sizeof(uint64_t) * 2u + sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                !SyncStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            std::memcpy(&h_dom.min_ord, h_meta, sizeof(uint64_t));
+            std::memcpy(&h_dom.max_ord, h_meta + sizeof(uint64_t), sizeof(uint64_t));
+            std::memcpy(&h_dom.has_any, h_meta + sizeof(uint64_t) * 2u, sizeof(uint32_t));
+            if (h_dom.has_any == 0u) return TENZZA_AGG_OK;
+            d_dom.Reset();
+            have_dom = true;
+        }
+
+        const uint64_t diff = have_dom ? (h_dom.max_ord - h_dom.min_ord) : UINT64_MAX;
         // Universal 64-bit (span <= 63) & 256-bit (span <= 255) coalesced atomicOr bitmask paths:
         // handles arbitrary group counts (including tens of millions of groups) in 1 coalesced scan
         // + 1 __popcll finalize without radix partitioning or hash tables.
-        if (diff <= 255ULL && num_groups <= static_cast<uint64_t>(kInvalidGroupId)) {
+        if (have_dom && diff <= 255ULL && num_groups <= static_cast<uint64_t>(kInvalidGroupId)) {
             const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
             size_t free_b = 0u;
             size_t total_b = 0u;
@@ -1777,10 +1945,9 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
             }
         }
 
-        const uint64_t max_dom = (hint == TENZZA_AGG_DISTINCT_BITSET) ? 262144ULL : 16384ULL;
         const uint64_t max_bytes =
             (hint == TENZZA_AGG_DISTINCT_BITSET) ? (64ULL << 20) : (8ULL << 20);
-        if (diff < max_dom) {
+        if (have_dom && diff < max_dom) {
             const uint64_t domain = diff + 1ULL;
             const uint64_t wpg = (domain + 31ULL) >> 5u;
             size_t bit_bytes = 0u;

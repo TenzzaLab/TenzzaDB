@@ -1550,6 +1550,9 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
 
         if (cur_mode == MODE_NONE) {
             DeviceBuffer direct_bits;
+            uint64_t direct_pop = 0ULL;
+            bool have_direct_pop = false;
+            const bool want_stage0_pop = !(is_last && skip_final_popcnt);
             if (try_eval_unit_empty_bitmask(u, direct_bits)) {
                 cur_bits = std::move(direct_bits);
             } else if (u.has_fused_str_ops &&
@@ -1559,7 +1562,9 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                 cur_bits = std::move(direct_bits);
             } else if (!u.touches_varchar &&
                        pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(
-                           state, input, u.preds, site, direct_bits)) {
+                           state, input, u.preds, site, direct_bits, nullptr,
+                           want_stage0_pop ? &direct_pop : nullptr,
+                           want_stage0_pop ? &have_direct_pop : nullptr)) {
                 cur_bits = std::move(direct_bits);
             } else {
                 DeviceColumn mask = eval_unit_on_table(input, u);
@@ -1635,7 +1640,10 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                 have_cur_surv = false;
                 continue;
             }
-            if (TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+            if (have_direct_pop || TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+                if (have_direct_pop) {
+                    cur_surv = direct_pop;
+                }
                 have_cur_surv = true;
                 if (cur_surv == 0ULL) {
                     result.handled = true;
@@ -1818,26 +1826,33 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                     continue;
                 }
                 if (!u.touches_varchar) {
-                    DeviceBuffer fixed_bits;
+                    DeviceBuffer out_bits;
+                    uint64_t out_pop = 0ULL;
+                    bool have_out_pop = false;
+                    const bool want_stage_pop = !(is_last && skip_final_popcnt);
                     bool fixed_direct_ok = false;
                     bool fixed_threw = false;
                     try {
                         fixed_direct_ok = pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(
-                            state, input, u.preds, site, fixed_bits);
+                            state, input, u.preds, site, out_bits, &cur_bits,
+                            want_stage_pop ? &out_pop : nullptr,
+                            want_stage_pop ? &have_out_pop : nullptr);
                     } catch (const OutOfRangeException &) {
                         fixed_threw = true;
                     } catch (const ConversionException &) {
                         fixed_threw = true;
                     }
                     if (fixed_direct_ok) {
-                        cur_bits = IntersectBitmasksOnGpu(cur_bits, fixed_bits, n, state.device_id);
-                        state.RecordKernelLaunch(1ULL);
+                        cur_bits = std::move(out_bits);
                         avail_cached_ids = nullptr;
                         if (is_last && skip_final_popcnt) {
                             have_cur_surv = false;
                             break;
                         }
-                        if (TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+                        if (have_out_pop || TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+                            if (have_out_pop) {
+                                cur_surv = out_pop;
+                            }
                             have_cur_surv = true;
                             if (cur_surv == 0ULL) {
                                 result.handled = true;

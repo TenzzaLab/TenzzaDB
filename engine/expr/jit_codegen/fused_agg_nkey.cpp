@@ -4,6 +4,7 @@
 #include "fused_agg_nkey.hpp"
 
 #include "expr/expr_bytecode_vm.hpp"
+#include "expr/expr_cast_spec.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -42,6 +43,293 @@ uint8_t NativeKeyDTypeBits(uint8_t dt, uint8_t is_dict_code) {
     case TENZZA_DTYPE_F64:  return 64u;
     default:                return 0u;
     }
+}
+
+struct SignedRange {
+    bool known = false;
+    int64_t lo = 0LL;
+    int64_t hi = 0LL;
+};
+
+int64_t FloorDivI64(int64_t v, int64_t u) {
+    const int64_t q = v / u;
+    const int64_t r = v % u;
+    return (r < 0LL) ? (q - 1LL) : q;
+}
+
+int64_t CivilYearFromDays(int64_t days) {
+    const int64_t z = days + 719468LL;
+    const int64_t era = FloorDivI64(z, 146097LL);
+    const int64_t off = z - era * 146097LL;
+    const int64_t y = (off - off / 1460LL + off / 36524LL - off / 146096LL) / 365LL;
+    const int64_t ord = off - (365LL * y + y / 4LL - y / 100LL);
+    const int64_t idx = (5LL * ord + 2LL) / 153LL;
+    return y + 400LL * era + (idx >= 10LL ? 1LL : 0LL);
+}
+
+bool IntDTypeSignedBounds(uint8_t dt, int64_t &lo_out, int64_t &hi_out) {
+    switch (dt) {
+    case TENZZA_DTYPE_BOOL: lo_out = 0LL; hi_out = 1LL; return true;
+    case TENZZA_DTYPE_I8:   lo_out = -128LL; hi_out = 127LL; return true;
+    case TENZZA_DTYPE_I16:  lo_out = -32768LL; hi_out = 32767LL; return true;
+    case TENZZA_DTYPE_I32:  lo_out = -2147483648LL; hi_out = 2147483647LL; return true;
+    case TENZZA_DTYPE_I64:
+        lo_out = std::numeric_limits<int64_t>::min();
+        hi_out = std::numeric_limits<int64_t>::max();
+        return true;
+    case TENZZA_DTYPE_U8:   lo_out = 0LL; hi_out = 255LL; return true;
+    case TENZZA_DTYPE_U16:  lo_out = 0LL; hi_out = 65535LL; return true;
+    case TENZZA_DTYPE_U32:  lo_out = 0LL; hi_out = 4294967295LL; return true;
+    default:                return false;
+    }
+}
+
+bool DecodeSignedConstI64(uint8_t dt, uint64_t w, int64_t &val_out) {
+    switch (dt) {
+    case TENZZA_DTYPE_BOOL: val_out = (w != 0ULL) ? 1LL : 0LL; return true;
+    case TENZZA_DTYPE_I8:   val_out = static_cast<int64_t>(static_cast<int8_t>(w)); return true;
+    case TENZZA_DTYPE_I16:  val_out = static_cast<int64_t>(static_cast<int16_t>(w)); return true;
+    case TENZZA_DTYPE_I32:  val_out = static_cast<int64_t>(static_cast<int32_t>(w)); return true;
+    case TENZZA_DTYPE_I64:  val_out = static_cast<int64_t>(w); return true;
+    case TENZZA_DTYPE_U8:   val_out = static_cast<int64_t>(static_cast<uint8_t>(w)); return true;
+    case TENZZA_DTYPE_U16:  val_out = static_cast<int64_t>(static_cast<uint16_t>(w)); return true;
+    case TENZZA_DTYPE_U32:  val_out = static_cast<int64_t>(static_cast<uint32_t>(w)); return true;
+    case TENZZA_DTYPE_U64:
+        if (w <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            val_out = static_cast<int64_t>(w);
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+bool InferExprKeyRangeBounds(const FusedExprIR &expr,
+                             const std::vector<FusedColDesc> &cols,
+                             const std::vector<FusedColBounds> &bounds,
+                             const FusedAggLiteralPack &literals,
+                             SignedRange &out) {
+    out = SignedRange{};
+    if (!expr.active || expr.output_reg >= kFusedMaxExprRegs) return false;
+    if (!expr::IsSignedIntDType(expr.output_dtype) &&
+        !expr::IsUnsignedIntDType(expr.output_dtype) &&
+        expr.output_dtype != TENZZA_DTYPE_BOOL) {
+        return false;
+    }
+
+    SignedRange reg_rng[kFusedMaxExprRegs]{};
+    int reg_dt[kFusedMaxExprRegs];
+    bool reg_is_const[kFusedMaxExprRegs]{};
+    int64_t reg_const_i64[kFusedMaxExprRegs]{};
+    for (uint32_t i = 0u; i < kFusedMaxExprRegs; ++i) reg_dt[i] = -1;
+
+    constexpr int64_t kDayUs = 86400000000LL;
+    constexpr int64_t kDateLimit = 2147483647LL;
+    constexpr int64_t kTimeLimit = 9223372036854775807LL;
+
+    for (const auto &ins : expr.instructions) {
+        if (ins.dst_reg >= kFusedMaxExprRegs) return false;
+        const uint8_t op = ins.opcode;
+        const uint8_t dt = ins.result_type;
+        SignedRange rng{};
+        bool is_c = false;
+        int64_t c_val = 0LL;
+
+        switch (op) {
+        case TENZZA_EOP_COLUMN: {
+            const uint16_t cid = ins.unified_col_idx;
+            if (cid < bounds.size() && bounds[cid].has_bounds &&
+                bounds[cid].min_val <= bounds[cid].max_val) {
+                if (expr::IsSignedIntDType(dt)) {
+                    rng = {true, bounds[cid].min_val, bounds[cid].max_val};
+                } else if (expr::IsUnsignedIntDType(dt) && dt != TENZZA_DTYPE_U64 &&
+                           bounds[cid].min_val >= 0LL) {
+                    rng = {true, bounds[cid].min_val, bounds[cid].max_val};
+                } else if (dt == TENZZA_DTYPE_BOOL) {
+                    rng = {true, 0LL, 1LL};
+                }
+            }
+            if (!rng.known) {
+                if (dt == TENZZA_DTYPE_I64 && cid < cols.size() &&
+                    (cols[cid].fixed_width == 1u || cols[cid].fixed_width == 2u ||
+                     cols[cid].fixed_width == 4u)) {
+                    const uint32_t bw = static_cast<uint32_t>(cols[cid].fixed_width) * 8u;
+                    const int64_t half = 1LL << (bw - 1u);
+                    rng = {true, -half, half - 1LL};
+                } else if (dt != TENZZA_DTYPE_I64 && dt != TENZZA_DTYPE_U64) {
+                    int64_t dlo = 0LL, dhi = 0LL;
+                    if (IntDTypeSignedBounds(dt, dlo, dhi)) rng = {true, dlo, dhi};
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_CONSTANT:
+            if ((ins.flags & 1u) == 0u && ins.const_slot < literals.words.size()) {
+                int64_t cv = 0LL;
+                if (DecodeSignedConstI64(dt, literals.words[ins.const_slot], cv)) {
+                    rng = {true, cv, cv};
+                    is_c = true;
+                    c_val = cv;
+                }
+            }
+            break;
+        case TENZZA_EOP_REFERENCE:
+            rng = reg_rng[ins.src0_reg];
+            is_c = reg_is_const[ins.src0_reg];
+            c_val = reg_const_i64[ins.src0_reg];
+            break;
+        case TENZZA_EOP_EXTRACT_QUARTER: rng = {true, 1LL, 4LL}; break;
+        case TENZZA_EOP_EXTRACT_DOW:     rng = {true, 0LL, 6LL}; break;
+        case TENZZA_EOP_EXTRACT_MONTH:   rng = {true, 1LL, 12LL}; break;
+        case TENZZA_EOP_EXTRACT_HOUR:    rng = {true, 0LL, 23LL}; break;
+        case TENZZA_EOP_EXTRACT_DAY:     rng = {true, 1LL, 31LL}; break;
+        case TENZZA_EOP_EXTRACT_MINUTE:
+        case TENZZA_EOP_EXTRACT_SECOND:  rng = {true, 0LL, 59LL}; break;
+        case TENZZA_EOP_EXTRACT_WEEK:    rng = {true, 1LL, 53LL}; break;
+        case TENZZA_EOP_EXTRACT_DOY:     rng = {true, 1LL, 366LL}; break;
+        case TENZZA_EOP_SIGN:            rng = {true, -1LL, 1LL}; break;
+        case TENZZA_EOP_EXTRACT_YEAR: {
+            const int sdt = reg_dt[ins.src0_reg];
+            if (sdt == TENZZA_DTYPE_I32 || sdt == TENZZA_DTYPE_I64) {
+                const bool is_date = (sdt == TENZZA_DTYPE_I32);
+                const int64_t lim = is_date ? kDateLimit : kTimeLimit;
+                int64_t d_lo = 0LL, d_hi = 0LL;
+                const auto &sr = reg_rng[ins.src0_reg];
+                if (sr.known && sr.lo > -lim && sr.hi < lim) {
+                    d_lo = is_date ? sr.lo : FloorDivI64(sr.lo, kDayUs);
+                    d_hi = is_date ? sr.hi : FloorDivI64(sr.hi, kDayUs);
+                } else {
+                    // EXTRACT_YEAR returns NULL on +/-infinity, so all valid outputs are strictly finite.
+                    d_lo = is_date ? -(kDateLimit - 1LL) : FloorDivI64(-(kTimeLimit - 1LL), kDayUs);
+                    d_hi = is_date ? (kDateLimit - 1LL) : FloorDivI64(kTimeLimit - 1LL, kDayUs);
+                }
+                const int64_t y_lo = CivilYearFromDays(d_lo);
+                const int64_t y_hi = CivilYearFromDays(d_hi);
+                if (y_lo <= y_hi) rng = {true, y_lo, y_hi};
+            }
+            break;
+        }
+        case TENZZA_EOP_DATE_TRUNC_DAY:
+        case TENZZA_EOP_TIMESTAMP_TO_DATE: {
+            // DATE_TRUNC_DAY / TIMESTAMP_TO_DATE return raw day counts (I32/I64).
+            // Only narrow when input range is strictly finite (no +/-infinity sentinels).
+            const int sdt = reg_dt[ins.src0_reg];
+            const auto &sr = reg_rng[ins.src0_reg];
+            if ((dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64) &&
+                (sdt == TENZZA_DTYPE_I32 || sdt == TENZZA_DTYPE_I64) && sr.known) {
+                const bool is_date = (sdt == TENZZA_DTYPE_I32);
+                const int64_t lim = is_date ? kDateLimit : kTimeLimit;
+                if (sr.lo > -lim && sr.hi < lim) {
+                    const int64_t d_lo = is_date ? sr.lo : FloorDivI64(sr.lo, kDayUs);
+                    const int64_t d_hi = is_date ? sr.hi : FloorDivI64(sr.hi, kDayUs);
+                    if (d_lo <= d_hi) rng = {true, d_lo, d_hi};
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_CAST:
+        case TENZZA_EOP_TRY_CAST: {
+            // NEVER propagate value bounds across logical casts (e.g. DATE -> TIMESTAMP scales by 86400e6!).
+            if ((ins.flags & expr::cast::kLogicalCast) != 0u) break;
+            if (dt == TENZZA_DTYPE_BOOL) {
+                rng = {true, 0LL, 1LL};
+                break;
+            }
+            const int sdt = reg_dt[ins.src0_reg];
+            const bool src_int = (sdt >= 0) && (expr::IsIntegerDType(static_cast<uint8_t>(sdt)) ||
+                                                sdt == TENZZA_DTYPE_BOOL);
+            const bool dst_int = expr::IsIntegerDType(dt);
+            const auto &sr = reg_rng[ins.src0_reg];
+            if (src_int && dst_int && sr.known) {
+                if (dt == TENZZA_DTYPE_U64) {
+                    if (sr.lo >= 0LL) rng = sr;
+                } else {
+                    int64_t dlo = 0LL, dhi = 0LL;
+                    if (IntDTypeSignedBounds(dt, dlo, dhi)) {
+                        const int64_t clo = std::max(sr.lo, dlo);
+                        const int64_t chi = std::min(sr.hi, dhi);
+                        if (clo <= chi) rng = {true, clo, chi};
+                    }
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_MOD: {
+            if (expr::IsIntegerDType(dt) && reg_is_const[ins.src1_reg]) {
+                const int64_t c = reg_const_i64[ins.src1_reg];
+                if (c > 0LL) {
+                    const int64_t cm1 = c - 1LL;
+                    const bool non_neg = expr::IsUnsignedIntDType(dt) ||
+                                         (reg_rng[ins.src0_reg].known && reg_rng[ins.src0_reg].lo >= 0LL);
+                    rng = non_neg ? SignedRange{true, 0LL, cm1} : SignedRange{true, -cm1, cm1};
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_BIT_AND: {
+            if (expr::IsIntegerDType(dt)) {
+                const bool c0 = reg_is_const[ins.src0_reg] && reg_const_i64[ins.src0_reg] >= 0LL;
+                const bool c1 = reg_is_const[ins.src1_reg] && reg_const_i64[ins.src1_reg] >= 0LL;
+                if (c0 && c1) {
+                    const int64_t v = reg_const_i64[ins.src0_reg] & reg_const_i64[ins.src1_reg];
+                    rng = {true, v, v};
+                    is_c = true;
+                    c_val = v;
+                } else if (c0) {
+                    rng = {true, 0LL, reg_const_i64[ins.src0_reg]};
+                } else if (c1) {
+                    rng = {true, 0LL, reg_const_i64[ins.src1_reg]};
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_INT_DIV: {
+            if (expr::IsIntegerDType(dt) && reg_rng[ins.src0_reg].known &&
+                reg_is_const[ins.src1_reg] && reg_const_i64[ins.src1_reg] > 0LL) {
+                const int64_t c = reg_const_i64[ins.src1_reg];
+                const auto &sr = reg_rng[ins.src0_reg];
+                if (!expr::IsUnsignedIntDType(dt) || sr.lo >= 0LL) {
+                    rng = {true, sr.lo / c, sr.hi / c};
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_CASE_WHEN:
+            if ((expr::IsIntegerDType(dt) || dt == TENZZA_DTYPE_BOOL) &&
+                reg_rng[ins.src1_reg].known && reg_rng[ins.src2_reg].known) {
+                rng = {true, std::min(reg_rng[ins.src1_reg].lo, reg_rng[ins.src2_reg].lo),
+                       std::max(reg_rng[ins.src1_reg].hi, reg_rng[ins.src2_reg].hi)};
+            }
+            break;
+        case TENZZA_EOP_COALESCE:
+            if ((expr::IsIntegerDType(dt) || dt == TENZZA_DTYPE_BOOL) &&
+                reg_rng[ins.src0_reg].known && reg_rng[ins.src1_reg].known) {
+                rng = {true, std::min(reg_rng[ins.src0_reg].lo, reg_rng[ins.src1_reg].lo),
+                       std::max(reg_rng[ins.src0_reg].hi, reg_rng[ins.src1_reg].hi)};
+            }
+            break;
+        default:
+            if (dt == TENZZA_DTYPE_BOOL) rng = {true, 0LL, 1LL};
+            break;
+        }
+
+        if (rng.known && dt != TENZZA_DTYPE_U64) {
+            int64_t dlo = 0LL, dhi = 0LL;
+            if (IntDTypeSignedBounds(dt, dlo, dhi)) {
+                rng.lo = std::max(rng.lo, dlo);
+                rng.hi = std::min(rng.hi, dhi);
+                if (rng.lo > rng.hi) rng = SignedRange{};
+            }
+        }
+        reg_rng[ins.dst_reg] = rng;
+        reg_dt[ins.dst_reg] = static_cast<int>(dt);
+        reg_is_const[ins.dst_reg] = is_c;
+        reg_const_i64[ins.dst_reg] = c_val;
+    }
+
+    out = reg_rng[expr.output_reg];
+    return out.known && out.lo <= out.hi;
 }
 
 bool ExprHasHeavyOp(const FusedExprIR &expr) {
@@ -151,6 +439,33 @@ bool PlanFusedKeyPacking(FusedAggStructuralIR &ir,
                         chosen_bits = tb;
                         use_bias = true;
                         b_u64 = static_cast<uint64_t>(bnd.min_val);
+                    }
+                }
+            }
+        } else if (ki.is_expr != 0u && ki.expr.active) {
+            SignedRange er{};
+            if (InferExprKeyRangeBounds(ki.expr, ir.cols, bounds, literals, er)) {
+                if (expr::IsSignedIntDType(ki.dtype)) {
+                    if (er.lo > std::numeric_limits<int64_t>::min()) {
+                        const uint64_t span =
+                            static_cast<uint64_t>(er.hi) - static_cast<uint64_t>(er.lo);
+                        const uint8_t tb = BitsNeededForSpan(span);
+                        if (tb < chosen_bits) {
+                            chosen_bits = tb;
+                            use_bias = true;
+                            b_u64 = static_cast<uint64_t>(er.lo);
+                        }
+                    }
+                } else if (expr::IsUnsignedIntDType(ki.dtype)) {
+                    if (er.lo >= 0LL) {
+                        const uint64_t span =
+                            static_cast<uint64_t>(er.hi) - static_cast<uint64_t>(er.lo);
+                        const uint8_t tb = BitsNeededForSpan(span);
+                        if (tb < chosen_bits) {
+                            chosen_bits = tb;
+                            use_bias = true;
+                            b_u64 = static_cast<uint64_t>(er.lo);
+                        }
                     }
                 }
             }
@@ -455,7 +770,7 @@ __device__ __forceinline__ uint32_t lookupSmem128(Word* re, Word* rk0, Word* rk1
         Word cur = *reinterpret_cast<const volatile Word*>(&re[s]); bool claimed = false;
         if (cur == ~0ULL) {
             const Word prev = atomicCasU64(&re[s], ~0ULL, des_pend);
-            if (prev == ~0ULL) { rk0[s] = k0; rk1[s] = k1; __threadfence_block(); atomicOrU64(&re[s], 1ULL << 32u); claimed = true; }
+            if (prev == ~0ULL) { atomicExch(reinterpret_cast<unsigned long long*>(&rk0[s]), (unsigned long long)k0); atomicExch(reinterpret_cast<unsigned long long*>(&rk1[s]), (unsigned long long)k1); __threadfence_block(); atomicOrU64(&re[s], 1ULL << 32u); claimed = true; }
             else cur = prev;
         }
         if (claimed) return s;

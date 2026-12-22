@@ -11,6 +11,7 @@
 #include "planner/column_type.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/ops_dispatch.hpp"
 #include "executor/expr_eval.hpp"
 #include "abi/primitives_loader.hpp"
 #include "storage/tzdb_store.hpp"
@@ -42,6 +43,13 @@
 
 namespace duckdb {
 namespace tenzza {
+
+namespace ops_detail {
+// Defined in ops_common.cpp.
+bool TryCountBitmaskSetBitsOnGpu(ExecRuntimeState &state, const DeviceBuffer &bitmask,
+                                 uint64_t row_count, uint64_t &count_out);
+} // namespace ops_detail
+
 namespace pruner_helpers {
 
 inline uint64_t PackBindingKeyLocal(const ColumnBinding &b) {
@@ -280,7 +288,13 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state,
                                                   const DeviceTable &input,
                                                   const std::vector<const Expression *> &preds,
                                                   ExprLoweringSite site,
-                                                  DeviceBuffer &bitmask_out) {
+                                                  DeviceBuffer &bitmask_out,
+                                                  const DeviceBuffer *in_bits_or_null = nullptr,
+                                                  uint64_t *popcount_out_or_null = nullptr,
+                                                  bool *has_popcount_out_or_null = nullptr) {
+    if (has_popcount_out_or_null != nullptr) {
+        *has_popcount_out_or_null = false;
+    }
     if (preds.empty() || input.row_count == 0ULL) return false;
     if (state.disable_specializations && state.forced_variant == "expr.tiny_alu") {
         throw NotImplementedException(
@@ -331,8 +345,43 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state,
         in_views.push_back(col.MakeView());
     }
 
+    TenzzaExprProgramDesc eff_prog = lowered.program;
+    if (state.disable_specializations) {
+        eff_prog.flags |= TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS;
+    }
+
     const uint64_t n = input.row_count;
+    const uint64_t *in_bits_ptr =
+        (in_bits_or_null != nullptr && !in_bits_or_null->Empty()) ? in_bits_or_null->As<uint64_t>()
+                                                                  : nullptr;
+    // Always allocate a disjoint output bitmask (Mode F0 and TinyAlu declare __restrict__ ptrs).
     DeviceBuffer bits(BitmaskWordCount(n) * sizeof(uint64_t), state.device_id);
+
+    const bool allow_e5_bitmask =
+        !state.disable_specializations && state.forced_variant.empty() && HasExprEvalBitmaskSip();
+    if (allow_e5_bitmask) {
+        uint64_t sip_pop = 0ULL;
+        uint64_t *sip_pop_ptr = (popcount_out_or_null != nullptr) ? &sip_pop : nullptr;
+        const int32_t brc = DispatchExprEvalBitmaskSip(
+            eff_prog, &in_views[0], static_cast<uint32_t>(in_views.size()), n, in_bits_ptr,
+            nullptr, 0u, bits.As<uint64_t>(), sip_pop_ptr, state.device_id);
+        if (brc == TENZZA_EXPR_OK) {
+            state.RecordVariant("expr.e5_jit", "expression_get");
+            state.RecordKernelLaunch(1ULL);
+            bitmask_out = std::move(bits);
+            if (popcount_out_or_null != nullptr) {
+                *popcount_out_or_null = sip_pop;
+                if (has_popcount_out_or_null != nullptr) {
+                    *has_popcount_out_or_null = true;
+                }
+            }
+            return true;
+        }
+        if (brc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
+            throw OutOfRangeException("Overflow in GPU direct-bitmask predicate evaluation");
+        }
+    }
+
     TenzzaColumnView dst_v;
     std::memset(&dst_v, 0, sizeof(dst_v));
     dst_v.d_data = nullptr;
@@ -346,13 +395,20 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state,
         !state.disable_specializations && (tiny_fn != nullptr) &&
         (state.forced_variant.empty() || state.forced_variant == "expr.tiny_alu");
     if (allow_tiny_alu) {
-        const int32_t trc = tiny_fn(&lowered.program, &in_views[0],
-                                    static_cast<uint32_t>(in_views.size()), nullptr, &dst_v,
+        const int32_t trc = tiny_fn(&eff_prog, &in_views[0],
+                                    static_cast<uint32_t>(in_views.size()), in_bits_ptr, &dst_v,
                                     state.device_id);
         if (trc == TENZZA_EXPR_OK) {
             state.RecordVariant("expr.tiny_alu", "expression_get");
             state.RecordKernelLaunch(1ULL);
             bitmask_out = std::move(bits);
+            if (popcount_out_or_null != nullptr) {
+                const bool pc_ok =
+                    ops_detail::TryCountBitmaskSetBitsOnGpu(state, bitmask_out, n, *popcount_out_or_null);
+                if (has_popcount_out_or_null != nullptr) {
+                    *has_popcount_out_or_null = pc_ok;
+                }
+            }
             return true;
         }
         if (trc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
@@ -369,7 +425,7 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state,
         dst_v.storage_kind = TENZZA_STORAGE_FLAT;
     }
 
-    const int32_t rc = api.expr_eval_vm(&lowered.program, &in_views[0],
+    const int32_t rc = api.expr_eval_vm(&eff_prog, &in_views[0],
                                         static_cast<uint32_t>(in_views.size()), nullptr, 0u,
                                         &dst_v, state.device_id);
     if (rc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
@@ -378,7 +434,18 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state,
     if (rc != TENZZA_EXPR_OK) return false;
     state.RecordVariant("expr.e3_bytecode_vm", "expression_get");
     state.RecordKernelLaunch(1ULL);
+    if (in_bits_ptr != nullptr) {
+        bits = IntersectBitmasksOnGpu(*in_bits_or_null, bits, n, state.device_id);
+        state.RecordKernelLaunch(1ULL);
+    }
     bitmask_out = std::move(bits);
+    if (popcount_out_or_null != nullptr) {
+        const bool pc_ok =
+            ops_detail::TryCountBitmaskSetBitsOnGpu(state, bitmask_out, n, *popcount_out_or_null);
+        if (has_popcount_out_or_null != nullptr) {
+            *has_popcount_out_or_null = pc_ok;
+        }
+    }
     return true;
 }
 

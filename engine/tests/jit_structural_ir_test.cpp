@@ -1,8 +1,20 @@
 #include "expr/jit_codegen/cuda_hip_emitter.hpp"
 #include "expr/jit_codegen/jit_cache.hpp"
 
+#include "tenzza_expr_api.h"
+
 #include <cassert>
+#include <cstddef>
 #include <iostream>
+
+static_assert(TENZZA_EXPR_FLAG_USES_INT128 == (1u << 0));
+static_assert(TENZZA_EXPR_FLAG_PRODUCES_VARCHAR == (1u << 1));
+static_assert(TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS == (1u << 2));
+static_assert((TENZZA_EXPR_FLAG_USES_INT128 & TENZZA_EXPR_FLAG_PRODUCES_VARCHAR) == 0u);
+static_assert((TENZZA_EXPR_FLAG_USES_INT128 & TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS) == 0u);
+static_assert((TENZZA_EXPR_FLAG_PRODUCES_VARCHAR & TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS) == 0u);
+static_assert(sizeof(TenzzaExprProgramDesc) <= TENZZA_EXPR_MAX_PROGRAM_BYTES);
+static_assert(offsetof(TenzzaExprProgramDesc, instructions) == 336u);
 
 namespace {
 using namespace tenzza::jit;

@@ -39,12 +39,23 @@ using namespace ops_detail;
 
 namespace {
 
-static const uint32_t kMaxDictLiftCard = 65536u;
+static const uint32_t kMaxDictLiftCard = 262144u;
+static const uint32_t kMaxDictLiftCardBase = 65536u;
 static const uint64_t kMaxLocalDictSumEntriesComputed = 4194304ULL;
 static const uint64_t kMaxLocalDictSumEntriesBare = 524288ULL;
 static const uint64_t kMinDictLiftRows = 4096ULL;
 static const uint32_t kMaxComposeAstBudget = 64u;
 static const size_t kMaxNativeDictChainOps = 8u;
+
+bool IsDictLiftCardEligible(uint32_t card, uint64_t rows) {
+    if (card == 0u || card > kMaxDictLiftCard) {
+        return false;
+    }
+    if (card <= kMaxDictLiftCardBase) {
+        return true;
+    }
+    return static_cast<uint64_t>(card) * 16ULL <= rows;
+}
 
 bool HasBinaryVarcharCollationLocal(const LogicalType &lt) {
     return lt.id() != LogicalTypeId::VARCHAR || StringType::GetCollation(lt).empty();
@@ -155,6 +166,10 @@ bool IsTzdbVarcharColLowCardLocalDict(const TzdbTableHandle &tz, uint32_t col_id
     }
     const uint64_t max_sum =
         is_bare ? kMaxLocalDictSumEntriesBare : kMaxLocalDictSumEntriesComputed;
+    uint64_t total_rows = 0ULL;
+    for (uint32_t rg = 0u; rg < nrgs; ++rg) {
+        total_rows += static_cast<uint64_t>(tz.chunk(col_idx, rg).row_count);
+    }
     uint64_t sum_ents = 0ULL;
     for (uint32_t rg = 0u; rg < nrgs; ++rg) {
         const TzdbChunkDesc &cd = tz.chunk(col_idx, rg);
@@ -174,7 +189,8 @@ bool IsTzdbVarcharColLowCardLocalDict(const TzdbTableHandle &tz, uint32_t col_id
                      ? 1ULL
                      : static_cast<uint64_t>(cd.row_count);
         }
-        if (de > static_cast<uint64_t>(kMaxDictLiftCard)) {
+        if (de > static_cast<uint64_t>(kMaxDictLiftCard) ||
+            (de > static_cast<uint64_t>(kMaxDictLiftCardBase) && de * 16ULL > total_rows)) {
             return false;
         }
         sum_ents += de;
@@ -216,7 +232,7 @@ bool VerifySourceDictStorageEligible(ExecRuntimeState &state, const ExecNode &ag
         return false;
     }
     if (src_col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
-        return src_col.dict_cardinality > 0u && src_col.dict_cardinality <= kMaxDictLiftCard &&
+        return IsDictLiftCardEligible(src_col.dict_cardinality, src_col.row_count) &&
                src_col.DictCodesPtr() != nullptr;
     }
     if (src_col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
@@ -250,7 +266,7 @@ bool ExtractCanonicalLowCardDictOnGpu(ExecRuntimeState &state, const ExecNode &a
             td_out = CanonicalizeTransientDictOnGpu(td_out, state.device_id);
         }
         return td_out.IsTransientDict() && !td_out.dict_codes.Empty() &&
-               td_out.dict_cardinality > 0u && td_out.dict_cardinality <= kMaxDictLiftCard;
+               IsDictLiftCardEligible(td_out.dict_cardinality, td_out.row_count);
     }
     const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
     if (!sapi.HasTransientDictApi()) {
@@ -270,7 +286,7 @@ bool ExtractCanonicalLowCardDictOnGpu(ExecRuntimeState &state, const ExecNode &a
     DeviceColumn dst;
     AdoptTransientDictView(src_col, src_view, dst_view, owns_codes, src_col.logical_type,
                            state.device_id, dst);
-    if (dst.dict_cardinality == 0u || dst.dict_cardinality > kMaxDictLiftCard ||
+    if (!IsDictLiftCardEligible(dst.dict_cardinality, dst.row_count) ||
         dst.dict_codes.Empty()) {
         return false;
     }
@@ -724,8 +740,8 @@ bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td
         td.dict_is_canonical = false;
         td = CanonicalizeTransientDictOnGpu(td, state.device_id);
     }
-    if (!td.IsTransientDict() || td.dict_codes.Empty() || td.dict_cardinality == 0u ||
-        td.dict_cardinality > kMaxDictLiftCard) {
+    if (!td.IsTransientDict() || td.dict_codes.Empty() ||
+        !IsDictLiftCardEligible(td.dict_cardinality, td.row_count)) {
         return false;
     }
     DeviceColumn u32_key = WrapDictCodesAsU32Local(td, false);
@@ -744,13 +760,30 @@ bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td
         prog.instructions[1].dst_reg = 1u;
         prog.instructions[1].result_type = TENZZA_DTYPE_U32;
         prog.instructions[1].imm_i64 = static_cast<int64_t>(td.dict_cardinality);
+        prog.instructions[1].imm_u64 = static_cast<uint64_t>(td.dict_cardinality);
         prog.instructions[2].opcode = TENZZA_EOP_LESS_THAN;
         prog.instructions[2].dst_reg = 2u;
         prog.instructions[2].src1_reg = 1u;
         prog.instructions[2].result_type = TENZZA_DTYPE_BOOL;
-        std::vector<const DeviceColumn *> ins(1u, &tmp_u32);
-        DeviceColumn is_valid = RunCompiledProgramOnGpu(state, prog, ins, LogicalType::BOOLEAN);
-        u32_key.valid_bits = PackBoolColumnToBitmaskOnGpu(is_valid, state.device_id);
+        bool built_direct_bm = false;
+        if (!state.disable_specializations && HasExprEvalBitmaskSip()) {
+            const uint64_t words = BitmaskWordCount(td.row_count);
+            DeviceBuffer bm(words * sizeof(uint64_t), state.device_id);
+            const TenzzaColumnView in_view = tmp_u32.MakeView();
+            const int32_t brc = DispatchExprEvalBitmaskSip(
+                prog, &in_view, 1u, td.row_count, nullptr, nullptr, 0u, bm.As<uint64_t>(),
+                nullptr, state.device_id);
+            if (brc == TENZZA_EXPR_OK) {
+                u32_key.valid_bits = std::move(bm);
+                state.RecordKernelLaunch(1ULL);
+                built_direct_bm = true;
+            }
+        }
+        if (!built_direct_bm) {
+            std::vector<const DeviceColumn *> ins(1u, &tmp_u32);
+            DeviceColumn is_valid = RunCompiledProgramOnGpu(state, prog, ins, LogicalType::BOOLEAN);
+            u32_key.valid_bits = PackBoolColumnToBitmaskOnGpu(is_valid, state.device_id);
+        }
         u32_key.has_nulls = true;
     }
     DeviceColumn dict_vals;
@@ -811,7 +844,7 @@ bool TryLiftDictGroupKeyFastOnGpu(ExecRuntimeState &state, const ExecNode &agg_n
                 DeviceColumn td;
                 AdoptTransientDictView(src_col, src_view, dst_view, owns_codes, ke.return_type,
                                        state.device_id, td);
-                if (td.dict_cardinality == 0u || td.dict_cardinality > kMaxDictLiftCard) {
+                if (!IsDictLiftCardEligible(td.dict_cardinality, td.row_count)) {
                     return false;
                 }
                 if (LiftCanonicalTransientDictToU32Key(state, std::move(td), key_col_out,

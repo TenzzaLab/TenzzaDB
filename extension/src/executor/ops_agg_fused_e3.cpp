@@ -533,6 +533,117 @@ uint32_t InlineFixedKeyRawBits(TenzzaDType dt) {
     }
 }
 
+uint32_t InlineBitsForSpanU64(uint64_t span) {
+    if (span == 0ULL) return 1u;
+    uint32_t bits = 0u;
+    while (span != 0ULL) {
+        ++bits;
+        span >>= 1u;
+    }
+    return bits;
+}
+
+bool IsInlineIntegralOrBoolDType(uint8_t dt) {
+    return dt == TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 ||
+           dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64 || dt == TENZZA_DTYPE_U8 ||
+           dt == TENZZA_DTYPE_U16 || dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64;
+}
+
+// Conservative tight packed bit-width estimate for an inline E3 key expression (strict C++11),
+// mirroring engine InferExprKeyRangeBounds so 3..8-key temporal/modular GROUP BYs enter E5 JIT
+// (PlanFusedKeyPacking remains the authoritative fail-closed gate if packed bits > 128).
+uint32_t InlineExprKeyTightBits(const TenzzaExprProgramDesc &prog, TenzzaDType out_dt) {
+    const uint32_t raw_b = InlineFixedKeyRawBits(out_dt);
+    if (prog.num_instructions == 0u || prog.output_reg >= TENZZA_EXPR_MAX_REGISTERS) {
+        return raw_b;
+    }
+    uint32_t reg_bits[TENZZA_EXPR_MAX_REGISTERS];
+    uint8_t reg_dt[TENZZA_EXPR_MAX_REGISTERS];
+    bool reg_is_const[TENZZA_EXPR_MAX_REGISTERS];
+    int64_t reg_const_i64[TENZZA_EXPR_MAX_REGISTERS];
+    for (uint32_t i = 0u; i < TENZZA_EXPR_MAX_REGISTERS; ++i) {
+        reg_bits[i] = 64u;
+        reg_dt[i] = static_cast<uint8_t>(TENZZA_DTYPE_I64);
+        reg_is_const[i] = false;
+        reg_const_i64[i] = 0LL;
+    }
+    for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
+        const TenzzaExprInstr &in = prog.instructions[pc];
+        if (in.dst_reg >= TENZZA_EXPR_MAX_REGISTERS) return raw_b;
+        const TenzzaDType dt = static_cast<TenzzaDType>(in.result_type);
+        uint32_t b = InlineFixedKeyRawBits(dt);
+        bool is_c = false;
+        int64_t c_val = 0LL;
+        switch (in.opcode) {
+        case TENZZA_EOP_CONSTANT:
+            b = 1u;
+            if ((in.flags & 1u) == 0u && IsInlineIntegralOrBoolDType(in.result_type)) {
+                is_c = true;
+                c_val = in.imm_i64;
+            }
+            break;
+        case TENZZA_EOP_REFERENCE:
+            if (in.src0_reg < TENZZA_EXPR_MAX_REGISTERS) {
+                b = reg_bits[in.src0_reg];
+                is_c = reg_is_const[in.src0_reg];
+                c_val = reg_const_i64[in.src0_reg];
+            }
+            break;
+        case TENZZA_EOP_EXTRACT_QUARTER:
+        case TENZZA_EOP_SIGN:            b = 2u; break;
+        case TENZZA_EOP_EXTRACT_DOW:     b = 3u; break;
+        case TENZZA_EOP_EXTRACT_MONTH:   b = 4u; break;
+        case TENZZA_EOP_EXTRACT_HOUR:
+        case TENZZA_EOP_EXTRACT_DAY:     b = 5u; break;
+        case TENZZA_EOP_EXTRACT_MINUTE:
+        case TENZZA_EOP_EXTRACT_SECOND:
+        case TENZZA_EOP_EXTRACT_WEEK:    b = 6u; break;
+        case TENZZA_EOP_EXTRACT_DOY:     b = 9u; break;
+        case TENZZA_EOP_EXTRACT_YEAR:
+            if (in.src0_reg < TENZZA_EXPR_MAX_REGISTERS) {
+                b = (reg_dt[in.src0_reg] == TENZZA_DTYPE_I32) ? 24u : 20u;
+            }
+            break;
+        case TENZZA_EOP_CAST:
+        case TENZZA_EOP_TRY_CAST:
+            if ((in.flags & 0x08u) == 0u && in.src0_reg < TENZZA_EXPR_MAX_REGISTERS &&
+                IsInlineIntegralOrBoolDType(reg_dt[in.src0_reg]) &&
+                IsInlineIntegralOrBoolDType(in.result_type)) {
+                b = std::min<uint32_t>(b, reg_bits[in.src0_reg]);
+            }
+            break;
+        case TENZZA_EOP_MOD:
+            if (in.src1_reg < TENZZA_EXPR_MAX_REGISTERS && reg_is_const[in.src1_reg] &&
+                reg_const_i64[in.src1_reg] > 0LL) {
+                const uint64_t cm1 = static_cast<uint64_t>(reg_const_i64[in.src1_reg] - 1LL);
+                const bool is_u = (in.result_type == TENZZA_DTYPE_U8 ||
+                                   in.result_type == TENZZA_DTYPE_U16 ||
+                                   in.result_type == TENZZA_DTYPE_U32 ||
+                                   in.result_type == TENZZA_DTYPE_U64);
+                const uint64_t sp = is_u ? cm1 : ((cm1 <= (0xFFFFFFFFFFFFFFFFULL / 2ULL)) ? (2ULL * cm1) : 0xFFFFFFFFFFFFFFFFULL);
+                b = std::min<uint32_t>(b, InlineBitsForSpanU64(sp));
+            }
+            break;
+        case TENZZA_EOP_BIT_AND:
+            if (in.src0_reg < TENZZA_EXPR_MAX_REGISTERS && in.src1_reg < TENZZA_EXPR_MAX_REGISTERS) {
+                if (reg_is_const[in.src1_reg] && reg_const_i64[in.src1_reg] >= 0LL) {
+                    b = std::min<uint32_t>(b, InlineBitsForSpanU64(static_cast<uint64_t>(reg_const_i64[in.src1_reg])));
+                } else if (reg_is_const[in.src0_reg] && reg_const_i64[in.src0_reg] >= 0LL) {
+                    b = std::min<uint32_t>(b, InlineBitsForSpanU64(static_cast<uint64_t>(reg_const_i64[in.src0_reg])));
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        reg_bits[in.dst_reg] = std::min<uint32_t>(b, InlineFixedKeyRawBits(dt));
+        reg_dt[in.dst_reg] = in.result_type;
+        reg_is_const[in.dst_reg] = is_c;
+        reg_const_i64[in.dst_reg] = c_val;
+    }
+    return std::min<uint32_t>(raw_b, reg_bits[prog.output_reg]);
+}
+
 bool IsPipelineBreakerBaseNode(const ExecNode *base_node) {
     if (!base_node) {
         return false;
@@ -1250,7 +1361,7 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         if (!IsInlineE3Fixed64DType(exp_kdt)) {
             all_keys_f2_fixed64 = false;
         } else {
-            total_f2_key_bits += InlineFixedKeyRawBits(exp_kdt);
+            total_f2_key_bits += InlineExprKeyTightBits(key_progs[k].program, exp_kdt);
         }
         any_inline_key = true;
     }

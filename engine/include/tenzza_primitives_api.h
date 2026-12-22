@@ -447,6 +447,11 @@ int32_t tenzza_cancel_token_bind_thread(uint64_t token_handle);
 /* Destroys token_handle and releases its mapped pinned flag (safe no-op on 0 handle). */
 int32_t tenzza_cancel_token_destroy(uint64_t token_handle);
 
+/* Sets/gets thread-local native specialization disable override (0 = enabled, 1 = disabled).
+ * tenzza_runtime_set_disable_specializations_thread returns the previous thread-local value. */
+uint32_t tenzza_runtime_set_disable_specializations_thread(uint32_t disable);
+uint32_t tenzza_runtime_get_disable_specializations_thread(void);
+
 /* --- M3 VRAM-Aware GpuAdmissionGate C ABI --- */
 
 typedef enum TenzzaAdmissionLane {

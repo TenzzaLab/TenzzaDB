@@ -5,10 +5,60 @@
 #include "ops/agg/agg_tiny_alu_device.hpp"
 #include "expr/jit_codegen/fused_agg_jit.hpp"
 #include "runtime/gpu_device_profile.hpp"
+#include "runtime/runtime_policy.hpp"
 #include "tenzza_join_api.h"
 
 namespace tenzza::agg {
 namespace {
+
+inline bool IsAggSpecializationsDisabled(const TenzzaAggPlanDesc *plan,
+                                         const TenzzaAggFusedExprInput *fused) {
+    if (tenzza::runtime::IsSpecializationsDisabledEffective(nullptr)) return true;
+    if (fused != nullptr) {
+        if (tenzza::runtime::IsSpecializationsDisabledEffective(fused->filter_prog_or_null)) {
+            return true;
+        }
+        if (plan != nullptr) {
+            if (fused->key_progs_or_null != nullptr && plan->num_keys <= TENZZA_AGG_MAX_KEYS) {
+                for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+                    if (tenzza::runtime::IsSpecializationsDisabledEffective(
+                            fused->key_progs_or_null[k])) {
+                        return true;
+                    }
+                }
+            }
+            if (fused->agg_progs_or_null != nullptr && plan->num_aggs <= TENZZA_AGG_MAX_AGGS) {
+                for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+                    if (tenzza::runtime::IsSpecializationsDisabledEffective(
+                            fused->agg_progs_or_null[a])) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if (plan != nullptr) {
+        if (plan->keys != nullptr && plan->num_keys <= TENZZA_AGG_MAX_KEYS) {
+            for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+                if (plan->keys[k].is_expr != 0u &&
+                    tenzza::runtime::IsSpecializationsDisabledEffective(
+                        plan->keys[k].expr_program_or_null)) {
+                    return true;
+                }
+            }
+        }
+        if (plan->aggs != nullptr && plan->num_aggs <= TENZZA_AGG_MAX_AGGS) {
+            for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+                if (plan->aggs[a].has_expr_input != 0u &&
+                    tenzza::runtime::IsSpecializationsDisabledEffective(
+                        plan->aggs[a].expr_input_or_null)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 __global__ void GatherInlineKeyExprByRowIdsKernel(
     tenzza::expr::inlined::ExprInlineProgramRef kref, const uint32_t *row_ids, uint64_t out_count,
@@ -228,10 +278,12 @@ int32_t EvalExprColsToTempView(const TenzzaExprProgramDesc *prog, const TenzzaCo
     }
 
     const bool need_microtile =
-        (prog->max_live_regs > TENZZA_EXPR_MAX_REGISTERS) || ((prog->flags & 1u) != 0u) ||
+        (prog->max_live_regs > TENZZA_EXPR_MAX_REGISTERS) ||
+        ((prog->flags & TENZZA_EXPR_FLAG_USES_INT128) != 0u) ||
         (out_dt == TENZZA_DTYPE_I128);
     int32_t erc = TENZZA_EXPR_ERR_UNSUPPORTED;
-    if (!need_microtile && out_dt <= TENZZA_DTYPE_BOOL) {
+    if (!need_microtile && out_dt <= TENZZA_DTYPE_BOOL &&
+        !tenzza::runtime::IsSpecializationsDisabledEffective(prog)) {
         erc = tenzza_expr_eval_tiny_alu(prog, cols, num_cols, nullptr, &view_out, device_id);
     }
     if (erc == TENZZA_EXPR_ERR_UNSUPPORTED) {
@@ -1059,7 +1111,8 @@ extern "C" int32_t tenzza_agg_eval(const TenzzaTableDesc *input_table,
     result_inout->partitions_processed = 0u;
     result_inout->peak_scratch_bytes = 0ULL;
 
-    if (input_table->row_count >= 2000000ULL && plan->has_limit == 0u &&
+    if (!IsAggSpecializationsDisabled(plan, nullptr) &&
+        input_table->row_count >= 2000000ULL && plan->has_limit == 0u &&
         plan->num_keys > 0u && plan->num_keys <= tenzza::jit::kFusedMaxGroupedKeys &&
         plan->num_aggs > 0u && plan->variant_hint == TENZZA_AGG_VARIANT_AUTO) {
         bool e5_handled = false;
@@ -1111,7 +1164,8 @@ extern "C" int32_t tenzza_agg_eval_fused(
             any_plan_expr_or_checked = true;
         }
     }
-    if (fused_expr_or_null != nullptr || any_plan_expr_or_checked) {
+    const bool disable_spec = IsAggSpecializationsDisabled(plan, fused_expr_or_null);
+    if (!disable_spec && (fused_expr_or_null != nullptr || any_plan_expr_or_checked)) {
         bool e5_handled = false;
         const TenzzaAggStatus e5_st = tenzza::jit::TryRunE5FusedAgg(
             input_table, plan, fused_expr_or_null, result_inout, device_id, &e5_handled);
@@ -1304,7 +1358,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
             return TENZZA_AGG_ERR_INVALID_ARG;
         }
         // Fast Zero-Unpack Direct TinyAlu A0 path (handles wide tables, >8 agg batching & direct FIXED_COMP).
-        if (!any_distinct && !any_varchar_mm_agg && !any_val_transform && !any_var &&
+        if (!disable_spec && !any_distinct && !any_varchar_mm_agg && !any_val_transform && !any_var &&
             plan->num_aggs <= TENZZA_AGG_MAX_AGGS && (fprog != nullptr || any_agg_expr)) {
             GaggResolvedContext direct_ctx{};
             direct_ctx.row_count = rows;
@@ -1428,7 +1482,8 @@ extern "C" int32_t tenzza_agg_eval_fused(
                 const int32_t crc = CommitInlineStageItems(stage_items, f1_ctx, tracker);
                 if (crc != TENZZA_AGG_OK) return crc;
                 TinyAluA0Plan tiny_a0{};
-                const bool has_tiny_a0 = TryBuildTinyAluA0Plan(f1_ctx, stage_items, tiny_a0);
+                const bool has_tiny_a0 =
+                    !disable_spec && TryBuildTinyAluA0Plan(f1_ctx, stage_items, tiny_a0);
                 const int32_t a0rc = RunA0UngroupedFused(
                     f1_ctx, result_inout, device_id, tracker, /*max_fast_mode=*/0u,
                     has_tiny_a0 ? &tiny_a0 : nullptr);
@@ -1452,7 +1507,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
     // Fast Zero-Unpack Direct TinyAlu A4 path (supports FIXED_COMP direct reads, 4-step SMEM
     // combiner, computed keys like EXTRACT/DATE_TRUNC, and per-agg FILTER bitmasks).
     const bool can_f2_direct =
-        variant_f2_ok && plan->num_keys >= 1u && plan->num_keys <= 2u &&
+        !disable_spec && variant_f2_ok && plan->num_keys >= 1u && plan->num_keys <= 2u &&
         plan->num_aggs <= kTinyMaxAggs && !any_var && !any_distinct && !any_varchar_mm_agg &&
         !any_rowid_mm_agg && !any_flex_count_agg && !any_val_transform &&
         (fprog != nullptr || any_key_expr || any_agg_expr);
@@ -1585,7 +1640,8 @@ extern "C" int32_t tenzza_agg_eval_fused(
             const int32_t crc = CommitInlineStageItems(stage_items, f2_ctx, tracker);
             if (crc != TENZZA_AGG_OK) return crc;
             TinyAluA4Plan tiny_a4{};
-            const bool has_tiny_a4 = TryBuildTinyAluA4Plan(f2_ctx, stage_items, tiny_a4);
+            const bool has_tiny_a4 =
+                !disable_spec && TryBuildTinyAluA4Plan(f2_ctx, stage_items, tiny_a4);
             if (plan->variant_hint != TENZZA_AGG_VARIANT_L2_RADIX && has_tiny_a4) {
                 const int32_t tiny_rc = RunA4TinyAluInline64Direct(
                     f2_ctx, plan, tiny_a4, result_inout, device_id, tracker);
@@ -1684,7 +1740,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
 
         bool filter_done = false;
         // Fast E5 JIT compiled direct-to-bitmask filter path (FLAT + FIXED_COMP).
-        {
+        if (!disable_spec) {
             bool e5_fhandled = false;
             uint64_t e5_pass = 0ULL;
             const TenzzaExprStatus e5_fst = tenzza::jit::TryRunE5BitmaskFilter(
@@ -1712,7 +1768,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
             }
         }
         // Fast Zero-Unpack TinyAlu filter-to-bitmask path (reads FIXED_COMP directly).
-        if (!filter_done) {
+        if (!filter_done && !disable_spec) {
             TinyCompColTable fcomp_tbl{};
             TinyFilterDevPlan h_fplan{};
             std::vector<std::shared_ptr<void>> fpins;
@@ -1978,6 +2034,9 @@ extern "C" int32_t tenzza_agg_eval_fused_sip(
                                                             : TENZZA_AGG_ERR_INVALID_ARG;
     }
     if (table->row_count > 0ULL && sip_bloom_or_null->device_id != device_id) {
+        return TENZZA_AGG_ERR_UNSUPPORTED;
+    }
+    if (IsAggSpecializationsDisabled(plan, fused_expr_or_null)) {
         return TENZZA_AGG_ERR_UNSUPPORTED;
     }
 

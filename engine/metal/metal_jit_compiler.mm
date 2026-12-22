@@ -756,6 +756,40 @@ id<MTLComputePipelineState> getOrCompileJitPipeline(const std::string &cacheKey,
 
 namespace m8 {
 
+static bool aggSpecializationsDisabled(const TenzzaAggPlanDesc &plan,
+                                       const TenzzaAggFusedExprInput *fusion) {
+    if (specializationsDisabled()) return true;
+    if (fusion) {
+        if (specializationsDisabled(fusion->filter_prog_or_null)) return true;
+        if (fusion->key_progs_or_null && plan.num_keys <= TENZZA_AGG_MAX_KEYS) {
+            for (U32 k = 0; k < plan.num_keys; ++k) {
+                if (specializationsDisabled(fusion->key_progs_or_null[k])) return true;
+            }
+        }
+        if (fusion->agg_progs_or_null && plan.num_aggs <= TENZZA_AGG_MAX_AGGS) {
+            for (U32 a = 0; a < plan.num_aggs; ++a) {
+                if (specializationsDisabled(fusion->agg_progs_or_null[a])) return true;
+            }
+        }
+    }
+    if (plan.keys && plan.num_keys <= TENZZA_AGG_MAX_KEYS) {
+        for (U32 k = 0; k < plan.num_keys; ++k) {
+            if (plan.keys[k].is_expr && specializationsDisabled(plan.keys[k].expr_program_or_null)) {
+                return true;
+            }
+        }
+    }
+    if (plan.aggs && plan.num_aggs <= TENZZA_AGG_MAX_AGGS) {
+        for (U32 a = 0; a < plan.num_aggs; ++a) {
+            if (plan.aggs[a].has_expr_input &&
+                specializationsDisabled(plan.aggs[a].expr_input_or_null)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 int jitEvalExpr(const TenzzaExprProgramDesc *prog,
                 const TenzzaColumnView *inputs,
                 uint32_t count,
@@ -763,7 +797,7 @@ int jitEvalExpr(const TenzzaExprProgramDesc *prog,
                 uint32_t numPreds,
                 const uint64_t *filterBitsOrNull,
                 TenzzaColumnView *out) {
-    if (specializationsDisabled() || !prog || !out || count > 32u || !isJitNumericType(out->dtype)) {
+    if (specializationsDisabled(prog) || !prog || !out || count > 32u || !isJitNumericType(out->dtype)) {
         return 1;
     }
     if (out->storage_kind != TENZZA_STORAGE_FLAT || prog->output_dtype != out->dtype) return 1;
@@ -896,7 +930,7 @@ int jitEvalBitmask(const TenzzaExprProgramDesc *prog,
                    uint32_t sipKeyColIdx,
                    uint64_t *dstBits,
                    uint64_t *popcountOutOrNull) {
-    if (specializationsDisabled() || !prog || !dstBits || count > 32u || !rows || rows > UINT32_MAX ||
+    if (specializationsDisabled(prog) || !prog || !dstBits || count > 32u || !rows || rows > UINT32_MAX ||
         prog->output_dtype != TENZZA_DTYPE_BOOL) {
         return 1;
     }
@@ -1005,7 +1039,7 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
                              const TenzzaJoinBloomFilterHandle *sipBloomOrNull,
                              uint32_t sipKeyColIdx,
                              TenzzaAggResultDesc &out) {
-    if (specializationsDisabled() || plan.num_keys || plan.has_limit || !plan.num_aggs ||
+    if (aggSpecializationsDisabled(plan, fusion) || plan.num_keys || plan.has_limit || !plan.num_aggs ||
         plan.num_aggs > 8u || table.row_count < 1024ull || table.row_count > UINT32_MAX ||
         !out.out_agg_cols || !out.capacity_groups) {
         return 1;
@@ -1489,7 +1523,7 @@ int jitEvalFusedAggGrouped(const TenzzaTableDesc &table,
                            const TenzzaJoinBloomFilterHandle *sipBloomOrNull,
                            uint32_t sipKeyColIdx,
                            TenzzaAggResultDesc &out) {
-    if (specializationsDisabled() || !plan.num_keys || plan.num_keys > 4u || plan.has_limit ||
+    if (aggSpecializationsDisabled(plan, fusion) || !plan.num_keys || plan.num_keys > 4u || plan.has_limit ||
         !plan.num_aggs || plan.num_aggs > 10u || table.row_count < 4096ull ||
         table.row_count > UINT32_MAX || !out.out_agg_cols || !out.capacity_groups) {
         return 1;
@@ -2109,6 +2143,7 @@ extern "C" int32_t tenzza_expr_jit_eval(const TenzzaExprProgramDesc *program,
                                         TenzzaColumnView *dst_out,
                                         int32_t device_id) {
     if (device_id || !program || !dst_out) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (m8::specializationsDisabled(program)) return TENZZA_EXPR_JIT_UNAVAILABLE;
     int rc = m8::jitEvalExpr(program, inputs, num_inputs, d_string_preds_or_null,
                              num_string_preds, nullptr, dst_out);
     if (rc <= 0) return rc;

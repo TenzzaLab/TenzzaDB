@@ -277,8 +277,10 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
         if (cur == kEmptyEntryU64) {
             const uint64_t prev = AtomicCasU64(&rep_ent[s], kEmptyEntryU64, desired_pending);
             if (prev == kEmptyEntryU64) {
-                rep_k0[s] = k0;
-                rep_k1[s] = k1;
+                (void)atomicExch(reinterpret_cast<unsigned long long *>(&rep_k0[s]),
+                                 static_cast<unsigned long long>(k0));
+                (void)atomicExch(reinterpret_cast<unsigned long long *>(&rep_k1[s]),
+                                 static_cast<unsigned long long>(k1));
                 __threadfence_block();
                 AtomicOrU64(&rep_ent[s], 1ULL << 32u);
                 return s;

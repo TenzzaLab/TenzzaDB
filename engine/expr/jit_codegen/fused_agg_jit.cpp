@@ -13,9 +13,9 @@
 
 #include "expr/expr_cast_spec.hpp"
 #include "expr/expr_row_errors.hpp"
+#include "runtime/runtime_policy.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -1410,12 +1410,7 @@ FusedAggModuleCache &GlobalFusedAggCache() {
 // ---------------------------------------------------------------------------
 
 bool IsFusedAggJitDisabledByEnv() {
-    const char *v = std::getenv("TENZZA_DISABLE_SPECIALIZATIONS");
-    if (!v || !*v) return false;
-    if (std::strcmp(v, "1") == 0) return true;
-    string low;
-    for (const char *p = v; *p && low.size() < 8u; ++p) low.push_back(char(std::tolower(static_cast<unsigned char>(*p))));
-    return low == "true" || low == "yes" || low == "on";
+    return tenzza::runtime::IsSpecializationsDisabledEffective(nullptr);
 }
 
 uint64_t FusedAggMinRowsThreshold() {
@@ -1431,6 +1426,7 @@ bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_co
                         FusedAggLiteralPack &literals, FusedExprIR &expr_out) {
     (void)is_filter_stage;
     expr_out = FusedExprIR{};
+    if (tenzza::runtime::IsSpecializationsDisabledEffective(&prog)) return false;
     // Bit 1 = produces VARCHAR (unsupported here); bit 0 = uses INT128/DECIMAL(38,s) (supported!).
     if (prog.collation_is_non_binary != 0u || prog.num_instructions == 0u ||
         prog.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS || prog.output_reg >= kFusedMaxExprRegs ||
@@ -1620,21 +1616,73 @@ bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_co
     return true;
 }
 
-uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr, const std::vector<FusedColDesc> &cols,
-                                       const std::vector<FusedColBounds> &bounds) {
+uint64_t EstimateExprStaticDomainBoundWithLiterals(const FusedExprIR &expr,
+                                                   const std::vector<FusedColDesc> &cols,
+                                                   const std::vector<FusedColBounds> &bounds,
+                                                   const FusedAggLiteralPack *literals) {
     if (!expr.active) return 0ULL;
     if (expr.output_dtype == TENZZA_DTYPE_BOOL) return 2ULL;
-    uint64_t reg_bnd[kFusedMaxExprRegs]{}; int reg_col[kFusedMaxExprRegs], reg_dt[kFusedMaxExprRegs];
+    constexpr uint64_t kMaxStaticBound = 262144ULL;
+    uint64_t reg_bnd[kFusedMaxExprRegs]{};
+    int reg_col[kFusedMaxExprRegs], reg_dt[kFusedMaxExprRegs];
+    bool reg_is_const[kFusedMaxExprRegs]{};
+    uint64_t reg_const_u64[kFusedMaxExprRegs]{};
     for (uint32_t i = 0u; i < kFusedMaxExprRegs; ++i) { reg_col[i] = -1; reg_dt[i] = -1; }
     auto bspan = [&](int cid, int64_t div_u) -> uint64_t {
         if (cid < 0 || size_t(cid) >= bounds.size() || !bounds[cid].has_bounds) return 0ULL;
         const int64_t lo = bounds[cid].min_val, hi = bounds[cid].max_val;
         if (hi < lo || lo == std::numeric_limits<int64_t>::min() || hi == std::numeric_limits<int64_t>::max()) return 0ULL;
         const uint64_t d = uint64_t(hi) - uint64_t(lo), s = (div_u <= 1LL) ? (d + 1ULL) : (d / uint64_t(div_u) + 2ULL);
-        return s <= 65536ULL ? s : 0ULL;
+        return s <= kMaxStaticBound ? s : 0ULL;
+    };
+    auto const_abs_u64 = [](uint8_t dt, uint64_t w, uint64_t &mag_out) -> bool {
+        if (expr::IsSignedIntDType(dt)) {
+            int64_t sv = 0LL;
+            switch (dt) {
+            case TENZZA_DTYPE_I8:  sv = static_cast<int8_t>(w); break;
+            case TENZZA_DTYPE_I16: sv = static_cast<int16_t>(w); break;
+            case TENZZA_DTYPE_I32: sv = static_cast<int32_t>(w); break;
+            case TENZZA_DTYPE_I64: sv = static_cast<int64_t>(w); break;
+            default: return false;
+            }
+            if (sv == 0LL || sv == std::numeric_limits<int64_t>::min()) return false;
+            mag_out = static_cast<uint64_t>(sv < 0LL ? -sv : sv);
+            return true;
+        }
+        if (expr::IsUnsignedIntDType(dt)) {
+            uint64_t uv = 0ULL;
+            switch (dt) {
+            case TENZZA_DTYPE_U8:  uv = static_cast<uint8_t>(w); break;
+            case TENZZA_DTYPE_U16: uv = static_cast<uint16_t>(w); break;
+            case TENZZA_DTYPE_U32: uv = static_cast<uint32_t>(w); break;
+            case TENZZA_DTYPE_U64: uv = w; break;
+            default: return false;
+            }
+            if (uv == 0ULL) return false;
+            mag_out = uv;
+            return true;
+        }
+        return false;
+    };
+    auto dtype_mask_u64 = [](uint8_t dt, uint64_t w) -> uint64_t {
+        switch (dt) {
+        case TENZZA_DTYPE_BOOL: return w & 1ULL;
+        case TENZZA_DTYPE_I8:
+        case TENZZA_DTYPE_U8:   return w & 0xFFULL;
+        case TENZZA_DTYPE_I16:
+        case TENZZA_DTYPE_U16:  return w & 0xFFFFULL;
+        case TENZZA_DTYPE_I32:
+        case TENZZA_DTYPE_U32:  return w & 0xFFFFFFFFULL;
+        default:                return w;
+        }
+    };
+    auto popcount_u64 = [](uint64_t v) -> uint32_t {
+        uint32_t c = 0u;
+        while (v != 0ULL) { v &= (v - 1ULL); ++c; }
+        return c;
     };
     for (const auto &ins : expr.instructions) {
-        uint64_t b = 0ULL; int cs = -1;
+        uint64_t b = 0ULL; int cs = -1; bool is_c = false; uint64_t c_u64 = 0ULL;
         switch (ins.opcode) {
         case TENZZA_EOP_COLUMN:
             cs = int(ins.unified_col_idx); b = bspan(cs, 1LL);
@@ -1643,13 +1691,45 @@ uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr, const std::vecto
                 else if (cols[ins.unified_col_idx].dtype == TENZZA_DTYPE_I8 || cols[ins.unified_col_idx].dtype == TENZZA_DTYPE_U8) b = 256ULL;
             }
             break;
-        case TENZZA_EOP_CONSTANT: b = 1ULL; break;
-        case TENZZA_EOP_REFERENCE: b = reg_bnd[ins.src0_reg]; cs = reg_col[ins.src0_reg]; break;
+        case TENZZA_EOP_CONSTANT:
+            b = 1ULL;
+            if ((ins.flags & 1u) == 0u && literals != nullptr && ins.const_slot < literals->words.size()) {
+                is_c = true;
+                c_u64 = literals->words[ins.const_slot];
+            }
+            break;
+        case TENZZA_EOP_REFERENCE:
+            b = reg_bnd[ins.src0_reg]; cs = reg_col[ins.src0_reg];
+            is_c = reg_is_const[ins.src0_reg]; c_u64 = reg_const_u64[ins.src0_reg];
+            break;
+        case TENZZA_EOP_CAST:
+        case TENZZA_EOP_TRY_CAST: {
+            // Any deterministic unary cast preserves NDV <= input NDV (including DATE -> TIMESTAMP!).
+            b = reg_bnd[ins.src0_reg];
+            const int sdt = reg_dt[ins.src0_reg];
+            // Only propagate underlying source column id when numeric units are unchanged.
+            if ((ins.flags & expr::cast::kLogicalCast) == 0u && sdt >= 0 &&
+                expr::IsIntegerDType(static_cast<uint8_t>(sdt)) && expr::IsIntegerDType(ins.result_type)) {
+                cs = reg_col[ins.src0_reg];
+            }
+            if (ins.result_type == TENZZA_DTYPE_BOOL) {
+                b = (b > 0ULL) ? std::min<uint64_t>(b, 2ULL) : 2ULL;
+            } else if (ins.result_type == TENZZA_DTYPE_I8 || ins.result_type == TENZZA_DTYPE_U8) {
+                b = (b > 0ULL) ? std::min<uint64_t>(b, 256ULL) : 256ULL;
+            }
+            break;
+        }
         case TENZZA_EOP_CASE_WHEN:
-            if (reg_bnd[ins.src1_reg] && reg_bnd[ins.src2_reg]) b = std::min<uint64_t>(65537ULL, reg_bnd[ins.src1_reg] + reg_bnd[ins.src2_reg]);
+            if (reg_bnd[ins.src1_reg] && reg_bnd[ins.src2_reg]) {
+                const uint64_t sum = reg_bnd[ins.src1_reg] + reg_bnd[ins.src2_reg];
+                if (sum <= kMaxStaticBound) b = sum;
+            }
             break;
         case TENZZA_EOP_COALESCE:
-            if (reg_bnd[ins.src0_reg] && reg_bnd[ins.src1_reg]) b = std::min<uint64_t>(65537ULL, reg_bnd[ins.src0_reg] + reg_bnd[ins.src1_reg]);
+            if (reg_bnd[ins.src0_reg] && reg_bnd[ins.src1_reg]) {
+                const uint64_t sum = reg_bnd[ins.src0_reg] + reg_bnd[ins.src1_reg];
+                if (sum <= kMaxStaticBound) b = sum;
+            }
             break;
         case TENZZA_EOP_EXTRACT_QUARTER: b = 4ULL; break;
         case TENZZA_EOP_EXTRACT_DOW:     b = 7ULL; break;
@@ -1660,6 +1740,8 @@ uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr, const std::vecto
         case TENZZA_EOP_EXTRACT_MINUTE: case TENZZA_EOP_EXTRACT_SECOND: b = 60ULL; break;
         case TENZZA_EOP_EXTRACT_DOY:     b = 366ULL; break;
         case TENZZA_EOP_SIGN:            b = 3ULL; break;
+        case TENZZA_EOP_DATE_TRUNC_SECOND:
+            b = bspan(reg_col[ins.src0_reg], reg_dt[ins.src0_reg] == TENZZA_DTYPE_I32 ? 1LL : 1000000LL); break;
         case TENZZA_EOP_DATE_TRUNC_DAY: case TENZZA_EOP_TIMESTAMP_TO_DATE:
             b = bspan(reg_col[ins.src0_reg], reg_dt[ins.src0_reg] == TENZZA_DTYPE_I32 ? 1LL : 86400000000LL); break;
         case TENZZA_EOP_DATE_TRUNC_HOUR:
@@ -1674,16 +1756,68 @@ uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr, const std::vecto
             b = bspan(reg_col[ins.src0_reg], reg_dt[ins.src0_reg] == TENZZA_DTYPE_I32 ? 90LL : 90LL * 86400000000LL); break;
         case TENZZA_EOP_DATE_TRUNC_YEAR: case TENZZA_EOP_EXTRACT_YEAR:
             b = bspan(reg_col[ins.src0_reg], reg_dt[ins.src0_reg] == TENZZA_DTYPE_I32 ? 365LL : 365LL * 86400000000LL); break;
+        case TENZZA_EOP_INT_DIV: {
+            uint64_t div_u = 0ULL;
+            if (expr::IsIntegerDType(ins.result_type) && reg_is_const[ins.src1_reg] &&
+                const_abs_u64(ins.result_type, reg_const_u64[ins.src1_reg], div_u) &&
+                div_u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                b = bspan(reg_col[ins.src0_reg], static_cast<int64_t>(div_u));
+                if (reg_bnd[ins.src0_reg] > 0ULL && (b == 0ULL || reg_bnd[ins.src0_reg] < b)) {
+                    b = reg_bnd[ins.src0_reg];
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_MOD: {
+            uint64_t m = 0ULL;
+            if (expr::IsIntegerDType(ins.result_type) && reg_is_const[ins.src1_reg] &&
+                const_abs_u64(ins.result_type, reg_const_u64[ins.src1_reg], m)) {
+                const int sc = reg_col[ins.src0_reg];
+                const bool non_neg = expr::IsUnsignedIntDType(ins.result_type) ||
+                                     (sc >= 0 && size_t(sc) < bounds.size() && bounds[sc].has_bounds &&
+                                      bounds[sc].min_val >= 0LL);
+                const uint64_t card = non_neg ? m : (m <= (kMaxStaticBound / 2ULL + 1ULL) ? (2ULL * m - 1ULL) : 0ULL);
+                if (card > 0ULL && card <= kMaxStaticBound) b = card;
+                if (reg_bnd[ins.src0_reg] > 0ULL && (b == 0ULL || reg_bnd[ins.src0_reg] < b)) {
+                    b = reg_bnd[ins.src0_reg];
+                }
+            }
+            break;
+        }
+        case TENZZA_EOP_BIT_AND: {
+            if (expr::IsIntegerDType(ins.result_type)) {
+                const bool c0 = reg_is_const[ins.src0_reg];
+                const bool c1 = reg_is_const[ins.src1_reg];
+                if (c0 && c1) {
+                    b = 1ULL;
+                    is_c = true;
+                    c_u64 = dtype_mask_u64(ins.result_type, reg_const_u64[ins.src0_reg] & reg_const_u64[ins.src1_reg]);
+                } else if (c0 || c1) {
+                    const uint64_t mask = dtype_mask_u64(ins.result_type, c0 ? reg_const_u64[ins.src0_reg] : reg_const_u64[ins.src1_reg]);
+                    const uint32_t pc = popcount_u64(mask);
+                    if (pc <= 18u) b = 1ULL << pc;
+                    const uint64_t other_b = c0 ? reg_bnd[ins.src1_reg] : reg_bnd[ins.src0_reg];
+                    if (other_b > 0ULL && (b == 0ULL || other_b < b)) b = other_b;
+                }
+            }
+            break;
+        }
         default:
             if (ins.result_type == TENZZA_DTYPE_BOOL) b = 2ULL;
             else if (ins.result_type == TENZZA_DTYPE_I8 || ins.result_type == TENZZA_DTYPE_U8) b = 256ULL;
             break;
         }
         reg_bnd[ins.dst_reg] = b; reg_col[ins.dst_reg] = cs; reg_dt[ins.dst_reg] = int(ins.result_type);
+        reg_is_const[ins.dst_reg] = is_c; reg_const_u64[ins.dst_reg] = c_u64;
     }
     uint64_t out = reg_bnd[expr.output_reg];
     if (out == 0ULL && (expr.output_dtype == TENZZA_DTYPE_I8 || expr.output_dtype == TENZZA_DTYPE_U8)) out = 256ULL;
     return out;
+}
+
+uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr, const std::vector<FusedColDesc> &cols,
+                                       const std::vector<FusedColBounds> &bounds) {
+    return EstimateExprStaticDomainBoundWithLiterals(expr, cols, bounds, nullptr);
 }
 
 bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,

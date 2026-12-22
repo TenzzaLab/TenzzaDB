@@ -1,6 +1,7 @@
 """M7.1 JIT dispatch, cache reuse and fixed-width E3/E4 parity."""
 
 import ctypes as ct
+import threading
 import time
 
 import numpy as np
@@ -16,6 +17,10 @@ UNAVAILABLE = 2
 COMPILE_FAILED = -20
 I64 = vm.TENZZA_DTYPE_I64
 F64 = vm.TENZZA_DTYPE_F64
+FLAG_DISABLE_SPECIALIZATIONS = 1 << 2
+TENZZA_AGG_OK = 0
+TENZZA_AGG_VARIANT_AUTO = 0
+TENZZA_AGG_OP_COUNT_STAR = 0
 
 
 class TenzzaExprJitStats(ct.Structure):
@@ -29,6 +34,78 @@ class TenzzaExprJitStats(ct.Structure):
         ("resident_modules", ct.c_uint32),
         ("rtc_available", ct.c_uint32),
         ("total_compile_us", ct.c_uint64),
+    ]
+
+
+class TenzzaTableDesc(ct.Structure):
+    _fields_ = [
+        ("num_cols", ct.c_uint32),
+        ("_pad", ct.c_uint32),
+        ("row_count", ct.c_uint64),
+        ("cols", ct.POINTER(vm.TenzzaColumnView)),
+    ]
+
+
+class TenzzaAggKeySpec(ct.Structure):
+    _fields_ = [
+        ("col_idx", ct.c_uint32),
+        ("is_expr", ct.c_uint8),
+        ("collation_is_non_binary", ct.c_uint8),
+        ("seg_has_null", ct.c_uint8),
+        ("_pad", ct.c_uint8),
+        ("expr_program_or_null", ct.POINTER(vm.TenzzaExprProgramDesc)),
+        ("d_rle_run_lengths_or_null", ct.c_void_p),
+        ("rle_num_runs", ct.c_uint64),
+    ]
+
+
+class TenzzaAggSpec(ct.Structure):
+    _fields_ = [
+        ("agg_op", ct.c_int32),
+        ("value_col_idx", ct.c_uint32),
+        ("distinct_tier_hint", ct.c_int32),
+        ("collation_is_non_binary", ct.c_uint8),
+        ("has_filter_mask", ct.c_uint8),
+        ("has_expr_input", ct.c_uint8),
+        ("val_transform", ct.c_uint8),
+        ("d_filter_bitmask_or_null", ct.c_void_p),
+        ("expr_input_or_null", ct.POINTER(vm.TenzzaExprProgramDesc)),
+    ]
+
+
+class TenzzaAggPlanDesc(ct.Structure):
+    _fields_ = [
+        ("variant_hint", ct.c_int32),
+        ("num_keys", ct.c_uint32),
+        ("num_aggs", ct.c_uint32),
+        ("order_by_agg_idx", ct.c_uint32),
+        ("order_desc", ct.c_uint8),
+        ("has_limit", ct.c_uint8),
+        ("_pad", ct.c_uint8 * 2),
+        ("limit_k", ct.c_uint64),
+        ("offset_m", ct.c_uint64),
+        ("ndv_hint", ct.c_uint64),
+        ("vram_budget_bytes", ct.c_uint64),
+        ("partition_bits", ct.c_uint32),
+        ("tile_rows", ct.c_uint32),
+        ("keys", ct.POINTER(TenzzaAggKeySpec)),
+        ("aggs", ct.POINTER(TenzzaAggSpec)),
+        ("d_global_filter_bitmask_or_null", ct.c_void_p),
+    ]
+
+
+class TenzzaAggResultDesc(ct.Structure):
+    _fields_ = [
+        ("out_num_groups", ct.c_uint64),
+        ("capacity_groups", ct.c_uint64),
+        ("executed_variant", ct.c_int32),
+        ("spill_triggered", ct.c_uint32),
+        ("partitions_processed", ct.c_uint32),
+        ("_pad", ct.c_uint32),
+        ("peak_scratch_bytes", ct.c_uint64),
+        ("d_rep_row_ids_out", ct.c_void_p),
+        ("out_key_cols", ct.POINTER(vm.TenzzaColumnView)),
+        ("out_agg_cols", ct.POINTER(vm.TenzzaColumnView)),
     ]
 
 
@@ -48,6 +125,17 @@ def jit(expr_lib):
     expr_lib.tenzza_expr_jit_stats.restype = ct.c_int32
     expr_lib.tenzza_expr_jit_clear_cache.argtypes = []
     expr_lib.tenzza_expr_jit_clear_cache.restype = None
+    expr_lib.tenzza_runtime_set_disable_specializations_thread.argtypes = [ct.c_uint32]
+    expr_lib.tenzza_runtime_set_disable_specializations_thread.restype = ct.c_uint32
+    expr_lib.tenzza_runtime_get_disable_specializations_thread.argtypes = []
+    expr_lib.tenzza_runtime_get_disable_specializations_thread.restype = ct.c_uint32
+    expr_lib.tenzza_agg_eval.argtypes = [
+        ct.POINTER(TenzzaTableDesc),
+        ct.POINTER(TenzzaAggPlanDesc),
+        ct.POINTER(TenzzaAggResultDesc),
+        ct.c_int32,
+    ]
+    expr_lib.tenzza_agg_eval.restype = ct.c_int32
     return expr_lib
 
 
@@ -241,3 +329,130 @@ def test_varchar_output_declines_without_enqueue(cold, gpu):
     before = _stats(cold)
     assert _dispatch(cold, program, src, dst) == UNAVAILABLE
     assert _stats(cold).async_enqueued == before.async_enqueued
+
+
+def _run_grouped_count_star_agg(lib, gpu, keys_np):
+    key_col = vm._upload_fixed_col(gpu, keys_np, I64)
+    in_cols = (vm.TenzzaColumnView * 1)(key_col)
+    table = TenzzaTableDesc()
+    table.num_cols = 1
+    table.row_count = len(keys_np)
+    table.cols = in_cols
+
+    key_spec = TenzzaAggKeySpec()
+    key_spec.col_idx = 0
+    agg_spec = TenzzaAggSpec()
+    agg_spec.agg_op = TENZZA_AGG_OP_COUNT_STAR
+
+    plan = TenzzaAggPlanDesc()
+    plan.variant_hint = TENZZA_AGG_VARIANT_AUTO
+    plan.num_keys = 1
+    plan.num_aggs = 1
+    plan.order_by_agg_idx = 0xFFFFFFFF
+    plan.keys = ct.pointer(key_spec)
+    plan.aggs = ct.pointer(agg_spec)
+
+    cap = 64
+    out_key_view, out_key_data, _ = vm._alloc_fixed_dst(gpu, cap, I64, 8)
+    out_agg_view, out_agg_data, _ = vm._alloc_fixed_dst(gpu, cap, I64, 8)
+    out_keys = (vm.TenzzaColumnView * 1)(out_key_view)
+    out_aggs = (vm.TenzzaColumnView * 1)(out_agg_view)
+    d_rep_ids = gpu.alloc(cap * 4, fill_byte=0)
+
+    res = TenzzaAggResultDesc()
+    res.capacity_groups = cap
+    res.d_rep_row_ids_out = d_rep_ids
+    res.out_key_cols = out_keys
+    res.out_agg_cols = out_aggs
+
+    status = lib.tenzza_agg_eval(ct.byref(table), ct.byref(plan), ct.byref(res), 0)
+    assert status == TENZZA_AGG_OK
+    g = int(res.out_num_groups)
+    got_keys = gpu.download(out_key_data, g, np.int64)
+    got_cnts = gpu.download(out_agg_data, g, np.int64)
+    return dict(zip(got_keys.tolist(), got_cnts.tolist()))
+
+
+def test_disable_specializations_program_flag_and_thread_policy(cold, gpu, monkeypatch):
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    assert (vm.PROG_FLAG_INT128 & FLAG_DISABLE_SPECIALIZATIONS) == 0
+    assert (vm.PROG_FLAG_VARCHAR & FLAG_DISABLE_SPECIALIZATIONS) == 0
+
+    values = np.arange(-1024, 1024, dtype=np.int64)
+    valid = np.ones(len(values), dtype=bool)
+    valid[[0, 63, 64, 1023]] = False
+    expected = values * 3 + 7
+    src = vm._upload_fixed_col(gpu, values, I64, valid)
+
+    # (a) Per-program flag TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS (1 << 2):
+    #     JIT returns UNAVAILABLE, E3 VM succeeds with exact output & 0 JIT activity,
+    #     and bit 2 does NOT trigger USES_INT128 (which E3 rejects with UNSUPPORTED).
+    flagged = _affine(3, 7)
+    flagged.flags = FLAG_DISABLE_SPECIALIZATIONS
+    before_a = _stats(cold)
+    out_jit_a = vm._alloc_fixed_dst(gpu, len(values), I64, 8)
+    assert _dispatch(cold, flagged, src, out_jit_a[0], block=True) == UNAVAILABLE
+    out_vm_a = vm._alloc_fixed_dst(gpu, len(values), I64, 8)
+    assert vm._eval_engine(cold, "E3", flagged, [src], out_vm_a[0]) == vm.TENZZA_EXPR_OK
+    _check_output(gpu, out_vm_a, expected, valid)
+    after_a = _stats(cold)
+    assert after_a.cache_hits == before_a.cache_hits
+    assert after_a.cache_misses == before_a.cache_misses
+    assert after_a.async_enqueued == before_a.async_enqueued
+    assert after_a.compile_succeeded == before_a.compile_succeeded
+    assert after_a.resident_modules == 0
+
+    # (b) Thread-local policy tenzza_runtime_set_disable_specializations_thread(1):
+    #     JIT returns UNAVAILABLE, E3 VM & tenzza_agg_eval incur 0 JIT activity,
+    #     another thread reads 0, and restoring 0 re-enables JIT cleanly.
+    plain = _affine(3, 7)
+    assert cold.tenzza_runtime_get_disable_specializations_thread() == 0
+    prev = cold.tenzza_runtime_set_disable_specializations_thread(1)
+    try:
+        assert prev == 0
+        assert cold.tenzza_runtime_get_disable_specializations_thread() == 1
+
+        other_thread_vals = []
+
+        def _probe_other_thread():
+            other_thread_vals.append(cold.tenzza_runtime_get_disable_specializations_thread())
+
+        t = threading.Thread(target=_probe_other_thread)
+        t.start()
+        t.join()
+        assert other_thread_vals == [0]
+
+        before_b = _stats(cold)
+        out_jit_b = vm._alloc_fixed_dst(gpu, len(values), I64, 8)
+        assert _dispatch(cold, plain, src, out_jit_b[0], block=True) == UNAVAILABLE
+
+        out_vm_b = vm._alloc_fixed_dst(gpu, len(values), I64, 8)
+        assert vm._eval_engine(cold, "E3", plain, [src], out_vm_b[0]) == vm.TENZZA_EXPR_OK
+        _check_output(gpu, out_vm_b, expected, valid)
+
+        agg_keys = np.tile(np.arange(16, dtype=np.int64), 125_000)
+        got_groups = _run_grouped_count_star_agg(cold, gpu, agg_keys)
+        assert got_groups == {k: 125_000 for k in range(16)}
+
+        after_b = _stats(cold)
+        assert after_b.cache_hits == before_b.cache_hits
+        assert after_b.cache_misses == before_b.cache_misses
+        assert after_b.async_enqueued == before_b.async_enqueued
+        assert after_b.compile_succeeded == before_b.compile_succeeded
+        assert after_b.resident_modules == 0
+    finally:
+        restored_prev = cold.tenzza_runtime_set_disable_specializations_thread(0)
+    assert restored_prev == 1
+    assert cold.tenzza_runtime_get_disable_specializations_thread() == 0
+
+    out_reenabled = vm._alloc_fixed_dst(gpu, len(values), I64, 8)
+    status = _dispatch(cold, plain, src, out_reenabled[0], block=True)
+    _require_rtc(cold, status)
+    assert status == HIT_EXECUTED
+    _check_output(gpu, out_reenabled, expected, valid)
+    reenabled_stats = _stats(cold)
+    assert reenabled_stats.resident_modules >= 1
+    assert (
+        reenabled_stats.compile_succeeded > after_b.compile_succeeded
+        or reenabled_stats.cache_hits > after_b.cache_hits
+    )
