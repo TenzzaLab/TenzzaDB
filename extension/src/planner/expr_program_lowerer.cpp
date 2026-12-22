@@ -4,6 +4,7 @@
 // and E1..E4 / S1..S5 variant recommendation.
 
 #include "planner/expr_program_lowerer.hpp"
+#include "planner/expr_cast_policy.hpp"
 #include "planner/scalar_value.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -207,6 +208,49 @@ bool FailIfNonBinaryCollation(const Expression &expr, LoweredExprProgram &res) {
     return true;
 }
 
+bool IsValidDTypeHost(uint8_t dt) { return dt <= static_cast<uint8_t>(TENZZA_DTYPE_I128); }
+bool IsSignedIntDTypeHost(uint8_t dt) {
+    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 ||
+           dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64;
+}
+bool IsUnsignedIntDTypeHost(uint8_t dt) {
+    return dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 ||
+           dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64;
+}
+bool IsIntegerDTypeHost(uint8_t dt) {
+    return IsSignedIntDTypeHost(dt) || IsUnsignedIntDTypeHost(dt);
+}
+bool IsFloatDTypeHost(uint8_t dt) {
+    return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
+}
+bool IsNumeric64DTypeHost(uint8_t dt) {
+    return IsIntegerDTypeHost(dt) || IsFloatDTypeHost(dt);
+}
+
+bool ValidLogicalCastDomainHost(expr_cast::Domain kind, uint8_t width, uint8_t scale,
+                                uint8_t dtype) {
+    if (kind == expr_cast::DECIMAL) {
+        return width != 0u && width <= 38u && scale <= width &&
+               dtype == (width <= 18u ? TENZZA_DTYPE_I64 : TENZZA_DTYPE_I128);
+    }
+    if (width != 0u || scale != 0u || kind > expr_cast::NANOS) return false;
+    if (kind == expr_cast::NUMBER) return dtype != TENZZA_DTYPE_VARCHAR;
+    return dtype == (kind == expr_cast::DATE ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64);
+}
+
+bool ValidLogicalCastSpecHost(uint64_t bits, uint8_t src_dt, uint8_t dst_dt) {
+    const expr_cast::Spec s = expr_cast::Decode(bits);
+    if (s.src == expr_cast::TIMETZ_KEY || s.src == expr_cast::INTERVAL_KEY) {
+        if ((bits >> 16u) != 0u || s.dst != s.src) return false;
+        return (s.src == expr_cast::TIMETZ_KEY)
+                   ? (src_dt == TENZZA_DTYPE_I64 && dst_dt == TENZZA_DTYPE_U64)
+                   : (src_dt == TENZZA_DTYPE_I128 && dst_dt == TENZZA_DTYPE_I128);
+    }
+    return (bits >> 48u) == 0u && (s.src != expr_cast::NUMBER || s.dst != expr_cast::NUMBER) &&
+           ValidLogicalCastDomainHost(s.src, s.src_width, s.src_scale, src_dt) &&
+           ValidLogicalCastDomainHost(s.dst, s.dst_width, s.dst_scale, dst_dt);
+}
+
 } // namespace
 
 namespace expr_lower_detail {
@@ -298,6 +342,33 @@ bool ExprLoweringBuilder::MapTypeOrFail(const LogicalType &type, TenzzaDType &dt
     }
     if (dtype == TENZZA_DTYPE_I128) out.uses_int128 = true;
     return true;
+}
+
+TenzzaDType ExprLoweringBuilder::RegDType(uint8_t ssa_reg) const {
+    if (ssa_reg >= out.program.num_instructions) {
+        return TENZZA_DTYPE_I64;
+    }
+    return static_cast<TenzzaDType>(out.program.instructions[ssa_reg].result_type);
+}
+
+bool ExprLoweringBuilder::EmitConstI32(int32_t val, uint8_t &out_reg) {
+    return EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I32, 0u, 0u, 0u, 0u, 0u,
+                                   static_cast<int64_t>(val), 0ULL),
+                     out_reg);
+}
+
+bool ExprLoweringBuilder::EmitConstI64(int64_t val, uint8_t &out_reg) {
+    return EmitInstr(
+        MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I64, 0u, 0u, 0u, 0u, 0u, val, 0ULL),
+        out_reg);
+}
+
+bool ExprLoweringBuilder::EmitConstF64(double val, uint8_t &out_reg) {
+    int64_t bits = 0LL;
+    std::memcpy(&bits, &val, sizeof(bits));
+    return EmitInstr(
+        MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_F64, 0u, 0u, 0u, 0u, 0u, bits, 0ULL),
+        out_reg);
 }
 
 bool ExprLoweringBuilder::EmitInstr(const TenzzaExprInstr &raw, uint8_t &out_ssa_reg) {
@@ -418,10 +489,20 @@ bool ExprLoweringBuilder::EmitNullConst(const LogicalType &type, uint8_t &out_re
         dtype = TENZZA_DTYPE_I64;
     }
     if (dtype == TENZZA_DTYPE_I128) out.uses_int128 = true;
+    if (dtype == TENZZA_DTYPE_VARCHAR) out.produces_varchar = true;
     return EmitInstr(
         MakeExprInstr(TENZZA_EOP_CONSTANT, dtype, 0u, 0u, 0u,
                       static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL), dw, 0LL, ds),
         out_reg);
+}
+
+bool ExprLoweringBuilder::LowerNodeOrTypedNull(const Expression &expr,
+                                               const LogicalType &target_type,
+                                               uint8_t &out_reg) {
+    if (expr.return_type.id() == LogicalTypeId::SQLNULL) {
+        return EmitNullConst(target_type, out_reg);
+    }
+    return LowerNode(expr, out_reg);
 }
 
 bool ExprLoweringBuilder::LowerConstant(const BoundConstantExpression &cexpr, uint8_t &out_reg) {
@@ -557,8 +638,16 @@ bool ExprLoweringBuilder::LowerStringComparison(const BoundComparisonExpression 
             eff_op, col_idx, literal, 1u, 1u, (eff_op == TENZZA_STR_OP_NEQ) ? 1u : 0u);
         return EmitStringOpRef(op, TENZZA_DTYPE_BOOL, 0u, out_reg);
     }
+    if (cmp.left->return_type.id() == LogicalTypeId::SQLNULL ||
+        cmp.right->return_type.id() == LogicalTypeId::SQLNULL) {
+        return EmitNullConst(LogicalType::BOOLEAN, out_reg);
+    }
     uint8_t lreg = 0, rreg = 0;
     if (!LowerNode(*cmp.left, lreg) || !LowerNode(*cmp.right, rreg)) return false;
+    if (RegDType(lreg) != TENZZA_DTYPE_VARCHAR || RegDType(rreg) != TENZZA_DTYPE_VARCHAR) {
+        return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                    "string comparison operand dtype mismatch");
+    }
     TenzzaExprOp eop = TENZZA_EOP_EQUAL;
     TenzzaStringOpKind ignored = TENZZA_STR_OP_EQ;
     TryMapCmpOp(cmp.GetExpressionType(), eop, ignored);
@@ -732,17 +821,40 @@ bool ExprLoweringBuilder::LowerCase(const BoundCaseExpression &ce, uint8_t &out_
             ce.case_checks[0].when_expr->Cast<BoundComparisonExpression>();
         if (cmp.GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
             cmp.left && cmp.right && ce.else_expr->Equals(*cmp.left)) {
-            uint8_t lreg = 0, rreg = 0;
-            if (!LowerNode(*cmp.left, lreg) || !LowerNode(*cmp.right, rreg)) return false;
-            return EmitInstr(
-                MakeExprInstr(TENZZA_EOP_NULLIF, dst_dt, lreg, rreg, 0u, 0u, dec_w, 0LL, dec_s),
-                out_reg);
+            TenzzaDType ldt = dst_dt, rdt = dst_dt;
+            uint8_t lw = 0, ls = 0, rw = 0, rs = 0;
+            const bool l_ok = (cmp.left->return_type.id() == LogicalTypeId::SQLNULL) ||
+                              (ExprProgramLowerer::TryMapLogicalTypeToDType(cmp.left->return_type, ldt, lw, ls) &&
+                               ldt == dst_dt && cmp.left->return_type.id() == ce.return_type.id() &&
+                               (ce.return_type.id() != LogicalTypeId::DECIMAL || ls == dec_s));
+            const bool r_ok = (cmp.right->return_type.id() == LogicalTypeId::SQLNULL) ||
+                              (ExprProgramLowerer::TryMapLogicalTypeToDType(cmp.right->return_type, rdt, rw, rs) &&
+                               rdt == dst_dt && cmp.right->return_type.id() == ce.return_type.id() &&
+                               (ce.return_type.id() != LogicalTypeId::DECIMAL || rs == dec_s));
+            if (l_ok && r_ok) {
+                uint8_t lreg = 0, rreg = 0;
+                if (!LowerNodeOrTypedNull(*cmp.left, ce.return_type, lreg) ||
+                    !LowerNodeOrTypedNull(*cmp.right, ce.return_type, rreg)) {
+                    return false;
+                }
+                if (RegDType(lreg) != dst_dt || RegDType(rreg) != dst_dt) {
+                    return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                "NULLIF operand dtype mismatch");
+                }
+                return EmitInstr(
+                    MakeExprInstr(TENZZA_EOP_NULLIF, dst_dt, lreg, rreg, 0u, 0u, dec_w, 0LL, dec_s),
+                    out_reg);
+            }
         }
     }
 
     uint8_t cur_reg = 0;
     if (ce.else_expr) {
-        if (!LowerNode(*ce.else_expr, cur_reg)) return false;
+        if (!LowerNodeOrTypedNull(*ce.else_expr, ce.return_type, cur_reg)) return false;
+        if (RegDType(cur_reg) != dst_dt) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "CASE ELSE dtype mismatch");
+        }
     } else {
         if (!EmitNullConst(ce.return_type, cur_reg)) return false;
     }
@@ -752,7 +864,14 @@ bool ExprLoweringBuilder::LowerCase(const BoundCaseExpression &ce, uint8_t &out_
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "malformed CASE branch");
         }
         uint8_t cond_r = 0, then_r = 0;
-        if (!LowerNode(*chk.when_expr, cond_r) || !LowerNode(*chk.then_expr, then_r)) return false;
+        if (!LowerNodeOrTypedNull(*chk.when_expr, LogicalType::BOOLEAN, cond_r) ||
+            !LowerNodeOrTypedNull(*chk.then_expr, ce.return_type, then_r)) {
+            return false;
+        }
+        if (RegDType(cond_r) != TENZZA_DTYPE_BOOL || RegDType(then_r) != dst_dt) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "CASE branch dtype mismatch");
+        }
         if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, dst_dt, cond_r, then_r, cur_reg,
                                      0u, dec_w, 0LL, dec_s),
                        cur_reg)) {
@@ -772,11 +891,19 @@ bool ExprLoweringBuilder::LowerOperator(const BoundOperatorExpression &op_expr, 
     const ExpressionType et = op_expr.GetExpressionType();
     if (et == ExpressionType::OPERATOR_NOT || et == ExpressionType::OPERATOR_IS_NULL ||
         et == ExpressionType::OPERATOR_IS_NOT_NULL) {
-        if (op_expr.children.size() != 1) {
+        if (op_expr.children.size() != 1 || !op_expr.children[0] || dst_dt != TENZZA_DTYPE_BOOL) {
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "unary op expects 1 child");
         }
         uint8_t sreg = 0;
-        if (!LowerNode(*op_expr.children[0], sreg)) return false;
+        if (et == ExpressionType::OPERATOR_NOT) {
+            if (!LowerNodeOrTypedNull(*op_expr.children[0], LogicalType::BOOLEAN, sreg)) return false;
+            if (RegDType(sreg) != TENZZA_DTYPE_BOOL) {
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "NOT operand must be BOOLEAN");
+            }
+        } else {
+            if (!LowerNodeOrTypedNull(*op_expr.children[0], LogicalType::BIGINT, sreg)) return false;
+        }
         const TenzzaExprOp eop = (et == ExpressionType::OPERATOR_NOT) ? TENZZA_EOP_NOT
                              : (et == ExpressionType::OPERATOR_IS_NULL) ? TENZZA_EOP_IS_NULL
                                                                         : TENZZA_EOP_IS_NOT_NULL;
@@ -787,10 +914,24 @@ bool ExprLoweringBuilder::LowerOperator(const BoundOperatorExpression &op_expr, 
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "empty COALESCE");
         }
         uint8_t cur_r = 0;
-        if (!LowerNode(*op_expr.children[0], cur_r)) return false;
+        if (!op_expr.children[0] ||
+            !LowerNodeOrTypedNull(*op_expr.children[0], op_expr.return_type, cur_r)) {
+            return false;
+        }
+        if (RegDType(cur_r) != dst_dt) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "COALESCE child dtype mismatch");
+        }
         for (size_t i = 1; i < op_expr.children.size(); ++i) {
             uint8_t rr = 0;
-            if (!LowerNode(*op_expr.children[i], rr)) return false;
+            if (!op_expr.children[i] ||
+                !LowerNodeOrTypedNull(*op_expr.children[i], op_expr.return_type, rr)) {
+                return false;
+            }
+            if (RegDType(rr) != dst_dt) {
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "COALESCE child dtype mismatch");
+            }
             if (!EmitInstr(MakeExprInstr(TENZZA_EOP_COALESCE, dst_dt, cur_r, rr, 0u, 0u,
                                          dec_w, 0LL, dec_s),
                            cur_r)) {
@@ -801,9 +942,17 @@ bool ExprLoweringBuilder::LowerOperator(const BoundOperatorExpression &op_expr, 
         return true;
     }
     if (et == ExpressionType::OPERATOR_NULLIF && op_expr.children.size() == 2) {
+        if (!op_expr.children[0] || !op_expr.children[1]) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "NULLIF missing child");
+        }
         uint8_t lr = 0, rr = 0;
-        if (!LowerNode(*op_expr.children[0], lr) || !LowerNode(*op_expr.children[1], rr)) {
+        if (!LowerNodeOrTypedNull(*op_expr.children[0], op_expr.return_type, lr) ||
+            !LowerNodeOrTypedNull(*op_expr.children[1], op_expr.return_type, rr)) {
             return false;
+        }
+        if (RegDType(lr) != dst_dt || RegDType(rr) != dst_dt) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "NULLIF child dtype mismatch");
         }
         return EmitInstr(
             MakeExprInstr(TENZZA_EOP_NULLIF, dst_dt, lr, rr, 0u, 0u, dec_w, 0LL, dec_s), out_reg);
@@ -923,19 +1072,67 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
         if (!TryMapCmpOp(cet, eop, sop)) {
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "unsupported compare");
         }
+        if (!cmp.left || !cmp.right) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "malformed comparison");
+        }
         if (cmp.left->return_type.id() == LogicalTypeId::VARCHAR ||
             cmp.right->return_type.id() == LogicalTypeId::VARCHAR) {
             return LowerStringComparison(cmp, sop, out_reg);
         }
+        const bool l_null = (cmp.left->return_type.id() == LogicalTypeId::SQLNULL);
+        const bool r_null = (cmp.right->return_type.id() == LogicalTypeId::SQLNULL);
+        if (l_null && r_null) {
+            return EmitNullConst(LogicalType::BOOLEAN, out_reg);
+        }
+        if (!l_null && !r_null &&
+            (cmp.left->return_type.id() != cmp.right->return_type.id() ||
+             (cmp.left->return_type.id() == LogicalTypeId::DECIMAL &&
+              DecimalType::GetScale(cmp.left->return_type) !=
+                  DecimalType::GetScale(cmp.right->return_type)))) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "comparison operand logical type mismatch");
+        }
+        const LogicalType &eff_t = l_null ? cmp.right->return_type : cmp.left->return_type;
         uint8_t lr = 0, rr = 0;
-        if (!LowerNode(*cmp.left, lr) || !LowerNode(*cmp.right, rr)) return false;
+        if (!LowerNodeOrTypedNull(*cmp.left, eff_t, lr) ||
+            !LowerNodeOrTypedNull(*cmp.right, eff_t, rr)) {
+            return false;
+        }
+        if (RegDType(lr) != RegDType(rr)) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "comparison operand dtype mismatch");
+        }
         return EmitInstr(MakeExprInstr(eop, TENZZA_DTYPE_BOOL, lr, rr), out_reg);
     }
     case ExpressionClass::BOUND_BETWEEN: {
         const BoundBetweenExpression &b = expr.Cast<BoundBetweenExpression>();
+        if (!b.input || !b.lower || !b.upper) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "malformed BETWEEN");
+        }
+        if (b.input->return_type.id() == LogicalTypeId::SQLNULL) {
+            return EmitNullConst(LogicalType::BOOLEAN, out_reg);
+        }
+        const LogicalType &it = b.input->return_type;
+        if ((b.lower->return_type.id() != LogicalTypeId::SQLNULL &&
+             (b.lower->return_type.id() != it.id() ||
+              (it.id() == LogicalTypeId::DECIMAL &&
+               DecimalType::GetScale(b.lower->return_type) != DecimalType::GetScale(it)))) ||
+            (b.upper->return_type.id() != LogicalTypeId::SQLNULL &&
+             (b.upper->return_type.id() != it.id() ||
+              (it.id() == LogicalTypeId::DECIMAL &&
+               DecimalType::GetScale(b.upper->return_type) != DecimalType::GetScale(it))))) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "BETWEEN operand logical type mismatch");
+        }
         uint8_t ir = 0, lor = 0, hir = 0, c1 = 0, c2 = 0;
-        if (!LowerNode(*b.input, ir) || !LowerNode(*b.lower, lor) || !LowerNode(*b.upper, hir)) {
+        if (!LowerNode(*b.input, ir) ||
+            !LowerNodeOrTypedNull(*b.lower, it, lor) ||
+            !LowerNodeOrTypedNull(*b.upper, it, hir)) {
             return false;
+        }
+        if (RegDType(ir) != RegDType(lor) || RegDType(ir) != RegDType(hir)) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "BETWEEN operand dtype mismatch");
         }
         const TenzzaExprOp lo_op = b.lower_inclusive ? TENZZA_EOP_GREATER_THAN_OR_EQUAL : TENZZA_EOP_GREATER_THAN;
         const TenzzaExprOp hi_op = b.upper_inclusive ? TENZZA_EOP_LESS_THAN_OR_EQUAL : TENZZA_EOP_LESS_THAN;
@@ -953,10 +1150,24 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
         const TenzzaExprOp op = (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND)
                                   ? TENZZA_EOP_AND : TENZZA_EOP_OR;
         uint8_t cur_r = 0;
-        if (!LowerNode(*conj.children[0], cur_r)) return false;
+        if (!conj.children[0] ||
+            !LowerNodeOrTypedNull(*conj.children[0], LogicalType::BOOLEAN, cur_r)) {
+            return false;
+        }
+        if (RegDType(cur_r) != TENZZA_DTYPE_BOOL) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "conjunction operand must be BOOLEAN");
+        }
         for (size_t i = 1; i < conj.children.size(); ++i) {
             uint8_t rr = 0;
-            if (!LowerNode(*conj.children[i], rr)) return false;
+            if (!conj.children[i] ||
+                !LowerNodeOrTypedNull(*conj.children[i], LogicalType::BOOLEAN, rr)) {
+                return false;
+            }
+            if (RegDType(rr) != TENZZA_DTYPE_BOOL) {
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "conjunction operand must be BOOLEAN");
+            }
             if (!EmitInstr(MakeExprInstr(op, TENZZA_DTYPE_BOOL, cur_r, rr), cur_r)) return false;
         }
         out_reg = cur_r;
@@ -1014,7 +1225,11 @@ void ExprLoweringBuilder::FinalizeProgram(uint8_t root_ssa, const LogicalType &r
 
     TenzzaDType out_dt = TENZZA_DTYPE_I64;
     uint8_t dw = 0, ds = 0;
-    ExprProgramLowerer::TryMapLogicalTypeToDType(root_type, out_dt, dw, ds);
+    if (!ExprProgramLowerer::TryMapLogicalTypeToDType(root_type, out_dt, dw, ds)) {
+        Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+             "unsupported root output type: " + root_type.ToString());
+        return;
+    }
     if (out_dt == TENZZA_DTYPE_VARCHAR) out.produces_varchar = true;
     if (out_dt == TENZZA_DTYPE_I128) out.uses_int128 = true;
 
@@ -1028,6 +1243,13 @@ void ExprLoweringBuilder::FinalizeProgram(uint8_t root_ssa, const LogicalType &r
         (out.produces_varchar ? static_cast<uint32_t>(TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR)
                               : 0u);
 
+    std::string contract_err;
+    if (!VerifyFinalizedProgramContract(contract_err)) {
+        Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+             "post-lowering bytecode contract check failed: " + contract_err);
+        return;
+    }
+
     ClassifyProgramShape();
     out.recommended_expr_variant = ExprProgramLowerer::RecommendExprVariant(
         out.program, opts, out.is_pure_affine, out.matches_aot_template);
@@ -1037,6 +1259,384 @@ void ExprLoweringBuilder::FinalizeProgram(uint8_t root_ssa, const LogicalType &r
     out.ok = true;
     out.fail_code = static_cast<int32_t>(TENZZA_EXPR_OK);
     out.error.clear();
+}
+
+bool ExprLoweringBuilder::VerifyFinalizedProgramContract(std::string &reason) const {
+    const TenzzaExprProgramDesc &prog = out.program;
+    if (prog.num_instructions == 0u || prog.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) {
+        reason = "invalid instruction count";
+        return false;
+    }
+    if (prog.output_reg >= 64u || !IsValidDTypeHost(prog.output_dtype)) {
+        reason = "invalid output register or dtype";
+        return false;
+    }
+    if (prog.num_inputs != out.inputs.size() || prog.max_live_regs > 64u) {
+        reason = "invalid input count or live register count";
+        return false;
+    }
+    if (prog.num_string_lits > TENZZA_EXPR_MAX_CONST_STRINGS ||
+        prog.string_pool_bytes > TENZZA_EXPR_CONST_STRING_POOL_BYTES) {
+        reason = "constant string pool out of bounds";
+        return false;
+    }
+
+    uint8_t reg_def[64];
+    uint8_t reg_dtype[64];
+    std::memset(reg_def, 0, sizeof(reg_def));
+    std::memset(reg_dtype, 0, sizeof(reg_dtype));
+    const uint8_t kUnused = 0xFFu;
+
+    for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
+        const TenzzaExprInstr &ins = prog.instructions[pc];
+        if (ins.dst_reg >= 64u || !IsValidDTypeHost(ins.result_type)) {
+            reason = "instruction dst_reg or result_type invalid";
+            return false;
+        }
+        const bool has0 = (ins.src0_reg < 64u && reg_def[ins.src0_reg] != 0u);
+        const bool has1 = (ins.src1_reg < 64u && reg_def[ins.src1_reg] != 0u);
+        const bool has2 = (ins.src2_reg < 64u && reg_def[ins.src2_reg] != 0u);
+        const uint8_t d0 = has0 ? reg_dtype[ins.src0_reg] : 0xFFu;
+        const uint8_t d1 = has1 ? reg_dtype[ins.src1_reg] : 0xFFu;
+        const uint8_t d2 = has2 ? reg_dtype[ins.src2_reg] : 0xFFu;
+
+        switch (static_cast<TenzzaExprOp>(ins.opcode)) {
+        case TENZZA_EOP_COLUMN:
+            if (ins.src0_reg >= out.inputs.size() ||
+                static_cast<uint8_t>(out.inputs[ins.src0_reg].tenzza_dtype) != ins.result_type) {
+                reason = "COLUMN input index or dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_CONSTANT:
+            if (ins.result_type == TENZZA_DTYPE_VARCHAR &&
+                (ins.flags & TENZZA_EXPR_INSTR_FLAG_CONST_NULL) == 0u &&
+                ins.src0_reg >= prog.num_string_lits) {
+                reason = "CONSTANT VARCHAR string literal out of range";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_REFERENCE:
+            if (!has0 || d0 != ins.result_type) {
+                reason = "REFERENCE register/dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_ADD:
+        case TENZZA_EOP_SUBTRACT:
+        case TENZZA_EOP_MULTIPLY:
+            if (!has0 || !has1 || d0 != ins.result_type || d1 != ins.result_type ||
+                (!IsNumeric64DTypeHost(ins.result_type) && ins.result_type != TENZZA_DTYPE_I128)) {
+                reason = "ADD/SUB/MUL operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_DIVIDE:
+            if (!has0 || !has1 || !IsNumeric64DTypeHost(d0) || !IsNumeric64DTypeHost(d1) ||
+                !IsNumeric64DTypeHost(ins.result_type)) {
+                reason = "DIVIDE operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_INT_DIV:
+        case TENZZA_EOP_MOD:
+            if (!has0 || !has1 || d0 != ins.result_type || d1 != ins.result_type ||
+                (!IsIntegerDTypeHost(ins.result_type) &&
+                 !(ins.opcode == TENZZA_EOP_MOD && IsFloatDTypeHost(ins.result_type)))) {
+                reason = "INT_DIV/MOD operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_DECIMAL_ADD:
+        case TENZZA_EOP_DECIMAL_SUBTRACT:
+        case TENZZA_EOP_DECIMAL_MULTIPLY:
+        case TENZZA_EOP_DECIMAL_DIV:
+            if (!has0 || !has1 || d0 != ins.result_type || d1 != ins.result_type ||
+                !((ins.result_type == TENZZA_DTYPE_I32 && ins.aux_u8 <= 9u) ||
+                  (ins.result_type == TENZZA_DTYPE_I64 && ins.aux_u8 <= 18u) ||
+                  (ins.result_type == TENZZA_DTYPE_I128 && ins.aux_u8 <= 38u))) {
+                reason = "DECIMAL op operand/width contract mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_DECIMAL128_ADD:
+        case TENZZA_EOP_DECIMAL128_SUB:
+        case TENZZA_EOP_DECIMAL128_MUL:
+        case TENZZA_EOP_DECIMAL128_DIV:
+            if (!has0 || !has1 || ins.result_type != TENZZA_DTYPE_I128 || ins.aux_u8 > 38u ||
+                (d0 != TENZZA_DTYPE_I128 && d0 != TENZZA_DTYPE_I64) ||
+                (d1 != TENZZA_DTYPE_I128 && d1 != TENZZA_DTYPE_I64)) {
+                reason = "DECIMAL128 op operand/width contract mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_NEG:
+        case TENZZA_EOP_ABS:
+            if (!has0 || d0 != ins.result_type ||
+                (!IsNumeric64DTypeHost(ins.result_type) && ins.result_type != TENZZA_DTYPE_I128) ||
+                (ins.opcode == TENZZA_EOP_NEG && IsUnsignedIntDTypeHost(ins.result_type))) {
+                reason = "NEG/ABS operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_EQUAL:
+        case TENZZA_EOP_NOT_EQUAL:
+        case TENZZA_EOP_LESS_THAN:
+        case TENZZA_EOP_LESS_THAN_OR_EQUAL:
+        case TENZZA_EOP_GREATER_THAN:
+        case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
+        case TENZZA_EOP_IS_DISTINCT_FROM:
+        case TENZZA_EOP_IS_NOT_DISTINCT_FROM:
+            if (!has0 || !has1 || ins.result_type != TENZZA_DTYPE_BOOL || d0 != d1) {
+                reason = "comparison operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_AND:
+        case TENZZA_EOP_OR:
+            if (!has0 || !has1 || ins.result_type != TENZZA_DTYPE_BOOL ||
+                d0 != TENZZA_DTYPE_BOOL || d1 != TENZZA_DTYPE_BOOL) {
+                reason = "AND/OR operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_NOT:
+        case TENZZA_EOP_IS_TRUE:
+        case TENZZA_EOP_IS_FALSE:
+        case TENZZA_EOP_IS_NOT_TRUE:
+        case TENZZA_EOP_IS_NOT_FALSE:
+            if (!has0 || ins.result_type != TENZZA_DTYPE_BOOL || d0 != TENZZA_DTYPE_BOOL) {
+                reason = "unary boolean op dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_IS_NULL:
+        case TENZZA_EOP_IS_NOT_NULL:
+            if (!has0 || ins.result_type != TENZZA_DTYPE_BOOL) {
+                reason = "IS_[NOT_]NULL operand invalid";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_CAST:
+        case TENZZA_EOP_TRY_CAST:
+            if (!has0 || d0 == TENZZA_DTYPE_VARCHAR || ins.result_type == TENZZA_DTYPE_VARCHAR) {
+                reason = "CAST/TRY_CAST operand invalid";
+                return false;
+            }
+            if ((ins.flags & expr_cast::kLogicalCast) != 0u &&
+                !ValidLogicalCastSpecHost(ins.imm_u64, d0, ins.result_type)) {
+                reason = "CAST/TRY_CAST logical cast spec invalid";
+                return false;
+            }
+            if (ins.opcode == TENZZA_EOP_TRY_CAST) {
+                if (ins.aux_u8 == 1u && (d0 != TENZZA_DTYPE_I32 || ins.result_type != TENZZA_DTYPE_I64)) {
+                    reason = "TRY_CAST aux=1 dtype mismatch";
+                    return false;
+                }
+                if (ins.aux_u8 == 2u && (d0 != TENZZA_DTYPE_I64 || ins.result_type != TENZZA_DTYPE_I32)) {
+                    reason = "TRY_CAST aux=2 dtype mismatch";
+                    return false;
+                }
+                if (ins.aux_u8 > 2u ||
+                    ((d0 == TENZZA_DTYPE_I128 || ins.result_type == TENZZA_DTYPE_I128) &&
+                     ins.aux_u8 != 0u)) {
+                    reason = "TRY_CAST aux contract mismatch";
+                    return false;
+                }
+            }
+            break;
+        case TENZZA_EOP_CASE_WHEN:
+            if (!has0 || !has1 || !has2 || d0 != TENZZA_DTYPE_BOOL ||
+                d1 != ins.result_type || d2 != ins.result_type) {
+                reason = "CASE_WHEN operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_COALESCE:
+        case TENZZA_EOP_NULLIF:
+        case TENZZA_EOP_GREATEST:
+        case TENZZA_EOP_LEAST:
+            if (!has0 || !has1 || d0 != ins.result_type || d1 != ins.result_type) {
+                reason = "COALESCE/NULLIF/GREATEST/LEAST operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_DATE_TRUNC_SECOND:
+        case TENZZA_EOP_DATE_TRUNC_MINUTE:
+        case TENZZA_EOP_DATE_TRUNC_HOUR:
+            if (!has0 || (d0 != TENZZA_DTYPE_I32 && d0 != TENZZA_DTYPE_I64) ||
+                ins.result_type != TENZZA_DTYPE_I64) {
+                reason = "DATE_TRUNC_SUBDAY operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_DATE_TRUNC_DAY:
+        case TENZZA_EOP_DATE_TRUNC_WEEK:
+        case TENZZA_EOP_DATE_TRUNC_MONTH:
+        case TENZZA_EOP_DATE_TRUNC_QUARTER:
+        case TENZZA_EOP_DATE_TRUNC_YEAR:
+        case TENZZA_EOP_TIMESTAMP_TO_DATE:
+        case TENZZA_EOP_EXTRACT_YEAR:
+        case TENZZA_EOP_EXTRACT_MINUTE:
+        case TENZZA_EOP_EXTRACT_SECOND:
+        case TENZZA_EOP_EXTRACT_HOUR:
+        case TENZZA_EOP_EXTRACT_DAY:
+        case TENZZA_EOP_EXTRACT_MONTH:
+        case TENZZA_EOP_EXTRACT_QUARTER:
+        case TENZZA_EOP_EXTRACT_DOW:
+        case TENZZA_EOP_EXTRACT_DOY:
+        case TENZZA_EOP_EXTRACT_WEEK:
+            if (!has0 || (d0 != TENZZA_DTYPE_I32 && d0 != TENZZA_DTYPE_I64) ||
+                (ins.result_type != TENZZA_DTYPE_I32 && ins.result_type != TENZZA_DTYPE_I64)) {
+                reason = "temporal extract/trunc operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_EXTRACT_EPOCH:
+            if (!has0 || (d0 != TENZZA_DTYPE_I32 && d0 != TENZZA_DTYPE_I64) ||
+                (ins.result_type != TENZZA_DTYPE_F64 && ins.result_type != TENZZA_DTYPE_F32)) {
+                reason = "EXTRACT_EPOCH operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_STRING_PRED_REF:
+            if (ins.src0_reg >= out.string_ops.size() ||
+                (ins.result_type != TENZZA_DTYPE_BOOL && ins.result_type != TENZZA_DTYPE_I64 &&
+                 ins.result_type != TENZZA_DTYPE_VARCHAR)) {
+                reason = "STRING_PRED_REF index or dtype invalid";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_STRING_SLICE_LIT:
+            if (ins.result_type != TENZZA_DTYPE_VARCHAR ||
+                ((ins.flags & TENZZA_EXPR_INSTR_FLAG_CONST_NULL) == 0u &&
+                 ins.src0_reg >= prog.num_string_lits)) {
+                reason = "STRING_SLICE_LIT literal index invalid";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_STRING_SUBSTR:
+            if (!has0 || d0 != TENZZA_DTYPE_VARCHAR || ins.result_type != TENZZA_DTYPE_VARCHAR) {
+                reason = "STRING_SUBSTR operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_FLOOR:
+        case TENZZA_EOP_CEIL:
+        case TENZZA_EOP_TRUNC:
+            if (!has0 || d0 != ins.result_type || !IsNumeric64DTypeHost(ins.result_type)) {
+                reason = "FLOOR/CEIL/TRUNC operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_ROUND:
+            if (!has0 || d0 != ins.result_type || !IsNumeric64DTypeHost(ins.result_type) ||
+                (ins.src1_reg != kUnused && (!has1 || !IsIntegerDTypeHost(d1)))) {
+                reason = "ROUND operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_SIGN:
+            if (!has0 || !IsNumeric64DTypeHost(d0) ||
+                (ins.result_type != TENZZA_DTYPE_I8 && ins.result_type != TENZZA_DTYPE_I32 &&
+                 ins.result_type != TENZZA_DTYPE_I64)) {
+                reason = "SIGN operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_SQRT:
+        case TENZZA_EOP_LN:
+        case TENZZA_EOP_LOG10:
+        case TENZZA_EOP_EXP:
+            if (!has0 || d0 != ins.result_type || !IsFloatDTypeHost(ins.result_type)) {
+                reason = "float unary math operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_POW:
+            if (!has0 || !has1 || d0 != ins.result_type || d1 != ins.result_type ||
+                !IsFloatDTypeHost(ins.result_type)) {
+                reason = "POW operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_BIT_AND:
+        case TENZZA_EOP_BIT_OR:
+        case TENZZA_EOP_BIT_XOR:
+        case TENZZA_EOP_BIT_SHL:
+        case TENZZA_EOP_BIT_SHR:
+            if (!has0 || !has1 || d0 != ins.result_type || d1 != ins.result_type ||
+                !IsIntegerDTypeHost(ins.result_type)) {
+                reason = "bitwise binary operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_BIT_NOT:
+            if (!has0 || d0 != ins.result_type || !IsIntegerDTypeHost(ins.result_type)) {
+                reason = "BIT_NOT operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_EPOCH_MS:
+            if (!has0 || !IsIntegerDTypeHost(d0) || ins.result_type != TENZZA_DTYPE_I64) {
+                reason = "EPOCH_MS operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_MAKE_DATE:
+            if (!has0 || !has1 || !has2 || !IsIntegerDTypeHost(d0) || !IsIntegerDTypeHost(d1) ||
+                !IsIntegerDTypeHost(d2) ||
+                (ins.result_type != TENZZA_DTYPE_I32 && ins.result_type != TENZZA_DTYPE_I64)) {
+                reason = "MAKE_DATE operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_ADD_MONTHS_INTERVAL:
+            if (!has0 || (d0 != TENZZA_DTYPE_I32 && d0 != TENZZA_DTYPE_I64) ||
+                (ins.result_type != TENZZA_DTYPE_I32 && ins.result_type != TENZZA_DTYPE_I64) ||
+                (ins.src1_reg != kUnused && (!has1 || !IsIntegerDTypeHost(d1)))) {
+                reason = "ADD_MONTHS_INTERVAL operand dtype mismatch";
+                return false;
+            }
+            break;
+        case TENZZA_EOP_DECIMAL_ROUND:
+        case TENZZA_EOP_DECIMAL_TRUNC: {
+            if (!has0 || d0 != ins.result_type) {
+                reason = "DECIMAL_ROUND/TRUNC operand dtype mismatch";
+                return false;
+            }
+            const bool is_dec128 = (ins.result_type == TENZZA_DTYPE_I128);
+            if (!((ins.result_type == TENZZA_DTYPE_I16 && ins.aux_u8 <= 4u) ||
+                  (ins.result_type == TENZZA_DTYPE_I32 && ins.aux_u8 <= 9u) ||
+                  (ins.result_type == TENZZA_DTYPE_I64 && ins.aux_u8 <= 18u) ||
+                  (is_dec128 && ins.aux_u8 <= 38u))) {
+                reason = "DECIMAL_ROUND/TRUNC width contract mismatch";
+                return false;
+            }
+            const uint32_t max_s = is_dec128 ? 38u : 18u;
+            const uint32_t in_s = static_cast<uint32_t>(ins.imm_u64 & 0xFFFFFFFFULL);
+            const uint32_t out_s_p1 = static_cast<uint32_t>(ins.imm_u64 >> 32u);
+            if (in_s > max_s || (out_s_p1 > 0u && (out_s_p1 - 1u) > max_s) ||
+                (ins.src1_reg != kUnused && (!has1 || !IsIntegerDTypeHost(d1)))) {
+                reason = "DECIMAL_ROUND/TRUNC scale or digits mismatch";
+                return false;
+            }
+            break;
+        }
+        default:
+            reason = "unsupported opcode in finalized program";
+            return false;
+        }
+
+        reg_dtype[ins.dst_reg] = ins.result_type;
+        reg_def[ins.dst_reg] = 1u;
+    }
+
+    if (reg_def[prog.output_reg] == 0u || reg_dtype[prog.output_reg] != prog.output_dtype) {
+        reason = "output register undefined or dtype mismatch";
+        return false;
+    }
+    return true;
 }
 
 void ExprLoweringBuilder::ClassifyProgramShape() {
@@ -1209,10 +1809,22 @@ LoweredExprProgram ExprProgramLowerer::LowerConjunction(
     }
     expr_lower_detail::ExprLoweringBuilder builder(options, result);
     uint8_t cur_reg = 0;
-    if (!builder.LowerNode(*predicates[0], cur_reg)) return result;
+    if (!builder.LowerNodeOrTypedNull(*predicates[0], LogicalType::BOOLEAN, cur_reg)) return result;
+    if (builder.RegDType(cur_reg) != TENZZA_DTYPE_BOOL) {
+        builder.Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                     "conjunction predicate must be BOOLEAN");
+        return result;
+    }
     for (size_t i = 1; i < predicates.size(); ++i) {
         uint8_t rhs_reg = 0;
-        if (!builder.LowerNode(*predicates[i], rhs_reg)) return result;
+        if (!builder.LowerNodeOrTypedNull(*predicates[i], LogicalType::BOOLEAN, rhs_reg)) {
+            return result;
+        }
+        if (builder.RegDType(rhs_reg) != TENZZA_DTYPE_BOOL) {
+            builder.Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                         "conjunction predicate must be BOOLEAN");
+            return result;
+        }
         if (!builder.EmitInstr(
                 expr_lower_detail::MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, cur_reg, rhs_reg),
                 cur_reg)) {

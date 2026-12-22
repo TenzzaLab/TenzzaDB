@@ -1531,6 +1531,14 @@ bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &
                                    const uint64_t *d_filter_bits_or_null,
                                    DeviceColumn &out_hi_col, DeviceColumn &out_lo_col);
 
+// Defined in ops_distinct_on_r3.cpp (R3-Fix-C single-pass ordered DISTINCT ON).
+#ifdef TENZZA_PACKED_VARCHAR_130
+bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &node,
+                                              DeviceTable &out_table);
+#endif
+bool TryExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecNode &node,
+                                            DeviceTable &input, DeviceTable &out_table);
+
 DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &node,
                                         DeviceTable input) {
     if (IsHostBackedTable(input)) {
@@ -2195,11 +2203,25 @@ DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node) {
         }
 #endif
     }
+#ifdef TENZZA_PACKED_VARCHAR_130
+    if (!state.disable_specializations && has_distinct_order_by) {
+        DeviceTable ord_store_out;
+        if (ops_detail::TryExecuteOrderedDistinctOnOverStoreScan(state, node, ord_store_out)) {
+            return ord_store_out;
+        }
+    }
+#endif
 
     DeviceTable input = ExecuteExecNode(state, *node.children[0]);
     EnsureHostTableUploadedToGpu(state, input);
     if (input.row_count == 0ULL) {
         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    }
+    if (!state.disable_specializations && has_distinct_order_by) {
+        DeviceTable ord_arg_out;
+        if (ops_detail::TryExecuteOrderedDistinctOnAsArgMinMax(state, node, input, ord_arg_out)) {
+            return ord_arg_out;
+        }
     }
     if (has_distinct_order_by) {
         if (input.has_filter_bitmask) {

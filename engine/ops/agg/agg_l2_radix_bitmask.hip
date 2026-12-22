@@ -1028,15 +1028,30 @@ __global__ void L2DistPartKernel(GaggKeySet keys, InlineKeyPackPlan kp, int key_
     }
 }
 
-__global__ void L2DistPartInsertKernel(GaggKeySet keys, InlineKeyPackPlan kp, int key_mode,
-                                       const uint32_t *d_part_rows, uint32_t part_start, uint32_t part_count,
-                                       uint64_t ht_cap, uint64_t *d_entries, uint32_t *d_row_slots,
-                                       uint32_t *d_need_grow) {
+__global__ void L2DistBatchPartInsertKernel(GaggKeySet keys, InlineKeyPackPlan kp, int key_mode,
+                                            const uint32_t *d_part_rows, const uint32_t *d_part_off,
+                                            uint32_t part_base, uint32_t batch_row_base,
+                                            uint64_t ht_cap, uint64_t *d_batch_entries,
+                                            uint32_t *d_batch_row_slots, uint32_t *d_need_grow) {
+    const uint32_t b = blockIdx.y;
+    const uint32_t p = part_base + b;
+    const uint32_t p_start = d_part_off[p];
+    const uint32_t p_cnt = d_part_off[p + 1u] - p_start;
+    if (p_cnt == 0u) return;
+
+    uint64_t *d_entries = d_batch_entries + static_cast<size_t>(b) * ht_cap;
+    uint32_t *d_row_slots = d_batch_row_slots + static_cast<size_t>(p_start - batch_row_base);
     const uint64_t cap_mask = ht_cap - 1ULL;
-    const uint64_t max_probe = (ht_cap < 1024ULL) ? ht_cap : 1024ULL;
+    const uint64_t max_probe = (ht_cap < 2048ULL) ? ht_cap : 2048ULL;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < part_count; i += stride) {
-        const uint32_t r = d_part_rows[part_start + i];
+    uint32_t iter = 0u;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < p_cnt;
+         i += stride, ++iter) {
+        if ((iter & 15u) == 0u &&
+            *reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) {
+            return;
+        }
+        const uint32_t r = d_part_rows[p_start + i];
         uint64_t h64 = 0ULL, k0 = 0ULL, k1 = 0ULL;
         tenzza::fusion::ShortStrKey128 sk{};
         if (key_mode == 1) { k0 = LoadInlineFixed64KeyWithPlan(keys, kp, r); h64 = SplitMix64(k0); }
@@ -1072,23 +1087,55 @@ __global__ void L2DistPartInsertKernel(GaggKeySet keys, InlineKeyPackPlan kp, in
     }
 }
 
-__global__ void L2DistCompactSlotsKernel(const uint64_t *d_entries, uint64_t ht_cap, uint32_t *d_slot_gid,
-                                         uint32_t *d_part_rep, uint32_t *d_part_ng) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t sl = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; sl < ht_cap; sl += stride) {
+__global__ void L2DistBatchCompactSlotsKernel(const uint64_t *d_batch_entries, uint64_t ht_cap,
+                                              uint32_t max_batch_rep, const uint32_t *d_need_grow,
+                                              uint32_t *d_batch_slot_gid, uint32_t *d_batch_rep,
+                                              uint32_t *d_batch_ng) {
+    // Uniform early exit across the entire block before any __syncthreads().
+    if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
+
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_chunk[17];
+    __shared__ uint32_t s_base;
+
+    const uint32_t b = blockIdx.y;
+    const uint64_t *d_entries = d_batch_entries + static_cast<size_t>(b) * ht_cap;
+    uint32_t *d_slot_gid = d_batch_slot_gid + static_cast<size_t>(b) * ht_cap;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    // ht_cap is always a power of 2 >= kBlockThreads (256), so all threads execute uniform iters.
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < ht_cap;
+         base += stride) {
+        const uint64_t sl = base + threadIdx.x;
         const uint64_t ent = d_entries[sl];
-        if (ent == kEmptyEntryU64) { d_slot_gid[sl] = kInvalidGroupId; continue; }
-        const uint32_t gid = atomicAdd(d_part_ng, 1u);
-        d_slot_gid[sl] = gid;
-        d_part_rep[gid] = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+        const bool occ = (ent != kEmptyEntryU64);
+        const uint32_t gid =
+            BlockCompactAlloc256(occ ? 1u : 0u, d_batch_ng, s_scan, s_chunk, s_base);
+        if (occ) {
+            d_slot_gid[sl] = gid;
+            if (gid < max_batch_rep) d_batch_rep[gid] = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+        } else {
+            d_slot_gid[sl] = kInvalidGroupId;
+        }
     }
 }
 
-__global__ void L2DistMapRowGidsKernel(const uint32_t *d_row_slots, const uint32_t *d_slot_gid,
-                                       uint32_t count, uint32_t *d_row_gids) {
+__global__ void L2DistBatchMapRowGidsKernel(const uint32_t *d_part_off, uint32_t part_base,
+                                            uint32_t batch_row_base, uint64_t ht_cap,
+                                            const uint32_t *d_batch_row_slots,
+                                            const uint32_t *d_batch_slot_gid,
+                                            uint32_t *d_batch_row_gids) {
+    const uint32_t b = blockIdx.y;
+    const uint32_t p = part_base + b;
+    const uint32_t p_start = d_part_off[p];
+    const uint32_t p_cnt = d_part_off[p + 1u] - p_start;
+    if (p_cnt == 0u) return;
+
+    const uint32_t local_off = p_start - batch_row_base;
+    const uint32_t *d_slot_gid = d_batch_slot_gid + static_cast<size_t>(b) * ht_cap;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
-        d_row_gids[i] = d_slot_gid[d_row_slots[i]];
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < p_cnt;
+         i += stride) {
+        d_batch_row_gids[local_off + i] = d_slot_gid[d_batch_row_slots[local_off + i]];
     }
 }
 
@@ -1355,6 +1402,7 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     DeviceBuf d_hist, d_boff, d_scan_tmp, d_part_off, d_str_ovf;
+    StreamSyncGuard hist_guard;
     if (!d_hist.Alloc((hist_len + 1u) * sizeof(uint32_t), &tracker) ||
         !d_boff.Alloc((hist_len + 1u) * sizeof(uint32_t), &tracker) ||
         !d_scan_tmp.Alloc(std::max<size_t>(kScratchAlign, scan_tmp), &tracker) ||
@@ -1362,6 +1410,7 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
         !d_str_ovf.Alloc(sizeof(uint32_t), &tracker)) {
         return TENZZA_AGG_OK;
     }
+    hist_guard.Arm(stream);
 
     std::vector<uint32_t> h_part_off(num_parts + 1u, 0u);
     uint32_t total_passing = 0u;
@@ -1403,12 +1452,16 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
 
     d_hist.Reset(); d_scan_tmp.Reset();
     DeviceBuf d_part_rows;
+    StreamSyncGuard scatter_guard;
     if (!d_part_rows.Alloc(static_cast<size_t>(total_passing) * sizeof(uint32_t), &tracker)) return TENZZA_AGG_OK;
+    scatter_guard.Arm(stream);
     L2DistPartKernel<true><<<hist_blocks, kBlockThreads, 0, stream>>>(
         ctx.keys, kp, key_mode, eff_gfilter, d_act_rows, n, num_parts, d_boff.As<uint32_t>(),
         nullptr, nullptr, d_part_rows.As<uint32_t>(), d_str_ovf.As<uint32_t>());
     if (HipFail(hipGetLastError()) || !SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-    d_boff.Reset(); d_part_off.Reset(); d_str_ovf.Reset(); d_inline_filtered.Reset();
+    scatter_guard.Disarm();
+    hist_guard.Disarm();
+    d_boff.Reset(); d_str_ovf.Reset(); d_inline_filtered.Reset();
 
     const uint64_t out_cap = std::min<uint64_t>(static_cast<uint64_t>(total_passing), result->capacity_groups);
     DeviceBuf d_rep_rows, d_soa_buf;
@@ -1426,88 +1479,188 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
     for (uint32_t p = 0u; p < num_parts; ++p) max_part_rows = std::max(max_part_rows, h_part_off[p + 1u] - h_part_off[p]);
     if (max_part_rows == 0u) return TENZZA_AGG_OK;
 
+    // Batched multi-partition L2 processing: eliminates up to 512 serial SyncStream loops by
+    // launching 1 grid of cur_b partitions (insert + compact in 1 sync) and batching
+    // ComputeCountDistinctForGroups across the whole wave.
+    const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
+    const uint64_t est_p_ndv = std::max<uint64_t>(64ULL, (est_ndv + num_parts - 1ULL) / num_parts);
+    uint64_t part_ht_cap = NextPow2(std::max<uint64_t>(256ULL, est_p_ndv * 2ULL));
+    const uint64_t max_batch_ht_bytes = std::max<uint64_t>(l2_target * 2ULL, 16ULL << 20);
+    const uint32_t target_batch_rows = std::max<uint32_t>(
+        max_part_rows,
+        static_cast<uint32_t>(std::min<uint64_t>(4194304ULL, std::max<uint64_t>(262144ULL, total_passing / 8u))));
+
     DeviceBuf d_p_row_slots, d_p_row_gids, d_p_rep, d_p_ctrl, d_p_entries, d_p_slot_gid;
     StreamSyncGuard part_guard;
     part_guard.Arm(stream);
-    if (!d_p_row_slots.Alloc(static_cast<size_t>(max_part_rows) * sizeof(uint32_t), &tracker) ||
-        !d_p_row_gids.Alloc(static_cast<size_t>(max_part_rows) * sizeof(uint32_t), &tracker) ||
-        !d_p_rep.Alloc(static_cast<size_t>(max_part_rows) * sizeof(uint32_t), &tracker) ||
-        !d_p_ctrl.Alloc(2u * sizeof(uint32_t), &tracker)) {
-        return TENZZA_AGG_OK;
-    }
+    if (!d_p_ctrl.Alloc(2u * sizeof(uint32_t), &tracker)) return TENZZA_AGG_OK;
 
-    uint64_t part_ht_cap = NextPow2(std::max<uint64_t>(256ULL, ((est_ndv + num_parts - 1ULL) / num_parts) * 2ULL));
     uint32_t global_groups = 0u;
     GaggAggSet part_aggs = ctx.aggs;
     part_aggs.global_filter = nullptr;
     const bool has_non_dist = HasAnyNonDistinctAgg(part_aggs);
 
-    for (uint32_t p = 0u; p < num_parts; ++p) {
+    for (uint32_t p_base = 0u; p_base < num_parts;) {
         if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
-        const uint32_t p_start = h_part_off[p], p_cnt = h_part_off[p + 1u] - p_start;
-        if (p_cnt == 0u) continue;
-        uint32_t p_ng = 0u; bool p_ok = false;
-        const uint64_t max_p_cap = NextPow2(std::max<uint64_t>(256ULL, static_cast<uint64_t>(p_cnt) * 2ULL));
-        for (uint32_t attempt = 0u; attempt < 5u; ++attempt) {
-            if (d_p_entries.bytes < static_cast<size_t>(part_ht_cap) * sizeof(uint64_t)) {
-                d_p_entries.Reset(); d_p_slot_gid.Reset();
-                if (!d_p_entries.Alloc(static_cast<size_t>(part_ht_cap) * sizeof(uint64_t), &tracker) ||
-                    !d_p_slot_gid.Alloc(static_cast<size_t>(part_ht_cap) * sizeof(uint32_t), &tracker)) return TENZZA_AGG_OK;
-            }
-            if (HipFail(hipMemsetAsync(d_p_entries.ptr, 0xFF, static_cast<size_t>(part_ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(d_p_ctrl.ptr, 0, 2u * sizeof(uint32_t), stream))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-            L2DistPartInsertKernel<<<std::max<uint32_t>(1u, GridBlocksFor(p_cnt)), kBlockThreads, 0, stream>>>(
-                ctx.keys, kp, key_mode, d_part_rows.As<uint32_t>(), p_start, p_cnt, part_ht_cap,
-                d_p_entries.As<uint64_t>(), d_p_row_slots.As<uint32_t>(), d_p_ctrl.As<uint32_t>());
-            uint32_t h_grow = 0u;
-            if (HipFail(hipGetLastError()) ||
-                HipFail(hipMemcpyAsync(&h_grow, d_p_ctrl.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
-                !SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-            if (h_grow == 0u) {
-                L2DistCompactSlotsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(part_ht_cap)), kBlockThreads, 0, stream>>>(
-                    d_p_entries.As<uint64_t>(), part_ht_cap, d_p_slot_gid.As<uint32_t>(),
-                    d_p_rep.As<uint32_t>(), d_p_ctrl.As<uint32_t>() + 1u);
-                if (HipFail(hipGetLastError()) ||
-                    HipFail(hipMemcpyAsync(&p_ng, d_p_ctrl.As<uint32_t>() + 1u, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
-                    !SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-                p_ok = true; break;
-            }
-            if (part_ht_cap >= max_p_cap) break;
-            part_ht_cap = std::min<uint64_t>(max_p_cap, part_ht_cap << 1u);
+        while (p_base < num_parts && h_part_off[p_base + 1u] == h_part_off[p_base]) ++p_base;
+        if (p_base >= num_parts) break;
+        // Pick a wave [p_base .. p_base + cur_b - 1] whose total HT fits inside L2 target
+        // and whose combined row slice stays within target_batch_rows.
+        uint32_t max_b_for_ht = static_cast<uint32_t>(
+            std::max<uint64_t>(1ULL, max_batch_ht_bytes / std::max<uint64_t>(1ULL, part_ht_cap * 12ULL)));
+        max_b_for_ht = std::min<uint32_t>(max_b_for_ht, std::min<uint32_t>(32u, num_parts - p_base));
+        uint32_t cur_b = 0u;
+        uint32_t batch_rows = 0u;
+        uint32_t batch_max_p_rows = 0u;
+        while (cur_b < max_b_for_ht) {
+            const uint32_t p = p_base + cur_b;
+            const uint32_t p_cnt = h_part_off[p + 1u] - h_part_off[p];
+            if (cur_b > 0u && batch_rows + p_cnt > target_batch_rows) break;
+            batch_rows += p_cnt;
+            if (p_cnt > batch_max_p_rows) batch_max_p_rows = p_cnt;
+            ++cur_b;
         }
-        if (!p_ok) return TENZZA_AGG_OK;
-        if (p_ng == 0u) continue;
-        if (static_cast<uint64_t>(global_groups) + static_cast<uint64_t>(p_ng) > out_cap) {
-            result->out_num_groups = static_cast<uint64_t>(global_groups) + static_cast<uint64_t>(p_ng);
+        if (cur_b == 0u) cur_b = 1u;
+        if (batch_rows == 0u) {
+            p_base += cur_b;
+            continue;
+        }
+
+        const uint32_t batch_row_base = h_part_off[p_base];
+        const size_t row_buf_bytes = static_cast<size_t>(batch_rows) * sizeof(uint32_t);
+        if (d_p_row_slots.bytes < row_buf_bytes) {
+            if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            d_p_row_slots.Reset();
+            d_p_row_gids.Reset();
+            d_p_rep.Reset();
+            if (!d_p_row_slots.Alloc(row_buf_bytes, &tracker) ||
+                !d_p_row_gids.Alloc(row_buf_bytes, &tracker) ||
+                !d_p_rep.Alloc(row_buf_bytes, &tracker)) {
+                return TENZZA_AGG_OK;
+            }
+        }
+
+        uint64_t max_p_cap =
+            NextPow2(std::max<uint64_t>(256ULL, static_cast<uint64_t>(batch_max_p_rows) * 2ULL));
+        uint64_t cur_ht_cap = std::min<uint64_t>(max_p_cap, std::max<uint64_t>(256ULL, part_ht_cap));
+        uint32_t batch_ng = 0u;
+        bool batch_ok = false;
+
+        for (uint32_t attempt = 0u; attempt < 16u; ++attempt) {
+            const size_t need_entries =
+                static_cast<size_t>(cur_b) * static_cast<size_t>(cur_ht_cap) * sizeof(uint64_t);
+            const size_t need_sgid =
+                static_cast<size_t>(cur_b) * static_cast<size_t>(cur_ht_cap) * sizeof(uint32_t);
+            if (d_p_entries.bytes < need_entries || d_p_slot_gid.bytes < need_sgid) {
+                if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                d_p_entries.Reset();
+                d_p_slot_gid.Reset();
+                if (!d_p_entries.Alloc(need_entries, &tracker) ||
+                    !d_p_slot_gid.Alloc(need_sgid, &tracker)) {
+                    if (cur_b > 1u) {
+                        // Retry from the same p_base with a smaller single-partition batch.
+                        cur_b = 1u;
+                        batch_rows = h_part_off[p_base + 1u] - batch_row_base;
+                        batch_max_p_rows = batch_rows;
+                        max_p_cap = NextPow2(
+                            std::max<uint64_t>(256ULL, static_cast<uint64_t>(batch_max_p_rows) * 2ULL));
+                        cur_ht_cap = std::min<uint64_t>(cur_ht_cap, max_p_cap);
+                        const size_t single_e = static_cast<size_t>(cur_ht_cap) * sizeof(uint64_t);
+                        const size_t single_s = static_cast<size_t>(cur_ht_cap) * sizeof(uint32_t);
+                        if (!d_p_entries.Alloc(single_e, &tracker) ||
+                            !d_p_slot_gid.Alloc(single_s, &tracker)) {
+                            return TENZZA_AGG_OK;
+                        }
+                    } else {
+                        return TENZZA_AGG_OK;
+                    }
+                }
+            }
+            const size_t cur_e_bytes =
+                static_cast<size_t>(cur_b) * static_cast<size_t>(cur_ht_cap) * sizeof(uint64_t);
+            if (HipFail(hipMemsetAsync(d_p_entries.ptr, 0xFF, cur_e_bytes, stream)) ||
+                HipFail(hipMemsetAsync(d_p_ctrl.ptr, 0, 2u * sizeof(uint32_t), stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            const uint32_t iblocks = std::max<uint32_t>(
+                1u, std::min<uint32_t>((sm_cnt * 4u + cur_b - 1u) / cur_b,
+                                       std::max<uint32_t>(1u, GridBlocksFor(batch_max_p_rows))));
+            const uint32_t cblocks = std::max<uint32_t>(
+                1u, std::min<uint32_t>((sm_cnt * 4u + cur_b - 1u) / cur_b,
+                                       std::max<uint32_t>(1u, GridBlocksFor(cur_ht_cap))));
+            L2DistBatchPartInsertKernel<<<dim3(iblocks, cur_b, 1u), kBlockThreads, 0, stream>>>(
+                ctx.keys, kp, key_mode, d_part_rows.As<uint32_t>(), d_part_off.As<uint32_t>(),
+                p_base, batch_row_base, cur_ht_cap, d_p_entries.As<uint64_t>(),
+                d_p_row_slots.As<uint32_t>(), d_p_ctrl.As<uint32_t>());
+            L2DistBatchCompactSlotsKernel<<<dim3(cblocks, cur_b, 1u), kBlockThreads, 0, stream>>>(
+                d_p_entries.As<uint64_t>(), cur_ht_cap, batch_rows, d_p_ctrl.As<uint32_t>(),
+                d_p_slot_gid.As<uint32_t>(), d_p_rep.As<uint32_t>(),
+                d_p_ctrl.As<uint32_t>() + 1u);
+            uint32_t h_ctrl[2] = {0u, 0u};
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(sc.h_meta(), d_p_ctrl.ptr, sizeof(h_ctrl),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                !SyncStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            std::memcpy(h_ctrl, sc.h_meta(), sizeof(h_ctrl));
+            if (h_ctrl[0] == 0u) {
+                batch_ng = h_ctrl[1];
+                if (cur_ht_cap > part_ht_cap) part_ht_cap = cur_ht_cap;
+                batch_ok = true;
+                break;
+            }
+            if (cur_ht_cap >= max_p_cap) break;
+            cur_ht_cap = std::min<uint64_t>(max_p_cap, cur_ht_cap << 1u);
+        }
+        if (!batch_ok) return TENZZA_AGG_OK;
+        if (batch_ng == 0u) {
+            p_base += cur_b;
+            continue;
+        }
+        if (static_cast<uint64_t>(global_groups) + static_cast<uint64_t>(batch_ng) > out_cap) {
+            result->out_num_groups =
+                static_cast<uint64_t>(global_groups) + static_cast<uint64_t>(batch_ng);
             handled_out = true;
             return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
         }
-        const uint32_t pgrid = std::max<uint32_t>(1u, GridBlocksFor(p_cnt));
-        L2DistMapRowGidsKernel<<<pgrid, kBlockThreads, 0, stream>>>(
-            d_p_row_slots.As<uint32_t>(), d_p_slot_gid.As<uint32_t>(), p_cnt, d_p_row_gids.As<uint32_t>());
-        L2CopyRepSliceKernel<<<std::max<uint32_t>(1u, GridBlocksFor(p_ng)), kBlockThreads, 0, stream>>>(
-            d_p_rep.As<uint32_t>(), p_ng, d_rep_rows.As<uint32_t>(), global_groups);
+
+        const uint32_t mblocks = std::max<uint32_t>(
+            1u, std::min<uint32_t>((sm_cnt * 4u + cur_b - 1u) / cur_b,
+                                   std::max<uint32_t>(1u, GridBlocksFor(batch_max_p_rows))));
+        L2DistBatchMapRowGidsKernel<<<dim3(mblocks, cur_b, 1u), kBlockThreads, 0, stream>>>(
+            d_part_off.As<uint32_t>(), p_base, batch_row_base, cur_ht_cap,
+            d_p_row_slots.As<uint32_t>(), d_p_slot_gid.As<uint32_t>(), d_p_row_gids.As<uint32_t>());
+        L2CopyRepSliceKernel<<<std::max<uint32_t>(1u, GridBlocksFor(batch_ng)), kBlockThreads, 0,
+                               stream>>>(
+            d_p_rep.As<uint32_t>(), batch_ng, d_rep_rows.As<uint32_t>(), global_groups);
         if (has_non_dist) {
-            L2DistAccumNonDistinctKernel<<<pgrid, kBlockThreads, 0, stream>>>(
-                part_aggs, d_part_rows.As<uint32_t>(), p_start, d_p_row_gids.As<uint32_t>(), p_cnt, dst_soa, global_groups);
+            const uint32_t bgrid = std::max<uint32_t>(1u, GridBlocksFor(batch_rows));
+            L2DistAccumNonDistinctKernel<<<bgrid, kBlockThreads, 0, stream>>>(
+                part_aggs, d_part_rows.As<uint32_t>(), batch_row_base,
+                d_p_row_gids.As<uint32_t>(), batch_rows, dst_soa, global_groups);
             if (ctx.has_any_var) {
-                L2DistVarPass2Kernel<<<pgrid, kBlockThreads, 0, stream>>>(
-                    part_aggs, d_part_rows.As<uint32_t>(), p_start, d_p_row_gids.As<uint32_t>(), p_cnt, dst_soa, global_groups);
+                L2DistVarPass2Kernel<<<bgrid, kBlockThreads, 0, stream>>>(
+                    part_aggs, d_part_rows.As<uint32_t>(), batch_row_base,
+                    d_p_row_gids.As<uint32_t>(), batch_rows, dst_soa, global_groups);
             }
         }
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         for (uint32_t a = 0u; a < part_aggs.num_aggs; ++a) {
             if (part_aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
             const int32_t drc = ComputeCountDistinctForGroups(
-                stream, sc.h_meta(), part_aggs.aggs[a], nullptr, d_part_rows.As<uint32_t>() + p_start,
-                d_p_row_gids.As<uint32_t>(), p_cnt, p_ng, dst_soa.ptrs[a].u64_a + global_groups, tracker);
+                stream, sc.h_meta(), part_aggs.aggs[a], nullptr,
+                d_part_rows.As<uint32_t>() + batch_row_base, d_p_row_gids.As<uint32_t>(),
+                batch_rows, batch_ng, dst_soa.ptrs[a].u64_a + global_groups, tracker);
             if (drc != TENZZA_AGG_OK) return drc;
         }
-        global_groups += p_ng;
+        global_groups += batch_ng;
+        p_base += cur_b;
     }
 
+    if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     d_p_entries.Reset(); d_p_slot_gid.Reset(); d_p_row_slots.Reset();
-    d_p_row_gids.Reset(); d_p_rep.Reset(); d_p_ctrl.Reset(); d_part_rows.Reset();
+    d_p_row_gids.Reset(); d_p_rep.Reset(); d_p_ctrl.Reset(); d_part_off.Reset(); d_part_rows.Reset();
     const int32_t mrc = MaterializeFinalOutputs(stream, sc.h_meta(), ctx, global_groups,
                                                 d_rep_rows.As<uint32_t>(), dst_soa, nullptr, false, result, tracker);
     if (mrc != TENZZA_AGG_OK) return mrc;

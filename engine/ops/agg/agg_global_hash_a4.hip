@@ -1369,12 +1369,16 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         const bool exceeds_l2 =
             (n >= 1048576ULL && EstimateSingleTableGroupByBytes(ctx, est_cap) > l2_trigger_bytes);
         const bool high_card_distinct =
-            (ctx.has_any_distinct && n >= 2000000ULL && est_ndv >= 65536ULL);
+            (ctx.has_any_distinct && n >= 1048576ULL && est_ndv >= 65536ULL);
         if (l2_requested || exceeds_l2 || high_card_distinct) {
             sc.Release();
             bool l2_handled = false;
-            const int32_t l2_rc = TryRunL2RadixGroupBy(ctx, plan, result, device_id, tracker,
-                                                       est_ndv, l2_handled);
+            const int32_t l2_rc =
+                ctx.has_any_distinct
+                    ? TryRunL2RadixDistinctGroupBy(ctx, plan, result, device_id, tracker, est_ndv,
+                                                   l2_handled)
+                    : TryRunL2RadixGroupBy(ctx, plan, result, device_id, tracker, est_ndv,
+                                           l2_handled);
             if (l2_rc != TENZZA_AGG_OK || l2_handled) return l2_rc;
             sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 4096u,
                                                       device_id);
@@ -2086,6 +2090,10 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
 int32_t RunL2RadixGroupBy(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                           TenzzaAggResultDesc *result, int32_t device_id,
                           ScratchBudgetTracker &tracker, uint64_t est_ndv, bool &handled_out) {
+    if (ctx.has_any_distinct) {
+        return TryRunL2RadixDistinctGroupBy(ctx, plan, result, device_id, tracker, est_ndv,
+                                            handled_out);
+    }
     return TryRunL2RadixGroupBy(ctx, plan, result, device_id, tracker, est_ndv, handled_out);
 }
 

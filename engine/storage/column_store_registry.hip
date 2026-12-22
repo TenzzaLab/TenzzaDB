@@ -274,6 +274,17 @@ void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
     if (static_cast<uint64_t>(free_b) >= need) {
         return;
     }
+    // Proactively shed detachable soft lazy_flat caches (leaving compressed base columns 100%
+    // resident in GPU VRAM) before touching any cold base column.
+    if (Store().TrimSoftCachesToFree(need - static_cast<uint64_t>(free_b), protect) > 0ULL) {
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
+            (void)hipGetLastError();
+            return;
+        }
+        if (static_cast<uint64_t>(free_b) >= need) {
+            return;
+        }
+    }
     const uint64_t deficit = need - static_cast<uint64_t>(free_b);
     if (protect == nullptr) {
         (void)Store().EvictToFree(deficit);
@@ -390,6 +401,15 @@ static void StoreBudgetEvictForArena(size_t target_free_bytes) {
     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
         (void)hipGetLastError();
         return;
+    }
+    if (free_b < target_free_bytes) {
+        const uint64_t soft_deficit = static_cast<uint64_t>(target_free_bytes - free_b);
+        if (Store().TrimSoftCachesToFree(soft_deficit) > 0ULL) {
+            if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
+                (void)hipGetLastError();
+                return;
+            }
+        }
     }
     if (free_b < target_free_bytes) {
         const uint64_t deficit = static_cast<uint64_t>(target_free_bytes - free_b);

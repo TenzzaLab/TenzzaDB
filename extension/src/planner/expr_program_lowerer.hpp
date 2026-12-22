@@ -9,6 +9,7 @@
 #include "tenzza_string_api.h"
 
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/planner/column_binding.hpp"
@@ -557,6 +558,9 @@ inline TenzzaExprInstr MakeExprInstr(TenzzaExprOp op, TenzzaDType dtype, uint8_t
 bool IsNullConstExpr(const Expression &expr);
 bool TryExtractConstInt64(const Expression &expr, int64_t &out_val);
 bool TryExtractConstVarchar(const Expression &expr, bool &is_null, std::string &out_str);
+bool TryExtractConstInterval(const Expression &expr, bool &is_null, interval_t &out_iv);
+bool TryIntervalFixedMicros(int32_t days, int64_t micros, int64_t &out_micros);
+std::string NormalizeDatePartUnit(const std::string &raw);
 
 class ExprLoweringBuilder {
 public:
@@ -566,11 +570,17 @@ public:
     bool FailCollation(const std::string &coll);
     bool MapTypeOrFail(const LogicalType &type, TenzzaDType &dtype,
                        uint8_t &dec_w, uint8_t &dec_s, const char *ctx);
+    TenzzaDType RegDType(uint8_t ssa_reg) const;
     bool EmitInstr(const TenzzaExprInstr &raw, uint8_t &out_ssa_reg);
+    bool EmitConstI32(int32_t val, uint8_t &out_reg);
+    bool EmitConstI64(int64_t val, uint8_t &out_reg);
+    bool EmitConstF64(double val, uint8_t &out_reg);
     bool FindOrAddInputColumn(const Expression &expr, uint8_t &out_idx);
     bool InternStringLiteral(const std::string &lit, uint8_t &out_idx,
                              uint16_t &out_off, uint16_t &out_len);
     bool EmitNullConst(const LogicalType &type, uint8_t &out_reg);
+    bool LowerNodeOrTypedNull(const Expression &expr, const LogicalType &target_type,
+                              uint8_t &out_reg);
     bool LowerConstant(const BoundConstantExpression &cexpr, uint8_t &out_reg);
     bool EmitStringOpRef(const LoweredStringOp &op_in, TenzzaDType rtype,
                          uint8_t extra_flags, uint8_t &out_reg);
@@ -587,8 +597,18 @@ public:
     bool LowerOperator(const BoundOperatorExpression &op_expr, uint8_t &out_reg);
     bool LowerNode(const Expression &expr, uint8_t &out_reg);
     void FinalizeProgram(uint8_t root_ssa, const LogicalType &root_type);
+    bool VerifyFinalizedProgramContract(std::string &reason) const;
 
     // Extended lowering methods implemented in expr_program_lowerer_ext.cpp.
+    bool EmitFloorBucketI64(uint8_t val_reg, int64_t width, uint8_t orig_mod_reg,
+                            bool has_orig_reg, int64_t orig_mod_const, uint8_t &out_reg);
+    bool LowerExtendedExtract(const Expression &arg, const std::string &unit,
+                              const LogicalType &ret_type, uint8_t &out_reg, bool &handled);
+    bool LowerExtendedDateTrunc(const Expression &arg, const std::string &unit,
+                                const LogicalType &ret_type, uint8_t &out_reg, bool &handled);
+    bool LowerLastDay(const BoundFunctionExpression &fn, uint8_t &out_reg, bool &handled);
+    bool LowerTimeBucket(const BoundFunctionExpression &fn, uint8_t &out_reg, bool &handled);
+    bool LowerDateDiff(const BoundFunctionExpression &fn, uint8_t &out_reg, bool &handled);
     bool LowerTemporalFunction(const BoundFunctionExpression &fn,
                                const std::string &lname, uint8_t &out_reg,
                                bool &handled);

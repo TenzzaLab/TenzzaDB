@@ -663,8 +663,37 @@ TenzzaWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
         return TENZZA_WIN_FRAME_UNSUPPORTED;
     }
     if (expr.distinct) {
-        fail_reason_out = "window DISTINCT aggregate is unsupported on native GPU window engine";
-        return TENZZA_WIN_FRAME_UNSUPPORTED;
+        const bool is_full_partition =
+            (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+             expr.end == WindowBoundary::UNBOUNDED_FOLLOWING &&
+             expr.start_expr == nullptr && expr.end_expr == nullptr) ||
+            (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+             expr.end == WindowBoundary::CURRENT_ROW_RANGE &&
+             expr.start_expr == nullptr && expr.end_expr == nullptr && expr.orders.empty());
+        bool distinct_ok = false;
+        if (is_full_partition && expr.type == ExpressionType::WINDOW_AGGREGATE &&
+            expr.aggregate != nullptr && expr.children.size() == 1u && expr.children[0] != nullptr) {
+            const std::string wname = StringUtil::Lower(expr.aggregate->name);
+            const LogicalType &arg_t = expr.children[0]->return_type;
+            const LogicalTypeId ret_id = expr.return_type.id();
+            if (wname == "count" || wname == "min" || wname == "max") {
+                distinct_ok = true;
+            } else if (wname == "sum" || wname == "sum_no_overflow") {
+                distinct_ok = !ResolveColumnType(arg_t).UsesKeyEncoding();
+            } else if (wname == "avg") {
+                if (ret_id == LogicalTypeId::TIME || ret_id == LogicalTypeId::TIMESTAMP ||
+                    ret_id == LogicalTypeId::TIMESTAMP_TZ) {
+                    distinct_ok = (arg_t.id() == ret_id);
+                } else if (ret_id == LogicalTypeId::DOUBLE) {
+                    distinct_ok = !ResolveColumnType(arg_t).UsesKeyEncoding();
+                }
+            }
+        }
+        if (!distinct_ok) {
+            fail_reason_out =
+                "window DISTINCT aggregate is only supported for whole-partition COUNT/SUM/AVG/MIN/MAX";
+            return TENZZA_WIN_FRAME_UNSUPPORTED;
+        }
     }
     if (!expr.arg_orders.empty()) {
         fail_reason_out = "window argument ORDER BY is unsupported on native GPU window engine";

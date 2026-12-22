@@ -123,13 +123,52 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
         if (!ResolveColumnType(fn.return_type).Supported()) return false;
         if (name == "concat" || name == "concat_ws" || name == "nullif" ||
             name == "least" || name == "greatest" || name == "date_part" ||
-            name == "extract" || name == "date_trunc" || name == "year" ||
+            name == "datepart" || name == "extract" || name == "date_trunc" ||
+            name == "datetrunc" || name == "year" || name == "quarter" ||
             name == "month" || name == "day" || name == "hour" || name == "minute" ||
-            name == "second" || name == "+" || name == "-" || name == "*" ||
+            name == "second" || name == "millisecond" || name == "microsecond" ||
+            name == "dow" || name == "isodow" || name == "doy" || name == "week" ||
+            name == "weekday" || name == "weekofyear" || name == "isoyear" ||
+            name == "yearweek" || name == "decade" || name == "century" ||
+            name == "millennium" || name == "era" || name == "julian" ||
+            name == "epoch" || name == "epoch_ms" || name == "date_diff" ||
+            name == "datediff" || name == "date_sub" || name == "datesub" ||
+            name == "strftime" || name == "make_date" || name == "last_day" ||
+            name == "time_bucket" || name == "+" || name == "-" || name == "*" ||
             name == "/" || name == "%" || name == "&" || name == "|" || name == "^" ||
             name == "add" || name == "subtract" || name == "multiply" ||
-            name == "divide" || name == "mod" || name == "abs" || name == "ceil" ||
-            name == "ceiling" || name == "floor" || name == "round" || name == "trunc") {
+            name == "divide" || name == "mod" || name == "negate" || name == "abs" ||
+            name == "sign" || name == "ceil" || name == "ceiling" || name == "floor" ||
+            name == "round" || name == "trunc" || name == "sqrt" || name == "ln" ||
+            name == "log" || name == "log10" || name == "log2" || name == "exp" ||
+            name == "pow" || name == "power" || name == "isfinite" || name == "isinf" ||
+            name == "isnan") {
+            if (name == "time_bucket" && (fn.children.size() == 2u || fn.children.size() == 3u) &&
+                fn.children[0] && fn.children[1] &&
+                fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL) {
+                if (!CanEvaluateAggregateFilterTree(*fn.children[1], opts)) return false;
+                if (fn.children.size() == 3u && fn.children[2] &&
+                    !(fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                      fn.children[2]->return_type.id() == LogicalTypeId::INTERVAL)) {
+                    return CanEvaluateAggregateFilterTree(*fn.children[2], opts);
+                }
+                return true;
+            }
+            if ((name == "+" || name == "-") && fn.children.size() == 2u && fn.children[0] &&
+                fn.children[1] &&
+                (fn.return_type.id() == LogicalTypeId::DATE ||
+                 fn.return_type.id() == LogicalTypeId::TIMESTAMP)) {
+                if (fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                    fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL) {
+                    return CanEvaluateAggregateFilterTree(*fn.children[0], opts);
+                }
+                if (name == "+" &&
+                    fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                    fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL) {
+                    return CanEvaluateAggregateFilterTree(*fn.children[1], opts);
+                }
+            }
             break;
         }
         if (name == "octet_length" && fn.children.size() == 1u && fn.children[0] &&
@@ -654,14 +693,27 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
     const bool allow_order_by =
         (lname_pre == "string_agg" || lname_pre == "group_concat" || lname_pre == "listagg" ||
          lname_pre == "list" || lname_pre == "array_agg" || lname_pre == "list_agg");
+    const bool allow_noop_order_by =
+        (lname_pre == "count" || lname_pre == "count_star" || lname_pre == "sum" ||
+         lname_pre == "sum_no_overflow" || lname_pre == "fsum" || lname_pre == "kahan_sum" ||
+         lname_pre == "sumkahan" || lname_pre == "avg" || lname_pre == "favg" ||
+         lname_pre == "min" || lname_pre == "max" || lname_pre == "any_value" ||
+         lname_pre == "arbitrary" || lname_pre == "var_samp" || lname_pre == "variance" ||
+         lname_pre == "var_pop" || lname_pre == "stddev_samp" || lname_pre == "stddev" ||
+         lname_pre == "stddev_pop" || lname_pre == "corr" || lname_pre == "covar_pop" ||
+         lname_pre == "covar_samp" || lname_pre == "bool_and" || lname_pre == "every" ||
+         lname_pre == "bool_or" || lname_pre == "bit_and" || lname_pre == "bit_or" ||
+         lname_pre == "bit_xor" || lname_pre == "median" || lname_pre == "quantile_cont" ||
+         lname_pre == "quantile_disc" || lname_pre == "quantile");
+    bool has_noop_order_by = false;
     if (agg_expr.order_bys && !agg_expr.order_bys->orders.empty()) {
-        if (!allow_order_by) {
+        if (!allow_order_by && !allow_noop_order_by) {
             out_item.fail_reason =
                 "ordered aggregates (ORDER BY inside aggregate) are unsupported on GPU for " +
                 agg_expr.function.name;
             return false;
         }
-        if (agg_expr.order_bys->orders.size() > TENZZA_AGG_MAX_ORDER_KEYS) {
+        if (allow_order_by && agg_expr.order_bys->orders.size() > TENZZA_AGG_MAX_ORDER_KEYS) {
             out_item.fail_reason =
                 "ordered aggregate ORDER BY exceeds 4 keys on GPU";
             return false;
@@ -679,6 +731,9 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                     "NON_BINARY_COLLATION: aggregate ORDER BY uses collation '" + ord_bad_col + "'";
                 return false;
             }
+        }
+        if (allow_noop_order_by) {
+            has_noop_order_by = true;
         }
     }
 
@@ -750,34 +805,42 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
     const std::string &lname = out_item.func_name;
     const bool is_distinct = out_item.is_distinct;
 
-    // 1. COUNT(*) / COUNT(x) / COUNT(DISTINCT x)
+    // 1. COUNT(*) / COUNT(x) / COUNT(DISTINCT x) / multi-arg COUNT(DISTINCT a, b, ...)
     if (lname == "count_star" || (lname == "count" && agg_expr.children.empty())) {
         if (is_distinct) {
             out_item.fail_reason = "COUNT(DISTINCT *) is invalid";
             return false;
         }
         out_item.agg_op = TENZZA_AGG_OP_COUNT_STAR;
+        out_item.is_extended_op = has_noop_order_by;
         out_item.supported = true;
         return true;
     }
     if (lname == "count") {
         if (agg_expr.children.size() != 1u) {
-            out_item.fail_reason = "multi-argument COUNT is unsupported on GPU";
-            return false;
+            if (!is_distinct || agg_expr.children.size() < 2u) {
+                out_item.fail_reason = "multi-argument non-DISTINCT COUNT is unsupported on GPU";
+                return false;
+            }
+            out_item.agg_op = TENZZA_AGG_OP_COUNT_DISTINCT;
+            out_item.is_extended_op = true;
+            out_item.supported = true;
+            return true;
         }
         out_item.agg_op = is_distinct ? TENZZA_AGG_OP_COUNT_DISTINCT : TENZZA_AGG_OP_COUNT;
-        out_item.is_extended_op = is_distinct &&
-                                   agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
+        out_item.is_extended_op =
+            has_noop_order_by ||
+            (is_distinct && agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL);
         out_item.supported = true;
         return true;
     }
 
-    // 2. SUM / SUM(DISTINCT ...)
+    // 2. SUM / SUM(DISTINCT ...) / FSUM / FAVG (with optional DISTINCT)
     if (lname == "fsum" || lname == "kahan_sum" || lname == "sumkahan" || lname == "favg") {
-        if (is_distinct || agg_expr.children.size() != 1u ||
+        if (agg_expr.children.size() != 1u ||
             agg_expr.children[0]->return_type.id() != LogicalTypeId::DOUBLE ||
             agg_expr.return_type.id() != LogicalTypeId::DOUBLE) {
-            out_item.fail_reason = lname + " requires one non-DISTINCT DOUBLE argument";
+            out_item.fail_reason = lname + " requires one DOUBLE argument";
             return false;
         }
         out_item.agg_op = lname == "favg" ? TENZZA_AGG_OP_FAVG : TENZZA_AGG_OP_FSUM;
@@ -805,6 +868,9 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.agg_op = (rid == LogicalTypeId::FLOAT || rid == LogicalTypeId::DOUBLE)
                                   ? TENZZA_AGG_OP_SUM_F64
                                   : TENZZA_AGG_OP_SUM_I128;
+            if (has_noop_order_by) {
+                out_item.is_extended_op = true;
+            }
         }
         out_item.supported = true;
         return true;
@@ -843,27 +909,34 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.is_extended_op = true;
         } else {
             out_item.agg_op = TENZZA_AGG_OP_AVG;
+            if (has_noop_order_by) {
+                out_item.is_extended_op = true;
+            }
         }
         out_item.supported = true;
         return true;
     }
 
-    // 4. MIN / MAX
+    // 4. MIN / MAX (DISTINCT is idempotent)
     if (lname == "min" || lname == "max") {
         if (agg_expr.children.size() != 1u) {
             out_item.fail_reason = lname + " requires exactly 1 argument";
             return false;
         }
         out_item.agg_op = (lname == "min") ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX;
-        out_item.is_extended_op = agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
+        out_item.is_extended_op =
+            is_distinct || has_noop_order_by ||
+            agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
         out_item.supported = true;
         return true;
     }
 
     // A representative-row rewrite is sound only with proof of functional
     // dependency. The general operator selects the qualifying input row.
+    // DISTINCT is idempotent for ANY_VALUE / ARBITRARY.
     if (lname == "first" || lname == "any_value" || lname == "arbitrary" || lname == "last") {
-        if (is_distinct || agg_expr.children.size() != 1u) {
+        const bool allow_dist = (lname == "any_value" || lname == "arbitrary");
+        if ((is_distinct && !allow_dist) || agg_expr.children.size() != 1u) {
             out_item.fail_reason = "unsupported DISTINCT or arity for " + lname;
             return false;
         }
@@ -875,11 +948,11 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         return true;
     }
 
-    // 6. Statistical variance / stddev
+    // 6. Statistical variance / stddev (with optional DISTINCT)
     if (lname == "var_samp" || lname == "variance" || lname == "var_pop" ||
         lname == "stddev_samp" || lname == "stddev" || lname == "stddev_pop") {
-        if (is_distinct || agg_expr.children.size() != 1u) {
-            out_item.fail_reason = "DISTINCT or multi-arg statistical aggregate is unsupported";
+        if (agg_expr.children.size() != 1u) {
+            out_item.fail_reason = "multi-arg statistical aggregate is unsupported";
             return false;
         }
         if (lname == "var_samp" || lname == "variance") {
@@ -890,6 +963,9 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.agg_op = TENZZA_AGG_OP_STDDEV_SAMP;
         } else {
             out_item.agg_op = TENZZA_AGG_OP_STDDEV_POP;
+        }
+        if (is_distinct || has_noop_order_by) {
+            out_item.is_extended_op = true;
         }
         out_item.supported = true;
         return true;
@@ -976,10 +1052,6 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.fail_reason = lname + " requires exactly 1 argument";
             return false;
         }
-        if (lname == "bit_xor" && is_distinct) {
-            out_item.fail_reason = "BIT_XOR(DISTINCT ...) is unsupported on GPU";
-            return false;
-        }
         if (!IsSupportedBitwiseAggIntegralType(agg_expr.children[0]->return_type) ||
             !IsSupportedBitwiseAggIntegralType(agg_expr.return_type)) {
             out_item.fail_reason = lname + " only supports integral types on GPU";
@@ -997,13 +1069,9 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         return true;
     }
 
-    // 10. QUANTILE_CONT / QUANTILE_DISC / QUANTILE / MEDIAN (scalar + M4 multi-point list)
+    // 10. QUANTILE_CONT / QUANTILE_DISC / QUANTILE / MEDIAN (scalar + M4 multi-point list, optional DISTINCT)
     if (lname == "quantile_cont" || lname == "quantile_disc" || lname == "quantile" ||
         lname == "median") {
-        if (is_distinct) {
-            out_item.fail_reason = "DISTINCT quantile/median aggregate is unsupported on GPU";
-            return false;
-        }
         if (agg_expr.children.empty()) {
             out_item.fail_reason = "quantile/median aggregate missing input expression";
             return false;
@@ -1116,10 +1184,10 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         return true;
     }
 
-    // 13. M4 Tier-1 MODE(x)
+    // 13. M4 Tier-1 MODE(x) (with optional DISTINCT)
     if (lname == "mode") {
-        if (is_distinct || agg_expr.children.size() != 1u) {
-            out_item.fail_reason = "MODE requires 1 non-DISTINCT argument";
+        if (agg_expr.children.size() != 1u) {
+            out_item.fail_reason = "MODE requires 1 argument";
             return false;
         }
         const LogicalTypeId cid = agg_expr.children[0]->return_type.id();
@@ -1288,7 +1356,11 @@ bool LowerExtendedAggregateOperator(const LogicalAggregate &agg,
             out_desc.aggs.push_back(item);
             return false;
         }
-        if (item.is_m4_general_agg &&
+        const bool custom_m4_distinct =
+            item.is_distinct && (item.agg_op == TENZZA_AGG_OP_MODE ||
+                                 item.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT ||
+                                 item.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_DISC);
+        if (item.is_m4_general_agg && !custom_m4_distinct &&
             (out_desc.has_grouping_sets || agg.groups.size() > TENZZA_AGG_MAX_KEYS)) {
             out_desc.ok = false;
             out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;

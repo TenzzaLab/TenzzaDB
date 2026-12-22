@@ -530,6 +530,7 @@ struct GpuStoreManager {
     size_t budget_bytes = 0;
     size_t arbitrator_budget_override = 0;
     uint64_t eviction_count = 0;
+    uint64_t soft_cache_trim_count = 0;
     int32_t last_col_layout = TENZZA_COL_ABSENT;
     uint64_t compressed_segs_loaded = 0;
 
@@ -588,10 +589,81 @@ struct GpuStoreManager {
         return budget_bytes;
     }
 
-    // Evicts one unpinned LRU item (or detachable lazy sub-artifact) across cols + sparse_rgs.
+    static bool HasDetachableSoftCache(const GpuColEntry *e) noexcept {
+        return e != nullptr && e->fixed_comp && e->fixed_comp->lazy_flat &&
+               e->fixed_comp->lazy_flat->vram_bytes > 0u;
+    }
+
+    size_t SoftCacheBytesLocked() const noexcept {
+        size_t total = 0u;
+        for (const auto &kv : cols) {
+            if (HasDetachableSoftCache(kv.second.get())) {
+                total += kv.second->fixed_comp->lazy_flat->vram_bytes;
+            }
+        }
+        return total;
+    }
+
+    // Strict <= 15% soft sub-artifact cache cap so derived lazy_flat caches cannot starve
+    // compressed base columns or trigger spurious evictions during transient scratch spikes.
+    size_t SoftCacheBudgetLocked() { return (Budget() * 15u) / 100u; }
+
+    // Detaches one LRU detachable soft sub-artifact (lazy_flat with vram_bytes > 0) while
+    // keeping its compressed base column 100% resident in GPU VRAM. Increments
+    // soft_cache_trim_count (NOT eviction_count, because zero base columns were evicted).
+    bool TrimOneSoftCacheLocked(std::vector<std::shared_ptr<void>> &garbage,
+                                const void *protect = nullptr, size_t *freed_out = nullptr) {
+        auto oldest = cols.end();
+        for (int pass = 0; pass < 2 && oldest == cols.end(); ++pass) {
+            const bool idle_only = (pass == 0);
+            for (auto it = cols.begin(); it != cols.end(); ++it) {
+                if (!it->second || it->second.get() == protect || it->second->pinned) continue;
+                if (!HasDetachableSoftCache(it->second.get())) continue;
+                if (idle_only && it->second->fixed_comp->lazy_flat.use_count() > 1) continue;
+                if (oldest == cols.end() || it->second->last_use < oldest->second->last_use) {
+                    oldest = it;
+                }
+            }
+        }
+        if (oldest == cols.end()) return false;
+        auto &entry = oldest->second;
+        const size_t sub_bytes = entry->fixed_comp->lazy_flat->vram_bytes;
+        used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
+        entry->vram_bytes = (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
+        garbage.push_back(std::move(entry->fixed_comp->lazy_flat));
+        ++soft_cache_trim_count;
+        if (freed_out != nullptr) *freed_out = sub_bytes;
+        return true;
+    }
+
+    // Proactively trims LRU detachable soft lazy_flat caches outside lock (zero base-column
+    // evictions; does NOT increment eviction_count).
+    uint64_t TrimSoftCachesToFree(uint64_t target_free_bytes, const void *protect = nullptr) {
+        std::vector<std::shared_ptr<void>> garbage;
+        uint64_t freed = 0ULL;
+        {
+            tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
+                tenzza::runtime::lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(mu);
+            while (freed < target_free_bytes) {
+                size_t sub_bytes = 0u;
+                if (!TrimOneSoftCacheLocked(garbage, protect, &sub_bytes)) break;
+                freed += static_cast<uint64_t>(sub_bytes);
+            }
+        }
+        garbage.clear();
+        return freed;
+    }
+
+    // Evicts one unpinned LRU item across cols + sparse_rgs (sheds detachable soft lazy_flat
+    // caches first before evicting any resident base column).
     // Caller MUST hold mu and MUST destroy `garbage` strictly AFTER unlocking mu.
     bool EvictOneOldestLocked(std::vector<std::shared_ptr<void>> &garbage,
                               const void *protect = nullptr) {
+        // Shed any detachable soft sub-artifact (lazy_flat) before touching base columns.
+        if (TrimOneSoftCacheLocked(garbage, protect)) {
+            return true;
+        }
         auto oldest_col = cols.end();
         for (auto it = cols.begin(); it != cols.end(); ++it) {
             if (it->second.get() == protect || it->second->pinned) continue;
@@ -615,16 +687,6 @@ struct GpuStoreManager {
             (oldest_col != cols.end() && oldest_col->second->last_use <= oldest_rg->second->last_use);
         if (pick_col) {
             auto &entry = oldest_col->second;
-            // Evict detachable lazy sub-artifacts before evicting the compressed base column.
-            if (entry->fixed_comp && entry->fixed_comp->lazy_flat) {
-                const size_t sub_bytes = entry->fixed_comp->lazy_flat->vram_bytes;
-                used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
-                entry->vram_bytes =
-                    (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
-                garbage.push_back(std::move(entry->fixed_comp->lazy_flat));
-                ++eviction_count;
-                return true;
-            }
             used_bytes = (used_bytes >= entry->vram_bytes) ? (used_bytes - entry->vram_bytes) : 0u;
             garbage.push_back(std::move(entry));
             cols.erase(oldest_col);
@@ -857,15 +919,27 @@ struct GpuStoreManager {
                 garbage.push_back(std::move(flat_ptr));
             } else {
                 const size_t limit = Budget();
-                if (flat_bytes > limit / 3u || entry->vram_bytes + flat_bytes > limit) {
-                    return flat_ptr; // Budget guard: return ephemerally.
-                }
-                if (entry->pinned && PinnedBytesLocked() + flat_bytes > PinBudgetLocked()) {
-                    return flat_ptr; // Preserve strict <= 80% VRAM pin cap.
-                }
-                // Never evict warm resident store columns solely to cache a derived lazy flat view.
-                if (flat_bytes > limit || used_bytes > limit - flat_bytes) {
-                    return flat_ptr;
+                if (flat_bytes > 0u) {
+                    const size_t soft_cap = SoftCacheBudgetLocked();
+                    if (flat_bytes > soft_cap || entry->vram_bytes + flat_bytes > limit) {
+                        return flat_ptr; // Soft cache cap guard: return ephemerally.
+                    }
+                    if (entry->pinned && PinnedBytesLocked() + flat_bytes > PinBudgetLocked()) {
+                        return flat_ptr; // Preserve strict <= 80% VRAM pin cap.
+                    }
+                    // Proactively trim older LRU detachable soft lazy_flat caches to stay strictly
+                    // within both <= 15% soft cache budget and store budget (never evict base cols).
+                    size_t soft_used = SoftCacheBytesLocked();
+                    while ((flat_bytes > soft_cap || soft_used > soft_cap - flat_bytes) ||
+                           (flat_bytes > limit || used_bytes > limit - flat_bytes)) {
+                        size_t trimmed = 0u;
+                        if (!TrimOneSoftCacheLocked(garbage, entry.get(), &trimmed)) break;
+                        soft_used = (soft_used >= trimmed) ? (soft_used - trimmed) : 0u;
+                    }
+                    if (flat_bytes > soft_cap || soft_used > soft_cap - flat_bytes ||
+                        flat_bytes > limit || used_bytes > limit - flat_bytes) {
+                        return flat_ptr;
+                    }
                 }
                 used_bytes += flat_bytes;
                 entry->vram_bytes += flat_bytes;
@@ -978,6 +1052,13 @@ struct GpuStoreManager {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             while (freed < target_free_bytes && (!cols.empty() || !sparse_rgs.empty())) {
+                // Shed detachable soft lazy_flat caches first (base column remains 100% resident
+                // in VRAM; increments soft_cache_trim_count, NOT eviction_count).
+                size_t soft_freed = 0u;
+                if (TrimOneSoftCacheLocked(garbage, nullptr, &soft_freed)) {
+                    freed += static_cast<uint64_t>(soft_freed);
+                    continue;
+                }
                 bool found_col = false;
                 bool found_rg = false;
                 auto best_col = cols.end();

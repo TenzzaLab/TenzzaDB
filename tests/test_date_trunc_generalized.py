@@ -14,7 +14,7 @@ Covers every WS4B / AC-4.2 requirement:
   - Edge values: positive, pre-1970 (1969-12-31 23:59:59.999999 -> 1969-12-31),
     exact boundaries, NULL, and DuckDB TIMESTAMP 'infinity' / TIMESTAMP '-infinity'
   - mode='gpu' runs with 0 fallbacks and native_physical_children == 0
-  - Truly unsupported units ('millisecond', 'microsecond', 'decade', 'century') fail closed
+  - Truly unsupported units ('isoyear', 'epoch', 'julian', 'yearweek') fail closed
     cleanly to DuckDB in mode='auto' and raise an unsupported error in mode='gpu' (require_native=True)
 """
 
@@ -428,7 +428,7 @@ def test_date_trunc_grouped_full_sparse_and_string_composite_gpu(
         oracle.close()
 
 
-@pytest.mark.parametrize("bad_unit", ["millisecond", "microsecond", "decade", "century"])
+@pytest.mark.parametrize("bad_unit", ["isoyear", "epoch", "julian", "yearweek"])
 def test_date_trunc_unsupported_units_fail_closed(
     date_trunc_db_path: Path, bad_unit: str
 ) -> None:

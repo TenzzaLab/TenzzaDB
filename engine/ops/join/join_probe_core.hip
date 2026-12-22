@@ -44,6 +44,38 @@ __device__ inline int CheckCandidateGerman(
     return EvalResidual3Valued(pm.res_expr, pm.cols, rids, pm.ovf_flag);
 }
 
+__global__ void BuildInlineAntiBloomKernel(const JoinKeyColumnDevice *d_bkeys, uint32_t nk,
+                                           uint64_t brows, uint32_t *d_bloom_words,
+                                           uint64_t num_blocks) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const bool single_fixed = (nk == 1u && IsFixed64JoinKeyDType(d_bkeys[0].dtype));
+    const bool dual_fixed =
+        (nk == 2u && IsFixed64JoinKeyDType(d_bkeys[0].dtype) && IsFixed64JoinKeyDType(d_bkeys[1].dtype));
+    const JoinFixedKeyView bk0 =
+        (single_fixed || dual_fixed) ? MakeJoinFixedKeyView(d_bkeys[0]) : JoinFixedKeyView{};
+    const JoinFixedKeyView bk1 = dual_fixed ? MakeJoinFixedKeyView(d_bkeys[1]) : JoinFixedKeyView{};
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < brows;
+         r += stride) {
+        bool nr = false;
+        uint64_t h = 0ULL;
+        if (single_fixed) {
+            const uint64_t k0 = ReadCanonicalFixedKey64Fast(bk0, r, nr);
+            if (!nr) h = HashSingleFixedKey(k0);
+        } else if (dual_fixed) {
+            bool nr1 = false;
+            const uint64_t k0 = ReadCanonicalFixedKey64Fast(bk0, r, nr);
+            const uint64_t k1 = nr ? 0ULL : ReadCanonicalFixedKey64Fast(bk1, r, nr1);
+            nr = nr || nr1;
+            if (!nr) h = HashDualFixedKeys(k0, k1);
+        } else {
+            h = HashMultiKeyRowCold(d_bkeys, nk, 0u, r, nr);
+        }
+        if (!nr) {
+            BloomBlockInsertDevice(d_bloom_words, num_blocks, h);
+        }
+    }
+}
+
 __global__ void BuildSmallVarcharFilterKernel(const JoinKeyColumnDevice *d_bkeys, uint64_t brows,
                                               SmallVarcharBuildFilter *d_out) {
     __shared__ uint32_t s_min[kBlockThreads];
@@ -1065,6 +1097,23 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         single_varchar_host && (dict_pp_mode == 0u) && (hb[0].str.encoding_kind == 0u) &&
         (brows > 0ULL) && (german_b_bytes <= german_vram_cap) &&
         (plan->vram_budget_bytes == 0ULL || german_b_bytes * 4ULL <= plan->vram_budget_bytes);
+    bool anti_equi_no_ndf = (equi_nk >= 1u && (tail_count ? 0u : plan->is_not_distinct_from_mask) == 0u);
+    for (uint32_t k = 0u; anti_equi_no_ndf && k < equi_nk; ++k) {
+        if (hb[k].is_not_distinct_from != 0u || hp[k].is_not_distinct_from != 0u) {
+            anti_equi_no_ndf = false;
+        }
+    }
+    const uint64_t anti_max_blks = std::max<uint64_t>(1ULL, german_prof.SipBloomMaxBytes() / 64ULL);
+    const uint64_t anti_want_blks = std::max<uint64_t>(1ULL, (brows * 10ULL + 511ULL) / 512ULL);
+    const uint64_t anti_bl_blocks = std::min<uint64_t>(anti_want_blks, anti_max_blks);
+    // Ephemeral L2-resident Bloom fast-accept pass for ANTI joins lacking a caller Bloom:
+    // probe rows missing the Bloom are guaranteed unmatched and survive without touching the HT!
+    const bool use_inline_anti_bloom =
+        (plan->join_kind == TENZZA_JOIN_ANTI) && (plan->bloom_pushdown_or_null == nullptr) &&
+        (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO) && !use_smem && anti_equi_no_ndf &&
+        (brows > 4096ULL) && (prows >= 32768ULL) && (brows * 10ULL <= prows * 7ULL) &&
+        (brows <= anti_bl_blocks * 48ULL) &&
+        (plan->vram_budget_bytes == 0ULL || anti_bl_blocks * 64ULL * 4ULL <= plan->vram_budget_bytes);
     const uint32_t pbits = is_j3 ? ChooseJ3PartBits(plan, brows, dedup_build, dev) : 0u;
     const uint32_t nparts = is_j3 ? (1u << pbits) : 0u;
     const uint32_t b_hist_blks = is_j3 ? ChooseJ3HistBlocks(brows, dev) : 0u;
@@ -1072,7 +1121,8 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     const size_t b_hist_n = is_j3 ? (static_cast<size_t>(nparts) * b_hist_blks + 1u) : 0u;
     const size_t p_hist_n = is_j3 ? (static_cast<size_t>(nparts) * p_hist_blks + 1u) : 0u;
     const size_t max_hist_n = std::max(b_hist_n, p_hist_n);
-    const bool j3_need_inactive = is_j3 && J3ProbeCanHaveInactive(plan, hp, equi_nk, tail_count);
+    const bool j3_need_inactive =
+        is_j3 && (J3ProbeCanHaveInactive(plan, hp, equi_nk, tail_count) || use_inline_anti_bloom);
     const bool j3_cache_hashes = is_j3 && J3ShouldCacheHashes(plan, hb, hp, equi_nk, brows, prows);
     const uint64_t ht_cap = is_j3 ? 0ULL : (dir_bkt ? static_cast<uint64_t>(kJ1SmemSlots) : NextPow2(brows * 2ULL));
     size_t scan_tb = 0u;
@@ -1094,6 +1144,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                 (need_mvb && !AddAligned(need, prows, 1u)) ||
                 (want_svf && !AddAligned(need, 1u, sizeof(SmallVarcharBuildFilter))) ||
                 (want_build_german && !AddAligned(need, brows, sizeof(tenzza::string::german::TenzzaGermanStr16))) ||
+                (use_inline_anti_bloom && !AddAligned(need, static_cast<size_t>(anti_bl_blocks * kBloomBlockWords), sizeof(uint32_t))) ||
                 !AddZeroMatScratch(za, need),
                 TENZZA_JOIN_ERR_DEVICE_ALLOC);
     if (!is_j3) {
@@ -1155,10 +1206,15 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     auto *d_svf = want_svf ? ba.Alloc<SmallVarcharBuildFilter>(1u) : nullptr;
     auto *d_build_german =
         want_build_german ? ba.Alloc<tenzza::string::german::TenzzaGermanStr16>(brows) : nullptr;
+    auto *d_anti_bloom =
+        use_inline_anti_bloom
+            ? ba.Alloc<uint32_t>(static_cast<size_t>(anti_bl_blocks * kBloomBlockWords))
+            : nullptr;
     auto *d_u32 = ba.Alloc<uint32_t>(4u); auto *d_u64 = ba.Alloc<U64>(2u);
     TENZZA_HJ_CHK(!d_bk || !d_pk || !d_u32 || !d_u64 || (track_b && !d_bm) || (hres && !d_re) ||
                 (!hcols.empty() && !d_cols) || (need_mvb && !d_mvb) || (want_svf && !d_svf) ||
-                (want_build_german && !d_build_german), TENZZA_JOIN_ERR_DEVICE_ALLOC);
+                (want_build_german && !d_build_german) || (use_inline_anti_bloom && !d_anti_bloom),
+                TENZZA_JOIN_ERR_DEVICE_ALLOC);
     std::vector<JoinKeyColumnDevice> hb_eff = hb;
     if (d_build_german != nullptr) {
         TENZZA_HJ_CHK(HipFail(tenzza::string::german::BuildGermanStringViewFromFlat(
@@ -1183,6 +1239,18 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                        res->d_probe_row_ids_out, res->d_build_row_ids_out, res->d_mark_values_out,
                        d_mvb, d_u64, d_u64 + 1u, d_u32 + 2u, d_u32 + 3u, agg, d_tail_ops, tail_count,
                        probe_fmask, out_bitmask, tenzza::runtime::GetActiveThreadCancelFlag()};
+    if (d_anti_bloom != nullptr) {
+        TENZZA_HJ_CHK(!ZeroAsync(d_anti_bloom, static_cast<size_t>(anti_bl_blocks * kBloomBlockWords), st),
+                      TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        BuildInlineAntiBloomKernel<<<GridFor(brows), kBlockThreads, 0, st>>>(
+            d_bk, pm.nk, brows, d_anti_bloom, anti_bl_blocks);
+        TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        pm.bloom.d_words = d_anti_bloom;
+        pm.bloom.num_blocks = anti_bl_blocks;
+        pm.bloom.build_row_count = brows;
+        pm.bloom.has_zonemap = 0u;
+        pm.bloom.enabled = 1u;
+    }
     if (!is_j3) {
         auto *d_sl = ba.Alloc<JoinHashSlot16>(ht_cap);
         auto *d_dn = dedup_build ? nullptr : ba.Alloc<uint32_t>(brows);

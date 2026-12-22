@@ -20,7 +20,9 @@
 #include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
+#include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/temporal_eval_extended.hpp"
 #include "planner/regexp_literal.hpp"
 #include "executor/morsel_executor.hpp"
 #include "executor/result_emit.hpp"
@@ -153,6 +155,22 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
                 return ValidateExprUnsupportedFunctions(*fn.children[1], fail_reason);
             }
         }
+        if (lname == "time_bucket") {
+            bool tb_matched = false;
+            std::vector<size_t> tb_child_idxs;
+            if (!ValidateTimeBucketForExec(fn, tb_matched, tb_child_idxs, fail_reason)) {
+                return false;
+            }
+            if (tb_matched) {
+                for (size_t ti = 0u; ti < tb_child_idxs.size(); ++ti) {
+                    if (!ValidateExprUnsupportedFunctions(*fn.children[tb_child_idxs[ti]],
+                                                          fail_reason)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
         if (lname == "strftime" && fn.children.size() == 2 && fn.children[0] && fn.children[1]) {
             const Expression *fmt_child = nullptr;
             if ((fn.children[0]->return_type.id() == LogicalTypeId::DATE ||
@@ -224,39 +242,7 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
             }
         }
         if (lname == "date_trunc" || lname == "datetrunc") {
-            bool supported = false;
-            if (fn.children.size() == 2 && fn.children[0] && fn.children[1] &&
-                fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-                (fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP ||
-                 fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
-                 fn.children[1]->return_type.id() == LogicalTypeId::DATE)) {
-                const auto &c = fn.children[0]->Cast<BoundConstantExpression>();
-                if (!c.value.IsNull() && c.value.type().id() == LogicalTypeId::VARCHAR) {
-                    const std::string lu = StringUtil::Lower(c.value.GetValue<string>());
-                    const LogicalTypeId rid = fn.return_type.id();
-                    const LogicalTypeId arg_id = fn.children[1]->return_type.id();
-                    const bool sub_day = (lu == "second" || lu == "seconds" || lu == "minute" ||
-                                          lu == "minutes" || lu == "hour" || lu == "hours");
-                    const bool day_or_up = (lu == "day" || lu == "days" || lu == "week" ||
-                                            lu == "weeks" || lu == "month" || lu == "months" ||
-                                            lu == "quarter" || lu == "quarters" || lu == "year" ||
-                                            lu == "years");
-                    if (arg_id == LogicalTypeId::TIMESTAMP_TZ) {
-                        if ((sub_day || day_or_up) && rid == LogicalTypeId::TIMESTAMP_TZ) {
-                            supported = true;
-                        }
-                    } else if (sub_day && rid == LogicalTypeId::TIMESTAMP) {
-                        supported = true;
-                    } else if (day_or_up &&
-                               (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP)) {
-                        supported = true;
-                    }
-                }
-            }
-            if (!supported) {
-                fail_reason =
-                    "UNSUPPORTED_DATE_TRUNC: only DATE_TRUNC(second/minute/hour/day/week/month/quarter/year, TIMESTAMP|DATE) is supported natively";
+            if (!ValidateDateTruncForExec(fn, fail_reason)) {
                 return false;
             }
         } else if (lname == "regexp_replace") {
@@ -363,6 +349,14 @@ bool ClassifyAggregateForExec(const BoundAggregateExpression &ba,
     spec_out.preserve_null_elements = item.preserve_null_elements;
     spec_out.multi_quantiles = item.multi_quantiles;
     spec_out.multi_quantile_desc = item.multi_quantile_desc;
+    if (ba.IsDistinct() && (item.agg_op == TENZZA_AGG_OP_MODE ||
+                            item.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT ||
+                            item.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_DISC)) {
+        // Route DISTINCT MODE / multi-point QUANTILE through TryExecuteCustomDistinctAggregateNode
+        // rather than letting NodeHasM4GeneralAggregates bypass GPU deduplication.
+        spec_out.agg_op = TENZZA_AGG_OP_COUNT_DISTINCT;
+        spec_out.is_extended_op = true;
+    }
     return true;
 }
 
@@ -887,7 +881,7 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             if (!ClassifyAggregateForExec(ba, ext_spec, fail_reason)) {
                 return nullptr;
             }
-            if (ext_spec.is_m4_general_agg &&
+            if (ext_spec.is_m4_general_agg && !IsCustomDistinctAggregate(ba) &&
                 (node->has_grouping_sets || agg.groups.size() > TENZZA_AGG_MAX_KEYS)) {
                 fail_reason =
                     "M4 Tier-1 string/list/quantile/mode aggregates do not support GROUPING SETS or >16 keys";
@@ -1622,7 +1616,9 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
             if (aop == TENZZA_AGG_OP_STRING_AGG || aop == TENZZA_AGG_OP_LIST_AGG) {
                 caps.has_m4_string_list_agg = true;
             } else if (aop == TENZZA_AGG_OP_MULTI_QUANTILE_CONT ||
-                       aop == TENZZA_AGG_OP_MULTI_QUANTILE_DISC || aop == TENZZA_AGG_OP_MODE) {
+                       aop == TENZZA_AGG_OP_MULTI_QUANTILE_DISC || aop == TENZZA_AGG_OP_MODE ||
+                       (node.extended_agg_specs[a].is_m4_general_agg &&
+                        aop == TENZZA_AGG_OP_COUNT_DISTINCT)) {
                 caps.has_m4_mqm_agg = true;
             }
         }
@@ -2006,7 +2002,9 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
         break;
 
     case ExecNodeKind::AGGREGATE:
-        res = ExecuteAggregateNode(state, node);
+        if (!TryExecuteCustomDistinctAggregateNode(state, node, res, nullptr)) {
+            res = ExecuteAggregateNode(state, node);
+        }
         break;
 
     case ExecNodeKind::COMPARISON_JOIN:

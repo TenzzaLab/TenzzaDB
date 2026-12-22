@@ -4,6 +4,7 @@
 
 #include "executor/dict_propagation.hpp"
 #include "executor/expr_eval_internal.hpp"
+#include "executor/temporal_eval_extended.hpp"
 #include "executor/ops_m6_longtail.hpp"
 #include "executor/expr_eval.hpp"
 #include "abi/string_expr_loader.hpp"
@@ -797,7 +798,15 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         }
     }
 
-    // 2. Generalized Temporal EXTRACT / DATE_PART / DATE_TRUNC (opcodes 18..20, 39..54) on GPU.
+    // 2. Generalized Temporal (DATE - DATE, DATE +/- INT, EXTRACT/DATE_PART, DATE_TRUNC,
+    // DATE_DIFF, LAST_DAY, TIME_BUCKET) on GPU via single-level lowered VM programs.
+    {
+        DeviceColumn temporal_res;
+        if (TryEvalExtendedTemporalFunctionOnGpu(state, input, fn, lname, site, temporal_res)) {
+            return temporal_res;
+        }
+    }
+    // 2a. Fallback direct single-opcode EXTRACT / DATE_PART / DATE_TRUNC (opcodes 18..20, 39..54).
     {
         bool matched_extract = false;
         TenzzaExprOp extract_op = TENZZA_EOP_EXTRACT_YEAR;
@@ -1025,9 +1034,46 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
     // 3. Unary arithmetic (-, abs) on GPU.
     TenzzaDType out_dt = TENZZA_DTYPE_I64;
     const bool out_dt_ok = TryMapLogicalTypeToBridgeDType(fn.return_type, out_dt);
-    if (out_dt_ok && fn.children.size() == 1 && (lname == "-" || lname == "abs")) {
+    auto is_num64_dt = [](TenzzaDType dt) -> bool {
+        return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64) ||
+               (dt >= TENZZA_DTYPE_U8 && dt <= TENZZA_DTYPE_U64) ||
+               dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
+    };
+    auto is_uint_dt = [](TenzzaDType dt) -> bool {
+        return dt >= TENZZA_DTYPE_U8 && dt <= TENZZA_DTYPE_U64;
+    };
+    auto is_int_dt = [](TenzzaDType dt) -> bool {
+        return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64) ||
+               (dt >= TENZZA_DTYPE_U8 && dt <= TENZZA_DTYPE_U64);
+    };
+    auto is_plain_num_logical = [](const LogicalType &t) -> bool {
+        switch (t.id()) {
+        case LogicalTypeId::TINYINT:
+        case LogicalTypeId::SMALLINT:
+        case LogicalTypeId::INTEGER:
+        case LogicalTypeId::BIGINT:
+        case LogicalTypeId::HUGEINT:
+        case LogicalTypeId::UTINYINT:
+        case LogicalTypeId::USMALLINT:
+        case LogicalTypeId::UINTEGER:
+        case LogicalTypeId::UBIGINT:
+        case LogicalTypeId::FLOAT:
+        case LogicalTypeId::DOUBLE:
+            return true;
+        default:
+            return false;
+        }
+    };
+    if (out_dt_ok && fn.children.size() == 1 && fn.children[0] &&
+        (lname == "-" || lname == "abs") &&
+        (is_plain_num_logical(fn.return_type) || fn.return_type.id() == LogicalTypeId::DECIMAL) &&
+        (is_num64_dt(out_dt) || out_dt == TENZZA_DTYPE_I128) &&
+        (lname != "-" || !is_uint_dt(out_dt))) {
         DeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-        if (child.dtype == out_dt) {
+        if (child.logical_type.id() == LogicalTypeId::SQLNULL) {
+            return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        }
+        if (child.dtype == out_dt && child.logical_type.id() == fn.return_type.id()) {
             const uint8_t fl = IsSignedIntOrDecimalType(fn.return_type)
                                    ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW)
                                    : 0u;
@@ -1043,66 +1089,97 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
     }
 
     // 4. Binary arithmetic (+, -, *, /, //, %, mod) on GPU.
-    if (out_dt_ok && fn.children.size() == 2) {
+    if (out_dt_ok && fn.children.size() == 2 && fn.children[0] && fn.children[1]) {
         const bool is_dec = (fn.return_type.id() == LogicalTypeId::DECIMAL);
+        const bool is_num_ret = is_dec || is_plain_num_logical(fn.return_type);
         const bool is_num_op =
+            is_num_ret &&
             (lname == "+" || lname == "-" || lname == "*" || lname == "/" ||
              (!is_dec && (lname == "//" || lname == "%" || lname == "mod")));
         if (is_num_op) {
             DeviceColumn l = EvaluateExprOnGpu(state, input, *fn.children[0], site);
             DeviceColumn r = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+            if (l.logical_type.id() == LogicalTypeId::SQLNULL ||
+                r.logical_type.id() == LogicalTypeId::SQLNULL) {
+                return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+            }
             if (is_dec) {
                 const uint8_t dw = DecimalType::GetWidth(fn.return_type);
                 const uint8_t ds = DecimalType::GetScale(fn.return_type);
                 const bool i128 = (dw > 18u);
                 int64_t div_shift = 0LL;
+                bool dec_scales_ok = false;
                 TenzzaExprOp op = i128 ? TENZZA_EOP_DECIMAL128_ADD : TENZZA_EOP_DECIMAL_ADD;
-                if (lname == "-") {
-                    op = i128 ? TENZZA_EOP_DECIMAL128_SUB : TENZZA_EOP_DECIMAL_SUBTRACT;
-                } else if (lname == "*") {
-                    op = i128 ? TENZZA_EOP_DECIMAL128_MUL : TENZZA_EOP_DECIMAL_MULTIPLY;
-                } else if (lname == "/") {
-                    op = i128 ? TENZZA_EOP_DECIMAL128_DIV : TENZZA_EOP_DECIMAL_DIV;
-                    const uint8_t ls = (fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL)
-                                           ? DecimalType::GetScale(fn.children[0]->return_type)
-                                           : 0u;
-                    const uint8_t rs = (fn.children[1]->return_type.id() == LogicalTypeId::DECIMAL)
-                                           ? DecimalType::GetScale(fn.children[1]->return_type)
-                                           : 0u;
-                    div_shift = static_cast<int64_t>(ds) + static_cast<int64_t>(rs) -
-                                static_cast<int64_t>(ls);
+                if (l.logical_type.id() == LogicalTypeId::DECIMAL &&
+                    r.logical_type.id() == LogicalTypeId::DECIMAL) {
+                    const uint8_t ls = DecimalType::GetScale(l.logical_type);
+                    const uint8_t rs = DecimalType::GetScale(r.logical_type);
+                    if (lname == "+" && ls == ds && rs == ds) {
+                        op = i128 ? TENZZA_EOP_DECIMAL128_ADD : TENZZA_EOP_DECIMAL_ADD;
+                        dec_scales_ok = true;
+                    } else if (lname == "-" && ls == ds && rs == ds) {
+                        op = i128 ? TENZZA_EOP_DECIMAL128_SUB : TENZZA_EOP_DECIMAL_SUBTRACT;
+                        dec_scales_ok = true;
+                    } else if (lname == "*" &&
+                               static_cast<uint32_t>(ls) + static_cast<uint32_t>(rs) ==
+                                   static_cast<uint32_t>(ds)) {
+                        op = i128 ? TENZZA_EOP_DECIMAL128_MUL : TENZZA_EOP_DECIMAL_MULTIPLY;
+                        dec_scales_ok = true;
+                    } else if (lname == "/") {
+                        op = i128 ? TENZZA_EOP_DECIMAL128_DIV : TENZZA_EOP_DECIMAL_DIV;
+                        div_shift = static_cast<int64_t>(ds) + static_cast<int64_t>(rs) -
+                                    static_cast<int64_t>(ls);
+                        dec_scales_ok = true;
+                    }
                 }
-                if ((i128 && (l.dtype == TENZZA_DTYPE_I64 || l.dtype == TENZZA_DTYPE_I128) &&
-                     (r.dtype == TENZZA_DTYPE_I64 || r.dtype == TENZZA_DTYPE_I128)) ||
-                    (!i128 && l.dtype == TENZZA_DTYPE_I64 && r.dtype == TENZZA_DTYPE_I64)) {
+                if (dec_scales_ok &&
+                    ((i128 && out_dt == TENZZA_DTYPE_I128 &&
+                      (l.dtype == TENZZA_DTYPE_I64 || l.dtype == TENZZA_DTYPE_I128) &&
+                      (r.dtype == TENZZA_DTYPE_I64 || r.dtype == TENZZA_DTYPE_I128)) ||
+                     (!i128 && out_dt == TENZZA_DTYPE_I64 &&
+                      l.dtype == TENZZA_DTYPE_I64 && r.dtype == TENZZA_DTYPE_I64))) {
                     return EvalBinaryVmOp(state, op, l, r, fn.return_type, out_dt,
                                           TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, dw,
                                           static_cast<uint64_t>(ds), div_shift);
                 }
-            } else if (l.dtype == out_dt && r.dtype == out_dt && out_dt != TENZZA_DTYPE_VARCHAR &&
-                       (out_dt != TENZZA_DTYPE_I128 || lname == "+" || lname == "-" || lname == "*")) {
+            } else if (is_plain_num_logical(l.logical_type) &&
+                       is_plain_num_logical(r.logical_type)) {
                 TenzzaExprOp op = TENZZA_EOP_ADD;
                 bool checked = false;
+                bool dtypes_ok = false;
                 if (lname == "+") {
                     op = TENZZA_EOP_ADD;
                     checked = IsAnyIntOrDecimalType(fn.return_type);
+                    dtypes_ok = (l.dtype == out_dt && r.dtype == out_dt &&
+                                 (is_num64_dt(out_dt) || out_dt == TENZZA_DTYPE_I128));
                 } else if (lname == "-") {
                     op = TENZZA_EOP_SUBTRACT;
                     checked = IsAnyIntOrDecimalType(fn.return_type);
+                    dtypes_ok = (l.dtype == out_dt && r.dtype == out_dt &&
+                                 (is_num64_dt(out_dt) || out_dt == TENZZA_DTYPE_I128));
                 } else if (lname == "*") {
                     op = TENZZA_EOP_MULTIPLY;
                     checked = IsAnyIntOrDecimalType(fn.return_type);
+                    dtypes_ok = (l.dtype == out_dt && r.dtype == out_dt &&
+                                 (is_num64_dt(out_dt) || out_dt == TENZZA_DTYPE_I128));
                 } else if (lname == "/") {
                     op = TENZZA_EOP_DIVIDE;
+                    dtypes_ok = is_num64_dt(l.dtype) && is_num64_dt(r.dtype) && is_num64_dt(out_dt);
                 } else if (lname == "//") {
                     op = TENZZA_EOP_INT_DIV;
                     checked = IsSignedIntOrDecimalType(fn.return_type);
+                    dtypes_ok = (l.dtype == out_dt && r.dtype == out_dt && is_int_dt(out_dt));
                 } else {
                     op = TENZZA_EOP_MOD;
+                    dtypes_ok = (l.dtype == out_dt && r.dtype == out_dt &&
+                                 (is_int_dt(out_dt) || out_dt == TENZZA_DTYPE_F32 ||
+                                  out_dt == TENZZA_DTYPE_F64));
                 }
-                return EvalBinaryVmOp(
-                    state, op, l, r, fn.return_type, out_dt,
-                    checked ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) : 0u);
+                if (dtypes_ok) {
+                    return EvalBinaryVmOp(
+                        state, op, l, r, fn.return_type, out_dt,
+                        checked ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) : 0u);
+                }
             }
         }
     }
@@ -1245,8 +1322,18 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                 state.device_id);
         }
         DeviceColumn acc = EvaluateExprOnGpu(state, input, *conj.children[0], site);
+        if (acc.logical_type.id() == LogicalTypeId::SQLNULL) {
+            acc = MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
+        } else if (acc.dtype != TENZZA_DTYPE_BOOL) {
+            acc = CastColumnOnGpu(state, acc, LogicalType::BOOLEAN);
+        }
         for (size_t i = 1; i < conj.children.size(); ++i) {
             DeviceColumn rhs = EvaluateExprOnGpu(state, input, *conj.children[i], site);
+            if (rhs.logical_type.id() == LogicalTypeId::SQLNULL) {
+                rhs = MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
+            } else if (rhs.dtype != TENZZA_DTYPE_BOOL) {
+                rhs = CastColumnOnGpu(state, rhs, LogicalType::BOOLEAN);
+            }
             acc = EvalBinaryVmOp(state, op, acc, rhs, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
         }
         return acc;
@@ -1256,7 +1343,30 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         const ExpressionType et = op.GetExpressionType();
         if (et == ExpressionType::OPERATOR_NOT && op.children.size() == 1) {
             DeviceColumn c = EvaluateExprOnGpu(state, input, *op.children[0], site);
+            if (c.logical_type.id() == LogicalTypeId::SQLNULL) {
+                return MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
+            }
+            if (c.dtype != TENZZA_DTYPE_BOOL) {
+                c = CastColumnOnGpu(state, c, LogicalType::BOOLEAN);
+            }
             return EvalUnaryVmOp(state, TENZZA_EOP_NOT, c, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+        }
+        if (et == ExpressionType::OPERATOR_NULLIF && op.children.size() == 2) {
+            DeviceColumn l = EvaluateExprOnGpu(state, input, *op.children[0], site);
+            DeviceColumn r = EvaluateExprOnGpu(state, input, *op.children[1], site);
+            if (l.logical_type.id() == LogicalTypeId::SQLNULL) {
+                return MakeAllNullColumnOnGpu(op.return_type, input.row_count, state.device_id);
+            }
+            if (l.logical_type != op.return_type) {
+                l = CastColumnOnGpu(state, l, op.return_type);
+            }
+            if (r.logical_type.id() == LogicalTypeId::SQLNULL) {
+                return l;
+            }
+            if (r.logical_type != op.return_type) {
+                r = CastColumnOnGpu(state, r, op.return_type);
+            }
+            return EvalBinaryVmOp(state, TENZZA_EOP_NULLIF, l, r, op.return_type, l.dtype);
         }
         if ((et == ExpressionType::OPERATOR_IS_NULL ||
              et == ExpressionType::OPERATOR_IS_NOT_NULL) &&
@@ -1454,12 +1564,19 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
     case ExpressionClass::BOUND_BETWEEN: {
         const BoundBetweenExpression &b = expr.Cast<BoundBetweenExpression>();
         DeviceColumn x = EvaluateExprOnGpu(state, input, *b.input, site);
+        if (x.logical_type.id() == LogicalTypeId::SQLNULL) {
+            return MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
+        }
         DeviceColumn lo = EvaluateExprOnGpu(state, input, *b.lower, site);
         DeviceColumn hi = EvaluateExprOnGpu(state, input, *b.upper, site);
-        if (lo.dtype != x.dtype) {
+        if (lo.logical_type.id() == LogicalTypeId::SQLNULL) {
+            lo = MakeAllNullColumnOnGpu(x.logical_type, input.row_count, state.device_id);
+        } else if (lo.dtype != x.dtype) {
             lo = CastColumnOnGpu(state, lo, x.logical_type);
         }
-        if (hi.dtype != x.dtype) {
+        if (hi.logical_type.id() == LogicalTypeId::SQLNULL) {
+            hi = MakeAllNullColumnOnGpu(x.logical_type, input.row_count, state.device_id);
+        } else if (hi.dtype != x.dtype) {
             hi = CastColumnOnGpu(state, hi, x.logical_type);
         }
         const TenzzaExprOp lo_op =

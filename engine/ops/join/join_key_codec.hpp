@@ -981,7 +981,7 @@ TENZZA_JCODEC_HD inline bool BloomBlockTest(const uint32_t *bloom_words, uint64_
            ((base[b3 >> 5u] >> (b3 & 31u)) & 1u) != 0u;
 }
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 TENZZA_JCODEC_DEV inline void BloomBlockInsertDevice(uint32_t *bloom_words, uint64_t num_blocks,
                                                    uint64_t hash64) {
     if (!bloom_words || num_blocks == 0ULL) {

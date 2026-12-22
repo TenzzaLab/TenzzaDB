@@ -970,20 +970,40 @@ __device__ inline void PackBlockValidBits256(uint32_t *s_warp_masks, uint8_t val
 
 enum StrftimeTokKind : uint8_t {
     kFmtLit = 0u,
-    kFmtYear = 1u,      // %Y
-    kFmtMonth = 2u,     // %m
-    kFmtDay = 3u,       // %d
-    kFmtHour = 4u,      // %H
-    kFmtMinute = 5u,    // %M
-    kFmtSecond = 6u,    // %S
-    kFmtDoy = 7u,       // %j
-    kFmtDowSun0 = 8u,   // %w
-    kFmtDowMon1 = 9u,   // %u
-    kFmtIsoWeek = 10u,  // %V
-    kFmtWdayAbbr = 11u, // %a
-    kFmtWdayFull = 12u, // %A
-    kFmtMonAbbr = 13u,  // %b
-    kFmtMonFull = 14u,  // %B
+    kFmtYear = 1u,          // %Y
+    kFmtMonth = 2u,         // %m
+    kFmtDay = 3u,           // %d
+    kFmtHour = 4u,          // %H
+    kFmtMinute = 5u,        // %M
+    kFmtSecond = 6u,        // %S
+    kFmtDoy = 7u,           // %j
+    kFmtDowSun0 = 8u,       // %w
+    kFmtDowMon1 = 9u,       // %u
+    kFmtIsoWeek = 10u,      // %V
+    kFmtWdayAbbr = 11u,     // %a
+    kFmtWdayFull = 12u,     // %A
+    kFmtMonAbbr = 13u,      // %b, %h
+    kFmtMonFull = 14u,      // %B
+    kFmtIsoYear = 15u,      // %G (4-digit ISO week-numbering year)
+    kFmtMillis = 16u,       // %g (3-digit padded millisecond 000..999)
+    kFmtMicros = 17u,       // %f (6-digit padded microsecond 000000..999999)
+    kFmtNanos = 18u,        // %n (9-digit padded nanosecond)
+    kFmtWeekMon = 19u,      // %W (Monday-first week number 00..53)
+    kFmtWeekSun = 20u,      // %U (Sunday-first week number 00..53)
+    kFmtYear2 = 21u,        // %y (2-digit year 00..99)
+    kFmtHour12 = 22u,       // %I (12-hour clock 01..12)
+    kFmtAmPm = 23u,         // %p (AM / PM)
+    kFmtIsoDate = 24u,      // %x (%Y-%m-%d)
+    kFmtIsoTime = 25u,      // %X, %T (%H:%M:%S)
+    kFmtIsoDateTime = 26u,  // %c (%Y-%m-%d %H:%M:%S)
+    kFmtDayUnpad = 27u,     // %-d
+    kFmtMonthUnpad = 28u,   // %-m
+    kFmtYear2Unpad = 29u,   // %-y
+    kFmtHourUnpad = 30u,    // %-H
+    kFmtHour12Unpad = 31u,  // %-I
+    kFmtMinuteUnpad = 32u,  // %-M
+    kFmtSecondUnpad = 33u,  // %-S
+    kFmtDoyUnpad = 34u,     // %-j
 };
 
 constexpr uint32_t kMaxFmtBytes = 256u;
@@ -1040,23 +1060,54 @@ inline bool CompileStrftimeFormat(const char *fmt, uint32_t fmt_len, StrftimePro
             continue;
         }
         uint8_t kind = 0u;
-        switch (spec) {
-        case 'Y': kind = kFmtYear; break;
-        case 'm': kind = kFmtMonth; break;
-        case 'd': kind = kFmtDay; break;
-        case 'H': kind = kFmtHour; out.needs_hms = 1u; break;
-        case 'M': kind = kFmtMinute; out.needs_hms = 1u; break;
-        case 'S': kind = kFmtSecond; out.needs_hms = 1u; break;
-        case 'j': kind = kFmtDoy; break;
-        case 'w': kind = kFmtDowSun0; break;
-        case 'u': kind = kFmtDowMon1; break;
-        case 'V': kind = kFmtIsoWeek; out.needs_iso_week = 1u; break;
-        case 'a': kind = kFmtWdayAbbr; break;
-        case 'A': kind = kFmtWdayFull; break;
-        case 'b': kind = kFmtMonAbbr; break;
-        case 'B': kind = kFmtMonFull; break;
-        default:
-            return false; // Fail closed on any unsupported specifier
+        if (spec == '-') {
+            if (i + 1u >= fmt_len) return false;
+            const char uspec = fmt[++i];
+            switch (uspec) {
+            case 'd': kind = kFmtDayUnpad; break;
+            case 'm': kind = kFmtMonthUnpad; break;
+            case 'y': kind = kFmtYear2Unpad; break;
+            case 'H': kind = kFmtHourUnpad; out.needs_hms = 1u; break;
+            case 'I': kind = kFmtHour12Unpad; out.needs_hms = 1u; break;
+            case 'M': kind = kFmtMinuteUnpad; out.needs_hms = 1u; break;
+            case 'S': kind = kFmtSecondUnpad; out.needs_hms = 1u; break;
+            case 'j': kind = kFmtDoyUnpad; break;
+            default:
+                return false;
+            }
+        } else {
+            switch (spec) {
+            case 'Y': kind = kFmtYear; break;
+            case 'm': kind = kFmtMonth; break;
+            case 'd': kind = kFmtDay; break;
+            case 'H': kind = kFmtHour; out.needs_hms = 1u; break;
+            case 'M': kind = kFmtMinute; out.needs_hms = 1u; break;
+            case 'S': kind = kFmtSecond; out.needs_hms = 1u; break;
+            case 'j': kind = kFmtDoy; break;
+            case 'w': kind = kFmtDowSun0; break;
+            case 'u': kind = kFmtDowMon1; break;
+            case 'V': kind = kFmtIsoWeek; out.needs_iso_week = 1u; break;
+            case 'a': kind = kFmtWdayAbbr; break;
+            case 'A': kind = kFmtWdayFull; break;
+            case 'b':
+            case 'h': kind = kFmtMonAbbr; break;
+            case 'B': kind = kFmtMonFull; break;
+            case 'G': kind = kFmtIsoYear; out.needs_iso_week = 1u; break;
+            case 'g': kind = kFmtMillis; out.needs_hms = 1u; break;
+            case 'f': kind = kFmtMicros; out.needs_hms = 1u; break;
+            case 'n': kind = kFmtNanos; out.needs_hms = 1u; break;
+            case 'W': kind = kFmtWeekMon; break;
+            case 'U': kind = kFmtWeekSun; break;
+            case 'y': kind = kFmtYear2; break;
+            case 'I': kind = kFmtHour12; out.needs_hms = 1u; break;
+            case 'p': kind = kFmtAmPm; out.needs_hms = 1u; break;
+            case 'x': kind = kFmtIsoDate; break;
+            case 'X':
+            case 'T': kind = kFmtIsoTime; out.needs_hms = 1u; break;
+            case 'c': kind = kFmtIsoDateTime; out.needs_hms = 1u; break;
+            default:
+                return false; // Fail closed on any unsupported specifier
+            }
         }
         if (tok_cnt >= kMaxFmtTokens) return false;
         out.tokens[tok_cnt++] = StrftimeToken{kind, 0u, 0u};
@@ -1067,11 +1118,17 @@ inline bool CompileStrftimeFormat(const char *fmt, uint32_t fmt_len, StrftimePro
     for (uint32_t t = 0u; t < tok_cnt && fixed; ++t) {
         switch (out.tokens[t].kind) {
         case kFmtLit: cw += out.tokens[t].lit_len; break;
-        case kFmtYear: cw += 4u; break;
+        case kFmtYear: case kFmtIsoYear: cw += 4u; break;
         case kFmtMonth: case kFmtDay: case kFmtHour: case kFmtMinute: case kFmtSecond:
-        case kFmtIsoWeek: cw += 2u; break;
-        case kFmtDoy: case kFmtWdayAbbr: case kFmtMonAbbr: cw += 3u; break;
+        case kFmtIsoWeek: case kFmtWeekMon: case kFmtWeekSun: case kFmtYear2:
+        case kFmtHour12: case kFmtAmPm: cw += 2u; break;
+        case kFmtDoy: case kFmtWdayAbbr: case kFmtMonAbbr: case kFmtMillis: cw += 3u; break;
         case kFmtDowSun0: case kFmtDowMon1: cw += 1u; break;
+        case kFmtMicros: cw += 6u; break;
+        case kFmtNanos: cw += 9u; break;
+        case kFmtIsoDate: cw += 10u; break;
+        case kFmtIsoTime: cw += 8u; break;
+        case kFmtIsoDateTime: cw += 19u; break;
         default: fixed = false; break;
         }
     }
@@ -1094,6 +1151,34 @@ __device__ __forceinline__ void Write3DigitsDev(uint8_t *dst, uint32_t &pos, uin
     const uint32_t rem = v % 100u;
     dst[pos++] = static_cast<uint8_t>('0' + (rem / 10u));
     dst[pos++] = static_cast<uint8_t>('0' + (rem % 10u));
+}
+
+__device__ __forceinline__ void Write4DigitsModDev(uint8_t *dst, uint32_t &pos, uint32_t v) {
+    const uint32_t m = v % 10000u;
+    dst[pos++] = static_cast<uint8_t>('0' + (m / 1000u));
+    dst[pos++] = static_cast<uint8_t>('0' + ((m / 100u) % 10u));
+    dst[pos++] = static_cast<uint8_t>('0' + ((m / 10u) % 10u));
+    dst[pos++] = static_cast<uint8_t>('0' + (m % 10u));
+}
+
+__device__ __forceinline__ void Write6DigitsDev(uint8_t *dst, uint32_t &pos, uint32_t v) {
+    Write3DigitsDev(dst, pos, v / 1000u);
+    Write3DigitsDev(dst, pos, v % 1000u);
+}
+
+__device__ __forceinline__ uint32_t UnpadU32LenDev(uint32_t v) {
+    if (v >= 100u) return 3u;
+    return (v >= 10u) ? 2u : 1u;
+}
+
+__device__ __forceinline__ void WriteUnpadU32Dev(uint8_t *dst, uint32_t &pos, uint32_t v) {
+    if (v >= 100u) {
+        Write3DigitsDev(dst, pos, v);
+    } else if (v >= 10u) {
+        Write2DigitsDev(dst, pos, v);
+    } else {
+        dst[pos++] = static_cast<uint8_t>('0' + v);
+    }
 }
 
 __device__ __forceinline__ uint32_t YearStrLenDev(int64_t year) {
@@ -1203,20 +1288,28 @@ __device__ inline uint32_t FormatTemporalRowDev(const StrftimeProg &prog, bool i
     uint32_t hour = 0u;
     uint32_t minute = 0u;
     uint32_t second = 0u;
+    uint32_t micros = 0u;
     if (!is_date && prog.needs_hms != 0u) {
-        const int64_t tod_sec =
-            tenzza::runtime::semantics::FloorModI64(raw_i64, tenzza::runtime::semantics::kMicrosPerDay) / 1000000LL;
+        const int64_t tod_us =
+            tenzza::runtime::semantics::FloorModI64(raw_i64, tenzza::runtime::semantics::kMicrosPerDay);
+        const int64_t tod_sec = tod_us / 1000000LL;
+        micros = static_cast<uint32_t>(tod_us % 1000000LL);
         hour = static_cast<uint32_t>(tod_sec / 3600LL);
         const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
         minute = rem / 60u;
         second = rem % 60u;
     }
+    const uint32_t hour12 = ((hour % 12u) == 0u) ? 12u : (hour % 12u);
+    const uint32_t abs_year2 = static_cast<uint32_t>((c.year < 0LL ? -c.year : c.year) % 100LL);
+    const uint32_t week_mon = (doy + 7u - static_cast<uint32_t>(dow_mon1)) / 7u;
+    const uint32_t week_sun = (doy + 6u - static_cast<uint32_t>(dow_sun0)) / 7u;
 
     uint32_t iso_week = 1u;
+    int64_t iso_year = c.year;
     if (prog.needs_iso_week != 0u) {
         const int64_t mon0 = tenzza::runtime::semantics::FloorModI64(days + 3LL, 7LL);
         const int64_t thu_days = days - mon0 + 3LL;
-        const int64_t iso_year = tenzza::runtime::semantics::CivilFromDays(thu_days).year;
+        iso_year = tenzza::runtime::semantics::CivilFromDays(thu_days).year;
         iso_week =
             static_cast<uint32_t>((thu_days - tenzza::runtime::semantics::DaysFromCivil(iso_year, 1, 1)) / 7LL +
                                   1LL);
@@ -1303,6 +1396,119 @@ __device__ inline uint32_t FormatTemporalRowDev(const StrftimeProg &prog, bool i
             else pos += n;
             break;
         }
+        case kFmtIsoYear:
+            if constexpr (kWrite) Write4DigitsModDev(dst_ptr, pos, static_cast<uint32_t>(static_cast<int32_t>(iso_year)));
+            else pos += 4u;
+            break;
+        case kFmtMillis:
+            if constexpr (kWrite) Write3DigitsDev(dst_ptr, pos, micros / 1000u);
+            else pos += 3u;
+            break;
+        case kFmtMicros:
+            if constexpr (kWrite) Write6DigitsDev(dst_ptr, pos, micros);
+            else pos += 6u;
+            break;
+        case kFmtNanos:
+            if constexpr (kWrite) {
+                Write6DigitsDev(dst_ptr, pos, micros);
+                dst_ptr[pos++] = static_cast<uint8_t>('0');
+                dst_ptr[pos++] = static_cast<uint8_t>('0');
+                dst_ptr[pos++] = static_cast<uint8_t>('0');
+            } else {
+                pos += 9u;
+            }
+            break;
+        case kFmtWeekMon:
+            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, week_mon);
+            else pos += 2u;
+            break;
+        case kFmtWeekSun:
+            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, week_sun);
+            else pos += 2u;
+            break;
+        case kFmtYear2:
+            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, abs_year2);
+            else pos += 2u;
+            break;
+        case kFmtHour12:
+            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, hour12);
+            else pos += 2u;
+            break;
+        case kFmtAmPm:
+            if constexpr (kWrite) CopyLitDev(dst_ptr, pos, (hour < 12u) ? "AM" : "PM", 2u);
+            else pos += 2u;
+            break;
+        case kFmtIsoDate:
+            if constexpr (kWrite) {
+                WriteYearDev(dst_ptr, pos, c.year);
+                dst_ptr[pos++] = static_cast<uint8_t>('-');
+                Write2DigitsDev(dst_ptr, pos, static_cast<uint32_t>(c.month));
+                dst_ptr[pos++] = static_cast<uint8_t>('-');
+                Write2DigitsDev(dst_ptr, pos, static_cast<uint32_t>(c.day));
+            } else {
+                pos += YearStrLenDev(c.year) + 6u;
+            }
+            break;
+        case kFmtIsoTime:
+            if constexpr (kWrite) {
+                Write2DigitsDev(dst_ptr, pos, hour);
+                dst_ptr[pos++] = static_cast<uint8_t>(':');
+                Write2DigitsDev(dst_ptr, pos, minute);
+                dst_ptr[pos++] = static_cast<uint8_t>(':');
+                Write2DigitsDev(dst_ptr, pos, second);
+            } else {
+                pos += 8u;
+            }
+            break;
+        case kFmtIsoDateTime:
+            if constexpr (kWrite) {
+                WriteYearDev(dst_ptr, pos, c.year);
+                dst_ptr[pos++] = static_cast<uint8_t>('-');
+                Write2DigitsDev(dst_ptr, pos, static_cast<uint32_t>(c.month));
+                dst_ptr[pos++] = static_cast<uint8_t>('-');
+                Write2DigitsDev(dst_ptr, pos, static_cast<uint32_t>(c.day));
+                dst_ptr[pos++] = static_cast<uint8_t>(' ');
+                Write2DigitsDev(dst_ptr, pos, hour);
+                dst_ptr[pos++] = static_cast<uint8_t>(':');
+                Write2DigitsDev(dst_ptr, pos, minute);
+                dst_ptr[pos++] = static_cast<uint8_t>(':');
+                Write2DigitsDev(dst_ptr, pos, second);
+            } else {
+                pos += YearStrLenDev(c.year) + 15u;
+            }
+            break;
+        case kFmtDayUnpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, static_cast<uint32_t>(c.day));
+            else pos += UnpadU32LenDev(static_cast<uint32_t>(c.day));
+            break;
+        case kFmtMonthUnpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, static_cast<uint32_t>(c.month));
+            else pos += UnpadU32LenDev(static_cast<uint32_t>(c.month));
+            break;
+        case kFmtYear2Unpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, abs_year2);
+            else pos += UnpadU32LenDev(abs_year2);
+            break;
+        case kFmtHourUnpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, hour);
+            else pos += UnpadU32LenDev(hour);
+            break;
+        case kFmtHour12Unpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, hour12);
+            else pos += UnpadU32LenDev(hour12);
+            break;
+        case kFmtMinuteUnpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, minute);
+            else pos += UnpadU32LenDev(minute);
+            break;
+        case kFmtSecondUnpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, second);
+            else pos += UnpadU32LenDev(second);
+            break;
+        case kFmtDoyUnpad:
+            if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, doy);
+            else pos += UnpadU32LenDev(doy);
+            break;
         default:
             break;
         }

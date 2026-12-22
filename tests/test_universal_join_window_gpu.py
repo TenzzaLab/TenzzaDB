@@ -820,8 +820,8 @@ def test_m4_general_window_clauses_gpu_parity(gpu_and_oracle, m4_window_sql: str
         "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k, id ROWS BETWEEN off_col PRECEDING AND CURRENT ROW) FROM wdata",
         # Dynamic RANGE frame offset (column expression instead of constant)
         "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN off_col PRECEDING AND CURRENT ROW) FROM wdata",
-        # Window DISTINCT aggregate
-        "SELECT COUNT(DISTINCT v) OVER (PARTITION BY p) FROM wdata",
+        # Sliding/framed window DISTINCT aggregate (whole-partition DISTINCT is supported)
+        "SELECT COUNT(DISTINCT v) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM wdata",
     ],
 )
 def test_f9_unsupported_window_clauses_fail_closed(gpu_and_oracle, unsupported_sql: str) -> None:

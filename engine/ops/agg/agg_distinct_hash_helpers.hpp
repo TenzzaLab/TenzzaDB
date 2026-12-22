@@ -64,6 +64,22 @@ struct StreamHash128 {
         while (i < n) PushByte(p[i++]);
     }
 
+    __device__ inline void PushSymbol(uint64_t w, uint32_t L) {
+        if (L == 0u) return;
+        if (L > 8u) L = 8u;
+        if (L < 8u) w &= (1ULL << (L << 3u)) - 1ULL;
+        pending |= (w << (pbytes << 3u));
+        total_len += L;
+        if (pbytes + L >= 8u) {
+            MixWord(pending);
+            const uint32_t consumed = 8u - pbytes;
+            pending = (consumed < 8u && consumed < L) ? (w >> (consumed << 3u)) : 0ULL;
+            pbytes = L - consumed;
+        } else {
+            pbytes += L;
+        }
+    }
+
     __device__ inline void Finish(uint64_t &h_a, uint64_t &h_b) const {
         uint64_t a = s0;
         uint64_t b = s1;
@@ -74,16 +90,53 @@ struct StreamHash128 {
         const uint64_t lmix = static_cast<uint64_t>(total_len) * 0xD1B54A32D192ED03ULL;
         h_a = SplitMix64(a ^ lmix ^ (b >> 17u));
         h_b = SplitMix64(b ^ (lmix * 0x94D049BB133111EBULL) ^ (a << 13u));
-        if (h_a == 0ULL && h_b == 0ULL) h_a = 1ULL;
+        if (h_a == 0ULL) h_a = 1ULL;
     }
 };
 
-__device__ inline bool HashVarcharRow128Dev(const GaggDeviceCol &col, uint32_t row, uint64_t &h_a,
-                                            uint64_t &h_b) {
+__device__ inline bool HashVarcharRow128WithHintDev(const GaggDeviceCol &col, uint32_t row,
+                                                    uint64_t &h_a, uint64_t &h_b,
+                                                    uint32_t &seg_hint) {
     if (col.is_flex_varchar != 0u) {
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const auto sp = ReadGaggFlexStrRowDev(*col.d_flex, row, sym, slen);
+        tenzza::tl::VarcharNativeRowSpan sp{};
+        const auto &fref = *col.d_flex;
+        if (col.is_flex_varchar == 1u && fref.flex.kind == 1) {
+            const auto &vn = fref.flex.vn;
+            uint64_t er = static_cast<uint64_t>(row);
+            if (fref.flex.d_row_ids != nullptr) {
+                const int32_t mapped = fref.flex.d_row_ids[row];
+                if (mapped < 0) return false;
+                er = static_cast<uint64_t>(mapped);
+            }
+            uint32_t r_in_seg = 0u;
+            uint32_t seg_idx = seg_hint;
+            bool hit = false;
+            if (seg_idx < vn.num_segs) {
+                const auto &s0 = vn.d_segs[seg_idx];
+                if (er >= s0.row_start && er < s0.row_start + static_cast<uint64_t>(s0.row_count)) {
+                    r_in_seg = static_cast<uint32_t>(er - s0.row_start);
+                    hit = true;
+                } else if (seg_idx + 1u < vn.num_segs) {
+                    const auto &s1 = vn.d_segs[seg_idx + 1u];
+                    if (er >= s1.row_start &&
+                        er < s1.row_start + static_cast<uint64_t>(s1.row_count)) {
+                        ++seg_idx;
+                        r_in_seg = static_cast<uint32_t>(er - s1.row_start);
+                        hit = true;
+                    }
+                }
+            }
+            if (!hit) {
+                seg_idx = tenzza::storage::internal::FindVNativeSegDev(vn, er, r_in_seg);
+                if (seg_idx == 0xFFFFFFFFu) return false;
+            }
+            seg_hint = seg_idx;
+            sp = tenzza::storage::internal::ReadVNativeSegRowDev(vn, seg_idx, r_in_seg, sym, slen);
+        } else {
+            sp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
+        }
         if (sp.is_null != 0u) return false;
         StreamHash128 h{};
         if (sp.is_fsst == 0u) {
@@ -99,12 +152,7 @@ __device__ inline bool HashVarcharRow128Dev(const GaggDeviceCol &col, uint32_t r
                         break;
                     }
                 } else {
-                    const uint32_t L = static_cast<uint32_t>(slen[c]);
-                    uint64_t w = sym[c];
-                    for (uint32_t k = 0u; k < L; ++k) {
-                        h.PushByte(static_cast<uint8_t>(w & 0xFFu));
-                        w >>= 8u;
-                    }
+                    h.PushSymbol(sym[c], static_cast<uint32_t>(slen[c]));
                     ++i;
                 }
             }
@@ -122,6 +170,12 @@ __device__ inline bool HashVarcharRow128Dev(const GaggDeviceCol &col, uint32_t r
     return true;
 }
 
+__device__ inline bool HashVarcharRow128Dev(const GaggDeviceCol &col, uint32_t row, uint64_t &h_a,
+                                            uint64_t &h_b) {
+    uint32_t seg_hint = 0xFFFFFFFFu;
+    return HashVarcharRow128WithHintDev(col, row, h_a, h_b, seg_hint);
+}
+
 // Fast ephemeral-dict-aware Mode-3 fingerprint (64-bit encoding-invariant hash + exact decoded
 // byte length). Reuses precomputed d_ephemeral_dict_h64 on LocalDict segments in O(1) without
 // reading string bytes, and computes the bit-exact FastHashBytes64Exact / FsstHashBytes64WithLen
@@ -136,18 +190,33 @@ __device__ inline bool HashVarcharRowFastMode3Dev(const GaggDeviceCol &col, uint
         (col.d_flex->d_ephemeral_dict_h64 != nullptr || d_ld_canon_len != nullptr)) {
         const auto &fref = *col.d_flex;
         const auto &vn = fref.flex.vn;
-        const uint32_t er = (fref.flex.d_row_ids != nullptr) ? fref.flex.d_row_ids[row] : row;
+        uint64_t er = static_cast<uint64_t>(row);
+        if (fref.flex.d_row_ids != nullptr) {
+            const int32_t mapped = fref.flex.d_row_ids[row];
+            if (mapped < 0) return false;
+            er = static_cast<uint64_t>(mapped);
+        }
         uint32_t r_in_seg = 0u;
         uint32_t seg_idx = seg_hint;
-        if (seg_idx < vn.num_segs &&
-            static_cast<uint64_t>(er) >= vn.d_segs[seg_idx].row_start &&
-            static_cast<uint64_t>(er) <
-                vn.d_segs[seg_idx].row_start + static_cast<uint64_t>(vn.d_segs[seg_idx].row_count)) {
-            r_in_seg = static_cast<uint32_t>(static_cast<uint64_t>(er) - vn.d_segs[seg_idx].row_start);
-        } else {
-            seg_idx = tenzza::storage::internal::FindVNativeSegDev(vn, er, r_in_seg);
-            seg_hint = seg_idx;
+        bool seg_hit = false;
+        if (seg_idx < vn.num_segs) {
+            const auto &s0 = vn.d_segs[seg_idx];
+            if (er >= s0.row_start && er < s0.row_start + static_cast<uint64_t>(s0.row_count)) {
+                r_in_seg = static_cast<uint32_t>(er - s0.row_start);
+                seg_hit = true;
+            } else if (seg_idx + 1u < vn.num_segs) {
+                const auto &s1 = vn.d_segs[seg_idx + 1u];
+                if (er >= s1.row_start && er < s1.row_start + static_cast<uint64_t>(s1.row_count)) {
+                    ++seg_idx;
+                    r_in_seg = static_cast<uint32_t>(er - s1.row_start);
+                    seg_hit = true;
+                }
+            }
         }
+        if (!seg_hit) {
+            seg_idx = tenzza::storage::internal::FindVNativeSegDev(vn, er, r_in_seg);
+        }
+        seg_hint = seg_idx;
         if (seg_idx == 0xFFFFFFFFu) return false;
         uint32_t code = 0u;
         bool is_null = true;
@@ -158,6 +227,7 @@ __device__ inline bool HashVarcharRowFastMode3Dev(const GaggDeviceCol &col, uint
                  fref.d_ephemeral_seg_dict_base[seg_idx] != 0xFFFFFFFFu);
             if (has_eph) {
                 k0_out = fref.d_ephemeral_dict_h64[fref.d_ephemeral_seg_dict_base[seg_idx] + code];
+                if (k0_out == 0ULL) k0_out = 1ULL;
                 if constexpr (kNeedLen) {
                     k1_out = (d_ld_canon_len != nullptr && d_ld_prefix != nullptr)
                                  ? d_ld_canon_len[d_ld_prefix[seg_idx] + code]
@@ -169,6 +239,7 @@ __device__ inline bool HashVarcharRowFastMode3Dev(const GaggDeviceCol &col, uint
             const auto sp = ReadVNativeLocalDictSpanByCode(vn, seg_idx, code);
             if (sp.is_null != 0u) return false;
             k0_out = (sp.len == 0u) ? 0xBF58476D1CE4E5B9ULL : FastHashBytes64Exact(sp.ptr, sp.len);
+            if (k0_out == 0ULL) k0_out = 1ULL;
             if constexpr (kNeedLen) {
                 k1_out = (d_ld_canon_len != nullptr && d_ld_prefix != nullptr)
                              ? d_ld_canon_len[d_ld_prefix[seg_idx] + code]
@@ -183,20 +254,22 @@ __device__ inline bool HashVarcharRowFastMode3Dev(const GaggDeviceCol &col, uint
         if (sp.is_null != 0u) return false;
         if (sp.is_fsst == 0u) {
             k0_out = (sp.len == 0u) ? 0xBF58476D1CE4E5B9ULL : FastHashBytes64Exact(sp.ptr, sp.len);
+            if (k0_out == 0ULL) k0_out = 1ULL;
             k1_out = static_cast<uint64_t>(sp.len);
             return true;
         }
         const uint32_t dlen = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, slen);
         k0_out = (dlen == 0u) ? 0xBF58476D1CE4E5B9ULL
                               : tenzza::tl::FsstHashBytes64WithLen(sp.ptr, 0u, sp.len, sym, slen, dlen);
+        if (k0_out == 0ULL) k0_out = 1ULL;
         k1_out = static_cast<uint64_t>(dlen);
         return true;
     }
-    return HashVarcharRow128Dev(col, row, k0_out, k1_out);
+    return HashVarcharRow128WithHintDev(col, row, k0_out, k1_out, seg_hint);
 }
 
-// Fast Mode-3 byte-exact equality with O(1) same-segment LocalDict code match and length guard
-// before any FSST decode or full byte comparison.
+// Fast Mode-3 byte-exact equality with O(1) same-segment LocalDict code match and sound
+// same-symbol-table FSST compressed-byte equality fast path before full streaming compare.
 __device__ inline bool FastDistVarcharRowsEqual(const GaggDeviceCol &col, uint32_t row_a,
                                                 uint32_t row_b) {
     if (row_a == row_b) return true;
@@ -210,16 +283,32 @@ __device__ inline bool FastDistVarcharRowsEqual(const GaggDeviceCol &col, uint32
         if (la != lb) return false;
         return la == 0u || tenzza::storage::internal::BytesEqUnaligned(pa, pb, la);
     }
-    if (col.is_flex_varchar == 1u && col.d_flex != nullptr &&
-        col.d_flex->flex.d_row_ids == nullptr &&
-        col.d_flex->d_ephemeral_dict_h64 != nullptr) {
-        const auto &vn = col.d_flex->flex.vn;
+    if (col.is_flex_varchar == 1u && col.d_flex != nullptr && col.d_flex->flex.kind == 1) {
+        const auto &fc = col.d_flex->flex;
+        uint64_t abs_a = static_cast<uint64_t>(row_a);
+        uint64_t abs_b = static_cast<uint64_t>(row_b);
+        const bool ok_a = RemapFlexStrRow(fc, abs_a);
+        const bool ok_b = RemapFlexStrRow(fc, abs_b);
+        if (!ok_a || !ok_b) return ok_a == ok_b;
+        if (abs_a == abs_b) return true;
+        const auto &vn = fc.vn;
         uint32_t ra = 0u;
         uint32_t rb = 0u;
-        const uint32_t seg_a = tenzza::storage::internal::FindVNativeSegDev(vn, row_a, ra);
-        const uint32_t seg_b = tenzza::storage::internal::FindVNativeSegDev(vn, row_b, rb);
-        if (seg_a == 0xFFFFFFFFu || seg_b == 0xFFFFFFFFu) return seg_a == seg_b;
-        if (seg_a == seg_b) {
+        const uint32_t seg_a = tenzza::storage::internal::FindVNativeSegDev(vn, abs_a, ra);
+        if (seg_a == 0xFFFFFFFFu) {
+            const uint32_t seg_b_chk = tenzza::storage::internal::FindVNativeSegDev(vn, abs_b, rb);
+            return seg_b_chk == 0xFFFFFFFFu;
+        }
+        uint32_t seg_b = seg_a;
+        const auto &sa_desc = vn.d_segs[seg_a];
+        if (abs_b >= sa_desc.row_start &&
+            abs_b < sa_desc.row_start + static_cast<uint64_t>(sa_desc.row_count)) {
+            rb = static_cast<uint32_t>(abs_b - sa_desc.row_start);
+        } else {
+            seg_b = tenzza::storage::internal::FindVNativeSegDev(vn, abs_b, rb);
+            if (seg_b == 0xFFFFFFFFu) return false;
+        }
+        if (seg_a == seg_b && sa_desc.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
             uint32_t ca = 0u;
             uint32_t cb = 0u;
             bool na = false;
@@ -248,12 +337,14 @@ __device__ inline bool FastDistVarcharRowsEqual(const GaggDeviceCol &col, uint32
             return sp_a.len == 0u ||
                    tenzza::storage::internal::BytesEqUnaligned(sp_a.ptr, sp_b.ptr, sp_a.len);
         }
-        const uint32_t la =
-            (sp_a.is_fsst != 0u) ? tenzza::tl::FsstMeasureLen(sp_a.ptr, 0u, sp_a.len, slen_a) : sp_a.len;
-        const uint32_t lb =
-            (sp_b.is_fsst != 0u) ? tenzza::tl::FsstMeasureLen(sp_b.ptr, 0u, sp_b.len, slen_b) : sp_b.len;
-        if (la != lb) return false;
-        if (la == 0u) return true;
+        // Sound fast path: identical FSST symbol table + identical compressed bytes guarantees
+        // identical decoded plaintext. Mismatched compressed bytes fall through to exact compare.
+        if (sp_a.is_fsst != 0u && sp_b.is_fsst != 0u && sym_a == sym_b && slen_a == slen_b &&
+            sp_a.len == sp_b.len &&
+            (sp_a.len == 0u ||
+             tenzza::storage::internal::BytesEqUnaligned(sp_a.ptr, sp_b.ptr, sp_a.len))) {
+            return true;
+        }
         return tenzza::tl::FsstCompareRow(sp_a, sym_a, slen_a, sp_b, sym_b, slen_b) == 0;
     }
     return VarcharRowsEqual(col, row_a, row_b);
@@ -276,6 +367,20 @@ int32_t RunLdPartitionedDedupCanon(
     const tenzza::storage::internal::VNativeColView &vn_view, const uint32_t *d_ld_prefix,
     uint32_t num_segs, uint32_t total_entries, uint64_t num_rows, uint64_t scratch_cap,
     uint32_t *d_ctrl, uint64_t *d_ld_canon_len, ScratchBudgetTracker &tracker, bool &ok_out);
+
+struct Fixed64NdvSampleResult {
+    uint32_t valid_count = 0u;
+    uint32_t unique_count = 0u;
+    uint32_t ge2_count = 0u;
+    uint32_t saturated = 0u;
+    uint64_t est_ndv = 0ULL;
+};
+
+bool SampleFixed64DistinctNdv(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &agg,
+                              const uint64_t *d_global_filter, const uint32_t *d_row_ids_or_null,
+                              const uint32_t *d_row_gids_or_null, uint64_t num_rows,
+                              uint64_t num_groups, ScratchBudgetTracker &tracker,
+                              Fixed64NdvSampleResult &out);
 
 int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &agg,
                                       const uint64_t *d_global_filter,

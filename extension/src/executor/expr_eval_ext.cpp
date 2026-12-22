@@ -498,6 +498,29 @@ bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_re
             return false;
         }
         const char sp = fmt[++i];
+        if (sp == '-') {
+            if (i + 1u >= fmt.size()) {
+                fail_reason = "UNSUPPORTED_STRFTIME: trailing bare '%-' specifier";
+                return false;
+            }
+            const char usp = fmt[++i];
+            switch (usp) {
+            case 'd':
+            case 'm':
+            case 'y':
+            case 'H':
+            case 'I':
+            case 'M':
+            case 'S':
+            case 'j':
+                break;
+            default:
+                fail_reason = std::string("UNSUPPORTED_STRFTIME: unsupported format specifier '%-") +
+                              usp + "'";
+                return false;
+            }
+            continue;
+        }
         switch (sp) {
         case 'Y':
         case 'm':
@@ -512,7 +535,21 @@ bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_re
         case 'a':
         case 'A':
         case 'b':
+        case 'h':
         case 'B':
+        case 'G':
+        case 'g':
+        case 'f':
+        case 'n':
+        case 'W':
+        case 'U':
+        case 'y':
+        case 'I':
+        case 'p':
+        case 'c':
+        case 'x':
+        case 'X':
+        case 'T':
         case '%':
             break;
         default:
@@ -1045,14 +1082,30 @@ bool TryEvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         ++i;
         if (i >= fmt_str.size()) { all_fixed = false; break; }
         const char sp = fmt_str[i];
-        if (sp == '%') { const_width += 1ULL; max_width += 1ULL; }
-        else if (sp == 'Y') { const_width += 4ULL; max_width += 4ULL; }
-        else if (sp == 'm' || sp == 'd' || sp == 'H' || sp == 'M' || sp == 'S' || sp == 'V') {
+        if (sp == '-') {
+            ++i;
+            if (i >= fmt_str.size()) { all_fixed = false; break; }
+            all_fixed = false;
+            max_width += (fmt_str[i] == 'j') ? 3ULL : 2ULL;
+        } else if (sp == '%') { const_width += 1ULL; max_width += 1ULL; }
+        else if (sp == 'Y' || sp == 'G') { const_width += 4ULL; max_width += 4ULL; }
+        else if (sp == 'm' || sp == 'd' || sp == 'H' || sp == 'M' || sp == 'S' || sp == 'V' ||
+                 sp == 'W' || sp == 'U' || sp == 'y' || sp == 'I' || sp == 'p') {
             const_width += 2ULL; max_width += 2ULL;
-        } else if (sp == 'j' || sp == 'a' || sp == 'b') {
+        } else if (sp == 'j' || sp == 'a' || sp == 'b' || sp == 'h' || sp == 'g') {
             const_width += 3ULL; max_width += 3ULL;
         } else if (sp == 'w' || sp == 'u') {
             const_width += 1ULL; max_width += 1ULL;
+        } else if (sp == 'f') {
+            const_width += 6ULL; max_width += 6ULL;
+        } else if (sp == 'n') {
+            const_width += 9ULL; max_width += 9ULL;
+        } else if (sp == 'x') {
+            const_width += 10ULL; max_width += 10ULL;
+        } else if (sp == 'X' || sp == 'T') {
+            const_width += 8ULL; max_width += 8ULL;
+        } else if (sp == 'c') {
+            const_width += 19ULL; max_width += 19ULL;
         } else if (sp == 'A' || sp == 'B') {
             all_fixed = false; max_width += 9ULL;
         } else {

@@ -6,6 +6,7 @@
 // Strict -std=c++11.
 
 #include "executor/ops_window_ext.hpp"
+#include "executor/ops_window_distinct.hpp"
 #include "executor/ops_m4_general.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
@@ -645,6 +646,7 @@ struct WindowBatch {
         // Limit retained value columns to the width of one pair of 64-bit
         // sort buffers. Subsequent batches use the identical scalar evaluator.
         if (exprs.empty() || !GetNativeAnalyticalApi().window_eval_batch) return false;
+        if (expr.distinct || exprs.front()->distinct) return false;
         if (!expr.children.empty()) {
             TenzzaDType dt = TENZZA_DTYPE_I64;
             if (!expr.children[0] ||
@@ -796,7 +798,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
         const bool use_m4_general =
             NeedsM4GeneralWindow(wexpr) ||
             (has_prelowered_ext && node.window_lowering.has_ext_frames[w] != 0u) ||
-            (state.forced_variant == "window.general_t1");
+            (state.forced_variant == "window.general_t1" && !wexpr.distinct);
         if (use_m4_general) {
             std::string fail_reason;
             TenzzaWindowFrameKind frame_kind = TENZZA_WIN_FRAME_UNSUPPORTED;
@@ -847,6 +849,11 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             }
             out.columns.push_back(
                 AllocateDeviceColumn(wexpr.return_type, out_dt, 0ULL, 0ULL, true, state.device_id));
+            continue;
+        }
+        if (wexpr.distinct && func_kind != TENZZA_WIN_MIN && func_kind != TENZZA_WIN_MAX) {
+            batch.Flush(state, out);
+            out.columns.push_back(ExecuteWholePartitionDistinctWindowOnGpu(state, input, wexpr));
             continue;
         }
 

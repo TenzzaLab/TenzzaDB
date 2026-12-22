@@ -311,6 +311,38 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
                 return true;
             }
         }
+        // Session-timezone TIMESTAMPTZ calendar extract/trunc runs via dedicated TZDB GPU path,
+        // while EXTRACT(epoch) and DATE_TRUNC(millisecond/microsecond) are TZ-independent.
+        if ((lname == "date_trunc" || lname == "datetrunc" ||
+             lname == "date_part" || lname == "datepart" || lname == "extract") &&
+            fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+            fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+            bool u_null = false;
+            std::string u_str;
+            if (!TryExtractConstString(*fn.children[0], u_null, u_str) || u_null) {
+                return true;
+            }
+            const std::string nu = expr_lower_detail::NormalizeDatePartUnit(u_str);
+            const bool is_trunc = (lname == "date_trunc" || lname == "datetrunc");
+            const bool tz_indep = is_trunc ? (nu == "millisecond" || nu == "microsecond")
+                                           : (nu == "epoch");
+            if (!tz_indep) {
+                return true;
+            }
+        }
+        if (fn.children.size() == 1u && fn.children[0] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ &&
+            lname != "epoch" &&
+            (lname == "year" || lname == "quarter" || lname == "month" || lname == "day" ||
+             lname == "dayofmonth" || lname == "hour" || lname == "minute" || lname == "second" ||
+             lname == "millisecond" || lname == "milliseconds" || lname == "microsecond" ||
+             lname == "microseconds" || lname == "dow" || lname == "dayofweek" ||
+             lname == "weekday" || lname == "isodow" || lname == "doy" || lname == "dayofyear" ||
+             lname == "week" || lname == "weekofyear" || lname == "isoyear" ||
+             lname == "yearweek" || lname == "decade" || lname == "century" ||
+             lname == "millennium" || lname == "julian" || lname == "era")) {
+            return true;
+        }
         for (size_t i = 0; i < fn.children.size(); ++i) {
             if (fn.children[i] && RequiresRecursiveGpuEval(*fn.children[i])) {
                 return true;

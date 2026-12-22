@@ -2044,17 +2044,54 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
             std::min<uint64_t>(kMaxDirectDistinctCap,
                                NextPow2(std::max<uint64_t>(4096ULL, num_rows * 2ULL)));
         // Skip doomed tiny 1-pass direct hash scan on large VARCHAR columns that already
-        // declined Tier 0/0b (high-NDV / large dict) and route directly to Mode-3 partitioned.
+        // declined Tier 0/0b (high-NDV / large dict / FSST) and route directly to Mode-3
+        // partitioned. Keep low-cardinality global-dict and pure LocalDict columns on fast paths.
+        bool vnative_has_fsst = false;
+        if (agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
+            agg.host_vnative->h_segs.size() == agg.host_vnative->num_segs) {
+            for (uint32_t s = 0u; s < agg.host_vnative->num_segs; ++s) {
+                if (agg.host_vnative->h_segs[s].encoding == TENZZA_VNATIVE_SEG_FSST) {
+                    vnative_has_fsst = true;
+                    break;
+                }
+            }
+        }
         const bool skip_direct_varchar_scan =
             !is_fixed64_val && (num_rows >= 1000000ULL) &&
             ((agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
-              num_groups <= 64ULL) ||
+              (num_groups <= 64ULL || (vnative_has_fsst && num_rows >= 4000000ULL))) ||
              (capped_ht_bytes < (1ULL << 20)));
+        bool skip_direct_fixed64_scan = false;
+        uint64_t sampled_fixed64_ndv = 0ULL;
+        bool have_fixed64_sample = false;
+        if (is_fixed64_val && num_rows >= 2000000ULL) {
+            Fixed64NdvSampleResult ndv_sample{};
+            if (SampleFixed64DistinctNdv(stream, h_meta, agg, d_global_filter, d_row_ids_or_null,
+                                         d_row_gids, num_rows, num_groups, tracker, ndv_sample)) {
+                const uint64_t l2_direct_slots =
+                    std::max<uint64_t>(262144ULL, prof.L2PartitionTargetBytes() / slot_bytes);
+                if (ndv_sample.saturated != 0u ||
+                    (ndv_sample.valid_count >= 256u &&
+                     ndv_sample.unique_count * 5u >= ndv_sample.valid_count) ||
+                    ndv_sample.est_ndv * 2ULL > l2_direct_slots) {
+                    skip_direct_fixed64_scan = true;
+                } else if (ndv_sample.valid_count >= 256u && ndv_sample.est_ndv > 0ULL) {
+                    have_fixed64_sample = true;
+                    sampled_fixed64_ndv = ndv_sample.est_ndv;
+                }
+            }
+        }
         const uint64_t vc_cap_floor =
             (num_rows >= 1000000ULL) ? std::min<uint64_t>(num_rows / 8ULL, 2097152ULL) : 4096ULL;
+        const uint64_t fixed64_init_target =
+            have_fixed64_sample
+                ? std::max<uint64_t>(
+                      std::max<uint64_t>(4096ULL, num_groups * 2ULL),
+                      std::min<uint64_t>(num_rows / 4ULL, sampled_fixed64_ndv * 4ULL))
+                : std::max<uint64_t>(std::max<uint64_t>(4096ULL, num_rows / 4ULL), num_groups * 2ULL);
         const uint64_t init_target =
             is_fixed64_val
-                ? std::max<uint64_t>(std::max<uint64_t>(4096ULL, num_rows / 4ULL), num_groups * 2ULL)
+                ? fixed64_init_target
                 : std::min<uint64_t>(capped_ht_bytes / slot_bytes,
                                      std::max<uint64_t>(vc_cap_floor, num_groups * 64ULL));
         uint64_t ht_cap = NextPow2(std::min<uint64_t>(init_target, 33554432ULL));
@@ -2065,7 +2102,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         }
 
         DeviceBuf d_ctrl;
-        if (!skip_direct_varchar_scan && capped_ht_bytes >= ht_cap * slot_bytes &&
+        if (!skip_direct_varchar_scan && !skip_direct_fixed64_scan &&
+            capped_ht_bytes >= ht_cap * slot_bytes &&
             tracker.CanReserve(ht_cap * slot_bytes + 4096ULL) &&
             d_ctrl.Alloc(sizeof(uint32_t) * 2u, &tracker)) {
             DeviceBuf d_entries;

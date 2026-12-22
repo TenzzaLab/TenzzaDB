@@ -6,6 +6,7 @@
 // Strict -std=c++11.
 
 #include "executor/ops_agg_ext.hpp"
+#include "executor/ops_agg_distinct_ext.hpp"
 
 #include "planner/fragment_pushdown.hpp"
 #include "planner/column_type.hpp"
@@ -1746,7 +1747,8 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node,
                     const BoundAggregateExpression &ba =
                         node.expressions[a]->Cast<BoundAggregateExpression>();
                     CheckNonBinaryCollationOrThrow(ba);
-                    if (ba.order_bys && !ba.order_bys->orders.empty()) {
+                    if (ba.order_bys && !ba.order_bys->orders.empty() &&
+                        !IsOrderInsensitiveAggName(StringUtil::Lower(ba.function.name))) {
                         throw NotImplementedException("Ordered aggregates are unsupported on GPU");
                     }
 
@@ -2356,6 +2358,9 @@ bool TryExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state,
                                                const ExecNode &node,
                                                DeviceTable &out_table,
                                                DeviceTable *precomputed_input_or_null) {
+    if (TryExecuteCustomDistinctAggregateNode(state, node, out_table, precomputed_input_or_null)) {
+        return true;
+    }
     if (!node.has_extended_aggs && !node.has_grouping_sets &&
         node.groups.size() <= TENZZA_AGG_MAX_KEYS &&
         (precomputed_input_or_null || !state.forced_variant.empty() ||

@@ -1131,6 +1131,39 @@ bool CollectSipColBindings(const Expression &expr, std::unordered_set<uint64_t> 
     return ok;
 }
 
+uint32_t EstimateSipReductionScore(const ExecNode *n) {
+    uint32_t score = 0u;
+    const ExecNode *cur = n;
+    for (size_t depth = 0u; cur != nullptr && depth < 16u; ++depth) {
+        if (cur->kind == ExecNodeKind::PROJECTION) {
+            cur = (cur->children.size() == 1u) ? cur->children[0].get() : nullptr;
+            continue;
+        }
+        if (cur->kind == ExecNodeKind::FILTER) {
+            score += 2u + static_cast<uint32_t>(cur->expressions.size());
+            cur = (cur->children.size() == 1u) ? cur->children[0].get() : nullptr;
+            continue;
+        }
+        if (cur->kind == ExecNodeKind::AGGREGATE || cur->kind == ExecNodeKind::DISTINCT ||
+            cur->kind == ExecNodeKind::LIMIT || cur->kind == ExecNodeKind::TOP_N) {
+            score += 4u;
+            break;
+        }
+        if (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+            if (cur->table_filters != nullptr && !cur->table_filters->filters.empty()) {
+                score += 2u + static_cast<uint32_t>(cur->table_filters->filters.size());
+            }
+            if (!cur->expressions.empty()) {
+                score += 2u + static_cast<uint32_t>(cur->expressions.size());
+            }
+            break;
+        }
+        score += 1u;
+        break;
+    }
+    return score;
+}
+
 } // namespace
 
 bool AreScanFilterSubplansIdentical(ExecRuntimeState &state, const ExecNode &lhs_node,
@@ -1277,14 +1310,36 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
         probe_side = 1u;
         build_side = 0u;
     } else if (node.join_type == JoinType::INNER) {
-        if ((has_tz1 && !has_tz0) ||
-            (has_tz0 && has_tz1 && tz_plan_1.tz->total_rows() > tz_plan_0.tz->total_rows())) {
+        const uint32_t red0 = EstimateSipReductionScore(node.children[0].get());
+        const uint32_t red1 = EstimateSipReductionScore(node.children[1].get());
+        const uint64_t e0 = node.children[0]->has_estimated_cardinality
+                                ? node.children[0]->estimated_cardinality
+                                : 0ULL;
+        const uint64_t e1 = node.children[1]->has_estimated_cardinality
+                                ? node.children[1]->estimated_cardinality
+                                : 0ULL;
+        if (has_tz1 && !has_tz0) {
             probe_side = 1u;
             build_side = 0u;
+        } else if (has_tz0 && has_tz1) {
+            const uint64_t r0 = tz_plan_0.tz->total_rows();
+            const uint64_t r1 = tz_plan_1.tz->total_rows();
+            if (r1 > r0) {
+                probe_side = 1u;
+                build_side = 0u;
+            } else if (r1 == r0) {
+                // Equal-row / self-join `.tzdb` tables: put the filtered/reduced side on build so
+                // SIP Bloom pushes down onto the unfiltered probe scan (each scan keeps its own
+                // table_index and independent local bitmask state).
+                if ((red0 > red1 && red1 == 0u) || (e1 > e0 && e1 > 0ULL) ||
+                    ((e0 == 0ULL || e1 == 0ULL || e0 == e1) && red0 > red1)) {
+                    probe_side = 1u;
+                    build_side = 0u;
+                }
+            }
         } else if (!has_tz0 && !has_tz1) {
-            const uint64_t e0 = node.children[0]->has_estimated_cardinality ? node.children[0]->estimated_cardinality : 0ULL;
-            const uint64_t e1 = node.children[1]->has_estimated_cardinality ? node.children[1]->estimated_cardinality : 0ULL;
-            if (e1 > e0 && e1 > 0ULL) {
+            if ((e1 > e0 && e1 > 0ULL) ||
+                ((e0 == 0ULL || e1 == 0ULL || e0 == e1) && red0 > red1)) {
                 probe_side = 1u;
                 build_side = 0u;
             }
@@ -1589,23 +1644,34 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
     bool bloom_keys_stable = true;
     for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
         const ExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
-        if (cond.left->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-            cond.right->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+        const ExpressionClass lc = cond.left->GetExpressionClass();
+        const ExpressionClass rc = cond.right->GetExpressionClass();
+        if ((lc != ExpressionClass::BOUND_COLUMN_REF && lc != ExpressionClass::BOUND_REF) ||
+            (rc != ExpressionClass::BOUND_COLUMN_REF && rc != ExpressionClass::BOUND_REF)) {
             bloom_keys_stable = false;
             break;
         }
     }
     const uint64_t obs_build_rows = EffectiveObservedRows(build_table);
     const uint64_t obs_probe_rows = EffectiveObservedRows(probe_table);
-    const bool build_is_breaker = IsPipelineBreakerJoinChild(node.children[build_side].get());
-    // Runtime breaker AQE: when an INNER join's build child is a pipeline breaker whose actual
-    // materialized row count exceeds observed probe rows, drop `pass_bloom` (never pinning
-    // `sip_bloom_on_lhs`) so ExecuteJoinOnTables dynamically swaps the smaller side onto build.
+    // Runtime AQE: when an INNER join's materialized build rows exceed observed probe rows (and
+    // live SIP was not already applied), drop `pass_bloom` (never pinning `sip_bloom_on_lhs`) so
+    // ExecuteJoinOnTables dynamically swaps the smaller side onto build.
     const bool drop_bloom_for_runtime_swap =
-        (node.join_type == JoinType::INNER) && build_is_breaker &&
+        (node.join_type == JoinType::INNER) && !live_sip_applied &&
         (obs_build_rows > obs_probe_rows);
+    const bool large_build_l2_miss = ExceedsHardwareL2JoinBuildThreshold(
+        hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool runtime_bloom_worth =
-        ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows);
+        ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) ||
+        (bloom_useful && large_build_l2_miss && obs_probe_rows >= 16384ULL &&
+         obs_build_rows * 10ULL <= obs_probe_rows * 7ULL);
+    // For ANTI/RIGHT_ANTI, NEVER drop rows at scan level (`can_prune_probe_rows` stays false);
+    // instead pass the empirically FP-gated L2 Bloom into the probe kernel as a fast-accept pass
+    // (Bloom misses are guaranteed unmatched and survive without touching the global hash table!).
+    const bool anti_bloom_fast_accept =
+        is_anti_join && bloom_useful && bloom_keys_stable &&
+        obs_build_rows > 4096ULL && obs_probe_rows >= 16384ULL;
 
     // Compact sparse masked probe tables (< 25% surviving) or whenever J3 would run
     // instead of probing/partitioning mostly-dead rows.
@@ -1613,13 +1679,12 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
         probe_table.has_filter_bitmask &&
         ((probe_table.has_filter_surviving_count &&
           probe_table.filter_surviving_count * 4ULL < probe_table.row_count) ||
-         ExceedsHardwareL2JoinBuildThreshold(
-             hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size())));
+         large_build_l2_miss);
     const bool direct_probe_mask =
         base_direct_probe_mask && !sparse_masked_probe && !drop_bloom_for_runtime_swap;
     const TenzzaJoinBloomFilterHandle *pass_bloom =
         (!live_sip_applied && !drop_bloom_for_runtime_swap && bloom_useful && bloom_keys_stable &&
-         obs_build_rows > 4096ULL && runtime_bloom_worth)
+         obs_build_rows > 4096ULL && (runtime_bloom_worth || anti_bloom_fast_accept))
             ? &bloom.handle
             : nullptr;
 

@@ -29,6 +29,47 @@ namespace tenzza {
 
 namespace {
 
+bool IsSignedIntDTypeExt(TenzzaDType dt) {
+    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 ||
+           dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64;
+}
+
+bool IsUnsignedIntDTypeExt(TenzzaDType dt) {
+    return dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 ||
+           dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64;
+}
+
+bool IsIntegerDTypeExt(TenzzaDType dt) {
+    return IsSignedIntDTypeExt(dt) || IsUnsignedIntDTypeExt(dt);
+}
+
+bool IsFloatDTypeExt(TenzzaDType dt) {
+    return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
+}
+
+bool IsNumeric64DTypeExt(TenzzaDType dt) {
+    return IsIntegerDTypeExt(dt) || IsFloatDTypeExt(dt);
+}
+
+bool IsPlainNumericLogicalTypeExt(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::HUGEINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool IsSignedIntOrDecExt(const LogicalType &t) {
     const LogicalTypeId id = t.id();
     return id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
@@ -126,6 +167,79 @@ bool TryExtractConstIntervalInt64(const Expression &expr, int64_t &out_val) {
 }
 
 bool TryExtractConstInterval(const Expression &expr, bool &is_null, interval_t &out_iv) {
+    return expr_lower_detail::TryExtractConstInterval(expr, is_null, out_iv);
+}
+
+bool TryIntervalFixedMicros(int32_t days, int64_t micros, int64_t &out_micros) {
+    return expr_lower_detail::TryIntervalFixedMicros(days, micros, out_micros);
+}
+
+bool IsAllowedCaptureEscapeChar(char c) {
+    return c == '.' || c == '/' || c == '-' || c == '?' ||
+           c == ':' || c == '\\' || c == '_' || c == '@' || c == '+' || c == '#';
+}
+
+bool ParseCaptureCharClassSet(const std::string &pat, size_t &pos, size_t limit,
+                              uint8_t out_set[32], uint8_t &out_len) {
+    out_len = 0u;
+    while (pos < limit && pat[pos] != ']') {
+        uint8_t ch = 0u;
+        if (pat[pos] == '\\') {
+            if (pos + 1 >= limit || !IsAllowedCaptureEscapeChar(pat[pos + 1])) return false;
+            ch = static_cast<uint8_t>(pat[pos + 1]);
+            pos += 2;
+        } else {
+            const char c = pat[pos];
+            if (c == '[' || c == '^' || c == '\\') return false;
+            if (c == '-' && out_len > 0u && pos + 1 < limit && pat[pos + 1] != ']') {
+                return false;
+            }
+            ch = static_cast<uint8_t>(c);
+            pos += 1;
+        }
+        if (ch < 0x01u || ch > 0x7Fu || ch == static_cast<uint8_t>('\n')) return false;
+        bool dup = false;
+        for (uint8_t i = 0u; i < out_len; ++i) {
+            if (out_set[i] == ch) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            if (out_len >= 32u) return false;
+            out_set[out_len++] = ch;
+        }
+    }
+    return out_len > 0u && pos < limit && pat[pos] == ']';
+}
+
+bool IsRegexMetaChar(char c) {
+    return c == '[' || c == ']' || c == '(' || c == ')' ||
+           c == '*' || c == '+' || c == '{' || c == '}' ||
+           c == '|' || c == '.' || c == '^' || c == '$' ||
+           c == '?' || c == '\\';
+}
+
+bool ReadCaptureLiteralByte(const std::string &pat, size_t &pos, size_t limit,
+                            uint8_t &out_byte) {
+    if (pos >= limit) return false;
+    if (pat[pos] == '\\') {
+        if (pos + 1 >= limit || !IsAllowedCaptureEscapeChar(pat[pos + 1])) return false;
+        out_byte = static_cast<uint8_t>(pat[pos + 1]);
+        pos += 2;
+        return true;
+    }
+    if (IsRegexMetaChar(pat[pos])) return false;
+    out_byte = static_cast<uint8_t>(pat[pos]);
+    pos += 1;
+    return true;
+}
+
+} // namespace
+
+namespace expr_lower_detail {
+
+bool TryExtractConstInterval(const Expression &expr, bool &is_null, interval_t &out_iv) {
     out_iv.months = 0;
     out_iv.days = 0;
     out_iv.micros = 0;
@@ -140,7 +254,7 @@ bool TryExtractConstInterval(const Expression &expr, bool &is_null, interval_t &
         }
         bool str_null = false;
         std::string str_val;
-        if (expr_lower_detail::TryExtractConstVarchar(*cast.child, str_null, str_val)) {
+        if (TryExtractConstVarchar(*cast.child, str_null, str_val)) {
             is_null = str_null;
             if (is_null) {
                 return true;
@@ -248,75 +362,109 @@ bool TryIntervalFixedMicros(int32_t days, int64_t micros, int64_t &out_micros) {
     return true;
 }
 
-bool IsAllowedCaptureEscapeChar(char c) {
-    return c == '.' || c == '/' || c == '-' || c == '?' ||
-           c == ':' || c == '\\' || c == '_' || c == '@' || c == '+' || c == '#';
-}
-
-bool ParseCaptureCharClassSet(const std::string &pat, size_t &pos, size_t limit,
-                              uint8_t out_set[32], uint8_t &out_len) {
-    out_len = 0u;
-    while (pos < limit && pat[pos] != ']') {
-        uint8_t ch = 0u;
-        if (pat[pos] == '\\') {
-            if (pos + 1 >= limit || !IsAllowedCaptureEscapeChar(pat[pos + 1])) return false;
-            ch = static_cast<uint8_t>(pat[pos + 1]);
-            pos += 2;
-        } else {
-            const char c = pat[pos];
-            if (c == '[' || c == '^' || c == '\\') return false;
-            if (c == '-' && out_len > 0u && pos + 1 < limit && pat[pos + 1] != ']') {
-                return false;
-            }
-            ch = static_cast<uint8_t>(c);
-            pos += 1;
-        }
-        if (ch < 0x01u || ch > 0x7Fu || ch == static_cast<uint8_t>('\n')) return false;
-        bool dup = false;
-        for (uint8_t i = 0u; i < out_len; ++i) {
-            if (out_set[i] == ch) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            if (out_len >= 32u) return false;
-            out_set[out_len++] = ch;
-        }
-    }
-    return out_len > 0u && pos < limit && pat[pos] == ']';
-}
-
-bool IsRegexMetaChar(char c) {
-    return c == '[' || c == ']' || c == '(' || c == ')' ||
-           c == '*' || c == '+' || c == '{' || c == '}' ||
-           c == '|' || c == '.' || c == '^' || c == '$' ||
-           c == '?' || c == '\\';
-}
-
-bool ReadCaptureLiteralByte(const std::string &pat, size_t &pos, size_t limit,
-                            uint8_t &out_byte) {
-    if (pos >= limit) return false;
-    if (pat[pos] == '\\') {
-        if (pos + 1 >= limit || !IsAllowedCaptureEscapeChar(pat[pos + 1])) return false;
-        out_byte = static_cast<uint8_t>(pat[pos + 1]);
-        pos += 2;
-        return true;
-    }
-    if (IsRegexMetaChar(pat[pos])) return false;
-    out_byte = static_cast<uint8_t>(pat[pos]);
-    pos += 1;
-    return true;
-}
-
-} // namespace
-
-namespace expr_lower_detail {
-
 bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &fn,
                                                 const std::string &lname, uint8_t &out_reg,
                                                 bool &handled) {
     handled = false;
+
+    if (lname == "last_day") {
+        return LowerLastDay(fn, out_reg, handled);
+    }
+    if (lname == "time_bucket") {
+        return LowerTimeBucket(fn, out_reg, handled);
+    }
+
+    // Native DATE - DATE -> BIGINT and DATE +/- INTEGER|BIGINT -> DATE (and INT + DATE -> DATE).
+    if ((lname == "-" || lname == "+") && fn.children.size() == 2u &&
+        fn.children[0] && fn.children[1]) {
+        const LogicalTypeId l_id = fn.children[0]->return_type.id();
+        const LogicalTypeId r_id = fn.children[1]->return_type.id();
+        const LogicalTypeId ret_id = fn.return_type.id();
+        const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+
+        if (lname == "-" && l_id == LogicalTypeId::DATE && r_id == LogicalTypeId::DATE &&
+            ret_id == LogicalTypeId::BIGINT) {
+            handled = true;
+            uint8_t lr = 0u, rr = 0u, l64 = 0u, r64 = 0u;
+            if (!LowerNode(*fn.children[0], lr) || !LowerNode(*fn.children[1], rr) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, lr, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                           l64) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, rr, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                           r64)) {
+                return false;
+            }
+            out.has_checked_overflow = true;
+            return EmitInstr(
+                MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, l64, r64, 0u, ov_fl), out_reg);
+        }
+
+        const Expression *date_arg = nullptr;
+        const Expression *int_arg = nullptr;
+        if (ret_id == LogicalTypeId::DATE && l_id == LogicalTypeId::DATE &&
+            IsSignedInt64LogicalTypeExt(fn.children[1]->return_type)) {
+            date_arg = fn.children[0].get();
+            int_arg = fn.children[1].get();
+        } else if (ret_id == LogicalTypeId::DATE && lname == "+" &&
+                   r_id == LogicalTypeId::DATE &&
+                   IsSignedInt64LogicalTypeExt(fn.children[0]->return_type)) {
+            date_arg = fn.children[1].get();
+            int_arg = fn.children[0].get();
+        }
+        if (date_arg != nullptr && int_arg != nullptr) {
+            handled = true;
+            uint8_t dreg = 0u, nreg = 0u, y = 0u, is_nf = 0u, z32 = 0u, safe_d = 0u;
+            uint8_t has_rhs = 0u, null32 = 0u, inf_or_null = 0u, sum32 = 0u;
+            if (!LowerNode(*date_arg, dreg) || !LowerNode(*int_arg, nreg) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, dreg, 0u, 0u,
+                                         0u, static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                           y) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, y), is_nf) ||
+                !EmitConstI32(0, z32) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, is_nf, z32, dreg),
+                           safe_d) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, nreg),
+                           has_rhs) ||
+                !EmitNullConst(LogicalType::DATE, null32) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, has_rhs, dreg,
+                                         null32),
+                           inf_or_null)) {
+                return false;
+            }
+            const TenzzaExprOp aop = (lname == "+") ? TENZZA_EOP_ADD : TENZZA_EOP_SUBTRACT;
+            const TenzzaDType ndt = RegDType(nreg);
+            out.has_checked_overflow = true;
+            if (ndt == TENZZA_DTYPE_I64) {
+                uint8_t d64 = 0u, s64 = 0u;
+                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, safe_d, 0u, 0u, 0u,
+                                             static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                               d64) ||
+                    !EmitInstr(MakeExprInstr(aop, TENZZA_DTYPE_I64, d64, nreg, 0u, ov_fl), s64) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I32, s64, 0u, 0u, ov_fl,
+                                             static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+                               sum32)) {
+                    return false;
+                }
+            } else {
+                uint8_t n32 = nreg;
+                if (ndt != TENZZA_DTYPE_I32) {
+                    if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I32, nreg, 0u, 0u,
+                                                 0u, static_cast<uint8_t>(ndt)),
+                                   n32)) {
+                        return false;
+                    }
+                }
+                if (!EmitInstr(MakeExprInstr(aop, TENZZA_DTYPE_I32, safe_d, n32, 0u, ov_fl),
+                               sum32)) {
+                    return false;
+                }
+            }
+            return EmitInstr(
+                MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, is_nf, inf_or_null, sum32),
+                out_reg);
+        }
+    }
 
     // EPOCH_MS(int_ms) -> TIMESTAMP microseconds (opcode 81).
     if (lname == "epoch_ms" && fn.children.size() == 1 && fn.children[0] &&
@@ -490,194 +638,122 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
         }
     }
 
-    // Exact boundary-crossing date_diff / datediff for second/minute/hour/day.
-    if ((lname == "date_diff" || lname == "datediff") && fn.children.size() == 3 &&
-        fn.children[0] && fn.children[1] && fn.children[2]) {
-        bool unit_null = false;
-        std::string unit;
-        if (!TryExtractConstVarchar(*fn.children[0], unit_null, unit)) {
-            return true;
-        }
-        if (fn.return_type.id() != LogicalTypeId::BIGINT) {
-            return true;
-        }
-        const LogicalTypeId sid1 = fn.children[1]->return_type.id();
-        const LogicalTypeId sid2 = fn.children[2]->return_type.id();
-        if (sid1 != sid2 ||
-            (sid1 != LogicalTypeId::TIMESTAMP && sid1 != LogicalTypeId::DATE)) {
-            return true;
-        }
-        if (unit_null) {
-            handled = true;
-            return EmitNullConst(LogicalType::BIGINT, out_reg);
-        }
-        const std::string lu = StringUtil::Lower(unit);
-        TenzzaExprOp trunc_op = TENZZA_EOP_DATE_TRUNC_DAY;
-        int64_t ts_div = 0LL;
-        int64_t date_mul = 1LL;
-        if (lu == "day" || lu == "days") {
-            trunc_op = TENZZA_EOP_DATE_TRUNC_DAY;
-            ts_div = 0LL;
-            date_mul = 1LL;
-        } else if (lu == "hour" || lu == "hours") {
-            trunc_op = TENZZA_EOP_DATE_TRUNC_HOUR;
-            ts_div = 3600000000LL;
-            date_mul = 24LL;
-        } else if (lu == "minute" || lu == "minutes") {
-            trunc_op = TENZZA_EOP_DATE_TRUNC_MINUTE;
-            ts_div = 60000000LL;
-            date_mul = 1440LL;
-        } else if (lu == "second" || lu == "seconds") {
-            trunc_op = TENZZA_EOP_DATE_TRUNC_SECOND;
-            ts_div = 1000000LL;
-            date_mul = 86400LL;
-        } else {
-            return true;
-        }
-        handled = true;
-        uint8_t r1 = 0u, r2 = 0u;
-        if (!LowerNode(*fn.children[1], r1) || !LowerNode(*fn.children[2], r2)) {
-            return false;
-        }
-        const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
-        out.has_checked_overflow = true;
-        if (sid1 == LogicalTypeId::DATE) {
-            uint8_t d1 = 0u, d2 = 0u, diff = 0u;
-            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, r1, 0u, 0u, 0u,
-                                         static_cast<uint8_t>(TENZZA_DTYPE_I32)),
-                           d1) ||
-                !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, r2, 0u, 0u, 0u,
-                                         static_cast<uint8_t>(TENZZA_DTYPE_I32)),
-                           d2) ||
-                !EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, d2, d1, 0u, ov_fl),
-                           diff)) {
-                return false;
-            }
-            if (date_mul == 1LL) {
-                out_reg = diff;
-                return true;
-            }
-            uint8_t mul_c = 0u;
-            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I64, 0u, 0u, 0u, 0u, 0u,
-                                         date_mul, 0ULL),
-                           mul_c)) {
-                return false;
-            }
-            return EmitInstr(
-                MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, diff, mul_c, 0u, ov_fl), out_reg);
-        }
-        if (trunc_op == TENZZA_EOP_DATE_TRUNC_DAY) {
-            uint8_t d1 = 0u, d2 = 0u;
-            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_DAY, TENZZA_DTYPE_I64, r1, 0u, 0u, 0u,
-                                         static_cast<uint8_t>(TENZZA_DTYPE_I64)),
-                           d1) ||
-                !EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_DAY, TENZZA_DTYPE_I64, r2, 0u, 0u, 0u,
-                                         static_cast<uint8_t>(TENZZA_DTYPE_I64)),
-                           d2)) {
-                return false;
-            }
-            return EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, d2, d1, 0u, ov_fl),
-                             out_reg);
-        }
-        uint8_t t1 = 0u, t2 = 0u, div_c = 0u, q1 = 0u, q2 = 0u;
-        if (!EmitInstr(MakeExprInstr(trunc_op, TENZZA_DTYPE_I64, r1, 0u, 0u, 0u,
-                                     static_cast<uint8_t>(TENZZA_DTYPE_I64)),
-                       t1) ||
-            !EmitInstr(MakeExprInstr(trunc_op, TENZZA_DTYPE_I64, r2, 0u, 0u, 0u,
-                                     static_cast<uint8_t>(TENZZA_DTYPE_I64)),
-                       t2) ||
-            !EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I64, 0u, 0u, 0u, 0u, 0u, ts_div,
-                                     0ULL),
-                       div_c) ||
-            !EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, t1, div_c, 0u, ov_fl), q1) ||
-            !EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, t2, div_c, 0u, ov_fl), q2)) {
-            return false;
-        }
-        return EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, q2, q1, 0u, ov_fl),
-                         out_reg);
+    // Exact boundary-crossing date_diff / datediff across all calendar and sub-day units.
+    if (lname == "date_diff" || lname == "datediff") {
+        return LowerDateDiff(fn, out_reg, handled);
     }
 
     const Expression *arg = nullptr;
     TenzzaExprOp op = TENZZA_EOP_EXTRACT_YEAR;
     bool is_date_trunc = false;
-    if (fn.children.size() == 1) {
-        if (lname == "year") {
+    if (fn.children.size() == 1 && fn.children[0]) {
+        const std::string nu = NormalizeDatePartUnit(lname);
+        bool ext_handled = false;
+        if (!LowerExtendedExtract(*fn.children[0], nu, fn.return_type, out_reg, ext_handled)) {
+            return false;
+        }
+        if (ext_handled) {
+            handled = true;
+            return true;
+        }
+        if (nu == "year") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_YEAR;
-        } else if (lname == "quarter") {
+        } else if (nu == "quarter") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_QUARTER;
-        } else if (lname == "month") {
+        } else if (nu == "month") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_MONTH;
-        } else if (lname == "day" || lname == "dayofmonth") {
+        } else if (nu == "day") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_DAY;
-        } else if (lname == "hour") {
+        } else if (nu == "hour") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_HOUR;
-        } else if (lname == "minute") {
+        } else if (nu == "minute") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_MINUTE;
-        } else if (lname == "second") {
+        } else if (nu == "second") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_SECOND;
-        } else if (lname == "dow" || lname == "dayofweek" || lname == "weekday") {
+        } else if (nu == "dow") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_DOW;
-        } else if (lname == "doy" || lname == "dayofyear") {
+        } else if (nu == "doy") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_DOY;
-        } else if (lname == "week" || lname == "weekofyear") {
+        } else if (nu == "week") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_WEEK;
-        } else if (lname == "epoch") {
+        } else if (nu == "epoch") {
             handled = true; arg = fn.children[0].get(); op = TENZZA_EOP_EXTRACT_EPOCH;
         }
     } else if ((lname == "date_part" || lname == "datepart" || lname == "extract" ||
                 lname == "date_trunc" || lname == "datetrunc") &&
-               fn.children.size() == 2) {
+               fn.children.size() == 2 && fn.children[0] && fn.children[1]) {
         bool unit_null = false; std::string unit;
-        if (!TryExtractConstVarchar(*fn.children[0], unit_null, unit) || unit_null) return true;
-        const std::string lu = StringUtil::Lower(unit);
+        if (!TryExtractConstVarchar(*fn.children[0], unit_null, unit)) return true;
+        if (unit_null) {
+            handled = true;
+            return EmitNullConst(fn.return_type, out_reg);
+        }
+        const std::string lu = NormalizeDatePartUnit(unit);
         const bool is_trunc = (lname == "date_trunc" || lname == "datetrunc");
         if (!is_trunc) {
-            if (lu == "year" || lu == "years") {
+            bool ext_handled = false;
+            if (!LowerExtendedExtract(*fn.children[1], lu, fn.return_type, out_reg, ext_handled)) {
+                return false;
+            }
+            if (ext_handled) {
+                handled = true;
+                return true;
+            }
+            if (lu == "year") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_YEAR;
-            } else if (lu == "quarter" || lu == "quarters") {
+            } else if (lu == "quarter") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_QUARTER;
-            } else if (lu == "month" || lu == "months") {
+            } else if (lu == "month") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_MONTH;
-            } else if (lu == "day" || lu == "days" || lu == "dayofmonth") {
+            } else if (lu == "day") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_DAY;
-            } else if (lu == "hour" || lu == "hours") {
+            } else if (lu == "hour") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_HOUR;
-            } else if (lu == "minute" || lu == "minutes") {
+            } else if (lu == "minute") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_MINUTE;
-            } else if (lu == "second" || lu == "seconds") {
+            } else if (lu == "second") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_SECOND;
-            } else if (lu == "dow" || lu == "dayofweek") {
+            } else if (lu == "dow") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_DOW;
-            } else if (lu == "doy" || lu == "dayofyear") {
+            } else if (lu == "doy") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_DOY;
-            } else if (lu == "week" || lu == "weeks") {
+            } else if (lu == "week") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_WEEK;
             } else if (lu == "epoch") {
                 handled = true; arg = fn.children[1].get(); op = TENZZA_EOP_EXTRACT_EPOCH;
             }
         } else {
-            if (lu == "second" || lu == "seconds") {
+            bool ext_trunc_handled = false;
+            if (!LowerExtendedDateTrunc(*fn.children[1], lu, fn.return_type, out_reg,
+                                        ext_trunc_handled)) {
+                return false;
+            }
+            if (ext_trunc_handled) {
+                handled = true;
+                return true;
+            }
+            if (lu == "second") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_SECOND;
-            } else if (lu == "minute" || lu == "minutes") {
+            } else if (lu == "minute") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_MINUTE;
-            } else if (lu == "hour" || lu == "hours") {
+            } else if (lu == "hour") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_HOUR;
-            } else if (lu == "day" || lu == "days") {
+            } else if (lu == "day") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_DAY;
-            } else if (lu == "week" || lu == "weeks") {
+            } else if (lu == "week") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_WEEK;
-            } else if (lu == "month" || lu == "months") {
+            } else if (lu == "month") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_MONTH;
-            } else if (lu == "quarter" || lu == "quarters") {
+            } else if (lu == "quarter") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_QUARTER;
-            } else if (lu == "year" || lu == "years") {
+            } else if (lu == "year") {
                 handled = true; is_date_trunc = true; arg = fn.children[1].get();
                 op = TENZZA_EOP_DATE_TRUNC_YEAR;
             }
@@ -968,15 +1044,31 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
     uint8_t dec_w = 0, dec_s = 0;
     if (!MapTypeOrFail(fn.return_type, dst_dt, dec_w, dec_s, "function return")) return false;
 
-    if (fn.children.size() == 1 && (lname == "-" || lname == "abs")) {
+    if (fn.children.size() == 1 && fn.children[0] && (lname == "-" || lname == "abs")) {
+        const bool is_neg = (lname == "-");
+        const bool ret_num_ok =
+            (IsPlainNumericLogicalTypeExt(fn.return_type) ||
+             fn.return_type.id() == LogicalTypeId::DECIMAL) &&
+            (IsNumeric64DTypeExt(dst_dt) || dst_dt == TENZZA_DTYPE_I128) &&
+            (!is_neg || !IsUnsignedIntDTypeExt(dst_dt));
+        if (!ret_num_ok) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "unsupported unary arithmetic return type: " + fn.return_type.ToString());
+        }
         uint8_t sreg = 0;
-        if (!LowerNode(*fn.children[0], sreg)) return false;
+        if (!LowerNodeOrTypedNull(*fn.children[0], fn.return_type, sreg)) return false;
+        if (RegDType(sreg) != dst_dt ||
+            (fn.children[0]->return_type.id() != LogicalTypeId::SQLNULL &&
+             fn.children[0]->return_type.id() != fn.return_type.id())) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "unary arithmetic operand dtype mismatch");
+        }
         const uint8_t fl = IsSignedIntOrDecExt(fn.return_type)
                                ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW)
                                : 0u;
         if (fl != 0u) out.has_checked_overflow = true;
         return EmitInstr(
-            MakeExprInstr(lname == "-" ? TENZZA_EOP_NEG : TENZZA_EOP_ABS, dst_dt,
+            MakeExprInstr(is_neg ? TENZZA_EOP_NEG : TENZZA_EOP_ABS, dst_dt,
                           sreg, 0u, 0u, fl, dec_w, 0LL, dec_s),
             out_reg);
     }
@@ -1164,49 +1256,148 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
         TenzzaExprOp op = TENZZA_EOP_ADD;
         bool matched = false, checked = false;
         int64_t dec_div_shift = 0LL;
-        if (fn.return_type.id() == LogicalTypeId::DECIMAL) {
+        if (fn.return_type.id() == LogicalTypeId::DECIMAL && fn.children[0] && fn.children[1]) {
             const bool i128 = (dec_w > 18u);
+            if (dec_w == 0u || dec_w > 38u) {
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "invalid DECIMAL width in arithmetic");
+            }
+            const LogicalType &lt = fn.children[0]->return_type;
+            const LogicalType &rt = fn.children[1]->return_type;
+            const bool l_sqlnull = (lt.id() == LogicalTypeId::SQLNULL);
+            const bool r_sqlnull = (rt.id() == LogicalTypeId::SQLNULL);
+            const bool l_dec = (lt.id() == LogicalTypeId::DECIMAL);
+            const bool r_dec = (rt.id() == LogicalTypeId::DECIMAL);
+            if ((l_dec || l_sqlnull) && (r_dec || r_sqlnull)) {
+                const uint8_t ls = l_dec ? DecimalType::GetScale(lt) : dec_s;
+                const uint8_t rs = r_dec ? DecimalType::GetScale(rt) : dec_s;
+                if (lname == "+" && ls == dec_s && rs == dec_s) {
+                    op = i128 ? TENZZA_EOP_DECIMAL128_ADD : TENZZA_EOP_DECIMAL_ADD;
+                    matched = checked = true;
+                } else if (lname == "-" && ls == dec_s && rs == dec_s) {
+                    op = i128 ? TENZZA_EOP_DECIMAL128_SUB : TENZZA_EOP_DECIMAL_SUBTRACT;
+                    matched = checked = true;
+                } else if (lname == "*" &&
+                           (l_sqlnull || r_sqlnull ||
+                            static_cast<uint32_t>(ls) + static_cast<uint32_t>(rs) ==
+                                static_cast<uint32_t>(dec_s))) {
+                    op = i128 ? TENZZA_EOP_DECIMAL128_MUL : TENZZA_EOP_DECIMAL_MULTIPLY;
+                    matched = checked = true;
+                } else if (lname == "/") {
+                    op = i128 ? TENZZA_EOP_DECIMAL128_DIV : TENZZA_EOP_DECIMAL_DIV;
+                    matched = checked = true;
+                    dec_div_shift = static_cast<int64_t>(dec_s) + static_cast<int64_t>(rs) -
+                                    static_cast<int64_t>(ls);
+                }
+            }
+            if (matched) {
+                uint8_t lreg = 0u, rreg = 0u;
+                if (!LowerNodeOrTypedNull(*fn.children[0], fn.return_type, lreg) ||
+                    !LowerNodeOrTypedNull(*fn.children[1], fn.return_type, rreg)) {
+                    return false;
+                }
+                const TenzzaDType ldt = RegDType(lreg);
+                const TenzzaDType rdt = RegDType(rreg);
+                if (i128) {
+                    if (dst_dt != TENZZA_DTYPE_I128 ||
+                        (ldt != TENZZA_DTYPE_I64 && ldt != TENZZA_DTYPE_I128) ||
+                        (rdt != TENZZA_DTYPE_I64 && rdt != TENZZA_DTYPE_I128)) {
+                        return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                    "DECIMAL128 arithmetic operand dtype mismatch");
+                    }
+                } else {
+                    if (dst_dt != TENZZA_DTYPE_I64) {
+                        return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                    "DECIMAL64 arithmetic target dtype mismatch");
+                    }
+                    if (ldt != TENZZA_DTYPE_I64) {
+                        if (ldt == TENZZA_DTYPE_I16 || ldt == TENZZA_DTYPE_I32) {
+                            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, lreg,
+                                                         0u, 0u, 0u, static_cast<uint8_t>(ldt)),
+                                           lreg)) {
+                                return false;
+                            }
+                        } else {
+                            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                        "DECIMAL64 arithmetic lhs dtype mismatch");
+                        }
+                    }
+                    if (rdt != TENZZA_DTYPE_I64) {
+                        if (rdt == TENZZA_DTYPE_I16 || rdt == TENZZA_DTYPE_I32) {
+                            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, rreg,
+                                                         0u, 0u, 0u, static_cast<uint8_t>(rdt)),
+                                           rreg)) {
+                                return false;
+                            }
+                        } else {
+                            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                        "DECIMAL64 arithmetic rhs dtype mismatch");
+                        }
+                    }
+                }
+                const uint8_t fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+                out.has_checked_overflow = true;
+                return EmitInstr(
+                    MakeExprInstr(op, dst_dt, lreg, rreg, 0u, fl, dec_w, dec_div_shift, dec_s),
+                    out_reg);
+            }
+        } else if (IsPlainNumericLogicalTypeExt(fn.return_type) && fn.children[0] && fn.children[1]) {
             if (lname == "+") {
-                op = i128 ? TENZZA_EOP_DECIMAL128_ADD : TENZZA_EOP_DECIMAL_ADD; matched = checked = true;
+                op = TENZZA_EOP_ADD; matched = true; checked = IsAnyIntOrDecExt(fn.return_type);
             } else if (lname == "-") {
-                op = i128 ? TENZZA_EOP_DECIMAL128_SUB : TENZZA_EOP_DECIMAL_SUBTRACT; matched = checked = true;
+                op = TENZZA_EOP_SUBTRACT; matched = true; checked = IsAnyIntOrDecExt(fn.return_type);
             } else if (lname == "*") {
-                op = i128 ? TENZZA_EOP_DECIMAL128_MUL : TENZZA_EOP_DECIMAL_MULTIPLY; matched = checked = true;
-            } else if (lname == "/" && fn.children[0] && fn.children[1]) {
-                op = i128 ? TENZZA_EOP_DECIMAL128_DIV : TENZZA_EOP_DECIMAL_DIV;
-                matched = checked = true;
-                const uint8_t ls = (fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL)
-                                       ? DecimalType::GetScale(fn.children[0]->return_type)
-                                       : 0u;
-                const uint8_t rs = (fn.children[1]->return_type.id() == LogicalTypeId::DECIMAL)
-                                       ? DecimalType::GetScale(fn.children[1]->return_type)
-                                       : 0u;
-                dec_div_shift = static_cast<int64_t>(dec_s) + static_cast<int64_t>(rs) -
-                                static_cast<int64_t>(ls);
+                op = TENZZA_EOP_MULTIPLY; matched = true; checked = IsAnyIntOrDecExt(fn.return_type);
+            } else if (lname == "/") {
+                op = TENZZA_EOP_DIVIDE; matched = true;
+            } else if (lname == "//") {
+                op = TENZZA_EOP_INT_DIV; matched = true; checked = IsSignedIntOrDecExt(fn.return_type);
+            } else if (lname == "%" || lname == "mod") {
+                op = TENZZA_EOP_MOD; matched = true;
             }
-        } else if (lname == "+") {
-            op = TENZZA_EOP_ADD; matched = true; checked = IsAnyIntOrDecExt(fn.return_type);
-        } else if (lname == "-") {
-            op = TENZZA_EOP_SUBTRACT; matched = true; checked = IsAnyIntOrDecExt(fn.return_type);
-        } else if (lname == "*") {
-            op = TENZZA_EOP_MULTIPLY; matched = true; checked = IsAnyIntOrDecExt(fn.return_type);
-        } else if (lname == "/") {
-            op = TENZZA_EOP_DIVIDE; matched = true;
-        } else if (lname == "//") {
-            op = TENZZA_EOP_INT_DIV; matched = true; checked = IsSignedIntOrDecExt(fn.return_type);
-        } else if (lname == "%" || lname == "mod") {
-            op = TENZZA_EOP_MOD; matched = true;
-        }
-        if (matched) {
-            uint8_t lreg = 0, rreg = 0;
-            if (!LowerNode(*fn.children[0], lreg) || !LowerNode(*fn.children[1], rreg)) {
-                return false;
+            if (matched) {
+                const LogicalType &lt = fn.children[0]->return_type;
+                const LogicalType &rt = fn.children[1]->return_type;
+                const bool l_ok = (lt.id() == LogicalTypeId::SQLNULL) ||
+                                  IsPlainNumericLogicalTypeExt(lt);
+                const bool r_ok = (rt.id() == LogicalTypeId::SQLNULL) ||
+                                  IsPlainNumericLogicalTypeExt(rt);
+                if (!l_ok || !r_ok) {
+                    return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                "binary arithmetic non-numeric operand");
+                }
+                uint8_t lreg = 0, rreg = 0;
+                if (!LowerNodeOrTypedNull(*fn.children[0], fn.return_type, lreg) ||
+                    !LowerNodeOrTypedNull(*fn.children[1], fn.return_type, rreg)) {
+                    return false;
+                }
+                const TenzzaDType ldt = RegDType(lreg);
+                const TenzzaDType rdt = RegDType(rreg);
+                bool dtypes_ok = false;
+                if (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT ||
+                    op == TENZZA_EOP_MULTIPLY) {
+                    dtypes_ok = (ldt == dst_dt && rdt == dst_dt &&
+                                 (IsNumeric64DTypeExt(dst_dt) || dst_dt == TENZZA_DTYPE_I128));
+                } else if (op == TENZZA_EOP_DIVIDE) {
+                    dtypes_ok = IsNumeric64DTypeExt(ldt) && IsNumeric64DTypeExt(rdt) &&
+                                IsNumeric64DTypeExt(dst_dt);
+                } else if (op == TENZZA_EOP_INT_DIV) {
+                    dtypes_ok = (ldt == dst_dt && rdt == dst_dt && IsIntegerDTypeExt(dst_dt));
+                } else if (op == TENZZA_EOP_MOD) {
+                    dtypes_ok = (ldt == dst_dt && rdt == dst_dt &&
+                                 (IsIntegerDTypeExt(dst_dt) || IsFloatDTypeExt(dst_dt)));
+                }
+                if (!dtypes_ok) {
+                    return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                "binary arithmetic operand dtype contract mismatch");
+                }
+                const uint8_t fl =
+                    checked ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) : 0u;
+                if (checked) out.has_checked_overflow = true;
+                return EmitInstr(
+                    MakeExprInstr(op, dst_dt, lreg, rreg, 0u, fl, dec_w, dec_div_shift, dec_s),
+                    out_reg);
             }
-            const uint8_t fl = checked ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) : 0u;
-            if (checked) out.has_checked_overflow = true;
-            return EmitInstr(
-                MakeExprInstr(op, dst_dt, lreg, rreg, 0u, fl, dec_w, dec_div_shift, dec_s),
-                out_reg);
         }
     }
     return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
