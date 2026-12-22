@@ -7,6 +7,7 @@
 
 #include "planner/kernel_registry.hpp"
 #include "tenzza_agg_api.h"
+#include "tenzza_expr_api.h"
 #include "tenzza_join_api.h"
 #include "tenzza_setop_api.h"
 #include "tenzza_sort_api.h"
@@ -24,6 +25,15 @@ typedef int32_t (*TenzzaAggEvalFn)(const TenzzaTableDesc *, const TenzzaAggPlanD
 typedef int32_t (*TenzzaAggEvalFusedFn)(const TenzzaTableDesc *, const TenzzaAggPlanDesc *,
                                         const TenzzaAggFusedExprInput *, TenzzaAggResultDesc *,
                                         int32_t);
+typedef int32_t (*TenzzaAggEvalFusedSipFn)(const TenzzaTableDesc *, const TenzzaAggPlanDesc *,
+                                           const TenzzaAggFusedExprInput *,
+                                           const TenzzaJoinBloomFilterHandle *, uint32_t,
+                                           TenzzaAggResultDesc *, int32_t);
+typedef int32_t (*TenzzaExprEvalBitmaskSipFn)(const TenzzaExprProgramDesc *,
+                                              const TenzzaColumnView *, uint32_t, uint64_t,
+                                              const uint64_t *,
+                                              const TenzzaJoinBloomFilterHandle *, uint32_t,
+                                              uint64_t *, uint64_t *, int32_t);
 typedef int32_t (*TenzzaAggEvalExtFn)(const TenzzaTableDesc *, const TenzzaAggPlanDesc *,
                                       const TenzzaAggExtSpec *, TenzzaAggResultDesc *, int32_t);
 typedef int32_t (*TenzzaAggResFixedMultiFn)(uint64_t, uint64_t, const TenzzaResAggFilter *,
@@ -132,6 +142,7 @@ struct NativeAnalyticalApiTable {
     TenzzaAggAbiVersionFn agg_abi_version_fn;
     TenzzaAggEvalFn agg_eval;
     TenzzaAggEvalFusedFn agg_eval_fused;
+    TenzzaAggEvalFusedSipFn agg_eval_fused_sip;
     TenzzaAggEvalExtFn agg_eval_ext;
     TenzzaAggResFixedMultiFn agg_res_fixed_multi;
     TenzzaAggResFixedCountTopNFn agg_res_fixed_count_topn;
@@ -184,6 +195,7 @@ struct NativeAnalyticalApiTable {
           agg_abi_version_fn(nullptr),
           agg_eval(nullptr),
           agg_eval_fused(nullptr),
+          agg_eval_fused_sip(nullptr),
           agg_eval_ext(nullptr),
           agg_res_fixed_multi(nullptr),
           agg_res_fixed_count_topn(nullptr),
@@ -224,6 +236,10 @@ struct NativeAnalyticalApiTable {
 
     bool HasGroupedAggFused() const {
         return library_loaded && agg_eval_fused != nullptr;
+    }
+
+    bool HasGroupedAggFusedSip() const {
+        return library_loaded && agg_eval_fused_sip != nullptr;
     }
 
     bool HasGroupedAggExt() const {
@@ -363,6 +379,30 @@ void DispatchAggEvalFused(const TenzzaTableDesc &input_table,
                           const TenzzaAggFusedExprInput *fused_expr_or_null,
                           TenzzaAggResultDesc &result_inout,
                           int32_t device_id);
+
+// Whole-stage E5 fused aggregation with optional live Join SIP Bloom pushdown.
+// Returns TENZZA_AGG_ERR_UNSUPPORTED if the symbol is unavailable or E5 declines.
+int32_t DispatchAggEvalFusedSip(const TenzzaTableDesc &input_table,
+                                const TenzzaAggPlanDesc &plan,
+                                const TenzzaAggFusedExprInput *fused_expr_or_null,
+                                const TenzzaJoinBloomFilterHandle *sip_bloom_or_null,
+                                uint32_t sip_key_col_idx,
+                                TenzzaAggResultDesc &result_inout,
+                                int32_t device_id);
+
+// Mode F0 E5 filter bitmask evaluation with optional live Join SIP Bloom pushdown.
+// Returns TENZZA_EXPR_ERR_UNSUPPORTED if the symbol is unavailable or E5 declines.
+bool HasExprEvalBitmaskSip();
+int32_t DispatchExprEvalBitmaskSip(const TenzzaExprProgramDesc &program,
+                                   const TenzzaColumnView *inputs,
+                                   uint32_t num_inputs,
+                                   uint64_t row_count,
+                                   const uint64_t *d_in_filter_bits_or_null,
+                                   const TenzzaJoinBloomFilterHandle *sip_bloom_or_null,
+                                   uint32_t sip_key_col_idx,
+                                   uint64_t *d_dst_bits,
+                                   uint64_t *h_popcount_out_or_null,
+                                   int32_t device_id);
 
 void DispatchAggEvalExt(const TenzzaTableDesc &input_table,
                         const TenzzaAggPlanDesc &plan,

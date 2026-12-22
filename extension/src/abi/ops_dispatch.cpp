@@ -400,6 +400,8 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TenzzaAggEvalFn>(loaded, "tenzza_agg_eval");
     state.table.agg_eval_fused =
         ResolveSym<TenzzaAggEvalFusedFn>(loaded, "tenzza_agg_eval_fused");
+    state.table.agg_eval_fused_sip =
+        ResolveSym<TenzzaAggEvalFusedSipFn>(loaded, "tenzza_agg_eval_fused_sip");
     state.table.agg_eval_ext =
         ResolveSym<TenzzaAggEvalExtFn>(loaded, "tenzza_agg_eval_ext");
     state.table.agg_res_fixed_multi =
@@ -949,6 +951,22 @@ void DispatchAggEvalFused(const TenzzaTableDesc &input_table,
     const int32_t status = api.agg_eval_fused(
         &input_table, &plan, fused_expr_or_null, &result_inout, device_id);
     ThrowOnAggStatus(status);
+}
+
+int32_t DispatchAggEvalFusedSip(const TenzzaTableDesc &input_table,
+                                const TenzzaAggPlanDesc &plan,
+                                const TenzzaAggFusedExprInput *fused_expr_or_null,
+                                const TenzzaJoinBloomFilterHandle *sip_bloom_or_null,
+                                uint32_t sip_key_col_idx,
+                                TenzzaAggResultDesc &result_inout,
+                                int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasGroupedAggFusedSip()) {
+        return TENZZA_AGG_ERR_UNSUPPORTED;
+    }
+    return api.agg_eval_fused_sip(&input_table, &plan, fused_expr_or_null,
+                                  sip_bloom_or_null, sip_key_col_idx, &result_inout,
+                                  device_id);
 }
 
 void DispatchAggEvalExt(const TenzzaTableDesc &input_table,

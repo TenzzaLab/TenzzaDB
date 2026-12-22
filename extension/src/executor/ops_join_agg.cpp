@@ -26,6 +26,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -271,6 +272,49 @@ bool IsEligibleStarEquiJoin(const ExecNode &node) {
     return TryMapStarJoinStage(node, jk, fixed, bil);
 }
 
+bool IsTrivialStarProj(const ExecNode &pn) {
+    if (pn.kind != ExecNodeKind::PROJECTION) {
+        return false;
+    }
+    for (size_t i = 0u; i < pn.expressions.size(); ++i) {
+        if (!pn.expressions[i]) {
+            return false;
+        }
+        const ExpressionClass cls = pn.expressions[i]->GetExpressionClass();
+        if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsScalarSipKeyDType(TenzzaDType dt) {
+    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 ||
+           dt == TENZZA_DTYPE_I64 || dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 ||
+           dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64 || dt == TENZZA_DTYPE_F32 ||
+           dt == TENZZA_DTYPE_F64 || dt == TENZZA_DTYPE_BOOL;
+}
+
+struct ScopedActiveSipBloomPush {
+    std::vector<ActiveSipBloomBinding> *vec;
+    size_t base_size;
+    explicit ScopedActiveSipBloomPush(std::vector<ActiveSipBloomBinding> &v)
+        : vec(&v), base_size(v.size()) {}
+    ~ScopedActiveSipBloomPush() {
+        if (vec != nullptr && vec->size() > base_size) {
+            vec->resize(base_size);
+        }
+    }
+    void Push(const ActiveSipBloomBinding &b) {
+        if (vec != nullptr) {
+            vec->push_back(b);
+        }
+    }
+private:
+    ScopedActiveSipBloomPush(const ScopedActiveSipBloomPush &);
+    ScopedActiveSipBloomPush &operator=(const ScopedActiveSipBloomPush &);
+};
+
 // Widening integer keys preserve equality, NULLs and error behavior, including
 // when a lazy mask skips part of the input. Keep the original payload binding.
 const BoundColumnRefExpression *StarKeyInput(const Expression &key, bool allow_widening) {
@@ -430,6 +474,13 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         return false;
     }
 
+    const bool planner_selected_star =
+        (agg_node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG) ||
+        agg_node.opt_prefer_zeromat_star;
+    if (!planner_selected_star && state.forced_variant.empty()) {
+        return false;
+    }
+
     int32_t join_variant_hint = TENZZA_JOIN_VARIANT_AUTO;
     const bool forced_part_zeromat = (state.forced_variant == "join.partitioned_zeromat");
     if (!state.forced_variant.empty() && !forced_part_zeromat) {
@@ -442,20 +493,56 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         }
     }
 
-    // Peel up to 2 intermediate PROJECTION nodes between AGGREGATE and top star join.
+    // Peel intermediate PROJECTIONs (arbitrary trivial + up to 2 non-trivial) and at most
+    // 1 post-join INNER FILTER between AGGREGATE and the top star join (A2.5).
     std::vector<const ExecNode *> peeled_projs;
+    std::vector<const ExecNode *> peeled_projs_below_filter;
+    const ExecNode *post_join_filter = nullptr;
+    size_t non_trivial_projs = 0u;
     const ExecNode *cur = agg_node.children[0].get();
     while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
-           peeled_projs.size() < 2u && cur->children.size() == 1u && cur->children[0]) {
+           peeled_projs.size() < 16u && cur->children.size() == 1u && cur->children[0]) {
+        const bool trivial = IsTrivialStarProj(*cur);
+        if (!trivial && non_trivial_projs >= 2u) {
+            break;
+        }
         for (size_t i = 0u; i < cur->expressions.size(); ++i) {
             if (!cur->expressions[i] || ExprContainsErrorFunction(*cur->expressions[i])) {
                 return false;
             }
         }
+        if (!trivial) {
+            ++non_trivial_projs;
+        }
         peeled_projs.push_back(cur);
         cur = cur->children[0].get();
     }
+    if (cur != nullptr && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
+        cur->children[0] && !cur->has_qualify_topk && !cur->expressions.empty()) {
+        for (size_t i = 0u; i < cur->expressions.size(); ++i) {
+            if (!cur->expressions[i] || cur->expressions[i]->IsVolatile() ||
+                cur->expressions[i]->HasSubquery() ||
+                ExprContainsErrorFunction(*cur->expressions[i])) {
+                return false;
+            }
+            CheckNonBinaryCollationOrThrow(*cur->expressions[i]);
+        }
+        post_join_filter = cur;
+        cur = cur->children[0].get();
+        while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
+               peeled_projs_below_filter.size() < 16u && cur->children.size() == 1u &&
+               cur->children[0] && IsTrivialStarProj(*cur)) {
+            peeled_projs_below_filter.push_back(cur);
+            peeled_projs.push_back(cur);
+            cur = cur->children[0].get();
+        }
+    }
     if (cur == nullptr || !IsEligibleStarEquiJoin(*cur)) {
+        return false;
+    }
+    // Post-join WHERE filters may ONLY fuse into stage_plans[S-1].residual_expr_or_null
+    // when the top join is strictly INNER (NEVER LEFT/RIGHT/FULL/SEMI/ANTI/MARK).
+    if (post_join_filter != nullptr && cur->join_type != JoinType::INNER) {
         return false;
     }
 
@@ -531,6 +618,29 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     // Reverse stages so stage[0] is bottom-most and stage[S-1] is top-most.
     std::vector<StarJoinStageInfo> stages(top_down_stages.rbegin(), top_down_stages.rend());
     const uint32_t S = static_cast<uint32_t>(stages.size());
+
+    unique_ptr<Expression> post_filter_expr;
+    if (post_join_filter != nullptr) {
+        if (post_join_filter->expressions.size() == 1u) {
+            post_filter_expr = post_join_filter->expressions[0]->Copy();
+        } else {
+            unique_ptr<BoundConjunctionExpression> conj =
+                make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+            for (size_t fi = 0u; fi < post_join_filter->expressions.size(); ++fi) {
+                conj->children.push_back(post_join_filter->expressions[fi]->Copy());
+            }
+            post_filter_expr = std::move(conj);
+        }
+        for (size_t p = 0u; p < peeled_projs_below_filter.size(); ++p) {
+            if (!InlineProjIntoExprAgg(post_filter_expr, *peeled_projs_below_filter[p])) {
+                return false;
+            }
+        }
+        CheckNonBinaryCollationOrThrow(*post_filter_expr);
+        if (!CanLowerStarAggExpr(*post_filter_expr, ExprLoweringSite::WHERE_FILTER)) {
+            return false;
+        }
+    }
 
     // Inline peeled PROJECTION layers into copies of group keys and aggregate value expressions.
     std::vector<unique_ptr<Expression> > inlined_groups;
@@ -716,72 +826,179 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         return finish_empty_star_agg();
     }
 
-    // Optional L2-bounded SIP ZoneMap `.tzdb` RG pruning on probe_node from INNER/SEMI build stages.
-    if (!probe_evaluated && state.forced_variant.empty() &&
-        !NodeSubtreeContainsErrorFunc(*probe_node)) {
-        SipProbeTzdbPlan probe_tz;
-        if (TryAnalyzeSipProbeTzdbPlan(state, *probe_node, probe_tz) &&
-            probe_tz.tz->rg_count() >= 1u) {
-            std::vector<const Expression *> rg_pexprs;
-            std::vector<uint8_t> rg_ndf;
-            std::vector<SipBuildKeyBounds> rg_bounds;
+    const GpuHardwareCostProfile hw_prof = QueryGpuHardwareCostProfile(state.device_id);
+
+    // Pre-probe SIP Bloom construction & RAII pushdown onto `state.active_sip_blooms` (A2.4)
+    // so probe scans (Mode F0) and probe pre-aggs (E5) prune non-matching rows in-flight.
+    std::vector<std::unique_ptr<ScopedSipBloomFilter> > pre_probe_blooms(S);
+    std::vector<uint32_t> pre_probe_bloom_bcol(S, std::numeric_limits<uint32_t>::max());
+    std::vector<uint8_t> pre_probe_bloom_applied(S, 0u);
+    {
+        ScopedActiveSipBloomPush sip_push_guard(state.active_sip_blooms);
+        std::vector<std::pair<uint32_t, size_t> > pushed_sip_slots;
+        if (!probe_evaluated && state.forced_variant.empty() && !used_self_cse &&
+            !NodeSubtreeContainsErrorFunc(*probe_node) && api.join_bloom_build != nullptr) {
+            std::unordered_set<uint64_t> probe_out_binds;
+            probe_out_binds.reserve(probe_node->output_bindings.size());
+            for (size_t i = 0u; i < probe_node->output_bindings.size(); ++i) {
+                probe_out_binds.insert(PackSipBindingKey(probe_node->output_bindings[i]));
+            }
+            const uint64_t est_probe_rows =
+                (probe_node->has_estimated_cardinality && probe_node->estimated_cardinality > 0ULL)
+                    ? probe_node->estimated_cardinality
+                    : 0ULL;
             for (uint32_t s = 0u; s < S; ++s) {
                 if (stages[s].join_kind != TENZZA_JOIN_INNER &&
                     stages[s].join_kind != TENZZA_JOIN_SEMI) {
                     continue;
                 }
-                const ExecNode &jn = *stages[s].join_node;
-                for (size_t k = 0u; k < jn.join_conditions.size(); ++k) {
-                    const ExecJoinCondSpec &cond = jn.join_conditions[k];
-                    const Expression &bexpr = stages[s].build_is_left ? *cond.left : *cond.right;
-                    const Expression &pexpr = stages[s].build_is_left ? *cond.right : *cond.left;
-                    if (pexpr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) continue;
-                    const BoundColumnRefExpression &pcr = pexpr.Cast<BoundColumnRefExpression>();
-                    if (pcr.depth != 0 ||
-                        probe_tz.root_bind_to_tzdb_col.find(PackSipBindingKey(pcr.binding)) ==
-                            probe_tz.root_bind_to_tzdb_col.end()) {
-                        continue;
-                    }
-                    const BoundColumnRefExpression *bcr = StarKeyInput(bexpr, false);
-                    if (!bcr) continue;
-                    idx_t bslot = 0;
-                    if (!build_tables[s].FindColumnByBinding(bcr->binding, bslot)) continue;
-                    SipBuildKeyBounds kb;
-                    if (ExtractBuildKeyMinMaxOnGpu(state, build_tables[s].columns[bslot], true, kb)) {
-                        const bool is_ndf =
-                            (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
-                        if (!is_ndf && !kb.has_non_null) {
-                            SetStorageBackend("tzdb");
-                            SetStorageIoTransport(IoTransportKindToName(probe_tz.tz->transport_kind()));
-                            if (probe_tz.tz->rg_count() > 0u) {
-                                AddStorageRgPruned(static_cast<int64_t>(probe_tz.tz->rg_count()));
-                            }
-                            return finish_empty_star_agg();
-                        }
-                        if (kb.has_bounds || kb.has_null) {
-                            rg_pexprs.push_back(&pexpr);
-                            rg_ndf.push_back(is_ndf ? 1u : 0u);
-                            rg_bounds.push_back(kb);
-                        }
-                    }
+                const uint64_t brows = build_tables[s].row_count;
+                if (brows == 0ULL || brows > 2000000ULL) {
+                    continue;
                 }
-            }
-            if (!rg_pexprs.empty()) {
-                bool all_pruned = false;
-                if (TryPruneTzdbProbeWithBuildBounds(state, probe_tz, rg_pexprs, rg_ndf,
-                                                     rg_bounds, probe_table, all_pruned)) {
-                    if (all_pruned) {
-                        return finish_empty_star_agg();
+                if (est_probe_rows > 0ULL &&
+                    !EvaluateSipPushdownBenefit(hw_prof, brows, est_probe_rows)) {
+                    continue;
+                }
+                const ExecNode &jn = *stages[s].join_node;
+                if (jn.join_conditions.size() != 1u) {
+                    continue;
+                }
+                const ExecJoinCondSpec &cond = jn.join_conditions[0];
+                if (cond.comparison != ExpressionType::COMPARE_EQUAL) {
+                    continue;
+                }
+                const Expression &bexpr = stages[s].build_is_left ? *cond.left : *cond.right;
+                const Expression &pexpr = stages[s].build_is_left ? *cond.right : *cond.left;
+                if (bexpr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+                    pexpr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                    continue;
+                }
+                const BoundColumnRefExpression &bcr = bexpr.Cast<BoundColumnRefExpression>();
+                const BoundColumnRefExpression &pcr = pexpr.Cast<BoundColumnRefExpression>();
+                if (bcr.depth != 0 || pcr.depth != 0 ||
+                    probe_out_binds.find(PackSipBindingKey(pcr.binding)) ==
+                        probe_out_binds.end()) {
+                    continue;
+                }
+                idx_t bslot = 0;
+                if (!build_tables[s].FindColumnByBinding(bcr.binding, bslot)) {
+                    continue;
+                }
+                DeviceColumn &bcol = build_tables[s].columns[bslot];
+                if (!IsScalarSipKeyDType(bcol.dtype)) {
+                    continue;
+                }
+                if ((state.device_id != 0 && bcol.IsGpuColumnStoreRef()) ||
+                    JoinNeedsFlatKey(bcol, state.device_id, false)) {
+                    EnsureFlatOnGpu(bcol, state.device_id);
+                }
+                std::vector<TenzzaColumnView> bviews;
+                const TenzzaTableDesc bdesc =
+                    BuildTableDescAllowIndexedJoinAgg(build_tables[s], bviews);
+                TenzzaJoinKeySpec bks;
+                std::memset(&bks, 0, sizeof(bks));
+                bks.build_col_idx = static_cast<uint32_t>(bslot);
+                bks.probe_col_idx = 0u;
+                bks.cmp_op = static_cast<uint8_t>(TENZZA_JOIN_CMP_EQ);
+                std::unique_ptr<ScopedSipBloomFilter> bf(new ScopedSipBloomFilter());
+                const int32_t brc =
+                    api.join_bloom_build(&bdesc, &bks, 1u, &bf->handle, state.device_id);
+                if (brc == TENZZA_JOIN_OK) {
+                    bf->active = true;
+                    state.RecordKernelLaunch(1ULL);
+                    if (bf->handle.bloom_fp_pct <= 50u) {
+                        ActiveSipBloomBinding binding;
+                        binding.probe_binding_key = PackSipBindingKey(pcr.binding);
+                        binding.bloom = &bf->handle;
+                        binding.key_dtype = bcol.dtype;
+                        binding.applied = false;
+                        pre_probe_blooms[s] = std::move(bf);
+                        pre_probe_bloom_bcol[s] = static_cast<uint32_t>(bslot);
+                        const size_t push_idx = state.active_sip_blooms.size();
+                        sip_push_guard.Push(binding);
+                        pushed_sip_slots.push_back(std::make_pair(s, push_idx));
                     }
-                    probe_evaluated = true;
                 }
             }
         }
-    }
 
-    if (!probe_evaluated) {
-        probe_table = ExecuteExecNode(state, *probe_node);
-        EnsureHostTableUploadedToGpu(state, probe_table);
+        // Optional L2-bounded SIP ZoneMap `.tzdb` RG pruning on probe_node from INNER/SEMI builds.
+        if (!probe_evaluated && state.forced_variant.empty() &&
+            !NodeSubtreeContainsErrorFunc(*probe_node)) {
+            SipProbeTzdbPlan probe_tz;
+            if (TryAnalyzeSipProbeTzdbPlan(state, *probe_node, probe_tz) &&
+                probe_tz.tz->rg_count() >= 1u) {
+                std::vector<const Expression *> rg_pexprs;
+                std::vector<uint8_t> rg_ndf;
+                std::vector<SipBuildKeyBounds> rg_bounds;
+                for (uint32_t s = 0u; s < S; ++s) {
+                    if (stages[s].join_kind != TENZZA_JOIN_INNER &&
+                        stages[s].join_kind != TENZZA_JOIN_SEMI) {
+                        continue;
+                    }
+                    const ExecNode &jn = *stages[s].join_node;
+                    for (size_t k = 0u; k < jn.join_conditions.size(); ++k) {
+                        const ExecJoinCondSpec &cond = jn.join_conditions[k];
+                        const Expression &bexpr = stages[s].build_is_left ? *cond.left : *cond.right;
+                        const Expression &pexpr = stages[s].build_is_left ? *cond.right : *cond.left;
+                        if (pexpr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) continue;
+                        const BoundColumnRefExpression &pcr = pexpr.Cast<BoundColumnRefExpression>();
+                        if (pcr.depth != 0 ||
+                            probe_tz.root_bind_to_tzdb_col.find(PackSipBindingKey(pcr.binding)) ==
+                                probe_tz.root_bind_to_tzdb_col.end()) {
+                            continue;
+                        }
+                        const BoundColumnRefExpression *bcr = StarKeyInput(bexpr, false);
+                        if (!bcr) continue;
+                        idx_t bslot = 0;
+                        if (!build_tables[s].FindColumnByBinding(bcr->binding, bslot)) continue;
+                        SipBuildKeyBounds kb;
+                        if (ExtractBuildKeyMinMaxOnGpu(state, build_tables[s].columns[bslot], true, kb)) {
+                            const bool is_ndf =
+                                (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
+                            if (!is_ndf && !kb.has_non_null) {
+                                SetStorageBackend("tzdb");
+                                SetStorageIoTransport(IoTransportKindToName(probe_tz.tz->transport_kind()));
+                                if (probe_tz.tz->rg_count() > 0u) {
+                                    AddStorageRgPruned(static_cast<int64_t>(probe_tz.tz->rg_count()));
+                                }
+                                return finish_empty_star_agg();
+                            }
+                            if (kb.has_bounds || kb.has_null) {
+                                rg_pexprs.push_back(&pexpr);
+                                rg_ndf.push_back(is_ndf ? 1u : 0u);
+                                rg_bounds.push_back(kb);
+                            }
+                        }
+                    }
+                }
+                if (!rg_pexprs.empty()) {
+                    bool all_pruned = false;
+                    if (TryPruneTzdbProbeWithBuildBounds(state, probe_tz, rg_pexprs, rg_ndf,
+                                                         rg_bounds, probe_table, all_pruned)) {
+                        if (all_pruned) {
+                            return finish_empty_star_agg();
+                        }
+                        probe_evaluated = true;
+                    }
+                }
+            }
+        }
+
+        if (!probe_evaluated) {
+            probe_table = ExecuteExecNode(state, *probe_node);
+            EnsureHostTableUploadedToGpu(state, probe_table);
+        }
+
+        for (size_t i = 0u; i < pushed_sip_slots.size(); ++i) {
+            const uint32_t stage_s = pushed_sip_slots[i].first;
+            const size_t slot_idx = pushed_sip_slots[i].second;
+            if (slot_idx < state.active_sip_blooms.size() &&
+                state.active_sip_blooms[slot_idx].applied) {
+                pre_probe_bloom_applied[stage_s] = 1u;
+            }
+        }
     }
 
     // For S == 1 INNER join->agg, put the smaller unmasked side on the build side!
@@ -789,6 +1006,33 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         probe_table.row_count < build_tables[0].row_count) {
         std::swap(build_tables[0], probe_table);
         stages[0].build_is_left = !stages[0].build_is_left;
+        pre_probe_blooms[0].reset();
+        pre_probe_bloom_applied[0] = 0u;
+        pre_probe_bloom_bcol[0] = std::numeric_limits<uint32_t>::max();
+    }
+
+    // ZeroMat Runtime Breaker AQE (B2.2): check observed post-breaker probe/build row counts
+    // against EvaluateStarZeroMatBenefit and the device VRAM budget (`total_vram_bytes / 3`).
+    const uint64_t eff_probe_rows =
+        (probe_table.has_filter_bitmask && probe_table.has_filter_surviving_count &&
+         probe_table.filter_surviving_count <= probe_table.row_count)
+            ? probe_table.filter_surviving_count
+            : probe_table.row_count;
+    uint64_t total_build_rows = 0ULL;
+    for (uint32_t s = 0u; s < S; ++s) {
+        total_build_rows += build_tables[s].row_count;
+    }
+    if (state.forced_variant.empty() && eff_probe_rows > 0ULL && total_build_rows > 0ULL) {
+        const uint64_t vram_budget =
+            (hw_prof.total_vram_bytes > 0ULL) ? (hw_prof.total_vram_bytes / 3ULL)
+                                              : (2ULL << 30);
+        const bool build_exceeds_vram = (total_build_rows > vram_budget / 40ULL);
+        const bool benefit_ok =
+            EvaluateStarZeroMatBenefit(hw_prof, eff_probe_rows, total_build_rows, S);
+        if (build_exceeds_vram ||
+            (!benefit_ok && (total_build_rows > 65536ULL || total_build_rows > eff_probe_rows))) {
+            return false;
+        }
     }
 
     // Build table column-binding index maps matching `join_build_probe_core.hip` exact layout.
@@ -893,7 +1137,30 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     uint64_t key_domain_cap = (nk > 0u) ? 1ULL : 0ULL;
     bool domain_cap_known = (nk > 0u);
     bool all_keys_from_builds = (nk > 0u);
+    bool all_keys_from_probe = (nk > 0u);
     uint64_t build_key_domain_cap = (nk > 0u) ? 1ULL : 0ULL;
+
+    LoweredExprProgram post_filter_lowered;
+    TenzzaExprProgramDesc post_filter_prog_desc;
+    std::memset(&post_filter_prog_desc, 0, sizeof(post_filter_prog_desc));
+    if (post_filter_expr) {
+        bool lowered_res = false;
+        if (S == 1u) {
+            lowered_res = TryLowerJoinResidualProgram(*post_filter_expr, build_tables[0],
+                                                      probe_table, post_filter_prog_desc);
+        }
+        if (!lowered_res) {
+            if (!LowerExprToCombinedMultiTableProg(*post_filter_expr, combined_bind_map,
+                                                   total_combined_cols,
+                                                   ExprLoweringSite::WHERE_FILTER,
+                                                   post_filter_lowered) ||
+                post_filter_lowered.program.output_dtype != TENZZA_DTYPE_BOOL) {
+                return false;
+            }
+            post_filter_prog_desc = post_filter_lowered.program;
+        }
+        stage_plans[S - 1u].residual_expr_or_null = &post_filter_prog_desc;
+    }
 
     for (uint32_t k = 0u; k < nk; ++k) {
         std::memset(&agg_key_specs[k], 0, sizeof(TenzzaAggKeySpec));
@@ -959,6 +1226,7 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
             std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t> >::const_iterator oit =
                 bind_to_owner.find(PackSipBindingKey(raw_cr->binding));
             if (oit != bind_to_owner.end() && oit->second.first < S) {
+                all_keys_from_probe = false;
                 const uint64_t bcap = build_tables[oit->second.first].row_count + 1ULL;
                 if (bcap > 0ULL && build_key_domain_cap <= 1048576ULL / bcap) {
                     build_key_domain_cap *= bcap;
@@ -967,9 +1235,13 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
                 }
             } else {
                 all_keys_from_builds = false;
+                if (oit == bind_to_owner.end() || oit->second.first != S) {
+                    all_keys_from_probe = false;
+                }
             }
         } else {
             all_keys_from_builds = false;
+            all_keys_from_probe = false;
             if (!LowerExprToCombinedMultiTableProg(*inlined_groups[k], combined_bind_map,
                                                    total_combined_cols,
                                                    ExprLoweringSite::GROUP_BY_KEY,
@@ -1011,25 +1283,36 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         }
     }
 
+    // Dict-preserving Star-Join (B3): keep canonical VARCHAR_DICT_TRANSIENT join keys and
+    // unreferenced payload columns zero-copy (`PrepareStageKeysHost` handles dict keys via
+    // `encoding_kind = 5u`, and `BuildCombinedCols` only materializes referenced columns).
     if (state.device_id != 0) {
-        for (uint32_t s = 0u; s < S; ++s) {
-            EnsureTableFlatOnGpu(build_tables[s], state.device_id);
-        }
-        EnsureTableFlatOnGpu(probe_table, state.device_id);
-    } else {
         for (uint32_t s = 0u; s < S; ++s) {
             for (size_t c = 0u; c < build_tables[s].columns.size(); ++c) {
                 DeviceColumn &col = build_tables[s].columns[c];
-                if (col.IsTransientDict() ||
-                    (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr())) {
+                if (col.IsGpuColumnStoreRef()) {
                     EnsureFlatOnGpu(col, state.device_id);
                 }
             }
         }
         for (size_t c = 0u; c < probe_table.columns.size(); ++c) {
             DeviceColumn &col = probe_table.columns[c];
-            if (col.IsTransientDict() ||
-                (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr())) {
+            if (col.IsGpuColumnStoreRef()) {
+                EnsureFlatOnGpu(col, state.device_id);
+            }
+        }
+    } else {
+        for (uint32_t s = 0u; s < S; ++s) {
+            for (size_t c = 0u; c < build_tables[s].columns.size(); ++c) {
+                DeviceColumn &col = build_tables[s].columns[c];
+                if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
+                    EnsureFlatOnGpu(col, state.device_id);
+                }
+            }
+        }
+        for (size_t c = 0u; c < probe_table.columns.size(); ++c) {
+            DeviceColumn &col = probe_table.columns[c];
+            if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
                 EnsureFlatOnGpu(col, state.device_id);
             }
         }
@@ -1044,12 +1327,15 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     const TenzzaTableDesc probe_desc = BuildTableDescAllowIndexedJoinAgg(probe_table, probe_views);
 
     // Optional L2-bounded SIP Bloom pushdown inside Star Join->Agg (gated by FP <= 50%).
-    // Preserve PlanProbeReduction on S == 1 small/medium INNER joins by only attaching Bloom
-    // on multi-stage (S >= 2), non-INNER (SEMI/ANTI/LEFT), or large J3-scale INNER builds.
+    // Skip redundant post-probe bloom probing for any stage already pruned pre-probe (`applied == true`),
+    // and reuse any unapplied pre-built bloom filter without rebuilding it.
     std::vector<std::unique_ptr<ScopedSipBloomFilter> > stage_blooms(S);
     if (state.forced_variant.empty() && !used_self_cse && probe_table.row_count > 0ULL &&
         api.join_bloom_build != nullptr) {
         for (uint32_t s = 0u; s < S; ++s) {
+            if (pre_probe_bloom_applied[s] != 0u) {
+                continue;
+            }
             const uint64_t brows = build_tables[s].row_count;
             if (brows == 0ULL || stage_plans[s].num_keys == 0u ||
                 stage_plans[s].num_keys > TENZZA_JOIN_MAX_KEYS) {
@@ -1062,8 +1348,14 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
                 (S == 1u && stages[0].join_kind == TENZZA_JOIN_INNER && brows < 262144ULL);
             const bool worth_bloom =
                 !is_s1_small_inner &&
-                (probe_table.row_count >= brows * 2ULL || (brows >= 262144ULL && probe_table.row_count >= brows));
+                (eff_probe_rows >= brows * 2ULL || (brows >= 262144ULL && eff_probe_rows >= brows));
             if (!worth_bloom) {
+                continue;
+            }
+            if (pre_probe_blooms[s] && stage_plans[s].num_keys == 1u &&
+                stage_keys[s][0].build_col_idx == pre_probe_bloom_bcol[s]) {
+                stage_plans[s].bloom_pushdown_or_null = &pre_probe_blooms[s]->handle;
+                stage_blooms[s] = std::move(pre_probe_blooms[s]);
                 continue;
             }
             std::unique_ptr<ScopedSipBloomFilter> bf(new ScopedSipBloomFilter());
@@ -1101,16 +1393,25 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
 
     uint64_t gcap = 1ULL;
     if (nk > 0u) {
+        // Cap NDV hint & initial group capacity using observed post-breaker probe/build rows
+        // instead of trusting stale planner estimates (B2.2).
+        uint64_t observed_ndv_cap = std::max<uint64_t>(1ULL, std::max<uint64_t>(eff_probe_rows, total_build_rows));
+        if (all_keys_from_probe && eff_probe_rows > 0ULL) {
+            observed_ndv_cap = eff_probe_rows;
+        }
+        if (all_keys_from_builds && build_key_domain_cap > 0ULL) {
+            observed_ndv_cap = std::min<uint64_t>(observed_ndv_cap, build_key_domain_cap);
+        }
+        if (domain_cap_known && key_domain_cap > 0ULL) {
+            observed_ndv_cap = std::min<uint64_t>(observed_ndv_cap, key_domain_cap);
+        }
+        if (agg_plan.ndv_hint > 0ULL) {
+            agg_plan.ndv_hint = std::min<uint64_t>(agg_plan.ndv_hint, observed_ndv_cap);
+        }
         const uint64_t hint_cap =
             (agg_plan.ndv_hint > 0ULL) ? std::min<uint64_t>(1048576ULL, agg_plan.ndv_hint * 2ULL)
                                        : 4096ULL;
-        uint64_t upper_bound = 1048576ULL;
-        if (domain_cap_known && key_domain_cap > 0ULL) {
-            upper_bound = std::min<uint64_t>(upper_bound, key_domain_cap);
-        }
-        if (all_keys_from_builds && build_key_domain_cap > 0ULL) {
-            upper_bound = std::min<uint64_t>(upper_bound, build_key_domain_cap);
-        }
+        uint64_t upper_bound = std::min<uint64_t>(1048576ULL, std::max<uint64_t>(64ULL, observed_ndv_cap));
         if (S == 1u && build_tables[0].row_count <= 4096ULL) {
             upper_bound = std::min<uint64_t>(upper_bound, 65536ULL);
         }
@@ -1132,7 +1433,6 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     // `tenzza_join_partitioned_zeromat_eval` FIRST (setting TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT
     // when build working set exceeds L2 / 2, or broadcast zero-mat when smaller), falling back
     // seamlessly to `join_core_eval` / materialized join+agg on TENZZA_ERR_UNSUPPORTED.
-    const GpuHardwareCostProfile hw_prof = QueryGpuHardwareCostProfile(state.device_id);
     if (nk > 0u && !state.disable_specializations &&
         (state.forced_variant.empty() || state.forced_variant == "agg.l2_radix" ||
          forced_part_zeromat)) {

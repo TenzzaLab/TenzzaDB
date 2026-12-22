@@ -18,6 +18,7 @@
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
+#include "executor/ops_agg_e5_sip_helper.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_join_sip.hpp"
@@ -937,8 +938,13 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                                         DeviceTable *precomputed_input_or_null) {
     CheckQueryCancelled(state.exec_ctx.client);
     const bool has_limit_opt = (override_opts != nullptr && override_opts->has_limit);
-    if (node.opt_prefer_zeromat_star && precomputed_input_or_null == nullptr &&
+    const bool prefer_star_join_agg =
+        (node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG) ||
+        node.opt_prefer_zeromat_star;
+    bool tried_star_join_agg = false;
+    if (prefer_star_join_agg && precomputed_input_or_null == nullptr &&
         !node.has_extended_aggs && !node.has_grouping_sets && !has_limit_opt) {
+        tried_star_join_agg = true;
         DeviceTable star_agg_out;
         if (TryExecuteStarJoinAggFusion(state, node, star_agg_out)) {
             if (captured_work_out != nullptr) {
@@ -987,6 +993,13 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         return ExecuteM4GeneralAggregateNode(state, node, precomputed_input_or_null);
     }
     if (node.has_extended_aggs || node.has_grouping_sets) {
+        if (precomputed_input_or_null == nullptr && IsPureCheckedWideSumAvgExtAggNode(node)) {
+            DeviceTable e5_checked_out;
+            if (TryExecuteFusedExprAggregate(state, node, override_opts, captured_work_out,
+                                             e5_checked_out)) {
+                return e5_checked_out;
+            }
+        }
         DeviceTable ext_out;
         if (!TryExecuteExtendedOrGroupingSetsAggregate(state, node, ext_out, precomputed_input_or_null))
             throw NotImplementedException("Unsupported grouped aggregate contract");
@@ -998,17 +1011,14 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         if (TryTzdbMetadataCountStar(state, node, meta_out)) {
             return meta_out;
         }
-#ifdef TENZZA_PACKED_VARCHAR_130
-        if (TryResidentAlgebraicCseUngroupedAgg(state, node, meta_out)) {
-            return meta_out;
-        }
-#endif
-        DeviceTable star_agg_out;
-        if (TryExecuteStarJoinAggFusion(state, node, star_agg_out)) {
-            if (captured_work_out != nullptr) {
-                captured_work_out->valid = false;
+        if (!tried_star_join_agg) {
+            DeviceTable star_agg_out;
+            if (TryExecuteStarJoinAggFusion(state, node, star_agg_out)) {
+                if (captured_work_out != nullptr) {
+                    captured_work_out->valid = false;
+                }
+                return star_agg_out;
             }
-            return star_agg_out;
         }
     }
 
@@ -2315,8 +2325,15 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     for (size_t k = 0; k < out_key_cols.size(); ++k) {
         DeviceColumn kcol = std::move(out_key_cols[k]);
         if (k < lifted_dict_restore.size() && lifted_dict_restore[k].active) {
-            kcol = RestoreLiftedDictKeyColumnOnGpu(state, std::move(kcol), lifted_dict_restore[k],
-                                                   res_desc.out_num_groups);
+            const bool emit_dict_out =
+                (k < 64u) && ((node.opt_dict_output_mask & (1ULL << k)) != 0ULL);
+            kcol = emit_dict_out
+                       ? WrapLiftedDictKeyAsTransientDictOnGpu(
+                             state, std::move(kcol), lifted_dict_restore[k],
+                             res_desc.out_num_groups)
+                       : RestoreLiftedDictKeyColumnOnGpu(state, std::move(kcol),
+                                                         lifted_dict_restore[k],
+                                                         res_desc.out_num_groups);
         } else if (k < narrowed_key_restore.size() && narrowed_key_restore[k] != 0u &&
                    k < node.output_types.size()) {
             if (k < narrowed_key_strftime_fmt.size() && !narrowed_key_strftime_fmt[k].empty()) {

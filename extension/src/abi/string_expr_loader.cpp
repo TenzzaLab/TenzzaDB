@@ -4,6 +4,7 @@
 // Strict -std=c++11; gracefully reports unavailable on CPU-only environments.
 
 #include "abi/engine_loader.hpp"
+#include "abi/ops_dispatch.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/kernel_registry.hpp"
@@ -166,6 +167,7 @@ struct ApiLoaderState {
     TenzzaStringFusedChainFn string_fused_chain;
     TenzzaStringEvalPredBitmaskFn string_eval_pred_bitmask;
     TenzzaExprEvalTinyAluAccessorFn expr_eval_tiny_alu;
+    TenzzaExprEvalBitmaskSipFn expr_eval_bitmask_sip;
     TenzzaExprJitEvalAccessorFn expr_jit_eval;
     TenzzaExprJitStatsAccessorFn expr_jit_stats;
     TenzzaExprJitClearCacheAccessorFn expr_jit_clear_cache;
@@ -178,6 +180,7 @@ struct ApiLoaderState {
           string_fused_chain(nullptr),
           string_eval_pred_bitmask(nullptr),
           expr_eval_tiny_alu(nullptr),
+          expr_eval_bitmask_sip(nullptr),
           expr_jit_eval(nullptr),
           expr_jit_stats(nullptr),
           expr_jit_clear_cache(nullptr),
@@ -210,6 +213,7 @@ void LoadApiLocked(ApiLoaderState &state) {
     state.string_fused_chain = nullptr;
     state.string_eval_pred_bitmask = nullptr;
     state.expr_eval_tiny_alu = nullptr;
+    state.expr_eval_bitmask_sip = nullptr;
     state.expr_jit_eval = nullptr;
     state.expr_jit_stats = nullptr;
     state.expr_jit_clear_cache = nullptr;
@@ -320,6 +324,8 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TenzzaDictMaterializeFlatFn>(loaded, "tenzza_dict_materialize_flat");
     state.expr_eval_tiny_alu = ResolveSym<TenzzaExprEvalTinyAluAccessorFn>(
         loaded, "tenzza_expr_eval_tiny_alu");
+    state.expr_eval_bitmask_sip = ResolveSym<TenzzaExprEvalBitmaskSipFn>(
+        loaded, "tenzza_expr_eval_bitmask_sip");
     state.expr_jit_eval = ResolveSym<TenzzaExprJitEvalAccessorFn>(
         loaded, "tenzza_expr_jit_eval");
     state.expr_jit_stats = ResolveSym<TenzzaExprJitStatsAccessorFn>(
@@ -531,6 +537,42 @@ TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn() {
         LoadApiLocked(state);
     }
     return state.string_pack_short_key128;
+}
+
+bool HasExprEvalBitmaskSip() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.table.library_loaded && state.expr_eval_bitmask_sip != nullptr;
+}
+
+int32_t DispatchExprEvalBitmaskSip(const TenzzaExprProgramDesc &program,
+                                   const TenzzaColumnView *inputs,
+                                   uint32_t num_inputs,
+                                   uint64_t row_count,
+                                   const uint64_t *d_in_filter_bits_or_null,
+                                   const TenzzaJoinBloomFilterHandle *sip_bloom_or_null,
+                                   uint32_t sip_key_col_idx,
+                                   uint64_t *d_dst_bits,
+                                   uint64_t *h_popcount_out_or_null,
+                                   int32_t device_id) {
+    TenzzaExprEvalBitmaskSipFn fn = nullptr;
+    {
+        ApiLoaderState &state = GetApiLoaderState();
+        std::lock_guard<std::mutex> guard(state.mu);
+        if (!state.initialized) {
+            LoadApiLocked(state);
+        }
+        fn = state.expr_eval_bitmask_sip;
+    }
+    if (fn == nullptr) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
+    return fn(&program, inputs, num_inputs, row_count, d_in_filter_bits_or_null,
+              sip_bloom_or_null, sip_key_col_idx, d_dst_bits, h_popcount_out_or_null,
+              device_id);
 }
 
 void ReloadStringExprEngineApiForTesting() {

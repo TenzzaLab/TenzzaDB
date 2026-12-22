@@ -16,6 +16,7 @@
 #include "executor/fragment_executor.hpp"
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/ops_agg_e5_sip_helper.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_scan_limit.hpp"
@@ -95,12 +96,36 @@ bool IsInlineE3Fixed64DType(TenzzaDType dt) {
            dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64 || dt == TENZZA_DTYPE_BOOL;
 }
 
-bool IsInlineE3ExprSafe(const Expression &expr) {
+bool IsSafeI128InlineType(const LogicalType &lt) {
+    return lt.id() == LogicalTypeId::HUGEINT ||
+           (lt.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(lt) > 18u);
+}
+
+bool IsSafeI128InlineCast(const LogicalType &src, const LogicalType &dst) {
+    if (ResolveColumnType(src).UsesKeyEncoding() || ResolveColumnType(dst).UsesKeyEncoding()) {
+        return false;
+    }
+    const bool src_ok = ResolveColumnType(src).InlineFixed64() || IsSafeI128InlineType(src);
+    const bool dst_ok = ResolveColumnType(dst).InlineFixed64() || IsSafeI128InlineType(dst);
+    if (!src_ok || !dst_ok) {
+        return false;
+    }
+    if (IsSafeI128InlineType(dst) &&
+        (src.id() == LogicalTypeId::FLOAT || src.id() == LogicalTypeId::DOUBLE)) {
+        return false;
+    }
+    return true;
+}
+
+bool IsInlineE3ExprSafe(const Expression &expr, bool allow_i128 = false) {
     if (expr.IsVolatile() || expr.HasSubquery() || ExprContainsErrorFunction(expr)) {
         return false;
     }
     CheckNonBinaryCollationOrThrow(expr);
-    if (!ResolveColumnType(expr.return_type).InlineFixed64()) return false;
+    if (!ResolveColumnType(expr.return_type).InlineFixed64() &&
+        !(allow_i128 && IsSafeI128InlineType(expr.return_type))) {
+        return false;
+    }
     switch (expr.GetExpressionClass()) {
     case ExpressionClass::BOUND_COLUMN_REF:
     case ExpressionClass::BOUND_REF:
@@ -108,8 +133,13 @@ bool IsInlineE3ExprSafe(const Expression &expr) {
         return true;
     case ExpressionClass::BOUND_CAST: {
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
-        return ce.child && IsInlineGpuCast(ce.child->return_type, ce.return_type) &&
-               IsInlineE3ExprSafe(*ce.child);
+        if (!ce.child) {
+            return false;
+        }
+        const bool cast_ok = IsInlineGpuCast(ce.child->return_type, ce.return_type) ||
+                             (allow_i128 && IsSafeI128InlineCast(ce.child->return_type,
+                                                                 ce.return_type));
+        return cast_ok && IsInlineE3ExprSafe(*ce.child, allow_i128);
     }
     case ExpressionClass::BOUND_FUNCTION: {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
@@ -135,7 +165,7 @@ bool IsInlineE3ExprSafe(const Expression &expr) {
                  lname == "datepart" || lname == "extract")) {
                 continue;
             }
-            if (!IsInlineE3ExprSafe(*fn.children[i])) {
+            if (!IsInlineE3ExprSafe(*fn.children[i], allow_i128)) {
                 return false;
             }
         }
@@ -147,13 +177,13 @@ bool IsInlineE3ExprSafe(const Expression &expr) {
             cmp.GetExpressionType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
             return false;
         }
-        return cmp.left && cmp.right && IsInlineE3ExprSafe(*cmp.left) &&
-               IsInlineE3ExprSafe(*cmp.right);
+        return cmp.left && cmp.right && IsInlineE3ExprSafe(*cmp.left, allow_i128) &&
+               IsInlineE3ExprSafe(*cmp.right, allow_i128);
     }
     case ExpressionClass::BOUND_CONJUNCTION: {
         const BoundConjunctionExpression &conj = expr.Cast<BoundConjunctionExpression>();
         for (size_t i = 0u; i < conj.children.size(); ++i) {
-            if (!conj.children[i] || !IsInlineE3ExprSafe(*conj.children[i])) {
+            if (!conj.children[i] || !IsInlineE3ExprSafe(*conj.children[i], allow_i128)) {
                 return false;
             }
         }
@@ -200,7 +230,7 @@ bool IsInlineE3ExprSafe(const Expression &expr) {
                 i > 0u && op.children[i]->return_type.id() == LogicalTypeId::SQLNULL) {
                 continue;
             }
-            if (!IsInlineE3ExprSafe(*op.children[i])) {
+            if (!IsInlineE3ExprSafe(*op.children[i], allow_i128)) {
                 return false;
             }
         }
@@ -208,30 +238,31 @@ bool IsInlineE3ExprSafe(const Expression &expr) {
     }
     case ExpressionClass::BOUND_BETWEEN: {
         const BoundBetweenExpression &b = expr.Cast<BoundBetweenExpression>();
-        return b.input && b.lower && b.upper && IsInlineE3ExprSafe(*b.input) &&
-               IsInlineE3ExprSafe(*b.lower) && IsInlineE3ExprSafe(*b.upper);
+        return b.input && b.lower && b.upper && IsInlineE3ExprSafe(*b.input, allow_i128) &&
+               IsInlineE3ExprSafe(*b.lower, allow_i128) && IsInlineE3ExprSafe(*b.upper, allow_i128);
     }
     case ExpressionClass::BOUND_CASE: {
         const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
         for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
             if (!ce.case_checks[i].when_expr || !ce.case_checks[i].then_expr ||
-                !IsInlineE3ExprSafe(*ce.case_checks[i].when_expr) ||
-                !IsInlineE3ExprSafe(*ce.case_checks[i].then_expr)) {
+                !IsInlineE3ExprSafe(*ce.case_checks[i].when_expr, allow_i128) ||
+                !IsInlineE3ExprSafe(*ce.case_checks[i].then_expr, allow_i128)) {
                 return false;
             }
         }
-        return ce.else_expr && IsInlineE3ExprSafe(*ce.else_expr);
+        return ce.else_expr && IsInlineE3ExprSafe(*ce.else_expr, allow_i128);
     }
     default:
         return false;
     }
 }
 
-bool IsInlineE3InstrSupported(const TenzzaExprInstr &ins) {
+bool IsInlineE3InstrSupported(const TenzzaExprInstr &ins, bool allow_i128 = false) {
     if (ins.dst_reg >= TENZZA_EXPR_MAX_REGISTERS) {
         return false;
     }
-    if (!IsInlineE3Fixed64DType(static_cast<TenzzaDType>(ins.result_type))) {
+    const TenzzaDType rdt = static_cast<TenzzaDType>(ins.result_type);
+    if (!IsInlineE3Fixed64DType(rdt) && !(allow_i128 && rdt == TENZZA_DTYPE_I128)) {
         return false;
     }
     switch (ins.opcode) {
@@ -310,8 +341,20 @@ bool IsInlineE3InstrSupported(const TenzzaExprInstr &ins) {
     case TENZZA_EOP_DECIMAL_ADD:
     case TENZZA_EOP_DECIMAL_SUBTRACT:
     case TENZZA_EOP_DECIMAL_MULTIPLY:
+    case TENZZA_EOP_DECIMAL_DIV:
         return (ins.result_type == TENZZA_DTYPE_I32 && ins.aux_u8 <= 9u) ||
                (ins.result_type == TENZZA_DTYPE_I64 && ins.aux_u8 <= 18u);
+    case TENZZA_EOP_DECIMAL128_ADD:
+    case TENZZA_EOP_DECIMAL128_SUB:
+    case TENZZA_EOP_DECIMAL128_MUL:
+    case TENZZA_EOP_DECIMAL128_DIV:
+        return allow_i128 && ins.result_type == TENZZA_DTYPE_I128 && ins.aux_u8 <= 38u;
+    case TENZZA_EOP_DECIMAL_ROUND:
+    case TENZZA_EOP_DECIMAL_TRUNC:
+        return (ins.result_type == TENZZA_DTYPE_I16 && ins.aux_u8 <= 4u) ||
+               (ins.result_type == TENZZA_DTYPE_I32 && ins.aux_u8 <= 9u) ||
+               (ins.result_type == TENZZA_DTYPE_I64 && ins.aux_u8 <= 18u) ||
+               (allow_i128 && ins.result_type == TENZZA_DTYPE_I128 && ins.aux_u8 <= 38u);
     default:
         return false;
     }
@@ -335,7 +378,8 @@ bool ValidateLoweredInlineE3Program(const LoweredExprProgram &lowered,
                                     const std::vector<LogicalType> &base_types,
                                     const LogicalType &expected_out_type,
                                     bool require_bool_out,
-                                    InlineE3SlotProgram &out) {
+                                    InlineE3SlotProgram &out,
+                                    bool allow_i128 = false) {
     out = InlineE3SlotProgram();
     if (!lowered.ok) {
         if (lowered.fail_code == static_cast<int32_t>(TENZZA_EXPR_ERR_NON_BINARY_COLLATION)) {
@@ -343,7 +387,8 @@ bool ValidateLoweredInlineE3Program(const LoweredExprProgram &lowered,
         }
         return false;
     }
-    if (!lowered.string_ops.empty() || lowered.uses_int128 || lowered.produces_varchar) {
+    if (!lowered.string_ops.empty() || (!allow_i128 && lowered.uses_int128) ||
+        lowered.produces_varchar) {
         return false;
     }
     const TenzzaExprProgramDesc &p = lowered.program;
@@ -351,8 +396,11 @@ bool ValidateLoweredInlineE3Program(const LoweredExprProgram &lowered,
         MapExprEngineStatusToDuckDBException(
             static_cast<int32_t>(TENZZA_EXPR_ERR_NON_BINARY_COLLATION), "inline_e3_fusion");
     }
-    if ((p.flags & (TENZZA_EXPR_PROG_FLAG_USES_INT128 | TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR)) !=
-        0u) {
+    const uint32_t banned_flags = allow_i128
+                                      ? static_cast<uint32_t>(TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR)
+                                      : static_cast<uint32_t>(TENZZA_EXPR_PROG_FLAG_USES_INT128 |
+                                                              TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR);
+    if ((p.flags & banned_flags) != 0u) {
         return false;
     }
     if (p.num_instructions == 0u || p.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS ||
@@ -364,7 +412,7 @@ bool ValidateLoweredInlineE3Program(const LoweredExprProgram &lowered,
         return false;
     }
     const TenzzaDType out_dt = static_cast<TenzzaDType>(p.output_dtype);
-    if (!IsInlineE3Fixed64DType(out_dt)) {
+    if (!IsInlineE3Fixed64DType(out_dt) && !(allow_i128 && out_dt == TENZZA_DTYPE_I128)) {
         return false;
     }
     if (require_bool_out && out_dt != TENZZA_DTYPE_BOOL) {
@@ -372,7 +420,7 @@ bool ValidateLoweredInlineE3Program(const LoweredExprProgram &lowered,
     }
     for (uint16_t pc = 0u; pc < p.num_instructions; ++pc) {
         const auto &ins = p.instructions[pc];
-        if (!IsInlineE3InstrSupported(ins)) {
+        if (!IsInlineE3InstrSupported(ins, allow_i128)) {
             return false;
         }
     }
@@ -381,7 +429,8 @@ bool ValidateLoweredInlineE3Program(const LoweredExprProgram &lowered,
     for (size_t i = 0u; i < lowered.inputs.size(); ++i) {
         const ExprInputColumn &ic = lowered.inputs[i];
         if (!ic.is_bound_ref || ic.ref_index >= base_types.size() ||
-            !IsInlineE3Fixed64DType(ic.tenzza_dtype)) {
+            (!IsInlineE3Fixed64DType(ic.tenzza_dtype) &&
+             !(allow_i128 && ic.tenzza_dtype == TENZZA_DTYPE_I128))) {
             return false;
         }
         out.input_base_slots.push_back(ic.ref_index);
@@ -393,61 +442,6 @@ bool ValidateLoweredInlineE3Program(const LoweredExprProgram &lowered,
     out.out_dtype = out_dt;
     out.active = true;
     return true;
-}
-
-bool SubstituteSingleProjLayerForInline(unique_ptr<Expression> &expr_ptr,
-                                        const ExecNode &proj_node,
-                                        const std::unordered_map<uint64_t, size_t> &bind_to_slot,
-                                        std::vector<uint8_t> &used_slots,
-                                        size_t &budget_remaining) {
-    if (!expr_ptr || budget_remaining == 0u) {
-        return false;
-    }
-    --budget_remaining;
-    const ExpressionClass cls = expr_ptr->GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
-        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
-        if (cr.depth != 0) {
-            return false;
-        }
-        std::unordered_map<uint64_t, size_t>::const_iterator it =
-            bind_to_slot.find(PackBindingKey(cr.binding));
-        if (it == bind_to_slot.end()) {
-            return false;
-        }
-        const size_t slot = it->second;
-        if (slot >= proj_node.expressions.size() || !proj_node.expressions[slot] ||
-            proj_node.expressions[slot]->return_type != cr.return_type) {
-            return false;
-        }
-        used_slots[slot] = 1u;
-        expr_ptr = proj_node.expressions[slot]->Copy();
-        return true;
-    }
-    if (cls == ExpressionClass::BOUND_REF) {
-        const BoundReferenceExpression &br = expr_ptr->Cast<BoundReferenceExpression>();
-        const size_t slot = static_cast<size_t>(br.index);
-        if (slot >= proj_node.expressions.size() || !proj_node.expressions[slot] ||
-            proj_node.expressions[slot]->return_type != br.return_type) {
-            return false;
-        }
-        used_slots[slot] = 1u;
-        expr_ptr = proj_node.expressions[slot]->Copy();
-        return true;
-    }
-    if (cls == ExpressionClass::BOUND_SUBQUERY || cls == ExpressionClass::BOUND_LAMBDA ||
-        cls == ExpressionClass::BOUND_LAMBDA_REF || cls == ExpressionClass::BOUND_PARAMETER) {
-        return false;
-    }
-    bool ok = true;
-    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
-        if (ok && child &&
-            !SubstituteSingleProjLayerForInline(child, proj_node, bind_to_slot, used_slots,
-                                                budget_remaining)) {
-            ok = false;
-        }
-    });
-    return ok;
 }
 
 bool RewriteExprRefsToCompactSlots(
@@ -522,20 +516,6 @@ bool RewriteExprRefsToCompactSlots(
     return ok;
 }
 
-bool IsTrivialProjNodeForFuse(const ExecNode &pn) {
-    for (size_t i = 0u; i < pn.expressions.size(); ++i) {
-        if (!pn.expressions[i]) {
-            return false;
-        }
-        const ExpressionClass cls = pn.expressions[i]->GetExpressionClass();
-        if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF &&
-            cls != ExpressionClass::BOUND_CONSTANT) {
-            return false;
-        }
-    }
-    return true;
-}
-
 uint32_t InlineFixedKeyRawBits(TenzzaDType dt) {
     switch (dt) {
     case TENZZA_DTYPE_BOOL: return 1u;
@@ -565,285 +545,9 @@ bool IsPipelineBreakerBaseNode(const ExecNode *base_node) {
            base_node->kind != ExecNodeKind::EMPTY_RESULT;
 }
 
-DeviceColumn WrapDictCodesAsU32(const DeviceColumn &td, bool include_valid) {
-    DeviceColumn c;
-    c.logical_type = LogicalType::UINTEGER;
-    c.dtype = TENZZA_DTYPE_U32;
-    c.row_count = td.row_count;
-    c.device_id = td.device_id;
-    c.storage_kind = TENZZA_STORAGE_FLAT;
-    c.data = td.dict_codes.Share();
-    if (include_valid && !td.valid_bits.Empty()) {
-        c.valid_bits = td.valid_bits.Share();
-        c.has_nulls = true;
-    }
-    return c;
-}
-
-bool ExtractCanonicalLowCardDictOnGpu(ExecRuntimeState &state, const ExecNode &agg_node,
-                                      const DeviceColumn &src_col, bool is_bare,
-                                      DeviceColumn &td_out) {
-    static const uint32_t kMaxCard = 65536u;
-    if (src_col.dtype != TENZZA_DTYPE_VARCHAR || src_col.row_count == 0ULL) return false;
-    if (src_col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
-        if (src_col.dict_cardinality == 0u || src_col.dict_cardinality > kMaxCard ||
-            src_col.DictCodesPtr() == nullptr) return false;
-        td_out = ShareColumn(src_col);
-        if (!td_out.dict_is_canonical || !td_out.dict_valid_bits.Empty() ||
-            td_out.dict_codes.Empty() ||
-            (td_out.valid_bits.Empty() && td_out.borrowed_valid_bits != nullptr)) {
-            td_out.dict_is_canonical = false;
-            td_out = CanonicalizeTransientDictOnGpu(td_out, state.device_id);
-        }
-        return td_out.IsTransientDict() && !td_out.dict_codes.Empty() &&
-               td_out.dict_cardinality > 0u && td_out.dict_cardinality <= kMaxCard;
-    }
-    if (src_col.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_REF &&
-        src_col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF) return false;
-    const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
-    if (!sapi.HasTransientDictApi()) return false;
-    if (src_col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
-        bool verified_low_card = false;
-#ifdef TENZZA_PACKED_VARCHAR_130
-        const ExecNode *sc = (!agg_node.children.empty()) ? agg_node.children[0].get() : nullptr;
-        for (int h = 0; sc != nullptr && h < 16 &&
-                        (sc->kind == ExecNodeKind::PROJECTION || sc->kind == ExecNodeKind::FILTER);
-             ++h) {
-            sc = sc->children.empty() ? nullptr : sc->children[0].get();
-        }
-        StoreScanSource src;
-        if (sc != nullptr && sc->kind == ExecNodeKind::SEQ_SCAN &&
-            TryResolveStoreScanSource(state, *sc, src) && src.tz &&
-            src_col.ref_col_idx < src.tz->num_cols()) {
-            const uint32_t nrgs = src.tz->rg_count();
-            uint64_t sum_ents = 0ULL;
-            uint64_t max_ents = 0ULL;
-            bool all_dict = (nrgs > 0u);
-            for (uint32_t rg = 0u; all_dict && rg < nrgs; ++rg) {
-                const TzdbChunkDesc &cd = src.tz->chunk(src_col.ref_col_idx, rg);
-                if (cd.row_count == 0u) continue;
-                if (cd.inner_codec != TZDB_INNER_VARCHAR_CONSTANT &&
-                    cd.inner_codec != TZDB_INNER_VARCHAR_SORTED_FC_DICT &&
-                    cd.inner_codec != TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
-                    all_dict = false;
-                    break;
-                }
-                const uint64_t de = (cd.zone_map.distinct_count > 0ULL)
-                                        ? cd.zone_map.distinct_count
-                                        : static_cast<uint64_t>(cd.extra_u32_0);
-                max_ents = std::max<uint64_t>(max_ents, de);
-                sum_ents += de;
-            }
-            if (!all_dict || max_ents > kMaxCard || sum_ents > 262144ULL) return false;
-            verified_low_card = true;
-        }
-#endif
-        if (is_bare && !verified_low_card) return false;
-    }
-    TenzzaTransientDictOpDesc id_op;
-    std::memset(&id_op, 0, sizeof(id_op));
-    id_op.op_kind = static_cast<uint8_t>(TENZZA_TDICT_OP_IDENTITY);
-    const TenzzaColumnView src_view = src_col.MakeViewAllowIndexed();
-    TenzzaColumnView dst_view;
-    std::memset(&dst_view, 0, sizeof(dst_view));
-    uint8_t owns_codes = 0u;
-    if (sapi.expr_eval_transient_dict_string(&src_view, &id_op, 1u, 1u, &dst_view, &owns_codes,
-                                             state.device_id) != TENZZA_EXPR_OK) return false;
-    DeviceColumn dst;
-    dst.logical_type = src_col.logical_type;
-    dst.dtype = TENZZA_DTYPE_VARCHAR;
-    dst.row_count = (dst_view.row_count > 0ULL) ? dst_view.row_count : src_col.row_count;
-    dst.byte_count = dst_view.byte_count;
-    dst.has_nulls = (dst_view.has_nulls != 0u);
-    dst.device_id = state.device_id;
-    dst.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
-    dst.dict_cardinality = dst_view.dict_cardinality;
-    dst.dict_is_canonical = (dst_view.dict_is_canonical != 0u);
-    dst.dict_is_sorted_lex = (dst_view.dict_is_sorted_lex != 0u);
-    const uint64_t card64 = static_cast<uint64_t>(dst_view.dict_cardinality);
-    if (dst_view.d_data != nullptr)
-        dst.data = DeviceBuffer::Adopt(
-            dst_view.d_data, std::max<uint64_t>(16ULL, dst_view.byte_count), state.device_id);
-    if (dst_view.d_offs != nullptr)
-        dst.offsets = DeviceBuffer::Adopt(
-            dst_view.d_offs, (card64 + 1ULL) * sizeof(uint32_t), state.device_id);
-    if (dst_view.d_lens != nullptr && card64 > 0ULL)
-        dst.lengths = DeviceBuffer::Adopt(
-            dst_view.d_lens, card64 * sizeof(uint32_t), state.device_id);
-    if (dst_view.d_dict_valid_bits != nullptr && card64 > 0ULL)
-        dst.dict_valid_bits = DeviceBuffer::Adopt(
-            const_cast<uint64_t *>(dst_view.d_dict_valid_bits),
-            BitmaskWordCount(card64) * sizeof(uint64_t), state.device_id);
-    if (dst_view.d_dict_codes != nullptr) {
-        if (owns_codes != 0u)
-            dst.dict_codes = DeviceBuffer::Adopt(
-                const_cast<uint32_t *>(dst_view.d_dict_codes),
-                dst.row_count * sizeof(uint32_t), state.device_id);
-        else
-            dst.borrowed_dict_codes = dst_view.d_dict_codes;
-    }
-    if (dst_view.d_valid_bits != nullptr) {
-        if (dst_view.d_valid_bits == src_view.d_valid_bits) {
-            dst.valid_bits = src_col.valid_bits.Share();
-            dst.borrowed_valid_bits = src_col.borrowed_valid_bits;
-        } else {
-            dst.valid_bits = DeviceBuffer::Adopt(
-                dst_view.d_valid_bits, BitmaskWordCount(dst.row_count) * sizeof(uint64_t),
-                state.device_id);
-        }
-    }
-    if (dst.dict_cardinality == 0u || dst.dict_cardinality > kMaxCard || dst.dict_codes.Empty())
-        return false;
-    td_out = std::move(dst);
-    return true;
-}
-
 } // namespace
 
 namespace ops_detail {
-
-DeviceColumn BuildMappedDictCodesOnGpu(ExecRuntimeState &state, const DeviceColumn &u32_codes,
-                                       uint32_t limit_u32, int32_t fallback_val, bool out_i32);
-
-bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td,
-                                        DeviceColumn &u32_key_out, DeviceColumn &dict_values_out,
-                                        uint32_t &dict_card_out, bool &has_restore_out);
-
-bool TryLiftDictGroupKeyOnGpu(ExecRuntimeState &state, const ExecNode &agg_node,
-                              const DeviceTable &input, const Expression &ke,
-                              DeviceColumn &key_col_out, DeviceColumn &dict_values_out,
-                              uint32_t &dict_card_out, bool &has_restore_out) {
-    has_restore_out = false;
-    dict_card_out = 0u;
-    if (ke.IsVolatile() || ke.HasSubquery() || ExprContainsErrorFunction(ke)) return false;
-    std::unordered_set<uint64_t> binds;
-    std::unordered_set<idx_t> refs;
-    bool bad = false;
-    if (!CollectExprRefsRecursive(ke, binds, refs, bad) || bad) return false;
-    size_t c_slot = std::numeric_limits<size_t>::max();
-    for (std::unordered_set<uint64_t>::const_iterator it = binds.begin(); it != binds.end(); ++it) {
-        size_t found = std::numeric_limits<size_t>::max();
-        for (size_t i = 0u; i < input.bindings.size() && i < input.columns.size(); ++i) {
-            if (PackBindingKey(input.bindings[i]) == *it) { found = i; break; }
-        }
-        if (found == std::numeric_limits<size_t>::max()) return false;
-        if (c_slot == std::numeric_limits<size_t>::max()) c_slot = found;
-        else if (c_slot != found) return false;
-    }
-    for (std::unordered_set<idx_t>::const_iterator it = refs.begin(); it != refs.end(); ++it) {
-        if (*it >= input.columns.size()) return false;
-        if (c_slot == std::numeric_limits<size_t>::max()) c_slot = static_cast<size_t>(*it);
-        else if (c_slot != static_cast<size_t>(*it)) return false;
-    }
-    if (c_slot >= input.columns.size()) return false;
-    const DeviceColumn &src_col = input.columns[c_slot];
-    if (src_col.dtype != TENZZA_DTYPE_VARCHAR || src_col.row_count != input.row_count) return false;
-    const bool is_bare = IsBareColumnOrBoundRef(ke) && (ke.return_type == src_col.logical_type);
-    DeviceColumn src_dict;
-    if (!ExtractCanonicalLowCardDictOnGpu(state, agg_node, src_col, is_bare, src_dict)) return false;
-    if (is_bare) {
-        return LiftCanonicalTransientDictToU32Key(state, std::move(src_dict), key_col_out,
-                                                  dict_values_out, dict_card_out, has_restore_out);
-    }
-    const uint32_t d_cnt = src_dict.dict_cardinality;
-    const bool src_has_nulls = src_dict.has_nulls;
-    DeviceColumn dict_flat;
-    dict_flat.logical_type = src_dict.logical_type;
-    dict_flat.dtype = TENZZA_DTYPE_VARCHAR;
-    dict_flat.row_count = d_cnt;
-    dict_flat.byte_count = src_dict.byte_count;
-    dict_flat.device_id = state.device_id;
-    dict_flat.storage_kind = TENZZA_STORAGE_FLAT;
-    dict_flat.data = src_dict.data.Share();
-    dict_flat.offsets = src_dict.offsets.Share();
-    dict_flat.lengths = src_dict.lengths.Share();
-    if (src_has_nulls) {
-        std::vector<int32_t> h_ids(static_cast<size_t>(d_cnt) + 1u);
-        for (uint32_t i = 0u; i < d_cnt; ++i) h_ids[i] = static_cast<int32_t>(i);
-        h_ids[d_cnt] = -1;
-        DeviceBuffer d_ids(h_ids.size() * sizeof(int32_t), state.device_id);
-        d_ids.CopyFromHost(&h_ids[0], h_ids.size() * sizeof(int32_t));
-        dict_flat = GatherColumn(dict_flat, d_ids.As<int32_t>(), h_ids.size(), true,
-                                 state.device_id);
-    }
-    const uint64_t d_ext = dict_flat.row_count;
-    DeviceTable tiny_tbl;
-    tiny_tbl.row_count = d_ext;
-    tiny_tbl.device_id = state.device_id;
-    tiny_tbl.bindings = input.bindings;
-    tiny_tbl.columns.resize(input.columns.size());
-    for (size_t i = 0u; i < input.columns.size(); ++i) {
-        if (i == c_slot) {
-            tiny_tbl.columns[i] = std::move(dict_flat);
-        } else {
-            tiny_tbl.columns[i].logical_type = input.columns[i].logical_type;
-            tiny_tbl.columns[i].dtype = input.columns[i].dtype;
-            tiny_tbl.columns[i].row_count = d_ext;
-            tiny_tbl.columns[i].device_id = state.device_id;
-        }
-    }
-    DeviceColumn eval_dict;
-    try {
-        eval_dict = EvaluateExprOnGpu(state, tiny_tbl, ke, ExprLoweringSite::GROUP_BY_KEY);
-    } catch (const Exception &) {
-        return false;
-    }
-    if (eval_dict.IsNativeNested() || eval_dict.row_count != d_ext) return false;
-    if (eval_dict.IsStoreRef() || eval_dict.IsTransientDict()) {
-        EnsureFlatOnGpu(eval_dict, state.device_id);
-    }
-    bool null_maps_to_null = true;
-    if (src_has_nulls) {
-        if (!eval_dict.has_nulls || eval_dict.valid_bits.Empty()) {
-            null_maps_to_null = false;
-        } else {
-            std::vector<uint64_t> h_vb(BitmaskWordCount(d_ext), 0ULL);
-            eval_dict.valid_bits.CopyToHost(&h_vb[0], h_vb.size() * sizeof(uint64_t));
-            null_maps_to_null = (((h_vb[d_cnt >> 6] >> (d_cnt & 63u)) & 1ULL) == 0ULL);
-        }
-    }
-    DeviceColumn src_u32 = WrapDictCodesAsU32(src_dict, true);
-    if (eval_dict.dtype != TENZZA_DTYPE_VARCHAR) {
-        if (!src_has_nulls) {
-            key_col_out = GatherColumn(eval_dict, src_dict.dict_codes.As<int32_t>(),
-                                       input.row_count, false, state.device_id);
-        } else {
-            DeviceColumn idx_i32 = BuildMappedDictCodesOnGpu(
-                state, src_u32, d_cnt, null_maps_to_null ? -1 : static_cast<int32_t>(d_cnt), true);
-            key_col_out = GatherColumn(eval_dict, idx_i32.data.As<int32_t>(), input.row_count,
-                                       null_maps_to_null, state.device_id);
-        }
-        return true;
-    }
-    DeviceColumn tmp_td;
-    tmp_td.logical_type = eval_dict.logical_type;
-    tmp_td.dtype = TENZZA_DTYPE_VARCHAR;
-    tmp_td.row_count = input.row_count;
-    tmp_td.byte_count = eval_dict.byte_count;
-    tmp_td.device_id = state.device_id;
-    tmp_td.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
-    tmp_td.dict_is_canonical = false;
-    tmp_td.data = eval_dict.data.Share();
-    tmp_td.offsets = eval_dict.offsets.Share();
-    tmp_td.lengths = eval_dict.lengths.Share();
-    if (eval_dict.has_nulls && !eval_dict.valid_bits.Empty()) {
-        tmp_td.dict_valid_bits = eval_dict.valid_bits.Share();
-    }
-    if (src_has_nulls && !null_maps_to_null) {
-        DeviceColumn mapped = BuildMappedDictCodesOnGpu(
-            state, src_u32, d_cnt, static_cast<int32_t>(d_cnt), false);
-        tmp_td.dict_cardinality = d_cnt + 1u;
-        tmp_td.dict_codes = mapped.data.Share();
-        tmp_td.has_nulls = eval_dict.has_nulls;
-    } else {
-        tmp_td.dict_cardinality = d_cnt;
-        tmp_td.dict_codes = src_dict.dict_codes.Share();
-        tmp_td.valid_bits = src_dict.valid_bits.Share();
-        tmp_td.has_nulls = src_dict.has_nulls || eval_dict.has_nulls;
-    }
-    return LiftCanonicalTransientDictToU32Key(state, std::move(tmp_td), key_col_out,
-                                              dict_values_out, dict_card_out, has_restore_out);
-}
 
 // Single-pass F1/F2 inline E3 bytecode fusion over `[PROJECTION]* -> [FILTER]? -> base_node`
 // (both resident GpuColumnStore / `.tzdb` scans and generic GPU child tables), passing fixed-width
@@ -908,6 +612,7 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     items.reserve(eff_num_aggs);
     bool any_distinct = false;
     bool any_var = false;
+    bool any_checked_i128_agg = false;
     if (synthetic_count) {
         PreparedAggItem dummy;
         dummy.agg_op = TENZZA_AGG_OP_COUNT_STAR;
@@ -945,12 +650,16 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                     any_distinct = true;
                 }
             } else if (lname == "sum" || lname == "sum_no_overflow") {
-                if (is_distinct) {
+                if (is_distinct || agg.children.empty() || !agg.children[0]) {
                     return false;
                 }
                 item.has_value_col = true;
-                if (agg.return_type.id() == LogicalTypeId::DOUBLE ||
-                    agg.return_type.id() == LogicalTypeId::FLOAT) {
+                if (IsCheckedWideAggInputType(agg.children[0]->return_type)) {
+                    item.agg_op = TENZZA_AGG_OP_SUM_CHECKED_I128;
+                    item.kernel_out_dtype = TENZZA_DTYPE_I128;
+                    any_checked_i128_agg = true;
+                } else if (agg.return_type.id() == LogicalTypeId::DOUBLE ||
+                           agg.return_type.id() == LogicalTypeId::FLOAT) {
                     item.agg_op = TENZZA_AGG_OP_SUM_F64;
                     item.kernel_out_dtype = TENZZA_DTYPE_F64;
                 } else {
@@ -958,19 +667,33 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                     item.kernel_out_dtype = TENZZA_DTYPE_I128;
                 }
             } else if (lname == "avg") {
-                if (is_distinct) {
+                if (is_distinct || agg.children.empty() || !agg.children[0] ||
+                    agg.return_type.id() != LogicalTypeId::DOUBLE) {
                     return false;
                 }
-                item.agg_op = TENZZA_AGG_OP_AVG;
                 item.has_value_col = true;
                 item.kernel_out_dtype = TENZZA_DTYPE_F64;
+                if (IsCheckedWideAggInputType(agg.children[0]->return_type)) {
+                    item.agg_op = TENZZA_AGG_OP_AVG_CHECKED_I128;
+                    any_checked_i128_agg = true;
+                } else {
+                    item.agg_op = TENZZA_AGG_OP_AVG;
+                }
             } else if (lname == "min") {
+                if (agg.children.empty() || !agg.children[0] ||
+                    agg.children[0]->return_type.id() == LogicalTypeId::INTERVAL) {
+                    return false;
+                }
                 item.agg_op = TENZZA_AGG_OP_MIN;
                 item.has_value_col = true;
                 if (!TryMapLogicalTypeToBridgeDType(agg.return_type, item.kernel_out_dtype)) {
                     return false;
                 }
             } else if (lname == "max") {
+                if (agg.children.empty() || !agg.children[0] ||
+                    agg.children[0]->return_type.id() == LogicalTypeId::INTERVAL) {
+                    return false;
+                }
                 item.agg_op = TENZZA_AGG_OP_MAX;
                 item.has_value_col = true;
                 if (!TryMapLogicalTypeToBridgeDType(agg.return_type, item.kernel_out_dtype)) {
@@ -1011,7 +734,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 const LogicalType &val_ltype = agg.children[0]->return_type;
                 if (val_ltype.id() == LogicalTypeId::DECIMAL) {
                     const uint8_t dec_s = DecimalType::GetScale(val_ltype);
-                    if (item.agg_op == TENZZA_AGG_OP_AVG && dec_s > 0u) {
+                    if ((item.agg_op == TENZZA_AGG_OP_AVG ||
+                         item.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) && dec_s > 0u) {
                         item.decimal_post_scale = dec_s;
                     } else if ((item.agg_op == TENZZA_AGG_OP_SUM_F64 ||
                                 item.agg_op == TENZZA_AGG_OP_VAR_SAMP ||
@@ -1027,112 +751,19 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         }
     }
 
-    // Peel arbitrary-depth trivial PROJECTION chains (<= 64 total, <= 4 non-trivial) and
-    // stacked FILTER* nodes below AGGREGATE so stacked projections never fragment GPU fusion.
-    std::vector<const ExecNode *> proj_chain;
-    size_t non_trivial_projs = 0u;
-    const ExecNode *cur = node.children[0].get();
-    while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION && proj_chain.size() < 64u) {
-        if (cur->children.size() != 1u || !cur->children[0] ||
-            cur->expressions.size() != cur->output_bindings.size()) {
-            return false;
-        }
-        const bool trivial_proj = IsTrivialProjNodeForFuse(*cur);
-        if (!trivial_proj && non_trivial_projs >= 4u) {
-            break;
-        }
-        for (size_t i = 0u; i < cur->expressions.size(); ++i) {
-            if (!cur->expressions[i]) {
-                return false;
-            }
-            CheckNonBinaryCollationOrThrow(*cur->expressions[i]);
-            if (cur->expressions[i]->IsVolatile() || cur->expressions[i]->HasSubquery() ||
-                ExprContainsErrorFunction(*cur->expressions[i])) {
-                return false;
-            }
-        }
-        if (!trivial_proj) {
-            ++non_trivial_projs;
-        }
-        proj_chain.push_back(cur);
-        cur = cur->children[0].get();
-    }
-
-    std::vector<const ExecNode *> mid_filters;
-    while (cur != nullptr && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
-           cur->children[0] && mid_filters.size() < 8u) {
-        if (!mid_filters.empty() &&
-            (!mid_filters.back()->projection_map.empty() || !cur->projection_map.empty())) {
-            break;
-        }
-        for (size_t i = 0u; i < cur->expressions.size(); ++i) {
-            if (!cur->expressions[i]) {
-                return false;
-            }
-            CheckNonBinaryCollationOrThrow(*cur->expressions[i]);
-            if (cur->expressions[i]->IsVolatile() || cur->expressions[i]->HasSubquery() ||
-                ExprContainsErrorFunction(*cur->expressions[i])) {
-                return false;
-            }
-        }
-        mid_filters.push_back(cur);
-        cur = cur->children[0].get();
-    }
-    const ExecNode *mid_filter = mid_filters.empty() ? nullptr : mid_filters[0];
-    if (!cur) {
+    // Peel arbitrary interleaved `(PROJECTION | FILTER)*` chains below AGGREGATE
+    // (including `PROJ -> FILTER -> PROJ -> JOIN` patterns) while preserving CanThrow safety.
+    PeeledProjFilterChain peeled;
+    if (!PeelInterleavedProjFilterChain(node, items, synthetic_count, peeled)) {
         return false;
     }
-    const ExecNode *base_node = cur;
-
-    // Inline group key & aggregate input expressions backwards through `proj_chain`.
-    vector<unique_ptr<Expression>> inlined_keys;
-    inlined_keys.reserve(num_keys);
-    for (size_t k = 0u; k < num_keys; ++k) {
-        inlined_keys.push_back(node.groups[k]->Copy());
-    }
-    vector<unique_ptr<Expression>> inlined_aggs;
-    inlined_aggs.resize(eff_num_aggs);
-    if (!synthetic_count) {
-        for (size_t a = 0u; a < num_aggs; ++a) {
-            if (items[a].has_value_col) {
-                const BoundAggregateExpression &agg =
-                    node.expressions[a]->Cast<BoundAggregateExpression>();
-                inlined_aggs[a] = agg.children[0]->Copy();
-            }
-        }
-    }
-
-    for (size_t p = 0u; p < proj_chain.size(); ++p) {
-        const ExecNode &pn = *proj_chain[p];
-        std::unordered_map<uint64_t, size_t> bind_to_slot;
-        bind_to_slot.reserve(pn.output_bindings.size());
-        for (size_t i = 0u; i < pn.output_bindings.size(); ++i) {
-            bind_to_slot[PackBindingKey(pn.output_bindings[i])] = i;
-        }
-        std::vector<uint8_t> used_slots(pn.expressions.size(), 0u);
-        for (size_t k = 0u; k < num_keys; ++k) {
-            size_t budget = 64u;
-            if (!SubstituteSingleProjLayerForInline(inlined_keys[k], pn, bind_to_slot, used_slots,
-                                                    budget)) {
-                return false;
-            }
-        }
-        for (size_t a = 0u; a < eff_num_aggs; ++a) {
-            if (inlined_aggs[a]) {
-                size_t budget = 64u;
-                if (!SubstituteSingleProjLayerForInline(inlined_aggs[a], pn, bind_to_slot,
-                                                        used_slots, budget)) {
-                    return false;
-                }
-            }
-        }
-        // Never skip a throwing expression from an unreferenced projection slot.
-        for (size_t s = 0u; s < pn.expressions.size(); ++s) {
-            if (used_slots[s] == 0u && pn.expressions[s]->CanThrow()) {
-                return false;
-            }
-        }
-    }
+    const std::vector<const ExecNode *> &proj_chain = peeled.proj_chain;
+    const std::vector<const ExecNode *> &mid_filters = peeled.mid_filters;
+    const ExecNode *mid_filter = mid_filters.empty() ? nullptr : mid_filters[0];
+    const ExecNode *base_node = peeled.base_node;
+    vector<unique_ptr<Expression>> &inlined_keys = peeled.inlined_keys;
+    vector<unique_ptr<Expression>> &inlined_aggs = peeled.inlined_aggs;
+    vector<unique_ptr<Expression>> &peeled_preds = peeled.peeled_preds;
 
     // Build compact base column schema + predicates + rewritten expressions for either:
     //  Path A: resident GpuColumnStore / `.tzdb` SEQ_SCAN (zero-copy store refs, ZoneMap-aware)
@@ -1292,47 +923,28 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             return true;
         };
 
-        // 3. Stacked FILTER* node expressions (evaluated BEFORE mid_filter->projection_map).
-        for (size_t fi = 0u; fi < mid_filters.size(); ++fi) {
-            const ExecNode *mf = mid_filters[fi];
-            for (size_t i = 0u; i < mf->expressions.size(); ++i) {
-                unique_ptr<Expression> cp = mf->expressions[i]->Copy();
-                if (!RewriteExprRefsToCompactSlots(cp, scan_bind_to_idx, scan_out_specs.size(),
-                                                   nullptr, alloc_store_scan_slot)) {
-                    return false;
-                }
-                all_preds.push_back(std::move(cp));
+        // 3. Peeled interleaved FILTER expressions (already substituted & remapped to scan space).
+        for (size_t pi = 0u; pi < peeled_preds.size(); ++pi) {
+            unique_ptr<Expression> cp = peeled_preds[pi]->Copy();
+            if (!RewriteExprRefsToCompactSlots(cp, scan_bind_to_idx, scan_out_specs.size(),
+                                               nullptr, alloc_store_scan_slot)) {
+                return false;
             }
+            all_preds.push_back(std::move(cp));
         }
 
-        // 4. Rewrite inlined keys & agg inputs to compact store slots (honoring mid_filter->projection_map).
-        std::unordered_map<uint64_t, size_t> post_filter_bind_to_idx;
-        const std::vector<idx_t> *filter_pmap = nullptr;
-        if (mid_filter != nullptr) {
-            filter_pmap = &mid_filter->projection_map;
-            post_filter_bind_to_idx.reserve(mid_filter->output_bindings.size());
-            for (size_t i = 0u; i < mid_filter->output_bindings.size(); ++i) {
-                post_filter_bind_to_idx[PackBindingKey(mid_filter->output_bindings[i])] = i;
-            }
-        } else {
-            post_filter_bind_to_idx = scan_bind_to_idx;
-        }
-        const size_t post_filter_cols =
-            (mid_filter != nullptr && !mid_filter->projection_map.empty())
-                ? mid_filter->projection_map.size()
-                : scan_out_specs.size();
-
+        // 4. Rewrite inlined keys & agg inputs to compact store slots.
         for (size_t k = 0u; k < num_keys; ++k) {
-            if (!RewriteExprRefsToCompactSlots(inlined_keys[k], post_filter_bind_to_idx,
-                                               post_filter_cols, filter_pmap,
+            if (!RewriteExprRefsToCompactSlots(inlined_keys[k], scan_bind_to_idx,
+                                               scan_out_specs.size(), nullptr,
                                                alloc_store_scan_slot)) {
                 return false;
             }
         }
         for (size_t a = 0u; a < eff_num_aggs; ++a) {
             if (inlined_aggs[a] &&
-                !RewriteExprRefsToCompactSlots(inlined_aggs[a], post_filter_bind_to_idx,
-                                               post_filter_cols, filter_pmap,
+                !RewriteExprRefsToCompactSlots(inlined_aggs[a], scan_bind_to_idx,
+                                               scan_out_specs.size(), nullptr,
                                                alloc_store_scan_slot)) {
                 return false;
             }
@@ -1372,46 +984,26 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         for (size_t i = 0u; i < base_node->output_bindings.size(); ++i) {
             base_bind_to_idx[PackBindingKey(base_node->output_bindings[i])] = i;
         }
-        for (size_t fi = 0u; fi < mid_filters.size(); ++fi) {
-            const ExecNode *mf = mid_filters[fi];
-            for (size_t i = 0u; i < mf->expressions.size(); ++i) {
-                unique_ptr<Expression> cp = mf->expressions[i]->Copy();
-                if (!RewriteExprRefsToCompactSlots(cp, base_bind_to_idx,
-                                                   base_node->output_types.size(), nullptr,
-                                                   alloc_generic_slot)) {
-                    return false;
-                }
-                all_preds.push_back(std::move(cp));
+        for (size_t pi = 0u; pi < peeled_preds.size(); ++pi) {
+            unique_ptr<Expression> cp = peeled_preds[pi]->Copy();
+            if (!RewriteExprRefsToCompactSlots(cp, base_bind_to_idx,
+                                               base_node->output_types.size(), nullptr,
+                                               alloc_generic_slot)) {
+                return false;
             }
+            all_preds.push_back(std::move(cp));
         }
-
-        std::unordered_map<uint64_t, size_t> post_filter_bind_to_idx;
-        const std::vector<idx_t> *filter_pmap = nullptr;
-        if (mid_filter != nullptr) {
-            filter_pmap = &mid_filter->projection_map;
-            post_filter_bind_to_idx.reserve(mid_filter->output_bindings.size());
-            for (size_t i = 0u; i < mid_filter->output_bindings.size(); ++i) {
-                post_filter_bind_to_idx[PackBindingKey(mid_filter->output_bindings[i])] = i;
-            }
-        } else {
-            post_filter_bind_to_idx = base_bind_to_idx;
-        }
-        const size_t post_filter_cols =
-            (mid_filter != nullptr && !mid_filter->projection_map.empty())
-                ? mid_filter->projection_map.size()
-                : base_node->output_types.size();
-
         for (size_t k = 0u; k < num_keys; ++k) {
-            if (!RewriteExprRefsToCompactSlots(inlined_keys[k], post_filter_bind_to_idx,
-                                               post_filter_cols, filter_pmap,
+            if (!RewriteExprRefsToCompactSlots(inlined_keys[k], base_bind_to_idx,
+                                               base_node->output_types.size(), nullptr,
                                                alloc_generic_slot)) {
                 return false;
             }
         }
         for (size_t a = 0u; a < eff_num_aggs; ++a) {
             if (inlined_aggs[a] &&
-                !RewriteExprRefsToCompactSlots(inlined_aggs[a], post_filter_bind_to_idx,
-                                               post_filter_cols, filter_pmap,
+                !RewriteExprRefsToCompactSlots(inlined_aggs[a], base_bind_to_idx,
+                                               base_node->output_types.size(), nullptr,
                                                alloc_generic_slot)) {
                 return false;
             }
@@ -1428,7 +1020,7 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     if (!all_preds.empty()) {
         bool all_e3_safe = true;
         for (size_t i = 0u; i < all_preds.size(); ++i) {
-            if (!all_preds[i] || !IsInlineE3ExprSafe(*all_preds[i])) {
+            if (!all_preds[i] || !IsInlineE3ExprSafe(*all_preds[i], /*allow_i128=*/true)) {
                 all_e3_safe = false;
                 break;
             }
@@ -1441,13 +1033,15 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             fopts.external_input_types = base_types;
             LoweredExprProgram lowered_f = ExprProgramLowerer::LowerConjunction(all_preds, fopts);
             lowered_ok = ValidateLoweredInlineE3Program(lowered_f, base_types, LogicalType::BOOLEAN,
-                                                        /*require_bool_out=*/true, filter_prog);
+                                                        /*require_bool_out=*/true, filter_prog,
+                                                        /*allow_i128=*/true);
         }
         if (!lowered_ok) {
-            if (use_store_scan && mid_filters.size() <= 1u) {
+            if (!peeled.has_proj_below_filter && use_store_scan && mid_filters.size() <= 1u) {
                 deferred_non_e3_store_filter = true;
                 filter_prog = InlineE3SlotProgram();
-            } else if (!proj_chain.empty() && mid_filter != nullptr) {
+            } else if (!peeled.has_proj_below_filter && !proj_chain.empty() &&
+                       mid_filters.size() == 1u && mid_filter != nullptr) {
                 deferred_non_e3_generic_filter = true;
                 filter_prog = InlineE3SlotProgram();
             } else {
@@ -1462,6 +1056,7 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     std::vector<InlineE3SlotProgram> key_progs(num_keys);
     std::vector<InlineE3SlotProgram> deferred_compress_progs(num_keys);
     std::vector<idx_t> plain_key_slots(num_keys, 0);
+    std::vector<uint8_t> key_is_plain(num_keys, 0u);
     bool any_inline_key = false;
     bool any_deferred_compress_key = false;
     bool all_keys_f2_fixed64 = (num_keys >= 1u && num_keys <= 8u);
@@ -1472,12 +1067,42 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             const BoundReferenceExpression &br = ke.Cast<BoundReferenceExpression>();
             if (br.index < base_types.size() && base_types[br.index] == br.return_type) {
                 plain_key_slots[k] = br.index;
+                key_is_plain[k] = 1u;
                 TenzzaDType kdt = TENZZA_DTYPE_I64;
-                if (!TryMapLogicalTypeToBridgeDType(br.return_type, kdt) ||
-                    !IsInlineE3Fixed64DType(kdt)) {
+                if (!TryMapLogicalTypeToBridgeDType(br.return_type, kdt)) {
                     all_keys_f2_fixed64 = false;
-                } else {
+                } else if (IsInlineE3Fixed64DType(kdt)) {
                     total_f2_key_bits += InlineFixedKeyRawBits(kdt);
+                } else if (kdt == TENZZA_DTYPE_VARCHAR) {
+                    bool is_e5_dict_key = false;
+#ifdef TENZZA_PACKED_VARCHAR_130
+                    if (use_store_scan && br.index < base_store_specs.size() &&
+                        store_src.store != nullptr) {
+                        const StoreColSpec &sp = base_store_specs[br.index];
+                        const TenzzaColKey ck{store_src.table_hash, store_src.total_rows,
+                                              sp.cidx, 0u};
+                        if (store_src.store->has_col(ck) == TENZZA_COL_VARCHAR_DICT) {
+                            is_e5_dict_key = true;
+                        }
+                    }
+#endif
+                    if (!use_store_scan && br.index < generic_base_col_indices.size()) {
+                        const size_t src_c = generic_base_col_indices[br.index];
+                        if ((src_c < 64u &&
+                             (base_node->opt_dict_output_mask & (1ULL << src_c)) != 0ULL) ||
+                            base_node->kind == ExecNodeKind::SEQ_SCAN ||
+                            base_node->kind == ExecNodeKind::PROJECTION ||
+                            base_node->kind == ExecNodeKind::FILTER) {
+                            is_e5_dict_key = true;
+                        }
+                    }
+                    if (is_e5_dict_key) {
+                        total_f2_key_bits += 32u;
+                    } else {
+                        all_keys_f2_fixed64 = false;
+                    }
+                } else {
+                    all_keys_f2_fixed64 = false;
                 }
                 continue;
             }
@@ -1637,7 +1262,6 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     bool any_inline_agg = false;
     bool any_val_transform_agg = false;
     bool any_varchar_plain_agg = false;
-    bool any_i128_mm_agg = false;
     bool any_inline_distinct = false;
     const vector<ColumnBinding> empty_vlen_bindings;
     for (size_t a = 0u; a < eff_num_aggs; ++a) {
@@ -1650,14 +1274,9 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             if (br.index < base_types.size() && base_types[br.index] == br.return_type) {
                 plain_agg_slots[a] = br.index;
                 TenzzaDType adt = TENZZA_DTYPE_I64;
-                if (TryMapLogicalTypeToBridgeDType(br.return_type, adt)) {
-                    if (adt == TENZZA_DTYPE_VARCHAR) {
-                        any_varchar_plain_agg = true;
-                    } else if (adt == TENZZA_DTYPE_I128 &&
-                               (items[a].agg_op == TENZZA_AGG_OP_MIN ||
-                                items[a].agg_op == TENZZA_AGG_OP_MAX)) {
-                        any_i128_mm_agg = true;
-                    }
+                if (TryMapLogicalTypeToBridgeDType(br.return_type, adt) &&
+                    adt == TENZZA_DTYPE_VARCHAR) {
+                    any_varchar_plain_agg = true;
                 }
                 continue;
             }
@@ -1681,7 +1300,7 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 continue;
             }
         }
-        if (!IsInlineE3ExprSafe(ae)) {
+        if (!IsInlineE3ExprSafe(ae, /*allow_i128=*/true)) {
             return false;
         }
         ExprLoweringOptions aopts;
@@ -1690,7 +1309,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         aopts.external_input_types = base_types;
         LoweredExprProgram lowered_a = ExprProgramLowerer::LowerExpression(ae, aopts);
         if (!ValidateLoweredInlineE3Program(lowered_a, base_types, ae.return_type,
-                                            /*require_bool_out=*/false, agg_progs[a])) {
+                                            /*require_bool_out=*/false, agg_progs[a],
+                                            /*allow_i128=*/true)) {
             return false;
         }
         if (items[a].agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) {
@@ -1699,35 +1319,46 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         any_inline_agg = true;
     }
 
-    // Require at least one inline E3 expression, inline VARCHAR length transform, or deferred key.
-    if (!filter_prog.active && !any_inline_key && !any_inline_agg && !any_deferred_compress_key &&
-        !any_val_transform_agg) {
-        return false;
-    }
-
-    // Route strictly to proven fast native paths:
-    //  - Path F1 (ungrouped A0 single-pass register-fused)
-    //  - Path F2 (grouped 1..8 fixed keys <=128 packed bits, <=8 aggs, single-pass / N-key bit-packed)
-    //  - Path F2-TopK (low/medium-NDV grouped Top-K / LIMIT via F2 + tiny GPU SortV2)
-    //  - Path F-Bitmask / Deferred-A7 / Inline-Len (inline E3 filter -> bitmask with precomputed
-    //    popcnt & selective <25% compaction, direct zero-copy A7 with post-agg deferred key
-    //    compression, or direct zero-copy VARCHAR length val_transform without materialization)
     const bool has_limit = (override_opts != nullptr && override_opts->has_limit);
     const bool has_order_limit =
         has_limit && override_opts->order_by_agg_idx != std::numeric_limits<uint32_t>::max();
-    const bool can_f1 = (num_keys == 0u) && !any_distinct && !any_varchar_plain_agg &&
-                        (filter_prog.active || any_inline_agg || any_val_transform_agg);
+    size_t pre_sip_idx = 0u;
+    uint32_t pre_sip_col = 0u;
+    const bool has_sip_bloom_candidate =
+        !has_limit && num_keys > 0u &&
+        TryFindMatchingActiveSipBloom(state, node, base_node, use_store_scan,
+                                      generic_base_col_indices, key_is_plain, plain_key_slots,
+                                      base_types, nullptr, nullptr, pre_sip_idx, pre_sip_col);
+    const bool prefer_e5_whole_stage =
+        (node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_WHOLE_STAGE_E5_JIT) &&
+        !any_distinct && !any_var && !any_varchar_plain_agg;
+
+    // Require at least one inline E3/E5 expression, checked-I128 agg, live SIP bloom,
+    // inline VARCHAR length transform, deferred key, or E5 whole-stage boundary stamp.
+    if (!filter_prog.active && !any_inline_key && !any_inline_agg && !any_deferred_compress_key &&
+        !any_val_transform_agg && !any_checked_i128_agg && !has_sip_bloom_candidate &&
+        !prefer_e5_whole_stage) {
+        return false;
+    }
+
+    // Route strictly to proven fast native paths (E5 supports chunking >8 aggs, I128 MIN/MAX,
+    // checked-I128 SUM/AVG, DictCodeU32 group keys, and live SIP Bloom pushdown):
+    const bool can_f1 =
+        (num_keys == 0u) && !any_distinct && !any_varchar_plain_agg &&
+        (filter_prog.active || any_inline_agg || any_val_transform_agg || any_checked_i128_agg ||
+         prefer_e5_whole_stage);
     if (any_distinct && !has_limit && !filter_prog.active && !any_inline_key &&
         !state.disable_specializations && state.forced_variant.empty()) {
         return false;
     }
     const bool can_f2_shape = (num_keys >= 1u && num_keys <= 8u) && all_keys_f2_fixed64 &&
                               (num_keys <= 2u || total_f2_key_bits <= 128u) &&
-                              eff_num_aggs <= 8u && !any_var && !any_varchar_plain_agg &&
-                              !any_i128_mm_agg && !any_inline_distinct;
+                              eff_num_aggs <= TENZZA_AGG_MAX_AGGS && !any_var &&
+                              !any_varchar_plain_agg && !any_inline_distinct;
     const bool can_f2_direct =
         can_f2_shape && !has_limit &&
-        (filter_prog.active || any_inline_key || any_inline_agg || any_val_transform_agg);
+        (filter_prog.active || any_inline_key || any_inline_agg || any_val_transform_agg ||
+         any_checked_i128_agg || has_sip_bloom_candidate || prefer_e5_whole_stage);
     const bool can_a7_or_bitmask_only =
         ((num_keys > 0u) && (filter_prog.active || any_deferred_compress_key) && !any_inline_key &&
          !any_inline_agg) ||
@@ -1785,7 +1416,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         can_f2_shape && has_limit && state.forced_variant != "agg.a7_bloom_topk" &&
         (override_opts == nullptr || (override_opts->sec_tiebreak_flags & 0x01u) == 0u) &&
         f2_topk_ndv_ok &&
-        (filter_prog.active || any_inline_key || any_inline_agg);
+        (filter_prog.active || any_inline_key || any_inline_agg || any_checked_i128_agg ||
+         prefer_e5_whole_stage);
 
     if (!can_f1 && !can_f2_direct && !can_a7_or_bitmask_only && !can_val_transform_direct &&
         !can_f2_topk) {
@@ -2350,34 +1982,53 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     const bool has_any_fused_prog = filter_prog.active || any_inline_key || any_inline_agg;
     const TenzzaAggFusedExprInput *fused_ptr = has_any_fused_prog ? &fused_input : nullptr;
 
-    DeviceBuffer d_rep_row_ids;
+    E5FusedSipDispatchOptions e5_opts;
+    size_t matched_sip_idx = 0u;
+    uint32_t matched_sip_wcol = 0u;
+    const bool matched_sip =
+        !has_limit && num_keys > 0u &&
+        TryFindMatchingActiveSipBloom(state, node, base_node, use_store_scan,
+                                      generic_base_col_indices, key_is_plain, plain_key_slots,
+                                      base_types, &key_specs, &work_table, matched_sip_idx,
+                                      matched_sip_wcol);
+    if (matched_sip) {
+        e5_opts.sip_bloom_or_null = state.active_sip_blooms[matched_sip_idx].bloom;
+        e5_opts.sip_key_col_idx = matched_sip_wcol;
+        e5_opts.sip_only_entry =
+            !filter_prog.active && !any_inline_key && !any_inline_agg &&
+            !any_deferred_compress_key && !any_val_transform_agg && !any_checked_i128_agg &&
+            !prefer_e5_whole_stage;
+    }
+    e5_opts.prefer_e5_fused_api =
+        has_any_fused_prog || any_checked_i128_agg || prefer_e5_whole_stage || matched_sip;
+
     std::vector<DeviceColumn> out_key_cols;
     std::vector<DeviceColumn> out_agg_cols;
     TenzzaAggResultDesc res_desc;
     std::memset(&res_desc, 0, sizeof(res_desc));
 
     const bool has_any_filter = filter_prog.active || base_table.has_filter_bitmask;
+    bool sip_applied = false;
     bool agg_unsupported = false;
+    bool ran_ok = false;
     try {
-        RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
-                               out_agg_dtypes, out_agg_vcaps, variant_hint, true, &dispatch_opts,
-                               d_rep_row_ids, out_key_cols, out_agg_cols, res_desc, fused_ptr,
-                               has_any_fused_prog ? &fused_key_types : nullptr,
-                               has_any_fused_prog ? &fused_key_dtypes : nullptr,
-                               any_val_transform_agg ? &agg_unsupported : nullptr);
+        ran_ok = RunFusedE5AggWithRetry(
+            state, work_table, key_specs, agg_specs, out_agg_types, out_agg_dtypes,
+            out_agg_vcaps, variant_hint, &dispatch_opts, fused_ptr,
+            has_any_fused_prog ? &fused_key_types : nullptr,
+            has_any_fused_prog ? &fused_key_dtypes : nullptr, e5_opts, out_key_cols,
+            out_agg_cols, res_desc, &sip_applied, &agg_unsupported);
     } catch (const OutOfRangeException &) {
-        // In F1 (`num_keys == 0`) or whenever no key/agg expression could have run on a
-        // filtered-out row, overflow is guaranteed to be on a surviving row -> rethrow directly!
-        // In F2 with both a filter and key/agg expressions, a high-NDV internal fallback could
-        // evaluate expressions before masking; defer to compacted filter->agg which rethrows on
-        // surviving-row overflow and returns exact SQL results if only filtered-out rows overflowed.
         if (num_keys > 0u && has_any_filter && (any_inline_key || any_inline_agg)) {
             return false;
         }
         throw;
     }
-    if (agg_unsupported) {
+    if (!ran_ok || agg_unsupported) {
         return false;
+    }
+    if (matched_sip && sip_applied) {
+        state.active_sip_blooms[matched_sip_idx].applied = true;
     }
 
     DeviceTable out;
