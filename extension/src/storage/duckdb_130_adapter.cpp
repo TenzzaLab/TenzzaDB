@@ -947,12 +947,14 @@ void TestParquetEligibilityGuards(const std::string &tmp_dir) {
         ParquetEligibilityRequest r1;
         r1.file_paths.push_back("/tmp/a.parquet");
         r1.hive_partitioning = true;
-        CHECK_TRUE(!ParquetBindEligibilityCheck(r1, &reason), "hive_partitioning must fail");
+        CHECK_TRUE(ParquetBindEligibilityCheck(r1, &reason),
+                   "local hive_partitioning should succeed: " + reason);
 
         ParquetEligibilityRequest r2;
         r2.file_paths.push_back("/tmp/a.parquet");
         r2.union_by_name = true;
-        CHECK_TRUE(!ParquetBindEligibilityCheck(r2, &reason), "union_by_name must fail");
+        CHECK_TRUE(ParquetBindEligibilityCheck(r2, &reason),
+                   "local union_by_name should succeed: " + reason);
 
         ParquetEligibilityRequest r3;
         r3.file_paths.push_back("/tmp/a.parquet");
@@ -1065,7 +1067,8 @@ void TestParquetEligibilityGuards(const std::string &tmp_dir) {
                        "bad codec PinCompressedSegment must fail closed");
         }
 
-        // 5. BYTE_STREAM_SPLIT encoding
+        // 5. BYTE_STREAM_SPLIT encoding: eligible on fixed physical types (INT32/INT64/FLOAT/DOUBLE/FLBA),
+        //    strictly ineligible on BYTE_ARRAY.
         duckdb_parquet::FileMetaData bss_meta = base_meta;
         bss_meta.row_groups[0].columns[0].meta_data.encodings[0] =
             duckdb_parquet::Encoding::BYTE_STREAM_SPLIT;
@@ -1073,9 +1076,20 @@ void TestParquetEligibilityGuards(const std::string &tmp_dir) {
         WriteSyntheticParquet(bss_path, bss_meta, "PAR1");
         auto adbss = ParquetDirectAdapter::Open(bss_path, nullptr, &reason);
         CHECK_TRUE(adbss != nullptr, "BYTE_STREAM_SPLIT file opens");
-        CHECK_TRUE(!adbss->IsColumnEligible(0u, &reason), "BYTE_STREAM_SPLIT must be ineligible");
-        CHECK_TRUE(!adbss->PinCompressedSegment(0u, 0u, chunks, &reason),
-                   "BYTE_STREAM_SPLIT PinCompressedSegment must fail closed");
+        CHECK_TRUE(adbss->IsColumnEligible(0u, &reason),
+                   "BYTE_STREAM_SPLIT on INT32 should be eligible: " + reason);
+
+        duckdb_parquet::FileMetaData bss_ba_meta = bss_meta;
+        bss_ba_meta.schema[1].__set_type(duckdb_parquet::Type::BYTE_ARRAY);
+        bss_ba_meta.row_groups[0].columns[0].meta_data.type = duckdb_parquet::Type::BYTE_ARRAY;
+        const std::string bss_ba_path = tmp_dir + "/bss_byte_array.parquet";
+        WriteSyntheticParquet(bss_ba_path, bss_ba_meta, "PAR1");
+        auto adbss_ba = ParquetDirectAdapter::Open(bss_ba_path, nullptr, &reason);
+        CHECK_TRUE(adbss_ba != nullptr, "BYTE_STREAM_SPLIT BYTE_ARRAY file opens");
+        CHECK_TRUE(!adbss_ba->IsColumnEligible(0u, &reason),
+                   "BYTE_STREAM_SPLIT on BYTE_ARRAY must remain ineligible");
+        CHECK_TRUE(!adbss_ba->PinCompressedSegment(0u, 0u, chunks, &reason),
+                   "BYTE_STREAM_SPLIT BYTE_ARRAY PinCompressedSegment must fail closed");
     }
 
     std::cout << "[PASS] ParquetBindEligibilityCheck & fail-closed guards" << std::endl;

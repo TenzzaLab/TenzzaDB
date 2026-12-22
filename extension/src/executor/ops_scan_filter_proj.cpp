@@ -362,6 +362,13 @@ DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node) {
     }
 
     case ExecNodeKind::DIRECT_STORAGE_SCAN: {
+        DeviceTable gpu_resident_table;
+        DirectStorageScanTelemetry gpu_tel;
+        std::string gpu_err;
+        if (ScanDirectExternalStorageToDeviceTable(state, node, gpu_resident_table, &gpu_tel,
+                                                   &gpu_err)) {
+            return gpu_resident_table;
+        }
         vector<LogicalType> out_types = node.direct_storage.output_types;
         if (out_types.empty() && !node.output_types.empty()) {
             out_types = node.output_types;

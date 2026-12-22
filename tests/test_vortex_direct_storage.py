@@ -142,11 +142,11 @@ def test_read_vortex_matches_official_vortex_oracle_row_for_row(mode: str):
         assert agg[12] == summary["sum_bucket_id"]
         assert agg[13] == summary["true_active_count"]
 
-        # 4. Storage stats record storage_backend='vortex' & io_transport='pread'
+        # 4. Storage stats record storage_backend='vortex' & active io_transport tier
         stats = tenzza.storage_stats(conn)
         assert tuple(stats.keys()) == EXPECTED_STORAGE_STATS_COLUMNS
         assert stats["storage_backend"] == "vortex"
-        assert stats["io_transport"] == "pread"
+        assert stats["io_transport"] in {"pread", "io_uring", "gds"}
         assert stats["rg_loaded"] >= 1
         assert stats["compressed_segs_loaded"] >= len(COLUMN_SPEC)
 
@@ -230,7 +230,7 @@ def test_storage_stats_nine_column_schema_and_cli_show_status_merge():
     assert stderr_lines, f"expected JSON status on stderr, got: {cli_vortex.stderr!r}"
     status_json = json.loads(stderr_lines[-1])
     assert status_json["storage_backend"] == "vortex"
-    assert status_json["io_transport"] == "pread"
+    assert status_json["io_transport"] in {"pread", "io_uring", "gds"}
     assert status_json["rg_pruned"] == 0
     assert status_json["rg_loaded"] >= 1
     assert status_json["selected_engine"] == "duckdb"
@@ -304,7 +304,7 @@ def test_storage_stats_multi_connection_isolation(tmp_path: Path):
     assert len(results["duckdb"]) == 12
     for snap in results["vortex"]:
         assert snap["storage_backend"] == "vortex"
-        assert snap["io_transport"] == "pread"
+        assert snap["io_transport"] in {"pread", "io_uring", "gds"}
         assert snap["rg_loaded"] == 1
         assert snap["compressed_segs_loaded"] == len(COLUMN_SPEC)
     for snap in results["duckdb"]:
@@ -312,3 +312,15 @@ def test_storage_stats_multi_connection_isolation(tmp_path: Path):
         assert snap["io_transport"] == "pread"
         assert snap["rg_loaded"] == 0
         assert snap["compressed_segs_loaded"] == 0
+
+
+def test_vortex_forced_pread_transport_env(monkeypatch: pytest.MonkeyPatch):
+    """Forcing TENZZA_IO_TRANSPORT=pread must strictly select pread."""
+    monkeypatch.setenv("TENZZA_IO_TRANSPORT", "pread")
+    sql_path = _quote_sql_path(FIXTURE_PATH)
+    with tenzza.connect(mode="duckdb", device="cpu", cpu_threads=4) as conn:
+        cnt = conn.execute(f"SELECT COUNT(*) FROM read_vortex('{sql_path}')").fetchone()[0]
+        assert cnt == ROW_COUNT
+        stats = tenzza.storage_stats(conn)
+        assert stats["storage_backend"] == "vortex"
+        assert stats["io_transport"] == "pread"

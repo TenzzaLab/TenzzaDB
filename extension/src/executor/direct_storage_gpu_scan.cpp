@@ -7,10 +7,13 @@
 
 #include "abi/primitives_loader.hpp"
 #include "storage/parquet_direct_adapter.hpp"
+#include "storage/parquet_multi_file_adapter.hpp"
+#include "storage/parquet_vortex_lakehouse.hpp"
 #include "storage/storage_source_factory.hpp"
 #include "storage/vortex_direct_adapter.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_optimizer_hook.hpp"
+#include "parquet_reader.hpp"
 
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
@@ -78,13 +81,47 @@ bool ClassifyExternalFunctionName(const std::string &name, StorageBackendKind &o
     const std::string low = ToLowerAscii(name);
     if (low == "parquet_scan" || low == "read_parquet") { out = StorageBackendKind::PARQUET; return true; }
     if (low == "vortex_scan" || low == "read_vortex") { out = StorageBackendKind::VORTEX; return true; }
+    if (low == "read_iceberg" || low == "iceberg_scan") { out = StorageBackendKind::ICEBERG; return true; }
     return false;
 }
 
 std::string NormalizeFactoryFunctionName(StorageBackendKind backend, const std::string &name) {
     if (backend == StorageBackendKind::VORTEX) { return "read_vortex"; }
+    if (backend == StorageBackendKind::ICEBERG) { return "read_iceberg"; }
     const std::string low = ToLowerAscii(name);
     return (low == "parquet_scan" || low == "read_parquet") ? low : std::string("read_parquet");
+}
+
+bool ValidateAndNormalizeLocalPathDirect(const std::string &path, std::string &local_out,
+                                         std::string &fail_reason) {
+    if (IsRemoteOrUnsupportedParquetPath(path, &fail_reason)) { return false; }
+    local_out = NormalizeLocalFileUri(path);
+    if (local_out.find('*') != std::string::npos || local_out.find('?') != std::string::npos) {
+        return FailReason(fail_reason, "glob pattern is ineligible for direct storage: " + path);
+    }
+    return true;
+}
+
+bool CheckParquetNamedParamsDirect(const named_parameter_map_t &named_params,
+                                   std::string &fail_reason) {
+    for (named_parameter_map_t::const_iterator it = named_params.begin();
+         it != named_params.end(); ++it) {
+        const std::string key = ToLowerAscii(it->first);
+        const Value &val = it->second;
+        if (key == "encryption_config" && !val.IsNull()) {
+            return FailReason(fail_reason, "encrypted parquet is ineligible");
+        }
+        if (key == "file_row_number" && !val.IsNull() &&
+            val.type().id() == LogicalTypeId::BOOLEAN && BooleanValue::Get(val)) {
+            return FailReason(fail_reason, "virtual column file_row_number is ineligible");
+        }
+        if (key == "filename" && !val.IsNull()) {
+            const bool disabled =
+                (val.type().id() == LogicalTypeId::BOOLEAN && !BooleanValue::Get(val));
+            if (!disabled) { return FailReason(fail_reason, "virtual column filename is ineligible"); }
+        }
+    }
+    return true;
 }
 
 struct CapturedDirectStorageBindData : public TableFunctionData {
@@ -800,16 +837,52 @@ bool DecodeParquetPagePayload(const StorageChunkView &chunk, const uint8_t *val_
         DecodedParquetDict dense;
         dense.count = 1u;
         const PhysicalType pt = col_type.InternalType();
-        if (pt == PhysicalType::UINT8 || pt == PhysicalType::UINT16 ||
-            pt == PhysicalType::UINT32 || pt == PhysicalType::UINT64) {
+        if (pt == PhysicalType::VARCHAR) {
+            dense.str_offsets.push_back(0u);
+            if (chunk.bytes_ptr != nullptr && chunk.bytes_len > 0u) {
+                dense.str_bytes.assign(chunk.bytes_ptr, chunk.bytes_ptr + chunk.bytes_len);
+            }
+            dense.str_offsets.push_back(static_cast<uint32_t>(dense.str_bytes.size()));
+        } else if (pt == PhysicalType::FLOAT) {
+            const uint32_t bits = static_cast<uint32_t>(chunk.const_i64);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(float));
+            dense.f32_vals.assign(1u, f);
+        } else if (pt == PhysicalType::DOUBLE) {
+            double d = 0.0;
+            std::memcpy(&d, &chunk.const_i64, sizeof(double));
+            dense.f64_vals.assign(1u, d);
+        } else if (pt == PhysicalType::UINT8 || pt == PhysicalType::UINT16 ||
+                   pt == PhysicalType::UINT32 || pt == PhysicalType::UINT64) {
             dense.u64_vals.assign(1u, static_cast<uint64_t>(chunk.const_i64));
         } else if (pt == PhysicalType::INT128) {
             dense.i128_vals.assign(1u, hugeint_t(chunk.const_i64));
         } else {
             dense.i64_vals.assign(1u, chunk.const_i64);
         }
+        dense.initialized = true;
         std::vector<uint32_t> zeros(non_null, 0u);
         return AppendDenseToDecodedBlock(page_valid, dense, zeros.data(), dst, fail_reason);
+    }
+
+    if (chunk.encoding == StorageEncodingTag::PARQUET_BYTE_STREAM_SPLIT) {
+        uint32_t width = ci.value_width_bytes;
+        if (ci.physical_type == ParquetPhysicalType::FIXED_LEN_BYTE_ARRAY && ci.type_length > 0) {
+            width = static_cast<uint32_t>(ci.type_length);
+        } else if (width == 0u) {
+            width = chunk.value_width_bytes;
+        }
+        std::vector<uint8_t> interleaved;
+        std::string bss_err;
+        if (!DecodeParquetByteStreamSplit(val_ptr, val_len, non_null, width, interleaved,
+                                          &bss_err)) {
+            return FailReason(fail_reason,
+                              bss_err.empty() ? "BYTE_STREAM_SPLIT decode failed" : bss_err);
+        }
+        DecodedParquetDict dense;
+        return DecodeParquetPlainDense(interleaved.data(), interleaved.size(), non_null, ci,
+                                       col_type, strict_end, dense, fail_reason) &&
+               AppendDenseToDecodedBlock(page_valid, dense, nullptr, dst, fail_reason);
     }
 
     if (chunk.encoding == StorageEncodingTag::UNCOMPRESSED_FIXED ||
@@ -1440,7 +1513,6 @@ bool CaptureDirectStorageScanSpec(const LogicalGet &get, DirectStorageScanSpec &
     if (backend == StorageBackendKind::PARQUET) {
         const auto *mf = get.bind_data ? dynamic_cast<const MultiFileBindData *>(get.bind_data.get()) : nullptr;
         if (!mf) { return FailReason(fail_reason, "parquet LogicalGet missing MultiFileBindData"); }
-        if (!mf->union_readers.empty()) { return FailReason(fail_reason, "union_by_name is ineligible"); }
         if (mf->file_list) {
             const vector<OpenFileInfo> files = mf->file_list->GetAllFiles();
             if (files.size() == 1u) { cap->local_path_hint = files[0].path; }
@@ -1448,6 +1520,12 @@ bool CaptureDirectStorageScanSpec(const LogicalGet &get, DirectStorageScanSpec &
         try { cap->inner_bind_data = get.bind_data->Copy(); }
         catch (const std::exception &ex) {
             return FailReason(fail_reason, std::string("failed to clone parquet bind_data: ") + ex.what());
+        }
+    } else if (backend == StorageBackendKind::ICEBERG) {
+        if (!get.bind_data) { return FailReason(fail_reason, "iceberg LogicalGet missing bind_data"); }
+        try { cap->inner_bind_data = get.bind_data->Copy(); }
+        catch (const std::exception &ex) {
+            return FailReason(fail_reason, std::string("failed to clone iceberg bind_data: ") + ex.what());
         }
     } else if (backend == StorageBackendKind::VORTEX) {
         if (get.parameters.empty() || get.parameters[0].IsNull() ||
@@ -1485,7 +1563,7 @@ bool CanOpenDirectExternalStorage(ClientContext &context, const LogicalGet &get,
     // Plan-time GPU outer codec capability check (metadata-only, 0 data page reads):
     // ensures unsupported codecs (e.g. ZSTD/GZIP when optional libnvcomp.so is absent)
     // fail closed cleanly at lowering time so auto mode falls back cleanly without errors.
-    if (backend_out == StorageBackendKind::PARQUET && src->GetBlockCount() > 0u) {
+    if ((backend_out == StorageBackendKind::PARQUET || backend_out == StorageBackendKind::ICEBERG) && src->GetBlockCount() > 0u) {
         const PrimitivesApiTable &papi = GetPrimitivesApi();
         const uint32_t caps = papi.HasGpuCodecApi() ? papi.gpu_codec_probe() : 0u;
         const vector<ColumnIndex> cids = get.GetColumnIds();
@@ -1512,22 +1590,213 @@ bool CanOpenDirectExternalStorage(ClientContext &context, const LogicalGet &get,
     return true;
 }
 
+bool EvalDirectTableFilterOnBlockStats(const TableFilter &tf, const StorageBlockStats &st,
+                                       const LogicalType &col_type) {
+    return EvalTableFilterOnBlockStats(tf, st, col_type);
+}
+
+bool OpenDirectStorageAdapters(ClientContext &context, const DirectStorageScanSpec &spec,
+                               OpenedDirectStorageSource &out, std::string &fail_reason) {
+    out = OpenedDirectStorageSource();
+    fail_reason.clear();
+
+    StorageBackendKind backend = spec.expected_backend;
+    if (backend != StorageBackendKind::PARQUET && backend != StorageBackendKind::VORTEX &&
+        backend != StorageBackendKind::ICEBERG &&
+        !ClassifyExternalFunctionName(spec.function_name, backend)) {
+        return FailReason(fail_reason,
+                          "DirectStorageScanSpec does not target Parquet, Vortex, or Iceberg");
+    }
+
+    const auto *cap = dynamic_cast<const CapturedDirectStorageBindData *>(spec.bind_data.get());
+
+    if (backend == StorageBackendKind::VORTEX) {
+        std::string local_hint;
+        unique_ptr<CompressedStorageSource> src =
+            OpenSourceFromSpec(context, spec, backend, local_hint, fail_reason);
+        if (!src) { return false; }
+        out.backend = src->BackendKind();
+        out.owned_source = std::move(src);
+        out.source = out.owned_source.get();
+        return true;
+    }
+
+    std::vector<idx_t> projected_col_ids;
+    std::unordered_set<idx_t> seen_cols;
+    for (size_t i = 0u; i < spec.column_ids.size(); ++i) {
+        const ColumnIndex &ci = spec.column_ids[i];
+        if (ci.IsEmptyColumn() || ci.IsRowIdColumn()) { continue; }
+        if (ci.IsVirtualColumn()) {
+            return FailReason(fail_reason, "virtual column projected in direct scan");
+        }
+        if (ci.HasChildren()) {
+            return FailReason(fail_reason, "nested subfield projected in direct scan");
+        }
+        const idx_t prim = ci.GetPrimaryIndex();
+        if (cap && cap->virtual_columns.find(prim) != cap->virtual_columns.end()) {
+            return FailReason(fail_reason, "virtual column projected in direct scan");
+        }
+        if (seen_cols.insert(prim).second) { projected_col_ids.push_back(prim); }
+    }
+    if (spec.table_filters) {
+        for (auto it = spec.table_filters->filters.begin();
+             it != spec.table_filters->filters.end(); ++it) {
+            if (seen_cols.insert(it->first).second) { projected_col_ids.push_back(it->first); }
+        }
+    }
+
+    if (backend == StorageBackendKind::ICEBERG) {
+        const FunctionData *inner_bd = cap ? cap->inner_bind_data.get() : spec.bind_data.get();
+        if (!inner_bd) { return FailReason(fail_reason, "iceberg DirectStorageScanSpec missing bind_data"); }
+        IcebergResolvedLocalPlan plan;
+        if (!TryResolveIcebergLocalParquetFiles(inner_bd, plan, &fail_reason)) { return false; }
+        if (plan.has_deletes) {
+            return FailReason(
+                fail_reason,
+                "iceberg snapshot has active position/equality delete files requiring delete-merge scan");
+        }
+        std::vector<std::string> local_paths;
+        local_paths.reserve(plan.data_file_paths.size());
+        for (size_t i = 0u; i < plan.data_file_paths.size(); ++i) {
+            std::string norm;
+            if (!ValidateAndNormalizeLocalPathDirect(plan.data_file_paths[i], norm, fail_reason)) {
+                return false;
+            }
+            local_paths.push_back(norm);
+        }
+        std::shared_ptr<AsyncIoTransport> io =
+            local_paths.empty() ? std::shared_ptr<AsyncIoTransport>()
+                                : CreateBestAsyncIoTransport(local_paths[0]);
+        std::vector<bool> is_hive(plan.column_names.size(), false);
+        std::shared_ptr<ParquetMultiFileAdapter> multi = ParquetMultiFileAdapter::OpenWithSchema(
+            local_paths, plan.column_names, plan.column_types, is_hive, false, true,
+            projected_col_ids, io, StorageBackendKind::ICEBERG, &fail_reason);
+        if (!multi) {
+            if (fail_reason.empty()) { fail_reason = "ParquetMultiFileAdapter::OpenWithSchema failed"; }
+            return false;
+        }
+        out.backend = StorageBackendKind::ICEBERG;
+        out.parquet_multi = multi;
+        out.source = out.parquet_multi.get();
+        out.manifest_files_pruned = plan.files_pruned;
+        return true;
+    }
+
+    if (cap && !CheckParquetNamedParamsDirect(cap->named_parameters, fail_reason)) { return false; }
+    const FunctionData *inner_bd = cap ? cap->inner_bind_data.get() : spec.bind_data.get();
+    const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(inner_bd);
+    if (!mf_bind || !mf_bind->file_list) {
+        return FailReason(fail_reason, "parquet DirectStorageScanSpec missing MultiFileBindData");
+    }
+    const vector<OpenFileInfo> all_files = mf_bind->file_list->GetAllFiles();
+    if (all_files.empty()) { return FailReason(fail_reason, "no parquet files provided"); }
+
+    ParquetEligibilityRequest req;
+    for (size_t i = 0u; i < all_files.size(); ++i) { req.file_paths.push_back(all_files[i].path); }
+    req.hive_partitioning = mf_bind->file_options.hive_partitioning ||
+                            !mf_bind->reader_bind.hive_partitioning_indexes.empty();
+    req.union_by_name = mf_bind->file_options.union_by_name || !mf_bind->union_readers.empty();
+    req.has_filename_column =
+        mf_bind->file_options.filename ||
+        (mf_bind->reader_bind.filename_idx.IsValid() &&
+         mf_bind->reader_bind.filename_idx.GetIndex() < VIRTUAL_COLUMN_START);
+    if (mf_bind->initial_reader) {
+        const auto *pr = dynamic_cast<const ParquetReader *>(mf_bind->initial_reader.get());
+        if (pr) {
+            if (pr->parquet_options.encryption_config != nullptr) { req.encrypted = true; }
+            if (pr->parquet_options.file_row_number) { req.has_file_row_number_column = true; }
+        }
+    }
+
+    std::vector<idx_t> cols_to_check = projected_col_ids;
+    if (cols_to_check.empty()) {
+        for (idx_t c = 0; c < mf_bind->types.size(); ++c) { cols_to_check.push_back(c); }
+    }
+    const std::string filename_col_low = ToLowerAscii(mf_bind->file_options.filename_column);
+    for (size_t i = 0u; i < cols_to_check.size(); ++i) {
+        const idx_t cid = cols_to_check[i];
+        if (mf_bind->virtual_columns.find(cid) != mf_bind->virtual_columns.end() ||
+            cid >= mf_bind->types.size()) {
+            return FailReason(fail_reason, "virtual column projected in parquet MultiFileBindData");
+        }
+        if (cid < mf_bind->names.size()) {
+            const std::string low = ToLowerAscii(mf_bind->names[cid]);
+            if (low == "file_row_number" ||
+                (req.has_filename_column && low == filename_col_low)) {
+                return FailReason(fail_reason, "virtual column projected: " + mf_bind->names[cid]);
+            }
+            req.projected_column_names.push_back(mf_bind->names[cid]);
+        }
+        if (cid < mf_bind->columns.size() && !mf_bind->columns[cid].identifier.IsNull() &&
+            mf_bind->columns[cid].identifier.type().id() == LogicalTypeId::INTEGER) {
+            const int32_t fid = mf_bind->columns[cid].identifier.GetValue<int32_t>();
+            if (fid == MultiFileReader::ORDINAL_FIELD_ID ||
+                fid == MultiFileReader::FILENAME_FIELD_ID) {
+                return FailReason(fail_reason, "virtual MultiFileReader field projected");
+            }
+        }
+        req.projected_column_types.push_back(mf_bind->types[cid]);
+    }
+
+    if (!ParquetBindEligibilityCheck(req, &fail_reason)) { return false; }
+
+    std::vector<std::string> local_paths;
+    local_paths.reserve(all_files.size());
+    for (size_t i = 0u; i < all_files.size(); ++i) {
+        std::string norm;
+        if (!ValidateAndNormalizeLocalPathDirect(all_files[i].path, norm, fail_reason)) {
+            return false;
+        }
+        local_paths.push_back(norm);
+    }
+
+    std::shared_ptr<AsyncIoTransport> io = CreateBestAsyncIoTransport(local_paths[0]);
+    if (local_paths.size() == 1u && !req.hive_partitioning && !req.union_by_name) {
+        std::shared_ptr<ParquetDirectAdapter> ad =
+            ParquetDirectAdapter::Open(local_paths[0], io, &fail_reason);
+        if (!ad) {
+            if (fail_reason.empty()) { fail_reason = "ParquetDirectAdapter::Open failed"; }
+            return false;
+        }
+        for (size_t i = 0u; i < projected_col_ids.size(); ++i) {
+            const idx_t cid = projected_col_ids[i];
+            if (cid >= static_cast<idx_t>(ad->GetColumnCount()) ||
+                !ad->IsColumnEligible(static_cast<uint32_t>(cid), &fail_reason)) {
+                if (fail_reason.empty()) { fail_reason = "projected parquet column ineligible"; }
+                return false;
+            }
+        }
+        out.backend = StorageBackendKind::PARQUET;
+        out.parquet_single = ad;
+        out.source = out.parquet_single.get();
+        return true;
+    }
+
+    std::shared_ptr<ParquetMultiFileAdapter> multi =
+        ParquetMultiFileAdapter::OpenFromMultiFileBindData(*mf_bind, local_paths,
+                                                           projected_col_ids, io, &fail_reason);
+    if (!multi) {
+        if (fail_reason.empty()) { fail_reason = "ParquetMultiFileAdapter::OpenFromMultiFileBindData failed"; }
+        return false;
+    }
+    out.backend = StorageBackendKind::PARQUET;
+    out.parquet_multi = multi;
+    out.source = out.parquet_multi.get();
+    return true;
+}
+
 bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSpec &spec,
                                ColumnDataCollection &out_collection,
                                DirectStorageScanTelemetry &telemetry_out, std::string &fail_reason) {
     telemetry_out = DirectStorageScanTelemetry();
     fail_reason.clear();
 
-    StorageBackendKind backend = spec.expected_backend;
-    if (backend != StorageBackendKind::PARQUET && backend != StorageBackendKind::VORTEX &&
-        !ClassifyExternalFunctionName(spec.function_name, backend)) {
-        return FailReason(fail_reason, "DirectStorageScanSpec does not target Parquet or Vortex");
+    OpenedDirectStorageSource opened;
+    if (!OpenDirectStorageAdapters(context, spec, opened, fail_reason) || !opened.source) {
+        if (fail_reason.empty()) { fail_reason = "OpenDirectStorageAdapters failed"; }
+        return false;
     }
-
-    std::string local_path_hint;
-    unique_ptr<CompressedStorageSource> source =
-        OpenSourceFromSpec(context, spec, backend, local_path_hint, fail_reason);
-    if (!source) { return false; }
+    CompressedStorageSource *source = opened.source;
 
     const StorageBackendKind actual_backend = source->BackendKind();
     const IoTransportKind actual_transport = source->TransportKind();
@@ -1543,10 +1812,14 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
         }
     }
     ScopedStorageStatsContext scoped_stats(active_stats);
+    ResetStorageStats();
     SetStorageBackend(StorageBackendKindToName(actual_backend));
     SetStorageIoTransport(IoTransportKindToName(actual_transport));
+    if (opened.manifest_files_pruned > 0) {
+        telemetry_out.rg_pruned += static_cast<uint64_t>(opened.manifest_files_pruned);
+        AddStorageRgPruned(opened.manifest_files_pruned);
+    }
 
-    // Plan output columns and deduplicated physical columns needed for projection + filters.
     const uint32_t src_col_count = source->GetColumnCount();
     const vector<LogicalType> &coll_types = out_collection.Types();
     vector<ColumnIndex> projected_cidxs;
@@ -1622,23 +1895,9 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
         }
     }
 
-    std::vector<ParquetColumnInfo> parquet_col_infos;
-    if (actual_backend == StorageBackendKind::PARQUET && !needed_phys_cols.empty()) {
-        if (local_path_hint.empty()) { return FailReason(fail_reason, "missing local Parquet path"); }
-        std::shared_ptr<ParquetDirectAdapter> meta_pq = ParquetDirectAdapter::Open(
-            NormalizeLocalFileUri(local_path_hint), std::shared_ptr<AsyncIoTransport>(), &fail_reason);
-        if (!meta_pq) {
-            if (fail_reason.empty()) { fail_reason = "ParquetDirectAdapter::Open failed for metadata"; }
-            return false;
-        }
-        parquet_col_infos.resize(meta_pq->GetColumnCount());
-        for (uint32_t c = 0u; c < meta_pq->GetColumnCount(); ++c) {
-            if (const ParquetColumnInfo *ci = meta_pq->GetColumnInfo(c)) { parquet_col_infos[c] = *ci; }
-        }
-    }
-
     VortexDirectAdapter *vortex_adapter = (actual_backend == StorageBackendKind::VORTEX)
-                                              ? dynamic_cast<VortexDirectAdapter *>(source.get()) : nullptr;
+                                              ? dynamic_cast<VortexDirectAdapter *>(source)
+                                              : nullptr;
     if (actual_backend == StorageBackendKind::VORTEX && !vortex_adapter) {
         return FailReason(fail_reason, "VORTEX source is not VortexDirectAdapter");
     }
@@ -1680,9 +1939,23 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
         uint32_t block_row_count = 0u;
         for (size_t fi = 0; fi < bound_filters.size(); ++fi) {
             StorageBlockStats st;
-            if (!source->GetBlockStats(blk, bound_filters[fi].phys_col, st)) { continue; }
-            if (!have_range) { block_row_start = st.row_start; block_row_count = st.row_count; have_range = true; }
-            if (!EvalTableFilterOnBlockStats(*bound_filters[fi].filter, st, bound_filters[fi].col_type)) {
+            if (source->GetBlockStats(blk, bound_filters[fi].phys_col, st)) {
+                if (!have_range) {
+                    block_row_start = st.row_start;
+                    block_row_count = st.row_count;
+                    have_range = true;
+                }
+                if (!EvalTableFilterOnBlockStats(*bound_filters[fi].filter, st,
+                                                 bound_filters[fi].col_type)) {
+                    block_pruned = true;
+                    break;
+                }
+            }
+            if ((actual_backend == StorageBackendKind::PARQUET ||
+                 actual_backend == StorageBackendKind::ICEBERG) &&
+                !EvalDirectParquetBloomOnTableFilter(opened, blk, bound_filters[fi].phys_col,
+                                                     *bound_filters[fi].filter,
+                                                     bound_filters[fi].col_type)) {
                 block_pruned = true;
                 break;
             }
@@ -1709,90 +1982,150 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
             continue;
         }
 
-        std::vector<std::vector<StorageChunkView> > pinned_cols(needed_phys_cols.size());
-        uint64_t block_segs = 0ULL;
-        for (size_t s = 0; s < needed_phys_cols.size(); ++s) {
-            std::string pin_err;
-            if (!source->PinCompressedSegment(blk, needed_phys_cols[s], pinned_cols[s], &pin_err)) {
-                return FailReason(fail_reason, pin_err.empty() ? "PinCompressedSegment failed" : pin_err);
-            }
-            for (size_t pi = 0; pi < pinned_cols[s].size(); ++pi) {
-                if (pinned_cols[s][pi].encoding == StorageEncodingTag::UNSUPPORTED_FAIL_CLOSED) {
-                    return FailReason(fail_reason, pinned_cols[s][pi].fail_reason.empty()
-                                                       ? "unsupported segment encoding" : pinned_cols[s][pi].fail_reason);
-                }
-            }
-            block_segs += static_cast<uint64_t>(pinned_cols[s].size());
-        }
-
-        GpuDecompressBatch gpu_batch;
-        std::vector<std::vector<int64_t> > data_batch_idx(needed_phys_cols.size());
-        std::vector<int64_t> dict_batch_idx(needed_phys_cols.size(), -1);
-        std::vector<ParquetDictionaryPageView> col_dict_views(needed_phys_cols.size());
-
-        for (size_t s = 0; s < needed_phys_cols.size(); ++s) {
-            const auto &chunks = pinned_cols[s];
-            data_batch_idx[s].assign(chunks.size(), -1);
-            for (size_t pi = 0; pi < chunks.size(); ++pi) {
-                const StorageChunkView &ch = chunks[pi];
-                if (ch.encoding == StorageEncodingTag::PARQUET_RLE_DICT && !col_dict_views[s].present) {
-                    ParquetDictionaryPageView dv;
-                    if (!ParquetDirectAdapter::GetDictionaryPageForChunk(ch, dv) || !dv.present) {
-                        return FailReason(fail_reason, "PARQUET_RLE_DICT missing dictionary page");
-                    }
-                    col_dict_views[s] = dv;
-                    if (dv.outer_codec != TENZZA_CODEC_NONE) {
-                        size_t bi = 0u;
-                        if (!gpu_batch.AddPage(dv.outer_codec, dv.data_ptr, dv.compressed_bytes,
-                                               dv.uncompressed_bytes, bi, fail_reason)) { return false; }
-                        dict_batch_idx[s] = static_cast<int64_t>(bi);
-                    }
-                }
-                if (ch.outer_codec != TENZZA_CODEC_NONE) {
-                    size_t bi = 0u;
-                    if (!gpu_batch.AddPage(ch.outer_codec, ch.data_ptr, ch.data_bytes,
-                                           ch.uncompressed_bytes, bi, fail_reason)) { return false; }
-                    data_batch_idx[s][pi] = static_cast<int64_t>(bi);
-                }
-            }
-        }
-        if (!gpu_batch.ExecuteOnGpu(telemetry_out, fail_reason)) { return false; }
-
         std::vector<DecodedColumnBlock> decoded_cols(needed_phys_cols.size());
-        for (size_t s = 0; s < needed_phys_cols.size(); ++s) {
-            const uint32_t phys_col = needed_phys_cols[s];
-            const LogicalType &col_type = spec.returned_types[phys_col];
-            if (actual_backend == StorageBackendKind::VORTEX) {
-                VortexDecodedColumn vx_col;
-                std::string vx_err;
-                if (!vortex_adapter->DecodeColumnBlock(blk, phys_col, vx_col, &vx_err)) {
-                    return FailReason(fail_reason, vx_err.empty() ? "Vortex DecodeColumnBlock failed" : vx_err);
-                }
-                if (vx_col.row_count != static_cast<uint64_t>(block_row_count) ||
-                    !ConvertVortexColumnToBlock(vx_col, col_type, decoded_cols[s], fail_reason)) {
+        uint64_t block_segs = 0ULL;
+
+        if (actual_backend == StorageBackendKind::VORTEX) {
+            std::vector<VortexDecodedColumn> vx_cols;
+            std::string vx_err;
+            if (!vortex_adapter->DecodeBlockColumnsBatch(blk, needed_phys_cols, vx_cols, &vx_err)) {
+                return FailReason(fail_reason,
+                                  vx_err.empty() ? "Vortex DecodeBlockColumnsBatch failed" : vx_err);
+            }
+            if (vx_cols.size() != needed_phys_cols.size()) {
+                return FailReason(fail_reason, "Vortex DecodeBlockColumnsBatch column count mismatch");
+            }
+            for (size_t s = 0; s < needed_phys_cols.size(); ++s) {
+                const uint32_t phys_col = needed_phys_cols[s];
+                const LogicalType &col_type = spec.returned_types[phys_col];
+                if (vx_cols[s].row_count != static_cast<uint64_t>(block_row_count) ||
+                    !ConvertVortexColumnToBlock(vx_cols[s], col_type, decoded_cols[s], fail_reason)) {
                     if (fail_reason.empty()) { fail_reason = "Vortex decoded row count mismatch"; }
                     return false;
                 }
-                continue;
             }
-            if (phys_col >= parquet_col_infos.size()) { return FailReason(fail_reason, "ParquetColumnInfo OOB"); }
-            const ParquetColumnInfo &ci = parquet_col_infos[phys_col];
-            DecodedParquetDict decoded_dict;
-            const DecodedParquetDict *dict_ptr = nullptr;
-            if (col_dict_views[s].present) {
-                const uint8_t *db = (dict_batch_idx[s] >= 0) ? gpu_batch.PageData(static_cast<size_t>(dict_batch_idx[s])) : col_dict_views[s].data_ptr;
-                const size_t dl = (dict_batch_idx[s] >= 0) ? gpu_batch.PageLength(static_cast<size_t>(dict_batch_idx[s])) : static_cast<size_t>(col_dict_views[s].uncompressed_bytes);
-                if (!DecodeParquetPlainDense(db, dl, col_dict_views[s].num_values, ci, col_type, false, decoded_dict, fail_reason)) { return false; }
-                dict_ptr = &decoded_dict;
+            block_segs = static_cast<uint64_t>(needed_phys_cols.size());
+        } else {
+            std::vector<std::pair<uint32_t, uint32_t> > blk_pairs;
+            blk_pairs.reserve(needed_phys_cols.size());
+            for (size_t s = 0; s < needed_phys_cols.size(); ++s) {
+                blk_pairs.push_back(std::make_pair(blk, needed_phys_cols[s]));
             }
-            decoded_cols[s].Reserve(col_type, block_row_count);
-            for (size_t pi = 0; pi < pinned_cols[s].size(); ++pi) {
-                const StorageChunkView &ch = pinned_cols[s][pi];
-                const uint8_t *pp = (data_batch_idx[s][pi] >= 0) ? gpu_batch.PageData(static_cast<size_t>(data_batch_idx[s][pi])) : ch.data_ptr;
-                const size_t pl = (data_batch_idx[s][pi] >= 0) ? gpu_batch.PageLength(static_cast<size_t>(data_batch_idx[s][pi])) : static_cast<size_t>(ch.data_bytes);
-                if (!DecodeParquetChunkIntoBlock(ch, pp, pl, ci, col_type, dict_ptr, decoded_cols[s], fail_reason)) { return false; }
+            std::vector<std::vector<StorageChunkView> > pinned_cols;
+            std::string pin_err;
+            if (!source->PinCompressedSegmentsBatch(blk_pairs, pinned_cols, &pin_err)) {
+                return FailReason(fail_reason,
+                                  pin_err.empty() ? "PinCompressedSegmentsBatch failed" : pin_err);
             }
-            if (decoded_cols[s].row_count != block_row_count) { return FailReason(fail_reason, "Parquet row count mismatch"); }
+            if (pinned_cols.size() != needed_phys_cols.size()) {
+                return FailReason(fail_reason, "PinCompressedSegmentsBatch output size mismatch");
+            }
+            for (size_t s = 0; s < pinned_cols.size(); ++s) {
+                for (size_t pi = 0; pi < pinned_cols[s].size(); ++pi) {
+                    if (pinned_cols[s][pi].encoding == StorageEncodingTag::UNSUPPORTED_FAIL_CLOSED) {
+                        return FailReason(fail_reason, pinned_cols[s][pi].fail_reason.empty()
+                                                           ? "unsupported segment encoding"
+                                                           : pinned_cols[s][pi].fail_reason);
+                    }
+                }
+                block_segs += static_cast<uint64_t>(pinned_cols[s].size());
+            }
+
+            GpuDecompressBatch gpu_batch;
+            std::vector<std::vector<int64_t> > data_batch_idx(needed_phys_cols.size());
+            std::vector<int64_t> dict_batch_idx(needed_phys_cols.size(), -1);
+            std::vector<ParquetDictionaryPageView> col_dict_views(needed_phys_cols.size());
+
+            for (size_t s = 0; s < needed_phys_cols.size(); ++s) {
+                const auto &chunks = pinned_cols[s];
+                data_batch_idx[s].assign(chunks.size(), -1);
+                for (size_t pi = 0; pi < chunks.size(); ++pi) {
+                    const StorageChunkView &ch = chunks[pi];
+                    if (ch.encoding == StorageEncodingTag::PARQUET_RLE_DICT && !col_dict_views[s].present) {
+                        ParquetDictionaryPageView dv;
+                        if (!ParquetDirectAdapter::GetDictionaryPageForChunk(ch, dv) || !dv.present) {
+                            return FailReason(fail_reason, "PARQUET_RLE_DICT missing dictionary page");
+                        }
+                        col_dict_views[s] = dv;
+                        if (dv.outer_codec != TENZZA_CODEC_NONE) {
+                            size_t bi = 0u;
+                            if (!gpu_batch.AddPage(dv.outer_codec, dv.data_ptr, dv.compressed_bytes,
+                                                   dv.uncompressed_bytes, bi, fail_reason)) { return false; }
+                            dict_batch_idx[s] = static_cast<int64_t>(bi);
+                        }
+                    }
+                    if (ch.outer_codec != TENZZA_CODEC_NONE) {
+                        size_t bi = 0u;
+                        if (!gpu_batch.AddPage(ch.outer_codec, ch.data_ptr, ch.data_bytes,
+                                               ch.uncompressed_bytes, bi, fail_reason)) { return false; }
+                        data_batch_idx[s][pi] = static_cast<int64_t>(bi);
+                    }
+                }
+            }
+            if (!gpu_batch.ExecuteOnGpu(telemetry_out, fail_reason)) { return false; }
+
+            size_t multi_file_idx = 0u;
+            uint32_t multi_local_rg = 0u;
+            if (opened.parquet_multi &&
+                !opened.parquet_multi->ResolveBlockToFileRowGroup(blk, multi_file_idx,
+                                                                  multi_local_rg)) {
+                return FailReason(fail_reason, "ParquetMultiFileAdapter block resolve failed");
+            }
+            (void)multi_local_rg;
+
+            for (size_t s = 0; s < needed_phys_cols.size(); ++s) {
+                const uint32_t phys_col = needed_phys_cols[s];
+                const LogicalType &col_type = spec.returned_types[phys_col];
+                ParquetColumnInfo dummy_ci;
+                const ParquetColumnInfo *ci_ptr = &dummy_ci;
+                bool is_synthetic_col = false;
+                if (opened.parquet_single) {
+                    ci_ptr = opened.parquet_single->GetColumnInfo(phys_col);
+                    if (!ci_ptr) { return FailReason(fail_reason, "ParquetColumnInfo OOB"); }
+                } else if (opened.parquet_multi) {
+                    MultiFileColumnMapping m;
+                    if (!opened.parquet_multi->GetColumnMapping(multi_file_idx, phys_col, m)) {
+                        return FailReason(fail_reason, "ParquetMultiFileAdapter column mapping OOB");
+                    }
+                    if (m.kind == MultiFileColumnSourceKind::PHYSICAL) {
+                        std::shared_ptr<ParquetDirectAdapter> fad =
+                            opened.parquet_multi->GetFileAdapter(multi_file_idx);
+                        ci_ptr = fad ? fad->GetColumnInfo(m.phys_col_idx) : nullptr;
+                        if (!ci_ptr) { return FailReason(fail_reason, "ParquetColumnInfo OOB"); }
+                    } else {
+                        is_synthetic_col = true;
+                    }
+                }
+                const ParquetColumnInfo &ci = *ci_ptr;
+                DecodedParquetDict decoded_dict;
+                const DecodedParquetDict *dict_ptr = nullptr;
+                if (!is_synthetic_col && col_dict_views[s].present) {
+                    const uint8_t *db = (dict_batch_idx[s] >= 0)
+                                            ? gpu_batch.PageData(static_cast<size_t>(dict_batch_idx[s]))
+                                            : col_dict_views[s].data_ptr;
+                    const size_t dl = (dict_batch_idx[s] >= 0)
+                                          ? gpu_batch.PageLength(static_cast<size_t>(dict_batch_idx[s]))
+                                          : static_cast<size_t>(col_dict_views[s].uncompressed_bytes);
+                    if (!DecodeParquetPlainDense(db, dl, col_dict_views[s].num_values, ci, col_type,
+                                                 false, decoded_dict, fail_reason)) { return false; }
+                    dict_ptr = &decoded_dict;
+                }
+                decoded_cols[s].Reserve(col_type, block_row_count);
+                for (size_t pi = 0; pi < pinned_cols[s].size(); ++pi) {
+                    const StorageChunkView &ch = pinned_cols[s][pi];
+                    const uint8_t *pp = (data_batch_idx[s][pi] >= 0)
+                                            ? gpu_batch.PageData(static_cast<size_t>(data_batch_idx[s][pi]))
+                                            : ch.data_ptr;
+                    const size_t pl = (data_batch_idx[s][pi] >= 0)
+                                          ? gpu_batch.PageLength(static_cast<size_t>(data_batch_idx[s][pi]))
+                                          : static_cast<size_t>(ch.data_bytes);
+                    if (!DecodeParquetChunkIntoBlock(ch, pp, pl, ci, col_type, dict_ptr,
+                                                     decoded_cols[s], fail_reason)) { return false; }
+                }
+                if (decoded_cols[s].row_count != block_row_count) {
+                    return FailReason(fail_reason, "Parquet row count mismatch");
+                }
+            }
         }
 
         telemetry_out.rg_loaded += 1ULL;
@@ -1808,14 +2141,20 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
             std::vector<uint8_t> row_mask(block_row_count, 1u), fmask;
             for (size_t fi = 0; fi < bound_filters.size(); ++fi) {
                 if (!EvalTableFilterRows(context, *bound_filters[fi].filter,
-                                         decoded_cols[bound_filters[fi].decoded_slot], fmask, fail_reason)) { return false; }
-                for (uint32_t r = 0u; r < block_row_count; ++r) { row_mask[r] = static_cast<uint8_t>(row_mask[r] & fmask[r]); }
+                                         decoded_cols[bound_filters[fi].decoded_slot], fmask,
+                                         fail_reason)) { return false; }
+                for (uint32_t r = 0u; r < block_row_count; ++r) {
+                    row_mask[r] = static_cast<uint8_t>(row_mask[r] & fmask[r]);
+                }
             }
             surviving_rows.reserve(block_row_count);
-            for (uint32_t r = 0u; r < block_row_count; ++r) { if (row_mask[r] != 0u) surviving_rows.push_back(r); }
+            for (uint32_t r = 0u; r < block_row_count; ++r) {
+                if (row_mask[r] != 0u) surviving_rows.push_back(r);
+            }
         }
         if (!surviving_rows.empty()) {
-            emit_rows(block_row_start, &decoded_cols, surviving_rows.data(), static_cast<uint32_t>(surviving_rows.size()));
+            emit_rows(block_row_start, &decoded_cols, surviving_rows.data(),
+                      static_cast<uint32_t>(surviving_rows.size()));
         }
     }
     return true;
