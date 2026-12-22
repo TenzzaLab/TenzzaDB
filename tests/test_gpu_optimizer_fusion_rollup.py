@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import math
+import shutil
 from pathlib import Path
 import sys
 from typing import Any
@@ -292,7 +293,7 @@ def test_rollup_subsumption_multilevel_and_zero_row(tmp_path: Path) -> None:
     ]
 
     with (
-        duckdb.connect(str(db_path), read_only=True, config={"threads": "2"}) as cpu_con,
+        duckdb.connect(str(shutil.copy2(db_path, db_path.with_suffix(".cpu.duckdb"))), read_only=True, config={"threads": "2"}) as cpu_con,
         tenzza.connect(
             str(db_path),
             mode="gpu",
@@ -375,7 +376,7 @@ def test_rollup_subsumption_avg_from_sum_count(tmp_path: Path) -> None:
     ]
 
     with (
-        duckdb.connect(str(db_path), read_only=True, config={"threads": "2"}) as cpu_con,
+        duckdb.connect(str(shutil.copy2(db_path, db_path.with_suffix(".cpu.duckdb"))), read_only=True, config={"threads": "2"}) as cpu_con,
         tenzza.connect(
             str(db_path),
             mode="gpu",
@@ -472,7 +473,7 @@ def test_rollup_subsumption_negative_guards(tmp_path: Path) -> None:
     ]
 
     with (
-        duckdb.connect(str(db_path), read_only=True, config={"threads": "2"}) as cpu_con,
+        duckdb.connect(str(shutil.copy2(db_path, db_path.with_suffix(".cpu.duckdb"))), read_only=True, config={"threads": "2"}) as cpu_con,
         tenzza.connect(
             str(db_path),
             mode="gpu",
@@ -560,7 +561,7 @@ def test_fusion_boundary_planner_and_dict_demand_parity(tmp_path: Path) -> None:
     ]
 
     with (
-        duckdb.connect(str(db_path), read_only=True, config={"threads": "2"}) as cpu_con,
+        duckdb.connect(str(shutil.copy2(db_path, db_path.with_suffix(".cpu.duckdb"))), read_only=True, config={"threads": "2"}) as cpu_con,
         tenzza.connect(
             str(db_path),
             mode="gpu",

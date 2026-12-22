@@ -72,5 +72,8 @@ bool TzdbSkipIndexMayMatchFixedInI64(const TzdbTableHandle &tz, uint32_t col_idx
                                      const std::vector<int64_t> &vals, bool seed_has_null,
                                      bool rg_has_null);
 
+bool TzdbSkipIndexMayMatchStringFunc(const TzdbTableHandle &tz, uint32_t col_idx, uint32_t rg_idx,
+                                     const std::string &func_name, const std::string &pattern);
+
 } // namespace tenzza
 } // namespace duckdb

@@ -10,6 +10,10 @@
 #include "storage/tzdb_table_function.hpp"
 #include "storage/tzdb_delta_compactor.hpp"
 #include "storage/tzdb_skip_index.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_optimizer_hook.hpp"
@@ -453,16 +457,24 @@ bool ZoneMapCanMatchFilter(const TzdbColSchema &schema, const TzdbChunkDesc &chu
 // 1. tenzza_scan_tzdb(path VARCHAR)
 // ============================================================================
 
+struct TzdbComplexPrunePred {
+    uint32_t col_idx;
+    std::string func_name;
+    std::string pattern;
+};
+
 struct ScanTzdbBindData : public TableFunctionData {
     std::string path;
     std::shared_ptr<TzdbTableHandle> handle;
     bool is_companion_fallback = false;
+    std::vector<TzdbComplexPrunePred> complex_prunes;
 
     unique_ptr<FunctionData> Copy() const override {
         auto copy = make_uniq<ScanTzdbBindData>();
         copy->path = path;
         copy->handle = handle;
         copy->is_companion_fallback = is_companion_fallback;
+        copy->complex_prunes = complex_prunes;
         return unique_ptr<FunctionData>(copy.release());
     }
 
@@ -678,6 +690,16 @@ unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
                                            *it->second) ||
                     !TzdbSkipIndexMayMatchTableFilter(handle, tc, rg, *it->second,
                                                       gstate->output_types[scan_col_idx])) {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if (keep && !bind_data.complex_prunes.empty()) {
+            for (size_t pi = 0u; pi < bind_data.complex_prunes.size(); ++pi) {
+                const TzdbComplexPrunePred &cp = bind_data.complex_prunes[pi];
+                if (!TzdbSkipIndexMayMatchStringFunc(handle, cp.col_idx, rg, cp.func_name,
+                                                     cp.pattern)) {
                     keep = false;
                     break;
                 }
@@ -2212,12 +2234,49 @@ CopyFunction MakeTzdbCopyFunction() {
     return fn;
 }
 
+static void ScanTzdbPushdownComplexFilter(ClientContext & /*context*/, LogicalGet &get,
+                                          FunctionData *bind_data_p,
+                                          vector<unique_ptr<Expression> > &filters) {
+    FunctionData *raw_bd = bind_data_p ? bind_data_p : get.bind_data.get();
+    if (!raw_bd) return;
+    auto &bd = raw_bd->Cast<ScanTzdbBindData>();
+    const auto &ids = get.GetColumnIds();
+    for (size_t i = 0u; i < filters.size(); ++i) {
+        if (!filters[i] || filters[i]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+            continue;
+        }
+        const auto &fn = filters[i]->Cast<BoundFunctionExpression>();
+        if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
+            fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+            fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+            continue;
+        }
+        const std::string &fname = fn.function.name;
+        if (fname != "~~" && fname != "~~*" && fname != "contains" && fname != "prefix" &&
+            fname != "suffix") {
+            continue;
+        }
+        const auto &cref = fn.children[0]->Cast<BoundColumnRefExpression>().binding;
+        const Value &val = fn.children[1]->Cast<BoundConstantExpression>().value;
+        if (cref.table_index != get.table_index || cref.column_index >= ids.size() ||
+            val.IsNull() || val.type().id() != LogicalTypeId::VARCHAR) {
+            continue;
+        }
+        TzdbComplexPrunePred cp;
+        cp.col_idx = static_cast<uint32_t>(ids[cref.column_index].GetPrimaryIndex());
+        cp.func_name = fname;
+        cp.pattern = StringValue::Get(val);
+        bd.complex_prunes.push_back(cp);
+    }
+}
+
 TableFunction MakeTzdbScanTableFunction(bool filter_prune) {
     TableFunction scan_fn("tenzza_scan_tzdb", {LogicalType::VARCHAR}, ScanTzdbFunction, ScanTzdbBind,
                           ScanTzdbInitGlobal, ScanTzdbInitLocal);
     scan_fn.projection_pushdown = true;
     scan_fn.filter_pushdown = true;
     scan_fn.filter_prune = filter_prune;
+    scan_fn.pushdown_complex_filter = ScanTzdbPushdownComplexFilter;
     scan_fn.cardinality = ScanTzdbCardinality;
     scan_fn.statistics = ScanTzdbStatistics;
     return scan_fn;

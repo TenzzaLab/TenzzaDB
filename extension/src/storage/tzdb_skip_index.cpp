@@ -974,5 +974,28 @@ bool TzdbSkipIndexMayMatchFixedInI64(const TzdbTableHandle &tz, uint32_t col_idx
     return false;
 }
 
+bool TzdbSkipIndexMayMatchStringFunc(const TzdbTableHandle &tz, uint32_t col_idx, uint32_t rg_idx,
+                                     const std::string &func_name, const std::string &pattern) {
+    if (!tz.HasSkipIndexForCol(col_idx) || col_idx >= tz.num_cols() ||
+        tz.col_schema(col_idx).logical_type != TZDB_TYPE_VARCHAR) {
+        return true;
+    }
+    if (func_name == "contains" || func_name == "prefix" || func_name == "suffix") {
+        if (pattern.size() >= 3u) {
+            return tz.MayContainTrigram(col_idx, rg_idx,
+                                        reinterpret_cast<const uint8_t *>(pattern.data()),
+                                        pattern.size(), /*case_insensitive=*/false);
+        }
+        return true;
+    }
+    if (func_name == "~~") {
+        return ProbeLikePatternTrigrams(tz, col_idx, rg_idx, pattern, /*case_insensitive=*/false);
+    }
+    if (func_name == "~~*") {
+        return ProbeLikePatternTrigrams(tz, col_idx, rg_idx, pattern, /*case_insensitive=*/true);
+    }
+    return true;
+}
+
 } // namespace tenzza
 } // namespace duckdb
