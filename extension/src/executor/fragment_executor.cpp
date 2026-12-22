@@ -553,8 +553,14 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 }
             }
             for (const auto &tf_entry : get.table_filters.filters) {
-                if (tf_entry.first < get.returned_types.size() &&
-                    !ValidateSupportedTypeAndCollation(get.returned_types[tf_entry.first],
+                if (!tf_entry.second) {
+                    continue;
+                }
+                if (tf_entry.first >= get.returned_types.size()) {
+                    fail_reason = "Direct storage table filter column index out of bounds";
+                    return nullptr;
+                }
+                if (!ValidateSupportedTypeAndCollation(get.returned_types[tf_entry.first],
                                                        fail_reason)) {
                     return nullptr;
                 }
@@ -1703,6 +1709,15 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
         }
         break;
     case ExecNodeKind::DISTINCT:
+        if (!node.orders.empty()) {
+            caps.has_order_by = true;
+            for (size_t i = 0; i < node.orders.size(); ++i) {
+                if (node.orders[i].expression) {
+                    InspectExprForVariantCaps(*node.orders[i].expression,
+                                              ExprLoweringSite::PROJECTION, caps);
+                }
+            }
+        }
         for (size_t i = 0; i < node.expressions.size(); ++i) {
             if (node.expressions[i]) {
                 InspectExprForVariantCaps(*node.expressions[i], ExprLoweringSite::PROJECTION, caps);

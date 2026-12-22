@@ -276,6 +276,16 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
         projected_col_ids.push_back(primary);
     }
 
+    for (auto it = get.table_filters.filters.begin(); it != get.table_filters.filters.end(); ++it) {
+        if (!it->second) {
+            continue;
+        }
+        if (IsVirtualColumn(it->first) ||
+            get.virtual_columns.find(it->first) != get.virtual_columns.end()) {
+            return FailPtr(fail_reason, "virtual column table filter in parquet LogicalGet");
+        }
+    }
+
     ParquetEligibilityRequest req;
     std::vector<std::string> local_paths;
     local_paths.reserve(all_files.size());

@@ -800,6 +800,7 @@ __global__ void DecodeDefLevelsKernel(const TenzzaParquetPageDecodeReq *pages, u
             if (s_err != TENZZA_OK) {
                 if (tid == 0u) RecordError(ctrl, s_err);
                 page_failed = true;
+                __syncthreads();
                 break;
             }
 

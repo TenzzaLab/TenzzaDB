@@ -804,3 +804,57 @@ def test_metamorphic_norec_and_tlp_adversarial_types(
             )
     finally:
         gpu_con.close()
+
+
+def test_distinct_on_order_by_dag_cse_no_collision(tmp_path: Path) -> None:
+    """Two DISTINCT ON (k) subqueries with opposite ORDER BY must never collide in DagCteCache."""
+    device = _require_gpu_device()
+    db_path = tmp_path / "distinct_on_cse.duckdb"
+
+    q_asc_desc = """
+        SELECT a.k, a.v AS first_v, b.v AS last_v
+        FROM (SELECT DISTINCT ON (k) k, v FROM dist_t ORDER BY v ASC NULLS LAST) a
+        JOIN (SELECT DISTINCT ON (k) k, v FROM dist_t ORDER BY v DESC NULLS LAST) b
+          ON a.k = b.k
+        ORDER BY a.k
+    """
+    q_nulls_order = """
+        SELECT a.k, a.v AS first_v, b.v AS last_v
+        FROM (SELECT DISTINCT ON (k) k, v FROM dist_t ORDER BY v ASC NULLS FIRST) a
+        JOIN (SELECT DISTINCT ON (k) k, v FROM dist_t ORDER BY v ASC NULLS LAST) b
+          ON a.k = b.k
+        ORDER BY a.k
+    """
+
+    cpu_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        cpu_con.execute(
+            """
+            CREATE TABLE dist_t AS
+            SELECT
+                CAST(i % 16 AS BIGINT) AS k,
+                CASE WHEN i % 5 = 0 THEN NULL ELSE CAST(i AS BIGINT) END AS v
+            FROM range(0, 2048) r(i)
+            """
+        )
+        cpu_con.execute("CHECKPOINT")
+        exp_asc_desc = cpu_con.execute(q_asc_desc).fetchall()
+        exp_nulls_order = cpu_con.execute(q_nulls_order).fetchall()
+    finally:
+        cpu_con.close()
+
+    assert len(exp_asc_desc) == 16
+    assert all(first_v != last_v for _, first_v, last_v in exp_asc_desc)
+    assert len(exp_nulls_order) == 16
+    assert all(first_v is None and last_v is not None and first_v != last_v for _, first_v, last_v in exp_nulls_order)
+
+    gpu_con = tenzza.connect(str(db_path), mode="gpu", device=device, read_only=True, cpu_threads=2)
+    try:
+        got_asc_desc = _run_gpu_checked(gpu_con, q_asc_desc, exp_asc_desc, "distinct_on_cse/asc_vs_desc")
+        assert all(first_v != last_v for _, first_v, last_v in got_asc_desc)
+        got_nulls_order = _run_gpu_checked(
+            gpu_con, q_nulls_order, exp_nulls_order, "distinct_on_cse/nulls_first_vs_last"
+        )
+        assert all(first_v != last_v for _, first_v, last_v in got_nulls_order)
+    finally:
+        gpu_con.close()

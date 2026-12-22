@@ -1044,6 +1044,29 @@ def test_store_3d_parquet_bss_pageindex_bloom_nan_parity_and_gpu(
         gpu_con.close()
 
 
+def test_store_3e_parquet_virtual_column_filter_auto_fallback(
+    canonical_stores: dict[str, Any],
+) -> None:
+    """Pushed virtual-column table filter (file_row_number) must cleanly fall back in mode='auto'."""
+    device = canonical_stores["device"]
+    pq_src = f"read_parquet('{sql_quote_path(canonical_stores['pq_snappy'])}')"
+    sql = f"SELECT rid, f64 FROM {pq_src} WHERE file_row_number > 10 ORDER BY rid LIMIT 20"
+
+    cpu_con = duckdb.connect(":memory:", config={"threads": "2"})
+    try:
+        expected = cpu_con.execute(sql).fetchall()
+    finally:
+        cpu_con.close()
+    assert len(expected) == 20
+
+    auto_con = tenzza.connect(":memory:", mode="auto", device=device, cpu_threads=2)
+    try:
+        got = auto_con.execute(sql).fetchall()
+    finally:
+        auto_con.close()
+    _assert_bit_identical_rows(got, expected, "parquet_virtual_filter_auto/file_row_number_gt_10")
+
+
 # ---------------------------------------------------------------------------
 # Backend 4: Vortex (`read_vortex` Golden Fixture + Dynamic Writer When Installed)
 # ---------------------------------------------------------------------------

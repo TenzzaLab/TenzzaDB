@@ -1344,6 +1344,20 @@ void BuildNodeSigRecursive(const ExecNode &node,
                 return;
             }
         }
+        oss << "];ORD=[";
+        for (size_t i = 0u; i < node.orders.size(); ++i) {
+            if (i > 0u) {
+                oss << ",";
+            }
+            oss << static_cast<int>(node.orders[i].type) << ":"
+                << static_cast<int>(node.orders[i].null_order) << ":";
+            if (!node.orders[i].expression ||
+                !CanonicalizeExprToString(*node.orders[i].expression, &ch.binding_to_slot, oss,
+                                          0)) {
+                sig_map[&node] = info;
+                return;
+            }
+        }
         oss << "]";
         info.eligible = true;
         break;
