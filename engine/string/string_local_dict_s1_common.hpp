@@ -956,23 +956,29 @@ __device__ __forceinline__ bool FsstHostExtractAndHash(
         }
     }
 
+    bool ci_desynced = false;
     auto emit_no_match = [&]() {
-        uint32_t dlen = out;
-        while (ci < clen) {
-            const uint8_t c = p[ci];
-            if (c == 255u) {
-                if (ci + 1u >= clen) break;
-                ++dlen;
-                ci += 2u;
-            } else {
-                dlen += static_cast<uint32_t>(s_slen[c]);
-                ++ci;
+        uint32_t dlen = 0u;
+        if (ci_desynced) {
+            dlen = tenzza::tl::FsstMeasureLen(p, 0u, clen, s_slen);
+        } else {
+            dlen = out;
+            while (ci < clen) {
+                const uint8_t c = p[ci];
+                if (c == 255u) {
+                    if (ci + 1u >= clen) break;
+                    ++dlen;
+                    ci += 2u;
+                } else {
+                    dlen += static_cast<uint32_t>(s_slen[c]);
+                    ++ci;
+                }
             }
         }
         dlen_out = dlen;
         rel_off = 0u;
         key_len = dlen;
-        hash_out = (in_dec && dlen <= dec_valid)
+        hash_out = (!ci_desynced && in_dec && dlen <= dec_valid)
                        ? HashBytes64((dlen > 0u) ? dec : nullptr, dlen)
                        : FsstStreamHashSlice(p, clen, s_sym, s_slen, 0u, dlen);
         return true;
@@ -1065,6 +1071,7 @@ __device__ __forceinline__ bool FsstHostExtractAndHash(
         }
     } else if (delim > matched_plen) {
         if (!has_nl) {
+            ci_desynced = true;
             if (!seg_has_nl_sym) {
                 while (ci + 8u <= clen) {
                     if (SwarEqZeroMask(LoadU64Unaligned(p + ci) ^ 0xFFFFFFFFFFFFFFFFULL) != 0ULL) {

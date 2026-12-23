@@ -1160,7 +1160,8 @@ __global__ void DictFsstSliceAggKernel(
                             uint64_t k0 = 0ULL, k1 = 0ULL;
                             const uint32_t k_beg = cached_rel;
                             const uint32_t k_end = cached_rel + cached_klen;
-                            const uint32_t pref_lim = (WantMin || WantMax) ? 32u : 0u;
+                            const uint32_t min_lim = (filter_neq_empty != 0u) ? 1u : 0u;
+                            const uint32_t pref_lim = (WantMin || WantMax) ? 32u : min_lim;
                             const uint32_t byte_lim = (k_end > pref_lim) ? k_end : pref_lim;
 
                             while (i < sp.len && dlen < byte_lim) {

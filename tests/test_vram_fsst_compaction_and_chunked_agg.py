@@ -456,3 +456,259 @@ def test_fused_date_timestamp_infinity_interval_parity(
                     con.execute(sql).fetchall()
         finally:
             con.close()
+
+
+def _build_dict_fsst_s1_cms_db(db_path: Path, n_rows: int = 760_000) -> None:
+    """Build a multi-RG table whose VARCHAR column compacts into TENZZA_VNATIVE_SEG_DICT_FSST
+    with >262,144 unique entries so S1 slice-agg activates both CMS Pass-1 (FsstHostExtractAndHash)
+    and cached Pass-2 (DictFsstSliceAggKernel have_cached=true) when HAVING COUNT(*) >= 4.
+
+    Uses distinct prime/spaced moduli so every top group has a strictly unique count (avoiding
+    tie-ordering ambiguity without adding a secondary ORDER BY tie-break key that would bypass S1).
+    """
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE s1_edge_urls AS
+            SELECT
+                i::BIGINT AS row_id,
+                CASE
+                    WHEN i % 1009 = 0 THEN NULL
+                    WHEN i % 1013 = 0 THEN ''
+                    WHEN i % 199 = 1 THEN '   '
+                    WHEN i % 293 = 2 THEN '     '
+                    WHEN i % 193 = 3 THEN
+                        'http://example.com/path/to/page' || chr(10) || 'more'
+                    WHEN i % 211 = 4 THEN
+                        'https://www.site.org/a/b' || chr(10) || 'c'
+                    WHEN i % 229 = 5 THEN
+                        'http://longnl.example.com/alpha/beta/gamma/delta/epsilon/zeta'
+                        || chr(10) || 'tail_after_newline_payload'
+                    WHEN i % 251 = 6 THEN
+                        'https://www.deepnl.example.org/p0/p1/p2/p3/p4/p5/p6/p7/p8'
+                        || chr(10) || 'after_nl_end'
+                    WHEN i % 263 = 7 THEN
+                        '  trimmed_hot_0  '
+                    WHEN i % 277 = 8 THEN
+                        '  trimmed_hot_1  '
+                    WHEN i % 151 = 9 THEN
+                        'https://ultra0.example.org/'
+                        || repeat('abcdefghij_', 46) || 'TAIL_0_END'
+                    WHEN i % 163 = 10 THEN
+                        'https://ultra1.example.org/'
+                        || repeat('klmnopqrst_', 46) || 'TAIL_1_END'
+                    WHEN i % 11 = 0 THEN
+                        'https://www.top0.example.com/articles/sec/'
+                        || (i % 40)::VARCHAR || '/' || repeat('common_url_token_', 4)
+                    WHEN i % 13 = 0 THEN
+                        'https://www.top1.example.com/articles/sec/'
+                        || (i % 40)::VARCHAR || '/' || repeat('common_url_token_', 4)
+                    WHEN i % 17 = 0 THEN
+                        'http://plain0.example.net/items/view/'
+                        || (i % 30)::VARCHAR || '/' || repeat('common_url_token_', 4)
+                    WHEN i % 19 = 0 THEN
+                        'http://plain1.example.net/items/view/'
+                        || (i % 30)::VARCHAR || '/' || repeat('common_url_token_', 4)
+                    ELSE
+                        'https://u' || ((i % 380000) % 5000)::VARCHAR
+                        || '.filler.example.com/path/seg/' || (i % 380000)::VARCHAR
+                        || '/' || repeat('common_url_token_', 4)
+                END AS url
+            FROM range({n_rows}) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+
+@pytest.fixture(scope="module")
+def dict_fsst_s1_cms_fixture(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    base = tmp_path_factory.mktemp("dict_fsst_s1_cms")
+    ref_db = base / "s1_edge_urls_ref.db"
+    shell_db = base / "s1_edge_urls_tzdb.db"
+    _build_dict_fsst_s1_cms_db(ref_db)
+    _export_companion_tzdb(ref_db, shell_db, "s1_edge_urls", _GPU_DEVICE, rg_size=16384)
+    return ref_db, shell_db
+
+
+def test_dict_fsst_s1_host_extract_newline_after_slash_parity(
+    dict_fsst_s1_cms_fixture: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1 regression: HOST_EXTRACT S1 over DICT_FSST on URLs containing '\n' after '/'
+    must return the exact full untransformed string key and exact group counts in both
+    use_cms_cache=true (HAVING COUNT(*) >= 4) and use_cms_cache=false (no HAVING) paths,
+    under both default and TENZZA_DISABLE_SPECIALIZATIONS=1."""
+    ref_db, shell_db = dict_fsst_s1_cms_fixture
+    queries = [
+        (
+            "host_extract_cms_cache_count",
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h, "
+            "COUNT(*) AS c "
+            "FROM s1_edge_urls WHERE url <> '' "
+            "GROUP BY 1 HAVING COUNT(*) >= 4 ORDER BY c DESC LIMIT 12",
+        ),
+        (
+            "host_extract_cms_cache_q28_shape",
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h, "
+            "AVG(LENGTH(url)) AS avg_l, COUNT(*) AS c, MIN(url) AS min_u "
+            "FROM s1_edge_urls WHERE url <> '' "
+            "GROUP BY 1 HAVING COUNT(*) >= 4 ORDER BY c DESC LIMIT 12",
+        ),
+        (
+            "host_extract_no_cms_count",
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h, "
+            "COUNT(*) AS c "
+            "FROM s1_edge_urls WHERE url <> '' "
+            "GROUP BY 1 ORDER BY c DESC LIMIT 12",
+        ),
+    ]
+
+    expected_nl_keys = {
+        "http://example.com/path/to/page\nmore",
+        "https://www.site.org/a/b\nc",
+        "http://longnl.example.com/alpha/beta/gamma/delta/epsilon/zeta\ntail_after_newline_payload",
+        "https://www.deepnl.example.org/p0/p1/p2/p3/p4/p5/p6/p7/p8\nafter_nl_end",
+    }
+
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
+    try:
+        distinct_urls = oracle.execute("SELECT COUNT(DISTINCT url) FROM s1_edge_urls").fetchone()[0]
+        assert distinct_urls > 262_144, (
+            f"Expected >262,144 distinct entries to activate S1 CMS, got {distinct_urls}"
+        )
+        expected = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    for name in ("host_extract_cms_cache_count", "host_extract_no_cms_count"):
+        present = {row[0] for row in expected[name]}
+        assert expected_nl_keys.issubset(present), (
+            f"{name}: oracle missing expected newline-after-slash keys: "
+            f"{expected_nl_keys - present}"
+        )
+        counts = [row[1] for row in expected[name]]
+        assert len(counts) == len(set(counts)), (
+            f"{name}: expected strictly distinct top-12 counts, got {counts}"
+        )
+
+    for disable_spec in ("0", "1"):
+        if disable_spec == "1":
+            monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        else:
+            monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+        con = tenzza.connect(
+            str(shell_db), mode="gpu", device=_GPU_DEVICE, read_only=True, cpu_threads=2
+        )
+        try:
+            gpu_runs = 0
+            for name, sql in queries:
+                st0 = tenzza.status(con)
+                got = con.execute(sql).fetchall()
+                st1 = tenzza.status(con)
+                if int(st1["native_query_executions"]) > int(st0["native_query_executions"]):
+                    gpu_runs += 1
+                if disable_spec == "0":
+                    assert st1.get("physical_variant") == "agg.a3_compressed_preagg", (
+                        f"{name}: expected S1 agg.a3_compressed_preagg, got {st1}"
+                    )
+                _assert_rows_equal(got, expected[name], f"[ds={disable_spec}] {name}")
+            assert gpu_runs == len(queries), (
+                f"Expected native GPU execution for all HOST_EXTRACT queries (ds={disable_spec}), "
+                f"got {gpu_runs}/{len(queries)}"
+            )
+            st_final = tenzza.status(con)
+            assert int(st_final.get("eviction_count", 0)) == 0, (
+                f"Unexpected store evictions (ds={disable_spec}): {st_final}"
+            )
+        finally:
+            con.close()
+
+
+def test_dict_fsst_s1_empty_slice_filter_neq_empty_parity(
+    dict_fsst_s1_cms_fixture: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-2 regression: SUBSTRING(col, 500, 10) and TRIM(col) with WHERE col <> '' over
+    DICT_FSST must preserve all non-empty rows whose transformed slice is empty ''
+    (zero dropped rows) in both CMS-cached (HAVING COUNT(*) >= 4) and non-CMS paths,
+    under both default and TENZZA_DISABLE_SPECIALIZATIONS=1."""
+    ref_db, shell_db = dict_fsst_s1_cms_fixture
+    queries = [
+        (
+            "substring_500_10_no_cms",
+            "SELECT SUBSTRING(url, 500, 10) AS k, COUNT(*) AS c "
+            "FROM s1_edge_urls WHERE url <> '' "
+            "GROUP BY 1 ORDER BY 2 DESC LIMIT 10",
+            True,
+        ),
+        (
+            "substring_500_10_cms_cache",
+            "SELECT SUBSTRING(url, 500, 10) AS k, COUNT(*) AS c "
+            "FROM s1_edge_urls WHERE url <> '' "
+            "GROUP BY 1 HAVING COUNT(*) >= 4 ORDER BY 2 DESC LIMIT 10",
+            True,
+        ),
+        (
+            "trim_ws_no_cms",
+            "SELECT TRIM(url) AS k, COUNT(*) AS c "
+            "FROM s1_edge_urls WHERE url <> '' "
+            "GROUP BY 1 ORDER BY 2 DESC LIMIT 10",
+            False,
+        ),
+        (
+            "trim_ws_cms_cache",
+            "SELECT TRIM(url) AS k, COUNT(*) AS c "
+            "FROM s1_edge_urls WHERE url <> '' "
+            "GROUP BY 1 HAVING COUNT(*) >= 4 ORDER BY 2 DESC LIMIT 10",
+            False,
+        ),
+    ]
+
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
+    try:
+        expected = {name: oracle.execute(sql).fetchall() for name, sql, _ in queries}
+    finally:
+        oracle.close()
+
+    for name, rows in expected.items():
+        empty_counts = [row[1] for row in rows if row[0] == ""]
+        assert len(empty_counts) == 1 and empty_counts[0] > 0, (
+            f"{name}: expected positive '' group in oracle rows, got {rows[:5]}"
+        )
+        counts = [row[1] for row in rows]
+        assert len(counts) == len(set(counts)), (
+            f"{name}: expected strictly distinct top-10 counts, got {counts}"
+        )
+
+    for disable_spec in ("0", "1"):
+        if disable_spec == "1":
+            monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        else:
+            monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+        con = tenzza.connect(
+            str(shell_db), mode="gpu", device=_GPU_DEVICE, read_only=True, cpu_threads=2
+        )
+        try:
+            gpu_runs = 0
+            for name, sql, expect_s1 in queries:
+                st0 = tenzza.status(con)
+                got = con.execute(sql).fetchall()
+                st1 = tenzza.status(con)
+                if int(st1["native_query_executions"]) > int(st0["native_query_executions"]):
+                    gpu_runs += 1
+                if disable_spec == "0" and expect_s1:
+                    assert st1.get("physical_variant") == "agg.a3_compressed_preagg", (
+                        f"{name}: expected S1 agg.a3_compressed_preagg, got {st1}"
+                    )
+                _assert_rows_equal(got, expected[name], f"[ds={disable_spec}] {name}")
+            assert gpu_runs == len(queries), (
+                f"Expected native GPU execution for all empty-slice queries (ds={disable_spec}), "
+                f"got {gpu_runs}/{len(queries)}"
+            )
+            st_final = tenzza.status(con)
+            assert int(st_final.get("eviction_count", 0)) == 0, (
+                f"Unexpected store evictions (ds={disable_spec}): {st_final}"
+            )
+        finally:
+            con.close()
