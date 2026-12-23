@@ -43,11 +43,11 @@ def sessions(tmp_path_factory):
 
 def measure(gpu, sql, expected, *, sentinel=True, calibration=False):
     """Bracket exactly one materialized query, excluding status reads from latency."""
-    before = dict(gpu.status())
+    before = dict((tenzza := sys.modules['tenzza']).status(gpu))
     start = perf_counter_ns()
     actual = gpu.execute(sql).fetchall()
     elapsed = perf_counter_ns() - start
-    assert_native(before, dict(gpu.status()), sentinel=sentinel, calibration=calibration)
+    assert_native(before, dict(tenzza.status(gpu)), sentinel=sentinel, calibration=calibration)
     assert len(actual) == len(expected) > 0
     for index, (row, reference) in enumerate(zip(actual, expected)):
         assert len(row) == len(reference)
