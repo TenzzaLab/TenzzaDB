@@ -78,7 +78,7 @@ flowchart TD
   1. Register new variants declaratively in `KernelRegistry` (`duckdb_extension/src/runtime/kernel_registry.{hpp,cpp}` or modular runtime registration) under one of the 10 bounded `LogicalOpClass`es with an accurate `is_eligible` predicate and `estimate_cost_us` model so `KernelSelector` selects the variant **naturally when `TQEX_FORCE_PHYSICAL_VARIANT` is UNSET**.
   2. Author GPU kernels as either:
      - **Declarative TileLang PrimFunc** in `native/tilelang/tcr_fused_ops.py` followed by `.venv/bin/python native/tilelang/generate_kernels.py` (regenerating byte-exact CUDA `.cu`, ROCm `.hip`, and `.hpp`), OR
-     - **Portable HIP/CUDA kernel** in `native/kernels/`, `native/string_engine/`, `native/expr_engine/`, or `native/tcr/` linked into `_tqex_fast_only_gpu_sources` (**zero LibTorch**, using `hip*` APIs via `native/src/tqex_gpu_compat.hpp`, wave32/wave64 safe, zero spin-locks, zero raw `cuda*` calls, `.hpp` for device headers).
+     - **Portable HIP/CUDA kernel** in `engine/runtime/`, `engine/string/`, `engine/expr/`, or `engine/ops/` linked into `libtenzza_engine.so` (**zero external tensor runtime dependencies**, using `hip*` APIs via `engine/runtime/gpu_compat.hpp`, wave32/wave64 safe, zero spin-locks, zero raw `cuda*` calls, `.hpp` for device headers).
   3. Keep `duckdb_extension/src/` strict `-std=c++11`, `native/` C++20 and `make -C native canary-cxx23` **0 warnings**, pure C headers in `native/include/`, and `<= 2,500` LOC per file.
   4. **Protected-Path Policy — NEVER touch**:
      - `scripts/ci/*`

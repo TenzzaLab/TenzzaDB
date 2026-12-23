@@ -640,6 +640,11 @@ __global__ void CaseWhenCopyKernel(const ExtStrInputDev *__restrict__ d_vals,
 }
 
 } // namespace
+
+int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inputs, uint8_t mode,
+                                const char *h_sep_or_null, uint32_t sep_len, uint8_t sep_is_null,
+                                TenzzaColumnView *dst_out, int32_t device_id);
+
 } // namespace tenzza::string::ext
 
 extern "C" {
@@ -649,6 +654,10 @@ int32_t tenzza_string_concat(const TenzzaColumnView *inputs, uint32_t num_inputs
                               TenzzaColumnView *dst_out, int32_t device_id) {
     using namespace tenzza::string::ext;
     if (!dst_out) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (mode >= TENZZA_STR_DYN_CONTAINS_2COL) {
+        return EvalDynamicStringOpHost(inputs, num_inputs, mode, h_sep_or_null, sep_len,
+                                       sep_is_null, dst_out, device_id);
+    }
     ResetOutView(dst_out, TENZZA_DTYPE_VARCHAR);
     if (!inputs || num_inputs == 0u) return TENZZA_STRING_ERR_INVALID_ARG;
     if (num_inputs > 256u || mode > 2u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;

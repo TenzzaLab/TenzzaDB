@@ -15,6 +15,7 @@
 #include "executor/dict_propagation.hpp"
 #include "executor/join_runtime_aqe.hpp"
 #include "executor/ops_join_sip.hpp"
+#include "executor/ops_join_residual_rewrite.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_window_ext.hpp"
 #include "abi/primitives_loader.hpp"
@@ -482,6 +483,16 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
 
     int32_t forced_join_hint = TENZZA_JOIN_VARIANT_AUTO;
     const bool has_forced_join = TryParseForcedJoinVariant(state.forced_variant, forced_join_hint);
+
+    // Algebraic rewrites: extremal/distinct-2 build reduction + general build-tuple dedup for
+    // skewed residual SEMI/ANTI/MARK joins, and O(P + B) decomposition of disjunctive OR equi-joins.
+    if (!has_forced_join) {
+        DeviceTable rewrite_out;
+        if (TryExecuteJoinAlgebraicRewrite(state, node, lhs_table, rhs_table, late_override,
+                                           rewrite_out)) {
+            return rewrite_out;
+        }
+    }
 
     // Hardware-grounded runtime AQE build/probe side swap for INNER and CROSS joins using
     // actual observed surviving rows & row widths, never placing a masked table onto build

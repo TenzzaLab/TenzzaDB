@@ -7,6 +7,8 @@
 // Strict -std=c++11.
 
 #include "executor/ops_join_sip.hpp"
+#include "executor/ops_join_residual_rewrite.hpp"
+#include "executor/ops_internal.hpp"
 #include "executor/case_enum_key.hpp"
 #include "executor/join_runtime_aqe.hpp"
 
@@ -21,6 +23,7 @@
 #include "storage/duckdb_storage_stats.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -473,6 +476,10 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasHashJoin()) {
         return false;
+    }
+
+    if (TryExecuteDisjunctiveInnerCountStarOnGpu(state, agg_node, out_table)) {
+        return true;
     }
 
     const bool planner_selected_star =
@@ -1455,9 +1462,241 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         }
         (void)slot_bytes;
     }
+    // Deliverable 3 fast path for 1-stage pure-equi SEMI/ANTI -> AGGREGATE:
+    //   1. Ungrouped COUNT(*) only: skip partitioned_zeromat so join_core_eval routes directly
+    //      into TryExecuteSemiDedupHashSet COUNT-ONLY mode (zero bitmask or row-ID writes).
+    //   2. Grouped / general aggs over SEMI/ANTI on medium/large builds (>= 4096 rows):
+    //      evaluate the SEMI/ANTI filter via join_core_eval BITMASK_OUT (hitting Tier-1/Tier-2
+    //      L2-partitioned TryExecuteSemiDedupHashSet!), attach the compact 1-bit/row mask onto
+    //      zero-copy StoreRef `probe_table`, and run native GPU `RunGroupedAggWithRetry`!
+    const bool is_s1_semi_anti_dedup_eligible = [&]() {
+        if (S != 1u || post_filter_expr != nullptr || forced_part_zeromat ||
+            (stages[0].join_kind != TENZZA_JOIN_SEMI && stages[0].join_kind != TENZZA_JOIN_ANTI) ||
+            build_tables[0].row_count < 4096ULL || probe_table.row_count == 0ULL ||
+            probe_table.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+            stage_keys[0].empty() || stage_keys[0].size() > 2u) {
+            return false;
+        }
+        const bool one_varchar =
+            (stage_keys[0].size() == 1u &&
+             build_tables[0].columns[stage_keys[0][0].build_col_idx].dtype == TENZZA_DTYPE_VARCHAR);
+        if (!one_varchar) {
+            for (size_t k = 0u; k < stage_keys[0].size(); ++k) {
+                const TenzzaDType dt = build_tables[0].columns[stage_keys[0][k].build_col_idx].dtype;
+                if (!((dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) ||
+                      dt == TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_F32 ||
+                      dt == TENZZA_DTYPE_F64)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }();
+    bool is_ungrouped_count_star_only = (nk == 0u && na > 0u);
+    for (uint32_t a = 0u; is_ungrouped_count_star_only && a < na; ++a) {
+        if (agg_items[a].agg_op != TENZZA_AGG_OP_COUNT_STAR) {
+            is_ungrouped_count_star_only = false;
+        }
+    }
+
+    if (is_s1_semi_anti_dedup_eligible && !is_ungrouped_count_star_only &&
+        !state.disable_specializations &&
+        (state.forced_variant.empty() || state.forced_variant == "agg.l2_radix" ||
+         state.forced_variant == "agg.a4_global_hash" ||
+         (state.forced_variant == "agg.a0_tree_rle" && nk == 0u))) {
+        DeviceBuffer d_semi_bitmask;
+        if (probe_table.has_filter_bitmask) {
+            d_semi_bitmask = IntersectBitmasksOnGpu(probe_table.filter_bitmask,
+                                                    probe_table.filter_bitmask,
+                                                    probe_table.row_count, state.device_id);
+        } else {
+            d_semi_bitmask.Allocate(BitmaskWordCount(probe_table.row_count) * sizeof(uint64_t),
+                                    state.device_id);
+        }
+        TenzzaJoinPlanDesc bm_plan = stage_plans[0];
+        bm_plan.variant_hint = TENZZA_JOIN_VARIANT_AUTO;
+        bm_plan.enable_zero_mat_agg_sink = 0u;
+        bm_plan.chained_agg_plan_or_null = nullptr;
+        bm_plan.plan_flags = TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT;
+        if (probe_table.has_filter_bitmask) {
+            bm_plan.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK;
+        }
+        TenzzaJoinResultDesc bm_res;
+        std::memset(&bm_res, 0, sizeof(bm_res));
+        bm_res.d_mark_valid_bits_out = d_semi_bitmask.As<uint64_t>();
+        const int32_t bm_rc = api.join_core_eval(&build_descs[0], &probe_desc, &bm_plan, &bm_res,
+                                                 state.device_id);
+        if (bm_rc == TENZZA_JOIN_OK) {
+            RecordExecutedJoinVariant(state, bm_res.executed_variant);
+            state.RecordKernelLaunch(1ULL);
+            const uint64_t surv_n = bm_res.out_match_count;
+            if (surv_n == 0ULL) {
+                return finish_empty_star_agg();
+            }
+            if (surv_n < probe_table.row_count) {
+                probe_table.has_filter_bitmask = true;
+                probe_table.filter_bitmask = std::move(d_semi_bitmask);
+                probe_table.has_filter_surviving_count = true;
+                probe_table.filter_surviving_count = surv_n;
+                probe_table.filter_surviving_row_ids.Reset();
+            } else {
+                probe_table.has_filter_bitmask = false;
+                probe_table.filter_bitmask.Reset();
+                probe_table.has_filter_surviving_count = false;
+                probe_table.filter_surviving_count = 0ULL;
+                probe_table.filter_surviving_row_ids.Reset();
+            }
+
+            if (probe_table.has_filter_bitmask) {
+                bool need_err_compact = false;
+                for (uint32_t k = 0u; k < nk && !need_err_compact; ++k) {
+                    if (inlined_groups[k] && ExprContainsErrorFunction(*inlined_groups[k])) {
+                        need_err_compact = true;
+                    }
+                }
+                for (uint32_t a = 0u; a < na && !need_err_compact; ++a) {
+                    if (agg_items[a].has_value_expr && agg_items[a].value_expr &&
+                        ExprContainsErrorFunction(*agg_items[a].value_expr)) {
+                        need_err_compact = true;
+                    }
+                }
+                if (need_err_compact) {
+                    EnsureCompactedOnGpu(probe_table, state.device_id);
+                    if (probe_table.row_count == 0ULL) {
+                        return finish_empty_star_agg();
+                    }
+                }
+            }
+
+            // Build `work_table` directly on masked zero-copy `probe_table` (compact on retry if
+            // any key/agg expression throws on a masked-out row).
+            DeviceTable agg_work;
+            std::vector<TenzzaAggKeySpec> m_kspecs(nk);
+            std::vector<TenzzaAggSpec> m_aspecs(na);
+            std::vector<LogicalType> m_atypes(na);
+            std::vector<TenzzaDType> m_adtypes(na);
+            std::vector<uint64_t> m_avcaps(na, 0ULL);
+            for (int eval_pass = 0; eval_pass < 2; ++eval_pass) {
+                try {
+                    agg_work = DeviceTable();
+                    agg_work.row_count = probe_table.row_count;
+                    agg_work.device_id = state.device_id;
+                    ops_detail::ShareFilterBitmaskMeta(probe_table, agg_work);
+                    agg_work.columns.reserve(nk + na);
+                    for (uint32_t k = 0u; k < nk; ++k) {
+                        std::memset(&m_kspecs[k], 0, sizeof(TenzzaAggKeySpec));
+                        m_kspecs[k].col_idx = static_cast<uint32_t>(agg_work.columns.size());
+                        agg_work.columns.push_back(EvaluateExprOnGpu(
+                            state, probe_table, *inlined_groups[k], ExprLoweringSite::GROUP_BY_KEY));
+                    }
+                    for (uint32_t a = 0u; a < na; ++a) {
+                        std::memset(&m_aspecs[a], 0, sizeof(TenzzaAggSpec));
+                        m_aspecs[a].agg_op = static_cast<int32_t>(agg_items[a].agg_op);
+                        if (agg_items[a].has_value_expr) {
+                            m_aspecs[a].value_col_idx =
+                                static_cast<uint32_t>(agg_work.columns.size());
+                            agg_work.columns.push_back(EvaluateExprOnGpu(
+                                state, probe_table, *agg_items[a].value_expr,
+                                ExprLoweringSite::AGG_INPUT));
+                        }
+                        m_atypes[a] = agg_items[a].return_type;
+                        m_adtypes[a] = agg_items[a].kernel_out_dtype;
+                        m_avcaps[a] = (m_adtypes[a] == TENZZA_DTYPE_VARCHAR) ? 4096ULL : 0ULL;
+                    }
+                    break;
+                } catch (const OutOfRangeException &) {
+                    if (eval_pass == 0 && probe_table.has_filter_bitmask) {
+                        EnsureCompactedOnGpu(probe_table, state.device_id);
+                        if (probe_table.row_count == 0ULL) return finish_empty_star_agg();
+                        continue;
+                    }
+                    throw;
+                } catch (const ConversionException &) {
+                    if (eval_pass == 0 && probe_table.has_filter_bitmask) {
+                        EnsureCompactedOnGpu(probe_table, state.device_id);
+                        if (probe_table.row_count == 0ULL) return finish_empty_star_agg();
+                        continue;
+                    }
+                    throw;
+                }
+            }
+
+            for (size_t c = 0u; c < agg_work.columns.size(); ++c) {
+                DeviceColumn &col = agg_work.columns[c];
+                if (col.IsNativeNested()) {
+                    col = EncodeNativeNestedSortKeyOnGpu(col, state.device_id);
+                } else if (col.IsTransientDict()) {
+                    col = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
+                } else if (col.IsIndexedStoreRef()) {
+                    col = MaterializeStoreRefToFlatOnGpu(col, state.device_id);
+                } else if (col.IsStoreRef() &&
+                           (state.device_id != 0 || col.dtype == TENZZA_DTYPE_I128)) {
+                    EnsureFlatOnGpu(col, state.device_id);
+                }
+            }
+
+            ops_detail::GroupedAggExecOptions gopts;
+            gopts.estimated_ndv = agg_plan.ndv_hint;
+            int32_t agg_vhint = TENZZA_AGG_VARIANT_AUTO;
+            if (state.forced_variant == "agg.l2_radix") {
+                agg_vhint = TENZZA_AGG_VARIANT_L2_RADIX;
+            } else if (state.forced_variant == "agg.a4_global_hash") {
+                agg_vhint = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+            } else if (state.forced_variant == "agg.a0_tree_rle") {
+                agg_vhint = TENZZA_AGG_VARIANT_A0_TREE_RLE;
+            }
+            DeviceBuffer d_rep;
+            std::vector<DeviceColumn> m_okeys;
+            std::vector<DeviceColumn> m_oaggs;
+            TenzzaAggResultDesc m_res;
+            std::memset(&m_res, 0, sizeof(m_res));
+            ops_detail::RunGroupedAggWithRetry(state, agg_work, m_kspecs, m_aspecs, m_atypes,
+                                               m_adtypes, m_avcaps, agg_vhint, true, &gopts, d_rep,
+                                               m_okeys, m_oaggs, m_res);
+
+            DeviceTable res;
+            res.row_count = m_res.out_num_groups;
+            res.device_id = state.device_id;
+            res.bindings = agg_node.output_bindings;
+            res.columns.reserve(nk + na);
+            for (uint32_t k = 0u; k < nk; ++k) {
+                if (case_enum_dicts[k].active) {
+                    m_okeys[k] = RemapCaseEnumKeyColumnToVarchar(
+                        state, m_okeys[k], case_enum_dicts[k].dict_vals,
+                        case_enum_dicts[k].orig_type);
+                }
+                if (k < agg_node.output_types.size() &&
+                    m_okeys[k].logical_type != agg_node.output_types[k]) {
+                    m_okeys[k] = CastColumnOnGpu(state, m_okeys[k], agg_node.output_types[k]);
+                }
+                res.columns.push_back(std::move(m_okeys[k]));
+            }
+            for (uint32_t a = 0u; a < na; ++a) {
+                DeviceColumn acol = std::move(m_oaggs[a]);
+                if (agg_items[a].decimal_post_scale > 0u && res.row_count > 0ULL) {
+                    acol = ScaleDecimalF64OnGpu(state, acol, agg_items[a].decimal_post_scale);
+                }
+                TenzzaDType expected_dt = acol.dtype;
+                TryMapLogicalTypeToBridgeDType(agg_items[a].return_type, expected_dt);
+                if (acol.dtype != expected_dt) {
+                    acol = CastColumnOnGpu(state, acol, agg_items[a].return_type);
+                } else {
+                    acol.logical_type = agg_items[a].return_type;
+                }
+                res.columns.push_back(std::move(acol));
+            }
+            out_table = std::move(res);
+            return true;
+        }
+        if (bm_rc != TENZZA_JOIN_ERR_UNSUPPORTED) {
+            ThrowOnJoinStatus(bm_rc);
+        }
+    }
+
     bool try_part_zeromat = false;
     TenzzaJoinPlanDesc part_zm_plan = stage_plans[0];
     if ((S == 1u) && !state.disable_specializations && api.HasJoinPartitionedZeroMat() &&
+        !(is_s1_semi_anti_dedup_eligible && is_ungrouped_count_star_only) &&
         (state.forced_variant.empty() || forced_part_zeromat ||
          state.forced_variant == "agg.l2_radix")) {
         uint32_t build_row_bytes = 16u;

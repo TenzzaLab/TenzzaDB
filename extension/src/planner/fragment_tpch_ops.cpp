@@ -5,6 +5,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/ops_window_distinct.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -650,6 +651,9 @@ TenzzaWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
     out_has_bounded_frame = false;
     fail_reason_out.clear();
 
+    if (IsWholePartitionAggViaGroupedExec(expr, fail_reason_out)) {
+        return TENZZA_WIN_FRAME_FULL_PARTITION;
+    }
     if (expr.exclude_clause != WindowExcludeMode::NO_OTHER) {
         fail_reason_out = "window EXCLUDE clause is unsupported on native GPU window engine";
         return TENZZA_WIN_FRAME_UNSUPPORTED;
@@ -804,6 +808,11 @@ bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
         if (!expr.aggregate) {
             fail_reason_out = "missing bound aggregate function in window expression";
             return false;
+        }
+        std::string wp_fail;
+        if (IsWholePartitionAggViaGroupedExec(expr, wp_fail)) {
+            out_func = TENZZA_WIN_COUNT;
+            return true;
         }
         const std::string name = StringUtil::Lower(expr.aggregate->name);
         if (name == "count_star" || (name == "count" && expr.children.empty())) {
@@ -1832,7 +1841,10 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
         TenzzaWindowExtFrameSpec ext_spec;
         std::memset(&ext_spec, 0, sizeof(ext_spec));
         TenzzaWindowFrameKind frame_kind = TENZZA_WIN_FRAME_UNSUPPORTED;
-        if (NeedsM4GeneralWindow(wexpr)) {
+        const bool whole_part_grouped = IsWholePartitionAggViaGroupedExec(wexpr, frame_fail);
+        if (whole_part_grouped) {
+            frame_kind = TENZZA_WIN_FRAME_FULL_PARTITION;
+        } else if (NeedsM4GeneralWindow(wexpr)) {
             if (ClassifyM4GeneralWindowFrame(wexpr, frame_kind, ext_spec, frame_fail)) {
                 has_ext = true;
                 out_desc.selected_variant = "window.general_t1";

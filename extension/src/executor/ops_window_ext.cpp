@@ -646,7 +646,12 @@ struct WindowBatch {
         // Limit retained value columns to the width of one pair of 64-bit
         // sort buffers. Subsequent batches use the identical scalar evaluator.
         if (exprs.empty() || !GetNativeAnalyticalApi().window_eval_batch) return false;
-        if (expr.distinct || exprs.front()->distinct) return false;
+        std::string wp_ignored;
+        if (expr.distinct || exprs.front()->distinct ||
+            IsWholePartitionAggViaGroupedExec(expr, wp_ignored) ||
+            IsWholePartitionAggViaGroupedExec(*exprs.front(), wp_ignored)) {
+            return false;
+        }
         if (!expr.children.empty()) {
             TenzzaDType dt = TENZZA_DTYPE_I64;
             if (!expr.children[0] ||
@@ -793,6 +798,13 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
         CheckNonBinaryCollationOrThrow(wexpr);
         if (wexpr.filter_expr) {
             CheckNonBinaryCollationOrThrow(*wexpr.filter_expr);
+        }
+
+        std::string wp_fail;
+        if (IsWholePartitionAggViaGroupedExec(wexpr, wp_fail)) {
+            batch.Flush(state, out);
+            out.columns.push_back(ExecuteWholePartitionDistinctWindowOnGpu(state, input, wexpr));
+            continue;
         }
 
         const bool use_m4_general =
@@ -978,7 +990,10 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
                 vcol = EncodeNativeNestedSortKeyOnGpu(indirect_payload, state.device_id);
                 spec.func_kind = func_kind == TENZZA_WIN_MIN ? TENZZA_WIN_MIN_ROW_ID : TENZZA_WIN_MAX_ROW_ID;
             } else if ((func_kind == TENZZA_WIN_FIRST_VALUE || func_kind == TENZZA_WIN_LAST_VALUE) &&
-                       vcol.IsNativeNested()) {
+                       (vcol.IsNativeNested() ||
+                        (vcol.dtype == TENZZA_DTYPE_VARCHAR && vcol.IsGpuColumnStoreRef() &&
+                         !wexpr.ignore_nulls &&
+                         input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())))) {
                 select_source_rows = true;
                 indirect_payload = std::move(vcol);
                 vcol = DeviceColumn();
@@ -1008,8 +1023,10 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             std::vector<TenzzaColumnView> work_views;
             const TenzzaTableDesc work_desc = work.BuildTableDesc(work_views);
             TenzzaColumnView rids_view = src_rids.MakeMutableView();
-            if (frame_kind == TENZZA_WIN_FRAME_ROWS_BOUNDED || spec.func_kind != func_kind ||
-                func_kind == TENZZA_WIN_NTH_ROW_ID) {
+            if (has_bounded_api &&
+                (frame_kind == TENZZA_WIN_FRAME_ROWS_BOUNDED || spec.func_kind != func_kind ||
+                 func_kind == TENZZA_WIN_NTH_ROW_ID ||
+                 func_kind == TENZZA_WIN_FIRST_VALUE || func_kind == TENZZA_WIN_LAST_VALUE)) {
                 const auto *bounds = frame_kind == TENZZA_WIN_FRAME_ROWS_BOUNDED ? &bounds_spec : nullptr;
                 DispatchWindowBounded(work_desc, spec, bounds, rids_view, state.device_id);
             } else {

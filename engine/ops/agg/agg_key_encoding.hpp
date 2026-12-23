@@ -817,7 +817,20 @@ __device__ inline bool VNativeSegSlotRowsEqualDev(const GaggDeviceCol &col, uint
             if (cb == 0u || cb >= sl.num_entries) nb = true;
         }
         if (na != nb) return false;
-        return na || (ca == cb);
+        if (na || ca == cb) return true;
+        // TZDB VARCHAR_RAW segments are uploaded as LOCAL_DICT with identity codes (1..N), so
+        // distinct codes ca != cb can represent identical strings (e.g. "" or repeated URLs).
+        const auto &fref = *col.d_flex;
+        const auto &fc = fref.flex;
+        if (sl.seg_base != 0xFFFFFFFFu && fref.d_ephemeral_dict_h64 != nullptr &&
+            ReadOnlyLoadU64(&fref.d_ephemeral_dict_h64[sl.seg_base + ca]) !=
+                ReadOnlyLoadU64(&fref.d_ephemeral_dict_h64[sl.seg_base + cb])) {
+            return false;
+        }
+        const auto sp_a = ReadVNativeLocalDictSpanByCode(fc.vn, sl.seg_idx, ca);
+        const auto sp_b = ReadVNativeLocalDictSpanByCode(fc.vn, sl.seg_idx, cb);
+        return tenzza::storage::internal::VNativeSpansEqualDev(sp_a, nullptr, nullptr, sp_b,
+                                                               nullptr, nullptr);
     }
     return VarcharRowsEqual(col, row_a, row_b);
 }

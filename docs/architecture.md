@@ -1,6 +1,6 @@
 # Architecture
 
-**TenzzaDB** is a general-purpose, in-process single-GPU analytical SQL engine built as a native **DuckDB 1.3.0** extension (`tenzza.duckdb_extension`) paired with a pure-native C++20 / CUDA / AMD ROCm HIP compute engine (`libtenzza_engine.so`, zero LibTorch / zero runtime Python / zero TVM).
+**TenzzaDB** is a general-purpose, in-process single-GPU analytical SQL engine built as a native **DuckDB 1.3.0** extension (`tenzza.duckdb_extension`) paired with a pure-native C++20 / CUDA / AMD ROCm HIP compute engine (`libtenzza_engine.so`, zero third-party tensor runtime dependencies / zero runtime Python / zero TVM).
 
 TenzzaDB is structured around five engineering moats:
 1. **In-Process DuckDB Extension**: Runs inside your standard `duckdb.connect()` session (`tenzza.enable()`) while reusing DuckDB 1.3.0's full native protocol and client ecosystem (`.arrow()`, Polars, ADBC, CLI, Parquet, Vortex) without reinventing standalone database protocols.
@@ -67,7 +67,7 @@ All GPU compute compiles into a single self-contained native library (`libtenzza
   - M5 introduces 4-axis orthogonal AOT fusion (`Source × Filter × Transform × Sink`), 15-byte inline `ShortStrKey128`, 32-bit packed narrow keys, `DECIMAL64/128` magic div/mod, universal `TinyAlu`, Star-Join `Chained Probe -> ZeroMat`, and single-pass `L2Radix` + bitmask distinct. Together, Tiers 1 & 2 cover ~90% of analytical SQL at **0 ms cold start**.
 - **Tier 3 — Offline Build-Time AOT Codegen (TileLang, ~5%)**:
   - `engine/tilelang/fused_ops.py` holds the **5 active PrimFuncs** (`tl_expr_cond_affine_f64`, `tl_expr_date_trunc_min_i64`, `tl_expr_decimal_revenue_i64`, `tl_res_dense_count_i8`, `tl_string_hash_batch`), lowered offline via `engine/tilelang/generate_kernels.py` into pure C++/CUDA/HIP (`engine/tilelang/generated_kernels.{hpp,cu,hip}` guarded by `#ifdef TENZZA_GPU_BACKEND_ROCM`).
-  - Zero Python, TVM, or TileLang runtime dependency in C++; verified byte-exact by `scripts/ci/check_tilelang_codegen.py --verify-codegen` via an isolated `CODEGEN_PYTHON` interpreter while keeping `.venv` 100% zero-`torch`. Expands in M6 with sharded dense vector distance and IVF-PQ ANN PrimFuncs.
+  - Zero Python, TVM, or TileLang runtime dependency in C++; verified byte-exact by `scripts/ci/check_tilelang_codegen.py --verify-codegen` via an isolated `CODEGEN_PYTHON` interpreter while keeping `.venv` 100% free of external Python tensor runtimes. Expands in M6 with sharded dense vector distance and IVF-PQ ANN PrimFuncs.
 - **Tier 4 — Runtime Pure-C++ Online Async JIT (M7, ~5%)**:
   - `engine/expr/jit_codegen/` (`dlopen` `libnvrtc.so` / `libhiprtc.so` — zero hard link dependency, zero Python/TVM) for deeply nested expressions, arbitrary string chains, and unusual multi-op pipelines.
   - Cold misses execute immediately at 0 ms via Tier 1/2 while a background C++ thread compiles ~80–150 lines of C++/HIP in 15–40 ms into a bounded LRU cache keyed strictly by a **literal-free, table/column-name-free structural signature**.
@@ -115,7 +115,7 @@ Both table functions are strictly **read-only / non-mutating** (calling them nev
 
 ### 6. Seven-Pillar `verification/` Platform
 
-All verification modules share `verification/core/` (independent DuckDB oracle, tie-aware comparator, zero-`torch` GPU probe delegating to `tenzza._probe`, telemetry parser):
+All verification modules share `verification/core/` (independent DuckDB oracle, tie-aware comparator, pure-native GPU probe delegating to `tenzza._probe`, telemetry parser):
 1. `verification/differential/` — Seeded multi-profile (`uniform`, `skew`, `nulls`, `empty`, `wide`, `nonfinite`, etc.) + SQLGlot AST mutation + guided feedback + `ddmin` differential testing
 2. `verification/plan_fuzz/` — 3-level plan fuzzer, subplan equivalence verifier, and Zeller `ddmin` minimizer
 3. `verification/variants/` — Forced-variant (`TENZZA_FORCE_VARIANT`) Level-1 oracle matrix + additive-only `regressions/` corpus
@@ -146,8 +146,8 @@ To enable a clean **post-M7 M8** Apple Silicon Metal backend (`macOS arm64`, ver
 | `engine/tilelang/` | 5 active TileLang PrimFuncs (`fused_ops.py`), offline generator (`generate_kernels.py`), `tl_runtime.hpp`, and committed `generated_kernels.{hpp,cu,hip}` |
 | `engine/server/` | Minimal zero-GIL C++17 HTTP/1.1 TSV server (`tenzza_server.cpp`, header `X-Tenzza-Elapsed`) |
 | `extension/src/{planner,executor,storage,abi}/` | Strict `-std=c++11` DuckDB 1.3.0 extension (`tenzza.duckdb_extension`): optimizer hook, 26-col `tenzza_status()`, 9-col `tenzza_storage_stats()`, `Fragment IR`/`FragmentPushdown`, `PlanJsonSerializer`, `KernelRegistry`, `DuckDB`/`.tzdb`/`Parquet`/`Vortex` storage adapters, and 9 modern C++ `ctest` targets (`extension/tests/`) |
-| `python/tenzza/` | Pure-Python zero-`torch` public package (`tenzza.enable/load/connect/status/storage_stats/pin/unpin`, `_probe.py`, `tenzza sql` CLI) |
+| `python/tenzza/` | Pure-Python public package with zero external tensor runtime dependencies (`tenzza.enable/load/connect/status/storage_stats/pin/unpin`, `_probe.py`, `tenzza sql` CLI) |
 | `verification/` | 7-pillar verification platform (`core/`, `differential/`, `plan_fuzz/`, `variants/`, `chaos/`, `generalization/`, `workloads/`, `perf_gate/`) |
-| `tests/` | Cohesive core pytest suites + 9 modern zero-LibTorch C ABI tests (`tests/c_abi/`) + `tests/test_tilelang_kernels.py` |
+| `tests/` | Cohesive core pytest suites + 9 modern pure-native C ABI tests (`tests/c_abi/`) + `tests/test_tilelang_kernels.py` |
 | `scripts/` | Static CI guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_code_hygiene.py`, `check_tilelang_codegen.py`), `verify_packaging.py`, `evolve/` (`profile_workload.py`, `verify_candidate.py`), and `render_readme_charts.py` |
 | `benchmarks/clickbench/` | Upstream `ClickHouse/ClickBench` drop-in suite, 3-stage tie-aware oracle (`verify_oracle.py`), random widening harness (`run_random_vs_clickhouse.py`), and archived results (`results/`) |

@@ -701,18 +701,22 @@ def test_bivariate_nan_overflow_and_fail_closed(bivar_conns) -> None:
     with pytest.raises(duckdb.OutOfRangeException):
         gpu_strict.execute(nan_corr_sql).fetchall()
 
-    # DISTINCT bivariate aggregates fail closed under require_native=True and fall back under auto
+    # DISTINCT bivariate aggregates now execute natively on GPU with exact DuckDB parity.
     distinct_queries = [
         "SELECT CORR(DISTINCT dy, dx) FROM bivar_items",
         "SELECT COVAR_POP(DISTINCT dy, dx) FROM bivar_items",
         "SELECT COVAR_SAMP(DISTINCT dy, dx) FROM bivar_items",
     ]
     for sql in distinct_queries:
-        with pytest.raises(duckdb.NotImplementedException):
-            gpu_strict.execute(sql).fetchall()
-        auto_rows = gpu_auto.execute(sql).fetchall()
-        oracle_rows = oracle.execute(sql).fetchall()
-        assert len(auto_rows) == len(oracle_rows)
-        for ra, re_row in zip(auto_rows, oracle_rows):
-            for va, ve in zip(ra, re_row):
-                assert _approx_equal(va, ve)
+        _assert_oracle_parity(gpu_strict, oracle, sql)
+        _assert_oracle_parity(gpu_auto, oracle, sql)
+    # Genuinely unsupported statistical aggregate fails closed under require_native=True and falls back under auto.
+    unsup_sql = "SELECT KURTOSIS(dy) FROM bivar_items"
+    with pytest.raises(duckdb.NotImplementedException):
+        gpu_strict.execute(unsup_sql).fetchall()
+    auto_rows = gpu_auto.execute(unsup_sql).fetchall()
+    oracle_rows = oracle.execute(unsup_sql).fetchall()
+    assert len(auto_rows) == len(oracle_rows)
+    for ra, re_row in zip(auto_rows, oracle_rows):
+        for va, ve in zip(ra, re_row):
+            assert _approx_equal(va, ve)

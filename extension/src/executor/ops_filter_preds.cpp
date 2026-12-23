@@ -1381,7 +1381,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         }
         if (u.has_compressed_varchar) {
             if (u.tier >= 4) {
-                return surv <= 300000ULL && surv * 50ULL < n;
+                return surv <= 1500000ULL && surv * 50ULL < n;
             }
             return surv <= kDirectVarcharPredMinFixedRows && surv * 50ULL < n;
         }
@@ -1886,10 +1886,26 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                         goto mode_row_ids_eval;
                     }
                 }
+                DeviceTable masked_input;
+                masked_input.row_count = input.row_count;
+                masked_input.device_id = input.device_id;
+                masked_input.bindings = input.bindings;
+                masked_input.columns.reserve(input.columns.size());
+                for (size_t c = 0u; c < input.columns.size(); ++c) {
+                    masked_input.columns.push_back(ShareColumn(input.columns[c]));
+                }
+                masked_input.has_filter_bitmask = true;
+                masked_input.filter_bitmask = cur_bits.Share();
+                masked_input.has_filter_surviving_count = have_cur_surv;
+                masked_input.filter_surviving_count = cur_surv;
+                if (avail_cached_ids != nullptr && have_cur_surv) {
+                    masked_input.filter_surviving_row_ids = avail_cached_ids->Share();
+                }
+
                 DeviceColumn mask;
                 bool direct_ok = false;
                 try {
-                    mask = eval_unit_on_table(input, u);
+                    mask = eval_unit_on_table(masked_input, u);
                     direct_ok = true;
                 } catch (const OutOfRangeException &) {
                     direct_ok = false;

@@ -1540,12 +1540,24 @@ int32_t tenzza_join_core_eval(const TenzzaTableDesc *build_table,
                     (!result_inout->d_probe_row_ids_out || (need_b_out && !result_inout->d_build_row_ids_out)),
                     TENZZA_JOIN_ERR_INVALID_ARG);
     }
-    if (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO && !za.enabled && !hres_p &&
-        tail_ops.empty() && build_table->row_count >= 32768ULL && probe_table->row_count > 0ULL) {
+    const bool za_count_star_only = [&]() {
+        if (!za.enabled || za.nk != 0u || za.na == 0u) return false;
+        for (uint32_t a = 0u; a < za.na; ++a) {
+            if (za.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR || za.aggs[a].has_fmask != 0u) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    if (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO && (!za.enabled || za_count_star_only) &&
+        !hres_p && tail_ops.empty() && build_table->row_count >= 4096ULL &&
+        probe_table->row_count > 0ULL) {
+        const uint64_t *dedup_fmask =
+            za.enabled ? za.gfmask : ResolveProbeFilterMask(plan, result_inout);
         int32_t dedup_rc = TENZZA_JOIN_OK;
         if (tenzza::join::dedup::TryExecuteSemiDedupHashSet(
                 plan, variant, build_table->row_count, probe_table->row_count, max_cap,
-                hb.data(), hp.data(), plan->num_keys, ResolveProbeFilterMask(plan, result_inout),
+                hb.data(), hp.data(), plan->num_keys, dedup_fmask,
                 bitmask_out, result_inout, device_id, &dedup_rc)) {
             if (dedup_rc == TENZZA_JOIN_OK) temp_pool.preparing = false;
             return dedup_rc;

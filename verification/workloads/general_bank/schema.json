@@ -40,7 +40,7 @@
     "dataset_recipe": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_]{1,63}$",
-      "description": "Registered synthetic recipe key in recipes.py, or tpch_sf1 / clickbench_100m."
+      "description": "Registered core synthetic recipe in recipes.py, per-round declarative recipe under rounds/<round_id>/recipes/<recipe>.sql or rounds/<round_id>/recipes.py, or tpch_sf1 / clickbench_100m."
     },
     "family": {
       "type": "string",
@@ -87,6 +87,10 @@
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$",
       "description": "UTC ISO-8601 date or timestamp when this query graduated."
+    },
+    "setup_sql": {
+      "type": "string",
+      "description": "Optional deterministic DuckDB SQL hook executed when materializing the dataset."
     }
   }
 }

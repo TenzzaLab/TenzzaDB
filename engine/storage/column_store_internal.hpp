@@ -424,6 +424,7 @@ struct GpuVarcharNativeCompCol {
     uint8_t *d_bytes = nullptr;
     size_t bytes_len = 0;
     uint32_t *d_local_weights = nullptr;
+    size_t local_weights_bytes = 0;
     uint32_t *d_fsst_coffs = nullptr;
     uint32_t *d_fsst_clens = nullptr;
     uint64_t *d_fsst_syms = nullptr;      // [num_fsst_segs * 256]
@@ -561,7 +562,7 @@ struct GpuStoreManager {
             const uint64_t mb = std::strtoull(env_mb, nullptr, 10);
             if (mb > 0ULL) {
                 const uint64_t total_b_lim = mb << 20u;
-                const uint64_t share = (total_b_lim * 75ULL) / 100ULL;
+                const uint64_t share = (total_b_lim * 90ULL) / 100ULL;
                 budget_bytes = static_cast<size_t>(
                     std::min<uint64_t>(total_b_lim, std::max<uint64_t>(16ULL << 20, share)));
                 return budget_bytes;
@@ -594,6 +595,11 @@ struct GpuStoreManager {
                e->fixed_comp->lazy_flat->vram_bytes > 0u;
     }
 
+    static bool HasDetachableVNativeWeights(const std::shared_ptr<GpuColEntry> &e) noexcept {
+        return e != nullptr && e.use_count() == 1 && e->vnative && e->vnative.use_count() == 1 &&
+               e->vnative->d_local_weights != nullptr && e->vnative->local_weights_bytes > 0u;
+    }
+
     size_t SoftCacheBytesLocked() const noexcept {
         size_t total = 0u;
         for (const auto &kv : cols) {
@@ -608,11 +614,12 @@ struct GpuStoreManager {
     // compressed base columns or trigger spurious evictions during transient scratch spikes.
     size_t SoftCacheBudgetLocked() { return (Budget() * 15u) / 100u; }
 
-    // Detaches one LRU detachable soft sub-artifact (lazy_flat with vram_bytes > 0) while
-    // keeping its compressed base column 100% resident in GPU VRAM. Increments
-    // soft_cache_trim_count (NOT eviction_count, because zero base columns were evicted).
+    // Detaches one LRU detachable soft sub-artifact (lazy_flat first, then idle derived
+    // LocalDict weight histogram if allow_vnative_weights) while keeping its compressed base
+    // column 100% resident in GPU VRAM. Increments soft_cache_trim_count (NOT eviction_count).
     bool TrimOneSoftCacheLocked(std::vector<std::shared_ptr<void>> &garbage,
-                                const void *protect = nullptr, size_t *freed_out = nullptr) {
+                                const void *protect = nullptr, size_t *freed_out = nullptr,
+                                bool allow_vnative_weights = true) {
         auto oldest = cols.end();
         for (int pass = 0; pass < 2 && oldest == cols.end(); ++pass) {
             const bool idle_only = (pass == 0);
@@ -625,12 +632,37 @@ struct GpuStoreManager {
                 }
             }
         }
-        if (oldest == cols.end()) return false;
-        auto &entry = oldest->second;
-        const size_t sub_bytes = entry->fixed_comp->lazy_flat->vram_bytes;
+        if (oldest != cols.end()) {
+            auto &entry = oldest->second;
+            const size_t sub_bytes = entry->fixed_comp->lazy_flat->vram_bytes;
+            used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
+            entry->vram_bytes = (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
+            garbage.push_back(std::move(entry->fixed_comp->lazy_flat));
+            ++soft_cache_trim_count;
+            if (freed_out != nullptr) *freed_out = sub_bytes;
+            return true;
+        }
+        if (!allow_vnative_weights) return false;
+        auto oldest_wt = cols.end();
+        for (auto it = cols.begin(); it != cols.end(); ++it) {
+            if (!it->second || it->second.get() == protect || it->second->pinned) continue;
+            if (!HasDetachableVNativeWeights(it->second)) continue;
+            if (oldest_wt == cols.end() || it->second->last_use < oldest_wt->second->last_use) {
+                oldest_wt = it;
+            }
+        }
+        if (oldest_wt == cols.end()) return false;
+        auto &entry = oldest_wt->second;
+        auto &vn = entry->vnative;
+        const size_t sub_bytes = vn->local_weights_bytes;
+        uint32_t *old_w = vn->d_local_weights;
+        vn->d_local_weights = nullptr;
+        vn->local_weights_bytes = 0u;
+        vn->vram_bytes = (vn->vram_bytes >= sub_bytes) ? (vn->vram_bytes - sub_bytes) : 0u;
         used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
         entry->vram_bytes = (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
-        garbage.push_back(std::move(entry->fixed_comp->lazy_flat));
+        garbage.push_back(std::shared_ptr<void>(
+            static_cast<void *>(old_w), [](void *p) { if (p) (void)hipFree(p); }));
         ++soft_cache_trim_count;
         if (freed_out != nullptr) *freed_out = sub_bytes;
         return true;
@@ -933,7 +965,10 @@ struct GpuStoreManager {
                     while ((flat_bytes > soft_cap || soft_used > soft_cap - flat_bytes) ||
                            (flat_bytes > limit || used_bytes > limit - flat_bytes)) {
                         size_t trimmed = 0u;
-                        if (!TrimOneSoftCacheLocked(garbage, entry.get(), &trimmed)) break;
+                        if (!TrimOneSoftCacheLocked(garbage, entry.get(), &trimmed,
+                                                    /*allow_vnative_weights=*/false)) {
+                            break;
+                        }
                         soft_used = (soft_used >= trimmed) ? (soft_used - trimmed) : 0u;
                     }
                     if (flat_bytes > soft_cap || soft_used > soft_cap - flat_bytes ||

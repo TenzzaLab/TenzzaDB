@@ -1052,13 +1052,17 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
                 d_ld_ctrl_buf.Alloc(sizeof(uint32_t) * 2u, &tracker)) {
                 if (StageH2DAsync(d_ld_prefix_buf.ptr, h_pfx.data(), pfx_b, stream) &&
                     !HipFail(hipMemsetAsync(d_ld_canon_buf.ptr, 0, can_b, stream))) {
+                    alignas(64) uint8_t ld_canon_meta[1024];
                     bool canon_ok = false;
                     const int32_t crc = RunLdPartitionedDedupCanon(
-                        stream, h_meta, ad, tenzza::storage::internal::MakeVNativeColView(*vn),
+                        stream, ld_canon_meta, ad, tenzza::storage::internal::MakeVNativeColView(*vn),
                         d_ld_prefix_buf.As<uint32_t>(), vn->num_segs, static_cast<uint32_t>(total_ld),
                         num_rows, (scratch_cap > can_b) ? (scratch_cap - can_b) : 0ULL,
                         d_ld_ctrl_buf.As<uint32_t>(), d_ld_canon_buf.As<uint64_t>(), tracker, canon_ok);
-                    if (crc != TENZZA_AGG_OK) return crc;
+                    if (crc != TENZZA_AGG_OK) {
+                        (void)hipStreamSynchronize(stream);
+                        return crc;
+                    }
                     if (canon_ok) { has_ld_canon = 1u; if (all_ld_fast) mode = 0; }
                 }
                 if (has_ld_canon == 0u) { (void)FastDistSyncStream(stream); }
@@ -1305,13 +1309,12 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
                 d_boff.As<uint32_t>(), num_parts, hist_blocks, d_part_off.As<uint32_t>());
             const size_t poff_bytes = (num_parts + 1u) * sizeof(uint32_t);
             if (HipFail(hipGetLastError()) ||
-                HipFail(hipMemcpyAsync(h_meta, d_part_off.ptr, poff_bytes, hipMemcpyDeviceToHost,
-                                       stream)) ||
+                HipFail(hipMemcpyAsync(h_part_off.data(), d_part_off.ptr, poff_bytes,
+                                       hipMemcpyDeviceToHost, stream)) ||
                 !FastDistSyncStream(stream)) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             hist_guard.Disarm();
-            std::memcpy(h_part_off.data(), h_meta, poff_bytes);
             total_passing = h_part_off[num_parts];
             if (total_passing == 0u) {
                 if (use_k0_cache && super_id + 1u == num_super) {

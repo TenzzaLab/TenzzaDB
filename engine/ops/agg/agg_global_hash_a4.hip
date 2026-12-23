@@ -1330,6 +1330,37 @@ __global__ void MapSlotsToGidsKernel(const uint32_t *d_row_slots, const uint32_t
 // Variant A4: Global Lock-Free Open-Addressing Hash Aggregation
 // ---------------------------------------------------------------------------
 
+inline int32_t NormalizeVarcharBufferShortage(const GaggResolvedContext &ctx,
+                                              TenzzaAggResultDesc *result, int32_t rc,
+                                              bool backfill_zero_groups) {
+    if (rc != TENZZA_AGG_ERR_BUFFER_TOO_SMALL || !result) return rc;
+    constexpr uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
+    bool has_v_out = false;
+    for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
+        if (ctx.keys.cols[k].dtype == TENZZA_DTYPE_VARCHAR) {
+            has_v_out = true;
+            if (result->out_key_cols && result->out_key_cols[k].byte_count > kMaxFlatVarcharCap) {
+                return TENZZA_AGG_ERR_UNSUPPORTED;
+            }
+        }
+    }
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        if (ctx.aggs.aggs[a].val_col.dtype == TENZZA_DTYPE_VARCHAR &&
+            (ctx.aggs.aggs[a].agg_op == TENZZA_AGG_OP_MIN ||
+             ctx.aggs.aggs[a].agg_op == TENZZA_AGG_OP_MAX)) {
+            has_v_out = true;
+            if (result->out_agg_cols && result->out_agg_cols[a].byte_count > kMaxFlatVarcharCap) {
+                return TENZZA_AGG_ERR_UNSUPPORTED;
+            }
+        }
+    }
+    if (backfill_zero_groups && has_v_out && result->out_num_groups == 0ULL &&
+        result->capacity_groups > 0ULL) {
+        result->out_num_groups = result->capacity_groups;
+    }
+    return rc;
+}
+
 int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                         TenzzaAggResultDesc *result, int32_t device_id,
                         ScratchBudgetTracker &tracker) {
@@ -1379,7 +1410,10 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                                                    l2_handled)
                     : TryRunL2RadixGroupBy(ctx, plan, result, device_id, tracker, est_ndv,
                                            l2_handled);
-            if (l2_rc != TENZZA_AGG_OK || l2_handled) return l2_rc;
+            if (l2_rc != TENZZA_AGG_OK || l2_handled) {
+                return NormalizeVarcharBufferShortage(ctx, result, l2_rc,
+                                                      /*backfill_zero_groups=*/true);
+            }
             sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 4096u,
                                                       device_id);
             if (!sc || !sc.Ensure(4096u, 4096u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
@@ -2078,7 +2112,9 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         stream, sc.h_meta(), ctx, out_groups, d_rep_rows.As<uint32_t>(), soa, nullptr,
         /*use_welford_soa=*/false, result, tracker, nullptr,
         decode_inline_keys ? &inline_key_view : nullptr);
-    if (mrc != TENZZA_AGG_OK) return mrc;
+    if (mrc != TENZZA_AGG_OK) {
+        return NormalizeVarcharBufferShortage(ctx, result, mrc, /*backfill_zero_groups=*/false);
+    }
     stream_guard.Disarm();
     result->executed_variant = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
     result->spill_triggered = 0u;
@@ -2090,11 +2126,12 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
 int32_t RunL2RadixGroupBy(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                           TenzzaAggResultDesc *result, int32_t device_id,
                           ScratchBudgetTracker &tracker, uint64_t est_ndv, bool &handled_out) {
-    if (ctx.has_any_distinct) {
-        return TryRunL2RadixDistinctGroupBy(ctx, plan, result, device_id, tracker, est_ndv,
-                                            handled_out);
-    }
-    return TryRunL2RadixGroupBy(ctx, plan, result, device_id, tracker, est_ndv, handled_out);
+    const int32_t rc =
+        ctx.has_any_distinct
+            ? TryRunL2RadixDistinctGroupBy(ctx, plan, result, device_id, tracker, est_ndv,
+                                           handled_out)
+            : TryRunL2RadixGroupBy(ctx, plan, result, device_id, tracker, est_ndv, handled_out);
+    return NormalizeVarcharBufferShortage(ctx, result, rc, /*backfill_zero_groups=*/true);
 }
 
 bool LaunchA4InsertInline64(hipStream_t stream, uint32_t grid, const GaggKeySet &keys,

@@ -13,7 +13,7 @@ body:
     id: hardware
     attributes:
       label: Hardware and software
-      description: CPU, RAM, GPU, driver, CUDA, OS, DuckDB, PyTorch, compiler.
+      description: CPU, RAM, GPU, driver, CUDA/ROCm, OS, DuckDB, compiler.
     validations:
       required: true
   - type: textarea

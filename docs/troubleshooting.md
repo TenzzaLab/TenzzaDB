@@ -32,7 +32,7 @@ The extension compiles strictly against `duckdb==1.3.0` (`-std=c++11`, zero patc
 
 ## CUDA SM architecture auto-detection & `CUDA_ARCH_LIST`
 
-`engine/Makefile` and `engine/CMakeLists.txt` detect the local GPU natively via `nvidia-smi --query-gpu=compute_cap` / `nvcc` / `hipconfig` with **zero `torch` dependency**.
+`engine/Makefile` and `engine/CMakeLists.txt` detect the local GPU natively via `nvidia-smi --query-gpu=compute_cap` / `nvcc` / `hipconfig` with **zero external Python tensor runtime dependencies**.
 
 - **Build for a specific GPU SM** (e.g., A100 `8.0`, RTX 4090 `8.9`, H100 `9.0`, T4 `7.5`):
   ```bash
@@ -46,7 +46,7 @@ The extension compiles strictly against `duckdb==1.3.0` (`-std=c++11`, zero patc
 
 ## AMD ROCm HIP builds
 
-On Linux with an AMD ROCm HIP toolchain (`hipconfig` / `/opt/rocm`), `make -C engine` automatically configures `TENZZA_GPU_BACKEND_ROCM` and builds `engine/build/libtenzza_engine.so` linking only `hip::host` + standard system libraries (zero LibTorch).
+On Linux with an AMD ROCm HIP toolchain (`hipconfig` / `/opt/rocm`), `make -C engine` automatically configures `TENZZA_GPU_BACKEND_ROCM` and builds `engine/build/libtenzza_engine.so` linking only `hip::host` + standard system libraries (zero third-party tensor runtime dependencies).
 
 - Address AMD GPUs with `--device auto`, `--device gpu:0`, or `--device cuda:0`.
 - Before committing any `.hip` or GPU header changes, run `.venv/bin/python scripts/ci/check_rocm_portability.py` (included in `make lint`).
@@ -55,7 +55,7 @@ On Linux with an AMD ROCm HIP toolchain (`hipconfig` / `/opt/rocm`), `make -C en
 
 ## Offline TileLang Codegen (`CODEGEN_PYTHON`)
 
-The runtime `.venv` is intentionally **100% zero-`torch`**. To run byte-exact TileLang codegen verification (`--verify-codegen`) or regenerate `engine/tilelang/generated_kernels.{hpp,cu,hip}`, point `CODEGEN_PYTHON` to an isolated virtualenv that has `tilelang` installed:
+The runtime `.venv` is intentionally **100% free of external Python tensor runtimes**. To run byte-exact TileLang codegen verification (`--verify-codegen`) or regenerate `engine/tilelang/generated_kernels.{hpp,cu,hip}`, point `CODEGEN_PYTHON` to an isolated virtualenv that has `tilelang` installed:
 
 ```bash
 make lint REQUIRE_CODEGEN=0                                          # pure CPU AST sync in .venv
@@ -68,7 +68,7 @@ make lint REQUIRE_CODEGEN=1 CODEGEN_PYTHON=.venv-codegen/bin/python  # byte-exac
 
 `--mode gpu` never silently downgrades to CPU. If no CUDA/ROCm GPU is visible (`CUDA_VISIBLE_DEVICES=""` or invalid `--device gpu:99`), `tenzza sql` exits with code `1`. Use `--mode auto` (allows DuckDB CPU fallback) or `--mode duckdb --device cpu`.
 
-Verify GPU visibility with TenzzaDB's built-in zero-`torch` probe:
+Verify GPU visibility with TenzzaDB's built-in pure-native GPU probe:
 
 ```bash
 nvidia-smi

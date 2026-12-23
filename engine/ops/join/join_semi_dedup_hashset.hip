@@ -47,7 +47,7 @@ constexpr uint32_t kBlockScanSmemLen = kBlockThreads + 17u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr size_t kScratchAlign = 256u;
 
-constexpr uint64_t kMinBuildRowsForDedup = 32768ULL;
+constexpr uint64_t kMinBuildRowsForDedup = 4096ULL;
 constexpr uint32_t kSampleRows = 4096u;
 constexpr uint32_t kSampleHtCap = 8192u;
 constexpr uint32_t kSampleHtMask = kSampleHtCap - 1u;
@@ -116,8 +116,9 @@ struct DedupKeyPlan {
     uint64_t mask1;
     uint32_t shift0;
     uint8_t num_keys;   // 1 or 2
-    uint8_t pack_mode;  // 0=1-key 64b, 1=2-key packed 64b, 2=2-key 128b, 3=1-key VARCHAR
-    uint8_t _pad[2];
+    uint8_t pack_mode;  // 0=1-key 64b, 1=2-key packed 64b, 2=2-key 128b, 3=1-key VARCHAR, 4=2-key NDF 62b+2b
+    uint8_t ndf_mode;   // 0=standard EQ, 1=1-key NDF (NULL==NULL), 2=2-key NDF
+    uint8_t _pad;
 };
 
 struct DedupBloomDev {
@@ -422,6 +423,16 @@ __device__ __forceinline__ uint64_t ReadPacked64AndRaw(
         raw1_out = 0ULL;
         return raw0_out;
     }
+    if (pack_mode == 4u) {
+        bool n0 = false, n1 = false;
+        const uint64_t a = ReadKeyCanon64(v0, row, n0);
+        const uint64_t b = ReadKeyCanon64(v1, row, n1);
+        is_null = false;
+        raw0_out = a;
+        raw1_out = b;
+        const uint64_t nb = (n0 ? 2ULL : 0ULL) | (n1 ? 1ULL : 0ULL);
+        return ((((n0 ? 0ULL : (a & m0)) << sh0) | (n1 ? 0ULL : (b & m1))) << 2u) | nb;
+    }
     bool n0 = false, n1 = false;
     const uint64_t a = ReadKeyCanon64(v0, row, n0);
     if (n0) { is_null = true; raw0_out = 0ULL; raw1_out = 0ULL; return 0ULL; }
@@ -553,7 +564,7 @@ __global__ void SampleBuildNdvKernel(DedupKeyPlan kp, uint64_t build_rows, uint3
         const uint64_t row = (static_cast<uint64_t>(idx) * build_rows) / kSampleRows;
         bool is_null = false;
         uint64_t h = 0ULL;
-        if (kp.pack_mode <= 1u) {
+        if (kp.pack_mode <= 1u || kp.pack_mode == 4u) {
             const uint64_t k = ReadPacked64(
                 kp.bk0, kp.bk1, kp.mask0, kp.mask1, kp.shift0, kp.pack_mode, row, is_null);
             if (!is_null) h = SplitMix64(k);
@@ -807,7 +818,7 @@ __device__ __forceinline__ bool LookupDedupVarchar(const DedupKeyPlan &kp, const
     return false;
 }
 
-// kKeyMode: 0=64b inline, 1=128b, 2=VARCHAR; kOutMode: 0=BITMASK, 1=ROW_ID, 2=MARK
+// kKeyMode: 0=64b inline, 1=128b, 2=VARCHAR; kOutMode: 0=BITMASK, 1=ROW_ID, 2=MARK, 3=COUNT_ONLY
 template <int kKeyMode, int kOutMode>
 __global__ void ProbeDedupHashSetKernel(
     DedupKeyPlan kp, const uint64_t *d_ht64, const DedupSlot128 *d_ht128,
@@ -816,8 +827,8 @@ __global__ void ProbeDedupHashSetKernel(
     uint64_t *d_bitmask_out, int32_t *d_probe_out, int32_t *d_build_out,
     uint8_t *d_mark_vals, uint64_t *d_mark_valid, U64 *d_out_cnt, U64 *d_pruned_cnt,
     const volatile uint32_t *d_abort_flag) {
-    __shared__ uint8_t s_pass[(kOutMode == 1) ? 1u : kBlockThreads];
-    __shared__ uint8_t s_packed[(kOutMode == 1) ? 1u : 32u];
+    __shared__ uint8_t s_pass[(kOutMode == 1 || kOutMode == 3) ? 1u : kBlockThreads];
+    __shared__ uint8_t s_packed[(kOutMode == 1 || kOutMode == 3) ? 1u : 32u];
     __shared__ uint64_t s_red[kBlockThreads];
     __shared__ uint32_t s_scan[(kOutMode == 1) ? kBlockScanSmemLen : 1u];
     __shared__ uint64_t s_base;
@@ -853,7 +864,9 @@ __global__ void ProbeDedupHashSetKernel(
                 const uint64_t key = ReadPacked64AndRaw(
                     kp.pk0, kp.pk1, kp.mask0, kp.mask1, kp.shift0, kp.pack_mode,
                     p, raw0, raw1, p_is_null);
-                if (!p_is_null) {
+                if (p_is_null) {
+                    if (kp.ndf_mode == 1u) matched = (b_has_null != 0u);
+                } else {
                     if (bl.zm_signed != 0u &&
                         (static_cast<int64_t>(raw0) < bl.min_i64 ||
                          static_cast<int64_t>(raw0) > bl.max_i64)) {
@@ -868,7 +881,11 @@ __global__ void ProbeDedupHashSetKernel(
                 if (!p_is_null) matched = LookupDedup128(d_ht128, ht_mask, has_zero, k0, k1);
             } else {
                 const uint64_t h = HashSingleVarcharDedup(*kp.d_pcol_str, p, p_is_null);
-                if (!p_is_null) matched = LookupDedupVarchar(kp, d_ht64, ht_mask, h, p);
+                if (p_is_null) {
+                    if (kp.ndf_mode == 1u) matched = (b_has_null != 0u);
+                } else {
+                    matched = LookupDedupVarchar(kp, d_ht64, ht_mask, h, p);
+                }
             }
         }
 
@@ -876,6 +893,8 @@ __global__ void ProbeDedupHashSetKernel(
             const bool keep = row_alive && (is_semi ? matched : !matched);
             my_out_cnt +=
                 Pack256BoolTileToBitmask(keep, bb, probe_rows, s_pass, s_packed, d_bitmask_out);
+        } else if constexpr (kOutMode == 3) {
+            if (row_alive && (is_semi ? matched : !matched)) ++my_out_cnt;
         } else if constexpr (kOutMode == 1) {
             const bool keep = row_alive && (is_semi ? matched : !matched);
             uint32_t bt = 0u;
@@ -892,7 +911,9 @@ __global__ void ProbeDedupHashSetKernel(
             if (in_range) {
                 if (row_alive) {
                     d_mark_vals[p] = matched ? 1u : 0u;
-                    mark_valid = matched || !(p_is_null || (b_has_null != 0u));
+                    mark_valid = (kp.ndf_mode != 0u)
+                                     ? true
+                                     : (matched || !(p_is_null || (b_has_null != 0u)));
                 } else {
                     d_mark_vals[p] = 0u;
                     mark_valid = false;
@@ -905,7 +926,7 @@ __global__ void ProbeDedupHashSetKernel(
         }
     }
 
-    if constexpr (kOutMode == 0) {
+    if constexpr (kOutMode == 0 || kOutMode == 3) {
         const uint64_t bm = BlockReduceSum256U64(my_out_cnt, s_red);
         if (tid == 0u && bm > 0ULL) atomicAdd(d_out_cnt, static_cast<U64>(bm));
     }
@@ -913,6 +934,37 @@ __global__ void ProbeDedupHashSetKernel(
         const uint64_t bp = BlockReduceSum256U64(my_pruned_cnt, s_red);
         if (tid == 0u && bp > 0ULL) atomicAdd(d_pruned_cnt, static_cast<U64>(bp));
     }
+}
+
+inline bool WriteCountOnlyAggResult(const TenzzaJoinPlanDesc *plan,
+                                    TenzzaJoinResultDesc *result_inout,
+                                    uint64_t count_val,
+                                    hipStream_t st) {
+    const TenzzaAggPlanDesc *ap = plan->chained_agg_plan_or_null;
+    TenzzaAggResultDesc *ar = result_inout->chained_agg_result_or_null;
+    if (!ap || !ar || !ar->out_agg_cols || ap->num_aggs == 0u) return false;
+    const uint64_t valid_one = 1ULL;
+    for (uint32_t a = 0u; a < ap->num_aggs; ++a) {
+        TenzzaColumnView &oac = ar->out_agg_cols[a];
+        if (!oac.d_data) return false;
+        if (HipFail(hipMemcpyAsync(oac.d_data, &count_val, sizeof(uint64_t),
+                                   hipMemcpyHostToDevice, st))) {
+            return false;
+        }
+        if (oac.d_valid_bits != nullptr &&
+            HipFail(hipMemcpyAsync(oac.d_valid_bits, &valid_one, sizeof(uint64_t),
+                                   hipMemcpyHostToDevice, st))) {
+            return false;
+        }
+        oac.row_count = 1ULL;
+        oac.has_nulls = 0u;
+    }
+    if (HipFail(hipStreamSynchronize(st))) return false;
+    ar->out_num_groups = 1ULL;
+    ar->executed_variant = TENZZA_AGG_VARIANT_A0_TREE_RLE;
+    ar->spill_triggered = 0u;
+    ar->partitions_processed = 1u;
+    return true;
 }
 
 template <int kKeyMode>
@@ -929,6 +981,10 @@ inline void LaunchTier1ProbeKM(
         ProbeDedupHashSetKernel<kKeyMode, 0><<<pgrid, kBlockThreads, 0, st>>>(
             kp, ht64_arg, ht128_arg, ht_mask, has_zero, b_has_null, jk, bl, probe_rows, max_cap,
             d_probe_fmask, d_bm, nullptr, nullptr, nullptr, nullptr, d_u64, d_u64 + 1u, d_abort);
+    } else if (out_mode == 3) {
+        ProbeDedupHashSetKernel<kKeyMode, 3><<<pgrid, kBlockThreads, 0, st>>>(
+            kp, ht64_arg, ht128_arg, ht_mask, has_zero, b_has_null, jk, bl, probe_rows, max_cap,
+            d_probe_fmask, nullptr, nullptr, nullptr, nullptr, nullptr, d_u64, d_u64 + 1u, d_abort);
     } else if (out_mode == 2) {
         ProbeDedupHashSetKernel<kKeyMode, 2><<<pgrid, kBlockThreads, 0, st>>>(
             kp, ht64_arg, ht128_arg, ht_mask, has_zero, b_has_null, jk, bl, probe_rows, max_cap,
@@ -962,22 +1018,48 @@ bool TryExecuteSemiDedupHashSet(
     if (!plan || !h_bkeys || !h_pkeys || !result_inout || !status_out) return false;
     const int32_t jk = plan->join_kind;
     if (jk != TENZZA_JOIN_SEMI && jk != TENZZA_JOIN_ANTI && jk != TENZZA_JOIN_MARK) return false;
-    if (plan->residual_expr_or_null != nullptr || plan->enable_zero_mat_agg_sink != 0u) return false;
-    if (plan->is_not_distinct_from_mask != 0u) return false;
+    if (plan->residual_expr_or_null != nullptr) return false;
+    const bool count_only = (plan->enable_zero_mat_agg_sink != 0u);
+    if (count_only) {
+        if (bitmask_out || (jk != TENZZA_JOIN_SEMI && jk != TENZZA_JOIN_ANTI)) return false;
+        const TenzzaAggPlanDesc *ap = plan->chained_agg_plan_or_null;
+        const TenzzaAggResultDesc *ar = result_inout->chained_agg_result_or_null;
+        if (!ap || !ar || ap->num_keys != 0u || ap->num_aggs == 0u || !ap->aggs ||
+            !ar->out_agg_cols) {
+            return false;
+        }
+        for (uint32_t a = 0u; a < ap->num_aggs; ++a) {
+            if (ap->aggs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR || ap->aggs[a].has_filter_mask != 0u) {
+                return false;
+            }
+            const int32_t odt = ar->out_agg_cols[a].dtype;
+            if ((odt != TENZZA_DTYPE_I64 && odt != TENZZA_DTYPE_U64) || !ar->out_agg_cols[a].d_data) {
+                return false;
+            }
+        }
+    }
     if (build_rows < kMinBuildRowsForDedup || probe_rows == 0ULL) return false;
     if (build_rows > static_cast<uint64_t>(INT32_MAX) ||
         probe_rows > static_cast<uint64_t>(INT32_MAX)) return false;
     if (num_keys == 0u || num_keys > 2u) return false;
-    if (jk == TENZZA_JOIN_SEMI && !bitmask_out && result_inout->d_build_row_ids_out != nullptr) {
+    if (!count_only && jk == TENZZA_JOIN_SEMI && !bitmask_out &&
+        result_inout->d_build_row_ids_out != nullptr) {
         return false;
     }
 
     for (uint32_t k = 0u; k < num_keys; ++k) {
-        if (h_bkeys[k].is_not_distinct_from != 0u || h_pkeys[k].is_not_distinct_from != 0u ||
-            h_bkeys[k].dtype != h_pkeys[k].dtype) {
+        if (h_bkeys[k].dtype != h_pkeys[k].dtype) {
             return false;
         }
     }
+
+    const bool ndf0 = (h_bkeys[0].is_not_distinct_from != 0u) ||
+                      (h_pkeys[0].is_not_distinct_from != 0u) ||
+                      ((plan->is_not_distinct_from_mask & 1u) != 0u);
+    const bool ndf1 = (num_keys == 2u) &&
+                      ((h_bkeys[1].is_not_distinct_from != 0u) ||
+                       (h_pkeys[1].is_not_distinct_from != 0u) ||
+                       ((plan->is_not_distinct_from_mask & 2u) != 0u));
 
     const bool is_varchar = (num_keys == 1u && h_bkeys[0].dtype == TENZZA_DTYPE_VARCHAR);
     if (!is_varchar) {
@@ -988,26 +1070,48 @@ bool TryExecuteSemiDedupHashSet(
 
     DedupKeyPlan kp{};
     kp.num_keys = static_cast<uint8_t>(num_keys);
+    bool disable_bloom = false;
     if (is_varchar) {
         kp.pack_mode = 3u;
+        kp.ndf_mode = ndf0 ? 1u : 0u;
     } else {
         kp.bk0 = MakeDedupKeyView(h_bkeys[0]);
         kp.pk0 = MakeDedupKeyView(h_pkeys[0]);
         if (num_keys == 1u) {
             kp.pack_mode = 0u;
+            kp.ndf_mode = ndf0 ? 1u : 0u;
         } else {
             kp.bk1 = MakeDedupKeyView(h_bkeys[1]);
             kp.pk1 = MakeDedupKeyView(h_pkeys[1]);
             const uint32_t w0 = FixedBitWidth(h_bkeys[0].dtype);
             const uint32_t w1 = FixedBitWidth(h_bkeys[1].dtype);
             if (w0 == 0u || w1 == 0u) return false;
-            if (w0 + w1 <= 64u) {
-                kp.pack_mode = 1u;
-                kp.mask0 = (w0 == 64u) ? ~0ULL : ((1ULL << w0) - 1ULL);
-                kp.mask1 = (w1 == 64u) ? ~0ULL : ((1ULL << w1) - 1ULL);
-                kp.shift0 = w1;
+            const bool any_ndf = ndf0 || ndf1;
+            const bool any_ndf_nulls =
+                (ndf0 && (h_bkeys[0].has_nulls != 0u || h_pkeys[0].has_nulls != 0u)) ||
+                (ndf1 && (h_bkeys[1].has_nulls != 0u || h_pkeys[1].has_nulls != 0u));
+            if (any_ndf && any_ndf_nulls) {
+                if (ndf0 && ndf1 && (w0 + w1 <= 62u)) {
+                    kp.pack_mode = 4u;
+                    kp.ndf_mode = 2u;
+                    kp.mask0 = (1ULL << w0) - 1ULL;
+                    kp.mask1 = (1ULL << w1) - 1ULL;
+                    kp.shift0 = w1;
+                    disable_bloom = true;
+                } else {
+                    return false;
+                }
             } else {
-                kp.pack_mode = 2u;
+                if (any_ndf && jk == TENZZA_JOIN_MARK && !(ndf0 && ndf1)) return false;
+                kp.ndf_mode = (ndf0 && ndf1) ? 2u : 0u;
+                if (w0 + w1 <= 64u) {
+                    kp.pack_mode = 1u;
+                    kp.mask0 = (w0 == 64u) ? ~0ULL : ((1ULL << w0) - 1ULL);
+                    kp.mask1 = (w1 == 64u) ? ~0ULL : ((1ULL << w1) - 1ULL);
+                    kp.shift0 = w1;
+                } else {
+                    kp.pack_mode = 2u;
+                }
             }
         }
     }
@@ -1020,7 +1124,7 @@ bool TryExecuteSemiDedupHashSet(
         *status_out = TENZZA_JOIN_ERR_INVALID_ARG;
         return true;
     }
-    if (!bitmask_out && jk != TENZZA_JOIN_MARK && max_cap > 0ULL &&
+    if (!count_only && !bitmask_out && jk != TENZZA_JOIN_MARK && max_cap > 0ULL &&
         !result_inout->d_probe_row_ids_out) {
         *status_out = TENZZA_JOIN_ERR_INVALID_ARG;
         return true;
@@ -1030,9 +1134,10 @@ bool TryExecuteSemiDedupHashSet(
         return true;
     }
 
-    const int key_mode = (kp.pack_mode <= 1u) ? 0 : ((kp.pack_mode == 2u) ? 1 : 2);
-    const int out_mode = bitmask_out ? 0 : ((jk == TENZZA_JOIN_MARK) ? 2 : 1);
-    const DedupBloomDev bl = MakeDedupBloom(plan->bloom_pushdown_or_null, num_keys, h_bkeys[0].dtype);
+    const int key_mode = (kp.pack_mode <= 1u || kp.pack_mode == 4u) ? 0 : ((kp.pack_mode == 2u) ? 1 : 2);
+    const int out_mode = count_only ? 3 : (bitmask_out ? 0 : ((jk == TENZZA_JOIN_MARK) ? 2 : 1));
+    const DedupBloomDev bl =
+        disable_bloom ? DedupBloomDev{} : MakeDedupBloom(plan->bloom_pushdown_or_null, num_keys, h_bkeys[0].dtype);
     const bool is_128 = (key_mode == 1);
 
     size_t max_need = kScratchAlign * 4u;
@@ -1197,6 +1302,12 @@ bool TryExecuteSemiDedupHashSet(
                     *status_out = TENZZA_JOIN_ERR_KERNEL_LAUNCH;
                     return true;
                 }
+                if (count_only) {
+                    if (!WriteCountOnlyAggResult(plan, result_inout, static_cast<uint64_t>(h_u64[0]), st)) {
+                        *status_out = TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+                        return true;
+                    }
+                }
                 guard.dirty = false;
                 if (tenzza::runtime::IsActiveThreadCancelled()) {
                     *status_out = TENZZA_ERR_CANCELLED;
@@ -1210,7 +1321,7 @@ bool TryExecuteSemiDedupHashSet(
                 result_inout->out_match_count =
                     (jk == TENZZA_JOIN_MARK) ? probe_rows : static_cast<uint64_t>(h_u64[0]);
 
-                if (!bitmask_out && jk != TENZZA_JOIN_MARK &&
+                if (!count_only && !bitmask_out && jk != TENZZA_JOIN_MARK &&
                     result_inout->out_match_count > max_cap) {
                     *status_out = TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
                     return true;

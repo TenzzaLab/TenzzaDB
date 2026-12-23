@@ -163,7 +163,14 @@ int32_t GatherVarcharGeneralToDstOut(const WinDeviceCol &val_col, const uint32_t
 
     const uint64_t total_bytes = static_cast<uint64_t>(h_meta.total_bytes);
     const uint8_t has_nulls = (h_meta.any_null != 0u) ? 1u : 0u;
-    if (total_bytes > kMaxU32 || total_bytes > dst_out->byte_count ||
+    if (total_bytes > kMaxU32) {
+        sync_guard.Disarm();
+        dst_out->row_count = n;
+        dst_out->byte_count = total_bytes;
+        dst_out->has_nulls = has_nulls;
+        return TENZZA_WIN_ERR_UNSUPPORTED_OP;
+    }
+    if (total_bytes > dst_out->byte_count ||
         (total_bytes > 0ULL && dst_out->d_data == nullptr)) {
         sync_guard.Disarm();
         dst_out->row_count = n;

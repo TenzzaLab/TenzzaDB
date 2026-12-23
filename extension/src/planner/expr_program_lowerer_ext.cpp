@@ -239,6 +239,15 @@ bool ReadCaptureLiteralByte(const std::string &pat, size_t &pos, size_t limit,
 
 namespace expr_lower_detail {
 
+bool LowerDateSubHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                        uint8_t &out_reg, bool &handled, bool &used_checked_ovf);
+bool LowerToTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                            uint8_t &out_reg, bool &handled, bool &used_checked_ovf);
+bool LowerEpochUsNsHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                          bool is_ns, uint8_t &out_reg, bool &handled, bool &used_checked_ovf);
+bool LowerMakeTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                              uint8_t &out_reg, bool &handled, bool &used_checked_ovf);
+
 bool TryExtractConstInterval(const Expression &expr, bool &is_null, interval_t &out_iv) {
     out_iv.months = 0;
     out_iv.days = 0;
@@ -692,6 +701,39 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
     // Exact boundary-crossing date_diff / datediff across all calendar and sub-day units.
     if (lname == "date_diff" || lname == "datediff") {
         return LowerDateDiff(fn, out_reg, handled);
+    }
+
+    // Complete-elapsed-unit date_sub / datesub across all calendar and sub-day units.
+    if (lname == "date_sub" || lname == "datesub") {
+        bool used_ovf = false;
+        const bool ok = LowerDateSubHelper(*this, fn, out_reg, handled, used_ovf);
+        if (used_ovf) out.has_checked_overflow = true;
+        return ok;
+    }
+
+    // to_timestamp(DOUBLE epoch_sec) -> TIMESTAMPTZ.
+    if (lname == "to_timestamp") {
+        bool used_ovf = false;
+        const bool ok = LowerToTimestampHelper(*this, fn, out_reg, handled, used_ovf);
+        if (used_ovf) out.has_checked_overflow = true;
+        return ok;
+    }
+
+    // epoch_us / epoch_ns over DATE / TIMESTAMP / TIMESTAMPTZ / TIME -> BIGINT.
+    if (lname == "epoch_us" || lname == "epoch_ns") {
+        bool used_ovf = false;
+        const bool ok =
+            LowerEpochUsNsHelper(*this, fn, lname == "epoch_ns", out_reg, handled, used_ovf);
+        if (used_ovf) out.has_checked_overflow = true;
+        return ok;
+    }
+
+    // make_timestamp(BIGINT micros) and make_timestamp(y, m, d, H, M, S_double) -> TIMESTAMP.
+    if (lname == "make_timestamp") {
+        bool used_ovf = false;
+        const bool ok = LowerMakeTimestampHelper(*this, fn, out_reg, handled, used_ovf);
+        if (used_ovf) out.has_checked_overflow = true;
+        return ok;
     }
 
     const Expression *arg = nullptr;
@@ -1181,6 +1223,124 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
             uint8_t sreg = 0u;
             if (!LowerNode(*fn.children[0], sreg)) return false;
             return EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_NOT, dst_dt, sreg), out_reg);
+        }
+        if (lname == "bit_count" && IsFixedInt64LogicalTypeExt(c0_t) &&
+            IsFixedInt64LogicalTypeExt(fn.return_type)) {
+            uint8_t sreg = 0u;
+            if (!LowerNode(*fn.children[0], sreg)) return false;
+            const TenzzaDType src_dt = RegDType(sreg);
+            const bool is_u64 = (src_dt == TENZZA_DTYPE_U64);
+            const TenzzaDType w_dt = is_u64 ? TENZZA_DTYPE_U64 : TENZZA_DTYPE_I64;
+            auto emit_w_const = [&](uint64_t uv, uint8_t &reg) -> bool {
+                if (!is_u64) {
+                    return EmitConstI64(static_cast<int64_t>(uv), reg);
+                }
+                return EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_U64, 0u, 0u, 0u,
+                                               0u, 0u, static_cast<int64_t>(uv), uv),
+                                 reg);
+            };
+            uint8_t v = sreg;
+            uint8_t sign_r = 0u;
+            bool has_sign = false;
+            uint32_t bit_w = 64u;
+            if (src_dt == TENZZA_DTYPE_I8 || src_dt == TENZZA_DTYPE_U8) bit_w = 8u;
+            else if (src_dt == TENZZA_DTYPE_I16 || src_dt == TENZZA_DTYPE_U16) bit_w = 16u;
+            else if (src_dt == TENZZA_DTYPE_I32 || src_dt == TENZZA_DTYPE_U32) bit_w = 32u;
+
+            if (!is_u64 && src_dt != TENZZA_DTYPE_I64) {
+                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, sreg, 0u, 0u, 0u,
+                                             static_cast<uint8_t>(src_dt)),
+                               v)) {
+                    return false;
+                }
+                if (IsSignedIntDTypeExt(src_dt)) {
+                    const uint64_t wmask =
+                        (bit_w == 8u) ? 0xFFULL : ((bit_w == 16u) ? 0xFFFFULL : 0xFFFFFFFFULL);
+                    uint8_t cm = 0u;
+                    if (!emit_w_const(wmask, cm) ||
+                        !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_AND, TENZZA_DTYPE_I64, v, cm), v)) {
+                        return false;
+                    }
+                }
+            } else if (src_dt == TENZZA_DTYPE_I64) {
+                // Separate sign bit so BIT_SHR on signed I64 stays a pure logical shift.
+                uint8_t c0 = 0u, c1 = 0u, c_nosign = 0u, is_neg = 0u;
+                if (!emit_w_const(0ULL, c0) || !emit_w_const(1ULL, c1) ||
+                    !emit_w_const(0x7FFFFFFFFFFFFFFFULL, c_nosign) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, sreg, c0),
+                               is_neg) ||
+                    !EmitInstr(
+                        MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_neg, c1, c0),
+                        sign_r) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_AND, TENZZA_DTYPE_I64, sreg, c_nosign),
+                               v)) {
+                    return false;
+                }
+                has_sign = true;
+            }
+
+            uint8_t cs1 = 0u, cm1 = 0u, t1 = 0u, t2 = 0u, v1 = 0u;
+            uint8_t cs2 = 0u, cm2 = 0u, a2 = 0u, s2 = 0u, b2 = 0u, v2 = 0u;
+            uint8_t cs4 = 0u, cm4 = 0u, s4 = 0u, a4 = 0u, v3 = 0u;
+            if (!emit_w_const(1ULL, cs1) || !emit_w_const(0x5555555555555555ULL, cm1) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_SHR, w_dt, v, cs1), t1) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_AND, w_dt, t1, cm1), t2) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, w_dt, v, t2), v1) ||
+                !emit_w_const(2ULL, cs2) || !emit_w_const(0x3333333333333333ULL, cm2) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_AND, w_dt, v1, cm2), a2) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_SHR, w_dt, v1, cs2), s2) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_AND, w_dt, s2, cm2), b2) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, w_dt, a2, b2), v2) ||
+                !emit_w_const(4ULL, cs4) || !emit_w_const(0x0F0F0F0F0F0F0F0FULL, cm4) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_SHR, w_dt, v2, cs4), s4) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, w_dt, v2, s4), a4) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_AND, w_dt, a4, cm4), v3)) {
+                return false;
+            }
+            uint8_t cnt = v3;
+            if (bit_w >= 16u) {
+                uint8_t cs8 = 0u, sh8 = 0u;
+                if (!emit_w_const(8ULL, cs8) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_SHR, w_dt, cnt, cs8), sh8) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, w_dt, cnt, sh8), cnt)) {
+                    return false;
+                }
+            }
+            if (bit_w >= 32u) {
+                uint8_t cs16 = 0u, sh16 = 0u;
+                if (!emit_w_const(16ULL, cs16) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_SHR, w_dt, cnt, cs16), sh16) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, w_dt, cnt, sh16), cnt)) {
+                    return false;
+                }
+            }
+            if (bit_w >= 64u) {
+                uint8_t cs32 = 0u, sh32 = 0u;
+                if (!emit_w_const(32ULL, cs32) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_SHR, w_dt, cnt, cs32), sh32) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, w_dt, cnt, sh32), cnt)) {
+                    return false;
+                }
+            }
+            if (bit_w >= 16u) {
+                uint8_t cmf = 0u;
+                if (!emit_w_const(0x7FULL, cmf) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_AND, w_dt, cnt, cmf), cnt)) {
+                    return false;
+                }
+            }
+            if (has_sign) {
+                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, cnt, sign_r), cnt)) {
+                    return false;
+                }
+            }
+            if (dst_dt == w_dt) {
+                out_reg = cnt;
+                return true;
+            }
+            return EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, dst_dt, cnt, 0u, 0u, 0u,
+                                           static_cast<uint8_t>(w_dt)),
+                             out_reg);
         }
     }
 

@@ -12,7 +12,7 @@ Explain why this change is needed and which SQL/operator/runtime boundary it aff
 
 - [ ] Focused unit/integration tests
 - [ ] DuckDB extension build
-- [ ] LibTorch CPU tests
+- [ ] Pure-native C ABI & extension unit tests
 - [ ] CUDA-required tests, or an explicit reason they were not run
 - [ ] Relevant ClickBench/TPC-H oracle queries
 - [ ] Documentation commands verified

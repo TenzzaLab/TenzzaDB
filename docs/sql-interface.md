@@ -1,6 +1,6 @@
 # SQL Interface
 
-Standard SQL is the only public query language in **TenzzaDB**. The **`tenzza`** Python package (`python/tenzza/`, zero `torch` dependencies) hooks directly into standard `duckdb.connect()` calls (`tenzza.enable()`) or attaches per connection (`tenzza.load(con)` / `tenzza.connect(...)`) returning a genuine `duckdb.DuckDBPyConnection`, alongside the `tenzza sql` CLI.
+Standard SQL is the only public query language in **TenzzaDB**. The **`tenzza`** Python package (`python/tenzza/`, zero external Python tensor runtime dependencies) hooks directly into standard `duckdb.connect()` calls (`tenzza.enable()`) or attaches per connection (`tenzza.load(con)` / `tenzza.connect(...)`) returning a genuine `duckdb.DuckDBPyConnection`, alongside the `tenzza sql` CLI.
 
 Build the pure-native GPU engine (`engine/build/libtenzza_engine.so`) and DuckDB 1.3.0 extension (`extension/build/release/extension/tenzza/tenzza.duckdb_extension`) with `make setup && make build`. `tenzza.enable()` / `tenzza.connect()` auto-discover the built artifacts via `$ORIGIN`/package paths with zero manual `LD_LIBRARY_PATH`, or you can override paths with `TENZZA_EXTENSION_PATH`, `TENZZA_ENGINE_LIBRARY`, or `extension_path=`.
 

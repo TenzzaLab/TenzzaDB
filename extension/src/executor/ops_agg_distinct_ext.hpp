@@ -34,6 +34,12 @@ bool IsCustomDistinctAggregate(const BoundAggregateExpression &ba);
 // aggregate, or order-insensitive aggregate carrying a no-op ORDER BY modifier.
 bool NeedsCustomDistinctAggExec(const ExecNode &node);
 
+// Deduplicates `key_cols` on GPU (NULL-safe via IS NOT DISTINCT FROM) and returns
+// representative row indices `d_rep_ids_out[0 .. num_unique_out - 1]`.
+bool RunRepRowDedupOnGpu(ExecRuntimeState &state, const std::vector<DeviceColumn> &key_cols,
+                         uint64_t num_rows, DeviceBuffer &d_rep_ids_out,
+                         uint64_t &num_unique_out);
+
 // Assigns exact 0-based dense BIGINT group IDs in [0 .. num_groups_out - 1] on GPU for
 // every row in `key_cols` (NULL-safe via IS NOT DISTINCT FROM) and returns the matching
 // representative unique key columns `unique_keys_out` indexed by group ID.

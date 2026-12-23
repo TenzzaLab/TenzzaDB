@@ -13,6 +13,7 @@
 #include "ops/agg/grouped_agg_ext_fused.hpp"
 #include "ops/agg/grouped_agg_quantile.hpp"
 #include "ops/agg/grouped_agg_ordered.hpp"
+#include "ops/agg/grouped_agg_hll.hpp"
 
 namespace tenzza::agg {
 
@@ -31,11 +32,13 @@ int32_t EvalExtExprToTempView(const TenzzaExprProgramDesc *prog, const TenzzaTab
 namespace {
 
 inline bool IsExtendedAggOp(int32_t op) {
-    return op >= TENZZA_AGG_OP_ARG_MIN && op <= TENZZA_AGG_OP_AVG_INTERVAL;
+    return (op >= TENZZA_AGG_OP_ARG_MIN && op <= TENZZA_AGG_OP_AVG_INTERVAL) ||
+           (op >= TENZZA_AGG_OP_APPROX_COUNT_DISTINCT && op <= TENZZA_AGG_OP_ENTROPY);
 }
 
 inline bool IsValidExtAggOp(int32_t op) {
-    return op >= TENZZA_AGG_OP_COUNT_STAR && op <= TENZZA_AGG_OP_AVG_INTERVAL;
+    return (op >= TENZZA_AGG_OP_COUNT_STAR && op <= TENZZA_AGG_OP_AVG_INTERVAL) ||
+           (op >= TENZZA_AGG_OP_APPROX_COUNT_DISTINCT && op <= TENZZA_AGG_OP_ENTROPY);
 }
 
 inline bool IsBitwiseIntDType(int32_t dt) {
@@ -1895,6 +1898,19 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
                 }
                 break;
             }
+            case TENZZA_AGG_OP_APPROX_COUNT_DISTINCT:
+                if (!IsNumericFixedDType(vdt) && vdt != TENZZA_DTYPE_VARCHAR) {
+                    return TENZZA_AGG_ERR_UNSUPPORTED;
+                }
+                break;
+            case TENZZA_AGG_OP_PRODUCT:
+                if (!IsNumericFixedDType(vdt)) return TENZZA_AGG_ERR_UNSUPPORTED;
+                break;
+            case TENZZA_AGG_OP_ENTROPY:
+                if (!IsNumericFixedDType(vdt) && vdt != TENZZA_DTYPE_VARCHAR) {
+                    return TENZZA_AGG_ERR_UNSUPPORTED;
+                }
+                break;
             default:
                 break;
             }
@@ -2217,6 +2233,18 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
                                    (plan->num_keys > 0u) ? d_rep_rows.As<uint32_t>() : nullptr,
                                    num_rows, out_groups, result_inout->out_agg_cols, finished,
                                    tracker);
+            break;
+        case TENZZA_AGG_OP_APPROX_COUNT_DISTINCT:
+            arc = EvalApproxCountDistinctAgg(stream, ad, ctx.aggs.global_filter, d_gids_ptr,
+                                             num_rows, out_groups, dst, tracker);
+            break;
+        case TENZZA_AGG_OP_PRODUCT:
+            arc = EvalProductAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr, num_rows,
+                                 out_groups, dst, tracker);
+            break;
+        case TENZZA_AGG_OP_ENTROPY:
+            arc = EvalEntropyAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr, num_rows,
+                                 out_groups, dst, tracker);
             break;
         default:
             arc = TENZZA_AGG_ERR_INVALID_ARG;

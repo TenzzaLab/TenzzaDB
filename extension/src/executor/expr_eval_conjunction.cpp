@@ -75,6 +75,42 @@ bool ExprTouchesVarchar(const Expression &expr) {
     return found;
 }
 
+bool ExprContainsBoundFunction(const Expression &expr) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && ExprContainsBoundFunction(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+DeviceTable MakeMaskedTableView(const DeviceTable &input, DeviceColumn &bool_mask,
+                                int32_t device_id) {
+    if (bool_mask.IsStoreRef()) {
+        EnsureFlatOnGpu(bool_mask, device_id);
+    }
+    DeviceBuffer mask_bits = PackBoolColumnToBitmaskOnGpu(bool_mask, device_id);
+    if (input.has_filter_bitmask && !input.filter_bitmask.Empty()) {
+        mask_bits = IntersectBitmasksOnGpu(mask_bits, input.filter_bitmask, input.row_count,
+                                           device_id);
+    }
+    DeviceTable sub_input;
+    sub_input.row_count = input.row_count;
+    sub_input.device_id = input.device_id;
+    sub_input.bindings = input.bindings;
+    sub_input.columns.reserve(input.columns.size());
+    for (size_t c = 0; c < input.columns.size(); ++c) {
+        sub_input.columns.push_back(ShareColumn(input.columns[c]));
+    }
+    sub_input.has_filter_bitmask = true;
+    sub_input.filter_bitmask = std::move(mask_bits);
+    return sub_input;
+}
+
 bool IsLowCardinalityFlagType(LogicalTypeId id) {
     return id == LogicalTypeId::BOOLEAN || id == LogicalTypeId::TINYINT ||
            id == LogicalTypeId::UTINYINT;
@@ -202,23 +238,34 @@ struct RankedConjunctionPred {
     const Expression *expr;
 };
 
-RankedConjunctionPred ClassifyConjunctionPredicate(const Expression &expr, size_t orig_idx) {
+RankedConjunctionPred ClassifyConjunctionPredicate(const Expression &expr, size_t orig_idx,
+                                                   const ExprLoweringOptions &lower_opts) {
     RankedConjunctionPred r;
     r.orig_idx = orig_idx;
     r.expr = &expr;
 
+    const bool has_fn = ExprContainsBoundFunction(expr);
     if (ExprTouchesVarchar(expr)) {
         r.tier = 3;
         const ExpressionClass cls = expr.GetExpressionClass();
-        if (cls == ExpressionClass::BOUND_COMPARISON ||
-            (cls == ExpressionClass::BOUND_OPERATOR &&
-             (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
-              expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL))) {
+        if (!has_fn && (cls == ExpressionClass::BOUND_COMPARISON ||
+                        (cls == ExpressionClass::BOUND_OPERATOR &&
+                         (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
+                          expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL)))) {
             r.sub_rank = 0;
         } else {
             r.sub_rank = 1;
         }
         return r;
+    }
+
+    if (has_fn) {
+        if (RequiresRecursiveGpuEval(expr) ||
+            !ExprProgramLowerer::LowerExpression(expr, lower_opts).ok) {
+            r.tier = 3;
+            r.sub_rank = 2;
+            return r;
+        }
     }
 
     const ExpressionClass cls = expr.GetExpressionClass();
@@ -370,8 +417,19 @@ DeviceColumn EvaluatePredListDirectOnGpu(ExecRuntimeState &state,
     if (acc.dtype != TENZZA_DTYPE_BOOL) {
         acc = CastColumnOnGpu(state, acc, LogicalType::BOOLEAN);
     }
+    const bool can_mask_and =
+        (input.row_count > 0ULL &&
+         input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
+         (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER ||
+          site == ExprLoweringSite::AGG_FILTER || site == ExprLoweringSite::JOIN_RESIDUAL));
     for (size_t i = 1; i < preds.size(); ++i) {
-        DeviceColumn rhs = EvaluateExprOnGpu(state, input, *preds[i], site);
+        DeviceColumn rhs;
+        if (can_mask_and) {
+            DeviceTable sub_input = MakeMaskedTableView(input, acc, state.device_id);
+            rhs = EvaluateExprOnGpu(state, sub_input, *preds[i], site);
+        } else {
+            rhs = EvaluateExprOnGpu(state, input, *preds[i], site);
+        }
         if (rhs.dtype != TENZZA_DTYPE_BOOL) {
             rhs = CastColumnOnGpu(state, rhs, LogicalType::BOOLEAN);
         }
@@ -431,6 +489,12 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
     if (site == ExprLoweringSite::WHERE_FILTER && state.forced_variant.empty() &&
         input.row_count >= 100000ULL &&
         input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        ExprLoweringOptions classify_opts;
+        classify_opts.site = site;
+        classify_opts.external_input_types.reserve(input.columns.size());
+        for (size_t c = 0; c < input.columns.size(); ++c) {
+            classify_opts.external_input_types.push_back(input.columns[c].logical_type);
+        }
         bool safe_to_reorder = true;
         std::vector<RankedConjunctionPred> ranked;
         ranked.reserve(flat_preds.size());
@@ -441,7 +505,7 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
                 safe_to_reorder = false;
                 break;
             }
-            ranked.push_back(ClassifyConjunctionPredicate(*p, i));
+            ranked.push_back(ClassifyConjunctionPredicate(*p, i, classify_opts));
         }
 
         if (safe_to_reorder) {
@@ -661,8 +725,10 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
                                                             input.row_count, state.device_id,
                                                             fixed_full_mask)) {
                                     state.RecordKernelLaunch(1ULL);
+                                    DeviceTable masked_in =
+                                        MakeMaskedTableView(input, fixed_full_mask, state.device_id);
                                     DeviceColumn exp_mask = EvaluatePredListDirectOnGpu(
-                                        state, input, rem_varchar, site);
+                                        state, masked_in, rem_varchar, site);
                                     return EvalBinaryVmOp(state, TENZZA_EOP_AND, fixed_full_mask,
                                                           exp_mask, LogicalType::BOOLEAN,
                                                           TENZZA_DTYPE_BOOL);
@@ -687,8 +753,10 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
                                 }
                             }
                         }
+                        DeviceTable masked_in =
+                            MakeMaskedTableView(input, first_mask, state.device_id);
                         DeviceColumn exp_mask =
-                            EvaluatePredListDirectOnGpu(state, input, rem_varchar, site);
+                            EvaluatePredListDirectOnGpu(state, masked_in, rem_varchar, site);
                         return EvalBinaryVmOp(state, TENZZA_EOP_AND, first_mask, exp_mask,
                                               LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
                     }
@@ -722,8 +790,10 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
                             }
                         }
                     }
+                    DeviceTable masked_in =
+                        MakeMaskedTableView(input, cheap_mask, state.device_id);
                     DeviceColumn exp_mask =
-                        EvaluatePredListDirectOnGpu(state, input, rem_varchar, site);
+                        EvaluatePredListDirectOnGpu(state, masked_in, rem_varchar, site);
                     return EvalBinaryVmOp(state, TENZZA_EOP_AND, cheap_mask, exp_mask,
                                           LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
                 }
@@ -766,8 +836,10 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
                     }
                 }
 
+                DeviceTable masked_in =
+                    MakeMaskedTableView(input, cheap_mask, state.device_id);
                 DeviceColumn exp_mask =
-                    EvaluatePredListDirectOnGpu(state, input, expensive_preds, site);
+                    EvaluatePredListDirectOnGpu(state, masked_in, expensive_preds, site);
                 return EvalBinaryVmOp(state, TENZZA_EOP_AND, cheap_mask, exp_mask,
                                       LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
             }
@@ -824,6 +896,12 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
         return true;
     }
 
+    ExprLoweringOptions classify_opts;
+    classify_opts.site = site;
+    classify_opts.external_input_types.reserve(input.columns.size());
+    for (size_t c = 0u; c < input.columns.size(); ++c) {
+        classify_opts.external_input_types.push_back(input.columns[c].logical_type);
+    }
     std::vector<RankedConjunctionPred> ranked;
     ranked.reserve(flat_preds.size());
     for (size_t i = 0u; i < flat_preds.size(); ++i) {
@@ -832,7 +910,7 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
         if (p->IsVolatile() || p->HasSubquery() || ContainsErrorFunction(*p)) {
             return false;
         }
-        ranked.push_back(ClassifyConjunctionPredicate(*p, i));
+        ranked.push_back(ClassifyConjunctionPredicate(*p, i, classify_opts));
     }
 
     std::stable_sort(ranked.begin(), ranked.end(),
@@ -1087,8 +1165,10 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
                     surviving_out = cur_surv;
                     return true;
                 }
+                DeviceTable masked_in =
+                    MakeMaskedTableView(input, first_mask, state.device_id);
                 DeviceColumn exp_mask =
-                    EvaluatePredListDirectOnGpu(state, input, rem_varchar, site);
+                    EvaluatePredListDirectOnGpu(state, masked_in, rem_varchar, site);
                 DeviceColumn final_mask = EvalBinaryVmOp(
                     state, TENZZA_EOP_AND, first_mask, exp_mask, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
                 select_mask_ids(final_mask, input.row_count, d_surv_ids_out, surviving_out);
@@ -1117,8 +1197,10 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
                 surviving_out = cheap_surv;
                 return true;
             }
+            DeviceTable masked_in =
+                MakeMaskedTableView(input, cheap_mask, state.device_id);
             DeviceColumn exp_mask =
-                EvaluatePredListDirectOnGpu(state, input, rem_varchar, site);
+                EvaluatePredListDirectOnGpu(state, masked_in, rem_varchar, site);
             DeviceColumn final_mask = EvalBinaryVmOp(state, TENZZA_EOP_AND, cheap_mask, exp_mask,
                                                         LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
             select_mask_ids(final_mask, input.row_count, d_surv_ids_out, surviving_out);
@@ -1153,7 +1235,8 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
             surviving_out = cheap_surv;
             return true;
         }
-        DeviceColumn exp_mask = EvaluatePredListDirectOnGpu(state, input, expensive_preds, site);
+        DeviceTable masked_in = MakeMaskedTableView(input, cheap_mask, state.device_id);
+        DeviceColumn exp_mask = EvaluatePredListDirectOnGpu(state, masked_in, expensive_preds, site);
         DeviceColumn final_mask = EvalBinaryVmOp(state, TENZZA_EOP_AND, cheap_mask, exp_mask,
                                                     LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
         select_mask_ids(final_mask, input.row_count, d_surv_ids_out, surviving_out);

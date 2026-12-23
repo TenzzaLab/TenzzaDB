@@ -21,7 +21,9 @@
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
+#include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/ops_window_distinct.hpp"
 #include "executor/temporal_eval_extended.hpp"
 #include "planner/regexp_literal.hpp"
 #include "executor/morsel_executor.hpp"
@@ -881,12 +883,6 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             if (!ClassifyAggregateForExec(ba, ext_spec, fail_reason)) {
                 return nullptr;
             }
-            if (ext_spec.is_m4_general_agg && !IsCustomDistinctAggregate(ba) &&
-                (node->has_grouping_sets || agg.groups.size() > TENZZA_AGG_MAX_KEYS)) {
-                fail_reason =
-                    "M4 Tier-1 string/list/quantile/mode aggregates do not support GROUPING SETS or >16 keys";
-                return nullptr;
-            }
             if (ext_spec.is_extended_op) {
                 node->has_extended_aggs = true;
             }
@@ -1347,7 +1343,11 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             std::memset(&ext_spec, 0, sizeof(ext_spec));
             uint8_t has_ext = 0u;
             TenzzaWindowFrameKind fkind = TENZZA_WIN_FRAME_UNSUPPORTED;
-            if (NeedsM4GeneralWindow(wexpr)) {
+            const bool whole_part_grouped =
+                IsWholePartitionAggViaGroupedExec(wexpr, fail_reason);
+            if (whole_part_grouped) {
+                fkind = TENZZA_WIN_FRAME_FULL_PARTITION;
+            } else if (NeedsM4GeneralWindow(wexpr)) {
                 if (!ClassifyM4GeneralWindowFrame(wexpr, fkind, ext_spec, fail_reason)) {
                     return nullptr;
                 }
@@ -1359,7 +1359,7 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 }
             }
             TenzzaWindowFunc fk = TENZZA_WIN_ROW_NUMBER;
-            if (!TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
+            if (!whole_part_grouped && !TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
                 return nullptr;
             }
             node->window_lowering.frame_kinds.push_back(fkind);
@@ -1705,6 +1705,7 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
         }
         break;
     case ExecNodeKind::DISTINCT:
+        caps.has_grouped_agg = true;
         if (!node.orders.empty()) {
             caps.has_order_by = true;
             for (size_t i = 0; i < node.orders.size(); ++i) {
@@ -2098,7 +2099,8 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
     if (forced_variant == "agg.a1_smem_direct" || forced_variant == "agg.a2_smem_spill" ||
         forced_variant == "agg.a3_compressed_preagg" || forced_variant == "agg.a4_global_hash" ||
         forced_variant == "agg.a5_radix_partitioned" || forced_variant == "agg.a6_sort_radix257" ||
-        forced_variant == "agg.a7_bloom_topk" || forced_variant == "agg.a8_unordered_limit") {
+        forced_variant == "agg.a7_bloom_topk" || forced_variant == "agg.a8_unordered_limit" ||
+        forced_variant == "agg.l2_radix" || forced_variant == "agg.l2_radix_bitmask_distinct") {
         return caps.has_grouped_agg;
     }
     if (forced_variant == "agg.string_list_t1") {

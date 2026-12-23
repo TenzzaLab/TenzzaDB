@@ -29,7 +29,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: TQEX commit, OS, Python, DuckDB, PyTorch, GPU, driver, CUDA, dataset and scale.
+      description: TenzzaDB commit, OS, Python, DuckDB, GPU, driver, CUDA/ROCm, dataset and scale.
     validations:
       required: true
   - type: textarea

@@ -70,8 +70,24 @@ typedef enum TenzzaStringOpKind {
     TENZZA_STR_OP_LEFT_UTF8 = 29,
     TENZZA_STR_OP_RIGHT_UTF8 = 30,
     TENZZA_STR_OP_CONCAT = 31,
-    TENZZA_STR_OP_REPLACE = 32
+    TENZZA_STR_OP_REPLACE = 32,
+    TENZZA_STR_OP_REVERSE = 33
 } TenzzaStringOpKind;
+
+/* Dynamic multi-column / variable-arg modes dispatched through tenzza_string_concat(mode).
+ * When sep_is_null != 0, the final entry in inputs[num_inputs - 1] carries an optional
+ * row filter bitmask (d_valid_bits); masked-out rows are skipped and emit NULL. */
+typedef enum TenzzaStringDynamicMode {
+    TENZZA_STR_DYN_CONTAINS_2COL = 10,   /* (hay, needle) -> BOOL */
+    TENZZA_STR_DYN_STRPOS_2COL = 11,     /* (hay, needle) -> I64 (1-based UTF-8 codepoint) */
+    TENZZA_STR_DYN_PREFIX_2COL = 12,     /* (hay, needle) -> BOOL */
+    TENZZA_STR_DYN_SUFFIX_2COL = 13,     /* (hay, needle) -> BOOL */
+    TENZZA_STR_DYN_SUBSTRING_UTF8 = 14,  /* (str, start[, len]) -> VARCHAR */
+    TENZZA_STR_DYN_LEFT_UTF8 = 15,       /* (str, n) -> VARCHAR */
+    TENZZA_STR_DYN_RIGHT_UTF8 = 16,      /* (str, n) -> VARCHAR */
+    TENZZA_STR_DYN_REVERSE = 17,         /* (str) -> VARCHAR (UTF-8 aware) */
+    TENZZA_STR_DYN_REPEAT = 18           /* (str, count) -> VARCHAR */
+} TenzzaStringDynamicMode;
 
 /* Multi-% ordered LIKE pattern with optional '_' single-byte wildcard masks per segment. */
 typedef struct TenzzaLikePatternDesc {

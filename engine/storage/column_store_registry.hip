@@ -168,7 +168,7 @@ static size_t ComputeCoordinatedStoreBudget() {
         const uint64_t mb = std::strtoull(env_mb, nullptr, 10);
         if (mb > 0ULL) {
             const uint64_t total_b_lim = mb << 20u;
-            const uint64_t share = (total_b_lim * 75ULL) / 100ULL;
+            const uint64_t share = (total_b_lim * 90ULL) / 100ULL;
             return static_cast<size_t>(
                 std::min<uint64_t>(total_b_lim, std::max<uint64_t>(16ULL << 20, share)));
         }

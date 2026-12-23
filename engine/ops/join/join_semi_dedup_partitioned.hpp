@@ -178,6 +178,7 @@ __global__ void PartProbeHistKernel(DedupKeyPlan kp, uint64_t probe_rows, uint32
     __syncthreads();
 
     const uint8_t has_zero = (d_bmeta[2] != 0u) ? 1u : 0u;
+    const uint8_t b_has_null = (d_bmeta[3] != 0u) ? 1u : 0u;
     const bool is_semi = (join_kind == TENZZA_JOIN_SEMI);
     const bool is_mark = (join_kind == TENZZA_JOIN_MARK);
     const uint32_t g = gridDim.x;
@@ -231,8 +232,18 @@ __global__ void PartProbeHistKernel(DedupKeyPlan kp, uint64_t probe_rows, uint32
         }
 
         if (is_null) {
-            d_p_imm[r] = kImmNullProbe;
-            if (!is_semi) my_imm_flag = 1u;
+            if (kp.ndf_mode == 1u) {
+                if (b_has_null != 0u) {
+                    d_p_imm[r] = kImmMatched;
+                    if (is_semi || is_mark) my_imm_flag = 1u;
+                } else {
+                    d_p_imm[r] = kImmUnmatchedNonNull;
+                    if (!is_semi) my_imm_flag = 1u;
+                }
+            } else {
+                d_p_imm[r] = kImmNullProbe;
+                if (!is_semi) my_imm_flag = 1u;
+            }
             if (d_tmp_hash != nullptr) d_tmp_hash[r] = 0ULL;
             continue;
         }
@@ -336,9 +347,9 @@ __global__ void EmitImmediateProbeKernel(const uint8_t *d_p_imm, uint64_t probe_
                                          int32_t *d_probe_out, int32_t *d_build_out,
                                          uint8_t *d_mark_vals, uint64_t *d_mark_valid,
                                          U64 *d_out_cnt) {
-    __shared__ uint8_t s_pass[(kOutMode == 1) ? 1u : kBlockThreads];
-    __shared__ uint8_t s_packed[(kOutMode == 1) ? 1u : 32u];
-    __shared__ uint64_t s_red[(kOutMode == 0) ? kBlockThreads : 1u];
+    __shared__ uint8_t s_pass[(kOutMode == 1 || kOutMode == 3) ? 1u : kBlockThreads];
+    __shared__ uint8_t s_packed[(kOutMode == 1 || kOutMode == 3) ? 1u : 32u];
+    __shared__ uint64_t s_red[(kOutMode == 0 || kOutMode == 3) ? kBlockThreads : 1u];
     __shared__ uint32_t s_scan[(kOutMode == 1) ? kBlockScanSmemLen : 1u];
     __shared__ uint64_t s_base;
 
@@ -360,6 +371,11 @@ __global__ void EmitImmediateProbeKernel(const uint8_t *d_p_imm, uint64_t probe_
                                        : (imm == kImmUnmatchedNonNull || imm == kImmNullProbe));
             my_cnt +=
                 Pack256BoolTileToBitmask(keep, bb, probe_rows, s_pass, s_packed, d_bitmask_out);
+        } else if constexpr (kOutMode == 3) {
+            const bool keep = in_range &&
+                              (is_semi ? (imm == kImmMatched)
+                                       : (imm == kImmUnmatchedNonNull || imm == kImmNullProbe));
+            if (keep) ++my_cnt;
         } else if constexpr (kOutMode == 1) {
             const bool keep = in_range &&
                               (is_semi ? (imm == kImmMatched)
@@ -387,7 +403,7 @@ __global__ void EmitImmediateProbeKernel(const uint8_t *d_p_imm, uint64_t probe_
         }
     }
 
-    if constexpr (kOutMode == 0) {
+    if constexpr (kOutMode == 0 || kOutMode == 3) {
         const uint64_t bm = BlockReduceSum256U64(my_cnt, s_red);
         if (tid == 0u && bm > 0ULL) atomicAdd(d_out_cnt, static_cast<U64>(bm));
     }
@@ -547,7 +563,7 @@ __global__ void PartBatchedBuildKernel(const PartWaveDesc *parts, uint32_t num_p
     }
 }
 
-// Batched L2-resident dedup probe (kKeyMode: 0=64b inline, 1=128b, 2=VARCHAR; kOutMode: 0/1/2).
+// Batched L2-resident dedup probe (kKeyMode: 0=64b inline, 1=128b, 2=VARCHAR; kOutMode: 0/1/2/3).
 template <int kKeyMode, int kOutMode>
 __global__ void PartBatchedProbeKernel(
     const PartWaveDesc *parts, uint32_t num_parts, DedupKeyPlan kp,
@@ -558,7 +574,7 @@ __global__ void PartBatchedProbeKernel(
     const volatile uint32_t *d_abort_flag) {
     __shared__ uint32_t s_pidx;
     __shared__ uint32_t s_scan[(kOutMode == 1) ? kBlockScanSmemLen : 1u];
-    __shared__ uint64_t s_red[(kOutMode == 0) ? kBlockThreads : 1u];
+    __shared__ uint64_t s_red[(kOutMode == 0 || kOutMode == 3) ? kBlockThreads : 1u];
     __shared__ uint64_t s_base;
     __shared__ uint32_t s_aborted;
 
@@ -647,6 +663,10 @@ __global__ void PartBatchedProbeKernel(
                 atomicOr(&u32_bm[prow >> 5u], 1u << (prow & 31u));
                 ++my_cnt;
             }
+        } else if constexpr (kOutMode == 3) {
+            if (act && (is_semi ? matched : !matched)) {
+                ++my_cnt;
+            }
         } else if constexpr (kOutMode == 1) {
             const bool keep = act && (is_semi ? matched : !matched);
             uint32_t bt = 0u;
@@ -668,7 +688,7 @@ __global__ void PartBatchedProbeKernel(
         }
     }
 
-    if constexpr (kOutMode == 0) {
+    if constexpr (kOutMode == 0 || kOutMode == 3) {
         const uint64_t bm = BlockReduceSum256U64(my_cnt, s_red);
         if (tid == 0u && bm > 0ULL) atomicAdd(d_out_cnt, static_cast<U64>(bm));
     }
@@ -704,6 +724,10 @@ inline void LaunchPartBatchedProbeKM(
         PartBatchedProbeKernel<kKeyMode, 0><<<grid, kBlockThreads, 0, st>>>(
             d_wparts, nw, kp, d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, b_has_null, max_cap,
             d_bm, nullptr, nullptr, nullptr, nullptr, d_u64, d_abort);
+    } else if (out_mode == 3) {
+        PartBatchedProbeKernel<kKeyMode, 3><<<grid, kBlockThreads, 0, st>>>(
+            d_wparts, nw, kp, d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, b_has_null, max_cap,
+            nullptr, nullptr, nullptr, nullptr, nullptr, d_u64, d_abort);
     } else if (out_mode == 2) {
         PartBatchedProbeKernel<kKeyMode, 2><<<grid, kBlockThreads, 0, st>>>(
             d_wparts, nw, kp, d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, b_has_null, max_cap,
@@ -741,8 +765,9 @@ bool ExecutePartitionedDedupHashSet(
     int32_t device_id,
     int32_t *status_out) {
     const int32_t jk = plan->join_kind;
-    const int key_mode = (kp.pack_mode <= 1u) ? 0 : ((kp.pack_mode == 2u) ? 1 : 2);
-    const int out_mode = bitmask_out ? 0 : ((jk == TENZZA_JOIN_MARK) ? 2 : 1);
+    const bool count_only = (plan->enable_zero_mat_agg_sink != 0u);
+    const int key_mode = (kp.pack_mode <= 1u || kp.pack_mode == 4u) ? 0 : ((kp.pack_mode == 2u) ? 1 : 2);
+    const int out_mode = count_only ? 3 : (bitmask_out ? 0 : ((jk == TENZZA_JOIN_MARK) ? 2 : 1));
     const bool is_inline64 = (key_mode == 0);
     const bool is_varchar = (key_mode == 2);
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
@@ -927,6 +952,7 @@ bool ExecutePartitionedDedupHashSet(
 
     const uint8_t has_zero = (h_ctrl[2] != 0u) ? 1u : 0u;
     const uint8_t b_has_null = (h_ctrl[3] != 0u) ? 1u : 0u;
+    const uint8_t eff_b_has_null = (kp.ndf_mode != 0u) ? 0u : b_has_null;
     const uint32_t h_has_imm = h_ctrl[4];
 
     // Reclaim Phase-1 scratch for Phase-2 batched L2 dedup waves.
@@ -1018,9 +1044,9 @@ bool ExecutePartitionedDedupHashSet(
     // (d_probe_fmask is no longer read after Phase 2.2 sync.)
     uint64_t *d_bm_out = bitmask_out ? result_inout->d_mark_valid_bits_out : nullptr;
     int32_t *d_p_out =
-        (!bitmask_out && jk != TENZZA_JOIN_MARK) ? result_inout->d_probe_row_ids_out : nullptr;
+        (!count_only && !bitmask_out && jk != TENZZA_JOIN_MARK) ? result_inout->d_probe_row_ids_out : nullptr;
     int32_t *d_b_out =
-        (!bitmask_out && jk == TENZZA_JOIN_ANTI) ? result_inout->d_build_row_ids_out : nullptr;
+        (!count_only && !bitmask_out && jk == TENZZA_JOIN_ANTI) ? result_inout->d_build_row_ids_out : nullptr;
     uint8_t *d_m_vals = (jk == TENZZA_JOIN_MARK) ? result_inout->d_mark_values_out : nullptr;
     uint64_t *d_m_valid = (jk == TENZZA_JOIN_MARK) ? result_inout->d_mark_valid_bits_out : nullptr;
 
@@ -1029,15 +1055,19 @@ bool ExecutePartitionedDedupHashSet(
     if (h_has_imm != 0u) {
         if (out_mode == 0) {
             EmitImmediateProbeKernel<0><<<imm_grid, kBlockThreads, 0, st>>>(
-                d_p_imm, probe_rows, jk, b_has_null, max_cap, d_bm_out, nullptr, nullptr,
+                d_p_imm, probe_rows, jk, eff_b_has_null, max_cap, d_bm_out, nullptr, nullptr,
+                nullptr, nullptr, d_u64);
+        } else if (out_mode == 3) {
+            EmitImmediateProbeKernel<3><<<imm_grid, kBlockThreads, 0, st>>>(
+                d_p_imm, probe_rows, jk, eff_b_has_null, max_cap, nullptr, nullptr, nullptr,
                 nullptr, nullptr, d_u64);
         } else if (out_mode == 2) {
             EmitImmediateProbeKernel<2><<<imm_grid, kBlockThreads, 0, st>>>(
-                d_p_imm, probe_rows, jk, b_has_null, max_cap, nullptr, nullptr, nullptr,
+                d_p_imm, probe_rows, jk, eff_b_has_null, max_cap, nullptr, nullptr, nullptr,
                 d_m_vals, d_m_valid, d_u64);
         } else {
             EmitImmediateProbeKernel<1><<<imm_grid, kBlockThreads, 0, st>>>(
-                d_p_imm, probe_rows, jk, b_has_null, max_cap, nullptr, d_p_out, d_b_out,
+                d_p_imm, probe_rows, jk, eff_b_has_null, max_cap, nullptr, d_p_out, d_b_out,
                 nullptr, nullptr, d_u64);
         }
     } else if ((bitmask_out && d_bm_out != nullptr &&
@@ -1126,17 +1156,17 @@ bool ExecutePartitionedDedupHashSet(
         if (p_blk_cur > 0u) {
             if (key_mode == 0) {
                 LaunchPartBatchedProbeKM<0>(out_mode, p_blk_cur, st, d_wparts, nw, kp,
-                                            d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, b_has_null,
+                                            d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, eff_b_has_null,
                                             max_cap, d_bm_out, d_p_out, d_b_out, d_m_vals, d_m_valid,
                                             d_u64, d_abort);
             } else if (key_mode == 1) {
                 LaunchPartBatchedProbeKM<1>(out_mode, p_blk_cur, st, d_wparts, nw, kp,
-                                            d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, b_has_null,
+                                            d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, eff_b_has_null,
                                             max_cap, d_bm_out, d_p_out, d_b_out, d_m_vals, d_m_valid,
                                             d_u64, d_abort);
             } else {
                 LaunchPartBatchedProbeKM<2>(out_mode, p_blk_cur, st, d_wparts, nw, kp,
-                                            d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, b_has_null,
+                                            d_p_keys, d_p_rids, d_p_rows, d_batch_ht, jk, eff_b_has_null,
                                             max_cap, d_bm_out, d_p_out, d_b_out, d_m_vals, d_m_valid,
                                             d_u64, d_abort);
             }
@@ -1190,6 +1220,12 @@ bool ExecutePartitionedDedupHashSet(
         *status_out = TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         return true;
     }
+    if (count_only) {
+        if (!WriteCountOnlyAggResult(plan, result_inout, static_cast<uint64_t>(h_u64[0]), st)) {
+            *status_out = TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            return true;
+        }
+    }
     guard.dirty = false;
     if (tenzza::runtime::IsActiveThreadCancelled()) {
         *status_out = TENZZA_ERR_CANCELLED;
@@ -1202,7 +1238,8 @@ bool ExecutePartitionedDedupHashSet(
     result_inout->out_match_count =
         (jk == TENZZA_JOIN_MARK) ? probe_rows : static_cast<uint64_t>(h_u64[0]);
 
-    if (!bitmask_out && jk != TENZZA_JOIN_MARK && result_inout->out_match_count > max_cap) {
+    if (!count_only && !bitmask_out && jk != TENZZA_JOIN_MARK &&
+        result_inout->out_match_count > max_cap) {
         *status_out = TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
         return true;
     }

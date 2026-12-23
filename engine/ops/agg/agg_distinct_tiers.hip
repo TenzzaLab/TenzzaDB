@@ -1776,11 +1776,16 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
     // Tier 0b: Filtered (G == 1) & Small-G (2 <= G <= 64) LocalDict active-entry dedup.
     if (num_groups <= 64ULL && agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
         agg.val_transform == TENZZA_AGG_VAL_IDENTITY && hint != TENZZA_AGG_DISTINCT_SORT_DEDUP) {
+        alignas(64) uint8_t ld_h_meta[1024];
         bool ld_done = false;
         const int32_t ld_rc = TryRunLocalDictBitsetDistinct(
-            stream, h_meta, agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
+            stream, ld_h_meta, agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
             num_groups, d_distinct_counts_out, tracker, ld_done);
-        if (ld_rc != TENZZA_AGG_OK || ld_done) return ld_rc;
+        if (ld_rc != TENZZA_AGG_OK) {
+            (void)hipStreamSynchronize(stream);
+            return ld_rc;
+        }
+        if (ld_done) return TENZZA_AGG_OK;
     }
 
     // Tier 1: Universal Small-Domain Bitmask (64-bit / 256-bit) & General Dense Bitset.

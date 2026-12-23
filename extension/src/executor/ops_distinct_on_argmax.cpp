@@ -15,9 +15,11 @@
 #include "executor/dag_cte_cache.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/ops_join_sip.hpp"
 #include "executor/ops_pruner_helpers.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "tenzza_agg_api.h"
+#include "tenzza_join_api.h"
 #include "tenzza_types.h"
 
 #include "duckdb/common/exception.hpp"
@@ -121,18 +123,44 @@ bool ExprsSemanticallyEqualOnChild(const Expression &a, const Expression &b,
 
 struct OrderedDistinctAnalysis {
     bool eligible;
-    bool has_non_key_order;
-    size_t non_key_order_idx;
-    bool is_desc;
-    bool nulls_first;
+    size_t non_key_count;
+    size_t non_key_order_idx[2];
+    bool is_desc[2];
+    bool nulls_first[2];
 
-    OrderedDistinctAnalysis()
-        : eligible(false),
-          has_non_key_order(false),
-          non_key_order_idx(0u),
-          is_desc(false),
-          nulls_first(false) {}
+    OrderedDistinctAnalysis() : eligible(false), non_key_count(0u) {
+        non_key_order_idx[0] = 0u;
+        non_key_order_idx[1] = 0u;
+        is_desc[0] = false;
+        is_desc[1] = false;
+        nulls_first[0] = false;
+        nulls_first[1] = false;
+    }
 };
+
+void ResolveOrderDirAndNulls(ClientContext &client, const ExecOrderSpec &ord,
+                             bool &is_desc_out, bool &nulls_first_out) {
+    const OrderType eff_order = (ord.type == OrderType::ORDER_DEFAULT)
+                                    ? DBConfig::GetConfig(client).options.default_order_type
+                                    : ord.type;
+    is_desc_out = (eff_order == OrderType::DESCENDING);
+    if (ord.null_order == OrderByNullType::NULLS_FIRST) {
+        nulls_first_out = true;
+    } else if (ord.null_order == OrderByNullType::NULLS_LAST) {
+        nulls_first_out = false;
+    } else {
+        const auto def_null = DBConfig::GetConfig(client).options.default_null_order;
+        if (def_null == DefaultOrderByNullType::NULLS_FIRST) {
+            nulls_first_out = true;
+        } else if (def_null == DefaultOrderByNullType::NULLS_LAST) {
+            nulls_first_out = false;
+        } else if (def_null == DefaultOrderByNullType::NULLS_FIRST_ON_ASC_LAST_ON_DESC) {
+            nulls_first_out = !is_desc_out;
+        } else {
+            nulls_first_out = is_desc_out;
+        }
+    }
+}
 
 bool AnalyzeOrderedDistinctNode(ExecRuntimeState &state, const ExecNode &node,
                                 OrderedDistinctAnalysis &out) {
@@ -161,7 +189,7 @@ bool AnalyzeOrderedDistinctNode(ExecRuntimeState &state, const ExecNode &node,
     }
 
     size_t non_key_count = 0u;
-    size_t non_key_idx = 0u;
+    size_t non_key_idx[2] = {0u, 0u};
     for (size_t o = 0u; o < node.orders.size(); ++o) {
         if (!node.orders[o].expression) {
             return false;
@@ -171,53 +199,39 @@ bool AnalyzeOrderedDistinctNode(ExecRuntimeState &state, const ExecNode &node,
         if (oe.IsVolatile() || oe.HasSubquery()) {
             return false;
         }
-        bool covered_by_key = false;
+        bool covered_by_prior = false;
         for (size_t k = 0u; k < node.expressions.size(); ++k) {
             if (ExprsSemanticallyEqualOnChild(oe, *node.expressions[k], child)) {
-                covered_by_key = true;
+                covered_by_prior = true;
                 break;
             }
         }
-        if (!covered_by_key) {
-            if (non_key_count >= 1u) {
-                // Never drop a tie-breaking order key (e.g., ORDER BY k, v1, v2).
+        for (size_t prev = 0u; !covered_by_prior && prev < non_key_count; ++prev) {
+            if (ExprsSemanticallyEqualOnChild(oe, *node.orders[non_key_idx[prev]].expression,
+                                              child)) {
+                covered_by_prior = true;
+                break;
+            }
+        }
+        if (!covered_by_prior) {
+            if (non_key_count >= 2u) {
+                // Never drop a 3rd distinct tie-breaking order key.
                 return false;
             }
-            non_key_idx = o;
+            non_key_idx[non_key_count] = o;
             ++non_key_count;
         }
     }
 
-    if (non_key_count == 1u) {
-        const ExecOrderSpec &ord = node.orders[non_key_idx];
+    for (size_t i = 0u; i < non_key_count; ++i) {
+        const ExecOrderSpec &ord = node.orders[non_key_idx[i]];
         if (!IsOrdDistOrderEligibleType(ord.expression->return_type)) {
             return false;
         }
-        out.has_non_key_order = true;
-        out.non_key_order_idx = non_key_idx;
-        const OrderType eff_order =
-            (ord.type == OrderType::ORDER_DEFAULT)
-                ? DBConfig::GetConfig(state.exec_ctx.client).options.default_order_type
-                : ord.type;
-        out.is_desc = (eff_order == OrderType::DESCENDING);
-        if (ord.null_order == OrderByNullType::NULLS_FIRST) {
-            out.nulls_first = true;
-        } else if (ord.null_order == OrderByNullType::NULLS_LAST) {
-            out.nulls_first = false;
-        } else {
-            const auto def_null =
-                DBConfig::GetConfig(state.exec_ctx.client).options.default_null_order;
-            if (def_null == DefaultOrderByNullType::NULLS_FIRST) {
-                out.nulls_first = true;
-            } else if (def_null == DefaultOrderByNullType::NULLS_LAST) {
-                out.nulls_first = false;
-            } else if (def_null == DefaultOrderByNullType::NULLS_FIRST_ON_ASC_LAST_ON_DESC) {
-                out.nulls_first = !out.is_desc;
-            } else {
-                out.nulls_first = out.is_desc;
-            }
-        }
+        out.non_key_order_idx[i] = non_key_idx[i];
+        ResolveOrderDirAndNulls(state.exec_ctx.client, ord, out.is_desc[i], out.nulls_first[i]);
     }
+    out.non_key_count = non_key_count;
     out.eligible = true;
     return true;
 }
@@ -546,6 +560,542 @@ bool SelectOrderedDistinctWinRowIds(ExecRuntimeState &state, DeviceTable &work_t
     return true;
 }
 
+bool GetPackableOrderBitInfo(const DeviceColumn &col, uint32_t &bits_out, bool &is_signed_out,
+                             int64_t &bias_out) {
+    bits_out = 0u;
+    is_signed_out = false;
+    bias_out = 0LL;
+    switch (col.dtype) {
+    case TENZZA_DTYPE_BOOL:
+        bits_out = 1u;
+        return true;
+    case TENZZA_DTYPE_I8:
+        bits_out = 8u;
+        is_signed_out = true;
+        bias_out = 128LL;
+        return true;
+    case TENZZA_DTYPE_U8:
+        bits_out = 8u;
+        return true;
+    case TENZZA_DTYPE_I16:
+        bits_out = 16u;
+        is_signed_out = true;
+        bias_out = 32768LL;
+        return true;
+    case TENZZA_DTYPE_U16:
+        bits_out = 16u;
+        return true;
+    case TENZZA_DTYPE_I32:
+        bits_out = 32u;
+        is_signed_out = true;
+        bias_out = 2147483648LL;
+        return true;
+    case TENZZA_DTYPE_U32:
+        bits_out = 32u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Case A (Single-Pass Packed 64-bit Composite Key): packs two `<= 32`-bit integral/date/bool
+// order columns (including direction and NULLS FIRST/LAST bits when nulls may exist) into a
+// single non-null U64 column whose ascending order matches `(v0, v1)` lexicographically!
+bool TryPackTwoOrderColsToU64OnGpu(ExecRuntimeState &state, const DeviceColumn &v0,
+                                   const DeviceColumn &v1, const bool is_desc[2],
+                                   const bool nulls_first[2], DeviceColumn &packed_out) {
+    uint32_t w0 = 0u;
+    uint32_t w1 = 0u;
+    bool s0 = false;
+    bool s1 = false;
+    int64_t b0 = 0LL;
+    int64_t b1 = 0LL;
+    if (!GetPackableOrderBitInfo(v0, w0, s0, b0) || !GetPackableOrderBitInfo(v1, w1, s1, b1) ||
+        w0 + w1 > 64u) {
+        return false;
+    }
+    bool need_null0 = (!v0.IsFlat() || v0.has_nulls);
+    bool need_null1 = (!v1.IsFlat() || v1.has_nulls);
+    if (w0 + (need_null0 ? 1u : 0u) + w1 + (need_null1 ? 1u : 0u) > 64u) {
+        // Check exact column null counts on tight 63/64-bit pairs (e.g., I32 + I32) so non-null
+        // StoreRef or flat columns still qualify for single-pass packed U64 ARG_MIN!
+        if (need_null0) {
+            DeviceBuffer bm = BuildIsNullBitmaskOnGpu(state, v0);
+            uint64_t nc = 0ULL;
+            if (TryCountBitmaskSetBitsOnGpu(state, bm, v0.row_count, nc) && nc == 0ULL) {
+                need_null0 = false;
+            }
+        }
+        if (need_null1 && (w0 + (need_null0 ? 1u : 0u) + w1 + 1u > 64u)) {
+            DeviceBuffer bm = BuildIsNullBitmaskOnGpu(state, v1);
+            uint64_t nc = 0ULL;
+            if (TryCountBitmaskSetBitsOnGpu(state, bm, v1.row_count, nc) && nc == 0ULL) {
+                need_null1 = false;
+            }
+        }
+        if (w0 + (need_null0 ? 1u : 0u) + w1 + (need_null1 ? 1u : 0u) > 64u) {
+            return false;
+        }
+    }
+
+    const uint32_t total_bits1 = w1 + (need_null1 ? 1u : 0u);
+    TenzzaExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    uint16_t pc = 0u;
+
+    auto emit_encode = [&](uint8_t in_slot, TenzzaDType dt, uint32_t w, bool is_signed,
+                           int64_t bias, bool desc, bool nf, bool need_null, uint8_t dst_reg) {
+        const uint8_t r_raw = 2u;
+        const uint8_t r_i64 = 3u;
+        const uint8_t r_u = (!desc && !need_null) ? dst_reg : 4u;
+        const uint8_t r_tmp = 5u;
+
+        SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_COLUMN, r_raw, in_slot, 0u, 0u,
+                     static_cast<uint8_t>(dt));
+        if (is_signed) {
+            SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CAST, r_i64, r_raw, 0u, 0u,
+                         TENZZA_DTYPE_I64);
+            SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_tmp, 0u, 0u, 0u,
+                         TENZZA_DTYPE_I64, bias);
+            SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_ADD, r_i64, r_i64, r_tmp, 0u,
+                         TENZZA_DTYPE_I64);
+            SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CAST, r_u, r_i64, 0u, 0u,
+                         TENZZA_DTYPE_U64);
+        } else {
+            SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CAST, r_u, r_raw, 0u, 0u,
+                         TENZZA_DTYPE_U64);
+        }
+        if (desc) {
+            const uint64_t mask = (w == 64u) ? ~0ULL : ((1ULL << w) - 1ULL);
+            const uint8_t xor_dst = need_null ? 4u : dst_reg;
+            SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_tmp, 0u, 0u, 0u,
+                         TENZZA_DTYPE_U64, static_cast<int64_t>(mask));
+            SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_BIT_XOR, xor_dst, r_u, r_tmp, 0u,
+                         TENZZA_DTYPE_U64);
+        }
+        if (need_null) {
+            const uint64_t flag = 1ULL << w;
+            if (nf) {
+                SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_tmp, 0u, 0u, 0u,
+                             TENZZA_DTYPE_U64, static_cast<int64_t>(flag));
+                SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_BIT_OR, 4u, 4u, r_tmp, 0u,
+                             TENZZA_DTYPE_U64);
+                SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_tmp, 0u, 0u, 0u,
+                             TENZZA_DTYPE_U64, 0LL);
+                SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_COALESCE, dst_reg, 4u, r_tmp, 0u,
+                             TENZZA_DTYPE_U64);
+            } else {
+                SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_tmp, 0u, 0u, 0u,
+                             TENZZA_DTYPE_U64, static_cast<int64_t>(flag));
+                SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_COALESCE, dst_reg, 4u, r_tmp, 0u,
+                             TENZZA_DTYPE_U64);
+            }
+        }
+    };
+
+    emit_encode(0u, v0.dtype, w0, s0, b0, is_desc[0], nulls_first[0], need_null0, 0u);
+    emit_encode(1u, v1.dtype, w1, s1, b1, is_desc[1], nulls_first[1], need_null1, 1u);
+
+    SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, 5u, 0u, 0u, 0u, TENZZA_DTYPE_U64,
+                 static_cast<int64_t>(total_bits1));
+    SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_BIT_SHL, 4u, 0u, 5u, 0u, TENZZA_DTYPE_U64);
+    SetJoinInstr(prog.instructions[pc++], TENZZA_EOP_BIT_OR, 0u, 4u, 1u, 0u, TENZZA_DTYPE_U64);
+
+    prog.num_instructions = pc;
+    prog.output_reg = 0u;
+    prog.output_dtype = TENZZA_DTYPE_U64;
+    prog.num_inputs = 2u;
+    prog.max_live_regs = 6u;
+
+    std::vector<const DeviceColumn *> inputs(2u);
+    inputs[0] = &v0;
+    inputs[1] = &v1;
+    packed_out = RunCompiledProgramOnGpu(state, prog, inputs, LogicalType::UBIGINT);
+    EnsureFlatOnGpu(packed_out, state.device_id);
+    return true;
+}
+
+// Case B (General 2-Step Tie-Break): supports arbitrary 64-bit / FLOAT / DOUBLE / I128 /
+// DECIMAL / VARCHAR / nullable 32b+32b pairs `(v0, v1)` without full-table sorting:
+//   Pass 1: GPU GROUP BY (k...) -> winning `v0_win` (with exact NULLS FIRST/LAST).
+//   Filter: pure-equi IS NOT DISTINCT FROM SEMI join -> compact tie bitmask (`tie_count` rows).
+//           If `tie_count == G` (zero ties), select winning row IDs immediately!
+//   Pass 2: single-pass ARG_MIN/ARG_MAX on `v1` over ONLY the surviving tied rows!
+bool SelectTwoKeyTieBreakWinRowIds(ExecRuntimeState &state, DeviceTable &work_table,
+                                   size_t num_keys, const bool is_desc[2],
+                                   const bool nulls_first[2], uint64_t ndv_hint,
+                                   DeviceBuffer &d_win_rids_out, uint64_t &out_groups_out) {
+    out_groups_out = 0ULL;
+    d_win_rids_out.Reset();
+    if (work_table.row_count == 0ULL) {
+        return true;
+    }
+    if (work_table.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        num_keys == 0u || num_keys > TENZZA_AGG_MAX_KEYS ||
+        num_keys + 1u > TENZZA_JOIN_MAX_KEYS || num_keys + 2u > work_table.columns.size()) {
+        return false;
+    }
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasHashJoin()) {
+        return false;
+    }
+
+    const uint64_t eff_rows =
+        (work_table.has_filter_bitmask && work_table.has_filter_surviving_count &&
+         work_table.filter_surviving_count <= work_table.row_count)
+            ? work_table.filter_surviving_count
+            : work_table.row_count;
+    if (eff_rows == 0ULL) {
+        return true;
+    }
+
+    for (size_t c = 0u; c < num_keys + 2u; ++c) {
+        DeviceColumn &col = work_table.columns[c];
+        if (c < num_keys && col.logical_type.id() == LogicalTypeId::SQLNULL) {
+            return false;
+        }
+        if (col.IsNativeNested()) {
+            col = EncodeNativeNestedSortKeyOnGpu(col, state.device_id);
+        } else if (col.IsTransientDict()) {
+            col = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
+        } else if (col.IsIndexedStoreRef()) {
+            col = MaterializeStoreRefToFlatOnGpu(col, state.device_id);
+        } else if (col.IsStoreRef() &&
+                   (state.device_id != 0 || col.dtype == TENZZA_DTYPE_I128)) {
+            EnsureFlatOnGpu(col, state.device_id);
+        }
+    }
+
+    const DeviceColumn &v0_col = work_table.columns[num_keys];
+    const bool v0_may_have_nulls = (!v0_col.IsFlat() || v0_col.has_nulls);
+    const bool track_nf0 = nulls_first[0] && v0_may_have_nulls;
+
+    std::vector<TenzzaAggKeySpec> p1_keys(num_keys);
+    for (size_t k = 0u; k < num_keys; ++k) {
+        std::memset(&p1_keys[k], 0, sizeof(TenzzaAggKeySpec));
+        p1_keys[k].col_idx = static_cast<uint32_t>(k);
+    }
+
+    std::vector<TenzzaAggSpec> p1_aggs;
+    std::vector<LogicalType> p1_types;
+    std::vector<TenzzaDType> p1_dtypes;
+    std::vector<uint64_t> p1_vcaps;
+
+    TenzzaAggSpec ext_spec;
+    std::memset(&ext_spec, 0, sizeof(ext_spec));
+    ext_spec.agg_op = static_cast<int32_t>(is_desc[0] ? TENZZA_AGG_OP_MAX : TENZZA_AGG_OP_MIN);
+    ext_spec.value_col_idx = static_cast<uint32_t>(num_keys);
+    p1_aggs.push_back(ext_spec);
+    p1_types.push_back(v0_col.logical_type);
+    p1_dtypes.push_back(v0_col.dtype);
+    p1_vcaps.push_back((v0_col.dtype == TENZZA_DTYPE_VARCHAR) ? 4096ULL : 0ULL);
+
+    if (track_nf0) {
+        TenzzaAggSpec cs;
+        std::memset(&cs, 0, sizeof(cs));
+        cs.agg_op = static_cast<int32_t>(TENZZA_AGG_OP_COUNT_STAR);
+        p1_aggs.push_back(cs);
+        p1_types.push_back(LogicalType::BIGINT);
+        p1_dtypes.push_back(TENZZA_DTYPE_I64);
+        p1_vcaps.push_back(0ULL);
+
+        TenzzaAggSpec cv;
+        std::memset(&cv, 0, sizeof(cv));
+        cv.agg_op = static_cast<int32_t>(TENZZA_AGG_OP_COUNT);
+        cv.value_col_idx = static_cast<uint32_t>(num_keys);
+        p1_aggs.push_back(cv);
+        p1_types.push_back(LogicalType::BIGINT);
+        p1_dtypes.push_back(TENZZA_DTYPE_I64);
+        p1_vcaps.push_back(0ULL);
+    }
+
+    GroupedAggExecOptions gopts;
+    gopts.estimated_ndv = ndv_hint;
+    DeviceBuffer d_rep_ids;
+    std::vector<DeviceColumn> p1_out_keys;
+    std::vector<DeviceColumn> p1_out_aggs;
+    TenzzaAggResultDesc p1_res;
+    std::memset(&p1_res, 0, sizeof(p1_res));
+    RunGroupedAggWithRetry(state, work_table, p1_keys, p1_aggs, p1_types, p1_dtypes, p1_vcaps,
+                           TENZZA_AGG_VARIANT_AUTO, true, &gopts, d_rep_ids, p1_out_keys,
+                           p1_out_aggs, p1_res);
+
+    const uint64_t g_cnt = p1_res.out_num_groups;
+    if (g_cnt == 0ULL) {
+        out_groups_out = 0ULL;
+        return true;
+    }
+
+    DeviceColumn v0_win = std::move(p1_out_aggs[0]);
+    if (track_nf0) {
+        // Under NULLS FIRST, any group containing >= 1 NULL on v0 (`cnt_star != cnt_v0`) has
+        // winning v0 = NULL! Intersecting `valid_bits` works zero-copy for all flat types.
+        TenzzaExprProgramDesc eq_prog;
+        std::memset(&eq_prog, 0, sizeof(eq_prog));
+        SetJoinInstr(eq_prog.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_I64);
+        SetJoinInstr(eq_prog.instructions[1], TENZZA_EOP_COLUMN, 1u, 1u, 0u, 0u, TENZZA_DTYPE_I64);
+        SetJoinInstr(eq_prog.instructions[2], TENZZA_EOP_EQUAL, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
+        eq_prog.num_instructions = 3u;
+        eq_prog.output_reg = 2u;
+        eq_prog.output_dtype = TENZZA_DTYPE_BOOL;
+        eq_prog.num_inputs = 2u;
+        eq_prog.max_live_regs = 3u;
+
+        std::vector<const DeviceColumn *> eq_in(2u);
+        eq_in[0] = &p1_out_aggs[1];
+        eq_in[1] = &p1_out_aggs[2];
+        DeviceColumn all_nn = RunCompiledProgramOnGpu(state, eq_prog, eq_in, LogicalType::BOOLEAN);
+        DeviceBuffer d_nn_mask = PackBoolColumnToBitmaskOnGpu(all_nn, state.device_id);
+        state.RecordKernelLaunch(1ULL);
+
+        uint64_t nn_groups = 0ULL;
+        if (!TryCountBitmaskSetBitsOnGpu(state, d_nn_mask, g_cnt, nn_groups) ||
+            nn_groups < g_cnt) {
+            EnsureFlatOnGpu(v0_win, state.device_id);
+            if (v0_win.has_nulls && !v0_win.valid_bits.Empty()) {
+                v0_win.valid_bits =
+                    IntersectBitmasksOnGpu(v0_win.valid_bits, d_nn_mask, g_cnt, state.device_id);
+            } else {
+                v0_win.valid_bits = std::move(d_nn_mask);
+            }
+            v0_win.has_nulls = true;
+        }
+    }
+
+    // Step 2: Filter to rows matching `(k_0..k_{m-1}, v0) IS NOT DISTINCT FROM (group_k, v0_win)`.
+    const uint32_t j_nkeys = static_cast<uint32_t>(num_keys + 1u);
+    std::vector<DeviceColumn> b_cols;
+    std::vector<DeviceColumn> p_cols;
+    b_cols.reserve(j_nkeys);
+    p_cols.reserve(j_nkeys);
+    for (size_t k = 0u; k < num_keys; ++k) {
+        b_cols.push_back(std::move(p1_out_keys[k]));
+        p_cols.push_back(ShareColumn(work_table.columns[k]));
+    }
+    b_cols.push_back(std::move(v0_win));
+    p_cols.push_back(ShareColumn(work_table.columns[num_keys]));
+
+    std::vector<TenzzaColumnView> b_views(j_nkeys);
+    std::vector<TenzzaColumnView> p_views(j_nkeys);
+    std::vector<TenzzaJoinKeySpec> j_keys(j_nkeys);
+    for (uint32_t c = 0u; c < j_nkeys; ++c) {
+        if (b_cols[c].dtype != p_cols[c].dtype) {
+            return false;
+        }
+        if (JoinNeedsFlatKey(b_cols[c], state.device_id, false)) {
+            EnsureFlatOnGpu(b_cols[c], state.device_id);
+        }
+        if (JoinNeedsFlatKey(p_cols[c], state.device_id, false)) {
+            EnsureFlatOnGpu(p_cols[c], state.device_id);
+        }
+        b_views[c] = b_cols[c].MakeViewAllowIndexed();
+        p_views[c] = p_cols[c].MakeViewAllowIndexed();
+        std::memset(&j_keys[c], 0, sizeof(TenzzaJoinKeySpec));
+        j_keys[c].build_col_idx = c;
+        j_keys[c].probe_col_idx = c;
+        j_keys[c].is_not_distinct_from = 1u;
+        j_keys[c].cmp_op = static_cast<uint8_t>(TENZZA_JOIN_CMP_EQ);
+    }
+
+    TenzzaTableDesc b_desc;
+    std::memset(&b_desc, 0, sizeof(b_desc));
+    b_desc.num_cols = j_nkeys;
+    b_desc.row_count = g_cnt;
+    b_desc.cols = &b_views[0];
+
+    TenzzaTableDesc p_desc;
+    std::memset(&p_desc, 0, sizeof(p_desc));
+    p_desc.num_cols = j_nkeys;
+    p_desc.row_count = work_table.row_count;
+    p_desc.cols = &p_views[0];
+
+    DeviceBuffer d_tie_bitmask;
+    if (work_table.has_filter_bitmask) {
+        d_tie_bitmask = IntersectBitmasksOnGpu(work_table.filter_bitmask, work_table.filter_bitmask,
+                                               work_table.row_count, state.device_id);
+    } else {
+        d_tie_bitmask.Allocate(BitmaskWordCount(work_table.row_count) * sizeof(uint64_t),
+                               state.device_id);
+    }
+
+    TenzzaJoinPlanDesc jplan;
+    std::memset(&jplan, 0, sizeof(jplan));
+    jplan.join_kind = static_cast<int32_t>(TENZZA_JOIN_SEMI);
+    jplan.variant_hint = TENZZA_JOIN_VARIANT_AUTO;
+    jplan.num_keys = j_nkeys;
+    jplan.is_not_distinct_from_mask = (j_nkeys < 32u) ? ((1u << j_nkeys) - 1u) : ~0u;
+    jplan.keys = &j_keys[0];
+    jplan.plan_flags = TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT;
+    if (work_table.has_filter_bitmask) {
+        jplan.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK;
+    }
+
+    TenzzaJoinResultDesc jres;
+    std::memset(&jres, 0, sizeof(jres));
+    jres.d_mark_valid_bits_out = d_tie_bitmask.As<uint64_t>();
+
+    const int32_t jrc = api.join_core_eval(&b_desc, &p_desc, &jplan, &jres, state.device_id);
+    if (jrc == TENZZA_ERR_CANCELLED) {
+        throw InterruptException();
+    }
+    if (jrc != TENZZA_JOIN_OK) {
+        return false;
+    }
+    RecordExecutedJoinVariant(state, jres.executed_variant);
+    state.RecordKernelLaunch(1ULL);
+
+    const uint64_t tie_count = jres.out_match_count;
+    if (tie_count == 0ULL) {
+        out_groups_out = 0ULL;
+        return true;
+    }
+
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (tie_count == g_cnt) {
+        // Early exit: every group already has a unique winning row on `v0`!
+        d_win_rids_out.Allocate(tie_count * sizeof(uint32_t), state.device_id);
+        uint64_t sel_n = 0ULL;
+        CheckPrimStatus(papi.select_nonzero(nullptr, d_tie_bitmask.As<uint64_t>(),
+                                            work_table.row_count, d_win_rids_out.As<uint32_t>(),
+                                            &sel_n, state.device_id),
+                        "SelectTwoKeyTieBreakWinRowIds:unique_select");
+        state.RecordKernelLaunch(1ULL);
+        out_groups_out = sel_n;
+        return true;
+    }
+
+    // Step 3 (Pass 2): Break ties using `v1` over ONLY the surviving tied rows.
+    if (tie_count * 8ULL < work_table.row_count) {
+        DeviceBuffer d_tie_rids(tie_count * sizeof(uint32_t), state.device_id);
+        uint64_t sel_n = 0ULL;
+        CheckPrimStatus(papi.select_nonzero(nullptr, d_tie_bitmask.As<uint64_t>(),
+                                            work_table.row_count, d_tie_rids.As<uint32_t>(),
+                                            &sel_n, state.device_id),
+                        "SelectTwoKeyTieBreakWinRowIds:compact_ties");
+        state.RecordKernelLaunch(1ULL);
+        if (sel_n == 0ULL) {
+            out_groups_out = 0ULL;
+            return true;
+        }
+        DeviceTable tie_work;
+        tie_work.row_count = sel_n;
+        tie_work.device_id = state.device_id;
+        tie_work.columns.reserve(num_keys + 2u);
+        for (size_t k = 0u; k < num_keys; ++k) {
+            tie_work.columns.push_back(GatherColumn(work_table.columns[k],
+                                                    d_tie_rids.As<int32_t>(), sel_n, false,
+                                                    state.device_id));
+        }
+        tie_work.columns.push_back(GatherColumn(work_table.columns[num_keys + 1u],
+                                                d_tie_rids.As<int32_t>(), sel_n, false,
+                                                state.device_id));
+
+        DeviceBuffer d_local_win_rids;
+        if (!SelectOrderedDistinctWinRowIds(state, tie_work, num_keys, true, num_keys, is_desc[1],
+                                            nulls_first[1], g_cnt, d_local_win_rids,
+                                            out_groups_out)) {
+            return false;
+        }
+        if (out_groups_out == 0ULL) {
+            return true;
+        }
+        d_win_rids_out.Allocate(out_groups_out * sizeof(uint32_t), state.device_id);
+        TenzzaColumnView src_v;
+        std::memset(&src_v, 0, sizeof(src_v));
+        src_v.d_data = d_tie_rids.Data();
+        src_v.row_count = sel_n;
+        src_v.dtype = TENZZA_DTYPE_U32;
+        src_v.storage_kind = TENZZA_STORAGE_FLAT;
+        TenzzaColumnView dst_v;
+        std::memset(&dst_v, 0, sizeof(dst_v));
+        dst_v.d_data = d_win_rids_out.Data();
+        dst_v.row_count = out_groups_out;
+        dst_v.dtype = TENZZA_DTYPE_U32;
+        dst_v.storage_kind = TENZZA_STORAGE_FLAT;
+        CheckPrimStatus(papi.gather(&src_v, d_local_win_rids.As<int32_t>(), out_groups_out, 0u,
+                                    &dst_v, state.device_id),
+                        "SelectTwoKeyTieBreakWinRowIds:map_local_win_rids");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+
+    DeviceTable pass2_work;
+    pass2_work.row_count = work_table.row_count;
+    pass2_work.device_id = state.device_id;
+    pass2_work.has_filter_bitmask = true;
+    pass2_work.filter_bitmask = std::move(d_tie_bitmask);
+    pass2_work.has_filter_surviving_count = true;
+    pass2_work.filter_surviving_count = tie_count;
+    pass2_work.columns.reserve(num_keys + 2u);
+    for (size_t k = 0u; k < num_keys; ++k) {
+        pass2_work.columns.push_back(ShareColumn(work_table.columns[k]));
+    }
+    pass2_work.columns.push_back(ShareColumn(work_table.columns[num_keys + 1u]));
+    return SelectOrderedDistinctWinRowIds(state, pass2_work, num_keys, true, num_keys, is_desc[1],
+                                          nulls_first[1], g_cnt, d_win_rids_out, out_groups_out);
+}
+
+// Unified dispatcher for 0, 1, or 2 non-key order columns (handling SQLNULL folding,
+// Case A packed 64-bit single-pass ARG_MIN, and Case B 2-step tie-break cleanly).
+bool SelectOrderedDistinctWinRowIdsMulti(ExecRuntimeState &state, DeviceTable &work_table,
+                                         size_t num_keys, size_t num_ord_cols,
+                                         const bool is_desc[2], const bool nulls_first[2],
+                                         uint64_t ndv_hint, DeviceBuffer &d_win_rids_out,
+                                         uint64_t &out_groups_out) {
+    if (num_ord_cols == 0u) {
+        return SelectOrderedDistinctWinRowIds(state, work_table, num_keys, false, num_keys, false,
+                                              false, ndv_hint, d_win_rids_out, out_groups_out);
+    }
+    if (num_ord_cols == 1u) {
+        return SelectOrderedDistinctWinRowIds(state, work_table, num_keys, true, num_keys,
+                                              is_desc[0], nulls_first[0], ndv_hint, d_win_rids_out,
+                                              out_groups_out);
+    }
+    if (num_ord_cols != 2u || num_keys + 2u > work_table.columns.size()) {
+        return false;
+    }
+
+    const bool n0 = (work_table.columns[num_keys].logical_type.id() == LogicalTypeId::SQLNULL);
+    const bool n1 = (work_table.columns[num_keys + 1u].logical_type.id() == LogicalTypeId::SQLNULL);
+    if (n0 && n1) {
+        return SelectOrderedDistinctWinRowIds(state, work_table, num_keys, false, num_keys, false,
+                                              false, ndv_hint, d_win_rids_out, out_groups_out);
+    }
+    if (n0) {
+        work_table.columns[num_keys] = std::move(work_table.columns[num_keys + 1u]);
+        work_table.columns.pop_back();
+        return SelectOrderedDistinctWinRowIds(state, work_table, num_keys, true, num_keys,
+                                              is_desc[1], nulls_first[1], ndv_hint, d_win_rids_out,
+                                              out_groups_out);
+    }
+    if (n1) {
+        work_table.columns.pop_back();
+        return SelectOrderedDistinctWinRowIds(state, work_table, num_keys, true, num_keys,
+                                              is_desc[0], nulls_first[0], ndv_hint, d_win_rids_out,
+                                              out_groups_out);
+    }
+
+    DeviceColumn packed_u64;
+    if (TryPackTwoOrderColsToU64OnGpu(state, work_table.columns[num_keys],
+                                      work_table.columns[num_keys + 1u], is_desc, nulls_first,
+                                      packed_u64)) {
+        DeviceTable packed_work;
+        packed_work.row_count = work_table.row_count;
+        packed_work.device_id = state.device_id;
+        ShareFilterBitmaskMeta(work_table, packed_work);
+        packed_work.columns.reserve(num_keys + 2u);
+        for (size_t k = 0u; k < num_keys; ++k) {
+            packed_work.columns.push_back(ShareColumn(work_table.columns[k]));
+        }
+        packed_work.columns.push_back(std::move(packed_u64));
+        return SelectOrderedDistinctWinRowIds(state, packed_work, num_keys, true, num_keys, false,
+                                              false, ndv_hint, d_win_rids_out, out_groups_out);
+    }
+
+    return SelectTwoKeyTieBreakWinRowIds(state, work_table, num_keys, is_desc, nulls_first,
+                                         ndv_hint, d_win_rids_out, out_groups_out);
+}
+
 #ifdef TENZZA_PACKED_VARCHAR_130
 
 void MarkUncondOrdDistProjRefs(const Expression &expr,
@@ -740,8 +1290,8 @@ bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const Exe
         for (size_t k = 0u; k < node.expressions.size(); ++k) {
             MarkUncondOrdDistProjRefs(*node.expressions[k], mid_bmaps[0], mid_strict_used[0]);
         }
-        if (analysis.has_non_key_order) {
-            MarkUncondOrdDistProjRefs(*node.orders[analysis.non_key_order_idx].expression,
+        for (size_t o = 0u; o < analysis.non_key_count; ++o) {
+            MarkUncondOrdDistProjRefs(*node.orders[analysis.non_key_order_idx[o]].expression,
                                       mid_bmaps[0], mid_strict_used[0]);
         }
         for (size_t p = 0u; p + 1u < mid_projs.size(); ++p) {
@@ -802,37 +1352,51 @@ bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const Exe
         inlined_keys.push_back(std::move(cp));
     }
 
-    unique_ptr<Expression> inlined_ord;
-    if (analysis.has_non_key_order) {
-        inlined_ord = node.orders[analysis.non_key_order_idx].expression->Copy();
+    unique_ptr<Expression> inlined_ords[2];
+    bool eff_is_desc[2] = {false, false};
+    bool eff_nulls_first[2] = {false, false};
+    size_t eff_ord_count = 0u;
+    for (size_t o = 0u; o < analysis.non_key_count; ++o) {
+        unique_ptr<Expression> cur_ord =
+            node.orders[analysis.non_key_order_idx[o]].expression->Copy();
         size_t budget = kMaxOrdDistInlinedNodes;
         for (size_t p = 0u; p < mid_projs.size(); ++p) {
-            if (!InlineSingleOrdDistProjLayer(inlined_ord, *mid_projs[p], mid_bmaps[p], budget)) {
+            if (!InlineSingleOrdDistProjLayer(cur_ord, *mid_projs[p], mid_bmaps[p], budget)) {
                 return false;
             }
         }
-        if (!NormalizeOrdDistBaseBoundRefs(inlined_ord, base_specs, base_bindings) ||
-            inlined_ord->IsVolatile() || inlined_ord->HasSubquery() ||
-            ExprContainsErrorFunction(*inlined_ord) ||
-            !IsOrdDistOrderEligibleType(inlined_ord->return_type)) {
+        if (!NormalizeOrdDistBaseBoundRefs(cur_ord, base_specs, base_bindings) ||
+            cur_ord->IsVolatile() || cur_ord->HasSubquery() ||
+            ExprContainsErrorFunction(*cur_ord) ||
+            !IsOrdDistOrderEligibleType(cur_ord->return_type)) {
             return false;
         }
-        CheckNonBinaryCollationOrThrow(*inlined_ord);
-        // If after inlining `inlined_ord` matches a distinct key, it is constant within each group.
+        CheckNonBinaryCollationOrThrow(*cur_ord);
+        // If after inlining `cur_ord` matches a distinct key or earlier order key, skip it.
         bool redundant_after_inline = false;
         for (size_t k = 0u; k < inlined_keys.size(); ++k) {
-            if (inlined_ord->return_type == inlined_keys[k]->return_type &&
-                inlined_ord->Equals(*inlined_keys[k])) {
+            if (cur_ord->return_type == inlined_keys[k]->return_type &&
+                cur_ord->Equals(*inlined_keys[k])) {
                 redundant_after_inline = true;
                 break;
             }
         }
-        if (redundant_after_inline) {
-            analysis.has_non_key_order = false;
-            inlined_ord.reset();
-        } else if (!CollectExprRefsRecursive(*inlined_ord, needed_binds, needed_refs, bad_ref) ||
-                   bad_ref || !needed_refs.empty()) {
-            return false;
+        for (size_t prev = 0u; !redundant_after_inline && prev < eff_ord_count; ++prev) {
+            if (cur_ord->return_type == inlined_ords[prev]->return_type &&
+                cur_ord->Equals(*inlined_ords[prev])) {
+                redundant_after_inline = true;
+                break;
+            }
+        }
+        if (!redundant_after_inline) {
+            if (!CollectExprRefsRecursive(*cur_ord, needed_binds, needed_refs, bad_ref) ||
+                bad_ref || !needed_refs.empty()) {
+                return false;
+            }
+            inlined_ords[eff_ord_count] = std::move(cur_ord);
+            eff_is_desc[eff_ord_count] = analysis.is_desc[o];
+            eff_nulls_first[eff_ord_count] = analysis.nulls_first[o];
+            ++eff_ord_count;
         }
     }
 
@@ -956,14 +1520,14 @@ bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const Exe
             work_table.row_count = work_base.row_count;
             work_table.device_id = state.device_id;
             ShareFilterBitmaskMeta(work_base, work_table);
-            work_table.columns.reserve(inlined_keys.size() + (analysis.has_non_key_order ? 2u : 0u));
+            work_table.columns.reserve(inlined_keys.size() + eff_ord_count + 1u);
             for (size_t k = 0u; k < inlined_keys.size(); ++k) {
                 work_table.columns.push_back(EvaluateExprOnGpu(
                     state, work_base, *inlined_keys[k], ExprLoweringSite::GROUP_BY_KEY));
             }
-            if (analysis.has_non_key_order) {
+            for (size_t o = 0u; o < eff_ord_count; ++o) {
                 work_table.columns.push_back(EvaluateExprOnGpu(
-                    state, work_base, *inlined_ord, ExprLoweringSite::AGG_INPUT));
+                    state, work_base, *inlined_ords[o], ExprLoweringSite::AGG_INPUT));
             }
             break;
         } catch (const OutOfRangeException &) {
@@ -1007,10 +1571,9 @@ bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const Exe
 
     DeviceBuffer d_win_rids;
     uint64_t out_groups = 0ULL;
-    if (!SelectOrderedDistinctWinRowIds(state, work_table, inlined_keys.size(),
-                                        analysis.has_non_key_order, inlined_keys.size(),
-                                        analysis.is_desc, analysis.nulls_first, ndv_hint,
-                                        d_win_rids, out_groups)) {
+    if (!SelectOrderedDistinctWinRowIdsMulti(state, work_table, inlined_keys.size(), eff_ord_count,
+                                             eff_is_desc, eff_nulls_first, ndv_hint, d_win_rids,
+                                             out_groups)) {
         return false;
     }
 
@@ -1100,9 +1663,10 @@ bool TryExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecN
                 break;
             }
         }
-        if (!need_pre_compact && analysis.has_non_key_order &&
-            ExprContainsErrorFunction(*node.orders[analysis.non_key_order_idx].expression)) {
-            need_pre_compact = true;
+        for (size_t o = 0u; !need_pre_compact && o < analysis.non_key_count; ++o) {
+            if (ExprContainsErrorFunction(*node.orders[analysis.non_key_order_idx[o]].expression)) {
+                need_pre_compact = true;
+            }
         }
         if (need_pre_compact) {
             EnsureCompactedOnGpu(input, state.device_id);
@@ -1121,15 +1685,14 @@ bool TryExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecN
             work_table.row_count = input.row_count;
             work_table.device_id = state.device_id;
             ShareFilterBitmaskMeta(input, work_table);
-            work_table.columns.reserve(node.expressions.size() +
-                                       (analysis.has_non_key_order ? 2u : 0u));
+            work_table.columns.reserve(node.expressions.size() + analysis.non_key_count + 1u);
             for (size_t k = 0u; k < node.expressions.size(); ++k) {
                 work_table.columns.push_back(EvaluateExprOnGpu(
                     state, input, *node.expressions[k], ExprLoweringSite::GROUP_BY_KEY));
             }
-            if (analysis.has_non_key_order) {
+            for (size_t o = 0u; o < analysis.non_key_count; ++o) {
                 work_table.columns.push_back(EvaluateExprOnGpu(
-                    state, input, *node.orders[analysis.non_key_order_idx].expression,
+                    state, input, *node.orders[analysis.non_key_order_idx[o]].expression,
                     ExprLoweringSite::AGG_INPUT));
             }
             break;
@@ -1187,10 +1750,10 @@ bool TryExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecN
 
     DeviceBuffer d_win_rids;
     uint64_t out_groups = 0ULL;
-    if (!SelectOrderedDistinctWinRowIds(state, work_table, node.expressions.size(),
-                                        analysis.has_non_key_order, node.expressions.size(),
-                                        analysis.is_desc, analysis.nulls_first, ndv_hint,
-                                        d_win_rids, out_groups)) {
+    if (!SelectOrderedDistinctWinRowIdsMulti(state, work_table, node.expressions.size(),
+                                             analysis.non_key_count, analysis.is_desc,
+                                             analysis.nulls_first, ndv_hint, d_win_rids,
+                                             out_groups)) {
         return false;
     }
 

@@ -386,7 +386,7 @@ inline int32_t GatherVarcharToDstOut(const WinDeviceCol &val_col, const uint32_t
         dst_out->row_count = n;
         dst_out->byte_count = total_bytes;
         dst_out->has_nulls = has_nulls;
-        return TENZZA_WIN_ERR_BUFFER_TOO_SMALL;
+        return TENZZA_WIN_ERR_UNSUPPORTED_OP;
     }
     if (total_bytes > dst_out->byte_count || (total_bytes > 0ULL && dst_out->d_data == nullptr)) {
         dst_out->row_count = n;

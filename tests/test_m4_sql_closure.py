@@ -528,21 +528,24 @@ def test_m4_reviewer_audit_regressions() -> None:
         ):
             assert gpu.execute(sql).fetchall() == oracle.execute(sql).fetchall(), f"P0-2/3 mismatch: {sql}"
 
-        # P0-4: QUANTILE_CONT on FLOAT/DECIMAL/DATE/TIMESTAMP must fail closed cleanly (NEVER invalidate DB!)
+        # P0-4: QUANTILE_CONT on FLOAT/DECIMAL/DATE are now natively supported on GPU (exact parity);
+        # genuinely unsupported TIMETZ multi-point QUANTILE_CONT still fails closed cleanly (NEVER invalidates DB!).
         setup_q = (
             "CREATE TABLE q_reg AS SELECT (i % 2) AS g, i * 20 AS vi, "
             "CAST(i AS FLOAT) AS vf, CAST(i * 1.25 AS DECIMAL(10, 2)) AS vd, "
-            "DATE '2024-01-01' + CAST(i AS INT) AS vdt FROM range(20) t(i)"
+            "DATE '2024-01-01' + CAST(i AS INT) AS vdt, "
+            "CAST(TIME '00:00:00' + INTERVAL '1 minute' * i AS TIMETZ) AS vttz FROM range(20) t(i)"
         )
         oracle.execute(setup_q)
         gpu.execute(setup_q)
-        for bad_q in (
+        for ok_q in (
             "SELECT QUANTILE_CONT(vf, [0.25, 0.75]) FROM q_reg",
-            "SELECT g, QUANTILE_CONT(vd, [0.25, 0.75]) FROM q_reg GROUP BY g",
-            "SELECT g, QUANTILE_CONT(vdt, [0.25, 0.75]) FROM q_reg GROUP BY g",
+            "SELECT g, QUANTILE_CONT(vd, [0.25, 0.75]) FROM q_reg GROUP BY g ORDER BY g",
+            "SELECT g, QUANTILE_CONT(vdt, [0.25, 0.75]) FROM q_reg GROUP BY g ORDER BY g",
         ):
-            with pytest.raises(duckdb.NotImplementedException):
-                gpu.execute(bad_q).fetchall()
+            assert gpu.execute(ok_q).fetchall() == oracle.execute(ok_q).fetchall(), f"P0-4 parity mismatch: {ok_q}"
+        with pytest.raises(duckdb.NotImplementedException):
+            gpu.execute("SELECT g, QUANTILE_CONT(vttz, [0.25, 0.75]) FROM q_reg GROUP BY g").fetchall()
         # Verify DB is completely healthy after fail-closed rejections!
         assert gpu.execute("SELECT COUNT(*) FROM q_reg").fetchall() == [(20,)]
 

@@ -16,7 +16,7 @@ All notable project changes will be documented here. The current package version
   DuckDB CPU fallback on GPU VRAM OOM under `mode="auto"`, native `EXPLAIN` / `EXPLAIN ANALYZE`
   GPU telemetry, and multi-SM/multi-GFX release fatbin packaging (`make build-release-fatbin`,
   `make verify-packaging`).
-- Consolidated production GPU execution into zero-LibTorch `libtqex_rocm_fast.so` with pluggable
+- Consolidated production GPU execution into pure-native `libtenzza_engine.so` (zero third-party tensor runtime dependencies) with pluggable
   compressed storage (`DuckDB`, direct local `Parquet`, `read_vortex`), `AsyncIoTransport`,
   multi-stream `ScratchArenaPool`, unified `FragmentPushdown` + `KernelRegistry` (73-column
   `tqex_hook_status()`), 5-layer String Engine (`S1..S5`), 4-variant Expr Engine (`E1..E4`),
@@ -47,7 +47,7 @@ All notable project changes will be documented here. The current package version
 - Added the first childless whole-query TQEX execution root for constant and empty-result plans.
 - Added canonical ClickBench verification and TPC-H dbgen/query harnesses.
 - Added a typed, validated native stage graph and the first childless SF1 CPU scan/join/group/order proof through canonical TPC-H Q12.
-- Added LibTorch dispatcher primitives and a streaming native C ABI.
+- Added early prototype tensor dispatcher primitives and a streaming native C ABI (later replaced by the pure-native GPU engine).
 - Added English-first project documentation and Apache-2.0 licensing.
 - Completed the ClickBench 1M required-native development matrix in pure-GPU and hybrid modes.
 - Answer unfiltered ungrouped `MIN`/`MAX` from storage statistics only when every row group is

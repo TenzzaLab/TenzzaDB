@@ -2480,7 +2480,7 @@ int32_t tenzza_join_spec_eval(const TenzzaTableDesc *build_table,
         if (bh.has_i64_zonemap != 0u) { bp.min_i64 = bh.min_i64; bp.max_i64 = bh.max_i64; bp.has_zonemap = 1u; }
     }
     if (variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && kb.num_non_equi == 0u && !rb.active &&
-        !plan->bloom_pushdown_or_null && build_rows >= 32768ULL) {
+        !plan->bloom_pushdown_or_null && build_rows >= 4096ULL) {
         int32_t dedup_rc = TENZZA_JOIN_OK;
         if (tenzza::join::dedup::TryExecuteSemiDedupHashSet(plan, variant, build_rows, probe_rows, effective_cap, kb.equi_build, kb.equi_probe, kb.num_equi, nullptr, false, result_inout, device_id, &dedup_rc)) return dedup_rc;
     }

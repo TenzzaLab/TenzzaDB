@@ -160,26 +160,11 @@ __device__ inline tenzza::runtime::semantics::SignedI128 InterpolateI128Trunc(te
                                                                   double frac) {
     if (frac <= 0.0 || (s_lo.lo == s_hi.lo && s_lo.hi == s_hi.hi)) return s_lo;
     if (frac >= 1.0) return s_hi;
-    const double diff_d = SignedI128ToDouble(s_hi) - SignedI128ToDouble(s_lo);
-    const double step_d = frac * diff_d;
-    const double step_int_d = trunc(step_d);
-    const double step_rem = step_d - step_int_d;
-    const auto step_i = DoubleTruncToSignedI128(step_int_d);
-    tenzza::runtime::semantics::SignedI128 sum{};
-    (void)tenzza::runtime::semantics::CheckedAddI128(s_lo, step_i, sum);
-    const bool sum_neg = (sum.hi < 0LL);
-    const bool sum_pos = (sum.hi > 0LL) || (sum.hi == 0LL && sum.lo > 0ULL);
-    if (sum_neg && step_rem > 0.0) {
-        tenzza::runtime::semantics::SignedI128 adj{};
-        (void)tenzza::runtime::semantics::CheckedAddI128(sum, tenzza::runtime::semantics::SignedI128{1ULL, 0LL}, adj);
-        return adj;
-    }
-    if (sum_pos && step_rem < 0.0) {
-        tenzza::runtime::semantics::SignedI128 adj{};
-        (void)tenzza::runtime::semantics::CheckedAddI128(sum, tenzza::runtime::semantics::MakeI128FromI64(-1LL), adj);
-        return adj;
-    }
-    return sum;
+    // Exact DuckDB 1.3.0 CastInterpolation::Interpolate<hugeint_t>:
+    //   Hugeint::Convert(Hugeint::Cast<double>(lo) * (1.0 - d) + Hugeint::Cast<double>(hi) * d)
+    const double lo_d = SignedI128ToDouble(s_lo);
+    const double hi_d = SignedI128ToDouble(s_hi);
+    return DoubleTruncToSignedI128(lo_d * (1.0 - frac) + hi_d * frac);
 }
 
 __host__ __device__ inline uint32_t ComputeQuantileDiscIndex(uint32_t n, double q, uint8_t desc) {

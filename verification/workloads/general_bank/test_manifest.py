@@ -20,7 +20,9 @@ from verification.core.gpu_probe import detect_gpu_device  # noqa: E402
 from verification.core.oracle import one_select  # noqa: E402
 from verification.workloads.general_bank.recipes import (  # noqa: E402
     SYNTHETIC_RECIPES,
+    list_recipes,
     materialize_dataset,
+    resolve_recipe,
 )
 from verification.workloads.general_bank.run import (  # noqa: E402
     DEFAULT_MANIFEST_PATH,
@@ -43,6 +45,7 @@ FORBIDDEN_BINARY_SUFFIXES: frozenset[str] = frozenset(
         ".tar",
         ".zip",
         ".bin",
+        ".arrow",
         ".so",
         ".dylib",
         ".dll",
@@ -66,6 +69,16 @@ def test_manifest_schema_integrity_and_sql_files() -> None:
     covered_recipes = {e["dataset_recipe"] for e in seed_entries}
     missing_recipes = set(SYNTHETIC_RECIPES.keys()) - covered_recipes
     assert not missing_recipes, f"r000_seed missing synthetic recipes: {sorted(missing_recipes)}"
+
+    # Verify every synthetic manifest entry resolves cleanly against core or round recipes.
+    for entry in entries:
+        if entry["tier"] == "synthetic":
+            rid = str(entry["round_id"])
+            rec = str(entry["dataset_recipe"])
+            available = list_recipes(bank_dir=BANK_DIR, round_id=rid)
+            assert rec in available, f"Entry {entry['id']} recipe {rec!r} unresolved for {rid!r}"
+            resolved = resolve_recipe(rec, bank_dir=BANK_DIR, round_id=rid)
+            assert resolved.name == rec
 
     # Verify every SQL file is pure LF, non-empty, and parses as a single SELECT/WITH query.
     parser_con = duckdb.connect(":memory:", config={"threads": "2"})
@@ -116,6 +129,132 @@ def test_r000_seed_synthetic_recipes_cpu_oracle_determinism(tmp_path: Path) -> N
             assert len(rows) > 0, f"Seed query {entry['id']} returned 0 rows on CPU oracle"
         finally:
             con.close()
+
+
+def test_declarative_round_sql_and_py_recipes_self_test(tmp_path: Path) -> None:
+    """Self-test per-round declarative .sql & .py recipe discovery, schema validation, and determinism."""
+    bank = tmp_path / "bank"
+    round_dir = bank / "rounds" / "r999_self_test"
+    recipes_dir = round_dir / "recipes"
+    recipes_dir.mkdir(parents=True)
+
+    # 1. Pure-text deterministic declarative SQL recipe.
+    (recipes_dir / "synth_decl_sql.sql").write_text(
+        "CREATE TABLE items AS\n"
+        "SELECT i::BIGINT AS id, (i % 7)::INTEGER AS grp, (i * 1.5)::DOUBLE AS val\n"
+        "FROM range(0, 128) t(i);\n",
+        encoding="utf-8",
+    )
+
+    # 2. Per-round Python recipes.py exporting RECIPES dict.
+    (round_dir / "recipes.py").write_text(
+        "from pathlib import Path\n"
+        "import duckdb\n"
+        "from verification.workloads.general_bank.recipes import MaterializedDataset\n"
+        "\n"
+        "def _build_py_recipe(work_dir: Path, _device: str) -> MaterializedDataset:\n"
+        "    db = work_dir / 'synth_decl_py.duckdb'\n"
+        "    con = duckdb.connect(str(db), config={'threads': '2'})\n"
+        "    try:\n"
+        "        con.execute('CREATE TABLE py_t AS SELECT i::BIGINT AS x FROM range(0, 64) t(i)')\n"
+        "        con.execute('CHECKPOINT')\n"
+        "    finally:\n"
+        "        con.close()\n"
+        "    return MaterializedDataset('synthetic', 'synth_decl_py', db, db)\n"
+        "\n"
+        "RECIPES = {'synth_decl_py': _build_py_recipe}\n",
+        encoding="utf-8",
+    )
+
+    # 3. Graduated query files + manifest.jsonl referencing both per-round recipes.
+    (round_dir / "q01_sql_recipe.sql").write_text(
+        "SELECT grp, COUNT(*) AS cnt, SUM(val) AS s FROM items GROUP BY grp ORDER BY grp\n",
+        encoding="utf-8",
+    )
+    (round_dir / "q02_py_recipe.sql").write_text(
+        "SELECT COUNT(*) AS cnt, SUM(x) AS s FROM py_t\n",
+        encoding="utf-8",
+    )
+    manifest_entries = [
+        {
+            "id": "r999_sql_01",
+            "round_id": "r999_self_test",
+            "tier": "synthetic",
+            "dataset_recipe": "synth_decl_sql",
+            "family": "agg_grouped",
+            "sql_path": "rounds/r999_self_test/q01_sql_recipe.sql",
+            "oracle": "duckdb_cpu",
+            "compare_mode": "exact",
+            "must_execute_on_gpu": True,
+            "tags": ["declarative_sql"],
+            "promoted_at": "2026-12-23",
+        },
+        {
+            "id": "r999_py_02",
+            "round_id": "r999_self_test",
+            "tier": "synthetic",
+            "dataset_recipe": "synth_decl_py",
+            "family": "agg_ungrouped",
+            "sql_path": "rounds/r999_self_test/q02_py_recipe.sql",
+            "oracle": "duckdb_cpu",
+            "compare_mode": "exact",
+            "must_execute_on_gpu": True,
+            "tags": ["round_py"],
+            "promoted_at": "2026-12-23",
+        },
+    ]
+    manifest_path = bank / "manifest.jsonl"
+    manifest_path.write_text(
+        "\n".join(json.dumps(e) for e in manifest_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_and_validate_manifest(manifest_path, DEFAULT_SCHEMA_PATH, bank)
+    assert len(loaded) == 2
+
+    discovered = list_recipes(bank_dir=bank, round_id="r999_self_test")
+    assert "synth_decl_sql" in discovered
+    assert discovered["synth_decl_sql"].source_kind == "round_sql"
+    assert "synth_decl_py" in discovered
+    assert discovered["synth_decl_py"].source_kind == "round_py"
+    assert "zipf_join_skew" in discovered
+
+    # Determinism: two independent materializations yield identical query results.
+    ds1 = materialize_dataset(
+        "synthetic", "synth_decl_sql", tmp_path / "run1", bank_dir=bank, round_id="r999_self_test"
+    )
+    ds2 = materialize_dataset(
+        "synthetic", "synth_decl_sql", tmp_path / "run2", bank_dir=bank, round_id="r999_self_test"
+    )
+    q1 = (round_dir / "q01_sql_recipe.sql").read_text(encoding="utf-8")
+    con1 = duckdb.connect(str(ds1.oracle_db), read_only=True, config={"threads": "2"})
+    con2 = duckdb.connect(str(ds2.oracle_db), read_only=True, config={"threads": "2"})
+    try:
+        rows1 = con1.execute(q1).fetchall()
+        rows2 = con2.execute(q1).fetchall()
+        assert rows1 == rows2
+        assert len(rows1) == 7
+    finally:
+        con1.close()
+        con2.close()
+
+    ds_py = materialize_dataset(
+        "synthetic", "synth_decl_py", tmp_path / "run_py", bank_dir=bank, round_id="r999_self_test"
+    )
+    con_py = duckdb.connect(str(ds_py.oracle_db), read_only=True, config={"threads": "2"})
+    try:
+        assert con_py.execute((round_dir / "q02_py_recipe.sql").read_text(encoding="utf-8")).fetchall() == [
+            (64, 2016)
+        ]
+    finally:
+        con_py.close()
+
+    # Negative check: unresolved recipe fails schema/manifest validation cleanly.
+    bad_manifest = bank / "bad_manifest.jsonl"
+    bad_entry = dict(manifest_entries[0], id="r999_bad_03", dataset_recipe="nonexistent_recipe")
+    bad_manifest.write_text(json.dumps(bad_entry) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown synthetic dataset_recipe"):
+        load_and_validate_manifest(bad_manifest, DEFAULT_SCHEMA_PATH, bank)
 
 
 @pytest.mark.parametrize("disable_spec", [False, True])

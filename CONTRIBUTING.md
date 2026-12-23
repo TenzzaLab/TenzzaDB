@@ -12,7 +12,7 @@ TenzzaDB accepts arbitrary standard SQL and preserves clear engine ownership bou
 - **Zero-copy native GPU execution**: Whole-query and leaf-subtree GPU plans run natively through `PhysicalGpuFragment` with fail-safe CPU fallback in `auto` mode.
 - **Fail-closed `tenzza_required=true`**: Unsupported plans under `tenzza_required=true` must fail with a stable `TenzzaSupportCode` (`NATIVE_PLAN_UNAVAILABLE`, `UNSUPPORTED_EXPRESSION`, etc.) instead of silently falling back to DuckDB.
 - **Oracle-verified execution**: Every GPU operator, fused fast path, and compressed execution path must match DuckDB 1.3.0 row-for-row across NULLs, empty strings, duplicates, overflow boundaries, and ties.
-- **Pure-C11 ABI & Dual-Backend Portability**: Keep the 12 public ABI headers in `engine/include/tenzza_*.h` pure C11 and vendor-agnostic (`TenzzaStream`, zero LibTorch/DuckDB C++ objects), keep GPU `.hip` files portable across NVIDIA CUDA and AMD ROCm HIP via `engine/runtime/gpu_compat.hpp`, keep every source file `<= 2,500` LOC (0 `.inc`, pure LF), and keep TileLang generated files byte-exact with `engine/tilelang/fused_ops.py`.
+- **Pure-C11 ABI & Dual-Backend Portability**: Keep the 12 public ABI headers in `engine/include/tenzza_*.h` pure C11 and vendor-agnostic (`TenzzaStream`, zero third-party tensor runtime or DuckDB C++ objects), keep GPU `.hip` files portable across NVIDIA CUDA and AMD ROCm HIP via `engine/runtime/gpu_compat.hpp`, keep every source file `<= 2,500` LOC (0 `.inc`, pure LF), and keep TileLang generated files byte-exact with `engine/tilelang/fused_ops.py`.
 
 ---
 
@@ -21,7 +21,7 @@ TenzzaDB accepts arbitrary standard SQL and preserves clear engine ownership bou
 | Area | Path | Responsibility |
 |---|---|---|
 | Build & workflow | `Makefile`, `pyproject.toml` | One-command `setup`, `build`, `verify-packaging`, `lint`, `verify-quick`, `verify-full`, `verify-nightly`, `verify-weekly`, `bench-clickbench`, `clean`, and `tenzza` CLI |
-| Public SQL API & CLI | `python/tenzza/` | Connection configuration, zero-torch GPU probe (`_probe.py`), CLI formatting & error hints |
+| Public SQL API & CLI | `python/tenzza/` | Connection configuration, native GPU probe (`_probe.py`), CLI formatting & error hints |
 | DuckDB integration | `extension/src/` | Optimizer hook, 26-column `tenzza_status()`, fragment planner (`planner/`), GPU executor (`executor/`), TZDB storage (`storage/`), C ABI loader (`abi/`) |
 | Native GPU engine | `engine/` | Pure-C11 ABI (`include/tenzza_*.h`), runtime/codec/primitives (`runtime/`), resident column store & TZDB (`storage/`), expression/string/operator kernels (`expr/`, `string/`, `ops/`), offline TileLang (`tilelang/`), minimal HTTP server (`server/`) |
 | Verification platform | `verification/` | 7-pillar verification: `differential/`, `plan_fuzz/`, `variants/`, `chaos/`, `generalization/`, `workloads/` (TPC-H & ClickBench), `perf_gate/` |
@@ -38,7 +38,7 @@ Start with [docs/README.md](docs/README.md), [docs/architecture.md](docs/archite
 Use Linux, Python 3.11+, a C++20 compiler, and CUDA or AMD ROCm for GPU builds:
 
 ```bash
-# Idempotently create zero-torch .venv, install deps + editable `tenzza` CLI, and clone pinned DuckDB v1.3.0
+# Idempotently create minimal .venv (zero external tensor runtimes), install deps + editable `tenzza` CLI, and clone pinned DuckDB v1.3.0
 make setup
 
 # Build libtenzza_engine.so, tenzza.duckdb_extension, and tenzza_server

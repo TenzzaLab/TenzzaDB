@@ -35,9 +35,10 @@ import tenzza  # noqa: E402
 from verification.core.gpu_probe import detect_gpu_device  # noqa: E402
 from verification.core.oracle import read_status  # noqa: E402
 from verification.workloads.general_bank.recipes import (  # noqa: E402
-    SYNTHETIC_RECIPES,
     MaterializedDataset,
+    list_recipes,
     materialize_dataset,
+    resolve_recipe,
 )
 
 DEFAULT_MANIFEST_PATH = BANK_DIR / "manifest.jsonl"
@@ -171,10 +172,13 @@ def load_and_validate_manifest(
                     f"line {line_no}: sql_path {sql_rel!r} does not match round_id {obj['round_id']!r}"
                 )
 
-        if obj["tier"] == "synthetic" and obj["dataset_recipe"] not in SYNTHETIC_RECIPES:
-            errors.append(
-                f"line {line_no}: unknown synthetic dataset_recipe {obj['dataset_recipe']!r}"
-            )
+        if obj["tier"] == "synthetic":
+            round_recipes = list_recipes(bank_dir=bank_root, round_id=str(obj["round_id"]))
+            if obj["dataset_recipe"] not in round_recipes:
+                errors.append(
+                    f"line {line_no}: unknown synthetic dataset_recipe {obj['dataset_recipe']!r} "
+                    f"for round {obj['round_id']!r}"
+                )
         entries.append(obj)
 
     if errors:
@@ -282,24 +286,38 @@ def run_general_bank(
     tmp_dir = Path(tempfile.mkdtemp(prefix="tenzza_general_bank_"))
     results: list[CaseExecutionResult] = []
     results_by_idx: dict[int, CaseExecutionResult] = {}
-    grouped_indices: dict[tuple[str, str], list[int]] = {}
-    ds_order: list[tuple[str, str]] = []
+    grouped_indices: dict[tuple[str, str, str, str], list[int]] = {}
+    ds_order: list[tuple[str, str, str, str]] = []
 
     for idx, entry in enumerate(selected):
-        ds_key = (str(entry["tier"]), str(entry["dataset_recipe"]))
+        e_tier = str(entry["tier"])
+        e_round = str(entry["round_id"])
+        e_recipe = str(entry["dataset_recipe"])
+        e_setup = str(entry.get("setup_sql") or "")
+        scope_round = ""
+        if e_tier == "synthetic":
+            desc = resolve_recipe(e_recipe, bank_dir=bank_dir, round_id=e_round)
+            if desc.source_kind != "core":
+                scope_round = e_round
+        ds_key = (e_tier, scope_round, e_recipe, e_setup)
         if ds_key not in grouped_indices:
             grouped_indices[ds_key] = []
             ds_order.append(ds_key)
         grouped_indices[ds_key].append(idx)
 
     try:
-        for ds_key in ds_order:
+        for ds_idx, ds_key in enumerate(ds_order):
+            ds_tier, ds_round, ds_recipe, ds_setup = ds_key
+            subdir = f"{ds_idx:03d}_{ds_tier}_{ds_round or 'core'}_{ds_recipe}"
             ds = materialize_dataset(
-                ds_key[0],
-                ds_key[1],
-                tmp_dir / f"{ds_key[0]}_{ds_key[1]}",
+                ds_tier,
+                ds_recipe,
+                tmp_dir / subdir,
                 device=eff_device,
                 clickbench_db=clickbench_db,
+                bank_dir=bank_dir,
+                round_id=ds_round or None,
+                setup_sql=ds_setup or None,
             )
             idxs = grouped_indices[ds_key]
             sql_by_idx = {

@@ -8,7 +8,7 @@ For architectural context, see [Architecture](architecture.md). For CLI/Python A
 
 ## 1. Execution Tiers & Observability (`tenzza_status()` + `tenzza_storage_stats()`)
 
-TenzzaDB executes SQL across a **4-Tier Performance Architecture** compiled cleanly into zero-LibTorch `libtenzza_engine.so` (and planned `libtenzza_engine.dylib` for Apple Silicon Metal):
+TenzzaDB executes SQL across a **4-Tier Performance Architecture** compiled cleanly into pure-native `libtenzza_engine.so` (zero third-party tensor runtime dependencies; planned `libtenzza_engine.dylib` for Apple Silicon Metal):
 
 | Tier | `kernel_tier` | Scope & Engines |
 |---|---|---|

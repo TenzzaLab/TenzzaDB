@@ -9,6 +9,8 @@ binary files are committed to git and zero external network I/O is performed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -16,7 +18,8 @@ from typing import Callable
 
 import duckdb
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+BANK_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BANK_DIR.parents[2]
 for _entry in (str(PROJECT_ROOT / "python"), str(PROJECT_ROOT)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
@@ -33,6 +36,17 @@ class MaterializedDataset:
     candidate_db: Path
     oracle_db: Path
     read_only: bool = True
+
+
+@dataclass(frozen=True)
+class RecipeDescriptor:
+    """Resolved synthetic dataset recipe (core builder, per-round .sql, or per-round .py)."""
+
+    name: str
+    source_kind: str
+    round_id: str | None = None
+    source_path: Path | None = None
+    builder: Callable[[Path, str], MaterializedDataset] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +468,134 @@ SYNTHETIC_RECIPES: dict[str, Callable[[Path, str], MaterializedDataset]] = {
 }
 
 
+def _load_round_py_recipes(
+    py_path: Path,
+    round_id: str,
+) -> dict[str, Callable[[Path, str], MaterializedDataset]]:
+    """Dynamically load `RECIPES: dict[str, Callable]` from `rounds/<round_id>/recipes.py`."""
+    resolved = py_path.resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+    mod_name = f"tenzza_general_bank_round_{round_id}_{digest}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(resolved))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Failed to create module spec for round recipes: {resolved}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    exported = getattr(module, "RECIPES", None)
+    if exported is None:
+        return {}
+    if not isinstance(exported, dict):
+        raise TypeError(f"{resolved}: RECIPES must be a dict[str, Callable], got {type(exported).__name__}")
+    out: dict[str, Callable[[Path, str], MaterializedDataset]] = {}
+    for name, fn in exported.items():
+        if not isinstance(name, str) or not callable(fn):
+            raise TypeError(f"{resolved}: invalid RECIPES entry {name!r} -> {fn!r}")
+        out[name] = fn
+    return out
+
+
+def _build_declarative_sql_recipe(
+    recipe_name: str,
+    sql_path: Path,
+    work_dir: Path,
+    _device: str,
+    *,
+    setup_sql: str | None = None,
+) -> MaterializedDataset:
+    """Materialize a pure-text, deterministic DuckDB SQL recipe into `work_dir`."""
+    raw = sql_path.read_bytes()
+    if b"\x00" in raw:
+        raise ValueError(f"Declarative SQL recipe contains NUL byte: {sql_path}")
+    ddl_sql = raw.decode("utf-8").strip()
+    if not ddl_sql:
+        raise ValueError(f"Declarative SQL recipe is empty: {sql_path}")
+
+    db_path = work_dir / f"{recipe_name}.duckdb"
+    if db_path.exists():
+        db_path.unlink()
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        if setup_sql and setup_sql.strip():
+            con.execute(setup_sql)
+        con.execute(ddl_sql)
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+    return MaterializedDataset("synthetic", recipe_name, db_path, db_path)
+
+
+def _discover_round_recipes(bank_root: Path, round_id: str) -> dict[str, RecipeDescriptor]:
+    """Discover per-round `.sql` and `.py` recipes under `rounds/<round_id>/`."""
+    found: dict[str, RecipeDescriptor] = {}
+    round_dir = bank_root / "rounds" / round_id
+    if not round_dir.is_dir():
+        return found
+
+    py_file = round_dir / "recipes.py"
+    if py_file.is_file():
+        for rname, fn in sorted(_load_round_py_recipes(py_file, round_id).items()):
+            found[rname] = RecipeDescriptor(
+                name=rname,
+                source_kind="round_py",
+                round_id=round_id,
+                source_path=py_file,
+                builder=fn,
+            )
+
+    sql_dir = round_dir / "recipes"
+    if sql_dir.is_dir():
+        for sql_file in sorted(sql_dir.glob("*.sql")):
+            rname = sql_file.stem
+            found[rname] = RecipeDescriptor(
+                name=rname,
+                source_kind="round_sql",
+                round_id=round_id,
+                source_path=sql_file,
+                builder=None,
+            )
+    return found
+
+
+def list_recipes(
+    *,
+    bank_dir: Path = BANK_DIR,
+    round_id: str | None = None,
+) -> dict[str, RecipeDescriptor]:
+    """Return all available synthetic recipes (core + discovered per-round .sql/.py recipes)."""
+    bank_root = bank_dir.resolve()
+    recipes: dict[str, RecipeDescriptor] = {
+        name: RecipeDescriptor(name=name, source_kind="core", builder=fn)
+        for name, fn in SYNTHETIC_RECIPES.items()
+    }
+    if round_id is not None:
+        recipes.update(_discover_round_recipes(bank_root, round_id))
+        return recipes
+
+    rounds_root = bank_root / "rounds"
+    if rounds_root.is_dir():
+        for rdir in sorted(p for p in rounds_root.iterdir() if p.is_dir()):
+            recipes.update(_discover_round_recipes(bank_root, rdir.name))
+    return recipes
+
+
+def resolve_recipe(
+    recipe: str,
+    *,
+    bank_dir: Path = BANK_DIR,
+    round_id: str | None = None,
+) -> RecipeDescriptor:
+    """Resolve `recipe` against per-round declarative recipes first, then core recipes."""
+    available = list_recipes(bank_dir=bank_dir, round_id=round_id)
+    desc = available.get(recipe)
+    if desc is None:
+        scope = f"round={round_id!r}" if round_id is not None else "all rounds"
+        raise KeyError(
+            f"Unknown synthetic dataset_recipe {recipe!r} ({scope}); "
+            f"available={sorted(available)}"
+        )
+    return desc
+
+
 def materialize_dataset(
     tier: str,
     recipe: str,
@@ -461,16 +603,29 @@ def materialize_dataset(
     *,
     device: str = "cpu",
     clickbench_db: Path | None = None,
+    bank_dir: Path = BANK_DIR,
+    round_id: str | None = None,
+    setup_sql: str | None = None,
 ) -> MaterializedDataset:
     """Materialize or resolve a dataset for `tier` and `recipe`."""
     work_dir.mkdir(parents=True, exist_ok=True)
     if tier == "synthetic":
-        builder = SYNTHETIC_RECIPES.get(recipe)
-        if builder is None:
-            raise KeyError(
-                f"Unknown synthetic dataset_recipe {recipe!r}; expected one of {sorted(SYNTHETIC_RECIPES)}"
+        desc = resolve_recipe(recipe, bank_dir=bank_dir, round_id=round_id)
+        if desc.source_kind == "round_sql":
+            assert desc.source_path is not None
+            return _build_declarative_sql_recipe(
+                recipe, desc.source_path, work_dir, device, setup_sql=setup_sql
             )
-        return builder(work_dir, device)
+        assert desc.builder is not None
+        ds = desc.builder(work_dir, device)
+        if setup_sql and setup_sql.strip():
+            con = duckdb.connect(str(ds.oracle_db), config={"threads": "2"})
+            try:
+                con.execute(setup_sql)
+                con.execute("CHECKPOINT")
+            finally:
+                con.close()
+        return ds
 
     if tier == "tpch_sf1":
         existing = PROJECT_ROOT / "verification" / "workloads" / "tpch" / "tpch-sf1.duckdb"

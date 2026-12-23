@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify TenzzaDB engine/extension/server packaging contracts:
   1. Portable $ORIGIN RPATH/RUNPATH on libtenzza_engine.so.
-  2. Strict zero-heavy-dependency DT_NEEDED isolation (0 LibTorch/c10/Python/TVM)
+  2. Strict zero-heavy-dependency DT_NEEDED isolation (zero third-party tensor, Python, or TVM runtimes)
      on libtenzza_engine.so, tenzza.duckdb_extension, and tenzza_server.
      (Note: CUDA builds use CUDA_RUNTIME_LIBRARY Static, so libcudart.so is NOT
       required in DT_NEEDED.)

@@ -13,19 +13,13 @@ The generic CPU fused provider evaluates fixed-width WHERE clauses and SELECT po
 The optimized provider recognizes a same-column INT32 comparison whose affine projection is consumed by SUM/COUNT. It folds the projection coefficients into the linear aggregate specs and performs comparison, input validity, existing selection, SUM, and COUNT in one parallel loop. Two alternating 20-execution runs of `SELECT SUM(a * 2 + 1) FROM fusion_bench WHERE a >= 1000000` produced a combined 0.011681-second fused median versus 0.0280195 seconds unfused, a 2.399x speedup. Both returned `24000000000000`. Other numeric types remain `required`-only until separately benchmarked.
 The exact samples are stored in [`docs/benchmarks/fused-where-select-cpu-development.json`](../benchmarks/fused-where-select-cpu-development.json).
 
-Device portability is intentional: the fused-program ABI contains typed SQL IR and LibTorch tensor slots, not CUDA source or driver handles. CUDA, ROCm/AMD, and future accelerators retain the unfused ATen path until an AOTInductor-style provider is added. Provider cache keys must include device type/architecture, PyTorch version, IR fingerprint, and nullability contract.
+Device portability is intentional: the historical fused-program ABI contained typed SQL IR and tensor buffer slots, not CUDA source or driver handles. CUDA, ROCm/AMD, and future accelerators retained the unfused tensor path until a native compiled provider was added. Provider cache keys included device type/architecture, runtime version, IR fingerprint, and nullability contract. (Note: the early external tensor runtime prototype documented in this handoff was later replaced by the pure-native GPU engine.)
 
-Focused verification:
+Historical verification commands (retired external tensor runtime prototype; superseded by `tests/c_abi/` and `make verify-quick`):
 
 ```bash
-make -C native
-.venv/bin/python -m unittest -v \
-  test_workloads.TPCH.test_libtorch_filter_c_api \
-  test_workloads.TPCH.test_libtorch_expression_c_api \
-  test_workloads.TPCH.test_libtorch_fused_expression_c_api
-.venv/bin/python -m pytest -q \
-  test_workloads/TPCH/test_duckdb_execution_modes.py \
-  test_workloads/TPCH/test_duckdb_native_aggregate_plan.py
+make -C engine
+make verify-quick
 ```
 
 The optimized implementation is included directly in the shared `dev/duckdb-integration` integration commit. The isolated `codex/fused-where-select` branch remains only as reviewable development history; do not merge its temporary snapshot commit separately.

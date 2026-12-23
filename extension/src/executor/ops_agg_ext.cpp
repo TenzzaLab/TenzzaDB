@@ -716,26 +716,24 @@ void RunExtendedAggBatchWithRetry(
                 : api.agg_eval(&work_desc, &plan, &final_res, state.device_id);
 
         if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
-            const bool varchar_shortage =
-                any_out_varchar && final_res.out_num_groups > 0ULL &&
-                final_res.out_num_groups <= cap_groups;
-            if (varchar_shortage) {
-                if (max_vcap < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) {
-                    varchar_out_boost *= 4ULL;
-                    continue;
+            if (final_res.out_num_groups > cap_groups) {
+                cap_groups = final_res.out_num_groups;
+                continue;
+            }
+            if (any_out_varchar && max_vcap < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) {
+                varchar_out_boost *= 4ULL;
+                continue;
+            }
+            const uint64_t next_cap =
+                std::min<uint64_t>(max_possible_groups, std::max<uint64_t>(cap_groups * 2ULL, 64ULL));
+            if (final_res.out_num_groups > 0ULL || next_cap <= cap_groups) {
+                if (any_out_varchar) {
+                    throw NotImplementedException(
+                        "Extended GPU grouped aggregation VARCHAR output exceeds 32-bit flat buffer limit");
                 }
                 ThrowOnAggStatus(rc);
             }
-            if (final_res.out_num_groups > cap_groups) {
-                cap_groups = final_res.out_num_groups;
-            } else {
-                const uint64_t next_cap =
-                    std::min<uint64_t>(max_possible_groups, std::max<uint64_t>(cap_groups * 2ULL, 64ULL));
-                if (next_cap <= cap_groups) {
-                    ThrowOnAggStatus(rc);
-                }
-                cap_groups = next_cap;
-            }
+            cap_groups = next_cap;
             continue;
         }
 

@@ -1,13 +1,13 @@
 # Roadmap
 
-**TenzzaDB** is executing the **v2 Clean-Cut Architecture Plan (M1–M7)** to deliver a 100% general, zero-LibTorch, dual-backend (**NVIDIA CUDA + AMD ROCm**) in-process GPU analytical engine inside DuckDB 1.3.0 — followed by **M8: Native Apple Silicon Mac (Metal 4 / UMA)** support.
+**TenzzaDB** is executing the **v2 Clean-Cut Architecture Plan (M1–M7)** to deliver a 100% general, pure-native (zero third-party tensor runtime dependencies), dual-backend (**NVIDIA CUDA + AMD ROCm**) in-process GPU analytical engine inside DuckDB 1.3.0 — followed by **M8: Native Apple Silicon Mac (Metal 4 / UMA)** support.
 
 ---
 
 ## Active v2 Clean-Cut Milestones (M1–M7)
 
 ### M1: Clean-Cut Foundation & Rebrand
-- **Directory & Dependency Clean-Cut**: Consolidate repository into `engine/`, `extension/`, `python/tenzza/`, 7-pillar `verification/`, `tests/`, `scripts/`, `benchmarks/clickbench/`, and `docs/`. Delete all retired LibTorch/ATen TUs, legacy scan paths, dead headers, and obsolete tests; eliminate `torch` from `.venv`, `pyproject.toml`, `requirements.txt`, `Makefile`, CMake, and CI (isolating offline TileLang codegen under optional `CODEGEN_PYTHON`).
+- **Directory & Dependency Clean-Cut**: Consolidate repository into `engine/`, `extension/`, `python/tenzza/`, 7-pillar `verification/`, `tests/`, `scripts/`, `benchmarks/clickbench/`, and `docs/`. Delete all retired external tensor runtime TUs, legacy scan paths, dead headers, and obsolete tests; eliminate external Python tensor runtimes from `.venv`, `pyproject.toml`, `requirements.txt`, `Makefile`, CMake, and CI (isolating offline TileLang codegen under optional `CODEGEN_PYTHON`).
 - **12 Pure-C11 ABI Headers**: Collapse 58 legacy headers into exactly 12 vendor-type-free `engine/include/tenzza_*.h` headers (`tenzza_storage_api.h` pure 27-slot storage vtable with 0 operator slots; 3 active resident fixed-agg fast paths relocated into `tenzza_agg_api.h`; `TENZZA_BACKEND_METAL = 3` and `uint8_t unified_memory` reserved).
 - **Zero-Allowlist Maintainability**: Split all `> 2,500` LOC monoliths into semantic modules (0 `.inc` files, 0 `CR` bytes, 0 `_a`/`_b`/`_c` opaque suffixes, 0 legacy prefixes), enforce `scripts/ci/check_code_hygiene.py`, prune `tenzza_status()` to 26 active columns with dynamic `max_cpu_cores`, retain 5 active TileLang PrimFuncs (`engine/tilelang/`), compile `engine/` with 0 warnings at C++20 + C++23 canary, achieve `>= 40%` clean-build speedup, and preserve 100% byte-compatible `.tzdb` (`TZDB0001`) reading and upstream `ClickHouse/ClickBench` drop-in compatibility.
 
@@ -69,4 +69,4 @@ To keep TenzzaDB lightweight, embeddable, and maintainable, the following remain
 - **Single-Node In-Process DuckDB Extension**: TenzzaDB is an embedded single-GPU DuckDB extension — not a distributed MPP cluster database.
 - **No Custom Wire Protocols or Heavy Server Daemons**: Reuses DuckDB 1.3.0's native client/driver/Arrow/ADBC ecosystem instead of building custom Arrow Flight SQL, PG Wire, or multi-tenant daemons (`engine/server/tenzza_server` remains a minimal HTTP/1.1 + `/health` harness for ClickBench drop-in compatibility).
 - **Zero Patches to `third_party/duckdb/`**: Extension compiles strictly against stock DuckDB v1.3.0 public headers (`-std=c++11`).
-- **Zero Heavy Runtime Dependencies**: Never links LibTorch, Python, or TVM into `libtenzza_engine.{so,dylib}` or `tenzza.duckdb_extension`.
+- **Zero Heavy Runtime Dependencies**: Never links external third-party tensor runtimes, Python, or TVM into `libtenzza_engine.{so,dylib}` or `tenzza.duckdb_extension`.

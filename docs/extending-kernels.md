@@ -5,7 +5,7 @@ This guide is the end-to-end engineering workflow for authoring, compiling, regi
 TenzzaDB's **4-Tier Performance Architecture** enforces four non-negotiable engineering rules across NVIDIA CUDA and AMD ROCm HIP:
 - **Zero benchmark specialization (`scripts/ci/check_anti_hack.py`)**: Match only general SQL topology, column types, encodings, and cost features — never dataset/table/column names, query IDs, wave labels, or hardcoded benchmark literals.
 - **Dual-backend portability (`scripts/ci/check_rocm_portability.py`)**: Author hand-written GPU kernels in `.hip` using `hip*` APIs via `engine/runtime/gpu_compat.hpp`, macro guards `TENZZA_GPU_BACKEND_ROCM` / `TENZZA_GPU_BACKEND_CUDA`, and device-TU-only `engine/runtime/prim_compat.hpp` for CUB/rocPRIM. Avoid raw `cuda*` APIs, CUDA-only warp-sync intrinsics (`__shfl*_sync`, `__ballot_sync`, `__syncwarp`), hardcoded `0xffffffffu` masks, and device spin-locks.
-- **Zero-allowlist code hygiene (`scripts/ci/check_code_hygiene.py`)**: Keep every `.h`/`.hpp`/`.cpp`/`.hip`/`.cu`/`.py` file `<= 2,500` LOC (soft target `<= 1,500`), `0` `.inc` files, `0` `CR` bytes, `0` `_a`/`_b`/`_c` opaque suffixes, `0` legacy prefixes, `0` `torch` imports, and `0` hardcoded 8-core thread caps.
+- **Zero-allowlist code hygiene (`scripts/ci/check_code_hygiene.py`)**: Keep every `.h`/`.hpp`/`.cpp`/`.hip`/`.cu`/`.py` file `<= 2,500` LOC (soft target `<= 1,500`), `0` `.inc` files, `0` `CR` bytes, `0` `_a`/`_b`/`_c` opaque suffixes, `0` legacy prefixes, `0` external Python tensor runtime imports, and `0` hardcoded 8-core thread caps.
 - **Pure-native C++20 / C++11 / Pure-C11 ABI**: Keep all cross-ABI types inside the 12 pure-C11 headers (`engine/include/tenzza_*.h`, zero vendor stream/event types), compile `engine/` with 0 warnings at C++20 + C++23 canary (`make -C engine canary-cxx23`), and compile `extension/` as strict `-std=c++11` with zero patches to `third_party/duckdb/`.
 
 ---
@@ -15,7 +15,7 @@ TenzzaDB's **4-Tier Performance Architecture** enforces four non-negotiable engi
 ### Option A: Offline TileLang PrimFunc (`engine/tilelang/fused_ops.py`)
 Use TileLang ONLY for dense tile/vector/block-reduction kernels where offline AOT lowering pays off:
 1. Add a wave32/wave64-safe `@T.prim_func` builder `make_tl_<op_name>()` in `engine/tilelang/fused_ops.py` and register `(name, builder_fn, smem_bytes)` in `ALL_KERNELS`.
-2. Regenerate dual-backend artifacts using an isolated codegen interpreter (`CODEGEN_PYTHON`, keeping `.venv` 100% zero-`torch`):
+2. Regenerate dual-backend artifacts using an isolated codegen interpreter (`CODEGEN_PYTHON`, keeping `.venv` 100% free of external Python tensor runtimes):
    ```bash
    .venv-codegen/bin/python engine/tilelang/generate_kernels.py
    ```

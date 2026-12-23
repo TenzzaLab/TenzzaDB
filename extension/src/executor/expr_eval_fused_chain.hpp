@@ -248,14 +248,17 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             const bool ok_s = get_const_i64(*inner.children[1], sn, sp);
             const bool ok_l = (inner.children.size() == 2u) ||
                               (inner.children[2] && get_const_i64(*inner.children[2], ln, sl));
-            if (ok_s && ok_l) {
+            if (ok_s && ok_l &&
+                (sn || ln ||
+                 (sp >= -4294967296LL && sp <= 4294967295LL &&
+                  (inner.children.size() == 2u || (sl >= 0LL && sl <= 4294967295LL))))) {
                 out.base_src = inner.children[0].get();
                 out.const_null_result = sn || ln;
                 out.desc.chain_kind =
                     is_bytes ? TENZZA_STR_CHAIN_STRLEN_SUBSTR : TENZZA_STR_CHAIN_LENGTH_SUBSTR;
                 out.desc.slice_mode = 0u;
                 out.desc.start_pos = sp;
-                out.desc.slice_len = (inner.children.size() == 2u) ? -1LL : (sl < 0LL ? 0LL : sl);
+                out.desc.slice_len = (inner.children.size() == 2u) ? -1LL : sl;
                 return true;
             }
             return false;

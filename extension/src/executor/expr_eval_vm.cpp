@@ -9,6 +9,7 @@
 #include "executor/explain_analyze.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "abi/nested_column_bridge.hpp"
+#include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
@@ -247,6 +248,8 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
             lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase" ||
             lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim" ||
             lname == "strpos" || lname == "instr" || lname == "position" ||
+            lname == "reverse" || lname == "repeat" || lname == "starts_with" || lname == "^@" ||
+            lname == "ends_with" ||
             lname == "strftime" || lname == "concat" || lname == "||" || lname == "concat_ws" ||
             lname == "replace" || lname == "split_part" ||
             lname == "regexp_matches" || lname == "regexp_full_match" ||
@@ -280,6 +283,16 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
             std::string pat;
             if (TryExtractConstString(*fn.children[1], pat_null, pat) && !pat_null &&
                 PatternHasNonAsciiBytes(pat)) {
+                return true;
+            }
+        }
+        if ((lname == "prefix" || lname == "suffix" || lname == "contains") &&
+            fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+            bool rhs_null = false;
+            std::string rhs_lit;
+            if (!TryExtractConstString(*fn.children[1], rhs_null, rhs_lit)) {
                 return true;
             }
         }
@@ -868,6 +881,118 @@ DeviceColumn EvaluateLeafNodeViaDuckDB(ExecRuntimeState &state, const Expression
     single_binding.push_back(ColumnBinding(0, 0));
     DeviceTable uploaded = UploadCollectionToTable(out_coll, single_binding, state.device_id);
     return std::move(uploaded.columns[0]);
+}
+
+bool ResolveFilterSurvivingRowsOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                     DeviceBuffer &owned_ids, const uint32_t *&ids_ptr,
+                                     uint64_t &surviving_out) {
+    ids_ptr = nullptr;
+    surviving_out = input.row_count;
+    if (!input.has_filter_bitmask || input.filter_bitmask.Empty() || input.row_count == 0ULL ||
+        input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    if (input.has_filter_surviving_count && input.filter_surviving_count == 0ULL) {
+        surviving_out = 0ULL;
+        return true;
+    }
+    if (input.device_id == state.device_id && input.has_filter_surviving_count &&
+        !input.filter_surviving_row_ids.Empty() &&
+        input.filter_surviving_count <= input.row_count &&
+        input.filter_surviving_count * sizeof(uint32_t) <=
+            input.filter_surviving_row_ids.SizeBytes()) {
+        ids_ptr = input.filter_surviving_row_ids.As<uint32_t>();
+        surviving_out = input.filter_surviving_count;
+        return true;
+    }
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!papi.HasCorePrimitives() || papi.select_nonzero == nullptr) {
+        return false;
+    }
+    owned_ids.Allocate(input.row_count * sizeof(uint32_t), state.device_id);
+    uint64_t count = 0ULL;
+    CheckPrimStatus(papi.select_nonzero(nullptr, input.filter_bitmask.As<uint64_t>(),
+                                        input.row_count, owned_ids.As<uint32_t>(), &count,
+                                        state.device_id),
+                    "masked fallback row selection");
+    state.RecordKernelLaunch(1ULL);
+    ids_ptr = owned_ids.As<uint32_t>();
+    surviving_out = count;
+    return true;
+}
+
+DeviceColumn ScatterCompactedColumnToMaskOnGpu(ExecRuntimeState &state,
+                                               const DeviceColumn &compacted,
+                                               const DeviceBuffer &filter_bitmask,
+                                               uint64_t total_rows) {
+    const int32_t device = state.device_id;
+    if (total_rows == 0ULL) {
+        return AllocateDeviceColumn(compacted.logical_type, compacted.dtype, 0ULL, 0ULL, true,
+                                    device);
+    }
+    if (total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw OutOfRangeException("Masked scatter exceeds 32-bit row index range");
+    }
+    DeviceColumn mask;
+    {
+        DeviceColumn bit_holder = AllocateDeviceColumn(LogicalType::UTINYINT, TENZZA_DTYPE_U8,
+                                                       total_rows, 0ULL, false, device);
+        bit_holder.data.Memset(0, total_rows);
+        bit_holder.valid_bits = filter_bitmask.Share();
+        bit_holder.has_nulls = true;
+        mask = EvalUnaryVmOp(state, TENZZA_EOP_IS_NOT_NULL, bit_holder, LogicalType::BOOLEAN,
+                             TENZZA_DTYPE_BOOL);
+    }
+    DeviceColumn flags = CastColumnOnGpu(state, mask, LogicalType::INTEGER);
+    DeviceColumn rank = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, total_rows,
+                                             0ULL, false, device);
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    TenzzaColumnView in_v = flags.MakeView();
+    TenzzaColumnView out_v = rank.MakeMutableView();
+    CheckPrimStatus(papi.prefix_sum(&in_v, nullptr, 1u, &out_v, device),
+                    "masked fallback scatter ranks");
+    state.RecordKernelLaunch(1ULL);
+    rank.has_nulls = false;
+    DeviceColumn index = EvalFusedSelectedBranchIndexOnGpu(state, mask, rank);
+    DeviceColumn scattered =
+        GatherColumn(compacted, index.data.As<int32_t>(), total_rows, true, device);
+    state.RecordKernelLaunch(1ULL);
+    return scattered;
+}
+
+DeviceColumn EvaluateLeafNodeViaDuckDBMasked(ExecRuntimeState &state, const DeviceTable &input,
+                                             const Expression &orig_expr,
+                                             const std::vector<const DeviceColumn *> &child_cols,
+                                             const std::vector<LogicalType> &child_types) {
+    if (child_cols.empty() || child_cols[0]->row_count != input.row_count) {
+        return EvaluateLeafNodeViaDuckDB(state, orig_expr, child_cols, child_types);
+    }
+    DeviceBuffer owned_ids;
+    const uint32_t *ids_ptr = nullptr;
+    uint64_t surviving = input.row_count;
+    if (!ResolveFilterSurvivingRowsOnGpu(state, input, owned_ids, ids_ptr, surviving) ||
+        surviving >= input.row_count) {
+        return EvaluateLeafNodeViaDuckDB(state, orig_expr, child_cols, child_types);
+    }
+    if (surviving == 0ULL) {
+        return MakeAllNullColumnOnGpu(orig_expr.return_type, input.row_count, state.device_id);
+    }
+    std::vector<DeviceColumn> compact_cols;
+    std::vector<const DeviceColumn *> compact_ptrs;
+    compact_cols.reserve(child_cols.size());
+    compact_ptrs.reserve(child_cols.size());
+    const int32_t *gather_ids = reinterpret_cast<const int32_t *>(ids_ptr);
+    for (size_t c = 0; c < child_cols.size(); ++c) {
+        compact_cols.push_back(
+            GatherColumn(*child_cols[c], gather_ids, surviving, false, state.device_id));
+        state.RecordKernelLaunch(1ULL);
+        compact_ptrs.push_back(&compact_cols.back());
+    }
+    owned_ids.Reset();
+    DeviceColumn compact_res =
+        EvaluateLeafNodeViaDuckDB(state, orig_expr, compact_ptrs, child_types);
+    return ScatterCompactedColumnToMaskOnGpu(state, compact_res, input.filter_bitmask,
+                                             input.row_count);
 }
 
 // Evaluates a binary GPU VM op (e.g., AND, OR, EQUAL, ADD, etc.) over two GPU columns.

@@ -45,6 +45,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -877,7 +878,366 @@ DeviceTable ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node) {
                                use_thin_rhs ? thin_rhs : rhs, have_ov ? &ov : nullptr);
 }
 
+
+bool SubtreeContainsDelimGet(const ExecNode &n) {
+    if (n.kind == ExecNodeKind::DELIM_GET) {
+        return true;
+    }
+    for (size_t i = 0u; i < n.children.size(); ++i) {
+        if (n.children[i] && SubtreeContainsDelimGet(*n.children[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FlipJoinComparisonType(ExpressionType cmp, ExpressionType &flipped_out) {
+    switch (cmp) {
+    case ExpressionType::COMPARE_EQUAL:
+    case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+    case ExpressionType::COMPARE_NOTEQUAL:
+    case ExpressionType::COMPARE_DISTINCT_FROM:
+        flipped_out = cmp;
+        return true;
+    case ExpressionType::COMPARE_LESSTHAN:
+        flipped_out = ExpressionType::COMPARE_GREATERTHAN;
+        return true;
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+        flipped_out = ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+        return true;
+    case ExpressionType::COMPARE_GREATERTHAN:
+        flipped_out = ExpressionType::COMPARE_LESSTHAN;
+        return true;
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+        flipped_out = ExpressionType::COMPARE_LESSTHANOREQUALTO;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ResolveConsumerExprToDelimCol(const Expression *expr,
+                                   const std::vector<const ExecNode *> &peeled,
+                                   const std::unordered_map<uint64_t, size_t> &dg_bind_to_idx,
+                                   size_t &dg_idx_out) {
+    const Expression *cur = expr;
+    for (size_t p = 0u; p < peeled.size(); ++p) {
+        if (!cur) return false;
+        const ExecNode *pn = peeled[p];
+        if (pn->kind == ExecNodeKind::PROJECTION) {
+            size_t slot = static_cast<size_t>(-1);
+            if (cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+                if (cr.depth != 0) return false;
+                for (size_t c = 0u; c < pn->output_bindings.size(); ++c) {
+                    if (pn->output_bindings[c] == cr.binding) {
+                        slot = c;
+                        break;
+                    }
+                }
+            } else if (cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                slot = static_cast<size_t>(cur->Cast<BoundReferenceExpression>().index);
+            } else {
+                return false;
+            }
+            if (slot >= pn->expressions.size() || !pn->expressions[slot]) {
+                return false;
+            }
+            cur = pn->expressions[slot].get();
+        } else if (pn->kind == ExecNodeKind::DISTINCT) {
+            if (cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+        return false;
+    }
+    const BoundColumnRefExpression &dg_cr = cur->Cast<BoundColumnRefExpression>();
+    if (dg_cr.depth != 0) {
+        return false;
+    }
+    std::unordered_map<uint64_t, size_t>::const_iterator it =
+        dg_bind_to_idx.find(PackBindingKey(dg_cr.binding));
+    if (it == dg_bind_to_idx.end()) {
+        return false;
+    }
+    dg_idx_out = it->second;
+    return true;
+}
+
+void RemapDelimGetRefsRecursive(unique_ptr<Expression> &expr,
+                                const std::unordered_map<uint64_t, size_t> &dg_bind_to_idx,
+                                const vector<unique_ptr<Expression>> &delim_exprs,
+                                std::vector<uint8_t> &used_dg, bool &ok) {
+    if (!expr || !ok) {
+        return;
+    }
+    if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr->Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            ok = false;
+            return;
+        }
+        std::unordered_map<uint64_t, size_t>::const_iterator it =
+            dg_bind_to_idx.find(PackBindingKey(cr.binding));
+        if (it != dg_bind_to_idx.end()) {
+            const size_t idx = it->second;
+            if (idx >= delim_exprs.size() || !delim_exprs[idx] ||
+                delim_exprs[idx]->return_type != cr.return_type) {
+                ok = false;
+                return;
+            }
+            used_dg[idx] = 1u;
+            expr = delim_exprs[idx]->Copy();
+        }
+        return;
+    }
+    if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        ok = false;
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+        RemapDelimGetRefsRecursive(child, dg_bind_to_idx, delim_exprs, used_dg, ok);
+    });
+}
+
+bool TryFlattenCorrelatedSemiAntiDelimJoin(ExecRuntimeState &state, const ExecNode &node,
+                                           DeviceTable &out_table) {
+    if (!state.forced_variant.empty() || state.disable_specializations) {
+        return false;
+    }
+    if (node.children.size() != 2u || !node.children[0] || !node.children[1] ||
+        node.join_predicate != nullptr || node.join_conditions.empty() ||
+        node.duplicate_eliminated_columns.empty()) {
+        return false;
+    }
+
+    const bool prod_is_right = node.delim_flipped;
+    bool is_semi = false;
+    if (!prod_is_right) {
+        if (node.join_type == JoinType::SEMI) {
+            is_semi = true;
+        } else if (node.join_type == JoinType::ANTI) {
+            is_semi = false;
+        } else {
+            return false;
+        }
+    } else {
+        if (node.join_type == JoinType::RIGHT_SEMI) {
+            is_semi = true;
+        } else if (node.join_type == JoinType::RIGHT_ANTI) {
+            is_semi = false;
+        } else {
+            return false;
+        }
+    }
+
+    for (size_t i = 0u; i < node.duplicate_eliminated_columns.size(); ++i) {
+        const unique_ptr<Expression> &de = node.duplicate_eliminated_columns[i];
+        if (!de || de->IsVolatile() || de->HasSubquery() || ExprContainsErrorFunction(*de)) {
+            return false;
+        }
+        CheckNonBinaryCollationOrThrow(*de);
+    }
+
+    const size_t producer_idx = prod_is_right ? 1u : 0u;
+    const size_t consumer_idx = prod_is_right ? 0u : 1u;
+
+    std::vector<const ExecNode *> peeled;
+    const ExecNode *cur = node.children[consumer_idx].get();
+    while (cur != nullptr && peeled.size() < 8u &&
+           (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::DISTINCT) &&
+           cur->children.size() == 1u && cur->children[0]) {
+        peeled.push_back(cur);
+        cur = cur->children[0].get();
+    }
+    if (cur == nullptr || cur->kind != ExecNodeKind::COMPARISON_JOIN ||
+        cur->children.size() != 2u || !cur->children[0] || !cur->children[1]) {
+        return false;
+    }
+
+    size_t dg_side = 2u;
+    if (cur->children[0]->kind == ExecNodeKind::DELIM_GET) {
+        dg_side = 0u;
+    } else if (cur->children[1]->kind == ExecNodeKind::DELIM_GET) {
+        dg_side = 1u;
+    } else {
+        return false;
+    }
+    const ExecNode *dg_node = cur->children[dg_side].get();
+    const ExecNode *other_child = cur->children[1u - dg_side].get();
+    if (SubtreeContainsDelimGet(*other_child)) {
+        return false;
+    }
+
+    const bool valid_inner_type =
+        (cur->join_type == JoinType::INNER) ||
+        (cur->join_type == JoinType::SEMI && dg_side == 0u) ||
+        (cur->join_type == JoinType::RIGHT_SEMI && dg_side == 1u);
+    if (!valid_inner_type) {
+        return false;
+    }
+
+    const size_t num_delim = node.duplicate_eliminated_columns.size();
+    if (dg_node->output_bindings.size() != num_delim) {
+        return false;
+    }
+    for (size_t j = 0u; j < num_delim && j < dg_node->output_types.size(); ++j) {
+        if (dg_node->output_types[j] != node.duplicate_eliminated_columns[j]->return_type) {
+            return false;
+        }
+    }
+
+    std::unordered_map<uint64_t, size_t> dg_bind_to_idx;
+    dg_bind_to_idx.reserve(num_delim);
+    for (size_t j = 0u; j < num_delim; ++j) {
+        dg_bind_to_idx[PackBindingKey(dg_node->output_bindings[j])] = j;
+    }
+
+    // For an INNER join between DELIM_GET and other_child, DuckDB's equivalence-set optimizer
+    // may project `other_child.col` instead of `DELIM_GET.col` when `DELIM_GET.col = other_child.col`.
+    // Keep this equivalence map strictly separate from `dg_bind_to_idx` so remapping never rewrites
+    // `other_child` references inside the flattened join conditions.
+    std::unordered_map<uint64_t, size_t> consumer_equiv_to_dg = dg_bind_to_idx;
+    if (cur->join_type == JoinType::INNER) {
+        for (size_t k = 0u; k < cur->join_conditions.size(); ++k) {
+            const ExecJoinCondSpec &ic = cur->join_conditions[k];
+            if ((ic.comparison != ExpressionType::COMPARE_EQUAL &&
+                 ic.comparison != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+                !ic.left || !ic.right) {
+                continue;
+            }
+            const Expression *dg_e = (dg_side == 0u) ? ic.left.get() : ic.right.get();
+            const Expression *ot_e = (dg_side == 0u) ? ic.right.get() : ic.left.get();
+            if (dg_e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                ot_e->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &dcr = dg_e->Cast<BoundColumnRefExpression>();
+                const BoundColumnRefExpression &ocr = ot_e->Cast<BoundColumnRefExpression>();
+                if (dcr.depth == 0 && ocr.depth == 0 && dcr.return_type == ocr.return_type) {
+                    std::unordered_map<uint64_t, size_t>::const_iterator dit =
+                        dg_bind_to_idx.find(PackBindingKey(dcr.binding));
+                    if (dit != dg_bind_to_idx.end()) {
+                        consumer_equiv_to_dg[PackBindingKey(ocr.binding)] = dit->second;
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<uint8_t> matched_dg(num_delim, 0u);
+    for (size_t c = 0u; c < node.join_conditions.size(); ++c) {
+        const ExecJoinCondSpec &oc = node.join_conditions[c];
+        if (oc.comparison != ExpressionType::COMPARE_NOT_DISTINCT_FROM || !oc.left || !oc.right) {
+            return false;
+        }
+        const Expression *prod_e = prod_is_right ? oc.right.get() : oc.left.get();
+        const Expression *cons_e = prod_is_right ? oc.left.get() : oc.right.get();
+        size_t dg_idx = 0u;
+        if (!ResolveConsumerExprToDelimCol(cons_e, peeled, consumer_equiv_to_dg, dg_idx)) {
+            return false;
+        }
+        if (dg_idx >= num_delim || !prod_e->Equals(*node.duplicate_eliminated_columns[dg_idx])) {
+            return false;
+        }
+        matched_dg[dg_idx] = 1u;
+    }
+
+    ExecNode flat_node;
+    flat_node.kind = ExecNodeKind::COMPARISON_JOIN;
+    flat_node.join_type = is_semi ? JoinType::SEMI : JoinType::ANTI;
+    flat_node.output_bindings = node.output_bindings;
+    flat_node.output_types = node.output_types;
+    flat_node.left_projection_map =
+        prod_is_right ? node.right_projection_map : node.left_projection_map;
+    flat_node.join_conditions.reserve(cur->join_conditions.size());
+
+    std::vector<uint8_t> used_dg(num_delim, 0u);
+    bool remap_ok = true;
+    for (size_t k = 0u; k < cur->join_conditions.size(); ++k) {
+        const ExecJoinCondSpec &ic = cur->join_conditions[k];
+        if (!ic.left || !ic.right) {
+            return false;
+        }
+        ExecJoinCondSpec jc;
+        if (dg_side == 0u) {
+            jc.comparison = ic.comparison;
+            jc.left = ic.left->Copy();
+            jc.right = ic.right->Copy();
+        } else {
+            if (!FlipJoinComparisonType(ic.comparison, jc.comparison)) {
+                return false;
+            }
+            jc.left = ic.right->Copy();
+            jc.right = ic.left->Copy();
+        }
+        RemapDelimGetRefsRecursive(jc.left, dg_bind_to_idx, node.duplicate_eliminated_columns,
+                                   used_dg, remap_ok);
+        RemapDelimGetRefsRecursive(jc.right, dg_bind_to_idx, node.duplicate_eliminated_columns,
+                                   used_dg, remap_ok);
+        if (!remap_ok) {
+            return false;
+        }
+        flat_node.join_conditions.push_back(std::move(jc));
+    }
+    if (cur->join_predicate != nullptr) {
+        flat_node.join_predicate = cur->join_predicate->Copy();
+        RemapDelimGetRefsRecursive(flat_node.join_predicate, dg_bind_to_idx,
+                                   node.duplicate_eliminated_columns, used_dg, remap_ok);
+        if (!remap_ok) {
+            return false;
+        }
+    }
+    if (flat_node.join_conditions.empty() && flat_node.join_predicate == nullptr) {
+        return false;
+    }
+    for (size_t j = 0u; j < num_delim; ++j) {
+        if (used_dg[j] != 0u && matched_dg[j] == 0u) {
+            return false;
+        }
+    }
+
+    DeviceTable producer_table = ExecuteExecNode(state, *node.children[producer_idx]);
+    EnsureHostTableUploadedToGpu(state, producer_table);
+    DeviceTable other_table = ExecuteExecNode(state, *other_child);
+    EnsureHostTableUploadedToGpu(state, other_table);
+    EnsureCompactedOnGpu(other_table, state.device_id);
+
+    if (other_table.row_count == 0ULL) {
+        if (is_semi) {
+            out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                                 state.device_id);
+            return true;
+        }
+        DeviceTable res;
+        res.row_count = producer_table.row_count;
+        res.device_id = state.device_id;
+        res.bindings = node.output_bindings;
+        AppendProjectedClonedCols(producer_table, flat_node.left_projection_map,
+                                  state.device_id, res);
+        ShareFilterBitmaskMeta(producer_table, res);
+        out_table = std::move(res);
+        return true;
+    }
+
+    if (producer_table.has_filter_bitmask &&
+        !CanDirectCoreProbeFilterMask(flat_node, 0u, state.forced_variant)) {
+        EnsureCompactedOnGpu(producer_table, state.device_id);
+    }
+
+    out_table = ExecuteJoinOnTables(state, flat_node, producer_table, other_table);
+    return true;
+}
+
 DeviceTable ExecuteDelimJoinNode(ExecRuntimeState &state, const ExecNode &node) {
+    {
+        DeviceTable flat_out;
+        if (TryFlattenCorrelatedSemiAntiDelimJoin(state, node, flat_out)) {
+            return flat_out;
+        }
+    }
     const size_t producer_idx = node.delim_flipped ? 1u : 0u;
     const size_t consumer_idx = node.delim_flipped ? 0u : 1u;
 

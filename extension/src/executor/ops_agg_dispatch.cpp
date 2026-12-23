@@ -1495,11 +1495,14 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     int32_t variant_hint = TENZZA_AGG_VARIANT_AUTO;
     int32_t parsed_hint = TENZZA_AGG_VARIANT_AUTO;
     if (TryParseForcedAggVariant(state.forced_variant, parsed_hint)) {
-        if ((parsed_hint == TENZZA_AGG_VARIANT_A0_TREE_RLE && num_keys > 0) ||
-            (parsed_hint != TENZZA_AGG_VARIANT_A0_TREE_RLE && num_keys == 0)) {
-            throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant);
+        // In multi-stage plans (e.g. SELECT COUNT(*) FROM (SELECT DISTINCT k ...)), apply the
+        // forced variant to matching aggregate nodes; FragmentExecutor still enforces fail-closed
+        // INELIGIBLE_FORCED_VARIANT if no node in the tree actually executes the forced variant.
+        const bool hint_matches_node =
+            (parsed_hint == TENZZA_AGG_VARIANT_A0_TREE_RLE) ? (num_keys == 0) : (num_keys > 0);
+        if (hint_matches_node) {
+            variant_hint = parsed_hint;
         }
-        variant_hint = parsed_hint;
     }
 
     GroupedAggExecOptions eff_opts;

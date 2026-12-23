@@ -9,6 +9,8 @@
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
+#include <limits>
+
 namespace duckdb {
 namespace tenzza {
 namespace expr_lower_detail {
@@ -1065,6 +1067,488 @@ bool ExprLoweringBuilder::LowerDateDiff(const BoundFunctionExpression &fn, uint8
         return false;
     }
     return EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, diff, z), out_reg);
+}
+
+bool LowerDateSubHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                        uint8_t &out_reg, bool &handled, bool &used_checked_ovf) {
+    handled = false;
+    used_checked_ovf = false;
+    if (fn.children.size() != 3u || !fn.children[0] || !fn.children[1] || !fn.children[2]) {
+        return true;
+    }
+    if (fn.return_type.id() != LogicalTypeId::BIGINT) {
+        return true;
+    }
+    bool unit_null = false;
+    std::string unit;
+    if (!TryExtractConstVarchar(*fn.children[0], unit_null, unit)) {
+        return true;
+    }
+    const LogicalTypeId sid1 = fn.children[1]->return_type.id();
+    const LogicalTypeId sid2 = fn.children[2]->return_type.id();
+    if (sid1 != sid2 || (sid1 != LogicalTypeId::TIMESTAMP && sid1 != LogicalTypeId::DATE)) {
+        return true;
+    }
+    if (unit_null) {
+        handled = true;
+        return b.EmitNullConst(LogicalType::BIGINT, out_reg);
+    }
+
+    const std::string lu = NormalizeDatePartUnit(unit);
+    const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+    const TenzzaDType s_dt = (sid1 == LogicalTypeId::DATE) ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64;
+    const uint8_t s_aux = static_cast<uint8_t>(s_dt);
+
+    // Sub-month complete elapsed units: truncating quotient of checked (end_us - start_us).
+    int64_t us_div = 0LL;
+    if (lu == "microsecond") us_div = 1LL;
+    else if (lu == "millisecond") us_div = 1000LL;
+    else if (lu == "second" || lu == "epoch") us_div = 1000000LL;
+    else if (lu == "minute") us_div = 60000000LL;
+    else if (lu == "hour") us_div = 3600000000LL;
+    else if (lu == "day" || lu == "dow" || lu == "isodow" || lu == "doy" || lu == "julian") {
+        us_div = 86400000000LL;
+    } else if (lu == "week" || lu == "yearweek") {
+        us_div = 604800000000LL;
+    }
+
+    if (us_div > 0LL) {
+        handled = true;
+        uint8_t r1 = 0u, r2 = 0u;
+        if (!b.LowerNode(*fn.children[1], r1) || !b.LowerNode(*fn.children[2], r2)) {
+            return false;
+        }
+        // 4-instruction infinity/NULL zero-mask z: 0 if both finite, SQL NULL otherwise.
+        uint8_t y1 = 0u, y2 = 0u, yo = 0u, z = 0u;
+        if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, r1, 0u, 0u, 0u,
+                                       s_aux),
+                         y1) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, r2, 0u, 0u, 0u,
+                                       s_aux),
+                         y2) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, y1, y2), yo) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, yo, yo), z)) {
+            return false;
+        }
+        used_checked_ovf = true;
+        uint8_t diff = 0u;
+        if (sid1 == LogicalTypeId::DATE) {
+            uint8_t d1 = 0u, d2 = 0u, sd1 = 0u, sd2 = 0u, c_day_us = 0u, ts1 = 0u, ts2 = 0u;
+            if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, r1, 0u, 0u, 0u,
+                                           static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                             d1) ||
+                !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, r2, 0u, 0u, 0u,
+                                           static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                             d2) ||
+                !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, d1, z), sd1) ||
+                !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, d2, z), sd2) ||
+                !b.EmitConstI64(86400000000LL, c_day_us) ||
+                !b.EmitInstr(
+                    MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, sd1, c_day_us, 0u, ov_fl),
+                    ts1) ||
+                !b.EmitInstr(
+                    MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, sd2, c_day_us, 0u, ov_fl),
+                    ts2) ||
+                !b.EmitInstr(
+                    MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, ts2, ts1, 0u, ov_fl),
+                    diff)) {
+                return false;
+            }
+        } else {
+            uint8_t sr1 = 0u;
+            if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, r1, z), sr1) ||
+                !b.EmitInstr(
+                    MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, r2, sr1, 0u, ov_fl),
+                    diff)) {
+                return false;
+            }
+        }
+        if (us_div == 1LL) {
+            out_reg = diff;
+            return true;
+        }
+        uint8_t c_div = 0u;
+        if (!b.EmitConstI64(us_div, c_div)) return false;
+        return b.EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, diff, c_div),
+                           out_reg);
+    }
+
+    // Complete calendar month/quarter/year/decade/century/millennium units matching
+    // DuckDB 1.3.0 DateSub::MonthOperator + Interval::GetAge (including end-of-month clamping).
+    int64_t month_div = 0LL;
+    if (lu == "month") month_div = 1LL;
+    else if (lu == "quarter") month_div = 3LL;
+    else if (lu == "year" || lu == "isoyear") month_div = 12LL;
+    else if (lu == "decade") month_div = 120LL;
+    else if (lu == "century") month_div = 1200LL;
+    else if (lu == "millennium") month_div = 12000LL;
+    if (month_div == 0LL) {
+        return true;
+    }
+
+    handled = true;
+    uint8_t r1 = 0u, r2 = 0u;
+    if (!b.LowerNode(*fn.children[1], r1) || !b.LowerNode(*fn.children[2], r2)) {
+        return false;
+    }
+    uint8_t y1_raw = 0u, y2_raw = 0u, yo = 0u, is_nf = 0u, c0_s = 0u, s1 = 0u, s2 = 0u;
+    uint8_t swapped = 0u, lo = 0u, hi = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, r1, 0u, 0u, 0u,
+                                   s_aux),
+                     y1_raw) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, r2, 0u, 0u, 0u,
+                                   s_aux),
+                     y2_raw) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, y1_raw, y2_raw), yo) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, yo), is_nf) ||
+        !(sid1 == LogicalTypeId::DATE ? b.EmitConstI32(0, c0_s) : b.EmitConstI64(0LL, c0_s)) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, s_dt, is_nf, c0_s, r1), s1) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, s_dt, is_nf, c0_s, r2), s2) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_BOOL, s1, s2), swapped) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, s_dt, swapped, s2, s1), lo) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, s_dt, swapped, s1, s2), hi)) {
+        return false;
+    }
+
+    uint8_t yl = 0u, yh = 0u, ml = 0u, mh = 0u, dl = 0u, dh = 0u;
+    uint8_t c12 = 0u, dy = 0u, dy12 = 0u, dm = 0u, raw_m = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, lo, 0u, 0u, 0u,
+                                   s_aux),
+                     yl) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, hi, 0u, 0u, 0u,
+                                   s_aux),
+                     yh) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_MONTH, TENZZA_DTYPE_I64, lo, 0u, 0u, 0u,
+                                   s_aux),
+                     ml) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_MONTH, TENZZA_DTYPE_I64, hi, 0u, 0u, 0u,
+                                   s_aux),
+                     mh) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_DAY, TENZZA_DTYPE_I64, lo, 0u, 0u, 0u, s_aux),
+                     dl) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_DAY, TENZZA_DTYPE_I64, hi, 0u, 0u, 0u, s_aux),
+                     dh) ||
+        !b.EmitConstI64(12LL, c12) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, yh, yl), dy) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, dy, c12), dy12) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, mh, ml), dm) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, dy12, dm), raw_m)) {
+        return false;
+    }
+
+    // Check whether hi lies on the last day of its month: EXTRACT_MONTH(hi_day + 1) != mh.
+    uint8_t hi_d = hi;
+    if (sid1 == LogicalTypeId::TIMESTAMP) {
+        if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_DAY, TENZZA_DTYPE_I32, hi, 0u, 0u, 0u,
+                                       static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+                         hi_d)) {
+            return false;
+        }
+    }
+    uint8_t c1_32 = 0u, hi_next_d = 0u, mh_next = 0u, is_hi_last = 0u, not_last = 0u, lt_day = 0u;
+    uint8_t d_borrow = 0u, need_borrow = 0u;
+    if (!b.EmitConstI32(1, c1_32) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I32, hi_d, c1_32), hi_next_d) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_MONTH, TENZZA_DTYPE_I64, hi_next_d, 0u, 0u,
+                                   0u, static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                     mh_next) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_NOT_EQUAL, TENZZA_DTYPE_BOOL, mh_next, mh),
+                     is_hi_last) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_NOT, TENZZA_DTYPE_BOOL, is_hi_last), not_last) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, dh, dl), lt_day) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, not_last, lt_day),
+                     d_borrow)) {
+        return false;
+    }
+
+    if (sid1 == LogicalTypeId::DATE) {
+        need_borrow = d_borrow;
+    } else {
+        uint8_t lo_d64 = 0u, hi_d64 = 0u, c_us_day = 0u, lo_day_us = 0u, hi_day_us = 0u;
+        uint8_t tl = 0u, th = 0u, th_lt_tl = 0u, dl_ge_dh = 0u, t_borrow = 0u;
+        if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_DAY, TENZZA_DTYPE_I64, lo, 0u, 0u, 0u,
+                                       static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+                         lo_d64) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, hi_d, 0u, 0u, 0u,
+                                       static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                         hi_d64) ||
+            !b.EmitConstI64(86400000000LL, c_us_day) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, lo_d64, c_us_day),
+                         lo_day_us) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, hi_d64, c_us_day),
+                         hi_day_us) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, lo, lo_day_us), tl) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, hi, hi_day_us), th) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, th, tl),
+                         th_lt_tl) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, dl, dh),
+                         dl_ge_dh) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, dl_ge_dh, th_lt_tl),
+                         t_borrow) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, t_borrow, d_borrow),
+                         need_borrow)) {
+            return false;
+        }
+    }
+
+    uint8_t c0 = 0u, c1 = 0u, b_val = 0u, m_pos = 0u, m_neg = 0u, months = 0u, null64 = 0u;
+    if (!b.EmitConstI64(0LL, c0) || !b.EmitConstI64(1LL, c1) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, need_borrow, c1, c0),
+                     b_val) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, raw_m, b_val), m_pos) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_NEG, TENZZA_DTYPE_I64, m_pos), m_neg) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, swapped, m_neg, m_pos),
+                     months)) {
+        return false;
+    }
+
+    uint8_t val = months;
+    if (month_div > 1LL) {
+        uint8_t c_mdiv = 0u;
+        if (!b.EmitConstI64(month_div, c_mdiv) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, months, c_mdiv),
+                         val)) {
+            return false;
+        }
+    }
+    if (!b.EmitNullConst(LogicalType::BIGINT, null64)) return false;
+    return b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_nf, null64, val),
+                       out_reg);
+}
+
+bool LowerToTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                            uint8_t &out_reg, bool &handled, bool &used_checked_ovf) {
+    handled = false;
+    used_checked_ovf = false;
+    if (fn.children.size() != 1u || !fn.children[0] ||
+        fn.children[0]->return_type.id() != LogicalTypeId::DOUBLE ||
+        fn.return_type.id() != LogicalTypeId::TIMESTAMP_TZ) {
+        return true;
+    }
+    handled = true;
+    uint8_t sreg = 0u, c1e6 = 0u, prod = 0u;
+    if (!b.LowerNode(*fn.children[0], sreg) || !b.EmitConstF64(1000000.0, c1e6) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_F64, sreg, c1e6), prod)) {
+        return false;
+    }
+    const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+    used_checked_ovf = true;
+    return b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, prod, 0u, 0u, ov_fl,
+                                     static_cast<uint8_t>(TENZZA_DTYPE_F64)),
+                       out_reg);
+}
+
+bool LowerEpochUsNsHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                          bool is_ns, uint8_t &out_reg, bool &handled, bool &used_checked_ovf) {
+    handled = false;
+    used_checked_ovf = false;
+    if (fn.children.size() != 1u || !fn.children[0] ||
+        fn.return_type.id() != LogicalTypeId::BIGINT) {
+        return true;
+    }
+    const LogicalTypeId sid = fn.children[0]->return_type.id();
+    const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+
+    if (sid == LogicalTypeId::TIME) {
+        handled = true;
+        uint8_t x = 0u;
+        if (!b.LowerNode(*fn.children[0], x)) return false;
+        if (!is_ns) {
+            out_reg = x;
+            return true;
+        }
+        uint8_t c1000 = 0u;
+        if (!b.EmitConstI64(1000LL, c1000)) return false;
+        return b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, x, c1000), out_reg);
+    }
+
+    if (sid != LogicalTypeId::DATE && sid != LogicalTypeId::TIMESTAMP &&
+        sid != LogicalTypeId::TIMESTAMP_TZ) {
+        return true;
+    }
+    handled = true;
+    uint8_t x = 0u, y = 0u, z = 0u;
+    const TenzzaDType s_dt = (sid == LogicalTypeId::DATE) ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64;
+    const uint8_t s_aux = static_cast<uint8_t>(s_dt);
+    if (!b.LowerNode(*fn.children[0], x) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, x, 0u, 0u, 0u, s_aux),
+                     y) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, y, y), z)) {
+        return false;
+    }
+
+    if (sid == LogicalTypeId::DATE) {
+        uint8_t d64 = 0u, sd = 0u, c_mul = 0u;
+        used_checked_ovf = true;
+        if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, x, 0u, 0u, 0u,
+                                       static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                         d64) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, d64, z), sd) ||
+            !b.EmitConstI64(is_ns ? 86400000000000LL : 86400000000LL, c_mul)) {
+            return false;
+        }
+        return b.EmitInstr(
+            MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, sd, c_mul, 0u, ov_fl), out_reg);
+    }
+
+    if (!is_ns) {
+        return b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, x, z), out_reg);
+    }
+    used_checked_ovf = true;
+    uint8_t sx = 0u, c1000 = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, x, z), sx) ||
+        !b.EmitConstI64(1000LL, c1000)) {
+        return false;
+    }
+    return b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, sx, c1000, 0u, ov_fl),
+                       out_reg);
+}
+
+bool LowerMakeTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
+                              uint8_t &out_reg, bool &handled, bool &used_checked_ovf) {
+    handled = false;
+    used_checked_ovf = false;
+    if (fn.return_type.id() != LogicalTypeId::TIMESTAMP) {
+        return true;
+    }
+    const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+
+    if (fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::BIGINT) {
+        handled = true;
+        used_checked_ovf = true;
+        uint8_t sreg = 0u, abs_s = 0u, c1 = 0u, abs_p1 = 0u, chk_z = 0u;
+        if (!b.LowerNode(*fn.children[0], sreg) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ABS, TENZZA_DTYPE_I64, sreg, 0u, 0u, ov_fl),
+                         abs_s) ||
+            !b.EmitConstI64(1LL, c1) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, abs_s, c1, 0u, ov_fl),
+                         abs_p1) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, abs_p1, abs_p1),
+                         chk_z)) {
+            return false;
+        }
+        return b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, sreg, chk_z), out_reg);
+    }
+
+    if (fn.children.size() != 6u) {
+        return true;
+    }
+    for (size_t i = 0; i < 6u; ++i) {
+        if (!fn.children[i]) return true;
+    }
+    for (size_t i = 0; i < 5u; ++i) {
+        if (fn.children[i]->return_type.id() != LogicalTypeId::BIGINT) return true;
+    }
+    if (fn.children[5]->return_type.id() != LogicalTypeId::DOUBLE) {
+        return true;
+    }
+
+    handled = true;
+    used_checked_ovf = true;
+    uint8_t yr = 0u, mr = 0u, dr = 0u, hr = 0u, minr = 0u, sr = 0u;
+    if (!b.LowerNode(*fn.children[0], yr) || !b.LowerNode(*fn.children[1], mr) ||
+        !b.LowerNode(*fn.children[2], dr) || !b.LowerNode(*fn.children[3], hr) ||
+        !b.LowerNode(*fn.children[4], minr) || !b.LowerNode(*fn.children[5], sr)) {
+        return false;
+    }
+
+    uint8_t date_r = 0u, d64 = 0u, hm_or = 0u, dhm_or = 0u, dhm_nn = 0u, s_nn = 0u, all_nn = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_MAKE_DATE, TENZZA_DTYPE_I32, yr, mr, dr, ov_fl),
+                     date_r) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, date_r, 0u, 0u, 0u,
+                                   static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                     d64) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, hr, minr), hm_or) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, d64, hm_or), dhm_or) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, dhm_or), dhm_nn) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, sr), s_nn) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, dhm_nn, s_nn), all_nn)) {
+        return false;
+    }
+
+    uint8_t c0 = 0u, c1 = 0u, c24 = 0u, c60 = 0u, c60e6 = 0u, c86400e6 = 0u, c_i64max = 0u;
+    uint8_t c0_f = 0u, c60_f = 0u, c1e6_f = 0u, null_ts = 0u;
+    if (!b.EmitConstI64(0LL, c0) || !b.EmitConstI64(1LL, c1) || !b.EmitConstI64(24LL, c24) ||
+        !b.EmitConstI64(60LL, c60) || !b.EmitConstI64(60000000LL, c60e6) ||
+        !b.EmitConstI64(86400000000LL, c86400e6) ||
+        !b.EmitConstI64(std::numeric_limits<int64_t>::max(), c_i64max) ||
+        !b.EmitConstF64(0.0, c0_f) || !b.EmitConstF64(60.0, c60_f) ||
+        !b.EmitConstF64(1000000.0, c1e6_f) || !b.EmitNullConst(LogicalType::TIMESTAMP, null_ts)) {
+        return false;
+    }
+
+    // Validate time fields per DuckDB Time::IsValidTime:
+    // (0 <= H < 24 && 0 <= M < 60 && 0.0 <= S <= 60.0) || (H == 24 && M == 0 && S == 0.0).
+    uint8_t s_ge0 = 0u, s_le60 = 0u, s_ok = 0u;
+    uint8_t hm_nn = 0u, h_lt24 = 0u, m_lt60 = 0u, hm1 = 0u, hm_ok = 0u, reg_ok = 0u;
+    uint8_t h_eq24 = 0u, m_eq0 = 0u, s_eq0 = 0u, hm24 = 0u, h24_ok = 0u;
+    uint8_t vt = 0u, nvt = 0u, real_bad = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, sr, c0_f),
+                     s_ge0) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, sr, c60_f),
+                     s_le60) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, s_ge0, s_le60), s_ok) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, hm_or, c0),
+                     hm_nn) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, hr, c24), h_lt24) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, minr, c60), m_lt60) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm_nn, h_lt24), hm1) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm1, m_lt60), hm_ok) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm_ok, s_ok), reg_ok) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, hr, c24), h_eq24) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, minr, c0), m_eq0) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, sr, c0_f), s_eq0) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, h_eq24, m_eq0), hm24) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm24, s_eq0), h24_ok) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, reg_ok, h24_ok), vt) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_NOT, TENZZA_DTYPE_BOOL, vt), nvt) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, all_nn, nvt), real_bad)) {
+        return false;
+    }
+
+    uint8_t safe_h = 0u, safe_m = 0u, safe_s = 0u;
+    uint8_t ss_f = 0u, frac = 0u, us_f = 0u, us_rnd = 0u, ss_us_f = 0u, sec_us_f = 0u, sec_us = 0u;
+    uint8_t h60 = 0u, hm = 0u, hm_us = 0u, time_us = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, vt, hr, c0), safe_h) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, vt, minr, c0), safe_m) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_F64, s_ok, sr, c0_f),
+                     safe_s) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_TRUNC, TENZZA_DTYPE_F64, safe_s), ss_f) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_F64, safe_s, ss_f), frac) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_F64, frac, c1e6_f), us_f) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ROUND, TENZZA_DTYPE_F64, us_f, 0xFFu, 0u, 0u, 0u,
+                                   0LL, 0ULL),
+                     us_rnd) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_F64, ss_f, c1e6_f), ss_us_f) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_F64, ss_us_f, us_rnd), sec_us_f) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, sec_us_f, 0u, 0u, 0u,
+                                   static_cast<uint8_t>(TENZZA_DTYPE_F64)),
+                     sec_us) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, safe_h, c60), h60) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, h60, safe_m), hm) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, hm, c60e6), hm_us) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, hm_us, sec_us), time_us)) {
+        return false;
+    }
+
+    uint8_t day_us = 0u, ts0 = 0u, abs_ts = 0u, chk_in = 0u, chk_p1 = 0u, chk_z = 0u, ts_chk = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, d64, c86400e6, 0u, ov_fl),
+                     day_us) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, day_us, time_us, 0u, ov_fl),
+                     ts0) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ABS, TENZZA_DTYPE_I64, ts0, 0u, 0u, ov_fl), abs_ts) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, real_bad, c_i64max,
+                                   abs_ts),
+                     chk_in) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, chk_in, c1, 0u, ov_fl),
+                     chk_p1) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, chk_p1, chk_p1), chk_z) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, ts0, chk_z), ts_chk)) {
+        return false;
+    }
+    return b.EmitInstr(
+        MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, all_nn, ts_chk, null_ts), out_reg);
 }
 
 } // namespace expr_lower_detail
