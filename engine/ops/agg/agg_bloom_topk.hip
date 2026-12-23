@@ -58,8 +58,8 @@ struct A7GroupOrderWithTieBreakLess {
                 va = (p.u64_b[ga] > 0ULL);
                 vb = (p.u64_b[gb] > 0ULL);
                 if (va && vb) {
-                    const uint64_t ka = p.u64_a[ga];
-                    const uint64_t kb = p.u64_a[gb];
+                    const uint64_t ka = CanonicalizeMinMaxOrderKey64(ad.val_col.dtype, p.u64_a[ga]);
+                    const uint64_t kb = CanonicalizeMinMaxOrderKey64(ad.val_col.dtype, p.u64_a[gb]);
                     cmp = (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
                 }
             }
@@ -164,7 +164,7 @@ __device__ inline bool EvalA7PrimaryOrderKey(const GaggAggDesc &ad, const AggSoa
             return true;
         }
         if (p.u64_b[g] == 0ULL) return false;
-        const uint64_t v = p.u64_a[g];
+        const uint64_t v = CanonicalizeMinMaxOrderKey64(ad.val_col.dtype, p.u64_a[g]);
         k0_out = (order_desc != 0u) ? ~v : v;
         return true;
     }

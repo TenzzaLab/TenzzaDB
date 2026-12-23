@@ -281,176 +281,8 @@ __device__ __forceinline__ void ComputeLeftRightSpanDev(const uint8_t *p, uint32
     ComputeSubstringSpanDev(p, len, num_cp - take + 1LL, take, true, rel_off, out_len, range_err);
 }
 
-__device__ __forceinline__ uint32_t DecodeUtf8CodepointDev(const uint8_t *p, uint32_t i,
-                                                           uint32_t len, uint32_t &cp_len_out) {
-    const uint8_t b0 = p[i];
-    if (b0 < 0x80u) {
-        cp_len_out = 1u;
-        return static_cast<uint32_t>(b0);
-    }
-    if ((b0 & 0xE0u) == 0xC0u && i + 1u < len && (p[i + 1u] & 0xC0u) == 0x80u) {
-        cp_len_out = 2u;
-        return ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6u) |
-               static_cast<uint32_t>(p[i + 1u] & 0x3Fu);
-    }
-    if ((b0 & 0xF0u) == 0xE0u && i + 2u < len && (p[i + 1u] & 0xC0u) == 0x80u &&
-        (p[i + 2u] & 0xC0u) == 0x80u) {
-        cp_len_out = 3u;
-        return ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12u) |
-               ((static_cast<uint32_t>(p[i + 1u] & 0x3Fu)) << 6u) |
-               static_cast<uint32_t>(p[i + 2u] & 0x3Fu);
-    }
-    if ((b0 & 0xF8u) == 0xF0u && i + 3u < len && (p[i + 1u] & 0xC0u) == 0x80u &&
-        (p[i + 2u] & 0xC0u) == 0x80u && (p[i + 3u] & 0xC0u) == 0x80u) {
-        cp_len_out = 4u;
-        return ((static_cast<uint32_t>(b0 & 0x07u)) << 18u) |
-               ((static_cast<uint32_t>(p[i + 1u] & 0x3Fu)) << 12u) |
-               ((static_cast<uint32_t>(p[i + 2u] & 0x3Fu)) << 6u) |
-               static_cast<uint32_t>(p[i + 3u] & 0x3Fu);
-    }
-    cp_len_out = 1u;
-    return static_cast<uint32_t>(b0);
-}
-
-// Whitelist verified exhaustively against DuckDB 1.3.0 utf8proc across 0x0000..0x10FFFF:
-// every accepted codepoint falls into one of 4 exact disjoint UAX #29 classes:
-//   1. Safe bases: boundclass in {OTHER, EXTENDED_PICTOGRAPHIC, LV, LVT}, icb == NONE
-//   2. Controls (excl. CR/LF): boundclass == CONTROL, icb == NONE (GB4/GB5 isolates on both sides)
-//   3. CR (0x000D) and LF (0x000A): GB3 keeps CR+LF together, GB4/GB5 isolates otherwise
-//   4. Latin combining marks (0x0300..0x036F): boundclass == EXTEND (GB9 attaches to base/EXTEND)
-// Any other UAX #29 codepoint (Regional Indicators, Hangul Jamo, ZWJ/VS/modifiers, Indic,
-// Semitic/Japanese combining marks, or invalid UTF-8) is flagged for per-row fallback.
-__device__ __forceinline__ bool IsGraphemeControlNoCrlfCpDev(uint32_t cp) {
-    if (cp <= 0x001Fu) return cp != 0x000Au && cp != 0x000Du;
-    if (cp >= 0x007Fu && cp <= 0x009Fu) return true;
-    if (cp == 0x00ADu || cp == 0x200Bu || cp == 0x200Eu || cp == 0x200Fu) return true;
-    if (cp >= 0x2028u && cp <= 0x202Eu) return true;
-    if ((cp >= 0x2060u && cp <= 0x2064u) || (cp >= 0x2066u && cp <= 0x206Fu)) return true;
-    if (cp == 0xFEFFu || (cp >= 0xFFF9u && cp <= 0xFFFBu)) return true;
-    return false;
-}
-
-__device__ __forceinline__ bool IsGraphemeExtendCpDev(uint32_t cp) {
-    return (cp >= 0x0300u && cp <= 0x036Fu);
-}
-
-__device__ __forceinline__ bool IsSafeReverseUtf8CpDev(uint32_t cp) {
-    if (cp <= 0x036Fu) return true; // ASCII + C1 + Latin-1/Ext + 0x00AD + combining 0x0300..0x036F
-    if (cp >= 0x0370u && cp <= 0x052Fu && !(cp >= 0x0483u && cp <= 0x0489u)) return true;
-    if (cp >= 0x0530u && cp <= 0x058Fu) return true; // Armenian
-    if (cp >= 0x05D0u && cp <= 0x05EAu) return true; // Hebrew letters
-    if ((cp >= 0x0620u && cp <= 0x064Au) || (cp >= 0x0660u && cp <= 0x066Fu) ||
-        (cp >= 0x0671u && cp <= 0x06D5u)) {
-        return true; // Arabic letters & digits
-    }
-    if (cp >= 0x10A0u && cp <= 0x10FFu) return true; // Georgian
-    if (cp >= 0x1E00u && cp <= 0x200Bu) return true; // Latin/Greek Ext + spaces + ZWSP
-    if (cp >= 0x200Eu && cp <= 0x20CFu) return true; // Punct + controls + Super/Sub + Currency (€)
-    if (cp >= 0x2100u && cp <= 0x2BFFu) return true; // Symbols, arrows, math, box, dingbats
-    if (cp >= 0x3000u && cp <= 0x3029u) return true;
-    if (cp >= 0x3030u && cp <= 0x3098u) return true;
-    if (cp >= 0x309Bu && cp <= 0x30FFu) return true;
-    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;
-    if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;
-    if (cp >= 0xFB00u && cp <= 0xFB1Du) return true;
-    if (cp >= 0xFB1Fu && cp <= 0xFDFFu) return true;
-    if (cp >= 0xFE10u && cp <= 0xFE1Fu) return true;
-    if (cp >= 0xFE30u && cp <= 0xFEFFu) return true; // incl. BOM U+FEFF
-    if (cp >= 0xFF00u && cp <= 0xFF9Du) return true;
-    if (cp >= 0xFFA0u && cp <= 0xFFFFu) return true; // incl. U+FFFD & interlinear controls
-    if (cp >= 0x1F600u && cp <= 0x1F64Fu) return true;
-    if (cp >= 0x1F680u && cp <= 0x1F6FFu) return true;
-    if (cp >= 0x1F900u && cp <= 0x1F9FFu) return true;
-    return false;
-}
-
-__device__ __forceinline__ bool IsReverseUtf8SupportedDev(const uint8_t *src, uint32_t len) {
-    uint32_t i = 0u;
-    while (i < len && src[i] < 0x80u) {
-        ++i;
-    }
-    if (i == len) return true; // Pure ASCII: byte reversal matches DuckDB StrReverseASCII.
-    // Non-ASCII string: validate strict UTF-8 and verify every codepoint is in safe whitelist.
-    // Note: all ASCII 0x00..0x7F are accepted in IsSafeReverseUtf8CpDev.
-    while (i < len) {
-        const uint8_t b0 = src[i];
-        uint32_t cp = 0u;
-        uint32_t cp_len = 1u;
-        if (b0 < 0x80u) {
-            cp = static_cast<uint32_t>(b0);
-        } else if ((b0 & 0xE0u) == 0xC0u) {
-            if (i + 1u >= len || (src[i + 1u] & 0xC0u) != 0x80u) return false;
-            cp = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6u) |
-                 static_cast<uint32_t>(src[i + 1u] & 0x3Fu);
-            if (cp < 0x80u) return false;
-            cp_len = 2u;
-        } else if ((b0 & 0xF0u) == 0xE0u) {
-            if (i + 2u >= len || (src[i + 1u] & 0xC0u) != 0x80u ||
-                (src[i + 2u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            cp = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12u) |
-                 ((static_cast<uint32_t>(src[i + 1u] & 0x3Fu)) << 6u) |
-                 static_cast<uint32_t>(src[i + 2u] & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-            cp_len = 3u;
-        } else if ((b0 & 0xF8u) == 0xF0u) {
-            if (i + 3u >= len || (src[i + 1u] & 0xC0u) != 0x80u ||
-                (src[i + 2u] & 0xC0u) != 0x80u || (src[i + 3u] & 0xC0u) != 0x80u) {
-                return false;
-            }
-            cp = ((static_cast<uint32_t>(b0 & 0x07u)) << 18u) |
-                 ((static_cast<uint32_t>(src[i + 1u] & 0x3Fu)) << 12u) |
-                 ((static_cast<uint32_t>(src[i + 2u] & 0x3Fu)) << 6u) |
-                 static_cast<uint32_t>(src[i + 3u] & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
-            cp_len = 4u;
-        } else {
-            return false;
-        }
-        if (!IsSafeReverseUtf8CpDev(cp)) return false;
-        i += cp_len;
-    }
-    return true;
-}
-
-__device__ __forceinline__ void ReverseUtf8Dev(const uint8_t *src, uint32_t len, uint8_t *dst) {
-    if (len == 0u) return;
-    bool is_ascii = true;
-    for (uint32_t i = 0u; i < len; ++i) {
-        const uint8_t b = src[i];
-        if (b >= 0x80u) {
-            is_ascii = false;
-            break;
-        }
-        dst[len - 1u - i] = b;
-    }
-    if (is_ascii) return;
-
-    uint32_t i = 0u;
-    while (i < len) {
-        uint32_t cp_len = 1u;
-        const uint32_t cp0 = DecodeUtf8CodepointDev(src, i, len, cp_len);
-        uint32_t end = i + cp_len;
-        if (cp0 == 0x000Du) {
-            if (end < len && src[end] == 0x0Au) end += 1u; // UAX #29 GB3: CR x LF
-        } else if (cp0 != 0x000Au && !IsGraphemeControlNoCrlfCpDev(cp0)) {
-            // UAX #29 GB4 isolates CONTROL/CR/LF from following EXTEND; bases/EXTEND absorb GB9.
-            while (end < len) {
-                uint32_t nlen = 1u;
-                const uint32_t ncp = DecodeUtf8CodepointDev(src, end, len, nlen);
-                if (IsGraphemeExtendCpDev(ncp)) {
-                    end += nlen;
-                    continue;
-                }
-                break;
-            }
-        }
-        const uint32_t clen = end - i;
-        CopyBytesSimple(dst + (len - end), src + i, clen);
-        i = end;
-    }
-}
+// Full-Unicode grapheme reversal & R7 extended dynamic GPU kernels are included
+// below once shared dynamic helpers (DynIntInputDev, DynamicSliceCopyKernel, etc.) are defined.
 
 // ---------------------------------------------------------------------------
 // 1. 2-Column String Predicates & Position (CONTAINS / STRPOS / PREFIX / SUFFIX)
@@ -657,8 +489,20 @@ __global__ void DynamicSliceCopyKernel(ExtStrInputDev src, const uint32_t *__res
     }
 }
 
+} // namespace
+} // namespace tenzza::string::ext
+
+#include "string/string_grapheme_ops.hpp"
+#include "string/string_hash_encode_ops.hpp"
+#include "string/string_glob_ops.hpp"
+#include "string/string_decompress_path_ops.hpp"
+#include "string/string_math_ext_ops.hpp"
+
+namespace tenzza::string::ext {
+namespace {
+
 // ---------------------------------------------------------------------------
-// 3. UTF-8 Aware REVERSE Kernel
+// 3. Full-Unicode Grapheme-Aware REVERSE Kernel
 // ---------------------------------------------------------------------------
 
 template <bool SrcFsst>
@@ -707,21 +551,7 @@ __global__ void DynamicReverseMeasureKernel(ExtStrInputDev src,
                     } else if (sp.is_fsst && slen > static_cast<uint64_t>(kFsstStackBufBytes)) {
                         l_err |= kExtFlagUnsup;
                     } else {
-                        const uint32_t rlen = static_cast<uint32_t>(slen);
-                        bool ok_rev = true;
-                        if (!sp.is_fsst) {
-                            ok_rev = IsReverseUtf8SupportedDev(sp.ptr, rlen);
-                        } else if constexpr (SrcFsst) {
-                            uint8_t sbuf[kFsstStackBufBytes];
-                            const uint32_t dec_len = tenzza::tl::FsstDecompressTo(
-                                sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, sbuf, 0u);
-                            ok_rev = IsReverseUtf8SupportedDev(sbuf, dec_len);
-                        }
-                        if (!ok_rev) {
-                            l_err |= kExtFlagUnsup;
-                        } else {
-                            out_len = rlen;
-                        }
+                        out_len = static_cast<uint32_t>(slen);
                     }
                 }
             }
@@ -755,12 +585,12 @@ __global__ void DynamicReverseCopyKernel(ExtStrInputDev src,
                 if (ReadExtStrRowSpanCachedDev(src, row, cache_src ? &s_src_cache : nullptr, sp)) {
                     uint8_t *dp = dst_chars + dst_offsets[row];
                     if (!sp.is_fsst) {
-                        ReverseUtf8Dev(sp.ptr, len, dp);
+                        r7_grapheme::ReverseGraphemeStringDev(sp.ptr, len, dp);
                     } else if constexpr (SrcFsst) {
                         uint8_t sbuf[kFsstStackBufBytes];
                         const uint32_t dec_len = tenzza::tl::FsstDecompressTo(
                             sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, sbuf, 0u);
-                        ReverseUtf8Dev(sbuf, dec_len, dp);
+                        r7_grapheme::ReverseGraphemeStringDev(sbuf, dec_len, dp);
                     }
                 }
             }
@@ -798,18 +628,6 @@ __global__ void DynamicReverseUnsupMaskKernel(ExtStrInputDev src,
                         l_ovf = 1u;
                     } else if (sp.is_fsst && slen > static_cast<uint64_t>(kFsstStackBufBytes)) {
                         unsup = 1u;
-                    } else {
-                        const uint32_t rlen = static_cast<uint32_t>(slen);
-                        bool ok_rev = true;
-                        if (!sp.is_fsst) {
-                            ok_rev = IsReverseUtf8SupportedDev(sp.ptr, rlen);
-                        } else if constexpr (SrcFsst) {
-                            uint8_t sbuf[kFsstStackBufBytes];
-                            const uint32_t dec_len = tenzza::tl::FsstDecompressTo(
-                                sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, sbuf, 0u);
-                            ok_rev = IsReverseUtf8SupportedDev(sbuf, dec_len);
-                        }
-                        if (!ok_rev) unsup = 1u;
                     }
                 }
             }
@@ -1145,6 +963,37 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
         }
         dst_out->row_count = nrows;
         return TENZZA_STRING_OK;
+    }
+    if (mode >= TENZZA_STR_DYN_LENGTH_GRAPHEME) {
+        if (mode <= TENZZA_STR_DYN_SUBSTRING_GRAPHEME) {
+            return r7_grapheme::EvalGraphemeOpsHost(inputs, num_inputs, mode, sep_is_null,
+                                                    dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_DECOMPRESS_STRING || mode == TENZZA_STR_DYN_PARSE_PATH ||
+            mode == TENZZA_STR_DYN_STRIP_ACCENTS || mode == TENZZA_STR_DYN_STRPTIME) {
+            return r7_decomp_path::EvalDecompPathAccentsStrptimeHost(
+                inputs, num_inputs, mode, h_sep_or_null, sep_len, sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_GLOB || mode == TENZZA_STR_DYN_SPLIT_LENGTH ||
+            mode == TENZZA_STR_DYN_SPLIT_CONTAINS || mode == TENZZA_STR_DYN_SPLIT_EXTRACT ||
+            mode == TENZZA_STR_DYN_CONCAT_WS_DYN || mode == TENZZA_STR_DYN_GREATEST_LEAST_STR) {
+            return r7_glob_split::EvalGlobSplitConcatOpsHost(inputs, num_inputs, mode, sep_len,
+                                                             sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_HASH_MULTI || mode == TENZZA_STR_DYN_SHA256 ||
+            mode == TENZZA_STR_DYN_MD5_NUMBER || mode == TENZZA_STR_DYN_HEX ||
+            mode == TENZZA_STR_DYN_UNHEX || mode == TENZZA_STR_DYN_BASE64_ENC ||
+            mode == TENZZA_STR_DYN_BASE64_DEC || mode == TENZZA_STR_DYN_BIN ||
+            mode == TENZZA_STR_DYN_URL_ENCODE || mode == TENZZA_STR_DYN_URL_DECODE ||
+            mode == TENZZA_STR_DYN_DECODE_UTF8) {
+            return r7_hash_enc::EvalHashAndEncodeOpsHost(inputs, num_inputs, mode, h_sep_or_null,
+                                                         sep_len, sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_MATH_EXT) {
+            return r7_math_ext::EvalMathExtOpsHost(inputs, num_inputs, h_sep_or_null, sep_len,
+                                                   sep_is_null, dst_out, device_id);
+        }
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     }
     if (mode >= TENZZA_STR_DYN_LIKE_2COL) {
         return EvalDynamicScalarStringOpHost(inputs, num_inputs, mode, h_sep_or_null, sep_len,

@@ -357,13 +357,20 @@ bool ExprLoweringBuilder::LowerExtendedDateTrunc(const Expression &arg, const st
                                                  const LogicalType &ret_type, uint8_t &out_reg,
                                                  bool &handled) {
     handled = false;
-    if (unit != "microsecond" && unit != "millisecond" &&
-        unit != "decade" && unit != "century" && unit != "millennium") {
+    const bool is_sub_sec = (unit == "microsecond" || unit == "millisecond");
+    const bool is_alias_sec = (unit == "epoch");
+    const bool is_alias_day =
+        (unit == "dow" || unit == "isodow" || unit == "doy" || unit == "julian");
+    const bool is_alias_week = (unit == "yearweek");
+    const bool is_isoyear = (unit == "isoyear");
+    const bool is_multi_year = (unit == "decade" || unit == "century" || unit == "millennium");
+    if (!is_sub_sec && !is_alias_sec && !is_alias_day && !is_alias_week && !is_isoyear &&
+        !is_multi_year) {
         return true;
     }
     const LogicalTypeId sid = arg.return_type.id();
     const LogicalTypeId rid = ret_type.id();
-    if (unit == "microsecond" || unit == "millisecond") {
+    if (is_sub_sec) {
         const bool same_ts =
             ((sid == LogicalTypeId::TIMESTAMP && rid == LogicalTypeId::TIMESTAMP) ||
              (sid == LogicalTypeId::TIMESTAMP_TZ && rid == LogicalTypeId::TIMESTAMP_TZ));
@@ -409,32 +416,98 @@ bool ExprLoweringBuilder::LowerExtendedDateTrunc(const Expression &arg, const st
                          out_reg);
     }
 
+    if (is_alias_sec) {
+        if ((sid != LogicalTypeId::DATE && sid != LogicalTypeId::TIMESTAMP) ||
+            rid != LogicalTypeId::TIMESTAMP) {
+            return true;
+        }
+        handled = true;
+        uint8_t creg = 0u;
+        if (!LowerNode(arg, creg)) return false;
+        if (sid == LogicalTypeId::DATE) {
+            out.has_checked_overflow = true;
+            return EmitCheckedDateToTimestampCastTemporal(*this, creg, out_reg);
+        }
+        return EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_SECOND, TENZZA_DTYPE_I64, creg, 0u,
+                                       0u, 0u, static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+                         out_reg);
+    }
+
     if ((sid != LogicalTypeId::DATE && sid != LogicalTypeId::TIMESTAMP) ||
         (rid != LogicalTypeId::DATE && rid != LogicalTypeId::TIMESTAMP)) {
         return true;
     }
+
+    if (is_alias_day || is_alias_week) {
+        handled = true;
+        uint8_t creg = 0u;
+        if (!LowerNode(arg, creg)) return false;
+        const uint8_t src_aux =
+            static_cast<uint8_t>((sid == LogicalTypeId::DATE) ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64);
+        const TenzzaExprOp op =
+            is_alias_week ? TENZZA_EOP_DATE_TRUNC_WEEK : TENZZA_EOP_DATE_TRUNC_DAY;
+        if (rid == LogicalTypeId::DATE) {
+            if (is_alias_day && sid == LogicalTypeId::DATE) {
+                out_reg = creg;
+                return true;
+            }
+            return EmitInstr(MakeExprInstr(op, TENZZA_DTYPE_I32, creg, 0u, 0u, 0u, src_aux),
+                             out_reg);
+        }
+        uint8_t days_reg = creg;
+        if (sid == LogicalTypeId::TIMESTAMP || is_alias_week) {
+            if (!EmitInstr(MakeExprInstr(op, TENZZA_DTYPE_I32, creg, 0u, 0u, 0u, src_aux),
+                           days_reg)) {
+                return false;
+            }
+        }
+        out.has_checked_overflow = true;
+        return EmitCheckedDateToTimestampCastTemporal(*this, days_reg, out_reg);
+    }
+
     handled = true;
-    const int64_t div = (unit == "decade") ? 10LL : ((unit == "century") ? 100LL : 1000LL);
     const uint8_t src_aux =
         static_cast<uint8_t>((sid == LogicalTypeId::DATE) ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64);
-    uint8_t creg = 0u, y = 0u, is_nf = 0u, c1970 = 0u, safe_y = 0u;
-    uint8_t cD = 0u, q = 0u, ty = 0u, c1 = 0u, d_res = 0u;
-    if (!LowerNode(arg, creg) ||
-        !EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, creg, 0u, 0u, 0u,
-                                 src_aux),
-                   y) ||
-        !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, y), is_nf) ||
-        !EmitConstI64(1970LL, c1970) ||
-        !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_nf, c1970, y),
-                   safe_y) ||
-        !EmitConstI64(div, cD) ||
-        !EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, safe_y, cD), q) ||
-        !EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, q, cD), ty) ||
-        !EmitConstI64(1LL, c1) ||
-        !EmitInstr(MakeExprInstr(TENZZA_EOP_MAKE_DATE, TENZZA_DTYPE_I32, ty, c1, c1,
-                                 static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW)),
-                   d_res)) {
-        return false;
+    uint8_t creg = 0u, is_nf = 0u, d_res = 0u;
+    if (is_isoyear) {
+        uint8_t iy = 0u, c1970 = 0u, safe_iy = 0u, c1 = 0u, c4 = 0u, jan4 = 0u;
+        bool iy_handled = false;
+        if (!LowerNode(arg, creg) ||
+            !LowerExtendedExtract(arg, "isoyear", LogicalType::BIGINT, iy, iy_handled) ||
+            !iy_handled ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, iy), is_nf) ||
+            !EmitConstI64(1970LL, c1970) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_nf, c1970, iy),
+                       safe_iy) ||
+            !EmitConstI64(1LL, c1) || !EmitConstI64(4LL, c4) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_MAKE_DATE, TENZZA_DTYPE_I32, safe_iy, c1, c4,
+                                     static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW)),
+                       jan4) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_WEEK, TENZZA_DTYPE_I32, jan4, 0u, 0u, 0u,
+                                     static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                       d_res)) {
+            return false;
+        }
+    } else {
+        const int64_t div = (unit == "decade") ? 10LL : ((unit == "century") ? 100LL : 1000LL);
+        uint8_t y = 0u, c1970 = 0u, safe_y = 0u, cD = 0u, q = 0u, ty = 0u, c1 = 0u;
+        if (!LowerNode(arg, creg) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, creg, 0u, 0u, 0u,
+                                     src_aux),
+                       y) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, y), is_nf) ||
+            !EmitConstI64(1970LL, c1970) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_nf, c1970, y),
+                       safe_y) ||
+            !EmitConstI64(div, cD) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, safe_y, cD), q) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, q, cD), ty) ||
+            !EmitConstI64(1LL, c1) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_MAKE_DATE, TENZZA_DTYPE_I32, ty, c1, c1,
+                                     static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW)),
+                       d_res)) {
+            return false;
+        }
     }
     out.has_checked_overflow = true;
     if (rid == LogicalTypeId::DATE) {
@@ -514,7 +587,9 @@ bool ExprLoweringBuilder::LowerTimeBucket(const BoundFunctionExpression &fn, uin
     }
     const LogicalTypeId sid = fn.children[1]->return_type.id();
     const LogicalTypeId rid = fn.return_type.id();
-    if ((sid != LogicalTypeId::DATE && sid != LogicalTypeId::TIMESTAMP) || rid != sid) {
+    if ((sid != LogicalTypeId::DATE && sid != LogicalTypeId::TIMESTAMP &&
+         sid != LogicalTypeId::TIMESTAMP_TZ) ||
+        rid != sid) {
         return true;
     }
     bool iv_null = false;

@@ -1197,6 +1197,36 @@ DeviceColumn EncodeNativeNestedSortKeyOnGpu(const DeviceColumn &src, int32_t dev
                                     device_id);
     }
 
+    // Engine nested_encode_sort_key operates on physical TenzzaDType (I128/I64) without
+    // LogicalTypeId metadata, so nested INTERVAL (normalized) or TIME_TZ (UTC-ordered)
+    // leaves must use DuckDB's exact reversible CreateSortKeyWithValidity encoder.
+    struct TemporalLeafCheck {
+        static bool HasTemporalKeyLeaf(const LogicalType &t) {
+            switch (t.id()) {
+            case LogicalTypeId::INTERVAL:
+            case LogicalTypeId::TIME_TZ:
+                return true;
+            case LogicalTypeId::LIST:
+            case LogicalTypeId::MAP:
+                return HasTemporalKeyLeaf(ListType::GetChildType(t));
+            case LogicalTypeId::ARRAY:
+                return HasTemporalKeyLeaf(ArrayType::GetChildType(t));
+            case LogicalTypeId::STRUCT: {
+                const auto &fields = StructType::GetChildTypes(t);
+                for (size_t i = 0u; i < fields.size(); ++i) {
+                    if (HasTemporalKeyLeaf(fields[i].second)) return true;
+                }
+                return false;
+            }
+            default:
+                return false;
+            }
+        }
+    };
+    if (TemporalLeafCheck::HasTemporalKeyLeaf(src.logical_type)) {
+        return EncodeNativeNestedSortKeyFallbackHost(src, device_id);
+    }
+
     const PrimitivesApiTable &api = RequirePrimApi();
     if (api.nested_encode_sort_key != nullptr) {
         const TenzzaColumnView base_src_view = src.MakeViewAllowIndexed();

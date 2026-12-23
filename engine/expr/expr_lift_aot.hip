@@ -422,8 +422,15 @@ __device__ inline void EvalCompactProgramRow(const TenzzaExprProgramDesc &prog,
             set_r(d, ok ? LoadColRefToReg(col, row) : 0ULL, static_cast<uint8_t>(col.dtype), ok);
         } else if (op == TENZZA_EOP_CONSTANT) {
             if (ins.flags & kFlagConstNull) set_r(d, 0ULL, rt, false);
-            else if (rt == TENZZA_DTYPE_F32) set_r(d, DoubleToReg(tenzza::runtime::semantics::BitsToDouble(static_cast<uint64_t>(ins.imm_i64)), rt), rt, true);
-            else set_r(d, static_cast<uint64_t>(ins.imm_i64), rt, true);
+            else if (rt == TENZZA_DTYPE_F32) {
+                const uint64_t raw = static_cast<uint64_t>(ins.imm_i64);
+                const uint32_t fbits =
+                    ((raw >> 32u) == 0ULL)
+                        ? static_cast<uint32_t>(raw)
+                        : tenzza::runtime::semantics::FloatToBits(
+                              static_cast<float>(tenzza::runtime::semantics::BitsToDouble(raw)));
+                set_r(d, static_cast<uint64_t>(fbits), rt, true);
+            } else set_r(d, static_cast<uint64_t>(ins.imm_i64), rt, true);
         } else if (op == TENZZA_EOP_REFERENCE) {
             set_r(d, regs[s0], rtype[s0], get_v(s0));
         } else if ((op >= TENZZA_EOP_ADD && op <= TENZZA_EOP_DIVIDE) || op == TENZZA_EOP_INT_DIV || op == TENZZA_EOP_MOD ||
@@ -446,8 +453,18 @@ __device__ inline void EvalCompactProgramRow(const TenzzaExprProgramDesc &prog,
         } else if (op == TENZZA_EOP_NEG || op == TENZZA_EOP_ABS) {
             if (!get_v(s0)) set_r(d, 0ULL, rt, false);
             else if (IsFloatDType(rt) || IsFloatDType(rtype[s0])) {
-                const double a = RegToDouble(regs[s0], rtype[s0]);
-                set_r(d, DoubleToReg((op == TENZZA_EOP_NEG || a < 0.0) ? -a : a, rt), rt, true);
+                if (rt == TENZZA_DTYPE_F32 && rtype[s0] == TENZZA_DTYPE_F32) {
+                    const uint32_t fb = static_cast<uint32_t>(regs[s0]);
+                    const uint32_t res_fb =
+                        (op == TENZZA_EOP_NEG)
+                            ? tenzza::runtime::semantics::FloatToBits(
+                                  -tenzza::runtime::semantics::BitsToFloat(fb))
+                            : (fb & 0x7FFFFFFFu);
+                    set_r(d, static_cast<uint64_t>(res_fb), rt, true);
+                } else {
+                    const double a = RegToDouble(regs[s0], rtype[s0]);
+                    set_r(d, DoubleToReg((op == TENZZA_EOP_NEG) ? -a : fabs(a), rt), rt, true);
+                }
             } else {
                 const int64_t a = RegToI64(regs[s0], rtype[s0]);
                 int64_t r = a; bool ok_a = true;

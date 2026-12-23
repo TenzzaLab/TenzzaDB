@@ -58,6 +58,8 @@ bool NeedsCheckedWideAccumulation(const LogicalType &type) {
 // in one expression program. Every leaf still needs a valid lowering.
 bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOptions &opts) {
     if (expr.IsVolatile() || expr.HasSubquery() || expr.HasParameter()) return false;
+    std::string bad_coll;
+    if (HasNonBinaryVarcharCollationInType(expr.return_type, bad_coll)) return false;
     if (ExprProgramLowerer::LowerExpression(expr, opts).ok) return true;
     switch (expr.GetExpressionClass()) {
     case ExpressionClass::BOUND_CASE: {
@@ -127,24 +129,43 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
             name == "least" || name == "greatest" || name == "date_part" ||
             name == "datepart" || name == "extract" || name == "date_trunc" ||
             name == "datetrunc" || name == "year" || name == "quarter" ||
-            name == "month" || name == "day" || name == "hour" || name == "minute" ||
-            name == "second" || name == "millisecond" || name == "microsecond" ||
-            name == "dow" || name == "isodow" || name == "doy" || name == "week" ||
+            name == "month" || name == "day" || name == "dayofmonth" ||
+            name == "hour" || name == "minute" || name == "second" ||
+            name == "millisecond" || name == "microsecond" || name == "nanosecond" ||
+            name == "dow" || name == "dayofweek" || name == "isodow" ||
+            name == "doy" || name == "dayofyear" || name == "week" ||
             name == "weekday" || name == "weekofyear" || name == "isoyear" ||
             name == "yearweek" || name == "decade" || name == "century" ||
             name == "millennium" || name == "era" || name == "julian" ||
-            name == "epoch" || name == "epoch_ms" || name == "date_diff" ||
-            name == "datediff" || name == "date_sub" || name == "datesub" ||
-            name == "strftime" || name == "make_date" || name == "last_day" ||
-            name == "time_bucket" || name == "+" || name == "-" || name == "*" ||
-            name == "/" || name == "%" || name == "&" || name == "|" || name == "^" ||
-            name == "add" || name == "subtract" || name == "multiply" ||
-            name == "divide" || name == "mod" || name == "negate" || name == "abs" ||
-            name == "sign" || name == "ceil" || name == "ceiling" || name == "floor" ||
+            name == "epoch" || name == "epoch_ms" || name == "epoch_us" ||
+            name == "epoch_ns" || name == "date_diff" || name == "datediff" ||
+            name == "date_sub" || name == "datesub" || name == "strftime" ||
+            name == "strptime" || name == "try_strptime" || name == "make_date" ||
+            name == "make_timestamp" || name == "make_timestamp_ns" ||
+            name == "make_timestamptz" || name == "make_time" ||
+            name == "to_timestamp" || name == "last_day" || name == "time_bucket" ||
+            name == "age" || name == "timezone" || name == "dayname" ||
+            name == "monthname" || name == "normalized_interval" ||
+            name == "timetz_byte_comparable" || name == "to_years" ||
+            name == "to_months" || name == "to_days" || name == "to_hours" ||
+            name == "to_minutes" || name == "to_seconds" ||
+            name == "to_milliseconds" || name == "to_microseconds" ||
+            name == "to_weeks" || name == "to_quarters" || name == "to_decades" ||
+            name == "to_centuries" || name == "to_millennia" ||
+            name == "+" || name == "-" || name == "*" || name == "/" || name == "//" ||
+            name == "%" || name == "&" || name == "|" || name == "^" || name == "**" ||
+            name == "#" || name == "<<" || name == ">>" || name == "~" || name == "@" ||
+            name == "xor" || name == "bit_count" || name == "add" ||
+            name == "subtract" || name == "multiply" || name == "divide" ||
+            name == "mod" || name == "negate" || name == "abs" || name == "sign" ||
+            name == "ceil" || name == "ceiling" || name == "floor" ||
             name == "round" || name == "trunc" || name == "sqrt" || name == "ln" ||
             name == "log" || name == "log10" || name == "log2" || name == "exp" ||
             name == "pow" || name == "power" || name == "isfinite" || name == "isinf" ||
-            name == "isnan") {
+            name == "isnan" || name == "len" || name == "ord" || name == "ascii" ||
+            name == "unicode" || name == "split_part" || name == "instr" ||
+            name == "strpos" || name == "position" || name == "starts_with" ||
+            name == "ends_with") {
             if (name == "time_bucket" && (fn.children.size() == 2u || fn.children.size() == 3u) &&
                 fn.children[0] && fn.children[1] &&
                 fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
@@ -160,7 +181,8 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
             if ((name == "+" || name == "-") && fn.children.size() == 2u && fn.children[0] &&
                 fn.children[1] &&
                 (fn.return_type.id() == LogicalTypeId::DATE ||
-                 fn.return_type.id() == LogicalTypeId::TIMESTAMP)) {
+                 fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
+                 fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ)) {
                 if (fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
                     fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL) {
                     return CanEvaluateAggregateFilterTree(*fn.children[0], opts);
@@ -913,7 +935,13 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         const LogicalTypeId result_id = agg_expr.return_type.id();
         if (result_id == LogicalTypeId::TIME || result_id == LogicalTypeId::TIMESTAMP ||
             result_id == LogicalTypeId::TIMESTAMP_TZ) {
-            if (input.id() != result_id) {
+            const bool ok_ts_unit =
+                (input.id() == result_id) ||
+                (result_id == LogicalTypeId::TIMESTAMP &&
+                 (input.id() == LogicalTypeId::TIMESTAMP_SEC ||
+                  input.id() == LogicalTypeId::TIMESTAMP_MS ||
+                  input.id() == LogicalTypeId::TIMESTAMP_NS));
+            if (!ok_ts_unit) {
                 out_item.fail_reason = "temporal AVG requires an input bound to the output time unit";
                 return false;
             }
@@ -1131,7 +1159,12 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.fail_reason = "quantile/median aggregate missing input expression";
             return false;
         }
-        if (ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding()) {
+        const LogicalTypeId q_in_id = agg_expr.children[0]->return_type.id();
+        const bool allow_temporal_q_key =
+            (lname != "quantile_cont") &&
+            (q_in_id == LogicalTypeId::INTERVAL || q_in_id == LogicalTypeId::TIME_TZ);
+        if (ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding() &&
+            !allow_temporal_q_key) {
             out_item.fail_reason = "quantile requires a supported native value domain";
             return false;
         }
@@ -1144,14 +1177,18 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                      ((in_t.IsIntegral() && in_t.id() != LogicalTypeId::HUGEINT &&
                        in_t.id() != LogicalTypeId::UHUGEINT) ||
                       in_t.id() == LogicalTypeId::DOUBLE));
+                const bool is_sub_ts = (in_t.id() == LogicalTypeId::TIMESTAMP_SEC ||
+                                        in_t.id() == LogicalTypeId::TIMESTAMP_MS ||
+                                        in_t.id() == LogicalTypeId::TIMESTAMP_NS);
                 const bool ok_typed_list =
                     (child_ret == in_t &&
                      (in_t.id() == LogicalTypeId::DECIMAL || in_t.id() == LogicalTypeId::FLOAT ||
                       in_t.id() == LogicalTypeId::DATE || in_t.id() == LogicalTypeId::TIME ||
                       in_t.id() == LogicalTypeId::TIMESTAMP ||
-                      in_t.id() == LogicalTypeId::TIMESTAMP_TZ ||
+                      in_t.id() == LogicalTypeId::TIMESTAMP_TZ || is_sub_ts ||
                       in_t.id() == LogicalTypeId::HUGEINT)) ||
-                    (in_t.id() == LogicalTypeId::DATE && child_ret.id() == LogicalTypeId::TIMESTAMP);
+                    ((in_t.id() == LogicalTypeId::DATE || is_sub_ts) &&
+                     child_ret.id() == LogicalTypeId::TIMESTAMP);
                 if (!ok_f64_list && !ok_typed_list) {
                     out_item.fail_reason =
                         "multi-point quantile_cont unsupported for " + in_t.ToString() +

@@ -428,37 +428,19 @@ def test_date_trunc_grouped_full_sparse_and_string_composite_gpu(
         oracle.close()
 
 
-@pytest.mark.parametrize("bad_unit", ["isoyear", "epoch", "julian", "yearweek"])
+@pytest.mark.parametrize("unit", ["isoyear", "epoch", "julian", "yearweek"])
 def test_date_trunc_unsupported_units_fail_closed(
-    date_trunc_db_path: Path, bad_unit: str
+    date_trunc_db_path: Path, unit: str
 ) -> None:
-    """AC-4.2 fail-closed: unsupported units fall back cleanly in auto and error in mode='gpu'."""
+    """R7 closure: isoyear/epoch/julian/yearweek now execute natively on GPU with exact parity."""
 
     oracle = _open_pure_oracle(date_trunc_db_path)
     queries = [
-        f"SELECT DATE_TRUNC('{bad_unit}', ts) FROM t_edge LIMIT 5",
-        f"SELECT id, DATE_TRUNC('{bad_unit}', ts) FROM t_edge ORDER BY id",
-        f"SELECT DATE_TRUNC('{bad_unit}', ts), COUNT(*) FROM t_edge GROUP BY 1 ORDER BY 1 ASC NULLS LAST LIMIT 20",
+        f"SELECT DATE_TRUNC('{unit}', ts) FROM t_edge LIMIT 5",
+        f"SELECT id, DATE_TRUNC('{unit}', ts) FROM t_edge ORDER BY id",
+        f"SELECT DATE_TRUNC('{unit}', ts), COUNT(*) FROM t_edge GROUP BY 1 ORDER BY 1 ASC NULLS LAST LIMIT 20",
     ]
     try:
-        # In mode='auto', unsupported units must fall back cleanly to DuckDB with exact parity.
-        with tenzza.connect(
-            date_trunc_db_path,
-            mode="auto",
-            device=_GPU_DEVICE,
-            require_native=False,
-            read_only=True,
-        ) as auto_conn:
-            for sql in queries:
-                expected = oracle.execute(sql).fetchall()
-                actual = auto_conn.execute(sql).fetchall()
-                st = tenzza.status(auto_conn)
-                assert st.get("selected_engine") == "duckdb", (
-                    f"Expected clean DuckDB fallback in mode='auto' for {sql}, got {st!r}"
-                )
-                _assert_exact_rows_and_types(actual, expected, sql)
-
-        # In mode='gpu' with require_native=True, unsupported units must fail closed cleanly.
         with tenzza.connect(
             date_trunc_db_path,
             mode="gpu",
@@ -467,8 +449,14 @@ def test_date_trunc_unsupported_units_fail_closed(
             read_only=True,
         ) as gpu_conn:
             for sql in queries:
-                with pytest.raises(duckdb.Error):
-                    gpu_conn.execute(sql).fetchall()
+                expected = oracle.execute(sql).fetchall()
+                actual = gpu_conn.execute(sql).fetchall()
+                st = tenzza.status(gpu_conn)
+                assert st.get("selected_engine") == "tenzza", (
+                    f"Expected native GPU execution for {sql}, got {st!r}"
+                )
+                assert int(st.get("cpu_fallback_executions", 0)) == 0
+                _assert_exact_rows_and_types(actual, expected, sql)
     finally:
         oracle.close()
 

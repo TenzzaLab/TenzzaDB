@@ -5,6 +5,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/func_alias_canonical.hpp"
 #include "planner/scalar_value.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -1215,7 +1216,7 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
                         "function requires a typed argument");
         }
-        const std::string flname = StringUtil::Lower(fn.function.name);
+        const std::string flname = CanonicalizeDuckDbFuncName(fn.function.name);
         // EPOCH_MS(TIMESTAMP|TIMESTAMP_TZ|DATE|TIME) -> BIGINT (+/-infinity -> NULL).
         if (flname == "epoch_ms" && fn.children.size() == 1u && fn.children[0] &&
             fn.return_type.id() == LogicalTypeId::BIGINT) {

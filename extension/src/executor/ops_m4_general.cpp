@@ -12,8 +12,11 @@
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/cancel_bridge.hpp"
+#include "executor/composite_keys.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/ops_m4_temporal_helpers.hpp"
 #include "executor/ops_relational_ext.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_program_lowerer.hpp"
@@ -668,11 +671,17 @@ DeviceBuffer ComputePerRowGroupIdsOnGpu(ExecRuntimeState &state,
         DeviceColumn bk = ShareColumn(unique_key_cols[k]);
         if (pk.IsNativeNested()) {
             pk = EncodeNativeNestedSortKeyOnGpu(pk, state.device_id);
+        } else if (pk.logical_type.id() == LogicalTypeId::INTERVAL ||
+                   pk.logical_type.id() == LogicalTypeId::TIME_TZ) {
+            pk = MakeTemporalComparisonKey(state, pk);
         } else if (pk.IsStoreRef() || pk.IsTransientDict()) {
             EnsureFlatOnGpu(pk, state.device_id);
         }
         if (bk.IsNativeNested()) {
             bk = EncodeNativeNestedSortKeyOnGpu(bk, state.device_id);
+        } else if (bk.logical_type.id() == LogicalTypeId::INTERVAL ||
+                   bk.logical_type.id() == LogicalTypeId::TIME_TZ) {
+            bk = MakeTemporalComparisonKey(state, bk);
         } else if (bk.IsStoreRef() || bk.IsTransientDict()) {
             EnsureFlatOnGpu(bk, state.device_id);
         }
@@ -1382,6 +1391,9 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
             EvaluateExprOnGpu(state, input, *wexpr.partitions[p], ExprLoweringSite::GROUP_BY_KEY);
         if (pcol.IsNativeNested()) {
             pcol = EncodeNativeNestedSortKeyOnGpu(pcol, state.device_id);
+        } else if (pcol.logical_type.id() == LogicalTypeId::INTERVAL ||
+                   pcol.logical_type.id() == LogicalTypeId::TIME_TZ) {
+            pcol = MakeTemporalComparisonKey(state, pcol);
         } else if (pcol.IsStoreRef() || pcol.IsTransientDict()) {
             EnsureFlatOnGpu(pcol, state.device_id);
         }
@@ -1395,6 +1407,9 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
             state, input, *wexpr.orders[o].expression, ExprLoweringSite::PROJECTION);
         if (ocol.IsNativeNested()) {
             ocol = EncodeNativeNestedSortKeyOnGpu(ocol, state.device_id);
+        } else if (ocol.logical_type.id() == LogicalTypeId::INTERVAL ||
+                   ocol.logical_type.id() == LogicalTypeId::TIME_TZ) {
+            ocol = MakeTemporalComparisonKey(state, ocol);
         } else if (ocol.IsStoreRef() || ocol.IsTransientDict()) {
             EnsureFlatOnGpu(ocol, state.device_id);
         }
@@ -1425,7 +1440,8 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
             (func_kind == TENZZA_WIN_FIRST_VALUE || func_kind == TENZZA_WIN_LAST_VALUE ||
              func_kind == TENZZA_WIN_MIN || func_kind == TENZZA_WIN_MAX ||
              func_kind == TENZZA_WIN_SUM_I128 || func_kind == TENZZA_WIN_SUM_F64 ||
-             func_kind == TENZZA_WIN_AVG)) {
+             func_kind == TENZZA_WIN_AVG || func_kind == TENZZA_WIN_AVG_TIME_TZ ||
+             func_kind == TENZZA_WIN_AVG_INTERVAL)) {
             state.RecordVariant("window.general_t1", "window_general_t1");
             return MakeAllNullColumnOnGpu(wexpr.return_type, input.row_count, state.device_id);
         }
@@ -1448,30 +1464,68 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
 
         if (func_kind == TENZZA_WIN_LAG || func_kind == TENZZA_WIN_LEAD) {
             spec.lag_lead_offset = 1LL;
+            bool use_row_id_lag_lead = false;
+            DeviceColumn dyn_off_col;
             if (wexpr.offset_expr) {
                 bool off_null = false;
                 int64_t off_val = 1LL;
                 if (!TryExtractConstInt64Local(state.exec_ctx.client, *wexpr.offset_expr, off_null,
                                                off_val)) {
-                    throw NotImplementedException(
-                        "Dynamic LAG/LEAD offset with IGNORE NULLS is unsupported on GPU");
-                }
-                if (off_null) {
+                    dyn_off_col = EvaluateExprOnGpu(state, input, *wexpr.offset_expr,
+                                                    ExprLoweringSite::PROJECTION);
+                    if (dyn_off_col.logical_type != LogicalType::BIGINT) {
+                        dyn_off_col = CastColumnOnGpu(state, dyn_off_col, LogicalType::BIGINT);
+                    }
+                    EnsureFlatOnGpu(dyn_off_col, state.device_id);
+                    use_row_id_lag_lead = true;
+                } else if (off_null) {
                     state.RecordVariant("window.general_t1", "window_general_t1");
                     return MakeAllNullColumnOnGpu(wexpr.return_type, input.row_count,
                                                   state.device_id);
+                } else {
+                    spec.lag_lead_offset = off_val;
                 }
-                spec.lag_lead_offset = off_val;
             }
-            if (wexpr.default_expr) {
+            if (!use_row_id_lag_lead && wexpr.default_expr) {
                 int64_t def_bits = 0LL;
-                if (val_dtype != TENZZA_DTYPE_VARCHAR &&
-                    TryExtractWindowDefaultBitsM4(*wexpr.default_expr, val_ltype, val_dtype,
-                                                  def_bits)) {
-                    spec.has_default_value = 1u;
-                    spec.default_i64_or_bits = def_bits;
+                const bool def_is_null =
+                    wexpr.default_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                    wexpr.default_expr->Cast<BoundConstantExpression>().value.IsNull();
+                if (!def_is_null) {
+                    if (val_dtype != TENZZA_DTYPE_VARCHAR && !vcol.IsNativeNested() &&
+                        TryExtractWindowDefaultBitsM4(*wexpr.default_expr, val_ltype, val_dtype,
+                                                      def_bits)) {
+                        spec.has_default_value = 1u;
+                        spec.default_i64_or_bits = def_bits;
+                    } else {
+                        dyn_off_col = MakeConstantColumnOnGpu(
+                            Value::BIGINT(spec.lag_lead_offset), LogicalType::BIGINT,
+                            input.row_count, state.device_id);
+                        use_row_id_lag_lead = true;
+                    }
                 }
             }
+            if (use_row_id_lag_lead) {
+                func_kind = (func_kind == TENZZA_WIN_LAG) ? TENZZA_WIN_LAG_ROW_ID
+                                                          : TENZZA_WIN_LEAD_ROW_ID;
+                spec.func_kind = static_cast<int32_t>(func_kind);
+                gather_indirect_payload = true;
+                indirect_payload = std::move(vcol);
+                vcol = std::move(dyn_off_col);
+                val_dtype = TENZZA_DTYPE_I64;
+            }
+        } else if ((func_kind == TENZZA_WIN_MIN || func_kind == TENZZA_WIN_MAX) &&
+                   (val_ltype.id() == LogicalTypeId::INTERVAL || vcol.IsNativeNested())) {
+            func_kind =
+                (func_kind == TENZZA_WIN_MIN) ? TENZZA_WIN_MIN_ROW_ID : TENZZA_WIN_MAX_ROW_ID;
+            spec.func_kind = static_cast<int32_t>(func_kind);
+            gather_indirect_payload = true;
+            indirect_payload = std::move(vcol);
+            vcol = indirect_payload.IsNativeNested()
+                       ? EncodeNativeNestedSortKeyOnGpu(indirect_payload, state.device_id)
+                       : MakeTemporalComparisonKey(state, indirect_payload);
+            EnsureFlatOnGpu(vcol, state.device_id);
+            val_dtype = vcol.dtype;
         } else if (func_kind == TENZZA_WIN_NTH_ROW_ID && wexpr.children.size() >= 2u &&
                    wexpr.children[1]) {
             gather_indirect_payload = true;
@@ -1498,7 +1552,11 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
 
     TenzzaWindowExtFrameSpec ext_frame = ext_frame_in;
     DeviceBuffer filter_bits;
-    if (gather_indirect_payload && ext_frame.ignore_nulls != 0u) {
+    const bool indirect_ignore_nulls =
+        (func_kind == TENZZA_WIN_NTH_ROW_ID || func_kind == TENZZA_WIN_LAG_ROW_ID ||
+         func_kind == TENZZA_WIN_LEAD_ROW_ID) &&
+        ext_frame.ignore_nulls != 0u;
+    if (indirect_ignore_nulls) {
         if (indirect_payload.has_nulls && !indirect_payload.valid_bits.Empty()) {
             ext_frame.d_filter_valid_bits_or_null = indirect_payload.valid_bits.As<uint64_t>();
         } else {
@@ -1534,9 +1592,18 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
         kernel_out_dtype = TENZZA_DTYPE_F64;
         break;
     case TENZZA_WIN_SUM_F64:
-    case TENZZA_WIN_AVG:
         kernel_out_dtype = TENZZA_DTYPE_F64;
         break;
+    case TENZZA_WIN_AVG: {
+        const LogicalTypeId rid = wexpr.return_type.id();
+        kernel_out_dtype = (rid == LogicalTypeId::TIME || rid == LogicalTypeId::TIMESTAMP ||
+                            rid == LogicalTypeId::TIMESTAMP_TZ)
+                               ? TENZZA_DTYPE_I64
+                               : TENZZA_DTYPE_F64;
+        break;
+    }
+    case TENZZA_WIN_AVG_TIME_TZ:
+    case TENZZA_WIN_AVG_INTERVAL:
     case TENZZA_WIN_LAG:
     case TENZZA_WIN_LEAD:
     case TENZZA_WIN_MIN:
@@ -1546,6 +1613,10 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
         kernel_out_dtype = val_dtype;
         break;
     case TENZZA_WIN_NTH_ROW_ID:
+    case TENZZA_WIN_MIN_ROW_ID:
+    case TENZZA_WIN_MAX_ROW_ID:
+    case TENZZA_WIN_LAG_ROW_ID:
+    case TENZZA_WIN_LEAD_ROW_ID:
         kernel_out_dtype = TENZZA_DTYPE_I32;
         break;
     default:
@@ -1595,9 +1666,14 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
         state.RecordKernelLaunch(1ULL);
 
         if (gather_indirect_payload) {
-            dst = GatherColumn(indirect_payload, dst.data.As<int32_t>(), input.row_count, true,
+            DeviceColumn eff_rids = m4_temporal_detail::CoalesceNullI32ToNegOne(state, dst);
+            dst = GatherColumn(indirect_payload, eff_rids.data.As<int32_t>(), input.row_count, true,
                                state.device_id);
             state.RecordKernelLaunch(1ULL);
+            if (func_kind == TENZZA_WIN_LAG_ROW_ID || func_kind == TENZZA_WIN_LEAD_ROW_ID) {
+                dst = m4_temporal_detail::MuxLagLeadDefault(state, input, wexpr, eff_rids,
+                                                            std::move(dst));
+            }
         }
         if (decimal_post_scale > 0u) {
             dst = ScaleDecimalF64OnGpu(state, dst, decimal_post_scale);
@@ -1730,9 +1806,18 @@ bool IsM4GeneralAggOp(TenzzaAggOpKind op) {
 
 bool NodeHasM4GeneralAggregates(const ExecNode &node) {
     for (size_t i = 0u; i < node.extended_agg_specs.size(); ++i) {
-        if (IsM4GeneralAggOp(node.extended_agg_specs[i].agg_op)) {
-            return true;
+        if (!IsM4GeneralAggOp(node.extended_agg_specs[i].agg_op)) {
+            continue;
         }
+        if (i < node.expressions.size() && node.expressions[i] &&
+            node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+            const BoundAggregateExpression &ba =
+                node.expressions[i]->Cast<BoundAggregateExpression>();
+            if (IsNonDoubleMultiQuantileCont(ba) || IsHllExtAggregate(ba)) {
+                continue;
+            }
+        }
+        return true;
     }
     return false;
 }
@@ -1938,6 +2023,9 @@ DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNod
                                                           ExprLoweringSite::PROJECTION);
                     if (ocol.IsNativeNested()) {
                         ocol = EncodeNativeNestedSortKeyOnGpu(ocol, state.device_id);
+                    } else if (ocol.logical_type.id() == LogicalTypeId::INTERVAL ||
+                               ocol.logical_type.id() == LogicalTypeId::TIME_TZ) {
+                        ocol = MakeTemporalComparisonKey(state, ocol);
                     } else if (ocol.IsStoreRef() || ocol.IsTransientDict()) {
                         EnsureFlatOnGpu(ocol, state.device_id);
                     }
@@ -1989,6 +2077,17 @@ DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNod
                     ListType::GetChildType(ret_type) != val_col.logical_type) {
                     throw NotImplementedException(
                         "NATIVE_PLAN_UNAVAILABLE: QUANTILE_DISC list output child type mismatch");
+                }
+                if (val_col.logical_type.id() == LogicalTypeId::INTERVAL ||
+                    val_col.logical_type.id() == LogicalTypeId::TIME_TZ) {
+                    out_agg_cols[a] = m4_temporal_detail::RunTemporalMultiQuantileDisc(
+                        state, val_col, (num_keys > 0u) ? &d_group_ids : nullptr, num_groups,
+                        (filter_ptr != nullptr) ? &filter_bits : nullptr, espec.multi_quantiles,
+                        ret_type);
+                    state.RecordVariant("agg.multi_quantile_mode_t1",
+                                        "grouped_agg_multi_quantile_mode");
+                    state.RecordKernelLaunch(1ULL);
+                    continue;
                 }
                 mspec.mode_kind = static_cast<int32_t>(TENZZA_MQM_QUANTILE_DISC_LIST);
                 mspec.num_quantiles = static_cast<uint32_t>(espec.multi_quantiles.size());

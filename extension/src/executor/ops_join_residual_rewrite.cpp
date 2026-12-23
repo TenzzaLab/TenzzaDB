@@ -11,6 +11,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/expr_eval.hpp"
+#include "planner/gpu_cost_model.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -389,6 +390,10 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
     const DeviceTable &probe_src = flipped_sides ? rhs_table : lhs_table;
     const DeviceTable &build_src = flipped_sides ? lhs_table : rhs_table;
     if (build_src.row_count < 2ULL || probe_src.row_count == 0ULL || build_src.has_filter_bitmask) {
+        return false;
+    }
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+    if (!ShouldUseResidualJoinBuildGroupRewrite(hw, build_src.row_count, probe_src.row_count)) {
         return false;
     }
 
@@ -895,6 +900,10 @@ bool TryExecuteSemiAntiBuildTupleDedup(ExecRuntimeState &state, const ExecNode &
     const DeviceTable &build_src = flipped_sides ? lhs_table : rhs_table;
     if (build_src.row_count < 32768ULL || probe_src.row_count == 0ULL ||
         build_src.has_filter_bitmask) {
+        return false;
+    }
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+    if (!ShouldUseResidualJoinBuildGroupRewrite(hw, build_src.row_count, probe_src.row_count)) {
         return false;
     }
 

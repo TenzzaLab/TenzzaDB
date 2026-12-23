@@ -6,10 +6,12 @@
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "expr/expr_bytecode_vm.hpp"
+#include "expr/expr_compressed_reader.hpp"
 #include "expr/expr_d128_ops.hpp"
 #include "expr/expr_fast_kernels.hpp"
 #include "expr/expr_logical_cast.hpp"
 #include "expr/expr_row_errors.hpp"
+#include "expr/expr_vm_fast_temporal.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 
@@ -37,6 +39,8 @@ static_assert((sizeof(tenzza::expr::ExprProgramMeta) % sizeof(uint32_t)) == 0u,
               "ExprProgramMeta must be 4-byte aligned in size");
 static_assert((sizeof(tenzza::expr::ExprDeviceCol) % sizeof(uint32_t)) == 0u,
               "ExprDeviceCol must be 4-byte aligned in size");
+static_assert((sizeof(tenzza::expr::CompressedFixedColDev) % sizeof(uint32_t)) == 0u,
+              "CompressedFixedColDev must be 4-byte aligned in size");
 
 inline size_t AlignUp(size_t n, size_t align = kScratchAlign) {
     return (n + align - 1u) & ~(align - 1u);
@@ -321,33 +325,33 @@ struct BumpAlloc {
     }
 };
 
-__device__ inline void RecordDeviceOverflow(uint32_t *d_err_flag) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    tenzza::runtime::semantics::RecordOverflowFlag(d_err_flag, 1u);
-#else
-    (void)d_err_flag;
-#endif
-}
+using tenzza::expr::vm_fast_temporal::EvalFastCmpI64ConstNoNullKernel;
+using tenzza::expr::vm_fast_temporal::LaunchFastTemporalKernel;
+using tenzza::expr::vm_fast_temporal::PackBlockValidBits;
+using tenzza::expr::vm_fast_temporal::RecordDeviceOverflow;
+using tenzza::expr::vm_fast_temporal::TryMatchFastCmpI64ConstProgram;
+using tenzza::expr::vm_fast_temporal::TryMatchFastTemporalProgram;
 
-// Wave32/wave64-safe LSB-first validity bitmask packer (256 rows -> 4 uint64_t words).
-__device__ inline void PackBlockValidBits(uint8_t *s_valid, uint8_t valid_flag, uint64_t block_row,
-                                          uint64_t total_rows, uint64_t *dst_valid) {
-    if (dst_valid == nullptr) return;
+struct EmptyCompSmem {
+    uint32_t dummy;
+};
+
+__device__ inline const tenzza::expr::CompressedFixedColDev *LoadCompColsToShared(
+    const tenzza::expr::CompressedFixedColDev *d_comp, uint32_t num_inputs,
+    tenzza::expr::CompressedFixedColDev *s_comp) {
     const uint32_t tid = threadIdx.x;
-    s_valid[tid] = valid_flag;
-    __syncthreads();
-    if (tid < 4u) {
-        const uint64_t word_idx = (block_row >> 6u) + tid;
-        if ((word_idx << 6u) < total_rows) {
-            uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_valid[base + b] != 0u) word |= (1ULL << b);
-            }
-            dst_valid[word_idx] = word;
+    const bool use_shared = (num_inputs <= tenzza::expr::kCompFixedMaxInputs);
+    if (use_shared && num_inputs > 0u && d_comp != nullptr) {
+        auto *sc = reinterpret_cast<uint32_t *>(s_comp);
+        const auto *dc = reinterpret_cast<const uint32_t *>(d_comp);
+        const uint32_t col_words =
+            num_inputs * static_cast<uint32_t>(sizeof(tenzza::expr::CompressedFixedColDev) / 4u);
+        for (uint32_t i = tid; i < col_words; i += kBlockThreads) {
+            sc[i] = dc[i];
         }
     }
     __syncthreads();
+    return use_shared ? s_comp : d_comp;
 }
 
 __device__ inline const tenzza::expr::ExprDeviceCol *LoadProgramToShared(
@@ -418,14 +422,23 @@ __device__ __noinline__ void EvalExtendedOp64(uint8_t op, uint8_t dst_dt, uint8_
     }
 }
 
-template <bool kHasVarchar, bool kDeferErrors = true, typename ProgT, typename MetaT, typename ColT>
+template <bool kHasVarchar, bool kDeferErrors = true, bool kHasCompFixed = false,
+          typename ProgT, typename MetaT, typename ColT>
 __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const ColT *inputs,
                                  const uint8_t *d_string_preds, uint64_t total_rows, uint64_t row,
                                  const uint8_t *str_pool_base, uint64_t &out_scalar,
                                  tenzza::expr::ExprStrSlice &out_str, bool &out_valid,
-                                 bool &overflow) {
+                                 bool &overflow,
+                                 const tenzza::expr::CompressedFixedColDev *comp_inputs = nullptr,
+                                 const tenzza::expr::BlockFixedSegCache *seg_cache = nullptr,
+                                 bool *need_comp_fallback = nullptr) {
     if constexpr (!kHasVarchar) {
         (void)str_pool_base;
+    }
+    if constexpr (!kHasCompFixed) {
+        (void)comp_inputs;
+        (void)seg_cache;
+        (void)need_comp_fallback;
     }
     tenzza::expr::ExprVmState64 vm;
     vm.valid_mask = 0u;
@@ -463,7 +476,24 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
                 }
             }
             uint64_t val = 0ULL;
-            LoadScalar64FromAnyCol(inputs[s0], row, val, v);
+            if constexpr (kHasCompFixed) {
+                if (comp_inputs != nullptr && comp_inputs[s0].is_compressed != 0u) {
+                    bool fb = false;
+                    tenzza::expr::LoadCompressedFixedScalar64Dev(comp_inputs[s0], s0, row,
+                                                                 seg_cache, val, v, fb);
+                    if (fb && need_comp_fallback != nullptr) {
+                        *need_comp_fallback = true;
+                        out_scalar = 0ULL;
+                        out_str = tenzza::expr::ExprStrSlice{nullptr, 0u, 0u};
+                        out_valid = false;
+                        return;
+                    }
+                } else {
+                    LoadScalar64FromAnyCol(inputs[s0], row, val, v);
+                }
+            } else {
+                LoadScalar64FromAnyCol(inputs[s0], row, val, v);
+            }
             vm.reg[dst] = val;
             set_valid(dst, v);
             break;
@@ -968,27 +998,57 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
     out_str = tenzza::expr::ExprStrSlice{nullptr, 0u, 0u};
 }
 
-template <bool kHasVarchar>
+template <bool kHasVarchar, bool kHasCompFixed = false>
 __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedKernel(
     const TenzzaExprProgramDesc *d_prog, const tenzza::expr::ExprProgramMeta *d_meta,
-    const tenzza::expr::ExprDeviceCol *d_inputs, uint32_t num_inputs, const uint8_t *d_string_preds,
-    uint64_t row_count, void *dst_data, uint64_t *dst_valid, uint32_t *d_flags) {
+    const tenzza::expr::ExprDeviceCol *d_inputs,
+    const tenzza::expr::CompressedFixedColDev *d_comp_inputs, uint32_t num_inputs,
+    const uint8_t *d_string_preds, uint64_t row_count, void *dst_data, uint64_t *dst_valid,
+    uint32_t *d_flags) {
     __shared__ TenzzaExprProgramDesc s_prog;
     __shared__ tenzza::expr::ExprProgramMeta s_meta;
     __shared__ tenzza::expr::ExprDeviceCol s_inputs[tenzza::expr::kExprMaxInputsInline];
     __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ alignas(tenzza::expr::CompressedFixedColDev) uint8_t
+        s_comp_raw[kHasCompFixed ? (tenzza::expr::kCompFixedMaxInputs *
+                                    sizeof(tenzza::expr::CompressedFixedColDev))
+                                 : 1u];
+    __shared__ std::conditional_t<kHasCompFixed, tenzza::expr::BlockFixedSegCache, EmptyCompSmem>
+        s_seg_cache;
 
     const tenzza::expr::ExprDeviceCol *inputs =
         LoadProgramToShared(d_prog, d_meta, d_inputs, num_inputs, s_prog, s_meta, s_inputs);
+    const tenzza::expr::CompressedFixedColDev *comp_in = nullptr;
+    if constexpr (kHasCompFixed) {
+        auto *s_comp = reinterpret_cast<tenzza::expr::CompressedFixedColDev *>(s_comp_raw);
+        comp_in = LoadCompColsToShared(d_comp_inputs, num_inputs, s_comp);
+        tenzza::expr::InitBlockFixedSegCache(s_seg_cache);
+    } else {
+        (void)d_comp_inputs;
+        (void)s_comp_raw;
+        (void)s_seg_cache;
+    }
 
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint8_t out_dtype = s_prog.output_dtype;
+    const uint32_t cache_cols = (num_inputs < tenzza::expr::kCompFixedMaxInputs)
+                                    ? num_inputs
+                                    : tenzza::expr::kCompFixedMaxInputs;
     uint32_t local_overflow = 0u;
     uint32_t local_null = 0u;
+    uint32_t local_fb = 0u;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
+        const tenzza::expr::BlockFixedSegCache *cache_ptr = nullptr;
+        if constexpr (kHasCompFixed) {
+            const uint64_t block_end =
+                (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
+            tenzza::expr::LoadBlockFixedSegCache(comp_in, cache_cols, block_row, block_end - 1ULL,
+                                                 s_seg_cache);
+            cache_ptr = &s_seg_cache;
+        }
         const uint64_t row = block_row + tid;
         uint8_t valid_flag = 0u;
         if (row < row_count) {
@@ -996,22 +1056,48 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedKernel(
             tenzza::expr::ExprStrSlice out_str{nullptr, 0u, 0u};
             bool out_valid = false;
             bool overflow = false;
-            EvalVmRow<kHasVarchar>(s_prog, s_meta, inputs, d_string_preds, row_count, row,
-                                   s_prog.string_pool, out_scalar, out_str, out_valid, overflow);
-            if (overflow) local_overflow = 1u;
-            if (out_valid && !overflow) {
-                tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, out_scalar);
-                valid_flag = 1u;
+            bool need_fb = false;
+            EvalVmRow<kHasVarchar, true, kHasCompFixed>(
+                s_prog, s_meta, inputs, d_string_preds, row_count, row, s_prog.string_pool,
+                out_scalar, out_str, out_valid, overflow, comp_in, cache_ptr, &need_fb);
+            if constexpr (kHasCompFixed) {
+                if (need_fb) {
+                    local_fb = 1u;
+                } else {
+                    if (overflow) local_overflow = 1u;
+                    if (out_valid && !overflow) {
+                        tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, out_scalar);
+                        valid_flag = 1u;
+                    } else {
+                        tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
+                        if (!overflow) local_null = 1u;
+                    }
+                }
             } else {
-                tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
-                if (!overflow) local_null = 1u;
+                (void)need_fb;
+                if (overflow) local_overflow = 1u;
+                if (out_valid && !overflow) {
+                    tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, out_scalar);
+                    valid_flag = 1u;
+                } else {
+                    tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
+                    if (!overflow) local_null = 1u;
+                }
             }
         }
         PackBlockValidBits(s_valid, valid_flag, block_row, row_count, dst_valid);
+        if constexpr (kHasCompFixed) {
+            if (dst_valid == nullptr) __syncthreads();
+        }
     }
 
     if (local_overflow != 0u) RecordDeviceOverflow(&d_flags[0]);
     if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+    if constexpr (kHasCompFixed) {
+        if (local_fb != 0u) atomicOr(&d_flags[2], 1u);
+    } else {
+        (void)local_fb;
+    }
 }
 
 // Inline-parameter fixed-width VM kernel: receives VmInlineFixedBundle directly by value in
@@ -1102,205 +1188,61 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedInlineKernel(
     }
 }
 
-__device__ __forceinline__ int64_t FastVmLoadI64(const int64_t *ptr) {
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
-    return __ldcs(ptr);
-#else
-    return *ptr;
-#endif
-}
-
-__device__ __forceinline__ int32_t FastVmLoadI32(const int32_t *ptr) {
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
-    return __ldcs(ptr);
-#else
-    return *ptr;
-#endif
-}
-
-template <typename OutT>
-__device__ __forceinline__ OutT FastVmCastOut(uint64_t v) {
-    return static_cast<OutT>(v);
-}
-
-template <>
-__device__ __forceinline__ int32_t FastVmCastOut<int32_t>(uint64_t v) {
-    return static_cast<int32_t>(static_cast<int64_t>(v));
-}
-
-template <>
-__device__ __forceinline__ int64_t FastVmCastOut<int64_t>(uint64_t v) {
-    return static_cast<int64_t>(v);
-}
-
-template <uint8_t kOp>
-__device__ __forceinline__ void EvalFastTemporalOne(uint8_t src_dt, uint8_t mid_dt,
-                                                    uint64_t raw_u64, uint64_t &mid_out,
-                                                    bool &valid_out) {
-    if constexpr (kOp == TENZZA_EOP_EXTRACT_MINUTE || kOp == TENZZA_EOP_EXTRACT_SECOND ||
-                  kOp == TENZZA_EOP_EXTRACT_HOUR) {
-        if (src_dt == TENZZA_DTYPE_I64) {
-            const int64_t raw_i64 = static_cast<int64_t>(raw_u64);
-            if (raw_i64 == INT64_MAX || raw_i64 <= -INT64_MAX) {
-                valid_out = false;
-                mid_out = 0ULL;
-                return;
-            }
-            if (raw_i64 >= 0LL) {
-                valid_out = true;
-                const uint64_t u = static_cast<uint64_t>(raw_i64);
-                uint32_t v = 0u;
-                if constexpr (kOp == TENZZA_EOP_EXTRACT_MINUTE) {
-                    v = static_cast<uint32_t>(u % 3600000000ULL) / 60000000u;
-                } else if constexpr (kOp == TENZZA_EOP_EXTRACT_SECOND) {
-                    v = static_cast<uint32_t>(u % 60000000ULL) / 1000000u;
-                } else {
-                    v = static_cast<uint32_t>((u % 86400000000ULL) >> 10u) / 3515625u;
-                }
-                mid_out = static_cast<uint64_t>(v);
-                return;
-            }
-        }
-    }
-    tenzza::expr::EvalTemporal64(kOp, src_dt, mid_dt, raw_u64, mid_out, &valid_out);
-}
-
-// Specialized 4x-unrolled direct temporal kernel for 2-op (COLUMN -> EXTRACT/DATE_TRUNC) and
-// 3-op (COLUMN -> EXTRACT/DATE_TRUNC -> CAST) programs. Eliminates per-row bytecode switch,
-// register-array local spills, program H2D staging, and SMEM validity-bit barrier overhead while
-// preserving bit-exact DuckDB temporal, +/-infinity -> NULL, and checked-cast overflow semantics.
-template <uint8_t kOp, typename OutT>
-__global__ __launch_bounds__(kBlockThreads) void EvalFastTemporalFixedKernel(
-    tenzza::expr::ExprDeviceCol col0, uint64_t row_count, uint8_t mid_dtype, uint8_t out_dtype,
-    uint8_t has_cast, OutT *__restrict__ dst_data, uint64_t *__restrict__ dst_valid,
-    uint32_t *__restrict__ d_flags) {
-#if !(defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700)
-    __shared__ uint8_t s_valid[kBlockThreads];
-#endif
-
-    constexpr uint32_t kUnroll = 4u;
-    constexpr uint64_t kIterRows = static_cast<uint64_t>(kBlockThreads) * kUnroll;
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kIterRows;
-    const uint8_t src_dt = col0.dtype;
-    const bool no_in_nulls =
-        (col0.has_nulls == 0u) ||
-        ((col0.valid_is_u8 != 0u) ? (col0.valid_u8 == nullptr) : (col0.valid_bits == nullptr));
-    const bool direct_i64 =
-        (src_dt == TENZZA_DTYPE_I64) && (col0.fixed_width == 0u || col0.fixed_width == 8u);
-    const bool direct_i32 =
-        (src_dt == TENZZA_DTYPE_I32) && (col0.fixed_width == 0u || col0.fixed_width == 4u);
-    const auto *raw_i64_ptr = static_cast<const int64_t *>(col0.data);
-    const auto *raw_i32_ptr = static_cast<const int32_t *>(col0.data);
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    auto *dst_valid_u32 = reinterpret_cast<uint32_t *>(dst_valid);
-    const uint64_t total_valid_halves = ((row_count + 63ULL) >> 6u) << 1u;
-#endif
-
-    uint32_t local_overflow = 0u;
-    uint32_t local_null = 0u;
-
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kIterRows; block_row < row_count;
-         block_row += block_stride) {
-        uint8_t vflag[kUnroll];
-        #pragma unroll
-        for (uint32_t u = 0u; u < kUnroll; ++u) {
-            vflag[u] = 0u;
-            const uint64_t row = block_row + static_cast<uint64_t>(u) * kBlockThreads + tid;
-            if (row < row_count) {
-                uint64_t raw_u64 = 0ULL;
-                bool in_valid = true;
-                if (no_in_nulls && direct_i64) {
-                    raw_u64 = static_cast<uint64_t>(FastVmLoadI64(raw_i64_ptr + row));
-                } else if (no_in_nulls && direct_i32) {
-                    raw_u64 =
-                        static_cast<uint64_t>(static_cast<int64_t>(FastVmLoadI32(raw_i32_ptr + row)));
-                } else {
-                    tenzza::expr::LoadScalar64FromCol(col0, row, raw_u64, in_valid);
-                }
-                if (!in_valid) {
-                    dst_data[row] = static_cast<OutT>(0);
-                    local_null = 1u;
-                } else {
-                    uint64_t mid_u64 = 0ULL;
-                    bool tv = true;
-                    EvalFastTemporalOne<kOp>(src_dt, mid_dtype, raw_u64, mid_u64, tv);
-                    if (!tv) {
-                        dst_data[row] = static_cast<OutT>(0);
-                        local_null = 1u;
-                    } else {
-                        uint64_t out_u64 = mid_u64;
-                        bool overflow = false;
-                        if (has_cast != 0u) {
-                            tenzza::expr::EvalCast64(mid_dtype, out_dtype, mid_u64, out_u64, overflow);
-                        }
-                        if (overflow) {
-                            local_overflow = 1u;
-                            dst_data[row] = static_cast<OutT>(0);
-                        } else {
-                            dst_data[row] = FastVmCastOut<OutT>(out_u64);
-                            vflag[u] = 1u;
-                        }
-                    }
-                }
-            }
-        }
-        if (dst_valid != nullptr) {
-#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            #pragma unroll
-            for (uint32_t u = 0u; u < kUnroll; ++u) {
-                const uint32_t m32 = __ballot_sync(0xFFFFFFFFu, vflag[u] != 0u);
-                if ((tid & 31u) == 0u) {
-                    const uint64_t hidx =
-                        ((block_row + static_cast<uint64_t>(u) * kBlockThreads) >> 5u) +
-                        (tid >> 5u);
-                    if (hidx < total_valid_halves) {
-                        dst_valid_u32[hidx] = m32;
-                    }
-                }
-            }
-#else
-            #pragma unroll
-            for (uint32_t u = 0u; u < kUnroll; ++u) {
-                const uint64_t tile_row = block_row + static_cast<uint64_t>(u) * kBlockThreads;
-                if (tile_row < row_count) {
-                    PackBlockValidBits(s_valid, vflag[u], tile_row, row_count, dst_valid);
-                }
-            }
-#endif
-        }
-    }
-
-    if (d_flags != nullptr) {
-        if (local_overflow != 0u) RecordDeviceOverflow(&d_flags[0]);
-        if (local_null != 0u) atomicOr(&d_flags[1], 1u);
-    }
-}
-
+template <bool kHasCompFixed = false>
 __global__ __launch_bounds__(kBlockThreads) void EvalVmVarcharPass1Kernel(
     const TenzzaExprProgramDesc *d_prog, const tenzza::expr::ExprProgramMeta *d_meta,
-    const tenzza::expr::ExprDeviceCol *d_inputs, uint32_t num_inputs, const uint8_t *d_string_preds,
-    uint64_t row_count, uint32_t *d_len_scratch, uint32_t *dst_lengths, uint64_t *dst_valid,
-    uint32_t *d_flags, unsigned long long *d_total_bytes) {
+    const tenzza::expr::ExprDeviceCol *d_inputs,
+    const tenzza::expr::CompressedFixedColDev *d_comp_inputs, uint32_t num_inputs,
+    const uint8_t *d_string_preds, uint64_t row_count, uint32_t *d_len_scratch,
+    uint32_t *dst_lengths, uint64_t *dst_valid, uint32_t *d_flags,
+    unsigned long long *d_total_bytes) {
     __shared__ TenzzaExprProgramDesc s_prog;
     __shared__ tenzza::expr::ExprProgramMeta s_meta;
     __shared__ tenzza::expr::ExprDeviceCol s_inputs[tenzza::expr::kExprMaxInputsInline];
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
+    __shared__ alignas(tenzza::expr::CompressedFixedColDev) uint8_t
+        s_comp_raw[kHasCompFixed ? (tenzza::expr::kCompFixedMaxInputs *
+                                    sizeof(tenzza::expr::CompressedFixedColDev))
+                                 : 1u];
+    __shared__ std::conditional_t<kHasCompFixed, tenzza::expr::BlockFixedSegCache, EmptyCompSmem>
+        s_seg_cache;
 
     const tenzza::expr::ExprDeviceCol *inputs =
         LoadProgramToShared(d_prog, d_meta, d_inputs, num_inputs, s_prog, s_meta, s_inputs);
+    const tenzza::expr::CompressedFixedColDev *comp_in = nullptr;
+    if constexpr (kHasCompFixed) {
+        auto *s_comp = reinterpret_cast<tenzza::expr::CompressedFixedColDev *>(s_comp_raw);
+        comp_in = LoadCompColsToShared(d_comp_inputs, num_inputs, s_comp);
+        tenzza::expr::InitBlockFixedSegCache(s_seg_cache);
+    } else {
+        (void)d_comp_inputs;
+        (void)s_comp_raw;
+        (void)s_seg_cache;
+    }
 
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_len_scratch[row_count] = 0u;
 
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const uint32_t cache_cols = (num_inputs < tenzza::expr::kCompFixedMaxInputs)
+                                    ? num_inputs
+                                    : tenzza::expr::kCompFixedMaxInputs;
     uint32_t local_overflow = 0u;
     uint32_t local_null = 0u;
+    uint32_t local_fb = 0u;
     uint64_t thread_bytes = 0ULL;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
+        const tenzza::expr::BlockFixedSegCache *cache_ptr = nullptr;
+        if constexpr (kHasCompFixed) {
+            const uint64_t block_end =
+                (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
+            tenzza::expr::LoadBlockFixedSegCache(comp_in, cache_cols, block_row, block_end - 1ULL,
+                                                 s_seg_cache);
+            cache_ptr = &s_seg_cache;
+        }
         const uint64_t row = block_row + tid;
         uint8_t valid_flag = 0u;
         uint32_t len = 0u;
@@ -1309,20 +1251,41 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmVarcharPass1Kernel(
             tenzza::expr::ExprStrSlice out_str{nullptr, 0u, 0u};
             bool out_valid = false;
             bool overflow = false;
-            EvalVmRow<true>(s_prog, s_meta, inputs, d_string_preds, row_count, row,
-                            s_prog.string_pool, out_scalar, out_str, out_valid, overflow);
-            if (overflow) local_overflow = 1u;
-            if (out_valid && !overflow) {
-                len = out_str.len;
-                valid_flag = 1u;
-                thread_bytes += static_cast<uint64_t>(len);
-            } else if (!overflow) {
-                local_null = 1u;
+            bool need_fb = false;
+            EvalVmRow<true, true, kHasCompFixed>(s_prog, s_meta, inputs, d_string_preds, row_count,
+                                                 row, s_prog.string_pool, out_scalar, out_str,
+                                                 out_valid, overflow, comp_in, cache_ptr, &need_fb);
+            if constexpr (kHasCompFixed) {
+                if (need_fb) {
+                    local_fb = 1u;
+                } else {
+                    if (overflow) local_overflow = 1u;
+                    if (out_valid && !overflow) {
+                        len = out_str.len;
+                        valid_flag = 1u;
+                        thread_bytes += static_cast<uint64_t>(len);
+                    } else if (!overflow) {
+                        local_null = 1u;
+                    }
+                }
+            } else {
+                (void)need_fb;
+                if (overflow) local_overflow = 1u;
+                if (out_valid && !overflow) {
+                    len = out_str.len;
+                    valid_flag = 1u;
+                    thread_bytes += static_cast<uint64_t>(len);
+                } else if (!overflow) {
+                    local_null = 1u;
+                }
             }
             d_len_scratch[row] = len;
             if (dst_lengths != nullptr) dst_lengths[row] = len;
         }
         PackBlockValidBits(s_valid, valid_flag, block_row, row_count, dst_valid);
+        if constexpr (kHasCompFixed) {
+            if (dst_valid == nullptr) __syncthreads();
+        }
     }
 
     s_bytes[tid] = thread_bytes;
@@ -1336,34 +1299,78 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmVarcharPass1Kernel(
     }
     if (local_overflow != 0u) RecordDeviceOverflow(&d_flags[0]);
     if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+    if constexpr (kHasCompFixed) {
+        if (local_fb != 0u) atomicOr(&d_flags[2], 1u);
+    } else {
+        (void)local_fb;
+    }
 }
 
+template <bool kHasCompFixed = false>
 __global__ __launch_bounds__(kBlockThreads) void EvalVmVarcharPass2Kernel(
     const TenzzaExprProgramDesc *d_prog, const tenzza::expr::ExprProgramMeta *d_meta,
-    const tenzza::expr::ExprDeviceCol *d_inputs, uint32_t num_inputs, const uint8_t *d_string_preds,
-    uint64_t row_count, const uint32_t *dst_offsets, uint8_t *dst_chars) {
+    const tenzza::expr::ExprDeviceCol *d_inputs,
+    const tenzza::expr::CompressedFixedColDev *d_comp_inputs, uint32_t num_inputs,
+    const uint8_t *d_string_preds, uint64_t row_count, const uint32_t *dst_offsets,
+    uint8_t *dst_chars) {
     __shared__ TenzzaExprProgramDesc s_prog;
     __shared__ tenzza::expr::ExprProgramMeta s_meta;
     __shared__ tenzza::expr::ExprDeviceCol s_inputs[tenzza::expr::kExprMaxInputsInline];
+    __shared__ alignas(tenzza::expr::CompressedFixedColDev) uint8_t
+        s_comp_raw[kHasCompFixed ? (tenzza::expr::kCompFixedMaxInputs *
+                                    sizeof(tenzza::expr::CompressedFixedColDev))
+                                 : 1u];
+    __shared__ std::conditional_t<kHasCompFixed, tenzza::expr::BlockFixedSegCache, EmptyCompSmem>
+        s_seg_cache;
 
     const tenzza::expr::ExprDeviceCol *inputs =
         LoadProgramToShared(d_prog, d_meta, d_inputs, num_inputs, s_prog, s_meta, s_inputs);
+    const tenzza::expr::CompressedFixedColDev *comp_in = nullptr;
+    if constexpr (kHasCompFixed) {
+        auto *s_comp = reinterpret_cast<tenzza::expr::CompressedFixedColDev *>(s_comp_raw);
+        comp_in = LoadCompColsToShared(d_comp_inputs, num_inputs, s_comp);
+        tenzza::expr::InitBlockFixedSegCache(s_seg_cache);
+    } else {
+        (void)d_comp_inputs;
+        (void)s_comp_raw;
+        (void)s_seg_cache;
+    }
 
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
-         row < row_count; row += stride) {
-        uint64_t out_scalar = 0ULL;
-        tenzza::expr::ExprStrSlice out_str{nullptr, 0u, 0u};
-        bool out_valid = false;
-        bool overflow = false;
-        EvalVmRow<true>(s_prog, s_meta, inputs, d_string_preds, row_count, row, s_prog.string_pool,
-                        out_scalar, out_str, out_valid, overflow);
-        if (out_valid && !overflow && out_str.len > 0u && out_str.ptr != nullptr) {
-            uint8_t *dp = dst_chars + dst_offsets[row];
-            const uint8_t *sp = out_str.ptr;
-            for (uint32_t k = 0u; k < out_str.len; ++k) {
-                dp[k] = sp[k];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const uint32_t cache_cols = (num_inputs < tenzza::expr::kCompFixedMaxInputs)
+                                    ? num_inputs
+                                    : tenzza::expr::kCompFixedMaxInputs;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < row_count; block_row += block_stride) {
+        const tenzza::expr::BlockFixedSegCache *cache_ptr = nullptr;
+        if constexpr (kHasCompFixed) {
+            const uint64_t block_end =
+                (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
+            tenzza::expr::LoadBlockFixedSegCache(comp_in, cache_cols, block_row, block_end - 1ULL,
+                                                 s_seg_cache);
+            cache_ptr = &s_seg_cache;
+        }
+        const uint64_t row = block_row + tid;
+        if (row < row_count) {
+            uint64_t out_scalar = 0ULL;
+            tenzza::expr::ExprStrSlice out_str{nullptr, 0u, 0u};
+            bool out_valid = false;
+            bool overflow = false;
+            bool need_fb = false;
+            EvalVmRow<true, true, kHasCompFixed>(s_prog, s_meta, inputs, d_string_preds, row_count,
+                                                 row, s_prog.string_pool, out_scalar, out_str,
+                                                 out_valid, overflow, comp_in, cache_ptr, &need_fb);
+            if (!need_fb && out_valid && !overflow && out_str.len > 0u && out_str.ptr != nullptr) {
+                uint8_t *dp = dst_chars + dst_offsets[row];
+                const uint8_t *sp = out_str.ptr;
+                for (uint32_t k = 0u; k < out_str.len; ++k) {
+                    dp[k] = sp[k];
+                }
             }
+        }
+        if constexpr (kHasCompFixed) {
+            __syncthreads();
         }
     }
 }
@@ -1375,16 +1382,25 @@ struct StageHeader {
 
 int32_t StageProgramBundle(const TenzzaExprProgramDesc *prog, const tenzza::expr::ExprProgramMeta &meta,
                            const TenzzaColumnView *inputs, uint32_t num_inputs, uint64_t row_count,
-                           int32_t device_id, std::vector<std::shared_ptr<void>> &pins,
-                           uint8_t *h_meta, BumpAlloc &ba, hipStream_t stream,
-                           TenzzaExprProgramDesc **d_prog_out, tenzza::expr::ExprProgramMeta **d_meta_out,
-                           tenzza::expr::ExprDeviceCol **d_inputs_out) {
+                           int32_t device_id, bool allow_comp_fixed,
+                           std::vector<std::shared_ptr<void>> &pins, uint8_t *h_meta, BumpAlloc &ba,
+                           hipStream_t stream, TenzzaExprProgramDesc **d_prog_out,
+                           tenzza::expr::ExprProgramMeta **d_meta_out,
+                           tenzza::expr::ExprDeviceCol **d_inputs_out,
+                           tenzza::expr::CompressedFixedColDev **d_comp_out,
+                           bool &any_comp_used_out) {
+    any_comp_used_out = false;
     auto *d_prog = ba.Alloc<TenzzaExprProgramDesc>(1u);
     auto *d_meta = ba.Alloc<tenzza::expr::ExprProgramMeta>(1u);
     tenzza::expr::ExprDeviceCol *d_in = nullptr;
+    tenzza::expr::CompressedFixedColDev *d_comp = nullptr;
     if (num_inputs > 0u) {
         d_in = ba.Alloc<tenzza::expr::ExprDeviceCol>(num_inputs);
         if (!d_in) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        if (allow_comp_fixed) {
+            d_comp = ba.Alloc<tenzza::expr::CompressedFixedColDev>(num_inputs);
+            if (!d_comp) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        }
     }
     if (!d_prog || !d_meta) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
 
@@ -1401,323 +1417,59 @@ int32_t StageProgramBundle(const TenzzaExprProgramDesc *prog, const tenzza::expr
 
     if (num_inputs > 0u) {
         const size_t in_off = AlignUp(sizeof(StageHeader), 64u);
+        const size_t inputs_bytes =
+            static_cast<size_t>(num_inputs) * sizeof(tenzza::expr::ExprDeviceCol);
         auto *h_in = reinterpret_cast<tenzza::expr::ExprDeviceCol *>(h_meta + in_off);
+        auto *h_comp = allow_comp_fixed
+                           ? reinterpret_cast<tenzza::expr::CompressedFixedColDev *>(
+                                 h_meta + in_off + AlignUp(inputs_bytes, 64u))
+                           : nullptr;
         for (uint32_t i = 0u; i < num_inputs; ++i) {
-            const int32_t rrc =
-                tenzza::expr::ResolveDeviceCol(inputs[i], row_count, device_id, pins, h_in[i]);
-            if (rrc != TENZZA_EXPR_OK) return rrc;
+            if (allow_comp_fixed && inputs[i].storage_kind == TENZZA_STORAGE_FIXED_COMP_REF &&
+                inputs[i].dtype != TENZZA_DTYPE_VARCHAR && inputs[i].dtype != TENZZA_DTYPE_I128) {
+                bool used_c = false;
+                const int32_t rrc = tenzza::expr::ResolveCompressedOrFlatCol(
+                    inputs[i], row_count, device_id, pins, h_comp[i], used_c);
+                if (rrc != TENZZA_EXPR_OK) return rrc;
+                h_in[i] = tenzza::expr::ExprDeviceCol{};
+                if (used_c) {
+                    any_comp_used_out = true;
+                } else {
+                    h_in[i].data = h_comp[i].data;
+                    h_in[i].valid_bits = h_comp[i].valid_bits;
+                    h_in[i].valid_u8 = h_comp[i].valid_u8;
+                    h_in[i].row_count = row_count;
+                    h_in[i].dtype = h_comp[i].dtype;
+                    h_in[i].has_nulls = h_comp[i].has_nulls;
+                    h_in[i].fixed_width = h_comp[i].fixed_width;
+                    h_in[i].valid_is_u8 = h_comp[i].valid_is_u8;
+                }
+            } else {
+                const int32_t rrc =
+                    tenzza::expr::ResolveDeviceCol(inputs[i], row_count, device_id, pins, h_in[i]);
+                if (rrc != TENZZA_EXPR_OK) return rrc;
+                if (h_comp != nullptr) {
+                    h_comp[i] = tenzza::expr::CompressedFixedColDev{};
+                }
+            }
         }
-        if (HipFail(hipMemcpyAsync(d_in, h_in,
-                                   static_cast<size_t>(num_inputs) *
-                                       sizeof(tenzza::expr::ExprDeviceCol),
-                                   hipMemcpyHostToDevice, stream))) {
+        if (HipFail(hipMemcpyAsync(d_in, h_in, inputs_bytes, hipMemcpyHostToDevice, stream))) {
             return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        if (any_comp_used_out && d_comp != nullptr && h_comp != nullptr) {
+            const size_t comp_bytes =
+                static_cast<size_t>(num_inputs) * sizeof(tenzza::expr::CompressedFixedColDev);
+            if (HipFail(hipMemcpyAsync(d_comp, h_comp, comp_bytes, hipMemcpyHostToDevice, stream))) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
         }
     }
 
     *d_prog_out = d_prog;
     *d_meta_out = d_meta;
     *d_inputs_out = d_in;
+    if (d_comp_out != nullptr) *d_comp_out = any_comp_used_out ? d_comp : nullptr;
     return TENZZA_EXPR_OK;
-}
-
-bool LaunchFastTemporalKernel(uint8_t op, const tenzza::expr::ExprDeviceCol &col0, uint64_t row_count,
-                              uint8_t mid_dtype, uint8_t out_dtype, bool has_cast, void *dst_data,
-                              uint64_t *dst_valid, uint32_t *d_flags, hipStream_t stream) {
-    constexpr uint64_t kIterRows = static_cast<uint64_t>(kBlockThreads) * 4ULL;
-    const uint64_t blocks_raw = (row_count + kIterRows - 1ULL) / kIterRows;
-    const uint32_t grid = static_cast<uint32_t>(
-        blocks_raw == 0ULL ? 1ULL : (blocks_raw > kMaxGridBlocks ? kMaxGridBlocks : blocks_raw));
-    const uint8_t cast_u8 = has_cast ? 1u : 0u;
-
-    auto launch_typed = [&](auto op_tag) -> bool {
-        constexpr uint8_t kOp = decltype(op_tag)::value;
-        if constexpr (kOp == TENZZA_EOP_DATE_TRUNC_SECOND || kOp == TENZZA_EOP_DATE_TRUNC_MINUTE ||
-                      kOp == TENZZA_EOP_DATE_TRUNC_HOUR) {
-            if (out_dtype != TENZZA_DTYPE_I64) return false;
-            EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
-                col0, row_count, mid_dtype, out_dtype, cast_u8, static_cast<int64_t *>(dst_data),
-                dst_valid, d_flags);
-            return true;
-        } else if constexpr (kOp == TENZZA_EOP_DATE_TRUNC_DAY || kOp == TENZZA_EOP_TIMESTAMP_TO_DATE ||
-                             kOp == TENZZA_EOP_EXTRACT_YEAR) {
-            if (out_dtype == TENZZA_DTYPE_I32) {
-                EvalFastTemporalFixedKernel<kOp, int32_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<int32_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            if (out_dtype == TENZZA_DTYPE_I64) {
-                EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<int64_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            return false;
-        } else if constexpr (kOp == TENZZA_EOP_EXTRACT_DOY) {
-            if (out_dtype == TENZZA_DTYPE_U16) {
-                EvalFastTemporalFixedKernel<kOp, uint16_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<uint16_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            if (out_dtype == TENZZA_DTYPE_I32) {
-                EvalFastTemporalFixedKernel<kOp, int32_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<int32_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            if (out_dtype == TENZZA_DTYPE_I64) {
-                EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<int64_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            return false;
-        } else {
-            if (out_dtype == TENZZA_DTYPE_U8) {
-                EvalFastTemporalFixedKernel<kOp, uint8_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<uint8_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            if (out_dtype == TENZZA_DTYPE_U16) {
-                EvalFastTemporalFixedKernel<kOp, uint16_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<uint16_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            if (out_dtype == TENZZA_DTYPE_I32) {
-                EvalFastTemporalFixedKernel<kOp, int32_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<int32_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            if (out_dtype == TENZZA_DTYPE_I64) {
-                EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
-                    col0, row_count, mid_dtype, out_dtype, cast_u8,
-                    static_cast<int64_t *>(dst_data), dst_valid, d_flags);
-                return true;
-            }
-            return false;
-        }
-    };
-
-    switch (op) {
-    case TENZZA_EOP_EXTRACT_SECOND:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_SECOND>{});
-    case TENZZA_EOP_EXTRACT_MINUTE:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_MINUTE>{});
-    case TENZZA_EOP_EXTRACT_HOUR:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_HOUR>{});
-    case TENZZA_EOP_EXTRACT_DAY:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_DAY>{});
-    case TENZZA_EOP_EXTRACT_MONTH:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_MONTH>{});
-    case TENZZA_EOP_EXTRACT_QUARTER:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_QUARTER>{});
-    case TENZZA_EOP_EXTRACT_YEAR:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_YEAR>{});
-    case TENZZA_EOP_EXTRACT_DOW:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_DOW>{});
-    case TENZZA_EOP_EXTRACT_DOY:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_DOY>{});
-    case TENZZA_EOP_EXTRACT_WEEK:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_EXTRACT_WEEK>{});
-    case TENZZA_EOP_DATE_TRUNC_SECOND:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_DATE_TRUNC_SECOND>{});
-    case TENZZA_EOP_DATE_TRUNC_MINUTE:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_DATE_TRUNC_MINUTE>{});
-    case TENZZA_EOP_DATE_TRUNC_HOUR:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_DATE_TRUNC_HOUR>{});
-    case TENZZA_EOP_DATE_TRUNC_DAY:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_DATE_TRUNC_DAY>{});
-    case TENZZA_EOP_TIMESTAMP_TO_DATE:
-        return launch_typed(std::integral_constant<uint8_t, TENZZA_EOP_TIMESTAMP_TO_DATE>{});
-    default:
-        return false;
-    }
-}
-
-// Fast 4x-unrolled streaming predicate kernel for non-null 3-op (COLUMN(I64/I32), CONSTANT,
-// EQ/NEQ/LT/LE/GT/GE -> BOOL) programs: eliminates per-row bytecode switch and saturates HBM BW.
-__global__ __launch_bounds__(kBlockThreads) void EvalFastCmpI64ConstNoNullKernel(
-    const int64_t *__restrict__ src, uint64_t row_count, uint8_t cmp_op, int64_t rhs,
-    uint8_t *__restrict__ dst_bool, uint64_t *__restrict__ dst_valid) {
-    constexpr uint64_t kIterRows = static_cast<uint64_t>(kBlockThreads) * 4ULL;
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kIterRows;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kIterRows; block_row < row_count;
-         block_row += block_stride) {
-#pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
-            const uint64_t row = block_row + static_cast<uint64_t>(u) * kBlockThreads + tid;
-            if (row < row_count) {
-                const int64_t v = FastVmLoadI64(src + row);
-                bool res = false;
-                switch (cmp_op) {
-                case TENZZA_EOP_EQUAL: res = (v == rhs); break;
-                case TENZZA_EOP_NOT_EQUAL: res = (v != rhs); break;
-                case TENZZA_EOP_LESS_THAN: res = (v < rhs); break;
-                case TENZZA_EOP_LESS_THAN_OR_EQUAL: res = (v <= rhs); break;
-                case TENZZA_EOP_GREATER_THAN: res = (v > rhs); break;
-                case TENZZA_EOP_GREATER_THAN_OR_EQUAL: res = (v >= rhs); break;
-                default: break;
-                }
-                dst_bool[row] = res ? 1u : 0u;
-            }
-        }
-        if (dst_valid != nullptr && tid < 16u) {
-            const uint64_t word_idx = (block_row >> 6u) + tid;
-            const uint64_t word_base = word_idx << 6u;
-            if (word_base < row_count) {
-                const uint64_t rem = row_count - word_base;
-                dst_valid[word_idx] = (rem >= 64ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);
-            }
-        }
-    }
-}
-
-bool TryMatchFastCmpI64ConstProgram(const TenzzaExprProgramDesc *prog,
-                                    const tenzza::expr::ExprProgramMeta &meta, uint32_t num_inputs,
-                                    uint8_t &col_idx_out, uint8_t &cmp_op_out, int64_t &rhs_out) {
-    if (meta.uses_varchar != 0u || meta.uses_string_preds != 0u) return false;
-    if (prog->num_instructions != 3u || prog->output_dtype != TENZZA_DTYPE_BOOL) return false;
-    const TenzzaExprInstr &i0 = prog->instructions[0];
-    const TenzzaExprInstr &i1 = prog->instructions[1];
-    const TenzzaExprInstr &i2 = prog->instructions[2];
-    if (i2.dst_reg != prog->output_reg) return false;
-    const uint8_t op = i2.opcode;
-    if (op != TENZZA_EOP_EQUAL && op != TENZZA_EOP_NOT_EQUAL && op != TENZZA_EOP_LESS_THAN &&
-        op != TENZZA_EOP_LESS_THAN_OR_EQUAL && op != TENZZA_EOP_GREATER_THAN &&
-        op != TENZZA_EOP_GREATER_THAN_OR_EQUAL) {
-        return false;
-    }
-    const TenzzaExprInstr *col_i = nullptr;
-    const TenzzaExprInstr *cst_i = nullptr;
-    if (i0.opcode == TENZZA_EOP_COLUMN && i1.opcode == TENZZA_EOP_CONSTANT) {
-        col_i = &i0;
-        cst_i = &i1;
-    } else if (i1.opcode == TENZZA_EOP_COLUMN && i0.opcode == TENZZA_EOP_CONSTANT) {
-        col_i = &i1;
-        cst_i = &i0;
-    } else {
-        return false;
-    }
-    if (col_i->src0_reg >= num_inputs || col_i->result_type != TENZZA_DTYPE_I64 ||
-        cst_i->result_type != TENZZA_DTYPE_I64 || (cst_i->flags & tenzza::expr::kInstrFlagConstNull) != 0u) {
-        return false;
-    }
-    uint8_t eff_op = op;
-    if (i2.src0_reg == col_i->dst_reg && i2.src1_reg == cst_i->dst_reg) {
-        eff_op = op;
-    } else if (i2.src0_reg == cst_i->dst_reg && i2.src1_reg == col_i->dst_reg) {
-        if (op == TENZZA_EOP_LESS_THAN) eff_op = TENZZA_EOP_GREATER_THAN;
-        else if (op == TENZZA_EOP_LESS_THAN_OR_EQUAL) eff_op = TENZZA_EOP_GREATER_THAN_OR_EQUAL;
-        else if (op == TENZZA_EOP_GREATER_THAN) eff_op = TENZZA_EOP_LESS_THAN;
-        else if (op == TENZZA_EOP_GREATER_THAN_OR_EQUAL) eff_op = TENZZA_EOP_LESS_THAN_OR_EQUAL;
-    } else {
-        return false;
-    }
-    col_idx_out = col_i->src0_reg;
-    cmp_op_out = eff_op;
-    rhs_out = cst_i->imm_i64;
-    return true;
-}
-
-bool TryMatchFastTemporalProgram(const TenzzaExprProgramDesc *prog,
-                                 const tenzza::expr::ExprProgramMeta &meta, uint32_t num_inputs,
-                                 uint8_t &col_idx_out, uint8_t &op_out, uint8_t &mid_dtype_out,
-                                 uint8_t &out_dtype_out, bool &has_cast_out) {
-    if (meta.uses_varchar != 0u || meta.uses_string_preds != 0u) return false;
-    const uint16_t n_ins = prog->num_instructions;
-    if (n_ins != 2u && n_ins != 3u && n_ins != 4u && n_ins != 5u) return false;
-    const TenzzaExprInstr &ins0 = prog->instructions[0];
-    const TenzzaExprInstr &ins1 = prog->instructions[1];
-    if (ins0.opcode != TENZZA_EOP_COLUMN || ins0.src0_reg >= num_inputs) return false;
-    if (ins0.result_type != TENZZA_DTYPE_I64 && ins0.result_type != TENZZA_DTYPE_I32) return false;
-    if (ins1.src0_reg != ins0.dst_reg) return false;
-    if (ins1.result_type != TENZZA_DTYPE_I32 && ins1.result_type != TENZZA_DTYPE_I64) return false;
-
-    const uint8_t op = ins1.opcode;
-    const bool op_supported =
-        (op == TENZZA_EOP_EXTRACT_SECOND || op == TENZZA_EOP_EXTRACT_MINUTE ||
-         op == TENZZA_EOP_EXTRACT_HOUR || op == TENZZA_EOP_EXTRACT_DAY ||
-         op == TENZZA_EOP_EXTRACT_MONTH || op == TENZZA_EOP_EXTRACT_QUARTER ||
-         op == TENZZA_EOP_EXTRACT_YEAR || op == TENZZA_EOP_EXTRACT_DOW ||
-         op == TENZZA_EOP_EXTRACT_DOY || op == TENZZA_EOP_EXTRACT_WEEK ||
-         op == TENZZA_EOP_DATE_TRUNC_SECOND || op == TENZZA_EOP_DATE_TRUNC_MINUTE ||
-         op == TENZZA_EOP_DATE_TRUNC_HOUR || op == TENZZA_EOP_DATE_TRUNC_DAY ||
-         op == TENZZA_EOP_TIMESTAMP_TO_DATE);
-    if (!op_supported) return false;
-
-    bool has_cast = false;
-    uint8_t out_dt = ins1.result_type;
-    if (n_ins == 2u) {
-        if (ins1.dst_reg != prog->output_reg) return false;
-    } else if (n_ins == 3u) {
-        const TenzzaExprInstr &ins2 = prog->instructions[2];
-        if (ins2.opcode != TENZZA_EOP_CAST || (ins2.flags & tenzza::expr::cast::kLogicalCast) ||
-            ins2.src0_reg != ins1.dst_reg ||
-            ins2.dst_reg != prog->output_reg) {
-            return false;
-        }
-        has_cast = true;
-        out_dt = ins2.result_type;
-    } else {
-        // Match identity +/- 0 offset (e.g. DuckDB compressed materialization integral wrappers
-        // lowering to COLUMN -> TEMPORAL -> CONSTANT(0) -> SUBTRACT/ADD -> optional CAST).
-        const TenzzaExprInstr &ins2 = prog->instructions[2];
-        const TenzzaExprInstr &ins3 = prog->instructions[3];
-        if (ins2.opcode != TENZZA_EOP_CONSTANT ||
-            (ins2.flags & tenzza::expr::kInstrFlagConstNull) != 0u ||
-            ins2.result_type != ins1.result_type || ins2.imm_i64 != 0LL) {
-            return false;
-        }
-        const bool is_sub0 = (ins3.opcode == TENZZA_EOP_SUBTRACT && ins3.src0_reg == ins1.dst_reg &&
-                              ins3.src1_reg == ins2.dst_reg);
-        const bool is_add0 =
-            (ins3.opcode == TENZZA_EOP_ADD &&
-             ((ins3.src0_reg == ins1.dst_reg && ins3.src1_reg == ins2.dst_reg) ||
-              (ins3.src1_reg == ins1.dst_reg && ins3.src0_reg == ins2.dst_reg)));
-        if ((!is_sub0 && !is_add0) || ins3.aux_u8 != 0u || ins3.result_type != ins1.result_type) return false;
-        if (n_ins == 4u) {
-            if (ins3.dst_reg != prog->output_reg) return false;
-        } else {
-            const TenzzaExprInstr &ins4 = prog->instructions[4];
-            if (ins4.opcode != TENZZA_EOP_CAST || (ins4.flags & tenzza::expr::cast::kLogicalCast) ||
-                ins4.src0_reg != ins3.dst_reg ||
-                ins4.dst_reg != prog->output_reg) {
-                return false;
-            }
-            has_cast = true;
-            out_dt = ins4.result_type;
-        }
-    }
-
-    if (op == TENZZA_EOP_DATE_TRUNC_SECOND || op == TENZZA_EOP_DATE_TRUNC_MINUTE ||
-        op == TENZZA_EOP_DATE_TRUNC_HOUR) {
-        if (out_dt != TENZZA_DTYPE_I64) return false;
-    } else if (op == TENZZA_EOP_DATE_TRUNC_DAY || op == TENZZA_EOP_TIMESTAMP_TO_DATE ||
-               op == TENZZA_EOP_EXTRACT_YEAR) {
-        if (out_dt != TENZZA_DTYPE_I32 && out_dt != TENZZA_DTYPE_I64) return false;
-    } else if (op == TENZZA_EOP_EXTRACT_DOY) {
-        if (out_dt != TENZZA_DTYPE_U16 && out_dt != TENZZA_DTYPE_I32 && out_dt != TENZZA_DTYPE_I64) {
-            return false;
-        }
-    } else {
-        if (out_dt != TENZZA_DTYPE_U8 && out_dt != TENZZA_DTYPE_U16 && out_dt != TENZZA_DTYPE_I32 &&
-            out_dt != TENZZA_DTYPE_I64) {
-            return false;
-        }
-    }
-
-    col_idx_out = ins0.src0_reg;
-    op_out = op;
-    mid_dtype_out = ins1.result_type;
-    out_dtype_out = out_dt;
-    has_cast_out = has_cast;
-    return true;
 }
 
 inline bool IsSafeCastNoOverflow(uint8_t src_dt, uint8_t dst_dt) {
@@ -2030,12 +1782,14 @@ int32_t DispatchVmFixed(const TenzzaExprProgramDesc *prog, const tenzza::expr::E
     // Direct-to-bitmask BOOL predicate mode or compressed TENZZA_COL_FIXED_COMP inputs:
     // run 0-spill 8-scalar-register / __shared__-cached VM directly on compressed segments
     // (avoiding 400-800 MB EnsureFixedCompFlat unpacks). Falls back cleanly if DELTA_FOR hits.
+    bool fast_comp_failed = false;
     if (meta.uses_varchar == 0u && meta.uses_int128 == 0u &&
         (direct_bitmask_bool || any_fixed_comp_ref)) {
         const int32_t frc = tenzza::expr::fast::DispatchFastVmFixed(
             prog, meta, inputs, num_inputs, d_string_preds, row_count, dst_out, device_id,
             /*allow_compressed=*/true);
         if (frc != 1) return frc;
+        if (any_fixed_comp_ref) fast_comp_failed = true;
         if (direct_bitmask_bool) {
             return tenzza::expr::fast::DispatchFastVmFixed(
                 prog, meta, inputs, num_inputs, d_string_preds, row_count, dst_out, device_id,
@@ -2216,61 +1970,93 @@ int32_t DispatchVmFixed(const TenzzaExprProgramDesc *prog, const tenzza::expr::E
         }
     }
 
+    // General bytecode VM fallback with direct CompressedReader support for TENZZA_COL_FIXED_COMP
+    // inputs (including mixed VARCHAR + FIXED_COMP expressions) without calling EnsureFixedCompFlat.
     const size_t inputs_bytes =
         static_cast<size_t>(num_inputs) * sizeof(tenzza::expr::ExprDeviceCol);
-    const size_t need_dev = AlignUp(sizeof(TenzzaExprProgramDesc)) +
-                            AlignUp(sizeof(tenzza::expr::ExprProgramMeta)) +
-                            AlignUp(inputs_bytes) + kScratchAlign * 2u;
-    const size_t need_host = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u) + 64u;
+    const size_t comp_bytes =
+        static_cast<size_t>(num_inputs) * sizeof(tenzza::expr::CompressedFixedColDev);
+    const bool try_comp_init = any_fixed_comp_ref && !direct_bitmask_bool && !fast_comp_failed;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool allow_comp = (pass == 0) ? try_comp_init : false;
+        if (pass == 1 && !try_comp_init) break;
 
-    std::vector<std::shared_ptr<void>> pins;
-    DefaultStreamFence fence;
-    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, need_dev,
-                                                   device_id);
-    if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        const size_t need_dev = AlignUp(sizeof(TenzzaExprProgramDesc)) +
+                                AlignUp(sizeof(tenzza::expr::ExprProgramMeta)) +
+                                AlignUp(inputs_bytes) +
+                                (allow_comp ? AlignUp(comp_bytes) : 0u) + kScratchAlign * 2u;
+        const size_t need_host = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u) +
+                                 (allow_comp ? AlignUp(comp_bytes, 64u) : 0u) + 64u;
 
-    hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream, device_id)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        std::vector<std::shared_ptr<void>> pins;
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, need_dev, device_id);
+        if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
 
-    BumpAlloc ba(sc.d_base(), sc.d_cap());
-    TenzzaExprProgramDesc *d_prog = nullptr;
-    tenzza::expr::ExprProgramMeta *d_meta = nullptr;
-    tenzza::expr::ExprDeviceCol *d_in = nullptr;
-    const int32_t st_rc = StageProgramBundle(prog, meta, inputs, num_inputs, row_count, device_id,
-                                             pins, sc.h_meta(), ba, stream, &d_prog, &d_meta,
-                                             &d_in);
-    if (st_rc != TENZZA_EXPR_OK) return st_rc;
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream, device_id)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    if (!d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
-        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        TenzzaExprProgramDesc *d_prog = nullptr;
+        tenzza::expr::ExprProgramMeta *d_meta = nullptr;
+        tenzza::expr::ExprDeviceCol *d_in = nullptr;
+        tenzza::expr::CompressedFixedColDev *d_comp = nullptr;
+        bool any_comp_used = false;
+        const int32_t st_rc = StageProgramBundle(prog, meta, inputs, num_inputs, row_count,
+                                                 device_id, allow_comp, pins, sc.h_meta(), ba,
+                                                 stream, &d_prog, &d_meta, &d_in, &d_comp,
+                                                 any_comp_used);
+        if (st_rc != TENZZA_EXPR_OK) return st_rc;
+
+        uint32_t *d_flags = ba.Alloc<uint32_t>(3u);
+        if (!d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 3u, stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+
+        const uint32_t grid = GridBlocksFor(row_count);
+        if (meta.uses_varchar != 0u) {
+            if (any_comp_used) {
+                EvalVmFixedKernel<true, true><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_in, d_comp, num_inputs, d_string_preds, row_count,
+                    dst_out->d_data, dst_out->d_valid_bits, d_flags);
+            } else {
+                EvalVmFixedKernel<true, false><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_in, nullptr, num_inputs, d_string_preds, row_count,
+                    dst_out->d_data, dst_out->d_valid_bits, d_flags);
+            }
+        } else {
+            if (any_comp_used) {
+                EvalVmFixedKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_in, d_comp, num_inputs, d_string_preds, row_count,
+                    dst_out->d_data, dst_out->d_valid_bits, d_flags);
+            } else {
+                EvalVmFixedKernel<false, false><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_in, nullptr, num_inputs, d_string_preds, row_count,
+                    dst_out->d_data, dst_out->d_valid_bits, d_flags);
+            }
+        }
+        if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+
+        const size_t flag_off = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u) +
+                                (allow_comp ? AlignUp(comp_bytes, 64u) : 0u);
+        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta() + flag_off);
+        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+
+        if (any_comp_used && h_flags[2] != 0u) {
+            continue; // Unknown compressed encoding encountered: cleanly retry flat path.
+        }
+        if (h_flags[0] != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+        dst_out->row_count = row_count;
+        dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
+        return TENZZA_EXPR_OK;
     }
-
-    const uint32_t grid = GridBlocksFor(row_count);
-    if (meta.uses_varchar != 0u) {
-        EvalVmFixedKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-            d_prog, d_meta, d_in, num_inputs, d_string_preds, row_count, dst_out->d_data,
-            dst_out->d_valid_bits, d_flags);
-    } else {
-        EvalVmFixedKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-            d_prog, d_meta, d_in, num_inputs, d_string_preds, row_count, dst_out->d_data,
-            dst_out->d_valid_bits, d_flags);
-    }
-    if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-
-    const size_t flag_off = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u);
-    auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta() + flag_off);
-    if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
-        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    }
-
-    if (h_flags[0] != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
-    dst_out->row_count = row_count;
-    dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
-    return TENZZA_EXPR_OK;
+    return TENZZA_EXPR_ERR_UNSUPPORTED;
 }
 
 int32_t DispatchVmVarchar(const TenzzaExprProgramDesc *prog, const tenzza::expr::ExprProgramMeta &meta,
@@ -2279,6 +2065,13 @@ int32_t DispatchVmVarchar(const TenzzaExprProgramDesc *prog, const tenzza::expr:
                           TenzzaColumnView *dst_out, int32_t device_id) {
     if (row_count >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+    }
+    bool any_fixed_comp_ref = false;
+    for (uint32_t i = 0u; i < num_inputs; ++i) {
+        if (inputs[i].storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+            any_fixed_comp_ref = true;
+            break;
+        }
     }
     const size_t scan_count = static_cast<size_t>(row_count) + 1u;
     size_t len_bytes = 0u;
@@ -2296,90 +2089,123 @@ int32_t DispatchVmVarchar(const TenzzaExprProgramDesc *prog, const tenzza::expr:
 
     const size_t inputs_bytes =
         static_cast<size_t>(num_inputs) * sizeof(tenzza::expr::ExprDeviceCol);
-    const size_t meta_dev = AlignUp(sizeof(TenzzaExprProgramDesc)) +
-                            AlignUp(sizeof(tenzza::expr::ExprProgramMeta)) +
-                            AlignUp(inputs_bytes) + kScratchAlign * 3u;
+    const size_t comp_bytes =
+        static_cast<size_t>(num_inputs) * sizeof(tenzza::expr::CompressedFixedColDev);
     const size_t temp_alloc = AlignUp(temp_bytes == 0u ? kScratchAlign : temp_bytes);
-    size_t need_dev = 0u;
-    if (AddOverflow(meta_dev, AlignUp(len_bytes), &need_dev) ||
-        AddOverflow(need_dev, temp_alloc, &need_dev)) {
-        return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
-    }
-    const size_t need_host = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u) + 64u;
 
-    std::vector<std::shared_ptr<void>> pins;
-    DefaultStreamFence fence;
-    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need_dev), need_dev, device_id);
-    if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool allow_comp = (pass == 0) ? any_fixed_comp_ref : false;
+        if (pass == 1 && !any_fixed_comp_ref) break;
 
-    hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream, device_id)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        const size_t meta_dev = AlignUp(sizeof(TenzzaExprProgramDesc)) +
+                                AlignUp(sizeof(tenzza::expr::ExprProgramMeta)) +
+                                AlignUp(inputs_bytes) +
+                                (allow_comp ? AlignUp(comp_bytes) : 0u) + kScratchAlign * 3u;
+        size_t need_dev = 0u;
+        if (AddOverflow(meta_dev, AlignUp(len_bytes), &need_dev) ||
+            AddOverflow(need_dev, temp_alloc, &need_dev)) {
+            return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+        }
+        const size_t need_host = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u) +
+                                 (allow_comp ? AlignUp(comp_bytes, 64u) : 0u) + 64u;
 
-    BumpAlloc ba(sc.d_base(), sc.d_cap());
-    TenzzaExprProgramDesc *d_prog = nullptr;
-    tenzza::expr::ExprProgramMeta *d_meta = nullptr;
-    tenzza::expr::ExprDeviceCol *d_in = nullptr;
-    const int32_t st_rc = StageProgramBundle(prog, meta, inputs, num_inputs, row_count, device_id,
-                                             pins, sc.h_meta(), ba, stream, &d_prog, &d_meta,
-                                             &d_in);
-    if (st_rc != TENZZA_EXPR_OK) return st_rc;
+        std::vector<std::shared_ptr<void>> pins;
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need_dev), need_dev,
+                                                                   device_id);
+        if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
 
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
-    uint32_t *d_len = ba.Alloc<uint32_t>(scan_count);
-    void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_flags || !d_total_bytes || !d_len || !d_temp) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream, device_id)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
-        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    }
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        TenzzaExprProgramDesc *d_prog = nullptr;
+        tenzza::expr::ExprProgramMeta *d_meta = nullptr;
+        tenzza::expr::ExprDeviceCol *d_in = nullptr;
+        tenzza::expr::CompressedFixedColDev *d_comp = nullptr;
+        bool any_comp_used = false;
+        const int32_t st_rc = StageProgramBundle(prog, meta, inputs, num_inputs, row_count,
+                                                 device_id, allow_comp, pins, sc.h_meta(), ba,
+                                                 stream, &d_prog, &d_meta, &d_in, &d_comp,
+                                                 any_comp_used);
+        if (st_rc != TENZZA_EXPR_OK) return st_rc;
 
-    const uint32_t grid = GridBlocksFor(row_count);
-    EvalVmVarcharPass1Kernel<<<grid, kBlockThreads, 0, stream>>>(
-        d_prog, d_meta, d_in, num_inputs, d_string_preds, row_count, d_len, dst_out->d_lens,
-        dst_out->d_valid_bits, d_flags, d_total_bytes);
-    if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        uint32_t *d_flags = ba.Alloc<uint32_t>(3u);
+        auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+        uint32_t *d_len = ba.Alloc<uint32_t>(scan_count);
+        void *d_temp = ba.AllocBytes(temp_alloc);
+        if (!d_flags || !d_total_bytes || !d_len || !d_temp) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
 
-    struct VarcharMetaHost {
-        uint32_t overflow;
-        uint32_t any_null;
-        unsigned long long total_bytes;
-    };
-    const size_t flag_off = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u);
-    auto *h_vm = reinterpret_cast<VarcharMetaHost *>(sc.h_meta() + flag_off);
-    if (HipFail(hipMemcpyAsync(&h_vm->overflow, d_flags, sizeof(uint32_t) * 2u,
-                               hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipMemcpyAsync(&h_vm->total_bytes, d_total_bytes, sizeof(unsigned long long),
-                               hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
-        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    }
+        if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 3u, stream)) ||
+            HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
 
-    if (h_vm->overflow != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
-    const uint64_t total_bytes = static_cast<uint64_t>(h_vm->total_bytes);
-    if (total_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-        return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
-    }
-    if (total_bytes > 0ULL && !dst_out->d_data) return TENZZA_EXPR_ERR_INVALID_ARG;
-
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tenzza::runtime::prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->d_offs, scan_count,
-                                            stream))) {
-        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    }
-    if (total_bytes > 0ULL) {
-        EvalVmVarcharPass2Kernel<<<grid, kBlockThreads, 0, stream>>>(
-            d_prog, d_meta, d_in, num_inputs, d_string_preds, row_count, dst_out->d_offs,
-            static_cast<uint8_t *>(dst_out->d_data));
+        const uint32_t grid = GridBlocksFor(row_count);
+        if (any_comp_used) {
+            EvalVmVarcharPass1Kernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_in, d_comp, num_inputs, d_string_preds, row_count, d_len,
+                dst_out->d_lens, dst_out->d_valid_bits, d_flags, d_total_bytes);
+        } else {
+            EvalVmVarcharPass1Kernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_in, nullptr, num_inputs, d_string_preds, row_count, d_len,
+                dst_out->d_lens, dst_out->d_valid_bits, d_flags, d_total_bytes);
+        }
         if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    }
-    if (HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
-    dst_out->row_count = row_count;
-    dst_out->byte_count = total_bytes;
-    dst_out->has_nulls = (h_vm->any_null != 0u) ? 1u : 0u;
-    return TENZZA_EXPR_OK;
+        struct VarcharMetaHost {
+            uint32_t overflow;
+            uint32_t any_null;
+            uint32_t comp_fallback;
+            uint32_t _pad;
+            unsigned long long total_bytes;
+        };
+        const size_t flag_off = AlignUp(sizeof(StageHeader), 64u) + AlignUp(inputs_bytes, 64u) +
+                                (allow_comp ? AlignUp(comp_bytes, 64u) : 0u);
+        auto *h_vm = reinterpret_cast<VarcharMetaHost *>(sc.h_meta() + flag_off);
+        if (HipFail(hipMemcpyAsync(&h_vm->overflow, d_flags, sizeof(uint32_t) * 3u,
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipMemcpyAsync(&h_vm->total_bytes, d_total_bytes, sizeof(unsigned long long),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+
+        if (any_comp_used && h_vm->comp_fallback != 0u) {
+            continue; // Unknown compressed encoding encountered: cleanly retry flat path.
+        }
+        if (h_vm->overflow != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+        const uint64_t total_bytes = static_cast<uint64_t>(h_vm->total_bytes);
+        if (total_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+        }
+        if (total_bytes > 0ULL && !dst_out->d_data) return TENZZA_EXPR_ERR_INVALID_ARG;
+
+        size_t exec_temp = temp_alloc;
+        if (HipFail(tenzza::runtime::prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->d_offs,
+                                                        scan_count, stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        if (total_bytes > 0ULL) {
+            if (any_comp_used) {
+                EvalVmVarcharPass2Kernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_in, d_comp, num_inputs, d_string_preds, row_count,
+                    dst_out->d_offs, static_cast<uint8_t *>(dst_out->d_data));
+            } else {
+                EvalVmVarcharPass2Kernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_in, nullptr, num_inputs, d_string_preds, row_count,
+                    dst_out->d_offs, static_cast<uint8_t *>(dst_out->d_data));
+            }
+            if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+
+        dst_out->row_count = row_count;
+        dst_out->byte_count = total_bytes;
+        dst_out->has_nulls = (h_vm->any_null != 0u) ? 1u : 0u;
+        return TENZZA_EXPR_OK;
+    }
+    return TENZZA_EXPR_ERR_UNSUPPORTED;
 }
 
 // E3 program validator delegating to shared ValidateAndAnalyzeProgram (opcodes 1..85, <=16 regs, no I128).

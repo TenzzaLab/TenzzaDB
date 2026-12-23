@@ -687,7 +687,9 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
             return false;
         }
         if (col.IsTransientDict()) {
-            if (state.disable_specializations || nonkey_col[c] != 0u) {
+            // Preserve canonical transient dict keys on compact dict codes even under
+            // disable_specializations (clean fallback on TENZZA_AGG_ERR_UNSUPPORTED below).
+            if (nonkey_col[c] != 0u) {
                 mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
                 eff_cols[c] = &mat_holders[c];
                 work_views.push_back(mat_holders[c].MakeView());
@@ -808,6 +810,7 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
     const uint64_t kInitVarcharCap = 256ULL << 20;
     uint64_t varchar_out_boost = 1ULL;
+    bool saw_any_out_varchar = false;
 
     TenzzaAggFusedExprInput empty_fused;
     std::memset(&empty_fused, 0, sizeof(empty_fused));
@@ -949,6 +952,9 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
                                             state.device_id)
                        : api.agg_eval(&work_desc, &plan, &final_res, state.device_id));
 
+        if (any_out_varchar) {
+            saw_any_out_varchar = true;
+        }
         if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
             const bool varchar_shortage =
                 any_out_varchar &&
@@ -959,7 +965,8 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
                     varchar_out_boost *= 2ULL;
                     continue;
                 }
-                ThrowOnAggStatus(rc);
+                throw FlatVarcharOverflowException(
+                    "NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit capacity");
             }
             uint64_t next_cap = std::max<uint64_t>(cap_groups * 2ULL, final_res.out_num_groups);
             if (next_cap <= cap_groups) {
@@ -969,6 +976,10 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
                 next_cap = max_possible_groups;
             }
             if (next_cap <= cap_groups) {
+                if (any_out_varchar) {
+                    throw FlatVarcharOverflowException(
+                        "NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output buffer too small");
+                }
                 ThrowOnAggStatus(rc);
             }
             cap_groups = next_cap;
@@ -1040,6 +1051,10 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
         return true;
     }
 
+    if (saw_any_out_varchar) {
+        throw FlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded maximum resize attempts");
+    }
     ThrowOnAggStatus(TENZZA_AGG_ERR_BUFFER_TOO_SMALL);
     return false;
 }

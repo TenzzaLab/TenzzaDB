@@ -383,6 +383,7 @@ enum LocalDictAggKind {
 
 struct LocalDictPreAggPlan {
     const ExecNode *base_child;
+    const ExecNode *below_filter;              // Optional single-col FILTER below below_projs
     std::vector<const ExecNode *> below_projs; // [0] = closest to AGGREGATE
     std::vector<std::vector<size_t>> needed_proj_slots;
     size_t target_base_col_idx;
@@ -395,6 +396,7 @@ struct LocalDictPreAggPlan {
 
     LocalDictPreAggPlan()
         : base_child(nullptr),
+          below_filter(nullptr),
           target_base_col_idx(0u),
           synthetic_count(false),
           has_computed_expr(false),
@@ -641,6 +643,9 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
                                          const DeviceTable &base_input,
                                          const GroupedAggExecOptions *override_opts,
                                          DeviceTable &out_table);
+
+bool TryCountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col,
+                                         const Expression &pred_expr_ref0, uint64_t &count_out);
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state,

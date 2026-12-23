@@ -62,5 +62,8 @@ bool TryExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &state, const ExecNode 
                                         const DeviceTable &base_table,
                                         DeviceTable &out_table);
 
+bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNode &topn_node,
+                                             DeviceTable &out_table);
+
 } // namespace tenzza
 } // namespace duckdb

@@ -296,6 +296,7 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
 // Portable Block-Prefix Compaction (1 atomicAdd per 256-row tile, wave32/64 safe)
 // ---------------------------------------------------------------------------
 
+template <bool kSignPreserving = false>
 __global__ void ExtCompactValidRows64Kernel(GaggDeviceCol val_col, const uint64_t *global_filter,
                                             const uint64_t *agg_filter,
                                             const uint32_t *d_row_gids_or_null, uint64_t num_rows,
@@ -339,7 +340,11 @@ __global__ void ExtCompactValidRows64Kernel(GaggDeviceCol val_col, const uint64_
         if (keep != 0u) {
             const uint32_t pos = s_base + (s_scan[tid] - 1u);
             d_out_gids[pos] = gid;
-            d_out_keys[pos] = EncodeSignPreservingOrderKey64Fixed(val_col, r);
+            if constexpr (kSignPreserving) {
+                d_out_keys[pos] = EncodeSignPreservingOrderKey64Fixed(val_col, r);
+            } else {
+                d_out_keys[pos] = EncodeTotalOrderKey64Fixed(val_col, r);
+            }
         }
         __syncthreads();
     }

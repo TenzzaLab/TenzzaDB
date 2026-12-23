@@ -1277,80 +1277,6 @@ struct RegexBoolHybridOp {
     }
 };
 
-__global__ void RegexBoolDictEntryKernel(DictPushdownDev dp,
-                                         const RegexProgramDev *__restrict__ d_prog,
-                                         uint8_t *__restrict__ d_entry_match) {
-    __shared__ RegexProgramDev s_prog;
-    LoadRegexProgToShared(d_prog, s_prog);
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            bool u = false;
-            const bool hit = EvalRegexBoolDev(s_prog, ptr, len, u);
-            d_entry_match[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
-        } else {
-            d_entry_match[eid] = 0u;
-        }
-    }
-}
-
-__global__ void RegexExtractDictMeasureKernel(DictPushdownDev dp,
-                                              const RegexProgramDev *__restrict__ d_prog,
-                                              uint32_t *__restrict__ d_entry_rel,
-                                              uint32_t *__restrict__ d_entry_len,
-                                              uint8_t *__restrict__ d_entry_err,
-                                              uint32_t *__restrict__ d_entry_off,
-                                              unsigned long long *__restrict__ d_total_bytes) {
-    __shared__ RegexProgramDev s_prog;
-    __shared__ uint64_t s_bytes[kBlockThreads];
-    LoadRegexProgToShared(d_prog, s_prog);
-    const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint64_t l_bytes = 0ULL;
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        uint32_t rel = 0u;
-        uint32_t olen = 0u;
-        uint8_t err = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            bool u = false;
-            EvalRegexExtractDev(s_prog, ptr, len, rel, olen, u);
-            if (u) {
-                err = kHybridErrUnsup;
-                olen = 0u;
-            }
-        }
-        d_entry_rel[eid] = rel;
-        d_entry_len[eid] = olen;
-        d_entry_err[eid] = err;
-        l_bytes += olen;
-    }
-    BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
-}
-
-__global__ void RegexExtractDictWriteKernel(DictPushdownDev dp,
-                                            const uint32_t *__restrict__ d_entry_rel,
-                                            const uint32_t *__restrict__ d_entry_len,
-                                            const uint32_t *__restrict__ d_entry_off,
-                                            uint8_t *__restrict__ d_entry_bytes) {
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
-         eid += gridDim.x * kBlockThreads) {
-        const uint32_t olen = d_entry_len[eid];
-        if (olen == 0u) continue;
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
-        CopyBytesSimple(d_entry_bytes + d_entry_off[eid], ptr + d_entry_rel[eid], olen);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // General Multi-Group PikeVM REGEXP_REPLACE (Exact RE2 Replace & GlobalReplace)
 // ---------------------------------------------------------------------------
@@ -1794,27 +1720,11 @@ struct RegexReplaceHybridOp {
     }
 };
 
-template <bool CountUtf8, uint32_t MaxSlots>
-__global__ void RegexReplaceDictI64Kernel(DictPushdownDev dp,
-                                          const RegexProgramDev *__restrict__ d_prog,
-                                          const RegexRewriteDev *__restrict__ d_rew,
-                                          int64_t *__restrict__ d_entry_res) {
-    __shared__ RegexProgramDev s_prog;
-    __shared__ RegexRewriteDev s_rew;
-    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < dp.total_entries;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            bool u = false;
-            const int64_t v = EvalRegexReplaceLenDev<CountUtf8, MaxSlots>(s_prog, s_rew, ptr, len, u);
-            d_entry_res[eid] = u ? kHybridEntryUnsupI64 : v;
-        } else {
-            d_entry_res[eid] = 0LL;
-        }
-    }
-}
+} // namespace tenzza::string::ext
+
+#include "string/string_regexp_dict_kernels.hpp"
+
+namespace tenzza::string::ext {
 
 template <bool AllowFsst, bool CountUtf8, uint32_t MaxSlots>
 __global__ void RegexReplaceRowI64Kernel(ExtStrInputDev src,
@@ -1854,62 +1764,6 @@ __global__ void RegexReplaceRowI64Kernel(ExtStrInputDev src,
     }
     if (l_null != 0u) atomicOr(&d_flags[0], 1u);
     if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
-}
-
-template <uint32_t MaxSlots>
-__global__ void RegexReplaceDictMeasureKernel(DictPushdownDev dp,
-                                              const RegexProgramDev *__restrict__ d_prog,
-                                              const RegexRewriteDev *__restrict__ d_rew,
-                                              uint32_t *__restrict__ d_entry_len,
-                                              uint8_t *__restrict__ d_entry_err,
-                                              uint32_t *__restrict__ d_entry_off,
-                                              unsigned long long *__restrict__ d_total_bytes) {
-    __shared__ RegexProgramDev s_prog;
-    __shared__ RegexRewriteDev s_rew;
-    __shared__ uint64_t s_bytes[kBlockThreads];
-    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
-    const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint64_t l_bytes = 0ULL;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < dp.total_entries;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u, olen = 0u;
-        uint8_t err = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            bool unsup = false, ovf = false;
-            (void)EvalRegexReplaceSpanDev<false, MaxSlots>(s_prog, s_rew, ptr, len, nullptr, olen,
-                                                           unsup, ovf);
-            err = (unsup ? kHybridErrUnsup : 0u) | (ovf ? kHybridErrOvf : 0u);
-            if (err != 0u) olen = 0u;
-        }
-        d_entry_err[eid] = err;
-        d_entry_len[eid] = olen;
-        l_bytes += olen;
-    }
-    BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
-}
-
-template <uint32_t MaxSlots>
-__global__ void RegexReplaceDictWriteKernel(DictPushdownDev dp,
-                                            const RegexProgramDev *__restrict__ d_prog,
-                                            const RegexRewriteDev *__restrict__ d_rew,
-                                            const uint8_t *__restrict__ d_entry_err,
-                                            const uint32_t *__restrict__ d_entry_off,
-                                            uint8_t *__restrict__ d_entry_bytes) {
-    __shared__ RegexProgramDev s_prog;
-    __shared__ RegexRewriteDev s_rew;
-    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < dp.total_entries;
-         eid += gridDim.x * kBlockThreads) {
-        if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u, olen = 0u;
-        if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
-        bool unsup = false, ovf = false;
-        (void)EvalRegexReplaceSpanDev<true, MaxSlots>(
-            s_prog, s_rew, ptr, len, d_entry_bytes + d_entry_off[eid], olen, unsup, ovf);
-    }
 }
 
 template <bool AllowFsst, uint32_t MaxSlots>
@@ -2019,9 +1873,15 @@ inline int32_t LaunchRegexReplaceLenTyped(
         if (!b_eres.Alloc(static_cast<uint64_t>(dph.dev.total_entries) * sizeof(int64_t))) {
             return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }
-        RegexReplaceDictI64Kernel<CountUtf8, MaxSlots>
-            <<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
-                dph.dev, d_prog, d_rew, b_eres.As<int64_t>());
+        if (dph.dev.has_dict_fsst != 0u) {
+            RegexReplaceDictI64Kernel<true, CountUtf8, MaxSlots>
+                <<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
+                    dph.dev, d_prog, d_rew, b_eres.As<int64_t>());
+        } else {
+            RegexReplaceDictI64Kernel<false, CountUtf8, MaxSlots>
+                <<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
+                    dph.dev, d_prog, d_rew, b_eres.As<int64_t>());
+        }
         DictBroadcastI64Kernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
             dph.dev, b_eres.As<int64_t>(), row_count, b_data.As<int64_t>(), b_val.As<uint64_t>(),
             d_flags);
@@ -2078,9 +1938,15 @@ inline int32_t TryDictRegexReplaceTyped(const DictPushdownHost &dph,
     }
     const uint32_t egrid = GridBlocksFor(n_ent);
     auto *d_etotal = b_etotal.As<unsigned long long>();
-    RegexReplaceDictMeasureKernel<MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
-        dph.dev, d_prog, d_rew, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
-        d_etotal);
+    if (dph.dev.has_dict_fsst != 0u) {
+        RegexReplaceDictMeasureKernel<true, MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
+            dph.dev, d_prog, d_rew, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
+            b_eoff.As<uint32_t>(), d_etotal);
+    } else {
+        RegexReplaceDictMeasureKernel<false, MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
+            dph.dev, d_prog, d_rew, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
+            b_eoff.As<uint32_t>(), d_etotal);
+    }
     if (HipFail(hipGetLastError()) ||
         HipFail(tenzza::runtime::prim::InclusiveSum(b_escan.ptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
@@ -2097,9 +1963,15 @@ inline int32_t TryDictRegexReplaceTyped(const DictPushdownHost &dph,
     if (dict_bytes > 0ULL) {
         if (!b_ebytes.Alloc(dict_bytes)) return kDictPushdownFallback;
         guard.dirty = true;
-        RegexReplaceDictWriteKernel<MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
-            dph.dev, d_prog, d_rew, b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
-            b_ebytes.As<uint8_t>());
+        if (dph.dev.has_dict_fsst != 0u) {
+            RegexReplaceDictWriteKernel<true, MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
+                dph.dev, d_prog, d_rew, b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                b_ebytes.As<uint8_t>());
+        } else {
+            RegexReplaceDictWriteKernel<false, MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
+                dph.dev, d_prog, d_rew, b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                b_ebytes.As<uint8_t>());
+        }
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
@@ -2306,9 +2178,10 @@ inline int32_t EvalRegexReplaceHost(const TenzzaColumnView *src_col, const char 
     }
 
     const bool use_dict =
-        (src.kind == kInGlobalDict)
+        (src.kind == kInGlobalDict || src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst)
             ? PrepareDictPushdownHost(src, vnative, vdict, row_count,
-                                      out_mode == TENZZA_RXREP_OUT_VARCHAR, device_id, stream, dph)
+                                      out_mode == TENZZA_RXREP_OUT_VARCHAR, device_id, stream, dph,
+                                      true)
             : false;
 
     const auto *d_prog = b_prog.As<RegexProgramDev>();
@@ -2366,7 +2239,7 @@ inline int32_t TryRunDictRegexpBoolHost(const ExtStrInputDev &src,
         }
     }
 
-    if (!PrepareDictPushdownHost(src, vnative, vdict, rows, false, device_id, stream, dph)) {
+    if (!PrepareDictPushdownHost(src, vnative, vdict, rows, false, device_id, stream, dph, true)) {
         return kDictPushdownFallback;
     }
     const uint64_t valid_words = NumBitmaskWords(rows);
@@ -2376,8 +2249,15 @@ inline int32_t TryRunDictRegexpBoolHost(const ExtStrInputDev &src,
     }
     if (HipFail(hipMemsetAsync(b_flags.ptr, 0, 8u, stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     auto *d_flags = b_flags.As<uint32_t>();
-    RegexBoolDictEntryKernel<<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
-        dph.dev, b_prog.As<RegexProgramDev>(), b_epred.As<uint8_t>());
+    if (dph.dev.has_dict_fsst != 0u) {
+        RegexBoolDictEntryKernel<true>
+            <<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
+                dph.dev, b_prog.As<RegexProgramDev>(), b_epred.As<uint8_t>());
+    } else {
+        RegexBoolDictEntryKernel<false>
+            <<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
+                dph.dev, b_prog.As<RegexProgramDev>(), b_epred.As<uint8_t>());
+    }
     DictBroadcastBoolKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
         dph.dev, b_epred.As<uint8_t>(), rows, b_data.As<uint8_t>(), b_valid.As<uint64_t>(),
         d_flags);
@@ -2396,12 +2276,16 @@ inline int32_t TryRunDictRegexpBoolHost(const ExtStrInputDev &src,
     return TENZZA_STRING_OK;
 }
 
-// O(|dict|) LocalDict + GlobalDict pushdown for REGEXP_EXTRACT.
+// Hybrid VNative (LocalDict + DICT_FSST + SMEM FSST + Uncomp) + GlobalDict pushdown for REGEXP_EXTRACT.
 inline int32_t TryRunDictRegexpExtractHost(const ExtStrInputDev &src,
                                            const std::shared_ptr<GpuVarcharNativeCompCol> &vnative,
                                            const std::shared_ptr<GpuVarcharDictCol> &vdict,
                                            const RegexProgramDev &h_prog, uint64_t rows,
                                            TenzzaColumnView *dst_out, int32_t device_id) {
+    const bool is_vnative =
+        (src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst) && vnative;
+    if (!is_vnative && src.kind != kInGlobalDict) return kDictPushdownFallback;
+
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
     if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) return kDictPushdownFallback;
@@ -2414,20 +2298,33 @@ inline int32_t TryRunDictRegexpExtractHost(const ExtStrInputDev &src,
     unsigned long long h_etotal = 0ULL;
     StreamSyncGuard guard(stream);
 
-    if (!PrepareDictPushdownHost(src, vnative, vdict, rows, true, device_id, stream, dph)) {
+    if (!b_prog.Alloc(sizeof(RegexProgramDev))) return kDictPushdownFallback;
+    guard.dirty = true;
+    if (HipFail(hipMemcpyAsync(b_prog.ptr, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
+                               stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    if (is_vnative) {
+        const int32_t hrc = RunHybridVNativeVarcharHost<RegexExtractHybridOp>(
+            src, vnative, b_prog.As<RegexProgramDev>(), rows, dst_out, device_id, stream);
+        if (hrc != 1) {
+            if (hrc == TENZZA_STRING_OK) guard.dirty = false;
+            return hrc;
+        }
+    }
+
+    if (!PrepareDictPushdownHost(src, vnative, vdict, rows, true, device_id, stream, dph, true)) {
         return kDictPushdownFallback;
     }
-    guard.dirty = true;
     const uint32_t n_ent = dph.dev.total_entries;
     const uint64_t n64 = static_cast<uint64_t>(n_ent);
-    if (!b_prog.Alloc(sizeof(RegexProgramDev)) || !b_erel.Alloc(n64 * sizeof(uint32_t)) ||
+    if (!b_erel.Alloc(n64 * sizeof(uint32_t)) ||
         !b_elen.Alloc(n64 * sizeof(uint32_t)) || !b_eerr.Alloc(n64) ||
         !b_eoff.Alloc((n64 + 1ULL) * sizeof(uint32_t)) || !b_etotal.Alloc(sizeof(unsigned long long))) {
         return kDictPushdownFallback;
     }
-    if (HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream)) ||
-        HipFail(hipMemcpyAsync(b_prog.ptr, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
-                               stream))) {
+    if (HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     auto *d_etotal = b_etotal.As<unsigned long long>();
@@ -2438,9 +2335,15 @@ inline int32_t TryRunDictRegexpExtractHost(const ExtStrInputDev &src,
         return kDictPushdownFallback;
     }
     const uint32_t egrid = GridBlocksFor(n_ent);
-    RegexExtractDictMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
-        dph.dev, b_prog.As<RegexProgramDev>(), b_erel.As<uint32_t>(), b_elen.As<uint32_t>(),
-        b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), d_etotal);
+    if (dph.dev.has_dict_fsst != 0u) {
+        RegexExtractDictMeasureKernel<true><<<egrid, kBlockThreads, 0, stream>>>(
+            dph.dev, b_prog.As<RegexProgramDev>(), b_erel.As<uint32_t>(), b_elen.As<uint32_t>(),
+            b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), d_etotal);
+    } else {
+        RegexExtractDictMeasureKernel<false><<<egrid, kBlockThreads, 0, stream>>>(
+            dph.dev, b_prog.As<RegexProgramDev>(), b_erel.As<uint32_t>(), b_elen.As<uint32_t>(),
+            b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), d_etotal);
+    }
     if (HipFail(hipGetLastError()) ||
         HipFail(tenzza::runtime::prim::InclusiveSum(b_escan.ptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
@@ -2457,9 +2360,15 @@ inline int32_t TryRunDictRegexpExtractHost(const ExtStrInputDev &src,
     if (dict_bytes > 0ULL) {
         if (!b_ebytes.Alloc(dict_bytes)) return kDictPushdownFallback;
         guard.dirty = true;
-        RegexExtractDictWriteKernel<<<egrid, kBlockThreads, 0, stream>>>(
-            dph.dev, b_erel.As<uint32_t>(), b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(),
-            b_ebytes.As<uint8_t>());
+        if (dph.dev.has_dict_fsst != 0u) {
+            RegexExtractDictWriteKernel<true><<<egrid, kBlockThreads, 0, stream>>>(
+                dph.dev, b_erel.As<uint32_t>(), b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(),
+                b_ebytes.As<uint8_t>());
+        } else {
+            RegexExtractDictWriteKernel<false><<<egrid, kBlockThreads, 0, stream>>>(
+                dph.dev, b_erel.As<uint32_t>(), b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(),
+                b_ebytes.As<uint8_t>());
+        }
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }

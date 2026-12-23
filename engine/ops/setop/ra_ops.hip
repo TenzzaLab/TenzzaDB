@@ -232,11 +232,21 @@ struct PlusU64Op {
 struct PlusF64Op {
     __host__ __device__ __forceinline__ double operator()(double a, double b) const { return a + b; }
 };
-struct MinU64Op {
-    __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const { return a < b ? a : b; }
+struct MinU64ValidOp {
+    __host__ __device__ __forceinline__ ValidState<uint64_t> operator()(
+        const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
+        if (a.has_val == 0ULL) return b;
+        if (b.has_val == 0ULL) return a;
+        return (a.val <= b.val) ? a : b;
+    }
 };
-struct MaxU64Op {
-    __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const { return a > b ? a : b; }
+struct MaxU64ValidOp {
+    __host__ __device__ __forceinline__ ValidState<uint64_t> operator()(
+        const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
+        if (a.has_val == 0ULL) return b;
+        if (b.has_val == 0ULL) return a;
+        return (a.val >= b.val) ? a : b;
+    }
 };
 struct MinI128Op {
     __host__ __device__ __forceinline__ TenzzaI128 operator()(TenzzaI128 a, TenzzaI128 b) const {
@@ -305,7 +315,15 @@ struct StoreMinMaxU64Fn {
     __device__ __forceinline__ void operator()(const ValidState<uint64_t> &st, void *dst,
                                                int32_t dt, uint32_t row, uint8_t *vf) const {
         if (st.has_val) {
-            DecodeOrderU64(dst, dt, row, st.val);
+            if ((st.has_val & 2ULL) != 0ULL && dt == TENZZA_DTYPE_F32) {
+                static_cast<float *>(dst)[row] =
+                    tenzza::runtime::semantics::BitsToFloat(0x80000000u);
+            } else if ((st.has_val & 2ULL) != 0ULL && dt == TENZZA_DTYPE_F64) {
+                static_cast<double *>(dst)[row] =
+                    tenzza::runtime::semantics::BitsToDouble(0x8000000000000000ULL);
+            } else {
+                DecodeOrderU64(dst, dt, row, st.val);
+            }
             vf[row] = 1u;
         } else {
             WriteZeroFixed(dst, dt, row);
@@ -517,8 +535,8 @@ __host__ __device__ __forceinline__ uint64_t EncodeOrderU64(const void *data, in
     case TENZZA_DTYPE_U16:  return static_cast<const uint16_t *>(data)[row];
     case TENZZA_DTYPE_U32:  return static_cast<const uint32_t *>(data)[row];
     case TENZZA_DTYPE_U64:  return static_cast<const uint64_t *>(data)[row];
-    case TENZZA_DTYPE_F32:  return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(static_cast<const float *>(data)[row]));
-    case TENZZA_DTYPE_F64:  return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(static_cast<const double *>(data)[row]);
+    case TENZZA_DTYPE_F32:  return static_cast<uint64_t>(tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(data)[row]));
+    case TENZZA_DTYPE_F64:  return tenzza::runtime::prim::DoubleToCanonicalOrderKey(static_cast<const double *>(data)[row]);
     default:            return 0ULL;
     }
 }
@@ -721,9 +739,21 @@ __global__ void PrepWinMinMaxU64Kernel(const uint32_t *sorted_rows, const void *
                                        ValidState<uint64_t> *out) {
     TENZZA_RA_GRID_STRIDE(s, n) {
         const uint32_t r = sorted_rows[s];
-        out[s] = tenzza::runtime::prim::BitmaskRowValid(src_valid, r)
-                     ? ValidState<uint64_t>{EncodeOrderU64(src_data, src_dtype, r), 1ULL}
-                     : ValidState<uint64_t>{0ULL, 0ULL};
+        if (!tenzza::runtime::prim::BitmaskRowValid(src_valid, r)) {
+            out[s] = ValidState<uint64_t>{0ULL, 0ULL};
+            continue;
+        }
+        uint64_t tag = 1ULL;
+        if (src_dtype == TENZZA_DTYPE_F32 &&
+            tenzza::runtime::semantics::FloatToBits(static_cast<const float *>(src_data)[r]) ==
+                0x80000000u) {
+            tag = 3ULL;
+        } else if (src_dtype == TENZZA_DTYPE_F64 &&
+                   tenzza::runtime::semantics::DoubleToBits(
+                       static_cast<const double *>(src_data)[r]) == 0x8000000000000000ULL) {
+            tag = 3ULL;
+        }
+        out[s] = ValidState<uint64_t>{EncodeOrderU64(src_data, src_dtype, r), tag};
     }
 }
 
@@ -1138,9 +1168,9 @@ int32_t PlanWindowOutput(const TenzzaTableDesc *input_table, const TenzzaWindowS
         else if (fn == TENZZA_WIN_MAX && val_dtype == TENZZA_DTYPE_I128)
             qrc = QueryWindowAggTemp<ValidState<TenzzaI128>>(spec->frame_kind, n_sz, ValidCombineOp<TenzzaI128, MaxI128Op>{MaxI128Op{}}, max_temp);
         else if (fn == TENZZA_WIN_MIN)
-            qrc = QueryWindowAggTemp<ValidState<uint64_t>>(spec->frame_kind, n_sz, ValidCombineOp<uint64_t, MinU64Op>{MinU64Op{}}, max_temp);
+            qrc = QueryWindowAggTemp<ValidState<uint64_t>>(spec->frame_kind, n_sz, MinU64ValidOp{}, max_temp);
         else if (fn == TENZZA_WIN_MAX)
-            qrc = QueryWindowAggTemp<ValidState<uint64_t>>(spec->frame_kind, n_sz, ValidCombineOp<uint64_t, MaxU64Op>{MaxU64Op{}}, max_temp);
+            qrc = QueryWindowAggTemp<ValidState<uint64_t>>(spec->frame_kind, n_sz, MaxU64ValidOp{}, max_temp);
         else
             qrc = QueryWindowAggTemp<uint64_t>(spec->frame_kind, n_sz, PlusU64Op{}, max_temp);
         if (qrc != TENZZA_WIN_OK) return qrc;
@@ -1260,15 +1290,13 @@ int32_t EvalWindowOutput(const TenzzaTableDesc *input_table, const TenzzaWindowS
                   ? ExecuteWindowAgg<ValidState<uint64_t>>(
                         spec->frame_kind, n, num_peers, d_sorted_rows, d_part_id, d_peer_id,
                         d_peer_part_id, d_rle_unique, d_num_runs, d_state_a, d_state_b, d_temp,
-                        temp_alloc, dst_out, d_out_valid_flags,
-                        ValidCombineOp<uint64_t, MinU64Op>{MinU64Op{}}, prep, StoreMinMaxU64Fn{},
-                        stream)
+                        temp_alloc, dst_out, d_out_valid_flags, MinU64ValidOp{}, prep,
+                        StoreMinMaxU64Fn{}, stream)
                   : ExecuteWindowAgg<ValidState<uint64_t>>(
                         spec->frame_kind, n, num_peers, d_sorted_rows, d_part_id, d_peer_id,
                         d_peer_part_id, d_rle_unique, d_num_runs, d_state_a, d_state_b, d_temp,
-                        temp_alloc, dst_out, d_out_valid_flags,
-                        ValidCombineOp<uint64_t, MaxU64Op>{MaxU64Op{}}, prep, StoreMinMaxU64Fn{},
-                        stream);
+                        temp_alloc, dst_out, d_out_valid_flags, MaxU64ValidOp{}, prep,
+                        StoreMinMaxU64Fn{}, stream);
     } else {
         const bool is_star = (fn == TENZZA_WIN_COUNT_STAR);
         const uint64_t *val_valid = is_star ? nullptr : val_col->d_valid_bits;

@@ -6,6 +6,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/func_alias_canonical.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -1091,7 +1092,11 @@ bool ExprLoweringBuilder::LowerDecimalRoundTrunc(const BoundFunctionExpression &
 }
 
 bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8_t &out_reg) {
-    const std::string lname = StringUtil::Lower(fn.function.name);
+    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
+    if (lname == "pi" && fn.children.empty() &&
+        fn.return_type.id() == LogicalTypeId::DOUBLE) {
+        return EmitConstF64(3.14159265358979323846, out_reg);
+    }
     uint64_t key = 0u;
     if (fn.children.size() == 1u && fn.children[0] &&
         PlanTemporalKey(lname, fn.children[0]->return_type.id(), fn.return_type.id(), key)) {
@@ -1480,7 +1485,7 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
                                 static_cast<uint32_t>(dec_s))) {
                     op = i128 ? TENZZA_EOP_DECIMAL128_MUL : TENZZA_EOP_DECIMAL_MULTIPLY;
                     matched = checked = true;
-                } else if (lname == "/") {
+                } else if (lname == "/" || lname == "//") {
                     op = i128 ? TENZZA_EOP_DECIMAL128_DIV : TENZZA_EOP_DECIMAL_DIV;
                     matched = checked = true;
                     dec_div_shift = static_cast<int64_t>(dec_s) + static_cast<int64_t>(rs) -
@@ -1548,6 +1553,37 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
             } else if (lname == "/") {
                 op = TENZZA_EOP_DIVIDE; matched = true;
             } else if (lname == "//") {
+                if (IsFloatLogicalTypeExt(fn.return_type)) {
+                    // DuckDB float `//` and `divide(f, g)` return NULL when divisor == 0.0,
+                    // otherwise IEEE-754 lhs / rhs.
+                    uint8_t lreg = 0u, rreg = 0u, c0 = 0u, eq0 = 0u, quot = 0u, nreg = 0u;
+                    const bool is_f32 = (fn.return_type.id() == LogicalTypeId::FLOAT);
+                    if (!LowerNodeOrTypedNull(*fn.children[0], fn.return_type, lreg) ||
+                        !LowerNodeOrTypedNull(*fn.children[1], fn.return_type, rreg)) {
+                        return false;
+                    }
+                    if (RegDType(lreg) != dst_dt || RegDType(rreg) != dst_dt) {
+                        return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                                    "float divide operand dtype mismatch");
+                    }
+                    bool c0_ok = false;
+                    if (is_f32) {
+                        c0_ok = EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_F32,
+                                                        0u, 0u, 0u, 0u, 0u, 0LL, 0ULL),
+                                          c0);
+                    } else {
+                        c0_ok = EmitConstF64(0.0, c0);
+                    }
+                    if (!c0_ok ||
+                        !EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, rreg, c0),
+                                   eq0) ||
+                        !EmitInstr(MakeExprInstr(TENZZA_EOP_DIVIDE, dst_dt, lreg, rreg), quot) ||
+                        !EmitNullConst(fn.return_type, nreg)) {
+                        return false;
+                    }
+                    return EmitInstr(
+                        MakeExprInstr(TENZZA_EOP_CASE_WHEN, dst_dt, eq0, nreg, quot), out_reg);
+                }
                 op = TENZZA_EOP_INT_DIV; matched = true; checked = IsSignedIntOrDecExt(fn.return_type);
             } else if (lname == "%" || lname == "mod") {
                 op = TENZZA_EOP_MOD; matched = true;

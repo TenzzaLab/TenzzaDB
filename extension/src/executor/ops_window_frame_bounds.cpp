@@ -84,7 +84,8 @@ bool IsCoreDirectWindowAggName(const std::string &lname, size_t nargs,
     if (lname == "avg" && nargs == 1u) {
         const LogicalTypeId rid = ret_type.id();
         return rid != LogicalTypeId::TIME && rid != LogicalTypeId::TIMESTAMP &&
-               rid != LogicalTypeId::TIMESTAMP_TZ;
+               rid != LogicalTypeId::TIMESTAMP_TZ && rid != LogicalTypeId::TIME_TZ &&
+               rid != LogicalTypeId::INTERVAL;
     }
     return false;
 }
@@ -203,8 +204,7 @@ static bool ValidateRangeOrderKeyForAsof(const BoundWindowExpression &wexpr, std
         return false;
     }
     const LogicalType &ot = wexpr.orders[0].expression->return_type;
-    if (ot.IsNested() || ot.id() == LogicalTypeId::INTERVAL ||
-        ot.id() == LogicalTypeId::TIME_TZ || ot.id() == LogicalTypeId::SQLNULL) {
+    if (ot.IsNested() || ot.id() == LogicalTypeId::SQLNULL) {
         fail_out = "unsupported ORDER BY type for GPU RANGE window: " + ot.ToString();
         return false;
     }
@@ -1328,12 +1328,19 @@ void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &
             DeviceColumn s_target = GatherColumn(target_orig, out_frame.perm_i32.data.As<int32_t>(),
                                                  n, false, state.device_id);
             EnsureFlatOnGpu(s_target, state.device_id);
-            DeviceColumn cmp_ord =
-                (s_ord0.logical_type.id() == LogicalTypeId::DATE &&
-                 s_target.logical_type.id() == LogicalTypeId::TIMESTAMP)
-                    ? CastColumnOnGpu(state, s_ord0, LogicalType::TIMESTAMP)
-                    : ShareColumn(s_ord0);
+            DeviceColumn cmp_ord;
+            if (s_ord0.logical_type.id() == LogicalTypeId::DATE &&
+                s_target.logical_type.id() == LogicalTypeId::TIMESTAMP) {
+                cmp_ord = CastColumnOnGpu(state, s_ord0, LogicalType::TIMESTAMP);
+            } else if (s_ord0.logical_type.id() == LogicalTypeId::INTERVAL ||
+                       s_ord0.logical_type.id() == LogicalTypeId::TIME_TZ) {
+                cmp_ord = MakeTemporalComparisonKey(state, s_ord0);
+                s_target = MakeTemporalComparisonKey(state, s_target);
+            } else {
+                cmp_ord = ShareColumn(s_ord0);
+            }
             EnsureFlatOnGpu(cmp_ord, state.device_id);
+            EnsureFlatOnGpu(s_target, state.device_id);
             CheckRangeTargetDirectionOnGpu(state, cmp_ord, s_target, is_prec, order_desc);
             return ResolveRangeBoundViaAsofOnGpu(state, out_frame.s_pid, cmp_ord, s_target,
                                                  out_frame.peer_lo, out_frame.peer_hi, nn_lo, nn_hi,

@@ -5,39 +5,9 @@
 #pragma once
 
 #include "string/string_hybrid_seg_core.hpp"
+#include "string/string_hybrid_long_fsst.hpp"
 
 namespace tenzza::string::ext {
-
-// Single-pass bounded FSST decompressor operating on __shared__ symbol table.
-__device__ __forceinline__ bool FsstDecompressBoundedDev(const uint8_t *cptr, uint32_t clen,
-                                                         const uint64_t *sym,
-                                                         const uint8_t *slen, uint8_t *dst,
-                                                         uint32_t cap, uint32_t &out_len) {
-    uint32_t out = 0u;
-    uint32_t i = 0u;
-    while (i < clen) {
-        const uint8_t c = cptr[i];
-        if (c == 255u) {
-            if (i + 1u < clen) {
-                if (out >= cap) return false;
-                dst[out++] = cptr[i + 1u];
-            }
-            i += 2u;
-        } else {
-            const uint32_t L = static_cast<uint32_t>(slen[c]);
-            if (out + L > cap) return false;
-            uint64_t w = sym[c];
-            for (uint32_t k = 0u; k < L; ++k) {
-                dst[out + k] = static_cast<uint8_t>(w & 0xFFu);
-                w >>= 8u;
-            }
-            out += L;
-            i += 1u;
-        }
-    }
-    out_len = out;
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // Hybrid Per-Segment SMEM-FSST I64 & BOOL Kernels
@@ -240,7 +210,7 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
 // Hybrid Per-Segment VARCHAR Kernels (LocalDict O(|dict|) + SMEM FSST + Uncomp)
 // ---------------------------------------------------------------------------
 
-template <typename EvalOp>
+template <typename EvalOp, bool HasDictFsst = false>
 __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
                                              const HybridSegSlice *__restrict__ d_ld,
                                              const uint32_t *__restrict__ d_ld_entry_base,
@@ -255,8 +225,19 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
     __shared__ uint64_t s_bytes[kBlockThreads];
+    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
+    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
+    __shared__ uint32_t s_fsst_loaded_seg;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    if constexpr (HasDictFsst) {
+        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
+        __syncthreads();
+    } else {
+        (void)s_fsst_sym;
+        (void)s_fsst_slen;
+        (void)s_fsst_loaded_seg;
+    }
     uint64_t l_bytes = 0ULL;
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
          base += gridDim.x * kBlockThreads) {
@@ -279,20 +260,61 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
             }
         }
         __syncthreads();
+        if constexpr (HasDictFsst) {
+            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
+                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
+                src.d_fsst_slens != nullptr) {
+                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
+                s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
+                s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
+                __syncthreads();
+                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
+                __syncthreads();
+            }
+        }
         const uint32_t eid = base + tid;
         if (eid < total_entries) {
             const uint8_t *ptr = nullptr;
             uint32_t len = 0u;
+            bool is_fsst = false;
+            uint32_t fsid = 0xFFFFFFFFu;
             const bool ok =
                 (s_same_seg != 0u)
-                    ? ReadHybridLdEntryWithSegDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
-                                                  len)
-                    : ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid,
-                                           ptr, len);
+                    ? ReadHybridLdEntryWithSegExDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
+                                                    len, is_fsst, fsid)
+                    : ReadHybridLdEntryExDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld,
+                                             eid, ptr, len, is_fsst, fsid);
             if (ok) {
                 uint32_t olen = 0u;
                 bool u = false, ovf = false;
-                EvalOp::EvalVarcharMeasure(s_op, ptr, len, olen, u, ovf);
+                if constexpr (HasDictFsst) {
+                    if (is_fsst) {
+                        const uint64_t *sym =
+                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
+                                ? s_fsst_sym
+                                : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
+                        const uint8_t *slen =
+                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
+                                ? s_fsst_slen
+                                : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
+                        uint8_t dec[kFsstStackBufBytes];
+                        uint32_t dl = 0u;
+                        if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec, kFsstStackBufBytes,
+                                                     dl)) {
+                            EvalOp::EvalVarcharMeasure(s_op, dec, dl, olen, u, ovf);
+                        } else {
+                            d_entry_err[eid] = kHybridErrFsstLong;
+                            d_entry_len[eid] = 0u;
+                            atomicAdd(d_total_bytes + 1, 1ULL);
+                            continue;
+                        }
+                    } else {
+                        EvalOp::EvalVarcharMeasure(s_op, ptr, len, olen, u, ovf);
+                    }
+                } else {
+                    EvalOp::EvalVarcharMeasure(s_op, ptr, len, olen, u, ovf);
+                }
                 const uint8_t err = (u ? kHybridErrUnsup : 0u) | (ovf ? kHybridErrOvf : 0u);
                 d_entry_err[eid] = err;
                 d_entry_len[eid] = (err == 0u) ? olen : 0u;
@@ -306,7 +328,7 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
     BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
 }
 
-template <typename EvalOp>
+template <typename EvalOp, bool HasDictFsst = false>
 __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
                                            const HybridSegSlice *__restrict__ d_ld,
                                            const uint32_t *__restrict__ d_ld_entry_base,
@@ -320,8 +342,19 @@ __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
     __shared__ VarcharNativeSegDesc s_seg;
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
+    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
+    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
+    __shared__ uint32_t s_fsst_loaded_seg;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    if constexpr (HasDictFsst) {
+        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
+        __syncthreads();
+    } else {
+        (void)s_fsst_sym;
+        (void)s_fsst_slen;
+        (void)s_fsst_loaded_seg;
+    }
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
          base += gridDim.x * kBlockThreads) {
         __syncthreads();
@@ -343,17 +376,56 @@ __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
             }
         }
         __syncthreads();
+        if constexpr (HasDictFsst) {
+            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
+                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
+                src.d_fsst_slens != nullptr) {
+                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
+                s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
+                s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
+                __syncthreads();
+                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
+                __syncthreads();
+            }
+        }
         const uint32_t eid = base + tid;
         if (eid < total_entries && d_entry_err[eid] == 0u) {
             const uint8_t *ptr = nullptr;
             uint32_t len = 0u;
+            bool is_fsst = false;
+            uint32_t fsid = 0xFFFFFFFFu;
             const bool ok =
                 (s_same_seg != 0u)
-                    ? ReadHybridLdEntryWithSegDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
-                                                  len)
-                    : ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid,
-                                           ptr, len);
-            if (ok) EvalOp::EvalVarcharWrite(s_op, ptr, len, d_entry_bytes + d_entry_off[eid]);
+                    ? ReadHybridLdEntryWithSegExDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
+                                                    len, is_fsst, fsid)
+                    : ReadHybridLdEntryExDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld,
+                                             eid, ptr, len, is_fsst, fsid);
+            if (ok) {
+                uint8_t *dst = d_entry_bytes + d_entry_off[eid];
+                if constexpr (HasDictFsst) {
+                    if (is_fsst) {
+                        const uint64_t *sym =
+                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
+                                ? s_fsst_sym
+                                : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
+                        const uint8_t *slen =
+                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
+                                ? s_fsst_slen
+                                : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
+                        uint8_t dec[kFsstStackBufBytes];
+                        uint32_t dl = 0u;
+                        if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec, kFsstStackBufBytes,
+                                                     dl)) {
+                            EvalOp::EvalVarcharWrite(s_op, dec, dl, dst);
+                        }
+                    } else {
+                        EvalOp::EvalVarcharWrite(s_op, ptr, len, dst);
+                    }
+                } else {
+                    EvalOp::EvalVarcharWrite(s_op, ptr, len, dst);
+                }
+            }
         }
     }
 }
@@ -778,11 +850,19 @@ inline int32_t RunHybridVNativeI64Host(const ExtStrInputDev &src,
         if (!b_eres.Alloc(static_cast<uint64_t>(plan.ld_total_entries) * sizeof(int64_t))) {
             return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }
-        HybridLdEvalI64Kernel<EvalOp>
-            <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
-                src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
-                static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args,
-                b_eres.As<int64_t>());
+        if (plan.ld_has_dict_fsst) {
+            HybridLdEvalI64Kernel<EvalOp, true>
+                <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+                    src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                    static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args,
+                    b_eres.As<int64_t>());
+        } else {
+            HybridLdEvalI64Kernel<EvalOp, false>
+                <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+                    src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                    static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args,
+                    b_eres.As<int64_t>());
+        }
         const dim3 g_ld =
             HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
         HybridLdBroadcastI64Kernel<<<g_ld, kBlockThreads, 0, stream>>>(
@@ -814,6 +894,37 @@ inline int32_t RunHybridVNativeI64Host(const ExtStrInputDev &src,
         HipFail(hipMemcpyAsync(h_flags, d_flags, 8u, hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    if ((h_flags[1] & kHybridErrUnsup) != 0u) {
+        guard.dirty = false;
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    }
+    if ((h_flags[1] & kHybridErrFsstLong) != 0u && !plan.h_ld.empty() && plan.ld_has_dict_fsst) {
+        HybridLongFsstBatch lbatch(device_id);
+        const int32_t lrc = PrepareHybridLdLongFsstBatchHost<int64_t>(
+            src, plan, b_eres.As<int64_t>(), kHybridEntryFsstLongI64, device_id, stream, lbatch);
+        if (lrc != TENZZA_STRING_OK) return lrc;
+        if (lbatch.count > 0u) {
+            HybridLdEvalLongI64Kernel<EvalOp><<<GridBlocksFor(lbatch.count), kBlockThreads, 0, stream>>>(
+                lbatch.count, lbatch.b_eids.As<uint32_t>(), lbatch.b_offs.As<uint64_t>(),
+                lbatch.b_lens.As<uint64_t>(), lbatch.b_dec.As<uint8_t>(), args,
+                b_eres.As<int64_t>());
+            const uint32_t zero_err = 0u;
+            if (HipFail(hipMemcpyAsync(d_flags + 1, &zero_err, sizeof(uint32_t),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            const dim3 g_ld =
+                HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
+            HybridLdBroadcastI64Kernel<<<g_ld, kBlockThreads, 0, stream>>>(
+                src, plan.d_ld, static_cast<uint32_t>(plan.h_ld.size()), b_eres.As<int64_t>(),
+                b_data.As<int64_t>(), d_val, d_flags);
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(h_flags, d_flags, 8u, hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+        }
     }
     guard.dirty = false;
     if (h_flags[1] != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
@@ -915,7 +1026,7 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
             return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }
         bool ran_ld_swar = false;
-        if (use_swar_prefilter) {
+        if (use_swar_prefilter && !plan.ld_has_dict_fsst) {
             std::vector<HybridSwarByteTile> h_ld_tiles;
             build_byte_tiles(plan.h_ld, true, h_ld_tiles);
             if (!HipFail(hipMemsetAsync(b_eres.ptr, 0, plan.ld_total_entries, stream))) {
@@ -969,11 +1080,19 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
             }
         }
         if (!ran_ld_swar) {
-            HybridLdEvalBoolKernel<EvalOp>
-                <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
-                    src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
-                    static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args, req_lit,
-                    b_eres.As<uint8_t>());
+            if (plan.ld_has_dict_fsst) {
+                HybridLdEvalBoolKernel<EvalOp, true>
+                    <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+                        src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                        static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args,
+                        req_lit, b_eres.As<uint8_t>());
+            } else {
+                HybridLdEvalBoolKernel<EvalOp, false>
+                    <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+                        src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                        static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args,
+                        req_lit, b_eres.As<uint8_t>());
+            }
         }
         const dim3 g_ld =
             HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
@@ -1041,6 +1160,38 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
+    if ((h_flags[1] & kHybridErrUnsup) != 0u) {
+        guard.dirty = false;
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    }
+    if ((h_flags[1] & kHybridErrFsstLong) != 0u && !plan.h_ld.empty() && plan.ld_has_dict_fsst) {
+        HybridLongFsstBatch lbatch(device_id);
+        const int32_t lrc = PrepareHybridLdLongFsstBatchHost<uint8_t>(
+            src, plan, b_eres.As<uint8_t>(), kHybridEntryFsstLongBool, device_id, stream, lbatch);
+        if (lrc != TENZZA_STRING_OK) return lrc;
+        if (lbatch.count > 0u) {
+            HybridLdEvalLongBoolKernel<EvalOp>
+                <<<GridBlocksFor(lbatch.count), kBlockThreads, 0, stream>>>(
+                    lbatch.count, lbatch.b_eids.As<uint32_t>(), lbatch.b_offs.As<uint64_t>(),
+                    lbatch.b_lens.As<uint64_t>(), lbatch.b_dec.As<uint8_t>(), args, req_lit,
+                    b_eres.As<uint8_t>());
+            const uint32_t zero_err = 0u;
+            if (HipFail(hipMemcpyAsync(d_flags + 1, &zero_err, sizeof(uint32_t),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            const dim3 g_ld =
+                HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
+            HybridLdBroadcastBoolKernel<<<g_ld, kBlockThreads, 0, stream>>>(
+                src, plan.d_ld, static_cast<uint32_t>(plan.h_ld.size()), b_eres.As<uint8_t>(),
+                b_data.As<uint8_t>(), d_val, d_flags);
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(h_flags, d_flags, 8u, hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+        }
+    }
     guard.dirty = false;
     if (h_flags[1] != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     dst_out->dtype = TENZZA_DTYPE_BOOL;
@@ -1067,8 +1218,16 @@ inline int32_t RunHybridVNativeVarcharHost(
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
     ScopedDeviceBuf b_off(device_id), b_len(device_id), b_val(device_id), b_data(device_id),
         b_scan_tmp(device_id), b_meta(device_id), b_elen(device_id), b_eoff(device_id),
-        b_eerr(device_id), b_etotal(device_id), b_escan(device_id), b_ebytes(device_id);
-    unsigned long long h_etotal = 0ULL;
+        b_eerr(device_id), b_etotal(device_id), b_escan(device_id), b_ebytes(device_id),
+        b_ld_fb(device_id);
+    std::vector<HybridSegSlice> h_ld_fb_uncomp;
+    std::vector<HybridSegSlice> h_ld_fb_fsst;
+    uint32_t ld_fb_uncomp_max = 0u;
+    uint32_t ld_fb_fsst_max = 0u;
+    const HybridSegSlice *d_ld_fb_uncomp = nullptr;
+    const HybridSegSlice *d_ld_fb_fsst = nullptr;
+    unsigned long long h_etotal[2]{0ULL, 0ULL};
+    HybridLongFsstBatch lbatch_vc(device_id);
     struct MetaPod {
         uint32_t flags[2];
         unsigned long long total_bytes;
@@ -1087,34 +1246,85 @@ inline int32_t RunHybridVNativeVarcharHost(
         if (b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) &&
             b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) &&
             b_eerr.Alloc(static_cast<uint64_t>(n_ent)) &&
-            b_etotal.Alloc(sizeof(unsigned long long)) &&
-            !HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream)) &&
+            b_etotal.Alloc(2u * sizeof(unsigned long long)) &&
+            !HipFail(hipMemsetAsync(b_etotal.ptr, 0, 2u * sizeof(unsigned long long), stream)) &&
             !HipFail(hipMemsetAsync(b_eoff.ptr, 0, sizeof(uint32_t), stream)) &&
             !HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, escan_bytes, b_elen.As<uint32_t>(),
                                                  b_eoff.As<uint32_t>() + 1, n_ent, stream)) &&
             b_escan.Alloc(escan_bytes)) {
             const uint32_t egrid = GridBlocksFor(n_ent);
-            HybridLdMeasureVarcharKernel<EvalOp><<<egrid, kBlockThreads, 0, stream>>>(
-                src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
-                static_cast<uint32_t>(plan.h_ld.size()), n_ent, args, b_elen.As<uint32_t>(),
-                b_eerr.As<uint8_t>(), b_etotal.As<unsigned long long>());
+            if (plan.ld_has_dict_fsst) {
+                HybridLdMeasureVarcharKernel<EvalOp, true><<<egrid, kBlockThreads, 0, stream>>>(
+                    src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                    static_cast<uint32_t>(plan.h_ld.size()), n_ent, args, b_elen.As<uint32_t>(),
+                    b_eerr.As<uint8_t>(), b_etotal.As<unsigned long long>());
+            } else {
+                HybridLdMeasureVarcharKernel<EvalOp, false><<<egrid, kBlockThreads, 0, stream>>>(
+                    src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                    static_cast<uint32_t>(plan.h_ld.size()), n_ent, args, b_elen.As<uint32_t>(),
+                    b_eerr.As<uint8_t>(), b_etotal.As<unsigned long long>());
+            }
             if (!HipFail(hipGetLastError()) &&
-                !HipFail(tenzza::runtime::prim::InclusiveSum(b_escan.ptr, escan_bytes,
-                                                     b_elen.As<uint32_t>(),
-                                                     b_eoff.As<uint32_t>() + 1, n_ent, stream)) &&
-                !HipFail(hipMemcpyAsync(&h_etotal, b_etotal.ptr, sizeof(unsigned long long),
+                !HipFail(hipMemcpyAsync(h_etotal, b_etotal.ptr, 2u * sizeof(unsigned long long),
                                         hipMemcpyDeviceToHost, stream)) &&
                 !HipFail(hipStreamSynchronize(stream))) {
-                const uint64_t dict_bytes = static_cast<uint64_t>(h_etotal);
+                if (h_etotal[1] > 0ULL && plan.ld_has_dict_fsst) {
+                    const int32_t lrc = PrepareHybridLdLongFsstBatchHost<uint8_t>(
+                        src, plan, b_eerr.As<uint8_t>(), kHybridErrFsstLong, device_id, stream,
+                        lbatch_vc);
+                    if (lrc != TENZZA_STRING_OK) return lrc;
+                    if (lbatch_vc.count > 0u) {
+                        HybridLdMeasureLongVarcharKernel<EvalOp>
+                            <<<GridBlocksFor(lbatch_vc.count), kBlockThreads, 0, stream>>>(
+                                lbatch_vc.count, lbatch_vc.b_eids.As<uint32_t>(),
+                                lbatch_vc.b_offs.As<uint64_t>(), lbatch_vc.b_lens.As<uint64_t>(),
+                                lbatch_vc.b_dec.As<uint8_t>(), args, b_elen.As<uint32_t>(),
+                                b_eerr.As<uint8_t>(), b_etotal.As<unsigned long long>());
+                        if (HipFail(hipGetLastError()) ||
+                            HipFail(hipMemcpyAsync(h_etotal, b_etotal.ptr,
+                                                   sizeof(unsigned long long),
+                                                   hipMemcpyDeviceToHost, stream)) ||
+                            HipFail(hipStreamSynchronize(stream))) {
+                            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                        }
+                    }
+                }
+                if (HipFail(tenzza::runtime::prim::InclusiveSum(b_escan.ptr, escan_bytes,
+                                                        b_elen.As<uint32_t>(),
+                                                        b_eoff.As<uint32_t>() + 1, n_ent,
+                                                        stream))) {
+                    return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                }
+                const uint64_t dict_bytes = static_cast<uint64_t>(h_etotal[0]);
                 if (dict_bytes <= HybridMaxDictMaterializeBytes(device_id) &&
                     dict_bytes <= kMaxExtOutBytes) {
                     if (dict_bytes == 0ULL) {
                         use_ld_dict = true;
                     } else if (b_ebytes.Alloc(dict_bytes)) {
-                        HybridLdWriteVarcharKernel<EvalOp><<<egrid, kBlockThreads, 0, stream>>>(
-                            src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
-                            static_cast<uint32_t>(plan.h_ld.size()), n_ent, args,
-                            b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                        if (plan.ld_has_dict_fsst) {
+                            HybridLdWriteVarcharKernel<EvalOp, true>
+                                <<<egrid, kBlockThreads, 0, stream>>>(
+                                    src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                                    static_cast<uint32_t>(plan.h_ld.size()), n_ent, args,
+                                    b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                                    b_ebytes.As<uint8_t>());
+                            if (lbatch_vc.count > 0u) {
+                                HybridLdWriteLongVarcharKernel<EvalOp>
+                                    <<<GridBlocksFor(lbatch_vc.count), kBlockThreads, 0, stream>>>(
+                                        lbatch_vc.count, lbatch_vc.b_eids.As<uint32_t>(),
+                                        lbatch_vc.b_offs.As<uint64_t>(),
+                                        lbatch_vc.b_lens.As<uint64_t>(),
+                                        lbatch_vc.b_dec.As<uint8_t>(), args, b_eerr.As<uint8_t>(),
+                                        b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                            }
+                        } else {
+                            HybridLdWriteVarcharKernel<EvalOp, false>
+                                <<<egrid, kBlockThreads, 0, stream>>>(
+                                    src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+                                    static_cast<uint32_t>(plan.h_ld.size()), n_ent, args,
+                                    b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                                    b_ebytes.As<uint8_t>());
+                        }
                         if (!HipFail(hipGetLastError())) {
                             use_ld_dict = true;
                         } else {
@@ -1124,6 +1334,36 @@ inline int32_t RunHybridVNativeVarcharHost(
                 }
             } else {
                 return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+        }
+        if (!use_ld_dict && plan.ld_has_dict_fsst) {
+            for (const auto &sl : plan.h_ld) {
+                if (vnative->h_segs[sl.seg_idx].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                    h_ld_fb_fsst.push_back(sl);
+                    if (sl.local_count > ld_fb_fsst_max) ld_fb_fsst_max = sl.local_count;
+                } else {
+                    h_ld_fb_uncomp.push_back(sl);
+                    if (sl.local_count > ld_fb_uncomp_max) ld_fb_uncomp_max = sl.local_count;
+                }
+            }
+            const size_t sz_u = h_ld_fb_uncomp.size() * sizeof(HybridSegSlice);
+            const size_t sz_f = h_ld_fb_fsst.size() * sizeof(HybridSegSlice);
+            const size_t off_f = (sz_u + 15u) & ~15u;
+            const size_t tot_fb = off_f + sz_f;
+            if (tot_fb > 0u) {
+                std::vector<uint8_t> h_fb(tot_fb, 0u);
+                if (sz_u > 0u) std::memcpy(h_fb.data(), h_ld_fb_uncomp.data(), sz_u);
+                if (sz_f > 0u) std::memcpy(h_fb.data() + off_f, h_ld_fb_fsst.data(), sz_f);
+                if (!b_ld_fb.Alloc(tot_fb)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+                if (HipFail(hipMemcpyAsync(b_ld_fb.ptr, h_fb.data(), tot_fb, hipMemcpyHostToDevice,
+                                           stream))) {
+                    return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                }
+                const auto *fb_base = static_cast<const uint8_t *>(b_ld_fb.ptr);
+                if (sz_u > 0u) d_ld_fb_uncomp = reinterpret_cast<const HybridSegSlice *>(fb_base);
+                if (sz_f > 0u) {
+                    d_ld_fb_fsst = reinterpret_cast<const HybridSegSlice *>(fb_base + off_f);
+                }
             }
         }
     }
@@ -1153,13 +1393,30 @@ inline int32_t RunHybridVNativeVarcharHost(
     if (!b_scan_tmp.Alloc(scan_tmp_bytes)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
 
     if (!plan.h_ld.empty()) {
-        const dim3 g_ld =
-            HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
         if (use_ld_dict) {
+            const dim3 g_ld =
+                HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
             HybridLdBroadcastVarcharMeasureKernel<<<g_ld, kBlockThreads, 0, stream>>>(
                 src, plan.d_ld, static_cast<uint32_t>(plan.h_ld.size()), b_elen.As<uint32_t>(),
                 b_eerr.As<uint8_t>(), b_len.As<uint32_t>(), d_val, d_flags, d_total);
+        } else if (plan.ld_has_dict_fsst) {
+            if (!h_ld_fb_uncomp.empty()) {
+                const dim3 g_u =
+                    HybridBucketGrid(static_cast<uint32_t>(h_ld_fb_uncomp.size()), ld_fb_uncomp_max);
+                HybridUncompMeasureVarcharKernel<EvalOp><<<g_u, kBlockThreads, 0, stream>>>(
+                    src, d_ld_fb_uncomp, static_cast<uint32_t>(h_ld_fb_uncomp.size()), args,
+                    b_len.As<uint32_t>(), d_val, d_flags, d_total);
+            }
+            if (!h_ld_fb_fsst.empty()) {
+                const dim3 g_f =
+                    HybridBucketGrid(static_cast<uint32_t>(h_ld_fb_fsst.size()), ld_fb_fsst_max);
+                HybridFsstMeasureVarcharKernel<EvalOp><<<g_f, kBlockThreads, 0, stream>>>(
+                    src, d_ld_fb_fsst, static_cast<uint32_t>(h_ld_fb_fsst.size()), args,
+                    b_len.As<uint32_t>(), d_val, d_flags, d_total);
+            }
         } else {
+            const dim3 g_ld =
+                HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
             HybridUncompMeasureVarcharKernel<EvalOp><<<g_ld, kBlockThreads, 0, stream>>>(
                 src, plan.d_ld, static_cast<uint32_t>(plan.h_ld.size()), args, b_len.As<uint32_t>(),
                 d_val, d_flags, d_total);
@@ -1203,14 +1460,31 @@ inline int32_t RunHybridVNativeVarcharHost(
     if (total_bytes > 0ULL) {
         if (!b_data.Alloc(total_bytes)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
         if (!plan.h_ld.empty()) {
-            const dim3 g_ld =
-                HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
             if (use_ld_dict) {
+                const dim3 g_ld =
+                    HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
                 HybridLdBroadcastVarcharCopyKernel<<<g_ld, kBlockThreads, 0, stream>>>(
                     src, plan.d_ld, static_cast<uint32_t>(plan.h_ld.size()), b_ebytes.As<uint8_t>(),
                     b_eoff.As<uint32_t>(), b_elen.As<uint32_t>(), b_off.As<uint32_t>(),
                     b_data.As<uint8_t>());
+            } else if (plan.ld_has_dict_fsst) {
+                if (!h_ld_fb_uncomp.empty()) {
+                    const dim3 g_u = HybridBucketGrid(
+                        static_cast<uint32_t>(h_ld_fb_uncomp.size()), ld_fb_uncomp_max);
+                    HybridUncompWriteVarcharKernel<EvalOp><<<g_u, kBlockThreads, 0, stream>>>(
+                        src, d_ld_fb_uncomp, static_cast<uint32_t>(h_ld_fb_uncomp.size()), args,
+                        b_off.As<uint32_t>(), b_data.As<uint8_t>());
+                }
+                if (!h_ld_fb_fsst.empty()) {
+                    const dim3 g_f = HybridBucketGrid(
+                        static_cast<uint32_t>(h_ld_fb_fsst.size()), ld_fb_fsst_max);
+                    HybridFsstWriteVarcharKernel<EvalOp><<<g_f, kBlockThreads, 0, stream>>>(
+                        src, d_ld_fb_fsst, static_cast<uint32_t>(h_ld_fb_fsst.size()), args,
+                        b_off.As<uint32_t>(), b_data.As<uint8_t>());
+                }
             } else {
+                const dim3 g_ld =
+                    HybridBucketGrid(static_cast<uint32_t>(plan.h_ld.size()), plan.ld_max_rows);
                 HybridUncompWriteVarcharKernel<EvalOp><<<g_ld, kBlockThreads, 0, stream>>>(
                     src, plan.d_ld, static_cast<uint32_t>(plan.h_ld.size()), args,
                     b_off.As<uint32_t>(), b_data.As<uint8_t>());

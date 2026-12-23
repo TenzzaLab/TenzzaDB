@@ -59,14 +59,28 @@ __device__ __forceinline__ double EvalDuckDbQuantileContDev(const AggColDev &col
     const double lo_v = ReadAggNumericAsDoubleDev(col, d_sorted_rows[start + lo_off]);
     if (lo_off == hi_off) return lo_v;
     const double hi_v = ReadAggNumericAsDoubleDev(col, d_sorted_rows[start + hi_off]);
+    const double frac = rn - static_cast<double>(lo_off);
+    if (lo_v == 0.0 && hi_v == 0.0) {
+        // Mirror WriteQuantileCont64 / DuckDB 1.3.0 CastInterpolation::Interpolate:
+        //   DOUBLE uses lo*(1-frac) + hi*frac (preserves -0.0 iff both -0.0);
+        //   FLOAT uses lo + frac*(hi-lo) (turns (-0.0, -0.0) -> +0.0f when 0 < frac < 1).
+        if (col.dtype == TENZZA_DTYPE_F32) {
+            const volatile double diff = hi_v - lo_v;
+            const volatile double prod = frac * diff;
+            return lo_v + prod;
+        }
+        const double one_m_frac = 1.0 - frac;
+        const volatile double term_lo = lo_v * one_m_frac;
+        const volatile double term_hi = hi_v * frac;
+        return term_lo + term_hi;
+    }
     if (tenzza::runtime::semantics::DoubleToBits(lo_v) ==
         tenzza::runtime::semantics::DoubleToBits(hi_v)) {
         return lo_v;
     }
-    const double frac = rn - static_cast<double>(lo_off);
     const double one_m_frac = 1.0 - frac;
-    volatile double term_lo = lo_v * one_m_frac;
-    volatile double term_hi = hi_v * frac;
+    const volatile double term_lo = lo_v * one_m_frac;
+    const volatile double term_hi = hi_v * frac;
     return term_lo + term_hi;
 }
 

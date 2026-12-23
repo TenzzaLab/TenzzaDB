@@ -17,6 +17,8 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
+#include "planner/func_alias_canonical.hpp"
+#include "executor/expr_eval_r7_math_fmt.hpp"
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
@@ -434,7 +436,7 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
                                                const DeviceTable &input,
                                                const BoundFunctionExpression &fn,
                                                ExprLoweringSite site) {
-    const std::string lname = StringUtil::Lower(fn.function.name);
+    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
 
     uint64_t key = 0u;
     if (fn.children.size() == 1u && fn.children[0] &&
@@ -463,6 +465,23 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         DeviceColumn ts_diff_res;
         if (TryEvalTsDiffExtractOnGpu(state, input, fn, lname, site, ts_diff_res)) {
             return ts_diff_res;
+        }
+    }
+    // R7 native GPU handlers & expression fusions BEFORE UsesKeyEncoding() bailout:
+    //   - Bare string_split fusions (extract / length / contains, zero LIST materialization)
+    //   - All-unit EXTRACT / DATE_PART on INTERVAL & (ts1 - ts2)
+    //   - Dynamic (ts|date) +/- to_*(dyn_col) fusion (zero INTERVAL materialization)
+    //   - BLOB / MD5 / MD5_NUMBER / SHA256 / HEX / UNHEX / BASE64 / BIN / URL / ENCODE / DECODE
+    //   - General 1..32-arg multi-type HASH(...) & __internal_decompress_string
+    {
+        DeviceColumn r7_res;
+        if (r7_ops::TryEvalBareStringSplitFusionOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalIntervalExtractAllUnitsOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalTsAddDynIntervalOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalBlobHashEncodeOpOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalGeneralHashOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalDecompressStringOnGpu(state, input, fn, lname, site, r7_res)) {
+            return r7_res;
         }
     }
     // The reversible key is for equality and order. Preserve the original SQL
@@ -742,7 +761,8 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
                                          : TENZZA_STR_OP_LOWER_UTF8_BMP;
         DeviceColumn res;
         if ((state.disable_specializations || state.forced_variant == "str.unicode_case_2pass") &&
-            TryEvalUnicodeCase2PassOnGpu(state, hay, to_upper, fn.return_type, res)) {
+            r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(state, input, hay, to_upper, fn.return_type,
+                                                       res)) {
             res.logical_type = fn.return_type;
             return res;
         }
@@ -751,7 +771,8 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
             res.logical_type = fn.return_type;
             return res;
         }
-        if (TryEvalUnicodeCase2PassOnGpu(state, hay, to_upper, fn.return_type, res)) {
+        if (r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(state, input, hay, to_upper, fn.return_type,
+                                                       res)) {
             res.logical_type = fn.return_type;
             return res;
         }
@@ -1073,10 +1094,20 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         }
     }
 
-    // 2. Generalized Temporal (DATE - DATE, DATE +/- INT, EXTRACT/DATE_PART, DATE_TRUNC,
-    // DATE_DIFF, DATE_SUB, LAST_DAY, TIME_BUCKET, TO_TIMESTAMP, EPOCH_MS/US/NS, MAKE_TIMESTAMP,
-    // BIT_COUNT) and Dynamic Scalar String / Math Ops on GPU.
+    // 2. Generalized Temporal, Dynamic Scalar String, Grapheme, GLOB/SIMILAR TO,
+    // GREATEST/LEAST VARCHAR/I128, PRINTF/FORMAT, PATH/ACCENTS/STRPTIME/CONCAT_WS, & Extended Math.
     {
+        DeviceColumn r7_res;
+        if (r7_ops::TryEvalGraphemeOpOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalGlobAndSimilarToOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalGreatestLeastExtendedOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalPathAccentsStrptimeConcatWsOnGpu(state, input, fn, lname, site,
+                                                            r7_res) ||
+            r7_ops::TryEvalPrintfOrFormatOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalDayMonthNameOnGpu(state, input, fn, lname, site, r7_res) ||
+            r7_ops::TryEvalMathExtAndDecimalOnGpu(state, input, fn, lname, site, r7_res)) {
+            return r7_res;
+        }
         DeviceColumn dyn_scalar_res;
         if (TryEvalDynamicScalarFuncOnGpu(state, input, fn, lname, site, dyn_scalar_res)) {
             return dyn_scalar_res;
@@ -1390,8 +1421,8 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         const bool is_num_ret = is_dec || is_plain_num_logical(fn.return_type);
         const bool is_num_op =
             is_num_ret &&
-            (lname == "+" || lname == "-" || lname == "*" || lname == "/" ||
-             (!is_dec && (lname == "//" || lname == "%" || lname == "mod")));
+            (lname == "+" || lname == "-" || lname == "*" || lname == "/" || lname == "//" ||
+             (!is_dec && (lname == "%" || lname == "mod")));
         if (is_num_op) {
             DeviceColumn l = EvaluateExprOnGpu(state, input, *fn.children[0], site);
             DeviceColumn r = EvaluateExprOnGpu(state, input, *fn.children[1], site);
@@ -1421,7 +1452,7 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
                                    static_cast<uint32_t>(ds)) {
                         op = i128 ? TENZZA_EOP_DECIMAL128_MUL : TENZZA_EOP_DECIMAL_MULTIPLY;
                         dec_scales_ok = true;
-                    } else if (lname == "/") {
+                    } else if (lname == "/" || lname == "//") {
                         op = i128 ? TENZZA_EOP_DECIMAL128_DIV : TENZZA_EOP_DECIMAL_DIV;
                         div_shift = static_cast<int64_t>(ds) + static_cast<int64_t>(rs) -
                                     static_cast<int64_t>(ls);
@@ -1462,6 +1493,19 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
                     op = TENZZA_EOP_DIVIDE;
                     dtypes_ok = is_num64_dt(l.dtype) && is_num64_dt(r.dtype) && is_num64_dt(out_dt);
                 } else if (lname == "//") {
+                    if (l.dtype == out_dt && r.dtype == out_dt &&
+                        (out_dt == TENZZA_DTYPE_F32 || out_dt == TENZZA_DTYPE_F64)) {
+                        DeviceColumn c0 = MakeConstantColumnOnGpu(
+                            (out_dt == TENZZA_DTYPE_F32) ? Value::FLOAT(0.0f) : Value::DOUBLE(0.0),
+                            fn.return_type, l.row_count, state.device_id);
+                        DeviceColumn eq0 = EvalBinaryVmOp(state, TENZZA_EOP_EQUAL, r, c0,
+                                                          LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+                        DeviceColumn quot = EvalBinaryVmOp(state, TENZZA_EOP_DIVIDE, l, r,
+                                                           fn.return_type, out_dt);
+                        DeviceColumn n_col = MakeAllNullColumnOnGpu(fn.return_type, l.row_count,
+                                                                    state.device_id);
+                        return EvalCaseWhenVmOp(state, eq0, n_col, quot, fn.return_type);
+                    }
                     op = TENZZA_EOP_INT_DIV;
                     checked = IsSignedIntOrDecimalType(fn.return_type);
                     dtypes_ok = (l.dtype == out_dt && r.dtype == out_dt && is_int_dt(out_dt));
@@ -1666,6 +1710,20 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         return MakeConstantColumnOnGpu(ce.value, ce.return_type, input.row_count, state.device_id);
     }
     case ExpressionClass::BOUND_CAST: {
+        const Expression *md5_arg = nullptr;
+        bool md5_is_lower = false;
+        if (MatchMd5NumberHalfBitMacro(expr, md5_arg, md5_is_lower)) {
+            DeviceColumn md5_src = EvaluateExprOnGpu(state, input, *md5_arg,
+                                                     DowngradeFilterSite(site));
+            std::vector<const DeviceColumn *> md5_args(1u, &md5_src);
+            DeviceColumn md5_out;
+            if (r7_ops::TryRunR7DynOpOnGpu(
+                    state, input, static_cast<uint8_t>(TENZZA_STR_DYN_MD5_NUMBER), md5_args,
+                    nullptr, md5_is_lower ? 1u : 2u, LogicalType::UBIGINT, TENZZA_DTYPE_U64,
+                    "str.md5_number", md5_out)) {
+                return md5_out;
+            }
+        }
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
         DeviceColumn child = EvaluateExprOnGpu(state, input, *ce.child, DowngradeFilterSite(site));
         const LogicalType &src = ce.child->return_type;
@@ -1674,10 +1732,18 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         if (src.id() == LogicalTypeId::SQLNULL) {
             return MakeAllNullColumnOnGpu(dst, input.row_count, state.device_id);
         }
-        if (ce.try_cast && src.id() == LogicalTypeId::VARCHAR &&
-            !ResolveColumnType(dst).UsesKeyEncoding()) {
+        if (src.id() == LogicalTypeId::VARCHAR) {
             DeviceColumn result;
-            if (TryEvalTryCastVarcharOnGpu(state, child, dst, result)) return result;
+            if (r7_ops::TryEvalCastOrTryCastVarcharOnGpu(state, input, child, dst, ce.try_cast,
+                                                         result)) {
+                return result;
+            }
+        }
+        if (src.id() == LogicalTypeId::TIMESTAMP_TZ || dst.id() == LogicalTypeId::TIMESTAMP_TZ) {
+            DeviceColumn tz_res;
+            if (r7_ops::TryEvalTimestamptzCastOnGpu(state, child, dst, tz_res)) {
+                return tz_res;
+            }
         }
         uint64_t metadata = 0u;
         TenzzaDType dst_dt = TENZZA_DTYPE_I64;
@@ -1861,6 +1927,12 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             DeviceColumn ts_cmp_res;
             if (TryEvalTsDiffIntervalCmpOnGpu(state, input, cmp, csite, ts_cmp_res)) {
                 return ts_cmp_res;
+            }
+        }
+        {
+            DeviceColumn fused_cmp_res;
+            if (TryEvalFusedStringComparisonOnGpu(state, input, cmp, csite, fused_cmp_res)) {
+                return fused_cmp_res;
             }
         }
         if (!state.disable_specializations && cmp.left && cmp.right &&

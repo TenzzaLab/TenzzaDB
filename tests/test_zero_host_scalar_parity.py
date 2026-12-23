@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Differential GPU vs DuckDB 1.3.0 CPU parity & zero-host-scalar-rows suite covering:
   1. REVERSE on ASCII, Cyrillic, Euro ('€'), tab ('\\t'), CRLF, U+FFFD, U+FEFF,
-     U+00AD, Georgian, Armenian, Arabic, combining marks, NULLs (host_scalar_rows == 0),
-     and a mixed 5,000-row batch with 1 flag emoji ('🇺🇸') asserting per-row fallback
-     (host_scalar_rows == 1 instead of 5,000).
+     U+00AD, Georgian, Armenian, Arabic, combining marks, NULLs, and a mixed 5,000-row
+     batch with a regional-indicator flag emoji ('🇺🇸') asserting full-Unicode GPU
+     grapheme reversal with host_scalar_rows == 0.
   2. Flat / computed STRPOS / INSTR / POSITION with constant & dynamic needles
      (including inside SUBSTRING(s, STRPOS(s, '//') + 2, 10), after LOWER, and under
      TENZZA_DISABLE_SPECIALIZATIONS=1).
@@ -495,7 +495,7 @@ def test_reverse_expanded_unicode_and_per_row_fallback(
         (
             "reverse_mixed_single_flag_emoji_per_row_fallback",
             "SELECT id, REVERSE(s) FROM t_rev_mixed ORDER BY id",
-            1,
+            0,
         ),
         (
             "reverse_mixed_flag_filtered_out_zero_host",

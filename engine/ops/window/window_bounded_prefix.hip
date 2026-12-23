@@ -304,9 +304,8 @@ __global__ void PrepRmqU64Kernel(const uint32_t *sorted_rows, WinDeviceCol val_c
                                  ValidState<uint64_t> *out) {
     TENZZA_WIN_GRID_STRIDE(s, n) {
         const uint32_t r = sorted_rows[s];
-        out[s] = WinColRowValid(val_col, r)
-                     ? ValidState<uint64_t>{EncodeWinColMinMaxOrderU64(val_col, r), 1ULL}
-                     : ValidState<uint64_t>{0ULL, 0ULL};
+        out[s] = WinColRowValid(val_col, r) ? MakeWinMinMaxStateU64(val_col, r)
+                                            : ValidState<uint64_t>{0ULL, 0ULL};
     }
 }
 
@@ -382,7 +381,7 @@ __global__ void EvalMinMaxU64RmqKernel(
         const ValidState<uint64_t> best =
             QueryRmqRange(lo, hi, vals, blk_pref, blk_suff, st, num_blocks, combine);
         if (best.has_val != 0ULL) {
-            DecodeOrderU64(dst_data, out_dtype, orig_row, best.val);
+            DecodeWinMinMaxStateU64(dst_data, out_dtype, orig_row, best);
             out_valid_flags[orig_row] = 1u;
         } else {
             WriteZeroFixed(dst_data, out_dtype, orig_row);
@@ -494,19 +493,17 @@ __global__ void EvalMinMaxSmallFixedKernel(
                 out_valid_flags[orig_row] = 0u;
             }
         } else {
-            bool has_best = false;
-            uint64_t best = 0ULL;
+            ValidState<uint64_t> best{0ULL, 0ULL};
             for (uint64_t i = lo; i <= hi; ++i) {
                 const uint32_t r = sorted_rows[i];
                 if (!WinColRowValid(val_col, r)) continue;
-                const uint64_t k = EncodeWinColMinMaxOrderU64(val_col, r);
-                if (!has_best || (is_max ? (k > best) : (k < best))) {
-                    best = k;
-                    has_best = true;
+                const ValidState<uint64_t> st = MakeWinMinMaxStateU64(val_col, r);
+                if (best.has_val == 0ULL || (is_max ? (st.val > best.val) : (st.val < best.val))) {
+                    best = st;
                 }
             }
-            if (has_best) {
-                DecodeOrderU64(dst_data, val_col.dtype, orig_row, best);
+            if (best.has_val != 0ULL) {
+                DecodeWinMinMaxStateU64(dst_data, val_col.dtype, orig_row, best);
                 out_valid_flags[orig_row] = 1u;
             } else {
                 WriteZeroFixed(dst_data, val_col.dtype, orig_row);

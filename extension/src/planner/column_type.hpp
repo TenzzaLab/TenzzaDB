@@ -116,6 +116,8 @@ inline bool HasReversibleNestedKey(const LogicalType &type) {
     case LogicalTypeId::TIMESTAMP_MS:
     case LogicalTypeId::TIMESTAMP_NS:
     case LogicalTypeId::TIMESTAMP_TZ:
+    case LogicalTypeId::TIME_TZ:
+    case LogicalTypeId::INTERVAL:
     case LogicalTypeId::DECIMAL:
         return true;
     default:

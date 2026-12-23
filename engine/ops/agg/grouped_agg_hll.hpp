@@ -804,7 +804,7 @@ __global__ void ExtWriteEntropyKernel(const double *d_entropy_or_null, uint64_t 
         uint8_t vf = 0u;
         if (g < out_groups) {
             const double val = d_entropy_or_null ? d_entropy_or_null[g] : 0.0;
-            WriteF64Dst(dst_data, dst_dtype, g, val);
+            WriteF64Dst(dst_data, dst_dtype, g, tenzza::runtime::semantics::CanonicalizeF64(val));
             vf = 1u;
         }
         PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, nullptr);
@@ -853,7 +853,7 @@ inline int32_t EvalEntropyAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
         if (!d_in_keys.Alloc(static_cast<size_t>(num_rows) * sizeof(uint64_t), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
-        ExtCompactValidRows64Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
+        ExtCompactValidRows64Kernel<false><<<rgrid, kBlockThreads, 0, stream>>>(
             ad.val_col, d_global_filter, agg_filter, d_row_gids_or_null, num_rows,
             d_in_gids.As<uint32_t>(), d_in_keys.As<uint64_t>(), d_vcnt.As<uint32_t>());
     } else {

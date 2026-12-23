@@ -617,14 +617,21 @@ struct GpuStoreManager {
     // Detaches one LRU detachable soft sub-artifact (lazy_flat first, then idle derived
     // LocalDict weight histogram if allow_vnative_weights) while keeping its compressed base
     // column 100% resident in GPU VRAM. Increments soft_cache_trim_count (NOT eviction_count).
+    // When include_pinned is true (Tier-1.5 arbitrator reclaim), detachable derived sub-artifacts
+    // on pinned base columns are also eligible after unpinned ones while the pinned base column
+    // itself stays 100% resident and pinned.
     bool TrimOneSoftCacheLocked(std::vector<std::shared_ptr<void>> &garbage,
                                 const void *protect = nullptr, size_t *freed_out = nullptr,
-                                bool allow_vnative_weights = true) {
+                                bool allow_vnative_weights = true,
+                                bool include_pinned = false) {
         auto oldest = cols.end();
-        for (int pass = 0; pass < 2 && oldest == cols.end(); ++pass) {
-            const bool idle_only = (pass == 0);
+        const int max_passes = include_pinned ? 4 : 2;
+        for (int pass = 0; pass < max_passes && oldest == cols.end(); ++pass) {
+            const bool want_pinned = (pass >= 2);
+            const bool idle_only = ((pass & 1) == 0);
             for (auto it = cols.begin(); it != cols.end(); ++it) {
-                if (!it->second || it->second.get() == protect || it->second->pinned) continue;
+                if (!it->second || it->second.get() == protect) continue;
+                if (it->second->pinned != want_pinned) continue;
                 if (!HasDetachableSoftCache(it->second.get())) continue;
                 if (idle_only && it->second->fixed_comp->lazy_flat.use_count() > 1) continue;
                 if (oldest == cols.end() || it->second->last_use < oldest->second->last_use) {
@@ -644,11 +651,16 @@ struct GpuStoreManager {
         }
         if (!allow_vnative_weights) return false;
         auto oldest_wt = cols.end();
-        for (auto it = cols.begin(); it != cols.end(); ++it) {
-            if (!it->second || it->second.get() == protect || it->second->pinned) continue;
-            if (!HasDetachableVNativeWeights(it->second)) continue;
-            if (oldest_wt == cols.end() || it->second->last_use < oldest_wt->second->last_use) {
-                oldest_wt = it;
+        const int wt_passes = include_pinned ? 2 : 1;
+        for (int pass = 0; pass < wt_passes && oldest_wt == cols.end(); ++pass) {
+            const bool want_pinned = (pass == 1);
+            for (auto it = cols.begin(); it != cols.end(); ++it) {
+                if (!it->second || it->second.get() == protect) continue;
+                if (it->second->pinned != want_pinned) continue;
+                if (!HasDetachableVNativeWeights(it->second)) continue;
+                if (oldest_wt == cols.end() || it->second->last_use < oldest_wt->second->last_use) {
+                    oldest_wt = it;
+                }
             }
         }
         if (oldest_wt == cols.end()) return false;
@@ -666,6 +678,31 @@ struct GpuStoreManager {
         ++soft_cache_trim_count;
         if (freed_out != nullptr) *freed_out = sub_bytes;
         return true;
+    }
+
+    // Tier-1.5 soft-cache reclaim: frees detachable lazy_flat and idle d_local_weights buffers
+    // across unpinned and pinned resident columns strictly outside lock without evicting any
+    // permanent base column or incrementing eviction_count.
+    uint64_t ReclaimDetachableCaches(uint64_t target_free_bytes, const void *protect = nullptr) {
+        if (target_free_bytes == 0ULL) return 0ULL;
+        std::vector<std::shared_ptr<void>> garbage;
+        uint64_t freed = 0ULL;
+        {
+            tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
+                tenzza::runtime::lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(mu);
+            while (freed < target_free_bytes) {
+                size_t sub_bytes = 0u;
+                if (!TrimOneSoftCacheLocked(garbage, protect, &sub_bytes,
+                                            /*allow_vnative_weights=*/true,
+                                            /*include_pinned=*/true)) {
+                    break;
+                }
+                freed += static_cast<uint64_t>(sub_bytes);
+            }
+        }
+        garbage.clear();
+        return freed;
     }
 
     // Proactively trims LRU detachable soft lazy_flat caches outside lock (zero base-column

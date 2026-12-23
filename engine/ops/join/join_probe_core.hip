@@ -12,12 +12,12 @@ namespace {
 
 #include "ops/join/join_zeromat_finalize.hpp"
 
-__device__ __forceinline__ bool BuildRowMatchesFlatSpan(const JoinKeyColumnDevice &bcol,
-                                                        uint64_t bo, const uint8_t *ep,
-                                                        uint32_t elen) {
+__device__ __forceinline__ bool BuildRowMatchesVarcharSpan(
+    const JoinKeyColumnDevice &bcol, uint64_t bo, const uint8_t *ep, uint32_t elen,
+    const uint64_t *esym, const uint8_t *eslen, bool e_fsst) {
     if (bcol.str.german_view != nullptr) {
         const auto bg = tenzza::string::german::LoadGermanStr16(bcol.str.german_view, bo);
-        return tenzza::string::german::GermanStrEqualsSpan(bg, ep, elen);
+        return GermanStrEqualsResolvedSpan(bg, ep, elen, esym, eslen, e_fsst);
     }
     const uint8_t *bp = nullptr;
     uint32_t bl = 0u;
@@ -27,7 +27,7 @@ __device__ __forceinline__ bool BuildRowMatchesFlatSpan(const JoinKeyColumnDevic
     bool b_null = IsSelfValidatingJoinString(bcol.str.encoding_kind) ? false : !KeyRowIsValid(bcol, bo);
     if (!b_null) ResolveJoinStringSpan(bcol.str, bo, bp, bl, bsym, blen, b_fsst, b_null);
     if (b_null) return false;
-    return StringSpansEqualExact(bp, bl, bsym, blen, b_fsst, ep, elen, nullptr, nullptr, false);
+    return StringSpansEqualExact(bp, bl, bsym, blen, b_fsst, ep, elen, esym, eslen, e_fsst);
 }
 
 template <bool kDirBkt>
@@ -129,6 +129,7 @@ __global__ void BuildSmallVarcharFilterKernel(const JoinKeyColumnDevice *d_bkeys
 }
 
 __global__ void ScanVNativeLocalDictPrefixKernel(tenzza::storage::internal::VNativeColView vn,
+                                                 uint32_t max_entries,
                                                  uint32_t *d_ld_prefix, uint32_t *d_total_out) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     uint32_t tot = 0u;
@@ -136,8 +137,13 @@ __global__ void ScanVNativeLocalDictPrefixKernel(tenzza::storage::internal::VNat
     for (uint32_t s = 0u; s < vn.num_segs; ++s) {
         d_ld_prefix[s] = tot;
         const auto &seg = vn.d_segs[s];
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
-            if (seg.num_entries > 2097152u - tot) {
+        const bool is_dict_seg =
+            (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
+            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+             (seg.has_symtable == 0u ||
+              (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+        if (is_dict_seg) {
+            if (seg.num_entries > max_entries - tot) {
                 ovf = true;
                 break;
             }
@@ -165,22 +171,30 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
         const uint32_t e = static_cast<uint32_t>(e64);
         const uint8_t *ep = nullptr;
         uint32_t elen = 0u;
+        const uint64_t *esym = nullptr;
+        const uint8_t *eslen = nullptr;
+        bool e_fsst = false;
+        bool e_null = false;
+        uint32_t dlen = 0u;
         if (dict_mode == 1u) {
             if (e > 0u) {
                 const uint32_t off = pcol.str.offsets[e];
                 elen = pcol.str.lengths ? pcol.str.lengths[e] : (pcol.str.offsets[e + 1u] - off);
                 ep = (elen > 0u && pcol.str.char_arr) ? (pcol.str.char_arr + off) : nullptr;
             }
+            dlen = elen;
         } else if (dict_mode == 2u) {
             if (e > 0u) {
                 const auto &fl = pcol.str.flex;
                 elen = fl.d_dict_len[e];
                 ep = (elen > 0u) ? (fl.d_dict_bytes + fl.d_dict_off[e]) : nullptr;
             }
+            dlen = elen;
         } else if (dict_mode == 3u) {
             const uint32_t off = pcol.str.offsets[e];
             elen = pcol.str.lengths ? pcol.str.lengths[e] : (pcol.str.offsets[e + 1u] - off);
             ep = (elen > 0u && pcol.str.char_arr) ? (pcol.str.char_arr + off) : nullptr;
+            dlen = elen;
         } else if (dict_mode == 4u) {
             const auto &vn = pcol.str.flex.vn;
             uint32_t lo = 0u, hi = vn.num_segs;
@@ -191,25 +205,49 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
             }
             const auto &seg = vn.d_segs[lo];
             const uint32_t code = e - d_ld_prefix[lo];
-            const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-                code, seg.num_entries, seg.empty_code, seg.bytes_len,
-                vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
-                vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
-            ep = sp.ptr;
-            elen = sp.len;
+            if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
+                e_null = true;
+            } else {
+                const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+                    code, seg.num_entries, seg.empty_code, seg.bytes_len,
+                    vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
+                    vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+                if (sp.is_null != 0u) {
+                    e_null = true;
+                } else {
+                    ep = sp.ptr;
+                    elen = sp.len;
+                    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                        elen > 0u && ep != nullptr && vn.d_fsst_syms != nullptr &&
+                        vn.d_fsst_slens != nullptr) {
+                        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                        esym = vn.d_fsst_syms + fbase;
+                        eslen = vn.d_fsst_slens + fbase;
+                        e_fsst = true;
+                        dlen = tenzza::tl::FsstMeasureLen(ep, 0u, elen, eslen);
+                    } else {
+                        dlen = elen;
+                    }
+                }
+            }
         }
-        if (d_svf_or_null != nullptr && d_svf_or_null->enabled != 0u &&
-            SmallVarcharFilterRejects(*d_svf_or_null, elen, false)) {
+        if (e_null) {
             d_dict_head[e] = -1;
             continue;
         }
-        const uint64_t h64 = HashSingleVarcharSpanJoin(ep, elen, nullptr, nullptr, false);
+        if (d_svf_or_null != nullptr && d_svf_or_null->enabled != 0u &&
+            SmallVarcharFilterRejects(*d_svf_or_null, dlen, false)) {
+            d_dict_head[e] = -1;
+            continue;
+        }
+        const uint64_t h64 = HashSingleVarcharSpanJoin(ep, elen, esym, eslen, e_fsst);
         if constexpr (kDedup) {
             int32_t match_b = -1;
             for (uint64_t pos = h64 & cap_mask;; pos = (pos + 1ULL) & cap_mask) {
                 const JoinHashSlot16 sl = d_slots[pos];
                 if (sl.hash64 == 0ULL) break;
-                if (sl.hash64 == h64 && BuildRowMatchesFlatSpan(bcol, sl.build_row_id, ep, elen)) {
+                if (sl.hash64 == h64 &&
+                    BuildRowMatchesVarcharSpan(bcol, sl.build_row_id, ep, elen, esym, eslen, e_fsst)) {
                     match_b = static_cast<int32_t>(sl.build_row_id);
                     break;
                 }
@@ -230,7 +268,7 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
                 if constexpr (kDirBkt) {
                     if (d_dir_hashes[cur] != h64) continue;
                 }
-                if (BuildRowMatchesFlatSpan(bcol, cur, ep, elen)) {
+                if (BuildRowMatchesVarcharSpan(bcol, cur, ep, elen, esym, eslen, e_fsst)) {
                     any_eq = true;
                     break;
                 }
@@ -371,7 +409,12 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                                     nr = true; skip = true;
                                 } else {
                                     const auto &seg = vn.d_segs[seg_idx];
-                                    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                                    const bool is_dict_seg =
+                                        (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
+                                        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                                         (seg.has_symtable == 0u ||
+                                          (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+                                    if (is_dict_seg) {
                                         const uint64_t *vw = (seg.valid_kind == TENZZA_VALID_BITMASK && vn.d_valid_bits)
                                                                  ? (vn.d_valid_bits + (seg.valid_off >> 3u))
                                                                  : nullptr;
@@ -380,7 +423,9 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                                         } else {
                                             const uint32_t code = tenzza::tl::UnpackBitpackedU32(
                                                 vn.d_packed + seg.packed_off, r_in_seg, seg.bit_width);
-                                            if (code < seg.num_entries) {
+                                            if (code == 0u || code >= seg.num_entries) {
+                                                nr = true; skip = true;
+                                            } else {
                                                 d_idx = dict_pp.d_ld_prefix[seg_idx] + code;
                                                 d_ok = (d_idx < dict_pp.dict_len);
                                             }
@@ -1068,7 +1113,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     const bool want_svf = !is_j3 && single_varchar_host && brows <= 256ULL;
     uint8_t dict_pp_mode = 0u;
     uint32_t dict_pp_len = 0u;
-    if (!is_j3 && single_varchar_host && brows <= 4096ULL && tail_count == 0u && prows >= 4096ULL) {
+    if (!is_j3 && single_varchar_host && brows <= 65536ULL && tail_count == 0u && prows >= 4096ULL) {
         const auto &ps = hp[0].str;
         if (ps.encoding_kind == 1u && ps.dict_cardinality > 0u && ps.dict_cardinality <= 2097152u) {
             dict_pp_mode = 1u; dict_pp_len = ps.dict_cardinality + 1u;
@@ -1078,7 +1123,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         } else if (ps.encoding_kind == 5u && ps.dict_cardinality > 0u && ps.dict_cardinality <= 2097152u) {
             dict_pp_mode = 3u; dict_pp_len = ps.dict_cardinality;
         } else if (ps.encoding_kind == 4u && ps.flex.kind == 1 && ps.flex.vn.num_segs > 0u &&
-                   ps.flex.vn.num_segs <= 8192u && prows >= 262144ULL) {
+                   ps.flex.vn.num_segs <= 8192u && prows >= 16384ULL) {
             dict_pp_mode = 4u;
         }
         if (dict_pp_mode >= 1u && dict_pp_mode <= 3u &&
@@ -1271,15 +1316,21 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
             uint32_t *d_ld_pfx = nullptr;
             if (dict_pp_mode == 4u) {
                 const auto &vn = hp[0].str.flex.vn;
+                const uint32_t max_pp_entries = 33554432u;
                 d_ld_pfx = fb.Alloc<uint32_t>(static_cast<size_t>(vn.num_segs) + 1u);
                 auto *d_tot = fb.Alloc<uint32_t>(1u);
                 if (d_ld_pfx && d_tot) {
-                    ScanVNativeLocalDictPrefixKernel<<<1u, 1u, 0, st>>>(vn, d_ld_pfx, d_tot);
+                    ScanVNativeLocalDictPrefixKernel<<<1u, 1u, 0, st>>>(
+                        vn, max_pp_entries, d_ld_pfx, d_tot);
                     uint32_t h_tot = 0u;
+                    const uint64_t pp_entry_bytes = dedup_build ? 4ULL : 16ULL;
                     if (!HipFail(hipGetLastError()) &&
                         !HipFail(hipMemcpyAsync(&h_tot, d_tot, sizeof(uint32_t), hipMemcpyDeviceToHost, st)) &&
                         !HipFail(hipStreamSynchronize(st)) &&
-                        h_tot > 0u && h_tot <= 2097152u &&
+                        h_tot > 0u && h_tot <= max_pp_entries &&
+                        (plan->vram_budget_bytes == 0ULL ||
+                         static_cast<uint64_t>(h_tot) * pp_entry_bytes * 4ULL <=
+                             plan->vram_budget_bytes) &&
                         (h_tot <= 65536u || static_cast<uint64_t>(h_tot) * 2ULL < prows)) {
                         dict_pp_len = h_tot;
                     } else {

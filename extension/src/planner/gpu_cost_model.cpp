@@ -1242,6 +1242,21 @@ bool ShouldUsePartitionedZeroMatJoin(const GpuHardwareCostProfile &hw,
     return build_bytes > (l2 / 2ULL);
 }
 
+bool ShouldUseResidualJoinBuildGroupRewrite(const GpuHardwareCostProfile &hw,
+                                            uint64_t build_rows,
+                                            uint64_t probe_rows) {
+    if (build_rows < 2ULL || probe_rows == 0ULL) {
+        return false;
+    }
+    if (!hw.unified_memory && hw.sm_count >= 24u) {
+        return true;
+    }
+    const uint64_t l2 =
+        hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
+    const uint64_t est_build_agg_bytes = SaturatingMul(ClampRows(build_rows), 32ULL);
+    return est_build_agg_bytes <= (l2 / 2ULL);
+}
+
 bool EvaluateBitmaskDistinctEligibility(int64_t min_val,
                                         int64_t max_val,
                                         bool is_signed,

@@ -370,7 +370,7 @@ struct WinHashAggItem {
     uint8_t use_int_sum;
     uint8_t is_float_sum;
     uint8_t is_minmax;
-    uint8_t _pad;
+    uint8_t is_float_minmax;
 };
 
 struct WinHashEmitOutDesc {
@@ -413,12 +413,17 @@ inline WinHashAggItem MakeWinHashAggItem(const TenzzaWindowSpec &spec, const Win
             ? 1u
             : 0u;
     it.is_minmax = (spec.func_kind == TENZZA_WIN_MIN || spec.func_kind == TENZZA_WIN_MAX) ? 1u : 0u;
+    it.is_float_minmax =
+        (it.is_minmax != 0u &&
+         (val_col.dtype == TENZZA_DTYPE_F32 || val_col.dtype == TENZZA_DTYPE_F64))
+            ? 1u
+            : 0u;
     return it;
 }
 
 __device__ __forceinline__ void InitWinHashSlot(WinHashAggSlot &s, int32_t fn) {
     s.u0 = (fn == TENZZA_WIN_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
-    s.u1 = 0ULL;
+    s.u1 = (fn == TENZZA_WIN_MIN || fn == TENZZA_WIN_MAX) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
     s.cnt = 0ULL;
     s.f0 = 0.0;
     s.special = 0u;
@@ -454,7 +459,7 @@ __device__ __forceinline__ void AccumWinRowLocal(const WinHashAggItem &it, uint6
         return;
     }
     if (it.is_minmax) {
-        const uint64_t k = EncodeWinColMinMaxOrderU64(it.val_col, row);
+        const uint64_t k = EncodeWinColOrderU64(it.val_col, row);
         if (dst.cnt == 0ULL) {
             dst.u0 = k;
             dst.cnt = 1ULL;
@@ -462,6 +467,29 @@ __device__ __forceinline__ void AccumWinRowLocal(const WinHashAggItem &it, uint6
             if (k < dst.u0) dst.u0 = k;
         } else {
             if (k > dst.u0) dst.u0 = k;
+        }
+        if (it.is_float_minmax != 0u) {
+            const uint64_t zero_key = (it.val_col.dtype == TENZZA_DTYPE_F32)
+                                          ? 0x80000000ULL
+                                          : 0x8000000000000000ULL;
+            if (k == zero_key) {
+                uint64_t is_neg0 = 0ULL;
+                if (it.val_col.dtype == TENZZA_DTYPE_F32) {
+                    is_neg0 = (tenzza::runtime::semantics::FloatToBits(
+                                   static_cast<const float *>(it.val_col.data)[row]) ==
+                               0x80000000u)
+                                  ? 1ULL
+                                  : 0ULL;
+                } else {
+                    is_neg0 = (tenzza::runtime::semantics::DoubleToBits(
+                                   static_cast<const double *>(it.val_col.data)[row]) ==
+                               0x8000000000000000ULL)
+                                  ? 1ULL
+                                  : 0ULL;
+                }
+                const uint64_t zpack = (row << 1u) | is_neg0;
+                if (zpack < dst.u1) dst.u1 = zpack;
+            }
         }
     }
 }
@@ -484,6 +512,9 @@ __device__ __forceinline__ void FlushWinHashSlotAtomic(const WinHashAggItem &it,
     } else if (it.is_minmax) {
         if (it.fn == TENZZA_WIN_MIN) WinAtomicMinU64(&dst.u0, src.u0);
         else WinAtomicMaxU64(&dst.u0, src.u0);
+        if (it.is_float_minmax != 0u && src.u1 != 0xFFFFFFFFFFFFFFFFULL) {
+            WinAtomicMinU64(&dst.u1, src.u1);
+        }
         if (WinAtomicLoadU64(&dst.cnt) == 0ULL) WinAtomicAddU64(&dst.cnt, 1ULL);
     }
 }
@@ -534,6 +565,21 @@ __device__ __forceinline__ uint8_t WriteWinHashAggOutput(const WinHashAggItem &i
             tenzza::runtime::semantics::CanonicalizeF64(res);
         return 1u;
     }
+    if (it.is_float_minmax != 0u && s.u1 != 0xFFFFFFFFFFFFFFFFULL) {
+        const uint64_t zero_key = (it.out_dtype == TENZZA_DTYPE_F32)
+                                      ? 0x80000000ULL
+                                      : 0x8000000000000000ULL;
+        if (s.u0 == zero_key && (s.u1 & 1ULL) != 0ULL) {
+            if (it.out_dtype == TENZZA_DTYPE_F32) {
+                static_cast<float *>(dst_data)[out_row] =
+                    tenzza::runtime::semantics::BitsToFloat(0x80000000u);
+            } else {
+                static_cast<double *>(dst_data)[out_row] =
+                    tenzza::runtime::semantics::BitsToDouble(0x8000000000000000ULL);
+            }
+            return 1u;
+        }
+    }
     DecodeOrderU64(dst_data, it.out_dtype, out_row, s.u0);
     return 1u;
 }
@@ -574,11 +620,15 @@ __global__ void GlobalUnorderedReduceKernel(WinHashAggItem it, uint64_t n,
                 } else if (it.is_minmax) {
                     if (a.cnt == 0ULL) {
                         a.u0 = b.u0;
+                        a.u1 = b.u1;
                         a.cnt = 1ULL;
-                    } else if (it.fn == TENZZA_WIN_MIN) {
-                        if (b.u0 < a.u0) a.u0 = b.u0;
                     } else {
-                        if (b.u0 > a.u0) a.u0 = b.u0;
+                        if (it.fn == TENZZA_WIN_MIN) {
+                            if (b.u0 < a.u0) a.u0 = b.u0;
+                        } else {
+                            if (b.u0 > a.u0) a.u0 = b.u0;
+                        }
+                        if (b.u1 < a.u1) a.u1 = b.u1;
                     }
                 }
             }

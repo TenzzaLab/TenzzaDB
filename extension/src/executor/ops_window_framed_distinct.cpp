@@ -267,21 +267,23 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
         DeviceColumn psum_cnt = ComputePaddedExclusivePrefixSumWin(state, active);
         DeviceColumn s_cnt = EvalSpanSumFromPrefixWin(state, frame, psum_cnt);
 
-        // Zero out inactive / NULL entries before prefix sum.
+        // Zero out inactive / NULL entries and canonicalize -0.0 -> +0.0 before prefix sum.
         TenzzaExprProgramDesc maskp;
         std::memset(&maskp, 0, sizeof(maskp));
-        maskp.num_instructions = 6u;
-        maskp.output_reg = 5u;
+        maskp.num_instructions = 7u;
+        maskp.output_reg = 6u;
         maskp.output_dtype = TENZZA_DTYPE_F64;
         maskp.num_inputs = 2u;
-        maskp.max_live_regs = 6u;
+        maskp.max_live_regs = 7u;
         InitWindowExprInstr(maskp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_I64);
         InitWindowExprInstr(maskp.instructions[1], TENZZA_EOP_COLUMN, 1u, 1u, 0u, TENZZA_DTYPE_F64);
         InitWindowExprInstr(maskp.instructions[2], TENZZA_EOP_CONSTANT, 2u, 0u, 0u, TENZZA_DTYPE_I64, 0LL);
         InitWindowExprInstr(maskp.instructions[3], TENZZA_EOP_GREATER_THAN, 3u, 0u, 2u, TENZZA_DTYPE_BOOL);
-        InitWindowExprInstr(maskp.instructions[4], TENZZA_EOP_CONSTANT, 4u, 0u, 0u, TENZZA_DTYPE_F64, 0LL);
+        InitWindowExprInstr(maskp.instructions[4], TENZZA_EOP_CONSTANT, 4u, 0u, 0u, TENZZA_DTYPE_F64,
+                            DoubleBitsWin(0.0));
         InitWindowExprInstr(maskp.instructions[5], TENZZA_EOP_CASE_WHEN, 5u, 3u, 1u, TENZZA_DTYPE_F64, 0LL,
                   0u, 4u);
+        InitWindowExprInstr(maskp.instructions[6], TENZZA_EOP_ADD, 6u, 5u, 4u, TENZZA_DTYPE_F64);
         std::vector<const DeviceColumn *> mins;
         mins.push_back(&active);
         mins.push_back(&s_val);
@@ -297,7 +299,7 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
         }
         DeviceColumn s_sum = EvalSpanSumFromPrefixWin(state, frame, psum_val);
 
-        // Finalize: if cnt == 0 -> NULL, else sum (or sum / cnt for AVG).
+        // Finalize: if cnt == 0 -> NULL, else canonicalized sum (or sum / cnt for AVG).
         TenzzaExprProgramDesc finp;
         std::memset(&finp, 0, sizeof(finp));
         finp.num_inputs = 2u;
@@ -315,17 +317,38 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
             InitWindowExprInstr(finp.instructions[pc++], TENZZA_EOP_DIVIDE, 6u, 1u, 5u, TENZZA_DTYPE_F64);
             val_reg = 6u;
         }
-        InitWindowExprInstr(finp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 7u, 3u, val_reg, TENZZA_DTYPE_F64,
+        InitWindowExprInstr(finp.instructions[pc++], TENZZA_EOP_CONSTANT, 7u, 0u, 0u, TENZZA_DTYPE_F64,
+                            DoubleBitsWin(0.0));
+        InitWindowExprInstr(finp.instructions[pc++], TENZZA_EOP_ADD, 8u, val_reg, 7u, TENZZA_DTYPE_F64);
+        InitWindowExprInstr(finp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 9u, 3u, 8u, TENZZA_DTYPE_F64,
                   0LL, 0u, 4u);
         finp.num_instructions = pc;
-        finp.output_reg = 7u;
-        finp.max_live_regs = 8u;
+        finp.output_reg = 9u;
+        finp.max_live_regs = 10u;
         std::vector<const DeviceColumn *> fins;
         fins.push_back(&s_cnt);
         fins.push_back(&s_sum);
         DeviceColumn sorted_res = RunCompiledProgramOnGpu(state, finp, fins, LogicalType::DOUBLE);
         if (sorted_res.logical_type != wexpr.return_type) {
             sorted_res = CastColumnOnGpu(state, sorted_res, wexpr.return_type);
+            if (sorted_res.logical_type.id() == LogicalTypeId::FLOAT) {
+                TenzzaExprProgramDesc canf32;
+                std::memset(&canf32, 0, sizeof(canf32));
+                canf32.num_inputs = 1u;
+                canf32.num_instructions = 3u;
+                canf32.output_reg = 2u;
+                canf32.output_dtype = TENZZA_DTYPE_F32;
+                canf32.max_live_regs = 3u;
+                InitWindowExprInstr(canf32.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u,
+                                    TENZZA_DTYPE_F32);
+                InitWindowExprInstr(canf32.instructions[1], TENZZA_EOP_CONSTANT, 1u, 0u, 0u,
+                                    TENZZA_DTYPE_F32, 0LL);
+                InitWindowExprInstr(canf32.instructions[2], TENZZA_EOP_ADD, 2u, 0u, 1u,
+                                    TENZZA_DTYPE_F32);
+                sorted_res = RunCompiledProgramOnGpu(
+                    state, canf32, std::vector<const DeviceColumn *>(1u, &sorted_res),
+                    wexpr.return_type);
+            }
         }
         out_orig = GatherColumn(sorted_res, frame.inv_perm_i32.data.As<int32_t>(), n, false,
                                 state.device_id);

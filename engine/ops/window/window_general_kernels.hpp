@@ -24,8 +24,10 @@ namespace tenzza::window::general {
 using tenzza::window::ext::AddIntervalPrefix;
 using tenzza::window::ext::CopyWinColFixedElem;
 using tenzza::window::ext::DecodeOrderU64;
+using tenzza::window::ext::DecodeWinMinMaxStateU64;
 using tenzza::window::ext::Difference;
 using tenzza::window::ext::EncodeWinColOrderU64;
+using tenzza::window::ext::MakeWinMinMaxStateU64;
 using tenzza::window::ext::FloatSumState;
 using tenzza::window::ext::I128SumState;
 using tenzza::window::ext::I128ToDouble;
@@ -1201,8 +1203,7 @@ __global__ void PrepMinMaxU64SegTreeKernel(const uint32_t *rows, WinDeviceCol va
         if (ShouldAbort(iter++, d_abort)) return;
         const uint32_t r = rows[s];
         const bool ok = FilterPasses(d_filter_bits, r) && WinColRowValid(val_col, r);
-        leaves[s] = ok ? ValidState<uint64_t>{EncodeWinColMinMaxOrderU64(val_col, r), 1ULL}
-                       : ValidState<uint64_t>{0ULL, 0ULL};
+        leaves[s] = ok ? MakeWinMinMaxStateU64(val_col, r) : ValidState<uint64_t>{0ULL, 0ULL};
     }
 }
 
@@ -1249,7 +1250,7 @@ __global__ void EvalMinMaxU64SegTreeKernel(
         const ValidState<uint64_t> best = QuerySegTreeSpans(
             spans, nodes, meta, ValidState<uint64_t>{0ULL, 0ULL}, combine);
         if (best.has_val != 0ULL) {
-            DecodeOrderU64(dst_data, out_dtype, orig_row, best.val);
+            DecodeWinMinMaxStateU64(dst_data, out_dtype, orig_row, best);
             out_valid[orig_row] = 1u;
         } else {
             WriteZeroFixed(dst_data, out_dtype, orig_row);

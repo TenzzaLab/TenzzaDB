@@ -10,6 +10,7 @@
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_internal.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -833,7 +834,9 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state,
         {
             ScopedSuppressDagCteCache suppress(state);
             ScopedSuppressActiveSipBlooms suppress_sip(state);
-            unified = ExecuteAggregateNode(state, template_node);
+            if (!TryExecuteCustomDistinctAggregateNode(state, template_node, unified, nullptr)) {
+                unified = ExecuteAggregateNode(state, template_node);
+            }
         }
         cache.StoreShared(binding.group_key, unified);
         return ProjectCachedTableForConsumer(unified, binding, node, out_table);
@@ -878,7 +881,9 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state,
     {
         ScopedSuppressDagCteCache suppress(state);
         ScopedSuppressActiveSipBlooms suppress_sip(state);
-        unified = ExecuteAggregateNode(state, sup_agg);
+        if (!TryExecuteCustomDistinctAggregateNode(state, sup_agg, unified, nullptr)) {
+            unified = ExecuteAggregateNode(state, sup_agg);
+        }
     }
     cache.StoreShared(binding.group_key, unified);
     return ProjectCachedTableForConsumer(unified, binding, node, out_table);
@@ -1008,7 +1013,10 @@ bool TryExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state,
             {
                 ScopedSuppressDagCteCache suppress(state);
                 ScopedSuppressActiveSipBlooms suppress_sip(state);
-                producer_table = ExecuteAggregateNode(state, producer);
+                if (!TryExecuteCustomDistinctAggregateNode(state, producer, producer_table,
+                                                           nullptr)) {
+                    producer_table = ExecuteAggregateNode(state, producer);
+                }
             }
             cache.StoreShared(prod_binding->group_key, producer_table);
             have_producer = true;

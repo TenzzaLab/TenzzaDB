@@ -164,7 +164,12 @@ void PopulateWindowKeyColumns(ExecRuntimeState &state, const DeviceTable &input,
         auto *slots = ordered ? spec.order_col_idxs : spec.partition_col_idxs;
         auto column_at = [&](size_t i) -> DeviceColumn {
             const auto &expr = ordered ? *wexpr.orders[i].expression : *wexpr.partitions[i];
-            return EvaluateExprOnGpu(state, input, expr, ExprLoweringSite::PROJECTION);
+            DeviceColumn col = EvaluateExprOnGpu(state, input, expr, ExprLoweringSite::PROJECTION);
+            if (col.logical_type.id() == LogicalTypeId::INTERVAL ||
+                col.logical_type.id() == LogicalTypeId::TIME_TZ) {
+                return MakeTemporalComparisonKey(state, col);
+            }
+            return col;
         };
         auto flags_at = [&](size_t i) -> uint32_t {
             return ordered ? EncodeWindowOrderFlag(wexpr.orders[i]) : 0u;
@@ -985,8 +990,8 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
                 }
             } else if ((func_kind == TENZZA_WIN_MIN || func_kind == TENZZA_WIN_MAX) &&
                        val_ltype.id() == LogicalTypeId::INTERVAL) {
-                // Calendar intervals compare by their normalized key. The
-                // winner's original month, day and time components are returned.
+                // Calendar intervals compare by normalized key while returning original components.
+                // (DuckDB 1.3.0 dispatches MIN/MAX(TIME_TZ) via PhysicalType::UINT64 raw bits.)
                 select_source_rows = true;
                 indirect_payload = std::move(vcol);
                 vcol = MakeTemporalComparisonKey(state, indirect_payload);

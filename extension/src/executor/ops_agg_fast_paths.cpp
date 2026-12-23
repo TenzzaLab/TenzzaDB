@@ -55,7 +55,9 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
+#include "executor/expr_eval_ext.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -595,6 +597,48 @@ bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node,
                     }
                     if (s1_rc == TENZZA_STRING_ERR_NON_BINARY_COLLATION) {
                         MapStringEngineStatusToDuckDBException(s1_rc, "s1_local_dict_count_pred");
+                    }
+                }
+            }
+        }
+    }
+
+    // Streaming O(|dict|) COUNT(*) for a single-column computed-VARCHAR ExpressionFilter pushed
+    // into SEQ_SCAN (e.g., `contains(regexp_replace(URL, ...), 'X')`), skipping non-zero-intermediate
+    // 100M-row materialization while zero-intermediate fused chains keep the 1-pass Hybrid path.
+    if (mid_filter == nullptr && scan_node->table_filters != nullptr &&
+        scan_node->table_filters->filters.size() == 1u && state.forced_variant.empty()) {
+        const auto &tf_kv = *scan_node->table_filters->filters.begin();
+        const idx_t scan_col_pos = tf_kv.first;
+        const TableFilter *tf = tf_kv.second.get();
+        if (tf != nullptr && tf->filter_type == TableFilterType::EXPRESSION_FILTER &&
+            scan_col_pos < scan_out_specs.size() &&
+            scan_out_specs[scan_col_pos].dtype == TENZZA_DTYPE_VARCHAR) {
+            const ExpressionFilter &ef = tf->Cast<ExpressionFilter>();
+            if (ef.expr && !IsZeroIntermediateFusedVarcharExpr(*ef.expr) &&
+                ExprHasComputedVarcharTransform(*ef.expr, false)) {
+                std::unordered_map<uint32_t, DeviceColumn> d_refs;
+                std::vector<StoreColSpec> one_spec(1u, scan_out_specs[scan_col_pos]);
+                if (EnsureStoreBaseColumnRefs(state, src, one_spec, d_refs)) {
+                    auto rit = d_refs.find(scan_out_specs[scan_col_pos].cidx);
+                    uint64_t dict_matched = 0ULL;
+                    if (rit != d_refs.end() &&
+                        TryCountSingleVarcharDictExprFilter(state, rit->second, *ef.expr,
+                                                            dict_matched)) {
+                        state.RecordVariant("agg.a3_compressed_preagg", "ungrouped_fixed_aggregate");
+                        shared_ptr<ColumnDataCollection> one_row =
+                            make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client,
+                                                                  node.output_types);
+                        DataChunk ch;
+                        ch.Initialize(Allocator::Get(state.exec_ctx.client), node.output_types);
+                        ch.SetCardinality(1u);
+                        const Value matched_val = Value::BIGINT(static_cast<int64_t>(dict_matched));
+                        for (size_t a = 0u; a < node.expressions.size(); ++a) {
+                            ch.SetValue(a, 0u, matched_val);
+                        }
+                        one_row->Append(ch);
+                        out_table = MakeHostBackedTable(state, one_row, node.output_bindings);
+                        return true;
                     }
                 }
             }

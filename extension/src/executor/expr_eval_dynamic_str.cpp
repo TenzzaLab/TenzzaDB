@@ -6,6 +6,8 @@
 #include "executor/expr_eval_internal.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "executor/expr_eval.hpp"
+#include "executor/expr_eval_r7_math_fmt.hpp"
+#include "planner/func_alias_canonical.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
@@ -697,7 +699,7 @@ DeviceColumn EvalReverseWithPerRowFallbackOnGpu(ExecRuntimeState &state, const D
     DeviceColumn res;
     if (TryRunDynamicStringOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_REVERSE),
                                    args, fn.return_type, TENZZA_DTYPE_VARCHAR, "str.reverse", res,
-                                   0u, false)) {
+                                   0u, true)) {
         res.logical_type = fn.return_type;
         return res;
     }
@@ -1230,32 +1232,9 @@ bool TryEvalDynamicScalarFuncOnGpu(ExecRuntimeState &state, const DeviceTable &i
         return false;
     }
 
-    // 8. HASH(VARCHAR|BLOB) -> UBIGINT (DuckDB HashBytes; NULL -> 0xbf58476d1ce4e5b9ULL).
-    if (lname == "hash" && fn.children.size() == 1u && fn.children[0] &&
-        fn.return_type.id() == LogicalTypeId::UBIGINT) {
-        const LogicalTypeId tid = fn.children[0]->return_type.id();
-        if (tid == LogicalTypeId::SQLNULL) {
-            out_col = MakeConstantColumnOnGpu(Value::UBIGINT(kDuckDbNullHashU64), fn.return_type,
-                                              input.row_count, state.device_id);
-            return true;
-        }
-        if (tid == LogicalTypeId::VARCHAR || tid == LogicalTypeId::BLOB) {
-            if (tid == LogicalTypeId::VARCHAR) {
-                CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
-            }
-            DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-            if (src.dtype == TENZZA_DTYPE_VARCHAR) {
-                std::vector<const DeviceColumn *> args(1u, &src);
-                if (TryRunDynamicStringOpOnGpu(state, input,
-                                               static_cast<uint8_t>(TENZZA_STR_DYN_HASH_STR), args,
-                                               fn.return_type, TENZZA_DTYPE_U64,
-                                               "str.dynamic_hash", out_col)) {
-                    out_col.logical_type = fn.return_type;
-                    return true;
-                }
-            }
-        }
-        return false;
+    // 8. General 1..32-arg multi-type HASH(...) -> UBIGINT.
+    if (lname == "hash") {
+        return r7_ops::TryEvalGeneralHashOnGpu(state, input, fn, lname, site, out_col);
     }
 
     // 9. EPOCH_MS(TIMESTAMP|TIMESTAMP_TZ|DATE|TIME) -> BIGINT.
@@ -1439,7 +1418,9 @@ bool TryEvalTsDiffExtractOnGpu(ExecRuntimeState &state, const DeviceTable &input
             }
         }
     }
-    if (kind == 0 || iv_arg == nullptr) return false;
+    if (kind == 0 || iv_arg == nullptr) {
+        return r7_ops::TryEvalIntervalExtractAllUnitsOnGpu(state, input, fn, lname, site, out_col);
+    }
 
     const Expression *ts1_expr = nullptr;
     const Expression *ts2_expr = nullptr;

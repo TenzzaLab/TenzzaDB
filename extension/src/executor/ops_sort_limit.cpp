@@ -1986,6 +1986,13 @@ DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node)
             has_fallback_child = false;
         }
     }
+    if (node.kind == ExecNodeKind::TOP_N && !has_fallback_child && node.has_limit &&
+        node.limit_val >= 0LL && node.children.size() == 1u && node.children[0]) {
+        DeviceTable part_topn_out;
+        if (TryExecutePartitionedChunkedTopNOverAgg(state, node, part_topn_out)) {
+            return part_topn_out;
+        }
+    }
     if (node.kind == ExecNodeKind::TOP_N && !has_fallback_child && !node.children.empty() &&
         node.children[0]) {
         std::vector<const ExecNode *> peeled_projs;

@@ -13,6 +13,9 @@
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "abi/primitives_loader.hpp"
+#include "storage/gpu_column_store_loader_internal.hpp"
+#include "tenzza_storage_api.h"
+#include "tenzza_string_api.h"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -44,7 +47,8 @@ namespace {
 const uint64_t kDefaultChunkRows = 4194304ULL;   // 4M rows (~250-380 MiB flat VARCHAR per chunk)
 const uint64_t kMinChunkRows = 65536ULL;         // Minimum adaptive chunk size
 const uint64_t kProactiveChunkThreshold = 4194304ULL;
-const uint64_t kRollingMergeVarcharBytes = 256ULL << 20;
+const uint64_t kGeometricMergeHardBytes = 1024ULL << 20; // 1.0 GiB hard ceiling across buffered tiers
+const uint64_t kGeometricMergeMinVBytes = 16ULL << 20;   // Skip tiny geometric churn below 16 MiB
 const uint64_t kSlackTrimMinAllocBytes = 16ULL << 20;
 
 thread_local int t_chunked_agg_depth = 0;
@@ -53,6 +57,155 @@ struct ScopedChunkedAggDepth {
     ScopedChunkedAggDepth() { ++t_chunked_agg_depth; }
     ~ScopedChunkedAggDepth() { --t_chunked_agg_depth; }
 };
+
+uint64_t QueryLiveArbitratorHeadroomBytes(int32_t device_id) {
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!papi.library_loaded || papi.mem_arbitrator_stats == nullptr) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    TenzzaMemoryArbitratorStats st;
+    std::memset(&st, 0, sizeof(st));
+    if (papi.mem_arbitrator_stats(device_id, &st) != TENZZA_OK) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    const uint64_t budget = st.effective_budget_bytes;
+    if (budget == 0ULL) return std::numeric_limits<uint64_t>::max();
+    const uint64_t used = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
+    return (budget > used) ? (budget - used) : 0ULL;
+}
+
+struct ScopedStoreRefPinGuard {
+    std::vector<std::pair<uint64_t, uint32_t>> pinned_cols;
+    const TenzzaColumnStoreAPI *api;
+
+    ScopedStoreRefPinGuard(const DeviceTable &tbl, const std::vector<uint8_t> &used_cols)
+        : api(nullptr) {
+#ifdef TENZZA_PACKED_VARCHAR_130
+        api = NativeEngineBackend::FastGpuColumnStoreAPI();
+        if (api == nullptr || api->set_table_pinned == nullptr || api->pinned_bytes == nullptr) {
+            api = nullptr;
+            return;
+        }
+        for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+            if (c < used_cols.size() && used_cols[c] == 0u) continue;
+            const DeviceColumn &col = tbl.columns[c];
+            if (!col.IsStoreRef()) continue;
+            const uint64_t before = api->pinned_bytes();
+            uint64_t after = before;
+            const uint32_t cid = col.ref_col_idx;
+            if (api->set_table_pinned(col.ref_table_hash, &cid, 1u, 1, &after) == 0 &&
+                after > before) {
+                pinned_cols.push_back(std::make_pair(col.ref_table_hash, cid));
+            }
+        }
+#else
+        (void)tbl;
+        (void)used_cols;
+#endif
+    }
+
+    ~ScopedStoreRefPinGuard() {
+        if (api == nullptr || api->set_table_pinned == nullptr) return;
+        for (size_t i = 0u; i < pinned_cols.size(); ++i) {
+            const uint32_t cid = pinned_cols[i].second;
+            (void)api->set_table_pinned(pinned_cols[i].first, &cid, 1u, 0, nullptr);
+        }
+    }
+};
+
+bool ComputeKeyHashMaskModPOnGpu(ExecRuntimeState &state, const DeviceTable &chunk,
+                                 const ExecNode &agg_node, uint32_t num_parts, uint32_t part_id,
+                                 DeviceColumn &mask_out) {
+    const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
+    if (!sapi.library_loaded || sapi.string_concat == nullptr) return false;
+    const size_t nk = agg_node.groups.size();
+    if (nk == 0u || nk > 32u) return false;
+    std::vector<DeviceColumn> eval_keys;
+    eval_keys.reserve(nk);
+    std::vector<DeviceColumn> flat_holders;
+    flat_holders.reserve(nk);
+    std::vector<TenzzaColumnView> views;
+    views.reserve(nk);
+    char tags[32];
+    for (size_t k = 0u; k < nk; ++k) {
+        if (!agg_node.groups[k]) return false;
+        eval_keys.push_back(
+            EvaluateExprOnGpu(state, chunk, *agg_node.groups[k], ExprLoweringSite::GROUP_BY_KEY));
+        const DeviceColumn *c = &eval_keys.back();
+        const LogicalTypeId lid = c->logical_type.id();
+        uint8_t tag = 0u;
+        if (lid == LogicalTypeId::VARCHAR || lid == LogicalTypeId::BLOB) {
+            tag = 1u;
+        } else if (lid == LogicalTypeId::UHUGEINT) {
+            tag = 2u;
+        } else if (lid == LogicalTypeId::INTERVAL) {
+            tag = 3u;
+        } else if (lid == LogicalTypeId::DECIMAL) {
+            const uint8_t w = DecimalType::GetWidth(c->logical_type);
+            tag = (w <= 4u) ? 5u : ((w <= 9u) ? 6u : 0u);
+        }
+        tags[k] = static_cast<char>(tag);
+        if (c->IsStoreRef() || c->IsTransientDict()) {
+            flat_holders.push_back(MaterializeStoreRefToFlatOnGpu(*c, state.device_id));
+            c = &flat_holders.back();
+        }
+        views.push_back(c->MakeView());
+    }
+    TenzzaColumnView raw_out;
+    std::memset(&raw_out, 0, sizeof(raw_out));
+    const int32_t rc = sapi.string_concat(
+        views.data(), static_cast<uint32_t>(views.size()),
+        static_cast<uint8_t>(TENZZA_STR_DYN_HASH_MULTI), tags, static_cast<uint32_t>(nk), 0u,
+        &raw_out, state.device_id);
+    if (rc != TENZZA_STRING_OK || raw_out.d_data == nullptr) return false;
+    DeviceColumn hcol;
+    hcol.logical_type = LogicalType::UBIGINT;
+    hcol.dtype = TENZZA_DTYPE_U64;
+    hcol.row_count = raw_out.row_count;
+    hcol.device_id = state.device_id;
+    hcol.storage_kind = TENZZA_STORAGE_FLAT;
+    hcol.has_nulls = false;
+    hcol.data = DeviceBuffer::Adopt(raw_out.d_data, raw_out.row_count * sizeof(uint64_t),
+                                    state.device_id);
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (raw_out.d_offs) (void)papi.device_free(raw_out.d_offs, state.device_id);
+    if (raw_out.d_lens) (void)papi.device_free(raw_out.d_lens, state.device_id);
+    if (raw_out.d_valid_bits) (void)papi.device_free(raw_out.d_valid_bits, state.device_id);
+
+    // Evaluate `(hcol % num_parts) == part_id` in a single compiled GPU VM program.
+    TenzzaExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    prog.num_instructions = 5u;
+    prog.output_reg = 4u;
+    prog.output_dtype = TENZZA_DTYPE_BOOL;
+    prog.num_inputs = 1u;
+    prog.max_live_regs = 5u;
+    prog.instructions[0].opcode = TENZZA_EOP_COLUMN;
+    prog.instructions[0].dst_reg = 0u;
+    prog.instructions[0].src0_reg = 0u;
+    prog.instructions[0].result_type = TENZZA_DTYPE_U64;
+    prog.instructions[1].opcode = TENZZA_EOP_CONSTANT;
+    prog.instructions[1].dst_reg = 1u;
+    prog.instructions[1].result_type = TENZZA_DTYPE_U64;
+    prog.instructions[1].imm_i64 = static_cast<int64_t>(num_parts);
+    prog.instructions[2].opcode = TENZZA_EOP_MOD;
+    prog.instructions[2].dst_reg = 2u;
+    prog.instructions[2].src0_reg = 0u;
+    prog.instructions[2].src1_reg = 1u;
+    prog.instructions[2].result_type = TENZZA_DTYPE_U64;
+    prog.instructions[3].opcode = TENZZA_EOP_CONSTANT;
+    prog.instructions[3].dst_reg = 3u;
+    prog.instructions[3].result_type = TENZZA_DTYPE_U64;
+    prog.instructions[3].imm_i64 = static_cast<int64_t>(part_id);
+    prog.instructions[4].opcode = TENZZA_EOP_EQUAL;
+    prog.instructions[4].dst_reg = 4u;
+    prog.instructions[4].src0_reg = 2u;
+    prog.instructions[4].src1_reg = 3u;
+    prog.instructions[4].result_type = TENZZA_DTYPE_BOOL;
+    std::vector<const DeviceColumn *> vm_in(1u, &hcol);
+    mask_out = RunCompiledProgramOnGpu(state, prog, vm_in, LogicalType::BOOLEAN);
+    return true;
+}
 
 bool IsShrinkingSingleVarcharFn(const std::string &lname) {
     return lname == "substring" || lname == "substr" || lname == "left" || lname == "right" ||
@@ -701,6 +854,7 @@ bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &input,
         return false;
     }
 
+    ScopedStoreRefPinGuard pin_guard(input, used_cols);
     const bool direct_expr_slice =
         !state.disable_specializations && CanDirectSliceExprLocal(input, expr);
     std::vector<DeviceTable> chunk_outputs;
@@ -982,7 +1136,9 @@ static bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const Exe
                                        const std::vector<const ExecNode *> &proj_chain,
                                        const DeviceTable &base_table,
                                        std::vector<ChunkAggSpecInfo> &infos,
-                                       DeviceTable &out_table) {
+                                       DeviceTable &out_table,
+                                       uint32_t hash_num_parts = 1u,
+                                       uint32_t hash_part_id = 0u) {
     const size_t num_keys = agg_node.groups.size();
     const size_t num_aggs = agg_node.expressions.size();
 
@@ -1188,11 +1344,77 @@ static bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const Exe
         }
     }
 
-    std::vector<DeviceTable> partials;
-    uint64_t partials_vbytes = 0ULL;
-    uint64_t partials_alloc_bytes = 0ULL;
+    struct PartialTier {
+        DeviceTable tbl;
+        uint64_t alloc_bytes;
+        uint64_t vbytes;
+        PartialTier() : alloc_bytes(0ULL), vbytes(0ULL) {}
+        PartialTier(PartialTier &&) = default;
+        PartialTier &operator=(PartialTier &&) = default;
+        PartialTier(const PartialTier &) = delete;
+        PartialTier &operator=(const PartialTier &) = delete;
+    };
+    std::vector<PartialTier> tiers;
+    uint64_t tiers_vbytes = 0ULL;
+    uint64_t tiers_alloc_bytes = 0ULL;
+
+    auto merge_top_two_tiers = [&]() {
+        PartialTier right = std::move(tiers.back());
+        tiers.pop_back();
+        PartialTier left = std::move(tiers.back());
+        tiers.pop_back();
+        tiers_alloc_bytes = (tiers_alloc_bytes >= right.alloc_bytes)
+                                ? (tiers_alloc_bytes - right.alloc_bytes)
+                                : 0ULL;
+        tiers_alloc_bytes = (tiers_alloc_bytes >= left.alloc_bytes)
+                                ? (tiers_alloc_bytes - left.alloc_bytes)
+                                : 0ULL;
+        tiers_vbytes = (tiers_vbytes >= right.vbytes) ? (tiers_vbytes - right.vbytes) : 0ULL;
+        tiers_vbytes = (tiers_vbytes >= left.vbytes) ? (tiers_vbytes - left.vbytes) : 0ULL;
+
+        std::vector<DeviceTable> pair_vec;
+        pair_vec.reserve(2u);
+        pair_vec.push_back(std::move(left.tbl));
+        pair_vec.push_back(std::move(right.tbl));
+        DeviceTable cat = ConcatDeviceTablesOnGpu(
+            state, pair_vec, partial_node.output_types, partial_node.output_bindings);
+        // Explicitly release both input tiers before launching merge aggregation so peak
+        // scratch remains strictly bounded (<= 2.0 GiB).
+        pair_vec.clear();
+        DeviceTable compacted =
+            ExecuteAggregateNodeOnTable(state, merge_node, std::move(cat));
+        cat = DeviceTable();
+        normalize_merged_partial(compacted);
+        TrimOversizedFlatVarcharSlack(compacted, state.device_id);
+
+        PartialTier merged_tier;
+        merged_tier.vbytes = TableVarcharBytes(compacted);
+        merged_tier.alloc_bytes = TableAllocatedVramBytes(compacted);
+        merged_tier.tbl = std::move(compacted);
+        tiers_vbytes += merged_tier.vbytes;
+        tiers_alloc_bytes += merged_tier.alloc_bytes;
+        tiers.push_back(std::move(merged_tier));
+    };
+
+    ScopedStoreRefPinGuard pin_guard(base_table, used_cols);
+    const uint64_t init_headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    uint64_t init_chunk_cap = kDefaultChunkRows;
+    uint64_t eff_merge_hard_bytes = kGeometricMergeHardBytes;
+    if (init_headroom < (5ULL << 30)) {
+        if (init_headroom < (2ULL << 30)) {
+            init_chunk_cap = 524288ULL;
+        } else if (init_headroom < (3584ULL << 20)) {
+            init_chunk_cap = 1048576ULL;
+        } else {
+            init_chunk_cap = 2097152ULL;
+        }
+        eff_merge_hard_bytes = std::min<uint64_t>(
+            kGeometricMergeHardBytes,
+            std::max<uint64_t>(128ULL << 20, init_headroom / 6ULL));
+    }
+
     uint64_t pos = 0ULL;
-    uint64_t adaptive_chunk = std::min<uint64_t>(kDefaultChunkRows, active_rows);
+    uint64_t adaptive_chunk = std::min<uint64_t>(init_chunk_cap, active_rows);
 
     while (pos < active_rows) {
         CheckQueryCancelled(state.exec_ctx.client);
@@ -1214,13 +1436,42 @@ static bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const Exe
                     chunk = ExecuteProjectionNodeWithInput(state, *proj_chain[p - 1u],
                                                            std::move(chunk));
                 }
+                if (hash_num_parts > 1u && chunk.row_count > 0ULL) {
+                    DeviceColumn pmask;
+                    if (!ComputeKeyHashMaskModPOnGpu(state, chunk, agg_node, hash_num_parts,
+                                                     hash_part_id, pmask)) {
+                        return false;
+                    }
+                    const PrimitivesApiTable &papi = GetPrimitivesApi();
+                    if (!papi.library_loaded || papi.select_nonzero == nullptr) return false;
+                    DeviceBuffer d_pids(chunk.row_count * sizeof(uint32_t), state.device_id);
+                    uint64_t pcnt = 0ULL;
+                    if (papi.select_nonzero(pmask.data.As<uint8_t>(), nullptr, chunk.row_count,
+                                            d_pids.As<uint32_t>(), &pcnt, state.device_id) !=
+                        TENZZA_PRIM_OK) {
+                        return false;
+                    }
+                    if (pcnt == 0ULL) {
+                        pos += want;
+                        adaptive_chunk = std::min<uint64_t>(adaptive_chunk, want);
+                        break;
+                    }
+                    if (pcnt < chunk.row_count) {
+                        chunk = GatherTable(chunk, d_pids.As<int32_t>(), pcnt, false,
+                                            state.device_id);
+                    }
+                }
                 DeviceTable p_tbl =
                     ExecuteAggregateNodeOnTable(state, partial_node, std::move(chunk));
                 if (p_tbl.row_count > 0ULL) {
                     TrimOversizedFlatVarcharSlack(p_tbl, state.device_id);
-                    partials_vbytes += TableVarcharBytes(p_tbl);
-                    partials_alloc_bytes += TableAllocatedVramBytes(p_tbl);
-                    partials.push_back(std::move(p_tbl));
+                    PartialTier tier;
+                    tier.vbytes = TableVarcharBytes(p_tbl);
+                    tier.alloc_bytes = TableAllocatedVramBytes(p_tbl);
+                    tier.tbl = std::move(p_tbl);
+                    tiers_vbytes += tier.vbytes;
+                    tiers_alloc_bytes += tier.alloc_bytes;
+                    tiers.push_back(std::move(tier));
                 }
                 pos += want;
                 adaptive_chunk = std::min<uint64_t>(adaptive_chunk, want);
@@ -1234,40 +1485,43 @@ static bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const Exe
             }
         }
 
-        // Rolling compaction keeps both live VARCHAR payload and allocated GPU partial buffers
-        // strictly bounded so transient VRAM never triggers store evictions.
-        if (num_keys > 0u && partials.size() >= 2u &&
-            (partials_alloc_bytes >= kRollingMergeVarcharBytes ||
-             partials_vbytes >= kRollingMergeVarcharBytes || partials.size() >= 8u)) {
-            DeviceTable cat = ConcatDeviceTablesOnGpu(
-                state, partials, partial_node.output_types, partial_node.output_bindings);
-            partials.clear();
-            DeviceTable compacted =
-                ExecuteAggregateNodeOnTable(state, merge_node, std::move(cat));
-            normalize_merged_partial(compacted);
-            TrimOversizedFlatVarcharSlack(compacted, state.device_id);
-            partials_vbytes = TableVarcharBytes(compacted);
-            partials_alloc_bytes = TableAllocatedVramBytes(compacted);
-            partials.push_back(std::move(compacted));
+        // Geometric / binary-tree merge: only coalesce top two tiers when their sizes are
+        // within 2x (O(C log C) total work) or when buffered tiers reach the hard memory cap,
+        // freeing intermediates explicitly so peak scratch stays <= 2.0 GiB.
+        if (num_keys > 0u) {
+            while (tiers.size() >= 2u) {
+                const PartialTier &prev = tiers[tiers.size() - 2u];
+                const PartialTier &top = tiers[tiers.size() - 1u];
+                const bool size_balanced =
+                    (top.alloc_bytes * 2ULL >= prev.alloc_bytes) &&
+                    (top.alloc_bytes >= kGeometricMergeMinVBytes ||
+                     top.vbytes >= kGeometricMergeMinVBytes || tiers.size() >= 4u);
+                const bool over_cap = (tiers_alloc_bytes >= eff_merge_hard_bytes) ||
+                                      (tiers_vbytes >= eff_merge_hard_bytes) ||
+                                      (tiers.size() >= 10u);
+                if (!size_balanced && !over_cap) {
+                    break;
+                }
+                merge_top_two_tiers();
+            }
+        } else if (tiers.size() >= 16u) {
+            while (tiers.size() >= 2u) {
+                merge_top_two_tiers();
+            }
         }
     }
 
-    if (partials.empty()) {
+    if (tiers.empty()) {
         out_table = MakeEmptyTableFromSchemaLocal(agg_node.output_types, agg_node.output_bindings,
                                                   state.device_id);
         return true;
     }
 
-    DeviceTable merged;
-    if (partials.size() == 1u) {
-        merged = std::move(partials[0]);
-    } else {
-        DeviceTable cat = ConcatDeviceTablesOnGpu(
-            state, partials, partial_node.output_types, partial_node.output_bindings);
-        partials.clear();
-        merged = ExecuteAggregateNodeOnTable(state, merge_node, std::move(cat));
-        normalize_merged_partial(merged);
+    while (tiers.size() >= 2u) {
+        merge_top_two_tiers();
     }
+    DeviceTable merged = std::move(tiers[0].tbl);
+    tiers.clear();
 
     // Assemble final schema matching `agg_node` (recombining decomposed AVG columns if any).
     DeviceTable final_tbl;
@@ -1469,6 +1723,8 @@ bool AggExprNeedsFlatVarcharMaterialization(const DeviceTable &input, const Expr
     }
     return false;
 }
+
+bool IsInsideChunkedVarcharAgg() { return t_chunked_agg_depth > 0; }
 
 bool ShouldProactivelyChunkAggInput(const ExecNode &agg_node, const DeviceTable &input) {
     if (t_chunked_agg_depth > 0 || input.row_count <= kProactiveChunkThreshold) {
@@ -1900,6 +2156,125 @@ DeviceColumn EvalFusedSelectedBranchIndexOnGpu(ExecRuntimeState &state,
     ins.push_back(&mask);
     ins.push_back(&rank);
     return RunCompiledProgramOnGpu(state, prog, ins, LogicalType::INTEGER);
+}
+
+bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNode &topn_node,
+                                             DeviceTable &out_table) {
+    if (t_chunked_agg_depth > 0 || topn_node.kind != ExecNodeKind::TOP_N ||
+        !topn_node.has_limit || topn_node.limit_val < 0LL ||
+        (topn_node.has_offset && topn_node.offset_val < 0LL) ||
+        topn_node.orders.empty() || topn_node.children.size() != 1u || !topn_node.children[0]) {
+        return false;
+    }
+    const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    if (headroom >= (7ULL << 30)) {
+        return false;
+    }
+
+    std::vector<const ExecNode *> above_projs;
+    const ExecNode *cur = topn_node.children[0].get();
+    while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION && above_projs.size() < 4u &&
+           cur->children.size() == 1u && cur->children[0]) {
+        above_projs.push_back(cur);
+        cur = cur->children[0].get();
+    }
+    if (cur == nullptr || cur->kind != ExecNodeKind::AGGREGATE || cur->groups.empty() ||
+        cur->groups.size() > 32u || cur->children.size() != 1u || !cur->children[0]) {
+        return false;
+    }
+    const ExecNode &agg_node = *cur;
+    std::vector<ChunkAggSpecInfo> infos;
+    if (!AnalyzeDecomposableAggs(agg_node, infos)) {
+        return false;
+    }
+
+    std::vector<const ExecNode *> below_projs;
+    const ExecNode *base_child = agg_node.children[0].get();
+    while (base_child != nullptr && base_child->kind == ExecNodeKind::PROJECTION &&
+           below_projs.size() < 4u && base_child->children.size() == 1u &&
+           base_child->children[0]) {
+        below_projs.push_back(base_child);
+        base_child = base_child->children[0].get();
+    }
+    if (base_child == nullptr) return false;
+    if (!IsAggregateEligibleForChunkedVarchar(agg_node, below_projs, false)) {
+        return false;
+    }
+
+    const uint64_t off = (topn_node.has_offset && topn_node.offset_val > 0LL)
+                             ? static_cast<uint64_t>(topn_node.offset_val)
+                             : 0ULL;
+    const uint64_t lim = static_cast<uint64_t>(topn_node.limit_val);
+    if (lim == 0ULL) {
+        out_table = MakeEmptyTableFromSchemaLocal(topn_node.output_types,
+                                                  topn_node.output_bindings, state.device_id);
+        return true;
+    }
+    if (lim > (1ULL << 20) || off > (1ULL << 20)) return false;
+
+    DeviceTable base_table = ExecuteExecNode(state, *base_child);
+    EnsureHostTableUploadedToGpu(state, base_table);
+    if (base_table.row_count <= kProactiveChunkThreshold) {
+        return false;
+    }
+    const uint64_t post_scan_headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    if (post_scan_headroom >= (7ULL << 30)) {
+        return false;
+    }
+
+    const uint32_t num_parts = (post_scan_headroom < (4500ULL << 20)) ? 8u : 4u;
+    const uint64_t keep_per_part = lim + off;
+
+    ExecNode part_topn;
+    part_topn.kind = ExecNodeKind::TOP_N;
+    part_topn.has_limit = true;
+    part_topn.limit_val = static_cast<int64_t>(keep_per_part);
+    part_topn.has_offset = false;
+    part_topn.offset_val = 0LL;
+    part_topn.output_types = topn_node.output_types;
+    part_topn.output_bindings = topn_node.output_bindings;
+    part_topn.orders.reserve(topn_node.orders.size());
+    for (size_t i = 0u; i < topn_node.orders.size(); ++i) {
+        ExecOrderSpec os;
+        os.type = topn_node.orders[i].type;
+        os.null_order = topn_node.orders[i].null_order;
+        os.expression =
+            topn_node.orders[i].expression ? topn_node.orders[i].expression->Copy() : nullptr;
+        part_topn.orders.push_back(std::move(os));
+    }
+
+    ScopedChunkedAggDepth depth_guard;
+    std::vector<DeviceTable> part_topks;
+    part_topks.reserve(num_parts);
+    for (uint32_t p = 0u; p < num_parts; ++p) {
+        CheckQueryCancelled(state.exec_ctx.client);
+        std::vector<ChunkAggSpecInfo> p_infos = infos;
+        DeviceTable agg_part;
+        if (!ExecutePureDecomposableChunkedAgg(state, agg_node, below_projs, base_table, p_infos,
+                                               agg_part, num_parts, p)) {
+            return false;
+        }
+        if (agg_part.row_count == 0ULL) continue;
+        DeviceTable stage = std::move(agg_part);
+        for (size_t ap = above_projs.size(); ap > 0u; --ap) {
+            stage = ExecuteProjectionNodeWithInput(state, *above_projs[ap - 1u], std::move(stage));
+        }
+        DeviceTable ptop = ExecuteSortOrTopNNodeOnTable(state, part_topn, std::move(stage));
+        if (ptop.row_count > 0ULL) {
+            part_topks.push_back(std::move(ptop));
+        }
+    }
+
+    if (part_topks.empty()) {
+        out_table = MakeEmptyTableFromSchemaLocal(topn_node.output_types,
+                                                  topn_node.output_bindings, state.device_id);
+        return true;
+    }
+    DeviceTable merged = ConcatDeviceTablesOnGpu(
+        state, part_topks, topn_node.output_types, topn_node.output_bindings);
+    part_topks.clear();
+    out_table = ExecuteSortOrTopNNodeOnTable(state, topn_node, std::move(merged));
+    return true;
 }
 
 } // namespace tenzza

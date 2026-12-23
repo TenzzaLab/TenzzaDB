@@ -36,7 +36,13 @@ __global__ void FinalizeZeroMatAggColKernel(const ZeroMatAggSlot *st, uint64_t n
                 else tenzza::expr::StoreScalar64ToCol(dst, odt, g, s.val_lo);
             } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) {
                 const double dv = tenzza::runtime::semantics::BitsToDouble(s.val_lo) / (op == TENZZA_AGG_OP_AVG ? static_cast<double>(s.count) : 1.0);
-                if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = static_cast<float>(dv); else static_cast<double *>(dst)[g] = dv;
+                if (odt == TENZZA_DTYPE_F32) {
+                    static_cast<float *>(dst)[g] =
+                        tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(dv));
+                } else {
+                    static_cast<double *>(dst)[g] =
+                        tenzza::runtime::semantics::CanonicalizeF64(dv);
+                }
             } else tenzza::expr::StoreScalar64ToCol(dst, odt, g, OrderKeyToScalar(idt, s.val_lo));
             if (ok) m |= (1ULL << (g - b));
         }

@@ -509,8 +509,10 @@ void StripCompressShellsOrderTopNDistinct(LogicalProjection &decomp_proj,
                 if (oe.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
                     oe.Cast<BoundColumnRefExpression>().depth == 0 &&
                     oe.Cast<BoundColumnRefExpression>().binding == b_comp) {
-                    // Only integral compression is strictly order-preserving without collation caveats.
-                    if (comp.kind != CompressShellKind::INTEGRAL) {
+                    // Integral and binary-collation string compression are strictly order-preserving.
+                    if (comp.kind != CompressShellKind::INTEGRAL &&
+                        !(comp.kind == CompressShellKind::STRING &&
+                          StringType::GetCollation(comp.orig_type).empty())) {
                         mid_ok = false;
                         break;
                     }
@@ -529,7 +531,9 @@ void StripCompressShellsOrderTopNDistinct(LogicalProjection &decomp_proj,
                 if (oe.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
                     oe.Cast<BoundColumnRefExpression>().depth == 0 &&
                     oe.Cast<BoundColumnRefExpression>().binding == b_comp) {
-                    if (comp.kind != CompressShellKind::INTEGRAL) {
+                    if (comp.kind != CompressShellKind::INTEGRAL &&
+                        !(comp.kind == CompressShellKind::STRING &&
+                          StringType::GetCollation(comp.orig_type).empty())) {
                         mid_ok = false;
                         break;
                     }
@@ -2077,6 +2081,97 @@ void SubstituteInnerProjIntoOuterExpr(unique_ptr<Expression> &expr_ptr, idx_t in
     });
 }
 
+void ReplaceSingleInnerBindingInExpr(unique_ptr<Expression> &expr_ptr, idx_t inner_tbl,
+                                     idx_t target_col, const Expression &replacement,
+                                     bool preserve_alias) {
+    if (!expr_ptr) return;
+    if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
+        if (cr.depth == 0 && cr.binding.table_index == inner_tbl &&
+            cr.binding.column_index == target_col) {
+            const std::string saved_alias = expr_ptr->alias;
+            expr_ptr = replacement.Copy();
+            if (preserve_alias && !saved_alias.empty()) {
+                expr_ptr->alias = saved_alias;
+            }
+        }
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        ReplaceSingleInnerBindingInExpr(child, inner_tbl, target_col, replacement, false);
+    });
+}
+
+void InlineHoistedUhugeintBitCastWrappers(unique_ptr<LogicalOperator> &op, int depth) {
+    if (!op || depth > 128) return;
+    for (size_t c = 0u; c < op->children.size(); ++c) {
+        InlineHoistedUhugeintBitCastWrappers(op->children[c], depth + 1);
+    }
+    if (op->type != LogicalOperatorType::LOGICAL_PROJECTION || op->children.size() != 1u ||
+        !op->children[0] || op->children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+        return;
+    }
+    LogicalProjection &outer = op->Cast<LogicalProjection>();
+    LogicalProjection &inner = outer.children[0]->Cast<LogicalProjection>();
+    bool changed = false;
+    for (size_t s = 0u; s < inner.expressions.size(); ++s) {
+        const Expression *e = inner.expressions[s].get();
+        if (!e || e->GetExpressionClass() != ExpressionClass::BOUND_CAST ||
+            e->return_type.id() != LogicalTypeId::VARCHAR) {
+            continue;
+        }
+        const BoundCastExpression &cv = e->Cast<BoundCastExpression>();
+        if (cv.try_cast || !cv.child ||
+            cv.child->GetExpressionClass() != ExpressionClass::BOUND_CAST ||
+            cv.child->return_type.id() != LogicalTypeId::BIT) {
+            continue;
+        }
+        const BoundCastExpression &cb = cv.child->Cast<BoundCastExpression>();
+        if (cb.try_cast || !cb.child || cb.child->return_type.id() != LogicalTypeId::UHUGEINT ||
+            cb.child->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+            continue;
+        }
+        const BoundColumnRefExpression &u_ref = cb.child->Cast<BoundColumnRefExpression>();
+        if (u_ref.depth != 0) continue;
+
+        // Find or append u_ref in `inner` so outer can reference it without shifting indices.
+        idx_t inner_u_idx = DConstants::INVALID_INDEX;
+        for (size_t j = 0u; j < inner.expressions.size(); ++j) {
+            if (j == s || !inner.expressions[j]) continue;
+            if (inner.expressions[j]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &jr =
+                    inner.expressions[j]->Cast<BoundColumnRefExpression>();
+                if (jr.depth == 0 && jr.binding == u_ref.binding &&
+                    jr.return_type == u_ref.return_type) {
+                    inner_u_idx = static_cast<idx_t>(j);
+                    break;
+                }
+            }
+        }
+        if (inner_u_idx == DConstants::INVALID_INDEX) {
+            inner_u_idx = static_cast<idx_t>(inner.expressions.size());
+            inner.expressions.push_back(u_ref.Copy());
+        }
+        unique_ptr<Expression> to_vchar = inner.expressions[s]->Copy();
+        to_vchar->Cast<BoundCastExpression>().child->Cast<BoundCastExpression>().child =
+            make_uniq<BoundColumnRefExpression>(
+                u_ref.return_type, ColumnBinding(inner.table_index, inner_u_idx));
+
+        for (size_t i = 0u; i < outer.expressions.size(); ++i) {
+            ReplaceSingleInnerBindingInExpr(outer.expressions[i], inner.table_index,
+                                            static_cast<idx_t>(s), *to_vchar, true);
+        }
+        inner.expressions[s] = make_uniq<BoundConstantExpression>(Value::INTEGER(0));
+        changed = true;
+    }
+    if (changed) {
+        inner.types.clear();
+        inner.ResolveOperatorTypes();
+        outer.types.clear();
+        outer.ResolveOperatorTypes();
+    }
+}
+
 // Collapses consecutive LOGICAL_PROJECTION -> LOGICAL_PROJECTION chains into a single projection
 // whenever doing so preserves exact SQL evaluation, volatility, error semantics, and avoids
 // duplicating non-trivial inner expressions. Keeps AGGREGATE -> PROJECTION* -> SEQ_SCAN fusible.
@@ -2121,7 +2216,48 @@ void CollapseTrivialStackedProjections(unique_ptr<LogicalOperator> &op, uint32_t
                     break;
                 }
             } else if (ref_counts[s] >= 2u) {
-                if (!IsTrivialZeroCostProjExpr(*inner.expressions[s])) {
+                bool allow_dup = IsTrivialZeroCostProjExpr(*inner.expressions[s]);
+                if (!allow_dup && inner.expressions[s]->GetExpressionClass() ==
+                                      ExpressionClass::BOUND_FUNCTION &&
+                    inner.expressions[s]->return_type.id() == LogicalTypeId::LIST &&
+                    !ExprMayThrowForProjCollapse(*inner.expressions[s])) {
+                    const BoundFunctionExpression &bf =
+                        inner.expressions[s]->Cast<BoundFunctionExpression>();
+                    const std::string fn_l = StringUtil::Lower(bf.function.name);
+                    if ((fn_l == "string_split" || fn_l == "str_split" ||
+                         fn_l == "string_to_array" || fn_l == "split") &&
+                        bf.children.size() == 2u && bf.children[0] && bf.children[1] &&
+                        bf.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                        bf.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+                        allow_dup = true;
+                    }
+                }
+                if (!allow_dup &&
+                    inner.expressions[s]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+                    !ExprMayThrowForProjCollapse(*inner.expressions[s])) {
+                    const BoundFunctionExpression &bf =
+                        inner.expressions[s]->Cast<BoundFunctionExpression>();
+                    if (StringUtil::Lower(bf.function.name) == "md5_number" &&
+                        bf.children.size() == 1u && bf.children[0]) {
+                        allow_dup = true;
+                    }
+                }
+                if (!allow_dup &&
+                    inner.expressions[s]->GetExpressionClass() == ExpressionClass::BOUND_CAST &&
+                    inner.expressions[s]->return_type.id() == LogicalTypeId::VARCHAR) {
+                    const BoundCastExpression &cv =
+                        inner.expressions[s]->Cast<BoundCastExpression>();
+                    if (!cv.try_cast && cv.child &&
+                        cv.child->GetExpressionClass() == ExpressionClass::BOUND_CAST &&
+                        cv.child->return_type.id() == LogicalTypeId::BIT) {
+                        const BoundCastExpression &cb = cv.child->Cast<BoundCastExpression>();
+                        if (!cb.try_cast && cb.child &&
+                            cb.child->return_type.id() == LogicalTypeId::UHUGEINT) {
+                            allow_dup = true;
+                        }
+                    }
+                }
+                if (!allow_dup) {
                     can_collapse = false;
                     break;
                 }
@@ -2169,6 +2305,10 @@ void RunGpuPostOptimizer(ClientContext &context,
     bool root_became_filter = false;
     FoldSmallChunkGetMarkSemiToInExpr(plan, local_stats.small_in_joins_folded, root_became_filter,
                                       0);
+
+    // Pass 1.7: Selectively inline CSE-hoisted UHUGEINT->BIT->VARCHAR wrappers (from DuckDB
+    // md5_number_lower/upper macros) into parent PROJECTION so no BIT type lingers in child plans.
+    InlineHoistedUhugeintBitCastWrappers(plan, 0);
 
     // Pass 1.75: Collapse safe stacked PROJECTION chains so GPU pipeline fusion stays intact.
     CollapseTrivialStackedProjections(plan, local_stats.projections_collapsed, 0);

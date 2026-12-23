@@ -117,6 +117,7 @@ bool IsSupportedHllInputType(const LogicalType &type) {
     case LogicalTypeId::TIMESTAMP_NS:
     case LogicalTypeId::TIMESTAMP_TZ:
     case LogicalTypeId::TIME_TZ:
+    case LogicalTypeId::INTERVAL:
     case LogicalTypeId::BLOB:
     case LogicalTypeId::UUID:
         return true;
@@ -137,8 +138,10 @@ bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba) {
     const LogicalTypeId in_id = ba.children[0]->return_type.id();
     return child_ret.id() != LogicalTypeId::DOUBLE || in_id == LogicalTypeId::DECIMAL ||
            in_id == LogicalTypeId::DATE || in_id == LogicalTypeId::TIMESTAMP ||
-           in_id == LogicalTypeId::TIMESTAMP_TZ || in_id == LogicalTypeId::TIME ||
-           in_id == LogicalTypeId::FLOAT || in_id == LogicalTypeId::HUGEINT;
+           in_id == LogicalTypeId::TIMESTAMP_SEC || in_id == LogicalTypeId::TIMESTAMP_MS ||
+           in_id == LogicalTypeId::TIMESTAMP_NS || in_id == LogicalTypeId::TIMESTAMP_TZ ||
+           in_id == LogicalTypeId::TIME || in_id == LogicalTypeId::FLOAT ||
+           in_id == LogicalTypeId::HUGEINT;
 }
 
 bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba) {
@@ -191,7 +194,7 @@ bool IsHllExtAggregate(const BoundAggregateExpression &ba) {
         ba.order_bys && !ba.order_bys->orders.empty()) {
         return true;
     }
-    if (lname == "mode" && ba.order_bys && !ba.order_bys->orders.empty()) {
+    if (!ba.IsDistinct() && lname == "mode" && ba.order_bys && !ba.order_bys->orders.empty()) {
         return true;
     }
     if (!ba.IsDistinct() && IsNonDoubleMultiQuantileCont(ba)) {
@@ -287,6 +290,9 @@ DeviceColumn TruncF64ToNarrowDecimalHll(ExecRuntimeState &state, const DeviceCol
 // exact physical INT16 / INT32 representation without decimal rescaling, ensuring 100%
 // bit-exact MurmurHash64 parity for negative and positive DECIMAL values.
 DeviceColumn PrepareHllInputColumn(ExecRuntimeState &state, const DeviceColumn &raw_col) {
+    if (raw_col.logical_type.id() == LogicalTypeId::INTERVAL) {
+        return MakeTemporalComparisonKey(state, raw_col);
+    }
     if (raw_col.logical_type.id() == LogicalTypeId::DECIMAL) {
         const uint8_t width = DecimalType::GetWidth(raw_col.logical_type);
         if (width <= 9u) {
@@ -302,7 +308,8 @@ DeviceColumn PrepareHllInputColumn(ExecRuntimeState &state, const DeviceColumn &
         }
     }
     DeviceColumn out = ShareColumn(raw_col);
-    if (out.IsIndexedStoreRef() && !out.CanUseIndexedFlexStr()) {
+    if (out.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || out.IsIndexedStoreRef() ||
+        out.IsTransientDict()) {
         EnsureFlatOnGpu(out, state.device_id);
     }
     return out;
@@ -369,18 +376,37 @@ DeviceColumn EvalSingleScalarExtOpOnGpu(ExecRuntimeState &state, const DeviceCol
     }
 
     const uint64_t num_rows = val_col.row_count;
+    DeviceColumn gid_mat;
+    DeviceColumn val_mat = ShareColumn(val_col);
+    if (val_mat.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || val_mat.IsIndexedStoreRef() ||
+        val_mat.IsTransientDict()) {
+        EnsureFlatOnGpu(val_mat, state.device_id);
+    }
+    DeviceColumn ord_mat;
+    if (ord_col_or_null != nullptr) {
+        ord_mat = ShareColumn(*ord_col_or_null);
+        if (ord_mat.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || ord_mat.IsIndexedStoreRef() ||
+            ord_mat.IsTransientDict()) {
+            EnsureFlatOnGpu(ord_mat, state.device_id);
+        }
+    }
     std::vector<TenzzaColumnView> work_views;
     work_views.reserve(3u);
     uint32_t key_col_idx = 0u;
     if (!is_ungrouped) {
-        work_views.push_back(dense_gid.MakeView());
+        gid_mat = ShareColumn(dense_gid);
+        if (gid_mat.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || gid_mat.IsIndexedStoreRef() ||
+            gid_mat.IsTransientDict()) {
+            EnsureFlatOnGpu(gid_mat, state.device_id);
+        }
+        work_views.push_back(gid_mat.MakeView());
     }
     const uint32_t val_col_idx = static_cast<uint32_t>(work_views.size());
-    work_views.push_back(val_col.MakeViewAllowIndexed());
+    work_views.push_back(val_mat.MakeViewAllowIndexed());
     uint32_t ord_col_idx = 0u;
     if (ord_col_or_null != nullptr) {
         ord_col_idx = static_cast<uint32_t>(work_views.size());
-        work_views.push_back(ord_col_or_null->MakeViewAllowIndexed());
+        work_views.push_back(ord_mat.MakeViewAllowIndexed());
     }
 
     TenzzaTableDesc tdesc;
@@ -444,6 +470,9 @@ DeviceColumn EvalSingleScalarExtOpOnGpu(ExecRuntimeState &state, const DeviceCol
         if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL && res.out_num_groups > cap) {
             cap = res.out_num_groups;
             continue;
+        }
+        if (rc == TENZZA_AGG_ERR_OVERFLOW) {
+            throw OutOfRangeException("GPU extended aggregate out of range for " + variant_tag);
         }
         if (rc != TENZZA_AGG_OK) {
             throw NotImplementedException("GPU tenzza_agg_eval_ext failed for " + variant_tag +
@@ -918,11 +947,15 @@ DeviceColumn RunNonDoubleMultiQuantileContOnGpu(ExecRuntimeState &state, const D
     CheckNonBinaryCollationOrThrow(*ba.children[0]);
     DeviceColumn val_col =
         EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
-    if (val_col.logical_type.id() == LogicalTypeId::DATE &&
+    if ((val_col.logical_type.id() == LogicalTypeId::DATE ||
+         val_col.logical_type.id() == LogicalTypeId::TIMESTAMP_SEC ||
+         val_col.logical_type.id() == LogicalTypeId::TIMESTAMP_MS ||
+         val_col.logical_type.id() == LogicalTypeId::TIMESTAMP_NS) &&
         child_ret.id() == LogicalTypeId::TIMESTAMP) {
         val_col = CastColumnOnGpu(state, val_col, LogicalType::TIMESTAMP);
     }
-    if (val_col.IsIndexedStoreRef() && !val_col.CanUseIndexedFlexStr()) {
+    if (val_col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || val_col.IsIndexedStoreRef() ||
+        val_col.IsTransientDict()) {
         EnsureFlatOnGpu(val_col, state.device_id);
     }
 
@@ -1029,6 +1062,9 @@ DeviceColumn RunNonDoubleMultiQuantileContOnGpu(ExecRuntimeState &state, const D
             if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL && res.out_num_groups > cap) {
                 cap = res.out_num_groups;
                 continue;
+            }
+            if (rc == TENZZA_AGG_ERR_OVERFLOW) {
+                throw OutOfRangeException("GPU batched QUANTILE_CONT out of range");
             }
             if (rc != TENZZA_AGG_OK) {
                 throw NotImplementedException(
@@ -1226,7 +1262,8 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
         CheckNonBinaryCollationOrThrow(*node.groups[k]);
         DeviceColumn kc =
             EvaluateExprOnGpu(state, input, *node.groups[k], ExprLoweringSite::GROUP_BY_KEY);
-        if (kc.IsIndexedStoreRef() && !kc.CanUseIndexedFlexStr()) {
+        if (kc.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || kc.IsIndexedStoreRef() ||
+            kc.IsTransientDict()) {
             EnsureFlatOnGpu(kc, state.device_id);
         }
         if (kc.dtype == TENZZA_DTYPE_VARCHAR) {
@@ -1279,6 +1316,10 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
             agg_specs[a].agg_op = static_cast<int32_t>(TENZZA_AGG_OP_ENTROPY);
             out_agg_types.push_back(ba.return_type);
             out_agg_dtypes.push_back(TENZZA_DTYPE_F64);
+        }
+        if (vc.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || vc.IsIndexedStoreRef() ||
+            vc.IsTransientDict()) {
+            EnsureFlatOnGpu(vc, state.device_id);
         }
         agg_specs[a].value_col_idx = static_cast<uint32_t>(owned_cols.size());
         if (ba.filter != nullptr) {
@@ -1360,6 +1401,9 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
                 grew = true;
             }
             if (grew) continue;
+        }
+        if (rc == TENZZA_AGG_ERR_OVERFLOW) {
+            throw OutOfRangeException("GPU fast HLL/PRODUCT/ENTROPY agg out of range");
         }
         if (rc != TENZZA_AGG_OK) {
             throw NotImplementedException("GPU fast HLL/PRODUCT/ENTROPY agg failed (status=" +

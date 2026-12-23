@@ -136,8 +136,11 @@ __global__ void DistinctDedupLocalDictActiveKernel(
     uint32_t cur_num_entries = 0u;
     uint32_t cur_empty_code = 0xFFFFFFFFu;
     uint32_t cur_bytes_len = 0u;
+    bool cur_is_df = false;
     const uint32_t *cur_idx_buf = nullptr;
     const uint8_t *cur_seg_bytes = nullptr;
+    const uint64_t *cur_sym = nullptr;
+    const uint8_t *cur_slen = nullptr;
     uint32_t iter = 0u;
 
     for (uint64_t e64 = entry_begin + tid; e64 < entry_end; e64 += kBlockThreads, ++iter) {
@@ -169,14 +172,28 @@ __global__ void DistinctDedupLocalDictActiveKernel(
             cur_bytes_len = seg.bytes_len;
             cur_idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
             cur_seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
+            cur_is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                         vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
+            if (cur_is_df) {
+                const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                cur_sym = vn.d_fsst_syms + fbase;
+                cur_slen = vn.d_fsst_slens + fbase;
+            } else {
+                cur_sym = nullptr;
+                cur_slen = nullptr;
+            }
         }
         const uint32_t code = eid - cur_base;
         if (code == 0u || code >= cur_num_entries) continue;
 
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+        auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
             code, cur_num_entries, cur_empty_code, cur_bytes_len, cur_idx_buf, cur_seg_bytes);
         if (sp.is_null != 0u) continue;
-        if (sp.len == 0u) {
+        const bool is_fsst = cur_is_df && (sp.len > 0u);
+        if (is_fsst) sp.is_fsst = 1u;
+        const uint32_t dlen =
+            is_fsst ? tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, cur_slen) : sp.len;
+        if (dlen == 0u) {
             if constexpr (kMultiGroup) {
                 AtomicOrU64(d_empty_gmask, gmask);
             } else {
@@ -187,7 +204,9 @@ __global__ void DistinctDedupLocalDictActiveKernel(
             continue;
         }
 
-        const uint64_t h64 = FastHashBytes64Exact(sp.ptr, sp.len);
+        const uint64_t h64 =
+            is_fsst ? tenzza::tl::FsstHashBytes64WithLen(sp.ptr, 0u, sp.len, cur_sym, cur_slen, dlen)
+                    : FastHashBytes64Exact(sp.ptr, sp.len);
         const uint32_t tag32 = static_cast<uint32_t>(h64 >> 32u);
         const uint64_t desired = (static_cast<uint64_t>(tag32) << 32u) | static_cast<uint64_t>(eid);
 
@@ -216,10 +235,28 @@ __global__ void DistinctDedupLocalDictActiveKernel(
                         (ceid >= cur_base && ceid < cur_end)
                             ? cur_s
                             : FindLocalDictSegForEid(d_ld_prefix, num_segs, ceid);
-                    const auto csp = ReadVNativeLocalDictSpanByCode(vn, cs, ceid - d_ld_prefix[cs]);
-                    if (csp.is_null == 0u && csp.len == sp.len &&
-                        tenzza::storage::internal::BytesEqUnaligned(csp.ptr, sp.ptr, sp.len)) {
-                        eq = true;
+                    const uint64_t *csym = nullptr;
+                    const uint8_t *cslen = nullptr;
+                    const auto csp = ReadVNativeDictSpanByCodeWithSym(
+                        vn, cs, ceid - d_ld_prefix[cs], csym, cslen);
+                    if (csp.is_null == 0u) {
+                        if (sp.is_fsst == 0u && csp.is_fsst == 0u) {
+                            if (csp.len == dlen &&
+                                tenzza::storage::internal::BytesEqUnaligned(csp.ptr, sp.ptr, dlen)) {
+                                eq = true;
+                            }
+                        } else {
+                            const uint32_t cdlen =
+                                (csp.is_fsst != 0u)
+                                    ? tenzza::tl::FsstMeasureLen(csp.ptr, 0u, csp.len, cslen)
+                                    : csp.len;
+                            if (cdlen == dlen &&
+                                tenzza::tl::FsstCompareRow(sp, is_fsst ? cur_sym : nullptr,
+                                                           is_fsst ? cur_slen : nullptr, csp, csym,
+                                                           cslen) == 0) {
+                                eq = true;
+                            }
+                        }
                     }
                 }
                 if (eq) {
@@ -372,12 +409,23 @@ __global__ void DistinctInsertNonLdRowsKernel(
                 bool eq = false;
                 if ((clow & kLocalDictNonLdFlag) == 0u) {
                     const uint32_t cs = FindLocalDictSegForEid(d_ld_prefix, num_segs, clow);
-                    const auto csp = ReadVNativeLocalDictSpanByCode(vn, cs, clow - d_ld_prefix[cs]);
-                    if (csp.is_null == 0u && csp.len == dlen) {
-                        if (sp.is_fsst == 0u) {
-                            eq = tenzza::storage::internal::BytesEqUnaligned(csp.ptr, sp.ptr, dlen);
-                        } else {
-                            eq = (tenzza::tl::FsstCompareRow(sp, sym, slen, csp, nullptr, nullptr) == 0);
+                    const uint64_t *csym = nullptr;
+                    const uint8_t *cslen = nullptr;
+                    const auto csp = ReadVNativeDictSpanByCodeWithSym(
+                        vn, cs, clow - d_ld_prefix[cs], csym, cslen);
+                    if (csp.is_null == 0u) {
+                        const uint32_t cdlen =
+                            (csp.is_fsst != 0u)
+                                ? tenzza::tl::FsstMeasureLen(csp.ptr, 0u, csp.len, cslen)
+                                : csp.len;
+                        if (cdlen == dlen) {
+                            if (sp.is_fsst == 0u && csp.is_fsst == 0u) {
+                                eq = tenzza::storage::internal::BytesEqUnaligned(csp.ptr, sp.ptr,
+                                                                                 dlen);
+                            } else {
+                                eq = (tenzza::tl::FsstCompareRow(sp, sym, slen, csp, csym, cslen) ==
+                                      0);
+                            }
                         }
                     }
                 } else {
@@ -482,7 +530,7 @@ __global__ void DistinctInsertNonLdRowsKernel(
             uint32_t r_in_seg = 0u;
             const uint32_t s = tenzza::storage::internal::FindVNativeSegDev(vn, r, r_in_seg);
             if (s == 0xFFFFFFFFu) continue;
-            if (vn.d_segs[s].encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) continue;
+            if (d_ld_prefix[s] < d_ld_prefix[s + 1u]) continue;
             if (!process_row(s, r_in_seg, r, gid)) break;
         }
     }
@@ -512,8 +560,11 @@ constexpr uint32_t kLdPartMaxParts = 128u;
 struct LdPartSegCur {
     uint32_t s = 0xFFFFFFFFu, base = 0u, end = 0u, num = 0u, empty = 0xFFFFFFFFu, blen = 0u;
     uint32_t eph_base = 0xFFFFFFFFu;
+    bool is_df = false;
     const uint32_t *idx = nullptr;
     const uint8_t *bytes = nullptr;
+    const uint64_t *sym = nullptr;
+    const uint8_t *slen = nullptr;
 
     __device__ inline bool ReadHash(const tenzza::storage::internal::VNativeColView &vn,
                                     const uint32_t *d_ld_prefix, uint32_t num_segs,
@@ -531,6 +582,16 @@ struct LdPartSegCur {
             idx = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
             bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
             eph_base = (d_eph_h64 != nullptr && s < eph_num_segs) ? d_eph_seg_base[s] : 0xFFFFFFFFu;
+            is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                     vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
+            if (is_df) {
+                const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                sym = vn.d_fsst_syms + fbase;
+                slen = vn.d_fsst_slens + fbase;
+            } else {
+                sym = nullptr;
+                slen = nullptr;
+            }
         }
         const uint32_t code = eid - base;
         if (code == 0u || code >= num) return false;
@@ -539,6 +600,15 @@ struct LdPartSegCur {
         const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(code, num, empty, blen, idx, bytes);
         if (sp.is_null != 0u) return false;
         if (sp.len == 0u) { is_empty_out = true; return true; }
+        if (is_df) {
+            const uint32_t dlen = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, slen);
+            if (dlen == 0u) { is_empty_out = true; return true; }
+            len_out = dlen;
+            h64_out = (eph_base != 0xFFFFFFFFu)
+                          ? d_eph_h64[eph_base + code]
+                          : tenzza::tl::FsstHashBytes64WithLen(sp.ptr, 0u, sp.len, sym, slen, dlen);
+            return true;
+        }
         len_out = sp.len;
         h64_out = (eph_base != 0xFFFFFFFFu) ? d_eph_h64[eph_base + code] : FastHashBytes64Exact(sp.ptr, sp.len);
         return true;
@@ -551,20 +621,12 @@ __device__ inline bool LdPartEntriesEqual(const tenzza::storage::internal::VNati
     if (ea == eb) return true;
     const bool an = ((ea & kLocalDictNonLdFlag) != 0u);
     const bool bn = ((eb & kLocalDictNonLdFlag) != 0u);
-    if (!an && !bn) {
-        const uint32_t sa = FindLocalDictSegForEid(d_ld_prefix, num_segs, ea);
-        const uint32_t sb = FindLocalDictSegForEid(d_ld_prefix, num_segs, eb);
-        const auto spa = ReadVNativeLocalDictSpanByCode(vn, sa, ea - d_ld_prefix[sa]);
-        const auto spb = ReadVNativeLocalDictSpanByCode(vn, sb, eb - d_ld_prefix[sb]);
-        return spa.is_null == 0u && spb.is_null == 0u && spa.len == spb.len &&
-               (spa.len == 0u || tenzza::storage::internal::BytesEqUnaligned(spa.ptr, spb.ptr, spa.len));
-    }
     const uint64_t *syma = nullptr, *symb = nullptr;
     const uint8_t *slena = nullptr, *slenb = nullptr;
     auto load_one = [&](uint32_t e, bool is_nld, const uint64_t *&sym, const uint8_t *&sl) {
         if (!is_nld) {
             const uint32_t s = FindLocalDictSegForEid(d_ld_prefix, num_segs, e);
-            return ReadVNativeLocalDictSpanByCode(vn, s, e - d_ld_prefix[s]);
+            return ReadVNativeDictSpanByCodeWithSym(vn, s, e - d_ld_prefix[s], sym, sl);
         }
         uint32_t rseg = 0u;
         const uint32_t s =
@@ -724,8 +786,14 @@ __global__ void LdNonLdPartHistScatterKernel(
         if (!RowPassesFilter(global_filter, local_filter, r)) continue;
         uint32_t r_in_seg = 0u;
         const uint32_t seg_idx = tenzza::storage::internal::FindVNativeSegDev(vn, r, r_in_seg);
-        if (seg_idx == 0xFFFFFFFFu ||
-            vn.d_segs[seg_idx].encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) continue;
+        if (seg_idx == 0xFFFFFFFFu) continue;
+        const auto &seg_cur = vn.d_segs[seg_idx];
+        const bool is_dict_seg =
+            (seg_cur.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
+            (seg_cur.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+             (seg_cur.has_symtable == 0u ||
+              (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+        if (is_dict_seg) continue;
         const uint64_t *sym = nullptr; const uint8_t *slen = nullptr;
         const auto sp = tenzza::storage::internal::ReadVNativeSegRowDev(vn, seg_idx, r_in_seg, sym, slen);
         if (sp.is_null != 0u) continue;
@@ -1053,7 +1121,12 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
     h_ld_prefix.push_back(0u);
     for (uint32_t s = 0u; s < vn->num_segs; ++s) {
         const auto &seg = vn->h_segs[s];
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || is_single_unique_df) {
+        const bool is_dict_seg =
+            (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
+            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+             (seg.has_symtable == 0u ||
+              (vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)));
+        if (is_dict_seg || is_single_unique_df) {
             if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
                 return TENZZA_AGG_OK;
             }

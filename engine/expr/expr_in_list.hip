@@ -13,6 +13,7 @@
 #include "expr/expr_bytecode_vm.hpp"
 #define TENZZA_EXPR_FAST_ONLY_STRFTIME 1
 #include "expr/expr_fast_kernels.hpp"
+#include "expr/expr_varchar_cast_helpers.hpp"
 #undef TENZZA_EXPR_FAST_ONLY_STRFTIME
 #include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
@@ -220,7 +221,7 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
         if (dict_meta != nullptr) {
             if (flex.kind == 2 && entry->vdict) {
                 const uint64_t ents = static_cast<uint64_t>(entry->vdict->num_unique) + 1ULL;
-                if (ents > 0ULL && ents < v.row_count && ents <= (1ULL << 24)) {
+                if (ents > 0ULL && ents < v.row_count && ents <= (1ULL << 25)) {
                     dict_meta->eligible = true;
                     dict_meta->is_global_dict = 1u;
                     dict_meta->total_entries = static_cast<uint32_t>(ents);
@@ -230,12 +231,13 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                 uint64_t total_ents = 0ULL;
                 bool all_ld = true;
                 for (const auto &seg : entry->vnative->h_segs) {
-                    if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                    if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT &&
+                        seg.encoding != TENZZA_VNATIVE_SEG_DICT_FSST) {
                         all_ld = false;
                         break;
                     }
                     total_ents += static_cast<uint64_t>(seg.num_entries);
-                    if (total_ents > (1ULL << 24)) {
+                    if (total_ents > (1ULL << 25)) {
                         all_ld = false;
                         break;
                     }
@@ -632,6 +634,8 @@ __global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesInListKernel(
          eid64 < static_cast<uint64_t>(total_entries); eid64 += stride) {
         const uint32_t eid = static_cast<uint32_t>(eid64);
         VarcharNativeRowSpan sp{};
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
         if (flex.kind == 2) {
             if (eid > 0u && eid <= flex.dict_num_unique) {
                 sp.len = flex.d_dict_len[eid];
@@ -650,11 +654,19 @@ __global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesInListKernel(
                 code, seg.num_entries, seg.empty_code, seg.bytes_len,
                 flex.vn.d_idx ? (flex.vn.d_idx + seg.idx_off) : nullptr,
                 flex.vn.d_bytes ? (flex.vn.d_bytes + seg.bytes_off) : nullptr);
+            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && sp.is_null == 0u &&
+                sp.len > 0u && seg.has_symtable != 0u &&
+                flex.vn.d_fsst_syms != nullptr && flex.vn.d_fsst_slens != nullptr) {
+                const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                sym = flex.vn.d_fsst_syms + fbase;
+                slen = flex.vn.d_fsst_slens + fbase;
+                sp.is_fsst = 1u;
+            }
         }
         if (sp.is_null != 0u) {
             d_entry_res[eid] = 2u;
         } else {
-            d_entry_res[eid] = ProbeVarcharInHashDev(sp, nullptr, nullptr, list_data, list_offsets,
+            d_entry_res[eid] = ProbeVarcharInHashDev(sp, sym, slen, list_data, list_offsets,
                                                      list_lengths, d_ht_idx, d_ht_hash, cap_mask)
                                    ? 1u
                                    : 0u;
@@ -1575,50 +1587,92 @@ __device__ inline bool EvalTryCastOneStr(const uint8_t *ptr, uint32_t len, int32
 
 __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     VarcharSrcDev src, uint64_t row_count, int32_t target_kind, int32_t dec_width,
-    int32_t dec_scale, uint8_t out_dtype, void *dst_data, uint64_t *dst_valid,
-    uint32_t *d_any_null) {
+    int32_t dec_scale, uint8_t out_dtype, uint8_t strict_mode, uint8_t is_tstz,
+    int32_t default_tz_off_sec, const uint64_t *d_filter_bits, void *dst_data,
+    uint64_t *dst_valid, uint32_t *d_flags) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const bool preserve_ws = (target_kind == TENZZA_TRYCAST_BOOL);
     uint32_t local_null = 0u;
+    uint32_t local_parse_err = 0u;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
         const uint64_t row = block_row + tid;
         uint8_t vf = 0u;
         if (row < row_count) {
-            const uint64_t *sym = nullptr;
-            const uint8_t *slen = nullptr;
-            const VarcharNativeRowSpan sp = ReadVarcharSrcRowDev(src, row, sym, slen);
-            uint64_t out_val = 0ULL;
-            bool ok = false;
-            if (sp.is_null == 0u && sp.len > 0u) {
-                if (sp.is_fsst != 0u) {
-                    uint8_t dec_buf[192];
-                    uint32_t dec_len = 0u;
-                    if (DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, preserve_ws, dec_buf,
-                                             sizeof(dec_buf), dec_len)) {
-                        ok = EvalTryCastOneStr(dec_buf, dec_len, target_kind, dec_width, dec_scale,
-                                               out_dtype, out_val);
-                    }
+            const bool active =
+                (d_filter_bits == nullptr) || tenzza::expr::BitmaskValid(d_filter_bits, row);
+            if (!active) {
+                if (out_dtype == TENZZA_DTYPE_I128) {
+                    static_cast<TenzzaI128 *>(dst_data)[row] = TenzzaI128{0ULL, 0LL};
                 } else {
-                    ok = EvalTryCastOneStr(sp.ptr, sp.len, target_kind, dec_width, dec_scale,
-                                           out_dtype, out_val);
+                    tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
                 }
-            }
-            if (ok) {
-                tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, out_val);
-                vf = 1u;
-            } else {
-                tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
-                vf = 0u;
                 local_null = 1u;
+            } else {
+                const uint64_t *sym = nullptr;
+                const uint8_t *slen = nullptr;
+                const VarcharNativeRowSpan sp = ReadVarcharSrcRowDev(src, row, sym, slen);
+                if (sp.is_null != 0u) {
+                    if (out_dtype == TENZZA_DTYPE_I128) {
+                        static_cast<TenzzaI128 *>(dst_data)[row] = TenzzaI128{0ULL, 0LL};
+                    } else {
+                        tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
+                    }
+                    local_null = 1u;
+                } else {
+                    uint8_t dec_buf[192];
+                    const uint8_t *p = sp.ptr;
+                    uint32_t plen = sp.len;
+                    bool dec_ok = (plen > 0u);
+                    if (dec_ok && sp.is_fsst != 0u) {
+                        dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, preserve_ws,
+                                                      dec_buf, sizeof(dec_buf), plen);
+                        p = dec_buf;
+                    }
+                    bool ok = false;
+                    if (out_dtype == TENZZA_DTYPE_I128) {
+                        TenzzaI128 out128{0ULL, 0LL};
+                        if (dec_ok) {
+                            if (dec_width > 0) {
+                                ok = tenzza::expr::vcast::ParseDecimal128Dev(
+                                    p, plen, static_cast<uint8_t>(dec_width),
+                                    static_cast<uint8_t>(dec_scale), out128);
+                            } else {
+                                ok = tenzza::expr::vcast::ParseI128Dev(p, plen, out128);
+                            }
+                        }
+                        static_cast<TenzzaI128 *>(dst_data)[row] = ok ? out128 : TenzzaI128{0ULL, 0LL};
+                    } else {
+                        uint64_t out_val = 0ULL;
+                        if (dec_ok) {
+                            if (is_tstz != 0u) {
+                                int64_t utc_us = 0LL;
+                                ok = tenzza::expr::vcast::ParseTimestampTzDev(
+                                    p, plen, default_tz_off_sec, utc_us);
+                                out_val = static_cast<uint64_t>(utc_us);
+                            } else {
+                                ok = EvalTryCastOneStr(p, plen, target_kind, dec_width, dec_scale,
+                                                       out_dtype, out_val);
+                            }
+                        }
+                        tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, ok ? out_val : 0ULL);
+                    }
+                    if (ok) {
+                        vf = 1u;
+                    } else {
+                        local_null = 1u;
+                        if (strict_mode != 0u) local_parse_err = 1u;
+                    }
+                }
             }
         }
         PackBlockValidBits(s_valid, vf, block_row, row_count, dst_valid);
     }
-    if (local_null != 0u) atomicOr(d_any_null, 1u);
+    if (local_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_parse_err != 0u) atomicOr(&d_flags[1], 1u);
 }
 
 } // namespace
@@ -1994,6 +2048,33 @@ extern "C" int32_t tenzza_expr_eval_strftime(const TenzzaColumnView *temporal_co
     if (!CompileStrftimeFormat(fmt_utf8, fmt_len, fmt_prog)) {
         return TENZZA_EXPR_ERR_UNSUPPORTED;
     }
+    if (temporal_col->_reserved_m2 != 0ULL) {
+        const uint64_t meta = temporal_col->_reserved_m2;
+        fmt_prog.temporal_kind = static_cast<uint8_t>(meta & 0x0Fu);
+        const bool has_tz = ((meta & 0x10ULL) != 0ULL);
+        if (has_tz) {
+            const uint16_t enc = static_cast<uint16_t>((meta >> 8u) & 0xFFFFu);
+            const int32_t off_min = (enc == 0u) ? 0 : (static_cast<int32_t>(enc) - 1000);
+            fmt_prog.tz_offset_secs = off_min * 60;
+            const uint8_t tz_id = static_cast<uint8_t>((meta >> 24u) & 0xFFu);
+            static const char *kTzNames[] = {
+                "", "UTC", "GMT", "Etc/UTC", "Etc/GMT", "Asia/Shanghai", "Asia/Tokyo",
+                "Asia/Singapore", "Asia/Kolkata", "Asia/Hong_Kong", "Asia/Seoul",
+                "Asia/Taipei", "Asia/Dubai", "Asia/Bangkok"
+            };
+            if (tz_id < sizeof(kTzNames) / sizeof(kTzNames[0])) {
+                const char *nm = kTzNames[tz_id];
+                const size_t nlen = std::strlen(nm);
+                if (nlen < sizeof(fmt_prog.tz_name)) {
+                    std::memcpy(fmt_prog.tz_name, nm, nlen);
+                    fmt_prog.tz_name_len = static_cast<uint8_t>(nlen);
+                }
+            }
+        }
+        if (fmt_prog.temporal_kind != 0u || has_tz) {
+            fmt_prog.const_width = 0u;
+        }
+    }
 
     const uint64_t rows = temporal_col->row_count;
     if (dst_out->row_count != 0ULL && dst_out->row_count != rows) {
@@ -2155,7 +2236,12 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     if (str_col->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (dst_out->storage_kind != TENZZA_STORAGE_FLAT) return TENZZA_EXPR_ERR_UNSUPPORTED;
 
-    switch (dst_dtype) {
+    const uint8_t strict_mode = ((dst_dtype & 0x100) != 0) ? 1u : 0u;
+    const uint8_t is_tstz = ((dst_dtype & 0x200) != 0) ? 1u : 0u;
+    const int32_t eff_kind = dst_dtype & 0xFF;
+    int32_t default_tz_off_sec = 0;
+
+    switch (eff_kind) {
     case TENZZA_TRYCAST_I8:
     case TENZZA_TRYCAST_I16:
     case TENZZA_TRYCAST_I32:
@@ -2167,13 +2253,27 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     case TENZZA_TRYCAST_F32:
     case TENZZA_TRYCAST_F64:
     case TENZZA_TRYCAST_BOOL:
-        if (dst_out->dtype != dst_dtype) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (dst_out->dtype != eff_kind) return TENZZA_EXPR_ERR_INVALID_ARG;
+        break;
+    case 14: /* Extended TRYCAST I128 (HUGEINT / DECIMAL128; avoids collision with TIMESTAMP=12) */
+        if (dst_out->dtype != TENZZA_DTYPE_I128) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (decimal_width != 0 &&
+            (decimal_width < 1 || decimal_width > 38 || decimal_scale < 0 ||
+             decimal_scale > decimal_width)) {
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        }
         break;
     case TENZZA_TRYCAST_DATE:
         if (dst_out->dtype != TENZZA_DTYPE_I32) return TENZZA_EXPR_ERR_INVALID_ARG;
         break;
     case TENZZA_TRYCAST_TIMESTAMP:
         if (dst_out->dtype != TENZZA_DTYPE_I64) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (is_tstz != 0u) {
+            const uint16_t enc = static_cast<uint16_t>(decimal_width & 0xFF) |
+                                 (static_cast<uint16_t>(decimal_scale & 0xFF) << 8u);
+            const int32_t off_min = (enc == 0u) ? 0 : (static_cast<int32_t>(enc) - 1000);
+            default_tz_off_sec = off_min * 60;
+        }
         break;
     case TENZZA_TRYCAST_DECIMAL64:
         if (decimal_width < 1 || decimal_width > 18 || decimal_scale < 0 ||
@@ -2202,6 +2302,7 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     if (rows == 0ULL) {
         dst_out->row_count = 0ULL;
         dst_out->has_nulls = 0u;
+        dst_out->_reserved_m2 = 0ULL;
         return TENZZA_EXPR_OK;
     }
 
@@ -2218,25 +2319,31 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     if (!fence.Wait(stream)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_any_null = ba.Alloc<uint32_t>(2u);
-    if (!d_any_null) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-    if (HipFail(hipMemsetAsync(d_any_null, 0, sizeof(uint32_t) * 2u, stream))) {
+    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    if (!d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
 
+    const auto *d_filter_bits = reinterpret_cast<const uint64_t *>(str_col->_reserved_m2);
     EvalTryCastVarcharKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
-        src_dev, rows, dst_dtype, decimal_width, decimal_scale,
-        static_cast<uint8_t>(dst_out->dtype), dst_out->d_data, dst_out->d_valid_bits, d_any_null);
+        src_dev, rows, eff_kind, decimal_width, decimal_scale,
+        static_cast<uint8_t>(dst_out->dtype), strict_mode, is_tstz, default_tz_off_sec,
+        d_filter_bits, dst_out->d_data, dst_out->d_valid_bits, d_flags);
     if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
-    auto *h_any_null = reinterpret_cast<uint32_t *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(h_any_null, d_any_null, sizeof(uint32_t), hipMemcpyDeviceToHost,
+    auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+    if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
                                stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
 
     dst_out->row_count = rows;
-    dst_out->has_nulls = (*h_any_null != 0u) ? 1u : 0u;
+    dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;
+    dst_out->_reserved_m2 = (h_flags[1] != 0u) ? 1ULL : 0ULL;
+    if (strict_mode != 0u && h_flags[1] != 0u) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
     return TENZZA_EXPR_OK;
 }

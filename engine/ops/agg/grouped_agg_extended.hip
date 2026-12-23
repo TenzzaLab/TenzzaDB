@@ -378,12 +378,15 @@ __global__ void ExtFinalizeSumAvgDistinctKernel(uint64_t out_groups, uint8_t is_
                     const double sum_d = is_float_in
                                              ? d_fsum[i]
                                              : SignedI192ToDouble(d_lo[i], d_hi[i], d_ext[i]);
-                    WriteF64Dst(dst_data, dst_dtype, i, sum_d / static_cast<double>(cnt));
+                    WriteF64Dst(
+                        dst_data, dst_dtype, i,
+                        tenzza::runtime::semantics::CanonicalizeF64(sum_d / static_cast<double>(cnt)));
                 }
                 vf = 1u;
             } else {
                 if (is_float_in != 0u) {
-                    WriteF64Dst(dst_data, dst_dtype, i, d_fsum[i]);
+                    WriteF64Dst(dst_data, dst_dtype, i,
+                                tenzza::runtime::semantics::CanonicalizeF64(d_fsum[i]));
                     vf = 1u;
                 } else {
                     const uint64_t lo = d_lo[i];
@@ -1448,7 +1451,7 @@ int32_t EvalSumAvgDistinctAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
                 !d_in_keys.Alloc(static_cast<size_t>(num_rows) * sizeof(uint64_t), &tracker)) {
                 return TENZZA_AGG_ERR_DEVICE_ALLOC;
             }
-            ExtCompactValidRows64Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
+            ExtCompactValidRows64Kernel<false><<<rgrid, kBlockThreads, 0, stream>>>(
                 ad.val_col, d_global_filter, ad.has_filter ? ad.filter_bits : nullptr,
                 d_row_gids_or_null, num_rows, d_in_gids.As<uint32_t>(), d_in_keys.As<uint64_t>(),
                 d_cnt_dev.As<uint32_t>());

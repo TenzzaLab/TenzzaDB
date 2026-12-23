@@ -412,18 +412,22 @@ __host__ __device__ __forceinline__ uint64_t EncodeWinColOrderU64(const WinDevic
     }
 }
 
-// Lossless sign-preserving order key for window MIN/MAX (-0.0 -> 0x7FFF..., +0.0 -> 0x8000...).
-__host__ __device__ __forceinline__ uint64_t EncodeWinColMinMaxOrderU64(const WinDeviceCol &col,
-                                                                        uint64_t row) {
-    if (col.dtype == TENZZA_DTYPE_F32) {
-        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
-            static_cast<const float *>(col.data)[row]));
+// Deterministic first-seen-tie state for window MIN/MAX:
+//   val     = canonical total-order key (-0.0 == +0.0)
+//   has_val = 0 (NULL), 1 (valid, non--0.0), or 3 (valid, exact IEEE-754 -0.0).
+__host__ __device__ __forceinline__ ValidState<uint64_t> MakeWinMinMaxStateU64(
+    const WinDeviceCol &col, uint64_t row) {
+    uint64_t tag = 1ULL;
+    if (col.dtype == TENZZA_DTYPE_F32 &&
+        tenzza::runtime::semantics::FloatToBits(static_cast<const float *>(col.data)[row]) ==
+            0x80000000u) {
+        tag = 3ULL;
+    } else if (col.dtype == TENZZA_DTYPE_F64 &&
+               tenzza::runtime::semantics::DoubleToBits(
+                   static_cast<const double *>(col.data)[row]) == 0x8000000000000000ULL) {
+        tag = 3ULL;
     }
-    if (col.dtype == TENZZA_DTYPE_F64) {
-        return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
-            static_cast<const double *>(col.data)[row]);
-    }
-    return EncodeWinColOrderU64(col, row);
+    return ValidState<uint64_t>{EncodeWinColOrderU64(col, row), tag};
 }
 
 __host__ __device__ __forceinline__ bool WinFixedColRowValid(const WinFixedColLight &col,
@@ -546,6 +550,23 @@ __host__ __device__ __forceinline__ void DecodeOrderU64(void *dst, int32_t dt, u
     default:
         break;
     }
+}
+
+__host__ __device__ __forceinline__ void DecodeWinMinMaxStateU64(
+    void *dst, int32_t dt, uint64_t row, const ValidState<uint64_t> &st) {
+    if ((st.has_val & 2ULL) != 0ULL) {
+        if (dt == TENZZA_DTYPE_F32) {
+            static_cast<float *>(dst)[row] =
+                tenzza::runtime::semantics::BitsToFloat(0x80000000u);
+            return;
+        }
+        if (dt == TENZZA_DTYPE_F64) {
+            static_cast<double *>(dst)[row] =
+                tenzza::runtime::semantics::BitsToDouble(0x8000000000000000ULL);
+            return;
+        }
+    }
+    DecodeOrderU64(dst, dt, row, st.val);
 }
 
 __host__ __device__ __forceinline__ double LoadWinColAsDouble(const WinDeviceCol &col,
@@ -975,7 +996,7 @@ struct MinU64ValidOp {
         const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
         if (a.has_val == 0ULL) return b;
         if (b.has_val == 0ULL) return a;
-        return ValidState<uint64_t>{(a.val <= b.val) ? a.val : b.val, 1ULL};
+        return (a.val <= b.val) ? a : b;
     }
 };
 
@@ -984,7 +1005,7 @@ struct MaxU64ValidOp {
         const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
         if (a.has_val == 0ULL) return b;
         if (b.has_val == 0ULL) return a;
-        return ValidState<uint64_t>{(a.val >= b.val) ? a.val : b.val, 1ULL};
+        return (a.val >= b.val) ? a : b;
     }
 };
 

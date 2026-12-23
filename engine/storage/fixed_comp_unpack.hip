@@ -667,8 +667,13 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         if (allow_inplace_promote) {
             const size_t base_used =
                 (Store().used_bytes >= entry->vram_bytes) ? (Store().used_bytes - entry->vram_bytes) : 0u;
+            // Never permanently in-place promote compressed columns once store usage would exceed
+            // 50% of budget: unpack into a detachable lazy_flat or ephemeral pool buffer instead so
+            // permanent store bloat cannot trigger base-column evictions under tight VRAM budgets.
+            const size_t half_limit = limit / 2u;
             const bool fits_promote =
-                (flat_bytes <= limit / 3u && promoted_vram <= limit && base_used <= limit - promoted_vram);
+                (flat_bytes <= limit / 3u && promoted_vram <= half_limit &&
+                 base_used <= half_limit - promoted_vram);
             const bool fits_pin =
                 (!entry->pinned || Store().PinnedBytesLocked() + promoted_vram <= Store().PinBudgetLocked());
             if (!fits_promote || !fits_pin) {

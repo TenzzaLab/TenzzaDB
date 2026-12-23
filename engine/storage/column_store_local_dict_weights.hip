@@ -2,6 +2,8 @@
 // Ephemeral LocalDict Compressed-Domain Weighted Extraction (Tenzza A3).
 // Pure native GPU dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #include "storage/column_store_internal.hpp"
+#include "runtime/device_context.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/prim_compat.hpp"
 
 #include <list>
@@ -18,8 +20,9 @@ using namespace tenzza::storage::internal;
 constexpr uint32_t kLdRowTileSize = 8192u;
 constexpr uint32_t kLdEntryTileSize = 4096u;
 constexpr uint32_t kLdSmemHistCap = 2048u;
-constexpr uint64_t kLdSmallGpuMaxFlatVarcharBytes = 512ULL << 20;  // 512 MiB cap on <= 32 GiB GPUs
-constexpr uint64_t kLdLargeGpuMaxFlatVarcharBytes = 1536ULL << 20; // 1.5 GiB cap on >= 40 GiB GPUs
+constexpr uint64_t kLdSmallGpuMaxFlatVarcharBytes = 1536ULL << 20; // Dynamic ceiling on <= 32 GiB GPUs
+constexpr uint64_t kLdLargeGpuMaxFlatVarcharBytes = 2560ULL << 20; // Dynamic ceiling on >= 40 GiB GPUs
+constexpr uint64_t kLdHeadroomSafetyMarginBytes = 2560ULL << 20;   // Keep >= 2.5 GiB margin (0 evictions)
 constexpr uint64_t kLdMinCountSlotsCap = 48000000ULL;
 
 constexpr size_t kLdPoolMinBlockBytes = 4096u;
@@ -450,6 +453,14 @@ struct LocalDictWeightsHandle {
     LocalDictDevBuf d_surv_weight; // int64_t[out_rows]
     LocalDictDevBuf d_surv_len;    // uint32_t[out_rows]
     LocalDictDevBuf d_surv_off64;  // uint64_t[out_rows]
+    bool streaming_mode = false;
+    uint64_t stream_chunk_max_bytes = 0ULL;
+    uint64_t stream_cursor_row = 0ULL;
+    uint64_t stream_next_row = 0ULL;
+    uint64_t stream_chunk_base_off64 = 0ULL;
+    uint64_t stream_chunk_bytes = 0ULL;
+    uint8_t stream_chunk_has_nulls = 0u;
+    bool stream_chunk_prepared = false;
 };
 
 __device__ __forceinline__ tenzza::tl::VarcharNativeRowSpan LocalDictReadSlotSpanDev(
@@ -851,6 +862,103 @@ __global__ void LocalDictMaterializeKernel(
     }
 }
 
+__global__ void LocalDictPlanNextSliceKernel(
+    const uint64_t *__restrict__ d_surv_off64,
+    const uint32_t *__restrict__ d_surv_len,
+    uint64_t out_rows,
+    uint64_t out_nonnull,
+    uint64_t cursor,
+    uint64_t chunk_max_bytes,
+    uint64_t max_chunk_rows,
+    uint64_t *__restrict__ d_meta_out) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    if (cursor >= out_rows) {
+        d_meta_out[0] = 0ULL;
+        d_meta_out[1] = 0ULL;
+        d_meta_out[2] = 0ULL;
+        d_meta_out[3] = 0ULL;
+        return;
+    }
+    const uint64_t base_off = d_surv_off64[cursor];
+    const uint64_t row_hi_lim =
+        (out_rows - cursor > max_chunk_rows) ? (cursor + max_chunk_rows) : out_rows;
+    // Binary search largest end in [cursor+1 .. row_hi_lim] whose payload fits in chunk_max_bytes.
+    uint64_t lo = cursor + 1ULL;
+    uint64_t hi = row_hi_lim;
+    while (lo < hi) {
+        const uint64_t mid = lo + ((hi - lo + 1ULL) >> 1u);
+        const uint64_t last = mid - 1ULL;
+        const uint64_t end_off = d_surv_off64[last] + static_cast<uint64_t>(d_surv_len[last]);
+        if (end_off - base_off <= chunk_max_bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1ULL;
+        }
+    }
+    const uint64_t next_row = lo;
+    const uint64_t last = next_row - 1ULL;
+    const uint64_t end_off = d_surv_off64[last] + static_cast<uint64_t>(d_surv_len[last]);
+    d_meta_out[0] = next_row - cursor;
+    d_meta_out[1] = end_off - base_off;
+    d_meta_out[2] = (next_row > out_nonnull) ? 1ULL : 0ULL;
+    d_meta_out[3] = base_off;
+}
+
+__global__ void LocalDictMaterializeSliceKernel(
+    const VarcharNativeSegDesc *__restrict__ d_segs,
+    const uint32_t *__restrict__ d_idx,
+    const uint8_t *__restrict__ d_bytes,
+    const uint64_t *__restrict__ d_fsst_syms,
+    const uint8_t *__restrict__ d_fsst_slens,
+    const uint32_t *__restrict__ d_surv_seg,
+    const uint32_t *__restrict__ d_surv_code,
+    const uint32_t *__restrict__ d_surv_len,
+    const uint64_t *__restrict__ d_surv_off64,
+    uint64_t row_start,
+    uint64_t chunk_rows,
+    uint64_t out_nonnull,
+    uint64_t base_off64,
+    uint64_t chunk_bytes,
+    uint8_t *__restrict__ d_out_bytes,
+    uint32_t *__restrict__ d_out_offsets) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
+    for (uint64_t li = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x;
+         li < chunk_rows; li += stride) {
+        const uint64_t gi = row_start + li;
+        const uint64_t rel_off = d_surv_off64[gi] - base_off64;
+        d_out_offsets[li] = static_cast<uint32_t>(rel_off);
+        if (gi < out_nonnull) {
+            const uint32_t len = d_surv_len[gi];
+            if (len > 0u && d_out_bytes != nullptr) {
+                const VarcharNativeSegDesc &seg = d_segs[d_surv_seg[gi]];
+                const tenzza::tl::VarcharNativeRowSpan sp =
+                    LocalDictReadSlotSpanDev(seg, d_surv_code[gi], d_idx, d_bytes);
+                if (!sp.is_null && sp.ptr != nullptr) {
+                    uint8_t *dst = d_out_bytes + rel_off;
+                    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                        d_fsst_syms != nullptr && d_fsst_slens != nullptr) {
+                        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                        (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, d_fsst_syms + fbase,
+                                                           d_fsst_slens + fbase, dst, 0u);
+                    } else if (sp.len == len) {
+                        const uint8_t *src = sp.ptr;
+                        uint32_t k = 0u;
+                        for (; k + 8u <= len; k += 8u) {
+                            uint64_t w = 0ULL;
+                            __builtin_memcpy(&w, src + k, 8u);
+                            __builtin_memcpy(dst + k, &w, 8u);
+                        }
+                        for (; k < len; ++k) dst[k] = src[k];
+                    }
+                }
+            }
+        }
+    }
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        d_out_offsets[chunk_rows] = static_cast<uint32_t>(chunk_bytes);
+    }
+}
+
 __global__ void LocalDictFillValidMaskKernel(
     uint64_t out_rows,
     uint64_t out_nonnull,
@@ -874,6 +982,8 @@ static int32_t LocalDictWeightsPrepareImpl(
     const uint64_t *d_filter_bitmask_or_null, uint64_t row_count, uint64_t max_entries_cap,
     TenzzaLocalDictWeightsPlan *out_plan, void **out_handle, int32_t device_id) {
     if (!out_plan || !out_handle) return -1;
+    const bool req_streaming = (out_plan->_pad[0] == 1u);
+    const uint64_t req_chunk_max_bytes = req_streaming ? out_plan->out_bytes : 0ULL;
     std::memset(out_plan, 0, sizeof(*out_plan));
     *out_handle = nullptr;
 
@@ -1261,12 +1371,55 @@ static int32_t LocalDictWeightsPrepareImpl(
     sync_guard.dirty = false;
 
     const uint64_t total_vram = CachedLdTotalVramBytes();
-    const uint64_t max_flat_bytes = (total_vram >= (40ULL << 30))
-                                        ? kLdLargeGpuMaxFlatVarcharBytes
-                                        : kLdSmallGpuMaxFlatVarcharBytes;
+    const uint64_t hard_cap = (total_vram >= (40ULL << 30))
+                                  ? kLdLargeGpuMaxFlatVarcharBytes
+                                  : kLdSmallGpuMaxFlatVarcharBytes;
+    auto &arb = tenzza::runtime::GetDeviceContext(0).Arbitrator();
+    const uint64_t explicit_b = arb.ExplicitBudgetBytes();
+    const uint64_t eff_budget = (explicit_b > 0ULL) ? explicit_b : arb.EffectiveBudgetBytes();
+    TenzzaMemoryArbitratorStats mstats{};
+    arb.GetStats(&mstats);
+    const uint64_t cur_committed =
+        mstats.store_live_bytes + mstats.query_live_bytes + mstats.scratch_live_bytes;
+    size_t hip_free = 0u, hip_total = 0u;
+    uint64_t phys_avail = (total_vram > cur_committed) ? (total_vram - cur_committed) : 0ULL;
+    if (hipMemGetInfo(&hip_free, &hip_total) == hipSuccess) {
+        phys_avail = static_cast<uint64_t>(hip_free) + arb.CachedIdleBytes();
+    } else {
+        (void)hipGetLastError();
+    }
+    const uint64_t budget_avail =
+        (eff_budget > cur_committed) ? (eff_budget - cur_committed) : 0ULL;
+    const uint64_t avail = (eff_budget > 0ULL) ? std::min<uint64_t>(budget_avail, phys_avail)
+                                               : phys_avail;
+    uint64_t max_flat_bytes = 0ULL;
+    if (avail > kLdHeadroomSafetyMarginBytes) {
+        const uint64_t headroom = avail - kLdHeadroomSafetyMarginBytes;
+        // Downstream A3 holds input dict + transformed key + agg scratch (~3x out_bytes peak).
+        max_flat_bytes = std::min<uint64_t>(hard_cap, headroom / 3ULL);
+    } else if (avail >= (256ULL << 20)) {
+        // Still allow small low-cardinality dictionaries under tight synthetic budgets.
+        max_flat_bytes = std::min<uint64_t>(16ULL << 20, avail / 8ULL);
+    }
     const uint64_t out_bytes = h_scalars->last_off64 + h_scalars->last_len64;
-    if (out_bytes < h_scalars->last_off64 || out_bytes > max_flat_bytes) {
+    if (out_bytes < h_scalars->last_off64) {
         return 1;
+    }
+    const bool use_streaming = req_streaming && (out_bytes > max_flat_bytes);
+    if (!use_streaming && out_bytes > max_flat_bytes) {
+        return 1;
+    }
+    if (use_streaming) {
+        const uint64_t safe_chunk_cap =
+            std::max<uint64_t>(64ULL << 20,
+                               std::min<uint64_t>(
+                                   req_chunk_max_bytes > 0ULL ? req_chunk_max_bytes : (384ULL << 20),
+                                   std::max<uint64_t>(64ULL << 20, max_flat_bytes / 2ULL)));
+        h->streaming_mode = true;
+        h->stream_chunk_max_bytes = safe_chunk_cap;
+        h->stream_cursor_row = 0ULL;
+        h->stream_chunk_prepared = false;
+        out_plan->_pad[0] = 1u;
     }
 
     h->out_bytes = out_bytes;
@@ -1280,7 +1433,7 @@ static int32_t LocalDictWeightsPrepareImpl(
 static int32_t LocalDictWeightsMaterializeImpl(
     void *handle, void *d_varchar_bytes, uint32_t *d_varchar_offsets, uint32_t *d_varchar_lengths,
     uint64_t *d_varchar_valid, int64_t *d_weights, int32_t device_id) {
-    if (!handle || !d_varchar_offsets || !d_varchar_lengths || !d_weights || device_id != 0) {
+    if (!handle || device_id != 0) {
         return -1;
     }
     int cur_dev = -1;
@@ -1291,7 +1444,115 @@ static int32_t LocalDictWeightsMaterializeImpl(
         }
     }
 
-    const auto *h = static_cast<const LocalDictWeightsHandle *>(handle);
+    auto *h = static_cast<LocalDictWeightsHandle *>(handle);
+    if (h->streaming_mode) {
+        if (!h->entry_pin || !h->entry_pin->vnative) return -1;
+        // Query-next-chunk mode: (nullptr, nullptr, nullptr, nullptr, host_u64x3)
+        if (d_varchar_bytes == nullptr && d_varchar_offsets == nullptr &&
+            d_varchar_lengths == nullptr && d_varchar_valid == nullptr && d_weights != nullptr) {
+            auto *h_out = reinterpret_cast<uint64_t *>(d_weights);
+            if (h_out[0] == ~0ULL) {
+                h->stream_cursor_row = 0ULL;
+                h->stream_chunk_prepared = false;
+                h_out[0] = 0ULL;
+                return 0;
+            }
+            if (h->stream_cursor_row >= h->out_rows) {
+                h_out[0] = 0ULL;
+                h_out[1] = 0ULL;
+                h_out[2] = 0ULL;
+                h->stream_chunk_prepared = false;
+                return 1;
+            }
+            LocalDictDefaultStreamFence default_fence;
+            auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+                tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
+            hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
+            if (stream != nullptr && !default_fence.Wait(stream)) return -1;
+            LocalDictStreamSyncGuard sync_guard{stream, false};
+            LocalDictDevBuf d_meta;
+            if (!d_meta.Alloc<uint64_t>(4u, h->entry_pin.get())) return -1;
+            constexpr uint64_t kMaxStreamChunkRows = 4194304ULL;
+            LocalDictPlanNextSliceKernel<<<1, 1, 0, stream>>>(
+                h->d_surv_off64.As<uint64_t>(), h->d_surv_len.As<uint32_t>(), h->out_rows,
+                h->out_nonnull, h->stream_cursor_row, h->stream_chunk_max_bytes,
+                kMaxStreamChunkRows, d_meta.As<uint64_t>());
+            sync_guard.dirty = true;
+            uint64_t meta[4]{0ULL, 0ULL, 0ULL, 0ULL};
+            if (hipGetLastError() != hipSuccess ||
+                hipMemcpyAsync(meta, d_meta.ptr, sizeof(meta), hipMemcpyDeviceToHost, stream) !=
+                    hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return -1;
+            }
+            sync_guard.dirty = false;
+            if (meta[0] == 0ULL) return 1;
+            h->stream_next_row = h->stream_cursor_row + meta[0];
+            h->stream_chunk_bytes = meta[1];
+            h->stream_chunk_has_nulls = (meta[2] != 0ULL) ? 1u : 0u;
+            h->stream_chunk_base_off64 = meta[3];
+            h->stream_chunk_prepared = true;
+            h_out[0] = meta[0];
+            h_out[1] = meta[1];
+            h_out[2] = meta[2];
+            return 0;
+        }
+        // Materialize prepared streaming slice [stream_cursor_row .. stream_next_row)
+        if (!h->stream_chunk_prepared || !d_varchar_offsets || !d_varchar_lengths || !d_weights) {
+            return -1;
+        }
+        const uint64_t row_start = h->stream_cursor_row;
+        const uint64_t chunk_rows = h->stream_next_row - row_start;
+        const uint64_t chunk_bytes = h->stream_chunk_bytes;
+        if (chunk_bytes > 0ULL && d_varchar_bytes == nullptr) return -1;
+        const GpuVarcharNativeCompCol &col = *h->entry_pin->vnative;
+        LocalDictDefaultStreamFence default_fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
+        hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
+        if (stream != nullptr && !default_fence.Wait(stream)) return -1;
+        LocalDictStreamSyncGuard sync_guard{stream, false};
+        if (hipMemcpyAsync(d_weights, h->d_surv_weight.As<int64_t>() + row_start,
+                           static_cast<size_t>(chunk_rows) * sizeof(int64_t),
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_varchar_lengths, h->d_surv_len.As<uint32_t>() + row_start,
+                           static_cast<size_t>(chunk_rows) * sizeof(uint32_t),
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        sync_guard.dirty = true;
+        const uint32_t grid = std::max<uint32_t>(
+            1u, std::min<uint32_t>(65535u, static_cast<uint32_t>((chunk_rows + 255ULL) / 256ULL)));
+        LocalDictMaterializeSliceKernel<<<grid, 256, 0, stream>>>(
+            col.d_segs, col.d_idx, col.d_bytes, col.d_fsst_syms, col.d_fsst_slens,
+            h->d_surv_seg.As<uint32_t>(), h->d_surv_code.As<uint32_t>(),
+            h->d_surv_len.As<uint32_t>(), h->d_surv_off64.As<uint64_t>(), row_start, chunk_rows,
+            h->out_nonnull, h->stream_chunk_base_off64, chunk_bytes,
+            static_cast<uint8_t *>(d_varchar_bytes), d_varchar_offsets);
+        if (d_varchar_valid != nullptr) {
+            const uint64_t slice_nonnull =
+                (row_start < h->out_nonnull)
+                    ? std::min<uint64_t>(chunk_rows, h->out_nonnull - row_start)
+                    : 0ULL;
+            const uint64_t num_words = (chunk_rows + 63ULL) / 64ULL;
+            const uint32_t vgrid = std::max<uint32_t>(
+                1u, std::min<uint32_t>(65535u, static_cast<uint32_t>((num_words + 255ULL) / 256ULL)));
+            LocalDictFillValidMaskKernel<<<vgrid, 256, 0, stream>>>(chunk_rows, slice_nonnull,
+                                                                    d_varchar_valid);
+        }
+        if (hipGetLastError() != hipSuccess || hipStreamSynchronize(stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        sync_guard.dirty = false;
+        h->stream_cursor_row = h->stream_next_row;
+        h->stream_chunk_prepared = false;
+        return 0;
+    }
+
+    if (!d_varchar_offsets || !d_varchar_lengths || !d_weights) return -1;
     if (h->out_rows == 0ULL) return 0;
     if (!h->entry_pin || !h->entry_pin->vnative) return -1;
     if (h->out_bytes > 0ULL && d_varchar_bytes == nullptr) return -1;

@@ -6,7 +6,9 @@
 
 #include "tenzza_execution_mode.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/func_alias_canonical.hpp"
 #include "planner/regexp_literal.hpp"
+#include "executor/expr_eval_r7_math_fmt.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "executor/chunked_varchar_ops.hpp"
@@ -319,86 +321,10 @@ bool EvalStringConcatBatchOnGpu(ExecRuntimeState &state, const StringExprEngineA
     return true;
 }
 
-bool TryMapTryCastTargetKind(const LogicalType &target_type, TenzzaTryCastTargetKind &kind_out,
-                             TenzzaDType &phys_dtype_out, int32_t &dec_w_out,
-                             int32_t &dec_s_out) {
-    dec_w_out = 0;
-    dec_s_out = 0;
-    switch (target_type.id()) {
-    case LogicalTypeId::TINYINT:
-        kind_out = TENZZA_TRYCAST_I8;
-        phys_dtype_out = TENZZA_DTYPE_I8;
-        return true;
-    case LogicalTypeId::SMALLINT:
-        kind_out = TENZZA_TRYCAST_I16;
-        phys_dtype_out = TENZZA_DTYPE_I16;
-        return true;
-    case LogicalTypeId::INTEGER:
-        kind_out = TENZZA_TRYCAST_I32;
-        phys_dtype_out = TENZZA_DTYPE_I32;
-        return true;
-    case LogicalTypeId::BIGINT:
-        kind_out = TENZZA_TRYCAST_I64;
-        phys_dtype_out = TENZZA_DTYPE_I64;
-        return true;
-    case LogicalTypeId::UTINYINT:
-        kind_out = TENZZA_TRYCAST_U8;
-        phys_dtype_out = TENZZA_DTYPE_U8;
-        return true;
-    case LogicalTypeId::USMALLINT:
-        kind_out = TENZZA_TRYCAST_U16;
-        phys_dtype_out = TENZZA_DTYPE_U16;
-        return true;
-    case LogicalTypeId::UINTEGER:
-        kind_out = TENZZA_TRYCAST_U32;
-        phys_dtype_out = TENZZA_DTYPE_U32;
-        return true;
-    case LogicalTypeId::UBIGINT:
-        kind_out = TENZZA_TRYCAST_U64;
-        phys_dtype_out = TENZZA_DTYPE_U64;
-        return true;
-    case LogicalTypeId::FLOAT:
-        kind_out = TENZZA_TRYCAST_F32;
-        phys_dtype_out = TENZZA_DTYPE_F32;
-        return true;
-    case LogicalTypeId::DOUBLE:
-        kind_out = TENZZA_TRYCAST_F64;
-        phys_dtype_out = TENZZA_DTYPE_F64;
-        return true;
-    case LogicalTypeId::BOOLEAN:
-        kind_out = TENZZA_TRYCAST_BOOL;
-        phys_dtype_out = TENZZA_DTYPE_BOOL;
-        return true;
-    case LogicalTypeId::DATE:
-        kind_out = TENZZA_TRYCAST_DATE;
-        phys_dtype_out = TENZZA_DTYPE_I32;
-        return true;
-    case LogicalTypeId::TIMESTAMP:
-        kind_out = TENZZA_TRYCAST_TIMESTAMP;
-        phys_dtype_out = TENZZA_DTYPE_I64;
-        return true;
-    case LogicalTypeId::DECIMAL: {
-        const uint8_t w = DecimalType::GetWidth(target_type);
-        const uint8_t s = DecimalType::GetScale(target_type);
-        if (w >= 1u && w <= 18u && s <= w) {
-            kind_out = TENZZA_TRYCAST_DECIMAL64;
-            // DeviceColumn stores all DECIMAL(w <= 18, s) in TENZZA_DTYPE_I64.
-            phys_dtype_out = TENZZA_DTYPE_I64;
-            dec_w_out = static_cast<int32_t>(w);
-            dec_s_out = static_cast<int32_t>(s);
-            return true;
-        }
-        return false;
-    }
-    default:
-        return false;
-    }
-}
-
 bool TryExtractConstIntervalInt64Local(const Expression &expr, int64_t &out_val) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
+        const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
         if (lname == "trunc" && fn.children.size() == 1 && fn.children[0]) {
             return TryExtractConstIntervalInt64Local(*fn.children[0], out_val);
         }
@@ -464,7 +390,7 @@ bool IsSplitPartCoalescePattern(const Expression &expr, const Expression **src_o
         return false;
     }
     const BoundFunctionExpression &ext_fn = op.children[0]->Cast<BoundFunctionExpression>();
-    const std::string ext_name = StringUtil::Lower(ext_fn.function.name);
+    const std::string ext_name = CanonicalizeDuckDbFuncName(ext_fn.function.name);
     if ((ext_name != "array_extract" && ext_name != "list_extract") ||
         ext_fn.children.size() != 2 || !ext_fn.children[0] || !ext_fn.children[1] ||
         ext_fn.return_type.id() != LogicalTypeId::VARCHAR ||
@@ -561,6 +487,8 @@ bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_re
         case 'x':
         case 'X':
         case 'T':
+        case 'z':
+        case 'Z':
         case '%':
             break;
         default:
@@ -657,7 +585,7 @@ bool IsSupportedConstantIntervalExpr(const Expression &expr) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         if (fn.children.size() == 1 && fn.children[0]) {
-            const std::string lname = StringUtil::Lower(fn.function.name);
+            const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
             int64_t dummy = 0LL;
             if (TryExtractConstIntervalInt64Local(*fn.children[0], dummy) &&
                 (lname == "to_months" || lname == "to_quarters" || lname == "to_years" ||
@@ -712,8 +640,7 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
 
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    const bool force_flat_str = (state.forced_variant == "str.s2_flat") ||
-                                state.disable_specializations;
+    const bool force_flat_str = (state.forced_variant == "str.s2_flat");
     if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict() ||
         (force_flat_str && src_col.IsStoreRef())) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
@@ -728,7 +655,8 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
     // Fast path for compressed StoreRef LOWER/UPPER/TRIM_CHARS/LEFT/RIGHT: route through
     // `tenzza_string_fused_chain` for O(|dict|) LocalDict/GlobalDict pushdown + exact 2-pass
     // allocation (zero 256 MiB Pass-1 retry!).
-    if (is_compressed_src && !force_flat_str && state.forced_variant.empty()) {
+    if (is_compressed_src && !force_flat_str && !state.disable_specializations &&
+        state.forced_variant.empty()) {
         TenzzaStringFusedChainFn chain_fn = GetStringFusedChainFn();
         if (chain_fn != nullptr) {
             TenzzaFusedStringChainDesc desc;
@@ -1042,12 +970,16 @@ bool TryEvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     const Expression *fmt_expr = nullptr;
     const LogicalTypeId id0 = fn.children[0]->return_type.id();
     const LogicalTypeId id1 = fn.children[1]->return_type.id();
-    if ((id0 == LogicalTypeId::DATE || id0 == LogicalTypeId::TIMESTAMP) &&
-        id1 == LogicalTypeId::VARCHAR) {
+    auto is_strftime_temporal = [](LogicalTypeId tid) -> bool {
+        return tid == LogicalTypeId::DATE || tid == LogicalTypeId::TIMESTAMP ||
+               tid == LogicalTypeId::TIMESTAMP_TZ || tid == LogicalTypeId::TIME ||
+               tid == LogicalTypeId::TIMESTAMP_SEC || tid == LogicalTypeId::TIMESTAMP_MS ||
+               tid == LogicalTypeId::TIMESTAMP_NS;
+    };
+    if (is_strftime_temporal(id0) && id1 == LogicalTypeId::VARCHAR) {
         temporal_expr = fn.children[0].get();
         fmt_expr = fn.children[1].get();
-    } else if (id0 == LogicalTypeId::VARCHAR &&
-               (id1 == LogicalTypeId::DATE || id1 == LogicalTypeId::TIMESTAMP)) {
+    } else if (id0 == LogicalTypeId::VARCHAR && is_strftime_temporal(id1)) {
         fmt_expr = fn.children[0].get();
         temporal_expr = fn.children[1].get();
     } else {
@@ -1057,8 +989,14 @@ bool TryEvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     bool fmt_is_null = false;
     std::string fmt_str;
     if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fmt_expr, fmt_is_null, fmt_str)) {
+        DeviceColumn temporal_col = EvaluateExprOnGpu(state, input, *temporal_expr, site);
+        DeviceColumn fmt_col = EvaluateExprOnGpu(state, input, *fmt_expr, site);
+        if (r7_ops::TryEvalDynamicStrftimeOnGpuR7(state, temporal_col, fmt_col, fn.return_type,
+                                                  out_col)) {
+            return true;
+        }
         return HandleExtendedOpUnsupportedOrThrow(state, "strftime",
-                                             "non-constant STRFTIME format string is unsupported");
+                                             "dynamic STRFTIME format string unsupported");
     }
     if (fmt_is_null) {
         out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
@@ -1072,165 +1010,21 @@ bool TryEvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     }
 
     DeviceColumn temporal_col = EvaluateExprOnGpu(state, input, *temporal_expr, site);
-    if (temporal_col.row_count == 0ULL) {
-        out_col = AllocateDeviceColumn(fn.return_type, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true,
-                                       state.device_id);
-        return true;
+    if (!r7_ops::TryRunSingleStrftimeOnGpuR7(state, temporal_col, fmt_str, fn.return_type,
+                                             out_col)) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "strftime",
+                                             "unsupported STRFTIME format or temporal type");
     }
-
-    // Compute exact constant byte width (or tight upper bound) from `fmt_str` so constant-width
-    // formats (e.g. %Y-%m-%d, %Y-%m, %Y-%m-%d %H:%M:%S) succeed on attempt 0 in 1 single GPU pass
-    // without hitting a 256 MiB Pass-1 retry!
-    uint64_t const_width = 0ULL;
-    uint64_t max_width = 0ULL;
-    bool all_fixed = true;
-    for (size_t i = 0u; i < fmt_str.size(); ++i) {
-        if (fmt_str[i] != '%') {
-            const_width += 1ULL;
-            max_width += 1ULL;
-            continue;
-        }
-        ++i;
-        if (i >= fmt_str.size()) { all_fixed = false; break; }
-        const char sp = fmt_str[i];
-        if (sp == '-') {
-            ++i;
-            if (i >= fmt_str.size()) { all_fixed = false; break; }
-            all_fixed = false;
-            max_width += (fmt_str[i] == 'j') ? 3ULL : 2ULL;
-        } else if (sp == '%') { const_width += 1ULL; max_width += 1ULL; }
-        else if (sp == 'Y' || sp == 'G') { const_width += 4ULL; max_width += 4ULL; }
-        else if (sp == 'm' || sp == 'd' || sp == 'H' || sp == 'M' || sp == 'S' || sp == 'V' ||
-                 sp == 'W' || sp == 'U' || sp == 'y' || sp == 'I' || sp == 'p') {
-            const_width += 2ULL; max_width += 2ULL;
-        } else if (sp == 'j' || sp == 'a' || sp == 'b' || sp == 'h' || sp == 'g') {
-            const_width += 3ULL; max_width += 3ULL;
-        } else if (sp == 'w' || sp == 'u') {
-            const_width += 1ULL; max_width += 1ULL;
-        } else if (sp == 'f') {
-            const_width += 6ULL; max_width += 6ULL;
-        } else if (sp == 'n') {
-            const_width += 9ULL; max_width += 9ULL;
-        } else if (sp == 'x') {
-            const_width += 10ULL; max_width += 10ULL;
-        } else if (sp == 'X' || sp == 'T') {
-            const_width += 8ULL; max_width += 8ULL;
-        } else if (sp == 'c') {
-            const_width += 19ULL; max_width += 19ULL;
-        } else if (sp == 'A' || sp == 'B') {
-            all_fixed = false; max_width += 9ULL;
-        } else {
-            all_fixed = false; max_width += 16ULL;
-        }
-    }
-    const uint64_t kMaxFlatVarcharCapInit = 0xF0000000ULL;
-    uint64_t byte_cap = 64ULL;
-    if (all_fixed && const_width > 0ULL &&
-        temporal_col.row_count <= kMaxFlatVarcharCapInit / const_width) {
-        byte_cap = std::max<uint64_t>(64ULL, temporal_col.row_count * const_width);
-    } else {
-        const uint64_t est_per_row = std::max<uint64_t>(16ULL, max_width);
-        byte_cap = std::max<uint64_t>(64ULL, temporal_col.row_count * est_per_row);
-        const uint64_t kMaxInitialGuess = 1024ULL << 20;
-        if (byte_cap > kMaxInitialGuess) {
-            byte_cap = kMaxInitialGuess;
-        }
-    }
-
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        DeviceColumn dst = AllocateDeviceColumn(fn.return_type, TENZZA_DTYPE_VARCHAR,
-                                                   temporal_col.row_count, byte_cap, true,
-                                                   state.device_id);
-        const TenzzaColumnView src_view = temporal_col.MakeView();
-        TenzzaColumnView dst_view = dst.MakeMutableView();
-        const int32_t rc =
-            api.expr_eval_strftime(&src_view, fmt_str.data(), static_cast<uint32_t>(fmt_str.size()),
-                                   &dst_view, state.device_id);
-        if (rc == TENZZA_EXPR_ERR_BUFFER_TOO_SMALL && attempt < 2) {
-            uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, byte_cap * 2ULL);
-            const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
-            if (next_cap > kMaxFlatVarcharCap && dst_view.byte_count <= kMaxFlatVarcharCap) {
-                next_cap = dst_view.byte_count;
-            }
-            if (next_cap > byte_cap) {
-                byte_cap = next_cap;
-                continue;
-            }
-        }
-        if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
-            return HandleExtendedOpUnsupportedOrThrow(state, "strftime",
-                                                 "unsupported STRFTIME format or temporal type");
-        }
-        if (rc != TENZZA_EXPR_OK) {
-            MapExprEngineStatusToDuckDBException(rc, "tenzza_expr_eval_strftime");
-        }
-        dst.row_count = dst_view.row_count;
-        dst.byte_count = dst_view.byte_count;
-        dst.has_nulls = (dst_view.has_nulls != 0u);
-        EnsureVarcharLengthsOnGpu(dst, state.device_id);
-        state.RecordVariant("expr.strftime", "expr_strftime");
-        state.RecordKernelLaunch(1ULL);
-        out_col = std::move(dst);
-        return true;
-    }
-    return false;
+    return true;
 }
 
 bool TryEvalTryCastVarcharOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col,
                                 const LogicalType &target_type, DeviceColumn &out_col) {
-    CheckNonBinaryCollationInTypeOrThrow(src_col.logical_type);
-    CheckNonBinaryCollationInTypeOrThrow(target_type);
-    if (src_col.dtype != TENZZA_DTYPE_VARCHAR) {
-        return false;
-    }
-    if (target_type.id() == LogicalTypeId::VARCHAR) {
-        out_col = ShareColumn(src_col);
-        out_col.logical_type = target_type;
-        return true;
-    }
-    const StringExprEngineApiTable &api = GetStringExprEngineApi();
-    if (!api.library_loaded || api.expr_eval_try_cast_varchar == nullptr) {
-        return false;
-    }
-    TenzzaTryCastTargetKind target_kind = TENZZA_TRYCAST_I64;
-    TenzzaDType phys_dtype = TENZZA_DTYPE_I64;
-    int32_t dec_w = 0;
-    int32_t dec_s = 0;
-    if (!TryMapTryCastTargetKind(target_type, target_kind, phys_dtype, dec_w, dec_s)) {
-        return false;
-    }
-    if (src_col.row_count == 0ULL) {
-        out_col =
-            AllocateDeviceColumn(target_type, phys_dtype, 0ULL, 0ULL, true, state.device_id);
-        return true;
-    }
-
-    const DeviceColumn *eff_src = &src_col;
-    DeviceColumn flat_src_holder;
-    if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict()) {
-        flat_src_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
-        eff_src = &flat_src_holder;
-    }
-    DeviceColumn dst = AllocateDeviceColumn(target_type, phys_dtype, eff_src->row_count, 0ULL,
-                                               true, state.device_id);
-    const TenzzaColumnView src_view = eff_src->MakeView();
-    TenzzaColumnView dst_view = dst.MakeMutableView();
-
-    const int32_t rc = api.expr_eval_try_cast_varchar(
-        &src_view, static_cast<int32_t>(target_kind), dec_w, dec_s, &dst_view, state.device_id);
-    if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
-        return HandleExtendedOpUnsupportedOrThrow(state, "try_cast_varchar",
-                                             "unsupported TRY_CAST target type");
-    }
-    if (rc != TENZZA_EXPR_OK) {
-        MapExprEngineStatusToDuckDBException(rc, "tenzza_expr_eval_try_cast_varchar");
-    }
-    dst.row_count = dst_view.row_count;
-    dst.has_nulls = (dst_view.has_nulls != 0u);
-    state.RecordVariant("expr.try_cast_varchar", "expr_try_cast_varchar");
-    state.RecordKernelLaunch(1ULL);
-    out_col = std::move(dst);
-    return true;
+    DeviceTable dummy;
+    dummy.row_count = src_col.row_count;
+    dummy.device_id = state.device_id;
+    return r7_ops::TryEvalCastOrTryCastVarcharOnGpu(state, dummy, src_col, target_type, true,
+                                                    out_col);
 }
 
 bool TryEvalStringConcatOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -1245,7 +1039,7 @@ bool TryEvalStringConcatOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         return false;
     }
 
-    const std::string lname = StringUtil::Lower(fn.function.name);
+    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
     uint8_t mode = 0u;
     std::string sep_str;
     uint8_t sep_is_null = 0u;
@@ -1534,12 +1328,28 @@ bool TryEvalStringReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input
     if (src.IsIndexedStoreRef() || src.IsTransientDict()) {
         EnsureFlatOnGpu(src, state.device_id);
     }
-    const TenzzaColumnView src_view = src.MakeView();
+    TenzzaColumnView src_view = src.MakeView();
     ScopedRawViewGuard raw_guard(state.device_id);
-    const int32_t rc = api.string_replace_split(
+    int32_t rc = api.string_replace_split(
         &src_view, mode, from_str.empty() ? nullptr : from_str.data(),
         static_cast<uint32_t>(from_str.size()), to_str.empty() ? nullptr : to_str.data(),
         static_cast<uint32_t>(to_str.size()), 0LL, &raw_guard.view, state.device_id);
+    if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP && src.IsStoreRef()) {
+        EnsureFlatOnGpu(src, state.device_id);
+        src_view = src.MakeView();
+        ScopedRawViewGuard retry_guard(state.device_id);
+        rc = api.string_replace_split(
+            &src_view, mode, from_str.empty() ? nullptr : from_str.data(),
+            static_cast<uint32_t>(from_str.size()), to_str.empty() ? nullptr : to_str.data(),
+            static_cast<uint32_t>(to_str.size()), 0LL, &retry_guard.view, state.device_id);
+        if (rc == TENZZA_STRING_OK) {
+            out_col = AdoptRawViewToOwnedColumnOnGpu(retry_guard, fn.return_type,
+                                                     TENZZA_DTYPE_VARCHAR, state.device_id);
+            state.RecordVariant("str.replace", "string_replace");
+            state.RecordKernelLaunch(1ULL);
+            return true;
+        }
+    }
     if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
         return HandleExtendedOpUnsupportedOrThrow(state, "replace",
                                              "unsupported GPU REPLACE operation");
@@ -1660,12 +1470,38 @@ bool EvalSplitPartCoreOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     if (src.IsIndexedStoreRef() || src.IsTransientDict()) {
         EnsureFlatOnGpu(src, state.device_id);
     }
-    const TenzzaColumnView src_view = src.MakeView();
+    TenzzaColumnView src_view = src.MakeView();
     ScopedRawViewGuard raw_guard(state.device_id);
-    const int32_t rc = api.string_replace_split(
+    int32_t rc = api.string_replace_split(
         &src_view, 1u, delim_str.empty() ? nullptr : delim_str.data(),
         static_cast<uint32_t>(delim_str.size()), nullptr, 0u, idx_val, &raw_guard.view,
         state.device_id);
+    if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP && src.IsStoreRef()) {
+        EnsureFlatOnGpu(src, state.device_id);
+        src_view = src.MakeView();
+        ScopedRawViewGuard retry_guard(state.device_id);
+        rc = api.string_replace_split(
+            &src_view, 1u, delim_str.empty() ? nullptr : delim_str.data(),
+            static_cast<uint32_t>(delim_str.size()), nullptr, 0u, idx_val, &retry_guard.view,
+            state.device_id);
+        if (rc == TENZZA_STRING_OK) {
+            DeviceColumn res = AdoptRawViewToOwnedColumnOnGpu(
+                retry_guard, out_ltype, TENZZA_DTYPE_VARCHAR, state.device_id);
+            state.RecordVariant("str.split_part", "string_split_part");
+            state.RecordKernelLaunch(1ULL);
+            if (coalesce_nulls_to_empty && res.has_nulls && api.string_concat != nullptr) {
+                std::vector<TenzzaColumnView> single(1u, res.MakeView());
+                DeviceColumn coalesced;
+                if (EvalStringConcatBatchOnGpu(state, api, single, 0u, nullptr, 0u, 0u, out_ltype,
+                                               coalesced)) {
+                    out_col = std::move(coalesced);
+                    return true;
+                }
+            }
+            out_col = std::move(res);
+            return true;
+        }
+    }
     if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
         return HandleExtendedOpUnsupportedOrThrow(state, "split_part",
                                              "unsupported GPU SPLIT_PART operation");
@@ -1728,7 +1564,7 @@ bool TryEvalSplitPartCoalesceOnGpu(ExecRuntimeState &state, const DeviceTable &i
 bool TryEvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                               const BoundFunctionExpression &fn, ExprLoweringSite site,
                               DeviceColumn &out_col) {
-    const std::string lname = StringUtil::Lower(fn.function.name);
+    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
     uint8_t op_mode = 0u;
     TenzzaDType out_dtype = TENZZA_DTYPE_BOOL;
     const Expression *src_expr = nullptr;
@@ -2230,9 +2066,40 @@ bool TryEvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &in
                                      "str.fused_chain", out_col);
 }
 
-bool IsZeroIntermediateFusedVarcharExpr(const Expression &expr) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+bool TryEvalFusedStringComparisonOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                       const BoundComparisonExpression &cmp, ExprLoweringSite site,
+                                       DeviceColumn &out_col) {
+    if (!state.forced_variant.empty() || state.disable_specializations) return false;
+    if (GetStringFusedChainFn() == nullptr) return false;
     fused_chain_detail::MatchedFusedChainSpec spec;
+    if (!fused_chain_detail::MatchFusedStringComparison(&state.exec_ctx.client, cmp, spec,
+                                                        &TryExtractConstVarcharScalar,
+                                                        &TryExtractConstInt64Scalar) ||
+        spec.base_src == nullptr) {
+        return false;
+    }
+    if (spec.const_null_result) {
+        out_col = MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
+        state.RecordVariant("str.fused_chain", "string_fused_chain");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+    DeviceColumn src = EvaluateExprOnGpu(state, input, *spec.base_src, site);
+    return TryRunFusedChainDescOnGpu(state, src, spec.desc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL,
+                                     "str.fused_chain", out_col);
+}
+
+bool IsZeroIntermediateFusedVarcharExpr(const Expression &expr) {
+    fused_chain_detail::MatchedFusedChainSpec spec;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
+        if (!fused_chain_detail::MatchFusedStringComparison(
+                nullptr, expr.Cast<BoundComparisonExpression>(), spec,
+                &TryExtractConstVarcharScalar, &TryExtractConstInt64Scalar)) {
+            return false;
+        }
+        return spec.base_src != nullptr && !ExprHasComputedVarcharTransform(*spec.base_src, true);
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     if (!MatchFusedStringChainLocal(nullptr, expr.Cast<BoundFunctionExpression>(), spec)) {
         return false;
     }

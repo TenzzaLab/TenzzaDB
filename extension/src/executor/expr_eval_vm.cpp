@@ -15,6 +15,8 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
+#include "planner/func_alias_canonical.hpp"
+#include "executor/expr_eval_r7_math_fmt.hpp"
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
@@ -243,13 +245,12 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
     }
     case ExpressionClass::BOUND_FUNCTION: {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
-        if (lname == "substring" || lname == "substr" || lname == "left" || lname == "right" ||
-            lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase" ||
-            lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim" ||
-            lname == "strpos" || lname == "instr" || lname == "position" ||
-            lname == "reverse" || lname == "repeat" || lname == "starts_with" || lname == "^@" ||
-            lname == "ends_with" ||
+        const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
+        if (lname == "substring" || lname == "left" || lname == "right" ||
+            lname == "lower" || lname == "upper" ||
+            lname == "trim" || lname == "ltrim" || lname == "rtrim" ||
+            lname == "strpos" ||
+            lname == "reverse" || lname == "repeat" || lname == "^@" ||
             lname == "strftime" || lname == "concat" || lname == "||" || lname == "concat_ws" ||
             lname == "replace" || lname == "split_part" ||
             lname == "regexp_matches" || lname == "regexp_full_match" ||
@@ -257,7 +258,63 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
             lname == "__internal_compress_string_utinyint" ||
             lname == "__internal_compress_string_usmallint" ||
             lname == "__internal_compress_string_uinteger" ||
-            lname == "__internal_compress_string_ubigint") {
+            lname == "__internal_compress_string_ubigint" ||
+            lname == "__internal_decompress_string" ||
+            lname == "length_grapheme" || lname == "left_grapheme" ||
+            lname == "right_grapheme" || lname == "substring_grapheme" ||
+            lname == "substr_grapheme" ||
+            lname == "hash" || lname == "md5" || lname == "md5_number" ||
+            lname == "md5_number_lower" || lname == "md5_number_upper" ||
+            lname == "sha256" || lname == "hex" || lname == "to_hex" ||
+            lname == "from_hex" || lname == "base64" || lname == "from_base64" ||
+            lname == "bin" || lname == "url_encode" || lname == "url_decode" ||
+            lname == "encode" || lname == "decode" || lname == "bit_length" ||
+            lname == "glob" || lname == "~~~" || lname == "!~~~" ||
+            lname == "similar_to" || lname == "not_similar_to" ||
+            lname == "printf" || lname == "format" ||
+            lname == "dayname" || lname == "monthname" ||
+            lname == "parse_dirname" || lname == "parse_dirpath" || lname == "parse_filename" ||
+            lname == "strip_accents" || lname == "strptime" || lname == "try_strptime" ||
+            lname == "sinh" || lname == "cosh" || lname == "tanh" ||
+            lname == "asinh" || lname == "acosh" || lname == "atanh" ||
+            lname == "cot" || lname == "even" || lname == "factorial" || lname == "!" ||
+            lname == "gamma" || lname == "lgamma" || lname == "gcd" || lname == "lcm" ||
+            lname == "nextafter" || lname == "signbit" || lname == "fdiv" ||
+            lname == "list_extract" || lname == "array_extract" ||
+            lname == "array_length" || lname == "list_count" ||
+            lname == "list_contains" || lname == "array_contains" || lname == "list_has") {
+            return true;
+        }
+        if ((lname == "greatest" || lname == "least") &&
+            (fn.return_type.id() == LogicalTypeId::VARCHAR ||
+             fn.return_type.id() == LogicalTypeId::HUGEINT ||
+             (fn.return_type.id() == LogicalTypeId::DECIMAL &&
+              DecimalType::GetWidth(fn.return_type) > 18u))) {
+            return true;
+        }
+        if (lname == "length" && !fn.children.empty() && fn.children[0] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::LIST) {
+            return true;
+        }
+        if ((lname == "floor" || lname == "ceil" || lname == "trunc" || lname == "round" ||
+             lname == "sign") &&
+            !fn.children.empty() && fn.children[0] &&
+            (fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL ||
+             fn.children[0]->return_type.id() == LogicalTypeId::HUGEINT ||
+             fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT ||
+             fn.children[0]->return_type.IsIntegral() ||
+             (lname == "round" && fn.children.size() == 2u && fn.children[1] &&
+              fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT))) {
+            return true;
+        }
+        if ((lname == "+" || lname == "-") && fn.children.size() == 2u && fn.children[0] &&
+            fn.children[1] &&
+            (fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL ||
+             fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL)) {
+            return true;
+        }
+        if (!fn.children.empty() && fn.children.back() &&
+            fn.children.back()->return_type.id() == LogicalTypeId::INTERVAL) {
             return true;
         }
         if (lname == "regexp_replace") {
@@ -559,9 +616,8 @@ DeviceColumn EvaluateStringOpOnGpu(ExecRuntimeState &state, const LoweredStringO
     // VARCHAR_DICT_REF; materialize only when str.s2_flat is explicitly forced.
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    const bool force_flat_str = (state.forced_variant == "str.s2_flat") ||
-                                state.disable_specializations;
-    if (!force_flat_str && src_col.IsTransientDict() &&
+    const bool force_flat_str = (state.forced_variant == "str.s2_flat");
+    if (!force_flat_str && !state.disable_specializations && src_col.IsTransientDict() &&
         (out_dtype == TENZZA_DTYPE_BOOL || out_dtype == TENZZA_DTYPE_I64)) {
         DeviceColumn dict_res;
         if (TryEvalUnaryStringOpOnTransientDict(state, src_col, op, out_ltype, out_dtype,
@@ -702,8 +758,7 @@ bool TryEvaluateExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code,
 
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    const bool force_flat_str = (state.forced_variant == "str.s2_flat") ||
-                                state.disable_specializations;
+    const bool force_flat_str = (state.forced_variant == "str.s2_flat");
     if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef() ||
         src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
@@ -714,7 +769,8 @@ bool TryEvaluateExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code,
         eff_src->IsDirectStoreRef() &&
         (eff_src->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
          eff_src->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF);
-    if (is_compressed_src && !force_flat_str && state.forced_variant.empty() &&
+    if (is_compressed_src && !force_flat_str && !state.disable_specializations &&
+        state.forced_variant.empty() &&
         out_dtype == TENZZA_DTYPE_VARCHAR &&
         (op_code == kStrOpTrimWs || op_code == kStrOpLtrimWs || op_code == kStrOpRtrimWs)) {
         TenzzaFusedStringChainDesc desc;
@@ -1463,8 +1519,23 @@ bool ContainsErrorFunction(const Expression &expr) {
 bool TryFormatTextOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
                         const LogicalType &target, DeviceColumn &out) {
     TenzzaTextFormat format = {};
-    if (target.id() != LogicalTypeId::VARCHAR || !ResolveTextFormat(src.logical_type, format) ||
-        src.dtype != ResolveColumnType(src.logical_type).dtype) return false;
+    if (target.id() != LogicalTypeId::VARCHAR ||
+        src.dtype != ResolveColumnType(src.logical_type).dtype) {
+        return false;
+    }
+    if (!ResolveTextFormat(src.logical_type, format)) {
+        if (src.logical_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+            int32_t off_min = 0;
+            uint8_t tz_id = 0u;
+            std::string tz_name;
+            if (!r7_ops::TryQueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id, tz_name) ||
+                !ResolveTextFormatWithTz(src.logical_type, off_min, format)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
     const auto &api = GetStringExprEngineApi();
     const bool typed = api.string_cast_typed_to_varchar != nullptr;
     if (!typed && (format.domain != TENZZA_TEXT_INT_OR_BOOL ||
@@ -1860,6 +1931,22 @@ DeviceColumn CastColumnOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
     if (target_type.id() == LogicalTypeId::VARCHAR) {
         DeviceColumn text;
         if (TryFormatTextOnGpu(state, src, target_type, text)) return text;
+    }
+    if (src_type.id() == LogicalTypeId::VARCHAR) {
+        DeviceTable dummy;
+        dummy.row_count = src.row_count;
+        dummy.device_id = state.device_id;
+        DeviceColumn parsed;
+        if (r7_ops::TryEvalCastOrTryCastVarcharOnGpu(state, dummy, src, target_type, false, parsed)) {
+            return parsed;
+        }
+    }
+    if (src_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
+        target_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+        DeviceColumn tz_cast;
+        if (r7_ops::TryEvalTimestamptzCastOnGpu(state, src, target_type, tz_cast)) {
+            return tz_cast;
+        }
     }
 
     uint64_t metadata = 0u;

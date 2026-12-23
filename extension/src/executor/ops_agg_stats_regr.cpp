@@ -253,9 +253,17 @@ std::vector<DeviceColumn> RunBatchedScalarAggsByDenseGidRel(
         return aligned_out;
     }
 
+    std::vector<DeviceColumn> owned_mat;
+    owned_mat.reserve(1u + A * 2u);
     std::vector<TenzzaColumnView> work_views;
     if (!is_ungrouped) {
-        work_views.push_back(dense_gid.MakeView());
+        DeviceColumn gmat = ShareColumn(dense_gid);
+        if (gmat.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || gmat.IsIndexedStoreRef() ||
+            gmat.IsTransientDict()) {
+            EnsureFlatOnGpu(gmat, state.device_id);
+        }
+        owned_mat.push_back(std::move(gmat));
+        work_views.push_back(owned_mat.back().MakeView());
     }
     std::vector<TenzzaAggSpec> aspecs(A);
     std::vector<TenzzaAggExtSpec> especs = ext_specs_in;
@@ -263,12 +271,24 @@ std::vector<DeviceColumn> RunBatchedScalarAggsByDenseGidRel(
         std::memset(&aspecs[a], 0, sizeof(TenzzaAggSpec));
         aspecs[a].agg_op = static_cast<int32_t>(agg_ops[a]);
         if (val_cols[a] != nullptr) {
+            DeviceColumn vmat = ShareColumn(*val_cols[a]);
+            if (vmat.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || vmat.IsIndexedStoreRef() ||
+                vmat.IsTransientDict()) {
+                EnsureFlatOnGpu(vmat, state.device_id);
+            }
+            owned_mat.push_back(std::move(vmat));
             aspecs[a].value_col_idx = static_cast<uint32_t>(work_views.size());
-            work_views.push_back(val_cols[a]->MakeView());
+            work_views.push_back(owned_mat.back().MakeView());
         }
         if (a < ord_cols_or_null.size() && ord_cols_or_null[a] != nullptr) {
+            DeviceColumn omat = ShareColumn(*ord_cols_or_null[a]);
+            if (omat.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF || omat.IsIndexedStoreRef() ||
+                omat.IsTransientDict()) {
+                EnsureFlatOnGpu(omat, state.device_id);
+            }
+            owned_mat.push_back(std::move(omat));
             especs[a].order_col_idx = static_cast<uint32_t>(work_views.size());
-            work_views.push_back(ord_cols_or_null[a]->MakeView());
+            work_views.push_back(owned_mat.back().MakeView());
         }
     }
 

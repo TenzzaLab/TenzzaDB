@@ -29,8 +29,109 @@ struct UnicodeCaseMeta {
 };
 static_assert(sizeof(UnicodeCaseMeta) == 16u, "unexpected UnicodeCaseMeta layout");
 
+// Permissive UTF-8 case measure/write matching DuckDB caseconvert.cpp: valid UTF-8 codepoints
+// undergo exact full-Unicode utf8proc case conversion; malformed bytes pass through 1:1 unchanged
+// so invalid UTF-8 never forces a whole-column host spill!
+template <bool ToUpper>
+__device__ __forceinline__ bool MeasureUtf8CasePermissiveSpan(const uint8_t *sp, uint32_t len,
+                                                              uint32_t &out_len, bool &ovf_out) {
+    ovf_out = false;
+    uint64_t acc = 0ULL;
+    uint32_t i = 0u;
+    while (i < len) {
+        const uint8_t b0 = sp[i];
+        if (b0 < 0x80u) {
+            ++acc;
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1u < len && (sp[i + 1u] & 0xC0u) == 0x80u) {
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) |
+                                static_cast<uint32_t>(sp[i + 1u] & 0x3Fu);
+            const uint32_t mapped = tenzza::string::utf8_case::LookupUnicodeCase<ToUpper>(cp);
+            acc += static_cast<uint64_t>(tenzza::string::utf8_case::Utf8CodepointBytes(mapped));
+            i += 2u;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2u < len &&
+                   (sp[i + 1u] & 0xC0u) == 0x80u && (sp[i + 2u] & 0xC0u) == 0x80u &&
+                   !(b0 == 0xE0u && sp[i + 1u] < 0xA0u) && !(b0 == 0xEDu && sp[i + 1u] >= 0xA0u)) {
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                (static_cast<uint32_t>(sp[i + 1u] & 0x3Fu) << 6u) |
+                                static_cast<uint32_t>(sp[i + 2u] & 0x3Fu);
+            const uint32_t mapped = tenzza::string::utf8_case::LookupUnicodeCase<ToUpper>(cp);
+            acc += static_cast<uint64_t>(tenzza::string::utf8_case::Utf8CodepointBytes(mapped));
+            i += 3u;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3u < len &&
+                   (sp[i + 1u] & 0xC0u) == 0x80u && (sp[i + 2u] & 0xC0u) == 0x80u &&
+                   (sp[i + 3u] & 0xC0u) == 0x80u && !(b0 == 0xF0u && sp[i + 1u] < 0x90u) &&
+                   !(b0 == 0xF4u && sp[i + 1u] >= 0x90u)) {
+            acc += 4ULL;
+            i += 4u;
+        } else {
+            // Invalid UTF-8 byte: pass through 1 byte verbatim (zero spill).
+            ++acc;
+            ++i;
+        }
+        if (acc > kMaxU32) {
+            ovf_out = true;
+            out_len = 0u;
+            return false;
+        }
+    }
+    out_len = static_cast<uint32_t>(acc);
+    return true;
+}
+
+template <bool ToUpper>
+__device__ __forceinline__ void CopyUtf8CasePermissiveSpan(uint8_t *dp, const uint8_t *sp,
+                                                           uint32_t len) {
+    uint32_t i = 0u, di = 0u;
+    while (i < len) {
+        const uint8_t b0 = sp[i];
+        if (b0 < 0x80u) {
+            if constexpr (ToUpper) {
+                dp[di++] = (b0 >= 'a' && b0 <= 'z') ? static_cast<uint8_t>(b0 ^ 0x20u) : b0;
+            } else {
+                dp[di++] = (b0 >= 'A' && b0 <= 'Z') ? static_cast<uint8_t>(b0 | 0x20u) : b0;
+            }
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1u < len && (sp[i + 1u] & 0xC0u) == 0x80u) {
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) |
+                                static_cast<uint32_t>(sp[i + 1u] & 0x3Fu);
+            const uint32_t mapped = tenzza::string::utf8_case::LookupUnicodeCase<ToUpper>(cp);
+            di += tenzza::string::utf8_case::WriteUtf8Codepoint(dp + di, mapped);
+            i += 2u;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2u < len &&
+                   (sp[i + 1u] & 0xC0u) == 0x80u && (sp[i + 2u] & 0xC0u) == 0x80u &&
+                   !(b0 == 0xE0u && sp[i + 1u] < 0xA0u) && !(b0 == 0xEDu && sp[i + 1u] >= 0xA0u)) {
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                (static_cast<uint32_t>(sp[i + 1u] & 0x3Fu) << 6u) |
+                                static_cast<uint32_t>(sp[i + 2u] & 0x3Fu);
+            const uint32_t mapped = tenzza::string::utf8_case::LookupUnicodeCase<ToUpper>(cp);
+            di += tenzza::string::utf8_case::WriteUtf8Codepoint(dp + di, mapped);
+            i += 3u;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3u < len &&
+                   (sp[i + 1u] & 0xC0u) == 0x80u && (sp[i + 2u] & 0xC0u) == 0x80u &&
+                   (sp[i + 3u] & 0xC0u) == 0x80u && !(b0 == 0xF0u && sp[i + 1u] < 0x90u) &&
+                   !(b0 == 0xF4u && sp[i + 1u] >= 0x90u)) {
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x07u) << 18u) |
+                                (static_cast<uint32_t>(sp[i + 1u] & 0x3Fu) << 12u) |
+                                (static_cast<uint32_t>(sp[i + 2u] & 0x3Fu) << 6u) |
+                                static_cast<uint32_t>(sp[i + 3u] & 0x3Fu);
+            const uint32_t mapped = tenzza::string::utf8_case::LookupUnicodeCase<ToUpper>(cp);
+            di += tenzza::string::utf8_case::WriteUtf8Codepoint(dp + di, mapped);
+            i += 4u;
+        } else {
+            dp[di++] = b0;
+            ++i;
+        }
+    }
+}
+
 template <bool ToUpper, bool HasFsst>
 __global__ void UnicodeCasePass1Kernel(ExtStrInputDev src, uint64_t row_count,
+                                       const uint64_t *__restrict__ d_filter_bits,
                                        const volatile uint32_t *__restrict__ d_abort_flag,
                                        uint32_t *__restrict__ d_row_len,
                                        uint32_t *__restrict__ dst_offsets,
@@ -70,8 +171,10 @@ __global__ void UnicodeCasePass1Kernel(ExtStrInputDev src, uint64_t row_count,
         uint8_t vf = 0u;
         uint32_t out_len = 0u;
         if (row < row_count) {
+            const bool active = (d_filter_bits == nullptr) ||
+                                tenzza::runtime::prim::BitmaskRowValid(d_filter_bits, row);
             ExtStrRowRawOrFsst sp{};
-            if (!ReadExtStrRowSpanCachedDev(src, row, &s_seg, sp)) {
+            if (!active || !ReadExtStrRowSpanCachedDev(src, row, &s_seg, sp)) {
                 l_null = 1u;
                 vf = 0u;
                 out_len = 0u;
@@ -82,24 +185,51 @@ __global__ void UnicodeCasePass1Kernel(ExtStrInputDev src, uint64_t row_count,
                         if (sp.is_fsst != 0u) {
                             bool row_ovf = false;
                             if (!MeasureUtf8CaseFsst<ToUpper>(sp, out_len, row_ovf)) {
-                                l_err |= row_ovf ? kExtFlagOvf : kExtFlagUnsup;
-                                out_len = 0u;
+                                if (row_ovf) {
+                                    l_err |= kExtFlagOvf;
+                                    out_len = 0u;
+                                } else {
+                                    const uint64_t dlen =
+                                        ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
+                                    if (dlen > static_cast<uint64_t>(kFsstStackBufBytes)) {
+                                        l_err |= kExtFlagUnsup;
+                                        out_len = 0u;
+                                    } else {
+                                        uint8_t sbuf[kFsstStackBufBytes];
+                                        const uint32_t dec_n = tenzza::tl::FsstDecompressTo(
+                                            sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens,
+                                            sbuf, 0u);
+                                        if (!MeasureUtf8CasePermissiveSpan<ToUpper>(
+                                                sbuf, dec_n, out_len, row_ovf)) {
+                                            l_err |= kExtFlagOvf;
+                                            out_len = 0u;
+                                        }
+                                    }
+                                }
                             }
                         } else if (sp.len > 0xA0000000u) {
                             l_err |= kExtFlagOvf;
                             out_len = 0u;
                         } else if (!tenzza::string::utf8_case::MeasureUtf8CaseSpan<ToUpper>(
                                        sp.ptr, sp.len, out_len)) {
-                            l_err |= kExtFlagUnsup;
-                            out_len = 0u;
+                            bool row_ovf = false;
+                            if (!MeasureUtf8CasePermissiveSpan<ToUpper>(
+                                    sp.ptr, sp.len, out_len, row_ovf)) {
+                                l_err |= kExtFlagOvf;
+                                out_len = 0u;
+                            }
                         }
                     } else if (sp.len > 0xA0000000u) {
                         l_err |= kExtFlagOvf;
                         out_len = 0u;
                     } else if (!tenzza::string::utf8_case::MeasureUtf8CaseSpan<ToUpper>(
                                    sp.ptr, sp.len, out_len)) {
-                        l_err |= kExtFlagUnsup;
-                        out_len = 0u;
+                        bool row_ovf = false;
+                        if (!MeasureUtf8CasePermissiveSpan<ToUpper>(
+                                sp.ptr, sp.len, out_len, row_ovf)) {
+                            l_err |= kExtFlagOvf;
+                            out_len = 0u;
+                        }
                     }
                 }
                 tbytes += static_cast<uint64_t>(out_len);
@@ -152,12 +282,21 @@ __global__ void UnicodeCasePass2Kernel(ExtStrInputDev src, uint64_t row_count,
                     uint8_t *dp = dst_data + d_offsets[row];
                     if constexpr (HasFsst) {
                         if (sp.is_fsst != 0u) {
-                            CopyUtf8CaseFsst<ToUpper>(dp, sp);
+                            uint32_t check_len = 0u;
+                            bool row_ovf = false;
+                            if (MeasureUtf8CaseFsst<ToUpper>(sp, check_len, row_ovf)) {
+                                CopyUtf8CaseFsst<ToUpper>(dp, sp);
+                            } else {
+                                uint8_t sbuf[kFsstStackBufBytes];
+                                const uint32_t dec_n = tenzza::tl::FsstDecompressTo(
+                                    sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, sbuf, 0u);
+                                CopyUtf8CasePermissiveSpan<ToUpper>(dp, sbuf, dec_n);
+                            }
                         } else {
-                            CopyUtf8CaseSpanFast<ToUpper>(dp, sp.ptr, sp.len);
+                            CopyUtf8CasePermissiveSpan<ToUpper>(dp, sp.ptr, sp.len);
                         }
                     } else {
-                        CopyUtf8CaseSpanFast<ToUpper>(dp, sp.ptr, sp.len);
+                        CopyUtf8CasePermissiveSpan<ToUpper>(dp, sp.ptr, sp.len);
                     }
                 }
             }
@@ -167,7 +306,8 @@ __global__ void UnicodeCasePass2Kernel(ExtStrInputDev src, uint64_t row_count,
 
 template <bool ToUpper>
 int32_t LaunchUnicodeCase2Pass(const ExtStrInputDev &src_dev, uint64_t rows,
-                               TenzzaColumnView *dst_out, int32_t device_id) {
+                               const uint64_t *d_filter_bits, TenzzaColumnView *dst_out,
+                               int32_t device_id) {
     const uint64_t valid_words = NumBitmaskWords(rows);
     ScopedDeviceBuf b_offsets(device_id);
     ScopedDeviceBuf b_lengths(device_id);
@@ -226,11 +366,11 @@ int32_t LaunchUnicodeCase2Pass(const ExtStrInputDev &src_dev, uint64_t rows,
 
     if (has_fsst) {
         UnicodeCasePass1Kernel<ToUpper, true><<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, rows, d_abort, d_row_len, d_offsets, d_valid, d_meta->flags,
+            src_dev, rows, d_filter_bits, d_abort, d_row_len, d_offsets, d_valid, d_meta->flags,
             &d_meta->total_bytes);
     } else {
         UnicodeCasePass1Kernel<ToUpper, false><<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, rows, d_abort, d_row_len, d_offsets, d_valid, d_meta->flags,
+            src_dev, rows, d_filter_bits, d_abort, d_row_len, d_offsets, d_valid, d_meta->flags,
             &d_meta->total_bytes);
     }
 
@@ -325,9 +465,11 @@ extern "C" int32_t tenzza_string_unicode_case_2pass(const TenzzaColumnView *src_
         return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
     }
 
+    const auto *d_filter_bits = reinterpret_cast<const uint64_t *>(src_col->_reserved_m2);
     if (to_upper != 0u) {
-        return tenzza::string::ucase::LaunchUnicodeCase2Pass<true>(src_dev, rows, dst_out,
-                                                                   device_id);
+        return tenzza::string::ucase::LaunchUnicodeCase2Pass<true>(src_dev, rows, d_filter_bits,
+                                                                   dst_out, device_id);
     }
-    return tenzza::string::ucase::LaunchUnicodeCase2Pass<false>(src_dev, rows, dst_out, device_id);
+    return tenzza::string::ucase::LaunchUnicodeCase2Pass<false>(src_dev, rows, d_filter_bits,
+                                                                dst_out, device_id);
 }

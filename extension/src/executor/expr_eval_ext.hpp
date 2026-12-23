@@ -123,6 +123,9 @@ bool TryEvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable
 bool TryEvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                   const BoundFunctionExpression &fn, ExprLoweringSite site,
                                   DeviceColumn &out_col);
+bool TryEvalFusedStringComparisonOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                       const BoundComparisonExpression &cmp, ExprLoweringSite site,
+                                       DeviceColumn &out_col);
 
 // Returns true iff `expr` is a fused zero-intermediate string chain (I64/BOOL output or shrinking
 // LEFT(TRIM(s), k)) that needs zero full-width VARCHAR intermediate and should not trigger chunking.

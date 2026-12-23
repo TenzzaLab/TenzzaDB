@@ -659,12 +659,22 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
             }
         }
         if (tier2_deficit > 0ULL && device_id_ == 0) {
-            const uint64_t evicted = tenzza::storage::internal::Store().EvictToFree(tier2_deficit);
-            if (evicted > 0ULL) {
-                reclaim_tier2_count_.fetch_add(1ULL, std::memory_order_relaxed);
+            // Tier 1.5: Reclaim detachable soft caches (lazy_flat + idle d_local_weights) FIRST
+            // without evicting permanent base columns or incrementing eviction_count.
+            const uint64_t t15 =
+                tenzza::storage::internal::Store().ReclaimDetachableCaches(tier2_deficit);
+            if (t15 > 0ULL) {
+                reclaim_tier1_count_.fetch_add(1ULL, std::memory_order_relaxed);
             }
-            if (evicted < tier2_deficit) {
-                reclaim_tier3_spill_count_.fetch_add(1ULL, std::memory_order_relaxed);
+            const uint64_t rem_deficit = (t15 < tier2_deficit) ? (tier2_deficit - t15) : 0ULL;
+            if (rem_deficit > 0ULL) {
+                const uint64_t evicted = tenzza::storage::internal::Store().EvictToFree(rem_deficit);
+                if (evicted > 0ULL) {
+                    reclaim_tier2_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+                if (evicted < rem_deficit) {
+                    reclaim_tier3_spill_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
             }
             (void)ValidateDeviceFast(device_id_, /*ensure_current=*/true);
         }
@@ -704,6 +714,17 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
         (void)hipGetLastError();
         (void)ValidateDeviceFast(device_id_, /*ensure_current=*/true);
         ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
+    }
+    if (!ok && device_id_ == 0) {
+        // OOM Recovery Tier 1.5: reclaim detachable soft caches before evicting base columns.
+        const uint64_t t15 =
+            tenzza::storage::internal::Store().ReclaimDetachableCaches(alloc_bytes);
+        if (t15 > 0ULL) {
+            reclaim_tier1_count_.fetch_add(1ULL, std::memory_order_relaxed);
+            (void)hipGetLastError();
+            (void)ValidateDeviceFast(device_id_, /*ensure_current=*/true);
+            ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
+        }
     }
     if (!ok && device_id_ == 0) {
         // OOM Recovery Tier 2: LRU evict unpinned store columns.
@@ -873,10 +894,19 @@ int32_t MemoryArbitrator::SetBudget(uint64_t budget_bytes) {
             }
             const uint64_t store_used = QueryStoreLiveBytesForDevice(0);
             if (store_used > static_cast<uint64_t>(store_budget)) {
-                const uint64_t evicted = tenzza::storage::internal::Store().EvictToFree(
-                    store_used - static_cast<uint64_t>(store_budget));
-                if (evicted > 0ULL) {
-                    reclaim_tier2_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                const uint64_t excess = store_used - static_cast<uint64_t>(store_budget);
+                const uint64_t t15 =
+                    tenzza::storage::internal::Store().ReclaimDetachableCaches(excess);
+                if (t15 > 0ULL) {
+                    reclaim_tier1_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+                const uint64_t rem_excess = (t15 < excess) ? (excess - t15) : 0ULL;
+                if (rem_excess > 0ULL) {
+                    const uint64_t evicted =
+                        tenzza::storage::internal::Store().EvictToFree(rem_excess);
+                    if (evicted > 0ULL) {
+                        reclaim_tier2_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                    }
                 }
             }
         } else {
@@ -936,6 +966,17 @@ int32_t MemoryArbitrator::Reclaim(uint64_t target_free_bytes, uint64_t *freed_by
     if (tier1_freed > 0ULL) {
         reclaim_tier1_count_.fetch_add(1ULL, std::memory_order_relaxed);
         total_freed += tier1_freed;
+    }
+
+    // Tier 1.5: Reclaim detachable soft caches (lazy_flat + idle d_local_weights) before evicting
+    // permanent base columns (zero eviction_count increment).
+    if (total_freed < target_free_bytes && device_id_ == 0) {
+        const uint64_t deficit = target_free_bytes - total_freed;
+        const uint64_t t15 = tenzza::storage::internal::Store().ReclaimDetachableCaches(deficit);
+        if (t15 > 0ULL) {
+            reclaim_tier1_count_.fetch_add(1ULL, std::memory_order_relaxed);
+            total_freed += t15;
+        }
     }
 
     // Tier 2: LRU evict unpinned resident column store entries.

@@ -846,143 +846,13 @@ __global__ void DistinctDirectFixed64HashKernel(GaggAggDesc ad, const uint64_t *
 
 // Single-group COUNT(DISTINCT) directly over weighted LocalDict entries across all segments of an
 // all-LocalDict TENZZA_COL_VARCHAR_NATIVE_COMP column (~50x fewer items than scanning all rows!).
-__global__ void DistinctLocalDictEntriesKernel(
-    tenzza::storage::internal::VNativeColView vn, const uint32_t *d_local_weights,
-    const uint32_t *d_ld_prefix, uint32_t num_segs, uint32_t total_entries, uint64_t *d_entries,
-    uint64_t cap_mask, uint64_t max_probe, uint64_t *d_counts_out, uint32_t *d_ctrl) {
-    // d_ctrl[0] = need_grow flag, d_ctrl[1] = empty-string "" seen flag
-    __shared__ uint64_t s_cnt[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    uint64_t entry_begin = 0ULL;
-    uint64_t entry_end = 0ULL;
-    ComputeBlockRowChunk(static_cast<uint64_t>(total_entries), entry_begin, entry_end);
+} // namespace
+} // namespace tenzza::agg
 
-    uint64_t local_new = 0ULL;
-    uint32_t cur_s = 0xFFFFFFFFu;
-    uint32_t cur_base = 0u;
-    uint32_t cur_end = 0u;
-    uint32_t cur_num_entries = 0u;
-    uint32_t cur_empty_code = 0xFFFFFFFFu;
-    uint32_t cur_bytes_len = 0u;
-    uint64_t cur_weights_off = 0ULL;
-    const uint32_t *cur_idx_buf = nullptr;
-    const uint8_t *cur_seg_bytes = nullptr;
-    uint32_t iter = 0u;
+#include "ops/agg/agg_distinct_dict_helpers.hpp"
 
-    for (uint64_t e64 = entry_begin + tid; e64 < entry_end; e64 += kBlockThreads, ++iter) {
-        if ((iter & 15u) == 0u &&
-            *reinterpret_cast<const volatile uint32_t *>(&d_ctrl[0]) != 0u) {
-            break;
-        }
-        const uint32_t eid = static_cast<uint32_t>(e64);
-        if (cur_s == 0xFFFFFFFFu || eid < cur_base || eid >= cur_end) {
-            uint32_t s = 0u;
-            if (cur_s != 0xFFFFFFFFu && cur_s + 1u < num_segs && eid >= cur_end &&
-                eid < d_ld_prefix[cur_s + 2u]) {
-                s = cur_s + 1u;
-            } else {
-                uint32_t lo = 0u;
-                uint32_t hi = num_segs;
-                while (lo + 1u < hi) {
-                    const uint32_t mid = lo + ((hi - lo) >> 1u);
-                    if (d_ld_prefix[mid] <= eid) lo = mid;
-                    else hi = mid;
-                }
-                s = lo;
-            }
-            cur_s = s;
-            cur_base = d_ld_prefix[s];
-            cur_end = d_ld_prefix[s + 1u];
-            const auto &seg = vn.d_segs[s];
-            cur_num_entries = seg.num_entries;
-            cur_empty_code = seg.empty_code;
-            cur_bytes_len = seg.bytes_len;
-            cur_weights_off = seg.weights_off;
-            cur_idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
-            cur_seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
-        }
-        const uint32_t code = eid - cur_base;
-        if (code == 0u || code >= cur_num_entries) continue; // code 0 is NULL
-        if (d_local_weights[cur_weights_off + code] == 0u) continue; // unreferenced entry
-
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, cur_num_entries, cur_empty_code, cur_bytes_len, cur_idx_buf, cur_seg_bytes);
-        if (sp.is_null != 0u) continue;
-        if (sp.len == 0u) {
-            if (*reinterpret_cast<const volatile uint32_t *>(&d_ctrl[1]) == 0u) {
-                if (atomicCAS(&d_ctrl[1], 0u, 1u) == 0u) ++local_new;
-            }
-            continue;
-        }
-
-        const uint64_t h64 = FastHashBytes64Exact(sp.ptr, sp.len);
-        const uint32_t tag32 = static_cast<uint32_t>(h64 >> 32u);
-        const uint64_t desired = (static_cast<uint64_t>(tag32) << 32u) | static_cast<uint64_t>(eid);
-
-        uint64_t sl = h64 & cap_mask;
-        bool done = false;
-        for (uint64_t step = 0ULL; step < max_probe; ++step) {
-            uint64_t cur = d_entries[sl];
-            if (cur == kEmptyEntryU64) {
-                const uint64_t prev = AtomicCasU64(&d_entries[sl], kEmptyEntryU64, desired);
-                if (prev == kEmptyEntryU64) {
-                    ++local_new;
-                    done = true;
-                    break;
-                }
-                cur = prev;
-            }
-            if (static_cast<uint32_t>(cur >> 32u) == tag32) {
-                const uint32_t ceid = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                if (ceid == eid) {
-                    done = true;
-                    break;
-                }
-                uint32_t cs = cur_s;
-                if (ceid < cur_base || ceid >= cur_end) {
-                    uint32_t lo = 0u;
-                    uint32_t hi = num_segs;
-                    while (lo + 1u < hi) {
-                        const uint32_t mid = lo + ((hi - lo) >> 1u);
-                        if (d_ld_prefix[mid] <= ceid) lo = mid;
-                        else hi = mid;
-                    }
-                    cs = lo;
-                }
-                const uint32_t ccode = ceid - d_ld_prefix[cs];
-                const auto csp = ReadVNativeLocalDictSpanByCode(vn, cs, ccode);
-                if (csp.len == sp.len) {
-                    bool eq = true;
-                    const uint8_t *pa = csp.ptr;
-                    const uint8_t *pb = sp.ptr;
-                    for (uint32_t bi = 0u; bi < sp.len; ++bi) {
-                        if (pa[bi] != pb[bi]) {
-                            eq = false;
-                            break;
-                        }
-                    }
-                    if (eq) {
-                        done = true;
-                        break;
-                    }
-                }
-            }
-            sl = (sl + 1ULL) & cap_mask;
-        }
-        if (!done) {
-            atomicOr(&d_ctrl[0], 1u);
-            break;
-        }
-    }
-
-    s_cnt[tid] = local_new;
-    __syncthreads();
-    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
-        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0u && s_cnt[0] != 0ULL) AtomicAddU64(&d_counts_out[0], s_cnt[0]);
-}
+namespace tenzza::agg {
+namespace {
 
 // 1-pass streaming GPU open-addressing hash-set distinct counter for ungrouped / grouped
 // (num_groups <= 65536) VARCHAR values: packs (tag32 << 32) | row_id32 for single-group or
@@ -1066,7 +936,10 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
                     vn_is_local_dict =
                         (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && fc.vn.num_segs == 1u)
                             ? 2u
-                            : ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ? 1u : 0u);
+                            : ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                                seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
+                                   ? 1u
+                                   : 0u);
                     vn_bit_width = seg.bit_width;
                     vn_valid_kind = seg.valid_kind;
                     vn_num_entries = seg.num_entries;
@@ -1725,7 +1598,12 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         h_ld_prefix.push_back(0u);
         for (uint32_t s = 0u; s < vn->num_segs; ++s) {
             const auto &seg = vn->h_segs[s];
-            if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+            const bool is_dict_seg =
+                (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
+                (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                 (seg.has_symtable == 0u ||
+                  (vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)));
+            if (!is_dict_seg) {
                 all_ld = false;
                 break;
             }
@@ -2092,17 +1970,26 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         bool vnative_has_fsst = false;
         if (agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
             agg.host_vnative->h_segs.size() == agg.host_vnative->num_segs) {
-            const bool low_ndv_single_df =
-                (agg.host_vnative->num_segs == 1u &&
-                 agg.host_vnative->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                 agg.host_vnative->h_segs[0].num_entries <= 262144u);
-            for (uint32_t s = 0u; s < agg.host_vnative->num_segs && !low_ndv_single_df; ++s) {
-                const int32_t senc = agg.host_vnative->h_segs[s].encoding;
-                if (senc == TENZZA_VNATIVE_SEG_FSST || senc == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                    vnative_has_fsst = true;
+            uint64_t df_total_entries = 0ULL;
+            bool has_raw_fsst = false;
+            bool has_any_df = false;
+            for (uint32_t s = 0u; s < agg.host_vnative->num_segs; ++s) {
+                const auto &seg = agg.host_vnative->h_segs[s];
+                if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+                    has_raw_fsst = true;
                     break;
                 }
+                if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                    has_any_df = true;
+                    df_total_entries += static_cast<uint64_t>(seg.num_entries);
+                }
             }
+            const bool compact_df_ok =
+                has_any_df && !has_raw_fsst &&
+                (agg.host_vnative->num_segs == 1u ||
+                 df_total_entries <= 262144ULL ||
+                 agg.val_col.d_flex != nullptr);
+            vnative_has_fsst = has_raw_fsst || (has_any_df && !compact_df_ok);
         }
         const bool skip_direct_varchar_scan =
             !is_fixed64_val && (num_rows >= 1000000ULL) &&

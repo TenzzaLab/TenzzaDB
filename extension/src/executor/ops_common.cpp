@@ -836,7 +836,10 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
             eff_cols[c] = &mat_holders[c];
             work_views.push_back(mat_holders[c].MakeView());
         } else if (col.IsTransientDict()) {
-            if (state.disable_specializations || nonkey_col[c] != 0u) {
+            // Preserve canonical transient dict keys on compact dict codes even under
+            // disable_specializations (general A4/A5 natively group on compact dict codes and
+            // fall back cleanly on TENZZA_AGG_ERR_UNSUPPORTED if materialization is needed).
+            if (nonkey_col[c] != 0u) {
                 mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
                 eff_cols[c] = &mat_holders[c];
                 work_views.push_back(mat_holders[c].MakeView());
@@ -938,9 +941,11 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
     } else if (state.disable_specializations && !eff_key_specs.empty()) {
         if (eff_variant_hint != TENZZA_AGG_VARIANT_A4_GLOBAL_HASH &&
             eff_variant_hint != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) {
-            eff_variant_hint = (opts.estimated_ndv >= 2000000ULL)
-                                   ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED
-                                   : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+            const bool prefer_a5 =
+                (opts.estimated_ndv >= 2000000ULL) ||
+                (opts.estimated_ndv == 0ULL && work_table.row_count >= 8000000ULL);
+            eff_variant_hint = prefer_a5 ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED
+                                         : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
         }
     }
     const bool eff_has_limit = opts.has_limit && !state.disable_specializations;
@@ -985,18 +990,20 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
             encoded_nested_col[key_specs[k].col_idx] != 0u) {
             any_encoded_nested_key = true;
         }
-        const bool has_inline_k =
-            (fused_expr_or_null != nullptr && fused_expr_or_null->key_progs_or_null != nullptr &&
-             fused_expr_or_null->key_progs_or_null[k] != nullptr);
-        const TenzzaDType kdt =
-            has_inline_k
-                ? ((fused_key_dtypes_or_null != nullptr && k < fused_key_dtypes_or_null->size())
-                       ? (*fused_key_dtypes_or_null)[k]
-                       : static_cast<TenzzaDType>(
-                             fused_expr_or_null->key_progs_or_null[k]->output_dtype))
-                : eff_cols[eff_key_specs[k].col_idx]->dtype;
-        if (kdt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(kdt)) all_fixed_out = false;
-        out_bpg += ops_detail::EstimateFixedDTypeOutBytes(kdt);
+        if (materialize_keys) {
+            const bool has_inline_k =
+                (fused_expr_or_null != nullptr && fused_expr_or_null->key_progs_or_null != nullptr &&
+                 fused_expr_or_null->key_progs_or_null[k] != nullptr);
+            const TenzzaDType kdt =
+                has_inline_k
+                    ? ((fused_key_dtypes_or_null != nullptr && k < fused_key_dtypes_or_null->size())
+                           ? (*fused_key_dtypes_or_null)[k]
+                           : static_cast<TenzzaDType>(
+                                 fused_expr_or_null->key_progs_or_null[k]->output_dtype))
+                    : eff_cols[eff_key_specs[k].col_idx]->dtype;
+            if (kdt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(kdt)) all_fixed_out = false;
+            out_bpg += ops_detail::EstimateFixedDTypeOutBytes(kdt);
+        }
     }
     for (uint32_t a = 0u; a < plan.num_aggs; ++a) {
         const TenzzaDType adt = eff_out_agg_dtypes[a];
@@ -1022,6 +1029,7 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
     const uint64_t kInitVarcharCap = 256ULL << 20;
     uint64_t varchar_out_boost = 1ULL;
+    bool saw_any_out_varchar = false;
     for (int attempt = 0; attempt < 24; ++attempt) {
         if (attempt > 0) {
             plan.ndv_hint = cap_groups;
@@ -1159,6 +1167,9 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                        ? api.agg_eval_fused(&work_desc, &plan, fused_expr_or_null, &final_res,
                                             state.device_id)
                        : api.agg_eval(&work_desc, &plan, &final_res, state.device_id));
+        if (any_out_varchar) {
+            saw_any_out_varchar = true;
+        }
         if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
             const bool varchar_shortage =
                 any_out_varchar &&
@@ -1169,7 +1180,8 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                     varchar_out_boost *= 2ULL;
                     continue;
                 }
-                ThrowOnAggStatus(rc);
+                throw FlatVarcharOverflowException(
+                    "NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit capacity");
             }
             uint64_t next_cap = std::max<uint64_t>(cap_groups * 2ULL, final_res.out_num_groups);
             if (next_cap <= cap_groups) {
@@ -1179,6 +1191,10 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                 next_cap = max_possible_groups;
             }
             if (next_cap <= cap_groups) {
+                if (any_out_varchar) {
+                    throw FlatVarcharOverflowException(
+                        "NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output buffer too small");
+                }
                 ThrowOnAggStatus(rc);
             }
             cap_groups = next_cap;
@@ -1301,6 +1317,10 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         return;
     }
 
+    if (saw_any_out_varchar) {
+        throw FlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded maximum resize attempts");
+    }
     throw InternalException("Grouped aggregation exceeded maximum buffer resize attempts");
 }
 

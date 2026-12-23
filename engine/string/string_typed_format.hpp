@@ -4,6 +4,7 @@
 
 #include "tenzza_string_api.h"
 #include "runtime/duckdb_semantics.hpp"
+#include "string/string_float_format.hpp"
 
 namespace tenzza::string::text {
 
@@ -12,6 +13,11 @@ inline bool ValidFormat(TenzzaTextFormat fmt, int32_t dtype) {
     if (fmt.domain == TENZZA_TEXT_DECIMAL) {
         return fmt.precision > 0u && fmt.precision <= 38u && fmt.scale <= fmt.precision &&
                dtype == (fmt.precision <= 18u ? TENZZA_DTYPE_I64 : TENZZA_DTYPE_I128);
+    }
+    if (fmt.domain == TENZZA_TEXT_TIMESTAMPTZ_US) {
+        const uint16_t enc = static_cast<uint16_t>(fmt.precision) |
+                             (static_cast<uint16_t>(fmt.scale) << 8u);
+        return dtype == TENZZA_DTYPE_I64 && (enc == 0u || (enc >= 100u && enc <= 1900u));
     }
     if (fmt.precision || fmt.scale) return false;
     switch (fmt.domain) {
@@ -27,6 +33,8 @@ inline bool ValidFormat(TenzzaTextFormat fmt, int32_t dtype) {
     case TENZZA_TEXT_TIMESTAMP_US:
     case TENZZA_TEXT_TIMESTAMP_NS: return dtype == TENZZA_DTYPE_I64;
     case TENZZA_TEXT_BLOB: return dtype == TENZZA_DTYPE_VARCHAR;
+    case TENZZA_TEXT_FLOAT32: return dtype == TENZZA_DTYPE_F32;
+    case TENZZA_TEXT_FLOAT64: return dtype == TENZZA_DTYPE_F64;
     default: return false;
     }
 }
@@ -222,8 +230,63 @@ TENZZA_SEM_HD inline uint64_t WriteTemporal(int64_t value, uint8_t kind, uint8_t
     return n + 1u + WriteTime(static_cast<uint64_t>(time), per_second, digits, dst ? dst + n + 1u : nullptr);
 }
 
-TENZZA_SEM_HD inline uint64_t FormatRow(const TenzzaColumnView &src, TenzzaTextFormat fmt,
+TENZZA_SEM_HD inline uint64_t WriteTimestampTz(int64_t utc_us, TenzzaTextFormat fmt, uint8_t *dst) {
+    if (utc_us == INT64_MAX || utc_us == -INT64_MAX) {
+        const uint32_t sign = utc_us < 0 ? 1u : 0u;
+        if (dst) {
+            if (sign) *dst++ = '-';
+            dst[0] = 'i'; dst[1] = 'n'; dst[2] = 'f'; dst[3] = 'i';
+            dst[4] = 'n'; dst[5] = 'i'; dst[6] = 't'; dst[7] = 'y';
+        }
+        return 8u + sign;
+    }
+    const uint16_t enc = static_cast<uint16_t>(fmt.precision) |
+                         (static_cast<uint16_t>(fmt.scale) << 8u);
+    const int32_t offset_min = (enc == 0u) ? 0 : (static_cast<int32_t>(enc) - 1000);
+    const int64_t offset_us = static_cast<int64_t>(offset_min) * 60000000LL;
+    if ((offset_us > 0LL && utc_us > INT64_MAX - offset_us) ||
+        (offset_us < 0LL && utc_us < INT64_MIN - offset_us)) {
+        return uint64_t(UINT32_MAX) + 1u;
+    }
+    const int64_t local_us = utc_us + offset_us;
+    const uint64_t base_len = WriteTemporal(local_us, TENZZA_TEXT_TIMESTAMP_US, dst);
+    if (base_len > UINT32_MAX) return base_len;
+    const bool neg = (offset_min < 0);
+    const uint32_t abs_min = static_cast<uint32_t>(neg ? -offset_min : offset_min);
+    const uint32_t hh = abs_min / 60u;
+    const uint32_t mm = abs_min % 60u;
+    uint64_t pos = base_len;
+    if (dst) {
+        dst[pos] = neg ? '-' : '+';
+        dst[pos + 1u] = static_cast<uint8_t>('0' + (hh / 10u));
+        dst[pos + 2u] = static_cast<uint8_t>('0' + (hh % 10u));
+    }
+    pos += 3u;
+    if (mm != 0u) {
+        if (dst) {
+            dst[pos] = ':';
+            dst[pos + 1u] = static_cast<uint8_t>('0' + (mm / 10u));
+            dst[pos + 2u] = static_cast<uint8_t>('0' + (mm % 10u));
+        }
+        pos += 3u;
+    }
+    return pos;
+}
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__device__
+#endif
+inline uint64_t FormatRow(const TenzzaColumnView &src, TenzzaTextFormat fmt,
                                      uint64_t row, uint8_t *dst) {
+    if (fmt.domain == TENZZA_TEXT_FLOAT32) {
+        return tenzza::string::flt::FormatFloat32(static_cast<const float *>(src.d_data)[row], dst);
+    }
+    if (fmt.domain == TENZZA_TEXT_FLOAT64) {
+        return tenzza::string::flt::FormatFloat64(static_cast<const double *>(src.d_data)[row], dst);
+    }
+    if (fmt.domain == TENZZA_TEXT_TIMESTAMPTZ_US) {
+        return WriteTimestampTz(static_cast<const int64_t *>(src.d_data)[row], fmt, dst);
+    }
     if (fmt.domain == TENZZA_TEXT_BLOB) return WriteBlob(src, row, dst);
     if (fmt.domain >= TENZZA_TEXT_DATE_DAYS) {
         const int64_t value = src.dtype == TENZZA_DTYPE_I32 ? static_cast<const int32_t *>(src.d_data)[row]

@@ -10,6 +10,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
+#include "planner/func_alias_canonical.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -126,6 +127,12 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
                ValidateExprUnsupportedFunctions(*sp_delim, fail_reason) &&
                ValidateExprUnsupportedFunctions(*sp_idx, fail_reason);
     }
+    const Expression *md5_arg = nullptr;
+    bool md5_is_lower = false;
+    if (MatchMd5NumberHalfBitMacro(expr, md5_arg, md5_is_lower)) {
+        (void)md5_is_lower;
+        return ValidateExprUnsupportedFunctions(*md5_arg, fail_reason);
+    }
 
     TenzzaDType expr_dt = TENZZA_DTYPE_I64;
     if (!TryMapLogicalTypeToBridgeDType(expr.return_type, expr_dt)) {
@@ -177,14 +184,18 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
             }
         }
         if (lname == "strftime" && fn.children.size() == 2 && fn.children[0] && fn.children[1]) {
+            auto is_strftime_temporal = [](LogicalTypeId tid) {
+                return tid == LogicalTypeId::DATE || tid == LogicalTypeId::TIMESTAMP ||
+                       tid == LogicalTypeId::TIMESTAMP_TZ || tid == LogicalTypeId::TIME ||
+                       tid == LogicalTypeId::TIMESTAMP_SEC || tid == LogicalTypeId::TIMESTAMP_MS ||
+                       tid == LogicalTypeId::TIMESTAMP_NS;
+            };
+            const LogicalTypeId id0 = fn.children[0]->return_type.id();
+            const LogicalTypeId id1 = fn.children[1]->return_type.id();
             const Expression *fmt_child = nullptr;
-            if ((fn.children[0]->return_type.id() == LogicalTypeId::DATE ||
-                 fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP) &&
-                fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+            if (is_strftime_temporal(id0) && id1 == LogicalTypeId::VARCHAR) {
                 fmt_child = fn.children[1].get();
-            } else if (fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-                       (fn.children[1]->return_type.id() == LogicalTypeId::DATE ||
-                        fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP)) {
+            } else if (id0 == LogicalTypeId::VARCHAR && is_strftime_temporal(id1)) {
                 fmt_child = fn.children[0].get();
             }
             if (fmt_child != nullptr &&

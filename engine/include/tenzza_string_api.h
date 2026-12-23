@@ -108,7 +108,33 @@ typedef enum TenzzaStringDynamicMode {
     TENZZA_STR_DYN_MATH_UNARY_F64 = 37,     /* (f64) -> F64 (sep_len selects math op) */
     TENZZA_STR_DYN_MATH_BINARY_F64 = 38,    /* (f64, f64) -> F64 (sep_len selects math op) */
     TENZZA_STR_DYN_INTERVAL_EPOCH = 39,     /* (interval I128) -> F64/I64 (sep_len=1..4) */
-    TENZZA_STR_DYN_TS_DIFF_INTERVAL = 40    /* (delta_us I64) -> interval I128 */
+    TENZZA_STR_DYN_TS_DIFF_INTERVAL = 40,   /* (delta_us I64) -> interval I128 */
+    TENZZA_STR_DYN_LENGTH_GRAPHEME = 41,    /* (str) -> I64 (Unicode grapheme count) */
+    TENZZA_STR_DYN_LEFT_GRAPHEME = 42,      /* (str, n) -> VARCHAR */
+    TENZZA_STR_DYN_RIGHT_GRAPHEME = 43,     /* (str, n) -> VARCHAR */
+    TENZZA_STR_DYN_SUBSTRING_GRAPHEME = 44, /* (str, start[, len]) -> VARCHAR */
+    TENZZA_STR_DYN_DECOMPRESS_STRING = 45,  /* (U8/U16/U32/U64/I128) -> VARCHAR */
+    TENZZA_STR_DYN_SPLIT_LENGTH = 46,       /* (str, delim) -> I64 */
+    TENZZA_STR_DYN_SPLIT_CONTAINS = 47,     /* (str, delim, needle) -> BOOL */
+    TENZZA_STR_DYN_SPLIT_EXTRACT = 48,      /* (str, delim, idx) -> VARCHAR (NULL on OOB) */
+    TENZZA_STR_DYN_HASH_MULTI = 49,         /* (arg0..argK) -> U64 (DuckDB Hash + CombineHash) */
+    TENZZA_STR_DYN_SHA256 = 50,             /* (str|blob) -> VARCHAR (64-char hex) */
+    TENZZA_STR_DYN_MD5_NUMBER = 51,         /* (str|blob) -> I128/U64 (sep_len: 0=full,1=lo,2=hi) */
+    TENZZA_STR_DYN_HEX = 52,                /* (str|blob|int) -> VARCHAR (sep_len: 0=bytes,1=int) */
+    TENZZA_STR_DYN_UNHEX = 53,              /* (str) -> BLOB(VARCHAR) */
+    TENZZA_STR_DYN_BASE64_ENC = 54,         /* (blob) -> VARCHAR */
+    TENZZA_STR_DYN_BASE64_DEC = 55,         /* (str) -> BLOB(VARCHAR) */
+    TENZZA_STR_DYN_BIN = 56,                /* (int) -> VARCHAR */
+    TENZZA_STR_DYN_URL_ENCODE = 57,         /* (str) -> VARCHAR */
+    TENZZA_STR_DYN_URL_DECODE = 58,         /* (str) -> VARCHAR */
+    TENZZA_STR_DYN_DECODE_UTF8 = 59,        /* (blob) -> VARCHAR (UTF-8 validated) */
+    TENZZA_STR_DYN_GLOB = 60,               /* (str, pat) -> BOOL (sep_len=1: negated) */
+    TENZZA_STR_DYN_PARSE_PATH = 61,         /* (str) -> VARCHAR (sep_len: 0=dir,1=dirpath,2=file) */
+    TENZZA_STR_DYN_STRIP_ACCENTS = 62,      /* (str) -> VARCHAR */
+    TENZZA_STR_DYN_STRPTIME = 63,           /* (str) -> I64 (h_sep=fmt, sep_len=len) */
+    TENZZA_STR_DYN_CONCAT_WS_DYN = 64,      /* (sep, arg0..argK) -> VARCHAR */
+    TENZZA_STR_DYN_MATH_EXT = 65,           /* extended numeric/temporal ops (sep_len=subop) */
+    TENZZA_STR_DYN_GREATEST_LEAST_STR = 66  /* (arg0..argK) -> VARCHAR (sep_len: 0=max,1=min) */
 } TenzzaStringDynamicMode;
 
 /* Multi-% ordered LIKE pattern with optional '_' single-byte wildcard masks per segment. */
@@ -198,7 +224,10 @@ typedef enum TenzzaTextDomain {
     TENZZA_TEXT_TIMESTAMP_MS = 8,
     TENZZA_TEXT_TIMESTAMP_US = 9,
     TENZZA_TEXT_TIMESTAMP_NS = 10,
-    TENZZA_TEXT_BLOB = 11
+    TENZZA_TEXT_BLOB = 11,
+    TENZZA_TEXT_FLOAT32 = 12,
+    TENZZA_TEXT_FLOAT64 = 13,
+    TENZZA_TEXT_TIMESTAMPTZ_US = 14
 } TenzzaTextDomain;
 
 typedef struct TenzzaTextFormat {
@@ -261,7 +290,11 @@ typedef enum TenzzaFusedStringChainKind {
     TENZZA_STR_CHAIN_LENGTH_TRIM_CHARS_LOWER = 42,
     TENZZA_STR_CHAIN_LENGTH_TRIM_CHARS_UPPER = 43,
     TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS_LOWER = 44,
-    TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER = 45
+    TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER = 45,
+    TENZZA_STR_CHAIN_TRIM_EQ = 46,
+    TENZZA_STR_CHAIN_SLICE_EQ = 47,
+    TENZZA_STR_CHAIN_SPLIT_PART_EQ = 48,
+    TENZZA_STR_CHAIN_REPLACE_MATCH = 49
 } TenzzaFusedStringChainKind;
 
 typedef struct TenzzaFusedStringChainDesc {

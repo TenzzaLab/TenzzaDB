@@ -18,15 +18,20 @@
 namespace tenzza::string::ext {
 
 constexpr int64_t kHybridEntryUnsupI64 = -1LL;
+constexpr int64_t kHybridEntryFsstLongI64 = -2LL;
 constexpr uint8_t kHybridEntryUnsupBool = 2u;
+constexpr uint8_t kHybridEntryFsstLongBool = 3u;
 constexpr uint8_t kHybridErrUnsup = 1u;
 constexpr uint8_t kHybridErrOvf = 2u;
+constexpr uint8_t kHybridErrFsstLong = 4u;
 
 inline size_t HybridMaxDictMaterializeBytes(int32_t device_id) {
     const auto prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
     const size_t cap_by_vram =
         (prof.total_vram_bytes > 0u) ? (prof.total_vram_bytes / 32u) : (128ULL << 20);
-    return std::min<size_t>(256ULL << 20, std::max<size_t>(16ULL << 20, cap_by_vram));
+    const size_t hard_cap =
+        (prof.total_vram_bytes >= (16ULL << 30)) ? (512ULL << 20) : (256ULL << 20);
+    return std::min<size_t>(hard_cap, std::max<size_t>(16ULL << 20, cap_by_vram));
 }
 
 struct HybridSegSlice {
@@ -58,6 +63,7 @@ struct HybridSegPlanHost {
     const uint32_t *d_ld_entry_base = nullptr;
     const uint32_t *d_local_weights = nullptr;
     bool all_valid_no_nulls = false;
+    bool ld_has_dict_fsst = false;
 
     explicit HybridSegPlanHost(int32_t dev_id = 0) : d_buf(dev_id) {}
 };
@@ -76,7 +82,7 @@ inline bool BuildHybridSegPlanHost(const ExtStrInputDev &src,
                                    uint64_t eff_rows, bool strict_ld_ratio_2x,
                                    int32_t device_id, hipStream_t stream,
                                    HybridSegPlanHost &out,
-                                   uint64_t max_ld_entries = (1ULL << 24)) {
+                                   uint64_t max_ld_entries = (1ULL << 25)) {
     out = HybridSegPlanHost(device_id);
     if (eff_rows == 0ULL || !vnative || vnative->num_segs == 0u ||
         vnative->h_segs.size() != vnative->num_segs ||
@@ -115,7 +121,11 @@ inline bool BuildHybridSegPlanHost(const ExtStrInputDev &src,
             if (sl.local_count > out.null_max_rows) out.null_max_rows = sl.local_count;
             continue;
         }
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+        const bool is_dict_fsst_ok =
+            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+             (seg.has_symtable == 0u ||
+              (vnative->d_fsst_syms != nullptr && vnative->d_fsst_slens != nullptr)));
+        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || is_dict_fsst_ok) {
             const uint64_t nent = static_cast<uint64_t>(seg.num_entries);
             const bool ratio_ok = strict_ld_ratio_2x
                                       ? (nent > 0ULL && nent * 2ULL <= sl.local_count)
@@ -126,6 +136,12 @@ inline bool BuildHybridSegPlanHost(const ExtStrInputDev &src,
                 ld_entries_acc += nent;
                 out.h_ld.push_back(sl);
                 if (sl.local_count > out.ld_max_rows) out.ld_max_rows = sl.local_count;
+                if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) out.ld_has_dict_fsst = true;
+                continue;
+            }
+            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                out.h_fsst.push_back(sl);
+                if (sl.local_count > out.fsst_max_rows) out.fsst_max_rows = sl.local_count;
                 continue;
             }
             out.h_uncomp.push_back(sl);
@@ -296,14 +312,90 @@ __device__ __forceinline__ void PackSliceValidBits(uint8_t s_valid[kBlockThreads
     __syncthreads();
 }
 
-__device__ __forceinline__ bool ReadHybridLdEntryWithSegDev(const ExtStrInputDev &src,
-                                                            const VarcharNativeSegDesc &seg,
-                                                            const uint32_t *d_local_weights,
-                                                            uint32_t code,
-                                                            const uint8_t *&ptr_out,
-                                                            uint32_t &len_out) {
+// Single-pass bounded FSST decompressor operating on __shared__ or global symbol table.
+__device__ __forceinline__ bool FsstDecompressBoundedDev(const uint8_t *cptr, uint32_t clen,
+                                                         const uint64_t *sym,
+                                                         const uint8_t *slen, uint8_t *dst,
+                                                         uint32_t cap, uint32_t &out_len) {
+    uint32_t out = 0u;
+    uint32_t i = 0u;
+    while (i < clen) {
+        const uint8_t c = cptr[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                if (out >= cap) return false;
+                dst[out++] = cptr[i + 1u];
+            }
+            i += 2u;
+        } else {
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if (out + L > cap) return false;
+            uint64_t w = sym[c];
+            for (uint32_t k = 0u; k < L; ++k) {
+                dst[out + k] = static_cast<uint8_t>(w & 0xFFu);
+                w >>= 8u;
+            }
+            out += L;
+            i += 1u;
+        }
+    }
+    out_len = out;
+    return true;
+}
+
+__device__ __forceinline__ uint8_t HybridFsstReqLitByteMaskDev(uint8_t ch, const RegexReqLit &req) {
+    uint8_t m = 0u;
+    if (req.icase != 0u) {
+        if (ch == 0xC5u || ch == 0xE2u) return 7u;
+        ch = ReqLitAsciiLower(ch);
+    }
+    if (ch == req.bytes[0]) m |= 1u;
+    if (req.len >= 2u && ch == req.bytes[req.len - 1u]) m |= 2u;
+    if (req.len >= 3u && ch == req.bytes[req.len >> 1u]) m |= 4u;
+    return m;
+}
+
+__device__ __forceinline__ uint8_t HybridFsstComputeSymMaskDev(uint64_t sym_w, uint8_t sym_l,
+                                                               const RegexReqLit &req) {
+    uint8_t m = 0u;
+    const uint32_t L = static_cast<uint32_t>(sym_l);
+    for (uint32_t k = 0u; k < L; ++k) {
+        m |= HybridFsstReqLitByteMaskDev(static_cast<uint8_t>((sym_w >> (k * 8u)) & 0xFFu), req);
+    }
+    return m;
+}
+
+__device__ __forceinline__ bool HybridFsstMayContainReqLitDev(const uint8_t *cptr, uint32_t clen,
+                                                              const uint8_t *s_sym_mask,
+                                                              const RegexReqLit &req) {
+    if (req.len < kRegexReqLitMinLen) return true;
+    const uint8_t need = (req.len >= 3u) ? 7u : 3u;
+    uint8_t seen = 0u;
+    uint32_t i = 0u;
+    while (i < clen) {
+        const uint8_t c = cptr[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                seen |= HybridFsstReqLitByteMaskDev(cptr[i + 1u], req);
+            }
+            i += 2u;
+        } else {
+            seen |= s_sym_mask[c];
+            i += 1u;
+        }
+        if ((seen & need) == need) return true;
+    }
+    return (seen & need) == need;
+}
+
+__device__ __forceinline__ bool ReadHybridLdEntryWithSegExDev(
+    const ExtStrInputDev &src, const VarcharNativeSegDesc &seg, const uint32_t *d_local_weights,
+    uint32_t code, const uint8_t *&ptr_out, uint32_t &len_out, bool &is_fsst_out,
+    uint32_t &fsst_seg_id_out) {
     ptr_out = nullptr;
     len_out = 0u;
+    is_fsst_out = false;
+    fsst_seg_id_out = 0xFFFFFFFFu;
     if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
         return false;
     }
@@ -317,7 +409,41 @@ __device__ __forceinline__ bool ReadHybridLdEntryWithSegDev(const ExtStrInputDev
     if (sp.is_null) return false;
     ptr_out = sp.ptr;
     len_out = sp.len;
+    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u && len_out > 0u &&
+        seg.fsst_seg_id != 0xFFFFFFFFu) {
+        is_fsst_out = true;
+        fsst_seg_id_out = seg.fsst_seg_id;
+    }
     return true;
+}
+
+__device__ __forceinline__ bool ReadHybridLdEntryExDev(
+    const ExtStrInputDev &src, const HybridSegSlice *d_ld, const uint32_t *d_ld_entry_base,
+    const uint32_t *d_local_weights, uint32_t num_ld, uint32_t eid, const uint8_t *&ptr_out,
+    uint32_t &len_out, bool &is_fsst_out, uint32_t &fsst_seg_id_out) {
+    uint32_t lo = 0u;
+    uint32_t hi = num_ld;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (d_ld_entry_base[mid] <= eid) lo = mid;
+        else hi = mid;
+    }
+    const uint32_t code = eid - d_ld_entry_base[lo];
+    const VarcharNativeSegDesc seg = src.d_segs[d_ld[lo].seg_idx];
+    return ReadHybridLdEntryWithSegExDev(src, seg, d_local_weights, code, ptr_out, len_out,
+                                         is_fsst_out, fsst_seg_id_out);
+}
+
+__device__ __forceinline__ bool ReadHybridLdEntryWithSegDev(const ExtStrInputDev &src,
+                                                            const VarcharNativeSegDesc &seg,
+                                                            const uint32_t *d_local_weights,
+                                                            uint32_t code,
+                                                            const uint8_t *&ptr_out,
+                                                            uint32_t &len_out) {
+    bool is_fsst = false;
+    uint32_t fsid = 0xFFFFFFFFu;
+    return ReadHybridLdEntryWithSegExDev(src, seg, d_local_weights, code, ptr_out, len_out,
+                                         is_fsst, fsid);
 }
 
 __device__ __forceinline__ bool ReadHybridLdEntryDev(const ExtStrInputDev &src,
@@ -361,7 +487,7 @@ __global__ void HybridFillNullSlicesKernel(const HybridSegSlice *__restrict__ d_
 // Hybrid Per-Segment I64 Kernels (LocalDict O(|dict|) + SMEM FSST + Uncomp)
 // ---------------------------------------------------------------------------
 
-template <typename EvalOp>
+template <typename EvalOp, bool HasDictFsst = false>
 __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
                                       const HybridSegSlice *__restrict__ d_ld,
                                       const uint32_t *__restrict__ d_ld_entry_base,
@@ -373,8 +499,19 @@ __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
     __shared__ VarcharNativeSegDesc s_seg;
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
+    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
+    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
+    __shared__ uint32_t s_fsst_loaded_seg;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    if constexpr (HasDictFsst) {
+        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
+        __syncthreads();
+    } else {
+        (void)s_fsst_sym;
+        (void)s_fsst_slen;
+        (void)s_fsst_loaded_seg;
+    }
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
          base += gridDim.x * kBlockThreads) {
         __syncthreads();
@@ -397,20 +534,60 @@ __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
             }
         }
         __syncthreads();
+        if constexpr (HasDictFsst) {
+            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
+                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
+                src.d_fsst_slens != nullptr) {
+                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
+                s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
+                s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
+                __syncthreads();
+                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
+                __syncthreads();
+            }
+        }
         const uint32_t eid = base + tid;
         if (eid < total_entries) {
             const uint8_t *ptr = nullptr;
             uint32_t len = 0u;
+            bool is_fsst = false;
+            uint32_t fsid = 0xFFFFFFFFu;
             const bool ok =
                 (s_same_seg != 0u)
-                    ? ReadHybridLdEntryWithSegDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
-                                                  len)
-                    : ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid,
-                                           ptr, len);
+                    ? ReadHybridLdEntryWithSegExDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
+                                                    len, is_fsst, fsid)
+                    : ReadHybridLdEntryExDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld,
+                                             eid, ptr, len, is_fsst, fsid);
             if (ok) {
                 bool u = false;
-                const int64_t v = EvalOp::EvalI64(s_op, ptr, len, u);
-                d_entry_res[eid] = u ? kHybridEntryUnsupI64 : v;
+                bool flong = false;
+                int64_t v = 0LL;
+                if constexpr (HasDictFsst) {
+                    if (is_fsst) {
+                        const uint64_t *sym =
+                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
+                                ? s_fsst_sym
+                                : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
+                        const uint8_t *slen =
+                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
+                                ? s_fsst_slen
+                                : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
+                        uint8_t dec[kFsstStackBufBytes];
+                        uint32_t dl = 0u;
+                        if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec, kFsstStackBufBytes,
+                                                     dl)) {
+                            v = EvalOp::EvalI64(s_op, dec, dl, u);
+                        } else {
+                            flong = true;
+                        }
+                    } else {
+                        v = EvalOp::EvalI64(s_op, ptr, len, u);
+                    }
+                } else {
+                    v = EvalOp::EvalI64(s_op, ptr, len, u);
+                }
+                d_entry_res[eid] = flong ? kHybridEntryFsstLongI64 : (u ? kHybridEntryUnsupI64 : v);
             } else {
                 d_entry_res[eid] = 0LL;
             }
@@ -459,8 +636,11 @@ __global__ void HybridLdBroadcastI64Kernel(ExtStrInputDev src,
                     if (code != 0u && code < s_seg.num_entries) {
                         vf = 1u;
                         const int64_t v = d_entry_res[ebase + code];
-                        if (v < 0LL) {
-                            l_unsup = 1u;
+                        if (v == kHybridEntryFsstLongI64) {
+                            l_unsup |= kHybridErrFsstLong;
+                            dst_i64[out_row] = 0LL;
+                        } else if (v < 0LL) {
+                            l_unsup |= kHybridErrUnsup;
                             dst_i64[out_row] = 0LL;
                         } else {
                             dst_i64[out_row] = v;
@@ -478,7 +658,7 @@ __global__ void HybridLdBroadcastI64Kernel(ExtStrInputDev src,
         }
     }
     if (l_null != 0u) atomicOr(&d_flags[0], 1u);
-    if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
+    if (l_unsup != 0u) atomicOr(&d_flags[1], l_unsup);
 }
 
 template <typename EvalOp>
@@ -1067,7 +1247,7 @@ __global__ void HybridUncompBoolCandidatesKernel(ExtStrInputDev src,
     if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
 }
 
-template <typename EvalOp>
+template <typename EvalOp, bool HasDictFsst = false>
 __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
                                        const HybridSegSlice *__restrict__ d_ld,
                                        const uint32_t *__restrict__ d_ld_entry_base,
@@ -1079,8 +1259,21 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
     __shared__ VarcharNativeSegDesc s_seg;
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
+    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
+    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
+    __shared__ uint8_t s_sym_mask[HasDictFsst ? 256u : 1u];
+    __shared__ uint32_t s_fsst_loaded_seg;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    if constexpr (HasDictFsst) {
+        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
+        __syncthreads();
+    } else {
+        (void)s_fsst_sym;
+        (void)s_fsst_slen;
+        (void)s_sym_mask;
+        (void)s_fsst_loaded_seg;
+    }
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
          base += gridDim.x * kBlockThreads) {
         __syncthreads();
@@ -1103,21 +1296,73 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
             }
         }
         __syncthreads();
+        if constexpr (HasDictFsst) {
+            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
+                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
+                src.d_fsst_slens != nullptr) {
+                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
+                const uint64_t sw = src.d_fsst_syms[fbase + tid];
+                const uint8_t sl = src.d_fsst_slens[fbase + tid];
+                s_fsst_sym[tid] = sw;
+                s_fsst_slen[tid] = sl;
+                s_sym_mask[tid] = (req_lit.len >= kRegexReqLitMinLen)
+                                      ? HybridFsstComputeSymMaskDev(sw, sl, req_lit)
+                                      : 0u;
+                __syncthreads();
+                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
+                __syncthreads();
+            }
+        }
         const uint32_t eid = base + tid;
         if (eid < total_entries) {
             const uint8_t *ptr = nullptr;
             uint32_t len = 0u;
+            bool is_fsst = false;
+            uint32_t fsid = 0xFFFFFFFFu;
             const bool ok =
                 (s_same_seg != 0u)
-                    ? ReadHybridLdEntryWithSegDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
-                                                  len)
-                    : ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid,
-                                           ptr, len);
+                    ? ReadHybridLdEntryWithSegExDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
+                                                    len, is_fsst, fsid)
+                    : ReadHybridLdEntryExDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld,
+                                             eid, ptr, len, is_fsst, fsid);
             if (ok) {
                 bool u = false;
-                const bool hit = ContainsReqLitDev(ptr, len, req_lit) &&
-                                 EvalOp::EvalBool(s_op, ptr, len, u);
-                d_entry_res[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
+                bool flong = false;
+                bool hit = false;
+                if constexpr (HasDictFsst) {
+                    if (is_fsst) {
+                        const bool use_smem_tbl = (s_same_seg != 0u && s_fsst_loaded_seg == fsid);
+                        if (!use_smem_tbl ||
+                            HybridFsstMayContainReqLitDev(ptr, len, s_sym_mask, req_lit)) {
+                            const uint64_t *sym =
+                                use_smem_tbl
+                                    ? s_fsst_sym
+                                    : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
+                            const uint8_t *slen =
+                                use_smem_tbl
+                                    ? s_fsst_slen
+                                    : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
+                            uint8_t dec[kFsstStackBufBytes];
+                            uint32_t dl = 0u;
+                            if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec,
+                                                         kFsstStackBufBytes, dl)) {
+                                hit = ContainsReqLitDev(dec, dl, req_lit) &&
+                                      EvalOp::EvalBool(s_op, dec, dl, u);
+                            } else {
+                                flong = true;
+                            }
+                        }
+                    } else {
+                        hit = ContainsReqLitDev(ptr, len, req_lit) &&
+                              EvalOp::EvalBool(s_op, ptr, len, u);
+                    }
+                } else {
+                    hit = ContainsReqLitDev(ptr, len, req_lit) &&
+                          EvalOp::EvalBool(s_op, ptr, len, u);
+                }
+                d_entry_res[eid] = flong ? kHybridEntryFsstLongBool
+                                         : (u ? kHybridEntryUnsupBool : (hit ? 1u : 0u));
             } else {
                 d_entry_res[eid] = 0u;
             }
@@ -1166,8 +1411,11 @@ __global__ void HybridLdBroadcastBoolKernel(ExtStrInputDev src,
                     if (code != 0u && code < s_seg.num_entries) {
                         vf = 1u;
                         const uint8_t v = d_entry_res[ebase + code];
-                        if (v > 1u) {
-                            l_unsup = 1u;
+                        if (v == kHybridEntryFsstLongBool) {
+                            l_unsup |= kHybridErrFsstLong;
+                            dst_bool[out_row] = 0u;
+                        } else if (v > 1u) {
+                            l_unsup |= kHybridErrUnsup;
                             dst_bool[out_row] = 0u;
                         } else {
                             dst_bool[out_row] = v;
@@ -1185,7 +1433,7 @@ __global__ void HybridLdBroadcastBoolKernel(ExtStrInputDev src,
         }
     }
     if (l_null != 0u) atomicOr(&d_flags[0], 1u);
-    if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
+    if (l_unsup != 0u) atomicOr(&d_flags[1], l_unsup);
 }
 
 template <typename EvalOp>

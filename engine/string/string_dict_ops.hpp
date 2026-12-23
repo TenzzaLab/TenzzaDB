@@ -95,7 +95,7 @@ inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
                                     const std::shared_ptr<GpuVarcharDictCol> &vdict,
                                     uint64_t eff_rows, bool strict_ratio_2x,
                                     int32_t device_id, hipStream_t stream,
-                                    DictPushdownHost &out, bool allow_dict_fsst = false) {
+                                    DictPushdownHost &out, bool allow_dict_fsst = true) {
     out = DictPushdownHost(device_id);
     if (eff_rows == 0ULL) return false;
 
@@ -1479,9 +1479,21 @@ __device__ __forceinline__ int64_t EvalFusedChainI64SpanDev(const FusedChainDevP
     }
 }
 
+__device__ __forceinline__ bool EvalFusedChainBoolExtendedDev(const FusedChainDevParams &pr,
+                                                              const uint8_t *p, uint32_t len,
+                                                              bool &unsup_out);
+template <bool ToUpper>
+__device__ __forceinline__ bool EvalCaseFoldLiteralSpanDev(const uint8_t *s, uint32_t slen,
+                                                           const uint8_t *lit, uint32_t llen,
+                                                           uint8_t mode, bool &unsup_out);
+
 __device__ __forceinline__ bool EvalFusedChainBoolSpanDev(const FusedChainDevParams &pr,
                                                           const uint8_t *p, uint32_t len,
                                                           bool &unsup_out) {
+    if (pr.chain_kind >= TENZZA_STR_CHAIN_TRIM_EQ &&
+        pr.chain_kind <= TENZZA_STR_CHAIN_REPLACE_MATCH) {
+        return EvalFusedChainBoolExtendedDev(pr, p, len, unsup_out);
+    }
     if (pr.trim_side_flags != 0u) {
         uint32_t ro = 0u, rl = 0u;
         tenzza::string::utf8_case::ComputeTrimWsSpan(p, len, (pr.trim_side_flags & 1u) != 0u,
@@ -1491,9 +1503,15 @@ __device__ __forceinline__ bool EvalFusedChainBoolSpanDev(const FusedChainDevPar
     }
     bool hit = false;
     if (pr.chain_kind == TENZZA_STR_CHAIN_LOWER_LIKE) {
-        hit = EvalCaseFoldLikeSpanDev<false>(p, len, pr.d_arg0, pr.arg0_len, unsup_out);
+        hit = (pr.slice_mode == 0u)
+                  ? EvalCaseFoldLikeSpanDev<false>(p, len, pr.d_arg0, pr.arg0_len, unsup_out)
+                  : EvalCaseFoldLiteralSpanDev<false>(p, len, pr.d_arg0, pr.arg0_len, pr.slice_mode,
+                                                      unsup_out);
     } else if (pr.chain_kind == TENZZA_STR_CHAIN_UPPER_LIKE) {
-        hit = EvalCaseFoldLikeSpanDev<true>(p, len, pr.d_arg0, pr.arg0_len, unsup_out);
+        hit = (pr.slice_mode == 0u)
+                  ? EvalCaseFoldLikeSpanDev<true>(p, len, pr.d_arg0, pr.arg0_len, unsup_out)
+                  : EvalCaseFoldLiteralSpanDev<true>(p, len, pr.d_arg0, pr.arg0_len, pr.slice_mode,
+                                                     unsup_out);
     } else {
         unsup_out = true;
         return false;
@@ -1739,92 +1757,12 @@ struct FusedChainHybridOp {
     }
 };
 
-__global__ void FusedChainDictI64Kernel(DictPushdownDev dp, FusedChainDevParams pr,
-                                        int64_t *__restrict__ d_entry_res) {
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            bool u = false;
-            const int64_t v = EvalFusedChainI64SpanDev(pr, ptr, len, u);
-            d_entry_res[eid] = u ? kHybridEntryUnsupI64 : v;
-        } else {
-            d_entry_res[eid] = 0LL;
-        }
-    }
-}
+} // namespace tenzza::string::ext
 
-__global__ void FusedChainDictBoolKernel(DictPushdownDev dp, FusedChainDevParams pr,
-                                         uint8_t *__restrict__ d_entry_res) {
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            bool u = false;
-            const bool hit = EvalFusedChainBoolSpanDev(pr, ptr, len, u);
-            d_entry_res[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
-        } else {
-            d_entry_res[eid] = 0u;
-        }
-    }
-}
+#include "string/string_fused_pred_helpers.hpp"
+#include "string/string_fused_chain_dict_kernels.hpp"
 
-__global__ void FusedChainDictVarcharMeasureKernel(DictPushdownDev dp, FusedChainDevParams pr,
-                                                   uint32_t *__restrict__ d_entry_len,
-                                                   uint8_t *__restrict__ d_entry_err,
-                                                   uint32_t *__restrict__ d_entry_off,
-                                                   unsigned long long *__restrict__ d_total_bytes) {
-    __shared__ uint64_t s_bytes[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint64_t l_bytes = 0ULL;
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            uint32_t olen = 0u;
-            bool unsup = false;
-            bool ovf = false;
-            (void)EvalFusedChainVarcharSpanDev<false>(pr, ptr, len, nullptr, olen, unsup, ovf);
-            const uint8_t err = (unsup ? kHybridErrUnsup : 0u) | (ovf ? kHybridErrOvf : 0u);
-            d_entry_err[eid] = err;
-            d_entry_len[eid] = (err == 0u) ? olen : 0u;
-            if (err == 0u) l_bytes += olen;
-        } else {
-            d_entry_err[eid] = 0u;
-            d_entry_len[eid] = 0u;
-        }
-    }
-    BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
-}
-
-__global__ void FusedChainDictVarcharWriteKernel(DictPushdownDev dp, FusedChainDevParams pr,
-                                                 const uint8_t *__restrict__ d_entry_err,
-                                                 const uint32_t *__restrict__ d_entry_off,
-                                                 uint8_t *__restrict__ d_entry_bytes) {
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
-         eid += gridDim.x * kBlockThreads) {
-        if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
-        const uint32_t e0 = d_entry_off[eid];
-        const uint32_t klen = d_entry_off[eid + 1u] - e0;
-        if (klen == 0u) continue;
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
-        uint32_t olen = 0u;
-        bool unsup = false;
-        bool ovf = false;
-        (void)EvalFusedChainVarcharSpanDev<true>(pr, ptr, len, d_entry_bytes + e0,
-                                                 olen, unsup, ovf, klen);
-    }
-}
+namespace tenzza::string::ext {
 
 template <bool AllowFsst>
 __global__ void FusedChainRowI64Kernel(ExtStrInputDev src, FusedChainDevParams pr,
@@ -2034,7 +1972,8 @@ inline bool IsFusedChainI64Kind(int32_t k) {
 }
 
 inline bool IsFusedChainBoolKind(int32_t k) {
-    return k == TENZZA_STR_CHAIN_LOWER_LIKE || k == TENZZA_STR_CHAIN_UPPER_LIKE;
+    return k == TENZZA_STR_CHAIN_LOWER_LIKE || k == TENZZA_STR_CHAIN_UPPER_LIKE ||
+           (k >= TENZZA_STR_CHAIN_TRIM_EQ && k <= TENZZA_STR_CHAIN_REPLACE_MATCH);
 }
 
 inline bool IsFusedChainVarcharKind(int32_t k) {
@@ -2088,7 +2027,8 @@ inline int32_t EvalFusedStringChainHost(const TenzzaColumnView *src_col,
          (kind >= TENZZA_STR_CHAIN_LENGTH_LOWER_TRIM_CHARS &&
           kind <= TENZZA_STR_CHAIN_STRLEN_LOWER_TRIM_CHARS + 1) ||
          (kind >= TENZZA_STR_CHAIN_LENGTH_TRIM_CHARS_LOWER &&
-          kind <= TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER));
+          kind <= TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER) ||
+         (kind == TENZZA_STR_CHAIN_TRIM_EQ && desc->slice_mode == 1u));
     if (needs_trim_chars) {
         if (!tenzza::string::utf8_case::PrepareTrimCharsHost(desc->arg0_bytes, desc->arg0_len, pr.trim_spec)) {
             return TENZZA_STRING_ERR_UNSUPPORTED_OP;
@@ -2183,8 +2123,14 @@ inline int32_t EvalFusedStringChainHost(const TenzzaColumnView *src_col,
             if (!b_eres.Alloc(static_cast<uint64_t>(dph.dev.total_entries) * sizeof(int64_t))) {
                 return TENZZA_STRING_ERR_DEVICE_ALLOC;
             }
-            FusedChainDictI64Kernel<<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0,
-                                      stream>>>(dph.dev, pr, b_eres.As<int64_t>());
+            if (dph.dev.has_dict_fsst != 0u) {
+                FusedChainDictI64Kernel<true><<<GridBlocksFor(dph.dev.total_entries), kBlockThreads,
+                                                0, stream>>>(dph.dev, pr, b_eres.As<int64_t>());
+            } else {
+                FusedChainDictI64Kernel<false><<<GridBlocksFor(dph.dev.total_entries),
+                                                 kBlockThreads, 0, stream>>>(dph.dev, pr,
+                                                                             b_eres.As<int64_t>());
+            }
             DictBroadcastI64Kernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
                 dph.dev, b_eres.As<int64_t>(), row_count, b_data.As<int64_t>(),
                 b_val.As<uint64_t>(), d_flags);
@@ -2239,8 +2185,15 @@ inline int32_t EvalFusedStringChainHost(const TenzzaColumnView *src_col,
             if (!b_eres.Alloc(static_cast<uint64_t>(dph.dev.total_entries))) {
                 return TENZZA_STRING_ERR_DEVICE_ALLOC;
             }
-            FusedChainDictBoolKernel<<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0,
-                                       stream>>>(dph.dev, pr, b_eres.As<uint8_t>());
+            if (dph.dev.has_dict_fsst != 0u) {
+                FusedChainDictBoolKernel<true><<<GridBlocksFor(dph.dev.total_entries),
+                                                 kBlockThreads, 0, stream>>>(dph.dev, pr,
+                                                                             b_eres.As<uint8_t>());
+            } else {
+                FusedChainDictBoolKernel<false><<<GridBlocksFor(dph.dev.total_entries),
+                                                  kBlockThreads, 0, stream>>>(dph.dev, pr,
+                                                                              b_eres.As<uint8_t>());
+            }
             DictBroadcastBoolKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
                 dph.dev, b_eres.As<uint8_t>(), row_count, b_data.As<uint8_t>(),
                 b_val.As<uint64_t>(), d_flags);
@@ -2298,9 +2251,17 @@ inline int32_t EvalFusedStringChainHost(const TenzzaColumnView *src_col,
                                                          stream)) &&
                     b_escan.Alloc(escan_bytes)) {
                     const uint32_t egrid = GridBlocksFor(n_ent);
-                    FusedChainDictVarcharMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
-                        dph.dev, pr, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
-                        b_eoff.As<uint32_t>(), d_etotal);
+                    if (dph.dev.has_dict_fsst != 0u) {
+                        FusedChainDictVarcharMeasureKernel<true>
+                            <<<egrid, kBlockThreads, 0, stream>>>(
+                                dph.dev, pr, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
+                                b_eoff.As<uint32_t>(), d_etotal);
+                    } else {
+                        FusedChainDictVarcharMeasureKernel<false>
+                            <<<egrid, kBlockThreads, 0, stream>>>(
+                                dph.dev, pr, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
+                                b_eoff.As<uint32_t>(), d_etotal);
+                    }
                     if (!HipFail(hipGetLastError()) &&
                         !HipFail(tenzza::runtime::prim::InclusiveSum(b_escan.ptr, escan_bytes,
                                                              b_elen.As<uint32_t>(),
@@ -2319,10 +2280,17 @@ inline int32_t EvalFusedStringChainHost(const TenzzaColumnView *src_col,
                                     dict_ok = false;
                                 } else {
                                     guard.dirty = true;
-                                    FusedChainDictVarcharWriteKernel
-                                        <<<egrid, kBlockThreads, 0, stream>>>(
-                                            dph.dev, pr, b_eerr.As<uint8_t>(),
-                                            b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                                    if (dph.dev.has_dict_fsst != 0u) {
+                                        FusedChainDictVarcharWriteKernel<true>
+                                            <<<egrid, kBlockThreads, 0, stream>>>(
+                                                dph.dev, pr, b_eerr.As<uint8_t>(),
+                                                b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                                    } else {
+                                        FusedChainDictVarcharWriteKernel<false>
+                                            <<<egrid, kBlockThreads, 0, stream>>>(
+                                                dph.dev, pr, b_eerr.As<uint8_t>(),
+                                                b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                                    }
                                     if (HipFail(hipGetLastError()) ||
                                         HipFail(hipStreamSynchronize(stream))) {
                                         return TENZZA_STRING_ERR_KERNEL_LAUNCH;

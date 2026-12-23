@@ -4,6 +4,7 @@
 // Strict -std=c++11.
 
 #include "planner/gpu_fusion_boundary_planner.hpp"
+#include "planner/func_alias_canonical.hpp"
 
 #include "executor/dag_cte_cache.hpp"
 #include "executor/fragment_executor.hpp"
@@ -487,23 +488,33 @@ bool IsNonVarcharScalarType(const LogicalType &lt) {
 }
 
 bool IsStringRegexJsonOrVectorFuncName(const std::string &raw_name) {
-    const std::string lname = StringUtil::Lower(raw_name);
+    const std::string lname = CanonicalizeDuckDbFuncName(raw_name);
     if (lname.rfind("regexp_", 0u) == 0u || lname.rfind("json_", 0u) == 0u ||
         lname.rfind("list_", 0u) == 0u || lname.rfind("array_", 0u) == 0u ||
         lname.rfind("struct_", 0u) == 0u || lname.rfind("map_", 0u) == 0u ||
-        lname.rfind("str_", 0u) == 0u || lname.rfind("string_", 0u) == 0u) {
+        lname.rfind("str_", 0u) == 0u || lname.rfind("string_", 0u) == 0u ||
+        lname.rfind("parse_", 0u) == 0u || lname.rfind("md5", 0u) == 0u) {
         return true;
     }
     return lname == "like_escape" || lname == "ilike_escape" || lname == "~~" || lname == "!~~" ||
-           lname == "~~*" || lname == "!~~*" || lname == "~~~" || lname == "contains" ||
-           lname == "prefix" || lname == "suffix" || lname == "starts_with" ||
-           lname == "ends_with" || lname == "concat" || lname == "concat_ws" || lname == "||" ||
-           lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase" ||
-           lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim" ||
-           lname == "substr" || lname == "substring" || lname == "left" || lname == "right" ||
-           lname == "replace" || lname == "split_part" || lname == "strpos" || lname == "instr" ||
-           lname == "position" || lname == "strlen" || lname == "length" ||
-           lname == "octet_length" || lname == "char_length" || lname == "character_length";
+           lname == "~~*" || lname == "!~~*" || lname == "~~~" || lname == "!~~~" ||
+           lname == "glob" || lname == "similar_to" || lname == "not_similar_to" ||
+           lname == "contains" || lname == "prefix" || lname == "suffix" ||
+           lname == "concat" || lname == "concat_ws" || lname == "||" ||
+           lname == "lower" || lname == "upper" ||
+           lname == "trim" || lname == "ltrim" || lname == "rtrim" ||
+           lname == "substring" || lname == "left" || lname == "right" ||
+           lname == "replace" || lname == "split_part" || lname == "strpos" ||
+           lname == "strlen" || lname == "length" || lname == "octet_length" ||
+           lname == "length_grapheme" || lname == "left_grapheme" ||
+           lname == "right_grapheme" || lname == "substring_grapheme" ||
+           lname == "sha256" || lname == "hex" || lname == "to_hex" ||
+           lname == "from_hex" || lname == "base64" || lname == "from_base64" ||
+           lname == "bin" || lname == "url_encode" || lname == "url_decode" ||
+           lname == "encode" || lname == "decode" || lname == "printf" ||
+           lname == "format" || lname == "strip_accents" || lname == "strptime" ||
+           lname == "try_strptime" || lname == "dayname" || lname == "monthname" ||
+           lname == "__internal_decompress_string";
 }
 
 struct ScalarDagInspectResult {
@@ -619,7 +630,7 @@ void InspectScalarNonVarcharDag(const Expression &expr,
             return;
         }
         res.has_compute_op = true;
-        const std::string lname = StringUtil::Lower(fn.function.name);
+        const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
         for (size_t i = 0u; i < fn.children.size() && res.valid_non_varchar_dag; ++i) {
             if (!fn.children[i]) {
                 res.valid_non_varchar_dag = false;
@@ -949,15 +960,14 @@ bool TryUnwrapDictUnaryStringArg(const Expression &expr,
     if (fn.children.empty() || !fn.children[0]) {
         return false;
     }
-    const std::string lname = StringUtil::Lower(fn.function.name);
-    if ((lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase" ||
-         lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim" ||
-         lname == "strlen" || lname == "length" || lname == "octet_length" ||
-         lname == "char_length" || lname == "character_length") &&
+    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
+    if ((lname == "lower" || lname == "upper" ||
+         lname == "trim" || lname == "ltrim" || lname == "rtrim" ||
+         lname == "strlen" || lname == "length" || lname == "octet_length") &&
         fn.children.size() == 1u) {
         return TryUnwrapDictUnaryStringArg(*fn.children[0], child, slot_out, depth + 1);
     }
-    if ((lname == "substr" || lname == "substring" || lname == "left") &&
+    if ((lname == "substring" || lname == "left") &&
         (fn.children.size() == 2u || fn.children.size() == 3u)) {
         for (size_t i = 1u; i < fn.children.size(); ++i) {
             if (!fn.children[i] ||
@@ -1069,12 +1079,12 @@ void ClassifyFilterPredDictDemand(const Expression &expr,
     }
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
+        const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
         const bool is_unary_str_pred =
             (lname == "like_escape" || lname == "ilike_escape" || lname == "~~" || lname == "!~~" ||
-             lname == "~~*" || lname == "!~~*" || lname == "~~~" || lname == "contains" ||
-             lname == "prefix" || lname == "suffix" || lname == "starts_with" ||
-             lname == "ends_with" || lname == "regexp_matches");
+             lname == "~~*" || lname == "!~~*" || lname == "~~~" || lname == "!~~~" ||
+             lname == "glob" || lname == "contains" || lname == "prefix" || lname == "suffix" ||
+             lname == "regexp_matches");
         if (is_unary_str_pred && fn.children.size() >= 2u && fn.children[0]) {
             bool rest_const = true;
             for (size_t i = 1u; i < fn.children.size(); ++i) {

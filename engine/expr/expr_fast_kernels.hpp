@@ -1004,6 +1004,8 @@ enum StrftimeTokKind : uint8_t {
     kFmtMinuteUnpad = 32u,  // %-M
     kFmtSecondUnpad = 33u,  // %-S
     kFmtDoyUnpad = 34u,     // %-j
+    kFmtUtcOffset = 35u,    // %z
+    kFmtTzName = 36u,       // %Z
 };
 
 constexpr uint32_t kMaxFmtBytes = 256u;
@@ -1020,6 +1022,10 @@ struct StrftimeProg {
     uint16_t const_width; // >0 iff every token has fixed byte width for years [0000, 9999]
     uint8_t needs_hms;
     uint8_t needs_iso_week;
+    uint8_t temporal_kind; // 0=DATE/TS_US, 1=TIME_US, 2=TS_S, 3=TS_MS, 4=TS_NS
+    uint8_t tz_name_len;
+    int32_t tz_offset_secs;
+    char tz_name[32];
     uint8_t lit_pool[kMaxFmtBytes];
     StrftimeToken tokens[kMaxFmtTokens];
 };
@@ -1105,6 +1111,8 @@ inline bool CompileStrftimeFormat(const char *fmt, uint32_t fmt_len, StrftimePro
             case 'X':
             case 'T': kind = kFmtIsoTime; out.needs_hms = 1u; break;
             case 'c': kind = kFmtIsoDateTime; out.needs_hms = 1u; break;
+            case 'z': kind = kFmtUtcOffset; break;
+            case 'Z': kind = kFmtTzName; break;
             default:
                 return false; // Fail closed on any unsupported specifier
             }
@@ -1261,12 +1269,14 @@ __device__ inline uint32_t FormatTemporalRowDev(const StrftimeProg &prog, bool i
     int inf_kind = 0;
     const int64_t raw_i64 = static_cast<int64_t>(raw_u64);
     const int32_t raw_i32 = static_cast<int32_t>(raw_i64);
-    if (is_date) {
-        if (raw_i32 == INT32_MAX) inf_kind = 1;
-        else if (raw_i32 == -INT32_MAX || raw_i32 == INT32_MIN) inf_kind = -1;
-    } else {
-        if (raw_i64 == INT64_MAX) inf_kind = 1;
-        else if (raw_i64 == -INT64_MAX || raw_i64 == INT64_MIN) inf_kind = -1;
+    if (prog.temporal_kind != 1u) { // TIME_US cannot be infinite
+        if (is_date) {
+            if (raw_i32 == INT32_MAX) inf_kind = 1;
+            else if (raw_i32 == -INT32_MAX || raw_i32 == INT32_MIN) inf_kind = -1;
+        } else {
+            if (raw_i64 == INT64_MAX) inf_kind = 1;
+            else if (raw_i64 == -INT64_MAX || raw_i64 == INT64_MIN) inf_kind = -1;
+        }
     }
     if (inf_kind != 0) {
         if constexpr (kWrite) {
@@ -1277,28 +1287,81 @@ __device__ inline uint32_t FormatTemporalRowDev(const StrftimeProg &prog, bool i
         return (inf_kind < 0) ? 9u : 8u;
     }
 
-    const int64_t days = is_date ? static_cast<int64_t>(raw_i32)
-                                 : tenzza::runtime::semantics::FloorDivI64(raw_i64, tenzza::runtime::semantics::kMicrosPerDay);
+    int64_t days = 0LL;
+    uint32_t hour = 0u;
+    uint32_t minute = 0u;
+    uint32_t second = 0u;
+    uint32_t micros = 0u;
+    uint32_t nanos = 0u;
+    if (prog.temporal_kind == 1u) {
+        days = 0LL;
+        if (prog.needs_hms != 0u) {
+            const int64_t tod_us = tenzza::runtime::semantics::FloorModI64(
+                raw_i64, tenzza::runtime::semantics::kMicrosPerDay);
+            const int64_t tod_sec = tod_us / 1000000LL;
+            micros = static_cast<uint32_t>(tod_us % 1000000LL);
+            nanos = micros * 1000u;
+            hour = static_cast<uint32_t>(tod_sec / 3600LL);
+            const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
+            minute = rem / 60u;
+            second = rem % 60u;
+        }
+    } else if (prog.temporal_kind == 2u) {
+        days = tenzza::runtime::semantics::FloorDivI64(raw_i64, 86400LL);
+        if (prog.needs_hms != 0u) {
+            const int64_t tod_sec = tenzza::runtime::semantics::FloorModI64(raw_i64, 86400LL);
+            hour = static_cast<uint32_t>(tod_sec / 3600LL);
+            const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
+            minute = rem / 60u;
+            second = rem % 60u;
+        }
+    } else if (prog.temporal_kind == 3u) {
+        constexpr int64_t kMsPerDay = 86400000LL;
+        days = tenzza::runtime::semantics::FloorDivI64(raw_i64, kMsPerDay);
+        if (prog.needs_hms != 0u) {
+            const int64_t tod_ms = tenzza::runtime::semantics::FloorModI64(raw_i64, kMsPerDay);
+            const int64_t tod_sec = tod_ms / 1000LL;
+            micros = static_cast<uint32_t>((tod_ms % 1000LL) * 1000LL);
+            nanos = micros * 1000u;
+            hour = static_cast<uint32_t>(tod_sec / 3600LL);
+            const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
+            minute = rem / 60u;
+            second = rem % 60u;
+        }
+    } else if (prog.temporal_kind == 4u) {
+        constexpr int64_t kNsPerDay = 86400000000000LL;
+        days = tenzza::runtime::semantics::FloorDivI64(raw_i64, kNsPerDay);
+        if (prog.needs_hms != 0u) {
+            const int64_t tod_ns = tenzza::runtime::semantics::FloorModI64(raw_i64, kNsPerDay);
+            const int64_t tod_sec = tod_ns / 1000000000LL;
+            nanos = static_cast<uint32_t>(tod_ns % 1000000000LL);
+            micros = nanos / 1000u;
+            hour = static_cast<uint32_t>(tod_sec / 3600LL);
+            const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
+            minute = rem / 60u;
+            second = rem % 60u;
+        }
+    } else {
+        days = is_date ? static_cast<int64_t>(raw_i32)
+                       : tenzza::runtime::semantics::FloorDivI64(
+                             raw_i64, tenzza::runtime::semantics::kMicrosPerDay);
+        if (!is_date && prog.needs_hms != 0u) {
+            const int64_t tod_us = tenzza::runtime::semantics::FloorModI64(
+                raw_i64, tenzza::runtime::semantics::kMicrosPerDay);
+            const int64_t tod_sec = tod_us / 1000000LL;
+            micros = static_cast<uint32_t>(tod_us % 1000000LL);
+            nanos = micros * 1000u;
+            hour = static_cast<uint32_t>(tod_sec / 3600LL);
+            const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
+            minute = rem / 60u;
+            second = rem % 60u;
+        }
+    }
     const tenzza::runtime::semantics::CivilDateYMD c = tenzza::runtime::semantics::CivilFromDays(days);
     const int32_t dow_sun0 = static_cast<int32_t>(tenzza::runtime::semantics::FloorModI64(days + 4LL, 7LL));
     const int32_t dow_mon1 = (dow_sun0 == 0) ? 7 : dow_sun0;
     const uint32_t doy =
         static_cast<uint32_t>(days - tenzza::runtime::semantics::DaysFromCivil(c.year, 1, 1) + 1LL);
-
-    uint32_t hour = 0u;
-    uint32_t minute = 0u;
-    uint32_t second = 0u;
-    uint32_t micros = 0u;
-    if (!is_date && prog.needs_hms != 0u) {
-        const int64_t tod_us =
-            tenzza::runtime::semantics::FloorModI64(raw_i64, tenzza::runtime::semantics::kMicrosPerDay);
-        const int64_t tod_sec = tod_us / 1000000LL;
-        micros = static_cast<uint32_t>(tod_us % 1000000LL);
-        hour = static_cast<uint32_t>(tod_sec / 3600LL);
-        const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
-        minute = rem / 60u;
-        second = rem % 60u;
-    }
     const uint32_t hour12 = ((hour % 12u) == 0u) ? 12u : (hour % 12u);
     const uint32_t abs_year2 = static_cast<uint32_t>((c.year < 0LL ? -c.year : c.year) % 100LL);
     const uint32_t week_mon = (doy + 7u - static_cast<uint32_t>(dow_mon1)) / 7u;
@@ -1410,10 +1473,8 @@ __device__ inline uint32_t FormatTemporalRowDev(const StrftimeProg &prog, bool i
             break;
         case kFmtNanos:
             if constexpr (kWrite) {
-                Write6DigitsDev(dst_ptr, pos, micros);
-                dst_ptr[pos++] = static_cast<uint8_t>('0');
-                dst_ptr[pos++] = static_cast<uint8_t>('0');
-                dst_ptr[pos++] = static_cast<uint8_t>('0');
+                Write6DigitsDev(dst_ptr, pos, nanos / 1000u);
+                Write3DigitsDev(dst_ptr, pos, nanos % 1000u);
             } else {
                 pos += 9u;
             }
@@ -1508,6 +1569,38 @@ __device__ inline uint32_t FormatTemporalRowDev(const StrftimeProg &prog, bool i
         case kFmtDoyUnpad:
             if constexpr (kWrite) WriteUnpadU32Dev(dst_ptr, pos, doy);
             else pos += UnpadU32LenDev(doy);
+            break;
+        case kFmtUtcOffset: {
+            const int32_t off = prog.tz_offset_secs;
+            const bool neg = (off < 0);
+            const uint32_t aoff = static_cast<uint32_t>(neg ? -off : off);
+            const uint32_t hh = aoff / 3600u;
+            const uint32_t mm = (aoff % 3600u) / 60u;
+            const uint32_t ss = aoff % 60u;
+            if constexpr (kWrite) {
+                dst_ptr[pos++] = neg ? '-' : '+';
+                Write2DigitsDev(dst_ptr, pos, hh);
+                if (mm != 0u || ss != 0u) {
+                    dst_ptr[pos++] = ':';
+                    Write2DigitsDev(dst_ptr, pos, mm);
+                }
+                if (ss != 0u) {
+                    dst_ptr[pos++] = ':';
+                    Write2DigitsDev(dst_ptr, pos, ss);
+                }
+            } else {
+                pos += ss != 0u ? 9u : (mm != 0u ? 6u : 3u);
+            }
+            break;
+        }
+        case kFmtTzName:
+            if constexpr (kWrite) {
+                for (uint32_t j = 0u; j < prog.tz_name_len; ++j) {
+                    dst_ptr[pos++] = static_cast<uint8_t>(prog.tz_name[j]);
+                }
+            } else {
+                pos += prog.tz_name_len;
+            }
             break;
         default:
             break;

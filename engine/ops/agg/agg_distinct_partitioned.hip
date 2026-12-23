@@ -1064,7 +1064,12 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         bool ld_ok = true;
         for (uint32_t s = 0u; s < vn->num_segs; ++s) {
             const auto &seg = vn->h_segs[s];
-            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+            const bool is_dict_seg =
+                (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
+                (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                 (seg.has_symtable == 0u ||
+                  (vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)));
+            if (is_dict_seg) {
                 if (total_ld > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) { ld_ok = false; break; }
                 total_ld += static_cast<uint64_t>(seg.num_entries);
             } else non_ld_rows += static_cast<uint64_t>(seg.row_count);

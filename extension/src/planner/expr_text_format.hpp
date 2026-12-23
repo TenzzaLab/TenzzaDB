@@ -26,6 +26,8 @@ inline bool ResolveTextFormat(const LogicalType &type, TenzzaTextFormat &format)
         format.precision = DecimalType::GetWidth(type);
         format.scale = DecimalType::GetScale(type);
         break;
+    case LogicalTypeId::FLOAT: format.domain = TENZZA_TEXT_FLOAT32; break;
+    case LogicalTypeId::DOUBLE: format.domain = TENZZA_TEXT_FLOAT64; break;
     case LogicalTypeId::HUGEINT: format.domain = TENZZA_TEXT_HUGEINT; break;
     case LogicalTypeId::UHUGEINT: format.domain = TENZZA_TEXT_BIASED_UHUGEINT; break;
     case LogicalTypeId::UUID: format.domain = TENZZA_TEXT_UUID; break;
@@ -39,6 +41,20 @@ inline bool ResolveTextFormat(const LogicalType &type, TenzzaTextFormat &format)
     default: return false;
     }
     return true;
+}
+
+inline bool ResolveTextFormatWithTz(const LogicalType &type, int32_t tz_offset_min,
+                                    TenzzaTextFormat &format) {
+    if (ResolveTextFormat(type, format)) return true;
+    if (type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+        format = TenzzaTextFormat();
+        format.domain = TENZZA_TEXT_TIMESTAMPTZ_US;
+        const uint16_t enc = static_cast<uint16_t>(tz_offset_min + 1000);
+        format.precision = static_cast<uint8_t>(enc & 0xFFu);
+        format.scale = static_cast<uint8_t>((enc >> 8u) & 0xFFu);
+        return true;
+    }
+    return false;
 }
 
 } // namespace tenzza

@@ -1368,11 +1368,9 @@ __global__ void DynamicAsciiUnicodeKernel(ExtStrInputDev src, uint8_t is_unicode
                         uint32_t cplen = 1u;
                         if (DecodeUtf8CpStrictDev(head, 0u, hlen, cp, cplen)) {
                             dst_i32[row] = static_cast<int32_t>(cp);
-                        } else if (is_unicode) {
-                            dst_i32[row] = -1;
                         } else {
-                            l_err |= kExtFlagUnsup;
-                            dst_i32[row] = 0;
+                            // Matches DuckDB ascii.cpp & unicode.cpp (UTF8ToCodepoint -> -1 on invalid UTF-8).
+                            dst_i32[row] = -1;
                         }
                     }
                 }

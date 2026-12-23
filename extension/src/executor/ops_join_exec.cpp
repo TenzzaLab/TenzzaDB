@@ -451,6 +451,719 @@ bool NormalizeJoinOrderExprAndCollect(unique_ptr<Expression> &expr_ptr, const Ex
     return ok;
 }
 
+// Pure GPU post-filter helpers for complex non-inline residual predicates on
+// LEFT / RIGHT / FULL / SEMI / ANTI / RIGHT_SEMI / RIGHT_ANTI / MARK / SINGLE joins.
+DeviceColumn EvalBoolNotOnGpu(ExecRuntimeState &state, const DeviceColumn &bcol) {
+    TenzzaExprProgramDesc p;
+    std::memset(&p, 0, sizeof(p));
+    p.num_instructions = 2u;
+    p.output_reg = 1u;
+    p.output_dtype = TENZZA_DTYPE_BOOL;
+    p.num_inputs = 1u;
+    p.max_live_regs = 2u;
+    SetJoinInstr(p.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
+    SetJoinInstr(p.instructions[1], TENZZA_EOP_NOT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
+    std::vector<const DeviceColumn *> ins(1u, &bcol);
+    return RunCompiledProgramOnGpu(state, p, ins, LogicalType::BOOLEAN);
+}
+
+DeviceColumn EvalBoolBinOpOnGpu(ExecRuntimeState &state, uint8_t opcode, const DeviceColumn &a,
+                                const DeviceColumn &b) {
+    TenzzaExprProgramDesc p;
+    std::memset(&p, 0, sizeof(p));
+    p.num_instructions = 3u;
+    p.output_reg = 2u;
+    p.output_dtype = TENZZA_DTYPE_BOOL;
+    p.num_inputs = 2u;
+    p.max_live_regs = 3u;
+    SetJoinInstr(p.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
+    SetJoinInstr(p.instructions[1], TENZZA_EOP_COLUMN, 1u, 1u, 0u, 0u, TENZZA_DTYPE_BOOL);
+    SetJoinInstr(p.instructions[2], opcode, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
+    std::vector<const DeviceColumn *> ins(2u);
+    ins[0] = &a;
+    ins[1] = &b;
+    return RunCompiledProgramOnGpu(state, p, ins, LogicalType::BOOLEAN);
+}
+
+DeviceColumn EvalIsNullBoolOnGpu(ExecRuntimeState &state, const DeviceColumn &col) {
+    DeviceColumn src = ShareColumn(col);
+    if (!src.IsNativeNested() && (src.IsStoreRef() || src.IsTransientDict())) {
+        EnsureFlatOnGpu(src, state.device_id);
+    }
+    if (!src.has_nulls || src.ValidBitsPtr() == nullptr) {
+        return MakeConstantColumnOnGpu(Value::BOOLEAN(false), LogicalType::BOOLEAN, src.row_count,
+                                       state.device_id);
+    }
+    TenzzaExprProgramDesc p;
+    std::memset(&p, 0, sizeof(p));
+    p.num_instructions = 2u;
+    p.output_reg = 1u;
+    p.output_dtype = TENZZA_DTYPE_BOOL;
+    p.num_inputs = 1u;
+    p.max_live_regs = 2u;
+    if (src.dtype == TENZZA_DTYPE_I128) {
+        p.flags |= TENZZA_EXPR_PROG_FLAG_USES_INT128;
+    }
+    SetJoinInstr(p.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u,
+                 static_cast<uint8_t>(src.dtype));
+    SetJoinInstr(p.instructions[1], TENZZA_EOP_IS_NULL, 1u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
+    std::vector<const DeviceColumn *> ins(1u, &src);
+    return RunCompiledProgramOnGpu(state, p, ins, LogicalType::BOOLEAN);
+}
+
+// Builds an all-valid BOOL column of length `num_rows` where row r is true iff r appears in
+// `d_ids_i32[0..count-1]`.
+DeviceColumn BuildPresenceFlagsOnGpu(ExecRuntimeState &state, const int32_t *d_ids_i32,
+                                     uint64_t count, uint64_t num_rows) {
+    if (num_rows == 0ULL) {
+        return AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, 0ULL, 0ULL, false,
+                                    state.device_id);
+    }
+    if (count == 0ULL || d_ids_i32 == nullptr) {
+        return MakeConstantColumnOnGpu(Value::BOOLEAN(false), LogicalType::BOOLEAN, num_rows,
+                                       state.device_id);
+    }
+    DeviceColumn ones_bool = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN,
+                                                     count, state.device_id);
+    DeviceColumn out_flags;
+    if (TryScatterBoolMaskOnGpu(ones_bool, reinterpret_cast<const uint32_t *>(d_ids_i32), count,
+                                num_rows, state.device_id, out_flags)) {
+        state.RecordKernelLaunch(1ULL);
+        return out_flags;
+    }
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    DeviceColumn hist = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, num_rows,
+                                             0ULL, false, state.device_id);
+    CheckPrimStatus(papi.device_memset(hist.data.Data(), 0, num_rows * sizeof(uint32_t),
+                                       state.device_id),
+                    "JoinPostFilter:zero_presence_hist");
+    TenzzaColumnView hview = hist.MakeMutableView();
+    CheckPrimStatus(papi.histogram_scatter(reinterpret_cast<const uint32_t *>(d_ids_i32), nullptr,
+                                           count, static_cast<uint32_t>(num_rows), &hview,
+                                           state.device_id),
+                    "JoinPostFilter:presence_hist");
+    state.RecordKernelLaunch(1ULL);
+    TenzzaExprProgramDesc p;
+    std::memset(&p, 0, sizeof(p));
+    p.num_instructions = 3u;
+    p.output_reg = 2u;
+    p.output_dtype = TENZZA_DTYPE_BOOL;
+    p.num_inputs = 1u;
+    p.max_live_regs = 3u;
+    SetJoinInstr(p.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
+    SetJoinInstr(p.instructions[1], TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_U32, 0LL);
+    SetJoinInstr(p.instructions[2], TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
+    std::vector<const DeviceColumn *> ins(1u, &hist);
+    return RunCompiledProgramOnGpu(state, p, ins, LogicalType::BOOLEAN);
+}
+
+void SelectRowsByBoolAndMaskOnGpu(ExecRuntimeState &state, const DeviceColumn &flags_bool,
+                                  bool invert_flags, const uint64_t *opt_bitmask_or_null,
+                                  uint64_t num_rows, DeviceBuffer &d_out_ids,
+                                  uint64_t &out_count) {
+    out_count = 0ULL;
+    if (num_rows == 0ULL) {
+        return;
+    }
+    DeviceColumn eff = invert_flags ? EvalBoolNotOnGpu(state, flags_bool) : ShareColumn(flags_bool);
+    EnsureFlatOnGpu(eff, state.device_id);
+    d_out_ids.Allocate(num_rows * sizeof(int32_t), state.device_id);
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    CheckPrimStatus(papi.select_nonzero(eff.data.As<uint8_t>(), opt_bitmask_or_null, num_rows,
+                                        d_out_ids.As<uint32_t>(), &out_count, state.device_id),
+                    "JoinPostFilter:select_rows");
+    state.RecordKernelLaunch(1ULL);
+}
+
+DeviceBuffer GatherI32BufferOnGpu(ExecRuntimeState &state, const int32_t *d_src_ids,
+                                  uint64_t src_rows, const int32_t *d_sel_ids, uint64_t sel_rows) {
+    DeviceBuffer out;
+    if (sel_rows == 0ULL) {
+        return out;
+    }
+    out.Allocate(sel_rows * sizeof(int32_t), state.device_id);
+    TenzzaColumnView sv, dv;
+    std::memset(&sv, 0, sizeof(sv));
+    std::memset(&dv, 0, sizeof(dv));
+    sv.d_data = const_cast<void *>(static_cast<const void *>(d_src_ids));
+    sv.row_count = src_rows;
+    sv.dtype = TENZZA_DTYPE_I32;
+    sv.storage_kind = TENZZA_STORAGE_FLAT;
+    dv.d_data = out.Data();
+    dv.row_count = sel_rows;
+    dv.dtype = TENZZA_DTYPE_I32;
+    dv.storage_kind = TENZZA_STORAGE_FLAT;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    CheckPrimStatus(papi.gather(&sv, d_sel_ids, sel_rows, 0u, &dv, state.device_id),
+                    "JoinPostFilter:gather_i32");
+    state.RecordKernelLaunch(1ULL);
+    return out;
+}
+
+DeviceBuffer ConcatTwoI32BuffersOnGpu(ExecRuntimeState &state, const DeviceBuffer &a, uint64_t na,
+                                      const DeviceBuffer &b, uint64_t nb) {
+    if (na == 0ULL) return (nb > 0ULL) ? b.Share() : DeviceBuffer();
+    if (nb == 0ULL) return a.Share();
+    DeviceBuffer out((na + nb) * sizeof(int32_t), state.device_id);
+    TenzzaColumnView lv, rv, dv;
+    std::memset(&lv, 0, sizeof(lv));
+    std::memset(&rv, 0, sizeof(rv));
+    std::memset(&dv, 0, sizeof(dv));
+    lv.d_data = a.Data();
+    lv.row_count = na;
+    lv.dtype = TENZZA_DTYPE_I32;
+    lv.storage_kind = TENZZA_STORAGE_FLAT;
+    rv.d_data = b.Data();
+    rv.row_count = nb;
+    rv.dtype = TENZZA_DTYPE_I32;
+    rv.storage_kind = TENZZA_STORAGE_FLAT;
+    dv.d_data = out.Data();
+    dv.row_count = na + nb;
+    dv.dtype = TENZZA_DTYPE_I32;
+    dv.storage_kind = TENZZA_STORAGE_FLAT;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    CheckPrimStatus(papi.elementwise_where(TENZZA_EW_CAT, nullptr, &lv, &rv, 0LL, 0LL, &dv,
+                                           state.device_id),
+                    "JoinPostFilter:cat_i32");
+    state.RecordKernelLaunch(1ULL);
+    return out;
+}
+
+// Evaluates exact SQL 3VL NULL-key pairs for unresolved MARK join rows when any non-NDF join
+// condition key contains NULLs on either side.
+void MarkNullKeyCandidatesOnGpu(ExecRuntimeState &state, const ExecNode &node,
+                                const DeviceTable &lhs_table, const DeviceTable &rhs_table,
+                                const std::vector<DeviceColumn> &extra_probe_keys,
+                                const std::vector<DeviceColumn> &extra_build_keys,
+                                const std::vector<TenzzaJoinKeySpec> &key_specs,
+                                const LateProbePayloadOverride *late_override,
+                                const DeviceColumn &has_true, DeviceColumn &has_null) {
+    const uint64_t lhs_rows = lhs_table.row_count;
+    const uint64_t rhs_rows = rhs_table.row_count;
+    if (lhs_rows == 0ULL || rhs_rows == 0ULL || key_specs.empty()) {
+        return;
+    }
+    bool any_non_ndf_null_p = false;
+    bool any_non_ndf_null_b = false;
+    DeviceColumn p_has_null_key;
+    DeviceColumn b_has_null_key;
+    for (size_t k = 0u; k < key_specs.size(); ++k) {
+        if (key_specs[k].is_not_distinct_from != 0u) continue;
+        if (k < extra_probe_keys.size() && extra_probe_keys[k].has_nulls) {
+            DeviceColumn kn = EvalIsNullBoolOnGpu(state, extra_probe_keys[k]);
+            p_has_null_key = any_non_ndf_null_p
+                                 ? EvalBoolBinOpOnGpu(state, TENZZA_EOP_OR, p_has_null_key, kn)
+                                 : std::move(kn);
+            any_non_ndf_null_p = true;
+        }
+        if (k < extra_build_keys.size() && extra_build_keys[k].has_nulls) {
+            DeviceColumn kn = EvalIsNullBoolOnGpu(state, extra_build_keys[k]);
+            b_has_null_key = any_non_ndf_null_b
+                                 ? EvalBoolBinOpOnGpu(state, TENZZA_EOP_OR, b_has_null_key, kn)
+                                 : std::move(kn);
+            any_non_ndf_null_b = true;
+        }
+    }
+    if (!any_non_ndf_null_p && !any_non_ndf_null_b) {
+        return;
+    }
+
+    // Build exact 3VL combined expression: cond_0 AND ... AND cond_{K-1} AND *node.join_predicate.
+    unique_ptr<BoundConjunctionExpression> full_conj =
+        make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+    for (size_t k = 0u; k < node.join_conditions.size(); ++k) {
+        full_conj->children.push_back(make_uniq<BoundComparisonExpression>(
+            node.join_conditions[k].comparison, node.join_conditions[k].left->Copy(),
+            node.join_conditions[k].right->Copy()));
+    }
+    full_conj->children.push_back(node.join_predicate->Copy());
+    std::unordered_set<uint64_t> conj_used;
+    const bool have_binds = CollectJoinColRefBindings(*full_conj, conj_used);
+
+    const uint64_t *lhs_fmask =
+        lhs_table.has_filter_bitmask ? lhs_table.filter_bitmask.As<uint64_t>() : nullptr;
+    DeviceColumn resolved = EvalBoolBinOpOnGpu(state, TENZZA_EOP_OR, has_true, has_null);
+    DeviceColumn unresolved = EvalBoolNotOnGpu(state, resolved);
+
+    auto eval_pair_grid = [&](const int32_t *d_p_subset, uint64_t n_p,
+                              const int32_t *d_b_subset_or_null, uint64_t n_b) {
+        if (n_p == 0ULL || n_b == 0ULL) return;
+        const uint64_t kMaxBatchPairs = 2097152ULL;
+        const uint64_t chunk_p = std::max<uint64_t>(1ULL, kMaxBatchPairs / n_b);
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+
+        for (uint64_t p_off = 0ULL; p_off < n_p; p_off += chunk_p) {
+            CheckQueryCancelled(state.exec_ctx.client);
+            const uint64_t cur_p = std::min<uint64_t>(chunk_p, n_p - p_off);
+            const uint64_t pairs = cur_p * n_b;
+            DeviceColumn seq = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, pairs,
+                                                    0ULL, false, state.device_id);
+            seq.data = MakeArangeI32OnGpu(0LL, pairs, state.device_id);
+            TenzzaExprProgramDesc divp, modp;
+            std::memset(&divp, 0, sizeof(divp));
+            std::memset(&modp, 0, sizeof(modp));
+            divp.num_instructions = 3u; divp.output_reg = 2u; divp.output_dtype = TENZZA_DTYPE_I32;
+            divp.num_inputs = 1u; divp.max_live_regs = 3u;
+            SetJoinInstr(divp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
+            SetJoinInstr(divp.instructions[1], TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_I32,
+                         static_cast<int64_t>(n_b));
+            SetJoinInstr(divp.instructions[2], TENZZA_EOP_INT_DIV, 2u, 0u, 1u, 0u, TENZZA_DTYPE_I32);
+            modp = divp;
+            SetJoinInstr(modp.instructions[2], TENZZA_EOP_MOD, 2u, 0u, 1u, 0u, TENZZA_DTYPE_I32);
+            std::vector<const DeviceColumn *> sins(1u, &seq);
+            DeviceColumn local_p = RunCompiledProgramOnGpu(state, divp, sins, LogicalType::INTEGER);
+            DeviceColumn local_b = RunCompiledProgramOnGpu(state, modp, sins, LogicalType::INTEGER);
+            if (p_off > 0ULL) {
+                TenzzaExprProgramDesc addp;
+                std::memset(&addp, 0, sizeof(addp));
+                addp.num_instructions = 3u; addp.output_reg = 2u; addp.output_dtype = TENZZA_DTYPE_I32;
+                addp.num_inputs = 1u; addp.max_live_regs = 3u;
+                SetJoinInstr(addp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
+                SetJoinInstr(addp.instructions[1], TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_I32,
+                             static_cast<int64_t>(p_off));
+                SetJoinInstr(addp.instructions[2], TENZZA_EOP_ADD, 2u, 0u, 1u, 0u, TENZZA_DTYPE_I32);
+                std::vector<const DeviceColumn *> ains(1u, &local_p);
+                local_p = RunCompiledProgramOnGpu(state, addp, ains, LogicalType::INTEGER);
+            }
+            DeviceBuffer pair_p_ids =
+                GatherI32BufferOnGpu(state, d_p_subset, n_p, local_p.data.As<int32_t>(), pairs);
+            DeviceBuffer pair_b_ids;
+            const int32_t *b_ptr = local_b.data.As<int32_t>();
+            if (d_b_subset_or_null != nullptr) {
+                pair_b_ids = GatherI32BufferOnGpu(state, d_b_subset_or_null, n_b, b_ptr, pairs);
+                b_ptr = pair_b_ids.As<int32_t>();
+            }
+            const DeviceTable *eff_l = &lhs_table;
+            const DeviceTable *eff_r = &rhs_table;
+            const int32_t *eff_p_ptr = pair_p_ids.As<int32_t>();
+            const int32_t *eff_b_ptr = b_ptr;
+            DeviceBuffer map_l, map_r;
+            if (late_override != nullptr && late_override->orig_lhs != nullptr &&
+                late_override->d_lhs_orig_ids != nullptr) {
+                eff_l = late_override->orig_lhs;
+                map_l = MapCompactedJoinRowIdsOnGpu(state, *late_override->d_lhs_orig_ids,
+                                                    late_override->lhs_compacted_rows, eff_p_ptr,
+                                                    pairs, false);
+                eff_p_ptr = map_l.As<int32_t>();
+            }
+            if (late_override != nullptr && late_override->orig_rhs != nullptr &&
+                late_override->d_rhs_orig_ids != nullptr) {
+                eff_r = late_override->orig_rhs;
+                map_r = MapCompactedJoinRowIdsOnGpu(state, *late_override->d_rhs_orig_ids,
+                                                    late_override->rhs_compacted_rows, eff_b_ptr,
+                                                    pairs, false);
+                eff_b_ptr = map_r.As<int32_t>();
+            }
+            DeviceTable pair_tbl;
+            pair_tbl.row_count = pairs;
+            pair_tbl.device_id = state.device_id;
+            for (size_t c = 0u; c < eff_l->columns.size(); ++c) {
+                if (!have_binds || (c < eff_l->bindings.size() &&
+                                    conj_used.count(PackBindingKey(eff_l->bindings[c])))) {
+                    pair_tbl.bindings.push_back(eff_l->bindings[c]);
+                    pair_tbl.columns.push_back(GatherColumn(
+                        eff_l->columns[c], eff_p_ptr, pairs, false, state.device_id));
+                }
+            }
+            for (size_t c = 0u; c < eff_r->columns.size(); ++c) {
+                if (!have_binds || (c < eff_r->bindings.size() &&
+                                    conj_used.count(PackBindingKey(eff_r->bindings[c])))) {
+                    pair_tbl.bindings.push_back(eff_r->bindings[c]);
+                    pair_tbl.columns.push_back(GatherColumn(
+                        eff_r->columns[c], eff_b_ptr, pairs, false, state.device_id));
+                }
+            }
+            DeviceColumn c_bool = EvaluateExprOnGpu(state, pair_tbl, *full_conj,
+                                                    ExprLoweringSite::PROJECTION);
+            DeviceColumn c_is_null = EvalIsNullBoolOnGpu(state, c_bool);
+            EnsureFlatOnGpu(c_is_null, state.device_id);
+            DeviceBuffer d_sel(pairs * sizeof(uint32_t), state.device_id);
+            uint64_t null_hits = 0ULL;
+            CheckPrimStatus(papi.select_nonzero(c_is_null.data.As<uint8_t>(), nullptr, pairs,
+                                                d_sel.As<uint32_t>(), &null_hits, state.device_id),
+                            "JoinPostFilter:mark_null_key_select");
+            state.RecordKernelLaunch(1ULL);
+            if (null_hits > 0ULL) {
+                DeviceBuffer hit_p = GatherI32BufferOnGpu(
+                    state, pair_p_ids.As<int32_t>(), pairs, d_sel.As<int32_t>(), null_hits);
+                DeviceColumn more_null =
+                    BuildPresenceFlagsOnGpu(state, hit_p.As<int32_t>(), null_hits, lhs_rows);
+                has_null = EvalBoolBinOpOnGpu(state, TENZZA_EOP_OR, has_null, more_null);
+            }
+        }
+    };
+
+    if (any_non_ndf_null_p) {
+        DeviceColumn unres_p_null =
+            EvalBoolBinOpOnGpu(state, TENZZA_EOP_AND, unresolved, p_has_null_key);
+        DeviceBuffer d_p_null;
+        uint64_t n_p_null = 0ULL;
+        SelectRowsByBoolAndMaskOnGpu(state, unres_p_null, false, lhs_fmask, lhs_rows, d_p_null,
+                                     n_p_null);
+        eval_pair_grid(d_p_null.As<int32_t>(), n_p_null, nullptr, rhs_rows);
+    }
+    if (any_non_ndf_null_b) {
+        DeviceBuffer d_b_null;
+        uint64_t n_b_null = 0ULL;
+        SelectRowsByBoolAndMaskOnGpu(state, b_has_null_key, false, nullptr, rhs_rows, d_b_null,
+                                     n_b_null);
+        if (n_b_null > 0ULL) {
+            DeviceColumn unres_p_nn =
+                any_non_ndf_null_p
+                    ? EvalBoolBinOpOnGpu(state, TENZZA_EOP_AND, unresolved,
+                                         EvalBoolNotOnGpu(state, p_has_null_key))
+                    : ShareColumn(unresolved);
+            DeviceBuffer d_p_nn;
+            uint64_t n_p_nn = 0ULL;
+            SelectRowsByBoolAndMaskOnGpu(state, unres_p_nn, false, lhs_fmask, lhs_rows, d_p_nn,
+                                         n_p_nn);
+            eval_pair_grid(d_p_nn.As<int32_t>(), n_p_nn, d_b_null.As<int32_t>(), n_b_null);
+        }
+    }
+}
+
+DeviceTable FinishPostFilterNonInnerJoinOnGpu(
+    ExecRuntimeState &state, const ExecNode &node, TenzzaJoinKind join_kind, bool flipped_sides,
+    const DeviceTable &lhs_table, const DeviceTable &rhs_table,
+    const std::vector<DeviceColumn> &extra_probe_keys,
+    const std::vector<DeviceColumn> &extra_build_keys,
+    const std::vector<TenzzaJoinKeySpec> &key_specs,
+    const LateProbePayloadOverride *late_override, const DeviceBuffer &d_cand_probe_ids,
+    const DeviceBuffer &d_cand_build_ids, uint64_t cand_n) {
+    CheckQueryCancelled(state.exec_ctx.client);
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    const DeviceTable &probe_src = flipped_sides ? rhs_table : lhs_table;
+    const DeviceTable &build_src = flipped_sides ? lhs_table : rhs_table;
+    const uint64_t probe_rows = probe_src.row_count;
+    const uint64_t build_rows = build_src.row_count;
+    const uint64_t *probe_fmask =
+        probe_src.has_filter_bitmask ? probe_src.filter_bitmask.As<uint64_t>() : nullptr;
+
+    // 1. Evaluate complex residual predicate on candidate (probe, build) pairs on GPU.
+    DeviceBuffer d_true_probe_ids;
+    DeviceBuffer d_true_build_ids;
+    uint64_t true_n = 0ULL;
+    DeviceBuffer d_null_probe_ids;
+    uint64_t null_n = 0ULL;
+
+    if (cand_n > 0ULL) {
+        const DeviceTable *pred_lhs_tbl = &lhs_table;
+        const DeviceTable *pred_rhs_tbl = &rhs_table;
+        const int32_t *cand_lhs_ptr =
+            flipped_sides ? d_cand_build_ids.As<int32_t>() : d_cand_probe_ids.As<int32_t>();
+        const int32_t *cand_rhs_ptr =
+            flipped_sides ? d_cand_probe_ids.As<int32_t>() : d_cand_build_ids.As<int32_t>();
+        DeviceBuffer mapped_pred_lhs, mapped_pred_rhs;
+        if (late_override != nullptr && late_override->orig_lhs != nullptr &&
+            late_override->d_lhs_orig_ids != nullptr) {
+            pred_lhs_tbl = late_override->orig_lhs;
+            mapped_pred_lhs = MapCompactedJoinRowIdsOnGpu(
+                state, *late_override->d_lhs_orig_ids, late_override->lhs_compacted_rows,
+                cand_lhs_ptr, cand_n, false);
+            cand_lhs_ptr = mapped_pred_lhs.As<int32_t>();
+        }
+        if (late_override != nullptr && late_override->orig_rhs != nullptr &&
+            late_override->d_rhs_orig_ids != nullptr) {
+            pred_rhs_tbl = late_override->orig_rhs;
+            mapped_pred_rhs = MapCompactedJoinRowIdsOnGpu(
+                state, *late_override->d_rhs_orig_ids, late_override->rhs_compacted_rows,
+                cand_rhs_ptr, cand_n, false);
+            cand_rhs_ptr = mapped_pred_rhs.As<int32_t>();
+        }
+
+        std::unordered_set<uint64_t> pred_used;
+        const bool have_pred_binds = CollectJoinColRefBindings(*node.join_predicate, pred_used);
+        DeviceTable combined_pred;
+        combined_pred.row_count = cand_n;
+        combined_pred.device_id = state.device_id;
+        for (size_t c = 0u; c < pred_lhs_tbl->columns.size(); ++c) {
+            if (!have_pred_binds ||
+                (c < pred_lhs_tbl->bindings.size() &&
+                 pred_used.count(PackBindingKey(pred_lhs_tbl->bindings[c])))) {
+                combined_pred.bindings.push_back(pred_lhs_tbl->bindings[c]);
+                combined_pred.columns.push_back(GatherColumn(
+                    pred_lhs_tbl->columns[c], cand_lhs_ptr, cand_n, false, state.device_id));
+            }
+        }
+        for (size_t c = 0u; c < pred_rhs_tbl->columns.size(); ++c) {
+            if (!have_pred_binds ||
+                (c < pred_rhs_tbl->bindings.size() &&
+                 pred_used.count(PackBindingKey(pred_rhs_tbl->bindings[c])))) {
+                combined_pred.bindings.push_back(pred_rhs_tbl->bindings[c]);
+                combined_pred.columns.push_back(GatherColumn(
+                    pred_rhs_tbl->columns[c], cand_rhs_ptr, cand_n, false, state.device_id));
+            }
+        }
+
+        DeviceColumn pred = EvaluateExprOnGpu(
+            state, combined_pred, *node.join_predicate,
+            (join_kind == TENZZA_JOIN_MARK) ? ExprLoweringSite::PROJECTION
+                                            : ExprLoweringSite::JOIN_RESIDUAL);
+        if (pred.dtype != TENZZA_DTYPE_BOOL) {
+            pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
+        }
+        if (pred.IsStoreRef() || pred.IsTransientDict()) {
+            EnsureFlatOnGpu(pred, state.device_id);
+        }
+
+        DeviceBuffer d_true_sel(cand_n * sizeof(uint32_t), state.device_id);
+        CheckPrimStatus(
+            papi.select_nonzero(pred.data.As<uint8_t>(),
+                                pred.has_nulls ? pred.valid_bits.As<uint64_t>() : nullptr, cand_n,
+                                d_true_sel.As<uint32_t>(), &true_n, state.device_id),
+            "JoinPostFilter:select_true");
+        state.RecordKernelLaunch(1ULL);
+        if (true_n > 0ULL) {
+            d_true_probe_ids = GatherI32BufferOnGpu(state, d_cand_probe_ids.As<int32_t>(), cand_n,
+                                                    d_true_sel.As<int32_t>(), true_n);
+            d_true_build_ids = GatherI32BufferOnGpu(state, d_cand_build_ids.As<int32_t>(), cand_n,
+                                                    d_true_sel.As<int32_t>(), true_n);
+        }
+
+        if (join_kind == TENZZA_JOIN_MARK && pred.has_nulls && !pred.valid_bits.Empty()) {
+            DeviceColumn pred_null = EvalIsNullBoolOnGpu(state, pred);
+            EnsureFlatOnGpu(pred_null, state.device_id);
+            DeviceBuffer d_null_sel(cand_n * sizeof(uint32_t), state.device_id);
+            CheckPrimStatus(papi.select_nonzero(pred_null.data.As<uint8_t>(), nullptr, cand_n,
+                                                d_null_sel.As<uint32_t>(), &null_n,
+                                                state.device_id),
+                            "JoinPostFilter:select_null");
+            state.RecordKernelLaunch(1ULL);
+            if (null_n > 0ULL) {
+                d_null_probe_ids = GatherI32BufferOnGpu(
+                    state, d_cand_probe_ids.As<int32_t>(), cand_n, d_null_sel.As<int32_t>(),
+                    null_n);
+            }
+        }
+    }
+
+    // 2. MARK join: exact SQL 3VL per LHS row on GPU.
+    if (join_kind == TENZZA_JOIN_MARK) {
+        DeviceTable out;
+        out.row_count = lhs_table.row_count;
+        out.device_id = state.device_id;
+        out.bindings = node.output_bindings;
+        AppendProjectedClonedCols(lhs_table, node.left_projection_map, state.device_id, out);
+        ShareFilterBitmaskMeta(lhs_table, out);
+
+        if (lhs_table.row_count == 0ULL) {
+            out.columns.push_back(AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL,
+                                                       0ULL, 0ULL, true, state.device_id));
+            return out;
+        }
+        DeviceColumn has_true =
+            BuildPresenceFlagsOnGpu(state, d_true_probe_ids.As<int32_t>(), true_n, probe_rows);
+        DeviceColumn has_null =
+            BuildPresenceFlagsOnGpu(state, d_null_probe_ids.As<int32_t>(), null_n, probe_rows);
+        MarkNullKeyCandidatesOnGpu(state, node, lhs_table, rhs_table, extra_probe_keys,
+                                   extra_build_keys, key_specs, late_override, has_true, has_null);
+
+        // mark = CASE WHEN has_true THEN TRUE WHEN has_null THEN NULL ELSE FALSE END
+        TenzzaExprProgramDesc mp;
+        std::memset(&mp, 0, sizeof(mp));
+        mp.num_instructions = 7u;
+        mp.output_reg = 6u;
+        mp.output_dtype = TENZZA_DTYPE_BOOL;
+        mp.num_inputs = 2u;
+        mp.max_live_regs = 7u;
+        SetJoinInstr(mp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
+        SetJoinInstr(mp.instructions[1], TENZZA_EOP_COLUMN, 1u, 1u, 0u, 0u, TENZZA_DTYPE_BOOL);
+        SetJoinInstr(mp.instructions[2], TENZZA_EOP_CONSTANT, 2u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL, 1LL);
+        SetJoinInstr(mp.instructions[3], TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL, 0LL);
+        SetJoinInstr(mp.instructions[4], TENZZA_EOP_CONSTANT, 4u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL, 0LL);
+        mp.instructions[4].flags = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL);
+        SetJoinInstr(mp.instructions[5], TENZZA_EOP_CASE_WHEN, 5u, 1u, 4u, 3u, TENZZA_DTYPE_BOOL);
+        SetJoinInstr(mp.instructions[6], TENZZA_EOP_CASE_WHEN, 6u, 0u, 2u, 5u, TENZZA_DTYPE_BOOL);
+        std::vector<const DeviceColumn *> mins(2u);
+        mins[0] = &has_true;
+        mins[1] = &has_null;
+        DeviceColumn mark_col = RunCompiledProgramOnGpu(state, mp, mins, LogicalType::BOOLEAN);
+        out.columns.push_back(std::move(mark_col));
+        return out;
+    }
+
+    // 3. SEMI / ANTI / RIGHT_SEMI / RIGHT_ANTI: compact matching/non-matching probe rows.
+    if (join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI) {
+        DeviceColumn matched_probe =
+            BuildPresenceFlagsOnGpu(state, d_true_probe_ids.As<int32_t>(), true_n, probe_rows);
+        DeviceBuffer d_surv_probe;
+        uint64_t surv_n = 0ULL;
+        SelectRowsByBoolAndMaskOnGpu(state, matched_probe, join_kind == TENZZA_JOIN_ANTI,
+                                     probe_fmask, probe_rows, d_surv_probe, surv_n);
+        if (surv_n == 0ULL) {
+            return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                            state.device_id);
+        }
+        DeviceTable out;
+        out.row_count = surv_n;
+        out.device_id = state.device_id;
+        out.bindings = node.output_bindings;
+        if (flipped_sides) {
+            if (late_override != nullptr && late_override->orig_rhs != nullptr &&
+                late_override->d_rhs_orig_ids != nullptr) {
+                DeviceBuffer d_mapped = MapCompactedJoinRowIdsOnGpu(
+                    state, *late_override->d_rhs_orig_ids, late_override->rhs_compacted_rows,
+                    d_surv_probe.As<int32_t>(), surv_n, false);
+                AppendProjectedGatheredCols(*late_override->orig_rhs, node.right_projection_map,
+                                            d_mapped.As<int32_t>(), surv_n, false, state.device_id,
+                                            out);
+            } else {
+                AppendProjectedGatheredCols(rhs_table, node.right_projection_map,
+                                            d_surv_probe.As<int32_t>(), surv_n, false,
+                                            state.device_id, out);
+            }
+        } else {
+            if (late_override != nullptr && late_override->orig_lhs != nullptr &&
+                late_override->d_lhs_orig_ids != nullptr) {
+                DeviceBuffer d_mapped = MapCompactedJoinRowIdsOnGpu(
+                    state, *late_override->d_lhs_orig_ids, late_override->lhs_compacted_rows,
+                    d_surv_probe.As<int32_t>(), surv_n, false);
+                AppendProjectedGatheredCols(*late_override->orig_lhs, node.left_projection_map,
+                                            d_mapped.As<int32_t>(), surv_n, false, state.device_id,
+                                            out);
+            } else {
+                AppendProjectedGatheredCols(lhs_table, node.left_projection_map,
+                                            d_surv_probe.As<int32_t>(), surv_n, false,
+                                            state.device_id, out);
+            }
+        }
+        return out;
+    }
+
+    // 4. SINGLE join: verify count <= 1 per probe row on GPU, then emit matched + NULL-padded.
+    if (join_kind == TENZZA_JOIN_SINGLE && true_n > 0ULL) {
+        DeviceColumn cnt = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, probe_rows,
+                                                0ULL, false, state.device_id);
+        CheckPrimStatus(
+            papi.device_memset(cnt.data.Data(), 0, probe_rows * sizeof(uint32_t), state.device_id),
+            "JoinPostFilter:single_zero_cnt");
+        TenzzaColumnView cview = cnt.MakeMutableView();
+        CheckPrimStatus(
+            papi.histogram_scatter(reinterpret_cast<const uint32_t *>(d_true_probe_ids.Data()),
+                                   nullptr, true_n, static_cast<uint32_t>(probe_rows), &cview,
+                                   state.device_id),
+            "JoinPostFilter:single_cnt");
+        state.RecordKernelLaunch(1ULL);
+        TenzzaExprProgramDesc gt1;
+        std::memset(&gt1, 0, sizeof(gt1));
+        gt1.num_instructions = 3u;
+        gt1.output_reg = 2u;
+        gt1.output_dtype = TENZZA_DTYPE_BOOL;
+        gt1.num_inputs = 1u;
+        gt1.max_live_regs = 3u;
+        SetJoinInstr(gt1.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
+        SetJoinInstr(gt1.instructions[1], TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_U32, 1LL);
+        SetJoinInstr(gt1.instructions[2], TENZZA_EOP_GREATER_THAN, 2u, 0u, 1u, 0u,
+                     TENZZA_DTYPE_BOOL);
+        std::vector<const DeviceColumn *> gins(1u, &cnt);
+        DeviceColumn too_many = RunCompiledProgramOnGpu(state, gt1, gins, LogicalType::BOOLEAN);
+        DeviceBuffer d_bad(std::max<uint64_t>(1ULL, probe_rows) * sizeof(uint32_t),
+                           state.device_id);
+        uint64_t bad_n = 0ULL;
+        CheckPrimStatus(papi.select_nonzero(too_many.data.As<uint8_t>(), nullptr, probe_rows,
+                                            d_bad.As<uint32_t>(), &bad_n, state.device_id),
+                        "JoinPostFilter:single_check");
+        state.RecordKernelLaunch(1ULL);
+        if (bad_n > 0ULL) {
+            throw InvalidInputException(
+                "More than one row returned by a subquery used as an expression");
+        }
+    }
+
+    // 5. LEFT / RIGHT / FULL / SINGLE: concat matched + unmatched LHS + unmatched RHS row IDs.
+    const bool emit_unm_lhs =
+        (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_FULL ||
+         join_kind == TENZZA_JOIN_SINGLE);
+    const bool emit_unm_rhs =
+        (join_kind == TENZZA_JOIN_RIGHT || join_kind == TENZZA_JOIN_FULL);
+
+    DeviceBuffer d_final_lhs = (true_n > 0ULL) ? d_true_probe_ids.Share() : DeviceBuffer();
+    DeviceBuffer d_final_rhs = (true_n > 0ULL) ? d_true_build_ids.Share() : DeviceBuffer();
+    uint64_t final_n = true_n;
+
+    if (emit_unm_lhs && probe_rows > 0ULL) {
+        DeviceColumn matched_lhs =
+            BuildPresenceFlagsOnGpu(state, d_true_probe_ids.As<int32_t>(), true_n, probe_rows);
+        DeviceBuffer d_unm_lhs;
+        uint64_t unm_lhs_n = 0ULL;
+        SelectRowsByBoolAndMaskOnGpu(state, matched_lhs, true, probe_fmask, probe_rows, d_unm_lhs,
+                                     unm_lhs_n);
+        if (unm_lhs_n > 0ULL) {
+            DeviceColumn neg1 = MakeConstantColumnOnGpu(
+                Value::INTEGER(-1), LogicalType::INTEGER, unm_lhs_n, state.device_id);
+            d_final_lhs = ConcatTwoI32BuffersOnGpu(state, d_final_lhs, final_n, d_unm_lhs, unm_lhs_n);
+            d_final_rhs = ConcatTwoI32BuffersOnGpu(state, d_final_rhs, final_n, neg1.data, unm_lhs_n);
+            final_n += unm_lhs_n;
+        }
+    }
+    if (emit_unm_rhs && build_rows > 0ULL) {
+        DeviceColumn matched_rhs =
+            BuildPresenceFlagsOnGpu(state, d_true_build_ids.As<int32_t>(), true_n, build_rows);
+        DeviceBuffer d_unm_rhs;
+        uint64_t unm_rhs_n = 0ULL;
+        SelectRowsByBoolAndMaskOnGpu(state, matched_rhs, true, nullptr, build_rows, d_unm_rhs,
+                                     unm_rhs_n);
+        if (unm_rhs_n > 0ULL) {
+            DeviceColumn neg1 = MakeConstantColumnOnGpu(
+                Value::INTEGER(-1), LogicalType::INTEGER, unm_rhs_n, state.device_id);
+            d_final_lhs = ConcatTwoI32BuffersOnGpu(state, d_final_lhs, final_n, neg1.data, unm_rhs_n);
+            d_final_rhs = ConcatTwoI32BuffersOnGpu(state, d_final_rhs, final_n, d_unm_rhs, unm_rhs_n);
+            final_n += unm_rhs_n;
+        }
+    }
+
+    if (final_n == 0ULL) {
+        return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    }
+
+    const bool lhs_nullable = emit_unm_rhs;
+    const bool rhs_nullable = emit_unm_lhs;
+    const DeviceTable *eff_lhs_tbl = &lhs_table;
+    const DeviceTable *eff_rhs_tbl = &rhs_table;
+    DeviceBuffer d_mapped_lhs, d_mapped_rhs;
+    const int32_t *eff_lhs_ids = d_final_lhs.As<int32_t>();
+    const int32_t *eff_rhs_ids = d_final_rhs.As<int32_t>();
+    if (late_override != nullptr && late_override->orig_lhs != nullptr &&
+        late_override->d_lhs_orig_ids != nullptr) {
+        eff_lhs_tbl = late_override->orig_lhs;
+        if (!(late_override->lhs_compacted_rows == 0ULL && lhs_nullable)) {
+            d_mapped_lhs = MapCompactedJoinRowIdsOnGpu(
+                state, *late_override->d_lhs_orig_ids, late_override->lhs_compacted_rows,
+                eff_lhs_ids, final_n, lhs_nullable);
+            eff_lhs_ids = d_mapped_lhs.As<int32_t>();
+        }
+    }
+    if (late_override != nullptr && late_override->orig_rhs != nullptr &&
+        late_override->d_rhs_orig_ids != nullptr) {
+        eff_rhs_tbl = late_override->orig_rhs;
+        if (!(late_override->rhs_compacted_rows == 0ULL && rhs_nullable)) {
+            d_mapped_rhs = MapCompactedJoinRowIdsOnGpu(
+                state, *late_override->d_rhs_orig_ids, late_override->rhs_compacted_rows,
+                eff_rhs_ids, final_n, rhs_nullable);
+            eff_rhs_ids = d_mapped_rhs.As<int32_t>();
+        }
+    }
+
+    const DeviceBuffer &lhs_buf_owner = !d_mapped_lhs.Empty() ? d_mapped_lhs : d_final_lhs;
+    const DeviceBuffer &rhs_buf_owner = !d_mapped_rhs.Empty() ? d_mapped_rhs : d_final_rhs;
+    DeviceTable late_out;
+    if (TryCaptureJoinLateMatOutput(node, *eff_lhs_tbl, *eff_rhs_tbl, lhs_buf_owner, eff_lhs_ids,
+                                    rhs_buf_owner, eff_rhs_ids, final_n, lhs_nullable, rhs_nullable,
+                                    state.device_id, late_out)) {
+        return late_out;
+    }
+
+    DeviceTable out;
+    out.row_count = final_n;
+    out.device_id = state.device_id;
+    out.bindings = node.output_bindings;
+    AppendProjectedGatheredCols(*eff_lhs_tbl, node.left_projection_map, eff_lhs_ids, final_n,
+                                lhs_nullable, state.device_id, out);
+    AppendProjectedGatheredCols(*eff_rhs_tbl, node.right_projection_map, eff_rhs_ids, final_n,
+                                rhs_nullable, state.device_id, out);
+    return out;
+}
+
 } // namespace
 
 void RecordExecutedJoinVariant(ExecRuntimeState &state, int32_t executed_variant) {
@@ -547,12 +1260,11 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
             }
         }
         if (!has_inline_residual) {
-            if (join_kind != TENZZA_JOIN_INNER) {
-                throw NotImplementedException("Complex non-inline residual predicate on outer/semi/anti/mark/single join");
-            }
             post_filter_residual = true;
         }
     }
+    const bool post_filter_non_inner = post_filter_residual && (join_kind != TENZZA_JOIN_INNER);
+    const TenzzaJoinKind exec_join_kind = post_filter_non_inner ? TENZZA_JOIN_INNER : join_kind;
     const size_t base_build_cols = has_inline_residual ? pred_build.columns.size() : 0u;
     const size_t base_probe_cols = has_inline_residual ? pred_probe.columns.size() : 0u;
     if (has_inline_residual) {
@@ -647,7 +1359,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         if (is_ndf) ndf_mask |= JoinNullSafeBit(k);
         ordinary_equality &= cmp_u8 == TENZZA_JOIN_CMP_EQ && !is_ndf;
     }
-    if (!SupportsJoinKeyLayout(join_kind, key_count, num_equi != 0u, node.join_predicate != nullptr,
+    if (!SupportsJoinKeyLayout(exec_join_kind, key_count, num_equi != 0u, has_inline_residual,
                                ordinary_equality)) {
         throw NotImplementedException("Unsupported comparison join predicate or key descriptor count");
     }
@@ -680,7 +1392,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         use_spec = !IsCoreJoinVariant(variant_hint);
     } else {
         const bool mark_needs_spec =
-            (join_kind == TENZZA_JOIN_MARK) && (!ordinary_equality || has_inline_residual);
+            (exec_join_kind == TENZZA_JOIN_MARK) && (!ordinary_equality || has_inline_residual);
         use_spec = !wide_keys && (needs_wide_registers || num_equi == 0u || num_non_equi > 0u ||
                                   mark_needs_spec);
         if (state.disable_specializations) {
@@ -698,7 +1410,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         } else if (!use_spec && num_equi > 0u && !wide_keys) {
             variant_hint = SelectJoinVariantAtRuntimeBreaker(
                 hw, obs_build_rows, obs_build_bytes, obs_probe_rows, obs_probe_bytes, num_equi,
-                has_breaker_child, join_kind);
+                has_breaker_child, exec_join_kind);
         }
     }
 
@@ -795,15 +1507,15 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         !state.disable_specializations && use_spec && num_equi > 0u && !wide_keys &&
         (variant_hint == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM ||
          (variant_hint == TENZZA_JOIN_VARIANT_AUTO &&
-          (join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI ||
-           join_kind == TENZZA_JOIN_MARK)));
+          (exec_join_kind == TENZZA_JOIN_SEMI || exec_join_kind == TENZZA_JOIN_ANTI ||
+           exec_join_kind == TENZZA_JOIN_MARK)));
     const bool want_opt_sip_bloom =
         !state.disable_specializations && !has_forced_join && num_equi > 0u && !wide_keys &&
         variant_hint != TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST && obs_build_rows > 4096ULL &&
         api.join_bloom_build != nullptr &&
         ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) &&
-        (join_kind == TENZZA_JOIN_INNER || join_kind == TENZZA_JOIN_SEMI ||
-         join_kind == TENZZA_JOIN_ANTI || join_kind == TENZZA_JOIN_LEFT);
+        (exec_join_kind == TENZZA_JOIN_INNER || exec_join_kind == TENZZA_JOIN_SEMI ||
+         exec_join_kind == TENZZA_JOIN_ANTI || exec_join_kind == TENZZA_JOIN_LEFT);
     if ((want_spec_bloom || want_opt_sip_bloom) && !sip_bloom) {
         CheckQueryCancelled(state.exec_ctx.client);
         const int32_t brc = api.join_bloom_build(
@@ -825,8 +1537,9 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         active_bloom = &bloom.handle;
     }
 
-    const bool is_mark = (join_kind == TENZZA_JOIN_MARK);
-    const bool is_semi_anti = (join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI);
+    const bool is_mark = (exec_join_kind == TENZZA_JOIN_MARK);
+    const bool is_semi_anti =
+        (exec_join_kind == TENZZA_JOIN_SEMI || exec_join_kind == TENZZA_JOIN_ANTI);
     const bool use_probe_fmask = !use_spec && probe_src.has_filter_bitmask;
     if (probe_src.has_filter_bitmask && !use_probe_fmask) {
         throw InternalException("ExecuteJoinOnTables received an unsupported probe filter bitmask");
@@ -842,7 +1555,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
 
     TenzzaJoinPlanDesc plan;
     std::memset(&plan, 0, sizeof(plan));
-    plan.join_kind = static_cast<int32_t>(join_kind);
+    plan.join_kind = static_cast<int32_t>(exec_join_kind);
     plan.variant_hint = variant_hint;
     plan.num_keys = static_cast<uint32_t>(key_specs.size());
     plan.is_not_distinct_from_mask = ndf_mask;
@@ -869,10 +1582,11 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
             ? std::min<uint64_t>(probe_rows, probe_src.filter_surviving_count)
             : probe_rows;
     uint64_t cap_pairs = use_bitmask_out ? 0ULL : eff_probe_rows;
-    if (!use_bitmask_out && !is_mark && !is_semi_anti && join_kind != TENZZA_JOIN_SINGLE) {
+    if (!use_bitmask_out && !is_mark && !is_semi_anti && exec_join_kind != TENZZA_JOIN_SINGLE) {
         const uint64_t base_rows = std::max(eff_probe_rows, build_rows);
-        const bool is_outer = (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_RIGHT ||
-                               join_kind == TENZZA_JOIN_FULL);
+        const bool is_outer = (exec_join_kind == TENZZA_JOIN_LEFT ||
+                               exec_join_kind == TENZZA_JOIN_RIGHT ||
+                               exec_join_kind == TENZZA_JOIN_FULL);
         const uint64_t headroom =
             (base_rows >= 33554432ULL) ? (is_outer ? (base_rows >> 3u) : (base_rows >> 4u))
                                        : 16777216ULL;
@@ -1009,6 +1723,12 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     state.RecordKernelLaunch(1ULL);
 
     const uint64_t out_n = res.out_match_count;
+
+    if (post_filter_non_inner) {
+        return FinishPostFilterNonInnerJoinOnGpu(
+            state, node, join_kind, flipped_sides, lhs_table, rhs_table, extra_probe_keys,
+            extra_build_keys, key_specs, late_override, d_probe_ids, d_build_ids, out_n);
+    }
 
     // 1. MARK join output: [projected LHS cols..., mark_bool_col].
     if (is_mark) {

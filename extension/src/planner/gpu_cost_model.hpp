@@ -105,6 +105,15 @@ bool ShouldUsePartitionedZeroMatJoin(const GpuHardwareCostProfile &hw,
                                      uint32_t build_row_bytes,
                                      uint64_t probe_rows);
 
+// Returns true when rewriting a residual SEMI/ANTI/MARK join via a build-side GROUP BY
+// (extremal/distinct-2 reduction or build-tuple dedup) is profitable for the GPU profile.
+// Discrete high-CU GPUs (!unified_memory && sm_count >= 24) sustain L2/HBM radix aggregation
+// across all build cardinalities; UMA or low-CU GPUs restrict the extra build-side GROUP BY
+// to L2-resident build working sets to avoid amplifying shared-DRAM bandwidth traffic.
+bool ShouldUseResidualJoinBuildGroupRewrite(const GpuHardwareCostProfile &hw,
+                                            uint64_t build_rows,
+                                            uint64_t probe_rows);
+
 // Returns true when verified integer/date/bool domain [min_val, max_val] fits in 64b or 256b bitmask.
 bool EvaluateBitmaskDistinctEligibility(int64_t min_val,
                                         int64_t max_val,

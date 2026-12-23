@@ -492,7 +492,22 @@ __global__ void LocalDictBroadcastKernel(NativeS1View v, const SegTile *__restri
     if (l_null) atomicOr(d_any_null, 1u);
 }
 
-struct FsstSmemPred { uint64_t sym[256], cm[256]; uint8_t slen[256]; };
+struct alignas(16) FsstSymNfaTrans {
+    uint32_t and_m;
+    uint32_t gen_m;
+    uint32_t hit_m;
+    uint32_t slen;
+};
+struct FsstSmemPred {
+    union {
+        struct {
+            uint64_t sym[256];
+            uint8_t slen[256];
+        };
+        FsstSymNfaTrans nfa[256];
+    };
+    uint64_t cm[256];
+};
 struct FsstSmemLen { uint64_t sym[256], cm[256]; uint8_t lut[256], utf8[256]; };
 struct FsstSmemXform {
     uint64_t sym[256], has_nl[4], bytes[kBlockThreads];
@@ -790,15 +805,20 @@ __global__ void FsstTransformCopyKernel(NativeS1View v, const SegTile *__restric
     __shared__ uint64_t s_sym[256];
     __shared__ uint8_t s_slen[256];
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = UINT32_MAX;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable) {
+        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
+            if (loaded_fsst_seg != UINT32_MAX) {
+                __syncthreads();
+            }
             const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
             s_sym[tid] = v.d_fsst_syms[fbase + tid];
             s_slen[tid] = v.d_fsst_slens[fbase + tid];
+            __syncthreads();
+            loaded_fsst_seg = seg.fsst_seg_id;
         }
-        __syncthreads();
         const bool is_dict_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
         const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
         const uint32_t *coffs =
@@ -836,35 +856,99 @@ __global__ void FsstTransformCopyKernel(NativeS1View v, const SegTile *__restric
     }
 }
 
-// DICT_FSST O(|dict|) entry evaluator (Mode 0=Pred, 1=Len/Strpos)
+// DICT_FSST O(|dict|) entry evaluator (Mode 0=Pred with exact FSST-symbol bit-parallel
+// Shift-And NFA composition, 1=Len/Strpos, 2=Xform)
 template <int Mode>
+__launch_bounds__(256)
 __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ tiles,
                                     uint32_t num_tiles, int32_t op_kind, CompiledPatternDev cp,
-                                    uint8_t *__restrict__ d_epred, uint32_t *__restrict__ d_elen) {
-    using SmemT = std::conditional_t<Mode == kModePred, FsstSmemPred, FsstSmemLen>;
+                                    SliceParamsDev sp_desc, uint8_t *__restrict__ d_epred,
+                                    uint32_t *__restrict__ d_eoff, uint32_t *__restrict__ d_elen,
+                                    uint32_t *__restrict__ d_df_elen,
+                                    uint32_t *__restrict__ d_non_ascii,
+                                    unsigned long long *__restrict__ d_df_dict_bytes) {
+    using SmemT = std::conditional_t<Mode == kModePred, FsstSmemPred,
+                  std::conditional_t<Mode == kModeLen, FsstSmemLen, FsstSmemXform>>;
     __shared__ SmemT smem;
     const uint32_t tid = threadIdx.x;
     const uint64_t *cm_ptr = nullptr;
     const bool is_empty_order_pred =
         (Mode == kModePred) && (cp.total_len == 0u) &&
         (op_kind >= TENZZA_STR_OP_EQ && op_kind <= TENZZA_STR_OP_GE);
+    const bool use_sym_nfa =
+        (Mode == kModePred) && !is_empty_order_pred && (cp.use_shift_and != 0u) &&
+        (cp.d_char_mask != nullptr) && (cp.has_wildcard == 0u) && (cp.num_segments == 1u) &&
+        (cp.seg_lengths[0] >= 1u) && (cp.seg_lengths[0] <= 31u) &&
+        ((op_kind == TENZZA_STR_OP_CONTAINS) ||
+         (op_kind == TENZZA_STR_OP_LIKE_MULTI_PERCENT && cp.anchored_start == 0u &&
+          cp.anchored_end == 0u));
     const bool is_strpos = (Mode == kModeLen) && (op_kind == TENZZA_STR_OP_STRPOS);
     const bool is_utf8 = (op_kind == TENZZA_STR_OP_LENGTH_UTF8);
-    if (((Mode == kModePred && !is_empty_order_pred) || is_strpos) && cp.use_shift_and &&
-        cp.d_char_mask) {
-        smem.cm[tid] = cp.d_char_mask[tid];
-        cm_ptr = smem.cm;
+    const bool check_ascii =
+        (Mode == kModeXform) &&
+        (op_kind == TENZZA_STR_OP_LOWER_ASCII || op_kind == TENZZA_STR_OP_UPPER_ASCII);
+    const bool check_utf8_bmp =
+        (Mode == kModeXform) &&
+        (op_kind == TENZZA_STR_OP_LOWER_UTF8_BMP || op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP);
+
+    const uint32_t nfa_len = use_sym_nfa ? cp.seg_lengths[0] : 1u;
+    const uint32_t nfa_bbase = use_sym_nfa ? static_cast<uint32_t>(cp.seg_bit_base[0]) : 0u;
+    const uint32_t nfa_pat_mask = (1u << nfa_len) - 1u;
+    const uint32_t nfa_accept = 1u << (nfa_len - 1u);
+    const uint32_t nfa_state_mask = nfa_accept - 1u;
+
+    if constexpr (Mode == kModePred || Mode == kModeLen) {
+        if (((Mode == kModePred && !is_empty_order_pred) || is_strpos) && cp.use_shift_and &&
+            cp.d_char_mask) {
+            smem.cm[tid] = cp.d_char_mask[tid];
+            cm_ptr = smem.cm;
+        }
+        __syncthreads();
     }
-    __syncthreads();
+    uint32_t l_non_ascii = 0u;
+    uint64_t l_dict_bytes = 0ULL;
+    uint32_t loaded_fsst_seg = UINT32_MAX;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable) {
+        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
+            if (loaded_fsst_seg != UINT32_MAX) {
+                __syncthreads();
+            }
             const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
             if constexpr (Mode == kModePred) {
-                smem.sym[tid] = v.d_fsst_syms[fbase + tid];
-                smem.slen[tid] = v.d_fsst_slens[fbase + tid];
-            } else {
+                const uint64_t sw = v.d_fsst_syms[fbase + tid];
+                const uint8_t sl = v.d_fsst_slens[fbase + tid];
+                if (use_sym_nfa) {
+                    const uint32_t sl32 = (sl > 8u) ? 8u : static_cast<uint32_t>(sl);
+                    uint32_t surv = nfa_state_mask;
+                    uint32_t gen = 0u;
+                    uint32_t hit_in = 0u;
+                    bool self_hit = false;
+                    for (uint32_t r = 0u; r < sl32; ++r) {
+                        const uint8_t ch = static_cast<uint8_t>((sw >> (r << 3u)) & 0xFFu);
+                        const uint32_t mb =
+                            static_cast<uint32_t>(smem.cm[ch] >> nfa_bbase) & nfa_pat_mask;
+                        surv = (surv << 1u) & mb;
+                        if ((surv & nfa_accept) != 0u) {
+                            hit_in |= (1u << (nfa_len - 2u - r));
+                        }
+                        gen = ((gen << 1u) | 1u) & mb;
+                        if ((gen & nfa_accept) != 0u) {
+                            self_hit = true;
+                        }
+                    }
+                    smem.nfa[tid] = FsstSymNfaTrans{
+                        surv & nfa_state_mask,
+                        gen & nfa_state_mask,
+                        hit_in | (self_hit ? 0x80000000u : 0u),
+                        sl32,
+                    };
+                } else {
+                    smem.sym[tid] = sw;
+                    smem.slen[tid] = sl;
+                }
+            } else if constexpr (Mode == kModeLen) {
                 if (is_strpos) {
                     smem.sym[tid] = v.d_fsst_syms[fbase + tid];
                     smem.lut[tid] = v.d_fsst_slens[fbase + tid];
@@ -873,24 +957,54 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                     smem.lut[tid] = is_utf8 ? v.d_fsst_utf8_lens[fbase + tid]
                                             : v.d_fsst_slens[fbase + tid];
                 }
+            } else {
+                const uint64_t sw = v.d_fsst_syms[fbase + tid];
+                const uint8_t sl = v.d_fsst_slens[fbase + tid];
+                smem.sym[tid] = sw;
+                smem.slen[tid] = sl;
+                smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
+                if (check_ascii || check_utf8_bmp) {
+                    const uint32_t sl32 = static_cast<uint32_t>(sl);
+                    const uint64_t lmask =
+                        (sl32 >= 8u) ? ~0ULL
+                                     : ((sl32 == 0u) ? 0ULL : ((1ULL << (sl32 << 3u)) - 1ULL));
+                    smem.non_ascii[tid] =
+                        ((sw & lmask & 0x8080808080808080ULL) != 0ULL) ? 1u : 0u;
+                }
+                if (tid < 4u) {
+                    smem.has_nl[tid] =
+                        v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tid];
+                }
             }
+            __syncthreads();
+            loaded_fsst_seg = seg.fsst_seg_id;
         }
-        __syncthreads();
         const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
         const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
+        const uint32_t *weights = v.d_local_weights ? (v.d_local_weights + seg.weights_off) : nullptr;
         const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
         for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
             const uint32_t code = tile.start + k;
             if (seg_all_null || code == 0u || code >= seg.num_entries || !idx) {
                 if constexpr (Mode == kModePred) d_epred[seg.weights_off + code] = 0u;
-                else d_elen[seg.weights_off + code] = 0u;
+                else if constexpr (Mode == kModeLen) d_elen[seg.weights_off + code] = 0u;
+                else {
+                    d_eoff[seg.weights_off + code] = 0u;
+                    d_elen[seg.weights_off + code] = 0u;
+                    if (d_df_elen) d_df_elen[seg.weights_off + code] = 0u;
+                }
                 continue;
             }
             const auto sp = VarcharNativeReadLocalDictEntry(code, seg.num_entries, seg.empty_code,
                                                             seg.bytes_len, idx, bytes);
             if (sp.is_null != 0u) {
                 if constexpr (Mode == kModePred) d_epred[seg.weights_off + code] = 0u;
-                else d_elen[seg.weights_off + code] = 0u;
+                else if constexpr (Mode == kModeLen) d_elen[seg.weights_off + code] = 0u;
+                else {
+                    d_eoff[seg.weights_off + code] = 0u;
+                    d_elen[seg.weights_off + code] = 0u;
+                    if (d_df_elen) d_df_elen[seg.weights_off + code] = 0u;
+                }
                 continue;
             }
             const uint32_t cl = (seg.has_symtable && sp.ptr != nullptr) ? sp.len : 0u;
@@ -905,6 +1019,36 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                     } else {
                         hit = (cl > 0u) ? 1u : 0u;
                     }
+                } else if (use_sym_nfa) {
+                    bool matched = false;
+                    uint32_t st = 0u;
+                    const uint8_t *cp_bytes = bytes + co;
+                    for (uint32_t i = 0u; i < cl;) {
+                        const uint8_t c = cp_bytes[i];
+                        if (c == 255u) {
+                            if (i + 1u < cl) {
+                                const uint8_t lit = cp_bytes[i + 1u];
+                                const uint32_t mb =
+                                    static_cast<uint32_t>(smem.cm[lit] >> nfa_bbase) &
+                                    nfa_pat_mask;
+                                st = ((st << 1u) | 1u) & mb;
+                                if ((st & nfa_accept) != 0u) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            i += 2u;
+                        } else {
+                            const FsstSymNfaTrans tr = smem.nfa[c];
+                            if (((tr.hit_m & 0x80000000u) != 0u) || ((st & tr.hit_m) != 0u)) {
+                                matched = true;
+                                break;
+                            }
+                            st = ((st << tr.slen) & tr.and_m) | tr.gen_m;
+                            i += 1u;
+                        }
+                    }
+                    hit = (matched != (cp.negated != 0u)) ? 1u : 0u;
                 } else {
                     hit = FsstEvalPredicate(op_kind, bytes, co, cl, smem.sym, smem.slen, cp,
                                             cm_ptr)
@@ -912,7 +1056,7 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                               : 0u;
                 }
                 d_epred[seg.weights_off + code] = hit;
-            } else {
+            } else if constexpr (Mode == kModeLen) {
                 uint32_t res = 0u;
                 if (is_strpos) {
                     res = FsstEvalStrpos(bytes, co, cl, smem.sym, smem.lut, smem.utf8, cp, cm_ptr);
@@ -921,9 +1065,132 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                                   : FsstMeasureLen(bytes, co, cl, smem.lut);
                 }
                 d_elen[seg.weights_off + code] = res;
+            } else {
+                uint32_t so = 0u, sl = 0u;
+                const bool active = (!weights) || (weights[code] > 0u);
+                if (cl > 0u && active) {
+                    if (op_kind == TENZZA_STR_OP_HOST_EXTRACT) {
+                        uint32_t dec_bytes_unused = 0u;
+                        (void)tenzza::tl::FsstFindDelimitedCaptureSlice(
+                            bytes, co, cl, smem.sym, smem.slen, smem.has_nl, sp_desc.capture, so,
+                            sl, dec_bytes_unused);
+                    } else if (op_kind == TENZZA_STR_OP_TRIM_WS ||
+                               op_kind == TENZZA_STR_OP_LTRIM_WS ||
+                               op_kind == TENZZA_STR_OP_RTRIM_WS) {
+                        FsstFindTrimSlice(bytes, co, cl, smem.sym, smem.slen, op_kind, so, sl);
+                    } else if (op_kind == TENZZA_STR_OP_TRIM_CHARS ||
+                               op_kind == TENZZA_STR_OP_LTRIM_CHARS ||
+                               op_kind == TENZZA_STR_OP_RTRIM_CHARS) {
+                        FsstFindTrimCharsSlice(bytes, co, cl, smem.sym, smem.slen, op_kind,
+                                               sp_desc.trim_chars, so, sl);
+                    } else if (op_kind == TENZZA_STR_OP_LEFT_UTF8 ||
+                               op_kind == TENZZA_STR_OP_RIGHT_UTF8) {
+                        FsstFindLeftRightSlice(bytes, co, cl, smem.sym, smem.slen, smem.utf8,
+                                               sp_desc.slice_len,
+                                               op_kind == TENZZA_STR_OP_RIGHT_UTF8, so, sl);
+                    } else if (check_ascii) {
+                        bool na = false;
+                        sl = FsstMeasureLenAndCheckAscii(bytes, co, cl, smem.slen, smem.non_ascii,
+                                                         na);
+                        if (na) l_non_ascii = 1u;
+                        so = 0u;
+                    } else if (check_utf8_bmp) {
+                        bool unsup = false;
+                        sl = (op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP)
+                                 ? FsstMeasureLenAndCheckUtf8Bmp<true>(bytes, co, cl, smem.sym,
+                                                                       smem.slen, smem.non_ascii,
+                                                                       unsup)
+                                 : FsstMeasureLenAndCheckUtf8Bmp<false>(bytes, co, cl, smem.sym,
+                                                                        smem.slen, smem.non_ascii,
+                                                                        unsup);
+                        if (unsup) l_non_ascii = 1u;
+                        so = 0u;
+                    } else {
+                        FsstFindSubstrSlice(bytes, co, cl, smem.sym, smem.slen, smem.utf8, sp_desc,
+                                            so, sl);
+                    }
+                    l_dict_bytes += static_cast<uint64_t>(sl);
+                }
+                d_eoff[seg.weights_off + code] = so;
+                d_elen[seg.weights_off + code] = sl;
+                if (d_df_elen) d_df_elen[seg.weights_off + code] = sl;
             }
         }
+    }
+    if constexpr (Mode == kModeXform) {
+        if (d_df_dict_bytes) BlockAccumBytes(smem.bytes, l_dict_bytes, d_df_dict_bytes);
+        if (l_non_ascii && d_non_ascii) atomicOr(d_non_ascii, 1u);
+    }
+}
+
+template <int CaseMode = 0>
+__global__ void DictFsstWriteXformEntryKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                              uint32_t num_tiles,
+                                              const uint32_t *__restrict__ d_eoff,
+                                              const uint32_t *__restrict__ d_df_elen,
+                                              const uint32_t *__restrict__ d_df_eoff,
+                                              uint8_t *__restrict__ d_df_bytes) {
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        if (seg.has_symtable) {
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            s_sym[tid] = v.d_fsst_syms[fbase + tid];
+            s_slen[tid] = v.d_fsst_slens[fbase + tid];
+        }
         __syncthreads();
+        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
+        const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
+        if (seg.has_symtable && seg.valid_kind != TENZZA_VALID_ALL_NULL && idx && bytes) {
+            for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+                const uint32_t code = tile.start + k;
+                if (code == 0u || code >= seg.num_entries) continue;
+                const uint32_t slot = seg.weights_off + code;
+                const uint32_t sl = d_df_elen[slot];
+                if (sl == 0u) continue;
+                const auto sp = VarcharNativeReadLocalDictEntry(
+                    code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, bytes);
+                if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
+                    const uint32_t co = static_cast<uint32_t>(sp.ptr - bytes);
+                    FsstDecodeSliceTo<CaseMode>(bytes, co, sp.len, s_sym, s_slen, d_eoff[slot], sl,
+                                                d_df_bytes + d_df_eoff[slot]);
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void DictFsstBroadcastCopyKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                            uint32_t num_tiles,
+                                            const uint32_t *__restrict__ d_df_eoff,
+                                            const uint32_t *__restrict__ d_df_elen,
+                                            const uint8_t *__restrict__ d_df_bytes,
+                                            const uint32_t *__restrict__ dst_offsets,
+                                            uint8_t *__restrict__ dst_chars) {
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
+        const uint64_t *vwords = SegValidPtr(v, seg);
+        if (!packed || seg.valid_kind == TENZZA_VALID_ALL_NULL) continue;
+        const uint64_t base_row = seg.row_start + static_cast<uint64_t>(tile.start);
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t r = tile.start + k;
+            if (!ValidityBitIsValid(seg.valid_kind, vwords, r)) continue;
+            const uint32_t code = UnpackBitpackedU32(packed, r, seg.bit_width);
+            if (code == 0u || code >= seg.num_entries || code == seg.empty_code) continue;
+            const uint32_t slot = seg.weights_off + code;
+            const uint32_t sl = d_df_elen[slot];
+            if (sl == 0u) continue;
+            const uint64_t abs_row = base_row + static_cast<uint64_t>(k);
+            CopyBytesBulk<0>(dst_chars + dst_offsets[abs_row], d_df_bytes + d_df_eoff[slot], sl,
+                             d_df_bytes);
+        }
     }
 }
 
@@ -1052,6 +1319,7 @@ int32_t EvalLocalDictCountPred(const GpuVarcharNativeCompCol &col,
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
     if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    ScopedDeviceBuf df_mat_buf(device_id);
     StreamSyncGuard guard(stream);
     if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
@@ -1151,7 +1419,8 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                                                      : kSwarChunkBytes;
     const uint32_t swar_needle_len = use_local_dict_swar ? hp.dev.seg_lengths[0] : 0u;
 
-    std::vector<SegTile> dict_et, dict_fsst_et, dict_swar_t, dict_rt, fsst_rt, uncomp_rt;
+    std::vector<SegTile> dict_et, dict_fsst_et, dict_swar_t, dict_rt, dict_plain_copy_rt,
+        dict_fsst_copy_rt, fsst_rt, uncomp_rt;
     if (use_local_dict_swar) {
         dict_swar_t.reserve(static_cast<size_t>(total_local_dict_bytes / swar_tile_bytes) +
                             col.num_segs + 16u);
@@ -1181,7 +1450,8 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                 }
             }
             push_rows(dict_rt, kLocalDictRowTile);
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && (is_pred || is_len) &&
+            if (is_xform) push_rows(dict_plain_copy_rt, kLocalDictRowTile);
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && (is_pred || is_len || is_xform) &&
                    seg.has_symtable && seg.num_entries > 0u && total_dict > 0u &&
                    seg.weights_off <= static_cast<uint64_t>(total_dict) &&
                    static_cast<uint64_t>(seg.num_entries) <=
@@ -1190,6 +1460,7 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                 dict_fsst_et.push_back({s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
             }
             push_rows(dict_rt, kLocalDictRowTile);
+            if (is_xform) push_rows(dict_fsst_copy_rt, kNativeRowTile);
         } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
                    seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
             push_rows(fsst_rt, kNativeRowTile);
@@ -1198,8 +1469,9 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
         }
     }
 
+    const bool has_df_xform = is_xform && !dict_fsst_et.empty();
     const bool need_vbytes = (dst_out->d_valid_bits != nullptr);
-    size_t scan_count = 0u, scan_temp = 0u;
+    size_t scan_count = 0u, scan_temp = 0u, df_scan_temp = 0u;
     if (is_xform) {
         if (n >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
             return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
@@ -1211,6 +1483,15 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                                                 nullptr))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
+        if (has_df_xform) {
+            if (HipFail(tenzza::runtime::prim::ExclusiveSum(nullptr, df_scan_temp,
+                                                    static_cast<const uint32_t *>(nullptr),
+                                                    static_cast<uint32_t *>(nullptr), total_dict,
+                                                    nullptr))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            if (df_scan_temp > scan_temp) scan_temp = df_scan_temp;
+        }
     }
 
     size_t need = kScratchAlign * 2u;
@@ -1219,12 +1500,19 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
         (!dict_fsst_et.empty() && !AddAligned(need, dict_fsst_et.size(), sizeof(SegTile))) ||
         (!dict_swar_t.empty() && !AddAligned(need, dict_swar_t.size(), sizeof(SegTile))) ||
         (!dict_rt.empty() && !AddAligned(need, dict_rt.size(), sizeof(SegTile))) ||
+        (!dict_plain_copy_rt.empty() &&
+         !AddAligned(need, dict_plain_copy_rt.size(), sizeof(SegTile))) ||
+        (!dict_fsst_copy_rt.empty() &&
+         !AddAligned(need, dict_fsst_copy_rt.size(), sizeof(SegTile))) ||
         (!fsst_rt.empty() && !AddAligned(need, fsst_rt.size(), sizeof(SegTile))) ||
         (!uncomp_rt.empty() && !AddAligned(need, uncomp_rt.size(), sizeof(SegTile))) ||
         (need_vbytes && !AddAligned(need, static_cast<size_t>(n), 1u)) ||
         (total_dict > 0u && is_pred && !AddAligned(need, total_dict, 1u)) ||
         (total_dict > 0u && is_len && !AddAligned(need, total_dict, sizeof(uint32_t))) ||
         (total_dict > 0u && is_xform &&
+         (!AddAligned(need, total_dict, sizeof(uint32_t)) ||
+          !AddAligned(need, total_dict, sizeof(uint32_t)))) ||
+        (has_df_xform &&
          (!AddAligned(need, total_dict, sizeof(uint32_t)) ||
           !AddAligned(need, total_dict, sizeof(uint32_t)))) ||
         (is_xform && (!AddAligned(need, static_cast<size_t>(n), sizeof(uint32_t)) ||
@@ -1237,6 +1525,7 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
     if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    ScopedDeviceBuf df_mat_buf(device_id);
     StreamSyncGuard guard(stream);
     if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
@@ -1244,7 +1533,8 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
     uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
     uint32_t *d_any_null = d_flags;
     uint32_t *d_non_ascii = d_flags ? (d_flags + 1u) : nullptr;
-    auto *d_total_bytes = is_xform ? ba.Alloc<unsigned long long>(1u) : nullptr;
+    auto *d_total_bytes = is_xform ? ba.Alloc<unsigned long long>(2u) : nullptr;
+    auto *d_df_dict_bytes = (is_xform && d_total_bytes) ? (d_total_bytes + 1u) : nullptr;
     uint32_t *d_row_off = is_xform ? ba.Alloc<uint32_t>(static_cast<size_t>(n)) : nullptr;
     uint32_t *d_row_len = is_xform ? ba.Alloc<uint32_t>(scan_count) : nullptr;
     const size_t temp_alloc = is_xform ? AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp) : 0u;
@@ -1258,7 +1548,7 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
     guard.dirty = true;
     if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
         (is_xform &&
-         (HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
+         (HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long) * 2u, stream)) ||
           HipFail(hipMemsetAsync(d_row_len + n, 0, sizeof(uint32_t), stream))))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
@@ -1275,9 +1565,10 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                                              hipMemcpyHostToDevice, stream));
     };
     SegTile *d_det = nullptr, *d_dfet = nullptr, *d_dswar = nullptr, *d_drt = nullptr,
-            *d_frt = nullptr, *d_urt = nullptr;
+            *d_dpcrt = nullptr, *d_dfcrt = nullptr, *d_frt = nullptr, *d_urt = nullptr;
     if (!up_tiles(dict_et, d_det) || !up_tiles(dict_fsst_et, d_dfet) ||
         !up_tiles(dict_swar_t, d_dswar) || !up_tiles(dict_rt, d_drt) ||
+        !up_tiles(dict_plain_copy_rt, d_dpcrt) || !up_tiles(dict_fsst_copy_rt, d_dfcrt) ||
         !up_tiles(fsst_rt, d_frt) || !up_tiles(uncomp_rt, d_urt)) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
@@ -1286,14 +1577,33 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
     const bool has_local_dict =
         (total_dict > 0u) &&
         (!dict_et.empty() || !dict_fsst_et.empty() || !dict_rt.empty() || !dict_swar_t.empty());
+    uint32_t *d_xform_eo = nullptr;
+    uint32_t *d_xform_df_el = nullptr;
+    uint32_t *d_xform_df_eo = nullptr;
     auto dispatch_mode = [&](auto mode_tag) -> int32_t {
         constexpr int M = decltype(mode_tag)::value;
         if (has_local_dict) {
             uint8_t *d_ep = (M == kModePred) ? ba.Alloc<uint8_t>(total_dict) : nullptr;
             uint32_t *d_eo = (M == kModeXform) ? ba.Alloc<uint32_t>(total_dict) : nullptr;
             uint32_t *d_el = (M != kModePred) ? ba.Alloc<uint32_t>(total_dict) : nullptr;
-            if ((M == kModePred && !d_ep) || (M == kModeXform && !d_eo) || (M != kModePred && !d_el)) {
+            uint32_t *d_df_el = (M == kModeXform && has_df_xform)
+                                    ? ba.Alloc<uint32_t>(total_dict)
+                                    : nullptr;
+            uint32_t *d_df_eo = (M == kModeXform && has_df_xform)
+                                    ? ba.Alloc<uint32_t>(total_dict)
+                                    : nullptr;
+            if ((M == kModePred && !d_ep) || (M == kModeXform && !d_eo) ||
+                (M != kModePred && !d_el) || (M == kModeXform && has_df_xform && (!d_df_el || !d_df_eo))) {
                 return TENZZA_STRING_ERR_DEVICE_ALLOC;
+            }
+            if constexpr (M == kModeXform) {
+                d_xform_eo = d_eo;
+                d_xform_df_el = d_df_el;
+                d_xform_df_eo = d_df_eo;
+                if (has_df_xform &&
+                    HipFail(hipMemsetAsync(d_df_el, 0, total_dict * sizeof(uint32_t), stream))) {
+                    return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                }
             }
             if constexpr (M == kModePred) {
                 if (use_local_dict_swar) {
@@ -1324,7 +1634,7 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                     DictFsstEntryKernel<kModePred>
                         <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
                             nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), op_kind, hp.dev,
-                            d_ep, nullptr);
+                            sp_desc, d_ep, nullptr, nullptr, nullptr, nullptr, nullptr);
                 }
             } else {
                 if (!dict_et.empty()) {
@@ -1332,13 +1642,11 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                         nv, d_det, static_cast<uint32_t>(dict_et.size()), op_kind, hp.dev, sp_desc,
                         d_ep, d_eo, d_el, d_non_ascii);
                 }
-                if constexpr (M == kModeLen) {
-                    if (!dict_fsst_et.empty()) {
-                        DictFsstEntryKernel<kModeLen>
-                            <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
-                                nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), op_kind,
-                                hp.dev, nullptr, d_el);
-                    }
+                if (!dict_fsst_et.empty()) {
+                    DictFsstEntryKernel<M>
+                        <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                            nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), op_kind, hp.dev,
+                            sp_desc, nullptr, d_eo, d_el, d_df_el, d_non_ascii, d_df_dict_bytes);
                 }
             }
             if (!dict_rt.empty()) {
@@ -1373,14 +1681,19 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
             d_row_valid, n, dst_out->d_valid_bits, d_any_null);
     }
 
-    struct XMeta { uint32_t any_null, non_ascii; unsigned long long total_bytes; };
+    struct XMeta {
+        uint32_t any_null, non_ascii;
+        unsigned long long total_bytes;
+        unsigned long long df_dict_bytes;
+    };
     auto *hm = reinterpret_cast<XMeta *>(sc.h_meta());
     hm->total_bytes = 0ULL;
+    hm->df_dict_bytes = 0ULL;
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
                                stream)) ||
         (is_xform && HipFail(hipMemcpyAsync(&hm->total_bytes, d_total_bytes,
-                                            sizeof(unsigned long long), hipMemcpyDeviceToHost,
+                                            sizeof(unsigned long long) * 2u, hipMemcpyDeviceToHost,
                                             stream))) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
@@ -1398,14 +1711,48 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                                                 scan_count, stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
+        bool use_df_dict_copy = false;
+        const uint64_t df_dict_bytes = static_cast<uint64_t>(hm->df_dict_bytes);
+        constexpr uint64_t kMaxDictFsstXformMatBytes = 256ULL << 20u;
+        if (total_bytes > 0u && has_df_xform && df_dict_bytes > 0ULL &&
+            df_dict_bytes <= kMaxDictFsstXformMatBytes && d_xform_df_el != nullptr &&
+            d_xform_df_eo != nullptr) {
+            size_t df_exec_temp = temp_alloc;
+            if (!HipFail(tenzza::runtime::prim::ExclusiveSum(d_temp, df_exec_temp, d_xform_df_el,
+                                                     d_xform_df_eo, total_dict, stream)) &&
+                df_mat_buf.Alloc(df_dict_bytes)) {
+                use_df_dict_copy = true;
+            }
+        }
         if (total_bytes > 0u) {
             auto *d_chars = static_cast<uint8_t *>(dst_out->d_data);
             auto launch_copy = [&](auto cm_tag) {
                 constexpr int CM = decltype(cm_tag)::value;
-                if (!dict_rt.empty()) {
-                    SegSliceCopyKernel<CM><<<TileGrid(dict_rt.size()), kBlockThreads, 0, stream>>>(
-                        nv, d_drt, static_cast<uint32_t>(dict_rt.size()), d_row_off, d_row_len,
-                        dst_out->d_offs, d_chars);
+                if (!dict_plain_copy_rt.empty()) {
+                    SegSliceCopyKernel<CM>
+                        <<<TileGrid(dict_plain_copy_rt.size()), kBlockThreads, 0, stream>>>(
+                            nv, d_dpcrt, static_cast<uint32_t>(dict_plain_copy_rt.size()),
+                            d_row_off, d_row_len, dst_out->d_offs, d_chars);
+                }
+                if (!dict_fsst_copy_rt.empty()) {
+                    if (use_df_dict_copy) {
+                        DictFsstWriteXformEntryKernel<CM>
+                            <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                                nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), d_xform_eo,
+                                d_xform_df_el, d_xform_df_eo,
+                                static_cast<uint8_t *>(df_mat_buf.ptr));
+                        DictFsstBroadcastCopyKernel
+                            <<<TileGrid(dict_fsst_copy_rt.size()), kBlockThreads, 0, stream>>>(
+                                nv, d_dfcrt, static_cast<uint32_t>(dict_fsst_copy_rt.size()),
+                                d_xform_df_eo, d_xform_df_el,
+                                static_cast<const uint8_t *>(df_mat_buf.ptr), dst_out->d_offs,
+                                d_chars);
+                    } else {
+                        FsstTransformCopyKernel<CM>
+                            <<<TileGrid(dict_fsst_copy_rt.size()), kBlockThreads, 0, stream>>>(
+                                nv, d_dfcrt, static_cast<uint32_t>(dict_fsst_copy_rt.size()),
+                                d_row_off, d_row_len, dst_out->d_offs, d_chars);
+                    }
                 }
                 if (!fsst_rt.empty()) {
                     FsstTransformCopyKernel<CM><<<TileGrid(fsst_rt.size()), kBlockThreads, 0, stream>>>(
@@ -1557,10 +1904,11 @@ int32_t LaunchLocalDictPredEval(const GpuVarcharNativeCompCol &col, const Native
                                    hipMemcpyHostToDevice, stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
+        const SliceParamsDev empty_sp{};
         DictFsstEntryKernel<kModePred>
             <<<TileGrid(plan.dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
                 nv, d_dfet, static_cast<uint32_t>(plan.dict_fsst_et.size()), op_kind, hp.dev,
-                d_epred, nullptr);
+                empty_sp, d_epred, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     return HipFail(hipGetLastError()) ? TENZZA_STRING_ERR_KERNEL_LAUNCH : TENZZA_STRING_OK;
 }

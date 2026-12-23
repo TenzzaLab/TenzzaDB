@@ -543,8 +543,10 @@ def test_strftime_all_specifiers_and_fail_closed(w2_env):
         ORDER BY id
         """,
     )
-    # Unsupported specifier %Z must fail closed under require_native=True...
-    bad_sql = "SELECT STRFTIME(dt, '%Y %Z') FROM w2_neg"
+    # %Z now runs natively on GPU with exact DuckDB CPU parity.
+    _assert_oracle_parity(g, o, "SELECT id, STRFTIME(dt, '%Y %Z') FROM w2_neg ORDER BY id")
+    # Overlong (>256B) format string must fail closed under require_native=True...
+    bad_sql = f"SELECT STRFTIME(dt, '{'x' * 260}%Y') FROM w2_neg"
     with pytest.raises(duckdb.NotImplementedException) as exc_info:
         g.execute(bad_sql).fetchall()
     assert "NATIVE_PLAN_UNAVAILABLE" in str(exc_info.value) or "UNSUPPORTED_STRFTIME" in str(

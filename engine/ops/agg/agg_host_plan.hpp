@@ -317,6 +317,13 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                                       ScratchBudgetTracker &tracker);
 
 
+// Canonicalize sign-preserving F32/F64 MIN/MAX order keys (-0.0 == +0.0) for ORDER BY tie-breaking.
+__host__ __device__ __forceinline__ uint64_t CanonicalizeMinMaxOrderKey64(int32_t dt, uint64_t k) {
+    if (dt == TENZZA_DTYPE_F32 && k == 0x7FFFFFFFULL) return 0x80000000ULL;
+    if (dt == TENZZA_DTYPE_F64 && k == 0x7FFFFFFFFFFFFFFFULL) return 0x8000000000000000ULL;
+    return k;
+}
+
 // DuckDB 1.3.0 ORDER BY comparator for A7 Top-K: NULLS LAST for BOTH ASC and DESC, NaN > +Inf!
 struct A7GroupOrderLess {
     GaggAggDesc ad;
@@ -387,8 +394,8 @@ struct A7GroupOrderLess {
                 va = (p.u64_b[ga] > 0ULL);
                 vb = (p.u64_b[gb] > 0ULL);
                 if (va && vb) {
-                    const uint64_t ka = p.u64_a[ga];
-                    const uint64_t kb = p.u64_a[gb];
+                    const uint64_t ka = CanonicalizeMinMaxOrderKey64(ad.val_col.dtype, p.u64_a[ga]);
+                    const uint64_t kb = CanonicalizeMinMaxOrderKey64(ad.val_col.dtype, p.u64_a[gb]);
                     cmp = (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
                 }
             }

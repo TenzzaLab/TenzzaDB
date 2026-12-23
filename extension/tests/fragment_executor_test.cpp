@@ -14,6 +14,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "executor/fragment_executor.hpp"
 #include "abi/primitives_loader.hpp"
+#include "planner/gpu_cost_model.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -1041,6 +1042,40 @@ int main() {
         !duckdb::tenzza::GetNativeAnalyticalApi().HasAllNativeAnalyticalSymbols()) {
         std::cerr << "[FAIL] libtenzza_engine.so runtime not available!" << std::endl;
         return 1;
+    }
+
+    {
+        using duckdb::tenzza::GpuHardwareCostProfile;
+        using duckdb::tenzza::ShouldUseResidualJoinBuildGroupRewrite;
+
+        GpuHardwareCostProfile discrete_high_cu;
+        discrete_high_cu.unified_memory = false;
+        discrete_high_cu.sm_count = 128u;
+        discrete_high_cu.l2_cache_bytes = 72ULL << 20;
+        CHECK_TRUE(ShouldUseResidualJoinBuildGroupRewrite(discrete_high_cu, 6001215ULL, 100000ULL),
+                   "Discrete high-CU GPU must enable residual join build-side GROUP BY at 6M rows");
+        CHECK_TRUE(ShouldUseResidualJoinBuildGroupRewrite(discrete_high_cu, 40000ULL, 10000ULL),
+                   "Discrete high-CU GPU must enable residual join build-side GROUP BY at 40K rows");
+        CHECK_TRUE(!ShouldUseResidualJoinBuildGroupRewrite(discrete_high_cu, 1ULL, 10000ULL),
+                   "Degenerate build_rows < 2 must disable residual join build-side GROUP BY");
+
+        GpuHardwareCostProfile low_cu_uma;
+        low_cu_uma.unified_memory = true;
+        low_cu_uma.sm_count = 10u;
+        low_cu_uma.l2_cache_bytes = 4ULL << 20;
+        CHECK_TRUE(!ShouldUseResidualJoinBuildGroupRewrite(low_cu_uma, 6001215ULL, 100000ULL),
+                   "Low-CU UMA GPU must skip large L2-spilling 6M build-side GROUP BY rewrite");
+        CHECK_TRUE(!ShouldUseResidualJoinBuildGroupRewrite(low_cu_uma, 500000ULL, 100000ULL),
+                   "Low-CU UMA GPU must skip L2-spilling 500K build-side GROUP BY rewrite");
+        CHECK_TRUE(ShouldUseResidualJoinBuildGroupRewrite(low_cu_uma, 40000ULL, 10000ULL),
+                   "Low-CU UMA GPU may still run L2-resident 40K skewed build-side GROUP BY");
+
+        GpuHardwareCostProfile low_cu_discrete;
+        low_cu_discrete.unified_memory = false;
+        low_cu_discrete.sm_count = 16u;
+        low_cu_discrete.l2_cache_bytes = 4ULL << 20;
+        CHECK_TRUE(!ShouldUseResidualJoinBuildGroupRewrite(low_cu_discrete, 6001215ULL, 100000ULL),
+                   "Low-CU discrete GPU (<24 SMs) must skip L2-spilling 6M build-side GROUP BY");
     }
 
     RunWindowSetOpSingleAndForcedSuite();
