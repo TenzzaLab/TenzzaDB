@@ -47,7 +47,7 @@ template<class Type> __device__ int compare(Type lhs,Type rhs) {
 }
 template<class Type> __device__ Type canonical(Type value) {
     if(value!=value) return sizeof(Type)==4 ? Type(asFloat(0x7fc00000u)):Type(asDouble(0x7ff8000000000000ULL));
-    return value==0 ? Type(0):value;
+    return value;
 }
 template<class Type> __device__ constexpr Word upper() { return ~0ULL >> (64-8*sizeof(Type)+(Type(-1)<0)); }
 template<class Type> __device__ constexpr Int lower() { return Type(-1)<0 ? -Int(upper<Type>())-1:0; }

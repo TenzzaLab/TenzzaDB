@@ -36,11 +36,13 @@ uint8_t NativeKeyDTypeBits(uint8_t dt, uint8_t is_dict_code) {
     case TENZZA_DTYPE_I16:
     case TENZZA_DTYPE_U16:  return 16u;
     case TENZZA_DTYPE_I32:
-    case TENZZA_DTYPE_U32:
-    case TENZZA_DTYPE_F32:  return 32u;
+    case TENZZA_DTYPE_U32:  return 32u;
     case TENZZA_DTYPE_I64:
-    case TENZZA_DTYPE_U64:
-    case TENZZA_DTYPE_F64:  return 64u;
+    case TENZZA_DTYPE_U64:  return 64u;
+    // Exclude F32/F64 from lossy inline order-key packing so signed zero (-0.0 vs +0.0)
+    // is preserved via rep_row_id while still merging -0.0 == +0.0 into one group.
+    case TENZZA_DTYPE_F32:
+    case TENZZA_DTYPE_F64:
     default:                return 0u;
     }
 }

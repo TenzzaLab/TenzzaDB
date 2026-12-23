@@ -195,9 +195,9 @@ __global__ void A5GatherFixedSliceKernel(GaggDeviceCol src, const uint32_t *row_
         } else {
             T val = ReadFixedTyped<T>(src, r);
             if constexpr (std::is_same_v<T, float>) {
-                val = tenzza::runtime::semantics::CanonicalizeF32(val);
+                val = tenzza::runtime::semantics::CanonicalizeNaNF32(val);
             } else if constexpr (std::is_same_v<T, double>) {
-                val = tenzza::runtime::semantics::CanonicalizeF64(val);
+                val = tenzza::runtime::semantics::CanonicalizeNaNF64(val);
             }
             dst_data[dst_i] = val;
             d_valid_u8_out[i] = 1u;
@@ -1144,11 +1144,14 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
     const uint32_t *d_act_rows = ctx.d_active_rows;
     uint64_t eff_budget = plan->vram_budget_bytes;
     if (eff_budget == 0ULL) {
-        const uint64_t total_b = tenzza::runtime::hw::GetGpuDeviceProfile(device_id).total_vram_bytes;
-        if (total_b > 0ULL) {
-            eff_budget = std::max<uint64_t>(256ULL << 20, total_b / 8ULL);
-        } else {
-            eff_budget = 256ULL << 20;
+        const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+        const uint64_t total_b = prof.total_vram_bytes;
+        eff_budget = (total_b > 0ULL) ? std::max<uint64_t>(256ULL << 20, total_b / 8ULL)
+                                      : (256ULL << 20);
+        uint64_t eff_free = 0ULL;
+        const uint64_t arb_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
+        if (eff_free > 0ULL && arb_cap > 0ULL) {
+            eff_budget = std::min<uint64_t>(eff_budget, std::max<uint64_t>(128ULL << 20, arb_cap / 2ULL));
         }
     }
 

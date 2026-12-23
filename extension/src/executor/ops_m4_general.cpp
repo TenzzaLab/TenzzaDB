@@ -14,6 +14,7 @@
 #include "executor/cancel_bridge.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/ops_relational_ext.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
@@ -385,8 +386,8 @@ bool TryExtractRangeOffsetM4(const Expression &offset_expr, const Expression *or
         }
     }
 
-    // DECIMAL RANGE ordering (width <= 18 -> int64 scaled units)
-    if (oid == LogicalTypeId::DECIMAL && DecimalType::GetWidth(order_type) <= 18u) {
+    // DECIMAL RANGE ordering (width 1..38 -> scaled units fitting in non-negative int64)
+    if (oid == LogicalTypeId::DECIMAL) {
         try {
             Value cast_dec = v.DefaultCastAs(order_type);
             int64_t raw_scaled = 0LL;
@@ -400,6 +401,20 @@ bool TryExtractRangeOffsetM4(const Expression &offset_expr, const Expression *or
             case PhysicalType::INT64:
                 raw_scaled = cast_dec.GetValueUnsafe<int64_t>();
                 break;
+            case PhysicalType::INT128: {
+                const hugeint_t h = cast_dec.GetValueUnsafe<hugeint_t>();
+                if (h.upper < 0LL) {
+                    fail_reason = "bounded RANGE DECIMAL offset cannot be negative";
+                    return false;
+                }
+                if (h.upper > 0LL ||
+                    h.lower > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    fail_reason = "bounded RANGE wide DECIMAL offset exceeds int64 scalar range";
+                    return false;
+                }
+                raw_scaled = static_cast<int64_t>(h.lower);
+                break;
+            }
             default:
                 fail_reason = "unsupported DECIMAL physical width in bounded RANGE";
                 return false;
@@ -1685,15 +1700,11 @@ bool TryExtractMultiQuantileParams(const BoundAggregateExpression &agg_expr,
             fail_reason_out = "empty quantile list is unsupported on GPU";
             return false;
         }
-        if (desc) {
-            fail_reason_out = "negative/descending multi-quantile list is unsupported on GPU";
-            return false;
-        }
         quantiles_out.reserve(raw_quantiles.size());
         for (size_t i = 0u; i < raw_quantiles.size(); ++i) {
             if (raw_quantiles[i].IsNull()) {
-                fail_reason_out = "NULL entry in multi-quantile list is unsupported on GPU";
-                return false;
+                quantiles_out.push_back(std::numeric_limits<double>::quiet_NaN());
+                continue;
             }
             const double q =
                 raw_quantiles[i].DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
@@ -2096,9 +2107,9 @@ DeviceTable ExecuteAsofJoinNode(ExecRuntimeState &state, const ExecNode &node) {
         throw NotImplementedException("Unsupported JoinType in GPU ASOF JOIN");
     }
     if (join_kind != TENZZA_JOIN_INNER && join_kind != TENZZA_JOIN_LEFT &&
-        join_kind != TENZZA_JOIN_RIGHT && join_kind != TENZZA_JOIN_SEMI &&
-        join_kind != TENZZA_JOIN_ANTI) {
-        throw NotImplementedException("ASOF JOIN only supports INNER, LEFT, RIGHT, SEMI, ANTI");
+        join_kind != TENZZA_JOIN_RIGHT && join_kind != TENZZA_JOIN_FULL &&
+        join_kind != TENZZA_JOIN_SEMI && join_kind != TENZZA_JOIN_ANTI) {
+        throw NotImplementedException("ASOF JOIN only supports INNER, LEFT, RIGHT, FULL, SEMI, ANTI");
     }
 
     std::vector<DeviceColumn> probe_key_cols;
@@ -2204,9 +2215,20 @@ DeviceTable ExecuteAsofJoinNode(ExecRuntimeState &state, const ExecNode &node) {
     aplan.asof_cmp_op = asof_cmp_op;
     aplan.collation_is_non_binary = 0u;
 
+    if (node.join_predicate != nullptr) {
+        if (join_kind != TENZZA_JOIN_INNER && join_kind != TENZZA_JOIN_LEFT &&
+            join_kind != TENZZA_JOIN_RIGHT && join_kind != TENZZA_JOIN_FULL) {
+            throw NotImplementedException(
+                "ASOF JOIN residual predicate only supports INNER, LEFT, RIGHT, FULL");
+        }
+        return ExecuteAsofJoinWithResidualOnGpu(state, node, lhs_table, rhs_table, join_kind,
+                                                build_desc, probe_desc, aplan);
+    }
+
     uint64_t cap_pairs = std::max<uint64_t>(
-        64ULL, (join_kind == TENZZA_JOIN_RIGHT) ? (lhs_table.row_count + rhs_table.row_count)
-                                                : lhs_table.row_count);
+        64ULL, (join_kind == TENZZA_JOIN_RIGHT || join_kind == TENZZA_JOIN_FULL)
+                   ? (lhs_table.row_count + rhs_table.row_count)
+                   : lhs_table.row_count);
     DeviceBuffer d_probe_ids;
     DeviceBuffer d_build_ids;
     TenzzaJoinResultDesc jres;
@@ -2245,8 +2267,8 @@ DeviceTable ExecuteAsofJoinNode(ExecRuntimeState &state, const ExecNode &node) {
     out.row_count = out_rows;
     out.device_id = state.device_id;
     out.bindings = node.output_bindings;
-    const bool lhs_nullable = (join_kind == TENZZA_JOIN_RIGHT);
-    const bool rhs_nullable = (join_kind == TENZZA_JOIN_LEFT);
+    const bool lhs_nullable = (join_kind == TENZZA_JOIN_RIGHT || join_kind == TENZZA_JOIN_FULL);
+    const bool rhs_nullable = (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_FULL);
 
     auto append_gathered = [&](const DeviceTable &src, const vector<idx_t> &pmap,
                                const int32_t *d_ids, bool allow_null_sentinel) {

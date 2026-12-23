@@ -43,6 +43,39 @@ __device__ __forceinline__ bool FsstDecompressBoundedDev(const uint8_t *cptr, ui
 // Hybrid Per-Segment SMEM-FSST I64 & BOOL Kernels
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ bool ReadHybridFsstRowDev(const ExtStrInputDev &src,
+                                                     const VarcharNativeSegDesc &s_seg,
+                                                     const uint64_t *vwords, uint32_t lr,
+                                                     const uint8_t *&cptr_out,
+                                                     uint32_t &clen_out) {
+    cptr_out = nullptr;
+    clen_out = 0u;
+    if (!tenzza::tl::ValidityBitIsValid(s_seg.valid_kind, vwords, lr)) return false;
+    if (s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+        if (!src.d_packed || !src.d_offsets || !src.d_bytes) return false;
+        const uint32_t code = tenzza::tl::UnpackBitpackedU32(
+            src.d_packed + s_seg.packed_off, lr, s_seg.bit_width);
+        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+            code, s_seg.num_entries, s_seg.empty_code, s_seg.bytes_len,
+            src.d_offsets + s_seg.idx_off, src.d_bytes + s_seg.bytes_off);
+        if (sp.is_null != 0u) return false;
+        if (s_seg.has_symtable && sp.len > 0u && sp.ptr != nullptr) {
+            cptr_out = sp.ptr;
+            clen_out = sp.len;
+        }
+        return true;
+    }
+    if (s_seg.has_symtable && src.d_fsst_coffs && src.d_fsst_clens && src.d_bytes) {
+        const uint32_t clen = src.d_fsst_clens[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
+        if (clen > 0u) {
+            const uint32_t coff = src.d_fsst_coffs[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
+            cptr_out = src.d_bytes + s_seg.bytes_off + coff;
+            clen_out = clen;
+        }
+    }
+    return true;
+}
+
 template <typename EvalOp>
 __global__ void HybridFsstI64Kernel(ExtStrInputDev src,
                                     const HybridSegSlice *__restrict__ d_fsst,
@@ -90,30 +123,22 @@ __global__ void HybridFsstI64Kernel(ExtStrInputDev src,
             if (rel < local_count) {
                 const uint32_t lr = local_start + rel;
                 const uint64_t out_row = out_base + static_cast<uint64_t>(rel);
-                if (tenzza::tl::ValidityBitIsValid(s_seg.valid_kind, vwords, lr)) {
+                const uint8_t *cptr = nullptr;
+                uint32_t clen = 0u;
+                if (ReadHybridFsstRowDev(src, s_seg, vwords, lr, cptr, clen)) {
                     vf = 1u;
                     bool u = false;
-                    if (!s_seg.has_symtable || !src.d_fsst_coffs || !src.d_fsst_clens ||
-                        !src.d_bytes) {
+                    if (clen == 0u) {
                         dst_i64[out_row] = EvalOp::EvalI64(s_op, nullptr, 0u, u);
                     } else {
-                        const uint32_t clen =
-                            src.d_fsst_clens[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                        if (clen == 0u) {
-                            dst_i64[out_row] = EvalOp::EvalI64(s_op, nullptr, 0u, u);
+                        uint8_t dec[kFsstStackBufBytes];
+                        uint32_t dl = 0u;
+                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                                                     kFsstStackBufBytes, dl)) {
+                            dst_i64[out_row] = EvalOp::EvalI64(s_op, dec, dl, u);
                         } else {
-                            const uint32_t coff =
-                                src.d_fsst_coffs[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                            const uint8_t *cptr = src.d_bytes + s_seg.bytes_off + coff;
-                            uint8_t dec[kFsstStackBufBytes];
-                            uint32_t dl = 0u;
-                            if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                                         kFsstStackBufBytes, dl)) {
-                                dst_i64[out_row] = EvalOp::EvalI64(s_op, dec, dl, u);
-                            } else {
-                                u = true;
-                                dst_i64[out_row] = 0LL;
-                            }
+                            u = true;
+                            dst_i64[out_row] = 0LL;
                         }
                     }
                     if (u) l_unsup = 1u;
@@ -177,33 +202,24 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
             if (rel < local_count) {
                 const uint32_t lr = local_start + rel;
                 const uint64_t out_row = out_base + static_cast<uint64_t>(rel);
-                if (tenzza::tl::ValidityBitIsValid(s_seg.valid_kind, vwords, lr)) {
+                const uint8_t *cptr = nullptr;
+                uint32_t clen = 0u;
+                if (ReadHybridFsstRowDev(src, s_seg, vwords, lr, cptr, clen)) {
                     vf = 1u;
                     bool u = false;
                     bool hit = false;
-                    if (!s_seg.has_symtable || !src.d_fsst_coffs || !src.d_fsst_clens ||
-                        !src.d_bytes) {
+                    if (clen == 0u) {
                         hit = ContainsReqLitDev(nullptr, 0u, req_lit) &&
                               EvalOp::EvalBool(s_op, nullptr, 0u, u);
                     } else {
-                        const uint32_t clen =
-                            src.d_fsst_clens[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                        if (clen == 0u) {
-                            hit = ContainsReqLitDev(nullptr, 0u, req_lit) &&
-                                  EvalOp::EvalBool(s_op, nullptr, 0u, u);
+                        uint8_t dec[kFsstStackBufBytes];
+                        uint32_t dl = 0u;
+                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                                                     kFsstStackBufBytes, dl)) {
+                            hit = ContainsReqLitDev(dec, dl, req_lit) &&
+                                  EvalOp::EvalBool(s_op, dec, dl, u);
                         } else {
-                            const uint32_t coff =
-                                src.d_fsst_coffs[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                            const uint8_t *cptr = src.d_bytes + s_seg.bytes_off + coff;
-                            uint8_t dec[kFsstStackBufBytes];
-                            uint32_t dl = 0u;
-                            if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                                         kFsstStackBufBytes, dl)) {
-                                hit = ContainsReqLitDev(dec, dl, req_lit) &&
-                                      EvalOp::EvalBool(s_op, dec, dl, u);
-                            } else {
-                                u = true;
-                            }
+                            u = true;
                         }
                     }
                     if (u) l_unsup = 1u;
@@ -532,31 +548,23 @@ __global__ void HybridFsstMeasureVarcharKernel(ExtStrInputDev src,
             if (rel < local_count) {
                 const uint32_t lr = local_start + rel;
                 const uint64_t out_row = out_base + static_cast<uint64_t>(rel);
-                if (tenzza::tl::ValidityBitIsValid(s_seg.valid_kind, vwords, lr)) {
+                const uint8_t *cptr = nullptr;
+                uint32_t clen = 0u;
+                if (ReadHybridFsstRowDev(src, s_seg, vwords, lr, cptr, clen)) {
                     vf = 1u;
                     uint32_t olen = 0u;
                     bool u = false;
                     bool ovf = false;
-                    if (!s_seg.has_symtable || !src.d_fsst_coffs || !src.d_fsst_clens ||
-                        !src.d_bytes) {
+                    if (clen == 0u) {
                         EvalOp::EvalVarcharMeasure(s_op, nullptr, 0u, olen, u, ovf);
                     } else {
-                        const uint32_t clen =
-                            src.d_fsst_clens[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                        if (clen == 0u) {
-                            EvalOp::EvalVarcharMeasure(s_op, nullptr, 0u, olen, u, ovf);
+                        uint8_t dec[kFsstStackBufBytes];
+                        uint32_t dl = 0u;
+                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                                                     kFsstStackBufBytes, dl)) {
+                            EvalOp::EvalVarcharMeasure(s_op, dec, dl, olen, u, ovf);
                         } else {
-                            const uint32_t coff =
-                                src.d_fsst_coffs[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                            const uint8_t *cptr = src.d_bytes + s_seg.bytes_off + coff;
-                            uint8_t dec[kFsstStackBufBytes];
-                            uint32_t dl = 0u;
-                            if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                                         kFsstStackBufBytes, dl)) {
-                                EvalOp::EvalVarcharMeasure(s_op, dec, dl, olen, u, ovf);
-                            } else {
-                                u = true;
-                            }
+                            u = true;
                         }
                     }
                     if (u) l_err |= kHybridErrUnsup;
@@ -617,26 +625,19 @@ __global__ void HybridFsstWriteVarcharKernel(ExtStrInputDev src,
             const uint32_t rel = off + tid;
             if (rel >= local_count) continue;
             const uint32_t lr = local_start + rel;
-            if (!tenzza::tl::ValidityBitIsValid(s_seg.valid_kind, vwords, lr)) continue;
+            const uint8_t *cptr = nullptr;
+            uint32_t clen = 0u;
+            if (!ReadHybridFsstRowDev(src, s_seg, vwords, lr, cptr, clen)) continue;
             const uint64_t out_row = out_base + static_cast<uint64_t>(rel);
             uint8_t *dst = dst_bytes + dst_offsets[out_row];
-            if (!s_seg.has_symtable || !src.d_fsst_coffs || !src.d_fsst_clens || !src.d_bytes) {
+            if (clen == 0u) {
                 EvalOp::EvalVarcharWrite(s_op, nullptr, 0u, dst);
             } else {
-                const uint32_t clen =
-                    src.d_fsst_clens[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                if (clen == 0u) {
-                    EvalOp::EvalVarcharWrite(s_op, nullptr, 0u, dst);
-                } else {
-                    const uint32_t coff =
-                        src.d_fsst_coffs[s_seg.fsst_row_off + static_cast<uint64_t>(lr)];
-                    const uint8_t *cptr = src.d_bytes + s_seg.bytes_off + coff;
-                    uint8_t dec[kFsstStackBufBytes];
-                    uint32_t dl = 0u;
-                    if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                                 kFsstStackBufBytes, dl)) {
-                        EvalOp::EvalVarcharWrite(s_op, dec, dl, dst);
-                    }
+                uint8_t dec[kFsstStackBufBytes];
+                uint32_t dl = 0u;
+                if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                                             kFsstStackBufBytes, dl)) {
+                    EvalOp::EvalVarcharWrite(s_op, dec, dl, dst);
                 }
             }
         }

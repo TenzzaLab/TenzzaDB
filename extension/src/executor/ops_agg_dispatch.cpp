@@ -88,6 +88,12 @@
 namespace duckdb {
 namespace tenzza {
 
+bool ShouldProactivelyChunkAggInput(const ExecNode &agg_node, const DeviceTable &input);
+bool TryExecuteChunkedVarcharAggWithLimitOpts(
+    ExecRuntimeState &state, const ExecNode &agg_node,
+    const std::vector<const ExecNode *> &proj_chain, const DeviceTable &base_table,
+    const ops_detail::GroupedAggExecOptions *override_opts, DeviceTable &out_table);
+
 using namespace ops_detail;
 
 namespace {
@@ -1237,17 +1243,12 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                     ? base_input.filter_surviving_count
                     : base_input.row_count;
             if (ld_chunk_elig && ld_any_vref && ld_eff_rows > 8388608ULL &&
-                IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, true)) {
-                if (has_limit_opt) {
-                    throw FlatVarcharOverflowException(
-                        "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
-                }
+                (!has_limit_opt || state.forced_variant.empty())) {
                 DeviceTable chunked_out;
-                if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
-                                                            base_input, chunked_out)) {
-                    if (captured_work_out != nullptr) {
-                        captured_work_out->valid = false;
-                    }
+                if (TryExecuteChunkedVarcharAggWithLimitOpts(state, node, ld_plan.below_projs,
+                                                             base_input, override_opts,
+                                                             chunked_out)) {
+                    if (captured_work_out != nullptr) captured_work_out->valid = false;
                     return chunked_out;
                 }
             }
@@ -1260,15 +1261,12 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 EnsureHostTableUploadedToGpu(state, stage);
                 input = std::move(stage);
             } catch (const FlatVarcharOverflowException &) {
-                if (!ld_chunk_elig || has_limit_opt) {
-                    throw;
-                }
                 DeviceTable chunked_out;
-                if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
-                                                            base_input, chunked_out)) {
-                    if (captured_work_out != nullptr) {
-                        captured_work_out->valid = false;
-                    }
+                if (ld_chunk_elig &&
+                    TryExecuteChunkedVarcharAggWithLimitOpts(state, node, ld_plan.below_projs,
+                                                             base_input, override_opts,
+                                                             chunked_out)) {
+                    if (captured_work_out != nullptr) captured_work_out->valid = false;
                     return chunked_out;
                 }
                 throw;
@@ -1348,21 +1346,13 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                          base_tbl.filter_surviving_count <= base_tbl.row_count)
                             ? base_tbl.filter_surviving_count
                             : base_tbl.row_count;
-                    const bool chunk_proactive =
-                        any_vref && eff_rows > 8388608ULL &&
-                        IsAggregateEligibleForChunkedVarchar(node, peeled_projs, true);
-                    if (chunk_proactive) {
-                        if (has_limit_opt) {
-                            // Let TopN-over-Aggregate cleanly fall back to full chunked agg + SortV2.
-                            throw FlatVarcharOverflowException(
-                                "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
-                        }
+                    if (any_vref && eff_rows > 8388608ULL &&
+                        (!has_limit_opt || state.forced_variant.empty())) {
                         DeviceTable chunked_out;
-                        if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
-                                                                    base_tbl, chunked_out)) {
-                            if (captured_work_out != nullptr) {
-                                captured_work_out->valid = false;
-                            }
+                        if (TryExecuteChunkedVarcharAggWithLimitOpts(state, node, peeled_projs,
+                                                                     base_tbl, override_opts,
+                                                                     chunked_out)) {
+                            if (captured_work_out != nullptr) captured_work_out->valid = false;
                             return chunked_out;
                         }
                     }
@@ -1379,15 +1369,11 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                         }
                         input = std::move(stage);
                     } catch (const FlatVarcharOverflowException &) {
-                        if (has_limit_opt) {
-                            throw;
-                        }
                         DeviceTable chunked_out;
-                        if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
-                                                                    base_tbl, chunked_out)) {
-                            if (captured_work_out != nullptr) {
-                                captured_work_out->valid = false;
-                            }
+                        if (TryExecuteChunkedVarcharAggWithLimitOpts(state, node, peeled_projs,
+                                                                     base_tbl, override_opts,
+                                                                     chunked_out)) {
+                            if (captured_work_out != nullptr) captured_work_out->valid = false;
                             return chunked_out;
                         }
                         throw;
@@ -1418,6 +1404,15 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     if (num_keys > 0 && input.row_count == 0ULL) {
         RecordEmptyGroupedAggVariant(state, override_opts);
         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    }
+    if (ShouldProactivelyChunkAggInput(node, input) && (!has_limit_opt || state.forced_variant.empty())) {
+        std::vector<const ExecNode *> no_projs;
+        DeviceTable chunked_out;
+        if (TryExecuteChunkedVarcharAggWithLimitOpts(state, node, no_projs, input, override_opts,
+                                                     chunked_out)) {
+            if (captured_work_out != nullptr) captured_work_out->valid = false;
+            return chunked_out;
+        }
     }
 
     if (input.has_filter_bitmask) {
@@ -1467,7 +1462,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 input.filter_surviving_count = surv;
                 have_surv = true;
             }
-            if (have_surv && surv <= 16777216ULL && surv * 4ULL < input.row_count) {
+            if (have_surv && surv <= 4194304ULL && surv * 4ULL < input.row_count) {
                 need_compact = true;
             }
         }
@@ -1610,6 +1605,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     bool any_dict_lifted_key = false;
     bool defer_dict_topk = false;
 
+    try {
     for (int vt_attempt = 0; vt_attempt < 2; ++vt_attempt) {
         const bool allow_inline_vlen = (vt_attempt == 0) && (state.forced_variant.compare(0, 4, "str.") != 0);
         any_val_transform = false;
@@ -2401,6 +2397,21 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             continue;
         }
         break;
+    }
+    } catch (const FlatVarcharOverflowException &) {
+        work_table = DeviceTable();
+        d_rep_row_ids.Reset();
+        out_key_cols.clear();
+        out_agg_cols.clear();
+        std::vector<const ExecNode *> no_projs;
+        DeviceTable chunked_out;
+        if (input.row_count > 65536ULL &&
+            TryExecuteChunkedVarcharAggWithLimitOpts(state, node, no_projs, input, override_opts,
+                                                     chunked_out)) {
+            if (captured_work_out != nullptr) captured_work_out->valid = false;
+            return chunked_out;
+        }
+        throw;
     }
 
     DeviceTable out;

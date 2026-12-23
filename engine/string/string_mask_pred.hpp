@@ -241,7 +241,10 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
         const bool whole_chunk_in_seg =
             (seg_idx < v.num_segs) && (base >= seg.row_start) && (chunk_end <= seg_end);
 
-        if (whole_chunk_in_seg && seg.encoding == TENZZA_VNATIVE_SEG_FSST && seg.has_symtable) {
+        if (whole_chunk_in_seg &&
+            (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
+             seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
+            seg.has_symtable) {
             if (loaded_fsst_seg != seg.fsst_seg_id) {
                 const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
                 s_sym[tid] = v.d_fsst_syms[fbase + tid];
@@ -278,16 +281,40 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                                         : 0u;
                             }
                         }
-                    } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+                    } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
+                               seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
                         if (ValidityBitIsValid(seg.valid_kind, SegValidPtr(v, seg), r)) {
-                            const uint32_t cl =
-                                seg.has_symtable ? v.d_fsst_clens[seg.fsst_row_off + r] : 0u;
-                            const uint32_t co =
-                                (cl > 0u) ? v.d_fsst_coffs[seg.fsst_row_off + r] : 0u;
-                            match_bit = EvalFsstMultiPred(s_ops, v.d_bytes + seg.bytes_off, co, cl,
-                                                          s_sym, s_slen, cm0_ptr)
-                                            ? 1u
-                                            : 0u;
+                            bool ok_v = true;
+                            uint32_t cl = 0u, co = 0u;
+                            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                                uint32_t code = 0u;
+                                ok_v = ReadLocalDictCodeFast(v, seg, r, code);
+                                if (ok_v && seg.has_symtable) {
+                                    const uint8_t *sbytes = v.d_bytes + seg.bytes_off;
+                                    const auto sp = VarcharNativeReadLocalDictEntry(
+                                        code, seg.num_entries, seg.empty_code, seg.bytes_len,
+                                        v.d_idx + seg.idx_off, sbytes);
+                                    ok_v = (sp.is_null == 0u);
+                                    if (ok_v && sp.len > 0u && sp.ptr != nullptr) {
+                                        co = static_cast<uint32_t>(sp.ptr - sbytes);
+                                        cl = sp.len;
+                                    }
+                                }
+                            } else {
+                                cl = (seg.has_symtable && v.d_fsst_clens)
+                                         ? v.d_fsst_clens[seg.fsst_row_off + r]
+                                         : 0u;
+                                co = (cl > 0u && v.d_fsst_coffs)
+                                         ? v.d_fsst_coffs[seg.fsst_row_off + r]
+                                         : 0u;
+                            }
+                            if (ok_v) {
+                                match_bit =
+                                    EvalFsstMultiPred(s_ops, v.d_bytes + seg.bytes_off, co, cl,
+                                                      s_sym, s_slen, cm0_ptr)
+                                        ? 1u
+                                        : 0u;
+                            }
                         }
                     } else {
                         const auto sp = ReadUncompRow(v, seg, r);
@@ -319,22 +346,45 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                                             : 0u;
                                 }
                             }
-                        } else if (rseg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+                        } else if (rseg.encoding == TENZZA_VNATIVE_SEG_FSST ||
+                                   rseg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
                             if (ValidityBitIsValid(rseg.valid_kind, SegValidPtr(v, rseg), rr)) {
-                                const uint32_t cl =
-                                    rseg.has_symtable ? v.d_fsst_clens[rseg.fsst_row_off + rr] : 0u;
-                                const uint32_t co =
-                                    (cl > 0u) ? v.d_fsst_coffs[rseg.fsst_row_off + rr] : 0u;
-                                const size_t fbase = static_cast<size_t>(rseg.fsst_seg_id) * 256u;
-                                const uint64_t *gsym =
-                                    rseg.has_symtable ? (v.d_fsst_syms + fbase) : nullptr;
-                                const uint8_t *gslen =
-                                    rseg.has_symtable ? (v.d_fsst_slens + fbase) : nullptr;
-                                match_bit =
-                                    EvalFsstMultiPred(s_ops, v.d_bytes + rseg.bytes_off, co, cl,
-                                                      gsym, gslen, cm0_ptr)
-                                        ? 1u
-                                        : 0u;
+                                bool ok_v = true;
+                                uint32_t cl = 0u, co = 0u;
+                                if (rseg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                                    uint32_t code = 0u;
+                                    ok_v = ReadLocalDictCodeFast(v, rseg, rr, code);
+                                    if (ok_v && rseg.has_symtable) {
+                                        const uint8_t *sbytes = v.d_bytes + rseg.bytes_off;
+                                        const auto sp = VarcharNativeReadLocalDictEntry(
+                                            code, rseg.num_entries, rseg.empty_code, rseg.bytes_len,
+                                            v.d_idx + rseg.idx_off, sbytes);
+                                        ok_v = (sp.is_null == 0u);
+                                        if (ok_v && sp.len > 0u && sp.ptr != nullptr) {
+                                            co = static_cast<uint32_t>(sp.ptr - sbytes);
+                                            cl = sp.len;
+                                        }
+                                    }
+                                } else {
+                                    cl = (rseg.has_symtable && v.d_fsst_clens)
+                                             ? v.d_fsst_clens[rseg.fsst_row_off + rr]
+                                             : 0u;
+                                    co = (cl > 0u && v.d_fsst_coffs)
+                                             ? v.d_fsst_coffs[rseg.fsst_row_off + rr]
+                                             : 0u;
+                                }
+                                if (ok_v) {
+                                    const size_t fbase = static_cast<size_t>(rseg.fsst_seg_id) * 256u;
+                                    const uint64_t *gsym =
+                                        rseg.has_symtable ? (v.d_fsst_syms + fbase) : nullptr;
+                                    const uint8_t *gslen =
+                                        rseg.has_symtable ? (v.d_fsst_slens + fbase) : nullptr;
+                                    match_bit =
+                                        EvalFsstMultiPred(s_ops, v.d_bytes + rseg.bytes_off, co, cl,
+                                                          gsym, gslen, cm0_ptr)
+                                            ? 1u
+                                            : 0u;
+                                }
                             }
                         } else {
                             const auto sp = ReadUncompRow(v, rseg, rr);

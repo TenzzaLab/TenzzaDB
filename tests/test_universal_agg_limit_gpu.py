@@ -482,8 +482,10 @@ def test_list_quantile_native_gpu_and_fail_closed(agg_conns) -> None:
     for sql in list_queries:
         _assert_oracle_parity(gpu_strict, oracle, sql)
 
-    # Unsupported 3-arg arg_min still fails closed under require_native=True with clean auto fallback.
-    bad_sql = "SELECT arg_min(grp, iv, 2) FROM items"
+    # R6: constant-k 3-arg arg_min now executes natively on GPU with parity.
+    _assert_oracle_parity(gpu_strict, oracle, "SELECT arg_min(grp, iv, 2) FROM items")
+    # Non-scalar k in 3-arg arg_min fails closed under require_native=True with clean auto fallback.
+    bad_sql = "SELECT histogram(iv) FROM items"
     with pytest.raises(duckdb.NotImplementedException) as exc_info:
         gpu_strict.execute(bad_sql).fetchall()
     assert "NATIVE_PLAN_UNAVAILABLE" in str(exc_info.value)

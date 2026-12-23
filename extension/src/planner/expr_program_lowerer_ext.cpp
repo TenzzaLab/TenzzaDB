@@ -371,6 +371,38 @@ bool TryIntervalFixedMicros(int32_t days, int64_t micros, int64_t &out_micros) {
     return true;
 }
 
+namespace {
+
+bool EmitCheckedDateToTimestampCast(ExprLoweringBuilder &b, uint8_t dreg, uint8_t &out_ts_reg) {
+    uint64_t cast_meta = 0ULL;
+    if (!PlanGpuCast(LogicalType::DATE, LogicalType::TIMESTAMP, cast_meta)) {
+        return b.Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                      "DATE->TIMESTAMP cast metadata unavailable");
+    }
+    const uint8_t cflags =
+        static_cast<uint8_t>(expr_cast::kLogicalCast | TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+    return b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, dreg, 0u, 0u, cflags, 0u,
+                                     0LL, cast_meta),
+                       out_ts_reg);
+}
+
+// Checked finite DATE (I32) or TIMESTAMP (I64) +/- constant delta, preserving NULL and +/-infinity
+// sentinels while rejecting finite sums overflowing or colliding with +/-INT_MAX or INT_MIN.
+// Uses aux_u8=1 temporal sentinel-preserving mode on TENZZA_EOP_ADD / TENZZA_EOP_SUBTRACT.
+bool EmitCheckedFiniteTemporalAddSub(ExprLoweringBuilder &b, TenzzaDType dt, TenzzaExprOp arith_op,
+                                     uint8_t src_reg, int64_t delta, uint8_t &out_reg) {
+    const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+    const bool is_i32 = (dt == TENZZA_DTYPE_I32);
+    uint8_t c_delta = 0u;
+    if (!(is_i32 ? b.EmitConstI32(static_cast<int32_t>(delta), c_delta)
+                 : b.EmitConstI64(delta, c_delta))) {
+        return false;
+    }
+    return b.EmitInstr(MakeExprInstr(arith_op, dt, src_reg, c_delta, 0u, ov_fl, 1u), out_reg);
+}
+
+} // namespace
+
 bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &fn,
                                                 const std::string &lname, uint8_t &out_reg,
                                                 bool &handled) {
@@ -423,67 +455,14 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
         }
         if (date_arg != nullptr && int_arg != nullptr) {
             handled = true;
-            uint8_t dreg = 0u, nreg = 0u, y = 0u, is_nf = 0u, z32 = 0u, safe_d = 0u;
-            uint8_t inf_or_null = 0u, sum32 = 0u;
-            int64_t n_const_val = 0LL;
-            const bool n_is_nonnull_const = TryExtractConstInt64(*int_arg, n_const_val);
-            if (!LowerNode(*date_arg, dreg) || !LowerNode(*int_arg, nreg) ||
-                !EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, dreg, 0u, 0u,
-                                         0u, static_cast<uint8_t>(TENZZA_DTYPE_I32)),
-                           y) ||
-                !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, y), is_nf) ||
-                !EmitConstI32(0, z32) ||
-                !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, is_nf, z32, dreg),
-                           safe_d)) {
+            uint8_t dreg = 0u, nreg = 0u;
+            if (!LowerNode(*date_arg, dreg) || !LowerNode(*int_arg, nreg)) {
                 return false;
-            }
-            if (n_is_nonnull_const) {
-                inf_or_null = dreg;
-            } else {
-                uint8_t has_rhs = 0u, null32 = 0u;
-                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, nreg),
-                               has_rhs) ||
-                    !EmitNullConst(LogicalType::DATE, null32) ||
-                    !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, has_rhs, dreg,
-                                             null32),
-                               inf_or_null)) {
-                    return false;
-                }
             }
             const TenzzaExprOp aop = (lname == "+") ? TENZZA_EOP_ADD : TENZZA_EOP_SUBTRACT;
             const TenzzaDType ndt = RegDType(nreg);
-            const bool n_const_safe_zero =
-                n_is_nonnull_const &&
-                n_const_val > -static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
-                n_const_val < static_cast<int64_t>(std::numeric_limits<int32_t>::max());
             out.has_checked_overflow = true;
-            // Mask nreg to 0 when dreg is NULL or +/-infinity BEFORE checked arithmetic so
-            // DATE 'infinity' - (-2147483648)::INT and NULL::DATE - (-2147483648)::INT never
-            // trigger spurious overflow.
-            if (ndt == TENZZA_DTYPE_I64) {
-                uint8_t d64 = 0u, safe_n64 = nreg, s64 = 0u;
-                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, safe_d, 0u, 0u, 0u,
-                                             static_cast<uint8_t>(TENZZA_DTYPE_I32)),
-                               d64)) {
-                    return false;
-                }
-                if (!n_const_safe_zero) {
-                    uint8_t z64 = 0u;
-                    if (!EmitConstI64(0LL, z64) ||
-                        !EmitInstr(
-                            MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_nf, z64, nreg),
-                            safe_n64)) {
-                        return false;
-                    }
-                }
-                if (!EmitInstr(MakeExprInstr(aop, TENZZA_DTYPE_I64, d64, safe_n64, 0u, ov_fl),
-                               s64) ||
-                    !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I32, s64, 0u, 0u, ov_fl,
-                                             static_cast<uint8_t>(TENZZA_DTYPE_I64)),
-                               sum32)) {
-                    return false;
-                }
-            } else {
+            if (ndt != TENZZA_DTYPE_I64) {
                 uint8_t n32 = nreg;
                 if (ndt != TENZZA_DTYPE_I32) {
                     if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I32, nreg, 0u, 0u,
@@ -492,21 +471,44 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                         return false;
                     }
                 }
-                uint8_t safe_n32 = n32;
-                if (!n_const_safe_zero) {
-                    if (!EmitInstr(
-                            MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, is_nf, z32, n32),
-                            safe_n32)) {
-                        return false;
-                    }
-                }
-                if (!EmitInstr(MakeExprInstr(aop, TENZZA_DTYPE_I32, safe_d, safe_n32, 0u, ov_fl),
-                               sum32)) {
-                    return false;
-                }
+                return EmitInstr(MakeExprInstr(aop, TENZZA_DTYPE_I32, dreg, n32, 0u, ov_fl, 1u),
+                                 out_reg);
             }
-            // Reject finite sums hitting +/-INT32_MAX (DATE +/-infinity sentinels) or INT32_MIN:
-            // ABS(I32, INT32_MIN) overflows and ABS(I32, +/-INT32_MAX) + 1 overflows I32.
+            int64_t n_const_val = 0LL;
+            if (TryExtractConstInt64(*int_arg, n_const_val) &&
+                n_const_val >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
+                n_const_val <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                return EmitCheckedFiniteTemporalAddSub(*this, TENZZA_DTYPE_I32, aop, dreg,
+                                                       n_const_val, out_reg);
+            }
+            uint8_t y = 0u, is_nf = 0u, z32 = 0u, safe_d = 0u, inf_or_null = 0u;
+            uint8_t d64 = 0u, z64 = 0u, safe_n64 = 0u, s64 = 0u, sum32 = 0u;
+            uint8_t has_rhs = 0u, null32 = 0u;
+            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, dreg, 0u, 0u,
+                                         0u, static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                           y) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, y), is_nf) ||
+                !EmitConstI32(0, z32) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, is_nf, z32, dreg),
+                           safe_d) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, nreg),
+                           has_rhs) ||
+                !EmitNullConst(LogicalType::DATE, null32) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, has_rhs, dreg,
+                                         null32),
+                           inf_or_null) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, safe_d, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                           d64) ||
+                !EmitConstI64(0LL, z64) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_nf, z64, nreg),
+                           safe_n64) ||
+                !EmitInstr(MakeExprInstr(aop, TENZZA_DTYPE_I64, d64, safe_n64, 0u, ov_fl), s64) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I32, s64, 0u, 0u, ov_fl,
+                                         static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+                           sum32)) {
+                return false;
+            }
             uint8_t abs_s = 0u, c1 = 0u, abs_p1 = 0u, chk_z = 0u, sum32_chk = 0u;
             if (!EmitInstr(MakeExprInstr(TENZZA_EOP_ABS, TENZZA_DTYPE_I32, sum32, 0u, 0u, ov_fl),
                            abs_s) ||
@@ -520,8 +522,7 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                 return false;
             }
             return EmitInstr(
-                MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, is_nf, inf_or_null,
-                              sum32_chk),
+                MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I32, is_nf, inf_or_null, sum32_chk),
                 out_reg);
         }
     }
@@ -622,14 +623,8 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                         out_reg = mreg;
                         return true;
                     }
-                    uint8_t creg = 0u;
-                    if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I32, 0u, 0u, 0u, 0u,
-                                                 0u, static_cast<int64_t>(iv.days), 0ULL),
-                                   creg)) {
-                        return false;
-                    }
-                    return EmitInstr(MakeExprInstr(arith_op, TENZZA_DTYPE_I32, mreg, creg, 0u, ov_fl),
-                                     out_reg);
+                    return EmitCheckedFiniteTemporalAddSub(*this, TENZZA_DTYPE_I32, arith_op, mreg,
+                                                           static_cast<int64_t>(iv.days), out_reg);
                 }
 
                 handled = true;
@@ -638,6 +633,11 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                     return false;
                 }
                 out.has_checked_overflow = true;
+                if (temporal_arg->return_type.id() == LogicalTypeId::DATE) {
+                    if (!EmitCheckedDateToTimestampCast(*this, treg, treg)) {
+                        return false;
+                    }
+                }
                 if (!EmitInstr(MakeExprInstr(TENZZA_EOP_ADD_MONTHS_INTERVAL, TENZZA_DTYPE_I64,
                                              treg, 0xFFu, 0u, ov_fl, 0u, eff_months, 0ULL),
                                mreg)) {
@@ -647,14 +647,8 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                     out_reg = mreg;
                     return true;
                 }
-                uint8_t creg = 0u;
-                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I64, 0u, 0u, 0u, 0u, 0u,
-                                             total_micros, 0ULL),
-                               creg)) {
-                    return false;
-                }
-                return EmitInstr(MakeExprInstr(arith_op, TENZZA_DTYPE_I64, mreg, creg, 0u, ov_fl),
-                                 out_reg);
+                return EmitCheckedFiniteTemporalAddSub(*this, TENZZA_DTYPE_I64, arith_op, mreg,
+                                                       total_micros, out_reg);
             }
 
             if (ret_id == LogicalTypeId::DATE) {
@@ -663,16 +657,17 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                     return true;
                 }
                 handled = true;
-                uint8_t dreg = 0u, creg = 0u;
-                if (!LowerNode(*temporal_arg, dreg) ||
-                    !EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I32, 0u, 0u, 0u, 0u, 0u,
-                                             static_cast<int64_t>(iv.days), 0ULL),
-                               creg)) {
+                uint8_t dreg = 0u;
+                if (!LowerNode(*temporal_arg, dreg)) {
                     return false;
                 }
+                if (iv.days == 0) {
+                    out_reg = dreg;
+                    return true;
+                }
                 out.has_checked_overflow = true;
-                return EmitInstr(MakeExprInstr(arith_op, TENZZA_DTYPE_I32, dreg, creg, 0u, ov_fl),
-                                 out_reg);
+                return EmitCheckedFiniteTemporalAddSub(*this, TENZZA_DTYPE_I32, arith_op, dreg,
+                                                       static_cast<int64_t>(iv.days), out_reg);
             }
             handled = true;
             uint8_t treg = 0u;
@@ -680,21 +675,18 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                 return false;
             }
             if (temporal_arg->return_type.id() == LogicalTypeId::DATE) {
-                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_SECOND, TENZZA_DTYPE_I64, treg, 0u,
-                                             0u, 0u, static_cast<uint8_t>(TENZZA_DTYPE_I32)),
-                               treg)) {
+                out.has_checked_overflow = true;
+                if (!EmitCheckedDateToTimestampCast(*this, treg, treg)) {
                     return false;
                 }
             }
-            uint8_t creg = 0u;
-            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_I64, 0u, 0u, 0u, 0u, 0u,
-                                         total_micros, 0ULL),
-                           creg)) {
-                return false;
+            if (total_micros == 0LL) {
+                out_reg = treg;
+                return true;
             }
             out.has_checked_overflow = true;
-            return EmitInstr(MakeExprInstr(arith_op, TENZZA_DTYPE_I64, treg, creg, 0u, ov_fl),
-                             out_reg);
+            return EmitCheckedFiniteTemporalAddSub(*this, TENZZA_DTYPE_I64, arith_op, treg,
+                                                   total_micros, out_reg);
         }
     }
 
@@ -888,28 +880,22 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
     TenzzaDType src_dt = TENZZA_DTYPE_I64, dst_dt = TENZZA_DTYPE_I64;
     uint8_t dw = 0, ds = 0;
     ExprProgramLowerer::TryMapLogicalTypeToDType(arg->return_type, src_dt, dw, ds);
-    if (is_date_trunc && op == TENZZA_EOP_DATE_TRUNC_DAY && rid == LogicalTypeId::TIMESTAMP) {
-        // TENZZA_EOP_DATE_TRUNC_DAY always returns days (used by date_diff('day', ...)),
-        // so fuse DATE_TRUNC('day', TIMESTAMP|DATE) -> TIMESTAMP as DATE_TRUNC_DAY -> I32 +
-        // logical cast DATE -> TIMESTAMP (preserving +/-infinity sentinels).
-        uint64_t cast_meta = 0u;
-        if (!PlanGpuCast(LogicalType::DATE, LogicalType::TIMESTAMP, cast_meta)) {
-            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
-                        "DATE->TIMESTAMP cast metadata unavailable");
-        }
+    if (is_date_trunc && rid == LogicalTypeId::TIMESTAMP &&
+        (sid == LogicalTypeId::DATE || op == TENZZA_EOP_DATE_TRUNC_DAY)) {
+        // Checked DATE -> TIMESTAMP widening matches DuckDB 1.3.0 ConversionException on
+        // out-of-timestamp-range finite DATEs while preserving +/-infinity sentinels.
         uint8_t days_reg = creg;
-        if (sid == LogicalTypeId::TIMESTAMP) {
-            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_DATE_TRUNC_DAY, TENZZA_DTYPE_I32, creg, 0u, 0u, 0u,
-                                         static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+        if (sid == LogicalTypeId::TIMESTAMP ||
+            (op != TENZZA_EOP_DATE_TRUNC_SECOND && op != TENZZA_EOP_DATE_TRUNC_MINUTE &&
+             op != TENZZA_EOP_DATE_TRUNC_HOUR && op != TENZZA_EOP_DATE_TRUNC_DAY)) {
+            if (!EmitInstr(MakeExprInstr(op, TENZZA_DTYPE_I32, creg, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(src_dt)),
                            days_reg)) {
                 return false;
             }
         }
-        const uint8_t cflags =
-            static_cast<uint8_t>(expr_cast::kLogicalCast | TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
-        return EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, days_reg, 0u, 0u, cflags, 0u,
-                                       0LL, cast_meta),
-                         out_reg);
+        out.has_checked_overflow = true;
+        return EmitCheckedDateToTimestampCast(*this, days_reg, out_reg);
     }
     if (is_date_trunc) {
         dst_dt = (rid == LogicalTypeId::DATE) ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64;

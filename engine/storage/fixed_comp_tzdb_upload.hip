@@ -847,7 +847,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             size_t chunk_rle_bound = 0u;
             size_t chunk_rle_vram = 0u;
             if (c.inner_codec == TZDB_INNER_RLE && c.validity_mode == TZDB_VAL_ALL_VALID &&
-                seg_mm_ok && outer_supported_for_rle(c.outer_codec) &&
+                !is_floating && (seg_mm_ok || (!eff_signed && eff_w == 8u)) &&
+                outer_supported_for_rle(c.outer_codec) &&
                 c.uncompressed_bytes >= sizeof(TzdbInnerRleHeader)) {
                 const uint32_t body_bytes =
                     c.uncompressed_bytes - static_cast<uint32_t>(sizeof(TzdbInnerRleHeader));
@@ -857,9 +858,12 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 chunk_rle_bound =
                     Align256(8u + chunk_max_runs * (static_cast<size_t>(eff_w) + 2u) + 4u);
                 chunk_rle_vram = chunk_rle_bound + (chunk_max_runs + 1u) * sizeof(uint32_t);
-                // Keep RLE on GPU for <= 4B columns with >= 60% VRAM savings so large 8B/4B
-                // high-entropy key columns stay zero-unpack dense flat and never thrash MRU cache.
-                rle_eligible = (eff_w <= 4u) && (chunk_rle_vram * 100u < chunk_flat_bytes * 40u);
+                // Keep RLE on GPU across 1B/2B/4B/8B integer & temporal columns whenever it
+                // achieves substantial VRAM reduction (column-level compaction below still
+                // flattens any column whose overall savings fall below 20%).
+                const uint64_t rle_max_pct = (eff_w == 8u) ? 70u : 65u;
+                rle_eligible = (eff_w <= 8u) &&
+                               (chunk_rle_vram * 100u < chunk_flat_bytes * rle_max_pct);
             }
 
             bool bp_eligible = false;
@@ -895,10 +899,13 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     if (bp_seg_u64 < (15ULL << 20)) {
                         bp_seg_bytes = static_cast<uint32_t>(bp_seg_u64);
                         bp_vram = Align256(static_cast<size_t>(bp_seg_bytes));
-                        // Keep FOR BitPacking only for ultra-high-ratio narrow columns (>= 65%
-                        // VRAM savings & <= 4B width) so large hot key columns stay zero-unpack
-                        // flat and never thrash ephemeral MemoryArbitrator slabs on multi-column queries.
-                        bp_eligible = (eff_w <= 4u) && (bp_vram * 100u < chunk_flat_bytes * 35u);
+                        // Keep FOR BitPacking across 1B/2B/4B/8B integer & timestamp columns
+                        // whenever it delivers genuine VRAM savings (e.g. 41-bit timestamps
+                        // ~64% of 8B flat); direct compressed readers (TinyAlu/E3/Sort/Join)
+                        // decode in-register with zero unpack while lazy_flat stays capped.
+                        const uint64_t bp_max_pct = (eff_w == 8u) ? 72u : 65u;
+                        bp_eligible =
+                            (eff_w <= 8u) && (bp_vram * 100u < chunk_flat_bytes * bp_max_pct);
                         bp_bw = static_cast<uint8_t>(bw);
                         bp_groups = ng;
                         bp_stride = gstride;

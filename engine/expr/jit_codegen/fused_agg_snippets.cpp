@@ -97,7 +97,7 @@ __device__ __forceinline__ uint32_t floatBits(float v) { union { float real; uin
 )rtc";
 
 const char kDevCompare[] = "template<class T> __device__ __forceinline__ int compare(T a, T b) { if (a != a) return (b != b) ? 0 : 1; return (b != b) ? -1 : ((a > b) - (a < b)); }\n";
-const char kDevCanonical[] = "template<class T> __device__ __forceinline__ T canonical(T v) { if (v != v) return sizeof(T) == 4 ? T(asFloat(0x7fc00000u)) : T(asDouble(0x7ff8000000000000ULL)); return v == 0 ? T(0) : v; }\n";
+const char kDevCanonical[] = "template<class T> __device__ __forceinline__ T canonical(T v) { if (v != v) return sizeof(T) == 4 ? T(asFloat(0x7fc00000u)) : T(asDouble(0x7ff8000000000000ULL)); return v; }\n";
 const char kDevLimits[] = "template<class T> __device__ __forceinline__ constexpr Word upper() { return ~0ULL >> (64 - 8 * sizeof(T) + (T(-1) < 0)); }\ntemplate<class T> __device__ __forceinline__ constexpr Int lower() { return T(-1) < 0 ? -Int(upper<T>()) - 1 : 0; }\n";
 const char kDevMagnitude[] = "__device__ __forceinline__ Word magnitude(Int v) { return v < 0 ? 0ULL - Word(v) : Word(v); }\n";
 const char kDevPower10[] = "__device__ __forceinline__ Int power10(int n) { Int s = 1; while (n-- > 0) s *= 10; return s; }\n";
@@ -119,12 +119,22 @@ __device__ __forceinline__ uint32_t floatOrderKey(float v) {
     if ((b & 0x7FFFFFFFu) == 0u) b = 0u;
     return b ^ ((b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
 }
+__device__ __forceinline__ uint32_t floatMinMaxOrderKey(float v) {
+    const uint32_t b = floatBits(v);
+    if (((b & 0x7F800000u) == 0x7F800000u) && ((b & 0x007FFFFFu) != 0u)) return 0xFFFFFFFFu;
+    return b ^ ((b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
 )rtc";
 const char kDevOrderKeyF64[] = R"rtc(
 __device__ __forceinline__ Word doubleOrderKey(double v) {
     Word b = doubleBits(v);
     if (((b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) && ((b & 0x000FFFFFFFFFFFFFULL) != 0ULL)) return ~0ULL;
     if ((b & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) b = 0ULL;
+    return b ^ ((b & 0x8000000000000000ULL) ? ~0ULL : 0x8000000000000000ULL);
+}
+__device__ __forceinline__ Word doubleMinMaxOrderKey(double v) {
+    const Word b = doubleBits(v);
+    if (((b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) && ((b & 0x000FFFFFFFFFFFFFULL) != 0ULL)) return ~0ULL;
     return b ^ ((b & 0x8000000000000000ULL) ? ~0ULL : 0x8000000000000000ULL);
 }
 )rtc";

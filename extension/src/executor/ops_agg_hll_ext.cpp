@@ -16,6 +16,7 @@
 #include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/ops_relational_ext.hpp"
 #include "planner/column_type.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "tenzza_sort_api.h"
@@ -143,7 +144,7 @@ bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba) {
 bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba) {
     const std::string lname = StringUtil::Lower(ba.function.name);
     return lname == "count" || lname == "count_star" || lname == "approx_count_distinct" ||
-           lname == "hll" || lname == "entropy";
+           lname == "hll" || lname == "entropy" || lname == "regr_count";
 }
 
 DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state,
@@ -155,6 +156,10 @@ DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state,
         return MakeConstantColumnOnGpu(Value::BIGINT(0LL), ba.return_type, row_count,
                                        state.device_id);
     }
+    if (lname == "regr_count") {
+        return MakeConstantColumnOnGpu(Value::UINTEGER(0u), ba.return_type, row_count,
+                                       state.device_id);
+    }
     if (lname == "entropy") {
         return MakeConstantColumnOnGpu(Value::DOUBLE(0.0), ba.return_type, row_count,
                                        state.device_id);
@@ -163,6 +168,9 @@ DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state,
 }
 
 bool IsHllExtAggregate(const BoundAggregateExpression &ba) {
+    if (IsRelationalExtAggregate(ba)) {
+        return true;
+    }
     const std::string lname = StringUtil::Lower(ba.function.name);
     if (lname == "approx_count_distinct" || lname == "hll") {
         return true;
@@ -1386,6 +1394,10 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
 DeviceColumn RunSingleHllExtAggOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                      const DeviceColumn &dense_gid, uint64_t total_groups,
                                      bool is_ungrouped, const BoundAggregateExpression &ba) {
+    if (IsRelationalExtAggregate(ba)) {
+        return RunSingleRelationalExtAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped,
+                                              ba);
+    }
     const std::string lname = StringUtil::Lower(ba.function.name);
 
     // 1. APPROX_COUNT_DISTINCT / HLL (DISTINCT and ORDER BY are mathematical no-ops).

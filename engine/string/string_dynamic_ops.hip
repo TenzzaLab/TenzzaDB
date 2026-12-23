@@ -313,23 +313,51 @@ __device__ __forceinline__ uint32_t DecodeUtf8CodepointDev(const uint8_t *p, uin
 }
 
 // Whitelist verified exhaustively against DuckDB 1.3.0 utf8proc across 0x0000..0x10FFFF:
-// every accepted codepoint has boundclass in {OTHER, EXTENDED_PICTOGRAPHIC, LV, LVT} with
-// indic_conjunct_break == NONE, EXCEPT Latin combining marks 0x0300..0x036F (boundclass EXTEND).
-// Any complex UAX #29 codepoint (Regional Indicators, Hangul Jamo, ZWJ/VS/modifiers, Indic,
-// Semitic, Japanese combining marks, control chars in non-ASCII strings, or invalid UTF-8)
-// fails closed via kExtFlagUnsup so DuckDB utf8proc handles it with 100% UAX #29 exactness.
+// every accepted codepoint falls into one of 4 exact disjoint UAX #29 classes:
+//   1. Safe bases: boundclass in {OTHER, EXTENDED_PICTOGRAPHIC, LV, LVT}, icb == NONE
+//   2. Controls (excl. CR/LF): boundclass == CONTROL, icb == NONE (GB4/GB5 isolates on both sides)
+//   3. CR (0x000D) and LF (0x000A): GB3 keeps CR+LF together, GB4/GB5 isolates otherwise
+//   4. Latin combining marks (0x0300..0x036F): boundclass == EXTEND (GB9 attaches to base/EXTEND)
+// Any other UAX #29 codepoint (Regional Indicators, Hangul Jamo, ZWJ/VS/modifiers, Indic,
+// Semitic/Japanese combining marks, or invalid UTF-8) is flagged for per-row fallback.
+__device__ __forceinline__ bool IsGraphemeControlNoCrlfCpDev(uint32_t cp) {
+    if (cp <= 0x001Fu) return cp != 0x000Au && cp != 0x000Du;
+    if (cp >= 0x007Fu && cp <= 0x009Fu) return true;
+    if (cp == 0x00ADu || cp == 0x200Bu || cp == 0x200Eu || cp == 0x200Fu) return true;
+    if (cp >= 0x2028u && cp <= 0x202Eu) return true;
+    if ((cp >= 0x2060u && cp <= 0x2064u) || (cp >= 0x2066u && cp <= 0x206Fu)) return true;
+    if (cp == 0xFEFFu || (cp >= 0xFFF9u && cp <= 0xFFFBu)) return true;
+    return false;
+}
+
+__device__ __forceinline__ bool IsGraphemeExtendCpDev(uint32_t cp) {
+    return (cp >= 0x0300u && cp <= 0x036Fu);
+}
+
 __device__ __forceinline__ bool IsSafeReverseUtf8CpDev(uint32_t cp) {
-    if (cp >= 0x0020u && cp <= 0x007Eu) return true;
-    if (cp >= 0x00A0u && cp <= 0x036Fu && cp != 0x00ADu) return true;
+    if (cp <= 0x036Fu) return true; // ASCII + C1 + Latin-1/Ext + 0x00AD + combining 0x0300..0x036F
     if (cp >= 0x0370u && cp <= 0x052Fu && !(cp >= 0x0483u && cp <= 0x0489u)) return true;
-    if (cp >= 0x2010u && cp <= 0x2027u) return true;
-    if (cp >= 0x2030u && cp <= 0x205Eu) return true;
-    if (cp >= 0x2100u && cp <= 0x2BFFu) return true;
+    if (cp >= 0x0530u && cp <= 0x058Fu) return true; // Armenian
+    if (cp >= 0x05D0u && cp <= 0x05EAu) return true; // Hebrew letters
+    if ((cp >= 0x0620u && cp <= 0x064Au) || (cp >= 0x0660u && cp <= 0x066Fu) ||
+        (cp >= 0x0671u && cp <= 0x06D5u)) {
+        return true; // Arabic letters & digits
+    }
+    if (cp >= 0x10A0u && cp <= 0x10FFu) return true; // Georgian
+    if (cp >= 0x1E00u && cp <= 0x200Bu) return true; // Latin/Greek Ext + spaces + ZWSP
+    if (cp >= 0x200Eu && cp <= 0x20CFu) return true; // Punct + controls + Super/Sub + Currency (€)
+    if (cp >= 0x2100u && cp <= 0x2BFFu) return true; // Symbols, arrows, math, box, dingbats
     if (cp >= 0x3000u && cp <= 0x3029u) return true;
     if (cp >= 0x3030u && cp <= 0x3098u) return true;
     if (cp >= 0x309Bu && cp <= 0x30FFu) return true;
     if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;
     if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;
+    if (cp >= 0xFB00u && cp <= 0xFB1Du) return true;
+    if (cp >= 0xFB1Fu && cp <= 0xFDFFu) return true;
+    if (cp >= 0xFE10u && cp <= 0xFE1Fu) return true;
+    if (cp >= 0xFE30u && cp <= 0xFEFFu) return true; // incl. BOM U+FEFF
+    if (cp >= 0xFF00u && cp <= 0xFF9Du) return true;
+    if (cp >= 0xFFA0u && cp <= 0xFFFFu) return true; // incl. U+FFFD & interlinear controls
     if (cp >= 0x1F600u && cp <= 0x1F64Fu) return true;
     if (cp >= 0x1F680u && cp <= 0x1F6FFu) return true;
     if (cp >= 0x1F900u && cp <= 0x1F9FFu) return true;
@@ -343,9 +371,7 @@ __device__ __forceinline__ bool IsReverseUtf8SupportedDev(const uint8_t *src, ui
     }
     if (i == len) return true; // Pure ASCII: byte reversal matches DuckDB StrReverseASCII.
     // Non-ASCII string: validate strict UTF-8 and verify every codepoint is in safe whitelist.
-    for (uint32_t j = 0u; j < i; ++j) {
-        if (!IsSafeReverseUtf8CpDev(static_cast<uint32_t>(src[j]))) return false;
-    }
+    // Note: all ASCII 0x00..0x7F are accepted in IsSafeReverseUtf8CpDev.
     while (i < len) {
         const uint8_t b0 = src[i];
         uint32_t cp = 0u;
@@ -388,10 +414,6 @@ __device__ __forceinline__ bool IsReverseUtf8SupportedDev(const uint8_t *src, ui
     return true;
 }
 
-__device__ __forceinline__ bool IsGraphemeExtendCpDev(uint32_t cp) {
-    return (cp >= 0x0300u && cp <= 0x036Fu);
-}
-
 __device__ __forceinline__ void ReverseUtf8Dev(const uint8_t *src, uint32_t len, uint8_t *dst) {
     if (len == 0u) return;
     bool is_ascii = true;
@@ -408,16 +430,21 @@ __device__ __forceinline__ void ReverseUtf8Dev(const uint8_t *src, uint32_t len,
     uint32_t i = 0u;
     while (i < len) {
         uint32_t cp_len = 1u;
-        (void)DecodeUtf8CodepointDev(src, i, len, cp_len);
+        const uint32_t cp0 = DecodeUtf8CodepointDev(src, i, len, cp_len);
         uint32_t end = i + cp_len;
-        while (end < len) {
-            uint32_t nlen = 1u;
-            const uint32_t ncp = DecodeUtf8CodepointDev(src, end, len, nlen);
-            if (IsGraphemeExtendCpDev(ncp)) {
-                end += nlen;
-                continue;
+        if (cp0 == 0x000Du) {
+            if (end < len && src[end] == 0x0Au) end += 1u; // UAX #29 GB3: CR x LF
+        } else if (cp0 != 0x000Au && !IsGraphemeControlNoCrlfCpDev(cp0)) {
+            // UAX #29 GB4 isolates CONTROL/CR/LF from following EXTEND; bases/EXTEND absorb GB9.
+            while (end < len) {
+                uint32_t nlen = 1u;
+                const uint32_t ncp = DecodeUtf8CodepointDev(src, end, len, nlen);
+                if (IsGraphemeExtendCpDev(ncp)) {
+                    end += nlen;
+                    continue;
+                }
+                break;
             }
-            break;
         }
         const uint32_t clen = end - i;
         CopyBytesSimple(dst + (len - end), src + i, clen);
@@ -741,6 +768,57 @@ __global__ void DynamicReverseCopyKernel(ExtStrInputDev src,
     }
 }
 
+template <bool SrcFsst>
+__global__ void DynamicReverseUnsupMaskKernel(ExtStrInputDev src,
+                                              const uint64_t *__restrict__ d_filter_bits,
+                                              uint64_t row_count, uint8_t *__restrict__ dst_bool,
+                                              uint32_t *__restrict__ d_flags) {
+    __shared__ BlockVNativeSegCache s_src_cache;
+    const uint32_t tid = threadIdx.x;
+    uint32_t l_ovf = 0u;
+    const bool cache_src = (src.row_count > 1ULL);
+
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        if (cache_src) LoadBlockVNativeSegCache(src, br, row_count, s_src_cache);
+        const uint64_t row = br + tid;
+        if (row < row_count) {
+            uint8_t unsup = 0u;
+            const bool active =
+                (d_filter_bits == nullptr) ||
+                tenzza::runtime::prim::BitmaskRowValid(d_filter_bits, row);
+            if (active) {
+                ExtStrRowRawOrFsst sp{};
+                if (ReadExtStrRowSpanCachedDev(src, row, cache_src ? &s_src_cache : nullptr, sp)) {
+                    const uint64_t slen =
+                        sp.is_fsst ? ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens)
+                                   : static_cast<uint64_t>(sp.len);
+                    if (slen > kMaxU32) {
+                        l_ovf = 1u;
+                    } else if (sp.is_fsst && slen > static_cast<uint64_t>(kFsstStackBufBytes)) {
+                        unsup = 1u;
+                    } else {
+                        const uint32_t rlen = static_cast<uint32_t>(slen);
+                        bool ok_rev = true;
+                        if (!sp.is_fsst) {
+                            ok_rev = IsReverseUtf8SupportedDev(sp.ptr, rlen);
+                        } else if constexpr (SrcFsst) {
+                            uint8_t sbuf[kFsstStackBufBytes];
+                            const uint32_t dec_len = tenzza::tl::FsstDecompressTo(
+                                sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, sbuf, 0u);
+                            ok_rev = IsReverseUtf8SupportedDev(sbuf, dec_len);
+                        }
+                        if (!ok_rev) unsup = 1u;
+                    }
+                }
+            }
+            dst_bool[row] = unsup;
+        }
+    }
+    if (l_ovf) atomicOr(&d_flags[1], kExtFlagOvf);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Dynamic REPEAT(str, count) Kernels
 // ---------------------------------------------------------------------------
@@ -831,16 +909,251 @@ __global__ void DynamicRepeatCopyKernel(ExtStrInputDev src,
     }
 }
 
+__device__ __forceinline__ bool CheckedAddI64Dyn(int64_t a, int64_t b, int64_t &out) {
+    if ((b > 0LL && a > kDynI64Max - b) || (b < 0LL && a < kDynI64Min - b)) return false;
+    out = a + b;
+    return true;
+}
+
+__device__ __forceinline__ bool CheckedMulI64Dyn(int64_t a, int64_t b, int64_t &out) {
+    if (a == 0LL || b == 0LL) {
+        out = 0LL;
+        return true;
+    }
+    if ((a == -1LL && b == kDynI64Min) || (b == -1LL && a == kDynI64Min)) return false;
+    const __int128 prod = static_cast<__int128>(a) * static_cast<__int128>(b);
+    if (prod < static_cast<__int128>(kDynI64Min) || prod > static_cast<__int128>(kDynI64Max)) {
+        return false;
+    }
+    out = static_cast<int64_t>(prod);
+    return true;
+}
+
+__global__ void DynamicIntervalEpochKernel(const TenzzaI128 *__restrict__ src_iv,
+                                           const uint64_t *__restrict__ src_valid,
+                                           uint64_t src_rows,
+                                           const uint64_t *__restrict__ filter_bits,
+                                           uint32_t kind, uint64_t row_count,
+                                           void *__restrict__ dst_out,
+                                           uint64_t *__restrict__ dst_valid,
+                                           uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t l_null = 0u;
+    uint32_t l_err = 0u;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        const uint64_t r = br + threadIdx.x;
+        uint8_t vf = 0u;
+        if (r < row_count) {
+            const uint64_t sr = (src_rows == 1ULL) ? 0ULL : r;
+            const bool pass =
+                (filter_bits == nullptr) || tenzza::runtime::prim::BitmaskRowValid(filter_bits, r);
+            if (pass && src_iv != nullptr &&
+                tenzza::runtime::prim::BitmaskRowValid(src_valid, sr)) {
+                const TenzzaI128 bits = src_iv[sr];
+                const int64_t upper = static_cast<int64_t>(static_cast<uint64_t>(bits.hi) >> 32u);
+                const int64_t months = (bits.hi < 0LL) ? (upper - 4294967296LL) : upper;
+                const int64_t days =
+                    static_cast<int64_t>(static_cast<uint32_t>(bits.hi)) - 2147483648LL;
+                const int64_t micros = (bits.lo >= (1ULL << 63u))
+                                           ? static_cast<int64_t>(bits.lo - (1ULL << 63u))
+                                           : (kDynI64Min + static_cast<int64_t>(bits.lo));
+                if (kind == 1u) {
+                    const int64_t years = months / 12LL;
+                    const int64_t tdays = 365LL * years + 30LL * (months % 12LL) + days;
+                    const int64_t sec = tdays * 86400LL + years * 21600LL;
+                    static_cast<double *>(dst_out)[r] =
+                        static_cast<double>(sec) + static_cast<double>(micros) / 1000000.0;
+                    vf = 1u;
+                } else if (kind == 2u) {
+                    int64_t mm = 0LL, md = 0LL, tot = micros / 1000LL;
+                    if (!CheckedMulI64Dyn(months, 2592000000LL, mm) ||
+                        !CheckedMulI64Dyn(days, 86400000LL, md) ||
+                        !CheckedAddI64Dyn(tot, mm, tot) || !CheckedAddI64Dyn(tot, md, tot)) {
+                        l_err |= kDynFlagRangeErr;
+                        static_cast<int64_t *>(dst_out)[r] = 0LL;
+                    } else {
+                        static_cast<int64_t *>(dst_out)[r] = tot;
+                        vf = 1u;
+                    }
+                } else {
+                    int64_t um = 0LL, ud = 0LL, tot = micros;
+                    if (!CheckedMulI64Dyn(months, 2592000000000LL, um) ||
+                        !CheckedMulI64Dyn(days, 86400000000LL, ud) ||
+                        !CheckedAddI64Dyn(tot, um, tot) || !CheckedAddI64Dyn(tot, ud, tot)) {
+                        l_err |= kDynFlagRangeErr;
+                        static_cast<int64_t *>(dst_out)[r] = 0LL;
+                    } else if (kind == 4u) {
+                        int64_t ns = 0LL;
+                        if (!CheckedMulI64Dyn(tot, 1000LL, ns)) {
+                            l_err |= kDynFlagRangeErr;
+                            static_cast<int64_t *>(dst_out)[r] = 0LL;
+                        } else {
+                            static_cast<int64_t *>(dst_out)[r] = ns;
+                            vf = 1u;
+                        }
+                    } else {
+                        static_cast<int64_t *>(dst_out)[r] = tot;
+                        vf = 1u;
+                    }
+                }
+            } else {
+                if (kind == 1u) {
+                    static_cast<double *>(dst_out)[r] = 0.0;
+                } else {
+                    static_cast<int64_t *>(dst_out)[r] = 0LL;
+                }
+                l_null = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+    if (l_null) atomicOr(&d_flags[0], 1u);
+    if (l_err) atomicOr(&d_flags[1], l_err);
+}
+
+__global__ void DynamicPackMicrosToIntervalKernel(const int64_t *__restrict__ src_us,
+                                                  const uint64_t *__restrict__ src_valid,
+                                                  uint64_t src_rows,
+                                                  const uint64_t *__restrict__ filter_bits,
+                                                  uint64_t row_count,
+                                                  TenzzaI128 *__restrict__ dst_out,
+                                                  uint64_t *__restrict__ dst_valid,
+                                                  uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t l_null = 0u;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        const uint64_t r = br + threadIdx.x;
+        uint8_t vf = 0u;
+        if (r < row_count) {
+            const uint64_t sr = (src_rows == 1ULL) ? 0ULL : r;
+            const bool pass =
+                (filter_bits == nullptr) || tenzza::runtime::prim::BitmaskRowValid(filter_bits, r);
+            if (pass && src_us != nullptr &&
+                tenzza::runtime::prim::BitmaskRowValid(src_valid, sr)) {
+                const int64_t delta_us = src_us[sr];
+                const int64_t days = delta_us / 86400000000LL;
+                const int64_t rem_us = delta_us % 86400000000LL;
+                TenzzaI128 packed{};
+                packed.lo = static_cast<uint64_t>(rem_us) ^ (1ULL << 63u);
+                packed.hi = days + 2147483648LL;
+                dst_out[r] = packed;
+                vf = 1u;
+            } else {
+                dst_out[r] = TenzzaI128{0ULL, 0LL};
+                l_null = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+    if (l_null) atomicOr(&d_flags[0], 1u);
+}
+
 } // namespace
 
+int32_t EvalDynamicScalarStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inputs,
+                                      uint8_t mode, const char *h_sep_or_null, uint32_t sep_len,
+                                      uint8_t sep_is_null, TenzzaColumnView *dst_out,
+                                      int32_t device_id);
+
 int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inputs, uint8_t mode,
-                                const char * /*h_sep_or_null*/, uint32_t /*sep_len*/,
-                                uint8_t sep_is_null, TenzzaColumnView *dst_out, int32_t device_id) {
+                                const char *h_sep_or_null, uint32_t sep_len, uint8_t sep_is_null,
+                                TenzzaColumnView *dst_out, int32_t device_id) {
     if (!dst_out) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (mode == TENZZA_STR_DYN_INTERVAL_EPOCH || mode == TENZZA_STR_DYN_TS_DIFF_INTERVAL) {
+        const int32_t out_dt =
+            (mode == TENZZA_STR_DYN_TS_DIFF_INTERVAL)
+                ? TENZZA_DTYPE_I128
+                : ((sep_len == 1u) ? TENZZA_DTYPE_F64 : TENZZA_DTYPE_I64);
+        ResetOutView(dst_out, out_dt);
+        if (!inputs || num_inputs == 0u) return TENZZA_STRING_ERR_INVALID_ARG;
+        const bool has_fv = (sep_is_null != 0u);
+        if (has_fv && num_inputs < 2u) return TENZZA_STRING_ERR_INVALID_ARG;
+        const uint32_t op_in = has_fv ? (num_inputs - 1u) : num_inputs;
+        if (op_in != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
+        const uint64_t *d_fb = has_fv ? inputs[num_inputs - 1u].d_valid_bits : nullptr;
+        const uint64_t fr = has_fv ? inputs[num_inputs - 1u].row_count : 0ULL;
+        const TenzzaColumnView &in0 = inputs[0];
+        const int32_t exp_in_dt =
+            (mode == TENZZA_STR_DYN_INTERVAL_EPOCH) ? TENZZA_DTYPE_I128 : TENZZA_DTYPE_I64;
+        if (in0.storage_kind != TENZZA_STORAGE_FLAT || in0.dtype != exp_in_dt) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        if (mode == TENZZA_STR_DYN_INTERVAL_EPOCH && (sep_len < 1u || sep_len > 4u)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        const int32_t drc0 = ValidateDevice(device_id);
+        if (drc0 != TENZZA_STRING_OK) return drc0;
+        uint64_t nrows = in0.row_count;
+        if (has_fv && fr > nrows) nrows = fr;
+        if (in0.row_count == 0ULL || nrows == 0ULL) return TENZZA_STRING_OK;
+        if ((in0.row_count != nrows && in0.row_count != 1ULL) ||
+            (has_fv && d_fb != nullptr && fr != nrows)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        const size_t elem_sz =
+            (mode == TENZZA_STR_DYN_TS_DIFF_INTERVAL) ? sizeof(TenzzaI128) : sizeof(int64_t);
+        ScopedDeviceBuf b_data(device_id), b_valid(device_id);
+        if (!b_data.Alloc(nrows * elem_sz) ||
+            !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+        if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        StreamSyncGuard guard(stream);
+        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        auto *d_meta = ba.Alloc<DynStringMeasureMeta>(1u);
+        if (!d_meta) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        guard.dirty = true;
+        if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        const uint32_t grid = GridBlocksFor(nrows);
+        if (mode == TENZZA_STR_DYN_INTERVAL_EPOCH) {
+            DynamicIntervalEpochKernel<<<grid, kBlockThreads, 0, stream>>>(
+                static_cast<const TenzzaI128 *>(in0.d_data), in0.d_valid_bits, in0.row_count, d_fb,
+                sep_len, nrows, b_data.ptr, b_valid.As<uint64_t>(), d_meta->flags);
+        } else {
+            DynamicPackMicrosToIntervalKernel<<<grid, kBlockThreads, 0, stream>>>(
+                static_cast<const int64_t *>(in0.d_data), in0.d_valid_bits, in0.row_count, d_fb,
+                nrows, b_data.As<TenzzaI128>(), b_valid.As<uint64_t>(), d_meta->flags);
+        }
+        auto *hm = reinterpret_cast<DynStringMeasureMeta *>(sc.h_meta());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(hm, d_meta, sizeof(*hm), hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+        if ((hm->flags[1] & kDynFlagRangeErr) != 0u) {
+            dst_out->has_nulls = 2u;
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        dst_out->d_data = b_data.Release();
+        if (hm->flags[0] != 0u) {
+            dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
+            dst_out->has_nulls = 1u;
+        }
+        dst_out->row_count = nrows;
+        return TENZZA_STRING_OK;
+    }
+    if (mode >= TENZZA_STR_DYN_LIKE_2COL) {
+        return EvalDynamicScalarStringOpHost(inputs, num_inputs, mode, h_sep_or_null, sep_len,
+                                             sep_is_null, dst_out, device_id);
+    }
 
     int32_t out_dtype = TENZZA_DTYPE_VARCHAR;
     if (mode == TENZZA_STR_DYN_CONTAINS_2COL || mode == TENZZA_STR_DYN_PREFIX_2COL ||
-        mode == TENZZA_STR_DYN_SUFFIX_2COL) {
+        mode == TENZZA_STR_DYN_SUFFIX_2COL || mode == TENZZA_STR_DYN_REVERSE_UNSUP_MASK) {
         out_dtype = TENZZA_DTYPE_BOOL;
     } else if (mode == TENZZA_STR_DYN_STRPOS_2COL) {
         out_dtype = TENZZA_DTYPE_I64;
@@ -875,6 +1188,65 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
 
     uint64_t total_rows = src_dev.row_count;
     bool any_zero = (src_dev.row_count == 0ULL);
+
+    // -----------------------------------------------------------------------
+    // Branch A0: Per-Row REVERSE Unsupported Mask (BOOL, no NULLs)
+    // -----------------------------------------------------------------------
+    if (mode == TENZZA_STR_DYN_REVERSE_UNSUP_MASK) {
+        if (op_inputs != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
+        if (has_filter_view && filter_rows > 0ULL && filter_rows > total_rows) {
+            total_rows = filter_rows;
+        }
+        if (any_zero || total_rows == 0ULL) return TENZZA_STRING_OK;
+        if ((src_dev.row_count != total_rows && src_dev.row_count != 1ULL) ||
+            (has_filter_view && d_filter_bits != nullptr && filter_rows != total_rows)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        ScopedDeviceBuf b_data(device_id);
+        if (!b_data.Alloc(total_rows)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+
+        const size_t need = kScratchAlign;
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, need, device_id);
+        if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        StreamSyncGuard guard(stream);
+        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        auto *d_meta = ba.Alloc<DynStringMeasureMeta>(1u);
+        if (!d_meta) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+
+        guard.dirty = true;
+        if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        const uint32_t grid = GridBlocksFor(total_rows);
+        if (src_dev.kind != kInVNativeFsst) {
+            DynamicReverseUnsupMaskKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_filter_bits, total_rows, b_data.As<uint8_t>(), d_meta->flags);
+        } else {
+            DynamicReverseUnsupMaskKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_filter_bits, total_rows, b_data.As<uint8_t>(), d_meta->flags);
+        }
+        auto *hm = reinterpret_cast<DynStringMeasureMeta *>(sc.h_meta());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(hm, d_meta, sizeof(*hm), hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+        if ((hm->flags[1] & kExtFlagOvf) != 0u) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+        dst_out->d_data = b_data.Release();
+        dst_out->d_valid_bits = nullptr;
+        dst_out->has_nulls = 0u;
+        dst_out->row_count = total_rows;
+        dst_out->byte_count = 0ULL;
+        return TENZZA_STRING_OK;
+    }
 
     // -----------------------------------------------------------------------
     // Branch A: 2-Column String Predicates & STRPOS (BOOL / I64 output)

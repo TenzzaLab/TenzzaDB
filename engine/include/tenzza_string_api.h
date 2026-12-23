@@ -78,15 +78,37 @@ typedef enum TenzzaStringOpKind {
  * When sep_is_null != 0, the final entry in inputs[num_inputs - 1] carries an optional
  * row filter bitmask (d_valid_bits); masked-out rows are skipped and emit NULL. */
 typedef enum TenzzaStringDynamicMode {
-    TENZZA_STR_DYN_CONTAINS_2COL = 10,   /* (hay, needle) -> BOOL */
-    TENZZA_STR_DYN_STRPOS_2COL = 11,     /* (hay, needle) -> I64 (1-based UTF-8 codepoint) */
-    TENZZA_STR_DYN_PREFIX_2COL = 12,     /* (hay, needle) -> BOOL */
-    TENZZA_STR_DYN_SUFFIX_2COL = 13,     /* (hay, needle) -> BOOL */
-    TENZZA_STR_DYN_SUBSTRING_UTF8 = 14,  /* (str, start[, len]) -> VARCHAR */
-    TENZZA_STR_DYN_LEFT_UTF8 = 15,       /* (str, n) -> VARCHAR */
-    TENZZA_STR_DYN_RIGHT_UTF8 = 16,      /* (str, n) -> VARCHAR */
-    TENZZA_STR_DYN_REVERSE = 17,         /* (str) -> VARCHAR (UTF-8 aware) */
-    TENZZA_STR_DYN_REPEAT = 18           /* (str, count) -> VARCHAR */
+    TENZZA_STR_DYN_CONTAINS_2COL = 10,      /* (hay, needle) -> BOOL */
+    TENZZA_STR_DYN_STRPOS_2COL = 11,        /* (hay, needle) -> I64 (1-based UTF-8 codepoint) */
+    TENZZA_STR_DYN_PREFIX_2COL = 12,        /* (hay, needle) -> BOOL */
+    TENZZA_STR_DYN_SUFFIX_2COL = 13,        /* (hay, needle) -> BOOL */
+    TENZZA_STR_DYN_SUBSTRING_UTF8 = 14,     /* (str, start[, len]) -> VARCHAR */
+    TENZZA_STR_DYN_LEFT_UTF8 = 15,          /* (str, n) -> VARCHAR */
+    TENZZA_STR_DYN_RIGHT_UTF8 = 16,         /* (str, n) -> VARCHAR */
+    TENZZA_STR_DYN_REVERSE = 17,            /* (str) -> VARCHAR (UTF-8 aware) */
+    TENZZA_STR_DYN_REPEAT = 18,             /* (str, count) -> VARCHAR */
+    TENZZA_STR_DYN_REVERSE_UNSUP_MASK = 19, /* (str) -> BOOL (1 iff row needs CPU reverse) */
+    TENZZA_STR_DYN_LIKE_2COL = 20,          /* (hay, pat[, esc]) -> BOOL (SQL LIKE) */
+    TENZZA_STR_DYN_NOT_LIKE_2COL = 21,      /* (hay, pat[, esc]) -> BOOL (SQL NOT LIKE) */
+    TENZZA_STR_DYN_ILIKE_2COL = 22,         /* (hay, pat[, esc]) -> BOOL (ASCII ILIKE) */
+    TENZZA_STR_DYN_NOT_ILIKE_2COL = 23,     /* (hay, pat[, esc]) -> BOOL (ASCII NOT ILIKE) */
+    TENZZA_STR_DYN_SPLIT_PART = 24,         /* (str, delim, idx) -> VARCHAR (sep_len=1: coalesce) */
+    TENZZA_STR_DYN_REPLACE = 25,            /* (str, from, to) -> VARCHAR */
+    TENZZA_STR_DYN_TRIM = 26,               /* (str[, chars]) -> VARCHAR */
+    TENZZA_STR_DYN_LTRIM = 27,              /* (str[, chars]) -> VARCHAR */
+    TENZZA_STR_DYN_RTRIM = 28,              /* (str[, chars]) -> VARCHAR */
+    TENZZA_STR_DYN_LPAD = 29,               /* (str, len, pad) -> VARCHAR */
+    TENZZA_STR_DYN_RPAD = 30,               /* (str, len, pad) -> VARCHAR */
+    TENZZA_STR_DYN_TRANSLATE = 31,          /* (str, from, to) -> VARCHAR */
+    TENZZA_STR_DYN_ASCII = 32,              /* (str) -> I32 (DuckDB ascii) */
+    TENZZA_STR_DYN_UNICODE = 33,            /* (str) -> I32 (DuckDB unicode) */
+    TENZZA_STR_DYN_CHR = 34,                /* (codepoint) -> VARCHAR */
+    TENZZA_STR_DYN_MD5 = 35,                /* (str) -> VARCHAR (32-byte lowercase hex) */
+    TENZZA_STR_DYN_HASH_STR = 36,           /* (str) -> U64 (DuckDB HashBytes) */
+    TENZZA_STR_DYN_MATH_UNARY_F64 = 37,     /* (f64) -> F64 (sep_len selects math op) */
+    TENZZA_STR_DYN_MATH_BINARY_F64 = 38,    /* (f64, f64) -> F64 (sep_len selects math op) */
+    TENZZA_STR_DYN_INTERVAL_EPOCH = 39,     /* (interval I128) -> F64/I64 (sep_len=1..4) */
+    TENZZA_STR_DYN_TS_DIFF_INTERVAL = 40    /* (delta_us I64) -> interval I128 */
 } TenzzaStringDynamicMode;
 
 /* Multi-% ordered LIKE pattern with optional '_' single-byte wildcard masks per segment. */

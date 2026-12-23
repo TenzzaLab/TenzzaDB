@@ -132,7 +132,8 @@ inline bool BuildHybridSegPlanHost(const ExtStrInputDev &src,
             if (sl.local_count > out.uncomp_max_rows) out.uncomp_max_rows = sl.local_count;
             continue;
         }
-        if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+        if (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
+            seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
             out.h_fsst.push_back(sl);
             if (sl.local_count > out.fsst_max_rows) out.fsst_max_rows = sl.local_count;
             continue;

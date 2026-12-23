@@ -89,10 +89,10 @@ __global__ void GatherInlineKeyExprByRowIdsKernel(
                     tenzza::expr::StoreScalar64ToCol(dst_data, dt, i, 0ULL);
                 } else {
                     if (dt == TENZZA_DTYPE_F32) {
-                        static_cast<float *>(dst_data)[i] = tenzza::runtime::semantics::CanonicalizeF32(
+                        static_cast<float *>(dst_data)[i] = tenzza::runtime::semantics::CanonicalizeNaNF32(
                             tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(res.val)));
                     } else if (dt == TENZZA_DTYPE_F64) {
-                        static_cast<double *>(dst_data)[i] = tenzza::runtime::semantics::CanonicalizeF64(
+                        static_cast<double *>(dst_data)[i] = tenzza::runtime::semantics::CanonicalizeNaNF64(
                             tenzza::runtime::semantics::BitsToDouble(res.val));
                     } else {
                         tenzza::expr::StoreScalar64ToCol(dst_data, dt, i, res.val);
@@ -791,7 +791,9 @@ bool TryBuildTinyAluA4PlanDirect(
         if (kprogs[0] != nullptr) {
             if (!TryCompileTinyAluProgFromViews(kprogs[0], kcols[0], knum_cols[0], rows, device_id,
                                                 local_pins, comp_tbl, h_plan.key_prog) ||
-                !IsFixed64EncodableDType(static_cast<int32_t>(h_plan.key_prog.output_dtype))) {
+                !IsFixed64EncodableDType(static_cast<int32_t>(h_plan.key_prog.output_dtype)) ||
+                h_plan.key_prog.output_dtype == TENZZA_DTYPE_F32 ||
+                h_plan.key_prog.output_dtype == TENZZA_DTYPE_F64) {
                 return false;
             }
             h_plan.has_key_expr = 1u;
@@ -800,7 +802,8 @@ bool TryBuildTinyAluA4PlanDirect(
         } else {
             if (plan->keys[0].col_idx >= input_table->num_cols) return false;
             const TenzzaColumnView &cv0 = input_table->cols[plan->keys[0].col_idx];
-            if (!IsFixed64EncodableDType(cv0.dtype)) return false;
+            if (!IsFixed64EncodableDType(cv0.dtype) ||
+                cv0.dtype == TENZZA_DTYPE_F32 || cv0.dtype == TENZZA_DTYPE_F64) return false;
             bool hn0 = false;
             if (!ResolveViewForTiny(cv0, rows, device_id, local_pins, comp_tbl, h_plan.key0_ptr,
                                     h_plan.key0_tag, h_plan.key0_comp_idx, hn0)) {
@@ -1014,11 +1017,14 @@ bool TryBuildTinyAluA4Plan(const GaggResolvedContext &ctx, const std::vector<Inl
         if ((ctx.inline_exprs.inline_key_mask & 1u) != 0u) {
             TinyAluSourceProg sp{};
             if (!find_src(&ctx.inline_exprs.key_progs[0], sp) || !TryCompileTinyAluProg(sp, h_plan.key_prog) ||
-                !IsFixed64EncodableDType(static_cast<int32_t>(h_plan.key_prog.output_dtype))) return false;
+                !IsFixed64EncodableDType(static_cast<int32_t>(h_plan.key_prog.output_dtype)) ||
+                h_plan.key_prog.output_dtype == TENZZA_DTYPE_F32 ||
+                h_plan.key_prog.output_dtype == TENZZA_DTYPE_F64) return false;
             h_plan.has_key_expr = 1u; allow_null_key = true;
         } else {
             const GaggDeviceCol &c0 = ctx.keys.cols[0];
-            if (c0.is_flex_varchar != 0u || !IsFixed64EncodableDType(c0.dtype)) return false;
+            if (c0.is_flex_varchar != 0u || !IsFixed64EncodableDType(c0.dtype) ||
+                c0.dtype == TENZZA_DTYPE_F32 || c0.dtype == TENZZA_DTYPE_F64) return false;
             const void *vp = (c0.has_nulls == 0u) ? nullptr
                              : (c0.valid_is_u8 != 0u ? static_cast<const void *>(c0.valid_u8)
                                                      : static_cast<const void *>(c0.valid_bits));

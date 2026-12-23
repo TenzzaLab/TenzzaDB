@@ -566,18 +566,40 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
             }
         }
         __syncthreads();
+        const bool is_dict_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
         const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
-        const uint32_t *coffs = v.d_fsst_coffs + seg.fsst_row_off;
-        const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
+        const uint32_t *coffs =
+            (!is_dict_fsst && v.d_fsst_coffs) ? (v.d_fsst_coffs + seg.fsst_row_off) : nullptr;
+        const uint32_t *clens =
+            (!is_dict_fsst && v.d_fsst_clens) ? (v.d_fsst_clens + seg.fsst_row_off) : nullptr;
+        const uint8_t *packed =
+            (is_dict_fsst && v.d_packed) ? (v.d_packed + seg.packed_off) : nullptr;
+        const uint32_t *idx_buf =
+            (is_dict_fsst && v.d_idx) ? (v.d_idx + seg.idx_off) : nullptr;
         const uint64_t *vwords = SegValidPtr(v, seg);
         for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
             const uint32_t r = tile.start + k;
             const uint64_t abs_row = seg.row_start + static_cast<uint64_t>(r);
-            const bool valid = ValidityBitIsValid(seg.valid_kind, vwords, r);
+            bool valid = false;
+            uint32_t cl = 0u, co = 0u;
+            if (is_dict_fsst) {
+                if (ValidityBitIsValid(seg.valid_kind, vwords, r) && packed && idx_buf) {
+                    const uint32_t code = UnpackBitpackedU32(packed, r, seg.bit_width);
+                    const auto sp = VarcharNativeReadLocalDictEntry(
+                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+                    valid = (sp.is_null == 0u);
+                    if (valid && seg.has_symtable && sp.len > 0u && sp.ptr != nullptr) {
+                        co = static_cast<uint32_t>(sp.ptr - seg_bytes);
+                        cl = sp.len;
+                    }
+                }
+            } else {
+                valid = ValidityBitIsValid(seg.valid_kind, vwords, r);
+                cl = (valid && seg.has_symtable && clens) ? clens[r] : 0u;
+                co = (cl > 0u && coffs) ? coffs[r] : 0u;
+            }
             if (!valid) l_null = 1u;
             if (d_row_valid) d_row_valid[abs_row] = valid ? 1u : 0u;
-            const uint32_t cl = (valid && seg.has_symtable) ? clens[r] : 0u;
-            const uint32_t co = (cl > 0u) ? coffs[r] : 0u;
             if constexpr (Mode == kModePred) {
                 static_cast<uint8_t *>(dst_data)[abs_row] =
                     (valid && FsstEvalPredicate(op_kind, seg_bytes, co, cl, smem.sym, smem.slen,
@@ -777,15 +799,37 @@ __global__ void FsstTransformCopyKernel(NativeS1View v, const SegTile *__restric
             s_slen[tid] = v.d_fsst_slens[fbase + tid];
         }
         __syncthreads();
+        const bool is_dict_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
         const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
-        const uint32_t *coffs = v.d_fsst_coffs + seg.fsst_row_off;
-        const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
+        const uint32_t *coffs =
+            (!is_dict_fsst && v.d_fsst_coffs) ? (v.d_fsst_coffs + seg.fsst_row_off) : nullptr;
+        const uint32_t *clens =
+            (!is_dict_fsst && v.d_fsst_clens) ? (v.d_fsst_clens + seg.fsst_row_off) : nullptr;
+        const uint8_t *packed =
+            (is_dict_fsst && v.d_packed) ? (v.d_packed + seg.packed_off) : nullptr;
+        const uint32_t *idx_buf =
+            (is_dict_fsst && v.d_idx) ? (v.d_idx + seg.idx_off) : nullptr;
         for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
             const uint32_t r = tile.start + k;
             const uint64_t abs_row = seg.row_start + static_cast<uint64_t>(r);
             const uint32_t sl = d_row_len[abs_row];
             if (sl == 0u || !seg.has_symtable) continue;
-            FsstDecodeSliceTo<CaseMode>(seg_bytes, coffs[r], clens[r], s_sym, s_slen,
+            uint32_t co = 0u, cl = 0u;
+            if (is_dict_fsst) {
+                if (packed && idx_buf) {
+                    const uint32_t code = UnpackBitpackedU32(packed, r, seg.bit_width);
+                    const auto sp = VarcharNativeReadLocalDictEntry(
+                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+                    if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
+                        co = static_cast<uint32_t>(sp.ptr - seg_bytes);
+                        cl = sp.len;
+                    }
+                }
+            } else if (coffs && clens) {
+                co = coffs[r];
+                cl = clens[r];
+            }
+            FsstDecodeSliceTo<CaseMode>(seg_bytes, co, cl, s_sym, s_slen,
                                         d_row_off[abs_row], sl, dst_chars + dst_offsets[abs_row]);
         }
         __syncthreads();
@@ -1038,7 +1082,8 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                 }
             }
             push_rows(dict_rt, kLocalDictRowTile);
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
+                   seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
             push_rows(fsst_rt, kNativeRowTile);
         } else {
             push_rows(uncomp_rt, kNativeRowTile);

@@ -248,14 +248,14 @@ __global__ void ExtStdUngroupedFusedKernel(ExtStdChunkArgs chunk, const uint64_t
             }
             case TENZZA_AGG_OP_MIN: {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeTotalOrderKey64(ad.val_col, r);
+                                             : EncodeSignPreservingOrderKey64(ad.val_col, r);
                 if (r_d[k] == 0ULL || ok < r_a[k]) r_a[k] = ok;
                 ++r_d[k];
                 break;
             }
             case TENZZA_AGG_OP_MAX: {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeTotalOrderKey64(ad.val_col, r);
+                                             : EncodeSignPreservingOrderKey64(ad.val_col, r);
                 if (r_d[k] == 0ULL || ok > r_a[k]) r_a[k] = ok;
                 ++r_d[k];
                 break;
@@ -536,14 +536,14 @@ __device__ inline void ExtStdAccumRowIntoRegs(const GaggAggSet &aggs, uint32_t r
         }
         case TENZZA_AGG_OP_MIN: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeTotalOrderKey64(ad.val_col, row);
+                                         : EncodeSignPreservingOrderKey64(ad.val_col, row);
             if (r_u1[a] == 0ULL || ok < r_u0[a]) r_u0[a] = ok;
             r_u1[a] = 1ULL;
             break;
         }
         case TENZZA_AGG_OP_MAX: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeTotalOrderKey64(ad.val_col, row);
+                                         : EncodeSignPreservingOrderKey64(ad.val_col, row);
             if (r_u1[a] == 0ULL || ok > r_u0[a]) r_u0[a] = ok;
             r_u1[a] = 1ULL;
             break;

@@ -493,7 +493,7 @@ __device__ inline void AtomicAccumulateSingleAggToSoa(const GaggAggDesc &ad, con
             AtomicMinMaxRowId(&p.row_id[gid], row, ad.val_col, is_min);
         } else {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeTotalOrderKey64(ad.val_col, row);
+                                         : EncodeSignPreservingOrderKey64(ad.val_col, row);
             const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&p.u64_a[gid]);
             if (is_min) {
                 if (ok < cur) AtomicMinU64(&p.u64_a[gid], ok);

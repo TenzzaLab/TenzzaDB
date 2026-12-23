@@ -7,6 +7,7 @@
 
 #include "executor/ops_window_ext.hpp"
 #include "executor/ops_window_distinct.hpp"
+#include "executor/ops_window_framed_distinct.hpp"
 #include "executor/ops_m4_general.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
@@ -649,7 +650,9 @@ struct WindowBatch {
         std::string wp_ignored;
         if (expr.distinct || exprs.front()->distinct ||
             IsWholePartitionAggViaGroupedExec(expr, wp_ignored) ||
-            IsWholePartitionAggViaGroupedExec(*exprs.front(), wp_ignored)) {
+            IsWholePartitionAggViaGroupedExec(*exprs.front(), wp_ignored) ||
+            ShouldExecuteViaFramedWindowOnGpu(expr, wp_ignored) ||
+            ShouldExecuteViaFramedWindowOnGpu(*exprs.front(), wp_ignored)) {
             return false;
         }
         if (!expr.children.empty()) {
@@ -804,6 +807,11 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
         if (IsWholePartitionAggViaGroupedExec(wexpr, wp_fail)) {
             batch.Flush(state, out);
             out.columns.push_back(ExecuteWholePartitionDistinctWindowOnGpu(state, input, wexpr));
+            continue;
+        }
+        if (ShouldExecuteViaFramedWindowOnGpu(wexpr, wp_fail)) {
+            batch.Flush(state, out);
+            out.columns.push_back(ExecuteFramedWindowOnGpu(state, input, wexpr));
             continue;
         }
 

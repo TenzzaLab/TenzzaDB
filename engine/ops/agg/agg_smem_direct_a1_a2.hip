@@ -276,7 +276,7 @@ __device__ inline void AccumulateRowToBlockPartial(const GaggAggSet &aggs,
                 AtomicMinMaxRowId(brow, row, ad.val_col, is_min);
             } else {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+                                             : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
                 if (is_min) AtomicMinU64(&st.u0, ok);
                 else AtomicMaxU64(&st.u0, ok);
                 AtomicAddU64(&st.u3, 1ULL);

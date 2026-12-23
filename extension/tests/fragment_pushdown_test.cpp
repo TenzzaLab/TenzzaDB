@@ -1005,9 +1005,30 @@ void TestExtendedAggregatesAndFailClosedQuantile() {
         con.Rollback();
     }
 
-    // Fail-closed negative cases: 3-arg arg_min, non-binary collation.
+    // Positive admission for R6 3-arg Top-K LIST arg_min(v, o, k):
+    {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> plan =
+            PlanOptimized(con, "SELECT arg_min(label, val, 2) FROM t_ext_agg", true);
+        const LogicalOperator *agg_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(agg_op != nullptr, "found LOGICAL_AGGREGATE for 3-arg arg_min");
+        if (agg_op) {
+            ExtendedAggregateLoweringDesc desc;
+            CHECK_TRUE(LowerExtendedAggregateOperator(agg_op->Cast<LogicalAggregate>(), desc) &&
+                           desc.ok,
+                       "LowerExtendedAggregateOperator admitted 3-arg arg_min");
+        }
+        TenzzaSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted 3-arg arg_min");
+        con.Rollback();
+    }
+
+    // Fail-closed negative cases: non-scalar k in 3-arg arg_min, non-binary collation.
     const char *fail_sqls[] = {
-        "SELECT arg_min(label, val, 2) FROM t_ext_agg",
+        "SELECT arg_min(label, val, CAST(val AS BIGINT)) FROM t_ext_agg",
         "SELECT arg_min(val, label_nc) FROM t_ext_agg",
     };
     for (size_t i = 0; i < sizeof(fail_sqls) / sizeof(fail_sqls[0]); ++i) {

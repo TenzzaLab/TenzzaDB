@@ -360,7 +360,7 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
                 } else {
                     const bool is_min = (ag.agg_op == TENZZA_AGG_OP_MIN);
                     if (ag.input_dtype == TENZZA_DTYPE_F32 || ag.input_dtype == TENZZA_DTYPE_F64) {
-                        dst += ind2 + "{ const Word ok = encodeOrder64(" + vexpr + "," + to_string(ag.input_dtype) + "); "
+                        dst += ind2 + "{ const Word ok = encodeMinMaxOrder64(" + vexpr + "," + to_string(ag.input_dtype) + "); "
                                "if (" + first_cond + " || (ok " + string(is_min ? "<" : ">") + " a" + id + "_mm)) a" + id + "_mm = ok; }\n";
                     } else {
                         dst += ind2 + "if (" + first_cond + " || (" + vexpr + string(is_min ? " < " : " > ") + "a" + id + "_mm)) a" + id + "_mm = " + vexpr + ";\n";
@@ -485,7 +485,7 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
         } else {
             const string mm_v = (ag.input_dtype == TENZZA_DTYPE_F32 || ag.input_dtype == TENZZA_DTYPE_F64)
                                     ? ("a" + id + "_mm")
-                                    : ("((" + cnt_v + " != 0ULL) ? encodeOrder64(a" + id + "_mm," + to_string(ag.input_dtype) + ") : 0ULL)");
+                                    : ("((" + cnt_v + " != 0ULL) ? encodeMinMaxOrder64(a" + id + "_mm," + to_string(ag.input_dtype) + ") : 0ULL)");
             body += "    reduceA0MinMax(s_part, " + mm_v + ", " + cnt_v + ", " +
                     string(ag.agg_op == TENZZA_AGG_OP_MIN ? "true" : "false") + ", " + out_p + ");\n";
         }
@@ -545,7 +545,7 @@ void EmitAccumGlobalOne(const FusedAggItemIR &ag, uint32_t a, const string &sl, 
              string(ag.agg_op == TENZZA_AGG_OP_MIN ? "true" : "false") + "); }\n";
     } else {
         b += ind + "{ " + string(ag.agg_op == TENZZA_AGG_OP_MIN ? "atomicMinU64" : "atomicMaxU64") + "(&" + ptr + ".u64_a[" + sl +
-             "], encodeOrder64(" + ve + "," + to_string(ag.input_dtype) + "));\n" + ind +
+             "], encodeMinMaxOrder64(" + ve + "," + to_string(ag.input_dtype) + "));\n" + ind +
              "  if (*reinterpret_cast<const volatile Word*>(&" + ptr + ".u64_b[" + sl + "]) == 0ULL) atomicAddU64(&" + ptr + ".u64_b[" + sl + "], 1ULL); }\n";
     }
 }
@@ -596,7 +596,7 @@ void EmitAccumSmemOne(const FusedAggItemIR &ag, uint32_t total_slots, const stri
              string(ag.agg_op == TENZZA_AGG_OP_MIN ? "true" : "false") + "); }\n";
     } else {
         b += ind + "{ " + string(ag.agg_op == TENZZA_AGG_OP_MIN ? "atomicMinU64" : "atomicMaxU64") + "(&s_pool[" + base + "+" + idx +
-             "], encodeOrder64(" + ve + "," + to_string(ag.input_dtype) + ")); if (*reinterpret_cast<const volatile Word*>(&s_pool[" +
+             "], encodeMinMaxOrder64(" + ve + "," + to_string(ag.input_dtype) + ")); if (*reinterpret_cast<const volatile Word*>(&s_pool[" +
              base + "+" + ts + "+" + idx + "])==0ULL) atomicAddU64(&s_pool[" + base + "+" + ts + "+" + idx + "], 1ULL); }\n";
     }
 }
@@ -1046,7 +1046,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
                             dst += " }\n";
                         } else {
                             const string bit_m = to_string(1u << a) + "u";
-                            dst += ind2 + "{ Word okv = encodeOrder64(" + ve + "," + to_string(ag.input_dtype) + "); if ((r_has_mask & " + bit_m + ") == 0u || (okv " +
+                            dst += ind2 + "{ Word okv = encodeMinMaxOrder64(" + ve + "," + to_string(ag.input_dtype) + "); if ((r_has_mask & " + bit_m + ") == 0u || (okv " +
                                    string(ag.agg_op == TENZZA_AGG_OP_MIN ? "<" : ">") + " rb" + id + "_mm)) { rb" + id + "_mm = okv; r_has_mask |= " + bit_m + "; } }\n";
                         }
                     } else {
@@ -1486,7 +1486,7 @@ bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_co
             if (reg_dt[in.src0_reg] != int(dt)) return false;
             break;
         case TENZZA_EOP_ADD: case TENZZA_EOP_SUBTRACT: case TENZZA_EOP_MULTIPLY:
-            if ((!expr::IsNumeric64DType(dt) && dt != TENZZA_DTYPE_I128) ||
+            if (in.aux_u8 != 0u || (!expr::IsNumeric64DType(dt) && dt != TENZZA_DTYPE_I128) ||
                 reg_dt[in.src0_reg] != int(dt) || reg_dt[in.src1_reg] != int(dt)) return false;
             break;
         case TENZZA_EOP_DIVIDE:
@@ -2056,6 +2056,10 @@ bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out
                       "    if (dt == 2) return Word(uint32_t(int32_t(v)) ^ 0x80000000u);\n"
                       "    if (dt == 3) return Word(Int(v)) ^ 0x8000000000000000ULL;\n"
                       "    return Word(v);\n}\n";
+        source_out += "template<class T> __device__ __forceinline__ Word encodeMinMaxOrder64(T v, int dt) {\n";
+        if (need_order_f32) source_out += "    if (dt == 8) return Word(floatMinMaxOrderKey(float(v)));\n";
+        if (need_order_f64) source_out += "    if (dt == 9) return doubleMinMaxOrderKey(double(v));\n";
+        source_out += "    return encodeOrder64(v, dt);\n}\n";
     }
     const bool use_1024 = (ir.num_dfor_slots == 0u);
     source_out += string("__device__ __forceinline__ void computeBlockChunk(Word n, Word& beg, Word& end) {\n"

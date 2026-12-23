@@ -477,7 +477,7 @@ def test_cli_failure_state_require_native_rejects_unsupported_sql_cleanly(tmp_pa
             gpu_device,
             "--require-native",
             "--query",
-            "SELECT kurtosis(region_id) FROM events",
+            "SELECT histogram(region_id) FROM events",
         )
         assert gpu_res.returncode == 1
         assert gpu_res.stdout == ""
@@ -722,7 +722,7 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
         "GROUP BY url ORDER BY hits DESC LIMIT 5"
     )
     gpu_fallback_query = (
-        "SELECT kurtosis(region_id) FROM events"
+        "SELECT histogram(region_id) FROM events"
     )
 
     # Collect DuckDB oracle outputs first and close before opening tenzza.connect

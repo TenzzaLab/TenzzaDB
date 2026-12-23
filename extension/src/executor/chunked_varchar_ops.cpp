@@ -10,6 +10,7 @@
 #include "planner/regexp_literal.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval_ext.hpp"
+#include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "abi/primitives_loader.hpp"
 
@@ -43,7 +44,15 @@ namespace {
 const uint64_t kDefaultChunkRows = 4194304ULL;   // 4M rows (~250-380 MiB flat VARCHAR per chunk)
 const uint64_t kMinChunkRows = 65536ULL;         // Minimum adaptive chunk size
 const uint64_t kProactiveChunkThreshold = 4194304ULL;
-const uint64_t kRollingMergeVarcharBytes = 512ULL << 20;
+const uint64_t kRollingMergeVarcharBytes = 256ULL << 20;
+const uint64_t kSlackTrimMinAllocBytes = 16ULL << 20;
+
+thread_local int t_chunked_agg_depth = 0;
+
+struct ScopedChunkedAggDepth {
+    ScopedChunkedAggDepth() { ++t_chunked_agg_depth; }
+    ~ScopedChunkedAggDepth() { --t_chunked_agg_depth; }
+};
 
 bool IsShrinkingSingleVarcharFn(const std::string &lname) {
     return lname == "substring" || lname == "substr" || lname == "left" || lname == "right" ||
@@ -584,6 +593,38 @@ uint64_t TableVarcharBytes(const DeviceTable &tbl) {
     return total;
 }
 
+uint64_t TableAllocatedVramBytes(const DeviceTable &tbl) {
+    uint64_t total = 0ULL;
+    for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+        const DeviceColumn &col = tbl.columns[c];
+        total += col.data.SizeBytes() + col.offsets.SizeBytes() + col.lengths.SizeBytes() +
+                 col.valid_bits.SizeBytes() + col.indexed_row_ids.SizeBytes();
+    }
+    return total;
+}
+
+// Reclaims oversized pre-allocated VARCHAR output buffers from partial hash aggregates so
+// accumulated partial tables cannot hold gigabytes of unused capacity across chunks.
+void TrimOversizedFlatVarcharSlack(DeviceTable &tbl, int32_t device_id) {
+    if (tbl.row_count == 0ULL) {
+        return;
+    }
+    DeviceBuffer arange;
+    bool have_arange = false;
+    for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+        DeviceColumn &col = tbl.columns[c];
+        if (col.dtype == TENZZA_DTYPE_VARCHAR && col.IsFlat() &&
+            col.data.SizeBytes() >= kSlackTrimMinAllocBytes &&
+            col.byte_count * 2ULL < col.data.SizeBytes()) {
+            if (!have_arange) {
+                arange = MakeArangeI32OnGpu(0LL, tbl.row_count, device_id);
+                have_arange = true;
+            }
+            col = GatherColumn(col, arange.As<int32_t>(), tbl.row_count, false, device_id);
+        }
+    }
+}
+
 bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &input,
                               const Expression &expr, ExprLoweringSite site,
                               DeviceColumn &out_col) {
@@ -608,7 +649,8 @@ bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &input,
         return false;
     }
 
-    const bool direct_expr_slice = CanDirectSliceExprLocal(input, expr);
+    const bool direct_expr_slice =
+        !state.disable_specializations && CanDirectSliceExprLocal(input, expr);
     std::vector<DeviceTable> chunk_outputs;
     uint64_t pos = 0ULL;
     uint64_t adaptive_chunk = std::min<uint64_t>(kDefaultChunkRows, input.row_count);
@@ -675,6 +717,36 @@ struct ChunkAggSpecInfo {
           partial_col_b(0u) {}
 };
 
+bool TryClassifySingleDecomposableAgg(const Expression &expr, ChunkAggSpecInfo &info_out) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+        return false;
+    }
+    const BoundAggregateExpression &agg = expr.Cast<BoundAggregateExpression>();
+    if (agg.IsDistinct() || (agg.order_bys && !agg.order_bys->orders.empty())) {
+        return false;
+    }
+    const std::string lname = StringUtil::Lower(agg.function.name);
+    info_out = ChunkAggSpecInfo();
+    info_out.final_type = agg.return_type;
+    if (lname == "count_star" || lname == "count") {
+        info_out.kind = CHUNK_AGG_COUNT_LIKE;
+    } else if (lname == "sum" || lname == "sum_no_overflow") {
+        info_out.kind = CHUNK_AGG_SUM;
+    } else if (lname == "min") {
+        info_out.kind = CHUNK_AGG_MIN;
+    } else if (lname == "max") {
+        info_out.kind = CHUNK_AGG_MAX;
+    } else if (lname == "avg") {
+        if (agg.children.size() != 1u || !agg.children[0]) {
+            return false;
+        }
+        info_out.kind = CHUNK_AGG_AVG;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 bool AnalyzeDecomposableAggs(const ExecNode &agg_node,
                              std::vector<ChunkAggSpecInfo> &infos_out) {
     infos_out.clear();
@@ -683,32 +755,9 @@ bool AnalyzeDecomposableAggs(const ExecNode &agg_node,
     }
     infos_out.reserve(agg_node.expressions.size());
     for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
-        if (!agg_node.expressions[a] ||
-            agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-            return false;
-        }
-        const BoundAggregateExpression &agg =
-            agg_node.expressions[a]->Cast<BoundAggregateExpression>();
-        if (agg.IsDistinct() || (agg.order_bys && !agg.order_bys->orders.empty())) {
-            return false;
-        }
-        const std::string lname = StringUtil::Lower(agg.function.name);
         ChunkAggSpecInfo info;
-        info.final_type = agg.return_type;
-        if (lname == "count_star" || lname == "count") {
-            info.kind = CHUNK_AGG_COUNT_LIKE;
-        } else if (lname == "sum" || lname == "sum_no_overflow") {
-            info.kind = CHUNK_AGG_SUM;
-        } else if (lname == "min") {
-            info.kind = CHUNK_AGG_MIN;
-        } else if (lname == "max") {
-            info.kind = CHUNK_AGG_MAX;
-        } else if (lname == "avg") {
-            if (agg.children.size() != 1u || !agg.children[0]) {
-                return false;
-            }
-            info.kind = CHUNK_AGG_AVG;
-        } else {
+        if (!agg_node.expressions[a] ||
+            !TryClassifySingleDecomposableAgg(*agg_node.expressions[a], info)) {
             return false;
         }
         infos_out.push_back(info);
@@ -877,16 +926,11 @@ bool IsAggregateEligibleForChunkedVarchar(const ExecNode &agg_node,
     return found_xform;
 }
 
-bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
-                                             const ExecNode &agg_node,
-                                             const std::vector<const ExecNode *> &proj_chain,
-                                             const DeviceTable &base_table,
-                                             DeviceTable &out_table) {
-    std::vector<ChunkAggSpecInfo> infos;
-    if (!AnalyzeDecomposableAggs(agg_node, infos)) {
-        return false;
-    }
-
+static bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const ExecNode &agg_node,
+                                       const std::vector<const ExecNode *> &proj_chain,
+                                       const DeviceTable &base_table,
+                                       std::vector<ChunkAggSpecInfo> &infos,
+                                       DeviceTable &out_table) {
     const size_t num_keys = agg_node.groups.size();
     const size_t num_aggs = agg_node.expressions.size();
 
@@ -1076,7 +1120,7 @@ bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
     std::vector<uint8_t> direct_bottom_mask;
     std::vector<uint8_t> non_direct_used_cols(base_table.columns.size(), 0u);
     if (d_active_ids == nullptr && !proj_chain.empty() && proj_chain.back() != nullptr &&
-        state.forced_variant.empty()) {
+        !state.disable_specializations && state.forced_variant.empty()) {
         const ExecNode &bp = *proj_chain.back();
         direct_bottom_mask.assign(bp.expressions.size(), 0u);
         for (size_t i = 0u; i < bp.expressions.size(); ++i) {
@@ -1094,6 +1138,7 @@ bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
 
     std::vector<DeviceTable> partials;
     uint64_t partials_vbytes = 0ULL;
+    uint64_t partials_alloc_bytes = 0ULL;
     uint64_t pos = 0ULL;
     uint64_t adaptive_chunk = std::min<uint64_t>(kDefaultChunkRows, active_rows);
 
@@ -1120,7 +1165,9 @@ bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
                 DeviceTable p_tbl =
                     ExecuteAggregateNodeOnTable(state, partial_node, std::move(chunk));
                 if (p_tbl.row_count > 0ULL) {
+                    TrimOversizedFlatVarcharSlack(p_tbl, state.device_id);
                     partials_vbytes += TableVarcharBytes(p_tbl);
+                    partials_alloc_bytes += TableAllocatedVramBytes(p_tbl);
                     partials.push_back(std::move(p_tbl));
                 }
                 pos += want;
@@ -1135,16 +1182,20 @@ bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
             }
         }
 
-        // Rolling compaction keeps accumulated partial VARCHAR bytes bounded below 512 MiB.
-        if (num_keys > 0u && partials.size() >= 4u &&
-            (partials_vbytes >= kRollingMergeVarcharBytes || partials.size() >= 16u)) {
+        // Rolling compaction keeps both live VARCHAR payload and allocated GPU partial buffers
+        // strictly bounded so transient VRAM never triggers store evictions.
+        if (num_keys > 0u && partials.size() >= 2u &&
+            (partials_alloc_bytes >= kRollingMergeVarcharBytes ||
+             partials_vbytes >= kRollingMergeVarcharBytes || partials.size() >= 8u)) {
             DeviceTable cat = ConcatDeviceTablesOnGpu(
                 state, partials, partial_node.output_types, partial_node.output_bindings);
             partials.clear();
             DeviceTable compacted =
                 ExecuteAggregateNodeOnTable(state, merge_node, std::move(cat));
             normalize_merged_partial(compacted);
+            TrimOversizedFlatVarcharSlack(compacted, state.device_id);
             partials_vbytes = TableVarcharBytes(compacted);
+            partials_alloc_bytes = TableAllocatedVramBytes(compacted);
             partials.push_back(std::move(compacted));
         }
     }
@@ -1194,6 +1245,195 @@ bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
     }
 
     out_table = std::move(final_tbl);
+    return true;
+}
+
+bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
+                                             const ExecNode &agg_node,
+                                             const std::vector<const ExecNode *> &proj_chain,
+                                             const DeviceTable &base_table,
+                                             DeviceTable &out_table) {
+    if (t_chunked_agg_depth > 0) {
+        return false;
+    }
+    ScopedChunkedAggDepth depth_guard;
+
+    std::vector<ChunkAggSpecInfo> infos;
+    if (AnalyzeDecomposableAggs(agg_node, infos)) {
+        return ExecutePureDecomposableChunkedAgg(state, agg_node, proj_chain, base_table, infos,
+                                                 out_table);
+    }
+
+    // Mixed decomposable + non-decomposable split (e.g. non-VARCHAR COUNT(DISTINCT) alongside
+    // wide-VARCHAR MIN/MAX): run non-decomposable fixed-width aggs without materializing wide
+    // VARCHAR inputs, run decomposable aggs in bounded chunks, and align groups on GPU by key.
+    if (!proj_chain.empty() || agg_node.has_grouping_sets || agg_node.has_extended_aggs ||
+        agg_node.expressions.empty()) {
+        return false;
+    }
+    const size_t num_keys = agg_node.groups.size();
+    const size_t num_aggs = agg_node.expressions.size();
+    std::vector<size_t> decomp_idx;
+    std::vector<size_t> non_decomp_idx;
+    std::vector<ChunkAggSpecInfo> decomp_infos;
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        if (!agg_node.expressions[a] ||
+            agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            return false;
+        }
+        ChunkAggSpecInfo info;
+        if (TryClassifySingleDecomposableAgg(*agg_node.expressions[a], info)) {
+            decomp_idx.push_back(a);
+            decomp_infos.push_back(info);
+        } else {
+            const BoundAggregateExpression &agg =
+                agg_node.expressions[a]->Cast<BoundAggregateExpression>();
+            if (ExprRefsAnyVarcharCol(agg) || (agg.filter && ExprRefsAnyVarcharCol(*agg.filter))) {
+                return false;
+            }
+            non_decomp_idx.push_back(a);
+        }
+    }
+    if (decomp_idx.empty() || non_decomp_idx.empty()) {
+        return false;
+    }
+
+    auto build_sub_agg = [&](const std::vector<size_t> &indices) -> ExecNode {
+        ExecNode sub;
+        sub.kind = ExecNodeKind::AGGREGATE;
+        sub.groups.reserve(num_keys);
+        sub.expressions.reserve(indices.size());
+        sub.output_types.reserve(num_keys + indices.size());
+        sub.output_bindings.reserve(num_keys + indices.size());
+        for (size_t k = 0u; k < num_keys; ++k) {
+            sub.groups.push_back(agg_node.groups[k]->Copy());
+            sub.output_types.push_back(agg_node.output_types[k]);
+            sub.output_bindings.push_back(ColumnBinding(0, k));
+        }
+        for (size_t i = 0u; i < indices.size(); ++i) {
+            const size_t a = indices[i];
+            sub.expressions.push_back(agg_node.expressions[a]->Copy());
+            sub.output_types.push_back(agg_node.output_types[num_keys + a]);
+            sub.output_bindings.push_back(ColumnBinding(0, num_keys + i));
+        }
+        return sub;
+    };
+
+    ExecNode non_decomp_node = build_sub_agg(non_decomp_idx);
+    ExecNode decomp_node = build_sub_agg(decomp_idx);
+
+    DeviceTable res_non_decomp;
+    try {
+        res_non_decomp =
+            ExecuteAggregateNodeOnTable(state, non_decomp_node, ShareTable(base_table));
+    } catch (const FlatVarcharOverflowException &) {
+        return false;
+    }
+
+    DeviceTable res_decomp;
+    std::vector<const ExecNode *> empty_projs;
+    if (!ExecutePureDecomposableChunkedAgg(state, decomp_node, empty_projs, base_table,
+                                           decomp_infos, res_decomp)) {
+        return false;
+    }
+    if (res_non_decomp.row_count != res_decomp.row_count) {
+        throw InternalException("Mixed chunked aggregate group count mismatch");
+    }
+
+    if (num_keys > 0u && res_decomp.row_count > 1ULL) {
+        auto sort_by_keys = [&](const ExecNode &sub_node, DeviceTable tbl) -> DeviceTable {
+            ExecNode ord;
+            ord.kind = ExecNodeKind::ORDER_BY;
+            ord.output_types = sub_node.output_types;
+            ord.output_bindings = sub_node.output_bindings;
+            ord.orders.reserve(num_keys);
+            for (size_t k = 0u; k < num_keys; ++k) {
+                ExecOrderSpec os;
+                os.type = OrderType::ASCENDING;
+                os.null_order = OrderByNullType::NULLS_FIRST;
+                os.expression = make_uniq<BoundReferenceExpression>(agg_node.output_types[k], k);
+                ord.orders.push_back(std::move(os));
+            }
+            return ExecuteSortOrTopNNodeOnTable(state, ord, std::move(tbl));
+        };
+        res_non_decomp = sort_by_keys(non_decomp_node, std::move(res_non_decomp));
+        res_decomp = sort_by_keys(decomp_node, std::move(res_decomp));
+    }
+
+    std::vector<uint8_t> is_decomp_agg(num_aggs, 0u);
+    std::vector<size_t> sub_slot(num_aggs, 0u);
+    for (size_t i = 0u; i < decomp_idx.size(); ++i) {
+        is_decomp_agg[decomp_idx[i]] = 1u;
+        sub_slot[decomp_idx[i]] = num_keys + i;
+    }
+    for (size_t i = 0u; i < non_decomp_idx.size(); ++i) {
+        is_decomp_agg[non_decomp_idx[i]] = 0u;
+        sub_slot[non_decomp_idx[i]] = num_keys + i;
+    }
+
+    DeviceTable combined;
+    combined.row_count = res_decomp.row_count;
+    combined.device_id = state.device_id;
+    combined.bindings = agg_node.output_bindings;
+    combined.columns.reserve(num_keys + num_aggs);
+    for (size_t k = 0u; k < num_keys; ++k) {
+        combined.columns.push_back(std::move(res_decomp.columns[k]));
+    }
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        if (is_decomp_agg[a] != 0u) {
+            combined.columns.push_back(std::move(res_decomp.columns[sub_slot[a]]));
+        } else {
+            combined.columns.push_back(std::move(res_non_decomp.columns[sub_slot[a]]));
+        }
+    }
+    out_table = std::move(combined);
+    return true;
+}
+
+bool ShouldProactivelyChunkAggInput(const ExecNode &agg_node, const DeviceTable &input) {
+    if (t_chunked_agg_depth > 0 || input.row_count <= kProactiveChunkThreshold) {
+        return false;
+    }
+    for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
+        if (agg_node.expressions[a] &&
+            ExprRefsAnyIndexedVarcharStoreRef(input, *agg_node.expressions[a])) {
+            return true;
+        }
+    }
+    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
+        if (agg_node.groups[k] &&
+            ExprHasComputedVarcharTransform(*agg_node.groups[k], false) &&
+            ExprRefsAnyIndexedVarcharStoreRef(input, *agg_node.groups[k])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryExecuteChunkedVarcharAggWithLimitOpts(
+    ExecRuntimeState &state, const ExecNode &agg_node,
+    const std::vector<const ExecNode *> &proj_chain, const DeviceTable &base_table,
+    const ops_detail::GroupedAggExecOptions *override_opts, DeviceTable &out_table) {
+    if (t_chunked_agg_depth > 0) {
+        return false;
+    }
+    const bool has_limit =
+        (override_opts != nullptr && override_opts->has_limit && !state.disable_specializations);
+    if (has_limit && override_opts->min_group_count > 1ULL) {
+        throw FlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
+    }
+    DeviceTable chunked_out;
+    if (!TryExecuteChunkedVarcharAggregateOnBase(state, agg_node, proj_chain, base_table,
+                                                 chunked_out)) {
+        return false;
+    }
+    if (has_limit) {
+        chunked_out = ops_detail::ApplyDeferredDictTopKOnGpu(
+            state, std::move(chunked_out), agg_node, *override_opts, agg_node.groups.size(),
+            agg_node.expressions.size());
+    }
+    out_table = std::move(chunked_out);
     return true;
 }
 
@@ -1266,7 +1506,7 @@ bool TryExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &state, const ExecNode 
     std::vector<uint8_t> direct_bottom_mask;
     std::vector<uint8_t> non_direct_used_cols(base_table.columns.size(), 0u);
     if (d_active_ids == nullptr && !proj_chain.empty() && proj_chain.back() != nullptr &&
-        state.forced_variant.empty()) {
+        !state.disable_specializations && state.forced_variant.empty()) {
         const ExecNode &bp = *proj_chain.back();
         direct_bottom_mask.assign(bp.expressions.size(), 0u);
         for (size_t i = 0u; i < bp.expressions.size(); ++i) {
@@ -1412,67 +1652,126 @@ DeviceColumn EvalFusedDateIntervalOnGpu(ExecRuntimeState &state,
     TenzzaExprProgramDesc prog;
     std::memset(&prog, 0, sizeof(prog));
     uint16_t pc = 0u;
-    prog.instructions[pc].opcode = TENZZA_EOP_COLUMN;
-    prog.instructions[pc].dst_reg = 0u;
-    prog.instructions[pc].src0_reg = 0u;
-    prog.instructions[pc].result_type = static_cast<uint8_t>(tcol.dtype);
+    auto emit = [&](uint8_t op, uint8_t dst, uint8_t s0, uint8_t s1, uint8_t s2, uint8_t rtype,
+                    uint8_t flags, int64_t imm_i64, uint64_t imm_u64) {
+        TenzzaExprInstr &ins = prog.instructions[pc++];
+        ins.opcode = op;
+        ins.dst_reg = dst;
+        ins.src0_reg = s0;
+        ins.src1_reg = s1;
+        ins.src2_reg = s2;
+        ins.result_type = rtype;
+        ins.flags = flags;
+        ins.imm_i64 = imm_i64;
+        ins.imm_u64 = imm_u64;
+    };
+
+    emit(TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, static_cast<uint8_t>(tcol.dtype), 0u, 0LL, 0ULL);
     uint8_t cur_reg = 0u;
-    ++pc;
+    uint8_t max_reg = 1u;
 
     if (eff_months != 0LL) {
-        prog.instructions[pc].opcode = TENZZA_EOP_ADD_MONTHS_INTERVAL;
-        prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
-        prog.instructions[pc].src0_reg = cur_reg;
-        prog.instructions[pc].src1_reg = 0xFFu;
-        prog.instructions[pc].result_type = static_cast<uint8_t>(out_tdt);
-        prog.instructions[pc].flags = TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW;
-        prog.instructions[pc].imm_i64 = eff_months;
-        cur_reg = static_cast<uint8_t>(pc++);
+        emit(TENZZA_EOP_ADD_MONTHS_INTERVAL, 1u, cur_reg, 0xFFu, 0u, static_cast<uint8_t>(out_tdt),
+             TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, eff_months, 0ULL);
+        cur_reg = 1u;
+        max_reg = 2u;
     } else if (tcol.dtype != out_tdt) {
         uint64_t cast_meta = 0u;
         if (PlanGpuCast(tcol.logical_type, out_type, cast_meta)) {
-            prog.instructions[pc].opcode = TENZZA_EOP_CAST;
-            prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
-            prog.instructions[pc].src0_reg = cur_reg;
-            prog.instructions[pc].result_type = static_cast<uint8_t>(out_tdt);
-            prog.instructions[pc].flags = static_cast<uint8_t>(
-                TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW |
-                (cast_meta ? expr_cast::kLogicalCast : 0u));
-            prog.instructions[pc].imm_u64 = cast_meta;
-            cur_reg = static_cast<uint8_t>(pc++);
+            emit(TENZZA_EOP_CAST, 1u, cur_reg, 0u, 0u, static_cast<uint8_t>(out_tdt),
+                 static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW |
+                                      (cast_meta ? expr_cast::kLogicalCast : 0u)),
+                 0LL, cast_meta);
+            cur_reg = 1u;
+            max_reg = 2u;
         }
     }
 
-    if (out_tdt == TENZZA_DTYPE_I32 && iv.days != 0) {
-        const uint8_t creg = static_cast<uint8_t>(pc);
-        prog.instructions[pc].opcode = TENZZA_EOP_CONSTANT;
-        prog.instructions[pc].dst_reg = creg;
-        prog.instructions[pc].result_type = TENZZA_DTYPE_I32;
-        prog.instructions[pc].imm_i64 = static_cast<int64_t>(iv.days);
-        ++pc;
-        prog.instructions[pc].opcode = static_cast<uint8_t>(aop);
-        prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
-        prog.instructions[pc].src0_reg = cur_reg;
-        prog.instructions[pc].src1_reg = creg;
-        prog.instructions[pc].result_type = TENZZA_DTYPE_I32;
-        prog.instructions[pc].flags = TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW;
-        cur_reg = static_cast<uint8_t>(pc++);
-    } else if (out_tdt == TENZZA_DTYPE_I64 && (iv.days != 0 || iv.micros != 0LL)) {
-        const int64_t total_us =
-            static_cast<int64_t>(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
-        const uint8_t creg = static_cast<uint8_t>(pc);
-        prog.instructions[pc].opcode = TENZZA_EOP_CONSTANT;
-        prog.instructions[pc].dst_reg = creg;
-        prog.instructions[pc].result_type = TENZZA_DTYPE_I64;
-        prog.instructions[pc].imm_i64 = total_us;
-        ++pc;
-        prog.instructions[pc].opcode = static_cast<uint8_t>(aop);
-        prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
-        prog.instructions[pc].src0_reg = cur_reg;
-        prog.instructions[pc].src1_reg = creg;
-        prog.instructions[pc].result_type = TENZZA_DTYPE_I64;
-        prog.instructions[pc].flags = TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW;
-        cur_reg = static_cast<uint8_t>(pc++);
+    const bool has_day_or_us =
+        (out_tdt == TENZZA_DTYPE_I32) ? (iv.days != 0) : (iv.days != 0 || iv.micros != 0LL);
+    if (has_day_or_us) {
+        bool host_delta_overflow = false;
+        int64_t delta_val = 0LL;
+        if (out_tdt == TENZZA_DTYPE_I32) {
+            delta_val = static_cast<int64_t>(iv.days);
+        } else {
+            const int64_t max_d = std::numeric_limits<int64_t>::max() / Interval::MICROS_PER_DAY;
+            const int64_t min_d = std::numeric_limits<int64_t>::min() / Interval::MICROS_PER_DAY;
+            const int64_t iv_d = static_cast<int64_t>(iv.days);
+            if (iv_d > max_d || iv_d < min_d) {
+                host_delta_overflow = true;
+            } else {
+                const int64_t day_us = iv_d * Interval::MICROS_PER_DAY;
+                if ((iv.micros > 0LL &&
+                     day_us > std::numeric_limits<int64_t>::max() - iv.micros) ||
+                    (iv.micros < 0LL &&
+                     day_us < std::numeric_limits<int64_t>::min() - iv.micros)) {
+                    host_delta_overflow = true;
+                } else {
+                    delta_val = day_us + iv.micros;
+                }
+            }
+        }
+        if (host_delta_overflow || delta_val != 0LL) {
+            // Preserve +/-infinity sentinels (+/-INT32_MAX for DATE, +/-INT64_MAX for TIMESTAMP)
+            // without speculative overflow, and reject finite results landing on +/-infinity.
+            const uint8_t dt = static_cast<uint8_t>(out_tdt);
+            const int64_t k_pos_inf =
+                (out_tdt == TENZZA_DTYPE_I32)
+                    ? static_cast<int64_t>(std::numeric_limits<int32_t>::max())
+                    : std::numeric_limits<int64_t>::max();
+            const int64_t k_neg_inf = -k_pos_inf;
+            const uint8_t r_pinf = 2u;
+            const uint8_t r_ninf = 3u;
+            const uint8_t r_zero = 4u;
+            const uint8_t r_b0 = 5u;
+            const uint8_t r_b1 = 6u;
+            const uint8_t r_b2 = 7u;
+            const uint8_t r_fin_b = 8u;
+            const uint8_t r_one = 9u;
+            const uint8_t r_t0 = 10u;
+            const uint8_t r_t1 = 11u;
+            const uint8_t r_t2 = 12u;
+            const uint8_t r_sum = 13u;
+            const uint8_t r_out = 14u;
+
+            emit(TENZZA_EOP_CONSTANT, r_pinf, 0u, 0u, 0u, dt, 0u, k_pos_inf, 0ULL);
+            emit(TENZZA_EOP_CONSTANT, r_ninf, 0u, 0u, 0u, dt, 0u, k_neg_inf, 0ULL);
+            emit(TENZZA_EOP_CONSTANT, r_zero, 0u, 0u, 0u, dt, 0u, 0LL, 0ULL);
+            emit(TENZZA_EOP_EQUAL, r_b0, cur_reg, r_pinf, 0u, TENZZA_DTYPE_BOOL, 0u, 0LL, 0ULL);
+            emit(TENZZA_EOP_LESS_THAN_OR_EQUAL, r_b1, cur_reg, r_ninf, 0u, TENZZA_DTYPE_BOOL, 0u,
+                 0LL, 0ULL);
+            emit(TENZZA_EOP_OR, r_b2, r_b0, r_b1, 0u, TENZZA_DTYPE_BOOL, 0u, 0LL, 0ULL);
+            emit(TENZZA_EOP_NOT, r_fin_b, r_b2, 0u, 0u, TENZZA_DTYPE_BOOL, 0u, 0LL, 0ULL);
+            emit(TENZZA_EOP_CONSTANT, r_one, 0u, 0u, 0u, dt, 0u, 1LL, 0ULL);
+
+            if (host_delta_overflow) {
+                emit(TENZZA_EOP_CASE_WHEN, r_t0, r_fin_b, r_pinf, r_zero, dt, 0u, 0LL, 0ULL);
+                emit(TENZZA_EOP_CASE_WHEN, r_t1, r_fin_b, r_one, r_zero, dt, 0u, 0LL, 0ULL);
+                emit(TENZZA_EOP_ADD, r_sum, r_t0, r_t1, 0u, dt,
+                     TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, 0LL, 0ULL);
+                emit(TENZZA_EOP_CASE_WHEN, r_out, r_fin_b, r_sum, cur_reg, dt, 0u, 0LL, 0ULL);
+            } else {
+                emit(TENZZA_EOP_CONSTANT, r_t0, 0u, 0u, 0u, dt, 0u, delta_val, 0ULL);
+                emit(TENZZA_EOP_CASE_WHEN, r_t1, r_fin_b, cur_reg, r_zero, dt, 0u, 0LL, 0ULL);
+                emit(TENZZA_EOP_CASE_WHEN, r_t2, r_fin_b, r_t0, r_zero, dt, 0u, 0LL, 0ULL);
+                emit(static_cast<uint8_t>(aop), r_sum, r_t1, r_t2, 0u, dt,
+                     TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, 0LL, 0ULL);
+                // Reject finite sums landing on +/-infinity sentinel:
+                // r_sum == k_pos_inf -> +1 overflows; r_sum <= k_neg_inf -> -2 overflows.
+                emit(TENZZA_EOP_EQUAL, r_b0, r_sum, r_pinf, 0u, TENZZA_DTYPE_BOOL, 0u, 0LL, 0ULL);
+                emit(TENZZA_EOP_LESS_THAN_OR_EQUAL, r_b1, r_sum, r_ninf, 0u, TENZZA_DTYPE_BOOL, 0u,
+                     0LL, 0ULL);
+                emit(TENZZA_EOP_CONSTANT, r_t0, 0u, 0u, 0u, dt, 0u, -2LL, 0ULL);
+                emit(TENZZA_EOP_CASE_WHEN, r_t1, r_b1, r_t0, r_zero, dt, 0u, 0LL, 0ULL);
+                emit(TENZZA_EOP_CASE_WHEN, r_t2, r_b0, r_one, r_t1, dt, 0u, 0LL, 0ULL);
+                emit(TENZZA_EOP_ADD, r_t0, r_sum, r_t2, 0u, dt,
+                     TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, 0LL, 0ULL);
+                emit(TENZZA_EOP_CASE_WHEN, r_out, r_fin_b, r_t0, cur_reg, dt, 0u, 0LL, 0ULL);
+            }
+            cur_reg = r_out;
+            max_reg = 15u;
+        }
     }
 
     if (pc == 1u) {
@@ -1484,7 +1783,7 @@ DeviceColumn EvalFusedDateIntervalOnGpu(ExecRuntimeState &state,
     prog.output_reg = cur_reg;
     prog.output_dtype = static_cast<uint8_t>(out_tdt);
     prog.num_inputs = 1u;
-    prog.max_live_regs = static_cast<uint8_t>(pc);
+    prog.max_live_regs = max_reg;
     std::vector<const DeviceColumn *> ins(1u, &tcol);
     return RunCompiledProgramOnGpu(state, prog, ins, out_type);
 }

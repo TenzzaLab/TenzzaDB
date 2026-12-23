@@ -410,7 +410,7 @@ __device__ inline void LocalMultiCombAccumDirectMask(
         case TENZZA_AGG_OP_MIN:
         case TENZZA_AGG_OP_MAX: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+                                         : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
             uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
             uint64_t *cnt_ptr = hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
             const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(val_ptr);
@@ -962,8 +962,8 @@ __device__ inline void WriteU64AsIntDst(void *dst, int32_t dtype, uint64_t idx, 
 }
 
 __device__ inline void WriteF64Dst(void *dst, int32_t dtype, uint64_t idx, double v) {
-    if (dtype == TENZZA_DTYPE_F32) static_cast<float *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(v));
-    else if (dtype == TENZZA_DTYPE_F64) static_cast<double *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeF64(v);
+    if (dtype == TENZZA_DTYPE_F32) static_cast<float *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeNaNF32(static_cast<float>(v));
+    else if (dtype == TENZZA_DTYPE_F64) static_cast<double *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeNaNF64(v);
 }
 
 // Finalizes one non-VARCHAR aggregate value from SoA group `g` into output index `dst_i`.
@@ -997,18 +997,25 @@ __device__ inline uint8_t FinalizeSingleAggToDst(const GaggAggDesc &ad, const Ag
         return 0u;
     }
     case TENZZA_AGG_OP_SUM_F64:
-        if (p.u64_b[g] > 0ULL) { WriteF64Dst(dst_data, dst_dtype, dst_i, p.f64_a[g]); return 1u; }
+        if (p.u64_b[g] > 0ULL) {
+            WriteF64Dst(dst_data, dst_dtype, dst_i, tenzza::runtime::semantics::CanonicalizeF64(p.f64_a[g]));
+            return 1u;
+        }
         WriteF64Dst(dst_data, dst_dtype, dst_i, 0.0);
         return 0u;
     case TENZZA_AGG_OP_AVG:
         if (ad.is_int_avg != 0u) {
             if (p.u64_d[g] > 0ULL) {
                 const tenzza::runtime::semantics::SignedI128 sv{p.u64_a[g], static_cast<int64_t>(p.u64_b[g])};
-                WriteF64Dst(dst_data, dst_dtype, dst_i, SignedI128ToDouble(sv) / static_cast<double>(p.u64_d[g]));
+                WriteF64Dst(dst_data, dst_dtype, dst_i,
+                            tenzza::runtime::semantics::CanonicalizeF64(
+                                SignedI128ToDouble(sv) / static_cast<double>(p.u64_d[g])));
                 return 1u;
             }
         } else if (p.u64_b[g] > 0ULL) {
-            WriteF64Dst(dst_data, dst_dtype, dst_i, p.f64_a[g] / static_cast<double>(p.u64_b[g]));
+            WriteF64Dst(dst_data, dst_dtype, dst_i,
+                        tenzza::runtime::semantics::CanonicalizeF64(
+                            p.f64_a[g] / static_cast<double>(p.u64_b[g])));
             return 1u;
         }
         WriteF64Dst(dst_data, dst_dtype, dst_i, 0.0);
@@ -1048,7 +1055,7 @@ __device__ inline uint8_t FinalizeSingleAggToDst(const GaggAggDesc &ad, const Ag
             // DuckDB validates non-NULL variance and standard deviation
             // after applying the population and sample cardinality rules.
             if (!IsFiniteF64(out_v)) atomicOr(d_overflow, 1u);
-            WriteF64Dst(dst_data, dst_dtype, dst_i, out_v);
+            WriteF64Dst(dst_data, dst_dtype, dst_i, tenzza::runtime::semantics::CanonicalizeF64(out_v));
             return 1u;
         }
         WriteF64Dst(dst_data, dst_dtype, dst_i, 0.0);

@@ -43,6 +43,17 @@
 namespace duckdb {
 namespace tenzza {
 
+namespace expr_eval_detail {
+bool TryEvalDynamicReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                DeviceColumn &out_col);
+bool TryEvalDynamicSplitPartOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                  const Expression &src_expr, const Expression &delim_expr,
+                                  const Expression &idx_expr, const LogicalType &out_ltype,
+                                  bool coalesce_nulls_to_empty, ExprLoweringSite site,
+                                  DeviceColumn &out_col);
+} // namespace expr_eval_detail
+
 namespace {
 
 // RAII owner for raw device buffers returned by self-allocating extended string C ABI functions.
@@ -1496,7 +1507,7 @@ bool TryEvalStringReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input
         bool from_null = false, to_null = false;
         if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[1], from_null, from_str) ||
             !TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[2], to_null, to_str)) {
-            return false;
+            return expr_eval_detail::TryEvalDynamicReplaceOnGpu(state, input, fn, site, out_col);
         }
         null_result = from_null || to_null;
     }
@@ -1569,7 +1580,9 @@ bool EvalSplitPartCoreOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     int64_t idx_val = 0LL;
     if (!TryExtractConstVarcharScalar(state.exec_ctx.client, delim_expr, delim_null, delim_str) ||
         !TryExtractConstInt64Scalar(state.exec_ctx.client, idx_expr, idx_null, idx_val)) {
-        return false;
+        return expr_eval_detail::TryEvalDynamicSplitPartOnGpu(
+            state, input, src_expr, delim_expr, idx_expr, out_ltype, coalesce_nulls_to_empty, site,
+            out_col);
     }
     if (delim_null || idx_null) {
         out_col = coalesce_nulls_to_empty

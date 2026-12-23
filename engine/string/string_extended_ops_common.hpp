@@ -284,7 +284,8 @@ __device__ __forceinline__ bool ReadVNativeRowWithSegDev(const ExtStrInputDev &i
     }
     const uint8_t *seg_bytes = in.d_bytes ? (in.d_bytes + seg.bytes_off) : nullptr;
     const uint32_t *seg_idx_buf = in.d_offsets ? (in.d_offsets + seg.idx_off) : nullptr;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+        seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
         if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vwords, local_r)) return false;
         const uint8_t *seg_packed = in.d_packed ? (in.d_packed + seg.packed_off) : nullptr;
         const uint32_t code = tenzza::tl::UnpackBitpackedU32(seg_packed, local_r, seg.bit_width);
@@ -294,6 +295,13 @@ __device__ __forceinline__ bool ReadVNativeRowWithSegDev(const ExtStrInputDev &i
         if (sp.is_null) return false;
         out.ptr = sp.ptr;
         out.len = sp.len;
+        if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && sp.len > 0u && seg.has_symtable &&
+            in.d_fsst_syms != nullptr && in.d_fsst_slens != nullptr) {
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            out.fsst_syms = in.d_fsst_syms + fbase;
+            out.fsst_slens = in.d_fsst_slens + fbase;
+            out.is_fsst = 1u;
+        }
         return true;
     }
     const auto sp = tenzza::tl::VarcharNativeReadBackwards(

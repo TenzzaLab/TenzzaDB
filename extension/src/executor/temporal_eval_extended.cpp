@@ -7,9 +7,13 @@
 #include "abi/m6_longtail_loader.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/expr_eval_internal.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+
+#include <limits>
 
 namespace duckdb {
 namespace tenzza {
@@ -65,7 +69,8 @@ bool ValidateDateTruncForExec(const BoundFunctionExpression &fn, std::string &fa
                 if (arg_id == LogicalTypeId::TIMESTAMP_TZ) {
                     if (sub_sec && rid == LogicalTypeId::TIMESTAMP_TZ) {
                         supported = true;
-                    } else if ((sub_day || day_to_year) && rid == LogicalTypeId::TIMESTAMP_TZ &&
+                    } else if ((sub_day || day_to_year || multi_year) &&
+                               rid == LogicalTypeId::TIMESTAMP_TZ &&
                                GetM6LongTailApi().eval_tzdb_zone != nullptr) {
                         supported = true;
                     }
@@ -151,6 +156,110 @@ bool ValidateTimeBucketForExec(const BoundFunctionExpression &fn, bool &matched,
     return true;
 }
 
+namespace {
+
+bool RunTzdbConvertOnGpu(ExecRuntimeState &state, const DeviceColumn &src, int32_t op_kind,
+                         const std::string &zone, const LogicalType &out_type,
+                         DeviceColumn &out_col) {
+    const auto evaluate = GetM6LongTailApi().eval_tzdb_zone;
+    if (!evaluate || !GetPrimitivesApi().device_free || src.host_source ||
+        src.dtype != TENZZA_DTYPE_I64 || !src.IsFlat()) {
+        return false;
+    }
+    TenzzaTzdbEvalSpec spec = {};
+    spec.op_kind = op_kind;
+    spec.h_tz_name = zone.c_str();
+    spec.tz_name_len = static_cast<uint32_t>(zone.size());
+    const TenzzaColumnView view = src.MakeView();
+    DeviceColumn result = AllocateDeviceColumn(out_type, TENZZA_DTYPE_I64, src.row_count, 0ULL,
+                                               view.d_valid_bits != nullptr, state.device_id);
+    TenzzaColumnView dst = result.MakeMutableView();
+    const int32_t status = evaluate(&view, &spec, &dst, state.device_id);
+    if (status == TENZZA_EXPR_ERR_UNSUPPORTED) {
+        return false;
+    }
+    if (status != TENZZA_EXPR_OK) {
+        if (state.exec_ctx.client.interrupted) {
+            throw InterruptException();
+        }
+        throw InvalidInputException("tzdb_zone failed (engine status %d)", status);
+    }
+    if (dst.row_count != src.row_count || (dst.has_nulls && !dst.d_valid_bits)) {
+        throw InternalException("Invalid column returned by tzdb_zone");
+    }
+    result.has_nulls = (dst.has_nulls != 0);
+    result.byte_count = dst.byte_count;
+    out_col = std::move(result);
+    return true;
+}
+
+bool TryEvalMultiYearTimestamptzDateTruncOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                               const BoundFunctionExpression &fn,
+                                               ExprLoweringSite site, DeviceColumn &out_col) {
+    ClientContext &client = state.exec_ctx.client;
+    Value setting;
+    if (!client.TryGetCurrentSetting("TimeZone", setting) || setting.IsNull()) {
+        return false;
+    }
+    const std::string zone = setting.GetValue<std::string>();
+    if (zone.empty() || zone.size() > std::numeric_limits<uint32_t>::max() ||
+        zone.find('\0') != std::string::npos) {
+        return false;
+    }
+    if (client.TryGetCurrentSetting("Calendar", setting) && !setting.IsNull() &&
+        StringUtil::Lower(setting.GetValue<std::string>()) != "gregorian") {
+        return false;
+    }
+    if (!GetM6LongTailApi().eval_tzdb_zone || !GetPrimitivesApi().device_free) {
+        return false;
+    }
+    DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+    if (src.host_source || src.dtype != TENZZA_DTYPE_I64) {
+        return false;
+    }
+    if (src.IsGpuColumnStoreRef()) {
+        src = MaterializeStoreRefToFlatOnGpu(src, state.device_id);
+    }
+    if (!src.IsFlat() || src.row_count != input.row_count) {
+        return false;
+    }
+    DeviceColumn local_ts;
+    if (!RunTzdbConvertOnGpu(state, src, TENZZA_TZ_TO_LOCAL_TS, zone, LogicalType::TIMESTAMP,
+                             local_ts)) {
+        return false;
+    }
+    vector<unique_ptr<Expression>> local_children;
+    local_children.reserve(2u);
+    local_children.push_back(fn.children[0]->Copy());
+    local_children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0u));
+    unique_ptr<FunctionData> bind_copy = fn.bind_info ? fn.bind_info->Copy() : nullptr;
+    BoundFunctionExpression local_fn(LogicalType::TIMESTAMP, fn.function,
+                                     std::move(local_children), std::move(bind_copy),
+                                     fn.is_operator);
+    ExprLoweringOptions opts;
+    opts.site = site;
+    LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(local_fn, opts);
+    if (!lowered.ok || !lowered.string_ops.empty() || lowered.inputs.size() != 1u ||
+        !lowered.inputs[0].is_bound_ref || lowered.inputs[0].ref_index != 0u) {
+        return false;
+    }
+    std::vector<const DeviceColumn *> local_ptrs(1u, &local_ts);
+    DeviceColumn trunc_local =
+        RunCompiledProgramOnGpu(state, lowered.program, local_ptrs, LogicalType::TIMESTAMP);
+    if (trunc_local.IsGpuColumnStoreRef()) {
+        trunc_local = MaterializeStoreRefToFlatOnGpu(trunc_local, state.device_id);
+    }
+    if (!RunTzdbConvertOnGpu(state, trunc_local, TENZZA_TZ_FROM_LOCAL_TS, zone, fn.return_type,
+                             out_col)) {
+        return false;
+    }
+    state.RecordVariant("tzdb_zone", "expr");
+    state.RecordKernelLaunch(2ULL);
+    return true;
+}
+
+} // namespace
+
 bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                           const BoundFunctionExpression &fn,
                                           const std::string &lname, ExprLoweringSite site,
@@ -158,8 +267,23 @@ bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceT
     if (!IsTemporalExtractOrTruncFuncName(lname, fn.children.size())) {
         return false;
     }
-    // Restrict '+' / '-' here strictly to DATE-DATE and DATE +/- signed integer so normal numeric
-    // or interval arithmetic continues through its existing path cleanly.
+    // Handle DATE_TRUNC('decade'/'century'/'millennium', TIMESTAMPTZ) -> TIMESTAMPTZ via
+    // GPU tzdb TO_LOCAL_TS -> GPU calendar multi-year truncate -> GPU tzdb FROM_LOCAL_TS.
+    if ((lname == "date_trunc" || lname == "datetrunc") && fn.children.size() == 2u &&
+        fn.children[0] && fn.children[1] &&
+        fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ &&
+        fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+        bool u_null = false;
+        std::string u_str;
+        if (expr_lower_detail::TryExtractConstVarchar(*fn.children[0], u_null, u_str) && !u_null) {
+            const std::string lu = expr_lower_detail::NormalizeDatePartUnit(u_str);
+            if (lu == "decade" || lu == "century" || lu == "millennium") {
+                return TryEvalMultiYearTimestamptzDateTruncOnGpu(state, input, fn, site, out_col);
+            }
+        }
+    }
+    // Restrict '+' / '-' here strictly to DATE-DATE, DATE +/- signed integer, and
+    // DATE|TIMESTAMP +/- const INTERVAL so normal numeric arithmetic stays on its existing path.
     if (lname == "+" || lname == "-") {
         if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) return false;
         const LogicalTypeId l_id = fn.children[0]->return_type.id();
@@ -173,7 +297,33 @@ bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceT
              ((l_id == LogicalTypeId::DATE && fn.children[1]->return_type.IsIntegral()) ||
               (lname == "+" && r_id == LogicalTypeId::DATE &&
                fn.children[0]->return_type.IsIntegral())));
-        if (!is_date_sub_date && !is_date_int) {
+        bool is_temporal_const_interval = false;
+        if (ret_id == LogicalTypeId::TIMESTAMP || ret_id == LogicalTypeId::DATE) {
+            const Expression *t_arg = nullptr;
+            const Expression *iv_arg = nullptr;
+            if ((l_id == LogicalTypeId::DATE || l_id == LogicalTypeId::TIMESTAMP) &&
+                r_id == LogicalTypeId::INTERVAL) {
+                t_arg = fn.children[0].get();
+                iv_arg = fn.children[1].get();
+            } else if (lname == "+" && l_id == LogicalTypeId::INTERVAL &&
+                       (r_id == LogicalTypeId::DATE || r_id == LogicalTypeId::TIMESTAMP)) {
+                t_arg = fn.children[1].get();
+                iv_arg = fn.children[0].get();
+            }
+            if (t_arg != nullptr && iv_arg != nullptr) {
+                bool iv_null = false;
+                interval_t iv;
+                int64_t total_us = 0LL;
+                if (expr_lower_detail::TryExtractConstInterval(*iv_arg, iv_null, iv) &&
+                    (iv_null ||
+                     (expr_lower_detail::TryIntervalFixedMicros(iv.days, iv.micros, total_us) &&
+                      (ret_id == LogicalTypeId::TIMESTAMP ||
+                       (t_arg->return_type.id() == LogicalTypeId::DATE && iv.micros == 0LL))))) {
+                    is_temporal_const_interval = true;
+                }
+            }
+        }
+        if (!is_date_sub_date && !is_date_int && !is_temporal_const_interval) {
             return false;
         }
     }
@@ -200,8 +350,10 @@ bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceT
                 return false;
             }
             keep_const = true;
-        } else if (lname == "time_bucket" && (i == 0u || i == 2u) &&
-                   child.return_type.id() == LogicalTypeId::INTERVAL) {
+        } else if ((lname == "time_bucket" && (i == 0u || i == 2u) &&
+                    child.return_type.id() == LogicalTypeId::INTERVAL) ||
+                   ((lname == "+" || lname == "-") &&
+                    child.return_type.id() == LogicalTypeId::INTERVAL)) {
             bool iv_null = false;
             interval_t iv;
             if (!expr_lower_detail::TryExtractConstInterval(child, iv_null, iv)) {

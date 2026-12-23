@@ -2055,7 +2055,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         if (agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
             agg.host_vnative->h_segs.size() == agg.host_vnative->num_segs) {
             for (uint32_t s = 0u; s < agg.host_vnative->num_segs; ++s) {
-                if (agg.host_vnative->h_segs[s].encoding == TENZZA_VNATIVE_SEG_FSST) {
+                const int32_t senc = agg.host_vnative->h_segs[s].encoding;
+                if (senc == TENZZA_VNATIVE_SEG_FSST || senc == TENZZA_VNATIVE_SEG_DICT_FSST) {
                     vnative_has_fsst = true;
                     break;
                 }

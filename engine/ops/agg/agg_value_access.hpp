@@ -497,7 +497,9 @@ __device__ inline bool ReadVarcharBe128PrefixWithCursor(const GaggDeviceCol &col
             cur.packed = vn.d_packed ? (vn.d_packed + seg.packed_off) : nullptr;
             cur.idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
             cur.seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
-            if (seg.encoding == TENZZA_VNATIVE_SEG_FSST && seg.has_symtable) {
+            if ((seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
+                 seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
+                seg.has_symtable) {
                 const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
                 cur.fsst_syms = vn.d_fsst_syms + fbase;
                 cur.fsst_slens = vn.d_fsst_slens + fbase;
@@ -1362,6 +1364,42 @@ __host__ __device__ inline uint64_t EncodeTotalOrderKey64(const GaggDeviceCol &c
                0x8000000000000000ULL;
     }
     return EncodeTotalOrderKey64Fixed(col, row);
+}
+
+// Lossless sign-preserving order keys for MIN/MAX/QUANTILE (-0.0 -> 0x7FFF..., +0.0 -> 0x8000...).
+__host__ __device__ inline uint64_t EncodeSignPreservingOrderKey64Fixed(const GaggDeviceCol &col,
+                                                                        uint64_t row) {
+    if (col.dtype == TENZZA_DTYPE_F32) {
+        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
+            static_cast<const float *>(col.data)[row]));
+    }
+    if (col.dtype == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
+            static_cast<const double *>(col.data)[row]);
+    }
+    return EncodeTotalOrderKey64Fixed(col, row);
+}
+
+__host__ __device__ inline uint64_t EncodeSignPreservingOrderKey64(const GaggDeviceCol &col,
+                                                                   uint64_t row) {
+    if (col.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+        return static_cast<uint64_t>(LoadVarcharTransformedLenI64(col, row)) ^
+               0x8000000000000000ULL;
+    }
+    return EncodeSignPreservingOrderKey64Fixed(col, row);
+}
+
+__device__ inline uint64_t EncodeInlineScalarSignPreservingOrderKey64(uint8_t dtype,
+                                                                               uint64_t raw) {
+    if (dtype == TENZZA_DTYPE_F32) {
+        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
+            tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw))));
+    }
+    if (dtype == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
+            tenzza::runtime::semantics::BitsToDouble(raw));
+    }
+    return tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dtype, raw);
 }
 
 __host__ __device__ inline void DecodeTotalOrderKey64(void *dst, int32_t dtype, uint64_t idx,

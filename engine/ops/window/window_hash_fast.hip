@@ -449,12 +449,12 @@ __device__ __forceinline__ void AccumWinRowLocal(const WinHashAggItem &it, uint6
         if (tenzza::runtime::semantics::IsNaNF64(v)) dst.special |= kWinF64NaN;
         else if (IsPosInfF64(v)) dst.special |= kWinF64PInf;
         else if (IsNegInfF64(v)) dst.special |= kWinF64NInf;
-        else dst.f0 += v;
+        else dst.f0 += (v == 0.0) ? 0.0 : v;
         ++dst.cnt;
         return;
     }
     if (it.is_minmax) {
-        const uint64_t k = EncodeWinColOrderU64(it.val_col, row);
+        const uint64_t k = EncodeWinColMinMaxOrderU64(it.val_col, row);
         if (dst.cnt == 0ULL) {
             dst.u0 = k;
             dst.cnt = 1ULL;
@@ -528,8 +528,10 @@ __device__ __forceinline__ uint8_t WriteWinHashAggOutput(const WinHashAggItem &i
             res = (it.fn == TENZZA_WIN_AVG) ? (s.f0 / static_cast<double>(s.cnt)) : s.f0;
         }
         if (it.out_dtype == TENZZA_DTYPE_F32)
-            static_cast<float *>(dst_data)[out_row] = static_cast<float>(res);
-        else static_cast<double *>(dst_data)[out_row] = res;
+            static_cast<float *>(dst_data)[out_row] =
+                tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(res));
+        else static_cast<double *>(dst_data)[out_row] =
+            tenzza::runtime::semantics::CanonicalizeF64(res);
         return 1u;
     }
     DecodeOrderU64(dst_data, it.out_dtype, out_row, s.u0);

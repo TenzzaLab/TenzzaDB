@@ -814,14 +814,28 @@ def test_m4_general_window_clauses_gpu_parity(gpu_and_oracle, m4_window_sql: str
 
 
 @pytest.mark.parametrize(
+    "r6_supported_sql",
+    [
+        # R6: Dynamic RANGE frame offset now executes natively on GPU
+        "SELECT id, SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN off_col PRECEDING AND CURRENT ROW) FROM wdata ORDER BY id",
+        # R6: Sliding/framed window DISTINCT aggregate now executes natively on GPU
+        "SELECT id, COUNT(DISTINCT v) OVER (PARTITION BY p ORDER BY k, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM wdata ORDER BY id",
+    ],
+)
+def test_f9_r6_newly_supported_window_clauses_parity(gpu_and_oracle, r6_supported_sql: str) -> None:
+    gpu_conn, oracle = gpu_and_oracle
+    assert gpu_conn.execute(r6_supported_sql).fetchall() == oracle.execute(r6_supported_sql).fetchall()
+    st = tenzza.status(gpu_conn)
+    assert st.get("cpu_fallback_executions", 0) == 0
+
+
+@pytest.mark.parametrize(
     "unsupported_sql",
     [
         # Dynamic ROWS frame offset (column expression instead of constant)
         "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k, id ROWS BETWEEN off_col PRECEDING AND CURRENT ROW) FROM wdata",
-        # Dynamic RANGE frame offset (column expression instead of constant)
-        "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN off_col PRECEDING AND CURRENT ROW) FROM wdata",
-        # Sliding/framed window DISTINCT aggregate (whole-partition DISTINCT is supported)
-        "SELECT COUNT(DISTINCT v) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM wdata",
+        # Unsupported window aggregate function
+        "SELECT histogram(v) OVER (PARTITION BY p) FROM wdata",
     ],
 )
 def test_f9_unsupported_window_clauses_fail_closed(gpu_and_oracle, unsupported_sql: str) -> None:

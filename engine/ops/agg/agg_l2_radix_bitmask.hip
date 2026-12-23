@@ -91,6 +91,18 @@ __device__ __forceinline__ uint64_t BmScalarToOrderKey64(uint8_t dt, uint64_t ra
     return raw;
 }
 
+__device__ __forceinline__ uint64_t BmScalarToMinMaxOrderKey64(uint8_t dt, uint64_t raw) {
+    if (dt == TENZZA_DTYPE_F32) {
+        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
+            tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw))));
+    }
+    if (dt == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
+            tenzza::runtime::semantics::BitsToDouble(raw));
+    }
+    return BmScalarToOrderKey64(dt, raw);
+}
+
 __device__ __forceinline__ uint64_t BmOrderKey64ToScalar(uint8_t dt, uint64_t key) {
     if (tenzza::expr::IsSignedIntDType(dt)) return key ^ 0x8000000000000000ULL;
     if (dt == TENZZA_DTYPE_F32) {
@@ -279,9 +291,9 @@ __device__ __forceinline__ void BmAccumStdToSlotAtomic(const BmPlanDev &p, uint6
         } else if (sa.agg_op == TENZZA_AGG_OP_SUM_F64 || sa.agg_op == TENZZA_AGG_OP_AVG) {
             AtomicAddF64(reinterpret_cast<double *>(&slots[s].lo), tenzza::expr::Scalar64ToDouble(sa.in_dtype, raw));
         } else if (sa.agg_op == TENZZA_AGG_OP_MIN) {
-            AtomicMinU64(&slots[s].lo, BmScalarToOrderKey64(sa.in_dtype, raw));
+            AtomicMinU64(&slots[s].lo, BmScalarToMinMaxOrderKey64(sa.in_dtype, raw));
         } else if (sa.agg_op == TENZZA_AGG_OP_MAX) {
-            AtomicMaxU64(&slots[s].lo, BmScalarToOrderKey64(sa.in_dtype, raw));
+            AtomicMaxU64(&slots[s].lo, BmScalarToMinMaxOrderKey64(sa.in_dtype, raw));
         }
     }
 }
@@ -343,10 +355,10 @@ __global__ void BmUngroupedKernel(const BmPlanDev *d_plan, uint64_t row_count, B
                 loc_std[s].lo = tenzza::runtime::semantics::DoubleToBits(
                     tenzza::runtime::semantics::CanonicalizeF64(cur + tenzza::expr::Scalar64ToDouble(sa.in_dtype, raw)));
             } else if (sa.agg_op == TENZZA_AGG_OP_MIN) {
-                const uint64_t ok = BmScalarToOrderKey64(sa.in_dtype, raw);
+                const uint64_t ok = BmScalarToMinMaxOrderKey64(sa.in_dtype, raw);
                 if (ok < loc_std[s].lo) loc_std[s].lo = ok;
             } else if (sa.agg_op == TENZZA_AGG_OP_MAX) {
-                const uint64_t ok = BmScalarToOrderKey64(sa.in_dtype, raw);
+                const uint64_t ok = BmScalarToMinMaxOrderKey64(sa.in_dtype, raw);
                 if (ok > loc_std[s].lo) loc_std[s].lo = ok;
             }
         }
@@ -616,11 +628,11 @@ __global__ void BmGroupedInsertPackedKernel(const BmPlanDev *d_plan,
                                         (std_signed && static_cast<int64_t>(v64) < 0LL) ? -1LL : 0LL);
                         AtomicAddU64(&std_base[slot].count, 1ULL);
                     } else if (std_op == TENZZA_AGG_OP_MIN) {
-                        const uint64_t ord = BmScalarToOrderKey64(std_dt, v64);
+                        const uint64_t ord = BmScalarToMinMaxOrderKey64(std_dt, v64);
                         AtomicMinU64(&std_base[slot].lo, ord);
                         AtomicAddU64(&std_base[slot].count, 1ULL);
                     } else if (std_op == TENZZA_AGG_OP_MAX) {
-                        const uint64_t ord = BmScalarToOrderKey64(std_dt, v64);
+                        const uint64_t ord = BmScalarToMinMaxOrderKey64(std_dt, v64);
                         AtomicMaxU64(&std_base[slot].lo, ord);
                         AtomicAddU64(&std_base[slot].count, 1ULL);
                     }
@@ -871,14 +883,14 @@ __device__ __forceinline__ void BmFinalizeOneGroup(const BmPlanDev &p, const BmO
             }
         } else if (sa.agg_op == TENZZA_AGG_OP_SUM_F64) {
             const double dv = tenzza::runtime::semantics::BitsToDouble(st.lo);
-            if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = static_cast<float>(dv);
-            else static_cast<double *>(dst)[g] = dv;
+            if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(dv));
+            else static_cast<double *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF64(dv);
         } else if (sa.agg_op == TENZZA_AGG_OP_AVG) {
             const double dv = (sa.is_int_avg != 0u)
                 ? (SignedI128ToDouble(tenzza::runtime::semantics::SignedI128{st.lo, st.hi}) / static_cast<double>(st.count))
                 : (tenzza::runtime::semantics::BitsToDouble(st.lo) / static_cast<double>(st.count));
-            if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = static_cast<float>(dv);
-            else static_cast<double *>(dst)[g] = dv;
+            if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(dv));
+            else static_cast<double *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF64(dv);
         } else {
             BmStoreScalarOut(dst, odt, g, BmOrderKey64ToScalar(sa.in_dtype, st.lo));
         }
@@ -1797,6 +1809,9 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
                 const int32_t krc = resolve_scalar(ks.is_expr, ks.expr_program_or_null, ks.col_idx, false,
                                                    hplan.fkeys[k].col, hplan.fkeys[k].dtype, key_tiny_idx[k]);
                 if (krc != TENZZA_AGG_OK) return krc;
+                if (hplan.fkeys[k].dtype == TENZZA_DTYPE_F32 || hplan.fkeys[k].dtype == TENZZA_DTYPE_F64) {
+                    return TENZZA_AGG_ERR_UNSUPPORTED;
+                }
                 hplan.fkeys[k].has_expr = (key_tiny_idx[k] >= 0) ? 1u : 0u;
                 if (result_inout->out_key_cols != nullptr &&
                     result_inout->out_key_cols[k].dtype != static_cast<int32_t>(hplan.fkeys[k].dtype)) {

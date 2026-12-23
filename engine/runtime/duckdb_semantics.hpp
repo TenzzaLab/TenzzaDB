@@ -100,6 +100,24 @@ TENZZA_SEM_HD inline double CanonicalizeF64(double v) {
     return v;
 }
 
+// Canonicalizes any NaN to quiet-NaN while preserving IEEE-754 signed zero (-0.0 vs +0.0).
+TENZZA_SEM_HD inline float CanonicalizeNaNF32(float v) {
+    const uint32_t b = FloatToBits(v);
+    if (((b & 0x7F800000u) == 0x7F800000u) && ((b & 0x007FFFFFu) != 0u)) {
+        return BitsToFloat(0x7FC00000u);
+    }
+    return v;
+}
+
+TENZZA_SEM_HD inline double CanonicalizeNaNF64(double v) {
+    const uint64_t b = DoubleToBits(v);
+    if (((b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) &&
+        ((b & 0x000FFFFFFFFFFFFFULL) != 0ULL)) {
+        return BitsToDouble(0x7FF8000000000000ULL);
+    }
+    return v;
+}
+
 // Unsigned total-order keys matching DuckDB 1.3.0: -Inf < finite < +Inf < canonical NaN; -0.0 == +0.0.
 TENZZA_SEM_HD inline uint32_t FloatTotalOrderKey(float v) {
     uint32_t b = FloatToBits(v);
@@ -127,6 +145,28 @@ TENZZA_SEM_HD inline uint64_t DoubleTotalOrderKey(double v) {
     return b ^ mask;
 }
 
+// Lossless sign-preserving total-order keys for MIN/MAX/QUANTILE:
+// -Inf < negative < -0.0 (0x7FFF...) < +0.0 (0x8000...) < positive < +Inf < canonical NaN.
+TENZZA_SEM_HD inline uint32_t FloatSignPreservingOrderKey(float v) {
+    const uint32_t b = FloatToBits(v);
+    if (((b & 0x7F800000u) == 0x7F800000u) && ((b & 0x007FFFFFu) != 0u)) {
+        return 0xFFFFFFFFu;
+    }
+    const uint32_t mask = (b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return b ^ mask;
+}
+
+TENZZA_SEM_HD inline uint64_t DoubleSignPreservingOrderKey(double v) {
+    const uint64_t b = DoubleToBits(v);
+    if (((b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) &&
+        ((b & 0x000FFFFFFFFFFFFFULL) != 0ULL)) {
+        return 0xFFFFFFFFFFFFFFFFULL;
+    }
+    const uint64_t mask =
+        (b & 0x8000000000000000ULL) ? 0xFFFFFFFFFFFFFFFFULL : 0x8000000000000000ULL;
+    return b ^ mask;
+}
+
 // DuckDB 1.3.0 equality & comparison (NaN == NaN, -0.0 == +0.0, NaN > +Inf).
 TENZZA_SEM_HD inline bool FloatEqDuckDB(float a, float b) {
     return FloatTotalOrderKey(a) == FloatTotalOrderKey(b);
@@ -145,19 +185,19 @@ TENZZA_SEM_HD inline bool DoubleLtDuckDB(double a, double b) {
 }
 
 TENZZA_SEM_HD inline float FloatMinDuckDB(float a, float b) {
-    return FloatLtDuckDB(a, b) ? CanonicalizeF32(a) : CanonicalizeF32(b);
+    return FloatLtDuckDB(b, a) ? CanonicalizeNaNF32(b) : CanonicalizeNaNF32(a);
 }
 
 TENZZA_SEM_HD inline float FloatMaxDuckDB(float a, float b) {
-    return FloatLtDuckDB(b, a) ? CanonicalizeF32(a) : CanonicalizeF32(b);
+    return FloatLtDuckDB(a, b) ? CanonicalizeNaNF32(b) : CanonicalizeNaNF32(a);
 }
 
 TENZZA_SEM_HD inline double DoubleMinDuckDB(double a, double b) {
-    return DoubleLtDuckDB(a, b) ? CanonicalizeF64(a) : CanonicalizeF64(b);
+    return DoubleLtDuckDB(b, a) ? CanonicalizeNaNF64(b) : CanonicalizeNaNF64(a);
 }
 
 TENZZA_SEM_HD inline double DoubleMaxDuckDB(double a, double b) {
-    return DoubleLtDuckDB(b, a) ? CanonicalizeF64(a) : CanonicalizeF64(b);
+    return DoubleLtDuckDB(a, b) ? CanonicalizeNaNF64(b) : CanonicalizeNaNF64(a);
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +430,7 @@ TENZZA_SEM_HD inline bool Decimal128FitsWidth(SignedI128 v, uint32_t width) {
 // ---------------------------------------------------------------------------
 
 TENZZA_SEM_HD inline double FloatDivDuckDB(double a, double b) {
-    return CanonicalizeF64(a / b);
+    return CanonicalizeNaNF64(a / b);
 }
 
 TENZZA_SEM_HD inline bool IntDivI64DuckDB(int64_t a, int64_t b, int64_t &out, bool &out_is_null) {

@@ -1459,7 +1459,9 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadVNativeSegRowDev(
     sym_out = nullptr;
     slen_out = nullptr;
     const VarcharNativeSegDesc &seg = v.d_segs[seg_idx];
-    if (seg.encoding == TENZZA_VNATIVE_SEG_FSST && seg.has_symtable) {
+    if ((seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
+         seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
+        seg.has_symtable) {
         const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
         sym_out = v.d_fsst_syms + fbase;
         slen_out = v.d_fsst_slens + fbase;

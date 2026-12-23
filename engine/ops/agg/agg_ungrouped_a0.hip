@@ -29,9 +29,9 @@ __global__ void GatherFixedByRowIdsKernel(GaggDeviceCol src, const uint32_t *row
             } else {
                 T val = ReadFixedTyped<T>(src, r);
                 if constexpr (std::is_same_v<T, float>) {
-                    val = tenzza::runtime::semantics::CanonicalizeF32(val);
+                    val = tenzza::runtime::semantics::CanonicalizeNaNF32(val);
                 } else if constexpr (std::is_same_v<T, double>) {
-                    val = tenzza::runtime::semantics::CanonicalizeF64(val);
+                    val = tenzza::runtime::semantics::CanonicalizeNaNF64(val);
                 }
                 dst_data[i] = val;
                 vf = 1u;
@@ -520,7 +520,7 @@ __global__ void A0BlockReduceKernel(GaggAggDesc ad, const uint64_t *global_filte
                         if (is_min ? (cmp < 0) : (cmp > 0)) acc.u0 = r;
                     }
                 } else {
-                    const uint64_t ok = EncodeTotalOrderKey64(ad.val_col, r);
+                    const uint64_t ok = EncodeSignPreservingOrderKey64(ad.val_col, r);
                     if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
                     acc.u3 += 1ULL;
                 }

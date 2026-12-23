@@ -6,6 +6,7 @@
 #include "planner/column_type.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_window_distinct.hpp"
+#include "executor/ops_window_framed_distinct.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -654,6 +655,9 @@ TenzzaWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
     if (IsWholePartitionAggViaGroupedExec(expr, fail_reason_out)) {
         return TENZZA_WIN_FRAME_FULL_PARTITION;
     }
+    if (ShouldExecuteViaFramedWindowOnGpu(expr, fail_reason_out)) {
+        return TENZZA_WIN_FRAME_FULL_PARTITION;
+    }
     if (expr.exclude_clause != WindowExcludeMode::NO_OTHER) {
         fail_reason_out = "window EXCLUDE clause is unsupported on native GPU window engine";
         return TENZZA_WIN_FRAME_UNSUPPORTED;
@@ -810,7 +814,8 @@ bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
             return false;
         }
         std::string wp_fail;
-        if (IsWholePartitionAggViaGroupedExec(expr, wp_fail)) {
+        if (IsWholePartitionAggViaGroupedExec(expr, wp_fail) ||
+            ShouldExecuteViaFramedWindowOnGpu(expr, wp_fail)) {
             out_func = TENZZA_WIN_COUNT;
             return true;
         }
@@ -1470,8 +1475,8 @@ bool LowerJoinOrNestedLoopOperator(const LogicalOperator &op,
         bool flipped = false;
         if (!TryMapDuckDbJoinType(join.join_type, jkind, flipped) || flipped ||
             (jkind != TENZZA_JOIN_INNER && jkind != TENZZA_JOIN_LEFT &&
-             jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_SEMI &&
-             jkind != TENZZA_JOIN_ANTI)) {
+             jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_FULL &&
+             jkind != TENZZA_JOIN_SEMI && jkind != TENZZA_JOIN_ANTI)) {
             out_desc.ok = false;
             out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
             out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_LOGICAL_OPERATOR;
@@ -1479,11 +1484,28 @@ bool LowerJoinOrNestedLoopOperator(const LogicalOperator &op,
             return true;
         }
         if (join.predicate != nullptr) {
-            out_desc.ok = false;
-            out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
-            out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
-            out_desc.error_message = "residual predicate on LOGICAL_ASOF_JOIN is unsupported";
-            return true;
+            std::string pred_bad_col;
+            if (HasNonBinaryVarcharCollationInExpr(*join.predicate, pred_bad_col)) {
+                out_desc.ok = false;
+                out_desc.requires_binary_collation = true;
+                out_desc.join.collation_is_non_binary = true;
+                out_desc.native_status =
+                    static_cast<int32_t>(TENZZA_JOIN_ERR_NON_BINARY_COLLATION);
+                out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+                out_desc.error_message =
+                    "non-binary VARCHAR collation on ASOF JOIN residual predicate: " + pred_bad_col;
+                return true;
+            }
+            if (jkind != TENZZA_JOIN_INNER && jkind != TENZZA_JOIN_LEFT &&
+                jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_FULL) {
+                out_desc.ok = false;
+                out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
+                out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+                out_desc.error_message =
+                    "residual predicate on SEMI/ANTI LOGICAL_ASOF_JOIN is unsupported";
+                return true;
+            }
+            out_desc.join.has_residual_expr = true;
         }
         std::string bad_col;
         uint32_t equi_cnt = 0u, asof_cnt = 0u;
@@ -1842,7 +1864,9 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
         std::memset(&ext_spec, 0, sizeof(ext_spec));
         TenzzaWindowFrameKind frame_kind = TENZZA_WIN_FRAME_UNSUPPORTED;
         const bool whole_part_grouped = IsWholePartitionAggViaGroupedExec(wexpr, frame_fail);
-        if (whole_part_grouped) {
+        const bool framed_gpu_ext =
+            !whole_part_grouped && ShouldExecuteViaFramedWindowOnGpu(wexpr, frame_fail);
+        if (whole_part_grouped || framed_gpu_ext) {
             frame_kind = TENZZA_WIN_FRAME_FULL_PARTITION;
         } else if (NeedsM4GeneralWindow(wexpr)) {
             if (ClassifyM4GeneralWindowFrame(wexpr, frame_kind, ext_spec, frame_fail)) {

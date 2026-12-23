@@ -80,20 +80,21 @@ __host__ __device__ inline bool CanPackDistinctValAsU32(const GaggDeviceCol &col
 }
 
 __host__ __device__ inline bool CanPackKeyAsU32(const GaggDeviceCol &col) {
-    return col.has_nulls == 0u && CanPackDistinctValAsU32(col);
+    return col.has_nulls == 0u && col.dtype != TENZZA_DTYPE_F32 && CanPackDistinctValAsU32(col);
 }
 
 __host__ __device__ inline uint32_t InlineKeyColValBits(const GaggDeviceCol &col) {
     if (col.is_flex_varchar == 2u) {
         return (col.d_flex != nullptr && col.byte_count < 0xFFFFFFFFULL) ? 32u : 0u;
     }
-    if (col.is_flex_varchar != 0u || col.data == nullptr || !IsFixed64EncodableDType(col.dtype)) {
+    if (col.is_flex_varchar != 0u || col.data == nullptr || !IsFixed64EncodableDType(col.dtype) ||
+        col.dtype == TENZZA_DTYPE_F32 || col.dtype == TENZZA_DTYPE_F64) {
         return 0u;
     }
     if (col.dtype == TENZZA_DTYPE_BOOL) return 1u;
     if (col.dtype == TENZZA_DTYPE_I8 || col.dtype == TENZZA_DTYPE_U8) return 8u;
     if (col.dtype == TENZZA_DTYPE_I16 || col.dtype == TENZZA_DTYPE_U16) return 16u;
-    if (col.dtype == TENZZA_DTYPE_I32 || col.dtype == TENZZA_DTYPE_U32 || col.dtype == TENZZA_DTYPE_F32) {
+    if (col.dtype == TENZZA_DTYPE_I32 || col.dtype == TENZZA_DTYPE_U32) {
         return 32u;
     }
     if (col.dtype == TENZZA_DTYPE_I64 || col.dtype == TENZZA_DTYPE_U64) {
@@ -102,7 +103,6 @@ __host__ __device__ inline uint32_t InlineKeyColValBits(const GaggDeviceCol &col
         if (col.fixed_width == 4u) return 32u;
         return 64u;
     }
-    if (col.dtype == TENZZA_DTYPE_F64) return 64u;
     return 0u;
 }
 
@@ -130,11 +130,13 @@ __host__ __device__ inline InlineKeyPackPlan BuildInlineKeyPackPlan(const GaggKe
     p.num_keys = static_cast<uint8_t>(keys.num_keys);
     for (uint32_t k = 0u; k < TENZZA_AGG_MAX_KEYS; ++k) p.valid_word[k] = 0xFFu;
 
-    // Fast path 1: single non-null fixed-width <= 64-bit column.
+    // Fast path 1: single non-null fixed-width <= 64-bit column (excluding F32/F64 so
+    // GROUP BY / DISTINCT preserves original signed-zero bits via rep_row_id).
     if (keys.num_keys == 1u) {
         const GaggDeviceCol &c0 = keys.cols[0];
         if (c0.has_nulls == 0u && c0.is_flex_varchar == 0u && c0.data != nullptr &&
-            IsFixed64EncodableDType(c0.dtype)) {
+            IsFixed64EncodableDType(c0.dtype) && c0.dtype != TENZZA_DTYPE_F32 &&
+            c0.dtype != TENZZA_DTYPE_F64) {
             p.mode = 1u;
             p.fast_kind = 1u;
             p.word_idx[0] = 0u;
@@ -264,7 +266,8 @@ __host__ __device__ inline bool CanUseSimpleFixedInline64Key(const GaggKeySet &k
     if (keys.num_keys == 1u) {
         const GaggDeviceCol &c0 = keys.cols[0];
         return c0.has_nulls == 0u && c0.is_flex_varchar == 0u && c0.data != nullptr &&
-               IsFixed64EncodableDType(c0.dtype);
+               IsFixed64EncodableDType(c0.dtype) && c0.dtype != TENZZA_DTYPE_F32 &&
+               c0.dtype != TENZZA_DTYPE_F64;
     }
     if (keys.num_keys == 2u && CanPackKeyAsU32(keys.cols[0]) && CanPackKeyAsU32(keys.cols[1])) {
         is_pair32_out = true;
@@ -278,7 +281,8 @@ __host__ __device__ inline bool CanUseSimpleFixed2Key128(const GaggKeySet &keys)
     for (uint32_t k = 0u; k < 2u; ++k) {
         const GaggDeviceCol &c = keys.cols[k];
         if (c.has_nulls != 0u || c.is_flex_varchar != 0u || c.data == nullptr ||
-            !IsFixed64EncodableDType(c.dtype)) {
+            !IsFixed64EncodableDType(c.dtype) || c.dtype == TENZZA_DTYPE_F32 ||
+            c.dtype == TENZZA_DTYPE_F64) {
             return false;
         }
     }

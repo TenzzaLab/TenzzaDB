@@ -516,6 +516,7 @@ constexpr int32_t kVNativeEncLocalDict = 0;
 constexpr int32_t kVNativeEncFsst = 1;
 constexpr int32_t kVNativeEncUncompInblock = 2;
 constexpr int32_t kVNativeEncFallbackFlat = 3;
+constexpr int32_t kVNativeEncDictFsst = 4;
 
 constexpr uint8_t kVNativeValidAllValid = 0u;
 constexpr uint8_t kVNativeValidAllNull = 1u;
@@ -603,10 +604,15 @@ __device__ __forceinline__ VarcharNativeRowSpan VarcharNativeReadBackwards(
         out.is_null = 1u;
         return out;
     }
-    if (encoding == kVNativeEncLocalDict) {
+    if (encoding == kVNativeEncLocalDict || encoding == kVNativeEncDictFsst) {
         const uint32_t code = UnpackBitpackedU32(packed, row_in_seg, bit_width);
-        return VarcharNativeReadLocalDictEntry(code, num_entries, empty_code, bytes_len, idx_buf,
-                                               seg_bytes);
+        VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
+            code, num_entries, empty_code, bytes_len, idx_buf, seg_bytes);
+        if (encoding == kVNativeEncDictFsst && sp.is_null == 0u && sp.len > 0u &&
+            has_symtable != 0u) {
+            sp.is_fsst = 1u;
+        }
+        return sp;
     }
     if (encoding == kVNativeEncFsst) {
         if (!has_symtable || !fsst_coffs || !fsst_clens) {

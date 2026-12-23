@@ -163,7 +163,7 @@ __global__ void A6BuildRowPartialsKernel(GaggAggDesc ad, const uint32_t *d_sorte
                     if (IsRowIdMinMaxCol(ad.val_col)) {
                         st.u0 = static_cast<uint64_t>(r);
                     } else {
-                        st.u0 = EncodeTotalOrderKey64(ad.val_col, r);
+                        st.u0 = EncodeSignPreservingOrderKey64(ad.val_col, r);
                         st.u3 = 1ULL;
                     }
                     break;

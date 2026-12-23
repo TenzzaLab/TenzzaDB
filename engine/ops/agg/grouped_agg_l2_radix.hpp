@@ -64,10 +64,14 @@ inline bool CanUseL2InlineKeyExpr(const GaggResolvedContext &ctx) {
     for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
         if ((ctx.inline_exprs.inline_key_mask & (1u << k)) != 0u) {
             const auto &kr = ctx.inline_exprs.key_progs[k];
-            if (kr.d_prog == nullptr || !IsFixed64EncodableDType(kr.output_dtype)) return false;
+            if (kr.d_prog == nullptr || !IsFixed64EncodableDType(kr.output_dtype) ||
+                kr.output_dtype == TENZZA_DTYPE_F32 || kr.output_dtype == TENZZA_DTYPE_F64) {
+                return false;
+            }
         } else {
             const GaggDeviceCol &c = ctx.keys.cols[k];
-            if (c.is_flex_varchar != 0u || c.data == nullptr || !IsFixed64EncodableDType(c.dtype)) {
+            if (c.is_flex_varchar != 0u || c.data == nullptr || !IsFixed64EncodableDType(c.dtype) ||
+                c.dtype == TENZZA_DTYPE_F32 || c.dtype == TENZZA_DTYPE_F64) {
                 return false;
             }
         }
@@ -1780,17 +1784,8 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     const uint64_t l2_bytes = (prof.l2_cache_bytes > 0ULL) ? prof.l2_cache_bytes : (32ULL << 20);
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
 
-    size_t free_b = 0u;
-    size_t total_b = 0u;
     uint64_t eff_free = 0ULL;
-    uint64_t scratch_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL)
-                                                          : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
-        eff_free = static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(device_id);
-        if (eff_free > 0ULL) {
-            scratch_cap = prof.ScratchSoftCapBytes(eff_free);
-        }
-    }
+    uint64_t scratch_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
     if (tracker.budget_bytes > 0ULL) {
         const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
                                  ? (tracker.budget_bytes - tracker.current_bytes)

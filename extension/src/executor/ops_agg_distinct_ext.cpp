@@ -47,7 +47,11 @@ bool IsOrderInsensitiveAggName(const std::string &lname) {
            lname == "bit_and" || lname == "bit_or" || lname == "bit_xor" ||
            lname == "median" || lname == "quantile_cont" || lname == "quantile_disc" ||
            lname == "quantile" || lname == "approx_count_distinct" || lname == "hll" ||
-           lname == "product" || lname == "entropy";
+           lname == "product" || lname == "entropy" || lname == "skewness" ||
+           lname == "kurtosis" || lname == "kurtosis_pop" || lname == "mad" ||
+           lname == "regr_count" || lname == "regr_avgx" || lname == "regr_avgy" ||
+           lname == "regr_sxx" || lname == "regr_syy" || lname == "regr_sxy" ||
+           lname == "regr_slope" || lname == "regr_intercept" || lname == "regr_r2";
 }
 
 bool IsIdempotentDistinctAggName(const std::string &lname) {
@@ -68,6 +72,10 @@ bool IsCustomDistinctAggregate(const BoundAggregateExpression &ba) {
     if (lname == "count" && ba.children.size() >= 2u) {
         return true;
     }
+    if ((lname == "min" || lname == "max") && ba.children.size() == 2u &&
+        ba.return_type.id() == LogicalTypeId::LIST) {
+        return true;
+    }
     if (lname == "avg" &&
         (ba.return_type.id() == LogicalTypeId::INTERVAL ||
          ba.return_type.id() == LogicalTypeId::TIME_TZ)) {
@@ -82,7 +90,11 @@ bool IsCustomDistinctAggregate(const BoundAggregateExpression &ba) {
            lname == "covar_samp" || lname == "arg_min" || lname == "argmin" ||
            lname == "min_by" || lname == "arg_max" || lname == "argmax" ||
            lname == "max_by" || lname == "arg_min_null" || lname == "arg_max_null" ||
-           lname == "product" || lname == "entropy";
+           lname == "product" || lname == "entropy" || lname == "skewness" ||
+           lname == "kurtosis" || lname == "kurtosis_pop" || lname == "mad" ||
+           lname == "regr_count" || lname == "regr_avgx" || lname == "regr_avgy" ||
+           lname == "regr_sxx" || lname == "regr_syy" || lname == "regr_sxy" ||
+           lname == "regr_slope" || lname == "regr_intercept" || lname == "regr_r2";
 }
 
 bool NeedsCustomDistinctAggExec(const ExecNode &node) {
@@ -102,7 +114,9 @@ bool NeedsCustomDistinctAggExec(const ExecNode &node) {
             return true;
         }
         const std::string lname = StringUtil::Lower(ba.function.name);
-        if (ba.IsDistinct() && IsIdempotentDistinctAggName(lname)) {
+        const bool is_topk_minmax =
+            ((lname == "min" || lname == "max") && ba.children.size() == 2u);
+        if (ba.IsDistinct() && IsIdempotentDistinctAggName(lname) && !is_topk_minmax) {
             return true;
         }
         if (ba.order_bys && !ba.order_bys->orders.empty() && IsOrderInsensitiveAggName(lname)) {
@@ -237,7 +251,10 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
         (lname == "corr" || lname == "covar_pop" || lname == "covar_samp" ||
          lname == "arg_min" || lname == "argmin" || lname == "min_by" ||
          lname == "arg_max" || lname == "argmax" || lname == "max_by" ||
-         lname == "arg_min_null" || lname == "arg_max_null");
+         lname == "arg_min_null" || lname == "arg_max_null" ||
+         lname == "regr_count" || lname == "regr_avgx" || lname == "regr_avgy" ||
+         lname == "regr_sxx" || lname == "regr_syy" || lname == "regr_sxy" ||
+         lname == "regr_slope" || lname == "regr_intercept" || lname == "regr_r2");
     const bool allow_null_arg0 = (lname == "arg_min_null" || lname == "arg_max_null");
     const size_t val_arg_count = is_multi_count ? ba.children.size() : (is_two_arg_distinct ? 2u : 1u);
 
@@ -601,7 +618,10 @@ void ExecuteCustomDistinctGroupingSet(ExecRuntimeState &state, const ExecNode &n
             const BoundAggregateExpression &ba =
                 node.expressions[a]->Cast<BoundAggregateExpression>();
             const std::string lname = StringUtil::Lower(ba.function.name);
-            const bool strip_dist = ba.IsDistinct() && IsIdempotentDistinctAggName(lname);
+            const bool is_topk_minmax =
+                ((lname == "min" || lname == "max") && ba.children.size() == 2u);
+            const bool strip_dist =
+                ba.IsDistinct() && IsIdempotentDistinctAggName(lname) && !is_topk_minmax;
             const bool strip_ord =
                 (ba.order_bys && !ba.order_bys->orders.empty() && IsOrderInsensitiveAggName(lname));
             unique_ptr<BoundAggregateExpression> norm_ba =
@@ -962,6 +982,10 @@ DeviceColumn AlignColumnByDenseGroupIdOnGpu(ExecRuntimeState &state,
                 return MakeConstantColumnOnGpu(Value::DOUBLE(0.0), target_type, total_groups,
                                                state.device_id);
             }
+            if (target_type.id() == LogicalTypeId::UINTEGER) {
+                return MakeConstantColumnOnGpu(Value::UINTEGER(0u), target_type, total_groups,
+                                               state.device_id);
+            }
             return MakeConstantColumnOnGpu(Value::BIGINT(0LL), target_type, total_groups,
                                            state.device_id);
         }
@@ -1028,7 +1052,8 @@ DeviceColumn AlignColumnByDenseGroupIdOnGpu(ExecRuntimeState &state,
         aligned = CastColumnOnGpu(state, aligned, target_type);
     }
     if (fill_zero_if_missing && aligned.has_nulls &&
-        (aligned.dtype == TENZZA_DTYPE_I64 || aligned.dtype == TENZZA_DTYPE_F64)) {
+        (aligned.dtype == TENZZA_DTYPE_I64 || aligned.dtype == TENZZA_DTYPE_F64 ||
+         aligned.dtype == TENZZA_DTYPE_U32)) {
         const uint8_t zdt = static_cast<uint8_t>(aligned.dtype);
         TenzzaExprProgramDesc cprog;
         std::memset(&cprog, 0, sizeof(cprog));
@@ -1102,7 +1127,10 @@ bool TryExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNo
             const BoundAggregateExpression &ba =
                 node.expressions[a]->Cast<BoundAggregateExpression>();
             const std::string lname = StringUtil::Lower(ba.function.name);
-            const bool strip_dist = ba.IsDistinct() && IsIdempotentDistinctAggName(lname);
+            const bool is_topk_minmax =
+                ((lname == "min" || lname == "max") && ba.children.size() == 2u);
+            const bool strip_dist =
+                ba.IsDistinct() && IsIdempotentDistinctAggName(lname) && !is_topk_minmax;
             const bool strip_ord =
                 (ba.order_bys && !ba.order_bys->orders.empty() && IsOrderInsensitiveAggName(lname));
             unique_ptr<BoundAggregateExpression> norm_ba =

@@ -3,6 +3,7 @@
 // into TENZZA_COL_VARCHAR_NATIVE_COMP.
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero external framework).
 #include "storage/varchar_native_internal.hpp"
+#include "storage/varchar_localdict_fsst.hpp"
 #include "runtime/prim_compat.hpp"
 
 namespace tenzza::storage::internal {
@@ -284,6 +285,27 @@ __global__ void CompactAssignCodesKernel(
         const uint32_t nc = atomicAdd(d_counter, 1u);
         d_eid_to_new_code[eid] = nc;
         d_winner_old_eid[nc] = eid;
+        if (d_new_len != nullptr) {
+            const uint32_t seg_idx = CompactFindSegByEid(d_seg_prefix, num_segs, eid);
+            const uint32_t code = eid - d_seg_prefix[seg_idx];
+            const VarcharNativeSegDesc seg = d_segs[seg_idx];
+            const uint32_t *idx_buf = d_idx + seg.idx_off;
+            const uint32_t end_off = idx_buf[code];
+            const uint32_t prev_off = idx_buf[code - 1u];
+            d_new_len[nc] = (end_off >= prev_off) ? (end_off - prev_off) : 0u;
+        }
+    }
+}
+
+__global__ void CompactFillWinnerLensKernel(
+    const VarcharNativeSegDesc *__restrict__ d_segs, const uint32_t *__restrict__ d_seg_prefix,
+    uint32_t num_segs, const uint32_t *__restrict__ d_idx,
+    const uint32_t *__restrict__ d_winner_old_eid, uint32_t base_code, uint32_t new_num_entries,
+    uint32_t *__restrict__ d_new_len) {
+    const uint32_t stride = gridDim.x * 256u;
+    for (uint32_t nc = base_code + blockIdx.x * 256u + threadIdx.x; nc < new_num_entries;
+         nc += stride) {
+        const uint32_t eid = d_winner_old_eid[nc];
         const uint32_t seg_idx = CompactFindSegByEid(d_seg_prefix, num_segs, eid);
         const uint32_t code = eid - d_seg_prefix[seg_idx];
         const VarcharNativeSegDesc seg = d_segs[seg_idx];
@@ -298,7 +320,7 @@ __global__ void CompactResolveAndWeightKernel(
     const uint32_t *__restrict__ d_eid_to_winner, const uint32_t *__restrict__ d_local_weights,
     uint32_t total_entries, uint32_t null_w_u32, uint32_t empty_w_u32, uint8_t has_empty,
     uint32_t *__restrict__ d_eid_to_new_code, uint32_t *__restrict__ d_new_weights) {
-    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+    if (d_new_weights != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) {
         d_new_weights[0] = null_w_u32;
         if (has_empty != 0u) d_new_weights[1] = empty_w_u32;
     }
@@ -317,10 +339,28 @@ __global__ void CompactResolveAndWeightKernel(
         if (win == eid) {
             // Winners are strictly read-only here (already populated by CompactAssignCodesKernel).
             const uint32_t nc = d_eid_to_new_code[eid];
-            if (w > 0u) atomicAdd(&d_new_weights[nc], w);
+            if (d_new_weights != nullptr && w > 0u) atomicAdd(&d_new_weights[nc], w);
         } else {
             const uint32_t nc = d_eid_to_new_code[win];
             d_eid_to_new_code[eid] = nc;
+            if (d_new_weights != nullptr && w > 0u) atomicAdd(&d_new_weights[nc], w);
+        }
+    }
+}
+
+__global__ void CompactAccumWeightsOnlyKernel(
+    const uint32_t *__restrict__ d_eid_to_new_code, const uint32_t *__restrict__ d_local_weights,
+    uint32_t total_entries, uint32_t null_w_u32, uint32_t empty_w_u32, uint8_t has_empty,
+    uint32_t base_code, uint32_t *__restrict__ d_new_weights) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        d_new_weights[0] = null_w_u32;
+        if (has_empty != 0u) d_new_weights[1] = empty_w_u32;
+    }
+    const uint32_t stride = gridDim.x * 256u;
+    for (uint32_t eid = blockIdx.x * 256u + threadIdx.x; eid < total_entries; eid += stride) {
+        const uint32_t nc = d_eid_to_new_code[eid];
+        if (nc >= base_code) {
+            const uint32_t w = d_local_weights[eid];
             if (w > 0u) atomicAdd(&d_new_weights[nc], w);
         }
     }
@@ -396,65 +436,21 @@ __global__ void CompactRepackCodesKernel(
     }
 }
 
-struct CompactNoEvictBuf {
-    void *ptr = nullptr;
-    size_t bytes = 0u;
-    hipStream_t sync_stream = nullptr;
-    void Reset() {
-        if (ptr) {
-            if (sync_stream) (void)hipStreamSynchronize(sync_stream);
-            (void)hipFree(ptr);
-            ptr = nullptr;
-            bytes = 0u;
-            sync_stream = nullptr;
-        }
-    }
-    ~CompactNoEvictBuf() { Reset(); }
-    template <class T>
-    bool Alloc(size_t count, hipStream_t s) {
-        Reset();
-        const size_t need = std::max<size_t>(16u, Align256(count * sizeof(T)));
-        if (hipMalloc(&ptr, need) == hipSuccess) {
-            bytes = need;
-            sync_stream = s;
-            return true;
-        }
-        (void)hipGetLastError();
-        DrainAllIdleScratchPools(0);
-        if (hipMalloc(&ptr, need) == hipSuccess) {
-            bytes = need;
-            sync_stream = s;
-            return true;
-        }
-        (void)hipGetLastError();
-        return false;
-    }
-    template <class T>
-    T *As() const {
-        return static_cast<T *>(ptr);
-    }
-    template <class T>
-    T *Release() {
-        T *p = static_cast<T *>(ptr);
-        ptr = nullptr;
-        bytes = 0u;
-        sync_stream = nullptr;
-        return p;
-    }
-};
+using vnative_fsst::CompactNoEvictBuf;
 
-// Cross-RG GPU LocalDict deduplication & compaction.
+// Cross-RG GPU LocalDict deduplication & FSST compaction.
 // Eliminates redundant per-RG dictionary string copies across row groups by merging
-// all-LOCAL_DICT segments into a single deduplicated segment whenever it yields genuine
-// VRAM savings (>= 16 MiB). Uses strictly non-evicting allocations so compaction can never
-// displace resident base columns.
+// all-LOCAL_DICT segments into either a deduplicated FSST segment (when FSST-compressing
+// the unique string pool saves substantial VRAM) or a single deduplicated LOCAL_DICT
+// segment. Uses strictly non-evicting allocations so compaction can never displace
+// resident base columns.
 void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipStream_t stream) {
-    if (col.num_segs < 4u || col.h_segs.size() != col.num_segs || col.total_rows == 0ULL ||
+    if (col.num_segs == 0u || col.h_segs.size() != col.num_segs || col.total_rows == 0ULL ||
         col.total_rows > 0x7FFFFFFFULL || !col.d_segs || !col.d_packed || !col.d_idx ||
         !col.d_bytes || !col.d_local_weights) {
         return;
     }
-    if (col.bytes_len < (32ULL << 20) || col.total_local_entries < 131072ULL ||
+    if (col.bytes_len < (4ULL << 20) || col.total_local_entries < 64ULL ||
         col.total_local_entries >= static_cast<uint64_t>(kVNativeMaxLocalId)) {
         return;
     }
@@ -551,8 +547,7 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
     constexpr uint64_t kMaxCompactSegBytes = 0xD8000000ULL;
     constexpr uint64_t kMaxCompactPackedBytes = 0xF0000000ULL;
     if (new_num_entries_u64 == 0ULL ||
-        new_num_entries_u64 >= static_cast<uint64_t>(kVNativeMaxLocalId) ||
-        uniq_bytes > kMaxCompactSegBytes) {
+        new_num_entries_u64 >= static_cast<uint64_t>(kVNativeMaxLocalId)) {
         return;
     }
     const uint32_t new_num_entries = static_cast<uint32_t>(new_num_entries_u64);
@@ -561,24 +556,99 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
         (new_bw == 0u)
             ? 0ULL
             : (((col.total_rows * static_cast<uint64_t>(new_bw) + 31ULL) / 32ULL) * 4ULL);
-    if (new_packed_bytes_u64 > kMaxCompactPackedBytes) return;
 
+    const bool ld_feasible =
+        (uniq_bytes <= kMaxCompactSegBytes) && (new_packed_bytes_u64 <= kMaxCompactPackedBytes);
     const size_t new_b_segs = Align256(sizeof(VarcharNativeSegDesc));
     const size_t new_b_packed =
         std::max<size_t>(16u, Align256(static_cast<size_t>(new_packed_bytes_u64) + 16u));
     const size_t new_b_idx =
         std::max<size_t>(16u, Align256(static_cast<size_t>(new_num_entries) * sizeof(uint32_t)));
     const size_t new_b_bytes =
-        std::max<size_t>(16u, Align256(static_cast<size_t>(uniq_bytes) + 16u));
+        ld_feasible ? std::max<size_t>(16u, Align256(static_cast<size_t>(uniq_bytes) + 16u)) : 0u;
     const size_t new_b_weights = new_b_idx;
     const size_t new_vram_bytes =
         new_b_segs + new_b_packed + new_b_idx + new_b_bytes + new_b_weights;
-    if (new_vram_bytes + (16ULL << 20) >= col.vram_bytes) return;
+    const bool ld_wins = ld_feasible && (col.num_segs >= 4u) &&
+                         (new_vram_bytes + (16ULL << 20) < col.vram_bytes);
+
+    const size_t best_non_fsst_vram = ld_wins ? new_vram_bytes : col.vram_bytes;
+    const size_t min_fsst_savings =
+        (best_non_fsst_vram >= (128ULL << 20)) ? (32ULL << 20) : (2ULL << 20);
+    const size_t flat_fsst_row_overhead =
+        2u * Align256(static_cast<size_t>(col.total_rows) * sizeof(uint32_t)) +
+        ((null_w > 0ULL) ? Align256(static_cast<size_t>((col.total_rows + 63ULL) >> 6u) * 8u) : 0u);
+    const size_t dict_fsst_row_overhead = new_b_packed + new_b_idx;
+    const size_t fsst_row_overhead =
+        (new_bw >= 1u && new_packed_bytes_u64 <= kMaxCompactPackedBytes &&
+         dict_fsst_row_overhead < flat_fsst_row_overhead)
+            ? dict_fsst_row_overhead
+            : flat_fsst_row_overhead;
+    const bool fsst_possible =
+        (uniq_ne >= 64ULL) && (uniq_bytes >= (4ULL << 20)) &&
+        (fsst_row_overhead + min_fsst_savings < best_non_fsst_vram);
+
+    if (!ld_wins && !fsst_possible) return;
 
     const uint32_t base_code = has_empty ? 2u : 1u;
-    VarcharNativeSegDesc new_seg{};
     CompactNoEvictBuf d_eid_to_new_code;
     CompactNoEvictBuf d_winner_old_eid;
+    if (!d_eid_to_new_code.Alloc<uint32_t>(total_entries, stream) ||
+        !d_winner_old_eid.Alloc<uint32_t>(new_num_entries, stream)) {
+        return;
+    }
+
+    uint32_t *d_counter = reinterpret_cast<uint32_t *>(d_meta.ptr);
+    if (hipMemcpyAsync(d_counter, &base_code, sizeof(uint32_t), hipMemcpyHostToDevice, stream) !=
+        hipSuccess) {
+        (void)hipGetLastError();
+        return;
+    }
+
+    // Assign compact winner IDs and resolve per-entry remapping first so deduplicated FSST
+    // compression can execute without ever allocating an uncompressed multi-GiB d_new_bytes pool.
+    CompactAssignCodesKernel<<<dedup_grid, 256u, 0, stream>>>(
+        col.d_segs, d_seg_prefix.As<uint32_t>(), num_segs, col.d_idx,
+        d_eid_to_winner.As<uint32_t>(), total_entries, d_counter, d_eid_to_new_code.As<uint32_t>(),
+        d_winner_old_eid.As<uint32_t>(), nullptr);
+    CompactResolveAndWeightKernel<<<dedup_grid, 256u, 0, stream>>>(
+        d_eid_to_winner.As<uint32_t>(), col.d_local_weights, total_entries,
+        static_cast<uint32_t>(null_w), static_cast<uint32_t>(empty_w), has_empty ? 1u : 0u,
+        d_eid_to_new_code.As<uint32_t>(), nullptr);
+    if (hipGetLastError() != hipSuccess) {
+        (void)hipGetLastError();
+        return;
+    }
+
+    // Free d_eid_to_winner before FSST/LocalDict output allocations to lower peak VRAM.
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return;
+    }
+    d_eid_to_winner.sync_stream = nullptr;
+    d_eid_to_winner.Reset();
+
+    if (fsst_possible &&
+        vnative_fsst::TryCompactLocalDictWinnersToFsst(
+            col, d_seg_prefix.As<uint32_t>(), num_segs, d_eid_to_new_code.As<uint32_t>(),
+            d_winner_old_eid.As<uint32_t>(), has_empty, base_code, new_num_entries, new_bw,
+            new_packed_bytes_u64, uniq_ne, uniq_bytes, null_w, empty_w, best_non_fsst_vram,
+            min_fsst_savings, kMaxCompactSegBytes, kMaxCompactPackedBytes, stream)) {
+        d_seg_prefix.sync_stream = nullptr;
+        d_meta.sync_stream = nullptr;
+        d_eid_to_new_code.sync_stream = nullptr;
+        d_winner_old_eid.sync_stream = nullptr;
+        return;
+    }
+    if (!ld_wins) {
+        d_seg_prefix.sync_stream = nullptr;
+        d_meta.sync_stream = nullptr;
+        d_eid_to_new_code.sync_stream = nullptr;
+        d_winner_old_eid.sync_stream = nullptr;
+        return;
+    }
+
+    VarcharNativeSegDesc new_seg{};
     CompactNoEvictBuf d_new_len;
     CompactNoEvictBuf d_scan_tmp;
     CompactNoEvictBuf d_new_segs;
@@ -597,9 +667,7 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
         return;
     }
 
-    if (!d_eid_to_new_code.Alloc<uint32_t>(total_entries, stream) ||
-        !d_winner_old_eid.Alloc<uint32_t>(new_num_entries, stream) ||
-        !d_new_len.Alloc<uint32_t>(new_num_entries, stream) ||
+    if (!d_new_len.Alloc<uint32_t>(new_num_entries, stream) ||
         !d_scan_tmp.Alloc<uint8_t>(std::max<size_t>(256u, scan_tmp_bytes), stream) ||
         !d_new_segs.Alloc<VarcharNativeSegDesc>(1u, stream) ||
         !d_new_packed.Alloc<uint8_t>(new_b_packed, stream) ||
@@ -609,10 +677,7 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
         return;
     }
 
-    uint32_t *d_counter = reinterpret_cast<uint32_t *>(d_meta.ptr);
-    if (hipMemcpyAsync(d_counter, &base_code, sizeof(uint32_t), hipMemcpyHostToDevice, stream) !=
-            hipSuccess ||
-        hipMemsetAsync(d_new_len.ptr, 0, static_cast<size_t>(base_code) * sizeof(uint32_t),
+    if (hipMemsetAsync(d_new_len.ptr, 0, static_cast<size_t>(base_code) * sizeof(uint32_t),
                        stream) != hipSuccess ||
         hipMemsetAsync(d_new_weights.ptr, 0,
                        static_cast<size_t>(new_num_entries) * sizeof(uint32_t), stream) !=
@@ -624,14 +689,17 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
         return;
     }
 
-    CompactAssignCodesKernel<<<dedup_grid, 256u, 0, stream>>>(
-        col.d_segs, d_seg_prefix.As<uint32_t>(), num_segs, col.d_idx,
-        d_eid_to_winner.As<uint32_t>(), total_entries, d_counter, d_eid_to_new_code.As<uint32_t>(),
-        d_winner_old_eid.As<uint32_t>(), d_new_len.As<uint32_t>());
-    CompactResolveAndWeightKernel<<<dedup_grid, 256u, 0, stream>>>(
-        d_eid_to_winner.As<uint32_t>(), col.d_local_weights, total_entries,
+    if (uniq_ne > 0ULL) {
+        const uint32_t wlen_grid = std::min<uint32_t>(
+            4096u, std::max<uint32_t>(1u, static_cast<uint32_t>((uniq_ne + 255ULL) / 256ULL)));
+        CompactFillWinnerLensKernel<<<wlen_grid, 256u, 0, stream>>>(
+            col.d_segs, d_seg_prefix.As<uint32_t>(), num_segs, col.d_idx,
+            d_winner_old_eid.As<uint32_t>(), base_code, new_num_entries, d_new_len.As<uint32_t>());
+    }
+    CompactAccumWeightsOnlyKernel<<<dedup_grid, 256u, 0, stream>>>(
+        d_eid_to_new_code.As<uint32_t>(), col.d_local_weights, total_entries,
         static_cast<uint32_t>(null_w), static_cast<uint32_t>(empty_w), has_empty ? 1u : 0u,
-        d_eid_to_new_code.As<uint32_t>(), d_new_weights.As<uint32_t>());
+        base_code, d_new_weights.As<uint32_t>());
 
     size_t exec_scan_tmp = d_scan_tmp.bytes;
     if (hipGetLastError() != hipSuccess ||

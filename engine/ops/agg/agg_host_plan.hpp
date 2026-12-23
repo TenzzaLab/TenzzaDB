@@ -254,6 +254,35 @@ int32_t LaunchInline128VarPass2(hipStream_t stream, const GaggKeySet &keys, cons
                                 const uint64_t *d_k1, uint64_t ht_cap,
                                 const AggSoaSet &slot_soa);
 
+// Query effective free VRAM for grouped-agg scratch sizing, respecting both physical free VRAM
+// (plus reusable idle query-pool slabs) and any active MemoryArbitrator effective budget ceiling.
+inline uint64_t ComputeAggEffectiveFreeVram(int32_t device_id,
+                                            const tenzza::runtime::hw::GpuDeviceProfile &prof,
+                                            uint64_t &eff_free_out) {
+    size_t free_b = 0u;
+    size_t total_b = 0u;
+    uint64_t eff_free = 0ULL;
+    uint64_t scratch_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL)
+                                                          : (2ULL << 30);
+    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
+        eff_free = static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(device_id);
+    }
+    TenzzaMemoryArbitratorStats mst{};
+    if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK &&
+        mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b =
+            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+        const uint64_t arb_rem =
+            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
+        eff_free = (eff_free > 0ULL) ? std::min<uint64_t>(eff_free, arb_rem) : arb_rem;
+    }
+    if (eff_free > 0ULL) {
+        scratch_cap = prof.ScratchSoftCapBytes(eff_free);
+    }
+    eff_free_out = eff_free;
+    return scratch_cap;
+}
+
 // Estimate total HT + SoA working-set bytes for a single-table hash aggregation of `ht_cap` slots.
 inline uint64_t EstimateSingleTableGroupByBytes(const GaggResolvedContext &ctx, uint64_t ht_cap) {
     const InlineKeyPackPlan kp = BuildInlineKeyPackPlan(ctx.keys);

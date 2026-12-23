@@ -57,6 +57,17 @@ unique_ptr<BoundAggregateExpression> BuildWindowBoundAggregate(const BoundWindow
                                  ob.expression ? ob.expression->Copy() : nullptr));
         }
         ba->order_bys = std::move(om);
+    } else if (!wexpr.orders.empty() &&
+               !IsOrderInsensitiveAggName(StringUtil::Lower(wexpr.aggregate->name))) {
+        unique_ptr<BoundOrderModifier> om = make_uniq<BoundOrderModifier>();
+        om->orders.reserve(wexpr.orders.size());
+        for (size_t o = 0u; o < wexpr.orders.size(); ++o) {
+            const BoundOrderByNode &ob = wexpr.orders[o];
+            om->orders.push_back(
+                BoundOrderByNode(ob.type, ob.null_order,
+                                 ob.expression ? ob.expression->Copy() : nullptr));
+        }
+        ba->order_bys = std::move(om);
     }
     return ba;
 }
@@ -91,10 +102,19 @@ bool IsWholePartitionAggViaGroupedExec(const BoundWindowExpression &wexpr,
 
     const std::string lname = StringUtil::Lower(wexpr.aggregate->name);
     if (!wexpr.orders.empty()) {
-        // Only order-insensitive aggregates over explicit UNBOUNDED..UNBOUNDED are independent
-        // of the window ORDER BY clause; guard all order-sensitive aggregates cleanly.
-        if (!is_unbounded_full || !IsOrderInsensitiveAggName(lname)) {
+        if (!is_unbounded_full) {
             return false;
+        }
+        if (!IsOrderInsensitiveAggName(lname) && !wexpr.arg_orders.empty()) {
+            // Let framed window executor handle combined window ORDER BY + arg ORDER BY.
+            return false;
+        }
+        for (size_t o = 0u; o < wexpr.orders.size(); ++o) {
+            if (!wexpr.orders[o].expression ||
+                !ResolveColumnType(wexpr.orders[o].expression->return_type).Supported()) {
+                fail_reason_out = "unsupported ORDER BY expression type in whole-partition window";
+                return false;
+            }
         }
     }
 

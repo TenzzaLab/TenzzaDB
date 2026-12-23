@@ -710,8 +710,10 @@ def test_bivariate_nan_overflow_and_fail_closed(bivar_conns) -> None:
     for sql in distinct_queries:
         _assert_oracle_parity(gpu_strict, oracle, sql)
         _assert_oracle_parity(gpu_auto, oracle, sql)
+    # R6: KURTOSIS now executes natively on GPU with exact DuckDB parity.
+    _assert_oracle_parity(gpu_strict, oracle, "SELECT KURTOSIS(dy) FROM bivar_items")
     # Genuinely unsupported statistical aggregate fails closed under require_native=True and falls back under auto.
-    unsup_sql = "SELECT KURTOSIS(dy) FROM bivar_items"
+    unsup_sql = "SELECT reservoir_quantile(dy, 0.5, 10) FROM bivar_items"
     with pytest.raises(duckdb.NotImplementedException):
         gpu_strict.execute(unsup_sql).fetchall()
     auto_rows = gpu_auto.execute(unsup_sql).fetchall()

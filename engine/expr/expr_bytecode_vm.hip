@@ -1680,7 +1680,7 @@ bool TryMatchFastTemporalProgram(const TenzzaExprProgramDesc *prog,
             (ins3.opcode == TENZZA_EOP_ADD &&
              ((ins3.src0_reg == ins1.dst_reg && ins3.src1_reg == ins2.dst_reg) ||
               (ins3.src1_reg == ins1.dst_reg && ins3.src0_reg == ins2.dst_reg)));
-        if ((!is_sub0 && !is_add0) || ins3.result_type != ins1.result_type) return false;
+        if ((!is_sub0 && !is_add0) || ins3.aux_u8 != 0u || ins3.result_type != ins1.result_type) return false;
         if (n_ins == 4u) {
             if (ins3.dst_reg != prog->output_reg) return false;
         } else {

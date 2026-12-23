@@ -23,7 +23,9 @@
 #include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/ops_relational_ext.hpp"
 #include "executor/ops_window_distinct.hpp"
+#include "executor/ops_window_framed_distinct.hpp"
 #include "executor/temporal_eval_extended.hpp"
 #include "planner/regexp_literal.hpp"
 #include "executor/morsel_executor.hpp"
@@ -45,6 +47,7 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
@@ -918,14 +921,21 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
         bool flipped = false;
         if (!TryMapDuckDbJoinType(join.join_type, jkind, flipped) || flipped ||
             (jkind != TENZZA_JOIN_INNER && jkind != TENZZA_JOIN_LEFT &&
-             jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_SEMI &&
-             jkind != TENZZA_JOIN_ANTI)) {
+             jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_FULL &&
+             jkind != TENZZA_JOIN_SEMI && jkind != TENZZA_JOIN_ANTI)) {
             fail_reason = "Unsupported JoinType in ASOF JOIN";
             return nullptr;
         }
         if (join.predicate != nullptr) {
-            fail_reason = "ASOF JOIN with residual predicate is unsupported on GPU";
-            return nullptr;
+            if (jkind != TENZZA_JOIN_INNER && jkind != TENZZA_JOIN_LEFT &&
+                jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_FULL) {
+                fail_reason = "ASOF JOIN residual predicate unsupported for SEMI/ANTI";
+                return nullptr;
+            }
+            if (!ValidateExprCollation(*join.predicate, fail_reason)) {
+                return nullptr;
+            }
+            node->join_predicate = join.predicate->Copy();
         }
         if (join.conditions.empty() || join.conditions.size() > TENZZA_JOIN_MAX_KEYS) {
             fail_reason = "ASOF JOIN key count out of [1..16] range";
@@ -1140,6 +1150,24 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
         return node;
     }
 
+    case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN: {
+        if (op.children.size() != 2) {
+            fail_reason = "LogicalPositionalJoin must have exactly 2 children";
+            return nullptr;
+        }
+        node->kind = ExecNodeKind::CROSS_PRODUCT;
+        node->join_type = JoinType::OUTER;
+        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
+        shared_ptr<ExecNode> rhs =
+            lhs ? LowerNodeRecursive(context, *op.children[1], fail_reason) : nullptr;
+        if (!rhs) {
+            return nullptr;
+        }
+        node->children.push_back(std::move(lhs));
+        node->children.push_back(std::move(rhs));
+        return node;
+    }
+
     case LogicalOperatorType::LOGICAL_DELIM_GET: {
         const LogicalDelimGet &dget = op.Cast<LogicalDelimGet>();
         if (!ValidateSupportedTypesAndCollation(dget.chunk_types, fail_reason)) {
@@ -1249,16 +1277,58 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             return nullptr;
         }
         node->kind = ExecNodeKind::LIMIT;
+        auto is_scalar_foldable = [](const Expression &e) -> bool {
+            return e.IsFoldable() && e.IsScalar() && !e.IsVolatile() && !e.HasParameter() &&
+                   !e.HasSubquery();
+        };
         if (lim.limit_val.Type() == LimitNodeType::CONSTANT_VALUE) {
             node->has_limit = true;
             node->limit_val = static_cast<int64_t>(lim.limit_val.GetConstantValue());
+        } else if (lim.limit_val.Type() == LimitNodeType::CONSTANT_PERCENTAGE) {
+            const double pct = lim.limit_val.GetConstantPercentage();
+            std::memcpy(&node->limit_val, &pct, sizeof(double));
+            node->expressions.push_back(make_uniq<BoundConstantExpression>(Value::DOUBLE(pct)));
+        } else if (lim.limit_val.Type() == LimitNodeType::EXPRESSION_PERCENTAGE) {
+            const Expression &pe = lim.limit_val.GetPercentageExpression();
+            if (!is_scalar_foldable(pe)) {
+                fail_reason = "Non-scalar percentage LIMIT expression is unsupported on GPU";
+                return nullptr;
+            }
+            unique_ptr<Expression> cp = pe.Copy();
+            if (cp->return_type.id() != LogicalTypeId::DOUBLE) {
+                cp = BoundCastExpression::AddCastToType(context, std::move(cp),
+                                                        LogicalType::DOUBLE);
+            }
+            node->expressions.push_back(std::move(cp));
+        } else if (lim.limit_val.Type() == LimitNodeType::EXPRESSION_VALUE) {
+            const Expression &ve = lim.limit_val.GetValueExpression();
+            if (!is_scalar_foldable(ve)) {
+                fail_reason = "Non-scalar LIMIT expression is unsupported on GPU";
+                return nullptr;
+            }
+            unique_ptr<Expression> cp = ve.Copy();
+            if (cp->return_type.id() != LogicalTypeId::BIGINT) {
+                cp = BoundCastExpression::AddCastToType(context, std::move(cp),
+                                                        LogicalType::BIGINT);
+            }
+            node->expressions.push_back(std::move(cp));
         } else if (lim.limit_val.Type() != LimitNodeType::UNSET) {
-            fail_reason = "Non-constant or percentage LIMIT is unsupported on GPU";
+            fail_reason = "Unsupported LIMIT kind on GPU";
             return nullptr;
         }
         if (lim.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
             node->has_offset = true;
             node->offset_val = static_cast<int64_t>(lim.offset_val.GetConstantValue());
+        } else if (lim.offset_val.Type() == LimitNodeType::EXPRESSION_VALUE) {
+            const Expression &oe = lim.offset_val.GetValueExpression();
+            if (!is_scalar_foldable(oe)) {
+                fail_reason = "Non-scalar OFFSET expression is unsupported on GPU";
+                return nullptr;
+            }
+            if (node->expressions.empty()) {
+                node->expressions.push_back(nullptr);
+            }
+            node->expressions.push_back(oe.Copy());
         } else if (lim.offset_val.Type() != LimitNodeType::UNSET) {
             fail_reason = "Non-constant or percentage OFFSET is unsupported on GPU";
             return nullptr;
@@ -1345,7 +1415,9 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             TenzzaWindowFrameKind fkind = TENZZA_WIN_FRAME_UNSUPPORTED;
             const bool whole_part_grouped =
                 IsWholePartitionAggViaGroupedExec(wexpr, fail_reason);
-            if (whole_part_grouped) {
+            const bool framed_gpu_ext =
+                !whole_part_grouped && ShouldExecuteViaFramedWindowOnGpu(wexpr, fail_reason);
+            if (whole_part_grouped || framed_gpu_ext) {
                 fkind = TENZZA_WIN_FRAME_FULL_PARTITION;
             } else if (NeedsM4GeneralWindow(wexpr)) {
                 if (!ClassifyM4GeneralWindowFrame(wexpr, fkind, ext_spec, fail_reason)) {
@@ -1359,7 +1431,8 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 }
             }
             TenzzaWindowFunc fk = TENZZA_WIN_ROW_NUMBER;
-            if (!whole_part_grouped && !TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
+            if (!whole_part_grouped && !framed_gpu_ext &&
+                !TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
                 return nullptr;
             }
             node->window_lowering.frame_kinds.push_back(fkind);
@@ -2011,7 +2084,11 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
     case ExecNodeKind::COMPARISON_JOIN:
     case ExecNodeKind::ANY_JOIN:
     case ExecNodeKind::CROSS_PRODUCT:
-        res = ExecuteJoinNode(state, node);
+        if (node.original_type == LogicalOperatorType::LOGICAL_POSITIONAL_JOIN) {
+            res = ExecutePositionalJoinNode(state, node);
+        } else {
+            res = ExecuteJoinNode(state, node);
+        }
         break;
 
     case ExecNodeKind::DELIM_JOIN:
@@ -2036,7 +2113,8 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
         break;
 
     case ExecNodeKind::LIMIT:
-        res = ExecuteLimitNode(state, node);
+        res = node.expressions.empty() ? ExecuteLimitNode(state, node)
+                                       : ExecuteLimitPercentNode(state, node);
         break;
 
     case ExecNodeKind::DISTINCT:

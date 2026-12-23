@@ -296,7 +296,7 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
                 AtomicMinMaxRowIdSmem(&s_pool[base + cslot].u, row, ad.val_col, is_min);
             } else {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeTotalOrderKey64(ad.val_col, row);
+                                             : EncodeSignPreservingOrderKey64(ad.val_col, row);
                 const uint64_t cur =
                     *reinterpret_cast<const volatile uint64_t *>(&s_pool[base + cslot].u);
                 if (is_min) {
@@ -975,7 +975,7 @@ __device__ inline void FusedMultiCombAccumDirectMask(
         case TENZZA_AGG_OP_MIN:
         case TENZZA_AGG_OP_MAX: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+                                         : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
             uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
             uint64_t *cnt_ptr =
                 hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
@@ -1065,7 +1065,7 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
         break;
     case TENZZA_AGG_OP_MIN:
     case TENZZA_AGG_OP_MAX: {
-        const uint64_t ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dtype, raw);
+        const uint64_t ok = EncodeInlineScalarSignPreservingOrderKey64(dtype, raw);
         uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
         uint64_t *cnt_ptr =
             hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
@@ -1127,7 +1127,7 @@ __device__ inline void AccumulateInlineScalarToPartial(const GaggAggDesc &ad, ui
     case TENZZA_AGG_OP_MIN:
     case TENZZA_AGG_OP_MAX: {
         const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
-        const uint64_t ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dtype, raw);
+        const uint64_t ok = EncodeInlineScalarSignPreservingOrderKey64(dtype, raw);
         if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
         acc.u3 += 1ULL;
         break;

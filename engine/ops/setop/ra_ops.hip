@@ -267,8 +267,13 @@ struct StoreSumF64Fn {
     __device__ __forceinline__ void operator()(const ValidState<double> &st, void *dst, int32_t dt,
                                                uint32_t row, uint8_t *vf) const {
         if (st.has_val) {
-            if (dt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[row] = static_cast<float>(st.val);
-            else static_cast<double *>(dst)[row] = st.val;
+            if (dt == TENZZA_DTYPE_F32) {
+                static_cast<float *>(dst)[row] =
+                    tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(st.val));
+            } else {
+                static_cast<double *>(dst)[row] =
+                    tenzza::runtime::semantics::CanonicalizeF64(st.val);
+            }
             vf[row] = 1u;
         } else {
             WriteZeroFixed(dst, dt, row);
@@ -282,8 +287,12 @@ struct StoreAvgFn {
                                                uint32_t row, uint8_t *vf) const {
         if (st.count != 0ULL) {
             const double avg = st.sum / static_cast<double>(st.count);
-            if (dt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[row] = static_cast<float>(avg);
-            else static_cast<double *>(dst)[row] = avg;
+            if (dt == TENZZA_DTYPE_F32) {
+                static_cast<float *>(dst)[row] =
+                    tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(avg));
+            } else {
+                static_cast<double *>(dst)[row] = tenzza::runtime::semantics::CanonicalizeF64(avg);
+            }
             vf[row] = 1u;
         } else {
             WriteZeroFixed(dst, dt, row);
@@ -508,8 +517,8 @@ __host__ __device__ __forceinline__ uint64_t EncodeOrderU64(const void *data, in
     case TENZZA_DTYPE_U16:  return static_cast<const uint16_t *>(data)[row];
     case TENZZA_DTYPE_U32:  return static_cast<const uint32_t *>(data)[row];
     case TENZZA_DTYPE_U64:  return static_cast<const uint64_t *>(data)[row];
-    case TENZZA_DTYPE_F32:  return tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(data)[row]);
-    case TENZZA_DTYPE_F64:  return tenzza::runtime::prim::DoubleToCanonicalOrderKey(static_cast<const double *>(data)[row]);
+    case TENZZA_DTYPE_F32:  return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(static_cast<const float *>(data)[row]));
+    case TENZZA_DTYPE_F64:  return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(static_cast<const double *>(data)[row]);
     default:            return 0ULL;
     }
 }

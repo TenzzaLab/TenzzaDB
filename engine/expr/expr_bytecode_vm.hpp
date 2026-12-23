@@ -355,7 +355,7 @@ TENZZA_SEM_HD inline void EvalArith64(uint8_t opcode, uint8_t dt, uint8_t src0_d
         if (dt == TENZZA_DTYPE_F32) {
             const float fa = static_cast<float>(Scalar64ToDouble(src0_dt, a));
             const float fb = static_cast<float>(Scalar64ToDouble(src1_dt, b));
-            out = tenzza::runtime::semantics::FloatToBits(tenzza::runtime::semantics::CanonicalizeF32(fa / fb));
+            out = tenzza::runtime::semantics::FloatToBits(tenzza::runtime::semantics::CanonicalizeNaNF32(fa / fb));
             return;
         }
         EvalIntDivMod64(opcode, dt, a, b, out, out_valid, overflow);
@@ -446,6 +446,20 @@ TENZZA_SEM_HD inline void EvalArith64(uint8_t opcode, uint8_t dt, uint8_t src0_d
         int32_t ir = 0;
         const int32_t ia = static_cast<int32_t>(static_cast<int64_t>(a));
         const int32_t ib = static_cast<int32_t>(static_cast<int64_t>(b));
+        if (aux_u8 == 1u && (opcode == TENZZA_EOP_ADD || opcode == TENZZA_EOP_SUBTRACT)) {
+            if (ia == INT32_MAX || ia == -INT32_MAX) {
+                out = static_cast<uint64_t>(static_cast<int64_t>(ia));
+                return;
+            }
+            const bool ok = (opcode == TENZZA_EOP_ADD)
+                                ? tenzza::runtime::semantics::CheckedAddI32(ia, ib, ir)
+                                : tenzza::runtime::semantics::CheckedSubI32(ia, ib, ir);
+            if (!ok || ir == INT32_MAX || ir == -INT32_MAX || ir == INT32_MIN) {
+                overflow = true; out = 0ULL; out_valid = false; return;
+            }
+            out = static_cast<uint64_t>(static_cast<int64_t>(ir));
+            return;
+        }
         const bool ok = (opcode == TENZZA_EOP_ADD)
                             ? tenzza::runtime::semantics::CheckedAddI32(ia, ib, ir)
                             : ((opcode == TENZZA_EOP_SUBTRACT) ? tenzza::runtime::semantics::CheckedSubI32(ia, ib, ir)
@@ -457,6 +471,26 @@ TENZZA_SEM_HD inline void EvalArith64(uint8_t opcode, uint8_t dt, uint8_t src0_d
     if (IsSignedIntDType(dt)) {
         int64_t sr = 0LL;
         const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+        if (aux_u8 == 2u && dt == TENZZA_DTYPE_I64 &&
+            (opcode == TENZZA_EOP_ADD || opcode == TENZZA_EOP_SUBTRACT)) {
+            out = (opcode == TENZZA_EOP_ADD) ? (a + b) : (a - b);
+            return;
+        }
+        if (aux_u8 == 1u && dt == TENZZA_DTYPE_I64 &&
+            (opcode == TENZZA_EOP_ADD || opcode == TENZZA_EOP_SUBTRACT)) {
+            if (sa == INT64_MAX || sa == -INT64_MAX) {
+                out = static_cast<uint64_t>(sa);
+                return;
+            }
+            const bool ok = (opcode == TENZZA_EOP_ADD)
+                                ? tenzza::runtime::semantics::CheckedAddI64(sa, sb, sr)
+                                : tenzza::runtime::semantics::CheckedSubI64(sa, sb, sr);
+            if (!ok || sr == INT64_MAX || sr == -INT64_MAX || sr == INT64_MIN) {
+                overflow = true; out = 0ULL; out_valid = false; return;
+            }
+            out = static_cast<uint64_t>(sr);
+            return;
+        }
         const bool ok = (opcode == TENZZA_EOP_ADD)
                             ? tenzza::runtime::semantics::CheckedAddI64(sa, sb, sr)
                             : ((opcode == TENZZA_EOP_SUBTRACT) ? tenzza::runtime::semantics::CheckedSubI64(sa, sb, sr)

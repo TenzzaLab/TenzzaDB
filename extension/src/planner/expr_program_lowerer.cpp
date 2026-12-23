@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <cstring>
+#include <limits>
 
 namespace duckdb {
 namespace tenzza {
@@ -249,6 +250,140 @@ bool ValidLogicalCastSpecHost(uint64_t bits, uint8_t src_dt, uint8_t dst_dt) {
     return (bits >> 48u) == 0u && (s.src != expr_cast::NUMBER || s.dst != expr_cast::NUMBER) &&
            ValidLogicalCastDomainHost(s.src, s.src_width, s.src_scale, src_dt) &&
            ValidLogicalCastDomainHost(s.dst, s.dst_width, s.dst_scale, dst_dt);
+}
+
+bool ParseLikePatternWithEscapeLocal(const std::string &pattern, const std::string &escape_str,
+                                     bool negated, bool case_insensitive, LoweredStringOp &out_op,
+                                     int32_t &fail_code, std::string &error) {
+    if (escape_str.size() > 1u) {
+        fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+        error = "LIKE escape string length > 1 requires row-level evaluation";
+        return false;
+    }
+    const bool has_esc_byte =
+        (escape_str.size() == 1u) || (pattern.find('\0') != std::string::npos);
+    if (!has_esc_byte) {
+        return ExprProgramLowerer::ParseLikePattern(pattern, negated, false, out_op, fail_code,
+                                                    error, case_insensitive);
+    }
+    const char esc_ch = escape_str.empty() ? '\0' : escape_str[0];
+    std::string eff_pat = pattern;
+    if (case_insensitive) {
+        if (static_cast<uint8_t>(esc_ch) >= 0x80u) {
+            fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+            error = "non-ASCII escape in ILIKE ESCAPE";
+            return false;
+        }
+        for (size_t i = 0u; i < eff_pat.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(eff_pat[i]);
+            if (c >= 0x80u) {
+                fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+                error = "non-ASCII pattern in ILIKE ESCAPE";
+                return false;
+            }
+            if (c >= 'A' && c <= 'Z') {
+                eff_pat[i] = static_cast<char>(c + ('a' - 'A'));
+            }
+        }
+    }
+
+    struct Tok {
+        uint8_t ch;
+        bool is_pct;
+        bool is_under;
+    };
+    std::vector<Tok> toks;
+    toks.reserve(eff_pat.size());
+    for (size_t i = 0u; i < eff_pat.size();) {
+        if (eff_pat[i] == esc_ch) {
+            if (i + 1u >= eff_pat.size()) {
+                fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+                error = "LIKE pattern ends with escape character";
+                return false;
+            }
+            Tok t;
+            t.ch = static_cast<uint8_t>(eff_pat[i + 1u]);
+            t.is_pct = false;
+            t.is_under = false;
+            toks.push_back(t);
+            i += 2u;
+        } else if (eff_pat[i] == '%') {
+            Tok t;
+            t.ch = static_cast<uint8_t>('%');
+            t.is_pct = true;
+            t.is_under = false;
+            toks.push_back(t);
+            ++i;
+        } else if (eff_pat[i] == '_') {
+            Tok t;
+            t.ch = static_cast<uint8_t>('_');
+            t.is_pct = false;
+            t.is_under = true;
+            toks.push_back(t);
+            ++i;
+        } else {
+            Tok t;
+            t.ch = static_cast<uint8_t>(eff_pat[i]);
+            t.is_pct = false;
+            t.is_under = false;
+            toks.push_back(t);
+            ++i;
+        }
+    }
+
+    out_op = LoweredStringOp();
+    out_op.has_like_desc = true;
+    out_op.like_desc.negated = negated ? 1u : 0u;
+    out_op.like_desc.collation_is_non_binary = 0u;
+    out_op.like_desc.case_insensitive = case_insensitive ? 1u : 0u;
+    out_op.like_desc.anchored_start = (!toks.empty() && toks.front().is_pct) ? 0u : 1u;
+    out_op.like_desc.anchored_end = (!toks.empty() && toks.back().is_pct) ? 0u : 1u;
+
+    uint32_t segs = 0u;
+    bool has_under = false;
+    for (size_t pos = 0u; pos < toks.size();) {
+        while (pos < toks.size() && toks[pos].is_pct) ++pos;
+        if (pos >= toks.size()) break;
+        size_t end = pos;
+        while (end < toks.size() && !toks[end].is_pct) {
+            if (toks[end].is_under) has_under = true;
+            ++end;
+        }
+        if (segs >= TENZZA_STRING_LIKE_MAX_SEGMENTS) {
+            fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+            error = "LIKE pattern exceeds TENZZA_STRING_LIKE_MAX_SEGMENTS";
+            return false;
+        }
+        out_op.like_desc.seg_offsets[segs] = static_cast<uint32_t>(out_op.pattern_storage.size());
+        out_op.like_desc.seg_lengths[segs] = static_cast<uint32_t>(end - pos);
+        for (size_t k = pos; k < end; ++k) {
+            out_op.pattern_storage.push_back(toks[k].ch);
+            out_op.wildcard_storage.push_back(toks[k].is_under ? 1u : 0u);
+        }
+        ++segs;
+        pos = end;
+    }
+    out_op.like_desc.num_segments = segs;
+    out_op.has_wildcard = has_under;
+    out_op.SyncPointers();
+
+    if (!has_under && segs == 1u) {
+        if (out_op.like_desc.anchored_start && out_op.like_desc.anchored_end) {
+            out_op.op_kind = case_insensitive ? TENZZA_STR_OP_LIKE_MULTI_PERCENT
+                                              : (negated ? TENZZA_STR_OP_NEQ : TENZZA_STR_OP_EQ);
+        } else if (out_op.like_desc.anchored_start) {
+            out_op.op_kind = TENZZA_STR_OP_PREFIX;
+        } else if (out_op.like_desc.anchored_end) {
+            out_op.op_kind = TENZZA_STR_OP_SUFFIX;
+        } else {
+            out_op.op_kind = TENZZA_STR_OP_CONTAINS;
+        }
+    } else {
+        out_op.op_kind = TENZZA_STR_OP_LIKE_MULTI_PERCENT;
+    }
+    fail_code = static_cast<int32_t>(TENZZA_STRING_OK);
+    error.clear();
+    return true;
 }
 
 } // namespace
@@ -686,22 +821,19 @@ bool ExprLoweringBuilder::LowerStringFunction(const BoundFunctionExpression &fn,
                 handled = true;
                 return EmitNullConst(LogicalType::BOOLEAN, out_reg);
             }
-            const bool no_active_escape =
-                esc.empty() || (esc.size() == 1u && pat.find(esc[0]) == std::string::npos);
-            if (no_active_escape && IsDirectColumnExpr(*fn.children[0])) {
-                handled = true;
-                uint8_t col_idx = 0;
-                if (!FindOrAddInputColumn(*fn.children[0], col_idx)) return false;
+            if (esc.size() <= 1u && IsDirectColumnExpr(*fn.children[0])) {
                 const bool is_neg = (lname == "not_like_escape" || lname == "not_ilike_escape");
                 const bool is_ci = (lname == "ilike_escape" || lname == "not_ilike_escape");
                 LoweredStringOp op;
-                int32_t pfail = 0; std::string perr;
-                if (!ExprProgramLowerer::ParseLikePattern(pat, is_neg, false, op, pfail, perr,
-                                                          is_ci)) {
-                    return Fail(pfail, perr);
+                int32_t pfail = 0;
+                std::string perr;
+                if (ParseLikePatternWithEscapeLocal(pat, esc, is_neg, is_ci, op, pfail, perr)) {
+                    handled = true;
+                    uint8_t col_idx = 0;
+                    if (!FindOrAddInputColumn(*fn.children[0], col_idx)) return false;
+                    op.input_col_index = col_idx;
+                    return EmitStringOpRef(op, TENZZA_DTYPE_BOOL, 0u, out_reg);
                 }
-                op.input_col_index = col_idx;
-                return EmitStringOpRef(op, TENZZA_DTYPE_BOOL, 0u, out_reg);
             }
         }
     }
@@ -717,6 +849,25 @@ bool ExprLoweringBuilder::LowerStringFunction(const BoundFunctionExpression &fn,
         LoweredStringOp op = MakeSingleSegStringOp(
             kind, col_idx, lit, lname == "prefix" ? 1u : 0u, lname == "suffix" ? 1u : 0u, 0u);
         return EmitStringOpRef(op, TENZZA_DTYPE_BOOL, 0u, out_reg);
+    }
+
+    if (lname == "bit_length" && fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.return_type.id() == LogicalTypeId::BIGINT &&
+        IsDirectColumnExpr(*fn.children[0])) {
+        handled = true;
+        uint8_t col_idx = 0u;
+        if (!FindOrAddInputColumn(*fn.children[0], col_idx)) return false;
+        LoweredStringOp op;
+        op.op_kind = TENZZA_STR_OP_STRLEN_BYTES;
+        op.input_col_index = col_idx;
+        uint8_t bytes_r = 0u;
+        uint8_t c8_r = 0u;
+        if (!EmitStringOpRef(op, TENZZA_DTYPE_I64, 0u, bytes_r) || !EmitConstI64(8LL, c8_r)) {
+            return false;
+        }
+        return EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, bytes_r, c8_r),
+                         out_reg);
     }
 
     if (lname == "strlen" || lname == "octet_length" || lname == "length" ||
@@ -1057,6 +1208,140 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
                 continue;
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
                         "function requires a typed argument");
+        }
+        const std::string flname = StringUtil::Lower(fn.function.name);
+        // EPOCH_MS(TIMESTAMP|TIMESTAMP_TZ|DATE|TIME) -> BIGINT (+/-infinity -> NULL).
+        if (flname == "epoch_ms" && fn.children.size() == 1u && fn.children[0] &&
+            fn.return_type.id() == LogicalTypeId::BIGINT) {
+            const LogicalTypeId sid = fn.children[0]->return_type.id();
+            if (sid == LogicalTypeId::TIME) {
+                uint8_t x = 0u, c1000 = 0u;
+                if (!LowerNode(*fn.children[0], x) || !EmitConstI64(1000LL, c1000)) return false;
+                return EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, x, c1000),
+                                 out_reg);
+            }
+            if (sid == LogicalTypeId::DATE) {
+                const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+                uint8_t x = 0u, y = 0u, z = 0u, d64 = 0u, sd = 0u, cm = 0u;
+                if (!LowerNode(*fn.children[0], x) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, x, 0u, 0u,
+                                             0u, static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                               y) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, y, y), z) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, x, 0u, 0u, 0u,
+                                             static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                               d64) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, d64, z), sd) ||
+                    !EmitConstI64(86400000LL, cm)) {
+                    return false;
+                }
+                out.has_checked_overflow = true;
+                return EmitInstr(
+                    MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, sd, cm, 0u, ov_fl),
+                    out_reg);
+            }
+            if (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ) {
+                const int64_t kPosInf = std::numeric_limits<int64_t>::max();
+                const int64_t kNegInf = -std::numeric_limits<int64_t>::max();
+                uint8_t x = 0u, cp = 0u, cn = 0u, n64 = 0u, ep = 0u, en = 0u, inf = 0u;
+                uint8_t fx = 0u, c1000 = 0u;
+                if (!LowerNode(*fn.children[0], x) || !EmitConstI64(kPosInf, cp) ||
+                    !EmitConstI64(kNegInf, cn) || !EmitNullConst(LogicalType::BIGINT, n64) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, cp), ep) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, cn), en) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, ep, en), inf) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, inf, n64, x),
+                               fx) ||
+                    !EmitConstI64(1000LL, c1000)) {
+                    return false;
+                }
+                return EmitInstr(MakeExprInstr(TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, fx, c1000),
+                                 out_reg);
+            }
+        }
+        // DEGREES / RADIANS (DOUBLE -> DOUBLE) fused directly into VM bytecode.
+        if ((flname == "degrees" || flname == "radians") && fn.children.size() == 1u &&
+            fn.children[0] && fn.children[0]->return_type.id() == LogicalTypeId::DOUBLE &&
+            fn.return_type.id() == LogicalTypeId::DOUBLE) {
+            static const double kPi = 3.14159265358979323846;
+            const double factor = (flname == "degrees") ? (180.0 / kPi) : (kPi / 180.0);
+            uint8_t x = 0u, fc = 0u;
+            if (!LowerNode(*fn.children[0], x) || !EmitConstF64(factor, fc)) return false;
+            return EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_F64, x, fc), out_reg);
+        }
+        // ISNAN / ISINF / ISFINITE fused directly into VM bytecode (DuckDB total-order float /
+        // +/-max temporal infinity semantics, preserving SQL NULL).
+        if ((flname == "isnan" || flname == "isinf" || flname == "isfinite") &&
+            fn.children.size() == 1u && fn.children[0] &&
+            fn.return_type.id() == LogicalTypeId::BOOLEAN) {
+            const LogicalTypeId sid = fn.children[0]->return_type.id();
+            if (sid == LogicalTypeId::FLOAT || sid == LogicalTypeId::DOUBLE) {
+                const bool is_f32 = (sid == LogicalTypeId::FLOAT);
+                auto emit_flt_c = [&](double d, uint8_t &reg_out) -> bool {
+                    if (!is_f32) return EmitConstF64(d, reg_out);
+                    const float f = static_cast<float>(d);
+                    uint32_t u32 = 0u;
+                    std::memcpy(&u32, &f, sizeof(u32));
+                    return EmitInstr(
+                        MakeExprInstr(TENZZA_EOP_CONSTANT, TENZZA_DTYPE_F32, 0u, 0u, 0u, 0u, 0u,
+                                      static_cast<int64_t>(static_cast<uint64_t>(u32)), 0ULL),
+                        reg_out);
+                };
+                uint8_t x = 0u;
+                if (!LowerNode(*fn.children[0], x)) return false;
+                if (flname == "isnan") {
+                    uint8_t cnan = 0u;
+                    if (!emit_flt_c(std::numeric_limits<double>::quiet_NaN(), cnan)) return false;
+                    return EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, cnan),
+                                     out_reg);
+                }
+                uint8_t cpinf = 0u, cninf = 0u, c1 = 0u, c2 = 0u;
+                if (!emit_flt_c(std::numeric_limits<double>::infinity(), cpinf) ||
+                    !emit_flt_c(-std::numeric_limits<double>::infinity(), cninf)) {
+                    return false;
+                }
+                if (flname == "isinf") {
+                    if (!EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, cpinf),
+                                   c1) ||
+                        !EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, cninf),
+                                   c2)) {
+                        return false;
+                    }
+                    return EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, c1, c2),
+                                     out_reg);
+                }
+                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_BOOL, x, cninf),
+                               c1) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, x, cpinf),
+                               c2)) {
+                    return false;
+                }
+                return EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, c1, c2), out_reg);
+            }
+            if (flname != "isnan" &&
+                (sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
+                 sid == LogicalTypeId::TIMESTAMP_TZ)) {
+                uint8_t x = 0u, cp = 0u, cn = 0u, ep = 0u, en = 0u, is_inf_r = 0u;
+                if (!LowerNode(*fn.children[0], x)) return false;
+                if (sid == LogicalTypeId::DATE) {
+                    const int32_t mx = std::numeric_limits<int32_t>::max();
+                    if (!EmitConstI32(mx, cp) || !EmitConstI32(-mx, cn)) return false;
+                } else {
+                    const int64_t mx = std::numeric_limits<int64_t>::max();
+                    if (!EmitConstI64(mx, cp) || !EmitConstI64(-mx, cn)) return false;
+                }
+                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, cp), ep) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, cn), en) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, ep, en), is_inf_r)) {
+                    return false;
+                }
+                if (flname == "isinf") {
+                    out_reg = is_inf_r;
+                    return true;
+                }
+                return EmitInstr(MakeExprInstr(TENZZA_EOP_NOT, TENZZA_DTYPE_BOOL, is_inf_r),
+                                 out_reg);
+            }
         }
         return LowerFunction(fn, out_reg);
     }

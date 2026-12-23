@@ -237,7 +237,7 @@ __device__ inline void WriteDecodedValueConverted(void *dst, int32_t dst_dtype, 
 __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_t idx,
                                            int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
                                            double frac) {
-    if (k_lo == k_hi || frac <= 0.0) {
+    if (frac <= 0.0) {
         WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
     }
@@ -248,8 +248,22 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
     if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
         const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
         const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-        const double res = (d_lo == d_hi) ? d_lo : (d_lo + frac * (d_hi - d_lo));
+        double res = d_lo;
+        if (d_lo == 0.0 && d_hi == 0.0) {
+            // DuckDB 1.3.0 CastInterpolation::Interpolate:
+            // DOUBLE uses lo*(1-d)+hi*d (preserves -0.0 iff both -0.0);
+            // FLOAT uses lo + (hi-lo)*d (-0.0 + +0.0 = +0.0f).
+            res = (dst_dtype == TENZZA_DTYPE_F64)
+                      ? (d_lo * (1.0 - frac) + d_hi * frac)
+                      : (d_lo + frac * (d_hi - d_lo));
+        } else if (d_lo != d_hi) {
+            res = d_lo + frac * (d_hi - d_lo);
+        }
         WriteF64Dst(dst, dst_dtype, idx, res);
+        return;
+    }
+    if (k_lo == k_hi) {
+        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
     }
     if (dst_dtype == TENZZA_DTYPE_I128) {
@@ -325,7 +339,7 @@ __global__ void ExtCompactValidRows64Kernel(GaggDeviceCol val_col, const uint64_
         if (keep != 0u) {
             const uint32_t pos = s_base + (s_scan[tid] - 1u);
             d_out_gids[pos] = gid;
-            d_out_keys[pos] = EncodeTotalOrderKey64Fixed(val_col, r);
+            d_out_keys[pos] = EncodeSignPreservingOrderKey64Fixed(val_col, r);
         }
         __syncthreads();
     }
@@ -469,7 +483,7 @@ __global__ void ExtQuantileHistPass0Kernel(GaggDeviceCol val_col, const uint64_t
          r += stride) {
         if (!ExtScalarRowPasses(global_filter, agg_filter, d_row_gids_or_null, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
-        const uint64_t k = EncodeTotalOrderKey64Fixed(val_col, r);
+        const uint64_t k = EncodeSignPreservingOrderKey64Fixed(val_col, r);
         ++l_cnt;
         if (k < l_min) l_min = k;
         if (k > l_max) l_max = k;
@@ -527,7 +541,7 @@ __global__ void ExtQuantileHistRefine11Kernel(GaggDeviceCol val_col, const uint6
          r += stride) {
         if (!ExtScalarRowPasses(global_filter, agg_filter, d_row_gids_or_null, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
-        const uint64_t k = EncodeTotalOrderKey64Fixed(val_col, r);
+        const uint64_t k = EncodeSignPreservingOrderKey64Fixed(val_col, r);
         if ((k & prefix_mask) != prefix_val) continue;
         const uint32_t bin = static_cast<uint32_t>((k >> shift) & bin_mask);
         atomicAdd(&s_hist[bin], 1u);
@@ -566,7 +580,7 @@ __global__ void ExtQuantileHistRefineMulti8Kernel(GaggDeviceCol val_col,
          r += stride) {
         if (!ExtScalarRowPasses(global_filter, agg_filter, d_row_gids_or_null, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
-        const uint64_t k = EncodeTotalOrderKey64Fixed(val_col, r);
+        const uint64_t k = EncodeSignPreservingOrderKey64Fixed(val_col, r);
         const uint64_t p = k & pset.prefix_mask;
         for (uint32_t u = 0u; u < pset.count; ++u) {
             if (p == pset.prefixes[u]) {
@@ -610,7 +624,7 @@ __global__ void ExtQuantileCompactCandidatesKernel(GaggDeviceCol val_col,
         uint32_t keep = 0u;
         if (r < num_rows && ExtScalarRowPasses(global_filter, agg_filter, d_row_gids_or_null, r) &&
             ColRowValidFixed(val_col, r)) {
-            k = EncodeTotalOrderKey64Fixed(val_col, r);
+            k = EncodeSignPreservingOrderKey64Fixed(val_col, r);
             const uint64_t p = k & cset.prefix_mask;
             for (uint32_t u = 0u; u < cset.count; ++u) {
                 if (p == cset.prefixes[u]) {
@@ -831,7 +845,7 @@ __global__ void ExtQuantileScatterSmallGKernel(GaggDeviceCol val_col, const uint
             if (g < num_groups && (agg_filter == nullptr || RowIsValid(agg_filter, r)) &&
                 ColRowValidFixed(val_col, r)) {
                 gid = g;
-                key = static_cast<KeyT>(EncodeTotalOrderKey64Fixed(val_col, r));
+                key = static_cast<KeyT>(EncodeSignPreservingOrderKey64Fixed(val_col, r));
                 local_off = atomicAdd(&s_cnt[g], 1u);
             }
         }
@@ -861,7 +875,7 @@ __global__ void ExtQuantileScatterGeneralKernel(GaggDeviceCol val_col, const uin
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
         const uint32_t pos = atomicAdd(&d_grp_cursor[gid], 1u);
-        d_out_keys[pos] = static_cast<KeyT>(EncodeTotalOrderKey64Fixed(val_col, r));
+        d_out_keys[pos] = static_cast<KeyT>(EncodeSignPreservingOrderKey64Fixed(val_col, r));
     }
 }
 
@@ -1716,7 +1730,7 @@ __global__ void ExtPackCompositeQuantileKeysKernel(GaggDeviceCol val_col,
             const uint32_t gid = StreamLoadU32(&d_row_gids[r]);
             if (gid < num_groups && (agg_filter == nullptr || RowIsValid(agg_filter, r)) &&
                 ColRowValidFixed(val_col, r)) {
-                const uint64_t ord = EncodeTotalOrderKey64Fixed(val_col, r) & kValMask;
+                const uint64_t ord = EncodeSignPreservingOrderKey64Fixed(val_col, r) & kValMask;
                 pk = (static_cast<PackedT>(gid) << kValShift) | static_cast<PackedT>(ord);
                 keep = 1u;
             }
@@ -2269,7 +2283,8 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
                 num_rows, destinations, finished, tracker);
         }
         if (d_row_gids_or_null == nullptr) return TENZZA_AGG_ERR_INVALID_ARG;
-        if (out_groups >= 2ULL && out_groups <= static_cast<uint64_t>(kGroupedQHistMaxGroups)) {
+        if (out_groups >= 2ULL && out_groups <= static_cast<uint64_t>(kGroupedQHistMaxGroups) &&
+            ad.val_col.dtype != TENZZA_DTYPE_F32 && ad.val_col.dtype != TENZZA_DTYPE_F64) {
             const int32_t hrc =
                 Is32BitOrNarrowerDType(ad.val_col.dtype)
                     ? EvalGroupedSmallGNumericQuantilesHistSelect<uint32_t>(

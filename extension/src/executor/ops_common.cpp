@@ -1045,14 +1045,19 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
             uint64_t est = (cap_groups <= kMaxFlatVarcharCap / base_per_group)
                                ? std::max<uint64_t>(1048576ULL, cap_groups * base_per_group)
                                : kMaxFlatVarcharCap;
+            const uint64_t boost_cap =
+                (varchar_out_boost <= kMaxFlatVarcharCap / kInitVarcharCap)
+                    ? (kInitVarcharCap * varchar_out_boost)
+                    : kMaxFlatVarcharCap;
             if (varchar_out_boost == 1ULL) {
                 if (est > kInitVarcharCap) {
                     est = kInitVarcharCap;
                 }
             } else {
-                est = (est <= kMaxFlatVarcharCap / varchar_out_boost)
-                          ? (est * varchar_out_boost)
-                          : kMaxFlatVarcharCap;
+                const uint64_t scaled = (est <= kMaxFlatVarcharCap / varchar_out_boost)
+                                            ? (est * varchar_out_boost)
+                                            : kMaxFlatVarcharCap;
+                est = std::min<uint64_t>(scaled, boost_cap);
             }
             if (src_has_exact) {
                 const uint64_t exact_cap = std::max<uint64_t>(
@@ -1161,7 +1166,7 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                  limit_bounds_output);
             if (varchar_shortage) {
                 if (max_vcap_allocated < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) {
-                    varchar_out_boost *= 4ULL;
+                    varchar_out_boost *= 2ULL;
                     continue;
                 }
                 ThrowOnAggStatus(rc);

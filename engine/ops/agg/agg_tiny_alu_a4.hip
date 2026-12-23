@@ -474,7 +474,7 @@ __global__ void A4TinyAluInline64MultiAggKernel(
                 } else if (am.agg_op == TENZZA_AGG_OP_SUM_F64 || am.agg_op == TENZZA_AGG_OP_AVG) {
                     dv = tenzza::expr::inlined::InlineScalarToDouble(vdt, raw);
                 } else if (am.agg_op == TENZZA_AGG_OP_MIN || am.agg_op == TENZZA_AGG_OP_MAX) {
-                    lo_ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(vdt, raw);
+                    lo_ok = EncodeInlineScalarSignPreservingOrderKey64(vdt, raw);
                 }
                 if (comb_slots != 0u && cs < comb_slots) {
                     TinyAccumSmem<true>(am.agg_op, am.is_int_avg, s_comb_pool,
@@ -1264,7 +1264,7 @@ __global__ void TinyA4SmemPreAggKernel(
             } else if (am.agg_op == TENZZA_AGG_OP_SUM_F64 || am.agg_op == TENZZA_AGG_OP_AVG) {
                 dv = tenzza::expr::inlined::InlineScalarToDouble(vdt, raw);
             } else if (am.agg_op == TENZZA_AGG_OP_MIN || am.agg_op == TENZZA_AGG_OP_MAX) {
-                lo_ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(vdt, raw);
+                lo_ok = EncodeInlineScalarSignPreservingOrderKey64(vdt, raw);
             }
             if (in_smem) {
                 PreAggAccumScalarSmem(am.agg_op, am.is_int_avg, s_agg_mode[a], s_pool,

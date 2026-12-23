@@ -271,7 +271,7 @@ __device__ __forceinline__ void AccumulatePlainColToPartial(const GaggAggDesc &a
             }
         } else {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeTotalOrderKey64Fixed(ad.val_col, r);
+                                         : EncodeSignPreservingOrderKey64Fixed(ad.val_col, r);
             if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
             acc.u3 += 1ULL;
         }

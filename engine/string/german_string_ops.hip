@@ -31,7 +31,8 @@ __global__ void CheckVNativeGermanSupportedKernel(
     uint32_t *d_unsupported_flag) {
     for (uint32_t s = blockIdx.x * kGermanBlockThreads + threadIdx.x; s < num_segs;
          s += gridDim.x * kGermanBlockThreads) {
-        if (d_segs[s].encoding == TENZZA_VNATIVE_SEG_FSST) {
+        if (d_segs[s].encoding == TENZZA_VNATIVE_SEG_FSST ||
+            d_segs[s].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
             atomicOr(d_unsupported_flag, 1u);
             return;
         }

@@ -499,7 +499,7 @@ __device__ __forceinline__ void PreAggAccumFlatRow(
             dv = has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
         } else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
             lo_ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                             : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+                             : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
         }
         if (in_smem) {
             PreAggAccumScalarSmem(op, ad.is_int_avg, s_agg_mode[a], s_pool,

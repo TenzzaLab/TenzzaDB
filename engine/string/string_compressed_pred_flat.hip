@@ -149,7 +149,7 @@ __device__ __forceinline__ bool EvalVNativeSegRowEmpty(const NativeS1View &v,
         is_empty_out = false;
         return false;
     }
-    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
         const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
         const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
         return EvalLocalDictEmptyFast(packed, idx, SegValidPtr(v, seg), seg.valid_kind,
@@ -228,7 +228,7 @@ __global__ void VNativeEmptyPredBitmaskKernel(NativeS1View v, uint64_t n, uint8_
         if (whole_word_in_seg) {
             if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
                     const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
                     const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
                     const uint64_t *vwords = SegValidPtr(v, seg);
@@ -294,7 +294,7 @@ __global__ void VNativeEmptyPredBitmaskKernel(NativeS1View v, uint64_t n, uint8_
         if (whole_word_in_seg) {
             if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
                     const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
                     const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
                     const uint64_t *vwords = SegValidPtr(v, seg);
@@ -369,7 +369,7 @@ __global__ void VNativeEmptyPredBoolKernel(NativeS1View v, uint64_t n, uint8_t c
         if (whole_word_in_seg) {
             if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
                     const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
                     const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
                     const uint64_t *vwords = SegValidPtr(v, seg);
@@ -423,7 +423,7 @@ __global__ void VNativeEmptyPredBoolKernel(NativeS1View v, uint64_t n, uint8_t c
                 for (uint32_t b = 0u; b < lim; ++b) dst_data[base + b] = 0u;
             } else {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
                     const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
                     const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
                     const uint64_t *vwords = SegValidPtr(v, seg);

@@ -639,15 +639,16 @@ void RunWindowSetOpSingleAndForcedSuite() {
             "SELECT p, k, SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) "
             "FROM wtab ORDER BY p, k, v",
             std::string(), stats, true);
-        const char *fail_sqls[2] = {
-            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN k PRECEDING AND CURRENT ROW) FROM wtab",
-            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN k PRECEDING AND CURRENT ROW) FROM wtab"};
-        const char *fail_labels[2] = {"WINDOW-DYNAMIC-ROWS-FAIL-CLOSED",
-                                      "WINDOW-DYNAMIC-RANGE-FAIL-CLOSED"};
-        for (int i = 0; i < 2; ++i) {
+        ExecuteGpuAndCompareOracle(
+            con, "WINDOW-DYNAMIC-RANGE-GPU",
+            "SELECT p, k, SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN k PRECEDING AND CURRENT ROW) "
+            "FROM wtab ORDER BY p, k, v",
+            std::string(), stats, true);
+        {
             con.context->transaction.BeginTransaction();
             duckdb::Parser parser;
-            parser.ParseQuery(fail_sqls[i]);
+            parser.ParseQuery(
+                "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN k PRECEDING AND CURRENT ROW) FROM wtab");
             duckdb::Planner planner(*con.context);
             planner.CreatePlan(std::move(parser.statements[0]));
             duckdb::Optimizer optimizer(*planner.binder, *con.context);
@@ -658,8 +659,8 @@ void RunWindowSetOpSingleAndForcedSuite() {
             const bool ok =
                 duckdb::tenzza::CanLowerLogicalPlanToExec(*con.context, *plan, reason);
             con.context->transaction.Rollback(nullptr);
-            CHECK_TRUE(!ok, std::string(fail_labels[i]) + " must fail closed in CanLowerLogicalPlanToExec");
-            std::cout << "[PASS] " << fail_labels[i] << ": " << reason << std::endl;
+            CHECK_TRUE(!ok, "WINDOW-DYNAMIC-ROWS-FAIL-CLOSED must fail closed in CanLowerLogicalPlanToExec");
+            std::cout << "[PASS] WINDOW-DYNAMIC-ROWS-FAIL-CLOSED: " << reason << std::endl;
         }
     }
 

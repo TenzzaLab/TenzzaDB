@@ -679,13 +679,33 @@ void TestWindowLoweringAndFailClosedFrames() {
         con.Rollback();
     }
 
+    // R6 dynamic RANGE bounds are now natively supported on GPU:
+    {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> plan = PlanSql(
+            con,
+            "SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+            "RANGE BETWEEN id PRECEDING AND CURRENT ROW) FROM t_orders",
+            true);
+        const LogicalOperator *wop = FindFirstOp(plan.get(), LogicalOperatorType::LOGICAL_WINDOW);
+        CHECK_TRUE(wop != nullptr, "found LOGICAL_WINDOW for dynamic_RANGE_offsets");
+        if (wop) {
+            ExtendedAnalyticalOpDesc desc;
+            CHECK_TRUE(TryLowerExtendedAnalyticalOperator(*wop, desc) && desc.ok &&
+                           desc.window.all_frames_supported,
+                       "window admitted dynamic_RANGE_offsets on GPU");
+        }
+        TenzzaSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted dynamic_RANGE_offsets on GPU");
+        con.Rollback();
+    }
+
     const FailClosedWinCase fail_cases[] = {
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
          "ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM t_orders",
          static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "dynamic_ROWS_offsets"},
-        {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
-         "RANGE BETWEEN id PRECEDING AND CURRENT ROW) FROM t_orders",
-         static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "dynamic_RANGE_offsets"},
         {"SELECT ROW_NUMBER() OVER (PARTITION BY label_nc ORDER BY id) FROM t_orders",
          static_cast<int32_t>(TENZZA_WIN_ERR_NON_BINARY_COLLATION), "non_binary_collation"},
     };

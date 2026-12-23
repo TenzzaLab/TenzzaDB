@@ -215,7 +215,7 @@ __global__ void PrepFloatSumKernel(const uint32_t *sorted_rows, WinDeviceCol val
         } else if (IsNegInfF64(v)) {
             out[s] = FloatSumState{0.0, 1ULL, 0u, 0u, 1u, 0u};
         } else {
-            out[s] = FloatSumState{v, 1ULL, 0u, 0u, 0u, 0u};
+            out[s] = FloatSumState{(v == 0.0) ? 0.0 : v, 1ULL, 0u, 0u, 0u, 0u};
         }
     }
 }
@@ -288,9 +288,11 @@ __global__ void EvalFloatPrefixBoundedKernel(
             res = is_avg ? (sum / static_cast<double>(cnt_valid)) : sum;
         }
         if (out_dtype == TENZZA_DTYPE_F32) {
-            static_cast<float *>(dst_data)[orig_row] = static_cast<float>(res);
+            static_cast<float *>(dst_data)[orig_row] =
+                tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(res));
         } else {
-            static_cast<double *>(dst_data)[orig_row] = res;
+            static_cast<double *>(dst_data)[orig_row] =
+                tenzza::runtime::semantics::CanonicalizeF64(res);
         }
         out_valid_flags[orig_row] = 1u;
     }
@@ -303,7 +305,7 @@ __global__ void PrepRmqU64Kernel(const uint32_t *sorted_rows, WinDeviceCol val_c
     TENZZA_WIN_GRID_STRIDE(s, n) {
         const uint32_t r = sorted_rows[s];
         out[s] = WinColRowValid(val_col, r)
-                     ? ValidState<uint64_t>{EncodeWinColOrderU64(val_col, r), 1ULL}
+                     ? ValidState<uint64_t>{EncodeWinColMinMaxOrderU64(val_col, r), 1ULL}
                      : ValidState<uint64_t>{0ULL, 0ULL};
     }
 }
@@ -497,7 +499,7 @@ __global__ void EvalMinMaxSmallFixedKernel(
             for (uint64_t i = lo; i <= hi; ++i) {
                 const uint32_t r = sorted_rows[i];
                 if (!WinColRowValid(val_col, r)) continue;
-                const uint64_t k = EncodeWinColOrderU64(val_col, r);
+                const uint64_t k = EncodeWinColMinMaxOrderU64(val_col, r);
                 if (!has_best || (is_max ? (k > best) : (k < best))) {
                     best = k;
                     has_best = true;

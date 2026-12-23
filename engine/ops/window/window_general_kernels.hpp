@@ -1142,7 +1142,7 @@ __global__ void PrepFloatSegTreeKernel(const uint32_t *rows, WinDeviceCol val_co
         } else if (IsNegInfF64(v)) {
             leaves[s] = FloatSumState{0.0, 1u, 0u, 0u, 1u, 0.0};
         } else {
-            leaves[s] = FloatSumState{v, 1u, 0u, 0u, 0u, 0.0};
+            leaves[s] = FloatSumState{(v == 0.0) ? 0.0 : v, 1u, 0u, 0u, 0u, 0.0};
         }
     }
 }
@@ -1178,9 +1178,11 @@ __global__ void EvalFloatSegTreeKernel(
             res = is_avg ? (sum / static_cast<double>(acc.cnt_valid)) : sum;
         }
         if (out_dtype == TENZZA_DTYPE_F32) {
-            static_cast<float *>(dst_data)[orig_row] = static_cast<float>(res);
+            static_cast<float *>(dst_data)[orig_row] =
+                tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(res));
         } else {
-            static_cast<double *>(dst_data)[orig_row] = res;
+            static_cast<double *>(dst_data)[orig_row] =
+                tenzza::runtime::semantics::CanonicalizeF64(res);
         }
         out_valid[orig_row] = 1u;
     }
@@ -1199,7 +1201,7 @@ __global__ void PrepMinMaxU64SegTreeKernel(const uint32_t *rows, WinDeviceCol va
         if (ShouldAbort(iter++, d_abort)) return;
         const uint32_t r = rows[s];
         const bool ok = FilterPasses(d_filter_bits, r) && WinColRowValid(val_col, r);
-        leaves[s] = ok ? ValidState<uint64_t>{EncodeWinColOrderU64(val_col, r), 1ULL}
+        leaves[s] = ok ? ValidState<uint64_t>{EncodeWinColMinMaxOrderU64(val_col, r), 1ULL}
                        : ValidState<uint64_t>{0ULL, 0ULL};
     }
 }

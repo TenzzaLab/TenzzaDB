@@ -552,6 +552,9 @@ inline int32_t ValidateCompactProgram(const TenzzaExprProgramDesc *prog, uint32_
         } else if ((op >= TENZZA_EOP_ADD && op <= TENZZA_EOP_OR) ||
                    (op >= TENZZA_EOP_DECIMAL_ADD && op <= TENZZA_EOP_DECIMAL_MULTIPLY) ||
                    (op >= TENZZA_EOP_COALESCE && op <= TENZZA_EOP_MOD)) {
+            if ((op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT) && ins.aux_u8 != 0u) {
+                return TENZZA_EXPR_ERR_UNSUPPORTED;
+            }
             if (ins.src0_reg >= TENZZA_EXPR_MAX_REGISTERS || ins.src1_reg >= TENZZA_EXPR_MAX_REGISTERS) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }

@@ -39,6 +39,7 @@ static_assert(tenzza::tl::kVNativeEncFsst == TENZZA_VNATIVE_SEG_FSST, "enc misma
 static_assert(tenzza::tl::kVNativeEncUncompInblock == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK,
               "enc mismatch");
 static_assert(tenzza::tl::kVNativeEncFallbackFlat == TENZZA_VNATIVE_SEG_FALLBACK_FLAT, "enc mismatch");
+static_assert(tenzza::tl::kVNativeEncDictFsst == TENZZA_VNATIVE_SEG_DICT_FSST, "enc mismatch");
 static_assert(tenzza::tl::kVNativeValidAllValid == TENZZA_VALID_ALL_VALID, "valid mismatch");
 static_assert(tenzza::tl::kVNativeValidAllNull == TENZZA_VALID_ALL_NULL, "valid mismatch");
 static_assert(tenzza::tl::kVNativeValidBitmask == TENZZA_VALID_BITMASK, "valid mismatch");

@@ -697,7 +697,10 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
          lname_pre == "list" || lname_pre == "array_agg" || lname_pre == "list_agg");
     const bool allow_sort_order_by =
         (lname_pre == "mode" || lname_pre == "any_value" || lname_pre == "arbitrary" ||
-         lname_pre == "first" || lname_pre == "last");
+         lname_pre == "first" || lname_pre == "last" || lname_pre == "arg_min" ||
+         lname_pre == "argmin" || lname_pre == "min_by" || lname_pre == "arg_max" ||
+         lname_pre == "argmax" || lname_pre == "max_by" || lname_pre == "arg_min_null" ||
+         lname_pre == "arg_max_null");
     const bool allow_order_by = allow_m4_order_by || allow_sort_order_by;
     const bool allow_noop_order_by =
         (lname_pre == "count" || lname_pre == "count_star" || lname_pre == "sum" ||
@@ -712,7 +715,11 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
          lname_pre == "bit_xor" || lname_pre == "median" || lname_pre == "quantile_cont" ||
          lname_pre == "quantile_disc" || lname_pre == "quantile" ||
          lname_pre == "approx_count_distinct" || lname_pre == "hll" ||
-         lname_pre == "product" || lname_pre == "entropy");
+         lname_pre == "product" || lname_pre == "entropy" || lname_pre == "skewness" ||
+         lname_pre == "kurtosis" || lname_pre == "kurtosis_pop" || lname_pre == "mad" ||
+         lname_pre == "regr_count" || lname_pre == "regr_avgx" || lname_pre == "regr_avgy" ||
+         lname_pre == "regr_sxx" || lname_pre == "regr_syy" || lname_pre == "regr_sxy" ||
+         lname_pre == "regr_slope" || lname_pre == "regr_intercept" || lname_pre == "regr_r2");
     bool has_noop_order_by = false;
     if (agg_expr.order_bys && !agg_expr.order_bys->orders.empty()) {
         if (!allow_order_by && !allow_noop_order_by) {
@@ -931,10 +938,24 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         return true;
     }
 
-    // 4. MIN / MAX (DISTINCT is idempotent)
+    // 4. MIN / MAX (1-arg scalar with idempotent DISTINCT, or 2-arg top-k returning LIST)
     if (lname == "min" || lname == "max") {
+        if (agg_expr.children.size() == 2u && agg_expr.return_type.id() == LogicalTypeId::LIST) {
+            const LogicalType &child_t = ListType::GetChildType(agg_expr.return_type);
+            if (child_t.IsNested() || !ResolveColumnType(child_t).Supported() ||
+                !agg_expr.children[1]->IsFoldable() || !agg_expr.children[1]->IsScalar() ||
+                agg_expr.children[1]->IsVolatile() || agg_expr.children[1]->HasParameter() ||
+                agg_expr.children[1]->HasSubquery() || !agg_expr.children[1]->return_type.IsIntegral()) {
+                out_item.fail_reason = lname + "(x, k) requires non-nested element type and scalar k";
+                return false;
+            }
+            out_item.agg_op = (lname == "min") ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX;
+            out_item.is_extended_op = true;
+            out_item.supported = true;
+            return true;
+        }
         if (agg_expr.children.size() != 1u) {
-            out_item.fail_reason = lname + " requires exactly 1 argument";
+            out_item.fail_reason = lname + " requires 1 or 2 arguments";
             return false;
         }
         out_item.agg_op = (lname == "min") ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX;
@@ -1018,14 +1039,32 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         return true;
     }
 
-    // 7. ARG_MIN / ARGMIN / MIN_BY & ARG_MAX / ARGMAX / MAX_BY (2-arg scalar, optional DISTINCT
-    //    and native `create_sort_key` lowering)
+    // 7. ARG_MIN / ARGMIN / MIN_BY & ARG_MAX / ARGMAX / MAX_BY (2-arg scalar with optional
+    //    DISTINCT / ORDER BY / create_sort_key, or 3-arg top-k returning LIST)
     if (lname == "arg_min" || lname == "argmin" || lname == "min_by" ||
         lname == "arg_max" || lname == "argmax" || lname == "max_by" ||
         lname == "arg_min_null" || lname == "arg_max_null") {
+        if (agg_expr.children.size() == 3u && agg_expr.return_type.id() == LogicalTypeId::LIST) {
+            const LogicalType &child_t = ListType::GetChildType(agg_expr.return_type);
+            if (child_t.IsNested() || !ResolveColumnType(child_t).Supported() ||
+                !agg_expr.children[2]->IsFoldable() || !agg_expr.children[2]->IsScalar() ||
+                agg_expr.children[2]->IsVolatile() || agg_expr.children[2]->HasParameter() ||
+                agg_expr.children[2]->HasSubquery() || !agg_expr.children[2]->return_type.IsIntegral()) {
+                out_item.fail_reason =
+                    lname + "(v, o, k) requires non-nested element type and scalar k";
+                return false;
+            }
+            out_item.agg_op = (lname == "arg_min" || lname == "argmin" || lname == "min_by")
+                                  ? TENZZA_AGG_OP_ARG_MIN
+                                  : TENZZA_AGG_OP_ARG_MAX;
+            if (lname == "arg_min_null") out_item.agg_op = TENZZA_AGG_OP_ARG_MIN_NULL;
+            if (lname == "arg_max_null") out_item.agg_op = TENZZA_AGG_OP_ARG_MAX_NULL;
+            out_item.is_extended_op = true;
+            out_item.supported = true;
+            return true;
+        }
         if (agg_expr.children.size() != 2u) {
-            out_item.fail_reason =
-                lname + " requires exactly 2 arguments (top-N list variant is unsupported)";
+            out_item.fail_reason = lname + " requires 2 or 3 arguments";
             return false;
         }
         out_item.agg_op = (lname == "arg_min" || lname == "argmin" || lname == "min_by")
@@ -1125,10 +1164,17 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             if (!TryExtractMultiQuantileParams(agg_expr, qs, q_desc, out_item.fail_reason)) {
                 return false;
             }
+            bool has_null_q = false;
+            for (size_t qi = 0u; qi < qs.size(); ++qi) {
+                if (std::isnan(qs[qi])) {
+                    has_null_q = true;
+                    break;
+                }
+            }
             out_item.agg_op = (lname == "quantile_cont") ? TENZZA_AGG_OP_MULTI_QUANTILE_CONT
                                                          : TENZZA_AGG_OP_MULTI_QUANTILE_DISC;
             out_item.is_extended_op = true;
-            out_item.is_m4_general_agg = true;
+            out_item.is_m4_general_agg = (!q_desc && !has_null_q);
             out_item.is_quantile = true;
             out_item.multi_quantiles = std::move(qs);
             out_item.multi_quantile_desc = q_desc;
@@ -1205,23 +1251,24 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         return true;
     }
 
-    // 13. M4 Tier-1 MODE(x) (with optional DISTINCT)
+    // 13. M4 Tier-1 MODE(x) (with optional DISTINCT, ORDER BY, and INTERVAL)
     if (lname == "mode") {
         if (agg_expr.children.size() != 1u) {
             out_item.fail_reason = "MODE requires 1 argument";
             return false;
         }
         const LogicalTypeId cid = agg_expr.children[0]->return_type.id();
+        const bool is_interval = (cid == LogicalTypeId::INTERVAL);
         if (cid == LogicalTypeId::LIST || cid == LogicalTypeId::STRUCT ||
             cid == LogicalTypeId::MAP || cid == LogicalTypeId::ARRAY ||
-            ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding()) {
+            (!is_interval && ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding())) {
             out_item.fail_reason = "MODE input type unsupported on GPU: " +
                                    agg_expr.children[0]->return_type.ToString();
             return false;
         }
         out_item.agg_op = TENZZA_AGG_OP_MODE;
         out_item.is_extended_op = true;
-        out_item.is_m4_general_agg = true;
+        out_item.is_m4_general_agg = !is_interval;
         out_item.supported = true;
         return true;
     }
@@ -1270,6 +1317,77 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             return false;
         }
         out_item.agg_op = TENZZA_AGG_OP_ENTROPY;
+        out_item.is_extended_op = true;
+        out_item.supported = true;
+        return true;
+    }
+
+    // 17. SKEWNESS / KURTOSIS / KURTOSIS_POP (with optional DISTINCT / FILTER)
+    if (lname == "skewness" || lname == "kurtosis" || lname == "kurtosis_pop") {
+        if (agg_expr.children.size() != 1u ||
+            !IsSupportedBivariateAggNumericType(agg_expr.children[0]->return_type) ||
+            agg_expr.return_type.id() != LogicalTypeId::DOUBLE) {
+            out_item.fail_reason = lname + " requires 1 numeric argument and DOUBLE return type";
+            return false;
+        }
+        out_item.agg_op = TENZZA_AGG_OP_STDDEV_SAMP;
+        out_item.is_extended_op = true;
+        out_item.supported = true;
+        return true;
+    }
+
+    // 18. MAD(x) = MEDIAN(ABS(x - MEDIAN(x))) (numeric, DECIMAL, DATE/TIMESTAMP/TIMESTAMPTZ/TIME)
+    if (lname == "mad") {
+        if (agg_expr.children.size() != 1u) {
+            out_item.fail_reason = "MAD requires exactly 1 argument";
+            return false;
+        }
+        const LogicalType &it = agg_expr.children[0]->return_type;
+        const LogicalTypeId iid = it.id();
+        const LogicalTypeId rid = agg_expr.return_type.id();
+        const bool ok_num =
+            (IsSupportedBivariateAggNumericType(it) &&
+             (rid == LogicalTypeId::DOUBLE || rid == LogicalTypeId::FLOAT ||
+              rid == LogicalTypeId::DECIMAL));
+        const bool ok_temp =
+            ((iid == LogicalTypeId::DATE || iid == LogicalTypeId::TIMESTAMP ||
+              iid == LogicalTypeId::TIMESTAMP_TZ || iid == LogicalTypeId::TIME) &&
+             rid == LogicalTypeId::INTERVAL);
+        if (!ok_num && !ok_temp) {
+            out_item.fail_reason = "MAD unsupported for " + it.ToString() + " -> " +
+                                   agg_expr.return_type.ToString();
+            return false;
+        }
+        out_item.agg_op = TENZZA_AGG_OP_QUANTILE_CONT;
+        out_item.is_extended_op = true;
+        out_item.supported = true;
+        return true;
+    }
+
+    // 19. All 9 SQL Regression Aggregates: REGR_COUNT/AVGX/AVGY/SXX/SYY/SXY/SLOPE/INTERCEPT/R2
+    if (lname == "regr_count" || lname == "regr_avgx" || lname == "regr_avgy" ||
+        lname == "regr_sxx" || lname == "regr_syy" || lname == "regr_sxy" ||
+        lname == "regr_slope" || lname == "regr_intercept" || lname == "regr_r2") {
+        if (agg_expr.children.size() != 2u ||
+            !IsSupportedBivariateAggNumericType(agg_expr.children[0]->return_type) ||
+            !IsSupportedBivariateAggNumericType(agg_expr.children[1]->return_type)) {
+            out_item.fail_reason = lname + " requires 2 numeric arguments";
+            return false;
+        }
+        if (lname == "regr_count") {
+            if (!agg_expr.return_type.IsIntegral()) {
+                out_item.fail_reason = "REGR_COUNT requires integral return type";
+                return false;
+            }
+            out_item.agg_op = TENZZA_AGG_OP_COUNT_STAR;
+        } else {
+            if (agg_expr.return_type.id() != LogicalTypeId::DOUBLE &&
+                agg_expr.return_type.id() != LogicalTypeId::FLOAT) {
+                out_item.fail_reason = lname + " requires floating-point return type";
+                return false;
+            }
+            out_item.agg_op = TENZZA_AGG_OP_CORR;
+        }
         out_item.is_extended_op = true;
         out_item.supported = true;
         return true;

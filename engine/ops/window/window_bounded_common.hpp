@@ -412,6 +412,20 @@ __host__ __device__ __forceinline__ uint64_t EncodeWinColOrderU64(const WinDevic
     }
 }
 
+// Lossless sign-preserving order key for window MIN/MAX (-0.0 -> 0x7FFF..., +0.0 -> 0x8000...).
+__host__ __device__ __forceinline__ uint64_t EncodeWinColMinMaxOrderU64(const WinDeviceCol &col,
+                                                                        uint64_t row) {
+    if (col.dtype == TENZZA_DTYPE_F32) {
+        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
+            static_cast<const float *>(col.data)[row]));
+    }
+    if (col.dtype == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
+            static_cast<const double *>(col.data)[row]);
+    }
+    return EncodeWinColOrderU64(col, row);
+}
+
 __host__ __device__ __forceinline__ bool WinFixedColRowValid(const WinFixedColLight &col,
                                                              uint64_t row) {
     if (col.valid_is_u8 != 0u) {
