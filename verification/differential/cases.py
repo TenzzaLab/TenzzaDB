@@ -11,7 +11,7 @@ import re
 from .model import Case
 
 FAMILIES = ("type_matrix", "joins", "aggregates", "windows", "expressions", "metamorphic", "pipelines",
-            "numeric", "covering", "targeted", "variance")
+            "numeric", "covering", "targeted", "variance", "adversarial")
 FIXED_ONLY = ("throughput", "variance")
 OPTIONAL = ("open_source", "throughput")
 SUITES = ("fixed", "smoke", "full", "random")

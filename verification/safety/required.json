@@ -13,24 +13,24 @@
     {
       "id": "fast_pairs_join_race",
       "category": "join_probe",
-      "description": "CoreProbeFastPairsKernel 1:1 and 1:N multi-match with bt == st_rows boundary",
-      "min_native_executions": 3,
+      "description": "CoreProbeFastPairsKernel boundary, Tier-2 SEMI/ANTI/MARK, NDF, count-only, inline anti Bloom, extremal residuals and OR joins",
+      "min_native_executions": 12,
       "must_execute_on_gpu": true,
       "required_variants_any": []
     },
     {
       "id": "tzdb_varchar_decode_race",
       "category": "storage_tzdb",
-      "description": "BatchDecodeVarcharByteSplitCodesKernel and FcDict multi-RG .tzdb GPU decode",
-      "min_native_executions": 3,
+      "description": "BatchDecodeVarcharByteSplitCodesKernel, FcDict, nine-RG LocalDict CompactRepackCodesKernel and FSST Mode-3 scatter",
+      "min_native_executions": 5,
       "must_execute_on_gpu": true,
       "required_variants_any": []
     },
     {
       "id": "preagg_inline128_race",
       "category": "agg_smem_preagg",
-      "description": "A4SmemPreAggInline128Kernel and lookupSmem128 2-limb colliding keys",
-      "min_native_executions": 2,
+      "description": "A4SmemPreAggInline128Kernel collisions, sampled Fixed64 and batched L2 DISTINCT, HLL 64/65, PRODUCT, ENTROPY and masked dynamic strings",
+      "min_native_executions": 8,
       "must_execute_on_gpu": true,
       "required_variants_any": []
     },

@@ -28,6 +28,7 @@ for _entry in (str(PROJECT_ROOT / "python"), str(PROJECT_ROOT)):
         sys.path.insert(0, _entry)
 
 import tenzza  # noqa: E402
+from verification.safety import wave  # noqa: E402
 from verification.core.compare import compare  # noqa: E402
 from verification.core.gpu_probe import is_gpu_device, resolve_device  # noqa: E402
 from verification.core.oracle import (  # noqa: E402
@@ -319,6 +320,7 @@ def _prep_fast_pairs_join_race(tdir: Path) -> tuple[Path, Path, list[dict[str, A
             FROM range(4096) t(i)
             """
         )
+        wave.join_tables(con)
         con.execute("CHECKPOINT")
     finally:
         con.close()
@@ -354,12 +356,14 @@ def _prep_tzdb_varchar_decode_race(tdir: Path) -> tuple[Path, Path, list[dict[st
                 metric BIGINT NOT NULL,
                 cat_dict VARCHAR NOT NULL,
                 url_bytesplit VARCHAR NOT NULL,
-                note VARCHAR
+                note VARCHAR,
+                compact_key VARCHAR NOT NULL,
+                token VARCHAR NOT NULL
             )
             """
         )
         con.execute(
-            """
+            f"""
             INSERT INTO events
             SELECT
                 i::BIGINT AS id,
@@ -373,8 +377,10 @@ def _prep_tzdb_varchar_decode_race(tdir: Path) -> tuple[Path, Path, list[dict[st
                     WHEN i % 13 = 0 THEN NULL
                     WHEN i % 11 = 0 THEN ''
                     ELSE 'utf8-note-' || CAST(i % 180 AS VARCHAR)
-                END AS note
-            FROM range(260000) t(i)
+                END AS note,
+                {wave.COMPACT_VALUE} AS compact_key,
+                {wave.FSST_VALUE} AS token
+            FROM range({wave.COMPACT_ROWS}) t(i)
             """
         )
         con.execute("CHECKPOINT")
@@ -398,7 +404,7 @@ def _prep_tzdb_varchar_decode_race(tdir: Path) -> tuple[Path, Path, list[dict[st
             "SELECT * FROM tenzza_write_tzdb(?, 'events', 'SELECT * FROM events', 'auto')",
             [str(tzdb_path)],
         ).fetchone()
-        if not row or int(row[0]) != 260_000:
+        if not row or int(row[0]) != wave.COMPACT_ROWS:
             raise RuntimeError(f"tenzza_write_tzdb returned unexpected row count: {row}")
     finally:
         writer.close()
@@ -448,6 +454,7 @@ def _prep_preagg_inline128_race(tdir: Path) -> tuple[Path, Path, list[dict[str, 
             FROM range(65536) t(i)
             """
         )
+        wave.agg_tables(con)
         con.execute("CHECKPOINT")
     finally:
         con.close()
@@ -803,6 +810,7 @@ def prepare_trigger_fixture(trigger_id: str, workdir: Path) -> Path:
         return manifest_path
 
     oracle_db, gpu_db, queries = _PREP_BUILDERS[trigger_id](tdir)
+    queries.extend(_q(name, sql) for name, sql in wave.CASES.get(trigger_id, {}).items())
 
     oracle_con = duckdb.connect(str(oracle_db), read_only=True, config={"threads": "2"})
     try:
@@ -855,6 +863,10 @@ def run_trigger_workload(
 
     gpu_db = manifest["gpu_db"]
     queries = manifest["queries"]
+    required = wave.CASES.get(trigger_id, {})
+    for name, sql in required.items():
+        if [item['sql'] for item in queries if item['name'] == name] != [sql]:
+            raise ValueError(f"Stale or duplicate fixture {trigger_id}/{name}; rebuild fixtures")
 
     total_native = 0
     total_fallback = 0
@@ -880,8 +892,21 @@ def run_trigger_workload(
             expected = item["expected"]
 
             before = read_status(con)
+            q_errors: list[str] = []
+            kernels = None
             with scoped_env(env_overrides):
-                observed = answer(con, sql)
+                if qname in required:
+                    directory = Path(result_json).parent if result_json else manifest_path.parent
+                    directory.mkdir(parents=True, exist_ok=True)
+                    profile = directory / f"{qname}.json"
+                    with wave.profiling(con, profile):
+                        observed = answer(con, sql)
+                    try:
+                        kernels = wave.launch_count(profile, sql)
+                    except (OSError, ValueError, TypeError, AttributeError) as exc:
+                        q_errors.append(f"GPU launch evidence: {exc}")
+                else:
+                    observed = answer(con, sql)
             after = read_status(con)
 
             native_delta = int(after.get("native_query_executions", 0)) - int(
@@ -898,7 +923,8 @@ def run_trigger_workload(
             if variant and variant not in observed_variants:
                 observed_variants.append(variant)
 
-            q_errors: list[str] = []
+            if qname == 'dynamic_mask' and wave.host_rows(after):
+                q_errors.append('dynamic string execution used host scalar rows')
             if observed.get("error"):
                 q_errors.append(
                     f"GPU SQL error: {observed.get('error')}: {observed.get('message', '')}"
@@ -920,6 +946,7 @@ def run_trigger_workload(
             query_records.append(
                 {
                     "name": qname,
+                    "gpu_kernels": kernels,
                     "passed": not q_errors,
                     "native_delta": native_delta,
                     "fallback_delta": fallback_delta,

@@ -143,6 +143,8 @@ class AttemptOutcome:
                 self, "sanitizer_verdict", str(self.sanitizer_verdict).strip().upper()
             )
         object.__setattr__(self, "sanitizer_hazards", int(self.sanitizer_hazards))
+        if min(self.native_executions, self.cpu_fallback_executions, self.sanitizer_hazards) < 0:
+            raise ValueError("attempt evidence counters must be nonnegative")
         object.__setattr__(self, "duration_s", float(self.duration_s))
         object.__setattr__(self, "reason", str(self.reason or ""))
         object.__setattr__(self, "details", dict(self.details))

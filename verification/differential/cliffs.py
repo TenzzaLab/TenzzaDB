@@ -12,7 +12,8 @@ Sweeps production execution boundaries WITHOUT lowering production thresholds:
        - Bitmask distinct boundary: 255, 256, 257 distinct values
        - 262K VARCHAR dict-lift boundary: 65535 vs 65537 distinct strings
 
-Verifies exact 4-way parity:
+R5 cases without a forceable variant use CPU/default/nospec parity.
+For forceable cases verifies exact 4-way parity:
     DuckDB CPU == Default GPU == Fresh-Process TENZZA_DISABLE_SPECIALIZATIONS=1 == Forced Variant
 with positive native GPU execution witnesses (``native_query_executions > 0``,
 ``cpu_fallback_executions == 0``) reconciled via ``ObligationTracker``.
@@ -24,6 +25,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -50,10 +52,23 @@ from verification.core.obligations import (  # noqa: E402
     ObligationTracker,
     Verdict,
 )
-from verification.core.oracle import answer, read_status, scoped_env  # noqa: E402
+from verification.core.oracle import answer, read_status, read_storage_stats, scoped_env  # noqa: E402
 
 TILE_TAIL_COUNTS: tuple[int, ...] = (255, 256, 257, 1023, 1024, 1025)
 E5_PRODUCTION_ROWS: int = 500_001
+BUILD_ROWS = (4095, 4096, 4097, 262143, 262144, 262145)
+MASK_ROWS = 8192
+SURVIVORS = (0, 1, 6143, 6144, 6145, MASK_ROWS)
+DICT_RG = 131072
+DICT_NDV = 33000
+DICT_WIDTH = 272
+ORDERINGS = {
+    "one": "tie DESC",
+    "packed": "score DESC, tie ASC",
+    "wide": "wide DESC, tie ASC",
+    "text": "label DESC, tie ASC",
+    "three": "score DESC, label ASC, tie ASC",
+}
 
 
 @dataclass(frozen=True)
@@ -63,9 +78,71 @@ class CliffCase:
     case_id: str
     category: str
     sql: str
-    forced_variant: str
+    forced_variant: str | None = None
     ordered: bool = False
     description: str = ""
+    survivors: int | None = None
+    tzdb: bool = False
+
+    @property
+    def modes(self) -> tuple[str, ...]:
+        return ("default_gpu", "nospec_gpu") + (("forced_variant_gpu",) if self.forced_variant else ())
+
+
+def r5_cases() -> tuple[CliffCase, ...]:
+    """Vary sample NDV independently of build length: 262144 caps slots, not rows."""
+    cases = []
+    for rows in BUILD_ROWS:
+        for key in ("dense_key", "sparse_key"):
+            table = f"build_{rows}"
+            equal = f"p.{key} = b.{key}"
+            null_safe = f"p.{key} IS NOT DISTINCT FROM b.{key}"
+            for kind in ("SEMI", "ANTI"):
+                for mode, predicate in enumerate((equal, null_safe, null_safe + " AND p.tag IS NOT DISTINCT FROM b.tag")):
+                    cases.append(CliffCase(
+                        f"dedup_{rows}_{key}_{kind.lower()}_ndf{mode}", "dedup_count",
+                        f"SELECT count(*) FROM cliff_probe p {kind} JOIN {table} b ON {predicate}",
+                    ))
+                cases.append(CliffCase(
+                    f"dedup_{rows}_{key}_{kind.lower()}_payload", "dedup_payload",
+                    f"SELECT p.tag, count(*), sum(p.rid) FROM cliff_probe p {kind} JOIN {table} b "
+                    f"ON {equal} GROUP BY p.tag",
+                ))
+            cases.append(CliffCase(
+                f"dedup_{rows}_{key}_mark", "dedup_mark",
+                f"SELECT matched, count(*), sum(rid) FROM (SELECT rid, {key} IN "
+                f"(SELECT {key} FROM {table}) AS matched FROM cliff_probe) m GROUP BY matched",
+            ))
+    for ndv in (3981, 3982):
+        cases.append(CliffCase(
+            f"dedup_sample_{ndv}", "dedup_sample",
+            f"SELECT count(*) FROM cliff_probe p SEMI JOIN cliff_sample b ON p.sample_key = b.key_{ndv}",
+        ))
+    for groups in (63, 64, 65):
+        cases.append(CliffCase(
+            f"hll_{groups}", "hll_registers",
+            f"SELECT g{groups}, approx_count_distinct(val) FROM cliff_hll GROUP BY g{groups}",
+        ))
+    for name, ordering in ORDERINGS.items():
+        cases.append(CliffCase(
+            f"distinct_on_{name}", "ordered_distinct",
+            f"SELECT DISTINCT ON (grp) grp, tie, label FROM cliff_order ORDER BY grp, {ordering}",
+            ordered=True,
+        ))
+    for count in SURVIVORS:
+        cases.append(CliffCase(
+            f"masked_leaf_{count}", "masked_leaf",
+            f"SELECT rid, md5(token) FROM cliff_mask WHERE rank_key < bias + {count}", survivors=count,
+        ))
+    for side in ("below", "above", "mixed"):
+        cases.append(CliffCase(
+            f"cross_rg_{side}", "cross_rg_dictionary",
+            f"SELECT count(*), count({side}), count(DISTINCT {side}), "
+            f"sum(CASE WHEN {side} = '' THEN 1 ELSE 0 END), min({side}), max({side}) "
+            f"FROM {'cliff_mixed' if side == 'mixed' else 'cliff_dict'}",
+            tzdb=side != "mixed",
+        ))
+    return tuple(cases)
 
 
 def cliff_cases() -> tuple[CliffCase, ...]:
@@ -236,10 +313,75 @@ def cliff_cases() -> tuple[CliffCase, ...]:
             ),
         ]
     )
-    return tuple(cases)
+    return tuple(cases) + r5_cases()
 
 
 CLIFF_CASES: tuple[CliffCase, ...] = cliff_cases()
+
+
+def build_r5_tables(con: Any) -> None:
+    """Materialize independent builds, noncontiguous masks and checkpointed codecs."""
+    for rows in (*BUILD_ROWS, 300000):
+        probe = rows == 300000
+        table = "cliff_probe" if probe else f"build_{rows}"
+        sample = "(i%5000)::INT AS sample_key," if probe else ""
+        con.execute(f"""CREATE TABLE {table} AS SELECT i AS rid, {sample}
+            CASE WHEN i % 101 <> 0 THEN (i % {47 if probe else 31})::INT END AS dense_key,
+            CASE WHEN i % 101 <> 0 THEN (i * 7001 - 900000000)::INT END AS sparse_key,
+            CASE WHEN i % 13 <> 0 THEN (i % {9 if probe else 7})::SMALLINT END AS tag
+            FROM range({rows}) t(i)""")
+    con.execute("""CREATE TABLE cliff_sample AS SELECT i AS rid,
+        ((i//64)%3981)::INT AS key_3981, ((i//64)%3982)::INT AS key_3982
+        FROM range(262144) t(i) ORDER BY i""")
+    con.execute("""CREATE TABLE cliff_hll AS SELECT (i%63)::INT g63, (i%64)::INT g64,
+        (i%65)::INT g65, CASE WHEN i%37 <> 0 THEN (i%65521)::BIGINT END val
+        FROM range(262145) t(i)""")
+    con.execute("""CREATE TABLE cliff_order AS SELECT (i%97)::INT grp, i::INT AS tie,
+        (i%11-5)::INT AS score,
+        (i%11-5)*4294967296 AS wide, 'tag_' || (i%7)::VARCHAR AS label
+        FROM range(16385) t(i)""")
+    con.execute(f"""CREATE TABLE cliff_mask AS SELECT i AS rid,
+        (i%317)::INT AS bias, ((i*317+43)%{MASK_ROWS}+i%317)::INT AS rank_key,
+        'word_' || i::VARCHAR AS token
+        FROM range({MASK_ROWS}) t(i)""")
+    con.execute(f"""CREATE TABLE cliff_dict AS SELECT i AS rid,
+        CASE WHEN slot=0 THEN NULL WHEN slot=1 THEN '' ELSE
+            rpad((slot + IF(slot < {DICT_NDV // 4}, 0, rg * {DICT_NDV}))::VARCHAR,
+                 {DICT_WIDTH}, '_') END AS below,
+        CASE WHEN slot=0 THEN NULL WHEN slot=1 THEN '' ELSE
+            rpad((slot + IF(slot < {DICT_NDV * 3 // 4}, 0, rg * {DICT_NDV}))::VARCHAR,
+                 {DICT_WIDTH}, '_') END AS above
+        FROM (SELECT i, i//{DICT_RG} AS rg, i%{DICT_NDV} AS slot FROM range({4*DICT_RG}) t(i))
+        ORDER BY i""")
+    con.execute("CREATE TABLE cliff_mixed (mixed VARCHAR)")
+    try:
+        for codec, modulus in (("dictionary", 73), ("fsst", 122880)):
+            con.execute(f"SET force_compression='{codec}'")
+            con.execute(f"""INSERT INTO cliff_mixed SELECT CASE WHEN i%113=0 THEN NULL
+                WHEN i%79=0 THEN '' ELSE 'repeatable text segment ' || (i%{modulus})::VARCHAR END
+                FROM range(122880) t(i)""")
+            con.execute("CHECKPOINT")
+    finally:
+        con.execute("RESET force_compression")
+    codecs = {row[0] for row in con.execute(
+        "SELECT DISTINCT lower(compression) FROM pragma_storage_info('cliff_mixed') WHERE segment_type='VARCHAR'"
+    ).fetchall()}
+    if not {"dictionary", "fsst"} <= codecs:
+        raise RuntimeError(f"Expected Dictionary + FSST segments, found {codecs}")
+
+
+def _prepare_companion(db_path: Path, device: str) -> None:
+    """GPU phase only: feed the TZDB uploader, rather than a native DuckDB scan."""
+    shell = db_path.with_name("dict.db")
+    with duckdb.connect(str(shell), config={"threads": "2"}) as con:
+        con.execute("CREATE OR REPLACE TABLE cliff_dict (rid BIGINT, below VARCHAR, above VARCHAR)")
+    writer = tenzza.connect(str(db_path), mode="auto", device=device, cpu_threads=2)
+    try:
+        target = str(shell.with_suffix('.tzdb')).replace("'", "''")
+        writer.execute(f"COPY (SELECT * FROM cliff_dict ORDER BY rid) TO '{target}' "
+                       f"(FORMAT TENZZA, CODEC 'auto', RG_SIZE {DICT_RG}, AGG_STATS false, TABLE_NAME 'cliff_dict')")
+    finally:
+        writer.close()
 
 
 def build_cliffs_db(db_path: Path) -> Path:
@@ -296,6 +438,7 @@ def build_cliffs_db(db_path: Path) -> Path:
             FROM range({E5_PRODUCTION_ROWS}) t(i)
             """
         )
+        build_r5_tables(con)
         con.execute("CHECKPOINT")
     finally:
         con.close()
@@ -311,6 +454,16 @@ def _run_gpu_batch(
 ) -> dict[str, dict[str, Any]]:
     """Run all cliff cases on GPU and return per-case observed answer + telemetry."""
     results: dict[str, dict[str, Any]] = {}
+    for companion in (False, True):
+        batch = [case for case in cases if case.tzdb == companion and (not force_variants or case.forced_variant)]
+        if batch:
+            source = db_path.with_name("dict.db") if companion else db_path
+            results.update(_run_source(source, batch, device, force_variants))
+    return results
+
+
+def _run_source(db_path: Path, cases: Sequence[CliffCase], device: str, force_variants: bool) -> dict:
+    results = {}
     con = tenzza.connect(
         str(db_path),
         mode="gpu",
@@ -346,6 +499,8 @@ def _run_gpu_batch(
                 "fallback_delta": fallback_delta,
                 "physical_variant": str(after.get("physical_variant") or "").strip(),
                 "kernel_tier": str(after.get("kernel_tier") or "").strip(),
+                "storage_backend": read_storage_stats(con).get("storage_backend") if case.tzdb else None,
+                "support_message": after.get("support_message"),
                 "last_error": str(after.get("last_error") or ""),
                 "duration_s": dur,
             }
@@ -410,16 +565,13 @@ def run_cliff_sweep(
     report_path: Path | None = None,
     timeout_sec: int = 180,
 ) -> dict[str, Any]:
-    """Run full 4-way dispatch cliff parity sweep and return ObligationTracker report."""
+    """Reconcile native and nospec parity, plus forced variants where available."""
     selected = tuple(cases) if cases is not None else CLIFF_CASES
     resolved = resolve_device(device)
-    temp_ctx = (
-        tempfile.TemporaryDirectory(prefix="tenzza-cliffs-")
-        if workdir is None
-        else None
-    )
-    base_dir = Path(workdir).resolve() if workdir is not None else Path(temp_ctx.name)
-    base_dir.mkdir(parents=True, exist_ok=True)
+    if workdir is not None:
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+    temp_ctx = tempfile.TemporaryDirectory(prefix="tenzza-cliffs-", dir=workdir)
+    base_dir = Path(temp_ctx.name).resolve()
 
     tracker = ObligationTracker(
         suite="production_dispatch_cliffs",
@@ -427,7 +579,7 @@ def run_cliff_sweep(
             "requested_device": device,
             "resolved_device": resolved,
             "case_count": len(selected),
-            "modes": ["default_gpu", "nospec_gpu", "forced_variant_gpu"],
+            "modes": list(dict.fromkeys(mode for case in selected for mode in case.modes)),
         },
     )
 
@@ -448,6 +600,8 @@ def run_cliff_sweep(
             require_zero_cpu_fallback=True,
             metadata={"sql": case.sql, "mode": "nospec_gpu"},
         )
+        if not case.forced_variant:
+            continue
         tracker.register(
             f"{case.case_id}__forced_variant_gpu",
             category=case.category,
@@ -468,7 +622,7 @@ def run_cliff_sweep(
         )
         if not gpu_ok:
             for case in selected:
-                for mode_tag in ("default_gpu", "nospec_gpu", "forced_variant_gpu"):
+                for mode_tag in case.modes:
                     tracker.record(
                         AttemptOutcome(
                             attempt_id=f"{case.case_id}__{mode_tag}",
@@ -484,6 +638,8 @@ def run_cliff_sweep(
             )
 
         db_path = build_cliffs_db(base_dir / "cliffs.db")
+        if any(case.tzdb for case in selected):
+            _prepare_companion(db_path, resolved)
 
         # 1. Pure DuckDB CPU oracle
         oracle_answers: dict[str, dict[str, Any]] = {}
@@ -523,6 +679,8 @@ def run_cliff_sweep(
         for case in selected:
             expected = oracle_answers[case.case_id]
             for mode_tag, batch in mode_batches:
+                if mode_tag not in case.modes:
+                    continue
                 obs_entry = batch[case.case_id]
                 obs_ans = obs_entry["answer"]
                 native_delta = int(obs_entry["native_delta"])
@@ -531,6 +689,14 @@ def run_cliff_sweep(
                 last_error = str(obs_entry["last_error"])
 
                 errs: list[str] = []
+                if case.tzdb and obs_entry.get("storage_backend") != "tzdb":
+                    errs.append("Missing TZDB companion witness")
+                if case.survivors is not None:
+                    message = str(obs_entry.get("support_message") or "")
+                    match = re.search(r"\bhost_scalar_rows=(\d+)\b", message)
+                    actual = int(match[1]) if match else 0
+                    if actual != case.survivors:
+                        errs.append(f"host_scalar_rows={actual}, expected {case.survivors}")
                 if obs_ans.get("error"):
                     errs.append(
                         f"SQL error ({mode_tag}): {obs_ans.get('error')}: {obs_ans.get('message', '')}"
@@ -555,6 +721,8 @@ def run_cliff_sweep(
                         details={
                             "mode": mode_tag,
                             "kernel_tier": obs_entry.get("kernel_tier", ""),
+                            "storage_backend": obs_entry.get("storage_backend"),
+                            "support_message": obs_entry.get("support_message"),
                             "physical_variant": variant,
                         },
                     )
@@ -566,8 +734,7 @@ def run_cliff_sweep(
             else tracker.reconcile()
         )
     finally:
-        if temp_ctx is not None:
-            temp_ctx.cleanup()
+        temp_ctx.cleanup()
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

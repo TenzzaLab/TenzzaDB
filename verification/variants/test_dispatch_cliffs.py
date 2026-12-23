@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pytest suite for production dispatch cliff sweeps (4-way exact parity).
+"""Pytest suite for production dispatch cliff sweeps.
 
 Covers E5 default 500,001-row cliff, tile+-1 tails (255/256/257/1023/1024/1025),
 B1/B2/B3 NDV cliffs (16/32/33/512/65536/65537/131072), bitmask distinct cliffs
 (255/256/257), and 262K VARCHAR dict-lift cliffs (65535/65537) across:
   DuckDB CPU == Default GPU == Fresh-Process TENZZA_DISABLE_SPECIALIZATIONS=1 == Forced Variant.
+R5 joins, HLL, ordered DISTINCT ON, masked leaves and dictionaries use the first three modes.
 """
 
 from __future__ import annotations
@@ -77,6 +78,12 @@ def test_cliff_catalog_covers_required_boundaries() -> None:
         "dict_lift_bitmask_distinct_257",
         "dict_lift_varchar_65535",
         "dict_lift_varchar_65537",
+        "dedup_4096_dense_key_semi_ndf2",
+        "dedup_262144_sparse_key_mark",
+        "hll_65",
+        "distinct_on_packed",
+        "masked_leaf_1",
+        "cross_rg_above",
     }
     assert required_ids.issubset(ids)
 
@@ -94,7 +101,7 @@ def test_cliff_fixture_cpu_smoke(tmp_path: Path) -> None:
 
 
 def test_production_dispatch_cliffs_four_way_parity(tmp_path: Path) -> None:
-    """Verify exact 4-way parity & positive GPU execution across all production cliffs."""
+    """Verify parity and positive GPU execution across every applicable mode."""
     device = _target_gpu_device()
     if device is None:
         pytest.skip("GPU device required for production dispatch cliff sweep")
@@ -106,7 +113,7 @@ def test_production_dispatch_cliffs_four_way_parity(tmp_path: Path) -> None:
         report_path=report_file,
     )
     assert report_file.is_file()
-    assert report["registered_count"] == len(CLIFF_CASES) * 3
+    assert report["registered_count"] == sum(len(case.modes) for case in CLIFF_CASES)
     assert report["missing_count"] == 0
     assert report["unexpected_count"] == 0
     assert report["overall_verdict"] == Verdict.PASS.value, (
