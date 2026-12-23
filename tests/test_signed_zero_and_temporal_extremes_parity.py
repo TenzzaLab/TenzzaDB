@@ -329,6 +329,46 @@ def _build_signed_zero_db(db_path: Path) -> None:
                 (6, 2, -0.0, -0.0),
                 (7, 3, -0.0, -0.0),
                 (8, 3,  0.0,  0.0);
+
+            CREATE TABLE sz_join_build AS
+            SELECT
+                i::INTEGER AS k,
+                (i % 4)::INTEGER AS grp,
+                CASE WHEN i % 4 = 0 THEN -(0.0::DOUBLE)
+                     WHEN i % 4 = 1 THEN -(0.0::DOUBLE)
+                     WHEN i % 4 = 2 THEN (-1.0)::DOUBLE
+                     ELSE 1.0::DOUBLE END AS bd,
+                CASE WHEN i % 4 = 0 THEN -(0.0::FLOAT)
+                     WHEN i % 4 = 1 THEN -(0.0::FLOAT)
+                     WHEN i % 4 = 2 THEN (-1.0)::FLOAT
+                     ELSE 1.0::FLOAT END AS bf
+            FROM range(0, 64) t(i);
+
+            CREATE TABLE sz_join_probe AS
+            SELECT
+                (i % 64)::INTEGER AS k,
+                (i % 4)::INTEGER AS grp,
+                CASE WHEN (i % 4) IN (0, 1) THEN -(0.0::DOUBLE)
+                     WHEN (i % 4) = 2 THEN CASE WHEN i % 8 = 2 THEN -(0.0::DOUBLE) ELSE (-2.0)::DOUBLE END
+                     ELSE CASE WHEN i % 8 = 3 THEN -(0.0::DOUBLE) ELSE 2.0::DOUBLE END END AS pd,
+                CASE WHEN (i % 4) IN (0, 1) THEN -(0.0::FLOAT)
+                     WHEN (i % 4) = 2 THEN CASE WHEN i % 8 = 2 THEN -(0.0::FLOAT) ELSE (-2.0)::FLOAT END
+                     ELSE CASE WHEN i % 8 = 3 THEN -(0.0::FLOAT) ELSE 2.0::FLOAT END END AS pf
+            FROM range(0, 512) t(i);
+
+            -- 100 groups x (599 or 600) rows = 59,950 rows (>= out_groups * 512) to exercise
+            -- TryEvalGroupedQuantilesDirect64Sort (65..65535 groups) bit-exact -0.0 parity
+            -- on both odd-count (groups 0..49) and even-count (groups 50..99) partitions!
+            CREATE TABLE sz_quant_100g AS
+            SELECT
+                (i % 100)::INTEGER AS grp,
+                CASE WHEN (i % 100) < 60 THEN -(0.0::DOUBLE)
+                     WHEN (i % 100) < 80 THEN CASE WHEN (i / 100) < 300 THEN -(0.0::DOUBLE) ELSE 1.0::DOUBLE END
+                     ELSE CASE WHEN (i / 100) < 300 THEN (-1.0)::DOUBLE ELSE -(0.0::DOUBLE) END END AS d,
+                CASE WHEN (i % 100) < 60 THEN -(0.0::FLOAT)
+                     WHEN (i % 100) < 80 THEN CASE WHEN (i / 100) < 300 THEN -(0.0::FLOAT) ELSE 1.0::FLOAT END
+                     ELSE CASE WHEN (i / 100) < 300 THEN (-1.0)::FLOAT ELSE -(0.0::FLOAT) END END AS f
+            FROM range(50, 60000) t(i);
             """
         )
         con.execute("CHECKPOINT")
@@ -577,6 +617,40 @@ def test_signed_zero_aggregates_and_quantiles_parity(
             WHERE grp = 0
             """,
         ),
+        (
+            "fused_join_agg_minmax_neg0_ungrouped_and_grouped",
+            """
+            SELECT b.grp,
+                   MIN(p.pd), MAX(p.pd), MIN(b.bd), MAX(b.bd),
+                   MIN(p.pf), MAX(p.pf), MIN(b.bf), MAX(b.bf)
+            FROM sz_join_probe p
+            JOIN sz_join_build b ON p.k = b.k
+            GROUP BY b.grp
+            ORDER BY b.grp
+            """,
+        ),
+        (
+            "fused_join_agg_minmax_neg0_ungrouped_only_neg0",
+            """
+            SELECT MIN(p.pd), MAX(p.pd), MIN(b.bd), MAX(b.bd),
+                   MIN(p.pf), MAX(p.pf), MIN(b.bf), MAX(b.bf)
+            FROM sz_join_probe p
+            JOIN sz_join_build b ON p.k = b.k
+            WHERE b.grp = 0
+            """,
+        ),
+        (
+            "grouped_100g_direct64_median_quantile_neg0",
+            """
+            SELECT grp,
+                   MEDIAN(d), QUANTILE_DISC(d, 0.5), QUANTILE_CONT(d, 0.5),
+                   QUANTILE_DISC(d, 0.25), QUANTILE_CONT(d, 0.25),
+                   MEDIAN(f), QUANTILE_DISC(f, 0.5), QUANTILE_CONT(f, 0.5)
+            FROM sz_quant_100g
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
     ]
     _run_parity_matrix(db_path, queries, monkeypatch, require_native=True)
 
@@ -775,6 +849,32 @@ def test_temporal_infinity_intervals_and_filter_parity(
             FROM t_inf
             GROUP BY grp
             ORDER BY grp
+            """,
+        ),
+        (
+            "agg_tiny_alu_aux_u8_temporal_inf_and_date_diff_microsecond",
+            """
+            SELECT grp,
+                   MIN(ts + INTERVAL '1 day'),
+                   MAX(ts - INTERVAL '1 day'),
+                   MIN(d + INTERVAL '1 day'),
+                   MAX(d - INTERVAL '1 day')
+            FROM t_inf
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+        (
+            "agg_tiny_alu_date_diff_microsecond_grouped",
+            """
+            SELECT (id % 2) AS k,
+                   MIN(DATE_DIFF('microsecond', d1, d2)),
+                   MAX(DATE_DIFF('microsecond', d1, d2)),
+                   SUM(DATE_DIFF('microsecond', d1, d2))
+            FROM t_boundary_dates
+            WHERE isfinite(d1) AND isfinite(d2)
+            GROUP BY (id % 2)
+            ORDER BY k
             """,
         ),
         (

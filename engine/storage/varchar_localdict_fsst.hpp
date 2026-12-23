@@ -818,18 +818,37 @@ __global__ void FsstRepackDictCodesKernel(
     }
 }
 
+__global__ void FsstAccumWeightsKernel(
+    const uint32_t *__restrict__ d_eid_to_new_code, const uint32_t *__restrict__ d_old_weights,
+    uint32_t total_old_entries, uint32_t null_w_u32, uint32_t empty_w_u32, uint8_t has_empty,
+    uint32_t base_code, uint32_t *__restrict__ d_new_weights) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        d_new_weights[0] = null_w_u32;
+        if (has_empty != 0u) d_new_weights[1] = empty_w_u32;
+    }
+    const uint32_t stride = gridDim.x * 256u;
+    for (uint32_t eid = blockIdx.x * 256u + threadIdx.x; eid < total_old_entries; eid += stride) {
+        const uint32_t nc = d_eid_to_new_code[eid];
+        if (nc >= base_code) {
+            const uint32_t w = d_old_weights[eid];
+            if (w > 0u) atomicAdd(&d_new_weights[nc], w);
+        }
+    }
+}
+
 // Attempts to replace `col` (currently all-LOCAL_DICT) with a single deduplicated
-// TENZZA_VNATIVE_SEG_FSST segment whose shared d_bytes pool stores FSST-compressed
-// unique dictionary entries referenced via per-row (d_fsst_coffs, d_fsst_clens).
+// TENZZA_VNATIVE_SEG_DICT_FSST or TENZZA_VNATIVE_SEG_FSST segment whose shared d_bytes pool
+// stores FSST-compressed unique dictionary entries.
 // Returns true iff `col` was atomically compacted and verified 100% lossless.
 // Uses strictly non-evicting allocations; on any miss or budget check, leaves `col` untouched.
 inline bool TryCompactLocalDictWinnersToFsst(
     GpuVarcharNativeCompCol &col, const uint32_t *d_seg_prefix, uint32_t num_old_segs,
-    const uint32_t *d_eid_to_new_code, const uint32_t *d_winner_old_eid, bool has_empty,
-    uint32_t base_code, uint32_t new_num_entries, uint8_t new_bw, uint64_t new_packed_bytes_u64,
-    uint64_t uniq_ne, uint64_t uniq_bytes, uint64_t null_w, uint64_t empty_w,
-    size_t best_non_fsst_vram, size_t min_fsst_savings, uint64_t max_seg_bytes,
-    uint64_t max_packed_bytes, hipStream_t stream) {
+    uint32_t total_old_entries, const uint32_t *d_eid_to_new_code,
+    const uint32_t *d_winner_old_eid, bool has_empty, uint32_t base_code,
+    uint32_t new_num_entries, uint8_t new_bw, uint64_t new_packed_bytes_u64, uint64_t uniq_ne,
+    uint64_t uniq_bytes, uint64_t null_w, uint64_t empty_w, size_t best_non_fsst_vram,
+    size_t min_fsst_savings, uint64_t max_seg_bytes, uint64_t max_packed_bytes,
+    hipStream_t stream) {
     if (uniq_ne < 64ULL || uniq_bytes < (4ULL << 20) || new_num_entries <= base_code ||
         col.total_rows == 0ULL || col.total_rows > 0x7FFFFFFFULL) {
         return false;
@@ -853,7 +872,9 @@ inline bool TryCompactLocalDictWinnersToFsst(
         std::max<size_t>(16u, Align256(static_cast<size_t>(new_packed_bytes_u64) + 16u));
     const size_t b_idx =
         std::max<size_t>(16u, Align256(static_cast<size_t>(new_num_entries) * sizeof(uint32_t)));
-    const size_t dict_fsst_fixed_vram = b_segs + b_packed + b_idx + b_syms + b_slens + b_utf8 + b_nl;
+    const size_t b_weights = b_idx;
+    const size_t dict_fsst_fixed_vram =
+        b_segs + b_packed + b_idx + b_weights + b_syms + b_slens + b_utf8 + b_nl;
     const bool use_dict_fsst = (new_bw >= 1u) && (new_packed_bytes_u64 <= max_packed_bytes) &&
                                (dict_fsst_fixed_vram < flat_fsst_fixed_vram);
     const size_t fsst_fixed_vram = use_dict_fsst ? dict_fsst_fixed_vram : flat_fsst_fixed_vram;
@@ -1029,12 +1050,15 @@ inline bool TryCompactLocalDictWinnersToFsst(
     d_scan_tmp.Reset();
 
     // 5. Allocate final FSST resident buffers (strictly non-evicting) and encode + verify.
-    CompactNoEvictBuf d_new_segs, d_new_bytes, d_new_packed, d_fsst_coffs, d_fsst_clens;
+    CompactNoEvictBuf d_new_segs, d_new_bytes, d_new_packed, d_new_weights;
+    CompactNoEvictBuf d_fsst_coffs, d_fsst_clens;
     CompactNoEvictBuf d_fsst_syms, d_fsst_slens, d_fsst_utf8_lens, d_fsst_has_nl, d_valid_bits;
 
     if (!d_new_segs.Alloc<VarcharNativeSegDesc>(1u, stream) ||
         !d_new_bytes.Alloc<uint8_t>(b_bytes, stream) ||
-        (use_dict_fsst && !d_new_packed.Alloc<uint8_t>(b_packed, stream)) ||
+        (use_dict_fsst &&
+         (!d_new_packed.Alloc<uint8_t>(b_packed, stream) ||
+          !d_new_weights.Alloc<uint32_t>(new_num_entries, stream))) ||
         (!use_dict_fsst &&
          (!d_fsst_coffs.Alloc<uint32_t>(static_cast<size_t>(col.total_rows), stream) ||
           !d_fsst_clens.Alloc<uint32_t>(static_cast<size_t>(col.total_rows), stream))) ||
@@ -1048,7 +1072,10 @@ inline bool TryCompactLocalDictWinnersToFsst(
 
     if (hipMemsetAsync(d_new_bytes.As<uint8_t>() + total_fsst_bytes, 0, 16u, stream) != hipSuccess ||
         (use_dict_fsst &&
-         hipMemsetAsync(d_new_packed.As<uint8_t>() + new_packed_bytes_u64, 0, 16u, stream) != hipSuccess) ||
+         (hipMemsetAsync(d_new_packed.As<uint8_t>() + new_packed_bytes_u64, 0, 16u, stream) != hipSuccess ||
+          hipMemsetAsync(d_new_weights.ptr, 0,
+                         static_cast<size_t>(new_num_entries) * sizeof(uint32_t), stream) !=
+              hipSuccess)) ||
         hipMemcpyAsync(d_fsst_syms.ptr, trained.sym_table, 256u * sizeof(uint64_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(d_fsst_slens.ptr, trained.sym_len, 256u * sizeof(uint8_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(d_fsst_utf8_lens.ptr, trained.sym_utf8_len, 256u * sizeof(uint8_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
@@ -1068,6 +1095,14 @@ inline bool TryCompactLocalDictWinnersToFsst(
             d_fsst_syms.As<uint64_t>(), d_fsst_slens.As<uint8_t>(), d_entry_coff.As<uint32_t>(),
             d_entry_clen.As<uint32_t>(), d_new_bytes.As<uint8_t>(), base_code, new_num_entries,
             static_cast<uint32_t>(total_fsst_bytes), d_err);
+        if (col.d_local_weights != nullptr && total_old_entries > 0u) {
+            const uint32_t wgrid = std::min<uint32_t>(
+                4096u, std::max<uint32_t>(1u, (total_old_entries + 255u) / 256u));
+            FsstAccumWeightsKernel<<<wgrid, 256u, 0, stream>>>(
+                d_eid_to_new_code, col.d_local_weights, total_old_entries,
+                static_cast<uint32_t>(null_w), static_cast<uint32_t>(empty_w),
+                has_empty ? 1u : 0u, base_code, d_new_weights.As<uint32_t>());
+        }
         const uint64_t num_packed_words = new_packed_bytes_u64 / 4ULL;
         if (num_packed_words > 0ULL) {
             const uint32_t pgrid = std::min<uint32_t>(
@@ -1164,8 +1199,8 @@ inline bool TryCompactLocalDictWinnersToFsst(
     col.idx_count = use_dict_fsst ? static_cast<size_t>(new_num_entries) : 0u;
     col.d_bytes = d_new_bytes.Release<uint8_t>();
     col.bytes_len = static_cast<size_t>(total_fsst_bytes);
-    col.d_local_weights = nullptr;
-    col.local_weights_bytes = 0u;
+    col.d_local_weights = use_dict_fsst ? d_new_weights.Release<uint32_t>() : nullptr;
+    col.local_weights_bytes = use_dict_fsst ? b_weights : 0u;
     col.d_fsst_coffs = use_dict_fsst ? nullptr : d_fsst_coffs.Release<uint32_t>();
     col.d_fsst_clens = use_dict_fsst ? nullptr : d_fsst_clens.Release<uint32_t>();
     col.d_fsst_syms = d_fsst_syms.Release<uint64_t>();
@@ -1176,7 +1211,7 @@ inline bool TryCompactLocalDictWinnersToFsst(
     col.valid_bytes = use_dict_fsst ? 0u : b_valid;
     col.num_segs = 1u;
     col.num_fsst_segs = 1u;
-    col.total_local_entries = 0ULL;
+    col.total_local_entries = use_dict_fsst ? static_cast<uint64_t>(new_num_entries) : 0ULL;
     col.total_fsst_rows = use_dict_fsst ? 0ULL : col.total_rows;
     col.h_segs.assign(1u, new_seg);
     col.empty_rows = empty_w;

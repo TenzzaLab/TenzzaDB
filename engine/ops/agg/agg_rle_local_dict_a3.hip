@@ -238,12 +238,14 @@ struct EphemDictSegPod {
     uint64_t weights_off;
     const uint32_t *idx_buf;
     const uint8_t *seg_bytes;
+    const uint64_t *fsst_syms;
+    const uint8_t *fsst_slens;
+    uint8_t is_dict_fsst;
 };
 
 static __device__ __noinline__ void LoadEphemDictSegPodDev(
-    const tenzza::storage::internal::VarcharNativeSegDesc *d_segs, const uint32_t *d_idx,
-    const uint8_t *d_bytes, const uint32_t *d_ld_seg_ids, const uint32_t *d_ld_prefix,
-    uint32_t num_ld_segs, uint32_t pos32, EphemDictSegPod *s_seg) {
+    const tenzza::storage::internal::VNativeColView &vn, const uint32_t *d_ld_seg_ids,
+    const uint32_t *d_ld_prefix, uint32_t num_ld_segs, uint32_t pos32, EphemDictSegPod *s_seg) {
     uint32_t li = 0u;
     if (s_seg->cur_li != 0xFFFFFFFFu && s_seg->cur_li + 1u < num_ld_segs &&
         pos32 >= s_seg->end && pos32 < d_ld_prefix[s_seg->cur_li + 2u]) {
@@ -261,13 +263,19 @@ static __device__ __noinline__ void LoadEphemDictSegPodDev(
     s_seg->cur_li = li;
     s_seg->base = d_ld_prefix[li];
     s_seg->end = d_ld_prefix[li + 1u];
-    const auto &seg = d_segs[d_ld_seg_ids[li]];
+    const auto &seg = vn.d_segs[d_ld_seg_ids[li]];
     s_seg->num_entries = seg.num_entries;
     s_seg->empty_code = seg.empty_code;
     s_seg->bytes_len = seg.bytes_len;
     s_seg->weights_off = seg.weights_off;
-    s_seg->idx_buf = d_idx ? (d_idx + seg.idx_off) : nullptr;
-    s_seg->seg_bytes = d_bytes ? (d_bytes + seg.bytes_off) : nullptr;
+    s_seg->idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
+    s_seg->seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
+    const bool df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                     vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
+    s_seg->is_dict_fsst = df ? 1u : 0u;
+    const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+    s_seg->fsst_syms = df ? (vn.d_fsst_syms + fbase) : nullptr;
+    s_seg->fsst_slens = df ? (vn.d_fsst_slens + fbase) : nullptr;
 }
 
 static __device__ __noinline__ uint64_t HashLocalDictEntrySlowDev(const EphemDictSegPod *s_seg,
@@ -277,6 +285,9 @@ static __device__ __noinline__ uint64_t HashLocalDictEntrySlowDev(const EphemDic
         s_seg->seg_bytes);
     if (sp.is_null) return 0x9E3779B97F4A7C15ULL;
     if (sp.len == 0u) return 0xBF58476D1CE4E5B9ULL;
+    if (s_seg->is_dict_fsst != 0u) {
+        return tenzza::tl::FsstHashBytes64(sp.ptr, 0u, sp.len, s_seg->fsst_syms, s_seg->fsst_slens);
+    }
     return tenzza::tl::HashBytes64(sp.ptr, 0u, sp.len);
 }
 
@@ -294,6 +305,9 @@ static __device__ __noinline__ uint64_t HashLocalDictEntrySlowWithClassDev(
         return 0xBF58476D1CE4E5B9ULL;
     }
     *sp_cls_out = 0u;
+    if (s_seg->is_dict_fsst != 0u) {
+        return tenzza::tl::FsstHashBytes64(sp.ptr, 0u, sp.len, s_seg->fsst_syms, s_seg->fsst_slens);
+    }
     return tenzza::tl::HashBytes64(sp.ptr, 0u, sp.len);
 }
 
@@ -432,6 +446,9 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
         s_seg.weights_off = 0ULL;
         s_seg.idx_buf = nullptr;
         s_seg.seg_bytes = nullptr;
+        s_seg.fsst_syms = nullptr;
+        s_seg.fsst_slens = nullptr;
+        s_seg.is_dict_fsst = 0u;
         if constexpr (kUpdateCms) {
             s_hh_ctx.d_hh_hash = cms.d_hh_hash;
             s_hh_ctx.d_hh_lb = cms.d_hh_lb;
@@ -457,8 +474,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
         if (pos < reg_seg_base || pos >= reg_seg_end) {
             __syncthreads();
             if (tid == 0u) {
-                LoadEphemDictSegPodDev(vn.d_segs, vn.d_idx, vn.d_bytes, d_ld_seg_ids, d_ld_prefix,
-                                       num_ld_segs, pos, &s_seg);
+                LoadEphemDictSegPodDev(vn, d_ld_seg_ids, d_ld_prefix, num_ld_segs, pos, &s_seg);
             }
             __syncthreads();
             reg_seg_base = s_seg.base;
@@ -479,7 +495,8 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
         const uint32_t batch = (rem > kEphemHashBlockThreads) ? kEphemHashBlockThreads : rem;
         const uint32_t c0 = pos - reg_seg_base;
 
-        if (reg_idx_buf == nullptr || reg_seg_bytes == nullptr || reg_bytes_len == 0u) {
+        if (reg_idx_buf == nullptr || reg_seg_bytes == nullptr || reg_bytes_len == 0u ||
+            s_seg.is_dict_fsst != 0u) {
             if (tid < batch) {
                 const uint32_t code = c0 + tid;
                 const uint32_t eid = pos + tid;
@@ -692,11 +709,14 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
 }
 
 static __device__ __noinline__ uint32_t CountLocalDictEntryCharLenSlowDev(
-    const EphemDictSegPod *s_seg, uint32_t code) {
+    const EphemDictSegPod *s_seg, uint32_t code, const uint8_t *s_fsst_lut) {
     const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
         code, s_seg->num_entries, s_seg->empty_code, s_seg->bytes_len, s_seg->idx_buf,
         s_seg->seg_bytes);
     if (sp.is_null || sp.len == 0u) return 0u;
+    if (s_seg->is_dict_fsst != 0u) {
+        return tenzza::tl::FsstMeasureUtf8Len(sp.ptr, 0u, sp.len, s_fsst_lut);
+    }
     return CountUtf8CodepointsSwar(sp.ptr, sp.len);
 }
 
@@ -763,6 +783,7 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
     uint32_t *__restrict__ d_dict_len) {
     constexpr uint32_t kSmemTileBytes = 23552u;
     __shared__ EphemDictLenSmemBytes<kCharLen> s_bytes;
+    __shared__ uint8_t s_fsst_lut[256];
     __shared__ uint32_t s_off[kBlockThreads + 1u];
     __shared__ uint32_t s_warp_fail[kBlockThreads / 32u];
     __shared__ EphemDictSegPod s_seg;
@@ -784,6 +805,9 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
         s_seg.weights_off = 0ULL;
         s_seg.idx_buf = nullptr;
         s_seg.seg_bytes = nullptr;
+        s_seg.fsst_syms = nullptr;
+        s_seg.fsst_slens = nullptr;
+        s_seg.is_dict_fsst = 0u;
     }
     __syncthreads();
 
@@ -793,13 +817,29 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
         if (pos < reg_seg_base || pos >= reg_seg_end) {
             __syncthreads();
             if (tid == 0u) {
-                LoadEphemDictSegPodDev(vn.d_segs, vn.d_idx, vn.d_bytes, d_ld_seg_ids, d_ld_prefix,
-                                       num_ld_segs, pos, &s_seg);
+                LoadEphemDictSegPodDev(vn, d_ld_seg_ids, d_ld_prefix, num_ld_segs, pos, &s_seg);
             }
             __syncthreads();
             reg_seg_base = s_seg.base;
             reg_seg_end = s_seg.end;
             if (reg_seg_end <= pos) break;
+            if (s_seg.is_dict_fsst != 0u) {
+                for (uint32_t si = tid; si < 256u; si += kBlockThreads) {
+                    if constexpr (!kCharLen) {
+                        s_fsst_lut[si] = s_seg.fsst_slens[si];
+                    } else {
+                        const uint8_t sl = s_seg.fsst_slens[si];
+                        const uint64_t sym = s_seg.fsst_syms[si];
+                        uint8_t u8 = 0u;
+                        for (uint32_t j = 0u; j < sl; ++j) {
+                            const uint8_t b = static_cast<uint8_t>((sym >> (j << 3u)) & 0xFFu);
+                            u8 += ((b & 0xC0u) != 0x80u) ? 1u : 0u;
+                        }
+                        s_fsst_lut[si] = u8;
+                    }
+                }
+                __syncthreads();
+            }
         }
 
         const uint32_t seg_limit = (entry_end < reg_seg_end) ? entry_end : reg_seg_end;
@@ -808,7 +848,7 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
         const uint32_t c0 = pos - reg_seg_base;
 
         if (s_seg.idx_buf == nullptr || s_seg.bytes_len == 0u ||
-            (kCharLen && s_seg.seg_bytes == nullptr)) {
+            ((kCharLen || s_seg.is_dict_fsst != 0u) && s_seg.seg_bytes == nullptr)) {
             if (tid < batch) {
                 d_dict_len[pos + tid] = 0u;
             }
@@ -837,8 +877,16 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
                 if (code > 0u && code < s_seg.num_entries && code != s_seg.empty_code) {
                     const uint32_t prev_o = s_off[tid];
                     const uint32_t end_o = s_off[tid + 1u];
-                    out_len =
+                    const uint32_t raw_len =
                         (end_o >= prev_o && end_o <= s_seg.bytes_len) ? (end_o - prev_o) : 0u;
+                    if (s_seg.is_dict_fsst != 0u) {
+                        if (raw_len > 0u) {
+                            out_len = tenzza::tl::FsstMeasureLen(
+                                s_seg.seg_bytes, s_seg.bytes_len - end_o, raw_len, s_fsst_lut);
+                        }
+                    } else {
+                        out_len = raw_len;
+                    }
                 }
                 d_dict_len[pos + tid] = out_len;
             }
@@ -894,7 +942,7 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
                 if (sub_hi <= sub_lo) {
                     if (tid == 0u) {
                         d_dict_len[pos + sub_lo] =
-                            CountLocalDictEntryCharLenSlowDev(&s_seg, c0 + sub_lo);
+                            CountLocalDictEntryCharLenSlowDev(&s_seg, c0 + sub_lo, s_fsst_lut);
                     }
                     __syncthreads();
                     sub_lo += 1u;
@@ -936,7 +984,11 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
                         const uint32_t end_o = s_off[k + 1u];
                         const uint32_t len = (end_o >= prev_o) ? (end_o - prev_o) : 0u;
                         if (len > 0u) {
-                            clen = FastCountUtf8SmemSwar(s_bytes.buf, pad + (off_hi - end_o), len);
+                            clen = (s_seg.is_dict_fsst != 0u)
+                                       ? tenzza::tl::FsstMeasureUtf8Len(
+                                             s_bytes.buf, pad + (off_hi - end_o), len, s_fsst_lut)
+                                       : FastCountUtf8SmemSwar(s_bytes.buf, pad + (off_hi - end_o),
+                                                               len);
                         }
                     }
                     d_dict_len[pos + k] = clen;

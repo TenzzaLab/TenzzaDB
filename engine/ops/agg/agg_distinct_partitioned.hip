@@ -66,6 +66,31 @@ __device__ inline bool ExtractFastDistinctItem(const GaggAggDesc &ad, uint32_t r
             h64_out = SplitMix64(k0_out);
             return true;
         }
+        if (ad.val_transform == TENZZA_AGG_VAL_IDENTITY && col.is_flex_varchar == 1u &&
+            col.d_flex != nullptr && col.d_flex->flex.kind == 1 &&
+            IsSingleSegUniqueDictFsstDev(col.d_flex->flex.vn, 0u)) {
+            const auto &fc = col.d_flex->flex;
+            uint64_t er = static_cast<uint64_t>(r);
+            if (!RemapFlexStrRow(fc, er)) return false;
+            const auto &seg0 = fc.vn.d_segs[0];
+            if (er < seg0.row_start ||
+                er >= seg0.row_start + static_cast<uint64_t>(seg0.row_count)) {
+                return false;
+            }
+            uint32_t code = 0u;
+            bool is_null = true;
+            if (!TryReadVNativeLocalDictFromSeg(
+                    fc.vn, 0u, static_cast<uint32_t>(er - seg0.row_start), code, is_null) ||
+                is_null) {
+                return false;
+            }
+            k0_out = kSingleGroup
+                         ? static_cast<uint64_t>(code)
+                         : ((static_cast<uint64_t>(gid) << 32u) | static_cast<uint64_t>(code));
+            h64_out = SplitMix64(k0_out);
+            if (h64_out == 0ULL) h64_out = 1ULL;
+            return true;
+        }
         if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
             const int64_t vlen = LoadVarcharTransformedLenDevWithHint(col, r, seg_hint);
             if (vlen < 0LL) return false;
@@ -984,10 +1009,14 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
 
     const GaggDeviceCol &col = ad.val_col;
     const bool single_g = (num_groups == 1ULL);
+    const bool is_single_unique_df =
+        (col.is_flex_varchar == 1u && col.d_flex != nullptr && ad.host_vnative != nullptr &&
+         ad.host_vnative->num_segs == 1u && ad.host_vnative->h_segs.size() == 1u &&
+         ad.host_vnative->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
     int mode = -1;
     if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
         mode = 0;
-    } else if (col.is_flex_varchar == 2u) {
+    } else if (col.is_flex_varchar == 2u || is_single_unique_df) {
         mode = 0;
     } else if (col.dtype == TENZZA_DTYPE_VARCHAR) {
         mode = 3;

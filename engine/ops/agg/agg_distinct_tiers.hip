@@ -1064,7 +1064,9 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
                             ? fref.d_ephemeral_seg_dict_base[sidx]
                             : 0xFFFFFFFFu;
                     vn_is_local_dict =
-                        (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ? 1u : 0u;
+                        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && fc.vn.num_segs == 1u)
+                            ? 2u
+                            : ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ? 1u : 0u);
                     vn_bit_width = seg.bit_width;
                     vn_valid_kind = seg.valid_kind;
                     vn_num_entries = seg.num_entries;
@@ -1075,7 +1077,13 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
                                     : nullptr;
                 }
                 const uint32_t r_in_seg = static_cast<uint32_t>(r64 - vn_row_start);
-                if (vn_is_local_dict != 0u && vn_seg_base != 0xFFFFFFFFu) {
+                if (vn_is_local_dict == 2u) {
+                    if (!tenzza::tl::ValidityBitIsValid(vn_valid_kind, vn_vwords, r_in_seg)) continue;
+                    const uint32_t code =
+                        tenzza::tl::UnpackBitpackedU32(vn_packed, r_in_seg, vn_bit_width);
+                    if (code == 0u || code >= vn_num_entries) continue;
+                    val_hash = SplitMix64(static_cast<uint64_t>(code));
+                } else if (vn_is_local_dict != 0u && vn_seg_base != 0xFFFFFFFFu) {
                     if (!tenzza::tl::ValidityBitIsValid(vn_valid_kind, vn_vwords, r_in_seg)) continue;
                     const uint32_t code =
                         tenzza::tl::UnpackBitpackedU32(vn_packed, r_in_seg, vn_bit_width);
@@ -1650,6 +1658,25 @@ bool TryLookupResidentIntDomainOrd(const GaggAggDesc &agg, uint64_t &min_ord_out
     return false;
 }
 
+__global__ void DistinctCountPositiveWeightsKernel(const uint32_t *__restrict__ d_w,
+                                                   uint32_t num_entries, uint64_t *d_out) {
+    __shared__ uint64_t s_cnt[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint64_t b0 = 0ULL, b1 = 0ULL;
+    ComputeBlockRowChunk(static_cast<uint64_t>(num_entries - 1u), b0, b1);
+    uint64_t loc = 0ULL;
+    for (uint64_t i = b0 + tid; i < b1; i += kBlockThreads) {
+        if (StreamLoadU32(&d_w[i + 1ULL]) > 0u) ++loc;
+    }
+    s_cnt[tid] = loc;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_cnt[0] != 0ULL) AtomicAddU64(d_out, s_cnt[0]);
+}
+
 } // namespace
 
 int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &agg,
@@ -1680,6 +1707,17 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         agg.host_vnative->h_segs.size() == agg.host_vnative->num_segs &&
         agg.host_vnative->total_rows == num_rows) {
         const auto *vn = agg.host_vnative;
+        if (vn->num_segs == 1u && vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+            const auto &seg0 = vn->h_segs[0];
+            if (seg0.valid_kind != TENZZA_VALID_ALL_NULL && seg0.num_entries > 1u) {
+                const uint32_t g = std::min<uint32_t>(
+                    kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(seg0.num_entries - 1u)));
+                DistinctCountPositiveWeightsKernel<<<g, kBlockThreads, 0, stream>>>(
+                    vn->d_local_weights + seg0.weights_off, seg0.num_entries, d_distinct_counts_out);
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            return TENZZA_AGG_OK;
+        }
         bool all_ld = true;
         uint64_t total_entries = 0ULL;
         std::vector<uint32_t> h_ld_prefix;
@@ -2054,7 +2092,11 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         bool vnative_has_fsst = false;
         if (agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
             agg.host_vnative->h_segs.size() == agg.host_vnative->num_segs) {
-            for (uint32_t s = 0u; s < agg.host_vnative->num_segs; ++s) {
+            const bool low_ndv_single_df =
+                (agg.host_vnative->num_segs == 1u &&
+                 agg.host_vnative->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                 agg.host_vnative->h_segs[0].num_entries <= 262144u);
+            for (uint32_t s = 0u; s < agg.host_vnative->num_segs && !low_ndv_single_df; ++s) {
                 const int32_t senc = agg.host_vnative->h_segs[s].encoding;
                 if (senc == TENZZA_VNATIVE_SEG_FSST || senc == TENZZA_VNATIVE_SEG_DICT_FSST) {
                     vnative_has_fsst = true;

@@ -69,6 +69,12 @@ __device__ inline uint64_t ScalarToOrderKey(uint8_t dt, uint64_t r) {
     if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleTotalOrderKey(tenzza::runtime::semantics::BitsToDouble(r));
     return r;
 }
+__device__ inline uint64_t ScalarToMinMaxOrderKey(uint8_t dt, uint64_t r) {
+    if (tenzza::expr::IsSignedIntDType(dt)) return r ^ 0x8000000000000000ULL;
+    if (dt == TENZZA_DTYPE_F32) return tenzza::runtime::semantics::FloatSignPreservingOrderKey(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(r)));
+    if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(tenzza::runtime::semantics::BitsToDouble(r));
+    return r;
+}
 __device__ inline uint64_t OrderKeyToScalar(uint8_t dt, uint64_t k) {
     if (tenzza::expr::IsSignedIntDType(dt)) return k ^ 0x8000000000000000ULL;
     if (dt == TENZZA_DTYPE_F32) return tenzza::runtime::semantics::FloatToBits(tenzza::runtime::prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(k)));
@@ -291,10 +297,10 @@ __device__ __forceinline__ void AccumZeroMatFastOne(const ZeroMatAggSpecDev &as,
         const double add = tenzza::expr::Scalar64ToDouble(as.in_dt, sv);
         acc.val_lo = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeF64(cur + add));
     } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
-        const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+        const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
         if (k < acc.val_lo) acc.val_lo = k;
     } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
-        const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+        const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
         if (k > acc.val_lo) acc.val_lo = k;
     }
 }
@@ -355,8 +361,8 @@ __device__ inline void AccumulateZeroMatRowToSlot(const ZeroMatAggCtxDev &c, con
                                      (tenzza::expr::IsSignedIntDType(as.in_dt) && static_cast<int64_t>(sv) < 0LL) ? -1LL : 0LL);
         } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
             AtomicAddF64(&ga[a].val_lo, tenzza::expr::Scalar64ToDouble(as.in_dt, sv));
-        } else if (as.agg_op == TENZZA_AGG_OP_MIN) AtomicExtremumU64<true>(&ga[a].val_lo, ScalarToOrderKey(as.in_dt, sv));
-        else if (as.agg_op == TENZZA_AGG_OP_MAX) AtomicExtremumU64<false>(&ga[a].val_lo, ScalarToOrderKey(as.in_dt, sv));
+        } else if (as.agg_op == TENZZA_AGG_OP_MIN) AtomicExtremumU64<true>(&ga[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
+        else if (as.agg_op == TENZZA_AGG_OP_MAX) AtomicExtremumU64<false>(&ga[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
     }
 }
 
@@ -384,10 +390,10 @@ __device__ inline void AccumulateZeroMatRowLocal(const ZeroMatAggCtxDev &c, cons
             const double add = tenzza::expr::Scalar64ToDouble(as.in_dt, sv);
             reg_acc[a].val_lo = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeF64(cur + add));
         } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
-            const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+            const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
             if (k < reg_acc[a].val_lo) reg_acc[a].val_lo = k;
         } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
-            const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+            const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
             if (k > reg_acc[a].val_lo) reg_acc[a].val_lo = k;
         }
     }

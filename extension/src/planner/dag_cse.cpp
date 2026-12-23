@@ -1323,6 +1323,25 @@ void BuildNodeSigRecursive(const ExecNode &node,
         const NodeSigInfo &ch = sig_map[node.children[0].get()];
         oss << "CH=" << ch.canonical_sig << ";LIM=" << (node.has_limit ? 1 : 0) << ":"
             << node.limit_val << ";OFF=" << (node.has_offset ? 1 : 0) << ":" << node.offset_val;
+        if (!node.expressions.empty()) {
+            oss << ";E=[";
+            for (size_t i = 0u; i < node.expressions.size(); ++i) {
+                if (i > 0u) {
+                    oss << ",";
+                }
+                if (!node.expressions[i]) {
+                    oss << "<null>";
+                } else {
+                    oss << node.expressions[i]->return_type.ToString() << ":";
+                    if (!CanonicalizeExprToString(*node.expressions[i], &ch.binding_to_slot, oss,
+                                                  0)) {
+                        sig_map[&node] = info;
+                        return;
+                    }
+                }
+            }
+            oss << "]";
+        }
         info.eligible = true;
         break;
     }

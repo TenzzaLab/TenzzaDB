@@ -1417,7 +1417,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
 
     if (input.has_filter_bitmask) {
         bool need_compact = false;
-        bool has_computed_varchar = false;
+        bool has_computed_varchar = false, has_wide_varchar_out = false;
         for (size_t k = 0; !need_compact && k < num_keys; ++k) {
             if (k < dict_lifted_input_slot_for_key.size() &&
                 dict_lifted_input_slot_for_key[k] >= 0) {
@@ -1428,6 +1428,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                     need_compact = true;
                 } else if (IsComputedVarcharExpr(*node.groups[k], input) || ExprHasComputedVarcharTransform(*node.groups[k], false)) {
                     has_computed_varchar = true;
+                    if (node.groups[k]->return_type.id() == LogicalTypeId::VARCHAR) has_wide_varchar_out = true;
                 }
             }
         }
@@ -1442,6 +1443,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                             need_compact = true;
                         } else if (IsComputedVarcharExpr(*agg.children[c], input) || ExprHasComputedVarcharTransform(*agg.children[c], false)) {
                             has_computed_varchar = true;
+                            if (agg.children[c]->return_type.id() == LogicalTypeId::VARCHAR) has_wide_varchar_out = true;
                         }
                     }
                 }
@@ -1462,7 +1464,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 input.filter_surviving_count = surv;
                 have_surv = true;
             }
-            if (have_surv && surv <= 4194304ULL && surv * 4ULL < input.row_count) {
+            if (have_surv && surv <= (has_wide_varchar_out ? 4194304ULL : 16777216ULL) && surv * 4ULL < input.row_count) {
                 need_compact = true;
             }
         }

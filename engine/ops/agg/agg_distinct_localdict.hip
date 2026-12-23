@@ -28,6 +28,7 @@ __global__ void DistinctMarkLocalDictActiveKernel(
     uint64_t cur_rs = 0ULL;
     uint64_t cur_re = 0ULL;
     uint32_t cur_pfx = 0u;
+    uint32_t cur_pfx_end = 0u;
 
     uint32_t prev_eid = 0xFFFFFFFFu;
     uint64_t prev_mask = 0ULL;
@@ -77,7 +78,9 @@ __global__ void DistinctMarkLocalDictActiveKernel(
             cur_rs = vn.d_segs[s].row_start;
             cur_re = cur_rs + static_cast<uint64_t>(vn.d_segs[s].row_count);
             cur_pfx = d_ld_prefix[s];
+            cur_pfx_end = d_ld_prefix[s + 1u];
         }
+        if (cur_pfx >= cur_pfx_end) continue;
         uint32_t code = 0u;
         bool is_null = true;
         if (!TryReadVNativeLocalDictFromSeg(vn, s, row_in_seg, code, is_null) || is_null) {
@@ -249,6 +252,27 @@ __global__ void DistinctDedupLocalDictActiveKernel(
             AtomicAddU64(&d_counts_out[0], s_cnt[0]);
         }
     }
+}
+
+__global__ void DistinctPopcountBitsKernel(const uint32_t *__restrict__ d_bits, uint32_t num_words,
+                                           uint64_t *d_counts_out) {
+    __shared__ uint64_t s_cnt[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint64_t b0 = 0ULL, b1 = 0ULL;
+    ComputeBlockRowChunk(static_cast<uint64_t>(num_words), b0, b1);
+    uint64_t loc = 0ULL;
+    for (uint64_t w = b0 + tid; w < b1; w += kBlockThreads) {
+        uint32_t v = StreamLoadU32(&d_bits[w]);
+        if (w == 0ULL) v &= ~1u; // exclude code 0 (NULL) defensively
+        loc += static_cast<uint64_t>(__popc(v));
+    }
+    s_cnt[tid] = loc;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_cnt[0] != 0ULL) AtomicAddU64(d_counts_out, s_cnt[0]);
 }
 
 __global__ void DistinctAccumGmaskCountsKernel(const uint64_t *d_slot_gmask, uint64_t ht_cap,
@@ -1019,6 +1043,8 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
     }
 
     const auto *vn = agg.host_vnative;
+    const bool is_single_unique_df =
+        (vn->num_segs == 1u && vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
     uint64_t total_entries = 0ULL;
     uint64_t non_ld_rows = 0ULL;
     std::vector<uint32_t> h_ld_prefix;
@@ -1027,7 +1053,7 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
     h_ld_prefix.push_back(0u);
     for (uint32_t s = 0u; s < vn->num_segs; ++s) {
         const auto &seg = vn->h_segs[s];
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || is_single_unique_df) {
             if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
                 return TENZZA_AGG_OK;
             }
@@ -1050,7 +1076,8 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
     const uint64_t est_items =
         total_entries + (has_non_ld ? std::min<uint64_t>(non_ld_rows, 16777216ULL) : 0ULL);
     if (total_entries > 67108864ULL || est_items > 67108864ULL) return TENZZA_AGG_OK;
-    if ((total_entries + non_ld_rows) * 2ULL >= num_rows && num_rows >= 262144ULL) {
+    if (!is_single_unique_df && (total_entries + non_ld_rows) * 2ULL >= num_rows &&
+        num_rows >= 262144ULL) {
         return TENZZA_AGG_OK;
     }
 
@@ -1080,15 +1107,22 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
         std::min<uint64_t>(67108864ULL, NextPow2(std::max<uint64_t>(256ULL, est_items * 4ULL)));
     const uint64_t fixed_need = static_cast<uint64_t>(mark_bytes) + AlignUp(pfx_bytes) +
                                 AlignUp(nld_bytes) + 8192ULL;
-    while (ht_cap > 256ULL &&
-           (fixed_need + ht_cap * slot_bytes > scratch_cap ||
-            (tracker.budget_bytes > 0ULL &&
-             !tracker.CanReserve(fixed_need + ht_cap * slot_bytes)))) {
-        ht_cap >>= 1u;
-    }
-    if (fixed_need + ht_cap * slot_bytes > scratch_cap ||
-        (tracker.budget_bytes > 0ULL && !tracker.CanReserve(fixed_need + ht_cap * slot_bytes))) {
-        return TENZZA_AGG_OK;
+    if (is_single_unique_df) {
+        if (fixed_need > scratch_cap ||
+            (tracker.budget_bytes > 0ULL && !tracker.CanReserve(fixed_need))) {
+            return TENZZA_AGG_OK;
+        }
+    } else {
+        while (ht_cap > 256ULL &&
+               (fixed_need + ht_cap * slot_bytes > scratch_cap ||
+                (tracker.budget_bytes > 0ULL &&
+                 !tracker.CanReserve(fixed_need + ht_cap * slot_bytes)))) {
+            ht_cap >>= 1u;
+        }
+        if (fixed_need + ht_cap * slot_bytes > scratch_cap ||
+            (tracker.budget_bytes > 0ULL && !tracker.CanReserve(fixed_need + ht_cap * slot_bytes))) {
+            return TENZZA_AGG_OK;
+        }
     }
 
     DeviceBuf d_ld_prefix;
@@ -1123,6 +1157,34 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
             d_row_gids, num_rows, 1u, d_mark.As<uint32_t>(), nullptr);
     }
     if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+
+    // Single-segment DICT_FSST has 1-to-1 globally unique non-NULL codes [1..num_entries-1]:
+    // count active codes directly without any string hashing or hash-table deduplication!
+    if (is_single_unique_df) {
+        if (HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
+                                   static_cast<size_t>(num_groups) * sizeof(uint64_t), stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        if (total_entries > 1ULL) {
+            if (multi_g) {
+                const uint32_t agrid = std::min<uint32_t>(
+                    kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(total_entries - 1ULL)));
+                DistinctAccumGmaskCountsKernel<<<agrid, kBlockThreads, 0, stream>>>(
+                    d_mark.As<uint64_t>() + 1, total_entries - 1ULL, nullptr,
+                    static_cast<uint32_t>(num_groups), d_distinct_counts_out);
+            } else {
+                const uint32_t num_words = static_cast<uint32_t>((total_entries + 31ULL) >> 5u);
+                const uint32_t pgrid = std::min<uint32_t>(
+                    kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_words)));
+                DistinctPopcountBitsKernel<<<pgrid, kBlockThreads, 0, stream>>>(
+                    d_mark.As<uint32_t>(), num_words, d_distinct_counts_out);
+            }
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        if (!FastDistSyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        done_out = true;
+        return TENZZA_AGG_OK;
+    }
 
     if (ht_cap * slot_bytes > prof.L2PartitionTargetBytes() * 2ULL && total_entries >= 262144ULL) {
         bool part_ok = false;

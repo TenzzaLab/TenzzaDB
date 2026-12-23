@@ -26,17 +26,18 @@ namespace tenzza::string::ext {
 constexpr int32_t kDictPushdownFallback = 1; // Internal non-error sentinel: use row kernel
 
 struct DictPushdownDev {
-    uint8_t is_global_dict = 0u; // 1 = TENZZA_COL_VARCHAR_DICT, 0 = all-LOCAL_DICT TENZZA_COL_VARCHAR_NATIVE_COMP
-    uint8_t _pad[3]{};
+    uint8_t is_global_dict = 0u; // 1 = TENZZA_COL_VARCHAR_DICT, 0 = all-LOCAL_DICT/DICT_FSST VNative
+    uint8_t has_dict_fsst = 0u;
+    uint8_t _pad[2]{};
     uint32_t total_entries = 0u;
-    uint32_t seg_lo = 0u; // Inclusive segment range for LOCAL_DICT slice
-    uint32_t seg_hi = 0u; // Exclusive segment range for LOCAL_DICT slice
+    uint32_t seg_lo = 0u; // Inclusive segment range for LOCAL_DICT/DICT_FSST slice
+    uint32_t seg_hi = 0u; // Exclusive segment range for LOCAL_DICT/DICT_FSST slice
     // Global dict pointers (entry 0 == "", entries 1..num_unique)
     const uint8_t *d_dict_bytes = nullptr;
     const uint32_t *d_dict_off = nullptr;
     const uint32_t *d_dict_len = nullptr;
     const uint32_t *d_row_codes = nullptr;
-    // LocalDict pointers (entries mapped via d_seg_entry_base[seg_idx - seg_lo] + code)
+    // LocalDict / DICT_FSST pointers (entries mapped via d_seg_entry_base[seg_idx - seg_lo] + code)
     const VarcharNativeSegDesc *d_segs = nullptr;
     const uint32_t *d_seg_entry_base = nullptr; // size (seg_hi - seg_lo + 1)
     const uint32_t *d_idx = nullptr;
@@ -44,6 +45,8 @@ struct DictPushdownDev {
     const uint8_t *d_packed = nullptr;
     const uint64_t *d_valid_bits = nullptr;
     const uint32_t *d_local_weights = nullptr;
+    const uint64_t *d_fsst_syms = nullptr;
+    const uint8_t *d_fsst_slens = nullptr;
     uint64_t row_offset = 0ULL;
 };
 
@@ -66,14 +69,25 @@ struct FlatByteCursor {
     }
 };
 
+struct FsstByteCursor {
+    const uint8_t *ptr = nullptr;
+    uint32_t len = 0u;
+    const uint64_t *syms = nullptr;
+    const uint8_t *slens = nullptr;
+    ExtFsstCursor cur{};
+    __device__ __forceinline__ bool Next(uint8_t &byte) {
+        return cur.NextByte(ptr, len, syms, slens, byte);
+    }
+};
+
 inline size_t MaxDictMaterializeBytes(int32_t device_id) {
     const auto prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
     const size_t cap_by_vram =
         (prof.total_vram_bytes > 0u) ? (prof.total_vram_bytes / 32u) : (128ULL << 20);
-    return std::min<size_t>(256ULL << 20, std::max<size_t>(16ULL << 20, cap_by_vram));
+    return std::min<size_t>(384ULL << 20, std::max<size_t>(16ULL << 20, cap_by_vram));
 }
 
-// Prepares O(|dict|) dictionary pushdown for TENZZA_COL_VARCHAR_DICT or all-LOCAL_DICT VNative columns.
+// Prepares O(|dict|) dictionary pushdown for TENZZA_COL_VARCHAR_DICT or LOCAL_DICT/DICT_FSST VNative.
 // `strict_ratio_2x` requires total_entries * 2 <= eff_rows (for VARCHAR output materialization);
 // for BOOL/I64 outputs, any total_entries < eff_rows is profitable.
 inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
@@ -81,14 +95,14 @@ inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
                                     const std::shared_ptr<GpuVarcharDictCol> &vdict,
                                     uint64_t eff_rows, bool strict_ratio_2x,
                                     int32_t device_id, hipStream_t stream,
-                                    DictPushdownHost &out) {
+                                    DictPushdownHost &out, bool allow_dict_fsst = false) {
     out = DictPushdownHost(device_id);
     if (eff_rows == 0ULL) return false;
 
     auto ratio_ok = [&](uint64_t entries) -> bool {
         if (entries == 0ULL) return false;
-        if (strict_ratio_2x) return entries * 2ULL <= eff_rows && entries <= (1ULL << 24);
-        return entries < eff_rows && entries <= (1ULL << 24);
+        if (strict_ratio_2x) return entries * 2ULL <= eff_rows && entries <= (1ULL << 25);
+        return entries < eff_rows && entries <= (1ULL << 25);
     };
 
     if (src.kind == kInGlobalDict && vdict) {
@@ -119,11 +133,21 @@ inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
         }
         seg_hi = seg_lo;
         uint64_t total_entries = 0ULL;
+        bool has_df = false;
         while (seg_hi < vnative->num_segs && vnative->h_segs[seg_hi].row_start < r_end) {
             const auto &seg = vnative->h_segs[seg_hi];
-            if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) return false;
+            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                if (!allow_dict_fsst ||
+                    (seg.has_symtable != 0u &&
+                     (vnative->d_fsst_syms == nullptr || vnative->d_fsst_slens == nullptr))) {
+                    return false;
+                }
+                has_df = true;
+            } else if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                return false;
+            }
             total_entries += static_cast<uint64_t>(seg.num_entries);
-            if (total_entries > (1ULL << 24)) return false;
+            if (total_entries > (1ULL << 25)) return false;
             ++seg_hi;
         }
         if (seg_lo >= seg_hi || !ratio_ok(total_entries)) return false;
@@ -147,6 +171,7 @@ inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
             return false;
         }
         out.dev.is_global_dict = 0u;
+        out.dev.has_dict_fsst = has_df ? 1u : 0u;
         out.dev.total_entries = acc;
         out.dev.seg_lo = seg_lo;
         out.dev.seg_hi = seg_hi;
@@ -157,6 +182,8 @@ inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
         out.dev.d_packed = vnative->d_packed;
         out.dev.d_valid_bits = vnative->d_valid_bits;
         out.dev.d_local_weights = vnative->d_local_weights;
+        out.dev.d_fsst_syms = vnative->d_fsst_syms;
+        out.dev.d_fsst_slens = vnative->d_fsst_slens;
         out.dev.row_offset = src.row_offset;
         out.eligible = true;
         return true;
@@ -197,6 +224,45 @@ __device__ __forceinline__ bool ReadDictEntryDev(const DictPushdownDev &dp, uint
     if (sp.is_null) return false;
     ptr_out = sp.ptr;
     len_out = sp.len;
+    return true;
+}
+
+// Reads dictionary entry `eid` (0..total_entries-1) as raw or FSST span. Returns false iff NULL.
+__device__ __forceinline__ bool ReadDictEntrySpanDev(const DictPushdownDev &dp, uint32_t eid,
+                                                     ExtStrRowRawOrFsst &sp_out) {
+    sp_out = ExtStrRowRawOrFsst{};
+    if (dp.is_global_dict != 0u) {
+        return ReadDictEntryDev(dp, eid, sp_out.ptr, sp_out.len);
+    }
+    const uint32_t nsegs = dp.seg_hi - dp.seg_lo;
+    uint32_t lo = 0u;
+    uint32_t hi = nsegs;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (dp.d_seg_entry_base[mid] <= eid) lo = mid;
+        else hi = mid;
+    }
+    const uint32_t code = eid - dp.d_seg_entry_base[lo];
+    const VarcharNativeSegDesc seg = dp.d_segs[dp.seg_lo + lo];
+    if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
+        return false;
+    }
+    if (dp.d_local_weights != nullptr && dp.d_local_weights[seg.weights_off + code] == 0u) {
+        return false;
+    }
+    const uint8_t *seg_bytes = dp.d_bytes ? (dp.d_bytes + seg.bytes_off) : nullptr;
+    const uint32_t *seg_idx_buf = dp.d_idx ? (dp.d_idx + seg.idx_off) : nullptr;
+    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+        code, seg.num_entries, seg.empty_code, seg.bytes_len, seg_idx_buf, seg_bytes);
+    if (sp.is_null) return false;
+    sp_out.ptr = sp.ptr;
+    sp_out.len = sp.len;
+    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u && sp.len > 0u) {
+        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+        sp_out.is_fsst = true;
+        sp_out.fsst_syms = dp.d_fsst_syms + fbase;
+        sp_out.fsst_slens = dp.d_fsst_slens + fbase;
+    }
     return true;
 }
 
@@ -434,12 +500,23 @@ __global__ void DictReplaceMeasureKernel(DictPushdownDev dp, uint8_t mode,
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
          eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
+        ExtStrRowRawOrFsst sp{};
+        if (ReadDictEntrySpanDev(dp, eid, sp)) {
             uint32_t out_len = 0u;
             bool ok = true;
-            if (mode == TENZZA_REPLACE_ALL) {
+            if (sp.is_fsst) {
+                if (mode == TENZZA_REPLACE_ALL) {
+                    bool unsup = false;
+                    ok = MeasureReplaceFsstDev<false>(sp, d_from, from_len, to_len, out_len, unsup);
+                    if (unsup) ok = false;
+                } else {
+                    FsstByteCursor cur{sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, {}};
+                    ok = ReplaceLiteral<false>(cur, mode, d_from, from_len, d_to, to_len, nullptr,
+                                               out_len);
+                }
+            } else if (mode == TENZZA_REPLACE_ALL) {
+                const uint8_t *ptr = sp.ptr;
+                const uint32_t len = sp.len;
                 uint64_t acc = 0ULL;
                 if (from_len == 0u || len < from_len) {
                     acc = len;
@@ -464,7 +541,7 @@ __global__ void DictReplaceMeasureKernel(DictPushdownDev dp, uint8_t mode,
                     out_len = static_cast<uint32_t>(acc);
                 }
             } else {
-                FlatByteCursor cur{ptr, len, 0u};
+                FlatByteCursor cur{sp.ptr, sp.len, 0u};
                 ok = ReplaceLiteral<false>(cur, mode, d_from, from_len, d_to, to_len, nullptr,
                                            out_len);
             }
@@ -494,11 +571,20 @@ __global__ void DictReplaceWriteKernel(DictPushdownDev dp, uint8_t mode,
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
         if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
+        ExtStrRowRawOrFsst sp{};
+        if (!ReadDictEntrySpanDev(dp, eid, sp)) continue;
         uint8_t *dst = d_entry_bytes + d_entry_off[eid];
-        if (mode == TENZZA_REPLACE_ALL) {
+        if (sp.is_fsst) {
+            if (mode == TENZZA_REPLACE_ALL) {
+                CopyReplaceFsstDev<false>(dst, sp, d_from, from_len, d_to, to_len);
+            } else {
+                FsstByteCursor cur{sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, {}};
+                uint32_t written = 0u;
+                (void)ReplaceLiteral<true>(cur, mode, d_from, from_len, d_to, to_len, dst, written);
+            }
+        } else if (mode == TENZZA_REPLACE_ALL) {
+            const uint8_t *ptr = sp.ptr;
+            const uint32_t len = sp.len;
             if (from_len == 0u || len < from_len) {
                 if (len > 0u) CopyBytesSimple(dst, ptr, len);
             } else {
@@ -518,7 +604,7 @@ __global__ void DictReplaceWriteKernel(DictPushdownDev dp, uint8_t mode,
                 if (pos < len) CopyBytesSimple(dst + out_p, ptr + pos, len - pos);
             }
         } else {
-            FlatByteCursor cur{ptr, len, 0u};
+            FlatByteCursor cur{sp.ptr, sp.len, 0u};
             uint32_t written = 0u;
             (void)ReplaceLiteral<true>(cur, mode, d_from, from_len, d_to, to_len, dst, written);
         }
@@ -538,12 +624,18 @@ __global__ void DictSplitPartMeasureKernel(DictPushdownDev dp,
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
          eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
+        ExtStrRowRawOrFsst sp{};
         uint32_t rel = 0u;
         uint32_t olen = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            ComputeSplitPartSpanDev(ptr, len, d_delim, delim_len, part_idx, rel, olen);
+        if (ReadDictEntrySpanDev(dp, eid, sp)) {
+            if (sp.is_fsst) {
+                bool unsup = false;
+                bool ovf = false;
+                ComputeSplitPartFsstDev<false>(sp, d_delim, delim_len, part_idx, rel, olen, unsup,
+                                               ovf);
+            } else {
+                ComputeSplitPartSpanDev(sp.ptr, sp.len, d_delim, delim_len, part_idx, rel, olen);
+            }
         }
         d_entry_rel[eid] = rel;
         d_entry_len[eid] = olen;
@@ -562,10 +654,15 @@ __global__ void DictSplitPartWriteKernel(DictPushdownDev dp,
          eid += gridDim.x * kBlockThreads) {
         const uint32_t olen = d_entry_len[eid];
         if (olen == 0u) continue;
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
-        CopyBytesSimple(d_entry_bytes + d_entry_off[eid], ptr + d_entry_rel[eid], olen);
+        ExtStrRowRawOrFsst sp{};
+        if (!ReadDictEntrySpanDev(dp, eid, sp)) continue;
+        uint8_t *dst = d_entry_bytes + d_entry_off[eid];
+        if (sp.is_fsst) {
+            ExtFsstDecodeSliceTo(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, d_entry_rel[eid],
+                                 olen, dst);
+        } else {
+            CopyBytesSimple(dst, sp.ptr + d_entry_rel[eid], olen);
+        }
     }
 }
 
@@ -583,10 +680,11 @@ __global__ void DictConstConcatMeasureKernel(DictPushdownDev dp, uint32_t pfx_le
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
          eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            const uint64_t acc = static_cast<uint64_t>(pfx_len) + len + sfx_len;
+        ExtStrRowRawOrFsst sp{};
+        if (ReadDictEntrySpanDev(dp, eid, sp)) {
+            const uint64_t slen =
+                sp.is_fsst ? ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens) : sp.len;
+            const uint64_t acc = static_cast<uint64_t>(pfx_len) + slen + sfx_len;
             if (acc > kMaxU32) {
                 d_entry_err[eid] = kHybridErrOvf;
                 d_entry_len[eid] = 0u;
@@ -614,18 +712,16 @@ __global__ void DictConstConcatWriteKernel(DictPushdownDev dp,
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
         if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
+        ExtStrRowRawOrFsst sp{};
+        if (!ReadDictEntrySpanDev(dp, eid, sp)) continue;
         uint8_t *dst = d_entry_bytes + d_entry_off[eid];
         uint32_t wp = 0u;
         if (pfx_len > 0u) {
             CopyBytesSimple(dst + wp, d_pfx, pfx_len);
             wp += pfx_len;
         }
-        if (len > 0u) {
-            CopyBytesSimple(dst + wp, ptr, len);
-            wp += len;
+        if (sp.len > 0u) {
+            wp += CopyExtStrRowSpanDev(sp, dst + wp);
         }
         if (sfx_len > 0u) {
             CopyBytesSimple(dst + wp, d_sfx, sfx_len);
@@ -746,11 +842,15 @@ inline int32_t TryRunDictReplaceSplitHost(const ExtStrInputDev &src,
     unsigned long long h_etotal = 0ULL;
     StreamSyncGuard guard(stream);
 
-    if (!PrepareDictPushdownHost(src, vnative, vdict, rows, true, device_id, stream, dph)) {
+    const bool replace = (op_mode != TENZZA_SPLIT_PART);
+    const bool allow_df =
+        (!replace && arg1_len <= kFsstStreamMatchMax) ||
+        (replace && (op_mode != TENZZA_REPLACE_ALL || arg1_len <= kFsstStreamMatchMax));
+    if (!PrepareDictPushdownHost(src, vnative, vdict, rows, true, device_id, stream, dph,
+                                 allow_df)) {
         return kDictPushdownFallback;
     }
     guard.dirty = true;
-    const bool replace = (op_mode != TENZZA_SPLIT_PART);
     const uint32_t n_ent = dph.dev.total_entries;
     if ((arg1_len > 0u && !b_arg1.Alloc(arg1_len)) ||
         (replace && arg2_len > 0u && !b_arg2.Alloc(arg2_len)) ||
@@ -862,7 +962,7 @@ inline int32_t TryRunDictSingleColConcatHost(
     StreamSyncGuard guard(stream);
 
     if (!PrepareDictPushdownHost(h_inputs[di], vnatives[di], vdicts[di], total_rows, true,
-                                 device_id, stream, dph)) {
+                                 device_id, stream, dph, true)) {
         return kDictPushdownFallback;
     }
     guard.dirty = true;

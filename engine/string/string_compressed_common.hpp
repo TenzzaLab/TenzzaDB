@@ -1359,6 +1359,7 @@ struct ScopedDeviceBuf {
 struct LocalDictEligibility {
     bool eligible = false;
     bool has_any_local_dict = false;
+    bool has_any_dict_fsst = false;
     bool weights_dense = true;
     bool has_all_null_local_dict = false;
     uint64_t extra_all_null_rows = 0ULL;
@@ -1369,8 +1370,15 @@ inline LocalDictEligibility CheckAllLocalDictEligibility(const GpuVarcharNativeC
     uint64_t expected_w_off = 0ULL;
     for (uint32_t s = 0u; s < col.num_segs; ++s) {
         const auto &seg = col.h_segs[s];
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+            seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
             out.has_any_local_dict = true;
+            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                out.has_any_dict_fsst = true;
+                if (!seg.has_symtable || !col.d_fsst_syms || !col.d_fsst_slens) {
+                    return out;
+                }
+            }
             if (seg.valid_kind == TENZZA_VALID_ALL_NULL) out.has_all_null_local_dict = true;
             if (static_cast<uint64_t>(seg.num_entries) > col.total_local_entries ||
                 seg.weights_off > col.total_local_entries - static_cast<uint64_t>(seg.num_entries)) {
@@ -1397,6 +1405,7 @@ struct LocalDictPredPlan {
     uint32_t swar_needle_len = 0u;
     std::vector<SegTile> dict_swar_t;
     std::vector<SegTile> dict_et;
+    std::vector<SegTile> dict_fsst_et;
 };
 
 // ---------------------------------------------------------------------------

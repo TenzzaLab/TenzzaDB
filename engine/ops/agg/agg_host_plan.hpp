@@ -194,7 +194,8 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
                                 const uint32_t *d_selected_gids_or_null, bool use_welford_soa,
                                 TenzzaAggResultDesc *result, ScratchBudgetTracker &tracker,
                                 const uint32_t *d_extra_overflow_or_null = nullptr,
-                                const InlineKeyMaterializeView *inline_keys_or_null = nullptr);
+                                const InlineKeyMaterializeView *inline_keys_or_null = nullptr,
+                                int32_t skip_key_idx = -1);
 
 int32_t GatherSingleColumnByRowIds(hipStream_t stream, uint8_t *h_meta, const GaggDeviceCol &src,
                                    const uint32_t *d_row_ids, uint64_t out_count,

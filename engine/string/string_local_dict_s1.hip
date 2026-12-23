@@ -473,6 +473,972 @@ __global__ void LocalDictSliceAggKernel(NativeS1View v, const SegTile *__restric
 }
 
 __launch_bounds__(256)
+__global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                       uint32_t num_tiles, int32_t xform_op_kind,
+                                       SliceParamsDev sp_desc, uint8_t filter_neq_empty,
+                                       const uint8_t *__restrict__ d_epred, uint32_t cms_mask,
+                                       uint32_t cms_thresh, uint32_t *__restrict__ d_cms,
+                                       uint64_t *__restrict__ d_entry_h64,
+                                       uint32_t *__restrict__ d_entry_span) {
+    constexpr uint32_t kPass1SmemBytes = kBlockThreads * kDfPass1FastBytes;
+    alignas(16) __shared__ uint8_t s_dec[kPass1SmemBytes];
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    __shared__ uint64_t s_has_nl[4];
+    __shared__ uint16_t s_long_slot[kBlockThreads];
+    __shared__ uint16_t s_long_len[kBlockThreads];
+    __shared__ uint32_t s_long_off[kBlockThreads];
+    __shared__ uint32_t s_long_cnt;
+    __shared__ uint32_t s_long_end;
+    __shared__ uint32_t s_cms_bkt[kCmsSmemSlots];
+    __shared__ uint32_t s_cms_w[kCmsSmemSlots];
+
+    const uint32_t tid = threadIdx.x;
+    if (tid < kCmsSmemSlots) {
+        s_cms_bkt[tid] = kCmsEmpty32;
+        s_cms_w[tid] = 0u;
+    }
+    __syncthreads();
+
+    auto cms_add = [&](uint32_t bkt, uint32_t w) {
+        const uint32_t w_add = (w >= cms_thresh) ? cms_thresh : w;
+        const uint32_t cs = (bkt ^ (bkt >> 7u)) & kCmsSmemMask;
+        uint32_t cur = VolatileLoadU32(&s_cms_bkt[cs]);
+        if (cur == kCmsEmpty32) {
+            const uint32_t prev = atomicCAS(&s_cms_bkt[cs], kCmsEmpty32, bkt);
+            cur = (prev == kCmsEmpty32) ? bkt : prev;
+        }
+        if (cur == bkt) {
+            if (VolatileLoadU32(&s_cms_w[cs]) < cms_thresh) {
+                atomicAdd(&s_cms_w[cs], w_add);
+            }
+        } else if (VolatileLoadU32(&d_cms[bkt]) < cms_thresh) {
+            atomicAdd(&d_cms[bkt], w_add);
+        }
+    };
+
+    auto record_slice_h = [&](uint32_t eid, uint32_t w, uint64_t h, uint32_t rel_off,
+                              uint32_t key_len) {
+        const uint32_t h0 =
+            (static_cast<uint32_t>(h) ^ static_cast<uint32_t>(h >> 32u)) & cms_mask;
+        cms_add(h0, w);
+        if (d_entry_h64 != nullptr && d_entry_span != nullptr) {
+            StreamStoreU64(&d_entry_h64[eid], h);
+            const uint32_t packed =
+                (rel_off < kCmsSpanMaxRelOff && key_len <= kCmsSpanMaxLen)
+                    ? ((rel_off << 16u) | key_len)
+                    : kCmsSpanRecompute;
+            StreamStoreU32(&d_entry_span[eid], packed);
+        }
+    };
+
+    auto record_slice = [&](uint32_t eid, uint32_t w, const uint8_t *key_ptr, uint32_t rel_off,
+                            uint32_t key_len) {
+        record_slice_h(eid, w, HashBytes64(key_ptr, key_len), rel_off, key_len);
+    };
+
+    uint8_t *const my_dec = s_dec + tid * kDfPass1FastBytes;
+
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable);
+        const bool has_nl_tbl = (is_df && v.d_fsst_has_nl != nullptr);
+        if (is_df) {
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            s_sym[tid] = v.d_fsst_syms[fbase + tid];
+            s_slen[tid] = v.d_fsst_slens[fbase + tid];
+            if (has_nl_tbl && tid < 4u) {
+                s_has_nl[tid] = v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tid];
+            }
+        }
+        __syncthreads();
+
+        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
+        const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
+        const uint32_t *weights = v.d_local_weights + seg.weights_off;
+        const uint8_t *seg_epred = d_epred ? (d_epred + seg.weights_off) : nullptr;
+        const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
+
+        if (seg_all_null) {
+            if (d_entry_span != nullptr) {
+                for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+                    const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + tile.start + k;
+                    StreamStoreU32(&d_entry_span[eid], kCmsSpanNull);
+                }
+            }
+            __syncthreads();
+            continue;
+        }
+
+        const bool try_host_early =
+            (is_df && has_nl_tbl && xform_op_kind == TENZZA_STR_OP_HOST_EXTRACT &&
+             sp_desc.cap_use_stop_set == 0u);
+        const bool seg_has_nl_sym =
+            has_nl_tbl && ((s_has_nl[0] | s_has_nl[1] | s_has_nl[2] | s_has_nl[3]) != 0ULL);
+
+        for (uint32_t c_off = 0u; c_off < tile.count; c_off += kBlockThreads) {
+            const uint32_t c0 = tile.start + c_off;
+            const uint32_t batch =
+                (tile.count - c_off > kBlockThreads) ? kBlockThreads : (tile.count - c_off);
+
+            uint8_t my_long = 0u;
+            if (tid < batch) {
+                const uint32_t code = c0 + tid;
+                const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
+                const uint32_t w = (code < seg.num_entries) ? StreamLoadU32(&weights[code]) : 0u;
+                if (code == 0u || code >= seg.num_entries) {
+                    if (d_entry_span != nullptr && code < seg.num_entries) {
+                        StreamStoreU32(&d_entry_span[eid], kCmsSpanNull);
+                    }
+                } else if (w == 0u || (seg_epred != nullptr && seg_epred[code] == 0u)) {
+                    if (d_entry_span != nullptr) StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
+                } else {
+                    const auto sp = VarcharNativeReadLocalDictEntry(
+                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                    if (sp.is_null != 0u) {
+                        if (d_entry_span != nullptr) {
+                            StreamStoreU32(&d_entry_span[eid], kCmsSpanNull);
+                        }
+                    } else if (sp.len == 0u || sp.ptr == nullptr) {
+                        if (filter_neq_empty != 0u) {
+                            if (d_entry_span != nullptr) {
+                                StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
+                            }
+                        } else {
+                            record_slice(eid, w, nullptr, 0u, 0u);
+                        }
+                    } else if (!is_df) {
+                        uint32_t rel_off = 0u, key_len = 0u;
+                        FlatTransformSlice(xform_op_kind, sp.ptr, sp.len, sp_desc, rel_off,
+                                           key_len);
+                        record_slice(eid, w, (key_len > 0u) ? (sp.ptr + rel_off) : nullptr, rel_off,
+                                     key_len);
+                    } else {
+                        uint32_t rel_off = 0u, key_len = 0u, h_dlen = 0u;
+                        uint64_t h_fast = 0ULL;
+                        if (try_host_early &&
+                            FsstHostExtractAndHash(sp.ptr, sp.len, s_sym, s_slen, s_has_nl,
+                                                   seg_has_nl_sym, sp_desc, my_dec,
+                                                   kDfPass1FastBytes, rel_off, key_len, h_fast,
+                                                   h_dlen)) {
+                            if (filter_neq_empty != 0u && h_dlen == 0u) {
+                                if (d_entry_span != nullptr) {
+                                    StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
+                                }
+                            } else {
+                                record_slice_h(eid, w, h_fast, rel_off, key_len);
+                            }
+                        } else {
+                            uint32_t dlen = 0u;
+                            if (FsstDecodePrefixCapped(sp.ptr, sp.len, s_sym, s_slen, my_dec,
+                                                       kDfPass1FastBytes, dlen)) {
+                                if (filter_neq_empty != 0u && dlen == 0u) {
+                                    if (d_entry_span != nullptr) {
+                                        StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
+                                    }
+                                } else {
+                                    if (dlen > 0u) {
+                                        FlatTransformSlice(xform_op_kind, my_dec, dlen, sp_desc,
+                                                           rel_off, key_len);
+                                    }
+                                    record_slice(eid, w,
+                                                 (key_len > 0u) ? (my_dec + rel_off) : nullptr,
+                                                 rel_off, key_len);
+                                }
+                            } else {
+                                my_long = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (__syncthreads_or(my_long != 0u)) {
+                if (tid == 0u) s_long_cnt = 0u;
+                __syncthreads();
+                if (my_long != 0u) {
+                    const uint32_t li = atomicAdd(&s_long_cnt, 1u);
+                    s_long_slot[li] = static_cast<uint16_t>(tid);
+                }
+                __syncthreads();
+                const uint32_t n_long = s_long_cnt;
+                if (tid < n_long) {
+                    const uint32_t code = c0 + static_cast<uint32_t>(s_long_slot[tid]);
+                    const auto sp = VarcharNativeReadLocalDictEntry(
+                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                    const uint32_t dlen = FsstMeasureLen(
+                        seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_slen);
+                    if (dlen > kDfColdSmemDecBytes) {
+                        const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
+                        if (d_entry_span != nullptr) {
+                            StreamStoreU32(&d_entry_span[eid], kCmsSpanUnsupported);
+                        }
+                        s_long_len[tid] = 0xFFFFu;
+                    } else {
+                        s_long_len[tid] = static_cast<uint16_t>(dlen);
+                    }
+                }
+                __syncthreads();
+                uint32_t done = 0u;
+                while (done < n_long) {
+                    if (tid == 0u) {
+                        uint32_t used = 0u;
+                        uint32_t end = done;
+                        while (end < n_long) {
+                            const uint16_t L = s_long_len[end];
+                            if (L == 0xFFFFu) {
+                                s_long_off[end] = 0xFFFFFFFFu;
+                                ++end;
+                                continue;
+                            }
+                            const uint32_t aligned_L = (static_cast<uint32_t>(L) + 3u) & ~3u;
+                            if (used > 0u && used + aligned_L > kPass1SmemBytes) break;
+                            s_long_off[end] = used;
+                            used += aligned_L;
+                            ++end;
+                        }
+                        s_long_end = end;
+                    }
+                    __syncthreads();
+                    const uint32_t end = s_long_end;
+                    const uint32_t sub_i = done + tid;
+                    if (sub_i < end) {
+                        const uint32_t boff = s_long_off[sub_i];
+                        if (boff != 0xFFFFFFFFu) {
+                            const uint32_t code = c0 + static_cast<uint32_t>(s_long_slot[sub_i]);
+                            const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
+                            const uint32_t w = StreamLoadU32(&weights[code]);
+                            const uint32_t dlen = static_cast<uint32_t>(s_long_len[sub_i]);
+                            const auto sp = VarcharNativeReadLocalDictEntry(
+                                code, seg.num_entries, seg.empty_code, seg.bytes_len, idx,
+                                seg_bytes);
+                            if (dlen > 0u) {
+                                (void)FsstDecompressTo(seg_bytes,
+                                                       static_cast<uint32_t>(sp.ptr - seg_bytes),
+                                                       sp.len, s_sym, s_slen, s_dec + boff, 0u);
+                            }
+                            if (filter_neq_empty != 0u && dlen == 0u) {
+                                if (d_entry_span != nullptr) {
+                                    StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
+                                }
+                            } else {
+                                uint32_t rel_off = 0u, key_len = 0u;
+                                if (dlen > 0u) {
+                                    FlatTransformSlice(xform_op_kind, s_dec + boff, dlen, sp_desc,
+                                                       rel_off, key_len);
+                                }
+                                record_slice(eid, w,
+                                             (key_len > 0u) ? (s_dec + boff + rel_off) : nullptr,
+                                             rel_off, key_len);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    done = end;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < kCmsSmemSlots) {
+        const uint32_t bkt = s_cms_bkt[tid];
+        const uint32_t w = s_cms_w[tid];
+        if (bkt != kCmsEmpty32 && w != 0u && VolatileLoadU32(&d_cms[bkt]) < cms_thresh) {
+            atomicAdd(&d_cms[bkt], (w >= cms_thresh) ? cms_thresh : w);
+        }
+    }
+}
+
+template <int SumLenMode, bool WantMin, bool WantMax>
+__launch_bounds__(256)
+__global__ void DictFsstSliceAggKernel(
+    NativeS1View v, const SegTile *__restrict__ tiles, uint32_t num_tiles, int32_t xform_op_kind,
+    SliceParamsDev sp_desc, uint8_t filter_neq_empty, const uint8_t *__restrict__ d_epred,
+    uint64_t extra_all_null_rows, uint32_t ht_cap, uint64_t *__restrict__ d_ht_slice,
+    uint64_t *__restrict__ d_ht_counts, uint64_t *__restrict__ d_ht_sum_len,
+    uint64_t *__restrict__ d_ht_min_src, uint64_t *__restrict__ d_ht_min_pref,
+    uint64_t *__restrict__ d_ht_max_src, uint64_t *__restrict__ d_ht_max_pref,
+    uint32_t *__restrict__ d_overflow, const uint32_t *__restrict__ d_cms, uint32_t cms_mask,
+    uint32_t cms_thresh, const uint64_t *__restrict__ d_entry_h64,
+    const uint32_t *__restrict__ d_entry_span) {
+    constexpr uint32_t kAggSmemBytes = kBlockThreads * kDfAggTailStride;
+    alignas(16) __shared__ uint8_t s_dec[kAggSmemBytes];
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    __shared__ uint8_t s_utf8[256];
+    __shared__ uint16_t s_long_slot[kBlockThreads];
+    __shared__ uint16_t s_long_len[kBlockThreads];
+    __shared__ uint32_t s_long_off[kBlockThreads];
+    __shared__ uint32_t s_long_cnt;
+    __shared__ uint32_t s_long_end;
+    __shared__ uint64_t s_desc[kDfAggSmemCombSlots];
+    __shared__ uint64_t s_k0[kDfAggSmemCombSlots];
+    __shared__ uint64_t s_k1[kDfAggSmemCombSlots];
+    __shared__ uint64_t s_cnt[kDfAggSmemCombSlots];
+    __shared__ uint32_t s_gslot[kDfAggSmemCombSlots];
+    __shared__ uint32_t s_stage_gslot[kDfAggSmemCombSlots];
+    __shared__ uint32_t s_abort;
+    using SumSmemT = std::conditional_t<SumLenMode != 0, DfAggSmemSum, AggSmemEmpty>;
+    using MinSmemT = std::conditional_t<WantMin, DfAggSmemMinMax, AggSmemEmpty>;
+    using MaxSmemT = std::conditional_t<WantMax, DfAggSmemMinMax, AggSmemEmpty>;
+    __shared__ SumSmemT s_sum_st;
+    __shared__ MinSmemT s_min_st;
+    __shared__ MaxSmemT s_max_st;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t ht_mask = ht_cap - 1u;
+    const bool use_cache = (d_cms != nullptr && d_entry_h64 != nullptr && d_entry_span != nullptr);
+    uint64_t loc_null_w = 0ULL;
+    if (blockIdx.x == 0u && tid == 0u && extra_all_null_rows > 0ULL && filter_neq_empty == 0u &&
+        d_epred == nullptr) {
+        loc_null_w = extra_all_null_rows;
+    }
+
+    if (tid < kDfAggSmemCombSlots) {
+        s_gslot[tid] = kAggSmemEmptySlot;
+        s_stage_gslot[tid] = kAggSmemEmptySlot;
+        s_cnt[tid] = 0ULL;
+        if constexpr (SumLenMode != 0) s_sum_st.sum[tid] = 0ULL;
+        if constexpr (WantMin) {
+            s_min_st.src[tid] = kEmptySliceDesc;
+            s_min_st.pref0[tid] = 0xFFFFFFFFFFFFFFFFULL;
+            s_min_st.pref1[tid] = 0xFFFFFFFFFFFFFFFFULL;
+            s_min_st.pref2[tid] = 0xFFFFFFFFFFFFFFFFULL;
+            s_min_st.pref3[tid] = 0xFFFFFFFFFFFFFFFFULL;
+            s_min_st.dirty[tid] = 0u;
+        }
+        if constexpr (WantMax) {
+            s_max_st.src[tid] = kEmptySliceDesc;
+            s_max_st.pref0[tid] = 0ULL;
+            s_max_st.pref1[tid] = 0ULL;
+            s_max_st.pref2[tid] = 0ULL;
+            s_max_st.pref3[tid] = 0ULL;
+            s_max_st.dirty[tid] = 0u;
+        }
+    }
+    if (tid == 0u) s_abort = 0u;
+    __syncthreads();
+
+    auto sync_publish = [&](bool evict_cold, uint32_t cur_seg_idx) {
+        if (tid < kDfAggSmemCombSlots) {
+            if (evict_cold && s_gslot[tid] != kAggSmemEmptySlot && s_cnt[tid] == 0ULL) {
+                s_gslot[tid] = kAggSmemEmptySlot;
+            }
+            const uint32_t st = s_stage_gslot[tid];
+            if (st != kAggSmemEmptySlot) {
+                s_gslot[tid] = st;
+                s_stage_gslot[tid] = kAggSmemEmptySlot;
+            }
+            if constexpr (WantMin) {
+                if (s_min_st.dirty[tid] != 0u) {
+                    const uint64_t d = s_min_st.src[tid];
+                    if (d != kEmptySliceDesc) {
+                        uint64_t p0 = 0ULL, p1 = 0ULL, p2 = 0ULL, p3 = 0ULL;
+                        DfSrcReadBe256Prefix(v, d, cur_seg_idx, s_sym, s_slen, p0, p1, p2, p3);
+                        s_min_st.pref0[tid] = p0;
+                        s_min_st.pref1[tid] = p1;
+                        s_min_st.pref2[tid] = p2;
+                        s_min_st.pref3[tid] = p3;
+                    }
+                    s_min_st.dirty[tid] = 0u;
+                }
+            }
+            if constexpr (WantMax) {
+                if (s_max_st.dirty[tid] != 0u) {
+                    const uint64_t d = s_max_st.src[tid];
+                    if (d != kEmptySliceDesc) {
+                        uint64_t p0 = 0ULL, p1 = 0ULL, p2 = 0ULL, p3 = 0ULL;
+                        DfSrcReadBe256Prefix(v, d, cur_seg_idx, s_sym, s_slen, p0, p1, p2, p3);
+                        s_max_st.pref0[tid] = p0;
+                        s_max_st.pref1[tid] = p1;
+                        s_max_st.pref2[tid] = p2;
+                        s_max_st.pref3[tid] = p3;
+                    }
+                    s_max_st.dirty[tid] = 0u;
+                }
+            }
+        }
+    };
+
+    auto accumulate_entry = [&](uint32_t eid, uint32_t cur_seg_idx, const uint8_t *full_src_ptr,
+                                uint32_t src_len, uint32_t ulen, uint64_t k0, uint64_t k1,
+                                const uint8_t *key_tail_ptr, uint32_t rel_off, uint32_t key_len,
+                                uint64_t h, uint64_t src_pref0, uint64_t src_pref1,
+                                uint64_t src_pref2, uint64_t src_pref3, uint32_t w,
+                                bool check_cms_here) {
+        if (check_cms_here && d_cms != nullptr) {
+            const uint32_t h0 =
+                (static_cast<uint32_t>(h) ^ static_cast<uint32_t>(h >> 32u)) & cms_mask;
+            if (ReadOnlyLoadU32(&d_cms[h0]) < cms_thresh) return;
+        }
+        if (eid > kDfMaxEid || rel_off > kDfMaxSliceField || key_len > kDfMaxSliceField) {
+            atomicOr(d_overflow, 2u);
+            return;
+        }
+        const uint64_t key_desc = PackDfSliceDesc(eid, rel_off, key_len);
+
+        const uint32_t c = static_cast<uint32_t>(h) & kDfAggSmemCombMask;
+        const uint32_t gs = s_gslot[c];
+        bool smem_hit = false;
+        uint32_t gslot = 0u;
+        if (gs < ht_cap) {
+            const uint64_t ex_desc = s_desc[c];
+            if (UnpackDfKeyLen(ex_desc) == key_len && s_k0[c] == k0 && s_k1[c] == k1 &&
+                (key_len <= 16u ||
+                 DfSliceEqualsFlat(v, ex_desc, key_tail_ptr, key_len - 16u, 16u, cur_seg_idx,
+                                   s_sym, s_slen))) {
+                smem_hit = true;
+                gslot = gs;
+            }
+        }
+
+        if (smem_hit) {
+            AtomicAddU64(&s_cnt[c], static_cast<uint64_t>(w));
+            if constexpr (SumLenMode == 1) {
+                const uint64_t add_len = static_cast<uint64_t>(ulen) * static_cast<uint64_t>(w);
+                if (add_len > 0ULL) AtomicAddU64(&s_sum_st.sum[c], add_len);
+            } else if constexpr (SumLenMode == 2) {
+                const uint64_t add_len = static_cast<uint64_t>(src_len) * static_cast<uint64_t>(w);
+                if (add_len > 0ULL) AtomicAddU64(&s_sum_st.sum[c], add_len);
+            }
+            if constexpr (WantMin || WantMax) {
+                const uint64_t src_desc = PackDfSrcDesc(eid, src_len);
+                if constexpr (WantMin) {
+                    if (ComparePref256(src_pref0, src_pref1, src_pref2, src_pref3,
+                                       s_min_st.pref0[c], s_min_st.pref1[c], s_min_st.pref2[c],
+                                       s_min_st.pref3[c]) <= 0 &&
+                        src_pref0 <= ReadOnlyLoadU64(&d_ht_min_pref[gslot])) {
+                        if (DfAtomicMinMaxSrcSmem<true>(&s_min_st.src[c], src_desc, src_pref0,
+                                                        src_pref1, v, full_src_ptr, src_len,
+                                                        cur_seg_idx, s_sym, s_slen)) {
+                            atomicExch(&s_min_st.dirty[c], 1u);
+                        }
+                    }
+                }
+                if constexpr (WantMax) {
+                    if (ComparePref256(src_pref0, src_pref1, src_pref2, src_pref3,
+                                       s_max_st.pref0[c], s_max_st.pref1[c], s_max_st.pref2[c],
+                                       s_max_st.pref3[c]) >= 0 &&
+                        src_pref0 >= ReadOnlyLoadU64(&d_ht_max_pref[gslot])) {
+                        if (DfAtomicMinMaxSrcSmem<false>(&s_max_st.src[c], src_desc, src_pref0,
+                                                         src_pref1, v, full_src_ptr, src_len,
+                                                         cur_seg_idx, s_sym, s_slen)) {
+                            atomicExch(&s_max_st.dirty[c], 1u);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        uint32_t slot = static_cast<uint32_t>(h) & ht_mask;
+        bool found = false;
+        constexpr uint32_t kMaxProbe = 256u;
+        for (uint32_t probe = 0u; probe < kMaxProbe; ++probe) {
+            uint64_t existing = AtomicLoadU64(&d_ht_slice[slot]);
+            if (existing == kEmptySliceDesc) {
+                const uint64_t prev =
+                    AtomicCasU64(&d_ht_slice[slot], kEmptySliceDesc, key_desc);
+                if (prev == kEmptySliceDesc) {
+                    found = true;
+                    break;
+                }
+                existing = prev;
+            }
+            if (existing == key_desc) {
+                found = true;
+                break;
+            }
+            if (UnpackDfKeyLen(existing) == key_len &&
+                (key_len == 0u ||
+                 DfSliceEqualsK16Tail(v, existing, k0, k1, key_tail_ptr, key_len, cur_seg_idx,
+                                      s_sym, s_slen))) {
+                found = true;
+                break;
+            }
+            slot = (slot + 1u) & ht_mask;
+        }
+        if (!found) {
+            atomicOr(d_overflow, 1u);
+            return;
+        }
+        gslot = slot;
+        if (gs == kAggSmemEmptySlot &&
+            atomicCAS(&s_stage_gslot[c], kAggSmemEmptySlot, gslot) == kAggSmemEmptySlot) {
+            s_desc[c] = key_desc;
+            s_k0[c] = k0;
+            s_k1[c] = k1;
+        }
+        AtomicAddU64(&d_ht_counts[gslot], static_cast<uint64_t>(w));
+        if constexpr (SumLenMode == 1) {
+            const uint64_t add_len = static_cast<uint64_t>(ulen) * static_cast<uint64_t>(w);
+            if (add_len > 0ULL) AtomicAddU64(&d_ht_sum_len[gslot], add_len);
+        } else if constexpr (SumLenMode == 2) {
+            const uint64_t add_len = static_cast<uint64_t>(src_len) * static_cast<uint64_t>(w);
+            if (add_len > 0ULL) AtomicAddU64(&d_ht_sum_len[gslot], add_len);
+        }
+        if constexpr (WantMin || WantMax) {
+            const uint64_t src_desc = PackDfSrcDesc(eid, src_len);
+            if constexpr (WantMin) {
+                DfAtomicMinMaxSrcFlat<true>(&d_ht_min_src[gslot], &d_ht_min_pref[gslot], src_desc,
+                                            src_pref0, src_pref1, v, full_src_ptr, src_len,
+                                            cur_seg_idx, s_sym, s_slen);
+            }
+            if constexpr (WantMax) {
+                DfAtomicMinMaxSrcFlat<false>(&d_ht_max_src[gslot], &d_ht_max_pref[gslot], src_desc,
+                                             src_pref0, src_pref1, v, full_src_ptr, src_len,
+                                             cur_seg_idx, s_sym, s_slen);
+            }
+        }
+    };
+
+    auto process_full_flat = [&](uint32_t eid, uint32_t cur_seg_idx, const uint8_t *src_ptr,
+                                 uint32_t src_len, uint32_t w) {
+        uint32_t rel_off = 0u, key_len = 0u;
+        if (src_len > 0u) {
+            FlatTransformSlice(xform_op_kind, src_ptr, src_len, sp_desc, rel_off, key_len);
+        }
+        const uint8_t *key_ptr = (key_len > 0u) ? (src_ptr + rel_off) : nullptr;
+        const uint64_t h = HashBytes64(key_ptr, key_len);
+        const uint32_t ulen =
+            (SumLenMode == 1 && src_len > 0u) ? CountUtf8Swar(src_ptr, src_len) : 0u;
+        const uint64_t p0 = (WantMin || WantMax) ? ReadBe64Prefix(src_ptr, src_len) : 0ULL;
+        const uint64_t p1 = ((WantMin || WantMax) && src_len > 8u)
+                                ? ReadBe64Prefix(src_ptr + 8u, src_len - 8u)
+                                : 0ULL;
+        const uint64_t p2 = ((WantMin || WantMax) && src_len > 16u)
+                                ? ReadBe64Prefix(src_ptr + 16u, src_len - 16u)
+                                : 0ULL;
+        const uint64_t p3 = ((WantMin || WantMax) && src_len > 24u)
+                                ? ReadBe64Prefix(src_ptr + 24u, src_len - 24u)
+                                : 0ULL;
+        uint64_t k0 = 0ULL, k1 = 0ULL;
+        ReadKeyPrefix16(key_ptr, key_len, k0, k1);
+        const uint8_t *ktail = (key_len > 16u) ? (key_ptr + 16u) : nullptr;
+        accumulate_entry(eid, cur_seg_idx, src_ptr, src_len, ulen, k0, k1, ktail, rel_off, key_len,
+                         h, p0, p1, p2, p3, w, true);
+    };
+
+    uint8_t *const my_ktail = s_dec + tid * kDfAggTailStride;
+
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        if (tid == 0u) {
+            s_abort = (*reinterpret_cast<const volatile uint32_t *>(d_overflow) != 0u) ? 1u : 0u;
+        }
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable);
+        const bool has_utf8_lut = (is_df && v.d_fsst_utf8_lens != nullptr);
+        if (is_df) {
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            s_sym[tid] = v.d_fsst_syms[fbase + tid];
+            s_slen[tid] = v.d_fsst_slens[fbase + tid];
+            if constexpr (SumLenMode == 1) {
+                if (has_utf8_lut) s_utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
+            }
+        }
+        __syncthreads();
+        if (s_abort != 0u) break;
+        sync_publish(t != blockIdx.x, is_df ? tile.seg_idx : 0xFFFFFFFFu);
+        __syncthreads();
+
+        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
+        const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
+        const uint32_t *weights = v.d_local_weights + seg.weights_off;
+        const uint8_t *seg_epred = d_epred ? (d_epred + seg.weights_off) : nullptr;
+        const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
+        const uint32_t cur_seg_arg = is_df ? tile.seg_idx : 0xFFFFFFFFu;
+
+        if (seg_all_null) {
+            if (filter_neq_empty == 0u && seg_epred == nullptr) {
+                for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+                    loc_null_w += static_cast<uint64_t>(StreamLoadU32(&weights[tile.start + k]));
+                }
+            }
+            __syncthreads();
+            continue;
+        }
+
+        for (uint32_t c_off = 0u; c_off < tile.count; c_off += kBlockThreads) {
+            const uint32_t c0 = tile.start + c_off;
+            const uint32_t batch =
+                (tile.count - c_off > kBlockThreads) ? kBlockThreads : (tile.count - c_off);
+
+            if (c_off > 0u) {
+                if (tid == 0u && *reinterpret_cast<const volatile uint32_t *>(d_overflow) != 0u) {
+                    s_abort = 1u;
+                }
+                sync_publish(false, cur_seg_arg);
+                __syncthreads();
+                if (s_abort != 0u) break;
+            }
+
+            uint8_t my_long = 0u;
+            if (tid < batch) {
+                const uint32_t code = c0 + tid;
+                const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
+                const uint32_t w = (code < seg.num_entries) ? StreamLoadU32(&weights[code]) : 0u;
+                if (code == 0u || code >= seg.num_entries) {
+                    if (w > 0u && filter_neq_empty == 0u && seg_epred == nullptr) {
+                        loc_null_w += static_cast<uint64_t>(w);
+                    }
+                } else if (w > 0u && (seg_epred == nullptr || seg_epred[code] != 0u)) {
+                    bool pass_cms = true;
+                    bool have_cached = false;
+                    uint64_t cached_h = 0ULL;
+                    uint32_t cached_rel = 0u, cached_klen = 0u;
+                    if (use_cache) {
+                        const uint32_t sp_code = StreamLoadU32(&d_entry_span[eid]);
+                        if (sp_code == kCmsSpanSkip) {
+                            pass_cms = false;
+                        } else if (sp_code == kCmsSpanNull) {
+                            if (filter_neq_empty == 0u && seg_epred == nullptr) {
+                                loc_null_w += static_cast<uint64_t>(w);
+                            }
+                            pass_cms = false;
+                        } else if (sp_code == kCmsSpanUnsupported) {
+                            atomicOr(d_overflow, 2u);
+                            pass_cms = false;
+                        } else if (sp_code != kCmsSpanRecompute) {
+                            cached_h = StreamLoadU64(&d_entry_h64[eid]);
+                            const uint32_t h0 =
+                                (static_cast<uint32_t>(cached_h) ^
+                                 static_cast<uint32_t>(cached_h >> 32u)) &
+                                cms_mask;
+                            if (ReadOnlyLoadU32(&d_cms[h0]) < cms_thresh) {
+                                pass_cms = false;
+                            } else {
+                                cached_rel = sp_code >> 16u;
+                                cached_klen = sp_code & 0xFFFFu;
+                                have_cached = true;
+                            }
+                        }
+                    }
+                    if (pass_cms) {
+                        const auto sp = VarcharNativeReadLocalDictEntry(
+                            code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                        if (sp.is_null != 0u) {
+                            if (filter_neq_empty == 0u && seg_epred == nullptr) {
+                                loc_null_w += static_cast<uint64_t>(w);
+                            }
+                        } else if (sp.len == 0u || sp.ptr == nullptr) {
+                            if (filter_neq_empty == 0u) {
+                                process_full_flat(eid, cur_seg_arg, nullptr, 0u, w);
+                            }
+                        } else if (!is_df) {
+                            if (have_cached) {
+                                const uint32_t ulen =
+                                    (SumLenMode == 1) ? CountUtf8Swar(sp.ptr, sp.len) : 0u;
+                                const uint64_t p0 =
+                                    (WantMin || WantMax) ? ReadBe64Prefix(sp.ptr, sp.len) : 0ULL;
+                                const uint64_t p1 = ((WantMin || WantMax) && sp.len > 8u)
+                                                        ? ReadBe64Prefix(sp.ptr + 8u, sp.len - 8u)
+                                                        : 0ULL;
+                                const uint64_t p2 = ((WantMin || WantMax) && sp.len > 16u)
+                                                        ? ReadBe64Prefix(sp.ptr + 16u, sp.len - 16u)
+                                                        : 0ULL;
+                                const uint64_t p3 = ((WantMin || WantMax) && sp.len > 24u)
+                                                        ? ReadBe64Prefix(sp.ptr + 24u, sp.len - 24u)
+                                                        : 0ULL;
+                                const uint8_t *kp =
+                                    (cached_klen > 0u) ? (sp.ptr + cached_rel) : nullptr;
+                                uint64_t k0 = 0ULL, k1 = 0ULL;
+                                ReadKeyPrefix16(kp, cached_klen, k0, k1);
+                                const uint8_t *ktail = (cached_klen > 16u) ? (kp + 16u) : nullptr;
+                                accumulate_entry(eid, cur_seg_arg, sp.ptr, sp.len, ulen, k0, k1,
+                                                 ktail, cached_rel, cached_klen, cached_h, p0, p1,
+                                                 p2, p3, w, false);
+                            } else {
+                                process_full_flat(eid, cur_seg_arg, sp.ptr, sp.len, w);
+                            }
+                        } else if (have_cached && cached_klen <= kDfAggFastMaxKeyLen &&
+                                   (SumLenMode != 1 || has_utf8_lut)) {
+                            uint32_t dlen = 0u, ulen = 0u, i = 0u;
+                            uint64_t p0 = 0ULL, p1 = 0ULL, p2 = 0ULL, p3 = 0ULL;
+                            uint64_t k0 = 0ULL, k1 = 0ULL;
+                            const uint32_t k_beg = cached_rel;
+                            const uint32_t k_end = cached_rel + cached_klen;
+                            const uint32_t pref_lim = (WantMin || WantMax) ? 32u : 0u;
+                            const uint32_t byte_lim = (k_end > pref_lim) ? k_end : pref_lim;
+
+                            while (i < sp.len && dlen < byte_lim) {
+                                const uint8_t c = sp.ptr[i];
+                                if (c == 255u) {
+                                    if (i + 1u >= sp.len) break;
+                                    const uint8_t lit = sp.ptr[i + 1u];
+                                    if constexpr (WantMin || WantMax) {
+                                        if (dlen < 32u) {
+                                            const uint64_t bv = static_cast<uint64_t>(lit);
+                                            const uint32_t sh = 56u - ((dlen & 7u) << 3u);
+                                            if (dlen < 8u) p0 |= bv << sh;
+                                            else if (dlen < 16u) p1 |= bv << sh;
+                                            else if (dlen < 24u) p2 |= bv << sh;
+                                            else p3 |= bv << sh;
+                                        }
+                                    }
+                                    if (dlen >= k_beg && dlen < k_end) {
+                                        const uint32_t kp = dlen - k_beg;
+                                        if (kp < 8u) k0 |= static_cast<uint64_t>(lit) << (kp << 3u);
+                                        else if (kp < 16u) {
+                                            k1 |= static_cast<uint64_t>(lit) << ((kp - 8u) << 3u);
+                                        } else {
+                                            my_ktail[kp - 16u] = lit;
+                                        }
+                                    }
+                                    ++dlen;
+                                    if constexpr (SumLenMode == 1) {
+                                        if ((lit & 0xC0u) != 0x80u) ++ulen;
+                                    }
+                                    i += 2u;
+                                } else {
+                                    const uint32_t L = static_cast<uint32_t>(s_slen[c]);
+                                    if constexpr (SumLenMode == 1) {
+                                        ulen += static_cast<uint32_t>(s_utf8[c]);
+                                    }
+                                    const bool can_skip_sym =
+                                        (!WantMin && !WantMax) ? (dlen + L <= k_beg)
+                                                               : (dlen >= 32u && dlen + L <= k_beg);
+                                    if (can_skip_sym) {
+                                        dlen += L;
+                                    } else {
+                                        uint64_t sym = s_sym[c];
+                                        for (uint32_t b = 0u; b < L; ++b) {
+                                            const uint8_t ch = static_cast<uint8_t>(sym & 0xFFu);
+                                            sym >>= 8u;
+                                            if constexpr (WantMin || WantMax) {
+                                                if (dlen < 32u) {
+                                                    const uint64_t bv = static_cast<uint64_t>(ch);
+                                                    const uint32_t sh = 56u - ((dlen & 7u) << 3u);
+                                                    if (dlen < 8u) p0 |= bv << sh;
+                                                    else if (dlen < 16u) p1 |= bv << sh;
+                                                    else if (dlen < 24u) p2 |= bv << sh;
+                                                    else p3 |= bv << sh;
+                                                }
+                                            }
+                                            if (dlen >= k_beg && dlen < k_end) {
+                                                const uint32_t kp = dlen - k_beg;
+                                                if (kp < 8u) {
+                                                    k0 |= static_cast<uint64_t>(ch) << (kp << 3u);
+                                                } else if (kp < 16u) {
+                                                    k1 |= static_cast<uint64_t>(ch)
+                                                          << ((kp - 8u) << 3u);
+                                                } else {
+                                                    my_ktail[kp - 16u] = ch;
+                                                }
+                                            }
+                                            ++dlen;
+                                        }
+                                    }
+                                    ++i;
+                                }
+                            }
+                            if constexpr (SumLenMode != 0 || WantMin || WantMax) {
+                                while (i < sp.len) {
+                                    const uint8_t c = sp.ptr[i];
+                                    if (c == 255u) {
+                                        if (i + 1u >= sp.len) break;
+                                        ++dlen;
+                                        if constexpr (SumLenMode == 1) {
+                                            if ((sp.ptr[i + 1u] & 0xC0u) != 0x80u) ++ulen;
+                                        }
+                                        i += 2u;
+                                    } else {
+                                        dlen += static_cast<uint32_t>(s_slen[c]);
+                                        if constexpr (SumLenMode == 1) {
+                                            ulen += static_cast<uint32_t>(s_utf8[c]);
+                                        }
+                                        ++i;
+                                    }
+                                }
+                            }
+                            if (!(filter_neq_empty != 0u && dlen == 0u)) {
+                                accumulate_entry(eid, cur_seg_arg, nullptr, dlen, ulen, k0, k1,
+                                                 (cached_klen > 16u) ? my_ktail : nullptr,
+                                                 cached_rel, cached_klen, cached_h, p0, p1, p2, p3,
+                                                 w, false);
+                            }
+                        } else {
+                            my_long = 1u;
+                        }
+                    }
+                }
+            }
+
+            if (__syncthreads_or(my_long != 0u)) {
+                if (tid == 0u) s_long_cnt = 0u;
+                __syncthreads();
+                if (my_long != 0u) {
+                    const uint32_t li = atomicAdd(&s_long_cnt, 1u);
+                    s_long_slot[li] = static_cast<uint16_t>(tid);
+                }
+                __syncthreads();
+                const uint32_t n_long = s_long_cnt;
+                if (tid < n_long) {
+                    const uint32_t code = c0 + static_cast<uint32_t>(s_long_slot[tid]);
+                    const auto sp = VarcharNativeReadLocalDictEntry(
+                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                    const uint32_t dlen = FsstMeasureLen(
+                        seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_slen);
+                    if (dlen > kDfColdSmemDecBytes) {
+                        atomicOr(d_overflow, 2u);
+                        s_long_len[tid] = 0xFFFFu;
+                    } else {
+                        s_long_len[tid] = static_cast<uint16_t>(dlen);
+                    }
+                }
+                __syncthreads();
+                uint32_t done = 0u;
+                while (done < n_long) {
+                    if (tid == 0u) {
+                        uint32_t used = 0u;
+                        uint32_t end = done;
+                        while (end < n_long) {
+                            const uint16_t L = s_long_len[end];
+                            if (L == 0xFFFFu) {
+                                s_long_off[end] = 0xFFFFFFFFu;
+                                ++end;
+                                continue;
+                            }
+                            const uint32_t aligned_L = (static_cast<uint32_t>(L) + 3u) & ~3u;
+                            if (used > 0u && used + aligned_L > kAggSmemBytes) break;
+                            s_long_off[end] = used;
+                            used += aligned_L;
+                            ++end;
+                        }
+                        s_long_end = end;
+                    }
+                    __syncthreads();
+                    const uint32_t end = s_long_end;
+                    const uint32_t sub_i = done + tid;
+                    if (sub_i < end) {
+                        const uint32_t boff = s_long_off[sub_i];
+                        if (boff != 0xFFFFFFFFu) {
+                            const uint32_t code = c0 + static_cast<uint32_t>(s_long_slot[sub_i]);
+                            const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
+                            const uint32_t w = StreamLoadU32(&weights[code]);
+                            const uint32_t dlen = static_cast<uint32_t>(s_long_len[sub_i]);
+                            const auto sp = VarcharNativeReadLocalDictEntry(
+                                code, seg.num_entries, seg.empty_code, seg.bytes_len, idx,
+                                seg_bytes);
+                            if (dlen > 0u) {
+                                (void)FsstDecompressTo(seg_bytes,
+                                                       static_cast<uint32_t>(sp.ptr - seg_bytes),
+                                                       sp.len, s_sym, s_slen, s_dec + boff, 0u);
+                            }
+                            if (!(filter_neq_empty != 0u && dlen == 0u)) {
+                                process_full_flat(eid, cur_seg_arg,
+                                                  (dlen > 0u) ? (s_dec + boff) : nullptr, dlen, w);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    done = end;
+                }
+            }
+            if (s_abort != 0u) break;
+        }
+        __syncthreads();
+        if (s_abort != 0u) break;
+    }
+
+    __syncthreads();
+    if (s_abort == 0u) {
+        if (tid < kDfAggSmemCombSlots) {
+            const uint32_t gs = s_gslot[tid];
+            const uint64_t cnt = s_cnt[tid];
+            if (gs < ht_cap && cnt > 0ULL) {
+                AtomicAddU64(&d_ht_counts[gs], cnt);
+                if constexpr (SumLenMode != 0) {
+                    const uint64_t sl = s_sum_st.sum[tid];
+                    if (sl > 0ULL) AtomicAddU64(&d_ht_sum_len[gs], sl);
+                }
+                if constexpr (WantMin) {
+                    const uint64_t md = s_min_st.src[tid];
+                    if (md != kEmptySliceDesc) {
+                        uint64_t p0 = 0ULL, p1 = 0ULL, p2 = 0ULL, p3 = 0ULL;
+                        DfSrcReadBe256Prefix(v, md, 0xFFFFFFFFu, nullptr, nullptr, p0, p1, p2, p3);
+                        DfAtomicMinMaxSrcByDesc<true>(&d_ht_min_src[gs], &d_ht_min_pref[gs], md,
+                                                      p0, v);
+                    }
+                }
+                if constexpr (WantMax) {
+                    const uint64_t xd = s_max_st.src[tid];
+                    if (xd != kEmptySliceDesc) {
+                        uint64_t p0 = 0ULL, p1 = 0ULL, p2 = 0ULL, p3 = 0ULL;
+                        DfSrcReadBe256Prefix(v, xd, 0xFFFFFFFFu, nullptr, nullptr, p0, p1, p2, p3);
+                        DfAtomicMinMaxSrcByDesc<false>(&d_ht_max_src[gs], &d_ht_max_pref[gs], xd,
+                                                       p0, v);
+                    }
+                }
+            }
+        }
+        if (loc_null_w > 0ULL) AtomicAddU64(&d_ht_counts[ht_cap], loc_null_w);
+    }
+}
+
+__global__ void DictFsstCopyGroupSlicesKernel(NativeS1View v,
+                                              const uint32_t *__restrict__ d_surv_slots,
+                                              uint64_t num_groups, uint32_t ht_cap,
+                                              uint8_t check_key_slot,
+                                              const uint64_t *__restrict__ d_ht_desc,
+                                              uint32_t *__restrict__ dst_offsets,
+                                              uint32_t total_bytes, uint8_t *__restrict__ dst_chars) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        dst_offsets[num_groups] = total_bytes;
+    }
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         g < num_groups; g += stride) {
+        const uint32_t s = d_surv_slots[g];
+        if (check_key_slot != 0u && s >= ht_cap) continue;
+        const uint64_t desc = d_ht_desc[s];
+        if (desc == kEmptySliceDesc) continue;
+        const uint32_t len = check_key_slot ? UnpackDfKeyLen(desc) : UnpackDfSrcLen(desc);
+        if (len == 0u) continue;
+        const uint32_t eid = check_key_slot ? UnpackDfEid(desc) : UnpackDfSrcEid(desc);
+        const uint32_t rel = check_key_slot ? UnpackDfRelOff(desc) : 0u;
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const auto sp = ReadDfEntryByEid(v, eid, 0xFFFFFFFFu, nullptr, nullptr, sym, slen);
+        if (sp.is_null != 0u || sp.ptr == nullptr) continue;
+        uint8_t *dp = dst_chars + dst_offsets[g];
+        if (sp.is_fsst == 0u) {
+            for (uint32_t i = 0u; i < len; ++i) dp[i] = sp.ptr[rel + i];
+        } else if (rel == 0u && !check_key_slot) {
+            (void)FsstDecompressTo(sp.ptr, 0u, sp.len, sym, slen, dp, 0u);
+        } else {
+            uint32_t dec_pos = 0u;
+            uint32_t out_pos = 0u;
+            for (uint32_t i = 0u; i < sp.len && out_pos < len;) {
+                const uint8_t c = sp.ptr[i];
+                if (c == 255u) {
+                    if (i + 1u >= sp.len) break;
+                    if (dec_pos >= rel) dp[out_pos++] = sp.ptr[i + 1u];
+                    ++dec_pos;
+                    i += 2u;
+                } else {
+                    const uint32_t L = static_cast<uint32_t>(slen[c]);
+                    if (dec_pos + L <= rel) {
+                        dec_pos += L;
+                    } else {
+                        uint64_t w = sym[c];
+                        for (uint32_t b = 0u; b < L && out_pos < len; ++b) {
+                            if (dec_pos >= rel) dp[out_pos++] = static_cast<uint8_t>(w & 0xFFu);
+                            w >>= 8u;
+                            ++dec_pos;
+                        }
+                    }
+                    ++i;
+                }
+            }
+        }
+    }
+}
+
+template <bool kDictFsst = false>
+__launch_bounds__(256)
 __global__ void CompactSurvivingSlotsKernel(uint32_t ht_cap, uint64_t min_group_count,
                                             const uint32_t *__restrict__ d_overflow,
                                             const uint64_t *__restrict__ d_ht_counts,
@@ -527,18 +1493,21 @@ __global__ void CompactSurvivingSlotsKernel(uint32_t ht_cap, uint64_t min_group_
             } else {
                 const uint64_t kdesc = d_ht_slice[s];
                 if (kdesc != kEmptySliceDesc) {
-                    loc_key_bytes += static_cast<uint64_t>(UnpackSliceLen(kdesc));
+                    loc_key_bytes += static_cast<uint64_t>(
+                        kDictFsst ? UnpackDfKeyLen(kdesc) : UnpackSliceLen(kdesc));
                 }
                 if (d_ht_min_src) {
                     const uint64_t mdesc = d_ht_min_src[s];
                     if (mdesc != kEmptySliceDesc) {
-                        loc_min_bytes += static_cast<uint64_t>(UnpackSliceLen(mdesc));
+                        loc_min_bytes += static_cast<uint64_t>(
+                            kDictFsst ? UnpackDfSrcLen(mdesc) : UnpackSliceLen(mdesc));
                     }
                 }
                 if (d_ht_max_src) {
                     const uint64_t xdesc = d_ht_max_src[s];
                     if (xdesc != kEmptySliceDesc) {
-                        loc_max_bytes += static_cast<uint64_t>(UnpackSliceLen(xdesc));
+                        loc_max_bytes += static_cast<uint64_t>(
+                            kDictFsst ? UnpackDfSrcLen(xdesc) : UnpackSliceLen(xdesc));
                     }
                 }
             }
@@ -560,6 +1529,7 @@ __global__ void CompactSurvivingSlotsKernel(uint32_t ht_cap, uint64_t min_group_
     }
 }
 
+template <bool kDictFsst = false>
 __launch_bounds__(256)
 __global__ void GatherGroupMetaKernel(const uint32_t *__restrict__ d_surv_slots, uint64_t num_groups,
                                       uint32_t ht_cap, const uint64_t *__restrict__ d_ht_counts,
@@ -580,17 +1550,26 @@ __global__ void GatherGroupMetaKernel(const uint32_t *__restrict__ d_surv_slots,
         if (d_out_sum_len) d_out_sum_len[g] = d_ht_sum_len[s];
         if (s < ht_cap) {
             const uint64_t kdesc = d_ht_slice[s];
-            d_key_lens[g] = (kdesc != kEmptySliceDesc) ? UnpackSliceLen(kdesc) : 0u;
+            d_key_lens[g] =
+                (kdesc != kEmptySliceDesc)
+                    ? (kDictFsst ? UnpackDfKeyLen(kdesc) : UnpackSliceLen(kdesc))
+                    : 0u;
         } else {
             d_key_lens[g] = 0u;
         }
         if (d_min_lens) {
             const uint64_t mdesc = d_ht_min_src[s];
-            d_min_lens[g] = (mdesc != kEmptySliceDesc) ? UnpackSliceLen(mdesc) : 0u;
+            d_min_lens[g] =
+                (mdesc != kEmptySliceDesc)
+                    ? (kDictFsst ? UnpackDfSrcLen(mdesc) : UnpackSliceLen(mdesc))
+                    : 0u;
         }
         if (d_max_lens) {
             const uint64_t xdesc = d_ht_max_src[s];
-            d_max_lens[g] = (xdesc != kEmptySliceDesc) ? UnpackSliceLen(xdesc) : 0u;
+            d_max_lens[g] =
+                (xdesc != kEmptySliceDesc)
+                    ? (kDictFsst ? UnpackDfSrcLen(xdesc) : UnpackSliceLen(xdesc))
+                    : 0u;
         }
     }
 }
@@ -745,6 +1724,10 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
                                    TenzzaColumnView *out_min_col_or_null,
                                    TenzzaColumnView *out_max_col_or_null, int32_t device_id) {
     if (col.bytes_len > kSliceOffMask) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    if (elig.has_any_dict_fsst &&
+        (!elig.weights_dense || col.total_local_entries > static_cast<uint64_t>(kDfMaxEid))) {
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    }
     if (col.total_rows == 0ULL) return TENZZA_STRING_OK;
 
     const bool want_sum_utf8 = ((spec->agg_flags & TENZZA_LD_AGG_FLAG_SUM_LEN_UTF8) != 0u) &&
@@ -776,7 +1759,10 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
     agg_tiles.reserve(static_cast<size_t>(total_dict / kSliceAggEntryTile) + col.num_segs + 16u);
     for (uint32_t s = 0u; s < col.num_segs; ++s) {
         const auto &seg = col.h_segs[s];
-        if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) continue;
+        if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT &&
+            seg.encoding != TENZZA_VNATIVE_SEG_DICT_FSST) {
+            continue;
+        }
         if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
             active_local_entries += static_cast<uint64_t>(seg.num_entries);
         }
@@ -828,7 +1814,9 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
                  (pred_plan.dict_swar_t.empty() ||
                   AddAligned(need_out, pred_plan.dict_swar_t.size(), sizeof(SegTile))) &&
                  (pred_plan.dict_et.empty() ||
-                  AddAligned(need_out, pred_plan.dict_et.size(), sizeof(SegTile)))));
+                  AddAligned(need_out, pred_plan.dict_et.size(), sizeof(SegTile))) &&
+                 (pred_plan.dict_fsst_et.empty() ||
+                  AddAligned(need_out, pred_plan.dict_fsst_et.size(), sizeof(SegTile)))));
     };
 
     uint32_t ht_cap = use_cms ? std::min<uint32_t>(full_ht_cap, kCmsCompactHtCap) : full_ht_cap;
@@ -915,12 +1903,25 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
 
     const uint32_t agg_grid = std::min<uint32_t>(TileGrid(agg_tiles.size()), 2048u);
     const uint32_t cms_grid = std::min<uint32_t>(TileGrid(agg_tiles.size()), 2048u);
+    const bool use_dict_fsst_path = elig.has_any_dict_fsst;
     if (use_cms) {
-        const int32_t cms_rc = LaunchLocalDictSliceCmsPass1Async(
-            use_cms_cache, cms_grid, nv, d_agg_tiles, static_cast<uint32_t>(agg_tiles.size()),
-            spec->xform_op_kind, sp_desc, filter_neq_empty ? 1u : 0u, d_epred, cms_buckets,
-            cms_mask, cms_thresh, d_cms, d_entry_h64, d_entry_span, stream);
-        if (cms_rc != TENZZA_STRING_OK) return cms_rc;
+        if (use_dict_fsst_path) {
+            if (HipFail(hipMemsetAsync(d_cms, 0, static_cast<size_t>(cms_buckets) * sizeof(uint32_t),
+                                       stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            DictFsstCmsPass1Kernel<<<cms_grid, kBlockThreads, 0, stream>>>(
+                nv, d_agg_tiles, static_cast<uint32_t>(agg_tiles.size()), spec->xform_op_kind,
+                sp_desc, filter_neq_empty ? 1u : 0u, d_epred, cms_mask, cms_thresh, d_cms,
+                d_entry_h64, d_entry_span);
+            if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        } else {
+            const int32_t cms_rc = LaunchLocalDictSliceCmsPass1Async(
+                use_cms_cache, cms_grid, nv, d_agg_tiles, static_cast<uint32_t>(agg_tiles.size()),
+                spec->xform_op_kind, sp_desc, filter_neq_empty ? 1u : 0u, d_epred, cms_buckets,
+                cms_mask, cms_thresh, d_cms, d_entry_h64, d_entry_span, stream);
+            if (cms_rc != TENZZA_STRING_OK) return cms_rc;
+        }
     }
 
     struct HostCompactOut {
@@ -974,7 +1975,33 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
 
-        if (use_cms_cache) {
+        if (use_dict_fsst_path) {
+            auto launch_df_agg = [&](auto sum_tag, auto min_tag, auto max_tag) {
+                constexpr int kSumMode = decltype(sum_tag)::value;
+                constexpr bool kMin = decltype(min_tag)::value;
+                constexpr bool kMax = decltype(max_tag)::value;
+                DictFsstSliceAggKernel<kSumMode, kMin, kMax>
+                    <<<agg_grid, kBlockThreads, 0, stream>>>(
+                        nv, d_agg_tiles, static_cast<uint32_t>(agg_tiles.size()),
+                        spec->xform_op_kind, sp_desc, filter_neq_empty ? 1u : 0u, d_epred,
+                        elig.extra_all_null_rows, ht_cap, d_ht_slice, d_ht_counts, d_ht_sum_len,
+                        d_ht_min_src, d_ht_min_pref, d_ht_max_src, d_ht_max_pref, d_overflow, d_cms,
+                        cms_mask, cms_thresh, use_cms_cache ? d_entry_h64 : nullptr,
+                        use_cms_cache ? d_entry_span : nullptr);
+            };
+            auto dispatch_df_mm = [&](auto sum_tag) {
+                if (want_min) {
+                    if (want_max) launch_df_agg(sum_tag, std::true_type{}, std::true_type{});
+                    else launch_df_agg(sum_tag, std::true_type{}, std::false_type{});
+                } else {
+                    if (want_max) launch_df_agg(sum_tag, std::false_type{}, std::true_type{});
+                    else launch_df_agg(sum_tag, std::false_type{}, std::false_type{});
+                }
+            };
+            if (sum_len_mode == 1) dispatch_df_mm(std::integral_constant<int, 1>{});
+            else if (sum_len_mode == 2) dispatch_df_mm(std::integral_constant<int, 2>{});
+            else dispatch_df_mm(std::integral_constant<int, 0>{});
+        } else if (use_cms_cache) {
             LaunchLocalDictSliceAggFromCmsCacheAsync(
                 sum_len_mode, want_min, want_max, cms_grid, nv, d_agg_tiles,
                 static_cast<uint32_t>(agg_tiles.size()), spec->xform_op_kind, sp_desc,
@@ -1011,9 +2038,15 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
 
         const uint32_t cmp_grid =
             std::max<uint32_t>(1u, std::min<uint32_t>(512u, GridBlocksFor(ht_slots_plus1)));
-        CompactSurvivingSlotsKernel<<<cmp_grid, kBlockThreads, 0, stream>>>(
-            ht_cap, spec->min_group_count, d_overflow, d_ht_counts, d_ht_slice, d_ht_min_src,
-            d_ht_max_src, d_surv_slots, d_meta);
+        if (use_dict_fsst_path) {
+            CompactSurvivingSlotsKernel<true><<<cmp_grid, kBlockThreads, 0, stream>>>(
+                ht_cap, spec->min_group_count, d_overflow, d_ht_counts, d_ht_slice, d_ht_min_src,
+                d_ht_max_src, d_surv_slots, d_meta);
+        } else {
+            CompactSurvivingSlotsKernel<false><<<cmp_grid, kBlockThreads, 0, stream>>>(
+                ht_cap, spec->min_group_count, d_overflow, d_ht_counts, d_ht_slice, d_ht_min_src,
+                d_ht_max_src, d_surv_slots, d_meta);
+        }
 
         *h_out = HostCompactOut{};
         if (HipFail(hipGetLastError()) ||
@@ -1088,11 +2121,19 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
 
     guard.dirty = true;
     const uint32_t g_grid = GridBlocksFor(G);
-    GatherGroupMetaKernel<<<g_grid, kBlockThreads, 0, stream>>>(
-        d_surv_slots, G, ht_cap, d_ht_counts, d_ht_sum_len, d_ht_slice, d_ht_min_src, d_ht_max_src,
-        static_cast<uint64_t *>(b_counts.ptr), static_cast<uint64_t *>(b_sum_len.ptr),
-        static_cast<uint32_t *>(b_key_len.ptr), static_cast<uint32_t *>(b_min_len.ptr),
-        static_cast<uint32_t *>(b_max_len.ptr));
+    if (use_dict_fsst_path) {
+        GatherGroupMetaKernel<true><<<g_grid, kBlockThreads, 0, stream>>>(
+            d_surv_slots, G, ht_cap, d_ht_counts, d_ht_sum_len, d_ht_slice, d_ht_min_src,
+            d_ht_max_src, static_cast<uint64_t *>(b_counts.ptr),
+            static_cast<uint64_t *>(b_sum_len.ptr), static_cast<uint32_t *>(b_key_len.ptr),
+            static_cast<uint32_t *>(b_min_len.ptr), static_cast<uint32_t *>(b_max_len.ptr));
+    } else {
+        GatherGroupMetaKernel<false><<<g_grid, kBlockThreads, 0, stream>>>(
+            d_surv_slots, G, ht_cap, d_ht_counts, d_ht_sum_len, d_ht_slice, d_ht_min_src,
+            d_ht_max_src, static_cast<uint64_t *>(b_counts.ptr),
+            static_cast<uint64_t *>(b_sum_len.ptr), static_cast<uint32_t *>(b_key_len.ptr),
+            static_cast<uint32_t *>(b_min_len.ptr), static_cast<uint32_t *>(b_max_len.ptr));
+    }
 
     if (has_null_group) {
         PackGroupValidBitsKernel<<<GridBlocksFor((G + 63ULL) >> 6u), kBlockThreads, 0, stream>>>(
@@ -1116,9 +2157,15 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
                                                 static_cast<size_t>(G), stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
-        CopyGroupSlicesKernel<<<g_grid, kBlockThreads, 0, stream>>>(
-            nv.d_bytes, d_surv_slots, G, ht_cap, check_key_slot, d_ht_desc, d_offs,
-            static_cast<uint32_t>(total_b), d_chars);
+        if (use_dict_fsst_path) {
+            DictFsstCopyGroupSlicesKernel<<<g_grid, kBlockThreads, 0, stream>>>(
+                nv, d_surv_slots, G, ht_cap, check_key_slot, d_ht_desc, d_offs,
+                static_cast<uint32_t>(total_b), d_chars);
+        } else {
+            CopyGroupSlicesKernel<<<g_grid, kBlockThreads, 0, stream>>>(
+                nv.d_bytes, d_surv_slots, G, ht_cap, check_key_slot, d_ht_desc, d_offs,
+                static_cast<uint32_t>(total_b), d_chars);
+        }
         return HipFail(hipGetLastError()) ? TENZZA_STRING_ERR_KERNEL_LAUNCH : TENZZA_STRING_OK;
     };
 

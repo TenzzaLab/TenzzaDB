@@ -180,6 +180,52 @@ __global__ __launch_bounds__(kBlockThreads) void LocalDictEntryMultiPredKernel(
     }
 }
 
+// Multi-predicate O(|dict|) DICT_FSST evaluator (decodes each unique FSST dict entry once).
+__global__ __launch_bounds__(kBlockThreads) void DictFsstEntryMultiPredKernel(
+    NativeS1View v, const SegTile *__restrict__ tiles, uint32_t num_tiles,
+    const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred) {
+    __shared__ MaskPredOpsDev s_ops;
+    __shared__ uint64_t s_cm0[256];
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    const uint64_t *cm0_ptr = nullptr;
+    LoadMaskOpsToShared(d_ops, s_ops, s_cm0, cm0_ptr);
+
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        if (seg.has_symtable) {
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            s_sym[tid] = v.d_fsst_syms[fbase + tid];
+            s_slen[tid] = v.d_fsst_slens[fbase + tid];
+        }
+        __syncthreads();
+        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
+        const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
+        const uint64_t w_off = seg.weights_off;
+        const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t code = tile.start + k;
+            if (seg_all_null || code == 0u || code >= seg.num_entries || !idx) {
+                d_epred[w_off + code] = 0u;
+                continue;
+            }
+            const auto sp = VarcharNativeReadLocalDictEntry(code, seg.num_entries, seg.empty_code,
+                                                            seg.bytes_len, idx, bytes);
+            if (sp.is_null != 0u) {
+                d_epred[w_off + code] = 0u;
+                continue;
+            }
+            const uint32_t cl = (seg.has_symtable && sp.ptr != nullptr) ? sp.len : 0u;
+            const uint32_t co = (cl > 0u) ? static_cast<uint32_t>(sp.ptr - bytes) : 0u;
+            d_epred[w_off + code] =
+                EvalFsstMultiPred(s_ops, bytes, co, cl, s_sym, s_slen, cm0_ptr) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+}
+
 // Unified single-pass masked bitmask kernel over TENZZA_COL_VARCHAR_NATIVE_COMP (LocalDict/FSST/Uncomp).
 // Iterates block-contiguous 256-row chunks (4 aligned 64-bit words) so FSST symbol tables stay
 // resident in shared memory across consecutive chunks within a segment.
@@ -243,7 +289,7 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
 
         if (whole_chunk_in_seg &&
             (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
-             seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
+             (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && d_epred == nullptr)) &&
             seg.has_symtable) {
             if (loaded_fsst_seg != seg.fsst_seg_id) {
                 const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
@@ -265,7 +311,8 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
             if (whole_chunk_in_seg) {
                 if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                     const uint32_t r = static_cast<uint32_t>(row - seg.row_start);
-                    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && d_epred != nullptr)) {
                         uint32_t code = 0u;
                         if (ReadLocalDictCodeFast(v, seg, r, code)) {
                             if (d_epred != nullptr) {
@@ -330,7 +377,8 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                     const VarcharNativeSegDesc rseg = v.d_segs[rs_idx];
                     if (rseg.valid_kind != TENZZA_VALID_ALL_NULL) {
                         const uint32_t rr = static_cast<uint32_t>(row - rseg.row_start);
-                        if (rseg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                        if (rseg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                            (rseg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && d_epred != nullptr)) {
                             uint32_t code = 0u;
                             if (ReadLocalDictCodeFast(v, rseg, rr, code)) {
                                 if (d_epred != nullptr) {
@@ -583,43 +631,61 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     if (n == 0ULL) return TENZZA_STRING_OK;
 
     const size_t total_dict = static_cast<size_t>(col.total_local_entries);
+    bool has_plain_ld = false;
+    bool dict_fsst_lut_ok = (total_dict > 0u);
+    uint64_t total_ld_bytes = 0ULL;
+    for (uint32_t s = 0u; s < col.num_segs; ++s) {
+        const auto &seg = col.h_segs[s];
+        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+            has_plain_ld = true;
+            if (seg.num_entries > 1u) {
+                total_ld_bytes += static_cast<uint64_t>(seg.bytes_len);
+            }
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+            if (!seg.has_symtable || !col.d_fsst_syms || !col.d_fsst_slens ||
+                seg.weights_off > static_cast<uint64_t>(total_dict) ||
+                static_cast<uint64_t>(seg.num_entries) >
+                    static_cast<uint64_t>(total_dict) - seg.weights_off) {
+                dict_fsst_lut_ok = false;
+            }
+        }
+    }
     const bool op0_is_swar =
-        (total_dict > 0u) && (hps[0].dev.has_wildcard == 0u) && (hps[0].dev.num_segments == 1u) &&
-        (hps[0].dev.seg_lengths[0] >= 1u) && (hps[0].dev.seg_lengths[0] <= kSwarMaxNeedle) &&
+        (total_dict > 0u) && has_plain_ld && (hps[0].dev.has_wildcard == 0u) &&
+        (hps[0].dev.num_segments == 1u) && (hps[0].dev.seg_lengths[0] >= 1u) &&
+        (hps[0].dev.seg_lengths[0] <= kSwarMaxNeedle) &&
         ((op_kinds[0] == TENZZA_STR_OP_CONTAINS) ||
          (op_kinds[0] == TENZZA_STR_OP_LIKE_MULTI_PERCENT && hps[0].dev.anchored_start == 0u &&
           hps[0].dev.anchored_end == 0u));
 
-    uint64_t total_ld_bytes = 0ULL;
-    if (op0_is_swar) {
-        for (uint32_t s = 0u; s < col.num_segs; ++s) {
-            const auto &seg = col.h_segs[s];
-            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT && seg.num_entries > 1u) {
-                total_ld_bytes += static_cast<uint64_t>(seg.bytes_len);
-            }
-        }
-    }
     const uint32_t swar_tile_bytes =
         (total_ld_bytes > (256ULL << 20u)) ? (kSwarChunkBytes * 64u)
         : (total_ld_bytes > (64ULL << 20u)) ? (kSwarChunkBytes * 16u)
                                             : kSwarChunkBytes;
     const uint32_t swar_needle_len = op0_is_swar ? hps[0].dev.seg_lengths[0] : 0u;
 
-    std::vector<SegTile> dict_et, dict_swar_t;
-    if (total_dict > 0u) {
+    std::vector<SegTile> dict_et, dict_fsst_et, dict_swar_t;
+    if (total_dict > 0u && dict_fsst_lut_ok) {
         for (uint32_t s = 0u; s < col.num_segs; ++s) {
             const auto &seg = col.h_segs[s];
-            if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) continue;
-            if (!op0_is_swar || num_ops > 1u) {
-                for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
-                    dict_et.push_back({s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
+            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                if (!op0_is_swar || num_ops > 1u) {
+                    for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
+                        dict_et.push_back(
+                            {s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
+                    }
                 }
-            }
-            if (op0_is_swar && seg.num_entries > 1u && seg.bytes_len >= swar_needle_len) {
-                for (uint32_t o = 0u; o < seg.bytes_len; o += swar_tile_bytes) {
-                    if (seg.bytes_len - o < swar_needle_len) break;
-                    dict_swar_t.push_back(
-                        {s, o, std::min(swar_tile_bytes, seg.bytes_len - o), 0u});
+                if (op0_is_swar && seg.num_entries > 1u && seg.bytes_len >= swar_needle_len) {
+                    for (uint32_t o = 0u; o < seg.bytes_len; o += swar_tile_bytes) {
+                        if (seg.bytes_len - o < swar_needle_len) break;
+                        dict_swar_t.push_back(
+                            {s, o, std::min(swar_tile_bytes, seg.bytes_len - o), 0u});
+                    }
+                }
+            } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
+                    dict_fsst_et.push_back(
+                        {s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
                 }
             }
         }
@@ -630,8 +696,9 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     for (uint32_t k = 0u; k < num_ops; ++k) {
         if (!AddPatternScratch(need, hps[k])) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
-    if ((total_dict > 0u && !AddAligned(need, total_dict, 1u)) ||
+    if ((total_dict > 0u && dict_fsst_lut_ok && !AddAligned(need, total_dict, 1u)) ||
         (!dict_et.empty() && !AddAligned(need, dict_et.size(), sizeof(SegTile))) ||
+        (!dict_fsst_et.empty() && !AddAligned(need, dict_fsst_et.size(), sizeof(SegTile))) ||
         (!dict_swar_t.empty() && !AddAligned(need, dict_swar_t.size(), sizeof(SegTile)))) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
@@ -651,7 +718,8 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     guard.dirty = true;
     // Ultra-sparse input mask bypass for high-NDV LocalDict: avoid O(|dict|) full-dictionary
     // scan when active rows << unique dictionary entries.
-    bool use_dict_lut = (total_dict > 0u);
+    bool use_dict_lut = (total_dict > 0u && dict_fsst_lut_ok &&
+                         (!dict_et.empty() || !dict_fsst_et.empty() || !dict_swar_t.empty()));
     if (use_dict_lut && d_in_mask != nullptr && total_dict > 262144u) {
         if (HipFail(hipMemsetAsync(d_active_cnt, 0, sizeof(unsigned long long), stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
@@ -701,8 +769,9 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
             return dt && !HipFail(hipMemcpyAsync(dt, ht.data(), ht.size() * sizeof(SegTile),
                                                  hipMemcpyHostToDevice, stream));
         };
-        SegTile *d_det = nullptr, *d_dswar = nullptr;
-        if (!up_tiles(dict_et, d_det) || !up_tiles(dict_swar_t, d_dswar)) {
+        SegTile *d_det = nullptr, *d_dfet = nullptr, *d_dswar = nullptr;
+        if (!up_tiles(dict_et, d_det) || !up_tiles(dict_fsst_et, d_dfet) ||
+            !up_tiles(dict_swar_t, d_dswar)) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         if (op0_is_swar) {
@@ -732,6 +801,11 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
             LocalDictEntryMultiPredKernel<false><<<TileGrid(dict_et.size()), kBlockThreads, 0,
                                                    stream>>>(
                 nv, d_det, static_cast<uint32_t>(dict_et.size()), d_ops, d_epred);
+        }
+        if (!dict_fsst_et.empty()) {
+            DictFsstEntryMultiPredKernel<<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0,
+                                           stream>>>(
+                nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), d_ops, d_epred);
         }
     }
 

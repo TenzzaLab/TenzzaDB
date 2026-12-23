@@ -404,9 +404,13 @@ DeviceColumn EvaluatePredListDirectOnGpu(ExecRuntimeState &state,
         LoweredExprProgram lowered = ExprProgramLowerer::LowerConjunction(copies, opts);
         if (lowered.ok) {
             DeviceColumn fused_out;
-            if (ExecuteLoweredProgramOnGpu(state, input, lowered, LogicalType::BOOLEAN,
-                                           fused_out)) {
-                return fused_out;
+            try {
+                if (ExecuteLoweredProgramOnGpu(state, input, lowered, LogicalType::BOOLEAN,
+                                               fused_out)) {
+                    return fused_out;
+                }
+            } catch (const FlatVarcharOverflowException &) {
+                // Fall through to per-predicate evaluation, which chunks oversized VARCHAR inputs.
             }
         } else if (lowered.fail_code == TENZZA_EXPR_ERR_NON_BINARY_COLLATION) {
             throw NotImplementedException("NON_BINARY_COLLATION: " + lowered.error);
@@ -575,6 +579,8 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
                         }
                     }
                 } catch (const OutOfRangeException &) {
+                    return false;
+                } catch (const FlatVarcharOverflowException &) {
                     return false;
                 }
                 sub_mask_out = EvaluatePredListDirectOnGpu(state, sub_table, sub_preds, site);
@@ -997,6 +1003,8 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
                 }
             }
         } catch (const OutOfRangeException &) {
+            return false;
+        } catch (const FlatVarcharOverflowException &) {
             return false;
         }
         sub_mask_out = EvaluatePredListDirectOnGpu(state, sub_table, sub_preds, site);

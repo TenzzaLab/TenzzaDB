@@ -1483,6 +1483,85 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
     return EvaluateBoundFunctionLeaf(state, input, fn, site);
 }
 
+// Returns true if evaluating `expr` on an inactive CASE branch could raise a runtime
+// exception (either via DuckDB's CanThrow() or via functions like `like_escape` whose
+// DuckDB binder omits CAN_THROW_RUNTIME_ERROR despite throwing SyntaxException/OutOfRange).
+static bool ExprCanThrowInCaseBranch(const Expression &expr) {
+    if (expr.CanThrow()) {
+        return true;
+    }
+    switch (expr.GetExpressionClass()) {
+    case ExpressionClass::BOUND_FUNCTION: {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string lname = StringUtil::Lower(fn.function.name);
+        if (lname == "error" || lname == "like_escape" || lname == "not_like_escape" ||
+            lname == "ilike_escape" || lname == "not_ilike_escape" || lname == "chr" ||
+            lname == "lpad" || lname == "rpad" || lname == "log2" || lname == "sin" ||
+            lname == "cos" || lname == "tan" || lname == "asin" || lname == "acos" ||
+            lname == "atan" || lname == "atan2" || lname == "degrees" || lname == "radians" ||
+            lname == "epoch_ms" ||
+            (lname == "-" && (fn.return_type.id() == LogicalTypeId::INTERVAL ||
+                              fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
+                              fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ))) {
+            return true;
+        }
+        for (size_t i = 0u; i < fn.children.size(); ++i) {
+            if (fn.children[i] && ExprCanThrowInCaseBranch(*fn.children[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case ExpressionClass::BOUND_CAST: {
+        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
+        return ce.child && ExprCanThrowInCaseBranch(*ce.child);
+    }
+    case ExpressionClass::BOUND_CASE: {
+        const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
+        for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
+            if ((ce.case_checks[i].when_expr &&
+                 ExprCanThrowInCaseBranch(*ce.case_checks[i].when_expr)) ||
+                (ce.case_checks[i].then_expr &&
+                 ExprCanThrowInCaseBranch(*ce.case_checks[i].then_expr))) {
+                return true;
+            }
+        }
+        return ce.else_expr && ExprCanThrowInCaseBranch(*ce.else_expr);
+    }
+    case ExpressionClass::BOUND_OPERATOR: {
+        const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
+        for (size_t i = 0u; i < op.children.size(); ++i) {
+            if (op.children[i] && ExprCanThrowInCaseBranch(*op.children[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case ExpressionClass::BOUND_COMPARISON: {
+        const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
+        return (cmp.left && ExprCanThrowInCaseBranch(*cmp.left)) ||
+               (cmp.right && ExprCanThrowInCaseBranch(*cmp.right));
+    }
+    case ExpressionClass::BOUND_CONJUNCTION: {
+        const BoundConjunctionExpression &conj = expr.Cast<BoundConjunctionExpression>();
+        for (size_t i = 0u; i < conj.children.size(); ++i) {
+            if (conj.children[i] && ExprCanThrowInCaseBranch(*conj.children[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case ExpressionClass::BOUND_BETWEEN: {
+        const BoundBetweenExpression &b = expr.Cast<BoundBetweenExpression>();
+        return (b.input && ExprCanThrowInCaseBranch(*b.input)) ||
+               (b.lower && ExprCanThrowInCaseBranch(*b.lower)) ||
+               (b.upper && ExprCanThrowInCaseBranch(*b.upper));
+    }
+    default:
+        return false;
+    }
+}
+
 // Oversized / non-lowerable branches cannot share the VM's per-register error
 // mask. Compact only the referenced inputs, evaluate on precisely the surviving
 // rows, then use their exclusive ranks to restore the original row positions.
@@ -1954,16 +2033,17 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             for (size_t i = 0; i < ce.case_checks.size(); ++i) {
                 const auto &chk = ce.case_checks[i];
                 if ((i > 0u || input.has_filter_bitmask) && chk.when_expr &&
-                    chk.when_expr->CanThrow()) {
+                    ExprCanThrowInCaseBranch(*chk.when_expr)) {
                     needs_selected_branch = true;
                     break;
                 }
-                if (chk.then_expr && chk.then_expr->CanThrow()) {
+                if (chk.then_expr && ExprCanThrowInCaseBranch(*chk.then_expr)) {
                     needs_selected_branch = true;
                     break;
                 }
             }
-            if (!needs_selected_branch && ce.else_expr && ce.else_expr->CanThrow()) {
+            if (!needs_selected_branch && ce.else_expr &&
+                ExprCanThrowInCaseBranch(*ce.else_expr)) {
                 needs_selected_branch = true;
             }
         }

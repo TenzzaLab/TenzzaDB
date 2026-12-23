@@ -280,6 +280,48 @@ def zero_host_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "INSERT INTO t_str VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", str_rows
         )
 
+        # 2b. Edge-case LIKE / ILIKE ESCAPE table (P0-5: ESCAPE '%', trailing escape,
+        #     and case-sensitive vs case-insensitive escape letter parity with DuckDB 1.3.0).
+        con.execute(
+            """
+            CREATE TABLE t_like_edge (
+                id INTEGER,
+                s VARCHAR,
+                pat VARCHAR,
+                esc VARCHAR
+            );
+            INSERT INTO t_like_edge VALUES
+                (1,  '',      '%%',    '%'),
+                (2,  '%',     '%%',    '%'),
+                (3,  'a',     '%%',    '%'),
+                (4,  'a',     'a%%',   '%'),
+                (5,  'a%',    'a%%',   '%'),
+                (6,  '',      '%',     '%'),
+                (7,  '',      '\\',    '\\'),
+                (8,  'a',     'b\\',   '\\'),
+                (9,  'a',     'a\\',   '\\'),
+                (10, 'ab%c',  'ABa%C', 'a'),
+                (11, 'ab%c',  'ABa%C', 'A'),
+                (12, 'b%c',   'ABa%C', 'a'),
+                (13, 'b%c',   'ABa%C', 'A'),
+                (14, 'abaxc', 'ABA%C', 'A'),
+                (15, 'ab%c',  'ABA%C', 'a'),
+                (16, 'b%c',   'ABA%C', 'a'),
+                (17, 'ab%c',  'ab%c',  'A'),
+                (18, 'ab%c',  'ab%c',  'a');
+
+            CREATE TABLE t_like_err (
+                id INTEGER,
+                s VARCHAR,
+                pat VARCHAR,
+                esc VARCHAR
+            );
+            INSERT INTO t_like_err VALUES
+                (1, 'ab', 'a\\', '\\'),
+                (2, 'x',  '%',   '%');
+            """
+        )
+
         # 3. Temporal table (EPOCH_MS + TIMESTAMP - TIMESTAMP + +/-infinity).
         con.execute(
             """
@@ -372,6 +414,27 @@ def zero_host_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
             )
         con.executemany(
             "INSERT INTO t_ts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ts_rows
+        )
+
+        # 3b. Filtered temporal extremes table (P1-3: CASE / WHERE bitmask must prevent
+        #     filtered-out +/-infinity and epoch_ns-overflowing rows from throwing).
+        con.execute(
+            """
+            CREATE TABLE t_ts_masked (
+                id INTEGER,
+                allow_ns BOOLEAN,
+                ts1 TIMESTAMP,
+                ts2 TIMESTAMP,
+                d DATE
+            );
+            INSERT INTO t_ts_masked VALUES
+                (1, true,  TIMESTAMP '2024-01-02 00:00:00', TIMESTAMP '2024-01-01 00:00:00', DATE '2024-01-02'),
+                (2, false, TIMESTAMP 'infinity',            TIMESTAMP '2024-01-01 00:00:00', DATE 'infinity'),
+                (3, false, TIMESTAMP '2024-01-02 00:00:00', TIMESTAMP '-infinity',           DATE '-infinity'),
+                (4, false, TIMESTAMP '294247-01-01 00:00:00', TIMESTAMP '1970-01-01 00:00:00', DATE '5881580-07-10'),
+                (5, true,  TIMESTAMP '2024-01-03 12:00:00', TIMESTAMP '2024-01-03 00:00:00', DATE '2024-01-03'),
+                (6, true,  NULL,                            TIMESTAMP '2024-01-01 00:00:00', NULL);
+            """
         )
 
         # 4. Math table (positive domain, unit interval [-1,1], general, NaN/Inf/NULL).
@@ -522,6 +585,38 @@ def test_like_escape_and_dynamic_like_ilike_zero_host(
             "FROM t_str ORDER BY id",
             0,
         ),
+        (
+            "like_ilike_escape_edge_dynamic_3col",
+            "SELECT id, like_escape(s, pat, esc), not_like_escape(s, pat, esc), "
+            "ilike_escape(s, pat, esc), not_ilike_escape(s, pat, esc) "
+            "FROM t_like_edge ORDER BY id",
+            0,
+        ),
+        (
+            "like_escape_percent_const_and_trailing_no_error_parity",
+            "SELECT id, s LIKE '%%' ESCAPE '%', s LIKE 'a%%' ESCAPE '%', "
+            "s ILIKE '%%' ESCAPE '%', s ILIKE 'a%%' ESCAPE '%' "
+            "FROM t_like_edge WHERE id <= 5 ORDER BY id",
+            0,
+        ),
+        (
+            "like_escape_trailing_empty_and_mismatch_const",
+            "SELECT id, "
+            "CASE WHEN id = 6 THEN s LIKE '%' ESCAPE '%' "
+            "     WHEN id = 7 THEN s LIKE '\\' ESCAPE '\\' "
+            "     WHEN id = 8 THEN s LIKE 'b\\' ESCAPE '\\' "
+            "     WHEN id = 9 THEN s LIKE 'a\\' ESCAPE '\\' "
+            "     ELSE NULL END "
+            "FROM t_like_edge WHERE id BETWEEN 6 AND 9 ORDER BY id",
+            0,
+        ),
+        (
+            "ilike_escape_letter_case_const_parity",
+            "SELECT id, s ILIKE 'ABa%C' ESCAPE 'a', s ILIKE 'ABa%C' ESCAPE 'A', "
+            "s ILIKE 'ABA%C' ESCAPE 'a', s ILIKE 'ABA%C' ESCAPE 'A' "
+            "FROM t_like_edge WHERE id >= 10 ORDER BY id",
+            0,
+        ),
     ]
     _run_parity_matrix(zero_host_db, queries, monkeypatch)
 
@@ -606,6 +701,21 @@ def test_epoch_ms_and_timestamp_diff_zero_host(
             "SELECT COUNT(*) FROM t_ts WHERE (ts1 - ts2) > INTERVAL '1 hour'",
             0,
         ),
+        (
+            "masked_case_ts_diff_and_epoch_ms_inf_filter",
+            "SELECT id, "
+            "CASE WHEN isfinite(ts1) AND isfinite(ts2) THEN epoch(ts1 - ts2) ELSE NULL END, "
+            "CASE WHEN allow_ns THEN epoch_ns(ts1 - ts2) ELSE NULL END, "
+            "CASE WHEN isfinite(d) THEN epoch_ms(d) ELSE NULL END "
+            "FROM t_ts_masked ORDER BY id",
+            0,
+        ),
+        (
+            "filtered_where_ts_diff_and_epoch_ms_inf",
+            "SELECT id, epoch(ts1 - ts2), epoch_ns(ts1 - ts2), epoch_ms(d) "
+            "FROM t_ts_masked WHERE allow_ns ORDER BY id",
+            0,
+        ),
     ]
     _run_parity_matrix(zero_host_db, queries, monkeypatch, init_sql=["SET TimeZone = 'UTC'"])
 
@@ -659,6 +769,10 @@ def test_scalar_exception_parity(
         ("log2_zero", "SELECT LOG2(0.0) FROM t_math WHERE id = 1", duckdb.OutOfRangeException),
         ("asin_oob", "SELECT ASIN(2.0) FROM t_math WHERE id = 1", duckdb.InvalidInputException),
         ("like_bad_escape", "SELECT like_escape(s, '%a%', '!!') FROM t_str WHERE id = 2", duckdb.SyntaxException),
+        ("like_trailing_bs_err_dynamic", "SELECT like_escape(s, pat, esc) FROM t_like_err WHERE id = 1", duckdb.SyntaxException),
+        ("like_trailing_bs_err_const", "SELECT s LIKE 'a\\' ESCAPE '\\' FROM t_like_err WHERE id = 1", duckdb.SyntaxException),
+        ("like_trailing_pct_err_dynamic", "SELECT like_escape(s, pat, esc) FROM t_like_err WHERE id = 2", duckdb.SyntaxException),
+        ("like_trailing_pct_err_const", "SELECT s LIKE '%' ESCAPE '%' FROM t_like_err WHERE id = 2", duckdb.SyntaxException),
         ("ts_diff_infinite", "SELECT EXTRACT(EPOCH FROM ts_inf - ts1) FROM t_ts WHERE id = 1", duckdb.InvalidInputException),
     ]
     for disable_spec in ("0", "1"):

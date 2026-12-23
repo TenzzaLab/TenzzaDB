@@ -325,6 +325,9 @@ std::vector<DeviceColumn> RunBatchedScalarAggsByDenseGidRel(
             cap = res.out_num_groups;
             continue;
         }
+        if (rc == TENZZA_AGG_ERR_OVERFLOW) {
+            throw OutOfRangeException("GPU extended aggregate out of range");
+        }
         if (rc != TENZZA_AGG_OK) {
             throw NotImplementedException("GPU extended agg batch failed (status=" +
                                           std::to_string(rc) + ")");
@@ -609,7 +612,9 @@ DeviceColumn RunSkewOrKurtosisOnGpu(ExecRuntimeState &state, const DeviceTable &
     InitRelExprInstr(kp.instructions[pc++], TENZZA_EOP_GREATER_THAN, 4u, 0u, 3u, TENZZA_DTYPE_BOOL);
     InitRelExprInstr(kp.instructions[pc++], TENZZA_EOP_CONSTANT, 5u, 0u, 0u, TENZZA_DTYPE_F64,
                  DoubleBits(0.0));
-    InitRelExprInstr(kp.instructions[pc++], TENZZA_EOP_GREATER_THAN, 6u, 1u, 5u, TENZZA_DTYPE_BOOL);
+    InitRelExprInstr(kp.instructions[pc++], TENZZA_EOP_LESS_THAN_OR_EQUAL, 6u, 1u, 5u,
+                 TENZZA_DTYPE_BOOL);
+    InitRelExprInstr(kp.instructions[pc++], TENZZA_EOP_IS_NOT_TRUE, 6u, 6u, 0u, TENZZA_DTYPE_BOOL);
     InitRelExprInstr(kp.instructions[pc++], TENZZA_EOP_AND, 4u, 4u, 6u, TENZZA_DTYPE_BOOL); // valid_grp
     // ratio = m4 / (m2 * m2)
     InitRelExprInstr(kp.instructions[pc++], TENZZA_EOP_MULTIPLY, 7u, 1u, 1u, TENZZA_DTYPE_F64);
@@ -1137,26 +1142,102 @@ DeviceColumn RunRegressionAggOnGpu(ExecRuntimeState &state, const DeviceTable &i
         return out;
     }
 
-    // REGR_R2(y, x): NULL if var_pop(x)==0 or count==0; 1.0 if var_pop(y)==0; else corr(y,x)^2.
+    // REGR_R2(y, x): compute COUNT(*), COVAR_POP(x,x), COVAR_POP(y,y), COVAR_POP(y,x) in one
+    // batch without eager VAR_POP/CORR overflow traps, then enforce DuckDB regr_r2.cpp:42-61:
+    //   cnt <= 1 -> var_pop = 0.0; reject non-finite VARPOP(X); if VARPOP(X)==0 return NULL;
+    //   reject non-finite VARPOP(Y); if VARPOP(Y)==0 return 1.0; else (cov / (sqrt(vx)*sqrt(vy)))^2.
     std::vector<const DeviceColumn *> vals;
     std::vector<const DeviceColumn *> ords;
     std::vector<TenzzaAggOpKind> ops;
+    vals.push_back(nullptr);
+    ords.push_back(nullptr);
+    ops.push_back(TENZZA_AGG_OP_COUNT_STAR);
     vals.push_back(&x_col);
-    ords.push_back(nullptr);
-    ops.push_back(TENZZA_AGG_OP_VAR_POP);
+    ords.push_back(&x_col);
+    ops.push_back(TENZZA_AGG_OP_COVAR_POP);
     vals.push_back(&y_col);
-    ords.push_back(nullptr);
-    ops.push_back(TENZZA_AGG_OP_VAR_POP);
+    ords.push_back(&y_col);
+    ops.push_back(TENZZA_AGG_OP_COVAR_POP);
     vals.push_back(&y_col);
     ords.push_back(&x_col);
-    ops.push_back(TENZZA_AGG_OP_CORR);
-    std::vector<TenzzaAggExtSpec> exts(3u);
-    std::memset(exts.data(), 0, sizeof(TenzzaAggExtSpec) * 3u);
-    std::vector<LogicalType> types(3u, LogicalType::DOUBLE);
-    std::vector<TenzzaDType> dts(3u, TENZZA_DTYPE_F64);
-    std::vector<bool> zf(3u, false);
+    ops.push_back(TENZZA_AGG_OP_COVAR_POP);
+    std::vector<TenzzaAggExtSpec> exts(4u);
+    std::memset(exts.data(), 0, sizeof(TenzzaAggExtSpec) * 4u);
+    std::vector<LogicalType> types;
+    types.push_back(LogicalType::BIGINT);
+    types.push_back(LogicalType::DOUBLE);
+    types.push_back(LogicalType::DOUBLE);
+    types.push_back(LogicalType::DOUBLE);
+    std::vector<TenzzaDType> dts;
+    dts.push_back(TENZZA_DTYPE_I64);
+    dts.push_back(TENZZA_DTYPE_F64);
+    dts.push_back(TENZZA_DTYPE_F64);
+    dts.push_back(TENZZA_DTYPE_F64);
+    std::vector<bool> zf(4u, false);
     std::vector<DeviceColumn> r = RunBatchedScalarAggsByDenseGidRel(
         state, gid_cur, total_groups, is_ungrouped, vals, ords, ops, exts, types, dts, zf);
+
+    auto build_var_pop_from_cov = [&](const DeviceColumn &cov_col) -> DeviceColumn {
+        TenzzaExprProgramDesc vp;
+        std::memset(&vp, 0, sizeof(vp));
+        vp.num_inputs = 2u;
+        vp.output_dtype = TENZZA_DTYPE_F64;
+        uint16_t vpc = 0u;
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_I64); // cnt
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_COLUMN, 1u, 1u, 0u, TENZZA_DTYPE_F64); // cov
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_CONSTANT, 2u, 0u, 0u, TENZZA_DTYPE_I64, 1LL);
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_CONSTANT, 3u, 0u, 0u, TENZZA_DTYPE_I64, 0LL);
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_GREATER_THAN, 4u, 0u, 2u,
+                         TENZZA_DTYPE_BOOL); // cnt > 1
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_GREATER_THAN, 5u, 0u, 3u,
+                         TENZZA_DTYPE_BOOL); // cnt > 0
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_CONSTANT, 6u, 0u, 0u, TENZZA_DTYPE_F64,
+                         DoubleBits(0.0));
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_LESS_THAN, 7u, 1u, 6u,
+                         TENZZA_DTYPE_BOOL); // cov < 0
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_SUBTRACT, 8u, 1u, 1u, TENZZA_DTYPE_F64);
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_EQUAL, 9u, 8u, 6u,
+                         TENZZA_DTYPE_BOOL); // isfinite(cov)
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_AND, 10u, 7u, 9u, TENZZA_DTYPE_BOOL);
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_CASE_WHEN, 11u, 10u, 6u,
+                         TENZZA_DTYPE_F64, 0LL, 0u, 1u); // clamp finite negative rounding -> 0.0
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_CONSTANT, 12u, 0u, 0u, TENZZA_DTYPE_F64,
+                         0LL, static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL));
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_CASE_WHEN, 13u, 5u, 6u,
+                         TENZZA_DTYPE_F64, 0LL, 0u, 12u); // cnt > 0 ? 0.0 : NULL
+        InitRelExprInstr(vp.instructions[vpc++], TENZZA_EOP_CASE_WHEN, 14u, 4u, 11u,
+                         TENZZA_DTYPE_F64, 0LL, 0u, 13u); // cnt > 1 ? clamped : (cnt>0 ? 0 : NULL)
+        vp.num_instructions = vpc;
+        vp.output_reg = 14u;
+        vp.max_live_regs = 15u;
+        std::vector<const DeviceColumn *> vins;
+        vins.push_back(&r[0]);
+        vins.push_back(&cov_col);
+        return RunCompiledProgramOnGpu(state, vp, vins, LogicalType::DOUBLE);
+    };
+
+    DeviceColumn vx = build_var_pop_from_cov(r[1]);
+    DeviceColumn vy = build_var_pop_from_cov(r[2]);
+
+    // Match DuckDB regr_r2.cpp:43-54: reject non-finite VARPOP(X) first; then if VARPOP(X) != 0,
+    // reject non-finite VARPOP(Y) before checking constant-y -> 1.0!
+    ThrowIfNonFiniteF64OnGpu(state, vx, nullptr, "VARPOP(X) is out of range!");
+    {
+        TenzzaExprProgramDesc zp;
+        std::memset(&zp, 0, sizeof(zp));
+        zp.num_instructions = 3u;
+        zp.output_reg = 2u;
+        zp.output_dtype = TENZZA_DTYPE_BOOL;
+        zp.num_inputs = 1u;
+        zp.max_live_regs = 3u;
+        InitRelExprInstr(zp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_F64);
+        InitRelExprInstr(zp.instructions[1], TENZZA_EOP_CONSTANT, 1u, 0u, 0u, TENZZA_DTYPE_F64,
+                         DoubleBits(0.0));
+        InitRelExprInstr(zp.instructions[2], TENZZA_EOP_EQUAL, 2u, 0u, 1u, TENZZA_DTYPE_BOOL);
+        DeviceColumn vx_zero = RunCompiledProgramOnGpu(
+            state, zp, std::vector<const DeviceColumn *>(1u, &vx), LogicalType::BOOLEAN);
+        ThrowIfNonFiniteF64OnGpu(state, vy, &vx_zero, "VARPOP(Y) is out of range!");
+    }
 
     TenzzaExprProgramDesc rp;
     std::memset(&rp, 0, sizeof(rp));
@@ -1165,27 +1246,44 @@ DeviceColumn RunRegressionAggOnGpu(ExecRuntimeState &state, const DeviceTable &i
     uint16_t pc = 0u;
     InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_F64); // vx
     InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_COLUMN, 1u, 1u, 0u, TENZZA_DTYPE_F64); // vy
-    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_COLUMN, 2u, 2u, 0u, TENZZA_DTYPE_F64); // corr
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_COLUMN, 2u, 2u, 0u, TENZZA_DTYPE_F64); // cov
     InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CONSTANT, 3u, 0u, 0u, TENZZA_DTYPE_F64,
                  DoubleBits(0.0));
     InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_NOT_EQUAL, 4u, 0u, 3u, TENZZA_DTYPE_BOOL); // vx!=0
     InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_EQUAL, 5u, 1u, 3u, TENZZA_DTYPE_BOOL);     // vy==0
     InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CONSTANT, 6u, 0u, 0u, TENZZA_DTYPE_F64,
                  DoubleBits(1.0));
-    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_MULTIPLY, 7u, 2u, 2u, TENZZA_DTYPE_F64); // corr^2
-    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 8u, 5u, 6u, TENZZA_DTYPE_F64, 0LL,
-                 0u, 7u);
-    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CONSTANT, 9u, 0u, 0u, TENZZA_DTYPE_F64, 0LL,
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 7u, 4u, 1u, TENZZA_DTYPE_F64, 0LL,
+                 0u, 3u); // safe_vy = vx!=0 ? vy : 0.0 (always finite >= 0)
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_SQRT, 8u, 0u, 0u, TENZZA_DTYPE_F64); // std_x
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_SQRT, 9u, 7u, 0u, TENZZA_DTYPE_F64); // std_y
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_MULTIPLY, 10u, 8u, 9u,
+                 TENZZA_DTYPE_F64); // denom = std_x * std_y
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_NOT_EQUAL, 11u, 10u, 3u,
+                 TENZZA_DTYPE_BOOL); // denom != 0
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 12u, 11u, 10u, TENZZA_DTYPE_F64,
+                 0LL, 0u, 6u); // safe_denom
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_DIVIDE, 13u, 2u, 12u,
+                 TENZZA_DTYPE_F64); // cov / safe_denom
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CONSTANT, 14u, 0u, 0u, TENZZA_DTYPE_F64,
+                 static_cast<int64_t>(0x7FF8000000000000ULL)); // NaN
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 15u, 11u, 13u, TENZZA_DTYPE_F64,
+                 0LL, 0u, 14u); // corr
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_MULTIPLY, 16u, 15u, 15u,
+                 TENZZA_DTYPE_F64); // corr^2
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 17u, 5u, 6u, TENZZA_DTYPE_F64,
+                 0LL, 0u, 16u); // vy==0 ? 1.0 : corr^2
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CONSTANT, 18u, 0u, 0u, TENZZA_DTYPE_F64, 0LL,
                  static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL));
-    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 10u, 4u, 8u, TENZZA_DTYPE_F64, 0LL,
-                 0u, 9u);
+    InitRelExprInstr(rp.instructions[pc++], TENZZA_EOP_CASE_WHEN, 19u, 4u, 17u, TENZZA_DTYPE_F64,
+                 0LL, 0u, 18u); // vx!=0 ? (...) : NULL
     rp.num_instructions = pc;
-    rp.output_reg = 10u;
-    rp.max_live_regs = 11u;
+    rp.output_reg = 19u;
+    rp.max_live_regs = 20u;
     std::vector<const DeviceColumn *> ins;
-    ins.push_back(&r[0]);
-    ins.push_back(&r[1]);
-    ins.push_back(&r[2]);
+    ins.push_back(&vx);
+    ins.push_back(&vy);
+    ins.push_back(&r[3]);
     DeviceColumn out = RunCompiledProgramOnGpu(state, rp, ins, ba.return_type);
     state.RecordVariant("agg.regr_gpu", "grouped_agg_ext");
     return out;

@@ -455,7 +455,8 @@ struct LocalDictWeightsHandle {
 __device__ __forceinline__ tenzza::tl::VarcharNativeRowSpan LocalDictReadSlotSpanDev(
     const VarcharNativeSegDesc &seg, uint32_t code,
     const uint32_t *d_idx, const uint8_t *d_bytes) {
-    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+        seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
         const uint32_t *idx_buf = d_idx ? (d_idx + seg.idx_off) : nullptr;
         const uint8_t *seg_bytes = d_bytes ? (d_bytes + seg.bytes_off) : nullptr;
         return tenzza::tl::VarcharNativeReadLocalDictEntry(
@@ -695,7 +696,9 @@ __global__ void LocalDictSumPrecompNullWeightsKernel(
         if (seg.row_count == 0u) continue;
         if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             loc += static_cast<uint64_t>(seg.row_count);
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT && seg.num_entries > 0u) {
+        } else if ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                    seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
+                   seg.num_entries > 0u) {
             loc += static_cast<uint64_t>(d_local_weights[seg.weights_off]);
         }
     }
@@ -740,6 +743,7 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
     uint32_t num_tiles,
     const uint32_t *__restrict__ d_idx,
     const uint8_t *__restrict__ d_bytes,
+    const uint8_t *__restrict__ d_fsst_slens,
     const uint32_t *__restrict__ d_local_weights,
     const uint32_t *__restrict__ d_slot_weights,
     const uint32_t *__restrict__ d_slot_pos,
@@ -753,6 +757,10 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
         const LocalDictEntryTile tile = d_tiles[ti];
         const VarcharNativeSegDesc seg = d_segs[tile.seg_idx];
         const uint32_t *precomp_w = UsePrecompWeights ? (d_local_weights + seg.weights_off) : nullptr;
+        const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                            seg.has_symtable != 0u && d_fsst_slens != nullptr);
+        const uint8_t *seg_slens =
+            is_df ? (d_fsst_slens + static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL) : nullptr;
 
         for (uint32_t k = tx; k < tile.entry_count; k += 256u) {
             const uint32_t code = tile.entry_start + k;
@@ -763,7 +771,10 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
             const uint32_t out_i = d_slot_pos[slot];
             const tenzza::tl::VarcharNativeRowSpan sp =
                 LocalDictReadSlotSpanDev(seg, code, d_idx, d_bytes);
-            const uint32_t len = (sp.is_null || sp.ptr == nullptr) ? 0u : sp.len;
+            uint32_t len = (sp.is_null || sp.ptr == nullptr) ? 0u : sp.len;
+            if (len > 0u && is_df) {
+                len = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, seg_slens);
+            }
             d_surv_seg[out_i] = tile.seg_idx;
             d_surv_code[out_i] = code;
             d_surv_weight[out_i] = static_cast<int64_t>(w);
@@ -790,6 +801,8 @@ __global__ void LocalDictMaterializeKernel(
     const VarcharNativeSegDesc *__restrict__ d_segs,
     const uint32_t *__restrict__ d_idx,
     const uint8_t *__restrict__ d_bytes,
+    const uint64_t *__restrict__ d_fsst_syms,
+    const uint8_t *__restrict__ d_fsst_slens,
     const uint32_t *__restrict__ d_surv_seg,
     const uint32_t *__restrict__ d_surv_code,
     const uint32_t *__restrict__ d_surv_len,
@@ -810,17 +823,24 @@ __global__ void LocalDictMaterializeKernel(
                 const VarcharNativeSegDesc &seg = d_segs[d_surv_seg[i]];
                 const tenzza::tl::VarcharNativeRowSpan sp =
                     LocalDictReadSlotSpanDev(seg, d_surv_code[i], d_idx, d_bytes);
-                if (!sp.is_null && sp.ptr != nullptr && sp.len == len) {
+                if (!sp.is_null && sp.ptr != nullptr) {
                     uint8_t *dst = d_out_bytes + off64;
-                    const uint8_t *src = sp.ptr;
-                    uint32_t k = 0u;
-                    for (; k + 8u <= len; k += 8u) {
-                        uint64_t w = 0ULL;
-                        __builtin_memcpy(&w, src + k, 8u);
-                        __builtin_memcpy(dst + k, &w, 8u);
-                    }
-                    for (; k < len; ++k) {
-                        dst[k] = src[k];
+                    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                        d_fsst_syms != nullptr && d_fsst_slens != nullptr) {
+                        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                        (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, d_fsst_syms + fbase,
+                                                           d_fsst_slens + fbase, dst, 0u);
+                    } else if (sp.len == len) {
+                        const uint8_t *src = sp.ptr;
+                        uint32_t k = 0u;
+                        for (; k + 8u <= len; k += 8u) {
+                            uint64_t w = 0ULL;
+                            __builtin_memcpy(&w, src + k, 8u);
+                            __builtin_memcpy(dst + k, &w, 8u);
+                        }
+                        for (; k < len; ++k) {
+                            dst[k] = src[k];
+                        }
                     }
                 }
             }
@@ -909,7 +929,10 @@ static int32_t LocalDictWeightsPrepareImpl(
         uint64_t seg_slots = 0ULL;
         if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             seg_slots = 0ULL;
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                   (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                    (seg.has_symtable == 0u ||
+                     (col.d_fsst_syms != nullptr && col.d_fsst_slens != nullptr)))) {
             if (seg.num_entries == 0u) {
                 seg_slots = 0ULL;
                 use_precomp = false;
@@ -1188,7 +1211,7 @@ static int32_t LocalDictWeightsPrepareImpl(
         if (use_precomp) {
             LocalDictCompactSurvivingMetaKernel<true><<<egrid, 256, 0, stream>>>(
                 col.d_segs, d_entry_tiles.As<LocalDictEntryTile>(),
-                static_cast<uint32_t>(entry_tiles.size()), col.d_idx, col.d_bytes,
+                static_cast<uint32_t>(entry_tiles.size()), col.d_idx, col.d_bytes, col.d_fsst_slens,
                 col.d_local_weights, nullptr, d_slot_pos.As<uint32_t>(),
                 h->d_surv_seg.As<uint32_t>(), h->d_surv_code.As<uint32_t>(),
                 h->d_surv_weight.As<int64_t>(), h->d_surv_len.As<uint32_t>(),
@@ -1196,8 +1219,8 @@ static int32_t LocalDictWeightsPrepareImpl(
         } else {
             LocalDictCompactSurvivingMetaKernel<false><<<egrid, 256, 0, stream>>>(
                 col.d_segs, d_entry_tiles.As<LocalDictEntryTile>(),
-                static_cast<uint32_t>(entry_tiles.size()), col.d_idx, col.d_bytes, nullptr,
-                d_slot_weights.As<uint32_t>(), d_slot_pos.As<uint32_t>(),
+                static_cast<uint32_t>(entry_tiles.size()), col.d_idx, col.d_bytes, col.d_fsst_slens,
+                nullptr, d_slot_weights.As<uint32_t>(), d_slot_pos.As<uint32_t>(),
                 h->d_surv_seg.As<uint32_t>(), h->d_surv_code.As<uint32_t>(),
                 h->d_surv_weight.As<int64_t>(), h->d_surv_len.As<uint32_t>(),
                 d_surv_len64.As<uint64_t>());
@@ -1296,8 +1319,8 @@ static int32_t LocalDictWeightsMaterializeImpl(
     const uint32_t grid = std::max<uint32_t>(
         1u, std::min<uint32_t>(65535u, static_cast<uint32_t>((h->out_rows + 255ULL) / 256ULL)));
     LocalDictMaterializeKernel<<<grid, 256, 0, stream>>>(
-        col.d_segs, col.d_idx, col.d_bytes, h->d_surv_seg.As<uint32_t>(),
-        h->d_surv_code.As<uint32_t>(), h->d_surv_len.As<uint32_t>(),
+        col.d_segs, col.d_idx, col.d_bytes, col.d_fsst_syms, col.d_fsst_slens,
+        h->d_surv_seg.As<uint32_t>(), h->d_surv_code.As<uint32_t>(), h->d_surv_len.As<uint32_t>(),
         h->d_surv_off64.As<uint64_t>(), h->out_rows, h->out_nonnull, h->out_bytes,
         static_cast<uint8_t *>(d_varchar_bytes), d_varchar_offsets);
 

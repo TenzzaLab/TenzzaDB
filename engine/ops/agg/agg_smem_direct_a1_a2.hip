@@ -1188,7 +1188,7 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
 
         for (size_t fi = 0u; fi < h_flex.size(); ++fi) {
             if (ctx.global_filter_all_false) break;
-            const bool want_hash = (h_need_ephemeral_hash[fi] != 0u);
+            bool want_hash = (h_need_ephemeral_hash[fi] != 0u);
             const uint8_t len_kind = h_ephemeral_len_kind[fi];
             const bool want_len = (len_kind != TENZZA_AGG_VAL_IDENTITY);
             if (h_flex[fi].flex.kind != 1 || (!want_hash && !want_len)) continue;
@@ -1196,6 +1196,11 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
             if (!vn || vn->num_segs == 0u || vn->h_segs.size() != vn->num_segs ||
                 ctx.row_count == 0ULL) {
                 continue;
+            }
+            if (vn->num_segs == 1u &&
+                vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                want_hash = false;
+                if (!want_len) continue;
             }
             // Skip ephemeral LocalDict hashing if this column is ONLY used by COUNT(DISTINCT)
             // paths (Tier 0 weighted dict-entry or Tier 0b active-entry bitset) that hash active
@@ -1229,7 +1234,8 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
                         uint64_t non_ld_rows_sum = 0ULL;
                         for (uint32_t s = 0u; s < vn->num_segs; ++s) {
                             const auto &seg = vn->h_segs[s];
-                            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                                seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
                                 ld_entries_sum += static_cast<uint64_t>(seg.num_entries);
                             } else {
                                 all_ld = false;
@@ -1318,7 +1324,9 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
                 h_ld_prefix.push_back(0u);
                 for (uint32_t s = 0u; s < vn->num_segs; ++s) {
                     const auto &seg = vn->h_segs[s];
-                    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT &&
+                    if ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                         (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                          vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)) &&
                         seg.num_entries > 0u) {
                         if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
                             total_entries = 0ULL;
@@ -1345,7 +1353,9 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
             } else {
                 for (uint32_t s = 0u; s < vn->num_segs; ++s) {
                     const auto &seg = vn->h_segs[s];
-                    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT &&
+                    if ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                         (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                          vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)) &&
                         seg.num_entries > 0u) {
                         sum_ld_rows += static_cast<uint64_t>(seg.row_count);
                     }

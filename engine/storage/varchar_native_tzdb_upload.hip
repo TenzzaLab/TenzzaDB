@@ -578,7 +578,7 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
     const size_t flat_fsst_row_overhead =
         2u * Align256(static_cast<size_t>(col.total_rows) * sizeof(uint32_t)) +
         ((null_w > 0ULL) ? Align256(static_cast<size_t>((col.total_rows + 63ULL) >> 6u) * 8u) : 0u);
-    const size_t dict_fsst_row_overhead = new_b_packed + new_b_idx;
+    const size_t dict_fsst_row_overhead = new_b_packed + new_b_idx + new_b_weights;
     const size_t fsst_row_overhead =
         (new_bw >= 1u && new_packed_bytes_u64 <= kMaxCompactPackedBytes &&
          dict_fsst_row_overhead < flat_fsst_row_overhead)
@@ -630,10 +630,11 @@ void CompactTzdbVarcharLocalDictsIfBeneficial(GpuVarcharNativeCompCol &col, hipS
 
     if (fsst_possible &&
         vnative_fsst::TryCompactLocalDictWinnersToFsst(
-            col, d_seg_prefix.As<uint32_t>(), num_segs, d_eid_to_new_code.As<uint32_t>(),
-            d_winner_old_eid.As<uint32_t>(), has_empty, base_code, new_num_entries, new_bw,
-            new_packed_bytes_u64, uniq_ne, uniq_bytes, null_w, empty_w, best_non_fsst_vram,
-            min_fsst_savings, kMaxCompactSegBytes, kMaxCompactPackedBytes, stream)) {
+            col, d_seg_prefix.As<uint32_t>(), num_segs, total_entries,
+            d_eid_to_new_code.As<uint32_t>(), d_winner_old_eid.As<uint32_t>(), has_empty,
+            base_code, new_num_entries, new_bw, new_packed_bytes_u64, uniq_ne, uniq_bytes, null_w,
+            empty_w, best_non_fsst_vram, min_fsst_savings, kMaxCompactSegBytes,
+            kMaxCompactPackedBytes, stream)) {
         d_seg_prefix.sync_stream = nullptr;
         d_meta.sync_stream = nullptr;
         d_eid_to_new_code.sync_stream = nullptr;

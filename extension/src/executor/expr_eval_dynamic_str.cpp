@@ -175,10 +175,30 @@ bool MatchTimestampDiffExpr(const Expression &expr, const Expression *&ts1_out,
     return true;
 }
 
+DeviceColumn MaskInactiveRowsToNullOnGpu(const DeviceColumn &src, const DeviceTable &input,
+                                         int32_t device_id) {
+    if (!input.has_filter_bitmask || input.filter_bitmask.Empty() || src.row_count == 0ULL ||
+        src.row_count != input.row_count) {
+        return ShareColumn(src);
+    }
+    DeviceColumn out = ShareColumn(src);
+    if (out.IsStoreRef() || out.IsTransientDict()) {
+        EnsureFlatOnGpu(out, device_id);
+    }
+    if (out.has_nulls && !out.valid_bits.Empty()) {
+        out.valid_bits =
+            IntersectBitmasksOnGpu(out.valid_bits, input.filter_bitmask, out.row_count, device_id);
+    } else {
+        out.valid_bits = input.filter_bitmask.Share();
+    }
+    out.has_nulls = true;
+    return out;
+}
+
 // Computes exact checked (ts1 - ts2) microseconds on GPU, rejecting +/-infinity timestamps
 // and signed 64-bit subtraction overflow with exact DuckDB exception types.
-DeviceColumn EvalCheckedTsDiffMicrosOnGpu(ExecRuntimeState &state, const DeviceColumn &ts1,
-                                          const DeviceColumn &ts2) {
+DeviceColumn EvalCheckedTsDiffMicrosOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                          const DeviceColumn &ts1, const DeviceColumn &ts2) {
     const int64_t kPosInf = std::numeric_limits<int64_t>::max();
     const int64_t kNegInf = -std::numeric_limits<int64_t>::max();
     const uint8_t ov_fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
@@ -232,9 +252,11 @@ DeviceColumn EvalCheckedTsDiffMicrosOnGpu(ExecRuntimeState &state, const DeviceC
     prog.output_reg = 23u;
     prog.max_live_regs = 24u;
 
+    DeviceColumn ts1_m = MaskInactiveRowsToNullOnGpu(ts1, input, state.device_id);
+    DeviceColumn ts2_m = MaskInactiveRowsToNullOnGpu(ts2, input, state.device_id);
     std::vector<const DeviceColumn *> ins;
-    ins.push_back(&ts1);
-    ins.push_back(&ts2);
+    ins.push_back(&ts1_m);
+    ins.push_back(&ts2_m);
     try {
         return RunCompiledProgramOnGpu(state, prog, ins, LogicalType::BIGINT);
     } catch (const OutOfRangeException &) {
@@ -280,8 +302,8 @@ bool TryIntervalNormalizedTotalMicros(const interval_t &iv, int64_t &out_micros)
     return Interval::TryGetMicro(iv, out_micros);
 }
 
-DeviceColumn EvalEpochMsOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
-                              LogicalTypeId src_tid) {
+DeviceColumn EvalEpochMsOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                              const DeviceColumn &src, LogicalTypeId src_tid) {
     TenzzaExprProgramDesc prog;
     std::memset(&prog, 0, sizeof(prog));
     prog.output_dtype = TENZZA_DTYPE_I64;
@@ -333,7 +355,8 @@ DeviceColumn EvalEpochMsOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
         prog.max_live_regs = 10u;
     }
 
-    std::vector<const DeviceColumn *> ins(1u, &src);
+    DeviceColumn src_m = MaskInactiveRowsToNullOnGpu(src, input, state.device_id);
+    std::vector<const DeviceColumn *> ins(1u, &src_m);
     return RunCompiledProgramOnGpu(state, prog, ins, LogicalType::BIGINT);
 }
 
@@ -545,6 +568,12 @@ bool ParseLikePatternWithEscapeOnHost(const std::string &pattern, const std::str
                                                     error, case_insensitive);
     }
     const char esc_ch = escape_str.empty() ? '\0' : escape_str[0];
+    if (esc_ch == '%' && pattern.find('%') != std::string::npos) {
+        // DuckDB TemplatedLikeOperator skips trailing '%' after end-of-string even when escape=='%'.
+        fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+        error = "LIKE ESCAPE '%' requires row-level evaluation";
+        return false;
+    }
     std::string eff_pat = pattern;
     if (case_insensitive) {
         if (static_cast<uint8_t>(esc_ch) >= 0x80u || PatternHasNonAsciiBytes(pattern)) {
@@ -1240,7 +1269,7 @@ bool TryEvalDynamicScalarFuncOnGpu(ExecRuntimeState &state, const DeviceTable &i
         if (cid == LogicalTypeId::TIMESTAMP || cid == LogicalTypeId::TIMESTAMP_TZ ||
             cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIME) {
             DeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-            out_col = EvalEpochMsOnGpu(state, child, cid);
+            out_col = EvalEpochMsOnGpu(state, input, child, cid);
             return true;
         }
         return false;
@@ -1366,7 +1395,7 @@ bool TryEvalTsDiffExtractOnGpu(ExecRuntimeState &state, const DeviceTable &input
         if (MatchTimestampDiffExpr(fn, ts1_e, ts2_e)) {
             DeviceColumn ts1 = EvaluateExprOnGpu(state, input, *ts1_e, site);
             DeviceColumn ts2 = EvaluateExprOnGpu(state, input, *ts2_e, site);
-            DeviceColumn delta_us = EvalCheckedTsDiffMicrosOnGpu(state, ts1, ts2);
+            DeviceColumn delta_us = EvalCheckedTsDiffMicrosOnGpu(state, input, ts1, ts2);
             std::vector<const DeviceColumn *> pargs(1u, &delta_us);
             if (TryRunDynamicStringOpOnGpu(
                     state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TS_DIFF_INTERVAL), pargs,
@@ -1435,7 +1464,7 @@ bool TryEvalTsDiffExtractOnGpu(ExecRuntimeState &state, const DeviceTable &input
 
     DeviceColumn ts1 = EvaluateExprOnGpu(state, input, *ts1_expr, site);
     DeviceColumn ts2 = EvaluateExprOnGpu(state, input, *ts2_expr, site);
-    DeviceColumn delta_us = EvalCheckedTsDiffMicrosOnGpu(state, ts1, ts2);
+    DeviceColumn delta_us = EvalCheckedTsDiffMicrosOnGpu(state, input, ts1, ts2);
 
     if (kind == 3) {
         out_col = std::move(delta_us);
@@ -1461,6 +1490,8 @@ bool TryEvalTsDiffExtractOnGpu(ExecRuntimeState &state, const DeviceTable &input
         return true;
     }
     if (kind == 4) {
+        DeviceColumn delta_m = MaskInactiveRowsToNullOnGpu(delta_us, input, state.device_id);
+        std::vector<const DeviceColumn *> mins(1u, &delta_m);
         prog.output_dtype = TENZZA_DTYPE_I64;
         SetInstr(prog.instructions[0], TENZZA_EOP_COLUMN, 0, 0, 0, 0, TENZZA_DTYPE_I64);
         SetInstr(prog.instructions[1], TENZZA_EOP_CONSTANT, 1, 0, 0, 0, TENZZA_DTYPE_I64, 0u, 0u,
@@ -1470,7 +1501,7 @@ bool TryEvalTsDiffExtractOnGpu(ExecRuntimeState &state, const DeviceTable &input
         prog.num_instructions = 3u;
         prog.output_reg = 2u;
         prog.max_live_regs = 3u;
-        out_col = RunCompiledProgramOnGpu(state, prog, ins, fn.return_type);
+        out_col = RunCompiledProgramOnGpu(state, prog, mins, fn.return_type);
         return true;
     }
 
@@ -1565,7 +1596,7 @@ bool TryEvalTsDiffIntervalCmpOnGpu(ExecRuntimeState &state, const DeviceTable &i
     if (iv_val.IsNull()) {
         DeviceColumn ts1 = EvaluateExprOnGpu(state, input, *ts1_expr, site);
         DeviceColumn ts2 = EvaluateExprOnGpu(state, input, *ts2_expr, site);
-        (void)EvalCheckedTsDiffMicrosOnGpu(state, ts1, ts2);
+        (void)EvalCheckedTsDiffMicrosOnGpu(state, input, ts1, ts2);
         out_col = MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
         return true;
     }
@@ -1578,7 +1609,7 @@ bool TryEvalTsDiffIntervalCmpOnGpu(ExecRuntimeState &state, const DeviceTable &i
 
     DeviceColumn ts1 = EvaluateExprOnGpu(state, input, *ts1_expr, site);
     DeviceColumn ts2 = EvaluateExprOnGpu(state, input, *ts2_expr, site);
-    DeviceColumn delta_us = EvalCheckedTsDiffMicrosOnGpu(state, ts1, ts2);
+    DeviceColumn delta_us = EvalCheckedTsDiffMicrosOnGpu(state, input, ts1, ts2);
 
     TenzzaExprProgramDesc prog;
     std::memset(&prog, 0, sizeof(prog));

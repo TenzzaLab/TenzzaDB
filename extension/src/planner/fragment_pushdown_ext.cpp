@@ -733,10 +733,16 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                 "ordered aggregate ORDER BY exceeds 4 keys on GPU";
             return false;
         }
+        const bool is_arg_minmax_pre =
+            (lname_pre == "arg_min" || lname_pre == "argmin" || lname_pre == "min_by" ||
+             lname_pre == "arg_max" || lname_pre == "argmax" || lname_pre == "max_by" ||
+             lname_pre == "arg_min_null" || lname_pre == "arg_max_null");
+        const size_t extra_sort_keys =
+            (is_arg_minmax_pre && !out_item.is_distinct) ? 2u : 1u;
         if (allow_sort_order_by &&
-            agg_expr.order_bys->orders.size() + 1u > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-            out_item.fail_reason =
-                "ordered aggregate ORDER BY exceeds 15 keys on GPU";
+            agg_expr.order_bys->orders.size() + extra_sort_keys >
+                static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
+            out_item.fail_reason = "ordered aggregate ORDER BY exceeds GPU sort key limit";
             return false;
         }
         std::string ord_bad_col;

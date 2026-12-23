@@ -455,6 +455,25 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
                 } else {
                     h = CombineHash64(h, SplitMix64(static_cast<uint64_t>(code)));
                 }
+            } else if (fc.kind == 1 && IsSingleSegUniqueDictFsstDev(fc.vn, 0u)) {
+                uint64_t r_vn = row;
+                bool is_null = !RemapFlexStrRow(fc, r_vn);
+                uint32_t code = 0u;
+                if (!is_null) {
+                    const auto &seg0 = fc.vn.d_segs[0];
+                    if (r_vn < seg0.row_start ||
+                        r_vn >= seg0.row_start + static_cast<uint64_t>(seg0.row_count)) {
+                        is_null = true;
+                    } else {
+                        TryReadVNativeLocalDictFromSeg(
+                            fc.vn, 0u, static_cast<uint32_t>(r_vn - seg0.row_start), code, is_null);
+                    }
+                }
+                if (is_null) {
+                    h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+                } else {
+                    h = CombineHash64(h, SplitMix64(static_cast<uint64_t>(code)));
+                }
             } else if (fc.kind == 1 && fc.d_row_ids == nullptr) {
                 uint32_t r_in_seg = 0u;
                 const uint32_t seg_idx =
@@ -571,10 +590,16 @@ inline __host__ __device__ __noinline__ int CompareKeyTuples(const GaggKeySet &k
                         TryReadVNativeLocalDictFromSeg(fc.vn, seg_b, rb, cb, nb)) {
                         if (na != nb) return na ? -1 : 1;
                         if (na || ca == cb) continue;
-                        const auto sp_a = ReadVNativeLocalDictSpanByCode(fc.vn, seg_a, ca);
-                        const auto sp_b = ReadVNativeLocalDictSpanByCode(fc.vn, seg_b, cb);
-                        const int cmp =
-                            tenzza::tl::FsstCompareRow(sp_a, nullptr, nullptr, sp_b, nullptr, nullptr);
+                        const uint64_t *sym_a = nullptr;
+                        const uint8_t *slen_a = nullptr;
+                        const uint64_t *sym_b = nullptr;
+                        const uint8_t *slen_b = nullptr;
+                        const auto sp_a =
+                            ReadVNativeDictSpanByCodeWithSym(fc.vn, seg_a, ca, sym_a, slen_a);
+                        const auto sp_b =
+                            ReadVNativeDictSpanByCodeWithSym(fc.vn, seg_b, cb, sym_b, slen_b);
+                        const int cmp = tenzza::tl::FsstCompareRow(sp_a, sym_a, slen_a, sp_b, sym_b,
+                                                                   slen_b);
                         if (cmp != 0) return cmp;
                         continue;
                     }
@@ -632,7 +657,8 @@ struct VNativeSegSlot {
     uint64_t row_start = 0ULL;
     uint64_t row_end = 0ULL;
     uint32_t num_entries = 0u;
-    // bits 0..7 = key_idx, 8..15 = bit_width, 16..23 = valid_kind, bit 24 = is_local_dict
+    // bits 0..7 = key_idx, 8..15 = bit_width, 16..23 = valid_kind,
+    // bit 24 = is_local_dict, bit 25 = is_unique_dict_fsst
     uint32_t flags = 0xFFu;
     const uint8_t *packed = nullptr;
     const uint64_t *vwords = nullptr;
@@ -641,12 +667,17 @@ struct VNativeSegSlot {
     __device__ inline uint8_t BitWidth() const { return static_cast<uint8_t>((flags >> 8u) & 0xFFu); }
     __device__ inline uint8_t ValidKind() const { return static_cast<uint8_t>((flags >> 16u) & 0xFFu); }
     __device__ inline uint8_t IsLocalDict() const { return static_cast<uint8_t>((flags >> 24u) & 1u); }
+    __device__ inline uint8_t IsUniqueDictFsst() const {
+        return static_cast<uint8_t>((flags >> 25u) & 1u);
+    }
     __device__ inline void SetKeyIdx(uint32_t k) {
         flags = (flags & ~0xFFu) | (k & 0xFFu);
     }
-    __device__ inline void SetSegFlags(uint8_t bw, uint8_t vk, uint8_t is_ld) {
+    __device__ inline void SetSegFlags(uint8_t bw, uint8_t vk, uint8_t is_ld,
+                                       uint8_t is_udf = 0u) {
         flags = (flags & 0xFFu) | (static_cast<uint32_t>(bw) << 8u) |
-                (static_cast<uint32_t>(vk) << 16u) | (static_cast<uint32_t>(is_ld & 1u) << 24u);
+                (static_cast<uint32_t>(vk) << 16u) | (static_cast<uint32_t>(is_ld & 1u) << 24u) |
+                (static_cast<uint32_t>(is_udf & 1u) << 25u);
     }
 };
 
@@ -692,8 +723,14 @@ __device__ inline bool ReloadVNativeSegSlotDev(const GaggFlexVarcharRef &fref,
                      fref.d_ephemeral_seg_dict_base != nullptr && sidx < fref.ephemeral_num_segs)
                         ? fref.d_ephemeral_seg_dict_base[sidx]
                         : 0xFFFFFFFFu;
-    slot.SetSegFlags(seg.bit_width, seg.valid_kind,
-                     (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ? 1u : 0u);
+    const uint8_t is_ld =
+        (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+         seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
+            ? 1u
+            : 0u;
+    const uint8_t is_udf =
+        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && fc.vn.num_segs == 1u) ? 1u : 0u;
+    slot.SetSegFlags(seg.bit_width, seg.valid_kind, is_ld, is_udf);
     slot.num_entries = seg.num_entries;
     slot.packed = fc.vn.d_packed ? (fc.vn.d_packed + seg.packed_off) : nullptr;
     slot.vwords =
@@ -714,6 +751,16 @@ __device__ inline uint64_t HashVNativeKeyWithSlot(const GaggFlexVarcharRef &fref
         }
     }
     const uint32_t row_in_seg = static_cast<uint32_t>(row - slot.row_start);
+    if (slot.IsUniqueDictFsst() != 0u) {
+        if (!tenzza::tl::ValidityBitIsValid(slot.ValidKind(), slot.vwords, row_in_seg)) {
+            return 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(key_k);
+        }
+        const uint32_t code = tenzza::tl::UnpackBitpackedU32(slot.packed, row_in_seg, slot.BitWidth());
+        if (code == 0u || code >= slot.num_entries) {
+            return 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(key_k);
+        }
+        return SplitMix64(static_cast<uint64_t>(code));
+    }
     if (slot.IsLocalDict() != 0u && slot.seg_base != 0xFFFFFFFFu) {
         if (!tenzza::tl::ValidityBitIsValid(slot.ValidKind(), slot.vwords, row_in_seg)) {
             return 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(key_k);
@@ -822,6 +869,7 @@ __device__ inline bool VNativeSegSlotRowsEqualDev(const GaggDeviceCol &col, uint
         }
         if (na != nb) return false;
         if (na || ca == cb) return true;
+        if (sl.IsUniqueDictFsst() != 0u) return false;
         // TZDB VARCHAR_RAW segments are uploaded as LOCAL_DICT with identity codes (1..N), so
         // distinct codes ca != cb can represent identical strings (e.g. "" or repeated URLs).
         const auto &fref = *col.d_flex;
@@ -831,10 +879,14 @@ __device__ inline bool VNativeSegSlotRowsEqualDev(const GaggDeviceCol &col, uint
                 ReadOnlyLoadU64(&fref.d_ephemeral_dict_h64[sl.seg_base + cb])) {
             return false;
         }
-        const auto sp_a = ReadVNativeLocalDictSpanByCode(fc.vn, sl.seg_idx, ca);
-        const auto sp_b = ReadVNativeLocalDictSpanByCode(fc.vn, sl.seg_idx, cb);
-        return tenzza::storage::internal::VNativeSpansEqualDev(sp_a, nullptr, nullptr, sp_b,
-                                                               nullptr, nullptr);
+        const uint64_t *sym_a = nullptr;
+        const uint8_t *slen_a = nullptr;
+        const uint64_t *sym_b = nullptr;
+        const uint8_t *slen_b = nullptr;
+        const auto sp_a = ReadVNativeDictSpanByCodeWithSym(fc.vn, sl.seg_idx, ca, sym_a, slen_a);
+        const auto sp_b = ReadVNativeDictSpanByCodeWithSym(fc.vn, sl.seg_idx, cb, sym_b, slen_b);
+        return tenzza::storage::internal::VNativeSpansEqualDev(sp_a, sym_a, slen_a, sp_b, sym_b,
+                                                               slen_b);
     }
     return VarcharRowsEqual(col, row_a, row_b);
 }

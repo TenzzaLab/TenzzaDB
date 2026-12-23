@@ -646,39 +646,116 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
     const size_t valid_bytes = fc.has_null ? static_cast<size_t>(fc.total_rows) : 0u;
     const size_t zm_bytes = static_cast<size_t>(num_blocks) * sizeof(int64_t);
     const bool alias_payload = IsExactDenseFlatForFixedCol(fc, dst_w);
-    // Keep compressed columns compressed in Store(); materialize flat views strictly as ephemeral
-    // MemoryArbitrator-backed buffers (zero persistent MRU flat cache, zero store evictions).
-    // Non-null low-compression columns (>= 32 MiB and >= 45% of narrowed flat size) that fit
-    // without eviction allocate via StoreAllocWithEvict so they can promote in-place to a single
-    // narrowed zero-copy aliased store entry, avoiding repeated per-query dense-RLE decompression.
+    // Keep compressed columns compressed in Store(); materialize flat views as detachable
+    // SoftCache-budgeted lazy_flat (<= 15% soft cache cap, trimmed LRU before any base eviction
+    // and never incrementing eviction_count), falling back to ephemeral pool buffers when outside
+    // SoftCacheBudgetLocked(). Low-compression non-null columns (>= 32 MiB and >= 45% of narrowed
+    // flat size) that fit without eviction still promote in-place to a zero-copy aliased entry.
     const size_t flat_bytes = alias_payload ? 0u : (data_bytes + valid_bytes);
     bool allow_inplace_promote =
         (!alias_payload && !fc.has_null && fc.has_minmax && fc.num_segs > 0u &&
          fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 45u);
-    if (allow_inplace_promote) {
+    bool allow_soft_lazy_flat = false;
+    size_t soft_trim_need = 0u;
+    if (!alias_payload && flat_bytes > 0u) {
         const size_t alloc_segs_est =
             Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
         const size_t promoted_vram = data_bytes + alloc_segs_est;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
-        const size_t base_used =
-            (Store().used_bytes >= entry->vram_bytes) ? (Store().used_bytes - entry->vram_bytes) : 0u;
-        const bool fits_promote =
-            (flat_bytes <= limit / 3u && promoted_vram <= limit && base_used <= limit - promoted_vram);
-        const bool fits_pin =
-            (!entry->pinned || Store().PinnedBytesLocked() + promoted_vram <= Store().PinBudgetLocked());
-        if (!fits_promote || !fits_pin) {
-            allow_inplace_promote = false;
+        if (allow_inplace_promote) {
+            const size_t base_used =
+                (Store().used_bytes >= entry->vram_bytes) ? (Store().used_bytes - entry->vram_bytes) : 0u;
+            const bool fits_promote =
+                (flat_bytes <= limit / 3u && promoted_vram <= limit && base_used <= limit - promoted_vram);
+            const bool fits_pin =
+                (!entry->pinned || Store().PinnedBytesLocked() + promoted_vram <= Store().PinBudgetLocked());
+            if (!fits_promote || !fits_pin) {
+                allow_inplace_promote = false;
+            }
+        }
+        if (!allow_inplace_promote) {
+            const size_t soft_cap = Store().SoftCacheBudgetLocked();
+            const size_t soft_used = Store().SoftCacheBytesLocked();
+            const size_t store_base_used =
+                (Store().used_bytes >= soft_used) ? (Store().used_bytes - soft_used) : 0u;
+            const bool fits_soft =
+                (flat_bytes <= soft_cap && flat_bytes <= limit &&
+                 entry->vram_bytes <= limit && flat_bytes <= limit - entry->vram_bytes &&
+                 store_base_used <= limit - flat_bytes);
+            const bool fits_pin =
+                (!entry->pinned || Store().PinnedBytesLocked() + flat_bytes <= Store().PinBudgetLocked());
+            if (fits_soft && fits_pin) {
+                allow_soft_lazy_flat = true;
+                if (soft_used > soft_cap - flat_bytes) {
+                    soft_trim_need = std::max(soft_trim_need, soft_used - (soft_cap - flat_bytes));
+                }
+                if (Store().used_bytes > limit - flat_bytes) {
+                    soft_trim_need =
+                        std::max(soft_trim_need, Store().used_bytes - (limit - flat_bytes));
+                }
+            }
         }
     }
-    const bool use_ephemeral_pool = (!alias_payload && !allow_inplace_promote);
+    auto trim_lazy_flat_only = [&](size_t need_bytes) -> uint64_t {
+        std::vector<std::shared_ptr<void>> garbage;
+        uint64_t freed = 0ULL;
+        {
+            tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
+                tenzza::runtime::lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(Store().mu);
+            while (freed < static_cast<uint64_t>(need_bytes)) {
+                size_t sub_bytes = 0u;
+                if (!Store().TrimOneSoftCacheLocked(garbage, entry.get(), &sub_bytes,
+                                                    /*allow_vnative_weights=*/false)) {
+                    break;
+                }
+                freed += static_cast<uint64_t>(sub_bytes);
+            }
+        }
+        garbage.clear();
+        return freed;
+    };
+    if (allow_soft_lazy_flat && soft_trim_need > 0u) {
+        (void)trim_lazy_flat_only(soft_trim_need);
+    }
+    bool use_ephemeral_pool = (!alias_payload && !allow_inplace_promote && !allow_soft_lazy_flat);
 
     void *alloc_data = nullptr;
     uint8_t *alloc_valid = nullptr;
     bool data_from_pool = false;
     bool valid_from_pool = false;
     if (!alias_payload) {
+        if (allow_soft_lazy_flat) {
+            auto try_alloc_soft_no_evict = [&](void **out_p, size_t nb) -> bool {
+                if (hipMalloc(out_p, nb) == hipSuccess) return true;
+                (void)hipGetLastError();
+                DrainAllIdleScratchPools(0);
+                if (hipMalloc(out_p, nb) == hipSuccess) return true;
+                (void)hipGetLastError();
+                if (trim_lazy_flat_only(nb) > 0ULL && hipMalloc(out_p, nb) == hipSuccess) {
+                    return true;
+                }
+                (void)hipGetLastError();
+                return false;
+            };
+            bool soft_ok = try_alloc_soft_no_evict(&alloc_data, data_bytes);
+            if (soft_ok && fc.has_null) {
+                void *vp = nullptr;
+                if (try_alloc_soft_no_evict(&vp, valid_bytes)) {
+                    alloc_valid = static_cast<uint8_t *>(vp);
+                } else {
+                    (void)hipFree(alloc_data);
+                    alloc_data = nullptr;
+                    soft_ok = false;
+                }
+            }
+            if (!soft_ok) {
+                allow_soft_lazy_flat = false;
+                use_ephemeral_pool = true;
+            }
+        }
         if (use_ephemeral_pool) {
             data_from_pool = TryAllocViaOptionalDevicePool(&alloc_data, data_bytes);
             if (!data_from_pool &&
@@ -696,7 +773,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
                 }
                 alloc_valid = static_cast<uint8_t *>(vp);
             }
-        } else {
+        } else if (!allow_soft_lazy_flat) {
             if (!StoreAllocWithEvict(&alloc_data, data_bytes, /*protect=*/entry.get())) {
                 return nullptr;
             }
@@ -999,7 +1076,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         }
     }
 
-    if (alias_payload) {
+    if (alias_payload || allow_soft_lazy_flat) {
         auto attached = Store().AttachLazyFlat(key, entry, std::move(flat));
         return WrapAliasedFlatPin(entry->fixed_comp, attached);
     }

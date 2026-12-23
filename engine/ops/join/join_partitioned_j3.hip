@@ -765,9 +765,9 @@ __device__ __noinline__ void J3MergeBuildOnlyConstAggs(const ZeroMatAggCtxDev &c
                 tenzza::runtime::semantics::CanonicalizeF64(dv * static_cast<double>(blk_cnt));
             AtomicAddF64(&dst[a].val_lo, tot);
         } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
-            AtomicExtremumU64<true>(&dst[a].val_lo, ScalarToOrderKey(as.in_dt, sv));
+            AtomicExtremumU64<true>(&dst[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
         } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
-            AtomicExtremumU64<false>(&dst[a].val_lo, ScalarToOrderKey(as.in_dt, sv));
+            AtomicExtremumU64<false>(&dst[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
         }
     }
 }

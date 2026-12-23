@@ -98,7 +98,8 @@ __device__ inline bool TryReadVNativeLocalDictFromSeg(
     const tenzza::storage::internal::VNativeColView &vn, uint32_t seg_idx, uint32_t row_in_seg,
     uint32_t &code_out, bool &is_null_out) {
     const auto &seg = vn.d_segs[seg_idx];
-    if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+    if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT &&
+        seg.encoding != TENZZA_VNATIVE_SEG_DICT_FSST) {
         return false;
     }
     const uint64_t *vwords =
@@ -129,6 +130,32 @@ __device__ inline tenzza::tl::VarcharNativeRowSpan ReadVNativeLocalDictSpanByCod
         code, seg.num_entries, seg.empty_code, seg.bytes_len,
         vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
         vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+}
+
+__device__ inline bool IsSingleSegUniqueDictFsstDev(
+    const tenzza::storage::internal::VNativeColView &vn, uint32_t seg_idx) {
+    return (vn.num_segs == 1u && seg_idx == 0u &&
+            vn.d_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
+}
+
+__device__ inline tenzza::tl::VarcharNativeRowSpan ReadVNativeDictSpanByCodeWithSym(
+    const tenzza::storage::internal::VNativeColView &vn, uint32_t seg_idx, uint32_t code,
+    const uint64_t *&sym_out, const uint8_t *&slen_out) {
+    sym_out = nullptr;
+    slen_out = nullptr;
+    const auto &seg = vn.d_segs[seg_idx];
+    auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+        code, seg.num_entries, seg.empty_code, seg.bytes_len,
+        vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
+        vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+        sp.is_null == 0u && sp.len > 0u) {
+        sp.is_fsst = 1u;
+        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+        sym_out = vn.d_fsst_syms ? (vn.d_fsst_syms + fbase) : nullptr;
+        slen_out = vn.d_fsst_slens ? (vn.d_fsst_slens + fbase) : nullptr;
+    }
+    return sp;
 }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -641,6 +668,24 @@ inline __host__ __device__ __noinline__ uint64_t HashVarcharRow(const GaggDevice
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
             return SplitMix64(static_cast<uint64_t>(NormGaggDictCode(fref, row)));
         }
+        if (fc.kind == 1 && IsSingleSegUniqueDictFsstDev(fc.vn, 0u)) {
+            uint64_t r_vn = row;
+            if (!RemapFlexStrRow(fc, r_vn)) return 0x9E3779B97F4A7C15ULL;
+            const auto &seg0 = fc.vn.d_segs[0];
+            if (r_vn < seg0.row_start ||
+                r_vn >= seg0.row_start + static_cast<uint64_t>(seg0.row_count)) {
+                return 0x9E3779B97F4A7C15ULL;
+            }
+            uint32_t code = 0u;
+            bool is_null = false;
+            if (TryReadVNativeLocalDictFromSeg(fc.vn, 0u,
+                                               static_cast<uint32_t>(r_vn - seg0.row_start), code,
+                                               is_null)) {
+                return is_null ? 0x9E3779B97F4A7C15ULL
+                               : SplitMix64(static_cast<uint64_t>(code));
+            }
+            return 0x9E3779B97F4A7C15ULL;
+        }
         if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t r_in_seg = 0u;
             const uint32_t seg_idx = tenzza::storage::internal::FindVNativeSegDev(fc.vn, row, r_in_seg);
@@ -701,9 +746,15 @@ inline __host__ __device__ __noinline__ int CompareVarcharRows(const GaggDeviceC
                     TryReadVNativeLocalDictFromSeg(fc.vn, seg_b, rb, cb, nb)) {
                     if (na != nb) return na ? -1 : 1;
                     if (na || ca == cb) return 0;
-                    const auto sp_a = ReadVNativeLocalDictSpanByCode(fc.vn, seg_a, ca);
-                    const auto sp_b = ReadVNativeLocalDictSpanByCode(fc.vn, seg_b, cb);
-                    return tenzza::tl::FsstCompareRow(sp_a, nullptr, nullptr, sp_b, nullptr, nullptr);
+                    const uint64_t *sym_a = nullptr;
+                    const uint8_t *slen_a = nullptr;
+                    const uint64_t *sym_b = nullptr;
+                    const uint8_t *slen_b = nullptr;
+                    const auto sp_a =
+                        ReadVNativeDictSpanByCodeWithSym(fc.vn, seg_a, ca, sym_a, slen_a);
+                    const auto sp_b =
+                        ReadVNativeDictSpanByCodeWithSym(fc.vn, seg_b, cb, sym_b, slen_b);
+                    return tenzza::tl::FsstCompareRow(sp_a, sym_a, slen_a, sp_b, sym_b, slen_b);
                 }
             }
             const uint64_t *sym_a = nullptr;
@@ -758,6 +809,28 @@ inline __host__ __device__ __noinline__ bool VarcharRowsEqual(const GaggDeviceCo
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
             return NormGaggDictCode(fref, row_a) == NormGaggDictCode(fref, row_b);
         }
+        if (fc.kind == 1 && IsSingleSegUniqueDictFsstDev(fc.vn, 0u)) {
+            uint64_t ra_vn = row_a;
+            uint64_t rb_vn = row_b;
+            const bool va = RemapFlexStrRow(fc, ra_vn);
+            const bool vb = RemapFlexStrRow(fc, rb_vn);
+            const auto &seg0 = fc.vn.d_segs[0];
+            const uint64_t end0 = seg0.row_start + static_cast<uint64_t>(seg0.row_count);
+            uint32_t ca = 0u;
+            uint32_t cb = 0u;
+            bool na = !va || ra_vn < seg0.row_start || ra_vn >= end0;
+            bool nb = !vb || rb_vn < seg0.row_start || rb_vn >= end0;
+            if (!na) {
+                TryReadVNativeLocalDictFromSeg(
+                    fc.vn, 0u, static_cast<uint32_t>(ra_vn - seg0.row_start), ca, na);
+            }
+            if (!nb) {
+                TryReadVNativeLocalDictFromSeg(
+                    fc.vn, 0u, static_cast<uint32_t>(rb_vn - seg0.row_start), cb, nb);
+            }
+            if (na != nb) return false;
+            return na || (ca == cb);
+        }
         if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t ra = 0u;
             uint32_t rb = 0u;
@@ -784,10 +857,16 @@ inline __host__ __device__ __noinline__ bool VarcharRowsEqual(const GaggDeviceCo
                             return false;
                         }
                     }
-                    const auto sp_a = ReadVNativeLocalDictSpanByCode(fc.vn, seg_a, ca);
-                    const auto sp_b = ReadVNativeLocalDictSpanByCode(fc.vn, seg_b, cb);
+                    const uint64_t *sym_a = nullptr;
+                    const uint8_t *slen_a = nullptr;
+                    const uint64_t *sym_b = nullptr;
+                    const uint8_t *slen_b = nullptr;
+                    const auto sp_a =
+                        ReadVNativeDictSpanByCodeWithSym(fc.vn, seg_a, ca, sym_a, slen_a);
+                    const auto sp_b =
+                        ReadVNativeDictSpanByCodeWithSym(fc.vn, seg_b, cb, sym_b, slen_b);
                     return tenzza::storage::internal::VNativeSpansEqualDev(
-                        sp_a, nullptr, nullptr, sp_b, nullptr, nullptr);
+                        sp_a, sym_a, slen_a, sp_b, sym_b, slen_b);
                 }
             }
             const uint64_t *sym_a = nullptr;

@@ -1469,7 +1469,7 @@ inline bool LowerTinyAluInstructions(const TenzzaExprProgramDesc &p,
         case TENZZA_EOP_ADD:
         case TENZZA_EOP_SUBTRACT:
         case TENZZA_EOP_MULTIPLY:
-            if (s0 >= 8u || s1 >= 8u) return false;
+            if (s0 >= 8u || s1 >= 8u || ins.aux_u8 != 0u) return false;
             ti.use_mask = 3u;
             if (tenzza::expr::IsSignedIntDType(dt)) {
                 ti.op = (ins.opcode == TENZZA_EOP_ADD)

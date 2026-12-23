@@ -402,7 +402,13 @@ __global__ void MeasureLocalDictEntriesKernel(tenzza::storage::internal::VNative
             lc, seg.num_entries, seg.empty_code, seg.bytes_len,
             vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
             vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
-        const uint32_t len = (sp.is_null != 0u) ? 0u : sp.len;
+        uint32_t len = (sp.is_null != 0u) ? 0u : sp.len;
+        if (len > 0u && sp.ptr != nullptr && seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+            seg.has_symtable != 0u && vn.d_fsst_slens != nullptr) {
+            len = tenzza::tl::FsstMeasureLen(
+                sp.ptr, 0u, sp.len,
+                vn.d_fsst_slens + static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL);
+        }
         d_lens_out[eid] = len;
         local_bytes += static_cast<uint64_t>(len);
     }
@@ -427,7 +433,14 @@ __global__ void CopyLocalDictEntriesKernel(tenzza::storage::internal::VNativeCol
             vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
         if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
             uint8_t *dst = d_dst_bytes + d_offs[eid];
-            for (uint32_t i = 0u; i < sp.len; ++i) dst[i] = sp.ptr[i];
+            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
+                vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr) {
+                const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, vn.d_fsst_syms + fbase,
+                                                   vn.d_fsst_slens + fbase, dst, 0u);
+            } else {
+                for (uint32_t i = 0u; i < sp.len; ++i) dst[i] = sp.ptr[i];
+            }
         }
     }
 }
@@ -1644,7 +1657,12 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
                 continue;
             }
-            if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.num_entries == 0u) {
+            const bool seg_dict_ok =
+                (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
+                (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                 (seg.has_symtable == 0u ||
+                  (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+            if (!seg_dict_ok || seg.num_entries == 0u) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             }
             const uint32_t valid_ents = (seg.num_entries > 1u) ? (seg.num_entries - 1u) : 0u;

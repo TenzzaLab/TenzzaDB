@@ -267,6 +267,12 @@ bool ParseLikePatternWithEscapeLocal(const std::string &pattern, const std::stri
                                                     error, case_insensitive);
     }
     const char esc_ch = escape_str.empty() ? '\0' : escape_str[0];
+    if (esc_ch == '%' && pattern.find('%') != std::string::npos) {
+        // DuckDB TemplatedLikeOperator skips trailing '%' after end-of-string even when escape=='%'.
+        fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+        error = "LIKE ESCAPE '%' requires row-level evaluation";
+        return false;
+    }
     std::string eff_pat = pattern;
     if (case_insensitive) {
         if (static_cast<uint8_t>(esc_ch) >= 0x80u) {

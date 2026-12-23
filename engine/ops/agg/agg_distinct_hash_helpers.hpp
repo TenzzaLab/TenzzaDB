@@ -222,6 +222,12 @@ __device__ inline bool HashVarcharRowFastMode3Dev(const GaggDeviceCol &col, uint
         bool is_null = true;
         if (TryReadVNativeLocalDictFromSeg(vn, seg_idx, r_in_seg, code, is_null)) {
             if (is_null) return false;
+            if (IsSingleSegUniqueDictFsstDev(vn, seg_idx)) {
+                k0_out = SplitMix64(static_cast<uint64_t>(code));
+                if (k0_out == 0ULL) k0_out = 1ULL;
+                if constexpr (kNeedLen) k1_out = static_cast<uint64_t>(code);
+                return true;
+            }
             const bool has_eph =
                 (fref.d_ephemeral_dict_h64 != nullptr && seg_idx < fref.ephemeral_num_segs &&
                  fref.d_ephemeral_seg_dict_base[seg_idx] != 0xFFFFFFFFu);
@@ -229,15 +235,39 @@ __device__ inline bool HashVarcharRowFastMode3Dev(const GaggDeviceCol &col, uint
                 k0_out = fref.d_ephemeral_dict_h64[fref.d_ephemeral_seg_dict_base[seg_idx] + code];
                 if (k0_out == 0ULL) k0_out = 1ULL;
                 if constexpr (kNeedLen) {
-                    k1_out = (d_ld_canon_len != nullptr && d_ld_prefix != nullptr)
-                                 ? d_ld_canon_len[d_ld_prefix[seg_idx] + code]
-                                 : static_cast<uint64_t>(
-                                       ReadVNativeLocalDictSpanByCode(vn, seg_idx, code).len);
+                    if (d_ld_canon_len != nullptr && d_ld_prefix != nullptr) {
+                        k1_out = d_ld_canon_len[d_ld_prefix[seg_idx] + code];
+                    } else {
+                        const uint64_t *sym_c = nullptr;
+                        const uint8_t *slen_c = nullptr;
+                        const auto sp_c =
+                            ReadVNativeDictSpanByCodeWithSym(vn, seg_idx, code, sym_c, slen_c);
+                        k1_out = static_cast<uint64_t>(
+                            (sp_c.is_fsst != 0u)
+                                ? tenzza::tl::FsstMeasureLen(sp_c.ptr, 0u, sp_c.len, slen_c)
+                                : sp_c.len);
+                    }
                 }
                 return true;
             }
-            const auto sp = ReadVNativeLocalDictSpanByCode(vn, seg_idx, code);
+            const uint64_t *sym_c = nullptr;
+            const uint8_t *slen_c = nullptr;
+            const auto sp = ReadVNativeDictSpanByCodeWithSym(vn, seg_idx, code, sym_c, slen_c);
             if (sp.is_null != 0u) return false;
+            if (sp.is_fsst != 0u) {
+                const uint32_t dlen = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, slen_c);
+                k0_out = (dlen == 0u)
+                             ? 0xBF58476D1CE4E5B9ULL
+                             : tenzza::tl::FsstHashBytes64WithLen(sp.ptr, 0u, sp.len, sym_c, slen_c,
+                                                                  dlen);
+                if (k0_out == 0ULL) k0_out = 1ULL;
+                if constexpr (kNeedLen) {
+                    k1_out = (d_ld_canon_len != nullptr && d_ld_prefix != nullptr)
+                                 ? d_ld_canon_len[d_ld_prefix[seg_idx] + code]
+                                 : static_cast<uint64_t>(dlen);
+                }
+                return true;
+            }
             k0_out = (sp.len == 0u) ? 0xBF58476D1CE4E5B9ULL : FastHashBytes64Exact(sp.ptr, sp.len);
             if (k0_out == 0ULL) k0_out = 1ULL;
             if constexpr (kNeedLen) {
@@ -308,7 +338,8 @@ __device__ inline bool FastDistVarcharRowsEqual(const GaggDeviceCol &col, uint32
             seg_b = tenzza::storage::internal::FindVNativeSegDev(vn, abs_b, rb);
             if (seg_b == 0xFFFFFFFFu) return false;
         }
-        if (seg_a == seg_b && sa_desc.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+        if (seg_a == seg_b && (sa_desc.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                               sa_desc.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)) {
             uint32_t ca = 0u;
             uint32_t cb = 0u;
             bool na = false;
@@ -317,11 +348,14 @@ __device__ inline bool FastDistVarcharRowsEqual(const GaggDeviceCol &col, uint32
                 TryReadVNativeLocalDictFromSeg(vn, seg_b, rb, cb, nb)) {
                 if (na != nb) return false;
                 if (na || ca == cb) return true;
-                const auto sp_a = ReadVNativeLocalDictSpanByCode(vn, seg_a, ca);
-                const auto sp_b = ReadVNativeLocalDictSpanByCode(vn, seg_b, cb);
-                if (sp_a.len != sp_b.len) return false;
-                return sp_a.len == 0u ||
-                       tenzza::storage::internal::BytesEqUnaligned(sp_a.ptr, sp_b.ptr, sp_a.len);
+                if (IsSingleSegUniqueDictFsstDev(vn, seg_a)) return false;
+                if (sa_desc.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                    const auto sp_a = ReadVNativeLocalDictSpanByCode(vn, seg_a, ca);
+                    const auto sp_b = ReadVNativeLocalDictSpanByCode(vn, seg_b, cb);
+                    if (sp_a.len != sp_b.len) return false;
+                    return sp_a.len == 0u ||
+                           tenzza::storage::internal::BytesEqUnaligned(sp_a.ptr, sp_b.ptr, sp_a.len);
+                }
             }
         }
         const uint64_t *sym_a = nullptr;

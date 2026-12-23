@@ -28,7 +28,7 @@ constexpr int32_t kQuantileHistFallback = 1;
 __device__ __forceinline__ void WriteQuantileCont64NoFma(
     void *dst, int32_t dst_dtype, uint64_t idx, int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
     double frac) {
-    if (k_lo == k_hi || frac <= 0.0) {
+    if (frac <= 0.0) {
         WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
     }
@@ -39,14 +39,24 @@ __device__ __forceinline__ void WriteQuantileCont64NoFma(
     if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
         const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
         const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-        if (d_lo == d_hi) {
-            WriteF64Dst(dst, dst_dtype, idx, d_lo);
-        } else {
+        double res = d_lo;
+        if (d_lo == 0.0 && d_hi == 0.0) {
+            // DuckDB 1.3.0 CastInterpolation::Interpolate:
+            // DOUBLE uses lo*(1-d)+hi*d (preserves -0.0 iff both -0.0);
+            // FLOAT uses lo + (hi-lo)*d (-0.0 + +0.0 = +0.0f).
+            res = (dst_dtype == TENZZA_DTYPE_F64)
+                      ? (d_lo * (1.0 - frac) + d_hi * frac)
+                      : (d_lo + frac * (d_hi - d_lo));
+        } else if (d_lo != d_hi) {
             const volatile double diff = d_hi - d_lo;
             const volatile double prod = frac * diff;
-            const double res = d_lo + prod;
-            WriteF64Dst(dst, dst_dtype, idx, res);
+            res = d_lo + prod;
         }
+        WriteF64Dst(dst, dst_dtype, idx, res);
+        return;
+    }
+    if (k_lo == k_hi) {
+        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
     }
     if (dst_dtype == TENZZA_DTYPE_I128) {
@@ -168,7 +178,7 @@ __global__ void ExtQuantileGroupedHistPass1Kernel(GaggDeviceCol val_col,
         if (gid == kInvalidGroupId || gid >= num_groups) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
-        const uint64_t k = EncodeTotalOrderKey64Fixed(val_col, r);
+        const uint64_t k = EncodeSignPreservingOrderKey64Fixed(val_col, r);
         const uint32_t bin = static_cast<uint32_t>((k >> shift) & 0xFFULL);
         const uint32_t hk = (gid << 8u) | bin;
         if (hk == run_key) {
@@ -281,7 +291,7 @@ __global__ void ExtQuantileGroupedZoomKernel(GaggDeviceCol val_col, const uint64
         if (zb >= ze) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
-        const uint64_t k = EncodeTotalOrderKey64Fixed(val_col, r);
+        const uint64_t k = EncodeSignPreservingOrderKey64Fixed(val_col, r);
         for (uint32_t z = zb; z < ze; ++z) {
             if ((k & s_zmask[z]) == s_zval[z]) {
                 const uint32_t sub = static_cast<uint32_t>((k >> s_zshift[z]) & 0xFFULL);
@@ -362,7 +372,7 @@ __global__ void ExtQuantileGroupedCompactCandKernel(GaggDeviceCol val_col,
         if (bb >= be) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
-        const uint64_t k = EncodeTotalOrderKey64Fixed(val_col, r);
+        const uint64_t k = EncodeSignPreservingOrderKey64Fixed(val_col, r);
         for (uint32_t b = bb; b < be; ++b) {
             if ((k & s_mask[b]) == s_val[b]) {
                 const uint32_t pos = atomicAdd(&d_bkt_cursor[b], 1u);
@@ -430,7 +440,7 @@ __device__ __forceinline__ uint32_t EncodeCompactOrderU32(const GaggDeviceCol &c
     case TENZZA_DTYPE_U32:
         return static_cast<const uint32_t *>(col.data)[r];
     case TENZZA_DTYPE_F32:
-        return tenzza::runtime::prim::FloatToCanonicalOrderKey(
+        return tenzza::runtime::semantics::FloatSignPreservingOrderKey(
             static_cast<const float *>(col.data)[r]);
     default:
         return 0u;
@@ -1345,7 +1355,7 @@ __global__ void ExtPackValidGid16Key64Kernel(GaggDeviceCol val_col, const uint64
             const uint32_t gid = StreamLoadU32(&d_row_gids[r]);
             if (gid < num_groups && (agg_filter == nullptr || RowIsValid(agg_filter, r)) &&
                 ColRowValidFixed(val_col, r)) {
-                ord = EncodeTotalOrderKey64Fixed(val_col, r);
+                ord = EncodeSignPreservingOrderKey64Fixed(val_col, r);
                 g16 = static_cast<uint16_t>(gid);
                 keep = 1u;
                 if (!l_any || ord < l_min) l_min = ord;
@@ -1599,8 +1609,11 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
     const uint32_t fgrid = std::max<uint32_t>(1u, GridBlocksFor(vcnt));
     const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
 
-    // Zero-sort fast path when all valid values are identical.
-    if (h_mm[0] == h_mm[1]) {
+    // Zero-sort fast path when all valid values are identical (skip for F32 -0.0 because
+    // DuckDB 1.3.0 continuous interpolation of even-count FLOAT -0.0 returns +0.0f).
+    const bool const_f32_neg0 =
+        (ad.val_col.dtype == TENZZA_DTYPE_F32 && h_mm[0] == 0x7FFFFFFFULL);
+    if (h_mm[0] == h_mm[1] && !const_f32_neg0) {
         d_keys_a.Reset();
         DeviceBuf d_non_empty;
         if (!d_non_empty.Alloc(g * sizeof(uint8_t), &tracker) ||

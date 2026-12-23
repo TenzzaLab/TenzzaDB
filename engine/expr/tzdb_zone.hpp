@@ -77,6 +77,13 @@ __device__ inline int64_t TruncateLocal(int64_t local, int32_t part) {
 
 __device__ inline bool Evaluate(ZoneView zone, int32_t op, int32_t part,
                                 int64_t input, int64_t &result) {
+    constexpr int64_t kTsPosInf = INT64_MAX;
+    constexpr int64_t kTsNegInf = -INT64_MAX;
+    if ((op == TENZZA_TZ_TO_LOCAL_TS || op == TENZZA_TZ_FROM_LOCAL_TS) &&
+        (input == kTsPosInf || input == kTsNegInf)) {
+        result = input;
+        return true;
+    }
     if (input < INT64_MIN + 370 * kDayUs || input > INT64_MAX - 2 * kDayUs) return false;
     if (op == TENZZA_TZ_FROM_LOCAL_TS) {
         result = input - zone.OffsetUs<true>(input);

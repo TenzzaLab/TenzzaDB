@@ -279,6 +279,76 @@ def parity_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
                 (104, 'B', 10, 1, 200.0),
                 (105, 'B', 25, 2, 205.0),
                 (106, 'D', 12, 1, 300.0);
+
+            -- 5. Regression tables for P0-2, P0-3, P1-4, P1-5, P1-6.
+            CREATE TABLE cal_inf_t (
+                id INTEGER,
+                p INTEGER,
+                tz TIMESTAMPTZ,
+                d DATE,
+                x DOUBLE
+            );
+            INSERT INTO cal_inf_t VALUES
+                (1, 0, TIMESTAMPTZ '-infinity',             DATE '2024-02-14', 1.0),
+                (2, 0, TIMESTAMPTZ '2024-01-15 00:00:00+00', DATE '2024-02-15', 2.0),
+                (3, 0, TIMESTAMPTZ '2024-02-16 00:00:00+00', DATE '2024-03-15', 4.0),
+                (4, 0, TIMESTAMPTZ 'infinity',              DATE '2024-03-16', 8.0),
+                (5, 1, TIMESTAMPTZ '2024-02-01 00:00:00+00', DATE '2024-02-14', 10.0),
+                (6, 1, TIMESTAMPTZ 'infinity',              DATE '2024-03-15', 20.0);
+
+            CREATE TABLE cal_nonfinite_t (
+                id INTEGER,
+                p INTEGER,
+                dt DATE,
+                x DOUBLE
+            );
+            INSERT INTO cal_nonfinite_t VALUES
+                (1, 0, DATE '2024-01-01', 'nan'::DOUBLE),
+                (2, 0, DATE '2024-01-15', 1.0),
+                (3, 1, DATE '2024-01-01', 'inf'::DOUBLE),
+                (4, 1, DATE '2024-01-15', '-inf'::DOUBLE),
+                (5, 2, DATE '2024-01-01', 1e308),
+                (6, 2, DATE '2024-01-15', 1.0),
+                (7, 3, DATE '2024-01-01', 10.0),
+                (8, 3, DATE '2024-01-15', 20.0),
+                (9, 3, DATE '2024-02-05', 10.0);
+
+            CREATE TABLE stats_nonfinite_t (
+                g INTEGER,
+                x DOUBLE,
+                y DOUBLE
+            );
+            INSERT INTO stats_nonfinite_t VALUES
+                (0, 1.0, 5.0),
+                (0, 2.0, 5.0),
+                (0, 3.0, 5.0),
+                (0, 'nan'::DOUBLE, 5.0),
+                (1, 1.0, 5.0),
+                (1, 2.0, 5.0),
+                (1, 3.0, 5.0),
+                (1, 'inf'::DOUBLE, 5.0),
+                (2, 5.0, 1.0),
+                (2, 5.0, 'nan'::DOUBLE),
+                (3, 1.0, 1.0),
+                (3, 2.0, 'nan'::DOUBLE);
+
+            CREATE TABLE ord_dist_t (
+                id INTEGER,
+                g INTEGER,
+                v VARCHAR,
+                o INTEGER,
+                z INTEGER
+            );
+            INSERT INTO ord_dist_t VALUES
+                (1, 0, 'a', 1, 10),
+                (2, 0, 'b', 1, 20),
+                (3, 0, 'c', 1, 30),
+                (4, 0, 'a', 1, 40),
+                (5, 0, 'c', 1, 80),
+                (6, 0, 'd', 2, 50),
+                (7, 1, 'x', 1, 10),
+                (8, 1, 'y', 1, 60),
+                (9, 1, 'y', 1, 90);
             """
         )
     finally:
@@ -435,12 +505,44 @@ def test_framed_window_distinct_and_extended_parity(
             ORDER BY id
             """,
         ),
+        (
+            "timestamptz_calendar_range_with_inf_non_utc_offset",
+            """
+            SELECT id,
+                   COUNT(*) OVER (PARTITION BY p ORDER BY tz RANGE BETWEEN INTERVAL '1 month 1 day' PRECEDING AND INTERVAL '1 month 1 day' FOLLOWING) AS c_tz_inf,
+                   SUM(x) OVER (PARTITION BY p ORDER BY tz RANGE BETWEEN INTERVAL '1 month 1 day' PRECEDING AND CURRENT ROW) AS s_tz_inf
+            FROM cal_inf_t
+            ORDER BY id
+            """,
+        ),
+        (
+            "date_calendar_range_subday_12_hours_precision",
+            """
+            SELECT id,
+                   COUNT(*) OVER (PARTITION BY p ORDER BY d RANGE BETWEEN INTERVAL '1 month 12 hours' PRECEDING AND CURRENT ROW) AS c_subday,
+                   SUM(x) OVER (PARTITION BY p ORDER BY d RANGE BETWEEN INTERVAL '1 month 12 hours' PRECEDING AND CURRENT ROW) AS s_subday
+            FROM cal_inf_t
+            ORDER BY id
+            """,
+        ),
+        (
+            "calendar_range_nonfinite_and_1e308_isolation",
+            """
+            SELECT id,
+                   SUM(x) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) AS s_f64,
+                   AVG(x) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) AS a_f64,
+                   SUM(DISTINCT x) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1 month' FOLLOWING) AS sd_cum,
+                   SUM(DISTINCT x) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) AS sd_win
+            FROM cal_nonfinite_t
+            ORDER BY id
+            """,
+        ),
     ],
 )
 def test_calendar_interval_and_wide_decimal_range_parity(
     parity_db: Path, disable_spec: bool, name: str, sql: str
 ) -> None:
-    tz = "America/New_York" if "timestamptz" in name else "UTC"
+    tz = "Etc/GMT+5" if "non_utc_offset" in name else ("America/New_York" if "timestamptz" in name else "UTC")
     _run_parity(parity_db, sql, disable_specializations=disable_spec, ctx=name, timezone=tz)
 
 
@@ -491,6 +593,30 @@ def test_calendar_interval_and_wide_decimal_range_parity(
                 SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT 0%)
                 UNION ALL
                 SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT 100%)
+            ) t
+            """,
+        ),
+        (
+            "limit_expr_percent_union_all_no_cse_collision",
+            """
+            SELECT COUNT(*), SUM(id) FROM (
+                SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT (10 + 0)%)
+                UNION ALL
+                SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT (50 + 0)%)
+            ) t
+            """,
+        ),
+        (
+            "limit_expr_count_and_offset_union_all_no_cse_collision",
+            """
+            SELECT COUNT(*), SUM(id) FROM (
+                SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT (1 + 1))
+                UNION ALL
+                SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT (2 + 2))
+                UNION ALL
+                SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT 3 OFFSET (1 + 1))
+                UNION ALL
+                SELECT * FROM (SELECT id FROM win_t ORDER BY id LIMIT 3 OFFSET (4 + 4))
             ) t
             """,
         ),
@@ -632,9 +758,91 @@ def test_positional_limit_percent_and_asof_parity(
             ORDER BY g
             """,
         ),
+        (
+            "distinct_ordered_mode_and_argmin_agg",
+            """
+            SELECT g,
+                   MODE(DISTINCT v ORDER BY v DESC) AS m_desc,
+                   MODE(DISTINCT v ORDER BY v ASC) AS m_asc,
+                   ARG_MIN(DISTINCT v, o ORDER BY v DESC) AS am_desc,
+                   ARG_MIN(DISTINCT v, o ORDER BY v ASC) AS am_asc,
+                   ARG_MIN(DISTINCT v, o, 1 ORDER BY v DESC) AS am1_desc,
+                   ARG_MIN(DISTINCT v, o, 1 ORDER BY v ASC) AS am1_asc,
+                   ARG_MAX(DISTINCT v, o ORDER BY v DESC) AS ax_desc,
+                   ARG_MAX(DISTINCT v, o, 1 ORDER BY v DESC) AS ax1_desc
+            FROM ord_dist_t
+            GROUP BY g
+            ORDER BY g
+            """,
+        ),
+        (
+            "distinct_ordered_mode_and_argmin_window_z",
+            """
+            SELECT id,
+                   MODE(DISTINCT v ORDER BY z DESC) OVER (PARTITION BY g) AS mw_desc,
+                   MODE(DISTINCT v ORDER BY z ASC) OVER (PARTITION BY g) AS mw_asc,
+                   ARG_MIN(DISTINCT v, o ORDER BY z DESC) OVER (PARTITION BY g) AS amw_desc,
+                   ARG_MIN(DISTINCT v, o ORDER BY z ASC) OVER (PARTITION BY g) AS amw_asc,
+                   ARG_MIN(DISTINCT v, o, 1 ORDER BY z DESC) OVER (PARTITION BY g) AS am1w_desc,
+                   ARG_MIN(DISTINCT v, o, 1 ORDER BY z ASC) OVER (PARTITION BY g) AS am1w_asc
+            FROM ord_dist_t
+            ORDER BY id
+            """,
+        ),
+        (
+            "regr_r2_const_x_nan_y_returns_null",
+            """
+            SELECT g, REGR_R2(y, x) AS r2
+            FROM stats_nonfinite_t
+            WHERE g = 2
+            GROUP BY g
+            """,
+        ),
     ],
 )
 def test_statistical_regression_topk_and_quantile_parity(
     parity_db: Path, disable_spec: bool, name: str, sql: str
 ) -> None:
     _run_parity(parity_db, sql, disable_specializations=disable_spec, ctx=name)
+
+
+@pytest.mark.parametrize("disable_spec", [False, True])
+@pytest.mark.parametrize(
+    ("name", "sql"),
+    [
+        ("kurtosis_nan_throws", "SELECT KURTOSIS(x) FROM stats_nonfinite_t WHERE g = 0"),
+        ("kurtosis_inf_throws", "SELECT KURTOSIS(x) FROM stats_nonfinite_t WHERE g = 1"),
+        ("kurtosis_pop_nan_throws", "SELECT KURTOSIS_POP(x) FROM stats_nonfinite_t WHERE g = 0"),
+        ("kurtosis_pop_inf_throws", "SELECT KURTOSIS_POP(x) FROM stats_nonfinite_t WHERE g = 1"),
+        ("regr_r2_nan_x_const_y_throws", "SELECT REGR_R2(y, x) FROM stats_nonfinite_t WHERE g = 0"),
+        ("regr_r2_var_x_nan_y_throws", "SELECT REGR_R2(y, x) FROM stats_nonfinite_t WHERE g = 3"),
+    ],
+)
+def test_kurtosis_and_regr_r2_nonfinite_error_parity(
+    parity_db: Path, disable_spec: bool, name: str, sql: str
+) -> None:
+    cpu_con = duckdb.connect(str(parity_db), read_only=True, config={"threads": "2"})
+    try:
+        with pytest.raises(duckdb.OutOfRangeException):
+            cpu_con.execute(sql).fetchall()
+    finally:
+        cpu_con.close()
+
+    assert _GPU_DEVICE is not None
+    gpu_con = tenzza.connect(
+        str(parity_db),
+        mode="gpu",
+        device=_GPU_DEVICE,
+        read_only=True,
+        cpu_threads=2,
+    )
+    try:
+        if disable_spec:
+            gpu_con.execute("SET tenzza_disable_specializations = true")
+        with pytest.raises(duckdb.OutOfRangeException) as exc_info:
+            gpu_con.execute(sql).fetchall()
+        assert "NATIVE_PLAN_UNAVAILABLE" not in str(exc_info.value), (
+            f"{name}[disable_spec={disable_spec}]: unexpected plan rejection: {exc_info.value}"
+        )
+    finally:
+        gpu_con.close()

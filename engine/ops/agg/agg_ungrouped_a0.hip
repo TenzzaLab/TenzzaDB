@@ -926,7 +926,8 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
                                 const uint32_t *d_selected_gids_or_null, bool use_welford_soa,
                                 TenzzaAggResultDesc *result, ScratchBudgetTracker &tracker,
                                 const uint32_t *d_extra_overflow_or_null,
-                                const InlineKeyMaterializeView *inline_keys_or_null) {
+                                const InlineKeyMaterializeView *inline_keys_or_null,
+                                int32_t skip_key_idx) {
     if (out_groups > result->capacity_groups) {
         result->out_num_groups = out_groups;
         return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
@@ -964,6 +965,7 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
 
     if (has_out_keys) {
         for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
+            if (static_cast<int32_t>(k) == skip_key_idx) continue;
             TenzzaColumnView *kdst = &result->out_key_cols[k];
             if ((ctx.inline_exprs.inline_key_mask & (1u << k)) != 0u) {
                 const auto &kref = ctx.inline_exprs.key_progs[k];

@@ -544,32 +544,17 @@ static DeviceColumn RunAddMonthsAndMicrosI64(ExecRuntimeState &state, const Devi
         cur = 1u;
     }
     if (add_micros != 0LL) {
-        // Preserve DuckDB +/-infinity sentinels when adding fixed microseconds.
-        const uint8_t r_pos_inf = 2u;
-        const uint8_t r_neg_inf = 3u;
-        const uint8_t r_is_pinf = 4u;
-        const uint8_t r_is_ninf = 5u;
-        const uint8_t r_is_inf = 6u;
-        const uint8_t r_delta = 7u;
-        const uint8_t r_sum = 8u;
-        const uint8_t r_res = 9u;
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_pos_inf, 0u, 0u, TENZZA_DTYPE_I64,
-                  std::numeric_limits<int64_t>::max());
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_neg_inf, 0u, 0u, TENZZA_DTYPE_I64,
-                  std::numeric_limits<int64_t>::min());
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_EQUAL, r_is_pinf, cur, r_pos_inf,
-                  TENZZA_DTYPE_BOOL);
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_EQUAL, r_is_ninf, cur, r_neg_inf,
-                  TENZZA_DTYPE_BOOL);
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_OR, r_is_inf, r_is_pinf, r_is_ninf,
-                  TENZZA_DTYPE_BOOL);
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_delta, 0u, 0u, TENZZA_DTYPE_I64,
-                  add_micros);
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_ADD, r_sum, cur, r_delta, TENZZA_DTYPE_I64,
-                  0LL, ov_fl);
-        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_CASE_WHEN, r_res, r_is_inf, cur,
-                  TENZZA_DTYPE_I64, 0LL, 0u, r_sum);
-        cur = r_res;
+        // Preserve DuckDB +/-infinity sentinels (+/-INT64_MAX) and reject finite collisions
+        // with +/-INT64_MAX or INT64_MIN via aux_u8=1 sentinel-preserving checked ADD.
+        const uint8_t r_delta = static_cast<uint8_t>(cur + 1u);
+        const uint8_t r_sum = static_cast<uint8_t>(cur + 2u);
+        InitWindowExprInstr(prog.instructions[pc++], TENZZA_EOP_CONSTANT, r_delta, 0u, 0u,
+                            TENZZA_DTYPE_I64, add_micros);
+        const uint16_t add_pc = pc++;
+        InitWindowExprInstr(prog.instructions[add_pc], TENZZA_EOP_ADD, r_sum, cur, r_delta,
+                            TENZZA_DTYPE_I64, 0LL, ov_fl);
+        prog.instructions[add_pc].aux_u8 = 1u;
+        cur = r_sum;
     }
     prog.num_instructions = pc;
     prog.output_reg = cur;
@@ -663,7 +648,12 @@ static DeviceColumn EvalRangeTargetColumnOnGpu(ExecRuntimeState &state, const De
     }
     DeviceColumn col = EvaluateExprOnGpu(state, input, bound_expr, ExprLoweringSite::PROJECTION);
     if (col.logical_type != target_type) {
-        col = CastColumnOnGpu(state, col, target_type);
+        // Keep DATE +/- INTERVAL -> TIMESTAMP precision instead of truncating back to DATE;
+        // the caller widens s_ord0 to TIMESTAMP via checked DATE -> TIMESTAMP cast.
+        if (!(target_type.id() == LogicalTypeId::DATE &&
+              col.logical_type.id() == LogicalTypeId::TIMESTAMP)) {
+            col = CastColumnOnGpu(state, col, target_type);
+        }
     }
     if (col.IsStoreRef() || col.IsTransientDict()) {
         EnsureFlatOnGpu(col, state.device_id);
@@ -1338,8 +1328,14 @@ void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &
             DeviceColumn s_target = GatherColumn(target_orig, out_frame.perm_i32.data.As<int32_t>(),
                                                  n, false, state.device_id);
             EnsureFlatOnGpu(s_target, state.device_id);
-            CheckRangeTargetDirectionOnGpu(state, s_ord0, s_target, is_prec, order_desc);
-            return ResolveRangeBoundViaAsofOnGpu(state, out_frame.s_pid, s_ord0, s_target,
+            DeviceColumn cmp_ord =
+                (s_ord0.logical_type.id() == LogicalTypeId::DATE &&
+                 s_target.logical_type.id() == LogicalTypeId::TIMESTAMP)
+                    ? CastColumnOnGpu(state, s_ord0, LogicalType::TIMESTAMP)
+                    : ShareColumn(s_ord0);
+            EnsureFlatOnGpu(cmp_ord, state.device_id);
+            CheckRangeTargetDirectionOnGpu(state, cmp_ord, s_target, is_prec, order_desc);
+            return ResolveRangeBoundViaAsofOnGpu(state, out_frame.s_pid, cmp_ord, s_target,
                                                  out_frame.peer_lo, out_frame.peer_hi, nn_lo, nn_hi,
                                                  is_start, order_desc);
         }

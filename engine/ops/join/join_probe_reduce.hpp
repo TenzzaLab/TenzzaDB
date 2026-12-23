@@ -193,7 +193,7 @@ __global__ void ReduceJoinKeysKernel(CoreProbeParams pm, ProbeReduction r,
                                         NegativeJoinValue(as.in_dt, value) ? -1LL : 0LL);
                 else atomicAdd(reinterpret_cast<U64 *>(&s.val_lo), static_cast<U64>(value));
             } else if (as.agg_op == TENZZA_AGG_OP_MIN || as.agg_op == TENZZA_AGG_OP_MAX) {
-                const uint64_t key = ScalarToOrderKey(as.in_dt, value);
+                const uint64_t key = ScalarToMinMaxOrderKey(as.in_dt, value);
                 // Complementing MIN lets both extrema start at zero.
                 atomicMax(reinterpret_cast<U64 *>(&s.val_lo),
                           static_cast<U64>(as.agg_op == TENZZA_AGG_OP_MIN ? ~key : key));
@@ -315,9 +315,9 @@ __global__ void MergeJoinRowsKernel(CoreProbeParams pm, ProbeReduction r, const 
             atomicAdd(reinterpret_cast<U64 *>(&dst[a].count), static_cast<U64>(count));
             if (as.agg_op == TENZZA_AGG_OP_SUM_I128) AddRepeatedValue(dst[a], as.in_dt, v, count);
             else if (as.agg_op == TENZZA_AGG_OP_MIN)
-                atomicMin(reinterpret_cast<U64 *>(&dst[a].val_lo), static_cast<U64>(ScalarToOrderKey(as.in_dt, v)));
+                atomicMin(reinterpret_cast<U64 *>(&dst[a].val_lo), static_cast<U64>(ScalarToMinMaxOrderKey(as.in_dt, v)));
             else if (as.agg_op == TENZZA_AGG_OP_MAX)
-                atomicMax(reinterpret_cast<U64 *>(&dst[a].val_lo), static_cast<U64>(ScalarToOrderKey(as.in_dt, v)));
+                atomicMax(reinterpret_cast<U64 *>(&dst[a].val_lo), static_cast<U64>(ScalarToMinMaxOrderKey(as.in_dt, v)));
         }
     }
 }

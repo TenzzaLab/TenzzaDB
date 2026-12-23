@@ -477,7 +477,47 @@ bool MatchRegexpReplaceDirectSlice(ClientContext *client_opt, const BoundFunctio
     return ValidateGeneralRegexpReplace(pat, rew, opts, fail_reason);
 }
 
+bool MatchSplitPartCoalesceDirectSlice(ClientContext *client_opt, const DeviceTable &base_table,
+                                       const Expression &expr, SingleOpSliceSpec &out,
+                                       size_t &col_idx_out) {
+    const Expression *src_e = nullptr;
+    const Expression *delim_e = nullptr;
+    const Expression *idx_e = nullptr;
+    if (!IsSplitPartCoalescePattern(expr, &src_e, &delim_e, &idx_e) || !src_e || !delim_e ||
+        !idx_e) {
+        return false;
+    }
+    if (!ResolveDirectStoreVarcharColLocal(base_table, *src_e, col_idx_out)) {
+        return false;
+    }
+    // COALESCE(..., '') converts NULL inputs to ''; stream directly only when src has no NULLs.
+    if (base_table.columns[col_idx_out].has_nulls) {
+        return false;
+    }
+    bool dn = false, in = false;
+    int64_t iv = 0LL;
+    if (!TryExtractConstStrChunkLocal(client_opt, *delim_e, dn, out.arg0) ||
+        !TryExtractConstI64ChunkLocal(client_opt, *idx_e, in, iv)) {
+        return false;
+    }
+    if (dn || in || iv == 0LL) {
+        return false;
+    }
+    out.const_null = false;
+    out.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SPLIT_PART;
+    out.desc.start_pos = iv;
+    out.Sync();
+    return true;
+}
+
 bool CanDirectSliceExprLocal(const DeviceTable &base_table, const Expression &expr) {
+    if (GetStringFusedChainFn() != nullptr) {
+        SingleOpSliceSpec sp;
+        size_t sp_col_idx = 0u;
+        if (MatchSplitPartCoalesceDirectSlice(nullptr, base_table, expr, sp, sp_col_idx)) {
+            return true;
+        }
+    }
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
     size_t col_idx = 0u;
@@ -503,6 +543,18 @@ bool CanDirectSliceExprLocal(const DeviceTable &base_table, const Expression &ex
 bool TryEvalDirectSliceExprLocal(ExecRuntimeState &state, const DeviceTable &base_table,
                                  const Expression &expr, uint64_t row_offset, uint64_t row_count,
                                  DeviceColumn &out_col) {
+    if (GetStringFusedChainFn() != nullptr) {
+        SingleOpSliceSpec sp;
+        size_t sp_col_idx = 0u;
+        if (MatchSplitPartCoalesceDirectSlice(&state.exec_ctx.client, base_table, expr, sp,
+                                              sp_col_idx)) {
+            sp.desc.slice_row_offset = row_offset;
+            sp.desc.slice_row_count = row_count;
+            return TryRunFusedChainDescOnGpu(state, base_table.columns[sp_col_idx], sp.desc,
+                                             expr.return_type, TENZZA_DTYPE_VARCHAR,
+                                             "str.slice_stream", out_col);
+        }
+    }
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
     if (TryEvalFusedStringChainSliceOnGpu(state, base_table, fn, row_offset, row_count, out_col)) {
@@ -1390,13 +1442,41 @@ bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
     return true;
 }
 
+bool AggExprNeedsFlatVarcharMaterialization(const DeviceTable &input, const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+        return ExprRefsAnyIndexedVarcharStoreRef(input, expr) &&
+               (expr.return_type.id() == LogicalTypeId::VARCHAR ||
+                ExprHasComputedVarcharTransform(expr, false));
+    }
+    const BoundAggregateExpression &agg = expr.Cast<BoundAggregateExpression>();
+    if (agg.filter && ExprRefsAnyIndexedVarcharStoreRef(input, *agg.filter) &&
+        ExprHasComputedVarcharTransform(*agg.filter, false)) {
+        return true;
+    }
+    const std::string fname = StringUtil::Lower(agg.function.name);
+    const bool is_count_only =
+        (fname == "count" || fname == "count_star" || fname == "count_distinct");
+    for (size_t c = 0u; c < agg.children.size(); ++c) {
+        if (!agg.children[c] || !ExprRefsAnyIndexedVarcharStoreRef(input, *agg.children[c])) {
+            continue;
+        }
+        if (ExprHasComputedVarcharTransform(*agg.children[c], false)) {
+            return true;
+        }
+        if (!is_count_only && agg.children[c]->return_type.id() == LogicalTypeId::VARCHAR) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ShouldProactivelyChunkAggInput(const ExecNode &agg_node, const DeviceTable &input) {
     if (t_chunked_agg_depth > 0 || input.row_count <= kProactiveChunkThreshold) {
         return false;
     }
     for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
         if (agg_node.expressions[a] &&
-            ExprRefsAnyIndexedVarcharStoreRef(input, *agg_node.expressions[a])) {
+            AggExprNeedsFlatVarcharMaterialization(input, *agg_node.expressions[a])) {
             return true;
         }
     }

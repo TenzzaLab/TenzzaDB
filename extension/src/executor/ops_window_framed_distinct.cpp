@@ -48,6 +48,59 @@ namespace {
 
 static const uint64_t kMaxExpandedFramePairs = 32000000ULL;
 
+static inline int64_t DoubleBitsWin(double v) {
+    int64_t bits = 0LL;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static bool HasNonFiniteOrLargeF64Win(ExecRuntimeState &state, const DeviceColumn &col,
+                                      double max_abs, bool check_magnitude) {
+    if (col.row_count == 0ULL) {
+        return false;
+    }
+    TenzzaExprProgramDesc cp;
+    std::memset(&cp, 0, sizeof(cp));
+    cp.num_inputs = 1u;
+    cp.output_dtype = TENZZA_DTYPE_BOOL;
+    uint16_t pc = 0u;
+    InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_F64);
+    InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_SUBTRACT, 1u, 0u, 0u, TENZZA_DTYPE_F64);
+    InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_CONSTANT, 2u, 0u, 0u, TENZZA_DTYPE_F64,
+                        DoubleBitsWin(0.0));
+    InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_EQUAL, 3u, 1u, 2u, TENZZA_DTYPE_BOOL);
+    InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_IS_NOT_TRUE, 4u, 3u, 0u,
+                        TENZZA_DTYPE_BOOL);
+    uint8_t out_reg = 4u;
+    if (check_magnitude) {
+        InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_ABS, 5u, 0u, 0u, TENZZA_DTYPE_F64);
+        InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_CONSTANT, 6u, 0u, 0u,
+                            TENZZA_DTYPE_F64, DoubleBitsWin(max_abs));
+        InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_GREATER_THAN, 7u, 5u, 6u,
+                            TENZZA_DTYPE_BOOL);
+        InitWindowExprInstr(cp.instructions[pc++], TENZZA_EOP_OR, 8u, 4u, 7u, TENZZA_DTYPE_BOOL);
+        out_reg = 8u;
+    }
+    cp.num_instructions = pc;
+    cp.output_reg = out_reg;
+    cp.max_live_regs = static_cast<uint8_t>(out_reg + 1u);
+    DeviceColumn bad = RunCompiledProgramOnGpu(
+        state, cp, std::vector<const DeviceColumn *>(1u, &col), LogicalType::BOOLEAN);
+    if (bad.IsStoreRef() || bad.IsTransientDict()) {
+        EnsureFlatOnGpu(bad, state.device_id);
+    }
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    DeviceBuffer d_tmp(bad.row_count * sizeof(uint32_t), state.device_id);
+    uint64_t bad_cnt = 0ULL;
+    CheckPrimStatus(
+        papi.select_nonzero(bad.data.As<uint8_t>(),
+                            bad.has_nulls ? bad.valid_bits.As<uint64_t>() : nullptr, bad.row_count,
+                            d_tmp.As<uint32_t>(), &bad_cnt, state.device_id),
+        "HasNonFiniteOrLargeF64Win:select_nonzero");
+    state.RecordKernelLaunch(1ULL);
+    return bad_cnt > 0ULL;
+}
+
 // O(N) zero-expansion core evaluator over precomputed SortedWindowFrame for COUNT(*), COUNT(x),
 // F64/safe-I64 SUM(x), F64 AVG(x), and non-IGNORE-NULLS FIRST_VALUE / LAST_VALUE.
 bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &input,
@@ -234,7 +287,14 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
         mins.push_back(&s_val);
         DeviceColumn masked_v = RunCompiledProgramOnGpu(state, maskp, mins, LogicalType::DOUBLE);
         masked_v.has_nulls = false;
+        // Guard global F64 prefix sum against NaN/Inf/huge-magnitude poisoning across partitions.
+        if (HasNonFiniteOrLargeF64Win(state, masked_v, 1e12, true)) {
+            return false;
+        }
         DeviceColumn psum_val = ComputePaddedExclusivePrefixSumWin(state, masked_v);
+        if (HasNonFiniteOrLargeF64Win(state, psum_val, 0.0, false)) {
+            return false;
+        }
         DeviceColumn s_sum = EvalSpanSumFromPrefixWin(state, frame, psum_val);
 
         // Finalize: if cnt == 0 -> NULL, else sum (or sum / cnt for AVG).
