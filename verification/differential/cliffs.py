@@ -132,11 +132,13 @@ def r5_cases() -> tuple[CliffCase, ...]:
     for count in SURVIVORS:
         cases.append(CliffCase(
             f"masked_leaf_{count}", "masked_leaf",
-            f"SELECT rid, sha256(token) FROM cliff_mask WHERE rank_key < bias + {count}", survivors=count,
+            f"SELECT rid, levenshtein(token, 'probe') FROM cliff_mask WHERE rank_key < bias + {count}",
+            survivors=count,
         ))
         cases.append(CliffCase(
             f"native_digest_{count}", "masked_leaf",
-            f"SELECT rid, md5(token) FROM cliff_mask WHERE rank_key < bias + {count}", survivors=0,
+            f"SELECT rid, md5(token), sha256(token) FROM cliff_mask WHERE rank_key < bias + {count}",
+            survivors=0,
         ))
     for side in ("below", "above", "mixed"):
         cases.append(CliffCase(

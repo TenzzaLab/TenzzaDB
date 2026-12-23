@@ -5,7 +5,7 @@ import re
 from statistics import median
 
 
-CONTROL = "SELECT rid, printf('v=%d', rid) FROM signals ORDER BY rid"
+CONTROL = "SELECT rid, levenshtein(rid::VARCHAR, 'probe') FROM signals ORDER BY rid"
 
 
 def assert_native(before, after, *, sentinel=True, calibration=False):
