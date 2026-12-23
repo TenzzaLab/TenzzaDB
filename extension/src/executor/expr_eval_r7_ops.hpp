@@ -139,6 +139,17 @@ inline DeviceColumn AdoptR7RawViewToColumn(ScopedR7RawViewGuard &raw_guard,
 
 inline void MapR7InvalidArgOrThrow(int32_t rc, const TenzzaColumnView &view) {
     if (rc == TENZZA_STRING_ERR_INVALID_ARG) {
+        if (view.has_nulls == 7u) {
+            throw ConversionException("Value cannot be converted to the requested SQL type");
+        }
+        if (view.has_nulls == 6u) {
+            throw ConversionException(
+                "Failure in decode: could not convert blob to UTF8 string, the blob contained invalid UTF8 characters");
+        }
+        if (view.has_nulls == 5u) {
+            throw InvalidInputException(
+                "Failed to decode string using URL decoding - decoded value is invalid UTF8");
+        }
         if (view.has_nulls == 4u) {
             throw SyntaxException("Invalid pattern syntax in GPU scalar function");
         }
@@ -452,9 +463,10 @@ inline bool TryEvalCastOrTryCastVarcharOnGpu(ExecRuntimeState &state, const Devi
         const int32_t rc = api.expr_eval_try_cast_varchar(
             &src_view, kind, dec_w, dec_s, &dst_view, state.device_id);
         if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
-            // Strict CAST parse failure OR unsupported TRY_CAST syntax (e.g. named TZ) ->
-            // fall back cleanly to DuckDB without pointless StoreRef flatten retry.
-            if (dst_view._reserved_m2 != 0ULL) {
+            // Strict CAST parse failure (bit 0) OR genuinely unsupported syntax (bit 1, e.g. named TZ)
+            // -> fall back cleanly without pointless StoreRef flatten retry.
+            // Bit 2 (4ULL) signals FSST 192B stack decode overflow -> materialize flat and retry on GPU!
+            if ((dst_view._reserved_m2 & 3ULL) != 0ULL) {
                 return false;
             }
             if (attempt == 0 && eff_src->IsStoreRef()) {
@@ -1193,75 +1205,73 @@ inline bool TryEvalPathAccentsStrptimeConcatWsOnGpu(ExecRuntimeState &state,
         fn.return_type.id() == LogicalTypeId::VARCHAR) {
         CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
         CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
-        uint32_t submode = 0u;
+        auto parse_sep_kind = [&](const Expression &sep_expr, uint32_t &sep_kind_out) -> bool {
+            // Matches DuckDB 1.3.0 parse_path.cpp GetSeparator():
+            // "system" (Linux -> '/'), "forward_slash" ('/'), "backslash" ('\\'),
+            // any other value or NULL -> both_slash ('/' and '\\').
+            if (sep_expr.return_type.id() == LogicalTypeId::SQLNULL) {
+                sep_kind_out = 0u;
+                return true;
+            }
+            bool sn = false;
+            std::string sep;
+            if (!TryExtractConstVarcharR7(state.exec_ctx.client, sep_expr, sn, sep)) {
+                return false;
+            }
+            if (sn) {
+                sep_kind_out = 0u;
+                return true;
+            }
+            if (sep == "system" || sep == "forward_slash") {
+                sep_kind_out = 1u;
+            } else if (sep == "backslash") {
+                sep_kind_out = 2u;
+            } else {
+                sep_kind_out = 0u;
+            }
+            return true;
+        };
+        uint32_t op_kind = 0u;
+        uint32_t sep_kind = 0u; // Default is both_slash in DuckDB 1.3.0!
         if (lname == "parse_dirname") {
-            submode = 0u;
+            op_kind = 0u;
             if (fn.children.size() > 2u) return false;
             if (fn.children.size() == 2u) {
-                bool sn = false;
-                std::string sep;
-                if (!fn.children[1] ||
-                    !TryExtractConstVarcharR7(state.exec_ctx.client, *fn.children[1], sn, sep) ||
-                    sn) {
-                    return false;
-                }
-                const std::string lsep = StringUtil::Lower(sep);
-                if (lsep != "system" && lsep != "forward_slash") return false;
+                if (!fn.children[1] || !parse_sep_kind(*fn.children[1], sep_kind)) return false;
             }
         } else if (lname == "parse_dirpath") {
-            submode = 1u;
+            op_kind = 1u;
             if (fn.children.size() > 2u) return false;
             if (fn.children.size() == 2u) {
-                bool sn = false;
-                std::string sep;
-                if (!fn.children[1] ||
-                    !TryExtractConstVarcharR7(state.exec_ctx.client, *fn.children[1], sn, sep) ||
-                    sn) {
-                    return false;
-                }
-                const std::string lsep = StringUtil::Lower(sep);
-                if (lsep != "system" && lsep != "forward_slash") return false;
+                if (!fn.children[1] || !parse_sep_kind(*fn.children[1], sep_kind)) return false;
             }
         } else {
             // parse_filename(path [, trim_extension [, separator]])
-            submode = 2u;
+            op_kind = 2u;
             if (fn.children.size() > 3u) return false;
             if (fn.children.size() >= 2u && fn.children[1]) {
                 if (fn.children[1]->return_type.id() == LogicalTypeId::BOOLEAN) {
                     Value bv;
                     if (!fn.children[1]->IsFoldable() ||
                         !ExpressionExecutor::TryEvaluateScalar(state.exec_ctx.client,
-                                                               *fn.children[1], bv) ||
-                        bv.IsNull()) {
+                                                               *fn.children[1], bv)) {
                         return false;
                     }
-                    if (BooleanValue::Get(bv)) submode = 3u;
+                    if (!bv.IsNull() && BooleanValue::Get(bv)) op_kind = 3u;
+                } else if (fn.children[1]->return_type.id() == LogicalTypeId::SQLNULL) {
+                    // DuckDB ReadOptionalArgs treats NULL optional trim_extension as false.
                 } else if (fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
                            fn.children.size() == 2u) {
-                    bool sn = false;
-                    std::string sep;
-                    if (!TryExtractConstVarcharR7(state.exec_ctx.client, *fn.children[1], sn, sep) ||
-                        sn) {
-                        return false;
-                    }
-                    const std::string lsep = StringUtil::Lower(sep);
-                    if (lsep != "system" && lsep != "forward_slash") return false;
+                    if (!parse_sep_kind(*fn.children[1], sep_kind)) return false;
                 } else {
                     return false;
                 }
             }
             if (fn.children.size() == 3u) {
-                bool sn = false;
-                std::string sep;
-                if (!fn.children[2] ||
-                    !TryExtractConstVarcharR7(state.exec_ctx.client, *fn.children[2], sn, sep) ||
-                    sn) {
-                    return false;
-                }
-                const std::string lsep = StringUtil::Lower(sep);
-                if (lsep != "system" && lsep != "forward_slash") return false;
+                if (!fn.children[2] || !parse_sep_kind(*fn.children[2], sep_kind)) return false;
             }
         }
+        const uint32_t submode = op_kind | (sep_kind << 2u);
         DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
         std::vector<const DeviceColumn *> args(1u, &src);
         return TryRunR7DynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_PARSE_PATH),
@@ -1282,12 +1292,14 @@ inline bool TryEvalPathAccentsStrptimeConcatWsOnGpu(ExecRuntimeState &state,
                                   "str.strip_accents", out_col);
     }
 
-    // 10c. strptime / try_strptime(VARCHAR, const_fmt) -> TIMESTAMP
+    // 10c. strptime / try_strptime(VARCHAR, const_fmt) -> TIMESTAMP / TIMESTAMP_TZ / TIMESTAMP_NS
     if ((lname == "strptime" || lname == "try_strptime") && fn.children.size() == 2u &&
         fn.children[0] && fn.children[1] &&
         fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
         fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-        fn.return_type.id() == LogicalTypeId::TIMESTAMP) {
+        (fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
+         fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
+         fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS)) {
         CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
         bool fmt_null = false;
         std::string fmt;
@@ -1300,11 +1312,13 @@ inline bool TryEvalPathAccentsStrptimeConcatWsOnGpu(ExecRuntimeState &state,
         }
         DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
         std::vector<const DeviceColumn *> args(1u, &src);
-        const uint64_t try_flag = (lname == "try_strptime") ? 1ULL : 0ULL;
+        const uint64_t mode_flags =
+            ((lname == "try_strptime") ? 1ULL : 0ULL) |
+            ((fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS) ? 2ULL : 0ULL);
         return TryRunR7DynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_STRPTIME),
                                   args, fmt.empty() ? nullptr : fmt.data(),
                                   static_cast<uint32_t>(fmt.size()), fn.return_type,
-                                  TENZZA_DTYPE_I64, "str.strptime", out_col, true, try_flag);
+                                  TENZZA_DTYPE_I64, "str.strptime", out_col, true, mode_flags);
     }
 
     // 10d. Dynamic-separator OR >16-arg CONCAT_WS

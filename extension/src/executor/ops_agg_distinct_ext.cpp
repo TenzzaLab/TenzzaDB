@@ -14,6 +14,7 @@
 #include "executor/expr_eval.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_agg_hll_ext.hpp"
+#include "executor/ops_agg_partitioned_distinct.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "tenzza_sort_api.h"
@@ -522,21 +523,35 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
     // 2.5. For order-sensitive DISTINCT aggregates (ARG_MIN/ARG_MAX/MODE with ORDER BY),
     //      pre-sort surviving rows by `ba.order_bys` so MIN(sorted_pos) per unique tuple
     //      preserves the exact earliest occurrence in ORDER BY order!
+    //      When >16 ORDER BY keys are present, project to an exact CompositeKeyLayout rank first.
     if (has_explicit_order && cur_rows > 1ULL) {
-        if (ord_cols.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-            throw NotImplementedException("Ordered DISTINCT aggregate exceeds 16 GPU sort keys");
+        std::vector<DeviceColumn> prep_ord_cols;
+        prep_ord_cols.reserve(ord_cols.size());
+        for (size_t o = 0u; o < ord_cols.size(); ++o) {
+            prep_ord_cols.push_back(PrepareDistinctSortKeyCol(state, ord_cols[o]));
         }
         std::vector<DeviceColumn> sort_cols;
         std::vector<TenzzaColumnView> sviews;
-        std::vector<TenzzaSortKeySpec> sspecs(ord_cols.size());
-        sort_cols.reserve(ord_cols.size());
-        sviews.reserve(ord_cols.size());
-        for (size_t o = 0u; o < ord_cols.size(); ++o) {
-            sort_cols.push_back(PrepareDistinctSortKeyCol(state, ord_cols[o]));
+        std::vector<TenzzaSortKeySpec> sspecs;
+        if (prep_ord_cols.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
+            DeviceColumn comp_rank = RankCompositeKeys(state, prep_ord_cols, ord_flags);
+            sort_cols.push_back(std::move(comp_rank));
             sviews.push_back(sort_cols.back().MakeView());
-            std::memset(&sspecs[o], 0, sizeof(TenzzaSortKeySpec));
-            sspecs[o].col_idx = static_cast<uint32_t>(o);
-            sspecs[o].order_flags = ord_flags[o];
+            TenzzaSortKeySpec sp;
+            std::memset(&sp, 0, sizeof(sp));
+            sp.col_idx = 0u;
+            sp.order_flags = TENZZA_ORDER_ASC | TENZZA_ORDER_NULLS_LAST;
+            sspecs.push_back(sp);
+        } else {
+            sort_cols = std::move(prep_ord_cols);
+            sviews.reserve(sort_cols.size());
+            sspecs.resize(sort_cols.size());
+            for (size_t o = 0u; o < sort_cols.size(); ++o) {
+                sviews.push_back(sort_cols[o].MakeView());
+                std::memset(&sspecs[o], 0, sizeof(TenzzaSortKeySpec));
+                sspecs[o].col_idx = static_cast<uint32_t>(o);
+                sspecs[o].order_flags = ord_flags[o];
+            }
         }
         TenzzaTableDesc stbl;
         std::memset(&stbl, 0, sizeof(stbl));
@@ -1295,6 +1310,20 @@ bool TryExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNo
     const size_t G = node.groups.size();
     const size_t A = node.expressions.size();
     const size_t F = node.grouping_functions.size();
+
+    if (!node.has_grouping_sets && G > 0u) {
+        auto run_custom_part = [&](DeviceTable &part_in) -> DeviceTable {
+            DeviceTable pout;
+            if (!TryExecuteCustomDistinctAggregateNode(state, node, pout, &part_in)) {
+                throw NotImplementedException("Partitioned custom DISTINCT aggregate slice failed");
+            }
+            return pout;
+        };
+        if (ops_detail::TryExecutePartitionedDistinctAggOnInput(state, node, input, nullptr,
+                                                                run_custom_part, out_table)) {
+            return true;
+        }
+    }
 
     if (!node.has_grouping_sets) {
         std::vector<idx_t> all_groups;

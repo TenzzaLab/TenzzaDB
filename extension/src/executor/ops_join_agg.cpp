@@ -1710,8 +1710,21 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
 
     bool try_part_zeromat = false;
     TenzzaJoinPlanDesc part_zm_plan = stage_plans[0];
+    // Preserve O(|dict|) dict_pp_mode == 4 pre-probe inside join_core_eval for 1-stage
+    // single-VARCHAR-key joins on compressed store-ref probe columns with small builds.
+    const bool prefer_dict_preprobe_core =
+        (S == 1u) && (stage_keys[0].size() == 1u) && (build_tables[0].row_count <= 65536ULL) &&
+        (probe_table.row_count >= 16384ULL) &&
+        (stage_keys[0][0].probe_col_idx < probe_table.columns.size()) &&
+        (probe_table.columns[stage_keys[0][0].probe_col_idx].dtype == TENZZA_DTYPE_VARCHAR) &&
+        (probe_table.columns[stage_keys[0][0].probe_col_idx].storage_kind ==
+             TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+         probe_table.columns[stage_keys[0][0].probe_col_idx].storage_kind ==
+             TENZZA_STORAGE_VARCHAR_DICT_REF);
     if ((S == 1u) && !state.disable_specializations && api.HasJoinPartitionedZeroMat() &&
         !(is_s1_semi_anti_dedup_eligible && is_ungrouped_count_star_only) &&
+        !(prefer_dict_preprobe_core && !forced_part_zeromat &&
+          stage_plans[0].join_kind != TENZZA_JOIN_MARK) &&
         (state.forced_variant.empty() || forced_part_zeromat ||
          state.forced_variant == "agg.l2_radix")) {
         uint32_t build_row_bytes = 16u;

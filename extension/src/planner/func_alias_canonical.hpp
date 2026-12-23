@@ -33,12 +33,18 @@ inline std::string CanonicalizeDuckDbFuncName(const std::string &raw_name) {
     if (s == "btrim") return "trim";
     if (s == "lcase") return "lower";
     if (s == "ucase") return "upper";
-    if (s == "starts_with") return "prefix";
+    if (s == "starts_with" || s == "^@") return "prefix";
     if (s == "ends_with") return "suffix";
     if (s == "ceiling") return "ceil";
     if (s == "to_base64") return "base64";
     if (s == "to_binary") return "bin";
     if (s == "unhex") return "from_hex";
+    if (s == "!__postfix" || s == "!") return "factorial";
+    if (s == "greatest_common_divisor") return "gcd";
+    if (s == "least_common_multiple") return "lcm";
+    if (s == "array_has") return "list_contains";
+    if (s == "mismatches") return "hamming";
+    if (s == "from_binary") return "unbin";
     return s;
 }
 
@@ -175,9 +181,7 @@ inline bool MatchMd5NumberHalfBitMacro(const Expression &expr, const Expression 
             }
         }
     }
-    arg_out = c_bit1.child.get();
-    is_lower_out = is_lower;
-    return true;
+    return false;
 }
 
 } // namespace tenzza

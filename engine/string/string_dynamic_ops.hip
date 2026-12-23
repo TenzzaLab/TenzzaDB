@@ -497,6 +497,12 @@ __global__ void DynamicSliceCopyKernel(ExtStrInputDev src, const uint32_t *__res
 #include "string/string_glob_ops.hpp"
 #include "string/string_decompress_path_ops.hpp"
 #include "string/string_math_ext_ops.hpp"
+#include "string/string_slice_and_encode_ext.hpp"
+#include "string/string_similarity_ops.hpp"
+#include "string/string_regex_unicode_ops.hpp"
+#include "string/string_printf_fmt_ops.hpp"
+#include "string/string_temporal_ext_ops.hpp"
+#include "string/string_cast_ext_ops.hpp"
 
 namespace tenzza::string::ext {
 namespace {
@@ -991,6 +997,33 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
         }
         if (mode == TENZZA_STR_DYN_MATH_EXT) {
             return r7_math_ext::EvalMathExtOpsHost(inputs, num_inputs, h_sep_or_null, sep_len,
+                                                   sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_ARRAY_SLICE_STR || mode == TENZZA_STR_DYN_ARRAY_EXTRACT_STR ||
+            mode == TENZZA_STR_DYN_SPLIT_POSITION || mode == TENZZA_STR_DYN_PARSE_PATH_LIST_OP ||
+            mode == TENZZA_STR_DYN_REGEXP_ESCAPE || mode == TENZZA_STR_DYN_TO_BASE ||
+            mode == TENZZA_STR_DYN_SHA1 || mode == TENZZA_STR_DYN_UNBIN) {
+            return r8_slice_enc::EvalSlicePathEncodeExtHost(inputs, num_inputs, mode, sep_len,
+                                                            sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_SIMILARITY) {
+            return r8_similarity::EvalSimilarityOpsHost(inputs, num_inputs, sep_len, sep_is_null,
+                                                        dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_REGEXP_UNICODE) {
+            return r8_regex_uni::EvalUnicodeRegexOpsHost(inputs, num_inputs, h_sep_or_null, sep_len,
+                                                         sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_PRINTF_FMT) {
+            return r8_printf_fmt::EvalPrintfFmtHost(inputs, num_inputs, h_sep_or_null, sep_len,
+                                                    sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_TEMPORAL_EXT) {
+            return r8_temporal::EvalTemporalExtOpsHost(inputs, num_inputs, h_sep_or_null, sep_len,
+                                                       sep_is_null, dst_out, device_id);
+        }
+        if (mode == TENZZA_STR_DYN_CAST_EXT) {
+            return r8_cast_ext::EvalCastExtOpsHost(inputs, num_inputs, h_sep_or_null, sep_len,
                                                    sep_is_null, dst_out, device_id);
         }
         return TENZZA_STRING_ERR_UNSUPPORTED_OP;

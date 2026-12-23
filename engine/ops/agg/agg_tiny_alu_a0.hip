@@ -166,7 +166,7 @@ __global__ void A0TinyAluMultiAggKernel(
             uint64_t u1 = TinySelAggReg<kWideAggs>(a, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
             uint64_t cc = TinySelAggReg<kWideAggs>(a, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
             uint32_t ob = (ovf_mask >> a) & 1u;
-            TinyAccumCompact(am.agg_op, am.is_int_avg, vdt, raw, u0, u1, cc, ob, d_overflow);
+            TinyAccumCompact(am.agg_op, am.is_int_avg, vdt, raw, u0, u1, cc, ob, d_overflow, r);
             TinyWrAggReg<kWideAggs>(a, u0, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
             TinyWrAggReg<kWideAggs>(a, u1, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
             TinyWrAggReg<kWideAggs>(a, cc, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
@@ -271,9 +271,10 @@ __device__ __forceinline__ void AccumulatePlainColToPartial(const GaggAggDesc &a
             }
         } else {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeSignPreservingOrderKey64Fixed(ad.val_col, r);
+                                         : EncodeTotalOrderKey64Fixed(ad.val_col, r);
+            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, r);
             if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
-            acc.u3 += 1ULL;
+            if (mm_tag > acc.u3) acc.u3 = mm_tag;
         }
         break;
     }
@@ -355,7 +356,7 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
                     }
                     if (ares.valid != 0u) {
                         AccumulateInlineScalarToPartial(ad, aref.output_dtype, ares.val, acc[a],
-                                                        d_overflow);
+                                                        d_overflow, r);
                     }
                     continue;
                 }

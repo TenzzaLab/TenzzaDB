@@ -9,8 +9,10 @@
 #include "executor/expr_eval.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval_ext.hpp"
+#include "executor/expr_eval_try_op.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/ops_chunked_filter_proj.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 
@@ -19,6 +21,7 @@
 #include "planner/expr_text_format.hpp"
 #include "planner/func_alias_canonical.hpp"
 #include "executor/expr_eval_r7_math_fmt.hpp"
+#include "executor/expr_eval_r8_ops.hpp"
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
@@ -480,7 +483,8 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
             r7_ops::TryEvalTsAddDynIntervalOnGpu(state, input, fn, lname, site, r7_res) ||
             r7_ops::TryEvalBlobHashEncodeOpOnGpu(state, input, fn, lname, site, r7_res) ||
             r7_ops::TryEvalGeneralHashOnGpu(state, input, fn, lname, site, r7_res) ||
-            r7_ops::TryEvalDecompressStringOnGpu(state, input, fn, lname, site, r7_res)) {
+            r7_ops::TryEvalDecompressStringOnGpu(state, input, fn, lname, site, r7_res) ||
+            r8_ops::TryEvalR8OpsOnGpu(state, input, fn, lname, site, r7_res)) {
             return r7_res;
         }
     }
@@ -1044,6 +1048,7 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         }
         if (TryEvalGeneralRegexpReplaceOnGpu(state, input, fn, site, result)) return result;
         if (TryEvalRegexNfaOnGpu(state, input, fn, site, result)) return result;
+        if (r8_ops::TryEvalUniRegexFallbackOnGpu(state, input, fn, site, result)) return result;
         throw NotImplementedException("UNSUPPORTED_REGEXP_REPLACE: unsupported pattern or rewrite");
     }
 
@@ -1459,15 +1464,39 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
                         dec_scales_ok = true;
                     }
                 }
+                const bool dec_small_ok =
+                    (!i128 &&
+                     (out_dt == TENZZA_DTYPE_I64 || out_dt == TENZZA_DTYPE_I32 ||
+                      out_dt == TENZZA_DTYPE_I16) &&
+                     (l.dtype == TENZZA_DTYPE_I64 || l.dtype == TENZZA_DTYPE_I32 ||
+                      l.dtype == TENZZA_DTYPE_I16) &&
+                     (r.dtype == TENZZA_DTYPE_I64 || r.dtype == TENZZA_DTYPE_I32 ||
+                      r.dtype == TENZZA_DTYPE_I16));
                 if (dec_scales_ok &&
                     ((i128 && out_dt == TENZZA_DTYPE_I128 &&
                       (l.dtype == TENZZA_DTYPE_I64 || l.dtype == TENZZA_DTYPE_I128) &&
                       (r.dtype == TENZZA_DTYPE_I64 || r.dtype == TENZZA_DTYPE_I128)) ||
-                     (!i128 && out_dt == TENZZA_DTYPE_I64 &&
-                      l.dtype == TENZZA_DTYPE_I64 && r.dtype == TENZZA_DTYPE_I64))) {
-                    return EvalBinaryVmOp(state, op, l, r, fn.return_type, out_dt,
-                                          TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, dw,
-                                          static_cast<uint64_t>(ds), div_shift);
+                     dec_small_ok)) {
+                    if (!i128 && l.dtype != TENZZA_DTYPE_I64) {
+                        l = EvalUnaryVmOp(state, TENZZA_EOP_CAST, l, LogicalType::BIGINT,
+                                          TENZZA_DTYPE_I64, 0u, static_cast<uint8_t>(l.dtype));
+                    }
+                    if (!i128 && r.dtype != TENZZA_DTYPE_I64) {
+                        r = EvalUnaryVmOp(state, TENZZA_EOP_CAST, r, LogicalType::BIGINT,
+                                          TENZZA_DTYPE_I64, 0u, static_cast<uint8_t>(r.dtype));
+                    }
+                    const TenzzaDType calc_dt = i128 ? TENZZA_DTYPE_I128 : TENZZA_DTYPE_I64;
+                    DeviceColumn calc = EvalBinaryVmOp(
+                        state, op, l, r,
+                        (calc_dt == out_dt) ? fn.return_type : LogicalType::DECIMAL(18, ds),
+                        calc_dt, TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, dw,
+                        static_cast<uint64_t>(ds), div_shift);
+                    if (calc_dt != out_dt) {
+                        return EvalUnaryVmOp(state, TENZZA_EOP_CAST, calc, fn.return_type, out_dt,
+                                             TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW,
+                                             static_cast<uint8_t>(TENZZA_DTYPE_I64));
+                    }
+                    return calc;
                 }
             } else if (is_plain_num_logical(l.logical_type) &&
                        is_plain_num_logical(r.logical_type)) {
@@ -1739,6 +1768,12 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                 return result;
             }
         }
+        {
+            DeviceColumn r8_cast;
+            if (r8_ops::TryEvalR8CastOnGpu(state, input, child, dst, ce.try_cast, r8_cast)) {
+                return r8_cast;
+            }
+        }
         if (src.id() == LogicalTypeId::TIMESTAMP_TZ || dst.id() == LogicalTypeId::TIMESTAMP_TZ) {
             DeviceColumn tz_res;
             if (r7_ops::TryEvalTimestamptzCastOnGpu(state, child, dst, tz_res)) {
@@ -1917,6 +1952,9 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             }
             return acc;
         }
+        if (et == ExpressionType::OPERATOR_TRY && op.children.size() == 1) {
+            return TryEvalBoundOperatorTryOnGpu(state, input, op, DowngradeFilterSite(site));
+        }
         throw NotImplementedException("Unsupported BoundOperatorExpression: " + op.ToString());
     }
     case ExpressionClass::BOUND_COMPARISON: {
@@ -1979,6 +2017,12 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                     c_val, cmp.left->return_type, input.row_count, state.device_id);
                 return EvalBinaryVmOp(state, str_cmp_op, lhs_c, rhs_c, LogicalType::BOOLEAN,
                                       TENZZA_DTYPE_BOOL);
+            }
+        }
+        {
+            DeviceColumn direct_vcmp;
+            if (ops_detail::TryEvalDirect2ColVarcharCmpOnGpu(state, input, cmp, direct_vcmp)) {
+                return direct_vcmp;
             }
         }
         DeviceColumn l = EvaluateExprOnGpu(state, input, *cmp.left, csite);
@@ -2270,6 +2314,7 @@ using namespace expr_eval_detail;
 DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                   const Expression &expr, ExprLoweringSite site) {
     CheckNonBinaryCollationOrThrow(expr);
+    r8_ops::ScopedActiveFilterMaskGuard active_mask_guard(input);
 
     if (input.row_count == 0ULL) {
         TenzzaDType out_dt = TENZZA_DTYPE_I64;

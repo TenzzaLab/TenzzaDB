@@ -69,9 +69,14 @@ __device__ __forceinline__ void WriteQuantileCont64NoFma(
     if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
         const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
         const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
-        const volatile double diff_d = static_cast<double>(v_hi) - static_cast<double>(v_lo);
-        const volatile double prod_d = frac * diff_d;
-        const int64_t res = v_lo + static_cast<int64_t>(llround(prod_d));
+        const volatile double t0 = static_cast<double>(v_lo) * (1.0 - frac);
+        const volatile double t1 = static_cast<double>(v_hi) * frac;
+        const double interp = t0 + t1;
+        const int64_t res = (interp >= 9223372036854775808.0)
+                                ? INT64_MAX
+                                : ((interp < -9223372036854775808.0)
+                                       ? INT64_MIN
+                                       : static_cast<int64_t>(llround(interp)));
         WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
         return;
     }

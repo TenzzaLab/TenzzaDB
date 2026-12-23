@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -55,14 +56,25 @@ public:
     ModuleCache() : worker_(&ModuleCache::Run, this) {}
 
     ~ModuleCache() {
+        StopWorkerForExit();
+        completed_.Clear();
+    }
+
+    // Stops and joins the background NVRTC/hipRTC worker before process-exit
+    // `_dl_fini()` destroys `libnvrtc.so` / `libhiprtc.so` static LLVM/NVVM globals.
+    // Intentionally skips `completed_.Clear()` / driver module unload to avoid
+    // racing with CUDA/HIP driver teardown during `__cxa_finalize`.
+    void StopWorkerForExit() {
+        stopping_.store(true, std::memory_order_release);
         {
             std::lock_guard lock(mutex_);
             stop_ = true;
             CancelPending();
         }
         work_.notify_one();
-        worker_.join();
-        completed_.Clear();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
     }
 
     int Lookup(const StructuralJitProgram &program, int device, const std::string &arch,
@@ -117,8 +129,11 @@ private:
         published_.notify_all();
     }
 
-    static Entry Compile(const Job &job) noexcept {
+    static Entry Compile(const Job &job, const std::atomic<bool> &stopping) noexcept {
         try {
+            if (stopping.load(std::memory_order_acquire)) {
+                return {TENZZA_EXPR_JIT_UNAVAILABLE, {}};
+            }
             const std::string hex = FormatSignatureHex(job.key.hi, job.key.lo);
             const std::string disk_hash = "e5expr_" + hex;
             const std::string expected_entry = "tenzza_jit_k_" + hex;
@@ -128,6 +143,9 @@ private:
             if (!arch_tag.empty() &&
                 LoadJitBinaryFromDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, expected_entry,
                                       binary)) {
+                if (stopping.load(std::memory_order_acquire)) {
+                    return {TENZZA_EXPR_JIT_UNAVAILABLE, {}};
+                }
                 auto module = LoadFromBinaryBytes(binary, expected_entry, job.key.device);
                 if (module) return {TENZZA_EXPR_JIT_HIT_EXECUTED, std::move(module)};
                 binary.clear();
@@ -137,12 +155,18 @@ private:
             if (!CudaHipEmitter{}.Emit(job.program, source, entry, error)) {
                 return {TENZZA_EXPR_JIT_UNAVAILABLE, {}};
             }
+            if (stopping.load(std::memory_order_acquire)) {
+                return {TENZZA_EXPR_JIT_UNAVAILABLE, {}};
+            }
             if (!CompileToBinaryBytes(job.key.device, job.key.arch, source, binary)) {
                 return {TENZZA_EXPR_JIT_COMPILE_FAILED, {}};
             }
+            if (stopping.load(std::memory_order_acquire)) {
+                return {TENZZA_EXPR_JIT_UNAVAILABLE, {}};
+            }
             auto module = LoadFromBinaryBytes(binary, entry, job.key.device);
             if (!module) return {TENZZA_EXPR_JIT_COMPILE_FAILED, {}};
-            if (!arch_tag.empty()) {
+            if (!arch_tag.empty() && !stopping.load(std::memory_order_acquire)) {
                 (void)StoreJitBinaryToDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, entry, binary);
             }
             return {TENZZA_EXPR_JIT_HIT_EXECUTED, std::move(module)};
@@ -162,12 +186,14 @@ private:
             }
 
             const auto start = Clock::now();
-            auto outcome = Compile(*job);
+            auto outcome = Compile(*job, stopping_);
+            if (stopping_.load(std::memory_order_acquire)) return;
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                 Clock::now() - start);
             std::shared_ptr<Entry> retired;
             {
                 std::lock_guard lock(mutex_);
+                if (stop_) return;
                 if (pending_.empty() || pending_.front() != job) continue;
                 pending_.pop_front();
                 stats_.total_compile_us += static_cast<std::uint64_t>(elapsed.count());
@@ -197,19 +223,30 @@ private:
     Completed completed_{kCapacity};
     std::list<std::shared_ptr<Job>> pending_;
     TenzzaExprJitStats stats_{};
+    std::atomic<bool> stopping_{false};
     bool stop_ = false;
     std::thread worker_;
 };
 
 std::atomic<bool> g_cache_started{false};
+std::atomic<ModuleCache *> g_cache_ptr{nullptr};
+
+void StopModuleCacheWorkerAtExit() {
+    if (auto *inst = g_cache_ptr.load(std::memory_order_acquire)) {
+        inst->StopWorkerForExit();
+    }
+}
 
 ModuleCache &Cache() {
-    // Immortal process-lifetime singleton: avoids blocking short-lived CLI exit
-    // on background NVRTC/hipRTC compiles or calling driver unload during
-    // __cxa_finalize teardown ordering.
+    // Immortal process-lifetime singleton: registers a LIFO `std::atexit` handler
+    // strictly after `RtcAvailable()` has `dlopen`ed `libnvrtc.so`/`libhiprtc.so`
+    // so `worker_` is joined cleanly BEFORE `_dl_fini()` tears down LLVM/NVVM
+    // static globals, while skipping `cuModuleUnload` to avoid driver teardown races.
     static ModuleCache *const cache = [] {
         auto *inst = new ModuleCache();
+        g_cache_ptr.store(inst, std::memory_order_release);
         g_cache_started.store(true, std::memory_order_release);
+        (void)std::atexit(&StopModuleCacheWorkerAtExit);
         return inst;
     }();
     return *cache;

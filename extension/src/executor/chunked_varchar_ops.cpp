@@ -46,33 +46,23 @@ namespace {
 
 const uint64_t kDefaultChunkRows = 4194304ULL;   // 4M rows (~250-380 MiB flat VARCHAR per chunk)
 const uint64_t kMinChunkRows = 65536ULL;         // Minimum adaptive chunk size
-const uint64_t kProactiveChunkThreshold = 4194304ULL;
+const uint64_t kProactiveChunkThreshold = 4000000ULL;
 const uint64_t kGeometricMergeHardBytes = 1024ULL << 20; // 1.0 GiB hard ceiling across buffered tiers
 const uint64_t kGeometricMergeMinVBytes = 16ULL << 20;   // Skip tiny geometric churn below 16 MiB
 const uint64_t kSlackTrimMinAllocBytes = 16ULL << 20;
 
 thread_local int t_chunked_agg_depth = 0;
+thread_local int t_chunked_fixed_depth = 0;
 
 struct ScopedChunkedAggDepth {
     ScopedChunkedAggDepth() { ++t_chunked_agg_depth; }
     ~ScopedChunkedAggDepth() { --t_chunked_agg_depth; }
 };
 
-uint64_t QueryLiveArbitratorHeadroomBytes(int32_t device_id) {
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (!papi.library_loaded || papi.mem_arbitrator_stats == nullptr) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    TenzzaMemoryArbitratorStats st;
-    std::memset(&st, 0, sizeof(st));
-    if (papi.mem_arbitrator_stats(device_id, &st) != TENZZA_OK) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    const uint64_t budget = st.effective_budget_bytes;
-    if (budget == 0ULL) return std::numeric_limits<uint64_t>::max();
-    const uint64_t used = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
-    return (budget > used) ? (budget - used) : 0ULL;
-}
+struct ScopedChunkedFixedDepth {
+    ScopedChunkedFixedDepth() { ++t_chunked_fixed_depth; }
+    ~ScopedChunkedFixedDepth() { --t_chunked_fixed_depth; }
+};
 
 struct ScopedStoreRefPinGuard {
     std::vector<std::pair<uint64_t, uint32_t>> pinned_cols;
@@ -288,7 +278,8 @@ bool ExprRefsAnyIndexedVarcharStoreRef(const DeviceTable &input, const Expressio
 // (or any referenced input column is a large IndexedStoreRef requiring bounded chunk materialization).
 bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xform,
                                   bool &needs_proactive_chunk,
-                                  const DeviceTable *input_opt = nullptr) {
+                                  const DeviceTable *input_opt = nullptr,
+                                  bool disable_specializations = false) {
     if (input_opt != nullptr && input_opt->row_count > kProactiveChunkThreshold &&
         ExprRefsAnyIndexedVarcharStoreRef(*input_opt, expr)) {
         any_xform = true;
@@ -296,8 +287,9 @@ bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xform,
     }
     // Fused zero-intermediate string chains (LENGTH/STRLEN of TRIM/REPLACE/SUBSTR/LOWER/UPPER/
     // REGEXP_REPLACE, LOWER/UPPER LIKE, or shrinking LEFT(TRIM(s), k)) never allocate a full-width
-    // intermediate VARCHAR buffer and run directly on compressed StoreRef without chunking.
-    if (IsZeroIntermediateFusedVarcharExpr(expr)) {
+    // intermediate VARCHAR buffer when specializations are enabled. Under DS=1 those fused chains
+    // are disabled, so they materialize full-width intermediates and must be chunked.
+    if (!disable_specializations && IsZeroIntermediateFusedVarcharExpr(expr)) {
         if (expr.return_type.id() == LogicalTypeId::VARCHAR) {
             any_xform = true;
         }
@@ -309,7 +301,8 @@ bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xform,
     }
     bool any_child_unshrunk = false;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        if (AnalyzeVarcharTransformShape(child, any_xform, needs_proactive_chunk)) {
+        if (AnalyzeVarcharTransformShape(child, any_xform, needs_proactive_chunk, nullptr,
+                                         disable_specializations)) {
             any_child_unshrunk = true;
         }
     });
@@ -326,9 +319,16 @@ bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xform,
 
     any_xform = true;
     bool is_shrinking = false;
+    bool is_concat = false;
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        is_shrinking = IsShrinkingSingleVarcharFn(StringUtil::Lower(fn.function.name));
+        const std::string ln = StringUtil::Lower(fn.function.name);
+        is_shrinking = IsShrinkingSingleVarcharFn(ln);
+        is_concat = (ln == "concat" || ln == "concat_ws" || ln == "||");
+    }
+    if (is_concat || disable_specializations) {
+        needs_proactive_chunk = true;
+        return true;
     }
     if (is_shrinking) {
         return false; // Output is now bounded/shrunk (fallback catch still guards extreme rows).
@@ -854,12 +854,22 @@ bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &input,
         return false;
     }
 
+    ScopedChunkedFixedDepth fixed_depth_guard;
     ScopedStoreRefPinGuard pin_guard(input, used_cols);
     const bool direct_expr_slice =
         !state.disable_specializations && CanDirectSliceExprLocal(input, expr);
     std::vector<DeviceTable> chunk_outputs;
     uint64_t pos = 0ULL;
-    uint64_t adaptive_chunk = std::min<uint64_t>(kDefaultChunkRows, input.row_count);
+    const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    uint64_t init_cap = kDefaultChunkRows;
+    if (live_hr < (2ULL << 30)) {
+        init_cap = 524288ULL;
+    } else if (live_hr < (3584ULL << 20)) {
+        init_cap = 1048576ULL;
+    } else if (live_hr < (5ULL << 30) || state.disable_specializations) {
+        init_cap = 2097152ULL;
+    }
+    uint64_t adaptive_chunk = std::min<uint64_t>(init_cap, input.row_count);
     while (pos < input.row_count) {
         CheckQueryCancelled(state.exec_ctx.client);
         uint64_t want = std::min<uint64_t>(adaptive_chunk, input.row_count - pos);
@@ -1060,26 +1070,53 @@ void ExtractActiveIdsOnce(ExecRuntimeState &state, const DeviceTable &base_table
 
 } // namespace
 
-bool ExprHasComputedVarcharTransform(const Expression &expr, bool require_non_shrinking_or_nested) {
+uint64_t QueryLiveArbitratorHeadroomBytes(int32_t device_id) {
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!papi.library_loaded || papi.mem_arbitrator_stats == nullptr) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    TenzzaMemoryArbitratorStats st;
+    std::memset(&st, 0, sizeof(st));
+    if (papi.mem_arbitrator_stats(device_id, &st) != TENZZA_OK) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    const uint64_t budget = st.effective_budget_bytes;
+    if (budget == 0ULL) return std::numeric_limits<uint64_t>::max();
+    const uint64_t used = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
+    return (budget > used) ? (budget - used) : 0ULL;
+}
+
+bool ExprHasComputedVarcharTransform(const Expression &expr, bool require_non_shrinking_or_nested,
+                                     bool disable_specializations) {
     bool any_xform = false;
     bool needs_proactive = false;
-    (void)AnalyzeVarcharTransformShape(expr, any_xform, needs_proactive);
+    (void)AnalyzeVarcharTransformShape(expr, any_xform, needs_proactive, nullptr,
+                                       disable_specializations);
     return require_non_shrinking_or_nested ? needs_proactive : any_xform;
 }
 
 bool TryEvalChunkedFixedExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                   const Expression &expr, ExprLoweringSite site,
                                   DeviceColumn &out_col) {
-    if (input.row_count <= kProactiveChunkThreshold ||
+    if (t_chunked_fixed_depth > 0 || input.row_count <= kProactiveChunkThreshold ||
         expr.return_type.id() == LogicalTypeId::VARCHAR) {
         return false;
     }
     if (!ExprRefsAnyVarcharStoreRef(input, expr)) {
         return false;
     }
+    if (state.disable_specializations) {
+        return EvalChunkedFixedExprCore(state, input, expr, site, out_col);
+    }
     bool any_xform = false;
     bool needs_proactive = false;
-    (void)AnalyzeVarcharTransformShape(expr, any_xform, needs_proactive, &input);
+    (void)AnalyzeVarcharTransformShape(expr, any_xform, needs_proactive, &input, false);
+    if (!needs_proactive && any_xform) {
+        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        if (hr < (4ULL << 30)) {
+            needs_proactive = true;
+        }
+    }
     if (!needs_proactive) {
         return false;
     }
@@ -1089,7 +1126,8 @@ bool TryEvalChunkedFixedExprOnGpu(ExecRuntimeState &state, const DeviceTable &in
 bool TryEvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &state, const DeviceTable &input,
                                           const Expression &expr, ExprLoweringSite site,
                                           DeviceColumn &out_col) {
-    if (input.row_count <= kMinChunkRows || expr.return_type.id() == LogicalTypeId::VARCHAR) {
+    if (t_chunked_fixed_depth > 0 || input.row_count <= kMinChunkRows ||
+        expr.return_type.id() == LogicalTypeId::VARCHAR) {
         return false;
     }
     return EvalChunkedFixedExprCore(state, input, expr, site, out_col);
@@ -1097,7 +1135,8 @@ bool TryEvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &state, const DeviceT
 
 bool IsAggregateEligibleForChunkedVarchar(const ExecNode &agg_node,
                                           const std::vector<const ExecNode *> &proj_chain,
-                                          bool require_non_shrinking_or_nested) {
+                                          bool require_non_shrinking_or_nested,
+                                          bool disable_specializations) {
     std::vector<ChunkAggSpecInfo> infos;
     if (!AnalyzeDecomposableAggs(agg_node, infos)) {
         return false;
@@ -1109,8 +1148,11 @@ bool IsAggregateEligibleForChunkedVarchar(const ExecNode &agg_node,
         }
         for (size_t i = 0u; i < proj_chain[p]->expressions.size(); ++i) {
             if (proj_chain[p]->expressions[i] &&
-                ExprHasComputedVarcharTransform(*proj_chain[p]->expressions[i],
-                                                require_non_shrinking_or_nested)) {
+                (ExprHasComputedVarcharTransform(*proj_chain[p]->expressions[i],
+                                                 require_non_shrinking_or_nested,
+                                                 disable_specializations) ||
+                 (disable_specializations &&
+                  ExprRefsAnyVarcharCol(*proj_chain[p]->expressions[i])))) {
                 found_xform = true;
                 break;
             }
@@ -1118,14 +1160,18 @@ bool IsAggregateEligibleForChunkedVarchar(const ExecNode &agg_node,
     }
     for (size_t k = 0u; !found_xform && k < agg_node.groups.size(); ++k) {
         if (agg_node.groups[k] &&
-            ExprHasComputedVarcharTransform(*agg_node.groups[k], require_non_shrinking_or_nested)) {
+            (ExprHasComputedVarcharTransform(*agg_node.groups[k], require_non_shrinking_or_nested,
+                                             disable_specializations) ||
+             (disable_specializations && ExprRefsAnyVarcharCol(*agg_node.groups[k])))) {
             found_xform = true;
         }
     }
     for (size_t a = 0u; !found_xform && a < agg_node.expressions.size(); ++a) {
         if (agg_node.expressions[a] &&
-            ExprHasComputedVarcharTransform(*agg_node.expressions[a],
-                                            require_non_shrinking_or_nested)) {
+            (ExprHasComputedVarcharTransform(*agg_node.expressions[a],
+                                             require_non_shrinking_or_nested,
+                                             disable_specializations) ||
+             (disable_specializations && ExprRefsAnyVarcharCol(*agg_node.expressions[a])))) {
             found_xform = true;
         }
     }
@@ -2167,7 +2213,7 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
         return false;
     }
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    if (headroom >= (7ULL << 30)) {
+    if (!state.disable_specializations && headroom >= (7ULL << 30)) {
         return false;
     }
 
@@ -2197,7 +2243,19 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
         base_child = base_child->children[0].get();
     }
     if (base_child == nullptr) return false;
-    if (!IsAggregateEligibleForChunkedVarchar(agg_node, below_projs, false)) {
+    bool has_varchar_group_key = false;
+    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
+        if (agg_node.groups[k] &&
+            (agg_node.groups[k]->return_type.id() == LogicalTypeId::VARCHAR ||
+             ExprRefsAnyVarcharCol(*agg_node.groups[k]))) {
+            has_varchar_group_key = true;
+            break;
+        }
+    }
+    const bool tight_or_ds = state.disable_specializations || (headroom < (4500ULL << 20));
+    if (!IsAggregateEligibleForChunkedVarchar(agg_node, below_projs, false,
+                                              state.disable_specializations) &&
+        !(tight_or_ds && has_varchar_group_key)) {
         return false;
     }
 
@@ -2218,11 +2276,13 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
         return false;
     }
     const uint64_t post_scan_headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    if (post_scan_headroom >= (7ULL << 30)) {
+    if (!state.disable_specializations && post_scan_headroom >= (7ULL << 30)) {
         return false;
     }
 
-    const uint32_t num_parts = (post_scan_headroom < (4500ULL << 20)) ? 8u : 4u;
+    const uint32_t num_parts = (post_scan_headroom < (4500ULL << 20))
+                                   ? 16u
+                                   : (state.disable_specializations ? 8u : 4u);
     const uint64_t keep_per_part = lim + off;
 
     ExecNode part_topn;

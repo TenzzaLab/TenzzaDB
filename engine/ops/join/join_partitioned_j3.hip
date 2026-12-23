@@ -764,10 +764,10 @@ __device__ __noinline__ void J3MergeBuildOnlyConstAggs(const ZeroMatAggCtxDev &c
             const double tot =
                 tenzza::runtime::semantics::CanonicalizeF64(dv * static_cast<double>(blk_cnt));
             AtomicAddF64(&dst[a].val_lo, tot);
-        } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
-            AtomicExtremumU64<true>(&dst[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
-        } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
-            AtomicExtremumU64<false>(&dst[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
+        } else if (as.agg_op == TENZZA_AGG_OP_MIN || as.agg_op == TENZZA_AGG_OP_MAX) {
+            ZmAtomicMergeMinMax(as.agg_op == TENZZA_AGG_OP_MIN, as.in_dt, &dst[a].val_lo,
+                                &dst[a].val_hi, ScalarToMinMaxOrderKey(as.in_dt, sv),
+                                ZmMakeZeroTag(as.in_dt, sv, rep_rids, c.num_tables));
         }
     }
 }
@@ -839,21 +839,32 @@ __device__ inline void J3ReduceAndMergeRegAccBlock(const ZeroMatAggCtxDev &c,
         } else {
             const bool is_min = (as.agg_op == TENZZA_AGG_OP_MIN);
             s_red_lo[tid] = reg_acc[a].val_lo;
-            s_red_hi[tid] = (reg_acc[a].count > 0ULL) ? 1LL : 0LL;
+            s_red_hi[tid] = (reg_acc[a].count > 0ULL)
+                                ? ((reg_acc[a].val_hi != 0LL) ? reg_acc[a].val_hi : 1LL)
+                                : 0LL;
             __syncthreads();
             for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
                 if (tid < st && s_red_hi[tid + st] != 0LL) {
-                    if (s_red_hi[tid] == 0LL ||
-                        (is_min ? (s_red_lo[tid + st] < s_red_lo[tid])
-                                : (s_red_lo[tid + st] > s_red_lo[tid]))) {
+                    const uint64_t oth_raw = static_cast<uint64_t>(s_red_hi[tid + st]);
+                    const uint64_t oth_tag = (oth_raw >= 2ULL) ? oth_raw : 0ULL;
+                    if (s_red_hi[tid] == 0LL) {
                         s_red_lo[tid] = s_red_lo[tid + st];
-                        s_red_hi[tid] = 1LL;
+                        s_red_hi[tid] = s_red_hi[tid + st];
+                    } else {
+                        const uint64_t cur_raw = static_cast<uint64_t>(s_red_hi[tid]);
+                        uint64_t cur_tag = (cur_raw >= 2ULL) ? cur_raw : 0ULL;
+                        ZmCombineMinMaxLocal(is_min, as.in_dt, s_red_lo[tid], cur_tag,
+                                             s_red_lo[tid + st], oth_tag);
+                        s_red_hi[tid] = static_cast<int64_t>((cur_tag >= 2ULL) ? cur_tag : 1ULL);
                     }
                 }
                 __syncthreads();
             }
             if (tid == 0u && s_red_hi[0] != 0LL) {
-                ZeroMatAggSlot merged{s_red_lo[0], 0LL, tot_cnt};
+                const uint64_t fraw = static_cast<uint64_t>(s_red_hi[0]);
+                ZeroMatAggSlot merged{s_red_lo[0],
+                                      (fraw >= 2ULL) ? static_cast<int64_t>(fraw) : 0LL,
+                                      tot_cnt};
                 MergeOneZeroMatSlotToGlobal(as, merged, dst_states[a]);
             }
             __syncthreads();

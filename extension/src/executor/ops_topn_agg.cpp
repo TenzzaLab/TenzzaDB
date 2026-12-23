@@ -2066,6 +2066,56 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         IsNodeCteCachedTopNAgg(state, *agg_node)) {
         return false;
     }
+    // Yield grouped DISTINCT aggregates with below-AGGREGATE computed VARCHAR projections
+    // (or VARCHAR group/distinct keys under tight headroom) to TryExecutePartitionedTopNOverDistinctAgg
+    // so wide string transforms run per bounded partition slice with zero store evictions.
+    if (having_filter == nullptr && state.forced_variant.empty() && agg_node->children.size() == 1u &&
+        agg_node->children[0]) {
+        bool has_distinct_agg = false;
+        bool touches_varchar = false;
+        for (size_t a = 0u; a < agg_node->expressions.size(); ++a) {
+            if (agg_node->expressions[a] &&
+                agg_node->expressions[a]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+                const BoundAggregateExpression &ba =
+                    agg_node->expressions[a]->Cast<BoundAggregateExpression>();
+                if (ba.IsDistinct()) {
+                    has_distinct_agg = true;
+                }
+                for (size_t c = 0u; !touches_varchar && c < ba.children.size(); ++c) {
+                    if (ba.children[c] && ba.children[c]->return_type.id() == LogicalTypeId::VARCHAR) {
+                        touches_varchar = true;
+                    }
+                }
+            }
+        }
+        if (has_distinct_agg) {
+            for (size_t k = 0u; !touches_varchar && k < agg_node->groups.size(); ++k) {
+                if (agg_node->groups[k] &&
+                    agg_node->groups[k]->return_type.id() == LogicalTypeId::VARCHAR) {
+                    touches_varchar = true;
+                }
+            }
+            bool has_below_vxform = false;
+            const ExecNode *bc = agg_node->children[0].get();
+            size_t bdepth = 0u;
+            while (bc != nullptr && bc->kind == ExecNodeKind::PROJECTION && bdepth < 4u &&
+                   bc->children.size() == 1u && bc->children[0]) {
+                for (size_t i = 0u; !has_below_vxform && i < bc->expressions.size(); ++i) {
+                    if (bc->expressions[i] &&
+                        ExprHasComputedVarcharTransform(*bc->expressions[i], false,
+                                                        state.disable_specializations)) {
+                        has_below_vxform = true;
+                    }
+                }
+                bc = bc->children[0].get();
+                ++bdepth;
+            }
+            if (has_below_vxform ||
+                (touches_varchar && QueryLiveArbitratorHeadroomBytes(state.device_id) < (3584ULL << 20))) {
+                return false;
+            }
+        }
+    }
 
     uint64_t having_min_cnt = 0ULL;
     bool having_strictly_subsumed = false;

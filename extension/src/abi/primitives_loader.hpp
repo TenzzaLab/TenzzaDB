@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace duckdb {
@@ -305,6 +306,44 @@ bool IsNativeDisableSpecializationsThreadActive();
 
 // Lazily resolves primitives, device helpers, and GPU codec symbols from libtenzza_engine.{so,dylib}.
 const PrimitivesApiTable &GetPrimitivesApi();
+
+// Zero-ABI-overhead D2D byte copy via TENZZA_EW_CAT (hipMemcpyAsync D2D on CUDA/ROCm, portable on Metal).
+inline int32_t DeviceMemcpyD2D(const PrimitivesApiTable &papi, void *dst, const void *src,
+                               uint64_t bytes, int32_t device_id) {
+    if (bytes == 0ULL) return TENZZA_PRIM_OK;
+    if (!papi.library_loaded || papi.elementwise_where == nullptr || dst == nullptr ||
+        src == nullptr) {
+        return TENZZA_PRIM_ERR_INVALID_ARG;
+    }
+    int32_t dt = TENZZA_DTYPE_U8;
+    uint64_t count = bytes;
+    if ((bytes & 7ULL) == 0ULL) {
+        dt = TENZZA_DTYPE_U64;
+        count = bytes >> 3u;
+    } else if ((bytes & 3ULL) == 0ULL) {
+        dt = TENZZA_DTYPE_U32;
+        count = bytes >> 2u;
+    }
+    TenzzaColumnView lhs;
+    TenzzaColumnView rhs;
+    TenzzaColumnView out;
+    std::memset(&lhs, 0, sizeof(lhs));
+    std::memset(&rhs, 0, sizeof(rhs));
+    std::memset(&out, 0, sizeof(out));
+    lhs.d_data = const_cast<void *>(src);
+    lhs.row_count = count;
+    lhs.dtype = dt;
+    lhs.storage_kind = TENZZA_STORAGE_FLAT;
+    rhs.d_data = nullptr;
+    rhs.row_count = 0ULL;
+    rhs.dtype = dt;
+    rhs.storage_kind = TENZZA_STORAGE_FLAT;
+    out.d_data = dst;
+    out.row_count = count;
+    out.dtype = dt;
+    out.storage_kind = TENZZA_STORAGE_FLAT;
+    return papi.elementwise_where(TENZZA_EW_CAT, nullptr, &lhs, &rhs, 0LL, 0LL, &out, device_id);
+}
 
 // Resets and re-probes the lazy dlsym cache (for unit tests).
 void ReloadPrimitivesApiForTesting();

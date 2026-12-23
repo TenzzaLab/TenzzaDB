@@ -147,17 +147,21 @@ inline PreAggLayout PlanPreAggLayoutFlat(const GaggAggSet &aggs, uint64_t num_ro
 
 __device__ __forceinline__ uint32_t PreAggLookupInsertInline64Smem(
     uint64_t *rep_keys, uint32_t *rep_rep, uint32_t smem_cap, uint64_t key, bool key_is_null,
-    uint32_t row) {
+    uint32_t row, bool track_min_rep = false) {
     if (key_is_null) {
         const uint32_t ls = smem_cap + 1u;
-        if (*reinterpret_cast<const volatile uint32_t *>(&rep_rep[ls]) == kEmptyRowId) {
+        if (track_min_rep) {
+            AtomicMinInlineRep(&rep_rep[ls], row);
+        } else if (*reinterpret_cast<const volatile uint32_t *>(&rep_rep[ls]) == kEmptyRowId) {
             (void)atomicCAS(&rep_rep[ls], kEmptyRowId, row);
         }
         return ls;
     }
     if (key == kEmptyInlineKey) {
         const uint32_t ls = smem_cap;
-        if (*reinterpret_cast<const volatile uint32_t *>(&rep_rep[ls]) == kEmptyRowId) {
+        if (track_min_rep) {
+            AtomicMinInlineRep(&rep_rep[ls], row);
+        } else if (*reinterpret_cast<const volatile uint32_t *>(&rep_rep[ls]) == kEmptyRowId) {
             (void)atomicCAS(&rep_rep[ls], kEmptyRowId, row);
         }
         return ls;
@@ -167,14 +171,21 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertInline64Smem(
     #pragma unroll
     for (uint32_t step = 0u; step < kPreAggProbeSteps; ++step) {
         const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&rep_keys[s]);
-        if (cur == key) return s;
+        if (cur == key) {
+            if (track_min_rep) AtomicMinInlineRep(&rep_rep[s], row);
+            return s;
+        }
         if (cur == kEmptyInlineKey) {
             const uint64_t prev = AtomicCasU64(&rep_keys[s], kEmptyInlineKey, key);
             if (prev == kEmptyInlineKey) {
-                rep_rep[s] = row;
+                if (track_min_rep) AtomicMinInlineRep(&rep_rep[s], row);
+                else rep_rep[s] = row;
                 return s;
             }
-            if (prev == key) return s;
+            if (prev == key) {
+                if (track_min_rep) AtomicMinInlineRep(&rep_rep[s], row);
+                return s;
+            }
         }
         s = (s + 1u) & mask;
     }
@@ -183,17 +194,22 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertInline64Smem(
 
 __device__ __forceinline__ uint32_t PreAggProbeGlobalInline64(
     uint64_t *d_inline_keys, uint32_t *d_inline_rep, uint64_t ht_cap, uint64_t max_probe,
-    uint64_t key, bool key_is_null, uint32_t rep_row, uint32_t *d_need_grow) {
+    uint64_t key, bool key_is_null, uint32_t rep_row, uint32_t *d_need_grow,
+    bool track_min_rep = false) {
     if (key_is_null) {
         const uint32_t null_slot = static_cast<uint32_t>(ht_cap + 1ULL);
-        if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) == kEmptyRowId) {
+        if (track_min_rep) {
+            AtomicMinInlineRep(&d_inline_rep[null_slot], rep_row);
+        } else if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) == kEmptyRowId) {
             (void)atomicCAS(&d_inline_rep[null_slot], kEmptyRowId, rep_row);
         }
         return null_slot;
     }
     if (key == kEmptyInlineKey) {
         const uint32_t sent_slot = static_cast<uint32_t>(ht_cap);
-        if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sent_slot]) == kEmptyRowId) {
+        if (track_min_rep) {
+            AtomicMinInlineRep(&d_inline_rep[sent_slot], rep_row);
+        } else if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sent_slot]) == kEmptyRowId) {
             (void)atomicCAS(&d_inline_rep[sent_slot], kEmptyRowId, rep_row);
         }
         return sent_slot;
@@ -202,14 +218,21 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline64(
     uint64_t sl = SplitMix64(key) & cap_mask;
     for (uint64_t step = 0ULL; step < max_probe; ++step) {
         const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&d_inline_keys[sl]);
-        if (cur == key) return static_cast<uint32_t>(sl);
+        if (cur == key) {
+            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], rep_row);
+            return static_cast<uint32_t>(sl);
+        }
         if (cur == kEmptyInlineKey) {
             const uint64_t prev = AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
             if (prev == kEmptyInlineKey) {
-                d_inline_rep[sl] = rep_row;
+                if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], rep_row);
+                else d_inline_rep[sl] = rep_row;
                 return static_cast<uint32_t>(sl);
             }
-            if (prev == key) return static_cast<uint32_t>(sl);
+            if (prev == key) {
+                if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], rep_row);
+                return static_cast<uint32_t>(sl);
+            }
         }
         sl = (sl + 1ULL) & cap_mask;
     }
@@ -220,7 +243,7 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline64(
 __device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
     const GaggKeySet &keys, const InlineKeyPackPlan &kp, uint64_t *d_entries, uint64_t *d_k0,
     uint64_t *d_k1, uint64_t cap_mask, uint64_t max_probe, uint64_t k0, uint64_t k1,
-    uint32_t rep_row, uint32_t *d_need_grow) {
+    uint32_t rep_row, uint32_t *d_need_grow, bool track_min_rep = false) {
     uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
     h64 = CombineHash64(h64, SplitMix64(k1));
     if (h64 == 0ULL) h64 = 1ULL;
@@ -236,7 +259,8 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
             if (prev == kEmptyEntryU64) {
                 d_k0[sl] = k0;
                 d_k1[sl] = k1;
-                AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
+                if (track_min_rep) PublishInline128ReadyPreserveMinRow(&d_entries[sl], desired_pending);
+                else AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
                 return static_cast<uint32_t>(sl);
             }
             cur = (((prev >> 32u) & 1ULL) != 0ULL) ? AtomicLoadAcquireU64(&d_entries[sl]) : prev;
@@ -245,13 +269,17 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
             if (((cur >> 32u) & 1ULL) != 0ULL) {
                 if (*reinterpret_cast<const volatile uint64_t *>(&d_k0[sl]) == k0 &&
                     *reinterpret_cast<const volatile uint64_t *>(&d_k1[sl]) == k1) {
+                    if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], rep_row);
                     return static_cast<uint32_t>(sl);
                 }
             } else {
                 const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                 uint64_t ck0 = 0ULL, ck1 = 0ULL;
                 LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
-                if (ck0 == k0 && ck1 == k1) return static_cast<uint32_t>(sl);
+                if (ck0 == k0 && ck1 == k1) {
+                    if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], rep_row);
+                    return static_cast<uint32_t>(sl);
+                }
             }
         }
         sl = (sl + 1ULL) & cap_mask;
@@ -262,7 +290,8 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
 
 __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
     const GaggKeySet &keys, const InlineKeyPackPlan &kp, uint64_t *rep_ent, uint64_t *rep_k0,
-    uint64_t *rep_k1, uint32_t smem_cap, uint64_t k0, uint64_t k1, uint32_t row) {
+    uint64_t *rep_k1, uint32_t smem_cap, uint64_t k0, uint64_t k1, uint32_t row,
+    bool track_min_rep = false) {
     uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
     h64 = CombineHash64(h64, SplitMix64(k1));
     if (h64 == 0ULL) h64 = 1ULL;
@@ -292,13 +321,17 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
                 __threadfence_block();
                 if (*reinterpret_cast<const volatile uint64_t *>(&rep_k0[s]) == k0 &&
                     *reinterpret_cast<const volatile uint64_t *>(&rep_k1[s]) == k1) {
+                    if (track_min_rep) AtomicMinEntryRowU64(&rep_ent[s], row);
                     return s;
                 }
             } else {
                 const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                 uint64_t ck0 = 0ULL, ck1 = 0ULL;
                 LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
-                if (ck0 == k0 && ck1 == k1) return s;
+                if (ck0 == k0 && ck1 == k1) {
+                    if (track_min_rep) AtomicMinEntryRowU64(&rep_ent[s], row);
+                    return s;
+                }
             }
         }
         s = (s + 1u) & mask;
@@ -308,7 +341,7 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
 
 __device__ __forceinline__ void PreAggAccumScalarSmem(
     uint8_t op, uint8_t is_iavg, uint8_t mode, SmemWord64 *s_pool, uint32_t base, uint32_t idx,
-    uint32_t total_slots, uint64_t lo_ok, int64_t hi, double d_val) {
+    uint32_t total_slots, uint64_t lo_ok, int64_t hi, double d_val, uint64_t mm_tag = 1ULL) {
     if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
         AtomicAddU64(&s_pool[base + idx].u, 1ULL);
         return;
@@ -345,14 +378,13 @@ __device__ __forceinline__ void PreAggAccumScalarSmem(
         const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(vp);
         if (op == TENZZA_AGG_OP_MIN) { if (lo_ok < cur) AtomicMinU64(vp, lo_ok); }
         else { if (lo_ok > cur) AtomicMaxU64(vp, lo_ok); }
-        uint64_t *cp = &s_pool[base + total_slots + idx].u;
-        if (*reinterpret_cast<const volatile uint64_t *>(cp) == 0ULL) AtomicAddU64(cp, 1ULL);
+        AtomicUpdateMinMaxTag(&s_pool[base + total_slots + idx].u, mm_tag);
     }
 }
 
 __device__ __forceinline__ void PreAggAccumScalarGlobal(
     uint8_t op, uint8_t is_iavg, const AggSoaPtrs &p, uint32_t gslot,
-    uint64_t lo_ok, int64_t hi, double d_val) {
+    uint64_t lo_ok, int64_t hi, double d_val, uint64_t mm_tag = 1ULL) {
     if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
         AtomicAddU64(&p.u64_a[gslot], 1ULL);
     } else if (op == TENZZA_AGG_OP_SUM_I128 || (op == TENZZA_AGG_OP_AVG && is_iavg != 0u)) {
@@ -372,9 +404,7 @@ __device__ __forceinline__ void PreAggAccumScalarGlobal(
         const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&p.u64_a[gslot]);
         if (op == TENZZA_AGG_OP_MIN) { if (lo_ok < cur) AtomicMinU64(&p.u64_a[gslot], lo_ok); }
         else { if (lo_ok > cur) AtomicMaxU64(&p.u64_a[gslot], lo_ok); }
-        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gslot]) == 0ULL) {
-            AtomicAddU64(&p.u64_b[gslot], 1ULL);
-        }
+        AtomicUpdateMinMaxTag(&p.u64_b[gslot], mm_tag);
     }
 }
 
@@ -448,9 +478,7 @@ __device__ __forceinline__ void PreAggMergeSlotToGlobalSoa(
                 const uint64_t ok = s_pool[base + idx].u;
                 if (op == TENZZA_AGG_OP_MIN) AtomicMinU64(&p.u64_a[gslot], ok);
                 else AtomicMaxU64(&p.u64_a[gslot], ok);
-                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gslot]) == 0ULL) {
-                    AtomicAddU64(&p.u64_b[gslot], 1ULL);
-                }
+                AtomicUpdateMinMaxTag(&p.u64_b[gslot], c);
             }
         }
     }
@@ -490,6 +518,7 @@ __device__ __forceinline__ void PreAggAccumFlatRow(
         uint64_t lo_ok = 0ULL;
         int64_t hi = 0LL;
         double dv = 0.0;
+        uint64_t mm_tag = 1ULL;
         if (op == TENZZA_AGG_OP_SUM_I128 || (op == TENZZA_AGG_OP_AVG && ad.is_int_avg != 0u)) {
             const auto v = has_vlen ? tenzza::runtime::semantics::MakeI128FromI64(vlen)
                                     : LoadNumericAsI128Fixed(ad.val_col, row);
@@ -499,14 +528,16 @@ __device__ __forceinline__ void PreAggAccumFlatRow(
             dv = has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
         } else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
             lo_ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                             : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
+                             : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+            mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
         }
         if (in_smem) {
             PreAggAccumScalarSmem(op, ad.is_int_avg, s_agg_mode[a], s_pool,
                                   static_cast<uint32_t>(s_agg_off[a]) * total_slots, smem_idx,
-                                  total_slots, lo_ok, hi, dv);
+                                  total_slots, lo_ok, hi, dv, mm_tag);
         } else {
-            PreAggAccumScalarGlobal(op, ad.is_int_avg, slot_soa.ptrs[a], gslot, lo_ok, hi, dv);
+            PreAggAccumScalarGlobal(op, ad.is_int_avg, slot_soa.ptrs[a], gslot, lo_ok, hi, dv,
+                                    mm_tag);
         }
     }
 }
@@ -705,6 +736,7 @@ __global__ void A4SmemPreAggInline64Kernel(
     uint64_t row_begin = 0ULL, row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
+    const bool track_min_rep = KeysHaveFloatDType(keys);
     bool has_prev = false, prev_is_null = false, prev_in_smem = false;
     uint64_t prev_key = 0ULL, prev_cstar_run = 0ULL;
     uint32_t prev_slot = kEmptyRowId;
@@ -750,16 +782,19 @@ __global__ void A4SmemPreAggInline64Kernel(
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
             in_smem = prev_in_smem;
             slot = prev_slot;
+            if (track_min_rep) {
+                AtomicMinInlineRep(in_smem ? &s_rep[slot] : &d_inline_rep[slot], r);
+            }
         } else {
             if (has_prev) flush_cstar();
-            const uint32_t ls =
-                PreAggLookupInsertInline64Smem(my_keys, my_rep_arr, smem_cap, key, key_is_null, r);
+            const uint32_t ls = PreAggLookupInsertInline64Smem(
+                my_keys, my_rep_arr, smem_cap, key, key_is_null, r, track_min_rep);
             if (ls != kEmptyRowId) {
                 in_smem = true;
                 slot = my_idx_base + ls;
             } else {
                 slot = PreAggProbeGlobalInline64(d_inline_keys, d_inline_rep, ht_cap, max_probe,
-                                                 key, key_is_null, r, d_need_grow);
+                                                 key, key_is_null, r, d_need_grow, track_min_rep);
                 if (slot == kEmptyRowId) break;
                 in_smem = false;
             }
@@ -793,7 +828,8 @@ __global__ void A4SmemPreAggInline64Kernel(
             else is_null = true;
         }
         const uint32_t gslot = PreAggProbeGlobalInline64(
-            d_inline_keys, d_inline_rep, ht_cap, max_probe, key, is_null, rep_row, d_need_grow);
+            d_inline_keys, d_inline_rep, ht_cap, max_probe, key, is_null, rep_row, d_need_grow,
+            track_min_rep);
         if (gslot == kEmptyRowId) continue;
         PreAggMergeSlotToGlobalSoa(aggs.num_aggs, s_agg_ops, s_agg_iavg, s_agg_mode, s_agg_off,
                                    first_cstar, s_pool, idx, total_slots, slot_soa, gslot);
@@ -877,6 +913,7 @@ __global__ void A4SmemPreAggInline128Kernel(
     uint64_t row_begin = 0ULL, row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
+    const bool track_min_rep = KeysHaveFloatDType(s_keyset);
     bool has_prev = false, prev_in_smem = false;
     uint64_t prev_k0 = 0ULL, prev_k1 = 0ULL, prev_cstar_run = 0ULL;
     uint32_t prev_slot = kEmptyRowId;
@@ -914,16 +951,19 @@ __global__ void A4SmemPreAggInline128Kernel(
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             in_smem = prev_in_smem;
             slot = prev_slot;
+            if (track_min_rep) {
+                AtomicMinEntryRowU64(in_smem ? &s_ent[slot] : &d_entries[slot], r);
+            }
         } else {
             if (has_prev) flush_cstar();
-            const uint32_t ls =
-                PreAggLookupInsertInline128Smem(s_keyset, s_kp, my_ent, my_k0, my_k1, smem_cap, k0, k1, r);
+            const uint32_t ls = PreAggLookupInsertInline128Smem(
+                s_keyset, s_kp, my_ent, my_k0, my_k1, smem_cap, k0, k1, r, track_min_rep);
             if (ls != kEmptyRowId) {
                 in_smem = true;
                 slot = my_base + ls;
             } else {
                 slot = PreAggProbeGlobalInline128(s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask,
-                                                  max_probe, k0, k1, r, d_need_grow);
+                                                  max_probe, k0, k1, r, d_need_grow, track_min_rep);
                 if (slot == kEmptyRowId) break;
                 in_smem = false;
             }
@@ -948,7 +988,7 @@ __global__ void A4SmemPreAggInline128Kernel(
         const uint32_t rep_row = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
         const uint32_t gslot = PreAggProbeGlobalInline128(
             s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask, max_probe, s_k0[idx], s_k1[idx], rep_row,
-            d_need_grow);
+            d_need_grow, track_min_rep);
         if (gslot == kEmptyRowId) continue;
         PreAggMergeSlotToGlobalSoa(aggs.num_aggs, s_agg_ops, s_agg_iavg, s_agg_mode, s_agg_off,
                                    first_cstar, s_pool, idx, total_slots, slot_soa, gslot);

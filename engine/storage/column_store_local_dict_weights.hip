@@ -461,6 +461,14 @@ struct LocalDictWeightsHandle {
     uint64_t stream_chunk_bytes = 0ULL;
     uint8_t stream_chunk_has_nulls = 0u;
     bool stream_chunk_prepared = false;
+    bool gather_prepared = false;
+    uint64_t gather_rows = 0ULL;
+    uint64_t gather_bytes = 0ULL;
+    uint8_t gather_has_nulls = 0u;
+    LocalDictDevBuf d_gather_ids;    // uint32_t[gather_rows]
+    LocalDictDevBuf d_gather_len;    // uint32_t[gather_rows]
+    LocalDictDevBuf d_gather_off64;  // uint64_t[gather_rows]
+    LocalDictDevBuf d_gather_weight; // int64_t[gather_rows]
 };
 
 __device__ __forceinline__ tenzza::tl::VarcharNativeRowSpan LocalDictReadSlotSpanDev(
@@ -763,15 +771,24 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
     int64_t *__restrict__ d_surv_weight,
     uint32_t *__restrict__ d_surv_len,
     uint64_t *__restrict__ d_surv_len64) {
+    __shared__ uint8_t s_slen[256];
+    __shared__ uint32_t s_loaded_fsst;
     const uint32_t tx = threadIdx.x;
+    if (tx == 0u) s_loaded_fsst = 0xFFFFFFFFu;
+    __syncthreads();
     for (uint32_t ti = blockIdx.x; ti < num_tiles; ti += gridDim.x) {
         const LocalDictEntryTile tile = d_tiles[ti];
         const VarcharNativeSegDesc seg = d_segs[tile.seg_idx];
         const uint32_t *precomp_w = UsePrecompWeights ? (d_local_weights + seg.weights_off) : nullptr;
         const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                             seg.has_symtable != 0u && d_fsst_slens != nullptr);
-        const uint8_t *seg_slens =
-            is_df ? (d_fsst_slens + static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL) : nullptr;
+        if (is_df && s_loaded_fsst != seg.fsst_seg_id) {
+            const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+            s_slen[tx] = d_fsst_slens[fbase + tx];
+            __syncthreads();
+            if (tx == 0u) s_loaded_fsst = seg.fsst_seg_id;
+            __syncthreads();
+        }
 
         for (uint32_t k = tx; k < tile.entry_count; k += 256u) {
             const uint32_t code = tile.entry_start + k;
@@ -784,7 +801,7 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
                 LocalDictReadSlotSpanDev(seg, code, d_idx, d_bytes);
             uint32_t len = (sp.is_null || sp.ptr == nullptr) ? 0u : sp.len;
             if (len > 0u && is_df) {
-                len = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, seg_slens);
+                len = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, s_slen);
             }
             d_surv_seg[out_i] = tile.seg_idx;
             d_surv_code[out_i] = code;
@@ -792,6 +809,7 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
             d_surv_len[out_i] = len;
             d_surv_len64[out_i] = static_cast<uint64_t>(len);
         }
+        __syncthreads();
     }
 }
 
@@ -823,39 +841,89 @@ __global__ void LocalDictMaterializeKernel(
     uint64_t out_bytes,
     uint8_t *__restrict__ d_out_bytes,
     uint32_t *__restrict__ d_out_offsets) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
-    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x;
-         i < out_rows; i += stride) {
-        const uint64_t off64 = d_surv_off64[i];
-        d_out_offsets[i] = static_cast<uint32_t>(off64);
-        if (i < out_nonnull) {
-            const uint32_t len = d_surv_len[i];
-            if (len > 0u && d_out_bytes != nullptr) {
-                const VarcharNativeSegDesc &seg = d_segs[d_surv_seg[i]];
-                const tenzza::tl::VarcharNativeRowSpan sp =
-                    LocalDictReadSlotSpanDev(seg, d_surv_code[i], d_idx, d_bytes);
-                if (!sp.is_null && sp.ptr != nullptr) {
-                    uint8_t *dst = d_out_bytes + off64;
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    __shared__ uint32_t s_loaded_fsst_id;
+    __shared__ uint32_t s_uniform_seg;
+    __shared__ uint32_t s_use_smem_fsst;
+    const uint32_t tx = threadIdx.x;
+    if (tx == 0u) s_loaded_fsst_id = 0xFFFFFFFFu;
+    __syncthreads();
+
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * 256ULL;
+         base < out_rows; base += block_stride) {
+        if (tx == 0u) {
+            s_use_smem_fsst = 0u;
+            s_uniform_seg = 0xFFFFFFFFu;
+            if (base < out_nonnull && d_out_bytes != nullptr) {
+                const uint64_t rem_nn = out_nonnull - base;
+                const uint64_t nn_cnt = (rem_nn < 256ULL) ? rem_nn : 256ULL;
+                const uint32_t seg_first = d_surv_seg[base];
+                const uint32_t seg_last = d_surv_seg[base + nn_cnt - 1ULL];
+                if (seg_first == seg_last) {
+                    s_uniform_seg = seg_first;
+                    const VarcharNativeSegDesc &seg = d_segs[seg_first];
                     if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
                         d_fsst_syms != nullptr && d_fsst_slens != nullptr) {
-                        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                        (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, d_fsst_syms + fbase,
-                                                           d_fsst_slens + fbase, dst, 0u);
-                    } else if (sp.len == len) {
-                        const uint8_t *src = sp.ptr;
-                        uint32_t k = 0u;
-                        for (; k + 8u <= len; k += 8u) {
-                            uint64_t w = 0ULL;
-                            __builtin_memcpy(&w, src + k, 8u);
-                            __builtin_memcpy(dst + k, &w, 8u);
-                        }
-                        for (; k < len; ++k) {
-                            dst[k] = src[k];
+                        s_use_smem_fsst = 1u;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (s_use_smem_fsst != 0u) {
+            const uint32_t fsst_id = d_segs[s_uniform_seg].fsst_seg_id;
+            if (s_loaded_fsst_id != fsst_id) {
+                const uint64_t fbase = static_cast<uint64_t>(fsst_id) * 256ULL;
+                s_sym[tx] = d_fsst_syms[fbase + tx];
+                s_slen[tx] = d_fsst_slens[fbase + tx];
+                __syncthreads();
+                if (tx == 0u) s_loaded_fsst_id = fsst_id;
+                __syncthreads();
+            }
+        }
+        const uint64_t i = base + tx;
+        if (i < out_rows) {
+            const uint64_t off64 = d_surv_off64[i];
+            d_out_offsets[i] = static_cast<uint32_t>(off64);
+            if (i < out_nonnull) {
+                const uint32_t len = d_surv_len[i];
+                if (len > 0u && d_out_bytes != nullptr) {
+                    const uint32_t seg_id =
+                        (s_uniform_seg != 0xFFFFFFFFu) ? s_uniform_seg : d_surv_seg[i];
+                    const VarcharNativeSegDesc &seg = d_segs[seg_id];
+                    const tenzza::tl::VarcharNativeRowSpan sp =
+                        LocalDictReadSlotSpanDev(seg, d_surv_code[i], d_idx, d_bytes);
+                    if (!sp.is_null && sp.ptr != nullptr) {
+                        uint8_t *dst = d_out_bytes + off64;
+                        if (s_use_smem_fsst != 0u) {
+                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_sym, s_slen,
+                                                               dst, 0u);
+                        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                                   seg.has_symtable != 0u && d_fsst_syms != nullptr &&
+                                   d_fsst_slens != nullptr) {
+                            const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len,
+                                                               d_fsst_syms + fbase,
+                                                               d_fsst_slens + fbase, dst, 0u);
+                        } else if (sp.len == len) {
+                            const uint8_t *src = sp.ptr;
+                            uint32_t k = 0u;
+                            for (; k + 8u <= len; k += 8u) {
+                                uint64_t w = 0ULL;
+                                __builtin_memcpy(&w, src + k, 8u);
+                                __builtin_memcpy(dst + k, &w, 8u);
+                            }
+                            for (; k < len; ++k) {
+                                dst[k] = src[k];
+                            }
                         }
                     }
                 }
             }
         }
+        __syncthreads();
     }
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
         d_out_offsets[out_rows] = static_cast<uint32_t>(out_bytes);
@@ -921,24 +989,169 @@ __global__ void LocalDictMaterializeSliceKernel(
     uint64_t chunk_bytes,
     uint8_t *__restrict__ d_out_bytes,
     uint32_t *__restrict__ d_out_offsets) {
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    __shared__ uint32_t s_loaded_fsst_id;
+    __shared__ uint32_t s_uniform_seg;
+    __shared__ uint32_t s_use_smem_fsst;
+    const uint32_t tx = threadIdx.x;
+    if (tx == 0u) s_loaded_fsst_id = 0xFFFFFFFFu;
+    __syncthreads();
+
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * 256ULL;
+         base < chunk_rows; base += block_stride) {
+        if (tx == 0u) {
+            s_use_smem_fsst = 0u;
+            s_uniform_seg = 0xFFFFFFFFu;
+            const uint64_t g0 = row_start + base;
+            if (g0 < out_nonnull && d_out_bytes != nullptr) {
+                const uint64_t rem_chunk = chunk_rows - base;
+                const uint64_t rem_nn = out_nonnull - g0;
+                const uint64_t bcnt = (rem_chunk < 256ULL) ? rem_chunk : 256ULL;
+                const uint64_t nn_cnt = (bcnt < rem_nn) ? bcnt : rem_nn;
+                if (nn_cnt > 0ULL) {
+                    const uint32_t seg_first = d_surv_seg[g0];
+                    const uint32_t seg_last = d_surv_seg[g0 + nn_cnt - 1ULL];
+                    if (seg_first == seg_last) {
+                        s_uniform_seg = seg_first;
+                        const VarcharNativeSegDesc &seg = d_segs[seg_first];
+                        if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                            seg.has_symtable != 0u && d_fsst_syms != nullptr &&
+                            d_fsst_slens != nullptr) {
+                            s_use_smem_fsst = 1u;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (s_use_smem_fsst != 0u) {
+            const uint32_t fsst_id = d_segs[s_uniform_seg].fsst_seg_id;
+            if (s_loaded_fsst_id != fsst_id) {
+                const uint64_t fbase = static_cast<uint64_t>(fsst_id) * 256ULL;
+                s_sym[tx] = d_fsst_syms[fbase + tx];
+                s_slen[tx] = d_fsst_slens[fbase + tx];
+                __syncthreads();
+                if (tx == 0u) s_loaded_fsst_id = fsst_id;
+                __syncthreads();
+            }
+        }
+        const uint64_t li = base + tx;
+        if (li < chunk_rows) {
+            const uint64_t gi = row_start + li;
+            const uint64_t rel_off = d_surv_off64[gi] - base_off64;
+            d_out_offsets[li] = static_cast<uint32_t>(rel_off);
+            if (gi < out_nonnull) {
+                const uint32_t len = d_surv_len[gi];
+                if (len > 0u && d_out_bytes != nullptr) {
+                    const uint32_t seg_id =
+                        (s_uniform_seg != 0xFFFFFFFFu) ? s_uniform_seg : d_surv_seg[gi];
+                    const VarcharNativeSegDesc &seg = d_segs[seg_id];
+                    const tenzza::tl::VarcharNativeRowSpan sp =
+                        LocalDictReadSlotSpanDev(seg, d_surv_code[gi], d_idx, d_bytes);
+                    if (!sp.is_null && sp.ptr != nullptr) {
+                        uint8_t *dst = d_out_bytes + rel_off;
+                        if (s_use_smem_fsst != 0u) {
+                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_sym, s_slen,
+                                                               dst, 0u);
+                        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                                   seg.has_symtable != 0u && d_fsst_syms != nullptr &&
+                                   d_fsst_slens != nullptr) {
+                            const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len,
+                                                               d_fsst_syms + fbase,
+                                                               d_fsst_slens + fbase, dst, 0u);
+                        } else if (sp.len == len) {
+                            const uint8_t *src = sp.ptr;
+                            uint32_t k = 0u;
+                            for (; k + 8u <= len; k += 8u) {
+                                uint64_t w = 0ULL;
+                                __builtin_memcpy(&w, src + k, 8u);
+                                __builtin_memcpy(dst + k, &w, 8u);
+                            }
+                            for (; k < len; ++k) dst[k] = src[k];
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        d_out_offsets[chunk_rows] = static_cast<uint32_t>(chunk_bytes);
+    }
+}
+
+__global__ void LocalDictGatherMetaKernel(
+    const uint32_t *__restrict__ d_gather_ids,
+    uint64_t gather_rows,
+    uint64_t out_rows,
+    uint64_t out_nonnull,
+    const uint32_t *__restrict__ d_surv_len,
+    const int64_t *__restrict__ d_surv_weight,
+    uint32_t *__restrict__ d_gather_len,
+    uint64_t *__restrict__ d_gather_len64,
+    int64_t *__restrict__ d_gather_weight,
+    uint32_t *__restrict__ d_has_null_flag) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
-    for (uint64_t li = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x;
-         li < chunk_rows; li += stride) {
-        const uint64_t gi = row_start + li;
-        const uint64_t rel_off = d_surv_off64[gi] - base_off64;
-        d_out_offsets[li] = static_cast<uint32_t>(rel_off);
-        if (gi < out_nonnull) {
-            const uint32_t len = d_surv_len[gi];
+    uint32_t loc_null = 0u;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x;
+         i < gather_rows; i += stride) {
+        const uint32_t gid = d_gather_ids[i];
+        if (static_cast<uint64_t>(gid) < out_nonnull) {
+            const uint32_t len = d_surv_len[gid];
+            d_gather_len[i] = len;
+            d_gather_len64[i] = static_cast<uint64_t>(len);
+            d_gather_weight[i] = d_surv_weight[gid];
+        } else {
+            d_gather_len[i] = 0u;
+            d_gather_len64[i] = 0ULL;
+            d_gather_weight[i] =
+                (static_cast<uint64_t>(gid) < out_rows) ? d_surv_weight[gid] : 0LL;
+            loc_null = 1u;
+        }
+    }
+    if (loc_null != 0u) {
+        atomicOr(d_has_null_flag, 1u);
+    }
+}
+
+__global__ void LocalDictMaterializeGatherKernel(
+    const VarcharNativeSegDesc *__restrict__ d_segs,
+    const uint32_t *__restrict__ d_idx,
+    const uint8_t *__restrict__ d_bytes,
+    const uint64_t *__restrict__ d_fsst_syms,
+    const uint8_t *__restrict__ d_fsst_slens,
+    const uint32_t *__restrict__ d_surv_seg,
+    const uint32_t *__restrict__ d_surv_code,
+    const uint32_t *__restrict__ d_gather_ids,
+    const uint32_t *__restrict__ d_gather_len,
+    const uint64_t *__restrict__ d_gather_off64,
+    uint64_t gather_rows,
+    uint64_t out_nonnull,
+    uint64_t gather_bytes,
+    uint8_t *__restrict__ d_out_bytes,
+    uint32_t *__restrict__ d_out_offsets) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x;
+         i < gather_rows; i += stride) {
+        const uint64_t off64 = d_gather_off64[i];
+        d_out_offsets[i] = static_cast<uint32_t>(off64);
+        const uint32_t gid = d_gather_ids[i];
+        if (static_cast<uint64_t>(gid) < out_nonnull) {
+            const uint32_t len = d_gather_len[i];
             if (len > 0u && d_out_bytes != nullptr) {
-                const VarcharNativeSegDesc &seg = d_segs[d_surv_seg[gi]];
+                const VarcharNativeSegDesc &seg = d_segs[d_surv_seg[gid]];
                 const tenzza::tl::VarcharNativeRowSpan sp =
-                    LocalDictReadSlotSpanDev(seg, d_surv_code[gi], d_idx, d_bytes);
+                    LocalDictReadSlotSpanDev(seg, d_surv_code[gid], d_idx, d_bytes);
                 if (!sp.is_null && sp.ptr != nullptr) {
-                    uint8_t *dst = d_out_bytes + rel_off;
+                    uint8_t *dst = d_out_bytes + off64;
                     if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
                         d_fsst_syms != nullptr && d_fsst_slens != nullptr) {
                         const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                        (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, d_fsst_syms + fbase,
+                        (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len,
+                                                           d_fsst_syms + fbase,
                                                            d_fsst_slens + fbase, dst, 0u);
                     } else if (sp.len == len) {
                         const uint8_t *src = sp.ptr;
@@ -955,7 +1168,29 @@ __global__ void LocalDictMaterializeSliceKernel(
         }
     }
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
-        d_out_offsets[chunk_rows] = static_cast<uint32_t>(chunk_bytes);
+        d_out_offsets[gather_rows] = static_cast<uint32_t>(gather_bytes);
+    }
+}
+
+__global__ void LocalDictFillGatherValidMaskKernel(
+    const uint32_t *__restrict__ d_gather_ids,
+    uint64_t gather_rows,
+    uint64_t out_nonnull,
+    uint64_t *__restrict__ d_valid) {
+    const uint64_t num_words = (gather_rows + 63ULL) / 64ULL;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
+    for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x;
+         w < num_words; w += stride) {
+        const uint64_t bit_base = w * 64ULL;
+        const uint64_t rem = gather_rows - bit_base;
+        const uint32_t nbits = (rem >= 64ULL) ? 64u : static_cast<uint32_t>(rem);
+        uint64_t word = 0ULL;
+        for (uint32_t b = 0u; b < nbits; ++b) {
+            if (static_cast<uint64_t>(d_gather_ids[bit_base + b]) < out_nonnull) {
+                word |= (1ULL << b);
+            }
+        }
+        d_valid[w] = word;
     }
 }
 
@@ -1445,6 +1680,147 @@ static int32_t LocalDictWeightsMaterializeImpl(
     }
 
     auto *h = static_cast<LocalDictWeightsHandle *>(handle);
+    // Targeted entry-ID gather prepare mode:
+    // (nullptr, d_hit_ids_u32, nullptr, nullptr, host_u64x3{cmd=~1ULL, num_hits, 0})
+    if (d_varchar_bytes == nullptr && d_varchar_offsets != nullptr &&
+        d_varchar_lengths == nullptr && d_varchar_valid == nullptr && d_weights != nullptr) {
+        auto *h_io = reinterpret_cast<uint64_t *>(d_weights);
+        if (h_io[0] != ~1ULL || !h->entry_pin || !h->entry_pin->vnative) return -1;
+        const uint64_t num_hits = h_io[1];
+        if (num_hits == 0ULL || num_hits > h->out_rows) {
+            h->gather_prepared = false;
+            h_io[0] = 0ULL;
+            h_io[1] = 0ULL;
+            h_io[2] = 0ULL;
+            return (num_hits == 0ULL) ? 1 : -1;
+        }
+        const void *protect = h->entry_pin.get();
+        LocalDictDefaultStreamFence default_fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
+        hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
+        if (stream != nullptr && !default_fence.Wait(stream)) return -1;
+        LocalDictStreamSyncGuard sync_guard{stream, false};
+
+        LocalDictDevBuf d_len64, d_scan_tmp, d_has_null;
+        if (!h->d_gather_ids.Alloc<uint32_t>(static_cast<size_t>(num_hits), protect) ||
+            !h->d_gather_len.Alloc<uint32_t>(static_cast<size_t>(num_hits), protect) ||
+            !h->d_gather_off64.Alloc<uint64_t>(static_cast<size_t>(num_hits), protect) ||
+            !h->d_gather_weight.Alloc<int64_t>(static_cast<size_t>(num_hits), protect) ||
+            !d_len64.Alloc<uint64_t>(static_cast<size_t>(num_hits), protect) ||
+            !d_has_null.Alloc<uint32_t>(1u, protect)) {
+            return -1;
+        }
+        if (hipMemcpyAsync(h->d_gather_ids.ptr, d_varchar_offsets,
+                           static_cast<size_t>(num_hits) * sizeof(uint32_t),
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+            hipMemsetAsync(d_has_null.ptr, 0, sizeof(uint32_t), stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        sync_guard.dirty = true;
+        const uint32_t ggrid = std::max<uint32_t>(
+            1u, std::min<uint32_t>(65535u, static_cast<uint32_t>((num_hits + 255ULL) / 256ULL)));
+        LocalDictGatherMetaKernel<<<ggrid, 256, 0, stream>>>(
+            h->d_gather_ids.As<uint32_t>(), num_hits, h->out_rows, h->out_nonnull,
+            h->d_surv_len.As<uint32_t>(), h->d_surv_weight.As<int64_t>(),
+            h->d_gather_len.As<uint32_t>(), d_len64.As<uint64_t>(),
+            h->d_gather_weight.As<int64_t>(), d_has_null.As<uint32_t>());
+        size_t temp_b = 0u;
+        if (tenzza::runtime::prim::ExclusiveSum(
+                nullptr, temp_b, d_len64.As<uint64_t>(), h->d_gather_off64.As<uint64_t>(),
+                static_cast<size_t>(num_hits), stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        if (temp_b > 0u && !d_scan_tmp.Alloc<uint8_t>(temp_b, protect)) return -1;
+        if (tenzza::runtime::prim::ExclusiveSum(
+                d_scan_tmp.ptr, temp_b, d_len64.As<uint64_t>(), h->d_gather_off64.As<uint64_t>(),
+                static_cast<size_t>(num_hits), stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        uint64_t last_off = 0ULL, last_len = 0ULL;
+        uint32_t has_null = 0u;
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(&last_off, h->d_gather_off64.As<uint64_t>() + (num_hits - 1ULL),
+                           sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(&last_len, d_len64.As<uint64_t>() + (num_hits - 1ULL), sizeof(uint64_t),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(&has_null, d_has_null.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        sync_guard.dirty = false;
+        const uint64_t total_b = last_off + last_len;
+        if (total_b < last_off || total_b > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            h->gather_prepared = false;
+            return -1;
+        }
+        h->gather_prepared = true;
+        h->gather_rows = num_hits;
+        h->gather_bytes = total_b;
+        h->gather_has_nulls = (has_null != 0u) ? 1u : 0u;
+        h_io[0] = num_hits;
+        h_io[1] = total_b;
+        h_io[2] = static_cast<uint64_t>(h->gather_has_nulls);
+        return 0;
+    }
+
+    // Targeted entry-ID gather materialize (only decompresses the prepared subset of entries).
+    if (h->gather_prepared && d_varchar_offsets != nullptr && d_varchar_lengths != nullptr &&
+        d_weights != nullptr) {
+        if (!h->entry_pin || !h->entry_pin->vnative) return -1;
+        const uint64_t grows = h->gather_rows;
+        const uint64_t gbytes = h->gather_bytes;
+        if (gbytes > 0ULL && d_varchar_bytes == nullptr) return -1;
+        const GpuVarcharNativeCompCol &col = *h->entry_pin->vnative;
+        LocalDictDefaultStreamFence default_fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
+        hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
+        if (stream != nullptr && !default_fence.Wait(stream)) return -1;
+        LocalDictStreamSyncGuard sync_guard{stream, false};
+        if (hipMemcpyAsync(d_weights, h->d_gather_weight.ptr,
+                           static_cast<size_t>(grows) * sizeof(int64_t), hipMemcpyDeviceToDevice,
+                           stream) != hipSuccess ||
+            hipMemcpyAsync(d_varchar_lengths, h->d_gather_len.ptr,
+                           static_cast<size_t>(grows) * sizeof(uint32_t), hipMemcpyDeviceToDevice,
+                           stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        sync_guard.dirty = true;
+        const uint32_t grid = std::max<uint32_t>(
+            1u, std::min<uint32_t>(65535u, static_cast<uint32_t>((grows + 255ULL) / 256ULL)));
+        LocalDictMaterializeGatherKernel<<<grid, 256, 0, stream>>>(
+            col.d_segs, col.d_idx, col.d_bytes, col.d_fsst_syms, col.d_fsst_slens,
+            h->d_surv_seg.As<uint32_t>(), h->d_surv_code.As<uint32_t>(),
+            h->d_gather_ids.As<uint32_t>(), h->d_gather_len.As<uint32_t>(),
+            h->d_gather_off64.As<uint64_t>(), grows, h->out_nonnull, gbytes,
+            static_cast<uint8_t *>(d_varchar_bytes), d_varchar_offsets);
+        if (d_varchar_valid != nullptr) {
+            const uint64_t num_words = (grows + 63ULL) / 64ULL;
+            const uint32_t vgrid = std::max<uint32_t>(
+                1u, std::min<uint32_t>(65535u, static_cast<uint32_t>((num_words + 255ULL) / 256ULL)));
+            LocalDictFillGatherValidMaskKernel<<<vgrid, 256, 0, stream>>>(
+                h->d_gather_ids.As<uint32_t>(), grows, h->out_nonnull, d_varchar_valid);
+        }
+        if (hipGetLastError() != hipSuccess || hipStreamSynchronize(stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return -1;
+        }
+        sync_guard.dirty = false;
+        h->gather_prepared = false;
+        h->d_gather_ids.Reset();
+        h->d_gather_len.Reset();
+        h->d_gather_off64.Reset();
+        h->d_gather_weight.Reset();
+        return 0;
+    }
+
     if (h->streaming_mode) {
         if (!h->entry_pin || !h->entry_pin->vnative) return -1;
         // Query-next-chunk mode: (nullptr, nullptr, nullptr, nullptr, host_u64x3)
@@ -1454,6 +1830,7 @@ static int32_t LocalDictWeightsMaterializeImpl(
             if (h_out[0] == ~0ULL) {
                 h->stream_cursor_row = 0ULL;
                 h->stream_chunk_prepared = false;
+                h->gather_prepared = false;
                 h_out[0] = 0ULL;
                 return 0;
             }

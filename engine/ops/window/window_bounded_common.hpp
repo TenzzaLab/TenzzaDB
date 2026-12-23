@@ -36,6 +36,7 @@ constexpr uint32_t kValidOrderMask =
 constexpr uint32_t kNullRowSentinel = 0xFFFFFFFFu;
 constexpr uint64_t kRmqBlockSize = 64ULL;
 constexpr uint32_t kRmqBlockShift = 6u;
+constexpr uint64_t kWindowSegTreeFanout = 16ULL;
 constexpr uint64_t kSortV2MinRows = 65536ULL;
 constexpr int64_t kI64Max = INT64_MAX;
 constexpr int64_t kI64Min = INT64_MIN;
@@ -1152,6 +1153,62 @@ __device__ __forceinline__ StateT QueryRmqRange(
     }
     acc = combine(acc, blk_pref[hi]);
     return acc;
+}
+
+// Generic DuckDB 1.3.0 WindowSegmentTree (TREE_FANOUT = 16) order-insensitive traversal:
+// visits aligned 16^k upper-level blocks bottom-up (left partial then right partial at each
+// level) BEFORE ragged leaves (optional injected cur_row for EXCLUDE TIES, then left fringe,
+// then right fringe). query_range(a, b) evaluates half-open [a, b) in global sorted index space.
+template <typename StateT, typename QueryRangeFn, typename CombineOp>
+__device__ inline StateT SelectFrameExtremum(
+    uint64_t part_begin, uint64_t frame_begin, uint64_t frame_end, StateT identity,
+    QueryRangeFn query_range, CombineOp combine,
+    bool inject_cur_leaf = false, uint64_t cur_row = 0ULL) {
+    StateT winner = identity;
+    if (frame_begin >= frame_end) {
+        if (inject_cur_leaf) {
+            winner = combine(winner, query_range(cur_row, cur_row + 1ULL));
+        }
+        return winner;
+    }
+    auto visit = [&](uint64_t a, uint64_t b) {
+        if (a < b) {
+            winner = combine(winner, query_range(part_begin + a, part_begin + b));
+        }
+    };
+    const uint64_t b0 = frame_begin - part_begin;
+    const uint64_t e0 = frame_end - part_begin;
+    const uint64_t left =
+        ((b0 + kWindowSegTreeFanout - 1ULL) / kWindowSegTreeFanout) * kWindowSegTreeFanout;
+    const uint64_t right = (e0 / kWindowSegTreeFanout) * kWindowSegTreeFanout;
+    if (left >= right) {
+        if (inject_cur_leaf) {
+            winner = combine(winner, query_range(cur_row, cur_row + 1ULL));
+        }
+        visit(b0, e0);
+        return winner;
+    }
+    uint64_t a = left;
+    uint64_t b = right;
+    for (uint64_t span = kWindowSegTreeFanout * kWindowSegTreeFanout; a < b;
+         span *= kWindowSegTreeFanout) {
+        if (a / span == b / span) {
+            visit(a, b);
+            break;
+        }
+        const uint64_t l = ((a + span - 1ULL) / span) * span;
+        const uint64_t r = (b / span) * span;
+        visit(a, l);
+        visit(r, b);
+        a = l;
+        b = r;
+    }
+    if (inject_cur_leaf) {
+        winner = combine(winner, query_range(cur_row, cur_row + 1ULL));
+    }
+    visit(b0, left);
+    visit(right, e0);
+    return winner;
 }
 
 }  // namespace tenzza::window::ext

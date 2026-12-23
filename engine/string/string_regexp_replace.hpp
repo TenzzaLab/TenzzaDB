@@ -1676,20 +1676,8 @@ __device__ __forceinline__ void LoadRegexProgAndRew(const RegexProgramDev *__res
 template <bool AllowFsst, typename Fn>
 __device__ __forceinline__ void WithExtStrBytesDev(const ExtStrRowRawOrFsst &sp, Fn &&fn,
                                                    bool &unsup_out) {
-    if (!sp.is_fsst) {
-        fn(sp.ptr, sp.len);
-    } else if constexpr (AllowFsst) {
-        uint8_t dec[kFsstStackBufBytes];
-        uint32_t dl = 0u;
-        if (FsstDecompressBoundedDev(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, dec,
-                                     kFsstStackBufBytes, dl)) {
-            fn(dec, dl);
-        } else {
-            unsup_out = true;
-        }
-    } else {
-        unsup_out = true;
-    }
+    WithFsstFastOrColdDev<AllowFsst>(sp.ptr, sp.len, sp.is_fsst, sp.fsst_syms, sp.fsst_slens, fn,
+                                     unsup_out);
 }
 
 template <uint32_t MaxSlots, bool CountUtf8>

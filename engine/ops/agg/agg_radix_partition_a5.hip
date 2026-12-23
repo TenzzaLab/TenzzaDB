@@ -624,10 +624,15 @@ int32_t ReduceOnePartitionDevice(
         }
         uint32_t *ma_row_slots = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
         if (use_inline64) {
+            const bool init_all_rep = KeysHaveFloatDType(ctx.keys);
             if (HipFail(hipMemsetAsync(d_inline_keys.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(d_inline_rep.As<uint32_t>() + ht_cap, 0xFF, sizeof(uint32_t),
-                                       stream)) ||
+                HipFail(hipMemsetAsync(
+                    init_all_rep ? d_inline_rep.ptr
+                                 : static_cast<void *>(d_inline_rep.As<uint32_t>() + ht_cap),
+                    0xFF,
+                    static_cast<size_t>(init_all_rep ? (ht_cap + 1ULL) : 1ULL) * sizeof(uint32_t),
+                    stream)) ||
                 HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 3u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }

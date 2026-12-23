@@ -8,6 +8,7 @@
 #include "executor/ops_window_ext.hpp"
 #include "executor/ops_window_distinct.hpp"
 #include "executor/ops_window_framed_distinct.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "executor/ops_m4_general.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
@@ -766,6 +767,17 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
                                             DeviceTable &input,
                                             const std::vector<uint8_t> *win_needed_or_null,
                                             bool share_input_cols) {
+    {
+        DeviceTable part_out;
+        auto run_slice = [&](DeviceTable &slice_in) -> DeviceTable {
+            return ExecuteWindowExtOnPreparedInput(state, node, slice_in, win_needed_or_null,
+                                                   false);
+        };
+        if (ops_detail::TryExecutePartitionedWindowOnPreparedInput(
+                state, node, input, win_needed_or_null, share_input_cols, run_slice, part_out)) {
+            return part_out;
+        }
+    }
     DeviceTable out;
     out.row_count = input.row_count;
     out.device_id = state.device_id;
@@ -1733,6 +1745,20 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
         return false;
     }
     if (state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(*cur_child) != nullptr) {
+        return false;
+    }
+
+    // Under DS=1 with tight VRAM headroom, run general hash-partitioned QUALIFY (evaluating
+    // general WINDOW + FILTER inside each partition slice) so peak VRAM stays bounded with 0 evictions.
+    if (state.disable_specializations && state.forced_variant.empty()) {
+        const ExecNode &ds_win = *cur_child;
+        auto run_ds_win = [&](DeviceTable &slice_in) -> DeviceTable {
+            return ExecuteWindowExtOnPreparedInput(state, ds_win, slice_in, nullptr, true);
+        };
+        if (ops_detail::TryExecutePartitionedQualifyFilter(state, filter_node, peeled_projs,
+                                                           ds_win, run_ds_win, out_table)) {
+            return true;
+        }
         return false;
     }
 

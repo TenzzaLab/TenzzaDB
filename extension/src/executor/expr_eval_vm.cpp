@@ -17,6 +17,7 @@
 #include "planner/expr_text_format.hpp"
 #include "planner/func_alias_canonical.hpp"
 #include "executor/expr_eval_r7_math_fmt.hpp"
+#include "executor/expr_eval_r8_ops.hpp"
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
@@ -1741,6 +1742,19 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
             inputs_tiny_ok = false;
         }
     }
+    // TinyAlu casts scaled DECIMAL -> F64 via multiplication by (1.0 / 10^scale), which can
+    // differ by 1 ULP from DuckDB 1.3.0's exact IEEE-754 division `double(v) / double(10^scale)`
+    // (breaking FORMAT('{}', DECIMAL) and CAST(DECIMAL AS DOUBLE)). Route through E3/E4/E5.
+    for (uint16_t pc = 0u; inputs_tiny_ok && pc < eff_prog.num_instructions; ++pc) {
+        const TenzzaExprInstr &ins = eff_prog.instructions[pc];
+        if ((ins.opcode == TENZZA_EOP_CAST || ins.opcode == TENZZA_EOP_TRY_CAST) &&
+            (ins.flags & expr_cast::kLogicalCast) != 0u && ins.result_type == TENZZA_DTYPE_F64) {
+            const expr_cast::Spec sp = expr_cast::Decode(ins.imm_u64);
+            if (sp.src == expr_cast::DECIMAL && sp.src_scale > 0u) {
+                inputs_tiny_ok = false;
+            }
+        }
+    }
     const bool try_tiny_alu =
         !state.disable_specializations && (tiny_fn != nullptr) &&
         (forced_tiny_alu || (!use_e4 && state.forced_variant.empty())) &&
@@ -1928,17 +1942,28 @@ DeviceColumn CastColumnOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
     }
 
     const LogicalType &src_type = src.logical_type;
+    DeviceTable mask_dummy;
+    mask_dummy.row_count = src.row_count;
+    mask_dummy.device_id = state.device_id;
+    const DeviceTable *active_mask = r8_ops::GetActiveFilterMaskTable();
+    const DeviceTable &cast_tbl =
+        (active_mask != nullptr && active_mask->row_count == src.row_count) ? *active_mask
+                                                                            : mask_dummy;
     if (target_type.id() == LogicalTypeId::VARCHAR) {
         DeviceColumn text;
         if (TryFormatTextOnGpu(state, src, target_type, text)) return text;
     }
     if (src_type.id() == LogicalTypeId::VARCHAR) {
-        DeviceTable dummy;
-        dummy.row_count = src.row_count;
-        dummy.device_id = state.device_id;
         DeviceColumn parsed;
-        if (r7_ops::TryEvalCastOrTryCastVarcharOnGpu(state, dummy, src, target_type, false, parsed)) {
+        if (r7_ops::TryEvalCastOrTryCastVarcharOnGpu(state, cast_tbl, src, target_type, false,
+                                                     parsed)) {
             return parsed;
+        }
+    }
+    {
+        DeviceColumn r8_cast;
+        if (r8_ops::TryEvalR8CastOnGpu(state, cast_tbl, src, target_type, false, r8_cast)) {
+            return r8_cast;
         }
     }
     if (src_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
@@ -1958,6 +1983,10 @@ DeviceColumn CastColumnOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
     unique_ptr<Expression> ref = make_uniq<BoundReferenceExpression>(src_type, 0);
     unique_ptr<Expression> cast = BoundCastExpression::AddCastToType(
         state.exec_ctx.client, std::move(ref), target_type);
+    if (cast_tbl.has_filter_bitmask && !cast_tbl.filter_bitmask.Empty()) {
+        return expr_eval_detail::EvaluateLeafNodeViaDuckDBMasked(state, cast_tbl, *cast, {&src},
+                                                                 {src_type});
+    }
     return EvaluateLeafNodeViaDuckDB(state, *cast, {&src}, {src_type});
 }
 

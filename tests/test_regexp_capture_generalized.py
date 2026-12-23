@@ -435,7 +435,7 @@ def test_regexp_capture_writable_in_memory_mode_auto() -> None:
 @pytest.mark.parametrize(
     "case_name,expr_sql",
     [
-        ("non_ascii_stop", r"REGEXP_REPLACE(s, '^([^茅]+)茅.*$', '\1')"),
+        ("unicode_property_class", r"REGEXP_REPLACE(s, '^(\p{L}+)/.*$', '\1')"),
         ("replacement_2", r"REGEXP_REPLACE(s, '^https://([^/]+)/.*$', '\2')"),
         ("non_binary_collation", r"REGEXP_REPLACE(s COLLATE NOCASE, '^https://([^/]+)/.*$', '\1')"),
     ],

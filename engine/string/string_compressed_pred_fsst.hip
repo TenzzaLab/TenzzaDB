@@ -514,8 +514,153 @@ struct FsstSmemXform {
     uint8_t slen[256], utf8[256], non_ascii[256];
 };
 
+// Zero-stack UTF-8 codepoint-aware '_' wildcard LIKE matcher over an FSST stream.
+__device__ __forceinline__ bool FsstAdvanceUtf8Cp(FsstCursor &cur, const uint8_t *p, uint32_t clen,
+                                                  const uint64_t *s_sym, const uint8_t *s_slen) {
+    uint8_t b = 0u;
+    if (!cur.NextByte(p, clen, s_sym, s_slen, b)) return false;
+    while (true) {
+        FsstCursor peek = cur;
+        uint8_t nb = 0u;
+        if (!peek.NextByte(p, clen, s_sym, s_slen, nb) || (nb & 0xC0u) != 0x80u) break;
+        cur = peek;
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool FsstMatchSegUtf8(FsstCursor &cur, const uint8_t *p, uint32_t clen,
+                                                 const uint64_t *s_sym, const uint8_t *s_slen,
+                                                 const uint8_t *pat, const uint8_t *wmask,
+                                                 uint32_t L, uint8_t ci) {
+    for (uint32_t j = 0u; j < L; ++j) {
+        if (wmask && wmask[j] != 0u) {
+            if (!FsstAdvanceUtf8Cp(cur, p, clen, s_sym, s_slen)) return false;
+        } else {
+            uint8_t b = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, b)) return false;
+            const uint8_t mb = ci ? AsciiToLower(b) : b;
+            if (mb != pat[j]) return false;
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool FsstFindEarliestSegUtf8(FsstCursor &cur, const uint8_t *p,
+                                                        uint32_t clen, const uint64_t *s_sym,
+                                                        const uint8_t *s_slen,
+                                                        const CompiledPatternDev &cp, uint32_t s) {
+    const uint32_t L = cp.seg_lengths[s];
+    if (L == 0u) return true;
+    const uint32_t off = cp.seg_offsets[s];
+    const uint8_t *seg_pat = cp.d_pat + off;
+    const uint8_t *seg_wm = cp.d_wmask ? (cp.d_wmask + off) : nullptr;
+    const bool lead_wc = (seg_wm != nullptr && seg_wm[0] != 0u);
+    while (true) {
+        FsstCursor probe = cur;
+        if (lead_wc) {
+            uint8_t b0 = 0u;
+            FsstCursor chk = cur;
+            if (!chk.NextByte(p, clen, s_sym, s_slen, b0)) return false;
+            if (cur.byte_pos == 0u || (b0 & 0xC0u) != 0x80u) {
+                if (FsstMatchSegUtf8(probe, p, clen, s_sym, s_slen, seg_pat, seg_wm, L,
+                                     cp.case_insensitive)) {
+                    cur = probe;
+                    return true;
+                }
+            }
+            if (!FsstAdvanceUtf8Cp(cur, p, clen, s_sym, s_slen)) return false;
+        } else {
+            if (FsstMatchSegUtf8(probe, p, clen, s_sym, s_slen, seg_pat, seg_wm, L,
+                                 cp.case_insensitive)) {
+                cur = probe;
+                return true;
+            }
+            uint8_t dummy = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, dummy)) return false;
+        }
+    }
+}
+
+__device__ __forceinline__ bool FsstMatchAnchoredEndSegUtf8(FsstCursor cur, const uint8_t *p,
+                                                            uint32_t clen, const uint64_t *s_sym,
+                                                            const uint8_t *s_slen,
+                                                            const CompiledPatternDev &cp,
+                                                            uint32_t s) {
+    const uint32_t L = cp.seg_lengths[s];
+    if (L == 0u) return true;
+    const uint32_t off = cp.seg_offsets[s];
+    const uint8_t *seg_pat = cp.d_pat + off;
+    const uint8_t *seg_wm = cp.d_wmask ? (cp.d_wmask + off) : nullptr;
+    const bool lead_wc = (seg_wm != nullptr && seg_wm[0] != 0u);
+    while (true) {
+        FsstCursor probe = cur;
+        if (lead_wc) {
+            uint8_t b0 = 0u;
+            FsstCursor chk = cur;
+            if (!chk.NextByte(p, clen, s_sym, s_slen, b0)) return false;
+            if (cur.byte_pos == 0u || (b0 & 0xC0u) != 0x80u) {
+                uint8_t tail = 0u;
+                if (FsstMatchSegUtf8(probe, p, clen, s_sym, s_slen, seg_pat, seg_wm, L,
+                                     cp.case_insensitive) &&
+                    !probe.NextByte(p, clen, s_sym, s_slen, tail)) {
+                    return true;
+                }
+            }
+            if (!FsstAdvanceUtf8Cp(cur, p, clen, s_sym, s_slen)) return false;
+        } else {
+            uint8_t tail = 0u;
+            if (FsstMatchSegUtf8(probe, p, clen, s_sym, s_slen, seg_pat, seg_wm, L,
+                                 cp.case_insensitive) &&
+                !probe.NextByte(p, clen, s_sym, s_slen, tail)) {
+                return true;
+            }
+            uint8_t dummy = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, dummy)) return false;
+        }
+    }
+}
+
+__device__ __noinline__ bool FsstEvalLikeWildcardUtf8(int32_t op_kind, const uint8_t *seg_bytes,
+                                                      uint32_t coff, uint32_t clen,
+                                                      const uint64_t *s_sym, const uint8_t *s_slen,
+                                                      const CompiledPatternDev &cp) {
+    if (clen == 0u) return FlatEvalLikeWildcardUtf8(op_kind, nullptr, 0u, cp);
+    const uint8_t *p = seg_bytes + coff;
+    FsstCursor cur{};
+    bool matched = false;
+    if (op_kind == TENZZA_STR_OP_PREFIX) {
+        const uint32_t L = cp.seg_lengths[0];
+        matched = (L == 0u) || FsstMatchSegUtf8(cur, p, clen, s_sym, s_slen, cp.d_pat, cp.d_wmask,
+                                                L, cp.case_insensitive);
+    } else if (op_kind == TENZZA_STR_OP_SUFFIX) {
+        matched = FsstMatchAnchoredEndSegUtf8(cur, p, clen, s_sym, s_slen, cp, 0u);
+    } else if (op_kind == TENZZA_STR_OP_CONTAINS) {
+        matched = FsstFindEarliestSegUtf8(cur, p, clen, s_sym, s_slen, cp, 0u);
+    } else {
+        auto seg_cur = [&](uint32_t s) {
+            const uint32_t off = cp.seg_offsets[s], L = cp.seg_lengths[s];
+            return L == 0u || FsstMatchSegUtf8(cur, p, clen, s_sym, s_slen, cp.d_pat + off,
+                                               cp.d_wmask ? (cp.d_wmask + off) : nullptr, L,
+                                               cp.case_insensitive);
+        };
+        matched = EvalMultiLikeGeneric(
+            cp, false,
+            [&]() {
+                uint8_t x = 0u;
+                return seg_cur(0u) && !cur.NextByte(p, clen, s_sym, s_slen, x);
+            },
+            [&]() { return seg_cur(0u); },
+            [&](uint32_t s) { return FsstFindEarliestSegUtf8(cur, p, clen, s_sym, s_slen, cp, s); },
+            [&]() {
+                return FsstMatchAnchoredEndSegUtf8(cur, p, clen, s_sym, s_slen, cp,
+                                                   cp.num_segments - 1u);
+            });
+    }
+    return cp.negated ? !matched : matched;
+}
+
 // FSST segment evaluator (shared symbol table, zero global scratch per row)
-template <int Mode>
+template <int Mode, bool HasWildcard = false>
 __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles, uint32_t num_tiles,
                                int32_t op_kind, int32_t out_dtype, CompiledPatternDev cp,
                                SliceParamsDev sp_desc, void *__restrict__ dst_data,
@@ -619,11 +764,17 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
             if (!valid) l_null = 1u;
             if (d_row_valid) d_row_valid[abs_row] = valid ? 1u : 0u;
             if constexpr (Mode == kModePred) {
-                static_cast<uint8_t *>(dst_data)[abs_row] =
-                    (valid && FsstEvalPredicate(op_kind, seg_bytes, co, cl, smem.sym, smem.slen,
-                                                cp, cm_ptr))
-                        ? 1u
-                        : 0u;
+                bool pred_ok = false;
+                if (valid) {
+                    if constexpr (HasWildcard) {
+                        pred_ok = FsstEvalLikeWildcardUtf8(op_kind, seg_bytes, co, cl, smem.sym,
+                                                           smem.slen, cp);
+                    } else {
+                        pred_ok = FsstEvalPredicate(op_kind, seg_bytes, co, cl, smem.sym,
+                                                    smem.slen, cp, cm_ptr);
+                    }
+                }
+                static_cast<uint8_t *>(dst_data)[abs_row] = pred_ok ? 1u : 0u;
             } else if constexpr (Mode == kModeLen) {
                 uint32_t res = 0u;
                 if (valid) {
@@ -861,7 +1012,7 @@ __global__ void FsstTransformCopyKernel(NativeS1View v, const SegTile *__restric
 
 // DICT_FSST O(|dict|) entry evaluator (Mode 0=Pred with exact FSST-symbol bit-parallel
 // Shift-And NFA composition, 1=Len/Strpos, 2=Xform)
-template <int Mode>
+template <int Mode, bool HasWildcard = false>
 __launch_bounds__(256)
 __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ tiles,
                                     uint32_t num_tiles, int32_t op_kind, CompiledPatternDev cp,
@@ -1052,6 +1203,10 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                         }
                     }
                     hit = (matched != (cp.negated != 0u)) ? 1u : 0u;
+                } else if constexpr (HasWildcard) {
+                    hit = FsstEvalLikeWildcardUtf8(op_kind, bytes, co, cl, smem.sym, smem.slen, cp)
+                              ? 1u
+                              : 0u;
                 } else {
                     hit = FsstEvalPredicate(op_kind, bytes, co, cl, smem.sym, smem.slen, cp,
                                             cm_ptr)
@@ -1637,10 +1792,17 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                         d_ep, d_eo, d_el, d_non_ascii);
                 }
                 if (!dict_fsst_et.empty()) {
-                    DictFsstEntryKernel<kModePred>
-                        <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
-                            nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), op_kind, hp.dev,
-                            sp_desc, d_ep, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    if (hp.dev.has_wildcard != 0u) {
+                        DictFsstEntryKernel<kModePred, true>
+                            <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                                nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), op_kind,
+                                hp.dev, sp_desc, d_ep, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    } else {
+                        DictFsstEntryKernel<kModePred, false>
+                            <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                                nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), op_kind,
+                                hp.dev, sp_desc, d_ep, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    }
                 }
             } else {
                 if (!dict_et.empty()) {
@@ -1663,10 +1825,24 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
             }
         }
         if (!fsst_rt.empty()) {
-            FsstEvalKernel<M><<<TileGrid(fsst_rt.size()), kBlockThreads, 0, stream>>>(
-                nv, d_frt, static_cast<uint32_t>(fsst_rt.size()), op_kind, dst_out->dtype, hp.dev,
-                sp_desc, dst_out->d_data, d_row_off, d_row_len, dst_out->d_lens, d_row_valid,
-                d_any_null, d_non_ascii, d_total_bytes);
+            if constexpr (M == kModePred) {
+                if (hp.dev.has_wildcard != 0u) {
+                    FsstEvalKernel<M, true><<<TileGrid(fsst_rt.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_frt, static_cast<uint32_t>(fsst_rt.size()), op_kind, dst_out->dtype,
+                        hp.dev, sp_desc, dst_out->d_data, d_row_off, d_row_len, dst_out->d_lens,
+                        d_row_valid, d_any_null, d_non_ascii, d_total_bytes);
+                } else {
+                    FsstEvalKernel<M, false><<<TileGrid(fsst_rt.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_frt, static_cast<uint32_t>(fsst_rt.size()), op_kind, dst_out->dtype,
+                        hp.dev, sp_desc, dst_out->d_data, d_row_off, d_row_len, dst_out->d_lens,
+                        d_row_valid, d_any_null, d_non_ascii, d_total_bytes);
+                }
+            } else {
+                FsstEvalKernel<M, false><<<TileGrid(fsst_rt.size()), kBlockThreads, 0, stream>>>(
+                    nv, d_frt, static_cast<uint32_t>(fsst_rt.size()), op_kind, dst_out->dtype,
+                    hp.dev, sp_desc, dst_out->d_data, d_row_off, d_row_len, dst_out->d_lens,
+                    d_row_valid, d_any_null, d_non_ascii, d_total_bytes);
+            }
         }
         if (!uncomp_rt.empty()) {
             UncompFlatEvalKernel<M><<<TileGrid(uncomp_rt.size()), kBlockThreads, 0, stream>>>(
@@ -1911,10 +2087,17 @@ int32_t LaunchLocalDictPredEval(const GpuVarcharNativeCompCol &col, const Native
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         const SliceParamsDev empty_sp{};
-        DictFsstEntryKernel<kModePred>
-            <<<TileGrid(plan.dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
-                nv, d_dfet, static_cast<uint32_t>(plan.dict_fsst_et.size()), op_kind, hp.dev,
-                empty_sp, d_epred, nullptr, nullptr, nullptr, nullptr, nullptr);
+        if (hp.dev.has_wildcard != 0u) {
+            DictFsstEntryKernel<kModePred, true>
+                <<<TileGrid(plan.dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                    nv, d_dfet, static_cast<uint32_t>(plan.dict_fsst_et.size()), op_kind, hp.dev,
+                    empty_sp, d_epred, nullptr, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            DictFsstEntryKernel<kModePred, false>
+                <<<TileGrid(plan.dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                    nv, d_dfet, static_cast<uint32_t>(plan.dict_fsst_et.size()), op_kind, hp.dev,
+                    empty_sp, d_epred, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
     }
     return HipFail(hipGetLastError()) ? TENZZA_STRING_ERR_KERNEL_LAUNCH : TENZZA_STRING_OK;
 }
@@ -1967,6 +2150,41 @@ int32_t tenzza_string_eval_pred_bitmask(const TenzzaColumnView *str_col,
                                          const TenzzaStringOpDesc *ops, uint32_t num_ops,
                                          const uint64_t *d_in_mask_or_null, uint64_t *d_out_mask,
                                          uint8_t intersect, int32_t device_id) {
+    // If any LIKE predicate contains UTF-8 '_' wildcards on a native compressed column
+    // containing FSST or DICT_FSST segments, decline the multi-op mask shortcut so the
+    // caller routes through tenzza_string_eval_compressed's UTF-8 codepoint-aware
+    // FsstEvalLikeWildcardUtf8 kernels (FLAT/LOCAL_DICT/UNCOMPRESSED already route through
+    // FlatEvalLikeWildcardUtf8 inside FlatEvalPredicate).
+    if (str_col && ops && num_ops > 0u &&
+        str_col->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
+        bool any_wc = false;
+        for (uint32_t k = 0u; k < num_ops && !any_wc; ++k) {
+            const TenzzaLikePatternDesc *pat = ops[k].pattern;
+            if (pat && pat->wildcard_mask && pat->total_pattern_bytes > 0u) {
+                for (uint32_t i = 0u; i < pat->total_pattern_bytes; ++i) {
+                    if (pat->wildcard_mask[i] != 0u) {
+                        any_wc = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (any_wc) {
+            TenzzaColKey key{
+                str_col->store_table_hash,
+                (str_col->store_table_rows != 0u) ? str_col->store_table_rows : str_col->row_count,
+                str_col->store_col_idx, 0u};
+            auto entry = tenzza::storage::internal::Store().Find(key);
+            if (entry && entry->layout == TENZZA_COL_VARCHAR_NATIVE_COMP && entry->vnative) {
+                for (uint32_t s = 0u; s < entry->vnative->num_segs; ++s) {
+                    const uint8_t enc = entry->vnative->h_segs[s].encoding;
+                    if (enc == TENZZA_VNATIVE_SEG_FSST || enc == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+                    }
+                }
+            }
+        }
+    }
     return tenzza::string::s1::DispatchStringEvalPredBitmask(
         str_col, ops, num_ops, d_in_mask_or_null, d_out_mask, intersect, device_id);
 }

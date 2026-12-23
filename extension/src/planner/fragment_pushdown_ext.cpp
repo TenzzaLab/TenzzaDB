@@ -125,7 +125,7 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         const auto name = StringUtil::Lower(fn.function.name);
         if (!ResolveColumnType(fn.return_type).Supported()) return false;
-        if (name == "concat" || name == "concat_ws" || name == "nullif" ||
+        if (name == "concat" || name == "concat_ws" || name == "||" || name == "nullif" ||
             name == "least" || name == "greatest" || name == "date_part" ||
             name == "datepart" || name == "extract" || name == "date_trunc" ||
             name == "datetrunc" || name == "year" || name == "quarter" ||
@@ -208,12 +208,18 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
                 name != "length" && name != "char_length" && name != "character_length" &&
                 name != "strlen" && name != "octet_length" && name != "reverse") return false;
         } else if (fn.children.size() == 2u && fn.children[1] &&
-                   fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                   fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
-            if (name != "prefix" && name != "suffix" && name != "contains" &&
-                name != "~~" && name != "~~*" && name != "!~~" && name != "!~~*" &&
-                name != "like_escape" && name != "ilike_escape" &&
-                name != "regexp_matches" && name != "regexp_full_match") return false;
+                   fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                   (name == "prefix" || name == "suffix" || name == "contains" ||
+                    name == "~~" || name == "~~*" || name == "!~~" || name == "!~~*" ||
+                    ((fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) &&
+                     (name == "regexp_matches" || name == "regexp_full_match")))) {
+            break;
+        } else if (fn.children.size() == 3u && fn.children[1] && fn.children[2] &&
+                   fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                   fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR &&
+                   (name == "like_escape" || name == "not_like_escape" ||
+                    name == "ilike_escape" || name == "not_ilike_escape")) {
+            break;
         } else if (name == "left" || name == "right" || name == "substr" || name == "substring" ||
                    name == "replace" || name == "lpad" || name == "rpad" ||
                    name == "regexp_replace" || name == "regexp_matches" ||
@@ -755,18 +761,9 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                 "ordered aggregate ORDER BY exceeds 4 keys on GPU";
             return false;
         }
-        const bool is_arg_minmax_pre =
-            (lname_pre == "arg_min" || lname_pre == "argmin" || lname_pre == "min_by" ||
-             lname_pre == "arg_max" || lname_pre == "argmax" || lname_pre == "max_by" ||
-             lname_pre == "arg_min_null" || lname_pre == "arg_max_null");
-        const size_t extra_sort_keys =
-            (is_arg_minmax_pre && !out_item.is_distinct) ? 2u : 1u;
-        if (allow_sort_order_by &&
-            agg_expr.order_bys->orders.size() + extra_sort_keys >
-                static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-            out_item.fail_reason = "ordered aggregate ORDER BY exceeds GPU sort key limit";
-            return false;
-        }
+        // >16 ORDER BY keys are ranked via CompositeKeyLayout / RankCompositeKeys in both
+        // ops_agg_distinct_ext.cpp and ops_agg_hll_ext.cpp.
+        (void)allow_sort_order_by;
         std::string ord_bad_col;
         for (size_t o = 0u; o < agg_expr.order_bys->orders.size(); ++o) {
             const BoundOrderByNode &ob = agg_expr.order_bys->orders[o];

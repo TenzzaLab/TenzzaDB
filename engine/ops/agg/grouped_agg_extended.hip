@@ -60,6 +60,7 @@ __global__ void ExtInsertInline64Kernel(GaggKeySet keys, const uint64_t *global_
                                         uint32_t *d_row_slots, uint32_t *d_need_grow) {
     const uint64_t cap_mask = cap - 1ULL;
     const uint32_t sentinel_slot = static_cast<uint32_t>(cap);
+    const bool track_min_rep = KeysHaveFloatDType(keys);
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
          r += stride) {
@@ -68,13 +69,15 @@ __global__ void ExtInsertInline64Kernel(GaggKeySet keys, const uint64_t *global_
             d_row_slots[r] = kEmptyRowId;
             continue;
         }
+        const uint32_t r32 = static_cast<uint32_t>(r);
         const uint64_t key = LoadInlineFixed64Key(keys, r, kPair32);
         uint32_t matched = kEmptyRowId;
         if (key == kEmptyInlineKey) {
-            if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
-                kEmptyRowId) {
-                (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId,
-                                static_cast<uint32_t>(r));
+            if (track_min_rep) {
+                AtomicMinInlineRep(&d_inline_rep[sentinel_slot], r32);
+            } else if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
+                       kEmptyRowId) {
+                (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId, r32);
             }
             matched = sentinel_slot;
         } else {
@@ -83,6 +86,7 @@ __global__ void ExtInsertInline64Kernel(GaggKeySet keys, const uint64_t *global_
             for (uint64_t step = 0ULL; step < max_probe; ++step) {
                 const uint64_t cur = AtomicLoadU64(&d_inline_keys[sl]);
                 if (cur == key) {
+                    if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r32);
                     matched = static_cast<uint32_t>(sl);
                     break;
                 }
@@ -90,11 +94,13 @@ __global__ void ExtInsertInline64Kernel(GaggKeySet keys, const uint64_t *global_
                     const uint64_t prev =
                         AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
                     if (prev == kEmptyInlineKey) {
-                        d_inline_rep[sl] = static_cast<uint32_t>(r);
+                        if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r32);
+                        else d_inline_rep[sl] = r32;
                         matched = static_cast<uint32_t>(sl);
                         break;
                     }
                     if (prev == key) {
+                        if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r32);
                         matched = static_cast<uint32_t>(sl);
                         break;
                     }
@@ -134,6 +140,7 @@ __global__ void ExtInsertGenericKernel(GaggKeySet keys, const uint64_t *global_f
                                        uint64_t num_rows, uint64_t *d_entries, uint64_t cap_mask,
                                        uint64_t max_probe, uint32_t *d_row_slots,
                                        uint32_t *d_need_grow) {
+    const bool track_min_rep = KeysHaveFloatDType(keys);
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
          r += stride) {
@@ -160,6 +167,9 @@ __global__ void ExtInsertGenericKernel(GaggKeySet keys, const uint64_t *global_f
             const uint32_t ctag = static_cast<uint32_t>(cur >> 32u);
             const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
             if (ctag == tag && KeyTuplesEqual(keys, crow, r)) {
+                if (track_min_rep && static_cast<uint32_t>(r) < crow) {
+                    AtomicMinEntryRowU64(&d_entries[sl], static_cast<uint32_t>(r));
+                }
                 matched = static_cast<uint32_t>(sl);
                 break;
             }
@@ -2036,11 +2046,17 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
                 (ht_cap >= max_ht) ? ht_cap : std::min<uint64_t>(ht_cap, 256ULL);
 
             if (use_inline64) {
+                const bool init_all_rep = KeysHaveFloatDType(ctx.keys);
                 if (HipFail(hipMemsetAsync(d_inline_keys.ptr, 0xFF,
                                            static_cast<size_t>(ht_cap) * sizeof(uint64_t),
                                            stream)) ||
-                    HipFail(hipMemsetAsync(d_inline_rep.As<uint32_t>() + ht_cap, 0xFF,
-                                           sizeof(uint32_t), stream)) ||
+                    HipFail(hipMemsetAsync(
+                        init_all_rep ? d_inline_rep.ptr
+                                     : static_cast<void *>(d_inline_rep.As<uint32_t>() + ht_cap),
+                        0xFF,
+                        static_cast<size_t>(init_all_rep ? (ht_cap + 1ULL) : 1ULL) *
+                            sizeof(uint32_t),
+                        stream)) ||
                     HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
                     return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 }

@@ -12,6 +12,7 @@
 #include "expr/expr_logical_cast.hpp"
 #include "expr/expr_row_errors.hpp"
 #include "expr/expr_vm_fast_temporal.hpp"
+#include "expr/expr_varchar_cmp_fast.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 
@@ -598,7 +599,7 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
                 bool r = false;
                 if constexpr (kHasVarchar) {
                     r = (s0_dt == TENZZA_DTYPE_VARCHAR)
-                            ? tenzza::expr::EvalCompareStr(op, str_reg[s0], str_reg[s1])
+                            ? tenzza::expr::varchar_cmp::FastEvalCompareStr(op, str_reg[s0], str_reg[s1])
                             : tenzza::expr::EvalCompare64(op, s0_dt, vm.reg[s0], vm.reg[s1]);
                 } else {
                     r = tenzza::expr::EvalCompare64(op, s0_dt, vm.reg[s0], vm.reg[s1]);
@@ -694,8 +695,8 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
             if (!is_null_out && get_valid(s1)) {
                 if constexpr (kHasVarchar) {
                     is_null_out = (ins.result_type == TENZZA_DTYPE_VARCHAR)
-                                      ? tenzza::expr::EvalCompareStr(TENZZA_EOP_EQUAL, str_reg[s0],
-                                                                  str_reg[s1])
+                                      ? tenzza::expr::varchar_cmp::FastEvalCompareStr(
+                                            TENZZA_EOP_EQUAL, str_reg[s0], str_reg[s1])
                                       : tenzza::expr::EvalCompare64(TENZZA_EOP_EQUAL, ins.result_type,
                                                                  vm.reg[s0], vm.reg[s1]);
                 } else {
@@ -2232,6 +2233,12 @@ extern "C" int32_t tenzza_expr_eval_vm(const TenzzaExprProgramDesc *program,
     const TenzzaColumnView *eff_inputs = inputs;
     const int32_t trc = tdict_guard.Prepare(inputs, num_inputs, eff_inputs);
     if (trc != TENZZA_EXPR_OK) return trc;
+
+    if (num_inputs == 2u && d_string_preds_or_null == nullptr && num_string_preds == 0u) {
+        const int32_t vcmp_rc = tenzza::expr::varchar_cmp::TryDispatchFastCmp2Varchar(
+            program, eff_inputs, num_inputs, dst_out, device_id);
+        if (vcmp_rc != 1) return vcmp_rc;
+    }
 
     tenzza::expr::ExprProgramMeta meta{};
     uint64_t row_count = 0ULL;

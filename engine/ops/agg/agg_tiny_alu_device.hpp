@@ -1081,7 +1081,8 @@ __device__ __forceinline__ tenzza::expr::inlined::InlineEvalResult64 EvalTinyAlu
 
 __device__ __forceinline__ void TinyAccumCompact(uint8_t op, uint8_t is_iavg, uint8_t dt,
                                                  uint64_t raw, uint64_t &u0, uint64_t &u1,
-                                                 uint64_t &cnt, uint32_t &ovf_bit, uint32_t *d_ovf) {
+                                                 uint64_t &cnt, uint32_t &ovf_bit, uint32_t *d_ovf,
+                                                 uint64_t row = 0ULL) {
     if (op == TENZZA_AGG_OP_COUNT) { u0 += 1ULL; return; }
     if (op == TENZZA_AGG_OP_SUM_I128 || (op == TENZZA_AGG_OP_AVG && is_iavg != 0u)) {
         const auto v = tenzza::expr::inlined::InlineScalarToI128(dt, raw);
@@ -1093,15 +1094,10 @@ __device__ __forceinline__ void TinyAccumCompact(uint8_t op, uint8_t is_iavg, ui
         const double x = tenzza::expr::inlined::InlineScalarToDouble(dt, raw);
         u0 = tenzza::runtime::semantics::DoubleToBits((cnt == 0ULL) ? (0.0 + x) : (tenzza::runtime::semantics::BitsToDouble(u0) + x)); cnt += 1ULL;
     } else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
-        const uint64_t ok = (dt == TENZZA_DTYPE_F32)
-            ? static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
-                  tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw))))
-            : ((dt == TENZZA_DTYPE_F64)
-                   ? tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
-                         tenzza::runtime::semantics::BitsToDouble(raw))
-                   : tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dt, raw));
+        const uint64_t ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dt, raw);
+        const uint64_t mm_tag = EncodeInlineScalarMinMaxTag(dt, raw, row);
         if (cnt == 0ULL || ((op == TENZZA_AGG_OP_MIN) ? (ok < u0) : (ok > u0))) u0 = ok;
-        cnt += 1ULL;
+        if (mm_tag > cnt) cnt = mm_tag;
     }
 }
 
@@ -1121,8 +1117,8 @@ __device__ __forceinline__ void TinyCombinePartial(uint8_t op, uint8_t is_iavg, 
         dst.u2 = ((ovf_in || !ok) && op == TENZZA_AGG_OP_SUM_I128) ? (ext ^ 1ULL) : ext;
         dst.u3 += src.u3;
     } else if (op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_AVG) { dst.d0 += src.d0; dst.u3 += src.u3; }
-    else if (op == TENZZA_AGG_OP_MIN) { if (src.u0 < dst.u0) dst.u0 = src.u0; dst.u3 += src.u3; }
-    else if (op == TENZZA_AGG_OP_MAX) { if (src.u0 > dst.u0) dst.u0 = src.u0; dst.u3 += src.u3; }
+    else if (op == TENZZA_AGG_OP_MIN) { if (src.u0 < dst.u0) dst.u0 = src.u0; if (src.u3 > dst.u3) dst.u3 = src.u3; }
+    else if (op == TENZZA_AGG_OP_MAX) { if (src.u0 > dst.u0) dst.u0 = src.u0; if (src.u3 > dst.u3) dst.u3 = src.u3; }
 }
 
 // ---------------------------------------------------------------------------

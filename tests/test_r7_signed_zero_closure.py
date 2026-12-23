@@ -575,14 +575,11 @@ def test_r7_rank2_window_minmax_first_seen_ties(
     assert math.copysign(1.0, hash_rows[2][1]) < 0.0      # pat=2 -> -0.0
 
     # Large sliding windows (>64 rows -> GPU RMQ & General SegmentTree):
-    # DuckDB 1.3.0's 64-ary WindowSegmentTree folds complete internal 64-blocks before fringes,
-    # violating left-to-right first-seen on pat=4/5 windows starting at seq=1 ([1..201]/[1..161]).
-    # Assert BOTH exact numeric parity with DuckDB CPU on all 1,560 rows AND bit-exact strict
-    # left-to-right first-seen signed-zero semantics on EVERY SINGLE ROW in both modes!
+    # Match DuckDB 1.3.0 WindowSegmentTree (TREE_FANOUT = 16, EvaluateUpperLevels
+    # before EvaluateLeaves) bit-for-bit on EVERY SINGLE ROW in BOTH modes!
     sliding_queries = [
         (
             "rmq_sliding_rows_100",
-            100,
             """
             SELECT id,
                    MIN(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING),
@@ -595,7 +592,6 @@ def test_r7_rank2_window_minmax_first_seen_ties(
         ),
         (
             "segtree_sliding_range_80",
-            80,
             """
             SELECT id,
                    MIN(d) OVER (PARTITION BY pat ORDER BY seq RANGE BETWEEN 80 PRECEDING AND 80 FOLLOWING),
@@ -610,21 +606,15 @@ def test_r7_rank2_window_minmax_first_seen_ties(
     oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
     try:
         base_rows = oracle.execute("SELECT id, pat, seq, d, f FROM r7_win_ties ORDER BY id").fetchall()
-        cpu_sliding = {lbl: oracle.execute(sql).fetchall() for lbl, _, sql in sliding_queries}
+        cpu_sliding = {lbl: oracle.execute(sql).fetchall() for lbl, sql in sliding_queries}
     finally:
         oracle.close()
 
-    by_pat: dict[int, list[tuple[float, float]]] = {}
-    for _, pat, seq, dv, fv in base_rows:
-        by_pat.setdefault(pat, []).append((dv, fv))
-
-    def _first_seen_minmax(arr: list[float], lo: int, hi: int, is_max: bool) -> float:
-        best = arr[lo]
-        for idx in range(lo + 1, hi + 1):
-            v = arr[idx]
-            if (v > best) if is_max else (v < best):
-                best = v
-        return best
+    # Sanity check: pat=4 ([-1.0, +0.0, -0.0, ...]) at seq=101 (frame [1..201]) visits
+    # internal 16-blocks [16..192) (-0.0) before left leaf fringe [1..16) (+0.0) in DuckDB 1.3.0.
+    pat4_s101 = cpu_sliding["rmq_sliding_rows_100"][4 * 260 + 101]
+    assert pat4_s101[2] == 0.0 and math.copysign(1.0, pat4_s101[2]) < 0.0
+    assert pat4_s101[4] == 0.0 and math.copysign(1.0, pat4_s101[4]) < 0.0
 
     for disable_spec in ("0", "1"):
         if disable_spec == "1":
@@ -635,7 +625,7 @@ def test_r7_rank2_window_minmax_first_seen_ties(
             str(db_path), mode="gpu", device=_GPU_DEVICE, read_only=True, require_native=True
         )
         try:
-            for lbl, half_w, sql in sliding_queries:
+            for lbl, sql in sliding_queries:
                 actual = gcon.execute(sql).fetchall()
                 st = tenzza.status(gcon)
                 assert st["selected_engine"] == "tenzza" and int(st["cpu_fallback_executions"]) == 0
@@ -644,25 +634,12 @@ def test_r7_rank2_window_minmax_first_seen_ties(
                     zip(actual, cpu_sliding[lbl], base_rows)
                 ):
                     assert act_row[0] == cpu_row[0]
-                    d_arr = [x[0] for x in by_pat[pat]]
-                    f_arr = [x[1] for x in by_pat[pat]]
-                    lo = max(0, seq - half_w)
-                    hi = min(len(d_arr) - 1, seq + half_w)
-                    fs_exp = (
-                        _first_seen_minmax(d_arr, lo, hi, False),
-                        _first_seen_minmax(d_arr, lo, hi, True),
-                        _first_seen_minmax(f_arr, lo, hi, False),
-                        _first_seen_minmax(f_arr, lo, hi, True),
-                    )
                     for c_idx in range(4):
                         av = act_row[c_idx + 1]
                         cv = cpu_row[c_idx + 1]
-                        fv = fs_exp[c_idx]
-                        assert av == cv, f"{lbl}[{disable_spec}] row {r_i} col {c_idx+1}: {av} != {cv}"
-                        assert _values_equal_bit_exact_zero(av, fv), (
+                        assert _values_equal_bit_exact_zero(av, cv), (
                             f"{lbl}[{disable_spec}] row {r_i} (pat={pat},seq={seq}) col {c_idx+1}: "
-                            f"actual={av!r} (sign={math.copysign(1.0, av)}) != "
-                            f"first_seen={fv!r} (sign={math.copysign(1.0, fv)})"
+                            f"actual={_fmt_val(av)} != cpu={_fmt_val(cv)}"
                         )
         finally:
             gcon.close()
@@ -863,3 +840,603 @@ def test_r7_rank4_to_rank7_topk_aot_multiquantile_and_join_agg(
     mq_u = expected["multi_point_quantile_cont_ungrouped_all_neg0_f32_f64"][0]
     assert [math.copysign(1.0, x) for x in mq_u[0]] == [-1.0, -1.0, -1.0, -1.0, -1.0]
     assert [math.copysign(1.0, x) for x in mq_u[1]] == [-1.0, 1.0, 1.0, 1.0, -1.0]
+
+
+def _build_r8_db(db_path: Path) -> None:
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute("PRAGMA force_compression = 'uncompressed';")
+        con.execute(
+            """
+            -- R8 Rank 1: 320 rows/partition (>= 272 = 17*16) for DuckDB WindowSegmentTree
+            -- fanout-16 traversal across sliding (21/31/201), running, suffix, EXCLUDE, FILTER, FULL.
+            CREATE TABLE r8_win_320 AS
+            SELECT
+                (p * 320 + s)::INTEGER AS id,
+                p::INTEGER AS pat,
+                s::INTEGER AS seq,
+                (s // 4)::INTEGER AS peer_ord,
+                CASE
+                    WHEN p = 0 THEN CASE WHEN s = 0 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    WHEN p = 1 THEN CASE WHEN s = 0 THEN CAST('-0.0' AS DOUBLE) ELSE CAST('0.0' AS DOUBLE) END
+                    WHEN p = 2 THEN CASE WHEN s < 16 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    WHEN p = 3 THEN CASE WHEN s < 256 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    WHEN p = 4 THEN CASE WHEN s = 0 THEN (-1.0)::DOUBLE WHEN s = 1 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    ELSE CASE WHEN s = 0 THEN (1.0)::DOUBLE WHEN s = 1 THEN CAST('-0.0' AS DOUBLE) ELSE CAST('0.0' AS DOUBLE) END
+                END AS d,
+                CASE
+                    WHEN p = 0 THEN CASE WHEN s = 0 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    WHEN p = 1 THEN CASE WHEN s = 0 THEN CAST('-0.0' AS FLOAT) ELSE CAST('0.0' AS FLOAT) END
+                    WHEN p = 2 THEN CASE WHEN s < 16 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    WHEN p = 3 THEN CASE WHEN s < 256 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    WHEN p = 4 THEN CASE WHEN s = 0 THEN (-1.0)::FLOAT WHEN s = 1 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    ELSE CASE WHEN s = 0 THEN (1.0)::FLOAT WHEN s = 1 THEN CAST('-0.0' AS FLOAT) ELSE CAST('0.0' AS FLOAT) END
+                END AS f
+            FROM range(0, 6) tp(p), range(0, 320) ts(s);
+
+            -- R8 Rank 2: Grouped, ungrouped, and join-agg MIN/MAX first-seen zero semantics.
+            CREATE TABLE r8_agg_mm (
+                id INTEGER NOT NULL,
+                grp INTEGER NOT NULL,
+                d DOUBLE,
+                f FLOAT
+            );
+            INSERT INTO r8_agg_mm VALUES
+                -- grp 0: [+0.0, -0.0] -> MIN=+0.0, MAX=+0.0
+                (0, 0, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (1, 0, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 1: [-0.0, +0.0] -> MIN=-0.0, MAX=-0.0
+                (2, 1, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (3, 1, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                -- grp 2: all -0.0
+                (4, 2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (5, 2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 3: all +0.0
+                (6, 3, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (7, 3, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                -- grp 4: [NULL, +0.0, -0.0]
+                (8, 4, NULL::DOUBLE, NULL::FLOAT),
+                (9, 4, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (10, 4, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 5: [NULL, -0.0, +0.0]
+                (11, 5, NULL::DOUBLE, NULL::FLOAT),
+                (12, 5, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (13, 5, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                -- grp 6: [-2.0, +0.0, -0.0] -> MIN=-2.0, MAX=+0.0
+                (14, 6, (-2.0)::DOUBLE, (-2.0)::FLOAT),
+                (15, 6, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (16, 6, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 7: [+2.0, -0.0, +0.0] -> MIN=-0.0, MAX=+2.0
+                (17, 7, (2.0)::DOUBLE, (2.0)::FLOAT),
+                (18, 7, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (19, 7, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                -- grp 8: all NULL
+                (20, 8, NULL::DOUBLE, NULL::FLOAT),
+                (21, 8, NULL::DOUBLE, NULL::FLOAT);
+
+            CREATE TABLE r8_agg_mm_high AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 2000)::INTEGER AS grp,
+                CASE
+                    WHEN (i % 2000) = 1999 THEN (3.0)::DOUBLE
+                    WHEN (i % 2000) % 2 = 0 THEN CASE WHEN i < 2000 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    ELSE CASE WHEN i < 2000 THEN CAST('-0.0' AS DOUBLE) ELSE CAST('0.0' AS DOUBLE) END
+                END AS d,
+                CASE
+                    WHEN (i % 2000) = 1999 THEN (3.0)::FLOAT
+                    WHEN (i % 2000) % 2 = 0 THEN CASE WHEN i < 2000 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    ELSE CASE WHEN i < 2000 THEN CAST('-0.0' AS FLOAT) ELSE CAST('0.0' AS FLOAT) END
+                END AS f
+            FROM range(0, 16000) t(i);
+
+            CREATE TABLE r8_agg_u_pos AS
+            SELECT
+                i::INTEGER AS id,
+                CASE WHEN i = 0 THEN CAST('0.0' AS DOUBLE) WHEN i = 511 THEN (1.0)::DOUBLE ELSE CAST('-0.0' AS DOUBLE) END AS d_min,
+                CASE WHEN i = 0 THEN CAST('0.0' AS DOUBLE) WHEN i = 511 THEN (-1.0)::DOUBLE ELSE CAST('-0.0' AS DOUBLE) END AS d_max,
+                CASE WHEN i = 0 THEN CAST('0.0' AS FLOAT) WHEN i = 511 THEN (1.0)::FLOAT ELSE CAST('-0.0' AS FLOAT) END AS f_min,
+                CASE WHEN i = 0 THEN CAST('0.0' AS FLOAT) WHEN i = 511 THEN (-1.0)::FLOAT ELSE CAST('-0.0' AS FLOAT) END AS f_max
+            FROM range(0, 512) t(i);
+
+            CREATE TABLE r8_agg_u_neg AS
+            SELECT
+                i::INTEGER AS id,
+                CASE WHEN i = 0 THEN CAST('-0.0' AS DOUBLE) WHEN i = 511 THEN (1.0)::DOUBLE ELSE CAST('0.0' AS DOUBLE) END AS d_min,
+                CASE WHEN i = 0 THEN CAST('-0.0' AS DOUBLE) WHEN i = 511 THEN (-1.0)::DOUBLE ELSE CAST('0.0' AS DOUBLE) END AS d_max,
+                CASE WHEN i = 0 THEN CAST('-0.0' AS FLOAT) WHEN i = 511 THEN (1.0)::FLOAT ELSE CAST('0.0' AS FLOAT) END AS f_min,
+                CASE WHEN i = 0 THEN CAST('-0.0' AS FLOAT) WHEN i = 511 THEN (-1.0)::FLOAT ELSE CAST('0.0' AS FLOAT) END AS f_max
+            FROM range(0, 512) t(i);
+
+            CREATE TABLE r8_jm_build AS
+            SELECT
+                i::INTEGER AS k,
+                (i % 8)::INTEGER AS grp,
+                CASE
+                    WHEN i = 63 THEN (2.0)::DOUBLE
+                    WHEN (i % 8) % 2 = 0 THEN CASE WHEN i < 8 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    ELSE CASE WHEN i < 8 THEN CAST('-0.0' AS DOUBLE) ELSE CAST('0.0' AS DOUBLE) END
+                END AS bd,
+                CASE
+                    WHEN i = 63 THEN (2.0)::FLOAT
+                    WHEN (i % 8) % 2 = 0 THEN CASE WHEN i < 8 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    ELSE CASE WHEN i < 8 THEN CAST('-0.0' AS FLOAT) ELSE CAST('0.0' AS FLOAT) END
+                END AS bf
+            FROM range(0, 64) t(i);
+
+            CREATE TABLE r8_jm_probe AS
+            SELECT
+                (i % 64)::INTEGER AS k,
+                CASE
+                    WHEN (i % 8) % 2 = 0 THEN CASE WHEN i < 64 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    ELSE CASE WHEN i < 64 THEN CAST('-0.0' AS DOUBLE) ELSE CAST('0.0' AS DOUBLE) END
+                END AS pd,
+                CASE
+                    WHEN (i % 8) % 2 = 0 THEN CASE WHEN i < 64 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    ELSE CASE WHEN i < 64 THEN CAST('-0.0' AS FLOAT) ELSE CAST('0.0' AS FLOAT) END
+                END AS pf
+            FROM range(0, 512) t(i)
+            UNION ALL
+            SELECT 999::INTEGER, (1.0)::DOUBLE, (1.0)::FLOAT;
+
+            -- R8 Rank 3: Scalar QUANTILE_DISC / QUANTILE_CONT / MEDIAN on mixed -0.0/+0.0.
+            CREATE TABLE r8_q_mix (
+                grp INTEGER NOT NULL,
+                d DOUBLE,
+                f FLOAT
+            );
+            INSERT INTO r8_q_mix VALUES
+                -- grp 0: [+0.0, -0.0] -> QD(0.0)=+0.0, QD(0.5)=+0.0, QD(1.0)=-0.0
+                (0, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (0, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 1: [-0.0, +0.0] -> QD(0.0)=-0.0, QD(0.5)=-0.0, QD(1.0)=+0.0
+                (1, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (1, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                -- grp 2: [-0.0, +0.0, -0.0] -> MEDIAN=+0.0
+                (2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (2, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 3: [+0.0, -0.0, +0.0] -> MEDIAN=-0.0
+                (3, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (3, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (3, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                -- grp 4: [-0.0, -0.0] -> DOUBLE MEDIAN=-0.0, FLOAT MEDIAN=+0.0f
+                (4, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (4, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 5: [-1.0, -0.0, -0.0, +1.0] (interior -0.0 pair, non-zero bounds)
+                (5, (-1.0)::DOUBLE, (-1.0)::FLOAT),
+                (5, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (5, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (5, (1.0)::DOUBLE, (1.0)::FLOAT),
+                -- grp 6: [-2.0, -1.0, -0.0, +1.0, +2.0] (odd n=5 with exact -0.0 median)
+                (6, (-2.0)::DOUBLE, (-2.0)::FLOAT),
+                (6, (-1.0)::DOUBLE, (-1.0)::FLOAT),
+                (6, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                (6, (1.0)::DOUBLE, (1.0)::FLOAT),
+                (6, (2.0)::DOUBLE, (2.0)::FLOAT),
+                -- grp 7: NULLs + mixed zeros
+                (7, NULL::DOUBLE, NULL::FLOAT),
+                (7, CAST('0.0' AS DOUBLE), CAST('0.0' AS FLOAT)),
+                (7, NULL::DOUBLE, NULL::FLOAT),
+                (7, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+                -- grp 8: all NULL
+                (8, NULL::DOUBLE, NULL::FLOAT),
+                (8, NULL::DOUBLE, NULL::FLOAT);
+
+            -- R8 Rank 4: Deterministic first-seen representative row on float GROUP BY / DISTINCT.
+            CREATE TABLE r8_gk_pos_first AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 4)::INTEGER AS k2,
+                CASE WHEN i = 499 THEN (1.0)::DOUBLE WHEN i < 4 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END AS d,
+                CASE WHEN i = 499 THEN (1.0)::FLOAT WHEN i < 4 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END AS f,
+                (i % 7)::DOUBLE AS v
+            FROM range(0, 500) t(i);
+
+            CREATE TABLE r8_gk_neg_first AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 4)::INTEGER AS k2,
+                CASE WHEN i = 499 THEN (1.0)::DOUBLE WHEN i < 4 THEN CAST('-0.0' AS DOUBLE) ELSE CAST('0.0' AS DOUBLE) END AS d,
+                CASE WHEN i = 499 THEN (1.0)::FLOAT WHEN i < 4 THEN CAST('-0.0' AS FLOAT) ELSE CAST('0.0' AS FLOAT) END AS f,
+                (i % 7)::DOUBLE AS v
+            FROM range(0, 500) t(i);
+
+            CREATE TABLE r8_gk_large AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 500)::INTEGER AS k2,
+                CASE
+                    WHEN (i % 500) = 499 THEN (1.0)::DOUBLE
+                    WHEN (i % 500) % 2 = 0 THEN CASE WHEN i < 500 THEN CAST('0.0' AS DOUBLE) ELSE CAST('-0.0' AS DOUBLE) END
+                    ELSE CASE WHEN i < 500 THEN CAST('-0.0' AS DOUBLE) ELSE CAST('0.0' AS DOUBLE) END
+                END AS d,
+                CASE
+                    WHEN (i % 500) = 499 THEN (1.0)::FLOAT
+                    WHEN (i % 500) % 2 = 0 THEN CASE WHEN i < 500 THEN CAST('0.0' AS FLOAT) ELSE CAST('-0.0' AS FLOAT) END
+                    ELSE CASE WHEN i < 500 THEN CAST('-0.0' AS FLOAT) ELSE CAST('0.0' AS FLOAT) END
+                END AS f
+            FROM range(0, 20000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+
+def test_r8_rank1_window_fanout16_minmax_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "r8_rank1.duckdb"
+    _build_r8_db(db_path)
+
+    queries = [
+        (
+            "sliding_w21_and_w31_small_fixed",
+            """
+            SELECT id,
+                   MIN(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING),
+                   MIN(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 15 PRECEDING AND 15 FOLLOWING),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 15 PRECEDING AND 15 FOLLOWING),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 15 PRECEDING AND 15 FOLLOWING),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 15 PRECEDING AND 15 FOLLOWING)
+            FROM r8_win_320
+            ORDER BY id
+            """,
+        ),
+        (
+            "sliding_w201_rmq",
+            """
+            SELECT id,
+                   MIN(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING)
+            FROM r8_win_320
+            ORDER BY id
+            """,
+        ),
+        (
+            "running_320_rows_and_range",
+            """
+            SELECT id,
+                   MIN(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   MIN(d) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+            FROM r8_win_320
+            ORDER BY id
+            """,
+        ),
+        (
+            "suffix_320_rows_and_range",
+            """
+            SELECT id,
+                   MIN(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   MIN(d) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+            FROM r8_win_320
+            ORDER BY id
+            """,
+        ),
+        (
+            "exclude_current_group_ties_and_filter",
+            """
+            SELECT id,
+                   MIN(d) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE CURRENT ROW),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY peer_ord RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE CURRENT ROW),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY peer_ord GROUPS BETWEEN 5 PRECEDING AND 5 FOLLOWING EXCLUDE GROUP),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY peer_ord GROUPS BETWEEN 5 PRECEDING AND 5 FOLLOWING EXCLUDE GROUP),
+                   MIN(d) OVER (PARTITION BY pat ORDER BY peer_ord GROUPS BETWEEN 5 PRECEDING AND 5 FOLLOWING EXCLUDE TIES),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY peer_ord GROUPS BETWEEN 5 PRECEDING AND 5 FOLLOWING EXCLUDE TIES),
+                   MIN(d) OVER (PARTITION BY pat ORDER BY peer_ord ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES),
+                   MIN(d) FILTER (WHERE seq % 7 <> 0) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 20 PRECEDING AND 20 FOLLOWING),
+                   MAX(f) FILTER (WHERE seq % 7 <> 0) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN 20 PRECEDING AND 20 FOLLOWING)
+            FROM r8_win_320
+            ORDER BY id
+            """,
+        ),
+        (
+            "full_partition_ltr_320",
+            """
+            SELECT id,
+                   MIN(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+                   MAX(d) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+                   MIN(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+                   MAX(f) OVER (PARTITION BY pat ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+            FROM r8_win_320
+            ORDER BY id
+            """,
+        ),
+    ]
+    expected = _run_parity_matrix(db_path, queries, monkeypatch, require_native=True)
+
+    # Verify the exact 272-row (17 * 16) running-frame transition on pat=3 ([+0.0]*256 + [-0.0]*64):
+    # At seq=270 (frame [0..271)), level-2 [0..256) visits before leaf [256..271) -> +0.0.
+    # At seq=271 (frame [0..272)), level-1 [256..272) visits before level-2 [0..256) -> -0.0.
+    # Full partition without EXCLUDE stays strict LTR (+0.0) across all 320 rows.
+    run_rows = expected["running_320_rows_and_range"]
+    assert math.copysign(1.0, run_rows[3 * 320 + 270][1]) > 0.0
+    assert math.copysign(1.0, run_rows[3 * 320 + 271][1]) < 0.0
+    assert math.copysign(1.0, run_rows[3 * 320 + 271][3]) < 0.0
+    full_rows = expected["full_partition_ltr_320"]
+    assert math.copysign(1.0, full_rows[3 * 320 + 271][1]) > 0.0
+    assert math.copysign(1.0, full_rows[3 * 320 + 271][3]) > 0.0
+
+
+def test_r8_rank2_agg_and_join_minmax_first_seen_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "r8_rank2.duckdb"
+    _build_r8_db(db_path)
+
+    queries = [
+        (
+            "agg_minmax_grouped_small_all_patterns",
+            """
+            SELECT grp, MIN(d), MAX(d), MIN(f), MAX(f), COUNT(d)
+            FROM r8_agg_mm
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+        (
+            "agg_minmax_grouped_high_cardinality",
+            """
+            SELECT grp, MIN(d), MAX(d), MIN(f), MAX(f)
+            FROM r8_agg_mm_high
+            GROUP BY grp
+            ORDER BY grp
+            LIMIT 64
+            """,
+        ),
+        (
+            "agg_minmax_ungrouped_pos_first",
+            """
+            SELECT MIN(d_min), MAX(d_max), MIN(f_min), MAX(f_max)
+            FROM r8_agg_u_pos
+            """,
+        ),
+        (
+            "agg_minmax_ungrouped_neg_first",
+            """
+            SELECT MIN(d_min), MAX(d_max), MIN(f_min), MAX(f_max)
+            FROM r8_agg_u_neg
+            """,
+        ),
+        (
+            "join_agg_minmax_grouped_8aggs",
+            """
+            SELECT b.grp,
+                   MIN(p.pd), MAX(p.pd), MIN(p.pf), MAX(p.pf),
+                   MIN(b.bd), MAX(b.bd), MIN(b.bf), MAX(b.bf)
+            FROM r8_jm_probe p
+            JOIN r8_jm_build b ON p.k = b.k
+            GROUP BY b.grp
+            ORDER BY b.grp
+            """,
+        ),
+        (
+            "join_agg_minmax_grouped_fast_2aggs",
+            """
+            SELECT b.grp, MIN(p.pd), MAX(p.pf)
+            FROM r8_jm_probe p
+            JOIN r8_jm_build b ON p.k = b.k
+            GROUP BY b.grp
+            ORDER BY b.grp
+            """,
+        ),
+        (
+            "join_agg_minmax_ungrouped_general_pos_first",
+            """
+            SELECT MIN(p.pd), MAX(p.pd), MIN(p.pf), MAX(p.pf),
+                   MIN(b.bd), MAX(b.bd), MIN(b.bf), MAX(b.bf)
+            FROM r8_jm_probe p
+            JOIN r8_jm_build b ON p.k = b.k
+            """,
+        ),
+        (
+            "join_agg_minmax_ungrouped_general_neg_first",
+            """
+            SELECT MIN(p.pd), MAX(p.pd), MIN(p.pf), MAX(p.pf),
+                   MIN(b.bd), MAX(b.bd), MIN(b.bf), MAX(b.bf)
+            FROM r8_jm_probe p
+            JOIN r8_jm_build b ON p.k = b.k
+            WHERE p.k % 2 = 1
+            """,
+        ),
+    ]
+    expected = _run_parity_matrix(db_path, queries, monkeypatch, require_native=True)
+
+    # Confirm DuckDB oracle preserves first-seen sign on mixed [+0.0, -0.0] vs [-0.0, +0.0].
+    sm = expected["agg_minmax_grouped_small_all_patterns"]
+    assert math.copysign(1.0, sm[0][1]) > 0.0 and math.copysign(1.0, sm[0][2]) > 0.0
+    assert math.copysign(1.0, sm[1][1]) < 0.0 and math.copysign(1.0, sm[1][2]) < 0.0
+    assert sm[8][1] is None and sm[8][2] is None and sm[8][5] == 0
+    up = expected["agg_minmax_ungrouped_pos_first"][0]
+    un = expected["agg_minmax_ungrouped_neg_first"][0]
+    assert all(math.copysign(1.0, x) > 0.0 for x in up)
+    assert all(math.copysign(1.0, x) < 0.0 for x in un)
+
+
+def test_r8_rank3_scalar_quantile_and_median_signed_zero_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "r8_rank3.duckdb"
+    _build_r8_db(db_path)
+
+    queries = [
+        (
+            "scalar_quantile_disc_cont_median_grouped_f64",
+            """
+            SELECT grp,
+                   QUANTILE_DISC(d, 0.0), QUANTILE_DISC(d, 0.5), QUANTILE_DISC(d, 1.0),
+                   PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY d DESC),
+                   QUANTILE_CONT(d, 0.0), QUANTILE_CONT(d, 0.25), QUANTILE_CONT(d, 0.5),
+                   QUANTILE_CONT(d, 0.75), QUANTILE_CONT(d, 1.0),
+                   PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY d DESC),
+                   MEDIAN(d)
+            FROM r8_q_mix
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+        (
+            "scalar_quantile_disc_cont_median_grouped_f32",
+            """
+            SELECT grp,
+                   QUANTILE_DISC(f, 0.0), QUANTILE_DISC(f, 0.5), QUANTILE_DISC(f, 1.0),
+                   PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY f DESC),
+                   QUANTILE_CONT(f, 0.0), QUANTILE_CONT(f, 0.25), QUANTILE_CONT(f, 0.5),
+                   QUANTILE_CONT(f, 0.75), QUANTILE_CONT(f, 1.0),
+                   PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY f DESC),
+                   MEDIAN(f)
+            FROM r8_q_mix
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+        (
+            "scalar_quantile_ungrouped_pos_neg",
+            """
+            SELECT QUANTILE_DISC(d, 0.0), QUANTILE_DISC(d, 0.5), QUANTILE_DISC(d, 1.0),
+                   QUANTILE_CONT(d, 0.0), QUANTILE_CONT(d, 0.5), QUANTILE_CONT(d, 1.0),
+                   MEDIAN(d),
+                   QUANTILE_DISC(f, 0.0), QUANTILE_DISC(f, 0.5), QUANTILE_DISC(f, 1.0),
+                   QUANTILE_CONT(f, 0.0), QUANTILE_CONT(f, 0.5), QUANTILE_CONT(f, 1.0),
+                   MEDIAN(f)
+            FROM r8_q_mix
+            WHERE grp = 0
+            """,
+        ),
+        (
+            "scalar_quantile_ungrouped_neg_pos_neg",
+            """
+            SELECT QUANTILE_DISC(d, 0.0), QUANTILE_DISC(d, 0.5), QUANTILE_DISC(d, 1.0),
+                   MEDIAN(d),
+                   QUANTILE_DISC(f, 0.0), QUANTILE_DISC(f, 0.5), QUANTILE_DISC(f, 1.0),
+                   MEDIAN(f)
+            FROM r8_q_mix
+            WHERE grp = 2
+            """,
+        ),
+        (
+            "scalar_quantile_ungrouped_all_neg0_even",
+            """
+            SELECT QUANTILE_CONT(d, 0.5), MEDIAN(d), QUANTILE_CONT(f, 0.5), MEDIAN(f)
+            FROM r8_q_mix
+            WHERE grp = 4
+            """,
+        ),
+    ]
+    expected = _run_parity_matrix(db_path, queries, monkeypatch, require_native=True)
+
+    # Confirm exact DuckDB 1.3.0 signed-zero quantile outcomes:
+    # [+0.0, -0.0] -> QD(0.0)=+0.0, QD(0.5)=+0.0, QD(1.0)=-0.0
+    u0 = expected["scalar_quantile_ungrouped_pos_neg"][0]
+    assert math.copysign(1.0, u0[0]) > 0.0
+    assert math.copysign(1.0, u0[1]) > 0.0
+    assert math.copysign(1.0, u0[2]) < 0.0
+    assert math.copysign(1.0, u0[7]) > 0.0
+    assert math.copysign(1.0, u0[8]) > 0.0
+    assert math.copysign(1.0, u0[9]) < 0.0
+    # [-0.0, +0.0, -0.0] -> MEDIAN=+0.0
+    u2 = expected["scalar_quantile_ungrouped_neg_pos_neg"][0]
+    assert math.copysign(1.0, u2[0]) < 0.0
+    assert math.copysign(1.0, u2[1]) > 0.0
+    assert math.copysign(1.0, u2[2]) < 0.0
+    assert math.copysign(1.0, u2[3]) > 0.0
+    assert math.copysign(1.0, u2[7]) > 0.0
+
+
+def test_r8_rank4_groupby_distinct_float_key_first_seen_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "r8_rank4.duckdb"
+    _build_r8_db(db_path)
+
+    queries = [
+        (
+            "groupby_f64_pos_first",
+            "SELECT d, COUNT(*) FROM r8_gk_pos_first GROUP BY d ORDER BY d",
+        ),
+        (
+            "groupby_f64_neg_first",
+            "SELECT d, COUNT(*) FROM r8_gk_neg_first GROUP BY d ORDER BY d",
+        ),
+        (
+            "groupby_f32_pos_first",
+            "SELECT f, COUNT(*) FROM r8_gk_pos_first GROUP BY f ORDER BY f",
+        ),
+        (
+            "groupby_f32_neg_first",
+            "SELECT f, COUNT(*) FROM r8_gk_neg_first GROUP BY f ORDER BY f",
+        ),
+        (
+            "distinct_f64_pos_and_neg_first",
+            "SELECT DISTINCT d FROM r8_gk_pos_first ORDER BY d",
+        ),
+        (
+            "distinct_f64_neg_first",
+            "SELECT DISTINCT d FROM r8_gk_neg_first ORDER BY d",
+        ),
+        (
+            "distinct_f32_pos_first",
+            "SELECT DISTINCT f FROM r8_gk_pos_first ORDER BY f",
+        ),
+        (
+            "distinct_f32_neg_first",
+            "SELECT DISTINCT f FROM r8_gk_neg_first ORDER BY f",
+        ),
+        (
+            "groupby_multikey_int_f64_and_f32_ext",
+            """
+            SELECT k2, d, f, COUNT(*), MEDIAN(v)
+            FROM r8_gk_neg_first
+            GROUP BY k2, d, f
+            ORDER BY k2, d, f
+            """,
+        ),
+        (
+            "groupby_large_20k_int_f64_f32",
+            """
+            SELECT k2, d, f, COUNT(*)
+            FROM r8_gk_large
+            GROUP BY k2, d, f
+            ORDER BY k2, d, f
+            LIMIT 64
+            """,
+        ),
+        (
+            "distinct_large_20k_int_f64",
+            """
+            SELECT DISTINCT k2, d
+            FROM r8_gk_large
+            ORDER BY k2, d
+            LIMIT 64
+            """,
+        ),
+    ]
+    expected = _run_parity_matrix(db_path, queries, monkeypatch, require_native=True)
+
+    assert math.copysign(1.0, expected["groupby_f64_pos_first"][0][0]) > 0.0
+    assert math.copysign(1.0, expected["groupby_f64_neg_first"][0][0]) < 0.0
+    assert math.copysign(1.0, expected["groupby_f32_pos_first"][0][0]) > 0.0
+    assert math.copysign(1.0, expected["groupby_f32_neg_first"][0][0]) < 0.0
+    assert math.copysign(1.0, expected["distinct_f64_pos_and_neg_first"][0][0]) > 0.0
+    assert math.copysign(1.0, expected["distinct_f64_neg_first"][0][0]) < 0.0
+    lg = expected["groupby_large_20k_int_f64_f32"]
+    assert math.copysign(1.0, lg[0][1]) > 0.0 and math.copysign(1.0, lg[0][2]) > 0.0
+    assert math.copysign(1.0, lg[1][1]) < 0.0 and math.copysign(1.0, lg[1][2]) < 0.0

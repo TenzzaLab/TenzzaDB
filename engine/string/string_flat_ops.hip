@@ -6,6 +6,7 @@
 // DuckDB 1.3.0 UTF-8/byte SUBSTRING, host span extraction, and 64-bit hashing.
 
 #include "tenzza_string_api.h"
+#include "string_flat_like_utf8.hpp"
 #include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -535,6 +536,28 @@ __device__ __forceinline__ bool MatchMultiSegmentLikeDev(const uint8_t *str, uin
         return (meta.anchored_start != 0u && meta.anchored_end != 0u) ? (str_len == 0u) : true;
     }
     const uint8_t ci = meta.case_insensitive;
+    if (meta.has_wildcard != 0u && wc != nullptr) {
+        using namespace tenzza::string_ops::flat_utf8_like;
+        if (k == 1u && meta.anchored_start != 0u && meta.anchored_end != 0u) {
+            uint32_t ep = 0u;
+            return MatchSegUtf8AtDev(str, str_len, 0u, pat, wc, meta.seg_offsets[0],
+                                     meta.seg_lengths[0], ci, ep) && ep == str_len;
+        }
+        uint32_t pos = 0u, first_mid = 0u;
+        if (meta.anchored_start != 0u) {
+            if (!MatchSegUtf8AtDev(str, str_len, 0u, pat, wc, meta.seg_offsets[0],
+                                   meta.seg_lengths[0], ci, pos)) return false;
+            first_mid = 1u;
+        }
+        const uint32_t last_mid = (meta.anchored_end != 0u) ? (k - 1u) : k;
+        for (uint32_t s = first_mid; s < last_mid; ++s) {
+            if (!FindEarliestSegUtf8Dev(str, str_len, pos, pat, wc, meta.seg_offsets[s],
+                                        meta.seg_lengths[s], ci)) return false;
+        }
+        return meta.anchored_end == 0u ||
+               MatchAnchoredEndSegUtf8Dev(str, str_len, pos, pat, wc,
+                                          meta.seg_offsets[k - 1u], meta.seg_lengths[k - 1u], ci);
+    }
     if (k == 1u && meta.anchored_start != 0u && meta.anchored_end != 0u) {
         if (str_len != meta.seg_lengths[0]) return false;
         return MatchAtDev(str, 0u, pat, wc, meta.seg_offsets[0], meta.seg_lengths[0], ci);
@@ -680,13 +703,19 @@ __global__ void CompareScalarOpKernel(const uint8_t *char_arr, const uint32_t *o
         case TENZZA_STR_OP_GE:
             res = CompareBytesLexDev(row_ptr, len, lit_ptr, pat_len) >= 0;
             break;
-        case TENZZA_STR_OP_PREFIX:
-            res = (len >= pat_len) &&
-                  (pat_len == 0u || MatchAtDev(row_ptr, 0u, pat, wc, pat_off, pat_len, case_insensitive));
+        case TENZZA_STR_OP_PREFIX: {
+            uint32_t ep = 0u;
+            res = (len >= pat_len) && (pat_len == 0u ||
+                  (wc ? tenzza::string_ops::flat_utf8_like::MatchSegUtf8AtDev(
+                            row_ptr, len, 0u, pat, wc, pat_off, pat_len, case_insensitive, ep)
+                      : MatchAtDev(row_ptr, 0u, pat, nullptr, pat_off, pat_len, case_insensitive)));
             break;
+        }
         case TENZZA_STR_OP_SUFFIX:
-            res = (len >= pat_len) &&
-                  (pat_len == 0u || MatchAtDev(row_ptr, len - pat_len, pat, wc, pat_off, pat_len, case_insensitive));
+            res = (len >= pat_len) && (pat_len == 0u ||
+                  (wc ? tenzza::string_ops::flat_utf8_like::MatchAnchoredEndSegUtf8Dev(
+                            row_ptr, len, 0u, pat, wc, pat_off, pat_len, case_insensitive)
+                      : MatchAtDev(row_ptr, len - pat_len, pat, nullptr, pat_off, pat_len, case_insensitive)));
             break;
         default:
             res = false;
@@ -1222,7 +1251,7 @@ inline int32_t BuildDeviceLikeMeta(const TenzzaLikePatternDesc *pat, DeviceLikeM
     meta.anchored_start = (pat->anchored_start != 0u) ? 1u : 0u;
     meta.anchored_end = (pat->anchored_end != 0u) ? 1u : 0u;
     meta.negated = (pat->negated != 0u) ? 1u : 0u;
-    meta.has_wildcard = (pat->wildcard_mask != nullptr) ? 1u : 0u;
+    meta.has_wildcard = 0u;
     meta.case_insensitive = (pat->case_insensitive != 0u) ? 1u : 0u;
 
     // Normalize boundary empty segments if caller passed split-on-'%' segments verbatim.
@@ -1253,6 +1282,7 @@ inline int32_t BuildDeviceLikeMeta(const TenzzaLikePatternDesc *pat, DeviceLikeM
         ComputeSegmentHeadTail(pat->pattern_bytes, pat->wildcard_mask, off, len,
                                meta.seg_head_idx[dst_idx], meta.seg_tail_idx[dst_idx],
                                meta.seg_head_byte[dst_idx], meta.seg_tail_byte[dst_idx], lit_cnt);
+        if (lit_cnt < len) meta.has_wildcard = 1u;
         if (meta.case_insensitive != 0u) {
             meta.seg_head_byte[dst_idx] = AsciiToLower(meta.seg_head_byte[dst_idx]);
             meta.seg_tail_byte[dst_idx] = AsciiToLower(meta.seg_tail_byte[dst_idx]);
@@ -1358,8 +1388,10 @@ int32_t DispatchCompareScalar(const TenzzaColumnView *str_col, int32_t op_kind,
     }
     if (!dst_out->d_data) return TENZZA_STRING_ERR_INVALID_ARG;
 
-    const bool use_wc =
-        (op_kind == TENZZA_STR_OP_PREFIX || op_kind == TENZZA_STR_OP_SUFFIX) && pat->wildcard_mask != nullptr;
+    bool use_wc = false;
+    if ((op_kind == TENZZA_STR_OP_PREFIX || op_kind == TENZZA_STR_OP_SUFFIX) && pat->wildcard_mask != nullptr) {
+        for (uint32_t j = 0u; j < pat_len; ++j) if (pat->wildcard_mask[pat_off + j] != 0u) { use_wc = true; break; }
+    }
     size_t need = 0u;
     if (!AddAlignedBytes(&need, sizeof(uint32_t)) ||
         !AddAlignedBytes(&need, static_cast<size_t>(pat->total_pattern_bytes)) ||
@@ -1434,11 +1466,11 @@ int32_t DispatchContainsSegment(const TenzzaColumnView *str_col, const TenzzaLik
         }
     }
 
+    const bool seg_has_wc = (seg_len > 0u && lit_cnt < seg_len && pat->wildcard_mask != nullptr);
     size_t need = 0u;
     if (!AddAlignedBytes(&need, sizeof(uint32_t)) ||
-        (lit_cnt > 0u && !AddAlignedBytes(&need, static_cast<size_t>(pat->total_pattern_bytes))) ||
-        (lit_cnt > 0u && pat->wildcard_mask != nullptr &&
-         !AddAlignedBytes(&need, static_cast<size_t>(pat->total_pattern_bytes)))) {
+        ((lit_cnt > 0u || seg_has_wc) && !AddAlignedBytes(&need, static_cast<size_t>(pat->total_pattern_bytes))) ||
+        (seg_has_wc && !AddAlignedBytes(&need, static_cast<size_t>(pat->total_pattern_bytes)))) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
 
@@ -1454,8 +1486,19 @@ int32_t DispatchContainsSegment(const TenzzaColumnView *str_col, const TenzzaLik
 
     auto *dst_bool = static_cast<uint8_t *>(dst_out->d_data);
 
-    // Fast path for empty needle ("") or pure-wildcard needle ("___"): check row_len >= seg_len.
-    if (seg_len == 0u || lit_cnt == 0u) {
+    if (seg_has_wc) {
+        uint8_t *d_pat = nullptr, *d_wc = nullptr;
+        const int32_t urc = UploadPatternAndWildcard(pat, ba, stream, &d_pat, &d_wc);
+        if (urc != TENZZA_STRING_OK) return urc;
+        DeviceLikeMeta wmeta{};
+        wmeta.negated = negated; wmeta.has_wildcard = 1u; wmeta.case_insensitive = ci;
+        wmeta.num_segments = 1u; wmeta.seg_offsets[0] = seg_off;
+        wmeta.seg_lengths[0] = seg_len; wmeta.min_total_len = seg_len;
+        StepLikeAllRowsKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            static_cast<const uint8_t *>(str_col->d_data), str_col->d_offs, str_col->d_lens,
+            str_col->d_valid_bits, rows, d_pat, d_wc, wmeta, dst_bool);
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    } else if (seg_len == 0u || lit_cnt == 0u) {
         EvalLengthBoundBoolKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             str_col->d_offs, str_col->d_lens, str_col->d_valid_bits, rows, seg_len, 0u, negated,
             dst_bool);
@@ -1557,8 +1600,8 @@ int32_t DispatchLikeMultiPercent(const TenzzaColumnView *str_col, const TenzzaLi
     const bool has_o1_suffix =
         (meta.anchored_end != 0u && meta.seg_head_idx[meta.num_segments - 1u] != kNoLiteralSentinel);
     const bool use_byte_prefilter =
-        (meta.num_segments >= 2u) && (best_seg != kNoLiteralSentinel) && (best_lit > 0u) &&
-        (rows <= kMaxU32) && (!has_o1_prefix && !has_o1_suffix);
+        (meta.has_wildcard == 0u) && (meta.num_segments >= 2u) && (best_seg != kNoLiteralSentinel) &&
+        (best_lit > 0u) && (rows <= kMaxU32) && (!has_o1_prefix && !has_o1_suffix);
 
     size_t temp_select = 0u;
     if (use_byte_prefilter) {

@@ -9,6 +9,7 @@
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
+#include "executor/agg_temporal_quantile.hpp"
 #include "executor/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
@@ -188,7 +189,10 @@ DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &inp
         sort_flags.push_back(extra_flags[o]);
     }
     if (sort_cols.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-        throw NotImplementedException(lname + " top-k LIST exceeds 16 GPU sort keys");
+        DeviceColumn ranked = RankCompositeKeys(state, sort_cols, sort_flags);
+        sort_cols.clear(); sort_flags.clear();
+        sort_cols.push_back(std::move(ranked));
+        sort_flags.push_back(EncodeRelSortFlags(false, false));
     }
     std::vector<TenzzaColumnView> sviews;
     std::vector<TenzzaSortKeySpec> sspecs(sort_cols.size());
@@ -427,7 +431,10 @@ DeviceColumn RunOrderedArgMinMaxOnGpu(ExecRuntimeState &state, const DeviceTable
         sort_flags.push_back(extra_flags[o]);
     }
     if (sort_cols.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-        throw NotImplementedException("Ordered ARG_MIN/ARG_MAX exceeds 16 GPU sort keys");
+        DeviceColumn ranked = RankCompositeKeys(state, sort_cols, sort_flags);
+        sort_cols.clear(); sort_flags.clear();
+        sort_cols.push_back(std::move(ranked));
+        sort_flags.push_back(EncodeRelSortFlags(false, false));
     }
     std::vector<TenzzaColumnView> sviews;
     std::vector<TenzzaSortKeySpec> sspecs(sort_cols.size());
@@ -541,7 +548,7 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
     CheckNonBinaryCollationOrThrow(*ba.children[0]);
     DeviceColumn val_col =
         EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
-    if (is_cont && val_col.logical_type.id() == LogicalTypeId::DATE &&
+    if (is_cont && IsTemporalTypeCastToTsForQuantileCont(val_col.logical_type.id()) &&
         child_ret.id() == LogicalTypeId::TIMESTAMP) {
         val_col = CastColumnOnGpu(state, val_col, LogicalType::TIMESTAMP);
     }
@@ -567,12 +574,21 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
     }
 
+    const bool gather_iv_from_rank = (!is_cont && child_ret.id() == LogicalTypeId::INTERVAL);
+    DeviceColumn sorted_iv_src;
+    if (gather_iv_from_rank) {
+        BuildNormalizedIntervalRankColumnOnGpu(state, val_col, sorted_iv_src, val_col);
+    }
+
     const bool narrow_dec_trunc =
         (is_cont && child_ret.id() == LogicalTypeId::DECIMAL &&
          DecimalType::GetWidth(child_ret) <= 18u);
     TenzzaDType kernel_dt = TENZZA_DTYPE_F64;
     LogicalType kernel_ltype = LogicalType::DOUBLE;
-    if (!narrow_dec_trunc) {
+    if (gather_iv_from_rank) {
+        kernel_dt = TENZZA_DTYPE_I32;
+        kernel_ltype = LogicalType::INTEGER;
+    } else if (!narrow_dec_trunc) {
         if (!TryMapLogicalTypeToBridgeDType(child_ret, kernel_dt)) {
             throw NotImplementedException("Unsupported multi-quantile child type: " +
                                           child_ret.ToString());
@@ -648,23 +664,10 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
             state, gid_cur, total_groups, is_ungrouped, vals, ords, ops, exts, otypes, odts, zf);
         for (size_t i = 0u; i < chunk; ++i) {
             DeviceColumn c = std::move(batch[i]);
-            if (narrow_dec_trunc) {
-                TenzzaDType target_dt = TENZZA_DTYPE_I64;
-                TryMapLogicalTypeToBridgeDType(child_ret, target_dt);
-                TenzzaExprProgramDesc tp;
-                std::memset(&tp, 0, sizeof(tp));
-                tp.num_instructions = 3u;
-                tp.output_reg = 2u;
-                tp.output_dtype = static_cast<uint8_t>(target_dt);
-                tp.num_inputs = 1u;
-                tp.max_live_regs = 3u;
-                InitRelExprInstr(tp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_F64);
-                InitRelExprInstr(tp.instructions[1], TENZZA_EOP_TRUNC, 1u, 0u, 0u, TENZZA_DTYPE_F64);
-                InitRelExprInstr(tp.instructions[2], TENZZA_EOP_CAST, 2u, 1u, 0u,
-                             static_cast<uint8_t>(target_dt));
-                c = RunCompiledProgramOnGpu(state, tp, std::vector<const DeviceColumn *>(1u, &c),
-                                            child_ret);
-                c.logical_type = child_ret;
+            if (gather_iv_from_rank) {
+                c = GatherIntervalFromRankOnGpu(state, sorted_iv_src, c);
+            } else if (narrow_dec_trunc) {
+                c = TruncF64ToNarrowDecimalOnGpu(state, c, child_ret);
             }
             q_cols[valid_q_slots[base + i]] = std::move(c);
         }
@@ -802,20 +805,32 @@ DeviceColumn RunModeIntervalOnGpu(ExecRuntimeState &state, const DeviceTable &in
 
     // Optional explicit ORDER BY pre-sort so tie-breaking picks the first ordered occurrence.
     if (!mode_ords.empty()) {
-        if (mode_ords.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-            throw NotImplementedException("Ordered MODE(INTERVAL) exceeds 16 GPU sort keys");
-        }
         std::vector<DeviceColumn> scols;
         std::vector<TenzzaColumnView> sviews;
         std::vector<TenzzaSortKeySpec> sspecs;
-        for (size_t o = 0u; o < mode_ords.size(); ++o) {
-            scols.push_back(PrepareSortColRel(state, mode_ords[o]));
+        if (mode_ords.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
+            std::vector<DeviceColumn> prep_ord;
+            prep_ord.reserve(mode_ords.size());
+            for (size_t o = 0u; o < mode_ords.size(); ++o) {
+                prep_ord.push_back(PrepareSortColRel(state, mode_ords[o]));
+            }
+            scols.push_back(RankCompositeKeys(state, prep_ord, mode_ord_flags));
             sviews.push_back(scols.back().MakeView());
             TenzzaSortKeySpec ks;
             std::memset(&ks, 0, sizeof(ks));
-            ks.col_idx = static_cast<uint32_t>(o);
-            ks.order_flags = mode_ord_flags[o];
+            ks.col_idx = 0u;
+            ks.order_flags = EncodeRelSortFlags(false, false);
             sspecs.push_back(ks);
+        } else {
+            for (size_t o = 0u; o < mode_ords.size(); ++o) {
+                scols.push_back(PrepareSortColRel(state, mode_ords[o]));
+                sviews.push_back(scols.back().MakeView());
+                TenzzaSortKeySpec ks;
+                std::memset(&ks, 0, sizeof(ks));
+                ks.col_idx = static_cast<uint32_t>(o);
+                ks.order_flags = mode_ord_flags[o];
+                sspecs.push_back(ks);
+            }
         }
         TenzzaTableDesc stbl;
         std::memset(&stbl, 0, sizeof(stbl));

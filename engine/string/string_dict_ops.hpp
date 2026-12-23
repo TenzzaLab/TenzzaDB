@@ -12,6 +12,7 @@
 
 #include "runtime/gpu_device_profile.hpp"
 #include "string/string_extended_ops_common.hpp"
+#include "string/string_fsst_smem_helpers.hpp"
 #include "string/string_hybrid_seg_dispatch.hpp"
 #include "string/string_literal_replace.hpp"
 
@@ -1329,6 +1330,12 @@ __device__ __forceinline__ int64_t EvalFusedChainI64SpanDev(const FusedChainDevP
         }
         return static_cast<int64_t>(acc);
     }
+    case TENZZA_STR_CHAIN_SLICE_SPLIT_PART: {
+        uint32_t ro = 0u, rl = 0u;
+        ComputeSplitPartSpanDev(p, len, pr.d_arg0, pr.arg0_len, pr.start_pos, ro, rl);
+        return (pr.slice_mode == 2u) ? static_cast<int64_t>(rl)
+                                     : static_cast<int64_t>(CountUtf8CpsDev(p + ro, rl));
+    }
     case TENZZA_STR_CHAIN_LENGTH_SUBSTR:
     case TENZZA_STR_CHAIN_STRLEN_SUBSTR: {
         uint32_t ro = 0u, rl = 0u;
@@ -1784,23 +1791,14 @@ __global__ void FusedChainRowI64Kernel(ExtStrInputDev src, FusedChainDevParams p
             if (ReadExtStrRowSpanCachedDev(src, row, &s_cache, sp)) {
                 vf = 1u;
                 bool u = false;
-                if (!sp.is_fsst) {
-                    dst_i64[row] = EvalFusedChainI64SpanDev(pr, sp.ptr, sp.len, u);
-                } else if constexpr (AllowFsst) {
-                    const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
-                    if (dlen <= kFsstStackBufBytes) {
-                        uint8_t dec[kFsstStackBufBytes];
-                        const uint32_t dl = tenzza::tl::FsstDecompressTo(
-                            sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, dec, 0u);
-                        dst_i64[row] = EvalFusedChainI64SpanDev(pr, dec, dl, u);
-                    } else {
-                        u = true;
-                        dst_i64[row] = 0LL;
-                    }
-                } else {
-                    u = true;
-                    dst_i64[row] = 0LL;
-                }
+                int64_t v = 0LL;
+                WithFsstFastOrColdDev<AllowFsst>(
+                    sp.ptr, sp.len, sp.is_fsst, sp.fsst_syms, sp.fsst_slens,
+                    [&](const uint8_t *bp, uint32_t bl) {
+                        v = EvalFusedChainI64SpanDev(pr, bp, bl, u);
+                    },
+                    u);
+                dst_i64[row] = u ? 0LL : v;
                 if (u) l_unsup = 1u;
             } else {
                 dst_i64[row] = 0LL;
@@ -1834,21 +1832,12 @@ __global__ void FusedChainRowBoolKernel(ExtStrInputDev src, FusedChainDevParams 
                 vf = 1u;
                 bool u = false;
                 bool hit = false;
-                if (!sp.is_fsst) {
-                    hit = EvalFusedChainBoolSpanDev(pr, sp.ptr, sp.len, u);
-                } else if constexpr (AllowFsst) {
-                    const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
-                    if (dlen <= kFsstStackBufBytes) {
-                        uint8_t dec[kFsstStackBufBytes];
-                        const uint32_t dl = tenzza::tl::FsstDecompressTo(
-                            sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, dec, 0u);
-                        hit = EvalFusedChainBoolSpanDev(pr, dec, dl, u);
-                    } else {
-                        u = true;
-                    }
-                } else {
-                    u = true;
-                }
+                WithFsstFastOrColdDev<AllowFsst>(
+                    sp.ptr, sp.len, sp.is_fsst, sp.fsst_syms, sp.fsst_slens,
+                    [&](const uint8_t *bp, uint32_t bl) {
+                        hit = EvalFusedChainBoolSpanDev(pr, bp, bl, u);
+                    },
+                    u);
                 dst_bool[row] = hit ? 1u : 0u;
                 if (u) l_unsup = 1u;
             } else {
@@ -1891,23 +1880,13 @@ __global__ void FusedChainRowVarcharMeasureKernel(ExtStrInputDev src, FusedChain
                 uint32_t olen = 0u;
                 bool unsup = false;
                 bool ovf = false;
-                if (!sp.is_fsst) {
-                    (void)EvalFusedChainVarcharSpanDev<false>(pr, sp.ptr, sp.len, nullptr, olen,
-                                                              unsup, ovf);
-                } else if constexpr (AllowFsst) {
-                    const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
-                    if (dlen <= kFsstStackBufBytes) {
-                        uint8_t dec[kFsstStackBufBytes];
-                        const uint32_t dl = tenzza::tl::FsstDecompressTo(
-                            sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, dec, 0u);
-                        (void)EvalFusedChainVarcharSpanDev<false>(pr, dec, dl, nullptr, olen, unsup,
+                WithFsstFastOrColdDev<AllowFsst>(
+                    sp.ptr, sp.len, sp.is_fsst, sp.fsst_syms, sp.fsst_slens,
+                    [&](const uint8_t *bp, uint32_t bl) {
+                        (void)EvalFusedChainVarcharSpanDev<false>(pr, bp, bl, nullptr, olen, unsup,
                                                                   ovf);
-                    } else {
-                        unsup = true;
-                    }
-                } else {
-                    unsup = true;
-                }
+                    },
+                    unsup);
                 if (unsup) l_err |= 1u;
                 if (ovf) l_err |= 2u;
                 d_row_len[row] = olen;
@@ -1946,18 +1925,12 @@ __global__ void FusedChainRowVarcharWriteKernel(ExtStrInputDev src, FusedChainDe
         uint32_t olen = 0u;
         bool unsup = false;
         bool ovf = false;
-        if (!sp.is_fsst) {
-            (void)EvalFusedChainVarcharSpanDev<true>(pr, sp.ptr, sp.len, dst, olen, unsup, ovf,
-                                                     klen);
-        } else if constexpr (AllowFsst) {
-            const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
-            if (dlen <= kFsstStackBufBytes) {
-                uint8_t dec[kFsstStackBufBytes];
-                const uint32_t dl = tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, sp.fsst_syms,
-                                                              sp.fsst_slens, dec, 0u);
-                (void)EvalFusedChainVarcharSpanDev<true>(pr, dec, dl, dst, olen, unsup, ovf, klen);
-            }
-        }
+        WithFsstFastOrColdDev<AllowFsst>(
+            sp.ptr, sp.len, sp.is_fsst, sp.fsst_syms, sp.fsst_slens,
+            [&](const uint8_t *bp, uint32_t bl) {
+                (void)EvalFusedChainVarcharSpanDev<true>(pr, bp, bl, dst, olen, unsup, ovf, klen);
+            },
+            unsup);
     }
 }
 
@@ -1987,9 +1960,11 @@ inline int32_t EvalFusedStringChainHost(const TenzzaColumnView *src_col,
     if (!src_col || !desc || !dst_out) return TENZZA_STRING_ERR_INVALID_ARG;
     if (desc->collation_is_non_binary != 0u) return TENZZA_STRING_ERR_NON_BINARY_COLLATION;
     const int32_t kind = desc->chain_kind;
-    const bool out_i64 = IsFusedChainI64Kind(kind);
+    const bool split_part_len_mode =
+        (kind == TENZZA_STR_CHAIN_SLICE_SPLIT_PART && desc->slice_mode != 0u);
+    const bool out_i64 = IsFusedChainI64Kind(kind) || split_part_len_mode;
     const bool out_bool = IsFusedChainBoolKind(kind);
-    const bool out_vc = IsFusedChainVarcharKind(kind);
+    const bool out_vc = IsFusedChainVarcharKind(kind) && !split_part_len_mode;
     if (!out_i64 && !out_bool && !out_vc) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     if (desc->arg0_len > 0u && !desc->arg0_bytes) return TENZZA_STRING_ERR_INVALID_ARG;
     if (desc->arg1_len > 0u && !desc->arg1_bytes) return TENZZA_STRING_ERR_INVALID_ARG;
@@ -2089,8 +2064,49 @@ inline int32_t EvalFusedStringChainHost(const TenzzaColumnView *src_col,
             hrc = RunHybridVNativeI64Host<FusedChainHybridOp>(src, vnative, pr, row_count, dst_out,
                                                               device_id, stream);
         } else if (out_bool) {
+            RegexMultiReqLit chain_mreq{};
+            const RegexMultiReqLit *chain_mreq_ptr = nullptr;
+            if ((kind == TENZZA_STR_CHAIN_LOWER_LIKE || kind == TENZZA_STR_CHAIN_UPPER_LIKE) &&
+                desc->negated == 0u && desc->arg0_bytes != nullptr && desc->arg0_len > 0u) {
+                const bool is_lower = (kind == TENZZA_STR_CHAIN_LOWER_LIKE);
+                uint32_t best_off = 0u, best_len = 0u;
+                uint32_t cur_off = 0u, cur_len = 0u;
+                for (uint32_t i = 0u; i < desc->arg0_len; ++i) {
+                    const uint8_t ch = desc->arg0_bytes[i];
+                    const bool is_wc = (desc->slice_mode == 0u && (ch == '%' || ch == '_'));
+                    // Exclude ASCII letters that non-ASCII UTF-8 codepoints can fold into:
+                    // LOWER: U+0130 -> 'i', U+212A -> 'k'; UPPER: U+017F -> 'S', U+0131 -> 'I'.
+                    const uint8_t lo = (ch >= 'A' && ch <= 'Z') ? static_cast<uint8_t>(ch + 32u) : ch;
+                    const bool fold_ambig = is_lower ? (lo == 'i' || lo == 'k')
+                                                     : (lo == 's' || lo == 'i');
+                    const bool safe = !is_wc && ch < 0x80u && !fold_ambig;
+                    if (safe) {
+                        if (cur_len == 0u) cur_off = i;
+                        ++cur_len;
+                        if (cur_len > best_len) {
+                            best_off = cur_off;
+                            best_len = cur_len;
+                        }
+                    } else {
+                        cur_len = 0u;
+                    }
+                }
+                if (best_len >= 2u) {
+                    const uint32_t use_len =
+                        (best_len > static_cast<uint32_t>(sizeof(chain_mreq.lits[0].bytes))) ? static_cast<uint32_t>(sizeof(chain_mreq.lits[0].bytes)) : best_len;
+                    chain_mreq.count = 1u;
+                    chain_mreq.lits[0].len = static_cast<uint8_t>(use_len);
+                    chain_mreq.lits[0].icase = 1u;
+                    for (uint32_t j = 0u; j < use_len; ++j) {
+                        const uint8_t b = desc->arg0_bytes[best_off + j];
+                        chain_mreq.lits[0].bytes[j] =
+                            (b >= 'A' && b <= 'Z') ? static_cast<uint8_t>(b + 32u) : b;
+                    }
+                    chain_mreq_ptr = &chain_mreq;
+                }
+            }
             hrc = RunHybridVNativeBoolHost<FusedChainHybridOp>(src, vnative, pr, row_count, dst_out,
-                                                               device_id, stream);
+                                                               device_id, stream, chain_mreq_ptr);
         } else {
             hrc = RunHybridVNativeVarcharHost<FusedChainHybridOp>(src, vnative, pr, row_count,
                                                                   dst_out, device_id, stream);

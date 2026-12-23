@@ -493,13 +493,13 @@ static bool IsUtcZoneName(const std::string &z) {
            lz == "universal" || lz == "z";
 }
 
-static DeviceColumn RunTzdbConvertOnGpu(ExecRuntimeState &state, const DeviceColumn &src_i64,
-                                 const std::string &zone, int32_t op_kind,
-                                 const LogicalType &out_ltype) {
+static bool TryRunTzdbConvertOnGpu(ExecRuntimeState &state, const DeviceColumn &src_i64,
+                                   const std::string &zone, int32_t op_kind,
+                                   const LogicalType &out_ltype, DeviceColumn &out_col) {
     const M6LongTailApi &m6 = GetM6LongTailApi();
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (!m6.eval_tzdb_zone || !papi.device_free) {
-        throw NotImplementedException("GPU TZDB conversion unavailable for TIMESTAMPTZ RANGE window");
+        return false;
     }
     DeviceColumn flat = ShareColumn(src_i64);
     if (flat.IsStoreRef() || flat.IsTransientDict()) {
@@ -515,16 +515,20 @@ static DeviceColumn RunTzdbConvertOnGpu(ExecRuntimeState &state, const DeviceCol
                                             in_v.d_valid_bits != nullptr, state.device_id);
     TenzzaColumnView out_v = out.MakeMutableView();
     const int32_t rc = m6.eval_tzdb_zone(&in_v, &spec, &out_v, state.device_id);
+    if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
+        return false;
+    }
     if (rc != 0) {
         if (state.exec_ctx.client.interrupted) {
             throw InterruptException();
         }
-        throw NotImplementedException("GPU TZDB conversion failed for timezone '" + zone +
-                                      "' (status=" + std::to_string(rc) + ")");
+        throw ExecutorException("GPU TZDB conversion failed for timezone '" + zone +
+                                "' (status=" + std::to_string(rc) + ")");
     }
     state.RecordKernelLaunch(1ULL);
     out.has_nulls = (out_v.has_nulls != 0u);
-    return out;
+    out_col = std::move(out);
+    return true;
 }
 
 static DeviceColumn RunAddMonthsAndMicrosI64(ExecRuntimeState &state, const DeviceColumn &src_i64,
@@ -564,8 +568,11 @@ static DeviceColumn RunAddMonthsAndMicrosI64(ExecRuntimeState &state, const Devi
 }
 
 // Evaluates `TIMESTAMPTZ +/- const_interval` with exact DuckDB ICU calendar semantics on GPU.
-static DeviceColumn EvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, const DeviceColumn &tz_col,
-                                             bool is_add, const interval_t &iv) {
+// Returns false for non-Gregorian calendars or unresolvable custom zones so caller falls back
+// cleanly through EvaluateExprOnGpu -> DuckDB ICU without throwing NotImplementedException.
+static bool TryEvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, const DeviceColumn &tz_col,
+                                               bool is_add, const interval_t &iv,
+                                               DeviceColumn &out_col) {
     const int64_t sign = is_add ? 1LL : -1LL;
     const int64_t eff_months = sign * static_cast<int64_t>(iv.months);
     const int64_t eff_days = sign * static_cast<int64_t>(iv.days);
@@ -581,7 +588,7 @@ static DeviceColumn EvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, con
     Value cal_val;
     if (client.TryGetCurrentSetting("Calendar", cal_val) && !cal_val.IsNull() &&
         StringUtil::Lower(cal_val.GetValue<string>()) != "gregorian") {
-        throw NotImplementedException("Non-Gregorian Calendar unsupported in GPU TIMESTAMPTZ RANGE");
+        return false;
     }
 
     std::string zone = "UTC";
@@ -591,15 +598,17 @@ static DeviceColumn EvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, con
     }
 
     if (eff_months == 0LL && eff_days == 0LL) {
-        return RunAddMonthsAndMicrosI64(state, tz_col, 0LL, eff_micros, LogicalType::TIMESTAMP_TZ);
+        out_col = RunAddMonthsAndMicrosI64(state, tz_col, 0LL, eff_micros, LogicalType::TIMESTAMP_TZ);
+        return true;
     }
     if (IsUtcZoneName(zone)) {
         if ((eff_micros > 0LL && day_micros > std::numeric_limits<int64_t>::max() - eff_micros) ||
             (eff_micros < 0LL && day_micros < std::numeric_limits<int64_t>::min() - eff_micros)) {
             throw OutOfRangeException("TIMESTAMPTZ interval microseconds overflow");
         }
-        return RunAddMonthsAndMicrosI64(state, tz_col, eff_months, day_micros + eff_micros,
-                                        LogicalType::TIMESTAMP_TZ);
+        out_col = RunAddMonthsAndMicrosI64(state, tz_col, eff_months, day_micros + eff_micros,
+                                           LogicalType::TIMESTAMP_TZ);
+        return true;
     }
 
     int64_t fixed_off_us = 0LL;
@@ -611,23 +620,33 @@ static DeviceColumn EvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, con
         DeviceColumn back_utc =
             RunAddMonthsAndMicrosI64(state, shifted, 0LL, -fixed_off_us, LogicalType::TIMESTAMP_TZ);
         if (eff_micros != 0LL) {
-            return RunAddMonthsAndMicrosI64(state, back_utc, 0LL, eff_micros,
-                                            LogicalType::TIMESTAMP_TZ);
+            out_col = RunAddMonthsAndMicrosI64(state, back_utc, 0LL, eff_micros,
+                                               LogicalType::TIMESTAMP_TZ);
+            return true;
         }
-        return back_utc;
+        out_col = std::move(back_utc);
+        return true;
     }
 
-    DeviceColumn local_ts = RunTzdbConvertOnGpu(state, tz_col, zone, TENZZA_TZ_TO_LOCAL_TS,
-                                                LogicalType::TIMESTAMP);
+    DeviceColumn local_ts;
+    if (!TryRunTzdbConvertOnGpu(state, tz_col, zone, TENZZA_TZ_TO_LOCAL_TS,
+                                LogicalType::TIMESTAMP, local_ts)) {
+        return false;
+    }
     DeviceColumn local_shifted =
         RunAddMonthsAndMicrosI64(state, local_ts, eff_months, day_micros, LogicalType::TIMESTAMP);
-    DeviceColumn back_utc = RunTzdbConvertOnGpu(state, local_shifted, zone, TENZZA_TZ_FROM_LOCAL_TS,
-                                                LogicalType::TIMESTAMP_TZ);
-    if (eff_micros != 0LL) {
-        return RunAddMonthsAndMicrosI64(state, back_utc, 0LL, eff_micros,
-                                        LogicalType::TIMESTAMP_TZ);
+    DeviceColumn back_utc;
+    if (!TryRunTzdbConvertOnGpu(state, local_shifted, zone, TENZZA_TZ_FROM_LOCAL_TS,
+                                LogicalType::TIMESTAMP_TZ, back_utc)) {
+        return false;
     }
-    return back_utc;
+    if (eff_micros != 0LL) {
+        out_col = RunAddMonthsAndMicrosI64(state, back_utc, 0LL, eff_micros,
+                                           LogicalType::TIMESTAMP_TZ);
+        return true;
+    }
+    out_col = std::move(back_utc);
+    return true;
 }
 
 static DeviceColumn EvalRangeTargetColumnOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -643,7 +662,10 @@ static DeviceColumn EvalRangeTargetColumnOnGpu(ExecRuntimeState &state, const De
             if (iv_null) {
                 return MakeAllNullColumnOnGpu(target_type, input.row_count, state.device_id);
             }
-            return EvalTimestamptzAddIntervalOnGpu(state, orig_order_col, is_add, iv);
+            DeviceColumn tz_res;
+            if (TryEvalTimestamptzAddIntervalOnGpu(state, orig_order_col, is_add, iv, tz_res)) {
+                return tz_res;
+            }
         }
     }
     DeviceColumn col = EvaluateExprOnGpu(state, input, bound_expr, ExprLoweringSite::PROJECTION);

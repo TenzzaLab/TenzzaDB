@@ -15,6 +15,7 @@
 #include "executor/fragment_executor.hpp"
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/ops_chunked_filter_proj.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_scan_limit.hpp"
@@ -1075,7 +1076,10 @@ bool TryEvalStoreScanFiltersToSelection(
     if (bitmask_out_or_null != nullptr || pred_out_or_null == nullptr) {
         DeviceBuffer direct_bits;
         if (TryEvalSingleVNativeEmptyPredListToBitmask(state, filter_table, all_preds,
-                                                       direct_bits)) {
+                                                       direct_bits) ||
+            (!has_zm_ids && !has_zm_bits &&
+             ops_detail::TryEvalDirect2ColVarcharCmpBitmaskOnGpu(state, filter_table, all_preds,
+                                                                 direct_bits))) {
             if (skip_select_nonzero && bitmask_out_or_null != nullptr) {
                 has_selection_out = true;
                 surviving_out = src.total_rows;

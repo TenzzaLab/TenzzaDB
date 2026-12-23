@@ -14,6 +14,7 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -60,10 +61,11 @@ struct MatchedFusedChainSpec {
     bool const_null_result;
     bool is_regexp_replace_len;
     bool rx_is_bytes;
+    bool require_non_null_src;
 
     MatchedFusedChainSpec()
         : base_src(nullptr), out_dtype(TENZZA_DTYPE_VARCHAR), const_null_result(false),
-          is_regexp_replace_len(false), rx_is_bytes(false) {
+          is_regexp_replace_len(false), rx_is_bytes(false), require_non_null_src(false) {
         std::memset(&desc, 0, sizeof(desc));
     }
 
@@ -110,8 +112,134 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
         return expr_lower_detail::TryExtractConstInt64(e, val);
     };
 
+    // 0b. LENGTH / STRLEN wrapping DuckDB 1.3.0's SQL macro expansion of SPLIT_PART(s, delim, idx):
+    //     CASE WHEN (s IS NOT NULL [AND const IS NOT NULL ...])
+    //          THEN COALESCE(array_extract(string_split(s, delim), idx), '') ELSE NULL END
+    if ((lname == "length" || lname == "char_length" || lname == "character_length" ||
+         lname == "strlen" || lname == "octet_length") &&
+        fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+        HasBinaryCollation(fn.children[0]->return_type)) {
+        const bool is_bytes = (lname == "strlen" || lname == "octet_length");
+        const BoundCaseExpression &ce = fn.children[0]->Cast<BoundCaseExpression>();
+        auto unwrap_same_type_cast = [](const Expression *e) -> const Expression * {
+            while (e != nullptr && e->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+                const BoundCastExpression &bce = e->Cast<BoundCastExpression>();
+                if (!bce.child) break;
+                if (bce.return_type.id() == bce.child->return_type.id() ||
+                    bce.child->return_type.id() == LogicalTypeId::SQLNULL ||
+                    (bce.return_type.IsIntegral() && bce.child->return_type.IsIntegral())) {
+                    e = bce.child.get();
+                } else {
+                    break;
+                }
+            }
+            return e;
+        };
+        const Expression *else_u = unwrap_same_type_cast(ce.else_expr.get());
+        if (ce.case_checks.size() == 1u && ce.case_checks[0].when_expr &&
+            ce.case_checks[0].then_expr && else_u != nullptr &&
+            expr_lower_detail::IsNullConstExpr(*else_u)) {
+            const Expression &t = *ce.case_checks[0].then_expr;
+            if (t.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+                t.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+                const BoundOperatorExpression &cop = t.Cast<BoundOperatorExpression>();
+                const Expression *c1_u =
+                    (cop.children.size() == 2u) ? unwrap_same_type_cast(cop.children[1].get()) : nullptr;
+                bool cnull = false;
+                std::string cempty;
+                if (cop.children.size() == 2u && cop.children[0] && c1_u != nullptr &&
+                    get_const_str(*c1_u, cnull, cempty) && !cnull && cempty.empty() &&
+                    cop.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+                    const BoundFunctionExpression &ext_fn =
+                        cop.children[0]->Cast<BoundFunctionExpression>();
+                    const std::string ext_name = CanonicalizeDuckDbFuncName(ext_fn.function.name);
+                    if ((ext_name == "array_extract" || ext_name == "list_extract") &&
+                        ext_fn.children.size() == 2u && ext_fn.children[0] && ext_fn.children[1] &&
+                        ext_fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+                        const BoundFunctionExpression &sp_fn =
+                            ext_fn.children[0]->Cast<BoundFunctionExpression>();
+                        const std::string sp_name = CanonicalizeDuckDbFuncName(sp_fn.function.name);
+                        const Expression *idx_u = unwrap_same_type_cast(ext_fn.children[1].get());
+                        const Expression *del_u =
+                            (sp_fn.children.size() == 2u) ? unwrap_same_type_cast(sp_fn.children[1].get()) : nullptr;
+                        bool dn = false, in_null = false;
+                        int64_t idx_v = 0LL;
+                        if ((sp_name == "string_split" || sp_name == "str_split" ||
+                             sp_name == "string_to_array" || sp_name == "split") &&
+                            sp_fn.children.size() == 2u && sp_fn.children[0] && del_u != nullptr &&
+                            idx_u != nullptr &&
+                            sp_fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                            HasBinaryCollation(sp_fn.children[0]->return_type) &&
+                            get_const_str(*del_u, dn, out.arg0_store) &&
+                            get_const_i64(*idx_u, in_null, idx_v) &&
+                            !dn && !in_null && idx_v != 0LL) {
+                            std::vector<const Expression *> w_terms;
+                            const Expression *w_root = ce.case_checks[0].when_expr.get();
+                            bool folded_true_when = false;
+                            if (w_root->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                                const Value &wv = w_root->Cast<BoundConstantExpression>().value;
+                                if (!wv.IsNull() && wv.type().id() == LogicalTypeId::BOOLEAN &&
+                                    wv.GetValue<bool>()) {
+                                    folded_true_when = true;
+                                }
+                            }
+                            if (!folded_true_when &&
+                                w_root->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+                                w_root->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+                                const BoundConjunctionExpression &conj =
+                                    w_root->Cast<BoundConjunctionExpression>();
+                                for (size_t ci = 0u; ci < conj.children.size(); ++ci) {
+                                    if (conj.children[ci]) w_terms.push_back(conj.children[ci].get());
+                                }
+                            } else if (!folded_true_when) {
+                                w_terms.push_back(w_root);
+                            }
+                            bool when_ok = folded_true_when || !w_terms.empty();
+                            bool matched_src = folded_true_when;
+                            for (size_t ci = 0u; when_ok && ci < w_terms.size(); ++ci) {
+                                const Expression *wt = w_terms[ci];
+                                if (wt->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
+                                    wt->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+                                    when_ok = false;
+                                    break;
+                                }
+                                const BoundOperatorExpression &wop = wt->Cast<BoundOperatorExpression>();
+                                if (wop.children.size() != 1u || !wop.children[0]) {
+                                    when_ok = false;
+                                    break;
+                                }
+                                if (wop.children[0]->Equals(*sp_fn.children[0])) {
+                                    matched_src = true;
+                                } else {
+                                    const Expression *cu = unwrap_same_type_cast(wop.children[0].get());
+                                    if (!cu || cu->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                                        cu->Cast<BoundConstantExpression>().value.IsNull()) {
+                                        when_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (when_ok && matched_src) {
+                                out.base_src = sp_fn.children[0].get();
+                                out.out_dtype = TENZZA_DTYPE_I64;
+                                out.require_non_null_src = folded_true_when;
+                                out.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SPLIT_PART;
+                                out.desc.slice_mode = is_bytes ? 2u : 1u;
+                                out.desc.start_pos = idx_v;
+                                out.SyncPtrs();
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 1. LENGTH / STRLEN wrapping 3-deep CASE+TRIM / TRIM+CASE, REGEXP_REPLACE,
-    //    or 2-deep TRIM / REPLACE / SUBSTR / LEFT / RIGHT / LOWER / UPPER.
+    //    SPLIT_PART, or 2-deep TRIM / REPLACE / SUBSTR / LEFT / RIGHT / LOWER / UPPER.
     if ((lname == "length" || lname == "char_length" || lname == "character_length" ||
          lname == "strlen" || lname == "octet_length") &&
         fn.children.size() == 1u && fn.children[0] &&
@@ -263,6 +391,24 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
                 out.desc.slice_mode = 0u;
                 out.desc.start_pos = sp;
                 out.desc.slice_len = (inner.children.size() == 2u) ? -1LL : sl;
+                return true;
+            }
+            return false;
+        }
+        if (iname == "split_part" && inner.children.size() == 3u &&
+            inner.children[0] && inner.children[1] && inner.children[2] &&
+            inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            bool dn = false, in_null = false;
+            int64_t idx_v = 0LL;
+            if (get_const_str(*inner.children[1], dn, out.arg0_store) &&
+                get_const_i64(*inner.children[2], in_null, idx_v) &&
+                !dn && !in_null && idx_v != 0LL) {
+                out.base_src = inner.children[0].get();
+                out.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SPLIT_PART;
+                out.desc.slice_mode = is_bytes ? 2u : 1u;
+                out.desc.start_pos = idx_v;
+                out.SyncPtrs();
                 return true;
             }
             return false;

@@ -91,18 +91,6 @@ __device__ __forceinline__ uint64_t BmScalarToOrderKey64(uint8_t dt, uint64_t ra
     return raw;
 }
 
-__device__ __forceinline__ uint64_t BmScalarToMinMaxOrderKey64(uint8_t dt, uint64_t raw) {
-    if (dt == TENZZA_DTYPE_F32) {
-        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
-            tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw))));
-    }
-    if (dt == TENZZA_DTYPE_F64) {
-        return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
-            tenzza::runtime::semantics::BitsToDouble(raw));
-    }
-    return BmScalarToOrderKey64(dt, raw);
-}
-
 __device__ __forceinline__ uint64_t BmOrderKey64ToScalar(uint8_t dt, uint64_t key) {
     if (tenzza::expr::IsSignedIntDType(dt)) return key ^ 0x8000000000000000ULL;
     if (dt == TENZZA_DTYPE_F32) {
@@ -114,6 +102,15 @@ __device__ __forceinline__ uint64_t BmOrderKey64ToScalar(uint8_t dt, uint64_t ke
             tenzza::runtime::prim::CanonicalOrderKeyToDouble(key));
     }
     return key;
+}
+
+__device__ __forceinline__ uint64_t BmMinMaxOrderKey64ToScalar(uint8_t dt, uint64_t key,
+                                                               uint64_t tag) {
+    if (tag >= 2ULL && (tag & 1ULL) != 0ULL) {
+        if (dt == TENZZA_DTYPE_F32 && key == kCanonZeroF32Key) return 0x80000000ULL;
+        if (dt == TENZZA_DTYPE_F64 && key == kCanonZeroF64Key) return 0x8000000000000000ULL;
+    }
+    return BmOrderKey64ToScalar(dt, key);
 }
 
 __device__ __forceinline__ void BmStoreScalarOut(void *dst, uint8_t dt, uint64_t idx, uint64_t raw) {
@@ -291,9 +288,13 @@ __device__ __forceinline__ void BmAccumStdToSlotAtomic(const BmPlanDev &p, uint6
         } else if (sa.agg_op == TENZZA_AGG_OP_SUM_F64 || sa.agg_op == TENZZA_AGG_OP_AVG) {
             AtomicAddF64(reinterpret_cast<double *>(&slots[s].lo), tenzza::expr::Scalar64ToDouble(sa.in_dtype, raw));
         } else if (sa.agg_op == TENZZA_AGG_OP_MIN) {
-            AtomicMinU64(&slots[s].lo, BmScalarToMinMaxOrderKey64(sa.in_dtype, raw));
+            AtomicMinU64(&slots[s].lo, BmScalarToOrderKey64(sa.in_dtype, raw));
+            AtomicUpdateMinMaxTag(reinterpret_cast<uint64_t *>(&slots[s].hi),
+                                  EncodeInlineScalarMinMaxTag(sa.in_dtype, raw, row));
         } else if (sa.agg_op == TENZZA_AGG_OP_MAX) {
-            AtomicMaxU64(&slots[s].lo, BmScalarToMinMaxOrderKey64(sa.in_dtype, raw));
+            AtomicMaxU64(&slots[s].lo, BmScalarToOrderKey64(sa.in_dtype, raw));
+            AtomicUpdateMinMaxTag(reinterpret_cast<uint64_t *>(&slots[s].hi),
+                                  EncodeInlineScalarMinMaxTag(sa.in_dtype, raw, row));
         }
     }
 }
@@ -355,11 +356,15 @@ __global__ void BmUngroupedKernel(const BmPlanDev *d_plan, uint64_t row_count, B
                 loc_std[s].lo = tenzza::runtime::semantics::DoubleToBits(
                     tenzza::runtime::semantics::CanonicalizeF64(cur + tenzza::expr::Scalar64ToDouble(sa.in_dtype, raw)));
             } else if (sa.agg_op == TENZZA_AGG_OP_MIN) {
-                const uint64_t ok = BmScalarToMinMaxOrderKey64(sa.in_dtype, raw);
+                const uint64_t ok = BmScalarToOrderKey64(sa.in_dtype, raw);
                 if (ok < loc_std[s].lo) loc_std[s].lo = ok;
+                const uint64_t tag = EncodeInlineScalarMinMaxTag(sa.in_dtype, raw, r);
+                if (tag > static_cast<uint64_t>(loc_std[s].hi)) loc_std[s].hi = static_cast<int64_t>(tag);
             } else if (sa.agg_op == TENZZA_AGG_OP_MAX) {
-                const uint64_t ok = BmScalarToMinMaxOrderKey64(sa.in_dtype, raw);
+                const uint64_t ok = BmScalarToOrderKey64(sa.in_dtype, raw);
                 if (ok > loc_std[s].lo) loc_std[s].lo = ok;
+                const uint64_t tag = EncodeInlineScalarMinMaxTag(sa.in_dtype, raw, r);
+                if (tag > static_cast<uint64_t>(loc_std[s].hi)) loc_std[s].hi = static_cast<int64_t>(tag);
             }
         }
         for (uint32_t h = 0u; h < p.num_hints; ++h) {
@@ -392,8 +397,12 @@ __global__ void BmUngroupedKernel(const BmPlanDev *d_plan, uint64_t row_count, B
                          tenzza::runtime::semantics::BitsToDouble(loc_std[s].lo));
         } else if (op == TENZZA_AGG_OP_MIN) {
             AtomicMinU64(&d_std_out[s].lo, loc_std[s].lo);
+            AtomicUpdateMinMaxTag(reinterpret_cast<uint64_t *>(&d_std_out[s].hi),
+                                  static_cast<uint64_t>(loc_std[s].hi));
         } else if (op == TENZZA_AGG_OP_MAX) {
             AtomicMaxU64(&d_std_out[s].lo, loc_std[s].lo);
+            AtomicUpdateMinMaxTag(reinterpret_cast<uint64_t *>(&d_std_out[s].hi),
+                                  static_cast<uint64_t>(loc_std[s].hi));
         }
     }
 }
@@ -628,11 +637,11 @@ __global__ void BmGroupedInsertPackedKernel(const BmPlanDev *d_plan,
                                         (std_signed && static_cast<int64_t>(v64) < 0LL) ? -1LL : 0LL);
                         AtomicAddU64(&std_base[slot].count, 1ULL);
                     } else if (std_op == TENZZA_AGG_OP_MIN) {
-                        const uint64_t ord = BmScalarToMinMaxOrderKey64(std_dt, v64);
+                        const uint64_t ord = BmScalarToOrderKey64(std_dt, v64);
                         AtomicMinU64(&std_base[slot].lo, ord);
                         AtomicAddU64(&std_base[slot].count, 1ULL);
                     } else if (std_op == TENZZA_AGG_OP_MAX) {
-                        const uint64_t ord = BmScalarToMinMaxOrderKey64(std_dt, v64);
+                        const uint64_t ord = BmScalarToOrderKey64(std_dt, v64);
                         AtomicMaxU64(&std_base[slot].lo, ord);
                         AtomicAddU64(&std_base[slot].count, 1ULL);
                     }
@@ -780,6 +789,9 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     const uint64_t cnt = r_end - r_beg;
 
+    const bool track_min_rep =
+        (p.key_mode >= 1 && IsFloatKeyDType(p.fkeys[0].dtype)) ||
+        (p.key_mode == 2 && IsFloatKeyDType(p.fkeys[1].dtype));
     bool has_prev = false;
     uint64_t prev_k0 = 0ULL, prev_k1 = 0ULL, prev_slot = 0ULL;
     uint8_t prev_nm = 0u;
@@ -794,6 +806,7 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
         bool found = false;
         if (has_prev && nm == prev_nm && k0 == prev_k0 && (p.key_mode == 1 || k1 == prev_k1)) {
             slot = prev_slot; found = true;
+            if (track_min_rep) AtomicMinInlineRep(&ht_rep[slot], r);
         } else if (p.key_mode == 1) {
             if (nm != 0u) { slot = ht_cap + 1ULL; atomicMin(&ht_rep[slot], r); found = true; }
             else if (k0 == kEmptyInlineKey) { slot = ht_cap; atomicMin(&ht_rep[slot], r); found = true; }
@@ -806,7 +819,10 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
                         if (prev == kEmptyInlineKey || prev == k0) { atomicMin(&ht_rep[pos], r); slot = pos; found = true; break; }
                         cur = prev;
                     }
-                    if (cur == k0) { slot = pos; found = true; break; }
+                    if (cur == k0) {
+                        if (track_min_rep) AtomicMinInlineRep(&ht_rep[pos], r);
+                        slot = pos; found = true; break;
+                    }
                     pos = (pos + 1ULL) & cap_mask;
                 }
             }
@@ -818,12 +834,17 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
                 uint64_t ent = AtomicLoadAcquireU64(&ht_main[pos]);
                 if (ent == kEmptyEntryU64) {
                     const uint64_t prev = AtomicCasU64(&ht_main[pos], kEmptyEntryU64, cand);
-                    if (prev == kEmptyEntryU64) { ht_rep[pos] = r; slot = pos; found = true; break; }
+                    if (prev == kEmptyEntryU64) {
+                        if (track_min_rep) AtomicMinInlineRep(&ht_rep[pos], r);
+                        else ht_rep[pos] = r;
+                        slot = pos; found = true; break;
+                    }
                     ent = prev;
                 }
                 if (static_cast<uint32_t>(ent >> 33u) == tag31) {
                     const uint32_t rep_r = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
                     if (rep_r == r || BmKeysEqualByRep(p, k0, k1, nm, rep_r, &d_flags[1], &d_flags[2], &d_flags[3])) {
+                        if (track_min_rep) AtomicMinInlineRep(&ht_rep[pos], r);
                         slot = pos; found = true; break;
                     }
                 }
@@ -844,10 +865,20 @@ __device__ __forceinline__ void BmFinalizeOneGroup(const BmPlanDev &p, const BmO
     if (ov.d_rep_out != nullptr) ov.d_rep_out[g] = rep_row;
     if (ov.has_out_keys != 0u && (p.key_mode == 1 || p.key_mode == 2)) {
         for (uint32_t k = 0u; k < p.num_keys && k < 2u; ++k) {
-            uint64_t ord = 0ULL; bool ok = false;
-            (void)BmLoadFixedKey(p.fkeys[k], rep_row, ord, ok, &d_flags[1], &d_flags[2]);
+            uint64_t raw = 0ULL; bool ok = false;
+            (void)BmLoadVal64(p.fkeys[k].has_expr, p.fkeys[k].tiny_expr, p.fkeys[k].col, rep_row,
+                              raw, ok, &d_flags[1], &d_flags[2]);
             if (ok) {
-                BmStoreScalarOut(ov.out_key_data[k], p.fkeys[k].dtype, g, BmOrderKey64ToScalar(p.fkeys[k].dtype, ord));
+                if (p.fkeys[k].dtype == TENZZA_DTYPE_F32) {
+                    raw = static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(
+                        tenzza::runtime::semantics::CanonicalizeNaNF32(
+                            tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw)))));
+                } else if (p.fkeys[k].dtype == TENZZA_DTYPE_F64) {
+                    raw = tenzza::runtime::semantics::DoubleToBits(
+                        tenzza::runtime::semantics::CanonicalizeNaNF64(
+                            tenzza::runtime::semantics::BitsToDouble(raw)));
+                }
+                BmStoreScalarOut(ov.out_key_data[k], p.fkeys[k].dtype, g, raw);
                 if (ov.out_key_valid[k] != nullptr) AtomicOrU64(&ov.out_key_valid[k][g >> 6u], 1ULL << (g & 63u));
             } else {
                 BmStoreScalarOut(ov.out_key_data[k], p.fkeys[k].dtype, g, 0ULL);
@@ -892,7 +923,7 @@ __device__ __forceinline__ void BmFinalizeOneGroup(const BmPlanDev &p, const BmO
             if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(dv));
             else static_cast<double *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF64(dv);
         } else {
-            BmStoreScalarOut(dst, odt, g, BmOrderKey64ToScalar(sa.in_dtype, st.lo));
+            BmStoreScalarOut(dst, odt, g, BmMinMaxOrderKey64ToScalar(sa.in_dtype, st.lo, static_cast<uint64_t>(st.hi)));
         }
         if (vb != nullptr) AtomicOrU64(&vb[g >> 6u], 1ULL << (g & 63u));
     }
@@ -1091,7 +1122,10 @@ __global__ void L2DistBatchPartInsertKernel(GaggKeySet keys, InlineKeyPackPlan k
                     else if (key_mode == 3) { tenzza::fusion::ShortStrKey128 rsk{}; (void)BmTryPackGaggVarcharShort128(keys.cols[0], rep, rsk, nullptr); eq = tenzza::fusion::ShortStrKey128Equal(sk, rsk); }
                     else eq = KeyTuplesEqual(keys, rep, r);
                 }
-                if (eq) { d_row_slots[i] = static_cast<uint32_t>(pos); placed = true; break; }
+                if (eq) {
+                    if (r < rep && KeysHaveFloatDType(keys)) AtomicMinEntryRowU64(&d_entries[pos], r);
+                    d_row_slots[i] = static_cast<uint32_t>(pos); placed = true; break;
+                }
             }
             pos = (pos + 1ULL) & cap_mask;
         }
@@ -2156,7 +2190,8 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
 
         d_hist.Reset(); d_scan_tmp.Reset();
         bool use_packed16 =
-            (hplan.key_mode == 1 && hplan.fkeys[0].has_expr == 0u && hplan.hints[0].has_expr == 0u &&
+            (hplan.key_mode == 1 && !IsFloatKeyDType(hplan.fkeys[0].dtype) &&
+             hplan.fkeys[0].has_expr == 0u && hplan.hints[0].has_expr == 0u &&
              hplan.num_hints == 1u && hplan.hints[0].max_span <= 64u && hplan.hints[0].has_filter == 0u &&
              hplan.num_std_aggs <= 1u && result_inout->d_rep_row_ids_out == nullptr);
         if (use_packed16 && hplan.num_std_aggs == 1u) {

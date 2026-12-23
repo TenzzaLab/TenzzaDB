@@ -276,8 +276,14 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
     if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
         const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
         const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
-        const double diff_d = static_cast<double>(v_hi) - static_cast<double>(v_lo);
-        const int64_t res = v_lo + static_cast<int64_t>(llround(frac * diff_d));
+        const volatile double t0 = static_cast<double>(v_lo) * (1.0 - frac);
+        const volatile double t1 = static_cast<double>(v_hi) * frac;
+        const double interp = t0 + t1;
+        const int64_t res = (interp >= 9223372036854775808.0)
+                                ? INT64_MAX
+                                : ((interp < -9223372036854775808.0)
+                                       ? INT64_MIN
+                                       : static_cast<int64_t>(llround(interp)));
         WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
         return;
     }
@@ -2220,6 +2226,7 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
 } // namespace tenzza::agg
 
 #include "ops/agg/grouped_agg_quantile_hist.hpp"
+#include "ops/agg/grouped_agg_quantile_float.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -2249,6 +2256,8 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
     const GaggAggDesc &ad = aggs.aggs[first];
     const bool is_varchar = (ad.val_col.dtype == TENZZA_DTYPE_VARCHAR);
     const bool is_i128 = (ad.val_col.dtype == TENZZA_DTYPE_I128);
+    const bool is_float =
+        (ad.val_col.dtype == TENZZA_DTYPE_F32 || ad.val_col.dtype == TENZZA_DTYPE_F64);
 
     uint32_t q_indices[TENZZA_AGG_MAX_AGGS]{};
     uint32_t q_count = 0u;
@@ -2262,6 +2271,9 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
             }
             if (ad.has_filter != other.has_filter || ad.filter_bits != other.filter_bits ||
                 !SameQuantileInputCol(ad.val_col, other.val_col)) {
+                continue;
+            }
+            if (is_float && ext_specs[first].quantile_desc != ext_specs[j].quantile_desc) {
                 continue;
             }
         }
@@ -2280,7 +2292,13 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
         return TENZZA_AGG_OK;
     }
 
-    // Fast paths for numeric fixed <= 64-bit columns (I8..I64, U8..U64, F32, F64, BOOL).
+    if (is_float) {
+        return EvalFloatQuantileBatch(stream, h_meta, ad, ext_specs, q_indices, q_count, aggs,
+                                      d_row_gids_or_null, num_rows, out_groups, destinations,
+                                      finished, tracker);
+    }
+
+    // Fast paths for numeric fixed <= 64-bit integer/bool columns (I8..I64, U8..U64, BOOL).
     if (!is_i128 && !is_varchar) {
         if (out_groups == 1ULL) {
             return EvalUngroupedNumericQuantilesHistSelect(
@@ -2288,8 +2306,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
                 num_rows, destinations, finished, tracker);
         }
         if (d_row_gids_or_null == nullptr) return TENZZA_AGG_ERR_INVALID_ARG;
-        if (out_groups >= 2ULL && out_groups <= static_cast<uint64_t>(kGroupedQHistMaxGroups) &&
-            ad.val_col.dtype != TENZZA_DTYPE_F32 && ad.val_col.dtype != TENZZA_DTYPE_F64) {
+        if (out_groups >= 2ULL && out_groups <= static_cast<uint64_t>(kGroupedQHistMaxGroups)) {
             const int32_t hrc =
                 Is32BitOrNarrowerDType(ad.val_col.dtype)
                     ? EvalGroupedSmallGNumericQuantilesHistSelect<uint32_t>(

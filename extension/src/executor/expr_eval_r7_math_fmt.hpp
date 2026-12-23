@@ -551,7 +551,11 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
         bool is_lit;
         std::string lit;
         size_t arg_idx; // 1-based index into fn.children
-        Piece() : is_lit(true), arg_idx(0u) {}
+        bool has_fmt_spec;
+        uint8_t spec_bytes[8]; // Matches r8_printf_fmt::FmtSpecDesc layout
+        Piece() : is_lit(true), arg_idx(0u), has_fmt_spec(false) {
+            std::memset(spec_bytes, 0, sizeof(spec_bytes));
+        }
     };
     std::vector<Piece> pieces;
     const size_t num_args = fn.children.size() - 1u;
@@ -584,37 +588,87 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
                 ++i;
                 continue;
             }
-            // Only accept simple unformatted %s, %d, %i, %ld, %lld, %u, %lu, %llu.
-            // Reject h/hh modifiers so DuckDB performs exact int16_t/int8_t narrowing.
             size_t j = i + 1u;
+            uint8_t flags = 0u;
+            uint8_t align = 0u;
+            while (j < fmt.size()) {
+                const char fc = fmt[j];
+                if (fc == '-') { align = 1u; ++j; }
+                else if (fc == '+') { flags |= 2u; ++j; }
+                else if (fc == ' ') { flags |= 4u; ++j; }
+                else if (fc == '0') { flags |= 1u; ++j; }
+                else if (fc == '#') { flags |= 8u; ++j; }
+                else break;
+            }
+            uint32_t width = 0u;
+            while (j < fmt.size() && fmt[j] >= '0' && fmt[j] <= '9') {
+                width = width * 10u + static_cast<uint32_t>(fmt[j++] - '0');
+                if (width > 255u) return false;
+            }
+            uint32_t prec = 0u;
+            if (j < fmt.size() && fmt[j] == '.') {
+                ++j;
+                flags |= 16u;
+                while (j < fmt.size() && fmt[j] >= '0' && fmt[j] <= '9') {
+                    prec = prec * 10u + static_cast<uint32_t>(fmt[j++] - '0');
+                    if (prec > 64u) return false;
+                }
+            }
+            const size_t len_start = j;
             while (j < fmt.size() && fmt[j] == 'l') ++j;
-            if (j >= fmt.size() || j - (i + 1u) > 2u) return false;
+            if (j >= fmt.size() || j - len_start > 2u) return false;
             const char spec = fmt[j];
-            if (spec != 's' && spec != 'd' && spec != 'i' && spec != 'u') return false;
+            if (spec != 's' && spec != 'd' && spec != 'i' && spec != 'u' &&
+                spec != 'x' && spec != 'X' && spec != 'o' &&
+                spec != 'f' && spec != 'F' && spec != 'e' && spec != 'E' &&
+                spec != 'g' && spec != 'G') {
+                return false;
+            }
             if (next_arg >= num_args || !fn.children[1u + next_arg]) return false;
             const LogicalType &at = fn.children[1u + next_arg]->return_type;
             if (at.id() == LogicalTypeId::SQLNULL) {
                 out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
                 return true;
             }
+            const bool is_int_spec = (spec == 'd' || spec == 'i' || spec == 'u' ||
+                                      spec == 'x' || spec == 'X' || spec == 'o');
+            const bool is_flt_spec = (spec == 'f' || spec == 'F' || spec == 'e' ||
+                                      spec == 'E' || spec == 'g' || spec == 'G');
             if (spec == 's') {
-                if (j != i + 1u || !IsPrintfStringArgTypeR7(at.id())) return false;
-            } else if (spec == 'd' || spec == 'i') {
+                if (j != len_start || !IsPrintfStringArgTypeR7(at.id())) return false;
+            } else if (is_int_spec) {
                 if (!at.IsIntegral() || at.id() == LogicalTypeId::HUGEINT ||
                     at.id() == LogicalTypeId::UHUGEINT) {
                     return false;
                 }
-                if (at.id() == LogicalTypeId::UBIGINT) {
-                    arg_reinterpret_i64[next_arg] = true;
+            } else if (is_flt_spec) {
+                if (at.id() != LogicalTypeId::FLOAT && at.id() != LogicalTypeId::DOUBLE &&
+                    at.id() != LogicalTypeId::DECIMAL) {
+                    return false;
                 }
-            } else if (spec == 'u') {
-                if (!IsUnsignedIntLogicalTypeR7(at.id())) return false;
+            }
+            const bool is_plain = (flags == 0u && align == 0u && width == 0u &&
+                                   (spec == 's' || spec == 'd' || spec == 'i' ||
+                                    (spec == 'u' && IsUnsignedIntLogicalTypeR7(at.id()))));
+            if (is_plain && (spec == 'd' || spec == 'i') && at.id() == LogicalTypeId::UBIGINT) {
+                arg_reinterpret_i64[next_arg] = true;
             }
             push_lit(cur_lit);
             cur_lit.clear();
             Piece p;
             p.is_lit = false;
             p.arg_idx = 1u + next_arg;
+            if (!is_plain) {
+                p.has_fmt_spec = true;
+                p.spec_bytes[0] = 0u; // is_fmt = 0 (printf)
+                p.spec_bytes[1] = static_cast<uint8_t>((spec == 'i') ? 'd' : spec);
+                p.spec_bytes[2] = align;
+                p.spec_bytes[3] = static_cast<uint8_t>(' ');
+                p.spec_bytes[4] = flags;
+                p.spec_bytes[5] = static_cast<uint8_t>(width);
+                p.spec_bytes[6] = static_cast<uint8_t>(prec);
+                p.spec_bytes[7] = 0u;
+            }
             pieces.push_back(p);
             arg_used[next_arg] = true;
             ++next_arg;
@@ -622,7 +676,7 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
         }
         push_lit(cur_lit);
     } else {
-        // format(): {}, {0}, {1}, {{, }} — no ':' format specifiers.
+        // format(): {}, {0}, {{, }}, and {:spec} ([fill][align][sign][#][0][width][.prec][type])
         size_t auto_idx = 0u;
         bool saw_auto = false;
         bool saw_manual = false;
@@ -638,31 +692,116 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
                 const size_t close = fmt.find('}', i + 1u);
                 if (close == std::string::npos) return false;
                 const std::string inside = fmt.substr(i + 1u, close - (i + 1u));
-                if (inside.find(':') != std::string::npos) return false;
+                const size_t colon = inside.find(':');
+                const std::string idx_part =
+                    (colon == std::string::npos) ? inside : inside.substr(0u, colon);
+                const std::string spec_part =
+                    (colon == std::string::npos) ? std::string() : inside.substr(colon + 1u);
                 size_t idx = 0u;
-                if (inside.empty()) {
+                if (idx_part.empty()) {
                     if (saw_manual) return false;
                     saw_auto = true;
                     idx = auto_idx++;
                 } else {
                     if (saw_auto) return false;
                     saw_manual = true;
-                    for (size_t k = 0u; k < inside.size(); ++k) {
-                        if (inside[k] < '0' || inside[k] > '9') return false;
+                    for (size_t k = 0u; k < idx_part.size(); ++k) {
+                        if (idx_part[k] < '0' || idx_part[k] > '9') return false;
                     }
-                    idx = static_cast<size_t>(std::strtoull(inside.c_str(), nullptr, 10));
+                    idx = static_cast<size_t>(std::strtoull(idx_part.c_str(), nullptr, 10));
                 }
                 if (idx >= num_args || !fn.children[1u + idx]) return false;
-                if (fn.children[1u + idx]->return_type.id() == LogicalTypeId::SQLNULL) {
+                const LogicalType &at = fn.children[1u + idx]->return_type;
+                if (at.id() == LogicalTypeId::SQLNULL) {
                     out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count,
                                                      state.device_id);
                     return true;
                 }
-                push_lit(cur_lit);
-                cur_lit.clear();
                 Piece p;
                 p.is_lit = false;
                 p.arg_idx = 1u + idx;
+                if (colon != std::string::npos && !spec_part.empty()) {
+                    size_t k = 0u;
+                    uint8_t fill_ch = static_cast<uint8_t>(' ');
+                    uint8_t align = 0u;
+                    uint8_t flags = 0u;
+                    if (spec_part.size() >= 2u &&
+                        (spec_part[1] == '<' || spec_part[1] == '>' || spec_part[1] == '^')) {
+                        if (static_cast<unsigned char>(spec_part[0]) >= 0x80u) return false;
+                        fill_ch = static_cast<uint8_t>(spec_part[0]);
+                        align = (spec_part[1] == '<') ? 1u : ((spec_part[1] == '>') ? 2u : 3u);
+                        k = 2u;
+                    } else if (spec_part[0] == '<' || spec_part[0] == '>' || spec_part[0] == '^') {
+                        align = (spec_part[0] == '<') ? 1u : ((spec_part[0] == '>') ? 2u : 3u);
+                        k = 1u;
+                    }
+                    if (k < spec_part.size() &&
+                        (spec_part[k] == '+' || spec_part[k] == '-' || spec_part[k] == ' ')) {
+                        if (spec_part[k] == '+') flags |= 2u;
+                        else if (spec_part[k] == ' ') flags |= 4u;
+                        ++k;
+                    }
+                    if (k < spec_part.size() && spec_part[k] == '#') { flags |= 8u; ++k; }
+                    if (k < spec_part.size() && spec_part[k] == '0') { flags |= 1u; ++k; }
+                    uint32_t width = 0u;
+                    while (k < spec_part.size() && spec_part[k] >= '0' && spec_part[k] <= '9') {
+                        width = width * 10u + static_cast<uint32_t>(spec_part[k++] - '0');
+                        if (width > 255u) return false;
+                    }
+                    uint32_t prec = 0u;
+                    if (k < spec_part.size() && spec_part[k] == '.') {
+                        ++k;
+                        flags |= 16u;
+                        while (k < spec_part.size() && spec_part[k] >= '0' && spec_part[k] <= '9') {
+                            prec = prec * 10u + static_cast<uint32_t>(spec_part[k++] - '0');
+                            if (prec > 64u) return false;
+                        }
+                    }
+                    char conv = 0;
+                    if (k < spec_part.size()) {
+                        conv = spec_part[k++];
+                    }
+                    if (k != spec_part.size()) return false;
+                    if (conv == 0) {
+                        if (at.IsIntegral() && at.id() != LogicalTypeId::HUGEINT &&
+                            at.id() != LogicalTypeId::UHUGEINT) {
+                            conv = 'd';
+                        } else if (at.id() == LogicalTypeId::FLOAT ||
+                                   at.id() == LogicalTypeId::DOUBLE ||
+                                   at.id() == LogicalTypeId::DECIMAL) {
+                            conv = 'g';
+                        } else {
+                            conv = 's';
+                        }
+                    }
+                    if (conv != 'd' && conv != 'b' && conv != 'o' && conv != 'x' && conv != 'X' &&
+                        conv != 'f' && conv != 'F' && conv != 'e' && conv != 'E' &&
+                        conv != 'g' && conv != 'G' && conv != 's') {
+                        return false;
+                    }
+                    if ((conv == 'd' || conv == 'b' || conv == 'o' || conv == 'x' || conv == 'X') &&
+                        (!at.IsIntegral() || at.id() == LogicalTypeId::HUGEINT ||
+                         at.id() == LogicalTypeId::UHUGEINT)) {
+                        return false;
+                    }
+                    if ((conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+                         conv == 'g' || conv == 'G') &&
+                        at.id() != LogicalTypeId::FLOAT && at.id() != LogicalTypeId::DOUBLE &&
+                        at.id() != LogicalTypeId::DECIMAL) {
+                        return false;
+                    }
+                    p.has_fmt_spec = true;
+                    p.spec_bytes[0] = 1u; // is_fmt = 1 (format)
+                    p.spec_bytes[1] = static_cast<uint8_t>(conv);
+                    p.spec_bytes[2] = align;
+                    p.spec_bytes[3] = fill_ch;
+                    p.spec_bytes[4] = flags;
+                    p.spec_bytes[5] = static_cast<uint8_t>(width);
+                    p.spec_bytes[6] = static_cast<uint8_t>(prec);
+                    p.spec_bytes[7] = 0u;
+                }
+                push_lit(cur_lit);
+                cur_lit.clear();
                 pieces.push_back(p);
                 arg_used[idx] = true;
                 i = close;
@@ -705,35 +844,83 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
         return true;
     }
 
-    // Evaluate each distinct argument once and cast to VARCHAR on GPU.
-    std::vector<DeviceColumn> eval_args(num_args);
-    std::vector<bool> eval_done(num_args, false);
+    // Evaluate each distinct argument once; format each piece (either plain text or FmtSpecDesc).
+    std::vector<DeviceColumn> raw_args(num_args);
     for (size_t i = 0u; i < num_args; ++i) {
         if (!arg_used[i]) continue;
-        DeviceColumn c = EvaluateExprOnGpu(state, input, *fn.children[1u + i], site);
-        if (lname == "format" && c.logical_type.id() == LogicalTypeId::DECIMAL) {
-            c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
+        raw_args[i] = EvaluateExprOnGpu(state, input, *fn.children[1u + i], site);
+    }
+
+    std::vector<DeviceColumn> piece_cols(pieces.size());
+    std::vector<const DeviceColumn *> seq;
+    seq.reserve(pieces.size());
+    bool any_full = false;
+    for (size_t pi = 0u; pi < pieces.size(); ++pi) {
+        const Piece &p = pieces[pi];
+        if (p.is_lit) {
+            piece_cols[pi] = MakeConstantColumnOnGpu(Value(p.lit), LogicalType::VARCHAR, 1ULL,
+                                                     state.device_id);
+            seq.push_back(&piece_cols[pi]);
+            continue;
         }
-        if (arg_reinterpret_i64[i]) {
-            if (c.IsStoreRef() || c.IsIndexedStoreRef()) {
-                c = MaterializeStoreRefToFlatOnGpu(c, state.device_id);
+        const size_t aidx = p.arg_idx - 1u;
+        DeviceColumn c = ShareColumn(raw_args[aidx]);
+        if (p.has_fmt_spec) {
+            const uint8_t conv = p.spec_bytes[1];
+            const bool is_flt = (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+                                 conv == 'g' || conv == 'G');
+            if (conv == 's') {
+                if (c.logical_type.id() != LogicalTypeId::VARCHAR) {
+                    DeviceColumn txt;
+                    if (!TryFormatTextOnGpu(state, c, LogicalType::VARCHAR, txt)) return false;
+                    c = std::move(txt);
+                }
+            } else if (is_flt) {
+                if (c.logical_type.id() != LogicalTypeId::DOUBLE) {
+                    c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
+                }
             }
-            if (c.dtype != TENZZA_DTYPE_U64) return false;
-            c.dtype = TENZZA_DTYPE_I64;
-            c.logical_type = LogicalType::BIGINT;
-        }
-        if (c.logical_type.id() != LogicalTypeId::VARCHAR) {
-            DeviceColumn txt;
-            if (!TryFormatTextOnGpu(state, c, LogicalType::VARCHAR, txt)) {
+            if (c.IsStoreRef() || c.IsIndexedStoreRef() || c.IsTransientDict()) {
+                if (c.dtype != TENZZA_DTYPE_VARCHAR) {
+                    c = MaterializeStoreRefToFlatOnGpu(c, state.device_id);
+                }
+            }
+            std::vector<const DeviceColumn *> fargs(1u, &c);
+            DeviceColumn formatted;
+            if (!TryRunR7DynOpOnGpu(state, input,
+                                    static_cast<uint8_t>(TENZZA_STR_DYN_PRINTF_FMT), fargs,
+                                    reinterpret_cast<const char *>(p.spec_bytes), 8u,
+                                    LogicalType::VARCHAR, TENZZA_DTYPE_VARCHAR,
+                                    "str.printf_fmt_spec", formatted)) {
                 return false;
             }
-            c = std::move(txt);
+            c = std::move(formatted);
+        } else {
+            if (lname == "format" && c.logical_type.id() == LogicalTypeId::DECIMAL) {
+                c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
+            }
+            if (arg_reinterpret_i64[aidx]) {
+                if (c.IsStoreRef() || c.IsIndexedStoreRef()) {
+                    c = MaterializeStoreRefToFlatOnGpu(c, state.device_id);
+                }
+                if (c.dtype != TENZZA_DTYPE_U64) return false;
+                c.dtype = TENZZA_DTYPE_I64;
+                c.logical_type = LogicalType::BIGINT;
+            }
+            if (c.logical_type.id() != LogicalTypeId::VARCHAR) {
+                DeviceColumn txt;
+                if (!TryFormatTextOnGpu(state, c, LogicalType::VARCHAR, txt)) {
+                    return false;
+                }
+                c = std::move(txt);
+            }
+            if (c.IsIndexedStoreRef() || c.IsTransientDict()) {
+                EnsureFlatOnGpu(c, state.device_id);
+            }
         }
-        if (c.IsIndexedStoreRef() || c.IsTransientDict()) {
-            EnsureFlatOnGpu(c, state.device_id);
-        }
-        eval_args[i] = std::move(c);
-        eval_done[i] = true;
+        if (c.row_count == input.row_count) any_full = true;
+        piece_cols[pi] = std::move(c);
+        seq.push_back(&piece_cols[pi]);
     }
 
     if (pieces.size() == 1u) {
@@ -742,28 +929,11 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
                                               input.row_count, state.device_id);
             return true;
         }
-        out_col = ShareColumn(eval_args[pieces[0].arg_idx - 1u]);
+        out_col = std::move(piece_cols[0]);
         out_col.logical_type = fn.return_type;
         return true;
     }
 
-    // Materialize literal 1-row broadcasts; ensure at least one input has full row_count.
-    std::vector<DeviceColumn> lit_holders;
-    lit_holders.reserve(pieces.size());
-    std::vector<const DeviceColumn *> seq;
-    seq.reserve(pieces.size());
-    bool any_full = false;
-    for (size_t i = 0u; i < pieces.size(); ++i) {
-        if (pieces[i].is_lit) {
-            lit_holders.push_back(MakeConstantColumnOnGpu(Value(pieces[i].lit), LogicalType::VARCHAR,
-                                                          1ULL, state.device_id));
-            seq.push_back(&lit_holders.back());
-        } else {
-            const DeviceColumn &col = eval_args[pieces[i].arg_idx - 1u];
-            if (col.row_count == input.row_count) any_full = true;
-            seq.push_back(&col);
-        }
-    }
     DeviceColumn first_expanded;
     if (!any_full && input.row_count > 1ULL && pieces[0].is_lit) {
         first_expanded = MakeConstantColumnOnGpu(Value(pieces[0].lit), LogicalType::VARCHAR,

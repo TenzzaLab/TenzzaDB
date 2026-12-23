@@ -215,6 +215,7 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
+    const bool track_min_rep = KeysHaveFloatDType(s_keys);
     bool has_prev = false;
     uint64_t prev_k0 = 0ULL;
     uint64_t prev_k1 = 0ULL;
@@ -240,6 +241,7 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
         LoadInlineFixed128KeyWithPlan(s_keys, s_kp, r, k0, k1);
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
+            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[prev_slot], r);
             if constexpr (kFusedCount) {
                 ++prev_run;
                 continue;
@@ -269,7 +271,8 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
                     if (prev == kEmptyEntryU64) {
                         d_k0[sl] = k0;
                         d_k1[sl] = k1;
-                        AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
+                        if (track_min_rep) PublishInline128ReadyPreserveMinRow(&d_entries[sl], desired_pending);
+                        else AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
                         matched = static_cast<uint32_t>(sl);
                         break;
                     }
@@ -280,6 +283,7 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
                     if (((cur >> 32u) & 1ULL) != 0ULL) {
                         if (*reinterpret_cast<const volatile uint64_t *>(&d_k0[sl]) == k0 &&
                             *reinterpret_cast<const volatile uint64_t *>(&d_k1[sl]) == k1) {
+                            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -289,6 +293,7 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
                         uint64_t ck1 = 0ULL;
                         LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
                         if (ck0 == k0 && ck1 == k1) {
+                            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -370,6 +375,51 @@ __device__ inline void A4CountCombFlush256(const uint32_t *s_slot, const uint64_
     }
 }
 
+__device__ __forceinline__ uint32_t A4ProbeInline64Slot(
+    uint64_t *d_inline_keys, uint32_t *d_inline_rep, uint64_t cap, uint64_t cap_mask,
+    uint64_t max_probe, uint64_t key, bool key_is_null, uint32_t r, bool track_min_rep,
+    uint32_t *d_need_grow) {
+    const uint32_t sentinel_slot = static_cast<uint32_t>(cap);
+    if (key_is_null) {
+        const uint32_t null_slot = sentinel_slot + 1u;
+        if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[null_slot], r);
+        else if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) == kEmptyRowId) {
+            (void)atomicCAS(&d_inline_rep[null_slot], kEmptyRowId, r);
+        }
+        return null_slot;
+    }
+    if (key == kEmptyInlineKey) {
+        if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sentinel_slot], r);
+        else if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) == kEmptyRowId) {
+            (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId, r);
+        }
+        return sentinel_slot;
+    }
+    uint64_t sl = SplitMix64(key) & cap_mask;
+    for (uint64_t step = 0ULL; step < max_probe; ++step) {
+        const uint64_t cur = d_inline_keys[sl];
+        if (cur == key) {
+            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r);
+            return static_cast<uint32_t>(sl);
+        }
+        if (cur == kEmptyInlineKey) {
+            const uint64_t prev = AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
+            if (prev == kEmptyInlineKey) {
+                if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r);
+                else d_inline_rep[sl] = r;
+                return static_cast<uint32_t>(sl);
+            }
+            if (prev == key) {
+                if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r);
+                return static_cast<uint32_t>(sl);
+            }
+        }
+        sl = (sl + 1ULL) & cap_mask;
+    }
+    atomicOr(d_need_grow, 1u);
+    return kEmptyRowId;
+}
+
 // Leaf inline fixed-width 64-bit key hash table kernels (reserved sentinel slot at index `cap`
 // handles keys equal to kEmptyInlineKey across all 2^64 bit patterns; optional `allow_null_key`
 // routes NULL single-64-bit keys to dedicated slot `cap + 1` with zero random key reads).
@@ -402,7 +452,7 @@ __global__ void A4InsertInline64Kernel(GaggKeySet keys, const uint64_t *global_f
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
     const uint64_t cap_mask = cap - 1ULL;
-    const uint32_t sentinel_slot = static_cast<uint32_t>(cap);
+    const bool track_min_rep = KeysHaveFloatDType(keys);
     bool has_prev = false;
     bool prev_is_null = false;
     uint64_t prev_key = 0ULL;
@@ -435,6 +485,7 @@ __global__ void A4InsertInline64Kernel(GaggKeySet keys, const uint64_t *global_f
         }
         uint32_t matched = kEmptyRowId;
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
+            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[prev_slot], r);
             if constexpr (kFusedCount) {
                 ++prev_run;
                 continue;
@@ -447,61 +498,16 @@ __global__ void A4InsertInline64Kernel(GaggKeySet keys, const uint64_t *global_f
                     prev_run = 0ULL;
                 }
             }
-            if (key_is_null) {
-                const uint32_t null_slot = sentinel_slot + 1u;
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) ==
-                    kEmptyRowId) {
-                    (void)atomicCAS(&d_inline_rep[null_slot], kEmptyRowId, r);
-                }
-                matched = null_slot;
-                has_prev = true;
-                prev_is_null = true;
-                prev_key = 0ULL;
-                prev_slot = matched;
-            } else if (key == kEmptyInlineKey) {
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
-                    kEmptyRowId) {
-                    (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId, r);
-                }
-                matched = sentinel_slot;
-                has_prev = true;
-                prev_is_null = false;
-                prev_key = key;
-                prev_slot = matched;
-            } else {
-                const uint64_t h64 = SplitMix64(key);
-                uint64_t sl = h64 & cap_mask;
-                for (uint64_t step = 0ULL; step < max_probe; ++step) {
-                    const uint64_t cur = d_inline_keys[sl];
-                    if (cur == key) {
-                        matched = static_cast<uint32_t>(sl);
-                        break;
-                    }
-                    if (cur == kEmptyInlineKey) {
-                        const uint64_t prev =
-                            AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
-                        if (prev == kEmptyInlineKey) {
-                            d_inline_rep[sl] = r;
-                            matched = static_cast<uint32_t>(sl);
-                            break;
-                        }
-                        if (prev == key) {
-                            matched = static_cast<uint32_t>(sl);
-                            break;
-                        }
-                    }
-                    sl = (sl + 1ULL) & cap_mask;
-                }
-                if (matched == kEmptyRowId) {
-                    atomicOr(d_need_grow, 1u);
-                    aborted = true;
-                    break;
-                }
-                has_prev = true;
-                prev_is_null = false;
-                prev_key = key;
-                prev_slot = matched;
+            matched = A4ProbeInline64Slot(d_inline_keys, d_inline_rep, cap, cap_mask, max_probe,
+                                          key, key_is_null, r, track_min_rep, d_need_grow);
+            if (matched == kEmptyRowId) {
+                aborted = true;
+                break;
             }
+            has_prev = true;
+            prev_is_null = key_is_null;
+            prev_key = key_is_null ? 0ULL : key;
+            prev_slot = matched;
             if constexpr (kFusedCount) {
                 prev_run = 1ULL;
                 continue;
@@ -662,7 +668,7 @@ __global__ void A4InsertInline64MultiAggKernel(
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
     const uint64_t cap_mask = cap - 1ULL;
-    const uint32_t sentinel_slot = static_cast<uint32_t>(cap);
+    const bool track_min_rep = KeysHaveFloatDType(keys);
     bool has_prev = false;
     bool prev_is_null = false;
     uint64_t prev_key = 0ULL;
@@ -700,6 +706,7 @@ __global__ void A4InsertInline64MultiAggKernel(
         uint32_t matched = kEmptyRowId;
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
             matched = prev_slot;
+            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[matched], r);
         } else {
             if (has_prev) {
                 if constexpr (kMaxCoal >= 2u) {
@@ -712,48 +719,11 @@ __global__ void A4InsertInline64MultiAggKernel(
                         comb_on, prev_slot, prev_cstar_run, s0);
                 }
             }
-            if (key_is_null) {
-                const uint32_t null_slot = sentinel_slot + 1u;
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) ==
-                    kEmptyRowId) {
-                    (void)atomicCAS(&d_inline_rep[null_slot], kEmptyRowId, r);
-                }
-                matched = null_slot;
-            } else if (key == kEmptyInlineKey) {
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
-                    kEmptyRowId) {
-                    (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId, r);
-                }
-                matched = sentinel_slot;
-            } else {
-                const uint64_t h64 = SplitMix64(key);
-                uint64_t sl = h64 & cap_mask;
-                for (uint64_t step = 0ULL; step < max_probe; ++step) {
-                    const uint64_t cur = d_inline_keys[sl];
-                    if (cur == key) {
-                        matched = static_cast<uint32_t>(sl);
-                        break;
-                    }
-                    if (cur == kEmptyInlineKey) {
-                        const uint64_t prev =
-                            AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
-                        if (prev == kEmptyInlineKey) {
-                            d_inline_rep[sl] = r;
-                            matched = static_cast<uint32_t>(sl);
-                            break;
-                        }
-                        if (prev == key) {
-                            matched = static_cast<uint32_t>(sl);
-                            break;
-                        }
-                    }
-                    sl = (sl + 1ULL) & cap_mask;
-                }
-                if (matched == kEmptyRowId) {
-                    atomicOr(d_need_grow, 1u);
-                    aborted = true;
-                    break;
-                }
+            matched = A4ProbeInline64Slot(d_inline_keys, d_inline_rep, cap, cap_mask, max_probe,
+                                          key, key_is_null, r, track_min_rep, d_need_grow);
+            if (matched == kEmptyRowId) {
+                aborted = true;
+                break;
             }
             has_prev = true;
             prev_is_null = key_is_null;
@@ -826,7 +796,7 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
     const uint64_t cap_mask = cap - 1ULL;
-    const uint32_t sentinel_slot = static_cast<uint32_t>(cap);
+    const bool track_min_rep = KeysHaveFloatDType(s_keys);
     bool has_prev = false;
     bool prev_is_null = false;
     uint64_t prev_key = 0ULL;
@@ -858,53 +828,17 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
         uint32_t matched = kEmptyRowId;
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
             matched = prev_slot;
+            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[matched], r);
         } else {
             if (has_prev) {
                 FusedMultiCombFlushRegSingle(s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool,
                                              s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
             }
-            if (key_is_null) {
-                const uint32_t null_slot = sentinel_slot + 1u;
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) ==
-                    kEmptyRowId) {
-                    (void)atomicCAS(&d_inline_rep[null_slot], kEmptyRowId, r);
-                }
-                matched = null_slot;
-            } else if (key == kEmptyInlineKey) {
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
-                    kEmptyRowId) {
-                    (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId, r);
-                }
-                matched = sentinel_slot;
-            } else {
-                const uint64_t h64 = SplitMix64(key);
-                uint64_t sl = h64 & cap_mask;
-                for (uint64_t step = 0ULL; step < max_probe; ++step) {
-                    const uint64_t cur = d_inline_keys[sl];
-                    if (cur == key) {
-                        matched = static_cast<uint32_t>(sl);
-                        break;
-                    }
-                    if (cur == kEmptyInlineKey) {
-                        const uint64_t prev =
-                            AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
-                        if (prev == kEmptyInlineKey) {
-                            d_inline_rep[sl] = r;
-                            matched = static_cast<uint32_t>(sl);
-                            break;
-                        }
-                        if (prev == key) {
-                            matched = static_cast<uint32_t>(sl);
-                            break;
-                        }
-                    }
-                    sl = (sl + 1ULL) & cap_mask;
-                }
-                if (matched == kEmptyRowId) {
-                    atomicOr(d_need_grow, 1u);
-                    aborted = true;
-                    break;
-                }
+            matched = A4ProbeInline64Slot(d_inline_keys, d_inline_rep, cap, cap_mask, max_probe,
+                                          key, key_is_null, r, track_min_rep, d_need_grow);
+            if (matched == kEmptyRowId) {
+                aborted = true;
+                break;
             }
             has_prev = true;
             prev_is_null = key_is_null;
@@ -970,6 +904,7 @@ __global__ void A4InsertInline128MultiAggKernel(
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
+    const bool track_min_rep = KeysHaveFloatDType(s_keys);
     bool has_prev = false;
     uint64_t prev_k0 = 0ULL;
     uint64_t prev_k1 = 0ULL;
@@ -998,6 +933,7 @@ __global__ void A4InsertInline128MultiAggKernel(
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             matched = prev_slot;
+            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[matched], r);
         } else {
             if (has_prev) {
                 FusedMultiCombFlushRegSingle<kCombSlots>(s_aggs, s_slot_soa, rp, s_comb_slot,
@@ -1021,7 +957,8 @@ __global__ void A4InsertInline128MultiAggKernel(
                     if (prev == kEmptyEntryU64) {
                         d_k0[sl] = k0;
                         d_k1[sl] = k1;
-                        AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
+                        if (track_min_rep) PublishInline128ReadyPreserveMinRow(&d_entries[sl], desired_pending);
+                        else AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
                         matched = static_cast<uint32_t>(sl);
                         break;
                     }
@@ -1032,6 +969,7 @@ __global__ void A4InsertInline128MultiAggKernel(
                     if (((cur >> 32u) & 1ULL) != 0ULL) {
                         if (*reinterpret_cast<const volatile uint64_t *>(&d_k0[sl]) == k0 &&
                             *reinterpret_cast<const volatile uint64_t *>(&d_k1[sl]) == k1) {
+                            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -1041,6 +979,7 @@ __global__ void A4InsertInline128MultiAggKernel(
                         uint64_t ck1 = 0ULL;
                         LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
                         if (ck0 == k0 && ck1 == k1) {
+                            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -1609,11 +1548,16 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         }
         if (use_inline64) {
             const uint8_t allow_null_u8 = single_nullable_fixed64 ? 1u : 0u;
+            const bool init_all_rep = KeysHaveFloatDType(ctx.keys);
             if (HipFail(hipMemsetAsync(d_inline_keys.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(d_inline_rep.As<uint32_t>() + ht_cap, 0xFF,
-                                       static_cast<size_t>(inline64_extra) * sizeof(uint32_t),
-                                       stream)) ||
+                HipFail(hipMemsetAsync(
+                    init_all_rep ? d_inline_rep.ptr
+                                 : static_cast<void *>(d_inline_rep.As<uint32_t>() + ht_cap),
+                    0xFF,
+                    static_cast<size_t>(init_all_rep ? (ht_cap + inline64_extra) : inline64_extra) *
+                        sizeof(uint32_t),
+                    stream)) ||
                 HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }

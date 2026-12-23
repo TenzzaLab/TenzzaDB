@@ -1508,7 +1508,8 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
                                     "DECIMAL128 arithmetic operand dtype mismatch");
                     }
                 } else {
-                    if (dst_dt != TENZZA_DTYPE_I64) {
+                    if (dst_dt != TENZZA_DTYPE_I64 && dst_dt != TENZZA_DTYPE_I32 &&
+                        dst_dt != TENZZA_DTYPE_I16) {
                         return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
                                     "DECIMAL64 arithmetic target dtype mismatch");
                     }
@@ -1539,6 +1540,18 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
                 }
                 const uint8_t fl = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
                 out.has_checked_overflow = true;
+                if (!i128 && dst_dt != TENZZA_DTYPE_I64) {
+                    uint8_t wide_reg = 0u;
+                    if (!EmitInstr(MakeExprInstr(op, TENZZA_DTYPE_I64, lreg, rreg, 0u, fl, dec_w,
+                                                 dec_div_shift, dec_s),
+                                   wide_reg)) {
+                        return false;
+                    }
+                    return EmitInstr(
+                        MakeExprInstr(TENZZA_EOP_CAST, dst_dt, wide_reg, 0u, 0u, fl,
+                                      static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+                        out_reg);
+                }
                 return EmitInstr(
                     MakeExprInstr(op, dst_dt, lreg, rreg, 0u, fl, dec_w, dec_div_shift, dec_s),
                     out_reg);
@@ -1979,6 +1992,15 @@ bool ExprProgramLowerer::ParseLikePattern(const std::string &pattern, bool negat
         fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_NON_BINARY_COLLATION);
         error = "UNSUPPORTED_COLLATION: LIKE requires binary VARCHAR collation";
         return false;
+    }
+    if (case_insensitive) {
+        for (size_t i = 0u; i < pattern.size(); ++i) {
+            if (static_cast<unsigned char>(pattern[i]) >= 0x80u) {
+                fail_code = static_cast<int32_t>(TENZZA_STRING_ERR_UNSUPPORTED_OP);
+                error = "non-ASCII pattern in ILIKE requires Unicode case-folding";
+                return false;
+            }
+        }
     }
 
     const size_t n = pattern.size();

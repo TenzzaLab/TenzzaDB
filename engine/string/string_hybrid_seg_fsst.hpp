@@ -47,6 +47,61 @@ __device__ __forceinline__ bool ReadHybridFsstRowDev(const ExtStrInputDev &src,
 }
 
 template <typename EvalOp>
+__device__ __noinline__ int64_t EvalHybridFsstLongI64Cold(
+    const typename EvalOp::Shared &s_op, const uint8_t *cptr, uint32_t clen,
+    const uint64_t *s_fsst_sym, const uint8_t *s_fsst_slen, bool &u) {
+    uint8_t dec[kFsstStackBufBytes];
+    uint32_t dl = 0u;
+    if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec, kFsstStackBufBytes,
+                                 dl)) {
+        return EvalOp::EvalI64(s_op, dec, dl, u);
+    }
+    u = true;
+    return 0LL;
+}
+
+template <typename EvalOp>
+__device__ __noinline__ bool EvalHybridFsstLongBoolCold(
+    const typename EvalOp::Shared &s_op, const uint8_t *cptr, uint32_t clen,
+    const uint64_t *s_fsst_sym, const uint8_t *s_fsst_slen, const RegexMultiReqLit &mreq_lit,
+    bool &u) {
+    uint8_t dec[kFsstStackBufBytes];
+    uint32_t dl = 0u;
+    if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec, kFsstStackBufBytes,
+                                 dl)) {
+        return ContainsAnyReqLitDev(dec, dl, mreq_lit) && EvalOp::EvalBool(s_op, dec, dl, u);
+    }
+    u = true;
+    return false;
+}
+
+template <typename EvalOp>
+__device__ __noinline__ void EvalHybridFsstLongMeasureCold(
+    const typename EvalOp::Shared &s_op, const uint8_t *cptr, uint32_t clen,
+    const uint64_t *s_fsst_sym, const uint8_t *s_fsst_slen, uint32_t &olen, bool &u, bool &ovf) {
+    uint8_t dec[kFsstStackBufBytes];
+    uint32_t dl = 0u;
+    if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec, kFsstStackBufBytes,
+                                 dl)) {
+        EvalOp::EvalVarcharMeasure(s_op, dec, dl, olen, u, ovf);
+    } else {
+        u = true;
+    }
+}
+
+template <typename EvalOp>
+__device__ __noinline__ void EvalHybridFsstLongWriteCold(
+    const typename EvalOp::Shared &s_op, const uint8_t *cptr, uint32_t clen,
+    const uint64_t *s_fsst_sym, const uint8_t *s_fsst_slen, uint8_t *dst) {
+    uint8_t dec[kFsstStackBufBytes];
+    uint32_t dl = 0u;
+    if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec, kFsstStackBufBytes,
+                                 dl)) {
+        EvalOp::EvalVarcharWrite(s_op, dec, dl, dst);
+    }
+}
+
+template <typename EvalOp>
 __global__ void HybridFsstI64Kernel(ExtStrInputDev src,
                                     const HybridSegSlice *__restrict__ d_fsst,
                                     uint32_t num_fsst, typename EvalOp::HostArgs args,
@@ -101,14 +156,14 @@ __global__ void HybridFsstI64Kernel(ExtStrInputDev src,
                     if (clen == 0u) {
                         dst_i64[out_row] = EvalOp::EvalI64(s_op, nullptr, 0u, u);
                     } else {
-                        uint8_t dec[kFsstStackBufBytes];
+                        uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
                         if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                                     kFsstStackBufBytes, dl)) {
+                                                     kFsstFastStackBytes, dl)) {
                             dst_i64[out_row] = EvalOp::EvalI64(s_op, dec, dl, u);
                         } else {
-                            u = true;
-                            dst_i64[out_row] = 0LL;
+                            dst_i64[out_row] = EvalHybridFsstLongI64Cold<EvalOp>(
+                                s_op, cptr, clen, s_fsst_sym, s_fsst_slen, u);
                         }
                     }
                     if (u) l_unsup = 1u;
@@ -128,7 +183,7 @@ template <typename EvalOp>
 __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
                                      const HybridSegSlice *__restrict__ d_fsst,
                                      uint32_t num_fsst, typename EvalOp::HostArgs args,
-                                     RegexReqLit req_lit,
+                                     RegexMultiReqLit mreq_lit,
                                      uint8_t *__restrict__ dst_bool,
                                      uint64_t *__restrict__ dst_valid,
                                      uint32_t *__restrict__ d_flags) {
@@ -137,6 +192,7 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
     __shared__ VarcharNativeSegDesc s_seg;
     __shared__ uint64_t s_fsst_sym[256];
     __shared__ uint8_t s_fsst_slen[256];
+    __shared__ uint16_t s_sym_mask[256];
     __shared__ uint8_t s_valid[kBlockThreads];
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
@@ -152,11 +208,17 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
         if (s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
             src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
             const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-            s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
-            s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
+            const uint64_t sw = src.d_fsst_syms[fbase + tid];
+            const uint8_t sl = src.d_fsst_slens[fbase + tid];
+            s_fsst_sym[tid] = sw;
+            s_fsst_slen[tid] = sl;
+            s_sym_mask[tid] = (mreq_lit.count != 0u)
+                                  ? HybridFsstComputeMultiSymMaskDev(sw, sl, mreq_lit)
+                                  : 0u;
         } else {
             s_fsst_sym[tid] = 0ULL;
             s_fsst_slen[tid] = 0u;
+            s_sym_mask[tid] = 0u;
         }
         __syncthreads();
         const uint32_t local_count = s_sl.local_count;
@@ -179,17 +241,19 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
                     bool u = false;
                     bool hit = false;
                     if (clen == 0u) {
-                        hit = ContainsReqLitDev(nullptr, 0u, req_lit) &&
+                        hit = ContainsAnyReqLitDev(nullptr, 0u, mreq_lit) &&
                               EvalOp::EvalBool(s_op, nullptr, 0u, u);
-                    } else {
-                        uint8_t dec[kFsstStackBufBytes];
+                    } else if (HybridFsstMayContainMultiReqLitDev(cptr, clen, s_sym_mask,
+                                                                  mreq_lit)) {
+                        uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
                         if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                                     kFsstStackBufBytes, dl)) {
-                            hit = ContainsReqLitDev(dec, dl, req_lit) &&
+                                                     kFsstFastStackBytes, dl)) {
+                            hit = ContainsAnyReqLitDev(dec, dl, mreq_lit) &&
                                   EvalOp::EvalBool(s_op, dec, dl, u);
                         } else {
-                            u = true;
+                            hit = EvalHybridFsstLongBoolCold<EvalOp>(
+                                s_op, cptr, clen, s_fsst_sym, s_fsst_slen, mreq_lit, u);
                         }
                     }
                     if (u) l_unsup = 1u;
@@ -298,9 +362,9 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
                             (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
                                 ? s_fsst_slen
                                 : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
-                        uint8_t dec[kFsstStackBufBytes];
+                        uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
-                        if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec, kFsstStackBufBytes,
+                        if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec, kFsstFastStackBytes,
                                                      dl)) {
                             EvalOp::EvalVarcharMeasure(s_op, dec, dl, olen, u, ovf);
                         } else {
@@ -413,9 +477,9 @@ __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
                             (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
                                 ? s_fsst_slen
                                 : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
-                        uint8_t dec[kFsstStackBufBytes];
+                        uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
-                        if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec, kFsstStackBufBytes,
+                        if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec, kFsstFastStackBytes,
                                                      dl)) {
                             EvalOp::EvalVarcharWrite(s_op, dec, dl, dst);
                         }
@@ -630,13 +694,14 @@ __global__ void HybridFsstMeasureVarcharKernel(ExtStrInputDev src,
                     if (clen == 0u) {
                         EvalOp::EvalVarcharMeasure(s_op, nullptr, 0u, olen, u, ovf);
                     } else {
-                        uint8_t dec[kFsstStackBufBytes];
+                        uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
                         if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                                     kFsstStackBufBytes, dl)) {
+                                                     kFsstFastStackBytes, dl)) {
                             EvalOp::EvalVarcharMeasure(s_op, dec, dl, olen, u, ovf);
                         } else {
-                            u = true;
+                            EvalHybridFsstLongMeasureCold<EvalOp>(
+                                s_op, cptr, clen, s_fsst_sym, s_fsst_slen, olen, u, ovf);
                         }
                     }
                     if (u) l_err |= kHybridErrUnsup;
@@ -705,11 +770,14 @@ __global__ void HybridFsstWriteVarcharKernel(ExtStrInputDev src,
             if (clen == 0u) {
                 EvalOp::EvalVarcharWrite(s_op, nullptr, 0u, dst);
             } else {
-                uint8_t dec[kFsstStackBufBytes];
+                uint8_t dec[kFsstFastStackBytes];
                 uint32_t dl = 0u;
                 if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
-                                             kFsstStackBufBytes, dl)) {
+                                             kFsstFastStackBytes, dl)) {
                     EvalOp::EvalVarcharWrite(s_op, dec, dl, dst);
+                } else {
+                    EvalHybridFsstLongWriteCold<EvalOp>(s_op, cptr, clen, s_fsst_sym, s_fsst_slen,
+                                                        dst);
                 }
             }
         }
@@ -900,15 +968,20 @@ inline int32_t RunHybridVNativeI64Host(const ExtStrInputDev &src,
         return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     }
     if ((h_flags[1] & kHybridErrFsstLong) != 0u && !plan.h_ld.empty() && plan.ld_has_dict_fsst) {
-        HybridLongFsstBatch lbatch(device_id);
-        const int32_t lrc = PrepareHybridLdLongFsstBatchHost<int64_t>(
-            src, plan, b_eres.As<int64_t>(), kHybridEntryFsstLongI64, device_id, stream, lbatch);
+        uint32_t total_long = 0u;
+        const int32_t lrc = RunHybridLdLongBatchedHost<int64_t>(
+            src, plan, b_eres.As<int64_t>(), kHybridEntryFsstLongI64, device_id, stream,
+            [&](uint32_t bcnt, const uint32_t *d_beids, const uint64_t *d_boffs,
+                const uint64_t *d_blens, const uint8_t *d_bdec) -> int32_t {
+                HybridLdEvalLongI64Kernel<EvalOp>
+                    <<<GridBlocksFor(bcnt), kBlockThreads, 0, stream>>>(
+                        bcnt, d_beids, d_boffs, d_blens, d_bdec, args, b_eres.As<int64_t>());
+                return HipFail(hipGetLastError()) ? TENZZA_STRING_ERR_KERNEL_LAUNCH
+                                                  : TENZZA_STRING_OK;
+            },
+            total_long);
         if (lrc != TENZZA_STRING_OK) return lrc;
-        if (lbatch.count > 0u) {
-            HybridLdEvalLongI64Kernel<EvalOp><<<GridBlocksFor(lbatch.count), kBlockThreads, 0, stream>>>(
-                lbatch.count, lbatch.b_eids.As<uint32_t>(), lbatch.b_offs.As<uint64_t>(),
-                lbatch.b_lens.As<uint64_t>(), lbatch.b_dec.As<uint8_t>(), args,
-                b_eres.As<int64_t>());
+        if (total_long > 0u) {
             const uint32_t zero_err = 0u;
             if (HipFail(hipMemcpyAsync(d_flags + 1, &zero_err, sizeof(uint32_t),
                                        hipMemcpyHostToDevice, stream))) {
@@ -948,7 +1021,8 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
                                         const std::shared_ptr<GpuVarcharNativeCompCol> &vnative,
                                         typename EvalOp::HostArgs args, uint64_t row_count,
                                         TenzzaColumnView *dst_out, int32_t device_id,
-                                        hipStream_t stream) {
+                                        hipStream_t stream,
+                                        const RegexMultiReqLit *preset_mreq_lit = nullptr) {
     HybridSegPlanHost plan(device_id);
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
     ScopedDeviceBuf b_data(device_id), b_val(device_id), b_flags(device_id), b_eres(device_id),
@@ -964,9 +1038,16 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
     }
     guard.dirty = true;
 
+    RegexMultiReqLit mreq_lit{};
     RegexReqLit req_lit{};
     bool use_swar_prefilter = false;
-    if constexpr (HasRegexProgShared<EvalOp>::value) {
+    if (preset_mreq_lit != nullptr && preset_mreq_lit->count > 0u) {
+        mreq_lit = *preset_mreq_lit;
+        if (mreq_lit.count == 1u) {
+            req_lit = mreq_lit.lits[0];
+            if (row_count >= 16384ULL) use_swar_prefilter = true;
+        }
+    } else if constexpr (HasRegexProgShared<EvalOp>::value) {
         if (args != nullptr &&
             (!plan.h_ld.empty() || !plan.h_uncomp.empty() || !plan.h_fsst.empty())) {
             using ProgT = typename std::remove_cv<
@@ -975,8 +1056,11 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
             if (!HipFail(hipMemcpyAsync(&h_prog, args, sizeof(ProgT), hipMemcpyDeviceToHost,
                                         stream)) &&
                 !HipFail(hipStreamSynchronize(stream))) {
-                if (ExtractRegexReqLitFromProg(h_prog, req_lit) && row_count >= 16384ULL) {
-                    use_swar_prefilter = true;
+                if (ExtractRegexMultiReqLitFromProg(h_prog, mreq_lit)) {
+                    if (mreq_lit.count == 1u) {
+                        req_lit = mreq_lit.lits[0];
+                        if (row_count >= 16384ULL) use_swar_prefilter = true;
+                    }
                 }
             }
         }
@@ -1085,13 +1169,13 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
                     <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
                         src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
                         static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args,
-                        req_lit, b_eres.As<uint8_t>());
+                        mreq_lit, b_eres.As<uint8_t>());
             } else {
                 HybridLdEvalBoolKernel<EvalOp, false>
                     <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
                         src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
                         static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, args,
-                        req_lit, b_eres.As<uint8_t>());
+                        mreq_lit, b_eres.As<uint8_t>());
             }
         }
         const dim3 g_ld =
@@ -1104,7 +1188,7 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
         const dim3 g_fs =
             HybridBucketGrid(static_cast<uint32_t>(plan.h_fsst.size()), plan.fsst_max_rows);
         HybridFsstBoolKernel<EvalOp><<<g_fs, kBlockThreads, 0, stream>>>(
-            src, plan.d_fsst, static_cast<uint32_t>(plan.h_fsst.size()), args, req_lit,
+            src, plan.d_fsst, static_cast<uint32_t>(plan.h_fsst.size()), args, mreq_lit,
             b_data.As<uint8_t>(), d_val, d_flags);
     }
     if (!plan.h_uncomp.empty()) {
@@ -1165,16 +1249,21 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
         return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     }
     if ((h_flags[1] & kHybridErrFsstLong) != 0u && !plan.h_ld.empty() && plan.ld_has_dict_fsst) {
-        HybridLongFsstBatch lbatch(device_id);
-        const int32_t lrc = PrepareHybridLdLongFsstBatchHost<uint8_t>(
-            src, plan, b_eres.As<uint8_t>(), kHybridEntryFsstLongBool, device_id, stream, lbatch);
+        uint32_t total_long = 0u;
+        const int32_t lrc = RunHybridLdLongBatchedHost<uint8_t>(
+            src, plan, b_eres.As<uint8_t>(), kHybridEntryFsstLongBool, device_id, stream,
+            [&](uint32_t bcnt, const uint32_t *d_beids, const uint64_t *d_boffs,
+                const uint64_t *d_blens, const uint8_t *d_bdec) -> int32_t {
+                HybridLdEvalLongBoolKernel<EvalOp>
+                    <<<GridBlocksFor(bcnt), kBlockThreads, 0, stream>>>(
+                        bcnt, d_beids, d_boffs, d_blens, d_bdec, args, mreq_lit,
+                        b_eres.As<uint8_t>());
+                return HipFail(hipGetLastError()) ? TENZZA_STRING_ERR_KERNEL_LAUNCH
+                                                  : TENZZA_STRING_OK;
+            },
+            total_long);
         if (lrc != TENZZA_STRING_OK) return lrc;
-        if (lbatch.count > 0u) {
-            HybridLdEvalLongBoolKernel<EvalOp>
-                <<<GridBlocksFor(lbatch.count), kBlockThreads, 0, stream>>>(
-                    lbatch.count, lbatch.b_eids.As<uint32_t>(), lbatch.b_offs.As<uint64_t>(),
-                    lbatch.b_lens.As<uint64_t>(), lbatch.b_dec.As<uint8_t>(), args, req_lit,
-                    b_eres.As<uint8_t>());
+        if (total_long > 0u) {
             const uint32_t zero_err = 0u;
             if (HipFail(hipMemcpyAsync(d_flags + 1, &zero_err, sizeof(uint32_t),
                                        hipMemcpyHostToDevice, stream))) {
@@ -1227,7 +1316,7 @@ inline int32_t RunHybridVNativeVarcharHost(
     const HybridSegSlice *d_ld_fb_uncomp = nullptr;
     const HybridSegSlice *d_ld_fb_fsst = nullptr;
     unsigned long long h_etotal[2]{0ULL, 0ULL};
-    HybridLongFsstBatch lbatch_vc(device_id);
+    HybridLongFsstIndex lidx_vc(device_id);
     struct MetaPod {
         uint32_t flags[2];
         unsigned long long total_bytes;
@@ -1269,19 +1358,25 @@ inline int32_t RunHybridVNativeVarcharHost(
                                         hipMemcpyDeviceToHost, stream)) &&
                 !HipFail(hipStreamSynchronize(stream))) {
                 if (h_etotal[1] > 0ULL && plan.ld_has_dict_fsst) {
-                    const int32_t lrc = PrepareHybridLdLongFsstBatchHost<uint8_t>(
+                    const int32_t lrc = CollectHybridLdLongIndexHost<uint8_t>(
                         src, plan, b_eerr.As<uint8_t>(), kHybridErrFsstLong, device_id, stream,
-                        lbatch_vc);
+                        lidx_vc);
                     if (lrc != TENZZA_STRING_OK) return lrc;
-                    if (lbatch_vc.count > 0u) {
-                        HybridLdMeasureLongVarcharKernel<EvalOp>
-                            <<<GridBlocksFor(lbatch_vc.count), kBlockThreads, 0, stream>>>(
-                                lbatch_vc.count, lbatch_vc.b_eids.As<uint32_t>(),
-                                lbatch_vc.b_offs.As<uint64_t>(), lbatch_vc.b_lens.As<uint64_t>(),
-                                lbatch_vc.b_dec.As<uint8_t>(), args, b_elen.As<uint32_t>(),
-                                b_eerr.As<uint8_t>(), b_etotal.As<unsigned long long>());
-                        if (HipFail(hipGetLastError()) ||
-                            HipFail(hipMemcpyAsync(h_etotal, b_etotal.ptr,
+                    if (lidx_vc.count > 0u) {
+                        const int32_t mrc = ForEachHybridLdLongBatchHost(
+                            src, plan, lidx_vc, stream,
+                            [&](uint32_t bcnt, const uint32_t *d_beids, const uint64_t *d_boffs,
+                                const uint64_t *d_blens, const uint8_t *d_bdec) -> int32_t {
+                                HybridLdMeasureLongVarcharKernel<EvalOp>
+                                    <<<GridBlocksFor(bcnt), kBlockThreads, 0, stream>>>(
+                                        bcnt, d_beids, d_boffs, d_blens, d_bdec, args,
+                                        b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
+                                        b_etotal.As<unsigned long long>());
+                                return HipFail(hipGetLastError()) ? TENZZA_STRING_ERR_KERNEL_LAUNCH
+                                                                  : TENZZA_STRING_OK;
+                            });
+                        if (mrc != TENZZA_STRING_OK) return mrc;
+                        if (HipFail(hipMemcpyAsync(h_etotal, b_etotal.ptr,
                                                    sizeof(unsigned long long),
                                                    hipMemcpyDeviceToHost, stream)) ||
                             HipFail(hipStreamSynchronize(stream))) {
@@ -1308,14 +1403,22 @@ inline int32_t RunHybridVNativeVarcharHost(
                                     static_cast<uint32_t>(plan.h_ld.size()), n_ent, args,
                                     b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
                                     b_ebytes.As<uint8_t>());
-                            if (lbatch_vc.count > 0u) {
-                                HybridLdWriteLongVarcharKernel<EvalOp>
-                                    <<<GridBlocksFor(lbatch_vc.count), kBlockThreads, 0, stream>>>(
-                                        lbatch_vc.count, lbatch_vc.b_eids.As<uint32_t>(),
-                                        lbatch_vc.b_offs.As<uint64_t>(),
-                                        lbatch_vc.b_lens.As<uint64_t>(),
-                                        lbatch_vc.b_dec.As<uint8_t>(), args, b_eerr.As<uint8_t>(),
-                                        b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                            if (lidx_vc.count > 0u) {
+                                const int32_t wrc = ForEachHybridLdLongBatchHost(
+                                    src, plan, lidx_vc, stream,
+                                    [&](uint32_t bcnt, const uint32_t *d_beids,
+                                        const uint64_t *d_boffs, const uint64_t *d_blens,
+                                        const uint8_t *d_bdec) -> int32_t {
+                                        HybridLdWriteLongVarcharKernel<EvalOp>
+                                            <<<GridBlocksFor(bcnt), kBlockThreads, 0, stream>>>(
+                                                bcnt, d_beids, d_boffs, d_blens, d_bdec, args,
+                                                b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                                                b_ebytes.As<uint8_t>());
+                                        return HipFail(hipGetLastError())
+                                                   ? TENZZA_STRING_ERR_KERNEL_LAUNCH
+                                                   : TENZZA_STRING_OK;
+                                    });
+                                if (wrc != TENZZA_STRING_OK) return wrc;
                             }
                         } else {
                             HybridLdWriteVarcharKernel<EvalOp, false>

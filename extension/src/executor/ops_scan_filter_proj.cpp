@@ -17,6 +17,7 @@
 #include "executor/morsel_executor.hpp"
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/ops_chunked_filter_proj.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_scan_limit.hpp"
@@ -749,7 +750,37 @@ DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node) {
     DeviceColumn pred;
     bool handled_by_cost_ordered = false;
 
+    // Fast 2-column VARCHAR_NATIVE_REF comparison (`colA <cmp> colB`) directly to bitmask
+    // with zero flat decompression (works in both Default and DS=1).
     {
+        DeviceBuffer direct_vcmp_bits;
+        if (TryEvalDirect2ColVarcharCmpBitmaskOnGpu(state, input, *active_preds,
+                                                    direct_vcmp_bits)) {
+            handled_by_cost_ordered = true;
+            if (input.has_filter_bitmask) {
+                combined_bits = IntersectBitmasksOnGpu(input.filter_bitmask, direct_vcmp_bits,
+                                                       input.row_count, state.device_id);
+                state.RecordKernelLaunch(1ULL);
+            } else {
+                combined_bits = std::move(direct_vcmp_bits);
+            }
+            have_combined_bits = true;
+            const bool try_popcnt_first =
+                (any_store_ref || any_varchar_ref) && input.row_count >= 262144ULL;
+            if (!try_popcnt_first ||
+                !TryCountBitmaskSetBitsOnGpu(state, combined_bits, input.row_count, surviving)) {
+                d_row_ids.Allocate(input.row_count * sizeof(uint32_t), state.device_id);
+                CheckPrimStatus(papi.select_nonzero(nullptr, combined_bits.As<uint64_t>(),
+                                                    input.row_count, d_row_ids.As<uint32_t>(),
+                                                    &surviving, state.device_id),
+                                "ExecuteFilterNode:select_nonzero_direct_vcmp");
+                state.RecordKernelLaunch(1ULL);
+                have_row_ids = true;
+            }
+        }
+    }
+
+    if (!handled_by_cost_ordered) {
         std::vector<uint64_t> col_est_bytes(input.columns.size(), 0ULL);
         for (size_t c = 0u; c < input.columns.size(); ++c) {
             const DeviceColumn &col = input.columns[c];
@@ -824,6 +855,7 @@ DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node) {
 
     if (!handled_by_cost_ordered) {
         DeviceBuffer direct_empty_bits;
+        DeviceBuffer chunked_filter_bits;
         if (TryEvalSingleVNativeEmptyPredListToBitmask(state, input, *active_preds,
                                                        direct_empty_bits)) {
             if (input.has_filter_bitmask) {
@@ -846,8 +878,30 @@ DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node) {
                 state.RecordKernelLaunch(1ULL);
                 have_row_ids = true;
             }
+        } else if (TryEvalChunkedVarcharFilterToBitmask(state, input, *active_preds,
+                                                        chunked_filter_bits)) {
+            combined_bits = std::move(chunked_filter_bits);
+            have_combined_bits = true;
+            const bool try_popcnt_first =
+                (any_store_ref || any_varchar_ref) && input.row_count >= 262144ULL;
+            if (!try_popcnt_first ||
+                !TryCountBitmaskSetBitsOnGpu(state, combined_bits, input.row_count, surviving)) {
+                d_row_ids.Allocate(input.row_count * sizeof(uint32_t), state.device_id);
+                CheckPrimStatus(papi.select_nonzero(nullptr, combined_bits.As<uint64_t>(),
+                                                    input.row_count, d_row_ids.As<uint32_t>(),
+                                                    &surviving, state.device_id),
+                                "ExecuteFilterNode:select_nonzero_chunked_filter");
+                state.RecordKernelLaunch(1ULL);
+                have_row_ids = true;
+            }
         } else {
-            if (input.has_filter_bitmask) {
+            const bool single_utf8_like =
+                (active_preds->size() == 1u && (*active_preds)[0] != nullptr);
+            if (single_utf8_like &&
+                TryEvalUtf8WildcardLikeOnGpu(state, input, *(*active_preds)[0],
+                                             ExprLoweringSite::WHERE_FILTER, pred)) {
+                // Evaluated directly via UTF-8 codepoint-aware wildcard matcher.
+            } else if (input.has_filter_bitmask) {
                 try {
                     pred = EvaluateConjunctionOnGpu(state, input, *active_preds,
                                                     ExprLoweringSite::WHERE_FILTER);
@@ -1490,7 +1544,7 @@ DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNo
             if (have_surv) {
                 const bool under_35pct = (surv * 100ULL < input.row_count * 35ULL);
                 if (has_computed_varchar) {
-                    if (surv <= 16777216ULL && under_35pct) {
+                    if (surv <= 33554432ULL && under_35pct) {
                         need_compact = true;
                     }
                 } else if (has_computed_fixed) {
@@ -1617,8 +1671,15 @@ DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNo
                 }
             }
             const size_t out_idx = out.columns.size();
-            out.columns.push_back(
-                EvaluateExprOnGpu(state, input, e, ExprLoweringSite::PROJECTION));
+            DeviceColumn fast_proj_col;
+            if (TryEvalDirect2ColVarcharCmpOnGpu(state, input, e, fast_proj_col) ||
+                TryEvalUtf8WildcardLikeOnGpu(state, input, e, ExprLoweringSite::PROJECTION,
+                                             fast_proj_col)) {
+                out.columns.push_back(std::move(fast_proj_col));
+            } else {
+                out.columns.push_back(
+                    EvaluateExprOnGpu(state, input, e, ExprLoweringSite::PROJECTION));
+            }
             if (cse_ok) {
                 cse_cache[&e] = out_idx;
                 if (state.dag_cte_cache != nullptr && plan_table_scope != 0ULL &&

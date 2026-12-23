@@ -9,6 +9,7 @@
 #include "planner/func_alias_canonical.hpp"
 #include "planner/regexp_literal.hpp"
 #include "executor/expr_eval_r7_math_fmt.hpp"
+#include "executor/expr_eval_r8_ops.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "executor/chunked_varchar_ops.hpp"
@@ -702,17 +703,26 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
                         ": materialized flat VARCHAR output exceeds 32-bit offset limit");
                 }
                 if (crc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
-                    if ((op_code == TENZZA_STR_OP_LOWER_UTF8_BMP ||
-                         op_code == TENZZA_STR_OP_UPPER_UTF8_BMP) &&
-                        GetStringUnicodeCase2PassFn() != nullptr &&
-                        TryEvalUnicodeCase2PassOnGpu(
-                            state, src_col, (op_code == TENZZA_STR_OP_UPPER_UTF8_BMP), out_ltype,
-                            out_col)) {
-                        return true;
+                    if (op_code == TENZZA_STR_OP_LOWER_UTF8_BMP ||
+                        op_code == TENZZA_STR_OP_UPPER_UTF8_BMP) {
+                        if (GetStringUnicodeCase2PassFn() != nullptr) {
+                            DeviceTable dummy;
+                            dummy.row_count = src_col.row_count;
+                            dummy.device_id = state.device_id;
+                            const DeviceTable *act = r8_ops::GetActiveFilterMaskTable();
+                            const DeviceTable &mask_tbl =
+                                (act != nullptr && act->row_count == src_col.row_count) ? *act : dummy;
+                            if (r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(
+                                    state, mask_tbl, src_col,
+                                    (op_code == TENZZA_STR_OP_UPPER_UTF8_BMP), out_ltype, out_col)) {
+                                return true;
+                            }
+                        }
+                        return HandleExtendedOpUnsupportedOrThrow(
+                            state, op_name,
+                            "input contains characters or options outside native GPU string support");
                     }
-                    return HandleExtendedOpUnsupportedOrThrow(
-                        state, op_name,
-                        "input contains characters or options outside native GPU string support");
+                    // For LEFT/RIGHT/TRIM_CHARS, fall through cleanly to standard compressed/flat path.
                 }
             }
         }
@@ -765,11 +775,18 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
         if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
             if ((op_code == TENZZA_STR_OP_LOWER_UTF8_BMP ||
                  op_code == TENZZA_STR_OP_UPPER_UTF8_BMP) &&
-                GetStringUnicodeCase2PassFn() != nullptr &&
-                TryEvalUnicodeCase2PassOnGpu(
-                    state, src_col, (op_code == TENZZA_STR_OP_UPPER_UTF8_BMP), out_ltype,
-                    out_col)) {
-                return true;
+                GetStringUnicodeCase2PassFn() != nullptr) {
+                DeviceTable dummy;
+                dummy.row_count = src_col.row_count;
+                dummy.device_id = state.device_id;
+                const DeviceTable *act = r8_ops::GetActiveFilterMaskTable();
+                const DeviceTable &mask_tbl =
+                    (act != nullptr && act->row_count == src_col.row_count) ? *act : dummy;
+                if (r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(
+                        state, mask_tbl, src_col, (op_code == TENZZA_STR_OP_UPPER_UTF8_BMP),
+                        out_ltype, out_col)) {
+                    return true;
+                }
             }
             return HandleExtendedOpUnsupportedOrThrow(
                 state, op_name,
@@ -1678,6 +1695,9 @@ bool TryEvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
             TryEvalRegexNfaOnGpu(state, input, fn, site, out_col)) {
             return true;
         }
+        if (r8_ops::TryEvalUniRegexFallbackOnGpu(state, input, fn, site, out_col)) {
+            return true;
+        }
         return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(), re_err);
     }
 
@@ -1701,6 +1721,9 @@ bool TryEvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
         if (GetStringRegexNfaEvalFn() != nullptr &&
             TryEvalRegexNfaOnGpu(state, input, fn, site, out_col)) {
+            return true;
+        }
+        if (r8_ops::TryEvalUniRegexFallbackOnGpu(state, input, fn, site, out_col)) {
             return true;
         }
         return HandleExtendedOpUnsupportedOrThrow(
@@ -2031,8 +2054,13 @@ bool TryEvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable
     if (!ValidateGeneralRegexpReplace(pat, rew, opts, fail_reason)) return false;
 
     DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-    return TryRunGeneralRegexpReplaceSliceOnGpu(state, src, pat, rew, opts, 0ULL, 0ULL,
-                                                fn.return_type, out_col);
+    if (TryRunGeneralRegexpReplaceSliceOnGpu(state, src, pat, rew, opts, 0ULL, 0ULL,
+                                             fn.return_type, out_col)) {
+        return true;
+    }
+    return r8_ops::TryRunUniRegexOnGpu(state, input, 3u, 0u, 0u, pat, opts, rew, src, nullptr,
+                                       fn.return_type, TENZZA_DTYPE_VARCHAR, "str.regex_unicode",
+                                       out_col);
 }
 
 bool TryEvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -2057,6 +2085,9 @@ bool TryEvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &in
         return true;
     }
     DeviceColumn src = EvaluateExprOnGpu(state, input, *spec.base_src, site);
+    if (spec.require_non_null_src && src.has_nulls) {
+        return false;
+    }
     if (spec.is_regexp_replace_len) {
         return TryRunGeneralRegexpReplaceLengthOnGpu(
             state, src, spec.arg0_store, spec.arg1_store, spec.rx_opts_store, spec.rx_is_bytes,
@@ -2148,6 +2179,9 @@ bool TryEvalFusedStringChainSliceOnGpu(ExecRuntimeState &state, const DeviceTabl
         return TryRunGeneralRegexpReplaceLengthOnGpu(
             state, base_table.columns[src_col_idx], spec.arg0_store, spec.arg1_store,
             spec.rx_opts_store, spec.rx_is_bytes, row_offset, row_count, fn.return_type, out_col);
+    }
+    if (spec.require_non_null_src && base_table.columns[src_col_idx].has_nulls) {
+        return false;
     }
     spec.desc.slice_row_offset = row_offset;
     spec.desc.slice_row_count = row_count;

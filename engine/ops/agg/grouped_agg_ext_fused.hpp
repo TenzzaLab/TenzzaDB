@@ -248,16 +248,18 @@ __global__ void ExtStdUngroupedFusedKernel(ExtStdChunkArgs chunk, const uint64_t
             }
             case TENZZA_AGG_OP_MIN: {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeSignPreservingOrderKey64(ad.val_col, r);
+                                             : EncodeTotalOrderKey64(ad.val_col, r);
+                const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, r);
                 if (r_d[k] == 0ULL || ok < r_a[k]) r_a[k] = ok;
-                ++r_d[k];
+                if (mm_tag > r_d[k]) r_d[k] = mm_tag;
                 break;
             }
             case TENZZA_AGG_OP_MAX: {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeSignPreservingOrderKey64(ad.val_col, r);
+                                             : EncodeTotalOrderKey64(ad.val_col, r);
+                const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, r);
                 if (r_d[k] == 0ULL || ok > r_a[k]) r_a[k] = ok;
-                ++r_d[k];
+                if (mm_tag > r_d[k]) r_d[k] = mm_tag;
                 break;
             }
             default:
@@ -306,7 +308,11 @@ __global__ void ExtStdUngroupedFusedKernel(ExtStdChunkArgs chunk, const uint64_t
                     } else if (op == TENZZA_AGG_OP_MAX) {
                         if (s_d[tid] == 0ULL || s_a[tid + s] > s_a[tid]) s_a[tid] = s_a[tid + s];
                     }
-                    s_d[tid] += oc;
+                    if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
+                        if (oc > s_d[tid]) s_d[tid] = oc;
+                    } else {
+                        s_d[tid] += oc;
+                    }
                 }
             }
             __syncthreads();
@@ -323,10 +329,10 @@ __global__ void ExtStdUngroupedFusedKernel(ExtStdChunkArgs chunk, const uint64_t
                 AtomicAddU64(&p.u64_b[0], s_d[0]);
             } else if (op == TENZZA_AGG_OP_MIN) {
                 AtomicMinU64(&p.u64_a[0], s_a[0]);
-                AtomicAddU64(&p.u64_b[0], s_d[0]);
+                AtomicUpdateMinMaxTag(&p.u64_b[0], s_d[0]);
             } else if (op == TENZZA_AGG_OP_MAX) {
                 AtomicMaxU64(&p.u64_a[0], s_a[0]);
-                AtomicAddU64(&p.u64_b[0], s_d[0]);
+                AtomicUpdateMinMaxTag(&p.u64_b[0], s_d[0]);
             }
         }
         __syncthreads();
@@ -432,10 +438,7 @@ __device__ inline void ExtStdFlushRegRunToSlot(const GaggAggSet &aggs, SmemWord6
                 const uint64_t cur =
                     *reinterpret_cast<const volatile uint64_t *>(&s_pool[base + slot].u);
                 if (r_u0[a] < cur) AtomicMinU64(&s_pool[base + slot].u, r_u0[a]);
-                if (*reinterpret_cast<const volatile uint64_t *>(
-                        &s_pool[base + slot_stride + slot].u) == 0ULL) {
-                    AtomicAddU64(&s_pool[base + slot_stride + slot].u, 1ULL);
-                }
+                AtomicUpdateMinMaxTag(&s_pool[base + slot_stride + slot].u, r_u1[a]);
             }
             break;
         case TENZZA_AGG_OP_MAX:
@@ -443,10 +446,7 @@ __device__ inline void ExtStdFlushRegRunToSlot(const GaggAggSet &aggs, SmemWord6
                 const uint64_t cur =
                     *reinterpret_cast<const volatile uint64_t *>(&s_pool[base + slot].u);
                 if (r_u0[a] > cur) AtomicMaxU64(&s_pool[base + slot].u, r_u0[a]);
-                if (*reinterpret_cast<const volatile uint64_t *>(
-                        &s_pool[base + slot_stride + slot].u) == 0ULL) {
-                    AtomicAddU64(&s_pool[base + slot_stride + slot].u, 1ULL);
-                }
+                AtomicUpdateMinMaxTag(&s_pool[base + slot_stride + slot].u, r_u1[a]);
             }
             break;
         default:
@@ -480,17 +480,13 @@ __device__ inline void ExtStdFlushRegRunToGlobal(const GaggAggSet &aggs, const A
         case TENZZA_AGG_OP_MIN:
             if (r_u1[a] != 0ULL) {
                 AtomicMinU64(&p.u64_a[gid], r_u0[a]);
-                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gid]) == 0ULL) {
-                    AtomicAddU64(&p.u64_b[gid], 1ULL);
-                }
+                AtomicUpdateMinMaxTag(&p.u64_b[gid], r_u1[a]);
             }
             break;
         case TENZZA_AGG_OP_MAX:
             if (r_u1[a] != 0ULL) {
                 AtomicMaxU64(&p.u64_a[gid], r_u0[a]);
-                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gid]) == 0ULL) {
-                    AtomicAddU64(&p.u64_b[gid], 1ULL);
-                }
+                AtomicUpdateMinMaxTag(&p.u64_b[gid], r_u1[a]);
             }
             break;
         default:
@@ -536,16 +532,18 @@ __device__ inline void ExtStdAccumRowIntoRegs(const GaggAggSet &aggs, uint32_t r
         }
         case TENZZA_AGG_OP_MIN: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeSignPreservingOrderKey64(ad.val_col, row);
+                                         : EncodeTotalOrderKey64(ad.val_col, row);
+            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, row);
             if (r_u1[a] == 0ULL || ok < r_u0[a]) r_u0[a] = ok;
-            r_u1[a] = 1ULL;
+            if (mm_tag > r_u1[a]) r_u1[a] = mm_tag;
             break;
         }
         case TENZZA_AGG_OP_MAX: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeSignPreservingOrderKey64(ad.val_col, row);
+                                         : EncodeTotalOrderKey64(ad.val_col, row);
+            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, row);
             if (r_u1[a] == 0ULL || ok > r_u0[a]) r_u0[a] = ok;
-            r_u1[a] = 1ULL;
+            if (mm_tag > r_u1[a]) r_u1[a] = mm_tag;
             break;
         }
         default:
@@ -681,39 +679,37 @@ __global__ void ExtAccumStdMultiSmemKernel(GaggAggSet aggs, AggSoaSet soa,
                 }
                 case TENZZA_AGG_OP_MIN: {
                     uint64_t best = 0xFFFFFFFFFFFFFFFFULL;
-                    bool seen = false;
+                    uint64_t best_tag = 0ULL;
                     for (uint32_t rp = 0u; rp < num_reps; ++rp) {
                         const uint32_t sl = rp * ng + g;
-                        if (s_pool[base + total_slots + sl].u != 0ULL) {
+                        const uint64_t t = s_pool[base + total_slots + sl].u;
+                        if (t != 0ULL) {
                             const uint64_t v = s_pool[base + sl].u;
-                            if (!seen || v < best) best = v;
-                            seen = true;
+                            if (best_tag == 0ULL || v < best) best = v;
+                            if (t > best_tag) best_tag = t;
                         }
                     }
-                    if (seen) {
+                    if (best_tag != 0ULL) {
                         AtomicMinU64(&p.u64_a[g], best);
-                        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[g]) == 0ULL) {
-                            AtomicAddU64(&p.u64_b[g], 1ULL);
-                        }
+                        AtomicUpdateMinMaxTag(&p.u64_b[g], best_tag);
                     }
                     break;
                 }
                 case TENZZA_AGG_OP_MAX: {
                     uint64_t best = 0ULL;
-                    bool seen = false;
+                    uint64_t best_tag = 0ULL;
                     for (uint32_t rp = 0u; rp < num_reps; ++rp) {
                         const uint32_t sl = rp * ng + g;
-                        if (s_pool[base + total_slots + sl].u != 0ULL) {
+                        const uint64_t t = s_pool[base + total_slots + sl].u;
+                        if (t != 0ULL) {
                             const uint64_t v = s_pool[base + sl].u;
-                            if (!seen || v > best) best = v;
-                            seen = true;
+                            if (best_tag == 0ULL || v > best) best = v;
+                            if (t > best_tag) best_tag = t;
                         }
                     }
-                    if (seen) {
+                    if (best_tag != 0ULL) {
                         AtomicMaxU64(&p.u64_a[g], best);
-                        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[g]) == 0ULL) {
-                            AtomicAddU64(&p.u64_b[g], 1ULL);
-                        }
+                        AtomicUpdateMinMaxTag(&p.u64_b[g], best_tag);
                     }
                     break;
                 }

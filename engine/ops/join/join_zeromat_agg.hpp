@@ -81,6 +81,110 @@ __device__ inline uint64_t OrderKeyToScalar(uint8_t dt, uint64_t k) {
     if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::prim::CanonicalOrderKeyToDouble(k));
     return k;
 }
+
+__device__ __forceinline__ bool ZmIsFloatDType(uint8_t dt) {
+    return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
+}
+
+__device__ __forceinline__ uint64_t ZmCanonOrderKey(uint8_t dt, uint64_t k) {
+    if (dt == TENZZA_DTYPE_F32 && k == 0x7FFFFFFFULL) return 0x80000000ULL;
+    if (dt == TENZZA_DTYPE_F64 && k == 0x7FFFFFFFFFFFFFFFULL) return 0x8000000000000000ULL;
+    return k;
+}
+
+__device__ __forceinline__ bool ZmIsZeroOrderKey(uint8_t dt, uint64_t k) {
+    if (dt == TENZZA_DTYPE_F32) return k == 0x7FFFFFFFULL || k == 0x80000000ULL;
+    if (dt == TENZZA_DTYPE_F64) return k == 0x7FFFFFFFFFFFFFFFULL || k == 0x8000000000000000ULL;
+    return false;
+}
+
+__device__ __forceinline__ uint64_t ZmZeroOrderKeyFromTag(uint8_t dt, uint64_t tag) {
+    const bool is_neg0 = ((tag & 1ULL) != 0ULL);
+    if (dt == TENZZA_DTYPE_F32) return is_neg0 ? 0x7FFFFFFFULL : 0x80000000ULL;
+    return is_neg0 ? 0x7FFFFFFFFFFFFFFFULL : 0x8000000000000000ULL;
+}
+
+__device__ __forceinline__ uint64_t ZmMakeZeroTag(uint8_t dt, uint64_t sv, const int32_t *rids,
+                                                  uint32_t num_tables) {
+    bool is_zero = false;
+    bool is_neg0 = false;
+    if (dt == TENZZA_DTYPE_F32) {
+        const uint32_t b = static_cast<uint32_t>(sv);
+        is_zero = ((b & 0x7FFFFFFFu) == 0u);
+        is_neg0 = ((b & 0x80000000u) != 0u);
+    } else if (dt == TENZZA_DTYPE_F64) {
+        is_zero = ((sv & 0x7FFFFFFFFFFFFFFFULL) == 0ULL);
+        is_neg0 = ((sv & 0x8000000000000000ULL) != 0ULL);
+    }
+    if (!is_zero) return 0ULL;
+    const int32_t prow = (num_tables > 0u) ? rids[num_tables - 1u] : 0;
+    const int32_t brow = (num_tables > 1u) ? rids[0] : 0;
+    const uint64_t p_ord = (prow >= 0) ? static_cast<uint64_t>(prow) : 0x3FFFFFFFULL;
+    const uint64_t b_ord = (brow >= 0) ? (static_cast<uint64_t>(brow) & 0xFFFFFFULL) : 0xFFFFFFULL;
+    const uint64_t row_ord = (p_ord << 24u) | b_ord;
+    constexpr uint64_t kMaxOrd = 0x3FFFFFFFFFFFFFFFULL;
+    return ((kMaxOrd - (row_ord & kMaxOrd)) << 2u) | (is_neg0 ? 3ULL : 2ULL);
+}
+
+__device__ __forceinline__ void ZmCombineMinMaxLocal(bool is_min, uint8_t dt,
+                                                     uint64_t &dst_lo, uint64_t &dst_tag,
+                                                     uint64_t cand_lo, uint64_t cand_tag) {
+    if (cand_tag > dst_tag) dst_tag = cand_tag;
+    if (!ZmIsFloatDType(dt)) {
+        if (is_min ? (cand_lo < dst_lo) : (cand_lo > dst_lo)) dst_lo = cand_lo;
+        return;
+    }
+    const uint64_t ck = ZmCanonOrderKey(dt, cand_lo);
+    const uint64_t dk = ZmCanonOrderKey(dt, dst_lo);
+    if (is_min ? (ck < dk) : (ck > dk)) {
+        dst_lo = (ZmIsZeroOrderKey(dt, cand_lo) && dst_tag >= 2ULL)
+                     ? ZmZeroOrderKeyFromTag(dt, dst_tag)
+                     : cand_lo;
+    } else if (ck == dk && ZmIsZeroOrderKey(dt, dk) && dst_tag >= 2ULL) {
+        dst_lo = ZmZeroOrderKeyFromTag(dt, dst_tag);
+    }
+}
+
+__device__ __forceinline__ void ZmAtomicMergeMinMax(bool is_min, uint8_t dt,
+                                                    uint64_t *dst_lo_ptr, int64_t *dst_hi_ptr,
+                                                    uint64_t cand_lo, uint64_t cand_tag) {
+    if (!ZmIsFloatDType(dt)) {
+        if (is_min) AtomicExtremumU64<true>(dst_lo_ptr, cand_lo);
+        else AtomicExtremumU64<false>(dst_lo_ptr, cand_lo);
+        return;
+    }
+    auto *u_hi = reinterpret_cast<U64 *>(dst_hi_ptr);
+    uint64_t best_tag = static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_hi));
+    if (cand_tag > best_tag) {
+        atomicMax(u_hi, static_cast<U64>(cand_tag));
+        __threadfence();
+        best_tag = static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_hi));
+        if (cand_tag > best_tag) best_tag = cand_tag;
+    }
+    const uint64_t eff_cand =
+        (ZmIsZeroOrderKey(dt, cand_lo) && best_tag >= 2ULL)
+            ? ZmZeroOrderKeyFromTag(dt, best_tag)
+            : cand_lo;
+    const uint64_t ck = ZmCanonOrderKey(dt, eff_cand);
+    auto *u_lo = reinterpret_cast<U64 *>(dst_lo_ptr);
+    uint64_t cur = static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_lo));
+    for (;;) {
+        const uint64_t dk = ZmCanonOrderKey(dt, cur);
+        uint64_t want = cur;
+        if (is_min ? (ck < dk) : (ck > dk)) {
+            want = eff_cand;
+        } else if (ck == dk && ZmIsZeroOrderKey(dt, dk)) {
+            const uint64_t live_tag =
+                static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_hi));
+            if (live_tag >= 2ULL) want = ZmZeroOrderKeyFromTag(dt, live_tag);
+        }
+        if (want == cur) break;
+        const uint64_t prev = static_cast<uint64_t>(
+            atomicCAS(u_lo, static_cast<U64>(cur), static_cast<U64>(want)));
+        if (prev == cur) break;
+        cur = prev;
+    }
+}
 __device__ inline uint64_t HashStrSlice(const tenzza::expr::ExprStrSlice &sl) {
     uint64_t h = 0xCBF29CE484222325ULL;
     for (uint32_t i = 0u; i < sl.len; ++i) { h ^= sl.ptr[i]; h *= 0x100000001B3ULL; }
@@ -296,12 +400,12 @@ __device__ __forceinline__ void AccumZeroMatFastOne(const ZeroMatAggSpecDev &as,
         const double cur = tenzza::runtime::semantics::BitsToDouble(acc.val_lo);
         const double add = tenzza::expr::Scalar64ToDouble(as.in_dt, sv);
         acc.val_lo = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeF64(cur + add));
-    } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
-        const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
-        if (k < acc.val_lo) acc.val_lo = k;
-    } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
-        const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
-        if (k > acc.val_lo) acc.val_lo = k;
+    } else if (as.agg_op == TENZZA_AGG_OP_MIN || as.agg_op == TENZZA_AGG_OP_MAX) {
+        uint64_t dst_tag = static_cast<uint64_t>(acc.val_hi);
+        ZmCombineMinMaxLocal(as.agg_op == TENZZA_AGG_OP_MIN, as.in_dt, acc.val_lo, dst_tag,
+                             ScalarToMinMaxOrderKey(as.in_dt, sv),
+                             ZmMakeZeroTag(as.in_dt, sv, rids, 2u));
+        acc.val_hi = static_cast<int64_t>(dst_tag);
     }
 }
 
@@ -361,8 +465,11 @@ __device__ inline void AccumulateZeroMatRowToSlot(const ZeroMatAggCtxDev &c, con
                                      (tenzza::expr::IsSignedIntDType(as.in_dt) && static_cast<int64_t>(sv) < 0LL) ? -1LL : 0LL);
         } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
             AtomicAddF64(&ga[a].val_lo, tenzza::expr::Scalar64ToDouble(as.in_dt, sv));
-        } else if (as.agg_op == TENZZA_AGG_OP_MIN) AtomicExtremumU64<true>(&ga[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
-        else if (as.agg_op == TENZZA_AGG_OP_MAX) AtomicExtremumU64<false>(&ga[a].val_lo, ScalarToMinMaxOrderKey(as.in_dt, sv));
+        } else if (as.agg_op == TENZZA_AGG_OP_MIN || as.agg_op == TENZZA_AGG_OP_MAX) {
+            ZmAtomicMergeMinMax(as.agg_op == TENZZA_AGG_OP_MIN, as.in_dt, &ga[a].val_lo,
+                                &ga[a].val_hi, ScalarToMinMaxOrderKey(as.in_dt, sv),
+                                ZmMakeZeroTag(as.in_dt, sv, rids, c.num_tables));
+        }
     }
 }
 
@@ -389,12 +496,12 @@ __device__ inline void AccumulateZeroMatRowLocal(const ZeroMatAggCtxDev &c, cons
             const double cur = tenzza::runtime::semantics::BitsToDouble(reg_acc[a].val_lo);
             const double add = tenzza::expr::Scalar64ToDouble(as.in_dt, sv);
             reg_acc[a].val_lo = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeF64(cur + add));
-        } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
-            const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
-            if (k < reg_acc[a].val_lo) reg_acc[a].val_lo = k;
-        } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
-            const uint64_t k = ScalarToMinMaxOrderKey(as.in_dt, sv);
-            if (k > reg_acc[a].val_lo) reg_acc[a].val_lo = k;
+        } else if (as.agg_op == TENZZA_AGG_OP_MIN || as.agg_op == TENZZA_AGG_OP_MAX) {
+            uint64_t dst_tag = static_cast<uint64_t>(reg_acc[a].val_hi);
+            ZmCombineMinMaxLocal(as.agg_op == TENZZA_AGG_OP_MIN, as.in_dt, reg_acc[a].val_lo,
+                                 dst_tag, ScalarToMinMaxOrderKey(as.in_dt, sv),
+                                 ZmMakeZeroTag(as.in_dt, sv, rids, c.num_tables));
+            reg_acc[a].val_hi = static_cast<int64_t>(dst_tag);
         }
     }
 }
@@ -407,10 +514,9 @@ __device__ inline void MergeOneZeroMatSlotToGlobal(const ZeroMatAggSpecDev &as,
         AtomicAddSignedI128(&g.val_lo, &g.val_hi, s.val_lo, s.val_hi);
     } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
         AtomicAddF64(&g.val_lo, tenzza::runtime::semantics::BitsToDouble(s.val_lo));
-    } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
-        AtomicExtremumU64<true>(&g.val_lo, s.val_lo);
-    } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
-        AtomicExtremumU64<false>(&g.val_lo, s.val_lo);
+    } else if (as.agg_op == TENZZA_AGG_OP_MIN || as.agg_op == TENZZA_AGG_OP_MAX) {
+        ZmAtomicMergeMinMax(as.agg_op == TENZZA_AGG_OP_MIN, as.in_dt, &g.val_lo, &g.val_hi,
+                            s.val_lo, static_cast<uint64_t>(s.val_hi));
     }
 }
 
@@ -583,20 +689,32 @@ struct ZeroMatBlockPreAgg {
                 } else {
                     const bool is_min = (as.agg_op == TENZZA_AGG_OP_MIN);
                     s_red_lo[tid] = reg_acc[a].val_lo;
-                    s_red_hi[tid] = (reg_acc[a].count > 0ULL) ? 1LL : 0LL;
+                    s_red_hi[tid] = (reg_acc[a].count > 0ULL)
+                                        ? ((reg_acc[a].val_hi != 0LL) ? reg_acc[a].val_hi : 1LL)
+                                        : 0LL;
                     __syncthreads();
                     for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
                         if (tid < st && s_red_hi[tid + st] != 0LL) {
-                            if (s_red_hi[tid] == 0LL ||
-                                (is_min ? (s_red_lo[tid + st] < s_red_lo[tid]) : (s_red_lo[tid + st] > s_red_lo[tid]))) {
+                            const uint64_t oth_raw = static_cast<uint64_t>(s_red_hi[tid + st]);
+                            const uint64_t oth_tag = (oth_raw >= 2ULL) ? oth_raw : 0ULL;
+                            if (s_red_hi[tid] == 0LL) {
                                 s_red_lo[tid] = s_red_lo[tid + st];
-                                s_red_hi[tid] = 1LL;
+                                s_red_hi[tid] = s_red_hi[tid + st];
+                            } else {
+                                const uint64_t cur_raw = static_cast<uint64_t>(s_red_hi[tid]);
+                                uint64_t cur_tag = (cur_raw >= 2ULL) ? cur_raw : 0ULL;
+                                ZmCombineMinMaxLocal(is_min, as.in_dt, s_red_lo[tid], cur_tag,
+                                                     s_red_lo[tid + st], oth_tag);
+                                s_red_hi[tid] = static_cast<int64_t>((cur_tag >= 2ULL) ? cur_tag : 1ULL);
                             }
                         }
                         __syncthreads();
                     }
                     if (tid == 0u && s_red_hi[0] != 0LL) {
-                        ZeroMatAggSlot merged{s_red_lo[0], 0LL, tot_cnt};
+                        const uint64_t fraw = static_cast<uint64_t>(s_red_hi[0]);
+                        ZeroMatAggSlot merged{s_red_lo[0],
+                                              (fraw >= 2ULL) ? static_cast<int64_t>(fraw) : 0LL,
+                                              tot_cnt};
                         MergeOneZeroMatSlotToGlobal(as, merged, c.states[a]);
                     }
                     __syncthreads();

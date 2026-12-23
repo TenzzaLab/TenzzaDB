@@ -1597,6 +1597,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     uint32_t local_null = 0u;
     uint32_t local_parse_err = 0u;
     uint32_t local_unsup = 0u;
+    uint32_t local_fsst_ovf = 0u;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
@@ -1629,10 +1630,11 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                     uint32_t plen = sp.len;
                     bool dec_ok = (plen > 0u);
                     bool row_unsup = false;
+                    bool row_fsst_ovf = false;
                     if (dec_ok && sp.is_fsst != 0u) {
                         dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, preserve_ws,
                                                       dec_buf, sizeof(dec_buf), plen);
-                        if (!dec_ok) row_unsup = true;
+                        if (!dec_ok) row_fsst_ovf = true;
                         p = dec_buf;
                     }
                     bool ok = false;
@@ -1667,8 +1669,9 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                         vf = 1u;
                     } else {
                         local_null = 1u;
+                        if (row_fsst_ovf) local_fsst_ovf = 1u;
                         if (row_unsup) local_unsup = 1u;
-                        if (strict_mode != 0u) local_parse_err = 1u;
+                        if (strict_mode != 0u && !row_fsst_ovf) local_parse_err = 1u;
                     }
                 }
             }
@@ -1676,7 +1679,8 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
         PackBlockValidBits(s_valid, vf, block_row, row_count, dst_valid);
     }
     if (local_null != 0u) atomicOr(&d_flags[0], 1u);
-    const uint32_t err_mask = (local_parse_err != 0u ? 1u : 0u) | (local_unsup != 0u ? 2u : 0u);
+    const uint32_t err_mask = (local_parse_err != 0u ? 1u : 0u) | (local_unsup != 0u ? 2u : 0u) |
+                              (local_fsst_ovf != 0u ? 4u : 0u);
     if (err_mask != 0u) atomicOr(&d_flags[1], err_mask);
 }
 
@@ -2347,7 +2351,7 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     dst_out->row_count = rows;
     dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;
     dst_out->_reserved_m2 = static_cast<uint64_t>(h_flags[1]);
-    if ((h_flags[1] & 2u) != 0u || (strict_mode != 0u && (h_flags[1] & 1u) != 0u)) {
+    if ((h_flags[1] & (2u | 4u)) != 0u || (strict_mode != 0u && (h_flags[1] & 1u) != 0u)) {
         return TENZZA_EXPR_ERR_UNSUPPORTED;
     }
     return TENZZA_EXPR_OK;

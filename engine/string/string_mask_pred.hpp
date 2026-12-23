@@ -803,9 +803,18 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
                 nv, d_det, static_cast<uint32_t>(dict_et.size()), d_ops, d_epred);
         }
         if (!dict_fsst_et.empty()) {
-            DictFsstEntryMultiPredKernel<<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0,
-                                           stream>>>(
-                nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), d_ops, d_epred);
+            if (num_ops == 1u && hps[0].dev.has_wildcard == 0u) {
+                const SliceParamsDev empty_sp{};
+                DictFsstEntryKernel<kModePred, false>
+                    <<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), op_kinds[0],
+                        hps[0].dev, empty_sp, d_epred, nullptr, nullptr, nullptr, nullptr,
+                        nullptr);
+            } else {
+                DictFsstEntryMultiPredKernel<<<TileGrid(dict_fsst_et.size()), kBlockThreads, 0,
+                                               stream>>>(
+                    nv, d_dfet, static_cast<uint32_t>(dict_fsst_et.size()), d_ops, d_epred);
+            }
         }
     }
 

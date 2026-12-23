@@ -545,69 +545,100 @@ __device__ __forceinline__ bool IsValidUtf8BytesDev(const uint8_t *p, uint32_t l
     return true;
 }
 
-__device__ __forceinline__ bool MeasureEncodeRowDev(const uint8_t *p, uint32_t len, uint8_t mode,
-                                                    uint32_t &out_len) {
+constexpr uint32_t kEncFlagInvalidUtf8Url = 8u;
+constexpr uint32_t kEncFlagInvalidUtf8Decode = 16u;
+
+__device__ __forceinline__ bool FeedUtf8ByteDev(uint8_t b, uint32_t &need, uint8_t &lead) {
+    if (need == 0u) {
+        if (b < 0x80u) return true;
+        if (b >= 0xC2u && b <= 0xDFu) { need = 1u; lead = b; return true; }
+        if (b >= 0xE0u && b <= 0xEFu) { need = 2u; lead = b; return true; }
+        if (b >= 0xF0u && b <= 0xF4u) { need = 3u; lead = b; return true; }
+        return false;
+    }
+    if ((b & 0xC0u) != 0x80u) return false;
+    if (lead != 0u) {
+        if (lead == 0xE0u && b < 0xA0u) return false;
+        if (lead == 0xEDu && b >= 0xA0u) return false;
+        if (lead == 0xF0u && b < 0x90u) return false;
+        if (lead == 0xF4u && b >= 0x90u) return false;
+        lead = 0u;
+    }
+    --need;
+    return true;
+}
+
+__device__ __forceinline__ uint32_t MeasureEncodeRowDev(const uint8_t *p, uint32_t len, uint8_t mode,
+                                                        uint32_t &out_len) {
+    // Returns 0 on OK, or error flag bit (kDynFlagRangeErr / kEncFlagInvalidUtf8Url / kEncFlagInvalidUtf8Decode).
     out_len = 0u;
     if (mode == TENZZA_STR_DYN_HEX) {
-        if (len > (kMaxU32 >> 1u)) return false;
+        if (len > (kMaxU32 >> 1u)) return kDynFlagRangeErr;
         out_len = len << 1u;
-        return true;
+        return 0u;
     }
     if (mode == TENZZA_STR_DYN_UNHEX) {
-        // DuckDB from_hex/unhex: optional odd leading nibble? No, even length required or odd padded:
-        // Wait: DuckDB unhex allows odd length (prepends 0) -> (len + 1) / 2! Validate all hex chars!
         for (uint32_t i = 0u; i < len; ++i) {
-            if (HexNibDev(p[i]) < 0) return false;
+            if (HexNibDev(p[i]) < 0) return kDynFlagRangeErr;
         }
         out_len = (len + 1u) >> 1u;
-        return true;
+        return 0u;
     }
     if (mode == TENZZA_STR_DYN_BASE64_ENC) {
-        if (len == 0u) return true;
+        if (len == 0u) return 0u;
         const uint64_t enc = ((static_cast<uint64_t>(len) + 2ULL) / 3ULL) * 4ULL;
-        if (enc > kMaxU32) return false;
+        if (enc > kMaxU32) return kDynFlagRangeErr;
         out_len = static_cast<uint32_t>(enc);
-        return true;
+        return 0u;
     }
     if (mode == TENZZA_STR_DYN_BASE64_DEC) {
-        if (len == 0u) return true;
-        if ((len & 3u) != 0u) return false;
+        if (len == 0u) return 0u;
+        if ((len & 3u) != 0u) return kDynFlagRangeErr;
         uint32_t pad = 0u;
         if (p[len - 1u] == '=') ++pad;
         if (len >= 2u && p[len - 2u] == '=') ++pad;
         for (uint32_t i = 0u; i < len - pad; ++i) {
-            if (Base64ValDev(p[i]) < 0) return false;
+            if (Base64ValDev(p[i]) < 0) return kDynFlagRangeErr;
         }
         out_len = (len >> 2u) * 3u - pad;
-        return true;
+        return 0u;
     }
     if (mode == TENZZA_STR_DYN_URL_ENCODE) {
         uint64_t n = 0ULL;
         for (uint32_t i = 0u; i < len; ++i) n += IsUrlUnreservedDev(p[i]) ? 1ULL : 3ULL;
-        if (n > kMaxU32) return false;
+        if (n > kMaxU32) return kDynFlagRangeErr;
         out_len = static_cast<uint32_t>(n);
-        return true;
+        return 0u;
     }
     if (mode == TENZZA_STR_DYN_URL_DECODE) {
+        // DuckDB 1.3.0 url_decode: incomplete/non-hex '%' passes through verbatim; decoded output
+        // must be valid UTF-8 (else InvalidInputException "decoded value is invalid UTF8").
         uint32_t n = 0u;
+        uint32_t utf8_need = 0u;
+        uint8_t utf8_lead = 0u;
         for (uint32_t i = 0u; i < len; ++i) {
-            if (p[i] == '%') {
-                if (i + 2u >= len || HexNibDev(p[i + 1u]) < 0 || HexNibDev(p[i + 2u]) < 0) {
-                    return false;
+            uint8_t db = p[i];
+            if (db == '%' && i + 2u < len) {
+                const int32_t hi = HexNibDev(p[i + 1u]);
+                const int32_t lo = HexNibDev(p[i + 2u]);
+                if (hi >= 0 && lo >= 0) {
+                    db = static_cast<uint8_t>((hi << 4) | lo);
+                    i += 2u;
                 }
-                i += 2u;
             }
+            if (!FeedUtf8ByteDev(db, utf8_need, utf8_lead)) return kEncFlagInvalidUtf8Url;
             ++n;
         }
+        if (utf8_need != 0u) return kEncFlagInvalidUtf8Url;
         out_len = n;
-        return true;
+        return 0u;
     }
     if (mode == TENZZA_STR_DYN_DECODE_UTF8) {
-        if (!IsValidUtf8BytesDev(p, len)) return false;
+        if (!IsValidUtf8BytesDev(p, len)) return kEncFlagInvalidUtf8Decode;
         out_len = len;
-        return true;
+        return 0u;
     }
-    return false;
+    return kDynFlagRangeErr;
 }
 
 __device__ __forceinline__ void WriteEncodeRowDev(const uint8_t *p, uint32_t len, uint8_t mode,
@@ -695,12 +726,16 @@ __device__ __forceinline__ void WriteEncodeRowDev(const uint8_t *p, uint32_t len
     if (mode == TENZZA_STR_DYN_URL_DECODE) {
         uint32_t o = 0u;
         for (uint32_t i = 0u; i < len; ++i) {
-            if (p[i] == '%') {
-                dst[o++] = static_cast<uint8_t>((HexNibDev(p[i + 1u]) << 4) | HexNibDev(p[i + 2u]));
-                i += 2u;
-            } else {
-                dst[o++] = p[i];
+            if (p[i] == '%' && i + 2u < len) {
+                const int32_t hi = HexNibDev(p[i + 1u]);
+                const int32_t lo = HexNibDev(p[i + 2u]);
+                if (hi >= 0 && lo >= 0) {
+                    dst[o++] = static_cast<uint8_t>((hi << 4) | lo);
+                    i += 2u;
+                    continue;
+                }
             }
+            dst[o++] = p[i];
         }
         return;
     }
@@ -747,8 +782,9 @@ __global__ void StringEncodeMeasureKernel(ExtStrInputDev src, uint8_t mode,
                 if (!DecodeRawOrFsstToBufDev(sp, SrcFsst ? sbuf : nullptr,
                                              SrcFsst ? kFsstStackBufBytes : 0u, ptr, slen)) {
                     l_err |= kExtFlagUnsup;
-                } else if (!MeasureEncodeRowDev(ptr, slen, mode, out_len)) {
-                    l_err |= kDynFlagRangeErr;
+                } else {
+                    const uint32_t merr = MeasureEncodeRowDev(ptr, slen, mode, out_len);
+                    if (merr != 0u) l_err |= merr;
                 }
             }
             d_row_len[row] = out_len;
@@ -1284,6 +1320,14 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
+    if ((hm->flags[1] & kEncFlagInvalidUtf8Decode) != 0u) {
+        dst_out->has_nulls = 6u;
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    }
+    if ((hm->flags[1] & kEncFlagInvalidUtf8Url) != 0u) {
+        dst_out->has_nulls = 5u;
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if ((hm->flags[1] & kDynFlagRangeErr) != 0u) {
         dst_out->has_nulls = 2u;
         return TENZZA_STRING_ERR_INVALID_ARG;

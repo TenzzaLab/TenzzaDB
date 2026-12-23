@@ -13,6 +13,7 @@
 #include "executor/fragment_executor.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_fusion_boundary_planner.hpp"
+#include "planner/gpu_post_optimizer_cse.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 #include "abi/primitives_loader.hpp"
@@ -2225,10 +2226,12 @@ void CollapseTrivialStackedProjections(unique_ptr<LogicalOperator> &op, uint32_t
                         inner.expressions[s]->Cast<BoundFunctionExpression>();
                     const std::string fn_l = StringUtil::Lower(bf.function.name);
                     if ((fn_l == "string_split" || fn_l == "str_split" ||
-                         fn_l == "string_to_array" || fn_l == "split") &&
-                        bf.children.size() == 2u && bf.children[0] && bf.children[1] &&
-                        bf.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-                        bf.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+                         fn_l == "string_to_array" || fn_l == "split" ||
+                         fn_l == "string_split_regex" || fn_l == "str_split_regex" ||
+                         fn_l == "regexp_split_to_array" || fn_l == "regexp_extract_all" ||
+                         fn_l == "parse_path") &&
+                        !bf.children.empty() && bf.children[0] &&
+                        bf.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
                         allow_dup = true;
                     }
                 }
@@ -2306,12 +2309,15 @@ void RunGpuPostOptimizer(ClientContext &context,
     FoldSmallChunkGetMarkSemiToInExpr(plan, local_stats.small_in_joins_folded, root_became_filter,
                                       0);
 
-    // Pass 1.7: Selectively inline CSE-hoisted UHUGEINT->BIT->VARCHAR wrappers (from DuckDB
-    // md5_number_lower/upper macros) into parent PROJECTION so no BIT type lingers in child plans.
+    // Pass 1.7: Selectively inline CSE-hoisted BIT / UHUGEINT->BIT->VARCHAR wrappers (from
+    // md5_number_lower/upper) and zero-mat LIST(VARCHAR) producers (string_split, regex split,
+    // regexp_extract_all, parse_path) across PROJECTION / AGGREGATE / FILTER / ORDER_BY / TOP_N.
+    gpu_cse_detail::InlineGpuCseHoistedExprs(plan, 0);
     InlineHoistedUhugeintBitCastWrappers(plan, 0);
 
     // Pass 1.75: Collapse safe stacked PROJECTION chains so GPU pipeline fusion stays intact.
     CollapseTrivialStackedProjections(plan, local_stats.projections_collapsed, 0);
+    gpu_cse_detail::InlineGpuCseHoistedExprs(plan, 0);
 
     // Pass 2: GPU-cost-guided join reordering (place smaller/cheaper build side on RHS).
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(device_id);

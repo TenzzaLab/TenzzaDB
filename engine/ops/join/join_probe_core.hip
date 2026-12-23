@@ -163,11 +163,67 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
                                           const SmallVarcharBuildFilter *d_svf_or_null,
                                           int32_t *d_dict_head, uint32_t *d_dict_snext,
                                           uint64_t *d_dict_h64) {
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    __shared__ uint32_t s_same_seg;
+    __shared__ uint32_t s_seg_idx;
+    __shared__ uint32_t s_seg_pfx;
+    __shared__ uint32_t s_loaded_fsst_seg;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_same_seg = 0u;
+        s_seg_idx = 0u;
+        s_seg_pfx = 0u;
+        s_loaded_fsst_seg = 0xFFFFFFFFu;
+    }
+    __syncthreads();
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     const JoinKeyColumnDevice &bcol = d_bkeys[0];
     const JoinKeyColumnDevice &pcol = d_pkeys[0];
-    for (uint64_t e64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; e64 < dict_len;
-         e64 += stride) {
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * blockDim.x; base < dict_len;
+         base += stride) {
+        if (dict_mode == 4u) {
+            const auto &vn = pcol.str.flex.vn;
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t lo = 0u, hi = vn.num_segs;
+                const uint32_t e0 = static_cast<uint32_t>(base);
+                while (lo + 1u < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (d_ld_prefix[mid] <= e0) lo = mid;
+                    else hi = mid;
+                }
+                const uint32_t end_e =
+                    (static_cast<uint64_t>(dict_len) - base < static_cast<uint64_t>(blockDim.x))
+                        ? dict_len
+                        : static_cast<uint32_t>(base + blockDim.x);
+                if (end_e <= d_ld_prefix[lo + 1u]) {
+                    s_same_seg = 1u;
+                    s_seg_idx = lo;
+                    s_seg_pfx = d_ld_prefix[lo];
+                } else {
+                    s_same_seg = 0u;
+                }
+            }
+            __syncthreads();
+            if (s_same_seg != 0u) {
+                const auto &seg0 = vn.d_segs[s_seg_idx];
+                if (seg0.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg0.has_symtable != 0u &&
+                    seg0.fsst_seg_id != 0xFFFFFFFFu && seg0.fsst_seg_id != s_loaded_fsst_seg &&
+                    vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr) {
+                    const uint64_t fbase = static_cast<uint64_t>(seg0.fsst_seg_id) * 256ULL;
+                    if (tid < 256u) {
+                        s_sym[tid] = vn.d_fsst_syms[fbase + tid];
+                        s_slen[tid] = vn.d_fsst_slens[fbase + tid];
+                    }
+                    __syncthreads();
+                    if (tid == 0u) s_loaded_fsst_seg = seg0.fsst_seg_id;
+                    __syncthreads();
+                }
+            }
+        }
+        const uint64_t e64 = base + tid;
+        if (e64 >= dict_len) continue;
         const uint32_t e = static_cast<uint32_t>(e64);
         const uint8_t *ep = nullptr;
         uint32_t elen = 0u;
@@ -197,14 +253,21 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
             dlen = elen;
         } else if (dict_mode == 4u) {
             const auto &vn = pcol.str.flex.vn;
-            uint32_t lo = 0u, hi = vn.num_segs;
-            while (lo + 1u < hi) {
-                const uint32_t mid = lo + ((hi - lo) >> 1u);
-                if (d_ld_prefix[mid] <= e) lo = mid;
-                else hi = mid;
+            uint32_t lo = 0u;
+            uint32_t code = 0u;
+            if (s_same_seg != 0u) {
+                lo = s_seg_idx;
+                code = e - s_seg_pfx;
+            } else {
+                uint32_t hi = vn.num_segs;
+                while (lo + 1u < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (d_ld_prefix[mid] <= e) lo = mid;
+                    else hi = mid;
+                }
+                code = e - d_ld_prefix[lo];
             }
             const auto &seg = vn.d_segs[lo];
-            const uint32_t code = e - d_ld_prefix[lo];
             if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
                 e_null = true;
             } else {
@@ -220,9 +283,11 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
                     if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
                         elen > 0u && ep != nullptr && vn.d_fsst_syms != nullptr &&
                         vn.d_fsst_slens != nullptr) {
+                        const bool use_smem =
+                            (s_same_seg != 0u && s_loaded_fsst_seg == seg.fsst_seg_id);
                         const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                        esym = vn.d_fsst_syms + fbase;
-                        eslen = vn.d_fsst_slens + fbase;
+                        esym = use_smem ? s_sym : (vn.d_fsst_syms + fbase);
+                        eslen = use_smem ? s_slen : (vn.d_fsst_slens + fbase);
                         e_fsst = true;
                         dlen = tenzza::tl::FsstMeasureLen(ep, 0u, elen, eslen);
                     } else {
@@ -1316,7 +1381,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
             uint32_t *d_ld_pfx = nullptr;
             if (dict_pp_mode == 4u) {
                 const auto &vn = hp[0].str.flex.vn;
-                const uint32_t max_pp_entries = 33554432u;
+                const uint32_t max_pp_entries = 50331648u;
                 d_ld_pfx = fb.Alloc<uint32_t>(static_cast<size_t>(vn.num_segs) + 1u);
                 auto *d_tot = fb.Alloc<uint32_t>(1u);
                 if (d_ld_pfx && d_tot) {
@@ -1452,31 +1517,36 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                    IsFixed64JoinKeyDType(hb[0].dtype) && hb[0].dtype == hp[0].dtype &&
                    (plan->join_kind == TENZZA_JOIN_INNER || plan->join_kind == TENZZA_JOIN_LEFT)) {
             const JoinFixedKeyView bkey0 = MakeJoinFixedKeyView(hb[0]), pkey0 = MakeJoinFixedKeyView(hp[0]);
-            const uint32_t fast_pgrid = std::min<uint32_t>(GridFor(prows), std::max<uint32_t>(1u, core_prof.multiprocessor_count * 8u));
+            const uint32_t super_blocks = static_cast<uint32_t>((prows + 2047ULL) / 2048ULL);
+            const uint32_t fast_pgrid = std::min<uint32_t>(std::max<uint32_t>(1u, super_blocks), std::max<uint32_t>(1u, core_prof.multiprocessor_count * 8u));
             LaunchCoreProbeFastPairs(use_smem, dir_bkt, fast_pgrid, ht_smem_bytes, st, pm, bkey0,
                                      pkey0);
         } else if (dedup_build) {
+            const uint32_t pg_eff = (!za.enabled && !bitmask_out && prows <= 2048ULL) ? 1u : pg;
             if (use_smem) {
                 if (za.enabled) CoreProbeKernel<true, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
                 else if (bitmask_out) CoreProbeKernel<true, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
-                else CoreProbeKernel<true, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+                else CoreProbeKernel<true, false, true, false, false><<<pg_eff, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
             } else {
                 if (za.enabled) CoreProbeKernel<false, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
                 else if (bitmask_out) CoreProbeKernel<false, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
-                else CoreProbeKernel<false, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+                else CoreProbeKernel<false, false, true, false, false><<<pg_eff, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
             }
         } else if (use_smem && dir_bkt) {
+            const uint32_t pg_eff = (!za.enabled && !bitmask_out && prows <= 2048ULL) ? 1u : pg;
             if (za.enabled) CoreProbeKernel<true, true, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
             else if (bitmask_out) CoreProbeKernel<true, true, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
-            else CoreProbeKernel<true, true, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else CoreProbeKernel<true, true, false, false, false><<<pg_eff, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
         } else if (use_smem) {
+            const uint32_t pg_eff = (!za.enabled && !bitmask_out && prows <= 2048ULL) ? 1u : pg;
             if (za.enabled) CoreProbeKernel<true, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
             else if (bitmask_out) CoreProbeKernel<true, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
-            else CoreProbeKernel<true, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else CoreProbeKernel<true, false, false, false, false><<<pg_eff, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
         } else {
+            const uint32_t pg_eff = (!za.enabled && !bitmask_out && prows <= 2048ULL) ? 1u : pg;
             if (za.enabled) CoreProbeKernel<false, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
             else if (bitmask_out) CoreProbeKernel<false, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
-            else CoreProbeKernel<false, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else CoreProbeKernel<false, false, false, false, false><<<pg_eff, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
         }
     } else {
         const int32_t j3rc = ExecuteCoreJ3Partitioned(

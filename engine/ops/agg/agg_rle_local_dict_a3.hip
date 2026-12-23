@@ -144,10 +144,10 @@ __global__ void A3RleWeightedAggKernel(GaggAggSet aggs, const uint32_t *d_run_le
                     } else if (IsRowIdMinMaxCol(ad.val_col)) {
                         AtomicMinMaxRowId(&p.row_id[gid], vr, ad.val_col, is_min);
                     } else {
-                        const uint64_t ok = EncodeSignPreservingOrderKey64(ad.val_col, vr);
+                        const uint64_t ok = EncodeTotalOrderKey64(ad.val_col, vr);
                         if (is_min) AtomicMinU64(&p.u64_a[gid], ok);
                         else AtomicMaxU64(&p.u64_a[gid], ok);
-                        AtomicAddU64(&p.u64_b[gid], static_cast<uint64_t>(w));
+                        AtomicUpdateMinMaxTag(&p.u64_b[gid], EncodeMinMaxRowTag(ad.val_col, vr));
                     }
                     break;
                 }

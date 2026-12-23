@@ -84,7 +84,7 @@ __global__ void HybridLdEvalLongBoolKernel(uint32_t num_long,
                                            const uint64_t *__restrict__ d_long_offs,
                                            const uint64_t *__restrict__ d_long_lens,
                                            const uint8_t *__restrict__ d_long_dec,
-                                           typename EvalOp::HostArgs args, RegexReqLit req_lit,
+                                           typename EvalOp::HostArgs args, RegexMultiReqLit mreq_lit,
                                            uint8_t *__restrict__ d_entry_res) {
     __shared__ typename EvalOp::Shared s_op;
     EvalOp::LoadShared(args, s_op);
@@ -99,7 +99,8 @@ __global__ void HybridLdEvalLongBoolKernel(uint32_t num_long,
         const uint32_t dl = static_cast<uint32_t>(dl64);
         const uint8_t *dec = d_long_dec + d_long_offs[i];
         bool u = false;
-        const bool hit = ContainsReqLitDev(dec, dl, req_lit) && EvalOp::EvalBool(s_op, dec, dl, u);
+        const bool hit =
+            ContainsAnyReqLitDev(dec, dl, mreq_lit) && EvalOp::EvalBool(s_op, dec, dl, u);
         d_entry_res[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
     }
 }
@@ -264,6 +265,295 @@ inline int32_t PrepareHybridLdLongFsstBatchHost(const ExtStrInputDev &src,
         batch_out.b_offs.As<uint64_t>(), batch_out.b_dec.As<uint8_t>());
     if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     batch_out.count = h_cnt;
+    return TENZZA_STRING_OK;
+}
+
+// Evaluates all long DICT_FSST entries (sentinels in `d_arr`) in bounded <= 128 MiB batches
+// so high-selectivity patterns over wide URLs never exceed scratch budget or fall back.
+template <typename SentinelT, typename EvalBatchFn>
+inline int32_t RunHybridLdLongBatchedHost(const ExtStrInputDev &src, const HybridSegPlanHost &plan,
+                                          const SentinelT *d_arr, SentinelT sentinel,
+                                          int32_t device_id, hipStream_t stream,
+                                          EvalBatchFn eval_batch_fn, uint32_t &total_long_out) {
+    total_long_out = 0u;
+    if (plan.ld_total_entries == 0u || plan.h_ld.empty()) return TENZZA_STRING_OK;
+    ScopedDeviceBuf b_cnt(device_id), b_eids(device_id), b_lens(device_id), b_offs(device_id),
+        b_scan(device_id), b_dec(device_id);
+    if (!b_cnt.Alloc(8u) || HipFail(hipMemsetAsync(b_cnt.ptr, 0, 8u, stream))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    auto *d_cnt = b_cnt.As<uint32_t>();
+    HybridLdCountLongEntriesKernel<SentinelT>
+        <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+            d_arr, plan.ld_total_entries, sentinel, d_cnt);
+    uint32_t h_cnt = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(&h_cnt, d_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    if (h_cnt == 0u) return TENZZA_STRING_OK;
+    total_long_out = h_cnt;
+
+    if (!b_eids.Alloc(static_cast<uint64_t>(h_cnt) * sizeof(uint32_t)) ||
+        !b_lens.Alloc(static_cast<uint64_t>(h_cnt) * sizeof(uint64_t)) ||
+        !b_offs.Alloc((static_cast<uint64_t>(h_cnt) + 1ULL) * sizeof(uint64_t))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    if (HipFail(hipMemsetAsync(d_cnt + 1, 0, sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(b_offs.ptr, 0, sizeof(uint64_t), stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    HybridLdCollectLongEntriesKernel<SentinelT>
+        <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+            src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+            static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, d_arr, sentinel, h_cnt,
+            d_cnt + 1, b_eids.As<uint32_t>(), b_lens.As<uint64_t>());
+    size_t scan_bytes = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(
+            nullptr, scan_bytes, b_lens.As<uint64_t>(), b_offs.As<uint64_t>() + 1,
+            static_cast<size_t>(h_cnt), stream)) ||
+        !b_scan.Alloc(scan_bytes) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(
+            b_scan.ptr, scan_bytes, b_lens.As<uint64_t>(), b_offs.As<uint64_t>() + 1,
+            static_cast<size_t>(h_cnt), stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    uint64_t h_total_dec = 0ULL;
+    if (HipFail(hipMemcpyAsync(&h_total_dec, b_offs.As<uint64_t>() + h_cnt, sizeof(uint64_t),
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    constexpr uint64_t kMaxLongBatchBytes = 128ULL << 20;
+    if (h_total_dec <= kMaxLongBatchBytes) {
+        if (h_total_dec > 0ULL && !b_dec.Alloc(h_total_dec)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        HybridLdDecompressLongEntriesKernel<<<GridBlocksFor(h_cnt), kBlockThreads, 0, stream>>>(
+            src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+            static_cast<uint32_t>(plan.h_ld.size()), h_cnt, b_eids.As<uint32_t>(),
+            b_offs.As<uint64_t>(), b_dec.As<uint8_t>());
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        return eval_batch_fn(h_cnt, b_eids.As<uint32_t>(), b_offs.As<uint64_t>(),
+                             b_lens.As<uint64_t>(), b_dec.As<uint8_t>());
+    }
+
+    // Large total long bytes: partition greedily into <= 128 MiB slices on host.
+    std::vector<uint64_t> h_lens(h_cnt, 0ULL);
+    if (HipFail(hipMemcpyAsync(h_lens.data(), b_lens.ptr,
+                               static_cast<size_t>(h_cnt) * sizeof(uint64_t),
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    struct SliceSpan { uint32_t lo, hi; uint64_t bytes; };
+    std::vector<SliceSpan> slices;
+    uint64_t max_slice_bytes = 0ULL;
+    uint32_t cur = 0u;
+    while (cur < h_cnt) {
+        uint32_t end = cur;
+        uint64_t acc = 0ULL;
+        while (end < h_cnt) {
+            const uint64_t bl = h_lens[end];
+            if (bl > (256ULL << 20)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+            if (end > cur && acc + bl > kMaxLongBatchBytes) break;
+            acc += bl;
+            ++end;
+        }
+        slices.push_back(SliceSpan{cur, end, acc});
+        if (acc > max_slice_bytes) max_slice_bytes = acc;
+        cur = end;
+    }
+    if (max_slice_bytes > 0ULL && !b_dec.Alloc(max_slice_bytes)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    std::vector<uint64_t> rel_offs;
+    for (const SliceSpan &sl : slices) {
+        const uint32_t bcnt = sl.hi - sl.lo;
+        rel_offs.resize(static_cast<size_t>(bcnt) + 1u);
+        uint64_t acc = 0ULL;
+        for (uint32_t i = 0u; i < bcnt; ++i) {
+            rel_offs[i] = acc;
+            acc += h_lens[sl.lo + i];
+        }
+        rel_offs[bcnt] = acc;
+        if (HipFail(hipMemcpyAsync(b_offs.ptr, rel_offs.data(),
+                                   rel_offs.size() * sizeof(uint64_t),
+                                   hipMemcpyHostToDevice, stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        const uint32_t *sub_eids = b_eids.As<uint32_t>() + sl.lo;
+        const uint64_t *sub_lens = b_lens.As<uint64_t>() + sl.lo;
+        HybridLdDecompressLongEntriesKernel<<<GridBlocksFor(bcnt), kBlockThreads, 0, stream>>>(
+            src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+            static_cast<uint32_t>(plan.h_ld.size()), bcnt, sub_eids,
+            b_offs.As<uint64_t>(), b_dec.As<uint8_t>());
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        const int32_t erc = eval_batch_fn(bcnt, sub_eids, b_offs.As<uint64_t>(), sub_lens,
+                                          b_dec.As<uint8_t>());
+        if (erc != TENZZA_STRING_OK) return erc;
+    }
+    return TENZZA_STRING_OK;
+}
+
+struct HybridLongFsstSliceSpan {
+    uint32_t lo = 0u;
+    uint32_t hi = 0u;
+    uint64_t bytes = 0ULL;
+};
+
+struct HybridLongFsstIndex {
+    uint32_t count = 0u;
+    bool cached_single = false;
+    ScopedDeviceBuf b_eids;
+    ScopedDeviceBuf b_lens;
+    ScopedDeviceBuf b_offs;
+    ScopedDeviceBuf b_dec;
+    std::vector<uint64_t> h_lens;
+    std::vector<HybridLongFsstSliceSpan> slices;
+    explicit HybridLongFsstIndex(int32_t dev_id = 0)
+        : b_eids(dev_id), b_lens(dev_id), b_offs(dev_id), b_dec(dev_id) {}
+};
+
+template <typename SentinelT>
+inline int32_t CollectHybridLdLongIndexHost(const ExtStrInputDev &src,
+                                            const HybridSegPlanHost &plan,
+                                            const SentinelT *d_arr, SentinelT sentinel,
+                                            int32_t device_id, hipStream_t stream,
+                                            HybridLongFsstIndex &idx_out) {
+    idx_out = HybridLongFsstIndex(device_id);
+    if (plan.ld_total_entries == 0u || plan.h_ld.empty()) return TENZZA_STRING_OK;
+    ScopedDeviceBuf b_cnt(device_id), b_scan(device_id);
+    if (!b_cnt.Alloc(8u) || HipFail(hipMemsetAsync(b_cnt.ptr, 0, 8u, stream))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    auto *d_cnt = b_cnt.As<uint32_t>();
+    HybridLdCountLongEntriesKernel<SentinelT>
+        <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+            d_arr, plan.ld_total_entries, sentinel, d_cnt);
+    uint32_t h_cnt = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(&h_cnt, d_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    if (h_cnt == 0u) return TENZZA_STRING_OK;
+
+    if (!idx_out.b_eids.Alloc(static_cast<uint64_t>(h_cnt) * sizeof(uint32_t)) ||
+        !idx_out.b_lens.Alloc(static_cast<uint64_t>(h_cnt) * sizeof(uint64_t)) ||
+        !idx_out.b_offs.Alloc((static_cast<uint64_t>(h_cnt) + 1ULL) * sizeof(uint64_t))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    if (HipFail(hipMemsetAsync(d_cnt + 1, 0, sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(idx_out.b_offs.ptr, 0, sizeof(uint64_t), stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    HybridLdCollectLongEntriesKernel<SentinelT>
+        <<<GridBlocksFor(plan.ld_total_entries), kBlockThreads, 0, stream>>>(
+            src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+            static_cast<uint32_t>(plan.h_ld.size()), plan.ld_total_entries, d_arr, sentinel, h_cnt,
+            d_cnt + 1, idx_out.b_eids.As<uint32_t>(), idx_out.b_lens.As<uint64_t>());
+    size_t scan_bytes = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(
+            nullptr, scan_bytes, idx_out.b_lens.As<uint64_t>(), idx_out.b_offs.As<uint64_t>() + 1,
+            static_cast<size_t>(h_cnt), stream)) ||
+        !b_scan.Alloc(scan_bytes) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(
+            b_scan.ptr, scan_bytes, idx_out.b_lens.As<uint64_t>(),
+            idx_out.b_offs.As<uint64_t>() + 1, static_cast<size_t>(h_cnt), stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    uint64_t h_total_dec = 0ULL;
+    if (HipFail(hipMemcpyAsync(&h_total_dec, idx_out.b_offs.As<uint64_t>() + h_cnt,
+                               sizeof(uint64_t), hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    idx_out.count = h_cnt;
+
+    constexpr uint64_t kMaxLongBatchBytes = 128ULL << 20;
+    if (h_total_dec <= kMaxLongBatchBytes) {
+        if (h_total_dec > 0ULL && !idx_out.b_dec.Alloc(h_total_dec)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        HybridLdDecompressLongEntriesKernel<<<GridBlocksFor(h_cnt), kBlockThreads, 0, stream>>>(
+            src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+            static_cast<uint32_t>(plan.h_ld.size()), h_cnt, idx_out.b_eids.As<uint32_t>(),
+            idx_out.b_offs.As<uint64_t>(), idx_out.b_dec.As<uint8_t>());
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        idx_out.cached_single = true;
+        return TENZZA_STRING_OK;
+    }
+
+    idx_out.h_lens.assign(h_cnt, 0ULL);
+    if (HipFail(hipMemcpyAsync(idx_out.h_lens.data(), idx_out.b_lens.ptr,
+                               static_cast<size_t>(h_cnt) * sizeof(uint64_t),
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    uint64_t max_slice_bytes = 0ULL;
+    uint32_t cur = 0u;
+    while (cur < h_cnt) {
+        uint32_t end = cur;
+        uint64_t acc = 0ULL;
+        while (end < h_cnt) {
+            const uint64_t bl = idx_out.h_lens[end];
+            if (bl > (256ULL << 20)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+            if (end > cur && acc + bl > kMaxLongBatchBytes) break;
+            acc += bl;
+            ++end;
+        }
+        idx_out.slices.push_back(HybridLongFsstSliceSpan{cur, end, acc});
+        if (acc > max_slice_bytes) max_slice_bytes = acc;
+        cur = end;
+    }
+    if (max_slice_bytes > 0ULL && !idx_out.b_dec.Alloc(max_slice_bytes)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    return TENZZA_STRING_OK;
+}
+
+template <typename EvalBatchFn>
+inline int32_t ForEachHybridLdLongBatchHost(const ExtStrInputDev &src,
+                                            const HybridSegPlanHost &plan,
+                                            HybridLongFsstIndex &idx, hipStream_t stream,
+                                            EvalBatchFn eval_batch_fn) {
+    if (idx.count == 0u) return TENZZA_STRING_OK;
+    if (idx.cached_single) {
+        return eval_batch_fn(idx.count, idx.b_eids.As<uint32_t>(), idx.b_offs.As<uint64_t>(),
+                             idx.b_lens.As<uint64_t>(), idx.b_dec.As<uint8_t>());
+    }
+    std::vector<uint64_t> rel_offs;
+    for (const HybridLongFsstSliceSpan &sl : idx.slices) {
+        const uint32_t bcnt = sl.hi - sl.lo;
+        rel_offs.resize(static_cast<size_t>(bcnt) + 1u);
+        uint64_t acc = 0ULL;
+        for (uint32_t i = 0u; i < bcnt; ++i) {
+            rel_offs[i] = acc;
+            acc += idx.h_lens[sl.lo + i];
+        }
+        rel_offs[bcnt] = acc;
+        if (HipFail(hipMemcpyAsync(idx.b_offs.ptr, rel_offs.data(),
+                                   rel_offs.size() * sizeof(uint64_t), hipMemcpyHostToDevice,
+                                   stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        const uint32_t *sub_eids = idx.b_eids.As<uint32_t>() + sl.lo;
+        const uint64_t *sub_lens = idx.b_lens.As<uint64_t>() + sl.lo;
+        HybridLdDecompressLongEntriesKernel<<<GridBlocksFor(bcnt), kBlockThreads, 0, stream>>>(
+            src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
+            static_cast<uint32_t>(plan.h_ld.size()), bcnt, sub_eids,
+            idx.b_offs.As<uint64_t>(), idx.b_dec.As<uint8_t>());
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        const int32_t erc = eval_batch_fn(bcnt, sub_eids, idx.b_offs.As<uint64_t>(), sub_lens,
+                                          idx.b_dec.As<uint8_t>());
+        if (erc != TENZZA_STRING_OK) return erc;
+    }
     return TENZZA_STRING_OK;
 }
 

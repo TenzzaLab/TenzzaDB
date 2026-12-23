@@ -1513,4 +1513,87 @@ __host__ __device__ inline void DecodeTotalOrderKey64(void *dst, int32_t dtype, 
     }
 }
 
+// Canonical float zero order keys + deterministic first-seen zero-row tag for MIN/MAX u64_b/u3:
+//   0ULL = empty (all-NULL group)
+//   1ULL = valid non-zero seen
+//   ((kMinMaxZeroRowMax - (row & kMinMaxZeroRowMax)) << 2u) | (is_neg0 ? 3ULL : 2ULL)
+//        = +/-0.0 seen at `row` (larger tag == smaller row_id -> max/AtomicMax picks first-seen).
+constexpr uint64_t kMinMaxZeroRowMax = 0x3FFFFFFFFFFFFFFFULL;
+constexpr uint64_t kCanonZeroF32Key = 0x80000000ULL;
+constexpr uint64_t kCanonZeroF64Key = 0x8000000000000000ULL;
+
+__host__ __device__ __forceinline__ bool IsFloatKeyDType(int32_t dtype) {
+    return dtype == TENZZA_DTYPE_F32 || dtype == TENZZA_DTYPE_F64;
+}
+
+__host__ __device__ __forceinline__ bool KeysHaveFloatDType(const GaggKeySet &keys) {
+    for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+        if (IsFloatKeyDType(keys.cols[k].dtype)) return true;
+    }
+    return false;
+}
+
+__host__ __device__ __forceinline__ uint64_t MakeMinMaxZeroTag(uint64_t row_id, bool is_neg_zero) {
+    const uint64_t inv = kMinMaxZeroRowMax - (row_id & kMinMaxZeroRowMax);
+    return (inv << 2u) | (is_neg_zero ? 3ULL : 2ULL);
+}
+
+__host__ __device__ __forceinline__ uint64_t EncodeMinMaxRowTagFixed(const GaggDeviceCol &col,
+                                                                     uint64_t row) {
+    if (col.dtype == TENZZA_DTYPE_F32) {
+        const uint32_t bits = tenzza::runtime::semantics::FloatToBits(
+            static_cast<const float *>(col.data)[row]);
+        if ((bits & 0x7FFFFFFFu) == 0u) {
+            return MakeMinMaxZeroTag(row, (bits & 0x80000000u) != 0u);
+        }
+    } else if (col.dtype == TENZZA_DTYPE_F64) {
+        const uint64_t bits = tenzza::runtime::semantics::DoubleToBits(
+            static_cast<const double *>(col.data)[row]);
+        if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
+            return MakeMinMaxZeroTag(row, (bits & 0x8000000000000000ULL) != 0ULL);
+        }
+    }
+    return 1ULL;
+}
+
+__host__ __device__ __forceinline__ uint64_t EncodeMinMaxRowTag(const GaggDeviceCol &col,
+                                                                uint64_t row) {
+    if (col.val_transform != TENZZA_AGG_VAL_IDENTITY) return 1ULL;
+    return EncodeMinMaxRowTagFixed(col, row);
+}
+
+__host__ __device__ __forceinline__ uint64_t EncodeInlineScalarMinMaxTag(uint8_t dtype,
+                                                                         uint64_t raw,
+                                                                         uint64_t row) {
+    if (dtype == TENZZA_DTYPE_F32) {
+        const uint32_t bits = static_cast<uint32_t>(raw);
+        if ((bits & 0x7FFFFFFFu) == 0u) {
+            return MakeMinMaxZeroTag(row, (bits & 0x80000000u) != 0u);
+        }
+    } else if (dtype == TENZZA_DTYPE_F64) {
+        if ((raw & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
+            return MakeMinMaxZeroTag(row, (raw & 0x8000000000000000ULL) != 0ULL);
+        }
+    }
+    return 1ULL;
+}
+
+__host__ __device__ __forceinline__ void DecodeMinMaxOrderKey64(void *dst, int32_t dtype,
+                                                                uint64_t idx, uint64_t key,
+                                                                uint64_t tag) {
+    if (tag >= 2ULL && (tag & 1ULL) != 0ULL) {
+        if (dtype == TENZZA_DTYPE_F32 && key == kCanonZeroF32Key) {
+            static_cast<float *>(dst)[idx] =
+                tenzza::runtime::semantics::BitsToFloat(0x80000000u);
+            return;
+        }
+        if (dtype == TENZZA_DTYPE_F64 && key == kCanonZeroF64Key) {
+            static_cast<double *>(dst)[idx] =
+                tenzza::runtime::semantics::BitsToDouble(0x8000000000000000ULL);
+            return;
+        }
+    }
+    DecodeTotalOrderKey64(dst, dtype, idx, key);
+}
+
 } // namespace tenzza::agg

@@ -15,8 +15,10 @@
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "executor/ops_agg_partitioned_distinct.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_scan_limit.hpp"
+#include "executor/ops_distinct_limit_stream.hpp"
 #include "executor/ops_window_ext.hpp"
 #include "executor/ops_pruner_helpers.hpp"
 #include "executor/dag_cte_cache.hpp"
@@ -1992,6 +1994,9 @@ DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node)
         if (TryExecutePartitionedChunkedTopNOverAgg(state, node, part_topn_out)) {
             return part_topn_out;
         }
+        if (ops_detail::TryExecutePartitionedTopNOverDistinctAgg(state, node, part_topn_out)) {
+            return part_topn_out;
+        }
     }
     if (node.kind == ExecNodeKind::TOP_N && !has_fallback_child && !node.children.empty() &&
         node.children[0]) {
@@ -2140,6 +2145,9 @@ DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node) {
             }
         } catch (const FlatVarcharOverflowException &) {
             // Fall through cleanly to chunked aggregate execution followed by LIMIT slice.
+        }
+        if (TryExecuteEarlyStopDistinctLimit(state, node, fused_out)) {
+            return fused_out;
         }
         if (!state.disable_specializations && TryExecuteEarlyStopScanLimit(state, node, fused_out)) {
             return fused_out;

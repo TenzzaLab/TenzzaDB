@@ -1547,10 +1547,15 @@ DeviceTable ExecuteSetOpNode(ExecRuntimeState &state, const ExecNode &node) {
             }
         }
         if (ncols > TENZZA_WINDOW_MAX_KEYS) {
+            vector<LogicalType> concat_types;
+            concat_types.reserve(ncols);
+            for (size_t c = 0; c < ncols; ++c) {
+                concat_types.push_back(lk.columns[c].logical_type);
+            }
             std::vector<DeviceTable> parts;
             parts.push_back(std::move(lk));
             parts.push_back(std::move(rk));
-            auto all = ConcatDeviceTablesOnGpu(state, parts, node.output_types, node.output_bindings);
+            auto all = ConcatDeviceTablesOnGpu(state, parts, concat_types, node.output_bindings);
             DeviceTable codes;
             codes.row_count = cap;
             codes.device_id = state.device_id;

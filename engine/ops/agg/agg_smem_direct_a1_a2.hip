@@ -147,8 +147,8 @@ __global__ void DenseDirectSlotAggKernel(GaggDeviceCol key_col, GaggAggSet aggs,
         const uint32_t slot = DenseDirectKeySlot(key_col, r, min_ord, domain_size);
         const uint32_t r32 = static_cast<uint32_t>(r);
         if (use_smem_rep) {
-            if (*reinterpret_cast<const volatile uint32_t *>(&s_rep[slot]) == kEmptyRowId) {
-                (void)atomicCAS(&s_rep[slot], kEmptyRowId, r32);
+            if (r32 < *reinterpret_cast<const volatile uint32_t *>(&s_rep[slot])) {
+                atomicMin(&s_rep[slot], r32);
             }
         } else if (r32 < v_slot_rep[slot]) {
             atomicMin(&d_slot_rep[slot], r32);
@@ -276,10 +276,11 @@ __device__ inline void AccumulateRowToBlockPartial(const GaggAggSet &aggs,
                 AtomicMinMaxRowId(brow, row, ad.val_col, is_min);
             } else {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
+                                             : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+                const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
                 if (is_min) AtomicMinU64(&st.u0, ok);
                 else AtomicMaxU64(&st.u0, ok);
-                AtomicAddU64(&st.u3, 1ULL);
+                AtomicUpdateMinMaxTag(&st.u3, mm_tag);
             }
             break;
         }
@@ -327,6 +328,7 @@ __global__ void A2SmemHeavyHitterKernel(
 
     const uint32_t tid = threadIdx.x;
     const uint32_t na = aggs.num_aggs;
+    const bool track_min_rep = KeysHaveFloatDType(keys);
     const bool pure_cstar = (na == 1u && aggs.aggs[0].agg_op == TENZZA_AGG_OP_COUNT_STAR &&
                              aggs.aggs[0].has_filter == 0u);
     GaggPartialAggState *my_partials = d_block_partials +
@@ -421,6 +423,9 @@ __global__ void A2SmemHeavyHitterKernel(
                     const uint32_t ctag = static_cast<uint32_t>(cur >> 32u);
                     const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                     if (ctag == tag && FastKeyTuplesEqualWithCursor(keys, crow, r, seg_cur)) {
+                        if (track_min_rep && static_cast<uint32_t>(r) < crow) {
+                            AtomicMinEntryRowU64(&s_entries[sl], static_cast<uint32_t>(r));
+                        }
                         found_slot = sl;
                         break;
                     }
@@ -440,6 +445,9 @@ __global__ void A2SmemHeavyHitterKernel(
                     sl = s_lane_slot[leader];
                 }
                 if (sl != kEmptyRowId) {
+                    if (track_min_rep && coalesced_follower) {
+                        AtomicMinEntryRowU64(&s_entries[sl], static_cast<uint32_t>(r));
+                    }
                     if (pure_cstar) {
                         if (!coalesced_follower) {
                             uint64_t run_w = 1ULL;

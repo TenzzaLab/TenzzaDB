@@ -296,7 +296,8 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
                 AtomicMinMaxRowIdSmem(&s_pool[base + cslot].u, row, ad.val_col, is_min);
             } else {
                 const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                             : EncodeSignPreservingOrderKey64(ad.val_col, row);
+                                             : EncodeTotalOrderKey64(ad.val_col, row);
+                const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, row);
                 const uint64_t cur =
                     *reinterpret_cast<const volatile uint64_t *>(&s_pool[base + cslot].u);
                 if (is_min) {
@@ -304,10 +305,7 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
                 } else {
                     if (ok > cur) AtomicMaxU64(&s_pool[base + cslot].u, ok);
                 }
-                if (*reinterpret_cast<const volatile uint64_t *>(
-                        &s_pool[base + comb_slots + cslot].u) == 0ULL) {
-                    AtomicAddU64(&s_pool[base + comb_slots + cslot].u, 1ULL);
-                }
+                AtomicUpdateMinMaxTag(&s_pool[base + comb_slots + cslot].u, mm_tag);
             }
             break;
         }
@@ -419,9 +417,7 @@ __device__ inline bool SmemCombAccumulateRow(const GaggAggSet &aggs, const AggSo
                         const uint64_t ok = s_pool[base + cslot].u;
                         if (ad.agg_op == TENZZA_AGG_OP_MIN) AtomicMinU64(&p.u64_a[gid], ok);
                         else AtomicMaxU64(&p.u64_a[gid], ok);
-                        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gid]) == 0ULL) {
-                            AtomicAddU64(&p.u64_b[gid], 1ULL);
-                        }
+                        AtomicUpdateMinMaxTag(&p.u64_b[gid], cnt);
                     }
                 }
                 break;
@@ -975,7 +971,8 @@ __device__ inline void FusedMultiCombAccumDirectMask(
         case TENZZA_AGG_OP_MIN:
         case TENZZA_AGG_OP_MAX: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
+                                         : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
             uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
             uint64_t *cnt_ptr =
                 hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
@@ -985,9 +982,7 @@ __device__ inline void FusedMultiCombAccumDirectMask(
             } else {
                 if (ok > cur) AtomicMaxU64(val_ptr, ok);
             }
-            if (*reinterpret_cast<const volatile uint64_t *>(cnt_ptr) == 0ULL) {
-                AtomicAddU64(cnt_ptr, 1ULL);
-            }
+            AtomicUpdateMinMaxTag(cnt_ptr, mm_tag);
             break;
         }
         default:
@@ -999,7 +994,7 @@ __device__ inline void FusedMultiCombAccumDirectMask(
 template <uint32_t kCombSlots = kFusedMultiCombSlots>
 __device__ inline void FusedMultiCombAccumInlineScalar(
     const GaggAggDesc &ad, const AggSoaPtrs &p, uint8_t dtype, uint64_t raw, uint32_t cs,
-    SmemWord64 *s_pool, uint16_t agg_off, uint32_t slot) {
+    SmemWord64 *s_pool, uint16_t agg_off, uint32_t slot, uint64_t row = 0ULL) {
     const bool hit = (cs < kCombSlots);
     const uint32_t base = hit ? (static_cast<uint32_t>(agg_off) * kCombSlots) : 0u;
     switch (ad.agg_op) {
@@ -1065,7 +1060,8 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
         break;
     case TENZZA_AGG_OP_MIN:
     case TENZZA_AGG_OP_MAX: {
-        const uint64_t ok = EncodeInlineScalarSignPreservingOrderKey64(dtype, raw);
+        const uint64_t ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dtype, raw);
+        const uint64_t mm_tag = EncodeInlineScalarMinMaxTag(dtype, raw, row);
         uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
         uint64_t *cnt_ptr =
             hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
@@ -1075,9 +1071,7 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
         } else {
             if (ok > cur) AtomicMaxU64(val_ptr, ok);
         }
-        if (*reinterpret_cast<const volatile uint64_t *>(cnt_ptr) == 0ULL) {
-            AtomicAddU64(cnt_ptr, 1ULL);
-        }
+        AtomicUpdateMinMaxTag(cnt_ptr, mm_tag);
         break;
     }
     default:
@@ -1087,7 +1081,7 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
 
 __device__ inline void AccumulateInlineScalarToPartial(const GaggAggDesc &ad, uint8_t dtype,
                                                        uint64_t raw, GaggPartialAggState &acc,
-                                                       uint32_t *d_overflow) {
+                                                       uint32_t *d_overflow, uint64_t row = 0ULL) {
     switch (ad.agg_op) {
     case TENZZA_AGG_OP_COUNT:
         acc.u0 += 1ULL;
@@ -1127,9 +1121,10 @@ __device__ inline void AccumulateInlineScalarToPartial(const GaggAggDesc &ad, ui
     case TENZZA_AGG_OP_MIN:
     case TENZZA_AGG_OP_MAX: {
         const bool is_min = (ad.agg_op == TENZZA_AGG_OP_MIN);
-        const uint64_t ok = EncodeInlineScalarSignPreservingOrderKey64(dtype, raw);
+        const uint64_t ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dtype, raw);
+        const uint64_t mm_tag = EncodeInlineScalarMinMaxTag(dtype, raw, row);
         if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
-        acc.u3 += 1ULL;
+        if (mm_tag > acc.u3) acc.u3 = mm_tag;
         break;
     }
     case TENZZA_AGG_OP_VAR_SAMP:
@@ -1227,9 +1222,7 @@ __device__ inline void FusedMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
                 const uint64_t ok = s_pool[base + cs].u;
                 if (ad.agg_op == TENZZA_AGG_OP_MIN) AtomicMinU64(&p.u64_a[sl], ok);
                 else AtomicMaxU64(&p.u64_a[sl], ok);
-                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[sl]) == 0ULL) {
-                    AtomicAddU64(&p.u64_b[sl], 1ULL);
-                }
+                AtomicUpdateMinMaxTag(&p.u64_b[sl], cnt);
             }
             break;
         }

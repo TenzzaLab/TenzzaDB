@@ -25,7 +25,8 @@ DeviceTable ExecuteSortOrTopNNodeOnTable(ExecRuntimeState &state, const ExecNode
 // Returns true iff `expr` contains a computed VARCHAR-returning subexpression (function, cast,
 // case, or operator) referencing at least one column (and optionally requires a non-shrinking or
 // nested transform when `require_non_shrinking_or_nested` is true).
-bool ExprHasComputedVarcharTransform(const Expression &expr, bool require_non_shrinking_or_nested);
+bool ExprHasComputedVarcharTransform(const Expression &expr, bool require_non_shrinking_or_nested,
+                                     bool disable_specializations = false);
 
 // Proactively evaluates a fixed-width expression (e.g., BOOL predicate or integer length) over
 // a large table (>4M rows) containing a VARCHAR StoreRef column referenced by a computed VARCHAR
@@ -41,10 +42,11 @@ bool TryEvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &state, const DeviceT
                                           DeviceColumn &out_col);
 
 // Returns true iff an AGGREGATE node (plus peeled `proj_chain`) has a decomposable aggregate set
-// and a computed VARCHAR transform eligible for chunked execution.
+// and a computed VARCHAR transform (or any VARCHAR input under DS=1) eligible for chunked execution.
 bool IsAggregateEligibleForChunkedVarchar(const ExecNode &agg_node,
                                           const std::vector<const ExecNode *> &proj_chain,
-                                          bool require_non_shrinking_or_nested);
+                                          bool require_non_shrinking_or_nested,
+                                          bool disable_specializations = false);
 
 // Executes an AGGREGATE (ungrouped or grouped) + `proj_chain` over `base_table` in bounded row
 // chunks (<=4M rows, auto-halving on overflow) with rolling partial merge so peak temporary flat
@@ -61,6 +63,9 @@ bool TryExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &state, const ExecNode 
                                         const std::vector<const ExecNode *> &proj_chain,
                                         const DeviceTable &base_table,
                                         DeviceTable &out_table);
+
+// Queries live remaining VRAM headroom from the GPU MemoryArbitrator (0 when unavailable).
+uint64_t QueryLiveArbitratorHeadroomBytes(int32_t device_id);
 
 bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNode &topn_node,
                                              DeviceTable &out_table);

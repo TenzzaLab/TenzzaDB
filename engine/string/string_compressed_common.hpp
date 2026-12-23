@@ -334,7 +334,10 @@ inline int32_t PreparePatternHost(int32_t op_kind, const TenzzaLikePatternDesc *
         IsStrposOp(op_kind)) {
         uint64_t sum_seg = 0ULL;
         for (uint32_t s = 0u; s < out.dev.num_segments; ++s) sum_seg += out.dev.seg_lengths[s];
-        if (sum_seg > 0ULL && sum_seg <= 64ULL) {
+        // Patterns containing '_' wildcards require UTF-8 codepoint-aware matching
+        // (1..4 bytes per '_'), so decline byte-only Shift-And and route through
+        // the exact UTF-8 wildcard matcher.
+        if (sum_seg > 0ULL && sum_seg <= 64ULL && out.dev.has_wildcard == 0u) {
             std::memset(out.char_mask, 0, sizeof(out.char_mask));
             uint32_t bit = 0u;
             for (uint32_t s = 0u; s < out.dev.num_segments; ++s) {
@@ -342,15 +345,11 @@ inline int32_t PreparePatternHost(int32_t op_kind, const TenzzaLikePatternDesc *
                 const uint32_t off = out.dev.seg_offsets[s], len = out.dev.seg_lengths[s];
                 for (uint32_t j = 0u; j < len; ++j) {
                     const uint64_t m = 1ULL << (bit + j);
-                    if (!out.wmask_bytes.empty() && out.wmask_bytes[off + j]) {
-                        for (uint32_t b = 0u; b < 256u; ++b) out.char_mask[b] |= m;
-                    } else {
-                        const uint8_t pb = out.pat_bytes[off + j];
-                        out.char_mask[pb] |= m;
-                        if (out.dev.case_insensitive != 0u &&
-                            pb >= static_cast<uint8_t>('a') && pb <= static_cast<uint8_t>('z')) {
-                            out.char_mask[pb ^ 0x20u] |= m;
-                        }
+                    const uint8_t pb = out.pat_bytes[off + j];
+                    out.char_mask[pb] |= m;
+                    if (out.dev.case_insensitive != 0u &&
+                        pb >= static_cast<uint8_t>('a') && pb <= static_cast<uint8_t>('z')) {
+                        out.char_mask[pb ^ 0x20u] |= m;
                     }
                 }
                 bit += len;
@@ -1012,6 +1011,132 @@ __device__ __forceinline__ bool FindEarliestFlat(const uint8_t *str, uint32_t &p
     return false;
 }
 
+__device__ __forceinline__ uint32_t AdvanceUtf8CpFlat(const uint8_t *str, uint32_t slen,
+                                                      uint32_t pos) {
+    ++pos;
+    while (pos < slen && (str[pos] & 0xC0u) == 0x80u) ++pos;
+    return pos;
+}
+
+__device__ __forceinline__ bool MatchFlatSegUtf8At(const uint8_t *str, uint32_t slen, uint32_t pos,
+                                                   const uint8_t *pat, const uint8_t *wmask,
+                                                   uint32_t len, uint8_t ci, uint32_t &end_out) {
+    uint32_t cur = pos;
+    for (uint32_t i = 0u; i < len; ++i) {
+        if (cur >= slen) return false;
+        if (wmask && wmask[i] != 0u) {
+            cur = AdvanceUtf8CpFlat(str, slen, cur);
+        } else {
+            const uint8_t sb = ci ? AsciiToLower(str[cur]) : str[cur];
+            if (sb != pat[i]) return false;
+            ++cur;
+        }
+    }
+    end_out = cur;
+    return true;
+}
+
+__device__ __forceinline__ bool FindEarliestFlatSegUtf8(const uint8_t *str, uint32_t slen,
+                                                        uint32_t &pos, const CompiledPatternDev &cp,
+                                                        uint32_t s) {
+    const uint32_t L = cp.seg_lengths[s];
+    if (L == 0u) return true;
+    if (pos > slen || slen - pos < L) return false;
+    const uint32_t off = cp.seg_offsets[s];
+    const uint8_t *seg_pat = cp.d_pat + off;
+    const uint8_t *seg_wm = cp.d_wmask ? (cp.d_wmask + off) : nullptr;
+    const bool lead_wc = (seg_wm != nullptr && seg_wm[0] != 0u);
+    const uint8_t lead_lit = lead_wc ? 0u : seg_pat[0];
+    for (uint32_t p = pos; p + L <= slen; ++p) {
+        if (lead_wc) {
+            if (p > 0u && (str[p] & 0xC0u) == 0x80u) continue;
+        } else {
+            const uint8_t sb = cp.case_insensitive ? AsciiToLower(str[p]) : str[p];
+            if (sb != lead_lit) continue;
+        }
+        uint32_t end_pos = 0u;
+        if (MatchFlatSegUtf8At(str, slen, p, seg_pat, seg_wm, L, cp.case_insensitive, end_pos)) {
+            pos = end_pos;
+            return true;
+        }
+    }
+    return false;
+}
+
+__device__ __forceinline__ bool MatchAnchoredEndFlatSegUtf8(const uint8_t *str, uint32_t slen,
+                                                            uint32_t min_pos,
+                                                            const CompiledPatternDev &cp,
+                                                            uint32_t s) {
+    const uint32_t L = cp.seg_lengths[s];
+    if (L == 0u) return true;
+    if (min_pos > slen || slen - min_pos < L) return false;
+    const uint32_t off = cp.seg_offsets[s];
+    const uint8_t *seg_pat = cp.d_pat + off;
+    const uint8_t *seg_wm = cp.d_wmask ? (cp.d_wmask + off) : nullptr;
+    const bool lead_wc = (seg_wm != nullptr && seg_wm[0] != 0u);
+    const uint8_t lead_lit = lead_wc ? 0u : seg_pat[0];
+    for (uint32_t p = min_pos; p + L <= slen; ++p) {
+        if (lead_wc) {
+            if (p > 0u && (str[p] & 0xC0u) == 0x80u) continue;
+        } else {
+            const uint8_t sb = cp.case_insensitive ? AsciiToLower(str[p]) : str[p];
+            if (sb != lead_lit) continue;
+        }
+        uint32_t end_pos = 0u;
+        if (MatchFlatSegUtf8At(str, slen, p, seg_pat, seg_wm, L, cp.case_insensitive, end_pos) &&
+            end_pos == slen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static __device__ __noinline__ bool FlatEvalLikeWildcardUtf8(int32_t op_kind, const uint8_t *str,
+                                                      uint32_t slen,
+                                                      const CompiledPatternDev &cp) {
+    uint32_t pos = 0u;
+    bool matched = false;
+    if (op_kind == TENZZA_STR_OP_PREFIX) {
+        const uint32_t L = cp.seg_lengths[0];
+        uint32_t end_pos = 0u;
+        matched = (L == 0u) ||
+                  MatchFlatSegUtf8At(str, slen, 0u, cp.d_pat, cp.d_wmask, L, cp.case_insensitive,
+                                     end_pos);
+    } else if (op_kind == TENZZA_STR_OP_SUFFIX) {
+        matched = MatchAnchoredEndFlatSegUtf8(str, slen, 0u, cp, 0u);
+    } else if (op_kind == TENZZA_STR_OP_CONTAINS) {
+        matched = FindEarliestFlatSegUtf8(str, slen, pos, cp, 0u);
+    } else {
+        matched = EvalMultiLikeGeneric(
+            cp, slen == 0u,
+            [&]() {
+                const uint32_t off = cp.seg_offsets[0], L = cp.seg_lengths[0];
+                uint32_t end_pos = 0u;
+                return MatchFlatSegUtf8At(str, slen, 0u, cp.d_pat + off,
+                                          cp.d_wmask ? (cp.d_wmask + off) : nullptr, L,
+                                          cp.case_insensitive, end_pos) &&
+                       end_pos == slen;
+            },
+            [&]() {
+                const uint32_t off = cp.seg_offsets[0], L = cp.seg_lengths[0];
+                uint32_t end_pos = 0u;
+                if (L == 0u) return true;
+                if (!MatchFlatSegUtf8At(str, slen, 0u, cp.d_pat + off,
+                                        cp.d_wmask ? (cp.d_wmask + off) : nullptr, L,
+                                        cp.case_insensitive, end_pos)) {
+                    return false;
+                }
+                pos = end_pos;
+                return true;
+            },
+            [&](uint32_t s) { return FindEarliestFlatSegUtf8(str, slen, pos, cp, s); },
+            [&]() {
+                return MatchAnchoredEndFlatSegUtf8(str, slen, pos, cp, cp.num_segments - 1u);
+            });
+    }
+    return cp.negated ? !matched : matched;
+}
+
 __device__ __forceinline__ bool FlatEvalPredicate(int32_t op_kind, const uint8_t *str, uint32_t slen,
                                                   const CompiledPatternDev &cp,
                                                   const uint64_t *s_cm) {
@@ -1032,6 +1157,9 @@ __device__ __forceinline__ bool FlatEvalPredicate(int32_t op_kind, const uint8_t
         }
         if (cmp == 0) cmp = (slen > plen) - (slen < plen);
         return EvalOrderCmp(op_kind, cmp);
+    }
+    if (cp.has_wildcard != 0u) {
+        return FlatEvalLikeWildcardUtf8(op_kind, str, slen, cp);
     }
     uint32_t pos = 0u;
     bool matched = false;

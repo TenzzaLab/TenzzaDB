@@ -990,8 +990,8 @@ __global__ void A7PopulateSingletonSoaKernel(GaggAggSet aggs, const uint32_t *d_
                 if (IsRowIdMinMaxCol(ad.val_col)) {
                     p.row_id[dst_g] = r;
                 } else {
-                    p.u64_a[dst_g] = EncodeSignPreservingOrderKey64(ad.val_col, r);
-                    p.u64_b[dst_g] = 1ULL;
+                    p.u64_a[dst_g] = EncodeTotalOrderKey64(ad.val_col, r);
+                    p.u64_b[dst_g] = EncodeMinMaxRowTag(ad.val_col, r);
                 }
                 break;
             case TENZZA_AGG_OP_VAR_SAMP:

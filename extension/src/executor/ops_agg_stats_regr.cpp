@@ -754,18 +754,29 @@ DeviceColumn RunMadOnGpu(ExecRuntimeState &state, const DeviceTable &input,
             row_med =
                 GatherColumn(m1[0], gid_i32.data.As<int32_t>(), cur_rows, false, state.device_id);
         }
-        // dev_us = ABS(x_us - med_us) as TIMESTAMP (so QUANTILE_CONT 0.5 returns exact llround I64).
+        // dev_us = min(U64(max(x, med) - min(x, med)), INT64_MAX) as TIMESTAMP (so QUANTILE_CONT
+        // 0.5 returns exact llround I64 without signed subtraction / ABS(INT64_MIN) overflow on
+        // +/-infinity inputs, matching DuckDB 1.3.0 MAD(TIMESTAMP '-infinity', TIMESTAMP 'infinity')).
         TenzzaExprProgramDesc absp;
         std::memset(&absp, 0, sizeof(absp));
-        absp.num_instructions = 4u;
-        absp.output_reg = 3u;
+        absp.num_instructions = 9u;
+        absp.output_reg = 8u;
         absp.output_dtype = TENZZA_DTYPE_I64;
         absp.num_inputs = 2u;
-        absp.max_live_regs = 4u;
+        absp.max_live_regs = 9u;
         InitRelExprInstr(absp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_I64);
         InitRelExprInstr(absp.instructions[1], TENZZA_EOP_COLUMN, 1u, 1u, 0u, TENZZA_DTYPE_I64);
-        InitRelExprInstr(absp.instructions[2], TENZZA_EOP_SUBTRACT, 2u, 0u, 1u, TENZZA_DTYPE_I64);
-        InitRelExprInstr(absp.instructions[3], TENZZA_EOP_ABS, 3u, 2u, 0u, TENZZA_DTYPE_I64);
+        InitRelExprInstr(absp.instructions[2], TENZZA_EOP_GREATEST, 2u, 0u, 1u, TENZZA_DTYPE_I64);
+        InitRelExprInstr(absp.instructions[3], TENZZA_EOP_LEAST, 3u, 0u, 1u, TENZZA_DTYPE_I64);
+        InitRelExprInstr(absp.instructions[4], TENZZA_EOP_SUBTRACT, 4u, 2u, 3u, TENZZA_DTYPE_I64);
+        absp.instructions[4].aux_u8 = 2u; // raw 64-bit wrapping unsigned difference (hi - lo)
+        InitRelExprInstr(absp.instructions[5], TENZZA_EOP_CONSTANT, 5u, 0u, 0u, TENZZA_DTYPE_I64,
+                         0LL);
+        InitRelExprInstr(absp.instructions[6], TENZZA_EOP_LESS_THAN, 6u, 4u, 5u, TENZZA_DTYPE_BOOL);
+        InitRelExprInstr(absp.instructions[7], TENZZA_EOP_CONSTANT, 7u, 0u, 0u, TENZZA_DTYPE_I64,
+                         std::numeric_limits<int64_t>::max());
+        InitRelExprInstr(absp.instructions[8], TENZZA_EOP_CASE_WHEN, 8u, 6u, 7u, TENZZA_DTYPE_I64,
+                         0LL, 0u, 4u);
         std::vector<const DeviceColumn *> ains;
         ains.push_back(&x_col);
         ains.push_back(&row_med);

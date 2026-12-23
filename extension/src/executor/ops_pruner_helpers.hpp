@@ -12,6 +12,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "executor/dict_propagation.hpp"
 #include "executor/expr_eval.hpp"
 #include "abi/primitives_loader.hpp"
 #include "storage/tzdb_store.hpp"
@@ -123,6 +124,7 @@ inline bool TryExtractDirectStringPredOp(const Expression &expr, const DeviceTab
 
     LoweredStringOp op = lowered.string_ops[0];
     if (!op.has_like_desc || op.op_kind < TENZZA_STR_OP_EQ || op.op_kind > TENZZA_STR_OP_LIKE_MULTI_PERCENT) return false;
+    if (op.like_desc.case_insensitive != 0u && PatternHasNonAsciiBytes(op.pattern_storage)) return false;
     if (negated_wrap && !InvertStringPredOpKind(op)) return false;
 
     const ExprInputColumn &ic = lowered.inputs[0];
@@ -150,6 +152,12 @@ inline bool TryEvalMaskedStringPredsOnGpu(ExecRuntimeState &state, const DeviceC
                                           DeviceBuffer &out_mask_io, bool intersect) {
     if (ops.empty() || ops.size() > TENZZA_STRING_MASK_PRED_MAX_OPS ||
         str_col.dtype != TENZZA_DTYPE_VARCHAR || str_col.host_source) return false;
+    for (size_t k = 0u; k < ops.size(); ++k) {
+        if (ops[k].has_like_desc && ops[k].like_desc.case_insensitive != 0u &&
+            PatternHasNonAsciiBytes(ops[k].pattern_storage)) {
+            return false;
+        }
+    }
     TenzzaStringEvalPredBitmaskFn fn = GetStringEvalPredBitmaskFn();
     if (fn == nullptr) return false;
     if (state.disable_specializations && str_col.IsStoreRef()) return false;

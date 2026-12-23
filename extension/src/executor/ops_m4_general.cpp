@@ -1379,44 +1379,44 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
     spec.ignore_nulls = ext_frame_in.ignore_nulls;
     spec.has_filter_clause = (wexpr.filter_expr != nullptr) ? 1u : 0u;
 
-    if (wexpr.partitions.size() > TENZZA_WINDOW_MAX_KEYS ||
-        wexpr.orders.size() > TENZZA_WINDOW_MAX_KEYS) {
-        throw NotImplementedException(
-            "M4 general window exceeds 16 partition or order keys");
-    }
-
-    spec.num_partition_keys = static_cast<uint32_t>(wexpr.partitions.size());
-    for (size_t p = 0u; p < wexpr.partitions.size(); ++p) {
-        DeviceColumn pcol =
-            EvaluateExprOnGpu(state, input, *wexpr.partitions[p], ExprLoweringSite::GROUP_BY_KEY);
-        if (pcol.IsNativeNested()) {
-            pcol = EncodeNativeNestedSortKeyOnGpu(pcol, state.device_id);
-        } else if (pcol.logical_type.id() == LogicalTypeId::INTERVAL ||
-                   pcol.logical_type.id() == LogicalTypeId::TIME_TZ) {
-            pcol = MakeTemporalComparisonKey(state, pcol);
-        } else if (pcol.IsStoreRef() || pcol.IsTransientDict()) {
-            EnsureFlatOnGpu(pcol, state.device_id);
+    auto bind_m4_keys = [&](bool ordered) -> uint32_t {
+        const CompositeKeyLayout layout(ordered ? wexpr.orders.size() : wexpr.partitions.size());
+        uint32_t *slots = ordered ? spec.order_col_idxs : spec.partition_col_idxs;
+        auto column_at = [&](size_t i) -> DeviceColumn {
+            const Expression &expr = ordered ? *wexpr.orders[i].expression : *wexpr.partitions[i];
+            DeviceColumn col = EvaluateExprOnGpu(
+                state, input, expr,
+                ordered ? ExprLoweringSite::PROJECTION : ExprLoweringSite::GROUP_BY_KEY);
+            if (col.IsNativeNested()) {
+                col = EncodeNativeNestedSortKeyOnGpu(col, state.device_id);
+            } else if (col.logical_type.id() == LogicalTypeId::INTERVAL ||
+                       col.logical_type.id() == LogicalTypeId::TIME_TZ) {
+                col = MakeTemporalComparisonKey(state, col);
+            } else if (col.IsStoreRef() || col.IsTransientDict()) {
+                EnsureFlatOnGpu(col, state.device_id);
+            }
+            return col;
+        };
+        auto flags_at = [&](size_t i) -> uint32_t {
+            return ordered ? EncodeOrderFlagsM4(wexpr.orders[i].type, wexpr.orders[i].null_order)
+                           : 0u;
+        };
+        for (size_t i = 0u; i < layout.Size(); ++i) {
+            slots[i] = static_cast<uint32_t>(work.columns.size());
+            if (ordered) {
+                spec.order_flags[i] = layout.Flags(i, flags_at(layout.Begin(i)));
+            }
+            DeviceColumn projected =
+                ProjectCompositeKey(state, input.row_count, layout, i, column_at, flags_at);
+            if (projected.IsStoreRef() || projected.IsTransientDict()) {
+                EnsureFlatOnGpu(projected, state.device_id);
+            }
+            work.columns.push_back(std::move(projected));
         }
-        spec.partition_col_idxs[p] = static_cast<uint32_t>(work.columns.size());
-        work.columns.push_back(std::move(pcol));
-    }
-
-    spec.num_order_keys = static_cast<uint32_t>(wexpr.orders.size());
-    for (size_t o = 0u; o < wexpr.orders.size(); ++o) {
-        DeviceColumn ocol = EvaluateExprOnGpu(
-            state, input, *wexpr.orders[o].expression, ExprLoweringSite::PROJECTION);
-        if (ocol.IsNativeNested()) {
-            ocol = EncodeNativeNestedSortKeyOnGpu(ocol, state.device_id);
-        } else if (ocol.logical_type.id() == LogicalTypeId::INTERVAL ||
-                   ocol.logical_type.id() == LogicalTypeId::TIME_TZ) {
-            ocol = MakeTemporalComparisonKey(state, ocol);
-        } else if (ocol.IsStoreRef() || ocol.IsTransientDict()) {
-            EnsureFlatOnGpu(ocol, state.device_id);
-        }
-        spec.order_col_idxs[o] = static_cast<uint32_t>(work.columns.size());
-        spec.order_flags[o] = EncodeOrderFlagsM4(wexpr.orders[o].type, wexpr.orders[o].null_order);
-        work.columns.push_back(std::move(ocol));
-    }
+        return static_cast<uint32_t>(layout.Size());
+    };
+    spec.num_partition_keys = bind_m4_keys(false);
+    spec.num_order_keys = bind_m4_keys(true);
 
     const bool needs_val =
         (func_kind != TENZZA_WIN_ROW_NUMBER && func_kind != TENZZA_WIN_RANK &&
@@ -1516,6 +1516,8 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
             }
         } else if ((func_kind == TENZZA_WIN_MIN || func_kind == TENZZA_WIN_MAX) &&
                    (val_ltype.id() == LogicalTypeId::INTERVAL || vcol.IsNativeNested())) {
+            // Calendar INTERVAL compares normalized key while returning original components.
+            // DuckDB 1.3.0 dispatches MIN/MAX(TIME_TZ) via PhysicalType::UINT64 raw bits.
             func_kind =
                 (func_kind == TENZZA_WIN_MIN) ? TENZZA_WIN_MIN_ROW_ID : TENZZA_WIN_MAX_ROW_ID;
             spec.func_kind = static_cast<int32_t>(func_kind);
@@ -2078,8 +2080,10 @@ DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNod
                     throw NotImplementedException(
                         "NATIVE_PLAN_UNAVAILABLE: QUANTILE_DISC list output child type mismatch");
                 }
-                if (val_col.logical_type.id() == LogicalTypeId::INTERVAL ||
-                    val_col.logical_type.id() == LogicalTypeId::TIME_TZ) {
+                // DuckDB 1.3.0 QUANTILE_DISC(INTERVAL) compares normalized intervals while
+                // preserving original calendar components; QUANTILE_DISC(TIME_TZ) dispatches
+                // on raw PhysicalType::UINT64 bits (handled natively by TENZZA_MQM_QUANTILE_DISC_LIST).
+                if (val_col.logical_type.id() == LogicalTypeId::INTERVAL) {
                     out_agg_cols[a] = m4_temporal_detail::RunTemporalMultiQuantileDisc(
                         state, val_col, (num_keys > 0u) ? &d_group_ids : nullptr, num_groups,
                         (filter_ptr != nullptr) ? &filter_bits : nullptr, espec.multi_quantiles,
@@ -2238,11 +2242,17 @@ DeviceTable ExecuteAsofJoinNode(ExecRuntimeState &state, const ExecNode &node) {
             EvaluateExprOnGpu(state, rhs_table, *cond.right, ExprLoweringSite::JOIN_RESIDUAL);
         if (l_key.IsNativeNested()) {
             l_key = EncodeNativeNestedSortKeyOnGpu(l_key, state.device_id);
+        } else if (l_key.logical_type.id() == LogicalTypeId::INTERVAL ||
+                   l_key.logical_type.id() == LogicalTypeId::TIME_TZ) {
+            l_key = MakeTemporalComparisonKey(state, l_key);
         } else if (l_key.IsStoreRef() || l_key.IsTransientDict()) {
             EnsureFlatOnGpu(l_key, state.device_id);
         }
         if (r_key.IsNativeNested()) {
             r_key = EncodeNativeNestedSortKeyOnGpu(r_key, state.device_id);
+        } else if (r_key.logical_type.id() == LogicalTypeId::INTERVAL ||
+                   r_key.logical_type.id() == LogicalTypeId::TIME_TZ) {
+            r_key = MakeTemporalComparisonKey(state, r_key);
         } else if (r_key.IsStoreRef() || r_key.IsTransientDict()) {
             EnsureFlatOnGpu(r_key, state.device_id);
         }

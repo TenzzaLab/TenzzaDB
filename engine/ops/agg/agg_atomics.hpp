@@ -424,6 +424,41 @@ __device__ inline void AtomicMinMaxVarcharRowIdSmem(uint64_t *slot_row_ptr,
 }
 
 // Updates one aggregate `ad` into SoA slot `gid` for one row (lock-free).
+__device__ __forceinline__ void AtomicUpdateMinMaxTag(uint64_t *tag_ptr, uint64_t tag) {
+    if (tag > *reinterpret_cast<const volatile uint64_t *>(tag_ptr)) {
+        AtomicMaxU64(tag_ptr, tag);
+    }
+}
+
+__device__ __forceinline__ void AtomicMinInlineRep(uint32_t *rep_ptr, uint32_t row) {
+    if (row < *reinterpret_cast<const volatile uint32_t *>(rep_ptr)) {
+        atomicMin(rep_ptr, row);
+    }
+}
+
+__device__ __forceinline__ void AtomicMinEntryRowU64(uint64_t *entry_ptr, uint32_t row) {
+    uint64_t cur = AtomicLoadU64(entry_ptr);
+    while (cur != kEmptyEntryU64) {
+        const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        if (row >= crow) break;
+        const uint64_t desired = (cur & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(row);
+        const uint64_t prev = AtomicCasU64(entry_ptr, cur, desired);
+        if (prev == cur) break;
+        cur = prev;
+    }
+}
+
+__device__ __forceinline__ void PublishInline128ReadyPreserveMinRow(uint64_t *entry_ptr,
+                                                                   uint64_t expected_pending) {
+    __threadfence();
+    uint64_t cur = expected_pending;
+    for (;;) {
+        const uint64_t prev = AtomicCasU64(entry_ptr, cur, cur | (1ULL << 32u));
+        if (prev == cur) break;
+        cur = prev;
+    }
+}
+
 __device__ inline void AtomicAccumulateSingleAggToSoa(const GaggAggDesc &ad, const AggSoaPtrs &p,
                                                       uint32_t gid, uint32_t row) {
     if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) return;
@@ -493,16 +528,15 @@ __device__ inline void AtomicAccumulateSingleAggToSoa(const GaggAggDesc &ad, con
             AtomicMinMaxRowId(&p.row_id[gid], row, ad.val_col, is_min);
         } else {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeSignPreservingOrderKey64(ad.val_col, row);
+                                         : EncodeTotalOrderKey64(ad.val_col, row);
+            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTag(ad.val_col, row);
             const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&p.u64_a[gid]);
             if (is_min) {
                 if (ok < cur) AtomicMinU64(&p.u64_a[gid], ok);
             } else {
                 if (ok > cur) AtomicMaxU64(&p.u64_a[gid], ok);
             }
-            if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gid]) == 0ULL) {
-                AtomicAddU64(&p.u64_b[gid], 1ULL);
-            }
+            AtomicUpdateMinMaxTag(&p.u64_b[gid], mm_tag);
         }
         break;
     }
@@ -551,6 +585,9 @@ __device__ inline uint32_t ProbeOrInsertKeySlot(const GaggKeySet &keys, uint32_t
         if (ctag == tag && (seg_cur_or_null != nullptr
                                 ? FastKeyTuplesEqualWithCursor(keys, crow, row, *seg_cur_or_null)
                                 : KeyTuplesEqual(keys, crow, row))) {
+            if (row < crow && KeysHaveFloatDType(keys)) {
+                AtomicMinEntryRowU64(&d_entries[sl], row);
+            }
             return static_cast<uint32_t>(sl);
         }
     }

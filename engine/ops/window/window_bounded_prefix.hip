@@ -378,8 +378,23 @@ __global__ void EvalMinMaxU64RmqKernel(
             out_valid_flags[orig_row] = 0u;
             continue;
         }
-        const ValidState<uint64_t> best =
-            QueryRmqRange(lo, hi, vals, blk_pref, blk_suff, st, num_blocks, combine);
+        const bool is_full_part =
+            (frame_kind == TENZZA_WIN_FRAME_FULL_PARTITION) ||
+            (frame_kind == TENZZA_WIN_FRAME_ROWS_BOUNDED &&
+             bounds.start_kind == TENZZA_WIN_BOUND_UNBOUNDED_PRECEDING &&
+             bounds.end_kind == TENZZA_WIN_BOUND_UNBOUNDED_FOLLOWING);
+        const bool use_segtree_order =
+            !is_full_part &&
+            (out_dtype == TENZZA_DTYPE_F32 || out_dtype == TENZZA_DTYPE_F64);
+        const ValidState<uint64_t> best = use_segtree_order
+            ? SelectFrameExtremum(
+                  part_lo, lo, hi + 1ULL, ValidState<uint64_t>{0ULL, 0ULL},
+                  [&](uint64_t a, uint64_t b) {
+                      return QueryRmqRange(a, b - 1ULL, vals, blk_pref, blk_suff, st,
+                                           num_blocks, combine);
+                  },
+                  combine)
+            : QueryRmqRange(lo, hi, vals, blk_pref, blk_suff, st, num_blocks, combine);
         if (best.has_val != 0ULL) {
             DecodeWinMinMaxStateU64(dst_data, out_dtype, orig_row, best);
             out_valid_flags[orig_row] = 1u;
@@ -490,6 +505,31 @@ __global__ void EvalMinMaxSmallFixedKernel(
                 out_valid_flags[orig_row] = 1u;
             } else {
                 static_cast<TenzzaI128 *>(dst_data)[orig_row] = TenzzaI128{0ULL, 0LL};
+                out_valid_flags[orig_row] = 0u;
+            }
+        } else if (val_col.dtype == TENZZA_DTYPE_F32 || val_col.dtype == TENZZA_DTYPE_F64) {
+            auto scan_range = [&](uint64_t a, uint64_t b) {
+                ValidState<uint64_t> acc{0ULL, 0ULL};
+                for (uint64_t i = a; i < b; ++i) {
+                    const uint32_t r = sorted_rows[i];
+                    if (!WinColRowValid(val_col, r)) continue;
+                    const ValidState<uint64_t> st = MakeWinMinMaxStateU64(val_col, r);
+                    if (acc.has_val == 0ULL || (is_max ? (st.val > acc.val) : (st.val < acc.val))) {
+                        acc = st;
+                    }
+                }
+                return acc;
+            };
+            const ValidState<uint64_t> best = is_max
+                ? SelectFrameExtremum(part_lo, lo, hi + 1ULL, ValidState<uint64_t>{0ULL, 0ULL},
+                                      scan_range, MaxU64ValidOp{})
+                : SelectFrameExtremum(part_lo, lo, hi + 1ULL, ValidState<uint64_t>{0ULL, 0ULL},
+                                      scan_range, MinU64ValidOp{});
+            if (best.has_val != 0ULL) {
+                DecodeWinMinMaxStateU64(dst_data, val_col.dtype, orig_row, best);
+                out_valid_flags[orig_row] = 1u;
+            } else {
+                WriteZeroFixed(dst_data, val_col.dtype, orig_row);
                 out_valid_flags[orig_row] = 0u;
             }
         } else {

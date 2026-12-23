@@ -427,6 +427,135 @@ bool IsTrivialPassThroughOrCompressExpr(const Expression &expr, int depth = 0) {
     return false;
 }
 
+// Returns true when `expr` is a direct compressed-domain VARCHAR filter predicate (e.g.
+// REGEXP_MATCHES, LIKE/ILIKE/CONTAINS/PREFIX/SUFFIX, LOWER(col) LIKE/CONTAINS, equality/IN,
+// or boolean combinations thereof) that native O(|dict|) compressed kernels handle without
+// flat decompression streaming.
+bool IsDirectCompressedStringFilterExpr(const Expression &expr, int depth = 0) {
+    if (depth > 16) return false;
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+        const BoundConjunctionExpression &cj = expr.Cast<BoundConjunctionExpression>();
+        if (cj.children.empty()) return false;
+        for (size_t i = 0u; i < cj.children.size(); ++i) {
+            if (!cj.children[i] ||
+                !IsDirectCompressedStringFilterExpr(*cj.children[i], depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR) {
+        const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
+        const ExpressionType et = op.GetExpressionType();
+        if (et == ExpressionType::OPERATOR_NOT) {
+            return op.children.size() == 1u && op.children[0] &&
+                   IsDirectCompressedStringFilterExpr(*op.children[0], depth + 1);
+        }
+        if (et == ExpressionType::OPERATOR_IS_NULL || et == ExpressionType::OPERATOR_IS_NOT_NULL) {
+            return op.children.size() == 1u && op.children[0] != nullptr;
+        }
+        if (et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) {
+            if (op.children.size() < 2u || !op.children[0]) return false;
+            for (size_t i = 1u; i < op.children.size(); ++i) {
+                if (!op.children[i] ||
+                    op.children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    auto is_simple_str_input = [](const Expression &e) -> bool {
+        const ExpressionClass c = e.GetExpressionClass();
+        if (c == ExpressionClass::BOUND_COLUMN_REF || c == ExpressionClass::BOUND_REF) return true;
+        if (c == ExpressionClass::BOUND_FUNCTION) {
+            const BoundFunctionExpression &fn = e.Cast<BoundFunctionExpression>();
+            const std::string ln = StringUtil::Lower(fn.function.name);
+            if ((ln == "lower" || ln == "lcase" || ln == "upper" || ln == "ucase" ||
+                 ln == "trim" || ln == "ltrim" || ln == "rtrim" || ln == "btrim" ||
+                 ln == "substring" || ln == "substr" || ln == "left" || ln == "right") &&
+                !fn.children.empty() && fn.children[0]) {
+                const ExpressionClass c0 = fn.children[0]->GetExpressionClass();
+                if (c0 == ExpressionClass::BOUND_COLUMN_REF || c0 == ExpressionClass::BOUND_REF) {
+                    for (size_t k = 1u; k < fn.children.size(); ++k) {
+                        if (!fn.children[k] ||
+                            fn.children[k]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
+        if (!cmp.left || !cmp.right) return false;
+        const bool l_const = (cmp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+        const bool r_const = (cmp.right->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+        if (l_const == r_const) return false;
+        const Expression &non_const = l_const ? *cmp.right : *cmp.left;
+        return is_simple_str_input(non_const);
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string ln = StringUtil::Lower(fn.function.name);
+        if (ln == "regexp_matches" || ln == "regexp_full_match" || ln == "~~" || ln == "!~~" ||
+            ln == "~~*" || ln == "!~~*" || ln == "like_escape" || ln == "ilike_escape" ||
+            ln == "not_like_escape" || ln == "not_ilike_escape" || ln == "contains" ||
+            ln == "prefix" || ln == "starts_with" || ln == "suffix" || ln == "ends_with") {
+            if (fn.children.size() >= 2u && fn.children[0] && fn.children[1] &&
+                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                is_simple_str_input(*fn.children[0])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool AllFilterExprsDirectCompressed(const vector<unique_ptr<Expression>> &exprs) {
+    if (exprs.empty()) return false;
+    for (size_t i = 0u; i < exprs.size(); ++i) {
+        if (!exprs[i] || !IsDirectCompressedStringFilterExpr(*exprs[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+DeviceColumn ExtractLow32FromU64OnGpu(ExecRuntimeState &state, const DeviceColumn &u64_col) {
+    TenzzaExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    prog.num_instructions = 4u;
+    prog.output_reg = 3u;
+    prog.output_dtype = TENZZA_DTYPE_U32;
+    prog.num_inputs = 1u;
+    prog.max_live_regs = 4u;
+    prog.instructions[0].opcode = TENZZA_EOP_COLUMN;
+    prog.instructions[0].dst_reg = 0u;
+    prog.instructions[0].src0_reg = 0u;
+    prog.instructions[0].result_type = TENZZA_DTYPE_U64;
+    prog.instructions[1].opcode = TENZZA_EOP_CONSTANT;
+    prog.instructions[1].dst_reg = 1u;
+    prog.instructions[1].result_type = TENZZA_DTYPE_U64;
+    prog.instructions[1].imm_i64 = static_cast<int64_t>(0xFFFFFFFFULL);
+    prog.instructions[2].opcode = TENZZA_EOP_BIT_AND;
+    prog.instructions[2].dst_reg = 2u;
+    prog.instructions[2].src0_reg = 0u;
+    prog.instructions[2].src1_reg = 1u;
+    prog.instructions[2].result_type = TENZZA_DTYPE_U64;
+    prog.instructions[3].opcode = TENZZA_EOP_CAST;
+    prog.instructions[3].dst_reg = 3u;
+    prog.instructions[3].src0_reg = 2u;
+    prog.instructions[3].result_type = TENZZA_DTYPE_U32;
+    std::vector<const DeviceColumn *> ins(1u, &u64_col);
+    return RunCompiledProgramOnGpu(state, prog, ins, LogicalType::UINTEGER);
+}
+
 } // namespace
 
 namespace ops_detail {
@@ -649,12 +778,16 @@ bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_nod
 
     // Optionally peel a single FILTER node below `below_projs` whose predicate depends ONLY on
     // the exact same single base VARCHAR column (enables O(|dict|) filtered COUNT(*)/agg!).
+    // Skip peeling ungrouped COUNT(*) when the filter is handled directly in O(|dict|) on the
+    // compressed column (REGEXP_MATCHES / LOWER(col) LIKE / CONTAINS) without flat streaming.
+    const bool forced_a3_early = (state.forced_variant == "agg.a3_compressed_preagg");
     if (cur != nullptr && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
         cur->children[0] && !cur->expressions.empty()) {
         std::unordered_set<uint64_t> filt_binds = cur_binds;
         std::unordered_set<idx_t> filt_refs = cur_refs;
-        bool filt_ok = true;
-        for (size_t fi = 0u; fi < cur->expressions.size(); ++fi) {
+        bool filt_ok = !(agg_node.groups.empty() && !forced_a3_early &&
+                         AllFilterExprsDirectCompressed(cur->expressions));
+        for (size_t fi = 0u; filt_ok && fi < cur->expressions.size(); ++fi) {
             bool filt_bad = false;
             if (!cur->expressions[fi] ||
                 !IsPureDeterministicLocalDictExpr(*cur->expressions[fi]) ||
@@ -874,6 +1007,11 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
     };
 
     if (ld_plan._pad[0] == 1u) {
+        if (!forced_a3 && plan.below_filter != nullptr &&
+            AllFilterExprsDirectCompressed(plan.below_filter->expressions)) {
+            handle_guard.Reset();
+            return false;
+        }
         const size_t num_keys_s = agg_node.groups.size();
         const size_t num_aggs_s = agg_node.expressions.size();
 
@@ -1073,6 +1211,9 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
             };
 
             std::vector<DeviceTable> hash_partials;
+            DeviceColumn all_h32;
+            bool record_all_h32 = false;
+            uint64_t h32_cursor = 0ULL;
             uint64_t chunk_idx = 0ULL;
             while (true) {
                 uint64_t cmeta[3] = {0ULL, 0ULL, 0ULL};
@@ -1129,6 +1270,20 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
                             if (h_cnts[need_k - 1u] >= 2LL) {
                                 tau_lower_bound = h_cnts[need_k - 1u];
                                 switched_to_hash_topk = true;
+                                const uint64_t h32_bytes = ld_plan.out_rows * sizeof(uint32_t);
+                                const uint64_t avail_hr =
+                                    QueryLiveArbitratorHeadroomBytes(state.device_id);
+                                if (plan.below_filter == nullptr &&
+                                    ld_plan.out_rows <= 67108864ULL &&
+                                    h32_bytes <= (384ULL << 20) &&
+                                    (avail_hr == 0ULL || h32_bytes * 3ULL < avail_hr) &&
+                                    papi.elementwise_where != nullptr) {
+                                    all_h32 = AllocateDeviceColumn(
+                                        LogicalType::UINTEGER, TENZZA_DTYPE_U32, ld_plan.out_rows,
+                                        0ULL, false, state.device_id);
+                                    record_all_h32 = true;
+                                    h32_cursor = 0ULL;
+                                }
                             }
                         }
                     }
@@ -1138,6 +1293,25 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
                     DeviceColumn hcol;
                     if (!hash_varchar_u64(kcol, hcol)) return false;
                     kcol = DeviceColumn();
+                    if (record_all_h32) {
+                        const PrimitivesApiTable &papi = GetPrimitivesApi();
+                        if (h32_cursor + hcol.row_count <= ld_plan.out_rows &&
+                            papi.elementwise_where != nullptr) {
+                            DeviceColumn h32 = ExtractLow32FromU64OnGpu(state, hcol);
+                            if (DeviceMemcpyD2D(papi, all_h32.data.As<uint32_t>() + h32_cursor,
+                                                h32.data.Data(),
+                                                hcol.row_count * sizeof(uint32_t),
+                                                state.device_id) == TENZZA_PRIM_OK) {
+                                h32_cursor += hcol.row_count;
+                            } else {
+                                record_all_h32 = false;
+                                all_h32 = DeviceColumn();
+                            }
+                        } else {
+                            record_all_h32 = false;
+                            all_h32 = DeviceColumn();
+                        }
+                    }
                     DeviceTable hpart;
                     run_weighted_sum(std::move(hcol), std::move(dw), hpart, nullptr);
                     hash_partials.push_back(std::move(hpart));
@@ -1242,15 +1416,137 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
                         hmerged.columns[0], d_keep_ids.As<int32_t>(), keep_cnt, false,
                         state.device_id);
                     hmerged = DeviceTable();
+                    const StringExprEngineApiTable &eapi = GetStringExprEngineApi();
+                    if (!eapi.library_loaded || eapi.expr_eval_in_list == nullptr) return false;
+                    const TenzzaColumnView set_v = surv_h.MakeView();
+
+                    // Targeted Pass-2 fast path: select ONLY entry IDs matching low-32 bits of
+                    // surviving hashes and decompress ONLY those entries (avoiding 3.3 GiB scan).
+                    if (record_all_h32 && h32_cursor == ld_plan.out_rows) {
+                        DeviceColumn surv_h32 = ExtractLow32FromU64OnGpu(state, surv_h);
+                        const TenzzaColumnView all32_v = all_h32.MakeView();
+                        const TenzzaColumnView set32_v = surv_h32.MakeView();
+                        DeviceColumn hit_mask = AllocateDeviceColumn(
+                            LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, ld_plan.out_rows, 0ULL, false,
+                            state.device_id);
+                        TenzzaColumnView hm_v = hit_mask.MakeView();
+                        if (eapi.expr_eval_in_list(&all32_v, &set32_v, 0u, 0u, &hm_v,
+                                                   state.device_id) == 0) {
+                            all_h32 = DeviceColumn();
+                            DeviceBuffer d_hit_ids(ld_plan.out_rows * sizeof(uint32_t),
+                                                   state.device_id);
+                            uint64_t hit_cnt = 0ULL;
+                            if (papi.select_nonzero(hit_mask.data.As<uint8_t>(), nullptr,
+                                                    ld_plan.out_rows, d_hit_ids.As<uint32_t>(),
+                                                    &hit_cnt, state.device_id) == TENZZA_PRIM_OK) {
+                                hit_mask = DeviceColumn();
+                                if (hit_cnt == 0ULL) {
+                                    handle_guard.Reset();
+                                    state.RecordVariant("agg.a3_compressed_preagg",
+                                                        "grouped_agg_compressed_preagg");
+                                    out_table = MakeEmptyTableFromSchema(
+                                        agg_node.output_types, agg_node.output_bindings,
+                                        state.device_id);
+                                    return true;
+                                }
+                                if (hit_cnt <= 1048576ULL) {
+                                    uint64_t gcmd[3] = {~1ULL, hit_cnt, 0ULL};
+                                    const int32_t grc = ld_api.materialize(
+                                        handle_guard.handle, nullptr, d_hit_ids.As<uint32_t>(),
+                                        nullptr, nullptr, reinterpret_cast<int64_t *>(gcmd),
+                                        state.device_id);
+                                    if (grc == 0 && gcmd[0] == hit_cnt &&
+                                        gcmd[1] <= (256ULL << 20)) {
+                                        const bool gnulls = (gcmd[2] != 0ULL);
+                                        DeviceColumn gdstr = AllocateDeviceColumn(
+                                            base_col.logical_type, TENZZA_DTYPE_VARCHAR, hit_cnt,
+                                            gcmd[1], gnulls, state.device_id);
+                                        gdstr.has_nulls = gnulls;
+                                        DeviceColumn gdw = AllocateDeviceColumn(
+                                            LogicalType::BIGINT, TENZZA_DTYPE_I64, hit_cnt, 0ULL,
+                                            false, state.device_id);
+                                        gdw.has_nulls = false;
+                                        if (ld_api.materialize(
+                                                handle_guard.handle, gdstr.data.Data(),
+                                                gdstr.offsets.As<uint32_t>(),
+                                                gdstr.lengths.As<uint32_t>(),
+                                                gnulls ? gdstr.valid_bits.As<uint64_t>() : nullptr,
+                                                gdw.data.As<int64_t>(), state.device_id) == 0) {
+                                            handle_guard.Reset();
+                                            DeviceTable gdict;
+                                            gdict.row_count = hit_cnt;
+                                            gdict.device_id = state.device_id;
+                                            gdict.bindings.push_back(
+                                                base_input.bindings[plan.target_base_col_idx]);
+                                            gdict.columns.push_back(std::move(gdstr));
+                                            DeviceColumn gkcol = eval_chunk_key(gdict);
+                                            gdict = DeviceTable();
+                                            DeviceColumn ghcol;
+                                            if (!hash_varchar_u64(gkcol, ghcol)) return false;
+                                            const TenzzaColumnView ghv = ghcol.MakeView();
+                                            DeviceColumn exact_mask = AllocateDeviceColumn(
+                                                LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL,
+                                                gkcol.row_count, 0ULL, false, state.device_id);
+                                            TenzzaColumnView emv = exact_mask.MakeView();
+                                            if (eapi.expr_eval_in_list(&ghv, &set_v, 0u, 0u, &emv,
+                                                                       state.device_id) != 0) {
+                                                return false;
+                                            }
+                                            DeviceBuffer d_eids(
+                                                gkcol.row_count * sizeof(uint32_t),
+                                                state.device_id);
+                                            uint64_t ecnt = 0ULL;
+                                            if (papi.select_nonzero(exact_mask.data.As<uint8_t>(),
+                                                                    nullptr, gkcol.row_count,
+                                                                    d_eids.As<uint32_t>(), &ecnt,
+                                                                    state.device_id) !=
+                                                TENZZA_PRIM_OK) {
+                                                return false;
+                                            }
+                                            DeviceTable exact_out;
+                                            if (ecnt == 0ULL) {
+                                                exact_out = MakeEmptyTableFromSchema(
+                                                    agg_node.output_types, agg_node.output_bindings,
+                                                    state.device_id);
+                                            } else {
+                                                DeviceColumn ek =
+                                                    (ecnt == gkcol.row_count)
+                                                        ? std::move(gkcol)
+                                                        : GatherColumn(gkcol, d_eids.As<int32_t>(),
+                                                                       ecnt, false,
+                                                                       state.device_id);
+                                                DeviceColumn ew =
+                                                    (ecnt == gdw.row_count)
+                                                        ? std::move(gdw)
+                                                        : GatherColumn(gdw, d_eids.As<int32_t>(),
+                                                                       ecnt, false,
+                                                                       state.device_id);
+                                                run_weighted_sum(std::move(ek), std::move(ew),
+                                                                 exact_out, nullptr);
+                                                if (exact_out.row_count > 0ULL) {
+                                                    exact_out = ops_detail::ApplyDeferredDictTopKOnGpu(
+                                                        state, std::move(exact_out), agg_node,
+                                                        *override_opts, 1u, 1u);
+                                                }
+                                            }
+                                            state.RecordVariant("agg.a3_compressed_preagg",
+                                                                "grouped_agg_compressed_preagg");
+                                            out_table = std::move(exact_out);
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        all_h32 = DeviceColumn();
+                    }
+
                     uint64_t reset_meta[3] = {~0ULL, 0ULL, 0ULL};
                     if (ld_api.materialize(handle_guard.handle, nullptr, nullptr, nullptr, nullptr,
                                            reinterpret_cast<int64_t *>(reset_meta),
                                            state.device_id) != 0) {
                         return false;
                     }
-                    const StringExprEngineApiTable &eapi = GetStringExprEngineApi();
-                    if (!eapi.library_loaded || eapi.expr_eval_in_list == nullptr) return false;
-                    const TenzzaColumnView set_v = surv_h.MakeView();
                     std::vector<DeviceTable> cand_parts;
                     while (true) {
                         uint64_t cmeta[3] = {0ULL, 0ULL, 0ULL};

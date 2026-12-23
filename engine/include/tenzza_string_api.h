@@ -134,7 +134,20 @@ typedef enum TenzzaStringDynamicMode {
     TENZZA_STR_DYN_STRPTIME = 63,           /* (str) -> I64 (h_sep=fmt, sep_len=len) */
     TENZZA_STR_DYN_CONCAT_WS_DYN = 64,      /* (sep, arg0..argK) -> VARCHAR */
     TENZZA_STR_DYN_MATH_EXT = 65,           /* extended numeric/temporal ops (sep_len=subop) */
-    TENZZA_STR_DYN_GREATEST_LEAST_STR = 66  /* (arg0..argK) -> VARCHAR (sep_len: 0=max,1=min) */
+    TENZZA_STR_DYN_GREATEST_LEAST_STR = 66, /* (arg0..argK) -> VARCHAR (sep_len: 0=max,1=min) */
+    TENZZA_STR_DYN_ARRAY_SLICE_STR = 67,    /* (str, begin, end) -> VARCHAR/BLOB (UTF-8 slice) */
+    TENZZA_STR_DYN_ARRAY_EXTRACT_STR = 68,  /* (str, idx) -> VARCHAR (1-based UTF-8 char) */
+    TENZZA_STR_DYN_SPLIT_POSITION = 69,     /* (str, delim, needle) -> I64 (1-based or NULL) */
+    TENZZA_STR_DYN_PARSE_PATH_LIST_OP = 70, /* (str[, idx]) -> I64 len or VARCHAR extract/first/last */
+    TENZZA_STR_DYN_REGEXP_ESCAPE = 71,      /* (str) -> VARCHAR (RE2 QuoteMeta) */
+    TENZZA_STR_DYN_REGEXP_UNICODE = 72,     /* UTF-8-aware PikeVM regex ops & extract_all/split_regex */
+    TENZZA_STR_DYN_TO_BASE = 73,            /* (i64, radix[, min_len]) -> VARCHAR */
+    TENZZA_STR_DYN_SHA1 = 74,               /* (str|blob) -> VARCHAR (40-char lowercase hex) */
+    TENZZA_STR_DYN_UNBIN = 75,              /* (str) -> BLOB (FromBinaryOperator) */
+    TENZZA_STR_DYN_SIMILARITY = 76,         /* (s1, s2[, cutoff]) -> I64/F64 (hamming/jaccard/jaro) */
+    TENZZA_STR_DYN_PRINTF_FMT = 77,         /* (arg) -> VARCHAR (formatted printf/format specifier) */
+    TENZZA_STR_DYN_TEMPORAL_EXT = 78,       /* age/make_time/ts_ns/tstz/time&ts_res extract&diff/iv */
+    TENZZA_STR_DYN_CAST_EXT = 79            /* iv->str, str->time/uuid/blob/u128/ts, u128, dec%, i128 */
 } TenzzaStringDynamicMode;
 
 /* Multi-% ordered LIKE pattern with optional '_' single-byte wildcard masks per segment. */

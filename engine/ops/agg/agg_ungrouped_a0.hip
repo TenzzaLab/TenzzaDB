@@ -520,9 +520,10 @@ __global__ void A0BlockReduceKernel(GaggAggDesc ad, const uint64_t *global_filte
                         if (is_min ? (cmp < 0) : (cmp > 0)) acc.u0 = r;
                     }
                 } else {
-                    const uint64_t ok = EncodeSignPreservingOrderKey64(ad.val_col, r);
+                    const uint64_t ok = EncodeTotalOrderKey64(ad.val_col, r);
+                    const uint64_t mm_tag = EncodeMinMaxRowTag(ad.val_col, r);
                     if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
-                    acc.u3 += 1ULL;
+                    if (mm_tag > acc.u3) acc.u3 = mm_tag;
                 }
                 break;
             }
@@ -989,6 +990,7 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
             }
             if (!kdst->d_data) return TENZZA_AGG_ERR_INVALID_ARG;
             const bool can_decode_inline =
+                (!IsFloatKeyDType(ksrc.dtype) || d_rep_rows == nullptr) &&
                 (inline_keys_or_null != nullptr && inline_keys_or_null->d_k0 != nullptr &&
                  (inline_keys_or_null->plan.mode == 1u ||
                   (inline_keys_or_null->plan.mode == 2u && inline_keys_or_null->d_k1 != nullptr)));

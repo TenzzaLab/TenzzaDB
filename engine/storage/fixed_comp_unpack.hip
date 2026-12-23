@@ -3,6 +3,7 @@
 // and MRU flat cache for native compressed fixed-width columns (TENZZA_COL_FIXED_COMP).
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero external framework).
 #include "storage/fixed_comp_internal.hpp"
+#include "runtime/runtime_policy.hpp"
 
 #include <list>
 
@@ -652,18 +653,24 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
     // SoftCacheBudgetLocked(). Low-compression non-null columns (>= 32 MiB and >= 45% of narrowed
     // flat size) that fit without eviction still promote in-place to a zero-copy aliased entry.
     const size_t flat_bytes = alias_payload ? 0u : (data_bytes + valid_bytes);
+    const bool ds_ephemeral_only = tenzza::runtime::IsSpecializationsDisabledEffective();
     bool allow_inplace_promote =
-        (!alias_payload && !fc.has_null && fc.has_minmax && fc.num_segs > 0u &&
-         fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 45u);
+        (!ds_ephemeral_only && !alias_payload && !fc.has_null && fc.has_minmax &&
+         fc.num_segs > 0u && fc.vram_bytes >= (32ULL << 20) &&
+         fc.vram_bytes * 100u >= flat_bytes * 45u);
     bool allow_soft_lazy_flat = false;
     size_t soft_trim_need = 0u;
-    if (!alias_payload && flat_bytes > 0u) {
+    if (!ds_ephemeral_only && !alias_payload && flat_bytes > 0u) {
         const size_t alloc_segs_est =
             Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
         const size_t promoted_vram = data_bytes + alloc_segs_est;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
+        const bool store_over_half = (limit > 0u && Store().used_bytes > limit / 2u);
+        if (store_over_half) {
+            allow_inplace_promote = false;
+        }
         if (allow_inplace_promote) {
             const size_t base_used =
                 (Store().used_bytes >= entry->vram_bytes) ? (Store().used_bytes - entry->vram_bytes) : 0u;
@@ -680,7 +687,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
                 allow_inplace_promote = false;
             }
         }
-        if (!allow_inplace_promote) {
+        if (!allow_inplace_promote && !store_over_half) {
             const size_t soft_cap = Store().SoftCacheBudgetLocked();
             const size_t soft_used = Store().SoftCacheBytesLocked();
             const size_t store_base_used =
@@ -987,8 +994,9 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
     bool can_promote_without_evict = false;
     const size_t alloc_segs_est =
         Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
-    if (!alias_payload && !fc.has_null && fc.has_minmax && fc.num_segs > 0u &&
-        fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 45u) {
+    if (allow_inplace_promote && !alias_payload && !fc.has_null && fc.has_minmax &&
+        fc.num_segs > 0u && fc.vram_bytes >= (32ULL << 20) &&
+        fc.vram_bytes * 100u >= flat_bytes * 45u) {
         const size_t promoted_vram = data_bytes + alloc_segs_est;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);

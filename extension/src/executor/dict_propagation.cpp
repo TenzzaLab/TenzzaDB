@@ -10,6 +10,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "executor/expr_eval_internal.hpp"
+#include "executor/expr_eval_r7_ops.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "tenzza_join_api.h"
 #include "tenzza_sort_api.h"
@@ -820,8 +821,12 @@ bool EvaluateUnicodeLowerOnGpu(ExecRuntimeState &state, const DeviceColumn &src_
             LogicalType::VARCHAR, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true, state.device_id);
         return true;
     }
+    DeviceTable dummy;
+    dummy.row_count = src_col.row_count;
+    dummy.device_id = state.device_id;
     if ((state.disable_specializations || state.forced_variant == "str.unicode_case_2pass") &&
-        TryEvalUnicodeCase2PassOnGpu(state, src_col, false, LogicalType::VARCHAR, out_col)) {
+        r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false,
+                                                   LogicalType::VARCHAR, out_col)) {
         return true;
     }
     if (TryEvalExtendedStringTransformOnGpu(state, TENZZA_STR_OP_LOWER_UTF8_BMP, "lower",
@@ -829,7 +834,8 @@ bool EvaluateUnicodeLowerOnGpu(ExecRuntimeState &state, const DeviceColumn &src_
                                             out_col)) {
         return true;
     }
-    if (TryEvalUnicodeCase2PassOnGpu(state, src_col, false, LogicalType::VARCHAR, out_col)) {
+    if (r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false,
+                                                   LogicalType::VARCHAR, out_col)) {
         return true;
     }
     return false;

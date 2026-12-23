@@ -410,7 +410,8 @@ __device__ inline void LocalMultiCombAccumDirectMask(
         case TENZZA_AGG_OP_MIN:
         case TENZZA_AGG_OP_MAX: {
             const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
-                                         : EncodeSignPreservingOrderKey64Fixed(ad.val_col, row);
+                                         : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+            const uint64_t mm_tag = has_vlen ? 1ULL : EncodeMinMaxRowTagFixed(ad.val_col, row);
             uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
             uint64_t *cnt_ptr = hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
             const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(val_ptr);
@@ -419,9 +420,7 @@ __device__ inline void LocalMultiCombAccumDirectMask(
             } else {
                 if (ok > cur) AtomicMaxU64(val_ptr, ok);
             }
-            if (*reinterpret_cast<const volatile uint64_t *>(cnt_ptr) == 0ULL) {
-                AtomicAddU64(cnt_ptr, 1ULL);
-            }
+            AtomicUpdateMinMaxTag(cnt_ptr, mm_tag);
             break;
         }
         default:
@@ -546,9 +545,7 @@ __device__ inline void LocalMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
                     const uint64_t ok = s_pool[base + cs].u;
                     if (ad.agg_op == TENZZA_AGG_OP_MIN) AtomicMinU64(&p.u64_a[sl], ok);
                     else AtomicMaxU64(&p.u64_a[sl], ok);
-                    if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[sl]) == 0ULL) {
-                        AtomicAddU64(&p.u64_b[sl], 1ULL);
-                    }
+                    AtomicUpdateMinMaxTag(&p.u64_b[sl], cnt);
                 }
                 break;
             }
@@ -777,7 +774,7 @@ __device__ inline void AtomicMergePartialToSoa(const GaggAggSet &aggs, const Agg
             } else if (st.u3 != 0ULL) {
                 if (is_min) AtomicMinU64(&p.u64_a[gid], st.u0);
                 else AtomicMaxU64(&p.u64_a[gid], st.u0);
-                AtomicAddU64(&p.u64_b[gid], st.u3);
+                AtomicUpdateMinMaxTag(&p.u64_b[gid], st.u3);
             }
             break;
         }
@@ -898,7 +895,7 @@ __host__ __device__ inline void CombinePartialInPlace(const GaggAggDesc &ad,
             }
         } else if (src.u3 != 0ULL) {
             if (dst.u3 == 0ULL || (is_min ? (src.u0 < dst.u0) : (src.u0 > dst.u0))) dst.u0 = src.u0;
-            dst.u3 += src.u3;
+            if (src.u3 > dst.u3) dst.u3 = src.u3;
         }
         break;
     }
@@ -1041,7 +1038,7 @@ __device__ inline uint8_t FinalizeSingleAggToDst(const GaggAggDesc &ad, const Ag
             WriteU64AsIntDst(dst_data, dst_dtype, dst_i, 0ULL);
             return 0u;
         }
-        if (p.u64_b[g] > 0ULL) { DecodeTotalOrderKey64(dst_data, dst_dtype, dst_i, p.u64_a[g]); return 1u; }
+        if (p.u64_b[g] > 0ULL) { DecodeMinMaxOrderKey64(dst_data, dst_dtype, dst_i, p.u64_a[g], p.u64_b[g]); return 1u; }
         DecodeTotalOrderKey64(dst_data, dst_dtype, dst_i, 0ULL);
         return 0u;
     case TENZZA_AGG_OP_VAR_SAMP:

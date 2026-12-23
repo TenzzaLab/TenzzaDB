@@ -663,12 +663,6 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
     std::vector<TenzzaColumnView> sort_views;
     std::vector<TenzzaSortKeySpec> sort_specs;
     const size_t total_sort_keys = (is_ungrouped ? 0u : 1u) + ord_cols.size();
-    if (total_sort_keys > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-        throw NotImplementedException("Ordered aggregate exceeds 16 GPU sort keys");
-    }
-    sort_cols.reserve(total_sort_keys);
-    sort_views.reserve(total_sort_keys);
-    sort_specs.reserve(total_sort_keys);
     if (!is_ungrouped) {
         DeviceColumn gflat = ShareColumn(gid_cur);
         EnsureFlatOnGpu(gflat, state.device_id);
@@ -680,14 +674,32 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
         gs.order_flags = EncodeSortFlags(false, true);
         sort_specs.push_back(gs);
     }
-    for (size_t k = 0u; k < ord_cols.size(); ++k) {
-        sort_cols.push_back(PrepareSortKeyColumnForOrderedAgg(state, ord_cols[k]));
+    if (total_sort_keys > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
+        std::vector<DeviceColumn> prep_ord;
+        std::vector<uint32_t> prep_flags;
+        prep_ord.reserve(ord_cols.size());
+        prep_flags.reserve(ord_cols.size());
+        for (size_t k = 0u; k < ord_cols.size(); ++k) {
+            prep_ord.push_back(PrepareSortKeyColumnForOrderedAgg(state, ord_cols[k]));
+            prep_flags.push_back(EncodeSortFlags(eff_items[k].desc, eff_items[k].nulls_first));
+        }
+        sort_cols.push_back(RankCompositeKeys(state, prep_ord, prep_flags));
         sort_views.push_back(sort_cols.back().MakeView());
         TenzzaSortKeySpec ks;
         std::memset(&ks, 0, sizeof(ks));
         ks.col_idx = static_cast<uint32_t>(sort_cols.size() - 1u);
-        ks.order_flags = EncodeSortFlags(eff_items[k].desc, eff_items[k].nulls_first);
+        ks.order_flags = EncodeSortFlags(false, false);
         sort_specs.push_back(ks);
+    } else {
+        for (size_t k = 0u; k < ord_cols.size(); ++k) {
+            sort_cols.push_back(PrepareSortKeyColumnForOrderedAgg(state, ord_cols[k]));
+            sort_views.push_back(sort_cols.back().MakeView());
+            TenzzaSortKeySpec ks;
+            std::memset(&ks, 0, sizeof(ks));
+            ks.col_idx = static_cast<uint32_t>(sort_cols.size() - 1u);
+            ks.order_flags = EncodeSortFlags(eff_items[k].desc, eff_items[k].nulls_first);
+            sort_specs.push_back(ks);
+        }
     }
 
     TenzzaTableDesc sort_tbl;
@@ -841,23 +853,35 @@ DeviceColumn RunOrderedModeOnGpu(ExecRuntimeState &state, const DeviceTable &inp
 
     // Pre-sort surviving rows by `ba.order_bys` so `ModeSegmentedArgmaxKernel`'s smallest-row-id
     // tie-breaker matches DuckDB 1.3.0's exact ordered MODE / WITHIN GROUP semantics.
-    if (ord_cols.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
-        throw NotImplementedException("Ordered MODE exceeds 16 GPU sort keys");
-    }
     std::vector<DeviceColumn> sort_cols;
     std::vector<TenzzaColumnView> sort_views;
     std::vector<TenzzaSortKeySpec> sort_specs;
-    sort_cols.reserve(ord_cols.size());
-    sort_views.reserve(ord_cols.size());
-    sort_specs.reserve(ord_cols.size());
-    for (size_t k = 0u; k < ord_cols.size(); ++k) {
-        sort_cols.push_back(PrepareSortKeyColumnForOrderedAgg(state, ord_cols[k]));
+    if (ord_cols.size() > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) {
+        std::vector<DeviceColumn> prep_ord;
+        prep_ord.reserve(ord_cols.size());
+        for (size_t k = 0u; k < ord_cols.size(); ++k) {
+            prep_ord.push_back(PrepareSortKeyColumnForOrderedAgg(state, ord_cols[k]));
+        }
+        sort_cols.push_back(RankCompositeKeys(state, prep_ord, ord_flags));
         sort_views.push_back(sort_cols.back().MakeView());
         TenzzaSortKeySpec ks;
         std::memset(&ks, 0, sizeof(ks));
-        ks.col_idx = static_cast<uint32_t>(k);
-        ks.order_flags = ord_flags[k];
+        ks.col_idx = 0u;
+        ks.order_flags = EncodeSortFlags(false, false);
         sort_specs.push_back(ks);
+    } else {
+        sort_cols.reserve(ord_cols.size());
+        sort_views.reserve(ord_cols.size());
+        sort_specs.reserve(ord_cols.size());
+        for (size_t k = 0u; k < ord_cols.size(); ++k) {
+            sort_cols.push_back(PrepareSortKeyColumnForOrderedAgg(state, ord_cols[k]));
+            sort_views.push_back(sort_cols.back().MakeView());
+            TenzzaSortKeySpec ks;
+            std::memset(&ks, 0, sizeof(ks));
+            ks.col_idx = static_cast<uint32_t>(k);
+            ks.order_flags = ord_flags[k];
+            sort_specs.push_back(ks);
+        }
     }
     TenzzaTableDesc sort_tbl;
     std::memset(&sort_tbl, 0, sizeof(sort_tbl));

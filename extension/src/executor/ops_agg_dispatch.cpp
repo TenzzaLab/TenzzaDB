@@ -21,6 +21,7 @@
 #include "executor/ops_agg_dispatch_helpers.hpp"
 #include "executor/ops_agg_e5_sip_helper.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "executor/ops_agg_partitioned_distinct.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_scan_limit.hpp"
@@ -140,6 +141,7 @@ bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSp
         if (!fv.IsNull() && fv.type().id() == LogicalTypeId::VARCHAR &&
             (cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP) &&
             !sarg->IsVolatile() && !sarg->HasSubquery() && !ExprContainsErrorFunction(*sarg) &&
+            GetStringExprEngineApi().library_loaded &&
             GetStringExprEngineApi().expr_eval_strftime != nullptr) {
             const std::string fmt = StringValue::Get(fv);
             TenzzaExprOp trunc_op = TENZZA_EOP_DATE_TRUNC_DAY;
@@ -337,21 +339,35 @@ DeviceColumn RestoreStrftimeKeyColumnOnGpu(ExecRuntimeState &state,
         eff = &flat_holder;
     }
     const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
-    uint64_t byte_cap = std::max<uint64_t>(64ULL, eff->row_count * 24ULL);
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    if (!sapi.library_loaded || sapi.expr_eval_strftime == nullptr) {
+        throw NotImplementedException(
+            "RestoreStrftimeKeyColumnOnGpu: tenzza_expr_eval_strftime unavailable");
+    }
+    const uint64_t per_row_est = std::max<uint64_t>(24ULL, fmt_str.size() + 16ULL);
+    uint64_t byte_cap = 64ULL;
+    if (eff->row_count > (0x7FFFFFFFULL / per_row_est)) {
+        byte_cap = 0x7FFFFFFFULL;
+    } else {
+        byte_cap = std::max<uint64_t>(64ULL, eff->row_count * per_row_est);
+    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
         DeviceColumn dst = AllocateDeviceColumn(target_type, TENZZA_DTYPE_VARCHAR, eff->row_count,
                                                    byte_cap, true, state.device_id);
         const TenzzaColumnView sv = eff->MakeView();
         TenzzaColumnView dv = dst.MakeMutableView();
         const int32_t rc = sapi.expr_eval_strftime(
             &sv, fmt_str.data(), static_cast<uint32_t>(fmt_str.size()), &dv, state.device_id);
-        if (rc == TENZZA_EXPR_ERR_BUFFER_TOO_SMALL && attempt < 2) {
-            byte_cap = std::max<uint64_t>(dv.byte_count, byte_cap * 2ULL);
+        if (rc == TENZZA_EXPR_ERR_BUFFER_TOO_SMALL && attempt < 3) {
+            const uint64_t grown =
+                (byte_cap > (0x7FFFFFFFULL / 2ULL)) ? 0x7FFFFFFFULL : (byte_cap * 2ULL);
+            const uint64_t req = (dv.byte_count > 0ULL && dv.byte_count <= 0x7FFFFFFFULL)
+                                     ? dv.byte_count
+                                     : grown;
+            byte_cap = std::min<uint64_t>(0x7FFFFFFFULL, std::max<uint64_t>(req, grown));
             continue;
         }
         if (rc != TENZZA_EXPR_OK) {
-            throw InternalException("RestoreStrftimeKeyColumnOnGpu failed: rc=" +
-                                    std::to_string(rc));
+            MapExprEngineStatusToDuckDBException(rc, "RestoreStrftimeKeyColumnOnGpu");
         }
         dst.row_count = dv.row_count;
         dst.byte_count = dv.byte_count;
@@ -361,7 +377,7 @@ DeviceColumn RestoreStrftimeKeyColumnOnGpu(ExecRuntimeState &state,
         state.RecordKernelLaunch(1ULL);
         return dst;
     }
-    throw InternalException("RestoreStrftimeKeyColumnOnGpu exhausted resize attempts");
+    throw NotImplementedException("RestoreStrftimeKeyColumnOnGpu: output buffer size exceeded");
 }
 
 // Peels a single PROJECTION below AGGREGATE when at least one projection slot computes a
@@ -889,8 +905,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             // Ineligible at runtime (e.g. FSST segments or cardinality ratio above cap):
             // route large non-shrinking/overflowing VARCHAR transforms through bounded chunked agg
             // on the already-computed `base_input` with zero duplicate scan work and zero evictions.
-            const bool ld_chunk_elig =
-                IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, false);
+            const bool ld_chunk_elig = IsAggregateEligibleForChunkedVarchar(
+                node, ld_plan.below_projs, false, state.disable_specializations);
             bool ld_any_vref = false;
             for (size_t c = 0u; c < base_input.columns.size(); ++c) {
                 if (base_input.columns[c].dtype == TENZZA_DTYPE_VARCHAR &&
@@ -904,7 +920,12 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                  base_input.filter_surviving_count <= base_input.row_count)
                     ? base_input.filter_surviving_count
                     : base_input.row_count;
-            if (ld_chunk_elig && ld_any_vref && ld_eff_rows > 8388608ULL &&
+            const uint64_t ld_chunk_thresh =
+                (state.disable_specializations ||
+                 QueryLiveArbitratorHeadroomBytes(state.device_id) < (6ULL << 30))
+                    ? 4000000ULL
+                    : 8388608ULL;
+            if (ld_chunk_elig && ld_any_vref && ld_eff_rows > ld_chunk_thresh &&
                 (!has_limit_opt || state.forced_variant.empty())) {
                 DeviceTable chunked_out;
                 if (TryExecuteChunkedVarcharAggWithLimitOpts(state, node, ld_plan.below_projs,
@@ -990,7 +1011,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             } else {
                 const bool chunk_elig_any =
                     (base_child != nullptr) &&
-                    IsAggregateEligibleForChunkedVarchar(node, peeled_projs, false);
+                    IsAggregateEligibleForChunkedVarchar(node, peeled_projs, false,
+                                                         state.disable_specializations);
                 if (chunk_elig_any) {
                     DeviceTable base_tbl = dict_prep.has_base_table
                                                ? std::move(dict_prep.base_table)
@@ -1009,7 +1031,12 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                          base_tbl.filter_surviving_count <= base_tbl.row_count)
                             ? base_tbl.filter_surviving_count
                             : base_tbl.row_count;
-                    if (any_vref && eff_rows > 8388608ULL &&
+                    const uint64_t chunk_thresh =
+                        (state.disable_specializations ||
+                         QueryLiveArbitratorHeadroomBytes(state.device_id) < (6ULL << 30))
+                            ? 4000000ULL
+                            : 8388608ULL;
+                    if (any_vref && eff_rows > chunk_thresh &&
                         (!has_limit_opt || state.forced_variant.empty())) {
                         DeviceTable chunked_out;
                         if (TryExecuteChunkedVarcharAggWithLimitOpts(state, node, peeled_projs,
@@ -1075,6 +1102,17 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                                                      chunked_out)) {
             if (captured_work_out != nullptr) captured_work_out->valid = false;
             return chunked_out;
+        }
+    }
+    if (num_keys > 0 && ops_detail::AggNodeHasDistinctExpr(node)) {
+        DeviceTable part_dist_out;
+        auto run_dist_part = [&](DeviceTable &part_in) -> DeviceTable {
+            return ExecuteAggregateNodeImpl(state, node, nullptr, nullptr, &part_in);
+        };
+        if (ops_detail::TryExecutePartitionedDistinctAggOnInput(state, node, input, override_opts,
+                                                                run_dist_part, part_dist_out)) {
+            if (captured_work_out != nullptr) captured_work_out->valid = false;
+            return part_dist_out;
         }
     }
 
