@@ -880,6 +880,56 @@ def canonical_stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]
 # ---------------------------------------------------------------------------
 # Backend 1: DuckDB Native Table (GPU vs DuckDB CPU)
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", ["native", "tzdb", "parquet", "vortex"])
+def test_wide_varchar_truth(tmp_path: Path, backend: str) -> None:
+    """Compare each store to CPU truth, witnessing FSST on both native inputs."""
+    from verification.storage.wide_cases import PROBES, wide_source
+
+    device = _require_gpu_device()
+    native = tmp_path / "source.db"
+    target = tmp_path / f"wide.{backend}"
+    source = "wide"
+    database = ":memory:"
+    with duckdb.connect(str(native), config={"threads": "2"}) as cpu:
+        cpu.execute("SET force_compression='fsst'")
+        cpu.execute(f"CREATE TABLE wide AS {wide_source()}")
+        cpu.execute("CHECKPOINT")
+        encoded = cpu.execute("SELECT DISTINCT column_name FROM pragma_storage_info('wide') "
+                              "WHERE compression = 'FSST'").fetchall()
+        assert {("label",), ("payload",)} <= set(encoded)
+        truth = {key: cpu.execute(sql.format(src=source)).fetchall() for key, sql in PROBES.items()}
+        if backend == "native":
+            database = str(native)
+        elif backend == "parquet":
+            cpu.execute(f"COPY wide TO '{sql_quote_path(target)}' (FORMAT PARQUET, ROW_GROUP_SIZE 8192)")
+            source = f"read_parquet('{sql_quote_path(target)}')"
+        elif backend == "vortex":
+            vortex = pytest.importorskip("vortex")
+            pytest.importorskip("pyarrow")
+            table = cpu.execute("SELECT * FROM wide").fetch_arrow_table()
+            vortex.io.VortexWriteOptions.default().with_edition("core2025.10.0").write(table, str(target))
+            source = f"read_vortex('{sql_quote_path(target)}')"
+    if backend == "tzdb":
+        database = str(target.with_suffix(".db"))
+        with duckdb.connect(database, config={"threads": "2"}) as shell:
+            shell.execute(f"CREATE TABLE wide AS {wide_source()} LIMIT 0")
+            shell.execute("CHECKPOINT")
+        writer = tenzza.connect(str(native), mode="auto", device=device, cpu_threads=2)
+        try:
+            writer.execute(f"COPY (SELECT * FROM wide) TO '{sql_quote_path(target)}' "
+                           "(FORMAT TENZZA, CODEC 'auto', RG_SIZE 8192, AGG_STATS false, TABLE_NAME 'wide')")
+        finally:
+            writer.close()
+    gpu = tenzza.connect(database, mode="gpu", read_only=database != ":memory:", device=device, cpu_threads=2)
+    try:
+        for key, sql in PROBES.items():
+            _execute_and_assert_gpu(gpu, sql.format(src=source), truth[key], f"{backend}/{key}")
+            if backend == "tzdb":
+                assert read_storage_stats(gpu)["storage_backend"] == "tzdb"
+    finally:
+        gpu.close()
+
+
 def test_store_1_duckdb_native_parity_and_gpu(canonical_stores: dict[str, Any]) -> None:
     device = canonical_stores["device"]
     expected = canonical_stores["expected"]

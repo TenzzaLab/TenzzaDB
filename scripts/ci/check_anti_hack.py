@@ -80,6 +80,22 @@ CONTENT_RULES: tuple[AntiHackRule, ...] = (
     AntiHackRule("Q10_49", re.compile(r"\bQ[1-4][0-9]\b")),
     AntiHackRule("Q6_SCAN", re.compile(r"\bQ6_SCAN\b")),
     # Hardcoded benchmark table/column/literal names
+    AntiHackRule(
+        "quoted_benchmark_identifier",
+        re.compile(
+            r"""(["'])(?:l_(?:orderkey|shipdate|extendedprice|discount|returnflag|linestatus)|"""
+            r"""o_(?:orderkey|orderdate|custkey)|c_(?:custkey|mktsegment)|ps_(?:partkey|suppkey))\1""",
+            re.IGNORECASE,
+        ),
+    ),
+    AntiHackRule(
+        "hits_table_comparison",
+        re.compile(r"""(?:==|!=)\s*["']hits["']|["']hits["']\s*(?:==|!=)""", re.I),
+    ),
+    AntiHackRule(
+        "benchmark_cardinality_match",
+        re.compile(r"(?:==|!=|\bcase\s+)\s*(?:99['_]?997['_]?497|6['_]?001['_]?215)[ul]*\b", re.I),
+    ),
     AntiHackRule("quoted_lineitem", re.compile(r"""["']lineitem["']""", re.IGNORECASE)),
     AntiHackRule("quoted_part", re.compile(r"""["']part["']""", re.IGNORECASE)),
     AntiHackRule(

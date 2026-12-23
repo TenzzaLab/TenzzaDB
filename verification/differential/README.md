@@ -1,5 +1,11 @@
 # TenzzaDB GPU SQL Differential Verification
 
+Use `--families adversarial --suite fixed` for the complete residual comparator matrix,
+overlapping OR branches, calendar boundaries and partition analytics. `--suite random`
+rotates comparators and varies skew, calendar units, group counts and quantiles by seed.
+Inputs use bounded `src.rid` prefixes; use at least 8192 rows for full fixture density.
+SQL parity alone does not establish that a specific rewrite or physical codec ran.
+
 Run in a TenzzaDB checkout with its Python 3.11+ environment and DuckDB 1.3.0. Point `TENZZA_SQL_NATIVE_ROOT` at the checkout containing both `python/tenzza/` and built `extension/` + `engine/` artifacts. A new output directory is required for every run.
 
 ```bash

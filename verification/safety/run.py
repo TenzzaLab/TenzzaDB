@@ -39,6 +39,7 @@ from verification.core.obligations import (  # noqa: E402
     Verdict,
 )
 from verification.differential import physical  # noqa: E402
+from verification.safety import wave  # noqa: E402
 from verification.safety.triggers import (  # noqa: E402
     TRIGGER_SPECS,
     load_required_manifest,
@@ -115,6 +116,7 @@ def _run_isolated_attempt(
     if log_file.exists():
         log_file.unlink()
     result_json = attempt_dir / "worker_result.json"
+    result_json.unlink(missing_ok=True)
     stdout_log = attempt_dir / "stdout.log"
     stderr_log = attempt_dir / "stderr.log"
 
@@ -217,6 +219,9 @@ def _run_isolated_attempt(
         fallback_execs = int(worker_data.get("cpu_fallback_executions", 0))
         variants = tuple(worker_data.get("observed_variants") or ())
         worker_reason = str(worker_data.get("reason") or "")
+        if not wave.valid_worker(trigger_id, worker_data):
+            sem_v = Verdict.FAIL
+            worker_reason = f"{worker_reason} incomplete GPU launch evidence for {trigger_id}".strip()
     else:
         sem_v = Verdict.FAIL
         route = "worker_missing_output"
