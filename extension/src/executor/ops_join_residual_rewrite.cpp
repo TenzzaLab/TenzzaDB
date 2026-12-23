@@ -692,19 +692,21 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
                         const uint64_t *d_in_mask =
                             agg_in.has_filter_bitmask ? agg_in.filter_bitmask.As<uint64_t>()
                                                       : nullptr;
-                        DispatchJoinProbeBloomBitmask(
-                            pbloom.handle, bdesc, &bkspecs[0], static_cast<uint32_t>(nk),
-                            d_in_mask, d_bmask.As<uint64_t>(), &bsurv, state.device_id);
-                        state.RecordKernelLaunch(1ULL);
-                        if (bsurv == 0ULL) {
-                            empty_after_prefilter = true;
-                        } else if (bsurv < agg_in.row_count) {
-                            agg_in.has_filter_bitmask = true;
-                            agg_in.filter_bitmask = std::move(d_bmask);
-                            agg_in.has_filter_surviving_count = true;
-                            agg_in.filter_surviving_count = bsurv;
-                            post_bloom_ndv_hint =
-                                std::min<uint64_t>(bsurv, probe_src.row_count * 2ULL);
+                        if (japi.join_bloom_probe_bitmask(
+                                &pbloom.handle, &bdesc, &bkspecs[0], static_cast<uint32_t>(nk),
+                                d_in_mask, d_bmask.As<uint64_t>(), &bsurv,
+                                state.device_id) == TENZZA_JOIN_OK) {
+                            state.RecordKernelLaunch(1ULL);
+                            if (bsurv == 0ULL) {
+                                empty_after_prefilter = true;
+                            } else if (bsurv < agg_in.row_count) {
+                                agg_in.has_filter_bitmask = true;
+                                agg_in.filter_bitmask = std::move(d_bmask);
+                                agg_in.has_filter_surviving_count = true;
+                                agg_in.filter_surviving_count = bsurv;
+                                post_bloom_ndv_hint =
+                                    std::min<uint64_t>(bsurv, probe_src.row_count * 2ULL);
+                            }
                         }
                     }
                 }

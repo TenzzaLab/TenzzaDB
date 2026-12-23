@@ -192,7 +192,13 @@ def scalar_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
                 (9,  '0.0',            '0xff',                                    '2024-06-01 12:00:00 UTC',        'not-a-ts'),
                 (10, NULL,             NULL,                                      '2024-06-01 12:00:00Z',           NULL),
                 (11, '99999999999999999999999999.99', 'not-huge',                 '2024-06-01 12:00:00z',           '2024-06-01 09:05:00Z'),
-                (12, '-12345678901234567890.12', '0',                             '2024-06-01 12:00:00.1234569+05', '2024-06-01 24:00:00.000000');
+                (12, '-12345678901234567890.12', '0',                             '2024-06-01 12:00:00.1234569+05', '2024-06-01 24:00:00.000000'),
+                (13, '1.0',            '1',                                       '2024-06-01' || chr(9) || '12:00:00',       '2024-06-01 12:00:00 +02:30'),
+                (14, '2.0',            '2',                                       '2024-06-01 12:00:00+023015',               '2024-06-01 12:00:00+02:30:15'),
+                (15, '3.0',            '3',                                       '2024-06-01 12:00:00+0230:15',              '2024-06-01 12:00:00+0230'),
+                (16, '4.0',            '4',                                       '2024-06-01 12:00:00+02:3015',              '2024-06-01 12:00:00  America/New_York'),
+                (17, '5.0',            '5',                                       '2024-06-01 12:00:00  UTC',                 '2024-06-01 12:00:00' || chr(9) || 'America/New_York'),
+                (18, '6.0',            '6',                                       '2024-06-01 12:00:00' || chr(9) || 'UTC',   '2024-06-01 12:00:00+02:');
         """)
 
         con.execute("""
@@ -485,13 +491,22 @@ def test_p0_4_try_cast_varchar_dec128_hugeint_tstz(
             "SELECT id, TRY_CAST(s_tstz AS TIMESTAMPTZ) FROM t_cast ORDER BY id",
             f"p0_4_tstz_gpu_ds{int(disable_spec)}",
         )
-        # Named timezone / +16:00 syntax must NOT silently return NULL; delegates cleanly to DuckDB!
+        # Named timezone / +16:00 / whitespace-before-offset syntax must NOT silently return NULL;
+        # delegates cleanly to DuckDB!
         _run_parity(
             gpu_con, cpu_con,
             "SELECT id, TRY_CAST(s_tstz_named AS TIMESTAMPTZ) FROM t_cast ORDER BY id",
             f"p0_4_tstz_named_ds{int(disable_spec)}",
             require_zero_host=False,
         )
+        # Whitespace before short numeric offset ('2024-06-01 12:00:00 +02') throws
+        # NotImplementedException (Unknown TimeZone '+02') in DuckDB 1.3.0 even inside TRY_CAST.
+        for con_x in (cpu_con, gpu_con):
+            with pytest.raises(duckdb.NotImplementedException):
+                con_x.execute(
+                    "SELECT TRY_CAST(CASE WHEN id = 1 THEN '2024-06-01 12:00:00 +02' "
+                    "ELSE s_tstz END AS TIMESTAMPTZ) FROM t_cast"
+                ).fetchall()
     finally:
         gpu_con.close()
         cpu_con.close()

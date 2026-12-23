@@ -325,12 +325,12 @@ __device__ __forceinline__ bool ParseTimestampTzDev(const uint8_t *p, uint32_t l
     int32_t hh = 0, mm = 0, ss = 0, us = 0;
     int32_t tz_off_sec = default_tz_off_sec;
     if (pos < e) {
-        if (p[pos] != ' ' && p[pos] != 'T') {
+        if (p[pos] != ' ' && p[pos] != 'T' && p[pos] != '\t') {
             if (p[pos] == '(') unsupported_out = true;
             return false;
         }
         const uint8_t dt_sep = p[pos++];
-        if (dt_sep == ' ') {
+        if (dt_sep == ' ' || dt_sep == '\t') {
             while (pos < e && IsSpaceDev(p[pos])) ++pos;
             if (pos < e && p[pos] == '(') {
                 // e.g. `YYYY-MM-DD (BC)` -> delegate to DuckDB.
@@ -364,29 +364,41 @@ __device__ __forceinline__ bool ParseTimestampTzDev(const uint8_t *p, uint32_t l
         } else if (hh > 23 || mm > 59 || ss > 59) {
             return false;
         }
-        bool saw_space_before_tz = false;
+        uint32_t tz_ws_count = 0u;
+        bool tz_ws_all_space = true;
         while (pos < e && IsSpaceDev(p[pos])) {
-            saw_space_before_tz = true;
+            if (p[pos] != ' ') tz_ws_all_space = false;
+            ++tz_ws_count;
             ++pos;
         }
+        const bool saw_any_ws = (tz_ws_count > 0u);
+        const bool saw_single_space = (tz_ws_count == 1u && tz_ws_all_space);
         if (pos < e) {
-            if (p[pos] == 'Z' && pos + 1u == e && !saw_space_before_tz) {
+            if (p[pos] == 'Z' && pos + 1u == e && !saw_any_ws) {
                 tz_off_sec = 0;
                 ++pos;
             } else if (p[pos] == '+' || p[pos] == '-') {
+                if (saw_any_ws) {
+                    // DuckDB rejects `' +02:30'` as NULL and throws Unknown TimeZone on `' +02'`.
+                    unsupported_out = true;
+                    return false;
+                }
                 const int32_t sgn = (p[pos] == '-') ? -1 : 1;
                 ++pos;
                 int32_t th = 0, tm = 0, ts = 0;
                 if (!ParseDigits2Dev(p, pos, e, th)) return false;
                 pos += 2u;
-                if (pos < e && p[pos] == ':') ++pos;
+                const bool has_c1 = (pos < e && p[pos] == ':');
+                if (has_c1) ++pos;
                 if (pos + 2u <= e && IsDigitDev(p[pos])) {
                     if (!ParseDigits2Dev(p, pos, e, tm)) return false;
                     pos += 2u;
-                    if (pos < e && p[pos] == ':') ++pos;
-                    if (pos + 2u <= e && IsDigitDev(p[pos])) {
-                        if (!ParseDigits2Dev(p, pos, e, ts)) return false;
-                        pos += 2u;
+                    if (has_c1 && pos < e && p[pos] == ':') {
+                        ++pos;
+                        if (pos + 2u <= e && IsDigitDev(p[pos])) {
+                            if (!ParseDigits2Dev(p, pos, e, ts)) return false;
+                            pos += 2u;
+                        }
                     }
                 }
                 if (tm > 59 || ts > 59) return false;
@@ -395,10 +407,10 @@ __device__ __forceinline__ bool ParseTimestampTzDev(const uint8_t *p, uint32_t l
                     return false;
                 }
                 tz_off_sec = sgn * (th * 3600 + tm * 60 + ts);
-            } else if (saw_space_before_tz && (e - pos) == 3u && MatchCiDev(p, e, pos, "utc", 3u)) {
+            } else if (saw_single_space && (e - pos) == 3u && MatchCiDev(p, e, pos, "utc", 3u)) {
                 tz_off_sec = 0;
                 pos += 3u;
-            } else if (saw_space_before_tz &&
+            } else if (saw_single_space &&
                        ((p[pos] >= 'A' && p[pos] <= 'Z') || (p[pos] >= 'a' && p[pos] <= 'z'))) {
                 // Named timezone suffix (e.g. `America/New_York`, `GMT`, `PST`, or invalid zone
                 // which throws NotImplementedException in DuckDB even inside TRY_CAST): delegate!
