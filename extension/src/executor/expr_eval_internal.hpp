@@ -45,7 +45,8 @@ bool TryEvaluateExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code,
 
 DeviceColumn EvaluateLeafNodeViaDuckDB(ExecRuntimeState &state, const Expression &orig_expr,
                                           const std::vector<const DeviceColumn *> &child_cols,
-                                          const std::vector<LogicalType> &child_types);
+                                          const std::vector<LogicalType> &child_types,
+                                          uint64_t row_count_hint = 0ULL);
 
 DeviceColumn EvalBinaryVmOp(ExecRuntimeState &state, TenzzaExprOp op,
                                const DeviceColumn &lhs, const DeviceColumn &rhs,

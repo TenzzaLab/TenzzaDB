@@ -1408,3 +1408,154 @@ def test_correlated_exists_delim_join_flatten_and_disjunctive_count_star_ie_pari
         ),
     ]
     _run_both_modes(db_path, device, queries)
+
+
+def test_p01_p02_filtered_late_override_and_disjunctive_semi_anti_regression(
+    tmp_path: Path,
+) -> None:
+    """R5 review regressions:
+    - P0-1: Filtered SEMI/ANTI join with late_override + non-bare probe expr (`p.v + 1 < b.v`)
+      on a wide probe table returning trailing columns.
+    - P0-2: Filtered disjunctive OR SEMI/ANTI join with shared_and + non-equi branch +
+      I128/VARCHAR IS NOT DISTINCT FROM branches.
+    """
+    device = _require_gpu()
+    db_path = tmp_path / "r5_review_join_regressions.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE wide_probe AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 40)::INTEGER AS k,
+                (i % 100)::BIGINT AS v,
+                CASE WHEN i % 5 = 0 THEN 1 ELSE 0 END::INTEGER AS f,
+                ('p1_' || CAST(i AS VARCHAR))::VARCHAR AS p1,
+                ('p2_' || CAST(i * 3 AS VARCHAR))::VARCHAR AS p2,
+                (i * 7)::BIGINT AS p3,
+                (i * 11)::BIGINT AS p4,
+                ('tail_' || CAST(i % 97 AS VARCHAR))::VARCHAR AS tail_col
+            FROM range(6000) t(i);
+
+            CREATE TABLE wide_build AS
+            SELECT
+                (i % 40)::INTEGER AS k,
+                ((i * 13) % 100)::BIGINT AS v
+            FROM range(240) t(i);
+
+            CREATE TABLE disj_probe AS
+            SELECT
+                i::INTEGER AS id,
+                CASE WHEN i % 3 = 0 THEN 1 ELSE 0 END::INTEGER AS f,
+                CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 35)::INTEGER END AS k1,
+                CASE WHEN i % 19 = 0 THEN NULL ELSE (i % 35)::HUGEINT END AS k_i128,
+                CASE WHEN i % 23 = 0 THEN NULL ELSE ('s_' || CAST(i % 35 AS VARCHAR)) END AS k_str,
+                (i % 100)::INTEGER AS x,
+                (i % 50)::INTEGER AS y,
+                ('payload_' || CAST(i % 41 AS VARCHAR))::VARCHAR AS tail_s
+            FROM range(3000) t(i);
+
+            CREATE TABLE disj_build AS
+            SELECT
+                CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 35)::INTEGER END AS k1,
+                CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 35)::HUGEINT END AS k_i128,
+                CASE WHEN i % 15 = 0 THEN NULL ELSE ('s_' || CAST(i % 35 AS VARCHAR)) END AS k_str,
+                ((i * 7) % 100)::INTEGER AS x,
+                ((i * 3) % 50)::INTEGER AS y
+            FROM range(150) t(i);
+            """
+        )
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+    queries: list[tuple[str, str]] = [
+        # P0-1: late_override + non-bare probe expr + trailing columns (SEMI & ANTI, select * & explicit)
+        (
+            "p01_filtered_semi_late_override_non_bare_trailing_cols",
+            """
+            SELECT p.id, p.p1, p.p2, p.p3, p.p4, p.tail_col
+            FROM wide_probe p
+            WHERE (p.id % 5) = 0
+              AND EXISTS (
+                  SELECT 1 FROM wide_build b
+                  WHERE b.k = p.k AND (p.v + 1) < b.v
+              )
+            ORDER BY p.id
+            """,
+        ),
+        (
+            "p01_filtered_anti_late_override_non_bare_select_star",
+            """
+            SELECT *
+            FROM wide_probe p
+            WHERE p.f = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM wide_build b
+                  WHERE b.k = p.k AND (p.v + 1) < b.v
+              )
+            ORDER BY p.id
+            """,
+        ),
+        (
+            "p01_filtered_semi_late_override_neq_non_bare",
+            """
+            SELECT p.id, p.p3, p.tail_col
+            FROM wide_probe p
+            WHERE (p.id % 7) = 0
+              AND EXISTS (
+                  SELECT 1 FROM wide_build b
+                  WHERE b.k = p.k AND (p.v * 2 - p.v) <> b.v
+              )
+            ORDER BY p.id
+            """,
+        ),
+        # P0-2: filtered disjunctive OR SEMI/ANTI with shared_and + non-equi + I128/VARCHAR NDF
+        (
+            "p02_filtered_disj_semi_shared_and_nonequi_i128_ndf",
+            """
+            SELECT p.id, p.tail_s
+            FROM disj_probe p
+            WHERE (p.id % 3) = 0
+              AND EXISTS (
+                  SELECT 1 FROM disj_build b
+                  WHERE p.x < b.x
+                    AND ((p.k1 = b.k1 AND p.y <> b.y)
+                         OR (p.k_i128 IS NOT DISTINCT FROM b.k_i128))
+              )
+            ORDER BY p.id
+            """,
+        ),
+        (
+            "p02_filtered_disj_anti_shared_and_nonequi_varchar_ndf",
+            """
+            SELECT p.id, p.tail_s
+            FROM disj_probe p
+            WHERE p.f = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM disj_build b
+                  WHERE p.x < b.x
+                    AND ((p.k1 = b.k1 AND p.y <> b.y)
+                         OR (p.k_str IS NOT DISTINCT FROM b.k_str))
+              )
+            ORDER BY p.id
+            """,
+        ),
+        (
+            "p02_filtered_disj_semi_non_bare_key_and_i128_ndf",
+            """
+            SELECT p.id, p.tail_s
+            FROM disj_probe p
+            WHERE (p.id % 4) = 0
+              AND EXISTS (
+                  SELECT 1 FROM disj_build b
+                  WHERE ((p.k1 + 1) = (b.k1 + 1))
+                     OR (p.k_i128 IS NOT DISTINCT FROM b.k_i128)
+                     OR (p.k_str IS NOT DISTINCT FROM b.k_str)
+              )
+            ORDER BY p.id
+            """,
+        ),
+    ]
+    _run_both_modes(db_path, device, queries)

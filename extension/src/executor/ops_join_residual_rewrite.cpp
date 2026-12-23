@@ -5,6 +5,7 @@
 
 #include "executor/ops_join_residual_rewrite.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/ops_join_sip.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -739,7 +740,12 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
     synth_node.right_projection_map = node.right_projection_map;
     synth_node.mark_index = node.mark_index;
 
-    if (added_probe_val_col) {
+    const bool has_probe_late_ov =
+        (late_override != nullptr) &&
+        (flipped_sides
+             ? (late_override->orig_rhs != nullptr && late_override->d_rhs_orig_ids != nullptr)
+             : (late_override->orig_lhs != nullptr && late_override->d_lhs_orig_ids != nullptr));
+    if (added_probe_val_col && !has_probe_late_ov) {
         vector<idx_t> &pmap =
             flipped_sides ? synth_node.right_projection_map : synth_node.left_projection_map;
         if (pmap.empty()) {
@@ -1192,10 +1198,13 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
         probe_work.columns.push_back(std::move(rid_col));
         probe_work.bindings.push_back(rid_bind);
 
-        // If probe carries an active lazy bitmask and this branch has extra predicates that
-        // could route into Spec (which requires unmasked probe), compact after attaching
-        // original row IDs so `rid_col` still maps back to original `[0..probe_rows-1]` indices.
-        const bool compacted_branch_probe = probe_work.has_filter_bitmask && !bp.pure_equi;
+        // If probe carries an active lazy bitmask and this branch cannot consume a direct
+        // Core probe_fmask (extra predicates, shared_and, Spec variant, non-bare keys, etc.),
+        // compact after attaching original row IDs so `rid_col` still maps back to `[0..probe_rows-1]`.
+        const bool compacted_branch_probe =
+            probe_work.has_filter_bitmask &&
+            (!bp.pure_equi || !shared_and.empty() ||
+             !CanDirectCoreProbeFilterMask(br_node, flipped_sides ? 1u : 0u, state.forced_variant));
         if (compacted_branch_probe) {
             EnsureCompactedOnGpu(probe_work, state.device_id);
             if (probe_work.row_count == 0ULL) {
@@ -1225,12 +1234,18 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
             continue;
         }
         DeviceBuffer br_mask;
-        if (br_res.has_filter_bitmask) {
+        if (!compacted_branch_probe && br_res.has_filter_bitmask) {
             br_mask = std::move(br_res.filter_bitmask);
         } else if (!compacted_branch_probe && br_res.row_count == probe_rows) {
             matched_all = true;
             break;
         } else {
+            if (br_res.has_filter_bitmask) {
+                EnsureCompactedOnGpu(br_res, state.device_id);
+                if (br_res.row_count == 0ULL) {
+                    continue;
+                }
+            }
             // Materialized surviving original probe row IDs in `br_res.columns[0]`.
             EnsureFlatOnGpu(br_res.columns[0], state.device_id);
             DeviceColumn ones = MakeConstantColumnOnGpu(

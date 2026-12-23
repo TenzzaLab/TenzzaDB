@@ -467,7 +467,7 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
                                     const DeviceColumn &dense_gid, uint64_t total_groups,
                                     bool is_ungrouped, const BoundAggregateExpression &ba,
                                     const std::vector<CreateSortKeyItem> &raw_sort_items,
-                                    bool flip_direction, bool keep_null_x) {
+                                    bool flip_direction, bool pick_last, bool keep_null_x) {
     if (ba.children.empty() || !ba.children[0]) {
         throw InternalException("Ordered aggregate missing value child expression");
     }
@@ -500,7 +500,8 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
     }
 
     // O(N) zero-sort fast path: 1 non-null non-nested fixed-output sort key, non-DISTINCT.
-    if (eff_items.size() == 1u && !ba.IsDistinct() && !ord_cols[0].has_nulls &&
+    // Skip for pick_last (`LAST(x ORDER BY ...)`) so tied ORDER BY keys return the exact LAST row.
+    if (!pick_last && eff_items.size() == 1u && !ba.IsDistinct() && !ord_cols[0].has_nulls &&
         !ord_cols[0].IsNativeNested() && !val_col.IsNativeNested() &&
         val_col.dtype != TENZZA_DTYPE_VARCHAR &&
         ord_cols[0].logical_type.id() != LogicalTypeId::INTERVAL &&
@@ -681,10 +682,14 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
 
     state.RecordVariant("agg.ordered_arg_sort", "grouped_agg_ext");
     if (is_ungrouped) {
-        DeviceColumn zero_idx =
-            MakeConstantColumnOnGpu(Value::INTEGER(0), LogicalType::INTEGER, 1ULL, state.device_id);
+        if (sorted_n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            throw NotImplementedException("Ordered aggregate exceeds signed row-id capacity");
+        }
+        const int32_t pick_pos = pick_last ? static_cast<int32_t>(sorted_n - 1ULL) : 0;
+        DeviceColumn pick_idx = MakeConstantColumnOnGpu(
+            Value::INTEGER(pick_pos), LogicalType::INTEGER, 1ULL, state.device_id);
         DeviceColumn one =
-            GatherColumn(sorted_val, zero_idx.data.As<int32_t>(), 1ULL, false, state.device_id);
+            GatherColumn(sorted_val, pick_idx.data.As<int32_t>(), 1ULL, false, state.device_id);
         if (one.logical_type != ba.return_type) {
             one = CastColumnOnGpu(state, one, ba.return_type);
         }
@@ -695,9 +700,10 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
         GatherColumn(gid_cur, d_perm.As<int32_t>(), sorted_n, false, state.device_id);
     DeviceColumn arange_i32 = MakeArangeI32ColOnGpu(state, sorted_n);
     DeviceColumn win_idx = EvalSingleScalarExtOpOnGpu(
-        state, sorted_gid, total_groups, /*is_ungrouped=*/false, TENZZA_AGG_OP_MIN, arange_i32,
+        state, sorted_gid, total_groups, /*is_ungrouped=*/false,
+        pick_last ? TENZZA_AGG_OP_MAX : TENZZA_AGG_OP_MIN, arange_i32,
         nullptr, nullptr, LogicalType::INTEGER, TENZZA_DTYPE_I32, /*fill_zero_if_missing=*/false,
-        "agg.ordered_arg_first_idx");
+        pick_last ? "agg.ordered_arg_last_idx" : "agg.ordered_arg_first_idx");
     win_idx = CoalesceNullToNegOneI32(state, win_idx);
     EnsureFlatOnGpu(win_idx, state.device_id);
     DeviceColumn out = GatherColumn(sorted_val, win_idx.data.As<int32_t>(), total_groups,
@@ -737,7 +743,8 @@ DeviceColumn RunOrderedModeOnGpu(ExecRuntimeState &state, const DeviceTable &inp
                                               ob.null_order == OrderByNullType::NULLS_FIRST));
         }
         return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba,
-                                      items, /*flip_direction=*/false, /*keep_null_x=*/false);
+                                      items, /*flip_direction=*/false, /*pick_last=*/false,
+                                      /*keep_null_x=*/false);
     }
 
     CheckNonBinaryCollationOrThrow(*ba.children[0]);
@@ -1471,7 +1478,8 @@ DeviceColumn RunSingleHllExtAggOnGpu(ExecRuntimeState &state, const DeviceTable 
                                  lname == "arg_max_null");
             const bool keep_null_x = (lname == "arg_min_null" || lname == "arg_max_null");
             return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba,
-                                          items, /*flip_direction=*/is_max, keep_null_x);
+                                          items, /*flip_direction=*/is_max,
+                                          /*pick_last=*/false, keep_null_x);
         }
     }
 
@@ -1489,7 +1497,8 @@ DeviceColumn RunSingleHllExtAggOnGpu(ExecRuntimeState &state, const DeviceTable 
         const bool is_last = (lname == "last");
         const bool keep_null_x = (lname != "any_value");
         return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba,
-                                      items, /*flip_direction=*/is_last, keep_null_x);
+                                      items, /*flip_direction=*/false,
+                                      /*pick_last=*/is_last, keep_null_x);
     }
 
     // 6. Ordered MODE(x ORDER BY ...) / MODE() WITHIN GROUP (ORDER BY x).

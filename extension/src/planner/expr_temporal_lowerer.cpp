@@ -1367,20 +1367,17 @@ bool LowerEpochUsNsHelper(ExprLoweringBuilder &b, const BoundFunctionExpression 
         return true;
     }
     handled = true;
-    uint8_t x = 0u, y = 0u, z = 0u;
-    const TenzzaDType s_dt = (sid == LogicalTypeId::DATE) ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64;
-    const uint8_t s_aux = static_cast<uint8_t>(s_dt);
-    if (!b.LowerNode(*fn.children[0], x) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, x, 0u, 0u, 0u, s_aux),
-                     y) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, y, y), z)) {
-        return false;
-    }
+    uint8_t x = 0u;
+    if (!b.LowerNode(*fn.children[0], x)) return false;
 
     if (sid == LogicalTypeId::DATE) {
-        uint8_t d64 = 0u, sd = 0u, c_mul = 0u;
+        uint8_t y = 0u, z = 0u, d64 = 0u, sd = 0u, c_mul = 0u;
         used_checked_ovf = true;
-        if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, x, 0u, 0u, 0u,
+        if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, x, 0u, 0u, 0u,
+                                       static_cast<uint8_t>(TENZZA_DTYPE_I32)),
+                         y) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, y, y), z) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, x, 0u, 0u, 0u,
                                        static_cast<uint8_t>(TENZZA_DTYPE_I32)),
                          d64) ||
             !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, d64, z), sd) ||
@@ -1391,17 +1388,32 @@ bool LowerEpochUsNsHelper(ExprLoweringBuilder &b, const BoundFunctionExpression 
             MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, sd, c_mul, 0u, ov_fl), out_reg);
     }
 
-    if (!is_ns) {
-        return b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, x, z), out_reg);
-    }
-    used_checked_ovf = true;
-    uint8_t sx = 0u, c1000 = 0u;
-    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, x, z), sx) ||
-        !b.EmitConstI64(1000LL, c1000)) {
+    // DuckDB 1.3.0 Timestamp::IsFinite(ts) returns NULL only for +/-INT64_MAX (+/-infinity),
+    // preserving INT64_MIN (-9223372036854775808) as finite.
+    const int64_t kPosInf = std::numeric_limits<int64_t>::max();
+    const int64_t kNegInf = -std::numeric_limits<int64_t>::max();
+    uint8_t c_pos = 0u, c_neg = 0u, null_i64 = 0u, eq_pos = 0u, eq_neg = 0u, is_inf = 0u;
+    uint8_t fin_x = 0u;
+    if (!b.EmitConstI64(kPosInf, c_pos) || !b.EmitConstI64(kNegInf, c_neg) ||
+        !b.EmitNullConst(LogicalType::BIGINT, null_i64) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, c_pos), eq_pos) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, x, c_neg), eq_neg) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, eq_pos, eq_neg), is_inf) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_inf, null_i64, x),
+                     fin_x)) {
         return false;
     }
-    return b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, sx, c1000, 0u, ov_fl),
-                       out_reg);
+    if (!is_ns) {
+        out_reg = fin_x;
+        return true;
+    }
+    used_checked_ovf = true;
+    uint8_t c1000 = 0u;
+    if (!b.EmitConstI64(1000LL, c1000)) {
+        return false;
+    }
+    return b.EmitInstr(
+        MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, fin_x, c1000, 0u, ov_fl), out_reg);
 }
 
 bool LowerMakeTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpression &fn,
@@ -1417,14 +1429,26 @@ bool LowerMakeTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpress
         fn.children[0]->return_type.id() == LogicalTypeId::BIGINT) {
         handled = true;
         used_checked_ovf = true;
-        uint8_t sreg = 0u, abs_s = 0u, c1 = 0u, abs_p1 = 0u, chk_z = 0u;
+        // DuckDB 1.3.0 Timestamp::IsFinite(ts) rejects +/-INT64_MAX (+/-9223372036854775807),
+        // while INT64_MIN (-9223372036854775808) is finite per timestamp_t::ninfinity().
+        const int64_t kPosInf = std::numeric_limits<int64_t>::max();
+        const int64_t kNegInf = -std::numeric_limits<int64_t>::max();
+        uint8_t sreg = 0u, c_pos = 0u, c_neg = 0u, c0 = 0u, c1 = 0u;
+        uint8_t eq_pos = 0u, eq_neg = 0u, is_inf = 0u, chk_in = 0u, chk_p1 = 0u, chk_z = 0u;
         if (!b.LowerNode(*fn.children[0], sreg) ||
-            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ABS, TENZZA_DTYPE_I64, sreg, 0u, 0u, ov_fl),
-                         abs_s) ||
-            !b.EmitConstI64(1LL, c1) ||
-            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, abs_s, c1, 0u, ov_fl),
-                         abs_p1) ||
-            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, abs_p1, abs_p1),
+            !b.EmitConstI64(kPosInf, c_pos) || !b.EmitConstI64(kNegInf, c_neg) ||
+            !b.EmitConstI64(0LL, c0) || !b.EmitConstI64(1LL, c1) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, sreg, c_pos),
+                         eq_pos) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, sreg, c_neg),
+                         eq_neg) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, eq_pos, eq_neg),
+                         is_inf) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, is_inf, c_pos, c0),
+                         chk_in) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, chk_in, c1, 0u, ov_fl),
+                         chk_p1) ||
+            !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, chk_p1, chk_p1),
                          chk_z)) {
             return false;
         }
@@ -1453,67 +1477,55 @@ bool LowerMakeTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpress
         return false;
     }
 
-    uint8_t date_r = 0u, d64 = 0u, hm_or = 0u, dhm_or = 0u, dhm_nn = 0u, s_nn = 0u, all_nn = 0u;
-    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_MAKE_DATE, TENZZA_DTYPE_I32, yr, mr, dr, ov_fl),
+    // 1. Compute `all_nn` across all 6 arguments FIRST so rows with ANY NULL input substitute
+    //    safe `(1970, 1, 1)` before `MAKE_DATE` and `d64 * 86400e6` (matching DuckDB SenaryExecutor).
+    uint8_t ym_or = 0u, ymd_or = 0u, hm_or = 0u, i5_or = 0u, i5_nn = 0u, s_nn = 0u, all_nn = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, yr, mr), ym_or) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, ym_or, dr), ymd_or) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, hr, minr), hm_or) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, ymd_or, hm_or), i5_or) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, i5_or), i5_nn) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, sr), s_nn) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, i5_nn, s_nn), all_nn)) {
+        return false;
+    }
+
+    // 2. Materialize safe date & day microseconds immediately (frees yr/mr/dr live registers).
+    uint8_t c1970 = 0u, c1 = 0u, c86400e6 = 0u;
+    uint8_t safe_y = 0u, safe_mo = 0u, safe_d = 0u, date_r = 0u, d64 = 0u, day_us = 0u;
+    if (!b.EmitConstI64(1970LL, c1970) || !b.EmitConstI64(1LL, c1) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, all_nn, yr, c1970),
+                     safe_y) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, all_nn, mr, c1),
+                     safe_mo) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, all_nn, dr, c1),
+                     safe_d) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MAKE_DATE, TENZZA_DTYPE_I32, safe_y, safe_mo,
+                                   safe_d, ov_fl),
                      date_r) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, date_r, 0u, 0u, 0u,
                                    static_cast<uint8_t>(TENZZA_DTYPE_I32)),
                      d64) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, hr, minr), hm_or) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_OR, TENZZA_DTYPE_I64, d64, hm_or), dhm_or) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, dhm_or), dhm_nn) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, sr), s_nn) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, dhm_nn, s_nn), all_nn)) {
-        return false;
-    }
-
-    uint8_t c0 = 0u, c1 = 0u, c24 = 0u, c60 = 0u, c60e6 = 0u, c86400e6 = 0u, c_i64max = 0u;
-    uint8_t c0_f = 0u, c60_f = 0u, c1e6_f = 0u, null_ts = 0u;
-    if (!b.EmitConstI64(0LL, c0) || !b.EmitConstI64(1LL, c1) || !b.EmitConstI64(24LL, c24) ||
-        !b.EmitConstI64(60LL, c60) || !b.EmitConstI64(60000000LL, c60e6) ||
         !b.EmitConstI64(86400000000LL, c86400e6) ||
-        !b.EmitConstI64(std::numeric_limits<int64_t>::max(), c_i64max) ||
-        !b.EmitConstF64(0.0, c0_f) || !b.EmitConstF64(60.0, c60_f) ||
-        !b.EmitConstF64(1000000.0, c1e6_f) || !b.EmitNullConst(LogicalType::TIMESTAMP, null_ts)) {
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, d64, c86400e6, 0u,
+                                   ov_fl),
+                     day_us)) {
         return false;
     }
 
-    // Validate time fields per DuckDB Time::IsValidTime:
-    // (0 <= H < 24 && 0 <= M < 60 && 0.0 <= S <= 60.0) || (H == 24 && M == 0 && S == 0.0).
-    uint8_t s_ge0 = 0u, s_le60 = 0u, s_ok = 0u;
-    uint8_t hm_nn = 0u, h_lt24 = 0u, m_lt60 = 0u, hm1 = 0u, hm_ok = 0u, reg_ok = 0u;
-    uint8_t h_eq24 = 0u, m_eq0 = 0u, s_eq0 = 0u, hm24 = 0u, h24_ok = 0u;
-    uint8_t vt = 0u, nvt = 0u, real_bad = 0u;
-    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, sr, c0_f),
+    // 3. Validate & convert seconds to microseconds (exact DuckDB MakeTimeOperator rounding).
+    uint8_t c0_f = 0u, c60_f = 0u, c1e6_f = 0u;
+    uint8_t s_ge0 = 0u, s_le60 = 0u, s_ok = 0u, safe_s = 0u;
+    uint8_t ss_f = 0u, frac = 0u, us_f = 0u, us_rnd = 0u, ss_us_f = 0u, sec_us_f = 0u, sec_us = 0u;
+    if (!b.EmitConstF64(0.0, c0_f) || !b.EmitConstF64(60.0, c60_f) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, sr, c0_f),
                      s_ge0) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, sr, c60_f),
                      s_le60) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, s_ge0, s_le60), s_ok) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, hm_or, c0),
-                     hm_nn) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, hr, c24), h_lt24) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, minr, c60), m_lt60) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm_nn, h_lt24), hm1) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm1, m_lt60), hm_ok) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm_ok, s_ok), reg_ok) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, hr, c24), h_eq24) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, minr, c0), m_eq0) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_EQUAL, TENZZA_DTYPE_BOOL, sr, c0_f), s_eq0) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, h_eq24, m_eq0), hm24) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm24, s_eq0), h24_ok) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL, reg_ok, h24_ok), vt) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_NOT, TENZZA_DTYPE_BOOL, vt), nvt) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, all_nn, nvt), real_bad)) {
-        return false;
-    }
-
-    uint8_t safe_h = 0u, safe_m = 0u, safe_s = 0u;
-    uint8_t ss_f = 0u, frac = 0u, us_f = 0u, us_rnd = 0u, ss_us_f = 0u, sec_us_f = 0u, sec_us = 0u;
-    uint8_t h60 = 0u, hm = 0u, hm_us = 0u, time_us = 0u;
-    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, vt, hr, c0), safe_h) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, vt, minr, c0), safe_m) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_F64, s_ok, sr, c0_f),
                      safe_s) ||
+        !b.EmitConstF64(1000000.0, c1e6_f) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_TRUNC, TENZZA_DTYPE_F64, safe_s), ss_f) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_F64, safe_s, ss_f), frac) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_F64, frac, c1e6_f), us_f) ||
@@ -1524,27 +1536,54 @@ bool LowerMakeTimestampHelper(ExprLoweringBuilder &b, const BoundFunctionExpress
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_F64, ss_us_f, us_rnd), sec_us_f) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I64, sec_us_f, 0u, 0u, 0u,
                                    static_cast<uint8_t>(TENZZA_DTYPE_F64)),
-                     sec_us) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, safe_h, c60), h60) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, h60, safe_m), hm) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, hm, c60e6), hm_us) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, hm_us, sec_us), time_us)) {
+                     sec_us)) {
         return false;
     }
 
-    uint8_t day_us = 0u, ts0 = 0u, abs_ts = 0u, chk_in = 0u, chk_p1 = 0u, chk_z = 0u, ts_chk = 0u;
-    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, d64, c86400e6, 0u, ov_fl),
-                     day_us) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, day_us, time_us, 0u, ov_fl),
+    // 4. Validate time per DuckDB Time::IsValidTime:
+    //    (0 <= H <= 24 && 0 <= M < 60 && 0.0 <= S <= 60.0) && (raw_time_us <= 86400e6)
+    //    is algebraically equivalent to (0<=H<24, 0<=M<60, 0<=S<=60) || (H==24, M==0, S_us==0).
+    uint8_t c0 = 0u, c24 = 0u, c60 = 0u, c60e6 = 0u;
+    uint8_t hm_nn = 0u, h_le24 = 0u, m_lt60 = 0u, hm1 = 0u, hm_ok = 0u, base_ok = 0u;
+    uint8_t h60 = 0u, hm = 0u, hm_us = 0u, raw_time_us = 0u, t_le_day = 0u, vt = 0u, time_us = 0u;
+    if (!b.EmitConstI64(0LL, c0) || !b.EmitConstI64(24LL, c24) || !b.EmitConstI64(60LL, c60) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_GREATER_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, hm_or, c0),
+                     hm_nn) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, hr, c24),
+                     h_le24) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_BOOL, minr, c60), m_lt60) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm_nn, h_le24), hm1) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm1, m_lt60), hm_ok) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, hm_ok, s_ok), base_ok) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, hr, c60), h60) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, h60, minr), hm) ||
+        !b.EmitConstI64(60000000LL, c60e6) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_MULTIPLY, TENZZA_DTYPE_I64, hm, c60e6), hm_us) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, hm_us, sec_us), raw_time_us) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_LESS_THAN_OR_EQUAL, TENZZA_DTYPE_BOOL, raw_time_us,
+                                   c86400e6),
+                     t_le_day) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, base_ok, t_le_day), vt) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, vt, raw_time_us, c0),
+                     time_us)) {
+        return false;
+    }
+
+    // 5. Combine day_us + time_us and reject invalid time or +INT64_MAX (+infinity).
+    //    Note: non-overflowing day_us >= -9223372022400000000 and time_us >= 0, so ts0 > -INT64_MAX.
+    uint8_t c_i64max = 0u, null_ts = 0u;
+    uint8_t ts0 = 0u, bad_in = 0u, chk_in = 0u, chk_p1 = 0u, ts_chk = 0u;
+    if (!b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, day_us, time_us, 0u, ov_fl),
                      ts0) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ABS, TENZZA_DTYPE_I64, ts0, 0u, 0u, ov_fl), abs_ts) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, real_bad, c_i64max,
-                                   abs_ts),
+        !b.EmitConstI64(std::numeric_limits<int64_t>::max(), c_i64max) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, vt, ts0, c_i64max),
+                     bad_in) ||
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_I64, all_nn, bad_in, c0),
                      chk_in) ||
         !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, chk_in, c1, 0u, ov_fl),
                      chk_p1) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, chk_p1, chk_p1), chk_z) ||
-        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, ts0, chk_z), ts_chk)) {
+        !b.EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, chk_p1, c1), ts_chk) ||
+        !b.EmitNullConst(LogicalType::TIMESTAMP, null_ts)) {
         return false;
     }
     return b.EmitInstr(

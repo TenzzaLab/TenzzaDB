@@ -312,11 +312,84 @@ __device__ __forceinline__ uint32_t DecodeUtf8CodepointDev(const uint8_t *p, uin
     return static_cast<uint32_t>(b0);
 }
 
+// Whitelist verified exhaustively against DuckDB 1.3.0 utf8proc across 0x0000..0x10FFFF:
+// every accepted codepoint has boundclass in {OTHER, EXTENDED_PICTOGRAPHIC, LV, LVT} with
+// indic_conjunct_break == NONE, EXCEPT Latin combining marks 0x0300..0x036F (boundclass EXTEND).
+// Any complex UAX #29 codepoint (Regional Indicators, Hangul Jamo, ZWJ/VS/modifiers, Indic,
+// Semitic, Japanese combining marks, control chars in non-ASCII strings, or invalid UTF-8)
+// fails closed via kExtFlagUnsup so DuckDB utf8proc handles it with 100% UAX #29 exactness.
+__device__ __forceinline__ bool IsSafeReverseUtf8CpDev(uint32_t cp) {
+    if (cp >= 0x0020u && cp <= 0x007Eu) return true;
+    if (cp >= 0x00A0u && cp <= 0x036Fu && cp != 0x00ADu) return true;
+    if (cp >= 0x0370u && cp <= 0x052Fu && !(cp >= 0x0483u && cp <= 0x0489u)) return true;
+    if (cp >= 0x2010u && cp <= 0x2027u) return true;
+    if (cp >= 0x2030u && cp <= 0x205Eu) return true;
+    if (cp >= 0x2100u && cp <= 0x2BFFu) return true;
+    if (cp >= 0x3000u && cp <= 0x3029u) return true;
+    if (cp >= 0x3030u && cp <= 0x3098u) return true;
+    if (cp >= 0x309Bu && cp <= 0x30FFu) return true;
+    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;
+    if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;
+    if (cp >= 0x1F600u && cp <= 0x1F64Fu) return true;
+    if (cp >= 0x1F680u && cp <= 0x1F6FFu) return true;
+    if (cp >= 0x1F900u && cp <= 0x1F9FFu) return true;
+    return false;
+}
+
+__device__ __forceinline__ bool IsReverseUtf8SupportedDev(const uint8_t *src, uint32_t len) {
+    uint32_t i = 0u;
+    while (i < len && src[i] < 0x80u) {
+        ++i;
+    }
+    if (i == len) return true; // Pure ASCII: byte reversal matches DuckDB StrReverseASCII.
+    // Non-ASCII string: validate strict UTF-8 and verify every codepoint is in safe whitelist.
+    for (uint32_t j = 0u; j < i; ++j) {
+        if (!IsSafeReverseUtf8CpDev(static_cast<uint32_t>(src[j]))) return false;
+    }
+    while (i < len) {
+        const uint8_t b0 = src[i];
+        uint32_t cp = 0u;
+        uint32_t cp_len = 1u;
+        if (b0 < 0x80u) {
+            cp = static_cast<uint32_t>(b0);
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            if (i + 1u >= len || (src[i + 1u] & 0xC0u) != 0x80u) return false;
+            cp = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6u) |
+                 static_cast<uint32_t>(src[i + 1u] & 0x3Fu);
+            if (cp < 0x80u) return false;
+            cp_len = 2u;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            if (i + 2u >= len || (src[i + 1u] & 0xC0u) != 0x80u ||
+                (src[i + 2u] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12u) |
+                 ((static_cast<uint32_t>(src[i + 1u] & 0x3Fu)) << 6u) |
+                 static_cast<uint32_t>(src[i + 2u] & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+            cp_len = 3u;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            if (i + 3u >= len || (src[i + 1u] & 0xC0u) != 0x80u ||
+                (src[i + 2u] & 0xC0u) != 0x80u || (src[i + 3u] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0 & 0x07u)) << 18u) |
+                 ((static_cast<uint32_t>(src[i + 1u] & 0x3Fu)) << 12u) |
+                 ((static_cast<uint32_t>(src[i + 2u] & 0x3Fu)) << 6u) |
+                 static_cast<uint32_t>(src[i + 3u] & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+            cp_len = 4u;
+        } else {
+            return false;
+        }
+        if (!IsSafeReverseUtf8CpDev(cp)) return false;
+        i += cp_len;
+    }
+    return true;
+}
+
 __device__ __forceinline__ bool IsGraphemeExtendCpDev(uint32_t cp) {
-    return (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
-           (cp >= 0x1DC0u && cp <= 0x1DFFu) || (cp >= 0x20D0u && cp <= 0x20FFu) ||
-           (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
-           (cp >= 0x1F3FBu && cp <= 0x1F3FFu);
+    return (cp >= 0x0300u && cp <= 0x036Fu);
 }
 
 __device__ __forceinline__ void ReverseUtf8Dev(const uint8_t *src, uint32_t len, uint8_t *dst) {
@@ -335,26 +408,13 @@ __device__ __forceinline__ void ReverseUtf8Dev(const uint8_t *src, uint32_t len,
     uint32_t i = 0u;
     while (i < len) {
         uint32_t cp_len = 1u;
-        const uint32_t cp = DecodeUtf8CodepointDev(src, i, len, cp_len);
+        (void)DecodeUtf8CodepointDev(src, i, len, cp_len);
         uint32_t end = i + cp_len;
-        if (cp == static_cast<uint32_t>('\r') && end < len &&
-            src[end] == static_cast<uint8_t>('\n')) {
-            ++end;
-        }
         while (end < len) {
             uint32_t nlen = 1u;
             const uint32_t ncp = DecodeUtf8CodepointDev(src, end, len, nlen);
             if (IsGraphemeExtendCpDev(ncp)) {
                 end += nlen;
-                continue;
-            }
-            if (ncp == 0x200Du) {
-                end += nlen;
-                if (end < len) {
-                    uint32_t jlen = 1u;
-                    (void)DecodeUtf8CodepointDev(src, end, len, jlen);
-                    end += jlen;
-                }
                 continue;
             }
             break;
@@ -574,6 +634,7 @@ __global__ void DynamicSliceCopyKernel(ExtStrInputDev src, const uint32_t *__res
 // 3. UTF-8 Aware REVERSE Kernel
 // ---------------------------------------------------------------------------
 
+template <bool SrcFsst>
 __global__ void DynamicReverseMeasureKernel(ExtStrInputDev src,
                                             const uint64_t *__restrict__ d_filter_bits,
                                             uint64_t row_count, uint32_t *__restrict__ d_row_len,
@@ -619,7 +680,21 @@ __global__ void DynamicReverseMeasureKernel(ExtStrInputDev src,
                     } else if (sp.is_fsst && slen > static_cast<uint64_t>(kFsstStackBufBytes)) {
                         l_err |= kExtFlagUnsup;
                     } else {
-                        out_len = static_cast<uint32_t>(slen);
+                        const uint32_t rlen = static_cast<uint32_t>(slen);
+                        bool ok_rev = true;
+                        if (!sp.is_fsst) {
+                            ok_rev = IsReverseUtf8SupportedDev(sp.ptr, rlen);
+                        } else if constexpr (SrcFsst) {
+                            uint8_t sbuf[kFsstStackBufBytes];
+                            const uint32_t dec_len = tenzza::tl::FsstDecompressTo(
+                                sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, sbuf, 0u);
+                            ok_rev = IsReverseUtf8SupportedDev(sbuf, dec_len);
+                        }
+                        if (!ok_rev) {
+                            l_err |= kExtFlagUnsup;
+                        } else {
+                            out_len = rlen;
+                        }
                     }
                 }
             }
@@ -1006,9 +1081,15 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
                 d_row_len, d_offsets, b_valid.As<uint64_t>(), d_meta->flags, &d_meta->total_bytes);
         }
     } else if (mode == TENZZA_STR_DYN_REVERSE) {
-        DynamicReverseMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_filter_bits, total_rows, d_row_len, d_offsets, b_valid.As<uint64_t>(),
-            d_meta->flags, &d_meta->total_bytes);
+        if (!src_fsst) {
+            DynamicReverseMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_filter_bits, total_rows, d_row_len, d_offsets, b_valid.As<uint64_t>(),
+                d_meta->flags, &d_meta->total_bytes);
+        } else {
+            DynamicReverseMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_filter_bits, total_rows, d_row_len, d_offsets, b_valid.As<uint64_t>(),
+                d_meta->flags, &d_meta->total_bytes);
+        }
     } else {
         DynamicRepeatMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
             src_dev, arg1_dev, d_filter_bits, total_rows, d_row_len, d_offsets,

@@ -550,7 +550,8 @@ DeviceColumn EvaluateBoundFunctionLeaf(ExecRuntimeState &state, const DeviceTabl
     DeviceBuffer owned_ids;
     const uint32_t *ids_ptr = nullptr;
     uint64_t surviving = input.row_count;
-    if (ResolveFilterSurvivingRowsOnGpu(state, input, owned_ids, ids_ptr, surviving) &&
+    if (!fn.children.empty() &&
+        ResolveFilterSurvivingRowsOnGpu(state, input, owned_ids, ids_ptr, surviving) &&
         surviving < input.row_count) {
         if (surviving == 0ULL) {
             return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
@@ -910,6 +911,8 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
             res.logical_type = fn.return_type;
             return res;
         }
+        std::vector<LogicalType> types(1u, fn.children[0]->return_type);
+        return EvaluateLeafNodeViaDuckDBMasked(state, input, fn, args, types);
     }
 
     if (lname == "repeat" && fn.children.size() == 2 &&
@@ -1779,7 +1782,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             (op == TENZZA_EOP_AND && conj.children.size() > 1u && input.row_count > 0ULL &&
              input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
              (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER ||
-              site == ExprLoweringSite::AGG_FILTER || site == ExprLoweringSite::JOIN_RESIDUAL));
+              site == ExprLoweringSite::AGG_FILTER));
         for (size_t i = 1; i < conj.children.size(); ++i) {
             DeviceColumn rhs;
             if (can_mask_and) {
@@ -1864,11 +1867,11 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                 c, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
         }
         if (et == ExpressionType::OPERATOR_COALESCE && !op.children.empty()) {
+            const ExprLoweringSite csite = DowngradeFilterSite(site);
             DeviceColumn sp_res;
-            if (TryEvalSplitPartCoalesceOnGpu(state, input, op, site, sp_res)) {
+            if (TryEvalSplitPartCoalesceOnGpu(state, input, op, csite, sp_res)) {
                 return sp_res;
             }
-            const ExprLoweringSite csite = DowngradeFilterSite(site);
             DeviceColumn acc = EvaluateExprOnGpu(state, input, *op.children[0], csite);
             if (acc.logical_type != op.return_type) {
                 acc = CastColumnOnGpu(state, acc, op.return_type);
@@ -1885,8 +1888,9 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         }
         if ((et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) &&
             op.children.size() >= 1) {
+            const ExprLoweringSite csite = DowngradeFilterSite(site);
             DeviceColumn in_res;
-            if (TryEvalInListOnGpu(state, input, op, site, in_res)) {
+            if (TryEvalInListOnGpu(state, input, op, csite, in_res)) {
                 return in_res;
             }
             if (op.children.size() < 2) {
@@ -1897,7 +1901,6 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             const bool is_not_in = (et == ExpressionType::COMPARE_NOT_IN);
             const TenzzaExprOp cmp_op = is_not_in ? TENZZA_EOP_NOT_EQUAL : TENZZA_EOP_EQUAL;
             const TenzzaExprOp fold_op = is_not_in ? TENZZA_EOP_AND : TENZZA_EOP_OR;
-            const ExprLoweringSite csite = DowngradeFilterSite(site);
             DeviceColumn lhs = EvaluateExprOnGpu(state, input, *op.children[0], csite);
             DeviceColumn rhs0 = EvaluateExprOnGpu(state, input, *op.children[1], csite);
             if (rhs0.dtype != lhs.dtype) {
@@ -1921,6 +1924,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
     case ExpressionClass::BOUND_COMPARISON: {
         const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
         const ExpressionType cmp_et = cmp.GetExpressionType();
+        const ExprLoweringSite csite = DowngradeFilterSite(site);
         if (!state.disable_specializations && cmp.left && cmp.right &&
             cmp.left->return_type.id() == LogicalTypeId::VARCHAR &&
             cmp.right->return_type.id() == LogicalTypeId::VARCHAR &&
@@ -1940,7 +1944,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             std::string c_str;
             if (TryExtractConstString(*cmp.right, c_null, c_str) &&
                 !ExprContainsColumnOrBoundRef(*cmp.right)) {
-                DeviceColumn lhs_c = EvaluateExprOnGpu(state, input, *cmp.left, site);
+                DeviceColumn lhs_c = EvaluateExprOnGpu(state, input, *cmp.left, csite);
                 DeviceColumn dict_res;
                 const Value c_val = c_null ? Value(LogicalType::VARCHAR) : Value(c_str);
                 if (TryEvalStringCmpConstOnTransientDict(state, lhs_c, str_cmp_op, c_val, true,
@@ -1954,7 +1958,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             }
             if (TryExtractConstString(*cmp.left, c_null, c_str) &&
                 !ExprContainsColumnOrBoundRef(*cmp.left)) {
-                DeviceColumn rhs_c = EvaluateExprOnGpu(state, input, *cmp.right, site);
+                DeviceColumn rhs_c = EvaluateExprOnGpu(state, input, *cmp.right, csite);
                 DeviceColumn dict_res;
                 const Value c_val = c_null ? Value(LogicalType::VARCHAR) : Value(c_str);
                 if (TryEvalStringCmpConstOnTransientDict(state, rhs_c, str_cmp_op, c_val, false,
@@ -1967,7 +1971,6 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                                       TENZZA_DTYPE_BOOL);
             }
         }
-        const ExprLoweringSite csite = DowngradeFilterSite(site);
         DeviceColumn l = EvaluateExprOnGpu(state, input, *cmp.left, csite);
         DeviceColumn r = EvaluateExprOnGpu(state, input, *cmp.right, csite);
         if (l.logical_type.id() == LogicalTypeId::SQLNULL ||
@@ -2045,12 +2048,13 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
     }
     case ExpressionClass::BOUND_BETWEEN: {
         const BoundBetweenExpression &b = expr.Cast<BoundBetweenExpression>();
-        DeviceColumn x = EvaluateExprOnGpu(state, input, *b.input, site);
+        const ExprLoweringSite csite = DowngradeFilterSite(site);
+        DeviceColumn x = EvaluateExprOnGpu(state, input, *b.input, csite);
         if (x.logical_type.id() == LogicalTypeId::SQLNULL) {
             return MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
         }
-        DeviceColumn lo = EvaluateExprOnGpu(state, input, *b.lower, site);
-        DeviceColumn hi = EvaluateExprOnGpu(state, input, *b.upper, site);
+        DeviceColumn lo = EvaluateExprOnGpu(state, input, *b.lower, csite);
+        DeviceColumn hi = EvaluateExprOnGpu(state, input, *b.upper, csite);
         if (lo.logical_type.id() == LogicalTypeId::SQLNULL) {
             lo = MakeAllNullColumnOnGpu(x.logical_type, input.row_count, state.device_id);
         } else if (lo.dtype != x.dtype) {
@@ -2073,6 +2077,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
     }
     case ExpressionClass::BOUND_CASE: {
         const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
+        const ExprLoweringSite csite = DowngradeFilterSite(site);
         bool has_error_branch = ce.else_expr && ContainsErrorFunction(*ce.else_expr);
         for (size_t i = 0; !has_error_branch && i < ce.case_checks.size(); ++i) {
             if (ce.case_checks[i].then_expr &&
@@ -2111,16 +2116,16 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             for (size_t i = 0; i < ce.case_checks.size(); ++i) {
                 const auto &chk = ce.case_checks[i];
                 DeviceColumn cond = (i == 0 && !input.has_filter_bitmask)
-                    ? EvaluateExprOnGpu(state, input, *chk.when_expr, site)
+                    ? EvaluateExprOnGpu(state, input, *chk.when_expr, csite)
                     : EvaluateSelectedBranch(state, input, *chk.when_expr, remaining,
-                                             LogicalType::BOOLEAN, site);
+                                             LogicalType::BOOLEAN, csite);
                 if (cond.dtype != TENZZA_DTYPE_BOOL) {
                     cond = CastColumnOnGpu(state, cond, LogicalType::BOOLEAN);
                 }
                 DeviceColumn active = EvalUnaryVmOp(state, TENZZA_EOP_IS_TRUE, cond,
                                                        LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
                 DeviceColumn arm = EvaluateSelectedBranch(state, input, *chk.then_expr,
-                                                             active, ce.return_type, site);
+                                                             active, ce.return_type, csite);
                 acc = EvalCaseWhenVmOp(state, active, arm, acc, ce.return_type);
                 DeviceColumn inactive = EvalUnaryVmOp(state, TENZZA_EOP_NOT, active,
                                                          LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
@@ -2129,7 +2134,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             }
             if (ce.else_expr) {
                 DeviceColumn other = EvaluateSelectedBranch(state, input, *ce.else_expr,
-                                                               remaining, ce.return_type, site);
+                                                               remaining, ce.return_type, csite);
                 return EvalCaseWhenVmOp(state, remaining, other, acc, ce.return_type);
             }
             return acc;
@@ -2141,7 +2146,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         if (ce.return_type.id() == LogicalTypeId::VARCHAR &&
             (ce.case_checks.size() >= 2u || !input.has_filter_bitmask)) {
             DeviceColumn case_res;
-            if (TryEvalVarcharCaseWhenOnGpu(state, input, ce, site, case_res)) {
+            if (TryEvalVarcharCaseWhenOnGpu(state, input, ce, csite, case_res)) {
                 return case_res;
             }
         }
@@ -2151,7 +2156,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         // (avoiding >4 GiB unpack) and embeds short constant literals inline via STRING_SLICE_LIT.
         if (ce.return_type.id() == LogicalTypeId::VARCHAR && ce.case_checks.size() == 1u) {
             const BoundCaseCheck &chk = ce.case_checks[0];
-            DeviceColumn cond = EvaluateExprOnGpu(state, input, *chk.when_expr, site);
+            DeviceColumn cond = EvaluateExprOnGpu(state, input, *chk.when_expr, csite);
             if (cond.dtype != TENZZA_DTYPE_BOOL) {
                 cond = CastColumnOnGpu(state, cond, LogicalType::BOOLEAN);
             }
@@ -2173,7 +2178,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                                                   true, else_null, else_lit, ce.return_type);
             }
             if (!then_is_lit && else_is_lit) {
-                DeviceColumn then_v = EvaluateExprOnGpu(state, input, *chk.then_expr, site);
+                DeviceColumn then_v = EvaluateExprOnGpu(state, input, *chk.then_expr, csite);
                 if (then_v.logical_type != ce.return_type) {
                     then_v = CastColumnOnGpu(state, then_v, ce.return_type);
                 }
@@ -2185,7 +2190,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                                                   false, false, std::string(), ce.return_type);
             }
             if (then_is_lit && !else_is_lit) {
-                DeviceColumn else_v = EvaluateExprOnGpu(state, input, *ce.else_expr, site);
+                DeviceColumn else_v = EvaluateExprOnGpu(state, input, *ce.else_expr, csite);
                 if (else_v.logical_type != ce.return_type) {
                     else_v = CastColumnOnGpu(state, else_v, ce.return_type);
                 }
@@ -2196,14 +2201,14 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
                 return EvalCaseWhenVarcharLitVmOp(state, cond, &else_v, true, then_null, then_lit,
                                                   false, false, std::string(), ce.return_type);
             }
-            DeviceColumn then_v = EvaluateExprOnGpu(state, input, *chk.then_expr, site);
+            DeviceColumn then_v = EvaluateExprOnGpu(state, input, *chk.then_expr, csite);
             if (then_v.logical_type != ce.return_type) {
                 then_v = CastColumnOnGpu(state, then_v, ce.return_type);
             }
             if (then_v.IsStoreRef() && then_v.dtype == TENZZA_DTYPE_VARCHAR) {
                 then_v = SelectiveGatherStoreRefVarcharForCase(state, then_v, cond, false, input);
             }
-            DeviceColumn else_v = EvaluateExprOnGpu(state, input, *ce.else_expr, site);
+            DeviceColumn else_v = EvaluateExprOnGpu(state, input, *ce.else_expr, csite);
             if (else_v.logical_type != ce.return_type) {
                 else_v = CastColumnOnGpu(state, else_v, ce.return_type);
             }
@@ -2214,7 +2219,7 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         }
 
         DeviceColumn acc = ce.else_expr
-                                  ? EvaluateExprOnGpu(state, input, *ce.else_expr, site)
+                                  ? EvaluateExprOnGpu(state, input, *ce.else_expr, csite)
                                   : MakeAllNullColumnOnGpu(ce.return_type, input.row_count,
                                                            state.device_id);
         if (acc.logical_type != ce.return_type) {
@@ -2222,11 +2227,11 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         }
         for (size_t rev = ce.case_checks.size(); rev > 0; --rev) {
             const BoundCaseCheck &chk = ce.case_checks[rev - 1];
-            DeviceColumn cond = EvaluateExprOnGpu(state, input, *chk.when_expr, site);
+            DeviceColumn cond = EvaluateExprOnGpu(state, input, *chk.when_expr, csite);
             if (cond.dtype != TENZZA_DTYPE_BOOL) {
                 cond = CastColumnOnGpu(state, cond, LogicalType::BOOLEAN);
             }
-            DeviceColumn then_v = EvaluateExprOnGpu(state, input, *chk.then_expr, site);
+            DeviceColumn then_v = EvaluateExprOnGpu(state, input, *chk.then_expr, csite);
             if (then_v.logical_type != ce.return_type) {
                 then_v = CastColumnOnGpu(state, then_v, ce.return_type);
             }

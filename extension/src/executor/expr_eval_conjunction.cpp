@@ -421,7 +421,7 @@ DeviceColumn EvaluatePredListDirectOnGpu(ExecRuntimeState &state,
         (input.row_count > 0ULL &&
          input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
          (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER ||
-          site == ExprLoweringSite::AGG_FILTER || site == ExprLoweringSite::JOIN_RESIDUAL));
+          site == ExprLoweringSite::AGG_FILTER));
     for (size_t i = 1; i < preds.size(); ++i) {
         DeviceColumn rhs;
         if (can_mask_and) {

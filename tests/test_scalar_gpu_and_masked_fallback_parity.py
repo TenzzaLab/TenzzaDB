@@ -924,3 +924,240 @@ def test_scalar_out_of_range_errors_match_duckdb(
             ).fetchall()
     finally:
         con.close()
+
+
+def test_p03_p04_3vl_and_zero_arg_masked_fallback_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 review regressions:
+    - P0-3: Exact 3VL FALSE vs NULL semantics for AND inside JOIN keys, BETWEEN, IN, and CASE.
+    - P0-4: Filtered queries with 0-arg fallback functions (`version()`, `random()`, `uuid()`).
+    """
+    db_path = tmp_path / "r5_p03_p04.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE t_3vl (
+                id INTEGER,
+                a INTEGER,
+                s VARCHAR,
+                flag BOOLEAN
+            );
+            INSERT INTO t_3vl VALUES
+                (1, 1, 'abc', TRUE),
+                (2, 1, 'zzz', FALSE),
+                (3, NULL, 'zzz', FALSE),
+                (4, NULL, 'abc', FALSE),
+                (5, 2, 'abc', FALSE),
+                (6, NULL, NULL, NULL),
+                (7, 1, NULL, FALSE);
+
+            CREATE TABLE t_3vl_r (
+                flag BOOLEAN,
+                lbl VARCHAR
+            );
+            INSERT INTO t_3vl_r VALUES (FALSE, 'F'), (TRUE, 'T');
+
+            CREATE TABLE t_zero_arg AS
+            SELECT i::INTEGER AS id, (i % 2)::INTEGER AS flag
+            FROM range(64) t(i);
+            """
+        )
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+    queries: list[tuple[str, str, int | None]] = [
+        (
+            "p03_join_key_and_3vl",
+            """
+            SELECT l.id, r.lbl
+            FROM t_3vl l
+            JOIN t_3vl_r r ON (l.a = 1 AND MD5(l.s) = 'abc') = r.flag
+            ORDER BY l.id, r.lbl
+            """,
+            None,
+        ),
+        (
+            "p03_between_false_and_false_3vl",
+            """
+            SELECT id
+            FROM t_3vl
+            WHERE (a = 1 AND MD5(s) = 'abc') BETWEEN FALSE AND FALSE
+            ORDER BY id
+            """,
+            None,
+        ),
+        (
+            "p03_in_false_3vl",
+            """
+            SELECT id
+            FROM t_3vl
+            WHERE (a = 1 AND MD5(s) = 'abc') IN (FALSE)
+            ORDER BY id
+            """,
+            None,
+        ),
+        (
+            "p03_case_between_3vl",
+            """
+            SELECT id
+            FROM t_3vl
+            WHERE (CASE WHEN (a = 1 AND MD5(s) = 'abc') BETWEEN FALSE AND FALSE
+                        THEN 'y' ELSE 'n' END) = 'y'
+            ORDER BY id
+            """,
+            None,
+        ),
+        (
+            "p04_filtered_version_zero_arg",
+            "SELECT id FROM t_zero_arg WHERE flag = 1 AND version() <> '' ORDER BY id",
+            None,
+        ),
+        (
+            "p04_filtered_random_zero_arg",
+            "SELECT COUNT(*) FROM t_zero_arg WHERE flag = 1 AND random() >= 0.0",
+            None,
+        ),
+        (
+            "p04_filtered_uuid_zero_arg",
+            "SELECT COUNT(*) FROM t_zero_arg WHERE flag = 1 AND LENGTH(uuid()::VARCHAR) > 0",
+            None,
+        ),
+        (
+            "p04_filtered_zero_survivors_random",
+            "SELECT COUNT(*) FROM t_zero_arg WHERE flag = 99 AND random() >= 0.0",
+            0,
+        ),
+    ]
+    _run_parity_matrix(db_path, queries, monkeypatch)
+
+
+def test_p11_p12_p13_make_timestamp_and_complex_reverse_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 review regressions:
+    - P1-1: Exact 1-arg & 6-arg MAKE_TIMESTAMP finiteness (`INT64_MIN` finite, `+/-INT64_MAX` error).
+    - P1-2: 6-arg MAKE_TIMESTAMP NULL short-circuit before MAKE_DATE and `d64 * 86400e6`.
+    - P1-3: Complex UAX #29 REVERSE (flags, Hangul Jamo, Arabic, Devanagari, Japanese marks, ZWJ).
+    """
+    db_path = tmp_path / "r5_p11_p12_p13.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE t_ts_edge (
+                id INTEGER,
+                b64 BIGINT,
+                yr BIGINT,
+                mo BIGINT,
+                dy BIGINT,
+                hr BIGINT,
+                mn BIGINT,
+                sc DOUBLE
+            );
+            INSERT INTO t_ts_edge VALUES
+                (1, -9223372036854775808, 2024, 2, 30, NULL, 0, 0.0),
+                (2, -9223372036854775807, 294277, 1, 1, NULL, 0, 0.0),
+                (3, -9223372036854775806, 2024, 2, 29, 24, 0, 0.0),
+                (4,  9223372036854775806, 294247, 1, 10, 4, 0, 54.775806),
+                (5,  9223372036854775807, 294247, 1, 10, 4, 0, 54.775807),
+                (6,  NULL,                2024, 2, 30, 12, 0, NULL);
+
+            CREATE TABLE t_rev_uax29 (
+                id INTEGER,
+                flag INTEGER,
+                s VARCHAR
+            );
+            """
+        )
+        con.executemany(
+            "INSERT INTO t_rev_uax29 VALUES (?, ?, ?)",
+            [
+                (1, 1, "🇺🇸"),
+                (2, 1, "🇺🇸🇨🇦"),
+                (3, 1, "각"),
+                (4, 1, "مَرْحَبًا"),
+                (5, 1, "नमस्ते"),
+                (6, 1, "がぎ"),
+                (7, 1, "👨‍👩‍👧‍👦"),
+                (8, 1, "👍🏽"),
+                (9, 1, "café_hello"),
+                (10, 0, "🇺🇸"),
+                (11, 1, None),
+            ],
+        )
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+    queries: list[tuple[str, str, int | None]] = [
+        (
+            "p11_make_timestamp_int64_min_and_finite_edges",
+            """
+            SELECT id, EPOCH_US(MAKE_TIMESTAMP(b64))
+            FROM t_ts_edge
+            WHERE id IN (1, 3, 4, 6)
+            ORDER BY id
+            """,
+            0,
+        ),
+        (
+            "p12_make_timestamp_6arg_null_before_invalid_or_overflow_date",
+            """
+            SELECT id, MAKE_TIMESTAMP(yr, mo, dy, hr, mn, sc)
+            FROM t_ts_edge
+            WHERE id IN (1, 2, 3, 4, 6)
+            ORDER BY id
+            """,
+            0,
+        ),
+        (
+            "p13_reverse_uax29_complex_graphemes_unfiltered",
+            "SELECT id, REVERSE(s) FROM t_rev_uax29 ORDER BY id",
+            None,
+        ),
+        (
+            "p13_reverse_uax29_complex_graphemes_filtered",
+            "SELECT id, REVERSE(s) FROM t_rev_uax29 WHERE flag = 1 ORDER BY id",
+            None,
+        ),
+    ]
+    _run_parity_matrix(db_path, queries, monkeypatch)
+
+    # Verify exact error parity on -INT64_MAX (-9223372036854775807 = ninfinity), +INT64_MAX,
+    # and 6-arg +INT64_MAX in BOTH default and disable_specializations=1 modes.
+    device = _GPU_DEVICE
+    assert device is not None
+    error_queries = [
+        "SELECT EPOCH_US(MAKE_TIMESTAMP(b64)) FROM t_ts_edge WHERE id = 2",
+        "SELECT EPOCH_US(MAKE_TIMESTAMP(b64)) FROM t_ts_edge WHERE id = 5",
+        "SELECT MAKE_TIMESTAMP(yr, mo, dy, hr, mn, sc) FROM t_ts_edge WHERE id = 5",
+    ]
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        for sql in error_queries:
+            with pytest.raises(duckdb.Error):
+                oracle.execute(sql).fetchall()
+    finally:
+        oracle.close()
+
+    for disable_spec in (False, True):
+        if disable_spec:
+            monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        else:
+            monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+        gpu_con = tenzza.connect(
+            str(db_path),
+            mode="gpu",
+            device=device,
+            require_native=True,
+            read_only=True,
+        )
+        try:
+            for sql in error_queries:
+                with pytest.raises(duckdb.Error):
+                    gpu_con.execute(sql).fetchall()
+        finally:
+            gpu_con.close()

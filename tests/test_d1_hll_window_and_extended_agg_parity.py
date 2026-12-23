@@ -589,3 +589,96 @@ def test_extended_distinct_product_entropy_and_decimal_multi_quantile(
         disable_specializations=disable_spec,
         ctx="decimal_multi_quantile",
     )
+
+
+@pytest.mark.parametrize("disable_spec", [False, True])
+def test_p14_ordered_last_tied_keys_parity(tmp_path: Path, disable_spec: bool) -> None:
+    """R5 review P1-4: LAST(v ORDER BY k ASC) on tied keys (ungrouped & grouped, fixed & VARCHAR)
+    matches DuckDB 1.3.0 CPU both with default optimizers and with `expression_rewriter` disabled
+    (directly exercising the ordered `LAST` path in `ops_agg_hll_ext.cpp`).
+    """
+    db_path = tmp_path / "r5_p14_last_ties.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE t_last_ties (
+                g INTEGER,
+                k INTEGER,
+                v INTEGER,
+                sv VARCHAR
+            );
+            INSERT INTO t_last_ties VALUES
+                (1, 10, 100, 'a1'),
+                (1, 10, 200, 'a2'),
+                (1, 20, 300, 'b1'),
+                (1, 20, 400, 'b2'),
+                (1, 20, NULL, NULL),
+                (2, 5, 50, 'x1'),
+                (2, 5, 60, 'x2'),
+                (2, NULL, 70, 'n1'),
+                (2, NULL, 80, 'n2'),
+                (3, 7, 700, 'z1'),
+                (3, 7, 701, 'z2');
+            """
+        )
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+    queries = [
+        (
+            "last_ungrouped_nonnull_ties",
+            "SELECT LAST(v ORDER BY k ASC), LAST(sv ORDER BY k ASC) "
+            "FROM t_last_ties WHERE g = 1 AND v IS NOT NULL",
+        ),
+        (
+            "last_ungrouped_with_null_ties",
+            "SELECT LAST(v ORDER BY k ASC), LAST(sv ORDER BY k ASC) "
+            "FROM t_last_ties WHERE g = 1",
+        ),
+        (
+            "last_grouped_asc_ties",
+            "SELECT g, FIRST(v ORDER BY k ASC), LAST(v ORDER BY k ASC), "
+            "FIRST(sv ORDER BY k ASC), LAST(sv ORDER BY k ASC) "
+            "FROM t_last_ties GROUP BY g ORDER BY g",
+        ),
+        (
+            "last_grouped_desc_nulls_first_ties",
+            "SELECT g, LAST(v ORDER BY k DESC NULLS FIRST), LAST(sv ORDER BY k DESC NULLS FIRST) "
+            "FROM t_last_ties GROUP BY g ORDER BY g",
+        ),
+    ]
+
+    assert _GPU_DEVICE is not None
+    for disable_rewriter in (False, True):
+        expected_map: dict[str, list[tuple[Any, ...]]] = {}
+        cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+        try:
+            if disable_rewriter:
+                cpu_con.execute("SET disabled_optimizers = 'expression_rewriter'")
+            for name, sql in queries:
+                expected_map[name] = cpu_con.execute(sql).fetchall()
+        finally:
+            cpu_con.close()
+
+        gpu_con = tenzza.connect(
+            str(db_path),
+            mode="gpu",
+            device=_GPU_DEVICE,
+            read_only=True,
+            cpu_threads=2,
+        )
+        try:
+            if disable_spec:
+                gpu_con.execute("SET tenzza_disable_specializations = true")
+            if disable_rewriter:
+                gpu_con.execute("SET disabled_optimizers = 'expression_rewriter'")
+            for name, sql in queries:
+                actual = gpu_con.execute(sql).fetchall()
+                status = tenzza.status(gpu_con)
+                ctx = f"{name}[disable_spec={disable_spec},no_rewriter={disable_rewriter}]"
+                _assert_zero_fallbacks(status, ctx)
+                _assert_rows_equal(actual, expected_map[name], ctx)
+        finally:
+            gpu_con.close()

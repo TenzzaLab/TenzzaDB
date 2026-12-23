@@ -802,8 +802,9 @@ bool TryEvaluateExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code,
 // Never loads or references libtenzza_engine.so.
 DeviceColumn EvaluateLeafNodeViaDuckDB(ExecRuntimeState &state, const Expression &orig_expr,
                                           const std::vector<const DeviceColumn *> &child_cols,
-                                          const std::vector<LogicalType> &child_types) {
-    const uint64_t total_rows = child_cols.empty() ? 0ULL : child_cols[0]->row_count;
+                                          const std::vector<LogicalType> &child_types,
+                                          uint64_t row_count_hint) {
+    const uint64_t total_rows = child_cols.empty() ? row_count_hint : child_cols[0]->row_count;
     TenzzaDType out_dtype = TENZZA_DTYPE_I64;
     if (!TryMapLogicalTypeToBridgeDType(orig_expr.return_type, out_dtype)) {
         throw NotImplementedException("Unsupported expression return type: " +
@@ -964,7 +965,26 @@ DeviceColumn EvaluateLeafNodeViaDuckDBMasked(ExecRuntimeState &state, const Devi
                                              const Expression &orig_expr,
                                              const std::vector<const DeviceColumn *> &child_cols,
                                              const std::vector<LogicalType> &child_types) {
-    if (child_cols.empty() || child_cols[0]->row_count != input.row_count) {
+    if (child_cols.empty()) {
+        DeviceBuffer owned_ids;
+        const uint32_t *ids_ptr = nullptr;
+        uint64_t surviving = input.row_count;
+        if (ResolveFilterSurvivingRowsOnGpu(state, input, owned_ids, ids_ptr, surviving) &&
+            surviving < input.row_count) {
+            if (surviving == 0ULL) {
+                return MakeAllNullColumnOnGpu(orig_expr.return_type, input.row_count,
+                                              state.device_id);
+            }
+            owned_ids.Reset();
+            DeviceColumn compact_res = EvaluateLeafNodeViaDuckDB(
+                state, orig_expr, child_cols, child_types, surviving);
+            return ScatterCompactedColumnToMaskOnGpu(state, compact_res, input.filter_bitmask,
+                                                     input.row_count);
+        }
+        return EvaluateLeafNodeViaDuckDB(state, orig_expr, child_cols, child_types,
+                                         input.row_count);
+    }
+    if (child_cols[0]->row_count != input.row_count) {
         return EvaluateLeafNodeViaDuckDB(state, orig_expr, child_cols, child_types);
     }
     DeviceBuffer owned_ids;

@@ -1634,6 +1634,45 @@ void TestWave2OpcodesAndStringOpsLowering() {
         }
     }
 
+    // Verify 1-arg and 6-arg MAKE_TIMESTAMP lower within <= 64 instructions & <= 16 live regs
+    // without ABS finiteness overflow bugs (using 6 distinct non-constant columns).
+    CHECK_TRUE(!con.Query("CREATE TABLE t_mts ("
+                          "  b64 BIGINT, yr BIGINT, mo BIGINT, dy BIGINT, "
+                          "  hr BIGINT, mn BIGINT, sc DOUBLE)")
+                    ->HasError(),
+               "create t_mts test table");
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanSql(
+            con,
+            "SELECT MAKE_TIMESTAMP(b64), MAKE_TIMESTAMP(yr, mo, dy, hr, mn, sc) FROM t_mts",
+            true);
+        const LogicalOperator *proj_op =
+            FindFirstOp(plan.get(), LogicalOperatorType::LOGICAL_PROJECTION);
+        CHECK_TRUE(proj_op != nullptr, "MAKE_TIMESTAMP lowering found projection");
+        if (proj_op != nullptr) {
+            const LogicalProjection &proj = proj_op->Cast<LogicalProjection>();
+            CHECK_TRUE(proj.expressions.size() == 2u, "MAKE_TIMESTAMP projection has 2 exprs");
+            if (proj.expressions.size() == 2u) {
+                const LoweredExprProgram lp1 =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[0]);
+                const LoweredExprProgram lp6 =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[1]);
+                CHECK_TRUE(lp1.ok && lp1.program.num_instructions <= TENZZA_EXPR_MAX_INSTRUCTIONS &&
+                               lp1.program.max_live_regs <= TENZZA_EXPR_MAX_REGISTERS &&
+                               !ProgramHasOpcode(lp1.program, TENZZA_EOP_ABS),
+                           "MAKE_TIMESTAMP(1-arg) lowers cleanly without ABS: " + lp1.error);
+                CHECK_TRUE(lp6.ok && lp6.program.num_instructions <= TENZZA_EXPR_MAX_INSTRUCTIONS &&
+                               lp6.program.max_live_regs <= TENZZA_EXPR_MAX_REGISTERS &&
+                               ProgramHasOpcode(lp6.program, TENZZA_EOP_MAKE_DATE) &&
+                               !ProgramHasOpcode(lp6.program, TENZZA_EOP_ABS),
+                           "MAKE_TIMESTAMP(6-arg) lowers within 64 instrs & 16 regs without ABS: " +
+                               lp6.error);
+            }
+        }
+    }
+    con.Rollback();
+
     std::cout << "[PASS] Wave 2 opcodes 76..85 & string ops 24..30 lowering" << std::endl;
 }
 
