@@ -159,6 +159,14 @@ __global__ void A4InsertInline64MultiAggFusedKernel(
     const uint64_t cap_mask = cap - 1ULL;
     const uint32_t sentinel_slot = static_cast<uint32_t>(cap);
     const uint32_t null_slot = static_cast<uint32_t>(cap + 1ULL);
+    int32_t eff_dt0 = key0.dtype;
+    if constexpr (kInlineAggExpr) {
+        if ((inline_key_mask & 1u) != 0u) {
+            eff_dt0 = static_cast<int32_t>(d_inline_exprs->key_progs[0].output_dtype);
+        }
+    }
+    const bool track_min_rep =
+        IsFloatKeyDType(eff_dt0) || (is_pair32 != 0u && IsFloatKeyDType(key1.dtype));
     bool has_prev = false;
     bool prev_is_null = false;
     uint64_t prev_key = 0ULL;
@@ -241,6 +249,7 @@ __global__ void A4InsertInline64MultiAggFusedKernel(
 
         uint32_t matched = kEmptyRowId;
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
+            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[prev_slot], r);
             matched = prev_slot;
         } else {
             if (has_prev) {
@@ -249,14 +258,18 @@ __global__ void A4InsertInline64MultiAggFusedKernel(
                                                          prev_cstar_run, s0);
             }
             if (key_is_null) {
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) ==
-                    kEmptyRowId) {
+                if (track_min_rep) {
+                    AtomicMinInlineRep(&d_inline_rep[null_slot], r);
+                } else if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) ==
+                           kEmptyRowId) {
                     (void)atomicCAS(&d_inline_rep[null_slot], kEmptyRowId, r);
                 }
                 matched = null_slot;
             } else if (key == kEmptyInlineKey) {
-                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
-                    kEmptyRowId) {
+                if (track_min_rep) {
+                    AtomicMinInlineRep(&d_inline_rep[sentinel_slot], r);
+                } else if (*reinterpret_cast<const volatile uint32_t *>(
+                               &d_inline_rep[sentinel_slot]) == kEmptyRowId) {
                     (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId, r);
                 }
                 matched = sentinel_slot;
@@ -266,6 +279,7 @@ __global__ void A4InsertInline64MultiAggFusedKernel(
                 for (uint64_t step = 0ULL; step < max_probe; ++step) {
                     const uint64_t cur = d_inline_keys[sl];
                     if (cur == key) {
+                        if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r);
                         matched = static_cast<uint32_t>(sl);
                         break;
                     }
@@ -273,11 +287,13 @@ __global__ void A4InsertInline64MultiAggFusedKernel(
                         const uint64_t prev =
                             AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
                         if (prev == kEmptyInlineKey) {
-                            d_inline_rep[sl] = r;
+                            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r);
+                            else d_inline_rep[sl] = r;
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
                         if (prev == key) {
+                            if (track_min_rep) AtomicMinInlineRep(&d_inline_rep[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -329,7 +345,7 @@ __global__ void A4InsertInline64MultiAggFusedKernel(
                     if (ares.valid != 0u) {
                         FusedMultiCombAccumInlineScalar<kCombSlots>(
                             aggs.aggs[a], slot_soa.ptrs[a], aref.output_dtype, ares.val, cs,
-                            s_comb_pool, s_agg_off[a], matched);
+                            s_comb_pool, s_agg_off[a], matched, r);
                     }
                 }
                 if (agg_ovf) {
@@ -445,6 +461,18 @@ __global__ void A4InsertInline128MultiAggFusedKernel(
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
 
+    int32_t eff_dt0 = key0.dtype;
+    int32_t eff_dt1 = key1.dtype;
+    if constexpr (kInlineAggExpr) {
+        if ((inline_key_mask & 1u) != 0u) {
+            eff_dt0 = static_cast<int32_t>(d_inline_exprs->key_progs[0].output_dtype);
+        }
+        if ((inline_key_mask & 2u) != 0u) {
+            eff_dt1 = static_cast<int32_t>(d_inline_exprs->key_progs[1].output_dtype);
+        }
+    }
+    const bool track_min_rep = IsFloatKeyDType(eff_dt0) || IsFloatKeyDType(eff_dt1);
+
     bool has_prev = false;
     uint64_t prev_k0 = 0ULL;
     uint64_t prev_k1 = 0ULL;
@@ -494,6 +522,7 @@ __global__ void A4InsertInline128MultiAggFusedKernel(
 
         uint32_t matched = kEmptyRowId;
         if (has_prev && nm == prev_nm && k0 == prev_k0 && k1 == prev_k1) {
+            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[prev_slot], r);
             matched = prev_slot;
         } else {
             if (has_prev) {
@@ -522,7 +551,11 @@ __global__ void A4InsertInline128MultiAggFusedKernel(
                     if (prev == kEmptyEntryU64) {
                         d_k0[sl] = k0;
                         d_k1[sl] = k1;
-                        AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
+                        if (track_min_rep) {
+                            PublishInline128ReadyPreserveMinRow(&d_entries[sl], desired_pending);
+                        } else {
+                            AtomicStoreReleaseU64(&d_entries[sl], desired_ready);
+                        }
                         matched = static_cast<uint32_t>(sl);
                         break;
                     }
@@ -533,6 +566,7 @@ __global__ void A4InsertInline128MultiAggFusedKernel(
                     if (((cur >> 32u) & 1ULL) != 0ULL) {
                         if (*reinterpret_cast<const volatile uint64_t *>(&d_k0[sl]) == k0 &&
                             *reinterpret_cast<const volatile uint64_t *>(&d_k1[sl]) == k1) {
+                            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -546,6 +580,7 @@ __global__ void A4InsertInline128MultiAggFusedKernel(
                                                             inline_key_mask, crow, ck0, ck1, cnm,
                                                             dummy_ovf) &&
                             cnm == nm && ck0 == k0 && ck1 == k1) {
+                            if (track_min_rep) AtomicMinEntryRowU64(&d_entries[sl], r);
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -598,7 +633,7 @@ __global__ void A4InsertInline128MultiAggFusedKernel(
                     if (ares.valid != 0u) {
                         FusedMultiCombAccumInlineScalar<kCombSlots>(
                             aggs.aggs[a], slot_soa.ptrs[a], aref.output_dtype, ares.val, cs,
-                            s_comb_pool, s_agg_off[a], matched);
+                            s_comb_pool, s_agg_off[a], matched, r);
                     }
                 }
                 if (agg_ovf) {
@@ -912,8 +947,8 @@ int32_t RunA4GlobalHashFused(const GaggResolvedContext &ctx, const TenzzaAggPlan
         if (use_inline64) {
             if (HipFail(hipMemsetAsync(d_inline_keys.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(d_inline_rep.As<uint32_t>() + ht_cap, 0xFF,
-                                       static_cast<size_t>(extra_slots) * sizeof(uint32_t),
+                HipFail(hipMemsetAsync(d_inline_rep.ptr, 0xFF,
+                                       static_cast<size_t>(ht_cap + extra_slots) * sizeof(uint32_t),
                                        stream)) ||
                 HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;

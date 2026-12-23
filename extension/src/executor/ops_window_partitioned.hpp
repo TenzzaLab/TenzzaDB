@@ -73,6 +73,11 @@ inline void CollectBoundWindowAllRefsLocal(const DeviceTable &input,
             CollectWinInputColsLocal(input, *wexpr.orders[i].expression, used);
         }
     }
+    for (size_t i = 0u; i < wexpr.arg_orders.size(); ++i) {
+        if (wexpr.arg_orders[i].expression) {
+            CollectWinInputColsLocal(input, *wexpr.arg_orders[i].expression, used);
+        }
+    }
     for (size_t i = 0u; i < wexpr.children.size(); ++i) {
         if (wexpr.children[i]) CollectWinInputColsLocal(input, *wexpr.children[i], used);
     }

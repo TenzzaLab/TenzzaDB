@@ -336,9 +336,14 @@ inline int32_t RunHybridLdLongBatchedHost(const ExtStrInputDev &src, const Hybri
             src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
             static_cast<uint32_t>(plan.h_ld.size()), h_cnt, b_eids.As<uint32_t>(),
             b_offs.As<uint64_t>(), b_dec.As<uint8_t>());
-        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
-        return eval_batch_fn(h_cnt, b_eids.As<uint32_t>(), b_offs.As<uint64_t>(),
-                             b_lens.As<uint64_t>(), b_dec.As<uint8_t>());
+        if (HipFail(hipGetLastError())) {
+            (void)hipStreamSynchronize(stream);
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        const int32_t erc = eval_batch_fn(h_cnt, b_eids.As<uint32_t>(), b_offs.As<uint64_t>(),
+                                          b_lens.As<uint64_t>(), b_dec.As<uint8_t>());
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        return erc;
     }
 
     // Large total long bytes: partition greedily into <= 128 MiB slices on host.
@@ -383,6 +388,7 @@ inline int32_t RunHybridLdLongBatchedHost(const ExtStrInputDev &src, const Hybri
         if (HipFail(hipMemcpyAsync(b_offs.ptr, rel_offs.data(),
                                    rel_offs.size() * sizeof(uint64_t),
                                    hipMemcpyHostToDevice, stream))) {
+            (void)hipStreamSynchronize(stream);
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         const uint32_t *sub_eids = b_eids.As<uint32_t>() + sl.lo;
@@ -391,9 +397,13 @@ inline int32_t RunHybridLdLongBatchedHost(const ExtStrInputDev &src, const Hybri
             src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
             static_cast<uint32_t>(plan.h_ld.size()), bcnt, sub_eids,
             b_offs.As<uint64_t>(), b_dec.As<uint8_t>());
-        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError())) {
+            (void)hipStreamSynchronize(stream);
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
         const int32_t erc = eval_batch_fn(bcnt, sub_eids, b_offs.As<uint64_t>(), sub_lens,
                                           b_dec.As<uint8_t>());
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         if (erc != TENZZA_STRING_OK) return erc;
     }
     return TENZZA_STRING_OK;
@@ -541,6 +551,7 @@ inline int32_t ForEachHybridLdLongBatchHost(const ExtStrInputDev &src,
         if (HipFail(hipMemcpyAsync(idx.b_offs.ptr, rel_offs.data(),
                                    rel_offs.size() * sizeof(uint64_t), hipMemcpyHostToDevice,
                                    stream))) {
+            (void)hipStreamSynchronize(stream);
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         const uint32_t *sub_eids = idx.b_eids.As<uint32_t>() + sl.lo;
@@ -549,9 +560,13 @@ inline int32_t ForEachHybridLdLongBatchHost(const ExtStrInputDev &src,
             src, plan.d_ld, plan.d_ld_entry_base, plan.d_local_weights,
             static_cast<uint32_t>(plan.h_ld.size()), bcnt, sub_eids,
             idx.b_offs.As<uint64_t>(), idx.b_dec.As<uint8_t>());
-        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError())) {
+            (void)hipStreamSynchronize(stream);
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
         const int32_t erc = eval_batch_fn(bcnt, sub_eids, idx.b_offs.As<uint64_t>(), sub_lens,
                                           idx.b_dec.As<uint8_t>());
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         if (erc != TENZZA_STRING_OK) return erc;
     }
     return TENZZA_STRING_OK;

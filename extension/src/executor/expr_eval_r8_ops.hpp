@@ -894,7 +894,13 @@ inline bool TryEvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &
             // Non-fixed IANA zone (e.g. Asia/Shanghai, America/New_York): build local TIMESTAMP on GPU
             // then shift via GPU TZDB transition table (TENZZA_TZ_FROM_LOCAL_TS).
             const auto eval_tz = GetM6LongTailApi().eval_tzdb_zone;
-            if (eval_tz != nullptr && !tz_name.empty() && tz_name.find('\0') == std::string::npos) {
+            const bool bad_tz_syntax =
+                tz_name.empty() || tz_name.find('\0') != std::string::npos ||
+                tz_name[0] == '+' || tz_name[0] == '-' ||
+                StringUtil::Lower(tz_name) == "z" ||
+                (tz_name.size() == 10u && StringUtil::Lower(tz_name.substr(0u, 7u)) == "etc/gmt" &&
+                 (tz_name[7] == '+' || tz_name[7] == '-') && tz_name[8] == '0');
+            if (eval_tz != nullptr && !bad_tz_syntax) {
                 std::vector<DeviceColumn> cols;
                 cols.reserve(6u);
                 for (size_t i = 0u; i < 6u; ++i) {
@@ -988,36 +994,96 @@ inline bool TryEvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &
             const LogicalTypeId tid = t_expr->return_type.id();
             DeviceColumn t_col = EvaluateExprOnGpu(state, input, *t_expr, site);
             DeviceColumn iv_col = EvaluateExprOnGpu(state, input, *iv_expr, site);
-            const bool tstz_wrap = (tid == LogicalTypeId::TIMESTAMP_TZ);
-            if (tstz_wrap) {
+            const bool is_sub = (lname == "-");
+            const bool out_is_date = (fn.return_type.id() == LogicalTypeId::DATE);
+            if (tid == LogicalTypeId::TIMESTAMP_TZ) {
+                int32_t off_min = 0;
+                uint8_t tz_id = 0u;
+                std::string tz_name;
+                const bool is_fixed_utc =
+                    r7_ops::TryQueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id,
+                                                   tz_name) &&
+                    off_min == 0;
+                bool const_only_micros = false;
+                if (!is_fixed_utc &&
+                    iv_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                    const Value &cv = iv_expr->Cast<BoundConstantExpression>().value;
+                    if (!cv.IsNull() && cv.type().id() == LogicalTypeId::INTERVAL) {
+                        const interval_t iv = cv.GetValue<interval_t>();
+                        const_only_micros = (iv.months == 0 && iv.days == 0);
+                    }
+                }
+                if (is_fixed_utc || const_only_micros) {
+                    std::vector<const DeviceColumn *> args;
+                    args.push_back(&t_col);
+                    args.push_back(&iv_col);
+                    char params[3];
+                    params[0] = static_cast<char>((is_sub ? 1 : 0) | (const_only_micros ? 4 : 0));
+                    params[1] = 0;
+                    params[2] = 0;
+                    return r7_ops::TryRunR7DynOpOnGpu(
+                        state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT), args,
+                        params, 6u, fn.return_type, TENZZA_DTYPE_I64,
+                        "temporal.add_interval_col", out_col);
+                }
+                // Match DuckDB 1.3.0 ICUCalendarAdd::Operation (icu-dateadd.cpp:110-130):
+                // - When any effective field < 0 (neg_first): apply micros in UTC first, then
+                //   apply (months, days) in local wall time and convert back to UTC.
+                // - When all effective fields >= 0: apply (months, days) in local wall time,
+                //   convert back to UTC, then apply micros in UTC.
+                // Preserve exact UTC instant when a row has months == 0 && days == 0 across DST fold.
+                std::vector<const DeviceColumn *> pre_args;
+                pre_args.push_back(&t_col);
+                pre_args.push_back(&iv_col);
+                char pre_params[3] = {static_cast<char>((is_sub ? 1 : 0) | 8), 0, 0};
+                DeviceColumn t_pre_us;
+                if (!r7_ops::TryRunR7DynOpOnGpu(
+                        state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT), pre_args,
+                        pre_params, 6u, fn.return_type, TENZZA_DTYPE_I64,
+                        "temporal.add_interval_col_pre_us", t_pre_us)) {
+                    return false;
+                }
                 DeviceColumn local_ts;
-                if (!r7_ops::TryEvalTimestamptzCastOnGpu(state, t_col, LogicalType::TIMESTAMP,
+                if (!r7_ops::TryEvalTimestamptzCastOnGpu(state, t_pre_us, LogicalType::TIMESTAMP,
                                                          local_ts)) {
                     return false;
                 }
-                t_col = std::move(local_ts);
+                std::vector<const DeviceColumn *> md_args;
+                md_args.push_back(&local_ts);
+                md_args.push_back(&iv_col);
+                char md_params[3] = {static_cast<char>((is_sub ? 1 : 0) | 2), 0, 0};
+                DeviceColumn local_md;
+                if (!r7_ops::TryRunR7DynOpOnGpu(
+                        state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT), md_args,
+                        md_params, 6u, LogicalType::TIMESTAMP, TENZZA_DTYPE_I64,
+                        "temporal.add_interval_col_md", local_md)) {
+                    return false;
+                }
+                DeviceColumn utc_md;
+                if (!r7_ops::TryEvalTimestamptzCastOnGpu(state, local_md, fn.return_type, utc_md)) {
+                    return false;
+                }
+                std::vector<const DeviceColumn *> us_args;
+                us_args.push_back(&utc_md);
+                us_args.push_back(&iv_col);
+                us_args.push_back(&t_pre_us);
+                char us_params[3] = {static_cast<char>((is_sub ? 1 : 0) | 16), 0, 0};
+                return r7_ops::TryRunR7DynOpOnGpu(
+                    state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT), us_args,
+                    us_params, 6u, fn.return_type, TENZZA_DTYPE_I64,
+                    "temporal.add_interval_col_post_us", out_col);
             }
             std::vector<const DeviceColumn *> args;
             args.push_back(&t_col);
             args.push_back(&iv_col);
-            const bool out_is_date = (fn.return_type.id() == LogicalTypeId::DATE);
             char params[3];
-            params[0] = static_cast<char>((lname == "-") ? 1 : 0);
+            params[0] = static_cast<char>(is_sub ? 1 : 0);
             params[1] = static_cast<char>((tid == LogicalTypeId::DATE) ? 1 : 0);
             params[2] = static_cast<char>(out_is_date ? 1 : 0);
-            DeviceColumn res;
-            if (!r7_ops::TryRunR7DynOpOnGpu(
-                    state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT), args, params,
-                    6u, tstz_wrap ? LogicalType::TIMESTAMP : fn.return_type,
-                    out_is_date ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64,
-                    "temporal.add_interval_col", res)) {
-                return false;
-            }
-            if (tstz_wrap) {
-                return r7_ops::TryEvalTimestamptzCastOnGpu(state, res, fn.return_type, out_col);
-            }
-            out_col = std::move(res);
-            return true;
+            return r7_ops::TryRunR7DynOpOnGpu(
+                state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT), args, params,
+                6u, fn.return_type, out_is_date ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64,
+                "temporal.add_interval_col", out_col);
         }
     }
 
@@ -1149,26 +1215,85 @@ inline bool TryEvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &
                 DeviceColumn c2 = EvaluateExprOnGpu(state, input, *fn.children[2], site);
                 uint8_t rk1 = MapTsResKindR8(id1);
                 uint8_t rk2 = MapTsResKindR8(id2);
-                if (id1 == LogicalTypeId::TIMESTAMP_TZ) {
-                    DeviceColumn l1;
-                    if (!r7_ops::TryEvalTimestamptzCastOnGpu(state, c1, LogicalType::TIMESTAMP, l1)) {
-                        return false;
+                bool eff_is_sub = is_sub;
+                const bool both_tstz =
+                    (id1 == LogicalTypeId::TIMESTAMP_TZ && id2 == LogicalTypeId::TIMESTAMP_TZ);
+                const bool utc_direct_tstz =
+                    both_tstz && ((is_sub && du >= 6u) || (!is_sub && du >= 7u));
+                if (both_tstz && !is_sub && du == 6u) {
+                    // DATE_DIFF('hour', TIMESTAMPTZ, TIMESTAMPTZ): truncate each instant to hour
+                    // in session timezone (UTC instant), then subtract elapsed UTC hours.
+                    int32_t off_min = 0;
+                    uint8_t tz_id = 0u;
+                    std::string tz_name;
+                    const bool is_fixed = r7_ops::TryQueryFixedSessionTz(state.exec_ctx.client,
+                                                                         off_min, tz_id, tz_name);
+                    if (is_fixed && (off_min % 60 == 0)) {
+                        // Whole-hour fixed offset has identical hour boundaries in UTC.
+                        rk1 = 0u;
+                        rk2 = 0u;
+                    } else {
+                        const auto eval_tz = GetM6LongTailApi().eval_tzdb_zone;
+                        if (eval_tz == nullptr || tz_name.empty()) return false;
+                        auto trunc_hr_tz = [&](const DeviceColumn &src, DeviceColumn &dst) -> bool {
+                            DeviceColumn flat = ShareColumn(src);
+                            if (flat.IsStoreRef() || flat.IsTransientDict()) {
+                                EnsureFlatOnGpu(flat, state.device_id);
+                            }
+                            TenzzaTzdbEvalSpec tspec;
+                            std::memset(&tspec, 0, sizeof(tspec));
+                            tspec.op_kind = TENZZA_TZ_DATE_TRUNC;
+                            tspec.date_part = TENZZA_TZ_PART_HOUR;
+                            tspec.h_tz_name = tz_name.c_str();
+                            tspec.tz_name_len = static_cast<uint32_t>(tz_name.size());
+                            const TenzzaColumnView sv = flat.MakeView();
+                            dst = AllocateDeviceColumn(LogicalType::TIMESTAMP_TZ, TENZZA_DTYPE_I64,
+                                                       flat.row_count, 0ULL,
+                                                       sv.d_valid_bits != nullptr, state.device_id);
+                            TenzzaColumnView dv = dst.MakeMutableView();
+                            if (eval_tz(&sv, &tspec, &dv, state.device_id) != TENZZA_EXPR_OK) {
+                                return false;
+                            }
+                            dst.row_count = dv.row_count;
+                            dst.has_nulls = (dv.has_nulls != 0u);
+                            state.RecordKernelLaunch(1ULL);
+                            return true;
+                        };
+                        DeviceColumn t1, t2;
+                        if (!trunc_hr_tz(c1, t1) || !trunc_hr_tz(c2, t2)) return false;
+                        c1 = std::move(t1);
+                        c2 = std::move(t2);
+                        rk1 = 0u;
+                        rk2 = 0u;
+                        eff_is_sub = true;
                     }
-                    c1 = std::move(l1);
+                } else if (!utc_direct_tstz) {
+                    if (id1 == LogicalTypeId::TIMESTAMP_TZ) {
+                        DeviceColumn l1;
+                        if (!r7_ops::TryEvalTimestamptzCastOnGpu(state, c1, LogicalType::TIMESTAMP,
+                                                                 l1)) {
+                            return false;
+                        }
+                        c1 = std::move(l1);
+                        rk1 = 0u;
+                    }
+                    if (id2 == LogicalTypeId::TIMESTAMP_TZ) {
+                        DeviceColumn l2;
+                        if (!r7_ops::TryEvalTimestamptzCastOnGpu(state, c2, LogicalType::TIMESTAMP,
+                                                                 l2)) {
+                            return false;
+                        }
+                        c2 = std::move(l2);
+                        rk2 = 0u;
+                    }
+                } else {
                     rk1 = 0u;
-                }
-                if (id2 == LogicalTypeId::TIMESTAMP_TZ) {
-                    DeviceColumn l2;
-                    if (!r7_ops::TryEvalTimestamptzCastOnGpu(state, c2, LogicalType::TIMESTAMP, l2)) {
-                        return false;
-                    }
-                    c2 = std::move(l2);
                     rk2 = 0u;
                 }
                 std::vector<const DeviceColumn *> args;
                 args.push_back(&c1);
                 args.push_back(&c2);
-                char params[3] = {static_cast<char>(du), static_cast<char>(is_sub ? 1 : 0),
+                char params[3] = {static_cast<char>(du), static_cast<char>(eff_is_sub ? 1 : 0),
                                   static_cast<char>(rk1 | (rk2 << 2u))};
                 DeviceColumn res;
                 if (!r7_ops::TryRunR7DynOpOnGpu(

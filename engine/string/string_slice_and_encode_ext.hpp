@@ -182,7 +182,7 @@ __device__ __forceinline__ int64_t SplitPositionDev(const uint8_t *s, uint32_t s
                                                     const uint8_t *d, uint32_t dlen,
                                                     const uint8_t *ndl, uint32_t nlen) {
     if (dlen == 0u) {
-        if (slen == 0u) return 0LL;
+        if (slen == 0u) return (nlen == 0u) ? 1LL : 0LL;
         int64_t idx = 1LL;
         uint32_t pos = 0u;
         while (pos < slen) {

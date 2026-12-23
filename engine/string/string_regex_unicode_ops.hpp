@@ -97,6 +97,16 @@ __host__ __device__ __forceinline__ uint32_t FoldUniLower(uint32_t cp) {
     return cp;
 }
 
+__host__ __device__ __forceinline__ uint32_t FoldUniUpper(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') return cp - 32u;
+    if (cp >= 0x00E0u && cp <= 0x00FEu && cp != 0x00F7u) return cp - 32u;
+    if (cp >= 0x03B1u && cp <= 0x03C9u && cp != 0x03C2u) return cp - 32u;
+    if (cp >= 0x0430u && cp <= 0x044Fu) return cp - 32u; // Cyrillic а-я -> А-Я
+    if (cp == 0x0451u) return 0x0401u;                   // Cyrillic ё -> Ё
+    if (cp >= 0x0450u && cp <= 0x045Fu) return cp - 80u;
+    return cp;
+}
+
 __host__ __device__ __forceinline__ uint32_t DecodeUtf8Step(const uint8_t *p, uint32_t pos,
                                                             uint32_t len, uint32_t &step_out) {
     const uint8_t b0 = p[pos];
@@ -139,7 +149,8 @@ __device__ __forceinline__ bool IsAsciiSpaceCpDev(uint32_t cp) {
 
 __device__ __forceinline__ bool MatchUniClassDev(const UniCharClass &cls, uint32_t cp, uint8_t ci) {
     bool hit = false;
-    const uint32_t mcp = (ci != 0u) ? FoldUniLower(cp) : cp;
+    const uint32_t lcp = (ci != 0u) ? FoldUniLower(cp) : cp;
+    const uint32_t ucp = (ci != 0u) ? FoldUniUpper(cp) : cp;
     if (cls.ascii_flags != 0u) {
         const bool is_d = (cp >= '0' && cp <= '9');
         const bool is_w = IsAsciiWordCharDev(cp);
@@ -154,17 +165,9 @@ __device__ __forceinline__ bool MatchUniClassDev(const UniCharClass &cls, uint32
     for (uint8_t i = 0u; !hit && i < cls.num_ranges; ++i) {
         const uint32_t lo = cls.ranges[i].lo;
         const uint32_t hi = cls.ranges[i].hi;
-        if (cp >= lo && cp <= hi) {
+        if ((cp >= lo && cp <= hi) ||
+            (ci != 0u && ((lcp >= lo && lcp <= hi) || (ucp >= lo && ucp <= hi)))) {
             hit = true;
-        } else if (ci != 0u) {
-            const uint32_t flo = FoldUniLower(lo);
-            const uint32_t fhi = FoldUniLower(hi);
-            if (flo <= fhi && mcp >= flo && mcp <= fhi) hit = true;
-            else if (lo <= 'Z' && hi >= 'A') {
-                const uint32_t alo = (lo < 'A') ? 'A' : lo;
-                const uint32_t ahi = (hi > 'Z') ? 'Z' : hi;
-                if (mcp >= (alo + 32u) && mcp <= (ahi + 32u)) hit = true;
-            }
         }
     }
     return (cls.negated != 0u) ? !hit : hit;
@@ -883,10 +886,9 @@ __device__ __forceinline__ uint32_t EvalUniReplaceRowDev(const UniRegexProg &pro
     uint32_t out = 0u;
     uint32_t last_end = 0u;
     uint32_t search_pos = 0u;
-    uint32_t iter = 0u;
-    while (search_pos <= len && iter < 4096u) {
-        ++iter;
+    while (search_pos <= len) {
         if (!FindUniRegexMatchDev(prog, s, len, search_pos, false, slots, nslots, ovf)) break;
+        if (ovf) break;
         const uint32_t ms = static_cast<uint32_t>(slots[0]);
         const uint32_t me = static_cast<uint32_t>(slots[1]);
         if (dst_or_null) {
@@ -927,12 +929,12 @@ __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg 
                                                              const uint8_t *s, uint32_t len,
                                                              bool is_split, bool &ovf) {
     if (is_split && prog.empty_pat != 0u) {
-        if (len == 0u) return 0LL;
+        if (len == 0u) return 1LL;
         int64_t c = 0LL;
         uint32_t p = 0u;
         while (p < len) {
-            uint32_t st = 0u;
-            (void)DecodeUtf8Step(s, p, len, st);
+            uint32_t st = 1u;
+            while (p + st < len && (s[p + st] & 0xC0u) == 0x80u) ++st;
             p += st;
             ++c;
         }
@@ -941,46 +943,44 @@ __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg 
     const uint32_t nslots = static_cast<uint32_t>(prog.num_groups) * 2u;
     int32_t slots[kUniMaxCaptures * 2u];
     int64_t count = 0LL;
+    if (is_split) {
+        // Exact DuckDB StringSplitter::Split semantics (matches string_split.cpp:76-103).
+        uint32_t cur = 0u;
+        while (cur < len) {
+            if (!FindUniRegexMatchDev(prog, s + cur, len - cur, 0u, false, slots, nslots, ovf) ||
+                ovf) {
+                break;
+            }
+            uint32_t pos = static_cast<uint32_t>(slots[0]);
+            const uint32_t mlen = static_cast<uint32_t>(slots[1] - slots[0]);
+            if (mlen == 0u && pos == 0u) {
+                uint32_t st = 1u;
+                while (st < len - cur && (s[cur + st] & 0xC0u) == 0x80u) ++st;
+                pos = st;
+                if (pos >= len - cur) break;
+            }
+            ++count;
+            cur += pos + mlen;
+        }
+        ++count; // final tail token
+        return count;
+    }
     uint32_t search_pos = 0u;
-    uint32_t last_end = 0u;
-    bool prev_nonempty = false;
     while (search_pos <= len) {
-        if (!FindUniRegexMatchDev(prog, s, len, search_pos, false, slots, nslots, ovf)) break;
-        const uint32_t ms = static_cast<uint32_t>(slots[0]);
+        if (!FindUniRegexMatchDev(prog, s, len, search_pos, false, slots, nslots, ovf) || ovf) {
+            break;
+        }
         const uint32_t me = static_cast<uint32_t>(slots[1]);
-        if (is_split) {
-            if (ms == me && ((ms == 0u && last_end == 0u) || (prev_nonempty && ms == last_end))) {
-                if (ms >= len) break;
-                uint32_t st = 0u;
-                (void)DecodeUtf8Step(s, ms, len, st);
-                search_pos = ms + st;
-                prev_nonempty = false;
-                continue;
-            }
-            ++count;
-            last_end = me;
-            prev_nonempty = (me > ms);
-            if (me > search_pos) {
-                search_pos = me;
-            } else {
-                if (me >= len) break;
-                uint32_t st = 0u;
-                (void)DecodeUtf8Step(s, me, len, st);
-                search_pos = me + st;
-            }
+        ++count;
+        if (me > search_pos) {
+            search_pos = me;
         } else {
-            ++count;
-            if (me > search_pos) {
-                search_pos = me;
-            } else {
-                if (me >= len) break;
-                uint32_t st = 0u;
-                (void)DecodeUtf8Step(s, me, len, st);
-                search_pos = me + st;
-            }
+            if (me >= len) break;
+            uint32_t st = 0u;
+            (void)DecodeUtf8Step(s, me, len, st);
+            search_pos = me + st;
         }
     }
-    if (is_split) ++count; // final tail token
     return count;
 }
 
@@ -999,11 +999,15 @@ __device__ __forceinline__ bool ExtractListItemRegexDev(const UniRegexProg &prog
         if (target0 < 0LL || target0 >= total) return false;
     }
     if (is_split && prog.empty_pat != 0u) {
+        if (len == 0u) {
+            if (target0 == 0LL) { rel_off = 0u; out_len = 0u; return true; }
+            return false;
+        }
         int64_t c = 0LL;
         uint32_t p = 0u;
         while (p < len) {
-            uint32_t st = 0u;
-            (void)DecodeUtf8Step(s, p, len, st);
+            uint32_t st = 1u;
+            while (p + st < len && (s[p + st] & 0xC0u) == 0x80u) ++st;
             if (c == target0) { rel_off = p; out_len = st; return true; }
             p += st;
             ++c;
@@ -1013,66 +1017,61 @@ __device__ __forceinline__ bool ExtractListItemRegexDev(const UniRegexProg &prog
     const uint32_t nslots = static_cast<uint32_t>(prog.num_groups) * 2u;
     int32_t slots[kUniMaxCaptures * 2u];
     int64_t cur_idx = 0LL;
-    uint32_t search_pos = 0u;
-    uint32_t last_end = 0u;
-    bool prev_nonempty = false;
-    while (search_pos <= len) {
-        if (!FindUniRegexMatchDev(prog, s, len, search_pos, false, slots, nslots, ovf)) break;
-        const uint32_t ms = static_cast<uint32_t>(slots[0]);
-        const uint32_t me = static_cast<uint32_t>(slots[1]);
-        if (is_split) {
-            if (ms == me && ((ms == 0u && last_end == 0u) || (prev_nonempty && ms == last_end))) {
-                if (ms >= len) break;
-                uint32_t st = 0u;
-                (void)DecodeUtf8Step(s, ms, len, st);
-                search_pos = ms + st;
-                prev_nonempty = false;
-                continue;
+    if (is_split) {
+        uint32_t cur = 0u;
+        while (cur < len) {
+            if (!FindUniRegexMatchDev(prog, s + cur, len - cur, 0u, false, slots, nslots, ovf) ||
+                ovf) {
+                break;
+            }
+            uint32_t pos = static_cast<uint32_t>(slots[0]);
+            const uint32_t mlen = static_cast<uint32_t>(slots[1] - slots[0]);
+            if (mlen == 0u && pos == 0u) {
+                uint32_t st = 1u;
+                while (st < len - cur && (s[cur + st] & 0xC0u) == 0x80u) ++st;
+                pos = st;
+                if (pos >= len - cur) break;
             }
             if (cur_idx == target0) {
-                rel_off = last_end;
-                out_len = ms - last_end;
+                rel_off = cur;
+                out_len = pos;
                 return true;
             }
             ++cur_idx;
-            last_end = me;
-            prev_nonempty = (me > ms);
-            if (me > search_pos) {
-                search_pos = me;
-            } else {
-                if (me >= len) break;
-                uint32_t st = 0u;
-                (void)DecodeUtf8Step(s, me, len, st);
-                search_pos = me + st;
-            }
-        } else {
-            if (cur_idx == target0) {
-                const uint32_t g = prog.group_idx;
-                if (g * 2u + 1u < nslots && slots[g * 2u] >= 0 &&
-                    slots[g * 2u + 1u] >= slots[g * 2u]) {
-                    rel_off = static_cast<uint32_t>(slots[g * 2u]);
-                    out_len = static_cast<uint32_t>(slots[g * 2u + 1u] - slots[g * 2u]);
-                } else {
-                    rel_off = 0u;
-                    out_len = 0u;
-                }
-                return true;
-            }
-            ++cur_idx;
-            if (me > search_pos) {
-                search_pos = me;
-            } else {
-                if (me >= len) break;
-                uint32_t st = 0u;
-                (void)DecodeUtf8Step(s, me, len, st);
-                search_pos = me + st;
-            }
+            cur += pos + mlen;
         }
+        if (cur_idx == target0) {
+            rel_off = cur;
+            out_len = len - cur;
+            return true;
+        }
+        return false;
     }
-    if (is_split && cur_idx == target0) {
-        rel_off = last_end;
-        out_len = len - last_end;
-        return true;
+    uint32_t search_pos = 0u;
+    while (search_pos <= len) {
+        if (!FindUniRegexMatchDev(prog, s, len, search_pos, false, slots, nslots, ovf) || ovf) {
+            break;
+        }
+        const uint32_t me = static_cast<uint32_t>(slots[1]);
+        if (cur_idx == target0) {
+            const uint32_t g = prog.group_idx;
+            if (g * 2u + 1u < nslots && slots[g * 2u] >= 0 &&
+                slots[g * 2u + 1u] >= slots[g * 2u]) {
+                rel_off = static_cast<uint32_t>(slots[g * 2u]);
+                out_len = static_cast<uint32_t>(slots[g * 2u + 1u] - slots[g * 2u]);
+                return true;
+            }
+            return false; // NULL for unmatched optional capture group in regexp_extract_all
+        }
+        ++cur_idx;
+        if (me > search_pos) {
+            search_pos = me;
+        } else {
+            if (me >= len) break;
+            uint32_t st = 0u;
+            (void)DecodeUtf8Step(s, me, len, st);
+            search_pos = me + st;
+        }
     }
     return false;
 }

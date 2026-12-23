@@ -77,6 +77,61 @@ inline void CollectAggInputColsLocal(const DeviceTable &input, const Expression 
     });
 }
 
+inline void CollectNeededProjOutputsLocal(const vector<ColumnBinding> &bindings,
+                                          const Expression &expr,
+                                          std::vector<uint8_t> &needed) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const ColumnBinding b = expr.Cast<BoundColumnRefExpression>().binding;
+        for (size_t i = 0u; i < bindings.size() && i < needed.size(); ++i) {
+            if (bindings[i] == b) {
+                needed[i] = 1u;
+                return;
+            }
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const idx_t ci = expr.Cast<BoundReferenceExpression>().index;
+        if (ci < needed.size()) needed[ci] = 1u;
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &ch) {
+        CollectNeededProjOutputsLocal(bindings, ch, needed);
+    });
+}
+
+inline DeviceTable ExecuteKeyOnlyProjectionOnGpu(ExecRuntimeState &state,
+                                                 const ExecNode &proj_node,
+                                                 const DeviceTable &input,
+                                                 const std::vector<uint8_t> &needed_exprs) {
+    DeviceTable out;
+    out.row_count = input.row_count;
+    out.device_id = state.device_id;
+    out.bindings = proj_node.output_bindings;
+    out.columns.reserve(proj_node.expressions.size());
+    for (size_t i = 0u; i < proj_node.expressions.size(); ++i) {
+        const bool need = (i >= needed_exprs.size() || needed_exprs[i] != 0u);
+        const LogicalType &ot = (i < proj_node.output_types.size())
+                                    ? proj_node.output_types[i]
+                                    : proj_node.expressions[i]->return_type;
+        if (need && proj_node.expressions[i]) {
+            DeviceColumn col = EvaluateExprOnGpu(state, input, *proj_node.expressions[i],
+                                                 ExprLoweringSite::PROJECTION);
+            if (col.logical_type != ot) {
+                col = CastColumnOnGpu(state, col, ot);
+            }
+            out.columns.push_back(std::move(col));
+        } else {
+            TenzzaDType dt = TENZZA_DTYPE_I64;
+            if (!TryMapLogicalTypeToBridgeDType(ot, dt)) dt = TENZZA_DTYPE_I64;
+            out.columns.push_back(
+                AllocateDeviceColumn(ot, dt, 0ULL, 0ULL, false, state.device_id));
+        }
+    }
+    return out;
+}
+
 inline uint64_t EstimateGroupedDistinctScratchBytes(const ExecNode &agg_node, uint64_t active_rows,
                                                     bool disable_specializations) {
     bool any_varchar = false;
@@ -421,7 +476,11 @@ inline bool TryExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state,
     const uint64_t post_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const uint64_t est_scratch =
         EstimateGroupedDistinctScratchBytes(agg_node, eff_rows, state.disable_specializations);
-    const bool need_part_for_below = has_below_varchar_xform && eff_rows > 4000000ULL;
+    const bool need_part_for_below =
+        has_below_varchar_xform && eff_rows > 4000000ULL &&
+        (state.disable_specializations ||
+         (post_hr != std::numeric_limits<uint64_t>::max() &&
+          (post_hr < (6144ULL << 20) || eff_rows * 192ULL > post_hr)));
     if (eff_rows < 4096ULL || (!need_part_for_below && est_scratch <= post_hr) ||
         base_in.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         // Reuse already-evaluated `base_in` cleanly without re-scanning.
@@ -510,12 +569,41 @@ inline bool TryExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state,
         }
     } else {
         std::vector<uint8_t> key_used(base_in.columns.size(), 0u);
+        std::vector<std::vector<uint8_t>> needed_below(below_projs.size());
         if (below_projs.empty()) {
             for (size_t k = 0u; k < gexprs.size(); ++k) {
                 CollectAggInputColsLocal(base_in, *gexprs[k], key_used);
             }
         } else {
-            key_used = used_cols;
+            // Walk below_projs top-down so partition-ID hashing evaluates ONLY expressions
+            // feeding agg_node.groups (never non-key DISTINCT argument transforms).
+            for (size_t b = 0u; b < below_projs.size(); ++b) {
+                const ExecNode &bp = *below_projs[b];
+                needed_below[b].assign(bp.expressions.size(), 0u);
+                if (bp.output_bindings.size() != bp.expressions.size()) {
+                    std::fill(needed_below[b].begin(), needed_below[b].end(), 1u);
+                } else if (b == 0u) {
+                    for (size_t k = 0u; k < gexprs.size(); ++k) {
+                        CollectNeededProjOutputsLocal(bp.output_bindings, *gexprs[k],
+                                                      needed_below[0]);
+                    }
+                } else {
+                    const ExecNode &prev_bp = *below_projs[b - 1u];
+                    for (size_t e = 0u; e < prev_bp.expressions.size(); ++e) {
+                        if (needed_below[b - 1u][e] != 0u && prev_bp.expressions[e]) {
+                            CollectNeededProjOutputsLocal(bp.output_bindings,
+                                                          *prev_bp.expressions[e],
+                                                          needed_below[b]);
+                        }
+                    }
+                }
+            }
+            const ExecNode &bot_bp = *below_projs.back();
+            for (size_t e = 0u; e < bot_bp.expressions.size(); ++e) {
+                if (needed_below.back()[e] != 0u && bot_bp.expressions[e]) {
+                    CollectAggInputColsLocal(base_in, *bot_bp.expressions[e], key_used);
+                }
+            }
         }
         part_u8 = AllocateDeviceColumn(LogicalType::UTINYINT, TENZZA_DTYPE_U8, active_n, 0ULL,
                                        false, state.device_id);
@@ -547,8 +635,8 @@ inline bool TryExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state,
                 }
             }
             for (size_t bp = below_projs.size(); bp > 0u; --bp) {
-                slice = ExecuteProjectionNodeWithInput(state, *below_projs[bp - 1u],
-                                                       std::move(slice));
+                slice = ExecuteKeyOnlyProjectionOnGpu(state, *below_projs[bp - 1u], slice,
+                                                      needed_below[bp - 1u]);
             }
             DeviceColumn pid_c;
             if (!ComputeChunkedPartitionIdsU8OnGpu(state, slice, gexprs, num_parts, pid_c)) {

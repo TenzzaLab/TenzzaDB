@@ -317,8 +317,9 @@ inline void VisitOperatorExpressionsMut(LogicalOperator &op, Fn &&fn) {
 
 inline void EnsureSlotInProjectionMaps(std::vector<LogicalOperator *> &pass_throughs,
                                        idx_t inner_slot_idx) {
-    for (size_t i = 0u; i < pass_throughs.size(); ++i) {
-        LogicalOperator *pt = pass_throughs[i];
+    idx_t cur_pos = inner_slot_idx;
+    for (size_t i = pass_throughs.size(); i > 0u; --i) {
+        LogicalOperator *pt = pass_throughs[i - 1u];
         vector<idx_t> *pmap = nullptr;
         if (pt->type == LogicalOperatorType::LOGICAL_FILTER) {
             pmap = &pt->Cast<LogicalFilter>().projection_map;
@@ -328,9 +329,16 @@ inline void EnsureSlotInProjectionMaps(std::vector<LogicalOperator *> &pass_thro
         if (pmap != nullptr && !pmap->empty()) {
             bool found = false;
             for (size_t k = 0u; k < pmap->size(); ++k) {
-                if ((*pmap)[k] == inner_slot_idx) { found = true; break; }
+                if ((*pmap)[k] == cur_pos) {
+                    cur_pos = static_cast<idx_t>(k);
+                    found = true;
+                    break;
+                }
             }
-            if (!found) pmap->push_back(inner_slot_idx);
+            if (!found) {
+                pmap->push_back(cur_pos);
+                cur_pos = static_cast<idx_t>(pmap->size() - 1u);
+            }
         }
     }
 }

@@ -187,49 +187,28 @@ bool ParsePosixTzString(std::string_view s, PosixTz &out) {
     return true;
 }
 
-bool TryParseFixedOffsetSec(std::string_view name, int32_t &offset_sec_out) {
-    if (name.size() < 2u || (name[0] != '+' && name[0] != '-')) return false;
-    const int32_t sign = (name[0] == '-') ? -1 : 1;
-    size_t pos = 1u;
-    int32_t hh = 0, mm = 0, ss = 0;
-    if (!ParseUIntRange(name, pos, 2, 0, 23, hh)) return false;
-    if (pos < name.size()) {
-        if (name[pos] != ':') return false;
-        ++pos;
-        if (pos + 2u > name.size() || !IsDigit(name[pos]) || !IsDigit(name[pos + 1u])) return false;
-        mm = 10 * (name[pos] - '0') + (name[pos + 1u] - '0');
-        if (mm > 59) return false;
-        pos += 2u;
-        if (pos < name.size()) {
-            if (name[pos] != ':') return false;
-            ++pos;
-            if (pos + 2u > name.size() || !IsDigit(name[pos]) || !IsDigit(name[pos + 1u])) return false;
-            ss = 10 * (name[pos] - '0') + (name[pos + 1u] - '0');
-            if (ss > 59) return false;
-            pos += 2u;
-        }
-    }
-    if (pos != name.size()) return false;
-    offset_sec_out = sign * (hh * 3600 + mm * 60 + ss);
-    return true;
-}
-
 bool TryParseEtcGmtOffsetSec(std::string_view name, int32_t &offset_sec_out) {
     if (EqualsIgnoreCase(name, "UTC") || EqualsIgnoreCase(name, "Etc/UTC") ||
         EqualsIgnoreCase(name, "GMT") || EqualsIgnoreCase(name, "Etc/GMT") ||
         EqualsIgnoreCase(name, "Etc/GMT0") || EqualsIgnoreCase(name, "Etc/GMT+0") ||
         EqualsIgnoreCase(name, "Etc/GMT-0") || EqualsIgnoreCase(name, "UCT") ||
-        EqualsIgnoreCase(name, "Universal") || EqualsIgnoreCase(name, "Z")) {
+        EqualsIgnoreCase(name, "Etc/UCT") || EqualsIgnoreCase(name, "Universal") ||
+        EqualsIgnoreCase(name, "Etc/Universal")) {
         offset_sec_out = 0;
         return true;
     }
     constexpr std::string_view kPrefix = "Etc/GMT";
-    if (name.size() <= kPrefix.size() + 1u || name.substr(0, kPrefix.size()) != kPrefix) {
+    if (name.size() <= kPrefix.size() + 1u ||
+        !EqualsIgnoreCase(name.substr(0, kPrefix.size()), kPrefix)) {
         return false;
     }
     const char sign_ch = name[kPrefix.size()];
     if (sign_ch != '+' && sign_ch != '-') return false;
     size_t pos = kPrefix.size() + 1u;
+    const size_t digits_len = name.size() - pos;
+    if (digits_len == 0u || digits_len > 2u || (digits_len == 2u && name[pos] == '0')) {
+        return false;
+    }
     int32_t hours = 0;
     const int32_t max_h = (sign_ch == '+') ? 12 : 14;
     if (!ParseUIntRange(name, pos, 2, 0, max_h, hours) || pos != name.size()) return false;
@@ -371,7 +350,7 @@ bool TryLoadZoneFromTzif(std::string_view name, ParsedHostZone &out) {
 bool ResolveZoneHost(std::string_view name, ParsedHostZone &out) {
     out = ParsedHostZone{};
     int32_t fixed_sec = 0;
-    if (TryParseFixedOffsetSec(name, fixed_sec) || TryParseEtcGmtOffsetSec(name, fixed_sec)) {
+    if (TryParseEtcGmtOffsetSec(name, fixed_sec)) {
         out.initial = fixed_sec;
         out.proleptic = true;
         return true;

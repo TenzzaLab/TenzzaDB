@@ -769,7 +769,7 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
                         } else if (at.id() == LogicalTypeId::FLOAT ||
                                    at.id() == LogicalTypeId::DOUBLE ||
                                    at.id() == LogicalTypeId::DECIMAL) {
-                            conv = 'g';
+                            return false;
                         } else {
                             conv = 's';
                         }
@@ -779,10 +779,12 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
                         conv != 'g' && conv != 'G' && conv != 's') {
                         return false;
                     }
-                    if ((conv == 'd' || conv == 'b' || conv == 'o' || conv == 'x' || conv == 'X') &&
-                        (!at.IsIntegral() || at.id() == LogicalTypeId::HUGEINT ||
-                         at.id() == LogicalTypeId::UHUGEINT)) {
-                        return false;
+                    if ((conv == 'd' || conv == 'b' || conv == 'o' || conv == 'x' || conv == 'X')) {
+                        if ((flags & 16u) != 0u) return false;
+                        if (!at.IsIntegral() || at.id() == LogicalTypeId::HUGEINT ||
+                            at.id() == LogicalTypeId::UHUGEINT) {
+                            return false;
+                        }
                     }
                     if ((conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
                          conv == 'g' || conv == 'G') &&

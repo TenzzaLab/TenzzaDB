@@ -188,7 +188,14 @@ bool TryEvalM6TzdbOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     auto expected = LogicalTypeId::BIGINT;
     if (name == "timezone") {
         if (args.size() != 2 || !ConstantText(client, *args[0], zone)) return false;
-        if (!zone.empty() && (zone[0] == '+' || zone[0] == '-')) return false;
+        if (zone.empty() || zone[0] == '+' || zone[0] == '-' ||
+            StringUtil::Lower(zone) == "z") {
+            return false;
+        }
+        if (zone.size() == 10u && StringUtil::Lower(zone.substr(0u, 7u)) == "etc/gmt" &&
+            (zone[7] == '+' || zone[7] == '-') && zone[8] == '0') {
+            return false;
+        }
         source_idx = 1;
         if (args[1]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
             spec.op_kind = TENZZA_TZ_TO_LOCAL_TS;

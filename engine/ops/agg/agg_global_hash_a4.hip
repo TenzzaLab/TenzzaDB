@@ -75,6 +75,10 @@ __global__ void A4InsertRowsKernel(GaggKeySet keys, const uint64_t *global_filte
         uint32_t sl = kEmptyRowId;
         if (prev_row != kEmptyRowId && h64 == prev_h64 &&
             FastKeyTuplesEqualWithCursor(keys, prev_row, r, seg_cur)) {
+            if (d_row_ids_or_null != nullptr && r < prev_row && KeysHaveFloatDType(s_keys)) {
+                AtomicMinEntryRowU64(&d_entries[prev_slot], r);
+                prev_row = r;
+            }
             if constexpr (kFusedCount) {
                 ++prev_run;
                 continue;

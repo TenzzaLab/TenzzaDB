@@ -33,6 +33,7 @@ constexpr uint32_t kTempOpDateDiffTime = 9u;
 constexpr uint32_t kTempOpDateDiffTsRes = 10u;
 
 constexpr uint32_t kTempFlagInvalidInput = 8u; // Maps to InvalidInputException
+constexpr uint32_t kTempFlagConvErr = 16u;     // Maps to ConversionException
 
 __device__ __forceinline__ TenzzaI128 PackIntervalR8Dev(int32_t months, int32_t days, int64_t micros) {
     const uint64_t hi_u =
@@ -201,21 +202,22 @@ __device__ __forceinline__ int32_t IsoWeekNumberDev(int32_t y, int32_t m, int32_
 //   8=dow(0=Sun..6=Sat), 9=isodow(1=Mon..7=Sun), 10=doy, 11=week, 12=isoyear,
 //   13=hour, 14=minute, 15=second, 16=millisecond(sec*1000+ms), 17=microsecond(sec*1e6+us),
 //   18=epoch(F64), 19=epoch_ms, 20=epoch_us, 21=epoch_ns
-__device__ __forceinline__ void EvalExtractTsResDev(int64_t raw, uint8_t res_kind, uint8_t unit,
+__device__ __forceinline__ bool EvalExtractTsResDev(int64_t raw, uint8_t res_kind, uint8_t unit,
                                                     int64_t &i64_out, double &f64_out) {
     i64_out = 0LL;
     f64_out = 0.0;
+    if (!TsUsFiniteDev(raw)) return false;
     if (unit == 18u) {
         if (res_kind == 1u) f64_out = static_cast<double>(raw);
         else if (res_kind == 2u) f64_out = static_cast<double>(raw) / 1000.0;
         else if (res_kind == 3u) f64_out = static_cast<double>(FloorDivDev(raw, 1000LL)) / 1000000.0;
         else f64_out = static_cast<double>(raw) / 1000000.0;
-        return;
+        return true;
     }
     const int64_t ts_us = ConvertTsResToUsDev(raw, res_kind);
-    if (unit == 19u) { i64_out = FloorDivDev(ts_us, 1000LL); return; }
-    if (unit == 20u) { i64_out = ts_us; return; }
-    if (unit == 21u) { i64_out = (res_kind == 3u) ? raw : (ts_us * 1000LL); return; }
+    if (unit == 19u) { i64_out = FloorDivDev(ts_us, 1000LL); return true; }
+    if (unit == 20u) { i64_out = ts_us; return true; }
+    if (unit == 21u) { i64_out = (res_kind == 3u) ? raw : (ts_us * 1000LL); return true; }
     int32_t y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0, us = 0;
     TsUsToComponentsDev(ts_us, y, mo, d, h, mi, s, us);
     const int64_t days = CivilToDaysR8Dev(y, mo, d);
@@ -239,6 +241,39 @@ __device__ __forceinline__ void EvalExtractTsResDev(int64_t raw, uint8_t res_kin
     case 17u: i64_out = static_cast<int64_t>(s) * 1000000LL + static_cast<int64_t>(us); break;
     default: break;
     }
+    return true;
+}
+
+// Exact DuckDB DateSub::MonthOperator (clamps start day to end-of-month when end is on last day).
+__device__ __forceinline__ int64_t EvalDateSubMonthsDev(int64_t start_us, int64_t end_us) {
+    bool swapped = false;
+    if (start_us > end_us) {
+        const int64_t tmp = start_us;
+        start_us = end_us;
+        end_us = tmp;
+        swapped = true;
+    }
+    int32_t y2 = 0, mo2 = 0, d2 = 0, h2 = 0, mi2 = 0, s2 = 0, u2 = 0;
+    TsUsToComponentsDev(end_us, y2, mo2, d2, h2, mi2, s2, u2);
+    const int32_t end_days = DaysInMonthR8Dev(y2, mo2);
+    if (end_days == d2) {
+        int32_t y1 = 0, mo1 = 0, d1 = 0, h1 = 0, mi1 = 0, s1 = 0, u1 = 0;
+        TsUsToComponentsDev(start_us, y1, mo1, d1, h1, mi1, s1, u1);
+        const int64_t start_t =
+            static_cast<int64_t>(h1) * 3600000000LL + static_cast<int64_t>(mi1) * 60000000LL +
+            static_cast<int64_t>(s1) * 1000000LL + static_cast<int64_t>(u1);
+        const int64_t end_t =
+            static_cast<int64_t>(h2) * 3600000000LL + static_cast<int64_t>(mi2) * 60000000LL +
+            static_cast<int64_t>(s2) * 1000000LL + static_cast<int64_t>(u2);
+        if (d1 > end_days || (d1 == end_days && start_t < end_t)) {
+            start_us = CivilToDaysR8Dev(y1, mo1, end_days) * 86400000000LL + start_t;
+        }
+    }
+    TenzzaI128 age_iv{};
+    if (!ComputeAgeDev(end_us, start_us, age_iv)) return 0LL;
+    int64_t am = 0LL, ad = 0LL, au = 0LL;
+    UnpackIntervalR8Dev(age_iv, am, ad, au);
+    return swapped ? -am : am;
 }
 
 __device__ __forceinline__ int64_t EvalDateDiffTsUsDev(int64_t ts1_us, int64_t ts2_us, uint8_t unit,
@@ -258,7 +293,7 @@ __device__ __forceinline__ int64_t EvalDateDiffTsUsDev(int64_t ts1_us, int64_t t
         if (is_sub != 0u) return (ts2_us - ts1_us) / (7LL * 86400000000LL);
         const int64_t d1 = FloorDivDev(ts1_us, 86400000000LL);
         const int64_t d2 = FloorDivDev(ts2_us, 86400000000LL);
-        return FloorDivDev(d2 + 3LL, 7LL) - FloorDivDev(d1 + 3LL, 7LL);
+        return (d2 - d1) / 7LL;
     }
     int32_t y1 = 0, mo1 = 0, d1 = 0, h1 = 0, mi1 = 0, s1 = 0, u1 = 0;
     int32_t y2 = 0, mo2 = 0, d2 = 0, h2 = 0, mi2 = 0, s2 = 0, u2 = 0;
@@ -270,11 +305,8 @@ __device__ __forceinline__ int64_t EvalDateDiffTsUsDev(int64_t ts1_us, int64_t t
         if (unit == 3u) return static_cast<int64_t>(y2 - y1) * 4LL + static_cast<int64_t>((mo2 - 1) / 3 - (mo1 - 1) / 3);
         return 0LL;
     }
-    // date_sub (elapsed complete units)
-    TenzzaI128 age_iv{};
-    if (!ComputeAgeDev(ts2_us, ts1_us, age_iv)) return 0LL;
-    int64_t am = 0LL, ad = 0LL, au = 0LL;
-    UnpackIntervalR8Dev(age_iv, am, ad, au);
+    // date_sub (elapsed complete units matching DuckDB DateSub::MonthOperator)
+    const int64_t am = EvalDateSubMonthsDev(ts1_us, ts2_us);
     if (unit == 1u) return am / 12LL;
     if (unit == 2u) return am;
     if (unit == 3u) return am / 3LL;
@@ -397,17 +429,28 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     const int64_t mi = static_cast<const int64_t *>(d4)[s4];
                     const double sec_d = static_cast<const double *>(d5)[s5];
                     int64_t t_us = 0LL;
-                    if (mo < 1LL || mo > 12LL || dd < 1LL ||
-                        dd > static_cast<int64_t>(DaysInMonthR8Dev(static_cast<int32_t>(y),
-                                                                   static_cast<int32_t>(mo))) ||
-                        !MakeTimeDev(h, mi, sec_d, t_us)) {
+                    if (y < -300000LL || y > 300000LL) {
+                        l_err |= kTempFlagConvErr;
+                    } else if (mo < 1LL || mo > 12LL || dd < 1LL ||
+                               dd > static_cast<int64_t>(DaysInMonthR8Dev(static_cast<int32_t>(y),
+                                                                          static_cast<int32_t>(mo))) ||
+                               !MakeTimeDev(h, mi, sec_d, t_us)) {
                         l_err |= kTempFlagInvalidInput;
                     } else {
                         const int64_t days = CivilToDaysR8Dev(static_cast<int32_t>(y),
                                                               static_cast<int32_t>(mo),
                                                               static_cast<int32_t>(dd));
-                        utc_us = days * 86400000000LL + t_us - static_cast<int64_t>(p0) * 60000000LL;
-                        vf = 1u;
+                        const __int128 total_us =
+                            static_cast<__int128>(days) * 86400000000LL +
+                            static_cast<__int128>(t_us) -
+                            static_cast<__int128>(p0) * 60000000LL;
+                        if (total_us >= static_cast<__int128>(INT64_MAX) ||
+                            total_us <= static_cast<__int128>(-INT64_MAX)) {
+                            l_err |= kTempFlagConvErr;
+                        } else {
+                            utc_us = static_cast<int64_t>(total_us);
+                            vf = 1u;
+                        }
                     }
                 }
                 static_cast<int64_t *>(dst)[row] = utc_us;
@@ -465,12 +508,25 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                 }
                 static_cast<TenzzaI128 *>(dst)[row] = iv;
             } else if (subop == kTempOpAddIntervalCol) {
-                // p0: 0=add, 1=sub; p1: 0=TS_US, 1=DATE(I32); p2: 0=out TS_US(I64), 1=out DATE(I32)
+                // p0: bit0=(0=add,1=sub), bit1=only_months_days, bit2=only_micros
+                // p1: 0=TS_US, 1=DATE(I32); p2: 0=out TS_US(I64), 1=out DATE(I32)
                 const bool ok1 = (d1 != nullptr) && tenzza::runtime::prim::BitmaskRowValid(v1, s1);
                 int64_t out_us = 0LL;
                 if (!ok0 || !ok1) {
                     l_null = 1u;
                 } else {
+                    const bool is_sub_flag = ((p0 & 1) != 0);
+                    const bool only_md = ((p0 & 2) != 0);
+                    const bool only_us = ((p0 & 4) != 0);
+                    const bool pre_us_if_neg = ((p0 & 8) != 0);
+                    const bool post_us_if_pos = ((p0 & 16) != 0);
+                    int64_t mo = 0LL, da = 0LL, mi = 0LL;
+                    UnpackIntervalR8Dev(static_cast<const TenzzaI128 *>(d1)[s1], mo, da, mi);
+                    const int64_t sgn = is_sub_flag ? -1LL : 1LL;
+                    const __int128 s_mo = static_cast<__int128>(sgn) * static_cast<__int128>(mo);
+                    const __int128 s_da = static_cast<__int128>(sgn) * static_cast<__int128>(da);
+                    const __int128 s_mi = static_cast<__int128>(sgn) * static_cast<__int128>(mi);
+                    const bool neg_first = (s_mo < 0 || s_da < 0 || s_mi < 0);
                     int64_t ts_us = 0LL;
                     bool date_in_range = true;
                     if (p1 != 0) {
@@ -486,12 +542,21 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                                 ts_us = static_cast<int64_t>(d_us);
                             }
                         }
+                    } else if ((only_us || post_us_if_pos) && mo == 0LL && da == 0LL &&
+                               d2 != nullptr &&
+                               tenzza::runtime::prim::BitmaskRowValid(v2, s2)) {
+                        ts_us = static_cast<const int64_t *>(d2)[s2];
                     } else {
                         ts_us = static_cast<const int64_t *>(d0)[s0];
                     }
-                    int64_t mo = 0LL, da = 0LL, mi = 0LL;
-                    UnpackIntervalR8Dev(static_cast<const TenzzaI128 *>(d1)[s1], mo, da, mi);
-                    const int64_t sgn = (p0 != 0) ? -1LL : 1LL;
+                    const int64_t eff_mo = (only_us || pre_us_if_neg || post_us_if_pos) ? 0LL : mo;
+                    const int64_t eff_da = (only_us || pre_us_if_neg || post_us_if_pos) ? 0LL : da;
+                    int64_t eff_mi = only_md ? 0LL : mi;
+                    if (pre_us_if_neg) {
+                        eff_mi = neg_first ? mi : 0LL;
+                    } else if (post_us_if_pos) {
+                        eff_mi = neg_first ? 0LL : mi;
+                    }
                     if (!date_in_range) {
                         l_err |= kDynFlagRangeErr;
                     } else if (!TsUsFiniteDev(ts_us)) {
@@ -500,12 +565,12 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     } else {
                         int64_t tmp_us = ts_us;
                         bool ok_a = true;
-                        if (mo != 0LL) ok_a = AddMonthsToTsR8Dev(ts_us, sgn * mo, tmp_us);
+                        if (eff_mo != 0LL) ok_a = AddMonthsToTsR8Dev(ts_us, sgn * eff_mo, tmp_us);
                         if (ok_a) {
                             const __int128 sum = static_cast<__int128>(tmp_us) +
                                                  static_cast<__int128>(sgn) *
-                                                     (static_cast<__int128>(da) * 86400000000LL +
-                                                      static_cast<__int128>(mi));
+                                                     (static_cast<__int128>(eff_da) * 86400000000LL +
+                                                      static_cast<__int128>(eff_mi));
                             if (sum >= static_cast<__int128>(INT64_MAX) ||
                                 sum <= static_cast<__int128>(-INT64_MAX)) {
                                 ok_a = false;
@@ -558,10 +623,16 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     const int64_t raw = static_cast<const int64_t *>(d0)[s0];
                     int64_t iv = 0LL;
                     double fv = 0.0;
-                    EvalExtractTsResDev(raw, static_cast<uint8_t>(p1), static_cast<uint8_t>(p0), iv, fv);
-                    vf = 1u;
-                    if (p0 == 18) static_cast<double *>(dst)[row] = fv;
-                    else static_cast<int64_t *>(dst)[row] = iv;
+                    if (!EvalExtractTsResDev(raw, static_cast<uint8_t>(p1),
+                                             static_cast<uint8_t>(p0), iv, fv)) {
+                        l_null = 1u;
+                        if (p0 == 18) static_cast<double *>(dst)[row] = 0.0;
+                        else static_cast<int64_t *>(dst)[row] = 0LL;
+                    } else {
+                        vf = 1u;
+                        if (p0 == 18) static_cast<double *>(dst)[row] = fv;
+                        else static_cast<int64_t *>(dst)[row] = iv;
+                    }
                 }
             } else if (subop == kTempOpDateDiffTime) {
                 // p0 = unit (1=hour,2=minute,3=second,4=ms,5=us), p1 = is_sub (0/1)
@@ -692,6 +763,10 @@ inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t n
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
+    if ((hm->flags[1] & kTempFlagConvErr) != 0u) {
+        dst_out->has_nulls = 7u;
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if ((hm->flags[1] & kTempFlagInvalidInput) != 0u) {
         dst_out->has_nulls = 3u;
         return TENZZA_STRING_ERR_INVALID_ARG;

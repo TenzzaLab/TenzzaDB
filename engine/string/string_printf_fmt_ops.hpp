@@ -323,7 +323,6 @@ __device__ __forceinline__ uint32_t FormatIntArgDev(uint64_t raw_u64, bool is_si
         }
     } else if (conv == 'o') {
         base = 8ULL;
-        if ((sp.flags & 8u) != 0u && mag != 0ULL) pfx[pfx_len++] = '0';
     } else if (conv == 'b') {
         base = 2ULL;
         if ((sp.flags & 8u) != 0u) { pfx[pfx_len++] = '0'; pfx[pfx_len++] = 'b'; }
@@ -331,13 +330,25 @@ __device__ __forceinline__ uint32_t FormatIntArgDev(uint64_t raw_u64, bool is_si
 
     uint8_t rev[68];
     uint32_t nd = 0u;
+    const uint64_t orig_mag = mag;
     do {
         rev[nd++] = static_cast<uint8_t>(alphabet[mag % base]);
         mag /= base;
     } while (mag > 0ULL);
-    uint8_t body[68];
-    for (uint32_t i = 0u; i < nd; ++i) body[i] = rev[nd - 1u - i];
-    return WritePaddedDev(pfx, pfx_len, body, nd, nd, sp, true, dst_or_null);
+
+    uint32_t prec_z = 0u;
+    if (sp.is_fmt == 0u && (sp.flags & 16u) != 0u) {
+        const uint32_t min_d = static_cast<uint32_t>(sp.prec);
+        if (min_d > nd) prec_z = min_d - nd;
+    }
+    if (conv == 'o' && (sp.flags & 8u) != 0u && orig_mag != 0ULL && prec_z == 0u) {
+        pfx[pfx_len++] = '0';
+    }
+    uint8_t body[136];
+    for (uint32_t i = 0u; i < prec_z; ++i) body[i] = '0';
+    for (uint32_t i = 0u; i < nd; ++i) body[prec_z + i] = rev[nd - 1u - i];
+    const uint32_t blen = prec_z + nd;
+    return WritePaddedDev(pfx, pfx_len, body, blen, blen, sp, true, dst_or_null);
 }
 
 __device__ __forceinline__ uint32_t FormatFloatArgDev(double v, const FmtSpecDesc &sp,

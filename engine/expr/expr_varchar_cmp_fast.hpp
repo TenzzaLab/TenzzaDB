@@ -560,6 +560,7 @@ inline bool ResolveCmpCol(const TenzzaColumnView &v, uint64_t row_count, int32_t
                           std::vector<std::shared_ptr<void>> &pins, VarcharCmpColDev &out) {
     std::memset(&out, 0, sizeof(out));
     if (v.dtype != TENZZA_DTYPE_VARCHAR) return false;
+    if (v.d_indexed_row_ids != nullptr) return false;
     if (v.storage_kind == TENZZA_STORAGE_FLAT) {
         if (row_count > 0ULL && (!v.d_offs || (v.byte_count > 0ULL && !v.d_data))) return false;
         out.is_vnative = 0u;

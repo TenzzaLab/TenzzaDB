@@ -197,18 +197,32 @@ __device__ __forceinline__ bool ParseUhugeintStrDev(const uint8_t *p, uint32_t l
     while (i < len && IsSpaceR8Dev(p[i])) ++i;
     while (len > i && IsSpaceR8Dev(p[len - 1u])) --len;
     if (i >= len) return false;
+    if (p[i] == '-') {
+        ++i;
+        if (i >= len) return false;
+        for (; i < len; ++i) {
+            if (p[i] != '0') return false;
+        }
+        out.lo = 0ULL;
+        out.hi = static_cast<int64_t>(1ULL << 63u);
+        return true;
+    }
     if (p[i] == '+') ++i;
     if (i >= len) return false;
     unsigned __int128 acc = 0;
     constexpr unsigned __int128 kMaxDiv10 = (~static_cast<unsigned __int128>(0)) / 10u;
     constexpr uint32_t kMaxMod10 = static_cast<uint32_t>((~static_cast<unsigned __int128>(0)) % 10u);
     bool any_d = false;
-    for (; i < len; ++i) {
+    while (i < len) {
         if (p[i] < '0' || p[i] > '9') return false;
         any_d = true;
-        const uint32_t d = static_cast<uint32_t>(p[i] - '0');
+        const uint32_t d = static_cast<uint32_t>(p[i++] - '0');
         if (acc > kMaxDiv10 || (acc == kMaxDiv10 && d > kMaxMod10)) return false;
         acc = acc * 10u + d;
+        if (i < len && p[i] == '_') {
+            ++i;
+            if (i >= len || p[i] < '0' || p[i] > '9') return false;
+        }
     }
     if (!any_d) return false;
     out.lo = static_cast<uint64_t>(acc);
@@ -289,9 +303,23 @@ __device__ __forceinline__ bool ParseTsResStrDev(const uint8_t *p, uint32_t len,
     const __int128 total_s = static_cast<__int128>(days) * 86400 +
                              static_cast<__int128>(hh) * 3600 +
                              static_cast<__int128>(mi) * 60 + static_cast<__int128>(ss);
-    __int128 scaled = total_s;
-    if (res_kind == 2u) scaled = total_s * 1000 + static_cast<__int128>(ns / 1000000u);
-    else if (res_kind == 3u) scaled = total_s * 1000000000 + static_cast<__int128>(ns);
+    if (res_kind == 1u || res_kind == 2u) {
+        // Exact DuckDB Timestamp::GetEpochRounded half-away-from-epoch rounding.
+        const __int128 us128 = total_s * 1000000 + static_cast<__int128>(ns / 1000u);
+        if (us128 >= static_cast<__int128>(INT64_MAX) ||
+            us128 <= static_cast<__int128>(-INT64_MAX)) {
+            return false;
+        }
+        int64_t uv = static_cast<int64_t>(us128);
+        const int64_t scaling = (res_kind == 1u) ? 500000LL : 500LL;
+        uv /= scaling;
+        if (uv < 0LL) --uv;
+        else ++uv;
+        uv /= 2LL;
+        out_val = uv;
+        return true;
+    }
+    const __int128 scaled = total_s * 1000000000 + static_cast<__int128>(ns);
     if (scaled >= static_cast<__int128>(INT64_MAX) || scaled <= static_cast<__int128>(-INT64_MAX)) {
         return false;
     }

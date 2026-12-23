@@ -2110,8 +2110,16 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
                 bc = bc->children[0].get();
                 ++bdepth;
             }
-            if (has_below_vxform ||
-                (touches_varchar && QueryLiveArbitratorHeadroomBytes(state.device_id) < (3584ULL << 20))) {
+            const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+            const bool tight_below_vxform =
+                has_below_vxform &&
+                (state.disable_specializations ||
+                 (live_hr != std::numeric_limits<uint64_t>::max() && live_hr < (5120ULL << 20)));
+            const bool tight_varchar =
+                touches_varchar &&
+                live_hr != std::numeric_limits<uint64_t>::max() &&
+                live_hr < (3584ULL << 20);
+            if (tight_below_vxform || tight_varchar) {
                 return false;
             }
         }
