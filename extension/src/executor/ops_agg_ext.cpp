@@ -609,7 +609,8 @@ void RunExtendedAggBatchWithRetry(
     if (plan.num_keys > 0u) {
         cap_groups = ops_detail::ComputeSafeHighCardGroupCap(
             state.device_id, eff_rows, ndv_hint, false, plan.num_keys, plan.num_aggs,
-            all_fixed_out, out_bpg + (need_rep_ids ? 4ULL : 0ULL), 1048576ULL, initial_floor);
+            all_fixed_out, out_bpg + (need_rep_ids ? 4ULL : 0ULL),
+            (eff_rows >= 2000000ULL) ? 4194304ULL : 1048576ULL, initial_floor);
     }
 
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;

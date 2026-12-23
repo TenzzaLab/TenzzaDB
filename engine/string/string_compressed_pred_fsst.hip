@@ -545,10 +545,12 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
     const bool is_utf8 = (op_kind == TENZZA_STR_OP_LENGTH_UTF8);
     uint32_t l_null = 0u, l_non_ascii = 0u;
     uint64_t tbytes = 0ULL;
+    uint32_t loaded_fsst_seg = UINT32_MAX;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable) {
+        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
+            if (loaded_fsst_seg != UINT32_MAX) __syncthreads();
             const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
             if constexpr (Mode == kModePred) {
                 smem.sym[tid] = v.d_fsst_syms[fbase + tid];
@@ -579,8 +581,9 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                     smem.has_nl[tid] = v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tid];
                 }
             }
+            __syncthreads();
+            loaded_fsst_seg = seg.fsst_seg_id;
         }
-        __syncthreads();
         const bool is_dict_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
         const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
         const uint32_t *coffs =
@@ -1133,15 +1136,18 @@ __global__ void DictFsstWriteXformEntryKernel(NativeS1View v, const SegTile *__r
     __shared__ uint64_t s_sym[256];
     __shared__ uint8_t s_slen[256];
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = UINT32_MAX;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable) {
+        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
+            if (loaded_fsst_seg != UINT32_MAX) __syncthreads();
             const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
             s_sym[tid] = v.d_fsst_syms[fbase + tid];
             s_slen[tid] = v.d_fsst_slens[fbase + tid];
+            __syncthreads();
+            loaded_fsst_seg = seg.fsst_seg_id;
         }
-        __syncthreads();
         const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
         const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
         if (seg.has_symtable && seg.valid_kind != TENZZA_VALID_ALL_NULL && idx && bytes) {

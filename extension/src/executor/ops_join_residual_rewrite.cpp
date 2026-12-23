@@ -6,6 +6,7 @@
 #include "executor/ops_join_residual_rewrite.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_join_sip.hpp"
+#include "executor/join_runtime_aqe.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -608,6 +609,109 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
         }
     }
 
+    // For SEMI/ANTI where build is much larger than probe, build an L2-bounded probe-side Bloom
+    // filter on the non-NDF equi-keys and prune non-matching build rows BEFORE GROUP BY reduction.
+    // Zero false negatives guarantee exact MIN/MAX(b_v) for every probe-matching key!
+    uint64_t post_bloom_ndv_hint = 0ULL;
+    const uint64_t eff_build_rows =
+        (agg_in.has_filter_bitmask && agg_in.has_filter_surviving_count)
+            ? agg_in.filter_surviving_count
+            : agg_in.row_count;
+    const NativeAnalyticalApiTable &japi = GetNativeAnalyticalApi();
+    if (!is_mark && !empty_after_prefilter && !state.disable_specializations &&
+        !probe_src.has_filter_bitmask && probe_src.row_count > 0ULL &&
+        eff_build_rows >= 262144ULL && eff_build_rows >= probe_src.row_count * 4ULL &&
+        japi.join_bloom_build != nullptr && japi.join_bloom_probe_bitmask != nullptr &&
+        EvaluateSipPushdownBenefit(hw, probe_src.row_count, eff_build_rows)) {
+        bool all_scalar_eq = !equi_keys.empty();
+        for (size_t k = 0u; k < nk; ++k) {
+            if (equi_keys[k].is_ndf || !IsScalarFixedSipKeyDType(agg_in.columns[k].dtype)) {
+                all_scalar_eq = false;
+                break;
+            }
+        }
+        if (all_scalar_eq) {
+            std::vector<DeviceColumn> pkeys;
+            std::vector<TenzzaColumnView> pviews;
+            std::vector<TenzzaJoinKeySpec> bkspecs;
+            pkeys.reserve(nk);
+            pviews.reserve(nk);
+            bkspecs.reserve(nk);
+            bool pkeys_ok = true;
+            for (size_t k = 0u; k < nk; ++k) {
+                DeviceColumn pk = EvaluateExprOnGpu(
+                    state, probe_src, *equi_keys[k].probe_expr, ExprLoweringSite::JOIN_RESIDUAL);
+                if (pk.row_count != probe_src.row_count ||
+                    pk.dtype != agg_in.columns[k].dtype) {
+                    pkeys_ok = false;
+                    break;
+                }
+                if (JoinNeedsFlatKey(pk, state.device_id, false)) {
+                    EnsureFlatOnGpu(pk, state.device_id);
+                }
+                pviews.push_back(pk.MakeViewAllowIndexed());
+                pkeys.push_back(std::move(pk));
+                TenzzaJoinKeySpec ks;
+                std::memset(&ks, 0, sizeof(ks));
+                ks.build_col_idx = static_cast<uint32_t>(k);
+                ks.probe_col_idx = static_cast<uint32_t>(k);
+                bkspecs.push_back(ks);
+            }
+            if (pkeys_ok) {
+                TenzzaTableDesc pdesc;
+                std::memset(&pdesc, 0, sizeof(pdesc));
+                pdesc.num_cols = static_cast<uint32_t>(pviews.size());
+                pdesc.row_count = probe_src.row_count;
+                pdesc.cols = &pviews[0];
+                ScopedSipBloomFilter pbloom;
+                if (japi.join_bloom_build(&pdesc, &bkspecs[0], static_cast<uint32_t>(nk),
+                                          &pbloom.handle, state.device_id) == TENZZA_JOIN_OK) {
+                    pbloom.active = true;
+                    state.RecordKernelLaunch(1ULL);
+                    if (pbloom.handle.bloom_fp_pct <= 50u) {
+                        std::vector<DeviceColumn> bflat(nk);
+                        std::vector<TenzzaColumnView> bviews;
+                        bviews.reserve(nk);
+                        for (size_t k = 0u; k < nk; ++k) {
+                            if (JoinNeedsFlatKey(agg_in.columns[k], state.device_id, false)) {
+                                bflat[k] = MaterializeStoreRefToFlatOnGpu(agg_in.columns[k],
+                                                                          state.device_id);
+                                bviews.push_back(bflat[k].MakeViewAllowIndexed());
+                            } else {
+                                bviews.push_back(agg_in.columns[k].MakeViewAllowIndexed());
+                            }
+                        }
+                        TenzzaTableDesc bdesc;
+                        std::memset(&bdesc, 0, sizeof(bdesc));
+                        bdesc.num_cols = static_cast<uint32_t>(bviews.size());
+                        bdesc.row_count = agg_in.row_count;
+                        bdesc.cols = &bviews[0];
+                        const uint64_t mw = BitmaskWordCount(agg_in.row_count);
+                        DeviceBuffer d_bmask(mw * sizeof(uint64_t), state.device_id);
+                        uint64_t bsurv = 0ULL;
+                        const uint64_t *d_in_mask =
+                            agg_in.has_filter_bitmask ? agg_in.filter_bitmask.As<uint64_t>()
+                                                      : nullptr;
+                        DispatchJoinProbeBloomBitmask(
+                            pbloom.handle, bdesc, &bkspecs[0], static_cast<uint32_t>(nk),
+                            d_in_mask, d_bmask.As<uint64_t>(), &bsurv, state.device_id);
+                        state.RecordKernelLaunch(1ULL);
+                        if (bsurv == 0ULL) {
+                            empty_after_prefilter = true;
+                        } else if (bsurv < agg_in.row_count) {
+                            agg_in.has_filter_bitmask = true;
+                            agg_in.filter_bitmask = std::move(d_bmask);
+                            agg_in.has_filter_surviving_count = true;
+                            agg_in.filter_surviving_count = bsurv;
+                            post_bloom_ndv_hint =
+                                std::min<uint64_t>(bsurv, probe_src.row_count * 2ULL);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Reduce build table via single-pass GPU GROUP BY (K...) computing MIN / MAX(b_v).
     const bool is_neq = (res_cmp_op == ExpressionType::COMPARE_NOTEQUAL);
     const bool need_max_only = (res_cmp_op == ExpressionType::COMPARE_LESSTHAN ||
@@ -659,8 +763,13 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
         DeviceBuffer d_rep_ids;
         TenzzaAggResultDesc res_desc;
         std::memset(&res_desc, 0, sizeof(res_desc));
+        GroupedAggExecOptions gopts;
+        if (post_bloom_ndv_hint > 0ULL) {
+            gopts.estimated_ndv = post_bloom_ndv_hint;
+        }
         RunGroupedAggWithRetry(state, agg_in, key_specs, agg_specs, agg_types, agg_dtypes,
-                               agg_vcaps, TENZZA_AGG_VARIANT_AUTO, true, nullptr, d_rep_ids,
+                               agg_vcaps, TENZZA_AGG_VARIANT_AUTO, true,
+                               post_bloom_ndv_hint > 0ULL ? &gopts : nullptr, d_rep_ids,
                                out_key_cols, out_agg_cols, res_desc);
         out_groups = res_desc.out_num_groups;
     }

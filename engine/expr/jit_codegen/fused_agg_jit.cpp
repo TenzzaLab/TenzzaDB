@@ -1511,8 +1511,10 @@ bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_co
             break;
         case TENZZA_EOP_DECIMAL128_ADD: case TENZZA_EOP_DECIMAL128_SUB:
         case TENZZA_EOP_DECIMAL128_MUL: case TENZZA_EOP_DECIMAL128_DIV:
-            if (dt != TENZZA_DTYPE_I128 || reg_dt[in.src0_reg] != TENZZA_DTYPE_I128 ||
-                reg_dt[in.src1_reg] != TENZZA_DTYPE_I128 || in.aux_u8 > 38u) return false;
+            if (dt != TENZZA_DTYPE_I128 ||
+                (reg_dt[in.src0_reg] != TENZZA_DTYPE_I128 && reg_dt[in.src0_reg] != TENZZA_DTYPE_I64) ||
+                (reg_dt[in.src1_reg] != TENZZA_DTYPE_I128 && reg_dt[in.src1_reg] != TENZZA_DTYPE_I64) ||
+                in.aux_u8 > 38u) return false;
             ir.meta_i64 = in.imm_i64;
             break;
         case TENZZA_EOP_DECIMAL_ROUND: case TENZZA_EOP_DECIMAL_TRUNC: {
@@ -1852,7 +1854,8 @@ bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
     const uint32_t smem_comp = std::min<uint32_t>(ir.num_comp_cols, kFusedSmemCompCap);
     const uint32_t comp_b = (smem_comp == 0u) ? 0u : (smem_comp * 160u + (ir.num_dfor_slots ? (uint32_t(ir.num_dfor_slots) + 1u) * 2048u : 0u) + 256u);
     const uint32_t refill_b = (ir.use_lane_refill != 0u) ? 2112u : 0u;
-    const uint32_t base_limit = (ir.num_dfor_slots > 0u) ? 40960u : 32768u;
+    const uint32_t base_limit =
+        (ir.num_dfor_slots > 0u || (est_ndv > 0ULL && est_ndv <= 16ULL)) ? 40960u : 32768u;
     const uint32_t limit = std::min<uint32_t>(safe_hw_cap, base_limit);
     const uint32_t fixed_b = comp_b + refill_b;
     const uint32_t avail = (fixed_b < limit) ? (limit - fixed_b) : 0u;
@@ -1867,16 +1870,26 @@ bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
         return (mb + pb > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : uint32_t(mb + pb);
     };
     ir.smem_bounded_probe = 0u;
-    if (est_ndv > 0ULL && est_ndv <= 32ULL && ir.num_aggs <= 6u) {
-        if (warp_size != 64u && est_ndv <= 16ULL && ht_b(8u, 32u) <= avail) {
-            ir.mode = FusedAggMode::GroupedB1SmemRep;
-            ir.smem_reps = 8u;
-            ir.smem_cap = 32u;
-            return true;
+    if (est_ndv > 0ULL && est_ndv <= 32ULL) {
+        if (warp_size != 64u && est_ndv <= 16ULL) {
+            for (uint32_t cap : {32u, 16u}) {
+                if (cap < est_ndv * 2ULL) continue;
+                if (ht_b(8u, cap) <= avail) {
+                    ir.mode = FusedAggMode::GroupedB1SmemRep;
+                    ir.smem_reps = 8u;
+                    ir.smem_cap = uint16_t(cap);
+                    return true;
+                }
+            }
         }
-        for (uint32_t cap : {64u, 32u}) {
+        for (uint32_t cap : {64u, 32u, 16u}) {
             if (cap < est_ndv * 2ULL && cap < 64u) continue;
-            if (ht_b(4u, cap) <= avail) { ir.mode = FusedAggMode::GroupedB1SmemRep; ir.smem_reps = 4u; ir.smem_cap = uint16_t(cap); return true; }
+            if (ht_b(4u, cap) <= avail) {
+                ir.mode = FusedAggMode::GroupedB1SmemRep;
+                ir.smem_reps = 4u;
+                ir.smem_cap = uint16_t(cap);
+                return true;
+            }
         }
     }
     if (est_ndv == 0ULL || est_ndv <= 65536ULL) {

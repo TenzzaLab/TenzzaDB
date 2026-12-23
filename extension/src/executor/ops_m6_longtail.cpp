@@ -202,6 +202,7 @@ bool TryEvalM6TzdbOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         if (args[source_idx]->return_type.id() != LogicalTypeId::TIMESTAMP_TZ) return false;
         if (name == "strftime" && args.size() == 2) {
             if (!ConstantText(client, *args[1 - source_idx], format)) return false;
+            if (format.find("%z") != string::npos || format.find("%Z") != string::npos) return false;
             spec.op_kind = TENZZA_TZ_STRFTIME;
             spec.h_fmt_utf8 = format.c_str();
             spec.fmt_len = static_cast<uint32_t>(format.size());

@@ -49,65 +49,45 @@ inline uint16_t EncodeFixedTzOffsetMin(int32_t offset_min) {
     return static_cast<uint16_t>(offset_min + 1000);
 }
 
-// Resolves fixed-offset (non-DST) IANA/POSIX session timezone names to exact UTC offset
-// in minutes and engine tz_id (matching kTzNames[] in engine/expr/expr_in_list.hip).
-// Returns false for DST-varying zones (e.g. America/New_York) so callers fail closed.
+// Resolves strictly constant-offset (never-DST, never-LMT) IANA/POSIX session timezone names
+// to exact UTC offset in minutes and engine tz_id (matching kTzNames[] in expr_in_list.hip).
+// Non-Etc IANA regional zones (e.g. Asia/Shanghai, Asia/Tokyo, America/New_York) return false
+// so callers route through the full GPU TZDB transition table (`eval_tzdb_zone`) or DuckDB ICU.
 inline bool TryResolveFixedTzName(const std::string &tz_name, int32_t &offset_min_out,
                                   uint8_t &tz_id_out) {
     offset_min_out = 0;
     tz_id_out = 0u;
     if (tz_name == "UTC") { offset_min_out = 0; tz_id_out = 1u; return true; }
     if (tz_name == "GMT") { offset_min_out = 0; tz_id_out = 2u; return true; }
-    if (tz_name == "Etc/UTC" || tz_name == "Etc/UCT" || tz_name == "Etc/Universal") {
-        offset_min_out = 0; tz_id_out = 3u; return true;
+    if (tz_name == "Etc/UTC") { offset_min_out = 0; tz_id_out = 3u; return true; }
+    if (tz_name == "Etc/GMT") { offset_min_out = 0; tz_id_out = 4u; return true; }
+    // Constant UTC+0 aliases whose %Z prints the literal zone name (keep tz_id = 0 so %Z fails closed).
+    if (tz_name == "Etc/UCT" || tz_name == "Etc/Universal" ||
+        tz_name == "Etc/GMT+0" || tz_name == "Etc/GMT-0" || tz_name == "Etc/GMT0") {
+        offset_min_out = 0;
+        tz_id_out = 0u;
+        return true;
     }
-    if (tz_name == "Etc/GMT" || tz_name == "Etc/GMT+0" || tz_name == "Etc/GMT-0" ||
-        tz_name == "Etc/GMT0") {
-        offset_min_out = 0; tz_id_out = 4u; return true;
-    }
-    if (tz_name == "Asia/Shanghai" || tz_name == "PRC") {
-        offset_min_out = 480; tz_id_out = 5u; return true;
-    }
-    if (tz_name == "Asia/Tokyo" || tz_name == "Japan") {
-        offset_min_out = 540; tz_id_out = 6u; return true;
-    }
-    if (tz_name == "Asia/Singapore" || tz_name == "Singapore") {
-        offset_min_out = 480; tz_id_out = 7u; return true;
-    }
-    if (tz_name == "Asia/Kolkata" || tz_name == "Asia/Calcutta") {
-        offset_min_out = 330; tz_id_out = 8u; return true;
-    }
-    if (tz_name == "Asia/Hong_Kong" || tz_name == "Hongkong") {
-        offset_min_out = 480; tz_id_out = 9u; return true;
-    }
-    if (tz_name == "Asia/Seoul" || tz_name == "ROK") {
-        offset_min_out = 540; tz_id_out = 10u; return true;
-    }
-    if (tz_name == "Asia/Taipei") {
-        offset_min_out = 480; tz_id_out = 11u; return true;
-    }
-    if (tz_name == "Asia/Dubai") {
-        offset_min_out = 240; tz_id_out = 12u; return true;
-    }
-    if (tz_name == "Asia/Bangkok") {
-        offset_min_out = 420; tz_id_out = 13u; return true;
-    }
-    // Support Etc/GMT+N (UTC-N) and Etc/GMT-N (UTC+N) for CAST(TIMESTAMPTZ);
-    // tz_id stays 0 so %Z in STRFTIME falls back unless tz_name is in kTzNames.
-    if (tz_name.size() >= 9u && tz_name.compare(0u, 7u, "Etc/GMT") == 0) {
+    // Support valid IANA Etc/GMT+N (UTC-N, N in 1..12) and Etc/GMT-N (UTC+N, N in 1..14)
+    // without leading zeros (matching DuckDB 1.3.0 / IANA tzdb exactly).
+    // tz_id stays 0 so %Z in STRFTIME fails closed unless tz_name is in kTzNames.
+    if (tz_name.size() >= 9u && tz_name.size() <= 10u &&
+        tz_name.compare(0u, 7u, "Etc/GMT") == 0) {
         const char sign = tz_name[7];
         if (sign == '+' || sign == '-') {
-            bool all_digits = true;
-            for (size_t i = 8u; i < tz_name.size(); ++i) {
+            const size_t nlen = tz_name.size() - 8u;
+            bool valid_digits = (nlen == 1u || (nlen == 2u && tz_name[8] != '0'));
+            for (size_t i = 8u; valid_digits && i < tz_name.size(); ++i) {
                 if (tz_name[i] < '0' || tz_name[i] > '9') {
-                    all_digits = false;
-                    break;
+                    valid_digits = false;
                 }
             }
-            if (all_digits) {
+            if (valid_digits) {
                 const int hrs = std::atoi(tz_name.c_str() + 8);
-                if (hrs >= 0 && hrs <= 14) {
-                    // POSIX Etc/GMT sign convention is inverted vs ISO-8601!
+                // IANA POSIX Etc/GMT sign convention is inverted vs ISO-8601:
+                // Etc/GMT+1..+12 == UTC-1..-12; Etc/GMT-1..-14 == UTC+1..+14.
+                const int max_hrs = (sign == '+') ? 12 : 14;
+                if (hrs >= 1 && hrs <= max_hrs) {
                     offset_min_out = (sign == '+') ? (-hrs * 60) : (hrs * 60);
                     tz_id_out = 0u;
                     return true;

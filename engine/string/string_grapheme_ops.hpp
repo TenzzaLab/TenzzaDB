@@ -249,29 +249,43 @@ __device__ __forceinline__ void ComputeSubstringGraphemeSpanDev(const uint8_t *p
         return;
     }
     if (slen == 0u || eff_len == 0LL) return;
-    if (IsAllAsciiDev(p, slen)) {
-        int64_t s = 0LL, e = 0LL;
-        if (!SubstringStartEndGraphemeDev(static_cast<int64_t>(slen), offset, eff_len, s, e)) {
-            return;
-        }
-        rel_off = static_cast<uint32_t>(s);
-        out_len = static_cast<uint32_t>(e - s);
+    int64_t start_g = 0LL, end_g = 0LL;
+    if (!SubstringStartEndGraphemeDev(static_cast<int64_t>(slen), offset, eff_len, start_g, end_g)) {
         return;
     }
-    const int64_t total_g = CountGraphemesDev(p, slen);
-    int64_t start_g = 0LL, end_g = 0LL;
-    if (!SubstringStartEndGraphemeDev(total_g, offset, eff_len, start_g, end_g)) return;
+    const uint32_t ascii_end =
+        (end_g + 1LL < static_cast<int64_t>(slen)) ? static_cast<uint32_t>(end_g + 1LL) : slen;
+    bool is_ascii = true;
+    for (uint32_t i = 0u; i < ascii_end; ++i) {
+        if ((p[i] & 0x80u) != 0u) {
+            is_ascii = false;
+            break;
+        }
+    }
+    if (is_ascii) {
+        rel_off = static_cast<uint32_t>(start_g);
+        out_len = static_cast<uint32_t>(end_g - start_g);
+        return;
+    }
+    if (offset < 0LL) {
+        const int64_t total_g = CountGraphemesDev(p, slen);
+        (void)SubstringStartEndGraphemeDev(total_g, offset, eff_len, start_g, end_g);
+    }
     uint32_t pos = 0u;
-    uint32_t byte_start = slen;
+    uint32_t byte_start = 0xFFFFFFFFu;
     uint32_t byte_end = slen;
     int64_t cur = 0LL;
     while (pos < slen) {
-        if (cur == start_g) byte_start = pos;
-        if (cur == end_g) { byte_end = pos; break; }
+        if (cur == start_g) {
+            byte_start = pos;
+        } else if (cur == end_g) {
+            byte_end = pos;
+            break;
+        }
         pos = NextGraphemeClusterDev(p, slen, pos);
         ++cur;
     }
-    if (byte_start < byte_end) {
+    if (byte_start != 0xFFFFFFFFu && byte_start < byte_end) {
         rel_off = byte_start;
         out_len = byte_end - byte_start;
     }

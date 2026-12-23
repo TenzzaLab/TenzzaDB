@@ -6,6 +6,7 @@
 #include "executor/ops_agg_e5_sip_helper.hpp"
 
 #include "planner/column_type.hpp"
+#include "planner/gpu_cost_model.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -656,7 +657,12 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
 
     std::vector<uint8_t> nonkey_col(work_table.columns.size(), 0u);
     for (size_t a = 0u; a < agg_specs.size(); ++a) {
-        if (agg_specs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR &&
+        const bool has_inline_a =
+            (fused_expr_or_null != nullptr &&
+             fused_expr_or_null->agg_progs_or_null != nullptr &&
+             fused_expr_or_null->agg_progs_or_null[a] != nullptr) ||
+            (agg_specs[a].has_expr_input != 0u && agg_specs[a].expr_input_or_null != nullptr);
+        if (!has_inline_a && agg_specs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR &&
             agg_specs[a].value_col_idx < nonkey_col.size()) {
             nonkey_col[agg_specs[a].value_col_idx] = 1u;
         }
@@ -799,11 +805,24 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state,
     } else if (limit_bounds_output) {
         cap_groups = std::min<uint64_t>(max_possible_groups, opts.limit_k);
     } else {
-        const uint64_t default_cap = (eff_input_rows >= 2000000ULL) ? 4194304ULL : 1048576ULL;
+        const uint64_t default_cap =
+            (eff_input_rows >= 10000000ULL && all_fixed_out)
+                ? 6291456ULL
+                : ((eff_input_rows >= 2000000ULL) ? 4194304ULL : 1048576ULL);
         cap_groups = ComputeSafeHighCardGroupCap(state.device_id, eff_input_rows,
                                                  opts.estimated_ndv, eff_has_limit, plan.num_keys,
                                                  plan.num_aggs, all_fixed_out, out_bpg,
                                                  default_cap, 64ULL);
+    }
+    if (plan.num_keys > 0u && eff_input_rows >= 262144ULL && plan.partition_bits == 0u) {
+        const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+        if (hw.unified_memory || hw.l2_cache_bytes <= (32ULL << 20)) {
+            const uint64_t est_g = (opts.estimated_ndv > 0ULL) ? opts.estimated_ndv : cap_groups;
+            const uint32_t slot_b = static_cast<uint32_t>(std::max<uint64_t>(24ULL, out_bpg + 16ULL));
+            if (ShouldUseL2RadixAgg(hw, est_g, slot_b)) {
+                plan.partition_bits = SelectAdaptiveL2RadixPartBits(hw, est_g, slot_b, 4u, 8u);
+            }
+        }
     }
 
     const ::TenzzaJoinBloomFilterHandle *active_sip = e5_opts.sip_bloom_or_null;

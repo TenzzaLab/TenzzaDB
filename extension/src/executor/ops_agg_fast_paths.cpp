@@ -606,21 +606,24 @@ bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node,
     // Streaming O(|dict|) COUNT(*) for a single-column computed-VARCHAR ExpressionFilter pushed
     // into SEQ_SCAN (e.g., `contains(regexp_replace(URL, ...), 'X')`), skipping non-zero-intermediate
     // 100M-row materialization while zero-intermediate fused chains keep the 1-pass Hybrid path.
-    if (mid_filter == nullptr && scan_node->table_filters != nullptr &&
+    if (mid_filter == nullptr && scan_node->expressions.empty() &&
+        scan_node->table_filters != nullptr &&
         scan_node->table_filters->filters.size() == 1u && state.forced_variant.empty()) {
         const auto &tf_kv = *scan_node->table_filters->filters.begin();
         const idx_t scan_col_pos = tf_kv.first;
         const TableFilter *tf = tf_kv.second.get();
+        StoreColSpec col_spec;
         if (tf != nullptr && tf->filter_type == TableFilterType::EXPRESSION_FILTER &&
-            scan_col_pos < scan_out_specs.size() &&
-            scan_out_specs[scan_col_pos].dtype == TENZZA_DTYPE_VARCHAR) {
+            scan_col_pos < scan_node->column_ids.size() &&
+            TryResolveStoreColSpec(src, scan_node->column_ids[scan_col_pos], col_spec) &&
+            !col_spec.is_row_id && col_spec.dtype == TENZZA_DTYPE_VARCHAR) {
             const ExpressionFilter &ef = tf->Cast<ExpressionFilter>();
             if (ef.expr && !IsZeroIntermediateFusedVarcharExpr(*ef.expr) &&
                 ExprHasComputedVarcharTransform(*ef.expr, false)) {
                 std::unordered_map<uint32_t, DeviceColumn> d_refs;
-                std::vector<StoreColSpec> one_spec(1u, scan_out_specs[scan_col_pos]);
+                std::vector<StoreColSpec> one_spec(1u, col_spec);
                 if (EnsureStoreBaseColumnRefs(state, src, one_spec, d_refs)) {
-                    auto rit = d_refs.find(scan_out_specs[scan_col_pos].cidx);
+                    auto rit = d_refs.find(col_spec.cidx);
                     uint64_t dict_matched = 0ULL;
                     if (rit != d_refs.end() &&
                         TryCountSingleVarcharDictExprFilter(state, rit->second, *ef.expr,

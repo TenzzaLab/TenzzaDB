@@ -127,8 +127,8 @@ __device__ __forceinline__ uint64_t HashOneArgDev(const HashArgDev &arg, uint64_
         const int64_t extra_months = days / 30LL;
         days -= extra_months * 30LL;
         months += extra_months;
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(days)))) ^
-               Murmur64Dev(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(months)))) ^
+        return Murmur64Dev(static_cast<uint64_t>(days)) ^
+               Murmur64Dev(static_cast<uint64_t>(months)) ^
                Murmur64Dev(static_cast<uint64_t>(micros));
     }
     switch (arg.dtype) {

@@ -1232,14 +1232,93 @@ bool ShouldUsePartitionedZeroMatJoin(const GpuHardwareCostProfile &hw,
                                      uint64_t build_rows,
                                      uint32_t build_row_bytes,
                                      uint64_t probe_rows) {
-    if (build_rows == 0ULL || probe_rows == 0ULL) {
+    if (build_rows == 0ULL || probe_rows < 4096ULL) {
         return false;
     }
     const uint64_t l2 =
         hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
     const uint64_t eff_row_bytes = static_cast<uint64_t>(std::max<uint32_t>(8u, build_row_bytes));
     const uint64_t build_bytes = SaturatingMul(ClampRows(build_rows), eff_row_bytes);
+    // Avoid heavy build+probe radix partitioning when the probe branch is small on UMA/low-CU GPUs.
+    if ((hw.unified_memory || hw.sm_count < 24u) && probe_rows <= 65536ULL &&
+        build_bytes <= SaturatingMul(l2, 2ULL)) {
+        return false;
+    }
     return build_bytes > (l2 / 2ULL);
+}
+
+uint32_t SelectAdaptiveL2RadixPartBits(const GpuHardwareCostProfile &hw,
+                                       uint64_t estimated_working_items,
+                                       uint32_t bytes_per_item,
+                                       uint32_t min_bits,
+                                       uint32_t max_bits) {
+    if (min_bits >= max_bits) {
+        return min_bits;
+    }
+    uint32_t eff_max = max_bits;
+    if (hw.max_shared_mem_bytes > 0u && hw.max_shared_mem_bytes < 16384u) {
+        eff_max = std::min<uint32_t>(eff_max, 8u);
+    }
+    if (hw.sm_count > 0u && hw.sm_count < 16u) {
+        eff_max = std::min<uint32_t>(eff_max, 7u);
+    }
+    if (eff_max < min_bits) {
+        eff_max = min_bits;
+    }
+    const uint64_t l2 =
+        hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
+    const uint64_t l2_target = ClampU64((l2 / 100ULL) * 55ULL + ((l2 % 100ULL) * 55ULL) / 100ULL,
+                                        2ULL << 20, 64ULL << 20);
+    // Preserve large-L2 discrete GPU per-partition L2 target while allowing 16-32 MiB L2 / UMA
+    // GPUs to keep each partition table resident inside L2 without excessive fanout.
+    const uint64_t part_l2_budget =
+        (l2 > (32ULL << 20)) ? std::max<uint64_t>(l2_target / 4ULL, 1ULL << 20)
+                             : std::max<uint64_t>(l2_target / 2ULL, 1ULL << 20);
+    const uint64_t item_bytes = static_cast<uint64_t>(std::max<uint32_t>(16u, bytes_per_item));
+    const uint64_t items = std::max<uint64_t>(64ULL, ClampRows(estimated_working_items));
+
+    uint32_t bits = min_bits;
+    while (bits < eff_max) {
+        const uint64_t parts = 1ULL << bits;
+        const uint64_t per_part_items = std::max<uint64_t>(64ULL, (items + parts - 1ULL) / parts);
+        uint64_t slots = 1ULL;
+        const uint64_t need_slots = SaturatingMul(per_part_items, 2ULL);
+        while (slots < need_slots && slots < (1ULL << 40)) {
+            slots <<= 1u;
+        }
+        if (SaturatingMul(slots, item_bytes) <= part_l2_budget) {
+            break;
+        }
+        ++bits;
+    }
+    return bits;
+}
+
+bool ShouldBypassHeavyJoinSetupForSmallBranch(const GpuHardwareCostProfile &hw,
+                                              uint64_t build_rows,
+                                              uint64_t probe_rows,
+                                              uint32_t num_keys) {
+    if (build_rows == 0ULL || probe_rows == 0ULL) {
+        return true;
+    }
+    const bool low_cu_or_uma = (hw.unified_memory || (hw.sm_count > 0u && hw.sm_count < 24u));
+    const uint64_t small_probe_floor = low_cu_or_uma ? 65536ULL : 16384ULL;
+    if (probe_rows < small_probe_floor) {
+        return true;
+    }
+    if (probe_rows <= 65536ULL) {
+        if (build_rows <= 4096ULL) {
+            return true;
+        }
+        const uint64_t l2 =
+            hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
+        const uint64_t key_b = static_cast<uint64_t>(std::max<uint32_t>(1u, num_keys)) * 8ULL;
+        const uint64_t ht_bytes = SaturatingMul(ClampRows(build_rows), 32ULL + key_b);
+        if (ht_bytes <= (l2 / 4ULL)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ShouldUseResidualJoinBuildGroupRewrite(const GpuHardwareCostProfile &hw,
@@ -1294,7 +1373,12 @@ bool IsShortStringKey128Eligible(uint64_t max_str_len, uint64_t row_count) {
 bool EvaluateSipPushdownBenefit(const GpuHardwareCostProfile &hw,
                                 uint64_t build_rows,
                                 uint64_t probe_rows) {
-    if (build_rows == 0ULL || probe_rows < 16384ULL) {
+    const bool low_cu_or_uma = (hw.unified_memory || (hw.sm_count > 0u && hw.sm_count < 24u));
+    const uint64_t min_probe = low_cu_or_uma ? 65537ULL : 16384ULL;
+    if (build_rows == 0ULL || probe_rows < min_probe) {
+        return false;
+    }
+    if (build_rows <= 4096ULL && probe_rows <= 65536ULL) {
         return false;
     }
     if (SaturatingMul(build_rows, 2ULL) > probe_rows) {

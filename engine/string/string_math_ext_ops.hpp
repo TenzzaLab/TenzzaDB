@@ -184,13 +184,16 @@ __global__ void MathExtUnaryKernel(const void *src0, const uint64_t *v0, uint64_
                     else sb = signbit(static_cast<const double *>(src0)[sr]) != 0;
                     static_cast<uint8_t *>(dst)[row] = sb ? 1u : 0u;
                 } else if (subop == kMathExtFactorial) {
-                    const int32_t n = static_cast<const int32_t *>(src0)[sr];
-                    if (n > 33) {
+                    const int64_t n =
+                        (dt0 == TENZZA_DTYPE_I32)
+                            ? static_cast<int64_t>(static_cast<const int32_t *>(src0)[sr])
+                            : static_cast<const int64_t *>(src0)[sr];
+                    if (n > 33LL) {
                         l_err |= kDynFlagRangeErr;
                         static_cast<TenzzaI128 *>(dst)[row] = TenzzaI128{0ULL, 0LL};
                     } else {
                         __int128 acc = 1;
-                        for (int32_t k = 2; k <= n; ++k) acc *= static_cast<__int128>(k);
+                        for (int64_t k = 2LL; k <= n; ++k) acc *= static_cast<__int128>(k);
                         static_cast<TenzzaI128 *>(dst)[row] = StoreI128Dev(acc);
                     }
                 } else if (subop == kMathExtSignAny) {
@@ -516,7 +519,7 @@ __global__ void MathExtBinaryKernel(const void *src0, const uint64_t *v0, uint64
                                     const double scale = (p0 == 8) ? 1000000.0 : ((p0 == 9) ? 1000.0 : 1.0);
                                     const double us_d = dv * scale;
                                     if (us_d > 9e18 || us_d < -9e18) l_err |= kDynFlagRangeErr;
-                                    else delta_us = static_cast<int64_t>(llround(us_d));
+                                    else delta_us = static_cast<int64_t>(llrint(us_d));
                                 }
                             } else {
                                 int64_t n = 0LL;

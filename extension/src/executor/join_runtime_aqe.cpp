@@ -314,6 +314,9 @@ int32_t SelectJoinVariantAtRuntimeBreaker(const GpuHardwareCostProfile &hw,
         }
     }
 
+    if (ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, probe_rows, num_keys)) {
+        return TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+    }
     const uint64_t min_j3_probe = std::max<uint64_t>(build_rows / 4ULL, kJ3MinProbeFloorRows);
     if (ExceedsHardwareL2JoinBuildThreshold(hw, build_rows, num_keys) &&
         probe_rows >= min_j3_probe) {

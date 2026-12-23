@@ -623,12 +623,14 @@ struct GpuStoreManager {
     bool TrimOneSoftCacheLocked(std::vector<std::shared_ptr<void>> &garbage,
                                 const void *protect = nullptr, size_t *freed_out = nullptr,
                                 bool allow_vnative_weights = true,
-                                bool include_pinned = false) {
+                                bool include_pinned = false,
+                                bool idle_only_lazy_flat = false) {
         auto oldest = cols.end();
         const int max_passes = include_pinned ? 4 : 2;
         for (int pass = 0; pass < max_passes && oldest == cols.end(); ++pass) {
             const bool want_pinned = (pass >= 2);
             const bool idle_only = ((pass & 1) == 0);
+            if (idle_only_lazy_flat && !idle_only) continue;
             for (auto it = cols.begin(); it != cols.end(); ++it) {
                 if (!it->second || it->second.get() == protect) continue;
                 if (it->second->pinned != want_pinned) continue;
@@ -642,11 +644,12 @@ struct GpuStoreManager {
         if (oldest != cols.end()) {
             auto &entry = oldest->second;
             const size_t sub_bytes = entry->fixed_comp->lazy_flat->vram_bytes;
+            const bool physically_freed = (entry->fixed_comp->lazy_flat.use_count() == 1);
             used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
             entry->vram_bytes = (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
             garbage.push_back(std::move(entry->fixed_comp->lazy_flat));
             ++soft_cache_trim_count;
-            if (freed_out != nullptr) *freed_out = sub_bytes;
+            if (freed_out != nullptr) *freed_out = physically_freed ? sub_bytes : 0u;
             return true;
         }
         if (!allow_vnative_weights) return false;
@@ -695,7 +698,8 @@ struct GpuStoreManager {
                 size_t sub_bytes = 0u;
                 if (!TrimOneSoftCacheLocked(garbage, protect, &sub_bytes,
                                             /*allow_vnative_weights=*/true,
-                                            /*include_pinned=*/true)) {
+                                            /*include_pinned=*/true,
+                                            /*idle_only_lazy_flat=*/true)) {
                     break;
                 }
                 freed += static_cast<uint64_t>(sub_bytes);
@@ -1006,7 +1010,7 @@ struct GpuStoreManager {
                                                     /*allow_vnative_weights=*/false)) {
                             break;
                         }
-                        soft_used = (soft_used >= trimmed) ? (soft_used - trimmed) : 0u;
+                        soft_used = SoftCacheBytesLocked();
                     }
                     if (flat_bytes > soft_cap || soft_used > soft_cap - flat_bytes ||
                         flat_bytes > limit || used_bytes > limit - flat_bytes) {

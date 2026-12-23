@@ -753,27 +753,43 @@ uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
     const uint64_t vram_safe_cap = std::max<uint64_t>(eff_floor, vram_budget / bpg);
 
     uint64_t target = default_cap;
+    const uint64_t safe_ceiling = std::min<uint64_t>(kMaxHighCardCap, vram_safe_cap);
     if (estimated_ndv > 0ULL) {
-        const uint64_t with_headroom =
-            (estimated_ndv <= (std::numeric_limits<uint64_t>::max() / 5ULL) * 4ULL)
-                ? (estimated_ndv + (estimated_ndv >> 2u))
-                : max_possible;
-        if (estimated_ndv >= 4194304ULL) {
-            target = std::min<uint64_t>(with_headroom,
-                                        std::min<uint64_t>(kMaxHighCardCap, vram_safe_cap));
-            if (target < default_cap) {
-                target = std::min<uint64_t>(with_headroom, default_cap);
-            }
+        // Multi-key / large-table NDV estimates frequently under-predict 2x-4x; grant generous
+        // headroom strictly bounded by live arbitrator headroom (zero eviction risk).
+        const bool high_row_compact =
+            all_fixed_keys_and_aggs && !has_limit && eff_input_rows >= 20000000ULL &&
+            num_keys >= 1u && num_keys <= 2u && num_aggs >= 1u && num_aggs <= 2u;
+        const bool generous = (num_keys >= 2u) || (all_fixed_keys_and_aggs && eff_input_rows >= 2000000ULL);
+        uint64_t with_headroom = max_possible;
+        if (high_row_compact) {
+            with_headroom = (estimated_ndv <= std::numeric_limits<uint64_t>::max() / 4ULL)
+                                ? (estimated_ndv * 4ULL)
+                                : max_possible;
+        } else if (generous) {
+            with_headroom = (estimated_ndv <= std::numeric_limits<uint64_t>::max() / 2ULL)
+                                ? (estimated_ndv * 2ULL)
+                                : max_possible;
         } else {
-            target = std::min<uint64_t>(with_headroom, 4194304ULL);
+            with_headroom = (estimated_ndv <= (std::numeric_limits<uint64_t>::max() / 3ULL) * 2ULL)
+                                ? (estimated_ndv + (estimated_ndv >> 1u))
+                                : max_possible;
+        }
+        target = std::min<uint64_t>(with_headroom, safe_ceiling);
+        if (all_fixed_keys_and_aggs && !has_limit && eff_input_rows >= 2000000ULL &&
+            estimated_ndv >= 131072ULL) {
+            const uint64_t min_hi_cap = std::min<uint64_t>(eff_input_rows,
+                                                           std::min<uint64_t>(default_cap, safe_ceiling));
+            if (target < min_hi_cap) target = min_hi_cap;
         }
     } else if (!has_limit && eff_input_rows >= 20000000ULL && all_fixed_keys_and_aggs &&
                num_keys >= 1u && num_keys <= 2u && num_aggs >= 1u && num_aggs <= 2u) {
-        target = std::min<uint64_t>(eff_input_rows,
-                                    std::min<uint64_t>(kMaxHighCardCap, vram_safe_cap));
-        if (target < default_cap) target = default_cap;
+        target = std::min<uint64_t>(eff_input_rows, safe_ceiling);
+    } else if (!has_limit && eff_input_rows >= 2000000ULL && all_fixed_keys_and_aggs) {
+        const uint64_t want = std::max<uint64_t>(default_cap, 5242880ULL);
+        target = std::min<uint64_t>(eff_input_rows, std::min<uint64_t>(want, safe_ceiling));
     } else {
-        target = std::min<uint64_t>(eff_input_rows, default_cap);
+        target = std::min<uint64_t>(eff_input_rows, std::min<uint64_t>(default_cap, safe_ceiling));
     }
     return std::min<uint64_t>(max_possible, std::max<uint64_t>(eff_floor, target));
 }
@@ -1020,10 +1036,23 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         cap_groups = std::min<uint64_t>(max_possible_groups, opts.limit_k);
     } else {
         const uint64_t default_cap =
-            (eff_input_rows >= 2000000ULL) ? 4194304ULL : 1048576ULL;
+            (eff_input_rows >= 10000000ULL && all_fixed_out)
+                ? 6291456ULL
+                : ((eff_input_rows >= 2000000ULL) ? 4194304ULL : 1048576ULL);
         cap_groups = ops_detail::ComputeSafeHighCardGroupCap(
             state.device_id, eff_input_rows, opts.estimated_ndv, eff_has_limit, plan.num_keys,
             plan.num_aggs, all_fixed_out, out_bpg, default_cap, 64ULL);
+    }
+    if (plan.num_keys > 0u && !use_dummy_a4_ungrouped && eff_input_rows >= 262144ULL &&
+        plan.partition_bits == 0u) {
+        const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+        if (hw.unified_memory || hw.l2_cache_bytes <= (32ULL << 20)) {
+            const uint64_t est_g = (opts.estimated_ndv > 0ULL) ? opts.estimated_ndv : cap_groups;
+            const uint32_t slot_b = static_cast<uint32_t>(std::max<uint64_t>(24ULL, out_bpg + 16ULL));
+            if (ShouldUseL2RadixAgg(hw, est_g, slot_b)) {
+                plan.partition_bits = SelectAdaptiveL2RadixPartBits(hw, est_g, slot_b, 4u, 8u);
+            }
+        }
     }
 
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
@@ -2085,9 +2114,21 @@ bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable
             if (adt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(adt)) all_fixed_bm = false;
             bm_bpg += ops_detail::EstimateFixedDTypeOutBytes(adt);
         }
+        const uint64_t bm_default_cap =
+            (eff_input_rows >= 10000000ULL && all_fixed_bm)
+                ? 6291456ULL
+                : ((eff_input_rows >= 2000000ULL) ? 4194304ULL : 1048576ULL);
         cap_groups = ops_detail::ComputeSafeHighCardGroupCap(
             state.device_id, eff_input_rows, opts.estimated_ndv, false, plan.num_keys,
-            plan.num_aggs, all_fixed_bm, bm_bpg, 1048576ULL, 64ULL);
+            plan.num_aggs, all_fixed_bm, bm_bpg, bm_default_cap, 64ULL);
+        if (eff_input_rows >= 262144ULL && plan.partition_bits == 0u) {
+            const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+            if (hw.unified_memory || hw.l2_cache_bytes <= (32ULL << 20)) {
+                const uint64_t est_g = (opts.estimated_ndv > 0ULL) ? opts.estimated_ndv : cap_groups;
+                const uint32_t slot_b = static_cast<uint32_t>(std::max<uint64_t>(32ULL, bm_bpg + 32ULL));
+                plan.partition_bits = SelectAdaptiveL2RadixPartBits(hw, est_g, slot_b, 4u, 8u);
+            }
+        }
     }
 
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;

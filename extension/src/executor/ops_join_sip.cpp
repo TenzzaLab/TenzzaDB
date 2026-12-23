@@ -1660,17 +1660,20 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
     const bool drop_bloom_for_runtime_swap =
         (node.join_type == JoinType::INNER) && !live_sip_applied &&
         (obs_build_rows > obs_probe_rows);
+    const bool small_branch_direct = ShouldBypassHeavyJoinSetupForSmallBranch(
+        hw, obs_build_rows, obs_probe_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool large_build_l2_miss = ExceedsHardwareL2JoinBuildThreshold(
         hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool runtime_bloom_worth =
-        ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) ||
-        (bloom_useful && large_build_l2_miss && obs_probe_rows >= 16384ULL &&
-         obs_build_rows * 10ULL <= obs_probe_rows * 7ULL);
+        !small_branch_direct &&
+        (ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) ||
+         (bloom_useful && large_build_l2_miss && obs_probe_rows >= 16384ULL &&
+          obs_build_rows * 10ULL <= obs_probe_rows * 7ULL));
     // For ANTI/RIGHT_ANTI, NEVER drop rows at scan level (`can_prune_probe_rows` stays false);
     // instead pass the empirically FP-gated L2 Bloom into the probe kernel as a fast-accept pass
     // (Bloom misses are guaranteed unmatched and survive without touching the global hash table!).
     const bool anti_bloom_fast_accept =
-        is_anti_join && bloom_useful && bloom_keys_stable &&
+        !small_branch_direct && is_anti_join && bloom_useful && bloom_keys_stable &&
         obs_build_rows > 4096ULL && obs_probe_rows >= 16384ULL;
 
     // Compact sparse masked probe tables (< 25% surviving) or whenever J3 would run

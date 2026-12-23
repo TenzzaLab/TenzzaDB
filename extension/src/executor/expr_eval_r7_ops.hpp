@@ -452,8 +452,9 @@ inline bool TryEvalCastOrTryCastVarcharOnGpu(ExecRuntimeState &state, const Devi
         const int32_t rc = api.expr_eval_try_cast_varchar(
             &src_view, kind, dec_w, dec_s, &dst_view, state.device_id);
         if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
-            // Strict CAST parse failure on an active row -> fall back to DuckDB for exact ConversionException.
-            if (!try_cast && dst_view._reserved_m2 != 0ULL) {
+            // Strict CAST parse failure OR unsupported TRY_CAST syntax (e.g. named TZ) ->
+            // fall back cleanly to DuckDB without pointless StoreRef flatten retry.
+            if (dst_view._reserved_m2 != 0ULL) {
                 return false;
             }
             if (attempt == 0 && eff_src->IsStoreRef()) {
@@ -768,7 +769,9 @@ inline bool TryEvalGeneralHashOnGpu(ExecRuntimeState &state, const DeviceTable &
     if (all_sqlnull) {
         uint64_t h = 0xbf58476d1ce4e5b9ULL;
         for (size_t i = 1u; i < args.size(); ++i) {
-            h ^= (0xbf58476d1ce4e5b9ULL + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
+            h ^= h >> 32u;
+            h *= 0xd6e8feb86659fd93ULL;
+            h ^= 0xbf58476d1ce4e5b9ULL;
         }
         out_col = MakeConstantColumnOnGpu(Value::UBIGINT(h), fn.return_type, input.row_count,
                                           state.device_id);
@@ -972,21 +975,32 @@ inline bool ConvertSqlSimilarToRe2R7(const std::string &pat, std::string &re2_ou
     re2_out.clear();
     re2_out.reserve(pat.size() * 2u);
     bool in_class = false;
+    size_t class_content_len = 0u;
+    bool class_saw_caret = false;
     for (size_t i = 0u; i < pat.size(); ++i) {
         const char c = pat[i];
         if (c == '\\') {
             if (i + 1u >= pat.size()) return false;
             re2_out.push_back('\\');
             re2_out.push_back(pat[++i]);
+            if (in_class) ++class_content_len;
             continue;
         }
         if (in_class) {
-            if (c == ']') in_class = false;
+            if (c == ']' && class_content_len > 0u) {
+                in_class = false;
+            } else if (c == '^' && class_content_len == 0u && !class_saw_caret) {
+                class_saw_caret = true;
+            } else {
+                ++class_content_len;
+            }
             re2_out.push_back(c);
             continue;
         }
         if (c == '[') {
             in_class = true;
+            class_content_len = 0u;
+            class_saw_caret = false;
             re2_out.push_back(c);
         } else if (c == '%') {
             re2_out.append(".*");
@@ -1055,11 +1069,11 @@ inline bool TryEvalGlobAndSimilarToOnGpu(ExecRuntimeState &state, const DeviceTa
         TenzzaRegexNfaSpec spec;
         std::memset(&spec, 0, sizeof(spec));
         spec.op_mode = TENZZA_REGEX_NFA_FULL_MATCH;
-        spec.dot_matches_nl = 1u;
+        spec.dot_matches_nl = 0u;
         spec.h_pattern = re2_pat.empty() ? nullptr : re2_pat.data();
         spec.pattern_len = static_cast<uint32_t>(re2_pat.size());
-        spec.h_options_or_null = "s";
-        spec.options_len = 1u;
+        spec.h_options_or_null = nullptr;
+        spec.options_len = 0u;
         const TenzzaColumnView sv = hay.MakeView();
         ScopedR7RawViewGuard rg(state.device_id);
         const int32_t rc = nfa_fn(&sv, &spec, &rg.view, state.device_id);

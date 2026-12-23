@@ -1192,7 +1192,10 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                         const StoreColSpec &sp = base_store_specs[br.index];
                         const TenzzaColKey ck{store_src.table_hash, store_src.total_rows,
                                               sp.cidx, 0u};
-                        if (store_src.store->has_col(ck) == TENZZA_COL_VARCHAR_DICT) {
+                        const int32_t lay = store_src.store->has_col(ck);
+                        if (lay == TENZZA_COL_VARCHAR_DICT ||
+                            (lay == TENZZA_COL_VARCHAR_NATIVE_COMP &&
+                             GetStringExprEngineApi().HasTransientDictApi())) {
                             is_e5_dict_key = true;
                         }
                     }
@@ -1928,6 +1931,60 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     for (size_t a = 0u; a < eff_num_aggs; ++a) {
         if (!bind_prog_views(agg_progs[a])) {
             return false;
+        }
+    }
+
+    // Lift low-cardinality multi-segment LOCAL_DICT / DICT_FSST VARCHAR store keys into canonical
+    // TransientDict (`DictCodeU32`) when VRAM headroom permits so E5 whole-stage JIT executes
+    // scan + filter + inline exprs + grouped agg in a single register-fused pass without scratch.
+    // Strictly restricted to resident store scans so we never re-execute a child JOIN subtree.
+    if (use_store_scan && !deferred_non_e3_store_filter && num_keys > 0u) {
+        std::vector<idx_t> vnative_key_slots;
+        std::unordered_set<idx_t> seen_vn_slots;
+        for (size_t k = 0u; k < num_keys; ++k) {
+            if (key_progs[k].active) {
+                continue;
+            }
+            const idx_t slot = plain_key_slots[k];
+            if (slot < base_table.columns.size() &&
+                base_table.columns[slot].storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF &&
+                seen_vn_slots.insert(slot).second) {
+                vnative_key_slots.push_back(slot);
+            }
+        }
+        if (!vnative_key_slots.empty()) {
+            const uint64_t need_bytes =
+                static_cast<uint64_t>(vnative_key_slots.size()) * base_table.row_count * 4ULL;
+            uint64_t headroom = std::numeric_limits<uint64_t>::max();
+            const PrimitivesApiTable &papi = GetPrimitivesApi();
+            if (papi.library_loaded && papi.mem_arbitrator_stats != nullptr) {
+                TenzzaMemoryArbitratorStats mst;
+                std::memset(&mst, 0, sizeof(mst));
+                if (papi.mem_arbitrator_stats(state.device_id, &mst) == TENZZA_OK &&
+                    mst.effective_budget_bytes > 0ULL) {
+                    const uint64_t used =
+                        mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+                    headroom = (mst.effective_budget_bytes > used)
+                                   ? (mst.effective_budget_bytes - used)
+                                   : 0ULL;
+                }
+            }
+            const bool headroom_ok =
+                (headroom == std::numeric_limits<uint64_t>::max()) ||
+                (headroom >= need_bytes + (512ULL << 20));
+            if (base_table.row_count < 500000ULL ||
+                !(any_inline_agg || any_checked_i128_agg) || !headroom_ok) {
+                return false;
+            }
+            for (size_t i = 0u; i < vnative_key_slots.size(); ++i) {
+                const idx_t slot = vnative_key_slots[i];
+                DeviceColumn lifted_td;
+                if (!TryLiftVNativeToCanonicalTransientDictOnGpu(state, base_table.columns[slot],
+                                                                 262144u, lifted_td)) {
+                    return false;
+                }
+                base_table.columns[slot] = std::move(lifted_td);
+            }
         }
     }
 

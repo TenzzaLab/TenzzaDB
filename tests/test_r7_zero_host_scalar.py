@@ -500,14 +500,15 @@ def test_r7_casts_glob_similar_greatest_printf_strftime_math_and_invalid_utf8(
         init_sql=["SET TimeZone = 'UTC'"],
     )
 
-    # Also verify Asia/Shanghai fixed-offset session timezone parity with 0 host rows!
-    tz_queries = [
+    # Verify genuinely constant-offset Etc/GMT-8 (UTC+8) & Etc/UTC session timezones (0 host rows),
+    # plus TZDB transition-aware Asia/Shanghai GPU evaluation (0 host rows, no constant-offset shortcut!).
+    etc_queries = [
         (
-            "tstz_shanghai_casts_and_strftime",
+            "tstz_etc_gmt_minus8_casts_and_strftime",
             """
             SELECT id,
                    CAST(tstz AS VARCHAR), CAST(tstz AS TIMESTAMP), CAST(tstz AS DATE),
-                   strftime(tstz, '%Y-%m-%d %H:%M:%S %z %Z'),
+                   strftime(tstz, '%Y-%m-%d %H:%M:%S %z'),
                    dayname(tstz), monthname(tstz)
             FROM t ORDER BY id
             """,
@@ -515,7 +516,40 @@ def test_r7_casts_glob_similar_greatest_printf_strftime_math_and_invalid_utf8(
     ]
     _run_zero_host_matrix(
         db_path,
-        tz_queries,
+        etc_queries,
+        monkeypatch,
+        init_sql=["SET TimeZone = 'Etc/GMT-8'"],
+    )
+    etc_utc_queries = [
+        (
+            "tstz_etc_utc_strftime_pctZ",
+            """
+            SELECT id, strftime(tstz, '%Y-%m-%d %H:%M:%S %z %Z')
+            FROM t ORDER BY id
+            """,
+        ),
+    ]
+    _run_zero_host_matrix(
+        db_path,
+        etc_utc_queries,
+        monkeypatch,
+        init_sql=["SET TimeZone = 'Etc/UTC'"],
+    )
+    tzdb_queries = [
+        (
+            "tstz_shanghai_tzdb_gpu_casts_and_strftime",
+            """
+            SELECT id,
+                   CAST(tstz AS TIMESTAMP), CAST(tstz AS DATE),
+                   strftime(tstz, '%Y-%m-%d %H:%M:%S'),
+                   dayname(tstz), monthname(tstz)
+            FROM t ORDER BY id
+            """,
+        ),
+    ]
+    _run_zero_host_matrix(
+        db_path,
+        tzdb_queries,
         monkeypatch,
         init_sql=["SET TimeZone = 'Asia/Shanghai'"],
     )

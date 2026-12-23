@@ -1558,6 +1558,13 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     plan.join_kind = static_cast<int32_t>(exec_join_kind);
     plan.variant_hint = variant_hint;
     plan.num_keys = static_cast<uint32_t>(key_specs.size());
+    if (variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED && obs_build_rows > 0ULL) {
+        const uint32_t min_pbits = (hw.l2_cache_bytes > (32ULL << 20)) ? 6u : 4u;
+        const uint32_t j3_slot_b =
+            20u + static_cast<uint32_t>(key_specs.size() > 1u ? (key_specs.size() - 1u) * 8u : 0u);
+        plan.partition_bits =
+            SelectAdaptiveL2RadixPartBits(hw, obs_build_rows, j3_slot_b, min_pbits, 8u);
+    }
     plan.is_not_distinct_from_mask = ndf_mask;
     plan.keys = key_specs.empty() ? nullptr : &key_specs[0];
     plan.residual_expr_or_null = has_inline_residual ? &residual_prog : nullptr;

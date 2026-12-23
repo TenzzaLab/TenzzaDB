@@ -12,6 +12,7 @@
 // Strict -std=c++11 compliant.
 #pragma once
 
+#include "abi/m6_longtail_loader.hpp"
 #include "executor/expr_eval_r7_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
 
@@ -520,8 +521,7 @@ inline bool IsPrintfStringArgTypeR7(LogicalTypeId id) {
 
 inline bool IsUnsignedIntLogicalTypeR7(LogicalTypeId id) {
     return id == LogicalTypeId::UTINYINT || id == LogicalTypeId::USMALLINT ||
-           id == LogicalTypeId::UINTEGER || id == LogicalTypeId::UBIGINT ||
-           id == LogicalTypeId::UHUGEINT;
+           id == LogicalTypeId::UINTEGER || id == LogicalTypeId::UBIGINT;
 }
 
 inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -556,6 +556,7 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
     std::vector<Piece> pieces;
     const size_t num_args = fn.children.size() - 1u;
     std::vector<bool> arg_used(num_args, false);
+    std::vector<bool> arg_reinterpret_i64(num_args, false);
 
     auto push_lit = [&](const std::string &s) {
         if (s.empty()) return;
@@ -583,9 +584,10 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
                 ++i;
                 continue;
             }
-            // Only accept simple unformatted %s, %d, %i, %ld, %lld, %hd, %hhd, %u, %lu, %llu.
+            // Only accept simple unformatted %s, %d, %i, %ld, %lld, %u, %lu, %llu.
+            // Reject h/hh modifiers so DuckDB performs exact int16_t/int8_t narrowing.
             size_t j = i + 1u;
-            while (j < fmt.size() && (fmt[j] == 'l' || fmt[j] == 'h')) ++j;
+            while (j < fmt.size() && fmt[j] == 'l') ++j;
             if (j >= fmt.size() || j - (i + 1u) > 2u) return false;
             const char spec = fmt[j];
             if (spec != 's' && spec != 'd' && spec != 'i' && spec != 'u') return false;
@@ -598,7 +600,13 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
             if (spec == 's') {
                 if (j != i + 1u || !IsPrintfStringArgTypeR7(at.id())) return false;
             } else if (spec == 'd' || spec == 'i') {
-                if (!at.IsIntegral()) return false;
+                if (!at.IsIntegral() || at.id() == LogicalTypeId::HUGEINT ||
+                    at.id() == LogicalTypeId::UHUGEINT) {
+                    return false;
+                }
+                if (at.id() == LogicalTypeId::UBIGINT) {
+                    arg_reinterpret_i64[next_arg] = true;
+                }
             } else if (spec == 'u') {
                 if (!IsUnsignedIntLogicalTypeR7(at.id())) return false;
             }
@@ -703,6 +711,17 @@ inline bool TryEvalPrintfOrFormatOnGpu(ExecRuntimeState &state, const DeviceTabl
     for (size_t i = 0u; i < num_args; ++i) {
         if (!arg_used[i]) continue;
         DeviceColumn c = EvaluateExprOnGpu(state, input, *fn.children[1u + i], site);
+        if (lname == "format" && c.logical_type.id() == LogicalTypeId::DECIMAL) {
+            c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
+        }
+        if (arg_reinterpret_i64[i]) {
+            if (c.IsStoreRef() || c.IsIndexedStoreRef()) {
+                c = MaterializeStoreRefToFlatOnGpu(c, state.device_id);
+            }
+            if (c.dtype != TENZZA_DTYPE_U64) return false;
+            c.dtype = TENZZA_DTYPE_I64;
+            c.logical_type = LogicalType::BIGINT;
+        }
         if (c.logical_type.id() != LogicalTypeId::VARCHAR) {
             DeviceColumn txt;
             if (!TryFormatTextOnGpu(state, c, LogicalType::VARCHAR, txt)) {
@@ -810,6 +829,45 @@ inline bool TryShiftTimestampMicrosByMinutesOnGpu(ExecRuntimeState &state,
                               "temporal.tstz_shift", out_col);
 }
 
+inline bool TryRunTzdbCastShiftOnGpuR7(ExecRuntimeState &state, const DeviceColumn &src_ts,
+                                       int32_t op_kind, const LogicalType &dst_type,
+                                       DeviceColumn &out_col) {
+    Value cal_val;
+    if (state.exec_ctx.client.TryGetCurrentSetting("Calendar", cal_val) && !cal_val.IsNull() &&
+        StringUtil::Lower(cal_val.ToString()) != "gregorian") {
+        return false;
+    }
+    Value tz_val;
+    if (!state.exec_ctx.client.TryGetCurrentSetting("TimeZone", tz_val) || tz_val.IsNull()) {
+        return false;
+    }
+    const std::string zone = tz_val.ToString();
+    if (zone.empty() || zone.find('\0') != std::string::npos) return false;
+    const auto eval_tz = GetM6LongTailApi().eval_tzdb_zone;
+    if (eval_tz == nullptr || !GetPrimitivesApi().device_free) return false;
+
+    DeviceColumn flat = src_ts.IsFlat() ? ShareColumn(src_ts)
+                                        : MaterializeStoreRefToFlatOnGpu(src_ts, state.device_id);
+    if (flat.dtype != TENZZA_DTYPE_I64) return false;
+    TenzzaTzdbEvalSpec spec;
+    std::memset(&spec, 0, sizeof(spec));
+    spec.op_kind = op_kind;
+    spec.h_tz_name = zone.c_str();
+    spec.tz_name_len = static_cast<uint32_t>(zone.size());
+    const TenzzaColumnView src_v = flat.MakeView();
+    DeviceColumn dst = AllocateDeviceColumn(dst_type, TENZZA_DTYPE_I64, flat.row_count, 0ULL,
+                                            src_v.d_valid_bits != nullptr, state.device_id);
+    TenzzaColumnView dst_v = dst.MakeMutableView();
+    const int32_t rc = eval_tz(&src_v, &spec, &dst_v, state.device_id);
+    if (rc != TENZZA_EXPR_OK) return false;
+    dst.row_count = dst_v.row_count;
+    dst.has_nulls = (dst_v.has_nulls != 0u);
+    state.RecordVariant("temporal.tzdb_cast", "expr_tzdb_zone");
+    state.RecordKernelLaunch(1ULL);
+    out_col = std::move(dst);
+    return true;
+}
+
 inline bool TryEvalTimestamptzCastOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
                                         const LogicalType &dst_type, DeviceColumn &out_col) {
     const LogicalTypeId sid = src.logical_type.id();
@@ -821,22 +879,31 @@ inline bool TryEvalTimestamptzCastOnGpu(ExecRuntimeState &state, const DeviceCol
     int32_t off_min = 0;
     uint8_t tz_id = 0u;
     std::string tz_name;
-    if (!TryQueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id, tz_name)) {
-        return false;
-    }
+    const bool is_fixed = TryQueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id, tz_name);
 
     if (s_tz && did == LogicalTypeId::TIMESTAMP) {
-        return TryShiftTimestampMicrosByMinutesOnGpu(state, src, off_min, false, dst_type, out_col);
+        if (is_fixed) {
+            return TryShiftTimestampMicrosByMinutesOnGpu(state, src, off_min, false, dst_type,
+                                                         out_col);
+        }
+        return TryRunTzdbCastShiftOnGpuR7(state, src, TENZZA_TZ_TO_LOCAL_TS, dst_type, out_col);
     }
     if (sid == LogicalTypeId::TIMESTAMP && d_tz) {
-        return TryShiftTimestampMicrosByMinutesOnGpu(state, src, off_min, true, dst_type, out_col);
+        if (is_fixed) {
+            return TryShiftTimestampMicrosByMinutesOnGpu(state, src, off_min, true, dst_type,
+                                                         out_col);
+        }
+        return TryRunTzdbCastShiftOnGpuR7(state, src, TENZZA_TZ_FROM_LOCAL_TS, dst_type, out_col);
     }
     if (s_tz && did == LogicalTypeId::DATE) {
         DeviceColumn local_ts;
-        if (!TryShiftTimestampMicrosByMinutesOnGpu(state, src, off_min, false,
-                                                   LogicalType::TIMESTAMP, local_ts)) {
-            return false;
-        }
+        const bool ok = is_fixed
+                            ? TryShiftTimestampMicrosByMinutesOnGpu(state, src, off_min, false,
+                                                                    LogicalType::TIMESTAMP,
+                                                                    local_ts)
+                            : TryRunTzdbCastShiftOnGpuR7(state, src, TENZZA_TZ_TO_LOCAL_TS,
+                                                         LogicalType::TIMESTAMP, local_ts);
+        if (!ok) return false;
         uint64_t meta = 0u;
         if (!PlanGpuCast(LogicalType::TIMESTAMP, LogicalType::DATE, meta)) return false;
         const uint8_t fl = TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW |
@@ -852,8 +919,12 @@ inline bool TryEvalTimestamptzCastOnGpu(ExecRuntimeState &state, const DeviceCol
                            (meta ? expr_cast::kLogicalCast : 0u);
         DeviceColumn local_ts = EvalUnaryVmOp(state, TENZZA_EOP_CAST, src, LogicalType::TIMESTAMP,
                                               TENZZA_DTYPE_I64, fl, 0u, meta);
-        return TryShiftTimestampMicrosByMinutesOnGpu(state, local_ts, off_min, true, dst_type,
-                                                     out_col);
+        if (is_fixed) {
+            return TryShiftTimestampMicrosByMinutesOnGpu(state, local_ts, off_min, true, dst_type,
+                                                         out_col);
+        }
+        return TryRunTzdbCastShiftOnGpuR7(state, local_ts, TENZZA_TZ_FROM_LOCAL_TS, dst_type,
+                                          out_col);
     }
     return false;
 }
@@ -878,24 +949,35 @@ inline bool TryRunSingleStrftimeOnGpuR7(ExecRuntimeState &state, const DeviceCol
         int32_t off_min = 0;
         uint8_t tz_id = 0u;
         std::string tz_name;
-        if (!TryQueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id, tz_name)) {
-            return false;
-        }
-        // Fail closed if %Z is requested for a fixed zone whose name is not in kTzNames[].
-        if (tz_id == 0u && fmt_str.find("%Z") != std::string::npos) {
-            return false;
-        }
-        if (off_min != 0) {
+        if (TryQueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id, tz_name)) {
+            // Fail closed if %Z is requested for a fixed zone whose name is not in kTzNames[].
+            if (tz_id == 0u && fmt_str.find("%Z") != std::string::npos) {
+                return false;
+            }
+            if (off_min != 0) {
+                DeviceColumn shifted;
+                if (!TryShiftTimestampMicrosByMinutesOnGpu(state, work_col, off_min, false,
+                                                           LogicalType::TIMESTAMP, shifted)) {
+                    return false;
+                }
+                work_col = std::move(shifted);
+            }
+            const uint16_t enc = EncodeFixedTzOffsetMin(off_min);
+            meta = 0x10ULL | (static_cast<uint64_t>(enc) << 8u) |
+                   (static_cast<uint64_t>(tz_id) << 24u);
+        } else {
+            // Non-fixed IANA zone (e.g. Asia/Shanghai, America/New_York): shift UTC -> local via
+            // GPU TZDB transition table whenever %z/%Z (offset/abbr) are not requested.
+            if (fmt_str.find("%z") != std::string::npos || fmt_str.find("%Z") != std::string::npos) {
+                return false;
+            }
             DeviceColumn shifted;
-            if (!TryShiftTimestampMicrosByMinutesOnGpu(state, work_col, off_min, false,
-                                                       LogicalType::TIMESTAMP, shifted)) {
+            if (!TryRunTzdbCastShiftOnGpuR7(state, work_col, TENZZA_TZ_TO_LOCAL_TS,
+                                            LogicalType::TIMESTAMP, shifted)) {
                 return false;
             }
             work_col = std::move(shifted);
         }
-        const uint16_t enc = EncodeFixedTzOffsetMin(off_min);
-        meta = 0x10ULL | (static_cast<uint64_t>(enc) << 8u) |
-               (static_cast<uint64_t>(tz_id) << 24u);
     } else if (tid == LogicalTypeId::TIME) {
         meta = 1ULL;
     } else if (tid == LogicalTypeId::TIMESTAMP_SEC) {

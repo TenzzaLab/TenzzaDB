@@ -105,6 +105,21 @@ bool ShouldUsePartitionedZeroMatJoin(const GpuHardwareCostProfile &hw,
                                      uint32_t build_row_bytes,
                                      uint64_t probe_rows);
 
+// Selects L2-cache-adaptive radix partition bit count in [min_bits, max_bits] from hardware
+// L2 cache size, SM count, and shared memory capacity (CUDA, ROCm, and Metal 4 portable).
+uint32_t SelectAdaptiveL2RadixPartBits(const GpuHardwareCostProfile &hw,
+                                       uint64_t estimated_working_items,
+                                       uint32_t bytes_per_item,
+                                       uint32_t min_bits,
+                                       uint32_t max_bits);
+
+// Returns true when a filtered probe/build branch is small enough that direct hash/probe is
+// strictly cheaper than heavy Bloom + Compact + Radix partition setup.
+bool ShouldBypassHeavyJoinSetupForSmallBranch(const GpuHardwareCostProfile &hw,
+                                              uint64_t build_rows,
+                                              uint64_t probe_rows,
+                                              uint32_t num_keys);
+
 // Returns true when rewriting a residual SEMI/ANTI/MARK join via a build-side GROUP BY
 // (extremal/distinct-2 reduction or build-tuple dedup) is profitable for the GPU profile.
 // Discrete high-CU GPUs (!unified_memory && sm_count >= 24) sustain L2/HBM radix aggregation

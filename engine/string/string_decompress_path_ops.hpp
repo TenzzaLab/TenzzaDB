@@ -148,16 +148,7 @@ __device__ __forceinline__ void ComputeParsePathSpanDev(const uint8_t *p, uint32
     }
     if (submode == 1u) {
         if (last_sep == 0xFFFFFFFFu) return;
-        if (last_sep == 0u) {
-            rel_off = 0u;
-            out_len = 1u;
-            return;
-        }
-        bool all_slash = true;
-        for (uint32_t i = 0u; i < last_sep; ++i) {
-            if (p[i] != '/') { all_slash = false; break; }
-        }
-        if (all_slash && last_sep + 1u == len) {
+        if (last_sep == 0u && len == 1u) {
             rel_off = 0u;
             out_len = 1u;
             return;
@@ -529,7 +520,6 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
                                                     uint32_t len, int64_t &ts_us_out) {
     int32_t year = 1970, month = 1, day = 1, hour = 0, minute = 0, sec = 0, us = 0;
     int32_t ampm = 0; // 0=none, 1=AM, 2=PM
-    bool has_h12 = false;
     int32_t doy_val = 0;
     bool has_md = false;
     int32_t tz_off_sec = 0;
@@ -671,7 +661,6 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
         case kSpHour12:
             if (val < 1ULL || val > 12ULL) return false;
             hour = static_cast<int32_t>(val);
-            has_h12 = true;
             break;
         case kSpMin:
             if (val >= 60ULL) return false;
@@ -701,11 +690,15 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
             return false;
         }
     }
+    while (pos < len && IsAsciiSpaceDev(p[pos])) ++pos;
     if (pos != len) return false;
-    if (has_h12 || ampm != 0) {
-        if (ampm == 1 && hour == 12) hour = 0;
-        else if (ampm == 2 && hour < 12) hour += 12;
-        if (hour < 0 || hour >= 24) return false;
+    if (ampm != 0) {
+        if (hour < 0 || hour > 12) return false;
+        if (ampm == 1) {
+            if (hour == 12) hour = 0;
+        } else {
+            if (hour != 12) hour += 12;
+        }
     }
     int64_t days = 0LL;
     if (!has_md && doy_val > 0) {

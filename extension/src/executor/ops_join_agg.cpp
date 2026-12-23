@@ -52,6 +52,14 @@ namespace tenzza {
 // Defined in fragment_executor.cpp.
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 
+namespace ops_detail {
+uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
+                                     uint64_t estimated_ndv, bool has_limit, uint32_t num_keys,
+                                     uint32_t num_aggs, bool all_fixed_keys_and_aggs,
+                                     uint64_t bytes_per_group, uint64_t default_cap,
+                                     uint64_t initial_floor);
+} // namespace ops_detail
+
 namespace {
 
 bool TryUnwrapBijectiveCompressIntegral(const Expression &expr,
@@ -1422,10 +1430,17 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         if (agg_plan.ndv_hint > 0ULL) {
             agg_plan.ndv_hint = std::min<uint64_t>(agg_plan.ndv_hint, observed_ndv_cap);
         }
+        const uint64_t upper_cap_limit =
+            (observed_ndv_cap > 1048576ULL)
+                ? ops_detail::ComputeSafeHighCardGroupCap(
+                      state.device_id, observed_ndv_cap, agg_plan.ndv_hint, false, nk, na,
+                      true, static_cast<uint64_t>(nk + na) * 16ULL, 4194304ULL, 64ULL)
+                : 1048576ULL;
         const uint64_t hint_cap =
-            (agg_plan.ndv_hint > 0ULL) ? std::min<uint64_t>(1048576ULL, agg_plan.ndv_hint * 2ULL)
+            (agg_plan.ndv_hint > 0ULL) ? std::min<uint64_t>(upper_cap_limit, agg_plan.ndv_hint * 2ULL)
                                        : 4096ULL;
-        uint64_t upper_bound = std::min<uint64_t>(1048576ULL, std::max<uint64_t>(64ULL, observed_ndv_cap));
+        uint64_t upper_bound =
+            std::min<uint64_t>(upper_cap_limit, std::max<uint64_t>(64ULL, observed_ndv_cap));
         if (S == 1u && build_tables[0].row_count <= 4096ULL) {
             upper_bound = std::min<uint64_t>(upper_bound, 65536ULL);
         }
@@ -1708,9 +1723,13 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
                                          std::max<size_t>(1u, DTypeElementBytes(bdt)));
         }
         const bool need_part = ShouldUsePartitionedZeroMatJoin(
-            hw_prof, build_tables[0].row_count, build_row_bytes, probe_table.row_count);
+            hw_prof, build_tables[0].row_count, build_row_bytes, eff_probe_rows);
         if (forced_part_zeromat || need_part) {
             part_zm_plan.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT;
+            if (part_zm_plan.partition_bits == 0u && build_tables[0].row_count > 0ULL) {
+                part_zm_plan.partition_bits = SelectAdaptiveL2RadixPartBits(
+                    hw_prof, build_tables[0].row_count, build_row_bytes, 4u, 8u);
+            }
             try_part_zeromat = true;
         } else if (stage_plans[0].join_kind == TENZZA_JOIN_MARK) {
             try_part_zeromat = true;

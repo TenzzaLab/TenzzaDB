@@ -1618,6 +1618,41 @@ bool ShouldYieldMorselAggToDictLift(ExecRuntimeState &state, const ExecNode &agg
 #endif
 }
 
+bool TryLiftVNativeToCanonicalTransientDictOnGpu(ExecRuntimeState &state,
+                                                 const DeviceColumn &src_col,
+                                                 uint32_t max_card,
+                                                 DeviceColumn &td_out) {
+    if (src_col.dtype != TENZZA_DTYPE_VARCHAR ||
+        src_col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+        src_col.row_count == 0ULL || !HasBinaryVarcharCollationLocal(src_col.logical_type)) {
+        return false;
+    }
+    const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
+    if (!sapi.HasTransientDictApi()) {
+        return false;
+    }
+    TenzzaTransientDictOpDesc id_op;
+    std::memset(&id_op, 0, sizeof(id_op));
+    id_op.op_kind = static_cast<int32_t>(TENZZA_TDICT_OP_IDENTITY);
+    const TenzzaColumnView src_view = src_col.MakeViewAllowIndexed();
+    TenzzaColumnView dst_view;
+    std::memset(&dst_view, 0, sizeof(dst_view));
+    uint8_t owns_codes = 0u;
+    if (sapi.expr_eval_transient_dict_string(&src_view, &id_op, 1u, 1u, &dst_view, &owns_codes,
+                                             state.device_id) != TENZZA_EXPR_OK) {
+        return false;
+    }
+    DeviceColumn dst;
+    AdoptTransientDictView(src_col, src_view, dst_view, owns_codes, src_col.logical_type,
+                           state.device_id, dst);
+    if (!dst.IsTransientDict() || !dst.dict_is_canonical || !dst.dict_valid_bits.Empty() ||
+        dst.dict_codes.Empty() || (max_card > 0u && dst.dict_cardinality > max_card)) {
+        return false;
+    }
+    td_out = std::move(dst);
+    return true;
+}
+
 } // namespace ops_detail
 } // namespace tenzza
 } // namespace duckdb

@@ -668,6 +668,11 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                                   CapturedAggWorkTable *captured_work_out,
                                   DeviceTable &out_table);
 
+bool TryLiftVNativeToCanonicalTransientDictOnGpu(ExecRuntimeState &state,
+                                                 const DeviceColumn &src_col,
+                                                 uint32_t max_card,
+                                                 DeviceColumn &td_out);
+
 #ifdef TENZZA_PACKED_VARCHAR_130
 bool TryPrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_node,
                                      DeviceTable &input_out,

@@ -114,6 +114,14 @@ int32_t Run(const TenzzaColumnView &src, const TenzzaTzdbEvalSpec &spec,
                   (src.has_nulls && (!src.d_valid_bits || !dst.d_valid_bits))))) {
         return TENZZA_EXPR_ERR_INVALID_ARG;
     }
+    if (format) {
+        for (uint32_t i = 0; i + 1 < spec.fmt_len; ++i) {
+            if (spec.h_fmt_utf8[i] == '%' &&
+                (spec.h_fmt_utf8[i + 1] == 'z' || spec.h_fmt_utf8[i + 1] == 'Z')) {
+                return TENZZA_EXPR_ERR_UNSUPPORTED;
+            }
+        }
+    }
     Zone zone{};
     if (!ResolveZone({spec.h_tz_name, spec.tz_name_len}, zone)) return TENZZA_EXPR_ERR_UNSUPPORTED;
     if (rows >= SIZE_MAX / sizeof(int64_t)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;

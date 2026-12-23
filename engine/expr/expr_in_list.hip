@@ -1596,6 +1596,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     const bool preserve_ws = (target_kind == TENZZA_TRYCAST_BOOL);
     uint32_t local_null = 0u;
     uint32_t local_parse_err = 0u;
+    uint32_t local_unsup = 0u;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
@@ -1627,9 +1628,11 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                     const uint8_t *p = sp.ptr;
                     uint32_t plen = sp.len;
                     bool dec_ok = (plen > 0u);
+                    bool row_unsup = false;
                     if (dec_ok && sp.is_fsst != 0u) {
                         dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, preserve_ws,
                                                       dec_buf, sizeof(dec_buf), plen);
+                        if (!dec_ok) row_unsup = true;
                         p = dec_buf;
                     }
                     bool ok = false;
@@ -1639,9 +1642,9 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                             if (dec_width > 0) {
                                 ok = tenzza::expr::vcast::ParseDecimal128Dev(
                                     p, plen, static_cast<uint8_t>(dec_width),
-                                    static_cast<uint8_t>(dec_scale), out128);
+                                    static_cast<uint8_t>(dec_scale), out128, row_unsup);
                             } else {
-                                ok = tenzza::expr::vcast::ParseI128Dev(p, plen, out128);
+                                ok = tenzza::expr::vcast::ParseI128Dev(p, plen, out128, row_unsup);
                             }
                         }
                         static_cast<TenzzaI128 *>(dst_data)[row] = ok ? out128 : TenzzaI128{0ULL, 0LL};
@@ -1651,7 +1654,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                             if (is_tstz != 0u) {
                                 int64_t utc_us = 0LL;
                                 ok = tenzza::expr::vcast::ParseTimestampTzDev(
-                                    p, plen, default_tz_off_sec, utc_us);
+                                    p, plen, default_tz_off_sec, utc_us, row_unsup);
                                 out_val = static_cast<uint64_t>(utc_us);
                             } else {
                                 ok = EvalTryCastOneStr(p, plen, target_kind, dec_width, dec_scale,
@@ -1664,6 +1667,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                         vf = 1u;
                     } else {
                         local_null = 1u;
+                        if (row_unsup) local_unsup = 1u;
                         if (strict_mode != 0u) local_parse_err = 1u;
                     }
                 }
@@ -1672,7 +1676,8 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
         PackBlockValidBits(s_valid, vf, block_row, row_count, dst_valid);
     }
     if (local_null != 0u) atomicOr(&d_flags[0], 1u);
-    if (local_parse_err != 0u) atomicOr(&d_flags[1], 1u);
+    const uint32_t err_mask = (local_parse_err != 0u ? 1u : 0u) | (local_unsup != 0u ? 2u : 0u);
+    if (err_mask != 0u) atomicOr(&d_flags[1], err_mask);
 }
 
 } // namespace
@@ -2341,8 +2346,8 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
 
     dst_out->row_count = rows;
     dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;
-    dst_out->_reserved_m2 = (h_flags[1] != 0u) ? 1ULL : 0ULL;
-    if (strict_mode != 0u && h_flags[1] != 0u) {
+    dst_out->_reserved_m2 = static_cast<uint64_t>(h_flags[1]);
+    if ((h_flags[1] & 2u) != 0u || (strict_mode != 0u && (h_flags[1] & 1u) != 0u)) {
         return TENZZA_EXPR_ERR_UNSUPPORTED;
     }
     return TENZZA_EXPR_OK;
