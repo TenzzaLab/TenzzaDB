@@ -1,4 +1,4 @@
-#include "planner/plan_json_serializer.hpp"
+#include "plan/plan_json_serializer.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enums/logical_operator_type.hpp"
