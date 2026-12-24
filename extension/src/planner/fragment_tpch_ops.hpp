@@ -10,6 +10,7 @@
 //   - Bag and distinct set operations (UNION / INTERSECT / EXCEPT [ALL])
 #pragma once
 
+#include "plan/exec_ir.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_ir.hpp"
 #include "planner/kernel_registry.hpp"
@@ -295,44 +296,6 @@ struct CompositeKeyLayout {
 private:
     size_t count_;
     size_t stride_;
-};
-
-struct WindowLoweringDesc {
-    idx_t window_index;
-    std::vector<TenzzaWindowSpec> window_specs;
-    std::vector<TenzzaWindowFrameKind> frame_kinds;
-    std::vector<TenzzaWindowBoundedFrameSpec> bounded_frame_specs;
-    std::vector<uint8_t> has_bounded_frames;
-    std::vector<TenzzaWindowExtFrameSpec> ext_frame_specs;
-    std::vector<uint8_t> has_ext_frames;
-    bool has_bounded_frame;
-    TenzzaWindowBoundKind start_kind;
-    TenzzaWindowBoundKind end_kind;
-    int64_t start_offset;
-    int64_t end_offset;
-    bool all_frames_supported;
-    bool collation_is_non_binary;
-    int32_t window_status;
-    std::string fail_reason;
-
-    WindowLoweringDesc()
-        : window_index(0),
-          has_bounded_frame(false),
-          start_kind(TENZZA_WIN_BOUND_UNBOUNDED_PRECEDING),
-          end_kind(TENZZA_WIN_BOUND_CURRENT_ROW),
-          start_offset(0),
-          end_offset(0),
-          all_frames_supported(false),
-          collation_is_non_binary(false),
-          window_status(TENZZA_WIN_OK) {}
-
-    const TenzzaWindowBoundedFrameSpec *BoundedFrameSpecFor(size_t idx) const {
-        if (idx >= bounded_frame_specs.size() || idx >= has_bounded_frames.size() ||
-            has_bounded_frames[idx] == 0u) {
-            return nullptr;
-        }
-        return &bounded_frame_specs[idx];
-    }
 };
 
 struct WindowQualifyTopKMatch {

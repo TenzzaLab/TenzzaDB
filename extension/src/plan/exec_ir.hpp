@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Canonical Execution IR (`ExecNode`, `PhysicalNodePlan`, DAG-CTE plan summary,
-// direct storage scan spec, window lowering descriptor, and plan-time lowering
-// declarations).
+// direct storage scan spec, window lowering descriptor, leaf subtree multi-agg
+// spec, and plan-time lowering declarations).
 // Strict -std=c++11 compliant; ZERO includes of planner/, optimizer/, or executor/.
 #pragma once
 
@@ -19,8 +19,10 @@
 #include "duckdb/common/enums/logical_operator_type.hpp"
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/function/function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/group_by_node.hpp"
 #include "duckdb/planner/bound_query_node.hpp"
@@ -415,6 +417,93 @@ struct DagCtePlanSummary {
           shared_consumers(0u),
           subsumed_agg_groups(0u),
           rollup_agg_consumers(0u) {}
+};
+
+struct SubtreeMultiAggColRef {
+    uint32_t storage_oid;
+    LogicalType logical_type;
+
+    SubtreeMultiAggColRef() : storage_oid(0) {}
+};
+
+enum class SubtreeMultiAggKeyWrapperKind : uint8_t {
+    NONE = 0,
+    COMPRESS_INTEGRAL = 1,
+    CASE_MAP = 2,
+};
+
+struct SubtreeMultiAggKeyOutput {
+    TenzzaResAggKey gpu_key;
+    LogicalType col_type;
+    LogicalType output_type;
+    SubtreeMultiAggKeyWrapperKind wrapper_kind;
+    int64_t compress_min_val;
+    Value case_true_val;
+    Value case_false_val;
+
+    SubtreeMultiAggKeyOutput()
+        : gpu_key(),
+          wrapper_kind(SubtreeMultiAggKeyWrapperKind::NONE),
+          compress_min_val(0) {}
+};
+
+struct SubtreeMultiAggAggOutput {
+    TenzzaResAggSpec gpu_agg;
+    LogicalType col_type;
+    LogicalType output_type;
+    bool null_on_empty;
+    bool compress_integral;
+    int64_t compress_min_val;
+
+    SubtreeMultiAggAggOutput()
+        : gpu_agg(),
+          null_on_empty(true),
+          compress_integral(false),
+          compress_min_val(0) {}
+};
+
+struct SubtreeMultiAggTopNSlot {
+    bool is_count;
+    LogicalType output_type;
+    bool compress_integral;
+    int64_t compress_min_val;
+
+    SubtreeMultiAggTopNSlot()
+        : is_count(false), compress_integral(false), compress_min_val(0) {}
+};
+
+struct FragmentSubtreeMultiAggSpec {
+    unique_ptr<FunctionData> bind_data;
+    string table_name;
+    uint64_t expected_row_count;
+
+    // Pattern B (TOP_N over single-key COUNT(*)) vs Pattern A (general grouped fixed multi-agg)
+    bool is_topn_count;
+    uint32_t topn_limit;
+    uint32_t topn_offset;
+    bool topn_has_filter_ne;
+    int64_t topn_filter_ne_val;
+    uint32_t topn_key_storage_oid;
+    LogicalType topn_key_col_type;
+    vector<SubtreeMultiAggTopNSlot> topn_outputs;
+
+    // Deduplicated fixed columns required from the read-only base table
+    vector<SubtreeMultiAggColRef> required_cols;
+
+    // Pattern A specs (also populated for Pattern B so multi-agg / CPU fallback is unified)
+    vector<TenzzaResAggFilter> filters;
+    vector<LogicalType> filter_col_types;
+    vector<SubtreeMultiAggKeyOutput> keys;
+    vector<SubtreeMultiAggAggOutput> aggs;
+
+    FragmentSubtreeMultiAggSpec()
+        : expected_row_count(0),
+          is_topn_count(false),
+          topn_limit(0),
+          topn_offset(0),
+          topn_has_filter_ne(false),
+          topn_filter_ne_val(0),
+          topn_key_storage_oid(0) {}
 };
 
 // ============================================================================

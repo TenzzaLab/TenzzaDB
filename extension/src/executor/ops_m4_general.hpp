@@ -14,6 +14,7 @@
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "plan/gpu_capability_contract.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_join_api.h"
 #include "tenzza_string_api.h"
@@ -56,13 +57,6 @@ bool TryEvalRegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input,
 // 3. 100% Standard SQL Window (Bounded RANGE / GROUPS / EXCLUDE / IGNORE NULLS / FILTER)
 // ---------------------------------------------------------------------------
 
-bool NeedsM4GeneralWindow(const BoundWindowExpression &wexpr);
-
-bool ClassifyM4GeneralWindowFrame(const BoundWindowExpression &wexpr,
-                                  TenzzaWindowFrameKind &frame_kind_out,
-                                  TenzzaWindowExtFrameSpec &ext_frame_out,
-                                  std::string &fail_reason_out);
-
 DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                              const BoundWindowExpression &wexpr,
                                              TenzzaWindowFunc func_kind,
@@ -72,13 +66,6 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
 // ---------------------------------------------------------------------------
 // 4. STRING_AGG / LIST_AGG / ARRAY_AGG & Multi-Point QUANTILE / MODE
 // ---------------------------------------------------------------------------
-
-bool TryExtractStringAggSeparator(const BoundAggregateExpression &agg_expr,
-                                  std::string &sep_out, bool &sep_is_null_out);
-
-bool TryExtractMultiQuantileParams(const BoundAggregateExpression &agg_expr,
-                                   std::vector<double> &quantiles_out, bool &desc_out,
-                                   std::string &fail_reason_out);
 
 bool IsM4GeneralAggOp(TenzzaAggOpKind op);
 

@@ -8,6 +8,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
+#include "plan/gpu_capability_contract.hpp"
 
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 
@@ -15,13 +16,6 @@
 
 namespace duckdb {
 namespace tenzza {
-
-// Returns true iff `wexpr` is a whole-partition WINDOW_AGGREGATE (no bounded/sliding frame,
-// no EXCLUDE, no IGNORE NULLS, and no ORDER BY except when frame is UNBOUNDED..UNBOUNDED
-// on an order-insensitive aggregate) that should execute via dense partition IDs + native
-// GPU grouped aggregation + per-row gather.
-bool IsWholePartitionAggViaGroupedExec(const BoundWindowExpression &wexpr,
-                                       std::string &fail_reason_out);
 
 // Executes a whole-partition DISTINCT or extended window aggregate on GPU by assigning
 // dense partition IDs, running the native GPU grouped aggregate (supporting FILTER,

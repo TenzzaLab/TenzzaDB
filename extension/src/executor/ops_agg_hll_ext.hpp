@@ -8,6 +8,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "executor/fragment_executor.hpp"
+#include "plan/gpu_capability_contract.hpp"
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/planner/expression.hpp"
@@ -32,9 +33,6 @@ struct CreateSortKeyItem {
 
 // Matches DuckDB's `create_sort_key(k0, '<dir0>', [k1, '<dir1>', ...])` scalar expression.
 bool TryMatchCreateSortKeyArg(const Expression &expr, std::vector<CreateSortKeyItem> &out_items);
-
-// Returns true iff `type` has a 100% bit-exact DuckDB 1.3.0 GPU HLL hash implementation.
-bool IsSupportedHllInputType(const LogicalType &type);
 
 // Returns true iff `ba` is a multi-point QUANTILE_CONT returning a non-DOUBLE/special LIST
 // (DECIMAL, DATE, TIMESTAMP, TIMESTAMP_TZ, TIME, FLOAT, HUGEINT) handled via batched

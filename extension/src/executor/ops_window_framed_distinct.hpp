@@ -11,6 +11,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
+#include "plan/gpu_capability_contract.hpp"
 
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 
@@ -30,10 +31,6 @@ bool IsCalendarOrWideRangeWindow(const BoundWindowExpression &wexpr,
 // by whole-partition grouped execution).
 bool IsFramedDistinctOrExtendedWindow(const BoundWindowExpression &wexpr,
                                       std::string &fail_reason_out);
-
-// Returns true iff `wexpr` should execute through `ExecuteFramedWindowOnGpu`.
-bool ShouldExecuteViaFramedWindowOnGpu(const BoundWindowExpression &wexpr,
-                                       std::string &fail_reason_out);
 
 // Executes framed / cumulative / sliding DISTINCT & extended window aggregates as well
 // as calendar-month/year and wide-DECIMAL bounded RANGE windows 100% natively on GPU.

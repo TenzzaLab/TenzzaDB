@@ -5,9 +5,11 @@
 // Strict -std=c++11 compliant; pure plan/ leaf (zero executor/ or optimizer/ includes).
 #pragma once
 
+#include "plan/exec_ir.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
-#include "planner/func_alias_canonical.hpp"
+#include "tenzza_window_api.h"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
@@ -25,10 +27,32 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace duckdb {
+
+class BoundAggregateExpression;
+class BoundWindowExpression;
+class ClientContext;
+class LogicalOperator;
+
 namespace tenzza {
 namespace plan {
+
+struct GpuBackendCapability {
+    bool supports_e5_jit;
+    bool supports_aot;
+    bool supports_compressed_vnative;
+    bool supports_tzdb_zone;
+    int32_t device_count;
+
+    GpuBackendCapability()
+        : supports_e5_jit(false),
+          supports_aot(false),
+          supports_compressed_vnative(false),
+          supports_tzdb_zone(false),
+          device_count(0) {}
+};
 
 enum class ExprGpuCapability : uint8_t {
     UNSUPPORTED = 0,
@@ -1095,5 +1119,52 @@ inline ExprGpuCapability ClassifyExprGpuCapability(
 }
 
 } // namespace plan
+
+// ============================================================================
+// Plan-time admission & matcher declarations (canonical duckdb::tenzza API)
+// ============================================================================
+
+// Inspects `op` to determine if it is an eligible read-only leaf multi-agg or Top-N subtree
+// meeting the configured row-count threshold (`TENZZA_GPU_SUBTREE_MIN_ROWS`).
+bool TryMatchLeafSubtreeMultiAgg(ClientContext &context, LogicalOperator &op,
+                                 shared_ptr<const FragmentSubtreeMultiAggSpec> &spec_out,
+                                 vector<ColumnBinding> &bindings_out,
+                                 vector<LogicalType> &types_out,
+                                 idx_t &estimated_rows_out);
+
+// Plan-time helper: returns true iff `expr` matches DuckDB 1.3.0's SQL macro expansion for
+// `split_part(src, delim, idx)`:
+//   COALESCE(array_extract/list_extract(string_split/str_split/string_to_array/split(src, delim), idx), '')
+bool IsSplitPartCoalescePattern(const Expression &expr, const Expression **src_out = nullptr,
+                                const Expression **delim_out = nullptr,
+                                const Expression **idx_out = nullptr);
+
+// Returns true iff `type` has a 100% bit-exact DuckDB 1.3.0 GPU HLL hash implementation.
+bool IsSupportedHllInputType(const LogicalType &type);
+
+// Plan-time helpers for M4 general aggregates & standard SQL windows.
+bool TryExtractMultiQuantileParams(const BoundAggregateExpression &agg_expr,
+                                   std::vector<double> &quantiles_out, bool &desc_out,
+                                   std::string &fail_reason_out);
+
+bool TryExtractStringAggSeparator(const BoundAggregateExpression &agg_expr,
+                                  std::string &sep_out, bool &sep_is_null_out);
+
+bool ClassifyM4GeneralWindowFrame(const BoundWindowExpression &wexpr,
+                                  TenzzaWindowFrameKind &frame_kind_out,
+                                  TenzzaWindowExtFrameSpec &ext_frame_out,
+                                  std::string &fail_reason_out);
+
+bool NeedsM4GeneralWindow(const BoundWindowExpression &wexpr);
+
+// Returns true iff `wexpr` is a whole-partition WINDOW_AGGREGATE that should execute via
+// dense partition IDs + native GPU grouped aggregation + per-row gather.
+bool IsWholePartitionAggViaGroupedExec(const BoundWindowExpression &wexpr,
+                                       std::string &fail_reason_out);
+
+// Returns true iff `wexpr` should execute through `ExecuteFramedWindowOnGpu`.
+bool ShouldExecuteViaFramedWindowOnGpu(const BoundWindowExpression &wexpr,
+                                       std::string &fail_reason_out);
+
 } // namespace tenzza
 } // namespace duckdb

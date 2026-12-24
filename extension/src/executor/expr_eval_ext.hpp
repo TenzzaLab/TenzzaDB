@@ -12,6 +12,7 @@
 #pragma once
 
 #include "executor/expr_eval.hpp"
+#include "plan/gpu_capability_contract.hpp"
 
 #include "duckdb/common/types/interval.hpp"
 
@@ -24,13 +25,6 @@ class BoundFunctionExpression;
 class BoundOperatorExpression;
 
 namespace tenzza {
-
-// Plan-time helper: returns true iff `expr` matches DuckDB 1.3.0's SQL macro expansion for
-// `split_part(src, delim, idx)`:
-//   COALESCE(array_extract/list_extract(string_split/str_split/string_to_array/split(src, delim), idx), '')
-bool IsSplitPartCoalescePattern(const Expression &expr, const Expression **src_out = nullptr,
-                                const Expression **delim_out = nullptr,
-                                const Expression **idx_out = nullptr);
 
 // Plan-time helper: returns true iff `fmt` uses only GPU-supported STRFTIME specifiers
 // (%Y, %m, %d, %H, %M, %S, %j, %w, %u, %V, %a, %A, %b, %B, %%) and length <= 256.

@@ -5,6 +5,7 @@
 // execution (strict -std=c++11).
 #pragma once
 
+#include "plan/exec_ir.hpp"
 #include "storage/compressed_storage_source.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -26,24 +27,9 @@ class ClientContext;
 namespace tenzza {
 
 struct DeviceTable;
-struct ExecNode;
 struct ExecRuntimeState;
 class ParquetDirectAdapter;
 class ParquetMultiFileAdapter;
-
-struct DirectStorageScanSpec {
-    string function_name;
-    unique_ptr<FunctionData> bind_data;
-    vector<ColumnIndex> column_ids;
-    vector<idx_t> projection_ids;
-    vector<LogicalType> returned_types;
-    vector<LogicalType> output_types;
-    vector<string> names;
-    unique_ptr<TableFilterSet> table_filters;
-    StorageBackendKind expected_backend;
-
-    DirectStorageScanSpec() : expected_backend(StorageBackendKind::DUCKDB) {}
-};
 
 struct DirectStorageScanTelemetry {
     StorageBackendKind backend;
