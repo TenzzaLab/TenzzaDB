@@ -7,6 +7,7 @@
 
 #include "executor/pipeline_executor.hpp"
 
+#include "executor/operators/agg_sink.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/result_emit.hpp"
 
@@ -402,42 +403,74 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
             const bool is_root_stage =
                 (stage.stage_id == graph.root_stage_id || step + 1u == topo_indices.size());
 
-            // Migrated S-4C2 ScanFilterProj push-pipeline stage via GpuScanSource + StreamRing +
-            // AqeOverflowRetry (65,536-row overflow floor).
+            // Migrated S-4C2 ScanFilterProj + S-4D ScanFilterAgg / TopNAgg push-pipeline stages
+            // via GpuScanSource + GpuAggSink + StreamRing + AqeRuntimeDriver (sync-before-free).
             if (legacy_root_opt != nullptr && !root_executed && is_root_stage &&
-                legacy_override_opt == nullptr &&
-                stage.sink_breaker == PipelineBreakerKind::RootResult &&
-                stage.upstream_stage_ids.empty() && IsPrimitivesEngineLoadedNow()) {
-                std::vector<const ExecNode *> ops_bottom_up;
-                const ExecNode *leaf_scan = nullptr;
-                if (scan_source_detail::UnwindLinearScanFilterProjChain(
-                        *legacy_root_opt, ops_bottom_up, leaf_scan) &&
-                    leaf_scan != nullptr) {
-                    ExecRuntimeState rt_state(exec_ctx, static_cast<int32_t>(device_id),
-                                              std::string(), stats_out, hook_state);
-                    rt_state.execution_tier = graph.execution_tier;
-                    rt_state.profiler = profile_opt;
-                    rt_state.cancel_token_handle = stream_ctx.CancelTokenHandle();
-                    rt_state.active_stream = stream_ctx.GetStream(slot);
-                    rt_state.active_node_plan = &legacy_root_opt->phys_plan;
-                    DeviceTable stage_out;
-                    if (scan_source_detail::TryExecuteScanFilterProjStageOnPipeline(
+                legacy_override_opt == nullptr && IsPrimitivesEngineLoadedNow()) {
+                ExecRuntimeState rt_state(exec_ctx, static_cast<int32_t>(device_id),
+                                          std::string(), stats_out, hook_state);
+                rt_state.execution_tier = graph.execution_tier;
+                rt_state.profiler = profile_opt;
+                rt_state.cancel_token_handle = stream_ctx.CancelTokenHandle();
+                rt_state.active_stream = stream_ctx.GetStream(slot);
+                rt_state.active_node_plan = &legacy_root_opt->phys_plan;
+
+                // Declare GPU stage_out BEFORE stack-local sync guard so StreamRing ALWAYS syncs
+                // strictly before GPU buffer destructors on normal exit or exception unwind.
+                DeviceTable stage_out;
+                agg_sink_detail::ScopedAggStreamSyncFirstGuard stage_sync_guard(stream_ctx);
+                bool migrated_handled = false;
+                uint64_t obs_in_rows = 0ULL, obs_groups = 0ULL;
+
+                if (stage.sink_breaker == PipelineBreakerKind::RootResult &&
+                    stage.upstream_stage_ids.empty()) {
+                    std::vector<const ExecNode *> ops_bottom_up;
+                    const ExecNode *leaf_scan = nullptr;
+                    if (scan_source_detail::UnwindLinearScanFilterProjChain(
+                            *legacy_root_opt, ops_bottom_up, leaf_scan) &&
+                        leaf_scan != nullptr &&
+                        scan_source_detail::TryExecuteScanFilterProjStageOnPipeline(
                             rt_state, *legacy_root_opt, stream_ctx, stage_out)) {
-                        stats_out.executed_on_gpu = true;
+                        migrated_handled = true;
                         if (stats_out.primary_variant.empty()) {
                             stats_out.primary_variant = "scan.filtered";
                             stats_out.primary_operator_family = "filtered_scan";
                         }
-                        if (!TryDrainHostBackedTableToCollection(rt_state, stage_out, out_collection)) {
-                            EnsureHostTableUploadedToGpu(rt_state, stage_out);
-                            FastDownloadTableToCollection(exec_ctx.client, stage_out,
-                                                          static_cast<int32_t>(device_id),
-                                                          stream_ctx.CancelTokenHandle(),
-                                                          out_collection);
-                        }
-                        root_executed = true;
-                        stage_has_measured_output = true;
                     }
+                }
+                if (!migrated_handled &&
+                    agg_sink_detail::TryExecuteScanFilterAggStageOnPipeline(
+                        rt_state, *legacy_root_opt, stream_ctx, &aqe_driver, stage_out,
+                        obs_in_rows, obs_groups)) {
+                    migrated_handled = true;
+                    if (stats_out.primary_variant.empty()) {
+                        stats_out.primary_variant = "agg.a4_global_hash";
+                        stats_out.primary_operator_family = "grouped_aggregate_scan";
+                    }
+                }
+                if (!migrated_handled &&
+                    agg_sink_detail::TryExecuteTopNAggStageOnPipeline(
+                        rt_state, *legacy_root_opt, stream_ctx, &aqe_driver, stage_out,
+                        obs_in_rows, obs_groups)) {
+                    migrated_handled = true;
+                    if (stats_out.primary_variant.empty()) {
+                        const bool is_t1 = (graph.execution_tier == ExecutionTier::Tier1Base);
+                        stats_out.primary_variant = is_t1 ? "agg.a4_global_hash" : "agg.a7_bloom_topk";
+                        stats_out.primary_operator_family = is_t1 ? "grouped_aggregate_scan" : "grouped_agg_bloom_topk";
+                    }
+                }
+
+                if (migrated_handled) {
+                    stats_out.executed_on_gpu = true;
+                    if (!TryDrainHostBackedTableToCollection(rt_state, stage_out, out_collection)) {
+                        EnsureHostTableUploadedToGpu(rt_state, stage_out);
+                        FastDownloadTableToCollection(exec_ctx.client, stage_out,
+                                                      static_cast<int32_t>(device_id),
+                                                      stream_ctx.CancelTokenHandle(),
+                                                      out_collection);
+                    }
+                    root_executed = true;
+                    stage_has_measured_output = true;
                 }
             }
 

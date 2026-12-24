@@ -12,4 +12,5 @@ list(
   src/planner/pipeline_builder/pipeline_builder.cpp
   src/executor/aqe_runtime.cpp
   src/executor/operators/scan_source.cpp
+  src/executor/operators/agg_sink.cpp
   src/executor/pipeline_executor.cpp)

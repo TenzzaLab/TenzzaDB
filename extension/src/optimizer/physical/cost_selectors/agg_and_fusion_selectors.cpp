@@ -188,10 +188,110 @@ bool ChildIsCompressedScanHint(const ExecNode &node) {
     return false;
 }
 
+bool IsTier2OnlyAggForcedVariant(const std::string &fv) {
+    return fv == "agg.a0_tree_rle" || fv == "agg.a1_smem_direct" || fv == "agg.a2_smem_spill" ||
+           fv == "agg.a2_subtree_multi" || fv == "agg.a3_compressed_preagg" ||
+           fv == "agg.a6_sort_radix257" || fv == "agg.a7_bloom_topk" ||
+           fv == "agg.a8_unordered_limit" || fv == "agg.l2_radix_bitmask_distinct" ||
+           fv == "agg.e5_fused_jit" || fv == "str.short_key128";
+}
+
+bool HasLinearScanFilterProjChild(const ExecNode &agg_node, bool &has_filter_or_proj_out) {
+    has_filter_or_proj_out = false;
+    if (agg_node.children.size() != 1u || !agg_node.children[0]) {
+        return false;
+    }
+    const ExecNode *cur = agg_node.children[0].get();
+    for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+            return true;
+        }
+        if (cur->kind == ExecNodeKind::FILTER || cur->kind == ExecNodeKind::PROJECTION) {
+            has_filter_or_proj_out = true;
+            if (cur->children.size() != 1u || !cur->children[0]) {
+                return false;
+            }
+            cur = cur->children[0].get();
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool ChildFilterOrProjEligibleForAggTinyAlu(const ExecNode &agg_node) {
+    if (agg_node.children.size() != 1u || !agg_node.children[0]) {
+        return false;
+    }
+    const ExecNode *cur = agg_node.children[0].get();
+    for (int hop = 0; hop < 6 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::FILTER || cur->kind == ExecNodeKind::PROJECTION) {
+            if (cur->phys_plan.aot_template == AotTemplateId::TinyAlu ||
+                cur->phys_plan.aot_template == AotTemplateId::AggTinyAlu ||
+                cur->phys_plan.aot_template == AotTemplateId::CondAffineSum ||
+                cur->phys_plan.aot_template == AotTemplateId::DecimalDiscountRevenue ||
+                cur->phys_plan.aot_template == AotTemplateId::ExtractYear ||
+                cur->phys_plan.aot_template == AotTemplateId::DateTruncMin ||
+                cur->phys_plan.aot_template == AotTemplateId::RleEvalLift ||
+                cur->phys_plan.expr_tier == ExprExecTier::AotCompiled ||
+                cur->phys_plan.expr_tier == ExprExecTier::E5WholeStageJit) {
+                return true;
+            }
+            if (cur->children.size() == 1u && cur->children[0]) {
+                cur = cur->children[0].get();
+                continue;
+            }
+            break;
+        }
+        if (cur->kind == ExecNodeKind::SEQ_SCAN &&
+            ((cur->table_filters && !cur->table_filters->filters.empty()) ||
+             !cur->expressions.empty())) {
+            return true;
+        }
+        break;
+    }
+    return false;
+}
+
+const ExecNode *PeelTopNToAggNode(const ExecNode &topn_node) {
+    if (topn_node.kind != ExecNodeKind::TOP_N || topn_node.children.size() != 1u ||
+        !topn_node.children[0]) {
+        return nullptr;
+    }
+    const ExecNode *cur = topn_node.children[0].get();
+    for (int hop = 0; hop < 6 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION; ++hop) {
+        if (cur->children.size() != 1u || !cur->children[0]) {
+            return nullptr;
+        }
+        cur = cur->children[0].get();
+    }
+    if (cur != nullptr && cur->kind == ExecNodeKind::FILTER) {
+        if (cur->children.size() != 1u || !cur->children[0]) {
+            return nullptr;
+        }
+        cur = cur->children[0].get();
+        for (int hop = 0; hop < 6 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION;
+             ++hop) {
+            if (cur->children.size() != 1u || !cur->children[0]) {
+                return nullptr;
+            }
+            cur = cur->children[0].get();
+        }
+    }
+    return (cur != nullptr && cur->kind == ExecNodeKind::AGGREGATE) ? cur : nullptr;
+}
+
 void ApplyForcedGroupedAggVariant(ExecNode &node,
                                   ExecutionTier tier,
-                                  const std::string &forced_variant) {
+                                  const std::string &forced_variant,
+                                  PhysicalPlanSelectionReport &report) {
     if (forced_variant.empty()) {
+        return;
+    }
+    if (tier == ExecutionTier::Tier1Base && IsTier2OnlyAggForcedVariant(forced_variant)) {
+        report.ok = false;
+        report.error = "INELIGIBLE_FORCED_VARIANT: '" + forced_variant +
+                       "' is a Tier-2 specialization and cannot run under Tier1Base";
         return;
     }
     if (forced_variant == "agg.a4_global_hash") {
@@ -205,8 +305,16 @@ void ApplyForcedGroupedAggVariant(ExecNode &node,
         node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
         node.phys_plan.selected_variant = forced_variant;
     } else if (tier == ExecutionTier::Tier2Spec) {
-        if (forced_variant == "agg.a1_smem_direct" || forced_variant == "agg.a2_smem_spill") {
+        if (forced_variant == "agg.a1_smem_direct" || forced_variant == "agg.a2_smem_spill" ||
+            forced_variant == "agg.a7_bloom_topk" || forced_variant == "agg.a8_unordered_limit") {
             node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
+            node.phys_plan.selected_variant = forced_variant;
+        } else if (forced_variant == "agg.a3_compressed_preagg") {
+            node.phys_plan.agg_strategy = AggStrategy::TwoStageCompressed;
+            node.phys_plan.selected_variant = "agg.a3_compressed_preagg";
+        } else if (forced_variant == "agg.a6_sort_radix257" ||
+                   forced_variant == "agg.l2_radix_bitmask_distinct") {
+            node.phys_plan.agg_strategy = AggStrategy::HashGroupedPartitioned;
             node.phys_plan.selected_variant = forced_variant;
         } else if (forced_variant == "agg.a2_subtree_multi") {
             node.phys_plan.agg_strategy = AggStrategy::SubtreeMultiAgg;
@@ -371,20 +479,44 @@ void RunSelector3Recursive(ExecNode &node,
         is_rollup_consumer = true;
     }
 
-    // Ungrouped aggregation (A0 Tree/RLE under Tier2Spec vs U4 general under Tier1Base).
+    // Ungrouped aggregation:
+    //   - Tier1Base: deterministic A4GlobalHash (1-value INT32 dummy-key A4 path in GpuAggSink)
+    //     so ungrouped aggs never rely on Tier-2 A0/metadata fast paths or runtime DS flags.
+    //   - Tier2Spec: UngroupedFast (A0 Tree/RLE / MetadataCountStar / StoreFilteredCountStar).
     if (node.groups.empty() && !node.has_grouping_sets) {
+        if (tier == ExecutionTier::Tier1Base) {
+            if (IsTier2OnlyAggForcedVariant(forced_variant)) {
+                report.ok = false;
+                report.error = "INELIGIBLE_FORCED_VARIANT: '" + forced_variant +
+                               "' is a Tier-2 specialization and cannot run under Tier1Base";
+            }
+            if (forced_variant == "agg.u4_ungrouped") {
+                node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
+                node.phys_plan.selected_variant = "agg.u4_ungrouped";
+                aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
+            } else {
+                node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
+                node.phys_plan.selected_variant = "agg.a4_global_hash";
+                aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
+            }
+            return;
+        }
         node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
         if (forced_variant == "agg.u4_ungrouped") {
             node.phys_plan.selected_variant = "agg.u4_ungrouped";
-        } else if (forced_variant == "agg.a0_tree_rle" && tier == ExecutionTier::Tier2Spec) {
+        } else if (forced_variant == "agg.a4_global_hash") {
+            node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
+            node.phys_plan.selected_variant = "agg.a4_global_hash";
+        } else if (forced_variant == "agg.a0_tree_rle") {
             node.phys_plan.selected_variant = "agg.a0_tree_rle";
-        } else if (tier == ExecutionTier::Tier2Spec && !has_m4_general && !has_distinct &&
-                   !has_extended_agg && !has_varchar_agg_input && ChildIsCompressedScanHint(node)) {
+        } else if (!has_m4_general && !has_distinct && !has_extended_agg &&
+                   !has_varchar_agg_input && ChildIsCompressedScanHint(node)) {
             node.phys_plan.selected_variant = "agg.a0_tree_rle";
         } else {
             node.phys_plan.selected_variant = "agg.u4_ungrouped";
         }
         aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
+        aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         return;
     }
 
@@ -402,6 +534,9 @@ void RunSelector3Recursive(ExecNode &node,
     if (tier == ExecutionTier::Tier1Base) {
         // Tier1Base: strictly general strategies only (NEVER A1 SMEM direct, DictLifted,
         // SubtreeMultiAgg, TwoStageCompressed, or RollupFromCachedProducer).
+        const bool tier1_prefer_a5 =
+            use_l2_radix || (est_ndv >= 2000000ULL) || (input_rows >= 8000000ULL) ||
+            (has_distinct && input_rows >= 262144ULL);
         if (has_m4_general) {
             node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
             node.phys_plan.selected_variant =
@@ -409,7 +544,7 @@ void RunSelector3Recursive(ExecNode &node,
         } else if (has_varchar_key && input_rows >= varchar_chunk_thresh) {
             node.phys_plan.agg_strategy = AggStrategy::ChunkedVarcharGrouped;
             node.phys_plan.selected_variant = "agg.a4_global_hash";
-        } else if (use_l2_radix || (has_distinct && input_rows >= 262144ULL)) {
+        } else if (tier1_prefer_a5) {
             node.phys_plan.agg_strategy = AggStrategy::HashGroupedPartitioned;
             node.phys_plan.selected_variant = "agg.a5_radix_partitioned";
         } else {
@@ -417,7 +552,7 @@ void RunSelector3Recursive(ExecNode &node,
             node.phys_plan.selected_variant = "agg.a4_global_hash";
         }
 
-        ApplyForcedGroupedAggVariant(node, tier, forced_variant);
+        ApplyForcedGroupedAggVariant(node, tier, forced_variant, report);
 
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedPartitioned);
@@ -472,7 +607,7 @@ void RunSelector3Recursive(ExecNode &node,
     }
 
     // Honor explicit grouped agg.* forced_variant under Tier2Spec.
-    ApplyForcedGroupedAggVariant(node, tier, forced_variant);
+    ApplyForcedGroupedAggVariant(node, tier, forced_variant, report);
 
     // Star-ZeroMat evaluation under Tier2Spec (respecting forced_variant).
     if (forced_variant.empty()) {
@@ -562,27 +697,71 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
         node.phys_plan.dict_meta.dict_output_mask = node.opt_dict_output_mask;
     }
 
-    if (tier == ExecutionTier::Tier1Base || !forced_variant.empty()) {
+    if (tier == ExecutionTier::Tier1Base) {
         node.opt_fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
         node.phys_plan.fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
         node.phys_plan.fusion_kind = FusionBoundaryPlanKind::None;
+        node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+        node.phys_plan.set_disable_spec_expr_flag = true;
     } else {
-        FusionBoundaryPlanKind fk = MapLegacyFusionBoundary(node.opt_fusion_boundary);
-        // Refine fusion_kind from Selector 3/4 decisions if legacy boundary was None.
+        const bool forced_e3_e4 =
+            (forced_variant == "expr.e3_bytecode_vm" || forced_variant == "expr.e4_microtile");
+        FusionBoundaryPlanKind fk =
+            forced_variant.empty() ? MapLegacyFusionBoundary(node.opt_fusion_boundary)
+                                   : FusionBoundaryPlanKind::None;
+        // Under Tier2Spec (unless forced E3/E4), stamp Planner-Selected E5WholeStageJit or
+        // AotTemplateId::AggTinyAlu strictly on eligible AGGREGATE nodes (never overwriting
+        // Selector 2 expr_tier on FILTER/PROJECTION or forced E4Microtile nodes!).
+        if (!forced_e3_e4 && node.kind == ExecNodeKind::AGGREGATE && !node.has_grouping_sets &&
+            node.phys_plan.aot_template == AotTemplateId::None &&
+            node.phys_plan.expr_tier != ExprExecTier::E5WholeStageJit) {
+            if (fk == FusionBoundaryPlanKind::WholeStageE5Jit) {
+                node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
+            } else {
+                bool has_fp = false;
+                const bool linear_eligible = HasLinearScanFilterProjChild(node, has_fp) &&
+                                             ChildFilterOrProjEligibleForAggTinyAlu(node);
+                const bool generic_fused_eligible =
+                    (!node.children.empty() && node.children[0] &&
+                     node.groups.size() <= 8u &&
+                     (node.expressions.size() <= 16u || node.groups.empty()));
+                if (linear_eligible || generic_fused_eligible) {
+                    if (node.phys_plan.expr_tier == ExprExecTier::E3BytecodeVM) {
+                        node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
+                    }
+                    node.phys_plan.aot_template = AotTemplateId::AggTinyAlu;
+                }
+            }
+        }
+        if (forced_e3_e4 && node.kind == ExecNodeKind::AGGREGATE) {
+            node.phys_plan.aot_template = AotTemplateId::None;
+            node.phys_plan.set_disable_spec_expr_flag = true;
+        }
+        if (!forced_variant.empty()) {
+            node.opt_fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
+            node.phys_plan.fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
+            node.phys_plan.fusion_kind = FusionBoundaryPlanKind::None;
+        } else {
+        // Refine fusion_kind from Selector 3/4 decisions (ScanFilterAgg, TopNAgg, StarZeroMat).
         if (fk == FusionBoundaryPlanKind::None) {
             if (node.kind == ExecNodeKind::AGGREGATE && node.opt_prefer_zeromat_star) {
                 fk = FusionBoundaryPlanKind::JoinProbeExprAgg;
             } else if (node.kind == ExecNodeKind::TOP_N &&
-                       node.phys_plan.sort_strategy == SortStrategy::TinyAluFusedTopN) {
-                fk = FusionBoundaryPlanKind::ScanExprTopN;
-            } else if (node.kind == ExecNodeKind::TOP_N && !node.children.empty() &&
-                       node.children[0] && node.children[0]->kind == ExecNodeKind::AGGREGATE) {
+                       (node.phys_plan.sort_strategy == SortStrategy::TinyAluFusedTopN ||
+                        PeelTopNToAggNode(node) != nullptr)) {
                 fk = FusionBoundaryPlanKind::ScanExprTopN;
             } else if (node.phys_plan.expr_tier == ExprExecTier::E5WholeStageJit) {
                 fk = FusionBoundaryPlanKind::WholeStageE5Jit;
             } else if (node.phys_plan.expr_tier == ExprExecTier::AotCompiled &&
                        node.phys_plan.aot_template != AotTemplateId::None) {
                 fk = FusionBoundaryPlanKind::LeanAot;
+            } else if (node.kind == ExecNodeKind::AGGREGATE) {
+                bool has_fp = false;
+                if (HasLinearScanFilterProjChild(node, has_fp) &&
+                    (has_fp || node.phys_plan.agg_strategy == AggStrategy::UngroupedFast)) {
+                    fk = FusionBoundaryPlanKind::LeanAot;
+                }
             }
         }
         node.phys_plan.fusion_kind = fk;
@@ -590,6 +769,7 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
         node.opt_fusion_boundary = node.phys_plan.fusion_boundary;
         if (fk != FusionBoundaryPlanKind::None) {
             ++classified_count;
+        }
         }
     }
 
