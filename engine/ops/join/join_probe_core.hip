@@ -6,6 +6,7 @@
 
 #include "ops/join/join_probe_internal.hpp"
 #include "storage/block_fsst_sym_cache.hpp"
+#include "storage/vnative_dict_view.hpp"
 #include "ops/join/join_semi_dedup_hashset.hpp"
 
 namespace tenzza::join::core {
@@ -139,10 +140,7 @@ __global__ void ScanVNativeLocalDictPrefixKernel(tenzza::storage::internal::VNat
         d_ld_prefix[s] = tot;
         const auto &seg = vn.d_segs[s];
         const bool is_dict_seg =
-            (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-             (seg.has_symtable == 0u ||
-              (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+            tenzza::storage::IsDecodableDictSeg(seg, vn.d_fsst_syms, vn.d_fsst_slens);
         if (is_dict_seg) {
             if (seg.num_entries > max_entries - tot) {
                 ovf = true;
@@ -207,9 +205,8 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
             __syncthreads();
             if (s_same_seg != 0u) {
                 const auto &seg0 = vn.d_segs[s_seg_idx];
-                if (seg0.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg0.has_symtable != 0u &&
-                    seg0.fsst_seg_id != 0xFFFFFFFFu && vn.d_fsst_syms != nullptr &&
-                    vn.d_fsst_slens != nullptr) {
+                if (tenzza::storage::HasDictFsstSymtable(seg0, vn.d_fsst_syms,
+                                                         vn.d_fsst_slens)) {
                     s_fsst.Load(vn.d_fsst_syms, vn.d_fsst_slens, seg0.fsst_seg_id,
                                 loaded_fsst_seg);
                 }
@@ -261,28 +258,25 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
                 code = e - d_ld_prefix[lo];
             }
             const auto &seg = vn.d_segs[lo];
-            if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
+            const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+            if (sv.IsNullCode(code)) {
                 e_null = true;
             } else {
-                const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-                    code, seg.num_entries, seg.empty_code, seg.bytes_len,
-                    vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
-                    vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+                const auto sp = sv.ReadEntryRaw(code);
                 if (sp.is_null != 0u) {
                     e_null = true;
                 } else {
                     ep = sp.ptr;
                     elen = sp.len;
-                    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                        elen > 0u && ep != nullptr && vn.d_fsst_syms != nullptr &&
-                        vn.d_fsst_slens != nullptr) {
+                    if (sp.is_fsst != 0u && elen > 0u && ep != nullptr &&
+                        sv.HasGlobalFsstTables()) {
                         const bool use_smem =
                             (s_same_seg != 0u &&
                              loaded_fsst_seg < tenzza::storage::BlockFsstSymCache::kClearedSeg &&
-                             loaded_fsst_seg == seg.fsst_seg_id);
-                        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                        esym = use_smem ? s_fsst.sym : (vn.d_fsst_syms + fbase);
-                        eslen = use_smem ? s_fsst.slen : (vn.d_fsst_slens + fbase);
+                             loaded_fsst_seg == sv.fsst_seg_id);
+                        const auto *cache = use_smem ? &s_fsst : nullptr;
+                        esym = sv.FsstSyms(cache);
+                        eslen = sv.FsstSlens(cache);
                         e_fsst = true;
                         dlen = tenzza::tl::FsstMeasureLen(ep, 0u, elen, eslen);
                     } else {
@@ -470,10 +464,8 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                                 } else {
                                     const auto &seg = vn.d_segs[seg_idx];
                                     const bool is_dict_seg =
-                                        (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-                                        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                                         (seg.has_symtable == 0u ||
-                                          (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+                                        tenzza::storage::IsDecodableDictSeg(
+                                            seg, vn.d_fsst_syms, vn.d_fsst_slens);
                                     if (is_dict_seg) {
                                         const uint64_t *vw = (seg.valid_kind == TENZZA_VALID_BITMASK && vn.d_valid_bits)
                                                                  ? (vn.d_valid_bits + (seg.valid_off >> 3u))

@@ -13,6 +13,7 @@
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
+#include "storage/vnative_dict_view.hpp"
 #include "string/string_unicode_case_lut.hpp"
 #include "tilelang/tl_runtime.hpp"
 
@@ -334,16 +335,11 @@ __global__ void MeasureLocalDictEntriesKernel(tenzza::storage::internal::VNative
         const uint32_t sidx = FindSegByPrefixDev(d_seg_prefix, num_segs, eid);
         const auto &seg = vn.d_segs[sidx];
         const uint32_t lc = (eid - d_seg_prefix[sidx]) + 1u;
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            lc, seg.num_entries, seg.empty_code, seg.bytes_len,
-            vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
-            vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+        const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+        const auto sp = sv.ReadEntryRaw(lc);
         uint32_t len = (sp.is_null != 0u) ? 0u : sp.len;
-        if (len > 0u && sp.ptr != nullptr && seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-            seg.has_symtable != 0u && vn.d_fsst_slens != nullptr) {
-            len = tenzza::tl::FsstMeasureLen(
-                sp.ptr, 0u, sp.len,
-                vn.d_fsst_slens + static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL);
+        if (len > 0u && sp.ptr != nullptr && sv.HasGlobalFsstSlens()) {
+            len = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, sv.fsst_slens);
         }
         d_lens_out[eid] = len;
         local_bytes += static_cast<uint64_t>(len);
@@ -363,17 +359,13 @@ __global__ void CopyLocalDictEntriesKernel(tenzza::storage::internal::VNativeCol
         const uint32_t sidx = FindSegByPrefixDev(d_seg_prefix, num_segs, eid);
         const auto &seg = vn.d_segs[sidx];
         const uint32_t lc = (eid - d_seg_prefix[sidx]) + 1u;
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            lc, seg.num_entries, seg.empty_code, seg.bytes_len,
-            vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
-            vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+        const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+        const auto sp = sv.ReadEntryRaw(lc);
         if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
             uint8_t *dst = d_dst_bytes + d_offs[eid];
-            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr) {
-                const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, vn.d_fsst_syms + fbase,
-                                                   vn.d_fsst_slens + fbase, dst, 0u);
+            if (sv.HasGlobalFsstTables()) {
+                (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, sv.fsst_syms, sv.fsst_slens,
+                                                   dst, 0u);
             } else {
                 for (uint32_t i = 0u; i < sp.len; ++i) dst[i] = sp.ptr[i];
             }
@@ -1596,10 +1588,7 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
                 continue;
             }
             const bool seg_dict_ok =
-                (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-                (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                 (seg.has_symtable == 0u ||
-                  (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+                tenzza::storage::IsDecodableDictSeg(seg, vn.d_fsst_syms, vn.d_fsst_slens);
             if (!seg_dict_ok || seg.num_entries == 0u) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             }

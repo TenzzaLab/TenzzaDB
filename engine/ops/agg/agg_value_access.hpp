@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ops/agg/agg_descriptors.hpp"
+#include "storage/vnative_dict_view.hpp"
 
 namespace tenzza::agg {
 
@@ -98,44 +99,25 @@ __device__ inline bool TryReadVNativeLocalDictFromSeg(
     const tenzza::storage::internal::VNativeColView &vn, uint32_t seg_idx, uint32_t row_in_seg,
     uint32_t &code_out, bool &is_null_out) {
     const auto &seg = vn.d_segs[seg_idx];
-    if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT &&
-        seg.encoding != TENZZA_VNATIVE_SEG_DICT_FSST) {
+    if (!tenzza::storage::IsDictSeg(seg)) {
         return false;
     }
-    const uint64_t *vwords =
-        (seg.valid_kind == TENZZA_VALID_BITMASK && vn.d_valid_bits)
-            ? (vn.d_valid_bits + (seg.valid_off >> 3u))
-            : nullptr;
-    if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vwords, row_in_seg)) {
-        code_out = 0u;
-        is_null_out = true;
-        return true;
-    }
-    const uint32_t code = tenzza::tl::UnpackBitpackedU32(
-        vn.d_packed ? (vn.d_packed + seg.packed_off) : nullptr, row_in_seg, seg.bit_width);
-    if (code == 0u || code >= seg.num_entries) {
-        code_out = 0u;
-        is_null_out = true;
-        return true;
-    }
+    const uint32_t code =
+        tenzza::storage::VNativeDictSegView::FromColView(vn, seg).ReadCode(row_in_seg);
     code_out = code;
-    is_null_out = false;
+    is_null_out = (code == 0u);
     return true;
 }
 
 __device__ inline tenzza::tl::VarcharNativeRowSpan ReadVNativeLocalDictSpanByCode(
     const tenzza::storage::internal::VNativeColView &vn, uint32_t seg_idx, uint32_t code) {
-    const auto &seg = vn.d_segs[seg_idx];
-    return tenzza::tl::VarcharNativeReadLocalDictEntry(
-        code, seg.num_entries, seg.empty_code, seg.bytes_len,
-        vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
-        vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+    return tenzza::storage::VNativeDictSegView::FromColView(vn, vn.d_segs[seg_idx])
+        .ReadEntryRaw(code);
 }
 
 __device__ inline bool IsSingleSegUniqueDictFsstDev(
     const tenzza::storage::internal::VNativeColView &vn, uint32_t seg_idx) {
-    return (vn.num_segs == 1u && seg_idx == 0u &&
-            vn.d_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
+    return seg_idx == 0u && tenzza::storage::IsSingleSegDictFsst(vn);
 }
 
 __device__ inline tenzza::tl::VarcharNativeRowSpan ReadVNativeDictSpanByCodeWithSym(
@@ -143,17 +125,11 @@ __device__ inline tenzza::tl::VarcharNativeRowSpan ReadVNativeDictSpanByCodeWith
     const uint64_t *&sym_out, const uint8_t *&slen_out) {
     sym_out = nullptr;
     slen_out = nullptr;
-    const auto &seg = vn.d_segs[seg_idx];
-    auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-        code, seg.num_entries, seg.empty_code, seg.bytes_len,
-        vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
-        vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
-    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-        sp.is_null == 0u && sp.len > 0u) {
-        sp.is_fsst = 1u;
-        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-        sym_out = vn.d_fsst_syms ? (vn.d_fsst_syms + fbase) : nullptr;
-        slen_out = vn.d_fsst_slens ? (vn.d_fsst_slens + fbase) : nullptr;
+    const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, vn.d_segs[seg_idx]);
+    auto sp = sv.ReadEntryRaw(code);
+    if (sp.is_fsst != 0u) {
+        sym_out = sv.fsst_syms;
+        slen_out = sv.fsst_slens;
     }
     return sp;
 }
@@ -524,9 +500,7 @@ __device__ inline bool ReadVarcharBe128PrefixWithCursor(const GaggDeviceCol &col
             cur.packed = vn.d_packed ? (vn.d_packed + seg.packed_off) : nullptr;
             cur.idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
             cur.seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
-            if ((seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
-                 seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
-                seg.has_symtable) {
+            if (tenzza::storage::HasFsstSymtable(seg)) {
                 const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
                 cur.fsst_syms = vn.d_fsst_syms + fbase;
                 cur.fsst_slens = vn.d_fsst_slens + fbase;

@@ -271,17 +271,17 @@ static __device__ __noinline__ void LoadEphemDictSegPodDev(
     s_seg->weights_off = seg.weights_off;
     s_seg->idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
     s_seg->seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
-    const bool df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                     vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
+    const bool df =
+        tenzza::storage::HasDictFsstSymtable(seg, vn.d_fsst_syms, vn.d_fsst_slens);
     s_seg->is_dict_fsst = df ? 1u : 0u;
-    const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+    const uint64_t fbase = df ? (static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL) : 0ULL;
     s_seg->fsst_syms = df ? (vn.d_fsst_syms + fbase) : nullptr;
     s_seg->fsst_slens = df ? (vn.d_fsst_slens + fbase) : nullptr;
 }
 
 static __device__ __noinline__ uint64_t HashLocalDictEntrySlowDev(const EphemDictSegPod *s_seg,
                                                                   uint32_t code) {
-    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+    const auto sp = tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
         code, s_seg->num_entries, s_seg->empty_code, s_seg->bytes_len, s_seg->idx_buf,
         s_seg->seg_bytes);
     if (sp.is_null) return 0x9E3779B97F4A7C15ULL;
@@ -294,7 +294,7 @@ static __device__ __noinline__ uint64_t HashLocalDictEntrySlowDev(const EphemDic
 
 static __device__ __noinline__ uint64_t HashLocalDictEntrySlowWithClassDev(
     const EphemDictSegPod *s_seg, uint32_t code, uint32_t *sp_cls_out) {
-    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+    const auto sp = tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
         code, s_seg->num_entries, s_seg->empty_code, s_seg->bytes_len, s_seg->idx_buf,
         s_seg->seg_bytes);
     if (sp.is_null) {
@@ -711,7 +711,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
 
 static __device__ __noinline__ uint32_t CountLocalDictEntryCharLenSlowDev(
     const EphemDictSegPod *s_seg, uint32_t code, const uint8_t *s_fsst_lut) {
-    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+    const auto sp = tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
         code, s_seg->num_entries, s_seg->empty_code, s_seg->bytes_len, s_seg->idx_buf,
         s_seg->seg_bytes);
     if (sp.is_null || sp.len == 0u) return 0u;

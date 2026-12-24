@@ -934,12 +934,9 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
                             ? fref.d_ephemeral_seg_dict_base[sidx]
                             : 0xFFFFFFFFu;
                     vn_is_local_dict =
-                        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && fc.vn.num_segs == 1u)
+                        tenzza::storage::IsSingleSegDictFsst(fc.vn.num_segs, seg)
                             ? 2u
-                            : ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                                seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
-                                   ? 1u
-                                   : 0u);
+                            : (tenzza::storage::IsDictSeg(seg) ? 1u : 0u);
                     vn_bit_width = seg.bit_width;
                     vn_valid_kind = seg.valid_kind;
                     vn_num_entries = seg.num_entries;
@@ -1580,7 +1577,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         agg.host_vnative->h_segs.size() == agg.host_vnative->num_segs &&
         agg.host_vnative->total_rows == num_rows) {
         const auto *vn = agg.host_vnative;
-        if (vn->num_segs == 1u && vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+        if (tenzza::storage::IsSingleSegDictFsst(*vn)) {
             const auto &seg0 = vn->h_segs[0];
             if (seg0.valid_kind != TENZZA_VALID_ALL_NULL && seg0.num_entries > 1u) {
                 const uint32_t g = std::min<uint32_t>(
@@ -1599,10 +1596,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         for (uint32_t s = 0u; s < vn->num_segs; ++s) {
             const auto &seg = vn->h_segs[s];
             const bool is_dict_seg =
-                (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-                (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                 (seg.has_symtable == 0u ||
-                  (vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)));
+                tenzza::storage::IsDecodableDictSeg(seg, vn->d_fsst_syms, vn->d_fsst_slens);
             if (!is_dict_seg) {
                 all_ld = false;
                 break;
@@ -1975,11 +1969,11 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
             bool has_any_df = false;
             for (uint32_t s = 0u; s < agg.host_vnative->num_segs; ++s) {
                 const auto &seg = agg.host_vnative->h_segs[s];
-                if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+                if (tenzza::storage::IsFsstFlatSeg(seg)) {
                     has_raw_fsst = true;
                     break;
                 }
-                if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                if (tenzza::storage::IsDictFsstSeg(seg)) {
                     has_any_df = true;
                     df_total_entries += static_cast<uint64_t>(seg.num_entries);
                 }

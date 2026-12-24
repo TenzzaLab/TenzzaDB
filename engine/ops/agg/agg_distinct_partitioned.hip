@@ -1011,8 +1011,8 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
     const bool single_g = (num_groups == 1ULL);
     const bool is_single_unique_df =
         (col.is_flex_varchar == 1u && col.d_flex != nullptr && ad.host_vnative != nullptr &&
-         ad.host_vnative->num_segs == 1u && ad.host_vnative->h_segs.size() == 1u &&
-         ad.host_vnative->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
+         ad.host_vnative->h_segs.size() == 1u &&
+         tenzza::storage::IsSingleSegDictFsst(*ad.host_vnative));
     int mode = -1;
     if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
         mode = 0;
@@ -1065,10 +1065,7 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         for (uint32_t s = 0u; s < vn->num_segs; ++s) {
             const auto &seg = vn->h_segs[s];
             const bool is_dict_seg =
-                (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-                (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                 (seg.has_symtable == 0u ||
-                  (vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)));
+                tenzza::storage::IsDecodableDictSeg(seg, vn->d_fsst_syms, vn->d_fsst_slens);
             if (is_dict_seg) {
                 if (total_ld > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) { ld_ok = false; break; }
                 total_ld += static_cast<uint64_t>(seg.num_entries);

@@ -134,7 +134,7 @@ static __device__ __noinline__ void LoadLocalDictSegMetaDev(
 
 static __device__ __noinline__ uint32_t CheckLocalDictSpecialDev(const A7LocalDictSegSmemPod *s_seg,
                                                                  uint32_t code) {
-    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+    const auto sp = tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
         code, s_seg->num_entries, s_seg->empty_code, s_seg->bytes_len, s_seg->idx_buf,
         s_seg->seg_bytes);
     if (sp.is_null != 0u) return 1u;
@@ -347,7 +347,7 @@ __global__ void A7LocalDictFilterCandidatesKernel(
                     const uint64_t h64 = StreamLoadU64(&d_dict_h64[eid]);
                     bool skip_special = false;
                     if (code == cur_empty_code || h64 == 0xBF58476D1CE4E5B9ULL) {
-                        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+                        const auto sp = tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
                             code, cur_num_entries, cur_empty_code, cur_bytes_len, cur_idx_buf,
                             cur_seg_bytes);
                         if (sp.is_null != 0u || sp.len == 0u) skip_special = true;
@@ -554,13 +554,11 @@ __global__ void A7DictFsstWinKeyMetaKernel(tenzza::storage::internal::VNativeCol
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const auto seg = vn.d_segs[0];
-    const bool is_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                          vn.d_fsst_slens != nullptr);
+    const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+    const bool is_fsst = tenzza::storage::HasDictFsstSlenTable(seg, vn.d_fsst_slens);
     if (is_fsst) {
-        s_len.LoadSingleShot(vn.d_fsst_slens, seg.fsst_seg_id);
+        s_len.LoadSingleShot(vn.d_fsst_slens, sv.fsst_seg_id);
     }
-    const uint32_t *idx = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
-    const uint8_t *seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
     const uint64_t bstride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t b0 = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; b0 < out_groups;
          b0 += bstride) {
@@ -569,19 +567,18 @@ __global__ void A7DictFsstWinKeyMetaKernel(tenzza::storage::internal::VNativeCol
         if (j < out_groups) {
             const uint32_t code = d_win_codes[j];
             uint32_t len = 0u;
-            if (seg.valid_kind != TENZZA_VALID_ALL_NULL && code > 0u && code < seg.num_entries) {
-                if (code == seg.empty_code) {
+            if (!sv.IsNullCode(code)) {
+                if (sv.IsEmptyCode(code)) {
                     vf = 1u;
                 } else {
-                    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                    const auto sp = sv.ReadEntryRaw(code);
                     if (sp.is_null == 0u) {
                         vf = 1u;
                         if (sp.len > 0u && sp.ptr != nullptr) {
                             len = is_fsst ? tenzza::tl::FsstMeasureLen(
-                                                seg_bytes,
-                                                static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len,
-                                                s_len.slen)
+                                                sv.seg_bytes,
+                                                static_cast<uint32_t>(sp.ptr - sv.seg_bytes),
+                                                sp.len, s_len.slen)
                                           : sp.len;
                         }
                     }
@@ -600,13 +597,12 @@ __global__ void A7DictFsstWinKeyCopyKernel(tenzza::storage::internal::VNativeCol
     __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     const uint32_t tid = threadIdx.x;
     const auto seg = vn.d_segs[0];
-    const bool is_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                          vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
+    const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+    const bool is_fsst =
+        tenzza::storage::HasDictFsstSymtable(seg, vn.d_fsst_syms, vn.d_fsst_slens);
     if (is_fsst) {
-        s_fsst.LoadSingleShot(vn.d_fsst_syms, vn.d_fsst_slens, seg.fsst_seg_id);
+        s_fsst.LoadSingleShot(vn.d_fsst_syms, vn.d_fsst_slens, sv.fsst_seg_id);
     }
-    const uint32_t *idx = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
-    const uint8_t *seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t j = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid; j < out_groups;
          j += stride) {
@@ -614,12 +610,12 @@ __global__ void A7DictFsstWinKeyCopyKernel(tenzza::storage::internal::VNativeCol
         const uint32_t len = d_offs[j + 1ULL] - off;
         if (len == 0u) continue;
         const uint32_t code = d_win_codes[j];
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+        const auto sp = sv.ReadEntryRaw(code);
         if (sp.is_null != 0u || sp.len == 0u || sp.ptr == nullptr) continue;
         if (is_fsst) {
-            (void)tenzza::tl::FsstDecompressTo(seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes),
-                                               sp.len, s_fsst.sym, s_fsst.slen, d_dst_bytes, off);
+            (void)tenzza::tl::FsstDecompressTo(sv.seg_bytes,
+                                               static_cast<uint32_t>(sp.ptr - sv.seg_bytes), sp.len,
+                                               s_fsst.sym, s_fsst.slen, d_dst_bytes, off);
         } else {
             uint8_t *dp = d_dst_bytes + off;
             for (uint32_t b = 0u; b < len; ++b) dp[b] = sp.ptr[b];
@@ -692,8 +688,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
         for (uint32_t k = 0u; k < ctx.keys.num_keys && ld_eligible; ++k) {
             const auto *vn = ctx.key_host_vnative[k];
             const bool single_df =
-                (vn != nullptr && vn->num_segs == 1u && vn->h_segs.size() == 1u &&
-                 vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
+                (vn != nullptr && vn->h_segs.size() == 1u &&
+                 tenzza::storage::IsSingleSegDictFsst(*vn) &&
                  vn->h_segs[0].num_entries > 0u && vn->d_local_weights != nullptr &&
                  vn->total_rows == ctx.row_count && vn->total_rows <= 0xFFFFFFFEULL &&
                  static_cast<uint64_t>(vn->h_segs[0].row_count) == vn->total_rows);
@@ -717,10 +713,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                 uint64_t sum_rows = 0ULL;
                 for (uint32_t s = 0u; s < vn->num_segs; ++s) {
                     const auto &seg = vn->h_segs[s];
-                    if ((seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT &&
-                         !(seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                           seg.has_symtable != 0u && vn->d_fsst_syms != nullptr &&
-                           vn->d_fsst_slens != nullptr)) ||
+                    if (!tenzza::storage::IsStrictDictSeg(seg, vn->d_fsst_syms,
+                                                          vn->d_fsst_slens) ||
                         seg.num_entries == 0u) {
                         ld_eligible = false;
                         break;

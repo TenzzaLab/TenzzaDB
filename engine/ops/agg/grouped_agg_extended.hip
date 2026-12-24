@@ -1565,8 +1565,7 @@ void PrepareEphemeralKeyLocalDictHashes(
         if (!vn || vn->num_segs == 0u || vn->h_segs.size() < vn->num_segs) continue;
         // Single-segment DICT_FSST has globally unique 1-to-1 integer codes, so SplitMix64(code)
         // hashes with zero ephemeral table memory; still record key_host_vnative for A7 Top-K.
-        if (vn->num_segs == 1u &&
-            vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+        if (tenzza::storage::IsSingleSegDictFsst(*vn)) {
             ctx.key_host_vnative[k] = vn;
             continue;
         }
@@ -1603,9 +1602,7 @@ void PrepareEphemeralKeyLocalDictHashes(
         uint64_t total_entries = 0ULL;
         for (uint32_t s = 0u; s < vn->num_segs; ++s) {
             const auto &seg = vn->h_segs[s];
-            if ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                 (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                  vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)) &&
+            if (tenzza::storage::IsStrictDictSeg(seg, vn->d_fsst_syms, vn->d_fsst_slens) &&
                 seg.num_entries > 0u) {
                 if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
                     total_entries = 0ULL;

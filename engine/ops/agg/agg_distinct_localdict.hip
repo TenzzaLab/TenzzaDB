@@ -172,8 +172,8 @@ __global__ void DistinctDedupLocalDictActiveKernel(
             cur_bytes_len = seg.bytes_len;
             cur_idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
             cur_seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
-            cur_is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                         vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
+            cur_is_df =
+                tenzza::storage::HasDictFsstSymtable(seg, vn.d_fsst_syms, vn.d_fsst_slens);
             if (cur_is_df) {
                 const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
                 cur_sym = vn.d_fsst_syms + fbase;
@@ -186,11 +186,11 @@ __global__ void DistinctDedupLocalDictActiveKernel(
         const uint32_t code = eid - cur_base;
         if (code == 0u || code >= cur_num_entries) continue;
 
-        auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, cur_num_entries, cur_empty_code, cur_bytes_len, cur_idx_buf, cur_seg_bytes);
+        auto sp = tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
+            code, cur_num_entries, cur_empty_code, cur_bytes_len, cur_idx_buf, cur_seg_bytes,
+            cur_is_df);
         if (sp.is_null != 0u) continue;
-        const bool is_fsst = cur_is_df && (sp.len > 0u);
-        if (is_fsst) sp.is_fsst = 1u;
+        const bool is_fsst = (sp.is_fsst != 0u);
         const uint32_t dlen =
             is_fsst ? tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, cur_slen) : sp.len;
         if (dlen == 0u) {
@@ -582,8 +582,7 @@ struct LdPartSegCur {
             idx = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
             bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
             eph_base = (d_eph_h64 != nullptr && s < eph_num_segs) ? d_eph_seg_base[s] : 0xFFFFFFFFu;
-            is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                     vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
+            is_df = tenzza::storage::HasDictFsstSymtable(seg, vn.d_fsst_syms, vn.d_fsst_slens);
             if (is_df) {
                 const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
                 sym = vn.d_fsst_syms + fbase;
@@ -597,10 +596,11 @@ struct LdPartSegCur {
         if (code == 0u || code >= num) return false;
         if (code == empty) { is_empty_out = true; return true; }
         if (eph_base != 0xFFFFFFFFu && !need_len) { h64_out = d_eph_h64[eph_base + code]; return true; }
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(code, num, empty, blen, idx, bytes);
+        const auto sp = tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
+            code, num, empty, blen, idx, bytes, is_df);
         if (sp.is_null != 0u) return false;
         if (sp.len == 0u) { is_empty_out = true; return true; }
-        if (is_df) {
+        if (sp.is_fsst != 0u) {
             const uint32_t dlen = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, slen);
             if (dlen == 0u) { is_empty_out = true; return true; }
             len_out = dlen;
@@ -789,10 +789,7 @@ __global__ void LdNonLdPartHistScatterKernel(
         if (seg_idx == 0xFFFFFFFFu) continue;
         const auto &seg_cur = vn.d_segs[seg_idx];
         const bool is_dict_seg =
-            (seg_cur.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-            (seg_cur.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-             (seg_cur.has_symtable == 0u ||
-              (vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr)));
+            tenzza::storage::IsDecodableDictSeg(seg_cur, vn.d_fsst_syms, vn.d_fsst_slens);
         if (is_dict_seg) continue;
         const uint64_t *sym = nullptr; const uint8_t *slen = nullptr;
         const auto sp = tenzza::storage::internal::ReadVNativeSegRowDev(vn, seg_idx, r_in_seg, sym, slen);
@@ -1111,8 +1108,7 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
     }
 
     const auto *vn = agg.host_vnative;
-    const bool is_single_unique_df =
-        (vn->num_segs == 1u && vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
+    const bool is_single_unique_df = tenzza::storage::IsSingleSegDictFsst(*vn);
     uint64_t total_entries = 0ULL;
     uint64_t non_ld_rows = 0ULL;
     std::vector<uint32_t> h_ld_prefix;
@@ -1122,10 +1118,7 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
     for (uint32_t s = 0u; s < vn->num_segs; ++s) {
         const auto &seg = vn->h_segs[s];
         const bool is_dict_seg =
-            (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-             (seg.has_symtable == 0u ||
-              (vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)));
+            tenzza::storage::IsDecodableDictSeg(seg, vn->d_fsst_syms, vn->d_fsst_slens);
         if (is_dict_seg || is_single_unique_df) {
             if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
                 return TENZZA_AGG_OK;

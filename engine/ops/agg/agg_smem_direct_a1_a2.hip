@@ -1205,8 +1205,7 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
                 ctx.row_count == 0ULL) {
                 continue;
             }
-            if (vn->num_segs == 1u &&
-                vn->h_segs[0].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+            if (tenzza::storage::IsSingleSegDictFsst(*vn)) {
                 want_hash = false;
                 if (!want_len) continue;
             }
@@ -1237,19 +1236,11 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
                         }
                     }
                     if (only_ld_distinct) {
-                        bool all_ld = true;
-                        uint64_t ld_entries_sum = 0ULL;
-                        uint64_t non_ld_rows_sum = 0ULL;
-                        for (uint32_t s = 0u; s < vn->num_segs; ++s) {
-                            const auto &seg = vn->h_segs[s];
-                            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                                seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                                ld_entries_sum += static_cast<uint64_t>(seg.num_entries);
-                            } else {
-                                all_ld = false;
-                                non_ld_rows_sum += static_cast<uint64_t>(seg.row_count);
-                            }
-                        }
+                        const auto elig =
+                            tenzza::storage::CheckVNativeDictEligibility(*vn, true);
+                        const bool all_ld = elig.all_segs_dict;
+                        const uint64_t ld_entries_sum = elig.total_dict_entries;
+                        const uint64_t non_ld_rows_sum = elig.non_dict_rows;
                         const bool tier0_direct =
                             all_ld && plan->num_keys == 0u &&
                             plan->d_global_filter_bitmask_or_null == nullptr &&
@@ -1332,9 +1323,7 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
                 h_ld_prefix.push_back(0u);
                 for (uint32_t s = 0u; s < vn->num_segs; ++s) {
                     const auto &seg = vn->h_segs[s];
-                    if ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                         (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                          vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)) &&
+                    if (tenzza::storage::IsStrictDictSeg(seg, vn->d_fsst_syms, vn->d_fsst_slens) &&
                         seg.num_entries > 0u) {
                         if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
                             total_entries = 0ULL;
@@ -1361,9 +1350,7 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
             } else {
                 for (uint32_t s = 0u; s < vn->num_segs; ++s) {
                     const auto &seg = vn->h_segs[s];
-                    if ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                         (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                          vn->d_fsst_syms != nullptr && vn->d_fsst_slens != nullptr)) &&
+                    if (tenzza::storage::IsStrictDictSeg(seg, vn->d_fsst_syms, vn->d_fsst_slens) &&
                         seg.num_entries > 0u) {
                         sum_ld_rows += static_cast<uint64_t>(seg.row_count);
                     }

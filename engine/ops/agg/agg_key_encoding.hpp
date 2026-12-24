@@ -723,13 +723,8 @@ __device__ inline bool ReloadVNativeSegSlotDev(const GaggFlexVarcharRef &fref,
                      fref.d_ephemeral_seg_dict_base != nullptr && sidx < fref.ephemeral_num_segs)
                         ? fref.d_ephemeral_seg_dict_base[sidx]
                         : 0xFFFFFFFFu;
-    const uint8_t is_ld =
-        (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-         seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
-            ? 1u
-            : 0u;
-    const uint8_t is_udf =
-        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && fc.vn.num_segs == 1u) ? 1u : 0u;
+    const uint8_t is_ld = tenzza::storage::IsDictSeg(seg) ? 1u : 0u;
+    const uint8_t is_udf = tenzza::storage::IsSingleSegDictFsst(fc.vn.num_segs, seg) ? 1u : 0u;
     slot.SetSegFlags(seg.bit_width, seg.valid_kind, is_ld, is_udf);
     slot.num_entries = seg.num_entries;
     slot.packed = fc.vn.d_packed ? (fc.vn.d_packed + seg.packed_off) : nullptr;

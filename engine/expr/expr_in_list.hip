@@ -21,6 +21,7 @@
 #include "runtime/prim_compat.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
+#include "storage/vnative_dict_view.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -222,8 +223,7 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                 uint64_t total_ents = 0ULL;
                 bool all_ld = true;
                 for (const auto &seg : entry->vnative->h_segs) {
-                    if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT &&
-                        seg.encoding != TENZZA_VNATIVE_SEG_DICT_FSST) {
+                    if (!tenzza::storage::IsDictSeg(seg)) {
                         all_ld = false;
                         break;
                     }
@@ -639,19 +639,15 @@ __global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesInListKernel(
                 if (d_seg_entry_base[mid] <= eid) lo = mid;
                 else hi = mid;
             }
-            const tenzza::storage::internal::VarcharNativeSegDesc seg = flex.vn.d_segs[lo];
+            const auto &seg = flex.vn.d_segs[lo];
             const uint32_t code = eid - d_seg_entry_base[lo];
-            sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-                code, seg.num_entries, seg.empty_code, seg.bytes_len,
-                flex.vn.d_idx ? (flex.vn.d_idx + seg.idx_off) : nullptr,
-                flex.vn.d_bytes ? (flex.vn.d_bytes + seg.bytes_off) : nullptr);
-            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && sp.is_null == 0u &&
-                sp.len > 0u && seg.has_symtable != 0u &&
-                flex.vn.d_fsst_syms != nullptr && flex.vn.d_fsst_slens != nullptr) {
-                const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-                sym = flex.vn.d_fsst_syms + fbase;
-                slen = flex.vn.d_fsst_slens + fbase;
-                sp.is_fsst = 1u;
+            const auto sv = tenzza::storage::VNativeDictSegView::FromColView(flex.vn, seg);
+            sp = sv.ReadEntryRaw(code);
+            if (sp.is_fsst != 0u && sv.HasGlobalFsstTables()) {
+                sym = sv.fsst_syms;
+                slen = sv.fsst_slens;
+            } else {
+                sp.is_fsst = 0u;
             }
         }
         if (sp.is_null != 0u) {

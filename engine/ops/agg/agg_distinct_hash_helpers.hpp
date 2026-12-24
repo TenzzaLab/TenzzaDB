@@ -338,8 +338,7 @@ __device__ inline bool FastDistVarcharRowsEqual(const GaggDeviceCol &col, uint32
             seg_b = tenzza::storage::internal::FindVNativeSegDev(vn, abs_b, rb);
             if (seg_b == 0xFFFFFFFFu) return false;
         }
-        if (seg_a == seg_b && (sa_desc.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                               sa_desc.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)) {
+        if (seg_a == seg_b && tenzza::storage::IsDictSeg(sa_desc)) {
             uint32_t ca = 0u;
             uint32_t cb = 0u;
             bool na = false;
@@ -349,7 +348,7 @@ __device__ inline bool FastDistVarcharRowsEqual(const GaggDeviceCol &col, uint32
                 if (na != nb) return false;
                 if (na || ca == cb) return true;
                 if (IsSingleSegUniqueDictFsstDev(vn, seg_a)) return false;
-                if (sa_desc.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                if (tenzza::storage::IsLocalDictSeg(sa_desc)) {
                     const auto sp_a = ReadVNativeLocalDictSpanByCode(vn, seg_a, ca);
                     const auto sp_b = ReadVNativeLocalDictSpanByCode(vn, seg_b, cb);
                     if (sp_a.len != sp_b.len) return false;

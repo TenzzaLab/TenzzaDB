@@ -11,6 +11,7 @@
 #include "runtime/scratch_arena_pool.hpp"
 #include "storage/block_fsst_sym_cache.hpp"
 #include "storage/column_store_internal.hpp"
+#include "storage/vnative_dict_view.hpp"
 #include "runtime/gpu_compat.hpp"
 
 #include <cstdint>
@@ -180,41 +181,27 @@ __device__ __forceinline__ RawOrFsstSpan ReadColSpanDev(
         }
     }
 
-    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-        seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-        const uint8_t *packed = col.d_packed ? (col.d_packed + seg.packed_off) : nullptr;
-        uint32_t code = 0u;
-        if (packed != nullptr && seg.bit_width > 0u) {
-            code = (seg.bit_width == 32u)
-                       ? tenzza::tl::ReadU32Unaligned(packed + static_cast<uint64_t>(lr) * 4ULL)
-                       : tenzza::tl::UnpackBitpackedU32(packed, lr, seg.bit_width);
-        }
-        const uint32_t *idx_buf = col.d_idx ? (col.d_idx + seg.idx_off) : nullptr;
-        const uint8_t *seg_bytes = col.d_bytes ? (col.d_bytes + seg.bytes_off) : nullptr;
-        const tenzza::tl::VarcharNativeRowSpan sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+    if (tenzza::storage::IsDictSeg(seg)) {
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, col.d_packed, col.d_idx, col.d_bytes, nullptr, nullptr, col.d_fsst_syms,
+            col.d_fsst_slens);
+        const uint32_t code = (sv.packed != nullptr) ? sv.ReadCodeUnchecked(lr) : 0u;
+        const tenzza::tl::VarcharNativeRowSpan sp = sv.ReadEntryRaw(code);
         if (sp.is_null != 0u) {
             out.is_null = 1u;
             return out;
         }
         out.ptr = sp.ptr;
         out.len = sp.len;
-        if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-            sp.len > 0u && sp.ptr != nullptr) {
+        if (sp.is_fsst != 0u && sp.len > 0u && sp.ptr != nullptr) {
             out.is_fsst = 1u;
-            if (smem_fsst_active != 0u) {
-                out.fsst_syms = s_syms;
-                out.fsst_slens = s_slens;
-            } else {
-                const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                out.fsst_syms = col.d_fsst_syms + fbase;
-                out.fsst_slens = col.d_fsst_slens + fbase;
-            }
+            out.fsst_syms = (smem_fsst_active != 0u) ? s_syms : sv.fsst_syms;
+            out.fsst_slens = (smem_fsst_active != 0u) ? s_slens : sv.fsst_slens;
         }
         return out;
     }
 
-    if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+    if (tenzza::storage::IsFsstFlatSeg(seg)) {
         if (seg.has_symtable != 0u && col.d_fsst_coffs != nullptr && col.d_fsst_clens != nullptr &&
             col.d_bytes != nullptr) {
             const uint32_t clen = col.d_fsst_clens[seg.fsst_row_off + static_cast<uint64_t>(lr)];
@@ -240,7 +227,7 @@ __device__ __forceinline__ RawOrFsstSpan ReadColSpanDev(
     const uint32_t *idx_buf = col.d_idx ? (col.d_idx + seg.idx_off) : nullptr;
     const uint8_t *seg_bytes = col.d_bytes ? (col.d_bytes + seg.bytes_off) : nullptr;
     if (!idx_buf) return out;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK) {
+    if (tenzza::storage::IsUncompInblockSeg(seg)) {
         const uint32_t end_off = idx_buf[lr];
         const uint32_t prev_off = (lr > 0u) ? idx_buf[lr - 1u] : 0u;
         const uint32_t len = (end_off >= prev_off) ? (end_off - prev_off) : 0u;
@@ -250,7 +237,7 @@ __device__ __forceinline__ RawOrFsstSpan ReadColSpanDev(
                       : nullptr;
         return out;
     }
-    // TENZZA_VNATIVE_SEG_FALLBACK_FLAT
+    // Fallback-flat segment (IsFallbackFlatSeg)
     const uint32_t b0 = idx_buf[lr];
     const uint32_t b1 = idx_buf[lr + 1u];
     const uint32_t len = (b1 >= b0) ? (b1 - b0) : 0u;
@@ -429,10 +416,8 @@ __global__ void EvalFastCmp2VarcharKernel(
                 const VarcharNativeSegDesc &sd = col0.d_segs[s0];
                 if (last_r < sd.row_start + static_cast<uint64_t>(sd.row_count)) {
                     s_uni_seg0 = s0;
-                    if ((sd.encoding == TENZZA_VNATIVE_SEG_DICT_FSST ||
-                         sd.encoding == TENZZA_VNATIVE_SEG_FSST) &&
-                        sd.has_symtable != 0u && col0.d_fsst_syms != nullptr &&
-                        col0.d_fsst_slens != nullptr) {
+                    if (tenzza::storage::HasFsstSymtable(sd, col0.d_fsst_syms,
+                                                         col0.d_fsst_slens)) {
                         s_use_smem0 = 1u;
                     }
                 }
@@ -443,10 +428,8 @@ __global__ void EvalFastCmp2VarcharKernel(
                 const VarcharNativeSegDesc &sd = col1.d_segs[s1];
                 if (last_r < sd.row_start + static_cast<uint64_t>(sd.row_count)) {
                     s_uni_seg1 = s1;
-                    if ((sd.encoding == TENZZA_VNATIVE_SEG_DICT_FSST ||
-                         sd.encoding == TENZZA_VNATIVE_SEG_FSST) &&
-                        sd.has_symtable != 0u && col1.d_fsst_syms != nullptr &&
-                        col1.d_fsst_slens != nullptr) {
+                    if (tenzza::storage::HasFsstSymtable(sd, col1.d_fsst_syms,
+                                                         col1.d_fsst_slens)) {
                         s_use_smem1 = 1u;
                     }
                 }
