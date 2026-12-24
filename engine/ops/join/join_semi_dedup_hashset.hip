@@ -17,6 +17,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -194,25 +195,8 @@ inline bool ZeroAsync(T *dst, size_t cnt, hipStream_t st) {
     return cnt == 0u || !HipFail(hipMemsetAsync(dst, 0, cnt * sizeof(T), st));
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t s) {
-        return !HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming)) &&
-               !HipFail(hipEventRecord(ev, nullptr)) && !HipFail(hipStreamWaitEvent(s, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev) (void)hipEventDestroy(ev);
-    }
-};
-
-struct StreamSyncGuard {
-    hipStream_t s = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t st) : s(st) {}
-    ~StreamSyncGuard() {
-        if (dirty && s) (void)hipStreamSynchronize(s);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
 
 struct BumpAlloc {
     uint8_t *base = nullptr;

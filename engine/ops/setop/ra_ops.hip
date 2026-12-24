@@ -12,6 +12,7 @@
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/device_table.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "ops/window/window_bounded_common.hpp"
 #include "ops/setop/ra_hash_setop.hpp"
 
@@ -394,17 +395,7 @@ inline int32_t ValidateDevice(int32_t device_id) {
     return HipFail(hipSetDevice(device_id)) ? TENZZA_WIN_ERR_INVALID_ARG : TENZZA_WIN_OK;
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
 
 struct BumpAlloc {
     uint8_t *base = nullptr;
@@ -422,13 +413,6 @@ struct BumpAlloc {
     T *Alloc(size_t count) {
         size_t bytes = 0u;
         return MulOverflow(count, sizeof(T), &bytes) ? nullptr : static_cast<T *>(AllocBytes(bytes));
-    }
-};
-
-struct ScopedDeviceRaw {
-    void *ptr = nullptr;
-    ~ScopedDeviceRaw() {
-        if (ptr != nullptr) (void)hipFree(ptr);
     }
 };
 
@@ -465,19 +449,12 @@ inline RaDeviceCol MakeDeviceCol(const TenzzaColumnView &v) {
 }
 
 struct OwnedFlatGuard {
-    std::vector<TenzzaColumnView> views;
+    std::vector<tenzza::runtime::StreamScopedDeviceBuf> owned_bufs;
     int32_t device_id = 0;
     explicit OwnedFlatGuard(int32_t dev) : device_id(dev) {}
     OwnedFlatGuard(const OwnedFlatGuard &) = delete;
     OwnedFlatGuard &operator=(const OwnedFlatGuard &) = delete;
-    ~OwnedFlatGuard() {
-        for (auto &v : views) {
-            if (v.d_data) (void)tenzza_device_free(v.d_data, device_id);
-            if (v.d_offs) (void)tenzza_device_free(v.d_offs, device_id);
-            if (v.d_lens) (void)tenzza_device_free(v.d_lens, device_id);
-            if (v.d_valid_bits) (void)tenzza_device_free(v.d_valid_bits, device_id);
-        }
-    }
+    ~OwnedFlatGuard() = default;
     int32_t MaterializeView(const TenzzaColumnView &src, TenzzaColumnView &dst,
                             int32_t err_invalid, int32_t err_alloc) {
         if (src.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
@@ -496,7 +473,16 @@ struct OwnedFlatGuard {
         if (mrc != TENZZA_EXPR_OK) {
             return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? err_alloc : err_invalid;
         }
-        views.push_back(flat_v);
+        auto b_data = tenzza::runtime::StreamScopedDeviceBuf::Adopt(flat_v.d_data, device_id);
+        auto b_offs = tenzza::runtime::StreamScopedDeviceBuf::Adopt(flat_v.d_offs, device_id);
+        auto b_lens = tenzza::runtime::StreamScopedDeviceBuf::Adopt(flat_v.d_lens, device_id);
+        auto b_valid =
+            tenzza::runtime::StreamScopedDeviceBuf::Adopt(flat_v.d_valid_bits, device_id);
+        owned_bufs.reserve(owned_bufs.size() + 4u);
+        if (b_data) owned_bufs.push_back(std::move(b_data));
+        if (b_offs) owned_bufs.push_back(std::move(b_offs));
+        if (b_lens) owned_bufs.push_back(std::move(b_lens));
+        if (b_valid) owned_bufs.push_back(std::move(b_valid));
         dst = flat_v;
         return 0;
     }
@@ -1963,8 +1949,8 @@ extern "C" int32_t tenzza_ra_filter_project(const TenzzaTableDesc *input_table,
     // Keep zero ExecSlotLease held across nested C ABI calls (lock-order invariant).
     const size_t flags_bytes = AlignUp(static_cast<size_t>(n));
     const size_t valid_bytes = AlignUp(static_cast<size_t>(NumBitmaskWords(n)) * sizeof(uint64_t));
-    ScopedDeviceRaw pred_buf;
-    if (HipFail(hipMalloc(&pred_buf.ptr, flags_bytes + valid_bytes))) {
+    tenzza::runtime::StreamScopedDeviceBuf pred_buf(device_id, nullptr);
+    if (!pred_buf.Alloc(static_cast<uint64_t>(flags_bytes + valid_bytes))) {
         return TENZZA_SETOP_ERR_DEVICE_ALLOC;
     }
     auto *d_pred_flags = static_cast<uint8_t *>(pred_buf.ptr);

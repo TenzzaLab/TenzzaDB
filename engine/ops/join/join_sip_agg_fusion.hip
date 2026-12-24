@@ -13,6 +13,7 @@
 #include "ops/join/join_key_codec.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 
 #include <algorithm>
@@ -63,26 +64,8 @@ __host__ __device__ inline bool IsSignedIntDType(int32_t dt) {
     return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64;
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        return !HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming)) &&
-               !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
-
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t st) : stream(st) {}
-    ~StreamSyncGuard() {
-        if (dirty && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
 
 struct BumpAlloc {
     uint8_t *base = nullptr;

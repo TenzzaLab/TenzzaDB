@@ -10,6 +10,7 @@
 #include "runtime/cancellation.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/gpu_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 
 #include <algorithm>
@@ -101,47 +102,7 @@ inline uint32_t FixedScalarWidth(int32_t dt) {
     }
 }
 
-struct ScopedDevBuf {
-    void *ptr = nullptr;
-    int32_t device_id = 0;
-
-    explicit ScopedDevBuf(int32_t dev = 0) : device_id(dev) {}
-    ScopedDevBuf(const ScopedDevBuf &) = delete;
-    ScopedDevBuf &operator=(const ScopedDevBuf &) = delete;
-    ScopedDevBuf(ScopedDevBuf &&o) noexcept : ptr(o.ptr), device_id(o.device_id) {
-        o.ptr = nullptr;
-    }
-    ScopedDevBuf &operator=(ScopedDevBuf &&o) noexcept {
-        if (this != &o) {
-            Reset();
-            ptr = o.ptr;
-            device_id = o.device_id;
-            o.ptr = nullptr;
-        }
-        return *this;
-    }
-    bool Alloc(uint64_t bytes) {
-        Reset();
-        if (bytes == 0ULL) return true;
-        return tenzza_device_alloc(bytes, &ptr, device_id) == TENZZA_PRIM_OK && ptr != nullptr;
-    }
-    void Reset() {
-        if (ptr != nullptr) {
-            (void)tenzza_device_free(ptr, device_id);
-            ptr = nullptr;
-        }
-    }
-    void *Release() {
-        void *out = ptr;
-        ptr = nullptr;
-        return out;
-    }
-    template <typename T>
-    T *As() const {
-        return static_cast<T *>(ptr);
-    }
-    ~ScopedDevBuf() { Reset(); }
-};
+using ScopedDevBuf = tenzza::runtime::StreamScopedDeviceBuf;
 
 struct OwnedColView {
     TenzzaColumnView view{};

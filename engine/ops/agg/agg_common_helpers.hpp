@@ -162,96 +162,8 @@ inline int32_t ValidateDevice(int32_t device_id) {
 // RAII Stream Fence, Bounded Scratch Tracker, & Device/Host Guards
 // ---------------------------------------------------------------------------
 
-struct GaggFenceEventPool {
-    static constexpr size_t kMaxCachedEvents = 64u;
-    std::mutex mu;
-    std::vector<hipEvent_t> free_events;
-};
-
-inline GaggFenceEventPool &FenceEventPool() {
-    static auto *pool = new GaggFenceEventPool();
-    return *pool;
-}
-
-inline hipEvent_t AcquireFenceEvent(int dev_id) {
-    if (dev_id == 0) {
-        auto &pool = FenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (!pool.free_events.empty()) {
-            hipEvent_t ev = pool.free_events.back();
-            pool.free_events.pop_back();
-            return ev;
-        }
-    }
-    hipEvent_t ev = nullptr;
-    if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return nullptr;
-    return ev;
-}
-
-inline void ReleaseFenceEvent(hipEvent_t ev, int dev_id) {
-    if (ev == nullptr) return;
-    if (dev_id == 0 && hipEventQuery(ev) == hipSuccess) {
-        auto &pool = FenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (pool.free_events.size() < GaggFenceEventPool::kMaxCachedEvents) {
-            pool.free_events.push_back(ev);
-            return;
-        }
-    } else {
-        (void)hipGetLastError();
-    }
-    (void)hipEventDestroy(ev);
-}
-
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    hipEvent_t ev_extra = nullptr;
-    int dev_id = -1;
-    bool Wait(hipStream_t stream, hipStream_t extra_src = nullptr) {
-        int cur = -1;
-        if (hipGetDevice(&cur) == hipSuccess) dev_id = cur;
-        ev = AcquireFenceEvent(dev_id);
-        if (ev == nullptr) return false;
-        if (HipFail(hipEventRecord(ev, nullptr)) ||
-            HipFail(hipStreamWaitEvent(stream, ev, 0u))) {
-            return false;
-        }
-        if (extra_src != nullptr && extra_src != stream) {
-            ev_extra = AcquireFenceEvent(dev_id);
-            if (ev_extra == nullptr) return false;
-            if (HipFail(hipEventRecord(ev_extra, extra_src)) ||
-                HipFail(hipStreamWaitEvent(stream, ev_extra, 0u))) {
-                return false;
-            }
-        }
-        return true;
-    }
-    ~DefaultStreamFence() {
-        if (ev_extra != nullptr) {
-            ReleaseFenceEvent(ev_extra, dev_id);
-            ev_extra = nullptr;
-        }
-        if (ev != nullptr) {
-            ReleaseFenceEvent(ev, dev_id);
-            ev = nullptr;
-        }
-    }
-};
-
-// RAII safety guard: ensures async device work on `stream` completes before earlier-constructed
-// DeviceBufs in the same scope are freed on any early return path.
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool active = false;
-    void Arm(hipStream_t s) {
-        stream = s;
-        active = true;
-    }
-    void Disarm() { active = false; }
-    ~StreamSyncGuard() {
-        if (active && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
 
 struct ScratchBudgetTracker {
     uint64_t budget_bytes = 0ULL; // 0 = unbounded
@@ -331,60 +243,57 @@ inline uint64_t CachedDeviceL2CacheBytes(int32_t device_id = -1) {
     return l2b;
 }
 
-struct DeviceBuf {
-    void *ptr = nullptr;
+struct DeviceBuf : private tenzza::runtime::StreamScopedDeviceBuf {
+    using Base = tenzza::runtime::StreamScopedDeviceBuf;
+    using Base::ptr;
+    using Base::stream;
+    using Base::stream_bound;
+    using Base::As;
+    using Base::MarkSynced;
+    using Base::operator bool;
+
     size_t bytes = 0u;
     int32_t device_id = 0;
     ScratchBudgetTracker *tracker = nullptr;
-    hipStream_t bound_stream = nullptr;
-    bool stream_bound = false;
 
-    DeviceBuf() = default;
-    explicit DeviceBuf(hipStream_t s) noexcept : bound_stream(s), stream_bound(true) {}
+    DeviceBuf() noexcept = default;
+    explicit DeviceBuf(hipStream_t s) noexcept : Base(0, s) {}
     DeviceBuf(const DeviceBuf &) = delete;
     DeviceBuf &operator=(const DeviceBuf &) = delete;
+
     DeviceBuf(DeviceBuf &&o) noexcept
-        : ptr(o.ptr),
+        : Base(std::move(o)),
           bytes(o.bytes),
           device_id(o.device_id),
-          tracker(o.tracker),
-          bound_stream(o.bound_stream),
-          stream_bound(o.stream_bound) {
-        o.ptr = nullptr;
+          tracker(o.tracker) {
+        dev = device_id;
         o.bytes = 0u;
         o.device_id = 0;
         o.tracker = nullptr;
-        o.bound_stream = nullptr;
-        o.stream_bound = false;
     }
+
     DeviceBuf &operator=(DeviceBuf &&o) noexcept {
         if (this != &o) {
             Reset();
-            ptr = o.ptr;
+            Base::operator=(std::move(o));
             bytes = o.bytes;
             device_id = o.device_id;
             tracker = o.tracker;
-            bound_stream = o.bound_stream;
-            stream_bound = o.stream_bound;
-            o.ptr = nullptr;
+            dev = device_id;
             o.bytes = 0u;
             o.device_id = 0;
             o.tracker = nullptr;
-            o.bound_stream = nullptr;
-            o.stream_bound = false;
         }
         return *this;
     }
-    ~DeviceBuf() { Reset(); }
+
+    ~DeviceBuf() noexcept { Reset(); }
 
     // Rebinds stream association, syncing the old stream first if a live buffer
     // is currently bound to a different stream.
     void BindStream(hipStream_t s) noexcept {
-        if (ptr != nullptr && stream_bound && bound_stream != s) {
-            tenzza::runtime::SyncStreamOnDevice(device_id, bound_stream);
-        }
-        bound_stream = s;
-        stream_bound = true;
+        dev = device_id;
+        Base::BindStream(s);
     }
 
     bool Alloc(size_t nbytes, ScratchBudgetTracker *trk = nullptr) {
@@ -394,13 +303,12 @@ struct DeviceBuf {
         int cur_dev = 0;
         if (HipFail(hipGetDevice(&cur_dev)) || cur_dev < 0) cur_dev = 0;
         const int32_t dev_id = static_cast<int32_t>(cur_dev);
-        void *p = nullptr;
-        if (tenzza_device_alloc(static_cast<uint64_t>(req), &p, dev_id) != TENZZA_PRIM_OK ||
-            p == nullptr) {
+        const bool ok = stream_bound ? Base::Alloc(static_cast<uint64_t>(req), dev_id, stream)
+                                     : Base::Alloc(static_cast<uint64_t>(req), dev_id);
+        if (!ok) {
             if (trk) trk->Release(static_cast<uint64_t>(req));
             return false;
         }
-        ptr = p;
         bytes = req;
         device_id = dev_id;
         tracker = trk;
@@ -409,33 +317,19 @@ struct DeviceBuf {
 
     bool Alloc(size_t nbytes, ScratchBudgetTracker *trk, hipStream_t s) {
         Reset();
-        bound_stream = s;
-        stream_bound = true;
+        Base::BindStream(s);
         return Alloc(nbytes, trk);
     }
 
     void Reset() noexcept {
-        if (ptr != nullptr) {
-            void *p = ptr;
-            const int32_t dev = device_id;
-            ptr = nullptr;
-            if (stream_bound) {
-                (void)tenzza::runtime::DeviceFreeOnStream(p, dev, bound_stream);
-            } else {
-                (void)tenzza_device_free(p, dev);
-            }
-        }
+        dev = device_id;
+        Base::Reset();
         if (tracker != nullptr && bytes > 0u) {
             tracker->Release(static_cast<uint64_t>(bytes));
         }
         bytes = 0u;
         device_id = 0;
         tracker = nullptr;
-    }
-
-    template <typename T>
-    T *As() const {
-        return static_cast<T *>(ptr);
     }
 };
 
@@ -648,6 +542,7 @@ inline bool SyncStream(hipStream_t stream) {
 inline bool SyncAndReset(hipStream_t stream, DeviceBuf &buf) {
     if (!buf.ptr) return true;
     if (!SyncStream(stream)) return false;
+    if (buf.stream_bound && buf.stream == stream) buf.MarkSynced();
     buf.Reset();
     return true;
 }

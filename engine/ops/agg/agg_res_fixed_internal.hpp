@@ -3,6 +3,7 @@
 // resident GPU grouped fixed multi-agg (split from tenzza_gpu_grouped_multi_agg.hip).
 #pragma once
 
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 #include "tenzza_agg_api.h"
 
@@ -34,36 +35,28 @@ __device__ __forceinline__ T MaAtomicLoadRelaxedAgent(const T *ptr) {
 // ============================================================================
 // 0. Portable RAII Temporary Device Buffer (Zero VRAM Leaks)
 // ============================================================================
-struct ScopedDevBuf {
-    void *ptr = nullptr;
-    hipStream_t stream = nullptr;
+struct ResFixedDevBufAdapter : private tenzza::runtime::StreamScopedDeviceBuf {
+    using Base = tenzza::runtime::StreamScopedDeviceBuf;
+    using Base::ptr;
+    using Base::Reset;
 
-    ScopedDevBuf() = default;
-    ScopedDevBuf(const ScopedDevBuf &) = delete;
-    ScopedDevBuf &operator=(const ScopedDevBuf &) = delete;
+    ResFixedDevBufAdapter() noexcept = default;
+    ResFixedDevBufAdapter(const ResFixedDevBufAdapter &) = delete;
+    ResFixedDevBufAdapter &operator=(const ResFixedDevBufAdapter &) = delete;
+    ~ResFixedDevBufAdapter() = default;
 
     bool Alloc(size_t bytes, hipStream_t s) {
         Reset();
-        stream = s;
         if (bytes == 0u) return true;
-        if (hipMalloc(&ptr, bytes) != hipSuccess) {
+        int cur = 0;
+        if (hipGetDevice(&cur) != hipSuccess || cur < 0) {
             (void)hipGetLastError();
-            ptr = nullptr;
-            return false;
+            cur = 0;
         }
-        return true;
+        return Base::Alloc(static_cast<uint64_t>(bytes), static_cast<int32_t>(cur), s);
     }
-
-    void Reset() {
-        if (ptr) {
-            if (stream) (void)hipStreamSynchronize(stream);
-            (void)hipFree(ptr);
-            ptr = nullptr;
-        }
-    }
-
-    ~ScopedDevBuf() { Reset(); }
 };
+using ScopedDevBuf = ResFixedDevBufAdapter;
 
 inline uint32_t PopcountU64Host(uint64_t x) {
     return static_cast<uint32_t>(__builtin_popcountll(x));

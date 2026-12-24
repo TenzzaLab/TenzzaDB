@@ -6,6 +6,7 @@
 #include "tenzza_primitives_api.h"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -77,67 +78,8 @@ inline uint32_t FixedScalarByteWidth(int32_t dtype) {
     }
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        return !HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming)) &&
-               !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
-
-struct ScopedDeviceBuf {
-    void *ptr = nullptr;
-    int32_t device_id = 0;
-    hipStream_t sync_stream = nullptr;
-
-    explicit ScopedDeviceBuf(int32_t dev = 0, hipStream_t stream = nullptr)
-        : device_id(dev), sync_stream(stream) {}
-    ScopedDeviceBuf(const ScopedDeviceBuf &) = delete;
-    ScopedDeviceBuf &operator=(const ScopedDeviceBuf &) = delete;
-    ScopedDeviceBuf(ScopedDeviceBuf &&o) noexcept
-        : ptr(o.ptr), device_id(o.device_id), sync_stream(o.sync_stream) {
-        o.ptr = nullptr;
-        o.sync_stream = nullptr;
-    }
-    ScopedDeviceBuf &operator=(ScopedDeviceBuf &&o) noexcept {
-        if (this != &o) {
-            Reset();
-            ptr = o.ptr;
-            device_id = o.device_id;
-            sync_stream = o.sync_stream;
-            o.ptr = nullptr;
-            o.sync_stream = nullptr;
-        }
-        return *this;
-    }
-    bool Alloc(uint64_t bytes) {
-        Reset();
-        if (bytes == 0ULL) return true;
-        return tenzza_device_alloc(bytes, &ptr, device_id) == TENZZA_PRIM_OK && ptr != nullptr;
-    }
-    void Reset() {
-        if (ptr != nullptr) {
-            if (sync_stream != nullptr) (void)hipStreamSynchronize(sync_stream);
-            (void)tenzza_device_free(ptr, device_id);
-            ptr = nullptr;
-        }
-    }
-    void *Release() {
-        void *out = ptr;
-        ptr = nullptr;
-        sync_stream = nullptr;
-        return out;
-    }
-    template <typename T>
-    T *As() const {
-        return static_cast<T *>(ptr);
-    }
-    ~ScopedDeviceBuf() { Reset(); }
-};
+using tenzza::runtime::DefaultStreamFence;
+using ScopedDeviceBuf = tenzza::runtime::StreamScopedDeviceBuf;
 
 inline int32_t ExclusiveSumU32(const uint32_t *d_in, uint32_t *d_out, size_t count,
                                hipStream_t stream, int32_t device_id) {
@@ -155,7 +97,7 @@ inline int32_t ExclusiveSumU32(const uint32_t *d_in, uint32_t *d_out, size_t cou
         return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     }
     if (HipFail(hipStreamSynchronize(stream))) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    temp_buf.sync_stream = nullptr;
+    temp_buf.MarkSynced();
     return TENZZA_PRIM_OK;
 }
 

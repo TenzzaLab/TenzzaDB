@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ops/window/window_bounded_common.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "tenzza_expr_api.h"
 
 #include <cmath>
@@ -79,17 +80,7 @@ inline int32_t ValidateDevice(int32_t device_id) {
     return HipFail(hipSetDevice(device_id)) ? TENZZA_WIN_ERR_INVALID_ARG : TENZZA_WIN_OK;
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
 
 struct BumpAlloc {
     uint8_t *base = nullptr;

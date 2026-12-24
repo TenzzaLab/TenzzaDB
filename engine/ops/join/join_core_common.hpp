@@ -10,6 +10,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 
 #include <algorithm>
@@ -136,20 +137,8 @@ inline bool ZeroAsync(T *dst, size_t cnt, hipStream_t st) {
     return cnt == 0u || !HipFail(hipMemsetAsync(dst, 0, cnt * sizeof(T), st));
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t s) {
-        return !HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming)) &&
-               !HipFail(hipEventRecord(ev, nullptr)) && !HipFail(hipStreamWaitEvent(s, ev, 0u));
-    }
-    ~DefaultStreamFence() { if (ev) (void)hipEventDestroy(ev); }
-};
-struct StreamSyncGuard {
-    hipStream_t s = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t st) : s(st) {}
-    ~StreamSyncGuard() { if (dirty && s) (void)hipStreamSynchronize(s); }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
 struct BumpAlloc {
     uint8_t *base = nullptr;
     size_t cap = 0u, off = 0u;
@@ -169,6 +158,7 @@ struct OwnedTempPool {
     int32_t device;
     bool preparing = false;
     std::vector<void *> bufs;
+    std::vector<tenzza::runtime::StreamScopedDeviceBuf> owned_bufs;
     std::vector<std::shared_ptr<const void>> pins;
     std::vector<std::shared_ptr<void>> fixed_pins;
     explicit OwnedTempPool(int32_t dev) : device(dev) {}
@@ -177,13 +167,26 @@ struct OwnedTempPool {
     ~OwnedTempPool() {
         // A normal dispatch fences the default stream once and synchronizes
         // its consuming stream. Early exits may precede that hand-off.
-        if (preparing) (void)hipStreamSynchronize(nullptr);
-        for (void *p : bufs) (void)tenzza_device_free(p, device);
+        if (preparing) tenzza::runtime::SyncStreamOnDevice(device, nullptr);
+        for (void *p : bufs) {
+            if (p != nullptr) {
+                auto guard =
+                    tenzza::runtime::StreamScopedDeviceBuf::AdoptOnStream(p, device, nullptr);
+                if (preparing) guard.MarkSynced();
+            }
+        }
+        bufs.clear();
+        if (preparing) {
+            for (auto &b : owned_bufs) b.MarkSynced();
+        }
+        owned_bufs.clear();
     }
     void *AllocBytes(size_t b) {
-        void *p = nullptr;
-        if (tenzza_device_alloc(b ? b : 16u, &p, device) != TENZZA_PRIM_OK || !p) return nullptr;
-        bufs.push_back(p); return p;
+        tenzza::runtime::StreamScopedDeviceBuf buf(device, nullptr);
+        if (!buf.Alloc(static_cast<uint64_t>(b ? b : 16u))) return nullptr;
+        void *p = buf.ptr;
+        owned_bufs.push_back(std::move(buf));
+        return p;
     }
     template <typename T>
     T *Alloc(size_t n) {

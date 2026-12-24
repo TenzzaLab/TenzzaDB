@@ -4,6 +4,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP.
 
 #include "ops/window/window_bounded_internal.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 namespace tenzza::window::ext {
 namespace {
@@ -104,19 +105,6 @@ __host__ __device__ __forceinline__ bool IsExactMult1B(uint64_t u) {
 __host__ __device__ __forceinline__ uint64_t DivExact1K(uint64_t d) { return (d >> 3u) * kInv125U64; }
 __host__ __device__ __forceinline__ uint64_t DivExact1M(uint64_t d) { return (d >> 6u) * kInv15625U64; }
 __host__ __device__ __forceinline__ uint64_t DivExact1B(uint64_t d) { return (d >> 9u) * kInv1953125U64; }
-
-struct WinStreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool armed = false;
-    void Arm(hipStream_t s) {
-        stream = s;
-        armed = true;
-    }
-    void Disarm() { armed = false; }
-    ~WinStreamSyncGuard() {
-        if (armed && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
 
 struct OrderRange {
     unsigned long long inverted_min;
@@ -1134,27 +1122,6 @@ __global__ void IndexWindowRunsKernel(const uint32_t *parts, const uint32_t *pee
     }
 }
 
-struct ScopedPoolBuf {
-    void *ptr = nullptr;
-    int32_t device_id = 0;
-    ScopedPoolBuf() = default;
-    explicit ScopedPoolBuf(int32_t dev) : device_id(dev) {}
-    ScopedPoolBuf(const ScopedPoolBuf &) = delete;
-    ScopedPoolBuf &operator=(const ScopedPoolBuf &) = delete;
-    void Reset() {
-        if (ptr != nullptr) {
-            (void)tenzza_device_free(ptr, device_id);
-            ptr = nullptr;
-        }
-    }
-    bool Alloc(size_t bytes) {
-        Reset();
-        const size_t req = (bytes == 0u) ? 16u : bytes;
-        return tenzza_device_alloc(req, &ptr, device_id) == TENZZA_PRIM_OK && ptr != nullptr;
-    }
-    ~ScopedPoolBuf() { Reset(); }
-};
-
 // Resolves equal-7B-prefix VARCHAR runs stably in-place inside `sorted_rows` without ever sorting
 // already-resolved rows. Uses up to 3 suffix radix refinement rounds for large dirty sets and
 // local MergeSortPairs on only the remaining unresolved items. All temporary buffers come from
@@ -1163,9 +1130,13 @@ int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, b
                                      const uint64_t *d_sorted_keys, uint32_t *d_sorted_rows,
                                      size_t n, void *host_scalar, int32_t device_id,
                                      hipStream_t stream) {
-    ScopedPoolBuf d_orig_pos_buf(device_id), d_act_run_buf(device_id), d_act_row_buf(device_id);
-    ScopedPoolBuf d_count_buf(device_id), d_p1_slab(device_id), d_dirty_buf(device_id);
-    WinStreamSyncGuard guard;
+    tenzza::runtime::StreamScopedDeviceBuf d_orig_pos_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_act_run_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_act_row_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_count_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_p1_slab(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_dirty_buf(device_id, stream);
+    tenzza::runtime::StreamSyncGuard guard;
     guard.Arm(stream);
 
     size_t scan_tmp = 0u, sel_tmp = 0u;
@@ -1181,7 +1152,8 @@ int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, b
     size_t p1_bytes = 0u;
     if (!AddRegion(p1_bytes, n, sizeof(uint32_t)) || !AddRegion(p1_bytes, n, sizeof(uint8_t)) ||
         !AddRegion(p1_bytes, n, sizeof(uint32_t)) || !AddRegion(p1_bytes, tmp_cap, 1u) ||
-        !d_p1_slab.Alloc(p1_bytes) || !d_orig_pos_buf.Alloc(n * sizeof(uint32_t)) ||
+        !d_p1_slab.Alloc(p1_bytes ? p1_bytes : 16ULL) ||
+        !d_orig_pos_buf.Alloc(n ? n * sizeof(uint32_t) : 16ULL) ||
         !d_count_buf.Alloc(sizeof(uint64_t))) {
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
@@ -1241,7 +1213,9 @@ int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, b
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
 
     // Release O(N) slabs back to DevicePool before refinement rounds over the compact active slice M.
+    d_p1_slab.MarkSynced();
     d_p1_slab.Reset();
+    d_dirty_buf.MarkSynced();
     d_dirty_buf.Reset();
 
     uint32_t cur_max_run = max_run_id;
@@ -1276,11 +1250,14 @@ int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, b
             !AddRegion(r_bytes, rtmp, 1u)) {
             return TENZZA_WIN_ERR_DEVICE_ALLOC;
         }
-        ScopedPoolBuf r_slab(device_id), d_sub_dirty(device_id);
-        ScopedPoolBuf d_next_pos(device_id), d_next_run(device_id), d_next_row(device_id);
-        WinStreamSyncGuard rguard;
+        tenzza::runtime::StreamScopedDeviceBuf r_slab(device_id, stream);
+        tenzza::runtime::StreamScopedDeviceBuf d_sub_dirty(device_id, stream);
+        tenzza::runtime::StreamScopedDeviceBuf d_next_pos(device_id, stream);
+        tenzza::runtime::StreamScopedDeviceBuf d_next_run(device_id, stream);
+        tenzza::runtime::StreamScopedDeviceBuf d_next_row(device_id, stream);
+        tenzza::runtime::StreamSyncGuard rguard;
         rguard.Arm(stream);
-        if (!r_slab.Alloc(r_bytes)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+        if (!r_slab.Alloc(r_bytes ? r_bytes : 16ULL)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
         BumpAlloc rba(static_cast<uint8_t *>(r_slab.ptr), r_bytes);
         auto *d_sk_a = rba.Alloc<uint64_t>(m);
         auto *d_sk_b = rba.Alloc<uint64_t>(m);
@@ -1366,9 +1343,9 @@ int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, b
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         rguard.Disarm();
-        std::swap(d_orig_pos_buf.ptr, d_next_pos.ptr);
-        std::swap(d_act_run_buf.ptr, d_next_run.ptr);
-        std::swap(d_act_row_buf.ptr, d_next_row.ptr);
+        std::swap(d_orig_pos_buf, d_next_pos);
+        std::swap(d_act_run_buf, d_next_run);
+        std::swap(d_act_row_buf, d_next_row);
         m = next_m;
         cur_max_run = sub_max;
     }
@@ -1388,10 +1365,10 @@ int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, b
         !AddRegion(m_bytes, m, sizeof(uint32_t)) || !AddRegion(m_bytes, mtmp_cap, 1u)) {
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
-    ScopedPoolBuf m_slab(device_id);
-    WinStreamSyncGuard mguard;
+    tenzza::runtime::StreamScopedDeviceBuf m_slab(device_id, stream);
+    tenzza::runtime::StreamSyncGuard mguard;
     mguard.Arm(stream);
-    if (!m_slab.Alloc(m_bytes)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    if (!m_slab.Alloc(m_bytes ? m_bytes : 16ULL)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
     BumpAlloc mba(static_cast<uint8_t *>(m_slab.ptr), m_bytes);
     auto *d_items = mba.Alloc<WinVarcharTieItem>(m);
     auto *d_vals = mba.Alloc<uint32_t>(m);

@@ -6,6 +6,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe; zero CUB/rocPRIM headers).
 
 #include "ops/join/join_skew_expand.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <limits>
 
@@ -26,35 +27,6 @@ inline int32_t ValidateDevice(int32_t device_id) {
     }
     return TENZZA_JOIN_OK;
 }
-
-struct ScopedDevBuf {
-    void *ptr = nullptr;
-    int32_t device_id = 0;
-
-    explicit ScopedDevBuf(int32_t dev) : device_id(dev) {}
-    ScopedDevBuf(const ScopedDevBuf &) = delete;
-    ScopedDevBuf &operator=(const ScopedDevBuf &) = delete;
-
-    bool Alloc(uint64_t bytes) {
-        Reset();
-        if (bytes == 0ULL) return true;
-        return tenzza_device_alloc(bytes, &ptr, device_id) == TENZZA_PRIM_OK && ptr != nullptr;
-    }
-
-    void Reset() {
-        if (ptr != nullptr) {
-            (void)tenzza_device_free(ptr, device_id);
-            ptr = nullptr;
-        }
-    }
-
-    template <typename T>
-    T *As() const {
-        return static_cast<T *>(ptr);
-    }
-
-    ~ScopedDevBuf() { Reset(); }
-};
 
 __device__ __forceinline__ uint64_t UpperBoundU64(const uint64_t *__restrict__ arr,
                                                   uint64_t n,
@@ -167,8 +139,8 @@ extern "C" int32_t tenzza_join_skew_expand_eval(const uint32_t *d_match_counts,
         return TENZZA_JOIN_ERR_INVALID_ARG;
     }
 
-    ScopedDevBuf tmp_counts_u64(device_id);
-    ScopedDevBuf tmp_offs_u64(device_id);
+    tenzza::runtime::StreamScopedDeviceBuf tmp_counts_u64(device_id, nullptr);
+    tenzza::runtime::StreamScopedDeviceBuf tmp_offs_u64(device_id, nullptr);
     const uint64_t *eff_offsets = d_match_offsets;
     if (eff_offsets == nullptr) {
         if (num_probe_rows > (std::numeric_limits<uint64_t>::max() / sizeof(uint64_t))) {

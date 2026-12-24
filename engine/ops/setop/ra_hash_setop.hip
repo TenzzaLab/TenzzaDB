@@ -10,6 +10,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -101,17 +102,7 @@ inline uint32_t DTypeBitWidth(int32_t dt) {
     }
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        return !HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming)) &&
-               !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
 
 struct BumpAlloc {
     uint8_t *base = nullptr;

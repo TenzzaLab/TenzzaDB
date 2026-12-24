@@ -9,6 +9,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 
 #include <algorithm>
@@ -84,44 +85,66 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
                : tenzza::runtime::arena_pool::ExecLane::HEAVY;
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
-
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t st) : stream(st) {}
-    ~StreamSyncGuard() {
-        if (dirty && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
 
 struct ScopedSortDevBufs {
-    std::vector<void *> ptrs;
-    ~ScopedSortDevBufs() {
-        for (void *p : ptrs) {
-            if (p != nullptr) (void)hipFree(p);
+    std::vector<tenzza::runtime::StreamScopedDeviceBuf> bufs;
+    int32_t unbound_dev = -1;
+    bool has_unbound = false;
+
+    ScopedSortDevBufs() = default;
+    ScopedSortDevBufs(const ScopedSortDevBufs &) = delete;
+    ScopedSortDevBufs &operator=(const ScopedSortDevBufs &) = delete;
+    ~ScopedSortDevBufs() noexcept {
+        // Legacy unbound callers (e.g. giant_bufs in ResolveLongVarcharFullSort /
+        // ResolveGermanLongVarcharFullSort) launch async MergeSortPairs on non-blocking
+        // streams without passing `stream` or syncing before return. Synchronize before
+        // StreamScopedDeviceBuf returns slabs to DevicePool (preserving prior hipFree safety).
+        if (has_unbound && !bufs.empty()) {
+            tenzza::runtime::ScopedFenceDeviceGuard dev_guard(unbound_dev);
+            if (dev_guard.ok) {
+                (void)hipDeviceSynchronize();
+            }
         }
     }
+
     void *AllocBytes(size_t bytes) {
-        void *p = nullptr;
-        if (HipFail(hipMalloc(&p, bytes == 0u ? 16u : bytes))) return nullptr;
-        ptrs.push_back(p);
+        int cur_dev = 0;
+        if (HipFail(hipGetDevice(&cur_dev)) || cur_dev < 0) cur_dev = 0;
+        const uint64_t req = (bytes == 0u) ? 16ULL : static_cast<uint64_t>(bytes);
+        tenzza::runtime::StreamScopedDeviceBuf buf;
+        if (!buf.Alloc(req, static_cast<int32_t>(cur_dev))) return nullptr;
+        void *p = buf.ptr;
+        bufs.push_back(std::move(buf));
+        has_unbound = true;
+        unbound_dev = static_cast<int32_t>(cur_dev);
         return p;
     }
+
+    void *AllocBytes(size_t bytes, hipStream_t stream) {
+        int cur_dev = 0;
+        if (HipFail(hipGetDevice(&cur_dev)) || cur_dev < 0) cur_dev = 0;
+        const uint64_t req = (bytes == 0u) ? 16ULL : static_cast<uint64_t>(bytes);
+        tenzza::runtime::StreamScopedDeviceBuf buf;
+        if (!buf.Alloc(req, static_cast<int32_t>(cur_dev), stream)) return nullptr;
+        void *p = buf.ptr;
+        bufs.push_back(std::move(buf));
+        return p;
+    }
+
     template <typename T>
     T *Alloc(size_t count) {
         size_t bytes = 0u;
-        return MulOverflow(count, sizeof(T), &bytes) ? nullptr : static_cast<T *>(AllocBytes(bytes));
+        return MulOverflow(count, sizeof(T), &bytes) ? nullptr
+                                                     : static_cast<T *>(AllocBytes(bytes));
+    }
+
+    template <typename T>
+    T *Alloc(size_t count, hipStream_t stream) {
+        size_t bytes = 0u;
+        return MulOverflow(count, sizeof(T), &bytes) ? nullptr
+                                                     : static_cast<T *>(AllocBytes(bytes, stream));
     }
 };
 
