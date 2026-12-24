@@ -2,6 +2,7 @@
 // Variant A3 RLE pre-aggregation, LocalDict entry-weight COUNT(*) fast path, and ephemeral LocalDict hash/len kernels.
 
 #include "ops/agg/grouped_agg_internal.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -783,7 +784,7 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
     uint32_t *__restrict__ d_dict_len) {
     constexpr uint32_t kSmemTileBytes = 23552u;
     __shared__ EphemDictLenSmemBytes<kCharLen> s_bytes;
-    __shared__ uint8_t s_fsst_lut[256];
+    __shared__ tenzza::storage::BlockFsstLenCache s_fsst_lut;
     __shared__ uint32_t s_off[kBlockThreads + 1u];
     __shared__ uint32_t s_warp_fail[kBlockThreads / 32u];
     __shared__ EphemDictSegPod s_seg;
@@ -824,21 +825,21 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
             reg_seg_end = s_seg.end;
             if (reg_seg_end <= pos) break;
             if (s_seg.is_dict_fsst != 0u) {
-                for (uint32_t si = tid; si < 256u; si += kBlockThreads) {
-                    if constexpr (!kCharLen) {
-                        s_fsst_lut[si] = s_seg.fsst_slens[si];
-                    } else {
-                        const uint8_t sl = s_seg.fsst_slens[si];
-                        const uint64_t sym = s_seg.fsst_syms[si];
-                        uint8_t u8 = 0u;
-                        for (uint32_t j = 0u; j < sl; ++j) {
-                            const uint8_t b = static_cast<uint8_t>((sym >> (j << 3u)) & 0xFFu);
-                            u8 += ((b & 0xC0u) != 0x80u) ? 1u : 0u;
-                        }
-                        s_fsst_lut[si] = u8;
-                    }
+                if constexpr (!kCharLen) {
+                    s_fsst_lut.LoadSingleShot(s_seg.fsst_slens);
+                } else {
+                    s_fsst_lut.LoadSingleShotTransformed(
+                        s_seg.fsst_syms, s_seg.fsst_slens,
+                        [](uint64_t sym, uint8_t sl) -> uint8_t {
+                            uint8_t u8 = 0u;
+                            for (uint32_t j = 0u; j < sl; ++j) {
+                                const uint8_t b =
+                                    static_cast<uint8_t>((sym >> (j << 3u)) & 0xFFu);
+                                u8 += ((b & 0xC0u) != 0x80u) ? 1u : 0u;
+                            }
+                            return u8;
+                        });
                 }
-                __syncthreads();
             }
         }
 
@@ -882,7 +883,7 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
                     if (s_seg.is_dict_fsst != 0u) {
                         if (raw_len > 0u) {
                             out_len = tenzza::tl::FsstMeasureLen(
-                                s_seg.seg_bytes, s_seg.bytes_len - end_o, raw_len, s_fsst_lut);
+                                s_seg.seg_bytes, s_seg.bytes_len - end_o, raw_len, s_fsst_lut.slen);
                         }
                     } else {
                         out_len = raw_len;
@@ -942,7 +943,7 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
                 if (sub_hi <= sub_lo) {
                     if (tid == 0u) {
                         d_dict_len[pos + sub_lo] =
-                            CountLocalDictEntryCharLenSlowDev(&s_seg, c0 + sub_lo, s_fsst_lut);
+                            CountLocalDictEntryCharLenSlowDev(&s_seg, c0 + sub_lo, s_fsst_lut.slen);
                     }
                     __syncthreads();
                     sub_lo += 1u;
@@ -986,7 +987,8 @@ __global__ void ComputeEphemeralLocalDictLensKernel(
                         if (len > 0u) {
                             clen = (s_seg.is_dict_fsst != 0u)
                                        ? tenzza::tl::FsstMeasureUtf8Len(
-                                             s_bytes.buf, pad + (off_hi - end_o), len, s_fsst_lut)
+                                             s_bytes.buf, pad + (off_hi - end_o), len,
+                                             s_fsst_lut.slen)
                                        : FastCountUtf8SmemSwar(s_bytes.buf, pad + (off_hi - end_o),
                                                                len);
                         }

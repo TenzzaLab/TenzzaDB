@@ -2,6 +2,7 @@
 // Native compressed VARCHAR column store upload engine (DuckDB segments -> TENZZA_COL_VARCHAR_NATIVE_COMP):
 //   - Async PinnedRingPool upload + GPU LocalDict weight histogram & FSST bitpack prefix scan
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero external framework).
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/varchar_native_internal.hpp"
 
 #if !defined(_WIN32)
@@ -392,15 +393,16 @@ __global__ void DictFsstMeasureAndScanKernel(const DictFsstMode1Desc *__restrict
                                              uint32_t *__restrict__ d_out_idx,
                                              uint32_t *__restrict__ d_out_exp_lens,
                                              uint32_t *__restrict__ d_err) {
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstLenCache s_len;
     __shared__ uint64_t s_scan[256];
 
     const uint32_t tx = threadIdx.x;
     const DictFsstMode1Desc m = descs[blockIdx.x];
-    s_slen[tx] = (m.tmp_sym_id != 0xFFFFFFFFu)
-                     ? d_tmp_slens[static_cast<size_t>(m.tmp_sym_id) * 256u + tx]
-                     : 0u;
-    __syncthreads();
+    if (m.tmp_sym_id != 0xFFFFFFFFu) {
+        s_len.LoadSingleShot(d_tmp_slens, m.tmp_sym_id);
+    } else {
+        s_len.ZeroSingleShot();
+    }
 
     const uint8_t *raw_bytes = d_raw_bytes + m.raw_bytes_off;
     const uint32_t *raw_ends = d_raw_ends + m.raw_ends_off;
@@ -419,7 +421,8 @@ __global__ void DictFsstMeasureAndScanKernel(const DictFsstMode1Desc *__restrict
                 if (m.tmp_sym_id == 0xFFFFFFFFu) {
                     atomicOr(d_err, 8u);
                 } else {
-                    len = tenzza::tl::FsstMeasureLen(raw_bytes, c_start, c_end - c_start, s_slen);
+                    len = tenzza::tl::FsstMeasureLen(raw_bytes, c_start, c_end - c_start,
+                                                     s_len.slen);
                 }
             }
         }
@@ -465,18 +468,18 @@ __global__ void DictFsstDecompressToLocalDictKernel(const VarcharNativeSegDesc *
                                                     const uint32_t *__restrict__ d_idx,
                                                     uint8_t *__restrict__ d_bytes,
                                                     uint32_t *__restrict__ d_err) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
 
     const uint32_t tx = threadIdx.x;
     const DictFsstMode1Desc m = descs[blockIdx.x];
     const VarcharNativeSegDesc seg = segs[m.seg_idx];
     if (seg.bytes_len == 0u || m.num_entries <= 1u) return;
 
-    const size_t sym_base = static_cast<size_t>(m.tmp_sym_id) * 256u;
-    s_sym[tx] = (m.tmp_sym_id != 0xFFFFFFFFu) ? d_tmp_syms[sym_base + tx] : 0ULL;
-    s_slen[tx] = (m.tmp_sym_id != 0xFFFFFFFFu) ? d_tmp_slens[sym_base + tx] : 0u;
-    __syncthreads();
+    if (m.tmp_sym_id != 0xFFFFFFFFu) {
+        s_fsst.LoadSingleShot(d_tmp_syms, d_tmp_slens, m.tmp_sym_id);
+    } else {
+        s_fsst.ZeroSingleShot();
+    }
 
     const uint8_t *raw_bytes = d_raw_bytes + m.raw_bytes_off;
     const uint32_t *raw_ends = d_raw_ends + m.raw_ends_off;
@@ -491,7 +494,8 @@ __global__ void DictFsstDecompressToLocalDictKernel(const VarcharNativeSegDesc *
         const uint32_t c_start = raw_ends[i - 1u];
         const uint32_t c_end = raw_ends[i];
         const uint32_t wrote = tenzza::tl::FsstDecompressTo(
-            raw_bytes, c_start, c_end - c_start, s_sym, s_slen, dst_bytes, seg.bytes_len - exp_end);
+            raw_bytes, c_start, c_end - c_start, s_fsst.sym, s_fsst.slen, dst_bytes,
+            seg.bytes_len - exp_end);
         if (wrote != exp_len) {
             atomicOr(d_err, 16u);
         }

@@ -4,6 +4,7 @@
 // multi-predicate bitmask evaluation.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "storage/block_fsst_sym_cache.hpp"
 #include "string/string_compressed_fsst_dev.hpp"
 
 namespace tenzza::string::s1 {
@@ -500,18 +501,20 @@ struct alignas(16) FsstSymNfaTrans {
 };
 struct FsstSmemPred {
     union {
-        struct {
-            uint64_t sym[256];
-            uint8_t slen[256];
-        };
+        tenzza::storage::BlockFsstSymCache cache;
         FsstSymNfaTrans nfa[256];
     };
     uint64_t cm[256];
 };
-struct FsstSmemLen { uint64_t sym[256], cm[256]; uint8_t lut[256], utf8[256]; };
+struct FsstSmemLen {
+    tenzza::storage::BlockFsstSymCache cache;
+    uint64_t cm[256];
+    uint8_t utf8[256];
+};
 struct FsstSmemXform {
-    uint64_t sym[256], has_nl[4], bytes[kBlockThreads];
-    uint8_t slen[256], utf8[256], non_ascii[256];
+    tenzza::storage::BlockFsstSymCache cache;
+    uint64_t has_nl[4], bytes[kBlockThreads];
+    uint8_t utf8[256], non_ascii[256];
 };
 
 // Zero-stack UTF-8 codepoint-aware '_' wildcard LIKE matcher over an FSST stream.
@@ -690,44 +693,45 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
     const bool is_utf8 = (op_kind == TENZZA_STR_OP_LENGTH_UTF8);
     uint32_t l_null = 0u, l_non_ascii = 0u;
     uint64_t tbytes = 0ULL;
-    uint32_t loaded_fsst_seg = UINT32_MAX;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
-            if (loaded_fsst_seg != UINT32_MAX) __syncthreads();
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+        if (seg.has_symtable) {
             if constexpr (Mode == kModePred) {
-                smem.sym[tid] = v.d_fsst_syms[fbase + tid];
-                smem.slen[tid] = v.d_fsst_slens[fbase + tid];
+                smem.cache.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
             } else if constexpr (Mode == kModeLen) {
                 if (is_strpos) {
-                    smem.sym[tid] = v.d_fsst_syms[fbase + tid];
-                    smem.lut[tid] = v.d_fsst_slens[fbase + tid];
-                    smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
+                    const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                    smem.cache.LoadWith(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id,
+                                        loaded_fsst_seg, [&](uint32_t i, uint64_t, uint8_t) {
+                                            smem.utf8[i] = v.d_fsst_utf8_lens[fbase + i];
+                                        });
                 } else {
-                    smem.lut[tid] = is_utf8 ? v.d_fsst_utf8_lens[fbase + tid]
-                                            : v.d_fsst_slens[fbase + tid];
+                    smem.cache.LoadLenOnly(is_utf8 ? v.d_fsst_utf8_lens : v.d_fsst_slens,
+                                           seg.fsst_seg_id, loaded_fsst_seg);
                 }
             } else {
-                const uint64_t sw = v.d_fsst_syms[fbase + tid];
-                const uint8_t sl = v.d_fsst_slens[fbase + tid];
-                smem.sym[tid] = sw;
-                smem.slen[tid] = sl;
-                smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
-                if (check_ascii || check_utf8_bmp) {
-                    const uint32_t sl32 = static_cast<uint32_t>(sl);
-                    const uint64_t lmask =
-                        (sl32 >= 8u) ? ~0ULL : ((sl32 == 0u) ? 0ULL : ((1ULL << (sl32 << 3u)) - 1ULL));
-                    smem.non_ascii[tid] =
-                        ((sw & lmask & 0x8080808080808080ULL) != 0ULL) ? 1u : 0u;
-                }
-                if (tid < 4u) {
-                    smem.has_nl[tid] = v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tid];
-                }
+                const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                smem.cache.LoadWith(
+                    v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg,
+                    [&](uint32_t i, uint64_t sw, uint8_t sl) {
+                        smem.utf8[i] = v.d_fsst_utf8_lens[fbase + i];
+                        if (check_ascii || check_utf8_bmp) {
+                            const uint32_t sl32 = static_cast<uint32_t>(sl);
+                            const uint64_t lmask =
+                                (sl32 >= 8u)
+                                    ? ~0ULL
+                                    : ((sl32 == 0u) ? 0ULL : ((1ULL << (sl32 << 3u)) - 1ULL));
+                            smem.non_ascii[i] =
+                                ((sw & lmask & 0x8080808080808080ULL) != 0ULL) ? 1u : 0u;
+                        }
+                        if (i < 4u) {
+                            smem.has_nl[i] =
+                                v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + i];
+                        }
+                    });
             }
-            __syncthreads();
-            loaded_fsst_seg = seg.fsst_seg_id;
         }
         const bool is_dict_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
         const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
@@ -767,11 +771,11 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                 bool pred_ok = false;
                 if (valid) {
                     if constexpr (HasWildcard) {
-                        pred_ok = FsstEvalLikeWildcardUtf8(op_kind, seg_bytes, co, cl, smem.sym,
-                                                           smem.slen, cp);
+                        pred_ok = FsstEvalLikeWildcardUtf8(op_kind, seg_bytes, co, cl,
+                                                           smem.cache.sym, smem.cache.slen, cp);
                     } else {
-                        pred_ok = FsstEvalPredicate(op_kind, seg_bytes, co, cl, smem.sym,
-                                                    smem.slen, cp, cm_ptr);
+                        pred_ok = FsstEvalPredicate(op_kind, seg_bytes, co, cl, smem.cache.sym,
+                                                    smem.cache.slen, cp, cm_ptr);
                     }
                 }
                 static_cast<uint8_t *>(dst_data)[abs_row] = pred_ok ? 1u : 0u;
@@ -779,11 +783,11 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                 uint32_t res = 0u;
                 if (valid) {
                     if (is_strpos) {
-                        res = FsstEvalStrpos(seg_bytes, co, cl, smem.sym, smem.lut, smem.utf8,
-                                             cp, cm_ptr);
+                        res = FsstEvalStrpos(seg_bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                             smem.utf8, cp, cm_ptr);
                     } else if (cl > 0u) {
-                        res = is_utf8 ? FsstMeasureUtf8Len(seg_bytes, co, cl, smem.lut)
-                                      : FsstMeasureLen(seg_bytes, co, cl, smem.lut);
+                        res = is_utf8 ? FsstMeasureUtf8Len(seg_bytes, co, cl, smem.cache.slen)
+                                      : FsstMeasureLen(seg_bytes, co, cl, smem.cache.slen);
                     }
                 }
                 WriteLenTyped(dst_data, out_dtype, abs_row, res);
@@ -793,24 +797,25 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                     if (op_kind == TENZZA_STR_OP_HOST_EXTRACT) {
                         uint32_t dec_bytes_unused = 0u;
                         (void)tenzza::tl::FsstFindDelimitedCaptureSlice(
-                            seg_bytes, co, cl, smem.sym, smem.slen, smem.has_nl,
+                            seg_bytes, co, cl, smem.cache.sym, smem.cache.slen, smem.has_nl,
                             sp_desc.capture, so, sl, dec_bytes_unused);
                     } else if (op_kind == TENZZA_STR_OP_TRIM_WS || op_kind == TENZZA_STR_OP_LTRIM_WS ||
                                op_kind == TENZZA_STR_OP_RTRIM_WS) {
-                        FsstFindTrimSlice(seg_bytes, co, cl, smem.sym, smem.slen, op_kind, so, sl);
+                        FsstFindTrimSlice(seg_bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                          op_kind, so, sl);
                     } else if (op_kind == TENZZA_STR_OP_TRIM_CHARS ||
                                op_kind == TENZZA_STR_OP_LTRIM_CHARS ||
                                op_kind == TENZZA_STR_OP_RTRIM_CHARS) {
-                        FsstFindTrimCharsSlice(seg_bytes, co, cl, smem.sym, smem.slen, op_kind,
-                                               sp_desc.trim_chars, so, sl);
+                        FsstFindTrimCharsSlice(seg_bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                               op_kind, sp_desc.trim_chars, so, sl);
                     } else if (op_kind == TENZZA_STR_OP_LEFT_UTF8 ||
                                op_kind == TENZZA_STR_OP_RIGHT_UTF8) {
-                        FsstFindLeftRightSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.utf8,
-                                               sp_desc.slice_len,
+                        FsstFindLeftRightSlice(seg_bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                               smem.utf8, sp_desc.slice_len,
                                                op_kind == TENZZA_STR_OP_RIGHT_UTF8, so, sl);
                     } else if (check_ascii) {
                         bool na = false;
-                        sl = FsstMeasureLenAndCheckAscii(seg_bytes, co, cl, smem.slen,
+                        sl = FsstMeasureLenAndCheckAscii(seg_bytes, co, cl, smem.cache.slen,
                                                          smem.non_ascii, na);
                         if (na) l_non_ascii = 1u;
                         so = 0u;
@@ -818,14 +823,16 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                         bool unsup = false;
                         sl = (op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP)
                                  ? FsstMeasureLenAndCheckUtf8Bmp<true>(
-                                       seg_bytes, co, cl, smem.sym, smem.slen, smem.non_ascii, unsup)
+                                       seg_bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                       smem.non_ascii, unsup)
                                  : FsstMeasureLenAndCheckUtf8Bmp<false>(
-                                       seg_bytes, co, cl, smem.sym, smem.slen, smem.non_ascii, unsup);
+                                       seg_bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                       smem.non_ascii, unsup);
                         if (unsup) l_non_ascii = 1u;
                         so = 0u;
                     } else {
-                        FsstFindSubstrSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.utf8,
-                                            sp_desc, so, sl);
+                        FsstFindSubstrSlice(seg_bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                            smem.utf8, sp_desc, so, sl);
                     }
                     tbytes += static_cast<uint64_t>(sl);
                 }
@@ -956,22 +963,14 @@ __global__ void FsstTransformCopyKernel(NativeS1View v, const SegTile *__restric
                                         const uint32_t *__restrict__ d_row_len,
                                         const uint32_t *__restrict__ dst_offsets,
                                         uint8_t *__restrict__ dst_chars) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     const uint32_t tid = threadIdx.x;
-    uint32_t loaded_fsst_seg = UINT32_MAX;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
-            if (loaded_fsst_seg != UINT32_MAX) {
-                __syncthreads();
-            }
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tid] = v.d_fsst_syms[fbase + tid];
-            s_slen[tid] = v.d_fsst_slens[fbase + tid];
-            __syncthreads();
-            loaded_fsst_seg = seg.fsst_seg_id;
+        if (seg.has_symtable) {
+            s_fsst.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
         }
         const bool is_dict_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST);
         const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
@@ -1003,10 +1002,9 @@ __global__ void FsstTransformCopyKernel(NativeS1View v, const SegTile *__restric
                 co = coffs[r];
                 cl = clens[r];
             }
-            FsstDecodeSliceTo<CaseMode>(seg_bytes, co, cl, s_sym, s_slen,
+            FsstDecodeSliceTo<CaseMode>(seg_bytes, co, cl, s_fsst.sym, s_fsst.slen,
                                         d_row_off[abs_row], sl, dst_chars + dst_offsets[abs_row]);
         }
-        __syncthreads();
     }
 }
 
@@ -1061,77 +1059,78 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
     }
     uint32_t l_non_ascii = 0u;
     uint64_t l_dict_bytes = 0ULL;
-    uint32_t loaded_fsst_seg = UINT32_MAX;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
-            if (loaded_fsst_seg != UINT32_MAX) {
-                __syncthreads();
-            }
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+        if (seg.has_symtable) {
             if constexpr (Mode == kModePred) {
-                const uint64_t sw = v.d_fsst_syms[fbase + tid];
-                const uint8_t sl = v.d_fsst_slens[fbase + tid];
                 if (use_sym_nfa) {
-                    const uint32_t sl32 = (sl > 8u) ? 8u : static_cast<uint32_t>(sl);
-                    uint32_t surv = nfa_state_mask;
-                    uint32_t gen = 0u;
-                    uint32_t hit_in = 0u;
-                    bool self_hit = false;
-                    for (uint32_t r = 0u; r < sl32; ++r) {
-                        const uint8_t ch = static_cast<uint8_t>((sw >> (r << 3u)) & 0xFFu);
-                        const uint32_t mb =
-                            static_cast<uint32_t>(smem.cm[ch] >> nfa_bbase) & nfa_pat_mask;
-                        surv = (surv << 1u) & mb;
-                        if ((surv & nfa_accept) != 0u) {
-                            hit_in |= (1u << (nfa_len - 2u - r));
-                        }
-                        gen = ((gen << 1u) | 1u) & mb;
-                        if ((gen & nfa_accept) != 0u) {
-                            self_hit = true;
-                        }
-                    }
-                    smem.nfa[tid] = FsstSymNfaTrans{
-                        surv & nfa_state_mask,
-                        gen & nfa_state_mask,
-                        hit_in | (self_hit ? 0x80000000u : 0u),
-                        sl32,
-                    };
+                    tenzza::storage::BlockFsstSymCache::LoadTransformOnly(
+                        v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg,
+                        [&](uint32_t i, uint64_t sw, uint8_t sl) {
+                            const uint32_t sl32 = (sl > 8u) ? 8u : static_cast<uint32_t>(sl);
+                            uint32_t surv = nfa_state_mask;
+                            uint32_t gen = 0u;
+                            uint32_t hit_in = 0u;
+                            bool self_hit = false;
+                            for (uint32_t r = 0u; r < sl32; ++r) {
+                                const uint8_t ch =
+                                    static_cast<uint8_t>((sw >> (r << 3u)) & 0xFFu);
+                                const uint32_t mb =
+                                    static_cast<uint32_t>(smem.cm[ch] >> nfa_bbase) & nfa_pat_mask;
+                                surv = (surv << 1u) & mb;
+                                if ((surv & nfa_accept) != 0u) {
+                                    hit_in |= (1u << (nfa_len - 2u - r));
+                                }
+                                gen = ((gen << 1u) | 1u) & mb;
+                                if ((gen & nfa_accept) != 0u) {
+                                    self_hit = true;
+                                }
+                            }
+                            smem.nfa[i] = FsstSymNfaTrans{
+                                surv & nfa_state_mask,
+                                gen & nfa_state_mask,
+                                hit_in | (self_hit ? 0x80000000u : 0u),
+                                sl32,
+                            };
+                        });
                 } else {
-                    smem.sym[tid] = sw;
-                    smem.slen[tid] = sl;
+                    smem.cache.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id,
+                                    loaded_fsst_seg);
                 }
             } else if constexpr (Mode == kModeLen) {
                 if (is_strpos) {
-                    smem.sym[tid] = v.d_fsst_syms[fbase + tid];
-                    smem.lut[tid] = v.d_fsst_slens[fbase + tid];
-                    smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
+                    const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                    smem.cache.LoadWith(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id,
+                                        loaded_fsst_seg, [&](uint32_t i, uint64_t, uint8_t) {
+                                            smem.utf8[i] = v.d_fsst_utf8_lens[fbase + i];
+                                        });
                 } else {
-                    smem.lut[tid] = is_utf8 ? v.d_fsst_utf8_lens[fbase + tid]
-                                            : v.d_fsst_slens[fbase + tid];
+                    smem.cache.LoadLenOnly(is_utf8 ? v.d_fsst_utf8_lens : v.d_fsst_slens,
+                                           seg.fsst_seg_id, loaded_fsst_seg);
                 }
             } else {
-                const uint64_t sw = v.d_fsst_syms[fbase + tid];
-                const uint8_t sl = v.d_fsst_slens[fbase + tid];
-                smem.sym[tid] = sw;
-                smem.slen[tid] = sl;
-                smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
-                if (check_ascii || check_utf8_bmp) {
-                    const uint32_t sl32 = static_cast<uint32_t>(sl);
-                    const uint64_t lmask =
-                        (sl32 >= 8u) ? ~0ULL
-                                     : ((sl32 == 0u) ? 0ULL : ((1ULL << (sl32 << 3u)) - 1ULL));
-                    smem.non_ascii[tid] =
-                        ((sw & lmask & 0x8080808080808080ULL) != 0ULL) ? 1u : 0u;
-                }
-                if (tid < 4u) {
-                    smem.has_nl[tid] =
-                        v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tid];
-                }
+                const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                smem.cache.LoadWith(
+                    v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg,
+                    [&](uint32_t i, uint64_t sw, uint8_t sl) {
+                        smem.utf8[i] = v.d_fsst_utf8_lens[fbase + i];
+                        if (check_ascii || check_utf8_bmp) {
+                            const uint32_t sl32 = static_cast<uint32_t>(sl);
+                            const uint64_t lmask =
+                                (sl32 >= 8u)
+                                    ? ~0ULL
+                                    : ((sl32 == 0u) ? 0ULL : ((1ULL << (sl32 << 3u)) - 1ULL));
+                            smem.non_ascii[i] =
+                                ((sw & lmask & 0x8080808080808080ULL) != 0ULL) ? 1u : 0u;
+                        }
+                        if (i < 4u) {
+                            smem.has_nl[i] =
+                                v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + i];
+                        }
+                    });
             }
-            __syncthreads();
-            loaded_fsst_seg = seg.fsst_seg_id;
         }
         const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
         const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
@@ -1204,12 +1203,13 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                     }
                     hit = (matched != (cp.negated != 0u)) ? 1u : 0u;
                 } else if constexpr (HasWildcard) {
-                    hit = FsstEvalLikeWildcardUtf8(op_kind, bytes, co, cl, smem.sym, smem.slen, cp)
+                    hit = FsstEvalLikeWildcardUtf8(op_kind, bytes, co, cl, smem.cache.sym,
+                                                   smem.cache.slen, cp)
                               ? 1u
                               : 0u;
                 } else {
-                    hit = FsstEvalPredicate(op_kind, bytes, co, cl, smem.sym, smem.slen, cp,
-                                            cm_ptr)
+                    hit = FsstEvalPredicate(op_kind, bytes, co, cl, smem.cache.sym,
+                                            smem.cache.slen, cp, cm_ptr)
                               ? 1u
                               : 0u;
                 }
@@ -1217,10 +1217,11 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
             } else if constexpr (Mode == kModeLen) {
                 uint32_t res = 0u;
                 if (is_strpos) {
-                    res = FsstEvalStrpos(bytes, co, cl, smem.sym, smem.lut, smem.utf8, cp, cm_ptr);
+                    res = FsstEvalStrpos(bytes, co, cl, smem.cache.sym, smem.cache.slen, smem.utf8,
+                                         cp, cm_ptr);
                 } else if (cl > 0u) {
-                    res = is_utf8 ? FsstMeasureUtf8Len(bytes, co, cl, smem.lut)
-                                  : FsstMeasureLen(bytes, co, cl, smem.lut);
+                    res = is_utf8 ? FsstMeasureUtf8Len(bytes, co, cl, smem.cache.slen)
+                                  : FsstMeasureLen(bytes, co, cl, smem.cache.slen);
                 }
                 d_elen[seg.weights_off + code] = res;
             } else {
@@ -1230,42 +1231,45 @@ __global__ void DictFsstEntryKernel(NativeS1View v, const SegTile *__restrict__ 
                     if (op_kind == TENZZA_STR_OP_HOST_EXTRACT) {
                         uint32_t dec_bytes_unused = 0u;
                         (void)tenzza::tl::FsstFindDelimitedCaptureSlice(
-                            bytes, co, cl, smem.sym, smem.slen, smem.has_nl, sp_desc.capture, so,
-                            sl, dec_bytes_unused);
+                            bytes, co, cl, smem.cache.sym, smem.cache.slen, smem.has_nl,
+                            sp_desc.capture, so, sl, dec_bytes_unused);
                     } else if (op_kind == TENZZA_STR_OP_TRIM_WS ||
                                op_kind == TENZZA_STR_OP_LTRIM_WS ||
                                op_kind == TENZZA_STR_OP_RTRIM_WS) {
-                        FsstFindTrimSlice(bytes, co, cl, smem.sym, smem.slen, op_kind, so, sl);
+                        FsstFindTrimSlice(bytes, co, cl, smem.cache.sym, smem.cache.slen, op_kind,
+                                          so, sl);
                     } else if (op_kind == TENZZA_STR_OP_TRIM_CHARS ||
                                op_kind == TENZZA_STR_OP_LTRIM_CHARS ||
                                op_kind == TENZZA_STR_OP_RTRIM_CHARS) {
-                        FsstFindTrimCharsSlice(bytes, co, cl, smem.sym, smem.slen, op_kind,
-                                               sp_desc.trim_chars, so, sl);
+                        FsstFindTrimCharsSlice(bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                               op_kind, sp_desc.trim_chars, so, sl);
                     } else if (op_kind == TENZZA_STR_OP_LEFT_UTF8 ||
                                op_kind == TENZZA_STR_OP_RIGHT_UTF8) {
-                        FsstFindLeftRightSlice(bytes, co, cl, smem.sym, smem.slen, smem.utf8,
-                                               sp_desc.slice_len,
+                        FsstFindLeftRightSlice(bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                               smem.utf8, sp_desc.slice_len,
                                                op_kind == TENZZA_STR_OP_RIGHT_UTF8, so, sl);
                     } else if (check_ascii) {
                         bool na = false;
-                        sl = FsstMeasureLenAndCheckAscii(bytes, co, cl, smem.slen, smem.non_ascii,
-                                                         na);
+                        sl = FsstMeasureLenAndCheckAscii(bytes, co, cl, smem.cache.slen,
+                                                         smem.non_ascii, na);
                         if (na) l_non_ascii = 1u;
                         so = 0u;
                     } else if (check_utf8_bmp) {
                         bool unsup = false;
                         sl = (op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP)
-                                 ? FsstMeasureLenAndCheckUtf8Bmp<true>(bytes, co, cl, smem.sym,
-                                                                       smem.slen, smem.non_ascii,
-                                                                       unsup)
-                                 : FsstMeasureLenAndCheckUtf8Bmp<false>(bytes, co, cl, smem.sym,
-                                                                        smem.slen, smem.non_ascii,
-                                                                        unsup);
+                                 ? FsstMeasureLenAndCheckUtf8Bmp<true>(bytes, co, cl,
+                                                                       smem.cache.sym,
+                                                                       smem.cache.slen,
+                                                                       smem.non_ascii, unsup)
+                                 : FsstMeasureLenAndCheckUtf8Bmp<false>(bytes, co, cl,
+                                                                        smem.cache.sym,
+                                                                        smem.cache.slen,
+                                                                        smem.non_ascii, unsup);
                         if (unsup) l_non_ascii = 1u;
                         so = 0u;
                     } else {
-                        FsstFindSubstrSlice(bytes, co, cl, smem.sym, smem.slen, smem.utf8, sp_desc,
-                                            so, sl);
+                        FsstFindSubstrSlice(bytes, co, cl, smem.cache.sym, smem.cache.slen,
+                                            smem.utf8, sp_desc, so, sl);
                     }
                     l_dict_bytes += static_cast<uint64_t>(sl);
                 }
@@ -1288,20 +1292,14 @@ __global__ void DictFsstWriteXformEntryKernel(NativeS1View v, const SegTile *__r
                                               const uint32_t *__restrict__ d_df_elen,
                                               const uint32_t *__restrict__ d_df_eoff,
                                               uint8_t *__restrict__ d_df_bytes) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     const uint32_t tid = threadIdx.x;
-    uint32_t loaded_fsst_seg = UINT32_MAX;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable && seg.fsst_seg_id != loaded_fsst_seg) {
-            if (loaded_fsst_seg != UINT32_MAX) __syncthreads();
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tid] = v.d_fsst_syms[fbase + tid];
-            s_slen[tid] = v.d_fsst_slens[fbase + tid];
-            __syncthreads();
-            loaded_fsst_seg = seg.fsst_seg_id;
+        if (seg.has_symtable) {
+            s_fsst.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
         }
         const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
         const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
@@ -1316,8 +1314,8 @@ __global__ void DictFsstWriteXformEntryKernel(NativeS1View v, const SegTile *__r
                     code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, bytes);
                 if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
                     const uint32_t co = static_cast<uint32_t>(sp.ptr - bytes);
-                    FsstDecodeSliceTo<CaseMode>(bytes, co, sp.len, s_sym, s_slen, d_eoff[slot], sl,
-                                                d_df_bytes + d_df_eoff[slot]);
+                    FsstDecodeSliceTo<CaseMode>(bytes, co, sp.len, s_fsst.sym, s_fsst.slen,
+                                                d_eoff[slot], sl, d_df_bytes + d_df_eoff[slot]);
                 }
             }
         }

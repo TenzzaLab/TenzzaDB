@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ephemeral LocalDict Compressed-Domain Weighted Extraction (Tenzza A3).
 // Pure native GPU dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/column_store_internal.hpp"
 #include "runtime/device_context.hpp"
 #include "runtime/memory_arbitrator.hpp"
@@ -771,23 +772,17 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
     int64_t *__restrict__ d_surv_weight,
     uint32_t *__restrict__ d_surv_len,
     uint64_t *__restrict__ d_surv_len64) {
-    __shared__ uint8_t s_slen[256];
-    __shared__ uint32_t s_loaded_fsst;
+    __shared__ tenzza::storage::BlockFsstLenCache s_len;
     const uint32_t tx = threadIdx.x;
-    if (tx == 0u) s_loaded_fsst = 0xFFFFFFFFu;
-    __syncthreads();
+    uint32_t loaded_fsst = tenzza::storage::BlockFsstLenCache::kUnloadedSeg;
     for (uint32_t ti = blockIdx.x; ti < num_tiles; ti += gridDim.x) {
         const LocalDictEntryTile tile = d_tiles[ti];
         const VarcharNativeSegDesc seg = d_segs[tile.seg_idx];
         const uint32_t *precomp_w = UsePrecompWeights ? (d_local_weights + seg.weights_off) : nullptr;
         const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                             seg.has_symtable != 0u && d_fsst_slens != nullptr);
-        if (is_df && s_loaded_fsst != seg.fsst_seg_id) {
-            const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-            s_slen[tx] = d_fsst_slens[fbase + tx];
-            __syncthreads();
-            if (tx == 0u) s_loaded_fsst = seg.fsst_seg_id;
-            __syncthreads();
+        if (is_df) {
+            s_len.Load(d_fsst_slens, seg.fsst_seg_id, loaded_fsst);
         }
 
         for (uint32_t k = tx; k < tile.entry_count; k += 256u) {
@@ -801,7 +796,7 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
                 LocalDictReadSlotSpanDev(seg, code, d_idx, d_bytes);
             uint32_t len = (sp.is_null || sp.ptr == nullptr) ? 0u : sp.len;
             if (len > 0u && is_df) {
-                len = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, s_slen);
+                len = tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, s_len.slen);
             }
             d_surv_seg[out_i] = tile.seg_idx;
             d_surv_code[out_i] = code;
@@ -809,7 +804,6 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
             d_surv_len[out_i] = len;
             d_surv_len64[out_i] = static_cast<uint64_t>(len);
         }
-        __syncthreads();
     }
 }
 
@@ -841,14 +835,11 @@ __global__ void LocalDictMaterializeKernel(
     uint64_t out_bytes,
     uint8_t *__restrict__ d_out_bytes,
     uint32_t *__restrict__ d_out_offsets) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
-    __shared__ uint32_t s_loaded_fsst_id;
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint32_t s_uniform_seg;
     __shared__ uint32_t s_use_smem_fsst;
     const uint32_t tx = threadIdx.x;
-    if (tx == 0u) s_loaded_fsst_id = 0xFFFFFFFFu;
-    __syncthreads();
+    uint32_t loaded_fsst_id = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
 
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
     for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * 256ULL;
@@ -873,15 +864,8 @@ __global__ void LocalDictMaterializeKernel(
         }
         __syncthreads();
         if (s_use_smem_fsst != 0u) {
-            const uint32_t fsst_id = d_segs[s_uniform_seg].fsst_seg_id;
-            if (s_loaded_fsst_id != fsst_id) {
-                const uint64_t fbase = static_cast<uint64_t>(fsst_id) * 256ULL;
-                s_sym[tx] = d_fsst_syms[fbase + tx];
-                s_slen[tx] = d_fsst_slens[fbase + tx];
-                __syncthreads();
-                if (tx == 0u) s_loaded_fsst_id = fsst_id;
-                __syncthreads();
-            }
+            s_fsst.Load(d_fsst_syms, d_fsst_slens, d_segs[s_uniform_seg].fsst_seg_id,
+                        loaded_fsst_id);
         }
         const uint64_t i = base + tx;
         if (i < out_rows) {
@@ -898,8 +882,8 @@ __global__ void LocalDictMaterializeKernel(
                     if (!sp.is_null && sp.ptr != nullptr) {
                         uint8_t *dst = d_out_bytes + off64;
                         if (s_use_smem_fsst != 0u) {
-                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_sym, s_slen,
-                                                               dst, 0u);
+                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_fsst.sym,
+                                                               s_fsst.slen, dst, 0u);
                         } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                                    seg.has_symtable != 0u && d_fsst_syms != nullptr &&
                                    d_fsst_slens != nullptr) {
@@ -989,14 +973,11 @@ __global__ void LocalDictMaterializeSliceKernel(
     uint64_t chunk_bytes,
     uint8_t *__restrict__ d_out_bytes,
     uint32_t *__restrict__ d_out_offsets) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
-    __shared__ uint32_t s_loaded_fsst_id;
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint32_t s_uniform_seg;
     __shared__ uint32_t s_use_smem_fsst;
     const uint32_t tx = threadIdx.x;
-    if (tx == 0u) s_loaded_fsst_id = 0xFFFFFFFFu;
-    __syncthreads();
+    uint32_t loaded_fsst_id = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
 
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * 256ULL;
     for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * 256ULL;
@@ -1027,15 +1008,8 @@ __global__ void LocalDictMaterializeSliceKernel(
         }
         __syncthreads();
         if (s_use_smem_fsst != 0u) {
-            const uint32_t fsst_id = d_segs[s_uniform_seg].fsst_seg_id;
-            if (s_loaded_fsst_id != fsst_id) {
-                const uint64_t fbase = static_cast<uint64_t>(fsst_id) * 256ULL;
-                s_sym[tx] = d_fsst_syms[fbase + tx];
-                s_slen[tx] = d_fsst_slens[fbase + tx];
-                __syncthreads();
-                if (tx == 0u) s_loaded_fsst_id = fsst_id;
-                __syncthreads();
-            }
+            s_fsst.Load(d_fsst_syms, d_fsst_slens, d_segs[s_uniform_seg].fsst_seg_id,
+                        loaded_fsst_id);
         }
         const uint64_t li = base + tx;
         if (li < chunk_rows) {
@@ -1053,8 +1027,8 @@ __global__ void LocalDictMaterializeSliceKernel(
                     if (!sp.is_null && sp.ptr != nullptr) {
                         uint8_t *dst = d_out_bytes + rel_off;
                         if (s_use_smem_fsst != 0u) {
-                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_sym, s_slen,
-                                                               dst, 0u);
+                            (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_fsst.sym,
+                                                               s_fsst.slen, dst, 0u);
                         } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                                    seg.has_symtable != 0u && d_fsst_syms != nullptr &&
                                    d_fsst_slens != nullptr) {

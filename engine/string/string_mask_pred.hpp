@@ -186,21 +186,18 @@ __global__ __launch_bounds__(kBlockThreads) void DictFsstEntryMultiPredKernel(
     const MaskPredOpsDev *__restrict__ d_ops, uint8_t *__restrict__ d_epred) {
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ ::tenzza::storage::BlockFsstSymCache s_fsst;
     const uint64_t *cm0_ptr = nullptr;
     LoadMaskOpsToShared(d_ops, s_ops, s_cm0, cm0_ptr);
 
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = ::tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
         if (seg.has_symtable) {
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tid] = v.d_fsst_syms[fbase + tid];
-            s_slen[tid] = v.d_fsst_slens[fbase + tid];
+            s_fsst.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
         }
-        __syncthreads();
         const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
         const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
         const uint64_t w_off = seg.weights_off;
@@ -220,9 +217,8 @@ __global__ __launch_bounds__(kBlockThreads) void DictFsstEntryMultiPredKernel(
             const uint32_t cl = (seg.has_symtable && sp.ptr != nullptr) ? sp.len : 0u;
             const uint32_t co = (cl > 0u) ? static_cast<uint32_t>(sp.ptr - bytes) : 0u;
             d_epred[w_off + code] =
-                EvalFsstMultiPred(s_ops, bytes, co, cl, s_sym, s_slen, cm0_ptr) ? 1u : 0u;
+                EvalFsstMultiPred(s_ops, bytes, co, cl, s_fsst.sym, s_fsst.slen, cm0_ptr) ? 1u : 0u;
         }
-        __syncthreads();
     }
 }
 
@@ -236,8 +232,7 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
     uint64_t *__restrict__ d_out_mask) {
     __shared__ MaskPredOpsDev s_ops;
     __shared__ uint64_t s_cm0[256];
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ ::tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint8_t s_bits[kBlockThreads];
     __shared__ uint64_t s_in_w[4];
     if constexpr (!kHasInMask) {
@@ -260,7 +255,7 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
     uint32_t seg_idx = 0xFFFFFFFFu;
     VarcharNativeSegDesc seg{};
     uint64_t seg_end = 0ULL;
-    uint32_t loaded_fsst_seg = 0xFFFFFFFFu;
+    uint32_t loaded_fsst_seg = ::tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
 
     for (uint64_t c = c_begin; c < c_end; ++c) {
         const uint64_t base = c * static_cast<uint64_t>(kBlockThreads);
@@ -291,13 +286,7 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
             (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
              (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && d_epred == nullptr)) &&
             seg.has_symtable) {
-            if (loaded_fsst_seg != seg.fsst_seg_id) {
-                const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-                s_sym[tid] = v.d_fsst_syms[fbase + tid];
-                s_slen[tid] = v.d_fsst_slens[fbase + tid];
-                loaded_fsst_seg = seg.fsst_seg_id;
-                __syncthreads();
-            }
+            s_fsst.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
         }
 
         const uint64_t row = base + static_cast<uint64_t>(tid);
@@ -358,7 +347,7 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                             if (ok_v) {
                                 match_bit =
                                     EvalFsstMultiPred(s_ops, v.d_bytes + seg.bytes_off, co, cl,
-                                                      s_sym, s_slen, cm0_ptr)
+                                                      s_fsst.sym, s_fsst.slen, cm0_ptr)
                                         ? 1u
                                         : 0u;
                             }

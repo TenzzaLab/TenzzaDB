@@ -5,6 +5,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_probe_internal.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 #include "ops/join/join_semi_dedup_hashset.hpp"
 
 namespace tenzza::join::core {
@@ -163,18 +164,16 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
                                           const SmallVarcharBuildFilter *d_svf_or_null,
                                           int32_t *d_dict_head, uint32_t *d_dict_snext,
                                           uint64_t *d_dict_h64) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint32_t s_same_seg;
     __shared__ uint32_t s_seg_idx;
     __shared__ uint32_t s_seg_pfx;
-    __shared__ uint32_t s_loaded_fsst_seg;
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     if (tid == 0u) {
         s_same_seg = 0u;
         s_seg_idx = 0u;
         s_seg_pfx = 0u;
-        s_loaded_fsst_seg = 0xFFFFFFFFu;
     }
     __syncthreads();
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
@@ -209,16 +208,10 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
             if (s_same_seg != 0u) {
                 const auto &seg0 = vn.d_segs[s_seg_idx];
                 if (seg0.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg0.has_symtable != 0u &&
-                    seg0.fsst_seg_id != 0xFFFFFFFFu && seg0.fsst_seg_id != s_loaded_fsst_seg &&
-                    vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr) {
-                    const uint64_t fbase = static_cast<uint64_t>(seg0.fsst_seg_id) * 256ULL;
-                    if (tid < 256u) {
-                        s_sym[tid] = vn.d_fsst_syms[fbase + tid];
-                        s_slen[tid] = vn.d_fsst_slens[fbase + tid];
-                    }
-                    __syncthreads();
-                    if (tid == 0u) s_loaded_fsst_seg = seg0.fsst_seg_id;
-                    __syncthreads();
+                    seg0.fsst_seg_id != 0xFFFFFFFFu && vn.d_fsst_syms != nullptr &&
+                    vn.d_fsst_slens != nullptr) {
+                    s_fsst.Load(vn.d_fsst_syms, vn.d_fsst_slens, seg0.fsst_seg_id,
+                                loaded_fsst_seg);
                 }
             }
         }
@@ -284,10 +277,12 @@ __global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
                         elen > 0u && ep != nullptr && vn.d_fsst_syms != nullptr &&
                         vn.d_fsst_slens != nullptr) {
                         const bool use_smem =
-                            (s_same_seg != 0u && s_loaded_fsst_seg == seg.fsst_seg_id);
+                            (s_same_seg != 0u &&
+                             loaded_fsst_seg < tenzza::storage::BlockFsstSymCache::kClearedSeg &&
+                             loaded_fsst_seg == seg.fsst_seg_id);
                         const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                        esym = use_smem ? s_sym : (vn.d_fsst_syms + fbase);
-                        eslen = use_smem ? s_slen : (vn.d_fsst_slens + fbase);
+                        esym = use_smem ? s_fsst.sym : (vn.d_fsst_syms + fbase);
+                        eslen = use_smem ? s_fsst.slen : (vn.d_fsst_slens + fbase);
                         e_fsst = true;
                         dlen = tenzza::tl::FsstMeasureLen(ep, 0u, elen, eslen);
                     } else {

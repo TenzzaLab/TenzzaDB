@@ -5,6 +5,7 @@
 #pragma once
 
 #include "runtime/prim_compat.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/varchar_native_internal.hpp"
 
 #include <algorithm>
@@ -638,12 +639,9 @@ __global__ void FsstVerifyWinnersKernel(
     const uint32_t *__restrict__ d_entry_pos, const uint32_t *__restrict__ d_entry_clen,
     const uint8_t *__restrict__ d_fsst_bytes, uint32_t base_code, uint32_t new_num_entries,
     uint32_t total_fsst_bytes, uint32_t *__restrict__ d_err) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     const uint32_t tx = threadIdx.x;
-    s_sym[tx] = d_sym_table[tx];
-    s_slen[tx] = d_sym_len[tx];
-    __syncthreads();
+    s_fsst.LoadSingleShotFromPtrs(d_sym_table, d_sym_len);
 
     const uint32_t stride = gridDim.x * 256u;
     for (uint32_t nc = base_code + blockIdx.x * 256u + tx; nc < new_num_entries; nc += stride) {
@@ -687,12 +685,12 @@ __global__ void FsstVerifyWinnersKernel(
                 ++pos;
                 i += 2u;
             } else {
-                const uint32_t L = static_cast<uint32_t>(s_slen[c]);
+                const uint32_t L = static_cast<uint32_t>(s_fsst.slen[c]);
                 if (L == 0u || L > 8u || pos + L > sp.len) {
                     ok = false;
                     break;
                 }
-                uint64_t w = s_sym[c];
+                uint64_t w = s_fsst.sym[c];
                 for (uint32_t k = 0u; k < L; ++k) {
                     if (sp.ptr[pos + k] != static_cast<uint8_t>(w & 0xFFULL)) {
                         ok = false;

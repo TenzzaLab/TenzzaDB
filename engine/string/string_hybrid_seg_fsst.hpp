@@ -4,6 +4,7 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe).
 #pragma once
 
+#include "storage/block_fsst_sym_cache.hpp"
 #include "string/string_hybrid_seg_core.hpp"
 #include "string/string_hybrid_long_fsst.hpp"
 
@@ -111,11 +112,11 @@ __global__ void HybridFsstI64Kernel(ExtStrInputDev src,
     __shared__ typename EvalOp::Shared s_op;
     __shared__ HybridSegSlice s_sl;
     __shared__ VarcharNativeSegDesc s_seg;
-    __shared__ uint64_t s_fsst_sym[256];
-    __shared__ uint8_t s_fsst_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint8_t s_valid[kBlockThreads];
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     uint32_t l_null = 0u;
     uint32_t l_unsup = 0u;
     for (uint32_t si = blockIdx.y; si < num_fsst; si += gridDim.y) {
@@ -127,14 +128,10 @@ __global__ void HybridFsstI64Kernel(ExtStrInputDev src,
         __syncthreads();
         if (s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
             src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
-            const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-            s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
-            s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
+            s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
         } else {
-            s_fsst_sym[tid] = 0ULL;
-            s_fsst_slen[tid] = 0u;
+            s_fsst.Clear(loaded_fsst_seg);
         }
-        __syncthreads();
         const uint32_t local_count = s_sl.local_count;
         const uint32_t local_start = s_sl.local_start;
         const uint64_t out_base = s_sl.out_row_base;
@@ -158,12 +155,12 @@ __global__ void HybridFsstI64Kernel(ExtStrInputDev src,
                     } else {
                         uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
-                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst.sym, s_fsst.slen, dec,
                                                      kFsstFastStackBytes, dl)) {
                             dst_i64[out_row] = EvalOp::EvalI64(s_op, dec, dl, u);
                         } else {
                             dst_i64[out_row] = EvalHybridFsstLongI64Cold<EvalOp>(
-                                s_op, cptr, clen, s_fsst_sym, s_fsst_slen, u);
+                                s_op, cptr, clen, s_fsst.sym, s_fsst.slen, u);
                         }
                     }
                     if (u) l_unsup = 1u;
@@ -190,12 +187,12 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
     __shared__ typename EvalOp::Shared s_op;
     __shared__ HybridSegSlice s_sl;
     __shared__ VarcharNativeSegDesc s_seg;
-    __shared__ uint64_t s_fsst_sym[256];
-    __shared__ uint8_t s_fsst_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint16_t s_sym_mask[256];
     __shared__ uint8_t s_valid[kBlockThreads];
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     uint32_t l_null = 0u;
     uint32_t l_unsup = 0u;
     for (uint32_t si = blockIdx.y; si < num_fsst; si += gridDim.y) {
@@ -207,20 +204,16 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
         __syncthreads();
         if (s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
             src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
-            const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-            const uint64_t sw = src.d_fsst_syms[fbase + tid];
-            const uint8_t sl = src.d_fsst_slens[fbase + tid];
-            s_fsst_sym[tid] = sw;
-            s_fsst_slen[tid] = sl;
-            s_sym_mask[tid] = (mreq_lit.count != 0u)
-                                  ? HybridFsstComputeMultiSymMaskDev(sw, sl, mreq_lit)
-                                  : 0u;
+            s_fsst.LoadWith(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg,
+                            [&](uint32_t i, uint64_t sw, uint8_t sl) {
+                                s_sym_mask[i] = (mreq_lit.count != 0u)
+                                                    ? HybridFsstComputeMultiSymMaskDev(sw, sl,
+                                                                                       mreq_lit)
+                                                    : 0u;
+                            });
         } else {
-            s_fsst_sym[tid] = 0ULL;
-            s_fsst_slen[tid] = 0u;
-            s_sym_mask[tid] = 0u;
+            s_fsst.ClearWith(loaded_fsst_seg, [&](uint32_t i) { s_sym_mask[i] = 0u; });
         }
-        __syncthreads();
         const uint32_t local_count = s_sl.local_count;
         const uint32_t local_start = s_sl.local_start;
         const uint64_t out_base = s_sl.out_row_base;
@@ -247,13 +240,13 @@ __global__ void HybridFsstBoolKernel(ExtStrInputDev src,
                                                                   mreq_lit)) {
                         uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
-                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst.sym, s_fsst.slen, dec,
                                                      kFsstFastStackBytes, dl)) {
                             hit = ContainsAnyReqLitDev(dec, dl, mreq_lit) &&
                                   EvalOp::EvalBool(s_op, dec, dl, u);
                         } else {
                             hit = EvalHybridFsstLongBoolCold<EvalOp>(
-                                s_op, cptr, clen, s_fsst_sym, s_fsst_slen, mreq_lit, u);
+                                s_op, cptr, clen, s_fsst.sym, s_fsst.slen, mreq_lit, u);
                         }
                     }
                     if (u) l_unsup = 1u;
@@ -289,18 +282,13 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
     __shared__ uint64_t s_bytes[kBlockThreads];
-    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
-    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
-    __shared__ uint32_t s_fsst_loaded_seg;
+    __shared__ std::conditional_t<HasDictFsst, tenzza::storage::BlockFsstSymCache, uint32_t> s_fsst;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
-    if constexpr (HasDictFsst) {
-        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
-        __syncthreads();
-    } else {
-        (void)s_fsst_sym;
-        (void)s_fsst_slen;
-        (void)s_fsst_loaded_seg;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    if constexpr (!HasDictFsst) {
+        (void)s_fsst;
+        (void)loaded_fsst_seg;
     }
     uint64_t l_bytes = 0ULL;
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
@@ -327,14 +315,8 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
         if constexpr (HasDictFsst) {
             if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                 s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
-                src.d_fsst_slens != nullptr) {
-                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-                s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
-                s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
-                __syncthreads();
-                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
-                __syncthreads();
+                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+                s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
             }
         }
         const uint32_t eid = base + tid;
@@ -355,12 +337,12 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
                 if constexpr (HasDictFsst) {
                     if (is_fsst) {
                         const uint64_t *sym =
-                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
-                                ? s_fsst_sym
+                            (s_same_seg != 0u && loaded_fsst_seg == fsid)
+                                ? s_fsst.sym
                                 : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
                         const uint8_t *slen =
-                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
-                                ? s_fsst_slen
+                            (s_same_seg != 0u && loaded_fsst_seg == fsid)
+                                ? s_fsst.slen
                                 : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
                         uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
@@ -406,18 +388,13 @@ __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
     __shared__ VarcharNativeSegDesc s_seg;
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
-    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
-    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
-    __shared__ uint32_t s_fsst_loaded_seg;
+    __shared__ std::conditional_t<HasDictFsst, tenzza::storage::BlockFsstSymCache, uint32_t> s_fsst;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
-    if constexpr (HasDictFsst) {
-        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
-        __syncthreads();
-    } else {
-        (void)s_fsst_sym;
-        (void)s_fsst_slen;
-        (void)s_fsst_loaded_seg;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    if constexpr (!HasDictFsst) {
+        (void)s_fsst;
+        (void)loaded_fsst_seg;
     }
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
          base += gridDim.x * kBlockThreads) {
@@ -443,14 +420,8 @@ __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
         if constexpr (HasDictFsst) {
             if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                 s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
-                src.d_fsst_slens != nullptr) {
-                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-                s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
-                s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
-                __syncthreads();
-                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
-                __syncthreads();
+                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+                s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
             }
         }
         const uint32_t eid = base + tid;
@@ -470,12 +441,12 @@ __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
                 if constexpr (HasDictFsst) {
                     if (is_fsst) {
                         const uint64_t *sym =
-                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
-                                ? s_fsst_sym
+                            (s_same_seg != 0u && loaded_fsst_seg == fsid)
+                                ? s_fsst.sym
                                 : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
                         const uint8_t *slen =
-                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
-                                ? s_fsst_slen
+                            (s_same_seg != 0u && loaded_fsst_seg == fsid)
+                                ? s_fsst.slen
                                 : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
                         uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
@@ -645,12 +616,12 @@ __global__ void HybridFsstMeasureVarcharKernel(ExtStrInputDev src,
     __shared__ typename EvalOp::Shared s_op;
     __shared__ HybridSegSlice s_sl;
     __shared__ VarcharNativeSegDesc s_seg;
-    __shared__ uint64_t s_fsst_sym[256];
-    __shared__ uint8_t s_fsst_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     uint32_t l_null = 0u;
     uint32_t l_err = 0u;
     uint64_t l_bytes = 0ULL;
@@ -663,14 +634,10 @@ __global__ void HybridFsstMeasureVarcharKernel(ExtStrInputDev src,
         __syncthreads();
         if (s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
             src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
-            const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-            s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
-            s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
+            s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
         } else {
-            s_fsst_sym[tid] = 0ULL;
-            s_fsst_slen[tid] = 0u;
+            s_fsst.Clear(loaded_fsst_seg);
         }
-        __syncthreads();
         const uint32_t local_count = s_sl.local_count;
         const uint32_t local_start = s_sl.local_start;
         const uint64_t out_base = s_sl.out_row_base;
@@ -696,12 +663,12 @@ __global__ void HybridFsstMeasureVarcharKernel(ExtStrInputDev src,
                     } else {
                         uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
-                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                        if (FsstDecompressBoundedDev(cptr, clen, s_fsst.sym, s_fsst.slen, dec,
                                                      kFsstFastStackBytes, dl)) {
                             EvalOp::EvalVarcharMeasure(s_op, dec, dl, olen, u, ovf);
                         } else {
                             EvalHybridFsstLongMeasureCold<EvalOp>(
-                                s_op, cptr, clen, s_fsst_sym, s_fsst_slen, olen, u, ovf);
+                                s_op, cptr, clen, s_fsst.sym, s_fsst.slen, olen, u, ovf);
                         }
                     }
                     if (u) l_err |= kHybridErrUnsup;
@@ -730,10 +697,10 @@ __global__ void HybridFsstWriteVarcharKernel(ExtStrInputDev src,
     __shared__ typename EvalOp::Shared s_op;
     __shared__ HybridSegSlice s_sl;
     __shared__ VarcharNativeSegDesc s_seg;
-    __shared__ uint64_t s_fsst_sym[256];
-    __shared__ uint8_t s_fsst_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     for (uint32_t si = blockIdx.y; si < num_fsst; si += gridDim.y) {
         __syncthreads();
         if (tid == 0u) {
@@ -743,14 +710,10 @@ __global__ void HybridFsstWriteVarcharKernel(ExtStrInputDev src,
         __syncthreads();
         if (s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
             src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
-            const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-            s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
-            s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
+            s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
         } else {
-            s_fsst_sym[tid] = 0ULL;
-            s_fsst_slen[tid] = 0u;
+            s_fsst.Clear(loaded_fsst_seg);
         }
-        __syncthreads();
         const uint32_t local_count = s_sl.local_count;
         const uint32_t local_start = s_sl.local_start;
         const uint64_t out_base = s_sl.out_row_base;
@@ -772,11 +735,11 @@ __global__ void HybridFsstWriteVarcharKernel(ExtStrInputDev src,
             } else {
                 uint8_t dec[kFsstFastStackBytes];
                 uint32_t dl = 0u;
-                if (FsstDecompressBoundedDev(cptr, clen, s_fsst_sym, s_fsst_slen, dec,
+                if (FsstDecompressBoundedDev(cptr, clen, s_fsst.sym, s_fsst.slen, dec,
                                              kFsstFastStackBytes, dl)) {
                     EvalOp::EvalVarcharWrite(s_op, dec, dl, dst);
                 } else {
-                    EvalHybridFsstLongWriteCold<EvalOp>(s_op, cptr, clen, s_fsst_sym, s_fsst_slen,
+                    EvalHybridFsstLongWriteCold<EvalOp>(s_op, cptr, clen, s_fsst.sym, s_fsst.slen,
                                                         dst);
                 }
             }

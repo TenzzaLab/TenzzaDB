@@ -4,6 +4,7 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero warp-size assumptions).
 #pragma once
 
+#include "storage/block_fsst_sym_cache.hpp"
 #include "string/string_hybrid_seg_core.hpp"
 
 #include <cstdint>
@@ -46,8 +47,7 @@ __device__ __forceinline__ void WithFsstFastOrColdDev(const uint8_t *ptr, uint32
 }
 
 struct DictBlockFsstSmem {
-    uint64_t sym[256];
-    uint8_t slen[256];
+    tenzza::storage::BlockFsstSymCache cache;
     alignas(VarcharNativeSegDesc) uint8_t seg_storage[sizeof(VarcharNativeSegDesc)];
     uint32_t ebase;
     uint32_t same_seg;
@@ -66,7 +66,7 @@ __device__ __forceinline__ void InitDictBlockFsstSmem(DictBlockFsstSmem &s) {
         if (threadIdx.x == 0u) {
             s.same_seg = 0u;
             s.ebase = 0u;
-            s.loaded_fsst_seg = 0xFFFFFFFFu;
+            s.loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
         }
         __syncthreads();
     } else {
@@ -116,14 +116,12 @@ __device__ __forceinline__ void LoadDictBlockFsstSmem(const DictDevT &dp, uint32
         __syncthreads();
         if (s.same_seg != 0u && s.seg().encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
             s.seg().has_symtable != 0u && s.seg().fsst_seg_id != 0xFFFFFFFFu &&
-            s.seg().fsst_seg_id != s.loaded_fsst_seg && dp.d_fsst_syms != nullptr &&
-            dp.d_fsst_slens != nullptr) {
-            const uint64_t fbase = static_cast<uint64_t>(s.seg().fsst_seg_id) * 256ULL;
-            s.sym[tid] = dp.d_fsst_syms[fbase + tid];
-            s.slen[tid] = dp.d_fsst_slens[fbase + tid];
-            __syncthreads();
-            if (tid == 0u) s.loaded_fsst_seg = s.seg().fsst_seg_id;
-            __syncthreads();
+            dp.d_fsst_syms != nullptr && dp.d_fsst_slens != nullptr) {
+            uint32_t reg_loaded = s.loaded_fsst_seg;
+            if (s.cache.Load(dp.d_fsst_syms, dp.d_fsst_slens, s.seg().fsst_seg_id, reg_loaded)) {
+                if (tid == 0u) s.loaded_fsst_seg = reg_loaded;
+                __syncthreads();
+            }
         }
     }
 }
@@ -153,9 +151,10 @@ __device__ __forceinline__ bool ReadDictEntrySpanCachedDev(const DictDevT &dp, u
             if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
                 sp.len > 0u) {
                 sp_out.is_fsst = true;
-                if (s.loaded_fsst_seg == seg.fsst_seg_id) {
-                    sp_out.fsst_syms = s.sym;
-                    sp_out.fsst_slens = s.slen;
+                if (s.loaded_fsst_seg < tenzza::storage::BlockFsstSymCache::kClearedSeg &&
+                    s.loaded_fsst_seg == seg.fsst_seg_id) {
+                    sp_out.fsst_syms = s.cache.sym;
+                    sp_out.fsst_slens = s.cache.slen;
                 } else {
                     const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
                     sp_out.fsst_syms = dp.d_fsst_syms + fbase;

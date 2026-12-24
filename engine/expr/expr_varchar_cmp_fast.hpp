@@ -9,6 +9,7 @@
 
 #include "expr/expr_bytecode_vm.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/column_store_internal.hpp"
 #include "runtime/gpu_compat.hpp"
 
@@ -389,12 +390,8 @@ __global__ void EvalFastCmp2VarcharKernel(
     VarcharCmpColDev col0, VarcharCmpColDev col1, uint64_t row_count, uint8_t opcode,
     uint8_t *__restrict__ d_out_bool, uint64_t *__restrict__ d_out_valid_or_bits,
     uint32_t *__restrict__ d_any_null) {
-    __shared__ uint64_t s_sym0[256];
-    __shared__ uint8_t s_slen0[256];
-    __shared__ uint64_t s_sym1[256];
-    __shared__ uint8_t s_slen1[256];
-    __shared__ uint32_t s_loaded_fsst0;
-    __shared__ uint32_t s_loaded_fsst1;
+    __shared__ tenzza::storage::BlockFsstSymCache cache0;
+    __shared__ tenzza::storage::BlockFsstSymCache cache1;
     __shared__ uint32_t s_hint_seg0;
     __shared__ uint32_t s_hint_seg1;
     __shared__ uint32_t s_uni_seg0;
@@ -405,9 +402,9 @@ __global__ void EvalFastCmp2VarcharKernel(
     __shared__ uint8_t s_row_valid[256];
 
     const uint32_t tx = threadIdx.x;
+    uint32_t loaded_fsst0 = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    uint32_t loaded_fsst1 = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     if (tx == 0u) {
-        s_loaded_fsst0 = 0xFFFFFFFFu;
-        s_loaded_fsst1 = 0xFFFFFFFFu;
         s_hint_seg0 = 0u;
         s_hint_seg1 = 0u;
     }
@@ -458,26 +455,12 @@ __global__ void EvalFastCmp2VarcharKernel(
         __syncthreads();
 
         if (s_use_smem0 != 0u) {
-            const uint32_t fid0 = col0.d_segs[s_uni_seg0].fsst_seg_id;
-            if (s_loaded_fsst0 != fid0) {
-                const uint64_t fbase = static_cast<uint64_t>(fid0) * 256ULL;
-                s_sym0[tx] = col0.d_fsst_syms[fbase + tx];
-                s_slen0[tx] = col0.d_fsst_slens[fbase + tx];
-                __syncthreads();
-                if (tx == 0u) s_loaded_fsst0 = fid0;
-                __syncthreads();
-            }
+            cache0.Load(col0.d_fsst_syms, col0.d_fsst_slens, col0.d_segs[s_uni_seg0].fsst_seg_id,
+                        loaded_fsst0);
         }
         if (s_use_smem1 != 0u) {
-            const uint32_t fid1 = col1.d_segs[s_uni_seg1].fsst_seg_id;
-            if (s_loaded_fsst1 != fid1) {
-                const uint64_t fbase = static_cast<uint64_t>(fid1) * 256ULL;
-                s_sym1[tx] = col1.d_fsst_syms[fbase + tx];
-                s_slen1[tx] = col1.d_fsst_slens[fbase + tx];
-                __syncthreads();
-                if (tx == 0u) s_loaded_fsst1 = fid1;
-                __syncthreads();
-            }
+            cache1.Load(col1.d_fsst_syms, col1.d_fsst_slens, col1.d_segs[s_uni_seg1].fsst_seg_id,
+                        loaded_fsst1);
         }
 
         uint8_t res_b = 0u;
@@ -485,9 +468,9 @@ __global__ void EvalFastCmp2VarcharKernel(
         if (tx < bcnt) {
             const uint64_t r = base + tx;
             const RawOrFsstSpan sp0 =
-                ReadColSpanDev(col0, r, s_uni_seg0, s_use_smem0, s_sym0, s_slen0);
+                ReadColSpanDev(col0, r, s_uni_seg0, s_use_smem0, cache0.sym, cache0.slen);
             const RawOrFsstSpan sp1 =
-                ReadColSpanDev(col1, r, s_uni_seg1, s_use_smem1, s_sym1, s_slen1);
+                ReadColSpanDev(col1, r, s_uni_seg1, s_use_smem1, cache1.sym, cache1.slen);
             if (opcode == TENZZA_EOP_IS_DISTINCT_FROM ||
                 opcode == TENZZA_EOP_IS_NOT_DISTINCT_FROM) {
                 const bool want_eq = (opcode == TENZZA_EOP_IS_NOT_DISTINCT_FROM);

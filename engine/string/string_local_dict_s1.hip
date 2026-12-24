@@ -3,6 +3,7 @@
 // materialization, and C ABI entry point.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "storage/block_fsst_sym_cache.hpp"
 #include "string/string_local_dict_s1_common.hpp"
 
 namespace tenzza::string::s1 {
@@ -273,6 +274,7 @@ __global__ void LocalDictSliceAggKernel(NativeS1View v, const SegTile *__restric
                     loc_null_w += static_cast<uint64_t>(weights[tile.start + k]);
                 }
             }
+            __syncthreads();
             continue;
         }
 
@@ -428,7 +430,9 @@ __global__ void LocalDictSliceAggKernel(NativeS1View v, const SegTile *__restric
             }
             if (s_abort != 0u) break;
         }
-        if (s_abort != 0u) break;
+        const bool do_abort = (s_abort != 0u);
+        __syncthreads();
+        if (do_abort) break;
     }
 
     __syncthreads();
@@ -482,8 +486,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                                        uint32_t *__restrict__ d_entry_span) {
     constexpr uint32_t kPass1SmemBytes = kBlockThreads * kDfPass1FastBytes;
     alignas(16) __shared__ uint8_t s_dec[kPass1SmemBytes];
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint64_t s_has_nl[4];
     __shared__ uint16_t s_long_slot[kBlockThreads];
     __shared__ uint16_t s_long_len[kBlockThreads];
@@ -538,6 +541,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
     };
 
     uint8_t *const my_dec = s_dec + tid * kDfPass1FastBytes;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
 
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
@@ -545,14 +549,14 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
         const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable);
         const bool has_nl_tbl = (is_df && v.d_fsst_has_nl != nullptr);
         if (is_df) {
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tid] = v.d_fsst_syms[fbase + tid];
-            s_slen[tid] = v.d_fsst_slens[fbase + tid];
-            if (has_nl_tbl && tid < 4u) {
-                s_has_nl[tid] = v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tid];
-            }
+            s_fsst.LoadWith(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg,
+                            [&](uint32_t i, uint64_t, uint8_t) {
+                                if (has_nl_tbl && i < 4u) {
+                                    s_has_nl[i] = v.d_fsst_has_nl[
+                                        static_cast<size_t>(seg.fsst_seg_id) * 4u + i];
+                                }
+                            });
         }
-        __syncthreads();
 
         const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
         const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
@@ -618,8 +622,8 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                         uint32_t rel_off = 0u, key_len = 0u, h_dlen = 0u;
                         uint64_t h_fast = 0ULL;
                         if (try_host_early &&
-                            FsstHostExtractAndHash(sp.ptr, sp.len, s_sym, s_slen, s_has_nl,
-                                                   seg_has_nl_sym, sp_desc, my_dec,
+                            FsstHostExtractAndHash(sp.ptr, sp.len, s_fsst.sym, s_fsst.slen,
+                                                   s_has_nl, seg_has_nl_sym, sp_desc, my_dec,
                                                    kDfPass1FastBytes, rel_off, key_len, h_fast,
                                                    h_dlen)) {
                             if (filter_neq_empty != 0u && h_dlen == 0u) {
@@ -631,8 +635,8 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                             }
                         } else {
                             uint32_t dlen = 0u;
-                            if (FsstDecodePrefixCapped(sp.ptr, sp.len, s_sym, s_slen, my_dec,
-                                                       kDfPass1FastBytes, dlen)) {
+                            if (FsstDecodePrefixCapped(sp.ptr, sp.len, s_fsst.sym, s_fsst.slen,
+                                                       my_dec, kDfPass1FastBytes, dlen)) {
                                 if (filter_neq_empty != 0u && dlen == 0u) {
                                     if (d_entry_span != nullptr) {
                                         StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
@@ -668,7 +672,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                     const auto sp = VarcharNativeReadLocalDictEntry(
                         code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
                     const uint32_t dlen = FsstMeasureLen(
-                        seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_slen);
+                        seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_fsst.slen);
                     if (dlen > kDfColdSmemDecBytes) {
                         const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
                         if (d_entry_span != nullptr) {
@@ -716,7 +720,8 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                             if (dlen > 0u) {
                                 (void)FsstDecompressTo(seg_bytes,
                                                        static_cast<uint32_t>(sp.ptr - seg_bytes),
-                                                       sp.len, s_sym, s_slen, s_dec + boff, 0u);
+                                                       sp.len, s_fsst.sym, s_fsst.slen,
+                                                       s_dec + boff, 0u);
                             }
                             if (filter_neq_empty != 0u && dlen == 0u) {
                                 if (d_entry_span != nullptr) {
@@ -765,8 +770,7 @@ __global__ void DictFsstSliceAggKernel(
     const uint32_t *__restrict__ d_entry_span) {
     constexpr uint32_t kAggSmemBytes = kBlockThreads * kDfAggTailStride;
     alignas(16) __shared__ uint8_t s_dec[kAggSmemBytes];
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint8_t s_utf8[256];
     __shared__ uint16_t s_long_slot[kBlockThreads];
     __shared__ uint16_t s_long_len[kBlockThreads];
@@ -836,7 +840,8 @@ __global__ void DictFsstSliceAggKernel(
                     const uint64_t d = s_min_st.src[tid];
                     if (d != kEmptySliceDesc) {
                         uint64_t p0 = 0ULL, p1 = 0ULL, p2 = 0ULL, p3 = 0ULL;
-                        DfSrcReadBe256Prefix(v, d, cur_seg_idx, s_sym, s_slen, p0, p1, p2, p3);
+                        DfSrcReadBe256Prefix(v, d, cur_seg_idx, s_fsst.sym, s_fsst.slen, p0, p1,
+                                             p2, p3);
                         s_min_st.pref0[tid] = p0;
                         s_min_st.pref1[tid] = p1;
                         s_min_st.pref2[tid] = p2;
@@ -850,7 +855,8 @@ __global__ void DictFsstSliceAggKernel(
                     const uint64_t d = s_max_st.src[tid];
                     if (d != kEmptySliceDesc) {
                         uint64_t p0 = 0ULL, p1 = 0ULL, p2 = 0ULL, p3 = 0ULL;
-                        DfSrcReadBe256Prefix(v, d, cur_seg_idx, s_sym, s_slen, p0, p1, p2, p3);
+                        DfSrcReadBe256Prefix(v, d, cur_seg_idx, s_fsst.sym, s_fsst.slen, p0, p1,
+                                             p2, p3);
                         s_max_st.pref0[tid] = p0;
                         s_max_st.pref1[tid] = p1;
                         s_max_st.pref2[tid] = p2;
@@ -888,7 +894,7 @@ __global__ void DictFsstSliceAggKernel(
             if (UnpackDfKeyLen(ex_desc) == key_len && s_k0[c] == k0 && s_k1[c] == k1 &&
                 (key_len <= 16u ||
                  DfSliceEqualsFlat(v, ex_desc, key_tail_ptr, key_len - 16u, 16u, cur_seg_idx,
-                                   s_sym, s_slen))) {
+                                   s_fsst.sym, s_fsst.slen))) {
                 smem_hit = true;
                 gslot = gs;
             }
@@ -912,7 +918,7 @@ __global__ void DictFsstSliceAggKernel(
                         src_pref0 <= ReadOnlyLoadU64(&d_ht_min_pref[gslot])) {
                         if (DfAtomicMinMaxSrcSmem<true>(&s_min_st.src[c], src_desc, src_pref0,
                                                         src_pref1, v, full_src_ptr, src_len,
-                                                        cur_seg_idx, s_sym, s_slen)) {
+                                                        cur_seg_idx, s_fsst.sym, s_fsst.slen)) {
                             atomicExch(&s_min_st.dirty[c], 1u);
                         }
                     }
@@ -924,7 +930,7 @@ __global__ void DictFsstSliceAggKernel(
                         src_pref0 >= ReadOnlyLoadU64(&d_ht_max_pref[gslot])) {
                         if (DfAtomicMinMaxSrcSmem<false>(&s_max_st.src[c], src_desc, src_pref0,
                                                          src_pref1, v, full_src_ptr, src_len,
-                                                         cur_seg_idx, s_sym, s_slen)) {
+                                                         cur_seg_idx, s_fsst.sym, s_fsst.slen)) {
                             atomicExch(&s_max_st.dirty[c], 1u);
                         }
                     }
@@ -954,7 +960,7 @@ __global__ void DictFsstSliceAggKernel(
             if (UnpackDfKeyLen(existing) == key_len &&
                 (key_len == 0u ||
                  DfSliceEqualsK16Tail(v, existing, k0, k1, key_tail_ptr, key_len, cur_seg_idx,
-                                      s_sym, s_slen))) {
+                                      s_fsst.sym, s_fsst.slen))) {
                 found = true;
                 break;
             }
@@ -984,12 +990,12 @@ __global__ void DictFsstSliceAggKernel(
             if constexpr (WantMin) {
                 DfAtomicMinMaxSrcFlat<true>(&d_ht_min_src[gslot], &d_ht_min_pref[gslot], src_desc,
                                             src_pref0, src_pref1, v, full_src_ptr, src_len,
-                                            cur_seg_idx, s_sym, s_slen);
+                                            cur_seg_idx, s_fsst.sym, s_fsst.slen);
             }
             if constexpr (WantMax) {
                 DfAtomicMinMaxSrcFlat<false>(&d_ht_max_src[gslot], &d_ht_max_pref[gslot], src_desc,
                                              src_pref0, src_pref1, v, full_src_ptr, src_len,
-                                             cur_seg_idx, s_sym, s_slen);
+                                             cur_seg_idx, s_fsst.sym, s_fsst.slen);
             }
         }
     };
@@ -1022,6 +1028,7 @@ __global__ void DictFsstSliceAggKernel(
     };
 
     uint8_t *const my_ktail = s_dec + tid * kDfAggTailStride;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
 
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         if (tid == 0u) {
@@ -1031,15 +1038,19 @@ __global__ void DictFsstSliceAggKernel(
         const auto seg = v.d_segs[tile.seg_idx];
         const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable);
         const bool has_utf8_lut = (is_df && v.d_fsst_utf8_lens != nullptr);
+        bool reloaded = false;
         if (is_df) {
             const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tid] = v.d_fsst_syms[fbase + tid];
-            s_slen[tid] = v.d_fsst_slens[fbase + tid];
-            if constexpr (SumLenMode == 1) {
-                if (has_utf8_lut) s_utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
-            }
+            reloaded = s_fsst.LoadWith(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id,
+                                       loaded_fsst_seg, [&](uint32_t i, uint64_t, uint8_t) {
+                                           if constexpr (SumLenMode == 1) {
+                                               if (has_utf8_lut) {
+                                                   s_utf8[i] = v.d_fsst_utf8_lens[fbase + i];
+                                               }
+                                           }
+                                       });
         }
-        __syncthreads();
+        if (!reloaded) __syncthreads();
         if (s_abort != 0u) break;
         sync_publish(t != blockIdx.x, is_df ? tile.seg_idx : 0xFFFFFFFFu);
         __syncthreads();
@@ -1194,7 +1205,7 @@ __global__ void DictFsstSliceAggKernel(
                                     }
                                     i += 2u;
                                 } else {
-                                    const uint32_t L = static_cast<uint32_t>(s_slen[c]);
+                                    const uint32_t L = static_cast<uint32_t>(s_fsst.slen[c]);
                                     if constexpr (SumLenMode == 1) {
                                         ulen += static_cast<uint32_t>(s_utf8[c]);
                                     }
@@ -1204,7 +1215,7 @@ __global__ void DictFsstSliceAggKernel(
                                     if (can_skip_sym) {
                                         dlen += L;
                                     } else {
-                                        uint64_t sym = s_sym[c];
+                                        uint64_t sym = s_fsst.sym[c];
                                         for (uint32_t b = 0u; b < L; ++b) {
                                             const uint8_t ch = static_cast<uint8_t>(sym & 0xFFu);
                                             sym >>= 8u;
@@ -1246,7 +1257,7 @@ __global__ void DictFsstSliceAggKernel(
                                         }
                                         i += 2u;
                                     } else {
-                                        dlen += static_cast<uint32_t>(s_slen[c]);
+                                        dlen += static_cast<uint32_t>(s_fsst.slen[c]);
                                         if constexpr (SumLenMode == 1) {
                                             ulen += static_cast<uint32_t>(s_utf8[c]);
                                         }
@@ -1281,7 +1292,7 @@ __global__ void DictFsstSliceAggKernel(
                     const auto sp = VarcharNativeReadLocalDictEntry(
                         code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
                     const uint32_t dlen = FsstMeasureLen(
-                        seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_slen);
+                        seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_fsst.slen);
                     if (dlen > kDfColdSmemDecBytes) {
                         atomicOr(d_overflow, 2u);
                         s_long_len[tid] = 0xFFFFu;
@@ -1326,7 +1337,8 @@ __global__ void DictFsstSliceAggKernel(
                             if (dlen > 0u) {
                                 (void)FsstDecompressTo(seg_bytes,
                                                        static_cast<uint32_t>(sp.ptr - seg_bytes),
-                                                       sp.len, s_sym, s_slen, s_dec + boff, 0u);
+                                                       sp.len, s_fsst.sym, s_fsst.slen,
+                                                       s_dec + boff, 0u);
                             }
                             if (!(filter_neq_empty != 0u && dlen == 0u)) {
                                 process_full_flat(eid, cur_seg_arg,
@@ -1338,10 +1350,10 @@ __global__ void DictFsstSliceAggKernel(
                     done = end;
                 }
             }
-            if (s_abort != 0u) break;
         }
+        const bool do_abort = (s_abort != 0u);
         __syncthreads();
-        if (s_abort != 0u) break;
+        if (do_abort) break;
     }
 
     __syncthreads();

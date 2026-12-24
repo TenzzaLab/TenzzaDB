@@ -5,6 +5,7 @@
 #pragma once
 
 #include "runtime/gpu_device_profile.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 #include "string/string_extended_ops_common.hpp"
 #include "string/string_regex_lit_prefilter.hpp"
 
@@ -829,18 +830,13 @@ __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
     __shared__ VarcharNativeSegDesc s_seg;
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
-    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
-    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
-    __shared__ uint32_t s_fsst_loaded_seg;
+    __shared__ std::conditional_t<HasDictFsst, tenzza::storage::BlockFsstSymCache, uint32_t> s_fsst;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
-    if constexpr (HasDictFsst) {
-        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
-        __syncthreads();
-    } else {
-        (void)s_fsst_sym;
-        (void)s_fsst_slen;
-        (void)s_fsst_loaded_seg;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    if constexpr (!HasDictFsst) {
+        (void)s_fsst;
+        (void)loaded_fsst_seg;
     }
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
          base += gridDim.x * kBlockThreads) {
@@ -867,14 +863,8 @@ __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
         if constexpr (HasDictFsst) {
             if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                 s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
-                src.d_fsst_slens != nullptr) {
-                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-                s_fsst_sym[tid] = src.d_fsst_syms[fbase + tid];
-                s_fsst_slen[tid] = src.d_fsst_slens[fbase + tid];
-                __syncthreads();
-                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
-                __syncthreads();
+                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+                s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
             }
         }
         const uint32_t eid = base + tid;
@@ -896,12 +886,12 @@ __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
                 if constexpr (HasDictFsst) {
                     if (is_fsst) {
                         const uint64_t *sym =
-                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
-                                ? s_fsst_sym
+                            (s_same_seg != 0u && loaded_fsst_seg == fsid)
+                                ? s_fsst.sym
                                 : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
                         const uint8_t *slen =
-                            (s_same_seg != 0u && s_fsst_loaded_seg == fsid)
-                                ? s_fsst_slen
+                            (s_same_seg != 0u && loaded_fsst_seg == fsid)
+                                ? s_fsst.slen
                                 : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
                         uint8_t dec[kFsstFastStackBytes];
                         uint32_t dl = 0u;
@@ -1589,23 +1579,18 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
     __shared__ VarcharNativeSegDesc s_seg;
     __shared__ uint32_t s_ebase;
     __shared__ uint32_t s_same_seg;
-    __shared__ uint64_t s_fsst_sym[HasDictFsst ? 256u : 1u];
-    __shared__ uint8_t s_fsst_slen[HasDictFsst ? 256u : 1u];
+    __shared__ std::conditional_t<HasDictFsst, tenzza::storage::BlockFsstSymCache, uint32_t> s_fsst;
     __shared__ uint16_t s_sym_mask[HasDictFsst ? 256u : 1u];
     __shared__ HybridFsstSymNfaTrans s_fsst_nfa[HasDictFsst ? 256u : 1u];
-    __shared__ uint32_t s_fsst_loaded_seg;
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
     const bool use_sym_nfa = HasDictFsst && CanUseHybridFsstSymNfa(mreq_lit);
-    if constexpr (HasDictFsst) {
-        if (tid == 0u) s_fsst_loaded_seg = 0xFFFFFFFFu;
-        __syncthreads();
-    } else {
-        (void)s_fsst_sym;
-        (void)s_fsst_slen;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    if constexpr (!HasDictFsst) {
+        (void)s_fsst;
         (void)s_sym_mask;
         (void)s_fsst_nfa;
-        (void)s_fsst_loaded_seg;
+        (void)loaded_fsst_seg;
         (void)use_sym_nfa;
     }
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
@@ -1633,23 +1618,18 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
         if constexpr (HasDictFsst) {
             if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
                 s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                s_seg.fsst_seg_id != s_fsst_loaded_seg && src.d_fsst_syms != nullptr &&
-                src.d_fsst_slens != nullptr) {
-                const uint64_t fbase = static_cast<uint64_t>(s_seg.fsst_seg_id) * 256ULL;
-                const uint64_t sw = src.d_fsst_syms[fbase + tid];
-                const uint8_t sl = src.d_fsst_slens[fbase + tid];
-                s_fsst_sym[tid] = sw;
-                s_fsst_slen[tid] = sl;
-                if (use_sym_nfa) {
-                    s_fsst_nfa[tid] = BuildHybridFsstSymNfaDev(sw, sl, mreq_lit);
-                } else {
-                    s_sym_mask[tid] = (mreq_lit.count != 0u)
-                                          ? HybridFsstComputeMultiSymMaskDev(sw, sl, mreq_lit)
-                                          : 0u;
-                }
-                __syncthreads();
-                if (tid == 0u) s_fsst_loaded_seg = s_seg.fsst_seg_id;
-                __syncthreads();
+                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+                s_fsst.LoadWith(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id,
+                                loaded_fsst_seg, [&](uint32_t i, uint64_t sw, uint8_t sl) {
+                                    if (use_sym_nfa) {
+                                        s_fsst_nfa[i] = BuildHybridFsstSymNfaDev(sw, sl, mreq_lit);
+                                    } else {
+                                        s_sym_mask[i] =
+                                            (mreq_lit.count != 0u)
+                                                ? HybridFsstComputeMultiSymMaskDev(sw, sl, mreq_lit)
+                                                : 0u;
+                                    }
+                                });
             }
         }
         const uint32_t eid = base + tid;
@@ -1670,7 +1650,7 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
                 bool hit = false;
                 if constexpr (HasDictFsst) {
                     if (is_fsst) {
-                        const bool use_smem_tbl = (s_same_seg != 0u && s_fsst_loaded_seg == fsid);
+                        const bool use_smem_tbl = (s_same_seg != 0u && loaded_fsst_seg == fsid);
                         bool pass_pre = true;
                         if (use_smem_tbl) {
                             if (use_sym_nfa) {
@@ -1685,11 +1665,11 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
                         } else if (pass_pre) {
                             const uint64_t *sym =
                                 use_smem_tbl
-                                    ? s_fsst_sym
+                                    ? s_fsst.sym
                                     : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
                             const uint8_t *slen =
                                 use_smem_tbl
-                                    ? s_fsst_slen
+                                    ? s_fsst.slen
                                     : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
                             uint8_t dec[kFsstFastStackBytes];
                             uint32_t dl = 0u;

@@ -2,6 +2,7 @@
 // Variant A7 Stage -1: Weighted LocalDict-Entry Exact Top-K Fast Path.
 
 #include "ops/agg/agg_bloom_device_helpers.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 
 namespace tenzza::agg {
 
@@ -549,16 +550,15 @@ __global__ void A7DictFsstWinKeyMetaKernel(tenzza::storage::internal::VNativeCol
                                            uint64_t out_groups, uint32_t *__restrict__ d_lens,
                                            uint64_t *__restrict__ d_valid_bits,
                                            uint32_t *__restrict__ d_any_null) {
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstLenCache s_len;
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const auto seg = vn.d_segs[0];
     const bool is_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
                           vn.d_fsst_slens != nullptr);
     if (is_fsst) {
-        s_slen[tid] = vn.d_fsst_slens[static_cast<size_t>(seg.fsst_seg_id) * 256u + tid];
+        s_len.LoadSingleShot(vn.d_fsst_slens, seg.fsst_seg_id);
     }
-    __syncthreads();
     const uint32_t *idx = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
     const uint8_t *seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
     const uint64_t bstride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -581,7 +581,7 @@ __global__ void A7DictFsstWinKeyMetaKernel(tenzza::storage::internal::VNativeCol
                             len = is_fsst ? tenzza::tl::FsstMeasureLen(
                                                 seg_bytes,
                                                 static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len,
-                                                s_slen)
+                                                s_len.slen)
                                           : sp.len;
                         }
                     }
@@ -597,18 +597,14 @@ __global__ void A7DictFsstWinKeyCopyKernel(tenzza::storage::internal::VNativeCol
                                            const uint32_t *__restrict__ d_win_codes,
                                            uint64_t out_groups, const uint32_t *__restrict__ d_offs,
                                            uint8_t *__restrict__ d_dst_bytes) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     const uint32_t tid = threadIdx.x;
     const auto seg = vn.d_segs[0];
     const bool is_fsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
                           vn.d_fsst_syms != nullptr && vn.d_fsst_slens != nullptr);
     if (is_fsst) {
-        const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-        s_sym[tid] = vn.d_fsst_syms[fbase + tid];
-        s_slen[tid] = vn.d_fsst_slens[fbase + tid];
+        s_fsst.LoadSingleShot(vn.d_fsst_syms, vn.d_fsst_slens, seg.fsst_seg_id);
     }
-    __syncthreads();
     const uint32_t *idx = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
     const uint8_t *seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -623,7 +619,7 @@ __global__ void A7DictFsstWinKeyCopyKernel(tenzza::storage::internal::VNativeCol
         if (sp.is_null != 0u || sp.len == 0u || sp.ptr == nullptr) continue;
         if (is_fsst) {
             (void)tenzza::tl::FsstDecompressTo(seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes),
-                                               sp.len, s_sym, s_slen, d_dst_bytes, off);
+                                               sp.len, s_fsst.sym, s_fsst.slen, d_dst_bytes, off);
         } else {
             uint8_t *dp = d_dst_bytes + off;
             for (uint32_t b = 0u; b < len; ++b) dp[b] = sp.ptr[b];

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Streaming Lock-Free Spin-Free GPU Global Dictionary Builder (TENZZA_COL_VARCHAR_DICT).
 // Pure native GPU dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/column_store_internal.hpp"
 
 namespace tenzza::storage::internal {
@@ -127,12 +128,11 @@ __global__ void DictFsstMeasureKernel(
     const uint8_t *__restrict__ cbytes, const uint32_t *__restrict__ coffs,
     const uint32_t *__restrict__ clens, const uint8_t *__restrict__ sym_len,
     uint32_t n, uint32_t *__restrict__ out_lens) {
-    __shared__ uint8_t s_slen[256];
-    s_slen[threadIdx.x] = sym_len[threadIdx.x];
-    __syncthreads();
+    __shared__ tenzza::storage::BlockFsstLenCache s_len;
+    s_len.LoadSingleShot(sym_len);
     const uint32_t i = blockIdx.x * 256u + threadIdx.x;
     if (i < n) {
-        out_lens[i] = FsstMeasureLen(cbytes, coffs[i], clens[i], s_slen);
+        out_lens[i] = FsstMeasureLen(cbytes, coffs[i], clens[i], s_len.slen);
     }
 }
 
@@ -142,11 +142,8 @@ __global__ void DictFsstDecodeKernel(
     const uint8_t *__restrict__ sym_len, const uint32_t *__restrict__ dec_ends,
     uint32_t n, uint32_t dec_cap, uint8_t *__restrict__ out_dec,
     uint32_t *__restrict__ retry) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
-    s_sym[threadIdx.x] = sym_table[threadIdx.x];
-    s_slen[threadIdx.x] = sym_len[threadIdx.x];
-    __syncthreads();
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
+    s_fsst.LoadSingleShotFromPtrs(sym_table, sym_len);
     const uint32_t i = blockIdx.x * 256u + threadIdx.x;
     if (i < n) {
         const uint32_t d0 = dec_ends[i];
@@ -155,7 +152,7 @@ __global__ void DictFsstDecodeKernel(
             atomicOr(retry, 16u);
             return;
         }
-        FsstDecompressTo(cbytes, coffs[i], clens[i], s_sym, s_slen, out_dec, d0);
+        FsstDecompressTo(cbytes, coffs[i], clens[i], s_fsst.sym, s_fsst.slen, out_dec, d0);
     }
 }
 
