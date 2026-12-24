@@ -664,7 +664,7 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     const int64_t u1 = ConvertTsResToUsDev(static_cast<const int64_t *>(d0)[s0], rk0);
                     const int64_t u2 = ConvertTsResToUsDev(static_cast<const int64_t *>(d1)[s1], rk1);
                     if (!TsUsFiniteDev(u1) || !TsUsFiniteDev(u2)) {
-                        l_err |= kTempFlagInvalidInput;
+                        l_null = 1u;
                     } else {
                         vf = 1u;
                         res = EvalDateDiffTsUsDev(u1, u2, static_cast<uint8_t>(p0),

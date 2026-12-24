@@ -1744,6 +1744,8 @@ int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec 
     auto *d_flags = merge ? ba.Alloc<uint32_t>(count) : nullptr;
     rows = external ? static_cast<uint32_t *>(presorted.ptr) : ba.Alloc<uint32_t>(n);
     if ((count && !d_keys) || (merge && !d_flags) || !rows) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    this->d_keys = d_keys;
+    this->num_part_keys = spec->num_partition_keys;
     BumpAlloc sort = ba;
     parts = global_dense ? nullptr : ba.Alloc<uint32_t>(n);
     peers = peer_ids ? ba.Alloc<uint32_t>(n) : nullptr;

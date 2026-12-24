@@ -237,6 +237,229 @@ __device__ __forceinline__ int32_t ExtractExactDoubleDigitsDev(double v, bool fi
     return nd;
 }
 
+// DuckDB 1.3.0 bundled fmt v6.x Grisu fixed-precision power-of-10 tables
+// (third_party/duckdb/third_party/fmt/include/fmt/format-inl.h:217-260).
+static __device__ __constant__ const uint64_t kGrisuPow10Sig[87] = {
+    0xfa8fd5a0081c0288ULL, 0xbaaee17fa23ebf76ULL, 0x8b16fb203055ac76ULL,
+    0xcf42894a5dce35eaULL, 0x9a6bb0aa55653b2dULL, 0xe61acf033d1a45dfULL,
+    0xab70fe17c79ac6caULL, 0xff77b1fcbebcdc4fULL, 0xbe5691ef416bd60cULL,
+    0x8dd01fad907ffc3cULL, 0xd3515c2831559a83ULL, 0x9d71ac8fada6c9b5ULL,
+    0xea9c227723ee8bcbULL, 0xaecc49914078536dULL, 0x823c12795db6ce57ULL,
+    0xc21094364dfb5637ULL, 0x9096ea6f3848984fULL, 0xd77485cb25823ac7ULL,
+    0xa086cfcd97bf97f4ULL, 0xef340a98172aace5ULL, 0xb23867fb2a35b28eULL,
+    0x84c8d4dfd2c63f3bULL, 0xc5dd44271ad3cdbaULL, 0x936b9fcebb25c996ULL,
+    0xdbac6c247d62a584ULL, 0xa3ab66580d5fdaf6ULL, 0xf3e2f893dec3f126ULL,
+    0xb5b5ada8aaff80b8ULL, 0x87625f056c7c4a8bULL, 0xc9bcff6034c13053ULL,
+    0x964e858c91ba2655ULL, 0xdff9772470297ebdULL, 0xa6dfbd9fb8e5b88fULL,
+    0xf8a95fcf88747d94ULL, 0xb94470938fa89bcfULL, 0x8a08f0f8bf0f156bULL,
+    0xcdb02555653131b6ULL, 0x993fe2c6d07b7facULL, 0xe45c10c42a2b3b06ULL,
+    0xaa242499697392d3ULL, 0xfd87b5f28300ca0eULL, 0xbce5086492111aebULL,
+    0x8cbccc096f5088ccULL, 0xd1b71758e219652cULL, 0x9c40000000000000ULL,
+    0xe8d4a51000000000ULL, 0xad78ebc5ac620000ULL, 0x813f3978f8940984ULL,
+    0xc097ce7bc90715b3ULL, 0x8f7e32ce7bea5c70ULL, 0xd5d238a4abe98068ULL,
+    0x9f4f2726179a2245ULL, 0xed63a231d4c4fb27ULL, 0xb0de65388cc8ada8ULL,
+    0x83c7088e1aab65dbULL, 0xc45d1df942711d9aULL, 0x924d692ca61be758ULL,
+    0xda01ee641a708deaULL, 0xa26da3999aef774aULL, 0xf209787bb47d6b85ULL,
+    0xb454e4a179dd1877ULL, 0x865b86925b9bc5c2ULL, 0xc83553c5c8965d3dULL,
+    0x952ab45cfa97a0b3ULL, 0xde469fbd99a05fe3ULL, 0xa59bc234db398c25ULL,
+    0xf6c69a72a3989f5cULL, 0xb7dcbf5354e9beceULL, 0x88fcf317f22241e2ULL,
+    0xcc20ce9bd35c78a5ULL, 0x98165af37b2153dfULL, 0xe2a0b5dc971f303aULL,
+    0xa8d9d1535ce3b396ULL, 0xfb9b7cd9a4a7443cULL, 0xbb764c4ca7a44410ULL,
+    0x8bab8eefb6409c1aULL, 0xd01fef10a657842cULL, 0x9b10a4e5e9913129ULL,
+    0xe7109bfba19c0c9dULL, 0xac2820d9623bf429ULL, 0x80444b5e7aa7cf85ULL,
+    0xbf21e44003acdd2dULL, 0x8e679c2f5e44ff8fULL, 0xd433179d9c8cb841ULL,
+    0x9e19db92b4e31ba9ULL, 0xeb96bf6ebadf77d9ULL, 0xaf87023b9bf0ee6bULL,
+};
+
+static __device__ __constant__ const int16_t kGrisuPow10Exp[87] = {
+    -1220, -1193, -1166, -1140, -1113, -1087, -1060, -1034, -1007, -980, -954,
+    -927,  -901,  -874,  -847,  -821,  -794,  -768,  -741,  -715,  -688, -661,
+    -635,  -608,  -582,  -555,  -529,  -502,  -475,  -449,  -422,  -396, -369,
+    -343,  -316,  -289,  -263,  -236,  -210,  -183,  -157,  -130,  -103, -77,
+    -50,   -24,   3,     30,    56,    83,    109,   136,   162,   189,  216,
+    242,   269,   295,   322,   348,   375,   402,   428,   455,   481,  508,
+    534,   561,   588,   614,   641,   667,   694,   720,   747,   774,  800,
+    827,   853,   880,   907,   933,   960,   986,   1013,  1039,  1066,
+};
+
+static __device__ __constant__ const uint64_t kGrisuPow10U64[10] = {
+    1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL,
+    100000ULL, 1000000ULL, 10000000ULL, 100000000ULL, 1000000000ULL,
+};
+
+__device__ __forceinline__ uint64_t GrisuMul64Dev(uint64_t lhs, uint64_t rhs) {
+    const uint64_t lo = lhs * rhs;
+    const uint64_t hi = __umul64hi(lhs, rhs);
+    return ((lo & (1ULL << 63u)) != 0ULL) ? (hi + 1ULL) : hi;
+}
+
+__device__ __forceinline__ int32_t GrisuCountDigitsU32Dev(uint32_t n) {
+    if (n >= 1000000000u) return 10;
+    if (n >= 100000000u) return 9;
+    if (n >= 10000000u) return 8;
+    if (n >= 1000000u) return 7;
+    if (n >= 100000u) return 6;
+    if (n >= 10000u) return 5;
+    if (n >= 1000u) return 4;
+    if (n >= 100u) return 3;
+    if (n >= 10u) return 2;
+    return 1;
+}
+
+// Returns 0 = unknown, 1 = up, 2 = down (exact duckdb_fmt get_round_direction).
+__device__ __forceinline__ int32_t GrisuRoundDirDev(uint64_t divisor, uint64_t remainder,
+                                                    uint64_t error) {
+    if (remainder <= divisor - remainder && error * 2ULL <= divisor - remainder * 2ULL) {
+        return 2;
+    }
+    if (remainder >= error && remainder - error >= divisor - (remainder - error)) {
+        return 1;
+    }
+    return 0;
+}
+
+// Port of duckdb_fmt v6.x Grisu fixed-precision (format-inl.h:688-848, 997-1015).
+// Returns true on exact duckdb_fmt Grisu completion, false on digits::error or req_param > 17.
+__device__ __forceinline__ bool TryGrisuFixedDigitsDev(double v, bool fixed_mode,
+                                                       int32_t req_param, uint8_t *digs,
+                                                       int32_t max_digs, int32_t &nd_out,
+                                                       int32_t &exp10_out) {
+    if (req_param > 17) return false;
+    uint64_t bits = 0ULL;
+    memcpy(&bits, &v, sizeof(bits));
+    const uint32_t biased_e_raw = static_cast<uint32_t>((bits >> 52u) & 0x7FFu);
+    uint64_t f = bits & 0xFFFFFFFFFFFFFULL;
+    int32_t e = 0;
+    if (biased_e_raw != 0u) {
+        f |= (1ULL << 52u);
+        e = static_cast<int32_t>(biased_e_raw) - 1075;
+    } else {
+        e = -1074;
+    }
+    const int32_t lead_z = __clzll(f);
+    f <<= static_cast<uint32_t>(lead_z);
+    e -= lead_z;
+
+    const int32_t min_exponent = -60 - (e + 64);
+    const uint64_t prod = static_cast<uint64_t>(min_exponent + 63) * 0x4d104d42ULL +
+                          ((1ULL << 32u) - 1ULL);
+    int32_t index = static_cast<int32_t>(static_cast<int64_t>(prod) >> 32);
+    index = (index + 347) / 8 + 1;
+    if (index < 0 || index >= 87) return false;
+    const int32_t cached_exp10 = -348 + index * 8;
+
+    f = GrisuMul64Dev(f, kGrisuPow10Sig[index]);
+    e = e + static_cast<int32_t>(kGrisuPow10Exp[index]) + 64;
+
+    const uint32_t neg_e = static_cast<uint32_t>(-e);
+    const uint64_t one_f = 1ULL << neg_e;
+    uint32_t integral = static_cast<uint32_t>(f >> neg_e);
+    uint64_t fractional = f & (one_f - 1ULL);
+    int32_t exp = GrisuCountDigitsU32Dev(integral);
+
+    int32_t target_prec = req_param;
+    if (fixed_mode) {
+        target_prec += exp - cached_exp10;
+        if (target_prec < 0) {
+            nd_out = 0;
+            exp10_out = -req_param - 1;
+            return true;
+        }
+        if (target_prec == 0) {
+            const uint64_t div0 = kGrisuPow10U64[exp - 1] << neg_e;
+            const int32_t dir0 = GrisuRoundDirDev(div0, f / 10ULL, 10ULL);
+            if (dir0 == 0) return false;
+            if (dir0 == 1) {
+                digs[0] = '1';
+                nd_out = 1;
+                exp10_out = exp - cached_exp10;
+            } else {
+                nd_out = 0;
+                exp10_out = -req_param - 1;
+            }
+            return true;
+        }
+    }
+    if (target_prec <= 0) target_prec = 1;
+    if (target_prec > max_digs) return false;
+
+    uint64_t error = 1ULL;
+    int32_t size = 0;
+    auto finish_digit = [&](uint8_t digit, uint64_t divisor, uint64_t remainder,
+                            bool is_integral, int32_t &state_out) {
+        digs[size++] = digit;
+        if (size < target_prec) {
+            state_out = 0; // more
+            return;
+        }
+        if (!is_integral && (error >= divisor || error >= divisor - error)) {
+            state_out = -1; // error
+            return;
+        }
+        const int32_t dir = GrisuRoundDirDev(divisor, remainder, error);
+        if (dir == 0) {
+            state_out = -1;
+            return;
+        }
+        if (dir == 1) {
+            ++digs[size - 1];
+            for (int32_t i = size - 1; i > 0 && digs[i] > '9'; --i) {
+                digs[i] = '0';
+                ++digs[i - 1];
+            }
+            if (digs[0] > '9') {
+                if (fixed_mode) {
+                    if (size >= max_digs) {
+                        state_out = -1;
+                        return;
+                    }
+                    digs[0] = '1';
+                    digs[size++] = '0';
+                    nd_out = size;
+                    exp10_out = (exp - cached_exp10) + size - 1;
+                } else {
+                    digs[0] = '1';
+                    nd_out = size;
+                    exp10_out = (exp - cached_exp10) + size;
+                }
+                state_out = 1; // done
+                return;
+            }
+        }
+        nd_out = size;
+        exp10_out = (exp - cached_exp10) + size - 1;
+        state_out = 1; // done
+    };
+
+    do {
+        uint32_t digit = 0u;
+        const uint32_t div_u = static_cast<uint32_t>(kGrisuPow10U64[exp - 1]);
+        if (exp == 1) {
+            digit = integral;
+            integral = 0u;
+        } else {
+            digit = integral / div_u;
+            integral %= div_u;
+        }
+        --exp;
+        const uint64_t rem = (static_cast<uint64_t>(integral) << neg_e) + fractional;
+        int32_t st = 0;
+        finish_digit(static_cast<uint8_t>('0' + digit), kGrisuPow10U64[exp] << neg_e, rem, true, st);
+        if (st != 0) return st > 0;
+    } while (exp > 0);
+
+    for (;;) {
+        fractional *= 10ULL;
+        error *= 10ULL;
+        const uint8_t digit = static_cast<uint8_t>('0' + static_cast<uint32_t>(fractional >> neg_e));
+        fractional &= (one_f - 1ULL);
+        --exp;
+        int32_t st = 0;
+        finish_digit(digit, one_f, fractional, false, st);
+        if (st != 0) return st > 0;
+    }
+}
+
 __device__ __forceinline__ uint32_t WritePaddedDev(const uint8_t *prefix, uint32_t pfx_len,
                                                    const uint8_t *body, uint32_t body_len,
                                                    uint32_t display_w, const FmtSpecDesc &sp,
@@ -390,10 +613,10 @@ __device__ __forceinline__ uint32_t FormatFloatArgDev(double v, const FmtSpecDes
     const bool alt = (sp.flags & 8u) != 0u;
     const uint8_t low_c = (sp.conv == 'F') ? 'f' : ((sp.conv == 'E') ? 'e' : ((sp.conv == 'G') ? 'g' : sp.conv));
 
-    uint8_t body[400];
+    uint8_t body[420];
     uint32_t blen = 0u;
     auto push_b = [&](uint8_t ch) {
-        if (blen < 400u) body[blen++] = ch;
+        if (blen < 420u) body[blen++] = ch;
         else unsup = true;
     };
 
@@ -423,11 +646,14 @@ __device__ __forceinline__ uint32_t FormatFloatArgDev(double v, const FmtSpecDes
         return WritePaddedDev(pfx, pfx_len, body, blen, blen, sp, true, dst_or_null);
     }
 
-    uint8_t digs[360];
+    uint8_t digs[384];
     int32_t exp10 = 0;
     if (low_c == 'f') {
-        const int32_t nd = ExtractExactDoubleDigitsDev(v, true, prec, digs, 350, exp10, unsup);
-        if (unsup) return 0u;
+        int32_t nd = 0;
+        if (prec > 17 || !TryGrisuFixedDigitsDev(v, true, prec, digs, 380, nd, exp10)) {
+            nd = ExtractExactDoubleDigitsDev(v, true, prec, digs, 380, exp10, unsup);
+            if (unsup) return 0u;
+        }
         if (nd == 0) {
             push_b('0');
             if (prec > 0 || alt) {
@@ -458,8 +684,11 @@ __device__ __forceinline__ uint32_t FormatFloatArgDev(double v, const FmtSpecDes
     }
 
     const int32_t sig = (low_c == 'e') ? (prec + 1) : ((prec == 0) ? 1 : prec);
-    int32_t nd = ExtractExactDoubleDigitsDev(v, false, sig, digs, 350, exp10, unsup);
-    if (unsup) return 0u;
+    int32_t nd = 0;
+    if (sig > 17 || !TryGrisuFixedDigitsDev(v, false, sig, digs, 380, nd, exp10)) {
+        nd = ExtractExactDoubleDigitsDev(v, false, sig, digs, 380, exp10, unsup);
+        if (unsup) return 0u;
+    }
     const bool use_exp = (low_c == 'e') || (exp10 < -4 || exp10 >= sig);
     if (low_c == 'g' && !alt) {
         while (nd > 1 && digs[nd - 1] == '0') --nd;
@@ -495,28 +724,25 @@ __device__ __forceinline__ uint32_t FormatFloatArgDev(double v, const FmtSpecDes
     return WritePaddedDev(pfx, pfx_len, body, blen, blen, sp, true, dst_or_null);
 }
 
-// String formatting (width + optional precision in UTF-8 codepoints)
+// String formatting (width + optional precision in UTF-8 codepoints,
+// matching duckdb_fmt count_code_points / code_point_index).
 __device__ __forceinline__ uint32_t FormatStrArgDev(const uint8_t *p, uint32_t len,
                                                     const FmtSpecDesc &sp, uint8_t *dst_or_null,
                                                     bool &unsup) {
+    (void)unsup;
     uint32_t use_bytes = len;
     uint32_t disp_w = 0u;
     const bool has_prec = (sp.flags & 16u) != 0u;
     const uint32_t max_cp = has_prec ? static_cast<uint32_t>(sp.prec) : 0xFFFFFFFFu;
-    uint32_t i = 0u;
-    while (i < len) {
-        if (disp_w >= max_cp) { use_bytes = i; break; }
-        uint32_t st = 0u;
-        const uint32_t cp = r8_regex_uni::DecodeUtf8Step(p, i, len, st);
-        // Fail closed on wide East-Asian/emoji codepoints only when explicit padding width is requested.
-        if (sp.width > 0u && cp >= 0x1100u) {
-            unsup = true;
-            return 0u;
+    for (uint32_t i = 0u; i < len; ++i) {
+        if ((p[i] & 0xC0u) != 0x80u) {
+            if (disp_w >= max_cp) {
+                use_bytes = i;
+                break;
+            }
+            ++disp_w;
         }
-        ++disp_w;
-        i += st;
     }
-    if (i >= len) use_bytes = len;
     return WritePaddedDev(nullptr, 0u, p, use_bytes, disp_w, sp, false, dst_or_null);
 }
 

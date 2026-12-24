@@ -315,93 +315,191 @@ inline void VisitOperatorExpressionsMut(LogicalOperator &op, Fn &&fn) {
     }
 }
 
-inline void EnsureSlotInProjectionMaps(std::vector<LogicalOperator *> &pass_throughs,
-                                       idx_t inner_slot_idx) {
-    idx_t cur_pos = inner_slot_idx;
-    for (size_t i = pass_throughs.size(); i > 0u; --i) {
-        LogicalOperator *pt = pass_throughs[i - 1u];
-        vector<idx_t> *pmap = nullptr;
-        if (pt->type == LogicalOperatorType::LOGICAL_FILTER) {
-            pmap = &pt->Cast<LogicalFilter>().projection_map;
-        } else if (pt->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
-            pmap = &pt->Cast<LogicalOrder>().projection_map;
-        }
-        if (pmap != nullptr && !pmap->empty()) {
-            bool found = false;
-            for (size_t k = 0u; k < pmap->size(); ++k) {
-                if ((*pmap)[k] == cur_pos) {
-                    cur_pos = static_cast<idx_t>(k);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                pmap->push_back(cur_pos);
-                cur_pos = static_cast<idx_t>(pmap->size() - 1u);
-            }
-        }
+inline bool HasConstPatternForFilterCrossing(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
+    if (lname == "parse_path") {
+        return fn.children.size() == 1u ||
+               (fn.children.size() == 2u && fn.children[1] &&
+                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
     }
+    return fn.children.size() >= 2u && fn.children[1] &&
+           fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
 }
 
-inline idx_t ExportLeafRefFromInnerProj(LogicalProjection &inner, size_t skip_slot,
-                                        const BoundColumnRefExpression &leaf_ref,
-                                        std::vector<LogicalOperator *> &pass_throughs) {
+struct CseChainHop {
+    LogicalOperator *op;
+    std::vector<ColumnBinding> in_live;
+    std::vector<size_t> fwd_slots;
+
+    explicit CseChainHop(LogicalOperator *op_in) : op(op_in) {}
+
+    bool IsForwardSlot(size_t idx) const {
+        for (size_t i = 0u; i < fwd_slots.size(); ++i) {
+            if (fwd_slots[i] == idx) return true;
+        }
+        return false;
+    }
+};
+
+inline bool IsBindingInList(const ColumnBinding &b, const std::vector<ColumnBinding> &list) {
+    for (size_t i = 0u; i < list.size(); ++i) {
+        if (list[i] == b) return true;
+    }
+    return false;
+}
+
+inline idx_t EnsureSlotInSingleProjectionMap(LogicalOperator *pt, idx_t cur_pos) {
+    vector<idx_t> *pmap = nullptr;
+    if (pt->type == LogicalOperatorType::LOGICAL_FILTER) {
+        pmap = &pt->Cast<LogicalFilter>().projection_map;
+    } else if (pt->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+        pmap = &pt->Cast<LogicalOrder>().projection_map;
+    }
+    if (pmap == nullptr || pmap->empty()) {
+        return cur_pos;
+    }
+    for (size_t k = 0u; k < pmap->size(); ++k) {
+        if ((*pmap)[k] == cur_pos) {
+            return static_cast<idx_t>(k);
+        }
+    }
+    pmap->push_back(cur_pos);
+    return static_cast<idx_t>(pmap->size() - 1u);
+}
+
+inline ColumnBinding ThreadLeafRefAlongChain(LogicalProjection &inner, size_t inner_skip_slot,
+                                             const BoundColumnRefExpression &leaf_ref,
+                                             std::vector<CseChainHop> &chain,
+                                             size_t target_hop_idx) {
+    idx_t cur_tbl = inner.table_index;
+    idx_t cur_col = 0;
+    idx_t cur_pos = 0;
+    bool found_in_inner = false;
     for (size_t j = 0u; j < inner.expressions.size(); ++j) {
-        if (j == skip_slot || !inner.expressions[j]) continue;
+        if (j == inner_skip_slot || !inner.expressions[j]) continue;
         if (inner.expressions[j]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
             const BoundColumnRefExpression &jr =
                 inner.expressions[j]->Cast<BoundColumnRefExpression>();
             if (jr.depth == 0 && jr.binding == leaf_ref.binding &&
                 jr.return_type == leaf_ref.return_type) {
-                EnsureSlotInProjectionMaps(pass_throughs, static_cast<idx_t>(j));
-                return static_cast<idx_t>(j);
+                cur_col = static_cast<idx_t>(j);
+                cur_pos = static_cast<idx_t>(j);
+                found_in_inner = true;
+                break;
             }
         }
     }
-    const idx_t new_idx = static_cast<idx_t>(inner.expressions.size());
-    inner.expressions.push_back(leaf_ref.Copy());
-    EnsureSlotInProjectionMaps(pass_throughs, new_idx);
-    return new_idx;
+    if (!found_in_inner) {
+        cur_col = static_cast<idx_t>(inner.expressions.size());
+        cur_pos = cur_col;
+        inner.expressions.push_back(leaf_ref.Copy());
+    }
+
+    for (size_t step = 0u; step < target_hop_idx; ++step) {
+        LogicalOperator *hop = chain[step].op;
+        if (hop->type == LogicalOperatorType::LOGICAL_FILTER ||
+            hop->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+            cur_pos = EnsureSlotInSingleProjectionMap(hop, cur_pos);
+        } else if (hop->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+            LogicalProjection &mp = hop->Cast<LogicalProjection>();
+            const ColumnBinding want(cur_tbl, cur_col);
+            bool found_in_mp = false;
+            for (size_t j = 0u; j < mp.expressions.size(); ++j) {
+                if (chain[step].IsForwardSlot(j) || !mp.expressions[j]) continue;
+                if (mp.expressions[j]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                    const BoundColumnRefExpression &jr =
+                        mp.expressions[j]->Cast<BoundColumnRefExpression>();
+                    if (jr.depth == 0 && jr.binding == want &&
+                        jr.return_type == leaf_ref.return_type) {
+                        cur_tbl = mp.table_index;
+                        cur_col = static_cast<idx_t>(j);
+                        cur_pos = static_cast<idx_t>(j);
+                        found_in_mp = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_in_mp) {
+                const idx_t new_idx = static_cast<idx_t>(mp.expressions.size());
+                mp.expressions.push_back(
+                    make_uniq<BoundColumnRefExpression>(leaf_ref.return_type, want));
+                cur_tbl = mp.table_index;
+                cur_col = new_idx;
+                cur_pos = new_idx;
+            }
+        }
+    }
+    return ColumnBinding(cur_tbl, cur_col);
 }
 
-inline void RewriteLeafRefsToInnerExports(unique_ptr<Expression> &expr_ptr,
-                                          LogicalProjection &inner, size_t skip_slot,
-                                          std::vector<LogicalOperator *> &pass_throughs) {
+inline void RewriteLeafRefsForHop(unique_ptr<Expression> &expr_ptr, LogicalProjection &inner,
+                                  size_t inner_skip_slot, std::vector<CseChainHop> &chain,
+                                  size_t target_hop_idx) {
     if (!expr_ptr) return;
     if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
         const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
-        const idx_t exported_idx = ExportLeafRefFromInnerProj(inner, skip_slot, cr, pass_throughs);
-        unique_ptr<Expression> mapped = make_uniq<BoundColumnRefExpression>(
-            cr.return_type, ColumnBinding(inner.table_index, exported_idx));
+        const ColumnBinding exported =
+            ThreadLeafRefAlongChain(inner, inner_skip_slot, cr, chain, target_hop_idx);
+        unique_ptr<Expression> mapped =
+            make_uniq<BoundColumnRefExpression>(cr.return_type, exported);
         mapped->alias = cr.alias;
         expr_ptr = std::move(mapped);
         return;
     }
     ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
-        RewriteLeafRefsToInnerExports(child, inner, skip_slot, pass_throughs);
+        RewriteLeafRefsForHop(child, inner, inner_skip_slot, chain, target_hop_idx);
     });
 }
 
-inline void ReplaceBindingInExpr(unique_ptr<Expression> &expr_ptr, idx_t inner_tbl, idx_t slot_idx,
-                                 const Expression &replacement, bool only_inside_bit_cast,
-                                 bool in_bit_cast, bool preserve_alias) {
-    if (!expr_ptr) return;
-    if (IsBindingRefToSlot(*expr_ptr, inner_tbl, slot_idx)) {
-        if (!only_inside_bit_cast || in_bit_cast) {
-            const std::string saved_alias = expr_ptr->alias;
-            expr_ptr = replacement.Copy();
-            if (preserve_alias && !saved_alias.empty()) {
-                expr_ptr->alias = saved_alias;
-            }
+inline bool ExprContainsAnyBinding(const Expression &expr,
+                                   const std::vector<ColumnBinding> &targets,
+                                   bool only_inside_bit_cast, bool in_bit_cast) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth == 0 && IsBindingInList(cr.binding, targets)) {
+            return !only_inside_bit_cast || in_bit_cast;
         }
-        return;
+        return false;
+    }
+    const bool child_in_bit =
+        (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST &&
+         expr.return_type.id() == LogicalTypeId::BIT);
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found &&
+            ExprContainsAnyBinding(child, targets, only_inside_bit_cast, child_in_bit)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+inline void ReplaceBindingsInExpr(unique_ptr<Expression> &expr_ptr,
+                                  const std::vector<ColumnBinding> &targets,
+                                  const Expression &replacement, bool only_inside_bit_cast,
+                                  bool in_bit_cast, bool preserve_alias) {
+    if (!expr_ptr) return;
+    if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
+        if (cr.depth == 0 && IsBindingInList(cr.binding, targets)) {
+            if (!only_inside_bit_cast || in_bit_cast) {
+                const std::string saved_alias = expr_ptr->alias;
+                expr_ptr = replacement.Copy();
+                if (preserve_alias && !saved_alias.empty()) {
+                    expr_ptr->alias = saved_alias;
+                }
+            }
+            return;
+        }
     }
     const bool child_in_bit =
         (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_CAST &&
          expr_ptr->return_type.id() == LogicalTypeId::BIT);
     ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
-        ReplaceBindingInExpr(child, inner_tbl, slot_idx, replacement, only_inside_bit_cast,
-                             child_in_bit, false);
+        ReplaceBindingsInExpr(child, targets, replacement, only_inside_bit_cast, child_in_bit,
+                              false);
     });
 }
 
@@ -413,48 +511,127 @@ inline bool IsSafePassThroughOp(const LogicalOperator &op) {
            op.type == LogicalOperatorType::LOGICAL_LIMIT;
 }
 
-inline void InlineGpuCseHoistedExprs(unique_ptr<LogicalOperator> &op, int depth) {
+inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
+                                         std::vector<LogicalOperator *> &ancestors, int depth) {
     if (!op || depth > 128) return;
+    ancestors.push_back(op.get());
     for (size_t c = 0u; c < op->children.size(); ++c) {
-        InlineGpuCseHoistedExprs(op->children[c], depth + 1);
+        InlineGpuCseHoistedExprsImpl(op->children[c], ancestors, depth + 1);
     }
+    ancestors.pop_back();
 
-    // Trigger ONLY at binding barriers (PROJECTION or AGGREGATE) so NO ancestor above `op` can
-    // reference `inner.table_index`. All consumers of `inner` live in {op} U pass_throughs.
-    if (op->type != LogicalOperatorType::LOGICAL_PROJECTION &&
-        op->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+    if (op->type != LogicalOperatorType::LOGICAL_PROJECTION || ancestors.empty()) {
         return;
     }
-    if (op->children.size() != 1u || !op->children[0]) return;
 
-    std::vector<LogicalOperator *> pass_throughs;
-    LogicalOperator *cur = op->children[0].get();
-    while (cur != nullptr && IsSafePassThroughOp(*cur)) {
-        pass_throughs.push_back(cur);
-        cur = cur->children[0].get();
-    }
-    if (cur == nullptr || cur->type != LogicalOperatorType::LOGICAL_PROJECTION) return;
-
-    LogicalProjection &inner = cur->Cast<LogicalProjection>();
-    bool changed = false;
+    LogicalProjection &inner = op->Cast<LogicalProjection>();
     const size_t orig_slots = inner.expressions.size();
     for (size_t s = 0u; s < orig_slots; ++s) {
         if (!inner.expressions[s]) continue;
         const CseCandidateKind kind = ClassifyCseInnerExpr(*inner.expressions[s]);
         if (kind == kCseNone) continue;
 
+        std::vector<CseChainHop> chain;
+        std::vector<ColumnBinding> live;
+        live.push_back(ColumnBinding(inner.table_index, static_cast<idx_t>(s)));
         SlotConsumerAnalysis analysis;
-        VisitOperatorExpressionsConst(*op, [&](const Expression &e) {
-            AnalyzeSlotConsumersInExpr(e, inner.table_index, static_cast<idx_t>(s), kind, nullptr,
-                                       0u, analysis);
-        });
-        for (size_t p = 0u; p < pass_throughs.size(); ++p) {
-            VisitOperatorExpressionsConst(*pass_throughs[p], [&](const Expression &e) {
-                AnalyzeSlotConsumersInExpr(e, inner.table_index, static_cast<idx_t>(s), kind,
-                                           nullptr, 0u, analysis);
-            });
+        bool found_closing_barrier = false;
+        bool crossed_filter = false;
+        LogicalOperator *prev = op.get();
+
+        for (size_t ai = ancestors.size(); ai > 0u; --ai) {
+            LogicalOperator *hop = ancestors[ai - 1u];
+            if (!hop || hop->children.size() != 1u || hop->children[0].get() != prev) {
+                break;
+            }
+            if (hop->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+                LogicalProjection &proj = hop->Cast<LogicalProjection>();
+                CseChainHop entry(hop);
+                entry.in_live = live;
+                std::vector<ColumnBinding> next_live;
+                for (size_t j = 0u; j < proj.expressions.size(); ++j) {
+                    if (!proj.expressions[j]) continue;
+                    bool is_fwd = false;
+                    if (proj.expressions[j]->GetExpressionClass() ==
+                        ExpressionClass::BOUND_COLUMN_REF) {
+                        const BoundColumnRefExpression &cr =
+                            proj.expressions[j]->Cast<BoundColumnRefExpression>();
+                        if (cr.depth == 0 && IsBindingInList(cr.binding, live)) {
+                            entry.fwd_slots.push_back(j);
+                            next_live.push_back(
+                                ColumnBinding(proj.table_index, static_cast<idx_t>(j)));
+                            is_fwd = true;
+                        }
+                    }
+                    if (!is_fwd) {
+                        for (size_t bi = 0u; bi < live.size(); ++bi) {
+                            AnalyzeSlotConsumersInExpr(*proj.expressions[j], live[bi].table_index,
+                                                       live[bi].column_index, kind, nullptr, 0u,
+                                                       analysis);
+                        }
+                    }
+                }
+                chain.push_back(entry);
+                if (next_live.empty()) {
+                    found_closing_barrier = true;
+                    break;
+                }
+                live.swap(next_live);
+                prev = hop;
+            } else if (hop->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+                CseChainHop entry(hop);
+                entry.in_live = live;
+                VisitOperatorExpressionsConst(*hop, [&](const Expression &e) {
+                    for (size_t bi = 0u; bi < live.size(); ++bi) {
+                        AnalyzeSlotConsumersInExpr(e, live[bi].table_index, live[bi].column_index,
+                                                   kind, nullptr, 0u, analysis);
+                    }
+                });
+                chain.push_back(entry);
+                found_closing_barrier = true;
+                break;
+            } else if (IsSafePassThroughOp(*hop)) {
+                if (hop->type == LogicalOperatorType::LOGICAL_FILTER) {
+                    crossed_filter = true;
+                }
+                CseChainHop entry(hop);
+                entry.in_live = live;
+                VisitOperatorExpressionsConst(*hop, [&](const Expression &e) {
+                    for (size_t bi = 0u; bi < live.size(); ++bi) {
+                        AnalyzeSlotConsumersInExpr(e, live[bi].table_index, live[bi].column_index,
+                                                   kind, nullptr, 0u, analysis);
+                    }
+                });
+                chain.push_back(entry);
+                if (hop->type == LogicalOperatorType::LOGICAL_FILTER ||
+                    hop->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+                    const vector<ColumnBinding> out_bindings = hop->GetColumnBindings();
+                    std::vector<ColumnBinding> remaining;
+                    for (size_t bi = 0u; bi < live.size(); ++bi) {
+                        for (size_t oi = 0u; oi < out_bindings.size(); ++oi) {
+                            if (out_bindings[oi] == live[bi]) {
+                                remaining.push_back(live[bi]);
+                                break;
+                            }
+                        }
+                    }
+                    live.swap(remaining);
+                    if (live.empty()) {
+                        found_closing_barrier = true;
+                        break;
+                    }
+                }
+                prev = hop;
+            } else {
+                break;
+            }
         }
-        if (analysis.any_unsafe_depth) continue;
+
+        if (!found_closing_barrier || analysis.any_unsafe_depth) continue;
+        if (kind == kCseRegexOrPathList && crossed_filter &&
+            !HasConstPatternForFilterCrossing(*inner.expressions[s])) {
+            continue;
+        }
 
         bool do_inline = false;
         bool only_in_bit = false;
@@ -469,7 +646,6 @@ inline void InlineGpuCseHoistedExprs(unique_ptr<LogicalOperator> &op, int depth)
                 replace_slot_with_zero = (analysis.bit_cast_refs == analysis.total_refs);
             }
         } else {
-            // LIST(VARCHAR) producer: inline iff >= 1 consumer and ALL consumers are fusable.
             if (analysis.total_refs > 0u && analysis.all_fusable_list_consumers) {
                 do_inline = true;
                 replace_slot_with_zero = true;
@@ -477,35 +653,73 @@ inline void InlineGpuCseHoistedExprs(unique_ptr<LogicalOperator> &op, int depth)
         }
         if (!do_inline) continue;
 
-        unique_ptr<Expression> replacement = inner.expressions[s]->Copy();
-        RewriteLeafRefsToInnerExports(replacement, inner, s, pass_throughs);
+        unique_ptr<Expression> orig_expr_copy = inner.expressions[s]->Copy();
+        for (size_t hi = 0u; hi < chain.size(); ++hi) {
+            LogicalOperator *hop = chain[hi].op;
+            bool hop_needs_rewrite = false;
+            if (hop->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+                const LogicalProjection &proj = hop->Cast<LogicalProjection>();
+                for (size_t j = 0u; j < proj.expressions.size(); ++j) {
+                    if (chain[hi].IsForwardSlot(j) || !proj.expressions[j]) continue;
+                    if (ExprContainsAnyBinding(*proj.expressions[j], chain[hi].in_live, only_in_bit,
+                                               false)) {
+                        hop_needs_rewrite = true;
+                        break;
+                    }
+                }
+            } else {
+                VisitOperatorExpressionsConst(*hop, [&](const Expression &e) {
+                    if (!hop_needs_rewrite &&
+                        ExprContainsAnyBinding(e, chain[hi].in_live, only_in_bit, false)) {
+                        hop_needs_rewrite = true;
+                    }
+                });
+            }
+            if (!hop_needs_rewrite) continue;
 
-        VisitOperatorExpressionsMut(*op, [&](unique_ptr<Expression> &e) {
-            ReplaceBindingInExpr(e, inner.table_index, static_cast<idx_t>(s), *replacement,
-                                 only_in_bit, false, true);
-        });
-        for (size_t p = 0u; p < pass_throughs.size(); ++p) {
-            VisitOperatorExpressionsMut(*pass_throughs[p], [&](unique_ptr<Expression> &e) {
-                ReplaceBindingInExpr(e, inner.table_index, static_cast<idx_t>(s), *replacement,
-                                     only_in_bit, false, false);
-            });
+            unique_ptr<Expression> hop_repl = orig_expr_copy->Copy();
+            RewriteLeafRefsForHop(hop_repl, inner, s, chain, hi);
+            const bool is_closing = (hi + 1u == chain.size());
+            if (hop->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+                LogicalProjection &proj = hop->Cast<LogicalProjection>();
+                for (size_t j = 0u; j < proj.expressions.size(); ++j) {
+                    if (chain[hi].IsForwardSlot(j) || !proj.expressions[j]) continue;
+                    ReplaceBindingsInExpr(proj.expressions[j], chain[hi].in_live, *hop_repl,
+                                          only_in_bit, false, is_closing);
+                }
+            } else {
+                VisitOperatorExpressionsMut(*hop, [&](unique_ptr<Expression> &e) {
+                    ReplaceBindingsInExpr(e, chain[hi].in_live, *hop_repl, only_in_bit, false,
+                                          is_closing);
+                });
+            }
         }
+
         if (replace_slot_with_zero) {
             inner.expressions[s] = make_uniq<BoundConstantExpression>(Value::INTEGER(0));
+            for (size_t hi = 0u; hi < chain.size(); ++hi) {
+                if (chain[hi].op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+                    LogicalProjection &proj = chain[hi].op->Cast<LogicalProjection>();
+                    for (size_t fi = 0u; fi < chain[hi].fwd_slots.size(); ++fi) {
+                        proj.expressions[chain[hi].fwd_slots[fi]] =
+                            make_uniq<BoundConstantExpression>(Value::INTEGER(0));
+                    }
+                }
+            }
         }
-        changed = true;
-    }
 
-    if (changed) {
         inner.types.clear();
         inner.ResolveOperatorTypes();
-        for (size_t p = pass_throughs.size(); p > 0u; --p) {
-            pass_throughs[p - 1u]->types.clear();
-            pass_throughs[p - 1u]->ResolveOperatorTypes();
+        for (size_t hi = 0u; hi < chain.size(); ++hi) {
+            chain[hi].op->types.clear();
+            chain[hi].op->ResolveOperatorTypes();
         }
-        op->types.clear();
-        op->ResolveOperatorTypes();
     }
+}
+
+inline void InlineGpuCseHoistedExprs(unique_ptr<LogicalOperator> &op, int depth) {
+    std::vector<LogicalOperator *> ancestors;
+    InlineGpuCseHoistedExprsImpl(op, ancestors, depth);
 }
 
 } // namespace gpu_cse_detail

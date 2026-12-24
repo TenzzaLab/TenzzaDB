@@ -1058,7 +1058,7 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
         }
         guard.dirty = false;
         if ((hm->flags[1] & kDynFlagRangeErr) != 0u) {
-            dst_out->has_nulls = 2u;
+            dst_out->has_nulls = 3u;
             return TENZZA_STRING_ERR_INVALID_ARG;
         }
         if ((hm->flags[1] & kExtFlagUnsup) != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;

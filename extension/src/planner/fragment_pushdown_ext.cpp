@@ -12,9 +12,11 @@
 
 #include "planner/fragment_pushdown.hpp"
 
+#include "executor/expr_eval_ext.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
 #include "planner/fragment_tpch_ops.hpp"
+#include "planner/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_m4_general.hpp"
@@ -61,6 +63,21 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
     std::string bad_coll;
     if (HasNonBinaryVarcharCollationInType(expr.return_type, bad_coll)) return false;
     if (ExprProgramLowerer::LowerExpression(expr, opts).ok) return true;
+    const Expression *sp_src = nullptr;
+    const Expression *sp_delim = nullptr;
+    const Expression *sp_idx = nullptr;
+    if (IsSplitPartCoalescePattern(expr, &sp_src, &sp_delim, &sp_idx)) {
+        return sp_src && sp_delim && sp_idx &&
+               CanEvaluateAggregateFilterTree(*sp_src, opts) &&
+               CanEvaluateAggregateFilterTree(*sp_delim, opts) &&
+               CanEvaluateAggregateFilterTree(*sp_idx, opts);
+    }
+    const Expression *md5_arg = nullptr;
+    bool md5_is_lower = false;
+    if (MatchMd5NumberHalfBitMacro(expr, md5_arg, md5_is_lower)) {
+        (void)md5_is_lower;
+        return md5_arg && CanEvaluateAggregateFilterTree(*md5_arg, opts);
+    }
     switch (expr.GetExpressionClass()) {
     case ExpressionClass::BOUND_CASE: {
         // The recursive projection evaluator guards unselected arms. Validate
@@ -119,12 +136,54 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
         if (expr.GetExpressionType() != ExpressionType::OPERATOR_NOT &&
             expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NULL &&
             expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL &&
-            expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) return false;
+            expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE &&
+            expr.GetExpressionType() != ExpressionType::COMPARE_IN &&
+            expr.GetExpressionType() != ExpressionType::COMPARE_NOT_IN &&
+            expr.GetExpressionType() != ExpressionType::OPERATOR_NULLIF &&
+            expr.GetExpressionType() != ExpressionType::OPERATOR_TRY) return false;
         break;
     case ExpressionClass::BOUND_FUNCTION: {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
-        const auto name = StringUtil::Lower(fn.function.name);
+        if (IsCompressedMaterializationFunctionName(fn.function.name)) {
+            break;
+        }
+        const std::string name = CanonicalizeDuckDbFuncName(fn.function.name);
         if (!ResolveColumnType(fn.return_type).Supported()) return false;
+        // Fused scalar list consumers over zero-materialization LIST(VARCHAR) producers.
+        if (!fn.children.empty() && fn.children[0] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::LIST &&
+            fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+            const bool is_list_consumer =
+                (name == "list_contains" || name == "array_contains" || name == "list_has" ||
+                 name == "list_position" || name == "array_position" || name == "list_indexof" ||
+                 name == "array_indexof" || name == "list_first" || name == "list_last" ||
+                 name == "list_extract" || name == "array_extract" || name == "list_slice" ||
+                 name == "array_slice" || name == "length" || name == "array_length" ||
+                 name == "list_count");
+            if (!is_list_consumer) return false;
+            const auto &prod = fn.children[0]->Cast<BoundFunctionExpression>();
+            if (prod.IsVolatile() || prod.HasSubquery() || prod.HasParameter()) return false;
+            std::string prod_coll;
+            if (HasNonBinaryVarcharCollationInType(prod.return_type, prod_coll)) return false;
+            const std::string prod_name = CanonicalizeDuckDbFuncName(prod.function.name);
+            const bool is_list_prod =
+                (prod_name == "string_split" || prod_name == "str_split" || prod_name == "split" ||
+                 prod_name == "string_to_array" || prod_name == "string_split_regex" ||
+                 prod_name == "str_split_regex" || prod_name == "regexp_split_to_array" ||
+                 prod_name == "regexp_extract_all" || prod_name == "parse_path");
+            if (!is_list_prod) return false;
+            for (size_t i = 0u; i < prod.children.size(); ++i) {
+                if (!prod.children[i] || !CanEvaluateAggregateFilterTree(*prod.children[i], opts)) {
+                    return false;
+                }
+            }
+            for (size_t i = 1u; i < fn.children.size(); ++i) {
+                if (!fn.children[i] || !CanEvaluateAggregateFilterTree(*fn.children[i], opts)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if (name == "concat" || name == "concat_ws" || name == "||" || name == "nullif" ||
             name == "least" || name == "greatest" || name == "date_part" ||
             name == "datepart" || name == "extract" || name == "date_trunc" ||
@@ -165,7 +224,27 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
             name == "isnan" || name == "len" || name == "ord" || name == "ascii" ||
             name == "unicode" || name == "split_part" || name == "instr" ||
             name == "strpos" || name == "position" || name == "starts_with" ||
-            name == "ends_with") {
+            name == "ends_with" || name == "glob" || name == "~~~" || name == "!~~~" ||
+            name == "similar_to" || name == "not_similar_to" || name == "regexp_escape" ||
+            name == "strip_accents" || name == "translate" || name == "repeat" ||
+            name == "chr" || name == "length_grapheme" || name == "left_grapheme" ||
+            name == "right_grapheme" || name == "substring_grapheme" ||
+            name == "substr_grapheme" || name == "parse_dirname" || name == "parse_dirpath" ||
+            name == "parse_filename" || name == "printf" || name == "format" ||
+            name == "bit_length" || name == "hash" || name == "md5" || name == "md5_number" ||
+            name == "md5_number_lower" || name == "md5_number_upper" || name == "sha1" ||
+            name == "sha256" || name == "hex" || name == "to_hex" || name == "from_hex" ||
+            name == "base64" || name == "from_base64" || name == "bin" || name == "unbin" ||
+            name == "to_base" || name == "url_encode" || name == "url_decode" ||
+            name == "encode" || name == "decode" || name == "jaccard" ||
+            name == "jaro_similarity" || name == "jaro_winkler_similarity" ||
+            name == "hamming" || name == "sin" || name == "cos" || name == "tan" ||
+            name == "asin" || name == "acos" || name == "atan" || name == "atan2" ||
+            name == "degrees" || name == "radians" || name == "pi" || name == "sinh" ||
+            name == "cosh" || name == "tanh" || name == "asinh" || name == "acosh" ||
+            name == "atanh" || name == "cot" || name == "even" || name == "factorial" ||
+            name == "gamma" || name == "lgamma" || name == "gcd" || name == "lcm" ||
+            name == "nextafter" || name == "signbit" || name == "fdiv") {
             if (name == "time_bucket" && (fn.children.size() == 2u || fn.children.size() == 3u) &&
                 fn.children[0] && fn.children[1] &&
                 fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
@@ -224,6 +303,7 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
                    name == "replace" || name == "lpad" || name == "rpad" ||
                    name == "regexp_replace" || name == "regexp_matches" ||
                    name == "regexp_full_match" || name == "regexp_extract" ||
+                   name == "array_slice" || name == "list_slice" ||
                    name == "trim" || name == "btrim" ||
                    name == "ltrim" || name == "rtrim") {
             break;

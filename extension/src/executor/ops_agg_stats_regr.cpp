@@ -754,40 +754,6 @@ DeviceColumn RunMadOnGpu(ExecRuntimeState &state, const DeviceTable &input,
             row_med =
                 GatherColumn(m1[0], gid_i32.data.As<int32_t>(), cur_rows, false, state.device_id);
         }
-        // Check if x and med are both +infinity or both -infinity -> throw OutOfRangeException
-        // matching DuckDB 1.3.0 (MAD(TIMESTAMP 'infinity', TIMESTAMP 'infinity') throws, while
-        // MAD(TIMESTAMP '-infinity', TIMESTAMP 'infinity') has finite med == 0 and succeeds).
-        {
-            const int64_t kPosInf = std::numeric_limits<int64_t>::max();
-            const int64_t kNegInf = -std::numeric_limits<int64_t>::max();
-            TenzzaExprProgramDesc infp;
-            std::memset(&infp, 0, sizeof(infp));
-            infp.num_instructions = 11u;
-            infp.output_reg = 10u;
-            infp.output_dtype = TENZZA_DTYPE_BOOL;
-            infp.num_inputs = 2u;
-            infp.max_live_regs = 11u;
-            InitRelExprInstr(infp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, TENZZA_DTYPE_I64);
-            InitRelExprInstr(infp.instructions[1], TENZZA_EOP_COLUMN, 1u, 1u, 0u, TENZZA_DTYPE_I64);
-            InitRelExprInstr(infp.instructions[2], TENZZA_EOP_CONSTANT, 2u, 0u, 0u,
-                             TENZZA_DTYPE_I64, kPosInf);
-            InitRelExprInstr(infp.instructions[3], TENZZA_EOP_CONSTANT, 3u, 0u, 0u,
-                             TENZZA_DTYPE_I64, kNegInf);
-            InitRelExprInstr(infp.instructions[4], TENZZA_EOP_EQUAL, 4u, 0u, 2u, TENZZA_DTYPE_BOOL);
-            InitRelExprInstr(infp.instructions[5], TENZZA_EOP_EQUAL, 5u, 1u, 2u, TENZZA_DTYPE_BOOL);
-            InitRelExprInstr(infp.instructions[6], TENZZA_EOP_AND, 6u, 4u, 5u, TENZZA_DTYPE_BOOL);
-            InitRelExprInstr(infp.instructions[7], TENZZA_EOP_EQUAL, 7u, 0u, 3u, TENZZA_DTYPE_BOOL);
-            InitRelExprInstr(infp.instructions[8], TENZZA_EOP_EQUAL, 8u, 1u, 3u, TENZZA_DTYPE_BOOL);
-            InitRelExprInstr(infp.instructions[9], TENZZA_EOP_AND, 9u, 7u, 8u, TENZZA_DTYPE_BOOL);
-            InitRelExprInstr(infp.instructions[10], TENZZA_EOP_OR, 10u, 6u, 9u, TENZZA_DTYPE_BOOL);
-            std::vector<const DeviceColumn *> iins;
-            iins.push_back(&x_col);
-            iins.push_back(&row_med);
-            DeviceColumn both_inf = RunCompiledProgramOnGpu(state, infp, iins, LogicalType::BOOLEAN);
-            if (AnyTrueRelOnGpu(state, both_inf)) {
-                throw OutOfRangeException("Overflow in timestamp subtraction");
-            }
-        }
         // Checked signed subtraction & ABS matching DuckDB timestamp_t::operator- and TryAbsOperator.
         TenzzaExprProgramDesc absp;
         std::memset(&absp, 0, sizeof(absp));
@@ -807,15 +773,21 @@ DeviceColumn RunMadOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         ains.push_back(&row_med);
         DeviceColumn dev_ts = RunCompiledProgramOnGpu(state, absp, ains, LogicalType::TIMESTAMP);
 
+        // Reinterpret non-negative microsecond deviations zero-copy as UBIGINT (U64) so m2 uses
+        // exact delta-based interpolation matching DuckDB CastInterpolation::Interpolate<interval_t>.
+        dev_ts.dtype = TENZZA_DTYPE_U64;
+        dev_ts.logical_type = LogicalType::UBIGINT;
         std::vector<DeviceColumn> m2 = RunBatchedScalarAggsByDenseGidRel(
             state, gid_cur, total_groups, is_ungrouped,
             std::vector<const DeviceColumn *>(1u, &dev_ts),
             std::vector<const DeviceColumn *>(1u, nullptr),
             std::vector<TenzzaAggOpKind>(1u, TENZZA_AGG_OP_QUANTILE_CONT),
             std::vector<TenzzaAggExtSpec>(1u, qspec),
-            std::vector<LogicalType>(1u, LogicalType::TIMESTAMP),
-            std::vector<TenzzaDType>(1u, TENZZA_DTYPE_I64),
+            std::vector<LogicalType>(1u, LogicalType::UBIGINT),
+            std::vector<TenzzaDType>(1u, TENZZA_DTYPE_U64),
             std::vector<bool>(1u, false));
+        m2[0].dtype = TENZZA_DTYPE_I64;
+        m2[0].logical_type = LogicalType::TIMESTAMP;
 
         // Pack non-negative I64 microseconds into exact PackTenzzaInterval wire format:
         // base = PackTenzzaInterval({0, 0, 0}); result = base + CAST(mad_us AS I128).

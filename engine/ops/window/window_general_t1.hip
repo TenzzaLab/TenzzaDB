@@ -827,20 +827,28 @@ int32_t EvalWindowGeneral(const TenzzaTableDesc *input_table,
         PrepMinMaxU64SegTreeKernel<<<grid, kBlockThreads, 0, stream>>>(
             order.rows, val_col, d_agg_filter, n, nodes, d_abort);
         if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        tenzza::runtime::StreamScopedDeviceBuf tree_offs;
+        if (order.num_part_keys > 0u &&
+            (dst_out->dtype == TENZZA_DTYPE_F32 || dst_out->dtype == TENZZA_DTYPE_F64)) {
+            const int32_t trc = tenzza::window::ext::ComputeDuckDbPartTreeOffsetsHost(
+                order.d_keys, order.num_part_keys, order.rows, order.parts, order.part_starts, n,
+                tree_offs, stream, device_id);
+            if (trc != TENZZA_WIN_OK) return trc;
+        }
         if (is_max) {
             const int32_t brc = BuildSegTree(nodes, seg_meta, MaxU64ValidOp{}, stream, d_abort);
             if (brc != TENZZA_WIN_OK) return brc;
             EvalMinMaxU64SegTreeKernel<<<grid, kBlockThreads, 0, stream>>>(
                 cfg.exclude_kind, order.rows, order.parts, order.part_starts, order.peers,
-                order.peer_starts, d_win_lo, d_win_hi, nodes, seg_meta, n, dst_out->dtype,
-                dst_out->d_data, d_out_valid_flags, MaxU64ValidOp{}, d_abort);
+                order.peer_starts, tree_offs.As<uint32_t>(), d_win_lo, d_win_hi, nodes, seg_meta, n,
+                dst_out->dtype, dst_out->d_data, d_out_valid_flags, MaxU64ValidOp{}, d_abort);
         } else {
             const int32_t brc = BuildSegTree(nodes, seg_meta, MinU64ValidOp{}, stream, d_abort);
             if (brc != TENZZA_WIN_OK) return brc;
             EvalMinMaxU64SegTreeKernel<<<grid, kBlockThreads, 0, stream>>>(
                 cfg.exclude_kind, order.rows, order.parts, order.part_starts, order.peers,
-                order.peer_starts, d_win_lo, d_win_hi, nodes, seg_meta, n, dst_out->dtype,
-                dst_out->d_data, d_out_valid_flags, MinU64ValidOp{}, d_abort);
+                order.peer_starts, tree_offs.As<uint32_t>(), d_win_lo, d_win_hi, nodes, seg_meta, n,
+                dst_out->dtype, dst_out->d_data, d_out_valid_flags, MinU64ValidOp{}, d_abort);
         }
         if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     } else {

@@ -234,6 +234,35 @@ __device__ inline void WriteDecodedValueConverted(void *dst, int32_t dst_dtype, 
     WriteRawBitsIntDst(dst, dst_dtype, idx, v.lo);
 }
 
+// Exact DuckDB 1.3.0 CastInterpolation::Interpolate<timestamp_t> (I64->I64 without k_lo==k_hi
+// bypass, returning INT64_MIN on out-of-range double matching x86_64 std::llround) and
+// CastInterpolation::Interpolate<interval_t> (U64->U64 delta-based exact interpolation).
+__device__ __forceinline__ bool InterpolateInt64QuantileContDev(
+    int32_t src_dtype, int32_t dst_dtype, uint64_t k_lo, uint64_t k_hi, double frac, void *dst,
+    uint64_t idx) {
+    if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
+        const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
+        const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
+        const volatile double t0 = static_cast<double>(v_lo) * (1.0 - frac);
+        const volatile double t1 = static_cast<double>(v_hi) * frac;
+        const double interp = t0 + t1;
+        const int64_t res = (interp >= -9223372036854775808.0 && interp < 9223372036854775808.0)
+                                ? static_cast<int64_t>(llround(interp))
+                                : INT64_MIN;
+        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
+        return true;
+    }
+    if (src_dtype == TENZZA_DTYPE_U64 && dst_dtype == TENZZA_DTYPE_U64) {
+        const uint64_t res =
+            (k_hi >= k_lo)
+                ? (k_lo + static_cast<uint64_t>(llround(static_cast<double>(k_hi - k_lo) * frac)))
+                : (k_lo - static_cast<uint64_t>(llround(static_cast<double>(k_lo - k_hi) * frac)));
+        static_cast<uint64_t *>(dst)[idx] = res;
+        return true;
+    }
+    return false;
+}
+
 __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_t idx,
                                            int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
                                            double frac) {
@@ -262,6 +291,9 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
         WriteF64Dst(dst, dst_dtype, idx, res);
         return;
     }
+    if (InterpolateInt64QuantileContDev(src_dtype, dst_dtype, k_lo, k_hi, frac, dst, idx)) {
+        return;
+    }
     if (k_lo == k_hi) {
         WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
@@ -271,20 +303,6 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
         const auto s_hi = DecodeOrderKey64AsI128(src_dtype, k_hi);
         const auto res = InterpolateI128Trunc(s_lo, s_hi, frac);
         static_cast<TenzzaI128 *>(dst)[idx] = TenzzaI128{res.lo, res.hi};
-        return;
-    }
-    if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
-        const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
-        const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
-        const volatile double t0 = static_cast<double>(v_lo) * (1.0 - frac);
-        const volatile double t1 = static_cast<double>(v_hi) * frac;
-        const double interp = t0 + t1;
-        const int64_t res = (interp >= 9223372036854775808.0)
-                                ? INT64_MAX
-                                : ((interp < -9223372036854775808.0)
-                                       ? INT64_MIN
-                                       : static_cast<int64_t>(llround(interp)));
-        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
         return;
     }
     const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);

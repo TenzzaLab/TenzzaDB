@@ -363,6 +363,7 @@ __global__ void EvalMinMaxU64RmqKernel(
     int32_t frame_kind, TenzzaWindowBoundedFrameSpec bounds, const uint32_t *sorted_rows,
     const uint32_t *part_ids, const uint32_t *part_starts,
     const uint32_t *peer_ids, const uint32_t *peer_starts,
+    const uint32_t *part_tree_offsets,
     const ValidState<uint64_t> *vals, const ValidState<uint64_t> *blk_pref,
     const ValidState<uint64_t> *blk_suff, const ValidState<uint64_t> *st, uint64_t num_blocks,
     uint64_t n, int32_t out_dtype, void *dst_data, uint8_t *out_valid_flags, CombineOp combine) {
@@ -386,6 +387,8 @@ __global__ void EvalMinMaxU64RmqKernel(
         const bool use_segtree_order =
             !is_full_part &&
             (out_dtype == TENZZA_DTYPE_F32 || out_dtype == TENZZA_DTYPE_F64);
+        const uint64_t tree_off =
+            part_tree_offsets ? static_cast<uint64_t>(part_tree_offsets[part_ids[s]]) : 0ULL;
         const ValidState<uint64_t> best = use_segtree_order
             ? SelectFrameExtremum(
                   part_lo, lo, hi + 1ULL, ValidState<uint64_t>{0ULL, 0ULL},
@@ -393,7 +396,7 @@ __global__ void EvalMinMaxU64RmqKernel(
                       return QueryRmqRange(a, b - 1ULL, vals, blk_pref, blk_suff, st,
                                            num_blocks, combine);
                   },
-                  combine)
+                  combine, false, 0ULL, tree_off)
             : QueryRmqRange(lo, hi, vals, blk_pref, blk_suff, st, num_blocks, combine);
         if (best.has_val != 0ULL) {
             DecodeWinMinMaxStateU64(dst_data, out_dtype, orig_row, best);
@@ -441,6 +444,7 @@ __global__ void EvalMinMaxRowsRmqKernel(
     int32_t frame_kind, TenzzaWindowBoundedFrameSpec bounds, const uint32_t *sorted_rows,
     const uint32_t *part_ids, const uint32_t *part_starts,
     const uint32_t *peer_ids, const uint32_t *peer_starts,
+    const uint32_t *part_tree_offsets,
     const uint32_t *vals, const uint32_t *blk_pref, const uint32_t *blk_suff, const uint32_t *st,
     uint64_t num_blocks, uint64_t n, uint32_t *out_src_row_ids, uint8_t *out_valid_flags,
     RowExtremumOp combine, bool return_rows) {
@@ -456,8 +460,16 @@ __global__ void EvalMinMaxRowsRmqKernel(
             out_valid_flags[orig_row] = 0u;
             continue;
         }
+        const uint64_t tree_off =
+            part_tree_offsets ? static_cast<uint64_t>(part_tree_offsets[part_ids[s]]) : 0ULL;
         const uint32_t best = return_rows && frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION
-            ? SelectFrameExtremum(part_lo, lo, hi + 1u, vals, blk_pref, blk_suff, st, num_blocks, combine)
+            ? SelectFrameExtremum<uint32_t>(
+                  part_lo, lo, hi + 1ULL, kNullRowSentinel,
+                  [&](uint64_t a, uint64_t b) {
+                      return QueryRmqRange(a, b - 1ULL, vals, blk_pref, blk_suff, st, num_blocks,
+                                           combine);
+                  },
+                  combine, false, 0ULL, tree_off)
             : QueryRmqRange(lo, hi, vals, blk_pref, blk_suff, st, num_blocks, combine);
         if (best != kNullRowSentinel) {
             out_src_row_ids[orig_row] = best;
@@ -472,7 +484,7 @@ __global__ void EvalMinMaxRowsRmqKernel(
 // Fast direct scan for statically small bounded windows (<= 16 rows) without building RMQ tables.
 __global__ void EvalMinMaxSmallFixedKernel(
     bool is_max, TenzzaWindowBoundedFrameSpec bounds, const uint32_t *sorted_rows,
-    const uint32_t *part_ids, const uint32_t *part_starts,
+    const uint32_t *part_ids, const uint32_t *part_starts, const uint32_t *part_tree_offsets,
     WinDeviceCol val_col, uint64_t n, void *dst_data, uint8_t *out_valid_flags) {
     TENZZA_WIN_GRID_STRIDE(s, n) {
         const uint32_t orig_row = sorted_rows[s];
@@ -520,11 +532,13 @@ __global__ void EvalMinMaxSmallFixedKernel(
                 }
                 return acc;
             };
+            const uint64_t tree_off =
+                part_tree_offsets ? static_cast<uint64_t>(part_tree_offsets[part_ids[s]]) : 0ULL;
             const ValidState<uint64_t> best = is_max
                 ? SelectFrameExtremum(part_lo, lo, hi + 1ULL, ValidState<uint64_t>{0ULL, 0ULL},
-                                      scan_range, MaxU64ValidOp{})
+                                      scan_range, MaxU64ValidOp{}, false, 0ULL, tree_off)
                 : SelectFrameExtremum(part_lo, lo, hi + 1ULL, ValidState<uint64_t>{0ULL, 0ULL},
-                                      scan_range, MinU64ValidOp{});
+                                      scan_range, MinU64ValidOp{}, false, 0ULL, tree_off);
             if (best.has_val != 0ULL) {
                 DecodeWinMinMaxStateU64(dst_data, val_col.dtype, orig_row, best);
                 out_valid_flags[orig_row] = 1u;
@@ -797,9 +811,19 @@ int32_t EvalMinMaxRowsWindow(const WindowOrder &order, const TenzzaWindowSpec &s
         if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         const auto rc = BuildRmqTable(vals, n, rmq_blocks, rmq_levels, pref, suff, st, op, stream);
         if (rc != TENZZA_WIN_OK) return rc;
+        tenzza::runtime::StreamScopedDeviceBuf tree_offs;
+        if (extreme_rows && spec.frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION &&
+            order.num_part_keys > 0u) {
+            const int32_t dev_id = order.lease.raw() ? order.lease.raw()->device_id : 0;
+            const int32_t trc = ComputeDuckDbPartTreeOffsetsHost(
+                order.d_keys, order.num_part_keys, order.rows, order.parts, order.part_starts, n,
+                tree_offs, stream, dev_id);
+            if (trc != TENZZA_WIN_OK) return trc;
+        }
         EvalMinMaxRowsRmqKernel<<<grid, kBlockThreads, 0, stream>>>(
             spec.frame_kind, bounds, order.rows, order.parts, order.part_starts, order.peers,
-            order.peer_starts, vals, pref, suff, st, rmq_blocks, n, ids, valid, op, extreme_rows);
+            order.peer_starts, tree_offs.As<uint32_t>(), vals, pref, suff, st, rmq_blocks, n, ids,
+            valid, op, extreme_rows);
     }
     return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
 }
@@ -812,10 +836,22 @@ int32_t EvalMinMaxFixedWindow(const WindowOrder &order, const TenzzaWindowSpec &
                               uint8_t *valid) {
     const uint32_t grid = GridBlocksFor(n);
     const auto stream = order.lease.stream();
+    const int32_t dev_id = order.lease.raw() ? order.lease.raw()->device_id : 0;
+    const bool need_tree_offs =
+        (order.num_part_keys > 0u) &&
+        (value.dtype == TENZZA_DTYPE_F32 || value.dtype == TENZZA_DTYPE_F64) &&
+        (!use_rmq || spec.frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION);
+    tenzza::runtime::StreamScopedDeviceBuf tree_offs;
+    if (need_tree_offs) {
+        const int32_t trc = ComputeDuckDbPartTreeOffsetsHost(
+            order.d_keys, order.num_part_keys, order.rows, order.parts, order.part_starts, n,
+            tree_offs, stream, dev_id);
+        if (trc != TENZZA_WIN_OK) return trc;
+    }
     if (!use_rmq) {
         EvalMinMaxSmallFixedKernel<<<grid, kBlockThreads, 0, stream>>>(
-            is_max, bounds, order.rows, order.parts, order.part_starts, value, n, dst.d_data,
-            valid);
+            is_max, bounds, order.rows, order.parts, order.part_starts, tree_offs.As<uint32_t>(),
+            value, n, dst.d_data, valid);
         return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
     }
     if (value.dtype == TENZZA_DTYPE_I128) {
@@ -856,16 +892,16 @@ int32_t EvalMinMaxFixedWindow(const WindowOrder &order, const TenzzaWindowSpec &
         if (brc != TENZZA_WIN_OK) return brc;
         EvalMinMaxU64RmqKernel<<<grid, kBlockThreads, 0, stream>>>(
             spec.frame_kind, bounds, order.rows, order.parts, order.part_starts, order.peers,
-            order.peer_starts, vals, pref, suff, st, rmq_blocks, n, dst.dtype, dst.d_data, valid,
-            MaxU64ValidOp{});
+            order.peer_starts, tree_offs.As<uint32_t>(), vals, pref, suff, st, rmq_blocks, n,
+            dst.dtype, dst.d_data, valid, MaxU64ValidOp{});
     } else {
         const int32_t brc = BuildRmqTable(vals, n, rmq_blocks, rmq_levels, pref, suff, st,
                                           MinU64ValidOp{}, stream);
         if (brc != TENZZA_WIN_OK) return brc;
         EvalMinMaxU64RmqKernel<<<grid, kBlockThreads, 0, stream>>>(
             spec.frame_kind, bounds, order.rows, order.parts, order.part_starts, order.peers,
-            order.peer_starts, vals, pref, suff, st, rmq_blocks, n, dst.dtype, dst.d_data, valid,
-            MinU64ValidOp{});
+            order.peer_starts, tree_offs.As<uint32_t>(), vals, pref, suff, st, rmq_blocks, n,
+            dst.dtype, dst.d_data, valid, MinU64ValidOp{});
     }
     return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
 }

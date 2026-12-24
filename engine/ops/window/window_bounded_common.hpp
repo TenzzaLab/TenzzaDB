@@ -7,6 +7,7 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "runtime/prim_compat.hpp"
 #include "storage/column_store_internal.hpp"
 
@@ -125,6 +126,8 @@ struct WindowOrder {
     uint64_t peer_count = 0;
     uint8_t *workspace = nullptr;
     void *host_scalar = nullptr;
+    const WinDeviceCol *d_keys = nullptr;
+    uint32_t num_part_keys = 0u;
 
     int32_t Build(const TenzzaTableDesc *input, const TenzzaWindowSpec *spec,
                   const WinDeviceCol *keys, int32_t device_id, bool need_peers,
@@ -1159,11 +1162,13 @@ __device__ __forceinline__ StateT QueryRmqRange(
 // visits aligned 16^k upper-level blocks bottom-up (left partial then right partial at each
 // level) BEFORE ragged leaves (optional injected cur_row for EXCLUDE TIES, then left fringe,
 // then right fringe). query_range(a, b) evaluates half-open [a, b) in global sorted index space.
+// `tree_base_offset` is the partition's start index within its DuckDB 1.3.0 WindowHashGroup.
 template <typename StateT, typename QueryRangeFn, typename CombineOp>
 __device__ inline StateT SelectFrameExtremum(
     uint64_t part_begin, uint64_t frame_begin, uint64_t frame_end, StateT identity,
     QueryRangeFn query_range, CombineOp combine,
-    bool inject_cur_leaf = false, uint64_t cur_row = 0ULL) {
+    bool inject_cur_leaf = false, uint64_t cur_row = 0ULL,
+    uint64_t tree_base_offset = 0ULL) {
     StateT winner = identity;
     if (frame_begin >= frame_end) {
         if (inject_cur_leaf) {
@@ -1173,11 +1178,14 @@ __device__ inline StateT SelectFrameExtremum(
     }
     auto visit = [&](uint64_t a, uint64_t b) {
         if (a < b) {
-            winner = combine(winner, query_range(part_begin + a, part_begin + b));
+            winner = combine(
+                winner,
+                query_range(part_begin + (a - tree_base_offset),
+                            part_begin + (b - tree_base_offset)));
         }
     };
-    const uint64_t b0 = frame_begin - part_begin;
-    const uint64_t e0 = frame_end - part_begin;
+    const uint64_t b0 = tree_base_offset + (frame_begin - part_begin);
+    const uint64_t e0 = tree_base_offset + (frame_end - part_begin);
     const uint64_t left =
         ((b0 + kWindowSegTreeFanout - 1ULL) / kWindowSegTreeFanout) * kWindowSegTreeFanout;
     const uint64_t right = (e0 / kWindowSegTreeFanout) * kWindowSegTreeFanout;
@@ -1209,6 +1217,344 @@ __device__ inline StateT SelectFrameExtremum(
     visit(b0, left);
     visit(right, e0);
     return winner;
+}
+
+// ---------------------------------------------------------------------------
+// DuckDB 1.3.0 WindowHashGroup Per-Partition Segment-Tree Base Offset Helper
+// Matches PartitionGlobalSinkState::ResizeGroupingData (radix_bits 4..10,
+// shift = 48 - radix_bits) + VectorOperations::Hash / CombineHash + sorted
+// partition layout within each hash bin. O(num_parts) on GPU.
+// ---------------------------------------------------------------------------
+namespace detail {
+
+constexpr uint64_t kDuckDbNullHashConst = 0xbf58476d1ce4e5b9ULL;
+
+inline bool HipFailTreeOff(hipError_t err) {
+    if (err == hipSuccess) return false;
+    (void)hipGetLastError();
+    return true;
+}
+
+inline size_t AlignUpTreeOff(size_t n) {
+    return (n + kScratchAlign - 1u) & ~(kScratchAlign - 1u);
+}
+
+inline uint32_t GridBlocksTreeOff(uint64_t items) {
+    if (items == 0ULL) return 0u;
+    const uint64_t blocks = (items + kBlockThreads - 1ULL) / kBlockThreads;
+    return static_cast<uint32_t>(blocks > kMaxGridBlocks ? kMaxGridBlocks : blocks);
+}
+
+__device__ __forceinline__ uint64_t DuckDbMurmur64Dev(uint64_t x) {
+    x ^= x >> 32u;
+    x *= 0xd6e8feb86659fd93ULL;
+    x ^= x >> 32u;
+    x *= 0xd6e8feb86659fd93ULL;
+    x ^= x >> 32u;
+    return x;
+}
+
+__device__ __forceinline__ uint64_t DuckDbCombineHashDev(uint64_t a, uint64_t b) {
+    a ^= a >> 32u;
+    a *= 0xd6e8feb86659fd93ULL;
+    return a ^ b;
+}
+
+__device__ __forceinline__ uint64_t HashWinColRowDuckDbDev(const WinDeviceCol &col, uint64_t row) {
+    if (col.dtype == TENZZA_DTYPE_VARCHAR) {
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const VarcharNativeRowSpan sp = ReadVarcharWinRowDev(col, row, sym, slen);
+        if (sp.is_null != 0u) return kDuckDbNullHashConst;
+        if (!sp.is_fsst) {
+            const uint64_t len = static_cast<uint64_t>(sp.len);
+            uint64_t h = 0xe17a1465ULL ^ (len * 0xc6a4a7935bd1e995ULL);
+            uint32_t pos = 0u;
+            for (; pos + 8u <= sp.len; pos += 8u) {
+                uint64_t w = 0ULL;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    w |= static_cast<uint64_t>(sp.ptr[pos + k]) << (k << 3u);
+                }
+                h ^= w;
+                h *= 0xd6e8feb86659fd93ULL;
+            }
+            const uint32_t rem = sp.len - pos;
+            if (rem > 0u) {
+                uint64_t hr = 0ULL;
+                for (uint32_t k = 0u; k < rem; ++k) {
+                    hr |= static_cast<uint64_t>(sp.ptr[pos + k]) << (k << 3u);
+                }
+                h ^= hr;
+                h *= 0xd6e8feb86659fd93ULL;
+            }
+            return DuckDbMurmur64Dev(h);
+        }
+        const uint64_t len =
+            static_cast<uint64_t>(tenzza::storage::internal::VNativeRowDecodedLenDev(sp, slen));
+        uint64_t h = 0xe17a1465ULL ^ (len * 0xc6a4a7935bd1e995ULL);
+        uint64_t acc = 0ULL;
+        uint32_t shift = 0u;
+        for (uint32_t i = 0u; i < sp.len; ) {
+            const uint8_t c = sp.ptr[i];
+            if (c == 255u) {
+                if (i + 1u < sp.len) {
+                    acc |= static_cast<uint64_t>(sp.ptr[i + 1u]) << shift;
+                    shift += 8u;
+                    if (shift == 64u) {
+                        h ^= acc;
+                        h *= 0xd6e8feb86659fd93ULL;
+                        acc = 0ULL;
+                        shift = 0u;
+                    }
+                }
+                i += 2u;
+            } else {
+                uint64_t w = sym[c];
+                const uint32_t L = static_cast<uint32_t>(slen[c]);
+                for (uint32_t k = 0u; k < L; ++k) {
+                    acc |= (w & 0xFFULL) << shift;
+                    w >>= 8u;
+                    shift += 8u;
+                    if (shift == 64u) {
+                        h ^= acc;
+                        h *= 0xd6e8feb86659fd93ULL;
+                        acc = 0ULL;
+                        shift = 0u;
+                    }
+                }
+                i += 1u;
+            }
+        }
+        if (shift > 0u) {
+            h ^= acc;
+            h *= 0xd6e8feb86659fd93ULL;
+        }
+        return DuckDbMurmur64Dev(h);
+    }
+    if (!WinColRowValid(col, row)) return kDuckDbNullHashConst;
+    if (col.fixed_width != 0u) {
+        if (col.dtype == TENZZA_DTYPE_F32) {
+            uint32_t bits = static_cast<const uint32_t *>(col.data)[row];
+            if ((bits & 0x7FFFFFFFu) == 0u) bits = 0u;
+            else if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u)
+                bits = 0x7FC00000u;
+            return DuckDbMurmur64Dev(static_cast<uint64_t>(bits));
+        }
+        if (col.dtype == TENZZA_DTYPE_F64) {
+            uint64_t bits = static_cast<const uint64_t *>(col.data)[row];
+            if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) bits = 0ULL;
+            else if ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
+                     (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL)
+                bits = 0x7FF8000000000000ULL;
+            return DuckDbMurmur64Dev(bits);
+        }
+        const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TENZZA_DTYPE_BOOL:
+            return DuckDbMurmur64Dev(sv != 0LL ? 1ULL : 0ULL);
+        case TENZZA_DTYPE_I8:
+            return DuckDbMurmur64Dev(
+                static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int8_t>(sv))));
+        case TENZZA_DTYPE_I16:
+            return DuckDbMurmur64Dev(
+                static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int16_t>(sv))));
+        case TENZZA_DTYPE_I32:
+            return DuckDbMurmur64Dev(
+                static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(sv))));
+        case TENZZA_DTYPE_I64:
+            return DuckDbMurmur64Dev(static_cast<uint64_t>(sv));
+        case TENZZA_DTYPE_U8:
+            return DuckDbMurmur64Dev(static_cast<uint64_t>(sv) & 0xFFULL);
+        case TENZZA_DTYPE_U16:
+            return DuckDbMurmur64Dev(static_cast<uint64_t>(sv) & 0xFFFFULL);
+        case TENZZA_DTYPE_U32:
+            return DuckDbMurmur64Dev(static_cast<uint64_t>(sv) & 0xFFFFFFFFULL);
+        case TENZZA_DTYPE_U64:
+            return DuckDbMurmur64Dev(static_cast<uint64_t>(sv));
+        default:
+            return kDuckDbNullHashConst;
+        }
+    }
+    switch (col.dtype) {
+    case TENZZA_DTYPE_BOOL:
+        return DuckDbMurmur64Dev((static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL);
+    case TENZZA_DTYPE_I8:
+        return DuckDbMurmur64Dev(
+            static_cast<uint64_t>(static_cast<uint32_t>(static_cast<const int8_t *>(col.data)[row])));
+    case TENZZA_DTYPE_I16:
+        return DuckDbMurmur64Dev(
+            static_cast<uint64_t>(static_cast<uint32_t>(static_cast<const int16_t *>(col.data)[row])));
+    case TENZZA_DTYPE_I32:
+        return DuckDbMurmur64Dev(
+            static_cast<uint64_t>(static_cast<uint32_t>(static_cast<const int32_t *>(col.data)[row])));
+    case TENZZA_DTYPE_I64:
+        return DuckDbMurmur64Dev(static_cast<uint64_t>(static_cast<const int64_t *>(col.data)[row]));
+    case TENZZA_DTYPE_U8:
+        return DuckDbMurmur64Dev(static_cast<uint64_t>(static_cast<const uint8_t *>(col.data)[row]));
+    case TENZZA_DTYPE_U16:
+        return DuckDbMurmur64Dev(static_cast<uint64_t>(static_cast<const uint16_t *>(col.data)[row]));
+    case TENZZA_DTYPE_U32:
+        return DuckDbMurmur64Dev(static_cast<uint64_t>(static_cast<const uint32_t *>(col.data)[row]));
+    case TENZZA_DTYPE_U64:
+        return DuckDbMurmur64Dev(static_cast<const uint64_t *>(col.data)[row]);
+    case TENZZA_DTYPE_F32: {
+        uint32_t bits = static_cast<const uint32_t *>(col.data)[row];
+        if ((bits & 0x7FFFFFFFu) == 0u) bits = 0u;
+        else if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u)
+            bits = 0x7FC00000u;
+        return DuckDbMurmur64Dev(static_cast<uint64_t>(bits));
+    }
+    case TENZZA_DTYPE_F64: {
+        uint64_t bits = static_cast<const uint64_t *>(col.data)[row];
+        if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) bits = 0ULL;
+        else if ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
+                 (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL)
+            bits = 0x7FF8000000000000ULL;
+        return DuckDbMurmur64Dev(bits);
+    }
+    case TENZZA_DTYPE_I128: {
+        const TenzzaI128 v = static_cast<const TenzzaI128 *>(col.data)[row];
+        return DuckDbMurmur64Dev(v.lo) ^ DuckDbMurmur64Dev(static_cast<uint64_t>(v.hi));
+    }
+    default:
+        return kDuckDbNullHashConst;
+    }
+}
+
+template <int = 0>
+__global__ void ComputePartHashBinsKernel(const WinDeviceCol *d_keys, uint32_t num_part_keys,
+                                          const uint32_t *rows, const uint32_t *part_starts,
+                                          uint64_t num_parts, uint32_t shift, uint32_t mask,
+                                          uint32_t *bins_out, uint32_t *pids_out) {
+    TENZZA_WIN_GRID_STRIDE(p, num_parts) {
+        const uint32_t r = rows[part_starts[p]];
+        uint64_t h = HashWinColRowDuckDbDev(d_keys[0], r);
+        for (uint32_t k = 1u; k < num_part_keys; ++k) {
+            h = DuckDbCombineHashDev(h, HashWinColRowDuckDbDev(d_keys[k], r));
+        }
+        bins_out[p] = static_cast<uint32_t>((h >> shift) & static_cast<uint64_t>(mask));
+        pids_out[p] = static_cast<uint32_t>(p);
+    }
+}
+
+template <int = 0>
+__global__ void GatherPartLensAndBinFirstKernel(const uint32_t *bins_sorted,
+                                                const uint32_t *pids_sorted,
+                                                const uint32_t *part_starts, uint64_t num_parts,
+                                                uint32_t *lens_sorted, uint32_t *bin_first) {
+    TENZZA_WIN_GRID_STRIDE(i, num_parts) {
+        const uint32_t orig_p = pids_sorted[i];
+        lens_sorted[i] = part_starts[orig_p + 1u] - part_starts[orig_p];
+        if (i == 0ULL || bins_sorted[i] != bins_sorted[i - 1ULL]) {
+            bin_first[bins_sorted[i]] = static_cast<uint32_t>(i);
+        }
+    }
+}
+
+template <int = 0>
+__global__ void ScatterPartTreeOffsetsKernel(const uint32_t *bins_sorted,
+                                             const uint32_t *pids_sorted, const uint32_t *pref,
+                                             const uint32_t *bin_first, uint64_t num_parts,
+                                             uint32_t *part_tree_offsets_out) {
+    TENZZA_WIN_GRID_STRIDE(i, num_parts) {
+        const uint32_t orig_p = pids_sorted[i];
+        const uint32_t first_i = bin_first[bins_sorted[i]];
+        part_tree_offsets_out[orig_p] = pref[i] - pref[first_i];
+    }
+}
+
+} // namespace detail
+
+inline int32_t ComputeDuckDbPartTreeOffsetsHost(
+    const WinDeviceCol *d_keys, uint32_t num_part_keys, const uint32_t *rows,
+    const uint32_t *parts, const uint32_t *part_starts, uint64_t n,
+    tenzza::runtime::StreamScopedDeviceBuf &out_buf, hipStream_t stream, int32_t device_id) {
+    out_buf.Reset();
+    if (num_part_keys == 0u || d_keys == nullptr || rows == nullptr || parts == nullptr ||
+        part_starts == nullptr || n == 0ULL) {
+        return TENZZA_WIN_OK;
+    }
+    uint32_t last_part = 0u;
+    if (detail::HipFailTreeOff(hipMemcpyAsync(&last_part, parts + (n - 1ULL), sizeof(uint32_t),
+                                              hipMemcpyDeviceToHost, stream)) ||
+        detail::HipFailTreeOff(hipStreamSynchronize(stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+    const uint64_t num_parts = static_cast<uint64_t>(last_part) + 1ULL;
+    if (num_parts <= 1ULL) {
+        return TENZZA_WIN_OK;
+    }
+    uint32_t radix_bits = 4u;
+    while (radix_bits < 10u && (n / (1ULL << radix_bits)) > 122880ULL) {
+        ++radix_bits;
+    }
+    const uint32_t num_bins = 1u << radix_bits;
+    const uint32_t shift = 48u - radix_bits;
+    const uint32_t mask = num_bins - 1u;
+
+    size_t sort_temp = 0u;
+    size_t scan_temp = 0u;
+    if (detail::HipFailTreeOff(tenzza::runtime::prim::RadixSortPairsBits(
+            nullptr, sort_temp, static_cast<const uint32_t *>(nullptr),
+            static_cast<uint32_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
+            static_cast<uint32_t *>(nullptr), static_cast<size_t>(num_parts), false, radix_bits,
+            stream)) ||
+        detail::HipFailTreeOff(tenzza::runtime::prim::ExclusiveSum(
+            nullptr, scan_temp, static_cast<const uint32_t *>(nullptr),
+            static_cast<uint32_t *>(nullptr), static_cast<size_t>(num_parts), stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+    const size_t cub_bytes = detail::AlignUpTreeOff(std::max(sort_temp, scan_temp) + kScratchAlign);
+    const size_t arr_bytes = detail::AlignUpTreeOff(static_cast<size_t>(num_parts) * sizeof(uint32_t));
+    const size_t bin_bytes = detail::AlignUpTreeOff(static_cast<size_t>(num_bins) * sizeof(uint32_t));
+    const size_t tmp_total = 6u * arr_bytes + bin_bytes + cub_bytes;
+
+    if (!out_buf.Alloc(static_cast<uint64_t>(num_parts) * sizeof(uint32_t), device_id, stream)) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    tenzza::runtime::StreamScopedDeviceBuf tmp_buf(device_id, stream);
+    if (!tmp_buf.Alloc(static_cast<uint64_t>(tmp_total), device_id, stream)) {
+        out_buf.Reset();
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+
+    auto *base = tmp_buf.As<uint8_t>();
+    auto *d_bins_in = reinterpret_cast<uint32_t *>(base + 0u * arr_bytes);
+    auto *d_bins_out = reinterpret_cast<uint32_t *>(base + 1u * arr_bytes);
+    auto *d_pids_in = reinterpret_cast<uint32_t *>(base + 2u * arr_bytes);
+    auto *d_pids_out = reinterpret_cast<uint32_t *>(base + 3u * arr_bytes);
+    auto *d_lens_sorted = reinterpret_cast<uint32_t *>(base + 4u * arr_bytes);
+    auto *d_pref = reinterpret_cast<uint32_t *>(base + 5u * arr_bytes);
+    auto *d_bin_first = reinterpret_cast<uint32_t *>(base + 6u * arr_bytes);
+    void *d_cub_temp = base + 6u * arr_bytes + bin_bytes;
+
+    const uint32_t grid_p = detail::GridBlocksTreeOff(num_parts);
+    detail::ComputePartHashBinsKernel<0><<<grid_p, kBlockThreads, 0, stream>>>(
+        d_keys, num_part_keys, rows, part_starts, num_parts, shift, mask, d_bins_in, d_pids_in);
+    if (detail::HipFailTreeOff(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+
+    size_t sort_avail = cub_bytes;
+    if (detail::HipFailTreeOff(tenzza::runtime::prim::RadixSortPairsBits(
+            d_cub_temp, sort_avail, d_bins_in, d_bins_out, d_pids_in, d_pids_out,
+            static_cast<size_t>(num_parts), false, radix_bits, stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+
+    detail::GatherPartLensAndBinFirstKernel<0><<<grid_p, kBlockThreads, 0, stream>>>(
+        d_bins_out, d_pids_out, part_starts, num_parts, d_lens_sorted, d_bin_first);
+    if (detail::HipFailTreeOff(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+
+    size_t scan_avail = cub_bytes;
+    if (detail::HipFailTreeOff(tenzza::runtime::prim::ExclusiveSum(
+            d_cub_temp, scan_avail, d_lens_sorted, d_pref, static_cast<size_t>(num_parts),
+            stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+
+    detail::ScatterPartTreeOffsetsKernel<0><<<grid_p, kBlockThreads, 0, stream>>>(
+        d_bins_out, d_pids_out, d_pref, d_bin_first, num_parts, out_buf.As<uint32_t>());
+    if (detail::HipFailTreeOff(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    return TENZZA_WIN_OK;
 }
 
 }  // namespace tenzza::window::ext

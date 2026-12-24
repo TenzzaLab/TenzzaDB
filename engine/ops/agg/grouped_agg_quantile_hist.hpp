@@ -55,6 +55,9 @@ __device__ __forceinline__ void WriteQuantileCont64NoFma(
         WriteF64Dst(dst, dst_dtype, idx, res);
         return;
     }
+    if (InterpolateInt64QuantileContDev(src_dtype, dst_dtype, k_lo, k_hi, frac, dst, idx)) {
+        return;
+    }
     if (k_lo == k_hi) {
         WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
@@ -64,20 +67,6 @@ __device__ __forceinline__ void WriteQuantileCont64NoFma(
         const auto s_hi = DecodeOrderKey64AsI128(src_dtype, k_hi);
         const auto res = InterpolateI128Trunc(s_lo, s_hi, frac);
         static_cast<TenzzaI128 *>(dst)[idx] = TenzzaI128{res.lo, res.hi};
-        return;
-    }
-    if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
-        const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
-        const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
-        const volatile double t0 = static_cast<double>(v_lo) * (1.0 - frac);
-        const volatile double t1 = static_cast<double>(v_hi) * frac;
-        const double interp = t0 + t1;
-        const int64_t res = (interp >= 9223372036854775808.0)
-                                ? INT64_MAX
-                                : ((interp < -9223372036854775808.0)
-                                       ? INT64_MIN
-                                       : static_cast<int64_t>(llround(interp)));
-        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
         return;
     }
     const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);

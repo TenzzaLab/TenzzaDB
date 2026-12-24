@@ -1054,13 +1054,17 @@ template <typename CombineOp>
 __global__ void EvalRaFloatMinMaxRmqKernel(
     int32_t frame_kind, const uint32_t *sorted_rows, const uint32_t *part_id,
     const uint32_t *part_starts, const uint32_t *peer_id, const uint32_t *peer_starts,
+    const uint32_t *part_tree_offsets,
     const ValidState<uint64_t> *vals, const ValidState<uint64_t> *blk_pref,
     const ValidState<uint64_t> *blk_suff, const ValidState<uint64_t> *st,
     uint64_t num_blocks, uint64_t n, int32_t dst_dtype, void *dst_data,
     uint8_t *out_valid_flags, CombineOp combine) {
     TENZZA_RA_GRID_STRIDE(s, n) {
         const uint32_t orig_row = sorted_rows[s];
-        const uint64_t part_lo = static_cast<uint64_t>(part_starts[part_id[s]]);
+        const uint32_t p = part_id[s];
+        const uint64_t part_lo = static_cast<uint64_t>(part_starts[p]);
+        const uint64_t tree_off =
+            part_tree_offsets ? static_cast<uint64_t>(part_tree_offsets[p]) : 0ULL;
         const uint64_t frame_end =
             (frame_kind == TENZZA_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT)
                 ? (s + 1ULL)
@@ -1071,7 +1075,7 @@ __global__ void EvalRaFloatMinMaxRmqKernel(
                 return tenzza::window::ext::QueryRmqRange(
                     a, b - 1ULL, vals, blk_pref, blk_suff, st, num_blocks, combine);
             },
-            combine);
+            combine, false, 0ULL, tree_off);
         StoreMinMaxU64Fn{}(best, dst_data, dst_dtype, orig_row, out_valid_flags);
     }
 }
@@ -1080,6 +1084,7 @@ template <typename CombineOp>
 int32_t ExecuteRaFloatMinMaxRmq(
     int32_t frame_kind, uint64_t n, const uint32_t *d_sorted_rows, const uint32_t *d_part_id,
     const uint32_t *d_part_starts, const uint32_t *d_peer_id, const uint32_t *d_peer_starts,
+    const uint32_t *d_part_tree_offsets,
     const TenzzaColumnView *val_col, ValidState<uint64_t> *d_vals, ValidState<uint64_t> *d_pref,
     ValidState<uint64_t> *d_suff, ValidState<uint64_t> *d_st, uint64_t rmq_blocks,
     uint32_t rmq_levels, TenzzaColumnView *dst_out, uint8_t *d_out_valid_flags, CombineOp op,
@@ -1102,8 +1107,8 @@ int32_t ExecuteRaFloatMinMaxRmq(
     }
     EvalRaFloatMinMaxRmqKernel<CombineOp><<<grid, kBlockThreads, 0, stream>>>(
         frame_kind, d_sorted_rows, d_part_id, d_part_starts, d_peer_id, d_peer_starts,
-        d_vals, d_pref, d_suff, d_st, rmq_blocks, n, dst_out->dtype, dst_out->d_data,
-        d_out_valid_flags, op);
+        d_part_tree_offsets, d_vals, d_pref, d_suff, d_st, rmq_blocks, n, dst_out->dtype,
+        dst_out->d_data, d_out_valid_flags, op);
     return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
 }
 
@@ -1259,7 +1264,8 @@ int32_t PlanWindowOutput(const TenzzaTableDesc *input_table, const TenzzaWindowS
     }
     if ((fn == TENZZA_WIN_MIN || fn == TENZZA_WIN_MAX) &&
         (val_dtype == TENZZA_DTYPE_F32 || val_dtype == TENZZA_DTYPE_F64) &&
-        spec->frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION && n >= 272ULL) {
+        spec->frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION &&
+        (n > 16ULL || spec->num_partition_keys > 0u)) {
         plan.need_float_minmax_rmq = true;
     }
     if (agg_state_sz > 0u) {
@@ -1405,19 +1411,28 @@ int32_t EvalWindowOutput(const TenzzaTableDesc *input_table, const TenzzaWindowS
                         stream);
     } else if (fn == TENZZA_WIN_MIN || fn == TENZZA_WIN_MAX) {
         if ((val_col->dtype == TENZZA_DTYPE_F32 || val_col->dtype == TENZZA_DTYPE_F64) &&
-            spec->frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION && n >= 272ULL) {
+            spec->frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION &&
+            (n > 16ULL || spec->num_partition_keys > 0u)) {
+            tenzza::runtime::StreamScopedDeviceBuf d_part_tree_offsets;
+            if (order.num_part_keys > 0u) {
+                const int32_t dev_id = order.lease.raw() ? order.lease.raw()->device_id : 0;
+                const int32_t trc = tenzza::window::ext::ComputeDuckDbPartTreeOffsetsHost(
+                    order.d_keys, order.num_part_keys, d_sorted_rows, d_part_id, d_part_starts, n,
+                    d_part_tree_offsets, stream, dev_id);
+                if (trc != TENZZA_WIN_OK) return trc;
+            }
             auto *d_vals = static_cast<ValidState<uint64_t> *>(d_state_a);
             arc = (fn == TENZZA_WIN_MIN)
                       ? ExecuteRaFloatMinMaxRmq(
                             spec->frame_kind, n, d_sorted_rows, d_part_id, d_part_starts,
-                            d_peer_id, d_peer_starts, val_col, d_vals, d_rmq_pref, d_rmq_suff,
-                            d_rmq_st, rmq_blocks, rmq_levels, dst_out, d_out_valid_flags,
-                            MinU64ValidOp{}, stream)
+                            d_peer_id, d_peer_starts, d_part_tree_offsets.As<uint32_t>(), val_col,
+                            d_vals, d_rmq_pref, d_rmq_suff, d_rmq_st, rmq_blocks, rmq_levels,
+                            dst_out, d_out_valid_flags, MinU64ValidOp{}, stream)
                       : ExecuteRaFloatMinMaxRmq(
                             spec->frame_kind, n, d_sorted_rows, d_part_id, d_part_starts,
-                            d_peer_id, d_peer_starts, val_col, d_vals, d_rmq_pref, d_rmq_suff,
-                            d_rmq_st, rmq_blocks, rmq_levels, dst_out, d_out_valid_flags,
-                            MaxU64ValidOp{}, stream);
+                            d_peer_id, d_peer_starts, d_part_tree_offsets.As<uint32_t>(), val_col,
+                            d_vals, d_rmq_pref, d_rmq_suff, d_rmq_st, rmq_blocks, rmq_levels,
+                            dst_out, d_out_valid_flags, MaxU64ValidOp{}, stream);
         } else {
             auto prep = [&](ValidState<uint64_t> *d_in, hipStream_t s) {
                 PrepWinMinMaxU64Kernel<<<grid, kBlockThreads, 0, s>>>(

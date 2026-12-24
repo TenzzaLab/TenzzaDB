@@ -1239,6 +1239,7 @@ template <typename CombineOp>
 __global__ void EvalMinMaxU64SegTreeKernel(
     int32_t exclude_kind, const uint32_t *rows, const uint32_t *parts,
     const uint32_t *part_starts, const uint32_t *peers, const uint32_t *peer_starts,
+    const uint32_t *part_tree_offsets,
     const uint32_t *win_lo_arr, const uint32_t *win_hi_arr, const ValidState<uint64_t> *nodes,
     SegTreeMeta meta, uint64_t n, int32_t out_dtype, void *dst_data, uint8_t *out_valid,
     CombineOp combine, const volatile uint32_t *d_abort) {
@@ -1251,6 +1252,8 @@ __global__ void EvalMinMaxU64SegTreeKernel(
             const uint32_t p = parts[s];
             const uint64_t part_lo = static_cast<uint64_t>(part_starts[p]);
             const uint64_t part_hi = static_cast<uint64_t>(part_starts[p + 1u]);
+            const uint64_t tree_off =
+                part_tree_offsets ? static_cast<uint64_t>(part_tree_offsets[p]) : 0ULL;
             const uint64_t w_lo = static_cast<uint64_t>(win_lo_arr[s]);
             const uint64_t w_hi = static_cast<uint64_t>(win_hi_arr[s]);
             const ValidState<uint64_t> id{0ULL, 0ULL};
@@ -1267,14 +1270,15 @@ __global__ void EvalMinMaxU64SegTreeKernel(
                         (static_cast<uint64_t>(win_hi_arr[part_hi - 1ULL]) == part_hi);
                     best = is_full_part
                         ? q_range(w_lo, w_hi)
-                        : SelectFrameExtremum(part_lo, w_lo, w_hi, id, q_range, combine);
+                        : SelectFrameExtremum(part_lo, w_lo, w_hi, id, q_range, combine, false,
+                                              0ULL, tree_off);
                 } else if (exclude_kind == TENZZA_WIN_EXCLUDE_CURRENT_ROW) {
                     const uint64_t left_hi = (w_hi < s) ? w_hi : s;
                     const uint64_t right_lo = (w_lo > s + 1ULL) ? w_lo : (s + 1ULL);
-                    const ValidState<uint64_t> l_st =
-                        SelectFrameExtremum(part_lo, w_lo, left_hi, id, q_range, combine);
-                    const ValidState<uint64_t> r_st =
-                        SelectFrameExtremum(part_lo, right_lo, w_hi, id, q_range, combine);
+                    const ValidState<uint64_t> l_st = SelectFrameExtremum(
+                        part_lo, w_lo, left_hi, id, q_range, combine, false, 0ULL, tree_off);
+                    const ValidState<uint64_t> r_st = SelectFrameExtremum(
+                        part_lo, right_lo, w_hi, id, q_range, combine, false, 0ULL, tree_off);
                     best = combine(l_st, r_st);
                 } else {
                     const uint64_t peer_lo = (peers != nullptr && peer_starts != nullptr)
@@ -1287,10 +1291,10 @@ __global__ void EvalMinMaxU64SegTreeKernel(
                     const uint64_t right_lo = (w_lo > peer_hi) ? w_lo : peer_hi;
                     const bool inject_cur =
                         (exclude_kind == TENZZA_WIN_EXCLUDE_TIES) && (w_lo <= s && s < w_hi);
-                    const ValidState<uint64_t> l_st =
-                        SelectFrameExtremum(part_lo, w_lo, left_hi, id, q_range, combine);
+                    const ValidState<uint64_t> l_st = SelectFrameExtremum(
+                        part_lo, w_lo, left_hi, id, q_range, combine, false, 0ULL, tree_off);
                     const ValidState<uint64_t> r_st = SelectFrameExtremum(
-                        part_lo, right_lo, w_hi, id, q_range, combine, inject_cur, s);
+                        part_lo, right_lo, w_hi, id, q_range, combine, inject_cur, s, tree_off);
                     best = combine(l_st, r_st);
                 }
             }
