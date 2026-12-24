@@ -15,6 +15,7 @@
 #include "expr/expr_varchar_cmp_fast.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -101,70 +102,7 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
                : tenzza::runtime::arena_pool::ExecLane::HEAVY;
 }
 
-// Immortal per-device0 pool of timing-disabled events so DefaultStreamFence avoids
-// per-op hipEventCreateWithFlags/hipEventDestroy WDDM driver thunks on hot paths.
-struct VmFenceEventPool {
-    static constexpr size_t kMaxCachedEvents = 64u;
-    std::mutex mu;
-    std::vector<hipEvent_t> free_events;
-};
-
-inline VmFenceEventPool &FenceEventPool() {
-    static auto *pool = new VmFenceEventPool();
-    return *pool;
-}
-
-inline hipEvent_t AcquireFenceEvent(int32_t device_id) {
-    if (device_id == 0) {
-        auto &pool = FenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (!pool.free_events.empty()) {
-            hipEvent_t ev = pool.free_events.back();
-            pool.free_events.pop_back();
-            return ev;
-        }
-    }
-    hipEvent_t ev = nullptr;
-    if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return nullptr;
-    return ev;
-}
-
-inline void ReleaseFenceEvent(hipEvent_t ev, int32_t device_id) {
-    if (ev == nullptr) return;
-    if (device_id == 0 && hipEventQuery(ev) == hipSuccess) {
-        auto &pool = FenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (pool.free_events.size() < VmFenceEventPool::kMaxCachedEvents) {
-            pool.free_events.push_back(ev);
-            return;
-        }
-    } else {
-        (void)hipGetLastError();
-    }
-    (void)hipEventDestroy(ev);
-}
-
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    int32_t dev_id = -1;
-    bool Wait(hipStream_t stream, int32_t device_id = -1) {
-        if (device_id < 0) {
-            int cur = -1;
-            if (hipGetDevice(&cur) == hipSuccess) device_id = cur;
-        }
-        dev_id = device_id;
-        ev = AcquireFenceEvent(dev_id);
-        if (ev == nullptr) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) {
-            ReleaseFenceEvent(ev, dev_id);
-            ev = nullptr;
-        }
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
 
 // Compact trivially-copyable POD bundle passed by value in kernel arguments for fixed-width
 // E3 programs (<= 32 instructions, <= 8 distinct referenced columns, inline 64-bit constants in

@@ -145,17 +145,7 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
                : tenzza::runtime::arena_pool::ExecLane::HEAVY;
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
 
 // ---------------------------------------------------------------------------
 // Device Helpers: Span Resolution, 64-bit String Hash, L2 Blocked Bloom, Keys

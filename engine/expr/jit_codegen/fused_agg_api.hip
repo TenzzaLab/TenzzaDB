@@ -17,6 +17,7 @@
 #include "runtime/prim_compat.hpp"
 #include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 #include "tenzza_primitives_api.h"
 
@@ -96,69 +97,12 @@ inline bool IsKeyFixedDType(int32_t dt) {
 }
 
 // ---------------------------------------------------------------------------
-// Immortal Event Fence Pool & RAII Guards
+// Canonical RAII Stream Guards & Aligned Device Allocation Helper
 // ---------------------------------------------------------------------------
 
-struct FusedFenceEventPool {
-    std::mutex mu;
-    std::unordered_map<int, std::vector<hipEvent_t>> free_events;
-
-    hipEvent_t Acquire(int dev) {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            auto &v = free_events[dev];
-            if (!v.empty()) {
-                hipEvent_t ev = v.back();
-                v.pop_back();
-                return ev;
-            }
-        }
-        hipEvent_t ev = nullptr;
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return nullptr;
-        return ev;
-    }
-
-    void Release(int dev, hipEvent_t ev) {
-        if (!ev) return;
-        std::lock_guard<std::mutex> lk(mu);
-        auto &v = free_events[dev];
-        if (v.size() < 32u) v.push_back(ev);
-        else (void)hipEventDestroy(ev);
-    }
-};
-
-FusedFenceEventPool &FencePool() {
-    static FusedFenceEventPool *const pool = new FusedFenceEventPool();
-    return *pool;
-}
-
-struct StreamFenceGuard {
-    int dev = -1;
-    hipEvent_t ev_def = nullptr;
-    hipEvent_t ev_caller = nullptr;
-
-    bool Wait(hipStream_t stream, hipStream_t caller_stream, int device_id) {
-        dev = device_id;
-        ev_def = FencePool().Acquire(dev);
-        if (!ev_def || HipFail(hipEventRecord(ev_def, nullptr)) ||
-            HipFail(hipStreamWaitEvent(stream, ev_def, 0u))) {
-            return false;
-        }
-        if (caller_stream != nullptr && caller_stream != stream) {
-            ev_caller = FencePool().Acquire(dev);
-            if (!ev_caller || HipFail(hipEventRecord(ev_caller, caller_stream)) ||
-                HipFail(hipStreamWaitEvent(stream, ev_caller, 0u))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    ~StreamFenceGuard() {
-        if (ev_caller) FencePool().Release(dev, ev_caller);
-        if (ev_def) FencePool().Release(dev, ev_def);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamScopedDeviceBuf;
+using tenzza::runtime::StreamSyncGuard;
 
 struct DeviceRestoreGuard {
     int prev = -1;
@@ -168,50 +112,17 @@ struct DeviceRestoreGuard {
     }
 };
 
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool active = false;
-    void Arm(hipStream_t s) { stream = s; active = true; }
-    void Disarm() { active = false; }
-    ~StreamSyncGuard() {
-        if (active && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
-
-struct FusedDeviceBuf {
-    void *ptr = nullptr;
-    size_t bytes = 0u;
-    int32_t dev = 0;
-
-    FusedDeviceBuf() = default;
-    FusedDeviceBuf(const FusedDeviceBuf &) = delete;
-    FusedDeviceBuf &operator=(const FusedDeviceBuf &) = delete;
-    ~FusedDeviceBuf() { Reset(); }
-
-    bool Alloc(size_t nbytes, int32_t device_id) {
-        Reset();
-        const size_t req = (nbytes == 0u) ? kAlign : AlignUp(nbytes);
-        void *p = nullptr;
-        if (tenzza_device_alloc(static_cast<uint64_t>(req), &p, device_id) != TENZZA_PRIM_OK || !p) {
-            return false;
-        }
-        ptr = p;
-        bytes = req;
-        dev = device_id;
-        return true;
-    }
-
-    void Reset() {
-        if (ptr) {
-            (void)tenzza_device_free(ptr, dev);
-            ptr = nullptr;
-        }
-        bytes = 0u;
-    }
-
-    template <typename T>
-    T *As() const { return static_cast<T *>(ptr); }
-};
+inline bool AllocAlignedDeviceBuf(StreamScopedDeviceBuf &buf, size_t &bytes_out,
+                                  size_t nbytes, int32_t device_id,
+                                  hipStream_t stream, bool bind_stream = true) {
+    bytes_out = 0u;
+    const size_t req = (nbytes == 0u) ? kAlign : AlignUp(nbytes);
+    const bool ok = bind_stream ? buf.Alloc(static_cast<uint64_t>(req), device_id, stream)
+                                : buf.Alloc(static_cast<uint64_t>(req), device_id);
+    if (!ok) return false;
+    bytes_out = req;
+    return true;
+}
 
 struct BumpAlloc {
     uint8_t *base = nullptr;
@@ -721,11 +632,11 @@ detail::FusedSampleNdvOutcome SamplePlainKeysNdv(const FusedAggStructuralIR &ir,
     const size_t scratch_bytes = AlignUp(kScratchU32 * sizeof(uint32_t));
     const size_t stage_bytes = AlignUp(sizeof(detail::FusedSamplePlan)) + scratch_bytes + kAlign;
     const size_t host_bytes = std::max<size_t>(4096u, AlignUp(sizeof(detail::FusedSamplePlan)) + kAlign);
+    DefaultStreamFence fence;
     auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
         tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
     if (!lease || !lease.Ensure(stage_bytes, host_bytes, device_id)) return out;
     hipStream_t stream = lease.stream();
-    StreamFenceGuard fence;
     if (!fence.Wait(stream, caller_stream, device_id)) return out;
 
     BumpAlloc ba(lease.d_base(), lease.d_cap());
@@ -773,11 +684,14 @@ TenzzaAggStatus MaterializeDictKeyVarchar(hipStream_t stream, uint8_t *h_stage,
     if (vram_budget > 0ULL && static_cast<uint64_t>(need) > vram_budget) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
-    FusedDeviceBuf scratch;
-    if (!scratch.Alloc(need, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-    peak_bytes += scratch.bytes;
+    StreamScopedDeviceBuf scratch(device_id, stream);
+    size_t scratch_bytes = 0u;
+    if (!AllocAlignedDeviceBuf(scratch, scratch_bytes, need, device_id, stream)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    peak_bytes += scratch_bytes;
 
-    BumpAlloc ba(scratch.As<uint8_t>(), scratch.bytes);
+    BumpAlloc ba(scratch.As<uint8_t>(), scratch_bytes);
     auto *d_st = ba.Alloc<detail::FusedDictKeyStatusDev>(1u);
     auto *d_lens = ba.Alloc<uint32_t>(scan_count);
     void *d_temp = ba.AllocBytes(temp_bytes == 0u ? kAlign : temp_bytes);
@@ -834,8 +748,10 @@ struct SharedGroupedHtState {
     uint32_t extra_slots = 0u;
     uint64_t ht_cap = 0ULL;
     uint32_t out_groups = 0u;
-    FusedDeviceBuf key_ht_buf;
-    FusedDeviceBuf occ_buf;
+    StreamScopedDeviceBuf key_ht_buf;
+    size_t key_ht_bytes = 0u;
+    StreamScopedDeviceBuf occ_buf;
+    size_t occ_bytes = 0u;
     uint64_t *d_ht_k0 = nullptr;
     uint64_t *d_ht_k1 = nullptr;
     uint64_t *d_ht_k2 = nullptr;
@@ -1253,13 +1169,13 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
         }
         const size_t host_meta_bytes = std::max<size_t>(
             4096u, kcols_bytes + AlignUp(const_bytes) + AlignUp(sizeof(detail::FusedA0FinalPlan)) + kAlign);
+        DefaultStreamFence fence;
         auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
             tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
         if (!lease || !lease.Ensure(stage_bytes, host_meta_bytes, device_id)) {
             return TENZZA_AGG_OK;
         }
         hipStream_t stream = lease.stream();
-        StreamFenceGuard fence;
         if (!fence.Wait(stream, caller_stream, device_id)) return TENZZA_AGG_OK;
 
         BumpAlloc ba(lease.d_base(), lease.d_cap());
@@ -1349,13 +1265,13 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
                                     AlignUp(sizeof(FusedAggSoaDev)) +
                                     AlignUp(sizeof(detail::FusedBFinalPlan)) + kAlign * 2u;
     const size_t host_meta_bytes = std::max<size_t>(4096u, meta_stage_bytes);
+    DefaultStreamFence fence;
     auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
         tenzza::runtime::arena_pool::ExecLane::FAST, meta_stage_bytes, device_id);
     if (!lease || !lease.Ensure(meta_stage_bytes, host_meta_bytes, device_id)) {
         return TENZZA_AGG_OK;
     }
     hipStream_t stream = lease.stream();
-    StreamFenceGuard fence;
     if (!fence.Wait(stream, caller_stream, device_id)) return TENZZA_AGG_OK;
 
     if (rows == 0ULL) {
@@ -1418,9 +1334,12 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
         if (ht_cap > max_ht_cap) ht_cap = max_ht_cap;
     }
 
-    FusedDeviceBuf local_key_buf;
-    FusedDeviceBuf d_soa_buf;
-    FusedDeviceBuf local_occ_buf;
+    StreamScopedDeviceBuf local_key_buf(device_id, stream);
+    size_t local_key_bytes = 0u;
+    StreamScopedDeviceBuf d_soa_buf(device_id, stream);
+    size_t d_soa_bytes = 0u;
+    StreamScopedDeviceBuf local_occ_buf(device_id, stream);
+    size_t local_occ_bytes = 0u;
     StreamSyncGuard sync_guard;
     uint64_t *d_ht_k0 = nullptr;
     uint64_t *d_ht_k1 = nullptr;
@@ -1438,7 +1357,7 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
                                      : (AlignUp(static_cast<size_t>(ht_cap) * sizeof(uint64_t)) +
                                         AlignUp(static_cast<size_t>(total_slots) * sizeof(uint32_t)));
         const size_t soa_bytes = EstimateModeBSoaBytes(ir, total_slots);
-        const size_t need_total = (reuse_shared_ht ? shared_ht_or_null->key_ht_buf.bytes : key_bytes) +
+        const size_t need_total = (reuse_shared_ht ? shared_ht_or_null->key_ht_bytes : key_bytes) +
                                   soa_bytes + kAlign * 2u;
         if (plan->vram_budget_bytes > 0ULL && static_cast<uint64_t>(need_total) > plan->vram_budget_bytes) {
             return TENZZA_AGG_OK; // Fail closed cleanly to spill-capable AOT L2-Radix
@@ -1450,9 +1369,15 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
             d_ht_k2 = shared_ht_or_null->d_ht_k2;
             d_ht_rep = shared_ht_or_null->d_ht_rep;
         } else {
-            FusedDeviceBuf &kbuf = shared_ht_or_null ? shared_ht_or_null->key_ht_buf : local_key_buf;
-            if (!kbuf.Alloc(key_bytes + kAlign, device_id)) return TENZZA_AGG_OK;
-            BumpAlloc kba(kbuf.As<uint8_t>(), kbuf.bytes);
+            StreamScopedDeviceBuf &kbuf =
+                shared_ht_or_null ? shared_ht_or_null->key_ht_buf : local_key_buf;
+            size_t &kbuf_bytes =
+                shared_ht_or_null ? shared_ht_or_null->key_ht_bytes : local_key_bytes;
+            if (!AllocAlignedDeviceBuf(kbuf, kbuf_bytes, key_bytes + kAlign, device_id, stream,
+                                       /*bind_stream=*/shared_ht_or_null == nullptr)) {
+                return TENZZA_AGG_OK;
+            }
+            BumpAlloc kba(kbuf.As<uint8_t>(), kbuf_bytes);
             d_ht_k0 = kba.Alloc<uint64_t>(static_cast<size_t>(ht_cap));
             if (is_128) {
                 d_ht_k1 = kba.Alloc<uint64_t>(static_cast<size_t>(ht_cap));
@@ -1468,10 +1393,12 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
             }
         }
 
-        if (!d_soa_buf.Alloc(soa_bytes + kAlign, device_id)) return TENZZA_AGG_OK;
+        if (!AllocAlignedDeviceBuf(d_soa_buf, d_soa_bytes, soa_bytes + kAlign, device_id, stream)) {
+            return TENZZA_AGG_OK;
+        }
         peak_bytes = std::max(peak_bytes, meta_stage_bytes + need_total);
 
-        BumpAlloc sba(d_soa_buf.As<uint8_t>(), d_soa_buf.bytes);
+        BumpAlloc sba(d_soa_buf.As<uint8_t>(), d_soa_bytes);
         sync_guard.Arm(stream);
         if (!AllocInitModeBSoa(ir, total_slots, sba, stream, h_soa)) return TENZZA_AGG_OK;
         if (!reuse_shared_ht) {
@@ -1561,23 +1488,30 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
         return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
     }
 
-    FusedDeviceBuf &occ_buf = shared_ht_or_null ? shared_ht_or_null->occ_buf : local_occ_buf;
+    StreamScopedDeviceBuf &occ_buf =
+        shared_ht_or_null ? shared_ht_or_null->occ_buf : local_occ_buf;
+    size_t &occ_bytes = shared_ht_or_null ? shared_ht_or_null->occ_bytes : local_occ_bytes;
     if (!reuse_shared_ht) {
-        if (!occ_buf.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), device_id)) {
+        if (!AllocAlignedDeviceBuf(occ_buf, occ_bytes,
+                                   static_cast<size_t>(out_groups) * sizeof(uint32_t), device_id,
+                                   stream, /*bind_stream=*/shared_ht_or_null == nullptr)) {
             return TENZZA_AGG_OK;
         }
-        peak_bytes += occ_buf.bytes;
+        peak_bytes += occ_bytes;
     }
 
     // Allocate temporary uint32_t code arrays for any dict-coded VARCHAR output key columns.
-    FusedDeviceBuf dict_codes_buf[kFusedMaxGroupedKeys];
+    StreamScopedDeviceBuf dict_codes_buf[kFusedMaxGroupedKeys];
+    size_t dict_codes_bytes[kFusedMaxGroupedKeys]{};
     if (emit_keys_and_rep && result_inout->out_key_cols != nullptr) {
         for (uint32_t k = 0u; k < ir.num_keys; ++k) {
             if (dict_key_out_varchar[k]) {
-                if (!dict_codes_buf[k].Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), device_id)) {
+                if (!AllocAlignedDeviceBuf(dict_codes_buf[k], dict_codes_bytes[k],
+                                           static_cast<size_t>(out_groups) * sizeof(uint32_t),
+                                           device_id, stream)) {
                     return TENZZA_AGG_OK;
                 }
-                peak_bytes += dict_codes_buf[k].bytes;
+                peak_bytes += dict_codes_bytes[k];
             }
         }
     }
@@ -1764,7 +1698,8 @@ TenzzaAggStatus TryRunE5FusedAgg(
 
     // Transparent host-level 8-agg chunked batching (zero hard agg-count ceiling, <=64 regs/kernel!).
     // Pre-evaluate filter expression ONCE into a shared bitmask if present (and no SIP bloom).
-    FusedDeviceBuf shared_filt_buf;
+    StreamScopedDeviceBuf shared_filt_buf(device_id);
+    size_t shared_filt_bytes = 0u;
     const uint64_t *shared_gfilt = plan->d_global_filter_bitmask_or_null;
     bool filt_pre_materialized = false;
     if (fused_expr != nullptr && fused_expr->filter_prog_or_null != nullptr &&
@@ -1772,7 +1707,8 @@ TenzzaAggStatus TryRunE5FusedAgg(
         const size_t nwords = static_cast<size_t>((rows + 63ULL) >> 6u);
         const size_t filt_bytes = nwords * sizeof(uint64_t);
         if (plan->vram_budget_bytes == 0ULL || static_cast<uint64_t>(filt_bytes) <= plan->vram_budget_bytes) {
-            if (shared_filt_buf.Alloc(filt_bytes, device_id)) {
+            if (AllocAlignedDeviceBuf(shared_filt_buf, shared_filt_bytes, filt_bytes, device_id,
+                                      nullptr, /*bind_stream=*/false)) {
                 const TenzzaColumnView *fcols =
                     fused_expr->filter_cols_or_null ? fused_expr->filter_cols_or_null : input_table->cols;
                 const uint32_t fnum =
@@ -1794,6 +1730,7 @@ TenzzaAggStatus TryRunE5FusedAgg(
                     filt_pre_materialized = true;
                 } else {
                     shared_filt_buf.Reset();
+                    shared_filt_bytes = 0u;
                 }
             }
         }
@@ -1801,7 +1738,7 @@ TenzzaAggStatus TryRunE5FusedAgg(
 
     constexpr uint32_t kBatchChunkAggs = 8u;
     SharedGroupedHtState shared_ht{};
-    uint64_t max_peak = shared_filt_buf.bytes;
+    uint64_t max_peak = shared_filt_bytes;
 
     for (uint32_t base = 0u; base < plan->num_aggs; base += kBatchChunkAggs) {
         const uint32_t chunk = std::min<uint32_t>(kBatchChunkAggs, plan->num_aggs - base);
@@ -1849,7 +1786,7 @@ TenzzaAggStatus TryRunE5FusedAgg(
             *out_handled = false;
             return TENZZA_AGG_OK;
         }
-        max_peak = std::max<uint64_t>(max_peak, shared_filt_buf.bytes + sub_res.peak_scratch_bytes);
+        max_peak = std::max<uint64_t>(max_peak, shared_filt_bytes + sub_res.peak_scratch_bytes);
         if (st != TENZZA_AGG_OK) {
             result_inout->out_num_groups = sub_res.out_num_groups;
             result_inout->executed_variant = sub_res.executed_variant;
@@ -1994,13 +1931,13 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     const size_t const_bytes = std::max<size_t>(1u, literals.words.size()) * sizeof(uint64_t);
     const size_t stage_bytes = kcols_bytes + AlignUp(const_bytes) + kAlign;
     const size_t host_meta_bytes = std::max<size_t>(4096u, stage_bytes + kAlign);
+    DefaultStreamFence fence;
     auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
         tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
     if (!lease || !lease.Ensure(stage_bytes, host_meta_bytes, device_id)) {
         return TENZZA_EXPR_OK;
     }
     hipStream_t stream = lease.stream();
-    StreamFenceGuard fence;
     if (!fence.Wait(stream, nullptr, device_id)) return TENZZA_EXPR_OK;
 
     BumpAlloc ba(lease.d_base(), lease.d_cap());

@@ -11,6 +11,7 @@
 #include "expr/jit_codegen/fused_agg_jit.hpp"
 #include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -70,73 +71,8 @@ inline int32_t ValidateDevice(int32_t device_id) {
     return TENZZA_EXPR_OK;
 }
 
-struct TinyFenceEventPool {
-    static constexpr size_t kMaxCachedEvents = 64u;
-    std::mutex mu;
-    std::vector<hipEvent_t> free_events;
-};
-
-inline TinyFenceEventPool &FenceEventPool() {
-    static auto *pool = new TinyFenceEventPool();
-    return *pool;
-}
-
-inline hipEvent_t AcquireFenceEvent(int32_t device_id) {
-    if (device_id == 0) {
-        auto &pool = FenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (!pool.free_events.empty()) {
-            hipEvent_t ev = pool.free_events.back();
-            pool.free_events.pop_back();
-            return ev;
-        }
-    }
-    hipEvent_t ev = nullptr;
-    if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return nullptr;
-    return ev;
-}
-
-inline void ReleaseFenceEvent(hipEvent_t ev, int32_t device_id) {
-    if (ev == nullptr) return;
-    if (device_id == 0 && hipEventQuery(ev) == hipSuccess) {
-        auto &pool = FenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (pool.free_events.size() < TinyFenceEventPool::kMaxCachedEvents) {
-            pool.free_events.push_back(ev);
-            return;
-        }
-    } else {
-        (void)hipGetLastError();
-    }
-    (void)hipEventDestroy(ev);
-}
-
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    int32_t dev_id = -1;
-    bool Wait(hipStream_t stream, int32_t device_id) {
-        dev_id = device_id;
-        ev = AcquireFenceEvent(dev_id);
-        if (ev == nullptr) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) {
-            ReleaseFenceEvent(ev, dev_id);
-            ev = nullptr;
-        }
-    }
-};
-
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t st) : stream(st) {}
-    ~StreamSyncGuard() {
-        if (dirty && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
 
 struct EmptySegCache {
     uint32_t unused;

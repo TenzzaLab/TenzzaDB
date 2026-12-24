@@ -11,6 +11,7 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "tilelang/tl_runtime.hpp"
 #include "string/string_unicode_case_lut.hpp"
 #include "string/string_typed_format.hpp"
@@ -142,28 +143,9 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
                : tenzza::runtime::arena_pool::ExecLane::HEAVY;
 }
 
-// Orders an ArenaPool non-blocking stream after any pending default-stream work.
-// Always declare before ExecSlotLease so slot teardown completes before event destroy.
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
-
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t s) : stream(s) {}
-    ~StreamSyncGuard() {
-        if (dirty) (void)hipStreamSynchronize(stream);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamScopedDeviceBuf;
+using tenzza::runtime::StreamSyncGuard;
 
 struct BumpAlloc {
     uint8_t *base = nullptr;
@@ -2176,15 +2158,6 @@ __global__ void FormatWriteKernel(TenzzaColumnView src, TenzzaTextFormat fmt,
     }
 }
 
-struct FormatBuffer {
-    void *data = nullptr;
-    int32_t device;
-    explicit FormatBuffer(int32_t id) : device(id) {}
-    ~FormatBuffer() {
-        if (data) tenzza_device_free(data, device);
-    }
-};
-
 template <bool Integer>
 int32_t DispatchCastToVarchar(const TenzzaColumnView *src_col, TenzzaTextFormat fmt,
                               TenzzaColumnView *dst_out, int32_t device_id, bool allocate) {
@@ -2293,9 +2266,8 @@ int32_t DispatchCastToVarchar(const TenzzaColumnView *src_col, TenzzaTextFormat 
 
     // The typed entry owns its output chars until the operations below complete.
     // This retains the measured offsets input and avoids a probe / relaunch cycle.
-    FormatBuffer owned(device_id);
-    if (allocate && total_out_bytes &&
-        tenzza_device_alloc(total_out_bytes, &owned.data, device_id) != TENZZA_PRIM_OK) {
+    StreamScopedDeviceBuf owned(device_id, stream);
+    if (allocate && total_out_bytes && !owned.Alloc(total_out_bytes, device_id, stream)) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
     size_t exec_temp = temp_alloc;
@@ -2305,16 +2277,16 @@ int32_t DispatchCastToVarchar(const TenzzaColumnView *src_col, TenzzaTextFormat 
     }
     if (total_out_bytes > 0u) {
         FormatWriteKernel<Integer><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
-            source, fmt, dst_out->d_offs, static_cast<uint8_t *>(allocate ? owned.data : dst_out->d_data));
+            source, fmt, dst_out->d_offs, static_cast<uint8_t *>(allocate ? owned.ptr : dst_out->d_data));
         if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
 
     if (allocate) {
         if (HipFail(hipStreamSynchronize(stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        owned.MarkSynced();
         dst_out->has_nulls = source.has_nulls;
         dst_out->d_valid_bits = source.d_valid_bits;
-        dst_out->d_data = owned.data;
-        owned.data = nullptr;
+        dst_out->d_data = owned.Release();
     } else {
         const int32_t vrc = FinalizeValidBitsAndSync(&source, dst_out, d_any_null, sc.h_meta(), stream);
         if (vrc != TENZZA_STRING_OK) return vrc;

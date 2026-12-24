@@ -9,6 +9,7 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "tilelang/tl_runtime.hpp"
 #include "string/string_unicode_case_lut.hpp"
 
@@ -77,30 +78,8 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
                : tenzza::runtime::arena_pool::ExecLane::FAST;
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
-
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool synced = true;
-    explicit StreamSyncGuard(hipStream_t s) : stream(s), synced(true) {}
-    void MarkDirty() { synced = false; }
-    void MarkSynced() { synced = true; }
-    ~StreamSyncGuard() {
-        if (!synced && stream != nullptr) {
-            (void)hipStreamSynchronize(stream);
-        }
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
 
 struct BumpAlloc {
     uint8_t *base = nullptr;

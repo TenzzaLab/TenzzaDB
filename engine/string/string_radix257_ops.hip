@@ -9,6 +9,7 @@
 #include "tenzza_expr_api.h"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -43,19 +44,7 @@ inline int32_t ValidateDevice(int32_t device_id) {
     return TENZZA_STRING_OK;
 }
 
-// Orders the non-blocking ScratchArenaPool stream after any pending default-stream
-// transfers via a GPU-side event. Declare before ExecSlotLease so teardown syncs first.
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
 
 __device__ __forceinline__ bool ResolveRowSpan(const uint32_t *offsets,
                                                const uint32_t *lengths,

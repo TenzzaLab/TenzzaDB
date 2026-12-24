@@ -31,34 +31,43 @@ constexpr uint32_t kBlockThreads = 256u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr uint32_t kNativeRowTile = 1024u;
 
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamSyncGuard;
+using ScopedDeviceBuf = tenzza::runtime::StreamScopedDeviceBuf;
+
 struct ScopedMaterializedFlatS1 {
     TenzzaColumnView view{};
     int32_t device_id = 0;
-    bool owned = false;
-    explicit ScopedMaterializedFlatS1(int32_t dev) : device_id(dev) {}
+    ScopedDeviceBuf b_data;
+    ScopedDeviceBuf b_offs;
+    ScopedDeviceBuf b_lens;
+    ScopedDeviceBuf b_valid;
+    explicit ScopedMaterializedFlatS1(int32_t dev) noexcept : device_id(dev) {}
     ScopedMaterializedFlatS1(const ScopedMaterializedFlatS1 &) = delete;
     ScopedMaterializedFlatS1 &operator=(const ScopedMaterializedFlatS1 &) = delete;
-    ~ScopedMaterializedFlatS1() {
-        if (!owned) return;
-        if (view.d_data) (void)tenzza_device_free(view.d_data, device_id);
-        if (view.d_offs) (void)tenzza_device_free(view.d_offs, device_id);
-        if (view.d_lens) (void)tenzza_device_free(view.d_lens, device_id);
-        if (view.d_valid_bits) (void)tenzza_device_free(view.d_valid_bits, device_id);
-    }
+    ~ScopedMaterializedFlatS1() = default;
     int32_t Materialize(const TenzzaColumnView *src) {
+        b_data.Reset();
+        b_offs.Reset();
+        b_lens.Reset();
+        b_valid.Reset();
+        view = TenzzaColumnView{};
         if (!src || src->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_STRING_ERR_INVALID_ARG;
         if (src->row_count == 0ULL) {
-            view = TenzzaColumnView{};
             view.dtype = TENZZA_DTYPE_VARCHAR;
             view.storage_kind = TENZZA_STORAGE_FLAT;
             return TENZZA_STRING_OK;
         }
         const int32_t mrc = tenzza_dict_materialize_flat(src, &view, device_id);
         if (mrc != TENZZA_EXPR_OK) {
+            view = TenzzaColumnView{};
             return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? TENZZA_STRING_ERR_DEVICE_ALLOC
                                                          : TENZZA_STRING_ERR_INVALID_ARG;
         }
-        owned = true;
+        b_data = ScopedDeviceBuf::Adopt(view.d_data, device_id);
+        b_offs = ScopedDeviceBuf::Adopt(view.d_offs, device_id);
+        b_lens = ScopedDeviceBuf::Adopt(view.d_lens, device_id);
+        b_valid = ScopedDeviceBuf::Adopt(view.d_valid_bits, device_id);
         return TENZZA_STRING_OK;
     }
 };
@@ -121,23 +130,6 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need) {
     return (need > tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes) ? tenzza::runtime::arena_pool::ExecLane::HEAVY
                                                                : tenzza::runtime::arena_pool::ExecLane::FAST;
 }
-
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        return !HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming)) &&
-               !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() { if (ev) (void)hipEventDestroy(ev); }
-};
-
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t s) : stream(s) {}
-    ~StreamSyncGuard() { if (dirty && stream) (void)hipStreamSynchronize(stream); }
-};
 
 struct BumpAlloc {
     uint8_t *base = nullptr;
@@ -1459,92 +1451,6 @@ inline int32_t BuildSliceParams(int32_t op_kind, const TenzzaLikePatternDesc *pa
     }
     return TENZZA_STRING_OK;
 }
-
-struct ScopedDeviceBuf {
-    void *ptr = nullptr;
-    int32_t dev = 0;
-    hipStream_t stream = nullptr;
-    bool stream_bound = false;
-    bool synced = false;
-    ScopedDeviceBuf() noexcept = default;
-    explicit ScopedDeviceBuf(int32_t d) noexcept : dev(d) {}
-    ScopedDeviceBuf(int32_t d, hipStream_t s) noexcept
-        : dev(d), stream(s), stream_bound(true) {}
-    ScopedDeviceBuf(const ScopedDeviceBuf &) = delete;
-    ScopedDeviceBuf &operator=(const ScopedDeviceBuf &) = delete;
-    ScopedDeviceBuf(ScopedDeviceBuf &&o) noexcept
-        : ptr(o.ptr),
-          dev(o.dev),
-          stream(o.stream),
-          stream_bound(o.stream_bound),
-          synced(o.synced) {
-        o.ptr = nullptr;
-        o.stream = nullptr;
-        o.stream_bound = false;
-        o.synced = false;
-    }
-    ScopedDeviceBuf &operator=(ScopedDeviceBuf &&o) noexcept {
-        if (this != &o) {
-            Reset();
-            ptr = o.ptr;
-            dev = o.dev;
-            stream = o.stream;
-            stream_bound = o.stream_bound;
-            synced = o.synced;
-            o.ptr = nullptr;
-            o.stream = nullptr;
-            o.stream_bound = false;
-            o.synced = false;
-        }
-        return *this;
-    }
-    void BindStream(hipStream_t s) noexcept {
-        if (ptr != nullptr && stream_bound && !synced && stream != s) {
-            tenzza::runtime::SyncStreamOnDevice(dev, stream);
-        }
-        stream = s;
-        stream_bound = true;
-        synced = false;
-    }
-    void MarkSynced() noexcept { synced = true; }
-    bool Alloc(uint64_t bytes) {
-        Reset();
-        synced = false;
-        if (bytes == 0ULL) return true;
-        return tenzza_device_alloc(bytes, &ptr, dev) == TENZZA_PRIM_OK && ptr != nullptr;
-    }
-    bool Alloc(uint64_t bytes, hipStream_t s) {
-        Reset();
-        stream = s;
-        stream_bound = true;
-        synced = false;
-        if (bytes == 0ULL) return true;
-        return tenzza_device_alloc(bytes, &ptr, dev) == TENZZA_PRIM_OK && ptr != nullptr;
-    }
-    void Reset() noexcept {
-        if (ptr) {
-            void *p = ptr;
-            ptr = nullptr;
-            if (synced || !stream_bound) {
-                (void)tenzza_device_free(p, dev);
-            } else {
-                (void)tenzza::runtime::DeviceFreeOnStream(p, dev, stream);
-            }
-        }
-        synced = false;
-    }
-    void *Release() noexcept {
-        void *p = ptr;
-        ptr = nullptr;
-        synced = false;
-        return p;
-    }
-    template <typename T>
-    T *As() const noexcept {
-        return static_cast<T *>(ptr);
-    }
-    ~ScopedDeviceBuf() { Reset(); }
-};
 
 struct LocalDictEligibility {
     bool eligible = false;

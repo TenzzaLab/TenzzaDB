@@ -7,6 +7,7 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "tilelang/generated_kernels.hpp"
 
 #include <algorithm>
@@ -60,15 +61,7 @@ inline tenzza::runtime::arena_pool::ExecLane LaneForBytes(size_t need) {
                                                                 : tenzza::runtime::arena_pool::ExecLane::HEAVY;
 }
 
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        return !HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming)) &&
-               !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() { if (ev) (void)hipEventDestroy(ev); }
-};
+using tenzza::runtime::DefaultStreamFence;
 
 struct ScratchSession {
     DefaultStreamFence fence;

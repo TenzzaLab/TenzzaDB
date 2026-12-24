@@ -11,6 +11,7 @@
 #include "runtime/gpu_compat.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 #include "string/string_unicode_case_lut.hpp"
 #include "tilelang/tl_runtime.hpp"
@@ -58,87 +59,22 @@ inline uint64_t NumBitmaskWords(uint64_t count) {
     return (count + 63ULL) >> 6u;
 }
 
-struct ScopedDevMem {
-    void *ptr = nullptr;
-    int32_t dev = 0;
-
-    ScopedDevMem() = default;
-    explicit ScopedDevMem(int32_t d) : dev(d) {}
-    ScopedDevMem(const ScopedDevMem &) = delete;
-    ScopedDevMem &operator=(const ScopedDevMem &) = delete;
-    ScopedDevMem(ScopedDevMem &&o) noexcept : ptr(o.ptr), dev(o.dev) { o.ptr = nullptr; }
-    ScopedDevMem &operator=(ScopedDevMem &&o) noexcept {
-        if (this != &o) {
-            Reset();
-            ptr = o.ptr;
-            dev = o.dev;
-            o.ptr = nullptr;
-        }
-        return *this;
-    }
-    ~ScopedDevMem() { Reset(); }
-
-    bool Alloc(uint64_t bytes, int32_t device_id) {
-        Reset();
-        dev = device_id;
-        if (bytes == 0ULL) return true;
-        return tenzza_device_alloc(bytes, &ptr, dev) == TENZZA_PRIM_OK && ptr != nullptr;
-    }
-
-    template <typename T>
-    bool AllocCount(uint64_t count, int32_t device_id) {
-        if (count > std::numeric_limits<uint64_t>::max() / sizeof(T)) return false;
-        return Alloc(count * sizeof(T), device_id);
-    }
-
-    void Reset() {
-        if (ptr != nullptr) {
-            (void)tenzza_device_free(ptr, dev);
-            ptr = nullptr;
-        }
-    }
-
-    void *Release() {
-        void *p = ptr;
-        ptr = nullptr;
-        return p;
-    }
-
-    template <typename T>
-    T *As() const {
-        return static_cast<T *>(ptr);
-    }
-};
-
-struct DefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFail(hipEventRecord(ev, nullptr)) &&
-               !HipFail(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
-
-struct StreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool dirty = false;
-    explicit StreamSyncGuard(hipStream_t s) : stream(s) {}
-    ~StreamSyncGuard() {
-        if (dirty && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
+using tenzza::runtime::DefaultStreamFence;
+using tenzza::runtime::StreamScopedDeviceBuf;
+using tenzza::runtime::StreamSyncGuard;
 
 struct OwnedDictBuf {
-    ScopedDevMem data;
-    ScopedDevMem offs;
-    ScopedDevMem lens;
-    ScopedDevMem valid_bits;
+    StreamScopedDeviceBuf data;
+    StreamScopedDeviceBuf offs;
+    StreamScopedDeviceBuf lens;
+    StreamScopedDeviceBuf valid_bits;
     uint32_t cardinality = 0u;
     uint64_t byte_count = 0ULL;
     uint8_t has_dict_nulls = 0u;
+
+    OwnedDictBuf() noexcept = default;
+    OwnedDictBuf(int32_t d, hipStream_t s) noexcept
+        : data(d, s), offs(d, s), lens(d, s), valid_bits(d, s) {}
 };
 
 // ---------------------------------------------------------------------------
@@ -929,8 +865,8 @@ int32_t RunExclusiveSumU32(const uint32_t *d_in, uint32_t *d_out, size_t count, 
                                                     stream))) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
-    ScopedDevMem d_tmp(device_id);
-    if (!d_tmp.Alloc(std::max<size_t>(temp_bytes, 256u), device_id)) {
+    StreamScopedDeviceBuf d_tmp(device_id, stream);
+    if (!d_tmp.Alloc(std::max<size_t>(temp_bytes, 256u), device_id, stream)) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
     size_t exec_bytes = std::max<size_t>(temp_bytes, 256u);
@@ -946,10 +882,10 @@ int32_t ApplySingleOpToDict(const uint8_t *src_bytes, const uint32_t *src_offs,
                             const uint32_t *src_lens, const uint64_t *src_valid_bits, uint32_t m,
                             const TenzzaTransientDictOpDesc &op, int32_t device_id,
                             hipStream_t stream, OwnedDictBuf &out) {
-    out = OwnedDictBuf{};
+    out = OwnedDictBuf(device_id, stream);
     out.cardinality = m;
     if (m == 0u) {
-        if (!out.offs.AllocCount<uint32_t>(1u, device_id) ||
+        if (!out.offs.AllocElems<uint32_t>(1u, device_id, stream) ||
             HipFail(hipMemsetAsync(out.offs.ptr, 0, sizeof(uint32_t), stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
@@ -957,12 +893,12 @@ int32_t ApplySingleOpToDict(const uint8_t *src_bytes, const uint32_t *src_offs,
         return TENZZA_EXPR_OK;
     }
 
-    ScopedDevMem d_span_beg(device_id);
-    ScopedDevMem d_meta(device_id);
-    if (!out.lens.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id) ||
-        !out.offs.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id) ||
-        !d_span_beg.AllocCount<uint32_t>(m, device_id) ||
-        !d_meta.Alloc(sizeof(U64) + sizeof(uint32_t) * 2u, device_id)) {
+    StreamScopedDeviceBuf d_span_beg(device_id, stream);
+    StreamScopedDeviceBuf d_meta(device_id, stream);
+    if (!out.lens.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
+        !out.offs.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
+        !d_span_beg.AllocElems<uint32_t>(m, device_id, stream) ||
+        !d_meta.Alloc(sizeof(U64) + sizeof(uint32_t) * 2u, device_id, stream)) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
     if (HipFail(hipMemsetAsync(d_meta.ptr, 0, sizeof(U64) + sizeof(uint32_t) * 2u, stream))) {
@@ -997,7 +933,7 @@ int32_t ApplySingleOpToDict(const uint8_t *src_bytes, const uint32_t *src_offs,
 
     out.byte_count = static_cast<uint64_t>(h_meta.total_bytes);
     if (out.byte_count > 0ULL) {
-        if (!out.data.Alloc(out.byte_count, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        if (!out.data.Alloc(out.byte_count, device_id, stream)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         ApplyDictOpKernel<<<grid, kBlockThreads, 0, stream>>>(
             src_bytes, d_span_beg.As<uint32_t>(), out.offs.As<uint32_t>(), out.lens.As<uint32_t>(),
             m, op.op_kind, out.data.As<uint8_t>());
@@ -1012,12 +948,12 @@ int32_t ApplyOpChainToDict(const uint8_t *src_bytes, const uint32_t *src_offs,
                            const uint32_t *src_lens, const uint64_t *src_valid_bits, uint32_t m,
                            const TenzzaTransientDictOpDesc *ops, uint32_t num_ops,
                            int32_t device_id, hipStream_t stream, OwnedDictBuf &out) {
-    OwnedDictBuf cur;
+    OwnedDictBuf cur(device_id, stream);
     int32_t rc = ApplySingleOpToDict(src_bytes, src_offs, src_lens, src_valid_bits, m, ops[0],
                                      device_id, stream, cur);
     if (rc != TENZZA_EXPR_OK) return rc;
     for (uint32_t i = 1u; i < num_ops; ++i) {
-        OwnedDictBuf nxt;
+        OwnedDictBuf nxt(device_id, stream);
         rc = ApplySingleOpToDict(cur.data.As<uint8_t>(), cur.offs.As<uint32_t>(),
                                  cur.lens.As<uint32_t>(), src_valid_bits, m, ops[i], device_id,
                                  stream, nxt);
@@ -1032,12 +968,12 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
                                 const uint32_t *src_lens, const uint64_t *src_valid_bits,
                                 uint32_t m, bool allow_already_unique_shortcut, int32_t device_id,
                                 hipStream_t stream, OwnedDictBuf &canon_out,
-                                ScopedDevMem &old_to_new_out, bool &was_already_unique_out) {
-    canon_out = OwnedDictBuf{};
+                                StreamScopedDeviceBuf &old_to_new_out, bool &was_already_unique_out) {
+    canon_out = OwnedDictBuf(device_id, stream);
     old_to_new_out.Reset();
     was_already_unique_out = false;
     if (m == 0u) {
-        if (!canon_out.offs.AllocCount<uint32_t>(1u, device_id) ||
+        if (!canon_out.offs.AllocElems<uint32_t>(1u, device_id, stream) ||
             HipFail(hipMemsetAsync(canon_out.offs.ptr, 0, sizeof(uint32_t), stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
@@ -1046,18 +982,18 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
     }
 
     const uint32_t grid_m = std::max<uint32_t>(1u, GridBlocksFor(m));
-    ScopedDevMem d_h1(device_id);
-    ScopedDevMem d_h2(device_id);
-    ScopedDevMem d_idx(device_id);
-    ScopedDevMem d_valid_flags(device_id);
-    ScopedDevMem d_valid_offs(device_id);
-    if (!d_h1.AllocCount<uint64_t>(m, device_id) || !d_h2.AllocCount<uint64_t>(m, device_id) ||
-        !d_idx.AllocCount<uint32_t>(m, device_id)) {
+    StreamScopedDeviceBuf d_h1(device_id, stream);
+    StreamScopedDeviceBuf d_h2(device_id, stream);
+    StreamScopedDeviceBuf d_idx(device_id, stream);
+    StreamScopedDeviceBuf d_valid_flags(device_id, stream);
+    StreamScopedDeviceBuf d_valid_offs(device_id, stream);
+    if (!d_h1.AllocElems<uint64_t>(m, device_id, stream) || !d_h2.AllocElems<uint64_t>(m, device_id, stream) ||
+        !d_idx.AllocElems<uint32_t>(m, device_id, stream)) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
     if (src_valid_bits != nullptr) {
-        if (!d_valid_flags.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id) ||
-            !d_valid_offs.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id)) {
+        if (!d_valid_flags.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
+            !d_valid_offs.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream)) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
     }
@@ -1070,8 +1006,8 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
     uint32_t m_valid = m;
     const uint64_t *d_sort_h1_in = d_h1.As<uint64_t>();
     const uint32_t *d_sort_idx_in = d_idx.As<uint32_t>();
-    ScopedDevMem d_h1_comp(device_id);
-    ScopedDevMem d_idx_comp(device_id);
+    StreamScopedDeviceBuf d_h1_comp(device_id, stream);
+    StreamScopedDeviceBuf d_idx_comp(device_id, stream);
     if (src_valid_bits != nullptr) {
         const int32_t sc = RunExclusiveSumU32(d_valid_flags.As<uint32_t>(),
                                               d_valid_offs.As<uint32_t>(),
@@ -1083,8 +1019,8 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
             return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
         }
         if (m_valid == 0u) {
-            if (!old_to_new_out.AllocCount<uint32_t>(m, device_id) ||
-                !canon_out.offs.AllocCount<uint32_t>(1u, device_id) ||
+            if (!old_to_new_out.AllocElems<uint32_t>(m, device_id, stream) ||
+                !canon_out.offs.AllocElems<uint32_t>(1u, device_id, stream) ||
                 HipFail(hipMemsetAsync(old_to_new_out.ptr, 0xFF,
                                        static_cast<size_t>(m) * sizeof(uint32_t), stream)) ||
                 HipFail(hipMemsetAsync(canon_out.offs.ptr, 0, sizeof(uint32_t), stream)) ||
@@ -1094,8 +1030,8 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
             return TENZZA_EXPR_OK;
         }
         if (m_valid < m) {
-            if (!d_h1_comp.AllocCount<uint64_t>(m_valid, device_id) ||
-                !d_idx_comp.AllocCount<uint32_t>(m_valid, device_id)) {
+            if (!d_h1_comp.AllocElems<uint64_t>(m_valid, device_id, stream) ||
+                !d_idx_comp.AllocElems<uint32_t>(m_valid, device_id, stream)) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             }
             CompactValidHashesKernel<<<grid_m, kBlockThreads, 0, stream>>>(
@@ -1107,10 +1043,10 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
         }
     }
 
-    ScopedDevMem d_h1_sorted(device_id);
-    ScopedDevMem d_idx_sorted(device_id);
-    if (!d_h1_sorted.AllocCount<uint64_t>(m_valid, device_id) ||
-        !d_idx_sorted.AllocCount<uint32_t>(m_valid, device_id)) {
+    StreamScopedDeviceBuf d_h1_sorted(device_id, stream);
+    StreamScopedDeviceBuf d_idx_sorted(device_id, stream);
+    if (!d_h1_sorted.AllocElems<uint64_t>(m_valid, device_id, stream) ||
+        !d_idx_sorted.AllocElems<uint32_t>(m_valid, device_id, stream)) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
 
@@ -1120,8 +1056,8 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
             d_idx_sorted.As<uint32_t>(), static_cast<size_t>(m_valid), false, stream))) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
-    ScopedDevMem d_sort_tmp(device_id);
-    if (!d_sort_tmp.Alloc(std::max<size_t>(sort_tmp_bytes, 256u), device_id)) {
+    StreamScopedDeviceBuf d_sort_tmp(device_id, stream);
+    if (!d_sort_tmp.Alloc(std::max<size_t>(sort_tmp_bytes, 256u), device_id, stream)) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
     size_t exec_sort = std::max<size_t>(sort_tmp_bytes, 256u);
@@ -1131,12 +1067,12 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
 
-    ScopedDevMem d_is_rep(device_id);
-    ScopedDevMem d_rep_pos(device_id);
-    ScopedDevMem d_canon_ids(device_id);
-    if (!d_is_rep.AllocCount<uint32_t>(static_cast<uint64_t>(m_valid) + 1ULL, device_id) ||
-        !d_rep_pos.AllocCount<uint32_t>(m_valid, device_id) ||
-        !d_canon_ids.AllocCount<uint32_t>(static_cast<uint64_t>(m_valid) + 1ULL, device_id)) {
+    StreamScopedDeviceBuf d_is_rep(device_id, stream);
+    StreamScopedDeviceBuf d_rep_pos(device_id, stream);
+    StreamScopedDeviceBuf d_canon_ids(device_id, stream);
+    if (!d_is_rep.AllocElems<uint32_t>(static_cast<uint64_t>(m_valid) + 1ULL, device_id, stream) ||
+        !d_rep_pos.AllocElems<uint32_t>(m_valid, device_id, stream) ||
+        !d_canon_ids.AllocElems<uint32_t>(static_cast<uint64_t>(m_valid) + 1ULL, device_id, stream)) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
     const uint32_t grid_v = std::max<uint32_t>(1u, GridBlocksFor(m_valid));
@@ -1161,13 +1097,13 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
         return TENZZA_EXPR_OK;
     }
 
-    ScopedDevMem d_canon_src(device_id);
-    ScopedDevMem d_total_bytes(device_id);
-    if (!old_to_new_out.AllocCount<uint32_t>(m, device_id) ||
-        !d_canon_src.AllocCount<uint32_t>(m_canon, device_id) ||
-        !canon_out.lens.AllocCount<uint32_t>(static_cast<uint64_t>(m_canon) + 1ULL, device_id) ||
-        !canon_out.offs.AllocCount<uint32_t>(static_cast<uint64_t>(m_canon) + 1ULL, device_id) ||
-        !d_total_bytes.Alloc(sizeof(U64), device_id)) {
+    StreamScopedDeviceBuf d_canon_src(device_id, stream);
+    StreamScopedDeviceBuf d_total_bytes(device_id, stream);
+    if (!old_to_new_out.AllocElems<uint32_t>(m, device_id, stream) ||
+        !d_canon_src.AllocElems<uint32_t>(m_canon, device_id, stream) ||
+        !canon_out.lens.AllocElems<uint32_t>(static_cast<uint64_t>(m_canon) + 1ULL, device_id, stream) ||
+        !canon_out.offs.AllocElems<uint32_t>(static_cast<uint64_t>(m_canon) + 1ULL, device_id, stream) ||
+        !d_total_bytes.Alloc(sizeof(U64), device_id, stream)) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
     if (HipFail(hipMemsetAsync(old_to_new_out.ptr, 0xFF,
@@ -1201,7 +1137,7 @@ int32_t CanonicalizeDictEntries(const uint8_t *src_bytes, const uint32_t *src_of
     canon_out.cardinality = m_canon;
     canon_out.byte_count = static_cast<uint64_t>(h_bytes);
     if (canon_out.byte_count > 0ULL) {
-        if (!canon_out.data.Alloc(canon_out.byte_count, device_id)) {
+        if (!canon_out.data.Alloc(canon_out.byte_count, device_id, stream)) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
         CopyCanonStringsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(m_canon)), kBlockThreads, 0,
@@ -1279,9 +1215,9 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         }
         const bool can_share_codes = (src_col->d_indexed_row_ids == nullptr);
         if (m == 0u) {
-            ScopedDevMem d_codes(device_id);
-            ScopedDevMem d_offs(device_id);
-            if (!d_offs.AllocCount<uint32_t>(1u, device_id) ||
+            StreamScopedDeviceBuf d_codes(device_id, stream);
+            StreamScopedDeviceBuf d_offs(device_id, stream);
+            if (!d_offs.AllocElems<uint32_t>(1u, device_id, stream) ||
                 HipFail(hipMemsetAsync(d_offs.ptr, 0, sizeof(uint32_t), stream))) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             }
@@ -1290,16 +1226,18 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
                 dst_out->d_valid_bits = src_col->d_valid_bits;
                 *owns_codes_out = 0u;
             } else {
-                if (!d_codes.AllocCount<uint32_t>(n, device_id) ||
+                if (!d_codes.AllocElems<uint32_t>(n, device_id, stream) ||
                     HipFail(hipMemsetAsync(d_codes.ptr, 0xFF, static_cast<size_t>(n) * sizeof(uint32_t),
                                            stream))) {
                     return TENZZA_EXPR_ERR_DEVICE_ALLOC;
                 }
-                dst_out->d_dict_codes = static_cast<const uint32_t *>(d_codes.Release());
-                *owns_codes_out = 1u;
             }
             if (HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
             guard.dirty = false;
+            if (!can_share_codes) {
+                dst_out->d_dict_codes = static_cast<const uint32_t *>(d_codes.Release());
+                *owns_codes_out = 1u;
+            }
             dst_out->dtype = TENZZA_DTYPE_VARCHAR;
             dst_out->storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
             dst_out->row_count = n;
@@ -1311,15 +1249,15 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             return TENZZA_EXPR_OK;
         }
 
-        OwnedDictBuf xform;
+        OwnedDictBuf xform(device_id, stream);
         const int32_t trc = ApplyOpChainToDict(
             static_cast<const uint8_t *>(src_col->d_data), src_col->d_offs, src_col->d_lens,
             src_col->d_dict_valid_bits, m, ops, num_ops, device_id, stream, xform);
         if (trc != TENZZA_EXPR_OK) return trc;
 
         if (canonicalize != 0u) {
-            OwnedDictBuf canon;
-            ScopedDevMem old_to_new(device_id);
+            OwnedDictBuf canon(device_id, stream);
+            StreamScopedDeviceBuf old_to_new(device_id, stream);
             bool already_unique =
                 (all_identity && src_col->dict_is_canonical != 0u &&
                  src_col->d_dict_valid_bits == nullptr);
@@ -1354,10 +1292,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
 
             OwnedDictBuf &out_dict = already_unique ? xform : canon;
             const uint32_t *remap_ptr = already_unique ? nullptr : old_to_new.As<uint32_t>();
-            ScopedDevMem d_new_codes(device_id);
-            ScopedDevMem d_any_null(device_id);
-            if (!d_new_codes.AllocCount<uint32_t>(n, device_id) ||
-                !d_any_null.Alloc(sizeof(uint32_t), device_id)) {
+            StreamScopedDeviceBuf d_new_codes(device_id, stream);
+            StreamScopedDeviceBuf d_any_null(device_id, stream);
+            if (!d_new_codes.AllocElems<uint32_t>(n, device_id, stream) ||
+                !d_any_null.Alloc(sizeof(uint32_t), device_id, stream)) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             }
             if (HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
@@ -1396,10 +1334,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         }
 
         // !canonicalize on VARCHAR_DICT_TRANSIENT
-        ScopedDevMem d_dict_vb_copy(device_id);
+        StreamScopedDeviceBuf d_dict_vb_copy(device_id, stream);
         if (src_col->d_dict_valid_bits != nullptr) {
             const uint64_t vb_bytes = NumBitmaskWords(m) * sizeof(uint64_t);
-            if (!d_dict_vb_copy.Alloc(vb_bytes, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            if (!d_dict_vb_copy.Alloc(vb_bytes, device_id, stream)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             if (HipFail(hipMemcpyAsync(d_dict_vb_copy.ptr, src_col->d_dict_valid_bits, vb_bytes,
                                        hipMemcpyDeviceToDevice, stream))) {
                 return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
@@ -1428,10 +1366,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             return TENZZA_EXPR_OK;
         }
 
-        ScopedDevMem d_new_codes(device_id);
-        ScopedDevMem d_any_null(device_id);
-        if (!d_new_codes.AllocCount<uint32_t>(n, device_id) ||
-            !d_any_null.Alloc(sizeof(uint32_t), device_id)) {
+        StreamScopedDeviceBuf d_new_codes(device_id, stream);
+        StreamScopedDeviceBuf d_any_null(device_id, stream);
+        if (!d_new_codes.AllocElems<uint32_t>(n, device_id, stream) ||
+            !d_any_null.Alloc(sizeof(uint32_t), device_id, stream)) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
         if (HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
@@ -1492,12 +1430,12 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         }
 
         // Extract global dict into compact flat M-entry buffer, then apply op chain.
-        OwnedDictBuf raw_dict;
+        OwnedDictBuf raw_dict(device_id, stream);
         raw_dict.cardinality = m;
-        ScopedDevMem d_raw_bytes_cnt(device_id);
-        if (!raw_dict.lens.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id) ||
-            !raw_dict.offs.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id) ||
-            !d_raw_bytes_cnt.Alloc(sizeof(U64), device_id) ||
+        StreamScopedDeviceBuf d_raw_bytes_cnt(device_id, stream);
+        if (!raw_dict.lens.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
+            !raw_dict.offs.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
+            !d_raw_bytes_cnt.Alloc(sizeof(U64), device_id, stream) ||
             HipFail(hipMemsetAsync(d_raw_bytes_cnt.ptr, 0, sizeof(U64), stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
@@ -1520,7 +1458,7 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         if (rsc != TENZZA_EXPR_OK) return rsc;
         raw_dict.byte_count = static_cast<uint64_t>(h_raw_bytes);
         if (raw_dict.byte_count > 0ULL) {
-            if (!raw_dict.data.Alloc(raw_dict.byte_count, device_id)) {
+            if (!raw_dict.data.Alloc(raw_dict.byte_count, device_id, stream)) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             }
             CopyGlobalDictEntriesKernel<<<grid_m, kBlockThreads, 0, stream>>>(
@@ -1531,7 +1469,7 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             }
         }
 
-        OwnedDictBuf xform;
+        OwnedDictBuf xform(device_id, stream);
         if (all_identity) {
             xform = std::move(raw_dict);
         } else {
@@ -1539,14 +1477,14 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
                 raw_dict.data.As<uint8_t>(), raw_dict.offs.As<uint32_t>(),
                 raw_dict.lens.As<uint32_t>(), nullptr, m, ops, num_ops, device_id, stream, xform);
             if (trc != TENZZA_EXPR_OK) return trc;
-            raw_dict = OwnedDictBuf{};
+            raw_dict = OwnedDictBuf(device_id, stream);
         }
 
         const bool can_share_codes =
             (src_col->d_valid_bits == nullptr) && (src_col->d_indexed_row_ids == nullptr);
 
-        OwnedDictBuf canon;
-        ScopedDevMem old_to_new(device_id);
+        OwnedDictBuf canon(device_id, stream);
+        StreamScopedDeviceBuf old_to_new(device_id, stream);
         bool use_canon_buf = false;
         uint8_t out_is_canon = all_identity ? 1u : 0u;
         if (canonicalize != 0u && !all_identity) {
@@ -1565,8 +1503,8 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         // folding; copy resident store row_codes into a caller-owned slab buffer while `entry` is
         // pinned so downstream ops are 100% immune to Store LRU eviction (zero UAF / double-free).
         if (!use_canon_buf && can_share_codes) {
-            ScopedDevMem d_owned_codes(device_id);
-            if (!d_owned_codes.AllocCount<uint32_t>(n, device_id)) {
+            StreamScopedDeviceBuf d_owned_codes(device_id, stream);
+            if (!d_owned_codes.AllocElems<uint32_t>(n, device_id, stream)) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             }
             if (HipFail(hipMemcpyAsync(d_owned_codes.ptr, vd.d_row_codes,
@@ -1592,10 +1530,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             return TENZZA_EXPR_OK;
         }
 
-        ScopedDevMem d_new_codes(device_id);
-        ScopedDevMem d_any_null(device_id);
-        if (!d_new_codes.AllocCount<uint32_t>(n, device_id) ||
-            !d_any_null.Alloc(sizeof(uint32_t), device_id) ||
+        StreamScopedDeviceBuf d_new_codes(device_id, stream);
+        StreamScopedDeviceBuf d_any_null(device_id, stream);
+        if (!d_new_codes.AllocElems<uint32_t>(n, device_id, stream) ||
+            !d_any_null.Alloc(sizeof(uint32_t), device_id, stream) ||
             HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
@@ -1678,10 +1616,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
 
         const uint32_t m = static_cast<uint32_t>(total_m);
         if (m == 0u) {
-            ScopedDevMem d_codes(device_id);
-            ScopedDevMem d_offs(device_id);
-            if (!d_codes.AllocCount<uint32_t>(n, device_id) ||
-                !d_offs.AllocCount<uint32_t>(1u, device_id) ||
+            StreamScopedDeviceBuf d_codes(device_id, stream);
+            StreamScopedDeviceBuf d_offs(device_id, stream);
+            if (!d_codes.AllocElems<uint32_t>(n, device_id, stream) ||
+                !d_offs.AllocElems<uint32_t>(1u, device_id, stream) ||
                 HipFail(hipMemsetAsync(d_codes.ptr, 0xFF,
                                        static_cast<size_t>(n) * sizeof(uint32_t), stream)) ||
                 HipFail(hipMemsetAsync(d_offs.ptr, 0, sizeof(uint32_t), stream)) ||
@@ -1702,8 +1640,8 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             return TENZZA_EXPR_OK;
         }
 
-        ScopedDevMem d_seg_prefix(device_id);
-        if (!d_seg_prefix.AllocCount<uint32_t>(h_seg_prefix.size(), device_id) ||
+        StreamScopedDeviceBuf d_seg_prefix(device_id, stream);
+        if (!d_seg_prefix.AllocElems<uint32_t>(h_seg_prefix.size(), device_id, stream) ||
             HipFail(hipMemcpyAsync(d_seg_prefix.ptr, h_seg_prefix.data(),
                                    h_seg_prefix.size() * sizeof(uint32_t), hipMemcpyHostToDevice,
                                    stream))) {
@@ -1712,12 +1650,12 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
 
         // Step 1: Extract M raw LOCAL_DICT strings ONCE.
         const auto vn_view = tenzza::storage::internal::MakeVNativeColView(vn);
-        OwnedDictBuf raw_dict;
+        OwnedDictBuf raw_dict(device_id, stream);
         raw_dict.cardinality = m;
-        ScopedDevMem d_raw_bytes_cnt(device_id);
-        if (!raw_dict.lens.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id) ||
-            !raw_dict.offs.AllocCount<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id) ||
-            !d_raw_bytes_cnt.Alloc(sizeof(U64), device_id) ||
+        StreamScopedDeviceBuf d_raw_bytes_cnt(device_id, stream);
+        if (!raw_dict.lens.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
+            !raw_dict.offs.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
+            !d_raw_bytes_cnt.Alloc(sizeof(U64), device_id, stream) ||
             HipFail(hipMemsetAsync(d_raw_bytes_cnt.ptr, 0, sizeof(U64), stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
@@ -1741,7 +1679,7 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         if (rsc != TENZZA_EXPR_OK) return rsc;
         raw_dict.byte_count = static_cast<uint64_t>(h_raw_bytes);
         if (raw_dict.byte_count > 0ULL) {
-            if (!raw_dict.data.Alloc(raw_dict.byte_count, device_id)) {
+            if (!raw_dict.data.Alloc(raw_dict.byte_count, device_id, stream)) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             }
             CopyLocalDictEntriesKernel<<<grid_m, kBlockThreads, 0, stream>>>(
@@ -1753,18 +1691,18 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         }
 
         // Step 2: Transform M dictionary entries ONCE.
-        OwnedDictBuf final_dict;
+        OwnedDictBuf final_dict(device_id, stream);
         const int32_t trc = ApplyOpChainToDict(
             raw_dict.data.As<uint8_t>(), raw_dict.offs.As<uint32_t>(), raw_dict.lens.As<uint32_t>(),
             nullptr, m, ops, num_ops, device_id, stream, final_dict);
         if (trc != TENZZA_EXPR_OK) return trc;
-        raw_dict = OwnedDictBuf{};
+        raw_dict = OwnedDictBuf(device_id, stream);
 
         // Step 3: If canonicalize != 0, deduplicate M entries FIRST to get tiny old_to_new[M].
-        ScopedDevMem old_to_new(device_id);
+        StreamScopedDeviceBuf old_to_new(device_id, stream);
         uint8_t is_canon = 0u;
         if (canonicalize != 0u) {
-            OwnedDictBuf canon;
+            OwnedDictBuf canon(device_id, stream);
             bool already_unique = false;
             const int32_t crc = CanonicalizeDictEntries(
                 final_dict.data.As<uint8_t>(), final_dict.offs.As<uint32_t>(),
@@ -1776,10 +1714,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         }
 
         // Step 4: ONE single GPU pass over N rows directly writing canonical codes!
-        ScopedDevMem d_codes(device_id);
-        ScopedDevMem d_any_null(device_id);
-        if (!d_codes.AllocCount<uint32_t>(n, device_id) ||
-            !d_any_null.Alloc(sizeof(uint32_t), device_id) ||
+        StreamScopedDeviceBuf d_codes(device_id, stream);
+        StreamScopedDeviceBuf d_any_null(device_id, stream);
+        if (!d_codes.AllocElems<uint32_t>(n, device_id, stream) ||
+            !d_any_null.Alloc(sizeof(uint32_t), device_id, stream) ||
             HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
@@ -1853,8 +1791,8 @@ int32_t tenzza_dict_canonicalize(const TenzzaColumnView *src_dict, TenzzaColumnV
     if (!fence.Wait(stream)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     guard.dirty = true;
 
-    OwnedDictBuf canon;
-    ScopedDevMem old_to_new(device_id);
+    OwnedDictBuf canon(device_id, stream);
+    StreamScopedDeviceBuf old_to_new(device_id, stream);
     bool dummy_unique = false;
     const int32_t crc = CanonicalizeDictEntries(
         static_cast<const uint8_t *>(src_dict->d_data), src_dict->d_offs, src_dict->d_lens,
@@ -1862,10 +1800,10 @@ int32_t tenzza_dict_canonicalize(const TenzzaColumnView *src_dict, TenzzaColumnV
         canon, old_to_new, dummy_unique);
     if (crc != TENZZA_EXPR_OK) return crc;
 
-    ScopedDevMem d_new_codes(device_id);
-    ScopedDevMem d_any_null(device_id);
-    if (!d_new_codes.AllocCount<uint32_t>(n, device_id) ||
-        !d_any_null.Alloc(sizeof(uint32_t), device_id) ||
+    StreamScopedDeviceBuf d_new_codes(device_id, stream);
+    StreamScopedDeviceBuf d_any_null(device_id, stream);
+    if (!d_new_codes.AllocElems<uint32_t>(n, device_id, stream) ||
+        !d_any_null.Alloc(sizeof(uint32_t), device_id, stream) ||
         HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
@@ -1931,14 +1869,14 @@ int32_t tenzza_dict_materialize_flat(const TenzzaColumnView *src_dict,
     if (!fence.Wait(stream)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     guard.dirty = true;
 
-    ScopedDevMem d_offs(device_id);
-    ScopedDevMem d_lens(device_id);
-    ScopedDevMem d_valid(device_id);
-    ScopedDevMem d_meta(device_id);
-    if (!d_offs.AllocCount<uint32_t>(n + 1ULL, device_id) ||
-        !d_lens.AllocCount<uint32_t>(n + 1ULL, device_id) ||
-        !d_valid.AllocCount<uint64_t>(NumBitmaskWords(n), device_id) ||
-        !d_meta.Alloc(sizeof(U64) + sizeof(uint32_t) * 2u, device_id) ||
+    StreamScopedDeviceBuf d_offs(device_id, stream);
+    StreamScopedDeviceBuf d_lens(device_id, stream);
+    StreamScopedDeviceBuf d_valid(device_id, stream);
+    StreamScopedDeviceBuf d_meta(device_id, stream);
+    if (!d_offs.AllocElems<uint32_t>(n + 1ULL, device_id, stream) ||
+        !d_lens.AllocElems<uint32_t>(n + 1ULL, device_id, stream) ||
+        !d_valid.AllocElems<uint64_t>(NumBitmaskWords(n), device_id, stream) ||
+        !d_meta.Alloc(sizeof(U64) + sizeof(uint32_t) * 2u, device_id, stream) ||
         HipFail(hipMemsetAsync(d_meta.ptr, 0, sizeof(U64) + sizeof(uint32_t) * 2u, stream))) {
         return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     }
@@ -1968,9 +1906,9 @@ int32_t tenzza_dict_materialize_flat(const TenzzaColumnView *src_dict,
                                                static_cast<size_t>(n) + 1u, device_id, stream);
     if (scan_rc != TENZZA_EXPR_OK) return scan_rc;
 
-    ScopedDevMem d_data(device_id);
+    StreamScopedDeviceBuf d_data(device_id, stream);
     if (h_meta.total_bytes > 0ULL) {
-        if (!d_data.Alloc(static_cast<uint64_t>(h_meta.total_bytes), device_id)) {
+        if (!d_data.Alloc(static_cast<uint64_t>(h_meta.total_bytes), device_id, stream)) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
         CopyFlatFromDictKernel<<<grid, kBlockThreads, 0, stream>>>(
