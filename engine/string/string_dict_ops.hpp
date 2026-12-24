@@ -137,16 +137,11 @@ inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
         bool has_df = false;
         while (seg_hi < vnative->num_segs && vnative->h_segs[seg_hi].row_start < r_end) {
             const auto &seg = vnative->h_segs[seg_hi];
-            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                if (!allow_dict_fsst ||
-                    (seg.has_symtable != 0u &&
-                     (vnative->d_fsst_syms == nullptr || vnative->d_fsst_slens == nullptr))) {
-                    return false;
-                }
-                has_df = true;
-            } else if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+            if (!tenzza::storage::IsDecodableDictSeg(
+                    seg, vnative->d_fsst_syms, vnative->d_fsst_slens, allow_dict_fsst)) {
                 return false;
             }
+            if (tenzza::storage::IsDictFsstSeg(seg)) has_df = true;
             total_entries += static_cast<uint64_t>(seg.num_entries);
             if (total_entries > (1ULL << 25)) return false;
             ++seg_hi;
@@ -215,13 +210,10 @@ __device__ __forceinline__ bool ReadDictEntryDev(const DictPushdownDev &dp, uint
         }
     }
     const uint32_t code = eid - dp.d_seg_entry_base[lo];
-    const VarcharNativeSegDesc seg = dp.d_segs[dp.seg_lo + lo];
-    if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) return false;
-    if (dp.d_local_weights != nullptr && dp.d_local_weights[seg.weights_off + code] == 0u) return false;
-    const uint8_t *seg_bytes = dp.d_bytes ? (dp.d_bytes + seg.bytes_off) : nullptr;
-    const uint32_t *seg_idx_buf = dp.d_idx ? (dp.d_idx + seg.idx_off) : nullptr;
-    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-        code, seg.num_entries, seg.empty_code, seg.bytes_len, seg_idx_buf, seg_bytes);
+    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+        dp.d_segs[dp.seg_lo + lo], nullptr, dp.d_idx, dp.d_bytes, dp.d_local_weights);
+    if (sv.IsNullCode(code) || sv.IsUnreferenced(code)) return false;
+    const auto sp = sv.ReadEntryRaw(code);
     if (sp.is_null) return false;
     ptr_out = sp.ptr;
     len_out = sp.len;
@@ -244,25 +236,18 @@ __device__ __forceinline__ bool ReadDictEntrySpanDev(const DictPushdownDev &dp, 
         else hi = mid;
     }
     const uint32_t code = eid - dp.d_seg_entry_base[lo];
-    const VarcharNativeSegDesc seg = dp.d_segs[dp.seg_lo + lo];
-    if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
-        return false;
-    }
-    if (dp.d_local_weights != nullptr && dp.d_local_weights[seg.weights_off + code] == 0u) {
-        return false;
-    }
-    const uint8_t *seg_bytes = dp.d_bytes ? (dp.d_bytes + seg.bytes_off) : nullptr;
-    const uint32_t *seg_idx_buf = dp.d_idx ? (dp.d_idx + seg.idx_off) : nullptr;
-    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-        code, seg.num_entries, seg.empty_code, seg.bytes_len, seg_idx_buf, seg_bytes);
+    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+        dp.d_segs[dp.seg_lo + lo], nullptr, dp.d_idx, dp.d_bytes, dp.d_local_weights, nullptr,
+        dp.d_fsst_syms, dp.d_fsst_slens);
+    if (sv.IsNullCode(code) || sv.IsUnreferenced(code)) return false;
+    const auto sp = sv.ReadEntryRaw(code);
     if (sp.is_null) return false;
     sp_out.ptr = sp.ptr;
     sp_out.len = sp.len;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u && sp.len > 0u) {
-        const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
+    if (sp.is_fsst != 0u) {
         sp_out.is_fsst = true;
-        sp_out.fsst_syms = dp.d_fsst_syms + fbase;
-        sp_out.fsst_slens = dp.d_fsst_slens + fbase;
+        sp_out.fsst_syms = sv.FsstSyms();
+        sp_out.fsst_slens = sv.FsstSlens();
     }
     return true;
 }

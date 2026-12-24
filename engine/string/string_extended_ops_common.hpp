@@ -8,6 +8,7 @@
 #include "runtime/prim_compat.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
+#include "storage/vnative_dict_view.hpp"
 #include "string/string_unicode_case_lut.hpp"
 
 #include <algorithm>
@@ -210,7 +211,7 @@ __device__ __forceinline__ bool ReadVNativeRowWithSegDev(const ExtStrInputDev &i
     const uint64_t *vwords = (seg.valid_kind == TENZZA_VALID_BITMASK && in.d_valid_bits)
                                  ? (in.d_valid_bits + (seg.valid_off >> 3u))
                                  : nullptr;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+    if (tenzza::storage::IsFsstFlatSeg(seg)) {
         if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vwords, local_r)) return false;
         if (!seg.has_symtable || !in.d_fsst_coffs || !in.d_fsst_clens || !in.d_fsst_syms ||
             !in.d_fsst_slens || !in.d_bytes) {
@@ -227,28 +228,25 @@ __device__ __forceinline__ bool ReadVNativeRowWithSegDev(const ExtStrInputDev &i
         out.is_fsst = 1u;
         return true;
     }
-    const uint8_t *seg_bytes = in.d_bytes ? (in.d_bytes + seg.bytes_off) : nullptr;
-    const uint32_t *seg_idx_buf = in.d_offsets ? (in.d_offsets + seg.idx_off) : nullptr;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-        seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-        if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vwords, local_r)) return false;
-        const uint8_t *seg_packed = in.d_packed ? (in.d_packed + seg.packed_off) : nullptr;
-        const uint32_t code = tenzza::tl::UnpackBitpackedU32(seg_packed, local_r, seg.bit_width);
-        if (code == 0u || code >= seg.num_entries) return false;
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, seg_idx_buf, seg_bytes);
+    if (tenzza::storage::IsDictSeg(seg)) {
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, in.d_packed, in.d_offsets, in.d_bytes, nullptr, in.d_valid_bits,
+            in.d_fsst_syms, in.d_fsst_slens);
+        uint32_t code = 0u;
+        if (!sv.ReadCode(local_r, code)) return false;
+        const auto sp = sv.ReadEntryRaw(code);
         if (sp.is_null) return false;
         out.ptr = sp.ptr;
         out.len = sp.len;
-        if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && sp.len > 0u && seg.has_symtable &&
-            in.d_fsst_syms != nullptr && in.d_fsst_slens != nullptr) {
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            out.fsst_syms = in.d_fsst_syms + fbase;
-            out.fsst_slens = in.d_fsst_slens + fbase;
+        if (sp.is_fsst != 0u && sv.HasGlobalFsstTables()) {
+            out.fsst_syms = sv.FsstSyms();
+            out.fsst_slens = sv.FsstSlens();
             out.is_fsst = 1u;
         }
         return true;
     }
+    const uint8_t *seg_bytes = in.d_bytes ? (in.d_bytes + seg.bytes_off) : nullptr;
+    const uint32_t *seg_idx_buf = in.d_offsets ? (in.d_offsets + seg.idx_off) : nullptr;
     const auto sp = tenzza::tl::VarcharNativeReadBackwards(
         seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind, seg.num_entries,
         seg.empty_code, seg.bytes_len, nullptr, seg_idx_buf, seg_bytes, nullptr, nullptr, vwords,

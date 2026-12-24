@@ -496,21 +496,17 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadDfEntryByEid(
     slen_out = nullptr;
     uint32_t code = 0u;
     const uint32_t sidx = FindSegByEidDf(v, eid, code);
-    const auto seg = v.d_segs[sidx];
-    const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-    const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
-    auto sp = VarcharNativeReadLocalDictEntry(code, seg.num_entries, seg.empty_code, seg.bytes_len,
-                                              idx, seg_bytes);
-    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable && sp.is_null == 0u &&
-        sp.len > 0u && sp.ptr != nullptr) {
-        sp.is_fsst = 1u;
+    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+        v.d_segs[sidx], nullptr, v.d_idx, v.d_bytes, nullptr, nullptr, v.d_fsst_syms,
+        v.d_fsst_slens);
+    const auto sp = sv.ReadEntryRaw(code);
+    if (sp.is_fsst != 0u) {
         if (sidx == cur_seg_idx && s_sym != nullptr && s_slen != nullptr) {
             sym_out = s_sym;
             slen_out = s_slen;
         } else {
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            sym_out = v.d_fsst_syms + fbase;
-            slen_out = v.d_fsst_slens + fbase;
+            sym_out = sv.FsstSyms();
+            slen_out = sv.FsstSlens();
         }
     }
     return sp;

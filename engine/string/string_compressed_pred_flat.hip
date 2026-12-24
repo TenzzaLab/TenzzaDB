@@ -118,26 +118,24 @@ __global__ void FlatTransformCopyKernel(const uint8_t *__restrict__ src_chars,
 // Single-Pass Fused VNative Empty-String Predicate Kernels (Mode A & Mode B)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ bool EvalLocalDictEmptyFast(const uint8_t *packed, const uint32_t *idx,
-                                                       const uint64_t *vwords, uint8_t vk,
-                                                       uint8_t bw, uint32_t num_entries,
-                                                       uint32_t empty_code, bool col_has_empty,
-                                                       uint32_t r, bool &is_empty_out) {
-    if (!ValidityBitIsValid(vk, vwords, r)) {
+__device__ __forceinline__ bool EvalLocalDictEmptyFast(
+    const tenzza::storage::VNativeDictSegView &sv, bool col_has_empty, uint32_t r,
+    bool &is_empty_out) {
+    if (!ValidityBitIsValid(sv.valid_kind, sv.valid_words, r)) {
         is_empty_out = false;
         return false;
     }
-    const uint32_t code = UnpackCodeFast(packed, r, bw);
-    if (code == 0u || code >= num_entries) {
+    const uint32_t code = sv.packed ? sv.ReadCodeUnchecked(r) : 0u;
+    if (code == 0u || code >= sv.num_entries) {
         is_empty_out = false;
         return false;
     }
-    if (empty_code != 0xFFFFFFFFu) {
-        is_empty_out = (code == empty_code);
+    if (sv.empty_code != 0xFFFFFFFFu) {
+        is_empty_out = (code == sv.empty_code);
     } else if (!col_has_empty) {
         is_empty_out = false;
     } else {
-        is_empty_out = (idx[code] <= idx[code - 1u]);
+        is_empty_out = (sv.idx_buf[code] <= sv.idx_buf[code - 1u]);
     }
     return true;
 }
@@ -149,14 +147,12 @@ __device__ __forceinline__ bool EvalVNativeSegRowEmpty(const NativeS1View &v,
         is_empty_out = false;
         return false;
     }
-    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-        const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
-        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-        return EvalLocalDictEmptyFast(packed, idx, SegValidPtr(v, seg), seg.valid_kind,
-                                      seg.bit_width, seg.num_entries, seg.empty_code, col_has_empty,
-                                      r, is_empty_out);
+    if (tenzza::storage::IsDictSeg(seg)) {
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, v.d_packed, v.d_idx, nullptr, nullptr, v.d_valid_bits);
+        return EvalLocalDictEmptyFast(sv, col_has_empty, r, is_empty_out);
     }
-    if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+    if (tenzza::storage::IsFsstFlatSeg(seg)) {
         if (!ValidityBitIsValid(seg.valid_kind, SegValidPtr(v, seg), r)) {
             is_empty_out = false;
             return false;
@@ -228,22 +224,18 @@ __global__ void VNativeEmptyPredBitmaskKernel(NativeS1View v, uint64_t n, uint8_
         if (whole_word_in_seg) {
             if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                    const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
-                    const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-                    const uint64_t *vwords = SegValidPtr(v, seg);
+                if (tenzza::storage::IsDictSeg(seg)) {
+                    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                        seg, v.d_packed, v.d_idx, nullptr, nullptr, v.d_valid_bits);
                     if (row0 < n) {
                         bool e0 = false;
-                        const bool v0 = EvalLocalDictEmptyFast(
-                            packed, idx, vwords, seg.valid_kind, seg.bit_width, seg.num_entries,
-                            seg.empty_code, col_has_empty, r_base + lane, e0);
+                        const bool v0 = EvalLocalDictEmptyFast(sv, col_has_empty, r_base + lane, e0);
                         match0 = v0 && (kWantNonEmpty ? !e0 : e0);
                     }
                     if (row1 < n) {
                         bool e1 = false;
-                        const bool v1 = EvalLocalDictEmptyFast(
-                            packed, idx, vwords, seg.valid_kind, seg.bit_width, seg.num_entries,
-                            seg.empty_code, col_has_empty, r_base + 32u + lane, e1);
+                        const bool v1 =
+                            EvalLocalDictEmptyFast(sv, col_has_empty, r_base + 32u + lane, e1);
                         match1 = v1 && (kWantNonEmpty ? !e1 : e1);
                     }
                 } else {
@@ -294,15 +286,12 @@ __global__ void VNativeEmptyPredBitmaskKernel(NativeS1View v, uint64_t n, uint8_
         if (whole_word_in_seg) {
             if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                    const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
-                    const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-                    const uint64_t *vwords = SegValidPtr(v, seg);
+                if (tenzza::storage::IsDictSeg(seg)) {
+                    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                        seg, v.d_packed, v.d_idx, nullptr, nullptr, v.d_valid_bits);
                     for (uint32_t b = 0u; b < lim; ++b) {
                         bool emp = false;
-                        const bool ok = EvalLocalDictEmptyFast(
-                            packed, idx, vwords, seg.valid_kind, seg.bit_width, seg.num_entries,
-                            seg.empty_code, col_has_empty, r_base + b, emp);
+                        const bool ok = EvalLocalDictEmptyFast(sv, col_has_empty, r_base + b, emp);
                         if (ok && (kWantNonEmpty ? !emp : emp)) word |= (1ULL << b);
                     }
                 } else {
@@ -369,19 +358,14 @@ __global__ void VNativeEmptyPredBoolKernel(NativeS1View v, uint64_t n, uint8_t c
         if (whole_word_in_seg) {
             if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                    const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
-                    const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-                    const uint64_t *vwords = SegValidPtr(v, seg);
+                if (tenzza::storage::IsDictSeg(seg)) {
+                    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                        seg, v.d_packed, v.d_idx, nullptr, nullptr, v.d_valid_bits);
                     if (row0 < n) {
-                        v0 = EvalLocalDictEmptyFast(packed, idx, vwords, seg.valid_kind,
-                                                    seg.bit_width, seg.num_entries, seg.empty_code,
-                                                    col_has_empty, r_base + lane, e0);
+                        v0 = EvalLocalDictEmptyFast(sv, col_has_empty, r_base + lane, e0);
                     }
                     if (row1 < n) {
-                        v1 = EvalLocalDictEmptyFast(packed, idx, vwords, seg.valid_kind,
-                                                    seg.bit_width, seg.num_entries, seg.empty_code,
-                                                    col_has_empty, r_base + 32u + lane, e1);
+                        v1 = EvalLocalDictEmptyFast(sv, col_has_empty, r_base + 32u + lane, e1);
                     }
                 } else {
                     if (row0 < n) {
@@ -423,15 +407,12 @@ __global__ void VNativeEmptyPredBoolKernel(NativeS1View v, uint64_t n, uint8_t c
                 for (uint32_t b = 0u; b < lim; ++b) dst_data[base + b] = 0u;
             } else {
                 const uint32_t r_base = static_cast<uint32_t>(base - seg.row_start);
-                if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                    const uint8_t *packed = v.d_packed ? (v.d_packed + seg.packed_off) : nullptr;
-                    const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-                    const uint64_t *vwords = SegValidPtr(v, seg);
+                if (tenzza::storage::IsDictSeg(seg)) {
+                    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                        seg, v.d_packed, v.d_idx, nullptr, nullptr, v.d_valid_bits);
                     for (uint32_t b = 0u; b < lim; ++b) {
                         bool emp = false;
-                        const bool ok = EvalLocalDictEmptyFast(
-                            packed, idx, vwords, seg.valid_kind, seg.bit_width, seg.num_entries,
-                            seg.empty_code, col_has_empty, r_base + b, emp);
+                        const bool ok = EvalLocalDictEmptyFast(sv, col_has_empty, r_base + b, emp);
                         dst_data[base + b] = (ok && (kWantNonEmpty ? !emp : emp)) ? 1u : 0u;
                         if (ok) vword |= (1ULL << b);
                     }

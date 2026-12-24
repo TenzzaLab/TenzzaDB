@@ -108,9 +108,11 @@ __global__ void LocalDictSliceCmsPass1Kernel(NativeS1View v, const SegTile *__re
         if (seg.valid_kind == TENZZA_VALID_ALL_NULL) continue;
 
         const uint64_t reg_seg_woff = s_seg_woff;
-        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-        const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
-        const uint32_t eff_bytes_len = (idx && seg_bytes) ? seg.bytes_len : 0u;
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, nullptr, v.d_idx, v.d_bytes);
+        const uint32_t *idx = sv.idx_buf;
+        const uint8_t *seg_bytes = sv.seg_bytes;
+        const uint32_t eff_bytes_len = sv.bytes_len;
 
         uint32_t c_off = 0u;
         while (c_off < tile.count) {
@@ -192,8 +194,7 @@ __global__ void LocalDictSliceCmsPass1Kernel(NativeS1View v, const SegTile *__re
                     } else if (d_epred != nullptr && d_epred[eid] == 0u) {
                         if constexpr (WriteCache) StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
                     } else {
-                        const auto sp = VarcharNativeReadLocalDictEntry(
-                            code, seg.num_entries, seg.empty_code, eff_bytes_len, idx, seg_bytes);
+                        const auto sp = sv.ReadEntryRaw(code);
                         if (sp.is_null) {
                             if constexpr (WriteCache) {
                                 StreamStoreU32(&d_entry_span[eid],
@@ -572,9 +573,8 @@ __global__ void LocalDictSliceAggFromCmsCacheKernel(
             continue;
         }
 
-        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-        const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
-        const uint32_t eff_bytes_len = (idx && seg_bytes) ? seg.bytes_len : 0u;
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, nullptr, v.d_idx, v.d_bytes, v.d_local_weights);
         const uint64_t *seg_h64 = d_entry_h64 + seg.weights_off;
         const uint32_t *seg_span = d_entry_span + seg.weights_off;
 
@@ -598,9 +598,8 @@ __global__ void LocalDictSliceAggFromCmsCacheKernel(
 
             const uint32_t w = StreamLoadU32(&weights[code]);
             tenzza::tl::VarcharNativeRowSpan sp{};
-            if (code != seg.empty_code && eff_bytes_len > 0u) {
-                sp = VarcharNativeReadLocalDictEntry(code, seg.num_entries, seg.empty_code,
-                                                     eff_bytes_len, idx, seg_bytes);
+            if (!sv.IsEmptyCode(code) && sv.bytes_len > 0u) {
+                sp = sv.ReadEntryRaw(code);
             }
             const uint8_t *src_ptr = sp.ptr;
             const uint32_t src_len = sp.len;

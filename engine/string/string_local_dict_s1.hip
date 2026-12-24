@@ -261,10 +261,12 @@ __global__ void LocalDictSliceAggKernel(NativeS1View v, const SegTile *__restric
 
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-        const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
-        const uint32_t eff_bytes_len = (idx && seg_bytes) ? seg.bytes_len : 0u;
-        const uint32_t *weights = v.d_local_weights + seg.weights_off;
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, nullptr, v.d_idx, v.d_bytes, v.d_local_weights);
+        const uint32_t *idx = sv.idx_buf;
+        const uint8_t *seg_bytes = sv.seg_bytes;
+        const uint32_t eff_bytes_len = sv.bytes_len;
+        const uint32_t *weights = sv.weights;
         const uint8_t *seg_epred = d_epred ? (d_epred + seg.weights_off) : nullptr;
         const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
 
@@ -341,9 +343,7 @@ __global__ void LocalDictSliceAggKernel(NativeS1View v, const SegTile *__restric
                                     loc_null_w += static_cast<uint64_t>(w);
                                 }
                             } else if (seg_epred == nullptr || seg_epred[code] != 0u) {
-                                const auto sp = VarcharNativeReadLocalDictEntry(
-                                    code, seg.num_entries, seg.empty_code, eff_bytes_len, idx,
-                                    seg_bytes);
+                                const auto sp = sv.ReadEntryRaw(code);
                                 if (sp.is_null) {
                                     if (filter_neq_empty == 0u && seg_epred == nullptr) {
                                         loc_null_w += static_cast<uint64_t>(w);
@@ -546,7 +546,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable);
+        const bool is_df = tenzza::storage::HasDictFsstSymtable(seg);
         const bool has_nl_tbl = (is_df && v.d_fsst_has_nl != nullptr);
         if (is_df) {
             s_fsst.LoadWith(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg,
@@ -558,13 +558,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                             });
         }
 
-        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-        const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
-        const uint32_t *weights = v.d_local_weights + seg.weights_off;
-        const uint8_t *seg_epred = d_epred ? (d_epred + seg.weights_off) : nullptr;
-        const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
-
-        if (seg_all_null) {
+        if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             if (d_entry_span != nullptr) {
                 for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
                     const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + tile.start + k;
@@ -574,6 +568,12 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
             __syncthreads();
             continue;
         }
+
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, nullptr, v.d_idx, v.d_bytes, v.d_local_weights);
+        const uint8_t *seg_bytes = sv.seg_bytes;
+        const uint32_t *weights = sv.weights;
+        const uint8_t *seg_epred = d_epred ? (d_epred + seg.weights_off) : nullptr;
 
         const bool try_host_early =
             (is_df && has_nl_tbl && xform_op_kind == TENZZA_STR_OP_HOST_EXTRACT &&
@@ -598,8 +598,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                 } else if (w == 0u || (seg_epred != nullptr && seg_epred[code] == 0u)) {
                     if (d_entry_span != nullptr) StreamStoreU32(&d_entry_span[eid], kCmsSpanSkip);
                 } else {
-                    const auto sp = VarcharNativeReadLocalDictEntry(
-                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                    const auto sp = sv.ReadEntryRaw(code);
                     if (sp.is_null != 0u) {
                         if (d_entry_span != nullptr) {
                             StreamStoreU32(&d_entry_span[eid], kCmsSpanNull);
@@ -669,8 +668,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                 const uint32_t n_long = s_long_cnt;
                 if (tid < n_long) {
                     const uint32_t code = c0 + static_cast<uint32_t>(s_long_slot[tid]);
-                    const auto sp = VarcharNativeReadLocalDictEntry(
-                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                    const auto sp = sv.ReadEntryRaw(code);
                     const uint32_t dlen = FsstMeasureLen(
                         seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_fsst.slen);
                     if (dlen > kDfColdSmemDecBytes) {
@@ -714,9 +712,7 @@ __global__ void DictFsstCmsPass1Kernel(NativeS1View v, const SegTile *__restrict
                             const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
                             const uint32_t w = StreamLoadU32(&weights[code]);
                             const uint32_t dlen = static_cast<uint32_t>(s_long_len[sub_i]);
-                            const auto sp = VarcharNativeReadLocalDictEntry(
-                                code, seg.num_entries, seg.empty_code, seg.bytes_len, idx,
-                                seg_bytes);
+                            const auto sp = sv.ReadEntryRaw(code);
                             if (dlen > 0u) {
                                 (void)FsstDecompressTo(seg_bytes,
                                                        static_cast<uint32_t>(sp.ptr - seg_bytes),
@@ -1036,7 +1032,7 @@ __global__ void DictFsstSliceAggKernel(
         }
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable);
+        const bool is_df = tenzza::storage::HasDictFsstSymtable(seg);
         const bool has_utf8_lut = (is_df && v.d_fsst_utf8_lens != nullptr);
         bool reloaded = false;
         if (is_df) {
@@ -1055,14 +1051,11 @@ __global__ void DictFsstSliceAggKernel(
         sync_publish(t != blockIdx.x, is_df ? tile.seg_idx : 0xFFFFFFFFu);
         __syncthreads();
 
-        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-        const uint8_t *seg_bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
         const uint32_t *weights = v.d_local_weights + seg.weights_off;
         const uint8_t *seg_epred = d_epred ? (d_epred + seg.weights_off) : nullptr;
-        const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
         const uint32_t cur_seg_arg = is_df ? tile.seg_idx : 0xFFFFFFFFu;
 
-        if (seg_all_null) {
+        if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             if (filter_neq_empty == 0u && seg_epred == nullptr) {
                 for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
                     loc_null_w += static_cast<uint64_t>(StreamLoadU32(&weights[tile.start + k]));
@@ -1071,6 +1064,10 @@ __global__ void DictFsstSliceAggKernel(
             __syncthreads();
             continue;
         }
+
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            seg, nullptr, v.d_idx, v.d_bytes, v.d_local_weights);
+        const uint8_t *seg_bytes = sv.seg_bytes;
 
         for (uint32_t c_off = 0u; c_off < tile.count; c_off += kBlockThreads) {
             const uint32_t c0 = tile.start + c_off;
@@ -1128,8 +1125,7 @@ __global__ void DictFsstSliceAggKernel(
                         }
                     }
                     if (pass_cms) {
-                        const auto sp = VarcharNativeReadLocalDictEntry(
-                            code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                        const auto sp = sv.ReadEntryRaw(code);
                         if (sp.is_null != 0u) {
                             if (filter_neq_empty == 0u && seg_epred == nullptr) {
                                 loc_null_w += static_cast<uint64_t>(w);
@@ -1289,8 +1285,7 @@ __global__ void DictFsstSliceAggKernel(
                 const uint32_t n_long = s_long_cnt;
                 if (tid < n_long) {
                     const uint32_t code = c0 + static_cast<uint32_t>(s_long_slot[tid]);
-                    const auto sp = VarcharNativeReadLocalDictEntry(
-                        code, seg.num_entries, seg.empty_code, seg.bytes_len, idx, seg_bytes);
+                    const auto sp = sv.ReadEntryRaw(code);
                     const uint32_t dlen = FsstMeasureLen(
                         seg_bytes, static_cast<uint32_t>(sp.ptr - seg_bytes), sp.len, s_fsst.slen);
                     if (dlen > kDfColdSmemDecBytes) {
@@ -1331,9 +1326,7 @@ __global__ void DictFsstSliceAggKernel(
                             const uint32_t eid = static_cast<uint32_t>(seg.weights_off) + code;
                             const uint32_t w = StreamLoadU32(&weights[code]);
                             const uint32_t dlen = static_cast<uint32_t>(s_long_len[sub_i]);
-                            const auto sp = VarcharNativeReadLocalDictEntry(
-                                code, seg.num_entries, seg.empty_code, seg.bytes_len, idx,
-                                seg_bytes);
+                            const auto sp = sv.ReadEntryRaw(code);
                             if (dlen > 0u) {
                                 (void)FsstDecompressTo(seg_bytes,
                                                        static_cast<uint32_t>(sp.ptr - seg_bytes),
@@ -1772,8 +1765,7 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
     agg_tiles.reserve(static_cast<size_t>(total_dict / kSliceAggEntryTile) + col.num_segs + 16u);
     for (uint32_t s = 0u; s < col.num_segs; ++s) {
         const auto &seg = col.h_segs[s];
-        if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT &&
-            seg.encoding != TENZZA_VNATIVE_SEG_DICT_FSST) {
+        if (!tenzza::storage::IsDictSeg(seg)) {
             continue;
         }
         if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {

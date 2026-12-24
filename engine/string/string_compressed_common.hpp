@@ -11,6 +11,7 @@
 #include "runtime/prim_compat.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
+#include "storage/vnative_dict_view.hpp"
 #include "string/string_unicode_case_lut.hpp"
 
 #include <algorithm>
@@ -1462,37 +1463,14 @@ struct LocalDictEligibility {
 };
 
 inline LocalDictEligibility CheckAllLocalDictEligibility(const GpuVarcharNativeCompCol &col) {
+    const auto e = tenzza::storage::CheckVNativeDictEligibility(col, true);
     LocalDictEligibility out{};
-    uint64_t expected_w_off = 0ULL;
-    for (uint32_t s = 0u; s < col.num_segs; ++s) {
-        const auto &seg = col.h_segs[s];
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-            seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-            out.has_any_local_dict = true;
-            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-                out.has_any_dict_fsst = true;
-                if (!seg.has_symtable || !col.d_fsst_syms || !col.d_fsst_slens) {
-                    return out;
-                }
-            }
-            if (seg.valid_kind == TENZZA_VALID_ALL_NULL) out.has_all_null_local_dict = true;
-            if (static_cast<uint64_t>(seg.num_entries) > col.total_local_entries ||
-                seg.weights_off > col.total_local_entries - static_cast<uint64_t>(seg.num_entries)) {
-                return out;
-            }
-            if (seg.weights_off != expected_w_off) out.weights_dense = false;
-            expected_w_off = seg.weights_off + static_cast<uint64_t>(seg.num_entries);
-        } else if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
-            out.extra_all_null_rows += static_cast<uint64_t>(seg.row_count);
-        } else {
-            return out;
-        }
-    }
-    if (expected_w_off != col.total_local_entries) out.weights_dense = false;
-    if (out.has_any_local_dict && col.total_local_entries > 0ULL && !col.d_local_weights) {
-        return out;
-    }
-    out.eligible = true;
+    out.eligible = e.eligible;
+    out.has_any_local_dict = e.has_any_local_dict;
+    out.has_any_dict_fsst = e.has_any_dict_fsst;
+    out.weights_dense = e.weights_dense;
+    out.has_all_null_local_dict = e.has_all_null_local_dict;
+    out.extra_all_null_rows = e.extra_all_null_rows;
     return out;
 }
 

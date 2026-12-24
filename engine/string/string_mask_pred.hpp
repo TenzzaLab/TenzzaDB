@@ -21,22 +21,6 @@ struct MaskPredOpsDev {
 };
 static_assert((sizeof(MaskPredOpsDev) % 4u) == 0u, "MaskPredOpsDev must be 4-byte aligned");
 
-__device__ __forceinline__ bool ReadLocalDictCodeFast(const NativeS1View &v,
-                                                      const VarcharNativeSegDesc &seg, uint32_t r,
-                                                      uint32_t &code_out) {
-    if (!ValidityBitIsValid(seg.valid_kind, SegValidPtr(v, seg), r)) {
-        code_out = 0u;
-        return false;
-    }
-    const uint32_t c = UnpackCodeFast(v.d_packed + seg.packed_off, r, seg.bit_width);
-    if (c == 0u || c >= seg.num_entries) {
-        code_out = 0u;
-        return false;
-    }
-    code_out = c;
-    return true;
-}
-
 __device__ __forceinline__ void LoadMaskOpsToShared(const MaskPredOpsDev *__restrict__ d_ops,
                                                     MaskPredOpsDev &s_ops,
                                                     uint64_t *__restrict__ s_cm0,
@@ -158,16 +142,15 @@ __global__ __launch_bounds__(kBlockThreads) void LocalDictEntryMultiPredKernel(
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        const uint32_t *idx = v.d_idx + seg.idx_off;
-        const uint8_t *bytes = v.d_bytes + seg.bytes_off;
+        const auto sv =
+            ::tenzza::storage::VNativeDictSegView::FromSeg(seg, nullptr, v.d_idx, v.d_bytes);
         const uint64_t w_off = seg.weights_off;
         for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
             const uint32_t code = tile.start + k;
             if constexpr (kAndExisting) {
                 if (d_epred[w_off + code] == 0u) continue;
             }
-            const auto sp = VarcharNativeReadLocalDictEntry(code, seg.num_entries, seg.empty_code,
-                                                            seg.bytes_len, idx, bytes);
+            const auto sp = sv.ReadEntryRaw(code);
             const uint8_t ok =
                 (!sp.is_null && EvalFlatMultiPred(s_ops, start_k, sp.ptr, sp.len, cm0_ptr)) ? 1u
                                                                                             : 0u;
@@ -195,29 +178,29 @@ __global__ __launch_bounds__(kBlockThreads) void DictFsstEntryMultiPredKernel(
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
         const auto seg = v.d_segs[tile.seg_idx];
-        if (seg.has_symtable) {
+        const auto sv =
+            ::tenzza::storage::VNativeDictSegView::FromSeg(seg, nullptr, v.d_idx, v.d_bytes);
+        if (sv.IsFsst()) {
             s_fsst.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
         }
-        const uint32_t *idx = v.d_idx ? (v.d_idx + seg.idx_off) : nullptr;
-        const uint8_t *bytes = v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr;
         const uint64_t w_off = seg.weights_off;
-        const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
         for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
             const uint32_t code = tile.start + k;
-            if (seg_all_null || code == 0u || code >= seg.num_entries || !idx) {
+            if (sv.IsNullCode(code) || !sv.idx_buf) {
                 d_epred[w_off + code] = 0u;
                 continue;
             }
-            const auto sp = VarcharNativeReadLocalDictEntry(code, seg.num_entries, seg.empty_code,
-                                                            seg.bytes_len, idx, bytes);
+            const auto sp = sv.ReadEntryRaw(code);
             if (sp.is_null != 0u) {
                 d_epred[w_off + code] = 0u;
                 continue;
             }
-            const uint32_t cl = (seg.has_symtable && sp.ptr != nullptr) ? sp.len : 0u;
-            const uint32_t co = (cl > 0u) ? static_cast<uint32_t>(sp.ptr - bytes) : 0u;
+            const uint32_t cl = (sv.IsFsst() && sp.ptr != nullptr) ? sp.len : 0u;
+            const uint32_t co = (cl > 0u) ? static_cast<uint32_t>(sp.ptr - sv.seg_bytes) : 0u;
             d_epred[w_off + code] =
-                EvalFsstMultiPred(s_ops, bytes, co, cl, s_fsst.sym, s_fsst.slen, cm0_ptr) ? 1u : 0u;
+                EvalFsstMultiPred(s_ops, sv.seg_bytes, co, cl, s_fsst.sym, s_fsst.slen, cm0_ptr)
+                    ? 1u
+                    : 0u;
         }
     }
 }
@@ -283,9 +266,9 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
             (seg_idx < v.num_segs) && (base >= seg.row_start) && (chunk_end <= seg_end);
 
         if (whole_chunk_in_seg &&
-            (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
-             (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && d_epred == nullptr)) &&
-            seg.has_symtable) {
+            (::tenzza::storage::IsFsstFlatSeg(seg) ||
+             (::tenzza::storage::IsDictFsstSeg(seg) && d_epred == nullptr)) &&
+            ::tenzza::storage::HasFsstSymtable(seg)) {
             s_fsst.Load(v.d_fsst_syms, v.d_fsst_slens, seg.fsst_seg_id, loaded_fsst_seg);
         }
 
@@ -300,14 +283,18 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
             if (whole_chunk_in_seg) {
                 if (seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                     const uint32_t r = static_cast<uint32_t>(row - seg.row_start);
-                    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                        (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && d_epred != nullptr)) {
+                    if (::tenzza::storage::IsLocalDictSeg(seg) ||
+                        (::tenzza::storage::IsDictFsstSeg(seg) && d_epred != nullptr)) {
                         uint32_t code = 0u;
-                        if (ReadLocalDictCodeFast(v, seg, r, code)) {
+                        const bool has_code =
+                            ::tenzza::storage::VNativeDictSegView::FromSeg(
+                                seg, v.d_packed, nullptr, nullptr, nullptr, v.d_valid_bits)
+                                .ReadCode(r, code);
+                        if (has_code) {
                             if (d_epred != nullptr) {
                                 match_bit = (d_epred[seg.weights_off + code] != 0u) ? 1u : 0u;
                             } else {
-                                const auto sp = VarcharNativeReadLocalDictEntry(
+                                const auto sp = ::tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
                                     code, seg.num_entries, seg.empty_code, seg.bytes_len,
                                     v.d_idx + seg.idx_off, v.d_bytes + seg.bytes_off);
                                 match_bit =
@@ -317,17 +304,19 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                                         : 0u;
                             }
                         }
-                    } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
-                               seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                    } else if (::tenzza::storage::IsFsstEncodedSeg(seg)) {
                         if (ValidityBitIsValid(seg.valid_kind, SegValidPtr(v, seg), r)) {
                             bool ok_v = true;
                             uint32_t cl = 0u, co = 0u;
-                            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                            if (::tenzza::storage::IsDictFsstSeg(seg)) {
                                 uint32_t code = 0u;
-                                ok_v = ReadLocalDictCodeFast(v, seg, r, code);
-                                if (ok_v && seg.has_symtable) {
+                                ok_v = ::tenzza::storage::VNativeDictSegView::FromSeg(
+                                           seg, v.d_packed, nullptr, nullptr, nullptr,
+                                           v.d_valid_bits)
+                                           .ReadCode(r, code);
+                                if (ok_v && ::tenzza::storage::HasDictFsstSymtable(seg)) {
                                     const uint8_t *sbytes = v.d_bytes + seg.bytes_off;
-                                    const auto sp = VarcharNativeReadLocalDictEntry(
+                                    const auto sp = ::tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
                                         code, seg.num_entries, seg.empty_code, seg.bytes_len,
                                         v.d_idx + seg.idx_off, sbytes);
                                     ok_v = (sp.is_null == 0u);
@@ -366,14 +355,18 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                     const VarcharNativeSegDesc rseg = v.d_segs[rs_idx];
                     if (rseg.valid_kind != TENZZA_VALID_ALL_NULL) {
                         const uint32_t rr = static_cast<uint32_t>(row - rseg.row_start);
-                        if (rseg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                            (rseg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && d_epred != nullptr)) {
+                        if (::tenzza::storage::IsLocalDictSeg(rseg) ||
+                            (::tenzza::storage::IsDictFsstSeg(rseg) && d_epred != nullptr)) {
                             uint32_t code = 0u;
-                            if (ReadLocalDictCodeFast(v, rseg, rr, code)) {
+                            const bool has_code =
+                                ::tenzza::storage::VNativeDictSegView::FromSeg(
+                                    rseg, v.d_packed, nullptr, nullptr, nullptr, v.d_valid_bits)
+                                    .ReadCode(rr, code);
+                            if (has_code) {
                                 if (d_epred != nullptr) {
                                     match_bit = (d_epred[rseg.weights_off + code] != 0u) ? 1u : 0u;
                                 } else {
-                                    const auto sp = VarcharNativeReadLocalDictEntry(
+                                    const auto sp = ::tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
                                         code, rseg.num_entries, rseg.empty_code, rseg.bytes_len,
                                         v.d_idx + rseg.idx_off, v.d_bytes + rseg.bytes_off);
                                     match_bit =
@@ -383,17 +376,19 @@ __global__ __launch_bounds__(kBlockThreads) void NativeCompMaskPredBitmaskKernel
                                             : 0u;
                                 }
                             }
-                        } else if (rseg.encoding == TENZZA_VNATIVE_SEG_FSST ||
-                                   rseg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                        } else if (::tenzza::storage::IsFsstEncodedSeg(rseg)) {
                             if (ValidityBitIsValid(rseg.valid_kind, SegValidPtr(v, rseg), rr)) {
                                 bool ok_v = true;
                                 uint32_t cl = 0u, co = 0u;
-                                if (rseg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                                if (::tenzza::storage::IsDictFsstSeg(rseg)) {
                                     uint32_t code = 0u;
-                                    ok_v = ReadLocalDictCodeFast(v, rseg, rr, code);
-                                    if (ok_v && rseg.has_symtable) {
+                                    ok_v = ::tenzza::storage::VNativeDictSegView::FromSeg(
+                                               rseg, v.d_packed, nullptr, nullptr, nullptr,
+                                               v.d_valid_bits)
+                                               .ReadCode(rr, code);
+                                    if (ok_v && ::tenzza::storage::HasDictFsstSymtable(rseg)) {
                                         const uint8_t *sbytes = v.d_bytes + rseg.bytes_off;
-                                        const auto sp = VarcharNativeReadLocalDictEntry(
+                                        const auto sp = ::tenzza::storage::VNativeDictSegView::ReadEntryFromBuffers(
                                             code, rseg.num_entries, rseg.empty_code, rseg.bytes_len,
                                             v.d_idx + rseg.idx_off, sbytes);
                                         ok_v = (sp.is_null == 0u);
@@ -620,25 +615,10 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     if (n == 0ULL) return TENZZA_STRING_OK;
 
     const size_t total_dict = static_cast<size_t>(col.total_local_entries);
-    bool has_plain_ld = false;
-    bool dict_fsst_lut_ok = (total_dict > 0u);
-    uint64_t total_ld_bytes = 0ULL;
-    for (uint32_t s = 0u; s < col.num_segs; ++s) {
-        const auto &seg = col.h_segs[s];
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
-            has_plain_ld = true;
-            if (seg.num_entries > 1u) {
-                total_ld_bytes += static_cast<uint64_t>(seg.bytes_len);
-            }
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-            if (!seg.has_symtable || !col.d_fsst_syms || !col.d_fsst_slens ||
-                seg.weights_off > static_cast<uint64_t>(total_dict) ||
-                static_cast<uint64_t>(seg.num_entries) >
-                    static_cast<uint64_t>(total_dict) - seg.weights_off) {
-                dict_fsst_lut_ok = false;
-            }
-        }
-    }
+    const auto elig = ::tenzza::storage::CheckVNativeDictEligibility(col, true);
+    const bool has_plain_ld = elig.has_plain_local_dict;
+    const bool dict_fsst_lut_ok = elig.dict_fsst_lut_ok;
+    const uint64_t total_ld_bytes = elig.plain_local_dict_bytes;
     const bool op0_is_swar =
         (total_dict > 0u) && has_plain_ld && (hps[0].dev.has_wildcard == 0u) &&
         (hps[0].dev.num_segments == 1u) && (hps[0].dev.seg_lengths[0] >= 1u) &&
@@ -657,7 +637,7 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
     if (total_dict > 0u && dict_fsst_lut_ok) {
         for (uint32_t s = 0u; s < col.num_segs; ++s) {
             const auto &seg = col.h_segs[s];
-            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+            if (::tenzza::storage::IsLocalDictSeg(seg)) {
                 if (!op0_is_swar || num_ops > 1u) {
                     for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
                         dict_et.push_back(
@@ -671,7 +651,7 @@ inline int32_t EvalPredBitmaskNativeComp(const GpuVarcharNativeCompCol &col,
                             {s, o, std::min(swar_tile_bytes, seg.bytes_len - o), 0u});
                     }
                 }
-            } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+            } else if (::tenzza::storage::IsDictFsstSeg(seg)) {
                 for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
                     dict_fsst_et.push_back(
                         {s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});

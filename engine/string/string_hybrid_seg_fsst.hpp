@@ -22,15 +22,14 @@ __device__ __forceinline__ bool ReadHybridFsstRowDev(const ExtStrInputDev &src,
     cptr_out = nullptr;
     clen_out = 0u;
     if (!tenzza::tl::ValidityBitIsValid(s_seg.valid_kind, vwords, lr)) return false;
-    if (s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-        if (!src.d_packed || !src.d_offsets || !src.d_bytes) return false;
-        const uint32_t code = tenzza::tl::UnpackBitpackedU32(
-            src.d_packed + s_seg.packed_off, lr, s_seg.bit_width);
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, s_seg.num_entries, s_seg.empty_code, s_seg.bytes_len,
-            src.d_offsets + s_seg.idx_off, src.d_bytes + s_seg.bytes_off);
+    if (tenzza::storage::IsDictFsstSeg(s_seg)) {
+        const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+            s_seg, src.d_packed, src.d_offsets, src.d_bytes);
+        if (!sv.packed || !sv.idx_buf || !sv.seg_bytes) return false;
+        const uint32_t code = sv.ReadCodeUnchecked(lr);
+        const auto sp = sv.ReadEntryRaw(code);
         if (sp.is_null != 0u) return false;
-        if (s_seg.has_symtable && sp.len > 0u && sp.ptr != nullptr) {
+        if (sp.is_fsst != 0u && sp.len > 0u && sp.ptr != nullptr) {
             cptr_out = sp.ptr;
             clen_out = sp.len;
         }
@@ -313,9 +312,8 @@ __global__ void HybridLdMeasureVarcharKernel(ExtStrInputDev src,
         }
         __syncthreads();
         if constexpr (HasDictFsst) {
-            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+            if (s_same_seg != 0u &&
+                tenzza::storage::HasDictFsstSymtable(s_seg, src.d_fsst_syms, src.d_fsst_slens)) {
                 s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
             }
         }
@@ -418,9 +416,8 @@ __global__ void HybridLdWriteVarcharKernel(ExtStrInputDev src,
         }
         __syncthreads();
         if constexpr (HasDictFsst) {
-            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+            if (s_same_seg != 0u &&
+                tenzza::storage::HasDictFsstSymtable(s_seg, src.d_fsst_syms, src.d_fsst_slens)) {
                 s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
             }
         }
@@ -1057,7 +1054,7 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
         const uint32_t min_bytes = (req_lit.icase != 0u) ? 1u : static_cast<uint32_t>(req_lit.len);
         for (uint32_t si = 0u; si < static_cast<uint32_t>(slices.size()); ++si) {
             const auto &seg = vnative->h_segs[slices[si].seg_idx];
-            if (!is_ld_bucket && seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) continue;
+            if (!is_ld_bucket && tenzza::storage::IsLocalDictSeg(seg)) continue;
             if (is_ld_bucket && seg.num_entries <= 1u) continue;
             if (seg.bytes_len < min_bytes) continue;
             const uint32_t scan_lim =
@@ -1410,7 +1407,7 @@ inline int32_t RunHybridVNativeVarcharHost(
         }
         if (!use_ld_dict && plan.ld_has_dict_fsst) {
             for (const auto &sl : plan.h_ld) {
-                if (vnative->h_segs[sl.seg_idx].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+                if (tenzza::storage::IsDictFsstSeg(vnative->h_segs[sl.seg_idx])) {
                     h_ld_fb_fsst.push_back(sl);
                     if (sl.local_count > ld_fb_fsst_max) ld_fb_fsst_max = sl.local_count;
                 } else {

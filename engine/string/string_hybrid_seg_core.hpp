@@ -301,11 +301,7 @@ inline bool BuildHybridSegPlanHost(const ExtStrInputDev &src,
             if (sl.local_count > out.null_max_rows) out.null_max_rows = sl.local_count;
             continue;
         }
-        const bool is_dict_fsst_ok =
-            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-             (seg.has_symtable == 0u ||
-              (vnative->d_fsst_syms != nullptr && vnative->d_fsst_slens != nullptr)));
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT || is_dict_fsst_ok) {
+        if (tenzza::storage::IsDecodableDictSeg(seg, vnative->d_fsst_syms, vnative->d_fsst_slens)) {
             const uint64_t nent = static_cast<uint64_t>(seg.num_entries);
             const bool ratio_ok = strict_ld_ratio_2x
                                       ? (nent > 0ULL && nent * 2ULL <= sl.local_count)
@@ -316,10 +312,10 @@ inline bool BuildHybridSegPlanHost(const ExtStrInputDev &src,
                 ld_entries_acc += nent;
                 out.h_ld.push_back(sl);
                 if (sl.local_count > out.ld_max_rows) out.ld_max_rows = sl.local_count;
-                if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) out.ld_has_dict_fsst = true;
+                if (tenzza::storage::IsDictFsstSeg(seg)) out.ld_has_dict_fsst = true;
                 continue;
             }
-            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+            if (tenzza::storage::IsDictFsstSeg(seg)) {
                 out.h_fsst.push_back(sl);
                 if (sl.local_count > out.fsst_max_rows) out.fsst_max_rows = sl.local_count;
                 continue;
@@ -328,8 +324,7 @@ inline bool BuildHybridSegPlanHost(const ExtStrInputDev &src,
             if (sl.local_count > out.uncomp_max_rows) out.uncomp_max_rows = sl.local_count;
             continue;
         }
-        if (seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
-            seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+        if (tenzza::storage::IsFsstEncodedSeg(seg)) {
             out.h_fsst.push_back(sl);
             if (sl.local_count > out.fsst_max_rows) out.fsst_max_rows = sl.local_count;
             continue;
@@ -497,30 +492,7 @@ __device__ __forceinline__ bool FsstDecompressBoundedDev(const uint8_t *cptr, ui
                                                          const uint64_t *sym,
                                                          const uint8_t *slen, uint8_t *dst,
                                                          uint32_t cap, uint32_t &out_len) {
-    uint32_t out = 0u;
-    uint32_t i = 0u;
-    while (i < clen) {
-        const uint8_t c = cptr[i];
-        if (c == 255u) {
-            if (i + 1u < clen) {
-                if (out >= cap) return false;
-                dst[out++] = cptr[i + 1u];
-            }
-            i += 2u;
-        } else {
-            const uint32_t L = static_cast<uint32_t>(slen[c]);
-            if (out + L > cap) return false;
-            uint64_t w = sym[c];
-            for (uint32_t k = 0u; k < L; ++k) {
-                dst[out + k] = static_cast<uint8_t>(w & 0xFFu);
-                w >>= 8u;
-            }
-            out += L;
-            i += 1u;
-        }
-    }
-    out_len = out;
-    return true;
+    return tenzza::storage::FsstDecompressBounded(cptr, clen, sym, slen, dst, cap, out_len);
 }
 
 __device__ __forceinline__ uint8_t HybridFsstReqLitByteMaskDev(uint8_t ch, const RegexReqLit &req) {
@@ -727,23 +699,16 @@ __device__ __forceinline__ bool ReadHybridLdEntryWithSegExDev(
     len_out = 0u;
     is_fsst_out = false;
     fsst_seg_id_out = 0xFFFFFFFFu;
-    if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
-        return false;
-    }
-    if (d_local_weights != nullptr && d_local_weights[seg.weights_off + code] == 0u) {
-        return false;
-    }
-    const uint8_t *seg_bytes = src.d_bytes ? (src.d_bytes + seg.bytes_off) : nullptr;
-    const uint32_t *seg_idx_buf = src.d_offsets ? (src.d_offsets + seg.idx_off) : nullptr;
-    const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-        code, seg.num_entries, seg.empty_code, seg.bytes_len, seg_idx_buf, seg_bytes);
+    const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+        seg, nullptr, src.d_offsets, src.d_bytes, d_local_weights);
+    if (sv.IsNullCode(code) || sv.IsUnreferenced(code)) return false;
+    const auto sp = sv.ReadEntryRaw(code);
     if (sp.is_null) return false;
     ptr_out = sp.ptr;
     len_out = sp.len;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u && len_out > 0u &&
-        seg.fsst_seg_id != 0xFFFFFFFFu) {
+    if (sp.is_fsst != 0u) {
         is_fsst_out = true;
-        fsst_seg_id_out = seg.fsst_seg_id;
+        fsst_seg_id_out = sv.fsst_seg_id;
     }
     return true;
 }
@@ -861,9 +826,8 @@ __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
         }
         __syncthreads();
         if constexpr (HasDictFsst) {
-            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+            if (s_same_seg != 0u &&
+                tenzza::storage::HasDictFsstSymtable(s_seg, src.d_fsst_syms, src.d_fsst_slens)) {
                 s_fsst.Load(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id, loaded_fsst_seg);
             }
         }
@@ -1073,7 +1037,7 @@ __device__ __forceinline__ void HybridSwarMarkUncompHitDev(
     const VarcharNativeSegDesc &seg, const HybridSegSlice &sl, const uint32_t *idx_buf,
     uint32_t gpos, uint32_t span_len, uint8_t *dst_bool) {
     if (seg.row_count == 0u) return;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK) {
+    if (tenzza::storage::IsUncompInblockSeg(seg)) {
         const uint32_t rev = seg.bytes_len - gpos;
         uint32_t lo = 0u;
         uint32_t hi = seg.row_count;
@@ -1094,7 +1058,7 @@ __device__ __forceinline__ void HybridSwarMarkUncompHitDev(
         }
         return;
     }
-    // TENZZA_VNATIVE_SEG_FALLBACK_FLAT (forward offsets idx_buf[row]..idx_buf[row + 1])
+    // Fallback flat segment (forward offsets idx_buf[row]..idx_buf[row + 1])
     uint32_t lo = 1u;
     uint32_t hi = seg.row_count + 1u;
     while (lo < hi) {
@@ -1483,7 +1447,7 @@ __global__ void HybridUncompBoolCandidatesKernel(ExtStrInputDev src,
         const uint32_t local_count = s_sl.local_count;
         const uint32_t local_start = s_sl.local_start;
         const uint64_t out_base = s_sl.out_row_base;
-        const bool is_ld_ovf = (s_seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT);
+        const bool is_ld_ovf = tenzza::storage::IsLocalDictSeg(s_seg);
         const uint64_t *vwords = (s_seg.valid_kind == TENZZA_VALID_BITMASK && src.d_valid_bits)
                                      ? (src.d_valid_bits + (s_seg.valid_off >> 3u))
                                      : nullptr;
@@ -1616,9 +1580,8 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
         }
         __syncthreads();
         if constexpr (HasDictFsst) {
-            if (s_same_seg != 0u && s_seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                s_seg.has_symtable != 0u && s_seg.fsst_seg_id != 0xFFFFFFFFu &&
-                src.d_fsst_syms != nullptr && src.d_fsst_slens != nullptr) {
+            if (s_same_seg != 0u &&
+                tenzza::storage::HasDictFsstSymtable(s_seg, src.d_fsst_syms, src.d_fsst_slens)) {
                 s_fsst.LoadWith(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id,
                                 loaded_fsst_seg, [&](uint32_t i, uint64_t sw, uint8_t sl) {
                                     if (use_sym_nfa) {

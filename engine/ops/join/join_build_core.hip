@@ -5,6 +5,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_build_probe_internal.hpp"
+#include "storage/vnative_dict_view.hpp"
 
 namespace tenzza::join::core {
 namespace {
@@ -372,7 +373,7 @@ int32_t BuildJoinKeyColumnDev(const TenzzaColumnView &col, uint64_t rows, uint8_
         }
         if (col.d_indexed_row_ids == nullptr && vn.num_segs == 1u) {
             const auto &seg = vn.h_segs[0];
-            if (seg.encoding == TENZZA_VNATIVE_SEG_FSST && seg.has_symtable &&
+            if (tenzza::storage::IsFsstFlatSeg(seg) && tenzza::storage::HasFsstSymtable(seg) &&
                 seg.valid_kind != TENZZA_VALID_ALL_NULL) {
                 const size_t fb = static_cast<size_t>(seg.fsst_seg_id) * 256u;
                 out.str = JoinStringAccessor{};

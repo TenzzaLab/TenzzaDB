@@ -5,6 +5,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "string/german_string.hpp"
+#include "storage/vnative_dict_view.hpp"
 
 #include <cstdint>
 
@@ -31,8 +32,7 @@ __global__ void CheckVNativeGermanSupportedKernel(
     uint32_t *d_unsupported_flag) {
     for (uint32_t s = blockIdx.x * kGermanBlockThreads + threadIdx.x; s < num_segs;
          s += gridDim.x * kGermanBlockThreads) {
-        if (d_segs[s].encoding == TENZZA_VNATIVE_SEG_FSST ||
-            d_segs[s].encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
+        if (tenzza::storage::IsFsstEncodedSeg(d_segs[s])) {
             atomicOr(d_unsupported_flag, 1u);
             return;
         }

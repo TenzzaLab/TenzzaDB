@@ -114,9 +114,8 @@ __device__ __forceinline__ void LoadDictBlockFsstSmem(const DictDevT &dp, uint32
             }
         }
         __syncthreads();
-        if (s.same_seg != 0u && s.seg().encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-            s.seg().has_symtable != 0u && s.seg().fsst_seg_id != 0xFFFFFFFFu &&
-            dp.d_fsst_syms != nullptr && dp.d_fsst_slens != nullptr) {
+        if (s.same_seg != 0u &&
+            tenzza::storage::HasDictFsstSymtable(s.seg(), dp.d_fsst_syms, dp.d_fsst_slens)) {
             uint32_t reg_loaded = s.loaded_fsst_seg;
             if (s.cache.Load(dp.d_fsst_syms, dp.d_fsst_slens, s.seg().fsst_seg_id, reg_loaded)) {
                 if (tid == 0u) s.loaded_fsst_seg = reg_loaded;
@@ -134,32 +133,21 @@ __device__ __forceinline__ bool ReadDictEntrySpanCachedDev(const DictDevT &dp, u
         if (s.same_seg != 0u) {
             sp_out = ExtStrRowRawOrFsst{};
             const uint32_t code = eid - s.ebase;
-            const VarcharNativeSegDesc &seg = s.seg();
-            if (seg.valid_kind == TENZZA_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
-                return false;
-            }
-            if (dp.d_local_weights != nullptr && dp.d_local_weights[seg.weights_off + code] == 0u) {
-                return false;
-            }
-            const uint8_t *seg_bytes = dp.d_bytes ? (dp.d_bytes + seg.bytes_off) : nullptr;
-            const uint32_t *seg_idx_buf = dp.d_idx ? (dp.d_idx + seg.idx_off) : nullptr;
-            const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-                code, seg.num_entries, seg.empty_code, seg.bytes_len, seg_idx_buf, seg_bytes);
+            const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                s.seg(), nullptr, dp.d_idx, dp.d_bytes, dp.d_local_weights, nullptr,
+                dp.d_fsst_syms, dp.d_fsst_slens);
+            if (sv.IsNullCode(code) || sv.IsUnreferenced(code)) return false;
+            const auto sp = sv.ReadEntryRaw(code);
             if (sp.is_null) return false;
             sp_out.ptr = sp.ptr;
             sp_out.len = sp.len;
-            if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                sp.len > 0u) {
+            if (sp.is_fsst != 0u) {
+                const bool use_smem =
+                    (s.loaded_fsst_seg < tenzza::storage::BlockFsstSymCache::kClearedSeg &&
+                     s.loaded_fsst_seg == sv.fsst_seg_id);
                 sp_out.is_fsst = true;
-                if (s.loaded_fsst_seg < tenzza::storage::BlockFsstSymCache::kClearedSeg &&
-                    s.loaded_fsst_seg == seg.fsst_seg_id) {
-                    sp_out.fsst_syms = s.cache.sym;
-                    sp_out.fsst_slens = s.cache.slen;
-                } else {
-                    const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
-                    sp_out.fsst_syms = dp.d_fsst_syms + fbase;
-                    sp_out.fsst_slens = dp.d_fsst_slens + fbase;
-                }
+                sp_out.fsst_syms = sv.FsstSyms(use_smem ? &s.cache : nullptr);
+                sp_out.fsst_slens = sv.FsstSlens(use_smem ? &s.cache : nullptr);
             }
             return true;
         }
