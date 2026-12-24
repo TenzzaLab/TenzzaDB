@@ -331,10 +331,11 @@ __host__ __device__ __forceinline__ uint64_t EncodeWinColOrderU64(const WinDevic
     if (col.fixed_width != 0u) {
         if (col.dtype == TENZZA_DTYPE_F32) {
             return static_cast<uint64_t>(
-                tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+                tenzza::runtime::semantics::CanonicalKeyCodec<float>::Encode(
+                    static_cast<const float *>(col.data)[row]));
         }
         if (col.dtype == TENZZA_DTYPE_F64) {
-            return tenzza::runtime::prim::DoubleToCanonicalOrderKey(
+            return tenzza::runtime::semantics::CanonicalKeyCodec<double>::Encode(
                 static_cast<const double *>(col.data)[row]);
         }
         const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
@@ -387,9 +388,11 @@ __host__ __device__ __forceinline__ uint64_t EncodeWinColOrderU64(const WinDevic
         return static_cast<const uint64_t *>(col.data)[row];
     case TENZZA_DTYPE_F32:
         return static_cast<uint64_t>(
-            tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+            tenzza::runtime::semantics::CanonicalKeyCodec<float>::Encode(
+                static_cast<const float *>(col.data)[row]));
     case TENZZA_DTYPE_F64:
-        return tenzza::runtime::prim::DoubleToCanonicalOrderKey(static_cast<const double *>(col.data)[row]);
+        return tenzza::runtime::semantics::CanonicalKeyCodec<double>::Encode(
+            static_cast<const double *>(col.data)[row]);
     default:
         return 0ULL;
     }
@@ -400,16 +403,8 @@ __host__ __device__ __forceinline__ uint64_t EncodeWinColOrderU64(const WinDevic
 //   has_val = 0 (NULL), 1 (valid, non--0.0), or 3 (valid, exact IEEE-754 -0.0).
 __host__ __device__ __forceinline__ ValidState<uint64_t> MakeWinMinMaxStateU64(
     const WinDeviceCol &col, uint64_t row) {
-    uint64_t tag = 1ULL;
-    if (col.dtype == TENZZA_DTYPE_F32 &&
-        tenzza::runtime::semantics::FloatToBits(static_cast<const float *>(col.data)[row]) ==
-            0x80000000u) {
-        tag = 3ULL;
-    } else if (col.dtype == TENZZA_DTYPE_F64 &&
-               tenzza::runtime::semantics::DoubleToBits(
-                   static_cast<const double *>(col.data)[row]) == 0x8000000000000000ULL) {
-        tag = 3ULL;
-    }
+    const uint64_t tag =
+        tenzza::runtime::semantics::MinMaxZeroTag::WindowStateTag(col.dtype, col.data, row);
     return ValidState<uint64_t>{EncodeWinColOrderU64(col, row), tag};
 }
 
@@ -426,10 +421,11 @@ __host__ __device__ __forceinline__ uint64_t EncodeWinFixedColOrderU64(const Win
     if (col.fixed_width != 0u) {
         if (col.dtype == TENZZA_DTYPE_F32) {
             return static_cast<uint64_t>(
-                tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+                tenzza::runtime::semantics::CanonicalKeyCodec<float>::Encode(
+                    static_cast<const float *>(col.data)[row]));
         }
         if (col.dtype == TENZZA_DTYPE_F64) {
-            return tenzza::runtime::prim::DoubleToCanonicalOrderKey(
+            return tenzza::runtime::semantics::CanonicalKeyCodec<double>::Encode(
                 static_cast<const double *>(col.data)[row]);
         }
         const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
@@ -482,9 +478,11 @@ __host__ __device__ __forceinline__ uint64_t EncodeWinFixedColOrderU64(const Win
         return static_cast<const uint64_t *>(col.data)[row];
     case TENZZA_DTYPE_F32:
         return static_cast<uint64_t>(
-            tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+            tenzza::runtime::semantics::CanonicalKeyCodec<float>::Encode(
+                static_cast<const float *>(col.data)[row]));
     case TENZZA_DTYPE_F64:
-        return tenzza::runtime::prim::DoubleToCanonicalOrderKey(static_cast<const double *>(col.data)[row]);
+        return tenzza::runtime::semantics::CanonicalKeyCodec<double>::Encode(
+            static_cast<const double *>(col.data)[row]);
     default:
         return 0ULL;
     }
@@ -525,10 +523,12 @@ __host__ __device__ __forceinline__ void DecodeOrderU64(void *dst, int32_t dt, u
         break;
     case TENZZA_DTYPE_F32:
         static_cast<float *>(dst)[row] =
-            tenzza::runtime::prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(bits));
+            tenzza::runtime::semantics::CanonicalKeyCodec<float>::Decode(
+                static_cast<uint32_t>(bits));
         break;
     case TENZZA_DTYPE_F64:
-        static_cast<double *>(dst)[row] = tenzza::runtime::prim::CanonicalOrderKeyToDouble(bits);
+        static_cast<double *>(dst)[row] =
+            tenzza::runtime::semantics::CanonicalKeyCodec<double>::Decode(bits);
         break;
     default:
         break;
@@ -537,17 +537,9 @@ __host__ __device__ __forceinline__ void DecodeOrderU64(void *dst, int32_t dt, u
 
 __host__ __device__ __forceinline__ void DecodeWinMinMaxStateU64(
     void *dst, int32_t dt, uint64_t row, const ValidState<uint64_t> &st) {
-    if ((st.has_val & 2ULL) != 0ULL) {
-        if (dt == TENZZA_DTYPE_F32) {
-            static_cast<float *>(dst)[row] =
-                tenzza::runtime::semantics::BitsToFloat(0x80000000u);
-            return;
-        }
-        if (dt == TENZZA_DTYPE_F64) {
-            static_cast<double *>(dst)[row] =
-                tenzza::runtime::semantics::BitsToDouble(0x8000000000000000ULL);
-            return;
-        }
+    if (tenzza::runtime::semantics::MinMaxZeroTag::DecodeWindowNegZero(
+            dst, dt, row, st.has_val)) {
+        return;
     }
     DecodeOrderU64(dst, dt, row, st.val);
 }
@@ -974,23 +966,8 @@ struct PlusFloatSumOp {
     }
 };
 
-struct MinU64ValidOp {
-    __device__ __forceinline__ ValidState<uint64_t> operator()(
-        const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
-        if (a.has_val == 0ULL) return b;
-        if (b.has_val == 0ULL) return a;
-        return (a.val <= b.val) ? a : b;
-    }
-};
-
-struct MaxU64ValidOp {
-    __device__ __forceinline__ ValidState<uint64_t> operator()(
-        const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
-        if (a.has_val == 0ULL) return b;
-        if (b.has_val == 0ULL) return a;
-        return (a.val >= b.val) ? a : b;
-    }
-};
+using MinU64ValidOp = tenzza::runtime::semantics::FirstSeenMinMaxCombiner<true>;
+using MaxU64ValidOp = tenzza::runtime::semantics::FirstSeenMinMaxCombiner<false>;
 
 struct MinI128ValidOp {
     __device__ __forceinline__ ValidState<TenzzaI128> operator()(
@@ -1313,18 +1290,13 @@ __device__ __forceinline__ uint64_t HashWinColRowDuckDbDev(const WinDeviceCol &c
     if (!WinColRowValid(col, row)) return kDuckDbNullHashConst;
     if (col.fixed_width != 0u) {
         if (col.dtype == TENZZA_DTYPE_F32) {
-            uint32_t bits = static_cast<const uint32_t *>(col.data)[row];
-            if ((bits & 0x7FFFFFFFu) == 0u) bits = 0u;
-            else if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u)
-                bits = 0x7FC00000u;
+            const uint32_t bits = tenzza::runtime::semantics::CanonicalizeFloatHashBits32(
+                static_cast<const uint32_t *>(col.data)[row]);
             return DuckDbMurmur64Dev(static_cast<uint64_t>(bits));
         }
         if (col.dtype == TENZZA_DTYPE_F64) {
-            uint64_t bits = static_cast<const uint64_t *>(col.data)[row];
-            if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) bits = 0ULL;
-            else if ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
-                     (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL)
-                bits = 0x7FF8000000000000ULL;
+            const uint64_t bits = tenzza::runtime::semantics::CanonicalizeFloatHashBits64(
+                static_cast<const uint64_t *>(col.data)[row]);
             return DuckDbMurmur64Dev(bits);
         }
         const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
@@ -1377,18 +1349,13 @@ __device__ __forceinline__ uint64_t HashWinColRowDuckDbDev(const WinDeviceCol &c
     case TENZZA_DTYPE_U64:
         return DuckDbMurmur64Dev(static_cast<const uint64_t *>(col.data)[row]);
     case TENZZA_DTYPE_F32: {
-        uint32_t bits = static_cast<const uint32_t *>(col.data)[row];
-        if ((bits & 0x7FFFFFFFu) == 0u) bits = 0u;
-        else if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u)
-            bits = 0x7FC00000u;
+        const uint32_t bits = tenzza::runtime::semantics::CanonicalizeFloatHashBits32(
+            static_cast<const uint32_t *>(col.data)[row]);
         return DuckDbMurmur64Dev(static_cast<uint64_t>(bits));
     }
     case TENZZA_DTYPE_F64: {
-        uint64_t bits = static_cast<const uint64_t *>(col.data)[row];
-        if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) bits = 0ULL;
-        else if ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
-                 (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL)
-            bits = 0x7FF8000000000000ULL;
+        const uint64_t bits = tenzza::runtime::semantics::CanonicalizeFloatHashBits64(
+            static_cast<const uint64_t *>(col.data)[row]);
         return DuckDbMurmur64Dev(bits);
     }
     case TENZZA_DTYPE_I128: {

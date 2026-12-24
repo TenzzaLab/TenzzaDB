@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Inline DuckDB 1.3.0 semantic parity library for GPU & host expression/string/aggregation engines.
 // Portable across NVIDIA CUDA, AMD ROCm HIP (wave32/wave64), and host C++20/C++23 compilers.
-#pragma once
+#ifndef TENZZA_RUNTIME_DUCKDB_SEMANTICS_HPP
+#define TENZZA_RUNTIME_DUCKDB_SEMANTICS_HPP
 
 #include "tenzza_primitives_api.h"
 
@@ -14,9 +15,11 @@
 #include "runtime/gpu_compat.hpp"
 #define TENZZA_SEM_HD __host__ __device__
 #define TENZZA_SEM_DEV __device__
+#define TENZZA_SEM_INLINE __forceinline__
 #else
 #define TENZZA_SEM_HD
 #define TENZZA_SEM_DEV
+#define TENZZA_SEM_INLINE inline
 #endif
 
 namespace tenzza::runtime::semantics {
@@ -166,6 +169,351 @@ TENZZA_SEM_HD inline uint64_t DoubleSignPreservingOrderKey(double v) {
         (b & 0x8000000000000000ULL) ? 0xFFFFFFFFFFFFFFFFULL : 0x8000000000000000ULL;
     return b ^ mask;
 }
+
+// Unified canonical total-order encode/decode (single source of truth across host & GPU).
+TENZZA_SEM_HD TENZZA_SEM_INLINE uint32_t FloatToCanonicalOrderKey(float v) {
+    return FloatTotalOrderKey(v);
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE uint64_t DoubleToCanonicalOrderKey(double v) {
+    return DoubleTotalOrderKey(v);
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE float CanonicalOrderKeyToFloat(uint32_t key) {
+    if (key == 0xFFFFFFFFu) {
+        return BitsToFloat(0x7FC00000u);
+    }
+    const uint32_t mask = (key & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return BitsToFloat(key ^ mask);
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE double CanonicalOrderKeyToDouble(uint64_t key) {
+    if (key == 0xFFFFFFFFFFFFFFFFULL) {
+        return BitsToDouble(0x7FF8000000000000ULL);
+    }
+    const uint64_t mask =
+        (key & 0x8000000000000000ULL) ? 0x8000000000000000ULL : 0xFFFFFFFFFFFFFFFFULL;
+    return BitsToDouble(key ^ mask);
+}
+
+// Signed-zero / hash / sign-preserving order-key bit helpers (immune to fast-math/FMA flags).
+TENZZA_SEM_HD TENZZA_SEM_INLINE float NegZeroF32() {
+    return BitsToFloat(0x80000000u);
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE double NegZeroF64() {
+    return BitsToDouble(0x8000000000000000ULL);
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE bool IsNegZeroF32Bits(uint32_t b) {
+    return b == 0x80000000u;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE bool IsNegZeroF64Bits(uint64_t b) {
+    return b == 0x8000000000000000ULL;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE bool IsZeroF32Bits(uint32_t b) {
+    return (b & 0x7FFFFFFFu) == 0u;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE bool IsZeroF64Bits(uint64_t b) {
+    return (b & 0x7FFFFFFFFFFFFFFFULL) == 0ULL;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE float CanonicalizeSignedZeroDev(float v) {
+    return IsNegZeroF32Bits(FloatToBits(v)) ? 0.0f : v;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE double CanonicalizeSignedZeroDev(double v) {
+    return IsNegZeroF64Bits(DoubleToBits(v)) ? 0.0 : v;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE uint32_t CanonicalizeFloatHashBits32(uint32_t b) {
+    return FloatToBits(CanonicalizeF32(BitsToFloat(b)));
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE uint64_t CanonicalizeFloatHashBits64(uint64_t b) {
+    return DoubleToBits(CanonicalizeF64(BitsToDouble(b)));
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE uint64_t CanonicalizeSignPreservingOrderKey64(int32_t dt,
+                                                                              uint64_t k) {
+    if (dt == TENZZA_DTYPE_F32 && k == 0x7FFFFFFFULL) return 0x80000000ULL;
+    if (dt == TENZZA_DTYPE_F64 && k == 0x7FFFFFFFFFFFFFFFULL) return 0x8000000000000000ULL;
+    return k;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE bool IsZeroOrderKey64(int32_t dt, uint64_t k) {
+    if (dt == TENZZA_DTYPE_F32) return k == 0x7FFFFFFFULL || k == 0x80000000ULL;
+    if (dt == TENZZA_DTYPE_F64) {
+        return k == 0x7FFFFFFFFFFFFFFFULL || k == 0x8000000000000000ULL;
+    }
+    return false;
+}
+
+TENZZA_SEM_HD TENZZA_SEM_INLINE uint64_t SignPreservingZeroOrderKey64(int32_t dt, bool is_neg0) {
+    if (dt == TENZZA_DTYPE_F32) return is_neg0 ? 0x7FFFFFFFULL : 0x80000000ULL;
+    return is_neg0 ? 0x7FFFFFFFFFFFFFFFULL : 0x8000000000000000ULL;
+}
+
+template <typename T>
+struct CanonicalKeyCodec;
+
+template <>
+struct CanonicalKeyCodec<int8_t> {
+    using KeyType = uint8_t;
+    static constexpr uint8_t kSignBit = 0x80u;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint8_t Encode(int8_t v) {
+        return static_cast<uint8_t>(static_cast<uint8_t>(v) ^ kSignBit);
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static int8_t Decode(uint8_t k) {
+        return static_cast<int8_t>(static_cast<uint8_t>(k ^ kSignBit));
+    }
+};
+
+template <>
+struct CanonicalKeyCodec<int16_t> {
+    using KeyType = uint16_t;
+    static constexpr uint16_t kSignBit = 0x8000u;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint16_t Encode(int16_t v) {
+        return static_cast<uint16_t>(static_cast<uint16_t>(v) ^ kSignBit);
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static int16_t Decode(uint16_t k) {
+        return static_cast<int16_t>(static_cast<uint16_t>(k ^ kSignBit));
+    }
+};
+
+template <>
+struct CanonicalKeyCodec<int32_t> {
+    using KeyType = uint32_t;
+    static constexpr uint32_t kSignBit = 0x80000000u;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint32_t Encode(int32_t v) {
+        return static_cast<uint32_t>(v) ^ kSignBit;
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static int32_t Decode(uint32_t k) {
+        return static_cast<int32_t>(k ^ kSignBit);
+    }
+};
+
+template <>
+struct CanonicalKeyCodec<int64_t> {
+    using KeyType = uint64_t;
+    static constexpr uint64_t kSignBit = 0x8000000000000000ULL;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t Encode(int64_t v) {
+        return static_cast<uint64_t>(v) ^ kSignBit;
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static int64_t Decode(uint64_t k) {
+        return static_cast<int64_t>(k ^ kSignBit);
+    }
+};
+
+template <>
+struct CanonicalKeyCodec<uint8_t> {
+    using KeyType = uint8_t;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint8_t Encode(uint8_t v) { return v; }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint8_t Decode(uint8_t k) { return k; }
+};
+
+template <>
+struct CanonicalKeyCodec<uint16_t> {
+    using KeyType = uint16_t;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint16_t Encode(uint16_t v) { return v; }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint16_t Decode(uint16_t k) { return k; }
+};
+
+template <>
+struct CanonicalKeyCodec<uint32_t> {
+    using KeyType = uint32_t;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint32_t Encode(uint32_t v) { return v; }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint32_t Decode(uint32_t k) { return k; }
+};
+
+template <>
+struct CanonicalKeyCodec<uint64_t> {
+    using KeyType = uint64_t;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t Encode(uint64_t v) { return v; }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t Decode(uint64_t k) { return k; }
+};
+
+template <>
+struct CanonicalKeyCodec<bool> {
+    using KeyType = uint8_t;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint8_t Encode(bool v) { return v ? 1u : 0u; }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static bool Decode(uint8_t k) { return k != 0u; }
+};
+
+template <>
+struct CanonicalKeyCodec<float> {
+    using KeyType = uint32_t;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint32_t Encode(float v) {
+        return FloatToCanonicalOrderKey(v);
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static float Decode(uint32_t k) {
+        return CanonicalOrderKeyToFloat(k);
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint32_t EncodeSignPreserving(float v) {
+        return FloatSignPreservingOrderKey(v);
+    }
+};
+
+template <>
+struct CanonicalKeyCodec<double> {
+    using KeyType = uint64_t;
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t Encode(double v) {
+        return DoubleToCanonicalOrderKey(v);
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static double Decode(uint64_t k) {
+        return CanonicalOrderKeyToDouble(k);
+    }
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t EncodeSignPreserving(double v) {
+        return DoubleSignPreservingOrderKey(v);
+    }
+};
+
+// Deterministic first-seen signed-zero metadata tag for MIN/MAX across agg, join, window, and RA.
+struct MinMaxZeroTag {
+    static constexpr uint64_t kRowMax = 0x3FFFFFFFFFFFFFFFULL;
+    static constexpr uint64_t kCanonZeroF32Key = 0x80000000ULL;
+    static constexpr uint64_t kCanonZeroF64Key = 0x8000000000000000ULL;
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t Make(uint64_t row_id, bool is_neg_zero) {
+        const uint64_t inv = kRowMax - (row_id & kRowMax);
+        return (inv << 2u) | (is_neg_zero ? 3ULL : 2ULL);
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t FromF32(
+        float v, uint64_t row_id, uint64_t non_zero_default = 1ULL) {
+        const uint32_t bits = FloatToBits(v);
+        if (IsZeroF32Bits(bits)) {
+            return Make(row_id, IsNegZeroF32Bits(bits));
+        }
+        return non_zero_default;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t FromF64(
+        double v, uint64_t row_id, uint64_t non_zero_default = 1ULL) {
+        const uint64_t bits = DoubleToBits(v);
+        if (IsZeroF64Bits(bits)) {
+            return Make(row_id, IsNegZeroF64Bits(bits));
+        }
+        return non_zero_default;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t FromScalarBits(
+        int32_t dt, uint64_t raw, uint64_t row_id, uint64_t non_zero_default = 1ULL) {
+        if (dt == TENZZA_DTYPE_F32) {
+            const uint32_t bits = static_cast<uint32_t>(raw);
+            if (IsZeroF32Bits(bits)) {
+                return Make(row_id, IsNegZeroF32Bits(bits));
+            }
+        } else if (dt == TENZZA_DTYPE_F64) {
+            if (IsZeroF64Bits(raw)) {
+                return Make(row_id, IsNegZeroF64Bits(raw));
+            }
+        }
+        return non_zero_default;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static bool HasZero(uint64_t tag) {
+        return tag >= 2ULL;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static bool IsNegZero(uint64_t tag) {
+        return tag >= 2ULL && (tag & 1ULL) != 0ULL;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static bool IsFirstSeenNegZeroForKey(
+        int32_t dt, uint64_t canon_key, uint64_t tag) {
+        if (!IsNegZero(tag)) return false;
+        if (dt == TENZZA_DTYPE_F32) return canon_key == kCanonZeroF32Key;
+        if (dt == TENZZA_DTYPE_F64) return canon_key == kCanonZeroF64Key;
+        return false;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t WindowStateTag(
+        int32_t dt, const void *data, uint64_t row) {
+        if (dt == TENZZA_DTYPE_F32 &&
+            IsNegZeroF32Bits(FloatToBits(static_cast<const float *>(data)[row]))) {
+            return 3ULL;
+        }
+        if (dt == TENZZA_DTYPE_F64 &&
+            IsNegZeroF64Bits(DoubleToBits(static_cast<const double *>(data)[row]))) {
+            return 3ULL;
+        }
+        return 1ULL;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static bool DecodeWindowNegZero(
+        void *dst, int32_t dt, uint64_t row, uint64_t has_val_tag) {
+        if ((has_val_tag & 2ULL) != 0ULL) {
+            if (dt == TENZZA_DTYPE_F32) {
+                static_cast<float *>(dst)[row] = NegZeroF32();
+                return true;
+            }
+            if (dt == TENZZA_DTYPE_F64) {
+                static_cast<double *>(dst)[row] = NegZeroF64();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static uint64_t PackWindowHashZeroRow(
+        int32_t dt, const void *data, uint64_t row) {
+        uint64_t is_neg0 = 0ULL;
+        if (dt == TENZZA_DTYPE_F32) {
+            is_neg0 =
+                IsNegZeroF32Bits(FloatToBits(static_cast<const float *>(data)[row])) ? 1ULL : 0ULL;
+        } else if (dt == TENZZA_DTYPE_F64) {
+            is_neg0 =
+                IsNegZeroF64Bits(DoubleToBits(static_cast<const double *>(data)[row])) ? 1ULL : 0ULL;
+        }
+        return (row << 1u) | is_neg0;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static bool IsWindowHashNegZero(
+        int32_t dt, uint64_t key, uint64_t zpack) {
+        if (zpack == 0xFFFFFFFFFFFFFFFFULL || (zpack & 1ULL) == 0ULL) return false;
+        if (dt == TENZZA_DTYPE_F32) return key == kCanonZeroF32Key;
+        if (dt == TENZZA_DTYPE_F64) return key == kCanonZeroF64Key;
+        return false;
+    }
+
+    TENZZA_SEM_HD TENZZA_SEM_INLINE static void CombineLocalSignPreserving(
+        bool is_min, int32_t dt, uint64_t &dst_lo, uint64_t &dst_tag,
+        uint64_t cand_lo, uint64_t cand_tag) {
+        if (cand_tag > dst_tag) dst_tag = cand_tag;
+        if (dt != TENZZA_DTYPE_F32 && dt != TENZZA_DTYPE_F64) {
+            if (is_min ? (cand_lo < dst_lo) : (cand_lo > dst_lo)) dst_lo = cand_lo;
+            return;
+        }
+        const uint64_t ck = CanonicalizeSignPreservingOrderKey64(dt, cand_lo);
+        const uint64_t dk = CanonicalizeSignPreservingOrderKey64(dt, dst_lo);
+        if (is_min ? (ck < dk) : (ck > dk)) {
+            dst_lo = (IsZeroOrderKey64(dt, cand_lo) && HasZero(dst_tag))
+                         ? SignPreservingZeroOrderKey64(dt, IsNegZero(dst_tag))
+                         : cand_lo;
+        } else if (ck == dk && IsZeroOrderKey64(dt, dk) && HasZero(dst_tag)) {
+            dst_lo = SignPreservingZeroOrderKey64(dt, IsNegZero(dst_tag));
+        }
+    }
+};
+
+// Left-biased MIN/MAX combiner preserving first-seen -0.0 vs +0.0 across scan/RMQ/segment-tree.
+template <bool IsMin>
+struct FirstSeenMinMaxCombiner {
+    template <typename StateT>
+    TENZZA_SEM_HD TENZZA_SEM_INLINE StateT operator()(const StateT &a, const StateT &b) const {
+        if (a.has_val == 0ULL) return b;
+        if (b.has_val == 0ULL) return a;
+        if constexpr (IsMin) {
+            return (a.val <= b.val) ? a : b;
+        } else {
+            return (a.val >= b.val) ? a : b;
+        }
+    }
+};
 
 // DuckDB 1.3.0 equality & comparison (NaN == NaN, -0.0 == +0.0, NaN > +Inf).
 TENZZA_SEM_HD inline bool FloatEqDuckDB(float a, float b) {
@@ -1201,6 +1549,82 @@ TENZZA_SEM_HD inline bool TryCastNumeric64(uint8_t src_dt, uint8_t dst_dt, uint6
     return false;
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+TENZZA_SEM_DEV TENZZA_SEM_INLINE void AtomicMinRepRow(uint32_t *rep_ptr, uint32_t row) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    if (row < *reinterpret_cast<const volatile uint32_t *>(rep_ptr)) {
+        atomicMin(rep_ptr, row);
+    }
+#else
+    (void)rep_ptr;
+    (void)row;
+#endif
+}
+
+TENZZA_SEM_DEV TENZZA_SEM_INLINE void AtomicCombineZeroTag(uint64_t *tag_ptr, uint64_t tag) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    if (tag > *reinterpret_cast<const volatile uint64_t *>(tag_ptr)) {
+        atomicMax(reinterpret_cast<unsigned long long *>(tag_ptr),
+                  static_cast<unsigned long long>(tag));
+    }
+#else
+    (void)tag_ptr;
+    (void)tag;
+#endif
+}
+
+TENZZA_SEM_DEV TENZZA_SEM_INLINE void AtomicMergeSignPreservingMinMax(
+    bool is_min, int32_t dt, uint64_t *dst_lo_ptr, int64_t *dst_hi_ptr,
+    uint64_t cand_lo, uint64_t cand_tag) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    auto *u_hi = reinterpret_cast<unsigned long long *>(dst_hi_ptr);
+    uint64_t best_tag =
+        static_cast<uint64_t>(*reinterpret_cast<const volatile unsigned long long *>(u_hi));
+    if (cand_tag > best_tag) {
+        atomicMax(u_hi, static_cast<unsigned long long>(cand_tag));
+        __threadfence();
+        best_tag =
+            static_cast<uint64_t>(*reinterpret_cast<const volatile unsigned long long *>(u_hi));
+        if (cand_tag > best_tag) best_tag = cand_tag;
+    }
+    const uint64_t eff_cand =
+        (IsZeroOrderKey64(dt, cand_lo) && MinMaxZeroTag::HasZero(best_tag))
+            ? SignPreservingZeroOrderKey64(dt, MinMaxZeroTag::IsNegZero(best_tag))
+            : cand_lo;
+    const uint64_t ck = CanonicalizeSignPreservingOrderKey64(dt, eff_cand);
+    auto *u_lo = reinterpret_cast<unsigned long long *>(dst_lo_ptr);
+    uint64_t cur =
+        static_cast<uint64_t>(*reinterpret_cast<const volatile unsigned long long *>(u_lo));
+    for (;;) {
+        const uint64_t dk = CanonicalizeSignPreservingOrderKey64(dt, cur);
+        uint64_t want = cur;
+        if (is_min ? (ck < dk) : (ck > dk)) {
+            want = eff_cand;
+        } else if (ck == dk && IsZeroOrderKey64(dt, dk)) {
+            const uint64_t live_tag = static_cast<uint64_t>(
+                *reinterpret_cast<const volatile unsigned long long *>(u_hi));
+            if (MinMaxZeroTag::HasZero(live_tag)) {
+                want = SignPreservingZeroOrderKey64(dt, MinMaxZeroTag::IsNegZero(live_tag));
+            }
+        }
+        if (want == cur) break;
+        const uint64_t prev = static_cast<uint64_t>(
+            atomicCAS(u_lo, static_cast<unsigned long long>(cur),
+                      static_cast<unsigned long long>(want)));
+        if (prev == cur) break;
+        cur = prev;
+    }
+#else
+    (void)is_min;
+    (void)dt;
+    (void)dst_lo_ptr;
+    (void)dst_hi_ptr;
+    (void)cand_lo;
+    (void)cand_tag;
+#endif
+}
+#endif
+
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 TENZZA_SEM_DEV inline void RecordOverflowFlag(uint32_t *d_err_flag, uint32_t code = 1u) {
     if (d_err_flag) {
@@ -1210,3 +1634,5 @@ TENZZA_SEM_DEV inline void RecordOverflowFlag(uint32_t *d_err_flag, uint32_t cod
 #endif
 
 } // namespace tenzza::runtime::semantics
+
+#endif // TENZZA_RUNTIME_DUCKDB_SEMANTICS_HPP

@@ -177,7 +177,7 @@ __device__ __forceinline__ void UpdateDivFlags64(int32_t dtype, uint64_t key, ui
     if ((flags & kNotMult1K) != 0u) return;
     uint64_t u = key;
     if (dtype == TENZZA_DTYPE_I64) {
-        const int64_t sv = static_cast<int64_t>(key ^ 0x8000000000000000ULL);
+        const int64_t sv = tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Decode(key);
         u = (sv < 0LL) ? (0ULL - static_cast<uint64_t>(sv)) : static_cast<uint64_t>(sv);
     }
     if (!IsExactMult1K(u)) {
@@ -207,7 +207,8 @@ __device__ __forceinline__ void WindowRangeBlock(const WinFixedColLight &col, ui
                     continue;
                 }
                 const TenzzaI128 v = vals[i];
-                const uint64_t hi_ord = static_cast<uint64_t>(v.hi) ^ 0x8000000000000000ULL;
+                const uint64_t hi_ord =
+                    tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Encode(v.hi);
                 if (~hi_ord > inverted_min) inverted_min = ~hi_ord;
                 if (hi_ord > max_key) max_key = hi_ord;
                 if (~v.lo > lo_inv_min) lo_inv_min = ~v.lo;
@@ -236,7 +237,8 @@ __device__ __forceinline__ void WindowRangeBlock(const WinFixedColLight &col, ui
             (col.fixed_width == 0u || col.fixed_width == 4u)) {
             const auto *p = static_cast<const int32_t *>(col.data);
             TENZZA_WIN_GRID_STRIDE(i, n) {
-                const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(p[i]) ^ 0x80000000u);
+                const uint64_t key = static_cast<uint64_t>(
+                    tenzza::runtime::semantics::CanonicalKeyCodec<int32_t>::Encode(p[i]));
                 if (~key > inverted_min) inverted_min = ~key;
                 if (key > max_key) max_key = key;
             }
@@ -252,7 +254,8 @@ __device__ __forceinline__ void WindowRangeBlock(const WinFixedColLight &col, ui
                    (col.fixed_width == 0u || col.fixed_width == 2u)) {
             const auto *p = static_cast<const int16_t *>(col.data);
             TENZZA_WIN_GRID_STRIDE(i, n) {
-                const uint64_t key = static_cast<uint64_t>(static_cast<uint16_t>(p[i]) ^ 0x8000u);
+                const uint64_t key = static_cast<uint64_t>(
+                    tenzza::runtime::semantics::CanonicalKeyCodec<int16_t>::Encode(p[i]));
                 if (~key > inverted_min) inverted_min = ~key;
                 if (key > max_key) max_key = key;
             }
@@ -285,7 +288,8 @@ __device__ __forceinline__ void WindowRangeBlock(const WinFixedColLight &col, ui
             const auto *p = static_cast<const int64_t *>(col.data);
             TENZZA_WIN_GRID_STRIDE(i, n) {
                 const int64_t sv = p[i];
-                const uint64_t key = static_cast<uint64_t>(sv) ^ 0x8000000000000000ULL;
+                const uint64_t key =
+                    tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Encode(sv);
                 if (~key > inverted_min) inverted_min = ~key;
                 if (key > max_key) max_key = key;
                 if ((flags & kNotMult1K) == 0u) {
@@ -680,16 +684,14 @@ __device__ __forceinline__ uint64_t EncodeOrderField(const WinDeviceCol &col, co
     }
     case kFieldI128Hi: {
         if (!valid) return f.null_code;
-        const uint64_t v =
-            static_cast<uint64_t>(static_cast<const TenzzaI128 *>(col.data)[row].hi) ^
-            0x8000000000000000ULL;
+        const uint64_t v = tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Encode(
+            static_cast<const TenzzaI128 *>(col.data)[row].hi);
         return f.descending ? (f.base - v) : (v - f.base);
     }
     case kFieldI128HiRaw64: {
         if (!valid) return 0ULL;
-        const uint64_t v =
-            static_cast<uint64_t>(static_cast<const TenzzaI128 *>(col.data)[row].hi) ^
-            0x8000000000000000ULL;
+        const uint64_t v = tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Encode(
+            static_cast<const TenzzaI128 *>(col.data)[row].hi);
         return f.descending ? ~v : v;
     }
     case kFieldFixedDiv1M: {

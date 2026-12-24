@@ -265,17 +265,17 @@ __device__ __forceinline__ uint64_t RangeSearchBound(
         const double off = offset_is_float ? off_f64 : static_cast<double>(off_i64);
         uint64_t target_key = 0ULL;
         if (!IsFiniteF64(x)) {
-            target_key = tenzza::runtime::prim::DoubleToCanonicalOrderKey(x);
+            target_key = tenzza::runtime::semantics::DoubleToCanonicalOrderKey(x);
         } else {
             const double tgt = is_add ? (x + off) : (x - off);
-            target_key = tenzza::runtime::prim::DoubleToCanonicalOrderKey(tgt);
+            target_key = tenzza::runtime::semantics::DoubleToCanonicalOrderKey(tgt);
         }
         uint64_t l = nn_lo;
         uint64_t r = nn_hi;
         while (l < r) {
             const uint64_t mid = l + ((r - l) >> 1u);
             const double y = LoadWinColAsDouble(ord_col, rows[mid]);
-            const uint64_t yk = tenzza::runtime::prim::DoubleToCanonicalOrderKey(y);
+            const uint64_t yk = tenzza::runtime::semantics::DoubleToCanonicalOrderKey(y);
             const int cmp = (yk < target_key) ? -1 : ((yk > target_key) ? 1 : 0);
             const int dir_cmp = desc ? -cmp : cmp;
             const bool go_right = is_end ? (dir_cmp <= 0) : (dir_cmp < 0);
@@ -1145,7 +1145,8 @@ __global__ void PrepFloatSegTreeKernel(const uint32_t *rows, WinDeviceCol val_co
         } else if (IsNegInfF64(v)) {
             leaves[s] = FloatSumState{0.0, 1u, 0u, 0u, 1u, 0.0};
         } else {
-            leaves[s] = FloatSumState{(v == 0.0) ? 0.0 : v, 1u, 0u, 0u, 0u, 0.0};
+            leaves[s] = FloatSumState{
+                tenzza::runtime::semantics::CanonicalizeSignedZeroDev(v), 1u, 0u, 0u, 0u, 0.0};
         }
     }
 }

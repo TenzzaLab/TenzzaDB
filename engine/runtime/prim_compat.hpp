@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "runtime/duckdb_semantics.hpp"
 #include "runtime/gpu_compat.hpp"
 
 #include <cstddef>
@@ -32,92 +33,13 @@ using CountingIterator = thrust::counting_iterator<T>;
 #endif
 
 // ---------------------------------------------------------------------------
-// DuckDB 1.3.0 Canonical Total-Order Key Transforms (NaN > +Inf, -0.0 == +0.0)
+// DuckDB 1.3.0 Canonical Total-Order Key Transforms (delegated to duckdb_semantics.hpp)
 // ---------------------------------------------------------------------------
 
-__host__ __device__ inline uint32_t FloatToCanonicalOrderKey(float v) {
-    uint32_t bits = 0u;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    bits = __float_as_uint(v);
-#else
-    std::memcpy(&bits, &v, sizeof(bits));
-#endif
-    const bool is_nan = ((bits & 0x7F800000u) == 0x7F800000u) && ((bits & 0x007FFFFFu) != 0u);
-    if (is_nan) {
-        return 0xFFFFFFFFu; // Canonical quiet NaN sorts strictly greater than +Inf
-    }
-    if ((bits & 0x7FFFFFFFu) == 0u) {
-        bits = 0u; // Canonicalize -0.0f -> +0.0f
-    }
-    const uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
-    return bits ^ mask;
-}
-
-__host__ __device__ inline float CanonicalOrderKeyToFloat(uint32_t key) {
-    if (key == 0xFFFFFFFFu) {
-        uint32_t qnan = 0x7FC00000u;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-        return __uint_as_float(qnan);
-#else
-        float out = 0.0f;
-        std::memcpy(&out, &qnan, sizeof(out));
-        return out;
-#endif
-    }
-    const uint32_t mask = (key & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
-    const uint32_t bits = key ^ mask;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    return __uint_as_float(bits);
-#else
-    float out = 0.0f;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-#endif
-}
-
-__host__ __device__ inline uint64_t DoubleToCanonicalOrderKey(double v) {
-    uint64_t bits = 0ULL;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    bits = static_cast<uint64_t>(__double_as_longlong(v));
-#else
-    std::memcpy(&bits, &v, sizeof(bits));
-#endif
-    const bool is_nan =
-        ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) &&
-        ((bits & 0x000FFFFFFFFFFFFFULL) != 0ULL);
-    if (is_nan) {
-        return 0xFFFFFFFFFFFFFFFFULL; // Canonical quiet NaN sorts strictly greater than +Inf
-    }
-    if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
-        bits = 0ULL; // Canonicalize -0.0 -> +0.0
-    }
-    const uint64_t mask = (bits & 0x8000000000000000ULL) ? 0xFFFFFFFFFFFFFFFFULL
-                                                          : 0x8000000000000000ULL;
-    return bits ^ mask;
-}
-
-__host__ __device__ inline double CanonicalOrderKeyToDouble(uint64_t key) {
-    if (key == 0xFFFFFFFFFFFFFFFFULL) {
-        uint64_t qnan = 0x7FF8000000000000ULL;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-        return __longlong_as_double(static_cast<long long>(qnan));
-#else
-        double out = 0.0;
-        std::memcpy(&out, &qnan, sizeof(out));
-        return out;
-#endif
-    }
-    const uint64_t mask = (key & 0x8000000000000000ULL) ? 0x8000000000000000ULL
-                                                        : 0xFFFFFFFFFFFFFFFFULL;
-    const uint64_t bits = key ^ mask;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    return __longlong_as_double(static_cast<long long>(bits));
-#else
-    double out = 0.0;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-#endif
-}
+using tenzza::runtime::semantics::CanonicalOrderKeyToDouble;
+using tenzza::runtime::semantics::CanonicalOrderKeyToFloat;
+using tenzza::runtime::semantics::DoubleToCanonicalOrderKey;
+using tenzza::runtime::semantics::FloatToCanonicalOrderKey;
 
 __host__ __device__ inline bool BitmaskRowValid(const uint64_t *valid_bits, uint64_t row) {
     if (!valid_bits) return true;

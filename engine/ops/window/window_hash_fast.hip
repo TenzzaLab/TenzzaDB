@@ -454,7 +454,7 @@ __device__ __forceinline__ void AccumWinRowLocal(const WinHashAggItem &it, uint6
         if (tenzza::runtime::semantics::IsNaNF64(v)) dst.special |= kWinF64NaN;
         else if (IsPosInfF64(v)) dst.special |= kWinF64PInf;
         else if (IsNegInfF64(v)) dst.special |= kWinF64NInf;
-        else dst.f0 += (v == 0.0) ? 0.0 : v;
+        else dst.f0 += tenzza::runtime::semantics::CanonicalizeSignedZeroDev(v);
         ++dst.cnt;
         return;
     }
@@ -469,25 +469,14 @@ __device__ __forceinline__ void AccumWinRowLocal(const WinHashAggItem &it, uint6
             if (k > dst.u0) dst.u0 = k;
         }
         if (it.is_float_minmax != 0u) {
-            const uint64_t zero_key = (it.val_col.dtype == TENZZA_DTYPE_F32)
-                                          ? 0x80000000ULL
-                                          : 0x8000000000000000ULL;
+            const uint64_t zero_key =
+                (it.val_col.dtype == TENZZA_DTYPE_F32)
+                    ? tenzza::runtime::semantics::MinMaxZeroTag::kCanonZeroF32Key
+                    : tenzza::runtime::semantics::MinMaxZeroTag::kCanonZeroF64Key;
             if (k == zero_key) {
-                uint64_t is_neg0 = 0ULL;
-                if (it.val_col.dtype == TENZZA_DTYPE_F32) {
-                    is_neg0 = (tenzza::runtime::semantics::FloatToBits(
-                                   static_cast<const float *>(it.val_col.data)[row]) ==
-                               0x80000000u)
-                                  ? 1ULL
-                                  : 0ULL;
-                } else {
-                    is_neg0 = (tenzza::runtime::semantics::DoubleToBits(
-                                   static_cast<const double *>(it.val_col.data)[row]) ==
-                               0x8000000000000000ULL)
-                                  ? 1ULL
-                                  : 0ULL;
-                }
-                const uint64_t zpack = (row << 1u) | is_neg0;
+                const uint64_t zpack =
+                    tenzza::runtime::semantics::MinMaxZeroTag::PackWindowHashZeroRow(
+                        it.val_col.dtype, it.val_col.data, row);
                 if (zpack < dst.u1) dst.u1 = zpack;
             }
         }
@@ -565,20 +554,14 @@ __device__ __forceinline__ uint8_t WriteWinHashAggOutput(const WinHashAggItem &i
             tenzza::runtime::semantics::CanonicalizeF64(res);
         return 1u;
     }
-    if (it.is_float_minmax != 0u && s.u1 != 0xFFFFFFFFFFFFFFFFULL) {
-        const uint64_t zero_key = (it.out_dtype == TENZZA_DTYPE_F32)
-                                      ? 0x80000000ULL
-                                      : 0x8000000000000000ULL;
-        if (s.u0 == zero_key && (s.u1 & 1ULL) != 0ULL) {
-            if (it.out_dtype == TENZZA_DTYPE_F32) {
-                static_cast<float *>(dst_data)[out_row] =
-                    tenzza::runtime::semantics::BitsToFloat(0x80000000u);
-            } else {
-                static_cast<double *>(dst_data)[out_row] =
-                    tenzza::runtime::semantics::BitsToDouble(0x8000000000000000ULL);
-            }
-            return 1u;
+    if (it.is_float_minmax != 0u &&
+        tenzza::runtime::semantics::MinMaxZeroTag::IsWindowHashNegZero(it.out_dtype, s.u0, s.u1)) {
+        if (it.out_dtype == TENZZA_DTYPE_F32) {
+            static_cast<float *>(dst_data)[out_row] = tenzza::runtime::semantics::NegZeroF32();
+        } else {
+            static_cast<double *>(dst_data)[out_row] = tenzza::runtime::semantics::NegZeroF64();
         }
+        return 1u;
     }
     DecodeOrderU64(dst_data, it.out_dtype, out_row, s.u0);
     return 1u;

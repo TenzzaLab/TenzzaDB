@@ -425,15 +425,11 @@ __device__ inline void AtomicMinMaxVarcharRowIdSmem(uint64_t *slot_row_ptr,
 
 // Updates one aggregate `ad` into SoA slot `gid` for one row (lock-free).
 __device__ __forceinline__ void AtomicUpdateMinMaxTag(uint64_t *tag_ptr, uint64_t tag) {
-    if (tag > *reinterpret_cast<const volatile uint64_t *>(tag_ptr)) {
-        AtomicMaxU64(tag_ptr, tag);
-    }
+    tenzza::runtime::semantics::AtomicCombineZeroTag(tag_ptr, tag);
 }
 
 __device__ __forceinline__ void AtomicMinInlineRep(uint32_t *rep_ptr, uint32_t row) {
-    if (row < *reinterpret_cast<const volatile uint32_t *>(rep_ptr)) {
-        atomicMin(rep_ptr, row);
-    }
+    tenzza::runtime::semantics::AtomicMinRepRow(rep_ptr, row);
 }
 
 __device__ __forceinline__ void AtomicMinEntryRowU64(uint64_t *entry_ptr, uint32_t row) {

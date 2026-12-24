@@ -79,36 +79,49 @@ struct BmOutViewsDev {
 };
 
 __device__ __forceinline__ uint64_t BmScalarToOrderKey64(uint8_t dt, uint64_t raw) {
-    if (tenzza::expr::IsSignedIntDType(dt)) return raw ^ 0x8000000000000000ULL;
+    if (tenzza::expr::IsSignedIntDType(dt)) {
+        return tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Encode(
+            static_cast<int64_t>(raw));
+    }
     if (dt == TENZZA_DTYPE_F32) {
-        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatTotalOrderKey(
+        return static_cast<uint64_t>(tenzza::runtime::semantics::CanonicalKeyCodec<float>::Encode(
             tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw))));
     }
     if (dt == TENZZA_DTYPE_F64) {
-        return tenzza::runtime::semantics::DoubleTotalOrderKey(
+        return tenzza::runtime::semantics::CanonicalKeyCodec<double>::Encode(
             tenzza::runtime::semantics::BitsToDouble(raw));
     }
     return raw;
 }
 
 __device__ __forceinline__ uint64_t BmOrderKey64ToScalar(uint8_t dt, uint64_t key) {
-    if (tenzza::expr::IsSignedIntDType(dt)) return key ^ 0x8000000000000000ULL;
+    if (tenzza::expr::IsSignedIntDType(dt)) {
+        return static_cast<uint64_t>(
+            tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Decode(key));
+    }
     if (dt == TENZZA_DTYPE_F32) {
         return static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(
-            tenzza::runtime::prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(key))));
+            tenzza::runtime::semantics::CanonicalKeyCodec<float>::Decode(
+                static_cast<uint32_t>(key))));
     }
     if (dt == TENZZA_DTYPE_F64) {
         return tenzza::runtime::semantics::DoubleToBits(
-            tenzza::runtime::prim::CanonicalOrderKeyToDouble(key));
+            tenzza::runtime::semantics::CanonicalKeyCodec<double>::Decode(key));
     }
     return key;
 }
 
 __device__ __forceinline__ uint64_t BmMinMaxOrderKey64ToScalar(uint8_t dt, uint64_t key,
                                                                uint64_t tag) {
-    if (tag >= 2ULL && (tag & 1ULL) != 0ULL) {
-        if (dt == TENZZA_DTYPE_F32 && key == kCanonZeroF32Key) return 0x80000000ULL;
-        if (dt == TENZZA_DTYPE_F64 && key == kCanonZeroF64Key) return 0x8000000000000000ULL;
+    if (tenzza::runtime::semantics::MinMaxZeroTag::IsFirstSeenNegZeroForKey(dt, key, tag)) {
+        if (dt == TENZZA_DTYPE_F32) {
+            return static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(
+                tenzza::runtime::semantics::NegZeroF32()));
+        }
+        if (dt == TENZZA_DTYPE_F64) {
+            return tenzza::runtime::semantics::DoubleToBits(
+                tenzza::runtime::semantics::NegZeroF64());
+        }
     }
     return BmOrderKey64ToScalar(dt, key);
 }
@@ -808,15 +821,26 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
             slot = prev_slot; found = true;
             if (track_min_rep) AtomicMinInlineRep(&ht_rep[slot], r);
         } else if (p.key_mode == 1) {
-            if (nm != 0u) { slot = ht_cap + 1ULL; atomicMin(&ht_rep[slot], r); found = true; }
-            else if (k0 == kEmptyInlineKey) { slot = ht_cap; atomicMin(&ht_rep[slot], r); found = true; }
-            else {
+            if (nm != 0u) {
+                slot = ht_cap + 1ULL;
+                tenzza::runtime::semantics::AtomicMinRepRow(&ht_rep[slot], r);
+                found = true;
+            } else if (k0 == kEmptyInlineKey) {
+                slot = ht_cap;
+                tenzza::runtime::semantics::AtomicMinRepRow(&ht_rep[slot], r);
+                found = true;
+            } else {
                 uint64_t pos = h64 & cap_mask;
                 for (uint64_t step = 0ULL; step < max_probe; ++step) {
                     uint64_t cur = AtomicLoadU64(&ht_main[pos]);
                     if (cur == kEmptyInlineKey) {
                         const uint64_t prev = AtomicCasU64(&ht_main[pos], kEmptyInlineKey, k0);
-                        if (prev == kEmptyInlineKey || prev == k0) { atomicMin(&ht_rep[pos], r); slot = pos; found = true; break; }
+                        if (prev == kEmptyInlineKey || prev == k0) {
+                            tenzza::runtime::semantics::AtomicMinRepRow(&ht_rep[pos], r);
+                            slot = pos;
+                            found = true;
+                            break;
+                        }
                         cur = prev;
                     }
                     if (cur == k0) {

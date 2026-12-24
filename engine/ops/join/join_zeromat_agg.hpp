@@ -64,21 +64,50 @@ struct ZeroMatAggCtxDev {
 constexpr uint32_t kZeroMatMaxRegAggs = 8u;
 
 __device__ inline uint64_t ScalarToOrderKey(uint8_t dt, uint64_t r) {
-    if (tenzza::expr::IsSignedIntDType(dt)) return r ^ 0x8000000000000000ULL;
-    if (dt == TENZZA_DTYPE_F32) return tenzza::runtime::semantics::FloatTotalOrderKey(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(r)));
-    if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleTotalOrderKey(tenzza::runtime::semantics::BitsToDouble(r));
+    if (tenzza::expr::IsSignedIntDType(dt)) {
+        return tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Encode(
+            static_cast<int64_t>(r));
+    }
+    if (dt == TENZZA_DTYPE_F32) {
+        return static_cast<uint64_t>(tenzza::runtime::semantics::CanonicalKeyCodec<float>::Encode(
+            tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(r))));
+    }
+    if (dt == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::CanonicalKeyCodec<double>::Encode(
+            tenzza::runtime::semantics::BitsToDouble(r));
+    }
     return r;
 }
 __device__ inline uint64_t ScalarToMinMaxOrderKey(uint8_t dt, uint64_t r) {
-    if (tenzza::expr::IsSignedIntDType(dt)) return r ^ 0x8000000000000000ULL;
-    if (dt == TENZZA_DTYPE_F32) return tenzza::runtime::semantics::FloatSignPreservingOrderKey(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(r)));
-    if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(tenzza::runtime::semantics::BitsToDouble(r));
+    if (tenzza::expr::IsSignedIntDType(dt)) {
+        return tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Encode(
+            static_cast<int64_t>(r));
+    }
+    if (dt == TENZZA_DTYPE_F32) {
+        return static_cast<uint64_t>(
+            tenzza::runtime::semantics::CanonicalKeyCodec<float>::EncodeSignPreserving(
+                tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(r))));
+    }
+    if (dt == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::CanonicalKeyCodec<double>::EncodeSignPreserving(
+            tenzza::runtime::semantics::BitsToDouble(r));
+    }
     return r;
 }
 __device__ inline uint64_t OrderKeyToScalar(uint8_t dt, uint64_t k) {
-    if (tenzza::expr::IsSignedIntDType(dt)) return k ^ 0x8000000000000000ULL;
-    if (dt == TENZZA_DTYPE_F32) return tenzza::runtime::semantics::FloatToBits(tenzza::runtime::prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(k)));
-    if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::prim::CanonicalOrderKeyToDouble(k));
+    if (tenzza::expr::IsSignedIntDType(dt)) {
+        return static_cast<uint64_t>(
+            tenzza::runtime::semantics::CanonicalKeyCodec<int64_t>::Decode(k));
+    }
+    if (dt == TENZZA_DTYPE_F32) {
+        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(
+            tenzza::runtime::semantics::CanonicalKeyCodec<float>::Decode(
+                static_cast<uint32_t>(k))));
+    }
+    if (dt == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::DoubleToBits(
+            tenzza::runtime::semantics::CanonicalKeyCodec<double>::Decode(k));
+    }
     return k;
 }
 
@@ -87,62 +116,42 @@ __device__ __forceinline__ bool ZmIsFloatDType(uint8_t dt) {
 }
 
 __device__ __forceinline__ uint64_t ZmCanonOrderKey(uint8_t dt, uint64_t k) {
-    if (dt == TENZZA_DTYPE_F32 && k == 0x7FFFFFFFULL) return 0x80000000ULL;
-    if (dt == TENZZA_DTYPE_F64 && k == 0x7FFFFFFFFFFFFFFFULL) return 0x8000000000000000ULL;
-    return k;
+    return tenzza::runtime::semantics::CanonicalizeSignPreservingOrderKey64(
+        static_cast<int32_t>(dt), k);
 }
 
 __device__ __forceinline__ bool ZmIsZeroOrderKey(uint8_t dt, uint64_t k) {
-    if (dt == TENZZA_DTYPE_F32) return k == 0x7FFFFFFFULL || k == 0x80000000ULL;
-    if (dt == TENZZA_DTYPE_F64) return k == 0x7FFFFFFFFFFFFFFFULL || k == 0x8000000000000000ULL;
-    return false;
+    return tenzza::runtime::semantics::IsZeroOrderKey64(static_cast<int32_t>(dt), k);
 }
 
 __device__ __forceinline__ uint64_t ZmZeroOrderKeyFromTag(uint8_t dt, uint64_t tag) {
-    const bool is_neg0 = ((tag & 1ULL) != 0ULL);
-    if (dt == TENZZA_DTYPE_F32) return is_neg0 ? 0x7FFFFFFFULL : 0x80000000ULL;
-    return is_neg0 ? 0x7FFFFFFFFFFFFFFFULL : 0x8000000000000000ULL;
+    return tenzza::runtime::semantics::SignPreservingZeroOrderKey64(
+        static_cast<int32_t>(dt), tenzza::runtime::semantics::MinMaxZeroTag::IsNegZero(tag));
 }
 
 __device__ __forceinline__ uint64_t ZmMakeZeroTag(uint8_t dt, uint64_t sv, const int32_t *rids,
                                                   uint32_t num_tables) {
-    bool is_zero = false;
-    bool is_neg0 = false;
     if (dt == TENZZA_DTYPE_F32) {
-        const uint32_t b = static_cast<uint32_t>(sv);
-        is_zero = ((b & 0x7FFFFFFFu) == 0u);
-        is_neg0 = ((b & 0x80000000u) != 0u);
+        if (!tenzza::runtime::semantics::IsZeroF32Bits(static_cast<uint32_t>(sv))) return 0ULL;
     } else if (dt == TENZZA_DTYPE_F64) {
-        is_zero = ((sv & 0x7FFFFFFFFFFFFFFFULL) == 0ULL);
-        is_neg0 = ((sv & 0x8000000000000000ULL) != 0ULL);
+        if (!tenzza::runtime::semantics::IsZeroF64Bits(sv)) return 0ULL;
+    } else {
+        return 0ULL;
     }
-    if (!is_zero) return 0ULL;
     const int32_t prow = (num_tables > 0u) ? rids[num_tables - 1u] : 0;
     const int32_t brow = (num_tables > 1u) ? rids[0] : 0;
     const uint64_t p_ord = (prow >= 0) ? static_cast<uint64_t>(prow) : 0x3FFFFFFFULL;
     const uint64_t b_ord = (brow >= 0) ? (static_cast<uint64_t>(brow) & 0xFFFFFFULL) : 0xFFFFFFULL;
     const uint64_t row_ord = (p_ord << 24u) | b_ord;
-    constexpr uint64_t kMaxOrd = 0x3FFFFFFFFFFFFFFFULL;
-    return ((kMaxOrd - (row_ord & kMaxOrd)) << 2u) | (is_neg0 ? 3ULL : 2ULL);
+    return tenzza::runtime::semantics::MinMaxZeroTag::FromScalarBits(
+        static_cast<int32_t>(dt), sv, row_ord, 0ULL);
 }
 
 __device__ __forceinline__ void ZmCombineMinMaxLocal(bool is_min, uint8_t dt,
                                                      uint64_t &dst_lo, uint64_t &dst_tag,
                                                      uint64_t cand_lo, uint64_t cand_tag) {
-    if (cand_tag > dst_tag) dst_tag = cand_tag;
-    if (!ZmIsFloatDType(dt)) {
-        if (is_min ? (cand_lo < dst_lo) : (cand_lo > dst_lo)) dst_lo = cand_lo;
-        return;
-    }
-    const uint64_t ck = ZmCanonOrderKey(dt, cand_lo);
-    const uint64_t dk = ZmCanonOrderKey(dt, dst_lo);
-    if (is_min ? (ck < dk) : (ck > dk)) {
-        dst_lo = (ZmIsZeroOrderKey(dt, cand_lo) && dst_tag >= 2ULL)
-                     ? ZmZeroOrderKeyFromTag(dt, dst_tag)
-                     : cand_lo;
-    } else if (ck == dk && ZmIsZeroOrderKey(dt, dk) && dst_tag >= 2ULL) {
-        dst_lo = ZmZeroOrderKeyFromTag(dt, dst_tag);
-    }
+    tenzza::runtime::semantics::MinMaxZeroTag::CombineLocalSignPreserving(
+        is_min, static_cast<int32_t>(dt), dst_lo, dst_tag, cand_lo, cand_tag);
 }
 
 __device__ __forceinline__ void ZmAtomicMergeMinMax(bool is_min, uint8_t dt,
@@ -153,37 +162,8 @@ __device__ __forceinline__ void ZmAtomicMergeMinMax(bool is_min, uint8_t dt,
         else AtomicExtremumU64<false>(dst_lo_ptr, cand_lo);
         return;
     }
-    auto *u_hi = reinterpret_cast<U64 *>(dst_hi_ptr);
-    uint64_t best_tag = static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_hi));
-    if (cand_tag > best_tag) {
-        atomicMax(u_hi, static_cast<U64>(cand_tag));
-        __threadfence();
-        best_tag = static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_hi));
-        if (cand_tag > best_tag) best_tag = cand_tag;
-    }
-    const uint64_t eff_cand =
-        (ZmIsZeroOrderKey(dt, cand_lo) && best_tag >= 2ULL)
-            ? ZmZeroOrderKeyFromTag(dt, best_tag)
-            : cand_lo;
-    const uint64_t ck = ZmCanonOrderKey(dt, eff_cand);
-    auto *u_lo = reinterpret_cast<U64 *>(dst_lo_ptr);
-    uint64_t cur = static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_lo));
-    for (;;) {
-        const uint64_t dk = ZmCanonOrderKey(dt, cur);
-        uint64_t want = cur;
-        if (is_min ? (ck < dk) : (ck > dk)) {
-            want = eff_cand;
-        } else if (ck == dk && ZmIsZeroOrderKey(dt, dk)) {
-            const uint64_t live_tag =
-                static_cast<uint64_t>(*reinterpret_cast<const volatile U64 *>(u_hi));
-            if (live_tag >= 2ULL) want = ZmZeroOrderKeyFromTag(dt, live_tag);
-        }
-        if (want == cur) break;
-        const uint64_t prev = static_cast<uint64_t>(
-            atomicCAS(u_lo, static_cast<U64>(cur), static_cast<U64>(want)));
-        if (prev == cur) break;
-        cur = prev;
-    }
+    tenzza::runtime::semantics::AtomicMergeSignPreservingMinMax(
+        is_min, static_cast<int32_t>(dt), dst_lo_ptr, dst_hi_ptr, cand_lo, cand_tag);
 }
 __device__ inline uint64_t HashStrSlice(const tenzza::expr::ExprStrSlice &sl) {
     uint64_t h = 0xCBF29CE484222325ULL;
@@ -216,10 +196,11 @@ __device__ __forceinline__ uint64_t ReadCanonicalFixedKey64(const JoinKeyColumnD
     case TENZZA_DTYPE_BOOL:
         return LoadUnsignedU64(kc, r);
     case TENZZA_DTYPE_F32:
-        return static_cast<uint64_t>(
-            tenzza::runtime::semantics::FloatTotalOrderKey(static_cast<const float *>(kc.data)[r]));
+        return static_cast<uint64_t>(tenzza::runtime::semantics::CanonicalKeyCodec<float>::Encode(
+            static_cast<const float *>(kc.data)[r]));
     case TENZZA_DTYPE_F64:
-        return tenzza::runtime::semantics::DoubleTotalOrderKey(static_cast<const double *>(kc.data)[r]);
+        return tenzza::runtime::semantics::CanonicalKeyCodec<double>::Encode(
+            static_cast<const double *>(kc.data)[r]);
     default:
         return 0ULL;
     }

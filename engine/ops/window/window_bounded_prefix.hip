@@ -215,7 +215,8 @@ __global__ void PrepFloatSumKernel(const uint32_t *sorted_rows, WinDeviceCol val
         } else if (IsNegInfF64(v)) {
             out[s] = FloatSumState{0.0, 1ULL, 0u, 0u, 1u, 0u};
         } else {
-            out[s] = FloatSumState{(v == 0.0) ? 0.0 : v, 1ULL, 0u, 0u, 0u, 0u};
+            out[s] = FloatSumState{
+                tenzza::runtime::semantics::CanonicalizeSignedZeroDev(v), 1ULL, 0u, 0u, 0u, 0u};
         }
     }
 }

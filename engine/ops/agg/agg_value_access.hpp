@@ -1477,10 +1477,10 @@ __host__ __device__ inline void DecodeTotalOrderKey64(void *dst, int32_t dtype, 
     case TENZZA_DTYPE_BOOL: static_cast<uint8_t *>(dst)[idx] = (key != 0ULL) ? 1u : 0u; break;
     case TENZZA_DTYPE_F32:
         static_cast<float *>(dst)[idx] =
-            tenzza::runtime::prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(key));
+            tenzza::runtime::semantics::CanonicalOrderKeyToFloat(static_cast<uint32_t>(key));
         break;
     case TENZZA_DTYPE_F64:
-        static_cast<double *>(dst)[idx] = tenzza::runtime::prim::CanonicalOrderKeyToDouble(key);
+        static_cast<double *>(dst)[idx] = tenzza::runtime::semantics::CanonicalOrderKeyToDouble(key);
         break;
     default:
         break;
@@ -1492,9 +1492,9 @@ __host__ __device__ inline void DecodeTotalOrderKey64(void *dst, int32_t dtype, 
 //   1ULL = valid non-zero seen
 //   ((kMinMaxZeroRowMax - (row & kMinMaxZeroRowMax)) << 2u) | (is_neg0 ? 3ULL : 2ULL)
 //        = +/-0.0 seen at `row` (larger tag == smaller row_id -> max/AtomicMax picks first-seen).
-constexpr uint64_t kMinMaxZeroRowMax = 0x3FFFFFFFFFFFFFFFULL;
-constexpr uint64_t kCanonZeroF32Key = 0x80000000ULL;
-constexpr uint64_t kCanonZeroF64Key = 0x8000000000000000ULL;
+constexpr uint64_t kMinMaxZeroRowMax = tenzza::runtime::semantics::MinMaxZeroTag::kRowMax;
+constexpr uint64_t kCanonZeroF32Key = tenzza::runtime::semantics::MinMaxZeroTag::kCanonZeroF32Key;
+constexpr uint64_t kCanonZeroF64Key = tenzza::runtime::semantics::MinMaxZeroTag::kCanonZeroF64Key;
 
 __host__ __device__ __forceinline__ bool IsFloatKeyDType(int32_t dtype) {
     return dtype == TENZZA_DTYPE_F32 || dtype == TENZZA_DTYPE_F64;
@@ -1508,24 +1508,18 @@ __host__ __device__ __forceinline__ bool KeysHaveFloatDType(const GaggKeySet &ke
 }
 
 __host__ __device__ __forceinline__ uint64_t MakeMinMaxZeroTag(uint64_t row_id, bool is_neg_zero) {
-    const uint64_t inv = kMinMaxZeroRowMax - (row_id & kMinMaxZeroRowMax);
-    return (inv << 2u) | (is_neg_zero ? 3ULL : 2ULL);
+    return tenzza::runtime::semantics::MinMaxZeroTag::Make(row_id, is_neg_zero);
 }
 
 __host__ __device__ __forceinline__ uint64_t EncodeMinMaxRowTagFixed(const GaggDeviceCol &col,
                                                                      uint64_t row) {
     if (col.dtype == TENZZA_DTYPE_F32) {
-        const uint32_t bits = tenzza::runtime::semantics::FloatToBits(
-            static_cast<const float *>(col.data)[row]);
-        if ((bits & 0x7FFFFFFFu) == 0u) {
-            return MakeMinMaxZeroTag(row, (bits & 0x80000000u) != 0u);
-        }
-    } else if (col.dtype == TENZZA_DTYPE_F64) {
-        const uint64_t bits = tenzza::runtime::semantics::DoubleToBits(
-            static_cast<const double *>(col.data)[row]);
-        if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
-            return MakeMinMaxZeroTag(row, (bits & 0x8000000000000000ULL) != 0ULL);
-        }
+        return tenzza::runtime::semantics::MinMaxZeroTag::FromF32(
+            static_cast<const float *>(col.data)[row], row, 1ULL);
+    }
+    if (col.dtype == TENZZA_DTYPE_F64) {
+        return tenzza::runtime::semantics::MinMaxZeroTag::FromF64(
+            static_cast<const double *>(col.data)[row], row, 1ULL);
     }
     return 1ULL;
 }
@@ -1539,31 +1533,19 @@ __host__ __device__ __forceinline__ uint64_t EncodeMinMaxRowTag(const GaggDevice
 __host__ __device__ __forceinline__ uint64_t EncodeInlineScalarMinMaxTag(uint8_t dtype,
                                                                          uint64_t raw,
                                                                          uint64_t row) {
-    if (dtype == TENZZA_DTYPE_F32) {
-        const uint32_t bits = static_cast<uint32_t>(raw);
-        if ((bits & 0x7FFFFFFFu) == 0u) {
-            return MakeMinMaxZeroTag(row, (bits & 0x80000000u) != 0u);
-        }
-    } else if (dtype == TENZZA_DTYPE_F64) {
-        if ((raw & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
-            return MakeMinMaxZeroTag(row, (raw & 0x8000000000000000ULL) != 0ULL);
-        }
-    }
-    return 1ULL;
+    return tenzza::runtime::semantics::MinMaxZeroTag::FromScalarBits(dtype, raw, row, 1ULL);
 }
 
 __host__ __device__ __forceinline__ void DecodeMinMaxOrderKey64(void *dst, int32_t dtype,
                                                                 uint64_t idx, uint64_t key,
                                                                 uint64_t tag) {
-    if (tag >= 2ULL && (tag & 1ULL) != 0ULL) {
-        if (dtype == TENZZA_DTYPE_F32 && key == kCanonZeroF32Key) {
-            static_cast<float *>(dst)[idx] =
-                tenzza::runtime::semantics::BitsToFloat(0x80000000u);
+    if (tenzza::runtime::semantics::MinMaxZeroTag::IsFirstSeenNegZeroForKey(dtype, key, tag)) {
+        if (dtype == TENZZA_DTYPE_F32) {
+            static_cast<float *>(dst)[idx] = tenzza::runtime::semantics::NegZeroF32();
             return;
         }
-        if (dtype == TENZZA_DTYPE_F64 && key == kCanonZeroF64Key) {
-            static_cast<double *>(dst)[idx] =
-                tenzza::runtime::semantics::BitsToDouble(0x8000000000000000ULL);
+        if (dtype == TENZZA_DTYPE_F64) {
+            static_cast<double *>(dst)[idx] = tenzza::runtime::semantics::NegZeroF64();
             return;
         }
     }
