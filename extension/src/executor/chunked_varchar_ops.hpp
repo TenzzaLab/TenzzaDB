@@ -26,7 +26,7 @@ DeviceTable ExecuteSortOrTopNNodeOnTable(ExecRuntimeState &state, const ExecNode
 // case, or operator) referencing at least one column (and optionally requires a non-shrinking or
 // nested transform when `require_non_shrinking_or_nested` is true).
 bool ExprHasComputedVarcharTransform(const Expression &expr, bool require_non_shrinking_or_nested,
-                                     bool disable_specializations = false);
+                                     bool force_tier1_chunked = false);
 
 // Proactively evaluates a fixed-width expression (e.g., BOOL predicate or integer length) over
 // a large table (>4M rows) containing a VARCHAR StoreRef column referenced by a computed VARCHAR
@@ -46,7 +46,7 @@ bool TryEvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &state, const DeviceT
 bool IsAggregateEligibleForChunkedVarchar(const ExecNode &agg_node,
                                           const std::vector<const ExecNode *> &proj_chain,
                                           bool require_non_shrinking_or_nested,
-                                          bool disable_specializations = false);
+                                          bool force_tier1_chunked = false);
 
 // Executes an AGGREGATE (ungrouped or grouped) + `proj_chain` over `base_table` in bounded row
 // chunks (<=4M rows, auto-halving on overflow) with rolling partial merge so peak temporary flat

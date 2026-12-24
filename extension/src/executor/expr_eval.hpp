@@ -53,7 +53,11 @@ struct ExecRuntimeState {
     uint64_t cancel_token_handle;
     uint64_t morsel_rows;
     bool use_morsel_pipeline;
+    // Build-safety bridge for unmigrated S-4D/E/F TUs (retired in S-4F2).
     bool disable_specializations;
+    ExecutionTier execution_tier;
+    const PhysicalNodePlan *active_node_plan;
+    TenzzaStream active_stream;
     std::vector<const DeviceTable *> delim_stack;
     std::unordered_map<idx_t, DeviceTable> cte_tables;
     GpuFusionBoundaryKind active_fusion_boundary;
@@ -72,7 +76,20 @@ struct ExecRuntimeState {
           morsel_rows(0ULL),
           use_morsel_pipeline(false),
           disable_specializations(false),
+          execution_tier(ExecutionTier::Tier2Spec),
+          active_node_plan(nullptr),
+          active_stream(nullptr),
           active_fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE) {}
+
+    ExecutionTier EffectiveExecutionTier() const {
+        if (active_node_plan != nullptr &&
+            active_node_plan->execution_tier == ExecutionTier::Tier1Base) {
+            return ExecutionTier::Tier1Base;
+        }
+        return (execution_tier == ExecutionTier::Tier1Base || disable_specializations)
+                   ? ExecutionTier::Tier1Base
+                   : ExecutionTier::Tier2Spec;
+    }
 
     void RecordVariant(const std::string &variant_id, const std::string &operator_family);
     void RecordKernelLaunch(uint64_t count = 1ULL);

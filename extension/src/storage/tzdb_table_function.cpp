@@ -10,6 +10,7 @@
 #include "storage/tzdb_table_function.hpp"
 #include "storage/tzdb_delta_compactor.hpp"
 #include "storage/tzdb_skip_index.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -2249,7 +2250,7 @@ static void ScanTzdbPushdownComplexFilter(ClientContext & /*context*/, LogicalGe
             fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
             continue;
         }
-        const std::string &fname = fn.function.name;
+        const std::string fname = CanonicalFuncName(fn);
         if (fname != "~~" && fname != "~~*" && fname != "contains" && fname != "prefix" &&
             fname != "suffix") {
             continue;

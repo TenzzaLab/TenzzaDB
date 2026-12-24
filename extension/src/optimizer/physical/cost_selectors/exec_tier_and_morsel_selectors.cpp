@@ -478,7 +478,20 @@ void RunSelector4NodeRecursive(ExecNode &node,
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.set_disable_spec_expr_flag = true;
-        node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
+        bool t1_has_varchar = false;
+        for (size_t i = 0u; !t1_has_varchar && i < node.output_types.size(); ++i) {
+            t1_has_varchar = IsVarcharOrBlob(node.output_types[i]);
+        }
+        for (size_t i = 0u; !t1_has_varchar && i < node.expressions.size(); ++i) {
+            if (node.expressions[i] && IsVarcharOrBlob(node.expressions[i]->return_type)) {
+                t1_has_varchar = true;
+            }
+        }
+        node.phys_plan.string_strategy =
+            (t1_has_varchar &&
+             est_rows > plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold)
+                ? StringStrategy::ChunkedVarchar
+                : StringStrategy::FlatMaterialized;
 
         switch (node.kind) {
         case ExecNodeKind::TOP_N: {
@@ -694,6 +707,17 @@ void RunSelector4NodeRecursive(ExecNode &node,
         const bool dict_lift =
             node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped ||
             node.phys_plan.dict_meta.can_lift_agg_on_codes;
+        if (forced_variant == "str.s2_flat") {
+            node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
+        } else if (dict_lift || node.phys_plan.dict_meta.dict_output_mask != 0ULL) {
+            node.phys_plan.string_strategy = StringStrategy::DictCodePropagated;
+        } else if (node.phys_plan.agg_strategy == AggStrategy::ChunkedVarcharGrouped) {
+            node.phys_plan.string_strategy = StringStrategy::ChunkedVarchar;
+        } else if (shape.has_varchar) {
+            node.phys_plan.string_strategy = StringStrategy::CompressedNative;
+        } else {
+            node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
+        }
 
         if (shape.has_cond_affine && has_sum_agg && !shape.has_nested_or_complex) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
@@ -737,10 +761,29 @@ void RunSelector4NodeRecursive(ExecNode &node,
             }
         }
 
+        if (forced_variant == "str.s2_flat") {
+            node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
+        } else if (node.phys_plan.dict_meta.can_lift_filter_on_codes ||
+                   node.phys_plan.dict_meta.dict_output_mask != 0ULL) {
+            node.phys_plan.string_strategy = StringStrategy::DictCodePropagated;
+        } else if (shape.has_varchar) {
+            node.phys_plan.string_strategy = StringStrategy::CompressedNative;
+        } else {
+            node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
+        }
+
         if (forced_variant == "expr.tiny_alu") {
-            node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
-            node.phys_plan.aot_template = AotTemplateId::TinyAlu;
-            node.phys_plan.selected_variant = "expr.tiny_alu";
+            // Preserve 1-ULP DECIMAL(scale > 0) -> F64 accuracy: never route scaled
+            // DECIMAL->F64 casts through TinyAlu's reciprocal-multiply path.
+            if (shape.has_scaled_decimal_to_f64) {
+                node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+                node.phys_plan.aot_template = AotTemplateId::None;
+                node.phys_plan.selected_variant = "expr.e3_bytecode_vm";
+            } else {
+                node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
+                node.phys_plan.aot_template = AotTemplateId::TinyAlu;
+                node.phys_plan.selected_variant = "expr.tiny_alu";
+            }
             return;
         }
         if (forced_variant == "expr.e5_jit") {

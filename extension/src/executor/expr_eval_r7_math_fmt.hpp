@@ -14,6 +14,7 @@
 
 #include "abi/m6_longtail_loader.hpp"
 #include "executor/expr_eval_r7_ops.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/expr_cast_policy.hpp"
 
 #include <cmath>
@@ -134,7 +135,7 @@ inline bool TryEvalIntervalExtractAllUnitsOnGpu(ExecRuntimeState &state, const D
 // ---------------------------------------------------------------------------
 
 inline uint8_t MapToIntervalUnitR7(const std::string &fn_name) {
-    const std::string s = StringUtil::Lower(fn_name);
+    const std::string s = CanonicalizeDuckDbFuncName(fn_name);
     if (s == "to_years") return 1u;
     if (s == "to_months") return 2u;
     if (s == "to_quarters") return 3u;
@@ -182,7 +183,7 @@ inline bool TryEvalTsAddDynIntervalOnGpu(ExecRuntimeState &state, const DeviceTa
     if (iv_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const BoundFunctionExpression &iv_fn = iv_expr->Cast<BoundFunctionExpression>();
     if (iv_fn.children.size() != 1u || !iv_fn.children[0]) return false;
-    const uint8_t unit_code = MapToIntervalUnitR7(iv_fn.function.name);
+    const uint8_t unit_code = MapToIntervalUnitR7(CanonicalFuncName(iv_fn));
     if (unit_code == 0u) return false;
 
     const LogicalTypeId tid = t_expr->return_type.id();

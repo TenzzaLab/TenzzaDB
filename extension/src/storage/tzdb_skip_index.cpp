@@ -6,6 +6,7 @@
 #include "storage/tzdb_skip_index.hpp"
 #include "storage/split_block_bloom.hpp"
 #include "storage/tzdb_store_internal.hpp"
+#include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/hugeint.hpp"
@@ -846,7 +847,7 @@ bool TzdbSkipIndexMayMatchTableFilter(const TzdbTableHandle &tz, uint32_t col_id
             return true;
         }
         const std::string &pat = StringValue::Get(pat_val);
-        const std::string &fname = fn.function.name;
+        const std::string fname = CanonicalFuncName(fn);
         if (fname == "contains" || fname == "prefix" || fname == "suffix") {
             if (pat.size() >= 3u) {
                 return tz.MayContainTrigram(col_idx, rg_idx,
