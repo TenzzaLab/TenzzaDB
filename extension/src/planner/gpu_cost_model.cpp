@@ -9,7 +9,7 @@
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
-#include "executor/fragment_executor.hpp"
+#include "plan/exec_ir.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 

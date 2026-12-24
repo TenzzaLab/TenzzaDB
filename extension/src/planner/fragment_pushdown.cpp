@@ -8,8 +8,8 @@
 
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/ops_dispatch.hpp"
-#include "executor/fragment_subtree_multi_agg.hpp"
-#include "executor/fragment_executor.hpp"
+#include "plan/exec_ir.hpp"
+#include "plan/gpu_capability_contract.hpp"
 #include "storage/storage_source_factory.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"

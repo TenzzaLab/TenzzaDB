@@ -12,15 +12,12 @@
 
 #include "planner/fragment_pushdown.hpp"
 
-#include "executor/expr_eval_ext.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
-#include "executor/ops_agg_hll_ext.hpp"
-#include "executor/ops_m4_general.hpp"
 #include "tenzza_sort_api.h"
 
 #include "duckdb/common/serializer/binary_deserializer.hpp"

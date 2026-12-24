@@ -412,6 +412,17 @@ void TestWholeQueryRootContractAndFailClosed() {
                        "PhysicalGpuFragmentSource is source-only");
             CHECK_TRUE(phys_root.children.empty() && src->NativePhysicalChildren() == 0,
                        "WHOLE_QUERY_ROOT PhysicalGpuFragmentSource is strictly childless");
+            CHECK_TRUE(GetGpuFragmentPlanIfSource(phys_root) == src->GetFragmentPlan(),
+                       "GetGpuFragmentPlanIfSource returns source FragmentPlan");
+            CHECK_TRUE(!PhysicalPlanContainsGpuSubtreeMultiAgg(phys_root),
+                       "WHOLE_QUERY_ROOT does not report subtree multi-agg");
+            CHECK_TRUE(PhysicalPlanMatchesFragmentPolicy(phys_root, ExecutionTier::Tier2Spec, ""),
+                       "Compiled policy matches Tier2Spec with no disabled rules");
+            CHECK_TRUE(!PhysicalPlanMatchesFragmentPolicy(phys_root, ExecutionTier::Tier1Base, ""),
+                       "Compiled policy detects execution tier drift");
+            CHECK_TRUE(!PhysicalPlanMatchesFragmentPolicy(phys_root, ExecutionTier::Tier2Spec,
+                                                          "DictPropagation"),
+                       "Compiled policy detects disabled-rule drift");
         }
     }
     con.Rollback();
@@ -1384,6 +1395,7 @@ void TestScalarSubqueryRhsAndTwoStageAgg() {
 } // namespace
 
 int main() {
+    duckdb::tenzza::RegisterDefaultPhysicalFragmentFactory();
     TestAll14FragmentOpKindsAndLogicalClassMapping();
     TestWholeQueryRootContractAndFailClosed();
     TestLeafSourcePushdownAndEnvControls();

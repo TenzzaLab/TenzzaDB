@@ -6,7 +6,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_ir.hpp"
-#include "executor/physical_gpu_fragment.hpp"
+#include "plan/pipeline_ir.hpp"
 #include "tenzza_execution_mode.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_optimizer_hook.hpp"

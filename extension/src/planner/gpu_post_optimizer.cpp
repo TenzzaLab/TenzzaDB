@@ -9,8 +9,7 @@
 
 #include "planner/gpu_post_optimizer.hpp"
 
-#include "executor/dag_cte_cache.hpp"
-#include "executor/fragment_executor.hpp"
+#include "plan/exec_ir.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_fusion_boundary_planner.hpp"
 #include "planner/gpu_post_optimizer_cse.hpp"

@@ -4,9 +4,7 @@
 // Zero table/column/query hardcoding — 100% general relational AST equivalence.
 // Strict -std=c++11.
 
-#include "executor/dag_cte_cache.hpp"
-
-#include "executor/fragment_executor.hpp"
+#include "plan/exec_ir.hpp"
 #include "planner/dag_cse_rollup.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"

@@ -319,6 +319,15 @@ public:
     virtual PhysicalOperator &CreatePhysicalFragment(ClientContext &context,
                                                      PhysicalPlanGenerator &planner,
                                                      LogicalGpuFragment &logical_op) const = 0;
+    virtual bool PlanContainsGpuFragment(const PhysicalOperator &op) const = 0;
+    virtual bool PlanContainsGpuFragmentSource(const PhysicalOperator &op) const = 0;
+    virtual bool PlanContainsGpuFragmentOperator(const PhysicalOperator &op) const = 0;
+    virtual idx_t CountPhysicalChildren(const PhysicalOperator &op) const = 0;
+    virtual bool PlanContainsSubtreeMultiAgg(const PhysicalOperator &op) const = 0;
+    virtual shared_ptr<FragmentPlan> GetSourceFragmentPlan(const PhysicalOperator &op) const = 0;
+    virtual bool PlanMatchesCompiledPolicy(const PhysicalOperator &op,
+                                           ExecutionTier current_tier,
+                                           const std::string &current_disabled_rules) const = 0;
 };
 
 inline std::atomic<const PhysicalFragmentFactory *> &PhysicalFragmentFactorySlot() {
@@ -339,6 +348,11 @@ bool PhysicalPlanContainsGpuFragment(const PhysicalOperator &op);
 bool PhysicalPlanContainsGpuFragmentSource(const PhysicalOperator &op);
 bool PhysicalPlanContainsGpuFragmentOperator(const PhysicalOperator &op);
 idx_t CountGpuFragmentPhysicalChildren(const PhysicalOperator &op);
+bool PhysicalPlanContainsGpuSubtreeMultiAgg(const PhysicalOperator &op);
+shared_ptr<FragmentPlan> GetGpuFragmentPlanIfSource(const PhysicalOperator &op);
+bool PhysicalPlanMatchesFragmentPolicy(const PhysicalOperator &op,
+                                       ExecutionTier current_tier,
+                                       const std::string &current_disabled_rules);
 
 } // namespace tenzza
 } // namespace duckdb

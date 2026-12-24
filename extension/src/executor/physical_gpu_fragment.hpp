@@ -34,7 +34,9 @@ public:
                               idx_t estimated_cardinality_p,
                               shared_ptr<FragmentPlan> fragment_plan_p,
                               shared_ptr<const FragmentLeafSourceSpec> leaf_spec_p,
-                              shared_ptr<TenzzaClientContextState> hook_state_p);
+                              shared_ptr<TenzzaClientContextState> hook_state_p,
+                              ExecutionTier compiled_tier_p = ExecutionTier::Tier2Spec,
+                              std::string compiled_disabled_rules_p = std::string());
     ~PhysicalGpuFragmentSource() override;
 
     string GetName() const override;
@@ -66,10 +68,20 @@ public:
         return fragment_plan;
     }
 
+    ExecutionTier GetCompiledTier() const {
+        return compiled_tier;
+    }
+
+    const std::string &GetCompiledDisabledRules() const {
+        return compiled_disabled_rules;
+    }
+
 private:
     shared_ptr<FragmentPlan> fragment_plan;
     shared_ptr<const FragmentLeafSourceSpec> leaf_spec;
     shared_ptr<TenzzaClientContextState> hook_state;
+    ExecutionTier compiled_tier;
+    std::string compiled_disabled_rules;
     mutable std::mutex telemetry_mu;
     mutable GpuFragmentRuntimeTelemetry runtime_telemetry;
     mutable std::mutex fallback_plan_mu;
@@ -85,7 +97,9 @@ public:
                                 idx_t estimated_cardinality_p,
                                 shared_ptr<FragmentPlan> fragment_plan_p,
                                 shared_ptr<const FragmentStreamingOpSpec> streaming_spec_p,
-                                shared_ptr<TenzzaClientContextState> hook_state_p);
+                                shared_ptr<TenzzaClientContextState> hook_state_p,
+                                ExecutionTier compiled_tier_p = ExecutionTier::Tier2Spec,
+                                std::string compiled_disabled_rules_p = std::string());
 
     string GetName() const override;
     InsertionOrderPreservingMap<string> ParamsToString() const override;
@@ -129,11 +143,23 @@ public:
         return fragment_plan;
     }
 
+    ExecutionTier GetCompiledTier() const {
+        return compiled_tier;
+    }
+
+    const std::string &GetCompiledDisabledRules() const {
+        return compiled_disabled_rules;
+    }
+
 private:
     shared_ptr<FragmentPlan> fragment_plan;
     shared_ptr<const FragmentStreamingOpSpec> streaming_spec;
     shared_ptr<TenzzaClientContextState> hook_state;
+    ExecutionTier compiled_tier;
+    std::string compiled_disabled_rules;
 };
+
+void RegisterDefaultPhysicalFragmentFactory();
 
 } // namespace tenzza
 } // namespace duckdb

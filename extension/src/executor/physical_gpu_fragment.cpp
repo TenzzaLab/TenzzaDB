@@ -5,6 +5,8 @@
 #include "executor/physical_gpu_fragment.hpp"
 
 #include "abi/ops_dispatch.hpp"
+#include "common/config_flags.hpp"
+#include "tenzza_execution_mode.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/fragment_subtree_multi_agg.hpp"
@@ -1079,27 +1081,13 @@ LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> output_bindings_p,
     }
 }
 
-PhysicalOperator &LogicalGpuFragment::CreatePlan(ClientContext & /*context*/,
+PhysicalOperator &LogicalGpuFragment::CreatePlan(ClientContext &context,
                                                  PhysicalPlanGenerator &planner) {
-    EnsureAnalyticalKernelVariantsRegistered(KernelRegistry::Instance());
-    if (children.empty()) {
-        if (fragment_plan) {
-            fragment_plan->native_physical_children = 0;
-        }
-        return planner.Make<PhysicalGpuFragmentSource>(output_types, estimated_rows, fragment_plan,
-                                                       leaf_spec, hook_state);
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    if (factory == nullptr) {
+        throw InternalException("Tenzza PhysicalFragmentFactory not registered");
     }
-
-    auto &op = planner.Make<PhysicalGpuFragmentOperator>(output_types, estimated_rows,
-                                                         fragment_plan, streaming_spec, hook_state);
-    for (size_t i = 0; i < children.size(); ++i) {
-        auto &child_plan = planner.CreatePlan(*children[i]);
-        op.children.push_back(child_plan);
-    }
-    if (fragment_plan) {
-        fragment_plan->native_physical_children = op.children.size();
-    }
-    return op;
+    return factory->CreatePhysicalFragment(context, planner, *this);
 }
 
 vector<ColumnBinding> LogicalGpuFragment::GetColumnBindings() {
@@ -1158,6 +1146,22 @@ InsertionOrderPreservingMap<string> LogicalGpuFragment::ParamsToString() const {
         if (!fragment_plan->selected_variant.empty()) {
             result["variant"] = fragment_plan->selected_variant;
         }
+    }
+    if (!planning_telemetry.fired_rules.empty()) {
+        std::string joined;
+        for (size_t i = 0; i < planning_telemetry.fired_rules.size(); ++i) {
+            if (i > 0) {
+                joined.push_back(',');
+            }
+            joined += planning_telemetry.fired_rules[i];
+        }
+        result["fired_rules"] = joined;
+    }
+    if (!planning_telemetry.disabled_rules.empty()) {
+        result["disabled_rules"] = planning_telemetry.disabled_rules;
+    }
+    if (planning_telemetry.planning_us > 0ULL) {
+        result["planning_us"] = std::to_string(planning_telemetry.planning_us);
     }
     SetParamsEstimatedCardinality(result);
     return result;
@@ -1293,12 +1297,15 @@ string FormatMs3(double ms) {
 PhysicalGpuFragmentSource::PhysicalGpuFragmentSource(
     vector<LogicalType> types_p, idx_t estimated_cardinality_p,
     shared_ptr<FragmentPlan> fragment_plan_p, shared_ptr<const FragmentLeafSourceSpec> leaf_spec_p,
-    shared_ptr<TenzzaClientContextState> hook_state_p)
+    shared_ptr<TenzzaClientContextState> hook_state_p, ExecutionTier compiled_tier_p,
+    std::string compiled_disabled_rules_p)
     : PhysicalOperator(PhysicalOperatorType::EXTENSION, std::move(types_p),
                        estimated_cardinality_p),
       fragment_plan(std::move(fragment_plan_p)),
       leaf_spec(std::move(leaf_spec_p)),
-      hook_state(std::move(hook_state_p)) {
+      hook_state(std::move(hook_state_p)),
+      compiled_tier(compiled_tier_p),
+      compiled_disabled_rules(std::move(compiled_disabled_rules_p)) {
     if (fragment_plan) {
         fragment_plan->native_physical_children = 0;
     }
@@ -1755,12 +1762,15 @@ PhysicalGpuFragmentOperator::PhysicalGpuFragmentOperator(
     vector<LogicalType> types_p, idx_t estimated_cardinality_p,
     shared_ptr<FragmentPlan> fragment_plan_p,
     shared_ptr<const FragmentStreamingOpSpec> streaming_spec_p,
-    shared_ptr<TenzzaClientContextState> hook_state_p)
+    shared_ptr<TenzzaClientContextState> hook_state_p, ExecutionTier compiled_tier_p,
+    std::string compiled_disabled_rules_p)
     : PhysicalOperator(PhysicalOperatorType::EXTENSION, std::move(types_p),
                        estimated_cardinality_p),
       fragment_plan(std::move(fragment_plan_p)),
       streaming_spec(std::move(streaming_spec_p)),
-      hook_state(std::move(hook_state_p)) {}
+      hook_state(std::move(hook_state_p)),
+      compiled_tier(compiled_tier_p),
+      compiled_disabled_rules(std::move(compiled_disabled_rules_p)) {}
 
 string PhysicalGpuFragmentOperator::GetName() const {
     return "TENZZA_GPU_FRAGMENT_OPERATOR";
@@ -1945,7 +1955,7 @@ SourceResultType PhysicalGpuFragmentOperator::GetData(ExecutionContext &context,
 }
 
 // ============================================================================
-// Physical Plan Inspection Utilities
+// Default PhysicalFragmentFactory & Physical Plan Inspection Utilities
 // ============================================================================
 
 namespace {
@@ -1978,21 +1988,7 @@ bool WalkPhysicalForFragments(const PhysicalOperator &op, bool check_source, boo
     return false;
 }
 
-} // namespace
-
-bool PhysicalPlanContainsGpuFragment(const PhysicalOperator &op) {
-    return WalkPhysicalForFragments(op, true, true);
-}
-
-bool PhysicalPlanContainsGpuFragmentSource(const PhysicalOperator &op) {
-    return WalkPhysicalForFragments(op, true, false);
-}
-
-bool PhysicalPlanContainsGpuFragmentOperator(const PhysicalOperator &op) {
-    return WalkPhysicalForFragments(op, false, true);
-}
-
-idx_t CountGpuFragmentPhysicalChildren(const PhysicalOperator &op) {
+idx_t CountPhysicalChildrenImpl(const PhysicalOperator &op) {
     idx_t total = 0;
     if (const auto *frag_op = dynamic_cast<const PhysicalGpuFragmentOperator *>(&op)) {
         total += frag_op->NativePhysicalChildren();
@@ -2000,18 +1996,211 @@ idx_t CountGpuFragmentPhysicalChildren(const PhysicalOperator &op) {
     if (op.type == PhysicalOperatorType::PREPARE) {
         const auto &prepare = op.Cast<PhysicalPrepare>();
         if (prepare.prepared && prepare.prepared->physical_plan) {
-            return total + CountGpuFragmentPhysicalChildren(prepare.prepared->physical_plan->Root());
+            return total + CountPhysicalChildrenImpl(prepare.prepared->physical_plan->Root());
         }
         return total;
     }
     if (op.type == PhysicalOperatorType::EXECUTE) {
-        return total + CountGpuFragmentPhysicalChildren(op.Cast<PhysicalExecute>().plan);
+        return total + CountPhysicalChildrenImpl(op.Cast<PhysicalExecute>().plan);
     }
     const auto kids = op.GetChildren();
     for (size_t i = 0; i < kids.size(); ++i) {
-        total += CountGpuFragmentPhysicalChildren(kids[i].get());
+        total += CountPhysicalChildrenImpl(kids[i].get());
     }
     return total;
+}
+
+bool PlanContainsSubtreeMultiAggImpl(const PhysicalOperator &op) {
+    if (const auto *src = dynamic_cast<const PhysicalGpuFragmentSource *>(&op)) {
+        const auto &plan = src->GetFragmentPlan();
+        if (plan && plan->subtree_multi_agg_spec) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan) {
+            return PlanContainsSubtreeMultiAggImpl(prepare.prepared->physical_plan->Root());
+        }
+        return false;
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return PlanContainsSubtreeMultiAggImpl(op.Cast<PhysicalExecute>().plan);
+    }
+    const auto kids = op.GetChildren();
+    for (size_t i = 0; i < kids.size(); ++i) {
+        if (PlanContainsSubtreeMultiAggImpl(kids[i].get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+shared_ptr<FragmentPlan> GetSourceFragmentPlanImpl(const PhysicalOperator &op) {
+    if (const auto *src = dynamic_cast<const PhysicalGpuFragmentSource *>(&op)) {
+        return src->GetFragmentPlan();
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan) {
+            return GetSourceFragmentPlanImpl(prepare.prepared->physical_plan->Root());
+        }
+        return shared_ptr<FragmentPlan>();
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return GetSourceFragmentPlanImpl(op.Cast<PhysicalExecute>().plan);
+    }
+    return shared_ptr<FragmentPlan>();
+}
+
+bool PlanMatchesCompiledPolicyImpl(const PhysicalOperator &op, ExecutionTier current_tier,
+                                   const std::string &current_disabled_rules) {
+    if (const auto *src = dynamic_cast<const PhysicalGpuFragmentSource *>(&op)) {
+        if (src->GetCompiledTier() != current_tier ||
+            src->GetCompiledDisabledRules() != current_disabled_rules) {
+            return false;
+        }
+    }
+    if (const auto *frag_op = dynamic_cast<const PhysicalGpuFragmentOperator *>(&op)) {
+        if (frag_op->GetCompiledTier() != current_tier ||
+            frag_op->GetCompiledDisabledRules() != current_disabled_rules) {
+            return false;
+        }
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan) {
+            return PlanMatchesCompiledPolicyImpl(prepare.prepared->physical_plan->Root(),
+                                                 current_tier, current_disabled_rules);
+        }
+        return true;
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return PlanMatchesCompiledPolicyImpl(op.Cast<PhysicalExecute>().plan, current_tier,
+                                             current_disabled_rules);
+    }
+    const auto kids = op.GetChildren();
+    for (size_t i = 0; i < kids.size(); ++i) {
+        if (!PlanMatchesCompiledPolicyImpl(kids[i].get(), current_tier,
+                                           current_disabled_rules)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+class DefaultPhysicalFragmentFactory final : public PhysicalFragmentFactory {
+public:
+    PhysicalOperator &CreatePhysicalFragment(ClientContext &context,
+                                             PhysicalPlanGenerator &planner,
+                                             LogicalGpuFragment &logical_op) const override {
+        EnsureAnalyticalKernelVariantsRegistered(KernelRegistry::Instance());
+        const bool spec_disabled =
+            IsTenzzaSpecializationsDisabled(context) ||
+            (logical_op.GetHookState() &&
+             logical_op.GetHookState()->IsCallerDisableSpecializationsActive());
+        const ExecutionTier compiled_tier =
+            spec_disabled ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec;
+        const std::string compiled_disabled_rules =
+            FormatCanonicalDisabledRules(GetCanonicalDisabledRules(context));
+        const shared_ptr<FragmentPlan> &plan = logical_op.GetFragmentPlan();
+        if (logical_op.children.empty()) {
+            if (plan) {
+                plan->native_physical_children = 0;
+            }
+            return planner.Make<PhysicalGpuFragmentSource>(
+                logical_op.GetOutputTypes(), logical_op.GetEstimatedRows(), plan,
+                logical_op.GetLeafSpec(), logical_op.GetHookState(), compiled_tier,
+                compiled_disabled_rules);
+        }
+
+        auto &op = planner.Make<PhysicalGpuFragmentOperator>(
+            logical_op.GetOutputTypes(), logical_op.GetEstimatedRows(), plan,
+            logical_op.GetStreamingSpec(), logical_op.GetHookState(), compiled_tier,
+            compiled_disabled_rules);
+        for (size_t i = 0; i < logical_op.children.size(); ++i) {
+            auto &child_plan = planner.CreatePlan(*logical_op.children[i]);
+            op.children.push_back(child_plan);
+        }
+        if (plan) {
+            plan->native_physical_children = op.children.size();
+        }
+        return op;
+    }
+
+    bool PlanContainsGpuFragment(const PhysicalOperator &op) const override {
+        return WalkPhysicalForFragments(op, true, true);
+    }
+
+    bool PlanContainsGpuFragmentSource(const PhysicalOperator &op) const override {
+        return WalkPhysicalForFragments(op, true, false);
+    }
+
+    bool PlanContainsGpuFragmentOperator(const PhysicalOperator &op) const override {
+        return WalkPhysicalForFragments(op, false, true);
+    }
+
+    idx_t CountPhysicalChildren(const PhysicalOperator &op) const override {
+        return CountPhysicalChildrenImpl(op);
+    }
+
+    bool PlanContainsSubtreeMultiAgg(const PhysicalOperator &op) const override {
+        return PlanContainsSubtreeMultiAggImpl(op);
+    }
+
+    shared_ptr<FragmentPlan> GetSourceFragmentPlan(const PhysicalOperator &op) const override {
+        return GetSourceFragmentPlanImpl(op);
+    }
+
+    bool PlanMatchesCompiledPolicy(const PhysicalOperator &op, ExecutionTier current_tier,
+                                   const std::string &current_disabled_rules) const override {
+        return PlanMatchesCompiledPolicyImpl(op, current_tier, current_disabled_rules);
+    }
+};
+
+} // namespace
+
+void RegisterDefaultPhysicalFragmentFactory() {
+    static const DefaultPhysicalFragmentFactory kDefaultFactory;
+    RegisterPhysicalFragmentFactory(&kDefaultFactory);
+}
+
+bool PhysicalPlanContainsGpuFragment(const PhysicalOperator &op) {
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    return factory != nullptr ? factory->PlanContainsGpuFragment(op) : false;
+}
+
+bool PhysicalPlanContainsGpuFragmentSource(const PhysicalOperator &op) {
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    return factory != nullptr ? factory->PlanContainsGpuFragmentSource(op) : false;
+}
+
+bool PhysicalPlanContainsGpuFragmentOperator(const PhysicalOperator &op) {
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    return factory != nullptr ? factory->PlanContainsGpuFragmentOperator(op) : false;
+}
+
+idx_t CountGpuFragmentPhysicalChildren(const PhysicalOperator &op) {
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    return factory != nullptr ? factory->CountPhysicalChildren(op) : 0;
+}
+
+bool PhysicalPlanContainsGpuSubtreeMultiAgg(const PhysicalOperator &op) {
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    return factory != nullptr ? factory->PlanContainsSubtreeMultiAgg(op) : false;
+}
+
+shared_ptr<FragmentPlan> GetGpuFragmentPlanIfSource(const PhysicalOperator &op) {
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    return factory != nullptr ? factory->GetSourceFragmentPlan(op) : shared_ptr<FragmentPlan>();
+}
+
+bool PhysicalPlanMatchesFragmentPolicy(const PhysicalOperator &op, ExecutionTier current_tier,
+                                       const std::string &current_disabled_rules) {
+    const PhysicalFragmentFactory *factory = GetPhysicalFragmentFactory();
+    return factory != nullptr
+               ? factory->PlanMatchesCompiledPolicy(op, current_tier, current_disabled_rules)
+               : true;
 }
 
 } // namespace tenzza

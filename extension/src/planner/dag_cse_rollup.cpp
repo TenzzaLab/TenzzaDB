@@ -6,7 +6,7 @@
 
 #include "planner/dag_cse_rollup.hpp"
 
-#include "executor/fragment_executor.hpp"
+#include "plan/exec_ir.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
 

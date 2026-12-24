@@ -8,7 +8,9 @@
 #include "abi/native_backend.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
+#include "common/config_flags.hpp"
 #include "executor/explain_analyze.hpp"
+#include "executor/physical_gpu_fragment.hpp"
 #include "tenzza_primitives_api.h"
 #include "executor/tenzza_pin_functions.hpp"
 #include "planner/plan_json_serializer.hpp"
@@ -175,6 +177,24 @@ static void ValidateDisableSpecializations(ClientContext &context, SetScope scop
 	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
+static void ValidateDisableRule(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)scope;
+	const std::string raw = parameter.IsNull() ? std::string() : parameter.ToString();
+	std::vector<std::string> parsed;
+	tenzza::ParseAndValidateDisabledRules(raw, parsed);
+	const std::string canonical = tenzza::FormatCanonicalDisabledRules(parsed);
+	if (parameter.IsNull() || raw != canonical) {
+		parameter = Value(canonical);
+	}
+	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
+static void ValidateVerifyPlanInvariants(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)scope;
+	(void)parameter;
+	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
 struct TenzzaAdmissionStatsBindData : public TableFunctionData {
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<TenzzaAdmissionStatsBindData>();
@@ -264,6 +284,7 @@ static void RegisterTenzzaAdmissionStatsFunction(const Connection &con) {
 static void LoadTenzza(DatabaseInstance &database) {
     static std::mutex load_mu;
     std::lock_guard<std::mutex> lock(load_mu);
+    tenzza::RegisterDefaultPhysicalFragmentFactory();
     if (DBConfig::GetConfig(database).options.set_variables.count("tenzza_execution_mode") > 0) {
         return;
     }
@@ -276,6 +297,14 @@ static void LoadTenzza(DatabaseInstance &database) {
         "tenzza_disable_specializations",
         "Bypass Tier-2 specializations and force Tier-1 general GPU execution (AC-M4.5)",
         LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateDisableSpecializations);
+    DBConfig::GetConfig(database).AddExtensionOption(
+        "tenzza_disable_rule",
+        "Comma-separated list of Tenzza optimizer/planner rule names to disable (empty = all enabled)",
+        LogicalType::VARCHAR, Value(""), ValidateDisableRule);
+    DBConfig::GetConfig(database).AddExtensionOption(
+        "tenzza_verify_plan_invariants",
+        "Enable strict logical/physical plan invariant verification after each optimizer rule",
+        LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateVerifyPlanInvariants);
     Connection con(database);
     tenzza::RegisterTenzzaOptimizerHook(con);
     con.BeginTransaction();

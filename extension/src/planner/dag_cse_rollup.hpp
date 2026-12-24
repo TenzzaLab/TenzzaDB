@@ -6,7 +6,7 @@
 // Strict -std=c++11.
 #pragma once
 
-#include "executor/dag_cte_cache.hpp"
+#include "plan/exec_ir.hpp"
 
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/planner/expression.hpp"

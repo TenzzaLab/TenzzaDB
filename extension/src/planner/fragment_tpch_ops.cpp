@@ -4,9 +4,7 @@
 // window frame classification, and bag/distinct set operations). Strict -std=c++11.
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
-#include "executor/ops_m4_general.hpp"
-#include "executor/ops_window_distinct.hpp"
-#include "executor/ops_window_framed_distinct.hpp"
+#include "plan/gpu_capability_contract.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"

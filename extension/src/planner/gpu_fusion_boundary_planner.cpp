@@ -6,8 +6,7 @@
 #include "planner/gpu_fusion_boundary_planner.hpp"
 #include "planner/func_alias_canonical.hpp"
 
-#include "executor/dag_cte_cache.hpp"
-#include "executor/fragment_executor.hpp"
+#include "plan/exec_ir.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "storage/tzdb_store.hpp"
