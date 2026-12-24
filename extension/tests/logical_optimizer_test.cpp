@@ -16,6 +16,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
@@ -23,6 +24,7 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -123,6 +125,20 @@ unique_ptr<BoundFunctionExpression> MakeFuncExpr(const std::string &name,
     return make_uniq<BoundFunctionExpression>(ret_type, std::move(sf), std::move(args), nullptr);
 }
 
+unique_ptr<BoundAggregateExpression> MakeAggExpr(const std::string &name,
+                                                 const LogicalType &ret_type,
+                                                 vector<unique_ptr<Expression>> args,
+                                                 unique_ptr<Expression> filter = nullptr) {
+    vector<LogicalType> arg_types;
+    for (size_t i = 0u; i < args.size(); ++i) {
+        arg_types.push_back(args[i]->return_type);
+    }
+    AggregateFunction af(name, std::move(arg_types), ret_type, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING);
+    return make_uniq<BoundAggregateExpression>(std::move(af), std::move(args), std::move(filter),
+                                               nullptr, AggregateType::NON_DISTINCT);
+}
+
 unique_ptr<LogicalOperator> PlanSql(Connection &con, const std::string &sql, bool run_duckdb_opt) {
     con.BeginTransaction();
     Parser parser;
@@ -178,6 +194,51 @@ bool ContainsStr(const std::vector<std::string> &v, const std::string &target) {
         }
     }
     return false;
+}
+
+bool PlanProjectionContainsFunc(const LogicalOperator &op, const std::string &func_name) {
+    if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        std::vector<std::string> names;
+        for (size_t i = 0u; i < op.expressions.size(); ++i) {
+            if (op.expressions[i]) {
+                CollectFuncNames(*op.expressions[i], names);
+            }
+        }
+        if (ContainsStr(names, func_name)) {
+            return true;
+        }
+    }
+    for (size_t c = 0u; c < op.children.size(); ++c) {
+        if (op.children[c] && PlanProjectionContainsFunc(*op.children[c], func_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t CountAggsWithDirectCreateSortKey(const LogicalOperator &op) {
+    size_t cnt = 0u;
+    if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        for (size_t i = 0u; i < op.expressions.size(); ++i) {
+            if (op.expressions[i] &&
+                op.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+                const BoundAggregateExpression &ba =
+                    op.expressions[i]->Cast<BoundAggregateExpression>();
+                if (ba.children.size() == 2u && ba.children[1] &&
+                    ba.children[1]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+                    ba.children[1]->Cast<BoundFunctionExpression>().function.name ==
+                        "create_sort_key") {
+                    ++cnt;
+                }
+            }
+        }
+    }
+    for (size_t c = 0u; c < op.children.size(); ++c) {
+        if (op.children[c]) {
+            cnt += CountAggsWithDirectCreateSortKey(*op.children[c]);
+        }
+    }
+    return cnt;
 }
 
 // ============================================================================
@@ -952,6 +1013,257 @@ void TestFailClosedThrowSafetyRegressions() {
     }
 }
 
+// ============================================================================
+// Test 8: InlineLogicalCse create_sort_key inlining & fail-closed throw safety
+// ============================================================================
+void TestInlineCseCreateSortKeyAndThrowSafety() {
+    DuckDB db(nullptr);
+    LoadTenzzaStatic(db);
+    Connection con(db);
+    con.Query("CREATE TABLE t_sk (g INTEGER, k INTEGER, v INTEGER, sv VARCHAR)");
+    con.Query(
+        "INSERT INTO t_sk VALUES "
+        "(1, 10, 100, 'a1'), (1, 20, 200, 'a2'), (2, 5, 50, 'b1'), (2, 15, 150, 'b2')");
+    con.Query("SET tenzza_execution_mode = 'duckdb'");
+    con.Query("SET tenzza_verify_plan_invariants = true");
+
+    // 8a. Real DuckDB SQL: CSE-hoisted create_sort_key (both BIGINT single-key and BLOB multi-key)
+    //     must be inlined directly into parent arg_min_null / arg_max_null aggregates, removed
+    //     from all child LOGICAL_PROJECTION nodes, pass VerifyLogicalPlanInvariants, and be
+    //     strictly idempotent on a second Apply.
+    {
+        const std::string queries[2] = {
+            "SELECT g, LAST(v ORDER BY k ASC), LAST(sv ORDER BY k ASC) "
+            "FROM t_sk GROUP BY g",
+            "SELECT g, FIRST(v ORDER BY k ASC, sv DESC), LAST(sv ORDER BY k ASC, sv DESC) "
+            "FROM t_sk GROUP BY g",
+        };
+        for (size_t qi = 0u; qi < 2u; ++qi) {
+            unique_ptr<LogicalOperator> plan = PlanSql(con, queries[qi], true);
+            CHECK_TRUE(PlanProjectionContainsFunc(*plan, "create_sort_key"),
+                       "Expected DuckDB CSE to hoist create_sort_key into child projection");
+
+            auto strip_rule = MakeStripCompressShellsRule();
+            strip_rule->Apply(*con.context, plan);
+
+            uint32_t inlined = 0u;
+            auto cse_rule = MakeInlineLogicalCseRule(&inlined);
+            const bool changed = cse_rule->Apply(*con.context, plan);
+            CHECK_TRUE(changed && inlined >= 1u,
+                       "InlineLogicalCse must inline CSE-hoisted create_sort_key");
+            CHECK_TRUE(!PlanProjectionContainsFunc(*plan, "create_sort_key"),
+                       "Child LOGICAL_PROJECTION must no longer contain create_sort_key");
+            CHECK_TRUE(CountAggsWithDirectCreateSortKey(*plan) == 2u,
+                       "Both parent ordered aggregates must carry direct create_sort_key arg");
+            VerifyLogicalPlanInvariants(*plan, "InlineCseCreateSortKey");
+
+            // Second Apply must be strictly idempotent.
+            uint32_t inlined2 = 0u;
+            auto cse_rule2 = MakeInlineLogicalCseRule(&inlined2);
+            const bool changed2 = cse_rule2->Apply(*con.context, plan);
+            CHECK_TRUE(!changed2 && inlined2 == 0u,
+                       "InlineLogicalCse create_sort_key inlining must be idempotent");
+        }
+    }
+
+    // 8b. Fail-closed throw safety: CSE-hoisted create_sort_key(CAST(s AS BIGINT), 'ASC NULLS LAST')
+    //     crossing a LOGICAL_FILTER (crossed_row_reducing) MUST NOT be inlined.
+    {
+        auto scan = MakeBaseChunkScan(
+            *con.context, 100u,
+            {LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR});
+        auto strict_cast = BoundCastExpression::AddCastToType(
+            *con.context,
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(100u, 3u)),
+            LogicalType::BIGINT, false);
+        vector<unique_ptr<Expression>> sk_args;
+        sk_args.push_back(std::move(strict_cast));
+        sk_args.push_back(make_uniq<BoundConstantExpression>(Value("ASC NULLS LAST")));
+        auto sk_call = MakeFuncExpr("create_sort_key", LogicalType::BLOB, std::move(sk_args));
+
+        vector<unique_ptr<Expression>> inner_exprs;
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(100u, 0u)));
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(100u, 1u)));
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(100u, 2u)));
+        inner_exprs.push_back(std::move(sk_call));
+        auto inner_proj = make_uniq<LogicalProjection>(101u, std::move(inner_exprs));
+        inner_proj->children.push_back(std::move(scan));
+
+        auto flt_pred = make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(101u, 0u)),
+            make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
+        auto flt = make_uniq<LogicalFilter>(std::move(flt_pred));
+        flt->children.push_back(std::move(inner_proj));
+
+        vector<unique_ptr<Expression>> a1_args;
+        a1_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(101u, 1u)));
+        a1_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::BLOB, ColumnBinding(101u, 3u)));
+        vector<unique_ptr<Expression>> a2_args;
+        a2_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(101u, 2u)));
+        a2_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::BLOB, ColumnBinding(101u, 3u)));
+
+        vector<unique_ptr<Expression>> agg_exprs;
+        agg_exprs.push_back(MakeAggExpr("arg_max_null", LogicalType::INTEGER, std::move(a1_args)));
+        agg_exprs.push_back(MakeAggExpr("arg_max_null", LogicalType::VARCHAR, std::move(a2_args)));
+        auto agg = make_uniq<LogicalAggregate>(102u, 103u, std::move(agg_exprs));
+        agg->children.push_back(std::move(flt));
+
+        unique_ptr<LogicalOperator> plan(agg.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t inlined = 0u;
+        auto cse_rule = MakeInlineLogicalCseRule(&inlined);
+        const bool changed = cse_rule->Apply(*con.context, plan);
+        CHECK_TRUE(!changed && inlined == 0u,
+                   "InlineLogicalCse must refuse to inline throwing create_sort_key across FILTER");
+        CHECK_TRUE(PlanProjectionContainsFunc(*plan, "create_sort_key"),
+                   "Throwing create_sort_key below FILTER must remain uninlined");
+        VerifyLogicalPlanInvariants(*plan, "CreateSortKeyThrowAcrossFilter");
+    }
+
+    // 8c. Fail-closed throw safety: CSE-hoisted create_sort_key(CAST(s AS BIGINT), 'ASC NULLS LAST')
+    //     referenced ONLY inside FILTER-ed aggregates (unconditional_refs == 0) MUST NOT be inlined.
+    {
+        auto scan = MakeBaseChunkScan(
+            *con.context, 110u,
+            {LogicalType::BOOLEAN, LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR});
+        auto strict_cast = BoundCastExpression::AddCastToType(
+            *con.context,
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(110u, 3u)),
+            LogicalType::BIGINT, false);
+        vector<unique_ptr<Expression>> sk_args;
+        sk_args.push_back(std::move(strict_cast));
+        sk_args.push_back(make_uniq<BoundConstantExpression>(Value("ASC NULLS LAST")));
+        auto sk_call = MakeFuncExpr("create_sort_key", LogicalType::BLOB, std::move(sk_args));
+
+        vector<unique_ptr<Expression>> inner_exprs;
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::BOOLEAN, ColumnBinding(110u, 0u)));
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(110u, 1u)));
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(110u, 2u)));
+        inner_exprs.push_back(std::move(sk_call));
+        auto inner_proj = make_uniq<LogicalProjection>(111u, std::move(inner_exprs));
+        inner_proj->children.push_back(std::move(scan));
+
+        vector<unique_ptr<Expression>> a1_args;
+        a1_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(111u, 1u)));
+        a1_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::BLOB, ColumnBinding(111u, 3u)));
+        vector<unique_ptr<Expression>> a2_args;
+        a2_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(111u, 2u)));
+        a2_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::BLOB, ColumnBinding(111u, 3u)));
+
+        vector<unique_ptr<Expression>> agg_exprs;
+        agg_exprs.push_back(MakeAggExpr(
+            "arg_max_null", LogicalType::INTEGER, std::move(a1_args),
+            make_uniq<BoundColumnRefExpression>(LogicalType::BOOLEAN, ColumnBinding(111u, 0u))));
+        agg_exprs.push_back(MakeAggExpr(
+            "arg_max_null", LogicalType::VARCHAR, std::move(a2_args),
+            make_uniq<BoundColumnRefExpression>(LogicalType::BOOLEAN, ColumnBinding(111u, 0u))));
+        auto agg = make_uniq<LogicalAggregate>(112u, 113u, std::move(agg_exprs));
+        agg->children.push_back(std::move(inner_proj));
+
+        unique_ptr<LogicalOperator> plan(agg.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t inlined = 0u;
+        auto cse_rule = MakeInlineLogicalCseRule(&inlined);
+        const bool changed = cse_rule->Apply(*con.context, plan);
+        CHECK_TRUE(!changed && inlined == 0u,
+                   "InlineLogicalCse must refuse to inline throwing create_sort_key with only conditional agg FILTER refs");
+        VerifyLogicalPlanInvariants(*plan, "CreateSortKeyCondAggRef");
+    }
+
+    // 8d. Fail-closed throw safety: dead throwing create_sort_key(CAST(s AS BIGINT), 'ASC NULLS LAST')
+    //     slot (total_refs == 0) MUST NOT be replaced with a placeholder.
+    {
+        auto scan = MakeBaseChunkScan(*con.context, 120u,
+                                      {LogicalType::VARCHAR, LogicalType::INTEGER});
+        auto strict_cast = BoundCastExpression::AddCastToType(
+            *con.context,
+            make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR, ColumnBinding(120u, 0u)),
+            LogicalType::BIGINT, false);
+        vector<unique_ptr<Expression>> sk_args;
+        sk_args.push_back(std::move(strict_cast));
+        sk_args.push_back(make_uniq<BoundConstantExpression>(Value("ASC NULLS LAST")));
+        auto sk_call = MakeFuncExpr("create_sort_key", LogicalType::BLOB, std::move(sk_args));
+
+        vector<unique_ptr<Expression>> inner_exprs;
+        inner_exprs.push_back(std::move(sk_call));
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(120u, 1u)));
+        auto inner_proj = make_uniq<LogicalProjection>(121u, std::move(inner_exprs));
+        inner_proj->children.push_back(std::move(scan));
+
+        vector<unique_ptr<Expression>> outer_exprs;
+        outer_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(121u, 1u)));
+        unique_ptr<LogicalOperator> plan = make_uniq<LogicalProjection>(122u, std::move(outer_exprs));
+        plan->children.push_back(std::move(inner_proj));
+        plan->ResolveOperatorTypes();
+
+        uint32_t inlined = 0u;
+        auto cse_rule = MakeInlineLogicalCseRule(&inlined);
+        const bool changed = cse_rule->Apply(*con.context, plan);
+        CHECK_TRUE(!changed && inlined == 0u,
+                   "InlineLogicalCse must refuse to drop dead throwing create_sort_key slot");
+        VerifyLogicalPlanInvariants(*plan, "CreateSortKeyDeadThrowing");
+    }
+
+    // 8e. Consumer allowlist: create_sort_key referenced in child_pos==0 (value arg of arg_max_null)
+    //     or plain projection MUST NOT be inlined.
+    {
+        auto scan = MakeBaseChunkScan(*con.context, 130u,
+                                      {LogicalType::INTEGER, LogicalType::INTEGER});
+        vector<unique_ptr<Expression>> sk_args;
+        sk_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(130u, 0u)));
+        sk_args.push_back(make_uniq<BoundConstantExpression>(Value("ASC NULLS LAST")));
+        auto sk_call = MakeFuncExpr("create_sort_key", LogicalType::BIGINT, std::move(sk_args));
+
+        vector<unique_ptr<Expression>> inner_exprs;
+        inner_exprs.push_back(std::move(sk_call));
+        inner_exprs.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(130u, 1u)));
+        auto inner_proj = make_uniq<LogicalProjection>(131u, std::move(inner_exprs));
+        inner_proj->children.push_back(std::move(scan));
+
+        vector<unique_ptr<Expression>> bad_agg_args;
+        bad_agg_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(131u, 0u)));
+        bad_agg_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(131u, 1u)));
+        vector<unique_ptr<Expression>> agg_exprs;
+        agg_exprs.push_back(
+            MakeAggExpr("arg_max_null", LogicalType::BIGINT, std::move(bad_agg_args)));
+        auto agg = make_uniq<LogicalAggregate>(132u, 133u, std::move(agg_exprs));
+        agg->children.push_back(std::move(inner_proj));
+
+        unique_ptr<LogicalOperator> plan(agg.release());
+        plan->ResolveOperatorTypes();
+
+        uint32_t inlined = 0u;
+        auto cse_rule = MakeInlineLogicalCseRule(&inlined);
+        const bool changed = cse_rule->Apply(*con.context, plan);
+        CHECK_TRUE(!changed && inlined == 0u,
+                   "InlineLogicalCse must refuse to inline create_sort_key into value arg (pos 0)");
+        VerifyLogicalPlanInvariants(*plan, "CreateSortKeyBadConsumerPos");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -965,12 +1277,13 @@ int main() {
     TestCanonicalizeFuncAliasesIdempotent();
     TestExpandScalarMacrosBitExactAndNullGuard();
     TestFailClosedThrowSafetyRegressions();
+    TestInlineCseCreateSortKeyAndThrowSafety();
 
     if (g_failures != 0) {
         std::cerr << "tenzza_logical_optimizer_test FAILED (" << g_failures << " failures)"
                   << std::endl;
         return 1;
     }
-    std::cout << "tenzza_logical_optimizer_test PASSED (all 7 suites)" << std::endl;
+    std::cout << "tenzza_logical_optimizer_test PASSED (all 8 suites)" << std::endl;
     return 0;
 }

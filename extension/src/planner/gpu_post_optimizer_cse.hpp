@@ -8,6 +8,10 @@
 //      PROJECTION / AGGREGATE / FILTER / ORDER_BY / TOP_N chains whenever every consumer is a
 //      fusable scalar extractor (array_extract/list_extract/len/length/array_length/list_contains/
 //      array_has/list_position/list_first/list_last/list_aggr('first'|'last')).
+//   3. Inlines CSE-hoisted create_sort_key(k0, mod0, ...) into parent supported ordered
+//      BOUND_AGGREGATE children (arg_min/arg_max/arg_min_null/arg_max_null and aliases)
+//      so create_sort_key never remains in a child PROJECTION while preserving strict
+//      fail-closed throw safety across row-reducing operators and conditional/dead refs.
 // Strict -std=c++11 compliant.
 #pragma once
 
@@ -43,8 +47,60 @@ enum CseCandidateKind : uint8_t {
     kCseBitWrapper = 1u,          // CAST(... AS BIT) or CAST(CAST(... AS BIT) AS VARCHAR)
     kCseMd5NumberOnlyInBit = 2u,  // md5_number(...) when consumed inside CAST(... AS BIT)
     kCseStringSplitList = 3u,     // string_split / str_split / string_to_array / split
-    kCseRegexOrPathList = 4u      // regexp_extract_all / string_split_regex / regexp_split_to_array / parse_path
+    kCseRegexOrPathList = 4u,     // regexp_extract_all / string_split_regex / regexp_split_to_array / parse_path
+    kCseCreateSortKey = 5u        // create_sort_key(k0, mod0, ...) for supported ordered aggregates
 };
+
+inline bool IsValidCreateSortKeyModifier(const std::string &val) {
+    const std::string lcase = StringUtil::Replace(StringUtil::Lower(val), "_", " ");
+    const bool ok_dir =
+        StringUtil::StartsWith(lcase, "asc") || StringUtil::StartsWith(lcase, "desc");
+    const bool ok_nulls = StringUtil::EndsWith(lcase, "nulls first") ||
+                          StringUtil::EndsWith(lcase, "nulls last");
+    return ok_dir && ok_nulls;
+}
+
+inline bool IsValidCreateSortKeyExpr(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    if (CanonicalFuncName(fn) != "create_sort_key") return false;
+    if (fn.children.size() < 2u || (fn.children.size() & 1u) != 0u) return false;
+    if (fn.return_type.id() == LogicalTypeId::INVALID) return false;
+    for (size_t k = 0u; k < fn.children.size(); k += 2u) {
+        if (!fn.children[k] || !fn.children[k + 1u]) return false;
+        if (fn.children[k + 1u]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+            fn.children[k + 1u]->return_type.id() != LogicalTypeId::VARCHAR) {
+            return false;
+        }
+        const Value &mv = fn.children[k + 1u]->Cast<BoundConstantExpression>().value;
+        if (mv.IsNull() || !IsValidCreateSortKeyModifier(StringValue::Get(mv))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool IsSupportedCreateSortKeyAggConsumer(const BoundAggregateExpression &ba,
+                                                size_t child_pos) {
+    if (child_pos != 1u || ba.children.size() != 2u || !ba.children[0] || !ba.children[1]) {
+        return false;
+    }
+    if (ba.order_bys && !ba.order_bys->orders.empty()) {
+        return false;
+    }
+    const std::string lname = CanonicalFuncName(ba);
+    return lname == "arg_min" || lname == "argmin" || lname == "min_by" ||
+           lname == "arg_max" || lname == "argmax" || lname == "max_by" ||
+           lname == "arg_min_null" || lname == "arg_max_null";
+}
+
+inline unique_ptr<Expression> MakeCseDeadSlotReplacement(CseCandidateKind kind,
+                                                         const LogicalType &slot_type) {
+    if (kind == kCseCreateSortKey && slot_type.id() != LogicalTypeId::INVALID) {
+        return make_uniq<BoundConstantExpression>(Value(slot_type));
+    }
+    return make_uniq<BoundConstantExpression>(Value::INTEGER(0));
+}
 
 inline bool IsConstFirstOrLastStr(const Expression &expr) {
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
@@ -276,7 +332,12 @@ inline CseCandidateKind ClassifyCseInnerExpr(const Expression &expr) {
         return kCseMd5NumberOnlyInBit;
     }
 
-    // 4. LIST(VARCHAR) producers fusable without materializing LIST
+    // 4. create_sort_key(k0, mod0, ...) -> BIGINT/BLOB/... consumed by supported aggregates
+    if (IsValidCreateSortKeyExpr(expr)) {
+        return kCseCreateSortKey;
+    }
+
+    // 5. LIST(VARCHAR) producers fusable without materializing LIST
     if (fn.return_type.id() != LogicalTypeId::LIST) return kCseNone;
     if ((lname == "string_split" || lname == "str_split" || lname == "string_to_array" ||
          lname == "split") &&
@@ -367,12 +428,14 @@ struct SlotConsumerAnalysis {
     uint32_t unconditional_refs;
     uint32_t bit_cast_refs;
     bool all_fusable_list_consumers;
+    bool all_create_sort_key_agg_consumers;
     bool any_unsafe_depth;
     SlotConsumerAnalysis()
         : total_refs(0u),
           unconditional_refs(0u),
           bit_cast_refs(0u),
           all_fusable_list_consumers(true),
+          all_create_sort_key_agg_consumers(true),
           any_unsafe_depth(false) {}
 };
 
@@ -404,6 +467,15 @@ inline void AnalyzeSlotConsumersInExpr(const Expression &expr, idx_t inner_tbl, 
                         parent->Cast<BoundFunctionExpression>(), kind);
                 }
                 if (!fusable) out.all_fusable_list_consumers = false;
+            }
+            if (kind == kCseCreateSortKey) {
+                bool valid_agg_consumer = false;
+                if (parent != nullptr &&
+                    parent->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+                    valid_agg_consumer = IsSupportedCreateSortKeyAggConsumer(
+                        parent->Cast<BoundAggregateExpression>(), child_pos);
+                }
+                if (!valid_agg_consumer) out.all_create_sort_key_agg_consumers = false;
             }
         }
         return;
@@ -636,6 +708,18 @@ inline bool IsInfallibleRegexOrPathConfigForCse(const Expression &expr) {
 inline bool CseInnerExprMayThrow(const Expression &expr, CseCandidateKind kind) {
     if (kind == kCseBitWrapper) {
         return ExprMayThrowForCse(expr);
+    }
+    if (kind == kCseCreateSortKey) {
+        if (!IsValidCreateSortKeyExpr(expr)) {
+            return true;
+        }
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        for (size_t k = 0u; k < fn.children.size(); k += 2u) {
+            if (!fn.children[k] || ExprMayThrowForCse(*fn.children[k])) {
+                return true;
+            }
+        }
+        return false;
     }
     bool child_may_throw = false;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
@@ -974,6 +1058,12 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
                 only_in_bit = true;
                 replace_slot_with_zero = (analysis.bit_cast_refs == analysis.total_refs);
             }
+        } else if (kind == kCseCreateSortKey) {
+            if ((analysis.total_refs > 0u || !inner_may_throw) &&
+                analysis.all_create_sort_key_agg_consumers) {
+                do_inline = true;
+                replace_slot_with_zero = true;
+            }
         } else {
             if (analysis.total_refs > 0u && analysis.all_fusable_list_consumers) {
                 do_inline = true;
@@ -985,6 +1075,7 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
             continue;
         }
 
+        const LogicalType orig_slot_type = inner.expressions[s]->return_type;
         unique_ptr<Expression> orig_expr_copy = inner.expressions[s]->Copy();
         bool any_hop_rewritten = false;
         for (size_t hi = 0u; hi < chain.size(); ++hi) {
@@ -1030,13 +1121,13 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
         }
 
         if (replace_slot_with_zero) {
-            inner.expressions[s] = make_uniq<BoundConstantExpression>(Value::INTEGER(0));
+            inner.expressions[s] = MakeCseDeadSlotReplacement(kind, orig_slot_type);
             for (size_t hi = 0u; hi < chain.size(); ++hi) {
                 if (chain[hi].op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
                     LogicalProjection &proj = chain[hi].op->Cast<LogicalProjection>();
                     for (size_t fi = 0u; fi < chain[hi].fwd_slots.size(); ++fi) {
                         proj.expressions[chain[hi].fwd_slots[fi]] =
-                            make_uniq<BoundConstantExpression>(Value::INTEGER(0));
+                            MakeCseDeadSlotReplacement(kind, orig_slot_type);
                     }
                 }
             }
