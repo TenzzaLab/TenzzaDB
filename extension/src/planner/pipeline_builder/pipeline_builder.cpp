@@ -501,8 +501,144 @@ struct BuildState {
     }
 };
 
-std::string FormatStageDescription(const GpuPipelineStage &stage) {
+enum class StageScanSourceKind : uint8_t {
+    NONE = 0,
+    RESIDENT_STORE = 1,
+    DIRECT_LAKEHOUSE = 2,
+    DUCKDB_MVCC_STREAM = 3,
+    CHUNK_GET = 4,
+    EXPRESSION_GET = 5,
+    DUMMY_OR_EMPTY = 6
+};
+
+struct StageScanSourceDesc {
+    StageScanSourceKind kind;
+    std::vector<idx_t> projected_col_indices;
+    uint32_t pushed_filter_count;
+    bool streaming_morsel_mode;
+    uint64_t initial_morsel_rows;
+    bool allow_sip_bloom;
+
+    StageScanSourceDesc()
+        : kind(StageScanSourceKind::NONE),
+          pushed_filter_count(0u),
+          streaming_morsel_mode(false),
+          initial_morsel_rows(0ULL),
+          allow_sip_bloom(false) {}
+};
+
+const char *StageScanSourceKindLabel(StageScanSourceKind k) {
+    switch (k) {
+    case StageScanSourceKind::RESIDENT_STORE:
+        return "RESIDENT_STORE";
+    case StageScanSourceKind::DIRECT_LAKEHOUSE:
+        return "DIRECT_LAKEHOUSE";
+    case StageScanSourceKind::DUCKDB_MVCC_STREAM:
+        return "DUCKDB_MVCC_STREAM";
+    case StageScanSourceKind::CHUNK_GET:
+        return "CHUNK_GET";
+    case StageScanSourceKind::EXPRESSION_GET:
+        return "EXPRESSION_GET";
+    case StageScanSourceKind::DUMMY_OR_EMPTY:
+        return "DUMMY_OR_EMPTY";
+    default:
+        return "NONE";
+    }
+}
+
+bool PopulateStageScanSourceDesc(const GpuPipelineStage &stage,
+                                 const PipelineBuildSelectionHints *hints_opt,
+                                 ExecutionTier exec_tier,
+                                 StageScanSourceDesc &out) {
+    out = StageScanSourceDesc();
+    if (stage.nodes.empty() || stage.nodes[0] == nullptr) {
+        return false;
+    }
+    const ExecNode &leaf = *stage.nodes[0];
+    switch (leaf.kind) {
+    case ExecNodeKind::SEQ_SCAN:
+        if (leaf.phys_plan.scan_strategy == ScanStrategy::DuckDbResidentCompressed ||
+            leaf.phys_plan.scan_strategy == ScanStrategy::TzdbNativeCpuOrGpu) {
+            out.kind = StageScanSourceKind::RESIDENT_STORE;
+        } else {
+            out.kind = StageScanSourceKind::DUCKDB_MVCC_STREAM;
+        }
+        break;
+    case ExecNodeKind::DIRECT_STORAGE_SCAN:
+        out.kind = StageScanSourceKind::DIRECT_LAKEHOUSE;
+        break;
+    case ExecNodeKind::CHUNK_GET:
+        out.kind = StageScanSourceKind::CHUNK_GET;
+        break;
+    case ExecNodeKind::EXPRESSION_GET:
+        out.kind = StageScanSourceKind::EXPRESSION_GET;
+        break;
+    case ExecNodeKind::DUMMY_SCAN:
+    case ExecNodeKind::EMPTY_RESULT:
+        out.kind = StageScanSourceKind::DUMMY_OR_EMPTY;
+        break;
+    default:
+        return false;
+    }
+
+    const vector<ColumnIndex> &cids = (leaf.kind == ExecNodeKind::DIRECT_STORAGE_SCAN)
+                                          ? leaf.direct_storage.column_ids
+                                          : leaf.column_ids;
+    const vector<idx_t> &pids = (leaf.kind == ExecNodeKind::DIRECT_STORAGE_SCAN)
+                                    ? leaf.direct_storage.projection_ids
+                                    : leaf.projection_ids;
+    if (!pids.empty()) {
+        out.projected_col_indices.reserve(pids.size());
+        for (size_t i = 0u; i < pids.size(); ++i) {
+            if (pids[i] < cids.size()) {
+                out.projected_col_indices.push_back(cids[pids[i]].GetPrimaryIndex());
+            }
+        }
+    } else {
+        out.projected_col_indices.reserve(cids.size());
+        for (size_t i = 0u; i < cids.size(); ++i) {
+            out.projected_col_indices.push_back(cids[i].GetPrimaryIndex());
+        }
+    }
+
+    uint32_t filter_cnt = 0u;
+    if (leaf.kind == ExecNodeKind::DIRECT_STORAGE_SCAN && leaf.direct_storage.table_filters) {
+        filter_cnt += static_cast<uint32_t>(leaf.direct_storage.table_filters->filters.size());
+    } else if (leaf.table_filters) {
+        filter_cnt += static_cast<uint32_t>(leaf.table_filters->filters.size());
+    }
+    filter_cnt += static_cast<uint32_t>(leaf.expressions.size());
+    for (size_t i = 1u; i < stage.nodes.size(); ++i) {
+        if (stage.nodes[i] != nullptr && stage.nodes[i]->kind == ExecNodeKind::FILTER) {
+            filter_cnt += static_cast<uint32_t>(stage.nodes[i]->expressions.size());
+        }
+    }
+    out.pushed_filter_count = filter_cnt;
+
+    const bool plan_streaming =
+        leaf.phys_plan.use_morsel_streaming ||
+        (hints_opt != nullptr && hints_opt->use_morsel_streaming);
+    out.streaming_morsel_mode =
+        plan_streaming && (out.kind == StageScanSourceKind::RESIDENT_STORE ||
+                           out.kind == StageScanSourceKind::DIRECT_LAKEHOUSE ||
+                           out.kind == StageScanSourceKind::DUCKDB_MVCC_STREAM);
+    if (leaf.phys_plan.initial_morsel_rows > 0ULL) {
+        out.initial_morsel_rows = leaf.phys_plan.initial_morsel_rows;
+    } else if (hints_opt != nullptr && hints_opt->recommended_initial_morsel_rows > 0ULL) {
+        out.initial_morsel_rows = hints_opt->recommended_initial_morsel_rows;
+    } else {
+        out.initial_morsel_rows = stage.estimated_rows;
+    }
+    out.allow_sip_bloom =
+        (exec_tier == ExecutionTier::Tier2Spec) &&
+        (leaf.phys_plan.use_sip_bloom || leaf.opt_prefer_sip_pushdown);
+    return true;
+}
+
+std::string FormatStageDescription(const GpuPipelineStage &stage,
+                                   const StageScanSourceDesc *scan_desc_opt) {
     std::string desc;
+    desc.reserve(96u);
     for (size_t i = 0u; i < stage.nodes.size(); ++i) {
         if (stage.nodes[i] == nullptr) {
             continue;
@@ -512,7 +648,24 @@ std::string FormatStageDescription(const GpuPipelineStage &stage) {
         }
         desc += ExecKindLabel(stage.nodes[i]->kind);
     }
-    return desc.empty() ? std::string("STAGE") : desc;
+    if (desc.empty()) {
+        desc = "STAGE";
+    }
+    if (scan_desc_opt != nullptr && scan_desc_opt->kind != StageScanSourceKind::NONE) {
+        desc += "[src=";
+        desc += StageScanSourceKindLabel(scan_desc_opt->kind);
+        desc += ",morsel=";
+        desc += scan_desc_opt->streaming_morsel_mode ? "StreamingRowGroup" : "WholeResident";
+        if (scan_desc_opt->initial_morsel_rows > 0ULL) {
+            desc += "(" + std::to_string(scan_desc_opt->initial_morsel_rows) + ")";
+        }
+        desc += ",cols=" + std::to_string(scan_desc_opt->projected_col_indices.size());
+        desc += ",filters=" + std::to_string(scan_desc_opt->pushed_filter_count);
+        desc += ",sip=";
+        desc += scan_desc_opt->allow_sip_bloom ? "1" : "0";
+        desc += "]";
+    }
+    return desc;
 }
 
 } // namespace
@@ -588,12 +741,23 @@ bool BuildGpuPipelineGraph(const ExecNode &root,
         }
     }
 
-    for (size_t i = 0u; i < out_graph.stages.size(); ++i) {
-        out_graph.stages[i].description = FormatStageDescription(out_graph.stages[i]);
-    }
-
     out_graph.execution_tier = (hints_opt != nullptr) ? hints_opt->execution_tier
                                                       : root.phys_plan.execution_tier;
+
+    for (size_t i = 0u; i < out_graph.stages.size(); ++i) {
+        StageScanSourceDesc scan_desc;
+        const bool has_scan = PopulateStageScanSourceDesc(
+            out_graph.stages[i], hints_opt, out_graph.execution_tier, scan_desc);
+        if (has_scan) {
+            out_graph.stages[i].supports_morsel_streaming =
+                out_graph.stages[i].supports_morsel_streaming || scan_desc.streaming_morsel_mode;
+            out_graph.stages[i].description =
+                FormatStageDescription(out_graph.stages[i], &scan_desc);
+        } else {
+            out_graph.stages[i].description =
+                FormatStageDescription(out_graph.stages[i], nullptr);
+        }
+    }
     out_graph.total_estimated_vram_bytes =
         (hints_opt != nullptr && hints_opt->total_working_set_bytes > 0ULL)
             ? hints_opt->total_working_set_bytes

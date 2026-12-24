@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# Phase 2 Slice S-4B2: Modular 4-subdir planner (admission, translators,
-# expr_compiler, pipeline_builder) + Strangler Fig pipeline executor & AQE runtime.
+# Phase 2 Slices S-4B2 + S-4C2: Modular 4-subdir planner (admission, translators,
+# expr_compiler, pipeline_builder) + Strangler Fig pipeline executor, AQE runtime,
+# and unified push-based GpuScanSource operator.
 
 list(
   APPEND
@@ -10,4 +11,5 @@ list(
   src/planner/expr_compiler/expr_compiler.cpp
   src/planner/pipeline_builder/pipeline_builder.cpp
   src/executor/aqe_runtime.cpp
+  src/executor/operators/scan_source.cpp
   src/executor/pipeline_executor.cpp)
