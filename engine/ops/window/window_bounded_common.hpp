@@ -1509,12 +1509,12 @@ inline int32_t ComputeDuckDbPartTreeOffsetsHost(
     const size_t bin_bytes = detail::AlignUpTreeOff(static_cast<size_t>(num_bins) * sizeof(uint32_t));
     const size_t tmp_total = 6u * arr_bytes + bin_bytes + cub_bytes;
 
-    if (!out_buf.Alloc(static_cast<uint64_t>(num_parts) * sizeof(uint32_t), device_id, stream)) {
+    tenzza::runtime::StreamScopedDeviceBuf res_buf(device_id, stream);
+    if (!res_buf.Alloc(static_cast<uint64_t>(num_parts) * sizeof(uint32_t), device_id, stream)) {
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
     tenzza::runtime::StreamScopedDeviceBuf tmp_buf(device_id, stream);
     if (!tmp_buf.Alloc(static_cast<uint64_t>(tmp_total), device_id, stream)) {
-        out_buf.Reset();
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
 
@@ -1552,8 +1552,9 @@ inline int32_t ComputeDuckDbPartTreeOffsetsHost(
     }
 
     detail::ScatterPartTreeOffsetsKernel<0><<<grid_p, kBlockThreads, 0, stream>>>(
-        d_bins_out, d_pids_out, d_pref, d_bin_first, num_parts, out_buf.As<uint32_t>());
+        d_bins_out, d_pids_out, d_pref, d_bin_first, num_parts, res_buf.As<uint32_t>());
     if (detail::HipFailTreeOff(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    out_buf = std::move(res_buf);
     return TENZZA_WIN_OK;
 }
 

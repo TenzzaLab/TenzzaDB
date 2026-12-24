@@ -1977,35 +1977,7 @@ void AnnotateExecTreeRecursive(ExecNode &node,
 }
 
 bool ExprMayThrowForProjCollapse(const Expression &expr) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
-        if (!bc.try_cast && bc.child && bc.return_type != bc.child->return_type) {
-            if (bc.CanThrow()) {
-                return true;
-            }
-        }
-        return bc.child && ExprMayThrowForProjCollapse(*bc.child);
-    }
-    if (expr.CanThrow()) {
-        return true;
-    }
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-        const std::string lname =
-            StringUtil::Lower(expr.Cast<BoundFunctionExpression>().function.name);
-        if (lname == "/" || lname == "//" || lname == "%" || lname == "div" || lname == "mod" ||
-            lname == "fdiv" || lname == "fmod" || lname == "pow" || lname == "power" ||
-            lname == "sqrt" || lname == "ln" || lname == "log" || lname == "log2" ||
-            lname == "log10" || lname == "error" || lname == "strptime") {
-            return true;
-        }
-    }
-    bool risky = false;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        if (!risky && ExprMayThrowForProjCollapse(child)) {
-            risky = true;
-        }
-    });
-    return risky;
+    return gpu_cse_detail::ExprMayThrowForCse(expr);
 }
 
 bool IsTrivialZeroCostProjExpr(const Expression &expr) {
@@ -2047,7 +2019,8 @@ bool AnalyzeOuterProjRefsToInner(const Expression &expr, idx_t inner_tbl_idx,
         cls == ExpressionClass::BOUND_CONJUNCTION ||
         (cls == ExpressionClass::BOUND_OPERATOR &&
          (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE ||
-          expr.GetExpressionType() == ExpressionType::OPERATOR_NULLIF));
+          expr.GetExpressionType() == ExpressionType::OPERATOR_NULLIF ||
+          expr.GetExpressionType() == ExpressionType::OPERATOR_TRY));
     bool ok = true;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
         if (ok && !AnalyzeOuterProjRefsToInner(child, inner_tbl_idx, inner_exprs, child_cond,
@@ -2247,7 +2220,8 @@ void CollapseTrivialStackedProjections(unique_ptr<LogicalOperator> &op, uint32_t
                 }
                 if (!allow_dup &&
                     inner.expressions[s]->GetExpressionClass() == ExpressionClass::BOUND_CAST &&
-                    inner.expressions[s]->return_type.id() == LogicalTypeId::VARCHAR) {
+                    inner.expressions[s]->return_type.id() == LogicalTypeId::VARCHAR &&
+                    !ExprMayThrowForProjCollapse(*inner.expressions[s])) {
                     const BoundCastExpression &cv =
                         inner.expressions[s]->Cast<BoundCastExpression>();
                     if (!cv.try_cast && cv.child &&

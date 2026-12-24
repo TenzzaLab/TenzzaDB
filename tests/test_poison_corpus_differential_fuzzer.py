@@ -1129,6 +1129,24 @@ class TestFloatPoisonMatrix:
                           MIN(f) OVER (), MAX(f) OVER (), SUM(f) OVER (), AVG(f) OVER ()
                    FROM float_global_neg ORDER BY id LIMIT 32""",
             ),
+            (
+                "small_bounded_rows_2_prec_2_foll_signed_zero",
+                """SELECT id,
+                          MIN(d) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING),
+                          MAX(d) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING),
+                          MIN(f) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING),
+                          MAX(f) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+                   FROM win_seg_tree WHERE part_id < 999 ORDER BY id""",
+            ),
+            (
+                "small_n_le_16_partitioned_running_signed_zero",
+                """SELECT id,
+                          MIN(d) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                          MAX(d) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                          MIN(f) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                          MAX(f) OVER (PARTITION BY part_id ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+                   FROM (SELECT * FROM win_seg_tree WHERE n_len = 16 AND dir = 0) sub ORDER BY id""",
+            ),
         ]
         _run_gpu_batch(fdb, fdb, queries, disable_spec=disable_spec, layout_tag="float_win", monkeypatch=monkeypatch)
 
@@ -1461,6 +1479,150 @@ class TestPlanStructurePoison:
                 (f"{tbl}_self_join", f"SELECT COUNT(*), MIN(a.d), MAX(b.d) FROM {tbl} a LEFT JOIN {tbl} b ON a.id = b.id"),
             ])
         _run_gpu_batch(pdb, pdb, queries, disable_spec=disable_spec, layout_tag="plan_deg", monkeypatch=monkeypatch)
+
+    def test_cse_exception_parity_and_agg_filter_list_allowlist(
+        self, poison_dbs: dict[str, Any], disable_spec: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdb = poison_dbs["plan"]
+        # P0 Case A & B: dead/conditional throwing BIT wrapper + throwing split/regex across FILTER/LIMIT/TOP_N.
+        err_cases = [
+            (
+                "p0_cond_dead_bit_wrapper_throws",
+                """SELECT 1, CASE WHEN id < 0 THEN CAST(b AS VARCHAR) ELSE 'ok' END
+                   FROM (SELECT id, CAST(CAST(csv_s AS UHUGEINT) AS BIT) AS b FROM plan_wide) x""",
+            ),
+            (
+                "p0_split_throwing_child_across_filter",
+                """SELECT id, sp[1], len(sp)
+                   FROM (SELECT id, string_split(CAST(CASE WHEN id = 0 THEN '42' ELSE csv_s END AS INTEGER)::VARCHAR, ',') AS sp
+                         FROM plan_wide OFFSET 0) x
+                   WHERE id = 0""",
+            ),
+            (
+                "p0_split_throwing_child_across_limit1",
+                """SELECT id, sp[1], len(sp)
+                   FROM (SELECT id, string_split(CAST(CASE WHEN id = 0 THEN '42' ELSE csv_s END AS INTEGER)::VARCHAR, ',') AS sp
+                         FROM plan_wide OFFSET 0) x
+                   LIMIT 1""",
+            ),
+            (
+                "p0_split_throwing_child_across_topn",
+                """SELECT id, sp[1], len(sp)
+                   FROM (SELECT id, string_split(CAST(CASE WHEN id = 0 THEN '42' ELSE csv_s END AS INTEGER)::VARCHAR, ',') AS sp
+                         FROM plan_wide OFFSET 0) x
+                   ORDER BY id ASC LIMIT 1""",
+            ),
+            (
+                "p0_regex_oob_group_across_filter",
+                """SELECT id, m[1], len(m)
+                   FROM (SELECT id, regexp_extract_all(CASE WHEN id = 0 THEN 'no_digits' ELSE csv_s END, '[0-9]+', 5) AS m
+                         FROM plan_wide OFFSET 0) x
+                   WHERE id = 0""",
+            ),
+            (
+                "p0_date_to_ts_overflow_split_filter",
+                """SELECT id, sp[1], len(sp)
+                   FROM (SELECT id, string_split(CAST(CAST(CASE WHEN id = 0 THEN DATE '2024-01-01' ELSE DATE '500000-01-01' END AS TIMESTAMP) AS VARCHAR), '-') AS sp
+                         FROM plan_wide OFFSET 0) x
+                   WHERE id = 0""",
+            ),
+            (
+                "p0_date_to_ts_overflow_split_case_plain",
+                """SELECT id, CASE WHEN id < 0 THEN sp[1] ELSE 'ok' END
+                   FROM (SELECT id, string_split(CAST(CAST(CASE WHEN id = 0 THEN DATE '2024-01-01' ELSE DATE '500000-01-01' END AS TIMESTAMP) AS VARCHAR), '-') AS sp
+                         FROM plan_wide) x""",
+            ),
+            (
+                "p0_to_base_neg_split_filter",
+                """SELECT id, sp[1], len(sp)
+                   FROM (SELECT id, string_split(to_base(CASE WHEN id = 0 THEN 10 ELSE -1 END, 16), '-') AS sp
+                         FROM plan_wide OFFSET 0) x
+                   WHERE id = 0""",
+            ),
+            (
+                "p0_to_base_neg_split_case_plain",
+                """SELECT id, CASE WHEN id < 0 THEN sp[1] ELSE 'ok' END
+                   FROM (SELECT id, string_split(to_base(CASE WHEN id = 0 THEN 10 ELSE -1 END, 16), '-') AS sp
+                         FROM plan_wide) x""",
+            ),
+            (
+                "p0_to_base_neg_md5_bit_case_plain",
+                """SELECT id, CASE WHEN id < 0 THEN CAST(b AS VARCHAR) ELSE 'ok' END
+                   FROM (SELECT id, CAST(md5_number(to_base(CASE WHEN id = 0 THEN 10 ELSE -1 END, 16)) AS BIT) AS b
+                         FROM plan_wide) x""",
+            ),
+            (
+                "p0_to_base_neg_md5_bit_filter",
+                """SELECT id, CAST(b AS VARCHAR)
+                   FROM (SELECT id, CAST(md5_number(to_base(CASE WHEN id = 0 THEN 10 ELSE -1 END, 16)) AS BIT) AS b
+                         FROM plan_wide OFFSET 0) x
+                   WHERE id = 0""",
+            ),
+            (
+                "p0_substring_oob_split_filter",
+                """SELECT id, sp[1], len(sp)
+                   FROM (SELECT id, string_split(substring(csv_s, CASE WHEN id = 0 THEN 1::BIGINT ELSE 5000000000::BIGINT END, 1), ',') AS sp
+                         FROM plan_wide OFFSET 0) x
+                   WHERE id = 0""",
+            ),
+        ]
+        _run_error_parity(pdb, pdb, err_cases, disable_spec=disable_spec, layout_tag="plan_cse_err", monkeypatch=monkeypatch, require_native=False)
+
+        # P0 Case A (total_refs == 0 dead slot when unused_columns is disabled): must still throw ConversionException.
+        dead_sql = "SELECT 1 FROM (SELECT CAST(CAST(csv_s AS UHUGEINT) AS BIT) AS b FROM plan_wide) x"
+        if disable_spec:
+            monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        else:
+            monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+        for is_gpu in (False, True):
+            con = (
+                tenzza.connect(str(pdb), read_only=True, mode="auto", device=_GPU_DEVICE, require_native=False, cpu_threads=2)
+                if is_gpu else duckdb.connect(str(pdb), read_only=True, config={"threads": "2"})
+            )
+            try:
+                con.execute("SET disabled_optimizers = 'unused_columns'")
+                if is_gpu and disable_spec:
+                    con.execute("SET tenzza_disable_specializations = true")
+                with pytest.raises(duckdb.ConversionException):
+                    con.execute(dead_sql).fetchall()
+            finally:
+                con.close()
+
+        # P1-1: supported list_first/list_last/list_aggr/list_contains/list_position execute on GPU with hsr == 0.
+        gpu_filter_queries = [
+            (
+                "agg_filter_list_first_last_aggr_contains_pos_gpu",
+                """SELECT COUNT(*) FILTER (WHERE list_first(string_split(csv_s, ',')) = 'tok0'),
+                          COUNT(*) FILTER (WHERE list_last(string_split(csv_s, ',')) = 'n0'),
+                          COUNT(*) FILTER (WHERE list_aggr(string_split(csv_s, ','), 'first') = 'tok0'),
+                          COUNT(*) FILTER (WHERE list_contains(string_split(csv_s, ','), 'mid0')),
+                          COUNT(*) FILTER (WHERE list_position(string_split(csv_s, ','), 'mid0') = 2),
+                          COUNT(*) FILTER (WHERE list_first(parse_path(csv_s)) = 'tok0,mid0,n0'),
+                          COUNT(*) FILTER (WHERE len(regexp_extract_all(csv_s, '[0-9]+')) >= 2)
+                   FROM plan_wide""",
+            ),
+        ]
+        _run_gpu_batch(pdb, pdb, gpu_filter_queries, disable_spec=disable_spec, layout_tag="plan_list_flt", monkeypatch=monkeypatch)
+
+        # P1-1: unsupported list consumers over non-split producers or list_slice must match DuckDB with hsr == 0.
+        fallback_queries = [
+            ("agg_filter_list_contains_parse_path", "SELECT COUNT(*) FILTER (WHERE list_contains(parse_path(csv_s), 'tok0,mid0,n0')) FROM plan_wide"),
+            ("agg_filter_list_slice_eq", "SELECT COUNT(*) FILTER (WHERE list_slice(string_split(csv_s, ','), 1, 2) = ['tok0', 'mid0']) FROM plan_wide"),
+            ("agg_filter_list_slice_extract", "SELECT COUNT(*) FILTER (WHERE list_slice(string_split(csv_s, ','), 1, 2)[1] = 'tok0') FROM plan_wide"),
+        ]
+        expected_fb = {qname: _cpu_query_cached(pdb, sql, "UTC") for qname, sql in fallback_queries}
+        con = tenzza.connect(str(pdb), read_only=True, mode="auto", device=_GPU_DEVICE, require_native=False, cpu_threads=2)
+        try:
+            if disable_spec:
+                con.execute("SET tenzza_disable_specializations = true")
+            for qname, sql in fallback_queries:
+                expected = expected_fb[qname]
+                actual = con.execute(sql).fetchall()
+                st = read_status(con)
+                _assert_rows_equal(actual, expected, f"[plan_list_fb|DS={int(disable_spec)}] {qname}")
+                assert _extract_host_scalar_rows(st) == 0, f"{qname} leaked host_scalar_rows: {st}"
+        finally:
+            con.close()
 
 
 _DS1_SUBPROC_AUDIT = r"""

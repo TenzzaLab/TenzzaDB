@@ -14,6 +14,8 @@
 #include "planner/func_alias_canonical.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/bound_result_modifier.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -25,8 +27,10 @@
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
+#include "re2/re2.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -63,6 +67,173 @@ inline bool ExprSafeForCseInline(const Expression &expr) {
         if (ok && !ExprSafeForCseInline(child)) ok = false;
     });
     return ok;
+}
+
+// Conservative infallible-cast check used by ExprMayThrowForCse.
+inline bool IsInfallibleCastForCse(const LogicalType &src, const LogicalType &dst) {
+    if (src == dst || src.id() == LogicalTypeId::SQLNULL) {
+        return true;
+    }
+    const LogicalTypeId s = src.id();
+    const LogicalTypeId d = dst.id();
+    // UHUGEINT -> BIT and BIT -> VARCHAR (used by md5_number_lower/upper macros) never throw.
+    if (d == LogicalTypeId::BIT && s == LogicalTypeId::UHUGEINT) {
+        return true;
+    }
+    if (d == LogicalTypeId::VARCHAR) {
+        switch (s) {
+        case LogicalTypeId::BOOLEAN:
+        case LogicalTypeId::TINYINT:
+        case LogicalTypeId::SMALLINT:
+        case LogicalTypeId::INTEGER:
+        case LogicalTypeId::BIGINT:
+        case LogicalTypeId::HUGEINT:
+        case LogicalTypeId::UTINYINT:
+        case LogicalTypeId::USMALLINT:
+        case LogicalTypeId::UINTEGER:
+        case LogicalTypeId::UBIGINT:
+        case LogicalTypeId::UHUGEINT:
+        case LogicalTypeId::FLOAT:
+        case LogicalTypeId::DOUBLE:
+        case LogicalTypeId::DECIMAL:
+        case LogicalTypeId::DATE:
+        case LogicalTypeId::TIME:
+        case LogicalTypeId::TIMESTAMP:
+        case LogicalTypeId::TIMESTAMP_SEC:
+        case LogicalTypeId::TIMESTAMP_MS:
+        case LogicalTypeId::TIMESTAMP_NS:
+        case LogicalTypeId::TIMESTAMP_TZ:
+        case LogicalTypeId::INTERVAL:
+        case LogicalTypeId::UUID:
+        case LogicalTypeId::BIT:
+            return true;
+        default:
+            return false;
+        }
+    }
+    if (d == LogicalTypeId::DOUBLE) {
+        return s == LogicalTypeId::FLOAT || s == LogicalTypeId::TINYINT ||
+               s == LogicalTypeId::SMALLINT || s == LogicalTypeId::INTEGER ||
+               s == LogicalTypeId::BIGINT || s == LogicalTypeId::UTINYINT ||
+               s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER ||
+               s == LogicalTypeId::UBIGINT;
+    }
+    if (d == LogicalTypeId::HUGEINT) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+               s == LogicalTypeId::INTEGER || s == LogicalTypeId::BIGINT ||
+               s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT ||
+               s == LogicalTypeId::UINTEGER || s == LogicalTypeId::UBIGINT;
+    }
+    if (d == LogicalTypeId::UHUGEINT) {
+        return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT ||
+               s == LogicalTypeId::UINTEGER || s == LogicalTypeId::UBIGINT;
+    }
+    if (d == LogicalTypeId::BIGINT) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+               s == LogicalTypeId::INTEGER || s == LogicalTypeId::UTINYINT ||
+               s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER;
+    }
+    if (d == LogicalTypeId::INTEGER) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+               s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
+    }
+    if (d == LogicalTypeId::SMALLINT) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::UTINYINT;
+    }
+    if (d == LogicalTypeId::UBIGINT) {
+        return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT ||
+               s == LogicalTypeId::UINTEGER;
+    }
+    if (d == LogicalTypeId::UINTEGER) {
+        return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
+    }
+    if (d == LogicalTypeId::USMALLINT) {
+        return s == LogicalTypeId::UTINYINT;
+    }
+    return false;
+}
+
+// Strict fail-closed allowlist of audited genuinely infallible scalar functions for CSE hoisting.
+inline bool IsInfallibleFuncForCse(const BoundFunctionExpression &fn) {
+    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
+    if (lname == "md5" || lname == "md5_number" || lname == "md5_number_lower" ||
+        lname == "md5_number_upper" || lname == "sha256" || lname == "string_split" ||
+        lname == "str_split" || lname == "string_to_array" || lname == "split" ||
+        lname == "lower" || lname == "upper" || lname == "trim" || lname == "ltrim" ||
+        lname == "rtrim" || lname == "concat" || lname == "concat_ws" || lname == "||" ||
+        lname == "replace" || lname == "reverse" || lname == "prefix" || lname == "suffix" ||
+        lname == "contains" || lname == "strpos" || lname == "ascii" || lname == "unicode" ||
+        lname == "strlen" || lname == "octet_length" || lname == "bit_length") {
+        return true;
+    }
+    if (lname == "length" && fn.children.size() == 1u && fn.children[0]) {
+        const LogicalTypeId arg_id = fn.children[0]->return_type.id();
+        return arg_id == LogicalTypeId::VARCHAR || arg_id == LogicalTypeId::BLOB ||
+               arg_id == LogicalTypeId::BIT;
+    }
+    return false;
+}
+
+// Strict fail-closed SQL runtime-exception detector for CSE hoisting & dead-slot elimination.
+// Any unlisted BOUND_FUNCTION or unhandled ExpressionClass conservatively returns true.
+inline bool ExprMayThrowForCse(const Expression &expr) {
+    switch (expr.GetExpressionClass()) {
+    case ExpressionClass::BOUND_COLUMN_REF:
+    case ExpressionClass::BOUND_CONSTANT:
+        return false;
+    case ExpressionClass::BOUND_OPERATOR: {
+        const ExpressionType et = expr.GetExpressionType();
+        if (et == ExpressionType::OPERATOR_TRY) {
+            return false;
+        }
+        if (et != ExpressionType::OPERATOR_NOT && et != ExpressionType::OPERATOR_IS_NULL &&
+            et != ExpressionType::OPERATOR_IS_NOT_NULL &&
+            et != ExpressionType::OPERATOR_COALESCE && et != ExpressionType::OPERATOR_NULLIF &&
+            et != ExpressionType::COMPARE_IN && et != ExpressionType::COMPARE_NOT_IN) {
+            return true;
+        }
+        if (expr.CanThrow()) {
+            return true;
+        }
+        break;
+    }
+    case ExpressionClass::BOUND_CAST: {
+        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
+        if (!bc.child) {
+            return true;
+        }
+        if (!bc.try_cast && !IsInfallibleCastForCse(bc.child->return_type, bc.return_type)) {
+            return true;
+        }
+        return ExprMayThrowForCse(*bc.child);
+    }
+    case ExpressionClass::BOUND_CONJUNCTION:
+    case ExpressionClass::BOUND_COMPARISON:
+    case ExpressionClass::BOUND_CASE:
+    case ExpressionClass::BOUND_BETWEEN:
+        if (expr.CanThrow()) {
+            return true;
+        }
+        break;
+    case ExpressionClass::BOUND_FUNCTION: {
+        if (expr.CanThrow()) {
+            return true;
+        }
+        if (!IsInfallibleFuncForCse(expr.Cast<BoundFunctionExpression>())) {
+            return true;
+        }
+        break;
+    }
+    default:
+        return true;
+    }
+    bool risky = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!risky && ExprMayThrowForCse(child)) {
+            risky = true;
+        }
+    });
+    return risky;
 }
 
 inline CseCandidateKind ClassifyCseInnerExpr(const Expression &expr) {
@@ -193,11 +364,13 @@ inline bool IsBindingRefToSlot(const Expression &e, idx_t tbl_idx, idx_t col_idx
 
 struct SlotConsumerAnalysis {
     uint32_t total_refs;
+    uint32_t unconditional_refs;
     uint32_t bit_cast_refs;
     bool all_fusable_list_consumers;
     bool any_unsafe_depth;
     SlotConsumerAnalysis()
         : total_refs(0u),
+          unconditional_refs(0u),
           bit_cast_refs(0u),
           all_fusable_list_consumers(true),
           any_unsafe_depth(false) {}
@@ -205,8 +378,10 @@ struct SlotConsumerAnalysis {
 
 inline void AnalyzeSlotConsumersInExpr(const Expression &expr, idx_t inner_tbl, idx_t slot_idx,
                                        CseCandidateKind kind, const Expression *parent,
-                                       size_t child_pos, SlotConsumerAnalysis &out) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                                       size_t child_pos, bool in_cond_branch,
+                                       SlotConsumerAnalysis &out) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
         const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
         if (cr.binding.table_index == inner_tbl && cr.binding.column_index == slot_idx) {
             if (cr.depth != 0) {
@@ -214,6 +389,9 @@ inline void AnalyzeSlotConsumersInExpr(const Expression &expr, idx_t inner_tbl, 
                 return;
             }
             ++out.total_refs;
+            if (!in_cond_branch) {
+                ++out.unconditional_refs;
+            }
             if (parent != nullptr && parent->GetExpressionClass() == ExpressionClass::BOUND_CAST &&
                 parent->return_type.id() == LogicalTypeId::BIT) {
                 ++out.bit_cast_refs;
@@ -230,9 +408,40 @@ inline void AnalyzeSlotConsumersInExpr(const Expression &expr, idx_t inner_tbl, 
         }
         return;
     }
+    if (cls == ExpressionClass::BOUND_AGGREGATE) {
+        const BoundAggregateExpression &ba = expr.Cast<BoundAggregateExpression>();
+        const bool agg_child_cond = in_cond_branch || (ba.filter != nullptr);
+        for (size_t i = 0u; i < ba.children.size(); ++i) {
+            if (ba.children[i]) {
+                AnalyzeSlotConsumersInExpr(*ba.children[i], inner_tbl, slot_idx, kind, &expr, i,
+                                           agg_child_cond, out);
+            }
+        }
+        if (ba.filter) {
+            AnalyzeSlotConsumersInExpr(*ba.filter, inner_tbl, slot_idx, kind, &expr,
+                                       ba.children.size(), in_cond_branch, out);
+        }
+        if (ba.order_bys) {
+            for (size_t i = 0u; i < ba.order_bys->orders.size(); ++i) {
+                if (ba.order_bys->orders[i].expression) {
+                    AnalyzeSlotConsumersInExpr(*ba.order_bys->orders[i].expression, inner_tbl,
+                                               slot_idx, kind, &expr,
+                                               ba.children.size() + 1u + i, agg_child_cond, out);
+                }
+            }
+        }
+        return;
+    }
+    const bool child_cond =
+        in_cond_branch || cls == ExpressionClass::BOUND_CASE ||
+        cls == ExpressionClass::BOUND_CONJUNCTION ||
+        (cls == ExpressionClass::BOUND_OPERATOR &&
+         (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE ||
+          expr.GetExpressionType() == ExpressionType::OPERATOR_NULLIF ||
+          expr.GetExpressionType() == ExpressionType::OPERATOR_TRY));
     size_t idx = 0u;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        AnalyzeSlotConsumersInExpr(child, inner_tbl, slot_idx, kind, &expr, idx, out);
+        AnalyzeSlotConsumersInExpr(child, inner_tbl, slot_idx, kind, &expr, idx, child_cond, out);
         ++idx;
     });
 }
@@ -315,17 +524,132 @@ inline void VisitOperatorExpressionsMut(LogicalOperator &op, Fn &&fn) {
     }
 }
 
-inline bool HasConstPatternForFilterCrossing(const Expression &expr) {
+inline bool ParseRegexOptionsForCse(const std::string &opts,
+                                     duckdb_re2::RE2::Options &re_opts_out) {
+    for (size_t i = 0u; i < opts.size(); ++i) {
+        switch (opts[i]) {
+        case 'c':
+            re_opts_out.set_case_sensitive(true);
+            break;
+        case 'i':
+            re_opts_out.set_case_sensitive(false);
+            break;
+        case 'l':
+            re_opts_out.set_literal(true);
+            break;
+        case 'm':
+        case 'n':
+        case 'p':
+            re_opts_out.set_dot_nl(false);
+            break;
+        case 's':
+            re_opts_out.set_dot_nl(true);
+            break;
+        case ' ':
+        case '\t':
+        case '\n':
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+// Validates that all config arguments children[1..N-1] of a kCseRegexOrPathList expression are
+// compile-time constants AND valid/infallible (valid RE2 pattern, valid options, in-bounds group).
+inline bool IsInfallibleRegexOrPathConfigForCse(const Expression &expr) {
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
     const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
-    if (lname == "parse_path") {
-        return fn.children.size() == 1u ||
-               (fn.children.size() == 2u && fn.children[1] &&
-                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+    for (size_t i = 1u; i < fn.children.size(); ++i) {
+        if (!fn.children[i] ||
+            fn.children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+            return false;
+        }
     }
-    return fn.children.size() >= 2u && fn.children[1] &&
-           fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+    if (lname == "parse_path") {
+        if (fn.children.size() == 1u) return true;
+        if (fn.children.size() != 2u) return false;
+        const Value &sv = fn.children[1]->Cast<BoundConstantExpression>().value;
+        return sv.IsNull() || sv.type().id() == LogicalTypeId::VARCHAR;
+    }
+
+    duckdb_re2::RE2::Options re_opts;
+    re_opts.set_log_errors(false);
+    const bool is_split_re = (lname == "string_split_regex" || lname == "str_split_regex" ||
+                              lname == "regexp_split_to_array");
+    const bool is_ext_all = (lname == "regexp_extract_all");
+    if (!is_split_re && !is_ext_all) return false;
+
+    if (is_split_re) {
+        if (fn.children.size() != 2u && fn.children.size() != 3u) return false;
+        if (fn.children.size() == 3u) {
+            const Value &ov = fn.children[2]->Cast<BoundConstantExpression>().value;
+            if (ov.IsNull() || ov.type().id() != LogicalTypeId::VARCHAR) return false;
+            if (!ParseRegexOptionsForCse(StringValue::Get(ov), re_opts)) return false;
+        }
+        const Value &pv = fn.children[1]->Cast<BoundConstantExpression>().value;
+        if (pv.IsNull()) return true;
+        if (pv.type().id() != LogicalTypeId::VARCHAR) return false;
+        const std::string pat = StringValue::Get(pv);
+        duckdb_re2::RE2 re(duckdb_re2::StringPiece(pat.data(), pat.size()), re_opts);
+        return re.ok() && re.NumberOfCapturingGroups() >= 0;
+    }
+
+    // regexp_extract_all(s, pattern[, group[, options]])
+    if (fn.children.size() < 2u || fn.children.size() > 4u) return false;
+    if (fn.children.size() == 4u) {
+        const Value &ov = fn.children[3]->Cast<BoundConstantExpression>().value;
+        if (ov.IsNull() || ov.type().id() != LogicalTypeId::VARCHAR) return false;
+        if (!ParseRegexOptionsForCse(StringValue::Get(ov), re_opts)) return false;
+    }
+    bool has_grp = false;
+    int64_t grp_val = 0LL;
+    if (fn.children.size() >= 3u) {
+        const Value &gv = fn.children[2]->Cast<BoundConstantExpression>().value;
+        if (!gv.IsNull()) {
+            if (!gv.type().IsIntegral()) return false;
+            try {
+                grp_val = gv.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+            } catch (...) {
+                return false;
+            }
+            if (grp_val < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+                grp_val > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                return false;
+            }
+            has_grp = true;
+        }
+    }
+    const Value &pv = fn.children[1]->Cast<BoundConstantExpression>().value;
+    if (pv.IsNull()) return true;
+    if (pv.type().id() != LogicalTypeId::VARCHAR) return false;
+    const std::string pat = StringValue::Get(pv);
+    duckdb_re2::RE2 re(duckdb_re2::StringPiece(pat.data(), pat.size()), re_opts);
+    const int ngroups = re.NumberOfCapturingGroups();
+    if (!re.ok() || ngroups < 0) return false;
+    if (has_grp && grp_val > static_cast<int64_t>(ngroups)) return false;
+    return true;
+}
+
+inline bool CseInnerExprMayThrow(const Expression &expr, CseCandidateKind kind) {
+    if (kind == kCseBitWrapper) {
+        return ExprMayThrowForCse(expr);
+    }
+    bool child_may_throw = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!child_may_throw && ExprMayThrowForCse(child)) {
+            child_may_throw = true;
+        }
+    });
+    if (child_may_throw) {
+        return true;
+    }
+    if (kind == kCseRegexOrPathList) {
+        return !IsInfallibleRegexOrPathConfigForCse(expr);
+    }
+    return false;
 }
 
 struct CseChainHop {
@@ -536,7 +860,7 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
         live.push_back(ColumnBinding(inner.table_index, static_cast<idx_t>(s)));
         SlotConsumerAnalysis analysis;
         bool found_closing_barrier = false;
-        bool crossed_filter = false;
+        bool crossed_row_reducing = false;
         LogicalOperator *prev = op.get();
 
         for (size_t ai = ancestors.size(); ai > 0u; --ai) {
@@ -567,7 +891,7 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
                         for (size_t bi = 0u; bi < live.size(); ++bi) {
                             AnalyzeSlotConsumersInExpr(*proj.expressions[j], live[bi].table_index,
                                                        live[bi].column_index, kind, nullptr, 0u,
-                                                       analysis);
+                                                       false, analysis);
                         }
                     }
                 }
@@ -584,22 +908,24 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
                 VisitOperatorExpressionsConst(*hop, [&](const Expression &e) {
                     for (size_t bi = 0u; bi < live.size(); ++bi) {
                         AnalyzeSlotConsumersInExpr(e, live[bi].table_index, live[bi].column_index,
-                                                   kind, nullptr, 0u, analysis);
+                                                   kind, nullptr, 0u, false, analysis);
                     }
                 });
                 chain.push_back(entry);
                 found_closing_barrier = true;
                 break;
             } else if (IsSafePassThroughOp(*hop)) {
-                if (hop->type == LogicalOperatorType::LOGICAL_FILTER) {
-                    crossed_filter = true;
+                if (hop->type == LogicalOperatorType::LOGICAL_FILTER ||
+                    hop->type == LogicalOperatorType::LOGICAL_LIMIT ||
+                    hop->type == LogicalOperatorType::LOGICAL_TOP_N) {
+                    crossed_row_reducing = true;
                 }
                 CseChainHop entry(hop);
                 entry.in_live = live;
                 VisitOperatorExpressionsConst(*hop, [&](const Expression &e) {
                     for (size_t bi = 0u; bi < live.size(); ++bi) {
                         AnalyzeSlotConsumersInExpr(e, live[bi].table_index, live[bi].column_index,
-                                                   kind, nullptr, 0u, analysis);
+                                                   kind, nullptr, 0u, false, analysis);
                     }
                 });
                 chain.push_back(entry);
@@ -628,8 +954,8 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
         }
 
         if (!found_closing_barrier || analysis.any_unsafe_depth) continue;
-        if (kind == kCseRegexOrPathList && crossed_filter &&
-            !HasConstPatternForFilterCrossing(*inner.expressions[s])) {
+        const bool inner_may_throw = CseInnerExprMayThrow(*inner.expressions[s], kind);
+        if (crossed_row_reducing && inner_may_throw) {
             continue;
         }
 
@@ -637,8 +963,10 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
         bool only_in_bit = false;
         bool replace_slot_with_zero = false;
         if (kind == kCseBitWrapper) {
-            do_inline = true;
-            replace_slot_with_zero = true;
+            if (analysis.total_refs > 0u || !inner_may_throw) {
+                do_inline = true;
+                replace_slot_with_zero = true;
+            }
         } else if (kind == kCseMd5NumberOnlyInBit) {
             if (analysis.bit_cast_refs > 0u) {
                 do_inline = true;
@@ -652,6 +980,9 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
             }
         }
         if (!do_inline) continue;
+        if (replace_slot_with_zero && inner_may_throw && analysis.unconditional_refs == 0u) {
+            continue;
+        }
 
         unique_ptr<Expression> orig_expr_copy = inner.expressions[s]->Copy();
         for (size_t hi = 0u; hi < chain.size(); ++hi) {

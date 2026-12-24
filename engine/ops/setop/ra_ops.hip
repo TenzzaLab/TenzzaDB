@@ -1265,7 +1265,7 @@ int32_t PlanWindowOutput(const TenzzaTableDesc *input_table, const TenzzaWindowS
     if ((fn == TENZZA_WIN_MIN || fn == TENZZA_WIN_MAX) &&
         (val_dtype == TENZZA_DTYPE_F32 || val_dtype == TENZZA_DTYPE_F64) &&
         spec->frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION &&
-        (n > 16ULL || spec->num_partition_keys > 0u)) {
+        n > 16ULL) {
         plan.need_float_minmax_rmq = true;
     }
     if (agg_state_sz > 0u) {
@@ -1412,7 +1412,7 @@ int32_t EvalWindowOutput(const TenzzaTableDesc *input_table, const TenzzaWindowS
     } else if (fn == TENZZA_WIN_MIN || fn == TENZZA_WIN_MAX) {
         if ((val_col->dtype == TENZZA_DTYPE_F32 || val_col->dtype == TENZZA_DTYPE_F64) &&
             spec->frame_kind != TENZZA_WIN_FRAME_FULL_PARTITION &&
-            (n > 16ULL || spec->num_partition_keys > 0u)) {
+            n > 16ULL) {
             tenzza::runtime::StreamScopedDeviceBuf d_part_tree_offsets;
             if (order.num_part_keys > 0u) {
                 const int32_t dev_id = order.lease.raw() ? order.lease.raw()->device_id : 0;

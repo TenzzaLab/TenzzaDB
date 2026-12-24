@@ -56,6 +56,48 @@ bool NeedsCheckedWideAccumulation(const LogicalType &type) {
            (type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(type) > 28u);
 }
 
+const Expression *UnwrapSafeCasts(const Expression *expr);
+bool TryExtractConstInt64Value(const Expression &expr, int64_t &out_val);
+
+bool IsConstVarcharOrNullForFilter(const Expression &expr) {
+    if (expr.return_type.id() == LogicalTypeId::SQLNULL) {
+        return true;
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const Value &v = expr.Cast<BoundConstantExpression>().value;
+    return v.IsNull() || v.type().id() == LogicalTypeId::VARCHAR;
+}
+
+bool IsConstFirstOrLastStrForFilter(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const Value &v = expr.Cast<BoundConstantExpression>().value;
+    if (v.IsNull() || v.type().id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    const std::string s = StringUtil::Lower(StringValue::Get(v));
+    return s == "first" || s == "last";
+}
+
+bool IsDynamicIntArgTypeForFilter(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // A FILTER may be a tree of native operations even if it cannot be encoded
 // in one expression program. Every leaf still needs a valid lowering.
 bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOptions &opts) {
@@ -144,41 +186,151 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
         break;
     case ExpressionClass::BOUND_FUNCTION: {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (!ResolveColumnType(fn.return_type).Supported()) return false;
         if (IsCompressedMaterializationFunctionName(fn.function.name)) {
             break;
         }
         const std::string name = CanonicalizeDuckDbFuncName(fn.function.name);
-        if (!ResolveColumnType(fn.return_type).Supported()) return false;
         // Fused scalar list consumers over zero-materialization LIST(VARCHAR) producers.
+        // Mirrors gpu_post_optimizer_cse.hpp and expr_eval_r7_ops.hpp / expr_eval_r8_ops.hpp.
         if (!fn.children.empty() && fn.children[0] &&
             fn.children[0]->return_type.id() == LogicalTypeId::LIST &&
             fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-            const bool is_list_consumer =
-                (name == "list_contains" || name == "array_contains" || name == "list_has" ||
-                 name == "list_position" || name == "array_position" || name == "list_indexof" ||
-                 name == "array_indexof" || name == "list_first" || name == "list_last" ||
-                 name == "list_extract" || name == "array_extract" || name == "list_slice" ||
-                 name == "array_slice" || name == "length" || name == "array_length" ||
-                 name == "list_count");
-            if (!is_list_consumer) return false;
             const auto &prod = fn.children[0]->Cast<BoundFunctionExpression>();
             if (prod.IsVolatile() || prod.HasSubquery() || prod.HasParameter()) return false;
             std::string prod_coll;
             if (HasNonBinaryVarcharCollationInType(prod.return_type, prod_coll)) return false;
-            const std::string prod_name = CanonicalizeDuckDbFuncName(prod.function.name);
-            const bool is_list_prod =
-                (prod_name == "string_split" || prod_name == "str_split" || prod_name == "split" ||
-                 prod_name == "string_to_array" || prod_name == "string_split_regex" ||
-                 prod_name == "str_split_regex" || prod_name == "regexp_split_to_array" ||
-                 prod_name == "regexp_extract_all" || prod_name == "parse_path");
-            if (!is_list_prod) return false;
             for (size_t i = 0u; i < prod.children.size(); ++i) {
-                if (!prod.children[i] || !CanEvaluateAggregateFilterTree(*prod.children[i], opts)) {
+                if (!prod.children[i] ||
+                    HasNonBinaryVarcharCollationInType(prod.children[i]->return_type, prod_coll)) {
                     return false;
                 }
             }
+            const std::string prod_name = CanonicalizeDuckDbFuncName(prod.function.name);
+            const bool is_string_split =
+                (prod_name == "string_split" || prod_name == "str_split" ||
+                 prod_name == "split" || prod_name == "string_to_array");
+            const bool is_split_regex =
+                (prod_name == "string_split_regex" || prod_name == "str_split_regex" ||
+                 prod_name == "regexp_split_to_array");
+            const bool is_regexp_extract_all = (prod_name == "regexp_extract_all");
+            const bool is_parse_path = (prod_name == "parse_path");
+
+            if (is_string_split) {
+                if (prod.children.size() != 2u ||
+                    prod.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+                    prod.children[1]->return_type.id() != LogicalTypeId::VARCHAR) {
+                    return false;
+                }
+            } else if (is_parse_path) {
+                if ((prod.children.size() != 1u && prod.children.size() != 2u) ||
+                    prod.children[0]->return_type.id() != LogicalTypeId::VARCHAR) {
+                    return false;
+                }
+                if (prod.children.size() == 2u &&
+                    !IsConstVarcharOrNullForFilter(*prod.children[1])) {
+                    return false;
+                }
+            } else if (is_split_regex) {
+                if ((prod.children.size() != 2u && prod.children.size() != 3u) ||
+                    prod.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+                    prod.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
+                    !IsConstVarcharOrNullForFilter(*prod.children[1])) {
+                    return false;
+                }
+                if (prod.children.size() == 3u &&
+                    (prod.children[2]->return_type.id() != LogicalTypeId::VARCHAR ||
+                     !IsConstVarcharOrNullForFilter(*prod.children[2]))) {
+                    return false;
+                }
+            } else if (is_regexp_extract_all) {
+                if (prod.children.size() < 2u || prod.children.size() > 4u ||
+                    prod.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+                    prod.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
+                    !IsConstVarcharOrNullForFilter(*prod.children[1])) {
+                    return false;
+                }
+                if (prod.children.size() >= 3u) {
+                    if (!prod.children[2]->return_type.IsIntegral()) {
+                        return false;
+                    }
+                    const Expression *gu = UnwrapSafeCasts(prod.children[2].get());
+                    if (!gu || gu->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                        return false;
+                    }
+                    const Value &gv = gu->Cast<BoundConstantExpression>().value;
+                    if (!gv.IsNull()) {
+                        int64_t grp = -1LL;
+                        if (!TryExtractConstInt64Value(*prod.children[2], grp) ||
+                            grp < 0LL || grp > 9LL) {
+                            return false;
+                        }
+                    }
+                }
+                if (prod.children.size() == 4u &&
+                    (prod.children[3]->return_type.id() != LogicalTypeId::VARCHAR ||
+                     !IsConstVarcharOrNullForFilter(*prod.children[3]))) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+
+            bool consumer_ok = false;
+            if ((name == "length" || name == "array_length" || name == "list_count") &&
+                (fn.children.size() == 1u || fn.children.size() == 2u) &&
+                fn.return_type.IsIntegral()) {
+                consumer_ok = true;
+                if (fn.children.size() == 2u) {
+                    int64_t dim_val = 0LL;
+                    if (!fn.children[1] || !TryExtractConstInt64Value(*fn.children[1], dim_val) ||
+                        dim_val != 1LL) {
+                        consumer_ok = false;
+                    }
+                }
+            } else if ((name == "list_extract" || name == "array_extract") &&
+                       fn.children.size() == 2u && fn.children[1] &&
+                       fn.return_type.id() == LogicalTypeId::VARCHAR &&
+                       (is_string_split ? fn.children[1]->return_type.IsIntegral()
+                                        : IsDynamicIntArgTypeForFilter(fn.children[1]->return_type))) {
+                consumer_ok = true;
+            } else if ((name == "list_first" || name == "list_last") &&
+                       fn.children.size() == 1u &&
+                       fn.return_type.id() == LogicalTypeId::VARCHAR) {
+                consumer_ok = true;
+            } else if ((name == "list_aggr" || name == "list_aggregate" ||
+                        name == "array_aggr" || name == "array_aggregate") &&
+                       fn.children.size() == 2u && fn.children[1] &&
+                       IsConstFirstOrLastStrForFilter(*fn.children[1]) &&
+                       fn.return_type.id() == LogicalTypeId::VARCHAR) {
+                consumer_ok = true;
+            } else if (is_string_split) {
+                if ((name == "list_contains" || name == "array_contains" || name == "list_has") &&
+                    fn.children.size() == 2u && fn.children[1] &&
+                    fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                    fn.return_type.id() == LogicalTypeId::BOOLEAN) {
+                    consumer_ok = true;
+                } else if ((name == "list_position" || name == "array_position" ||
+                            name == "list_indexof" || name == "array_indexof") &&
+                           fn.children.size() == 2u && fn.children[1] &&
+                           (fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR ||
+                            fn.children[1]->return_type.id() == LogicalTypeId::SQLNULL) &&
+                           fn.return_type.IsIntegral()) {
+                    consumer_ok = true;
+                }
+            }
+            if (!consumer_ok) return false;
+
+            if (!CanEvaluateAggregateFilterTree(*prod.children[0], opts)) {
+                return false;
+            }
+            if (is_string_split && !CanEvaluateAggregateFilterTree(*prod.children[1], opts)) {
+                return false;
+            }
             for (size_t i = 1u; i < fn.children.size(); ++i) {
-                if (!fn.children[i] || !CanEvaluateAggregateFilterTree(*fn.children[i], opts)) {
+                if (!fn.children[i]) return false;
+                if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) continue;
+                if (!CanEvaluateAggregateFilterTree(*fn.children[i], opts)) {
                     return false;
                 }
             }
@@ -213,18 +365,16 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
             name == "to_centuries" || name == "to_millennia" ||
             name == "+" || name == "-" || name == "*" || name == "/" || name == "//" ||
             name == "%" || name == "&" || name == "|" || name == "^" || name == "**" ||
-            name == "#" || name == "<<" || name == ">>" || name == "~" || name == "@" ||
-            name == "xor" || name == "bit_count" || name == "add" ||
-            name == "subtract" || name == "multiply" || name == "divide" ||
+            name == "#" || name == "<<" || name == ">>" || name == "~" ||
+            name == "xor" || name == "bit_count" ||
             name == "mod" || name == "negate" || name == "abs" || name == "sign" ||
-            name == "ceil" || name == "ceiling" || name == "floor" ||
+            name == "ceil" || name == "floor" ||
             name == "round" || name == "trunc" || name == "sqrt" || name == "ln" ||
             name == "log" || name == "log10" || name == "log2" || name == "exp" ||
             name == "pow" || name == "power" || name == "isfinite" || name == "isinf" ||
-            name == "isnan" || name == "len" || name == "ord" || name == "ascii" ||
-            name == "unicode" || name == "split_part" || name == "instr" ||
-            name == "strpos" || name == "position" || name == "starts_with" ||
-            name == "ends_with" || name == "glob" || name == "~~~" || name == "!~~~" ||
+            name == "isnan" || name == "ascii" ||
+            name == "unicode" || name == "split_part" ||
+            name == "strpos" || name == "glob" || name == "~~~" || name == "!~~~" ||
             name == "similar_to" || name == "not_similar_to" || name == "regexp_escape" ||
             name == "strip_accents" || name == "translate" || name == "repeat" ||
             name == "chr" || name == "length_grapheme" || name == "left_grapheme" ||
@@ -282,10 +432,10 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
         if (fn.children.empty() || !fn.children[0] ||
             fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR) return false;
         if (fn.children.size() == 1u) {
-            if (name != "lower" && name != "lcase" && name != "upper" && name != "ucase" &&
-                name != "trim" && name != "btrim" && name != "ltrim" && name != "rtrim" &&
-                name != "length" && name != "char_length" && name != "character_length" &&
-                name != "strlen" && name != "octet_length" && name != "reverse") return false;
+            if (name != "lower" && name != "upper" &&
+                name != "trim" && name != "ltrim" && name != "rtrim" &&
+                name != "length" && name != "strlen" &&
+                name != "octet_length" && name != "reverse") return false;
         } else if (fn.children.size() == 2u && fn.children[1] &&
                    fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
                    (name == "prefix" || name == "suffix" || name == "contains" ||
@@ -299,13 +449,12 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
                    (name == "like_escape" || name == "not_like_escape" ||
                     name == "ilike_escape" || name == "not_ilike_escape")) {
             break;
-        } else if (name == "left" || name == "right" || name == "substr" || name == "substring" ||
+        } else if (name == "left" || name == "right" || name == "substring" ||
                    name == "replace" || name == "lpad" || name == "rpad" ||
                    name == "regexp_replace" || name == "regexp_matches" ||
                    name == "regexp_full_match" || name == "regexp_extract" ||
                    name == "array_slice" || name == "list_slice" ||
-                   name == "trim" || name == "btrim" ||
-                   name == "ltrim" || name == "rtrim") {
+                   name == "trim" || name == "ltrim" || name == "rtrim") {
             break;
         } else {
             return false;
