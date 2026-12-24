@@ -1,5 +1,6 @@
 #include "expr/tzdb_zone.hpp"
 #include "runtime/device_context.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -489,11 +490,6 @@ struct DeviceGuard {
     }
 };
 
-struct Workspace {
-    int64_t *data = nullptr;
-    ~Workspace() { if (data) (void)hipFree(data); }
-};
-
 int32_t Run(const TenzzaColumnView &src, const TenzzaTzdbEvalSpec &spec,
             TenzzaColumnView &dst, int32_t device) {
     const uint64_t rows = src.row_count;
@@ -538,12 +534,13 @@ int32_t Run(const TenzzaColumnView &src, const TenzzaTzdbEvalSpec &spec,
         return TENZZA_EXPR_OK;
     }
 
-    Workspace scratch;
-    const size_t bytes = (format ? rows : 0) * sizeof(int64_t) + sizeof(uint32_t);
-    if (hipMalloc(&scratch.data, bytes) != hipSuccess) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-    auto *error = reinterpret_cast<uint32_t *>(scratch.data + (format ? rows : 0));
+    tenzza::runtime::StreamScopedDeviceBuf scratch(device, nullptr);
+    const uint64_t scratch_elems = (format ? rows : 0ULL) + 1ULL;
+    if (!scratch.AllocElems<int64_t>(scratch_elems)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    int64_t *scratch_data = scratch.As<int64_t>();
+    auto *error = reinterpret_cast<uint32_t *>(scratch_data + (format ? rows : 0ULL));
     if (hipMemset(error, 0, sizeof(uint32_t)) != hipSuccess) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    auto *output = format ? scratch.data : static_cast<int64_t *>(dst.d_data);
+    auto *output = format ? scratch_data : static_cast<int64_t *>(dst.d_data);
     const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(65535, (rows + 255) / 256));
     ZoneKernel<<<blocks, 256>>>(static_cast<const int64_t *>(src.d_data), src.d_valid_bits,
                                 rows, view, spec.op_kind, spec.date_part, output, error);

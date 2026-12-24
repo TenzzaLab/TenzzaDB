@@ -1,5 +1,6 @@
 #include "storage/tzdb_delta.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "tenzza_storage_api.h"
 
 namespace tenzza::storage::tzdb::delta {
@@ -21,16 +22,6 @@ public:
 
     ~DeviceScope() {
         if (changed_) (void)hipSetDevice(previous_);
-    }
-};
-
-struct ScanWorkspace {
-    uint64_t *offsets = nullptr;
-    void *scratch = nullptr;
-
-    ~ScanWorkspace() {
-        if (scratch) (void)hipFree(scratch);
-        if (offsets) (void)hipFree(offsets);
     }
 };
 
@@ -85,23 +76,25 @@ extern "C" int32_t tenzza_tzdb_delta_build_alive_row_ids(
     const RowRange range{row_offset, row_count};
     const size_t items = range.Words() + 1u;
     const unsigned blocks = static_cast<unsigned>((range.Words() + kThreads - 1u) / kThreads);
-    ScanWorkspace workspace;
-    if (hipMalloc(&workspace.offsets, items * sizeof(uint64_t)) != hipSuccess) {
+    tenzza::runtime::StreamScopedDeviceBuf offsets(device_id, nullptr);
+    tenzza::runtime::StreamScopedDeviceBuf scratch(device_id, nullptr);
+    if (!offsets.AllocElems<uint64_t>(static_cast<uint64_t>(items))) {
         return TENZZA_CODEC_ERR_DEVICE;
     }
     size_t bytes = 0u;
     const auto scan = [&]() {
-        return tenzza::runtime::prim::ExclusiveSum(workspace.scratch, bytes, workspace.offsets,
-                                                   workspace.offsets, items, nullptr);
+        return tenzza::runtime::prim::ExclusiveSum(scratch.ptr, bytes, offsets.As<uint64_t>(),
+                                                   offsets.As<uint64_t>(), items, nullptr);
     };
-    if (scan() != hipSuccess || hipMalloc(&workspace.scratch, bytes ? bytes : 1u) != hipSuccess) {
+    if (scan() != hipSuccess || !scratch.Alloc(static_cast<uint64_t>(bytes ? bytes : 1u))) {
         return TENZZA_CODEC_ERR_DEVICE;
     }
-    CountAlive<<<blocks, kThreads>>>(d_delete_bits, range, workspace.offsets);
+    CountAlive<<<blocks, kThreads>>>(d_delete_bits, range, offsets.As<uint64_t>());
     if (hipGetLastError() != hipSuccess || scan() != hipSuccess) return TENZZA_CODEC_ERR_DEVICE;
-    ScatterAlive<<<blocks, kThreads>>>(d_delete_bits, range, workspace.offsets, d_alive_row_ids_out);
+    ScatterAlive<<<blocks, kThreads>>>(d_delete_bits, range, offsets.As<uint64_t>(),
+                                       d_alive_row_ids_out);
     if (hipGetLastError() != hipSuccess ||
-        hipMemcpy(h_alive_count_out, workspace.offsets + range.Words(), sizeof(uint64_t),
+        hipMemcpy(h_alive_count_out, offsets.As<uint64_t>() + range.Words(), sizeof(uint64_t),
                   hipMemcpyDeviceToHost) != hipSuccess) {
         return TENZZA_CODEC_ERR_DEVICE;
     }

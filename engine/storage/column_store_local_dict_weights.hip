@@ -6,11 +6,9 @@
 #include "runtime/device_context.hpp"
 #include "runtime/memory_arbitrator.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <list>
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 
 namespace {
 using namespace tenzza::storage::internal;
@@ -33,66 +31,6 @@ constexpr size_t kLdPoolSmallGpuMaxCacheBytes = 128ULL << 20;      // 128 MiB fa
 constexpr size_t kLdPoolLargeGpuMaxCacheBytes = 2048ULL << 20;     // 2.0 GiB fallback cap on >= 40 GiB GPUs
 constexpr size_t kLdPoolHeadroomCheckMinBytes = 64ULL << 20;       // 64 MiB proactive headroom threshold
 constexpr size_t kLdPoolMaxRecycledLruNodes = 1024u;
-
-struct LdOptionalDevicePoolOps {
-    using AllocFn = int32_t (*)(uint64_t, void **, int32_t);
-    using FreeFn = int32_t (*)(void *, int32_t);
-    AllocFn alloc_fn = nullptr;
-    FreeFn free_fn = nullptr;
-};
-
-static const LdOptionalDevicePoolOps &GetLdOptionalDevicePoolOps() {
-    static const LdOptionalDevicePoolOps ops = []() -> LdOptionalDevicePoolOps {
-        LdOptionalDevicePoolOps res{};
-#if !defined(_WIN32)
-        auto resolve = [](const char *sym_name) -> void * {
-            void *sym = dlsym(RTLD_DEFAULT, sym_name);
-            if (!sym) {
-                Dl_info info{};
-                if (dladdr(reinterpret_cast<const void *>(&GetLdOptionalDevicePoolOps), &info) != 0 &&
-                    info.dli_fname != nullptr) {
-                    if (void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
-                        sym = dlsym(self_h, sym_name);
-                        dlclose(self_h);
-                    }
-                }
-            }
-            return sym;
-        };
-        void *sa = resolve("tenzza_device_alloc");
-        void *sf = resolve("tenzza_device_free");
-        if (sa && sf) {
-            std::memcpy(&res.alloc_fn, &sa, sizeof(res.alloc_fn));
-            std::memcpy(&res.free_fn, &sf, sizeof(res.free_fn));
-        }
-#endif
-        return res;
-    }();
-    return ops;
-}
-
-static bool TryAllocLdViaOptionalDevicePool(void **out_ptr, size_t bytes) {
-    if (!out_ptr || bytes == 0u) return false;
-    *out_ptr = nullptr;
-    const auto &ops = GetLdOptionalDevicePoolOps();
-    if (!ops.alloc_fn || !ops.free_fn) return false;
-    void *p = nullptr;
-    if (ops.alloc_fn(static_cast<uint64_t>(bytes), &p, 0) == 0 && p != nullptr) {
-        *out_ptr = p;
-        return true;
-    }
-    return false;
-}
-
-static void FreeLdViaOptionalDevicePool(void *ptr) {
-    if (!ptr) return;
-    const auto &ops = GetLdOptionalDevicePoolOps();
-    if (ops.free_fn) {
-        (void)ops.free_fn(ptr, 0);
-    } else {
-        (void)hipFree(ptr);
-    }
-}
 
 struct LocalDictRowTile {
     uint32_t seg_idx;
@@ -179,27 +117,11 @@ public:
     }
 
     bool Acquire(size_t need, const void *protect, void **out_ptr, size_t *out_cap,
-                 bool *out_poolable, bool *out_from_pool) {
+                 bool *out_poolable) {
         *out_ptr = nullptr;
         *out_cap = 0u;
         *out_poolable = false;
-        *out_from_pool = false;
         if (need == 0u) return true;
-
-        // Share unified DevicePool slabs in normal production runs so LocalDict scratch does not
-        // hold a separate duplicate idle slab cache on top of DevicePool.
-        if (ParseLdEnvU64OrZero("TENZZA_POOL_DISABLE") == 0ULL &&
-            ParseLdEnvU64OrZero("TENZZA_TEST_FORCE_GPU_OOM_BYTES") == 0ULL &&
-            ParseLdEnvU64OrZero("TENZZA_GPU_VRAM_LIMIT_MB") == 0ULL) {
-            void *tp = nullptr;
-            if (TryAllocLdViaOptionalDevicePool(&tp, need)) {
-                *out_ptr = tp;
-                *out_cap = need;
-                *out_poolable = false;
-                *out_from_pool = true;
-                return true;
-            }
-        }
 
         const size_t cap = MaxCacheBytes();
         const size_t max_blk = MaxBlockBytes(cap);
@@ -355,28 +277,34 @@ private:
     size_t cached_bytes_ = 0u;
 };
 
-struct LocalDictDevBuf {
+// Eviction-aware device scratch owner for ephemeral LocalDict weights extraction.
+// Primary path delegates directly to canonical StreamScopedDeviceBuf (unified DevicePool slabs);
+// falls back to LocalDictScratchPool + StoreAllocWithEvict(..., protect) when pool is disabled,
+// VRAM-limited, OOM-injected, or exhausted so resident column-store eviction safety is preserved.
+struct LocalDictEvictStoreBuf {
     void *ptr = nullptr;
     size_t bytes = 0u;
     bool poolable = false;
-    bool from_pool = false;
+    tenzza::runtime::StreamScopedDeviceBuf pool_buf;
 
-    LocalDictDevBuf() = default;
-    LocalDictDevBuf(const LocalDictDevBuf &) = delete;
-    LocalDictDevBuf &operator=(const LocalDictDevBuf &) = delete;
-    ~LocalDictDevBuf() { Reset(); }
+    LocalDictEvictStoreBuf() = default;
+    LocalDictEvictStoreBuf(const LocalDictEvictStoreBuf &) = delete;
+    LocalDictEvictStoreBuf &operator=(const LocalDictEvictStoreBuf &) = delete;
+    ~LocalDictEvictStoreBuf() { Reset(); }
 
     void Reset() {
-        if (ptr) {
-            if (from_pool) {
-                FreeLdViaOptionalDevicePool(ptr);
-            } else {
-                LocalDictScratchPool::Instance().Release(ptr, bytes, poolable);
-            }
+        if (pool_buf.ptr != nullptr) {
+            pool_buf.Reset();
             ptr = nullptr;
             bytes = 0u;
             poolable = false;
-            from_pool = false;
+            return;
+        }
+        if (ptr != nullptr) {
+            LocalDictScratchPool::Instance().Release(ptr, bytes, poolable);
+            ptr = nullptr;
+            bytes = 0u;
+            poolable = false;
         }
     }
 
@@ -388,18 +316,28 @@ struct LocalDictDevBuf {
             return false;
         }
         const size_t need = std::max<size_t>(16u, Align256(count * sizeof(T)));
+        // Share unified DevicePool slabs in normal production runs via StreamScopedDeviceBuf
+        // so LocalDict scratch does not hold a duplicate idle slab cache on top of DevicePool.
+        if (ParseLdEnvU64OrZero("TENZZA_POOL_DISABLE") == 0ULL &&
+            ParseLdEnvU64OrZero("TENZZA_TEST_FORCE_GPU_OOM_BYTES") == 0ULL &&
+            ParseLdEnvU64OrZero("TENZZA_GPU_VRAM_LIMIT_MB") == 0ULL) {
+            if (pool_buf.Alloc(static_cast<uint64_t>(need), 0)) {
+                ptr = pool_buf.ptr;
+                bytes = need;
+                poolable = false;
+                return true;
+            }
+            pool_buf.Reset();
+        }
         void *p = nullptr;
         size_t cap = 0u;
         bool can_pool = false;
-        bool use_pool = false;
-        if (!LocalDictScratchPool::Instance().Acquire(need, protect, &p, &cap, &can_pool,
-                                                      &use_pool)) {
+        if (!LocalDictScratchPool::Instance().Acquire(need, protect, &p, &cap, &can_pool)) {
             return false;
         }
         ptr = p;
         bytes = cap;
         poolable = can_pool;
-        from_pool = use_pool;
         return true;
     }
 
@@ -409,51 +347,17 @@ struct LocalDictDevBuf {
     }
 };
 
-struct LocalDictDefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (stream == nullptr) return true;
-        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
-            (void)hipGetLastError();
-            return false;
-        }
-        if (hipEventRecord(ev, nullptr) != hipSuccess ||
-            hipStreamWaitEvent(stream, ev, 0u) != hipSuccess) {
-            (void)hipGetLastError();
-            return false;
-        }
-        return true;
-    }
-    ~LocalDictDefaultStreamFence() {
-        if (ev != nullptr) {
-            (void)hipEventDestroy(ev);
-            ev = nullptr;
-        }
-    }
-};
-
-struct LocalDictStreamSyncGuard {
-    hipStream_t stream = nullptr;
-    bool dirty = false;
-    ~LocalDictStreamSyncGuard() {
-        if (dirty) {
-            (void)hipStreamSynchronize(stream);
-            (void)hipGetLastError();
-        }
-    }
-};
-
 struct LocalDictWeightsHandle {
     std::shared_ptr<GpuColEntry> entry_pin;
     uint64_t out_rows = 0ULL;
     uint64_t out_nonnull = 0ULL;
     uint64_t out_bytes = 0ULL;
     uint8_t out_has_nulls = 0u;
-    LocalDictDevBuf d_surv_seg;    // uint32_t[out_nonnull]
-    LocalDictDevBuf d_surv_code;   // uint32_t[out_nonnull]
-    LocalDictDevBuf d_surv_weight; // int64_t[out_rows]
-    LocalDictDevBuf d_surv_len;    // uint32_t[out_rows]
-    LocalDictDevBuf d_surv_off64;  // uint64_t[out_rows]
+    LocalDictEvictStoreBuf d_surv_seg;    // uint32_t[out_nonnull]
+    LocalDictEvictStoreBuf d_surv_code;   // uint32_t[out_nonnull]
+    LocalDictEvictStoreBuf d_surv_weight; // int64_t[out_rows]
+    LocalDictEvictStoreBuf d_surv_len;    // uint32_t[out_rows]
+    LocalDictEvictStoreBuf d_surv_off64;  // uint64_t[out_rows]
     bool streaming_mode = false;
     uint64_t stream_chunk_max_bytes = 0ULL;
     uint64_t stream_cursor_row = 0ULL;
@@ -466,10 +370,10 @@ struct LocalDictWeightsHandle {
     uint64_t gather_rows = 0ULL;
     uint64_t gather_bytes = 0ULL;
     uint8_t gather_has_nulls = 0u;
-    LocalDictDevBuf d_gather_ids;    // uint32_t[gather_rows]
-    LocalDictDevBuf d_gather_len;    // uint32_t[gather_rows]
-    LocalDictDevBuf d_gather_off64;  // uint64_t[gather_rows]
-    LocalDictDevBuf d_gather_weight; // int64_t[gather_rows]
+    LocalDictEvictStoreBuf d_gather_ids;    // uint32_t[gather_rows]
+    LocalDictEvictStoreBuf d_gather_len;    // uint32_t[gather_rows]
+    LocalDictEvictStoreBuf d_gather_off64;  // uint64_t[gather_rows]
+    LocalDictEvictStoreBuf d_gather_weight; // int64_t[gather_rows]
 };
 
 __device__ __forceinline__ tenzza::tl::VarcharNativeRowSpan LocalDictReadSlotSpanDev(
@@ -1323,11 +1227,11 @@ static int32_t LocalDictWeightsPrepareImpl(
     }
 
     const void *protect = entry.get();
-    LocalDictDefaultStreamFence default_fence;
+    tenzza::runtime::DefaultStreamFence default_fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
     hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
     if (d_filter_bitmask_or_null != nullptr && stream != nullptr) {
-        if (!default_fence.Wait(stream)) {
+        if (!default_fence.Wait(stream, 0)) {
             return -1;
         }
     }
@@ -1364,16 +1268,16 @@ static int32_t LocalDictWeightsPrepareImpl(
         return hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, stream) == hipSuccess;
     };
 
-    LocalDictDevBuf d_null_weight;
-    LocalDictDevBuf d_slot_weights;
-    LocalDictDevBuf d_row_tiles;
-    LocalDictDevBuf d_entry_tiles;
-    LocalDictDevBuf d_slot_flags;
-    LocalDictDevBuf d_slot_pos;
-    LocalDictDevBuf d_scan_tmp;
-    LocalDictDevBuf d_surv_len64;
+    LocalDictEvictStoreBuf d_null_weight;
+    LocalDictEvictStoreBuf d_slot_weights;
+    LocalDictEvictStoreBuf d_row_tiles;
+    LocalDictEvictStoreBuf d_entry_tiles;
+    LocalDictEvictStoreBuf d_slot_flags;
+    LocalDictEvictStoreBuf d_slot_pos;
+    LocalDictEvictStoreBuf d_scan_tmp;
+    LocalDictEvictStoreBuf d_surv_len64;
     std::unique_ptr<LocalDictWeightsHandle> h;
-    LocalDictStreamSyncGuard sync_guard{stream, false};
+    tenzza::runtime::StreamSyncGuard sync_guard(stream, 0, /*allow_default_stream=*/true);
 
     if (!d_null_weight.Alloc<uint64_t>(1u, protect)) return -1;
     if (hipMemsetAsync(d_null_weight.ptr, 0, sizeof(uint64_t), stream) != hipSuccess) {
@@ -1669,14 +1573,14 @@ static int32_t LocalDictWeightsMaterializeImpl(
             return (num_hits == 0ULL) ? 1 : -1;
         }
         const void *protect = h->entry_pin.get();
-        LocalDictDefaultStreamFence default_fence;
+        tenzza::runtime::DefaultStreamFence default_fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
             tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
         hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
-        if (stream != nullptr && !default_fence.Wait(stream)) return -1;
-        LocalDictStreamSyncGuard sync_guard{stream, false};
+        if (stream != nullptr && !default_fence.Wait(stream, 0)) return -1;
 
-        LocalDictDevBuf d_len64, d_scan_tmp, d_has_null;
+        LocalDictEvictStoreBuf d_len64, d_scan_tmp, d_has_null;
+        tenzza::runtime::StreamSyncGuard sync_guard(stream, 0, /*allow_default_stream=*/true);
         if (!h->d_gather_ids.Alloc<uint32_t>(static_cast<size_t>(num_hits), protect) ||
             !h->d_gather_len.Alloc<uint32_t>(static_cast<size_t>(num_hits), protect) ||
             !h->d_gather_off64.Alloc<uint64_t>(static_cast<size_t>(num_hits), protect) ||
@@ -1751,12 +1655,12 @@ static int32_t LocalDictWeightsMaterializeImpl(
         const uint64_t gbytes = h->gather_bytes;
         if (gbytes > 0ULL && d_varchar_bytes == nullptr) return -1;
         const GpuVarcharNativeCompCol &col = *h->entry_pin->vnative;
-        LocalDictDefaultStreamFence default_fence;
+        tenzza::runtime::DefaultStreamFence default_fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
             tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
         hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
-        if (stream != nullptr && !default_fence.Wait(stream)) return -1;
-        LocalDictStreamSyncGuard sync_guard{stream, false};
+        if (stream != nullptr && !default_fence.Wait(stream, 0)) return -1;
+        tenzza::runtime::StreamSyncGuard sync_guard(stream, 0, /*allow_default_stream=*/true);
         if (hipMemcpyAsync(d_weights, h->d_gather_weight.ptr,
                            static_cast<size_t>(grows) * sizeof(int64_t), hipMemcpyDeviceToDevice,
                            stream) != hipSuccess ||
@@ -1815,13 +1719,13 @@ static int32_t LocalDictWeightsMaterializeImpl(
                 h->stream_chunk_prepared = false;
                 return 1;
             }
-            LocalDictDefaultStreamFence default_fence;
+            tenzza::runtime::DefaultStreamFence default_fence;
             auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
                 tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
             hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
-            if (stream != nullptr && !default_fence.Wait(stream)) return -1;
-            LocalDictStreamSyncGuard sync_guard{stream, false};
-            LocalDictDevBuf d_meta;
+            if (stream != nullptr && !default_fence.Wait(stream, 0)) return -1;
+            LocalDictEvictStoreBuf d_meta;
+            tenzza::runtime::StreamSyncGuard sync_guard(stream, 0, /*allow_default_stream=*/true);
             if (!d_meta.Alloc<uint64_t>(4u, h->entry_pin.get())) return -1;
             constexpr uint64_t kMaxStreamChunkRows = 4194304ULL;
             LocalDictPlanNextSliceKernel<<<1, 1, 0, stream>>>(
@@ -1858,12 +1762,12 @@ static int32_t LocalDictWeightsMaterializeImpl(
         const uint64_t chunk_bytes = h->stream_chunk_bytes;
         if (chunk_bytes > 0ULL && d_varchar_bytes == nullptr) return -1;
         const GpuVarcharNativeCompCol &col = *h->entry_pin->vnative;
-        LocalDictDefaultStreamFence default_fence;
+        tenzza::runtime::DefaultStreamFence default_fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
             tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
         hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
-        if (stream != nullptr && !default_fence.Wait(stream)) return -1;
-        LocalDictStreamSyncGuard sync_guard{stream, false};
+        if (stream != nullptr && !default_fence.Wait(stream, 0)) return -1;
+        tenzza::runtime::StreamSyncGuard sync_guard(stream, 0, /*allow_default_stream=*/true);
         if (hipMemcpyAsync(d_weights, h->d_surv_weight.As<int64_t>() + row_start,
                            static_cast<size_t>(chunk_rows) * sizeof(int64_t),
                            hipMemcpyDeviceToDevice, stream) != hipSuccess ||
@@ -1909,13 +1813,13 @@ static int32_t LocalDictWeightsMaterializeImpl(
     if (h->out_bytes > 0ULL && d_varchar_bytes == nullptr) return -1;
 
     const GpuVarcharNativeCompCol &col = *h->entry_pin->vnative;
-    LocalDictDefaultStreamFence default_fence;
+    tenzza::runtime::DefaultStreamFence default_fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, 0);
     hipStream_t stream = (sc && sc.stream()) ? sc.stream() : nullptr;
-    if (stream != nullptr && !default_fence.Wait(stream)) {
+    if (stream != nullptr && !default_fence.Wait(stream, 0)) {
         return -1;
     }
-    LocalDictStreamSyncGuard sync_guard{stream, false};
+    tenzza::runtime::StreamSyncGuard sync_guard(stream, 0, /*allow_default_stream=*/true);
 
     if (hipMemcpyAsync(d_weights, h->d_surv_weight.ptr,
                        static_cast<size_t>(h->out_rows) * sizeof(int64_t),

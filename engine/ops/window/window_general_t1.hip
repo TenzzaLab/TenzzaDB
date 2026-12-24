@@ -12,6 +12,7 @@
 
 #include "ops/window/window_general_t1.hpp"
 #include "ops/window/window_general_kernels.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -50,19 +51,6 @@ struct MetaFlagsPair {
     uint32_t err_status;
 };
 static_assert(sizeof(MetaFlagsPair) == 8u, "MetaFlagsPair layout");
-
-struct StreamSyncOnExitGuard {
-    hipStream_t stream = nullptr;
-    bool armed = false;
-    void Arm(hipStream_t s) {
-        stream = s;
-        armed = true;
-    }
-    void Disarm() { armed = false; }
-    ~StreamSyncOnExitGuard() {
-        if (armed && stream != nullptr) (void)hipStreamSynchronize(stream);
-    }
-};
 
 inline bool IsRelativeOffsetBound(int32_t bound_kind) {
     return bound_kind == TENZZA_WIN_BOUND_PRECEDING ||
@@ -135,7 +123,7 @@ int32_t GatherVarcharGeneralToDstOut(const WinDeviceCol &val_col, const uint32_t
                                      void *h_scalar, TenzzaColumnView *dst_out,
                                      hipStream_t stream, uint64_t cancel_handle,
                                      const volatile uint32_t *d_abort,
-                                     StreamSyncOnExitGuard &sync_guard) {
+                                     tenzza::runtime::StreamSyncGuard &sync_guard) {
     if (HipFail(hipMemsetAsync(d_vmeta, 0, sizeof(VarcharGatherMeta), stream))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
@@ -572,8 +560,8 @@ int32_t EvalWindowGeneral(const TenzzaTableDesc *input_table,
     if (order_rc != TENZZA_WIN_OK) return order_rc;
 
     hipStream_t stream = order.lease.stream();
-    StreamSyncOnExitGuard sync_guard;
-    sync_guard.Arm(stream);
+    tenzza::runtime::StreamSyncGuard sync_guard;
+    sync_guard.Arm(stream, device_id);
 
     if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
 

@@ -89,28 +89,7 @@ inline bool SameWindowOrder(const TenzzaWindowSpec &a, const TenzzaWindowSpec &b
     return true;
 }
 
-struct ScopedDeviceRaw {
-    void *ptr = nullptr;
-    int32_t device_id = 0;
-    ScopedDeviceRaw() = default;
-    ScopedDeviceRaw(const ScopedDeviceRaw &) = delete;
-    ScopedDeviceRaw &operator=(const ScopedDeviceRaw &) = delete;
-    void Reset() {
-        if (ptr != nullptr) {
-            (void)tenzza_device_free(ptr, device_id);
-            ptr = nullptr;
-        }
-    }
-    bool Alloc(size_t bytes, int32_t dev) {
-        Reset();
-        device_id = dev;
-        const size_t req = (bytes == 0u) ? 16u : bytes;
-        return tenzza_device_alloc(static_cast<uint64_t>(req), &ptr, device_id) ==
-                   TENZZA_PRIM_OK &&
-               ptr != nullptr;
-    }
-    ~ScopedDeviceRaw() { Reset(); }
-};
+using ScopedDeviceRaw = tenzza::runtime::StreamScopedDeviceBuf;
 
 // A single permutation, valid only for one call on one input. Adjacent starts
 // delimit half-open runs. The last start is the terminal row count.

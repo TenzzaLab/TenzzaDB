@@ -6,6 +6,7 @@
 #include "tenzza_primitives_api.h"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 #include "runtime/device_table.hpp"
 
@@ -129,21 +130,6 @@ inline int32_t ValidateDeviceAdv(int32_t device_id) {
     if (HipFailAdv(hipSetDevice(device_id))) return TENZZA_PRIM_ERR_INVALID_ARG;
     return TENZZA_PRIM_OK;
 }
-
-// Orders a non-blocking ArenaPool stream after any pending legacy stream-0 work via a
-// GPU-side event without serializing concurrent slots on stream 0.
-// Declare before ExecSlotLease so slot teardown syncs the stream prior to event destroy.
-struct DefaultStreamFenceAdv {
-    hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFailAdv(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
-        return !HipFailAdv(hipEventRecord(ev, nullptr)) &&
-               !HipFailAdv(hipStreamWaitEvent(stream, ev, 0u));
-    }
-    ~DefaultStreamFenceAdv() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
-    }
-};
 
 // Wave32/wave64-safe per-block LSB-first validity bitmask packer (256 threads -> 4 u64 words).
 __device__ inline void PackBlockValidBitsAdv(uint8_t *s_valid, uint8_t valid_flag,
@@ -1017,11 +1003,11 @@ int32_t RunRleNonNullInt(const TenzzaColumnView *keys_in, TenzzaColumnView *uniq
     const auto *d_in = reinterpret_cast<const IntT *>(keys_in->d_data);
     auto *d_out = reinterpret_cast<IntT *>(unique_keys_out->d_data);
 
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
     if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TENZZA_TRY_HIP(tenzza::runtime::prim::RunLengthEncode(nullptr, temp_bytes, d_in, d_out, d_run_lengths_out,
@@ -1072,11 +1058,11 @@ int32_t RunReduceByKeyWithState(const TenzzaColumnView *sorted_keys,
         return TENZZA_PRIM_ERR_OVERFLOW;
     }
 
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(ChooseLane(est_bytes), 0u, device_id);
     if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TENZZA_TRY_HIP(tenzza::runtime::prim::ReduceByKey(
@@ -1211,11 +1197,11 @@ int32_t tenzza_prim_rle_unique(const TenzzaColumnView *keys_in,
 
     size_t est_bytes = 0u;
     if (!AddAlignedRegion(est_bytes, n, sizeof(CanonicalKey64) * 2u)) return TENZZA_PRIM_ERR_OVERFLOW;
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(ChooseLane(est_bytes), 0u, device_id);
     if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TENZZA_TRY_HIP(tenzza::runtime::prim::RunLengthEncode(
@@ -1301,11 +1287,11 @@ int32_t tenzza_prim_binary_search(const TenzzaColumnView *sorted_haystack,
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
 
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
     if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     if (hay_n == 0u) {
         TENZZA_TRY_HIP(hipMemsetAsync(d_out_positions, 0,
@@ -1357,11 +1343,11 @@ int32_t tenzza_prim_repeat_interleave(const TenzzaColumnView *src, const uint32_
     const uint64_t src_n = src->row_count;
     size_t est_bytes = 0u;
     if (!AddAlignedRegion(est_bytes, src_n, sizeof(uint64_t) * 2u)) return TENZZA_PRIM_ERR_OVERFLOW;
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(ChooseLane(est_bytes), 0u, device_id);
     if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TENZZA_TRY_HIP(tenzza::runtime::prim::InclusiveSum(nullptr, temp_bytes,
@@ -1589,11 +1575,11 @@ int32_t tenzza_prim_histogram_scatter(const uint32_t *d_bins,
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
 
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
     if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     const size_t elem_bytes = tenzza::runtime::table::DTypeByteWidth(static_cast<TenzzaDType>(out_dtype));
     TENZZA_TRY_HIP(
@@ -1671,11 +1657,11 @@ int32_t tenzza_prim_elementwise_where(int32_t op_kind, const uint8_t *d_cond_or_
         if (n == 0u) { dst_out->row_count = 0u; dst_out->has_nulls = 0u; return TENZZA_PRIM_OK; }
         if (!d_cond_or_null || !lhs_or_null->d_data || !rhs_or_null->d_data || !dst_out->d_data)
             return TENZZA_PRIM_ERR_INVALID_ARG;
-        DefaultStreamFenceAdv fence;
+        tenzza::runtime::DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
-        if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         const size_t elem_w = tenzza::runtime::table::DTypeByteWidth(static_cast<TenzzaDType>(dst_out->dtype));
         int32_t drc = TENZZA_PRIM_OK;
         if (elem_w == 1u && n >= 64u &&
@@ -1717,11 +1703,11 @@ int32_t tenzza_prim_elementwise_where(int32_t op_kind, const uint8_t *d_cond_or_
         const uint64_t n = dst_out->row_count;
         if (n == 0u) { dst_out->has_nulls = 0u; return TENZZA_PRIM_OK; }
         if (!dst_out->d_data) return TENZZA_PRIM_ERR_INVALID_ARG;
-        DefaultStreamFenceAdv fence;
+        tenzza::runtime::DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
-        if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         const uint64_t s0 = static_cast<uint64_t>(scalar_a), st = static_cast<uint64_t>(scalar_b);
         const uint32_t blocks = GridBlocks(n);
         if (dt == TENZZA_DTYPE_I32)
@@ -1746,11 +1732,11 @@ int32_t tenzza_prim_elementwise_where(int32_t op_kind, const uint8_t *d_cond_or_
         if (total == 0u) { dst_out->row_count = 0u; dst_out->has_nulls = 0u; return TENZZA_PRIM_OK; }
         if (!dst_out->d_data || (n1 > 0u && !lhs_or_null->d_data) || (n2 > 0u && !rhs_or_null->d_data))
             return TENZZA_PRIM_ERR_INVALID_ARG;
-        DefaultStreamFenceAdv fence;
+        tenzza::runtime::DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
-        if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         const size_t eb = tenzza::runtime::table::DTypeByteWidth(static_cast<TenzzaDType>(dst_out->dtype));
         if (n1 > 0u)
             TENZZA_TRY_HIP(hipMemcpyAsync(dst_out->d_data, lhs_or_null->d_data, static_cast<size_t>(n1) * eb,
@@ -1774,11 +1760,11 @@ int32_t tenzza_prim_elementwise_where(int32_t op_kind, const uint8_t *d_cond_or_
         const uint64_t n = dst_out->row_count;
         if (n == 0u) { dst_out->has_nulls = 0u; return TENZZA_PRIM_OK; }
         if (!dst_out->d_data) return TENZZA_PRIM_ERR_INVALID_ARG;
-        DefaultStreamFenceAdv fence;
+        tenzza::runtime::DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
-        if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         const uint64_t raw64 =
             (dst_out->dtype == TENZZA_DTYPE_BOOL) ? (scalar_a != 0 ? 1ULL : 0ULL) : static_cast<uint64_t>(scalar_a);
         const int32_t drc = DispatchByByteWidth(
@@ -1805,10 +1791,10 @@ int32_t tenzza_prim_elementwise_where(int32_t op_kind, const uint8_t *d_cond_or_
         const uint64_t n = lhs_or_null->row_count;
         if (n == 0u) { dst_out->row_count = 0u; dst_out->has_nulls = 0u; return TENZZA_PRIM_OK; }
         if (!dst_out->d_valid_bits) return TENZZA_PRIM_ERR_INVALID_ARG;
-        DefaultStreamFenceAdv fence;
+        tenzza::runtime::DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
-        if (!fence.Wait(sc.stream())) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        if (!fence.Wait(sc.stream(), device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
         const uint64_t *rhs_bits =
             (op_kind == TENZZA_EW_VALIDITY_NOT || !rhs_or_null) ? nullptr : rhs_or_null->d_valid_bits;
         return FinalizeOptionalValid(
@@ -1848,12 +1834,12 @@ int32_t tenzza_prim_compress_string(const TenzzaColumnView *src,
         if (!src->d_offs || (src->byte_count > 0u && !src->d_data)) {
             return TENZZA_PRIM_ERR_INVALID_ARG;
         }
-        DefaultStreamFenceAdv fence;
+        tenzza::runtime::DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
             tenzza::runtime::arena_pool::ExecLane::FAST, kMinScratchBytes, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
-        if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
         auto *d_flags = reinterpret_cast<uint32_t *>(sc.d_base());
         TENZZA_TRY_HIP(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 3u, stream));
@@ -1899,12 +1885,12 @@ int32_t tenzza_prim_compress_string(const TenzzaColumnView *src,
         const auto scol = tenzza::storage::internal::MakeFlexStrColDev(entry.get());
         if (scol.kind == 0) return TENZZA_PRIM_ERR_INVALID_ARG;
 
-        DefaultStreamFenceAdv fence;
+        tenzza::runtime::DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
             tenzza::runtime::arena_pool::ExecLane::FAST, kMinScratchBytes, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
-        if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
         auto *d_flags = reinterpret_cast<uint32_t *>(sc.d_base());
         TENZZA_TRY_HIP(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream));
@@ -1962,12 +1948,12 @@ int32_t tenzza_prim_scatter_bool(const TenzzaColumnView *src_bool,
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
 
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
         tenzza::runtime::arena_pool::ExecLane::FAST, kMinScratchBytes, device_id);
     if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     TENZZA_TRY_HIP(hipMemsetAsync(dst_out->d_data, 0, static_cast<size_t>(dst_rows), stream));
     if (dst_out->d_valid_bits != nullptr) {
@@ -2008,11 +1994,11 @@ int32_t tenzza_prim_pack_bool_to_bitmask(const uint8_t *d_bool_data,
     if (row_count == 0u) return TENZZA_PRIM_OK;
     if (!d_bool_data || !d_dst_bits) return TENZZA_PRIM_ERR_INVALID_ARG;
 
-    DefaultStreamFenceAdv fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 0u, device_id);
     if (!sc) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
 
     const uint32_t grid = GridBlocks(row_count);
     const bool has_in = (d_in_mask_or_null != nullptr);

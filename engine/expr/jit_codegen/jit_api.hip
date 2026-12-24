@@ -2,6 +2,7 @@
 #include "runtime/cancellation.hpp"
 #include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "expr/expr_bytecode_vm.hpp"
 #include "cuda_hip_emitter.hpp"
 #include "jit_cache.hpp"
@@ -12,9 +13,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <mutex>
-#include <unordered_map>
-#include <vector>
 
 namespace tenzza::jit {
 
@@ -27,58 +25,6 @@ struct KernelInputs {
     const void *data[kMaxInputs];
     const uint64_t *valid[kMaxInputs];
 };
-
-struct JitFenceEventPool {
-    std::mutex mu;
-    std::unordered_map<int, std::vector<hipEvent_t>> free_events;
-
-    hipEvent_t Acquire(int device) {
-        {
-            std::lock_guard<std::mutex> g(mu);
-            auto &vec = free_events[device];
-            if (!vec.empty()) {
-                hipEvent_t ev = vec.back();
-                vec.pop_back();
-                return ev;
-            }
-        }
-        hipEvent_t ev = nullptr;
-        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
-            (void)hipGetLastError();
-            return nullptr;
-        }
-        return ev;
-    }
-
-    void Release(int device, hipEvent_t ev) {
-        if (!ev) return;
-        std::lock_guard<std::mutex> g(mu);
-        auto &vec = free_events[device];
-        if (vec.size() < 32u) {
-            vec.push_back(ev);
-        } else {
-            (void)hipEventDestroy(ev);
-        }
-    }
-};
-
-JitFenceEventPool &FencePool() {
-    static JitFenceEventPool *const pool = new JitFenceEventPool();
-    return *pool;
-}
-
-bool FenceInputs(hipStream_t stream, int device, hipEvent_t &event_out) {
-    event_out = FencePool().Acquire(device);
-    if (!event_out) return false;
-    if (hipEventRecord(event_out, nullptr) != hipSuccess ||
-        hipStreamWaitEvent(stream, event_out, 0u) != hipSuccess) {
-        (void)hipGetLastError();
-        FencePool().Release(device, event_out);
-        event_out = nullptr;
-        return false;
-    }
-    return true;
-}
 
 int Execute(const CompiledJitModule &module, KernelInputs &columns, const LiteralBindings &bindings,
             uint64_t rows, TenzzaColumnView &output, const uint8_t *predicates, int device) {
@@ -99,16 +45,11 @@ int Execute(const CompiledJitModule &module, KernelInputs &columns, const Litera
     const size_t slot_bytes = (bindings.count + (bindings.wide ? kSlots : 0)) * sizeof(uint64_t);
     int flags[2]{};
     const size_t bytes = slot_bytes + sizeof(flags);
+    runtime::DefaultStreamFence fence;
     auto lease = runtime::arena_pool::ArenaPool().Acquire(runtime::arena_pool::ExecLane::FAST, bytes, device);
     if (!lease || !lease.Ensure(bytes, bytes, device)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     auto stream = lease.stream();
-    hipEvent_t fence_ev = nullptr;
-    if (!FenceInputs(stream, device, fence_ev)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    struct ReleaseFence {
-        int dev;
-        hipEvent_t ev;
-        ~ReleaseFence() { FencePool().Release(dev, ev); }
-    } release_fence{device, fence_ev};
+    if (!fence.Wait(stream, device)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     auto host = lease.h_meta();
     auto slots = lease.d_base();
     auto errors = slots + slot_bytes;

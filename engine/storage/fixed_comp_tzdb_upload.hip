@@ -4,12 +4,10 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero external framework).
 #include "storage/fixed_comp_internal.hpp"
 #include "runtime/fast_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <condition_variable>
 #include <thread>
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 
 namespace tenzza::storage::internal {
 using namespace fixed_comp_detail;
@@ -601,50 +599,14 @@ struct FixedAsyncPipeLease {
     ~FixedAsyncPipeLease() { Release(); }
 };
 
-struct OptionalDevicePoolOps {
-    using AllocFn = int32_t (*)(uint64_t, void **, int32_t);
-    using FreeFn = int32_t (*)(void *, int32_t);
-    AllocFn alloc_fn = nullptr;
-    FreeFn free_fn = nullptr;
-};
-
-static const OptionalDevicePoolOps &GetOptionalDevicePoolOps() {
-    static const OptionalDevicePoolOps ops = []() -> OptionalDevicePoolOps {
-        OptionalDevicePoolOps res{};
-#if !defined(_WIN32)
-        auto resolve = [](const char *sym_name) -> void * {
-            void *sym = dlsym(RTLD_DEFAULT, sym_name);
-            if (!sym) {
-                Dl_info info{};
-                if (dladdr(reinterpret_cast<const void *>(&GetOptionalDevicePoolOps), &info) != 0 &&
-                    info.dli_fname != nullptr) {
-                    if (void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
-                        sym = dlsym(self_h, sym_name);
-                        dlclose(self_h);
-                    }
-                }
-            }
-            return sym;
-        };
-        void *sa = resolve("tenzza_device_alloc");
-        void *sf = resolve("tenzza_device_free");
-        if (sa && sf) {
-            std::memcpy(&res.alloc_fn, &sa, sizeof(res.alloc_fn));
-            std::memcpy(&res.free_fn, &sf, sizeof(res.free_fn));
-        }
-#endif
-        return res;
-    }();
-    return ops;
-}
-
+// Cross-TU device-pool allocation wrappers declared in fixed_comp_internal.hpp
+// (used by fixed_comp_unpack.hip); directly backed by canonical tenzza_device_alloc/free.
 bool TryAllocViaOptionalDevicePool(void **out_ptr, size_t bytes) {
     if (!out_ptr || bytes == 0u) return false;
     *out_ptr = nullptr;
-    const auto &ops = GetOptionalDevicePoolOps();
-    if (!ops.alloc_fn || !ops.free_fn) return false;
     void *p = nullptr;
-    if (ops.alloc_fn(static_cast<uint64_t>(bytes), &p, 0) == 0 && p != nullptr) {
+    if (tenzza_device_alloc(static_cast<uint64_t>(bytes), &p, 0) == TENZZA_PRIM_OK &&
+        p != nullptr) {
         *out_ptr = p;
         return true;
     }
@@ -653,28 +615,56 @@ bool TryAllocViaOptionalDevicePool(void **out_ptr, size_t bytes) {
 
 void FreeViaOptionalDevicePool(void *ptr) {
     if (!ptr) return;
-    const auto &ops = GetOptionalDevicePoolOps();
-    if (ops.free_fn) {
-        (void)ops.free_fn(ptr, 0);
-    } else {
-        (void)hipFree(ptr);
-    }
+    (void)tenzza_device_free(ptr, 0);
 }
 
-struct FixedTempDeviceBuf {
+// Eviction-aware device scratch owner for TZDB fixed-width streaming upload.
+// Primary path delegates directly to canonical StreamScopedDeviceBuf (unified DevicePool slabs
+// with zero-stall DeviceFreeOnStream when sync_stream is bound); falls back to
+// StoreAllocWithEvict(..., protect) with SyncStreamOnDevice before hipFree.
+struct FixedEvictStoreBuf {
     uint8_t *ptr = nullptr;
     size_t cap = 0u;
-    bool from_pool = false;
     hipStream_t sync_stream = nullptr;
+    tenzza::runtime::StreamScopedDeviceBuf pool_buf;
 
-    void Reset() {
-        if (ptr) {
-            if (sync_stream) (void)hipStreamSynchronize(sync_stream);
-            if (from_pool) FreeViaOptionalDevicePool(ptr);
-            else (void)hipFree(ptr);
+    FixedEvictStoreBuf() = default;
+    FixedEvictStoreBuf(const FixedEvictStoreBuf &) = delete;
+    FixedEvictStoreBuf &operator=(const FixedEvictStoreBuf &) = delete;
+
+    void BindStream(hipStream_t s) noexcept {
+        sync_stream = s;
+        if (pool_buf.ptr != nullptr && s != nullptr) {
+            pool_buf.BindStream(s);
+        }
+    }
+
+    void MarkSynced() noexcept {
+        sync_stream = nullptr;
+        if (pool_buf.ptr != nullptr) {
+            pool_buf.MarkSynced();
+        }
+    }
+
+    void Reset() noexcept {
+        if (pool_buf.ptr != nullptr) {
+            if (sync_stream != nullptr &&
+                (!pool_buf.stream_bound || pool_buf.stream != sync_stream)) {
+                pool_buf.BindStream(sync_stream);
+            }
+            pool_buf.Reset();
             ptr = nullptr;
             cap = 0u;
-            from_pool = false;
+            sync_stream = nullptr;
+            return;
+        }
+        if (ptr != nullptr) {
+            if (sync_stream != nullptr) {
+                tenzza::runtime::SyncStreamOnDevice(0, sync_stream);
+            }
+            (void)hipFree(ptr);
+            ptr = nullptr;
+            cap = 0u;
             sync_stream = nullptr;
         }
     }
@@ -682,22 +672,20 @@ struct FixedTempDeviceBuf {
     bool Alloc(size_t bytes, const void *protect = nullptr) {
         Reset();
         const size_t need = std::max<size_t>(256u, Align256(bytes));
-        void *p = nullptr;
-        if (TryAllocViaOptionalDevicePool(&p, need)) {
-            ptr = static_cast<uint8_t *>(p);
+        if (pool_buf.Alloc(static_cast<uint64_t>(need), 0)) {
+            ptr = pool_buf.As<uint8_t>();
             cap = need;
-            from_pool = true;
             return true;
         }
+        pool_buf.Reset();
         uint8_t *sp = nullptr;
         if (!StoreAllocWithEvict(&sp, need, protect)) return false;
         ptr = sp;
         cap = need;
-        from_pool = false;
         return true;
     }
 
-    ~FixedTempDeviceBuf() { Reset(); }
+    ~FixedEvictStoreBuf() { Reset(); }
 };
 
 static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
@@ -1197,7 +1185,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         } ring;
         if (!ring.Init(max_slot_bytes, num_ring_slots, slot.pinned, slot.bytes)) return nullptr;
 
-        FixedTempDeviceBuf d_src_priv[kFixedPipeRingSlots];
+        FixedEvictStoreBuf d_src_priv[kFixedPipeRingSlots];
         uint8_t *d_src_slot[kFixedPipeRingSlots] = {nullptr, nullptr, nullptr};
         size_t d_src_slot_cap[kFixedPipeRingSlots] = {0u, 0u, 0u};
 
@@ -1230,7 +1218,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         for (uint32_t i = 0u; i < num_chunks; ++i) {
             if (chunk_to_rle_seg[i] >= 0) ++total_rle_chunks;
         }
-        FixedTempDeviceBuf d_all_rle_out_buf;
+        FixedEvictStoreBuf d_all_rle_out_buf;
         TzdbRleGpuOutMeta *d_all_rle_out = nullptr;
         if (total_rle_chunks > 0u) {
             const size_t out_bytes =
@@ -1238,7 +1226,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             if (!d_all_rle_out_buf.Alloc(out_bytes, nullptr)) return nullptr;
             d_all_rle_out = reinterpret_cast<TzdbRleGpuOutMeta *>(d_all_rle_out_buf.ptr);
         }
-        FixedTempDeviceBuf d_rle_jobs_slot[kFixedPipeRingSlots];
+        FixedEvictStoreBuf d_rle_jobs_slot[kFixedPipeRingSlots];
         std::vector<TzdbRleGpuJob> h_rle_jobs_slot[kFixedPipeRingSlots];
         struct PendingRleFinal {
             uint32_t gi;
@@ -1249,7 +1237,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         std::vector<PendingRleFinal> all_rle_finals;
         all_rle_finals.reserve(total_rle_chunks);
 
-        FixedTempDeviceBuf d_wave_wide_buf;
+        FixedEvictStoreBuf d_wave_wide_buf;
         uint8_t *d_wave_wide = nullptr;
         size_t wave_wide_bytes = 0u;
         if (need_wave_stage && max_wave_dec_rows > 0ULL) {
@@ -1260,7 +1248,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             d_wave_wide = d_wave_wide_buf.ptr;
         }
 
-        FixedTempDeviceBuf d_post_jobs[kFixedPipeRingSlots];
+        FixedEvictStoreBuf d_post_jobs[kFixedPipeRingSlots];
         std::vector<TzdbForBpEncodeJob> h_bp_jobs_slot[kFixedPipeRingSlots];
         std::vector<TzdbNarrowFlatJob> h_flat_jobs_slot[kFixedPipeRingSlots];
 
@@ -1842,7 +1830,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     Align256(static_cast<size_t>(num_dec) * sizeof(TzdbDecodedSegMeta)) +
                     2u * Align256(static_cast<size_t>(num_dec) * sizeof(int64_t)) +
                     2u * Align256(static_cast<size_t>(num_dec) * sizeof(uint32_t));
-                FixedTempDeviceBuf d_mm_raw;
+                FixedEvictStoreBuf d_mm_raw;
                 uint8_t *d_mm_use = nullptr;
                 size_t d_mm_cap = 0u;
                 if (slot.device_staging != nullptr && mm_bytes <= slot.device_staging_bytes) {
@@ -1850,7 +1838,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     d_mm_cap = slot.device_staging_bytes;
                 } else {
                     if (!d_mm_raw.Alloc(mm_bytes, nullptr)) return nullptr;
-                    d_mm_raw.sync_stream = slot.stream;
+                    d_mm_raw.BindStream(slot.stream);
                     d_mm_use = d_mm_raw.ptr;
                     d_mm_cap = d_mm_raw.cap;
                 }
@@ -1898,7 +1886,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     (void)hipGetLastError();
                     return nullptr;
                 }
-                d_mm_raw.sync_stream = nullptr;
+                d_mm_raw.MarkSynced();
                 for (uint32_t k = 0u; k < num_dec; ++k) {
                     const uint32_t si = need_mm[k].seg_idx;
                     FixedCompSegDesc &seg = col->h_segs[si];

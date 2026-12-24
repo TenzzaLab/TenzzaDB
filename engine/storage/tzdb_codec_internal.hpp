@@ -6,6 +6,7 @@
 
 #include "tenzza_storage_api.h"
 #include "runtime/gpu_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -56,35 +57,74 @@ inline bool EnsureActiveDevice(int *out_dev) {
 }
 
 template <typename T>
-struct DevBuf {
+struct TzdbDecodeBufAdapter : private tenzza::runtime::StreamScopedDeviceBuf {
+    using Base = tenzza::runtime::StreamScopedDeviceBuf;
     T *ptr = nullptr;
     size_t count = 0u;
 
     bool Alloc(size_t n) {
         Free();
         if (n == 0u) return true;
-        if (hipMalloc(&ptr, n * sizeof(T)) != hipSuccess) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) return false;
+        int cur = 0;
+        if (hipGetDevice(&cur) != hipSuccess || cur < 0) {
             (void)hipGetLastError();
-            ptr = nullptr;
+            cur = 0;
+        }
+        if (!Base::Alloc(static_cast<uint64_t>(n * sizeof(T)), static_cast<int32_t>(cur))) {
+            Base::Reset();
             return false;
         }
+        ptr = Base::As<T>();
         count = n;
         return true;
     }
 
-    void Free() {
-        if (ptr) {
-            (void)hipFree(ptr);
+    bool Alloc(size_t n, hipStream_t stream) {
+        Free();
+        if (n == 0u) return true;
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) return false;
+        int cur = 0;
+        if (hipGetDevice(&cur) != hipSuccess || cur < 0) {
+            (void)hipGetLastError();
+            cur = 0;
+        }
+        if (!Base::Alloc(static_cast<uint64_t>(n * sizeof(T)), static_cast<int32_t>(cur),
+                         stream)) {
+            Base::Reset();
+            return false;
+        }
+        ptr = Base::As<T>();
+        count = n;
+        return true;
+    }
+
+    void Free() noexcept {
+        if (ptr != nullptr) {
+            // Untouched callers (tzdb_decode_fixed.hip, tzdb_decode_varchar.hip) declare
+            // DevBuf after TzdbEncodeWorkspaceLease and call 1-arg Alloc(n) before async
+            // work on lease.stream(). Synchronize before returning unbound slabs to
+            // DevicePool (preserving prior hipFree safety on early error exits).
+            if (!Base::stream_bound) {
+                tenzza::runtime::ScopedFenceDeviceGuard dev_guard(Base::dev);
+                if (dev_guard.ok) {
+                    (void)hipDeviceSynchronize();
+                }
+            }
+            Base::Reset();
             ptr = nullptr;
             count = 0u;
         }
     }
 
-    ~DevBuf() { Free(); }
-    DevBuf() = default;
-    DevBuf(const DevBuf &) = delete;
-    DevBuf &operator=(const DevBuf &) = delete;
+    ~TzdbDecodeBufAdapter() noexcept { Free(); }
+    TzdbDecodeBufAdapter() noexcept = default;
+    TzdbDecodeBufAdapter(const TzdbDecodeBufAdapter &) = delete;
+    TzdbDecodeBufAdapter &operator=(const TzdbDecodeBufAdapter &) = delete;
 };
+
+template <typename T>
+using DevBuf = TzdbDecodeBufAdapter<T>;
 
 template <typename T>
 struct ReusableDevBuf {

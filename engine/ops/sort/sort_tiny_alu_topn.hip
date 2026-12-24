@@ -11,11 +11,13 @@
 #include "runtime/cancellation.hpp"
 #include "runtime/runtime_policy.hpp"
 #include "runtime/gpu_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace tenzza::sort::tiny_topn {
@@ -63,26 +65,6 @@ inline size_t FixedWidthForSortDType(int32_t dt) {
     }
 }
 
-struct ScopedSortDevBufs {
-    std::vector<void *> ptrs;
-    ~ScopedSortDevBufs() {
-        for (void *p : ptrs) {
-            if (p != nullptr) (void)hipFree(p);
-        }
-    }
-    void *AllocBytes(size_t bytes) {
-        void *p = nullptr;
-        if (HipFail(hipMalloc(&p, bytes == 0u ? 16u : bytes))) return nullptr;
-        ptrs.push_back(p);
-        return p;
-    }
-    template <typename T>
-    T *Alloc(size_t count) {
-        size_t bytes = 0u;
-        return MulOverflow(count, sizeof(T), &bytes) ? nullptr : static_cast<T *>(AllocBytes(bytes));
-    }
-};
-
 inline int32_t MapExprStatusToSortStatus(int32_t erc) {
     switch (erc) {
     case TENZZA_EXPR_OK:
@@ -105,7 +87,7 @@ inline int32_t EvalSortKeyExprToFlatView(const TenzzaExprProgramDesc *prog,
                                          const TenzzaTableDesc *input_table,
                                          const uint64_t *d_filter_bitmask_or_null,
                                          int32_t device_id,
-                                         ScopedSortDevBufs &temp_bufs,
+                                         std::vector<tenzza::runtime::StreamScopedDeviceBuf> &temp_bufs,
                                          TenzzaColumnView &view_out) {
     const uint64_t n = input_table->row_count;
     const int32_t out_dt = static_cast<int32_t>(prog->output_dtype);
@@ -123,12 +105,21 @@ inline int32_t EvalSortKeyExprToFlatView(const TenzzaExprProgramDesc *prog,
         return TENZZA_SORT_ERR_DEVICE_ALLOC;
     }
     const size_t valid_words = static_cast<size_t>((n + 63ULL) >> 6u);
-    void *d_data = temp_bufs.AllocBytes(data_bytes);
-    uint64_t *d_valid = temp_bufs.Alloc<uint64_t>(valid_words);
-    if (!d_data || !d_valid) return TENZZA_SORT_ERR_DEVICE_ALLOC;
+    size_t valid_bytes = 0u;
+    if (MulOverflow(valid_words, sizeof(uint64_t), &valid_bytes)) {
+        return TENZZA_SORT_ERR_DEVICE_ALLOC;
+    }
+    tenzza::runtime::StreamScopedDeviceBuf data_buf(device_id, nullptr);
+    tenzza::runtime::StreamScopedDeviceBuf valid_buf(device_id, nullptr);
+    if (!data_buf.Alloc(static_cast<uint64_t>(data_bytes == 0u ? 16u : data_bytes)) ||
+        !valid_buf.Alloc(static_cast<uint64_t>(valid_bytes == 0u ? 16u : valid_bytes))) {
+        return TENZZA_SORT_ERR_DEVICE_ALLOC;
+    }
 
-    view_out.d_data = d_data;
-    view_out.d_valid_bits = d_valid;
+    view_out.d_data = data_buf.ptr;
+    view_out.d_valid_bits = valid_buf.As<uint64_t>();
+    temp_bufs.push_back(std::move(data_buf));
+    temp_bufs.push_back(std::move(valid_buf));
 
     const uint32_t eff_num_inputs =
         (prog->num_inputs > 0u) ? static_cast<uint32_t>(prog->num_inputs) : input_table->num_cols;
@@ -254,7 +245,7 @@ extern "C" int32_t tenzza_sort_tiny_alu_topn(
         return TENZZA_SORT_OK;
     }
 
-    ScopedSortDevBufs temp_bufs;
+    std::vector<tenzza::runtime::StreamScopedDeviceBuf> temp_bufs;
     std::vector<TenzzaColumnView> eff_cols;
     eff_cols.reserve(static_cast<size_t>(input_table->num_cols) + plan->num_keys);
     for (uint32_t c = 0u; c < input_table->num_cols; ++c) {

@@ -15,11 +15,11 @@
 #include "expr/expr_logical_cast.hpp"
 #include "expr/expr_row_errors.hpp"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace tenzza::expr::fast {
@@ -706,72 +706,6 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
     if (l_fb != 0u) atomicOr(&d_flags[2], 1u);
 }
 
-struct FastVmFenceEventPool {
-    static constexpr size_t kMaxCachedEvents = 64u;
-    std::mutex mu;
-    std::vector<hipEvent_t> free_events;
-};
-
-inline FastVmFenceEventPool &FastFenceEventPool() {
-    static auto *pool = new FastVmFenceEventPool();
-    return *pool;
-}
-
-inline hipEvent_t AcquireFastFenceEvent(int32_t device_id) {
-    if (device_id == 0) {
-        auto &pool = FastFenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (!pool.free_events.empty()) {
-            hipEvent_t ev = pool.free_events.back();
-            pool.free_events.pop_back();
-            return ev;
-        }
-    }
-    hipEvent_t ev = nullptr;
-    if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
-        (void)hipGetLastError();
-        return nullptr;
-    }
-    return ev;
-}
-
-inline void ReleaseFastFenceEvent(hipEvent_t ev, int32_t device_id) {
-    if (ev == nullptr) return;
-    if (device_id == 0 && hipEventQuery(ev) == hipSuccess) {
-        auto &pool = FastFenceEventPool();
-        std::lock_guard<std::mutex> lk(pool.mu);
-        if (pool.free_events.size() < FastVmFenceEventPool::kMaxCachedEvents) {
-            pool.free_events.push_back(ev);
-            return;
-        }
-    } else {
-        (void)hipGetLastError();
-    }
-    (void)hipEventDestroy(ev);
-}
-
-struct FastDefaultStreamFence {
-    hipEvent_t ev = nullptr;
-    int32_t dev_id = -1;
-    bool Wait(hipStream_t stream, int32_t device_id) {
-        dev_id = device_id;
-        ev = AcquireFastFenceEvent(dev_id);
-        if (ev == nullptr) return false;
-        if (hipEventRecord(ev, nullptr) != hipSuccess ||
-            hipStreamWaitEvent(stream, ev, 0u) != hipSuccess) {
-            (void)hipGetLastError();
-            return false;
-        }
-        return true;
-    }
-    ~FastDefaultStreamFence() {
-        if (ev != nullptr) {
-            ReleaseFastFenceEvent(ev, dev_id);
-            ev = nullptr;
-        }
-    }
-};
-
 // Dispatches register-cached / compressed-direct / direct-bitmask E3 fixed VM.
 // Returns TENZZA_EXPR_OK on completion, or a negative TenzzaExprStatus on error, or `1` if a
 // compressed column hit an unknown encoding and requires flat fallback.
@@ -826,7 +760,7 @@ inline int32_t DispatchFastVmFixed(const TenzzaExprProgramDesc *prog,
                              align_up(sizeof(tenzza::expr::ExprProgramMeta), 64u) +
                              align_up(cols_bytes, 64u) + 64u;
 
-    FastDefaultStreamFence fence;
+    tenzza::runtime::DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, need_dev,
                                                    device_id);
     if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
