@@ -11,7 +11,7 @@
 // Strict -std=c++11 compliant.
 #pragma once
 
-#include "planner/func_alias_canonical.hpp"
+#include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
@@ -836,11 +836,12 @@ inline bool IsSafePassThroughOp(const LogicalOperator &op) {
 }
 
 inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
-                                         std::vector<LogicalOperator *> &ancestors, int depth) {
+                                         std::vector<LogicalOperator *> &ancestors, int depth,
+                                         uint32_t *inlined_count_out) {
     if (!op || depth > 128) return;
     ancestors.push_back(op.get());
     for (size_t c = 0u; c < op->children.size(); ++c) {
-        InlineGpuCseHoistedExprsImpl(op->children[c], ancestors, depth + 1);
+        InlineGpuCseHoistedExprsImpl(op->children[c], ancestors, depth + 1, inlined_count_out);
     }
     ancestors.pop_back();
 
@@ -985,6 +986,7 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
         }
 
         unique_ptr<Expression> orig_expr_copy = inner.expressions[s]->Copy();
+        bool any_hop_rewritten = false;
         for (size_t hi = 0u; hi < chain.size(); ++hi) {
             LogicalOperator *hop = chain[hi].op;
             bool hop_needs_rewrite = false;
@@ -1007,6 +1009,7 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
                 });
             }
             if (!hop_needs_rewrite) continue;
+            any_hop_rewritten = true;
 
             unique_ptr<Expression> hop_repl = orig_expr_copy->Copy();
             RewriteLeafRefsForHop(hop_repl, inner, s, chain, hi);
@@ -1045,12 +1048,16 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
             chain[hi].op->types.clear();
             chain[hi].op->ResolveOperatorTypes();
         }
+        if ((any_hop_rewritten || replace_slot_with_zero) && inlined_count_out != nullptr) {
+            ++(*inlined_count_out);
+        }
     }
 }
 
-inline void InlineGpuCseHoistedExprs(unique_ptr<LogicalOperator> &op, int depth) {
+inline void InlineGpuCseHoistedExprs(unique_ptr<LogicalOperator> &op, int depth,
+                                     uint32_t *inlined_count_out = nullptr) {
     std::vector<LogicalOperator *> ancestors;
-    InlineGpuCseHoistedExprsImpl(op, ancestors, depth);
+    InlineGpuCseHoistedExprsImpl(op, ancestors, depth, inlined_count_out);
 }
 
 } // namespace gpu_cse_detail

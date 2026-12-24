@@ -555,3 +555,194 @@ def test_always_on_ds1_base_fixed_comp_and_qualify_zero_evict(
             assert jit_after["jit_reuse"] == jit_before["jit_reuse"], (jit_before, jit_after)
     finally:
         con_gpu.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice S-4A3 / SC-17: Logical Optimizer PassManager, tenzza_disable_rule,
+# white-box EXPLAIN telemetry & Release-Active VerifyLogicalPlanInvariants
+# ---------------------------------------------------------------------------
+
+
+def test_logical_optimizer_disable_rule_validation_and_explain_telemetry_sc17(
+    arch_runtime_db: dict[str, Path],
+) -> None:
+    """SC-17: Invalid rule raises InvalidInputException; EXPLAIN shows disabled/fired/planning_us."""
+    db_path = arch_runtime_db["main"]
+    device = _GPU_DEVICE
+    assert device is not None
+    con_gpu = tenzza.connect(
+        str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        # 1. Invalid rule name fails loudly with InvalidInputException listing all valid rules.
+        with pytest.raises(duckdb.InvalidInputException) as exc_info:
+            con_gpu.execute("SET tenzza_disable_rule = 'NonExistentRule'")
+        err_msg = str(exc_info.value)
+        for rule_name in (
+            "CanonicalizeFuncAliases",
+            "ExpandScalarMacros",
+            "StripCompressShells",
+            "FoldSmallChunkGetToIn",
+            "InlineLogicalCse",
+            "CollapseTrivialProjections",
+            "FilterProvenance",
+            "DagCteAndRollupShare",
+            "FunctionalDependencyStrip",
+            "DictPropagation",
+            "SubtreeMultiAggRecognize",
+        ):
+            assert rule_name in err_msg, f"Missing valid rule {rule_name} in: {err_msg}"
+
+        # 2. SET tenzza_disable_rule = 'InlineLogicalCse' -> EXPLAIN shows white-box telemetry.
+        con_gpu.execute("SET explain_output = 'all'")
+        con_gpu.execute("SET tenzza_disable_rule = 'InlineLogicalCse'")
+        explain_sql = (
+            "EXPLAIN (FORMAT JSON) "
+            "SELECT id, len(a), substr(b, 1, 3), split_part(csv_s, ',', 2), "
+            "md5_number_lower(a) FROM t WHERE iv > 0 ORDER BY id"
+        )
+        rows = con_gpu.execute(explain_sql).fetchall()
+        logical_opt_rows = [str(val) for key, val in rows if key == "logical_opt"]
+        assert logical_opt_rows, f"Expected logical_opt row in EXPLAIN: {rows}"
+        logical_opt_text = "\n".join(logical_opt_rows)
+        assert "disabled_rules" in logical_opt_text, logical_opt_text
+        assert "InlineLogicalCse" in logical_opt_text, logical_opt_text
+        assert "fired_rules" in logical_opt_text, logical_opt_text
+        assert "CanonicalizeFuncAliases" in logical_opt_text, logical_opt_text
+        assert "planning_us" in logical_opt_text, logical_opt_text
+
+        # 3. Reset via SET tenzza_disable_rule = '' clears disabled_rules cleanly.
+        con_gpu.execute("SET tenzza_disable_rule = ''")
+        rows_after = con_gpu.execute(explain_sql).fetchall()
+        logical_opt_after = "\n".join(
+            str(val) for key, val in rows_after if key == "logical_opt"
+        )
+        assert "disabled_rules" not in logical_opt_after, logical_opt_after
+        assert "fired_rules" in logical_opt_after, logical_opt_after
+        assert "planning_us" in logical_opt_after, logical_opt_after
+    finally:
+        con_gpu.close()
+
+
+def test_logical_optimizer_verify_plan_invariants_sql_parity_sc17(
+    arch_runtime_db: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SC-17: Representative SQL executes cleanly with exact parity under VerifyLogicalPlanInvariants."""
+    monkeypatch.setenv("TENZZA_VERIFY_PLAN_INVARIANTS", "1")
+    main_db = arch_runtime_db["main"]
+    fc_src = arch_runtime_db["fc_src"]
+    fc_view = arch_runtime_db["fc_view"]
+
+    main_queries = [
+        (
+            "filter_alias_macros",
+            """
+            SELECT id,
+                   len(a) AS l_a,
+                   substr(b, 1, 4) AS sub_b,
+                   starts_with(a, 'kit') AS pfx,
+                   split_part(csv_s, ',', 2) AS sp2,
+                   md5_number_lower(a) AS m_lo,
+                   md5_number_upper(b) AS m_hi
+            FROM t
+            WHERE iv > -5 AND id IN (1, 2, 3, 5, 8, 13, 21)
+            ORDER BY id
+            """,
+        ),
+        (
+            "cse_and_split_part_multi",
+            """
+            SELECT id,
+                   split_part(csv_s, ',', 1) AS p1,
+                   split_part(csv_s, ',', 3) AS p3,
+                   md5_number_lower(csv_s) AS h_lo,
+                   md5_number_upper(csv_s) AS h_hi
+            FROM t
+            WHERE id <= 16
+            ORDER BY id
+            """,
+        ),
+        (
+            "self_join_and_agg",
+            """
+            SELECT t1.id % 4 AS bucket,
+                   COUNT(*) AS cnt,
+                   SUM(t1.iv + t2.iv) AS sum_iv,
+                   MAX(len(t1.a)) AS max_len
+            FROM t t1
+            JOIN t t2 ON t1.id = t2.id
+            WHERE t1.iv >= -10
+            GROUP BY t1.id % 4
+            ORDER BY bucket
+            """,
+        ),
+        (
+            "window_and_sort",
+            """
+            SELECT id,
+                   iv,
+                   ROW_NUMBER() OVER (PARTITION BY id % 4 ORDER BY iv DESC, id ASC) AS rn
+            FROM t
+            ORDER BY id
+            """,
+        ),
+    ]
+
+    oracle_main = duckdb.connect(str(main_db), read_only=True, config={"threads": "2"})
+    try:
+        expected_main = {name: oracle_main.execute(sql).fetchall() for name, sql in main_queries}
+    finally:
+        oracle_main.close()
+
+    device = _GPU_DEVICE
+    assert device is not None
+    con_main = tenzza.connect(
+        str(main_db), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con_main.execute("SET tenzza_verify_plan_invariants = true")
+        for name, sql in main_queries:
+            actual = con_main.execute(sql).fetchall()
+            _assert_rows_equal(actual, expected_main[name], f"[SC-17 main] {name}")
+    finally:
+        con_main.close()
+
+    fc_queries = [
+        (
+            "compress_shell_sort_topn",
+            """
+            SELECT id, grp, val
+            FROM fc_tbl
+            WHERE grp < 8
+            ORDER BY val DESC, id ASC
+            LIMIT 25
+            """,
+        ),
+        (
+            "compress_shell_grouped_agg",
+            """
+            SELECT grp, COUNT(*) AS cnt, SUM(val) AS s_val
+            FROM fc_tbl
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+    ]
+
+    oracle_fc = duckdb.connect(str(fc_src), read_only=True, config={"threads": "2"})
+    try:
+        expected_fc = {name: oracle_fc.execute(sql).fetchall() for name, sql in fc_queries}
+    finally:
+        oracle_fc.close()
+
+    con_fc = tenzza.connect(
+        str(fc_view), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con_fc.execute("SET tenzza_verify_plan_invariants = true")
+        for name, sql in fc_queries:
+            actual = con_fc.execute(sql).fetchall()
+            _assert_rows_equal(actual, expected_fc[name], f"[SC-17 fc] {name}")
+    finally:
+        con_fc.close()

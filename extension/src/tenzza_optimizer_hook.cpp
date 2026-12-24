@@ -4,6 +4,8 @@
 #include "abi/native_backend.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "common/config_flags.hpp"
+#include "optimizer/logical/logical_pass_manager.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "plan/pipeline_ir.hpp"
 #include "storage/table_cache_invalidation.hpp"
 #include "planner/expr_program_lowerer.hpp"
@@ -92,9 +94,10 @@ bool ExpressionContainsStatusFunction(const Expression &expr) {
     }
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
-        if (fn.function.name == TENZZA_WARMUP_FUNCTION ||
-            fn.function.name == TENZZA_LAST_PROFILE_JSON_FUNCTION ||
-            fn.function.name == TENZZA_LAST_PROFILE_TEXT_FUNCTION) {
+        const std::string fn_name = CanonicalFuncName(fn);
+        if (fn_name == TENZZA_WARMUP_FUNCTION ||
+            fn_name == TENZZA_LAST_PROFILE_JSON_FUNCTION ||
+            fn_name == TENZZA_LAST_PROFILE_TEXT_FUNCTION) {
             return true;
         }
     }
@@ -541,6 +544,25 @@ KernelRegistry &EnsureAllKernelVariantsRegisteredOnce() {
     return registry;
 }
 
+void StampPlanningTelemetry(LogicalOperator &op, const PlanningTelemetry &telemetry) {
+    if (auto *frag = dynamic_cast<LogicalGpuFragment *>(&op)) {
+        frag->planning_telemetry = telemetry;
+    }
+    for (size_t i = 0u; i < op.children.size(); ++i) {
+        if (op.children[i]) {
+            StampPlanningTelemetry(*op.children[i], telemetry);
+        }
+    }
+}
+
+bool ShouldRethrowInvariantViolation(const ClientContext &ctx, const InternalException &ex) {
+    if (IsVerifyPlanInvariantsEnabled(ctx)) {
+        return true;
+    }
+    const std::string what = ex.what();
+    return what.find("[VerifyLogicalPlanInvariants]") != std::string::npos;
+}
+
 void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     if (plan && PlanContainsDml(*plan)) {
         HandleDmlOrDdlCacheBarrier(input.context, plan.get(), StatementType::INSERT_STATEMENT);
@@ -638,16 +660,24 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         }
     };
 
+    PlanningTelemetry planning_telemetry;
+    planning_telemetry.execution_tier = ResolveExecutionTier(input.context, spec_disabled);
+    planning_telemetry.disabled_rules =
+        FormatCanonicalDisabledRules(GetCanonicalDisabledRules(input.context));
+
     if (!is_explain) {
         try {
-            PreserveSemanticFilters(*active_plan, semantic_filters);
-            const bool is_prepared_or_rebound_execute =
-                active_plan->type == LogicalOperatorType::LOGICAL_PREPARE ||
-                (active_plan->type == LogicalOperatorType::LOGICAL_EXECUTE &&
-                 active_plan->children.size() == 1 && active_plan->children[0]);
-            if (is_prepared_or_rebound_execute &&
-                !VerifyIncompleteSemanticFiltersSurvive(input.context, active_plan,
-                                                        semantic_filters)) {
+            LogicalPassManager provenance_pm;
+            std::vector<unique_ptr<LogicalRule>> provenance_rules;
+            provenance_rules.push_back(
+                MakeFilterProvenanceRule(semantic_filters, &provenance_rejected));
+            provenance_pm.AddOnceBatch("FilterProvenance", std::move(provenance_rules));
+            provenance_pm.Run(input.context, active_plan, &planning_telemetry);
+            if (provenance_rejected) {
+                const bool is_prepared_or_rebound_execute =
+                    active_plan->type == LogicalOperatorType::LOGICAL_PREPARE ||
+                    (active_plan->type == LogicalOperatorType::LOGICAL_EXECUTE &&
+                     active_plan->children.size() == 1 && active_plan->children[0]);
                 const bool force_fail_closed =
                     require_native || exec_mode != TenzzaExecutionMode::AUTO ||
                     is_prepared_or_rebound_execute;
@@ -657,11 +687,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                         false, TenzzaSupportCode::UNSUPPORTED_EXPRESSION,
                         "optimizer provenance cannot safely preserve an ambiguous integral predicate"),
                     force_fail_closed);
-                provenance_rejected = true;
             } else {
-                if (semantic_filters.complete) {
-                    MarkOptimizerDerivedJoinRangeFilters(*active_plan, semantic_filters);
-                }
                 if (forced_disabled_by_spec) {
                     state->CapturePlanDecision(
                         epoch,
@@ -744,6 +770,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                     }
                 }
             }
+        } catch (const InternalException &ex) {
+            if (ShouldRethrowInvariantViolation(input.context, ex)) {
+                throw;
+            }
         } catch (...) {
         }
     }
@@ -772,14 +802,17 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         return;
     }
 
-    const bool is_explain_standard =
-        is_explain &&
-        plan->Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_ANALYZE;
-    if (!is_explain_standard && frag_target) {
+    if (frag_target) {
         try {
             GpuPostOptStats post_opt_stats;
-            RunGpuPostOptimizer(input.context, frag_target, gpu_dev_id, &post_opt_stats);
+            RunGpuPostOptimizerWithTelemetryForDevice(input.context, frag_target, gpu_dev_id,
+                                                      &post_opt_stats, &planning_telemetry,
+                                                      spec_disabled);
             frag_target->ResolveOperatorTypes();
+        } catch (const InternalException &ex) {
+            if (ShouldRethrowInvariantViolation(input.context, ex)) {
+                throw;
+            }
         } catch (...) {
         }
     }
@@ -800,6 +833,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     FragmentPushdownResult frag_res =
         FragmentPushdown::Run(input.context, frag_target, frag_opts, state);
+
+    if (frag_res.pushed_down && frag_target) {
+        StampPlanningTelemetry(*frag_target, planning_telemetry);
+    }
 
     if (!frag_res.pushed_down && !is_explain) {
         state->CapturePlanDecision(epoch, frag_res.decision);
