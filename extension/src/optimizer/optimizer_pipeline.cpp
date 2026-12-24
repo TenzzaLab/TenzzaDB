@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure `plan/`-IR OptimizerPipeline orchestrator implementation.
-// Connects LogicalPassManager (S-4A3) -> ExecNode lowering -> PhysicalPlanSelector (S-4B1b).
+// Connects LogicalPassManager (S-4A3) -> ExecNode lowering -> PhysicalPlanSelector (S-4B1b)
+// -> BuildGpuPipelineGraph + RuntimeStatsCache::Instance() feedback binding (S-4B2).
 // Strict -std=c++11; ZERO executor/ includes.
 
 #include "optimizer/optimizer_pipeline.hpp"
+
+#include "planner/pipeline_builder/pipeline_builder.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/logical_operator.hpp"
@@ -69,6 +72,10 @@ bool OptimizerPipeline::RunPhysicalStage(ClientContext *context,
                                          ExecNode &root,
                                          const OptimizerPipelineConfig &cfg,
                                          PhysicalPlanSelectionReport &report_out) {
+    IRuntimeStatsSink *effective_sink =
+        (cfg.stats_feedback_sink != nullptr) ? cfg.stats_feedback_sink
+                                             : &RuntimeStatsCache::Instance();
+
     PhysicalSelectorInput in;
     in.client_ctx = context;
     in.device_id = cfg.device_id;
@@ -83,9 +90,27 @@ bool OptimizerPipeline::RunPhysicalStage(ClientContext *context,
     in.live_vram_budget_bytes = cfg.live_vram_budget_bytes;
     in.stats_provider = cfg.stats_provider;
     in.runtime_stats_cache = cfg.runtime_stats_cache;
-    in.stats_feedback_sink = cfg.stats_feedback_sink;
+    in.stats_feedback_sink = effective_sink;
 
-    return PhysicalPlanSelector::Select(root, in, report_out);
+    if (!PhysicalPlanSelector::Select(root, in, report_out)) {
+        return false;
+    }
+
+    // Build canonical post-order GpuPipelineGraph sliced strictly at Pipeline Breakers
+    // and bind IRuntimeStatsSink feedback sink (defaulting to RuntimeStatsCache::Instance()).
+    PipelineBuildSelectionHints hints;
+    hints.execution_tier = report_out.effective_tier;
+    hints.vram_precheck_skipped = report_out.skip_gpu_over_vram;
+    hints.host_fallback_reason = report_out.host_fallback_reason;
+    hints.total_working_set_bytes = report_out.total_working_set_bytes;
+    hints.recommended_initial_morsel_rows = report_out.recommended_initial_morsel_rows;
+    hints.use_morsel_streaming = report_out.use_morsel_streaming;
+    hints.device_id = cfg.device_id;
+    hints.stats_feedback_sink = effective_sink;
+
+    (void)BuildGpuPipelineGraph(root, &hints, report_out.pipeline_graph);
+    report_out.pipeline_graph.stats_feedback_sink = effective_sink;
+    return true;
 }
 
 bool OptimizerPipeline::RunFull(ClientContext &context,
@@ -124,7 +149,7 @@ bool OptimizerPipeline::RunFull(ClientContext &context,
         return false;
     }
 
-    // Stage 3: Cost-based PhysicalPlanSelector (Stats -> PhysicalPassManager -> Selectors 1..6).
+    // Stage 3: Cost-based PhysicalPlanSelector -> BuildGpuPipelineGraph + RuntimeStatsCache sink.
     const bool phys_ok =
         RunPhysicalStage(&context, *exec_root_out, cfg, result_out.physical_report);
 
