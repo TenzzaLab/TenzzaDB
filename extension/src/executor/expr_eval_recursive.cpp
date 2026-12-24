@@ -19,6 +19,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
+#include "plan/gpu_capability_contract.hpp"
 #include "planner/func_alias_canonical.hpp"
 #include "executor/expr_eval_r7_math_fmt.hpp"
 #include "executor/expr_eval_r8_ops.hpp"
@@ -68,6 +69,22 @@ DeviceColumn EvaluateLeafNodeViaDuckDBMasked(ExecRuntimeState &state, const Devi
                                              const Expression &orig_expr,
                                              const std::vector<const DeviceColumn *> &child_cols,
                                              const std::vector<LogicalType> &child_types);
+void EnterAllowedMaskedTryHostScope();
+void LeaveAllowedMaskedTryHostScope();
+
+struct ScopedAllowMaskedTryHostGuard {
+    bool active;
+    explicit ScopedAllowMaskedTryHostGuard(bool enable) : active(enable) {
+        if (active) {
+            EnterAllowedMaskedTryHostScope();
+        }
+    }
+    ~ScopedAllowMaskedTryHostGuard() {
+        if (active) {
+            LeaveAllowedMaskedTryHostScope();
+        }
+    }
+};
 bool IsDynamicIntArgType(const LogicalType &t);
 bool TryRunDynamicStringOpOnGpu(ExecRuntimeState &state, const DeviceTable &input, uint8_t mode,
                                 const std::vector<const DeviceColumn *> &arg_cols,
@@ -1566,7 +1583,7 @@ static bool ExprCanThrowInCaseBranch(const Expression &expr) {
     switch (expr.GetExpressionClass()) {
     case ExpressionClass::BOUND_FUNCTION: {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
+        const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
         if (lname == "error" || lname == "like_escape" || lname == "not_like_escape" ||
             lname == "ilike_escape" || lname == "not_ilike_escape" || lname == "chr" ||
             lname == "lpad" || lname == "rpad" || lname == "log2" || lname == "sin" ||
@@ -1953,6 +1970,15 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             return acc;
         }
         if (et == ExpressionType::OPERATOR_TRY && op.children.size() == 1) {
+            plan::ExprCapabilityOptions try_opts;
+            try_opts.reject_volatile = false;
+            const bool allow_masked_try_host =
+                op.children[0] != nullptr &&
+                plan::ClassifyExprGpuCapability(*op.children[0], nullptr, try_opts) ==
+                    plan::ExprGpuCapability::UNSUPPORTED &&
+                plan::ClassifyExprGpuCapability(op, nullptr, try_opts) ==
+                    plan::ExprGpuCapability::ALLOWED_MASKED_HOST;
+            expr_eval_detail::ScopedAllowMaskedTryHostGuard try_host_guard(allow_masked_try_host);
             return TryEvalBoundOperatorTryOnGpu(state, input, op, DowngradeFilterSite(site));
         }
         throw NotImplementedException("Unsupported BoundOperatorExpression: " + op.ToString());

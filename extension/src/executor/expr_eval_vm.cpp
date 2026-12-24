@@ -15,6 +15,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
+#include "plan/gpu_capability_contract.hpp"
 #include "planner/func_alias_canonical.hpp"
 #include "executor/expr_eval_r7_math_fmt.hpp"
 #include "executor/expr_eval_r8_ops.hpp"
@@ -44,6 +45,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unordered_map>
@@ -854,6 +856,50 @@ bool TryEvaluateExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code,
     return false;
 }
 
+namespace {
+thread_local int t_allowed_masked_try_host_depth = 0;
+} // namespace
+
+void EnterAllowedMaskedTryHostScope() {
+    ++t_allowed_masked_try_host_depth;
+}
+
+void LeaveAllowedMaskedTryHostScope() {
+    --t_allowed_masked_try_host_depth;
+}
+
+bool IsInsideAllowedMaskedTryHostScope() {
+    return t_allowed_masked_try_host_depth > 0;
+}
+
+static bool IsAssertZeroUnexpectedHostScalarEnabled() {
+    const char *env = std::getenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+}
+
+static bool IsThrowOnlyNativeGpuHostReproLeaf(const Expression &expr) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CAST) {
+        return !expr.Cast<BoundCastExpression>().try_cast;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const std::string name =
+            CanonicalizeDuckDbFuncName(expr.Cast<BoundFunctionExpression>().function.name);
+        return name == "error" || name == "format" || name == "printf" ||
+               name == "timezone" || name == "make_timestamptz" || name == "strptime" ||
+               name == "chr" || name == "lpad" || name == "rpad" ||
+               name == "from_hex" || name == "from_base64" || name == "unbin" ||
+               name == "decode" || name == "url_decode" || name == "to_base" ||
+               name == "make_date" || name == "make_timestamp" ||
+               name == "make_timestamp_ns" || name == "make_time" ||
+               name == "like_escape" || name == "not_like_escape" ||
+               name == "ilike_escape" || name == "not_ilike_escape" ||
+               name == "regexp_matches" || name == "regexp_full_match" ||
+               name == "regexp_extract" || name == "regexp_replace";
+    }
+    return false;
+}
+
 // Evaluates a single non-GPU-lowerable leaf Expression node (whose children are already
 // evaluated on GPU) using DuckDB's scalar ExpressionExecutor and uploads the result to GPU.
 // Never loads or references libtenzza_engine.so.
@@ -861,9 +907,15 @@ DeviceColumn EvaluateLeafNodeViaDuckDB(ExecRuntimeState &state, const Expression
                                           const std::vector<const DeviceColumn *> &child_cols,
                                           const std::vector<LogicalType> &child_types,
                                           uint64_t row_count_hint) {
+    const bool assert_zero_host = IsAssertZeroUnexpectedHostScalarEnabled();
     const uint64_t total_rows = child_cols.empty() ? row_count_hint : child_cols[0]->row_count;
     TenzzaDType out_dtype = TENZZA_DTYPE_I64;
     if (!TryMapLogicalTypeToBridgeDType(orig_expr.return_type, out_dtype)) {
+        if (assert_zero_host) {
+            throw InternalException(
+                "[TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR] Unsupported expression return type: " +
+                orig_expr.return_type.ToString() + " (" + orig_expr.ToString() + ")");
+        }
         throw NotImplementedException("Unsupported expression return type: " +
                                       orig_expr.return_type.ToString());
     }
@@ -872,7 +924,35 @@ DeviceColumn EvaluateLeafNodeViaDuckDB(ExecRuntimeState &state, const Expression
                                     state.device_id);
     }
 
-    state.stats.host_scalar_rows += total_rows;
+    bool throw_only_error_repro = false;
+    if (assert_zero_host) {
+        plan::ExprCapabilityOptions cap_opts;
+        cap_opts.reject_volatile = false;
+        std::string cap_reason;
+        const plan::ExprGpuCapability cap =
+            plan::ClassifyExprLeafCapability(orig_expr, &cap_reason, cap_opts);
+        if (cap == plan::ExprGpuCapability::ALLOWED_MASKED_HOST ||
+            (cap == plan::ExprGpuCapability::UNSUPPORTED &&
+             IsInsideAllowedMaskedTryHostScope())) {
+            // Permitted calibration sentinel (levenshtein) or admitted non-NATIVE_GPU OPERATOR_TRY leaf.
+        } else if (cap == plan::ExprGpuCapability::NATIVE_GPU &&
+                   IsThrowOnlyNativeGpuHostReproLeaf(orig_expr)) {
+            // Strict CAST / throwing NATIVE_GPU leaf: run DuckDB strictly to reproduce the exact
+            // SQL execution error; if it completes without throwing, fail loud immediately!
+            throw_only_error_repro = true;
+        } else {
+            throw InternalException(
+                "[TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR] Unexpected host scalar evaluation of " +
+                std::string(cap == plan::ExprGpuCapability::NATIVE_GPU ? "NATIVE_GPU"
+                                                                       : "UNSUPPORTED") +
+                " leaf: " + orig_expr.ToString() +
+                (cap_reason.empty() ? std::string() : (" (" + cap_reason + ")")));
+        }
+    }
+    if (!throw_only_error_repro) {
+        state.stats.host_scalar_rows += total_rows;
+    }
+
     // Clone only this single leaf node, replacing its immediate children with BoundReferenceExpression(i).
     unique_ptr<Expression> leaf = orig_expr.Copy();
     if (leaf->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
@@ -884,6 +964,11 @@ DeviceColumn EvaluateLeafNodeViaDuckDB(ExecRuntimeState &state, const Expression
             fn.children[i] = make_uniq<BoundReferenceExpression>(child_types[i], i);
         }
     } else {
+        if (assert_zero_host) {
+            throw InternalException(
+                "[TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR] Unsupported leaf expression class in scalar fallback: " +
+                orig_expr.ToString());
+        }
         throw NotImplementedException("Unsupported leaf expression class in scalar fallback: " +
                                       orig_expr.ToString());
     }
@@ -931,8 +1016,15 @@ DeviceColumn EvaluateLeafNodeViaDuckDB(ExecRuntimeState &state, const Expression
             in_chunk.SetCardinality(static_cast<idx_t>(batch));
             out_chunk.Reset();
             executor.Execute(in_chunk, out_chunk);
-            out_coll.Append(append_state, out_chunk);
+            if (!throw_only_error_repro) {
+                out_coll.Append(append_state, out_chunk);
+            }
         }
+    }
+    if (throw_only_error_repro) {
+        throw InternalException(
+            "[TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR] NATIVE_GPU leaf silently succeeded on host CPU: " +
+            orig_expr.ToString());
     }
 
     vector<ColumnBinding> single_binding;
@@ -1661,7 +1753,6 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
         }
         remap[i] = static_cast<uint8_t>(compact_inputs.size());
         const bool direct_fixed_ref =
-            !state.disable_specializations &&
             (inputs[i]->IsDirectStoreRef() &&
              inputs[i]->storage_kind == TENZZA_STORAGE_FIXED_COMP_REF &&
              inputs[i]->dtype != TENZZA_DTYPE_VARCHAR && inputs[i]->dtype != TENZZA_DTYPE_I128);

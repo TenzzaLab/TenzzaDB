@@ -4,7 +4,6 @@
 #pragma once
 
 #include "runtime/gpu_device_profile.hpp"
-#include "runtime/runtime_policy.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "tenzza_storage_api.h"
 #include "tenzza_agg_api.h"
@@ -994,9 +993,8 @@ struct GpuStoreManager {
             } else {
                 const size_t limit = Budget();
                 if (flat_bytes > 0u) {
-                    if (tenzza::runtime::IsSpecializationsDisabledEffective() ||
-                        (limit > 0u && used_bytes > limit / 2u)) {
-                        return flat_ptr; // Do not persist lazy_flat under DS=1 or >50% store usage.
+                    if (limit > 0u && used_bytes > limit / 2u) {
+                        return flat_ptr; // Do not persist lazy_flat above 50% store usage.
                     }
                     const size_t soft_cap = SoftCacheBudgetLocked();
                     if (flat_bytes > soft_cap || entry->vram_bytes + flat_bytes > limit) {

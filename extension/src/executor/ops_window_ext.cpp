@@ -11,6 +11,7 @@
 #include "executor/ops_window_partitioned.hpp"
 #include "executor/ops_m4_general.hpp"
 
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/scalar_value.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -1256,7 +1257,8 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
 // surviving `row_ids` vector, and late-gathers wide payload columns ONLY for surviving rows!
 bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &filter_node,
                                         const std::vector<const ExecNode *> &peeled_projs,
-                                        const ExecNode &win_node, DeviceTable &out_table) {
+                                        const ExecNode &win_node, DeviceTable &out_table,
+                                        DeviceTable *pre_exec_base_in = nullptr) {
     if (filter_node.expressions.empty()) {
         return false;
     }
@@ -1436,7 +1438,9 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
         }
     }
 
-    DeviceTable base_in = ExecuteExecNode(state, *win_node.children[0]);
+    DeviceTable base_in = (pre_exec_base_in != nullptr)
+                              ? std::move(*pre_exec_base_in)
+                              : ExecuteExecNode(state, *win_node.children[0]);
     EnsureHostTableUploadedToGpu(state, base_in);
     if (base_in.columns.size() != base_col_count) {
         return false;
@@ -1748,16 +1752,22 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
         return false;
     }
 
-    // Under DS=1 with tight VRAM headroom, run general hash-partitioned QUALIFY (evaluating
-    // general WINDOW + FILTER inside each partition slice) so peak VRAM stays bounded with 0 evictions.
-    if (state.disable_specializations && state.forced_variant.empty()) {
-        const ExecNode &ds_win = *cur_child;
-        auto run_ds_win = [&](DeviceTable &slice_in) -> DeviceTable {
-            return ExecuteWindowExtOnPreparedInput(state, ds_win, slice_in, nullptr, true);
-        };
-        if (ops_detail::TryExecutePartitionedQualifyFilter(state, filter_node, peeled_projs,
-                                                           ds_win, run_ds_win, out_table)) {
-            return true;
+    // Under DS=1 (Tier-2 QualifyTopK disallowed), pre-check memory-bounded hash-partitioned
+    // QUALIFY up front. Under DS=0, allow Tier-2 QualifyTopK to resolve active_rows and only
+    // spill to lazy-payload partitioned QUALIFY when active window scratch exceeds live headroom.
+    const bool tier2_qualify_allowed = !state.disable_specializations;
+    if (!tier2_qualify_allowed && state.forced_variant.empty()) {
+        const uint64_t qualify_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        if (plan::MemoryBoundedPolicy::ShouldPrecheckPartitionedQualify(qualify_hr,
+                                                                        tier2_qualify_allowed)) {
+            const ExecNode &part_win = *cur_child;
+            auto run_part_win = [&](DeviceTable &slice_in) -> DeviceTable {
+                return ExecuteWindowExtOnPreparedInput(state, part_win, slice_in, nullptr, true);
+            };
+            if (ops_detail::TryExecutePartitionedQualifyFilter(state, filter_node, peeled_projs,
+                                                               part_win, run_part_win, out_table)) {
+                return true;
+            }
         }
         return false;
     }
@@ -2024,6 +2034,15 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
             return true;
         }
         if (active_rows < base_in.row_count) {
+            if (state.forced_variant.empty() &&
+                plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(
+                    QueryLiveArbitratorHeadroomBytes(state.device_id), active_rows,
+                    active_rows * 48ULL)) {
+                if (TryExecuteQualifyLazyPayloadFilter(state, filter_node, peeled_projs, win_node,
+                                                       out_table, &base_in)) {
+                    return true;
+                }
+            }
             std::unordered_set<uint64_t> key_binds;
             std::unordered_set<idx_t> key_refs;
             for (size_t p = 0u; p < wexpr.partitions.size(); ++p) {
@@ -2057,6 +2076,18 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
         } else {
             base_in.has_filter_bitmask = false;
             base_in.filter_bitmask.Reset();
+        }
+    }
+
+    // When unmasked (or all-rows-surviving) QUALIFY scratch exceeds live VRAM headroom,
+    // delegate to lazy-payload QUALIFY using the already-evaluated base_in (zero double scan)
+    // so ExecuteWindowExtOnPreparedInput partitions slim keys and late-gathers survivors.
+    if (!used_lazy_mask && state.forced_variant.empty() &&
+        plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(
+            QueryLiveArbitratorHeadroomBytes(state.device_id), active_rows, active_rows * 48ULL)) {
+        if (TryExecuteQualifyLazyPayloadFilter(state, filter_node, peeled_projs, win_node,
+                                               out_table, &base_in)) {
+            return true;
         }
     }
 

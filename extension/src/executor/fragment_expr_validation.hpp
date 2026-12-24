@@ -7,6 +7,7 @@
 #include "executor/expr_eval_ext.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/temporal_eval_extended.hpp"
+#include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/func_alias_canonical.hpp"
 #include "planner/regexp_literal.hpp"
@@ -18,6 +19,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -81,7 +83,54 @@ inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::
     return true;
 }
 
-inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_reason) {
+inline bool IsAssertZeroUnexpectedHostScalarEnvEnabled() {
+    const char *env = std::getenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+}
+
+inline bool IsOnlyNestedFuncCapabilityGap(const Expression &expr,
+                                          const plan::ExprCapabilityOptions &opts) {
+    if (expr.HasSubquery() || expr.HasParameter()) {
+        return false;
+    }
+    std::string bad_coll;
+    if (plan::HasNonBinaryVarcharCollationInType(expr.return_type, bad_coll) ||
+        !ResolveColumnType(expr.return_type).Supported()) {
+        return false;
+    }
+    if (plan::ClassifyExprGpuCapability(expr, nullptr, opts) !=
+        plan::ExprGpuCapability::UNSUPPORTED) {
+        return true;
+    }
+    if (plan::ClassifyExprLeafCapability(expr, nullptr, opts) ==
+        plan::ExprGpuCapability::UNSUPPORTED) {
+        if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+            return false;
+        }
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        bool touches_nested = fn.return_type.IsNested();
+        for (size_t i = 0u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) {
+                return false;
+            }
+            if (fn.children[i]->return_type.IsNested()) {
+                touches_nested = true;
+            }
+        }
+        if (!touches_nested) {
+            return false;
+        }
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (ok && !IsOnlyNestedFuncCapabilityGap(child, opts)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+inline bool ValidateExprDetailsRecursive(const Expression &expr, std::string &fail_reason) {
     // Allow DuckDB 1.3.0's SQL macro expansion for `split_part(src, delim, idx)`:
     //   COALESCE(array_extract(string_split(src, delim), idx), '')
     // without rejecting the intermediate LIST return type of `string_split`.
@@ -89,15 +138,15 @@ inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string
     const Expression *sp_delim = nullptr;
     const Expression *sp_idx = nullptr;
     if (IsSplitPartCoalescePattern(expr, &sp_src, &sp_delim, &sp_idx)) {
-        return ValidateExprUnsupportedFunctions(*sp_src, fail_reason) &&
-               ValidateExprUnsupportedFunctions(*sp_delim, fail_reason) &&
-               ValidateExprUnsupportedFunctions(*sp_idx, fail_reason);
+        return ValidateExprDetailsRecursive(*sp_src, fail_reason) &&
+               ValidateExprDetailsRecursive(*sp_delim, fail_reason) &&
+               ValidateExprDetailsRecursive(*sp_idx, fail_reason);
     }
     const Expression *md5_arg = nullptr;
     bool md5_is_lower = false;
     if (MatchMd5NumberHalfBitMacro(expr, md5_arg, md5_is_lower)) {
         (void)md5_is_lower;
-        return ValidateExprUnsupportedFunctions(*md5_arg, fail_reason);
+        return ValidateExprDetailsRecursive(*md5_arg, fail_reason);
     }
 
     const ExpressionClass cls = expr.GetExpressionClass();
@@ -136,12 +185,12 @@ inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string
     }
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
+        const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
         // Allow DuckDB CompressedMaterialization integral/string wrappers for F13 two-stage aggs.
         if (IsCompressedMaterializationFunctionName(lname)) {
             for (size_t i = 0; i < fn.children.size(); ++i) {
                 if (fn.children[i] &&
-                    !ValidateExprUnsupportedFunctions(*fn.children[i], fail_reason)) {
+                    !ValidateExprDetailsRecursive(*fn.children[i], fail_reason)) {
                     return false;
                 }
             }
@@ -156,11 +205,11 @@ inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string
             const LogicalTypeId id1 = fn.children[1]->return_type.id();
             if ((id0 == LogicalTypeId::DATE || id0 == LogicalTypeId::TIMESTAMP) &&
                 IsSupportedConstantIntervalExpr(*fn.children[1])) {
-                return ValidateExprUnsupportedFunctions(*fn.children[0], fail_reason);
+                return ValidateExprDetailsRecursive(*fn.children[0], fail_reason);
             }
             if (lname == "+" && IsSupportedConstantIntervalExpr(*fn.children[0]) &&
                 (id1 == LogicalTypeId::DATE || id1 == LogicalTypeId::TIMESTAMP)) {
-                return ValidateExprUnsupportedFunctions(*fn.children[1], fail_reason);
+                return ValidateExprDetailsRecursive(*fn.children[1], fail_reason);
             }
         }
         if (lname == "time_bucket") {
@@ -171,8 +220,8 @@ inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string
             }
             if (tb_matched) {
                 for (size_t ti = 0u; ti < tb_child_idxs.size(); ++ti) {
-                    if (!ValidateExprUnsupportedFunctions(*fn.children[tb_child_idxs[ti]],
-                                                          fail_reason)) {
+                    if (!ValidateExprDetailsRecursive(*fn.children[tb_child_idxs[ti]],
+                                                      fail_reason)) {
                         return false;
                     }
                 }
@@ -317,11 +366,32 @@ inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string
     }
     bool ok = true;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        if (ok && !ValidateExprUnsupportedFunctions(child, fail_reason)) {
+        if (ok && !ValidateExprDetailsRecursive(child, fail_reason)) {
             ok = false;
         }
     });
     return ok;
+}
+
+inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_reason) {
+    if (!ValidateExprDetailsRecursive(expr, fail_reason)) {
+        return false;
+    }
+    plan::ExprCapabilityOptions cap_opts;
+    cap_opts.reject_volatile = false;
+    std::string cap_reason;
+    const plan::ExprGpuCapability cap =
+        plan::ClassifyExprGpuCapability(expr, &cap_reason, cap_opts);
+    if (cap == plan::ExprGpuCapability::UNSUPPORTED) {
+        if (!IsAssertZeroUnexpectedHostScalarEnvEnabled() &&
+            IsOnlyNestedFuncCapabilityGap(expr, cap_opts)) {
+            return true;
+        }
+        fail_reason =
+            cap_reason.empty() ? ("Unsupported GPU expression: " + expr.ToString()) : cap_reason;
+        return false;
+    }
+    return true;
 }
 
 } // namespace tenzza

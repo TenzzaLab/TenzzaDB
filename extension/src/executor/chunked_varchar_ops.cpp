@@ -6,6 +6,7 @@
 
 #include "executor/chunked_varchar_ops.hpp"
 
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/regexp_literal.hpp"
 #include "abi/string_expr_loader.hpp"
@@ -861,15 +862,8 @@ bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &input,
     std::vector<DeviceTable> chunk_outputs;
     uint64_t pos = 0ULL;
     const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    uint64_t init_cap = kDefaultChunkRows;
-    if (live_hr < (2ULL << 30)) {
-        init_cap = 524288ULL;
-    } else if (live_hr < (3584ULL << 20)) {
-        init_cap = 1048576ULL;
-    } else if (live_hr < (5ULL << 30) || state.disable_specializations) {
-        init_cap = 2097152ULL;
-    }
-    uint64_t adaptive_chunk = std::min<uint64_t>(init_cap, input.row_count);
+    uint64_t adaptive_chunk =
+        plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(live_hr, input.row_count);
     while (pos < input.row_count) {
         CheckQueryCancelled(state.exec_ctx.client);
         uint64_t want = std::min<uint64_t>(adaptive_chunk, input.row_count - pos);
@@ -1111,11 +1105,11 @@ bool TryEvalChunkedFixedExprOnGpu(ExecRuntimeState &state, const DeviceTable &in
     bool any_xform = false;
     bool needs_proactive = false;
     (void)AnalyzeVarcharTransformShape(expr, any_xform, needs_proactive, &input, false);
-    if (!needs_proactive && any_xform) {
-        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
-        if (hr < (4ULL << 30)) {
-            needs_proactive = true;
-        }
+    if (!needs_proactive && any_xform &&
+        plan::MemoryBoundedPolicy::ShouldForceChunkedFixedExprOverVarchar(
+            QueryLiveArbitratorHeadroomBytes(state.device_id),
+            /*fused_zero_intermediate_allowed=*/true, any_xform)) {
+        needs_proactive = true;
     }
     if (!needs_proactive) {
         return false;
@@ -2213,7 +2207,9 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
         return false;
     }
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    if (!state.disable_specializations && headroom >= (7ULL << 30)) {
+    const bool tier2_bloom_topk_allowed = !state.disable_specializations;
+    if (!plan::MemoryBoundedPolicy::ShouldConsiderPartitionedTopNOverAgg(
+            headroom, tier2_bloom_topk_allowed)) {
         return false;
     }
 
@@ -2252,7 +2248,9 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
             break;
         }
     }
-    const bool tight_or_ds = state.disable_specializations || (headroom < (4500ULL << 20));
+    const bool tight_or_ds =
+        plan::MemoryBoundedPolicy::ShouldForceVarcharGroupKeyTopNPartition(
+            headroom, tier2_bloom_topk_allowed);
     if (!IsAggregateEligibleForChunkedVarchar(agg_node, below_projs, false,
                                               state.disable_specializations) &&
         !(tight_or_ds && has_varchar_group_key)) {
@@ -2276,13 +2274,13 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
         return false;
     }
     const uint64_t post_scan_headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    if (!state.disable_specializations && post_scan_headroom >= (7ULL << 30)) {
+    if (!plan::MemoryBoundedPolicy::ShouldConsiderPartitionedTopNOverAgg(
+            post_scan_headroom, tier2_bloom_topk_allowed)) {
         return false;
     }
 
-    const uint32_t num_parts = (post_scan_headroom < (4500ULL << 20))
-                                   ? 16u
-                                   : (state.disable_specializations ? 8u : 4u);
+    const uint32_t num_parts = plan::MemoryBoundedPolicy::ComputeTopNOverAggPartitions(
+        post_scan_headroom, tier2_bloom_topk_allowed);
     const uint64_t keep_per_part = lim + off;
 
     ExecNode part_topn;

@@ -3,6 +3,7 @@
 // Strict -std=c++11.
 
 #include "executor/ops_internal.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -921,10 +922,9 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                     ? base_input.filter_surviving_count
                     : base_input.row_count;
             const uint64_t ld_chunk_thresh =
-                (state.disable_specializations ||
-                 QueryLiveArbitratorHeadroomBytes(state.device_id) < (6ULL << 30))
-                    ? 4000000ULL
-                    : 8388608ULL;
+                plan::MemoryBoundedPolicy::ComputeVarcharAggChunkThresholdRows(
+                    QueryLiveArbitratorHeadroomBytes(state.device_id),
+                    !state.disable_specializations);
             if (ld_chunk_elig && ld_any_vref && ld_eff_rows > ld_chunk_thresh &&
                 (!has_limit_opt || state.forced_variant.empty())) {
                 DeviceTable chunked_out;
@@ -1032,10 +1032,9 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                             ? base_tbl.filter_surviving_count
                             : base_tbl.row_count;
                     const uint64_t chunk_thresh =
-                        (state.disable_specializations ||
-                         QueryLiveArbitratorHeadroomBytes(state.device_id) < (6ULL << 30))
-                            ? 4000000ULL
-                            : 8388608ULL;
+                        plan::MemoryBoundedPolicy::ComputeVarcharAggChunkThresholdRows(
+                            QueryLiveArbitratorHeadroomBytes(state.device_id),
+                            !state.disable_specializations);
                     if (any_vref && eff_rows > chunk_thresh &&
                         (!has_limit_opt || state.forced_variant.empty())) {
                         DeviceTable chunked_out;
@@ -2117,8 +2116,9 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                     !IsInsideChunkedVarcharAgg() &&
                     work_table.row_count <=
                         static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
-                    (state.disable_specializations || eff_opts.estimated_ndv == 0ULL ||
-                     eff_opts.estimated_ndv > 192ULL);
+                    plan::MemoryBoundedPolicy::ShouldDeferVarcharKeyMaterialization(
+                        QueryLiveArbitratorHeadroomBytes(state.device_id),
+                        eff_opts.estimated_ndv);
 
                 if (defer_vref_key_mat) {
                     RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
