@@ -7,6 +7,7 @@
 #include "runtime/cancellation.hpp"
 #include "runtime/device_context.hpp"
 #include "runtime/primitives_internal.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 
 #include <algorithm>
@@ -30,7 +31,7 @@ struct PinnedStageSlot {
 };
 
 struct PinnedStagingPool {
-    static constexpr size_t kNumSlots = 8u;
+    static constexpr size_t kNumSlots = 16u;
     static constexpr size_t kSlotBytes = 65536u; // 64 KiB per slot
     std::mutex mu;
     PinnedStageSlot slots[kNumSlots]{};
@@ -134,6 +135,83 @@ void ReleasePinnedStageSlot(int idx, bool has_pending_event) {
 
 } // namespace
 
+namespace tenzza::runtime {
+
+int32_t DeviceFreeOnStream(void *d_ptr, int32_t device_id, hipStream_t stream) {
+    using namespace tenzza::runtime::prim_core;
+    if (!d_ptr) return TENZZA_PRIM_OK;
+    if (device_id < 0) {
+        int cur = 0;
+        if (hipGetDevice(&cur) == hipSuccess && cur >= 0) {
+            device_id = static_cast<int32_t>(cur);
+        } else {
+            (void)hipGetLastError();
+            device_id = 0;
+        }
+    }
+    const int32_t dev_rc = ValidateDeviceFast(device_id, /*ensure_current=*/false);
+    if (dev_rc != TENZZA_PRIM_OK) return dev_rc;
+    return GetDeviceContext(device_id).Arbitrator().FreeOnStream(/*query_id=*/0ULL, d_ptr, stream);
+}
+
+int32_t StageH2DAsync(void *d_dst, const void *h_src, size_t bytes, int32_t device_id,
+                      hipStream_t stream) {
+    using namespace tenzza::runtime::prim_core;
+    if (bytes == 0u) return TENZZA_PRIM_OK;
+    if (!d_dst || !h_src) return TENZZA_PRIM_ERR_INVALID_ARG;
+    if (device_id < 0) {
+        int cur = 0;
+        if (hipGetDevice(&cur) == hipSuccess && cur >= 0) {
+            device_id = static_cast<int32_t>(cur);
+        } else {
+            (void)hipGetLastError();
+            device_id = 0;
+        }
+    }
+    const int32_t dev_rc = ValidateDeviceFast(device_id, /*ensure_current=*/true);
+    if (dev_rc != TENZZA_PRIM_OK) return dev_rc;
+
+    constexpr size_t kMaxChunkedStageBytes = 4u * PinnedStagingPool::kSlotBytes; // 256 KiB
+    size_t off = 0u;
+    if (device_id == 0 && bytes <= kMaxChunkedStageBytes &&
+        !GetDeviceContext(device_id).IsUnifiedMemory()) {
+        const auto *src_bytes = static_cast<const uint8_t *>(h_src);
+        auto *dst_bytes = static_cast<uint8_t *>(d_dst);
+        while (off < bytes) {
+            const size_t chunk = std::min<size_t>(bytes - off, PinnedStagingPool::kSlotBytes);
+            uint8_t *pin_buf = nullptr;
+            hipEvent_t ev = nullptr;
+            const int slot = AcquirePinnedStageSlot(&pin_buf, &ev);
+            if (slot < 0) break;
+            std::memcpy(pin_buf, src_bytes + off, chunk);
+            if (HipFail(hipMemcpyAsync(dst_bytes + off, pin_buf, chunk, hipMemcpyHostToDevice,
+                                       stream))) {
+                ReleasePinnedStageSlot(slot, false);
+                return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+            }
+            const bool recorded = !HipFail(hipEventRecord(ev, stream));
+            if (!recorded) {
+                (void)hipStreamSynchronize(stream);
+                (void)hipGetLastError();
+            }
+            ReleasePinnedStageSlot(slot, recorded);
+            off += chunk;
+        }
+        if (off == bytes) return TENZZA_PRIM_OK;
+    }
+
+    const size_t rem = bytes - off;
+    const auto *src_rem = static_cast<const uint8_t *>(h_src) + off;
+    auto *dst_rem = static_cast<uint8_t *>(d_dst) + off;
+    if (HipFail(hipMemcpyAsync(dst_rem, src_rem, rem, hipMemcpyHostToDevice, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    }
+    return TENZZA_PRIM_OK;
+}
+
+} // namespace tenzza::runtime
+
 #include "runtime/flat_base128.hpp"
 
 extern "C" TENZZA_INTERNAL_EXPORT void tenzza_pool_trim(size_t keep_bytes) {
@@ -144,6 +222,7 @@ extern "C" TENZZA_INTERNAL_EXPORT uint64_t tenzza_pool_idle_bytes(int32_t device
     if (device_id < 0) {
         uint64_t total = 0ULL;
         tenzza::runtime::ForEachDeviceContext([&](tenzza::runtime::DeviceContext &ctx) {
+            (void)ctx.Arbitrator().DrainDeferredFrees(/*sync_all=*/false);
             total += ctx.Arbitrator().CachedIdleBytes();
         });
         return total;
@@ -152,7 +231,9 @@ extern "C" TENZZA_INTERNAL_EXPORT uint64_t tenzza_pool_idle_bytes(int32_t device
         TENZZA_PRIM_OK) {
         return 0ULL;
     }
-    return tenzza::runtime::GetDeviceContext(device_id).Arbitrator().CachedIdleBytes();
+    auto &arb = tenzza::runtime::GetDeviceContext(device_id).Arbitrator();
+    (void)arb.DrainDeferredFrees(/*sync_all=*/false);
+    return arb.CachedIdleBytes();
 }
 
 extern "C" int32_t tenzza_device_alloc(uint64_t bytes, void **d_ptr_out, int32_t device_id) {
@@ -186,31 +267,8 @@ extern "C" int32_t tenzza_memcpy_h2d(void *d_dst, const void *h_src, uint64_t by
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TENZZA_PRIM_ERR_OVERFLOW;
     }
-    const size_t nbytes = static_cast<size_t>(bytes);
-    if (device_id == 0 && nbytes <= PinnedStagingPool::kSlotBytes &&
-        !tenzza::runtime::GetDeviceContext(device_id).IsUnifiedMemory()) {
-        uint8_t *pin_buf = nullptr;
-        hipEvent_t ev = nullptr;
-        const int slot = AcquirePinnedStageSlot(&pin_buf, &ev);
-        if (slot >= 0) {
-            std::memcpy(pin_buf, h_src, nbytes);
-            if (HipFail(hipMemcpyAsync(d_dst, pin_buf, nbytes, hipMemcpyHostToDevice, nullptr))) {
-                ReleasePinnedStageSlot(slot, false);
-                return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-            }
-            const bool recorded = !HipFail(hipEventRecord(ev, nullptr));
-            if (!recorded) {
-                (void)hipStreamSynchronize(nullptr);
-            }
-            ReleasePinnedStageSlot(slot, recorded);
-            return TENZZA_PRIM_OK;
-        }
-    }
-    if (HipFail(hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, nullptr)) ||
-        HipFail(hipStreamSynchronize(nullptr))) {
-        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    }
-    return TENZZA_PRIM_OK;
+    return tenzza::runtime::StageH2DAsync(d_dst, h_src, static_cast<size_t>(bytes), device_id,
+                                          nullptr);
 }
 
 extern "C" int32_t tenzza_memcpy_d2h(void *h_dst, const void *d_src, uint64_t bytes,

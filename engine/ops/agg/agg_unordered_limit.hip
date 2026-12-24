@@ -141,7 +141,7 @@ int32_t RunA8UnorderedLimit(const GaggResolvedContext &ctx, const TenzzaAggPlanD
     // Path 1: Early-stop group discovery in exponentially growing tiles (stops immediately on
     // high-NDV inputs while bounding driver syncs on low-NDV inputs to O(log N + N/4M)).
     const uint64_t disc_cap = NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(target) * 4ULL));
-    DeviceBuf d_disc_entries;
+    DeviceBuf d_disc_entries(stream);
     if (!d_disc_entries.Alloc(static_cast<size_t>(disc_cap) * sizeof(uint64_t), &tracker)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
@@ -179,7 +179,7 @@ int32_t RunA8UnorderedLimit(const GaggResolvedContext &ctx, const TenzzaAggPlanD
     }
 
     // Compact discovered representative rows and apply [offset, offset + limit_k).
-    DeviceBuf d_all_reps;
+    DeviceBuf d_all_reps(stream);
     if (!d_all_reps.Alloc(static_cast<size_t>(disc_cap) * sizeof(uint32_t), &tracker)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
@@ -204,14 +204,17 @@ int32_t RunA8UnorderedLimit(const GaggResolvedContext &ctx, const TenzzaAggPlanD
     const uint64_t kept_total = std::min<uint64_t>(actual_found, target_u64);
     if (actual_found > kept_total && actual_found <= 4096u) {
         std::vector<uint32_t> h_reps(actual_found);
-        if (!HipFail(hipMemcpyAsync(h_reps.data(), d_all_reps.ptr,
-                                    static_cast<size_t>(actual_found) * sizeof(uint32_t),
-                                    hipMemcpyDeviceToHost, stream)) &&
-            SyncStream(stream)) {
-            std::sort(h_reps.begin(), h_reps.end());
-            (void)hipMemcpyAsync(d_all_reps.ptr, h_reps.data(),
-                                 static_cast<size_t>(kept_total) * sizeof(uint32_t),
-                                 hipMemcpyHostToDevice, stream);
+        if (HipFail(hipMemcpyAsync(h_reps.data(), d_all_reps.ptr,
+                                   static_cast<size_t>(actual_found) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            !SyncStream(stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        std::sort(h_reps.begin(), h_reps.end());
+        if (tenzza::runtime::StageH2DAsync(d_all_reps.ptr, h_reps.data(),
+                                           static_cast<size_t>(kept_total) * sizeof(uint32_t),
+                                           device_id, stream) != TENZZA_PRIM_OK) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
     }
     const uint64_t offset = (plan->has_limit != 0u) ? plan->offset_m : 0ULL;
@@ -227,8 +230,8 @@ int32_t RunA8UnorderedLimit(const GaggResolvedContext &ctx, const TenzzaAggPlanD
     // Path 2: Build compact read-only probe table for ONLY those `out_groups` groups and perform
     // 100% exact full-table aggregation!
     const uint64_t ro_cap = NextPow2(std::max<uint64_t>(64ULL, out_groups * 4ULL));
-    DeviceBuf d_ro_entries;
-    DeviceBuf d_ro_gid;
+    DeviceBuf d_ro_entries(stream);
+    DeviceBuf d_ro_gid(stream);
     if (!d_ro_entries.Alloc(static_cast<size_t>(ro_cap) * sizeof(uint64_t), &tracker) ||
         !d_ro_gid.Alloc(static_cast<size_t>(ro_cap) * sizeof(uint32_t), &tracker)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
@@ -244,7 +247,7 @@ int32_t RunA8UnorderedLimit(const GaggResolvedContext &ctx, const TenzzaAggPlanD
     if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
     const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, out_groups, /*alloc_welford=*/false);
-    DeviceBuf d_soa_buf;
+    DeviceBuf d_soa_buf(stream);
     if (!d_soa_buf.Alloc(soa_bytes, &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
     BumpAlloc ba(d_soa_buf.As<uint8_t>(), d_soa_buf.bytes);
     AggSoaSet soa{};
@@ -252,7 +255,7 @@ int32_t RunA8UnorderedLimit(const GaggResolvedContext &ctx, const TenzzaAggPlanD
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
 
-    DeviceBuf d_row_gids;
+    DeviceBuf d_row_gids(stream);
     if (ctx.has_any_var || ctx.has_any_distinct) {
         if (!d_row_gids.Alloc(static_cast<size_t>(active_rows) * sizeof(uint32_t), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;

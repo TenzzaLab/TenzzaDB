@@ -457,7 +457,7 @@ inline int32_t EvalApproxCountDistinctAgg(hipStream_t stream, const GaggAggDesc 
     const size_t reg_words = use_unpacked
                                  ? (static_cast<size_t>(out_groups) * kDuckDbHllM)
                                  : (static_cast<size_t>(out_groups) * kDuckDbHllPackedWords);
-    DeviceBuf d_regs;
+    DeviceBuf d_regs(stream);
     if (!d_regs.Alloc(reg_words * sizeof(uint32_t), &tracker) ||
         HipFail(hipMemsetAsync(d_regs.ptr, 0, reg_words * sizeof(uint32_t), stream))) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
@@ -640,7 +640,7 @@ inline int32_t EvalProductAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
     }
 
     const size_t g = static_cast<size_t>(out_groups);
-    DeviceBuf d_prod, d_cnt, d_any_null;
+    DeviceBuf d_prod(stream), d_cnt(stream), d_any_null(stream);
     if (!d_prod.Alloc(g * sizeof(double), &tracker) ||
         !d_cnt.Alloc(g * sizeof(uint64_t), &tracker) ||
         !d_any_null.Alloc(sizeof(uint32_t), &tracker) ||
@@ -843,7 +843,7 @@ inline int32_t EvalEntropyAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
     const uint32_t rgrid =
         std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
 
-    DeviceBuf d_vcnt, d_in_gids, d_in_keys, d_in_rows;
+    DeviceBuf d_vcnt(stream), d_in_gids(stream), d_in_keys(stream), d_in_rows(stream);
     if (!d_vcnt.Alloc(sizeof(uint32_t), &tracker) ||
         !d_in_gids.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker) ||
         HipFail(hipMemsetAsync(d_vcnt.ptr, 0, sizeof(uint32_t), stream))) {
@@ -877,7 +877,7 @@ inline int32_t EvalEntropyAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
         return WriteZeroEntropyColumn(stream, out_groups, dst);
     }
 
-    DeviceBuf d_sorted_gids, d_sorted_keys, d_sorted_rows;
+    DeviceBuf d_sorted_gids(stream), d_sorted_keys(stream), d_sorted_rows(stream);
     int32_t src = TENZZA_AGG_ERR_UNSUPPORTED;
     if (is_fixed64) {
         src = SortPairsByGidAndKey64(stream, vcnt, out_groups, d_in_gids.As<uint32_t>(),
@@ -896,11 +896,12 @@ inline int32_t EvalEntropyAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
     d_in_keys.Reset();
     d_in_rows.Reset();
 
+    DeviceBuf d_grp_start(stream), d_grp_end(stream), d_is_start(stream), d_run_id(stream),
+        d_scan_tmp(stream), d_run_starts(stream), d_entropy(stream);
     StreamSyncGuard guard;
     guard.Arm(stream);
 
     const uint32_t *d_sgids = (out_groups > 1ULL) ? d_sorted_gids.As<uint32_t>() : nullptr;
-    DeviceBuf d_grp_start, d_grp_end;
     if (out_groups > 1ULL) {
         if (!d_grp_start.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
             !d_grp_end.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
@@ -923,7 +924,6 @@ inline int32_t EvalEntropyAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
             static_cast<uint32_t *>(nullptr), vn1, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    DeviceBuf d_is_start, d_run_id, d_scan_tmp;
     if (!d_is_start.Alloc(vn1 * sizeof(uint32_t), &tracker) ||
         !d_run_id.Alloc(vn1 * sizeof(uint32_t), &tracker) ||
         !d_scan_tmp.Alloc(std::max<size_t>(kScratchAlign, scan_tmp), &tracker)) {
@@ -964,7 +964,6 @@ inline int32_t EvalEntropyAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
         return WriteZeroEntropyColumn(stream, out_groups, dst);
     }
 
-    DeviceBuf d_run_starts, d_entropy;
     if (!d_run_starts.Alloc((static_cast<size_t>(num_runs) + 1u) * sizeof(uint32_t), &tracker) ||
         !d_entropy.Alloc(static_cast<size_t>(out_groups) * sizeof(double), &tracker) ||
         HipFail(hipMemsetAsync(d_entropy.ptr, 0, static_cast<size_t>(out_groups) * sizeof(double),

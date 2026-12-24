@@ -6,6 +6,7 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 #include "string/string_unicode_case_lut.hpp"
 
@@ -125,33 +126,63 @@ struct BumpAlloc {
 struct ScopedDeviceBuf {
     void *ptr = nullptr;
     int32_t dev = 0;
-    explicit ScopedDeviceBuf(int32_t d = 0) : dev(d) {}
+    hipStream_t stream = nullptr;
+    bool synced = false;
+    explicit ScopedDeviceBuf(int32_t d = 0, hipStream_t s = nullptr) noexcept
+        : dev(d), stream(s) {}
     ScopedDeviceBuf(const ScopedDeviceBuf &) = delete;
     ScopedDeviceBuf &operator=(const ScopedDeviceBuf &) = delete;
-    ScopedDeviceBuf(ScopedDeviceBuf &&o) noexcept : ptr(o.ptr), dev(o.dev) { o.ptr = nullptr; }
+    ScopedDeviceBuf(ScopedDeviceBuf &&o) noexcept
+        : ptr(o.ptr), dev(o.dev), stream(o.stream), synced(o.synced) {
+        o.ptr = nullptr;
+        o.synced = false;
+    }
     ScopedDeviceBuf &operator=(ScopedDeviceBuf &&o) noexcept {
         if (this != &o) {
             Reset();
             ptr = o.ptr;
             dev = o.dev;
+            stream = o.stream;
+            synced = o.synced;
             o.ptr = nullptr;
+            o.synced = false;
         }
         return *this;
     }
+    void BindStream(hipStream_t s) noexcept {
+        stream = s;
+        synced = false;
+    }
+    void MarkSynced() noexcept { synced = true; }
     bool Alloc(uint64_t bytes) {
         Reset();
+        synced = false;
+        if (bytes == 0ULL) return true;
+        return tenzza_device_alloc(bytes, &ptr, dev) == TENZZA_PRIM_OK && ptr != nullptr;
+    }
+    bool Alloc(uint64_t bytes, hipStream_t s) {
+        Reset();
+        stream = s;
+        synced = false;
         if (bytes == 0ULL) return true;
         return tenzza_device_alloc(bytes, &ptr, dev) == TENZZA_PRIM_OK && ptr != nullptr;
     }
     void Reset() {
         if (ptr) {
-            (void)tenzza_device_free(ptr, dev);
+            void *p = ptr;
             ptr = nullptr;
+            if (synced || stream == nullptr) {
+                (void)tenzza_device_free(p, dev);
+            } else {
+                (void)tenzza::runtime::DeviceFreeOnStream(p, dev, stream);
+            }
         }
+        synced = false;
     }
     void *Release() {
         void *p = ptr;
         ptr = nullptr;
+        synced = false;
         return p;
     }
     template <typename T>

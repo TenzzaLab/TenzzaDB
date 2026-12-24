@@ -893,7 +893,8 @@ inline int32_t RunHybridVNativeI64Host(const ExtStrInputDev &src,
                                        hipStream_t stream) {
     HybridSegPlanHost plan(device_id);
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
-    ScopedDeviceBuf b_data(device_id), b_val(device_id), b_flags(device_id), b_eres(device_id);
+    ScopedDeviceBuf b_data(device_id, stream), b_val(device_id, stream),
+        b_flags(device_id, stream), b_eres(device_id, stream);
     uint32_t h_flags[2]{0u, 0u};
     StreamSyncGuard guard(stream);
 
@@ -983,8 +984,8 @@ inline int32_t RunHybridVNativeI64Host(const ExtStrInputDev &src,
         if (lrc != TENZZA_STRING_OK) return lrc;
         if (total_long > 0u) {
             const uint32_t zero_err = 0u;
-            if (HipFail(hipMemcpyAsync(d_flags + 1, &zero_err, sizeof(uint32_t),
-                                       hipMemcpyHostToDevice, stream))) {
+            if (tenzza::runtime::StageH2DAsync(d_flags + 1, &zero_err, sizeof(uint32_t), device_id,
+                                               stream) != TENZZA_PRIM_OK) {
                 return TENZZA_STRING_ERR_KERNEL_LAUNCH;
             }
             const dim3 g_ld =
@@ -1025,8 +1026,9 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
                                         const RegexMultiReqLit *preset_mreq_lit = nullptr) {
     HybridSegPlanHost plan(device_id);
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
-    ScopedDeviceBuf b_data(device_id), b_val(device_id), b_flags(device_id), b_eres(device_id),
-        b_ld_tiles(device_id), b_uc_tiles(device_id), b_cand_eids(device_id);
+    ScopedDeviceBuf b_data(device_id, stream), b_val(device_id, stream),
+        b_flags(device_id, stream), b_eres(device_id, stream), b_ld_tiles(device_id, stream),
+        b_uc_tiles(device_id, stream), b_cand_eids(device_id, stream);
     uint32_t h_flags[2]{0u, 0u};
     StreamSyncGuard guard(stream);
 
@@ -1121,8 +1123,8 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
                     const uint64_t cand_bytes =
                         static_cast<uint64_t>(plan.ld_total_entries) * sizeof(uint32_t);
                     if (b_ld_tiles.Alloc(tbytes) && b_cand_eids.Alloc(cand_bytes) &&
-                        !HipFail(hipMemcpyAsync(b_ld_tiles.ptr, h_ld_tiles.data(), tbytes,
-                                                hipMemcpyHostToDevice, stream))) {
+                        tenzza::runtime::StageH2DAsync(b_ld_tiles.ptr, h_ld_tiles.data(), tbytes,
+                                                       device_id, stream) == TENZZA_PRIM_OK) {
                         const uint32_t nt = static_cast<uint32_t>(h_ld_tiles.size());
                         const uint32_t tgrid = (nt > kMaxGridBlocks) ? kMaxGridBlocks : nt;
                         if (req_lit.icase != 0u) {
@@ -1202,8 +1204,8 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
             if (!h_uc_tiles.empty()) {
                 const size_t tbytes = h_uc_tiles.size() * sizeof(HybridSwarByteTile);
                 if (b_uc_tiles.Alloc(tbytes) &&
-                    !HipFail(hipMemcpyAsync(b_uc_tiles.ptr, h_uc_tiles.data(), tbytes,
-                                            hipMemcpyHostToDevice, stream))) {
+                    tenzza::runtime::StageH2DAsync(b_uc_tiles.ptr, h_uc_tiles.data(), tbytes,
+                                                   device_id, stream) == TENZZA_PRIM_OK) {
                     const uint32_t nt = static_cast<uint32_t>(h_uc_tiles.size());
                     const uint32_t tgrid = (nt > kMaxGridBlocks) ? kMaxGridBlocks : nt;
                     if (req_lit.icase != 0u) {
@@ -1265,8 +1267,8 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
         if (lrc != TENZZA_STRING_OK) return lrc;
         if (total_long > 0u) {
             const uint32_t zero_err = 0u;
-            if (HipFail(hipMemcpyAsync(d_flags + 1, &zero_err, sizeof(uint32_t),
-                                       hipMemcpyHostToDevice, stream))) {
+            if (tenzza::runtime::StageH2DAsync(d_flags + 1, &zero_err, sizeof(uint32_t), device_id,
+                                               stream) != TENZZA_PRIM_OK) {
                 return TENZZA_STRING_ERR_KERNEL_LAUNCH;
             }
             const dim3 g_ld =
@@ -1305,10 +1307,11 @@ inline int32_t RunHybridVNativeVarcharHost(
     int32_t device_id, hipStream_t stream) {
     HybridSegPlanHost plan(device_id);
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
-    ScopedDeviceBuf b_off(device_id), b_len(device_id), b_val(device_id), b_data(device_id),
-        b_scan_tmp(device_id), b_meta(device_id), b_elen(device_id), b_eoff(device_id),
-        b_eerr(device_id), b_etotal(device_id), b_escan(device_id), b_ebytes(device_id),
-        b_ld_fb(device_id);
+    ScopedDeviceBuf b_off(device_id, stream), b_len(device_id, stream), b_val(device_id, stream),
+        b_data(device_id, stream), b_scan_tmp(device_id, stream), b_meta(device_id, stream),
+        b_elen(device_id, stream), b_eoff(device_id, stream), b_eerr(device_id, stream),
+        b_etotal(device_id, stream), b_escan(device_id, stream), b_ebytes(device_id, stream),
+        b_ld_fb(device_id, stream);
     std::vector<HybridSegSlice> h_ld_fb_uncomp;
     std::vector<HybridSegSlice> h_ld_fb_fsst;
     uint32_t ld_fb_uncomp_max = 0u;
@@ -1316,7 +1319,7 @@ inline int32_t RunHybridVNativeVarcharHost(
     const HybridSegSlice *d_ld_fb_uncomp = nullptr;
     const HybridSegSlice *d_ld_fb_fsst = nullptr;
     unsigned long long h_etotal[2]{0ULL, 0ULL};
-    HybridLongFsstIndex lidx_vc(device_id);
+    HybridLongFsstIndex lidx_vc(device_id, stream);
     struct MetaPod {
         uint32_t flags[2];
         unsigned long long total_bytes;
@@ -1458,8 +1461,8 @@ inline int32_t RunHybridVNativeVarcharHost(
                 if (sz_u > 0u) std::memcpy(h_fb.data(), h_ld_fb_uncomp.data(), sz_u);
                 if (sz_f > 0u) std::memcpy(h_fb.data() + off_f, h_ld_fb_fsst.data(), sz_f);
                 if (!b_ld_fb.Alloc(tot_fb)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
-                if (HipFail(hipMemcpyAsync(b_ld_fb.ptr, h_fb.data(), tot_fb, hipMemcpyHostToDevice,
-                                           stream))) {
+                if (tenzza::runtime::StageH2DAsync(b_ld_fb.ptr, h_fb.data(), tot_fb, device_id,
+                                                   stream) != TENZZA_PRIM_OK) {
                     return TENZZA_STRING_ERR_KERNEL_LAUNCH;
                 }
                 const auto *fb_base = static_cast<const uint8_t *>(b_ld_fb.ptr);

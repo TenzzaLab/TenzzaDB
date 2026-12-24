@@ -12,6 +12,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 #include "runtime/device_table.hpp"
 
@@ -335,16 +336,23 @@ struct DeviceBuf {
     size_t bytes = 0u;
     int32_t device_id = 0;
     ScratchBudgetTracker *tracker = nullptr;
+    hipStream_t bound_stream = nullptr;
 
     DeviceBuf() = default;
+    explicit DeviceBuf(hipStream_t s) noexcept : bound_stream(s) {}
     DeviceBuf(const DeviceBuf &) = delete;
     DeviceBuf &operator=(const DeviceBuf &) = delete;
     DeviceBuf(DeviceBuf &&o) noexcept
-        : ptr(o.ptr), bytes(o.bytes), device_id(o.device_id), tracker(o.tracker) {
+        : ptr(o.ptr),
+          bytes(o.bytes),
+          device_id(o.device_id),
+          tracker(o.tracker),
+          bound_stream(o.bound_stream) {
         o.ptr = nullptr;
         o.bytes = 0u;
         o.device_id = 0;
         o.tracker = nullptr;
+        o.bound_stream = nullptr;
     }
     DeviceBuf &operator=(DeviceBuf &&o) noexcept {
         if (this != &o) {
@@ -353,14 +361,18 @@ struct DeviceBuf {
             bytes = o.bytes;
             device_id = o.device_id;
             tracker = o.tracker;
+            bound_stream = o.bound_stream;
             o.ptr = nullptr;
             o.bytes = 0u;
             o.device_id = 0;
             o.tracker = nullptr;
+            o.bound_stream = nullptr;
         }
         return *this;
     }
     ~DeviceBuf() { Reset(); }
+
+    void BindStream(hipStream_t s) noexcept { bound_stream = s; }
 
     bool Alloc(size_t nbytes, ScratchBudgetTracker *trk = nullptr) {
         Reset();
@@ -382,10 +394,22 @@ struct DeviceBuf {
         return true;
     }
 
+    bool Alloc(size_t nbytes, ScratchBudgetTracker *trk, hipStream_t s) {
+        Reset();
+        bound_stream = s;
+        return Alloc(nbytes, trk);
+    }
+
     void Reset() {
         if (ptr != nullptr) {
-            (void)tenzza_device_free(ptr, device_id);
+            void *p = ptr;
+            const int32_t dev = device_id;
             ptr = nullptr;
+            if (bound_stream != nullptr) {
+                (void)tenzza::runtime::DeviceFreeOnStream(p, dev, bound_stream);
+            } else {
+                (void)tenzza_device_free(p, dev);
+            }
         }
         if (tracker != nullptr && bytes > 0u) {
             tracker->Release(static_cast<uint64_t>(bytes));

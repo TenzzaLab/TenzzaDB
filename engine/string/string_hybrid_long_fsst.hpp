@@ -196,8 +196,8 @@ struct HybridLongFsstBatch {
     ScopedDeviceBuf b_lens;
     ScopedDeviceBuf b_offs;
     ScopedDeviceBuf b_dec;
-    explicit HybridLongFsstBatch(int32_t dev_id = 0)
-        : b_eids(dev_id), b_lens(dev_id), b_offs(dev_id), b_dec(dev_id) {}
+    explicit HybridLongFsstBatch(int32_t dev_id = 0, hipStream_t s = nullptr)
+        : b_eids(dev_id, s), b_lens(dev_id, s), b_offs(dev_id, s), b_dec(dev_id, s) {}
 };
 
 template <typename SentinelT>
@@ -206,9 +206,9 @@ inline int32_t PrepareHybridLdLongFsstBatchHost(const ExtStrInputDev &src,
                                                 const SentinelT *d_arr, SentinelT sentinel,
                                                 int32_t device_id, hipStream_t stream,
                                                 HybridLongFsstBatch &batch_out) {
-    batch_out = HybridLongFsstBatch(device_id);
+    batch_out = HybridLongFsstBatch(device_id, stream);
     if (plan.ld_total_entries == 0u || plan.h_ld.empty()) return TENZZA_STRING_OK;
-    ScopedDeviceBuf b_cnt(device_id), b_scan(device_id);
+    ScopedDeviceBuf b_cnt(device_id, stream), b_scan(device_id, stream);
     if (!b_cnt.Alloc(8u) || HipFail(hipMemsetAsync(b_cnt.ptr, 0, 8u, stream))) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
@@ -255,6 +255,8 @@ inline int32_t PrepareHybridLdLongFsstBatchHost(const ExtStrInputDev &src,
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
+    b_cnt.Reset();
+    b_scan.Reset();
     if (h_total_dec > (512ULL << 20)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     if (h_total_dec > 0ULL && !batch_out.b_dec.Alloc(h_total_dec)) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -277,8 +279,9 @@ inline int32_t RunHybridLdLongBatchedHost(const ExtStrInputDev &src, const Hybri
                                           EvalBatchFn eval_batch_fn, uint32_t &total_long_out) {
     total_long_out = 0u;
     if (plan.ld_total_entries == 0u || plan.h_ld.empty()) return TENZZA_STRING_OK;
-    ScopedDeviceBuf b_cnt(device_id), b_eids(device_id), b_lens(device_id), b_offs(device_id),
-        b_scan(device_id), b_dec(device_id);
+    ScopedDeviceBuf b_cnt(device_id, stream), b_eids(device_id, stream),
+        b_lens(device_id, stream), b_offs(device_id, stream), b_scan(device_id, stream),
+        b_dec(device_id, stream);
     if (!b_cnt.Alloc(8u) || HipFail(hipMemsetAsync(b_cnt.ptr, 0, 8u, stream))) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
@@ -326,6 +329,8 @@ inline int32_t RunHybridLdLongBatchedHost(const ExtStrInputDev &src, const Hybri
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
+    b_cnt.Reset();
+    b_scan.Reset();
 
     constexpr uint64_t kMaxLongBatchBytes = 128ULL << 20;
     if (h_total_dec <= kMaxLongBatchBytes) {
@@ -385,10 +390,9 @@ inline int32_t RunHybridLdLongBatchedHost(const ExtStrInputDev &src, const Hybri
             acc += h_lens[sl.lo + i];
         }
         rel_offs[bcnt] = acc;
-        if (HipFail(hipMemcpyAsync(b_offs.ptr, rel_offs.data(),
-                                   rel_offs.size() * sizeof(uint64_t),
-                                   hipMemcpyHostToDevice, stream))) {
-            (void)hipStreamSynchronize(stream);
+        if (tenzza::runtime::StageH2DAsync(b_offs.ptr, rel_offs.data(),
+                                           rel_offs.size() * sizeof(uint64_t), device_id,
+                                           stream) != TENZZA_PRIM_OK) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         const uint32_t *sub_eids = b_eids.As<uint32_t>() + sl.lo;
@@ -424,8 +428,8 @@ struct HybridLongFsstIndex {
     ScopedDeviceBuf b_dec;
     std::vector<uint64_t> h_lens;
     std::vector<HybridLongFsstSliceSpan> slices;
-    explicit HybridLongFsstIndex(int32_t dev_id = 0)
-        : b_eids(dev_id), b_lens(dev_id), b_offs(dev_id), b_dec(dev_id) {}
+    explicit HybridLongFsstIndex(int32_t dev_id = 0, hipStream_t s = nullptr)
+        : b_eids(dev_id, s), b_lens(dev_id, s), b_offs(dev_id, s), b_dec(dev_id, s) {}
 };
 
 template <typename SentinelT>
@@ -434,9 +438,9 @@ inline int32_t CollectHybridLdLongIndexHost(const ExtStrInputDev &src,
                                             const SentinelT *d_arr, SentinelT sentinel,
                                             int32_t device_id, hipStream_t stream,
                                             HybridLongFsstIndex &idx_out) {
-    idx_out = HybridLongFsstIndex(device_id);
+    idx_out = HybridLongFsstIndex(device_id, stream);
     if (plan.ld_total_entries == 0u || plan.h_ld.empty()) return TENZZA_STRING_OK;
-    ScopedDeviceBuf b_cnt(device_id), b_scan(device_id);
+    ScopedDeviceBuf b_cnt(device_id, stream), b_scan(device_id, stream);
     if (!b_cnt.Alloc(8u) || HipFail(hipMemsetAsync(b_cnt.ptr, 0, 8u, stream))) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
@@ -483,6 +487,8 @@ inline int32_t CollectHybridLdLongIndexHost(const ExtStrInputDev &src,
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
+    b_cnt.Reset();
+    b_scan.Reset();
     idx_out.count = h_cnt;
 
     constexpr uint64_t kMaxLongBatchBytes = 128ULL << 20;
@@ -534,6 +540,10 @@ inline int32_t ForEachHybridLdLongBatchHost(const ExtStrInputDev &src,
                                             HybridLongFsstIndex &idx, hipStream_t stream,
                                             EvalBatchFn eval_batch_fn) {
     if (idx.count == 0u) return TENZZA_STRING_OK;
+    idx.b_eids.BindStream(stream);
+    idx.b_lens.BindStream(stream);
+    idx.b_offs.BindStream(stream);
+    idx.b_dec.BindStream(stream);
     if (idx.cached_single) {
         return eval_batch_fn(idx.count, idx.b_eids.As<uint32_t>(), idx.b_offs.As<uint64_t>(),
                              idx.b_lens.As<uint64_t>(), idx.b_dec.As<uint8_t>());
@@ -548,10 +558,9 @@ inline int32_t ForEachHybridLdLongBatchHost(const ExtStrInputDev &src,
             acc += idx.h_lens[sl.lo + i];
         }
         rel_offs[bcnt] = acc;
-        if (HipFail(hipMemcpyAsync(idx.b_offs.ptr, rel_offs.data(),
-                                   rel_offs.size() * sizeof(uint64_t), hipMemcpyHostToDevice,
-                                   stream))) {
-            (void)hipStreamSynchronize(stream);
+        if (tenzza::runtime::StageH2DAsync(idx.b_offs.ptr, rel_offs.data(),
+                                           rel_offs.size() * sizeof(uint64_t), idx.b_offs.dev,
+                                           stream) != TENZZA_PRIM_OK) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         const uint32_t *sub_eids = idx.b_eids.As<uint32_t>() + sl.lo;

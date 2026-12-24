@@ -6,6 +6,7 @@
 #pragma once
 
 #include "tenzza_primitives_api.h"
+#include "runtime/gpu_compat.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/host_spill.hpp"
 #include "runtime/workspace_policy.hpp"
@@ -36,6 +37,8 @@ public:
     // Unified device allocation & release (serves both tenzza_mem_*_for_query and tenzza_device_*).
     int32_t Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_class, void **d_ptr_out);
     int32_t Free(uint64_t query_id, void *d_ptr);
+    int32_t FreeOnStream(uint64_t query_id, void *d_ptr, hipStream_t stream);
+    uint64_t DrainDeferredFrees(bool sync_all);
 
     // Budget override (0 = auto) and 3-tier reclamation.
     int32_t SetBudget(uint64_t budget_bytes);
@@ -89,8 +92,18 @@ private:
         bool pool_disabled = false;
     };
 
+    struct DeferredFreeEntry {
+        void *ptr = nullptr;
+        hipEvent_t ev = nullptr;
+        uint64_t query_id = 0ULL;
+    };
+
     RuntimeEnvConfig ReadEnvConfig() const noexcept;
     workspace::DynamicPoolLimits ComputeLimitsOutsideLock(const RuntimeEnvConfig &env) const;
+    int32_t FreeImmediate(uint64_t query_id, void *d_ptr, uint64_t *standalone_freed_out = nullptr);
+    uint64_t TrimIdleByBytesNoDrain(uint64_t target_free_bytes);
+    hipEvent_t AcquireDeferredEvent();
+    void RecycleDeferredEvent(hipEvent_t ev);
     void *ArenaAllocLocked(uint64_t query_id, int32_t pool_class, uint64_t req_bytes,
                            uint64_t need_bytes);
     static void ArenaFreeExtentLocked(PoolArenaSlab &slab, uint64_t off, uint64_t len);
@@ -127,6 +140,15 @@ private:
     std::atomic<uint64_t> reclaim_tier1_count_{0ULL};
     std::atomic<uint64_t> reclaim_tier2_count_{0ULL};
     std::atomic<uint64_t> reclaim_tier3_spill_count_{0ULL};
+
+    // Stream-ordered deferred frees and immortal pooled completion events.
+    // Lock order: drain_sync_mu_ -> deferred_mu_; never acquired while holding mu_.
+    mutable std::mutex drain_sync_mu_;
+    mutable std::mutex deferred_mu_;
+    std::vector<DeferredFreeEntry> deferred_frees_;
+    std::vector<hipEvent_t> deferred_event_pool_;
+    std::atomic<size_t> deferred_free_count_{0u};
+    std::atomic<uint32_t> deferred_in_flight_{0u};
 };
 
 // Cross-device helper used by tenzza_device_vram_stats and tenzza_pool_trim.

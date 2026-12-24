@@ -10,6 +10,7 @@
 #include "tenzza_expr_api.h"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -1164,12 +1165,12 @@ extern "C" int32_t tenzza_string_bloom_topk(const TenzzaColumnView *str_col,
         if (!sc.Ensure(grow_need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
         d_counts_out = reinterpret_cast<uint64_t *>(sc.d_base() + kScratchAlign);
         d_rids_out = reinterpret_cast<uint32_t *>(sc.d_base() + kScratchAlign + keep_u64);
-        if (HipFail(hipMemcpyAsync(d_counts_out, tmp_counts.data(),
-                                   static_cast<size_t>(total_keep) * sizeof(uint64_t),
-                                   hipMemcpyHostToDevice, stream)) ||
-            HipFail(hipMemcpyAsync(d_rids_out, tmp_rids.data(),
-                                   static_cast<size_t>(total_keep) * sizeof(uint32_t),
-                                   hipMemcpyHostToDevice, stream))) {
+        if (tenzza::runtime::StageH2DAsync(d_counts_out, tmp_counts.data(),
+                                           static_cast<size_t>(total_keep) * sizeof(uint64_t),
+                                           device_id, stream) != TENZZA_PRIM_OK ||
+            tenzza::runtime::StageH2DAsync(d_rids_out, tmp_rids.data(),
+                                           static_cast<size_t>(total_keep) * sizeof(uint32_t),
+                                           device_id, stream) != TENZZA_PRIM_OK) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
     }

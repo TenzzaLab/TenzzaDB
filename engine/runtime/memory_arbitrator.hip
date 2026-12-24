@@ -53,6 +53,7 @@ uint64_t AlignArenaBytes(uint64_t req) {
 struct GlobalVramCounters {
     std::atomic<uint64_t> live{0ULL};
     std::atomic<uint64_t> peak{0ULL};
+    std::atomic<uint64_t> deferred_pending{0ULL};
 };
 
 GlobalVramCounters &GetGlobalVramCounters() {
@@ -362,6 +363,9 @@ int32_t MemoryArbitrator::BeginQuery(uint64_t query_id, uint64_t soft_quota_byte
 
 int32_t MemoryArbitrator::EndQuery(uint64_t query_id) {
     if (query_id == 0ULL) return TENZZA_PRIM_ERR_INVALID_ARG;
+    if (deferred_free_count_.load(std::memory_order_acquire) != 0u) {
+        (void)DrainDeferredFrees(/*sync_all=*/false);
+    }
     bool found = false;
     uint64_t slab_total = 0ULL;
     {
@@ -391,7 +395,7 @@ uint64_t MemoryArbitrator::CachedIdleBytes() const noexcept {
     return ArenaIdleBytesLocked();
 }
 
-uint64_t MemoryArbitrator::TrimIdleByBytes(uint64_t target_free_bytes) {
+uint64_t MemoryArbitrator::TrimIdleByBytesNoDrain(uint64_t target_free_bytes) {
     if (target_free_bytes == 0ULL) return 0ULL;
     std::vector<void *> to_free;
     uint64_t freed = 0ULL;
@@ -403,7 +407,15 @@ uint64_t MemoryArbitrator::TrimIdleByBytes(uint64_t target_free_bytes) {
     return freed;
 }
 
+uint64_t MemoryArbitrator::TrimIdleByBytes(uint64_t target_free_bytes) {
+    if (target_free_bytes == 0ULL) return 0ULL;
+    const uint64_t deferred_freed = DrainDeferredFrees(/*sync_all=*/true);
+    const uint64_t slab_freed = TrimIdleByBytesNoDrain(target_free_bytes);
+    return deferred_freed + slab_freed;
+}
+
 uint64_t MemoryArbitrator::TrimIdleToKeepBytes(uint64_t keep_bytes) {
+    const uint64_t deferred_freed = DrainDeferredFrees(/*sync_all=*/true);
     std::vector<void *> to_free;
     uint64_t freed = 0ULL;
     {
@@ -414,7 +426,219 @@ uint64_t MemoryArbitrator::TrimIdleToKeepBytes(uint64_t keep_bytes) {
         }
     }
     FreeDevicePtrList(to_free);
-    return freed;
+    return deferred_freed + freed;
+}
+
+hipEvent_t MemoryArbitrator::AcquireDeferredEvent() {
+    {
+        std::lock_guard<std::mutex> lk(deferred_mu_);
+        if (!deferred_event_pool_.empty()) {
+            hipEvent_t ev = deferred_event_pool_.back();
+            deferred_event_pool_.pop_back();
+            return ev;
+        }
+    }
+    hipEvent_t ev = nullptr;
+    if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess || ev == nullptr) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+    return ev;
+}
+
+void MemoryArbitrator::RecycleDeferredEvent(hipEvent_t ev) {
+    if (ev == nullptr) return;
+    constexpr size_t kMaxDeferredEventPool = 64u;
+    {
+        std::lock_guard<std::mutex> lk(deferred_mu_);
+        if (deferred_event_pool_.size() < kMaxDeferredEventPool) {
+            deferred_event_pool_.push_back(ev);
+            return;
+        }
+    }
+    (void)hipEventDestroy(ev);
+    (void)hipGetLastError();
+}
+
+uint64_t MemoryArbitrator::DrainDeferredFrees(bool sync_all) {
+    if (deferred_free_count_.load(std::memory_order_acquire) == 0u &&
+        (!sync_all || deferred_in_flight_.load(std::memory_order_acquire) == 0u)) {
+        return 0ULL;
+    }
+
+    uint64_t standalone_freed = 0ULL;
+    if (!sync_all) {
+        std::vector<DeferredFreeEntry> ready;
+        std::vector<hipEvent_t> bad_events;
+        {
+            std::lock_guard<std::mutex> lk(deferred_mu_);
+            if (deferred_frees_.empty()) {
+                deferred_free_count_.store(0u, std::memory_order_release);
+                return 0ULL;
+            }
+            size_t write_idx = 0u;
+            for (size_t i = 0u; i < deferred_frees_.size(); ++i) {
+                DeferredFreeEntry entry = deferred_frees_[i];
+                bool is_ready = (entry.ev == nullptr);
+                bool ev_ok = true;
+                if (!is_ready) {
+                    const hipError_t q = hipEventQuery(entry.ev);
+                    if (q == hipSuccess) {
+                        is_ready = true;
+                    } else if (q == hipErrorNotReady) {
+                        (void)hipGetLastError();
+                    } else {
+                        (void)hipGetLastError();
+                        is_ready = true;
+                        ev_ok = false;
+                    }
+                }
+                if (is_ready) {
+                    if (!ev_ok && entry.ev != nullptr) {
+                        bad_events.push_back(entry.ev);
+                        entry.ev = nullptr;
+                    }
+                    ready.push_back(entry);
+                } else {
+                    deferred_frees_[write_idx++] = entry;
+                }
+            }
+            deferred_frees_.resize(write_idx);
+            deferred_free_count_.store(deferred_frees_.size(), std::memory_order_release);
+            if (!ready.empty()) {
+                deferred_in_flight_.fetch_add(1u, std::memory_order_acq_rel);
+            }
+        }
+        if (ready.empty()) return 0ULL;
+
+        auto &g = GetGlobalVramCounters();
+        const uint64_t n_ready = static_cast<uint64_t>(ready.size());
+        uint64_t cur_p = g.deferred_pending.load(std::memory_order_relaxed);
+        while (cur_p > 0ULL && !g.deferred_pending.compare_exchange_weak(
+                                   cur_p, (cur_p > n_ready) ? (cur_p - n_ready) : 0ULL,
+                                   std::memory_order_relaxed)) {
+        }
+
+        for (hipEvent_t bev : bad_events) {
+            (void)hipEventDestroy(bev);
+            (void)hipGetLastError();
+        }
+        for (const auto &entry : ready) {
+            if (entry.ev != nullptr) {
+                RecycleDeferredEvent(entry.ev);
+            }
+            (void)FreeImmediate(entry.query_id, entry.ptr, &standalone_freed);
+        }
+        deferred_in_flight_.fetch_sub(1u, std::memory_order_release);
+        return standalone_freed;
+    }
+
+    std::lock_guard<std::mutex> sync_lk(drain_sync_mu_);
+    for (;;) {
+        std::vector<DeferredFreeEntry> batch;
+        {
+            std::lock_guard<std::mutex> lk(deferred_mu_);
+            if (deferred_frees_.empty()) {
+                deferred_free_count_.store(0u, std::memory_order_release);
+                break;
+            }
+            batch.swap(deferred_frees_);
+            deferred_free_count_.store(0u, std::memory_order_release);
+            deferred_in_flight_.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        auto &g = GetGlobalVramCounters();
+        const uint64_t n_batch = static_cast<uint64_t>(batch.size());
+        uint64_t cur_p = g.deferred_pending.load(std::memory_order_relaxed);
+        while (cur_p > 0ULL && !g.deferred_pending.compare_exchange_weak(
+                                   cur_p, (cur_p > n_batch) ? (cur_p - n_batch) : 0ULL,
+                                   std::memory_order_relaxed)) {
+        }
+
+        for (const auto &entry : batch) {
+            if (entry.ev != nullptr) {
+                const hipError_t s_err = hipEventSynchronize(entry.ev);
+                if (s_err == hipSuccess) {
+                    RecycleDeferredEvent(entry.ev);
+                } else {
+                    (void)hipGetLastError();
+                    (void)hipEventDestroy(entry.ev);
+                    (void)hipGetLastError();
+                }
+            }
+            (void)FreeImmediate(entry.query_id, entry.ptr, &standalone_freed);
+        }
+        deferred_in_flight_.fetch_sub(1u, std::memory_order_release);
+    }
+    return standalone_freed;
+}
+
+int32_t MemoryArbitrator::FreeOnStream(uint64_t query_id, void *d_ptr, hipStream_t stream) {
+    if (!d_ptr) return TENZZA_PRIM_OK;
+    if (stream == nullptr) {
+        return Free(query_id, d_ptr);
+    }
+
+    const hipError_t q = hipStreamQuery(stream);
+    if (q == hipSuccess) {
+        // Zero-overhead hot path: stream is already complete (0 events, 0 stalls).
+        return Free(query_id, d_ptr);
+    }
+    if (q != hipErrorNotReady) {
+        // Sticky stream error or runtime teardown: sync if possible and free immediately.
+        (void)hipGetLastError();
+        (void)hipStreamSynchronize(stream);
+        (void)hipGetLastError();
+        return Free(query_id, d_ptr);
+    }
+    (void)hipGetLastError();
+
+    // Prevent unbounded growth if a caller repeatedly defers frees without allocating.
+    if (deferred_free_count_.load(std::memory_order_acquire) >= 8u) {
+        (void)DrainDeferredFrees(/*sync_all=*/false);
+    }
+
+    int prev_dev = -1;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess && prev_dev >= 0);
+    if (!have_prev) (void)hipGetLastError();
+    const bool switched = (!have_prev || prev_dev != device_id_);
+    if (switched && hipSetDevice(device_id_) != hipSuccess) {
+        (void)hipGetLastError();
+        (void)hipStreamSynchronize(stream);
+        (void)hipGetLastError();
+        return Free(query_id, d_ptr);
+    }
+
+    hipEvent_t ev = AcquireDeferredEvent();
+    bool recorded = false;
+    if (ev != nullptr) {
+        if (hipEventRecord(ev, stream) == hipSuccess) {
+            recorded = true;
+        } else {
+            (void)hipGetLastError();
+            (void)hipEventDestroy(ev);
+            (void)hipGetLastError();
+            ev = nullptr;
+        }
+    }
+
+    if (switched && have_prev) {
+        (void)hipSetDevice(prev_dev);
+        (void)hipGetLastError();
+    }
+
+    if (!recorded) {
+        (void)hipStreamSynchronize(stream);
+        (void)hipGetLastError();
+        return Free(query_id, d_ptr);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(deferred_mu_);
+        deferred_frees_.push_back(DeferredFreeEntry{d_ptr, ev, query_id});
+        deferred_free_count_.store(deferred_frees_.size(), std::memory_order_release);
+    }
+    GetGlobalVramCounters().deferred_pending.fetch_add(1ULL, std::memory_order_relaxed);
+    return TENZZA_PRIM_OK;
 }
 
 int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_class,
@@ -429,6 +653,10 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
     if (bytes == 0ULL) return TENZZA_PRIM_OK;
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TENZZA_PRIM_ERR_OVERFLOW;
+    }
+
+    if (deferred_free_count_.load(std::memory_order_acquire) != 0u) {
+        (void)DrainDeferredFrees(/*sync_all=*/false);
     }
 
     const RuntimeEnvConfig env = ReadEnvConfig();
@@ -457,32 +685,46 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
     } live_guard(*this, query_id, pool_class, bytes);
 
     bool query_soft_quota_exceeded = false;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (query_id != 0ULL) {
-            auto qit = queries_.find(query_id);
-            if (qit == queries_.end()) return TENZZA_PRIM_ERR_INVALID_ARG;
-            if (qit->second.soft_quota_bytes > 0ULL &&
-                (bytes > qit->second.soft_quota_bytes ||
-                 qit->second.live_bytes > qit->second.soft_quota_bytes - bytes)) {
-                query_soft_quota_exceeded = true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool retry_after_deferred_drain = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (query_id != 0ULL) {
+                auto qit = queries_.find(query_id);
+                if (qit == queries_.end()) return TENZZA_PRIM_ERR_INVALID_ARG;
+                if (qit->second.soft_quota_bytes > 0ULL &&
+                    (bytes > qit->second.soft_quota_bytes ||
+                     qit->second.live_bytes > qit->second.soft_quota_bytes - bytes)) {
+                    query_soft_quota_exceeded = true;
+                }
             }
-        }
-        if (ExceedsHardVramLimit(env.force_oom_bytes, env.vram_limit_bytes, total_live_bytes_,
-                                 bytes)) {
-            return TENZZA_PRIM_ERR_DEVICE_ALLOC;
-        }
-        AddLiveLocked(query_id, pool_class, bytes);
-        live_guard.active = true;
+            if (ExceedsHardVramLimit(env.force_oom_bytes, env.vram_limit_bytes, total_live_bytes_,
+                                     bytes)) {
+                if (attempt == 0 &&
+                    (deferred_free_count_.load(std::memory_order_acquire) != 0u ||
+                     deferred_in_flight_.load(std::memory_order_acquire) != 0u)) {
+                    retry_after_deferred_drain = true;
+                } else {
+                    return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+                }
+            } else {
+                AddLiveLocked(query_id, pool_class, bytes);
+                live_guard.active = true;
 
-        // Fast hot-path: reuse warm slab extent with zero Store().mu lock and zero hipMalloc.
-        if (pool_eligible) {
-            if (void *cached_ptr = ArenaAllocLocked(query_id, pool_class, bytes, need_bytes)) {
-                live_guard.Commit();
-                *d_ptr_out = cached_ptr;
-                return TENZZA_PRIM_OK;
+                // Fast hot-path: reuse warm slab extent with zero Store().mu lock and zero hipMalloc.
+                if (pool_eligible) {
+                    if (void *cached_ptr =
+                            ArenaAllocLocked(query_id, pool_class, bytes, need_bytes)) {
+                        live_guard.Commit();
+                        *d_ptr_out = cached_ptr;
+                        return TENZZA_PRIM_OK;
+                    }
+                }
             }
         }
+        if (!retry_after_deferred_drain) break;
+        (void)DrainDeferredFrees(/*sync_all=*/true);
+        query_soft_quota_exceeded = false;
     }
 
     // Cold/miss path strictly outside mu_.
@@ -654,6 +896,13 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
                 std::lock_guard<std::mutex> lk(mu_);
                 cur_live = total_live_bytes_;
             }
+            if (cur_store > 0ULL && cur_store + cur_live > explicit_b &&
+                (deferred_free_count_.load(std::memory_order_acquire) != 0u ||
+                 deferred_in_flight_.load(std::memory_order_acquire) != 0u)) {
+                (void)DrainDeferredFrees(/*sync_all=*/true);
+                std::lock_guard<std::mutex> lk(mu_);
+                cur_live = total_live_bytes_;
+            }
             if (cur_store > 0ULL && cur_store + cur_live > explicit_b) {
                 tier2_deficit = std::max<uint64_t>(tier2_deficit, (cur_store + cur_live) - explicit_b);
             }
@@ -771,6 +1020,14 @@ int32_t MemoryArbitrator::Alloc(uint64_t query_id, uint64_t bytes, int32_t pool_
 }
 
 int32_t MemoryArbitrator::Free(uint64_t query_id, void *d_ptr) {
+    if (deferred_free_count_.load(std::memory_order_acquire) != 0u) {
+        (void)DrainDeferredFrees(/*sync_all=*/false);
+    }
+    return FreeImmediate(query_id, d_ptr, nullptr);
+}
+
+int32_t MemoryArbitrator::FreeImmediate(uint64_t query_id, void *d_ptr,
+                                        uint64_t *standalone_freed_out) {
     using namespace tenzza::runtime::prim_core;
     if (!d_ptr) return TENZZA_PRIM_OK;
 
@@ -779,6 +1036,7 @@ int32_t MemoryArbitrator::Free(uint64_t query_id, void *d_ptr) {
     bool became_idle_slab = false;
     uint64_t idle_slab_bytes = 0ULL;
     uint64_t total_slabs_after = 0ULL;
+    uint64_t standalone_alloc_bytes = 0ULL;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = allocs_.find(d_ptr);
@@ -804,6 +1062,7 @@ int32_t MemoryArbitrator::Free(uint64_t query_id, void *d_ptr) {
                     }
                 }
             } else {
+                standalone_alloc_bytes = meta.alloc_bytes;
                 standalone_live_bytes_ = (meta.alloc_bytes <= standalone_live_bytes_)
                                              ? (standalone_live_bytes_ - meta.alloc_bytes)
                                              : 0ULL;
@@ -828,7 +1087,7 @@ int32_t MemoryArbitrator::Free(uint64_t query_id, void *d_ptr) {
             const RuntimeEnvConfig env = ReadEnvConfig();
             const auto lim = ComputeLimitsOutsideLock(env);
             if (total_slabs_after > lim.max_cache_bytes) {
-                (void)TrimIdleByBytes(total_slabs_after - lim.max_cache_bytes);
+                (void)TrimIdleByBytesNoDrain(total_slabs_after - lim.max_cache_bytes);
             } else if (idle_slab_bytes >= kLargeIdleSlabCheckBytes) {
                 const uint64_t store_live = QueryStoreLiveBytesForDevice(device_id_);
                 const uint64_t scratch_live = QueryScratchLiveBytesForDevice(device_id_);
@@ -840,7 +1099,7 @@ int32_t MemoryArbitrator::Free(uint64_t query_id, void *d_ptr) {
                                                  lim.soft_vram_ceiling - occupied)
                             : lim.warm_floor_bytes;
                     if (total_slabs_after > allowed) {
-                        (void)TrimIdleByBytes(total_slabs_after - allowed);
+                        (void)TrimIdleByBytesNoDrain(total_slabs_after - allowed);
                     }
                 } else if (lim.reserve_bytes > 0ULL) {
                     int cur_dev = -1;
@@ -849,8 +1108,8 @@ int32_t MemoryArbitrator::Free(uint64_t query_id, void *d_ptr) {
                         if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
                             (void)hipGetLastError();
                         } else if (static_cast<uint64_t>(free_b) < lim.reserve_bytes) {
-                            (void)TrimIdleByBytes(lim.reserve_bytes -
-                                                  static_cast<uint64_t>(free_b));
+                            (void)TrimIdleByBytesNoDrain(lim.reserve_bytes -
+                                                         static_cast<uint64_t>(free_b));
                         }
                     } else {
                         (void)hipGetLastError();
@@ -865,11 +1124,15 @@ int32_t MemoryArbitrator::Free(uint64_t query_id, void *d_ptr) {
         return TENZZA_PRIM_ERR_INVALID_ARG;
     }
     if (HipFail(hipFree(d_ptr))) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+    if (standalone_freed_out) *standalone_freed_out += standalone_alloc_bytes;
     return TENZZA_PRIM_OK;
 }
 
 int32_t MemoryArbitrator::SetBudget(uint64_t budget_bytes) {
     explicit_budget_bytes_.store(budget_bytes, std::memory_order_release);
+    if (budget_bytes > 0ULL) {
+        (void)DrainDeferredFrees(/*sync_all=*/true);
+    }
     if (device_id_ == 0) {
         tenzza::runtime::arena_pool::ArenaPool().SetArbitratorBudgetBytes(budget_bytes);
         if (budget_bytes > 0ULL) {
@@ -939,8 +1202,11 @@ int32_t MemoryArbitrator::Reclaim(uint64_t target_free_bytes, uint64_t *freed_by
 
     uint64_t total_freed = 0ULL;
 
-    // Tier 1: Drain idle query pool slabs, then idle scratch/codec/fast_pool device buffers.
-    uint64_t tier1_freed = TrimIdleByBytes(target_free_bytes);
+    // Tier 1: Drain deferred stream-ordered frees, idle query pool slabs, then idle scratch buffers.
+    uint64_t tier1_freed = DrainDeferredFrees(/*sync_all=*/true);
+    if (tier1_freed < target_free_bytes) {
+        tier1_freed += TrimIdleByBytesNoDrain(target_free_bytes - tier1_freed);
+    }
     if (tier1_freed < target_free_bytes && device_id_ == 0) {
         size_t free_before = 0u, total_b = 0u;
         const bool had_before =
@@ -1043,6 +1309,11 @@ void MemoryArbitrator::GetStats(TenzzaMemoryArbitratorStats *out) const {
 
 void GetGlobalDeviceVramStats(uint64_t *live_bytes_out, uint64_t *peak_bytes_out) {
     auto &g = GetGlobalVramCounters();
+    if (g.deferred_pending.load(std::memory_order_acquire) != 0ULL) {
+        ForEachDeviceContext([](DeviceContext &ctx) {
+            (void)ctx.Arbitrator().DrainDeferredFrees(/*sync_all=*/false);
+        });
+    }
     if (live_bytes_out) *live_bytes_out = g.live.load(std::memory_order_relaxed);
     if (peak_bytes_out) *peak_bytes_out = g.peak.load(std::memory_order_relaxed);
 }
@@ -1050,6 +1321,7 @@ void GetGlobalDeviceVramStats(uint64_t *live_bytes_out, uint64_t *peak_bytes_out
 void TrimAllDevicePoolsToKeepBytes(uint64_t keep_bytes) {
     uint64_t total_idle = 0ULL;
     ForEachDeviceContext([&](DeviceContext &ctx) {
+        (void)ctx.Arbitrator().DrainDeferredFrees(/*sync_all=*/true);
         total_idle += ctx.Arbitrator().CachedIdleBytes();
     });
     if (total_idle <= keep_bytes) return;
@@ -1130,7 +1402,9 @@ extern "C" TENZZA_INTERNAL_EXPORT int32_t tenzza_mem_arbitrator_stats(
     if (!out) return TENZZA_PRIM_ERR_INVALID_ARG;
     const int32_t dev_rc = ValidateDeviceFast(device_id, /*ensure_current=*/false);
     if (dev_rc != TENZZA_PRIM_OK) return dev_rc;
-    tenzza::runtime::GetDeviceContext(device_id).Arbitrator().GetStats(out);
+    auto &arb = tenzza::runtime::GetDeviceContext(device_id).Arbitrator();
+    (void)arb.DrainDeferredFrees(/*sync_all=*/false);
+    arb.GetStats(out);
     return TENZZA_PRIM_OK;
 }
 

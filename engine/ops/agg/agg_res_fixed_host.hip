@@ -3,6 +3,7 @@
 // and C ABI export tenzza_agg_res_fixed_multi.
 
 #include "ops/agg/agg_res_fixed_internal.hpp"
+#include "runtime/stream_scoped_buf.hpp"
 
 namespace tenzza::storage::internal {
 using namespace res_multi_agg;
@@ -223,10 +224,12 @@ static int RunGroupedArbDistinctPass2(
                 uint32_t *d_retry = ba.Alloc<uint32_t>(1);
                 uint64_t *d_vsets = ba.Alloc<uint64_t>(total_sub);
 
-                if (hipMemcpyAsync(d_sub_off, sub_off.data(), size_t(G) * sizeof(uint32_t),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess ||
-                    hipMemcpyAsync(d_sub_cap, sub_cap.data(), size_t(G) * sizeof(uint32_t),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess ||
+                if (tenzza::runtime::StageH2DAsync(d_sub_off, sub_off.data(),
+                                                   size_t(G) * sizeof(uint32_t), 0, stream) !=
+                        TENZZA_PRIM_OK ||
+                    tenzza::runtime::StageH2DAsync(d_sub_cap, sub_cap.data(),
+                                                   size_t(G) * sizeof(uint32_t), 0, stream) !=
+                        TENZZA_PRIM_OK ||
                     hipMemsetAsync(d_zero, 0, size_t(G) * sizeof(uint32_t), stream) != hipSuccess ||
                     hipMemsetAsync(d_dcnt, 0, size_t(G) * sizeof(uint64_t), stream) != hipSuccess ||
                     hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess ||
@@ -1469,8 +1472,9 @@ int ResGroupedFixedMultiAgg(
         if (has_arb_distinct) {
             std::vector<uint32_t> h_slot_gid(S, 0xFFFFFFFFu);
             for (uint32_t g = 0u; g < G; ++g) h_slot_gid[active_slots[g]] = g;
-            if (hipMemcpyAsync(d_slot_gid, h_slot_gid.data(), size_t(S) * sizeof(uint32_t),
-                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+            if (tenzza::runtime::StageH2DAsync(d_slot_gid, h_slot_gid.data(),
+                                               size_t(S) * sizeof(uint32_t), 0, stream) !=
+                TENZZA_PRIM_OK) {
                 return -1;
             }
             const int rc2 = RunGroupedArbDistinctPass2<true>(

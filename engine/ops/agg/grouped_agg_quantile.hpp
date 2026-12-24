@@ -1134,7 +1134,7 @@ inline int32_t SortPairsByGidAndKey64(hipStream_t stream, uint32_t vcnt, uint64_
                                                  nullptr))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
-        DeviceBuf d_tmp;
+        DeviceBuf d_tmp(stream);
         if (!d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker) ||
             !d_tmp.Alloc(std::max<size_t>(kScratchAlign, tmp_bytes), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
@@ -1162,9 +1162,7 @@ inline int32_t SortPairsByGidAndKey64(hipStream_t stream, uint32_t vcnt, uint64_
             gid_end_bit, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    DeviceBuf d_key_mid;
-    DeviceBuf d_gid_mid;
-    DeviceBuf d_tmp;
+    DeviceBuf d_key_mid(stream), d_gid_mid(stream), d_tmp(stream);
     if (!d_key_mid.Alloc(vn * sizeof(uint64_t), &tracker) ||
         !d_gid_mid.Alloc(vn * sizeof(uint32_t), &tracker) ||
         !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker) ||
@@ -1207,11 +1205,7 @@ inline int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val
             gid_end_bit, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    DeviceBuf d_k64_a;
-    DeviceBuf d_k64_b;
-    DeviceBuf d_idx_a;
-    DeviceBuf d_idx_b;
-    DeviceBuf d_tmp;
+    DeviceBuf d_k64_a(stream), d_k64_b(stream), d_idx_a(stream), d_idx_b(stream), d_tmp(stream);
     if (!d_k64_a.Alloc(vn * sizeof(uint64_t), &tracker) ||
         !d_k64_b.Alloc(vn * sizeof(uint64_t), &tracker) ||
         !d_idx_a.Alloc(vn * sizeof(uint32_t), &tracker) ||
@@ -1241,7 +1235,7 @@ inline int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val
     }
 
     const uint32_t *d_final_idx = d_idx_a.As<uint32_t>();
-    DeviceBuf d_gid_in;
+    DeviceBuf d_gid_in(stream);
     if (out_groups > 1ULL) {
         if (!d_gid_in.Alloc(vn * sizeof(uint32_t), &tracker) ||
             !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker)) {
@@ -1281,9 +1275,7 @@ inline int32_t SortRowsByGidAndVarchar(hipStream_t stream, const GaggDeviceCol &
             vn, cmp, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    DeviceBuf d_pairs;
-    DeviceBuf d_vals;
-    DeviceBuf d_tmp;
+    DeviceBuf d_pairs(stream), d_vals(stream), d_tmp(stream);
     if (!d_pairs.Alloc(vn * sizeof(GidRowKey), &tracker) ||
         !d_vals.Alloc(vn * sizeof(uint32_t), &tracker) ||
         !d_tmp.Alloc(std::max<size_t>(kScratchAlign, tmp_bytes), &tracker) ||
@@ -1343,7 +1335,7 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
     }
     const uint32_t shift0 = (initial_bits > 11u) ? (initial_bits - 11u) : 0u;
 
-    DeviceBuf d_pass0;
+    DeviceBuf d_pass0(stream), d_ref_hist(stream);
     if (!d_pass0.Alloc(sizeof(QuantileHistPass0Out), &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
     StreamSyncGuard sync_guard;
     sync_guard.Arm(stream);
@@ -1353,8 +1345,7 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
     init_p0.min_key = ~0ULL;
     init_p0.max_key = 0ULL;
     if (HipFail(hipMemsetAsync(d_pass0.ptr, 0, sizeof(QuantileHistPass0Out), stream)) ||
-        HipFail(hipMemcpyAsync(d_pass0.ptr, &init_p0, sizeof(uint64_t) * 3u,
-                               hipMemcpyHostToDevice, stream))) {
+        !StageH2DAsync(d_pass0.ptr, &init_p0, sizeof(uint64_t) * 3u, stream)) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
@@ -1462,7 +1453,6 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
 
     // Refine remaining unresolved targets via O(N) radix histogram passes until either
     // cur_shift == 0 OR total active candidates <= kQuantileEarlyCompactMax (65,536).
-    DeviceBuf d_ref_hist;
     while (cur_shift > 0u) {
         // Deduplicate unresolved prefixes and compute total candidate rows.
         std::vector<uint64_t> uniq_pref;
@@ -1506,10 +1496,7 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
                 run_off += cnt_u;
             }
             const uint32_t cap = run_off;
-            DeviceBuf d_cands;
-            DeviceBuf d_sorted;
-            DeviceBuf d_cnt;
-            DeviceBuf d_sort_tmp;
+            DeviceBuf d_cands(stream), d_sorted(stream), d_cnt(stream), d_sort_tmp(stream);
             size_t stmp_bytes = 0u;
             if (HipFail(tenzza::runtime::prim::RadixSortKeys(
                     nullptr, stmp_bytes, static_cast<const uint64_t *>(nullptr),
@@ -1847,7 +1834,8 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
         return TENZZA_AGG_OK;
     }
 
-    DeviceBuf d_in, d_cnt, d_out, d_rtmp, d_grp_start, d_grp_end, d_any_nulls;
+    DeviceBuf d_in(stream), d_cnt(stream), d_out(stream), d_rtmp(stream), d_grp_start(stream),
+        d_grp_end(stream), d_any_nulls(stream);
     StreamSyncGuard sync_guard;
     if (!d_in.Alloc(static_cast<size_t>(num_rows) * sizeof(PackedT), &tracker) ||
         !d_cnt.Alloc(sizeof(uint32_t), &tracker)) {
@@ -1991,11 +1979,8 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
-    DeviceBuf d_grp_cnt;
-    DeviceBuf d_grp_start;
-    DeviceBuf d_grp_cursor;
-    DeviceBuf d_scan_tmp;
-    DeviceBuf d_stats;
+    DeviceBuf d_grp_cnt(stream), d_grp_start(stream), d_grp_cursor(stream), d_scan_tmp(stream),
+        d_stats(stream), d_keys(stream), d_any_nulls(stream);
     if (!d_grp_cnt.Alloc(g * sizeof(uint32_t), &tracker) ||
         !d_grp_start.Alloc(g * sizeof(uint32_t), &tracker) ||
         !d_grp_cursor.Alloc(g * sizeof(uint32_t), &tracker) ||
@@ -2047,7 +2032,6 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
     }
 
     // Pass 3: 1-pass scatter into contiguous per-group slices d_keys[0..total_vcnt-1].
-    DeviceBuf d_keys;
     if (!d_keys.Alloc(static_cast<size_t>(stats.total_vcnt) * sizeof(KeyT), &tracker)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
@@ -2078,8 +2062,7 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
     if (stats.num_large_groups > 0u) {
         if (stats.num_large_groups <= kQuantileMaxAsyncLargeGroups) {
             // Async per-group RadixSortKeys using ONE reusable slice buffer (zero host syncs between groups!).
-            DeviceBuf d_large_desc;
-            DeviceBuf d_large_cnt;
+            DeviceBuf d_large_desc(stream), d_large_cnt(stream);
             if (!d_large_desc.Alloc(
                     static_cast<size_t>(stats.num_large_groups) * sizeof(LargeGroupDesc),
                     &tracker) ||
@@ -2108,8 +2091,7 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
                     static_cast<KeyT *>(nullptr), stats.max_grp_cnt, false, nullptr))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            DeviceBuf d_slice_out;
-            DeviceBuf d_rtmp;
+            DeviceBuf d_slice_out(stream), d_rtmp(stream);
             if (!d_slice_out.Alloc(static_cast<size_t>(stats.max_grp_cnt) * sizeof(KeyT),
                                    &tracker) ||
                 !d_rtmp.Alloc(std::max<size_t>(kScratchAlign, rtmp_bytes), &tracker)) {
@@ -2144,7 +2126,8 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
                     static_cast<KeyT *>(nullptr), lr, false, gid_end_bit, nullptr))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            DeviceBuf d_lg_gids_a, d_lg_gids_b, d_lg_keys_a, d_lg_keys_b, d_rtmp, d_cur, d_lbase;
+            DeviceBuf d_lg_gids_a(stream), d_lg_gids_b(stream), d_lg_keys_a(stream),
+                d_lg_keys_b(stream), d_rtmp(stream), d_cur(stream), d_lbase(stream);
             if (!d_lg_gids_a.Alloc(lr * sizeof(uint32_t), &tracker) ||
                 !d_lg_gids_b.Alloc(lr * sizeof(uint32_t), &tracker) ||
                 !d_lg_keys_a.Alloc(lr * sizeof(KeyT), &tracker) ||
@@ -2186,7 +2169,6 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
     }
 
     // Pass 5: Finalize ALL Q quantiles sharing this input with ONE batched null readback!
-    DeviceBuf d_any_nulls;
     if (!d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker) ||
         HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, static_cast<size_t>(q_count) * sizeof(uint32_t),
                                stream))) {
@@ -2337,9 +2319,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
     // Shared compaction + sort path for I128 and VARCHAR quantiles (shares 1 sort across all Q!).
     const uint32_t rgrid =
         std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
-    DeviceBuf d_cnt_dev;
-    DeviceBuf d_in_gids;
-    DeviceBuf d_in_rows;
+    DeviceBuf d_cnt_dev(stream), d_in_gids(stream), d_in_rows(stream);
     if (!d_cnt_dev.Alloc(sizeof(uint32_t), &tracker) ||
         !d_in_gids.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker) ||
         !d_in_rows.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker) ||
@@ -2370,8 +2350,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
         return TENZZA_AGG_OK;
     }
 
-    DeviceBuf d_sorted_gids;
-    DeviceBuf d_sorted_rows;
+    DeviceBuf d_sorted_gids(stream), d_sorted_rows(stream);
     const int32_t src =
         is_i128
             ? SortRowsByGidAndI128(stream, ad.val_col, vcnt, out_groups, d_in_gids.As<uint32_t>(),
@@ -2383,8 +2362,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
     d_in_gids.Reset();
     d_in_rows.Reset();
 
-    DeviceBuf d_grp_start;
-    DeviceBuf d_grp_end;
+    DeviceBuf d_grp_start(stream), d_grp_end(stream);
     if (out_groups > 1ULL) {
         if (!d_grp_start.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
             !d_grp_end.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
@@ -2406,7 +2384,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
     const uint32_t *d_ge = (out_groups > 1ULL) ? d_grp_end.As<uint32_t>() : nullptr;
 
     if (is_varchar) {
-        DeviceBuf d_pick_rows;
+        DeviceBuf d_pick_rows(stream);
         if (!d_pick_rows.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
@@ -2426,7 +2404,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
         return TENZZA_AGG_OK;
     }
 
-    DeviceBuf d_any_nulls;
+    DeviceBuf d_any_nulls(stream);
     if (!d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker) ||
         HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, static_cast<size_t>(q_count) * sizeof(uint32_t),
                                stream))) {
