@@ -337,9 +337,10 @@ struct DeviceBuf {
     int32_t device_id = 0;
     ScratchBudgetTracker *tracker = nullptr;
     hipStream_t bound_stream = nullptr;
+    bool stream_bound = false;
 
     DeviceBuf() = default;
-    explicit DeviceBuf(hipStream_t s) noexcept : bound_stream(s) {}
+    explicit DeviceBuf(hipStream_t s) noexcept : bound_stream(s), stream_bound(true) {}
     DeviceBuf(const DeviceBuf &) = delete;
     DeviceBuf &operator=(const DeviceBuf &) = delete;
     DeviceBuf(DeviceBuf &&o) noexcept
@@ -347,12 +348,14 @@ struct DeviceBuf {
           bytes(o.bytes),
           device_id(o.device_id),
           tracker(o.tracker),
-          bound_stream(o.bound_stream) {
+          bound_stream(o.bound_stream),
+          stream_bound(o.stream_bound) {
         o.ptr = nullptr;
         o.bytes = 0u;
         o.device_id = 0;
         o.tracker = nullptr;
         o.bound_stream = nullptr;
+        o.stream_bound = false;
     }
     DeviceBuf &operator=(DeviceBuf &&o) noexcept {
         if (this != &o) {
@@ -362,17 +365,27 @@ struct DeviceBuf {
             device_id = o.device_id;
             tracker = o.tracker;
             bound_stream = o.bound_stream;
+            stream_bound = o.stream_bound;
             o.ptr = nullptr;
             o.bytes = 0u;
             o.device_id = 0;
             o.tracker = nullptr;
             o.bound_stream = nullptr;
+            o.stream_bound = false;
         }
         return *this;
     }
     ~DeviceBuf() { Reset(); }
 
-    void BindStream(hipStream_t s) noexcept { bound_stream = s; }
+    // Rebinds stream association, syncing the old stream first if a live buffer
+    // is currently bound to a different stream.
+    void BindStream(hipStream_t s) noexcept {
+        if (ptr != nullptr && stream_bound && bound_stream != s) {
+            tenzza::runtime::SyncStreamOnDevice(device_id, bound_stream);
+        }
+        bound_stream = s;
+        stream_bound = true;
+    }
 
     bool Alloc(size_t nbytes, ScratchBudgetTracker *trk = nullptr) {
         Reset();
@@ -397,15 +410,16 @@ struct DeviceBuf {
     bool Alloc(size_t nbytes, ScratchBudgetTracker *trk, hipStream_t s) {
         Reset();
         bound_stream = s;
+        stream_bound = true;
         return Alloc(nbytes, trk);
     }
 
-    void Reset() {
+    void Reset() noexcept {
         if (ptr != nullptr) {
             void *p = ptr;
             const int32_t dev = device_id;
             ptr = nullptr;
-            if (bound_stream != nullptr) {
+            if (stream_bound) {
                 (void)tenzza::runtime::DeviceFreeOnStream(p, dev, bound_stream);
             } else {
                 (void)tenzza_device_free(p, dev);
@@ -491,7 +505,15 @@ inline int AcquireGaggPinnedStageSlot(uint8_t **buf_out, hipEvent_t *ev_out) {
             const size_t idx = (pool.rr_cursor + k) % GaggPinnedStagePool::kNumSlots;
             auto &s = pool.slots[idx];
             if (s.in_use || s.buf == nullptr) continue;
-            if (!s.has_event || hipEventQuery(s.ev) == hipSuccess) {
+            if (!s.has_event) {
+                s.in_use = true;
+                pool.rr_cursor = (idx + 1u) % GaggPinnedStagePool::kNumSlots;
+                *buf_out = s.buf;
+                *ev_out = s.ev;
+                return static_cast<int>(idx);
+            }
+            const hipError_t eq = hipEventQuery(s.ev);
+            if (eq == hipSuccess) {
                 s.has_event = false;
                 s.in_use = true;
                 pool.rr_cursor = (idx + 1u) % GaggPinnedStagePool::kNumSlots;
@@ -499,7 +521,9 @@ inline int AcquireGaggPinnedStageSlot(uint8_t **buf_out, hipEvent_t *ev_out) {
                 *ev_out = s.ev;
                 return static_cast<int>(idx);
             }
-            (void)hipGetLastError();
+            if (eq == hipErrorNotReady) {
+                ClearHipNotReadyLastError();
+            }
         }
         for (size_t k = 0u; k < GaggPinnedStagePool::kNumSlots; ++k) {
             const size_t idx = (pool.rr_cursor + k) % GaggPinnedStagePool::kNumSlots;
@@ -568,29 +592,7 @@ inline void ReleaseGaggPinnedStageSlot(int idx, bool has_pending_event) {
 }
 
 inline bool StageH2DAsync(void *d_dst, const void *h_src, size_t nbytes, hipStream_t stream) {
-    if (nbytes == 0u) return true;
-    int cur_dev = -1;
-    if (nbytes <= GaggPinnedStagePool::kSlotBytes &&
-        hipGetDevice(&cur_dev) == hipSuccess && cur_dev == 0) {
-        uint8_t *pin = nullptr;
-        hipEvent_t ev = nullptr;
-        const int slot = AcquireGaggPinnedStageSlot(&pin, &ev);
-        if (slot >= 0) {
-            std::memcpy(pin, h_src, nbytes);
-            if (HipFail(hipMemcpyAsync(d_dst, pin, nbytes, hipMemcpyHostToDevice, stream))) {
-                ReleaseGaggPinnedStageSlot(slot, false);
-                return false;
-            }
-            const bool recorded = !HipFail(hipEventRecord(ev, stream));
-            if (!recorded) {
-                (void)hipStreamSynchronize(stream);
-            }
-            ReleaseGaggPinnedStageSlot(slot, recorded);
-            return true;
-        }
-    }
-    return !HipFail(hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, stream)) &&
-           !HipFail(hipStreamSynchronize(stream));
+    return tenzza::runtime::StageH2DAsync(d_dst, h_src, nbytes, -1, stream) == TENZZA_PRIM_OK;
 }
 
 inline bool StageD2HSync(void *h_dst, const void *d_src, size_t nbytes, hipStream_t stream) {

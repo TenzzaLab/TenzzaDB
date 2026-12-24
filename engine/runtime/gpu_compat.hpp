@@ -76,6 +76,7 @@ inline hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop, int device) {
 }
 inline hipError_t hipDeviceSynchronize() { return cudaDeviceSynchronize(); }
 inline hipError_t hipGetLastError() { return cudaGetLastError(); }
+inline hipError_t hipPeekAtLastError() { return cudaPeekAtLastError(); }
 inline const char *hipGetErrorString(hipError_t err) { return cudaGetErrorString(err); }
 
 template <class T>
@@ -142,3 +143,9 @@ inline void tenzzaPreferMaxSharedCarveout(Fn fn) {
                                cudaSharedmemCarveoutMaxShared);
 }
 #endif
+
+inline void ClearHipNotReadyLastError() noexcept {
+    if (hipPeekAtLastError() == hipErrorNotReady) {
+        (void)hipGetLastError();
+    }
+}

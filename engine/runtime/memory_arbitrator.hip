@@ -122,12 +122,40 @@ bool ExceedsHardVramLimit(uint64_t force_oom_bytes, uint64_t vram_limit_bytes,
     return false;
 }
 
+struct ScopedDeviceGuard {
+    int prev_dev = -1;
+    bool have_prev = false;
+    bool switched = false;
+    bool ok = true;
+
+    explicit ScopedDeviceGuard(int32_t target_dev) noexcept {
+        if (hipGetDevice(&prev_dev) == hipSuccess && prev_dev >= 0) {
+            have_prev = true;
+        }
+        if (!have_prev || prev_dev != target_dev) {
+            if (hipSetDevice(target_dev) == hipSuccess) {
+                switched = true;
+            } else {
+                ok = false;
+            }
+        }
+    }
+
+    ~ScopedDeviceGuard() {
+        if (switched && have_prev) {
+            (void)hipSetDevice(prev_dev);
+        }
+    }
+};
+
 } // namespace
 
 MemoryArbitrator::MemoryArbitrator(int32_t device_id,
                                    const hw::GpuDeviceProfile &profile,
                                    HostSpillManager &spill_manager)
     : device_id_(device_id), profile_(profile), spill_manager_(spill_manager) {
+    deferred_frees_.reserve(kMaxDeferredFrees);
+    deferred_event_pool_.reserve(kMaxDeferredFrees);
     size_t free_b = 0u, total_b = 0u;
     if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= free_b) {
         const uint64_t used_now = static_cast<uint64_t>(total_b - free_b);
@@ -439,8 +467,9 @@ hipEvent_t MemoryArbitrator::AcquireDeferredEvent() {
         }
     }
     hipEvent_t ev = nullptr;
+    const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
     if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess || ev == nullptr) {
-        (void)hipGetLastError();
+        if (!had_prior_err) (void)hipGetLastError();
         return nullptr;
     }
     return ev;
@@ -448,16 +477,17 @@ hipEvent_t MemoryArbitrator::AcquireDeferredEvent() {
 
 void MemoryArbitrator::RecycleDeferredEvent(hipEvent_t ev) {
     if (ev == nullptr) return;
-    constexpr size_t kMaxDeferredEventPool = 64u;
     {
         std::lock_guard<std::mutex> lk(deferred_mu_);
-        if (deferred_event_pool_.size() < kMaxDeferredEventPool) {
+        if (deferred_event_pool_.size() < kMaxDeferredFrees) {
             deferred_event_pool_.push_back(ev);
             return;
         }
     }
-    (void)hipEventDestroy(ev);
-    (void)hipGetLastError();
+    const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
+    if (hipEventDestroy(ev) != hipSuccess && !had_prior_err) {
+        (void)hipGetLastError();
+    }
 }
 
 uint64_t MemoryArbitrator::DrainDeferredFrees(bool sync_all) {
@@ -468,8 +498,10 @@ uint64_t MemoryArbitrator::DrainDeferredFrees(bool sync_all) {
 
     uint64_t standalone_freed = 0ULL;
     if (!sync_all) {
-        std::vector<DeferredFreeEntry> ready;
-        std::vector<hipEvent_t> bad_events;
+        DeferredFreeEntry ready[kMaxDeferredFrees];
+        size_t ready_count = 0u;
+        hipEvent_t bad_events[kMaxDeferredFrees];
+        size_t bad_count = 0u;
         {
             std::lock_guard<std::mutex> lk(deferred_mu_);
             if (deferred_frees_.empty()) {
@@ -486,158 +518,190 @@ uint64_t MemoryArbitrator::DrainDeferredFrees(bool sync_all) {
                     if (q == hipSuccess) {
                         is_ready = true;
                     } else if (q == hipErrorNotReady) {
-                        (void)hipGetLastError();
+                        ClearHipNotReadyLastError();
                     } else {
-                        (void)hipGetLastError();
                         is_ready = true;
                         ev_ok = false;
                     }
                 }
-                if (is_ready) {
+                if (is_ready && ready_count < kMaxDeferredFrees) {
                     if (!ev_ok && entry.ev != nullptr) {
-                        bad_events.push_back(entry.ev);
+                        bad_events[bad_count++] = entry.ev;
                         entry.ev = nullptr;
                     }
-                    ready.push_back(entry);
+                    ready[ready_count++] = entry;
                 } else {
                     deferred_frees_[write_idx++] = entry;
                 }
             }
             deferred_frees_.resize(write_idx);
-            deferred_free_count_.store(deferred_frees_.size(), std::memory_order_release);
-            if (!ready.empty()) {
+            if (ready_count > 0u) {
                 deferred_in_flight_.fetch_add(1u, std::memory_order_acq_rel);
             }
+            deferred_free_count_.store(deferred_frees_.size(), std::memory_order_release);
         }
-        if (ready.empty()) return 0ULL;
+        if (ready_count == 0u) return 0ULL;
 
-        auto &g = GetGlobalVramCounters();
-        const uint64_t n_ready = static_cast<uint64_t>(ready.size());
-        uint64_t cur_p = g.deferred_pending.load(std::memory_order_relaxed);
-        while (cur_p > 0ULL && !g.deferred_pending.compare_exchange_weak(
-                                   cur_p, (cur_p > n_ready) ? (cur_p - n_ready) : 0ULL,
-                                   std::memory_order_relaxed)) {
-        }
-
-        for (hipEvent_t bev : bad_events) {
-            (void)hipEventDestroy(bev);
-            (void)hipGetLastError();
-        }
-        for (const auto &entry : ready) {
-            if (entry.ev != nullptr) {
-                RecycleDeferredEvent(entry.ev);
+        for (size_t i = 0u; i < bad_count; ++i) {
+            const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
+            if (hipEventDestroy(bad_events[i]) != hipSuccess && !had_prior_err) {
+                (void)hipGetLastError();
             }
-            (void)FreeImmediate(entry.query_id, entry.ptr, &standalone_freed);
         }
-        deferred_in_flight_.fetch_sub(1u, std::memory_order_release);
+        for (size_t i = 0u; i < ready_count; ++i) {
+            if (ready[i].ev != nullptr) {
+                RecycleDeferredEvent(ready[i].ev);
+            }
+            (void)FreeImmediate(ready[i].query_id, ready[i].ptr, &standalone_freed);
+        }
+        GetGlobalVramCounters().deferred_pending.fetch_sub(
+            static_cast<uint64_t>(ready_count), std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(deferred_mu_);
+            if (deferred_in_flight_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                deferred_drain_cv_.notify_all();
+            }
+        }
         return standalone_freed;
     }
 
     std::lock_guard<std::mutex> sync_lk(drain_sync_mu_);
     for (;;) {
-        std::vector<DeferredFreeEntry> batch;
+        DeferredFreeEntry batch[kMaxDeferredFrees];
+        size_t batch_count = 0u;
         {
-            std::lock_guard<std::mutex> lk(deferred_mu_);
+            std::unique_lock<std::mutex> lk(deferred_mu_);
             if (deferred_frees_.empty()) {
                 deferred_free_count_.store(0u, std::memory_order_release);
-                break;
+                if (deferred_in_flight_.load(std::memory_order_acquire) == 0u) {
+                    break;
+                }
+                deferred_drain_cv_.wait(lk, [&] {
+                    return !deferred_frees_.empty() ||
+                           deferred_in_flight_.load(std::memory_order_acquire) == 0u;
+                });
+                continue;
             }
-            batch.swap(deferred_frees_);
-            deferred_free_count_.store(0u, std::memory_order_release);
+            batch_count = std::min(deferred_frees_.size(), kMaxDeferredFrees);
+            for (size_t i = 0u; i < batch_count; ++i) {
+                batch[i] = deferred_frees_[i];
+            }
+            deferred_frees_.erase(
+                deferred_frees_.begin(),
+                deferred_frees_.begin() + static_cast<std::ptrdiff_t>(batch_count));
             deferred_in_flight_.fetch_add(1u, std::memory_order_acq_rel);
-        }
-        auto &g = GetGlobalVramCounters();
-        const uint64_t n_batch = static_cast<uint64_t>(batch.size());
-        uint64_t cur_p = g.deferred_pending.load(std::memory_order_relaxed);
-        while (cur_p > 0ULL && !g.deferred_pending.compare_exchange_weak(
-                                   cur_p, (cur_p > n_batch) ? (cur_p - n_batch) : 0ULL,
-                                   std::memory_order_relaxed)) {
+            deferred_free_count_.store(deferred_frees_.size(), std::memory_order_release);
         }
 
-        for (const auto &entry : batch) {
-            if (entry.ev != nullptr) {
-                const hipError_t s_err = hipEventSynchronize(entry.ev);
+        for (size_t i = 0u; i < batch_count; ++i) {
+            if (batch[i].ev != nullptr) {
+                const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
+                const hipError_t s_err = hipEventSynchronize(batch[i].ev);
                 if (s_err == hipSuccess) {
-                    RecycleDeferredEvent(entry.ev);
+                    RecycleDeferredEvent(batch[i].ev);
                 } else {
-                    (void)hipGetLastError();
-                    (void)hipEventDestroy(entry.ev);
-                    (void)hipGetLastError();
+                    if (!had_prior_err) (void)hipGetLastError();
+                    const bool had_err2 = (hipPeekAtLastError() != hipSuccess);
+                    if (hipEventDestroy(batch[i].ev) != hipSuccess && !had_err2) {
+                        (void)hipGetLastError();
+                    }
                 }
             }
-            (void)FreeImmediate(entry.query_id, entry.ptr, &standalone_freed);
+            (void)FreeImmediate(batch[i].query_id, batch[i].ptr, &standalone_freed);
         }
-        deferred_in_flight_.fetch_sub(1u, std::memory_order_release);
+        GetGlobalVramCounters().deferred_pending.fetch_sub(
+            static_cast<uint64_t>(batch_count), std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(deferred_mu_);
+            if (deferred_in_flight_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                deferred_drain_cv_.notify_all();
+            }
+        }
     }
     return standalone_freed;
 }
 
 int32_t MemoryArbitrator::FreeOnStream(uint64_t query_id, void *d_ptr, hipStream_t stream) {
     if (!d_ptr) return TENZZA_PRIM_OK;
-    if (stream == nullptr) {
+
+    // Ensure `device_id_` is the current device before querying or recording on `stream`
+    // because legacy default stream 0 (`stream == nullptr`) is per-device.
+    ScopedDeviceGuard dev_guard(device_id_);
+    if (!dev_guard.ok) {
+        (void)hipStreamSynchronize(stream);
         return Free(query_id, d_ptr);
     }
 
     const hipError_t q = hipStreamQuery(stream);
     if (q == hipSuccess) {
-        // Zero-overhead hot path: stream is already complete (0 events, 0 stalls).
+        // Zero-overhead hot path (including legacy default stream 0): stream is already
+        // complete (0 events, 0 stalls, 0 hipGetLastError calls).
         return Free(query_id, d_ptr);
     }
     if (q != hipErrorNotReady) {
-        // Sticky stream error or runtime teardown: sync if possible and free immediately.
-        (void)hipGetLastError();
+        // Sticky stream error or runtime teardown: sync if possible and free immediately
+        // without swallowing any pending non-NotReady error from the caller.
         (void)hipStreamSynchronize(stream);
-        (void)hipGetLastError();
         return Free(query_id, d_ptr);
     }
-    (void)hipGetLastError();
+    ClearHipNotReadyLastError();
 
     // Prevent unbounded growth if a caller repeatedly defers frees without allocating.
     if (deferred_free_count_.load(std::memory_order_acquire) >= 8u) {
         (void)DrainDeferredFrees(/*sync_all=*/false);
     }
-
-    int prev_dev = -1;
-    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess && prev_dev >= 0);
-    if (!have_prev) (void)hipGetLastError();
-    const bool switched = (!have_prev || prev_dev != device_id_);
-    if (switched && hipSetDevice(device_id_) != hipSuccess) {
-        (void)hipGetLastError();
+    if (deferred_free_count_.load(std::memory_order_acquire) >= kMaxDeferredFrees) {
+        // Queue remains at hard bound even after non-blocking drain: sync and free now.
         (void)hipStreamSynchronize(stream);
-        (void)hipGetLastError();
         return Free(query_id, d_ptr);
     }
 
     hipEvent_t ev = AcquireDeferredEvent();
     bool recorded = false;
     if (ev != nullptr) {
+        const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
         if (hipEventRecord(ev, stream) == hipSuccess) {
             recorded = true;
         } else {
-            (void)hipGetLastError();
-            (void)hipEventDestroy(ev);
-            (void)hipGetLastError();
+            if (!had_prior_err) (void)hipGetLastError();
+            const bool had_err2 = (hipPeekAtLastError() != hipSuccess);
+            if (hipEventDestroy(ev) != hipSuccess && !had_err2) {
+                (void)hipGetLastError();
+            }
             ev = nullptr;
         }
     }
 
-    if (switched && have_prev) {
-        (void)hipSetDevice(prev_dev);
-        (void)hipGetLastError();
-    }
-
     if (!recorded) {
         (void)hipStreamSynchronize(stream);
-        (void)hipGetLastError();
         return Free(query_id, d_ptr);
     }
 
+    bool enqueued = false;
     {
         std::lock_guard<std::mutex> lk(deferred_mu_);
-        deferred_frees_.push_back(DeferredFreeEntry{d_ptr, ev, query_id});
-        deferred_free_count_.store(deferred_frees_.size(), std::memory_order_release);
+        if (deferred_frees_.size() < kMaxDeferredFrees) {
+            deferred_frees_.push_back(DeferredFreeEntry{d_ptr, ev, query_id});
+            deferred_free_count_.store(deferred_frees_.size(), std::memory_order_release);
+            GetGlobalVramCounters().deferred_pending.fetch_add(1ULL, std::memory_order_release);
+            enqueued = true;
+            deferred_drain_cv_.notify_one();
+        }
     }
-    GetGlobalVramCounters().deferred_pending.fetch_add(1ULL, std::memory_order_relaxed);
+
+    if (!enqueued) {
+        const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
+        if (hipStreamSynchronize(stream) == hipSuccess) {
+            RecycleDeferredEvent(ev);
+        } else {
+            if (!had_prior_err) (void)hipGetLastError();
+            const bool had_err2 = (hipPeekAtLastError() != hipSuccess);
+            if (hipEventDestroy(ev) != hipSuccess && !had_err2) {
+                (void)hipGetLastError();
+            }
+        }
+        return Free(query_id, d_ptr);
+    }
     return TENZZA_PRIM_OK;
 }
 

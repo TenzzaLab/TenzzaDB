@@ -904,9 +904,9 @@ int ResGroupedFixedMultiAgg(
                 }
 
                 if (num_aggs > 0) {
-                    if (hipMemcpyAsync(d_active_slots, active_slots.data(),
-                                       size_t(G) * sizeof(uint32_t), hipMemcpyHostToDevice,
-                                       stream) != hipSuccess) {
+                    if (tenzza::runtime::StageH2DAsync(d_active_slots, active_slots.data(),
+                                                       size_t(G) * sizeof(uint32_t), 0,
+                                                       stream) != TENZZA_PRIM_OK) {
                         return -1;
                     }
                     const uint32_t gblks = (G + 255u) / 256u;
@@ -1435,9 +1435,9 @@ int ResGroupedFixedMultiAgg(
 
         // Gather & D2H all non-arbitrary-distinct aggregates
         if (num_aggs > 0) {
-            if (hipMemcpyAsync(d_active_slots, active_slots.data(),
-                               size_t(G) * sizeof(uint32_t),
-                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+            if (tenzza::runtime::StageH2DAsync(d_active_slots, active_slots.data(),
+                                               size_t(G) * sizeof(uint32_t), 0, stream) !=
+                TENZZA_PRIM_OK) {
                 return -1;
             }
             const uint32_t gblks = (G + 255u) / 256u;
@@ -1828,12 +1828,6 @@ int ResGroupedFixedMultiAgg(
                 }
                 if (hipGetLastError() != hipSuccess) return -1;
 
-                // D2H group row counts once (reused for COUNT_STAR, non-null counts, and Pass 2)
-                h_group_rows.resize(G);
-                if (hipMemcpyAsync(h_group_rows.data(), d_rows, size_t(G) * sizeof(uint64_t),
-                                   hipMemcpyDeviceToHost, stream) != hipSuccess) {
-                    return -1;
-                }
                 for (int a = 0; a < num_aggs; ++a) {
                     const DevAggItem &ai = ap.items[a];
                     if (ai.is_arb_distinct) continue;
@@ -1866,6 +1860,14 @@ int ResGroupedFixedMultiAgg(
                             return -1;
                         }
                     }
+                }
+                // Issue h_group_rows D2H last right before sync so no fallible D2H can
+                // unwind h_group_rows while DMA is in flight (reused for COUNT_STAR,
+                // non-null counts, and Pass 2).
+                h_group_rows.resize(G);
+                if (hipMemcpyAsync(h_group_rows.data(), d_rows, size_t(G) * sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess) {
+                    return -1;
                 }
                 if (hipStreamSynchronize(stream) != hipSuccess) return -1;
 

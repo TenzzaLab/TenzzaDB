@@ -1185,6 +1185,7 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
         HybridLdBroadcastBoolKernel<<<g_ld, kBlockThreads, 0, stream>>>(
             src, plan.d_ld, static_cast<uint32_t>(plan.h_ld.size()), b_eres.As<uint8_t>(),
             b_data.As<uint8_t>(), d_val, d_flags);
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     if (!plan.h_fsst.empty()) {
         const dim3 g_fs =
@@ -1192,6 +1193,7 @@ inline int32_t RunHybridVNativeBoolHost(const ExtStrInputDev &src,
         HybridFsstBoolKernel<EvalOp><<<g_fs, kBlockThreads, 0, stream>>>(
             src, plan.d_fsst, static_cast<uint32_t>(plan.h_fsst.size()), args, mreq_lit,
             b_data.As<uint8_t>(), d_val, d_flags);
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     if (!plan.h_uncomp.empty()) {
         const dim3 g_uc =
@@ -1406,6 +1408,7 @@ inline int32_t RunHybridVNativeVarcharHost(
                                     static_cast<uint32_t>(plan.h_ld.size()), n_ent, args,
                                     b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
                                     b_ebytes.As<uint8_t>());
+                            if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
                             if (lidx_vc.count > 0u) {
                                 const int32_t wrc = ForEachHybridLdLongBatchHost(
                                     src, plan, lidx_vc, stream,

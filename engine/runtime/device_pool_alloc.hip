@@ -55,7 +55,15 @@ int AcquirePinnedStageSlot(uint8_t **buf_out, hipEvent_t *ev_out) {
             const size_t idx = (pool.rr_cursor + k) % PinnedStagingPool::kNumSlots;
             auto &s = pool.slots[idx];
             if (s.in_use || s.buf == nullptr) continue;
-            if (!s.has_event || hipEventQuery(s.ev) == hipSuccess) {
+            if (!s.has_event) {
+                s.in_use = true;
+                pool.rr_cursor = (idx + 1u) % PinnedStagingPool::kNumSlots;
+                *buf_out = s.buf;
+                *ev_out = s.ev;
+                return static_cast<int>(idx);
+            }
+            const hipError_t eq = hipEventQuery(s.ev);
+            if (eq == hipSuccess) {
                 s.has_event = false;
                 s.in_use = true;
                 pool.rr_cursor = (idx + 1u) % PinnedStagingPool::kNumSlots;
@@ -63,7 +71,9 @@ int AcquirePinnedStageSlot(uint8_t **buf_out, hipEvent_t *ev_out) {
                 *ev_out = s.ev;
                 return static_cast<int>(idx);
             }
-            (void)hipGetLastError();
+            if (eq == hipErrorNotReady) {
+                ClearHipNotReadyLastError();
+            }
         }
         // Pass 2: lazily allocate an uninitialized slot.
         for (size_t k = 0u; k < PinnedStagingPool::kNumSlots; ++k) {
@@ -99,9 +109,10 @@ int AcquirePinnedStageSlot(uint8_t **buf_out, hipEvent_t *ev_out) {
     if (need_alloc) {
         uint8_t *p = nullptr;
         hipEvent_t e = nullptr;
+        const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
         if (hipHostMalloc(&p, PinnedStagingPool::kSlotBytes) != hipSuccess || p == nullptr ||
             hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess || e == nullptr) {
-            (void)hipGetLastError();
+            if (!had_prior_err) (void)hipGetLastError();
             if (e != nullptr) (void)hipEventDestroy(e);
             if (p != nullptr) (void)hipHostFree(p);
             std::lock_guard<std::mutex> lk(pool.mu);
@@ -119,8 +130,10 @@ int AcquirePinnedStageSlot(uint8_t **buf_out, hipEvent_t *ev_out) {
         return picked;
     }
     if (wait_ev != nullptr) {
-        (void)hipEventSynchronize(wait_ev);
-        (void)hipGetLastError();
+        const bool had_prior_err = (hipPeekAtLastError() != hipSuccess);
+        if (hipEventSynchronize(wait_ev) != hipSuccess && !had_prior_err) {
+            (void)hipGetLastError();
+        }
     }
     return picked;
 }
@@ -145,7 +158,6 @@ int32_t DeviceFreeOnStream(void *d_ptr, int32_t device_id, hipStream_t stream) {
         if (hipGetDevice(&cur) == hipSuccess && cur >= 0) {
             device_id = static_cast<int32_t>(cur);
         } else {
-            (void)hipGetLastError();
             device_id = 0;
         }
     }
@@ -159,16 +171,17 @@ int32_t StageH2DAsync(void *d_dst, const void *h_src, size_t bytes, int32_t devi
     using namespace tenzza::runtime::prim_core;
     if (bytes == 0u) return TENZZA_PRIM_OK;
     if (!d_dst || !h_src) return TENZZA_PRIM_ERR_INVALID_ARG;
+    bool device_already_current = false;
     if (device_id < 0) {
         int cur = 0;
         if (hipGetDevice(&cur) == hipSuccess && cur >= 0) {
             device_id = static_cast<int32_t>(cur);
+            device_already_current = true;
         } else {
-            (void)hipGetLastError();
             device_id = 0;
         }
     }
-    const int32_t dev_rc = ValidateDeviceFast(device_id, /*ensure_current=*/true);
+    const int32_t dev_rc = ValidateDeviceFast(device_id, /*ensure_current=*/!device_already_current);
     if (dev_rc != TENZZA_PRIM_OK) return dev_rc;
 
     constexpr size_t kMaxChunkedStageBytes = 4u * PinnedStagingPool::kSlotBytes; // 256 KiB
@@ -191,10 +204,14 @@ int32_t StageH2DAsync(void *d_dst, const void *h_src, size_t bytes, int32_t devi
             }
             const bool recorded = !HipFail(hipEventRecord(ev, stream));
             if (!recorded) {
-                (void)hipStreamSynchronize(stream);
-                (void)hipGetLastError();
+                const bool sync_failed = HipFail(hipStreamSynchronize(stream));
+                ReleasePinnedStageSlot(slot, false);
+                if (sync_failed) {
+                    return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+                }
+            } else {
+                ReleasePinnedStageSlot(slot, true);
             }
-            ReleasePinnedStageSlot(slot, recorded);
             off += chunk;
         }
         if (off == bytes) return TENZZA_PRIM_OK;
@@ -406,10 +423,13 @@ PinnedD2HDoubleRing *AcquireD2HDoubleRing(int32_t device_id) {
             bool busy_ev = false;
             for (uint32_t s = 0u; s < PinnedD2HDoubleRing::kNumHalves; ++s) {
                 if (up->slot_pending[s]) {
-                    if (hipEventQuery(up->events[s]) == hipSuccess) {
+                    const hipError_t eq = hipEventQuery(up->events[s]);
+                    if (eq == hipSuccess) {
                         up->slot_pending[s] = false;
                     } else {
-                        (void)hipGetLastError();
+                        if (eq == hipErrorNotReady) {
+                            ClearHipNotReadyLastError();
+                        }
                         busy_ev = true;
                     }
                 }

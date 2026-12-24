@@ -12,6 +12,7 @@
 #include "runtime/workspace_policy.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -143,8 +144,10 @@ private:
 
     // Stream-ordered deferred frees and immortal pooled completion events.
     // Lock order: drain_sync_mu_ -> deferred_mu_; never acquired while holding mu_.
+    static constexpr size_t kMaxDeferredFrees = 64u;
     mutable std::mutex drain_sync_mu_;
     mutable std::mutex deferred_mu_;
+    std::condition_variable deferred_drain_cv_;
     std::vector<DeferredFreeEntry> deferred_frees_;
     std::vector<hipEvent_t> deferred_event_pool_;
     std::atomic<size_t> deferred_free_count_{0u};

@@ -1153,7 +1153,7 @@ inline int32_t SortPairsByGidAndKey64(hipStream_t stream, uint32_t vcnt, uint64_
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         DeviceBuf d_tmp(stream);
-        if (!d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker) ||
+        if (!d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker, stream) ||
             !d_tmp.Alloc(std::max<size_t>(kScratchAlign, tmp_bytes), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
@@ -1183,8 +1183,8 @@ inline int32_t SortPairsByGidAndKey64(hipStream_t stream, uint32_t vcnt, uint64_
     DeviceBuf d_key_mid(stream), d_gid_mid(stream), d_tmp(stream);
     if (!d_key_mid.Alloc(vn * sizeof(uint64_t), &tracker) ||
         !d_gid_mid.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker) ||
+        !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker, stream) ||
+        !d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker, stream) ||
         !d_tmp.Alloc(std::max<size_t>(kScratchAlign, std::max(t1, t2)), &tracker)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
@@ -1256,7 +1256,7 @@ inline int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val
     DeviceBuf d_gid_in(stream);
     if (out_groups > 1ULL) {
         if (!d_gid_in.Alloc(vn * sizeof(uint32_t), &tracker) ||
-            !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker)) {
+            !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker, stream)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
         ExtGatherU32ByIdxKernel<<<grid, kBlockThreads, 0, stream>>>(
@@ -1271,7 +1271,7 @@ inline int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val
         d_final_idx = d_idx_b.As<uint32_t>();
     }
 
-    if (!d_sorted_rows_out.Alloc(vn * sizeof(uint32_t), &tracker)) {
+    if (!d_sorted_rows_out.Alloc(vn * sizeof(uint32_t), &tracker, stream)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
     ExtGatherU32ByIdxKernel<<<grid, kBlockThreads, 0, stream>>>(
@@ -1297,8 +1297,8 @@ inline int32_t SortRowsByGidAndVarchar(hipStream_t stream, const GaggDeviceCol &
     if (!d_pairs.Alloc(vn * sizeof(GidRowKey), &tracker) ||
         !d_vals.Alloc(vn * sizeof(uint32_t), &tracker) ||
         !d_tmp.Alloc(std::max<size_t>(kScratchAlign, tmp_bytes), &tracker) ||
-        !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_sorted_rows_out.Alloc(vn * sizeof(uint32_t), &tracker)) {
+        !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker, stream) ||
+        !d_sorted_rows_out.Alloc(vn * sizeof(uint32_t), &tracker, stream)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
     const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(vn));
