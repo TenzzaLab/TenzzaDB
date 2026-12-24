@@ -11,7 +11,12 @@ list(
   src/optimizer/physical/rules/dag_cte_and_rollup_share.cpp
   src/optimizer/physical/rules/fd_strip.cpp
   src/optimizer/physical/rules/dict_propagation_rule.cpp
-  src/optimizer/physical/rules/subtree_multi_agg_rule.cpp)
+  src/optimizer/physical/rules/subtree_multi_agg_rule.cpp
+  src/optimizer/physical/cost_selectors/join_cost_selectors.cpp
+  src/optimizer/physical/cost_selectors/agg_and_fusion_selectors.cpp
+  src/optimizer/physical/cost_selectors/exec_tier_and_morsel_selectors.cpp
+  src/optimizer/physical/physical_plan_selector.cpp
+  src/optimizer/optimizer_pipeline.cpp)
 
 add_executable(
   tenzza_physical_plan_selector_test

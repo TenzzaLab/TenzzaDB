@@ -14,9 +14,9 @@
 #include "abi/primitives_loader.hpp"
 #include "common/config_flags.hpp"
 #include "optimizer/logical/logical_pass_manager.hpp"
+#include "optimizer/physical/physical_plan_selector.hpp"
 #include "plan/exec_ir.hpp"
 #include "planner/gpu_cost_model.hpp"
-#include "planner/gpu_fusion_boundary_planner.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 #include "tenzza_execution_mode.hpp"
@@ -323,156 +323,8 @@ void RunGpuJoinReorderingPass(ClientContext &context,
 }
 
 // ============================================================================
-// ExecNode Tree Annotation Pass (VRAM, Star ZeroMat, SIP, DAG CTE, Plan CSE)
+// ExecNode Tree Legacy Stats Accounting (DAG CTE count + Plan-Scoped CSE count)
 // ============================================================================
-
-bool IsStarEquiJoinNode(const ExecNode &node) {
-    if (node.kind != ExecNodeKind::COMPARISON_JOIN || node.children.size() != 2u ||
-        !node.children[0] || !node.children[1] || node.join_conditions.empty() ||
-        node.join_predicate != nullptr) {
-        return false;
-    }
-    for (size_t i = 0u; i < node.join_conditions.size(); ++i) {
-        const ExpressionType cmp = node.join_conditions[i].comparison;
-        if (cmp != ExpressionType::COMPARE_EQUAL &&
-            cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-            return false;
-        }
-    }
-    switch (node.join_type) {
-    case JoinType::INNER:
-    case JoinType::SEMI:
-    case JoinType::RIGHT_SEMI:
-    case JoinType::ANTI:
-    case JoinType::RIGHT_ANTI:
-    case JoinType::LEFT:
-    case JoinType::RIGHT:
-    case JoinType::MARK:
-        return true;
-    default:
-        return false;
-    }
-}
-
-uint64_t QuickExecRows(const ExecNode &node, int depth) {
-    if (depth > 32) {
-        return 65536ULL;
-    }
-    if (node.kind == ExecNodeKind::EMPTY_RESULT) {
-        return 0ULL;
-    }
-    if (node.kind == ExecNodeKind::DUMMY_SCAN) {
-        return 1ULL;
-    }
-    if (node.has_estimated_cardinality && node.estimated_cardinality > 0ULL) {
-        return node.estimated_cardinality;
-    }
-    if (node.kind == ExecNodeKind::SEQ_SCAN && node.bind_data) {
-        std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(node.bind_data.get());
-        if (tz) {
-            return tz->total_rows();
-        }
-    }
-    if (node.kind == ExecNodeKind::AGGREGATE && node.groups.empty() && !node.has_grouping_sets) {
-        return 1ULL;
-    }
-    if (!node.children.empty() && node.children[0]) {
-        return QuickExecRows(*node.children[0], depth + 1);
-    }
-    return 65536ULL;
-}
-
-bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw, const ExecNode &agg_node) {
-    if (agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
-        !agg_node.children[0]) {
-        return false;
-    }
-    const ExecNode *cur = agg_node.children[0].get();
-    for (int hop = 0; hop < 4 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
-                      cur->children.size() == 1u && cur->children[0];
-         ++hop) {
-        cur = cur->children[0].get();
-    }
-    if (!cur || !IsStarEquiJoinNode(*cur)) {
-        return false;
-    }
-
-    uint32_t dim_joins = 0u;
-    uint64_t total_build_rows = 0ULL;
-    const ExecNode *probe_leaf = nullptr;
-    while (cur != nullptr && dim_joins < 8u && IsStarEquiJoinNode(*cur)) {
-        const ExecNode *lhs = cur->children[0].get();
-        const ExecNode *rhs = cur->children[1].get();
-        const uint64_t l_rows = QuickExecRows(*lhs, 0);
-        const uint64_t r_rows = QuickExecRows(*rhs, 0);
-
-        bool build_is_left = false;
-        if (cur->join_type == JoinType::RIGHT_SEMI || cur->join_type == JoinType::RIGHT_ANTI ||
-            cur->join_type == JoinType::RIGHT) {
-            build_is_left = true;
-        } else if (cur->join_type == JoinType::INNER) {
-            const bool lhs_join = IsStarEquiJoinNode(*lhs);
-            const bool rhs_join = IsStarEquiJoinNode(*rhs);
-            if (rhs_join && !lhs_join) {
-                build_is_left = true;
-            } else if (!lhs_join && !rhs_join && l_rows < r_rows) {
-                build_is_left = true;
-            }
-        }
-
-        const uint64_t b_rows = build_is_left ? l_rows : r_rows;
-        total_build_rows += b_rows;
-        ++dim_joins;
-        probe_leaf = build_is_left ? rhs : lhs;
-
-        const ExecNode *next = probe_leaf;
-        while (next != nullptr && next->kind == ExecNodeKind::PROJECTION &&
-               next->children.size() == 1u && next->children[0]) {
-            next = next->children[0].get();
-        }
-        cur = next;
-    }
-    if (dim_joins == 0u || probe_leaf == nullptr) {
-        return false;
-    }
-    return EvaluateStarZeroMatBenefit(hw, QuickExecRows(*probe_leaf, 0), total_build_rows,
-                                      dim_joins);
-}
-
-bool ShouldMarkSipOnJoin(const GpuHardwareCostProfile &hw, const ExecNode &join_node) {
-    if (join_node.kind != ExecNodeKind::COMPARISON_JOIN || join_node.children.size() != 2u ||
-        !join_node.children[0] || !join_node.children[1] || join_node.join_conditions.empty()) {
-        return false;
-    }
-    if (join_node.join_type != JoinType::INNER && join_node.join_type != JoinType::SEMI &&
-        join_node.join_type != JoinType::RIGHT_SEMI && join_node.join_type != JoinType::RIGHT) {
-        return false;
-    }
-    bool has_equi = false;
-    for (size_t i = 0u; i < join_node.join_conditions.size(); ++i) {
-        const ExpressionType cmp = join_node.join_conditions[i].comparison;
-        if (cmp == ExpressionType::COMPARE_EQUAL ||
-            cmp == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-            has_equi = true;
-            break;
-        }
-    }
-    if (!has_equi) {
-        return false;
-    }
-    const uint64_t l_rows = QuickExecRows(*join_node.children[0], 0);
-    const uint64_t r_rows = QuickExecRows(*join_node.children[1], 0);
-    uint64_t build_rows = r_rows;
-    uint64_t probe_rows = l_rows;
-    if (join_node.join_type == JoinType::RIGHT || join_node.join_type == JoinType::RIGHT_SEMI) {
-        build_rows = l_rows;
-        probe_rows = r_rows;
-    } else if (join_node.join_type == JoinType::INNER && l_rows < r_rows) {
-        build_rows = l_rows;
-        probe_rows = r_rows;
-    }
-    return EvaluateSipPushdownBenefit(hw, build_rows, probe_rows);
-}
 
 void CollectCseKeysInExprList(const vector<unique_ptr<Expression>> &exprs,
                               std::unordered_map<uint64_t, uint32_t> &key_counts) {
@@ -487,43 +339,23 @@ void CollectCseKeysInExprList(const vector<unique_ptr<Expression>> &exprs,
     }
 }
 
-void AnnotateExecTreeRecursive(ExecNode &node,
-                               int32_t device_id,
-                               const GpuHardwareCostProfile &hw,
-                               const DagCtePlanSummary &dag_summary,
-                               bool spec_disabled,
-                               GpuPostOptStats &stats,
-                               int depth) {
+void CollectPostOptCseAndDagStatsRecursive(const ExecNode &node,
+                                           const DagCtePlanSummary &dag_summary,
+                                           GpuPostOptStats &stats,
+                                           int depth) {
     if (depth > 128) {
         return;
     }
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c]) {
-            AnnotateExecTreeRecursive(*node.children[c], device_id, hw, dag_summary,
-                                      spec_disabled, stats, depth + 1);
+            CollectPostOptCseAndDagStatsRecursive(*node.children[c], dag_summary, stats, depth + 1);
         }
-    }
-
-    const GpuCostEstimate est = EstimateExecTreeGpuCost(node, device_id);
-    node.opt_estimated_vram_bytes = est.estimated_vram_bytes;
-
-    node.opt_prefer_zeromat_star = false;
-    if (!spec_disabled && node.kind == ExecNodeKind::AGGREGATE &&
-        ShouldMarkStarZeroMatOnAgg(hw, node)) {
-        node.opt_prefer_zeromat_star = true;
-        ++stats.star_zeromat_marked;
-    }
-    node.opt_prefer_sip_pushdown = false;
-    if (!spec_disabled && node.kind == ExecNodeKind::COMPARISON_JOIN &&
-        ShouldMarkSipOnJoin(hw, node)) {
-        node.opt_prefer_sip_pushdown = true;
-        ++stats.sip_pushdowns_marked;
     }
 
     std::unordered_map<const ExecNode *, DagSubtreeBinding>::const_iterator dit =
         dag_summary.bindings.find(&node);
-    if (dit != dag_summary.bindings.end() && dit->second.group_key != 0ULL) {
-        node.opt_dag_cte_key = dit->second.group_key;
+    if ((dit != dag_summary.bindings.end() && dit->second.group_key != 0ULL) ||
+        node.opt_dag_cte_key != 0ULL) {
         ++stats.dag_cte_shared_nodes;
     }
 
@@ -645,20 +477,26 @@ void RunExecTreePostOptimizer(ExecNode &root,
         return;
     }
 
-    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(device_id);
-    const DagCtePlanSummary dag_summary = AnalyzeExecTreeForDagCte(root);
     const bool eff_disable_spec = disable_specializations ||
                                   IsTenzzaSpecializationsDisabledEnv() ||
                                   IsNativeDisableSpecializationsThreadActive();
-    AnnotateExecTreeRecursive(root, device_id, hw, dag_summary, eff_disable_spec, local_stats, 0);
 
-    GpuFusionBoundaryStats fb_stats;
-    RunGpuFusionBoundaryPlanner(root, hw, dag_summary, eff_disable_spec, forced_variant, &fb_stats);
-    local_stats.pipeline_stages_sliced = fb_stats.pipeline_stages_sliced;
-    local_stats.fusion_boundaries_classified =
-        fb_stats.fusion_join_probe_agg + fb_stats.fusion_scan_expr_topn +
-        fb_stats.fusion_whole_stage_e5_jit + fb_stats.fusion_lean_aot;
-    local_stats.dict_demand_nodes_annotated = fb_stats.dict_demand_nodes_annotated;
+    PhysicalSelectorInput sel_in;
+    sel_in.device_id = device_id;
+    sel_in.disable_specializations = eff_disable_spec;
+    sel_in.execution_tier =
+        eff_disable_spec ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec;
+    sel_in.forced_variant = forced_variant;
+
+    PhysicalPlanSelectionReport report;
+    (void)PhysicalPlanSelector::Select(root, sel_in, report);
+
+    local_stats.star_zeromat_marked = report.star_zeromat_marked;
+    local_stats.sip_pushdowns_marked = report.sip_blooms_selected;
+    local_stats.pipeline_stages_sliced = report.pipeline_stages_sliced;
+    local_stats.fusion_boundaries_classified = report.fusion_boundaries_classified;
+    local_stats.dict_demand_nodes_annotated = report.dict_demand_nodes_annotated;
+    CollectPostOptCseAndDagStatsRecursive(root, report.dag_summary, local_stats, 0);
 
     if (stats_out != nullptr) {
         *stats_out = local_stats;

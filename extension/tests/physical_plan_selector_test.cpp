@@ -12,8 +12,12 @@
 #include "common/telemetry_and_profile.hpp"
 #include "optimizer/cost/column_stats_provider.hpp"
 #include "optimizer/cost/gpu_cost_profile.hpp"
+#include "executor/explain_analyze.hpp"
+#include "optimizer/optimizer_pipeline.hpp"
 #include "optimizer/physical/physical_pass_manager.hpp"
+#include "optimizer/physical/physical_plan_selector.hpp"
 #include "plan/exec_ir.hpp"
+#include "plan/pipeline_ir.hpp"
 #include "tenzza_extension.hpp"
 
 #include "duckdb/common/enums/expression_type.hpp"
@@ -29,6 +33,8 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -1314,6 +1320,1092 @@ void TestVerifyPhysicalPlanInvariants() {
     }
 }
 
+// ============================================================================
+// Part 2 Helpers (Selectors 1..6, Tier1Base/Tier2Spec, AOT, Latency, VRAM, JSON)
+// ============================================================================
+
+GpuHardwareCostProfile MakeTestDiscreteGpuHw(uint64_t total_vram_gb = 8ULL) {
+    GpuHardwareCostProfile hw;
+    hw.device_id = 0;
+    hw.total_vram_bytes = total_vram_gb * (1ULL << 30);
+    hw.l2_cache_bytes = 6ULL << 20; // 6 MiB L2
+    hw.sm_count = 64u;
+    hw.warp_size = 32u;
+    hw.max_shared_mem_bytes = 49152u;
+    hw.unified_memory = false;
+    hw.est_hbm_bw_gbps = 900.0;
+    hw.est_pcie_bw_gbps = 28.0;
+    return hw;
+}
+
+shared_ptr<ExecNode> MakeSyntheticEquiJoin(JoinType jt,
+                                           shared_ptr<ExecNode> lhs,
+                                           shared_ptr<ExecNode> rhs,
+                                           size_t lhs_key_col = 0u,
+                                           size_t rhs_key_col = 0u,
+                                           unique_ptr<Expression> residual_pred = nullptr) {
+    shared_ptr<ExecNode> j = make_shared_ptr<ExecNode>();
+    j->kind = ExecNodeKind::COMPARISON_JOIN;
+    j->original_type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+    j->join_type = jt;
+    j->children.push_back(lhs);
+    j->children.push_back(rhs);
+
+    ExecJoinCondSpec cond;
+    cond.comparison = ExpressionType::COMPARE_EQUAL;
+    cond.left = make_uniq<BoundColumnRefExpression>(lhs->output_types[lhs_key_col],
+                                                    lhs->output_bindings[lhs_key_col]);
+    cond.right = make_uniq<BoundColumnRefExpression>(rhs->output_types[rhs_key_col],
+                                                     rhs->output_bindings[rhs_key_col]);
+    j->join_conditions.push_back(std::move(cond));
+    j->join_predicate = std::move(residual_pred);
+
+    for (size_t i = 0u; i < lhs->output_bindings.size(); ++i) {
+        j->output_bindings.push_back(lhs->output_bindings[i]);
+        j->output_types.push_back(lhs->output_types[i]);
+    }
+    if (jt != JoinType::SEMI && jt != JoinType::ANTI && jt != JoinType::MARK) {
+        for (size_t i = 0u; i < rhs->output_bindings.size(); ++i) {
+            j->output_bindings.push_back(rhs->output_bindings[i]);
+            j->output_types.push_back(rhs->output_types[i]);
+        }
+    }
+    return j;
+}
+
+shared_ptr<ExecNode> MakeSyntheticGroupedAgg(idx_t grp_tbl_idx,
+                                             idx_t agg_tbl_idx,
+                                             shared_ptr<ExecNode> child,
+                                             size_t grp_col,
+                                             size_t val_col,
+                                             uint64_t est_groups = 0ULL) {
+    shared_ptr<ExecNode> agg = make_shared_ptr<ExecNode>();
+    agg->kind = ExecNodeKind::AGGREGATE;
+    agg->original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+    agg->group_index = grp_tbl_idx;
+    agg->aggregate_index = agg_tbl_idx;
+    agg->children.push_back(child);
+
+    const LogicalType gtype = child->output_types[grp_col];
+    agg->groups.push_back(make_uniq<BoundColumnRefExpression>(gtype, child->output_bindings[grp_col]));
+
+    vector<unique_ptr<Expression>> sum_args;
+    sum_args.push_back(make_uniq<BoundColumnRefExpression>(child->output_types[val_col],
+                                                           child->output_bindings[val_col]));
+    agg->expressions.push_back(MakeAggExpr("sum", LogicalType::BIGINT, std::move(sum_args)));
+
+    agg->output_bindings.push_back(ColumnBinding(grp_tbl_idx, 0));
+    agg->output_types.push_back(gtype);
+    agg->output_bindings.push_back(ColumnBinding(agg_tbl_idx, 0));
+    agg->output_types.push_back(LogicalType::BIGINT);
+
+    if (est_groups > 0ULL) {
+        agg->has_estimated_cardinality = true;
+        agg->estimated_cardinality = est_groups;
+    }
+    return agg;
+}
+
+shared_ptr<ExecNode> MakeSyntheticTopN(shared_ptr<ExecNode> child,
+                                       size_t order_col,
+                                       int64_t limit_k) {
+    shared_ptr<ExecNode> tn = make_shared_ptr<ExecNode>();
+    tn->kind = ExecNodeKind::TOP_N;
+    tn->original_type = LogicalOperatorType::LOGICAL_TOP_N;
+    tn->children.push_back(child);
+    tn->output_bindings = child->output_bindings;
+    tn->output_types = child->output_types;
+    tn->has_limit = true;
+    tn->limit_val = limit_k;
+    tn->offset_val = 0;
+
+    ExecOrderSpec ord;
+    ord.type = OrderType::DESCENDING;
+    ord.null_order = OrderByNullType::NULLS_LAST;
+    ord.expression = make_uniq<BoundColumnRefExpression>(child->output_types[order_col],
+                                                         child->output_bindings[order_col]);
+    tn->orders.push_back(std::move(ord));
+    return tn;
+}
+
+void AssertAllNodesTier1Clean(const ExecNode &node, int depth) {
+    if (depth > 128) {
+        return;
+    }
+    CHECK_TRUE(node.phys_plan.execution_tier == ExecutionTier::Tier1Base,
+               "Tier1Base stamped on every node");
+    CHECK_TRUE(node.phys_plan.set_disable_spec_expr_flag,
+               "set_disable_spec_expr_flag == true under Tier1Base");
+    CHECK_TRUE(node.phys_plan.expr_tier == ExprExecTier::E3BytecodeVM,
+               "expr_tier == E3BytecodeVM under Tier1Base");
+    CHECK_TRUE(node.phys_plan.aot_template == AotTemplateId::None,
+               "aot_template == None under Tier1Base");
+    CHECK_TRUE(node.phys_plan.fallback_expr_tier == ExprExecTier::E3BytecodeVM,
+               "fallback_expr_tier == E3BytecodeVM");
+    CHECK_TRUE(node.phys_plan.fusion_kind == FusionBoundaryPlanKind::None,
+               "fusion_kind == None under Tier1Base");
+    CHECK_TRUE(node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_NONE,
+               "opt_fusion_boundary == FUSION_NONE under Tier1Base");
+    CHECK_TRUE(!node.phys_plan.use_sip_bloom && !node.opt_prefer_sip_pushdown,
+               "SIP bloom disabled under Tier1Base");
+    CHECK_TRUE(!node.opt_prefer_zeromat_star,
+               "Star ZeroMat disabled under Tier1Base");
+    CHECK_TRUE(node.phys_plan.selected_variant != "join.j1_broadcast" &&
+                   node.phys_plan.selected_variant != "agg.a1_smem_direct" &&
+                   node.phys_plan.selected_variant != "agg.a0_tree_rle" &&
+                   node.phys_plan.selected_variant != "expr.tiny_alu" &&
+                   node.phys_plan.selected_variant != "expr.e5_jit" &&
+                   node.phys_plan.selected_variant != "sort.tiny_alu_topn",
+               "Zero Tier-2 selected_variant leakage under Tier1Base: got " +
+                   node.phys_plan.selected_variant);
+
+    if (node.kind == ExecNodeKind::AGGREGATE) {
+        CHECK_TRUE(node.phys_plan.agg_strategy != AggStrategy::DictLiftedGrouped &&
+                       node.phys_plan.agg_strategy != AggStrategy::SubtreeMultiAgg &&
+                       node.phys_plan.agg_strategy != AggStrategy::TwoStageCompressed &&
+                       node.phys_plan.agg_strategy != AggStrategy::RollupFromCachedProducer,
+                   "Zero Tier-2 AggStrategy leakage under Tier1Base");
+    }
+    if (node.kind == ExecNodeKind::COMPARISON_JOIN) {
+        CHECK_TRUE(node.phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar &&
+                       node.phys_plan.join_strategy != JoinStrategy::HashJoinSipPushdown,
+                   "Zero Tier-2 JoinStrategy leakage under Tier1Base");
+    }
+    if (node.kind == ExecNodeKind::TOP_N) {
+        CHECK_TRUE(node.phys_plan.sort_strategy != SortStrategy::TinyAluFusedTopN,
+                   "Zero TinyAluFusedTopN leakage under Tier1Base");
+    }
+    for (size_t c = 0u; c < node.children.size(); ++c) {
+        if (node.children[c]) {
+            AssertAllNodesTier1Clean(*node.children[c], depth + 1);
+        }
+    }
+}
+
+// ============================================================================
+// Suite 6: Tier1Base vs Tier2Spec Strategy Separation Across All Selectors
+// ============================================================================
+
+void TestTier1BaseVsTier2SpecSeparation() {
+    const GpuHardwareCostProfile hw = MakeTestDiscreteGpuHw(8ULL);
+
+    vector<LogicalType> fact_types;
+    fact_types.push_back(LogicalType::BIGINT);  // join key
+    fact_types.push_back(LogicalType::INTEGER); // group key
+    fact_types.push_back(LogicalType::BIGINT);  // measure
+
+    vector<LogicalType> dim_types;
+    dim_types.push_back(LogicalType::BIGINT);  // join key
+    dim_types.push_back(LogicalType::INTEGER); // payload
+
+    // Tree A: Small build (512 rows) on LHS joined to large probe (500,000 rows) on RHS
+    // -> Selector 1 swaps sides; Selector 2 chooses J1 broadcast / SIP under Tier2Spec vs J2 under Tier1Base.
+    {
+        std::vector<ColumnStatSummary> fact_stats(3u);
+        fact_stats[1].has_stats = true;
+        fact_stats[1].has_distinct_count = true;
+        fact_stats[1].distinct_count = 64ULL;
+
+        shared_ptr<ExecNode> small_lhs = MakeSyntheticScan(201, 512ULL, dim_types);
+        shared_ptr<ExecNode> large_rhs = MakeSyntheticScan(202, 500000ULL, fact_types, &fact_stats);
+        shared_ptr<ExecNode> join = MakeSyntheticEquiJoin(JoinType::INNER, small_lhs, large_rhs);
+
+        // Add arithmetic FILTER (col > 10)
+        shared_ptr<ExecNode> filt = make_shared_ptr<ExecNode>();
+        filt->kind = ExecNodeKind::FILTER;
+        filt->children.push_back(join);
+        filt->output_bindings = join->output_bindings;
+        filt->output_types = join->output_types;
+        filt->expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, join->output_bindings[4]),
+            make_uniq<BoundConstantExpression>(Value::BIGINT(10))));
+
+        // Low-NDV grouped AGG (64 groups) + TOP_N(50)
+        shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(203, 204, filt, 3u, 4u, 64ULL);
+        shared_ptr<ExecNode> topn = MakeSyntheticTopN(agg, 1u, 50);
+
+        // Run under Tier2Spec
+        PhysicalSelectorInput in_t2;
+        in_t2.hw = hw;
+        in_t2.hw_explicit = true;
+        in_t2.execution_tier = ExecutionTier::Tier2Spec;
+        PhysicalPlanSelectionReport rep_t2;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*topn, in_t2, rep_t2), "Tier2Spec Select ok");
+        CHECK_TRUE(rep_t2.ok && rep_t2.effective_tier == ExecutionTier::Tier2Spec,
+                   "Tier2Spec report ok");
+        CHECK_TRUE(join->phys_plan.swap_join_sides,
+                   "Selector 1 swaps build side when LHS (512) << RHS (500K)");
+        CHECK_TRUE(rep_t2.joins_swapped == 1u, "joins_swapped == 1");
+        CHECK_TRUE(join->phys_plan.selected_variant == "join.j1_broadcast" ||
+                       join->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar ||
+                       join->phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown,
+                   "Tier2Spec picks specialized join strategy/variant");
+        CHECK_TRUE(agg->phys_plan.selected_variant == "agg.a1_smem_direct",
+                   "Tier2Spec picks A1 SMEM direct for 64-group fixed agg");
+        CHECK_TRUE(topn->phys_plan.sort_strategy == SortStrategy::TinyAluFusedTopN,
+                   "Tier2Spec picks TinyAluFusedTopN for TOP_N(50) fixed key");
+        CHECK_TRUE(!topn->phys_plan.set_disable_spec_expr_flag,
+                   "Tier2Spec keeps set_disable_spec_expr_flag == false");
+        CHECK_TRUE(topn->phys_plan.fusion_kind != FusionBoundaryPlanKind::None,
+                   "Tier2Spec classifies non-None fusion boundary on TOP_N");
+
+        // Re-run SAME tree under Tier1Base -> ZERO Tier-2 leakage anywhere!
+        PhysicalSelectorInput in_t1;
+        in_t1.hw = hw;
+        in_t1.hw_explicit = true;
+        in_t1.execution_tier = ExecutionTier::Tier1Base;
+        in_t1.disable_specializations = true;
+        PhysicalPlanSelectionReport rep_t1;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*topn, in_t1, rep_t1), "Tier1Base Select ok");
+        CHECK_TRUE(rep_t1.ok && rep_t1.effective_tier == ExecutionTier::Tier1Base,
+                   "Tier1Base report ok");
+        AssertAllNodesTier1Clean(*topn, 0);
+        CHECK_TRUE(agg->phys_plan.selected_variant == "agg.a4_global_hash",
+                   "Tier1Base routes low-NDV grouped agg to general agg.a4_global_hash");
+        CHECK_TRUE(topn->phys_plan.sort_strategy == SortStrategy::TopNHeapOrPartial,
+                   "Tier1Base routes TOP_N to TopNHeapOrPartial");
+        CHECK_TRUE(join->phys_plan.selected_variant == "join.j2_chained" ||
+                       join->phys_plan.selected_variant == "join.j3_radix_partitioned",
+                   "Tier1Base routes equi join strictly to J2/J3");
+    }
+
+    // Tree B: Chained residual non-equi joins along star spine -> ResidualBuildGroup assigned
+    {
+        shared_ptr<ExecNode> fact = MakeSyntheticScan(210, 400000ULL, fact_types);
+        shared_ptr<ExecNode> dim1 = MakeSyntheticScan(211, 2000ULL, dim_types);
+        shared_ptr<ExecNode> dim2 = MakeSyntheticScan(212, 3000ULL, dim_types);
+
+        unique_ptr<Expression> res1 = make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, fact->output_bindings[1]),
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, dim1->output_bindings[1]));
+        shared_ptr<ExecNode> j1 =
+            MakeSyntheticEquiJoin(JoinType::INNER, fact, dim1, 0u, 0u, std::move(res1));
+
+        unique_ptr<Expression> res2 = make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_LESSTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, j1->output_bindings[1]),
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, dim2->output_bindings[1]));
+        shared_ptr<ExecNode> j2 =
+            MakeSyntheticEquiJoin(JoinType::INNER, j1, dim2, 0u, 0u, std::move(res2));
+
+        PhysicalSelectorInput in;
+        in.hw = hw;
+        in.hw_explicit = true;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*j2, in, rep), "Chained residual join Select ok");
+        CHECK_TRUE(j1->phys_plan.residual_build_group_id > 0u,
+                   "j1 assigned residual_build_group_id > 0");
+        CHECK_TRUE(j2->phys_plan.residual_build_group_id == j1->phys_plan.residual_build_group_id,
+                   "chained residual join j2 shares residual_build_group_id on star spine");
+        CHECK_TRUE(rep.residual_build_groups == 1u, "single shared residual build group counted");
+    }
+}
+
+// ============================================================================
+// Suite 7: Planner-Selected AOT (Active + E1/E2) & Fail-Closed forced_variant
+// ============================================================================
+
+void TestPlannerSelectedAotAndFailClosedForcedVariant() {
+    const GpuHardwareCostProfile hw = MakeTestDiscreteGpuHw(8ULL);
+
+    vector<LogicalType> base_types;
+    base_types.push_back(LogicalType::BIGINT);    // col 0
+    base_types.push_back(LogicalType::BIGINT);    // col 1
+    base_types.push_back(LogicalType::DATE);      // col 2
+    base_types.push_back(LogicalType::TIMESTAMP); // col 3
+    base_types.push_back(LogicalType::DECIMAL(15, 2)); // col 4
+    base_types.push_back(LogicalType::DECIMAL(15, 2)); // col 5
+    base_types.push_back(LogicalType::VARCHAR);        // col 6 (binary collation)
+    base_types.push_back(LogicalType::DECIMAL(38, 2)); // col 7 (I128)
+
+    auto run_proj_aot = [&](unique_ptr<Expression> expr, uint64_t rows,
+                            AotTemplateId expected_tpl, ExprExecTier expected_tier,
+                            const std::string &label) {
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(300, rows, base_types);
+        shared_ptr<ExecNode> proj = make_shared_ptr<ExecNode>();
+        proj->kind = ExecNodeKind::PROJECTION;
+        proj->children.push_back(scan);
+        proj->output_bindings.push_back(ColumnBinding(301, 0));
+        proj->output_types.push_back(expr->return_type);
+        proj->expressions.push_back(std::move(expr));
+
+        PhysicalSelectorInput in;
+        in.hw = hw;
+        in.hw_explicit = true;
+        in.execution_tier = ExecutionTier::Tier2Spec;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*proj, in, rep), label + ": Select ok");
+        CHECK_TRUE(proj->phys_plan.expr_tier == expected_tier,
+                   label + ": expected expr_tier");
+        CHECK_TRUE(proj->phys_plan.aot_template == expected_tpl,
+                   label + ": expected aot_template=" +
+                       std::string(AotTemplateIdToName(expected_tpl)) + " got=" +
+                       std::string(AotTemplateIdToName(proj->phys_plan.aot_template)));
+        CHECK_TRUE(proj->phys_plan.fallback_expr_tier == ExprExecTier::E3BytecodeVM,
+                   label + ": fallback_expr_tier MUST always be E3BytecodeVM");
+        return proj->phys_plan;
+    };
+
+    // 1. Active SQL AOT: TinyAlu (`col0 + col1 * 2`)
+    {
+        vector<unique_ptr<Expression>> mul_args;
+        mul_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(300, 1)));
+        mul_args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(2)));
+        vector<unique_ptr<Expression>> add_args;
+        add_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(300, 0)));
+        add_args.push_back(MakeFuncExpr("+", LogicalType::BIGINT, std::move(mul_args)));
+        run_proj_aot(MakeFuncExpr("+", LogicalType::BIGINT, std::move(add_args)),
+                     50000ULL, AotTemplateId::TinyAlu, ExprExecTier::AotCompiled, "TinyAlu");
+    }
+
+    // 2. Preserved C ABI E2 AOT: CondAffineSum (`CASE WHEN col0 > 0 THEN col1 ELSE 0 END`)
+    {
+        unique_ptr<BoundCaseExpression> ce = make_uniq<BoundCaseExpression>(LogicalType::BIGINT);
+        BoundCaseCheck chk;
+        chk.when_expr = make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(300, 0)),
+            make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
+        chk.then_expr = make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(300, 1));
+        ce->case_checks.push_back(std::move(chk));
+        ce->else_expr = make_uniq<BoundConstantExpression>(Value::BIGINT(0));
+        run_proj_aot(std::move(ce), 50000ULL, AotTemplateId::CondAffineSum,
+                     ExprExecTier::AotCompiled, "CondAffineSum");
+    }
+
+    // 3. Preserved C ABI E2 AOT: ExtractYear (`extract('year', date_col)`)
+    {
+        vector<unique_ptr<Expression>> args;
+        args.push_back(make_uniq<BoundConstantExpression>(Value("year")));
+        args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DATE, ColumnBinding(300, 2)));
+        run_proj_aot(MakeFuncExpr("date_part", LogicalType::BIGINT, std::move(args)),
+                     50000ULL, AotTemplateId::ExtractYear, ExprExecTier::AotCompiled, "ExtractYear");
+    }
+
+    // 4. Preserved C ABI E2 AOT: DateTruncMin (`date_trunc('minute', ts_col)`)
+    {
+        vector<unique_ptr<Expression>> args;
+        args.push_back(make_uniq<BoundConstantExpression>(Value("minute")));
+        args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::TIMESTAMP, ColumnBinding(300, 3)));
+        run_proj_aot(MakeFuncExpr("date_trunc", LogicalType::TIMESTAMP, std::move(args)),
+                     50000ULL, AotTemplateId::DateTruncMin, ExprExecTier::AotCompiled, "DateTruncMin");
+    }
+
+    // 5. Preserved C ABI E2 AOT: DecimalDiscountRevenue (`dec1 * dec2`)
+    {
+        vector<unique_ptr<Expression>> args;
+        args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DECIMAL(15, 2), ColumnBinding(300, 4)));
+        args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DECIMAL(15, 2), ColumnBinding(300, 5)));
+        run_proj_aot(MakeFuncExpr("*", LogicalType::DECIMAL(15, 2), std::move(args)),
+                     50000ULL, AotTemplateId::DecimalDiscountRevenue, ExprExecTier::AotCompiled,
+                     "DecimalDiscountRevenue");
+    }
+
+    // 6. Preserved C ABI E1 Lift: RleEvalLift (single-col fixed FILTER over 100K SEQ_SCAN)
+    {
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(302, 100000ULL, base_types);
+        shared_ptr<ExecNode> filt = make_shared_ptr<ExecNode>();
+        filt->kind = ExecNodeKind::FILTER;
+        filt->children.push_back(scan);
+        filt->output_bindings = scan->output_bindings;
+        filt->output_types = scan->output_types;
+        filt->expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(302, 0)),
+            make_uniq<BoundConstantExpression>(Value::BIGINT(42))));
+
+        PhysicalSelectorInput in;
+        in.hw = hw;
+        in.hw_explicit = true;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*filt, in, rep), "RleEvalLift Select ok");
+        CHECK_TRUE(filt->phys_plan.expr_tier == ExprExecTier::AotCompiled &&
+                       filt->phys_plan.aot_template == AotTemplateId::RleEvalLift &&
+                       filt->phys_plan.fallback_expr_tier == ExprExecTier::E3BytecodeVM,
+                   "RleEvalLift selected with E3BytecodeVM fallback");
+    }
+
+    // 7. Preserved C ABI E1 Lift: LinearSumLift + Active SQL AggTinyAlu + DictDomainLift
+    {
+        // LinearSumLift: SUM(col0 + col1) over SEQ_SCAN
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(303, 100000ULL, base_types);
+        shared_ptr<ExecNode> agg_lin = make_shared_ptr<ExecNode>();
+        agg_lin->kind = ExecNodeKind::AGGREGATE;
+        agg_lin->children.push_back(scan);
+        agg_lin->aggregate_index = 304;
+        agg_lin->output_bindings.push_back(ColumnBinding(304, 0));
+        agg_lin->output_types.push_back(LogicalType::BIGINT);
+        vector<unique_ptr<Expression>> add_args;
+        add_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(303, 0)));
+        add_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(303, 1)));
+        vector<unique_ptr<Expression>> sum_args;
+        sum_args.push_back(MakeFuncExpr("+", LogicalType::BIGINT, std::move(add_args)));
+        agg_lin->expressions.push_back(MakeAggExpr("sum", LogicalType::BIGINT, std::move(sum_args)));
+
+        PhysicalSelectorInput in;
+        in.hw = hw;
+        in.hw_explicit = true;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg_lin, in, rep), "LinearSumLift Select ok");
+        CHECK_TRUE(agg_lin->phys_plan.expr_tier == ExprExecTier::AotCompiled &&
+                       agg_lin->phys_plan.aot_template == AotTemplateId::LinearSumLift &&
+                       agg_lin->phys_plan.fallback_expr_tier == ExprExecTier::E3BytecodeVM,
+                   "LinearSumLift selected with E3BytecodeVM fallback");
+
+        // AggTinyAlu: simple grouped fixed agg over SEQ_SCAN (no linear expr)
+        shared_ptr<ExecNode> agg_tiny = MakeSyntheticGroupedAgg(305, 306, scan, 0u, 1u, 128ULL);
+        PhysicalPlanSelectionReport rep_tiny;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg_tiny, in, rep_tiny), "AggTinyAlu Select ok");
+        CHECK_TRUE(agg_tiny->phys_plan.expr_tier == ExprExecTier::AotCompiled &&
+                       agg_tiny->phys_plan.aot_template == AotTemplateId::AggTinyAlu &&
+                       agg_tiny->phys_plan.fallback_expr_tier == ExprExecTier::E3BytecodeVM,
+                   "AggTinyAlu selected with E3BytecodeVM fallback");
+
+        // DictDomainLift: binary-VARCHAR grouped agg with dict propagation
+        shared_ptr<ExecNode> agg_dict = MakeSyntheticGroupedAgg(307, 308, scan, 6u, 0u, 32ULL);
+        PhysicalPlanSelectionReport rep_dict;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg_dict, in, rep_dict), "DictDomainLift Select ok");
+        CHECK_TRUE(agg_dict->phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped &&
+                       agg_dict->phys_plan.expr_tier == ExprExecTier::AotCompiled &&
+                       agg_dict->phys_plan.aot_template == AotTemplateId::DictDomainLift &&
+                       agg_dict->phys_plan.fallback_expr_tier == ExprExecTier::E3BytecodeVM,
+                   "DictDomainLift selected with E3BytecodeVM fallback");
+    }
+
+    // 8. E4 Microtile on I128 DECIMAL(38,2) >= 65536 rows
+    {
+        vector<unique_ptr<Expression>> args;
+        args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DECIMAL(38, 2), ColumnBinding(300, 7)));
+        args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::DECIMAL(38, 2), ColumnBinding(300, 7)));
+        const PhysicalNodePlan pp =
+            run_proj_aot(MakeFuncExpr("+", LogicalType::DECIMAL(38, 2), std::move(args)),
+                         100000ULL, AotTemplateId::None, ExprExecTier::E3BytecodeVM, "E4Microtile");
+        CHECK_TRUE(pp.selected_variant == "expr.e4_microtile",
+                   "DECIMAL(38,2) >= 65536 rows selects expr.e4_microtile");
+    }
+
+    // 9. Fail-closed forced_variant validation:
+    //    - Unknown variant => UNKNOWN_PHYSICAL_VARIANT
+    //    - Tier-2 specialization under Tier1Base => INELIGIBLE_FORCED_VARIANT
+    //    - General Tier-1 variant under Tier1Base => succeeds
+    {
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(310, 10000ULL, base_types);
+        shared_ptr<ExecNode> topn = MakeSyntheticTopN(scan, 0u, 20);
+
+        // Unknown variant
+        PhysicalSelectorInput in_unk;
+        in_unk.hw = hw;
+        in_unk.hw_explicit = true;
+        in_unk.forced_variant = "nonexistent.variant_xyz";
+        PhysicalPlanSelectionReport rep_unk;
+        CHECK_TRUE(!PhysicalPlanSelector::Select(*topn, in_unk, rep_unk),
+                   "Unknown forced_variant fails closed");
+        CHECK_TRUE(!rep_unk.ok &&
+                       rep_unk.error == "UNKNOWN_PHYSICAL_VARIANT: nonexistent.variant_xyz",
+                   "Exact UNKNOWN_PHYSICAL_VARIANT diagnostic: " + rep_unk.error);
+
+        // Specialization variants forced under Tier1Base
+        const char *kSpecVariants[4] = {
+            "expr.tiny_alu",
+            "sort.tiny_alu_topn",
+            "expr.e5_jit",
+            "agg.a0_tree_rle",
+        };
+        for (size_t i = 0u; i < 4u; ++i) {
+            PhysicalSelectorInput in_bad;
+            in_bad.hw = hw;
+            in_bad.hw_explicit = true;
+            in_bad.execution_tier = ExecutionTier::Tier1Base;
+            in_bad.disable_specializations = true;
+            in_bad.forced_variant = kSpecVariants[i];
+            PhysicalPlanSelectionReport rep_bad;
+            CHECK_TRUE(!PhysicalPlanSelector::Select(*topn, in_bad, rep_bad),
+                       std::string("Forced specialization under Tier1Base fails closed: ") +
+                           kSpecVariants[i]);
+            const std::string expected_err =
+                std::string("INELIGIBLE_FORCED_VARIANT: ") + kSpecVariants[i] +
+                " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)";
+            CHECK_TRUE(!rep_bad.ok && rep_bad.error == expected_err,
+                       "Exact INELIGIBLE_FORCED_VARIANT diagnostic: got '" + rep_bad.error + "'");
+        }
+
+        // General Tier-1 variant forced under Tier1Base succeeds
+        PhysicalSelectorInput in_ok;
+        in_ok.hw = hw;
+        in_ok.hw_explicit = true;
+        in_ok.execution_tier = ExecutionTier::Tier1Base;
+        in_ok.disable_specializations = true;
+        in_ok.forced_variant = "expr.e3_bytecode_vm";
+        PhysicalPlanSelectionReport rep_ok;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*topn, in_ok, rep_ok) && rep_ok.ok,
+                   "General Tier-1 forced_variant succeeds under Tier1Base");
+    }
+}
+
+// ============================================================================
+// Suite 8: <300 us Median Planning Latency, <0.5 ms VRAM Pre-Check Skip, & Morsel Sizing
+// ============================================================================
+
+void TestPlanningLatencyAndVramPrecheckAndMorselSizing() {
+    const GpuHardwareCostProfile hw8 = MakeTestDiscreteGpuHw(8ULL);
+
+    // 1. 100-iteration latency benchmark on realistic multi-join + filter + proj + agg + topn tree
+    {
+        vector<LogicalType> fact_types;
+        fact_types.push_back(LogicalType::BIGINT);
+        fact_types.push_back(LogicalType::BIGINT);
+        fact_types.push_back(LogicalType::INTEGER);
+        fact_types.push_back(LogicalType::DOUBLE);
+
+        vector<LogicalType> dim_types;
+        dim_types.push_back(LogicalType::BIGINT);
+        dim_types.push_back(LogicalType::INTEGER);
+
+        shared_ptr<ExecNode> fact = MakeSyntheticScan(400, 1000000ULL, fact_types);
+        shared_ptr<ExecNode> dim1 = MakeSyntheticScan(401, 4096ULL, dim_types);
+        shared_ptr<ExecNode> dim2 = MakeSyntheticScan(402, 8192ULL, dim_types);
+
+        shared_ptr<ExecNode> f1 = make_shared_ptr<ExecNode>();
+        f1->kind = ExecNodeKind::FILTER;
+        f1->children.push_back(fact);
+        f1->output_bindings = fact->output_bindings;
+        f1->output_types = fact->output_types;
+        f1->expressions.push_back(make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_GREATERTHAN,
+            make_uniq<BoundColumnRefExpression>(LogicalType::DOUBLE, fact->output_bindings[3]),
+            make_uniq<BoundConstantExpression>(Value::DOUBLE(10.0))));
+
+        shared_ptr<ExecNode> j1 = MakeSyntheticEquiJoin(JoinType::INNER, f1, dim1, 0u, 0u);
+        shared_ptr<ExecNode> j2 = MakeSyntheticEquiJoin(JoinType::INNER, j1, dim2, 1u, 0u);
+        shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(403, 404, j2, 2u, 0u, 1024ULL);
+        shared_ptr<ExecNode> topn = MakeSyntheticTopN(agg, 1u, 25);
+
+        PhysicalSelectorInput in;
+        in.hw = hw8;
+        in.hw_explicit = true;
+        in.execution_tier = ExecutionTier::Tier2Spec;
+
+        // Warmup (3 runs)
+        for (int w = 0; w < 3; ++w) {
+            PhysicalPlanSelectionReport warm;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*topn, in, warm), "warmup Select ok");
+        }
+
+        // Measure 100 iterations
+        std::vector<uint64_t> samples_us;
+        samples_us.reserve(100u);
+        for (int iter = 0; iter < 100; ++iter) {
+            PhysicalPlanSelectionReport rep;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*topn, in, rep), "bench Select ok");
+            samples_us.push_back(rep.total_planning_us);
+        }
+        std::sort(samples_us.begin(), samples_us.end());
+        const uint64_t median_us = samples_us[samples_us.size() / 2u];
+        const uint64_t p95_us = samples_us[(samples_us.size() * 95u) / 100u];
+        std::cout << "[METRIC] physical_plan_selector_100x: median_planning_us=" << median_us
+                  << " p95_planning_us=" << p95_us << std::endl;
+        CHECK_TRUE(median_us < 300ULL,
+                   "median planning_us < 300 us (got " + std::to_string(median_us) + " us)");
+    }
+
+    // 2. Giant Indivisible 1B-group Agg Breaker -> <0.5 ms VRAM pre-check skip!
+    {
+        vector<LogicalType> giant_types;
+        giant_types.push_back(LogicalType::BIGINT);
+        giant_types.push_back(LogicalType::BIGINT);
+
+        std::vector<ColumnStatSummary> giant_stats(2u);
+        giant_stats[0].has_stats = true;
+        giant_stats[0].has_distinct_count = true;
+        giant_stats[0].distinct_count = 1000000000ULL;
+
+        shared_ptr<ExecNode> giant_scan =
+            MakeSyntheticScan(410, 1000000000ULL, giant_types, &giant_stats);
+        shared_ptr<ExecNode> giant_agg =
+            MakeSyntheticGroupedAgg(411, 412, giant_scan, 0u, 1u, 1000000000ULL);
+
+        PhysicalSelectorInput in;
+        in.hw = hw8;
+        in.hw_explicit = true;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*giant_agg, in, rep), "Giant breaker Select ok");
+        std::cout << "[METRIC] giant_1B_breaker_vram_precheck_us=" << rep.vram_precheck_us
+                  << std::endl;
+        CHECK_TRUE(rep.skip_gpu_over_vram,
+                   "Giant 1B-group Agg sets report.skip_gpu_over_vram == true");
+        CHECK_TRUE(giant_agg->phys_plan.skip_gpu_over_vram,
+                   "Giant 1B-group Agg sets node.phys_plan.skip_gpu_over_vram == true");
+        CHECK_TRUE(rep.host_fallback_reason == "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET",
+                   "Exact host_fallback_reason: " + rep.host_fallback_reason);
+        CHECK_TRUE(rep.telemetry.vram_precheck_skipped &&
+                       rep.telemetry.host_fallback_reason == "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET",
+                   "Telemetry mirrors vram_precheck_skipped & host_fallback_reason");
+        CHECK_TRUE(rep.vram_precheck_us < 500ULL,
+                   "vram_precheck_us < 500 us (got " + std::to_string(rep.vram_precheck_us) + " us)");
+    }
+
+    // 3. 1-Morsel Natural Degeneration vs RowGroup-Aligned Streaming Morsel Sizing
+    {
+        vector<LogicalType> scan_types;
+        scan_types.push_back(LogicalType::BIGINT);
+        scan_types.push_back(LogicalType::BIGINT);
+        scan_types.push_back(LogicalType::DOUBLE);
+        scan_types.push_back(LogicalType::DOUBLE);
+
+        // Small plan (500K rows, ~16 MB << 65% of 6.4 GiB budget) => 1-morsel degeneration
+        shared_ptr<ExecNode> small_scan = MakeSyntheticScan(420, 500000ULL, scan_types);
+        PhysicalSelectorInput in_small;
+        in_small.hw = hw8;
+        in_small.hw_explicit = true;
+        PhysicalPlanSelectionReport rep_small;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*small_scan, in_small, rep_small),
+                   "Small scan Select ok");
+        CHECK_TRUE(!rep_small.use_morsel_streaming && !small_scan->phys_plan.use_morsel_streaming,
+                   "1-morsel natural degeneration: use_morsel_streaming == false");
+        CHECK_TRUE(rep_small.recommended_initial_morsel_rows == 500000ULL &&
+                       small_scan->phys_plan.initial_morsel_rows == 500000ULL,
+                   "1-morsel natural degeneration: initial_morsel_rows == est_rows (500,000)");
+
+        // Large plan (200M rows * 32 B = 6.4 GB > 65% of 4 GiB live budget) => streaming morsels
+        shared_ptr<ExecNode> big_scan = MakeSyntheticScan(421, 200000000ULL, scan_types);
+        PhysicalSelectorInput in_big;
+        in_big.hw = hw8;
+        in_big.hw_explicit = true;
+        in_big.live_vram_budget_bytes = 4ULL << 30; // 4 GiB budget
+        PhysicalPlanSelectionReport rep_big;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*big_scan, in_big, rep_big),
+                   "Large scan Select ok");
+        CHECK_TRUE(!rep_big.skip_gpu_over_vram,
+                   "Pure streaming scan does not skip GPU");
+        CHECK_TRUE(rep_big.use_morsel_streaming && big_scan->phys_plan.use_morsel_streaming,
+                   "Large scan enables morsel streaming");
+        CHECK_TRUE(rep_big.recommended_initial_morsel_rows >= 2097152ULL &&
+                       rep_big.recommended_initial_morsel_rows <= 8388608ULL,
+                   "Streaming morsel rows in [2M..8M] (got " +
+                       std::to_string(rep_big.recommended_initial_morsel_rows) + ")");
+        CHECK_TRUE((rep_big.recommended_initial_morsel_rows % 122880ULL) == 0ULL,
+                   "Streaming morsel rows aligned to 122,880 RowGroup multiple");
+    }
+}
+
+// ============================================================================
+// Suite 9: AqeFallbackPolicy, OptimizerPipeline End-to-End, & White-Box JSON
+// ============================================================================
+
+void TestAqePolicyOptimizerPipelineAndWhiteBoxJson() {
+    const GpuHardwareCostProfile hw = MakeTestDiscreteGpuHw(8ULL);
+
+    // 1. AqeFallbackPolicy validation: allow_side_swap true ONLY for INNER / CROSS;
+    //    Tier1Base vs Tier2Spec allowed strategy sets.
+    {
+        vector<LogicalType> t;
+        t.push_back(LogicalType::BIGINT);
+        t.push_back(LogicalType::INTEGER);
+
+        const JoinType join_types[6] = {
+            JoinType::INNER, JoinType::OUTER, JoinType::LEFT,
+            JoinType::RIGHT, JoinType::SEMI,  JoinType::ANTI,
+        };
+        for (size_t i = 0u; i < 6u; ++i) {
+            shared_ptr<ExecNode> l = MakeSyntheticScan(500, 100000ULL, t);
+            shared_ptr<ExecNode> r = MakeSyntheticScan(501, 5000ULL, t);
+            shared_ptr<ExecNode> j = MakeSyntheticEquiJoin(join_types[i], l, r);
+
+            PhysicalSelectorInput in_t2;
+            in_t2.hw = hw;
+            in_t2.hw_explicit = true;
+            in_t2.execution_tier = ExecutionTier::Tier2Spec;
+            PhysicalPlanSelectionReport rep_t2;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*j, in_t2, rep_t2), "Join AQE T2 Select ok");
+
+            const bool expect_swap = (join_types[i] == JoinType::INNER);
+            CHECK_TRUE(j->phys_plan.aqe_fallback.allow_side_swap == expect_swap,
+                       "allow_side_swap true ONLY for INNER/CROSS");
+
+            // Check Tier1Base allowed_join_strategies has ZERO Tier-2 strategies
+            PhysicalSelectorInput in_t1;
+            in_t1.hw = hw;
+            in_t1.hw_explicit = true;
+            in_t1.execution_tier = ExecutionTier::Tier1Base;
+            in_t1.disable_specializations = true;
+            PhysicalPlanSelectionReport rep_t1;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*j, in_t1, rep_t1), "Join AQE T1 Select ok");
+            CHECK_TRUE(j->phys_plan.aqe_fallback.allow_side_swap == expect_swap,
+                       "allow_side_swap invariant preserved under Tier1Base");
+            CHECK_TRUE(!j->phys_plan.aqe_fallback.allow_runtime_sip,
+                       "allow_runtime_sip == false under Tier1Base");
+            for (size_t s = 0u; s < j->phys_plan.aqe_fallback.allowed_join_strategies.size(); ++s) {
+                const JoinStrategy js = j->phys_plan.aqe_fallback.allowed_join_strategies[s];
+                CHECK_TRUE(js != JoinStrategy::HashJoinZeroMatStar &&
+                               js != JoinStrategy::HashJoinSipPushdown,
+                           "Tier1Base allowed_join_strategies excludes Tier-2 strategies");
+            }
+        }
+        // CROSS_PRODUCT also permits allow_side_swap == true
+        {
+            shared_ptr<ExecNode> l = MakeSyntheticScan(502, 100000ULL, t);
+            shared_ptr<ExecNode> r = MakeSyntheticScan(503, 500ULL, t);
+            shared_ptr<ExecNode> cp = make_shared_ptr<ExecNode>();
+            cp->kind = ExecNodeKind::CROSS_PRODUCT;
+            cp->children.push_back(l);
+            cp->children.push_back(r);
+            cp->output_bindings = l->output_bindings;
+            cp->output_types = l->output_types;
+            for (size_t i = 0u; i < r->output_bindings.size(); ++i) {
+                cp->output_bindings.push_back(r->output_bindings[i]);
+                cp->output_types.push_back(r->output_types[i]);
+            }
+            PhysicalSelectorInput in_cp;
+            in_cp.hw = hw;
+            in_cp.hw_explicit = true;
+            PhysicalPlanSelectionReport rep_cp;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*cp, in_cp, rep_cp), "CROSS_PRODUCT Select ok");
+            CHECK_TRUE(cp->phys_plan.aqe_fallback.allow_side_swap,
+                       "CROSS_PRODUCT sets allow_side_swap == true");
+        }
+    }
+
+    // 2. OptimizerPipeline::RunFull end-to-end orchestration + RuntimeStatsCache feedback sink
+    {
+        DuckDB db(nullptr);
+        LoadTenzzaStatic(db);
+        Connection con(db);
+        CHECK_TRUE(!con.Query(
+                           "CREATE TABLE pipe_tbl AS "
+                           "SELECT i::BIGINT AS id, (i % 16)::INTEGER AS grp, "
+                           "       (i * 3)::BIGINT AS val, 'tag_' || (i % 8)::VARCHAR AS lbl "
+                           "FROM range(2000) t(i)")
+                        ->HasError(),
+                   "create pipe_tbl");
+
+        con.BeginTransaction();
+        Parser parser;
+        parser.ParseQuery(
+            "SELECT grp, COUNT(*) AS cnt, SUM(val) AS s_val "
+            "FROM pipe_tbl WHERE len(lbl) > 2 GROUP BY grp ORDER BY s_val DESC LIMIT 5");
+        Planner planner(*con.context);
+        planner.CreatePlan(std::move(parser.statements[0]));
+        unique_ptr<LogicalOperator> plan = std::move(planner.plan);
+        Optimizer optimizer(*planner.binder, *con.context);
+        plan = optimizer.Optimize(std::move(plan));
+
+        RuntimeStatsCache rt_cache(64u);
+        OptimizerPipelineConfig cfg;
+        cfg.hw = hw;
+        cfg.hw_explicit = true;
+        cfg.execution_tier = ExecutionTier::Tier2Spec;
+        cfg.runtime_stats_cache = &rt_cache;
+        cfg.stats_feedback_sink = &rt_cache;
+
+        shared_ptr<ExecNode> exec_root;
+        OptimizerPipelineResult pipe_res;
+        const bool ok =
+            OptimizerPipeline::RunFull(*con.context, plan, cfg, exec_root, pipe_res);
+        con.Commit();
+
+        CHECK_TRUE(ok && pipe_res.ok && exec_root != nullptr,
+                   "OptimizerPipeline::RunFull succeeded end-to-end");
+        CHECK_TRUE(pipe_res.physical_report.pipeline_graph.stats_feedback_sink == &rt_cache,
+                   "GpuPipelineGraph attaches IRuntimeStatsSink *stats_feedback_sink");
+        CHECK_TRUE(pipe_res.combined_telemetry.planning_us > 0ULL,
+                   "Combined telemetry records planning_us > 0");
+        CHECK_TRUE(!pipe_res.combined_telemetry.stages.empty(),
+                   "Combined telemetry populates white-box stage breakdown");
+
+        // Verify white-box EXPLAIN param formatting helper in plan/pipeline_ir.hpp
+        InsertionOrderPreservingMap<string> explain_params;
+        FormatLogicalFragmentExplainParams(pipe_res.combined_telemetry, explain_params);
+        CHECK_TRUE(explain_params["execution_tier"] == "Tier2Spec",
+                   "FormatLogicalFragmentExplainParams emits execution_tier");
+        CHECK_TRUE(!explain_params["planning_us"].empty(),
+                   "FormatLogicalFragmentExplainParams emits planning_us");
+        CHECK_TRUE(!explain_params["stages"].empty(),
+                   "FormatLogicalFragmentExplainParams emits stages");
+
+        // 3. FormatGpuProfileJson() emits ALL AC-M2.3 fields + ALL white-box keys!
+        GpuProfileSnapshot snap;
+        snap.valid = true;
+        snap.schema_version = 1u;
+        snap.total_ms = 1.25;
+        snap.peak_scratch_bytes = 65536ULL;
+        snap.spill_bytes = 0ULL;
+
+        TenzzaProfilerNodeRecord nrec;
+        std::memset(&nrec, 0, sizeof(nrec));
+        nrec.node_id = 1u;
+        nrec.parent_node_id = 0u;
+        std::snprintf(nrec.op_name, sizeof(nrec.op_name), "AGGREGATE");
+        std::snprintf(nrec.chosen_variant, sizeof(nrec.chosen_variant), "agg.a1_smem_direct");
+        nrec.rows_in = 2000ULL;
+        nrec.rows_out = 16ULL;
+        nrec.est_ndv = 16ULL;
+        nrec.actual_ndv = 16ULL;
+        snap.nodes.push_back(nrec);
+
+        snap.plan_telemetry = pipe_res.combined_telemetry;
+        snap.plan_telemetry.disabled_rules = "DictPropagation";
+
+        AqeTriggerRecord trig;
+        trig.stage_id = 1u;
+        trig.trigger_kind = "card_misest";
+        trig.from_strategy = "HashGroupedGlobal";
+        trig.to_strategy = "HashGroupedPartitioned";
+        trig.estimated_rows = 16ULL;
+        trig.actual_rows = 200000ULL;
+        trig.reason = "ndv_exceeded_l2_threshold";
+        snap.aqe_triggers.push_back(trig);
+        snap.host_fallback_reasons.push_back("NONE_TEST_MARKER");
+
+        const std::string json = FormatGpuProfileJson(snap);
+        const char *kRequiredKeys[14] = {
+            "\"schema_version\":1",
+            "\"total_ms\":",
+            "\"peak_scratch_bytes\":65536",
+            "\"spill_bytes\":0",
+            "\"nodes\":[",
+            "\"execution_tier\":\"Tier2Spec\"",
+            "\"planning_us\":",
+            "\"disabled_rules\":[\"DictPropagation\"]",
+            "\"fired_rules\":[",
+            "\"vram_precheck_skipped\":false",
+            "\"vram_precheck_us\":",
+            "\"stages\":[",
+            "\"aqe_triggers\":[",
+            "\"host_fallback_reasons\":[\"NONE_TEST_MARKER\"]",
+        };
+        for (size_t k = 0u; k < 14u; ++k) {
+            CHECK_TRUE(json.find(kRequiredKeys[k]) != std::string::npos,
+                       std::string("FormatGpuProfileJson missing required key: ") +
+                           kRequiredKeys[k]);
+        }
+
+        const std::string compact = FormatGpuProfileCompactSummary(snap);
+        CHECK_TRUE(compact.find("tier=Tier2Spec") != std::string::npos &&
+                       compact.find("aqe=1") != std::string::npos &&
+                       compact.find("AGGREGATE") != std::string::npos,
+                   "FormatGpuProfileCompactSummary includes white-box & node summary: " + compact);
+    }
+}
+
+
+// ============================================================================
+// Suite 10: Review Regression Suite (P1-1..P1-5 + P2-2/P2-3/P2-5)
+// ============================================================================
+
+void TestReviewRegressionsP1AndP2() {
+    const GpuHardwareCostProfile hw8 = MakeTestDiscreteGpuHw(8ULL);
+
+    vector<LogicalType> kv_types;
+    kv_types.push_back(LogicalType::BIGINT);
+    kv_types.push_back(LogicalType::INTEGER);
+
+    // P1-1: Explicit ExecutionTier::Tier1Base preserved even when client_ctx has DS=false
+    {
+        DuckDB db(nullptr);
+        LoadTenzzaStatic(db);
+        Connection con(db);
+        CHECK_TRUE(!con.Query("SET tenzza_disable_specializations = false")->HasError(),
+                   "P1-1: set DS=false on connection");
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(600, 10000ULL, kv_types);
+        shared_ptr<ExecNode> tn = MakeSyntheticTopN(scan, 0u, 20);
+
+        PhysicalSelectorInput in;
+        in.client_ctx = con.context.get();
+        in.hw = hw8;
+        in.hw_explicit = true;
+        in.execution_tier = ExecutionTier::Tier1Base;
+        in.disable_specializations = false;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*tn, in, rep) && rep.ok, "P1-1: Select ok");
+        CHECK_TRUE(rep.effective_tier == ExecutionTier::Tier1Base,
+                   "P1-1: explicit Tier1Base not overwritten by client_ctx DS=false");
+        CHECK_TRUE(tn->phys_plan.set_disable_spec_expr_flag &&
+                       tn->phys_plan.sort_strategy == SortStrategy::TopNHeapOrPartial,
+                   "P1-1: Tier1Base enforced on TopN");
+    }
+
+    // P1-2: JoinType::SEMI NEVER sets swap_join_sides = true
+    {
+        shared_ptr<ExecNode> small_lhs = MakeSyntheticScan(601, 500ULL, kv_types);
+        shared_ptr<ExecNode> large_rhs = MakeSyntheticScan(602, 500000ULL, kv_types);
+        shared_ptr<ExecNode> semi = MakeSyntheticEquiJoin(JoinType::SEMI, small_lhs, large_rhs);
+        PhysicalSelectorInput in;
+        in.hw = hw8;
+        in.hw_explicit = true;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*semi, in, rep) && rep.ok, "P1-2: SEMI Select ok");
+        CHECK_TRUE(!semi->phys_plan.swap_join_sides && rep.joins_swapped == 0u,
+                   "P1-2: JoinType::SEMI never swaps build side");
+    }
+
+    // P1-3: disabled_rules = {"DictPropagation"} zeroes opt_dict_output_mask & dict_meta
+    {
+        vector<LogicalType> str_types;
+        str_types.push_back(LogicalType::VARCHAR);
+        str_types.push_back(LogicalType::BIGINT);
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(603, 50000ULL, str_types);
+        shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(604, 605, scan, 0u, 1u, 32ULL);
+
+        PhysicalSelectorInput in;
+        in.hw = hw8;
+        in.hw_explicit = true;
+        in.execution_tier = ExecutionTier::Tier2Spec;
+        in.disabled_rules.push_back("DictPropagation");
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*agg, in, rep) && rep.ok, "P1-3: Select ok");
+        CHECK_TRUE(scan->opt_dict_output_mask == 0ULL &&
+                       scan->phys_plan.dict_meta.dict_output_mask == 0ULL &&
+                       agg->opt_dict_output_mask == 0ULL &&
+                       agg->phys_plan.dict_meta.dict_output_mask == 0ULL &&
+                       !agg->phys_plan.dict_meta.can_lift_agg_on_codes &&
+                       rep.dict_demand_nodes_annotated == 0u,
+                   "P1-3: DictPropagation disabled zeroes all dict masks & annotations");
+    }
+
+    // P1-4 + P2-3: Valid forced_variant steering across agg, sort, join, and expr-on-agg
+    {
+        shared_ptr<ExecNode> fact = MakeSyntheticScan(610, 500000ULL, kv_types);
+        shared_ptr<ExecNode> dim = MakeSyntheticScan(611, 2000ULL, kv_types);
+        shared_ptr<ExecNode> j = MakeSyntheticEquiJoin(JoinType::INNER, fact, dim);
+        shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(612, 613, j, 1u, 0u, 64ULL);
+        shared_ptr<ExecNode> tn = MakeSyntheticTopN(agg, 1u, 50);
+
+        auto run_forced = [&](const std::string &fv) {
+            PhysicalSelectorInput in;
+            in.hw = hw8;
+            in.hw_explicit = true;
+            in.execution_tier = ExecutionTier::Tier2Spec;
+            in.forced_variant = fv;
+            PhysicalPlanSelectionReport rep;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*tn, in, rep) && rep.ok,
+                       "P1-4: forced_variant=" + fv + " ok");
+        };
+
+        run_forced("agg.a4_global_hash");
+        CHECK_TRUE(agg->phys_plan.selected_variant == "agg.a4_global_hash" &&
+                       agg->phys_plan.agg_strategy == AggStrategy::HashGroupedGlobal,
+                   "P1-4: forced agg.a4_global_hash honored on 64-group agg");
+
+        run_forced("agg.a5_radix_partitioned");
+        CHECK_TRUE(agg->phys_plan.selected_variant == "agg.a5_radix_partitioned" &&
+                       agg->phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned,
+                   "P1-4: forced agg.a5_radix_partitioned honored");
+
+        run_forced("sort.v2_topn_gpu");
+        CHECK_TRUE(tn->phys_plan.selected_variant == "sort.v2_topn_gpu" &&
+                       tn->phys_plan.sort_strategy == SortStrategy::TopNHeapOrPartial &&
+                       tn->phys_plan.aot_template == AotTemplateId::None,
+                   "P1-4: forced sort.v2_topn_gpu honored on TopN");
+
+        run_forced("join.j2_chained");
+        CHECK_TRUE(j->phys_plan.selected_variant == "join.j2_chained" &&
+                       !j->phys_plan.use_sip_bloom && !j->opt_prefer_sip_pushdown,
+                   "P1-4/P2-3: forced join.j2_chained honored & disables SIP bloom");
+
+        run_forced("expr.e3_bytecode_vm");
+        CHECK_TRUE(agg->phys_plan.expr_tier == ExprExecTier::E3BytecodeVM &&
+                       agg->phys_plan.aot_template == AotTemplateId::None,
+                   "P1-4: forced expr.e3_bytecode_vm honored on AGGREGATE");
+    }
+
+    // P1-5a: 10K-build x 100M-probe RIGHT join MUST NOT be falsely skipped
+    {
+        shared_ptr<ExecNode> small_build = MakeSyntheticScan(620, 10000ULL, kv_types);
+        shared_ptr<ExecNode> huge_probe = MakeSyntheticScan(621, 100000000ULL, kv_types);
+        shared_ptr<ExecNode> rj = MakeSyntheticEquiJoin(JoinType::RIGHT, small_build, huge_probe);
+
+        PhysicalSelectorInput in;
+        in.hw = hw8;
+        in.hw_explicit = true;
+        PhysicalPlanSelectionReport rep;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*rj, in, rep) && rep.ok, "P1-5a: RIGHT join ok");
+        CHECK_TRUE(!rep.skip_gpu_over_vram && !rj->phys_plan.skip_gpu_over_vram,
+                   "P1-5a: 10K-build x 100M-probe RIGHT join not falsely skipped");
+    }
+
+    // P1-5b: Partitioned WINDOW -> ScratchPartitioned (not skipped); global WINDOW -> skipped
+    {
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(622, 25000000ULL, kv_types);
+        // Partitioned window over 50M rows against 1 GiB budget (est_scratch ~2.4 GiB <= 4 GiB)
+        shared_ptr<ExecNode> win_part = make_shared_ptr<ExecNode>();
+        win_part->kind = ExecNodeKind::WINDOW;
+        win_part->children.push_back(scan);
+        win_part->output_bindings = scan->output_bindings;
+        win_part->output_bindings.push_back(ColumnBinding(623, 0));
+        win_part->output_types = scan->output_types;
+        win_part->output_types.push_back(LogicalType::BIGINT);
+        unique_ptr<BoundWindowExpression> bw_part =
+            make_uniq<BoundWindowExpression>(ExpressionType::WINDOW_ROW_NUMBER, LogicalType::BIGINT,
+                                             nullptr, nullptr);
+        bw_part->partitions.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, scan->output_bindings[1]));
+        win_part->expressions.push_back(std::move(bw_part));
+
+        PhysicalSelectorInput in_w;
+        in_w.hw = hw8;
+        in_w.hw_explicit = true;
+        in_w.live_vram_budget_bytes = 1ULL << 30; // 1 GiB
+        PhysicalPlanSelectionReport rep_wp;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*win_part, in_w, rep_wp) && rep_wp.ok,
+                   "P1-5b: partitioned WINDOW ok");
+        CHECK_TRUE(win_part->phys_plan.window_strategy == WindowStrategy::ScratchPartitioned &&
+                       !rep_wp.skip_gpu_over_vram,
+                   "P1-5b: partitioned WINDOW uses ScratchPartitioned and does not skip GPU");
+
+        // Unpartitioned global window over 50M rows against 1 GiB budget -> indivisible skip!
+        shared_ptr<ExecNode> win_glob = make_shared_ptr<ExecNode>();
+        win_glob->kind = ExecNodeKind::WINDOW;
+        win_glob->children.push_back(scan);
+        win_glob->output_bindings = win_part->output_bindings;
+        win_glob->output_types = win_part->output_types;
+        unique_ptr<BoundWindowExpression> bw_glob =
+            make_uniq<BoundWindowExpression>(ExpressionType::WINDOW_ROW_NUMBER, LogicalType::BIGINT,
+                                             nullptr, nullptr);
+        win_glob->expressions.push_back(std::move(bw_glob));
+
+        PhysicalPlanSelectionReport rep_wg;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*win_glob, in_w, rep_wg) && rep_wg.ok,
+                   "P1-5b: global WINDOW ok");
+        CHECK_TRUE(rep_wg.skip_gpu_over_vram &&
+                       rep_wg.host_fallback_reason == "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET",
+                   "P1-5b: unpartitioned global WINDOW exceeding VRAM skips GPU");
+    }
+
+    // P1-5c: Tight 512 MiB budget on wide-row scan (256 B/row) NOT clamped up above budget_rows
+    {
+        vector<LogicalType> wide_types(32u, LogicalType::BIGINT); // 256 B/row
+        shared_ptr<ExecNode> wide_scan = MakeSyntheticScan(625, 20000000ULL, wide_types);
+
+        PhysicalSelectorInput in_tight;
+        in_tight.hw = hw8;
+        in_tight.hw_explicit = true;
+        in_tight.live_vram_budget_bytes = 512ULL << 20; // 512 MiB => budget_rows = 524,288
+        PhysicalPlanSelectionReport rep_tight;
+        CHECK_TRUE(PhysicalPlanSelector::Select(*wide_scan, in_tight, rep_tight) && rep_tight.ok,
+                   "P1-5c: tight-budget wide scan ok");
+        const uint64_t expected_budget_rows = (512ULL << 20) / (4ULL * 256ULL);
+        CHECK_TRUE(rep_tight.use_morsel_streaming &&
+                       rep_tight.recommended_initial_morsel_rows >= 122880ULL &&
+                       rep_tight.recommended_initial_morsel_rows <= expected_budget_rows &&
+                       (rep_tight.recommended_initial_morsel_rows % 122880ULL) == 0ULL,
+                   "P1-5c: tight-VRAM morsel aligned <= budget_rows (got " +
+                       std::to_string(rep_tight.recommended_initial_morsel_rows) + ")");
+    }
+
+    // P2-5: FormatLogicalFragmentExplainParams emits host_fallback_reason even without vram skip
+    {
+        PlanningTelemetry pt;
+        pt.vram_precheck_skipped = false;
+        pt.host_fallback_reason = "UNSUPPORTED_OP_FALLBACK";
+        InsertionOrderPreservingMap<string> m;
+        FormatLogicalFragmentExplainParams(pt, m);
+        CHECK_TRUE(m["host_fallback_reason"] == "UNSUPPORTED_OP_FALLBACK",
+                   "P2-5: host_fallback_reason emitted even when vram_precheck_skipped == false");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1322,9 +2414,14 @@ int main() {
     TestRuntimeStatsCacheAndAqeOverride();
     TestPhysicalPassManagerAndFourRules();
     TestVerifyPhysicalPlanInvariants();
+    TestTier1BaseVsTier2SpecSeparation();
+    TestPlannerSelectedAotAndFailClosedForcedVariant();
+    TestPlanningLatencyAndVramPrecheckAndMorselSizing();
+    TestAqePolicyOptimizerPipelineAndWhiteBoxJson();
+    TestReviewRegressionsP1AndP2();
 
     if (g_failures == 0) {
-        std::cout << "[PASS] tenzza_physical_plan_selector_test (Part 1: all 5 suites passed)"
+        std::cout << "[PASS] tenzza_physical_plan_selector_test (Part 1 + Part 2: all 10 suites passed)"
                   << std::endl;
         return 0;
     }

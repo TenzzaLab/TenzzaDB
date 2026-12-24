@@ -1147,22 +1147,7 @@ InsertionOrderPreservingMap<string> LogicalGpuFragment::ParamsToString() const {
             result["variant"] = fragment_plan->selected_variant;
         }
     }
-    if (!planning_telemetry.fired_rules.empty()) {
-        std::string joined;
-        for (size_t i = 0; i < planning_telemetry.fired_rules.size(); ++i) {
-            if (i > 0) {
-                joined.push_back(',');
-            }
-            joined += planning_telemetry.fired_rules[i];
-        }
-        result["fired_rules"] = joined;
-    }
-    if (!planning_telemetry.disabled_rules.empty()) {
-        result["disabled_rules"] = planning_telemetry.disabled_rules;
-    }
-    if (planning_telemetry.planning_us > 0ULL) {
-        result["planning_us"] = std::to_string(planning_telemetry.planning_us);
-    }
+    FormatLogicalFragmentExplainParams(planning_telemetry, result);
     SetParamsEstimatedCardinality(result);
     return result;
 }

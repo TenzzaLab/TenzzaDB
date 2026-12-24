@@ -35,6 +35,7 @@ namespace tenzza {
 struct ExecNode;
 struct PhysicalNodePlan;
 struct FragmentPlan;
+class IRuntimeStatsSink;
 class TenzzaClientContextState;
 
 // ============================================================================
@@ -96,11 +97,15 @@ struct GpuPipelineGraph {
     uint32_t root_stage_id;
     uint64_t total_estimated_vram_bytes;
     ExecutionTier execution_tier;
+    // Non-owning feedback sink (implemented by optimizer::RuntimeStatsCache) so
+    // executor/ can feed back breaker actuals with ZERO includes of optimizer/.
+    IRuntimeStatsSink *stats_feedback_sink;
 
     GpuPipelineGraph()
         : root_stage_id(0u),
           total_estimated_vram_bytes(0ULL),
-          execution_tier(ExecutionTier::Tier2Spec) {}
+          execution_tier(ExecutionTier::Tier2Spec),
+          stats_feedback_sink(nullptr) {}
 };
 
 struct AqeBreakerMetrics {
@@ -341,6 +346,67 @@ inline void RegisterPhysicalFragmentFactory(const PhysicalFragmentFactory *facto
 
 inline const PhysicalFragmentFactory *GetPhysicalFragmentFactory() {
     return PhysicalFragmentFactorySlot().load(std::memory_order_acquire);
+}
+
+// Formats white-box PlanningTelemetry fields into DuckDB EXPLAIN parameter maps.
+// Used by LogicalGpuFragment::ParamsToString() (single ODR-safe definition).
+inline void FormatLogicalFragmentExplainParams(const PlanningTelemetry &telemetry,
+                                               InsertionOrderPreservingMap<string> &result) {
+    result["execution_tier"] = ExecutionTierToName(telemetry.execution_tier);
+    if (!telemetry.fired_rules.empty()) {
+        std::string joined;
+        for (size_t i = 0u; i < telemetry.fired_rules.size(); ++i) {
+            if (i > 0u) {
+                joined.push_back(',');
+            }
+            joined += telemetry.fired_rules[i];
+        }
+        result["fired_rules"] = joined;
+    }
+    if (!telemetry.disabled_rules.empty()) {
+        result["disabled_rules"] = telemetry.disabled_rules;
+    }
+    if (telemetry.planning_us > 0ULL) {
+        result["planning_us"] = std::to_string(telemetry.planning_us);
+    }
+    if (telemetry.vram_precheck_skipped) {
+        result["vram_precheck_skipped"] = "true";
+        result["vram_precheck_us"] = std::to_string(telemetry.vram_precheck_us);
+    }
+    if (!telemetry.host_fallback_reason.empty()) {
+        result["host_fallback_reason"] = telemetry.host_fallback_reason;
+    }
+    if (!telemetry.stages.empty()) {
+        std::string stage_summary;
+        for (size_t i = 0u; i < telemetry.stages.size(); ++i) {
+            if (i > 0u) {
+                stage_summary.append("; ");
+            }
+            const StageExplainTelemetry &st = telemetry.stages[i];
+            stage_summary.append("S");
+            stage_summary.append(std::to_string(st.stage_id));
+            stage_summary.push_back(':');
+            stage_summary.append(st.op_summary.empty() ? "OP" : st.op_summary);
+            stage_summary.push_back('[');
+            stage_summary.append(st.chosen_strategy.empty() ? "default" : st.chosen_strategy);
+            if (!st.expr_tier.empty()) {
+                stage_summary.push_back('|');
+                stage_summary.append(st.expr_tier);
+            }
+            if (!st.aot_template.empty() && st.aot_template != "None") {
+                stage_summary.push_back(':');
+                stage_summary.append(st.aot_template);
+            }
+            stage_summary.append("|rows=");
+            stage_summary.append(std::to_string(st.estimated_rows));
+            if (st.estimated_ndv > 0ULL) {
+                stage_summary.append("|ndv=");
+                stage_summary.append(std::to_string(st.estimated_ndv));
+            }
+            stage_summary.push_back(']');
+        }
+        result["stages"] = stage_summary;
+    }
 }
 
 // Physical plan inspection utilities (traversing PREPARE/EXECUTE wrappers cleanly).

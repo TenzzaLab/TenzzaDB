@@ -300,13 +300,81 @@ void TenzzaMemoryStatsFunction(ClientContext & /*context*/, TableFunctionInput &
 
 } // namespace
 
+namespace {
+
+void AppendJsonStringArray(std::string &out, const std::vector<std::string> &items) {
+    out.push_back('[');
+    for (size_t i = 0u; i < items.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        AppendJsonEscaped(out, items[i]);
+    }
+    out.push_back(']');
+}
+
+std::vector<std::string> SplitDisabledRulesCsv(const std::string &csv) {
+    std::vector<std::string> items;
+    if (csv.empty()) {
+        return items;
+    }
+    size_t pos = 0u;
+    while (pos <= csv.size()) {
+        const size_t comma = csv.find(',', pos);
+        const std::string raw =
+            (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        const std::string trimmed = config_detail::TrimAsciiWhitespace(raw);
+        if (!trimmed.empty()) {
+            items.push_back(trimmed);
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1u;
+    }
+    return items;
+}
+
+void AppendUniqueNonEmpty(std::vector<std::string> &dst, const std::string &val) {
+    if (val.empty()) {
+        return;
+    }
+    for (size_t i = 0u; i < dst.size(); ++i) {
+        if (dst[i] == val) {
+            return;
+        }
+    }
+    dst.push_back(val);
+}
+
+void AppendAqeTriggerJson(std::string &out, const AqeTriggerRecord &tr) {
+    out.append("{\"stage_id\":");
+    out.append(std::to_string(tr.stage_id));
+    out.append(",\"trigger_kind\":");
+    AppendJsonEscaped(out, tr.trigger_kind);
+    out.append(",\"from_strategy\":");
+    AppendJsonEscaped(out, tr.from_strategy);
+    out.append(",\"to_strategy\":");
+    AppendJsonEscaped(out, tr.to_strategy);
+    out.append(",\"estimated_rows\":");
+    out.append(std::to_string(tr.estimated_rows));
+    out.append(",\"actual_rows\":");
+    out.append(std::to_string(tr.actual_rows));
+    out.append(",\"reason\":");
+    AppendJsonEscaped(out, tr.reason);
+    out.push_back('}');
+}
+
+} // namespace
+
 std::string EmptyGpuProfileJson() {
-    return "{\"schema_version\":1,\"total_ms\":0.0000,\"peak_scratch_bytes\":0,\"spill_bytes\":0,\"nodes\":[]}";
+    return FormatGpuProfileJson(GpuProfileSnapshot());
 }
 
 std::string FormatGpuProfileJson(const GpuProfileSnapshot &snapshot) {
+    const GpuPlanWhiteBoxTelemetry &pt = snapshot.plan_telemetry;
     std::string out;
-    out.reserve(256u + snapshot.nodes.size() * 256u);
+    out.reserve(512u + snapshot.nodes.size() * 256u + pt.stages.size() * 192u);
     out.append("{\"schema_version\":");
     out.append(std::to_string(snapshot.schema_version));
     out.append(",\"total_ms\":");
@@ -362,7 +430,94 @@ std::string FormatGpuProfileJson(const GpuProfileSnapshot &snapshot) {
             out, SafeFixedCString(n.fallback_or_miss_reason, sizeof(n.fallback_or_miss_reason)));
         out.push_back('}');
     }
-    out.append("]}");
+    out.append("]");
+
+    // White-box planning, execution tier, stage breakdown, AQE triggers & host fallbacks
+    out.append(",\"execution_tier\":");
+    AppendJsonEscaped(out, ExecutionTierToName(pt.execution_tier));
+    out.append(",\"planning_us\":");
+    out.append(std::to_string(pt.planning_us));
+    out.append(",\"disabled_rules\":");
+    AppendJsonStringArray(out, SplitDisabledRulesCsv(pt.disabled_rules));
+    out.append(",\"fired_rules\":");
+    AppendJsonStringArray(out, pt.fired_rules);
+    out.append(",\"vram_precheck_skipped\":");
+    out.append(pt.vram_precheck_skipped ? "true" : "false");
+    out.append(",\"vram_precheck_us\":");
+    out.append(std::to_string(pt.vram_precheck_us));
+
+    out.append(",\"stages\":[");
+    for (size_t i = 0u; i < pt.stages.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        const StageExplainTelemetry &st = pt.stages[i];
+        out.append("{\"stage_id\":");
+        out.append(std::to_string(st.stage_id));
+        out.append(",\"op_summary\":");
+        AppendJsonEscaped(out, st.op_summary);
+        out.append(",\"chosen_strategy\":");
+        AppendJsonEscaped(out, st.chosen_strategy);
+        out.append(",\"expr_tier\":");
+        AppendJsonEscaped(out, st.expr_tier);
+        out.append(",\"aot_template\":");
+        AppendJsonEscaped(out, st.aot_template);
+        out.append(",\"fusion_kind\":");
+        AppendJsonEscaped(out, st.fusion_kind);
+        out.append(",\"breaker_kind\":");
+        AppendJsonEscaped(out, st.breaker_kind);
+        out.append(",\"estimated_rows\":");
+        out.append(std::to_string(st.estimated_rows));
+        out.append(",\"estimated_ndv\":");
+        out.append(std::to_string(st.estimated_ndv));
+        out.append(",\"estimated_vram_bytes\":");
+        out.append(std::to_string(st.estimated_vram_bytes));
+        out.append(",\"actual_rows\":");
+        out.append(std::to_string(st.actual_rows));
+        out.append(",\"gpu_time_ms\":");
+        out.append(FormatDoubleFixed(st.gpu_time_ms, 4));
+        out.append(",\"aqe_replanned\":");
+        out.append(st.aqe_replanned ? "true" : "false");
+        out.push_back('}');
+    }
+    out.append("]");
+
+    out.append(",\"aqe_triggers\":[");
+    size_t trigger_count = 0u;
+    for (size_t i = 0u; i < pt.aqe_triggers.size(); ++i) {
+        if (trigger_count > 0u) {
+            out.push_back(',');
+        }
+        AppendAqeTriggerJson(out, pt.aqe_triggers[i]);
+        ++trigger_count;
+    }
+    for (size_t i = 0u; i < snapshot.aqe_triggers.size(); ++i) {
+        if (trigger_count > 0u) {
+            out.push_back(',');
+        }
+        AppendAqeTriggerJson(out, snapshot.aqe_triggers[i]);
+        ++trigger_count;
+    }
+    out.append("]");
+
+    std::vector<std::string> fb_reasons;
+    AppendUniqueNonEmpty(fb_reasons, pt.host_fallback_reason);
+    for (size_t i = 0u; i < pt.host_fallback_reasons.size(); ++i) {
+        AppendUniqueNonEmpty(fb_reasons, pt.host_fallback_reasons[i]);
+    }
+    for (size_t i = 0u; i < snapshot.host_fallback_reasons.size(); ++i) {
+        AppendUniqueNonEmpty(fb_reasons, snapshot.host_fallback_reasons[i]);
+    }
+    for (size_t i = 0u; i < snapshot.nodes.size(); ++i) {
+        AppendUniqueNonEmpty(
+            fb_reasons,
+            SafeFixedCString(snapshot.nodes[i].fallback_or_miss_reason,
+                             sizeof(snapshot.nodes[i].fallback_or_miss_reason)));
+    }
+    out.append(",\"host_fallback_reasons\":");
+    AppendJsonStringArray(out, fb_reasons);
+
+    out.push_back('}');
     return out;
 }
 
@@ -397,27 +552,50 @@ std::string FormatGpuProfileText(const GpuProfileSnapshot &snapshot) {
 }
 
 std::string FormatGpuProfileCompactSummary(const GpuProfileSnapshot &snapshot) {
-    if (snapshot.nodes.empty()) {
+    const GpuPlanWhiteBoxTelemetry &pt = snapshot.plan_telemetry;
+    const bool has_whitebox =
+        (pt.planning_us > 0ULL) || !pt.stages.empty() || pt.vram_precheck_skipped ||
+        !pt.aqe_triggers.empty() || !snapshot.aqe_triggers.empty();
+    if (snapshot.nodes.empty() && !has_whitebox) {
         return std::string();
     }
-    std::unordered_map<uint32_t, size_t> id_to_idx;
-    for (size_t i = 0u; i < snapshot.nodes.size(); ++i) {
-        id_to_idx[snapshot.nodes[i].node_id] = i;
-    }
-    std::unordered_map<uint32_t, std::vector<size_t>> children_map;
-    std::vector<size_t> roots;
-    for (size_t i = 0u; i < snapshot.nodes.size(); ++i) {
-        const uint32_t pid = snapshot.nodes[i].parent_node_id;
-        if (pid == 0u || id_to_idx.find(pid) == id_to_idx.end() || pid == snapshot.nodes[i].node_id) {
-            roots.push_back(i);
-        } else {
-            children_map[pid].push_back(i);
+    std::ostringstream oss;
+    if (has_whitebox) {
+        oss << "[tier=" << ExecutionTierToName(pt.execution_tier)
+            << " plan=" << pt.planning_us << "us"
+            << " stages=" << pt.stages.size();
+        if (pt.vram_precheck_skipped) {
+            oss << " vram_skip=" << pt.vram_precheck_us << "us";
+        }
+        const size_t total_aqe = pt.aqe_triggers.size() + snapshot.aqe_triggers.size();
+        if (total_aqe > 0u) {
+            oss << " aqe=" << total_aqe;
+        }
+        oss << "]";
+        if (!snapshot.nodes.empty()) {
+            oss << "\n";
         }
     }
-    std::ostringstream oss;
-    for (size_t r = 0u; r < roots.size(); ++r) {
-        RenderProfileTreeNode(snapshot.nodes, children_map, roots[r], std::string(),
-                              (r + 1u == roots.size()), true, true, oss);
+    if (!snapshot.nodes.empty()) {
+        std::unordered_map<uint32_t, size_t> id_to_idx;
+        for (size_t i = 0u; i < snapshot.nodes.size(); ++i) {
+            id_to_idx[snapshot.nodes[i].node_id] = i;
+        }
+        std::unordered_map<uint32_t, std::vector<size_t>> children_map;
+        std::vector<size_t> roots;
+        for (size_t i = 0u; i < snapshot.nodes.size(); ++i) {
+            const uint32_t pid = snapshot.nodes[i].parent_node_id;
+            if (pid == 0u || id_to_idx.find(pid) == id_to_idx.end() ||
+                pid == snapshot.nodes[i].node_id) {
+                roots.push_back(i);
+            } else {
+                children_map[pid].push_back(i);
+            }
+        }
+        for (size_t r = 0u; r < roots.size(); ++r) {
+            RenderProfileTreeNode(snapshot.nodes, children_map, roots[r], std::string(),
+                                  (r + 1u == roots.size()), true, true, oss);
+        }
     }
     std::string out = oss.str();
     while (!out.empty() && out[out.size() - 1u] == '\n') {
@@ -499,6 +677,7 @@ GpuProfileCollector::GpuProfileCollector(int32_t device_id)
 }
 
 GpuProfileCollector::~GpuProfileCollector() {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!finalized_) {
         const PrimitivesApiTable &papi = GetPrimitivesApi();
         if (handle_ != 0ULL && papi.profiler_destroy != nullptr) {
@@ -514,6 +693,7 @@ GpuProfileCollector::~GpuProfileCollector() {
 }
 
 uint32_t GpuProfileCollector::PushNode(const char *op_name, uint64_t est_ndv) {
+    std::lock_guard<std::mutex> lk(mu_);
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (handle_ != 0ULL && !stack_.empty() && stack_.back().kernel_span_id != 0u &&
         papi.profiler_end_gpu_span != nullptr) {
@@ -552,6 +732,7 @@ uint32_t GpuProfileCollector::PushNode(const char *op_name, uint64_t est_ndv) {
 }
 
 void GpuProfileCollector::PopNode(uint64_t rows_out, const std::string &fallback_reason) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (stack_.empty()) {
         return;
     }
@@ -642,12 +823,14 @@ void GpuProfileCollector::PopNode(uint64_t rows_out, const std::string &fallback
 }
 
 void GpuProfileCollector::RecordVariantOnActiveNode(const std::string &variant) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!stack_.empty() && !variant.empty()) {
         stack_.back().chosen_variant = variant;
     }
 }
 
 void GpuProfileCollector::RecordNdvOnActiveNode(uint64_t est_ndv, uint64_t actual_ndv) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!stack_.empty()) {
         if (est_ndv > 0ULL) {
             stack_.back().est_ndv = est_ndv;
@@ -659,25 +842,46 @@ void GpuProfileCollector::RecordNdvOnActiveNode(uint64_t est_ndv, uint64_t actua
 }
 
 void GpuProfileCollector::RecordSpillOnActiveNode(uint64_t spill_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!stack_.empty()) {
         stack_.back().spill_bytes += spill_bytes;
     }
 }
 
 void GpuProfileCollector::RecordFallbackReasonOnActiveNode(const std::string &reason) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!stack_.empty() && !reason.empty()) {
         stack_.back().fallback_reason = reason;
     }
 }
 
 void GpuProfileCollector::RecordHostMsOnActiveNode(double extra_host_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!stack_.empty() && extra_host_ms > 0.0) {
         stack_.back().extra_host_ms += extra_host_ms;
     }
 }
 
+void GpuProfileCollector::AttachPlanTelemetry(const GpuPlanWhiteBoxTelemetry &telemetry) {
+    std::lock_guard<std::mutex> lk(mu_);
+    plan_telemetry_ = telemetry;
+}
+
+void GpuProfileCollector::RecordAqeTrigger(const AqeTriggerRecord &record) {
+    std::lock_guard<std::mutex> lk(mu_);
+    aqe_triggers_.push_back(record);
+}
+
+void GpuProfileCollector::RecordHostFallbackReason(const std::string &reason) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!reason.empty()) {
+        host_fallback_reasons_.push_back(reason);
+    }
+}
+
 uint32_t GpuProfileCollector::BeginGpuSpanOnActiveNode(TenzzaProfilerSpanKind kind,
                                                        TenzzaStream stream) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (handle_ == 0ULL) {
         return 0u;
     }
@@ -695,6 +899,7 @@ uint32_t GpuProfileCollector::BeginGpuSpanOnActiveNode(TenzzaProfilerSpanKind ki
 }
 
 void GpuProfileCollector::EndGpuSpan(uint32_t span_id, TenzzaStream stream) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (handle_ == 0ULL || span_id == 0u) {
         return;
     }
@@ -705,6 +910,7 @@ void GpuProfileCollector::EndGpuSpan(uint32_t span_id, TenzzaStream stream) {
 }
 
 GpuProfileSnapshot GpuProfileCollector::Finalize() {
+    std::lock_guard<std::mutex> lk(mu_);
     GpuProfileSnapshot snap;
     if (finalized_) {
         return snap;
@@ -765,6 +971,9 @@ GpuProfileSnapshot GpuProfileCollector::Finalize() {
 
     snap.peak_scratch_bytes = peak_scratch;
     snap.spill_bytes = total_spill;
+    snap.plan_telemetry = plan_telemetry_;
+    snap.aqe_triggers = aqe_triggers_;
+    snap.host_fallback_reasons = host_fallback_reasons_;
     snap.json = FormatGpuProfileJson(snap);
     snap.text = FormatGpuProfileText(snap);
     snap.compact_tree = FormatGpuProfileCompactSummary(snap);

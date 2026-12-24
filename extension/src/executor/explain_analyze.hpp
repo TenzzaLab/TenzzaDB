@@ -7,6 +7,7 @@
 // Strict -std=c++11. Zero overhead when profiling is disabled.
 #pragma once
 
+#include "common/telemetry_and_profile.hpp"
 #include "tenzza_primitives_api.h"
 
 #include "duckdb/common/common.hpp"
@@ -14,6 +15,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -23,26 +25,9 @@ class ClientContext;
 
 namespace tenzza {
 
-struct GpuProfileSnapshot {
-    bool valid;
-    uint32_t schema_version;
-    double total_ms;
-    uint64_t peak_scratch_bytes;
-    uint64_t spill_bytes;
-    std::vector<TenzzaProfilerNodeRecord> nodes;
-    std::string json;
-    std::string text;
-    std::string compact_tree;
+// `GpuProfileSnapshot` is canonically defined in `common/telemetry_and_profile.hpp`.
 
-    GpuProfileSnapshot()
-        : valid(false),
-          schema_version(1u),
-          total_ms(0.0),
-          peak_scratch_bytes(0ULL),
-          spill_bytes(0ULL) {}
-};
-
-// Formats a structured profile snapshot as exact AC-M2.3 JSON.
+// Formats a structured profile snapshot as AC-M2.3 + white-box telemetry JSON.
 std::string FormatGpuProfileJson(const GpuProfileSnapshot &snapshot);
 
 // Formats a structured profile snapshot as a hierarchical UTF-8 operator tree report.
@@ -96,6 +81,10 @@ public:
     void RecordFallbackReasonOnActiveNode(const std::string &reason);
     void RecordHostMsOnActiveNode(double extra_host_ms);
 
+    void AttachPlanTelemetry(const GpuPlanWhiteBoxTelemetry &telemetry);
+    void RecordAqeTrigger(const AqeTriggerRecord &record);
+    void RecordHostFallbackReason(const std::string &reason);
+
     uint32_t BeginGpuSpanOnActiveNode(TenzzaProfilerSpanKind kind, TenzzaStream stream = nullptr);
     void EndGpuSpan(uint32_t span_id, TenzzaStream stream = nullptr);
 
@@ -147,8 +136,12 @@ private:
     uint32_t next_node_id_;
     std::chrono::steady_clock::time_point query_start_;
     uint64_t query_start_spill_total_;
+    mutable std::mutex mu_;
     std::vector<ActiveFrame> stack_;
     std::vector<TenzzaProfilerNodeRecord> local_nodes_;
+    GpuPlanWhiteBoxTelemetry plan_telemetry_;
+    std::vector<AqeTriggerRecord> aqe_triggers_;
+    std::vector<std::string> host_fallback_reasons_;
 };
 
 // Lightweight RAII operator node scope: single nullptr check when profiling is off.
