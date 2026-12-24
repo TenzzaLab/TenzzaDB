@@ -7,7 +7,7 @@
 
 #include "storage/gpu_column_store_loader.hpp"
 #include "planner/kernel_registry.hpp"
-#include "executor/table_cache_invalidation.hpp"
+#include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/duckdb_storage_stats.hpp"

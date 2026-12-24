@@ -3,7 +3,8 @@
 // Strict -std=c++11; zero patches to third_party/duckdb; zero data block pins during pruning.
 #pragma once
 
-#include "executor/table_cache_invalidation.hpp"
+#include "plan/func_alias_canonical.hpp"
+#include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_skip_index.hpp"
 #include "tenzza_storage_api.h"
@@ -1283,13 +1284,14 @@ struct RowGroupPruner {
                 return false;
             }
             const std::string &pat = StringValue::Get(pat_val);
-            if (fn.function.name == "contains" || fn.function.name == "suffix") {
+            const std::string fname = CanonicalFuncName(fn);
+            if (fname == "contains" || fname == "suffix") {
                 if (pat.size() > static_cast<size_t>(chunk.extra_u32_1)) {
                     return false;
                 }
                 return true;
             }
-            if (fn.function.name == "prefix") {
+            if (fname == "prefix") {
                 if (pat.size() > static_cast<size_t>(chunk.extra_u32_1)) {
                     return false;
                 }
@@ -1305,7 +1307,7 @@ struct RowGroupPruner {
                 }
                 return true;
             }
-            if (fn.function.name == "~~") {
+            if (fname == "~~") {
                 size_t min_bytes = 0u;
                 size_t fixed_prefix = 0u;
                 bool in_prefix = true;

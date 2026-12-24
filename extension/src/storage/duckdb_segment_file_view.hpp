@@ -5,7 +5,7 @@
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 
-#include "executor/table_cache_invalidation.hpp"
+#include "storage/table_cache_invalidation.hpp"
 #include "storage/storage_workers.hpp"
 #include "tenzza_storage_api.h"
 

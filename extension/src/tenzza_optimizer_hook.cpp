@@ -3,9 +3,9 @@
 
 #include "abi/native_backend.hpp"
 #include "abi/ops_dispatch.hpp"
-#include "executor/direct_storage_gpu_scan.hpp"
-#include "executor/physical_gpu_fragment.hpp"
-#include "executor/table_cache_invalidation.hpp"
+#include "common/config_flags.hpp"
+#include "plan/pipeline_ir.hpp"
+#include "storage/table_cache_invalidation.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "planner/gpu_post_optimizer.hpp"
@@ -290,8 +290,9 @@ bool ShouldCapturePlanJson(const LogicalOperator &active_plan, bool is_explain,
 
 bool CanBeCleanStorageMetadataOnlyShape(const LogicalOperator &op) {
     const LogicalOperator *root = &op;
-    if (root->type == LogicalOperatorType::LOGICAL_PREPARE && root->children.size() == 1 &&
-        root->children[0]) {
+    if ((root->type == LogicalOperatorType::LOGICAL_PREPARE ||
+         root->type == LogicalOperatorType::LOGICAL_EXECUTE) &&
+        root->children.size() == 1 && root->children[0]) {
         root = root->children[0].get();
     }
     while (root->type == LogicalOperatorType::LOGICAL_PROJECTION && root->children.size() == 1 &&
@@ -621,7 +622,8 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     }
 
     unique_ptr<LogicalOperator> &frag_target =
-        (active_plan->type == LogicalOperatorType::LOGICAL_PREPARE &&
+        ((active_plan->type == LogicalOperatorType::LOGICAL_PREPARE ||
+          active_plan->type == LogicalOperatorType::LOGICAL_EXECUTE) &&
          active_plan->children.size() == 1 && active_plan->children[0])
             ? active_plan->children[0]
             : active_plan;
@@ -639,12 +641,16 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     if (!is_explain) {
         try {
             PreserveSemanticFilters(*active_plan, semantic_filters);
-            if (active_plan->type == LogicalOperatorType::LOGICAL_PREPARE &&
+            const bool is_prepared_or_rebound_execute =
+                active_plan->type == LogicalOperatorType::LOGICAL_PREPARE ||
+                (active_plan->type == LogicalOperatorType::LOGICAL_EXECUTE &&
+                 active_plan->children.size() == 1 && active_plan->children[0]);
+            if (is_prepared_or_rebound_execute &&
                 !VerifyIncompleteSemanticFiltersSurvive(input.context, active_plan,
                                                         semantic_filters)) {
                 const bool force_fail_closed =
                     require_native || exec_mode != TenzzaExecutionMode::AUTO ||
-                    active_plan->type == LogicalOperatorType::LOGICAL_PREPARE;
+                    is_prepared_or_rebound_execute;
                 state->CapturePlanDecision(
                     epoch,
                     TenzzaSupportDecision(
@@ -800,27 +806,29 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     }
 }
 
-bool PhysicalPlanContainsSubtreeMultiAgg(const PhysicalOperator &op) {
-    if (const auto *src = dynamic_cast<const PhysicalGpuFragmentSource *>(&op)) {
-        const auto &plan = src->GetFragmentPlan();
-        if (plan && plan->subtree_multi_agg_spec) {
+bool PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(const PhysicalOperator &op) {
+    if (const auto *src = dynamic_cast<const PhysicalTzdbCpuSource *>(&op)) {
+        const auto &cpu_plan = src->GetCpuPlan();
+        if (cpu_plan && cpu_plan->storage_metadata_only) {
             return true;
         }
     }
     if (op.type == PhysicalOperatorType::PREPARE) {
         const auto &prepare = op.Cast<PhysicalPrepare>();
         if (prepare.prepared && prepare.prepared->physical_plan &&
-            PhysicalPlanContainsSubtreeMultiAgg(prepare.prepared->physical_plan->Root())) {
+            PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(
+                prepare.prepared->physical_plan->Root())) {
             return true;
         }
         return false;
     }
     if (op.type == PhysicalOperatorType::EXECUTE) {
-        return PhysicalPlanContainsSubtreeMultiAgg(op.Cast<PhysicalExecute>().plan);
+        return PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(
+            op.Cast<PhysicalExecute>().plan);
     }
     const auto kids = op.GetChildren();
     for (size_t i = 0; i < kids.size(); ++i) {
-        if (PhysicalPlanContainsSubtreeMultiAgg(kids[i].get())) {
+        if (PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(kids[i].get())) {
             return true;
         }
     }
@@ -841,8 +849,22 @@ RebindQueryInfo TenzzaClientContextState::GuardPreparedPolicy(
             return RebindQueryInfo::ATTEMPT_TO_REBIND;
         }
         if (IsTenzzaSpecializationsDisabled(context) &&
-            PhysicalPlanContainsSubtreeMultiAgg(root)) {
+            PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(root)) {
             return RebindQueryInfo::ATTEMPT_TO_REBIND;
+        }
+        if (PhysicalPlanContainsGpuFragment(root)) {
+            const ExecutionTier current_tier = IsTenzzaSpecializationsDisabled(context)
+                                                   ? ExecutionTier::Tier1Base
+                                                   : ExecutionTier::Tier2Spec;
+            const std::string current_disabled_rules =
+                FormatCanonicalDisabledRules(GetCanonicalDisabledRules(context));
+            if (!PhysicalPlanMatchesFragmentPolicy(root, current_tier, current_disabled_rules)) {
+                return RebindQueryInfo::ATTEMPT_TO_REBIND;
+            }
+            if (current_tier == ExecutionTier::Tier1Base &&
+                PhysicalPlanContainsGpuSubtreeMultiAgg(root)) {
+                return RebindQueryInfo::ATTEMPT_TO_REBIND;
+            }
         }
         return current_rebind;
     }
@@ -957,6 +979,13 @@ RebindQueryInfo TenzzaClientContextState::OnFinalizePrepare(
         if (prepares_select && prepare.prepared->physical_plan) {
             select_plan = prepare.prepared->physical_plan.get();
         }
+    } else if (outer_root.type == PhysicalOperatorType::EXECUTE) {
+        auto &execute = outer_root.Cast<PhysicalExecute>();
+        if (execute.prepared &&
+            execute.prepared->statement_type == StatementType::SELECT_STATEMENT) {
+            prepares_select = true;
+            select_plan = &outer_plan;
+        }
     }
 
     TenzzaSupportDecision decision;
@@ -1033,11 +1062,10 @@ RebindQueryInfo TenzzaClientContextState::OnFinalizePrepare(
     }
 
     if (select_plan && PhysicalPlanContainsGpuFragment(select_plan->Root())) {
-        const auto *frag_root =
-            dynamic_cast<const PhysicalGpuFragmentSource *>(&select_plan->Root());
+        const shared_ptr<FragmentPlan> frag_plan =
+            GetGpuFragmentPlanIfSource(select_plan->Root());
         const bool is_whole_query_native =
-            frag_root && frag_root->GetFragmentPlan() &&
-            frag_root->GetFragmentPlan()->exec_root != nullptr;
+            frag_plan && frag_plan->exec_root != nullptr;
         const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
                                      outer_root.type == PhysicalOperatorType::PREPARE;
         if (is_whole_query_native) {

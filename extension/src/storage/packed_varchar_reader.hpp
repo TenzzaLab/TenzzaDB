@@ -3,7 +3,7 @@
 // Strict -std=c++11; shared across standalone scan TUs.
 #pragma once
 
-#include "executor/table_cache_invalidation.hpp"
+#include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/duckdb_segment_reader.hpp"
 #include "storage/row_group_pruner.hpp"

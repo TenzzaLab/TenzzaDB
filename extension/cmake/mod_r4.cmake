@@ -2,5 +2,5 @@
 # Incremental per-table GPU cache invalidation & OOM eviction bridge.
 
 list(APPEND EXTENSION_SOURCES
-    src/executor/table_cache_invalidation.cpp
+    src/storage/table_cache_invalidation.cpp
 )

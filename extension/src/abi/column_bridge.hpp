@@ -352,5 +352,21 @@ bool TryScatterBoolMaskOnGpu(const DeviceColumn &src_bool, const uint32_t *d_row
                              uint64_t src_count, uint64_t dst_rows, int32_t device_id,
                              DeviceColumn &dst_out);
 
+// Adopts an identity-transformed VARCHAR_DICT_TRANSIENT column view produced by
+// the native string expression engine into an owning/borrowing DeviceColumn.
+bool AdoptIdentityTransientDictView(const DeviceColumn &src, const TenzzaColumnView &src_view,
+                                    const TenzzaColumnView &dst_view, uint8_t owns_codes,
+                                    uint64_t out_rows, int32_t device_id, DeviceColumn &dst_out);
+
+// Gathers a VARCHAR_DICT_REF column by `d_row_ids` into a VARCHAR_DICT_TRANSIENT column on GPU
+// (preserving compressed codes and dictionary without unpacking to flat full strings).
+// Returns false cleanly when unavailable so caller can fall back to IndexedStoreRef/flat gather.
+bool TryGatherVarcharDictRefToTransientDictOnGpu(const DeviceColumn &src,
+                                                 const int32_t *d_row_ids,
+                                                 uint64_t out_rows,
+                                                 bool allow_null_sentinel,
+                                                 int32_t device_id,
+                                                 DeviceColumn &dst_out);
+
 } // namespace tenzza
 } // namespace duckdb

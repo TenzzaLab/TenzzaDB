@@ -5,7 +5,6 @@
 
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
-#include "executor/dict_propagation.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/scalar_value.hpp"
@@ -2462,4 +2461,4 @@ bool TryEvalVNativeEmptyPredToBitmaskOnGpu(const DeviceColumn &col, bool want_no
 } // namespace tenzza
 } // namespace duckdb
 
-#include "executor/wide_base.hpp"
+#include "abi/wide_base.hpp"

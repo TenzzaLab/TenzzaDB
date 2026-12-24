@@ -3,7 +3,7 @@
 // clean-checkpoint verification for writable and read-only persistent tables
 // (strict -std=c++11).
 
-#include "executor/table_cache_invalidation.hpp"
+#include "storage/table_cache_invalidation.hpp"
 
 #include "abi/engine_loader.hpp"
 #include "abi/primitives_loader.hpp"

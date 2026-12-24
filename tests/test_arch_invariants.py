@@ -442,3 +442,45 @@ def test_plan_and_common_include_dag_sc12() -> None:
                 violations.append(v.format())
 
     assert not violations, "Include DAG / engine/common violations:\n" + "\n".join(violations)
+
+
+_NON_EXECUTOR_EXECUTOR_INCLUDE_RE = re.compile(
+    r'^\s*#\s*include\s+[<"](?:[^>"]*/)?executor/',
+    re.M,
+)
+_EXT_COMMON_FORBIDDEN_INCLUDE_RE = re.compile(
+    r'^\s*#\s*include\s+[<"](?:[^>"]*/)?(?:plan|optimizer|planner|executor|storage|abi)/',
+    re.M,
+)
+
+
+def test_zero_non_executor_includes_of_executor_sc12() -> None:
+    """Lock 0/28 non-executor includes of executor/ and pure-leaf extension/src/common/."""
+    ext_src = REPO_ROOT / "extension" / "src"
+    suffixes = frozenset({".hpp", ".h", ".cpp", ".cc"})
+    executor_violations: list[str] = []
+    common_violations: list[str] = []
+
+    for path in _iter_source_files(ext_src, suffixes):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
+        if (
+            not rel.startswith("extension/src/executor/")
+            and rel != "extension/src/tenzza_extension.cpp"
+        ):
+            for match in _NON_EXECUTOR_EXECUTOR_INCLUDE_RE.finditer(cleaned):
+                lineno = _line_number(cleaned, match.start())
+                executor_violations.append(f"{rel}:{lineno}: {match.group(0).strip()}")
+        if rel.startswith("extension/src/common/"):
+            for match in _EXT_COMMON_FORBIDDEN_INCLUDE_RE.finditer(cleaned):
+                lineno = _line_number(cleaned, match.start())
+                common_violations.append(f"{rel}:{lineno}: {match.group(0).strip()}")
+
+    assert not executor_violations, (
+        "Non-executor files must have 0 includes of executor/ (SC-12):\n"
+        + "\n".join(executor_violations)
+    )
+    assert not common_violations, (
+        "extension/src/common/ leaf files must not include upper layers (SC-12):\n"
+        + "\n".join(common_violations)
+    )

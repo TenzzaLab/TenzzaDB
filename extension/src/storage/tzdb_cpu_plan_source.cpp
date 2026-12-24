@@ -6,7 +6,8 @@
 #include "storage/tzdb_cpu_plan.hpp"
 #include "storage/tzdb_cpu_plan_lower_internal.hpp"
 
-#include "executor/table_cache_invalidation.hpp"
+#include "plan/func_alias_canonical.hpp"
+#include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_cpu_exec.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/duckdb_storage_stats.hpp"
@@ -426,7 +427,7 @@ bool ExtractVarcharTableFilter(const TableFilter &tf, idx_t slot, bool allow_lik
         if (pred_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
         const auto &fn = pred_expr->Cast<BoundFunctionExpression>();
         if (fn.return_type.id() != LogicalTypeId::BOOLEAN) return false;
-        const string fname = StringUtil::Lower(fn.function.name);
+        const string fname = CanonicalFuncName(fn);
         const bool is_contains = (fname == "contains");
         const bool is_like = (fname == "~~" || fname == "like_escape");
         const bool is_not_like = (fname == "!~~" || fname == "not_like_escape");
@@ -855,7 +856,7 @@ bool IsCleanStorageMetadataOnlyTzdbCpuPlan(ClientContext &context, const TzdbCpu
     }
     out_values.clear();
     if (plan.kind != TzdbCpuPlanKind::UNGROUPED_AGGREGATE_SCAN || !plan.scan ||
-        !plan.scan->bind_data || plan.scan->function.name != "seq_scan" ||
+        !plan.scan->bind_data || !IsTableFunctionName(plan.scan->function, "seq_scan") ||
         !plan.scan->projection_ids.empty() || plan.aggregates.empty() || plan.types.empty() ||
         plan.aggregate_output_indices.size() != plan.types.size() ||
         (plan.scan->table_filters && !plan.scan->table_filters->filters.empty()) ||
