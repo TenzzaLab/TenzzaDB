@@ -2,7 +2,23 @@
 #include "metal_jit_compiler.hpp"
 #include "tenzza_join_api.h"
 #include "metal_memory.hpp"
+#include "metal_column_store.hpp"
 #include "metal_varchar_store.hpp"
+namespace m8 {
+int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
+                   const TenzzaAggExtSpec *extSpecs, TenzzaAggResultDesc *out, int32_t device);
+int tryFastVarcharTopK(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
+int tryFastHighCardTopK(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
+int tryFastHighCardCompact(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
+int tryFastHashGroupDistinct(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
+int tryUmaSmallAgg(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
+int tryUnorderedLimitPart0(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
+int tryL2PartitionedCountDistinct(const TenzzaColumnView &src, uint32_t rows, uint32_t groups,
+                                  const uint64_t *aggFilterMask, const uint64_t *globalFilterMask,
+                                  const uint32_t *rowGroupBuf, TenzzaColumnView &dst);
+int tryL2RadixFusedAgg(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
+                       const TenzzaAggFusedExprInput *fusion, TenzzaAggResultDesc &out);
+}
 #include "tenzza_agg_api.h"
 #include "tenzza_primitives_api.h"
 #include "tenzza_storage_api.h"
@@ -307,6 +323,7 @@ struct Groups {
                 if (status) return primitiveStatus(status);
                 if (!m8::dispatch("agg_ranges", slots, {offsets.ptr, ranges.ptr, total.ptr}, &args, sizeof(args))) return launch;
             }
+            if (m8::hasPendingWork() && !m8::flush()) return launch;
             count = *total.words();
             if (count > limit) return capacity;
             if (!count) return 0;
@@ -343,8 +360,94 @@ inline bool bitmaskHasAnyNull(const uint64_t *bits, U32 count);
 int tryFastSmemGrouped(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
 int evaluate(const TenzzaTableDesc &, const TenzzaAggPlanDesc &, TenzzaAggResultDesc &);
 
+int sortLimitedGroups(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
+                      const Column *aggCols, U32 numAggCols, U32 primaryAggColIdx,
+                      const U32 *reps, uint64_t groupCount, U32 *idsOut, uint64_t &sortedNOut) {
+    Column sortCols[32]{};
+    TenzzaSortKeySpec sortKeys[16]{};
+    for (U32 i = 0; i < numAggCols; ++i) sortCols[i] = aggCols[i];
+    U32 numSortCols = numAggCols;
+    sortKeys[0].col_idx = primaryAggColIdx;
+    sortKeys[0].order_flags = ((plan.order_desc & 0x01u) ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) |
+                              ((plan.order_desc & 0x02u) ? TENZZA_ORDER_NULLS_FIRST : TENZZA_ORDER_NULLS_LAST);
+    U32 numSortKeys = 1u;
+
+    const uint8_t secFlags = plan._pad[0];
+    const uint8_t secKeyIdx = plan._pad[1];
+    const bool hasSec = ((secFlags & 0x01u) != 0u) && (U32(secKeyIdx) < plan.num_keys) && (reps != nullptr);
+    Buffer secBufs[64];
+    U32 secBufCnt = 0;
+    auto nextSecBuf = [&]() -> Buffer & { return secBufs[secBufCnt++]; };
+    if (hasSec) {
+        const U32 kEnd = ((secFlags & 0x08u) != 0u) ? plan.num_keys : (U32(secKeyIdx) + 1u);
+        const U32 secOrderFlags = ((secFlags & 0x02u) ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) |
+                                  ((secFlags & 0x04u) ? TENZZA_ORDER_NULLS_FIRST : TENZZA_ORDER_NULLS_LAST);
+        uint64_t tmpScratch = 0;
+        for (U32 k = secKeyIdx; k < kEnd && numSortKeys < 16u && numSortCols < 32u && secBufCnt + 4u <= 64u; ++k) {
+            const Column &src = input.cols[plan.keys[k].col_idx];
+            Column gCol{};
+            gCol.dtype = src.dtype;
+            gCol.storage_kind = TENZZA_STORAGE_FLAT;
+            gCol.row_count = groupCount;
+            if (src.d_valid_bits) {
+                auto &vb = nextSecBuf();
+                if (!vb.allocate(((groupCount + 63ull) / 64ull) * 8ull, tmpScratch)) return allocation;
+                gCol.d_valid_bits = static_cast<uint64_t *>(vb.ptr);
+            }
+            if (src.dtype == TENZZA_DTYPE_VARCHAR) {
+                auto &ob = nextSecBuf();
+                if (!ob.allocate((groupCount + 1ull) * 4ull, tmpScratch)) return allocation;
+                gCol.d_offs = ob.words();
+                auto &lb = nextSecBuf();
+                if (!lb.allocate(std::max<uint64_t>(1ull, groupCount) * 4ull, tmpScratch)) return allocation;
+                gCol.d_lens = lb.words();
+                int gr = tenzza_prim_gather(&src, reinterpret_cast<const int32_t *>(reps), groupCount, 0, &gCol, 0);
+                if (gr) return primitiveStatus(gr);
+                if (gCol.byte_count) {
+                    auto &db = nextSecBuf();
+                    if (!db.allocate(gCol.byte_count, tmpScratch)) return allocation;
+                    gCol.d_data = db.ptr;
+                    gr = tenzza_prim_gather(&src, reinterpret_cast<const int32_t *>(reps), groupCount, 0, &gCol, 0);
+                    if (gr) return primitiveStatus(gr);
+                }
+            } else {
+                const size_t w = src.dtype == TENZZA_DTYPE_I128 ? 16u :
+                                 src.dtype == TENZZA_DTYPE_F32 ? 4u :
+                                 src.dtype == TENZZA_DTYPE_F64 ? 8u :
+                                 src.dtype == TENZZA_DTYPE_BOOL ? 1u : (1u << (src.dtype & 3));
+                auto &db = nextSecBuf();
+                if (!db.allocate(std::max<size_t>(1u, size_t(groupCount) * w), tmpScratch)) return allocation;
+                gCol.d_data = db.ptr;
+                int gr = tenzza_prim_gather(&src, reinterpret_cast<const int32_t *>(reps), groupCount, 0, &gCol, 0);
+                if (gr) return primitiveStatus(gr);
+            }
+            sortKeys[numSortKeys].col_idx = numSortCols;
+            sortKeys[numSortKeys].order_flags = secOrderFlags;
+            sortCols[numSortCols] = gCol;
+            ++numSortCols;
+            ++numSortKeys;
+        }
+    }
+
+    TenzzaSortPlanDesc order{};
+    order.num_keys = numSortKeys;
+    order.stable_tiebreak = 1u;
+    order.keys = sortKeys;
+    order.has_limit = 1u;
+    order.offset_m = plan.offset_m;
+    order.limit_k = plan.limit_k;
+    TenzzaTableDesc table{numSortCols, 0, groupCount, sortCols};
+    sortedNOut = 0;
+    return tenzza_sort_multi_key(&table, &order, idsOut, &sortedNOut, 0) ? launch : 0;
+}
+
 int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResultDesc &out) {
     if (!plan.num_keys) return unsupported;
+    if (!m8::specializationsDisabled() && plan.order_by_agg_idx == UINT32_MAX) {
+        if (int p0Rc = m8::tryUnorderedLimitPart0(input, plan, out); p0Rc <= 0) return p0Rc;
+    }
+    if (int topkRc = m8::tryFastVarcharTopK(input, plan, out); topkRc <= 0) return topkRc;
+    if (int hcTopkRc = m8::tryFastHighCardTopK(input, plan, out); hcTopkRc <= 0) return hcTopkRc;
     bool hasVarcharAgg = false;
     for (U32 idx = 0; idx < plan.num_aggs; ++idx) {
         if (out.out_agg_cols[idx].dtype == TENZZA_DTYPE_VARCHAR) hasVarcharAgg = true;
@@ -416,6 +519,7 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
         }
         struct DistinctHtArgs { U32 rows, groups, htSlots, flags, dtype, isVarchar, isDict, pad; };
         Buffer avgSlots[TENZZA_AGG_MAX_AGGS];
+        Buffer errSlots[TENZZA_AGG_MAX_AGGS];
         for (U32 j = 0; j < numCnt; ++j) {
             const auto &spec = numSpecs[j];
             Column &dst = cols[j];
@@ -450,6 +554,7 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
                              plan.d_global_filter_bitmask_or_null, rowGroupBuf.ptr,
                              ht.ptr, gCounts.ptr, ovf.ptr}, &dargs, sizeof(dargs))) return launch;
                     }
+                    if (m8::hasPendingWork() && !m8::flush()) return launch;
                     if (*ovf.words() == 0u) { ok = true; break; }
                     uint64_t nextCap = std::bit_ceil(std::max<uint64_t>(cap64 * 2ull, rows * 2ull));
                     if (nextCap <= cap64 || nextCap > (1ull << 26)) break;
@@ -467,31 +572,42 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
                 if (spec.agg_op == TENZZA_AGG_OP_AVG || spec.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
                     if (!avgSlots[j].allocate(16ull * groups.count, out.peak_scratch_bytes)) return allocation;
                 }
+                if (!errSlots[j].allocate(8, out.peak_scratch_bytes)) return allocation;
+                std::memset(errSlots[j].ptr, 0, 8);
                 size_t threads = size_t(groups.count) * workers;
-                if (!m8::dispatch("agg_reduce", (threads + 255) / 256 * 256,
+                if (!m8::dispatchRW("agg_reduce", (threads + 255) / 256 * 256,
                     {src.d_data, src.d_valid_bits, spec.has_filter_mask ? spec.d_filter_bitmask_or_null : nullptr,
                      plan.d_global_filter_bitmask_or_null, groups.indices.ptr, groups.ranges.ptr, nullptr,
-                     dst.d_data, dst.d_valid_bits, errors.ptr, avgSlots[j].ptr}, &args, sizeof(args))) return launch;
+                     dst.d_data, dst.d_valid_bits, errSlots[j].ptr, avgSlots[j].ptr},
+                    (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10), &args, sizeof(args))) return launch;
                 dst.row_count = groups.count;
-                dst.has_nulls = spec.agg_op > TENZZA_AGG_OP_COUNT && bitmaskHasAnyNull(dst.d_valid_bits, groups.count);
             }
         }
+        if (m8::hasPendingWork() && !m8::flush()) return launch;
         if (errors.words()[0]) return TENZZA_AGG_ERR_OVERFLOW;
+        for (U32 j = 0; j < numCnt; ++j) {
+            if (errSlots[j].ptr && errSlots[j].words()[0]) return TENZZA_AGG_ERR_OVERFLOW;
+        }
+        for (U32 j = 0; j < numCnt; ++j) {
+            if (numSpecs[j].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) {
+                cols[j].has_nulls = numSpecs[j].agg_op > TENZZA_AGG_OP_COUNT &&
+                                    bitmaskHasAnyNull(cols[j].d_valid_bits, groups.count);
+            }
+        }
         if (plan.order_by_agg_idx == UINT32_MAX) {
             if (!m8::dispatch("js_sequence", count, {ids.ptr})) return launch;
         } else {
-            TenzzaSortKeySpec key{};
-            key.col_idx = origToNum[plan.order_by_agg_idx];
-            key.order_flags = TENZZA_ORDER_NULLS_LAST | (plan.order_desc ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC);
-            TenzzaSortPlanDesc order{};
-            order.num_keys = order.stable_tiebreak = 1;
-            order.keys = &key;
-            order.has_limit = 1;
-            order.offset_m = plan.offset_m;
-            order.limit_k = plan.limit_k;
-            TenzzaTableDesc table{numCnt, 0, count, cols};
+            Buffer allReps;
+            const U32 *repsForSort = nullptr;
+            if ((plan._pad[0] & 0x01u) != 0u && U32(plan._pad[1]) < plan.num_keys) {
+                if (!allReps.allocate(count * 4ull, out.peak_scratch_bytes)) return allocation;
+                if (!m8::dispatch("agg_reps", count, {groups.ranges.ptr, groups.indices.ptr, allReps.ptr})) return launch;
+                repsForSort = allReps.words();
+            }
             uint64_t sortedN = 0;
-            if (tenzza_sort_multi_key(&table, &order, ids.words(), &sortedN, 0)) return launch;
+            int srcRc = sortLimitedGroups(input, plan, cols, numCnt, origToNum[plan.order_by_agg_idx],
+                                          repsForSort, count, ids.words(), sortedN);
+            if (srcRc) return srcRc;
             size = sortedN;
         }
         const auto *perm = reinterpret_cast<const int32_t *>(plan.order_by_agg_idx == UINT32_MAX ? (ids.words() + plan.offset_m) : ids.words());
@@ -562,8 +678,26 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
     TenzzaAggResultDesc full{};
     plan.has_limit = 0;
     int status = 1;
-    // Fast probe with tiny 512-group buffers via SMEM hash agg BEFORE allocating multi-hundred-MB rows*16 buffers!
-    if (rows > 16384ull) {
+    uint64_t capAlloc = rows;
+    if (plan.d_global_filter_bitmask_or_null && rows > 65536ull && !m8::shaderValidationEnabled()) {
+        if (m8::isPtrPending(plan.d_global_filter_bitmask_or_null) && !m8::flush()) return launch;
+        const uint64_t *gm = plan.d_global_filter_bitmask_or_null;
+        const uint64_t fullW = rows >> 6u;
+        uint64_t pop = 0ull;
+        for (uint64_t w = 0; w < fullW; ++w) pop += uint64_t(__builtin_popcountll(gm[w]));
+        const uint32_t rem = uint32_t(rows & 63ull);
+        if (rem) pop += uint64_t(__builtin_popcountll(gm[fullW] & ((1ull << rem) - 1ull)));
+        if (pop == 0ull) {
+            out.out_num_groups = 0ull;
+            out.executed_variant = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+            for (U32 idx = 0; idx < plan.num_aggs; ++idx) out.out_agg_cols[idx].row_count = 0;
+            for (U32 idx = 0; out.out_key_cols && idx < plan.num_keys; ++idx) out.out_key_cols[idx].row_count = 0;
+            return 0;
+        }
+        capAlloc = pop;
+    }
+    // Fast probe with tiny 512-group buffers via SMEM hash agg ONLY when capAlloc is large (> 256K)!
+    if (capAlloc > 262144ull && plan.offset_m < 512ull) {
         const uint64_t probeCap = 512ull;
         Buffer pVals[TENZZA_AGG_MAX_AGGS], pMasks[TENZZA_AGG_MAX_AGGS], pReps;
         Column pCols[TENZZA_AGG_MAX_AGGS]{};
@@ -581,7 +715,13 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
             pRes.capacity_groups = probeCap;
             pRes.out_agg_cols = pCols;
             pRes.d_rep_row_ids_out = pReps.words();
-            int smRc = tryFastSmemGrouped(input, plan, pRes);
+            int smRc = 1;
+            if (!m8::specializationsDisabled() && plan.num_keys <= 4u && plan.num_aggs <= 10u) {
+                TenzzaAggPlanDesc noLim = plan;
+                noLim.has_limit = 0u;
+                smRc = m8::jitEvalFusedAggGrouped(input, noLim, nullptr, nullptr, 0u, pRes);
+            }
+            if (smRc > 0) smRc = tryFastSmemGrouped(input, plan, pRes);
             if (smRc == 0) {
                 status = 0;
                 full = pRes;
@@ -597,18 +737,24 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
         }
     }
     if (status != 0) {
-        if (!reps.allocate(rows * 4, scratch) || !ids.allocate(rows * 4, scratch)) return allocation;
+        if (!reps.allocate(capAlloc * 4, scratch) || !ids.allocate(capAlloc * 4, scratch)) return allocation;
         for (U32 idx = 0; idx < plan.num_aggs; ++idx) {
-            if (!values[idx].allocate(rows * 16, scratch) || !masks[idx].allocate((rows + 63) / 64 * 8, scratch)) return allocation;
+            if (!values[idx].allocate(capAlloc * 16, scratch) || !masks[idx].allocate((capAlloc + 63) / 64 * 8, scratch)) return allocation;
             cols[idx].dtype = out.out_agg_cols[idx].dtype;
             cols[idx].d_data = values[idx].ptr;
             cols[idx].d_valid_bits = static_cast<uint64_t *>(masks[idx].ptr);
         }
         full = {};
-        full.capacity_groups = rows;
+        full.capacity_groups = capAlloc;
         full.out_agg_cols = cols;
         full.d_rep_row_ids_out = reps.words();
-        status = evaluate(input, plan, full);
+        TenzzaAggPlanDesc evalPlan = plan;
+        const uint64_t targetFloor = std::min<uint64_t>(capAlloc, plan.offset_m + plan.limit_k);
+        if (evalPlan.ndv_hint < targetFloor) evalPlan.ndv_hint = targetFloor;
+        if (plan.d_global_filter_bitmask_or_null && evalPlan.ndv_hint == 0ull && capAlloc >= 16384ull) {
+            evalPlan.ndv_hint = std::min<uint64_t>(capAlloc, std::max<uint64_t>(16384ull, capAlloc / 2ull));
+        }
+        status = evaluate(input, evalPlan, full);
     }
     if (status) return status;
     out.executed_variant = full.executed_variant;
@@ -626,18 +772,10 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
     if (plan.order_by_agg_idx == UINT32_MAX) {
         if (!m8::dispatch("js_sequence", count, {ids.ptr})) return launch;
     } else {
-        TenzzaSortKeySpec key{};
-        key.col_idx = plan.order_by_agg_idx;
-        key.order_flags = TENZZA_ORDER_NULLS_LAST | (plan.order_desc ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC);
-        TenzzaSortPlanDesc order{};
-        order.num_keys = order.stable_tiebreak = 1;
-        order.keys = &key;
-        order.has_limit = 1;
-        order.offset_m = plan.offset_m;
-        order.limit_k = plan.limit_k;
-        TenzzaTableDesc table{plan.num_aggs, 0, count, cols};
         uint64_t sortedN = 0;
-        if (tenzza_sort_multi_key(&table, &order, ids.words(), &sortedN, 0)) return launch;
+        int srcRc = sortLimitedGroups(input, plan, cols, plan.num_aggs, plan.order_by_agg_idx,
+                                      reps.words(), count, ids.words(), sortedN);
+        if (srcRc) return srcRc;
         size = sortedN;
     }
     auto permutation = reinterpret_cast<const int32_t *>(plan.order_by_agg_idx == UINT32_MAX ? (ids.words() + plan.offset_m) : ids.words());
@@ -690,11 +828,38 @@ inline bool bitmaskHasAnyNull(const uint64_t *bits, U32 count) {
 
 int tryFastSmemGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, TenzzaAggResultDesc &out) {
     U32 rows = U32(input.row_count);
-    if (!rows || rows < 1024u || plan.num_keys < 1 || plan.num_keys > 4 || plan.num_aggs < 1 || plan.num_aggs > 10)
+    if (!rows || rows < 1024u || (plan.has_limit && plan.offset_m >= 512ull) ||
+        plan.num_keys < 1 || plan.num_keys > 4 || plan.num_aggs < 1 || plan.num_aggs > 10)
         return 1;
     if (plan.variant_hint == TENZZA_AGG_VARIANT_A2_SMEM_SPILL ||
         plan.variant_hint == TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED ||
         plan.variant_hint == TENZZA_AGG_VARIANT_A6_SORT_RADIX257) return 1;
+    if (plan.variant_hint == TENZZA_AGG_VARIANT_AUTO && rows >= 65536u && !m8::shaderValidationEnabled()) {
+        const auto &k0 = input.cols[plan.keys[0].col_idx];
+        if (k0.storage_kind == TENZZA_STORAGE_FLAT && !k0.d_indexed_row_ids &&
+            k0.dtype != TENZZA_DTYPE_VARCHAR && k0.dtype != TENZZA_DTYPE_I128 &&
+            !m8::isPtrPending(k0.d_data) && !m8::isPtrPending(plan.d_global_filter_bitmask_or_null)) {
+            uint64_t seenVals[256];
+            U32 nUniq = 0u;
+            const U32 step = std::max<U32>(1u, rows / 256u);
+            const uint64_t *gm = plan.d_global_filter_bitmask_or_null;
+            for (U32 r = 0u; r < rows && nUniq <= 180u; r += step) {
+                if (gm && !((gm[r >> 6u] >> (r & 63u)) & 1ull)) continue;
+                uint64_t v = 0ull;
+                switch (k0.dtype) {
+                    case TENZZA_DTYPE_I8: case TENZZA_DTYPE_U8: case TENZZA_DTYPE_BOOL: v = static_cast<const uint8_t *>(k0.d_data)[r]; break;
+                    case TENZZA_DTYPE_I16: case TENZZA_DTYPE_U16: v = static_cast<const uint16_t *>(k0.d_data)[r]; break;
+                    case TENZZA_DTYPE_I32: case TENZZA_DTYPE_U32: case TENZZA_DTYPE_F32: v = static_cast<const uint32_t *>(k0.d_data)[r]; break;
+                    case TENZZA_DTYPE_I64: case TENZZA_DTYPE_U64: case TENZZA_DTYPE_F64: v = static_cast<const uint64_t *>(k0.d_data)[r]; break;
+                    default: break;
+                }
+                bool dup = false;
+                for (U32 j = 0u; j < nUniq; ++j) if (seenVals[j] == v) { dup = true; break; }
+                if (!dup) seenVals[nUniq++] = v;
+            }
+            if (nUniq > 180u) return 1;
+        }
+    }
     FastGroupedParams cfg{};
     cfg.rows = rows;
     cfg.numKeys = plan.num_keys;
@@ -807,6 +972,7 @@ int tryFastSmemGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &pl
                 {htRep.ptr, overflowFlag.ptr, blockPartials.ptr, repsBuf.ptr, numGroupsBuf.ptr, errors.ptr},
                 &cfg, sizeof(cfg))) return launch;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
     if (*overflowFlag.words()) return 1;
     U32 gCount = *numGroupsBuf.words();
     if (gCount > out.capacity_groups) return capacity;
@@ -817,7 +983,12 @@ int tryFastSmemGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &pl
     bool direct = plan.num_keys == 1 && (type0 == TENZZA_DTYPE_I8 || type0 == TENZZA_DTYPE_U8 || type0 == TENZZA_DTYPE_BOOL);
     out.executed_variant = direct ? TENZZA_AGG_VARIANT_A1_SMEM_DIRECT : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
     out.out_num_groups = gCount;
-    if (out.d_rep_row_ids_out && gCount) std::memcpy(out.d_rep_row_ids_out, repsBuf.ptr, gCount * 4ull);
+    if (gCount) m8::markValidRowIds(repsBuf.ptr, gCount, rows);
+    if (out.d_rep_row_ids_out && gCount) {
+        if (!m8::flushIfPending(out.d_rep_row_ids_out)) return launch;
+        std::memcpy(out.d_rep_row_ids_out, repsBuf.ptr, gCount * 4ull);
+        m8::markValidRowIds(out.d_rep_row_ids_out, gCount, rows);
+    }
     if (out.out_key_cols) {
         m8::BatchScope batch;
         for (U32 k = 0; k < plan.num_keys; ++k) {
@@ -893,10 +1064,8 @@ int tryFastHighCardGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc
             accStride += 6u;
         } else if ((spec.agg_op == TENZZA_AGG_OP_SUM_F64 || spec.agg_op == TENZZA_AGG_OP_AVG) &&
                    (src.dtype == TENZZA_DTYPE_F32 || src.dtype == TENZZA_DTYPE_F64)) {
-            if (accStride & 1u) ++accStride; // ensure 8-byte alignment for atomic_ulong CAS!
-            ad.smemOff = accStride;
-            ad.mode = 5u;
-            accStride += 4u;
+            // Avoid relaxed-fence device spinlocks for F32/F64 SUM/AVG; fall back to lock-free deterministic agg.
+            return 1;
         } else if ((spec.agg_op == TENZZA_AGG_OP_MIN || spec.agg_op == TENZZA_AGG_OP_MAX) &&
                    (src.dtype == TENZZA_DTYPE_I8 || src.dtype == TENZZA_DTYPE_I16 || src.dtype == TENZZA_DTYPE_I32 ||
                     src.dtype == TENZZA_DTYPE_U8 || src.dtype == TENZZA_DTYPE_U16 || src.dtype == TENZZA_DTYPE_U32 ||
@@ -980,6 +1149,7 @@ int tryFastHighCardGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc
         int ps = tenzza_prim_prefix_sum(&tileCol, nullptr, 1, &tileCol, 0);
         if (ps) return primitiveStatus(ps);
     }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
     if (*overflowFlag.words()) return 1;
     U32 gCount = tileCounts.words()[numTiles];
     out.out_num_groups = gCount;
@@ -1023,8 +1193,10 @@ int tryFastHighCardGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc
                 {htRep.ptr, htAcc.ptr, tileCounts.ptr, repsPtr, keyOut, keyValidOut, errors.ptr},
                 &cfg, sizeof(cfg))) return launch;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
     if (errors.words()[0]) return TENZZA_AGG_ERR_OVERFLOW;
     if (errors.words()[1]) return invalid;
+    if (repsPtr && gCount) m8::markValidRowIds(repsPtr, gCount, rows);
     if (out.out_key_cols) {
         if (directKey0) {
             out.out_key_cols[0].row_count = gCount;
@@ -1048,333 +1220,6 @@ int tryFastHighCardGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc
     return 0;
 }
 
-inline bool aggHostBit(const uint64_t *bits, U32 row) {
-    return !bits || (((bits[row >> 6u] >> (row & 63u)) & 1ull) != 0ull);
-}
-
-int tryUmaSmallAgg(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, TenzzaAggResultDesc &out) {
-    U32 rows = U32(input.row_count);
-    if (rows > 16384u || plan.has_limit) return 1;
-    if (plan.variant_hint != TENZZA_AGG_VARIANT_AUTO &&
-        plan.variant_hint != TENZZA_AGG_VARIANT_A0_TREE_RLE &&
-        plan.variant_hint != TENZZA_AGG_VARIANT_A1_SMEM_DIRECT &&
-        plan.variant_hint != TENZZA_AGG_VARIANT_A4_GLOBAL_HASH) return 1;
-    for (U32 k = 0; k < plan.num_keys; ++k) {
-        if (input.cols[plan.keys[k].col_idx].dtype == TENZZA_DTYPE_I128) return 1;
-    }
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        const auto &sp = plan.aggs[a];
-        if (sp.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
-            const auto &c = input.cols[sp.value_col_idx];
-            if (c.dtype == TENZZA_DTYPE_I128) return 1;
-        }
-        if (sp.agg_op == TENZZA_AGG_OP_SUM_CHECKED_I128 || sp.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
-            // Checked I128 overflow is impossible on <= 8192 rows of <= 64-bit integers!
-        } else if (sp.agg_op != TENZZA_AGG_OP_COUNT_STAR && sp.agg_op != TENZZA_AGG_OP_COUNT &&
-                   sp.agg_op != TENZZA_AGG_OP_COUNT_DISTINCT && sp.agg_op != TENZZA_AGG_OP_SUM_I128 &&
-                   sp.agg_op != TENZZA_AGG_OP_SUM_F64 && sp.agg_op != TENZZA_AGG_OP_AVG &&
-                   sp.agg_op != TENZZA_AGG_OP_MIN && sp.agg_op != TENZZA_AGG_OP_MAX &&
-                   sp.agg_op != TENZZA_AGG_OP_FIRST && sp.agg_op != TENZZA_AGG_OP_LAST &&
-                   sp.agg_op != TENZZA_AGG_OP_ANY_VALUE && sp.agg_op != TENZZA_AGG_OP_BOOL_AND &&
-                   sp.agg_op != TENZZA_AGG_OP_BOOL_OR && sp.agg_op != TENZZA_AGG_OP_BIT_AND &&
-                   sp.agg_op != TENZZA_AGG_OP_BIT_OR && sp.agg_op != TENZZA_AGG_OP_BIT_XOR) {
-            return 1;
-        }
-    }
-    if (m8::hasPendingWork() && !m8::flush()) return launch;
-    auto loadNum64 = [](const Column &c, U32 r) -> uint64_t {
-        const auto *p = static_cast<const uint8_t *>(c.d_data);
-        switch (c.dtype) {
-            case TENZZA_DTYPE_I8: return uint64_t(int64_t(reinterpret_cast<const int8_t *>(p)[r]));
-            case TENZZA_DTYPE_I16: { int16_t v; std::memcpy(&v, p + size_t(r)*2, 2); return uint64_t(int64_t(v)); }
-            case TENZZA_DTYPE_I32: { int32_t v; std::memcpy(&v, p + size_t(r)*4, 4); return uint64_t(int64_t(v)); }
-            case TENZZA_DTYPE_I64: { int64_t v; std::memcpy(&v, p + size_t(r)*8, 8); return uint64_t(v); }
-            case TENZZA_DTYPE_U8: case TENZZA_DTYPE_BOOL: return p[r];
-            case TENZZA_DTYPE_U16: { uint16_t v; std::memcpy(&v, p + size_t(r)*2, 2); return v; }
-            case TENZZA_DTYPE_U32: { uint32_t v; std::memcpy(&v, p + size_t(r)*4, 4); return v; }
-            case TENZZA_DTYPE_U64: { uint64_t v; std::memcpy(&v, p + size_t(r)*8, 8); return v; }
-            case TENZZA_DTYPE_F32: { float v; std::memcpy(&v, p + size_t(r)*4, 4); double dv = double(v); uint64_t u; std::memcpy(&u, &dv, 8); return u; }
-            case TENZZA_DTYPE_F64: { uint64_t u; std::memcpy(&u, p + size_t(r)*8, 8); return u; }
-            default: return 0ull;
-        }
-    };
-    auto f64Ord = [](uint64_t bits) -> uint64_t {
-        uint64_t mag = bits & 0x7fffffffffffffffull;
-        if (!mag) return 0x8000000000000000ull;
-        if (mag > 0x7ff0000000000000ull) return ~0ull;
-        return (bits & 0x8000000000000000ull) ? (0x7fffffffffffffffull - mag) : (0x8000000000000000ull + mag);
-    };
-    auto loadStr = [](const Column &c, U32 r, bool &valid) -> std::string_view {
-        valid = aggHostBit(c.d_valid_bits, r);
-        if (!valid) return {};
-        U32 idx = r;
-        if (c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
-            idx = c.d_dict_codes[r];
-            if (idx == 0xffffffffu) { valid = false; return {}; }
-        }
-        U32 beg = c.d_offs[idx];
-        U32 len = c.d_lens ? c.d_lens[idx] : (c.d_offs[idx + 1] - beg);
-        return std::string_view(len ? (static_cast<const char *>(c.d_data) + beg) : "", len);
-    };
-
-    // Group rows on UMA
-    std::vector<U32> repRows;
-    std::vector<U32> rowGroup(rows, 0xffffffffu);
-    if (!plan.num_keys) {
-        out.executed_variant = TENZZA_AGG_VARIANT_A0_TREE_RLE;
-        if (!out.capacity_groups) { out.out_num_groups = 1; return capacity; }
-        repRows.push_back(0u);
-        for (U32 r = 0; r < rows; ++r) {
-            if (aggHostBit(plan.d_global_filter_bitmask_or_null, r)) rowGroup[r] = 0u;
-        }
-    } else {
-        int type0 = input.cols[plan.keys[0].col_idx].dtype;
-        bool direct = plan.num_keys == 1 && (type0 == TENZZA_DTYPE_I8 || type0 == TENZZA_DTYPE_U8 || type0 == TENZZA_DTYPE_BOOL);
-        out.executed_variant = direct ? TENZZA_AGG_VARIANT_A1_SMEM_DIRECT : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
-        U32 cap = U32(std::bit_ceil(std::max<size_t>(32u, size_t(rows) * 2u)));
-        U32 mask = cap - 1u;
-        std::vector<U32> ht(cap, 0xffffffffu);
-        for (U32 r = 0; r < rows; ++r) {
-            if (!aggHostBit(plan.d_global_filter_bitmask_or_null, r)) continue;
-            uint64_t h = 14695981039346656037ull;
-            for (U32 k = 0; k < plan.num_keys; ++k) {
-                const auto &kc = input.cols[plan.keys[k].col_idx];
-                bool v = aggHostBit(kc.d_valid_bits, r);
-                if (!v) { h = (h ^ 0x9e3779b97f4a7c15ull) * 1099511628211ull; continue; }
-                if (kc.dtype == TENZZA_DTYPE_VARCHAR) {
-                    auto sv = loadStr(kc, r, v);
-                    if (!v) { h = (h ^ 0x9e3779b97f4a7c15ull) * 1099511628211ull; continue; }
-                    for (unsigned char ch : sv) h = (h ^ ch) * 1099511628211ull;
-                    h = (h ^ sv.size()) * 1099511628211ull;
-                } else {
-                    uint64_t kv = loadNum64(kc, r);
-                    if (kc.dtype == TENZZA_DTYPE_F32 || kc.dtype == TENZZA_DTYPE_F64) kv = f64Ord(kv);
-                    h = (h ^ (kv + 0x9e3779b97f4a7c15ull)) * 1099511628211ull;
-                }
-            }
-            U32 slot = U32(h ^ (h >> 33u)) & mask;
-            while (true) {
-                U32 g = ht[slot];
-                if (g == 0xffffffffu) {
-                    g = U32(repRows.size());
-                    ht[slot] = g;
-                    repRows.push_back(r);
-                    rowGroup[r] = g;
-                    break;
-                }
-                U32 o = repRows[g];
-                bool eq = true;
-                for (U32 k = 0; k < plan.num_keys && eq; ++k) {
-                    const auto &kc = input.cols[plan.keys[k].col_idx];
-                    if (kc.dtype == TENZZA_DTYPE_VARCHAR) {
-                        bool va = false, vb = false;
-                        auto sa = loadStr(kc, r, va), sb = loadStr(kc, o, vb);
-                        if (va != vb || (va && sa != sb)) eq = false;
-                    } else {
-                        bool va = aggHostBit(kc.d_valid_bits, r), vb = aggHostBit(kc.d_valid_bits, o);
-                        if (va != vb) { eq = false; break; }
-                        if (!va) continue;
-                        uint64_t ka = loadNum64(kc, r), kb = loadNum64(kc, o);
-                        if (kc.dtype == TENZZA_DTYPE_F32 || kc.dtype == TENZZA_DTYPE_F64) { ka = f64Ord(ka); kb = f64Ord(kb); }
-                        if (ka != kb) eq = false;
-                    }
-                }
-                if (eq) { rowGroup[r] = g; break; }
-                slot = (slot + 1u) & mask;
-            }
-        }
-    }
-    U32 gCount = U32(repRows.size());
-    out.out_num_groups = gCount;
-    if (gCount > out.capacity_groups) return capacity;
-    if (!gCount) {
-        for (U32 k = 0; out.out_key_cols && k < plan.num_keys; ++k) out.out_key_cols[k].row_count = 0;
-        for (U32 a = 0; a < plan.num_aggs; ++a) out.out_agg_cols[a].row_count = 0;
-        return 0;
-    }
-    if (out.d_rep_row_ids_out) std::memcpy(out.d_rep_row_ids_out, repRows.data(), size_t(gCount) * 4u);
-    for (U32 k = 0; out.out_key_cols && k < plan.num_keys; ++k) {
-        int gr = tenzza_prim_gather(&input.cols[plan.keys[k].col_idx],
-                                    reinterpret_cast<const int32_t *>(repRows.data()), gCount, 0,
-                                    &out.out_key_cols[k], 0);
-        if (gr == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS) return capacity;
-        if (gr) return primitiveStatus(gr);
-    }
-
-    std::vector<std::vector<U32>> groupRows(gCount);
-    for (U32 r = 0; r < rows; ++r) {
-        if (rowGroup[r] < gCount) groupRows[rowGroup[r]].push_back(r);
-    }
-
-    size_t validBytes = ((gCount + 63ull) / 64ull) * 8ull;
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        const auto &spec = plan.aggs[a];
-        Column &dst = out.out_agg_cols[a];
-        if (dst.storage_kind) return invalid;
-        if (dst.d_valid_bits) std::memset(dst.d_valid_bits, 0, validBytes);
-        const Column empty{};
-        const Column &src = spec.agg_op == TENZZA_AGG_OP_COUNT_STAR ? empty : input.cols[spec.value_col_idx];
-        const bool isText = (spec.agg_op != TENZZA_AGG_OP_COUNT_STAR && src.dtype == TENZZA_DTYPE_VARCHAR);
-
-        if (isText && (spec.agg_op == TENZZA_AGG_OP_MIN || spec.agg_op == TENZZA_AGG_OP_MAX ||
-                       spec.agg_op == TENZZA_AGG_OP_FIRST || spec.agg_op == TENZZA_AGG_OP_LAST ||
-                       spec.agg_op == TENZZA_AGG_OP_ANY_VALUE)) {
-            std::vector<int32_t> winners(gCount, -1);
-            for (U32 g = 0; g < gCount; ++g) {
-                int32_t best = -1;
-                std::string_view bestSv;
-                for (U32 r : groupRows[g]) {
-                    if (spec.has_filter_mask && !aggHostBit(spec.d_filter_bitmask_or_null, r)) continue;
-                    bool v = false;
-                    auto sv = loadStr(src, r, v);
-                    if (!v) continue;
-                    if (best < 0) { best = int32_t(r); bestSv = sv; }
-                    else if (spec.agg_op == TENZZA_AGG_OP_MIN) { if (sv < bestSv) { best = int32_t(r); bestSv = sv; } }
-                    else if (spec.agg_op == TENZZA_AGG_OP_MAX) { if (sv > bestSv) { best = int32_t(r); bestSv = sv; } }
-                    else if (spec.agg_op == TENZZA_AGG_OP_LAST) { best = int32_t(r); bestSv = sv; }
-                }
-                if (best < 0 && !dst.d_valid_bits) return invalid;
-                winners[g] = best;
-            }
-            int gr = tenzza_prim_gather(&src, winners.data(), gCount, 1, &dst, 0);
-            if (gr == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS) return capacity;
-            if (gr) return primitiveStatus(gr);
-            continue;
-        }
-        if (!dst.d_data) return invalid;
-        Buffer avgSlot;
-        if (spec.agg_op == TENZZA_AGG_OP_AVG || spec.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
-            if (!avgSlot.allocate(16ull * gCount, out.peak_scratch_bytes)) return allocation;
-        }
-        const bool fp = (src.dtype == TENZZA_DTYPE_F32 || src.dtype == TENZZA_DTYPE_F64);
-        const bool isSigned = (src.dtype >= TENZZA_DTYPE_I8 && src.dtype <= TENZZA_DTYPE_I64);
-        bool anyNull = false;
-        for (U32 g = 0; g < gCount; ++g) {
-            uint64_t cnt = 0;
-            __int128 isum = 0;
-            double dsum = 0.0;
-            uint64_t extU = 0;
-            int64_t extI = 0;
-            uint64_t extOrd = 0;
-            uint64_t bitAcc = (spec.agg_op == TENZZA_AGG_OP_BIT_AND) ? ~0ull : (spec.agg_op == TENZZA_AGG_OP_BOOL_AND ? 1ull : 0ull);
-            if (spec.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) {
-                if (isText) {
-                    if (src.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT && src.dict_is_canonical) {
-                        std::unordered_set<U32> seen;
-                        for (U32 r : groupRows[g]) {
-                            if (spec.has_filter_mask && !aggHostBit(spec.d_filter_bitmask_or_null, r)) continue;
-                            if (!aggHostBit(src.d_valid_bits, r)) continue;
-                            U32 c = src.d_dict_codes[r];
-                            if (c != 0xffffffffu) seen.insert(c);
-                        }
-                        cnt = seen.size();
-                    } else {
-                        std::unordered_set<std::string_view> seen;
-                        for (U32 r : groupRows[g]) {
-                            if (spec.has_filter_mask && !aggHostBit(spec.d_filter_bitmask_or_null, r)) continue;
-                            bool v = false;
-                            auto sv = loadStr(src, r, v);
-                            if (v) seen.insert(sv);
-                        }
-                        cnt = seen.size();
-                    }
-                } else {
-                    std::unordered_set<uint64_t> seen;
-                    for (U32 r : groupRows[g]) {
-                        if (spec.has_filter_mask && !aggHostBit(spec.d_filter_bitmask_or_null, r)) continue;
-                        if (!aggHostBit(src.d_valid_bits, r)) continue;
-                        uint64_t kv = loadNum64(src, r);
-                        if (fp) kv = f64Ord(kv);
-                        seen.insert(kv);
-                    }
-                    cnt = seen.size();
-                }
-                std::memcpy(static_cast<uint8_t *>(dst.d_data) + size_t(g) * 8u, &cnt, 8u);
-                if (dst.d_valid_bits) dst.d_valid_bits[g >> 6u] |= (1ull << (g & 63u));
-                continue;
-            }
-            for (U32 r : groupRows[g]) {
-                if (spec.has_filter_mask && !aggHostBit(spec.d_filter_bitmask_or_null, r)) continue;
-                if (spec.agg_op == TENZZA_AGG_OP_COUNT_STAR) { ++cnt; continue; }
-                if (!aggHostBit(src.d_valid_bits, r)) continue;
-                if (isText && src.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT && src.d_dict_codes[r] == 0xffffffffu) continue;
-                if (spec.agg_op == TENZZA_AGG_OP_COUNT) { ++cnt; continue; }
-                uint64_t v = loadNum64(src, r);
-                if (spec.agg_op == TENZZA_AGG_OP_SUM_I128 || spec.agg_op == TENZZA_AGG_OP_SUM_CHECKED_I128 ||
-                    spec.agg_op == TENZZA_AGG_OP_AVG || spec.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128 ||
-                    spec.agg_op == TENZZA_AGG_OP_SUM_F64) {
-                    if (fp) { double dv; std::memcpy(&dv, &v, 8); dsum += dv; }
-                    else if (isSigned) isum += static_cast<__int128>(int64_t(v));
-                    else isum += static_cast<__int128>(v);
-                } else if (spec.agg_op == TENZZA_AGG_OP_MIN || spec.agg_op == TENZZA_AGG_OP_MAX) {
-                    if (fp) {
-                        uint64_t o = f64Ord(v);
-                        if (!cnt || (spec.agg_op == TENZZA_AGG_OP_MIN ? o < extOrd : o > extOrd)) { extOrd = o; extU = v; }
-                    } else if (isSigned) {
-                        int64_t iv = int64_t(v);
-                        if (!cnt || (spec.agg_op == TENZZA_AGG_OP_MIN ? iv < extI : iv > extI)) { extI = iv; extU = v; }
-                    } else {
-                        if (!cnt || (spec.agg_op == TENZZA_AGG_OP_MIN ? v < extU : v > extU)) extU = v;
-                    }
-                } else if (spec.agg_op == TENZZA_AGG_OP_FIRST || spec.agg_op == TENZZA_AGG_OP_ANY_VALUE) {
-                    if (!cnt) extU = v;
-                } else if (spec.agg_op == TENZZA_AGG_OP_LAST) {
-                    extU = v;
-                } else if (spec.agg_op == TENZZA_AGG_OP_BOOL_AND) {
-                    bitAcc = bitAcc && (v != 0);
-                } else if (spec.agg_op == TENZZA_AGG_OP_BOOL_OR) {
-                    bitAcc = bitAcc || (v != 0);
-                } else if (spec.agg_op == TENZZA_AGG_OP_BIT_AND) {
-                    bitAcc &= v;
-                } else if (spec.agg_op == TENZZA_AGG_OP_BIT_OR) {
-                    bitAcc |= v;
-                } else if (spec.agg_op == TENZZA_AGG_OP_BIT_XOR) {
-                    bitAcc ^= v;
-                }
-                ++cnt;
-            }
-            bool ok = (cnt > 0) || spec.agg_op <= TENZZA_AGG_OP_COUNT;
-            auto *dp = static_cast<uint8_t *>(dst.d_data);
-            if (!ok) {
-                anyNull = true;
-                if (!dst.d_valid_bits) return invalid;
-            } else {
-                if (dst.d_valid_bits) dst.d_valid_bits[g >> 6u] |= (1ull << (g & 63u));
-            }
-            if (spec.agg_op <= TENZZA_AGG_OP_COUNT) {
-                std::memcpy(dp + size_t(g) * 8u, &cnt, 8u);
-            } else if (spec.agg_op == TENZZA_AGG_OP_SUM_I128 || spec.agg_op == TENZZA_AGG_OP_SUM_CHECKED_I128) {
-                TenzzaI128 out128{uint64_t(static_cast<unsigned __int128>(isum)), int64_t(isum >> 64)};
-                std::memcpy(dp + size_t(g) * 16u, &out128, 16u);
-            } else if (spec.agg_op == TENZZA_AGG_OP_SUM_F64) {
-                std::memcpy(dp + size_t(g) * 8u, &dsum, 8u);
-            } else if (spec.agg_op == TENZZA_AGG_OP_AVG || spec.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
-                double sVal = fp ? dsum : static_cast<double>(isum);
-                double avg = cnt ? (sVal / double(cnt)) : 0.0;
-                std::memcpy(dp + size_t(g) * 8u, &avg, 8u);
-                if (avgSlot.ptr) {
-                    auto *st16 = static_cast<uint64_t *>(avgSlot.ptr) + size_t(g) * 2u;
-                    std::memcpy(&st16[0], &sVal, 8u);
-                    st16[1] = cnt;
-                }
-            } else {
-                uint64_t wv = (spec.agg_op >= TENZZA_AGG_OP_BOOL_AND && spec.agg_op <= TENZZA_AGG_OP_BIT_XOR) ? bitAcc : extU;
-                switch (dst.dtype) {
-                    case TENZZA_DTYPE_I8: case TENZZA_DTYPE_U8: case TENZZA_DTYPE_BOOL: dp[g] = uint8_t(wv); break;
-                    case TENZZA_DTYPE_I16: case TENZZA_DTYPE_U16: { uint16_t t = uint16_t(wv); std::memcpy(dp + size_t(g)*2, &t, 2); break; }
-                    case TENZZA_DTYPE_I32: case TENZZA_DTYPE_U32: { uint32_t t = uint32_t(wv); std::memcpy(dp + size_t(g)*4, &t, 4); break; }
-                    case TENZZA_DTYPE_F32: { double dv; std::memcpy(&dv, &wv, 8); float fv = float(dv); std::memcpy(dp + size_t(g)*4, &fv, 4); break; }
-                    default: std::memcpy(dp + size_t(g)*8, &wv, 8); break;
-                }
-            }
-        }
-        if (avgSlot.ptr) avgSlot.ptr = m8::exchangeAverage(dst.d_data, avgSlot.ptr);
-        dst.row_count = gCount;
-        dst.has_nulls = anyNull ? 1u : 0u;
-    }
-    return 0;
-}
-
 int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, TenzzaAggResultDesc &out) {
     int status = validate(input, plan, out);
     if (status) return status;
@@ -1382,13 +1227,18 @@ int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, Tenzza
     out.spill_triggered = out.partitions_processed = 0;
     if (plan.has_limit) return bounded(input, plan, out);
     {
-        int smallRc = tryUmaSmallAgg(input, plan, out);
+        int smallRc = m8::tryUmaSmallAgg(input, plan, out);
         if (smallRc <= 0) return smallRc;
     }
+
     if (plan.num_keys) {
         int fastRc = tryFastSmemGrouped(input, plan, out);
         if (fastRc <= 0) return fastRc;
+        fastRc = m8::tryFastHighCardCompact(input, plan, out);
+        if (fastRc <= 0) return fastRc;
         fastRc = tryFastHighCardGrouped(input, plan, out);
+        if (fastRc <= 0) return fastRc;
+        fastRc = m8::tryFastHashGroupDistinct(input, plan, out);
         if (fastRc <= 0) return fastRc;
     }
     Groups groups;
@@ -1401,11 +1251,11 @@ int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, Tenzza
     }
     U32 rows = U32(input.row_count);
     U32 a0Blocks = !plan.num_keys && rows > 256 ? std::min<U32>(512u, (rows + 1023u) / 1024u) : 0u;
-    Buffer errors, partials;
-    if (!errors.allocate(8, out.peak_scratch_bytes) ||
-        !partials.allocate(a0Blocks * 24ull, out.peak_scratch_bytes)) return allocation;
-    std::memset(errors.ptr, 0, 8);
+    Buffer aggErrors[TENZZA_AGG_MAX_AGGS];
+    Buffer aggPartials[TENZZA_AGG_MAX_AGGS];
     Buffer avgSlots[TENZZA_AGG_MAX_AGGS];
+    struct PendingA0 { U32 index; AggArgs args; };
+    std::vector<PendingA0> pendingA0;
     Buffer rowGroupBuf;
     bool hasAnyDistinct = false;
     for (U32 index = 0; index < plan.num_aggs; ++index) {
@@ -1420,8 +1270,7 @@ int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, Tenzza
     }
     if (hasAnyDistinct && plan.num_keys && rows > 0u) {
         if (!rowGroupBuf.allocate(size_t(rows) * 4ull, out.peak_scratch_bytes)) return allocation;
-        if (m8::hasPendingWork() && !m8::flush()) return launch;
-        std::memset(rowGroupBuf.ptr, 0xff, size_t(rows) * 4ull);
+        if (!m8::fillByte(rowGroupBuf.ptr, 0xffu, size_t(rows) * 4ull)) return launch;
         U32 w = std::bit_ceil(std::clamp(rows / std::max<U32>(1u, groups.count), 1u, 256u));
         AggArgs fargs{rows, groups.count, 0, 0, 0, 0, 0, w};
         if (!m8::dispatch("agg_fill_row_groups", size_t(groups.count) * w,
@@ -1440,6 +1289,15 @@ int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, Tenzza
         U32 workers = std::bit_ceil(std::clamp(rows / std::max<U32>(1u, groups.count), 1u, 256u));
         AggArgs args{rows, groups.count, 0, flags, U32(src.dtype), U32(spec.agg_op), U32(dst.dtype), workers};
         if (spec.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) {
+            if (!m8::specializationsDisabled()) {
+                int l2dRc = m8::tryL2PartitionedCountDistinct(
+                    src, rows, groups.count,
+                    spec.has_filter_mask ? spec.d_filter_bitmask_or_null : nullptr,
+                    plan.d_global_filter_bitmask_or_null,
+                    plan.num_keys ? rowGroupBuf.words() : nullptr, dst);
+                if (l2dRc < 0) return l2dRc;
+                if (l2dRc == 0) continue;
+            }
             const bool isDict = isText && src.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT && src.d_dict_codes != nullptr;
             const bool isCanonDict = isDict && src.dict_is_canonical;
             uint64_t cap64 = std::bit_ceil(std::clamp<uint64_t>(uint64_t(rows) * 2ull, 4096ull, 1ull << 24));
@@ -1465,6 +1323,7 @@ int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, Tenzza
                          plan.d_global_filter_bitmask_or_null, rowGroupBuf.ptr,
                          ht.ptr, gCounts.ptr, ovf.ptr}, &dargs, sizeof(dargs))) return launch;
                 }
+                if (m8::hasPendingWork() && !m8::flush()) return launch;
                 if (*ovf.words() == 0u) { ok = true; break; }
                 uint64_t nextCap = std::bit_ceil(std::max<uint64_t>(cap64 * 2ull, uint64_t(rows) * 2ull));
                 if (nextCap <= cap64 || nextCap > (1ull << 26)) break;
@@ -1504,36 +1363,65 @@ int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, Tenzza
             if (gr) return primitiveStatus(gr);
             continue;
         }
+        if (!aggErrors[index].allocate(8, out.peak_scratch_bytes)) return allocation;
+        std::memset(aggErrors[index].ptr, 0, 8);
         {
             m8::BatchScope batch;
             if (spec.agg_op == TENZZA_AGG_OP_FIRST || spec.agg_op == TENZZA_AGG_OP_LAST ||
                 spec.agg_op == TENZZA_AGG_OP_ANY_VALUE) {
-                if (!m8::dispatch("agg_pick", groups.count,
+                if (!m8::dispatchRW("agg_pick", groups.count,
                     {src.d_data, src.d_valid_bits, spec.has_filter_mask ? spec.d_filter_bitmask_or_null : nullptr,
                      plan.d_global_filter_bitmask_or_null, groups.indices.ptr, groups.ranges.ptr,
-                     dst.d_data, dst.d_valid_bits, errors.ptr}, &args, sizeof(args))) return launch;
+                     dst.d_data, dst.d_valid_bits, aggErrors[index].ptr},
+                    (1u << 6) | (1u << 7) | (1u << 8), &args, sizeof(args))) return launch;
                 dst.row_count = groups.count;
                 dst.has_nulls = dst.d_valid_bits != nullptr;
                 continue;
             }
             if (a0Blocks) {
-                if (!m8::dispatchGroups("agg_reduce_a0_part", a0Blocks, 256,
+                if (!aggPartials[index].allocate(a0Blocks * 24ull, out.peak_scratch_bytes)) return allocation;
+                if (!m8::dispatchGroupsRW("agg_reduce_a0_part", a0Blocks, 256,
                     {src.d_data, src.d_valid_bits, spec.has_filter_mask ? spec.d_filter_bitmask_or_null : nullptr,
-                     plan.d_global_filter_bitmask_or_null, partials.ptr}, &args, sizeof(args))) return launch;
+                     plan.d_global_filter_bitmask_or_null, aggPartials[index].ptr},
+                    (1u << 4), &args, sizeof(args))) return launch;
                 args.flags = flags | 32u;
                 args.groups = 1;
                 args.rows = a0Blocks;
                 args.workers = 256;
+                pendingA0.push_back(PendingA0{index, args});
+                continue;
             }
             size_t threads = size_t(args.groups) * args.workers;
-            if (!m8::dispatch("agg_reduce", (threads + 255) / 256 * 256,
+            if (!m8::dispatchRW("agg_reduce", (threads + 255) / 256 * 256,
                 {src.d_data, src.d_valid_bits, spec.has_filter_mask ? spec.d_filter_bitmask_or_null : nullptr,
-                 plan.d_global_filter_bitmask_or_null, groups.indices.ptr, groups.ranges.ptr, partials.ptr,
-                 dst.d_data, dst.d_valid_bits, errors.ptr, avgSlots[index].ptr}, &args, sizeof(args))) return launch;
+                 plan.d_global_filter_bitmask_or_null, groups.indices.ptr, groups.ranges.ptr, nullptr,
+                 dst.d_data, dst.d_valid_bits, aggErrors[index].ptr, avgSlots[index].ptr},
+                (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10), &args, sizeof(args))) return launch;
         }
     }
-    if (errors.words()[0]) return TENZZA_AGG_ERR_OVERFLOW;
-    if (errors.words()[1]) return invalid;
+    if (!pendingA0.empty()) {
+        m8::BatchScope batch;
+        for (const auto &item : pendingA0) {
+            const auto &spec = plan.aggs[item.index];
+            Column &dst = out.out_agg_cols[item.index];
+            const Column empty{};
+            const Column &src = spec.agg_op == TENZZA_AGG_OP_COUNT_STAR ? empty : input.cols[spec.value_col_idx];
+            size_t threads = size_t(item.args.groups) * item.args.workers;
+            if (!m8::dispatchRW("agg_reduce", (threads + 255) / 256 * 256,
+                {src.d_data, src.d_valid_bits, spec.has_filter_mask ? spec.d_filter_bitmask_or_null : nullptr,
+                 plan.d_global_filter_bitmask_or_null, groups.indices.ptr, groups.ranges.ptr,
+                 aggPartials[item.index].ptr, dst.d_data, dst.d_valid_bits, aggErrors[item.index].ptr,
+                 avgSlots[item.index].ptr},
+                (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10), &item.args, sizeof(item.args))) return launch;
+        }
+    }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
+    for (U32 index = 0; index < plan.num_aggs; ++index) {
+        if (aggErrors[index].ptr) {
+            if (aggErrors[index].words()[0]) return TENZZA_AGG_ERR_OVERFLOW;
+            if (aggErrors[index].words()[1]) return invalid;
+        }
+    }
     for (U32 index = 0; index < plan.num_aggs; ++index) {
         const auto &spec = plan.aggs[index];
         Column &dst = out.out_agg_cols[index];
@@ -1549,242 +1437,12 @@ int evaluate(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, Tenzza
 extern "C" uint32_t tenzza_agg_abi_version(void) { return TENZZA_AGG_ABI_VERSION; }
 
 namespace {
-struct FixedColumn {
-    Buffer data, bits;
-    Column view{};
-    uint64_t bytes = 0;
-    bool pinned = false;
-    uint64_t lastUsed = 0;
-};
-using FixedKey = std::tuple<uint64_t, uint64_t, U32>;
-struct FixedStore {
-    std::mutex mutex;
-    uint64_t lruClock = 0;
-    std::map<FixedKey, std::shared_ptr<FixedColumn>> columns;
-};
-
-FixedStore &fixedStore() {
-    static FixedStore store;
-    return store;
-}
-
-int uploadFixed(TenzzaColKey key, const void *data, int32_t width, const uint8_t *valid,
-                uint64_t rows, int32_t hasNull) try {
-    if (rows != key.row_count || rows > INT32_MAX || (rows && (!data || (hasNull && !valid))) ||
-        (width != 1 && width != 2 && width != 4 && width != 8)) return invalid;
-    auto column = std::make_shared<FixedColumn>();
-    size_t maskBytes = hasNull ? (rows + 63) / 64 * 8 : 0;
-    if (rows * width) {
-        if (m8::allocStore(rows * width, &column->data.ptr) || !column->data.ptr) return allocation;
-        column->bytes += rows * width;
-    }
-    if (maskBytes) {
-        if (m8::allocStore(maskBytes, &column->bits.ptr) || !column->bits.ptr) return allocation;
-        column->bytes += maskBytes;
-    }
-    if (rows) std::memcpy(column->data.ptr, data, rows * width);
-    auto &view = column->view;
-    view.d_data = column->data.ptr;
-    view.row_count = rows;
-    view.dtype = width == 1 ? TENZZA_DTYPE_I8 : width == 2 ? TENZZA_DTYPE_I16 :
-                 width == 4 ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64;
-    if (maskBytes) {
-        view.has_nulls = 1;
-        view.d_valid_bits = static_cast<uint64_t *>(column->bits.ptr);
-        std::memset(column->bits.ptr, 0, maskBytes);
-        for (size_t row = 0; row < rows; ++row)
-            if (valid[row]) view.d_valid_bits[row >> 6] |= uint64_t(1) << (row & 63);
-    }
-    auto &store = fixedStore();
-    std::lock_guard lock(store.mutex);
-    column->lastUsed = ++store.lruClock;
-    store.columns[{key.table_hash, rows, key.col_idx}] = std::move(column);
-    return 0;
-} catch (...) { return allocation; }
-
 struct ResidentArgs {
     int64_t literal;
     U32 rows, dtype, flags, kind, transform, pad;
 };
 struct ResidentState { TenzzaI128 value; U32 count, overflow; };
 static_assert(sizeof(ResidentArgs) == 32 && sizeof(ResidentState) == 24);
-}
-
-namespace m8 {
-std::shared_ptr<void> pinFixed(TenzzaColumnView &view) {
-    auto &store = fixedStore();
-    std::lock_guard lock(store.mutex);
-    auto it = store.columns.find({view.store_table_hash, view.store_table_rows, view.store_col_idx});
-    if (it == store.columns.end()) return {};
-    it->second->lastUsed = ++store.lruClock;
-    auto type = view.dtype;
-    view = it->second->view;
-    view.dtype = type;
-    return it->second;
-}
-
-const TenzzaColumnStoreAPI *residentStore() {
-    static const auto api = [] {
-        TenzzaColumnStoreAPI result{};
-        result.upload_fixed = uploadFixed;
-        result.upload_varchar_flat = m8::uploadVarcharFlat;
-        result.upload_varchar_comp = [](TenzzaColKey, const TenzzaVarcharCompUpload *) -> int {
-            return unsupported;
-        };
-        result.has_col = [](TenzzaColKey key) -> int32_t {
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                if (store.columns.contains({key.table_hash, key.row_count, key.col_idx})) return TENZZA_COL_FIXED;
-            }
-            return m8::varcharHasCol(key);
-        };
-        result.clear_all = [] {
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                store.columns.clear();
-            }
-            m8::varcharClearAll();
-        };
-        result.resident_bytes = [] {
-            uint64_t bytes = 0;
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                for (const auto &entry : store.columns) bytes += entry.second->bytes;
-            }
-            return bytes + m8::varcharResidentBytes();
-        };
-        result.dict_builder_create = m8::dictBuilderCreate;
-        result.dict_builder_push_dict_seg = m8::dictBuilderPushDictSeg;
-        result.dict_builder_push_fsst_seg = m8::dictBuilderPushFsstSeg;
-        result.dict_builder_push_flat_rows = m8::dictBuilderPushFlatRows;
-        result.dict_builder_mark_nulls = m8::dictBuilderMarkNulls;
-        result.dict_builder_finish = m8::dictBuilderFinish;
-        result.dict_builder_destroy = m8::dictBuilderDestroy;
-        result.invalidate_table = [](uint64_t hash, uint64_t *freed) {
-            uint64_t bytes = 0;
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                std::erase_if(store.columns, [&](const auto &entry) {
-                    if (std::get<0>(entry.first) != hash) return false;
-                    bytes += entry.second->bytes;
-                    return true;
-                });
-            }
-            bytes += m8::varcharInvalidateTable(hash);
-            if (freed) *freed = bytes;
-            return 0;
-        };
-        m8::registerStoreEvictor(+[](uint64_t need) -> uint64_t {
-            uint64_t freed = 0;
-            std::vector<std::shared_ptr<FixedColumn>> evictedFixed;
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                std::vector<std::pair<uint64_t, FixedKey>> cands;
-                for (const auto &entry : store.columns) {
-                    if (!entry.second->pinned && entry.second.use_count() == 1) {
-                        cands.emplace_back(entry.second->lastUsed, entry.first);
-                    }
-                }
-                std::sort(cands.begin(), cands.end(),
-                          [](const auto &a, const auto &b) { return a.first < b.first; });
-                for (const auto &c : cands) {
-                    auto it = store.columns.find(c.second);
-                    if (it == store.columns.end() || it->second->pinned || it->second.use_count() != 1) continue;
-                    freed += it->second->bytes;
-                    evictedFixed.push_back(std::move(it->second));
-                    store.columns.erase(it);
-                    if (freed >= need) break;
-                }
-            }
-            evictedFixed.clear();
-            if (freed < need) freed += m8::varcharEvictUnpinned(need - freed);
-            return freed;
-        });
-        result.evict_to_free = [](uint64_t targetBytes, uint64_t *freed) -> int32_t {
-            uint64_t f = 0;
-            if (targetBytes) {
-                std::vector<std::shared_ptr<FixedColumn>> evictedFixed;
-                {
-                    auto &store = fixedStore();
-                    std::lock_guard lock(store.mutex);
-                    std::vector<std::pair<uint64_t, FixedKey>> cands;
-                    for (const auto &entry : store.columns) {
-                        if (!entry.second->pinned && entry.second.use_count() == 1) {
-                            cands.emplace_back(entry.second->lastUsed, entry.first);
-                        }
-                    }
-                    std::sort(cands.begin(), cands.end(),
-                              [](const auto &a, const auto &b) { return a.first < b.first; });
-                    for (const auto &c : cands) {
-                        auto it = store.columns.find(c.second);
-                        if (it == store.columns.end() || it->second->pinned || it->second.use_count() != 1) continue;
-                        f += it->second->bytes;
-                        evictedFixed.push_back(std::move(it->second));
-                        store.columns.erase(it);
-                        if (f >= targetBytes) break;
-                    }
-                }
-                evictedFixed.clear();
-                if (f < targetBytes) f += m8::varcharEvictUnpinned(targetBytes - f);
-            }
-            if (freed) *freed = f;
-            return 0;
-        };
-        result.set_table_pinned = [](uint64_t hash, const uint32_t *colIds, uint32_t numCols,
-                                     int32_t pinned, uint64_t *pinnedOut) {
-            uint64_t bytes = 0;
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                for (auto &entry : store.columns) {
-                    if (std::get<0>(entry.first) != hash) continue;
-                    if (numCols && colIds) {
-                        bool match = false;
-                        for (uint32_t i = 0; i < numCols; ++i)
-                            if (colIds[i] == std::get<2>(entry.first)) { match = true; break; }
-                        if (!match) continue;
-                    }
-                    entry.second->pinned = (pinned != 0);
-                    if (pinned) bytes += entry.second->bytes;
-                }
-            }
-            bytes += m8::varcharSetTablePinned(hash, colIds, numCols, pinned);
-            if (pinnedOut) *pinnedOut = bytes;
-            return 0;
-        };
-        result.pinned_bytes = []() -> uint64_t {
-            uint64_t bytes = 0;
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                for (const auto &entry : store.columns) {
-                    if (entry.second->pinned) bytes += entry.second->bytes;
-                }
-            }
-            return bytes + m8::varcharPinnedBytes();
-        };
-        result.get_storage_stats = [](TenzzaStorageStats *out) {
-            if (!out) return invalid;
-            *out = {};
-            {
-                auto &store = fixedStore();
-                std::lock_guard lock(store.mutex);
-                for (const auto &entry : store.columns) out->resident_bytes += entry.second->bytes;
-            }
-            out->resident_bytes += m8::varcharResidentBytes();
-            out->last_col_layout = TENZZA_COL_FIXED;
-            return 0;
-        };
-        result.warmup_runtime = []() -> int { return tenzza_warmup_runtime(); };
-        return result;
-    }();
-    return &api;
-}
 }
 
 extern "C" int32_t tenzza_agg_res_fixed_multi(
@@ -1797,31 +1455,24 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
         (!nk && !na) || (nf && !filters) || (nk && (!keys || !outKeys || !nulls)) ||
         (na && (!aggs || !lo || !counts))) return invalid;
     *numGroups = 0;
-    std::shared_ptr<FixedColumn> predicates[8], dimensions[2], measures[8];
-    {
-        auto &store = fixedStore();
-        std::lock_guard lock(store.mutex);
-        auto find = [&](U32 index) -> std::shared_ptr<FixedColumn> {
-            auto entry = store.columns.find({hash, rows, index});
-            return entry == store.columns.end() ? nullptr : entry->second;
-        };
-        for (int idx = 0; idx < nf; ++idx) {
-            predicates[idx] = find(filters[idx].col_id);
-            if (!predicates[idx] || U32(filters[idx].pred_op) > 7) return invalid;
-        }
-        for (int idx = 0; idx < nk; ++idx) {
-            dimensions[idx] = find(keys[idx].col_id);
-            if (!dimensions[idx] || U32(keys[idx].transform) > 11) return invalid;
-        }
-        for (int idx = 0; idx < na; ++idx) {
-            const auto &spec = aggs[idx];
-            if (spec.kind == TENZZA_MA_AGG_COUNT_STAR) continue;
-            measures[idx] = find(spec.col_id);
-            if (!measures[idx] || U32(spec.kind) > 7 ||
-                (spec.kind == TENZZA_MA_AGG_SUM_COND_COUNT && U32(spec.aux_op) > 7) ||
-                ((spec.kind == TENZZA_MA_AGG_MIN_I64 || spec.kind == TENZZA_MA_AGG_MAX_I64) &&
-                 U32(spec.aux_op) > 11)) return invalid;
-        }
+    std::shared_ptr<void> predPins[8], dimPins[2], measPins[8];
+    Column predViews[8]{}, dimViews[2]{}, measViews[8]{};
+    for (int idx = 0; idx < nf; ++idx) {
+        predPins[idx] = m8::pinFixedByKey(hash, rows, filters[idx].col_id, predViews[idx]);
+        if (!predPins[idx] || U32(filters[idx].pred_op) > 7) return invalid;
+    }
+    for (int idx = 0; idx < nk; ++idx) {
+        dimPins[idx] = m8::pinFixedByKey(hash, rows, keys[idx].col_id, dimViews[idx]);
+        if (!dimPins[idx] || U32(keys[idx].transform) > 11) return invalid;
+    }
+    for (int idx = 0; idx < na; ++idx) {
+        const auto &spec = aggs[idx];
+        if (spec.kind == TENZZA_MA_AGG_COUNT_STAR) continue;
+        measPins[idx] = m8::pinFixedByKey(hash, rows, spec.col_id, measViews[idx]);
+        if (!measPins[idx] || U32(spec.kind) > 7 ||
+            (spec.kind == TENZZA_MA_AGG_SUM_COND_COUNT && U32(spec.aux_op) > 7) ||
+            ((spec.kind == TENZZA_MA_AGG_MIN_I64 || spec.kind == TENZZA_MA_AGG_MAX_I64) &&
+             U32(spec.aux_op) > 11)) return invalid;
     }
     TenzzaAggResultDesc result{};
     result.capacity_groups = stride;
@@ -1832,7 +1483,7 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
         if (!mask.allocate(bytes, scratch)) return allocation;
         std::memset(mask.ptr, 0xff, bytes);
         for (int idx = 0; idx < nf; ++idx) {
-            const auto &src = predicates[idx]->view;
+            const auto &src = predViews[idx];
             ResidentArgs args{filters[idx].val, U32(rows), U32(src.dtype), U32(src.d_valid_bits != nullptr),
                               U32(filters[idx].pred_op), 0, 0};
             if (!m8::dispatch("agg_res_filter", (rows + 31) / 32,
@@ -1842,12 +1493,12 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
     Column columns[2]{};
     TenzzaAggKeySpec keySpecs[2]{};
     for (int idx = 0; idx < nk; ++idx) {
-        const auto &src = dimensions[idx]->view;
+        const auto &src = dimViews[idx];
         ResidentArgs args{keys[idx].cmp_val, U32(rows), U32(src.dtype), U32(src.d_valid_bits != nullptr),
                           0, U32(keys[idx].transform), 0};
         if (!keyData[idx].allocate(rows * 8, scratch)) return allocation;
-        if (rows && !m8::dispatch("agg_res_key", rows, {src.d_data, src.d_valid_bits, keyData[idx].ptr},
-                                  &args, sizeof(args))) return launch;
+        if (rows && !m8::dispatchRW("agg_res_key", rows, {src.d_data, src.d_valid_bits, keyData[idx].ptr},
+                                    (1u << 2), &args, sizeof(args))) return launch;
         columns[idx] = src;
         columns[idx].dtype = TENZZA_DTYPE_I64;
         columns[idx].d_data = keyData[idx].ptr;
@@ -1862,6 +1513,7 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
     int status = groups.build(input, plan, result);
     if (status == capacity) return -2;
     if (status || !groups.count) return status;
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
     for (int idx = 0; idx < nk; ++idx) {
         const auto *bits = columns[idx].d_valid_bits;
         for (U32 group = 0; group < groups.count; ++group) {
@@ -1874,12 +1526,12 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
     if (na && !states.allocate(groups.count * sizeof(ResidentState), scratch)) return allocation;
     for (int idx = 0; idx < na; ++idx) {
         const auto &spec = aggs[idx];
-        Column src = measures[idx] ? measures[idx]->view : Column{};
+        Column src = measPins[idx] ? measViews[idx] : Column{};
         U32 flags = U32(src.d_valid_bits != nullptr) | (mask.ptr ? 4u : 0u) | (nk ? 8u : 0u);
         ResidentArgs args{spec.aux_val, U32(rows), U32(src.dtype), flags, U32(spec.kind), U32(spec.aux_op), 0};
         if (rows && spec.kind == TENZZA_MA_AGG_COUNT_DISTINCT_I64) {
             if (!owners.ptr && !owners.allocate(rows * 8, scratch)) return allocation;
-            std::memset(owners.ptr, 0, rows * 8);
+            if (!m8::fillZero(owners.ptr, rows * 8)) return launch;
         }
         if (!nk && rows > 256 && spec.kind != TENZZA_MA_AGG_COUNT_DISTINCT_I64) {
             U32 blocks = std::min<U32>(512u, U32((rows + 1023) / 1024));
@@ -1887,6 +1539,7 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
             if (!partials.allocate(blocks * sizeof(ResidentState), scratch)) return allocation;
             if (!m8::dispatchGroups("agg_res_reduce_a0", blocks, 256,
                     {src.d_data, src.d_valid_bits, mask.ptr, partials.ptr}, &args, sizeof(args))) return launch;
+            if (m8::hasPendingWork() && !m8::flush()) return launch;
             ResidentState acc{{0, 0}, 0, 0};
             const auto *parts = static_cast<const ResidentState *>(partials.ptr);
             for (U32 b = 0; b < blocks; ++b) {
@@ -1913,6 +1566,7 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
         } else {
             if (!m8::dispatch("agg_res_reduce", groups.count, {src.d_data, src.d_valid_bits, mask.ptr,
                               groups.indices.ptr, groups.ranges.ptr, owners.ptr, states.ptr}, &args, sizeof(args))) return launch;
+            if (m8::hasPendingWork() && !m8::flush()) return launch;
             for (U32 group = 0; group < groups.count; ++group) {
                 const auto &state = static_cast<const ResidentState *>(states.ptr)[group];
                 size_t dest = size_t(idx) * stride + group;
@@ -1926,15 +1580,64 @@ extern "C" int32_t tenzza_agg_res_fixed_multi(
     return 0;
 } catch (...) { return allocation; }
 
+static int32_t evalAggBasic(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
+                            TenzzaAggResultDesc *out, int32_t device);
+
 extern "C" int32_t tenzza_agg_eval(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                                    TenzzaAggResultDesc *out, int32_t device) {
+    int32_t rc = evalAggBasic(input, plan, out, device);
+    if (rc == unsupported && input && plan && out && !device && plan->aggs && plan->num_aggs > 0u &&
+        plan->num_aggs <= TENZZA_AGG_MAX_AGGS) {
+        bool canExtNoSpec = true;
+        for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+            const int32_t op = plan->aggs[a].agg_op;
+            if (plan->aggs[a].val_transform != 0u ||
+                op == TENZZA_AGG_OP_ARG_MIN || op == TENZZA_AGG_OP_ARG_MAX ||
+                op == TENZZA_AGG_OP_ARG_MIN_NULL || op == TENZZA_AGG_OP_ARG_MAX_NULL ||
+                op == TENZZA_AGG_OP_QUANTILE_CONT || op == TENZZA_AGG_OP_QUANTILE_DISC ||
+                op == TENZZA_AGG_OP_CORR || op == TENZZA_AGG_OP_COVAR_POP ||
+                op == TENZZA_AGG_OP_COVAR_SAMP) {
+                canExtNoSpec = false;
+                break;
+            }
+        }
+        if (canExtNoSpec) return m8::evalAggExt(input, plan, nullptr, out, device);
+    }
+    return rc;
+}
+
+static int32_t evalAggBasic(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
+                            TenzzaAggResultDesc *out, int32_t device) {
     if (!input || !plan || !out || device) return invalid;
     return tenzza_agg_eval_fused(input, plan, nullptr, out, device);
 }
 
 extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
-                                       const TenzzaAggExtSpec *, TenzzaAggResultDesc *out, int32_t device) {
-    return tenzza_agg_eval(input, plan, out, device);
+                                       const TenzzaAggExtSpec *extSpecs, TenzzaAggResultDesc *out, int32_t device) {
+    if (!input || !plan || !out || device) return invalid;
+    bool needsExt = false;
+    if (plan->aggs && plan->num_aggs <= TENZZA_AGG_MAX_AGGS) {
+        for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+            const int32_t op = plan->aggs[a].agg_op;
+            if (!((op >= TENZZA_AGG_OP_COUNT_STAR && op <= TENZZA_AGG_OP_COUNT_DISTINCT) ||
+                  (op >= TENZZA_AGG_OP_BOOL_AND && op <= TENZZA_AGG_OP_BIT_XOR) ||
+                  (op >= TENZZA_AGG_OP_FIRST && op <= TENZZA_AGG_OP_LAST) ||
+                  op == TENZZA_AGG_OP_AVG_CHECKED_I128 || op == TENZZA_AGG_OP_SUM_CHECKED_I128)) {
+                needsExt = true;
+                break;
+            }
+        }
+    }
+    if (needsExt) return m8::evalAggExt(input, plan, extSpecs, out, device);
+    int32_t rc = tenzza_agg_eval(input, plan, out, device);
+    bool hasValTransform = false;
+    if (plan->aggs && plan->num_aggs <= TENZZA_AGG_MAX_AGGS) {
+        for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+            if (plan->aggs[a].val_transform != 0u) { hasValTransform = true; break; }
+        }
+    }
+    if (rc == unsupported && !hasValTransform) return m8::evalAggExt(input, plan, extSpecs, out, device);
+    return rc;
 }
 
 extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
@@ -2001,11 +1704,15 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
                 U32 elemW = (col.dtype >= 0 && col.dtype <= TENZZA_DTYPE_I128) ? kElemW[col.dtype] : 0;
                 if (!elemW) return unsupported;
                 matBufs.emplace_back(); auto &bData = matBufs.back();
-                matBufs.emplace_back(); auto &bValid = matBufs.back();
-                if (!bData.allocate(std::max<uint64_t>(1, n) * elemW, matScratch) ||
-                    !bValid.allocate(((n + 63) / 64) * 8ull, matScratch)) return allocation;
+                if (!bData.allocate(std::max<uint64_t>(1, n) * elemW, matScratch)) return allocation;
                 flatCol.d_data = bData.ptr;
-                flatCol.d_valid_bits = static_cast<uint64_t *>(bValid.ptr);
+                if (gatherSrc.d_valid_bits || gatherAllowNull) {
+                    matBufs.emplace_back(); auto &bValid = matBufs.back();
+                    if (!bValid.allocate(((n + 63) / 64) * 8ull, matScratch)) return allocation;
+                    flatCol.d_valid_bits = static_cast<uint64_t *>(bValid.ptr);
+                } else {
+                    flatCol.d_valid_bits = nullptr;
+                }
                 int gr = tenzza_prim_gather(&gatherSrc, gatherIds, n, gatherAllowNull, &flatCol, 0);
                 if (gr) return primitiveStatus(gr);
             }
@@ -2037,19 +1744,26 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
     }
     table.cols = columns.data();
     table.num_cols = U32(columns.size());
+    if (!fusion && !work.has_limit && table.row_count <= 16384ull) {
+        int smallRc = m8::tryUmaSmallAgg(table, work, *out);
+        if (smallRc <= 0) return smallRc;
+    }
     const bool disableSpec = aggSpecializationsDisabled(work, fusion);
     if (!disableSpec && !work.num_keys) {
         int jrc = m8::jitEvalFusedAggUngrouped(table, work, fusion, nullptr, 0u, *out);
         if (jrc <= 0) return jrc;
     } else if (!disableSpec && work.num_keys <= 4u && !work.has_limit) {
         bool anySub = false;
+        bool anyKeyExpr = false;
         for (U32 k = 0; k < work.num_keys; ++k) {
-            if (work.keys[k].col_idx < isCanonDictKey.size() && isCanonDictKey[work.keys[k].col_idx]) anySub = true;
+            bool isExprK = work.keys[k].is_expr || (fusion && fusion->key_progs_or_null && fusion->key_progs_or_null[k] != nullptr);
+            if (isExprK) anyKeyExpr = true;
+            else if (work.keys[k].col_idx < isCanonDictKey.size() && isCanonDictKey[work.keys[k].col_idx]) anySub = true;
         }
         if (!anySub || !out->out_key_cols) {
             int jrc = m8::jitEvalFusedAggGrouped(table, work, fusion, nullptr, 0u, *out);
             if (jrc <= 0) return jrc;
-        } else {
+        } else if (!anyKeyExpr) {
             TenzzaAggResultDesc subOut = *out;
             Buffer repsTmp;
             uint64_t jScratch = 0;
@@ -2082,6 +1796,213 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
     Buffer values[TENZZA_AGG_MAX_KEYS + TENZZA_AGG_MAX_AGGS + 1];
     Buffer validity[TENZZA_AGG_MAX_KEYS + TENZZA_AGG_MAX_AGGS + 1];
     uint64_t scratch = 0;
+    Buffer mask;
+    if (fusion && fusion->filter_prog_or_null) {
+        if (fusion->filter_prog_or_null->output_dtype != TENZZA_DTYPE_BOOL) return invalid;
+        U32 rows = U32(table.row_count), words = (rows + 63) / 64;
+        if (!mask.allocate(std::max<size_t>(8u, words * 8ull), scratch)) return allocation;
+        if (rows) {
+            const Column *fSrc = fusion->filter_cols_or_null ? fusion->filter_cols_or_null : input->cols;
+            const U32 fCnt = fusion->filter_cols_or_null ? fusion->num_filter_cols : input->num_cols;
+            int brc = tenzza_expr_eval_bitmask_sip(fusion->filter_prog_or_null, fSrc, fCnt, rows,
+                                                   work.d_global_filter_bitmask_or_null, nullptr, 0u,
+                                                   static_cast<uint64_t *>(mask.ptr), nullptr, device);
+            if (brc != TENZZA_EXPR_OK) {
+                return brc == TENZZA_EXPR_ERR_UNSUPPORTED ? unsupported : launch;
+            }
+        }
+        work.d_global_filter_bitmask_or_null = static_cast<uint64_t *>(mask.ptr);
+    }
+    // Compact low-selectivity global filter bitmask BEFORE materializing agg/key expressions!
+    // Avoids allocating & evaluating 960 MB temp arrays over 60M rows when only 3.8% survive (e.g. TPC-H Q15!).
+    std::deque<Buffer> compactBufs;
+    std::vector<Column> compactAggColsStore;
+    std::vector<const Column *> compactAggColPtrs;
+    std::vector<U32> compactAggColCnts;
+    TenzzaAggFusedExprInput compactFusion{};
+    if (work.d_global_filter_bitmask_or_null && table.row_count >= 524288ull && !out->d_rep_row_ids_out) {
+        bool anyAggExpr = false;
+        bool canCompact = true;
+        for (U32 k = 0u; k < work.num_keys; ++k) {
+            if (work.keys[k].is_expr || (fusion && fusion->key_progs_or_null && fusion->key_progs_or_null[k])) {
+                canCompact = false;
+            }
+        }
+        for (U32 a = 0u; a < work.num_aggs; ++a) {
+            const auto &ag = plan->aggs[a];
+            if (ag.has_filter_mask) { canCompact = false; break; }
+            auto prog = (fusion && fusion->agg_progs_or_null) ? fusion->agg_progs_or_null[a] : nullptr;
+            if (prog || ag.has_expr_input) anyAggExpr = true;
+        }
+        if (anyAggExpr && canCompact) {
+            if (m8::isPtrPending(work.d_global_filter_bitmask_or_null) && !m8::flush()) return launch;
+            const uint64_t rows = table.row_count;
+            const auto *gm = work.d_global_filter_bitmask_or_null;
+            const size_t fullW = size_t(rows >> 6u);
+            uint64_t effRows = 0ull;
+            for (size_t w = 0u; w < fullW; ++w) effRows += uint64_t(__builtin_popcountll(gm[w]));
+            if (rows & 63ull) effRows += uint64_t(__builtin_popcountll(gm[fullW] & ((1ull << (rows & 63ull)) - 1ull)));
+            if (effRows == 0ull) {
+                out->out_num_groups = 0ull;
+                out->executed_variant = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+                if (work.has_limit && work.num_keys > 0u) {
+                    if (work.order_by_agg_idx == UINT32_MAX &&
+                        (work.variant_hint == TENZZA_AGG_VARIANT_AUTO ||
+                         work.variant_hint == TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT)) {
+                        out->executed_variant = TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT;
+                    } else if (work.order_by_agg_idx != UINT32_MAX &&
+                               (work.variant_hint == TENZZA_AGG_VARIANT_AUTO ||
+                                work.variant_hint == TENZZA_AGG_VARIANT_A7_BLOOM_TOPK)) {
+                        out->executed_variant = TENZZA_AGG_VARIANT_A7_BLOOM_TOPK;
+                    }
+                }
+                for (U32 k = 0u; out->out_key_cols && k < work.num_keys; ++k) out->out_key_cols[k].row_count = 0ull;
+                for (U32 a = 0u; a < work.num_aggs; ++a) out->out_agg_cols[a].row_count = 0ull;
+                return 0;
+            }
+            if (effRows * 4ull <= rows) {
+                Buffer rowIdsBuf;
+                if (!rowIdsBuf.allocate(size_t(effRows) * 4u, scratch)) return allocation;
+                auto *ridsW = static_cast<int32_t *>(rowIdsBuf.ptr);
+                uint64_t outCnt = 0ull;
+                const size_t totalW = size_t((rows + 63ull) >> 6u);
+                for (size_t w = 0u; w < totalW; ++w) {
+                    uint64_t bits = gm[w];
+                    if (w == fullW && (rows & 63ull)) bits &= ((1ull << (rows & 63ull)) - 1ull);
+                    const uint32_t baseR = uint32_t(w << 6u);
+                    while (bits) {
+                        ridsW[outCnt++] = int32_t(baseR + uint32_t(__builtin_ctzll(bits)));
+                        bits &= (bits - 1ull);
+                    }
+                }
+                if (outCnt == effRows) {
+                    const auto *rids = static_cast<const int32_t *>(rowIdsBuf.ptr);
+                    auto gatherOne = [&](const Column &orig, Column &dst) -> bool {
+                        Column src = orig;
+                        if (src.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && !src.d_indexed_row_ids) {
+                            auto p = m8::pinFixed(src);
+                            if (!p) return false;
+                            pins.push_back(std::move(p));
+                        }
+                        if (src.storage_kind != TENZZA_STORAGE_FLAT || src.d_indexed_row_ids ||
+                            src.dtype == TENZZA_DTYPE_VARCHAR) {
+                            return false;
+                        }
+                        static constexpr U32 kEw[] = {1,2,4,8,1,2,4,8,4,8,1,0,16};
+                        size_t ew = (src.dtype >= 0 && src.dtype <= TENZZA_DTYPE_I128) ? kEw[src.dtype] : 0u;
+                        if (!ew) return false;
+                        compactBufs.emplace_back();
+                        auto &db = compactBufs.back();
+                        if (!db.allocate(size_t(effRows) * ew, scratch)) return false;
+                        dst = {};
+                        dst.dtype = src.dtype;
+                        dst.storage_kind = TENZZA_STORAGE_FLAT;
+                        dst.row_count = effRows;
+                        dst.byte_count = effRows * ew;
+                        dst.d_data = db.ptr;
+                        if (src.d_valid_bits) {
+                            compactBufs.emplace_back();
+                            auto &vb = compactBufs.back();
+                            if (!vb.allocate(((size_t(effRows) + 63u) / 64u) * 8u, scratch)) return false;
+                            dst.d_valid_bits = static_cast<uint64_t *>(vb.ptr);
+                        }
+                        return tenzza_prim_gather(&src, rids, effRows, 0, &dst, device) == 0;
+                    };
+                    bool gOk = true;
+                    std::vector<Column> newCols(columns.size());
+                    std::vector<bool> gathered(columns.size(), false);
+                    for (U32 k = 0u; k < work.num_keys && gOk; ++k) {
+                        U32 ci = plan->keys[k].col_idx;
+                        if (ci < columns.size() && !gathered[ci]) {
+                            gOk = gatherOne(columns[ci], newCols[ci]);
+                            gathered[ci] = true;
+                        }
+                    }
+                    for (U32 a = 0u; a < work.num_aggs && gOk; ++a) {
+                        const auto &ag = plan->aggs[a];
+                        auto prog = (fusion && fusion->agg_progs_or_null) ? fusion->agg_progs_or_null[a] : nullptr;
+                        if (!prog && !ag.has_expr_input && ag.agg_op != TENZZA_AGG_OP_COUNT_STAR &&
+                            ag.value_col_idx < columns.size() && !gathered[ag.value_col_idx]) {
+                            gOk = gatherOne(columns[ag.value_col_idx], newCols[ag.value_col_idx]);
+                            gathered[ag.value_col_idx] = true;
+                        }
+                    }
+                    if (gOk && fusion && fusion->agg_progs_or_null) {
+                        compactFusion = *fusion;
+                        compactFusion.filter_prog_or_null = nullptr;
+                        compactAggColPtrs.assign(work.num_aggs, nullptr);
+                        compactAggColCnts.assign(work.num_aggs, 0u);
+                        std::vector<size_t> starts(work.num_aggs, 0u);
+                        for (U32 a = 0u; a < work.num_aggs && gOk; ++a) {
+                            auto prog = fusion->agg_progs_or_null[a];
+                            if (!prog) continue;
+                            const Column *eSrc = (fusion->agg_prog_cols_or_null && fusion->agg_prog_cols_or_null[a])
+                                                     ? fusion->agg_prog_cols_or_null[a]
+                                                     : input->cols;
+                            const U32 eCnt = (fusion->agg_prog_cols_or_null && fusion->agg_prog_cols_or_null[a] &&
+                                              fusion->agg_prog_num_cols_or_null)
+                                                 ? fusion->agg_prog_num_cols_or_null[a]
+                                                 : input->num_cols;
+                            starts[a] = compactAggColsStore.size();
+                            compactAggColCnts[a] = eCnt;
+                            for (U32 c = 0u; c < eCnt && gOk; ++c) {
+                                bool used = false;
+                                for (U32 pc = 0u; pc < prog->num_instructions; ++pc) {
+                                    if (prog->instructions[pc].opcode == TENZZA_EOP_COLUMN &&
+                                        prog->instructions[pc].src0_reg == c) { used = true; break; }
+                                }
+                                Column gc{};
+                                if (used) gOk = gatherOne(eSrc[c], gc);
+                                compactAggColsStore.push_back(gc);
+                            }
+                        }
+                        if (gOk) {
+                            for (U32 a = 0u; a < work.num_aggs; ++a) {
+                                if (compactAggColCnts[a]) {
+                                    compactAggColPtrs[a] = compactAggColsStore.data() + starts[a];
+                                }
+                            }
+                            compactFusion.agg_prog_cols_or_null = compactAggColPtrs.data();
+                            compactFusion.agg_prog_num_cols_or_null = compactAggColCnts.data();
+                        }
+                    } else if (gOk) {
+                        for (U32 a = 0u; a < work.num_aggs && gOk; ++a) {
+                            const auto &ag = plan->aggs[a];
+                            if (!ag.has_expr_input || !ag.expr_input_or_null) continue;
+                            for (U32 pc = 0u; pc < ag.expr_input_or_null->num_instructions && gOk; ++pc) {
+                                if (ag.expr_input_or_null->instructions[pc].opcode == TENZZA_EOP_COLUMN) {
+                                    U32 ci = ag.expr_input_or_null->instructions[pc].src0_reg;
+                                    if (ci < columns.size() && !gathered[ci]) {
+                                        gOk = gatherOne(columns[ci], newCols[ci]);
+                                        gathered[ci] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (gOk) {
+                        for (size_t c = 0u; c < columns.size(); ++c) {
+                            if (gathered[c]) columns[c] = newCols[c];
+                        }
+                        table.row_count = effRows;
+                        table.cols = columns.data();
+                        work.d_global_filter_bitmask_or_null = nullptr;
+                        if (fusion && fusion->agg_progs_or_null) fusion = &compactFusion;
+                    }
+                }
+            }
+        }
+    }
+    if (!disableSpec && work.num_keys >= 1u && work.num_keys <= 3u && table.row_count >= 65536ull) {
+        bool anyKE = false;
+        for (U32 k = 0; k < work.num_keys; ++k) {
+            if (work.keys[k].is_expr || (fusion && fusion->key_progs_or_null && fusion->key_progs_or_null[k])) anyKE = true;
+        }
+        if (anyKE) {
+            int l2fRc = m8::tryL2RadixFusedAgg(table, work, fusion, *out);
+            if (l2fRc <= 0) return l2fRc;
+        }
+    }
     auto materialize = [&](const TenzzaExprProgramDesc *prog, const Column *src, U32 count, U32 &index) -> int {
         if (!prog || !numeric(prog->output_dtype)) return unsupported;
         size_t slot = columns.size() - input->num_cols;
@@ -2093,27 +2014,36 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
         result.d_data = values[slot].ptr;
         result.d_valid_bits = static_cast<uint64_t *>(validity[slot].ptr);
         if (table.row_count) {
-            int rc = tenzza_expr_eval_vm(prog, src ? src : input->cols, src ? count : input->num_cols,
-                                         nullptr, 0, &result, device);
+            const Column *eSrc = src ? src : table.cols;
+            const U32 eCnt = src ? count : table.num_cols;
+            int rc = (m8::specializationsDisabled(prog) ||
+                      (table.row_count <= 16384ull && !m8::shaderValidationEnabled()))
+                         ? 1
+                         : m8::jitEvalExpr(prog, eSrc, eCnt, nullptr, 0u,
+                                           work.d_global_filter_bitmask_or_null, &result);
+            if (rc > 0) {
+                rc = tenzza_expr_eval_vm(prog, eSrc, eCnt, nullptr, 0, &result, device);
+            }
             if (rc) return rc == TENZZA_EXPR_ERR_UNSUPPORTED ? unsupported : launch;
+        }
+        if (table.row_count && result.d_valid_bits) {
+            if (m8::isPtrPending(result.d_valid_bits) && !m8::flush()) return launch;
+            const size_t fullW = size_t(table.row_count >> 6u);
+            const auto *vb = result.d_valid_bits;
+            bool allValid = true;
+            for (size_t w = 0u; w < fullW; ++w) {
+                if (vb[w] != ~0ull) { allValid = false; break; }
+            }
+            if (allValid && (table.row_count & 63ull)) {
+                const uint64_t tailMask = (1ull << (table.row_count & 63ull)) - 1ull;
+                if ((vb[fullW] & tailMask) != tailMask) allValid = false;
+            }
+            if (allValid) result.d_valid_bits = nullptr;
         }
         index = U32(columns.size());
         columns.push_back(result);
         return 0;
     };
-    Buffer mask;
-    if (fusion && fusion->filter_prog_or_null) {
-        if (fusion->filter_prog_or_null->output_dtype != TENZZA_DTYPE_BOOL) return invalid;
-        U32 index = 0;
-        int rc = materialize(fusion->filter_prog_or_null, fusion->filter_cols_or_null, fusion->num_filter_cols, index);
-        if (rc) return rc;
-        U32 rows = U32(table.row_count), words = (rows + 63) / 64;
-        if (!mask.allocate(words * 8ull, scratch)) return allocation;
-        U32 config[] = {rows, U32(work.d_global_filter_bitmask_or_null != nullptr)};
-        if (words && !m8::dispatch("agg_filter_words", words, {columns[index].d_data, columns[index].d_valid_bits,
-            work.d_global_filter_bitmask_or_null, mask.ptr}, config, sizeof(config))) return launch;
-        work.d_global_filter_bitmask_or_null = static_cast<uint64_t *>(mask.ptr);
-    }
     for (U32 idx = 0; idx < work.num_keys; ++idx) {
         auto &key = keys[idx];
         key = plan->keys[idx];
@@ -2147,9 +2077,26 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
         if (work.keys[k].col_idx < isCanonDictKey.size() && isCanonDictKey[work.keys[k].col_idx])
             hasSubstitutedDictKey = true;
     }
+    auto applyLimitVariant = [&](TenzzaAggResultDesc &res) {
+        if (work.has_limit && work.num_keys > 0u) {
+            const bool hasOrderBy = (work.order_by_agg_idx != UINT32_MAX);
+            if (!hasOrderBy &&
+                (work.variant_hint == TENZZA_AGG_VARIANT_AUTO ||
+                 work.variant_hint == TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT)) {
+                res.executed_variant = TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT;
+            } else if (hasOrderBy &&
+                       (work.variant_hint == TENZZA_AGG_VARIANT_AUTO ||
+                        work.variant_hint == TENZZA_AGG_VARIANT_A7_BLOOM_TOPK)) {
+                res.executed_variant = TENZZA_AGG_VARIANT_A7_BLOOM_TOPK;
+            }
+        }
+    };
     if (!hasSubstitutedDictKey || !out->out_key_cols) {
         int status = evaluate(table, work, *out);
-        if (!status) out->peak_scratch_bytes += scratch;
+        if (!status) {
+            applyLimitVariant(*out);
+            out->peak_scratch_bytes += scratch;
+        }
         return status;
     }
     TenzzaAggResultDesc subOut = *out;
@@ -2161,6 +2108,7 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
     subOut.out_key_cols = nullptr;
     int status = evaluate(table, work, subOut);
     if (status) return status;
+    applyLimitVariant(subOut);
     out->out_num_groups = subOut.out_num_groups;
     out->executed_variant = subOut.executed_variant;
     out->peak_scratch_bytes = subOut.peak_scratch_bytes + scratch;
@@ -2190,24 +2138,26 @@ extern "C" int32_t tenzza_agg_eval_fused_sip(const TenzzaTableDesc *input,
         (plan->num_keys && !plan->keys) || (plan->num_aggs && !plan->aggs)) {
         return invalid;
     }
-    const bool hasSip = sip_bloom_or_null && sip_bloom_or_null->d_bloom_words &&
-                        sip_bloom_or_null->num_blocks > 0u;
-    if (!hasSip) {
+    if (!sip_bloom_or_null) {
         return tenzza_agg_eval_fused(input, plan, fusion, out, device);
     }
     if (sip_key_col_idx >= input->num_cols) return invalid;
+    const bool emptyBuildSip = (sip_bloom_or_null->build_row_count == 0ull);
+    if (!emptyBuildSip && (!sip_bloom_or_null->d_bloom_words || sip_bloom_or_null->num_blocks == 0u)) {
+        return invalid;
+    }
 
     const bool disableSpec = aggSpecializationsDisabled(*plan, fusion);
-    // Fast path: single-pass Metal 4 JIT with inline SIP Bloom probe
-    if (!disableSpec && !plan->num_keys) {
+    // Fast path: single-pass Metal 4 JIT with inline SIP Bloom probe (non-empty build)
+    if (!emptyBuildSip && !disableSpec && !plan->num_keys) {
         int jrc = m8::jitEvalFusedAggUngrouped(*input, *plan, fusion, sip_bloom_or_null, sip_key_col_idx, *out);
         if (jrc <= 0) return jrc;
-    } else if (!disableSpec && plan->num_keys <= 4u && !plan->has_limit) {
+    } else if (!emptyBuildSip && !disableSpec && plan->num_keys <= 4u && !plan->has_limit) {
         int jrc = m8::jitEvalFusedAggGrouped(*input, *plan, fusion, sip_bloom_or_null, sip_key_col_idx, *out);
         if (jrc <= 0) return jrc;
     }
 
-    // General fallback: materialize SIP Bloom bitmask and intersect with plan global filter bitmask
+    // General fallback: materialize SIP Bloom bitmask (or all-zero for empty build) and intersect with global filter
     const uint64_t rows = input->row_count;
     if (!rows) return tenzza_agg_eval_fused(input, plan, fusion, out, device);
     const size_t maskBytes = ((rows + 63ull) / 64ull) * 8ull;
@@ -2220,6 +2170,7 @@ extern "C" int32_t tenzza_agg_eval_fused_sip(const TenzzaTableDesc *input,
     int brc = tenzza_join_bloom_probe_bitmask(sip_bloom_or_null, input, &ks, 1u,
                                               plan->d_global_filter_bitmask_or_null,
                                               static_cast<uint64_t *>(sipMask.ptr), nullptr, device);
+    if (brc == TENZZA_JOIN_ERR_NON_BINARY_COLLATION) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
     if (brc != 0) return launch;
 
     TenzzaAggPlanDesc work = *plan;
@@ -2231,15 +2182,4 @@ extern "C" int32_t tenzza_agg_eval_fused_sip(const TenzzaTableDesc *input,
     return allocation;
 }
 
-extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table,
-                                                    const TenzzaAggPlanDesc *plan,
-                                                    const TenzzaBitmaskDistinctHint *hints,
-                                                    uint32_t num_hints,
-                                                    TenzzaAggResultDesc *result_inout,
-                                                    int32_t device_id) {
-    if (!table || !plan || !result_inout || device_id || (num_hints && !hints)) {
-        return invalid;
-    }
-    // Delegate cleanly to general grouped DISTINCT agg via UNSUPPORTED contract (tenzza_agg_api.h:393)
-    return unsupported;
-}
+// tenzza_agg_l2_radix_bitmask_eval implemented in metal_agg_fast.mm

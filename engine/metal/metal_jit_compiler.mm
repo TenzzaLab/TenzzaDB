@@ -4,99 +4,49 @@
 // native Apple Silicon Metal 4 shader registers via MTL4Compiler with structural caching
 // (zero literal baking) and optional persistent MTLBinaryArchive disk cache.
 
-#include "metal_jit_compiler.hpp"
-#include "metal_context.hpp"
-#include "metal_memory.hpp"
-#include "metal_varchar_store.hpp"
-#include "tenzza_primitives_api.h"
+#include "metal_jit_internal.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
-#include <memory>
-#include <sstream>
-#include <string>
-#include <vector>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
 
 namespace {
-
-using U32 = uint32_t;
-using U64 = uint64_t;
-using I64 = int64_t;
-
 struct JitStatsCounters {
-    std::atomic<U64> hits{0};
-    std::atomic<U64> misses{0};
-    std::atomic<U64> compiled{0};
-    std::atomic<U64> failed{0};
-    std::atomic<U64> totalUs{0};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> asyncEnqueued{0};
+    std::atomic<uint64_t> compiled{0};
+    std::atomic<uint64_t> failed{0};
+    std::atomic<uint64_t> totalUs{0};
+    std::mutex pendingMu;
+    std::unordered_set<std::string> pendingKeys;
 };
 
 JitStatsCounters &jitStats() {
     static JitStatsCounters s;
     return s;
 }
+} // namespace
 
-struct JitScratch {
-    void *ptr = nullptr;
-    bool alloc(size_t bytes) {
-        return !tenzza_device_alloc(std::max<size_t>(bytes, 16u), &ptr, 0) && ptr;
-    }
-    ~JitScratch() {
-        if (ptr) tenzza_device_free(ptr, 0);
-    }
-};
-
-constexpr U32 kTypeWidths[] = {1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 1, 0, 16};
-
-bool isJitNumericType(int dt) {
-    return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_F64) || dt == TENZZA_DTYPE_BOOL;
-}
-
-bool isJitIntOrBool(int dt) {
-    return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) || dt == TENZZA_DTYPE_BOOL;
-}
-
-bool isSignedType(int dt) {
-    return dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_I64;
-}
-
-bool isFloatType(int dt) {
-    return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
-}
-
-// 128-bit FNV-1a structural hash (zero literal baking!)
-struct Hash128 {
-    U64 lo = 0xCBF29CE484222325ULL;
-    U64 hi = 0x84222325CBF29CE4ULL;
-    void mix(U64 v) {
-        lo ^= v;
-        lo *= 0x100000001B3ULL;
-        hi ^= (v * 0x9E3779B97F4A7C15ULL) ^ (lo >> 29u);
-        hi *= 0x100000001B3ULL;
-    }
-    std::string hex() const {
-        char buf[36];
-        std::snprintf(buf, sizeof(buf), "%016llx%016llx",
-                      static_cast<unsigned long long>(hi),
-                      static_cast<unsigned long long>(lo));
-        return std::string(buf);
-    }
-};
+namespace m8::jit {
 
 void hashProgramStructure(Hash128 &h, const TenzzaExprProgramDesc &prog,
-                          const int *colTypes, U32 numCols) {
+                          const int *colTypes, U32 numCols, const ColSlot *cols) {
     h.mix(prog.num_instructions);
     h.mix(prog.output_reg);
     h.mix(static_cast<U64>(prog.output_dtype));
     h.mix(prog.max_live_regs);
     h.mix(prog.num_string_lits);
     h.mix(numCols);
-    for (U32 c = 0; c < numCols; ++c) h.mix(static_cast<U64>(colTypes[c]));
+    for (U32 c = 0; c < numCols; ++c) {
+        h.mix(static_cast<U64>(colTypes[c]));
+        if (cols) h.mix(colSlotCompMode(cols[c]));
+    }
     for (U32 pc = 0; pc < prog.num_instructions; ++pc) {
         const auto &ins = prog.instructions[pc];
         h.mix(ins.opcode);
@@ -114,38 +64,89 @@ void hashProgramStructure(Hash128 &h, const TenzzaExprProgramDesc &prog,
     }
 }
 
-struct ColSlot {
-    U64 data = 0;
-    U64 valid = 0;
-    U32 dtype = 0;
-    U32 hasValid = 0;
-};
-static_assert(sizeof(ColSlot) == 24);
+uint8_t constEntropyBucket(const TenzzaExprInstr &ins) {
+    if (ins.opcode != TENZZA_EOP_CONSTANT || (ins.flags & 1u)) return 3u;
+    if (ins.result_type == TENZZA_DTYPE_F32 || ins.result_type == TENZZA_DTYPE_F64) return 2u;
+    const I64 v = ins.imm_i64;
+    if (v >= 65536ll || v <= -65536ll) return 0u;
+    if (v != 0ll && v != 1ll) return 1u;
+    return 2u;
+}
+
+void hashFilterConstClasses(Hash128 &h, const TenzzaExprProgramDesc &prog) {
+    for (U32 pc = 0; pc < prog.num_instructions; ++pc) {
+        if (prog.instructions[pc].opcode == TENZZA_EOP_CONSTANT) {
+            h.mix(static_cast<U64>(constEntropyBucket(prog.instructions[pc])));
+        }
+    }
+}
+
+
 
 bool resolveNumericCol(const TenzzaColumnView &orig, ColSlot &slot,
                        std::vector<std::shared_ptr<void>> &pins) {
     TenzzaColumnView c = orig;
-    if (c.d_indexed_row_ids) return false;
-    if (c.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+    const int32_t *savedIdx = orig.d_indexed_row_ids;
+    const uint8_t savedAllow = orig.indexed_allow_null_sentinel;
+    const U64 logicalRows = orig.row_count;
+    U64 idxAddr = 0ull;
+    if (savedIdx && logicalRows > 0ull) {
+        if (!m8::resolveSpan(savedIdx, size_t(logicalRows) * 4u, idxAddr)) return false;
+    }
+    const U32 idxFlags = savedIdx ? (0x20000u | (savedAllow ? 0x40000u : 0u)) : 0u;
+    if (c.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && isJitIntOrBool(c.dtype)) {
+        m8::FixedCompView fcv{};
+        auto fcPin = m8::pinFixedComp(c, fcv);
+        if (fcPin && fcv.bitWidth <= 63u) {
+            slot = {};
+            slot.dtype = static_cast<U32>(c.dtype);
+            slot.compBase = fcv.baseVal;
+            slot.indexedIds = idxAddr;
+            slot.compBw = fcv.bitWidth;
+            slot.compFlags = 0x10000u | idxFlags | U32(fcv.srcWidth) | (fcv.isSigned ? 0x100u : 0u);
+            const U64 packedWords = ((fcv.rowCount + 31ull) / 32ull) * U64(fcv.bitWidth);
+            if (packedWords > 0ull && !m8::resolveSpan(fcv.packed, size_t(packedWords) * 4u, slot.data)) {
+                return false;
+            }
+            if (fcv.validBits) {
+                if (!m8::resolveSpan(fcv.validBits, ((size_t(fcv.rowCount) + 63u) / 64u) * 8u, slot.valid)) {
+                    return false;
+                }
+                slot.hasValid = 1u;
+            }
+            pins.push_back(std::move(fcPin));
+            return true;
+        }
         auto p = m8::pinFixed(c);
         if (!p) return false;
         pins.push_back(std::move(p));
     }
     if (c.storage_kind != TENZZA_STORAGE_FLAT || !isJitNumericType(c.dtype)) return false;
-    const size_t rows = c.row_count;
-    const size_t bytes = rows * kTypeWidths[c.dtype];
     slot = {};
     slot.dtype = static_cast<U32>(c.dtype);
-    if (rows && !m8::resolveSpan(c.d_data, bytes, slot.data)) return false;
-    if (c.d_valid_bits) {
-        if (!m8::resolveSpan(c.d_valid_bits, ((rows + 63ull) / 64ull) * 8ull, slot.valid)) return false;
-        slot.hasValid = 1u;
+    slot.indexedIds = idxAddr;
+    slot.compFlags = idxFlags;
+    if (savedIdx) {
+        if (logicalRows && !m8::resolveSpan(c.d_data, 1u, slot.data)) return false;
+        if (c.d_valid_bits) {
+            if (!m8::resolveSpan(c.d_valid_bits, 1u, slot.valid)) return false;
+            slot.hasValid = 1u;
+        }
+    } else {
+        const size_t rows = c.row_count;
+        const size_t bytes = rows * kTypeWidths[c.dtype];
+        if (rows && !m8::resolveSpan(c.d_data, bytes, slot.data)) return false;
+        if (c.d_valid_bits) {
+            if (!m8::resolveSpan(c.d_valid_bits, ((rows + 63ull) / 64ull) * 8ull, slot.valid)) return false;
+            slot.hasValid = 1u;
+        }
     }
     return true;
 }
 
 bool canJitProgram(const TenzzaExprProgramDesc &prog, const int *colTypes, U32 numCols,
                    U32 numPreds, bool &needsSoftF64, bool &needsSoftI128) {
+    (void)needsSoftI128;
     if (!prog.num_instructions || prog.num_instructions > 64u || prog.max_live_regs > 64u ||
         prog.output_reg >= 64u || !isJitNumericType(prog.output_dtype)) {
         return false;
@@ -184,10 +185,23 @@ bool canJitProgram(const TenzzaExprProgramDesc &prog, const int *colTypes, U32 n
         case TENZZA_EOP_BIT_NOT:
         case TENZZA_EOP_SIGN:
         case TENZZA_EOP_TIMESTAMP_TO_DATE:
+        case TENZZA_EOP_FLOOR:
+        case TENZZA_EOP_CEIL:
+        case TENZZA_EOP_TRUNC:
+        case TENZZA_EOP_ROUND:
+            if (ins.src0_reg >= 64u || regTypes[ins.src0_reg] < 0) return false;
+            if (regTypes[ins.src0_reg] == TENZZA_DTYPE_F64 || regTypes[ins.src0_reg] == TENZZA_DTYPE_F32) {
+                needsSoftF64 = true;
+            }
+            break;
         case TENZZA_EOP_DATE_TRUNC_SECOND:
         case TENZZA_EOP_DATE_TRUNC_MINUTE:
         case TENZZA_EOP_DATE_TRUNC_HOUR:
         case TENZZA_EOP_DATE_TRUNC_DAY:
+        case TENZZA_EOP_DATE_TRUNC_WEEK:
+        case TENZZA_EOP_DATE_TRUNC_MONTH:
+        case TENZZA_EOP_DATE_TRUNC_QUARTER:
+        case TENZZA_EOP_DATE_TRUNC_YEAR:
         case TENZZA_EOP_EXTRACT_SECOND:
         case TENZZA_EOP_EXTRACT_MINUTE:
         case TENZZA_EOP_EXTRACT_HOUR:
@@ -197,13 +211,13 @@ bool canJitProgram(const TenzzaExprProgramDesc &prog, const int *colTypes, U32 n
         case TENZZA_EOP_EXTRACT_QUARTER:
         case TENZZA_EOP_EXTRACT_DOW:
         case TENZZA_EOP_EXTRACT_DOY:
-        case TENZZA_EOP_EPOCH_MS:
             if (ins.src0_reg >= 64u || regTypes[ins.src0_reg] < 0) return false;
             break;
         case TENZZA_EOP_CAST:
         case TENZZA_EOP_TRY_CAST:
             if (ins.src0_reg >= 64u || regTypes[ins.src0_reg] < 0) return false;
             if (ins.flags & 8u) return false;
+            if (op == TENZZA_EOP_TRY_CAST) return false;
             if (regTypes[ins.src0_reg] == TENZZA_DTYPE_F64 || ins.result_type == TENZZA_DTYPE_F64) {
                 needsSoftF64 = true;
             }
@@ -241,9 +255,7 @@ bool canJitProgram(const TenzzaExprProgramDesc &prog, const int *colTypes, U32 n
             const int t0 = regTypes[ins.src0_reg];
             const int t1 = regTypes[ins.src1_reg];
             if (t0 == TENZZA_DTYPE_F64 || t1 == TENZZA_DTYPE_F64) needsSoftF64 = true;
-            if (op == TENZZA_EOP_DECIMAL_MULTIPLY || op == TENZZA_EOP_MULTIPLY) {
-                if (isJitIntOrBool(ins.result_type)) needsSoftI128 = true;
-            }
+            // Native 64-bit mul + mulhi handles exact overflow checking for MULTIPLY & DECIMAL_MULTIPLY without soft_i128.
             if ((op == TENZZA_EOP_DECIMAL_ADD || op == TENZZA_EOP_DECIMAL_SUBTRACT ||
                  op == TENZZA_EOP_DECIMAL_MULTIPLY) && ins.aux_u8 > 18u) {
                 return false;
@@ -270,17 +282,51 @@ const char *kCommonJitHelpers = R"MSL(
 struct JitColSlot {
     ulong data;
     ulong valid;
+    ulong compBase;
+    ulong indexedIds;
     uint dtype;
     uint hasValid;
+    uint compBw;
+    uint compFlags;
 };
 
 inline bool jitBit(device const ulong *bits, uint row) {
     return !bits || ((bits[row >> 6u] >> (row & 63u)) & 1ul) != 0ul;
 }
 
+inline ulong jitLoadFixedComp(JitColSlot col, uint row) {
+    const uint bw = col.compBw;
+    ulong delta = 0ul;
+    if (bw > 0u) {
+        uint blk = row >> 5u;
+        uint lane = row & 31u;
+        device const uint *w = reinterpret_cast<device const uint *>(col.data) + ulong(blk) * ulong(bw);
+        uint bitPos = lane * bw;
+        uint widx = bitPos >> 5u;
+        uint sh = bitPos & 31u;
+        delta = ulong(w[widx]) >> sh;
+        if (sh + bw > 32u) delta |= ulong(w[widx + 1u]) << (32u - sh);
+        if (sh + bw > 64u) delta |= ulong(w[widx + 2u]) << (64u - sh);
+        if (bw < 64u) delta &= ((1ul << bw) - 1ul);
+    }
+    ulong val = col.compBase + delta;
+    uint sw = col.compFlags & 0xFFu;
+    bool sgn = (col.compFlags & 0x100u) != 0u;
+    if (sw == 1u) return sgn ? ulong(long(char(val))) : ulong(uchar(val));
+    if (sw == 2u) return sgn ? ulong(long(short(val))) : ulong(ushort(val));
+    if (sw == 4u) return sgn ? ulong(long(int(val))) : ulong(uint(val));
+    return val;
+}
+
 inline ulong jitLoadCol(JitColSlot col, uint row, thread bool &isValid) {
+    if ((col.compFlags & 0x20000u) != 0u) {
+        int ri = (reinterpret_cast<device const int *>(col.indexedIds))[row];
+        if ((col.compFlags & 0x40000u) != 0u && ri < 0) { isValid = false; return 0ul; }
+        row = uint(ri);
+    }
     isValid = !col.hasValid || (((reinterpret_cast<device const ulong *>(col.valid))[row >> 6u] >> (row & 63u)) & 1ul) != 0ul;
     if (!isValid) return 0ul;
+    if ((col.compFlags & 0x10000u) != 0u) return jitLoadFixedComp(col, row);
     switch (col.dtype) {
         case 0u: return ulong(long((reinterpret_cast<device const char *>(col.data))[row]));
         case 1u: return ulong(long((reinterpret_cast<device const short *>(col.data))[row]));
@@ -321,6 +367,18 @@ inline long jitFloorDiv(long a, long b) {
 }
 
 inline int3 jitCivilFromDays(long days) {
+    if (days >= -100000000l && days <= 100000000l) {
+        int z = int(days) + 719468;
+        int era = (z >= 0 ? z : z - 146096) / 146097;
+        uint doe = uint(z - era * 146097);
+        uint yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+        int y = int(yoe) + era * 400;
+        uint doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+        uint mp = (5u * doy + 2u) / 153u;
+        uint d = doy - (153u * mp + 2u) / 5u + 1u;
+        uint m = mp + (mp < 10u ? 3u : uint(-9));
+        return int3(y + int(m <= 2u), int(m), int(d));
+    }
     long z = days + 719468l;
     long era = (z >= 0 ? z : z - 146096l) / 146097l;
     long doe = z - era * 146097l;
@@ -379,64 +437,116 @@ inline bool jitSipProbe(JitColSlot col, uint row, device const uint *bloomWords,
 inline ulong jitSimdShuffleDownU64(ulong v, ushort delta) {
     return as_type<ulong>(simd_shuffle_down(as_type<uint2>(v), delta));
 }
+inline ulong jitFloatRoundOp(ulong bits, uint op) {
+    int exponent = int((bits >> 52u) & 2047u) - 1023;
+    if (exponent >= 52 || (bits & 0x7FFFFFFFFFFFFFFFul) == 0ul) return bits;
+    bool negative = (bits >> 63u) != 0ul;
+    ulong unit = 1ul << uint(52 - max(exponent, 0));
+    bool increment = (op == 56u && negative) || (op == 57u && !negative);
+    if (exponent < 0) {
+        bits &= (1ul << 63u);
+        if (increment || (op == 59u && exponent == -1)) bits |= 0x3FF0000000000000ul;
+    } else {
+        ulong fraction = bits & (unit - 1ul);
+        bits -= fraction;
+        if ((increment && fraction) || (op == 59u && fraction >= (unit >> 1u))) bits += unit;
+    }
+    return bits;
+}
 )MSL";
+const char *commonJitHelpersSource() { return kCommonJitHelpers; }
 
 void emitTypedColLoad(std::ostringstream &os, const std::string &colsExpr, U32 colIdx, int dtype,
                       const std::string &rowExpr, const std::string &valVar, const std::string &validVar,
-                      bool decl = true) {
+                      bool decl, U32 compMode) {
+    const U32 cm = compMode & 3u;
+    const U32 im = (compMode >> 2u) & 3u;
     if (decl) os << "  bool " << validVar << " = false; ulong " << valVar << " = 0ul;\n";
-    os << "  " << validVar << " = (!" << colsExpr << "[" << colIdx << "].hasValid || (((reinterpret_cast<device const ulong *>("
-       << colsExpr << "[" << colIdx << "].valid))[" << rowExpr << " >> 6u] >> (" << rowExpr << " & 63u)) & 1ul) != 0ul);\n";
-    os << "  if (" << validVar << ") {\n";
-    switch (dtype) {
-        case TENZZA_DTYPE_I8:
-            os << "    " << valVar << " = ulong(long((reinterpret_cast<device const char *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]));\n";
-            break;
-        case TENZZA_DTYPE_I16:
-            os << "    " << valVar << " = ulong(long((reinterpret_cast<device const short *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]));\n";
-            break;
-        case TENZZA_DTYPE_I32:
-            os << "    " << valVar << " = ulong(long((reinterpret_cast<device const int *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]));\n";
-            break;
-        case TENZZA_DTYPE_I64:
-            os << "    " << valVar << " = ulong((reinterpret_cast<device const long *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]);\n";
-            break;
-        case TENZZA_DTYPE_U8:
-        case TENZZA_DTYPE_BOOL:
-            os << "    " << valVar << " = ulong((reinterpret_cast<device const uchar *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]);\n";
-            break;
-        case TENZZA_DTYPE_U16:
-            os << "    " << valVar << " = ulong((reinterpret_cast<device const ushort *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]);\n";
-            break;
-        case TENZZA_DTYPE_U32:
-            os << "    " << valVar << " = ulong((reinterpret_cast<device const uint *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]);\n";
-            break;
-        case TENZZA_DTYPE_U64:
-        case TENZZA_DTYPE_F64:
-            os << "    " << valVar << " = (reinterpret_cast<device const ulong *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "];\n";
-            break;
-        case TENZZA_DTYPE_F32:
-            os << "    " << valVar << " = ulong(as_type<uint>((reinterpret_cast<device const float *>(" << colsExpr << "[" << colIdx << "].data))[" << rowExpr << "]));\n";
-            break;
-        default:
-            os << "    " << valVar << " = jitLoadCol(" << colsExpr << "[" << colIdx << "], " << rowExpr << ", " << validVar << ");\n";
-            break;
+    os << "  {\n";
+    std::string rRef = rowExpr;
+    if (im == 1u) {
+        os << "    uint _lr = uint((reinterpret_cast<device const int *>(" << colsExpr << "[" << colIdx
+           << "].indexedIds))[" << rowExpr << "]);\n";
+        rRef = "_lr";
+        os << "    " << validVar << " = (!" << colsExpr << "[" << colIdx << "].hasValid || (((reinterpret_cast<device const ulong *>("
+           << colsExpr << "[" << colIdx << "].valid))[_lr >> 6u] >> (_lr & 63u)) & 1ul) != 0ul);\n";
+    } else if (im == 2u) {
+        os << "    int _lri = (reinterpret_cast<device const int *>(" << colsExpr << "[" << colIdx
+           << "].indexedIds))[" << rowExpr << "];\n"
+           << "    uint _lr = (_lri >= 0) ? uint(_lri) : 0u;\n";
+        rRef = "_lr";
+        os << "    " << validVar << " = (_lri >= 0) && (!" << colsExpr << "[" << colIdx
+           << "].hasValid || (((reinterpret_cast<device const ulong *>(" << colsExpr << "[" << colIdx
+           << "].valid))[_lr >> 6u] >> (_lr & 63u)) & 1ul) != 0ul);\n";
+    } else {
+        os << "    " << validVar << " = (!" << colsExpr << "[" << colIdx << "].hasValid || (((reinterpret_cast<device const ulong *>("
+           << colsExpr << "[" << colIdx << "].valid))[" << rowExpr << " >> 6u] >> (" << rowExpr << " & 63u)) & 1ul) != 0ul);\n";
     }
-    os << "  } else { " << valVar << " = 0ul; }\n";
+    os << "    if (" << validVar << ") {\n";
+    if (cm == 1u) {
+        os << "      " << valVar << " = " << colsExpr << "[" << colIdx << "].compBase;\n";
+    } else if (cm == 2u) {
+        os << "      { uint _bw = " << colsExpr << "[" << colIdx << "].compBw; uint _bp = (" << rRef << " & 31u) * _bw; "
+           << "device const uint *_pw = reinterpret_cast<device const uint *>(" << colsExpr << "[" << colIdx
+           << "].data) + ulong(" << rRef << " >> 5u) * ulong(_bw) + (_bp >> 5u); "
+           << "uint _dl = uint((ulong(_pw[0]) | (ulong(_pw[1]) << 32u)) >> (_bp & 31u)) & ((1u << _bw) - 1u); "
+           << valVar << " = " << colsExpr << "[" << colIdx << "].compBase + ulong(_dl); }\n";
+    } else if (cm == 3u) {
+        os << "      " << valVar << " = jitLoadFixedComp(" << colsExpr << "[" << colIdx << "], " << rRef << ");\n";
+    } else {
+        switch (dtype) {
+            case TENZZA_DTYPE_I8:
+                os << "      " << valVar << " = ulong(long((reinterpret_cast<device const char *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]));\n";
+                break;
+            case TENZZA_DTYPE_I16:
+                os << "      " << valVar << " = ulong(long((reinterpret_cast<device const short *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]));\n";
+                break;
+            case TENZZA_DTYPE_I32:
+                os << "      " << valVar << " = ulong(long((reinterpret_cast<device const int *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]));\n";
+                break;
+            case TENZZA_DTYPE_I64:
+                os << "      " << valVar << " = ulong((reinterpret_cast<device const long *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]);\n";
+                break;
+            case TENZZA_DTYPE_U8:
+            case TENZZA_DTYPE_BOOL:
+                os << "      " << valVar << " = ulong((reinterpret_cast<device const uchar *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]);\n";
+                break;
+            case TENZZA_DTYPE_U16:
+                os << "      " << valVar << " = ulong((reinterpret_cast<device const ushort *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]);\n";
+                break;
+            case TENZZA_DTYPE_U32:
+                os << "      " << valVar << " = ulong((reinterpret_cast<device const uint *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]);\n";
+                break;
+            case TENZZA_DTYPE_U64:
+            case TENZZA_DTYPE_F64:
+                os << "      " << valVar << " = (reinterpret_cast<device const ulong *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "];\n";
+                break;
+            case TENZZA_DTYPE_F32:
+                os << "      " << valVar << " = ulong(as_type<uint>((reinterpret_cast<device const float *>(" << colsExpr << "[" << colIdx << "].data))[" << rRef << "]));\n";
+                break;
+            default:
+                os << "      " << valVar << " = jitLoadCol(" << colsExpr << "[" << colIdx << "], " << rowExpr << ", " << validVar << ");\n";
+                break;
+        }
+    }
+    os << "    } else { " << valVar << " = 0ul; }\n  }\n";
 }
 
-void emitProgramMsl(std::ostringstream &os,
-                    const TenzzaExprProgramDesc &prog,
-                    const int *colTypes,
-                    const std::string &prefix,
-                    const std::string &colsExpr,
-                    const std::string &predsExpr,
-                    const std::string &immExpr,
-                    U32 immBase,
-                    const std::string &rowExpr,
-                    const std::string &errFlagExpr,
-                    std::string &outValVar,
-                    std::string &outValidVar) {
+void emitProgramMslImpl(std::ostringstream &os,
+                        const TenzzaExprProgramDesc &prog,
+                        const int *colTypes,
+                        const std::string &prefix,
+                        const std::string &colsExpr,
+                        const std::string &predsExpr,
+                        const std::string &immExpr,
+                        U32 immBase,
+                        const std::string &rowExpr,
+                        const std::string &errFlagExpr,
+                        bool shortCircuitAnd,
+                        std::string &outValVar,
+                        std::string &outValidVar,
+                        const ColSlot *cols,
+                        const PreloadedColMap *preloaded = nullptr) {
     U32 maxReg = prog.output_reg;
     for (U32 pc = 0; pc < prog.num_instructions; ++pc) {
         maxReg = std::max<U32>(maxReg, prog.instructions[pc].dst_reg);
@@ -465,7 +575,7 @@ void emitProgramMsl(std::ostringstream &os,
         return "float(long(" + R(r) + "))";
     };
 
-    for (U32 pc = 0; pc < prog.num_instructions; ++pc) {
+    auto emitOneInst = [&](U32 pc) {
         const auto &ins = prog.instructions[pc];
         const U32 d = ins.dst_reg;
         const U32 s0 = ins.src0_reg;
@@ -476,7 +586,16 @@ void emitProgramMsl(std::ostringstream &os,
         const std::string dr = R(d), dv = V(d);
 
         if (op == TENZZA_EOP_COLUMN) {
-            emitTypedColLoad(os, colsExpr, s0, colTypes[s0], rowExpr, dr, dv, false);
+            if (preloaded) {
+                auto plIt = preloaded->find(s0);
+                if (plIt != preloaded->end()) {
+                    os << "  " << dr << " = " << plIt->second.first << "; " << dv << " = " << plIt->second.second << ";\n";
+                } else {
+                    emitTypedColLoad(os, colsExpr, s0, colTypes[s0], rowExpr, dr, dv, false, cols ? colSlotCompMode(cols[s0]) : 0u);
+                }
+            } else {
+                emitTypedColLoad(os, colsExpr, s0, colTypes[s0], rowExpr, dr, dv, false, cols ? colSlotCompMode(cols[s0]) : 0u);
+            }
         } else if (op == TENZZA_EOP_CONSTANT) {
             if (ins.flags & 1u) {
                 os << "  " << dr << " = 0ul; " << dv << " = false;\n";
@@ -593,23 +712,56 @@ void emitProgramMsl(std::ostringstream &os,
                 os << "long _x = long(" << R(s0) << "); " << dr << " = ulong(long((_x > 0l) - (_x < 0l)));";
             }
             os << " }\n";
+        } else if (op >= TENZZA_EOP_FLOOR && op <= TENZZA_EOP_ROUND) {
+            const int st = regTypes[s0];
+            os << "  if (!" << V(s0) << ") { " << dv << " = false; " << dr << " = 0ul; } else { " << dv << " = true; ";
+            if (st == TENZZA_DTYPE_F64) {
+                os << dr << " = jitFloatRoundOp(" << R(s0) << ", " << op << "u);";
+            } else if (st == TENZZA_DTYPE_F32) {
+                os << "ulong _rb = jitFloatRoundOp(f64_from_f32(as_type<float>(uint(" << R(s0) << "))).bits, " << op << "u); "
+                   << dr << " = " << (rt == TENZZA_DTYPE_F32 ? "ulong(as_type<uint>(f64_to_f32(SoftF64{_rb})))" : "_rb") << ";";
+            } else {
+                os << dr << " = " << R(s0) << ";";
+            }
+            os << " }\n";
         } else if ((op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) ||
                    (op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE) ||
                    op == TENZZA_EOP_EPOCH_MS) {
             const int st = regTypes[s0];
+            const bool isTrunc = (op == TENZZA_EOP_DATE_TRUNC_MINUTE ||
+                                  (op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_DATE_TRUNC_YEAR) ||
+                                  op == TENZZA_EOP_TIMESTAMP_TO_DATE);
             os << "  if (!" << V(s0) << ") { " << dv << " = false; " << dr << " = 0ul; } else { " << dv << " = true; ";
             if (st == TENZZA_DTYPE_I32) {
-                os << "long _days = long(" << R(s0) << "); long _us = _days * 86400000000l; ";
+                os << "int _r32 = int(long(" << R(s0) << ")); int _ik = (_r32 == 2147483647) ? 1 : (_r32 == -2147483647 ? -1 : (_r32 == (-2147483647 - 1) ? -2 : 0)); ";
             } else {
-                os << "long _us = long(" << R(s0) << "); long _days = jitFloorDiv(_us, 86400000000l); ";
+                os << "long _r64 = long(" << R(s0) << "); int _ik = (_r64 == 9223372036854775807l) ? 1 : (_r64 == -9223372036854775807l ? -1 : (_r64 == (-9223372036854775807l - 1l) ? -2 : 0)); ";
+            }
+            if (isTrunc) {
+                if (rt == TENZZA_DTYPE_I32) {
+                    os << "if (_ik != 0) { " << dr << " = ulong(long(_ik == 1 ? 2147483647 : (_ik == -1 ? -2147483647 : (-2147483647 - 1)))); } else { ";
+                } else {
+                    os << "if (_ik != 0) { " << dr << " = ulong(_ik == 1 ? 9223372036854775807l : (_ik == -1 ? -9223372036854775807l : (-9223372036854775807l - 1l))); } else { ";
+                }
+            } else {
+                os << "if (_ik != 0) { " << dv << " = false; " << dr << " = 0ul; } else { ";
+            }
+            if (st == TENZZA_DTYPE_I32) {
+                os << "long _days = long(_r32); long _us = _days * 86400000000l; ";
+            } else {
+                os << "long _us = _r64; long _days = jitFloorDiv(_us, 86400000000l); ";
             }
             os << "long _secs = (_us - _days * 86400000000l) / 1000000l; ";
             switch (op) {
             case TENZZA_EOP_TIMESTAMP_TO_DATE: os << dr << " = ulong(_days);"; break;
             case TENZZA_EOP_DATE_TRUNC_SECOND: os << dr << " = ulong(jitFloorDiv(_us, 1000000l) * 1000000l);"; break;
             case TENZZA_EOP_DATE_TRUNC_MINUTE: os << dr << " = ulong(jitFloorDiv(_us, 60000000l) * 60000000l);"; break;
+            case TENZZA_EOP_DATE_TRUNC_WEEK:   os << "long _wd = ((_days + 3l) % 7l + 7l) % 7l; long _td = _days - _wd; " << dr << " = ulong(" << (rt == TENZZA_DTYPE_I32 ? "_td" : "_td * 86400000000l") << ");"; break;
+            case TENZZA_EOP_DATE_TRUNC_MONTH:  os << "int3 _c = jitCivilFromDays(_days); long _td = jitDaysFromCivil(_c.x, _c.y, 1); " << dr << " = ulong(" << (rt == TENZZA_DTYPE_I32 ? "_td" : "_td * 86400000000l") << ");"; break;
+            case TENZZA_EOP_DATE_TRUNC_QUARTER: os << "int3 _c = jitCivilFromDays(_days); long _td = jitDaysFromCivil(_c.x, ((_c.y - 1) / 3) * 3 + 1, 1); " << dr << " = ulong(" << (rt == TENZZA_DTYPE_I32 ? "_td" : "_td * 86400000000l") << ");"; break;
+            case TENZZA_EOP_DATE_TRUNC_YEAR:   os << "int3 _c = jitCivilFromDays(_days); long _td = jitDaysFromCivil(_c.x, 1, 1); " << dr << " = ulong(" << (rt == TENZZA_DTYPE_I32 ? "_td" : "_td * 86400000000l") << ");"; break;
             case TENZZA_EOP_DATE_TRUNC_HOUR:   os << dr << " = ulong(jitFloorDiv(_us, 3600000000l) * 3600000000l);"; break;
-            case TENZZA_EOP_DATE_TRUNC_DAY:    os << dr << " = ulong(" << (rt == TENZZA_DTYPE_I32 ? "_days" : "_days * 86400000000l") << ");"; break;
+            case TENZZA_EOP_DATE_TRUNC_DAY:    os << dr << " = ulong(_days);"; break;
             case TENZZA_EOP_EXTRACT_SECOND:    os << dr << " = ulong(_secs % 60l);"; break;
             case TENZZA_EOP_EXTRACT_MINUTE:    os << dr << " = ulong((_secs / 60l) % 60l);"; break;
             case TENZZA_EOP_EXTRACT_HOUR:      os << dr << " = ulong(_secs / 3600l);"; break;
@@ -622,7 +774,7 @@ void emitProgramMsl(std::ostringstream &os,
             case TENZZA_EOP_EPOCH_MS:          os << dr << " = ulong(_us / 1000l);"; break;
             default: os << dr << " = ulong(_days);"; break;
             }
-            os << " }\n";
+            os << " } }\n";
         } else if ((op >= TENZZA_EOP_EQUAL && op <= TENZZA_EOP_GREATER_THAN_OR_EQUAL) ||
                    op == TENZZA_EOP_IS_DISTINCT_FROM || op == TENZZA_EOP_IS_NOT_DISTINCT_FROM ||
                    op == TENZZA_EOP_NULLIF || op == TENZZA_EOP_GREATEST || op == TENZZA_EOP_LEAST) {
@@ -696,15 +848,27 @@ void emitProgramMsl(std::ostringstream &os,
                        << "else { " << dr << " = ulong(_a " << (op == TENZZA_EOP_MOD ? "% " : "/ ") << "_b); }";
                 }
             } else if (op == TENZZA_EOP_MULTIPLY || op == TENZZA_EOP_DECIMAL_MULTIPLY) {
-                os << "bool _ov = false; MetalI128 _p = i128_mul(i128_from_i64(long(" << R(s0)
-                   << ")), i128_from_i64(long(" << R(s1) << ")), _ov); "
-                   << "long _hi = _p.hi; long _lo = long(_p.lo); "
-                   << "if (_ov || (_hi != (_lo < 0l ? -1l : 0l))) " << errFlagExpr << " = true; "
-                   << dr << " = _p.lo;";
+                if (rt == TENZZA_DTYPE_U64 && op == TENZZA_EOP_MULTIPLY) {
+                    os << "ulong _ua = " << R(s0) << ", _ub = " << R(s1) << "; ulong _ulo = _ua * _ub; "
+                       << "if (mulhi(_ua, _ub) != 0ul) " << errFlagExpr << " = true; "
+                       << dr << " = _ulo;";
+                } else {
+                    os << "long _a = long(" << R(s0) << "), _b = long(" << R(s1) << "); "
+                       << "long _lo = long(ulong(_a) * ulong(_b)); long _hi = mulhi(_a, _b); "
+                       << "if (_hi != (_lo >> 63)) " << errFlagExpr << " = true; "
+                       << dr << " = ulong(_lo);";
+                }
                 if (op == TENZZA_EOP_DECIMAL_MULTIPLY) {
                     const U32 w = ins.aux_u8 ? U32(ins.aux_u8) : (rt == TENZZA_DTYPE_I32 ? 9u : 18u);
-                    os << " { ulong _mag = (_lo < 0l) ? ulong(-_lo) : ulong(_lo); if (_mag >= jitPow10(" << w << "u)) " << errFlagExpr << " = true; }";
-                }
+                    U64 lim = 1ULL;
+                    for (U32 pi = 0u; pi < std::min<U32>(w, 19u); ++pi) lim *= 10ULL;
+                    os << " { ulong _mag = (_lo < 0l) ? (0ul - ulong(_lo)) : ulong(_lo); if (_mag >= " << lim << "ul) " << errFlagExpr << " = true; }";
+                } else if (rt == TENZZA_DTYPE_I8) os << " if (_lo < -128l || _lo > 127l) " << errFlagExpr << " = true;";
+                else if (rt == TENZZA_DTYPE_I16) os << " if (_lo < -32768l || _lo > 32767l) " << errFlagExpr << " = true;";
+                else if (rt == TENZZA_DTYPE_I32) os << " if (_lo < -2147483648l || _lo > 2147483647l) " << errFlagExpr << " = true;";
+                else if (rt == TENZZA_DTYPE_U8) os << " if (_lo < 0l || _lo > 255l) " << errFlagExpr << " = true;";
+                else if (rt == TENZZA_DTYPE_U16) os << " if (_lo < 0l || _lo > 65535l) " << errFlagExpr << " = true;";
+                else if (rt == TENZZA_DTYPE_U32) os << " if (_lo < 0l || _lo > 4294967295l) " << errFlagExpr << " = true;";
             } else {
                 const bool isAdd = (op == TENZZA_EOP_ADD || op == TENZZA_EOP_DECIMAL_ADD);
                 if (rt == TENZZA_DTYPE_U64) {
@@ -719,17 +883,184 @@ void emitProgramMsl(std::ostringstream &os,
                        << ") " << errFlagExpr << " = true; " << dr << " = ulong(_c);";
                     if (op == TENZZA_EOP_DECIMAL_ADD || op == TENZZA_EOP_DECIMAL_SUBTRACT) {
                         const U32 w = ins.aux_u8 ? U32(ins.aux_u8) : (rt == TENZZA_DTYPE_I32 ? 9u : 18u);
-                        os << " { ulong _mag = (_c < 0l) ? ulong(-_c) : ulong(_c); if (_mag >= jitPow10(" << w << "u)) " << errFlagExpr << " = true; }";
-                    }
+                        U64 lim = 1ULL;
+                        for (U32 pi = 0u; pi < std::min<U32>(w, 19u); ++pi) lim *= 10ULL;
+                        os << " { ulong _mag = (_c < 0l) ? ulong(-_c) : ulong(_c); if (_mag >= " << lim << "ul) " << errFlagExpr << " = true; }";
+                    } else if (rt == TENZZA_DTYPE_I8) os << " if (_c < -128l || _c > 127l) " << errFlagExpr << " = true;";
+                    else if (rt == TENZZA_DTYPE_I16) os << " if (_c < -32768l || _c > 32767l) " << errFlagExpr << " = true;";
+                    else if (rt == TENZZA_DTYPE_I32) os << " if (_c < -2147483648l || _c > 2147483647l) " << errFlagExpr << " = true;";
+                    else if (rt == TENZZA_DTYPE_U8) os << " if (_c < 0l || _c > 255l) " << errFlagExpr << " = true;";
+                    else if (rt == TENZZA_DTYPE_U16) os << " if (_c < 0l || _c > 65535l) " << errFlagExpr << " = true;";
+                    else if (rt == TENZZA_DTYPE_U32) os << " if (_c < 0l || _c > 4294967295l) " << errFlagExpr << " = true;";
                 }
             }
             os << " }\n";
         }
         regTypes[d] = rt;
+    };
+
+    if (shortCircuitAnd && prog.output_dtype == TENZZA_DTYPE_BOOL &&
+        prog.num_instructions >= 5u && prog.num_instructions <= 64u && maxReg < 64u) {
+        int defPc[64];
+        int defCnt[64]{};
+        for (int &x : defPc) x = -1;
+        bool safeSsa = true;
+        for (U32 pc = 0u; pc < prog.num_instructions; ++pc) {
+            const auto &ins = prog.instructions[pc];
+            const U32 op = ins.opcode;
+            if (ins.dst_reg >= 64u) { safeSsa = false; break; }
+            defPc[ins.dst_reg] = int(pc);
+            if (++defCnt[ins.dst_reg] > 1) { safeSsa = false; break; }
+            bool opOk = (op == TENZZA_EOP_COLUMN || op == TENZZA_EOP_CONSTANT ||
+                         op == TENZZA_EOP_STRING_PRED_REF || op == TENZZA_EOP_REFERENCE ||
+                         op == TENZZA_EOP_IS_NULL || op == TENZZA_EOP_IS_NOT_NULL ||
+                         op == TENZZA_EOP_IS_TRUE || op == TENZZA_EOP_IS_FALSE ||
+                         op == TENZZA_EOP_IS_NOT_TRUE || op == TENZZA_EOP_IS_NOT_FALSE ||
+                         op == TENZZA_EOP_NOT || op == TENZZA_EOP_AND || op == TENZZA_EOP_OR ||
+                         op == TENZZA_EOP_COALESCE ||
+                         (op >= TENZZA_EOP_EQUAL && op <= TENZZA_EOP_GREATER_THAN_OR_EQUAL));
+            if (op == TENZZA_EOP_CAST || op == TENZZA_EOP_TRY_CAST) {
+                int sPc = (ins.src0_reg < 64u) ? defPc[ins.src0_reg] : -1;
+                if (sPc >= 0) {
+                    int st = prog.instructions[sPc].result_type;
+                    if (st != TENZZA_DTYPE_F64 && st != TENZZA_DTYPE_F32) opOk = true;
+                }
+            }
+            if (!opOk) { safeSsa = false; break; }
+        }
+        if (safeSsa && defPc[prog.output_reg] >= 0 &&
+            prog.instructions[defPc[prog.output_reg]].opcode == TENZZA_EOP_AND) {
+            std::vector<U32> roots;
+            std::vector<U32> stk{prog.output_reg};
+            while (!stk.empty()) {
+                U32 r = stk.back();
+                stk.pop_back();
+                int p = defPc[r];
+                if (p >= 0 && prog.instructions[p].opcode == TENZZA_EOP_AND) {
+                    stk.push_back(prog.instructions[p].src1_reg);
+                    stk.push_back(prog.instructions[p].src0_reg);
+                } else {
+                    roots.push_back(r);
+                }
+            }
+            if (roots.size() >= 2u) {
+                auto collectDeps = [&](U32 rootReg) -> U64 {
+                    U64 m = 0ull;
+                    std::vector<U32> w{rootReg};
+                    while (!w.empty()) {
+                        U32 r = w.back(); w.pop_back();
+                        if (r >= 64u || defPc[r] < 0) continue;
+                        U32 pc = U32(defPc[r]);
+                        if ((m >> pc) & 1ull) continue;
+                        m |= (1ull << pc);
+                        const auto &ins = prog.instructions[pc];
+                        U32 op = ins.opcode;
+                        if (op == TENZZA_EOP_COLUMN || op == TENZZA_EOP_CONSTANT || op == TENZZA_EOP_STRING_PRED_REF) {
+                            continue;
+                        }
+                        w.push_back(ins.src0_reg);
+                        if (op == TENZZA_EOP_AND || op == TENZZA_EOP_OR || op == TENZZA_EOP_COALESCE ||
+                            (op >= TENZZA_EOP_EQUAL && op <= TENZZA_EOP_GREATER_THAN_OR_EQUAL)) {
+                            w.push_back(ins.src1_reg);
+                        }
+                    }
+                    return m;
+                };
+                struct Conj { U32 root; U64 mask; U32 score; U32 origIdx; };
+                std::vector<Conj> conjs;
+                conjs.reserve(roots.size());
+                for (U32 i = 0u; i < roots.size(); ++i) {
+                    U64 dm = collectDeps(roots[i]);
+                    U32 colBytes = 0u;
+                    for (U32 pc = 0u; pc < prog.num_instructions; ++pc) {
+                        if (((dm >> pc) & 1ull) && prog.instructions[pc].opcode == TENZZA_EOP_COLUMN) {
+                            int ct = colTypes[prog.instructions[pc].src0_reg];
+                            colBytes += (ct >= 0 && ct <= TENZZA_DTYPE_I128) ? kTypeWidths[ct] : 8u;
+                        }
+                    }
+                    int rpc = defPc[roots[i]];
+                    U32 rootOp = (rpc >= 0) ? prog.instructions[rpc].opcode : 0u;
+                    uint8_t cBucket = 3u;
+                    bool isZeroConst = false;
+                    if (rpc >= 0 && (rootOp == TENZZA_EOP_EQUAL || rootOp == TENZZA_EOP_NOT_EQUAL)) {
+                        const auto &rins = prog.instructions[rpc];
+                        U32 srcs[2] = {rins.src0_reg, rins.src1_reg};
+                        for (U32 si = 0u; si < 2u; ++si) {
+                            int spc = (srcs[si] < 64u) ? defPc[srcs[si]] : -1;
+                            if (spc >= 0 && prog.instructions[spc].opcode == TENZZA_EOP_CONSTANT) {
+                                cBucket = constEntropyBucket(prog.instructions[spc]);
+                                isZeroConst = !(prog.instructions[spc].flags & 1u) &&
+                                              prog.instructions[spc].imm_i64 == 0ll &&
+                                              prog.instructions[spc].result_type != TENZZA_DTYPE_F32 &&
+                                              prog.instructions[spc].result_type != TENZZA_DTYPE_F64;
+                                break;
+                            }
+                        }
+                    }
+                    U32 tier = 5u;
+                    if (rootOp == TENZZA_EOP_EQUAL) {
+                        tier = (cBucket == 0u) ? 0u : (cBucket == 1u ? 1u : 3u);
+                    } else if (rootOp == TENZZA_EOP_NOT_EQUAL) {
+                        tier = isZeroConst ? 2u : 4u;
+                    } else if (rootOp >= TENZZA_EOP_LESS_THAN && rootOp <= TENZZA_EOP_GREATER_THAN_OR_EQUAL) {
+                        tier = 4u;
+                    }
+                    conjs.push_back({roots[i], dm, tier * 64u + colBytes, i});
+                }
+                bool anyEq = false;
+                for (const auto &c : conjs) if (c.score < 256u) anyEq = true;
+                if (!anyEq && conjs.size() < 5u) {
+                    for (U32 pc = 0; pc < prog.num_instructions; ++pc) emitOneInst(pc);
+                    outValVar = R(prog.output_reg);
+                    outValidVar = V(prog.output_reg);
+                    return;
+                }
+                std::stable_sort(conjs.begin(), conjs.end(), [](const Conj &a, const Conj &b) {
+                    return a.score != b.score ? a.score < b.score : a.origIdx < b.origIdx;
+                });
+                const std::string okVar = prefix + "sc_ok";
+                os << "  bool " << okVar << " = true;\n";
+                U64 emitted = 0ull;
+                for (const auto &c : conjs) {
+                    U64 todo = c.mask & ~emitted;
+                    os << "  if (" << okVar << ") {\n";
+                    for (U32 pc = 0u; pc < prog.num_instructions; ++pc) {
+                        if ((todo >> pc) & 1ull) {
+                            emitOneInst(pc);
+                            emitted |= (1ull << pc);
+                        }
+                    }
+                    os << "    if (!" << V(c.root) << " || " << R(c.root) << " == 0ul) " << okVar << " = false;\n"
+                       << "  }\n";
+                }
+                outValVar = "ulong(" + okVar + ")";
+                outValidVar = "true";
+                return;
+            }
+        }
     }
 
+    for (U32 pc = 0; pc < prog.num_instructions; ++pc) emitOneInst(pc);
     outValVar = R(prog.output_reg);
     outValidVar = V(prog.output_reg);
+}
+
+void emitProgramMsl(std::ostringstream &os,
+                    const TenzzaExprProgramDesc &prog,
+                    const int *colTypes,
+                    const std::string &prefix,
+                    const std::string &colsExpr,
+                    const std::string &predsExpr,
+                    const std::string &immExpr,
+                    U32 immBase,
+                    const std::string &rowExpr,
+                    const std::string &errFlagExpr,
+                    std::string &outValVar,
+                    std::string &outValidVar,
+                    const ColSlot *cols,
+                    const PreloadedColMap *preloaded) {
+    emitProgramMslImpl(os, prog, colTypes, prefix, colsExpr, predsExpr, immExpr, immBase,
+                       rowExpr, errFlagExpr, false, outValVar, outValidVar, cols, preloaded);
 }
 
 id<MTLComputePipelineState> getOrCompileJitPipeline(const std::string &cacheKey,
@@ -752,12 +1083,13 @@ id<MTLComputePipelineState> getOrCompileJitPipeline(const std::string &cacheKey,
     return st;
 }
 
-} // namespace
+} // namespace m8::jit
 
 namespace m8 {
+using namespace m8::jit;
 
-static bool aggSpecializationsDisabled(const TenzzaAggPlanDesc &plan,
-                                       const TenzzaAggFusedExprInput *fusion) {
+bool m8::jit::aggSpecializationsDisabled(const TenzzaAggPlanDesc &plan,
+                                         const TenzzaAggFusedExprInput *fusion) {
     if (specializationsDisabled()) return true;
     if (fusion) {
         if (specializationsDisabled(fusion->filter_prog_or_null)) return true;
@@ -830,7 +1162,7 @@ int jitEvalExpr(const TenzzaExprProgramDesc *prog,
     sig.mix(0x4558505231ULL);
     sig.mix(filterBitsOrNull != nullptr);
     sig.mix(out->d_valid_bits != nullptr);
-    hashProgramStructure(sig, *prog, colTypes, count);
+    hashProgramStructure(sig, *prog, colTypes, count, cols);
     const std::string key = "expr_" + sig.hex();
 
     std::ostringstream src;
@@ -857,15 +1189,17 @@ int jitEvalExpr(const TenzzaExprProgramDesc *prog,
         << "  if (active) {\n";
     std::string valVar, validVar;
     emitProgramMsl(src, *prog, colTypes, "e_", "cfg.cols", "preds", "cfg.imm", 0u,
-                   "row", "rowErr", valVar, validVar);
+                   "row", "rowErr", valVar, validVar, cols);
     src << "    outVal = " << valVar << "; outV = " << validVar << ";\n"
         << "    jitStoreCol(outData, cfg.outDtype, row, outV ? outVal : 0ul);\n"
         << "  } else if (row < rows) {\n"
         << "    jitStoreCol(outData, cfg.outDtype, row, 0ul);\n"
         << "  }\n"
         << "  uint ballot = uint(simd_vote::vote_t(simd_ballot(row < rows && outV)));\n"
-        << "  if (cfg.hasValidOut && lane == 0u && row < rows) {\n"
-        << "    outValid[row >> 5u] = ballot;\n"
+        << "  uint word32 = row >> 5u;\n"
+        << "  uint numWords32 = ((rows + 63u) >> 6u) * 2u;\n"
+        << "  if (cfg.hasValidOut && lane == 0u && word32 < numWords32) {\n"
+        << "    outValid[word32] = ballot;\n"
         << "  }\n"
         << "  bool anyErr = simd_any(rowErr);\n"
         << "  bool anyNull = simd_any(row < rows && !outV);\n"
@@ -896,12 +1230,71 @@ int jitEvalExpr(const TenzzaExprProgramDesc *prog,
     auto *status = static_cast<U32 *>(flagsBuf.ptr);
     *status = 0u;
 
+    // Determine if expression is provably overflow/error-free (skips synchronous CPU<->GPU flush!)
+    bool overflowFree = true;
+    bool anyInputNullable = (filterBitsOrNull != nullptr);
+    for (U32 i = 0; i < count; ++i) {
+        if (inputs[i].d_valid_bits != nullptr) anyInputNullable = true;
+    }
+    int regType[64];
+    std::fill_n(regType, 64, -1);
+    for (U32 pc = 0; pc < prog->num_instructions; ++pc) {
+        const auto &ins = prog->instructions[pc];
+        const int op = ins.opcode;
+        const int dt = ins.result_type;
+        const bool isFp = (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64);
+        const int s0t = (ins.src0_reg < 64u) ? regType[ins.src0_reg] : -1;
+        if (ins.dst_reg < 64u) regType[ins.dst_reg] = dt;
+        const bool safeCast = (op == TENZZA_EOP_CAST && (ins.flags & 8u) == 0u && s0t >= 0 &&
+            (isFp || (s0t <= TENZZA_DTYPE_I32 && dt == TENZZA_DTYPE_I64) ||
+             (s0t >= TENZZA_DTYPE_U8 && s0t <= TENZZA_DTYPE_U32 && (dt == TENZZA_DTYPE_I64 || dt == TENZZA_DTYPE_U64)) ||
+             (s0t == TENZZA_DTYPE_BOOL && dt <= TENZZA_DTYPE_U64)));
+        if (op == TENZZA_EOP_COLUMN || op == TENZZA_EOP_CONSTANT || op == TENZZA_EOP_REFERENCE ||
+            (op >= TENZZA_EOP_EQUAL && op <= TENZZA_EOP_NOT) ||
+            op == TENZZA_EOP_CASE_WHEN || op == TENZZA_EOP_COALESCE || op == TENZZA_EOP_NULLIF ||
+            op == TENZZA_EOP_IS_NULL || op == TENZZA_EOP_IS_NOT_NULL ||
+            op == TENZZA_EOP_IS_DISTINCT_FROM || op == TENZZA_EOP_IS_NOT_DISTINCT_FROM ||
+            (op >= TENZZA_EOP_IS_TRUE && op <= TENZZA_EOP_IS_NOT_FALSE) ||
+            op == TENZZA_EOP_GREATEST || op == TENZZA_EOP_LEAST ||
+            (op >= TENZZA_EOP_FLOOR && op <= TENZZA_EOP_SIGN) ||
+            (op >= TENZZA_EOP_BIT_AND && op <= TENZZA_EOP_BIT_NOT) ||
+            (op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) ||
+            (op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE) ||
+            op == TENZZA_EOP_TRY_CAST || safeCast ||
+            (isFp && op == TENZZA_EOP_DIVIDE) ||
+            ((isFp || (ins.flags & 2u) == 0u) && (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_MULTIPLY || op == TENZZA_EOP_NEG || op == TENZZA_EOP_ABS))) {
+            continue;
+        }
+        overflowFree = false;
+        break;
+    }
+    const bool isScaledAvgDiv = (rows && count == 1u && prog->num_instructions == 3u &&
+                                 prog->instructions[0].opcode == TENZZA_EOP_COLUMN &&
+                                 prog->instructions[1].opcode == TENZZA_EOP_CONSTANT &&
+                                 prog->instructions[2].opcode == TENZZA_EOP_DIVIDE &&
+                                 out->dtype == TENZZA_DTYPE_F64);
     const size_t grid = ((size_t(rows) + 255u) / 256u) * 256u;
     if (!dispatchPipeline(st, grid, 256u, false,
                           {cfgBuf.ptr, predicates, filterBitsOrNull, out->d_data,
                            out->d_valid_bits, flagsBuf.ptr})) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
+    if (overflowFree) {
+        if (isScaledAvgDiv) {
+            JitScratch average;
+            average.ptr = m8::exchangeAverage(inputs[0].d_data, nullptr);
+            if (average.ptr) {
+                if (!m8::dispatchRW("agg_scaled_average", rows, {average.ptr, out->d_data},
+                                    (1u << 1), &prog->instructions[1].imm_i64, sizeof(uint64_t))) {
+                    return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                }
+            }
+        }
+        out->row_count = rows;
+        out->has_nulls = (out->d_valid_bits != nullptr && anyInputNullable) ? 1u : 0u;
+        return TENZZA_EXPR_OK;
+    }
+    if (m8::hasPendingWork() && !m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     if (*status & 1u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
     if (rows && count == 1u && prog->num_instructions == 3u &&
         prog->instructions[0].opcode == TENZZA_EOP_COLUMN &&
@@ -910,8 +1303,8 @@ int jitEvalExpr(const TenzzaExprProgramDesc *prog,
         JitScratch average;
         average.ptr = m8::exchangeAverage(inputs[0].d_data, nullptr);
         if (average.ptr) {
-            if (!m8::dispatch("agg_scaled_average", rows, {average.ptr, out->d_data},
-                              &prog->instructions[1].imm_i64, sizeof(uint64_t))) {
+            if (!m8::dispatchRW("agg_scaled_average", rows, {average.ptr, out->d_data},
+                                (1u << 1), &prog->instructions[1].imm_i64, sizeof(uint64_t))) {
                 return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
             }
         }
@@ -948,11 +1341,14 @@ int jitEvalBitmask(const TenzzaExprProgramDesc *prog,
     bool needF64 = false, needI128 = false;
     if (!canJitProgram(*prog, colTypes, count, 0u, needF64, needI128)) return 1;
 
+    const bool needPop = (popcountOutOrNull != nullptr);
     Hash128 sig;
-    sig.mix(0x4249544D31ULL);
+    sig.mix(0x4249544D32ULL);
     sig.mix(inFilterBitsOrNull != nullptr);
     sig.mix(hasSip ? (1ULL + sipKeyColIdx) : 0ULL);
-    hashProgramStructure(sig, *prog, colTypes, count);
+    sig.mix(needPop);
+    hashProgramStructure(sig, *prog, colTypes, count, cols);
+    hashFilterConstClasses(sig, *prog);
     const std::string key = "bmask_" + sig.hex();
 
     std::ostringstream src;
@@ -981,23 +1377,31 @@ int jitEvalBitmask(const TenzzaExprProgramDesc *prog,
         << "  bool rowErr = false;\n"
         << "  if (keep) {\n";
     std::string valVar, validVar;
-    emitProgramMsl(src, *prog, colTypes, "f_", "cfg.cols", "preds", "cfg.imm", 0u,
-                   "row", "rowErr", valVar, validVar);
+    emitProgramMslImpl(src, *prog, colTypes, "f_", "cfg.cols", "preds", "cfg.imm", 0u,
+                       "row", "rowErr", true, valVar, validVar, cols);
     src << "    keep = " << validVar << " && (" << valVar << " != 0ul);\n"
         << "  }\n"
-        << "  uint ballot = uint(simd_vote::vote_t(simd_ballot(keep)));\n"
-        << "  if (lane == 0u && row < rows) {\n"
-        << "    dstWords[row >> 5u] = ballot;\n"
-        << "    sPop[simdId] = popcount(ballot);\n"
-        << "  } else if (lane == 0u) {\n"
-        << "    sPop[simdId] = 0u;\n"
-        << "  }\n"
-        << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        << "  if (simdId == 0u && lane == 0u) {\n"
-        << "    uint total = sPop[0] + sPop[1] + sPop[2] + sPop[3] + sPop[4] + sPop[5] + sPop[6] + sPop[7];\n"
-        << "    if (total) atomic_fetch_add_explicit(popOut, total, memory_order_relaxed);\n"
-        << "  }\n"
-        << "}\n";
+        << "  uint ballot = uint(simd_vote::vote_t(simd_ballot(keep)));\n";
+    src << "  uint word32 = row >> 5u;\n"
+        << "  uint numWords32 = ((rows + 63u) >> 6u) * 2u;\n";
+    if (needPop) {
+        src << "  if (lane == 0u && word32 < numWords32) {\n"
+            << "    dstWords[word32] = ballot;\n"
+            << "    sPop[simdId] = popcount(ballot);\n"
+            << "  } else if (lane == 0u) {\n"
+            << "    sPop[simdId] = 0u;\n"
+            << "  }\n"
+            << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            << "  if (simdId == 0u && lane == 0u) {\n"
+            << "    uint total = sPop[0] + sPop[1] + sPop[2] + sPop[3] + sPop[4] + sPop[5] + sPop[6] + sPop[7];\n"
+            << "    if (total) atomic_fetch_add_explicit(popOut, total, memory_order_relaxed);\n"
+            << "  }\n"
+            << "}\n";
+    } else {
+        src << "  (void)sPop; (void)simdId; (void)popOut;\n"
+            << "  if (lane == 0u && word32 < numWords32) dstWords[word32] = ballot;\n"
+            << "}\n";
+    }
 
     id<MTLComputePipelineState> st = getOrCompileJitPipeline(key, src.str(), "jit_bitmask");
     if (!st) return 1;
@@ -1020,7 +1424,9 @@ int jitEvalBitmask(const TenzzaExprProgramDesc *prog,
     *static_cast<U32 *>(popBuf.ptr) = 0u;
 
     const U64 words64 = (rows + 63ull) / 64ull;
-    if (words64) dstBits[words64 - 1u] = 0ull;
+    if (words64) {
+        if (!m8::fillZero(dstBits + (words64 - 1u), 8u)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    }
 
     const size_t grid = ((size_t(rows) + 255u) / 256u) * 256u;
     if (!dispatchPipeline(st, grid, 256u, false,
@@ -1029,7 +1435,10 @@ int jitEvalBitmask(const TenzzaExprProgramDesc *prog,
                            dstBits, popBuf.ptr})) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
-    if (popcountOutOrNull) *popcountOutOrNull = *static_cast<U32 *>(popBuf.ptr);
+    if (popcountOutOrNull) {
+        if (m8::hasPendingWork() && !m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        *popcountOutOrNull = *static_cast<U32 *>(popBuf.ptr);
+    }
     return TENZZA_EXPR_OK;
 }
 
@@ -1057,7 +1466,7 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
         ColSlot sl{};
         if (!resolveNumericCol(orig, sl, pins)) return false;
         for (U32 i = 0; i < numCols; ++i) {
-            if (cols[i].data == sl.data && cols[i].valid == sl.valid && cols[i].dtype == sl.dtype) {
+            if (cols[i].data == sl.data && cols[i].valid == sl.valid && cols[i].dtype == sl.dtype && cols[i].compFlags == sl.compFlags && cols[i].compBw == sl.compBw && cols[i].compBase == sl.compBase) {
                 mappedIdx = i;
                 return true;
             }
@@ -1155,19 +1564,23 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
     if (totalImms > 128u) return 1;
 
     Hash128 sig;
-    sig.mix(0x4147475531ULL);
+    for (U32 c = 0; c < numCols; ++c) sig.mix(colSlotCompMode(cols[c]));
+    sig.mix(0x4147475532ULL);
     sig.mix(plan.d_global_filter_bitmask_or_null != nullptr);
     sig.mix(hasSip ? (1ULL + mappedSipCol) : 0ULL);
     sig.mix(hasFilter);
     sig.mix(plan.num_aggs);
-    if (hasFilter) hashProgramStructure(sig, filtProg, colTypes, numCols);
+    if (hasFilter) {
+        hashProgramStructure(sig, filtProg, colTypes, numCols, cols);
+        hashFilterConstClasses(sig, filtProg);
+    }
     for (U32 a = 0; a < plan.num_aggs; ++a) {
         sig.mix(static_cast<U64>(plan.aggs[a].agg_op));
         sig.mix(aggHasProg[a]);
         sig.mix(aggColIdx[a]);
         sig.mix(static_cast<U64>(aggInputType[a]));
         sig.mix(static_cast<U64>(out.out_agg_cols[a].dtype));
-        if (aggHasProg[a]) hashProgramStructure(sig, aggProgs[a], colTypes, numCols);
+        if (aggHasProg[a]) hashProgramStructure(sig, aggProgs[a], colTypes, numCols, cols);
     }
     const std::string key = "aggu_" + sig.hex();
 
@@ -1205,8 +1618,13 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
         << "  const uint stride = cfg.numBlocks * 256u;\n"
         << "  bool anyErr = false;\n";
 
+    auto isNarrowInt = [](int dt) {
+        return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 ||
+               dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 || dt == TENZZA_DTYPE_U32 ||
+               dt == TENZZA_DTYPE_BOOL;
+    };
     for (U32 a = 0; a < plan.num_aggs; ++a) {
-        src << "  ulong alo" << a << " = 0ul; long ahi" << a << " = 0l; ulong acnt" << a << " = 0ul;\n";
+        src << "  ulong alo" << a << " = 0ul; long ahi" << a << " = 0l; uint acnt" << a << " = 0u;\n";
     }
 
     src << "  for (uint row = bid * 256u + tid; row < rows; row += stride) {\n"
@@ -1215,8 +1633,8 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
 
     if (hasFilter) {
         std::string fVal, fValid;
-        emitProgramMsl(src, filtProg, colTypes, "f_", "cfg.cols", "preds", "cfg.imm", filtImmBase,
-                       "row", "anyErr", fVal, fValid);
+        emitProgramMslImpl(src, filtProg, colTypes, "f_", "cfg.cols", "preds", "cfg.imm", filtImmBase,
+                           "row", "anyErr", true, fVal, fValid, cols);
         src << "    if (!" << fValid << " || " << fVal << " == 0ul) continue;\n";
     }
 
@@ -1224,29 +1642,31 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
         const int op = plan.aggs[a].agg_op;
         const int inDt = aggInputType[a];
         if (op == TENZZA_AGG_OP_COUNT_STAR) {
-            src << "    acnt" << a << " += 1ul;\n";
+            src << "    acnt" << a << " += 1u;\n";
             continue;
         }
         std::string valV, validV;
         src << "    {\n";
         if (aggHasProg[a]) {
             emitProgramMsl(src, aggProgs[a], colTypes, "a" + std::to_string(a) + "_",
-                           "cfg.cols", "preds", "cfg.imm", aggImmBase[a], "row", "anyErr", valV, validV);
+                           "cfg.cols", "preds", "cfg.imm", aggImmBase[a], "row", "anyErr", valV, validV, cols);
         } else {
             valV = "av";
             validV = "avk";
-            emitTypedColLoad(src, "cfg.cols", aggColIdx[a], aggInputType[a], "row", "av", "avk", true);
+            emitTypedColLoad(src, "cfg.cols", aggColIdx[a], aggInputType[a], "row", "av", "avk", true, colSlotCompMode(cols[aggColIdx[a]]));
         }
         src << "      if (" << validV << ") {\n";
         if (op == TENZZA_AGG_OP_COUNT) {
-            src << "        acnt" << a << " += 1ul;\n";
+            src << "        acnt" << a << " += 1u;\n";
         } else if (op == TENZZA_AGG_OP_SUM_I128 || op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_SUM_CHECKED_I128 ||
                    op == TENZZA_AGG_OP_AVG || op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
-            src << "        acnt" << a << " += 1ul;\n";
+            src << "        acnt" << a << " += 1u;\n";
             if (inDt == TENZZA_DTYPE_F64) {
                 src << "        alo" << a << " = f64_add(SoftF64{alo" << a << "}, SoftF64{" << valV << "}).bits;\n";
             } else if (inDt == TENZZA_DTYPE_F32) {
                 src << "        alo" << a << " = f64_add(SoftF64{alo" << a << "}, f64_from_f32(as_type<float>(uint(" << valV << ")))).bits;\n";
+            } else if (isNarrowInt(inDt)) {
+                src << "        alo" << a << " += " << valV << ";\n";
             } else if (inDt == TENZZA_DTYPE_U64) {
                 src << "        aggUAddU128(alo" << a << ", ahi" << a << ", " << valV << ");\n";
             } else {
@@ -1254,7 +1674,7 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
             }
         } else if (op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) {
             const bool isMin = (op == TENZZA_AGG_OP_MIN);
-            src << "        if (acnt" << a << " == 0ul) { alo" << a << " = " << valV << "; acnt" << a << " = 1ul; } else {\n";
+            src << "        if (acnt" << a << " == 0u) { alo" << a << " = " << valV << "; acnt" << a << " = 1u; } else {\n";
             if (inDt == TENZZA_DTYPE_F64) {
                 src << "          if (f64_cmp_total_order(SoftF64{" << valV << "}, SoftF64{alo" << a << "}) "
                     << (isMin ? "< 0" : "> 0") << ") alo" << a << " = " << valV << ";\n";
@@ -1272,6 +1692,16 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
     }
     src << "  }\n"
         << "  if (simd_any(anyErr) && lane == 0u) atomic_fetch_or_explicit(errFlags, 1u, memory_order_relaxed);\n";
+    for (U32 a = 0; a < plan.num_aggs; ++a) {
+        const int op = plan.aggs[a].agg_op;
+        const int inDt = aggInputType[a];
+        const bool isSumAvg = (op == TENZZA_AGG_OP_SUM_I128 || op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_SUM_CHECKED_I128 ||
+                               op == TENZZA_AGG_OP_AVG || op == TENZZA_AGG_OP_AVG_CHECKED_I128);
+        src << "  ulong acnt64_" << a << " = ulong(acnt" << a << ");\n";
+        if (isSumAvg && isNarrowInt(inDt) && isSignedType(inDt)) {
+            src << "  ahi" << a << " = (long(alo" << a << ") < 0l) ? -1l : 0l;\n";
+        }
+    }
 
     for (U32 a = 0; a < plan.num_aggs; ++a) {
         const int op = plan.aggs[a].agg_op;
@@ -1282,11 +1712,11 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
         src << "  for (ushort d = 16u; d > 0u; d >>= 1u) {\n"
             << "    ulong olo = jitSimdShuffleDownU64(alo" << a << ", d);\n"
             << "    long ohi = long(jitSimdShuffleDownU64(ulong(ahi" << a << "), d));\n"
-            << "    ulong ocnt = jitSimdShuffleDownU64(acnt" << a << ", d);\n";
+            << "    ulong ocnt = jitSimdShuffleDownU64(acnt64_" << a << ", d);\n";
         if (isMinMax) {
             const bool isMin = (op == TENZZA_AGG_OP_MIN);
             src << "    if (ocnt != 0ul) {\n"
-                << "      if (acnt" << a << " == 0ul) { alo" << a << " = olo; acnt" << a << " = 1ul; } else {\n";
+                << "      if (acnt64_" << a << " == 0ul) { alo" << a << " = olo; acnt64_" << a << " = 1ul; } else {\n";
             if (inDt == TENZZA_DTYPE_F64) {
                 src << "        if (f64_cmp_total_order(SoftF64{olo}, SoftF64{alo" << a << "}) " << (isMin ? "< 0" : "> 0") << ") alo" << a << " = olo;\n";
             } else if (inDt == TENZZA_DTYPE_F32) {
@@ -1298,14 +1728,14 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
             }
             src << "      }\n    }\n";
         } else if (isSumAvg && isFloatType(inDt)) {
-            src << "    alo" << a << " = f64_add(SoftF64{alo" << a << "}, SoftF64{olo}).bits; acnt" << a << " += ocnt;\n";
+            src << "    alo" << a << " = f64_add(SoftF64{alo" << a << "}, SoftF64{olo}).bits; acnt64_" << a << " += ocnt;\n";
         } else if (isSumAvg) {
-            src << "    aggUCombineI128(alo" << a << ", ahi" << a << ", olo, ohi); acnt" << a << " += ocnt;\n";
+            src << "    aggUCombineI128(alo" << a << ", ahi" << a << ", olo, ohi); acnt64_" << a << " += ocnt;\n";
         } else {
-            src << "    acnt" << a << " += ocnt;\n";
+            src << "    acnt64_" << a << " += ocnt;\n";
         }
         src << "  }\n"
-            << "  if (lane == 0u) sBuf[simdId * " << plan.num_aggs << "u + " << a << "u] = {alo" << a << ", ahi" << a << ", acnt" << a << ", 0ul};\n";
+            << "  if (lane == 0u) sBuf[simdId * " << plan.num_aggs << "u + " << a << "u] = {alo" << a << ", ahi" << a << ", acnt64_" << a << ", 0ul};\n";
     }
 
     src << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -1356,7 +1786,7 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
         ColSlot cols[32];
         I64 imm[128];
     };
-    const U32 numBlocks = std::min<U32>(256u, std::max<U32>(1u, U32((table.row_count + 4095ull) / 4096ull)));
+    const U32 numBlocks = std::min<U32>(512u, std::max<U32>(1u, U32((table.row_count + 4095ull) / 4096ull)));
     JitScratch cfgBuf, partBuf, errBuf;
     const size_t partBytes = size_t(numBlocks) * plan.num_aggs * sizeof(AggUState);
     if (!cfgBuf.alloc(sizeof(AggUJitCfg)) || !partBuf.alloc(partBytes) || !errBuf.alloc(4)) {
@@ -1391,6 +1821,7 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
                            partBuf.ptr, errBuf.ptr})) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     if (*static_cast<U32 *>(errBuf.ptr) & 1u) return TENZZA_AGG_ERR_OVERFLOW;
 
     const auto *parts = static_cast<const AggUState *>(partBuf.ptr);
@@ -1517,598 +1948,9 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
     return TENZZA_AGG_OK;
 }
 
-int jitEvalFusedAggGrouped(const TenzzaTableDesc &table,
-                           const TenzzaAggPlanDesc &plan,
-                           const TenzzaAggFusedExprInput *fusion,
-                           const TenzzaJoinBloomFilterHandle *sipBloomOrNull,
-                           uint32_t sipKeyColIdx,
-                           TenzzaAggResultDesc &out) {
-    if (aggSpecializationsDisabled(plan, fusion) || !plan.num_keys || plan.num_keys > 4u || plan.has_limit ||
-        !plan.num_aggs || plan.num_aggs > 10u || table.row_count < 4096ull ||
-        table.row_count > UINT32_MAX || !out.out_agg_cols || !out.capacity_groups) {
-        return 1;
-    }
-    if (plan.variant_hint == TENZZA_AGG_VARIANT_A2_SMEM_SPILL ||
-        plan.variant_hint == TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED ||
-        plan.variant_hint == TENZZA_AGG_VARIANT_A6_SORT_RADIX257) {
-        return 1;
-    }
-    bool hasAnyFusion = (fusion && fusion->filter_prog_or_null != nullptr) ||
-                        (sipBloomOrNull && sipBloomOrNull->d_bloom_words && sipBloomOrNull->num_blocks > 0u);
-    if (!hasAnyFusion && fusion && fusion->agg_progs_or_null) {
-        for (U32 a = 0; a < plan.num_aggs; ++a) {
-            if (fusion->agg_progs_or_null[a] != nullptr) {
-                hasAnyFusion = true;
-                break;
-            }
-        }
-    }
-    if (!hasAnyFusion) return 1;
-
-    const bool hasSip = sipBloomOrNull && sipBloomOrNull->d_bloom_words && sipBloomOrNull->num_blocks > 0u;
-    if (hasSip && (sipKeyColIdx >= table.num_cols || !isJitIntOrBool(table.cols[sipKeyColIdx].dtype))) return 1;
-
-    ColSlot cols[32]{};
-    TenzzaColumnView pinnedCols[32]{};
-    int colTypes[32]{};
-    U32 numCols = 0u;
-    std::vector<std::shared_ptr<void>> pins;
-    auto addCol = [&](const TenzzaColumnView &orig, U32 &mappedIdx) -> bool {
-        TenzzaColumnView flatCol = orig;
-        if (flatCol.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && !flatCol.d_indexed_row_ids) {
-            auto pin = m8::pinFixed(flatCol);
-            if (!pin) return false;
-            pins.push_back(std::move(pin));
-        }
-        ColSlot sl{};
-        if (!resolveNumericCol(flatCol, sl, pins)) return false;
-        for (U32 i = 0; i < numCols; ++i) {
-            if (cols[i].data == sl.data && cols[i].valid == sl.valid && cols[i].dtype == sl.dtype) {
-                mappedIdx = i;
-                return true;
-            }
-        }
-        if (numCols >= 32u) return false;
-        mappedIdx = numCols;
-        cols[numCols] = sl;
-        pinnedCols[numCols] = flatCol;
-        colTypes[numCols] = flatCol.dtype;
-        ++numCols;
-        return true;
-    };
-
-    U32 keyMapped[4]{};
-    for (U32 k = 0; k < plan.num_keys; ++k) {
-        if (plan.keys[k].is_expr || (fusion && fusion->key_progs_or_null && fusion->key_progs_or_null[k] != nullptr) || plan.keys[k].col_idx >= table.num_cols) return 1;
-        const auto &kc = table.cols[plan.keys[k].col_idx];
-        if (!isJitIntOrBool(kc.dtype)) return 1;
-        if (!addCol(kc, keyMapped[k])) return 1;
-    }
-
-    U32 mappedSipCol = 0u;
-    if (hasSip && !addCol(table.cols[sipKeyColIdx], mappedSipCol)) return 1;
-
-    auto remapProg = [&](const TenzzaExprProgramDesc &src, const TenzzaColumnView *srcCols, U32 nSrc,
-                         TenzzaExprProgramDesc &dst) -> bool {
-        dst = src;
-        if (!srcCols) {
-            srcCols = table.cols;
-            nSrc = table.num_cols;
-        }
-        for (U32 pc = 0; pc < dst.num_instructions; ++pc) {
-            if (dst.instructions[pc].opcode == TENZZA_EOP_COLUMN) {
-                const U32 ci = dst.instructions[pc].src0_reg;
-                if (ci >= nSrc) return false;
-                U32 mapped = 0u;
-                if (!addCol(srcCols[ci], mapped)) return false;
-                dst.instructions[pc].src0_reg = static_cast<uint8_t>(mapped);
-            }
-        }
-        return true;
-    };
-
-    bool hasFilter = false;
-    TenzzaExprProgramDesc filtProg{};
-    if (fusion && fusion->filter_prog_or_null) {
-        if (fusion->filter_prog_or_null->output_dtype != TENZZA_DTYPE_BOOL) return 1;
-        if (!remapProg(*fusion->filter_prog_or_null, fusion->filter_cols_or_null,
-                       fusion->num_filter_cols, filtProg)) return 1;
-        hasFilter = true;
-    }
-
-    TenzzaExprProgramDesc aggProgs[10]{};
-    bool aggHasProg[10]{};
-    U32 aggColIdx[10]{};
-    int aggInputType[10]{};
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        const auto &sp = plan.aggs[a];
-        if (sp.has_filter_mask || sp.val_transform != 0u || sp.collation_is_non_binary) return 1;
-        const int op = sp.agg_op;
-        if (op != TENZZA_AGG_OP_COUNT_STAR && op != TENZZA_AGG_OP_COUNT &&
-            op != TENZZA_AGG_OP_SUM_I128 && op != TENZZA_AGG_OP_SUM_F64 && op != TENZZA_AGG_OP_SUM_CHECKED_I128 &&
-            op != TENZZA_AGG_OP_AVG && op != TENZZA_AGG_OP_AVG_CHECKED_I128) {
-            return 1;
-        }
-        if (out.out_agg_cols[a].storage_kind != TENZZA_STORAGE_FLAT || !out.out_agg_cols[a].d_data) return 1;
-        if (out.out_agg_cols[a].dtype == TENZZA_DTYPE_VARCHAR) return 1;
-        const TenzzaExprProgramDesc *ap =
-            (fusion && fusion->agg_progs_or_null) ? fusion->agg_progs_or_null[a] : nullptr;
-        if (ap) {
-            const TenzzaColumnView *ac =
-                (fusion->agg_prog_cols_or_null) ? fusion->agg_prog_cols_or_null[a] : nullptr;
-            const U32 nac = (fusion->agg_prog_num_cols_or_null) ? fusion->agg_prog_num_cols_or_null[a] : 0u;
-            if (!remapProg(*ap, ac, nac, aggProgs[a])) return 1;
-            aggHasProg[a] = true;
-            aggInputType[a] = aggProgs[a].output_dtype;
-        } else if (op != TENZZA_AGG_OP_COUNT_STAR) {
-            if (sp.has_expr_input || sp.value_col_idx >= table.num_cols) return 1;
-            if (!addCol(table.cols[sp.value_col_idx], aggColIdx[a])) return 1;
-            aggInputType[a] = table.cols[sp.value_col_idx].dtype;
-        } else {
-            aggInputType[a] = TENZZA_DTYPE_I64;
-        }
-        if (isFloatType(aggInputType[a])) return 1;
-    }
-
-    bool needF64 = false, needI128 = true;
-    U32 totalImms = 0u;
-    U32 filtImmBase = 0u;
-    if (hasFilter) {
-        if (!canJitProgram(filtProg, colTypes, numCols, 0u, needF64, needI128)) return 1;
-        totalImms += filtProg.num_instructions;
-    }
-    U32 aggImmBase[10]{};
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        aggImmBase[a] = totalImms;
-        if (aggHasProg[a]) {
-            if (!canJitProgram(aggProgs[a], colTypes, numCols, 0u, needF64, needI128)) return 1;
-            totalImms += aggProgs[a].num_instructions;
-        }
-    }
-    if (totalImms > 128u) return 1;
-
-    constexpr U32 kSmemSlots = 64u;
-    constexpr U32 kGlobalCap = 512u;
-
-    Hash128 sig;
-    sig.mix(0x4147474731ULL);
-    sig.mix(plan.d_global_filter_bitmask_or_null != nullptr);
-    sig.mix(hasSip ? (1ULL + mappedSipCol) : 0ULL);
-    sig.mix(hasFilter);
-    sig.mix(plan.num_keys);
-    sig.mix(plan.num_aggs);
-    for (U32 k = 0; k < plan.num_keys; ++k) {
-        sig.mix(keyMapped[k]);
-        sig.mix(static_cast<U64>(colTypes[keyMapped[k]]));
-    }
-    if (hasFilter) hashProgramStructure(sig, filtProg, colTypes, numCols);
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        sig.mix(static_cast<U64>(plan.aggs[a].agg_op));
-        sig.mix(aggHasProg[a]);
-        sig.mix(aggColIdx[a]);
-        sig.mix(static_cast<U64>(aggInputType[a]));
-        if (aggHasProg[a]) hashProgramStructure(sig, aggProgs[a], colTypes, numCols);
-    }
-    const std::string key = "aggg_" + sig.hex();
-
-    std::ostringstream src;
-    src << softMathSource() << "\n" << kCommonJitHelpers << "\n";
-    src << "struct AggGJitCfg {\n"
-        << "  uint rows, numBlocks, bloomBlocks, sipKeyCol, hasSip, hasGlobalMask;\n"
-        << "  JitColSlot cols[32];\n"
-        << "  long imm[128];\n"
-        << "};\n"
-        << "struct AggGSlotOut {\n"
-        << "  uint repRow;\n"
-        << "  uint valid;\n"
-        << "  ulong lo[" << plan.num_aggs << "];\n"
-        << "  long hi[" << plan.num_aggs << "];\n"
-        << "  ulong cnt[" << plan.num_aggs << "];\n"
-        << "};\n"
-        << "inline void atomicAdd96(threadgroup atomic_uint *p, long v) {\n"
-        << "  uint lo = uint(ulong(v));\n"
-        << "  uint mid = uint(ulong(v) >> 32u);\n"
-        << "  uint hi = (v < 0l) ? 0xFFFFFFFFu : 0u;\n"
-        << "  uint oldLo = atomic_fetch_add_explicit(p + 0u, lo, memory_order_relaxed);\n"
-        << "  uint c1 = (oldLo + lo < oldLo) ? 1u : 0u;\n"
-        << "  uint mAdd = mid + c1;\n"
-        << "  uint c2 = (mAdd < mid) ? 1u : 0u;\n"
-        << "  uint oldMid = atomic_fetch_add_explicit(p + 1u, mAdd, memory_order_relaxed);\n"
-        << "  c2 += (oldMid + mAdd < oldMid) ? 1u : 0u;\n"
-        << "  uint hAdd = hi + c2;\n"
-        << "  if (hAdd) atomic_fetch_add_explicit(p + 2u, hAdd, memory_order_relaxed);\n"
-        << "}\n"
-        << "inline void atomicAddU96(threadgroup atomic_uint *p, ulong v) {\n"
-        << "  uint lo = uint(v), mid = uint(v >> 32u);\n"
-        << "  uint oldLo = atomic_fetch_add_explicit(p + 0u, lo, memory_order_relaxed);\n"
-        << "  uint c1 = (oldLo + lo < oldLo) ? 1u : 0u;\n"
-        << "  uint mAdd = mid + c1;\n"
-        << "  uint c2 = (mAdd < mid) ? 1u : 0u;\n"
-        << "  uint oldMid = atomic_fetch_add_explicit(p + 1u, mAdd, memory_order_relaxed);\n"
-        << "  c2 += (oldMid + mAdd < oldMid) ? 1u : 0u;\n"
-        << "  if (c2) atomic_fetch_add_explicit(p + 2u, c2, memory_order_relaxed);\n"
-        << "}\n"
-        << "kernel void jit_agg_g(constant AggGJitCfg &cfg [[buffer(0)]],\n"
-        << "                      device const ulong *globalMask [[buffer(1)]],\n"
-        << "                      device const uint *bloomWords [[buffer(2)]],\n"
-        << "                      device AggGSlotOut *blockOut [[buffer(3)]],\n"
-        << "                      device atomic_uint *statusFlags [[buffer(4)]],\n"
-        << "                      uint bid [[threadgroup_position_in_grid]],\n"
-        << "                      uint tid [[thread_index_in_threadgroup]]) {\n"
-        << "  constexpr uint kSlots = " << kSmemSlots << "u;\n"
-        << "  constexpr uint kAggs = " << plan.num_aggs << "u;\n"
-        << "  threadgroup atomic_uint sRep[kSlots];\n"
-        << "  threadgroup ulong sKey[kSlots * " << plan.num_keys << "u];\n"
-        << "  threadgroup uint sKeyV[kSlots];\n"
-        << "  threadgroup atomic_uint sAcc[kSlots * kAggs * 4u];\n"
-        << "  threadgroup atomic_uint sOverflow;\n"
-        << "  if (tid < kSlots) {\n"
-        << "    atomic_store_explicit(&sRep[tid], 0xFFFFFFFFu, memory_order_relaxed);\n"
-        << "    sKeyV[tid] = 0u;\n"
-        << "  }\n"
-        << "  for (uint i = tid; i < kSlots * kAggs * 4u; i += 256u) {\n"
-        << "    atomic_store_explicit(&sAcc[i], 0u, memory_order_relaxed);\n"
-        << "  }\n"
-        << "  if (tid == 0u) atomic_store_explicit(&sOverflow, 0u, memory_order_relaxed);\n"
-        << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        << "  const uint numPreds = 0u;\n"
-        << "  device const uchar *preds = nullptr;\n"
-        << "  const uint rows = cfg.rows;\n"
-        << "  const uint stride = cfg.numBlocks * 256u;\n"
-        << "  bool anyErr = false;\n"
-        << "  for (uint row = bid * 256u + tid; row < rows; row += stride) {\n"
-        << "    if (atomic_load_explicit(&sOverflow, memory_order_relaxed)) break;\n"
-        << "    if (cfg.hasGlobalMask && !jitBit(globalMask, row)) continue;\n"
-        << "    if (cfg.hasSip && !jitSipProbe(cfg.cols[cfg.sipKeyCol], row, bloomWords, cfg.bloomBlocks)) continue;\n";
-
-    if (hasFilter) {
-        std::string fVal, fValid;
-        emitProgramMsl(src, filtProg, colTypes, "f_", "cfg.cols", "preds", "cfg.imm", filtImmBase,
-                       "row", "anyErr", fVal, fValid);
-        src << "    if (!" << fValid << " || " << fVal << " == 0ul) continue;\n";
-    }
-
-    src << "    uint kvMask = 0u; uint h = 2166136261u;\n";
-    for (U32 k = 0; k < plan.num_keys; ++k) {
-        src << "    bool kv" << k << " = false; ulong k" << k << " = jitLoadCol(cfg.cols[" << keyMapped[k] << "], row, kv" << k << ");\n"
-            << "    if (kv" << k << ") { kvMask |= (1u << " << k << "u); h = (h ^ uint(k" << k << ")) * 16777619u; h = (h ^ uint(k" << k << " >> 32u)) * 16777619u; } else { k" << k << " = 0ul; h = (h ^ 0x9E3779B9u) * 16777619u; }\n";
-    }
-    src << "    h ^= (h >> 16u);\n"
-        << "    uint slot = h & (kSlots - 1u);\n"
-        << "    uint found = 0xFFFFFFFFu;\n"
-        << "    for (uint probe = 0u; probe < kSlots; ++probe) {\n"
-        << "      uint cur = atomic_load_explicit(&sRep[slot], memory_order_relaxed);\n"
-        << "      if (cur == 0xFFFFFFFFu) {\n"
-        << "        uint expected = 0xFFFFFFFFu;\n"
-        << "        if (atomic_compare_exchange_weak_explicit(&sRep[slot], &expected, 0xFFFFFFFEu, memory_order_relaxed, memory_order_relaxed)) {\n";
-    for (U32 k = 0; k < plan.num_keys; ++k) {
-        src << "          sKey[slot * " << plan.num_keys << "u + " << k << "u] = k" << k << ";\n";
-    }
-    src << "          sKeyV[slot] = kvMask;\n"
-        << "          atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_relaxed, thread_scope_threadgroup);\n"
-        << "          atomic_store_explicit(&sRep[slot], row, memory_order_relaxed);\n"
-        << "          found = slot; break;\n"
-        << "        }\n"
-        << "        cur = expected;\n"
-        << "      }\n"
-        << "      if (cur == 0xFFFFFFFEu) {\n"
-        << "        uint spins = 0u;\n"
-        << "        while ((cur = atomic_load_explicit(&sRep[slot], memory_order_relaxed)) == 0xFFFFFFFEu && ++spins < 4096u) {}\n"
-        << "        if (cur == 0xFFFFFFFEu) { atomic_store_explicit(&sOverflow, 1u, memory_order_relaxed); break; }\n"
-        << "      }\n"
-        << "      bool eq = (sKeyV[slot] == kvMask);\n";
-    for (U32 k = 0; k < plan.num_keys; ++k) {
-        src << "      eq = eq && (sKey[slot * " << plan.num_keys << "u + " << k << "u] == k" << k << ");\n";
-    }
-    src << "      if (eq) { found = slot; break; }\n"
-        << "      slot = (slot + 1u) & (kSlots - 1u);\n"
-        << "    }\n"
-        << "    if (found == 0xFFFFFFFFu) { atomic_store_explicit(&sOverflow, 1u, memory_order_relaxed); break; }\n";
-
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        const int op = plan.aggs[a].agg_op;
-        const int inDt = aggInputType[a];
-        if (op == TENZZA_AGG_OP_COUNT_STAR) {
-            src << "    atomic_fetch_add_explicit(&sAcc[(found * kAggs + " << a << "u) * 4u + 3u], 1u, memory_order_relaxed);\n";
-            continue;
-        }
-        std::string valV, validV;
-        src << "    {\n";
-        if (aggHasProg[a]) {
-            emitProgramMsl(src, aggProgs[a], colTypes, "a" + std::to_string(a) + "_",
-                           "cfg.cols", "preds", "cfg.imm", aggImmBase[a], "row", "anyErr", valV, validV);
-        } else {
-            valV = "av";
-            validV = "avk";
-            emitTypedColLoad(src, "cfg.cols", aggColIdx[a], aggInputType[a], "row", "av", "avk", true);
-        }
-        src << "      if (" << validV << ") {\n"
-            << "        threadgroup atomic_uint *ap = &sAcc[(found * kAggs + " << a << "u) * 4u];\n";
-        if (op == TENZZA_AGG_OP_COUNT) {
-            src << "        atomic_fetch_add_explicit(ap + 3u, 1u, memory_order_relaxed);\n";
-        } else {
-            if (inDt == TENZZA_DTYPE_U64) src << "        atomicAddU96(ap, " << valV << ");\n";
-            else src << "        atomicAdd96(ap, long(" << valV << "));\n";
-            src << "        atomic_fetch_add_explicit(ap + 3u, 1u, memory_order_relaxed);\n";
-        }
-        src << "      }\n    }\n";
-    }
-    src << "  }\n"
-        << "  if (anyErr) atomic_fetch_or_explicit(statusFlags, 1u, memory_order_relaxed);\n"
-        << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        << "  if (tid == 0u && atomic_load_explicit(&sOverflow, memory_order_relaxed)) {\n"
-        << "    atomic_fetch_or_explicit(statusFlags, 2u, memory_order_relaxed);\n"
-        << "  }\n"
-        << "  if (tid < kSlots) {\n"
-        << "    uint rep = atomic_load_explicit(&sRep[tid], memory_order_relaxed);\n"
-        << "    AggGSlotOut outS;\n"
-        << "    outS.repRow = rep;\n"
-        << "    outS.valid = (rep < rows) ? 1u : 0u;\n"
-        << "    if (outS.valid) {\n"
-        << "      for (uint a = 0u; a < kAggs; ++a) {\n"
-        << "        threadgroup atomic_uint *ap = &sAcc[(tid * kAggs + a) * 4u];\n"
-        << "        uint w0 = atomic_load_explicit(ap + 0u, memory_order_relaxed);\n"
-        << "        uint w1 = atomic_load_explicit(ap + 1u, memory_order_relaxed);\n"
-        << "        uint w2 = atomic_load_explicit(ap + 2u, memory_order_relaxed);\n"
-        << "        uint c0 = atomic_load_explicit(ap + 3u, memory_order_relaxed);\n"
-        << "        outS.lo[a] = ulong(w0) | (ulong(w1) << 32u);\n"
-        << "        outS.hi[a] = long(int(w2));\n"
-        << "        outS.cnt[a] = ulong(c0);\n"
-        << "      }\n"
-        << "    }\n"
-        << "    blockOut[bid * kSlots + tid] = outS;\n"
-        << "  }\n}\n";
-
-    id<MTLComputePipelineState> st = getOrCompileJitPipeline(key, src.str(), "jit_agg_g");
-    if (!st) return 1;
-
-    struct AggGJitCfg {
-        U32 rows, numBlocks, bloomBlocks, sipKeyCol, hasSip, hasGlobalMask;
-        ColSlot cols[32];
-        I64 imm[128];
-    };
-    const size_t slotOutBytes = 8u + size_t(plan.num_aggs) * 24u;
-    const U32 numBlocks = std::min<U32>(128u, std::max<U32>(1u, U32((table.row_count + 8191ull) / 8192ull)));
-    const size_t outBufBytes = size_t(numBlocks) * kSmemSlots * slotOutBytes;
-
-    JitScratch cfgBuf, outBuf, statBuf;
-    if (!cfgBuf.alloc(sizeof(AggGJitCfg)) || !outBuf.alloc(outBufBytes) || !statBuf.alloc(4)) {
-        return TENZZA_AGG_ERR_DEVICE_ALLOC;
-    }
-    auto *cfg = static_cast<AggGJitCfg *>(cfgBuf.ptr);
-    std::memset(cfg, 0, sizeof(AggGJitCfg));
-    cfg->rows = U32(table.row_count);
-    cfg->numBlocks = numBlocks;
-    cfg->bloomBlocks = hasSip ? U32(sipBloomOrNull->num_blocks) : 0u;
-    cfg->sipKeyCol = mappedSipCol;
-    cfg->hasSip = hasSip ? 1u : 0u;
-    cfg->hasGlobalMask = plan.d_global_filter_bitmask_or_null != nullptr ? 1u : 0u;
-    for (U32 c = 0; c < numCols; ++c) cfg->cols[c] = cols[c];
-    if (hasFilter) {
-        for (U32 pc = 0; pc < filtProg.num_instructions; ++pc) {
-            cfg->imm[filtImmBase + pc] = filtProg.instructions[pc].imm_i64;
-        }
-    }
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        if (aggHasProg[a]) {
-            for (U32 pc = 0; pc < aggProgs[a].num_instructions; ++pc) {
-                cfg->imm[aggImmBase[a] + pc] = aggProgs[a].instructions[pc].imm_i64;
-            }
-        }
-    }
-    *static_cast<U32 *>(statBuf.ptr) = 0u;
-
-    if (!dispatchPipeline(st, numBlocks, 256u, true,
-                          {cfgBuf.ptr, plan.d_global_filter_bitmask_or_null,
-                           hasSip ? sipBloomOrNull->d_bloom_words : nullptr,
-                           outBuf.ptr, statBuf.ptr})) {
-        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-    }
-    const U32 stFlags = *static_cast<U32 *>(statBuf.ptr);
-    if (stFlags & 1u) return TENZZA_AGG_ERR_OVERFLOW;
-    if (stFlags & 2u) return 1;
-
-    struct HostKey {
-        U64 vals[4]{};
-        U32 validMask = 0u;
-        bool operator==(const HostKey &o) const {
-            return validMask == o.validMask && std::memcmp(vals, o.vals, sizeof(vals)) == 0;
-        }
-    };
-    struct HostGroup {
-        HostKey key;
-        U32 repRow = 0u;
-        __int128 sum[10]{};
-        U64 cnt[10]{};
-    };
-
-    auto readHostKey = [&](U32 row) -> HostKey {
-        HostKey hk{};
-        for (U32 k = 0; k < plan.num_keys; ++k) {
-            const auto &kc = pinnedCols[keyMapped[k]];
-            bool ok = !kc.d_valid_bits || ((kc.d_valid_bits[row >> 6u] >> (row & 63u)) & 1ull) != 0ull;
-            if (!ok) continue;
-            hk.validMask |= (1u << k);
-            const auto *raw = static_cast<const uint8_t *>(kc.d_data);
-            switch (kc.dtype) {
-            case TENZZA_DTYPE_I8:  hk.vals[k] = U64(I64(reinterpret_cast<const int8_t *>(raw)[row])); break;
-            case TENZZA_DTYPE_I16: hk.vals[k] = U64(I64(reinterpret_cast<const int16_t *>(raw)[row])); break;
-            case TENZZA_DTYPE_I32: hk.vals[k] = U64(I64(reinterpret_cast<const int32_t *>(raw)[row])); break;
-            case TENZZA_DTYPE_I64: hk.vals[k] = U64(reinterpret_cast<const int64_t *>(raw)[row]); break;
-            case TENZZA_DTYPE_U8:
-            case TENZZA_DTYPE_BOOL: hk.vals[k] = raw[row]; break;
-            case TENZZA_DTYPE_U16: hk.vals[k] = reinterpret_cast<const uint16_t *>(raw)[row]; break;
-            case TENZZA_DTYPE_U32: hk.vals[k] = reinterpret_cast<const uint32_t *>(raw)[row]; break;
-            case TENZZA_DTYPE_U64: hk.vals[k] = reinterpret_cast<const uint64_t *>(raw)[row]; break;
-            default: break;
-            }
-        }
-        return hk;
-    };
-
-    std::vector<HostGroup> groups;
-    groups.reserve(64);
-    const auto *rawSlots = static_cast<const uint8_t *>(outBuf.ptr);
-    const size_t nAggs = plan.num_aggs;
-    for (U32 b = 0; b < numBlocks; ++b) {
-        for (U32 s = 0; s < kSmemSlots; ++s) {
-            const auto *p = rawSlots + (size_t(b) * kSmemSlots + s) * slotOutBytes;
-            U32 repRow = 0u, valid = 0u;
-            std::memcpy(&repRow, p, 4);
-            std::memcpy(&valid, p + 4, 4);
-            if (!valid) continue;
-            const auto *loArr = reinterpret_cast<const U64 *>(p + 8);
-            const auto *hiArr = reinterpret_cast<const I64 *>(p + 8 + nAggs * 8);
-            const auto *cntArr = reinterpret_cast<const U64 *>(p + 8 + nAggs * 16);
-            HostKey hk = readHostKey(repRow);
-            size_t gIdx = groups.size();
-            for (size_t i = 0; i < groups.size(); ++i) {
-                if (groups[i].key == hk) {
-                    gIdx = i;
-                    break;
-                }
-            }
-            if (gIdx == groups.size()) {
-                if (groups.size() >= kGlobalCap) return 1;
-                HostGroup ng{};
-                ng.key = hk;
-                ng.repRow = repRow;
-                groups.push_back(ng);
-            }
-            auto &g = groups[gIdx];
-            if (repRow < g.repRow) g.repRow = repRow;
-            for (size_t a = 0; a < nAggs; ++a) {
-                __int128 pv = (static_cast<__int128>(hiArr[a]) << 64) | static_cast<unsigned __int128>(loArr[a]);
-                g.sum[a] += pv;
-                g.cnt[a] += cntArr[a];
-            }
-        }
-    }
-
-    const U64 gCount = groups.size();
-    if (gCount > out.capacity_groups) return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
-    out.out_num_groups = gCount;
-    out.executed_variant = TENZZA_AGG_VARIANT_A1_SMEM_DIRECT;
-    out.peak_scratch_bytes = sizeof(AggGJitCfg) + outBufBytes + 4u;
-    out.spill_triggered = 0u;
-    out.partitions_processed = 1u;
-
-    if (out.d_rep_row_ids_out) {
-        for (U64 g = 0; g < gCount; ++g) out.d_rep_row_ids_out[g] = groups[g].repRow;
-    }
-
-    const size_t maskBytes = ((gCount + 63ull) / 64ull) * 8ull;
-    if (out.out_key_cols) {
-        for (U32 k = 0; k < plan.num_keys; ++k) {
-            auto &dst = out.out_key_cols[k];
-            const U32 w = kTypeWidths[dst.dtype];
-            if (dst.d_valid_bits) std::memset(dst.d_valid_bits, 0, maskBytes);
-            bool anyNull = false;
-            for (U64 g = 0; g < gCount; ++g) {
-                const bool ok = (groups[g].key.validMask & (1u << k)) != 0u;
-                if (ok) {
-                    std::memcpy(static_cast<uint8_t *>(dst.d_data) + g * w, &groups[g].key.vals[k], w);
-                    if (dst.d_valid_bits) dst.d_valid_bits[g >> 6u] |= (1ull << (g & 63u));
-                } else {
-                    std::memset(static_cast<uint8_t *>(dst.d_data) + g * w, 0, w);
-                    anyNull = true;
-                }
-            }
-            dst.row_count = gCount;
-            dst.has_nulls = anyNull ? 1u : 0u;
-        }
-    }
-
-    for (U32 a = 0; a < plan.num_aggs; ++a) {
-        const int op = plan.aggs[a].agg_op;
-        auto &dst = out.out_agg_cols[a];
-        const U32 w = kTypeWidths[dst.dtype];
-        if (dst.d_valid_bits) std::memset(dst.d_valid_bits, 0, maskBytes);
-        bool anyNull = false;
-        void *avgStatePtr = nullptr;
-        bool wantAvgExact = (op == TENZZA_AGG_OP_AVG || op == TENZZA_AGG_OP_AVG_CHECKED_I128) &&
-                            dst.dtype == TENZZA_DTYPE_F64 && gCount > 0u;
-        bool allAvgFitI64 = wantAvgExact;
-        if (wantAvgExact) {
-            for (U64 g = 0; g < gCount; ++g) {
-                const I64 s64 = static_cast<I64>(groups[g].sum[a]);
-                if (static_cast<__int128>(s64) != groups[g].sum[a]) {
-                    allAvgFitI64 = false;
-                    break;
-                }
-            }
-            if (allAvgFitI64) {
-                if (tenzza_device_alloc(gCount * 16ull, &avgStatePtr, 0)) avgStatePtr = nullptr;
-            }
-        }
-
-        for (U64 g = 0; g < gCount; ++g) {
-            auto *dp = static_cast<uint8_t *>(dst.d_data) + g * w;
-            bool ok = true;
-            if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT) {
-                const U64 c = groups[g].cnt[a];
-                std::memcpy(dp, &c, w);
-            } else if (op == TENZZA_AGG_OP_SUM_I128 || op == TENZZA_AGG_OP_SUM_F64 || op == TENZZA_AGG_OP_SUM_CHECKED_I128) {
-                ok = groups[g].cnt[a] != 0ull;
-                if (!ok) {
-                    std::memset(dp, 0, w);
-                } else if (dst.dtype == TENZZA_DTYPE_I128) {
-                    std::memcpy(dp, &groups[g].sum[a], 16);
-                } else if (dst.dtype == TENZZA_DTYPE_F64) {
-                    double dv = static_cast<double>(groups[g].sum[a]);
-                    std::memcpy(dp, &dv, 8);
-                } else if (dst.dtype == TENZZA_DTYPE_F32) {
-                    float fv = static_cast<float>(groups[g].sum[a]);
-                    std::memcpy(dp, &fv, 4);
-                } else {
-                    I64 iv = static_cast<I64>(groups[g].sum[a]);
-                    std::memcpy(dp, &iv, w);
-                }
-            } else if (op == TENZZA_AGG_OP_AVG || op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
-                ok = groups[g].cnt[a] != 0ull;
-                if (!ok) {
-                    std::memset(dp, 0, w);
-                    if (avgStatePtr) {
-                        auto *st16 = static_cast<U64 *>(avgStatePtr) + g * 2u;
-                        st16[0] = 0ull;
-                        st16[1] = 0ull;
-                    }
-                } else {
-                    double dv = static_cast<double>(groups[g].sum[a]) / double(groups[g].cnt[a]);
-                    if (dst.dtype == TENZZA_DTYPE_F64) std::memcpy(dp, &dv, 8);
-                    else if (dst.dtype == TENZZA_DTYPE_F32) {
-                        float fv = float(dv);
-                        std::memcpy(dp, &fv, 4);
-                    } else {
-                        I64 iv = static_cast<I64>(dv);
-                        std::memcpy(dp, &iv, w);
-                    }
-                    if (avgStatePtr) {
-                        auto *st16 = static_cast<U64 *>(avgStatePtr) + g * 2u;
-                        double dsum = static_cast<double>(groups[g].sum[a]);
-                        std::memcpy(&st16[0], &dsum, 8);
-                        st16[1] = groups[g].cnt[a];
-                    }
-                }
-            }
-            if (ok) {
-                if (dst.d_valid_bits) dst.d_valid_bits[g >> 6u] |= (1ull << (g & 63u));
-            } else {
-                anyNull = true;
-            }
-        }
-        if (avgStatePtr) {
-            void *old = m8::exchangeAverage(dst.d_data, avgStatePtr);
-            if (old) tenzza_device_free(old, 0);
-        }
-        dst.row_count = gCount;
-        dst.has_nulls = anyNull ? 1u : 0u;
-    }
-
-    return TENZZA_AGG_OK;
-}
-
 } // namespace m8
+
+using namespace m8::jit;
 
 // ============================================================================
 // Exported C ABI: Metal 4 Runtime JIT Expression Functions
@@ -2124,11 +1966,15 @@ extern "C" int32_t tenzza_expr_jit_compute_signature(const TenzzaExprProgramDesc
         return TENZZA_EXPR_ERR_INVALID_ARG;
     }
     int colTypes[256]{};
-    for (U32 i = 0; i < num_inputs; ++i) colTypes[i] = inputs[i].dtype;
     Hash128 h;
     h.mix(0x4D544C344A4954ULL);
     h.mix(static_cast<U64>(out_dtype));
-    hashProgramStructure(h, *program, colTypes, num_inputs);
+    for (U32 i = 0; i < num_inputs; ++i) {
+        colTypes[i] = inputs[i].dtype;
+        h.mix(static_cast<U64>(inputs[i].has_nulls != 0u ? 1u : 0u) |
+              (static_cast<U64>(inputs[i].storage_kind) << 1u));
+    }
+    hashProgramStructure(h, *program, colTypes, num_inputs, nullptr);
     *sig_lo_out = h.lo;
     *sig_hi_out = h.hi;
     return TENZZA_EXPR_OK;
@@ -2139,16 +1985,128 @@ extern "C" int32_t tenzza_expr_jit_eval(const TenzzaExprProgramDesc *program,
                                         uint32_t num_inputs,
                                         const uint8_t *d_string_preds_or_null,
                                         uint32_t num_string_preds,
-                                        uint8_t,
+                                        uint8_t blocking,
                                         TenzzaColumnView *dst_out,
                                         int32_t device_id) {
-    if (device_id || !program || !dst_out) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (device_id || !program || !dst_out || (num_inputs && !inputs)) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (m8::specializationsDisabled(program)) return TENZZA_EXPR_JIT_UNAVAILABLE;
+    if (num_inputs > 32u || !isJitNumericType(dst_out->dtype) ||
+        dst_out->storage_kind != TENZZA_STORAGE_FLAT || program->output_dtype != dst_out->dtype) {
+        return TENZZA_EXPR_JIT_UNAVAILABLE;
+    }
+    const U64 rows = num_inputs ? inputs[0].row_count : dst_out->row_count;
+    if (!rows || rows > UINT32_MAX) return TENZZA_EXPR_JIT_UNAVAILABLE;
+    if (!dst_out->d_data && !(dst_out->dtype == TENZZA_DTYPE_BOOL && dst_out->d_valid_bits)) {
+        return TENZZA_EXPR_JIT_UNAVAILABLE;
+    }
+    int colTypes[32]{};
+    for (U32 i = 0; i < num_inputs; ++i) {
+        if (inputs[i].row_count != rows || !isJitNumericType(inputs[i].dtype)) {
+            return TENZZA_EXPR_JIT_UNAVAILABLE;
+        }
+        colTypes[i] = inputs[i].dtype;
+    }
+    bool needF64 = false, needI128 = false;
+    if (!canJitProgram(*program, colTypes, num_inputs, num_string_preds, needF64, needI128)) {
+        return TENZZA_EXPR_JIT_UNAVAILABLE;
+    }
+    if (!blocking) {
+        std::array<ColSlot, 32> colsCopy{};
+        std::vector<std::shared_ptr<void>> tmpPins;
+        for (U32 i = 0; i < num_inputs; ++i) {
+            if (!resolveNumericCol(inputs[i], colsCopy[i], tmpPins)) {
+                return TENZZA_EXPR_JIT_UNAVAILABLE;
+            }
+        }
+        Hash128 sig;
+        sig.mix(0x4558505231ULL);
+        sig.mix(false);
+        sig.mix(dst_out->d_valid_bits != nullptr);
+        hashProgramStructure(sig, *program, colTypes, num_inputs, colsCopy.data());
+        const std::string key = "expr_" + sig.hex();
+        if (!m8::findCompiledKernel(key)) {
+            auto &s = jitStats();
+            bool shouldSpawn = false;
+            {
+                std::lock_guard lk(s.pendingMu);
+                if (s.pendingKeys.find(key) == s.pendingKeys.end()) {
+                    s.pendingKeys.insert(key);
+                    shouldSpawn = true;
+                }
+            }
+            if (shouldSpawn) {
+                s.misses.fetch_add(1, std::memory_order_relaxed);
+                s.asyncEnqueued.fetch_add(1, std::memory_order_relaxed);
+                TenzzaExprProgramDesc progCopy = *program;
+                std::vector<int> ctCopy(colTypes, colTypes + num_inputs);
+                std::thread([key, progCopy, ctCopy, colsCopy]() {
+                    std::ostringstream msl;
+                    msl << m8::softMathSource() << "\n" << commonJitHelpersSource() << "\n"
+                        << "struct ExprJitCfg {\n"
+                        << "  uint rows, numPreds, outDtype, hasValidOut;\n"
+                        << "  JitColSlot cols[32];\n"
+                        << "  long imm[64];\n"
+                        << "};\n"
+                        << "kernel void jit_expr(constant ExprJitCfg &cfg [[buffer(0)]],\n"
+                        << "                     device const uchar *preds [[buffer(1)]],\n"
+                        << "                     device const ulong *inMask [[buffer(2)]],\n"
+                        << "                     device uchar *outData [[buffer(3)]],\n"
+                        << "                     device uint *outValid [[buffer(4)]],\n"
+                        << "                     device atomic_uint *flags [[buffer(5)]],\n"
+                        << "                     uint row [[thread_position_in_grid]],\n"
+                        << "                     uint lane [[thread_index_in_simdgroup]]) {\n"
+                        << "  const uint rows = cfg.rows;\n"
+                        << "  const uint numPreds = cfg.numPreds;\n"
+                        << "  bool active = (row < rows) && (!inMask || jitBit(inMask, row));\n"
+                        << "  bool rowErr = false;\n"
+                        << "  bool outV = false;\n"
+                        << "  ulong outVal = 0ul;\n"
+                        << "  if (active) {\n";
+                    std::string valVar, validVar;
+                    emitProgramMsl(msl, progCopy, ctCopy.data(), "e_", "cfg.cols", "preds", "cfg.imm", 0u,
+                                   "row", "rowErr", valVar, validVar, colsCopy.data());
+                    msl << "    outVal = " << valVar << "; outV = " << validVar << ";\n"
+                        << "    jitStoreCol(outData, cfg.outDtype, row, outV ? outVal : 0ul);\n"
+                        << "  } else if (row < rows) {\n"
+                        << "    jitStoreCol(outData, cfg.outDtype, row, 0ul);\n"
+                        << "  }\n"
+                        << "  uint ballot = uint(simd_vote::vote_t(simd_ballot(row < rows && outV)));\n"
+                        << "  uint word32 = row >> 5u;\n"
+                        << "  uint numWords32 = ((rows + 63u) >> 6u) * 2u;\n"
+                        << "  if (cfg.hasValidOut && lane == 0u && word32 < numWords32) {\n"
+                        << "    outValid[word32] = ballot;\n"
+                        << "  }\n"
+                        << "  bool anyErr = simd_any(rowErr);\n"
+                        << "  bool anyNull = simd_any(row < rows && !outV);\n"
+                        << "  if (lane == 0u) {\n"
+                        << "    uint fl = (anyErr ? 1u : 0u) | (anyNull ? 2u : 0u);\n"
+                        << "    if (fl) atomic_fetch_or_explicit(flags, fl, memory_order_relaxed);\n"
+                        << "  }\n"
+                        << "}\n";
+                    auto t0 = std::chrono::steady_clock::now();
+                    bool hit = false;
+                    id<MTLComputePipelineState> st = m8::compileKernel(key, msl.str().c_str(), "jit_expr", &hit);
+                    auto &stCounters = jitStats();
+                    if (!hit) {
+                        const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - t0).count();
+                        stCounters.totalUs.fetch_add(static_cast<U64>(std::max<int64_t>(0, dt)),
+                                                     std::memory_order_relaxed);
+                        if (st) stCounters.compiled.fetch_add(1, std::memory_order_relaxed);
+                        else stCounters.failed.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    std::lock_guard lk(stCounters.pendingMu);
+                    stCounters.pendingKeys.erase(key);
+                }).detach();
+            }
+            return TENZZA_EXPR_JIT_MISS_ENQUEUED;
+        }
+    }
     int rc = m8::jitEvalExpr(program, inputs, num_inputs, d_string_preds_or_null,
                              num_string_preds, nullptr, dst_out);
-    if (rc <= 0) return rc;
-    return tenzza_expr_eval_vm(program, inputs, num_inputs, d_string_preds_or_null,
-                               num_string_preds, dst_out, device_id);
+    if (rc == 0) return TENZZA_EXPR_JIT_HIT_EXECUTED;
+    if (rc < 0) return rc;
+    return TENZZA_EXPR_JIT_UNAVAILABLE;
 }
 
 extern "C" int32_t tenzza_expr_jit_stats(TenzzaExprJitStats *stats_out) {
@@ -2157,10 +2115,11 @@ extern "C" int32_t tenzza_expr_jit_stats(TenzzaExprJitStats *stats_out) {
     auto &s = jitStats();
     stats_out->cache_hits = s.hits.load(std::memory_order_relaxed);
     stats_out->cache_misses = s.misses.load(std::memory_order_relaxed);
+    stats_out->async_enqueued = s.asyncEnqueued.load(std::memory_order_relaxed);
     stats_out->compile_succeeded = s.compiled.load(std::memory_order_relaxed);
     stats_out->compile_failed = s.failed.load(std::memory_order_relaxed);
     stats_out->resident_modules = static_cast<uint32_t>(m8::compiledKernelCount());
-    stats_out->rtc_available = (m8::device() != nil) ? 1u : 0u;
+    stats_out->rtc_available = (!m8::specializationsDisabled() && m8::device() != nil) ? 1u : 0u;
     stats_out->total_compile_us = s.totalUs.load(std::memory_order_relaxed);
     return TENZZA_EXPR_OK;
 }

@@ -79,6 +79,7 @@ kernel void prim_gather(device const uchar *source [[buffer(0)]], device const u
         if (ok && ulong(offsets[index]) + size > arg.first)
             atomic_store_explicit(error, 1u, memory_order_relaxed);
         sizes[row] = size;
+        if (row == 0u) sizes[arg.count] = 0u;
     } else {
         switch (arg.width) {
             case 1: output[row] = ok ? source[index] : 0; break;
@@ -104,6 +105,107 @@ kernel void prim_strings(device const uchar *source [[buffer(0)]], device const 
     device const uchar *src = source + offsets[idx];
     device uchar *dst = output + starts[row];
     for (uint byte = 0; byte < sz; ++byte) dst[byte] = src[byte];
+}
+
+struct PrimStrIndCfg {
+    uint count;
+    uint hasDstData;
+    uint hasDstLens;
+    uint pad;
+};
+
+kernel void prim_strings_ind(device const uchar *source [[buffer(0)]], device const int *ids [[buffer(1)]],
+                             device const uint *offsets [[buffer(2)]], device const uint *sizes [[buffer(3)]],
+                             device const uint *starts [[buffer(4)]], device uchar *output [[buffer(5)]],
+                             device uint *dstLens [[buffer(6)]], constant PrimStrIndCfg &cfg [[buffer(7)]],
+                             uint row [[thread_position_in_grid]]) {
+    if (row >= cfg.count) return;
+    uint sz = sizes[row];
+    if (cfg.hasDstLens && dstLens) dstLens[row] = sz;
+    if (!sz || !cfg.hasDstData || !output || !source) return;
+    uint idx = ids ? uint(ids[row]) : row;
+    device const uchar *src = source + offsets[idx];
+    device uchar *dst = output + starts[row];
+    for (uint byte = 0; byte < sz; ++byte) dst[byte] = src[byte];
+}
+
+struct PrimIndIfZeroCfg {
+    uint groups;
+    uint checkCount;
+    uint maxAllowed;
+    uint pad;
+};
+
+kernel void prim_make_indirect_if_zero(device const uint *status [[buffer(0)]],
+                                       device const uint *countPtr [[buffer(1)]],
+                                       device uint *indArgs [[buffer(2)]],
+                                       constant PrimIndIfZeroCfg &cfg [[buffer(3)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    bool ok = (status[0] == 0u);
+    if (ok && cfg.checkCount && countPtr) {
+        uint c = countPtr[0];
+        ok = (c > 0u) && (c <= cfg.maxAllowed);
+    }
+    indArgs[0] = ok ? cfg.groups : 0u;
+    indArgs[1] = 1u;
+    indArgs[2] = 1u;
+}
+
+struct PrimIndStrCopyCfg {
+    uint count;
+    uint groups;
+    uint hasCap;
+    uint capBytes;
+    uint hasDstData;
+    uint hasDstLens;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void prim_make_indirect_str_copy(device const uint *dictErr [[buffer(0)]],
+                                        device const uint *gatherErr [[buffer(1)]],
+                                        device const uint *dstOffs [[buffer(2)]],
+                                        device uint *indArgs [[buffer(3)]],
+                                        constant PrimIndStrCopyCfg &cfg [[buffer(4)]],
+                                        uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    bool ok = (!dictErr || dictErr[0] == 0u) && (gatherErr[0] == 0u);
+    uint total = dstOffs[cfg.count];
+    if (ok && cfg.hasDstData && total > 0u && cfg.hasCap && total > cfg.capBytes) ok = false;
+    bool needWork = ok && ((cfg.hasDstData && total > 0u) || cfg.hasDstLens != 0u);
+    indArgs[0] = needWork ? cfg.groups : 0u;
+    indArgs[1] = 1u;
+    indArgs[2] = 1u;
+}
+
+struct PrimIndJoinEmitCfg {
+    uint lastIdx;
+    uint probeGroups;
+    uint outerGroups;
+    uint checkDedup;
+    ulong capLimit;
+};
+
+kernel void prim_make_indirect_join_emit(device const ulong *offsets [[buffer(0)]],
+                                         device const ulong *counts [[buffer(1)]],
+                                         device const uint *status [[buffer(2)]],
+                                         device uint *indProbe [[buffer(3)]],
+                                         device uint *indOuter [[buffer(4)]],
+                                         constant PrimIndJoinEmitCfg &cfg [[buffer(5)]],
+                                         uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    ulong total = offsets[cfg.lastIdx] + counts[cfg.lastIdx];
+    bool ok = (status[0] == 0u) && (!cfg.checkDedup || status[2] == 0u) &&
+              (total > 0ul) && (total <= cfg.capLimit);
+    indProbe[0] = ok ? cfg.probeGroups : 0u;
+    indProbe[1] = 1u;
+    indProbe[2] = 1u;
+    if (indOuter) {
+        indOuter[0] = ok ? cfg.outerGroups : 0u;
+        indOuter[1] = 1u;
+        indOuter[2] = 1u;
+    }
 }
 
 kernel void prim_dict_codes(device const uint *codes [[buffer(0)]], device const ulong *valid [[buffer(1)]],
@@ -453,7 +555,7 @@ kernel void prim_radix_hist(device const uchar *keys [[buffer(0)]], device const
     for (uint sub = 0; sub < 4u; ++sub) {
         uint row = base + sub * 256u + tid;
         if (row < arg.count) {
-            uint index = arg.pass ? ids[row] : row;
+            uint index = (arg.mode & 8u) ? row : ids[row];
             uint digit = prim_digit(keys, valid, index, arg);
             atomic_fetch_add_explicit(localHist + digit, 1u, memory_order_relaxed);
         }
@@ -525,7 +627,7 @@ kernel void prim_radix_scatter(device const uchar *keys [[buffer(0)]], device co
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint row = base + sub * 256u + tid;
         bool active = row < arg.count;
-        uint index = active ? (arg.pass ? ids[row] : row) : 0u;
+        uint index = active ? ((arg.mode & 8u) ? row : ids[row]) : 0u;
         uint digit = active ? prim_digit(keys, valid, index, arg) : 0u;
         if (active) atomic_fetch_or_explicit(votes + digit * 8u + warp, bit, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -626,4 +728,35 @@ kernel void prim_reduce(device const uint *ids [[buffer(0)]], device const uchar
         prim_store(output, 2 * group, 8, sum);
         prim_store(output, 2 * group + 1, 8, high);
     } else prim_store(output, group, arg.pass, sum);
+}
+
+kernel void prim_radix_diff_mask(device const uchar *keys [[buffer(0)]],
+                                 device const ulong *valid [[buffer(1)]],
+                                 device atomic_uint *diffOut [[buffer(2)]],
+                                 constant PrimArgs &arg [[buffer(3)]],
+                                 uint bid [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint numGroups [[threadgroups_per_grid]]) {
+    threadgroup ulong sOr[256];
+    ulong k0 = prim_valid(valid, 0u) ? prim_order(prim_load(keys, 0u, arg.width), arg.type, arg.width) : 0ul;
+    ulong acc = 0ul;
+    uint stride = numGroups * 256u;
+    for (uint row = bid * 256u + tid; row < arg.count; row += stride) {
+        ulong kr = prim_valid(valid, row) ? prim_order(prim_load(keys, row, arg.width), arg.type, arg.width) : 0ul;
+        acc |= (kr ^ k0);
+    }
+    sOr[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) sOr[tid] |= sOr[tid + off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u && sOr[0] != 0ul) {
+        atomic_fetch_or_explicit(&diffOut[0], uint(sOr[0]), memory_order_relaxed);
+        atomic_fetch_or_explicit(&diffOut[1], uint(sOr[0] >> 32u), memory_order_relaxed);
+    }
+}
+
+kernel void prim_iota(device uint *out [[buffer(0)]], uint row [[thread_position_in_grid]]) {
+    out[row] = row;
 }

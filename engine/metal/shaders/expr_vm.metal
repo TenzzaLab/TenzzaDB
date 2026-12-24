@@ -44,9 +44,55 @@ inline bool vmTruth(VmValue value) {
     if (vmFloat(value.type)) return (vmDouble(value).bits << 1) != 0;
     return value.bits.lo || value.bits.hi;
 }
+constant ulong kVmPow10U64[20] = { 1ul, 10ul, 100ul, 1000ul, 10000ul, 100000ul, 1000000ul, 10000000ul, 100000000ul, 1000000000ul, 10000000000ul, 100000000000ul, 1000000000000ul, 10000000000000ul, 100000000000000ul, 1000000000000000ul, 10000000000000000ul, 100000000000000000ul, 1000000000000000000ul, 10000000000000000000ul };
+constant MetalI128 kVmPow10I128[39] = {
+    {1ul, 0l},
+    {10ul, 0l},
+    {100ul, 0l},
+    {1000ul, 0l},
+    {10000ul, 0l},
+    {100000ul, 0l},
+    {1000000ul, 0l},
+    {10000000ul, 0l},
+    {100000000ul, 0l},
+    {1000000000ul, 0l},
+    {10000000000ul, 0l},
+    {100000000000ul, 0l},
+    {1000000000000ul, 0l},
+    {10000000000000ul, 0l},
+    {100000000000000ul, 0l},
+    {1000000000000000ul, 0l},
+    {10000000000000000ul, 0l},
+    {100000000000000000ul, 0l},
+    {1000000000000000000ul, 0l},
+    {10000000000000000000ul, 0l},
+    {7766279631452241920ul, 5l},
+    {3875820019684212736ul, 54l},
+    {1864712049423024128ul, 542l},
+    {200376420520689664ul, 5421l},
+    {2003764205206896640ul, 54210l},
+    {1590897978359414784ul, 542101l},
+    {15908979783594147840ul, 5421010l},
+    {11515845246265065472ul, 54210108l},
+    {4477988020393345024ul, 542101086l},
+    {7886392056514347008ul, 5421010862l},
+    {5076944270305263616ul, 54210108624l},
+    {13875954555633532928ul, 542101086242l},
+    {9632337040368467968ul, 5421010862427l},
+    {4089650035136921600ul, 54210108624275l},
+    {4003012203950112768ul, 542101086242752l},
+    {3136633892082024448ul, 5421010862427522l},
+    {12919594847110692864ul, 54210108624275221l},
+    {68739955140067328ul, 542101086242752217l},
+    {687399551400673280ul, 5421010862427522170l}
+};
+inline ulong vmPow10U64(uint digits) {
+    return digits < 20u ? kVmPow10U64[digits] : 0ul;
+}
 inline MetalI128 vmPower(uint digits) {
-    MetalI128 result = i128_from_i64(1);
-    for (uint index = 0; index < digits; ++index) result = i128_mul(result, i128_from_i64(10));
+    if (digits <= 38u) return kVmPow10I128[digits];
+    MetalI128 result = kVmPow10I128[38];
+    for (uint index = 38u; index < digits; ++index) result = i128_mul(result, i128_from_i64(10));
     return result;
 }
 inline bool vmFits(MetalI128 value, uint type) {
@@ -68,7 +114,86 @@ inline VmValue vmCast(VmValue value, uint type, int delta, uint width) {
         }
         if (type == 9) value.bits = i128_from_u64(number.bits);
         else if (type == 8) value.bits = i128_from_u64(as_type<uint>(f64_to_f32(number)));
-        else value.bits = i128_from_i64(f64_to_i64(number, failed));
+        else {
+            uint expBits = uint((number.bits >> 52u) & 2047u);
+            if (expBits == 2047u) {
+                failed = true;
+                value.bits = i128_from_i64(0);
+            } else if (delta == 0 && width == 0u && type < 8u) {
+                // Exact DuckDB 1.3 float->int cast: half-open range check BEFORE round-half-even!
+                bool isSigned = (type < 4u);
+                ulong loBits = 0ul, hiBits = 0ul;
+                long minSigned = 0l;
+                if (type == 0u)      { loBits = 0xC060000000000000ul; hiBits = 0x4060000000000000ul; minSigned = -128l; }
+                else if (type == 1u) { loBits = 0xC0E0000000000000ul; hiBits = 0x40E0000000000000ul; minSigned = -32768l; }
+                else if (type == 2u) { loBits = 0xC1E0000000000000ul; hiBits = 0x41E0000000000000ul; minSigned = -2147483648l; }
+                else if (type == 3u) { loBits = 0xC3E0000000000000ul; hiBits = 0x43E0000000000000ul; minSigned = (-9223372036854775807l - 1l); }
+                else if (type == 4u) { loBits = 0x0000000000000000ul; hiBits = 0x4070000000000000ul; }
+                else if (type == 5u) { loBits = 0x0000000000000000ul; hiBits = 0x40F0000000000000ul; }
+                else if (type == 6u) { loBits = 0x0000000000000000ul; hiBits = 0x41F0000000000000ul; }
+                else                 { loBits = 0x0000000000000000ul; hiBits = 0x43F0000000000000ul; }
+                SoftF64 dNorm = ((number.bits << 1u) == 0ul) ? SoftF64{0ul} : number;
+                if (f64_cmp_total_order(dNorm, SoftF64{loBits}) < 0 ||
+                    f64_cmp_total_order(dNorm, SoftF64{hiBits}) >= 0) {
+                    failed = true;
+                    value.bits = i128_from_i64(0);
+                } else {
+                    // Round-half-to-even on IEEE-754 SoftF64
+                    int exp = int(expBits) - 1023;
+                    SoftF64 rounded = dNorm;
+                    if (exp < 52 && (dNorm.bits << 1u) != 0ul) {
+                        bool neg = (dNorm.bits >> 63u) != 0ul;
+                        if (exp < 0) {
+                            ulong frac = (dNorm.bits & 0x000FFFFFFFFFFFFFul);
+                            rounded.bits = neg ? (1ul << 63u) : 0ul;
+                            if (exp == -1 && frac > 0ul) rounded.bits |= 0x3FF0000000000000ul;
+                        } else {
+                            uint fbits = uint(52 - exp);
+                            ulong unit = 1ul << fbits;
+                            ulong mask = unit - 1ul;
+                            ulong frac = dNorm.bits & mask;
+                            ulong halfUnit = unit >> 1u;
+                            rounded.bits = dNorm.bits - frac;
+                            bool odd = ((rounded.bits & unit) != 0ul);
+                            if (frac > halfUnit || (frac == halfUnit && odd)) rounded.bits += unit;
+                        }
+                    }
+                    if (f64_cmp_total_order(rounded, SoftF64{hiBits}) >= 0) {
+                        if (isSigned) value.bits = i128_from_i64(minSigned);
+                        else { failed = true; value.bits = i128_from_i64(0); }
+                    } else if (type == 7u) {
+                        // Extract exact U64 magnitude from rounded non-negative SoftF64
+                        int rexp = int((rounded.bits >> 52u) & 2047u) - 1023;
+                        if ((rounded.bits << 1u) == 0ul || rexp < 0) value.bits = i128_from_u64(0ul);
+                        else {
+                            ulong mant = (rounded.bits & 0x000FFFFFFFFFFFFFul) | 0x0010000000000000ul;
+                            ulong uv = (rexp >= 52) ? (mant << uint(rexp - 52)) : (mant >> uint(52 - rexp));
+                            value.bits = i128_from_u64(uv);
+                        }
+                    } else {
+                        value.bits = i128_from_i64(f64_to_i64(rounded, failed));
+                    }
+                }
+            } else {
+                // Float -> DECIMAL or I128: round half away from zero then convert
+                int exp = int(expBits) - 1023;
+                SoftF64 rounded = number;
+                if (exp < 52 && (number.bits << 1u) != 0ul) {
+                    bool neg = (number.bits >> 63u) != 0ul;
+                    if (exp < 0) {
+                        rounded.bits = neg ? (1ul << 63u) : 0ul;
+                        if (exp == -1) rounded.bits |= 0x3FF0000000000000ul;
+                    } else {
+                        uint fbits = uint(52 - exp);
+                        ulong unit = 1ul << fbits;
+                        ulong frac = number.bits & (unit - 1ul);
+                        rounded.bits = number.bits - frac;
+                        if (frac >= (unit >> 1u)) rounded.bits += unit;
+                    }
+                }
+                value.bits = i128_from_i64(f64_to_i64(rounded, failed));
+            }
+        }
     } else if (delta > 0) value.bits = i128_mul(value.bits, vmPower(uint(delta)), failed);
     else if (delta < 0) {
         MetalI128 divisor = vmPower(uint(-delta));
@@ -79,8 +204,17 @@ inline VmValue vmCast(VmValue value, uint type, int delta, uint width) {
             value.bits = i128_add(value.bits, i128_from_i64(step));
     }
     value.type = type;
-    value.error |= failed || !vmFits(value.bits, type) ||
-                   (width && u128_cmp(i128_magnitude(value.bits), vmPower(width)) >= 0);
+    bool decOvf = false;
+    if (width) {
+        if (width <= 18u && value.bits.hi == (as_type<long>(value.bits.lo) >> 63)) {
+            long v = as_type<long>(value.bits.lo);
+            ulong mag = (v < 0l) ? (0ul - ulong(v)) : ulong(v);
+            decOvf = (mag >= vmPow10U64(width));
+        } else {
+            decOvf = (u128_cmp(i128_magnitude(value.bits), vmPower(width)) >= 0);
+        }
+    }
+    value.error |= failed || !vmFits(value.bits, type) || decOvf;
     return value;
 }
 
@@ -162,6 +296,25 @@ inline VmDate vmCivil(long days) {
 }
 inline VmValue vmTime(uint op, VmValue src, uint type) {
     long number = as_type<long>(src.bits.lo);
+    int infKind = 0;
+    if (src.type == 2) {
+        int d32 = int(number);
+        if (d32 == 2147483647) infKind = 1;
+        else if (d32 == -2147483647) infKind = -1;
+        else if (d32 == (-2147483647 - 1)) infKind = -2;
+    } else {
+        if (number == 9223372036854775807l) infKind = 1;
+        else if (number == -9223372036854775807l) infKind = -1;
+        else if (number == (-9223372036854775807l - 1l)) infKind = -2;
+    }
+    if (infKind != 0) {
+        bool isTrunc = (op == 19u || (op >= 39u && op <= 45u) || op == 55u);
+        if (!isTrunc) return VmValue{};
+        if (type == 2u) {
+            return vmInt(long(infKind == 1 ? 2147483647 : (infKind == -1 ? -2147483647 : (-2147483647 - 1))));
+        }
+        return vmInt(infKind == 1 ? 9223372036854775807l : (infKind == -1 ? -9223372036854775807l : (-9223372036854775807l - 1l)));
+    }
     long days = src.type == 2 ? number : vmFloorDiv(number, 86400000000l);
     long micros = src.type == 2 ? days * 86400000000l : number;
     long seconds = (vmFloorDiv(micros, 1000000) % 86400 + 86400) % 86400;
@@ -173,6 +326,7 @@ inline VmValue vmTime(uint op, VmValue src, uint type) {
         case 20: return vmInt(seconds / 60 % 60);
         case 39: return vmInt(vmFloorDiv(micros, 1000000) * 1000000);
         case 40: return vmInt(vmFloorDiv(micros, 3600000000l) * 3600000000l);
+        case 41: return vmInt(days);
         case 42: days = monday; break;
         case 43: days = vmDays(civil.x, civil.y, 1); break;
         case 44: days = vmDays(civil.x, (civil.y - 1) / 3 * 3 + 1, 1); break;
@@ -226,8 +380,7 @@ inline VmValue vmParse(VmValue src, constant VmParams &args) {
         long days = vmDays(year, month, day);
         VmDate civil = vmCivil(days);
         if (year < 0 || civil.x != year || civil.y != month || civil.z != day) return VmValue{};
-        if (args.target == 11) return length == 10 ? vmInt(days) : VmValue{};
-        if (length == 10) return vmInt(days * 86400000000l);
+        if (length == 10) return args.target == 11 ? vmInt(days) : vmInt(days * 86400000000l);
         if (length < 19 || (str[10] != ' ' && str[10] != 'T') || str[13] != ':' || str[16] != ':') return VmValue{};
         int hour = vmDigits(str + 11, 2), minute = vmDigits(str + 14, 2), second = vmDigits(str + 17, 2);
         if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return VmValue{};
@@ -238,7 +391,7 @@ inline VmValue vmParse(VmValue src, constant VmParams &args) {
             if (fraction < 0) return VmValue{};
             micros += fraction * long(vmPower(26 - length).lo);
         }
-        return vmInt(micros);
+        return args.target == 11 ? vmInt(days) : vmInt(micros);
     }
     bool negative = *str == '-';
     if (negative || *str == '+') { ++str; --length; }
@@ -283,6 +436,7 @@ inline VmValue vmParse(VmValue src, constant VmParams &args) {
     return result.error ? VmValue{} : result;
 }
 
+template<bool ExtTemporal>
 inline VmValue vmApply(VmInstruction ins, VmValue lhs, VmValue rhs, VmValue third, constant VmParams &args) {
     uint op = ins.op;
     if (op == 17) return lhs.error ? lhs : lhs.valid && vmTruth(lhs) ? rhs : third;
@@ -310,10 +464,109 @@ inline VmValue vmApply(VmInstruction ins, VmValue lhs, VmValue rhs, VmValue thir
     if (op == 15) return vmInt(!vmTruth(lhs));
     if (op == 16 || op == 76) {
         ulong spec = (ins.flags & 8) ? ins.extra : 0;
+        if (ExtTemporal) {
+        uint cSrc = uint(spec & 255ul), cDst = uint((spec >> 8) & 255ul);
+        if (cSrc == 8u && cDst == 8u) {
+            ulong b = lhs.bits.lo;
+            ulong key = b + (((b & 0xFFFFFFul) * 1000000ul) << 24u);
+            return VmValue{{key, 0l}, ins.type, true, false};
+        }
+        if (cSrc == 9u && cDst == 9u) {
+            ulong upperU = as_type<ulong>(lhs.bits.hi) >> 32u;
+            long months = lhs.bits.hi < 0l ? (long(upperU) - 4294967296l) : long(upperU);
+            long days = long(uint(as_type<ulong>(lhs.bits.hi) & 0xFFFFFFFFul)) - 2147483648l;
+            long micros = as_type<long>(lhs.bits.lo ^ (1ul << 63u));
+            const long dayUs = 86400000000l;
+            days += micros / dayUs;
+            micros %= dayUs;
+            months += days / 30l;
+            days %= 30l;
+            long m = months > 2147483647l ? 2147483647l : (months < -2147483648l ? -2147483648l : months);
+            days += (months - m) * 30l;
+            long d = days > 2147483647l ? 2147483647l : (days < -2147483648l ? -2147483648l : days);
+            micros += (days - d) * dayUs;
+            long biasedDays = d + 2147483648l;
+            ulong outLo = as_type<ulong>(micros) ^ (1ul << 63u);
+            long outHi = m * 4294967296l + biasedDays;
+            return VmValue{{outLo, outHi}, ins.type, true, false};
+        }
+        if (cSrc >= 2u || cDst >= 2u) {
+            bool pair = (cSrc == 2u) ? (cDst >= 4u)
+                      : (cSrc < 4u || cDst < 2u) ? false
+                      : (cDst == 2u || cDst == 3u || cDst == 6u) ? true
+                      : (cSrc == 7u) ? false
+                      : (cSrc == 5u) ? (cDst == 7u)
+                      : true;
+            bool ok = pair;
+            long outVal = 0l;
+            if (ok) {
+                long x = as_type<long>(lhs.bits.lo);
+                long inf = (cSrc == 2u) ? 2147483647l : 9223372036854775807l;
+                if (x == inf || x == -inf) {
+                    if (cDst == 3u || (cSrc == 5u && cDst == 2u)) ok = false;
+                    else {
+                        long bound = (cDst == 2u) ? 2147483647l : 9223372036854775807l;
+                        outVal = x < 0l ? -bound : bound;
+                    }
+                } else {
+                    long micros = x;
+                    long factor = (cSrc == 2u) ? 86400000000l : (cSrc == 4u) ? 1000000l : (cSrc == 5u) ? 1000l : 1l;
+                    if (cSrc == 7u) {
+                        micros = x / 1000l;
+                    } else if (factor != 1l) {
+                        bool ov = false;
+                        MetalI128 prod = i128_mul(i128_from_i64(x), i128_from_i64(factor), ov);
+                        long signHi = (prod.lo >> 63u) ? -1l : 0l;
+                        if (ov || prod.hi != signHi) ok = false;
+                        else micros = as_type<long>(prod.lo);
+                    }
+                    if (ok) {
+                        if (cDst == 2u) {
+                            long q = micros / 86400000000l, r = micros % 86400000000l;
+                            outVal = r < 0l ? (q - 1l) : q;
+                        } else if (cDst == 3u) {
+                            long r = micros % 86400000000l;
+                            outVal = r < 0l ? (r + 86400000000l) : r;
+                        } else if (cDst == 7u) {
+                            bool ov = false;
+                            MetalI128 prod = i128_mul(i128_from_i64(micros), i128_from_i64(1000l), ov);
+                            long signHi = (prod.lo >> 63u) ? -1l : 0l;
+                            if (ov || prod.hi != signHi) ok = false;
+                            else outVal = as_type<long>(prod.lo);
+                        } else if (cDst == 5u || cDst == 4u) {
+                            long twice = micros / (cDst == 5u ? 500l : 500000l);
+                            outVal = (twice + (twice < 0l ? -1l : 1l)) / 2l;
+                        } else {
+                            outVal = micros;
+                        }
+                    }
+                }
+            }
+            if (!ok) {
+                bool throwsOnFail = (op != 76u) || (cSrc >= 4u && pair);
+                return throwsOnFail ? VmValue{{0,0}, ins.type, false, true} : VmValue{};
+            }
+            VmValue res = vmInt(outVal);
+            res.type = ins.type;
+            return res;
+        }
+        }
         VmValue result = vmCast(lhs, ins.type, int(uchar(spec >> 40)) - int(uchar(spec >> 24)), uchar(spec >> 32));
         return op == 76 && result.error ? VmValue{} : result;
     }
-    if ((op >= 18 && op <= 20) || (op >= 39 && op <= 55) || op == 81) return vmTime(op,lhs,ins.type);
+    if (op == 81) {
+        if (lhs.type == 7u && lhs.bits.lo > 9223372036854775807ul) return VmValue{{0,0},0,false,true};
+        long ms = as_type<long>(lhs.bits.lo);
+        bool ovf = false;
+        MetalI128 prod = i128_mul(i128_from_i64(ms), i128_from_i64(1000l), ovf);
+        long us = as_type<long>(prod.lo);
+        long signHi = (us < 0l) ? -1l : 0l;
+        if (ovf || prod.hi != signHi || us == 9223372036854775807l || us <= -9223372036854775807l) {
+            return VmValue{{0,0},0,false,true};
+        }
+        return vmInt(us);
+    }
+    if ((op >= 18 && op <= 20) || (op >= 39 && op <= 55)) return vmTime(op,lhs,ins.type);
     if (op == 82) {
         if (!rhs.valid || !third.valid) return VmValue{};
         VmDate date{long(lhs.bits.lo), long(rhs.bits.lo), long(third.bits.lo)};
@@ -321,6 +574,127 @@ inline VmValue vmApply(VmInstruction ins, VmValue lhs, VmValue rhs, VmValue thir
         VmDate civil = vmCivil(long(result.bits.lo));
         result.error = civil.x != date.x || civil.y != date.y || civil.z != date.z;
         return result;
+    }
+    if (ExtTemporal && op == 83) {
+        long months = ins.imm;
+        if (ins.second != 255u) {
+            if (!rhs.valid) return VmValue{};
+            if (rhs.type == 7u && rhs.bits.lo > 9223372036854775807ul) return VmValue{{0,0},0,false,true};
+            months = as_type<long>(rhs.bits.lo);
+        }
+        bool srcDate = (lhs.type == 2u);
+        long raw = as_type<long>(lhs.bits.lo);
+        if (srcDate) {
+            int d = int(raw);
+            if (d == 2147483647) return vmInt(ins.type == 2u ? 2147483647l : 9223372036854775807l);
+            if (d == -2147483647 || d == (-2147483647 - 1)) return vmInt(ins.type == 2u ? long(d) : -9223372036854775807l);
+            VmDate c = vmCivil(long(d));
+            bool ovf = false;
+            MetalI128 tm = i128_add(i128_from_i64(c.y - 1l), i128_from_i64(months), ovf);
+            if (ovf || tm.hi != (long(tm.lo) < 0 ? -1l : 0l)) return VmValue{{0,0},0,false,true};
+            long totalM = as_type<long>(tm.lo);
+            long yDelta = vmFloorDiv(totalM, 12l);
+            long newM = (totalM - yDelta * 12l) + 1l;
+            MetalI128 ny = i128_add(i128_from_i64(c.x), i128_from_i64(yDelta), ovf);
+            if (ovf || ny.hi != (long(ny.lo) < 0 ? -1l : 0l)) return VmValue{{0,0},0,false,true};
+            long newY = as_type<long>(ny.lo);
+            if (newY < -5877641l || newY > 5881580l) return VmValue{{0,0},0,false,true};
+            bool leap = ((newY % 4l) == 0l) && (((newY % 100l) != 0l) || ((newY % 400l) == 0l));
+            long maxD = (newM == 2l) ? (leap ? 29l : 28l) : ((newM == 4l || newM == 6l || newM == 9l || newM == 11l) ? 30l : 31l);
+            long newD = c.z > maxD ? maxD : c.z;
+            long nd = vmDays(newY, newM, newD);
+            if (nd < -2147483646l || nd > 2147483646l) return VmValue{{0,0},0,false,true};
+            if (ins.type == 2u) return vmInt(nd);
+            MetalI128 nus = i128_mul(i128_from_i64(nd), i128_from_i64(86400000000l), ovf);
+            long us = as_type<long>(nus.lo);
+            if (ovf || nus.hi != (us < 0 ? -1l : 0l) || us >= 9223372036854775807l || us <= -9223372036854775807l) return VmValue{{0,0},0,false,true};
+            return vmInt(us);
+        } else {
+            if (raw == 9223372036854775807l || raw == -9223372036854775807l || raw == (-9223372036854775807l - 1l)) {
+                return vmInt(ins.type == 2u ? (raw > 0 ? 2147483647l : -2147483647l) : raw);
+            }
+            long days = vmFloorDiv(raw, 86400000000l);
+            long tod = raw - days * 86400000000l;
+            VmDate c = vmCivil(days);
+            bool ovf = false;
+            MetalI128 tm = i128_add(i128_from_i64(c.y - 1l), i128_from_i64(months), ovf);
+            if (ovf || tm.hi != (long(tm.lo) < 0 ? -1l : 0l)) return VmValue{{0,0},0,false,true};
+            long totalM = as_type<long>(tm.lo);
+            long yDelta = vmFloorDiv(totalM, 12l);
+            long newM = (totalM - yDelta * 12l) + 1l;
+            MetalI128 ny = i128_add(i128_from_i64(c.x), i128_from_i64(yDelta), ovf);
+            if (ovf || ny.hi != (long(ny.lo) < 0 ? -1l : 0l)) return VmValue{{0,0},0,false,true};
+            long newY = as_type<long>(ny.lo);
+            if (newY < -5877641l || newY > 5881580l) return VmValue{{0,0},0,false,true};
+            bool leap = ((newY % 4l) == 0l) && (((newY % 100l) != 0l) || ((newY % 400l) == 0l));
+            long maxD = (newM == 2l) ? (leap ? 29l : 28l) : ((newM == 4l || newM == 6l || newM == 9l || newM == 11l) ? 30l : 31l);
+            long newD = c.z > maxD ? maxD : c.z;
+            long nd = vmDays(newY, newM, newD);
+            if (nd < -2147483646l || nd > 2147483646l) return VmValue{{0,0},0,false,true};
+            MetalI128 baseUs = i128_mul(i128_from_i64(nd), i128_from_i64(86400000000l), ovf);
+            MetalI128 totUs = i128_add(baseUs, i128_from_i64(tod), ovf);
+            long us = as_type<long>(totUs.lo);
+            if (ovf || totUs.hi != (us < 0 ? -1l : 0l) || us >= 9223372036854775807l || us <= -9223372036854775807l) return VmValue{{0,0},0,false,true};
+            return vmInt(ins.type == 2u ? nd : us);
+        }
+    }
+    if (ExtTemporal && (op == 84u || op == 85u)) {
+        bool isRound = (op == 84u);
+        long digits = ins.imm;
+        if (ins.second != 255u) {
+            if (!rhs.valid) return VmValue{};
+            if (rhs.type >= 4u && rhs.type <= 7u) digits = (rhs.bits.lo > 64ul) ? 64l : long(rhs.bits.lo);
+            else digits = as_type<long>(rhs.bits.lo);
+        }
+        bool is128 = (ins.type == 12u);
+        uint maxW = is128 ? 38u : ((ins.type == 1u) ? 4u : ((ins.type == 2u) ? 9u : 18u));
+        uint effW = (ins.aux != 0u && uint(ins.aux) <= maxW) ? uint(ins.aux) : maxW;
+        uint inScale = uint(ins.extra & 0xFFFFFFFFul);
+        uint hiS = uint(ins.extra >> 32u);
+        uint outScale = (hiS > 0u) ? (hiS - 1u) : ((digits <= 0l) ? 0u : ((digits >= long(inScale)) ? inScale : uint(digits)));
+        if (inScale > maxW || outScale > maxW) return VmValue{{0,0},0,false,true};
+        if (digits < 0l && digits <= -(long(effW) - long(inScale))) {
+            VmValue z = vmInt(0); z.type = ins.type; return z;
+        }
+        long effDigits = (digits > long(inScale)) ? long(inScale) : digits;
+        long drop = long(inScale) - effDigits;
+        if (drop > long(maxW)) {
+            VmValue z = vmInt(0); z.type = ins.type; return z;
+        }
+        MetalI128 q = lhs.bits;
+        bool ovf = false;
+        if (drop > 0l) {
+            MetalI128 divS = vmPower(uint(drop));
+            MetalI128 rem = i128_mod(q, divS);
+            q = i128_div(q, divS);
+            if (isRound) {
+                MetalI128 halfDiv = i128_div(divS, i128_from_i64(2l));
+                MetalI128 magRem = i128_magnitude(rem);
+                if (i128_cmp(magRem, halfDiv) >= 0) {
+                    q = i128_add(q, i128_from_i64(lhs.bits.hi < 0l ? -1l : 1l), ovf);
+                    if (ovf) return VmValue{{0,0},0,false,true};
+                }
+            }
+        }
+        long shift = long(outScale) - effDigits;
+        if (shift > 0l) {
+            if (q.lo == 0ul && q.hi == 0l) {
+                VmValue z = vmInt(0); z.type = ins.type; return z;
+            }
+            if (shift > long(maxW)) return VmValue{{0,0},0,false,true};
+            q = i128_mul(q, vmPower(uint(shift)), ovf);
+            if (ovf) return VmValue{{0,0},0,false,true};
+        } else if (shift < 0l) {
+            if (-shift > long(maxW)) {
+                VmValue z = vmInt(0); z.type = ins.type; return z;
+            }
+            q = i128_div(q, vmPower(uint(-shift)));
+        }
+        if (effW < 38u && u128_cmp(i128_magnitude(q), vmPower(effW)) >= 0) {
+            return VmValue{{0,0},0,false,true};
+        }
+        VmValue r{q, ins.type, true, !vmFits(q, ins.type)};
+        return r;
     }
     if (op == 37 || op == 38) {
         if (vmFloat(lhs.type)) {
@@ -374,28 +748,84 @@ inline VmValue vmApply(VmInstruction ins, VmValue lhs, VmValue rhs, VmValue thir
     }
     MetalI128 left = lhs.bits, right = rhs.bits;
     VmValue result = vmInt(0);
-    if (op == 3 || op == 21 || op == 29) result.bits = i128_add(left,right,result.error);
-    else if (op == 4 || op == 22 || op == 30) result.bits = i128_sub(left,right,result.error);
-    else if (op == 5 || op == 23 || op == 31) result.bits = i128_mul(left,right,result.error);
-    else {
-        if (!vmTruth(rhs)) return VmValue{};
-        if (op >= 86) {
-            if (ins.imm < -38) return vmInt(0);
-            if (ins.imm > 38) { result.error = vmTruth(lhs); return result; }
-            if (ins.imm > 0) left = i128_mul(left,vmPower(uint(ins.imm)),result.error);
-            if (ins.imm < 0) right = i128_mul(right,vmPower(uint(-ins.imm)),result.error);
-            if (result.error) return ins.imm < 0 ? vmInt(0) : result;
+    const bool fast64 = (left.hi == (as_type<long>(left.lo) >> 63)) &&
+                        (right.hi == (as_type<long>(right.lo) >> 63));
+    if (op == 3 || op == 21 || op == 29) {
+        if (fast64) {
+            long a = as_type<long>(left.lo), b = as_type<long>(right.lo);
+            long s = as_type<long>(ulong(a) + ulong(b));
+            if (((ulong(a ^ s) & ulong(b ^ s)) >> 63u) == 0ul) result.bits = i128_from_i64(s);
+            else result.bits = i128_add(left, right, result.error);
+        } else {
+            result.bits = i128_add(left, right, result.error);
         }
-        result.bits = op == 28 ? i128_mod(left,right,result.error) : i128_div(left,right,result.error);
+    } else if (op == 4 || op == 22 || op == 30) {
+        if (fast64) {
+            long a = as_type<long>(left.lo), b = as_type<long>(right.lo);
+            long d = as_type<long>(ulong(a) - ulong(b));
+            if (((ulong(a ^ b) & ulong(a ^ d)) >> 63u) == 0ul) result.bits = i128_from_i64(d);
+            else result.bits = i128_sub(left, right, result.error);
+        } else {
+            result.bits = i128_sub(left, right, result.error);
+        }
+    } else if (op == 5 || op == 23 || op == 31) {
+        if (fast64) {
+            long a = as_type<long>(left.lo), b = as_type<long>(right.lo);
+            result.bits = MetalI128{ulong(a) * ulong(b), mulhi(a, b)};
+        } else {
+            result.bits = i128_mul(left, right, result.error);
+        }
+    } else {
+        if (!vmTruth(rhs)) return VmValue{};
+        bool handledDiv64 = false;
+        if (fast64 && (op < 86 || (ins.imm >= -18 && ins.imm <= 18))) {
+            long a = as_type<long>(left.lo), b = as_type<long>(right.lo);
+            bool okScale = true;
+            if (op >= 86) {
+                if (ins.imm > 0) {
+                    long f = long(vmPow10U64(uint(ins.imm)));
+                    long lo = as_type<long>(ulong(a) * ulong(f));
+                    if (mulhi(a, f) == (lo >> 63)) a = lo;
+                    else okScale = false;
+                } else if (ins.imm < 0) {
+                    long f = long(vmPow10U64(uint(-ins.imm)));
+                    long lo = as_type<long>(ulong(b) * ulong(f));
+                    if (mulhi(b, f) == (lo >> 63)) b = lo;
+                    else okScale = false;
+                }
+            }
+            if (okScale && !(a == (-9223372036854775807l - 1l) && b == -1l)) {
+                result.bits = i128_from_i64(op == 28 ? (a % b) : (a / b));
+                handledDiv64 = true;
+            }
+        }
+        if (!handledDiv64) {
+            if (op >= 86) {
+                if (ins.imm < -38) return vmInt(0);
+                if (ins.imm > 38) { result.error = vmTruth(lhs); return result; }
+                if (ins.imm > 0) left = i128_mul(left, vmPower(uint(ins.imm)), result.error);
+                if (ins.imm < 0) right = i128_mul(right, vmPower(uint(-ins.imm)), result.error);
+                if (result.error) return ins.imm < 0 ? vmInt(0) : result;
+            }
+            result.bits = op == 28 ? i128_mod(left, right, result.error) : i128_div(left, right, result.error);
+        }
     }
     if ((op >= 21 && op <= 23) || (op >= 29 && op <= 31) || op >= 86) {
-        uint width = ins.aux ? uint(ins.aux) : ins.type == 12 ? 38u : ins.type == 2 ? 9u : 18u;
-        result.error |= u128_cmp(i128_magnitude(result.bits), vmPower(width)) >= 0;
+        uint defW = ins.type == 12 ? 38u : ins.type == 2 ? 9u : 18u;
+        uint hiW = (op < 86) ? uint(ulong(ins.imm) >> 32u) : 0u;
+        uint width = ins.aux ? uint(ins.aux) : ((hiW > 0u && hiW <= defW) ? hiW : defW);
+        if (width <= 18u && result.bits.hi == (as_type<long>(result.bits.lo) >> 63)) {
+            long v = as_type<long>(result.bits.lo);
+            ulong mag = (v < 0l) ? (0ul - ulong(v)) : ulong(v);
+            result.error |= (mag >= vmPow10U64(width));
+        } else {
+            result.error |= u128_cmp(i128_magnitude(result.bits), vmPower(width)) >= 0;
+        }
     }
     return result;
 }
 
-template<uint Capacity>
+template<uint Capacity, bool ExtTemporal>
 inline VmValue vmExecute(device const VmColumn *cols, device const uchar *predicates, device atomic_uint *status,
                          constant VmParams &args, uint row) {
     if (args.mode == 2) return vmParse(vmLoad(cols,0,row,status),args);
@@ -433,8 +863,9 @@ inline VmValue vmExecute(device const VmColumn *cols, device const uchar *predic
             value.valid = pred < 2;
         } else {
             bool binary = (op >= 3 && op <= 14) || op == 17 || (op >= 21 && op <= 31 && op != 24) ||
-                          (op >= 66 && op <= 75 && op != 73) || op == 82 || op >= 86;
-            value = vmApply(ins,regs[ins.first],binary ? regs[ins.second] : VmValue{},
+                          (op >= 66 && op <= 75 && op != 73) || op == 82 ||
+                          ((op == 83 || op == 84 || op == 85) && ins.second != 255u) || op >= 86;
+            value = vmApply<ExtTemporal>(ins,regs[ins.first],binary ? regs[ins.second] : VmValue{},
                             op == 17 || op == 82 ? regs[ins.third] : VmValue{},args);
             if (value.valid && !value.error && value.type != ins.type) value = vmCast(value,ins.type,0,0);
             if (value.valid && !vmFits(value.bits,ins.type)) value.error = true;
@@ -477,13 +908,22 @@ inline bool vmFitsFast(long v, uint type) {
     return ((v << shift) >> shift) == v;
 }
 
+kernel void expr_vm8(device const VmColumn *cols [[buffer(0)]], device const uchar *predicates [[buffer(1)]],
+                     device uchar *output [[buffer(2)]], device uint *mask [[buffer(3)]],
+                     device atomic_uint *status [[buffer(4)]], device uint *lengths [[buffer(5)]],
+                     constant VmParams &args [[buffer(6)]], uint tid [[thread_position_in_grid]]) {
+    uint row = tid + args.base;
+    bool inRange = row < args.rows;
+    VmValue value = inRange ? vmExecute<8, false>(cols, predicates, status, args, row) : VmValue{};
+    vmWriteBallot(value, inRange, output, mask, status, lengths, args, row, tid);
+}
 kernel void expr_vm(device const VmColumn *cols [[buffer(0)]], device const uchar *predicates [[buffer(1)]],
                     device uchar *output [[buffer(2)]], device uint *mask [[buffer(3)]],
                     device atomic_uint *status [[buffer(4)]], device uint *lengths [[buffer(5)]],
                     constant VmParams &args [[buffer(6)]], uint tid [[thread_position_in_grid]]) {
     uint row = tid + args.base;
     bool inRange = row < args.rows;
-    VmValue value = inRange ? vmExecute<16>(cols, predicates, status, args, row) : VmValue{};
+    VmValue value = inRange ? vmExecute<16, false>(cols, predicates, status, args, row) : VmValue{};
     vmWriteBallot(value, inRange, output, mask, status, lengths, args, row, tid);
 }
 kernel void expr_tile(device const VmColumn *cols [[buffer(0)]], device const uchar *predicates [[buffer(1)]],
@@ -492,7 +932,16 @@ kernel void expr_tile(device const VmColumn *cols [[buffer(0)]], device const uc
                       constant VmParams &args [[buffer(6)]], uint tid [[thread_position_in_grid]]) {
     uint row = tid + args.base;
     bool inRange = row < args.rows;
-    VmValue value = inRange ? vmExecute<64>(cols, predicates, status, args, row) : VmValue{};
+    VmValue value = inRange ? vmExecute<64, false>(cols, predicates, status, args, row) : VmValue{};
+    vmWriteBallot(value, inRange, output, mask, status, lengths, args, row, tid);
+}
+kernel void expr_vm_ext(device const VmColumn *cols [[buffer(0)]], device const uchar *predicates [[buffer(1)]],
+                        device uchar *output [[buffer(2)]], device uint *mask [[buffer(3)]],
+                        device atomic_uint *status [[buffer(4)]], device uint *lengths [[buffer(5)]],
+                        constant VmParams &args [[buffer(6)]], uint tid [[thread_position_in_grid]]) {
+    uint row = tid + args.base;
+    bool inRange = row < args.rows;
+    VmValue value = inRange ? vmExecute<64, true>(cols, predicates, status, args, row) : VmValue{};
     vmWriteBallot(value, inRange, output, mask, status, lengths, args, row, tid);
 }
 kernel void expr_copy(device const MetalI128 *slices [[buffer(0)]],

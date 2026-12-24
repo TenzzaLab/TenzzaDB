@@ -1,9 +1,11 @@
+#include "metal_context.hpp"
 #include "metal_varchar_store.hpp"
 #include "tenzza_expr_api.h"
 #include "tenzza_primitives_api.h"
 #include "tenzza_setop_api.h"
 #include "tenzza_string_api.h"
 #include "tenzza_agg_api.h"
+#include "runtime/duckdb_semantics.hpp"
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -27,12 +29,288 @@ int32_t tenzza_expr_eval_aot(
     TenzzaColumnView *,
     double *,
     int32_t) { return TENZZA_ERR_UNSUPPORTED; }
-int32_t tenzza_expr_eval_strftime(
-    const TenzzaColumnView *,
-    const char *,
-    uint32_t,
-    TenzzaColumnView *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
+namespace {
+enum StrftimeTokKind : uint8_t {
+    kSfLit = 0u, kSfYear = 1u, kSfMonth = 2u, kSfDay = 3u, kSfHour = 4u, kSfMinute = 5u,
+    kSfSecond = 6u, kSfDoy = 7u, kSfDowSun0 = 8u, kSfDowMon1 = 9u, kSfIsoWeek = 10u,
+    kSfWdayAbbr = 11u, kSfWdayFull = 12u, kSfMonAbbr = 13u, kSfMonFull = 14u,
+    kSfIsoYear = 15u, kSfMillis = 16u, kSfMicros = 17u, kSfNanos = 18u,
+    kSfWeekMon = 19u, kSfWeekSun = 20u, kSfYear2 = 21u, kSfHour12 = 22u, kSfAmPm = 23u,
+    kSfIsoDate = 24u, kSfIsoTime = 25u, kSfIsoDateTime = 26u,
+    kSfDayUnpad = 27u, kSfMonthUnpad = 28u, kSfYear2Unpad = 29u, kSfHourUnpad = 30u,
+    kSfHour12Unpad = 31u, kSfMinuteUnpad = 32u, kSfSecondUnpad = 33u, kSfDoyUnpad = 34u
+};
+struct SfTok { uint8_t kind; uint8_t litOff; uint8_t litLen; };
+struct SfProg {
+    uint16_t numTokens = 0;
+    uint8_t needsHms = 0, needsIso = 0;
+    uint8_t litPool[256]{};
+    SfTok tokens[64]{};
+};
+bool compileSf(const char *fmt, uint32_t len, SfProg &out) {
+    out = {};
+    if (len > 256u || (len > 0u && !fmt)) return false;
+    uint32_t lp = 0u, tc = 0u;
+    auto pushLit = [&](uint8_t b) -> bool {
+        if (tc > 0u && out.tokens[tc - 1u].kind == kSfLit && out.tokens[tc - 1u].litLen < 255u) {
+            out.litPool[lp++] = b;
+            out.tokens[tc - 1u].litLen += 1u;
+            return true;
+        }
+        if (tc >= 64u) return false;
+        out.tokens[tc++] = {kSfLit, uint8_t(lp), 1u};
+        out.litPool[lp++] = b;
+        return true;
+    };
+    for (uint32_t i = 0u; i < len; ++i) {
+        uint8_t c = uint8_t(fmt[i]);
+        if (c != '%') { if (!pushLit(c)) return false; continue; }
+        if (i + 1u >= len) return false;
+        char sp = fmt[++i];
+        if (sp == '%') { if (!pushLit('%')) return false; continue; }
+        uint8_t kind = 0u;
+        if (sp == '-') {
+            if (i + 1u >= len) return false;
+            switch (fmt[++i]) {
+                case 'd': kind = kSfDayUnpad; break;
+                case 'm': kind = kSfMonthUnpad; break;
+                case 'y': kind = kSfYear2Unpad; break;
+                case 'H': kind = kSfHourUnpad; out.needsHms = 1u; break;
+                case 'I': kind = kSfHour12Unpad; out.needsHms = 1u; break;
+                case 'M': kind = kSfMinuteUnpad; out.needsHms = 1u; break;
+                case 'S': kind = kSfSecondUnpad; out.needsHms = 1u; break;
+                case 'j': kind = kSfDoyUnpad; break;
+                default: return false;
+            }
+        } else {
+            switch (sp) {
+                case 'Y': kind = kSfYear; break;
+                case 'm': kind = kSfMonth; break;
+                case 'd': kind = kSfDay; break;
+                case 'H': kind = kSfHour; out.needsHms = 1u; break;
+                case 'M': kind = kSfMinute; out.needsHms = 1u; break;
+                case 'S': kind = kSfSecond; out.needsHms = 1u; break;
+                case 'j': kind = kSfDoy; break;
+                case 'w': kind = kSfDowSun0; break;
+                case 'u': kind = kSfDowMon1; break;
+                case 'V': kind = kSfIsoWeek; out.needsIso = 1u; break;
+                case 'a': kind = kSfWdayAbbr; break;
+                case 'A': kind = kSfWdayFull; break;
+                case 'b': case 'h': kind = kSfMonAbbr; break;
+                case 'B': kind = kSfMonFull; break;
+                case 'G': kind = kSfIsoYear; out.needsIso = 1u; break;
+                case 'g': kind = kSfMillis; out.needsHms = 1u; break;
+                case 'f': kind = kSfMicros; out.needsHms = 1u; break;
+                case 'n': kind = kSfNanos; out.needsHms = 1u; break;
+                case 'W': kind = kSfWeekMon; break;
+                case 'U': kind = kSfWeekSun; break;
+                case 'y': kind = kSfYear2; break;
+                case 'I': kind = kSfHour12; out.needsHms = 1u; break;
+                case 'p': kind = kSfAmPm; out.needsHms = 1u; break;
+                case 'x': kind = kSfIsoDate; break;
+                case 'X': case 'T': kind = kSfIsoTime; out.needsHms = 1u; break;
+                case 'c': kind = kSfIsoDateTime; out.needsHms = 1u; break;
+                default: return false;
+            }
+        }
+        if (tc >= 64u) return false;
+        out.tokens[tc++] = {kind, 0u, 0u};
+    }
+    out.numTokens = uint16_t(tc);
+    return true;
+}
+inline void sfW2(uint8_t *d, uint32_t &p, uint32_t v) { d[p++] = uint8_t('0' + v / 10u); d[p++] = uint8_t('0' + v % 10u); }
+inline void sfW3(uint8_t *d, uint32_t &p, uint32_t v) { d[p++] = uint8_t('0' + v / 100u); sfW2(d, p, v % 100u); }
+inline void sfW4Mod(uint8_t *d, uint32_t &p, uint32_t v) { uint32_t m = v % 10000u; sfW2(d, p, m / 100u); sfW2(d, p, m % 100u); }
+inline void sfWUnpad(uint8_t *d, uint32_t &p, uint32_t v) {
+    if (v >= 100u) sfW3(d, p, v); else if (v >= 10u) sfW2(d, p, v); else d[p++] = uint8_t('0' + v);
+}
+inline void sfWYear(uint8_t *d, uint32_t &p, int64_t y) {
+    if (y >= 0ll && y < 10000ll) { sfW4Mod(d, p, uint32_t(y)); return; }
+    uint64_t mag = y < 0ll ? (uint64_t(-(y + 1ll)) + 1ull) : uint64_t(y);
+    if (y < 0ll) d[p++] = '-';
+    uint8_t tmp[24]; uint32_t k = 0u;
+    do { tmp[k++] = uint8_t('0' + mag % 10ull); mag /= 10ull; } while (mag);
+    while (k) d[p++] = tmp[--k];
+}
+inline uint32_t formatTemporalRow(const SfProg &prog, bool isDate, int64_t raw, uint8_t *dst) {
+    int infKind = 0;
+    if (isDate) {
+        int32_t d = int32_t(raw);
+        if (d == INT32_MAX) infKind = 1;
+        else if (d == -INT32_MAX || d == INT32_MIN) infKind = -1;
+    } else {
+        if (raw == INT64_MAX) infKind = 1;
+        else if (raw == -INT64_MAX || raw == INT64_MIN) infKind = -1;
+    }
+    if (infKind != 0) {
+        const char *s = infKind < 0 ? "-infinity" : "infinity";
+        uint32_t n = infKind < 0 ? 9u : 8u;
+        std::memcpy(dst, s, n);
+        return n;
+    }
+    using namespace tenzza::runtime::semantics;
+    const int64_t days = isDate ? int64_t(int32_t(raw)) : FloorDivI64(raw, kMicrosPerDay);
+    const CivilDateYMD c = CivilFromDays(days);
+    const int32_t dowSun0 = int32_t(FloorModI64(days + 4ll, 7ll));
+    const int32_t dowMon1 = (dowSun0 == 0) ? 7 : dowSun0;
+    const uint32_t doy = uint32_t(days - DaysFromCivil(c.year, 1, 1) + 1ll);
+    uint32_t hour = 0u, minute = 0u, second = 0u, micros = 0u;
+    if (!isDate && prog.needsHms) {
+        int64_t todUs = FloorModI64(raw, kMicrosPerDay);
+        int64_t todSec = todUs / 1000000ll;
+        micros = uint32_t(todUs % 1000000ll);
+        hour = uint32_t(todSec / 3600ll);
+        uint32_t rem = uint32_t(todSec % 3600ll);
+        minute = rem / 60u;
+        second = rem % 60u;
+    }
+    const uint32_t hour12 = ((hour % 12u) == 0u) ? 12u : (hour % 12u);
+    const uint32_t absY2 = uint32_t((c.year < 0ll ? -c.year : c.year) % 100ll);
+    const uint32_t weekMon = (doy + 7u - uint32_t(dowMon1)) / 7u;
+    const uint32_t weekSun = (doy + 6u - uint32_t(dowSun0)) / 7u;
+    uint32_t isoWeek = 1u;
+    int64_t isoYear = c.year;
+    if (prog.needsIso) {
+        int64_t mon0 = FloorModI64(days + 3ll, 7ll);
+        int64_t thu = days - mon0 + 3ll;
+        isoYear = CivilFromDays(thu).year;
+        isoWeek = uint32_t((thu - DaysFromCivil(isoYear, 1, 1)) / 7ll + 1ll);
+    }
+    static constexpr const char *kWAbbr[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char *kWFull[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static constexpr const char *kMAbbr[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static constexpr const char *kMFull[12] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+    uint32_t pos = 0u;
+    for (uint16_t t = 0u; t < prog.numTokens; ++t) {
+        const auto &tok = prog.tokens[t];
+        switch (tok.kind) {
+            case kSfLit: std::memcpy(dst + pos, prog.litPool + tok.litOff, tok.litLen); pos += tok.litLen; break;
+            case kSfYear: sfWYear(dst, pos, c.year); break;
+            case kSfMonth: sfW2(dst, pos, uint32_t(c.month)); break;
+            case kSfDay: sfW2(dst, pos, uint32_t(c.day)); break;
+            case kSfHour: sfW2(dst, pos, hour); break;
+            case kSfMinute: sfW2(dst, pos, minute); break;
+            case kSfSecond: sfW2(dst, pos, second); break;
+            case kSfDoy: sfW3(dst, pos, doy); break;
+            case kSfDowSun0: dst[pos++] = uint8_t('0' + dowSun0); break;
+            case kSfDowMon1: dst[pos++] = uint8_t('0' + dowMon1); break;
+            case kSfIsoWeek: sfW2(dst, pos, isoWeek); break;
+            case kSfWdayAbbr: std::memcpy(dst + pos, kWAbbr[dowSun0], 3u); pos += 3u; break;
+            case kSfWdayFull: { const char *s = kWFull[dowSun0]; size_t n = std::strlen(s); std::memcpy(dst + pos, s, n); pos += uint32_t(n); break; }
+            case kSfMonAbbr: std::memcpy(dst + pos, kMAbbr[c.month - 1], 3u); pos += 3u; break;
+            case kSfMonFull: { const char *s = kMFull[c.month - 1]; size_t n = std::strlen(s); std::memcpy(dst + pos, s, n); pos += uint32_t(n); break; }
+            case kSfIsoYear: sfW4Mod(dst, pos, uint32_t(int32_t(isoYear))); break;
+            case kSfMillis: sfW3(dst, pos, micros / 1000u); break;
+            case kSfMicros: sfW3(dst, pos, micros / 1000u); sfW3(dst, pos, micros % 1000u); break;
+            case kSfNanos: sfW3(dst, pos, micros / 1000u); sfW3(dst, pos, micros % 1000u); dst[pos++] = '0'; dst[pos++] = '0'; dst[pos++] = '0'; break;
+            case kSfWeekMon: sfW2(dst, pos, weekMon); break;
+            case kSfWeekSun: sfW2(dst, pos, weekSun); break;
+            case kSfYear2: sfW2(dst, pos, absY2); break;
+            case kSfHour12: sfW2(dst, pos, hour12); break;
+            case kSfAmPm: std::memcpy(dst + pos, hour < 12u ? "AM" : "PM", 2u); pos += 2u; break;
+            case kSfIsoDate: sfWYear(dst, pos, c.year); dst[pos++] = '-'; sfW2(dst, pos, uint32_t(c.month)); dst[pos++] = '-'; sfW2(dst, pos, uint32_t(c.day)); break;
+            case kSfIsoTime: sfW2(dst, pos, hour); dst[pos++] = ':'; sfW2(dst, pos, minute); dst[pos++] = ':'; sfW2(dst, pos, second); break;
+            case kSfIsoDateTime:
+                sfWYear(dst, pos, c.year); dst[pos++] = '-'; sfW2(dst, pos, uint32_t(c.month)); dst[pos++] = '-'; sfW2(dst, pos, uint32_t(c.day));
+                dst[pos++] = ' '; sfW2(dst, pos, hour); dst[pos++] = ':'; sfW2(dst, pos, minute); dst[pos++] = ':'; sfW2(dst, pos, second); break;
+            case kSfDayUnpad: sfWUnpad(dst, pos, uint32_t(c.day)); break;
+            case kSfMonthUnpad: sfWUnpad(dst, pos, uint32_t(c.month)); break;
+            case kSfYear2Unpad: sfWUnpad(dst, pos, absY2); break;
+            case kSfHourUnpad: sfWUnpad(dst, pos, hour); break;
+            case kSfHour12Unpad: sfWUnpad(dst, pos, hour12); break;
+            case kSfMinuteUnpad: sfWUnpad(dst, pos, minute); break;
+            case kSfSecondUnpad: sfWUnpad(dst, pos, second); break;
+            case kSfDoyUnpad: sfWUnpad(dst, pos, doy); break;
+            default: break;
+        }
+    }
+    return pos;
+}
+} // namespace
+
+int32_t tenzza_expr_eval_strftime(const TenzzaColumnView *temporal_col, const char *h_fmt_utf8,
+                                  uint32_t fmt_len, TenzzaColumnView *dst_out, int32_t device_id) {
+    if (device_id || !temporal_col || !dst_out) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (temporal_col->dtype != TENZZA_DTYPE_I32 && temporal_col->dtype != TENZZA_DTYPE_I64) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
+    if (dst_out->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (dst_out->storage_kind != TENZZA_STORAGE_FLAT) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    SfProg prog{};
+    if (!compileSf(h_fmt_utf8, fmt_len, prog)) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    TenzzaColumnView src = *temporal_col;
+    std::shared_ptr<void> pin;
+    if (src.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+        pin = m8::pinFixed(src);
+        if (!pin) return TENZZA_EXPR_ERR_INVALID_ARG;
+        src.d_indexed_row_ids = temporal_col->d_indexed_row_ids;
+        src.indexed_allow_null_sentinel = temporal_col->indexed_allow_null_sentinel;
+        if (temporal_col->d_indexed_row_ids) src.row_count = temporal_col->row_count;
+    }
+    if (src.storage_kind != TENZZA_STORAGE_FLAT) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    const uint64_t rows = src.row_count;
+    if (dst_out->row_count != 0ull && dst_out->row_count != rows) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (rows > uint64_t(INT32_MAX)) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (rows > 0ull && (!src.d_data || !dst_out->d_offs)) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (m8::hasPendingWork() && !m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+
+    if (rows == 0ull) {
+        if (dst_out->d_offs) dst_out->d_offs[0] = 0u;
+        dst_out->row_count = 0ull;
+        dst_out->byte_count = 0ull;
+        dst_out->has_nulls = 0u;
+        return TENZZA_EXPR_OK;
+    }
+    const size_t maskWords = size_t((rows + 63ull) / 64ull);
+    if (dst_out->d_valid_bits) std::memset(dst_out->d_valid_bits, 0, maskWords * 8u);
+    const bool isDate = (src.dtype == TENZZA_DTYPE_I32);
+    std::vector<uint8_t> buf;
+    buf.reserve(size_t(rows) * 24u);
+    uint8_t tmp[512];
+    bool anyNull = false;
+    dst_out->d_offs[0] = 0u;
+    for (uint64_t r = 0ull; r < rows; ++r) {
+        uint64_t rr = r;
+        bool ok = true;
+        if (src.d_indexed_row_ids) {
+            int32_t m = src.d_indexed_row_ids[r];
+            if (m < 0) ok = false;
+            else rr = uint64_t(m);
+        }
+        if (ok && src.d_valid_bits && !((src.d_valid_bits[rr >> 6u] >> (rr & 63u)) & 1ull)) ok = false;
+        if (!ok) {
+            anyNull = true;
+            if (dst_out->d_lens) dst_out->d_lens[r] = 0u;
+            dst_out->d_offs[r + 1u] = uint32_t(buf.size());
+            continue;
+        }
+        int64_t raw = 0ll;
+        if (isDate) {
+            int32_t v = 0;
+            std::memcpy(&v, static_cast<const uint8_t *>(src.d_data) + rr * 4u, 4u);
+            raw = int64_t(v);
+        } else {
+            std::memcpy(&raw, static_cast<const uint8_t *>(src.d_data) + rr * 8u, 8u);
+        }
+        uint32_t n = formatTemporalRow(prog, isDate, raw, tmp);
+        if (buf.size() + n > 0xFFFFFFFEull) return TENZZA_EXPR_ERR_BUFFER_TOO_SMALL;
+        buf.insert(buf.end(), tmp, tmp + n);
+        if (dst_out->d_lens) dst_out->d_lens[r] = n;
+        dst_out->d_offs[r + 1u] = uint32_t(buf.size());
+        if (dst_out->d_valid_bits) dst_out->d_valid_bits[r >> 6u] |= (1ull << (r & 63u));
+    }
+    dst_out->row_count = rows;
+    dst_out->has_nulls = anyNull ? 1u : 0u;
+    if (buf.size() > dst_out->byte_count || (!buf.empty() && !dst_out->d_data)) {
+        dst_out->byte_count = buf.size();
+        return TENZZA_EXPR_ERR_BUFFER_TOO_SMALL;
+    }
+    if (!buf.empty()) std::memcpy(dst_out->d_data, buf.data(), buf.size());
+    dst_out->byte_count = buf.size();
+    return TENZZA_EXPR_OK;
+}
+
 namespace {
 bool isAsciiWs(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
@@ -132,83 +410,130 @@ int32_t buildCanonicalDict(const std::vector<std::string> &entries, const uint64
         }
         if (rowCount) {
             // Resolve row codes (optionally via indexedRowIds) then remap via GPU gather!
-            void *tmpBaseCodes = nullptr;
-            void *tmpBaseValid = nullptr;
-            const int32_t *inCodes = reinterpret_cast<const int32_t *>(srcCodes);
-            const uint64_t *inRowValid = srcValidBits;
-            if (indexedRowIds) {
-                if (tenzza_device_alloc(size_t(rowCount) * 4u, &tmpBaseCodes, device) ||
-                    tenzza_device_alloc(vw * 8u, &tmpBaseValid, device)) {
-                    if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
-                    if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
-                    cleanup();
-                    return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-                }
+            if (indexedRowIds && !changedCodes) {
+                // Direct zero-copy GPU gather straight into dCodes/dValid (no temp alloc, no CPU memcpy!)
                 TenzzaColumnView sc{}, dc{};
                 sc.dtype = dc.dtype = TENZZA_DTYPE_I32;
                 sc.row_count = baseTableRows;
                 sc.d_data = const_cast<uint32_t *>(srcCodes);
                 sc.d_valid_bits = srcValidBits;
                 dc.row_count = rowCount;
-                dc.d_data = tmpBaseCodes;
-                dc.d_valid_bits = static_cast<uint64_t *>(tmpBaseValid);
+                dc.d_data = dCodes;
+                dc.d_valid_bits = static_cast<uint64_t *>(dValid);
                 int32_t grc = tenzza_prim_gather(&sc, indexedRowIds, rowCount, allowNullSentinel, &dc, device);
                 if (grc) {
-                    tenzza_device_free(tmpBaseCodes, device);
-                    tenzza_device_free(tmpBaseValid, device);
                     cleanup();
                     return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
                 }
                 if (dc.has_nulls) {
-                    auto *cp = static_cast<int32_t *>(tmpBaseCodes);
-                    auto *vp = static_cast<const uint64_t *>(tmpBaseValid);
-                    for (uint64_t r = 0; r < rowCount; ++r)
-                        if (!((vp[r >> 6] >> (r & 63)) & 1ull)) cp[r] = -1;
+                    if (m8::hasPendingWork() && !m8::flush()) { cleanup(); return TENZZA_EXPR_ERR_KERNEL_LAUNCH; }
+                    auto *cp = static_cast<int32_t *>(dCodes);
+                    auto *vp = static_cast<const uint64_t *>(dValid);
+                    if (vp) {
+                        for (uint64_t r = 0; r < rowCount; ++r)
+                            if (!((vp[r >> 6] >> (r & 63)) & 1ull)) cp[r] = 0;
+                    }
                     outHasNulls = 1u;
-                }
-                inCodes = static_cast<const int32_t *>(tmpBaseCodes);
-                inRowValid = dc.has_nulls ? static_cast<const uint64_t *>(tmpBaseValid) : nullptr;
-            }
-            if (changedCodes) {
-                void *dRemap = nullptr;
-                if (tenzza_device_alloc(std::max<size_t>(1u, oldD) * 4u, &dRemap, device)) {
-                    if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
-                    if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
-                    cleanup();
-                    return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-                }
-                if (oldD) std::memcpy(dRemap, remap.data(), size_t(oldD) * 4u);
-                TenzzaColumnView rc{}, oc{};
-                rc.dtype = oc.dtype = TENZZA_DTYPE_I32;
-                rc.row_count = oldD;
-                rc.d_data = dRemap;
-                oc.row_count = rowCount;
-                oc.d_data = dCodes;
-                oc.d_valid_bits = static_cast<uint64_t *>(dValid);
-                int32_t grc = tenzza_prim_gather(&rc, inCodes, rowCount, 1, &oc, device);
-                tenzza_device_free(dRemap, device);
-                if (grc) {
-                    if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
-                    if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
-                    cleanup();
-                    return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-                }
-                if (dValid && inRowValid) {
-                    auto *dv = static_cast<uint64_t *>(dValid);
-                    for (size_t w = 0; w < vw; ++w) dv[w] &= inRowValid[w];
-                    outHasNulls = 1u;
-                } else if (oc.has_nulls) {
-                    outHasNulls = 1u;
+                } else if (dValid && !srcValidBits && !allowNullSentinel) {
+                    // prim_gather already populated dValid with all-1s via prim_pack
                 }
             } else {
-                std::memcpy(dCodes, inCodes, size_t(rowCount) * 4u);
-                if (dValid) {
-                    if (inRowValid) std::memcpy(dValid, inRowValid, vw * 8u);
-                    else std::memset(dValid, 0xFF, vw * 8u);
+                void *tmpBaseCodes = nullptr;
+                void *tmpBaseValid = nullptr;
+                const int32_t *inCodes = reinterpret_cast<const int32_t *>(srcCodes);
+                const uint64_t *inRowValid = srcValidBits;
+                if (indexedRowIds) {
+                    if (tenzza_device_alloc(size_t(rowCount) * 4u, &tmpBaseCodes, device) ||
+                        tenzza_device_alloc(vw * 8u, &tmpBaseValid, device)) {
+                        if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
+                        if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
+                        cleanup();
+                        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+                    }
+                    TenzzaColumnView sc{}, dc{};
+                    sc.dtype = dc.dtype = TENZZA_DTYPE_I32;
+                    sc.row_count = baseTableRows;
+                    sc.d_data = const_cast<uint32_t *>(srcCodes);
+                    sc.d_valid_bits = srcValidBits;
+                    dc.row_count = rowCount;
+                    dc.d_data = tmpBaseCodes;
+                    dc.d_valid_bits = static_cast<uint64_t *>(tmpBaseValid);
+                    int32_t grc = tenzza_prim_gather(&sc, indexedRowIds, rowCount, allowNullSentinel, &dc, device);
+                    if (grc) {
+                        tenzza_device_free(tmpBaseCodes, device);
+                        tenzza_device_free(tmpBaseValid, device);
+                        cleanup();
+                        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    }
+                    if (dc.has_nulls) {
+                        if (m8::hasPendingWork() && !m8::flush()) {
+                            tenzza_device_free(tmpBaseCodes, device);
+                            tenzza_device_free(tmpBaseValid, device);
+                            cleanup();
+                            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                        }
+                        auto *cp = static_cast<int32_t *>(tmpBaseCodes);
+                        auto *vp = static_cast<const uint64_t *>(tmpBaseValid);
+                        for (uint64_t r = 0; r < rowCount; ++r)
+                            if (!((vp[r >> 6] >> (r & 63)) & 1ull)) cp[r] = 0;
+                        outHasNulls = 1u;
+                    }
+                    inCodes = static_cast<const int32_t *>(tmpBaseCodes);
+                    inRowValid = dc.has_nulls ? static_cast<const uint64_t *>(tmpBaseValid) : nullptr;
                 }
+                if (changedCodes) {
+                    void *dRemap = nullptr;
+                    if (tenzza_device_alloc(std::max<size_t>(1u, oldD) * 4u, &dRemap, device)) {
+                        if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
+                        if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
+                        cleanup();
+                        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+                    }
+                    if (oldD) std::memcpy(dRemap, remap.data(), size_t(oldD) * 4u);
+                    TenzzaColumnView rc{}, oc{};
+                    rc.dtype = oc.dtype = TENZZA_DTYPE_I32;
+                    rc.row_count = oldD;
+                    rc.d_data = dRemap;
+                    oc.row_count = rowCount;
+                    oc.d_data = dCodes;
+                    oc.d_valid_bits = static_cast<uint64_t *>(dValid);
+                    int32_t grc = tenzza_prim_gather(&rc, inCodes, rowCount, 1, &oc, device);
+                    tenzza_device_free(dRemap, device);
+                    if (grc) {
+                        if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
+                        if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
+                        cleanup();
+                        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    }
+                    if (dValid && inRowValid) {
+                        if (m8::hasPendingWork() && !m8::flush()) {
+                            if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
+                            if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
+                            cleanup();
+                            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                        }
+                        auto *dv = static_cast<uint64_t *>(dValid);
+                        for (size_t w = 0; w < vw; ++w) dv[w] &= inRowValid[w];
+                        outHasNulls = 1u;
+                    } else if (oc.has_nulls) {
+                        outHasNulls = 1u;
+                    }
+                } else {
+                    if (!m8::flushIfAnyPending({inCodes, inRowValid})) {
+                        if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
+                        if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
+                        cleanup();
+                        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    }
+                    std::memcpy(dCodes, inCodes, size_t(rowCount) * 4u);
+                    if (dValid) {
+                        if (inRowValid) std::memcpy(dValid, inRowValid, vw * 8u);
+                        else std::memset(dValid, 0xFF, vw * 8u);
+                    }
+                }
+                if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
+                if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
             }
-            if (tmpBaseCodes) tenzza_device_free(tmpBaseCodes, device);
-            if (tmpBaseValid) tenzza_device_free(tmpBaseValid, device);
         }
         finalCodes = static_cast<const uint32_t *>(dCodes);
         finalValid = static_cast<uint64_t *>(dValid);
@@ -242,6 +567,7 @@ int32_t tenzza_expr_eval_transient_dict_string(
     uint8_t *ownsCodesOut,
     int32_t device) try {
     if (device || !srcCol || !ops || !numOps || numOps > 8u || !dstOut) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (m8::hasPendingWork() && !m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     if (srcCol->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_EXPR_ERR_UNSUPPORTED;
     TenzzaColumnView resolved = *srcCol;
     std::shared_ptr<const m8::VarcharEntry> pin;
@@ -266,10 +592,7 @@ int32_t tenzza_expr_eval_transient_dict_string(
     }
     // Check if any op requires UTF-8 non-ASCII fallback
     for (uint32_t o = 0; o < numOps; ++o) {
-        if (!allAscii && (ops[o].op_kind == TENZZA_TDICT_OP_TRIM_WS ||
-                          ops[o].op_kind == TENZZA_TDICT_OP_LTRIM_WS ||
-                          ops[o].op_kind == TENZZA_TDICT_OP_RTRIM_WS ||
-                          ops[o].op_kind == TENZZA_TDICT_OP_LOWER_ASCII ||
+        if (!allAscii && (ops[o].op_kind == TENZZA_TDICT_OP_LOWER_ASCII ||
                           ops[o].op_kind == TENZZA_TDICT_OP_UPPER_ASCII)) {
             return TENZZA_EXPR_ERR_UNSUPPORTED;
         }
@@ -343,6 +666,7 @@ int32_t tenzza_expr_eval_transient_dict_string(
                 sl.slice_len = op.param1;
                 sl.is_utf8 = (op.op_kind == TENZZA_TDICT_OP_SUBSTRING_UTF8) ? 1u : 0u;
                 int32_t rc = tenzza_string_eval_flat(&sv, TENZZA_STR_OP_SUBSTRING_UTF8, nullptr, &sl, &dv, device);
+                if (!rc && m8::hasPendingWork() && !m8::flush()) rc = TENZZA_STRING_ERR_KERNEL_LAUNCH;
                 if (!rc) {
                     const auto *ob = static_cast<const char *>(outD);
                     const auto *oo = static_cast<const uint32_t *>(outO);
@@ -382,9 +706,83 @@ int32_t tenzza_dict_materialize_flat(
     int32_t device) {
     if (device || !srcDict || !dstFlatOut) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (srcDict->storage_kind != TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT &&
-        (srcDict->storage_kind != TENZZA_STORAGE_VARCHAR_DICT_REF && srcDict->storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF)) return TENZZA_EXPR_ERR_UNSUPPORTED;
-    if (srcDict->row_count && !dstFlatOut->d_offs) return TENZZA_EXPR_ERR_INVALID_ARG;
-    int32_t rc = tenzza_prim_gather(srcDict, nullptr, srcDict->row_count, 0, dstFlatOut, device);
+        srcDict->storage_kind != TENZZA_STORAGE_VARCHAR_DICT_REF &&
+        srcDict->storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
+    const uint64_t rows = srcDict->row_count;
+    const bool callerProvided = (dstFlatOut->d_offs != nullptr);
+    if (!callerProvided) {
+        *dstFlatOut = {};
+        dstFlatOut->dtype = TENZZA_DTYPE_VARCHAR;
+        dstFlatOut->storage_kind = TENZZA_STORAGE_FLAT;
+        dstFlatOut->row_count = rows;
+        if (rows == 0ull) return TENZZA_EXPR_OK;
+
+        // Compute exact flat output byte capacity on UMA (pinned dict view)
+        TenzzaColumnView resolved = *srcDict;
+        std::shared_ptr<const m8::VarcharEntry> pin;
+        if (srcDict->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
+            srcDict->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
+            pin = m8::pinVarchar(*srcDict);
+            if (!pin) return TENZZA_EXPR_ERR_INVALID_ARG;
+            m8::fillVarcharView(*pin, resolved);
+        }
+        if (m8::hasPendingWork() && !m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        uint64_t totalBytes = 0ull;
+        const bool isDict = (resolved.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT &&
+                             resolved.d_dict_codes != nullptr);
+        const uint32_t *lens = resolved.d_lens;
+        const uint32_t *offs = resolved.d_offs;
+        const uint64_t *vbits = resolved.d_valid_bits;
+        const uint64_t *dvbits = resolved.d_dict_valid_bits;
+        const uint32_t card = resolved.dict_cardinality;
+        for (uint64_t r = 0; r < rows; ++r) {
+            uint64_t idx = srcDict->d_indexed_row_ids ? uint64_t(uint32_t(srcDict->d_indexed_row_ids[r])) : r;
+            if (idx >= resolved.row_count) continue;
+            if (vbits && !((vbits[idx >> 6u] >> (idx & 63u)) & 1ull)) continue;
+            if (isDict) {
+                uint32_t c = resolved.d_dict_codes[idx];
+                if (c == 0xFFFFFFFFu || c >= card) continue;
+                if (dvbits && !((dvbits[c >> 6u] >> (c & 63u)) & 1ull)) continue;
+                totalBytes += lens ? lens[c] : (offs ? (offs[c + 1u] - offs[c]) : 0u);
+            } else {
+                totalBytes += lens ? lens[idx] : (offs ? (offs[idx + 1u] - offs[idx]) : 0u);
+            }
+        }
+        if (totalBytes > UINT32_MAX) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+        void *pData = nullptr, *pOffs = nullptr, *pLens = nullptr, *pValid = nullptr;
+        const size_t validBytes = size_t((rows + 63ull) / 64ull) * 8u;
+        if (tenzza_device_alloc(std::max<size_t>(16u, size_t(totalBytes)), &pData, device) ||
+            tenzza_device_alloc(size_t(rows + 1ull) * 4u, &pOffs, device) ||
+            tenzza_device_alloc(size_t(rows) * 4u, &pLens, device) ||
+            tenzza_device_alloc(validBytes, &pValid, device)) {
+            if (pData) tenzza_device_free(pData, device);
+            if (pOffs) tenzza_device_free(pOffs, device);
+            if (pLens) tenzza_device_free(pLens, device);
+            if (pValid) tenzza_device_free(pValid, device);
+            return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        }
+        dstFlatOut->d_data = pData;
+        dstFlatOut->d_offs = static_cast<uint32_t *>(pOffs);
+        dstFlatOut->d_lens = static_cast<uint32_t *>(pLens);
+        dstFlatOut->d_valid_bits = static_cast<uint64_t *>(pValid);
+        dstFlatOut->byte_count = std::max<size_t>(16u, size_t(totalBytes));
+        int32_t rc = tenzza_prim_gather(srcDict, nullptr, rows, 0, dstFlatOut, device);
+        if (rc) {
+            tenzza_device_free(pData, device);
+            tenzza_device_free(pOffs, device);
+            tenzza_device_free(pLens, device);
+            tenzza_device_free(pValid, device);
+            *dstFlatOut = {};
+            if (rc == TENZZA_PRIM_ERR_INVALID_ARG) return TENZZA_EXPR_ERR_INVALID_ARG;
+            if (rc == TENZZA_PRIM_ERR_OVERFLOW) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+            if (rc == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS) return TENZZA_EXPR_ERR_BUFFER_TOO_SMALL;
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        return TENZZA_EXPR_OK;
+    }
+    int32_t rc = tenzza_prim_gather(srcDict, nullptr, rows, 0, dstFlatOut, device);
     if (rc == TENZZA_PRIM_ERR_INVALID_ARG) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (rc == TENZZA_PRIM_ERR_OVERFLOW) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
     if (rc == TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS) return TENZZA_EXPR_ERR_BUFFER_TOO_SMALL;
@@ -442,14 +840,4 @@ int32_t tenzza_agg_res_distinct_i64(
     uint64_t,
     uint32_t,
     uint64_t *) { return TENZZA_ERR_UNSUPPORTED; }
-int32_t tenzza_agg_string_list_eval(
-    const TenzzaStringListAggSpec *,
-    TenzzaColumnView *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
-int32_t tenzza_agg_multi_quantile_mode_eval(
-    const TenzzaMultiQuantileModeSpec *,
-    TenzzaColumnView *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
-void tenzza_agg_free_nested_output(
-    TenzzaColumnView *,
-    int32_t) {}
+// Tier-1 STRING_AGG / LIST_AGG / MULTI_QUANTILE / MODE implemented in metal_agg_nested.mm

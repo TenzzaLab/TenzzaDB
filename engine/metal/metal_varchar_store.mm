@@ -1,4 +1,8 @@
 #include "metal_varchar_store.hpp"
+#include "metal_column_store.hpp"
+#include "metal_context.hpp"
+#include "metal_memory.hpp"
+#include <atomic>
 #include "tenzza_primitives_api.h"
 
 #include <algorithm>
@@ -10,12 +14,27 @@
 
 namespace m8 {
 
+VarcharBuf::~VarcharBuf() {
+    if (ptr) tenzza_device_free(ptr, 0);
+}
+
 VarcharEntry::~VarcharEntry() {
+    softCache.reset();
     if (dData) tenzza_device_free(dData, 0);
     if (dOffs) tenzza_device_free(dOffs, 0);
     if (dLens) tenzza_device_free(dLens, 0);
     if (dCodes) tenzza_device_free(dCodes, 0);
     if (dValidBits) tenzza_device_free(dValidBits, 0);
+    if (dPackedCodes) tenzza_device_free(dPackedCodes, 0);
+    if (dLdSegs) tenzza_device_free(dLdSegs, 0);
+    if (dLdPacked) tenzza_device_free(dLdPacked, 0);
+    if (dLdValidSrc) tenzza_device_free(dLdValidSrc, 0);
+    if (dFsstSegs) tenzza_device_free(dFsstSegs, 0);
+    if (dFsstCBytes) tenzza_device_free(dFsstCBytes, 0);
+    if (dFsstRowCOff) tenzza_device_free(dFsstRowCOff, 0);
+    if (dFsstRowCLen) tenzza_device_free(dFsstRowCLen, 0);
+    if (dFsstSymTables) tenzza_device_free(dFsstSymTables, 0);
+    if (dFsstSymLens) tenzza_device_free(dFsstSymLens, 0);
 }
 
 namespace {
@@ -185,33 +204,331 @@ bool allocAndCopy(T *&dst, size_t count, const void *src, size_t copyBytes, size
 
 } // namespace
 
+static std::atomic<uint64_t> gVarcharEvictionCount{0};
+
+uint64_t varcharEvictionCount() {
+    return gVarcharEvictionCount.load(std::memory_order_relaxed);
+}
+
+namespace {
+
+struct VnCodeBpParamsHost {
+    uint32_t rows;
+    uint32_t bitWidth;
+    uint32_t nullCode;
+    uint32_t packedNullVal;
+};
+
+struct VnFsstRowParamsHost {
+    uint32_t totalRows;
+    uint32_t numSegs;
+    uint32_t hasValid;
+    uint32_t pad;
+};
+
+struct VnLocalDictMapParamsHost {
+    uint32_t totalRows;
+    uint32_t numSegs;
+    uint32_t hasInMask;
+    uint32_t intersect;
+    uint32_t countOnly;
+    uint32_t pad;
+};
+
+std::shared_ptr<VarcharSoftCache> buildVarcharSoftCache(const VarcharEntry &entry) {
+    auto sc = std::make_shared<VarcharSoftCache>();
+    const uint64_t rows = entry.totalRows;
+    if (entry.mode == VarcharMode::DictPacked) {
+        if (rows > 0u) {
+            const size_t cbytes = size_t(rows) * sizeof(uint32_t);
+            if (m8::allocStore(cbytes, &sc->lazyCodes.ptr) || !sc->lazyCodes.ptr) return {};
+            sc->lazyCodes.bytes = cbytes;
+            VnCodeBpParamsHost bp{uint32_t(rows), entry.codeBitWidth, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            const void *packedPtr = entry.dPackedCodes ? static_cast<const void *>(entry.dPackedCodes) : sc->lazyCodes.ptr;
+            if (!m8::dispatch("vnative_unpack_codes_bp", rows, {packedPtr, sc->lazyCodes.ptr},
+                              &bp, sizeof(bp)) || !m8::flush()) {
+                return {};
+            }
+        }
+        return sc;
+    }
+
+    if (entry.mode == VarcharMode::NativeFsst) {
+        const size_t offsBytes = (size_t(rows) + 1u) * sizeof(uint32_t);
+        const size_t lensBytes = std::max<size_t>(16u, size_t(rows) * sizeof(uint32_t));
+        if (m8::allocStore(offsBytes, &sc->lazyOffs.ptr) || !sc->lazyOffs.ptr) return {};
+        sc->lazyOffs.bytes = offsBytes;
+        if (m8::allocStore(lensBytes, &sc->lazyLens.ptr) || !sc->lazyLens.ptr) return {};
+        sc->lazyLens.bytes = lensBytes;
+        if (rows == 0u) {
+            static_cast<uint32_t *>(sc->lazyOffs.ptr)[0] = 0u;
+            sc->flatByteCount = 0u;
+            sc->flatHasNulls = entry.hasNulls;
+            return sc;
+        }
+        void *dMaxLen = nullptr;
+        if (tenzza_device_alloc(16u, &dMaxLen, 0) != 0 || !dMaxLen) return {};
+        *static_cast<uint32_t *>(dMaxLen) = 0u;
+        VnFsstRowParamsHost rp{uint32_t(rows), entry.numFsstSegs, entry.dValidBits ? 1u : 0u, 0u};
+        const void *validPtr = entry.dValidBits ? static_cast<const void *>(entry.dValidBits) : sc->lazyLens.ptr;
+        bool ok = m8::dispatch("vn_fsst_measure_rows", rows,
+                               {entry.dFsstSegs, entry.dFsstCBytes, entry.dFsstRowCOff,
+                                entry.dFsstRowCLen, entry.dFsstSymLens, validPtr,
+                                sc->lazyLens.ptr, dMaxLen},
+                               &rp, sizeof(rp)) && m8::flush();
+        tenzza_device_free(dMaxLen, 0);
+        if (!ok) return {};
+        const auto *lens = static_cast<const uint32_t *>(sc->lazyLens.ptr);
+        auto *offs = static_cast<uint32_t *>(sc->lazyOffs.ptr);
+        uint64_t acc = 0u;
+        for (uint64_t r = 0; r < rows; ++r) {
+            offs[r] = uint32_t(acc);
+            acc += lens[r];
+        }
+        offs[rows] = uint32_t(acc);
+        if (acc > 0xEFFFFFFFull) return {};
+        sc->flatByteCount = acc;
+        sc->flatHasNulls = entry.hasNulls;
+        const size_t dataBytes = std::max<size_t>(16u, size_t(acc));
+        if (m8::allocStore(dataBytes, &sc->lazyData.ptr) || !sc->lazyData.ptr) return {};
+        sc->lazyData.bytes = dataBytes;
+        if (acc > 0u) {
+            if (!m8::dispatch("vn_fsst_decode_rows", rows,
+                              {entry.dFsstSegs, entry.dFsstCBytes, entry.dFsstRowCOff,
+                               entry.dFsstRowCLen, entry.dFsstSymTables, entry.dFsstSymLens,
+                               sc->lazyOffs.ptr, sc->lazyLens.ptr, sc->lazyData.ptr},
+                              &rp, sizeof(rp)) || !m8::flush()) {
+                return {};
+            }
+        }
+        return sc;
+    }
+
+    if (entry.mode == VarcharMode::NativeLocalDict) {
+        const size_t offsBytes = (size_t(rows) + 1u) * sizeof(uint32_t);
+        const size_t lensBytes = std::max<size_t>(16u, size_t(rows) * sizeof(uint32_t));
+        if (m8::allocStore(offsBytes, &sc->lazyOffs.ptr) || !sc->lazyOffs.ptr) return {};
+        sc->lazyOffs.bytes = offsBytes;
+        if (m8::allocStore(lensBytes, &sc->lazyLens.ptr) || !sc->lazyLens.ptr) return {};
+        sc->lazyLens.bytes = lensBytes;
+        if (rows == 0u) {
+            static_cast<uint32_t *>(sc->lazyOffs.ptr)[0] = 0u;
+            sc->flatByteCount = 0u;
+            sc->flatHasNulls = entry.hasNulls;
+            return sc;
+        }
+        void *dGlobalCodes = nullptr;
+        if (tenzza_device_alloc(size_t(rows) * sizeof(uint32_t), &dGlobalCodes, 0) != 0 || !dGlobalCodes) {
+            return {};
+        }
+        VnLocalDictMapParamsHost lp{uint32_t(rows), entry.numLdSegs, 0u, 0u, 0u, 0u};
+        bool ok = m8::dispatch("vn_local_dict_mat_lens", rows,
+                               {entry.dLdSegs, entry.dLdPacked, entry.dLdValidSrc,
+                                entry.dLens, sc->lazyLens.ptr, dGlobalCodes},
+                               &lp, sizeof(lp)) && m8::flush();
+        if (!ok) {
+            tenzza_device_free(dGlobalCodes, 0);
+            return {};
+        }
+        if (entry.hasNulls) {
+            const size_t vWords = size_t((rows + 63ull) >> 6);
+            if (m8::allocStore(vWords * 8u, &sc->lazyValid.ptr) || !sc->lazyValid.ptr) {
+                tenzza_device_free(dGlobalCodes, 0);
+                return {};
+            }
+            sc->lazyValid.bytes = vWords * 8u;
+            uint32_t nRows = uint32_t(rows);
+            if (!m8::dispatch("vn_local_dict_mat_valid", vWords, {dGlobalCodes, sc->lazyValid.ptr},
+                              &nRows, sizeof(nRows))) {
+                tenzza_device_free(dGlobalCodes, 0);
+                return {};
+            }
+        }
+        const auto *lens = static_cast<const uint32_t *>(sc->lazyLens.ptr);
+        auto *offs = static_cast<uint32_t *>(sc->lazyOffs.ptr);
+        uint64_t acc = 0u;
+        for (uint64_t r = 0; r < rows; ++r) {
+            offs[r] = uint32_t(acc);
+            acc += lens[r];
+        }
+        offs[rows] = uint32_t(acc);
+        if (acc > 0xEFFFFFFFull) {
+            tenzza_device_free(dGlobalCodes, 0);
+            return {};
+        }
+        sc->flatByteCount = acc;
+        sc->flatHasNulls = entry.hasNulls;
+        const size_t dataBytes = std::max<size_t>(16u, size_t(acc));
+        if (m8::allocStore(dataBytes, &sc->lazyData.ptr) || !sc->lazyData.ptr) {
+            tenzza_device_free(dGlobalCodes, 0);
+            return {};
+        }
+        sc->lazyData.bytes = dataBytes;
+        if (acc > 0u) {
+            uint32_t nRows = uint32_t(rows);
+            if (!m8::dispatch("vn_local_dict_mat_bytes", rows,
+                              {dGlobalCodes, entry.dData, entry.dOffs, entry.dLens,
+                               sc->lazyOffs.ptr, sc->lazyData.ptr},
+                              &nRows, sizeof(nRows))) {
+                tenzza_device_free(dGlobalCodes, 0);
+                return {};
+            }
+        }
+        bool flushed = m8::flush();
+        tenzza_device_free(dGlobalCodes, 0);
+        if (!flushed) return {};
+        return sc;
+    }
+    return sc;
+}
+
+} // namespace
+
+uint64_t varcharSoftCacheReclaim(uint64_t bytesNeeded) {
+    if (!bytesNeeded) return 0;
+    if (m8::hasPendingWork() || m8::deferredFreeBytes() > 0) m8::flush();
+    std::vector<std::shared_ptr<VarcharSoftCache>> victims;
+    uint64_t freed = 0;
+    {
+        auto &st = store();
+        std::lock_guard lock(st.mutex);
+        std::vector<std::pair<uint64_t, StoreKey>> cands;
+        for (const auto &kv : st.columns) {
+            if (kv.second->softCache && kv.second->softCache.use_count() == 1) {
+                cands.push_back({kv.second->lastUsed, kv.first});
+            }
+        }
+        std::sort(cands.begin(), cands.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (const auto &c : cands) {
+            auto it = st.columns.find(c.second);
+            if (it == st.columns.end()) continue;
+            if (it->second->softCache && it->second->softCache.use_count() == 1) {
+                freed += it->second->softCache->totalBytes();
+                victims.push_back(std::move(it->second->softCache));
+                if (freed >= bytesNeeded) break;
+            }
+        }
+    }
+    victims.clear();
+    return freed;
+}
+
+std::shared_ptr<VarcharEntry> pinVarcharRaw(uint64_t tableHash, uint64_t rows, uint32_t colIdx) {
+    std::shared_ptr<VarcharEntry> entry;
+    {
+        auto &st = store();
+        std::lock_guard lock(st.mutex);
+        auto it = st.columns.find({tableHash, rows, colIdx});
+        if (it == st.columns.end()) return nullptr;
+        it->second->lastUsed = m8::nextStoreLruTick();
+        if (uint64_t ep = m8::activeQueryEpoch()) it->second->lastQueryEpoch = ep;
+        entry = it->second;
+    }
+    m8::retainForPendingWork(entry);
+    return entry;
+}
+
+void installVarcharEntry(TenzzaColKey key, std::shared_ptr<VarcharEntry> entry, uint64_t compSegsDelta) {
+    const int32_t layout = entry->reportedLayout;
+    {
+        auto &st = store();
+        std::lock_guard lock(st.mutex);
+        entry->lastUsed = m8::nextStoreLruTick();
+        if (uint64_t ep = m8::activeQueryEpoch()) entry->lastQueryEpoch = ep;
+        st.columns[{key.table_hash, key.row_count, key.col_idx}] = std::move(entry);
+    }
+    m8::noteCompressedSegsLoaded(compSegsDelta, layout);
+}
+
 std::shared_ptr<const VarcharEntry> pinVarchar(const TenzzaColumnView &src) {
-    auto &st = store();
-    std::lock_guard lock(st.mutex);
-    auto it = st.columns.find({src.store_table_hash, src.store_table_rows, src.store_col_idx});
-    if (it == st.columns.end()) return nullptr;
-    it->second->lastUsed = ++st.lruClock;
-    return it->second;
+    std::shared_ptr<VarcharEntry> entry;
+    std::shared_ptr<VarcharSoftCache> sc;
+    bool needSoft = false;
+    {
+        auto &st = store();
+        std::lock_guard lock(st.mutex);
+        auto it = st.columns.find({src.store_table_hash, src.store_table_rows, src.store_col_idx});
+        if (it == st.columns.end()) return nullptr;
+        it->second->lastUsed = m8::nextStoreLruTick();
+        if (uint64_t ep = m8::activeQueryEpoch()) it->second->lastQueryEpoch = ep;
+        entry = it->second;
+        needSoft = (entry->mode == VarcharMode::DictPacked ||
+                    entry->mode == VarcharMode::NativeLocalDict ||
+                    entry->mode == VarcharMode::NativeFsst);
+        if (needSoft) sc = entry->softCache;
+    }
+    if (needSoft && !sc) {
+        auto built = buildVarcharSoftCache(*entry);
+        if (!built) return nullptr;
+        auto &st = store();
+        std::lock_guard lock(st.mutex);
+        if (!entry->softCache) entry->softCache = std::move(built);
+        sc = entry->softCache;
+    }
+    if (sc) {
+        auto holder = std::make_shared<std::pair<std::shared_ptr<VarcharEntry>, std::shared_ptr<VarcharSoftCache>>>(
+            entry, sc);
+        m8::retainForPendingWork(holder);
+        return std::shared_ptr<const VarcharEntry>(holder, entry.get());
+    }
+    m8::retainForPendingWork(entry);
+    return entry;
 }
 
 void fillVarcharView(const VarcharEntry &entry, TenzzaColumnView &out) {
     out.dtype = TENZZA_DTYPE_VARCHAR;
-    out.has_nulls = entry.hasNulls ? 1u : 0u;
-    out.d_data = entry.dData;
-    out.d_offs = entry.dOffs;
-    out.d_lens = entry.dLens;
-    out.d_valid_bits = entry.dValidBits;
-    out.byte_count = entry.byteCount;
     out.row_count = entry.totalRows;
-    if (entry.isDict) {
+    if (entry.mode == VarcharMode::Dict32) {
         out.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+        out.has_nulls = entry.hasNulls ? 1u : 0u;
+        out.d_data = entry.dData;
+        out.d_offs = entry.dOffs;
+        out.d_lens = entry.dLens;
+        out.d_valid_bits = entry.dValidBits;
+        out.byte_count = entry.byteCount;
         out.d_dict_codes = entry.dCodes;
         out.dict_cardinality = entry.dictCard;
         out.dict_is_canonical = 1u;
         out.dict_is_sorted_lex = 0u;
         out.d_dict_valid_bits = nullptr;
+    } else if (entry.mode == VarcharMode::DictPacked) {
+        out.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+        out.has_nulls = entry.hasNulls ? 1u : 0u;
+        out.d_data = entry.dData;
+        out.d_offs = entry.dOffs;
+        out.d_lens = entry.dLens;
+        out.d_valid_bits = entry.dValidBits;
+        out.byte_count = entry.byteCount;
+        out.d_dict_codes = entry.softCache ? static_cast<uint32_t *>(entry.softCache->lazyCodes.ptr) : nullptr;
+        out.dict_cardinality = entry.dictCard;
+        out.dict_is_canonical = 1u;
+        out.dict_is_sorted_lex = 1u;
+        out.d_dict_valid_bits = nullptr;
+    } else if (entry.mode == VarcharMode::NativeLocalDict || entry.mode == VarcharMode::NativeFsst) {
+        auto sc = entry.softCache;
+        out.storage_kind = TENZZA_STORAGE_FLAT;
+        out.has_nulls = entry.hasNulls ? 1u : 0u;
+        out.d_data = sc ? sc->lazyData.ptr : nullptr;
+        out.d_offs = sc ? static_cast<uint32_t *>(sc->lazyOffs.ptr) : nullptr;
+        out.d_lens = sc ? static_cast<uint32_t *>(sc->lazyLens.ptr) : nullptr;
+        out.d_valid_bits = (entry.mode == VarcharMode::NativeLocalDict && sc && sc->lazyValid.ptr)
+                               ? static_cast<uint64_t *>(sc->lazyValid.ptr)
+                               : entry.dValidBits;
+        out.byte_count = sc ? sc->flatByteCount : 0ull;
+        out.d_dict_codes = nullptr;
+        out.dict_cardinality = 0u;
+        out.dict_is_canonical = 0u;
+        out.dict_is_sorted_lex = 0u;
+        out.d_dict_valid_bits = nullptr;
     } else {
         out.storage_kind = TENZZA_STORAGE_FLAT;
+        out.has_nulls = entry.hasNulls ? 1u : 0u;
+        out.d_data = entry.dData;
+        out.d_offs = entry.dOffs;
+        out.d_lens = entry.dLens;
+        out.d_valid_bits = entry.dValidBits;
+        out.byte_count = entry.byteCount;
         out.d_dict_codes = nullptr;
         out.dict_cardinality = 0u;
         out.dict_is_canonical = 0u;
@@ -225,7 +542,9 @@ int32_t varcharHasCol(TenzzaColKey key) {
     std::lock_guard lock(st.mutex);
     auto it = st.columns.find({key.table_hash, key.row_count, key.col_idx});
     if (it == st.columns.end()) return 0;
-    return it->second->isDict ? TENZZA_COL_VARCHAR_DICT : TENZZA_COL_VARCHAR_NATIVE_COMP;
+    it->second->lastUsed = m8::nextStoreLruTick();
+    if (uint64_t ep = m8::activeQueryEpoch()) it->second->lastQueryEpoch = ep;
+    return it->second->reportedLayout;
 }
 
 void varcharClearAll() {
@@ -284,14 +603,18 @@ uint64_t varcharPinnedBytes() {
 
 uint64_t varcharEvictUnpinned(uint64_t bytesNeeded) {
     if (!bytesNeeded) return 0;
+    if (m8::hasPendingWork() || m8::deferredFreeBytes() > 0) m8::flush();
     std::vector<std::shared_ptr<VarcharEntry>> evicted;
     uint64_t freed = 0;
+    uint64_t count = 0;
     {
         auto &st = store();
         std::lock_guard lock(st.mutex);
+        const uint64_t curEp = m8::activeQueryEpoch();
         std::vector<std::pair<uint64_t, StoreKey>> candidates;
         for (const auto &kv : st.columns) {
-            if (!kv.second->pinned && kv.second.use_count() == 1) {
+            if (!kv.second->pinned && kv.second.use_count() == 1 &&
+                (!curEp || kv.second->lastQueryEpoch != curEp)) {
                 candidates.emplace_back(kv.second->lastUsed, kv.first);
             }
         }
@@ -299,13 +622,16 @@ uint64_t varcharEvictUnpinned(uint64_t bytesNeeded) {
                   [](const auto &a, const auto &b) { return a.first < b.first; });
         for (const auto &cand : candidates) {
             auto it = st.columns.find(cand.second);
-            if (it == st.columns.end() || it->second->pinned || it->second.use_count() != 1) continue;
-            freed += it->second->residentBytes;
+            if (it == st.columns.end() || it->second->pinned || it->second.use_count() != 1 ||
+                (curEp && it->second->lastQueryEpoch == curEp)) continue;
+            freed += it->second->residentBytes + (it->second->softCache ? it->second->softCache->totalBytes() : 0ull);
+            ++count;
             evicted.push_back(std::move(it->second));
             st.columns.erase(it);
             if (freed >= bytesNeeded) break;
         }
     }
+    if (count) gVarcharEvictionCount.fetch_add(count, std::memory_order_relaxed);
     evicted.clear();
     return freed;
 }
@@ -464,7 +790,10 @@ int dictBuilderFinish(void *raw) try {
 
     if (!b->flatMode) {
         uint32_t card = b->dictCard();
+        entry->mode = VarcharMode::Dict32;
+        entry->reportedLayout = TENZZA_COL_VARCHAR_DICT;
         entry->isDict = true;
+        entry->isMonotonicFlat = true;
         entry->dictCard = card;
         entry->byteCount = b->dictBytes.size();
         std::vector<uint32_t> lens(card);
@@ -482,6 +811,7 @@ int dictBuilderFinish(void *raw) try {
         entry->dData = rawData;
     } else {
         entry->isDict = false;
+        entry->isMonotonicFlat = true;
         uint64_t totalBytes = 0;
         for (size_t r = 0; r < b->totalRows; ++r) totalBytes += b->flatRowLen[r];
         if (totalBytes > UINT32_MAX) return -1;
@@ -511,10 +841,232 @@ int dictBuilderFinish(void *raw) try {
     {
         auto &st = store();
         std::lock_guard stLock(st.mutex);
-        entry->lastUsed = ++st.lruClock;
+        entry->lastUsed = m8::nextStoreLruTick();
+        if (uint64_t ep = m8::activeQueryEpoch()) entry->lastQueryEpoch = ep;
         st.columns[{b->key.table_hash, b->key.row_count, b->key.col_idx}] = std::move(entry);
     }
     return 0;
+} catch (...) { return -1; }
+
+
+namespace {
+inline uint32_t unpackBitpacked32(const uint8_t *packed, uint32_t bitWidth, uint32_t row) {
+    if (bitWidth == 0u || !packed) return 0u;
+    const uint64_t bitPos = uint64_t(row) * bitWidth;
+    const uint64_t wIdx = bitPos >> 5u;
+    const uint32_t bInW = uint32_t(bitPos & 31u);
+    uint32_t w0 = 0u;
+    std::memcpy(&w0, packed + wIdx * 4u, 4u);
+    uint64_t v = uint64_t(w0) >> bInW;
+    if (bInW + bitWidth > 32u) {
+        uint32_t w1 = 0u;
+        std::memcpy(&w1, packed + (wIdx + 1u) * 4u, 4u);
+        v |= uint64_t(w1) << (32u - bInW);
+    }
+    const uint64_t mask = (bitWidth == 32u) ? 0xFFFFFFFFull : ((1ull << bitWidth) - 1ull);
+    return uint32_t(v & mask);
+}
+
+inline bool segRowValid(const TenzzaVarcharNativeSegInput &seg, uint32_t r) {
+    if (seg.valid_kind == TENZZA_VALID_ALL_NULL) return false;
+    if (seg.valid_kind == TENZZA_VALID_ALL_VALID || !seg.valid_bits_ptr) return true;
+    return ((seg.valid_bits_ptr[r >> 6u] >> (r & 63u)) & 1ull) != 0ull;
+}
+
+inline void decodeFsstBytes(const uint8_t *src, uint32_t clen,
+                            const uint64_t *symTable, const uint8_t *symLen,
+                            std::vector<uint8_t> &out) {
+    out.clear();
+    for (uint32_t i = 0u; i < clen; ) {
+        const uint8_t c = src[i++];
+        if (c == 255u) {
+            if (i < clen) out.push_back(src[i++]);
+        } else {
+            uint8_t L = symLen[c];
+            uint64_t w = symTable[c];
+            for (uint8_t k = 0u; k < L; ++k) {
+                out.push_back(uint8_t(w & 0xFFu));
+                w >>= 8u;
+            }
+        }
+    }
+}
+} // namespace
+
+int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegInput *segs,
+                            uint32_t numSegs, uint64_t totalRows, int32_t /*hasNull*/) try {
+    if (totalRows > INT32_MAX || (numSegs > 0u && !segs)) return -1;
+    void *builder = dictBuilderCreate(key, totalRows);
+    if (!builder) return -1;
+    auto *b = static_cast<DictBuilder *>(builder);
+    std::vector<uint8_t> tmpDec;
+    tmpDec.reserve(256u);
+
+    for (uint32_t s = 0u; s < numSegs; ++s) {
+        const auto &seg = segs[s];
+        if (seg.row_start + uint64_t(seg.row_count) > totalRows) {
+            dictBuilderDestroy(builder);
+            return -1;
+        }
+        if (seg.encoding < TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+            seg.encoding > TENZZA_VNATIVE_SEG_DICT_FSST ||
+            seg.valid_kind > TENZZA_VALID_BITMASK) {
+            dictBuilderDestroy(builder);
+            return -1;
+        }
+        if (seg.valid_kind == TENZZA_VALID_BITMASK) {
+            const uint32_t minVb = ((seg.row_count + 63u) / 64u) * 8u;
+            if (minVb > 0u && (!seg.valid_bits_ptr || seg.valid_bytes < minVb)) {
+                dictBuilderDestroy(builder);
+                return -1;
+            }
+        }
+        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable <= 1u)) {
+            const bool isDictFsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 1u);
+            if (seg.bit_width > 32u || seg.num_entries == 0u || seg.idx_count != seg.num_entries || !seg.idx_ptr) {
+                dictBuilderDestroy(builder);
+                return -1;
+            }
+            if (isDictFsst && seg.bytes_len > 0u && (!seg.fsst_sym_table || !seg.fsst_sym_len)) {
+                dictBuilderDestroy(builder);
+                return -1;
+            }
+            std::vector<std::vector<uint8_t>> decDict;
+            if (isDictFsst) {
+                decDict.resize(seg.num_entries);
+                for (uint32_t e = 1u; e < seg.num_entries; ++e) {
+                    uint32_t endOff = seg.idx_ptr[e];
+                    uint32_t prevOff = seg.idx_ptr[e - 1u];
+                    uint32_t clen = (endOff >= prevOff) ? (endOff - prevOff) : 0u;
+                    if (clen > 0u && seg.bytes_ptr && endOff <= seg.bytes_len) {
+                        decodeFsstBytes(seg.bytes_ptr + prevOff, clen,
+                                        seg.fsst_sym_table, seg.fsst_sym_len, decDict[e]);
+                    }
+                }
+            }
+            for (uint32_t r = 0u; r < seg.row_count; ++r) {
+                const uint32_t absRow = uint32_t(seg.row_start + r);
+                const uint32_t code = unpackBitpacked32(seg.packed_ptr, seg.bit_width, r);
+                if (!segRowValid(seg, r) || code == 0u || code >= seg.num_entries) {
+                    b->markNullLocked(absRow);
+                } else if (code == seg.empty_code) {
+                    // entry 0 is already ""
+                } else if (isDictFsst) {
+                    const auto &v = decDict[code];
+                    if (!v.empty()) b->pushRowLocked(absRow, v.data(), uint32_t(v.size()));
+                } else {
+                    const uint32_t endOff = seg.idx_ptr[code];
+                    const uint32_t prevOff = seg.idx_ptr[code - 1u];
+                    const uint32_t len = (endOff >= prevOff) ? (endOff - prevOff) : 0u;
+                    if (len > 0u) {
+                        if (!seg.bytes_ptr || endOff > seg.bytes_len) {
+                            dictBuilderDestroy(builder);
+                            return -1;
+                        }
+                        const uint8_t *rawPtr = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
+                                                    ? (seg.bytes_ptr + prevOff)
+                                                    : (seg.bytes_ptr + (seg.bytes_len - endOff));
+                        b->pushRowLocked(absRow, rawPtr, len);
+                    }
+                }
+            }
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+            if (seg.bit_width > 32u) { dictBuilderDestroy(builder); return -1; }
+            if (seg.has_symtable && (!seg.fsst_sym_table || !seg.fsst_sym_len)) {
+                dictBuilderDestroy(builder);
+                return -1;
+            }
+            uint32_t curBack = 0u;
+            for (uint32_t r = 0u; r < seg.row_count; ++r) {
+                const uint32_t absRow = uint32_t(seg.row_start + r);
+                const bool ok = segRowValid(seg, r);
+                const uint32_t clen = seg.has_symtable ? unpackBitpacked32(seg.packed_ptr, seg.bit_width, r) : 0u;
+                curBack += clen;
+                if (!ok) {
+                    b->markNullLocked(absRow);
+                } else if (seg.has_symtable && clen > 0u) {
+                    if (!seg.bytes_ptr || curBack > seg.bytes_len) {
+                        dictBuilderDestroy(builder);
+                        return -1;
+                    }
+                    decodeFsstBytes(seg.bytes_ptr + (seg.bytes_len - curBack), clen,
+                                    seg.fsst_sym_table, seg.fsst_sym_len, tmpDec);
+                    if (!tmpDec.empty()) b->pushRowLocked(absRow, tmpDec.data(), uint32_t(tmpDec.size()));
+                }
+            }
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 2u) {
+            if (!seg.idx_ptr || seg.idx_count != seg.row_count + 1u) {
+                dictBuilderDestroy(builder);
+                return -1;
+            }
+            const bool hasSym = (seg.fsst_sym_table && seg.fsst_sym_len);
+            for (uint32_t r = 0u; r < seg.row_count; ++r) {
+                const uint32_t absRow = uint32_t(seg.row_start + r);
+                if (!segRowValid(seg, r)) { b->markNullLocked(absRow); continue; }
+                const uint32_t b0 = seg.idx_ptr[r], b1 = seg.idx_ptr[r + 1u];
+                const uint32_t clen = (b1 >= b0) ? (b1 - b0) : 0u;
+                if (clen > 0u) {
+                    if (!hasSym || !seg.bytes_ptr || b1 > seg.bytes_len) {
+                        dictBuilderDestroy(builder);
+                        return -1;
+                    }
+                    decodeFsstBytes(seg.bytes_ptr + b0, clen, seg.fsst_sym_table, seg.fsst_sym_len, tmpDec);
+                    if (!tmpDec.empty()) b->pushRowLocked(absRow, tmpDec.data(), uint32_t(tmpDec.size()));
+                }
+            }
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK) {
+            if (seg.idx_count != seg.row_count || (seg.row_count > 0u && !seg.idx_ptr)) {
+                dictBuilderDestroy(builder);
+                return -1;
+            }
+            for (uint32_t r = 0u; r < seg.row_count; ++r) {
+                const uint32_t absRow = uint32_t(seg.row_start + r);
+                if (!segRowValid(seg, r)) { b->markNullLocked(absRow); continue; }
+                const uint32_t endOff = seg.idx_ptr[r];
+                const uint32_t prevOff = (r > 0u) ? seg.idx_ptr[r - 1u] : 0u;
+                const uint32_t len = (endOff >= prevOff) ? (endOff - prevOff) : 0u;
+                if (len > 0u) {
+                    if (!seg.bytes_ptr || endOff > seg.bytes_len) {
+                        dictBuilderDestroy(builder);
+                        return -1;
+                    }
+                    b->pushRowLocked(absRow, seg.bytes_ptr + (seg.bytes_len - endOff), len);
+                }
+            }
+        } else {
+            // TENZZA_VNATIVE_SEG_FALLBACK_FLAT
+            if (seg.idx_count != seg.row_count + 1u || !seg.idx_ptr) {
+                dictBuilderDestroy(builder);
+                return -1;
+            }
+            for (uint32_t r = 0u; r < seg.row_count; ++r) {
+                const uint32_t absRow = uint32_t(seg.row_start + r);
+                if (!segRowValid(seg, r)) { b->markNullLocked(absRow); continue; }
+                const uint32_t b0 = seg.idx_ptr[r], b1 = seg.idx_ptr[r + 1u];
+                const uint32_t len = (b1 >= b0) ? (b1 - b0) : 0u;
+                if (len > 0u) {
+                    if (!seg.bytes_ptr || b1 > seg.bytes_len) {
+                        dictBuilderDestroy(builder);
+                        return -1;
+                    }
+                    b->pushRowLocked(absRow, seg.bytes_ptr + b0, len);
+                }
+            }
+        }
+        if (b->failed) { dictBuilderDestroy(builder); return -1; }
+    }
+    int rc = dictBuilderFinish(builder);
+    dictBuilderDestroy(builder);
+    if (rc == 0) {
+        auto &st = store();
+        std::lock_guard stLock(st.mutex);
+        auto it = st.columns.find({key.table_hash, key.row_count, key.col_idx});
+        if (it != st.columns.end() && it->second && !it->second->isDict) {
+            it->second->reportedLayout = TENZZA_COL_VARCHAR_NATIVE_COMP;
+        }
+    }
+    return rc;
 } catch (...) { return -1; }
 
 int uploadVarcharFlat(TenzzaColKey key, const uint8_t *bytes, uint64_t nbytes,
@@ -547,6 +1099,7 @@ int uploadVarcharFlat(TenzzaColKey key, const uint8_t *bytes, uint64_t nbytes,
     for (uint32_t i = 1; i < neRows; ++i) {
         if (neRowIds[i] <= neRowIds[i - 1]) { monotonic = false; break; }
     }
+    entry->isMonotonicFlat = monotonic;
     if (monotonic) {
         uint32_t cursor = 0, neIdx = 0;
         for (uint64_t r = 0; r < totalRows; ++r) {
@@ -583,7 +1136,8 @@ int uploadVarcharFlat(TenzzaColKey key, const uint8_t *bytes, uint64_t nbytes,
     {
         auto &st = store();
         std::lock_guard lock(st.mutex);
-        entry->lastUsed = ++st.lruClock;
+        entry->lastUsed = m8::nextStoreLruTick();
+        if (uint64_t ep = m8::activeQueryEpoch()) entry->lastQueryEpoch = ep;
         st.columns[{key.table_hash, key.row_count, key.col_idx}] = std::move(entry);
     }
     return 0;

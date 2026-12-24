@@ -29,6 +29,8 @@ kernel void decode_pages(device const CodecPage* pages [[buffer(0)]], device con
             declared |= ulong(part & 127) << shift;
             if (part < 128) break;
         }
+        if (declared > 0xFFFFFFFFul) return;
+        if (declared > page.expected) { status[idx] = -4; return; }
         if (declared != page.expected) return;
     }
     while (pos < page.bytes) {
@@ -56,7 +58,8 @@ kernel void decode_pages(device const CodecPage* pages [[buffer(0)]], device con
                 for (uint byte = 0; byte < size; ++byte) distance |= uint(src[pos++]) << (8 * byte);
             }
         }
-        if (literals > page.bytes - pos || literals > page.expected - written) return;
+        if (literals > page.bytes - pos) return;
+        if (literals > page.expected - written) { status[idx] = -4; return; }
         for (ulong byte = 0; byte < literals; ++byte) dst[written++] = src[pos++];
         if (page.codec == 2 && pos < page.bytes) {
             if (page.bytes - pos < 2) return;
@@ -66,7 +69,8 @@ kernel void decode_pages(device const CodecPage* pages [[buffer(0)]], device con
             if (!codec_length(src, page.bytes, pos, length)) return;
             length += 4;
         }
-        if (length && (!distance || distance > written || length > page.expected - written)) return;
+        if (length && (!distance || distance > written)) return;
+        if (length > page.expected - written) { status[idx] = -4; return; }
         for (ulong byte = 0; byte < length; ++byte) {
             dst[written] = dst[written - distance];
             ++written;

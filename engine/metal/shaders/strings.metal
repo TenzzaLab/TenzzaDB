@@ -76,10 +76,34 @@ inline bool strPredicate(device const uchar *text, uint size, device const uchar
         bool last = part + 1 == args.segments && (args.flags & 2);
         if (last) pos = size - length;
         if (first && pos) return false;
-        while (strCompare(text + pos, length, pat + offset, length,
-                          wild ? wild + offset : nullptr, fold)) {
-            if (first || last || pos == size - length) return false;
-            ++pos;
+        if (first || last) {
+            if (strCompare(text + pos, length, pat + offset, length,
+                           wild ? wild + offset : nullptr, fold)) return false;
+        } else if (!wild && length > 0u) {
+            device const uchar *p = pat + offset;
+            uchar f0 = fold ? strFold(p[0]) : p[0];
+            uchar fl = fold ? strFold(p[length - 1u]) : p[length - 1u];
+            uint limit = size - length;
+            bool found = false;
+            while (pos <= limit) {
+                uchar c0 = fold ? strFold(text[pos]) : text[pos];
+                if (c0 == f0) {
+                    if (length == 1u) { found = true; break; }
+                    uchar cl = fold ? strFold(text[pos + length - 1u]) : text[pos + length - 1u];
+                    if (cl == fl && (length <= 2u || !strCompare(text + pos + 1u, length - 2u, p + 1u, length - 2u, nullptr, fold))) {
+                        found = true;
+                        break;
+                    }
+                }
+                ++pos;
+            }
+            if (!found) return false;
+        } else {
+            while (strCompare(text + pos, length, pat + offset, length,
+                              wild ? wild + offset : nullptr, fold)) {
+                if (pos == size - length) return false;
+                ++pos;
+            }
         }
         pos += length;
     }
@@ -87,13 +111,63 @@ inline bool strPredicate(device const uchar *text, uint size, device const uchar
 }
 
 inline uint strCount(device const uchar *text, uint size) {
-    uint count = 0;
-    for (uint pos = 0; pos < size; ++pos) count += (text[pos] & 192) != 128;
+    uint pos = 0u;
+    uint count = 0u;
+    ulong addr = ulong(text);
+    while (pos < size && ((addr + pos) & 7ul) != 0ul) {
+        count += uint((text[pos] & 0xC0u) != 0x80u);
+        ++pos;
+    }
+    while (pos + 8u <= size) {
+        ulong w = *((device const ulong *)(text + pos));
+        if ((w & 0x8080808080808080ul) == 0ul) {
+            count += 8u;
+        } else {
+            ulong cont = (w & ~((w << 1u) & 0x8080808080808080ul)) & 0x8080808080808080ul;
+            count += 8u - uint(popcount(cont));
+        }
+        pos += 8u;
+    }
+    while (pos < size) {
+        count += uint((text[pos] & 0xC0u) != 0x80u);
+        ++pos;
+    }
     return count;
+}
+
+inline uint strAdvanceUtf8Fast(device const uchar *text, uint size, uint pos, uint chars) {
+    uint rem = chars;
+    while (rem > 0u && pos < size) {
+        uchar lead = text[pos];
+        if (lead < 128u) {
+            ++pos;
+            --rem;
+        } else {
+            strDecode(text, size, pos);
+            --rem;
+        }
+    }
+    return pos;
 }
 
 inline uint strSlice(device const uchar *text, uint size, constant StrArgs &args, device uchar *dst) {
     bool utf = (args.flags & 16) != 0;
+    // Fast path for SUBSTR(s, start >= 1, count >= 0) or LEFT(s, count >= 0): ZERO full-string strCount!
+    if ((args.op == 12 && args.start >= 1L && args.count >= 0L) ||
+        (args.op == 29 && args.count >= 0L)) {
+        uint skip = (args.op == 29) ? 0u : uint(min(args.start - 1L, long(size)));
+        uint take = uint(min(args.count, long(size)));
+        uint left = 0u, right = 0u;
+        if (!utf) {
+            left = min(skip, size);
+            right = min(left + take, size);
+        } else {
+            left = (skip == 0u) ? 0u : strAdvanceUtf8Fast(text, size, 0u, skip);
+            right = strAdvanceUtf8Fast(text, size, left, take);
+        }
+        if (dst) for (uint pos = left; pos < right; ++pos) dst[pos - left] = text[pos];
+        return right - left;
+    }
     long total = utf ? strCount(text, size) : size;
     long begin = args.start < 0 ? total + args.start : args.start - 1;
     long end = args.count < 0 || begin >= total - args.count ? total : begin + args.count;
@@ -106,9 +180,8 @@ inline uint strSlice(device const uchar *text, uint size, constant StrArgs &args
     end = clamp(end, begin, total);
     uint left = 0, right = 0;
     if (utf) {
-        for (long index = 0; index < begin && left < size; ++index) strDecode(text, size, left);
-        right = left;
-        for (long index = begin; index < end && right < size; ++index) strDecode(text, size, right);
+        left = strAdvanceUtf8Fast(text, size, 0u, uint(begin));
+        right = strAdvanceUtf8Fast(text, size, left, uint(end - begin));
     } else {
         left = uint(begin);
         right = uint(end);
@@ -229,7 +302,7 @@ inline ulong strReplace(device const uchar *text, uint size, device const uchar 
             return written;
         }
         if (target < 0) {
-            ++target;
+            target += 2;
             while ((pos = strNextDelimiter(text, size, pos, needle, length)) < size) {
                 ++target;
                 pos += length;
@@ -257,14 +330,34 @@ inline ulong strReplace(device const uchar *text, uint size, device const uchar 
     return written;
 }
 
+kernel void str_valid_indexed(device const int *indexedIds [[buffer(0)]],
+                              device const ulong *srcValid [[buffer(1)]],
+                              device ulong *dstValid [[buffer(2)]],
+                              constant uint &rows [[buffer(3)]],
+                              uint word [[thread_position_in_grid]]) {
+    uint base = word * 64u;
+    if (base >= rows) return;
+    uint lim = min(64u, rows - base);
+    ulong mask = 0ul;
+    for (uint b = 0u; b < lim; ++b) {
+        int raw = indexedIds[base + b];
+        if (raw >= 0 && (!srcValid || ((srcValid[uint(raw) >> 6u] >> (uint(raw) & 63u)) & 1ul) != 0ul)) {
+            mask |= (1ul << b);
+        }
+    }
+    dstValid[word] = mask;
+}
+
 kernel void str_flat(device const uchar *data [[buffer(0)]], device const uint *offs [[buffer(1)]],
                      device const uint *lens [[buffer(2)]], device const ulong *valid [[buffer(3)]],
                      device const uchar *pat [[buffer(4)]], device const uchar *wild [[buffer(5)]],
                      device const uint *lut [[buffer(6)]], device uchar *output [[buffer(7)]],
                      device ulong *sizes [[buffer(8)]], device const ulong *starts [[buffer(9)]],
-                     constant StrArgs &args [[buffer(10)]], uint row [[thread_position_in_grid]]) {
-    uint source = row + args.base;
-    bool live = !valid || ((valid[source >> 6] >> (source & 63)) & 1ul);
+                     device const int *indexedIds [[buffer(10)]],
+                     constant StrArgs &args [[buffer(11)]], uint row [[thread_position_in_grid]]) {
+    int rawSrc = indexedIds ? indexedIds[row + args.base] : int(row + args.base);
+    bool live = (rawSrc >= 0) && (!valid || ((valid[uint(rawSrc) >> 6] >> (uint(rawSrc) & 63)) & 1ul));
+    uint source = live ? uint(rawSrc) : 0u;
     uint offset = live ? offs[source] : 0;
     uint size = live ? (lens ? lens[source] : offs[source + 1] - offset) : 0;
     device const uchar *text = data + offset;
@@ -290,7 +383,21 @@ kernel void str_flat(device const uchar *data [[buffer(0)]], device const uint *
         return;
     }
     if (args.op == 10 || args.op == 11 || args.op == 23) {
-        uint value = args.op == 10 ? size : strCount(text, size);
+        uint value = 0u;
+        if (args.op == 10) {
+            value = size;
+        } else if (args.op == 11 && live) {
+            uint cur = offset, end = offset + size;
+            while (cur < end && (cur & 7u) != 0u) { value += uint((data[cur] & 0xC0u) != 0x80u); ++cur; }
+            device const ulong *d64 = (device const ulong *)data;
+            while (cur + 8u <= end && cur + 8u <= args.bytes) {
+                ulong w = d64[cur >> 3u];
+                ulong cont = (w & ~((w << 1u) & 0x8080808080808080ul)) & 0x8080808080808080ul;
+                value += 8u - uint(popcount(cont));
+                cur += 8u;
+            }
+            while (cur < end) { value += uint((data[cur] & 0xC0u) != 0x80u); ++cur; }
+        }
         if (args.op == 23) {
             value = 0;
             uint length = args.lengths[0];
@@ -508,12 +615,18 @@ kernel void str_regex(device const uchar *data [[buffer(0)]], device const uint 
     uint cap[20] = {};
     if (live && prog.filter && prog.length) {
         bool hit = false;
-        for (uint pos = 0; pos <= size && prog.length <= size - pos; ++pos) {
-            if (!strCompare(text + pos, prog.length, prog.literal, prog.length, nullptr, false)) {
-                hit = true;
-                break;
+        if (size >= prog.length) {
+            uchar f0 = prog.literal[0];
+            uchar fl = prog.literal[prog.length - 1u];
+            uint maxP = (prog.filter == 2u) ? 0u : (size - prog.length);
+            for (uint pos = 0u; pos <= maxP; ++pos) {
+                if (text[pos] == f0 && text[pos + prog.length - 1u] == fl) {
+                    if (prog.length <= 2u || !strCompare(text + pos + 1u, prog.length - 2u, prog.literal + 1u, prog.length - 2u, nullptr, false)) {
+                        hit = true;
+                        break;
+                    }
+                }
             }
-            if (prog.filter == 2) break;
         }
         live = hit;
     }

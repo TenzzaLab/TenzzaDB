@@ -536,6 +536,45 @@ kernel void agg_reduce_a0_part(device const uchar* data [[buffer(0)]], device co
             ++cnt;
         }
         acc.count = cnt;
+    } else if (fastIntSum && isSigned && args.dtype <= 2u) {
+        long sum64 = 0l;
+        uint cnt = 0u;
+        for (uint row = gid; row < args.rows; row += gridSize) {
+            if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
+            if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
+            if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
+            sum64 += agg_load_i64(data, args.dtype, row);
+            ++cnt;
+        }
+        acc.value = i128_from_i64(sum64);
+        acc.count = cnt;
+    } else if (fastIntSum && isSigned) {
+        long sum64 = 0l;
+        MetalI128 sum128 = {0ul, 0l};
+        bool promoted = false;
+        uint cnt = 0u;
+        for (uint row = gid; row < args.rows; row += gridSize) {
+            if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
+            if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
+            if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
+            long v = ((device const long*)data)[row];
+            if (!promoted) {
+                long s = as_type<long>(ulong(sum64) + ulong(v));
+                if (((ulong(sum64 ^ s) & ulong(v ^ s)) >> 63u) == 0ul) {
+                    sum64 = s;
+                } else {
+                    sum128 = i128_add(i128_from_i64(sum64), i128_from_i64(v));
+                    promoted = true;
+                }
+            } else {
+                ulong prev = sum128.lo;
+                sum128.lo += ulong(v);
+                sum128.hi += (v < 0l ? -1l : 0l) + long(sum128.lo < prev);
+            }
+            ++cnt;
+        }
+        acc.value = promoted ? sum128 : i128_from_i64(sum64);
+        acc.count = cnt;
     } else if (fastIntSum) {
         ulong lo = 0ul;
         long hi = 0l;
@@ -544,20 +583,43 @@ kernel void agg_reduce_a0_part(device const uchar* data [[buffer(0)]], device co
             if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
             if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
             if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
-            if (isSigned) {
-                long v = agg_load_i64(data, args.dtype, row);
-                ulong prev = lo;
-                lo += ulong(v);
-                hi += (v < 0 ? -1l : 0l) + long(lo < prev);
-            } else {
-                ulong v = (args.dtype == 7) ? ((device const ulong*)data)[row] : ulong(agg_load_i64(data, args.dtype, row));
-                ulong prev = lo;
-                lo += v;
-                hi += long(lo < prev);
-            }
+            ulong v = (args.dtype == 7) ? ((device const ulong*)data)[row] : ulong(agg_load_i64(data, args.dtype, row));
+            ulong prev = lo;
+            lo += v;
+            hi += long(lo < prev);
             ++cnt;
         }
         acc.value = MetalI128{lo, hi};
+        acc.count = cnt;
+    } else if ((args.op == 2 || args.op == 4 || args.op == 33 || args.op == 36) && args.dtype == 12u) {
+        long sum64 = 0l;
+        MetalI128 sum128 = {0ul, 0l};
+        bool promoted = false;
+        uint ovf = 0u;
+        uint cnt = 0u;
+        device const MetalI128* d128 = (device const MetalI128*)data;
+        for (uint row = gid; row < args.rows; row += gridSize) {
+            if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
+            if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
+            if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
+            MetalI128 v = d128[row];
+            if (!promoted && v.hi == (as_type<long>(v.lo) >> 63)) {
+                long v64 = as_type<long>(v.lo);
+                long s = as_type<long>(ulong(sum64) + ulong(v64));
+                if (((ulong(sum64 ^ s) & ulong(v64 ^ s)) >> 63u) == 0ul) {
+                    sum64 = s;
+                    ++cnt;
+                    continue;
+                }
+            }
+            if (!promoted) { sum128 = i128_from_i64(sum64); promoted = true; }
+            bool o = false;
+            sum128 = i128_add(sum128, v, o);
+            ovf |= uint(o);
+            ++cnt;
+        }
+        acc.value = promoted ? sum128 : i128_from_i64(sum64);
+        acc.overflow = ovf;
         acc.count = cnt;
     } else {
         for (uint row = gid; row < args.rows; row += gridSize) {
@@ -610,6 +672,19 @@ kernel void agg_reduce(device const uchar* data [[buffer(0)]], device const uint
                     ++cnt;
                 }
                 acc.count = cnt;
+            } else if (fastIntSum && isSigned && args.dtype <= 2u) {
+                long sum64 = 0l;
+                uint cnt = 0u;
+                for (uint pos = bounds.x + localLane; pos < bounds.y; pos += args.workers) {
+                    uint row = (args.flags & 8u) ? indices[pos] : pos;
+                    if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
+                    if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
+                    if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
+                    sum64 += agg_load_i64(data, args.dtype, row);
+                    ++cnt;
+                }
+                acc.value = i128_from_i64(sum64);
+                acc.count = cnt;
             } else if (fastIntSum) {
                 ulong lo = 0ul;
                 long hi = 0l;
@@ -633,6 +708,37 @@ kernel void agg_reduce(device const uchar* data [[buffer(0)]], device const uint
                     ++cnt;
                 }
                 acc.value = MetalI128{lo, hi};
+                acc.count = cnt;
+            } else if ((args.op == 2 || args.op == 4 || args.op == 33 || args.op == 36) && args.dtype == 12u) {
+                long sum64 = 0l;
+                MetalI128 sum128 = {0ul, 0l};
+                bool promoted = false;
+                uint ovf = 0u;
+                uint cnt = 0u;
+                device const MetalI128* d128 = (device const MetalI128*)data;
+                for (uint pos = bounds.x + localLane; pos < bounds.y; pos += args.workers) {
+                    uint row = (args.flags & 8u) ? indices[pos] : pos;
+                    if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
+                    if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
+                    if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
+                    MetalI128 v = d128[row];
+                    if (!promoted && v.hi == (as_type<long>(v.lo) >> 63)) {
+                        long v64 = as_type<long>(v.lo);
+                        long s = as_type<long>(ulong(sum64) + ulong(v64));
+                        if (((ulong(sum64 ^ s) & ulong(v64 ^ s)) >> 63u) == 0ul) {
+                            sum64 = s;
+                            ++cnt;
+                            continue;
+                        }
+                    }
+                    if (!promoted) { sum128 = i128_from_i64(sum64); promoted = true; }
+                    bool o = false;
+                    sum128 = i128_add(sum128, v, o);
+                    ovf |= uint(o);
+                    ++cnt;
+                }
+                acc.value = promoted ? sum128 : i128_from_i64(sum64);
+                acc.overflow = ovf;
                 acc.count = cnt;
             } else {
                 for (uint pos = bounds.x + localLane; pos < bounds.y; pos += args.workers) {
@@ -1069,27 +1175,29 @@ inline void agg_global_hash_row(device atomic_uint* htRep,
             if (c3) atomic_fetch_add_explicit(dst + 4, uint(c3), memory_order_relaxed);
             atomic_fetch_add_explicit(dst + 5, 1u, memory_order_relaxed);
         } else if (ad.mode == 5u) {
-            // F32/F64 SUM_F64 / AVG via 64-bit aligned atomic_ulong CAS (dst is 8-byte aligned!)
+            // F32/F64 SUM_F64 / AVG via SIMD-safe per-slot 32-bit spinlock in dst[3]
             SoftF64 val = (ad.dtype == 8u) ? f64_from_f32(((device const float*)ad.data)[row])
                                            : SoftF64{((device const ulong*)ad.data)[row]};
-            device atomic_ulong* dst64 = (device atomic_ulong*)dst;
-            ulong prev = atomic_load_explicit(dst64, memory_order_relaxed);
-            while (true) {
-                ulong next = f64_add(SoftF64{prev}, val).bits;
-                if (atomic_compare_exchange_weak_explicit(dst64, &prev, next,
-                                                          memory_order_relaxed, memory_order_relaxed)) break;
+            bool done = false;
+            while (!done) {
+                if (atomic_exchange_explicit(dst + 3, 1u, memory_order_relaxed) == 0u) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+                    uint lo = atomic_load_explicit(dst + 0, memory_order_relaxed);
+                    uint hi = atomic_load_explicit(dst + 1, memory_order_relaxed);
+                    ulong next = f64_add(SoftF64{ulong(lo) | (ulong(hi) << 32)}, val).bits;
+                    atomic_store_explicit(dst + 0, uint(next), memory_order_relaxed);
+                    atomic_store_explicit(dst + 1, uint(next >> 32), memory_order_relaxed);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+                    atomic_exchange_explicit(dst + 3, 0u, memory_order_relaxed);
+                    done = true;
+                }
             }
             atomic_fetch_add_explicit(dst + 2, 1u, memory_order_relaxed);
         } else if (ad.mode == 6u || ad.mode == 7u) {
-            // 64-bit MIN (mode 6: ~ord) / MAX (mode 7: ord) via 8-byte aligned atomic_ulong CAS
+            // 64-bit MIN (mode 6: ~ord) / MAX (mode 7: ord) via native 64-bit atomic max
             ulong ord = agg_ord_u64(ad.data, ad.dtype, row);
             ulong cand = (ad.mode == 6u) ? (~ord) : ord;
-            device atomic_ulong* dst64 = (device atomic_ulong*)dst;
-            ulong prev = atomic_load_explicit(dst64, memory_order_relaxed);
-            while (cand > prev) {
-                if (atomic_compare_exchange_weak_explicit(dst64, &prev, cand,
-                                                          memory_order_relaxed, memory_order_relaxed)) break;
-            }
+            atomic_max_explicit((device atomic_ulong*)dst, cand, memory_order_relaxed);
             atomic_fetch_add_explicit(dst + 2, 1u, memory_order_relaxed);
         } else if (ad.mode == 2u) {
             uint ord = agg_ord_u32(ad.data, ad.dtype, row);

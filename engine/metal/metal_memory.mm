@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -19,37 +20,89 @@
 namespace {
 using Buffer = id<MTLBuffer>;
 using Clock = std::chrono::steady_clock;
+static inline void *bufferContentsNoAutorelease(Buffer buf) {
+    if (!buf) return nullptr;
+    void *p = nullptr;
+    @autoreleasepool { p = buf.contents; }
+    return p;
+}
+
 constexpr int32_t invalid = TENZZA_PRIM_ERR_INVALID_ARG;
 constexpr int32_t oom = TENZZA_PRIM_ERR_DEVICE_ALLOC;
 constexpr int32_t aborted = TENZZA_PRIM_ERR_CANCELLED;
 std::atomic<uint64_t> sequence{1};
+std::atomic<uint64_t> gQueryEpoch{1};
+std::atomic<uint32_t> gActiveQueries{0};
+std::atomic<uint64_t> gStoreLruClock{0};
+
+constexpr uint64_t kMinSubClassBytes = 4096ull;
+constexpr uint64_t kMaxSubClassBytes = 4ULL << 20;
+constexpr size_t kNumSubClasses = 11u; // 4KiB .. 4MiB
+constexpr uint64_t kResidentSlabBytes = 16ULL << 20;
 
 struct Block {
     Buffer buffer;
     uint64_t bytes, query;
     int32_t pool;
     void *average = nullptr;
+    int32_t slabId = -1;
+    uint64_t subOffset = 0;
+    uint64_t capacity = 0;
+};
+
+struct ResidentSlab {
+    Buffer buffer = nil;
+    uintptr_t basePtr = 0;
+    uint64_t gpuBase = 0;
+    uint64_t totalBytes = 0;
+    uint64_t cursor = 0;
+    uint32_t liveCount = 0;
+    uint64_t liveBytes = 0;
+};
+
+struct SubFreeSlot {
+    int32_t slabId;
+    uint64_t offset;
 };
 
 struct MetalBufferRegistry {
     std::map<uintptr_t, Block> active;
 
-    Buffer lookup(const void *ptr, size_t &offset, size_t length) const {
-        offset = 0;
+    bool lookupAlloc(const void *ptr, m8::ResolvedAlloc &out, size_t length) const {
+        out = {};
         auto address = reinterpret_cast<uintptr_t>(ptr);
         auto iter = active.upper_bound(address);
-        if (iter == active.begin()) return nil;
+        if (iter == active.begin()) return false;
         --iter;
         auto delta = address - iter->first;
         const auto &block = iter->second;
-        if (delta >= block.bytes || length > block.bytes - delta) return nil;
-        offset = delta;
-        return block.buffer;
+        if (delta >= block.bytes || length > block.bytes - delta) return false;
+        out.buffer = block.buffer;
+        out.offset = static_cast<size_t>(block.subOffset + delta);
+        const uint64_t baseGpu = block.buffer.gpuAddress;
+        out.gpuStart = baseGpu + block.subOffset;
+        out.gpuEnd = out.gpuStart + (block.capacity ? block.capacity : block.buffer.length);
+        return true;
+    }
+
+    Buffer lookup(const void *ptr, size_t &offset, size_t length) const {
+        m8::ResolvedAlloc r{};
+        if (!lookupAlloc(ptr, r, length)) {
+            offset = 0;
+            return nil;
+        }
+        offset = r.offset;
+        return r.buffer;
     }
 };
 
 std::atomic<bool> residencyDirty{false};
-std::mutex residencyMutex;
+std::atomic<uint64_t> residencyCommits{0};
+std::mutex &residencyMutexRef() {
+    static auto *m = new std::mutex();
+    return *m;
+}
+#define residencyMutex (residencyMutexRef())
 
 API_AVAILABLE(macos(26.0))
 id<MTLResidencySet> globalResidencySet() {
@@ -71,39 +124,111 @@ id<MTLResidencySet> globalResidencySet() {
 
 void residencyAddLocked(Buffer buf) {
     if (!buf) return;
-    if (@available(macOS 26.0, *)) {
-        if (auto set = globalResidencySet()) {
-            std::lock_guard rlock(residencyMutex);
-            [set addAllocation:buf];
-            residencyDirty.store(true, std::memory_order_release);
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            if (auto set = globalResidencySet()) {
+                std::lock_guard rlock(residencyMutex);
+                [set addAllocation:buf];
+                residencyDirty.store(true, std::memory_order_release);
+            }
         }
     }
 }
 
 void residencyRemoveLocked(Buffer buf) {
     if (!buf) return;
-    if (@available(macOS 26.0, *)) {
-        if (auto set = globalResidencySet()) {
-            std::lock_guard rlock(residencyMutex);
-            [set removeAllocation:buf];
-            residencyDirty.store(true, std::memory_order_release);
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            if (auto set = globalResidencySet()) {
+                std::lock_guard rlock(residencyMutex);
+                [set removeAllocation:buf];
+                residencyDirty.store(true, std::memory_order_release);
+            }
         }
     }
 }
 
 struct Query { uint64_t quota, live; };
+uint64_t envU64(const char *name) {
+    const char *v = std::getenv(name);
+    if (!v || !v[0]) return 0ull;
+    char *end = nullptr;
+    unsigned long long parsed = std::strtoull(v, &end, 10);
+    return (end && end != v) ? static_cast<uint64_t>(parsed) : 0ull;
+}
+
 struct MetalMemoryArbitrator : MetalBufferRegistry {
-    std::mutex mutex;
+    mutable std::shared_mutex mutex;
     TenzzaMemoryArbitratorStats stats{};
     uint64_t live = 0, peak = 0, committed = 0, limit = 0;
     std::map<uint64_t, Query> queries;
     std::multimap<uint64_t, Buffer> idle;
     std::map<uint64_t, Buffer> spills;
+    std::vector<ResidentSlab> slabs;
+    std::array<std::vector<SubFreeSlot>, kNumSubClasses> subFree;
+
+    uint64_t hardCeiling() const {
+        auto dev = m8::device();
+        uint64_t total = [dev recommendedMaxWorkingSetSize];
+        // Reserve 10% wired headroom below recommendedMaxWorkingSetSize for Metal command allocators,
+        // pipelines, uniform rings, shader validation, and Apple Silicon UMA host pages.
+        uint64_t ceil = (total * 90ull) / 100ull;
+        if (uint64_t forceMb = envU64("TENZZA_GPU_VRAM_LIMIT_MB")) {
+            ceil = std::min<uint64_t>(ceil, forceMb << 20u);
+        }
+        if (uint64_t forceB = envU64("TENZZA_TEST_FORCE_GPU_OOM_BYTES")) {
+            ceil = std::min<uint64_t>(ceil, forceB);
+        }
+        if (limit) {
+            ceil = std::min<uint64_t>(ceil, limit);
+        }
+        return ceil;
+    }
+
+    uint64_t autoBudget() const {
+        auto dev = m8::device();
+        uint64_t total = [dev recommendedMaxWorkingSetSize];
+        return (total * 85ull) / 100ull;
+    }
+
+    uint64_t explicitLimit() const {
+        if (limit) return limit;
+        uint64_t envMb = envU64("TENZZA_VRAM_BUDGET_MB");
+        if (envMb > 0ull) return envMb << 20u;
+        return 0ull;
+    }
 
     uint64_t budget() const {
-        auto dev = m8::device();
-        auto total = [dev recommendedMaxWorkingSetSize];
-        return limit ? std::min<uint64_t>(limit, total) : total;
+        uint64_t cap = autoBudget();
+        uint64_t exp = explicitLimit();
+        if (exp) return std::min<uint64_t>(exp, cap);
+        return cap;
+    }
+
+    uint64_t storeBudget(uint64_t pinnedBytes) const {
+        uint64_t b = budget();
+        uint64_t envStore = envU64("TENZZA_GPU_STORE_BUDGET_BYTES");
+        if (envStore >= (1ULL << 20)) {
+            return std::min<uint64_t>(envStore, b);
+        }
+        uint64_t exp = explicitLimit();
+        if (exp) {
+            uint64_t base = (b * 80ull) / 100ull;
+            uint64_t maxCap = (b * 90ull) / 100ull;
+            return std::min<uint64_t>(maxCap, std::max<uint64_t>(base, pinnedBytes));
+        }
+        uint64_t base = (b * 78ull) / 100ull;
+        uint64_t pinHeadroom = pinnedBytes
+            ? (pinnedBytes + std::min<uint64_t>(512ULL << 20, b / 8ull))
+            : 0ull;
+        uint64_t maxCap = (b * 85ull) / 100ull;
+        return std::min<uint64_t>(maxCap, std::max<uint64_t>(base, pinHeadroom));
+    }
+
+    uint64_t maxIdleKeepLocked(uint64_t b) const {
+        uint64_t avail = b > committed ? (b - committed) : 0ull;
+        uint64_t cap = std::min<uint64_t>(b / 4ull, 2048ULL << 20);
+        return std::min<uint64_t>(avail, cap);
     }
 
     uint64_t &counter(int32_t pool) {
@@ -112,24 +237,97 @@ struct MetalMemoryArbitrator : MetalBufferRegistry {
         return stats.query_live_bytes;
     }
 
+    static size_t subClassFor(uint64_t cap) {
+        return static_cast<size_t>(std::countr_zero(cap) - 12);
+    }
+
+    void releaseSubBlock(int32_t slabId, uint64_t subOffset, uint64_t cap) {
+        if (slabId < 0 || static_cast<size_t>(slabId) >= slabs.size()) return;
+        auto &slab = slabs[static_cast<size_t>(slabId)];
+        if (slab.liveCount > 0) --slab.liveCount;
+        slab.liveBytes = slab.liveBytes >= cap ? (slab.liveBytes - cap) : 0;
+        const size_t cls = subClassFor(cap);
+        if (cls < kNumSubClasses) {
+            subFree[cls].push_back(SubFreeSlot{slabId, subOffset});
+        }
+        stats.query_pool_cached_bytes += cap;
+    }
+
+    void purgeSlabFromFreeLists(int32_t slabId) {
+        for (auto &vec : subFree) {
+            std::erase_if(vec, [slabId](const SubFreeSlot &s) { return s.slabId == slabId; });
+        }
+    }
+
     uint64_t trim(uint64_t keep) {
         auto &cached = stats.query_pool_cached_bytes;
         auto before = cached;
-        while (cached > keep && !idle.empty()) {
-            auto iter = std::prev(idle.end());
-            residencyRemoveLocked(iter->second);
-            cached -= iter->first;
-            idle.erase(iter);
+        @autoreleasepool {
+            while (cached > keep && !idle.empty()) {
+                auto iter = std::prev(idle.end());
+                residencyRemoveLocked(iter->second);
+                cached = cached >= iter->first ? (cached - iter->first) : 0;
+                idle.erase(iter);
+            }
+            if (cached > keep) {
+                for (size_t i = slabs.size(); i > 0 && cached > keep; --i) {
+                    auto &slab = slabs[i - 1];
+                    if (!slab.buffer || slab.liveCount != 0) continue;
+                    purgeSlabFromFreeLists(static_cast<int32_t>(i - 1));
+                    residencyRemoveLocked(slab.buffer);
+                    cached = cached >= slab.totalBytes ? (cached - slab.totalBytes) : 0;
+                    slab = ResidentSlab{};
+                }
+            }
         }
         if (before != cached) ++stats.reclaim_tier1_count;
         return before - cached;
     }
 };
-MetalMemoryArbitrator memory;
-std::mutex evictorMutex;
-std::vector<m8::StoreEvictFn> storeEvictors;
+MetalMemoryArbitrator &memoryRef() {
+    static auto *m = new MetalMemoryArbitrator();
+    return *m;
+}
+std::mutex &evictorMutexRef() {
+    static auto *m = new std::mutex();
+    return *m;
+}
+std::vector<m8::StoreEvictFn> &storeEvictorsRef() {
+    static auto *v = new std::vector<m8::StoreEvictFn>();
+    return *v;
+}
+std::vector<m8::SoftCacheReclaimFn> &softCacheReclaimersRef() {
+    static auto *v = new std::vector<m8::SoftCacheReclaimFn>();
+    return *v;
+}
+#define memory (memoryRef())
+#define evictorMutex (evictorMutexRef())
+#define storeEvictors (storeEvictorsRef())
+#define softCacheReclaimers (softCacheReclaimersRef())
+
+uint64_t invokeSoftCacheReclaimers(uint64_t bytesNeeded) {
+    if (!bytesNeeded) return 0;
+    std::vector<m8::SoftCacheReclaimFn> cbs;
+    {
+        std::lock_guard lock(evictorMutex);
+        cbs = softCacheReclaimers;
+    }
+    uint64_t totalFreed = 0;
+    for (auto fn : cbs) {
+        if (!fn) continue;
+        uint64_t rem = bytesNeeded > totalFreed ? (bytesNeeded - totalFreed) : 0;
+        if (!rem) break;
+        totalFreed += fn(rem);
+    }
+    if (totalFreed > 0) {
+        std::unique_lock lock(memory.mutex);
+        ++memory.stats.reclaim_tier1_count;
+    }
+    return totalFreed;
+}
 
 uint64_t invokeStoreEvictors(uint64_t bytesNeeded) {
+    if (!bytesNeeded) return 0;
     std::vector<m8::StoreEvictFn> cbs;
     {
         std::lock_guard lock(evictorMutex);
@@ -142,18 +340,26 @@ uint64_t invokeStoreEvictors(uint64_t bytesNeeded) {
         if (!rem) break;
         totalFreed += fn(rem);
     }
+    if (totalFreed > 0) {
+        std::unique_lock lock(memory.mutex);
+        ++memory.stats.reclaim_tier2_count;
+    }
     return totalFreed;
 }
 
-Buffer checked(const void *ptr, size_t bytes) {
-    std::lock_guard lock(memory.mutex);
-    size_t offset;
-    return memory.lookup(ptr, offset, bytes);
+bool checkedAlloc(const void *ptr, size_t bytes, m8::ResolvedAlloc &out) {
+    std::shared_lock lock(memory.mutex);
+    return memory.lookupAlloc(ptr, out, bytes);
+}
+
+bool checked(const void *ptr, size_t bytes) {
+    m8::ResolvedAlloc r{};
+    return checkedAlloc(ptr, bytes, r);
 }
 }
 
 void *m8::exchangeAverage(const void *owner, void *state) {
-    std::lock_guard lock(memory.mutex);
+    std::unique_lock lock(memory.mutex);
     auto iter = memory.active.find(reinterpret_cast<uintptr_t>(owner));
     if (iter == memory.active.end()) return state;
     auto previous = iter->second.average;
@@ -162,19 +368,26 @@ void *m8::exchangeAverage(const void *owner, void *state) {
 }
 
 id<MTLBuffer> m8::resolve(const void *ptr, size_t &offset) {
-    std::lock_guard lock(memory.mutex);
+    std::shared_lock lock(memory.mutex);
     return memory.lookup(ptr, offset, 1);
+}
+
+bool m8::resolveAlloc(const void *ptr, ResolvedAlloc &out, size_t minBytes) {
+    std::shared_lock lock(memory.mutex);
+    return memory.lookupAlloc(ptr, out, minBytes);
 }
 
 bool m8::resolveSpan(const void *ptr, size_t bytes, uint64_t &gpuAddress) {
     gpuAddress = 0;
     if (!bytes) return true;
     if (!ptr) return false;
-    std::lock_guard lock(memory.mutex);
-    size_t offset = 0;
-    auto buf = memory.lookup(ptr, offset, bytes);
-    if (!buf) return false;
-    gpuAddress = buf.gpuAddress + offset;
+    ResolvedAlloc r{};
+    {
+        std::shared_lock lock(memory.mutex);
+        if (!memory.lookupAlloc(ptr, r, bytes)) return false;
+    }
+    m8::trackPendingRange(r.gpuStart, r.gpuEnd);
+    gpuAddress = r.buffer.gpuAddress + r.offset;
     return true;
 }
 
@@ -191,20 +404,78 @@ void m8::unregisterAllocation(id<MTLBuffer> buffer) {
     residencyRemoveLocked(buffer);
 }
 
+uint64_t m8::activeQueryEpoch() {
+    return gActiveQueries.load(std::memory_order_acquire) > 0u ? gQueryEpoch.load(std::memory_order_acquire) : 0ull;
+}
+
+uint64_t m8::nextStoreLruTick() {
+    return gStoreLruClock.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+}
+
 void m8::registerStoreEvictor(StoreEvictFn fn) {
     if (!fn) return;
     std::lock_guard lock(evictorMutex);
     storeEvictors.push_back(fn);
 }
 
+void m8::registerSoftCacheReclaimer(SoftCacheReclaimFn fn) {
+    if (!fn) return;
+    std::lock_guard lock(evictorMutex);
+    softCacheReclaimers.push_back(fn);
+}
+
+void m8::recordStoreEvictionReclaim(uint64_t freedBytes) {
+    if (!freedBytes) return;
+    std::unique_lock lock(memory.mutex);
+    ++memory.stats.reclaim_tier2_count;
+}
+
+void m8::retireDeferredBuffers(const DeferredBuffer *items, size_t count) {
+    if (!items || !count) return;
+    bool needCommit = false;
+    {
+        std::unique_lock lock(memory.mutex);
+        const uint64_t b = memory.budget();
+        for (size_t i = 0; i < count; ++i) {
+            if (!items[i].buffer) continue;
+            const uint64_t capacity = items[i].capacity;
+            memory.committed = memory.committed >= capacity ? (memory.committed - capacity) : 0;
+            if (items[i].slabId >= 0) {
+                memory.releaseSubBlock(items[i].slabId, items[i].subOffset, capacity);
+            } else if (items[i].pool == TENZZA_MEM_POOL_STORE && capacity >= (1ULL << 20)) {
+                residencyRemoveLocked(items[i].buffer);
+                needCommit = true;
+            } else {
+                try {
+                    memory.idle.emplace(capacity, items[i].buffer);
+                    memory.stats.query_pool_cached_bytes += capacity;
+                } catch (...) {
+                    residencyRemoveLocked(items[i].buffer);
+                    needCommit = true;
+                }
+            }
+        }
+        uint64_t trimmed = memory.trim(memory.maxIdleKeepLocked(b));
+        if (trimmed >= (64ULL << 20)) needCommit = true;
+    }
+    if (needCommit) commitResidencyIfNeeded();
+}
+
+uint64_t m8::residencyCommitCount() {
+    return residencyCommits.load(std::memory_order_relaxed);
+}
+
 void m8::commitResidencyIfNeeded() {
     if (!residencyDirty.load(std::memory_order_acquire)) return;
-    if (@available(macOS 26.0, *)) {
-        if (auto set = globalResidencySet()) {
-            std::lock_guard rlock(residencyMutex);
-            if (residencyDirty.load(std::memory_order_relaxed)) {
-                [set commit];
-                residencyDirty.store(false, std::memory_order_release);
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            if (auto set = globalResidencySet()) {
+                std::lock_guard rlock(residencyMutex);
+                if (residencyDirty.load(std::memory_order_relaxed)) {
+                    [set commit];
+                    residencyCommits.fetch_add(1, std::memory_order_relaxed);
+                    residencyDirty.store(false, std::memory_order_release);
+                }
             }
         }
     }
@@ -216,17 +487,23 @@ int32_t tenzza_mem_begin_query(int32_t dev, uint64_t quota, uint64_t *out) try {
     std::lock_guard lock(memory.mutex);
     auto key = sequence++;
     memory.queries.emplace(key, Query{quota, 0});
+    if (gActiveQueries.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
+        gQueryEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
     *out = key;
     return 0;
 } catch (...) { return oom; }
 
 int32_t tenzza_mem_end_query(uint64_t query) {
     std::lock_guard lock(memory.mutex);
-    return memory.queries.erase(query) ? 0 : invalid;
+    if (!memory.queries.erase(query)) return invalid;
+    uint32_t prev = gActiveQueries.load(std::memory_order_relaxed);
+    while (prev > 0u && !gActiveQueries.compare_exchange_weak(prev, prev - 1u, std::memory_order_acq_rel)) {}
+    return 0;
 }
 
 int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
-                                   void **out, int32_t dev) try {
+                                   void **out, int32_t dev) try { @autoreleasepool {
     if (!out) return invalid;
     *out = nullptr;
     if (dev || pool < 0 || pool > TENZZA_MEM_POOL_SCRATCH) return invalid;
@@ -238,47 +515,242 @@ int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
     auto lease = memory.queries.find(query);
     if (query && lease == memory.queries.end()) return invalid;
     auto budget = memory.budget();
-    if (minCap > budget) return oom;
-    if (memory.committed > budget - minCap) {
-        memory.trim(0);
+    const uint64_t hardCeil = memory.hardCeiling();
+    if (minCap > hardCeil) return oom;
+    const bool needHeadroom =
+        (minCap > budget || memory.committed > budget - minCap) ||
+        (memory.committed + memory.stats.query_pool_cached_bytes + minCap > budget) ||
+        ([gpu currentAllocatedSize] + minCap > hardCeil);
+    if (needHeadroom) {
+        uint64_t avail = budget > (memory.committed + minCap) ? (budget - memory.committed - minCap) : 0ull;
+        uint64_t keep = std::min<uint64_t>(avail, memory.maxIdleKeepLocked(budget));
+        if ([gpu currentAllocatedSize] + minCap > hardCeil) keep = 0ull;
+        uint64_t freedT1 = memory.trim(keep);
+        if (freedT1 > 0ull) {
+            lock.unlock();
+            m8::commitResidencyIfNeeded();
+            lock.lock();
+            lease = memory.queries.find(query);
+            if (query && lease == memory.queries.end()) return invalid;
+        }
     }
-    if (memory.committed > budget - minCap) {
-        uint64_t deficit = (memory.committed - (budget - minCap)) + (64ULL << 20);
+    auto exceedsCap = [](uint64_t cur, uint64_t add, uint64_t cap) -> bool {
+        return add > cap || cur > cap - add;
+    };
+    auto deficitOver = [](uint64_t cur, uint64_t add, uint64_t cap) -> uint64_t {
+        if (add > cap) return cur + (add - cap);
+        return (cur > cap - add) ? (cur - (cap - add)) : 0ull;
+    };
+    if (exceedsCap(memory.committed, minCap, budget) ||
+        exceedsCap([gpu currentAllocatedSize], minCap, hardCeil)) {
         lock.unlock();
-        if (m8::hasPendingWork()) m8::flush();
-        invokeStoreEvictors(deficit);
+        if (m8::hasPendingWork() || m8::deferredFreeBytes() > 0) m8::flush();
         lock.lock();
-        memory.trim(0);
+        if (memory.trim(0) > 0ull) {
+            lock.unlock();
+            m8::commitResidencyIfNeeded();
+            lock.lock();
+        }
+        // Tier 1.5: Reclaim detachable soft caches before ever evicting base resident columns.
+        if (exceedsCap(memory.committed, minCap, budget) ||
+            exceedsCap([gpu currentAllocatedSize], minCap, hardCeil)) {
+            uint64_t d1 = deficitOver(memory.committed, minCap, budget);
+            uint64_t d2 = deficitOver([gpu currentAllocatedSize], minCap, hardCeil);
+            uint64_t deficit = std::max(d1, d2) + (32ULL << 20);
+            lock.unlock();
+            uint64_t softFreed = invokeSoftCacheReclaimers(deficit);
+            if (softFreed > 0ull) {
+                lock.lock();
+                memory.trim(0);
+                lock.unlock();
+                m8::commitResidencyIfNeeded();
+            }
+            lock.lock();
+        }
+        // Tier 2: LRU base store eviction ONLY if Tier 1 + Tier 1.5 were insufficient.
+        if (exceedsCap(memory.committed, minCap, budget) ||
+            exceedsCap([gpu currentAllocatedSize], minCap, hardCeil)) {
+            uint64_t d1 = deficitOver(memory.committed, minCap, budget);
+            uint64_t d2 = deficitOver([gpu currentAllocatedSize], minCap, hardCeil);
+            uint64_t deficit = std::max(d1, d2) + (64ULL << 20);
+            lock.unlock();
+            invokeStoreEvictors(deficit);
+            lock.lock();
+            memory.trim(0);
+            lock.unlock();
+            m8::commitResidencyIfNeeded();
+            lock.lock();
+        }
         lease = memory.queries.find(query);
         if (query && lease == memory.queries.end()) return invalid;
-        if (memory.committed > budget - minCap) return oom;
+        // Soft TENZZA_VRAM_BUDGET_MB triggers aggressive Tier 1/1.5/2 reclaim above without
+        // artificially OOMing transient query working buffers below physical hardCeiling
+        // (matching CUDA MemoryArbitrator). Explicit hard limits (hardCeil / tenzza_mem_set_budget
+        // / TENZZA_GPU_VRAM_LIMIT_MB / TENZZA_TEST_FORCE_GPU_OOM_BYTES) still fail closed cleanly!
+        if (exceedsCap(memory.committed, minCap, hardCeil)) {
+            ++memory.stats.reclaim_tier3_spill_count;
+            return oom;
+        }
     }
     auto &stats = memory.stats;
-    auto maxReuse = std::max<uint64_t>(minCap * 2, minCap + 65536);
-    auto iter = memory.idle.lower_bound(minCap);
+    const bool quotaTight = query && lease->second.quota && lease->second.live + bytes > lease->second.quota;
     uint64_t capacity = minCap;
     Buffer buffer = nil;
-    if (iter != memory.idle.end() && iter->first <= maxReuse && iter->first <= budget - memory.committed) {
-        capacity = iter->first;
-        buffer = iter->second;
-        memory.idle.erase(iter);
-        stats.query_pool_cached_bytes -= capacity;
-        ++stats.slab_reuse_count;
-    } else {
-        uint64_t rounded = minCap <= 4096 ? 4096 : (minCap <= (4ULL << 20) ? std::bit_ceil(minCap) : minCap);
-        bool quotaTight = query && lease->second.quota && lease->second.live + bytes > lease->second.quota;
-        if (!quotaTight && rounded <= budget / 16 && rounded <= budget - memory.committed) capacity = rounded;
-        auto room = budget - capacity - memory.committed;
-        if (quotaTight) room = 0;
-        memory.trim(room);
-        buffer = [gpu newBufferWithLength:capacity options:MTLResourceStorageModeShared];
-        if (!buffer) return oom;
-        residencyAddLocked(buffer);
-        ++stats.driver_alloc_count;
+    int32_t slabId = -1;
+    uint64_t subOffset = 0;
+    void *ptr = nullptr;
+
+    // Tier A: Pre-registered resident slab sub-allocator for transient query/scratch allocations <= 4 MiB.
+    if (pool != TENZZA_MEM_POOL_STORE && !quotaTight && minCap <= kMaxSubClassBytes) {
+        const uint64_t subCap = std::max<uint64_t>(kMinSubClassBytes, std::bit_ceil(minCap));
+        const size_t cls = MetalMemoryArbitrator::subClassFor(subCap);
+        if (memory.committed < budget && subCap <= budget - memory.committed) {
+            if (!memory.subFree[cls].empty()) {
+                SubFreeSlot slot = memory.subFree[cls].back();
+                memory.subFree[cls].pop_back();
+                auto &slab = memory.slabs[static_cast<size_t>(slot.slabId)];
+                ++slab.liveCount;
+                slab.liveBytes += subCap;
+                stats.query_pool_cached_bytes =
+                    stats.query_pool_cached_bytes >= subCap ? (stats.query_pool_cached_bytes - subCap) : 0;
+                ++stats.slab_reuse_count;
+                slabId = slot.slabId;
+                subOffset = slot.offset;
+                capacity = subCap;
+                buffer = slab.buffer;
+                ptr = reinterpret_cast<void *>(slab.basePtr + subOffset);
+            } else {
+                for (size_t i = 0; i < memory.slabs.size(); ++i) {
+                    auto &slab = memory.slabs[i];
+                    if (slab.buffer && slab.cursor + subCap <= slab.totalBytes) {
+                        slabId = static_cast<int32_t>(i);
+                        subOffset = slab.cursor;
+                        slab.cursor += subCap;
+                        ++slab.liveCount;
+                        slab.liveBytes += subCap;
+                        stats.query_pool_cached_bytes =
+                            stats.query_pool_cached_bytes >= subCap ? (stats.query_pool_cached_bytes - subCap) : 0;
+                        ++stats.slab_reuse_count;
+                        capacity = subCap;
+                        buffer = slab.buffer;
+                        ptr = reinterpret_cast<void *>(slab.basePtr + subOffset);
+                        break;
+                    }
+                }
+                if (!buffer && budget >= (32ULL << 20)) {
+                    const uint64_t slabSz = std::min<uint64_t>(kResidentSlabBytes, std::max<uint64_t>(subCap * 2, budget / 8));
+                    const uint64_t availPhys = budget > memory.committed ? (budget - memory.committed) : 0;
+                    if (slabSz >= subCap && slabSz <= availPhys) {
+                        if (stats.query_pool_cached_bytes + slabSz > availPhys) {
+                            memory.trim(availPhys - slabSz);
+                        }
+                        Buffer slabBuf = [gpu newBufferWithLength:slabSz options:MTLResourceStorageModeShared];
+                        void *slabBase = bufferContentsNoAutorelease(slabBuf);
+                        if (slabBuf && slabBase) {
+                            residencyAddLocked(slabBuf);
+                            ++stats.driver_alloc_count;
+                            stats.query_pool_cached_bytes += slabSz;
+                            int32_t newId = -1;
+                            for (size_t i = 0; i < memory.slabs.size(); ++i) {
+                                if (!memory.slabs[i].buffer) { newId = static_cast<int32_t>(i); break; }
+                            }
+                            ResidentSlab ns{};
+                            ns.buffer = slabBuf;
+                            ns.basePtr = reinterpret_cast<uintptr_t>(slabBase);
+                            ns.gpuBase = slabBuf.gpuAddress;
+                            ns.totalBytes = slabSz;
+                            ns.cursor = subCap;
+                            ns.liveCount = 1;
+                            ns.liveBytes = subCap;
+                            if (newId >= 0) {
+                                memory.slabs[static_cast<size_t>(newId)] = ns;
+                                slabId = newId;
+                            } else {
+                                slabId = static_cast<int32_t>(memory.slabs.size());
+                                memory.slabs.push_back(ns);
+                            }
+                            subOffset = 0;
+                            capacity = subCap;
+                            buffer = slabBuf;
+                            stats.query_pool_cached_bytes -= subCap;
+                            ptr = reinterpret_cast<void *>(ns.basePtr);
+                        }
+                    }
+                }
+            }
+        }
     }
-    void *ptr = buffer.contents;
+
+    // Tier B: Standalone pooled buffers (for STORE pool, > 4 MiB buffers, or tight quota).
+    if (!buffer) {
+        const uint64_t maxReuse = (pool == TENZZA_MEM_POOL_STORE)
+            ? (minCap + (minCap >> 4) + 4096ull)
+            : (minCap + (minCap >> 2) + 65536ull);
+        auto iter = memory.idle.lower_bound(minCap);
+        if (iter != memory.idle.end() && iter->first <= maxReuse && memory.committed < hardCeil && iter->first <= hardCeil - memory.committed) {
+            capacity = iter->first;
+            buffer = iter->second;
+            memory.idle.erase(iter);
+            stats.query_pool_cached_bytes =
+                stats.query_pool_cached_bytes >= capacity ? (stats.query_pool_cached_bytes - capacity) : 0;
+            ++stats.slab_reuse_count;
+        } else {
+            uint64_t rounded = minCap;
+            if (pool != TENZZA_MEM_POOL_STORE) {
+                if (minCap <= 4096ull) {
+                    rounded = 4096ull;
+                } else if (minCap <= (4ULL << 20)) {
+                    rounded = std::bit_ceil(minCap);
+                } else if (minCap <= (64ULL << 20)) {
+                    uint64_t step = std::bit_floor(minCap) >> 2u;
+                    rounded = (minCap + step - 1ull) & ~(step - 1ull);
+                }
+            }
+            if (!quotaTight && memory.committed < budget && rounded <= budget / 16 && rounded <= budget - memory.committed) capacity = rounded;
+            uint64_t avail = budget > (memory.committed + capacity) ? (budget - memory.committed - capacity) : 0ull;
+            uint64_t room = quotaTight ? 0ull : std::min<uint64_t>(avail, memory.maxIdleKeepLocked(budget));
+            if ([gpu currentAllocatedSize] + capacity > hardCeil) room = 0ull;
+            uint64_t trimmed = memory.trim(room);
+            if (trimmed > 0ull) {
+                lock.unlock();
+                m8::commitResidencyIfNeeded();
+                lock.lock();
+                lease = memory.queries.find(query);
+                if (query && lease == memory.queries.end()) return invalid;
+            }
+            buffer = [gpu newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+            if (!buffer) {
+                lock.unlock();
+                if (m8::hasPendingWork() || m8::deferredFreeBytes() > 0) m8::flush();
+                {
+                    std::unique_lock rlock(memory.mutex);
+                    memory.trim(0);
+                }
+                m8::commitResidencyIfNeeded();
+                invokeSoftCacheReclaimers(capacity + (32ULL << 20));
+                invokeStoreEvictors(capacity + (64ULL << 20));
+                {
+                    std::unique_lock rlock(memory.mutex);
+                    memory.trim(0);
+                }
+                m8::commitResidencyIfNeeded();
+                buffer = [gpu newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+                lock.lock();
+                lease = memory.queries.find(query);
+                if (query && lease == memory.queries.end()) return invalid;
+                if (!buffer) {
+                    ++memory.stats.reclaim_tier3_spill_count;
+                    return oom;
+                }
+            }
+            residencyAddLocked(buffer);
+            ++stats.driver_alloc_count;
+        }
+        ptr = bufferContentsNoAutorelease(buffer);
+    }
     if (!ptr) return oom;
-    memory.active.emplace(reinterpret_cast<uintptr_t>(ptr), Block{buffer, bytes, query, pool});
+    memory.active.emplace(reinterpret_cast<uintptr_t>(ptr),
+                          Block{buffer, bytes, query, pool, nullptr, slabId, subOffset, capacity});
     if (query) lease->second.live += bytes;
     memory.committed += capacity;
     memory.live += bytes;
@@ -287,31 +759,55 @@ int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
     stats.query_peak_bytes = std::max(stats.query_peak_bytes, stats.query_live_bytes);
     *out = ptr;
     return 0;
-} catch (...) { return oom; }
+} } catch (...) { return oom; }
 
-int32_t tenzza_mem_free_for_query(uint64_t query, void *ptr, int32_t dev) {
+int32_t tenzza_mem_free_for_query(uint64_t query, void *ptr, int32_t dev) { @autoreleasepool {
     if (!ptr) return 0;
-    if (m8::hasPendingWork()) m8::flush();
+    m8::clearValidRowIds(ptr);
     std::unique_lock lock(memory.mutex);
     auto iter = memory.active.find(reinterpret_cast<uintptr_t>(ptr));
     if (dev || iter == memory.active.end()) return invalid;
     auto block = iter->second;
     if (query && block.query != query) return invalid;
+    const uint64_t capacity = block.capacity ? block.capacity : block.buffer.length;
+    const uint64_t gpuStart = block.buffer.gpuAddress + block.subOffset;
+    const uint64_t gpuEnd = gpuStart + capacity;
+    const bool defer = m8::isRangePending(gpuStart, gpuEnd);
     auto lease = memory.queries.find(block.query);
     if (lease != memory.queries.end()) lease->second.live -= block.bytes;
     memory.active.erase(iter);
     memory.live -= block.bytes;
     memory.counter(block.pool) -= block.bytes;
-    auto capacity = block.buffer.length;
-    memory.committed -= capacity;
-    try {
-        memory.idle.emplace(capacity, block.buffer);
-        memory.stats.query_pool_cached_bytes += capacity;
-        memory.trim(memory.budget() / 4);
-    } catch (...) {}
+    bool needCommit = false;
+    if (!defer) {
+        const uint64_t b = memory.budget();
+        memory.committed = memory.committed >= capacity ? (memory.committed - capacity) : 0;
+        if (block.slabId >= 0) {
+            memory.releaseSubBlock(block.slabId, block.subOffset, capacity);
+            uint64_t trimmed = memory.trim(memory.maxIdleKeepLocked(b));
+            if (trimmed >= (64ULL << 20)) needCommit = true;
+        } else if (block.pool == TENZZA_MEM_POOL_STORE && capacity >= (1ULL << 20)) {
+            residencyRemoveLocked(block.buffer);
+            @autoreleasepool { block.buffer = nil; }
+            needCommit = true;
+        } else {
+            try {
+                memory.idle.emplace(capacity, block.buffer);
+                memory.stats.query_pool_cached_bytes += capacity;
+                uint64_t trimmed = memory.trim(memory.maxIdleKeepLocked(b));
+                if (trimmed >= (64ULL << 20)) needCommit = true;
+            } catch (...) {
+                residencyRemoveLocked(block.buffer);
+                @autoreleasepool { block.buffer = nil; }
+                needCommit = true;
+            }
+        }
+    }
     lock.unlock();
+    if (defer) m8::deferFree(block.buffer, capacity, block.slabId, block.subOffset, block.pool);
+    else if (needCommit) m8::commitResidencyIfNeeded();
     return block.average ? tenzza_mem_free_for_query(0, block.average, dev) : 0;
-}
+} }
 
 }
 namespace m8 {
@@ -319,22 +815,118 @@ int32_t allocStore(size_t bytes, void **out) {
     if (!out) return invalid;
     *out = nullptr;
     if (!bytes) return 0;
-    uint64_t minCap = (uint64_t(bytes) + 255ull) & ~255ull;
-    uint64_t deficit = 0;
+    const uint64_t minCap = (uint64_t(bytes) + 255ull) & ~255ull;
+    const uint64_t pinnedBytes = m8::pinnedStoreBytes();
+    auto dev = m8::device();
+
+    // Tier 1: Reclaim idle query/slab buffers first whenever approaching store cap or physical ceiling.
+    bool needTier15Or2 = false;
+    uint64_t storeCap = 0;
+    uint64_t budget = 0;
+    uint64_t hardCeil = 0;
     {
-        std::lock_guard lock(memory.mutex);
-        uint64_t budget = memory.budget();
-        uint64_t storeCap = (budget / 100ull) * 55ull;
-        if (memory.stats.store_live_bytes + minCap > storeCap) {
-            uint64_t over = (memory.stats.store_live_bytes + minCap) - storeCap;
-            deficit = over + (128ull << 20);
+        std::unique_lock lock(memory.mutex);
+        budget = memory.budget();
+        hardCeil = memory.hardCeiling();
+        storeCap = memory.storeBudget(pinnedBytes);
+        if (memory.committed + memory.stats.query_pool_cached_bytes + minCap > budget ||
+            [dev currentAllocatedSize] + minCap > hardCeil ||
+            memory.stats.store_live_bytes + minCap > storeCap) {
+            uint64_t keep = memory.committed + minCap < budget
+                ? std::min<uint64_t>(budget - memory.committed - minCap, memory.maxIdleKeepLocked(budget))
+                : 0ull;
+            if ([dev currentAllocatedSize] + minCap > hardCeil) keep = 0ull;
+            uint64_t freedT1 = memory.trim(keep);
+            if (freedT1 > 0ull) {
+                lock.unlock();
+                commitResidencyIfNeeded();
+                lock.lock();
+            }
+        }
+        needTier15Or2 =
+            (memory.stats.store_live_bytes + minCap > storeCap) ||
+            (memory.committed + minCap > budget) ||
+            ([dev currentAllocatedSize] + minCap > hardCeil);
+    }
+
+    if (needTier15Or2) {
+        if (m8::hasPendingWork() || m8::deferredFreeBytes() > 0) m8::flush();
+        {
+            std::unique_lock lock(memory.mutex);
+            if (memory.trim(0) > 0ull) {
+                lock.unlock();
+                commitResidencyIfNeeded();
+            }
+        }
+        // Tier 1.5: Reclaim detachable soft caches (widened views, lazy flats) BEFORE evicting base columns.
+        uint64_t softDeficit = 0;
+        {
+            std::shared_lock lock(memory.mutex);
+            if (memory.stats.store_live_bytes + minCap > storeCap) {
+                softDeficit = std::max(softDeficit, (memory.stats.store_live_bytes + minCap) - storeCap);
+            }
+            if (memory.committed + minCap > budget) {
+                softDeficit = std::max(softDeficit, (memory.committed + minCap) - budget);
+            }
+            uint64_t curDev = [dev currentAllocatedSize];
+            if (curDev + minCap > hardCeil) {
+                softDeficit = std::max(softDeficit, (curDev + minCap) - hardCeil);
+            }
+        }
+        if (softDeficit > 0ull) {
+            uint64_t softFreed = invokeSoftCacheReclaimers(softDeficit + std::min<uint64_t>(32ULL << 20, storeCap / 8ull));
+            if (softFreed > 0ull) {
+                std::unique_lock lock(memory.mutex);
+                memory.trim(0);
+                lock.unlock();
+                commitResidencyIfNeeded();
+            }
+        }
+        // Tier 2: LRU base column eviction ONLY if still over storeCap / budget / hardCeil.
+        uint64_t evictDeficit = 0;
+        {
+            std::shared_lock lock(memory.mutex);
+            if (memory.stats.store_live_bytes + minCap > storeCap) {
+                evictDeficit = std::max(evictDeficit, (memory.stats.store_live_bytes + minCap) - storeCap);
+            }
+            if (memory.committed + minCap > budget) {
+                evictDeficit = std::max(evictDeficit, (memory.committed + minCap) - budget);
+            }
+            uint64_t curDev = [dev currentAllocatedSize];
+            if (curDev + minCap > hardCeil) {
+                evictDeficit = std::max(evictDeficit, (curDev + minCap) - hardCeil);
+            }
+        }
+        if (evictDeficit > 0ull) {
+            uint64_t pad = std::min<uint64_t>(64ULL << 20, std::max<uint64_t>(minCap, storeCap / 8ull));
+            invokeStoreEvictors(evictDeficit + pad);
+            {
+                std::unique_lock lock(memory.mutex);
+                memory.trim(0);
+            }
+            commitResidencyIfNeeded();
         }
     }
-    if (deficit) {
-        if (m8::hasPendingWork()) m8::flush();
-        invokeStoreEvictors(deficit);
-    }
     return tenzza_mem_alloc_for_query(0, bytes, TENZZA_MEM_POOL_STORE, out, 0);
+}
+
+int32_t registerExternalStoreBuffer(id<MTLBuffer> buffer, size_t bytes, void **out) {
+    if (!buffer || !buffer.contents || !bytes || !out) return invalid;
+    *out = nullptr;
+    void *ptr = bufferContentsNoAutorelease(buffer);
+    const uint64_t cap = buffer.length;
+    residencyAddLocked(buffer);
+    {
+        std::unique_lock lock(memory.mutex);
+        memory.active.emplace(reinterpret_cast<uintptr_t>(ptr),
+                              Block{buffer, bytes, 0, TENZZA_MEM_POOL_STORE, nullptr, -1, 0, cap});
+        memory.committed += cap;
+        memory.live += bytes;
+        memory.peak = std::max(memory.live, memory.peak);
+        memory.stats.store_live_bytes += bytes;
+    }
+    *out = ptr;
+    return 0;
 }
 }
 extern "C" {
@@ -357,8 +949,13 @@ int32_t tenzza_device_vram_stats(uint64_t *live, uint64_t *peak) {
     return live || peak ? 0 : invalid;
 }
 void tenzza_pool_trim(size_t keep) {
-    std::lock_guard lock(memory.mutex);
-    memory.trim(keep);
+    if (m8::deferredFreeBytes() > 0 && m8::hasPendingWork()) m8::flush();
+    uint64_t freed = 0;
+    {
+        std::lock_guard lock(memory.mutex);
+        freed = memory.trim(keep);
+    }
+    if (freed > 0) m8::commitResidencyIfNeeded();
 }
 uint64_t tenzza_pool_idle_bytes(int32_t dev) {
     std::lock_guard lock(memory.mutex);
@@ -366,8 +963,10 @@ uint64_t tenzza_pool_idle_bytes(int32_t dev) {
 }
 int32_t tenzza_mem_arbitrator_stats(int32_t dev, TenzzaMemoryArbitratorStats *out) {
     if (dev || !out) return invalid;
+    const uint64_t pinned = m8::pinnedStoreBytes();
     std::lock_guard lock(memory.mutex);
     *out = memory.stats;
+    out->store_pinned_bytes = pinned;
     out->unified_memory = 1;
     out->total_vram_bytes = [m8::device() recommendedMaxWorkingSetSize];
     out->effective_budget_bytes = memory.budget();
@@ -375,38 +974,85 @@ int32_t tenzza_mem_arbitrator_stats(int32_t dev, TenzzaMemoryArbitratorStats *ou
 }
 int32_t tenzza_mem_set_budget(int32_t dev, uint64_t bytes) {
     if (dev) return invalid;
-    std::lock_guard lock(memory.mutex);
-    memory.limit = bytes;
-    auto budget = memory.budget();
-    memory.trim(budget - std::min(budget, memory.committed));
+    if (m8::deferredFreeBytes() > 0 && m8::hasPendingWork()) m8::flush();
+    const uint64_t pinned = m8::pinnedStoreBytes();
+    uint64_t storeOver = 0;
+    {
+        std::lock_guard lock(memory.mutex);
+        memory.limit = bytes;
+        auto budget = memory.budget();
+        memory.trim(memory.maxIdleKeepLocked(budget));
+        if (bytes > 0) {
+            uint64_t storeCap = memory.storeBudget(pinned);
+            if (memory.stats.store_live_bytes > storeCap) {
+                storeOver = memory.stats.store_live_bytes - storeCap;
+            }
+            if (memory.committed > budget) {
+                storeOver = std::max(storeOver, memory.committed - budget);
+            }
+        }
+    }
+    if (storeOver > 0) {
+        if (m8::hasPendingWork()) m8::flush();
+        uint64_t softFreed = invokeSoftCacheReclaimers(storeOver);
+        if (softFreed < storeOver) {
+            invokeStoreEvictors(storeOver - softFreed);
+        }
+        std::lock_guard lock(memory.mutex);
+        memory.trim(memory.maxIdleKeepLocked(memory.budget()));
+    }
+    m8::commitResidencyIfNeeded();
     return 0;
 }
 int32_t tenzza_mem_reclaim(int32_t dev, uint64_t target, uint64_t *out) {
     if (dev || !out) return invalid;
-    std::lock_guard lock(memory.mutex);
-    auto cached = memory.stats.query_pool_cached_bytes;
-    *out = memory.trim(cached > target ? cached - target : 0);
+    *out = 0;
+    if (m8::deferredFreeBytes() > 0 && m8::hasPendingWork()) m8::flush();
+    uint64_t freed = 0;
+    {
+        std::lock_guard lock(memory.mutex);
+        auto cached = memory.stats.query_pool_cached_bytes;
+        freed += memory.trim(cached > target ? cached - target : 0);
+    }
+    if (freed < target) {
+        if (m8::hasPendingWork()) m8::flush();
+        freed += invokeSoftCacheReclaimers(target - freed);
+    }
+    if (freed < target) {
+        freed += invokeStoreEvictors(target - freed);
+        std::lock_guard lock(memory.mutex);
+        memory.trim(memory.maxIdleKeepLocked(memory.budget()));
+    }
+    m8::commitResidencyIfNeeded();
+    *out = freed;
     return 0;
 }
 
 int32_t tenzza_memcpy_h2d(void *dst, const void *src, uint64_t bytes, int32_t dev) {
     if (!bytes) return 0;
-    if (m8::hasPendingWork()) m8::flush();
-    if (dev || !src || !checked(dst, bytes)) return invalid;
+    m8::ResolvedAlloc r{};
+    if (dev || !src || !checkedAlloc(dst, bytes, r)) return invalid;
+    m8::clearValidRowIds(dst);
+    if (m8::isRangePending(r.gpuStart, r.gpuEnd)) m8::flush();
     std::memmove(dst, src, bytes);
     return 0;
 }
 int32_t tenzza_memcpy_d2h(void *dst, const void *src, uint64_t bytes, int32_t dev) {
     if (!bytes) return 0;
-    if (m8::hasPendingWork()) m8::flush();
-    if (dev || !dst || !checked(src, bytes)) return invalid;
+    m8::ResolvedAlloc r{};
+    if (dev || !dst || !checkedAlloc(src, bytes, r)) return invalid;
+    if (m8::isRangePending(r.gpuStart, r.gpuEnd)) m8::flush();
     std::memmove(dst, src, bytes);
     return 0;
 }
 int32_t tenzza_device_memset(void *dst, int32_t value, uint64_t bytes, int32_t dev) {
     if (!bytes) return 0;
-    if (m8::hasPendingWork()) m8::flush();
-    if (dev || !checked(dst, bytes)) return invalid;
+    m8::ResolvedAlloc r{};
+    if (dev || !checkedAlloc(dst, bytes, r)) return invalid;
+    m8::clearValidRowIds(dst);
+    if (m8::isRangePending(r.gpuStart, r.gpuEnd) || (m8::hasPendingWork() && bytes >= 65536)) {
+        return m8::fillByte(dst, static_cast<uint8_t>(value), static_cast<size_t>(bytes)) ? 0 : oom;
+    }
     std::memset(dst, value, bytes);
     return 0;
 }
@@ -443,7 +1089,7 @@ int32_t tenzza_host_spill_in(const TenzzaSpillHandle *handle, void *dst, int32_t
     std::lock_guard lock(memory.mutex);
     auto iter = memory.spills.find(handle->id);
     if (iter == memory.spills.end() || [iter->second length] != handle->bytes) return invalid;
-    std::memcpy(dst, [iter->second contents], handle->bytes);
+    std::memcpy(dst, bufferContentsNoAutorelease(iter->second), handle->bytes);
     memory.stats.spill_in_bytes_total += handle->bytes;
     return 0;
 }
@@ -586,6 +1232,7 @@ int32_t tenzza_stream_ring_get_stream(uint64_t handle, uint32_t slot, TenzzaStre
 int32_t tenzza_stream_ring_record_and_wait(uint64_t handle, uint32_t slot, uint64_t token) {
     TenzzaStream stream;
     if (tenzza_stream_ring_get_stream(handle, slot, &stream)) return invalid;
+    if (m8::hasPendingWork()) m8::flush();
     return tenzza_cancel_token_is_cancelled(token) ? aborted : 0;
 }
 int32_t tenzza_stream_ring_sync_all(uint64_t handle, uint64_t token) {
@@ -815,7 +1462,7 @@ int32_t tenzza_profiler_destroy(uint64_t key) {
 int32_t tenzza_base128_acquire(uint64_t table, uint64_t rows, uint32_t column, uint64_t catalog,
                                int32_t dev, TenzzaFillBase128Fn fill, void *context,
                                TenzzaBase128Lease *out) try {
-    if (!out || !fill || dev) return invalid;
+    if (!out || dev) return invalid;
     *out = {};
     if (rows > UINT64_MAX / 16) return TENZZA_PRIM_ERR_OVERFLOW;
     ColumnKey key{catalog, table, rows, column};
@@ -828,6 +1475,7 @@ int32_t tenzza_base128_acquire(uint64_t table, uint64_t rows, uint32_t column, u
         if (iter != columns.end()) lease = iter->second;
     }
     if (!lease) {
+        if (!fill) return 1;
         lease = std::make_shared<BaseColumn>();
         if (tenzza_mem_alloc_for_query(0, rows * 16, TENZZA_MEM_POOL_STORE, &lease->values, dev) ||
             tenzza_mem_alloc_for_query(0, ((rows + 63) / 64) * 8, TENZZA_MEM_POOL_STORE,

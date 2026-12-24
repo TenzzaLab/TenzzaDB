@@ -137,11 +137,11 @@ kernel void js_build(device const JsKey *keys [[buffer(0)]], device const uchar 
     device const JsKey *tuple = keys + ulong(row) * cfg.stride;
     uint hash = js_hash(tuple, chars, cfg.equal);
     uint bucket = hash & cfg.bucketMask;
+    if (js_unknown_key(tuple, cfg)) {
+        atomic_store_explicit(status + 3, 1u, memory_order_relaxed);
+        if (cfg.variant == 4) return;
+    }
     if (cfg.variant == 4) {
-        if (js_unknown_key(tuple, cfg)) {
-            atomic_store_explicit(status + 3, 1u, memory_order_relaxed);
-            return;
-        }
         uint block = hash % ((cfg.builds + 31u) / 32u);
         for (uint idx = 0; idx < 4; ++idx) {
             hash = hash * 1664525u + 1013904223u;
@@ -176,7 +176,8 @@ kernel void js_probe(device const JsKey *keys [[buffer(0)]], device const uchar 
                      uint lanes [[threads_per_threadgroup]]) {
     uint row = cfg.variant == 3 && cfg.builds ? links[tid] : tid;
     threadgroup JsKey broadcast[256];
-    if (cfg.variant == 1) {
+    const bool useBroadcast = (cfg.variant == 1 && cfg.builds * cfg.stride <= 256u);
+    if (useBroadcast) {
         for (uint pos = lane; pos < cfg.builds * cfg.stride; pos += lanes) broadcast[pos] = keys[pos];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -185,9 +186,10 @@ kernel void js_probe(device const JsKey *keys [[buffer(0)]], device const uchar 
     device const JsKey *probe = keys + ulong(cfg.builds + row) * cfg.stride;
     uint lower = 0, upper = cfg.builds;
     bool chained = (cfg.variant == 2 || cfg.variant == 4) && cfg.builds != 0;
-    if (cfg.variant == 4 && cfg.kind == 6 && cfg.builds &&
-        (js_unknown_key(probe, cfg) || atomic_load_explicit(status + 3, memory_order_relaxed))) chained = false;
-    if (cfg.variant == 3 && cfg.builds) {
+    bool markFullScan = (cfg.kind == 6 && cfg.builds != 0 &&
+        (js_unknown_key(probe, cfg) || atomic_load_explicit(status + 3, memory_order_relaxed)));
+    if (markFullScan) chained = false;
+    if (cfg.variant == 3 && cfg.builds && !markFullScan) {
         uint target = js_radix_key(js_hash(probe, chars, cfg.equal), cfg.radixBits);
         lower = js_hash_bound(heads, cfg.builds, target, false);
         upper = js_hash_bound(heads, cfg.builds, target, true);
@@ -229,7 +231,7 @@ kernel void js_probe(device const JsKey *keys [[buffer(0)]], device const uchar 
         for (uint slot = 0; slot < cfg.stride && match; ++slot) {
             JsKey lhs = probe[slot];
             JsKey rhs;
-            if (cfg.variant == 1) rhs = broadcast[build * cfg.stride + slot];
+            if (useBroadcast) rhs = broadcast[build * cfg.stride + slot];
             else rhs = keys[ulong(build) * cfg.stride + slot];
             if ((!lhs.valid || !rhs.valid) && !(cfg.nullSafe & (1u << slot))) { missing = true; continue; }
             int diff = js_cmp(lhs, rhs, chars);
@@ -251,9 +253,11 @@ kernel void js_probe(device const JsKey *keys [[buffer(0)]], device const uchar 
         if (cfg.kind >= 4 && cfg.kind <= 6) break;
         if (cfg.kind == 7 && hits > 1) { atomic_store_explicit(status, 1u, memory_order_relaxed); break; }
     }
-    if (chained) {
+    if (chained || cfg.variant == 3) {
         uint maxD = simd_max(depth);
-        if ((lane & 31u) == 0u && maxD) atomic_fetch_max_explicit(status + 1, maxD, memory_order_relaxed);
+        if (simd_is_first() && maxD > atomic_load_explicit(status + 1, memory_order_relaxed)) {
+            atomic_fetch_max_explicit(status + 1, maxD, memory_order_relaxed);
+        }
     }
     if (cfg.kind == 6) {
         marks[row] = uchar(hits != 0);
@@ -896,7 +900,7 @@ kernel void js_fast_int_probe(device const uchar *bData [[buffer(0)]],
     bool nullSafe = (cfg.flags & 1u) != 0u;
     if (filtered && !js_valid(probeMask, row)) {
         if (!cfg.emit && counts) counts[row] = 0ul;
-        if (cfg.kind == 7u && outMark) outMark[row] = 0u;
+        if (cfg.kind == 6u && outMark) outMark[row] = 0u;
         return;
     }
     bool valid = js_valid(pValid, row);
@@ -905,10 +909,10 @@ kernel void js_fast_int_probe(device const uchar *bData [[buffer(0)]],
     uint hits = 0u;
     int firstB = -1;
     ulong writePos = (cfg.emit && offsets) ? offsets[row] : 0ul;
-    bool semi = (cfg.kind == 3u || cfg.kind == 4u);
-    bool mark = (cfg.kind == 7u);
+    bool semi = (cfg.kind == 4u || cfg.kind == 5u);
+    bool mark = (cfg.kind == 6u);
     bool left = (cfg.kind == 1u);
-    bool single = (cfg.kind == 6u);
+    bool single = (cfg.kind == 7u);
     if (!unknown && cfg.builds) {
         uint h = valid ? js_fast_int_hash(kv) : 0x9e3779b9u;
         if (dedup) {
@@ -954,17 +958,17 @@ kernel void js_fast_int_probe(device const uchar *bData [[buffer(0)]],
         return;
     }
     if (!cfg.emit) {
-        ulong n = (cfg.kind == 3u) ? ulong(hits != 0u)
-                : (cfg.kind == 4u) ? ulong(hits == 0u)
+        ulong n = (cfg.kind == 4u) ? ulong(hits != 0u)
+                : (cfg.kind == 5u) ? ulong(hits == 0u)
                 : (left || single) ? ulong(hits ? hits : 1u)
                 : ulong(hits);
         counts[row] = n;
         return;
     }
-    if (cfg.kind == 3u) {
-        if (hits) outProbe[writePos] = int(row);
-    } else if (cfg.kind == 4u) {
-        if (!hits) outProbe[writePos] = int(row);
+    if (cfg.kind == 4u) {
+        if (hits) { outProbe[writePos] = int(row); if (outBuild) outBuild[writePos] = firstB; }
+    } else if (cfg.kind == 5u) {
+        if (!hits) { outProbe[writePos] = int(row); if (outBuild) outBuild[writePos] = -1; }
     } else if (single) {
         outProbe[writePos] = int(row);
         outBuild[writePos] = hits ? firstB : -1;
@@ -1009,7 +1013,7 @@ kernel void js_fast_str_probe(device const uchar *bData [[buffer(0)]],
     if (row >= cfg.probes) return;
     if (cfg.filtered && !js_valid(probeMask, row)) {
         if (!cfg.emit && counts) counts[row] = 0ul;
-        if (cfg.kind == 7u && outMark) outMark[row] = 0u;
+        if (cfg.kind == 6u && outMark) outMark[row] = 0u;
         return;
     }
     bool valid = js_valid(pValid, row);
@@ -1021,8 +1025,8 @@ kernel void js_fast_str_probe(device const uchar *bData [[buffer(0)]],
     bool unknown = !valid && !cfg.nullSafe;
     uint hits = 0u;
     ulong writePos = (cfg.emit && offsets) ? offsets[row] : 0ul;
-    bool semi = (cfg.kind == 3u || cfg.kind == 4u);
-    bool mark = (cfg.kind == 7u);
+    bool semi = (cfg.kind == 4u || cfg.kind == 5u);
+    bool mark = (cfg.kind == 6u);
     bool left = (cfg.kind == 1u);
     if (!unknown) {
         if (valid) {
@@ -1075,16 +1079,16 @@ kernel void js_fast_str_probe(device const uchar *bData [[buffer(0)]],
         return;
     }
     if (!cfg.emit) {
-        ulong n = (cfg.kind == 3u) ? ulong(hits != 0u)
-                : (cfg.kind == 4u) ? ulong(hits == 0u)
+        ulong n = (cfg.kind == 4u) ? ulong(hits != 0u)
+                : (cfg.kind == 5u) ? ulong(hits == 0u)
                 : left ? ulong(hits ? hits : 1u)
                 : ulong(hits);
         counts[row] = n;
         return;
     }
-    if (cfg.kind == 3u) {
+    if (cfg.kind == 4u) {
         if (hits) outProbe[writePos] = int(row);
-    } else if (cfg.kind == 4u) {
+    } else if (cfg.kind == 5u) {
         if (!hits) outProbe[writePos] = int(row);
     } else if (left && !hits) {
         outProbe[writePos] = int(row);

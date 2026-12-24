@@ -160,3 +160,84 @@ kernel void set_union_compact(device const uint *htRep [[buffer(0)]], device con
     uint idx = atomic_fetch_add_explicit(outCount, 1u, memory_order_relaxed);
     outSelected[idx] = rep - 1u;
 }
+
+struct SetHashCfg {
+    SetUnionParams base;
+    uint htMask;
+    uint mode;      // 0=UNION, 1=INTERSECT, 2=EXCEPT
+    uint buildOff;
+    uint buildCnt;
+    uint probeOff;
+    uint probeCnt;
+};
+
+kernel void set_hash_build(device atomic_uint *htRep [[buffer(0)]],
+                           device atomic_uint *htTag [[buffer(1)]],
+                           device atomic_uint *ovf [[buffer(2)]],
+                           constant SetHashCfg &cfg [[buffer(3)]],
+                           uint tid [[thread_position_in_grid]]) {
+    if (tid >= cfg.buildCnt) return;
+    if (atomic_load_explicit(ovf, memory_order_relaxed)) return;
+    uint gRow = cfg.buildOff + tid;
+    uint h = set_u_hash(cfg.base, gRow);
+    uint tag = h ? h : 1u;
+    uint slot = h & cfg.htMask;
+    for (uint probe = 0u; probe < 128u; ++probe) {
+        uint cur = atomic_load_explicit(&htRep[slot], memory_order_relaxed);
+        bool inserted = false;
+        while (cur == 0u) {
+            uint exp = 0u;
+            if (atomic_compare_exchange_weak_explicit(&htRep[slot], &exp, gRow + 1u,
+                                                      memory_order_relaxed, memory_order_relaxed)) {
+                atomic_store_explicit(&htTag[slot], tag, memory_order_relaxed);
+                inserted = true;
+                break;
+            }
+            cur = exp;
+        }
+        if (inserted) return;
+        uint st = atomic_load_explicit(&htTag[slot], memory_order_relaxed);
+        if ((st == 0u || st == tag) && set_u_eq(cfg.base, gRow, cur - 1u)) return;
+        slot = (slot + 1u) & cfg.htMask;
+    }
+    atomic_store_explicit(ovf, 1u, memory_order_relaxed);
+}
+
+kernel void set_hash_probe(device const uint *htRep [[buffer(0)]],
+                           device const uint *htTag [[buffer(1)]],
+                           device atomic_uint *htHit [[buffer(2)]],
+                           device const uint *ovf [[buffer(3)]],
+                           constant SetHashCfg &cfg [[buffer(4)]],
+                           uint tid [[thread_position_in_grid]]) {
+    if (tid >= cfg.probeCnt || *ovf) return;
+    uint gRow = cfg.probeOff + tid;
+    uint h = set_u_hash(cfg.base, gRow);
+    uint tag = h ? h : 1u;
+    uint slot = h & cfg.htMask;
+    for (uint probe = 0u; probe < 128u; ++probe) {
+        uint cur = htRep[slot];
+        if (cur == 0u) return;
+        uint st = htTag[slot];
+        if ((st == 0u || st == tag) && set_u_eq(cfg.base, gRow, cur - 1u)) {
+            atomic_store_explicit(&htHit[slot], 1u, memory_order_relaxed);
+            return;
+        }
+        slot = (slot + 1u) & cfg.htMask;
+    }
+}
+
+kernel void set_hash_compact(device const uint *htRep [[buffer(0)]],
+                             device const uint *htHit [[buffer(1)]],
+                             device const uint *ovf [[buffer(2)]],
+                             device uint *outSel [[buffer(3)]],
+                             device atomic_uint *outCnt [[buffer(4)]],
+                             constant SetHashCfg &cfg [[buffer(5)]],
+                             uint slot [[thread_position_in_grid]]) {
+    if (*ovf || slot > cfg.htMask) return;
+    uint rep = htRep[slot];
+    if (rep == 0u) return;
+    if (cfg.mode == 1u && htHit[slot] == 0u) return;
+    if (cfg.mode == 2u && htHit[slot] != 0u) return;
+    uint idx = atomic_fetch_add_explicit(outCnt, 1u, memory_order_relaxed);
+    outSel[idx] = rep - 1u;
+}

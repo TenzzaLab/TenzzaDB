@@ -1,6 +1,23 @@
 #include "metal_context.hpp"
 #include "metal_varchar_store.hpp"
 #include "tenzza_join_api.h"
+namespace m8 {
+int tryFastDirectJoin(const TenzzaColumnView *cols, uint32_t stride, uint32_t builds, uint32_t probes,
+                      uint32_t kind, uint32_t nullSafe, uint32_t defaultVariant,
+                      const void *probeMaskPtr, const TenzzaJoinPlanDesc *plan,
+                      TenzzaJoinResultDesc *out);
+int tryDirectBloomBuild(const TenzzaTableDesc &table, const TenzzaJoinKeySpec *spec,
+                        uint32_t count, TenzzaJoinBloomFilterHandle &out);
+int tryDirectBloomProbeMask(const TenzzaJoinBloomFilterHandle &handle, const TenzzaTableDesc &table,
+                            const TenzzaJoinKeySpec *spec, uint32_t count,
+                            const uint64_t *filter, uint64_t *mask, uint64_t *total);
+int evalZeroMatJoinAgg(const TenzzaTableDesc *builds, uint32_t numStages,
+                       const TenzzaTableDesc *probe, const TenzzaJoinPlanDesc *stagePlans,
+                       TenzzaJoinResultDesc *joinOut, const TenzzaAggPlanDesc *aggPlan,
+                       TenzzaAggResultDesc *aggOut);
+int32_t evalJoinWithResidual(const TenzzaTableDesc *build, const TenzzaTableDesc *probe,
+                             const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc *out, int32_t dev);
+}
 #include "tenzza_primitives_api.h"
 #include "tenzza_sort_api.h"
 #include <algorithm>
@@ -148,6 +165,7 @@ struct Keys {
             Pack cfg{base, stride, idx % stride, Word(col.dtype), Word(col.d_lens != nullptr),
                      idx < stride ? 0u : builds, Word(col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT)};
             if (col.dtype == TENZZA_DTYPE_VARCHAR && col.byte_count) {
+                if (!m8::flushIfPending(col.d_data)) return failure;
                 std::memcpy(static_cast<char *>(chars.ptr) + base, col.d_data, col.byte_count);
                 base += col.byte_count;
             }
@@ -319,7 +337,16 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
          Wide *multiplicity = nullptr, bool finalStage = true) {
     if (dev || !build || !probe || !plan || !out || (plan->num_keys && !plan->keys) ||
         plan->num_keys > 16 || Word(plan->join_kind) > 7 || build->row_count > INT32_MAX || probe->row_count > INT32_MAX) return -1;
-    if (plan->residual_expr_or_null || plan->enable_zero_mat_agg_sink || (plan->plan_flags & ~7u)) return -2;
+    if (plan->enable_zero_mat_agg_sink) {
+        if (asof || multiplicity || !plan->chained_agg_plan_or_null || !out->chained_agg_result_or_null) return -1;
+        return m8::evalZeroMatJoinAgg(build, 1u, probe, plan, out,
+                                      plan->chained_agg_plan_or_null, out->chained_agg_result_or_null);
+    }
+    if (plan->residual_expr_or_null) {
+        if (asof || multiplicity) return -2;
+        return m8::evalJoinWithResidual(build, probe, plan, out, dev);
+    }
+    if (plan->plan_flags & ~7u) return -2;
     Params cfg{};
     cfg.builds = Word(build->row_count);
     cfg.probes = Word(probe->row_count);
@@ -342,6 +369,43 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
         ? (mark ? static_cast<const void *>(out->d_probe_row_ids_out)
                 : static_cast<const void *>(out->d_mark_valid_bits_out))
         : nullptr;
+    if (!asof && !multiplicity && cfg.stride >= 1u && cfg.stride <= 4u && cfg.builds > 0u && cfg.probes > 0u) {
+        bool anyIndexed = false, allDirectOk = true;
+        Word directNullSafe = 0u;
+        Col rawCols[8]{};
+        for (Word idx = 0u; idx < cfg.stride; ++idx) {
+            const auto &key = plan->keys[idx];
+            if (key.cmp_op != 0u || key.build_expr_or_null || key.probe_expr_or_null ||
+                key.collation_is_non_binary || key.build_col_idx >= build->num_cols ||
+                key.probe_col_idx >= probe->num_cols) {
+                allDirectOk = false;
+                break;
+            }
+            if (key.is_not_distinct_from || (plan->is_not_distinct_from_mask & (1u << idx))) {
+                directNullSafe |= (1u << idx);
+            }
+            rawCols[idx] = build->cols[key.build_col_idx];
+            rawCols[idx + cfg.stride] = probe->cols[key.probe_col_idx];
+            if (rawCols[idx].dtype != rawCols[idx + cfg.stride].dtype) { allDirectOk = false; break; }
+            if (rawCols[idx].d_indexed_row_ids || rawCols[idx + cfg.stride].d_indexed_row_ids) anyIndexed = true;
+        }
+        const bool bigInnerSwap = (cfg.kind == TENZZA_JOIN_INNER && !mask && !filtered &&
+                                   cfg.builds >= 65536u && uint64_t(cfg.builds) > uint64_t(cfg.probes) * 2ull);
+        if (allDirectOk && (anyIndexed || cfg.probes >= 16384u || bigInnerSwap)) {
+            const bool tightVram = (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO &&
+                                    plan->vram_budget_bytes > 0ull &&
+                                    Wide(cfg.builds) * 64ull > plan->vram_budget_bytes);
+            Word defVar = (plan->variant_hint != TENZZA_JOIN_VARIANT_AUTO)
+                              ? Word(plan->variant_hint)
+                              : (tightVram ? TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED
+                                           : (cfg.builds <= 4096u ? TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST
+                                                                  : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE));
+            int jfRc = m8::tryFastDirectJoin(rawCols, cfg.stride, cfg.builds, cfg.probes,
+                                             cfg.kind, directNullSafe, defVar,
+                                             probeMaskPtr, plan, out);
+            if (jfRc <= 0) return jfRc;
+        }
+    }
     Keys keys(cfg.stride);
     Word slot = 0;
     for (Word pass = 0; pass < 2; ++pass) {
@@ -363,46 +427,53 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
         }
         if (!pass) cfg.equal = slot;
     }
-    bool small = (cfg.builds <= 8u && cfg.stride <= 4u) ||
-                 ((cfg.equal == 0u || plan->variant_hint == TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST) &&
-                  Wide(cfg.builds) * cfg.stride <= 256u);
+    const bool tightVramAuto = (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO &&
+                                plan->vram_budget_bytes > 0ull &&
+                                Wide(cfg.builds) * 64ull > plan->vram_budget_bytes);
     if (asof) cfg.variant = 8;
-    else if (cfg.equal == cfg.stride && !mark && plan->variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED) {
+    else if (cfg.equal == cfg.stride &&
+             (plan->variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED || tightVramAuto)) {
         cfg.variant = TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED;
         cfg.radixBits = plan->partition_bits ? plan->partition_bits : 8u;
         if (cfg.radixBits > 32) return -1;
     } else if (cfg.equal == cfg.stride && plan->variant_hint == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM) {
         cfg.variant = TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM;
+    } else if (cfg.equal == cfg.stride && plan->variant_hint == TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST) {
+        cfg.variant = TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST;
+    } else if (cfg.equal == cfg.stride && plan->variant_hint == TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE) {
+        cfg.variant = TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+    } else if (mark) {
+        cfg.variant = (cfg.builds <= 4096u) ? TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST : 5u;
+    } else if (cfg.equal < cfg.stride) {
+        cfg.variant = 7;
+    } else {
+        cfg.variant = (cfg.builds <= 4096u) ? TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST
+                                            : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
     }
-    else if (mark) cfg.variant = small ? 1 : 5;
-    else if (cfg.equal < cfg.stride) cfg.variant = 7;
-    else cfg.variant = small && plan->variant_hint != 2 ? 1 : 2;
-    out->executed_variant = cfg.variant;
+    const Word reportedVariant = cfg.variant;
+    if (cfg.variant == TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST && Wide(cfg.builds) * cfg.stride > 256ull) {
+        const Word allSafeMask = (cfg.stride >= 32u) ? ~0u : ((1u << cfg.stride) - 1u);
+        if (cfg.equal == cfg.stride && (!mark || (cfg.nullSafe & allSafeMask) == allSafeMask)) {
+            cfg.variant = TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+        } else {
+            cfg.variant = TENZZA_JOIN_VARIANT_J5_RANGE_NLJ;
+        }
+    }
+    out->executed_variant = int32_t(reportedVariant);
     out->max_chain_len_observed = 0;
     out->bloom_pruned_rows = out->out_match_count = 0;
     Wide rows = Wide(cfg.probes) + (outer ? cfg.builds : 0);
     if (!rows) return 0;
     if (rows > INT32_MAX) return -2;
     constexpr int failure = TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-    Buf heads, links, ids, counts, offsets, matched, status;
-    Wide size = Wide(cfg.builds) * 4;
-    if (!counts.alloc(rows * 8) || !offsets.alloc(rows * 8) || !status.alloc(16)) return -4;
-    if (outer && size && !matched.alloc(size)) return -4;
-    const bool useHash = (cfg.variant == 2 || cfg.variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM) && size;
-    Wide hashSlots = useHash ? std::bit_ceil(std::max<Wide>(16ull, Wide(cfg.builds) * 2ull)) : 0ull;
-    cfg.bucketMask = useHash ? Word(hashSlots - 1ull) : 0u;
-    if (useHash) {
-        if (cfg.variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && !ids.alloc(((cfg.builds + 31) / 32) * 64ull)) return -4;
-        if (!heads.alloc(hashSlots * 4ull) || !links.alloc(size)) return -4;
-    } else if (cfg.variant >= 7 && size) {
-        if (!ids.alloc(size)) return -4;
-    }
     const bool allowFastVariant = (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO ||
                                    plan->variant_hint == TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST ||
-                                   plan->variant_hint == TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE);
+                                   plan->variant_hint == TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE ||
+                                   plan->variant_hint == TENZZA_JOIN_VARIANT_J6_SKEW_COOP);
     const bool canUmaSmall = !asof && !multiplicity && cfg.equal == cfg.stride && allowFastVariant &&
-                             ((cfg.builds <= 16384u && cfg.probes <= 16384u && (cfg.builds + cfg.probes) <= 24576u) ||
-                              (cfg.builds <= 512u && cfg.probes <= 65536u));
+                             !m8::shaderValidationEnabled() &&
+                             ((cfg.builds <= 8192u && cfg.probes <= 16384u && (cfg.builds + cfg.probes) <= 20480u) ||
+                              (cfg.builds <= 1024u && cfg.probes <= 65536u));
     if (canUmaSmall) {
         bool allSimple = true;
         for (Word s = 0; s < cfg.stride; ++s) {
@@ -414,8 +485,18 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
                 allSimple = false; break;
             }
         }
+        bool inputPending = probeMaskPtr && m8::isPtrPending(probeMaskPtr);
+        for (Word s = 0; s < cfg.stride && !inputPending; ++s) {
+            const auto &bc = keys.cols[s];
+            const auto &pc = keys.cols[s + cfg.stride];
+            if (m8::isPtrPending(bc.d_data) || m8::isPtrPending(bc.d_valid_bits) || m8::isPtrPending(bc.d_offs) ||
+                m8::isPtrPending(bc.d_dict_codes) || m8::isPtrPending(pc.d_data) || m8::isPtrPending(pc.d_valid_bits) ||
+                m8::isPtrPending(pc.d_offs) || m8::isPtrPending(pc.d_dict_codes)) {
+                inputPending = true;
+            }
+        }
         if (allSimple) {
-            if (m8::hasPendingWork() && !m8::flush()) return failure;
+            if (inputPending && !m8::flush()) return failure;
             struct KeyRead {
                 static Wide loadInt(const Col &c, Word r, bool &valid) {
                     valid = jsHostBit(c.d_valid_bits, r);
@@ -528,7 +609,13 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
                 bHeads[bucket] = b + 1u;
             }
             std::vector<uint8_t> bMatched(outer ? cfg.builds : 0u, 0u);
-            const auto *pMask = static_cast<const Wide *>(probeMaskPtr);
+            std::vector<Wide> savedProbeMask;
+            const Wide *pMask = static_cast<const Wide *>(probeMaskPtr);
+            if (pMask && cfg.probes && (mark || mask) && pMask == out->d_mark_valid_bits_out) {
+                const size_t mw = (size_t(cfg.probes) + 63u) / 64u;
+                savedProbeMask.assign(pMask, pMask + mw);
+                pMask = savedProbeMask.data();
+            }
             std::vector<int32_t> outP, outB;
             if (!mark && !mask) {
                 outP.reserve(std::min<size_t>(size_t(cfg.probes) * 2u + cfg.builds, 65536u));
@@ -639,6 +726,19 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
             return 0;
         }
     }
+    Buf heads, links, ids, counts, offsets, matched, status;
+    Wide size = Wide(cfg.builds) * 4;
+    if (!counts.alloc(rows * 8) || !offsets.alloc(rows * 8) || !status.alloc(16)) return -4;
+    if (outer && size && !matched.alloc(size)) return -4;
+    const bool useHash = (cfg.variant == 2 || cfg.variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM) && size;
+    Wide hashSlots = useHash ? std::bit_ceil(std::max<Wide>(16ull, Wide(cfg.builds) * 2ull)) : 0ull;
+    cfg.bucketMask = useHash ? Word(hashSlots - 1ull) : 0u;
+    if (useHash) {
+        if (cfg.variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && !ids.alloc(((cfg.builds + 31) / 32) * 64ull)) return -4;
+        if (!heads.alloc(hashSlots * 4ull) || !links.alloc(size)) return -4;
+    } else if (cfg.variant >= 7 && size) {
+        if (!ids.alloc(size)) return -4;
+    }
 
     // Zero-copy direct 1-key numeric hash join (no Keys::encode / 24B-per-row packing!)
     const bool canFastInt = !asof && !multiplicity && !outer && cfg.equal == 1u && cfg.stride == 1u &&
@@ -664,51 +764,83 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
                 if (!dispatch("js_fast_int_build", cfg.builds,
                         {keys.cols[0].d_data, keys.cols[0].d_valid_bits, fHeads.ptr, fLinks.ptr, status.ptr},
                         &fc, sizeof(fc))) return failure;
-            }
-            if (!useDedup || status.words()[2] == 0u) {
-                {
-                    m8::BatchScope batch;
-                    if (!dispatch("js_fast_int_probe", cfg.probes,
-                            {keys.cols[0].d_data, keys.cols[0].d_valid_bits, keys.cols[1].d_data, keys.cols[1].d_valid_bits,
-                             fHeads.ptr, fLinks.ptr, probeMaskPtr, counts.ptr, offsets.ptr, nullptr, nullptr,
-                             mark ? out->d_mark_values_out : nullptr, status.ptr}, &fc, sizeof(fc))) return failure;
-                    if (mark) {
-                        if (out->d_mark_valid_bits_out &&
-                            !dispatch("js_mask", (cfg.probes + 63) / 64, {counts.ptr, out->d_mark_valid_bits_out},
-                                      &cfg.probes, sizeof(Word))) return failure;
-                    } else {
-                        if (mask && out->d_mark_valid_bits_out &&
-                            !dispatch("js_mask", (cfg.probes + 63) / 64, {counts.ptr, out->d_mark_valid_bits_out},
-                                      &cfg.probes, sizeof(Word))) return failure;
-                        if (!scan(counts.ptr, offsets.ptr, rows)) return failure;
+                if (!dispatch("js_fast_int_probe", cfg.probes,
+                        {keys.cols[0].d_data, keys.cols[0].d_valid_bits, keys.cols[1].d_data, keys.cols[1].d_valid_bits,
+                         fHeads.ptr, fLinks.ptr, probeMaskPtr, counts.ptr, offsets.ptr, nullptr, nullptr,
+                         mark ? out->d_mark_values_out : nullptr, status.ptr}, &fc, sizeof(fc))) return failure;
+                if (mark) {
+                    if (out->d_mark_valid_bits_out &&
+                        !dispatch("js_mask", (cfg.probes + 63) / 64, {counts.ptr, out->d_mark_valid_bits_out},
+                                  &cfg.probes, sizeof(Word))) return failure;
+                } else {
+                    if (mask && out->d_mark_valid_bits_out &&
+                        !dispatch("js_mask", (cfg.probes + 63) / 64, {counts.ptr, out->d_mark_valid_bits_out},
+                                  &cfg.probes, sizeof(Word))) return failure;
+                    if (!scan(counts.ptr, offsets.ptr, rows)) return failure;
+                    const bool canInd = !mask && cfg.probes > 0u && out->d_probe_row_ids_out != nullptr &&
+                                        (semi || out->d_build_row_ids_out != nullptr);
+                    if (canInd) {
+                        Buf indProbe;
+                        if (!indProbe.alloc(16u)) return -4;
+                        const Wide capLim = plan->max_output_pairs
+                                                ? std::min<Wide>(out->capacity_pairs, plan->max_output_pairs)
+                                                : out->capacity_pairs;
+                        struct { Word lastIdx, probeGroups, outerGroups, checkDedup; Wide capLimit; } indCfg{
+                            cfg.probes - 1u, Word((size_t(cfg.probes) + 255u) / 256u), 0u,
+                            useDedup ? 1u : 0u, capLim};
+                        if (!dispatch("prim_make_indirect_join_emit", 1u,
+                                      {offsets.ptr, counts.ptr, status.ptr, indProbe.ptr, nullptr},
+                                      &indCfg, sizeof(indCfg))) return failure;
+                        FastIntJoinCfg fcEmit = fc;
+                        fcEmit.emit = 1u;
+                        if (!m8::dispatchIndirect("js_fast_int_probe", indProbe.ptr, 256u,
+                                {keys.cols[0].d_data, keys.cols[0].d_valid_bits, keys.cols[1].d_data, keys.cols[1].d_valid_bits,
+                                 fHeads.ptr, fLinks.ptr, probeMaskPtr, counts.ptr, offsets.ptr,
+                                 out->d_probe_row_ids_out, out->d_build_row_ids_out,
+                                 nullptr, status.ptr}, &fcEmit, sizeof(fcEmit))) return failure;
                     }
                 }
+            }
+            if (m8::hasPendingWork() && !m8::flush()) return failure;
+            if (!useDedup || status.words()[2] == 0u) {
                 if (status.words()[0]) return TENZZA_JOIN_SINGLE_MULTI_MATCH;
-                out->executed_variant = cfg.builds <= 4096u ? TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST
-                                                            : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+                out->executed_variant = int32_t(reportedVariant);
                 out->bloom_pruned_rows = 0;
-                out->max_chain_len_observed = 1;
+                Word fastMaxChain = 1u;
+                if (!useDedup && cfg.builds <= 4096u) {
+                    const Word *fh = fHeads.words();
+                    const Word *fl = fLinks.words();
+                    for (Wide b = 0; b < slots; ++b) {
+                        Word len = 0u;
+                        for (Word cur = fh[b]; cur; cur = fl[cur - 1u]) ++len;
+                        if (len > fastMaxChain) fastMaxChain = len;
+                    }
+                }
+                out->max_chain_len_observed = fastMaxChain;
                 if (mark) {
                     out->out_match_count = cfg.probes;
                     return 0;
                 }
-                out->out_match_count = offsets.wide()[cfg.probes];
+                out->out_match_count = cfg.probes ? (offsets.wide()[cfg.probes - 1] + counts.wide()[cfg.probes - 1]) : 0ull;
                 if (mask || !out->out_match_count) return 0;
                 if (out->out_match_count > out->capacity_pairs || (plan->max_output_pairs &&
                     out->out_match_count > plan->max_output_pairs)) return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
                 if (!out->d_probe_row_ids_out || (!semi && !out->d_build_row_ids_out)) return -1;
-                fc.emit = 1u;
-                {
-                    m8::BatchScope batch;
-                    if (!dispatch("js_fast_int_probe", cfg.probes,
-                            {keys.cols[0].d_data, keys.cols[0].d_valid_bits, keys.cols[1].d_data, keys.cols[1].d_valid_bits,
-                             fHeads.ptr, fLinks.ptr, probeMaskPtr, counts.ptr, offsets.ptr,
-                             out->d_probe_row_ids_out, semi ? nullptr : out->d_build_row_ids_out,
-                             nullptr, status.ptr}, &fc, sizeof(fc))) return failure;
-                }
+                if (out->d_probe_row_ids_out) m8::markValidRowIds(out->d_probe_row_ids_out, out->out_match_count, cfg.probes);
+                if (!semi && out->d_build_row_ids_out && cfg.kind == TENZZA_JOIN_INNER)
+                    m8::markValidRowIds(out->d_build_row_ids_out, out->out_match_count, cfg.builds);
                 return 0;
             }
         }
+    }
+
+    // Zero-encode direct 1..4-key GPU hash join (multi-key numeric, J3, RIGHT/FULL outer, VARCHAR/mixed!)
+    if (!asof && !multiplicity && cfg.equal == cfg.stride && cfg.stride >= 1u && cfg.stride <= 4u &&
+        !(cfg.stride == 1u && keys.cols[0].dtype == TENZZA_DTYPE_VARCHAR && cfg.builds <= 4096u && !outer)) {
+        int jfRc = m8::tryFastDirectJoin(keys.cols, cfg.stride, cfg.builds, cfg.probes,
+                                         cfg.kind, cfg.nullSafe, cfg.variant,
+                                         probeMaskPtr, plan, out);
+        if (jfRc <= 0) return jfRc;
     }
 
     // Zero-copy small-build 1-key VARCHAR hash join (ZERO probe chars memcpy + 64-bit length mask!)
@@ -813,14 +945,15 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
                     if (!scan(counts.ptr, offsets.ptr, rows)) return failure;
                 }
             }
-            out->executed_variant = TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST;
+            if (m8::hasPendingWork() && !m8::flush()) return failure;
+            out->executed_variant = int32_t(reportedVariant);
             out->bloom_pruned_rows = 0;
             out->max_chain_len_observed = 1;
             if (mark) {
                 out->out_match_count = cfg.probes;
                 return 0;
             }
-            out->out_match_count = offsets.wide()[cfg.probes];
+            out->out_match_count = cfg.probes ? (offsets.wide()[cfg.probes - 1] + counts.wide()[cfg.probes - 1]) : 0ull;
             if (mask || !out->out_match_count) return 0;
             if (out->out_match_count > out->capacity_pairs || (plan->max_output_pairs &&
                 out->out_match_count > plan->max_output_pairs)) return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
@@ -860,6 +993,7 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
                 if (!dispatch("js_build_dedup", cfg.builds, {keys.packed.ptr, keys.chars.ptr, ht.ptr, status.ptr},
                               &cfg, sizeof(cfg))) return failure;
             }
+            if (m8::hasPendingWork() && !m8::flush()) return failure;
             if (status.words()[2] != 0u) {
                 Wide nextCap = std::bit_ceil(Wide(cfg.builds) * 2ull);
                 if (attempt == 0 && nextCap > cap && nextCap <= (1ull << 26)) { cap = nextCap; continue; }
@@ -881,6 +1015,7 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
                     if (cfg.probes && !scan(counts.ptr, offsets.ptr, cfg.probes)) return failure;
                 }
             }
+            if (m8::hasPendingWork() && !m8::flush()) return failure;
             if (mark) { out->out_match_count = cfg.probes; return 0; }
             out->out_match_count = cfg.probes ? (offsets.wide()[cfg.probes - 1] + counts.wide()[cfg.probes - 1]) : 0ull;
             if (mask || !out->out_match_count) return 0;
@@ -951,9 +1086,20 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
                 {counts.ptr, out->d_mark_valid_bits_out}, &cfg.probes, sizeof(Word))) return failure;
         }
     }
+    if (m8::hasPendingWork() && !m8::flush()) return failure;
     if (status.words()[0]) return TENZZA_JOIN_SINGLE_MULTI_MATCH;
     out->bloom_pruned_rows = status.words()[2];
     out->max_chain_len_observed = status.words()[1];
+    if (cfg.variant == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED && cfg.builds > 0u &&
+        cfg.builds <= 65536u && heads.ptr) {
+        const Word *bh = heads.words();
+        Word run = 1u, bestRun = 1u;
+        for (Word i = 1u; i < cfg.builds; ++i) {
+            if (bh[i] == bh[i - 1u]) { if (++run > bestRun) bestRun = run; }
+            else run = 1u;
+        }
+        if (bestRun > out->max_chain_len_observed) out->max_chain_len_observed = bestRun;
+    }
     if (multiplicity) {
         for (Word row = 0; row < cfg.probes; ++row) {
             Wide &hits = counts.wide()[row];
@@ -963,6 +1109,7 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
         }
         if (!finalStage) return 0;
         if (!scan(counts.ptr, offsets.ptr, rows)) return failure;
+        if (m8::hasPendingWork() && !m8::flush()) return failure;
     }
     if (mark) { out->out_match_count = cfg.probes; return 0; }
     out->out_match_count = offsets.wide()[rows - 1] + counts.wide()[rows - 1];
@@ -975,6 +1122,9 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
         m8::BatchScope batch;
         if (!run()) return failure;
     }
+    if (out->d_probe_row_ids_out && !outer) m8::markValidRowIds(out->d_probe_row_ids_out, out->out_match_count, cfg.probes);
+    if (!semi && out->d_build_row_ids_out && cfg.kind == TENZZA_JOIN_INNER)
+        m8::markValidRowIds(out->d_build_row_ids_out, out->out_match_count, cfg.builds);
     return 0;
 }
 }
@@ -985,19 +1135,160 @@ extern "C" Word tenzza_sort_abi_version() { return TENZZA_SORT_ABI_VERSION; }
 extern "C" int32_t tenzza_join_chained_probe(const Table *builds, Word stages, const Table *probe,
         const Plan *plans, Result *out, int32_t dev) {
     if (dev || !builds || !stages || stages > 8 || !probe || !plans || !out || probe->row_count > INT32_MAX) return -1;
+    if (plans[stages - 1u].enable_zero_mat_agg_sink) {
+        if (!plans[stages - 1u].chained_agg_plan_or_null || !out->chained_agg_result_or_null) return -1;
+        return m8::evalZeroMatJoinAgg(builds, stages, probe, plans, out,
+                                      plans[stages - 1u].chained_agg_plan_or_null,
+                                      out->chained_agg_result_or_null);
+    }
     if (stages == 1) return join(builds, probe, plans, out, dev, false);
-    Buf multiplicity;
-    if (!multiplicity.alloc(probe->row_count * 8)) return -4;
-    if (probe->row_count) std::fill_n(multiplicity.wide(), probe->row_count, Wide(1));
+    bool isSnowflake = false;
     for (Word idx = 0; idx < stages; ++idx) {
         const auto &plan = plans[idx];
         if (plan.join_kind == TENZZA_JOIN_RIGHT || plan.join_kind == TENZZA_JOIN_FULL ||
             plan.join_kind == TENZZA_JOIN_MARK || (plan.plan_flags & TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT)) return -2;
         if (!plan.keys || plan.num_keys > 16) return -1;
         for (Word slot = 0; slot < plan.num_keys; ++slot)
-            if (plan.keys[slot].probe_col_idx >= probe->num_cols) return -2;
-        int rc = join(builds + idx, probe, &plan, out, dev, false, multiplicity.wide(), idx + 1 == stages);
+            if (plan.keys[slot].probe_col_idx >= probe->num_cols) isSnowflake = true;
+    }
+    if (!isSnowflake) {
+        Buf multiplicity;
+        if (!multiplicity.alloc(probe->row_count * 8)) return -4;
+        if (probe->row_count) std::fill_n(multiplicity.wide(), probe->row_count, Wide(1));
+        for (Word idx = 0; idx < stages; ++idx) {
+            int rc = join(builds + idx, probe, &plans[idx], out, dev, false, multiplicity.wide(), idx + 1 == stages);
+            if (rc) return rc;
+        }
+        return 0;
+    }
+    // Snowflake multi-stage chaining: stage s probes against concatenated [probe, build_0, ..., build_{s-1}].
+    std::vector<TenzzaColumnView> curCols(probe->cols, probe->cols + probe->num_cols);
+    uint64_t curRows = probe->row_count;
+    std::vector<std::unique_ptr<Buf>> ownedBufs;
+    Buf curOrigProbeIds;
+    if (curRows) {
+        if (!curOrigProbeIds.alloc(curRows * 4)) return -4;
+        for (uint64_t r = 0; r < curRows; ++r) static_cast<int32_t *>(curOrigProbeIds.ptr)[r] = int32_t(r);
+    }
+    auto gatherFlatCol = [&](const TenzzaColumnView &src, const int32_t *rids, uint64_t n, uint8_t allowNull, TenzzaColumnView &dst) -> int {
+        dst = {};
+        dst.dtype = src.dtype;
+        dst.storage_kind = TENZZA_STORAGE_FLAT;
+        dst.row_count = n;
+        if (!n) return 0;
+        if (src.dtype == TENZZA_DTYPE_VARCHAR) {
+            auto bOffs = std::make_unique<Buf>(), bLens = std::make_unique<Buf>(), bVal = std::make_unique<Buf>();
+            if (!bOffs->alloc((n + 1) * 4) || !bLens->alloc(n * 4) || !bVal->alloc(((n + 63) / 64) * 8)) return -4;
+            dst.d_offs = bOffs->words();
+            dst.d_lens = bLens->words();
+            dst.d_valid_bits = bVal->wide();
+            int gr = tenzza_prim_gather(&src, rids, n, allowNull, &dst, dev);
+            if (gr) return -3;
+            if (dst.byte_count) {
+                auto bData = std::make_unique<Buf>();
+                if (!bData->alloc(dst.byte_count)) return -4;
+                dst.d_data = bData->ptr;
+                gr = tenzza_prim_gather(&src, rids, n, allowNull, &dst, dev);
+                if (gr) return -3;
+                ownedBufs.push_back(std::move(bData));
+            }
+            ownedBufs.push_back(std::move(bOffs));
+            ownedBufs.push_back(std::move(bLens));
+            ownedBufs.push_back(std::move(bVal));
+            return 0;
+        }
+        static constexpr size_t kW[] = {1,2,4,8,1,2,4,8,4,8,1,0,16};
+        size_t w = (src.dtype <= TENZZA_DTYPE_I128) ? kW[src.dtype] : 0;
+        if (!w) return -2;
+        auto bData = std::make_unique<Buf>(), bVal = std::make_unique<Buf>();
+        if (!bData->alloc(n * w) || !bVal->alloc(((n + 63) / 64) * 8)) return -4;
+        dst.d_data = bData->ptr;
+        dst.d_valid_bits = bVal->wide();
+        int gr = tenzza_prim_gather(&src, rids, n, allowNull, &dst, dev);
+        if (gr) return -3;
+        ownedBufs.push_back(std::move(bData));
+        ownedBufs.push_back(std::move(bVal));
+        return 0;
+    };
+    for (Word idx = 0; idx < stages; ++idx) {
+        Table curTbl{};
+        curTbl.num_cols = Word(curCols.size());
+        curTbl.row_count = curRows;
+        curTbl.cols = curCols.data();
+        const auto &plan = plans[idx];
+        for (Word slot = 0; slot < plan.num_keys; ++slot)
+            if (plan.keys[slot].probe_col_idx >= curTbl.num_cols) return -2;
+        if (idx + 1 == stages) {
+            Buf tmpP, tmpB;
+            uint64_t cap = std::max<uint64_t>(out->capacity_pairs, std::max<uint64_t>(curRows, 64));
+            Result sr = *out;
+            if (!tmpP.alloc(cap * 4) || !tmpB.alloc(cap * 4)) return -4;
+            sr.capacity_pairs = cap;
+            sr.d_probe_row_ids_out = static_cast<int32_t *>(tmpP.ptr);
+            sr.d_build_row_ids_out = static_cast<int32_t *>(tmpB.ptr);
+            int rc = join(builds + idx, &curTbl, &plan, &sr, dev, false);
+            if (rc) return rc;
+            if (m8::hasPendingWork() && !m8::flush()) return -3;
+            out->executed_variant = sr.executed_variant;
+            out->max_chain_len_observed = sr.max_chain_len_observed;
+            out->bloom_pruned_rows = sr.bloom_pruned_rows;
+            out->out_match_count = sr.out_match_count;
+            if (sr.out_match_count > out->capacity_pairs) return -3;
+            const auto *sp = static_cast<const int32_t *>(tmpP.ptr);
+            const auto *sb = static_cast<const int32_t *>(tmpB.ptr);
+            const auto *op = static_cast<const int32_t *>(curOrigProbeIds.ptr);
+            for (uint64_t m = 0; m < sr.out_match_count; ++m) {
+                if (out->d_probe_row_ids_out) out->d_probe_row_ids_out[m] = (sp[m] >= 0 && op) ? op[sp[m]] : -1;
+                if (out->d_build_row_ids_out) out->d_build_row_ids_out[m] = sb[m];
+            }
+            return 0;
+        }
+        uint64_t cap = std::max<uint64_t>(curRows * 2, 1024);
+        Buf mp, mb;
+        Result sr{};
+        int rc = 0;
+        for (;;) {
+            if (!mp.alloc(cap * 4) || !mb.alloc(cap * 4)) return -4;
+            sr = {};
+            sr.capacity_pairs = cap;
+            sr.d_probe_row_ids_out = static_cast<int32_t *>(mp.ptr);
+            sr.d_build_row_ids_out = static_cast<int32_t *>(mb.ptr);
+            rc = join(builds + idx, &curTbl, &plan, &sr, dev, false);
+            if (rc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL && sr.out_match_count > cap) {
+                cap = sr.out_match_count;
+                continue;
+            }
+            break;
+        }
         if (rc) return rc;
+        if (m8::hasPendingWork() && !m8::flush()) return -3;
+        const uint64_t nextRows = sr.out_match_count;
+        const auto *sp = static_cast<const int32_t *>(mp.ptr);
+        const auto *sb = static_cast<const int32_t *>(mb.ptr);
+        Buf nextOrig;
+        if (nextRows) {
+            if (!nextOrig.alloc(nextRows * 4)) return -4;
+            const auto *op = static_cast<const int32_t *>(curOrigProbeIds.ptr);
+            auto *np = static_cast<int32_t *>(nextOrig.ptr);
+            for (uint64_t m = 0; m < nextRows; ++m) np[m] = (sp[m] >= 0 && op) ? op[sp[m]] : -1;
+        }
+        std::vector<TenzzaColumnView> nextCols;
+        nextCols.reserve(curCols.size() + builds[idx].num_cols);
+        for (const auto &cc : curCols) {
+            TenzzaColumnView gc{};
+            int gr = gatherFlatCol(cc, sp, nextRows, 1, gc);
+            if (gr) return gr;
+            nextCols.push_back(gc);
+        }
+        for (Word bc = 0; bc < builds[idx].num_cols; ++bc) {
+            TenzzaColumnView gc{};
+            int gr = gatherFlatCol(builds[idx].cols[bc], sb, nextRows, 1, gc);
+            if (gr) return gr;
+            nextCols.push_back(gc);
+        }
+        curCols = std::move(nextCols);
+        curRows = nextRows;
+        std::swap(curOrigProbeIds.ptr, nextOrig.ptr);
     }
     return 0;
 }
@@ -1018,6 +1309,10 @@ static int bloomKeys(Keys &keys, const Table &table, const TenzzaJoinKeySpec *sp
 extern "C" int32_t tenzza_join_bloom_build(const Table *table, const TenzzaJoinKeySpec *spec,
         Word count, Bloom *out, int32_t dev) {
     if (dev || !table || !spec || !out || !count || count > 16 || table->row_count > INT32_MAX) return -1;
+    if (count <= 4u) {
+        int drc = m8::tryDirectBloomBuild(*table, spec, count, *out);
+        if (drc <= 0) return drc;
+    }
     Keys keys(count);
     Word blocks = std::max(1u, (Word(table->row_count) + 31) / 32);
     Word cfg[] = {count, blocks, 1, 0};
@@ -1032,20 +1327,45 @@ extern "C" int32_t tenzza_join_bloom_build(const Table *table, const TenzzaJoinK
     out->num_blocks = blocks;
     out->build_row_count = table->row_count;
     if (count == 1 && table->row_count && keys.cols[0].dtype <= TENZZA_DTYPE_I64) {
-        Buf bounds;
-        Word lanes = std::min(4096u, Word(table->row_count));
-        Word params[] = {Word(table->row_count), lanes, 8u << Word(keys.cols[0].dtype)};
-        if (!bounds.alloc(16ull * lanes)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
-        if (!dispatch("js_signed_bounds", lanes, {keys.packed.ptr, bounds.ptr}, params, sizeof(params)))
-            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
-        const auto *pairs = static_cast<const int64_t *>(bounds.ptr);
-        out->min_i64 = INT64_MAX;
-        out->max_i64 = INT64_MIN;
-        for (Word lane = 0; lane < lanes; ++lane) {
-            out->min_i64 = std::min(out->min_i64, pairs[2 * lane]);
-            out->max_i64 = std::max(out->max_i64, pairs[2 * lane + 1]);
+        const auto &c0 = keys.cols[0];
+        if (table->row_count <= 65536ull && c0.storage_kind == TENZZA_STORAGE_FLAT && c0.d_data &&
+            !m8::isPtrPending(c0.d_data) && !m8::isPtrPending(c0.d_valid_bits)) {
+            int64_t mn = INT64_MAX, mx = INT64_MIN;
+            const auto *p = static_cast<const uint8_t *>(c0.d_data);
+            const Word n = Word(table->row_count);
+            for (Word r = 0u; r < n; ++r) {
+                if (!jsHostBit(c0.d_valid_bits, r)) continue;
+                int64_t v = 0;
+                switch (c0.dtype) {
+                    case TENZZA_DTYPE_I8: v = reinterpret_cast<const int8_t *>(p)[r]; break;
+                    case TENZZA_DTYPE_I16: { int16_t t; std::memcpy(&t, p + size_t(r) * 2u, 2u); v = t; break; }
+                    case TENZZA_DTYPE_I32: { int32_t t; std::memcpy(&t, p + size_t(r) * 4u, 4u); v = t; break; }
+                    case TENZZA_DTYPE_I64: { std::memcpy(&v, p + size_t(r) * 8u, 8u); break; }
+                    default: break;
+                }
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            out->min_i64 = mn;
+            out->max_i64 = mx;
+            out->has_i64_zonemap = mn <= mx;
+        } else {
+            Buf bounds;
+            Word lanes = std::min(4096u, Word(table->row_count));
+            Word params[] = {Word(table->row_count), lanes, 8u << Word(keys.cols[0].dtype)};
+            if (!bounds.alloc(16ull * lanes)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+            if (!dispatch("js_signed_bounds", lanes, {keys.packed.ptr, bounds.ptr}, params, sizeof(params)))
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            if (m8::hasPendingWork() && !m8::flush()) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            const auto *pairs = static_cast<const int64_t *>(bounds.ptr);
+            out->min_i64 = INT64_MAX;
+            out->max_i64 = INT64_MIN;
+            for (Word lane = 0; lane < lanes; ++lane) {
+                out->min_i64 = std::min(out->min_i64, pairs[2 * lane]);
+                out->max_i64 = std::max(out->max_i64, pairs[2 * lane + 1]);
+            }
+            out->has_i64_zonemap = out->min_i64 <= out->max_i64;
         }
-        out->has_i64_zonemap = out->min_i64 <= out->max_i64;
     }
     std::swap(out->d_bloom_words, words.ptr);
     return 0;
@@ -1060,26 +1380,56 @@ extern "C" int32_t tenzza_join_bloom_destroy(Bloom *handle) {
 
 extern "C" int32_t tenzza_join_bloom_probe_bitmask(const Bloom *handle, const Table *table,
         const TenzzaJoinKeySpec *spec, Word count, const Wide *filter, Wide *mask, Wide *total, int32_t dev) {
-    if (dev || !handle || !handle->d_bloom_words || !handle->num_blocks || handle->num_blocks > UINT32_MAX / 16 ||
-        !table || !spec || !count || count > 16 || table->row_count > INT32_MAX || (table->row_count && !mask)) return -1;
     if (total) *total = 0;
+    if (dev || !handle || !table || !spec || !count || count > 16 || table->row_count > INT32_MAX ||
+        (table->row_count && !mask)) return -1;
+    for (Word k = 0; k < count; ++k) {
+        if (spec[k].collation_is_non_binary) return TENZZA_JOIN_ERR_NON_BINARY_COLLATION;
+        if (spec[k].cmp_op) return -2;
+        if (spec[k].probe_col_idx >= table->num_cols) return -1;
+    }
     Word rows = Word(table->row_count);
     if (!rows) return 0;
+    if (handle->build_row_count == 0ull) {
+        return m8::fillZero(mask, ((rows + 63ull) / 64ull) * 8ull) ? 0 : -6;
+    }
+    if (!handle->d_bloom_words || !handle->num_blocks || handle->num_blocks > UINT32_MAX / 16) return -1;
+    if (count <= 4u) {
+        int drc = m8::tryDirectBloomProbeMask(*handle, *table, spec, count, filter, mask, total);
+        if (drc <= 0) return drc;
+    }
     Keys keys(count);
     Word cfg[] = {count, Word(handle->num_blocks), 0, 0};
     int rc = bloomKeys(keys, *table, spec, false, cfg[3]);
     if (rc) return rc;
     Buf alive, survivors;
     if (!alive.alloc(rows * 8ull) || !survivors.alloc(4)) return -4;
-    *survivors.words() = 0;
-    if (!dispatch("js_bloom", rows, {keys.packed.ptr, keys.chars.ptr, handle->d_bloom_words,
-        filter, alive.ptr, survivors.ptr}, cfg, sizeof(cfg)) ||
-        !dispatch("js_mask", (rows + 63) / 64, {alive.ptr, mask}, &rows, sizeof(rows))) return -6;
-    if (total) *total = *survivors.words();
+    {
+        m8::BatchScope batch;
+        if (!m8::fillZero(survivors.ptr, 4) ||
+            !dispatch("js_bloom", rows, {keys.packed.ptr, keys.chars.ptr, handle->d_bloom_words,
+                filter, alive.ptr, survivors.ptr}, cfg, sizeof(cfg)) ||
+            !dispatch("js_mask", (rows + 63) / 64, {alive.ptr, mask}, &rows, sizeof(rows))) return -6;
+    }
+    if (total) {
+        if (m8::hasPendingWork() && !m8::flush()) return -6;
+        *total = *survivors.words();
+    }
     return 0;
 }
 
 extern "C" int32_t tenzza_join_core_eval(const Table *build, const Table *probe, const Plan *plan, Result *out, int32_t dev) {
+    if (plan) {
+        if (plan->residual_expr_or_null && plan->residual_expr_or_null->collation_is_non_binary) {
+            return TENZZA_JOIN_ERR_NON_BINARY_COLLATION;
+        }
+        if (plan->num_keys > 0u && plan->keys) {
+            for (Word k = 0u; k < plan->num_keys; ++k) {
+                if (plan->keys[k].collation_is_non_binary) return TENZZA_JOIN_ERR_NON_BINARY_COLLATION;
+                if (plan->keys[k].cmp_op != TENZZA_JOIN_CMP_EQ) return TENZZA_JOIN_ERR_UNSUPPORTED;
+            }
+        }
+    }
     return join(build, probe, plan, out, dev, false);
 }
 extern "C" int32_t tenzza_join_spec_eval(const Table *build, const Table *probe, const Plan *plan, Result *out, int32_t dev) {
@@ -1168,6 +1518,7 @@ bool topNPruneStep(const Col *col, Word flags, bool modeRowId, Word inCount, con
         if (!m8::dispatchGroups("topn_split", numBlocks, 256,
                 {dataPtr, validPtr, inIds, betterOut, tieOut, cntBuf.ptr, stBuf.ptr}, &sc, sizeof(sc))) return false;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return false;
     outBetter = cntBuf.words()[0];
     outTies = cntBuf.words()[1];
     return true;
@@ -1211,6 +1562,7 @@ bool topNPruneStrStep(const Col *col, Word flags, Word inCount, const void *inId
                  col->d_dict_valid_bits, inIds, betterOut, tieOut, cntBuf.ptr, stBuf.ptr}, &sc, sizeof(sc)))
             return false;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return false;
     outBetter = cntBuf.words()[0];
     outTies = cntBuf.words()[1];
     return true;
@@ -1242,12 +1594,47 @@ extern "C" int32_t tenzza_sort_multi_key_expr_filtered(const Table *table, const
     }
     const Wide kTotal = plan->has_limit ? std::min(rows, skip + plan->limit_k) : rows;
     auto umaSortRows = [&](std::vector<Word> &rowList, Wide outLimit) -> bool {
+        bool anyPend = filter && m8::isPtrPending(ids.ptr);
         for (Word s = 0; s < plan->num_keys; ++s) {
-            if (keys.cols[s].dtype == TENZZA_DTYPE_I128) return false;
+            const auto &c = keys.cols[s];
+            if (c.dtype == TENZZA_DTYPE_I128) return false;
+            if (!anyPend && (m8::isPtrPending(c.d_data) || m8::isPtrPending(c.d_valid_bits) ||
+                             m8::isPtrPending(c.d_offs) || m8::isPtrPending(c.d_lens) ||
+                             m8::isPtrPending(c.d_dict_codes) || m8::isPtrPending(c.d_dict_valid_bits))) {
+                anyPend = true;
+            }
         }
-        if (m8::hasPendingWork() && !m8::flush()) return false;
-        auto cmpRows = [&](Word a, Word b) -> bool {
-            for (Word s = 0; s < plan->num_keys; ++s) {
+        if (anyPend && !m8::flush()) return false;
+        auto loadOrd = [](const Col &col, Word r) -> Wide {
+            const auto *p = static_cast<const uint8_t *>(col.d_data);
+            switch (col.dtype) {
+                case TENZZA_DTYPE_I8: return Wide(uint8_t(p[r] ^ 0x80u));
+                case TENZZA_DTYPE_I16: { uint16_t v; std::memcpy(&v, p + Wide(r)*2, 2); return Wide(v ^ 0x8000u); }
+                case TENZZA_DTYPE_I32: { uint32_t v; std::memcpy(&v, p + Wide(r)*4, 4); return Wide(v ^ 0x80000000u); }
+                case TENZZA_DTYPE_I64: { uint64_t v; std::memcpy(&v, p + Wide(r)*8, 8); return v ^ 0x8000000000000000ull; }
+                case TENZZA_DTYPE_U8: case TENZZA_DTYPE_BOOL: return p[r];
+                case TENZZA_DTYPE_U16: { uint16_t v; std::memcpy(&v, p + Wide(r)*2, 2); return v; }
+                case TENZZA_DTYPE_U32: { uint32_t v; std::memcpy(&v, p + Wide(r)*4, 4); return v; }
+                case TENZZA_DTYPE_U64: { uint64_t v; std::memcpy(&v, p + Wide(r)*8, 8); return v; }
+                case TENZZA_DTYPE_F32: {
+                    uint32_t u; std::memcpy(&u, p + Wide(r)*4, 4);
+                    uint32_t mag = u & 0x7fffffffu;
+                    if (!mag) return 0x80000000ull;
+                    if (mag > 0x7f800000u) return 0xffffffffull;
+                    return (u & 0x80000000u) ? (0x7fffffffu - mag) : (0x80000000u + mag);
+                }
+                case TENZZA_DTYPE_F64: {
+                    uint64_t u; std::memcpy(&u, p + Wide(r)*8, 8);
+                    uint64_t mag = u & 0x7fffffffffffffffull;
+                    if (!mag) return 0x8000000000000000ull;
+                    if (mag > 0x7ff0000000000000ull) return ~0ull;
+                    return (u & 0x8000000000000000ull) ? (0x7fffffffffffffffull - mag) : (0x8000000000000000ull + mag);
+                }
+                default: return 0ull;
+            }
+        };
+        auto cmpRowsFrom = [&](Word a, Word b, Word startKey) -> bool {
+            for (Word s = startKey; s < plan->num_keys; ++s) {
                 const auto &c = keys.cols[s];
                 const Word fl = plan->keys[s].order_flags;
                 const bool desc = (fl & 1u) != 0u;
@@ -1271,34 +1658,6 @@ extern "C" int32_t tenzza_sort_multi_key_expr_filtered(const Table *table, const
                                                static_cast<const char *>(c.d_data) + bb, mn);
                     if (!diff) diff = (la < lb) ? -1 : (la > lb ? 1 : 0);
                 } else {
-                    auto loadOrd = [](const Col &col, Word r) -> Wide {
-                        const auto *p = static_cast<const uint8_t *>(col.d_data);
-                        switch (col.dtype) {
-                            case TENZZA_DTYPE_I8: return Wide(uint8_t(p[r] ^ 0x80u));
-                            case TENZZA_DTYPE_I16: { uint16_t v; std::memcpy(&v, p + Wide(r)*2, 2); return Wide(v ^ 0x8000u); }
-                            case TENZZA_DTYPE_I32: { uint32_t v; std::memcpy(&v, p + Wide(r)*4, 4); return Wide(v ^ 0x80000000u); }
-                            case TENZZA_DTYPE_I64: { uint64_t v; std::memcpy(&v, p + Wide(r)*8, 8); return v ^ 0x8000000000000000ull; }
-                            case TENZZA_DTYPE_U8: case TENZZA_DTYPE_BOOL: return p[r];
-                            case TENZZA_DTYPE_U16: { uint16_t v; std::memcpy(&v, p + Wide(r)*2, 2); return v; }
-                            case TENZZA_DTYPE_U32: { uint32_t v; std::memcpy(&v, p + Wide(r)*4, 4); return v; }
-                            case TENZZA_DTYPE_U64: { uint64_t v; std::memcpy(&v, p + Wide(r)*8, 8); return v; }
-                            case TENZZA_DTYPE_F32: {
-                                uint32_t u; std::memcpy(&u, p + Wide(r)*4, 4);
-                                uint32_t mag = u & 0x7fffffffu;
-                                if (!mag) return 0x80000000ull;
-                                if (mag > 0x7f800000u) return 0xffffffffull;
-                                return (u & 0x80000000u) ? (0x7fffffffu - mag) : (0x80000000u + mag);
-                            }
-                            case TENZZA_DTYPE_F64: {
-                                uint64_t u; std::memcpy(&u, p + Wide(r)*8, 8);
-                                uint64_t mag = u & 0x7fffffffffffffffull;
-                                if (!mag) return 0x8000000000000000ull;
-                                if (mag > 0x7ff0000000000000ull) return ~0ull;
-                                return (u & 0x8000000000000000ull) ? (0x7fffffffffffffffull - mag) : (0x8000000000000000ull + mag);
-                            }
-                            default: return 0ull;
-                        }
-                    };
                     Wide oa = loadOrd(c, ia), ob = loadOrd(c, ib);
                     diff = (oa < ob) ? -1 : (oa > ob ? 1 : 0);
                 }
@@ -1306,10 +1665,87 @@ extern "C" int32_t tenzza_sort_multi_key_expr_filtered(const Table *table, const
             }
             return a < b;
         };
-        if (outLimit < rowList.size()) {
-            std::partial_sort(rowList.begin(), rowList.begin() + size_t(outLimit), rowList.end(), cmpRows);
+        if (rowList.size() >= 256u) {
+            struct KeyItem { Wide k0, k1; Word r; uint8_t fl; };
+            std::vector<KeyItem> items(rowList.size());
+            const bool hasK1 = plan->num_keys >= 2u;
+            auto extractKey = [&](Word s, Word r, Wide &kv, uint8_t &validBit, uint8_t &exactBit) {
+                const auto &c = keys.cols[s];
+                bool v = jsHostBit(c.d_valid_bits, r);
+                Word idx = r;
+                if (c.dtype == TENZZA_DTYPE_VARCHAR && c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT && v) {
+                    idx = c.d_dict_codes[r];
+                    if (idx == 0xffffffffu || !jsHostBit(c.d_dict_valid_bits, idx)) v = false;
+                }
+                validBit = v ? 1u : 0u;
+                exactBit = 0u;
+                kv = 0ull;
+                if (!v) return;
+                if (c.dtype == TENZZA_DTYPE_VARCHAR) {
+                    Word b = c.d_offs[idx];
+                    Word l = c.d_lens ? c.d_lens[idx] : (c.d_offs[idx + 1] - b);
+                    if (l >= 8u) {
+                        uint64_t raw = 0;
+                        std::memcpy(&raw, static_cast<const char *>(c.d_data) + b, 8u);
+                        kv = __builtin_bswap64(raw);
+                        exactBit = 1u;
+                    }
+                } else {
+                    kv = loadOrd(c, idx);
+                    exactBit = 1u;
+                }
+            };
+            for (size_t i = 0; i < rowList.size(); ++i) {
+                Word r = rowList[i];
+                uint8_t v0 = 0, e0 = 0, v1 = 0, e1 = 0;
+                Wide k0 = 0, k1 = 0;
+                extractKey(0u, r, k0, v0, e0);
+                if (hasK1) extractKey(1u, r, k1, v1, e1);
+                items[i] = {k0, k1, r, uint8_t(v0 | (e0 << 1u) | (v1 << 2u) | (e1 << 3u))};
+            }
+            const bool d0 = (plan->keys[0].order_flags & 1u) != 0u;
+            const bool nl0 = (plan->keys[0].order_flags & 2u) != 0u;
+            const bool str0 = keys.cols[0].dtype == TENZZA_DTYPE_VARCHAR;
+            const bool d1 = hasK1 && ((plan->keys[1].order_flags & 1u) != 0u);
+            const bool nl1 = hasK1 && ((plan->keys[1].order_flags & 2u) != 0u);
+            const bool str1 = hasK1 && (keys.cols[1].dtype == TENZZA_DTYPE_VARCHAR);
+            auto cmpItem = [&](const KeyItem &a, const KeyItem &b) -> bool {
+                uint8_t va = a.fl & 1u, vb = b.fl & 1u;
+                if (va != vb) return nl0 ? (va && !vb) : (!va && vb);
+                if (va) {
+                    if ((a.fl & 2u) && (b.fl & 2u)) {
+                        if (a.k0 != b.k0) return d0 ? (a.k0 > b.k0) : (a.k0 < b.k0);
+                        if (str0) return cmpRowsFrom(a.r, b.r, 0u);
+                    } else {
+                        return cmpRowsFrom(a.r, b.r, 0u);
+                    }
+                }
+                if (!hasK1) return a.r < b.r;
+                uint8_t va1 = (a.fl >> 2u) & 1u, vb1 = (b.fl >> 2u) & 1u;
+                if (va1 != vb1) return nl1 ? (va1 && !vb1) : (!va1 && vb1);
+                if (va1) {
+                    if ((a.fl & 8u) && (b.fl & 8u)) {
+                        if (a.k1 != b.k1) return d1 ? (a.k1 > b.k1) : (a.k1 < b.k1);
+                        if (str1) return cmpRowsFrom(a.r, b.r, 1u);
+                    } else {
+                        return cmpRowsFrom(a.r, b.r, 1u);
+                    }
+                }
+                return plan->num_keys > 2u ? cmpRowsFrom(a.r, b.r, 2u) : (a.r < b.r);
+            };
+            if (outLimit < items.size()) {
+                std::partial_sort(items.begin(), items.begin() + size_t(outLimit), items.end(), cmpItem);
+            } else {
+                std::sort(items.begin(), items.end(), cmpItem);
+            }
+            for (size_t i = 0; i < outLimit; ++i) rowList[i] = items[i].r;
         } else {
-            std::sort(rowList.begin(), rowList.end(), cmpRows);
+            auto cmpRows = [&](Word a, Word b) -> bool { return cmpRowsFrom(a, b, 0u); };
+            if (outLimit < rowList.size()) {
+                std::partial_sort(rowList.begin(), rowList.begin() + size_t(outLimit), rowList.end(), cmpRows);
+            } else {
+                std::sort(rowList.begin(), rowList.end(), cmpRows);
+            }
         }
         return true;
     };
@@ -1319,87 +1755,6 @@ extern "C" int32_t tenzza_sort_multi_key_expr_filtered(const Table *table, const
         else for (Word i = 0; i < Word(rows); ++i) rowList[i] = i;
         Wide outN = plan->has_limit ? std::min(plan->limit_k, rows - skip) : rows;
         if (umaSortRows(rowList, plan->has_limit ? (skip + outN) : rows)) {
-            *count = outN;
-            if (outN) std::memcpy(output, rowList.data() + skip, size_t(outN) * 4u);
-            return 0;
-        }
-    }
-    if (false) {
-        bool allSupported = true;
-        for (Word s = 0; s < plan->num_keys; ++s) {
-            if (keys.cols[s].dtype == TENZZA_DTYPE_I128) { allSupported = false; break; }
-        }
-        if (allSupported) {
-            if (m8::hasPendingWork() && !m8::flush()) return -5;
-            std::vector<Word> rowList(static_cast<size_t>(rows));
-            if (filter) std::memcpy(rowList.data(), ids.words(), size_t(rows) * 4u);
-            else for (Word i = 0; i < Word(rows); ++i) rowList[i] = i;
-            auto cmpRows = [&](Word a, Word b) -> bool {
-                for (Word s = 0; s < plan->num_keys; ++s) {
-                    const auto &c = keys.cols[s];
-                    const Word fl = plan->keys[s].order_flags;
-                    const bool desc = (fl & 1u) != 0u;
-                    const bool nullsLast = (fl & 2u) != 0u;
-                    bool va = jsHostBit(c.d_valid_bits, a);
-                    bool vb = jsHostBit(c.d_valid_bits, b);
-                    Word ia = a, ib = b;
-                    if (c.dtype == TENZZA_DTYPE_VARCHAR && c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
-                        if (va) { ia = c.d_dict_codes[a]; if (ia == 0xffffffffu || !jsHostBit(c.d_dict_valid_bits, ia)) va = false; }
-                        if (vb) { ib = c.d_dict_codes[b]; if (ib == 0xffffffffu || !jsHostBit(c.d_dict_valid_bits, ib)) vb = false; }
-                    }
-                    if (va != vb) return nullsLast ? (va && !vb) : (!va && vb);
-                    if (!va) continue;
-                    int diff = 0;
-                    if (c.dtype == TENZZA_DTYPE_VARCHAR) {
-                        Word ba = c.d_offs[ia], bb = c.d_offs[ib];
-                        Word la = c.d_lens ? c.d_lens[ia] : (c.d_offs[ia + 1] - ba);
-                        Word lb = c.d_lens ? c.d_lens[ib] : (c.d_offs[ib + 1] - bb);
-                        Word mn = std::min(la, lb);
-                        if (mn) diff = std::memcmp(static_cast<const char *>(c.d_data) + ba,
-                                                   static_cast<const char *>(c.d_data) + bb, mn);
-                        if (!diff) diff = (la < lb) ? -1 : (la > lb ? 1 : 0);
-                    } else {
-                        auto loadOrd = [](const Col &col, Word r) -> Wide {
-                            const auto *p = static_cast<const uint8_t *>(col.d_data);
-                            switch (col.dtype) {
-                                case TENZZA_DTYPE_I8: return Wide(uint8_t(p[r] ^ 0x80u));
-                                case TENZZA_DTYPE_I16: { uint16_t v; std::memcpy(&v, p + Wide(r)*2, 2); return Wide(v ^ 0x8000u); }
-                                case TENZZA_DTYPE_I32: { uint32_t v; std::memcpy(&v, p + Wide(r)*4, 4); return Wide(v ^ 0x80000000u); }
-                                case TENZZA_DTYPE_I64: { uint64_t v; std::memcpy(&v, p + Wide(r)*8, 8); return v ^ 0x8000000000000000ull; }
-                                case TENZZA_DTYPE_U8: case TENZZA_DTYPE_BOOL: return p[r];
-                                case TENZZA_DTYPE_U16: { uint16_t v; std::memcpy(&v, p + Wide(r)*2, 2); return v; }
-                                case TENZZA_DTYPE_U32: { uint32_t v; std::memcpy(&v, p + Wide(r)*4, 4); return v; }
-                                case TENZZA_DTYPE_U64: { uint64_t v; std::memcpy(&v, p + Wide(r)*8, 8); return v; }
-                                case TENZZA_DTYPE_F32: {
-                                    uint32_t u; std::memcpy(&u, p + Wide(r)*4, 4);
-                                    uint32_t mag = u & 0x7fffffffu;
-                                    if (!mag) return 0x80000000ull;
-                                    if (mag > 0x7f800000u) return 0xffffffffull;
-                                    return (u & 0x80000000u) ? (0x7fffffffu - mag) : (0x80000000u + mag);
-                                }
-                                case TENZZA_DTYPE_F64: {
-                                    uint64_t u; std::memcpy(&u, p + Wide(r)*8, 8);
-                                    uint64_t mag = u & 0x7fffffffffffffffull;
-                                    if (!mag) return 0x8000000000000000ull;
-                                    if (mag > 0x7ff0000000000000ull) return ~0ull;
-                                    return (u & 0x8000000000000000ull) ? (0x7fffffffffffffffull - mag) : (0x8000000000000000ull + mag);
-                                }
-                                default: return 0ull;
-                            }
-                        };
-                        Wide oa = loadOrd(c, ia), ob = loadOrd(c, ib);
-                        diff = (oa < ob) ? -1 : (oa > ob ? 1 : 0);
-                    }
-                    if (diff != 0) return desc ? (diff > 0) : (diff < 0);
-                }
-                return a < b;
-            };
-            Wide outN = plan->has_limit ? std::min(plan->limit_k, rows - skip) : rows;
-            if (plan->has_limit && skip + outN < rows) {
-                std::partial_sort(rowList.begin(), rowList.begin() + size_t(skip + outN), rowList.end(), cmpRows);
-            } else {
-                std::sort(rowList.begin(), rowList.end(), cmpRows);
-            }
             *count = outN;
             if (outN) std::memcpy(output, rowList.data() + skip, size_t(outN) * 4u);
             return 0;
@@ -1533,6 +1888,7 @@ extern "C" int32_t tenzza_sort_multi_key_expr_filtered(const Table *table, const
                     rc = subKeys.sort(subOrder, candCount, plan->num_keys, plan->keys, TENZZA_SORT_ERR_KERNEL_LAUNCH);
                     if (rc) return rc;
                 }
+                if (m8::hasPendingWork() && !m8::flush()) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                 // Map subOrder back to original row IDs, preserving stable tiebreak on original row ID!
                 // Wait: subKeys.sort broke ties by subOrder index [0..candCount-1], so pre-sorting candIds ascending
                 // ensures subOrder tiebreak == original row_id tiebreak!
@@ -1554,6 +1910,7 @@ extern "C" int32_t tenzza_sort_multi_key_expr_filtered(const Table *table, const
         rc = keys.sort(ids, Word(rows), plan->num_keys, plan->keys, TENZZA_SORT_ERR_KERNEL_LAUNCH);
         if (rc) return rc;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
     *count = plan->has_limit ? std::min(plan->limit_k, rows - skip) : rows;
     std::memcpy(output, ids.words() + skip, *count * 4);
     return 0;
@@ -1579,15 +1936,4 @@ extern "C" int32_t tenzza_sort_tiny_alu_topn(const Table *input_table,
                                                h_out_count, device_id);
 }
 
-extern "C" int32_t tenzza_join_partitioned_zeromat_eval(const Table *build_table,
-                                                        const Table *probe_table,
-                                                        const Plan *join_plan,
-                                                        const TenzzaAggPlanDesc *agg_plan,
-                                                        TenzzaAggResultDesc *agg_result_inout,
-                                                        int32_t device_id) {
-    if (device_id || !build_table || !probe_table || !join_plan || !agg_plan || !agg_result_inout) {
-        return TENZZA_JOIN_ERR_INVALID_ARG;
-    }
-    // Cleanly signal caller (ops_join_agg.cpp) to run general hash join + Metal 4 agg.
-    return TENZZA_JOIN_ERR_UNSUPPORTED;
-}
+

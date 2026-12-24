@@ -4,7 +4,9 @@
 #include "tenzza_setop_api.h"
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <utility>
+#include <vector>
 
 namespace {
 struct Temp {
@@ -69,6 +71,7 @@ int tryFastUnion(const TenzzaTableDesc &lhs, const TenzzaTableDesc &rhs, TenzzaS
         if (!m8::dispatchGroups("set_union_fast", numBlocks, 256, {htRep.data, ovf.data}, &cfg, sizeof(cfg)) ||
             !m8::dispatch("set_union_compact", 4096u, {htRep.data, ovf.data, sel.data, outCnt.data})) return -6;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return -6;
     if (*static_cast<uint32_t *>(ovf.data)) return 1;
     uint32_t n = *static_cast<uint32_t *>(outCnt.data);
     result.out_row_count = n;
@@ -81,14 +84,136 @@ int tryFastUnion(const TenzzaTableDesc &lhs, const TenzzaTableDesc &rhs, TenzzaS
 }
 }
 
+
+struct SetHashCfg {
+    SetUnionParams base;
+    uint32_t htMask;
+    uint32_t mode;
+    uint32_t buildOff;
+    uint32_t buildCnt;
+    uint32_t probeOff;
+    uint32_t probeCnt;
+};
+
+int tryFastHashSetOp(const TenzzaTableDesc &lhs, const TenzzaTableDesc &rhs,
+                     int32_t setopKind, TenzzaSetOpResult &result) {
+    if (setopKind != TENZZA_SETOP_INTERSECT && setopKind != TENZZA_SETOP_EXCEPT &&
+        setopKind != TENZZA_SETOP_UNION) return 1;
+    if (lhs.num_cols < 1u || lhs.num_cols > 4u) return 1;
+    const uint64_t total64 = lhs.row_count + rhs.row_count;
+    if (total64 == 0ull || total64 > (1ull << 22)) return 1;
+    if (setopKind == TENZZA_SETOP_INTERSECT && (lhs.row_count == 0ull || rhs.row_count == 0ull)) {
+        result.out_row_count = 0ull;
+        return 0;
+    }
+    if (setopKind == TENZZA_SETOP_EXCEPT && lhs.row_count == 0ull) {
+        result.out_row_count = 0ull;
+        return 0;
+    }
+    SetHashCfg cfg{};
+    cfg.base.leftRows = uint32_t(lhs.row_count);
+    cfg.base.totalRows = uint32_t(total64);
+    cfg.base.numCols = lhs.num_cols;
+    for (uint32_t c = 0u; c < lhs.num_cols; ++c) {
+        if (lhs.cols[c].dtype != rhs.cols[c].dtype) return -1;
+        cfg.base.cols[c].dtype = uint32_t(lhs.cols[c].dtype);
+        if (!resolveCol(lhs.cols[c], lhs.row_count, cfg.base.cols[c].lData, cfg.base.cols[c].lValid,
+                        cfg.base.cols[c].lOffs, cfg.base.cols[c].lLens) ||
+            !resolveCol(rhs.cols[c], rhs.row_count, cfg.base.cols[c].rData, cfg.base.cols[c].rValid,
+                        cfg.base.cols[c].rOffs, cfg.base.cols[c].rLens)) return 1;
+    }
+    if (setopKind == TENZZA_SETOP_INTERSECT) {
+        cfg.mode = 1u;
+        if (lhs.row_count <= rhs.row_count) {
+            cfg.buildOff = 0u; cfg.buildCnt = uint32_t(lhs.row_count);
+            cfg.probeOff = uint32_t(lhs.row_count); cfg.probeCnt = uint32_t(rhs.row_count);
+        } else {
+            cfg.buildOff = uint32_t(lhs.row_count); cfg.buildCnt = uint32_t(rhs.row_count);
+            cfg.probeOff = 0u; cfg.probeCnt = uint32_t(lhs.row_count);
+        }
+    } else if (setopKind == TENZZA_SETOP_EXCEPT) {
+        cfg.mode = 2u;
+        cfg.buildOff = 0u; cfg.buildCnt = uint32_t(lhs.row_count);
+        cfg.probeOff = uint32_t(lhs.row_count); cfg.probeCnt = uint32_t(rhs.row_count);
+    } else {
+        cfg.mode = 0u;
+        cfg.buildOff = 0u; cfg.buildCnt = uint32_t(total64);
+        cfg.probeOff = 0u; cfg.probeCnt = 0u;
+    }
+    uint64_t htCap = std::clamp<uint64_t>(std::bit_ceil(std::max<uint64_t>(16ull, uint64_t(cfg.buildCnt) * 2ull)),
+                                          64ull, 1ull << 24);
+    cfg.htMask = uint32_t(htCap - 1ull);
+    Temp htRep(size_t(htCap) * 4u), htTag(size_t(htCap) * 4u),
+         htHit(cfg.mode != 0u ? size_t(htCap) * 4u : 4u),
+         ovf(4u), sel(size_t(cfg.buildCnt) * 4u), outCnt(4u);
+    if (!htRep.data || !htTag.data || !htHit.data || !ovf.data || !sel.data || !outCnt.data) return -5;
+    {
+        m8::BatchScope batch;
+        if (!m8::fillZero(htRep.data, size_t(htCap) * 4u) ||
+            !m8::fillZero(htTag.data, size_t(htCap) * 4u) ||
+            (cfg.mode != 0u && !m8::fillZero(htHit.data, size_t(htCap) * 4u)) ||
+            !m8::fillZero(ovf.data, 4u) || !m8::fillZero(outCnt.data, 4u)) return -6;
+        if (!m8::dispatch("set_hash_build", cfg.buildCnt, {htRep.data, htTag.data, ovf.data},
+                          &cfg, sizeof(cfg))) return -6;
+        if (cfg.probeCnt > 0u &&
+            !m8::dispatch("set_hash_probe", cfg.probeCnt, {htRep.data, htTag.data, htHit.data, ovf.data},
+                          &cfg, sizeof(cfg))) return -6;
+        if (!m8::dispatch("set_hash_compact", htCap, {htRep.data, htHit.data, ovf.data, sel.data, outCnt.data},
+                          &cfg, sizeof(cfg))) return -6;
+    }
+    if (m8::hasPendingWork() && !m8::flush()) return -6;
+    if (*static_cast<uint32_t *>(ovf.data)) return 1;
+    uint32_t n = *static_cast<uint32_t *>(outCnt.data);
+    result.out_row_count = n;
+    if (!n) return 0;
+    if (result.capacity_rows < n) return -7;
+    if (!result.d_out_side || !result.d_out_row_ids) return -1;
+    uint32_t emitCfg[] = {uint32_t(total64), uint32_t(lhs.row_count), 0u};
+    return m8::dispatch("set_emit", n, {sel.data, result.d_out_side, result.d_out_row_ids},
+                        emitCfg, sizeof(emitCfg)) ? 0 : -6;
+}
+
 namespace m8 {
-int orderGroups(const TenzzaTableDesc &left, const TenzzaTableDesc *right,
+int orderGroups(const TenzzaTableDesc &leftIn, const TenzzaTableDesc *rightIn,
                 uint32_t partitions, uint32_t orders, const uint32_t *partitionCols,
                 const uint32_t *orderCols, const uint32_t *flags, void *ids, void *heads) {
-    const uint32_t count = left.row_count + (right ? right->row_count : 0);
+    std::vector<std::shared_ptr<void>> pins;
+    std::vector<TenzzaColumnView> leftCols, rightCols;
+    TenzzaTableDesc left = leftIn;
+    TenzzaTableDesc rightCopy{};
+    const TenzzaTableDesc *right = rightIn;
     const auto slots = partitions + orders;
-    if (!slots && count <= 8192u) {
-        if (m8::hasPendingWork() && !m8::flush()) return -6;
+    auto pinTableCols = [&](const TenzzaTableDesc &src, std::vector<TenzzaColumnView> &dstVec,
+                            TenzzaTableDesc &dstTbl) -> int {
+        dstVec.assign(src.cols, src.cols + src.num_cols);
+        for (uint32_t s = 0; s < slots; ++s) {
+            uint32_t idx = s < partitions ? partitionCols[s] : orderCols[s - partitions];
+            if (idx >= src.num_cols) return -1;
+            auto &c = dstVec[idx];
+            if (c.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && !c.d_indexed_row_ids) {
+                auto p = m8::pinFixed(c);
+                if (!p) return -2;
+                pins.push_back(std::move(p));
+            }
+        }
+        dstTbl.cols = dstVec.empty() ? nullptr : dstVec.data();
+        return 0;
+    };
+    if (slots) {
+        if (leftIn.num_cols && leftIn.cols) {
+            int prc = pinTableCols(leftIn, leftCols, left);
+            if (prc) return prc;
+        }
+        if (rightIn && rightIn->num_cols && rightIn->cols) {
+            rightCopy = *rightIn;
+            int prc = pinTableCols(*rightIn, rightCols, rightCopy);
+            if (prc) return prc;
+            right = &rightCopy;
+        }
+    }
+    const uint32_t count = left.row_count + (right ? right->row_count : 0);
+    if (!slots && count <= 8192u && !m8::shaderValidationEnabled()) {
+        if (!m8::flushIfAnyPending({ids, heads})) return -6;
         auto *idOut = static_cast<uint32_t *>(ids);
         for (uint32_t i = 0; i < count; ++i) idOut[i] = i;
         std::memset(heads, 0, count);
@@ -106,8 +231,15 @@ int orderGroups(const TenzzaTableDesc &left, const TenzzaTableDesc *right,
                 break;
             }
         }
-        if (allFlatSmall) {
-            if (m8::hasPendingWork() && !m8::flush()) return -6;
+        if (allFlatSmall && !m8::shaderValidationEnabled()) {
+            bool anyPend = m8::isPtrPending(ids) || m8::isPtrPending(heads);
+            for (uint32_t s = 0; s < slots && !anyPend; ++s) {
+                uint32_t idx = s < partitions ? partitionCols[s] : orderCols[s - partitions];
+                const auto &c = left.cols[idx];
+                if (m8::isPtrPending(c.d_data) || m8::isPtrPending(c.d_valid_bits) ||
+                    m8::isPtrPending(c.d_offs) || m8::isPtrPending(c.d_lens)) anyPend = true;
+            }
+            if (anyPend && !m8::flush()) return -6;
             auto *idOut = static_cast<uint32_t *>(ids);
             for (uint32_t i = 0; i < count; ++i) idOut[i] = i;
             auto hostBit = [](const uint64_t *bits, uint32_t r) -> bool {
@@ -210,7 +342,7 @@ int orderGroups(const TenzzaTableDesc &left, const TenzzaTableDesc *right,
         Temp chars(text ? first.byte_count + extra : 0);
         if (text && (first.byte_count || extra) && !chars.data) return -5;
         bool hasValid = false;
-        for (auto table : {&left, right}) {
+        for (const TenzzaTableDesc *table : {static_cast<const TenzzaTableDesc *>(&left), right}) {
             if (!table || !table->row_count) continue;
             const auto &col = table->cols[index];
             if (col.dtype != first.dtype || col.row_count < table->row_count) return -1;
@@ -248,7 +380,7 @@ int orderGroups(const TenzzaTableDesc &left, const TenzzaTableDesc *right,
                 src.dtype = dst.dtype = useU32 ? TENZZA_DTYPE_U32 : TENZZA_DTYPE_U64;
                 src.row_count = dst.row_count = count;
                 src.d_data = digits.data;
-                dst.d_data = sorted.data;
+                dst.d_data = nullptr;
                 if (!dispatch(useU32 ? "js_digit_u32" : "js_digit", count, {keys.data, current, digits.data},
                               cfg, sizeof(cfg)) ||
                     tenzza_prim_radix_sort(&src, static_cast<const uint32_t *>(current),
@@ -282,7 +414,27 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs, const TenzzaTab
         int fastRc = tryFastUnion(*lhs, *rhs, *result);
         if (fastRc <= 0) return fastRc;
     }
+    if (spec->setop_kind == TENZZA_SETOP_INTERSECT || spec->setop_kind == TENZZA_SETOP_EXCEPT ||
+        spec->setop_kind == TENZZA_SETOP_UNION) {
+        int fastRc = tryFastHashSetOp(*lhs, *rhs, spec->setop_kind, *result);
+        if (fastRc <= 0) return fastRc;
+    }
     const bool concat = spec->setop_kind == TENZZA_SETOP_UNION_ALL;
+    if (concat && count <= 32768u && !m8::shaderValidationEnabled()) {
+        if (result->capacity_rows < count) return -7;
+        if (!result->d_out_side || !result->d_out_row_ids) return -1;
+        if (!m8::flushIfAnyPending({result->d_out_side, result->d_out_row_ids})) return -6;
+        const uint32_t lN = uint32_t(lhs->row_count);
+        for (uint32_t i = 0; i < lN; ++i) {
+            result->d_out_side[i] = 0u;
+            result->d_out_row_ids[i] = i;
+        }
+        for (uint32_t i = lN; i < count; ++i) {
+            result->d_out_side[i] = 1u;
+            result->d_out_row_ids[i] = i - lN;
+        }
+        return 0;
+    }
     Temp selected(concat ? 0 : size_t(count) * 4);
     uint32_t config[] = {count, uint32_t(lhs->row_count), uint32_t(spec->setop_kind)};
     if (!concat) {
@@ -297,9 +449,23 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs, const TenzzaTab
         if (tenzza_prim_select_nonzero(static_cast<uint8_t *>(keep.data), nullptr, count,
             static_cast<uint32_t *>(selected.data), &result->out_row_count, 0)) return -6;
     }
+    if (!concat && m8::hasPendingWork() && !m8::flush()) return -6;
     if (!result->out_row_count) return 0;
     if (result->capacity_rows < result->out_row_count) return -7;
     if (!result->d_out_side || !result->d_out_row_ids) return -1;
+    if (concat && count <= 16384u && !m8::shaderValidationEnabled() &&
+        !m8::isPtrPending(result->d_out_side) && !m8::isPtrPending(result->d_out_row_ids)) {
+        const uint32_t lRows = uint32_t(lhs->row_count);
+        for (uint32_t i = 0u; i < lRows; ++i) {
+            result->d_out_side[i] = 0u;
+            result->d_out_row_ids[i] = i;
+        }
+        for (uint32_t i = lRows; i < count; ++i) {
+            result->d_out_side[i] = 1u;
+            result->d_out_row_ids[i] = i - lRows;
+        }
+        return 0;
+    }
     return m8::dispatch("set_emit", result->out_row_count, {selected.data, result->d_out_side,
                         result->d_out_row_ids}, config, sizeof(config)) ? 0 : -6;
 }

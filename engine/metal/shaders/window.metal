@@ -220,3 +220,260 @@ kernel void win_compact(device const ulong *ranks [[buffer(0)]], device const ui
                         uint row [[thread_position_in_grid]]) {
     win_write(out, row, width, ranks[ids[row]], 0);
 }
+
+// ============================================================================
+// Hash-Partitioned L2-Resident Window Ranking (ROW_NUMBER / RANK / DENSE_RANK)
+// Eliminates full 64-bit multi-pass radix sorting on high-cardinality PARTITION BY!
+// ============================================================================
+struct WinPartCfg {
+    ulong pData, pValid;
+    ulong oData, oValid;
+    uint rows;
+    uint pDtype;
+    uint oDtype;
+    uint hasOrder;
+    uint orderFlags;     // bit0=DESC, bit1=NULLS_LAST
+    uint winFunc;        // 0=ROW_NUMBER, 1=RANK, 2=DENSE_RANK
+    uint numParts;       // 256
+    uint numHistBlocks;  // <= 256
+    uint htCap;          // 16384 per worker (64 KB L2!)
+    uint numWorkers;     // 20
+    uint pad0, pad1;
+};
+
+struct WinPartTuple {
+    ulong pKey;
+    ulong oKey;
+    uint rowId;
+    uint flags; // bit0=pNull, bit1=oNull
+};
+
+inline bool winBit(ulong addr, uint row) {
+    if (addr == 0ul) return true;
+    device const ulong *bits = (device const ulong *)addr;
+    return ((bits[row >> 6u] >> (row & 63u)) & 1ul) != 0ul;
+}
+
+inline ulong winMix64(ulong x) {
+    x ^= x >> 30u;
+    x *= 0xbf58476d1ce4e5b9ul;
+    x ^= x >> 27u;
+    x *= 0x94d049bb133111ebul;
+    x ^= x >> 31u;
+    return x;
+}
+
+inline ulong winLoadScalarRaw(ulong addr, uint dtype, uint row) {
+    device const uchar *p = (device const uchar *)addr;
+    switch (dtype) {
+        case 0u: return as_type<ulong>(long(((device const char *)p)[row]));
+        case 1u: return as_type<ulong>(long(((device const short *)p)[row]));
+        case 2u: return as_type<ulong>(long(((device const int *)p)[row]));
+        case 3u: return ((device const ulong *)p)[row];
+        case 4u: case 10u: return ulong(p[row]);
+        case 5u: return ulong(((device const ushort *)p)[row]);
+        case 6u: return ulong(((device const uint *)p)[row]);
+        case 7u: return ((device const ulong *)p)[row];
+        case 8u: return ulong(((device const uint *)p)[row]);
+        case 9u: return ((device const ulong *)p)[row];
+        default: return 0ul;
+    }
+}
+
+inline ulong winToOrderKey64(uint dtype, ulong raw) {
+    switch (dtype) {
+        case 0u: case 1u: case 2u: case 3u: return raw ^ 0x8000000000000000ul;
+        case 4u: case 5u: case 6u: case 7u: case 10u: return raw;
+        case 8u: {
+            uint u = uint(raw);
+            uint mag = u & 0x7FFFFFFFu;
+            if (mag == 0u) return 0x80000000ul;
+            if (mag > 0x7F800000u) return 0xFFFFFFFFul;
+            return ulong((u & 0x80000000u) ? (0x7FFFFFFFu - mag) : (0x80000000u + mag));
+        }
+        case 9u: {
+            ulong mag = raw & 0x7FFFFFFFFFFFFFFFul;
+            if (mag == 0ul) return 0x8000000000000000ul;
+            if (mag > 0x7FF0000000000000ul) return 0xFFFFFFFFFFFFFFFFul;
+            return (raw & 0x8000000000000000ul) ? (0x7FFFFFFFFFFFFFFFul - mag) : (0x8000000000000000ul + mag);
+        }
+        default: return raw;
+    }
+}
+
+inline ulong winPartHash(ulong pKey, bool pNull) {
+    return pNull ? 0x517cc1b727220a95ul : winMix64(pKey);
+}
+
+kernel void win_part_hist(device uint *blockHist [[buffer(0)]],
+                          constant WinPartCfg &cfg [[buffer(1)]],
+                          uint bid [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint sHist[256];
+    atomic_store_explicit(&sHist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint stride = cfg.numHistBlocks * 256u;
+    for (uint row = bid * 256u + tid; row < cfg.rows; row += stride) {
+        bool pNull = !winBit(cfg.pValid, row);
+        ulong pKey = pNull ? 0ul : winLoadScalarRaw(cfg.pData, cfg.pDtype, row);
+        uint part = uint(winPartHash(pKey, pNull) >> 56u);
+        atomic_fetch_add_explicit(&sHist[part], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    blockHist[ulong(bid) * 256u + tid] = atomic_load_explicit(&sHist[tid], memory_order_relaxed);
+}
+
+kernel void win_part_prefix(device const uint *blockHist [[buffer(0)]],
+                            device uint *blockOff [[buffer(1)]],
+                            device uint *partOff [[buffer(2)]],
+                            constant WinPartCfg &cfg [[buffer(3)]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint sCnt[256];
+    threadgroup uint sBase[256];
+    const uint B = cfg.numHistBlocks;
+    uint acc = 0u;
+    for (uint b = 0u; b < B; ++b) {
+        uint idx = b * 256u + tid;
+        blockOff[idx] = acc;
+        acc += blockHist[idx];
+    }
+    sCnt[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint run = 0u;
+        for (uint p = 0u; p < 256u; ++p) {
+            sBase[p] = run;
+            partOff[p] = run;
+            run += sCnt[p];
+        }
+        partOff[256u] = run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sBase[tid];
+    for (uint b = 0u; b < B; ++b) {
+        blockOff[b * 256u + tid] += base;
+    }
+}
+
+kernel void win_part_scatter(device const uint *blockOff [[buffer(0)]],
+                             device WinPartTuple *tuples [[buffer(1)]],
+                             constant WinPartCfg &cfg [[buffer(2)]],
+                             uint bid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint sOff[256];
+    atomic_store_explicit(&sOff[tid], blockOff[ulong(bid) * 256u + tid], memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint stride = cfg.numHistBlocks * 256u;
+    const bool desc = (cfg.orderFlags & 1u) != 0u;
+    for (uint row = bid * 256u + tid; row < cfg.rows; row += stride) {
+        bool pNull = !winBit(cfg.pValid, row);
+        ulong pKey = pNull ? 0ul : winLoadScalarRaw(cfg.pData, cfg.pDtype, row);
+        bool oNull = false;
+        ulong oKey = 0ul;
+        if (cfg.hasOrder) {
+            oNull = !winBit(cfg.oValid, row);
+            if (!oNull) {
+                oKey = winToOrderKey64(cfg.oDtype, winLoadScalarRaw(cfg.oData, cfg.oDtype, row));
+                if (desc) oKey = ~oKey;
+            }
+        }
+        uint part = uint(winPartHash(pKey, pNull) >> 56u);
+        uint dst = atomic_fetch_add_explicit(&sOff[part], 1u, memory_order_relaxed);
+        WinPartTuple t;
+        t.pKey = pKey;
+        t.oKey = oKey;
+        t.rowId = row;
+        t.flags = (pNull ? 1u : 0u) | (oNull ? 2u : 0u);
+        tuples[dst] = t;
+    }
+}
+
+inline int winPartCmpOrder(WinPartTuple a, WinPartTuple b, bool nullsLast) {
+    bool an = (a.flags & 2u) != 0u;
+    bool bn = (b.flags & 2u) != 0u;
+    if (an != bn) {
+        if (nullsLast) return an ? 1 : -1;
+        return an ? -1 : 1;
+    }
+    if (an) return 0;
+    if (a.oKey != b.oKey) return (a.oKey < b.oKey) ? -1 : 1;
+    return 0;
+}
+
+kernel void win_part_rank(device const uint *partOff [[buffer(0)]],
+                          device const WinPartTuple *tuples [[buffer(1)]],
+                          device atomic_uint *heads [[buffer(2)]],
+                          device uint *links [[buffer(3)]],
+                          device atomic_uint *nextPart [[buffer(4)]],
+                          device atomic_uint *overflow [[buffer(5)]],
+                          device ulong *outVals [[buffer(6)]],
+                          constant WinPartCfg &cfg [[buffer(7)]],
+                          uint bid [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint sPart;
+    const uint htCap = cfg.htCap;
+    const uint htMask = htCap - 1u;
+    device atomic_uint *wHeads = heads + ulong(bid) * htCap;
+    const bool nullsLast = (cfg.orderFlags & 2u) != 0u;
+
+    while (true) {
+        if (tid == 0u) sPart = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint p = sPart;
+        if (p >= cfg.numParts) break;
+        if (atomic_load_explicit(&overflow[0], memory_order_relaxed) != 0u) break;
+
+        uint pStart = partOff[p];
+        uint pEnd = partOff[p + 1u];
+        uint pCnt = pEnd - pStart;
+        if (pCnt == 0u) continue;
+
+        for (uint s = tid; s < htCap; s += 256u) {
+            atomic_store_explicit(&wHeads[s], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+
+        // Build per-bucket L2 hash chains by pKey
+        for (uint loc = tid; loc < pCnt; loc += 256u) {
+            WinPartTuple t = tuples[pStart + loc];
+            uint bkt = uint(winPartHash(t.pKey, (t.flags & 1u) != 0u)) & htMask;
+            uint prev = atomic_exchange_explicit(&wHeads[bkt], loc + 1u, memory_order_relaxed);
+            links[pStart + loc] = prev;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+
+        // Rank each row in its partition chain (completely in L2 cache!)
+        for (uint loc = tid; loc < pCnt; loc += 256u) {
+            WinPartTuple t = tuples[pStart + loc];
+            uint pNull = t.flags & 1u;
+            uint bkt = uint(winPartHash(t.pKey, pNull != 0u)) & htMask;
+            uint cur = atomic_load_explicit(&wHeads[bkt], memory_order_relaxed);
+            uint lessCnt = 0u;
+            uint chainSteps = 0u;
+            bool ovf = false;
+
+            while (cur != 0u) {
+                uint oLoc = cur - 1u;
+                cur = links[pStart + oLoc];
+                if (++chainSteps > 128u) { ovf = true; break; }
+                WinPartTuple o = tuples[pStart + oLoc];
+                if ((o.flags & 1u) != pNull) continue;
+                if (!pNull && o.pKey != t.pKey) continue;
+                int c = cfg.hasOrder ? winPartCmpOrder(o, t, nullsLast) : 0;
+                if (cfg.winFunc == 0u) {
+                    // ROW_NUMBER: strictly smaller order key, tie-break deterministically by rowId
+                    if (c < 0 || (c == 0 && o.rowId < t.rowId)) ++lessCnt;
+                } else {
+                    // RANK: strictly smaller order key
+                    if (c < 0) ++lessCnt;
+                }
+            }
+            if (ovf) {
+                atomic_store_explicit(&overflow[0], 1u, memory_order_relaxed);
+                break;
+            }
+            outVals[t.rowId] = ulong(lessCnt + 1u);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}

@@ -2,12 +2,18 @@
 #include "metal_memory.hpp"
 #include "metal_source.hpp"
 #include "tenzza_primitives_api.h"
+#include <dispatch/dispatch.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <cstdlib>
 #include <unordered_map>
+#include <vector>
 
 namespace m8 {
 id<MTLDevice> device() {
@@ -40,7 +46,15 @@ static id<MTL4Compiler> sharedCompiler4() {
 API_AVAILABLE(macos(26.0))
 static id<MTL4CommandQueue> sharedQueue4() {
     static id<MTL4CommandQueue> queue = [] {
-        auto created = [device() newMTL4CommandQueue];
+        auto desc = [MTL4CommandQueueDescriptor new];
+        desc.label = @"TenzzaMetal4Queue";
+        static dispatch_queue_t fbQueue = dispatch_queue_create(
+            "tenzza.metal4.feedback",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        desc.feedbackQueue = fbQueue;
+        NSError *err = nil;
+        id<MTL4CommandQueue> created = [device() newMTL4CommandQueueWithDescriptor:desc error:&err];
+        if (!created) created = [device() newMTL4CommandQueue];
         if (created) {
             if (auto res = residencySet()) [created addResidencySet:res];
         }
@@ -88,6 +102,14 @@ static Pipeline pipeline(const char *name) {
 }
 
 static thread_local uint32_t t_disable_specializations = 0u;
+
+bool shaderValidationEnabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("MTL_SHADER_VALIDATION");
+        return e && e[0] && std::strcmp(e, "0") != 0;
+    }();
+    return enabled;
+}
 
 bool specializationsDisabled(const TenzzaExprProgramDesc *prog) {
     if (t_disable_specializations != 0u) return true;
@@ -138,6 +160,12 @@ void clearCompiledKernelCache() {
 size_t compiledKernelCount() {
     std::lock_guard guard(gJitCacheLock);
     return gJitCache.size();
+}
+
+Pipeline findCompiledKernel(const std::string &cacheKey) {
+    std::lock_guard guard(gJitCacheLock);
+    auto it = gJitCache.find(cacheKey);
+    return it != gJitCache.end() ? it->second : nil;
 }
 
 Pipeline compileKernel(const std::string &cacheKey, const char *mslSource, const char *fnName,
@@ -217,7 +245,58 @@ Pipeline compileKernel(const std::string &cacheKey, const char *mslSource, const
 }
 
 namespace {
-constexpr size_t kUniformRingBytes = 2u << 20;
+constexpr size_t kUniformRingBytes = 8u << 20;
+constexpr uint32_t kMaxPendingDispatches = 256u;
+constexpr uint64_t kMaxDeferredFreeBytes = 256ULL << 20;
+
+std::atomic<bool> gProcessExiting{false};
+std::atomic<uint64_t> gTotalFlushes{0};
+std::atomic<uint64_t> gTotalSpinHits{0};
+std::atomic<uint64_t> gTotalBlockWaits{0};
+std::atomic<uint64_t> gTotalDeferredFrees{0};
+std::atomic<uint64_t> gTotalDeferredDrains{0};
+std::atomic<uint64_t> gTotalBarriersEmitted{0};
+std::atomic<uint64_t> gTotalBarriersElided{0};
+
+uint64_t spinWaitTicks() {
+    static const uint64_t ticks = []() -> uint64_t {
+        uint64_t spinUs = 120ull;
+        if (const char *env = std::getenv("TENZZA_METAL_SPIN_US")) {
+            char *end = nullptr;
+            unsigned long long parsed = std::strtoull(env, &end, 10);
+            if (end != env) spinUs = static_cast<uint64_t>(parsed);
+        }
+        if (spinUs == 0ull) return 0ull;
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        if (tb.numer == 0u || tb.denom == 0u) return 0ull;
+        return (spinUs * 1000ull * uint64_t(tb.denom)) / uint64_t(tb.numer);
+    }();
+    return ticks;
+}
+
+void ensureExitHandlerRegistered() {
+    static const bool registered = [] {
+        std::atexit([] {
+            gProcessExiting.store(true, std::memory_order_release);
+            const char *logEnv = std::getenv("TENZZA_METAL_LOG_FLUSHES");
+            if (logEnv && logEnv[0] && std::strcmp(logEnv, "0") != 0) {
+                std::fprintf(stderr,
+                             "[tenzza-metal] total_flushes=%llu spin_hits=%llu block_waits=%llu residency_commits=%llu barriers_emitted=%llu barriers_elided=%llu deferred_frees=%llu deferred_drains=%llu\n",
+                             static_cast<unsigned long long>(gTotalFlushes.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(gTotalSpinHits.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(gTotalBlockWaits.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(residencyCommitCount()),
+                             static_cast<unsigned long long>(gTotalBarriersEmitted.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(gTotalBarriersElided.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(gTotalDeferredFrees.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(gTotalDeferredDrains.load(std::memory_order_relaxed)));
+            }
+        });
+        return true;
+    }();
+    (void)registered;
+}
 
 struct API_AVAILABLE(macos(26.0)) Metal4ThreadState {
     id<MTL4CommandAllocator> allocator = nil;
@@ -230,11 +309,134 @@ struct API_AVAILABLE(macos(26.0)) Metal4ThreadState {
     size_t uniformOffset = 0;
     MTLStages pendingStages = 0;
     uint32_t batchDepth = 0;
+    uint32_t pendingDispatches = 0;
     bool failed = false;
+    bool timedOut = false;
     bool ready = false;
+    struct PendingRange { uint64_t start; uint64_t end; };
+    std::vector<PendingRange> pendingRanges;
+    std::vector<PendingRange> activeReads;
+    std::vector<PendingRange> activeWrites;
+    bool activeHasIndirectPtrs = false;
+
+    static bool rangesOverlap(const std::vector<PendingRange> &set, uint64_t start, uint64_t end) {
+        if (end <= start) return false;
+        for (const auto &r : set) {
+            if (r.start < end && start < r.end) return true;
+        }
+        return false;
+    }
+
+    static void addSpan(std::vector<PendingRange> &set, uint64_t start, uint64_t end) {
+        if (end <= start) return;
+        for (auto &r : set) {
+            if (r.start <= start && r.end >= end) return;
+            if (start <= r.start && end >= r.end) { r.start = start; r.end = end; return; }
+        }
+        set.push_back(PendingRange{start, end});
+    }
+
+    void resetBarrierEpoch() {
+        activeReads.clear();
+        activeWrites.clear();
+        activeHasIndirectPtrs = false;
+    }
+
+    void emitBarrier(MTLStages beforeStage) {
+        [encoder barrierAfterEncoderStages:pendingStages
+                       beforeEncoderStages:beforeStage
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+        gTotalBarriersEmitted.fetch_add(1, std::memory_order_relaxed);
+        pendingStages = 0;
+        resetBarrierEpoch();
+    }
+    struct ValidRowIdSpan { uintptr_t ptr; uint64_t count; uint64_t maxRow; };
+    std::vector<ValidRowIdSpan> validRowIds;
+    struct FeedbackState {
+        std::atomic<uint64_t> doneGen{0};
+        std::atomic<uint64_t> errorGen{0};
+        std::atomic<int64_t> lastErrorCode{0};
+    };
+    std::shared_ptr<FeedbackState> feedbackState = std::make_shared<FeedbackState>();
+    uint64_t feedbackGen = 0;
+    std::vector<std::shared_ptr<void>> pendingRetains;
+    std::vector<std::shared_ptr<void>> quarantinedRetains;
+    std::vector<DeferredBuffer> deferredFrees;
+    uint64_t deferredBytes = 0;
+    std::vector<id> quarantined;
+
+    void trackRange(uint64_t start, uint64_t end) {
+        if (end <= start) return;
+        for (auto &existing : pendingRanges) {
+            if (existing.start <= start && existing.end >= end) return;
+            if (start <= existing.start && end >= existing.end) {
+                existing.start = start;
+                existing.end = end;
+                return;
+            }
+        }
+        pendingRanges.push_back(PendingRange{start, end});
+    }
+
+    void trackBuffer(id<MTLBuffer> buf) {
+        if (!buf) return;
+        const uint64_t base = buf.gpuAddress;
+        trackRange(base, base + buf.length);
+    }
+
+    bool rangeInFlight(uint64_t start, uint64_t end) const {
+        if (!encoder || end <= start) return false;
+        for (const auto &r : pendingRanges) {
+            if (r.start < end && start < r.end) return true;
+        }
+        return false;
+    }
+
+    bool bufferInFlight(id<MTLBuffer> buf) const {
+        if (!encoder || !buf) return false;
+        const uint64_t base = buf.gpuAddress;
+        return rangeInFlight(base, base + buf.length);
+    }
+
+    void markRowIds(const void *ptr, uint64_t count, uint64_t maxRow) {
+        if (!ptr || !count) return;
+        uintptr_t key = reinterpret_cast<uintptr_t>(ptr);
+        for (auto &e : validRowIds) {
+            if (e.ptr == key) {
+                e.count = count;
+                e.maxRow = maxRow;
+                return;
+            }
+        }
+        if (validRowIds.size() >= 64u) validRowIds.erase(validRowIds.begin());
+        validRowIds.push_back(ValidRowIdSpan{key, count, maxRow});
+    }
+
+    bool checkRowIds(const void *ptr, uint64_t count, uint64_t srcRows) const {
+        if (!ptr) return false;
+        uintptr_t key = reinterpret_cast<uintptr_t>(ptr);
+        for (const auto &e : validRowIds) {
+            if (e.ptr == key) return count <= e.count && e.maxRow <= srcRows;
+        }
+        return false;
+    }
+
+    void clearRowIds(const void *ptr) {
+        if (!ptr || validRowIds.empty()) return;
+        uintptr_t key = reinterpret_cast<uintptr_t>(ptr);
+        for (size_t i = 0; i < validRowIds.size(); ++i) {
+            if (validRowIds[i].ptr == key) {
+                validRowIds[i] = validRowIds.back();
+                validRowIds.pop_back();
+                return;
+            }
+        }
+    }
 
     bool init() {
+        if (timedOut) return false;
         if (ready) return true;
+        ensureExitHandlerRegistered();
         auto dev = device();
         auto queue = sharedQueue4();
         if (!dev || !queue) return false;
@@ -252,12 +454,37 @@ struct API_AVAILABLE(macos(26.0)) Metal4ThreadState {
         return true;
     }
 
+    void drainDeferred() {
+        if (!pendingRetains.empty()) {
+            std::vector<std::shared_ptr<void>> keepAlive;
+            keepAlive.swap(pendingRetains);
+            keepAlive.clear();
+        }
+        if (deferredFrees.empty()) return;
+        std::vector<DeferredBuffer> local;
+        local.swap(deferredFrees);
+        deferredBytes = 0;
+        gTotalDeferredDrains.fetch_add(1, std::memory_order_relaxed);
+        @autoreleasepool {
+            retireDeferredBuffers(local.data(), local.size());
+            local.clear();
+        }
+    }
+
     ~Metal4ThreadState() {
-        if (encoder) flushNow();
-        if (uniformBuf) unregisterAllocation(uniformBuf);
+        if (gProcessExiting.load(std::memory_order_acquire)) return;
+        if (!timedOut) {
+            if (encoder) {
+                @autoreleasepool { flushNow(); }
+            } else {
+                drainDeferred();
+            }
+        }
+        if (!timedOut && uniformBuf) unregisterAllocation(uniformBuf);
     }
 
     bool ensureEncoder() {
+        if (timedOut) return false;
         if (encoder) return true;
         if (!init()) return false;
         [allocator reset];
@@ -266,47 +493,178 @@ struct API_AVAILABLE(macos(26.0)) Metal4ThreadState {
         if (!encoder) return false;
         uniformOffset = 0;
         pendingStages = 0;
+        pendingDispatches = 0;
+        resetBarrierEpoch();
         failed = false;
         return true;
     }
 
     bool flushNow() {
-        if (!encoder) return !failed;
+        if (timedOut) return false;
+        if (!encoder) {
+            pendingRanges.clear();
+            resetBarrierEpoch();
+            pendingDispatches = 0;
+            drainDeferred();
+            bool ok = !failed;
+            failed = false;
+            return ok;
+        }
         [encoder endEncoding];
         encoder = nil;
         [command endCommandBuffer];
         commitResidencyIfNeeded();
         id<MTL4CommandBuffer> batch[] = {command};
         auto queue = sharedQueue4();
-        [queue commit:batch count:1];
+        const uint64_t fbGen = ++feedbackGen;
+        auto fbState = feedbackState;
+        auto opts = [MTL4CommitOptions new];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            if (fb && fb.error) {
+                const int64_t code = static_cast<int64_t>(fb.error.code);
+                fbState->lastErrorCode.store(code ? code : -1, std::memory_order_relaxed);
+                fbState->errorGen.store(fbGen, std::memory_order_release);
+                auto dev = device();
+                auto rset = residencySet();
+                std::fprintf(stderr,
+                    "[tenzza-metal4] commit error=%s (code=%ld domain=%s) dev_alloc=%.1fMB rset_alloc=%.1fMB rset_cnt=%lu\n",
+                    fb.error.localizedDescription.UTF8String,
+                    static_cast<long>(fb.error.code),
+                    fb.error.domain.UTF8String,
+                    double(dev.currentAllocatedSize) / 1048576.0,
+                    rset ? double(rset.allocatedSize) / 1048576.0 : 0.0,
+                    rset ? static_cast<unsigned long>(rset.allocationCount) : 0ul);
+            }
+            fbState->doneGen.store(fbGen, std::memory_order_release);
+        }];
+        [queue commit:batch count:1 options:opts];
         uint64_t target = ++signalValue;
         [queue signalEvent:event value:target];
-        bool success = [event waitUntilSignaledValue:target timeoutMS:60000];
-        if (!success) NSLog(@"Metal4 submission timeout at signal %llu", target);
+        gTotalFlushes.fetch_add(1, std::memory_order_relaxed);
+        bool success = false;
+        const uint64_t spinTicks = spinWaitTicks();
+        if (spinTicks > 0ull) {
+            const uint64_t startTick = mach_continuous_time();
+            for (uint32_t iter = 0u;; ++iter) {
+                if (event.signaledValue >= target) {
+                    success = true;
+                    gTotalSpinHits.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                if ((iter & 3u) == 3u && (mach_continuous_time() - startTick) >= spinTicks) {
+                    break;
+                }
+#if defined(__aarch64__)
+                for (int k = 0; k < 32; ++k) asm volatile("isb" ::: "memory");
+#endif
+            }
+        }
+        if (!success) {
+            gTotalBlockWaits.fetch_add(1, std::memory_order_relaxed);
+            success = [event waitUntilSignaledValue:target timeoutMS:60000];
+        }
+        // Synchronize with Metal 4 commit feedback so GPU execution / OOM / residency errors are NEVER silently ignored.
+        bool commitErrored = false;
+        if (success) {
+            for (uint32_t spin = 0u; spin < 4000u; ++spin) {
+                if (fbState->doneGen.load(std::memory_order_acquire) >= fbGen) break;
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
+            uint32_t sleepIters = 0u;
+            while (fbState->doneGen.load(std::memory_order_acquire) < fbGen && sleepIters < 20000u) {
+                usleep(50);
+                ++sleepIters;
+            }
+            if (fbState->errorGen.load(std::memory_order_acquire) == fbGen) {
+                commitErrored = true;
+            }
+        }
         uniformOffset = 0;
         pendingStages = 0;
-        if (!success) failed = true;
+        pendingDispatches = 0;
+        pendingRanges.clear();
+        resetBarrierEpoch();
+        if (!success) {
+            NSLog(@"Metal4 submission timeout at signal %llu", target);
+            timedOut = true;
+            failed = true;
+            ready = false;
+            // Quarantine in-flight GPU objects & retired buffers so ARC never frees them under a hung GPU.
+            if (allocator) quarantined.push_back(allocator);
+            if (command) quarantined.push_back(command);
+            if (uniformBuf) quarantined.push_back(uniformBuf);
+            for (const auto &d : deferredFrees) {
+                if (d.buffer) quarantined.push_back(d.buffer);
+            }
+            deferredFrees.clear();
+            deferredBytes = 0;
+            for (auto &r : pendingRetains) {
+                if (r) quarantinedRetains.push_back(std::move(r));
+            }
+            pendingRetains.clear();
+            allocator = nil;
+            command = nil;
+            uniformBuf = nil;
+            return false;
+        }
+        drainDeferred();
+        if (commitErrored) {
+            failed = false;
+            tenzza_pool_trim(0);
+            commitResidencyIfNeeded();
+            return false;
+        }
         bool ok = !failed;
         failed = false;
         return ok;
     }
 
-    bool submitDispatch(Pipeline state, const Buffers &buffers, const Offsets &offsets, size_t bufCount,
+    bool submitDispatch(Pipeline state, const Buffers &buffers, const Offsets &offsets,
+                        const std::array<uint64_t, 31> &gpuStarts,
+                        const std::array<uint64_t, 31> &gpuEnds, size_t bufCount,
                         const void *params, size_t paramBytes, MTLSize countSize, MTLSize group,
-                        bool isGroups, bool barrier) {
-        if (failed) return false;
+                        bool isGroups, bool barrier, uint32_t writeMask = ~0u, bool pureDirect = false) {
+        if (failed || timedOut) return false;
         size_t aligned = paramBytes ? ((paramBytes + 255u) & ~size_t(255u)) : 0;
-        if (encoder && aligned && uniformOffset + aligned > kUniformRingBytes) {
+        if (encoder && (pendingDispatches >= kMaxPendingDispatches ||
+                        (aligned && uniformOffset + aligned > kUniformRingBytes))) {
             if (!flushNow()) return false;
         }
         if (!ensureEncoder()) { failed = true; return false; }
         if (barrier && pendingStages) {
-            [encoder barrierAfterEncoderStages:pendingStages
-                           beforeEncoderStages:MTLStageDispatch
-                             visibilityOptions:MTL4VisibilityOptionDevice];
+            bool needBarrier = !pureDirect || activeHasIndirectPtrs;
+            if (!needBarrier) {
+                for (size_t idx = 0; idx < bufCount; ++idx) {
+                    if (!buffers[idx]) continue;
+                    const uint64_t s = (gpuEnds[idx] > gpuStarts[idx]) ? gpuStarts[idx] : buffers[idx].gpuAddress;
+                    const uint64_t e = (gpuEnds[idx] > gpuStarts[idx]) ? gpuEnds[idx] : (s + buffers[idx].length);
+                    const bool isWrite = (idx < 31u) && (((writeMask >> idx) & 1u) != 0u);
+                    // RAW: read overlaps activeWrites; WAW: write overlaps activeWrites; WAR: write overlaps activeReads
+                    if (rangesOverlap(activeWrites, s, e) || (isWrite && rangesOverlap(activeReads, s, e))) {
+                        needBarrier = true;
+                        break;
+                    }
+                }
+            }
+            if (needBarrier) {
+                emitBarrier(MTLStageDispatch);
+            } else {
+                gTotalBarriersElided.fetch_add(1, std::memory_order_relaxed);
+            }
         }
+        if (!pureDirect) activeHasIndirectPtrs = true;
         for (size_t idx = 0; idx < bufCount; ++idx) {
             auto buf = buffers[idx];
+            if (buf) {
+                const uint64_t s = (gpuEnds[idx] > gpuStarts[idx]) ? gpuStarts[idx] : buf.gpuAddress;
+                const uint64_t e = (gpuEnds[idx] > gpuStarts[idx]) ? gpuEnds[idx] : (s + buf.length);
+                trackRange(s, e);
+                const bool isWrite = !pureDirect || ((idx < 31u) && (((writeMask >> idx) & 1u) != 0u));
+                if (isWrite) addSpan(activeWrites, s, e);
+                addSpan(activeReads, s, e);
+            }
             [table setAddress:(buf ? buf.gpuAddress + offsets[idx] : 0) atIndex:idx];
         }
         id<MTLBuffer> largeParam = nil;
@@ -327,27 +685,98 @@ struct API_AVAILABLE(macos(26.0)) Metal4ThreadState {
         [encoder setArgumentTable:table];
         if (isGroups) [encoder dispatchThreadgroups:countSize threadsPerThreadgroup:group];
         else [encoder dispatchThreads:countSize threadsPerThreadgroup:group];
-        pendingStages = MTLStageDispatch;
+        pendingStages |= MTLStageDispatch;
+        ++pendingDispatches;
         if (largeParam) {
             bool ok = flushNow();
-            unregisterAllocation(largeParam);
+            if (!timedOut) unregisterAllocation(largeParam);
+            else quarantined.push_back(largeParam);
             return ok;
         }
-        if (!batchDepth) return flushNow();
         return true;
     }
 
-    bool submitFillZero(id<MTLBuffer> buf, size_t offset, size_t bytes) {
-        if (failed) return false;
-        if (!ensureEncoder()) { failed = true; return false; }
-        if (pendingStages) {
-            [encoder barrierAfterEncoderStages:pendingStages
-                           beforeEncoderStages:MTLStageBlit
-                             visibilityOptions:MTL4VisibilityOptionDevice];
+    bool submitDispatchIndirect(Pipeline state, const ResolvedAlloc &indAlloc,
+                                const Buffers &buffers, const Offsets &offsets,
+                                const std::array<uint64_t, 31> &gpuStarts,
+                                const std::array<uint64_t, 31> &gpuEnds, size_t bufCount,
+                                const void *params, size_t paramBytes, MTLSize group, bool barrier) {
+        if (failed || timedOut || !indAlloc.buffer) return false;
+        size_t aligned = paramBytes ? ((paramBytes + 255u) & ~size_t(255u)) : 0;
+        if (encoder && (pendingDispatches >= kMaxPendingDispatches ||
+                        (aligned && uniformOffset + aligned > kUniformRingBytes))) {
+            if (!flushNow()) return false;
         }
-        [encoder fillBuffer:buf range:NSMakeRange(offset, bytes) value:0];
-        pendingStages = MTLStageBlit;
-        if (!batchDepth) return flushNow();
+        if (!ensureEncoder()) { failed = true; return false; }
+        if (barrier && pendingStages) {
+            emitBarrier(MTLStageDispatch);
+        }
+        activeHasIndirectPtrs = true;
+        const uint64_t indS = (indAlloc.gpuEnd > indAlloc.gpuStart) ? indAlloc.gpuStart : indAlloc.buffer.gpuAddress;
+        const uint64_t indE = (indAlloc.gpuEnd > indAlloc.gpuStart) ? indAlloc.gpuEnd : (indS + indAlloc.buffer.length);
+        trackRange(indS, indE);
+        addSpan(activeReads, indS, indE);
+        for (size_t idx = 0; idx < bufCount; ++idx) {
+            auto buf = buffers[idx];
+            if (buf) {
+                const uint64_t s = (gpuEnds[idx] > gpuStarts[idx]) ? gpuStarts[idx] : buf.gpuAddress;
+                const uint64_t e = (gpuEnds[idx] > gpuStarts[idx]) ? gpuEnds[idx] : (s + buf.length);
+                trackRange(s, e);
+                addSpan(activeWrites, s, e);
+                addSpan(activeReads, s, e);
+            }
+            [table setAddress:(buf ? buf.gpuAddress + offsets[idx] : 0) atIndex:idx];
+        }
+        id<MTLBuffer> largeParam = nil;
+        if (paramBytes) {
+            if (aligned <= kUniformRingBytes) {
+                std::memcpy(static_cast<uint8_t *>(uniformBuf.contents) + uniformOffset, params, paramBytes);
+                [table setAddress:uniformBuf.gpuAddress + uniformOffset atIndex:bufCount];
+                uniformOffset += aligned;
+            } else {
+                largeParam = [device() newBufferWithBytes:params length:paramBytes
+                                                  options:MTLResourceStorageModeShared];
+                if (!largeParam) { failed = true; return false; }
+                registerAllocation(largeParam);
+                [table setAddress:largeParam.gpuAddress atIndex:bufCount];
+            }
+        }
+        [encoder setComputePipelineState:state];
+        [encoder setArgumentTable:table];
+        [encoder dispatchThreadgroupsWithIndirectBuffer:(indAlloc.buffer.gpuAddress + indAlloc.offset)
+                                  threadsPerThreadgroup:group];
+        pendingStages |= MTLStageDispatch;
+        ++pendingDispatches;
+        if (largeParam) {
+            bool ok = flushNow();
+            if (!timedOut) unregisterAllocation(largeParam);
+            else quarantined.push_back(largeParam);
+            return ok;
+        }
+        return true;
+    }
+
+    bool submitFillByte(id<MTLBuffer> buf, size_t offset, size_t bytes, uint8_t value,
+                        uint64_t gpuStart, uint64_t gpuEnd) {
+        if (failed || timedOut) return false;
+        if (encoder && pendingDispatches >= kMaxPendingDispatches) {
+            if (!flushNow()) return false;
+        }
+        if (!ensureEncoder()) { failed = true; return false; }
+        const uint64_t s = (gpuEnd > gpuStart) ? gpuStart : buf.gpuAddress;
+        const uint64_t e = (gpuEnd > gpuStart) ? gpuEnd : (s + buf.length);
+        if (pendingStages) {
+            if (activeHasIndirectPtrs || rangesOverlap(activeWrites, s, e) || rangesOverlap(activeReads, s, e)) {
+                emitBarrier(MTLStageBlit);
+            } else {
+                gTotalBarriersElided.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        trackRange(s, e);
+        addSpan(activeWrites, s, e);
+        [encoder fillBuffer:buf range:NSMakeRange(offset, bytes) value:value];
+        pendingStages |= MTLStageBlit;
+        ++pendingDispatches;
         return true;
     }
 };
@@ -369,9 +798,7 @@ BatchScope::~BatchScope() {
     if (@available(macOS 26.0, *)) {
         if (hasMetal4()) {
             auto &st = tls4();
-            if (st.batchDepth > 0 && --st.batchDepth == 0) {
-                @autoreleasepool { st.flushNow(); }
-            }
+            if (st.batchDepth > 0) --st.batchDepth;
         }
     }
 }
@@ -383,6 +810,52 @@ bool hasPendingWork() {
     return false;
 }
 
+void trackPendingBuffer(id<MTLBuffer> buffer) {
+    if (!buffer) return;
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) tls4().trackBuffer(buffer);
+    }
+}
+
+void trackPendingRange(uint64_t gpuStart, uint64_t gpuEnd) {
+    if (gpuEnd <= gpuStart) return;
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) tls4().trackRange(gpuStart, gpuEnd);
+    }
+}
+
+bool inBatch() {
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) return tls4().batchDepth > 0;
+    }
+    return false;
+}
+
+bool isBufferPending(id<MTLBuffer> buffer) {
+    if (!buffer) return false;
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) return tls4().bufferInFlight(buffer);
+    }
+    return false;
+}
+
+bool isRangePending(uint64_t gpuStart, uint64_t gpuEnd) {
+    if (gpuEnd <= gpuStart) return false;
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) return tls4().rangeInFlight(gpuStart, gpuEnd);
+    }
+    return false;
+}
+
+bool isPtrPending(const void *ptr) {
+    if (!ptr || !hasPendingWork()) return false;
+    @autoreleasepool {
+        ResolvedAlloc alloc{};
+        if (!resolveAlloc(ptr, alloc)) return false;
+        return isRangePending(alloc.gpuStart, alloc.gpuEnd);
+    }
+}
+
 bool flush() {
     if (@available(macOS 26.0, *)) {
         if (hasMetal4()) {
@@ -392,47 +865,135 @@ bool flush() {
     return true;
 }
 
-bool fillZero(void *ptr, size_t bytes) {
+bool flushIfPending(const void *ptr) {
+    if (!ptr || !hasPendingWork()) return true;
+    if (!isPtrPending(ptr)) return true;
+    return flush();
+}
+
+bool flushIfAnyPending(std::initializer_list<const void *> ptrs) {
+    if (!hasPendingWork()) return true;
+    for (const void *p : ptrs) {
+        if (p && isPtrPending(p)) return flush();
+    }
+    return true;
+}
+
+void markValidRowIds(const void *ptr, uint64_t count, uint64_t maxRowExclusive) {
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) tls4().markRowIds(ptr, count, maxRowExclusive);
+    }
+}
+
+bool isRowIdsValidFor(const void *ptr, uint64_t count, uint64_t srcRows) {
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) return tls4().checkRowIds(ptr, count, srcRows);
+    }
+    return false;
+}
+
+void clearValidRowIds(const void *ptr) {
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) tls4().clearRowIds(ptr);
+    }
+}
+
+bool fillByte(void *ptr, uint8_t value, size_t bytes) {
     if (!bytes) return true;
     if (!ptr) return false;
+    clearValidRowIds(ptr);
     if (@available(macOS 26.0, *)) {
         if (hasMetal4()) {
             auto &st = tls4();
-            if (st.encoder || bytes >= 65536) {
-                @autoreleasepool {
-                    size_t offset = 0;
-                    auto buf = resolve(ptr, offset);
-                    if (!buf || offset + bytes > buf.length) return false;
-                    return st.submitFillZero(buf, offset, bytes);
+            @autoreleasepool {
+                ResolvedAlloc alloc{};
+                if (resolveAlloc(ptr, alloc, bytes) &&
+                    (st.rangeInFlight(alloc.gpuStart, alloc.gpuEnd) || bytes >= 65536)) {
+                    if (alloc.offset + bytes > alloc.buffer.length) return false;
+                    return st.submitFillByte(alloc.buffer, alloc.offset, bytes, value,
+                                             alloc.gpuStart, alloc.gpuEnd);
                 }
             }
         }
     }
-    std::memset(ptr, 0, bytes);
+    std::memset(ptr, value, bytes);
     return true;
 }
 
-bool dispatchPipeline(Pipeline state, size_t count, size_t groupSize, bool isGroups,
-                      std::initializer_list<const void *> inputs,
-                      const void *params, size_t bytes, bool barrier) {
+bool fillZero(void *ptr, size_t bytes) {
+    return fillByte(ptr, 0, bytes);
+}
+
+void retainForPendingWork(std::shared_ptr<void> ref) {
+    if (!ref) return;
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) {
+            auto &st = tls4();
+            for (const auto &existing : st.pendingRetains) {
+                if (existing.get() == ref.get()) return;
+            }
+            st.pendingRetains.push_back(std::move(ref));
+        }
+    }
+}
+
+void deferFree(id<MTLBuffer> buffer, uint64_t capacity, int32_t slabId, uint64_t subOffset, int32_t pool) {
+    if (!buffer) return;
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) {
+            auto &st = tls4();
+            st.deferredFrees.push_back(DeferredBuffer{buffer, capacity, slabId, subOffset, pool});
+            st.deferredBytes += capacity;
+            gTotalDeferredFrees.fetch_add(1, std::memory_order_relaxed);
+            if (st.deferredBytes > kMaxDeferredFreeBytes) {
+                @autoreleasepool { st.flushNow(); }
+            }
+            return;
+        }
+    }
+    DeferredBuffer item{buffer, capacity, slabId, subOffset};
+    retireDeferredBuffers(&item, 1);
+}
+
+uint64_t deferredFreeBytes() {
+    if (@available(macOS 26.0, *)) {
+        if (hasMetal4()) return tls4().deferredBytes;
+    }
+    return 0;
+}
+
+static bool dispatchPipelineImpl(Pipeline state, size_t count, size_t groupSize, bool isGroups,
+                                 std::initializer_list<const void *> inputs,
+                                 const void *params, size_t bytes, bool barrier,
+                                 uint32_t writeMask, bool pureDirect) {
     @autoreleasepool {
         if (!count) return true;
         if (!state || state.threadExecutionWidth != 32 || state.maxTotalThreadsPerThreadgroup < groupSize)
             return false;
         Buffers buffers{};
         Offsets offsets{};
+        std::array<uint64_t, 31> gpuStarts{};
+        std::array<uint64_t, 31> gpuEnds{};
         if (inputs.size() + bool(bytes) > buffers.size() || (bytes && !params)) return false;
         size_t index = 0;
         for (auto ptr : inputs) {
-            if (ptr && !(buffers[index] = resolve(ptr, offsets[index]))) return false;
+            if (ptr) {
+                ResolvedAlloc alloc{};
+                if (!resolveAlloc(ptr, alloc)) return false;
+                buffers[index] = alloc.buffer;
+                offsets[index] = alloc.offset;
+                gpuStarts[index] = alloc.gpuStart;
+                gpuEnds[index] = alloc.gpuEnd;
+            }
             ++index;
         }
         auto grid = MTLSizeMake(count, 1, 1);
         auto group = MTLSizeMake(groupSize, 1, 1);
         if (@available(macOS 26.0, *)) {
             if (hasMetal4()) {
-                return tls4().submitDispatch(state, buffers, offsets, index, params, bytes,
-                                             grid, group, isGroups, barrier);
+                return tls4().submitDispatch(state, buffers, offsets, gpuStarts, gpuEnds, index,
+                                             params, bytes, grid, group, isGroups, barrier,
+                                             writeMask, pureDirect);
             }
         }
         if (bytes) {
@@ -456,11 +1017,24 @@ bool dispatchPipeline(Pipeline state, size_t count, size_t groupSize, bool isGro
     }
 }
 
+bool dispatchPipeline(Pipeline state, size_t count, size_t groupSize, bool isGroups,
+                      std::initializer_list<const void *> inputs,
+                      const void *params, size_t bytes, bool barrier) {
+    return dispatchPipelineImpl(state, count, groupSize, isGroups, inputs, params, bytes, barrier, ~0u, false);
+}
+
 bool dispatch(const char *name, size_t threads, std::initializer_list<const void *> inputs,
               const void *params, size_t bytes, bool barrier) {
     if (!threads) return true;
     auto state = pipeline(name);
-    return dispatchPipeline(state, threads, 256, false, inputs, params, bytes, barrier);
+    return dispatchPipelineImpl(state, threads, 256, false, inputs, params, bytes, barrier, ~0u, false);
+}
+
+bool dispatchRW(const char *name, size_t threads, std::initializer_list<const void *> inputs,
+                uint32_t writeMask, const void *params, size_t bytes) {
+    if (!threads) return true;
+    auto state = pipeline(name);
+    return dispatchPipelineImpl(state, threads, 256, false, inputs, params, bytes, true, writeMask, true);
 }
 
 bool dispatchGroups(const char *name, size_t groups, size_t groupSize,
@@ -468,7 +1042,77 @@ bool dispatchGroups(const char *name, size_t groups, size_t groupSize,
                     const void *params, size_t bytes, bool barrier) {
     if (!groups) return true;
     auto state = pipeline(name);
-    return dispatchPipeline(state, groups, groupSize, true, inputs, params, bytes, barrier);
+    return dispatchPipelineImpl(state, groups, groupSize, true, inputs, params, bytes, barrier, ~0u, false);
+}
+
+bool dispatchGroupsRW(const char *name, size_t groups, size_t groupSize,
+                      std::initializer_list<const void *> inputs, uint32_t writeMask,
+                      const void *params, size_t bytes) {
+    if (!groups) return true;
+    auto state = pipeline(name);
+    return dispatchPipelineImpl(state, groups, groupSize, true, inputs, params, bytes, true, writeMask, true);
+}
+
+bool dispatchPipelineIndirect(Pipeline state, const void *indirectArgsPtr, size_t groupSize,
+                              std::initializer_list<const void *> inputs,
+                              const void *params, size_t bytes, bool barrier) {
+    @autoreleasepool {
+        if (!indirectArgsPtr) return false;
+        if (!state || state.threadExecutionWidth != 32 || state.maxTotalThreadsPerThreadgroup < groupSize)
+            return false;
+        ResolvedAlloc indAlloc{};
+        if (!resolveAlloc(indirectArgsPtr, indAlloc, 12u)) return false;
+        Buffers buffers{};
+        Offsets offsets{};
+        std::array<uint64_t, 31> gpuStarts{};
+        std::array<uint64_t, 31> gpuEnds{};
+        if (inputs.size() + bool(bytes) > buffers.size() || (bytes && !params)) return false;
+        size_t index = 0;
+        for (auto ptr : inputs) {
+            if (ptr) {
+                ResolvedAlloc alloc{};
+                if (!resolveAlloc(ptr, alloc)) return false;
+                buffers[index] = alloc.buffer;
+                offsets[index] = alloc.offset;
+                gpuStarts[index] = alloc.gpuStart;
+                gpuEnds[index] = alloc.gpuEnd;
+            }
+            ++index;
+        }
+        auto group = MTLSizeMake(groupSize, 1, 1);
+        if (@available(macOS 26.0, *)) {
+            if (hasMetal4()) {
+                return tls4().submitDispatchIndirect(state, indAlloc, buffers, offsets, gpuStarts, gpuEnds,
+                                                     index, params, bytes, group, barrier);
+            }
+        }
+        if (bytes) {
+            buffers[index] = [device() newBufferWithBytes:params length:bytes options:MTLResourceStorageModeShared];
+            if (!buffers[index]) return false;
+            ++index;
+        }
+        static auto queue = [device() newCommandQueue];
+        auto command = [queue commandBuffer];
+        auto encoder = [command computeCommandEncoder];
+        if (!encoder) return false;
+        [encoder setComputePipelineState:state];
+        for (size_t i = 0; i < index; ++i)
+            if (buffers[i]) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+        [encoder dispatchThreadgroupsWithIndirectBuffer:indAlloc.buffer
+                                   indirectBufferOffset:indAlloc.offset
+                                  threadsPerThreadgroup:group];
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        return command.status == MTLCommandBufferStatusCompleted;
+    }
+}
+
+bool dispatchIndirect(const char *name, const void *indirectArgsPtr, size_t groupSize,
+                      std::initializer_list<const void *> inputs,
+                      const void *params, size_t bytes, bool barrier) {
+    auto state = pipeline(name);
+    return dispatchPipelineIndirect(state, indirectArgsPtr, groupSize, inputs, params, bytes, barrier);
 }
 }
 
@@ -498,7 +1142,7 @@ int32_t tenzza_device_available(int32_t index, char *error, size_t capacity) {
     if (ok) {
         auto value = static_cast<uint32_t *>(ptr);
         *value = 0;
-        ok = m8::dispatch("probe", 1, {ptr}) && *value == 1;
+        ok = m8::dispatch("probe", 1, {ptr}) && m8::flush() && *value == 1;
         tenzza_device_free(ptr, 0);
     }
     if (error && capacity) snprintf(error, capacity, "%s", ok ? "" : "Metal probe failed");

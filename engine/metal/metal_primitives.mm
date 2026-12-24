@@ -23,6 +23,10 @@ struct Args {
     bool run(const char *name, size_t threads, std::initializer_list<const void *> buffers) const {
         return m8::dispatch(name, threads, buffers, this, sizeof(*this));
     }
+    bool runRW(const char *name, size_t threads, std::initializer_list<const void *> buffers,
+               uint32_t writeMask) const {
+        return m8::dispatchRW(name, threads, buffers, writeMask, this, sizeof(*this));
+    }
     bool runGroups(const char *name, size_t groups, std::initializer_list<const void *> buffers) const {
         return m8::dispatchGroups(name, groups, 256, buffers, this, sizeof(*this));
     }
@@ -54,7 +58,7 @@ bool compatible(const Column *src, const Column *dst) {
 }
 
 
-constexpr U64 kUmaSmallLimit = 8192ull;
+constexpr U64 kUmaSmallLimit = 4096ull;
 constexpr U64 kUmaBitLimit = 16384ull;
 
 inline bool umaValid(const U64 *bits, U64 row) {
@@ -80,8 +84,8 @@ int finish(Column *dst, U64 count, const void *flags = nullptr, const U64 *valid
     dst->row_count = count;
     dst->has_nulls = 0;
     if (!count || (!flags && !valid && !dst->d_valid_bits)) return 0;
-    if (count <= kUmaSmallLimit) {
-        if (m8::hasPendingWork() && !m8::flush()) return launch;
+    if (count <= kUmaSmallLimit && !m8::inBatch() &&
+        !m8::isPtrPending(flags) && !m8::isPtrPending(valid) && !m8::isPtrPending(dst->d_valid_bits)) {
         const auto *f = static_cast<const uint8_t *>(flags);
         U64 words = (count + 63ull) / 64ull;
         bool anyNull = false;
@@ -103,12 +107,25 @@ int finish(Column *dst, U64 count, const void *flags = nullptr, const U64 *valid
         dst->has_nulls = anyNull ? 1u : 0u;
         return 0;
     }
+    if (!flags && !valid && dst->d_valid_bits) {
+        Args args{U32(count)};
+        if (!args.runRW("prim_pack", (count + 63) / 64, {nullptr, nullptr, nullptr, dst->d_valid_bits, nullptr},
+                        (1u << 3)))
+            return launch;
+        dst->has_nulls = 0;
+        return 0;
+    }
     Scratch anyNull(4);
     if (!anyNull.ptr) return allocation;
     *anyNull.words() = 0;
     Args args{U32(count)};
-    if (!args.run("prim_pack", (count + 63) / 64, {flags, valid, nullptr, dst->d_valid_bits, anyNull.ptr}))
+    if (!args.runRW("prim_pack", (count + 63) / 64, {flags, valid, nullptr, dst->d_valid_bits, anyNull.ptr},
+                    (1u << 3) | (1u << 4)))
         return launch;
+    if (m8::inBatch()) {
+        dst->has_nulls = 1;
+        return 0;
+    }
     if (!m8::flush()) return launch;
     dst->has_nulls = *anyNull.words() != 0;
     return 0;
@@ -136,8 +153,8 @@ int scanCarries(void *blocks, void *resets, U32 numBlocks, int type) {
 
 int scan(const void *src, void *dst, U64 count, int type, U32 exclusive,
          const U64 *valid = nullptr, const uint8_t *heads = nullptr) {
-    if (count <= kUmaSmallLimit && (type >= 0 && type <= 9)) {
-        if (m8::hasPendingWork() && !m8::flush()) return launch;
+    if (count <= kUmaSmallLimit && (type >= 0 && type <= 9) && !m8::inBatch() &&
+        !m8::isPtrPending(src) && !m8::isPtrPending(valid) && !m8::isPtrPending(heads) && !m8::isPtrPending(dst)) {
         U32 w = width(type);
         if (type == TENZZA_DTYPE_F32) {
             const auto *in = static_cast<const float *>(src);
@@ -203,11 +220,7 @@ int scan(const void *src, void *dst, U64 count, int type, U32 exclusive,
 
 extern "C" uint32_t tenzza_prim_abi_version() { return TENZZA_PRIMITIVES_ABI_VERSION; }
 
-extern "C" int32_t tenzza_prim_gather_nested_column(const Column *, const int32_t *, U64, uint8_t,
-                                                     Column *, int32_t) { return unsupported; }
-extern "C" void tenzza_prim_free_nested_column(Column *, int32_t) {}
-extern "C" int32_t tenzza_prim_nested_encode_sort_key(const Column *, Column *, int32_t) { return unsupported; }
-extern "C" int32_t tenzza_prim_hash_nested_column(const Column *, U64 *, int32_t) { return unsupported; }
+// Nested column primitives implemented in metal_agg_nested.mm
 
 extern "C" int32_t tenzza_prim_elementwise_where(int32_t op, const uint8_t *cond, const Column *lhs,
         const Column *rhs, int64_t first, int64_t step, Column *dst, int32_t device) {
@@ -252,6 +265,32 @@ extern "C" int32_t tenzza_prim_compress_string(const Column *src, Column *dst, i
     if (src->row_count > UINT32_MAX) return overflow;
     if (!src->row_count) return finish(dst, 0);
     if (!src->d_offs || (src->byte_count && !src->d_data) || !dst->d_data) return invalid;
+    if (src->row_count <= kUmaSmallLimit && !m8::shaderValidationEnabled()) {
+        if (!m8::flushIfAnyPending({src->d_data, src->d_offs, src->d_lens, src->d_valid_bits,
+                                    dst->d_data, dst->d_valid_bits})) return launch;
+        const U32 w = width(dst->dtype);
+        const U32 maxLen = std::max<U32>(1u, w - 1u);
+        const auto *chars = static_cast<const uint8_t *>(src->d_data);
+        auto *outBytes = static_cast<uint8_t *>(dst->d_data);
+        const U64 rows = src->row_count;
+        for (U64 r = 0; r < rows; ++r) {
+            U64 val = 0ull;
+            if (umaValid(src->d_valid_bits, r)) {
+                U64 start = src->d_offs[r];
+                U64 sz = src->d_lens ? U64(src->d_lens[r]) : (U64(src->d_offs[r + 1u]) - start);
+                if (start > src->byte_count || sz > src->byte_count - start) return bounds;
+                if (sz > maxLen) return overflow;
+                if (w == 1u) {
+                    val = sz ? (1ull + chars[start]) : 0ull;
+                } else {
+                    val = sz;
+                    for (U32 b = 0; b < sz; ++b) val |= U64(chars[start + b]) << (8u * (w - b - 1u));
+                }
+            }
+            std::memcpy(outBytes + r * w, &val, w);
+        }
+        return finish(dst, rows, nullptr, src->d_valid_bits);
+    }
     Scratch error(4);
     if (!error.ptr) return allocation;
     *error.words() = 0;
@@ -306,8 +345,9 @@ extern "C" int32_t tenzza_prim_pack_bool_to_bitmask(const uint8_t *data, const U
     if (device || (count && (!data || !dst))) return invalid;
     if (count > UINT32_MAX) return overflow;
     if (!count) return 0;
-    if (count <= kUmaBitLimit) {
-        if (m8::hasPendingWork() && !m8::flush()) return launch;
+    if (count <= kUmaBitLimit && !m8::inBatch() &&
+        !m8::isPtrPending(data) && !m8::isPtrPending(valid) && !m8::isPtrPending(mask) &&
+        (!intersect || !m8::isPtrPending(dst))) {
         U64 words = (count + 63ull) / 64ull;
         for (U64 w = 0; w < words; ++w) {
             U64 beg = w * 64ull;
@@ -325,7 +365,7 @@ extern "C" int32_t tenzza_prim_pack_bool_to_bitmask(const uint8_t *data, const U
     }
     Args args{U32(count)};
     args.mode = intersect;
-    return args.run("prim_pack", (count + 63) / 64, {data, valid, mask, dst, nullptr}) ? 0 : launch;
+    return args.runRW("prim_pack", (count + 63) / 64, {data, valid, mask, dst, nullptr}, (1u << 3)) ? 0 : launch;
 }
 
 extern "C" int32_t tenzza_prim_prefix_sum(const Column *src, const uint8_t *heads, uint8_t exclusive,
@@ -336,9 +376,22 @@ extern "C" int32_t tenzza_prim_prefix_sum(const Column *src, const uint8_t *head
     if (!count) return finish(dst, 0);
     if (!src->d_data || !dst->d_data) return invalid;
     if (width(src->dtype) != 4 && width(src->dtype) != 8) return unsupported;
-    m8::BatchScope batch;
-    int status = scan(src->d_data, dst->d_data, count, src->dtype, exclusive, src->d_valid_bits, heads);
-    return status ? status : finish(dst, count, nullptr, src->d_valid_bits);
+    const bool topLevel = !m8::inBatch();
+    int status = 0;
+    if (topLevel && count <= kUmaSmallLimit && (src->dtype >= 0 && src->dtype <= 9) &&
+        !m8::isPtrPending(src->d_data) && !m8::isPtrPending(src->d_valid_bits) &&
+        !m8::isPtrPending(heads) && !m8::isPtrPending(dst->d_data)) {
+        status = scan(src->d_data, dst->d_data, count, src->dtype, exclusive, src->d_valid_bits, heads);
+        if (!status) status = finish(dst, count, nullptr, src->d_valid_bits);
+        return status;
+    }
+    {
+        m8::BatchScope batch;
+        status = scan(src->d_data, dst->d_data, count, src->dtype, exclusive, src->d_valid_bits, heads);
+        if (!status) status = finish(dst, count, nullptr, src->d_valid_bits);
+    }
+    if (!status && topLevel && m8::hasPendingWork() && !m8::flush()) return launch;
+    return status;
 }
 
 extern "C" int32_t tenzza_prim_select_nonzero(const uint8_t *flags, const U64 *mask, U64 count,
@@ -347,14 +400,36 @@ extern "C" int32_t tenzza_prim_select_nonzero(const uint8_t *flags, const U64 *m
     *selected = 0;
     if (!count) return 0;
     if (count > INT32_MAX) return overflow;
-    if (count <= kUmaBitLimit) {
-        if (m8::hasPendingWork() && !m8::flush()) return launch;
+    if (count <= kUmaBitLimit && !m8::shaderValidationEnabled()) {
+        if (!m8::flushIfAnyPending({flags, mask, output})) return launch;
         U64 outN = 0;
-        for (U64 i = 0; i < count; ++i) {
-            bool ok = (!flags || flags[i] != 0) && umaValid(mask, i);
-            if (ok) output[outN++] = U32(i);
+        if (!flags && mask) {
+            const U64 fullWords = count >> 6u;
+            for (U64 w = 0; w < fullWords; ++w) {
+                U64 bits = mask[w];
+                const U32 base = U32(w << 6u);
+                while (bits) {
+                    output[outN++] = base + U32(__builtin_ctzll(bits));
+                    bits &= (bits - 1ull);
+                }
+            }
+            const U32 rem = U32(count & 63ull);
+            if (rem) {
+                U64 bits = mask[fullWords] & ((1ull << rem) - 1ull);
+                const U32 base = U32(fullWords << 6u);
+                while (bits) {
+                    output[outN++] = base + U32(__builtin_ctzll(bits));
+                    bits &= (bits - 1ull);
+                }
+            }
+        } else {
+            for (U64 i = 0; i < count; ++i) {
+                bool ok = (!flags || flags[i] != 0) && umaValid(mask, i);
+                if (ok) output[outN++] = U32(i);
+            }
         }
         *selected = outN;
+        m8::markValidRowIds(output, outN, count);
         return 0;
     }
     Args args{U32(count), U32((count + 1023) / 1024)};
@@ -369,7 +444,9 @@ extern "C" int32_t tenzza_prim_select_nonzero(const uint8_t *flags, const U64 *m
         args.mode = 1;
         if (!args.run("prim_select", 256ull * args.rows, {flags, mask, offsets.ptr, output})) return launch;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
     *selected = offsets.words()[args.rows];
+    m8::markValidRowIds(output, *selected, count);
     return 0;
 }
 
@@ -378,6 +455,7 @@ extern "C" int32_t tenzza_prim_gather(const Column *src, const int32_t *ids, U64
     Column resolved{};
     std::shared_ptr<const void> pin;
     Scratch dictCodesBuf(0);
+    Scratch dictErrBuf(0);
     bool allowFlatNullIds = false;
     if (src && src->storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
         resolved = *src;
@@ -435,8 +513,9 @@ extern "C" int32_t tenzza_prim_gather(const Column *src, const int32_t *ids, U64
                 if (!dictCodesBuf.ptr) {
                     Scratch tmp(count * 4ull);
                     if (!tmp.ptr) return allocation;
-                    if (count <= kUmaSmallLimit) {
-                        if (m8::hasPendingWork() && !m8::flush()) return launch;
+                    if (count <= 32768ull && !m8::shaderValidationEnabled() && !m8::inBatch() &&
+                        !m8::isPtrPending(ids) && !m8::isPtrPending(resolved.d_dict_codes) &&
+                        !m8::isPtrPending(resolved.d_valid_bits)) {
                         auto *outC = static_cast<int32_t *>(tmp.ptr);
                         for (U64 i = 0; i < count; ++i) {
                             U64 idx = ids ? U64(U32(ids[i])) : i;
@@ -453,12 +532,11 @@ extern "C" int32_t tenzza_prim_gather(const Column *src, const int32_t *ids, U64
                     } else {
                         Scratch err(4);
                         if (!err.ptr) return allocation;
-                        *err.words() = 0;
+                        if (!m8::fillZero(err.ptr, 4)) return launch;
                         Args cargs{U32(count), U32(resolved.row_count), 4, TENZZA_DTYPE_I32, allowNull, U32(ids == nullptr)};
                         if (!cargs.run("prim_dict_codes", count,
                                 {resolved.d_dict_codes, resolved.d_valid_bits, ids, tmp.ptr, err.ptr})) return launch;
-                        if (!m8::flush()) return launch;
-                        if (*err.words()) return bounds;
+                        std::swap(dictErrBuf.ptr, err.ptr);
                     }
                     std::swap(dictCodesBuf.ptr, tmp.ptr);
                 }
@@ -486,8 +564,14 @@ extern "C" int32_t tenzza_prim_gather(const Column *src, const int32_t *ids, U64
     if (strings ? (!dst->d_offs || (args.rows && !src->d_offs)) :
                   (!dst->d_data || (args.rows && !src->d_data))) return invalid;
     args.first = src->byte_count;
-    if (count <= kUmaSmallLimit && (!strings ? (dst->d_data != src->d_data) : (dst->d_offs != src->d_offs && dst->d_data != src->d_data))) {
-        if (m8::hasPendingWork() && !m8::flush()) return launch;
+    const bool gatherInputsPending = m8::isPtrPending(src->d_data) || m8::isPtrPending(src->d_valid_bits) ||
+        m8::isPtrPending(src->d_offs) || m8::isPtrPending(src->d_lens) || m8::isPtrPending(ids) ||
+        m8::isPtrPending(dst->d_data) || m8::isPtrPending(dst->d_valid_bits);
+    const U64 gatherUmaLimit = strings ? 32768ull : kUmaSmallLimit;
+    if (count <= gatherUmaLimit && !dictErrBuf.ptr && !m8::shaderValidationEnabled() &&
+        (strings || (!m8::inBatch() && !gatherInputsPending)) &&
+        (!strings ? (dst->d_data != src->d_data) : (dst->d_offs != src->d_offs && dst->d_data != src->d_data))) {
+        if (gatherInputsPending && !m8::flush()) return launch;
         bool anyNull = false;
         U64 words = (count + 63ull) / 64ull;
         if (dst->d_valid_bits) std::memset(dst->d_valid_bits, 0, size_t(words) * 8u);
@@ -554,41 +638,112 @@ extern "C" int32_t tenzza_prim_gather(const Column *src, const int32_t *ids, U64
     const bool needFlags = dst->d_valid_bits != nullptr || src->d_valid_bits != nullptr || allowNull != 0;
     Scratch flags(needFlags ? count : 0), error(4), lengths(strings ? 4 * (count + 1) : 0);
     if ((needFlags && !flags.ptr) || !error.ptr || (strings && !lengths.ptr)) return allocation;
-    *error.words() = 0;
-    {
-        m8::BatchScope batch;
-        if (!args.run("prim_gather", count, {src->d_data, src->d_valid_bits, ids, dst->d_data, flags.ptr,
-                                             error.ptr, src->d_offs, src->d_lens, lengths.ptr})) return launch;
-        if (strings) {
-            if (!m8::flush()) return launch;
-            if (*error.words()) return bounds;
-            lengths.words()[count] = 0;
+    if (!m8::fillZero(error.ptr, 4)) return launch;
+    if (strings) {
+        const bool canOverflow32 = (src->byte_count > UINT32_MAX / count);
+        const bool wantIndirectCopy = !canOverflow32 && ((dst->d_data != nullptr && src->d_data != nullptr) || dst->d_lens != nullptr);
+        Scratch indBuf(wantIndirectCopy ? 16 : 0);
+        Scratch anyNullBuf(needFlags ? 4 : 0);
+        if ((wantIndirectCopy && !indBuf.ptr) || (needFlags && !anyNullBuf.ptr)) return allocation;
+        U64 capacity = dst->byte_count;
+        {
+            m8::BatchScope batch;
+            if (!args.runRW("prim_gather", count, {src->d_data, src->d_valid_bits, ids, dst->d_data, flags.ptr,
+                                                   error.ptr, src->d_offs, src->d_lens, lengths.ptr},
+                            (1u << 3) | (1u << 4) | (1u << 5) | (1u << 8))) return launch;
             int status = scan(lengths.ptr, dst->d_offs, count + 1, TENZZA_DTYPE_U32, 1);
             if (status) return status;
-            if (!m8::flush()) return launch;
-            U64 total = dst->d_offs[count];
-            if (src->byte_count > UINT32_MAX / count) {
-                U64 exact = 0;
-                for (U64 row = 0; row < count; ++row) exact += lengths.words()[row];
-                if (exact != total) return overflow;
+            if (wantIndirectCopy) {
+                struct { U32 count, groups, hasCap, capBytes, hasDstData, hasDstLens, pad0, pad1; } indCfg{
+                    U32(count), U32((count + 255ull) / 256ull),
+                    (capacity != 0ull && capacity <= UINT32_MAX) ? 1u : 0u,
+                    U32(std::min<U64>(capacity, UINT32_MAX)),
+                    (dst->d_data != nullptr && src->d_data != nullptr) ? 1u : 0u,
+                    (dst->d_lens != nullptr) ? 1u : 0u, 0u, 0u};
+                if (!m8::dispatch("prim_make_indirect_str_copy", 1,
+                                  {dictErrBuf.ptr, error.ptr, dst->d_offs, indBuf.ptr},
+                                  &indCfg, sizeof(indCfg))) return launch;
+                struct { U32 count, hasDstData, hasDstLens, pad; } strCfg{
+                    U32(count),
+                    (dst->d_data != nullptr && src->d_data != nullptr) ? 1u : 0u,
+                    (dst->d_lens != nullptr) ? 1u : 0u, 0u};
+                if (!m8::dispatchIndirect("prim_strings_ind", indBuf.ptr, 256,
+                                          {src->d_data, ids, src->d_offs, lengths.ptr, dst->d_offs,
+                                           dst->d_data, dst->d_lens},
+                                          &strCfg, sizeof(strCfg))) return launch;
             }
-            if (dst->d_lens) std::memcpy(dst->d_lens, lengths.ptr, 4 * count);
-            U64 capacity = dst->byte_count;
-            dst->byte_count = total;
-            if (total && dst->d_data) {
-                if (!src->d_data || (capacity && capacity < total)) return bounds;
-                if (!m8::dispatch("prim_strings", count, {src->d_data, ids, src->d_offs, lengths.ptr,
-                                                           dst->d_offs, dst->d_data})) return launch;
+            if (needFlags) {
+                if (!m8::fillZero(anyNullBuf.ptr, 4)) return launch;
+                Args packArgs{U32(count)};
+                if (!packArgs.runRW("prim_pack", (count + 63) / 64,
+                                    {flags.ptr, nullptr, nullptr, dst->d_valid_bits, anyNullBuf.ptr},
+                                    (1u << 3) | (1u << 4))) return launch;
+            } else if (dst->d_valid_bits) {
+                Args packArgs{U32(count)};
+                if (!packArgs.runRW("prim_pack", (count + 63) / 64,
+                                    {nullptr, nullptr, nullptr, dst->d_valid_bits, nullptr},
+                                    (1u << 3))) return launch;
             }
-            return finish(dst, count, flags.ptr);
         }
+        if (m8::hasPendingWork() && !m8::flush()) return launch;
+        if ((dictErrBuf.ptr && *dictErrBuf.words()) || *error.words()) return bounds;
+        U64 total = dst->d_offs[count];
+        if (canOverflow32) {
+            U64 exact = 0;
+            for (U64 row = 0; row < count; ++row) exact += lengths.words()[row];
+            if (exact != total) return overflow;
+        }
+        dst->byte_count = total;
+        if (total && dst->d_data) {
+            if (!src->d_data || (capacity && capacity < total)) return bounds;
+        }
+        if (!wantIndirectCopy) {
+            if (dst->d_lens) std::memcpy(dst->d_lens, lengths.ptr, 4 * count);
+            if (total && dst->d_data) {
+                if (!m8::dispatchRW("prim_strings", count, {src->d_data, ids, src->d_offs, lengths.ptr,
+                                                             dst->d_offs, dst->d_data},
+                                    (1u << 5))) return launch;
+            }
+        }
+        dst->row_count = count;
+        dst->has_nulls = needFlags ? (*anyNullBuf.words() != 0u) : 0u;
+        return 0;
+    }
+    {
+        m8::BatchScope batch;
+        if (!args.runRW("prim_gather", count, {src->d_data, src->d_valid_bits, ids, dst->d_data, flags.ptr,
+                                               error.ptr, src->d_offs, src->d_lens, lengths.ptr},
+                        (1u << 3) | (1u << 4) | (1u << 5) | (1u << 8))) return launch;
+        const bool provablyInBounds = (ids == nullptr || allowNull != 0 ||
+                                       m8::isRowIdsValidFor(ids, count, src->row_count));
         if (needFlags) {
+            if (provablyInBounds && src->d_valid_bits == nullptr && allowNull == 0 && dst->d_valid_bits != nullptr) {
+                Args packArgs{U32(count)};
+                if (!packArgs.runRW("prim_pack", (count + 63) / 64,
+                                    {nullptr, nullptr, nullptr, dst->d_valid_bits, nullptr},
+                                    (1u << 3))) return launch;
+                dst->row_count = count;
+                dst->has_nulls = 0;
+                return 0;
+            }
             int rc = finish(dst, count, flags.ptr);
             if (rc) return rc;
-            return *error.words() ? bounds : 0;
+            if (!provablyInBounds) {
+                if (m8::hasPendingWork() && !m8::flush()) return launch;
+                if (*error.words()) return bounds;
+                m8::markValidRowIds(ids, count, src->row_count);
+            }
+            return 0;
+        }
+        if (provablyInBounds) {
+            dst->row_count = count;
+            dst->has_nulls = 0;
+            return 0;
         }
     }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
     if (*error.words()) return bounds;
+    if (ids) m8::markValidRowIds(ids, count, src->row_count);
     dst->row_count = count;
     dst->has_nulls = 0;
     return 0;
@@ -602,9 +757,12 @@ extern "C" int32_t tenzza_prim_radix_sort(const Column *keys, const U32 *values,
     if (!count) return finish(dst, 0);
     U32 keyWidth = width(keys->dtype);
     if (!keyWidth) return unsupported;
-    if (!keys->d_data || !dst->d_data) return invalid;
-    if (count <= 4096ull && keyWidth <= 8u) {
-        if (m8::hasPendingWork() && !m8::flush()) return launch;
+    if (!keys->d_data) return invalid;
+    const bool wantKeys = (dst->d_data != nullptr);
+    if (keys->row_count && !wantKeys && !output) return invalid;
+    const bool rsPending = m8::isPtrPending(keys->d_data) || m8::isPtrPending(keys->d_valid_bits) ||
+                           m8::isPtrPending(values) || m8::isPtrPending(dst->d_data) || m8::isPtrPending(output);
+    if (count <= 4096ull && keyWidth <= 8u && !m8::inBatch() && !rsPending) {
         const auto *kp = static_cast<const uint8_t *>(keys->d_data);
         const U64 *kv = keys->d_valid_bits;
         const bool desc = (mode & 1u) != 0u;
@@ -668,6 +826,7 @@ extern "C" int32_t tenzza_prim_radix_sort(const Column *keys, const U32 *values,
     if (count > 2048 && (!right.ptr || !hist.ptr || !totals.ptr)) return allocation;
     Scratch payloadOut(output && values == output ? count * 4 : 0);
     if (output && values == output && !payloadOut.ptr) return allocation;
+    const bool topLevelSort = !m8::inBatch();
     {
         m8::BatchScope batch;
         if (count <= 2048) {
@@ -675,10 +834,30 @@ extern "C" int32_t tenzza_prim_radix_sort(const Column *keys, const U32 *values,
             if (!args.runGroups("prim_radix_small", 1, {keys->d_data, keys->d_valid_bits, left.ptr}))
                 return launch;
         } else {
+            U64 activeBytesMask = (keyWidth <= 8u) ? (~0ull) : (~0ull);
+            if (keyWidth >= 4u && keyWidth <= 8u && count >= 65536u) {
+                Scratch diffBuf(8u);
+                if (diffBuf.ptr) {
+                    const U32 dmGroups = std::min<U32>(512u, std::max<U32>(1u, U32((count + 255u) / 256u)));
+                    Args dArgs{U32(count), dmGroups, keyWidth, U32(keys->dtype), mode};
+                    if (m8::fillZero(diffBuf.ptr, 8u) &&
+                        dArgs.runGroups("prim_radix_diff_mask", dmGroups,
+                                        {keys->d_data, keys->d_valid_bits, diffBuf.ptr}) &&
+                        m8::flush()) {
+                        activeBytesMask = *static_cast<const U64 *>(diffBuf.ptr);
+                    }
+                }
+            }
             Args args{U32(count), numTiles, keyWidth, U32(keys->dtype), mode};
             void *input = left.ptr, *result = right.ptr;
             U32 totalPasses = keyWidth + (keys->d_valid_bits != nullptr);
-            for (args.pass = 0; args.pass < totalPasses; ++args.pass) {
+            bool isFirstPass = true;
+            for (U32 p = 0; p < totalPasses; ++p) {
+                if (p < keyWidth && keyWidth <= 8u && (((activeBytesMask >> (p * 8u)) & 0xFFull) == 0ull)) {
+                    continue;
+                }
+                args.pass = p;
+                args.mode = isFirstPass ? (mode | 8u) : (mode & ~8u);
                 if (!args.runGroups("prim_radix_hist", numTiles,
                         {keys->d_data, keys->d_valid_bits, input, hist.ptr}) ||
                     !args.runGroups("prim_radix_scan_tiles", 256, {hist.ptr, totals.ptr}) ||
@@ -687,26 +866,34 @@ extern "C" int32_t tenzza_prim_radix_sort(const Column *keys, const U32 *values,
                         {keys->d_data, keys->d_valid_bits, input, result, hist.ptr, totals.ptr}))
                     return launch;
                 std::swap(input, result);
+                isFirstPass = false;
+            }
+            if (isFirstPass) {
+                if (!m8::dispatchRW("prim_iota", count, {input}, (1u << 0))) return launch;
             }
             sortedIds = input;
         }
-        Column source = *keys;
-        if (copy.ptr) {
-            if (!m8::flush()) return launch;
-            std::memcpy(copy.ptr, keys->d_data, count * keyWidth);
-            source.d_data = copy.ptr;
+        m8::markValidRowIds(sortedIds, count, count);
+        if (wantKeys) {
+            Column source = *keys;
+            if (copy.ptr) {
+                if (!m8::flush()) return launch;
+                std::memcpy(copy.ptr, keys->d_data, count * keyWidth);
+                source.d_data = copy.ptr;
+            }
+            int status = tenzza_prim_gather(&source, static_cast<const int32_t *>(sortedIds), count, 0, dst, device);
+            if (status) return status;
         }
-        int status = tenzza_prim_gather(&source, static_cast<const int32_t *>(sortedIds), count, 0, dst, device);
-        if (status) return status;
         if (output) {
             void *dstPay = payloadOut.ptr ? payloadOut.ptr : static_cast<void *>(output);
-            if (!m8::dispatch("prim_payload", count, {sortedIds, values, dstPay})) return launch;
+            if (!m8::dispatchRW("prim_payload", count, {sortedIds, values, dstPay}, (1u << 2))) return launch;
             if (payloadOut.ptr) {
                 if (!m8::flush()) return launch;
                 std::memcpy(output, payloadOut.ptr, count * 4);
             }
         }
     }
+    if (topLevelSort && m8::hasPendingWork() && !m8::flush()) return launch;
     return 0;
 }
 
@@ -726,14 +913,18 @@ extern "C" int32_t tenzza_prim_compose_row_ids(const int32_t *base, U64 rows, co
     if (!error.ptr) return allocation;
     *error.words() = 0;
     if (!args.run("prim_compose", count, {base, ids, output, error.ptr})) return launch;
+    if (allowNull == 0 && m8::isRowIdsValidFor(ids, count, rows)) return 0;
     if (!m8::flush()) return launch;
-    return *error.words() ? bounds : 0;
+    if (*error.words()) return bounds;
+    if (allowNull == 0) m8::markValidRowIds(ids, count, rows);
+    return 0;
 }
 
 extern "C" int32_t tenzza_prim_fill_spans_u32(const U32 *starts, const U32 *offsets, const U32 *lengths,
         U32 spans, U64 count, U32 *output, int32_t device) {
     if (device || (spans && (!starts || !offsets || !lengths)) || (count && !output)) return invalid;
     if (count > UINT32_MAX) return overflow;
+    if (!m8::flushIfAnyPending({starts, offsets, lengths})) return launch;
     U64 total = 0;
     for (U32 span = 0; span < spans; ++span) {
         if (offsets[span] != total || U64(starts[span]) + lengths[span] > UINT32_MAX + 1ull) return bounds;
@@ -793,6 +984,7 @@ static int runStarts(const Column *keys, Column *unique, U64 *groups, Scratch &i
         int status = tenzza_prim_select_nonzero(static_cast<uint8_t *>(heads.ptr), nullptr, count, ids.words(), groups, 0);
         if (status) return status;
     }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
     ids.words()[*groups] = U32(count);
     return tenzza_prim_gather(keys, static_cast<int32_t *>(ids.ptr), *groups, 0, unique, 0);
 }
@@ -806,7 +998,9 @@ extern "C" int32_t tenzza_prim_rle_unique(const Column *keys, Column *unique, U3
     Scratch ids(4 * (keys->row_count + 1));
     int status = runStarts(keys, unique, groups, ids);
     if (status) return status;
-    return m8::dispatch("prim_lengths", *groups, {ids.ptr, lengths}) ? 0 : launch;
+    if (!m8::dispatch("prim_lengths", *groups, {ids.ptr, lengths})) return launch;
+    if (!m8::inBatch() && m8::hasPendingWork() && !m8::flush()) return launch;
+    return 0;
 }
 
 extern "C" int32_t tenzza_prim_reduce_by_key(const Column *keys, const Column *values, int32_t kind,
