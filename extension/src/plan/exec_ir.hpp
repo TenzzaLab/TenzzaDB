@@ -197,6 +197,328 @@ enum class GpuFusionBoundaryKind : uint8_t {
     FUSION_SCAN_EXPR_TOPN = 4
 };
 
+struct ExecNode;
+
+// ============================================================================
+// Cost-Model Column/Node Statistics & Executor-Decoupled Runtime Stats Sink
+// ============================================================================
+
+struct ColumnStatSummary {
+    bool has_stats;
+    bool can_have_null;
+    bool can_have_no_null;
+    bool has_min_max;
+    bool is_floating_min_max;
+    bool is_unsigned_min_max;
+    bool has_distinct_count;
+    bool has_max_str_len;
+    bool is_dict_encoded_hint;
+    bool is_all_ascii_hint;
+    int64_t min_i64;
+    int64_t max_i64;
+    double min_f64;
+    double max_f64;
+    double null_ratio;
+    uint64_t distinct_count;
+    uint32_t avg_str_len;
+    uint32_t max_str_len;
+    uint64_t compressed_bytes;
+
+    ColumnStatSummary()
+        : has_stats(false),
+          can_have_null(true),
+          can_have_no_null(true),
+          has_min_max(false),
+          is_floating_min_max(false),
+          is_unsigned_min_max(false),
+          has_distinct_count(false),
+          has_max_str_len(false),
+          is_dict_encoded_hint(false),
+          is_all_ascii_hint(false),
+          min_i64(0),
+          max_i64(0),
+          min_f64(0.0),
+          max_f64(0.0),
+          null_ratio(0.05),
+          distinct_count(0ULL),
+          avg_str_len(16u),
+          max_str_len(64u),
+          compressed_bytes(0ULL) {}
+};
+
+struct EstimatedNodeStats {
+    bool populated;
+    bool from_runtime_aqe;
+    uint64_t est_rows;
+    uint64_t est_ndv;
+    uint32_t est_row_bytes;
+    uint64_t est_vram_bytes;
+    uint64_t source_table_hash;
+    uint64_t source_committed_epoch;
+    uint64_t stage_fingerprint;
+    std::vector<ColumnStatSummary> col_stats;
+
+    EstimatedNodeStats()
+        : populated(false),
+          from_runtime_aqe(false),
+          est_rows(0ULL),
+          est_ndv(0ULL),
+          est_row_bytes(0u),
+          est_vram_bytes(0ULL),
+          source_table_hash(0ULL),
+          source_committed_epoch(0ULL),
+          stage_fingerprint(0ULL) {}
+};
+
+struct BreakerStatsKey {
+    uint64_t table_hash;
+    uint64_t committed_epoch;
+    uint64_t stage_fingerprint;
+
+    BreakerStatsKey()
+        : table_hash(0ULL), committed_epoch(0ULL), stage_fingerprint(0ULL) {}
+
+    BreakerStatsKey(uint64_t table_hash_p,
+                    uint64_t committed_epoch_p,
+                    uint64_t stage_fingerprint_p)
+        : table_hash(table_hash_p),
+          committed_epoch(committed_epoch_p),
+          stage_fingerprint(stage_fingerprint_p) {}
+
+    bool operator==(const BreakerStatsKey &other) const {
+        return table_hash == other.table_hash &&
+               committed_epoch == other.committed_epoch &&
+               stage_fingerprint == other.stage_fingerprint;
+    }
+};
+
+struct BreakerStatsKeyHash {
+    size_t operator()(const BreakerStatsKey &k) const {
+        uint64_t h = 14695981039346656037ULL;
+        const uint64_t fields[3] = {k.table_hash, k.committed_epoch, k.stage_fingerprint};
+        for (size_t i = 0u; i < 3u; ++i) {
+            uint64_t v = fields[i];
+            for (unsigned b = 0u; b < 8u; ++b) {
+                h ^= (v & 0xFFULL);
+                h *= 1099511628211ULL;
+                v >>= 8u;
+            }
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+struct ObservedBreakerStats {
+    uint64_t actual_rows;
+    uint64_t actual_ndv;
+    uint64_t actual_vram_bytes;
+    double actual_gpu_time_ms;
+    uint64_t observation_count;
+
+    ObservedBreakerStats()
+        : actual_rows(0ULL),
+          actual_ndv(0ULL),
+          actual_vram_bytes(0ULL),
+          actual_gpu_time_ms(0.0),
+          observation_count(0ULL) {}
+};
+
+// Pure-plan abstract sink implemented by optimizer::RuntimeStatsCache so executor/
+// can record observed pipeline-breaker actuals with ZERO includes of optimizer/.
+class IRuntimeStatsSink {
+public:
+    virtual ~IRuntimeStatsSink() {}
+    virtual void RecordObservedBreakerStats(const BreakerStatsKey &key,
+                                            const ObservedBreakerStats &stats) = 0;
+};
+
+// ============================================================================
+// v2 Physical Plan IR (decoupled from executor/ runtime state)
+// ============================================================================
+
+enum class ExprExecTier : uint8_t {
+    AotCompiled = 0,
+    E5WholeStageJit = 1,
+    E3BytecodeVM = 2,
+};
+
+enum class AotTemplateId : uint8_t {
+    None = 0,
+    TinyAlu = 1,
+    SortTinyAluTopN = 2,
+    AggTinyAlu = 3,
+    StringDictLift = 4,
+    CondAffineSum = 5,
+    ExtractYear = 6,
+    DateTruncMin = 7,
+    DecimalDiscountRevenue = 8,
+    LinearSumLift = 9,
+    RleEvalLift = 10,
+    DictDomainLift = 11,
+};
+
+enum class ScanStrategy : uint8_t {
+    DuckDbChunkUpload = 0,
+    DuckDbResidentCompressed = 1,
+    DirectStorageGpuResident = 2,
+    DirectStorageCpuDecode = 3,
+    TzdbNativeCpuOrGpu = 4,
+};
+
+enum class AggStrategy : uint8_t {
+    UngroupedFast = 0,
+    HashGroupedGlobal = 1,
+    HashGroupedPartitioned = 2,
+    DictLiftedGrouped = 3,
+    SubtreeMultiAgg = 4,
+    TwoStageCompressed = 5,
+    RollupFromCachedProducer = 6,
+    ChunkedVarcharGrouped = 7,
+};
+
+enum class JoinStrategy : uint8_t {
+    HashJoinMaterialized = 0,
+    HashJoinZeroMatStar = 1,
+    HashJoinPartitioned = 2,
+    HashJoinSipPushdown = 3,
+    NestedLoopOrRangeJoin = 4,
+    AsofJoin = 5,
+    DelimJoin = 6,
+};
+
+enum class SortStrategy : uint8_t {
+    FullRadixOrMergeSort = 0,
+    TopNHeapOrPartial = 1,
+    TinyAluFusedTopN = 2,
+    ChunkedVarcharTopN = 3,
+};
+
+enum class WindowStrategy : uint8_t {
+    GeneralPartitioned = 0,
+    QualifyTopK = 1,
+    BoundedRowsFrame = 2,
+    ScratchPartitioned = 3,
+};
+
+enum class StringStrategy : uint8_t {
+    FlatMaterialized = 0,
+    DictCodePropagated = 1,
+    ShortStrKey128 = 2,
+    ChunkedVarchar = 3,
+    CompressedNative = 4,
+};
+
+enum class FusionBoundaryPlanKind : uint8_t {
+    None = 0,
+    LeanAot = 1,
+    JoinProbeExprAgg = 2,
+    WholeStageE5Jit = 3,
+    ScanExprTopN = 4,
+};
+
+struct AqeFallbackPolicy {
+    bool allow_hash_partition_fallback;
+    bool allow_spill_to_host;
+    bool allow_morsel_chunking;
+    bool allow_tier1_downgrade;
+    bool allow_side_swap;
+    bool allow_runtime_sip;
+    uint64_t vram_trigger_bytes;
+    uint64_t row_count_trigger;
+    std::vector<JoinStrategy> allowed_join_strategies;
+    std::vector<AggStrategy> allowed_agg_strategies;
+
+    AqeFallbackPolicy()
+        : allow_hash_partition_fallback(true),
+          allow_spill_to_host(true),
+          allow_morsel_chunking(true),
+          allow_tier1_downgrade(true),
+          allow_side_swap(true),
+          allow_runtime_sip(true),
+          vram_trigger_bytes(0ULL),
+          row_count_trigger(0ULL) {}
+};
+
+struct DictPropagationMeta {
+    uint64_t dict_input_mask;
+    uint64_t dict_output_mask;
+    bool can_lift_agg_on_codes;
+    bool can_lift_join_on_codes;
+    bool can_lift_filter_on_codes;
+
+    DictPropagationMeta()
+        : dict_input_mask(0ULL),
+          dict_output_mask(0ULL),
+          can_lift_agg_on_codes(false),
+          can_lift_join_on_codes(false),
+          can_lift_filter_on_codes(false) {}
+};
+
+struct PhysicalNodePlan {
+    const ExecNode *exec_node;
+    ExecutionTier execution_tier;
+    ExprExecTier expr_tier;
+    ExprExecTier fallback_expr_tier;
+    AotTemplateId aot_template;
+    ScanStrategy scan_strategy;
+    AggStrategy agg_strategy;
+    JoinStrategy join_strategy;
+    SortStrategy sort_strategy;
+    WindowStrategy window_strategy;
+    StringStrategy string_strategy;
+    GpuFusionBoundaryKind fusion_boundary;
+    FusionBoundaryPlanKind fusion_kind;
+    uint32_t pipeline_stage_id;
+    bool is_pipeline_breaker;
+    uint64_t estimated_rows;
+    uint64_t estimated_vram_bytes;
+    uint64_t dag_cte_key;
+    bool use_sip_bloom;
+    bool swap_join_sides;
+    uint32_t residual_build_group_id;
+    uint64_t initial_morsel_rows;
+    bool use_morsel_streaming;
+    bool skip_gpu_over_vram;
+    bool set_disable_spec_expr_flag;
+    bool subtree_multi_agg_matched;
+    bool cost_selected;
+    std::vector<uint32_t> fd_stripped_group_indices;
+    std::vector<uint32_t> fd_passthrough_agg_indices;
+    DictPropagationMeta dict_meta;
+    AqeFallbackPolicy aqe_fallback;
+    std::string selected_variant;
+    std::vector<PhysicalNodePlan> children;
+
+    PhysicalNodePlan()
+        : exec_node(nullptr),
+          execution_tier(ExecutionTier::Tier2Spec),
+          expr_tier(ExprExecTier::E3BytecodeVM),
+          fallback_expr_tier(ExprExecTier::E3BytecodeVM),
+          aot_template(AotTemplateId::None),
+          scan_strategy(ScanStrategy::DuckDbChunkUpload),
+          agg_strategy(AggStrategy::HashGroupedGlobal),
+          join_strategy(JoinStrategy::HashJoinMaterialized),
+          sort_strategy(SortStrategy::FullRadixOrMergeSort),
+          window_strategy(WindowStrategy::GeneralPartitioned),
+          string_strategy(StringStrategy::FlatMaterialized),
+          fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE),
+          fusion_kind(FusionBoundaryPlanKind::None),
+          pipeline_stage_id(0u),
+          is_pipeline_breaker(false),
+          estimated_rows(0ULL),
+          estimated_vram_bytes(0ULL),
+          dag_cte_key(0ULL),
+          use_sip_bloom(false),
+          swap_join_sides(false),
+          residual_build_group_id(0u),
+          initial_morsel_rows(0ULL),
+          use_morsel_streaming(false),
+          skip_gpu_over_vram(false),
+          set_disable_spec_expr_flag(false),
+          subtree_multi_agg_matched(false),
+          cost_selected(false) {}
+};
+
 // Self-contained executable relational node cloned from DuckDB's post-optimizer LogicalOperator.
 struct ExecNode {
     ExecNodeKind kind;
@@ -293,6 +615,10 @@ struct ExecNode {
     GpuFusionBoundaryKind opt_fusion_boundary;
     bool opt_is_pipeline_breaker;
     uint64_t opt_dict_output_mask;
+
+    // Phase-2 cost-model statistics & physical plan selection payload
+    EstimatedNodeStats est_stats;
+    PhysicalNodePlan phys_plan;
 
     ExecNode()
         : kind(ExecNodeKind::EMPTY_RESULT),
@@ -504,145 +830,6 @@ struct FragmentSubtreeMultiAggSpec {
           topn_has_filter_ne(false),
           topn_filter_ne_val(0),
           topn_key_storage_oid(0) {}
-};
-
-// ============================================================================
-// v2 Physical Plan IR (decoupled from executor/ runtime state)
-// ============================================================================
-
-enum class ExprExecTier : uint8_t {
-    AotCompiled = 0,
-    E5WholeStageJit = 1,
-    E3BytecodeVM = 2,
-};
-
-enum class AotTemplateId : uint8_t {
-    None = 0,
-    TinyAlu = 1,
-    SortTinyAluTopN = 2,
-    AggTinyAlu = 3,
-    StringDictLift = 4,
-    CondAffineSum = 5,
-    ExtractYear = 6,
-    DateTruncMin = 7,
-    DecimalDiscountRevenue = 8,
-    LinearSumLift = 9,
-    RleEvalLift = 10,
-    DictDomainLift = 11,
-};
-
-enum class ScanStrategy : uint8_t {
-    DuckDbChunkUpload = 0,
-    DuckDbResidentCompressed = 1,
-    DirectStorageGpuResident = 2,
-    DirectStorageCpuDecode = 3,
-    TzdbNativeCpuOrGpu = 4,
-};
-
-enum class AggStrategy : uint8_t {
-    UngroupedFast = 0,
-    HashGroupedGlobal = 1,
-    HashGroupedPartitioned = 2,
-    DictLiftedGrouped = 3,
-    SubtreeMultiAgg = 4,
-    TwoStageCompressed = 5,
-    RollupFromCachedProducer = 6,
-    ChunkedVarcharGrouped = 7,
-};
-
-enum class JoinStrategy : uint8_t {
-    HashJoinMaterialized = 0,
-    HashJoinZeroMatStar = 1,
-    HashJoinPartitioned = 2,
-    HashJoinSipPushdown = 3,
-    NestedLoopOrRangeJoin = 4,
-    AsofJoin = 5,
-    DelimJoin = 6,
-};
-
-enum class SortStrategy : uint8_t {
-    FullRadixOrMergeSort = 0,
-    TopNHeapOrPartial = 1,
-    TinyAluFusedTopN = 2,
-    ChunkedVarcharTopN = 3,
-};
-
-enum class WindowStrategy : uint8_t {
-    GeneralPartitioned = 0,
-    QualifyTopK = 1,
-    BoundedRowsFrame = 2,
-    ScratchPartitioned = 3,
-};
-
-struct AqeFallbackPolicy {
-    bool allow_hash_partition_fallback;
-    bool allow_spill_to_host;
-    bool allow_morsel_chunking;
-    bool allow_tier1_downgrade;
-    uint64_t vram_trigger_bytes;
-    uint64_t row_count_trigger;
-
-    AqeFallbackPolicy()
-        : allow_hash_partition_fallback(true),
-          allow_spill_to_host(true),
-          allow_morsel_chunking(true),
-          allow_tier1_downgrade(true),
-          vram_trigger_bytes(0ULL),
-          row_count_trigger(0ULL) {}
-};
-
-struct DictPropagationMeta {
-    uint64_t dict_input_mask;
-    uint64_t dict_output_mask;
-    bool can_lift_agg_on_codes;
-    bool can_lift_join_on_codes;
-    bool can_lift_filter_on_codes;
-
-    DictPropagationMeta()
-        : dict_input_mask(0ULL),
-          dict_output_mask(0ULL),
-          can_lift_agg_on_codes(false),
-          can_lift_join_on_codes(false),
-          can_lift_filter_on_codes(false) {}
-};
-
-struct PhysicalNodePlan {
-    const ExecNode *exec_node;
-    ExecutionTier execution_tier;
-    ExprExecTier expr_tier;
-    AotTemplateId aot_template;
-    ScanStrategy scan_strategy;
-    AggStrategy agg_strategy;
-    JoinStrategy join_strategy;
-    SortStrategy sort_strategy;
-    WindowStrategy window_strategy;
-    GpuFusionBoundaryKind fusion_boundary;
-    uint32_t pipeline_stage_id;
-    bool is_pipeline_breaker;
-    uint64_t estimated_rows;
-    uint64_t estimated_vram_bytes;
-    uint64_t dag_cte_key;
-    DictPropagationMeta dict_meta;
-    AqeFallbackPolicy aqe_fallback;
-    std::string selected_variant;
-    std::vector<PhysicalNodePlan> children;
-
-    PhysicalNodePlan()
-        : exec_node(nullptr),
-          execution_tier(ExecutionTier::Tier2Spec),
-          expr_tier(ExprExecTier::E3BytecodeVM),
-          aot_template(AotTemplateId::None),
-          scan_strategy(ScanStrategy::DuckDbChunkUpload),
-          agg_strategy(AggStrategy::HashGroupedGlobal),
-          join_strategy(JoinStrategy::HashJoinMaterialized),
-          sort_strategy(SortStrategy::FullRadixOrMergeSort),
-          window_strategy(WindowStrategy::GeneralPartitioned),
-          fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE),
-          pipeline_stage_id(0u),
-          is_pipeline_breaker(false),
-          estimated_rows(0ULL),
-          estimated_vram_bytes(0ULL),
-          dag_cte_key(0ULL) {}
 };
 
 // ============================================================================

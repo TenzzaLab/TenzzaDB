@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cost & VRAM budget formulas built atop GpuHardwareCostProfile
+// (`planner/gpu_cost_model.hpp` — zero ODR duplication, legal optimizer -> planner edge).
+// Strict -std=c++11; ZERO executor/ includes.
+#pragma once
+
+#include "plan/exec_ir.hpp"
+#include "planner/gpu_cost_model.hpp"
+
+#include "common/duckdb_type_bridge.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
+namespace duckdb {
+namespace tenzza {
+
+namespace cost_detail {
+
+inline uint64_t SaturatingMulU64(uint64_t a, uint64_t b) {
+    if (a == 0ULL || b == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    if (a > max_u64 / b) {
+        return max_u64;
+    }
+    return a * b;
+}
+
+inline uint64_t ScaleBytesU64(uint64_t base_bytes, double factor) {
+    if (base_bytes == 0ULL || !std::isfinite(factor) || factor <= 0.0) {
+        return 0ULL;
+    }
+    const double scaled = static_cast<double>(base_bytes) * factor;
+    if (!std::isfinite(scaled) ||
+        scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max())) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return static_cast<uint64_t>(scaled);
+}
+
+inline uint32_t EstimateExprReturnBytes(const Expression *expr, uint32_t default_varchar_bytes) {
+    if (expr == nullptr) {
+        return 8u;
+    }
+    const size_t scalar_w = DuckDbScalarByteWidth(expr->return_type);
+    if (scalar_w > 0u) {
+        return static_cast<uint32_t>(scalar_w);
+    }
+    if (expr->return_type.id() == LogicalTypeId::VARCHAR ||
+        expr->return_type.id() == LogicalTypeId::BLOB) {
+        return default_varchar_bytes + 16u;
+    }
+    return 16u;
+}
+
+} // namespace cost_detail
+
+inline bool IsExecNodePipelineBreaker(ExecNodeKind kind) {
+    switch (kind) {
+    case ExecNodeKind::AGGREGATE:
+    case ExecNodeKind::COMPARISON_JOIN:
+    case ExecNodeKind::ANY_JOIN:
+    case ExecNodeKind::CROSS_PRODUCT:
+    case ExecNodeKind::DELIM_JOIN:
+    case ExecNodeKind::ASOF_JOIN:
+    case ExecNodeKind::DISTINCT:
+    case ExecNodeKind::ORDER_BY:
+    case ExecNodeKind::TOP_N:
+    case ExecNodeKind::WINDOW:
+    case ExecNodeKind::MATERIALIZED_CTE:
+    case ExecNodeKind::SET_OP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Computes the effective per-query GPU VRAM budget in bytes: honors a live
+// arbitrator-supplied budget when non-zero, otherwise 80% of device total VRAM.
+inline uint64_t EffectiveQueryVramBudgetBytes(const GpuHardwareCostProfile &hw,
+                                              uint64_t arbitrator_budget_or_zero) {
+    if (arbitrator_budget_or_zero > 0ULL) {
+        return arbitrator_budget_or_zero;
+    }
+    const uint64_t total_vram =
+        (hw.total_vram_bytes > 0ULL) ? hw.total_vram_bytes : (8ULL << 30);
+    return cost_detail::ScaleBytesU64(total_vram, 0.80);
+}
+
+// Estimates working-set VRAM bytes required by a pipeline breaker or operator node
+// using propagated node/column statistics.
+inline uint64_t EstimateBreakerVramBytes(const ExecNode &node, const EstimatedNodeStats &st) {
+    const uint64_t rows = st.est_rows;
+    const uint32_t row_bytes = (st.est_row_bytes >= 8u) ? st.est_row_bytes : 16u;
+
+    switch (node.kind) {
+    case ExecNodeKind::AGGREGATE: {
+        if (node.groups.empty()) {
+            const uint64_t num_aggs =
+                std::max<uint64_t>(1ULL, static_cast<uint64_t>(node.expressions.size()));
+            return std::max<uint64_t>(4096ULL, num_aggs * 64ULL);
+        }
+        uint32_t key_bytes = 0u;
+        for (size_t g = 0u; g < node.groups.size(); ++g) {
+            key_bytes += cost_detail::EstimateExprReturnBytes(node.groups[g].get(), 16u);
+        }
+        if (key_bytes < 8u) {
+            key_bytes = 8u;
+        }
+        uint32_t agg_state_bytes = 0u;
+        for (size_t a = 0u; a < node.expressions.size(); ++a) {
+            uint32_t slot_w = 16u;
+            if (a < node.extended_agg_specs.size() &&
+                (node.extended_agg_specs[a].is_extended_op ||
+                 node.extended_agg_specs[a].is_distinct ||
+                 node.extended_agg_specs[a].is_quantile)) {
+                slot_w = 32u;
+            }
+            agg_state_bytes += slot_w;
+        }
+        if (agg_state_bytes < 8u) {
+            agg_state_bytes = 8u;
+        }
+        const uint64_t groups =
+            std::max<uint64_t>(1ULL, (st.est_ndv > 0ULL) ? st.est_ndv : rows);
+        const uint64_t raw_bytes =
+            cost_detail::SaturatingMulU64(groups, static_cast<uint64_t>(key_bytes + agg_state_bytes));
+        uint64_t ht_bytes = cost_detail::ScaleBytesU64(raw_bytes, 2.2);
+        if (node.has_grouping_sets && node.grouping_sets.size() > 1u) {
+            const uint64_t mult = std::min<uint64_t>(
+                16ULL, static_cast<uint64_t>(node.grouping_sets.size()));
+            ht_bytes = cost_detail::SaturatingMulU64(ht_bytes, mult);
+        }
+        return ht_bytes;
+    }
+
+    case ExecNodeKind::DISTINCT: {
+        const uint64_t groups =
+            std::max<uint64_t>(1ULL, (st.est_ndv > 0ULL) ? st.est_ndv : rows);
+        const uint64_t raw_bytes =
+            cost_detail::SaturatingMulU64(groups, static_cast<uint64_t>(row_bytes) + 8ULL);
+        return cost_detail::ScaleBytesU64(raw_bytes, 2.2);
+    }
+
+    case ExecNodeKind::COMPARISON_JOIN:
+    case ExecNodeKind::ANY_JOIN:
+    case ExecNodeKind::DELIM_JOIN:
+    case ExecNodeKind::ASOF_JOIN:
+    case ExecNodeKind::CROSS_PRODUCT: {
+        uint64_t build_rows = rows;
+        uint32_t payload_bytes = row_bytes;
+        if (node.children.size() >= 2u) {
+            const size_t build_idx = node.phys_plan.swap_join_sides ? 0u : 1u;
+            if (node.children[build_idx]) {
+                const ExecNode &build_child = *node.children[build_idx];
+                if (build_child.est_stats.populated) {
+                    build_rows = build_child.est_stats.est_rows;
+                    payload_bytes = (build_child.est_stats.est_row_bytes >= 8u)
+                                        ? build_child.est_stats.est_row_bytes
+                                        : row_bytes;
+                } else if (build_child.has_estimated_cardinality) {
+                    build_rows = build_child.estimated_cardinality;
+                }
+            }
+        }
+        uint32_t key_bytes = 0u;
+        for (size_t i = 0u; i < node.join_conditions.size(); ++i) {
+            key_bytes += cost_detail::EstimateExprReturnBytes(
+                node.join_conditions[i].right.get(), 16u);
+        }
+        if (key_bytes < 8u) {
+            key_bytes = 8u;
+        }
+        const uint64_t entry_bytes =
+            static_cast<uint64_t>(key_bytes) + static_cast<uint64_t>(payload_bytes) + 16ULL;
+        const uint64_t raw_bytes = cost_detail::SaturatingMulU64(build_rows, entry_bytes);
+        return cost_detail::ScaleBytesU64(raw_bytes, 2.2);
+    }
+
+    case ExecNodeKind::TOP_N: {
+        uint64_t limit_k = rows;
+        if (node.has_limit && node.limit_val >= 0) {
+            const uint64_t off =
+                (node.offset_val > 0) ? static_cast<uint64_t>(node.offset_val) : 0ULL;
+            limit_k = static_cast<uint64_t>(node.limit_val) + off;
+            if (rows > 0ULL && rows < limit_k) {
+                limit_k = rows;
+            }
+        }
+        const uint64_t raw_bytes =
+            cost_detail::SaturatingMulU64(limit_k, static_cast<uint64_t>(row_bytes));
+        return std::max<uint64_t>(4096ULL, cost_detail::SaturatingMulU64(raw_bytes, 4ULL));
+    }
+
+    case ExecNodeKind::ORDER_BY: {
+        uint32_t key_bytes = 0u;
+        for (size_t i = 0u; i < node.orders.size(); ++i) {
+            key_bytes += cost_detail::EstimateExprReturnBytes(node.orders[i].expression.get(), 16u);
+        }
+        if (key_bytes < 8u) {
+            key_bytes = 8u;
+        }
+        const uint64_t raw_bytes =
+            cost_detail::SaturatingMulU64(rows, static_cast<uint64_t>(key_bytes) + 8ULL);
+        return cost_detail::ScaleBytesU64(raw_bytes, 2.5);
+    }
+
+    case ExecNodeKind::WINDOW: {
+        const uint64_t raw_bytes =
+            cost_detail::SaturatingMulU64(rows, static_cast<uint64_t>(row_bytes) + 24ULL);
+        return cost_detail::ScaleBytesU64(raw_bytes, 2.0);
+    }
+
+    case ExecNodeKind::MATERIALIZED_CTE: {
+        const uint64_t raw_bytes =
+            cost_detail::SaturatingMulU64(rows, static_cast<uint64_t>(row_bytes));
+        return cost_detail::ScaleBytesU64(raw_bytes, 1.25);
+    }
+
+    case ExecNodeKind::SET_OP: {
+        const uint64_t entry_bytes =
+            static_cast<uint64_t>(row_bytes) + (node.setop_all ? 0ULL : 16ULL);
+        const uint64_t raw_bytes = cost_detail::SaturatingMulU64(rows, entry_bytes);
+        return cost_detail::ScaleBytesU64(raw_bytes, node.setop_all ? 1.5 : 2.2);
+    }
+
+    default:
+        return cost_detail::SaturatingMulU64(rows, static_cast<uint64_t>(row_bytes));
+    }
+}
+
+// Estimates GPU expression evaluation latency in microseconds across expression tiers
+// (AotCompiled vs E5WholeStageJit vs E3BytecodeVM), driven strictly by live hardware profile.
+inline double EstimateExprTierCostUs(const GpuHardwareCostProfile &hw,
+                                     ExprExecTier tier,
+                                     uint64_t rows,
+                                     uint32_t instrs,
+                                     bool cache_hit) {
+    const double bw_gbps = (hw.est_hbm_bw_gbps > 1.0) ? hw.est_hbm_bw_gbps : 500.0;
+    const double bytes_per_us = bw_gbps * 1000.0; // 1 GB/s == 1000 B/us
+    const double sms = (hw.sm_count > 0u) ? static_cast<double>(hw.sm_count) : 32.0;
+    const double eff_instrs = static_cast<double>((instrs > 0u) ? instrs : 1u);
+    const double r = static_cast<double>(rows);
+
+    switch (tier) {
+    case ExprExecTier::AotCompiled: {
+        const double launch_us = 12.0;
+        const double mem_us = (r * 16.0) / bytes_per_us;
+        const double alu_us = (r * eff_instrs * 0.0004) / sms;
+        return launch_us + mem_us + alu_us;
+    }
+    case ExprExecTier::E5WholeStageJit: {
+        const double compile_or_lookup_us = cache_hit ? 25.0 : 15000.0;
+        const double mem_us = (r * 18.0) / bytes_per_us;
+        const double alu_us = (r * eff_instrs * 0.0006) / sms;
+        return compile_or_lookup_us + mem_us + alu_us;
+    }
+    case ExprExecTier::E3BytecodeVM:
+    default: {
+        const double launch_us = 15.0;
+        const double mem_us = (r * (24.0 + 4.0 * eff_instrs)) / bytes_per_us;
+        const double vm_us = (r * eff_instrs * 0.0035) / sms;
+        return launch_us + mem_us + vm_us;
+    }
+    }
+}
+
+} // namespace tenzza
+} // namespace duckdb
