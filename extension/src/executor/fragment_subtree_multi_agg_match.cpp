@@ -3,6 +3,7 @@
 // Inspects standard DuckDB post-optimizer logical operators and fixed-width column types;
 // schema-agnostic, strict -std=c++11, pure native dependency.
 #include "executor/fragment_subtree_multi_agg_internal.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 
 #include "tenzza_execution_mode.hpp"
@@ -292,7 +293,7 @@ bool TryUnwrapIntegralCompress(const Expression &expr, const Expression *&inner_
     }
     const auto &fn = expr.Cast<BoundFunctionExpression>();
     LogicalTypeId comp_type;
-    if (!IsIntegralCompressFnName(fn.function.name, comp_type) || fn.children.size() != 2 ||
+    if (!IsIntegralCompressFnName(CanonicalFuncName(fn), comp_type) || fn.children.size() != 2 ||
         fn.return_type.id() != comp_type ||
         fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
         return false;
@@ -406,7 +407,7 @@ bool TryResolveTemporalTransform(ClientContext &ctx, const SubtreeChainResolver 
             return false;
         }
         const auto &fn = cur->Cast<BoundFunctionExpression>();
-        const string fname = StringUtil::Lower(fn.function.name);
+        const string fname = CanonicalFuncName(fn);
 
         string part;
         const Expression *arg = nullptr;
@@ -842,7 +843,7 @@ bool TryResolveGroupKey(ClientContext &ctx, const SubtreeChainResolver &resolver
                 continue;
             }
             if (!has_comp_integral && case_wrappers.empty() &&
-                IsStringCompressFnName(fn.function.name, comp_type) &&
+                IsStringCompressFnName(CanonicalFuncName(fn), comp_type) &&
                 fn.children.size() == 1 && fn.return_type.id() == comp_type) {
                 case_wrappers.push_back(cur);
                 cur = fn.children[0].get();
@@ -1019,7 +1020,7 @@ bool TryResolveAggregate(ClientContext &ctx, const SubtreeChainResolver &resolve
     out_agg.output_type = agg.return_type;
     out_needs_col = false;
 
-    const string fname = StringUtil::Lower(agg.function.name);
+    const string fname = CanonicalFuncName(agg);
 
     // COUNT(*) and COUNT(*) FILTER (WHERE fixed_col <op> const)
     if (fname == "count_star" || (fname == "count" && agg.children.empty())) {
@@ -1840,7 +1841,7 @@ bool ResolveTopNUpperExpr(const Expression &e,
     }
     if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = e.Cast<BoundFunctionExpression>();
-        if (IsIntegralDecompressFnName(fn.function.name) && fn.children.size() == 2 &&
+        if (IsIntegralDecompressFnName(CanonicalFuncName(fn)) && fn.children.size() == 2 &&
             fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
             fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
             const auto &ref = fn.children[0]->Cast<BoundColumnRefExpression>();

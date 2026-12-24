@@ -19,6 +19,7 @@
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_window_distinct.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "tenzza_sort_api.h"
@@ -123,7 +124,8 @@ static bool TryMatchRangeOrderArithInterval(const Expression &bound_expr, const 
         return false;
     }
     const BoundFunctionExpression &bfn = unwrapped->Cast<BoundFunctionExpression>();
-    if ((bfn.function.name != "+" && bfn.function.name != "-") || bfn.children.size() != 2u ||
+    const std::string bfn_name = CanonicalFuncName(bfn);
+    if ((bfn_name != "+" && bfn_name != "-") || bfn.children.size() != 2u ||
         !bfn.children[0] || !bfn.children[1]) {
         return false;
     }
@@ -137,7 +139,7 @@ static bool TryMatchRangeOrderArithInterval(const Expression &bound_expr, const 
         return false;
     }
     if (v.IsNull()) {
-        is_add_out = (bfn.function.name == "+");
+        is_add_out = (bfn_name == "+");
         iv_is_null_out = true;
         iv_out = interval_t();
         return true;
@@ -145,7 +147,7 @@ static bool TryMatchRangeOrderArithInterval(const Expression &bound_expr, const 
     if (v.type().id() != LogicalTypeId::INTERVAL) {
         return false;
     }
-    is_add_out = (bfn.function.name == "+");
+    is_add_out = (bfn_name == "+");
     iv_is_null_out = false;
     iv_out = IntervalValue::Get(v);
     return true;

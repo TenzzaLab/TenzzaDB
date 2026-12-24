@@ -6,7 +6,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/expr_cast_policy.hpp"
-#include "planner/func_alias_canonical.hpp"
+#include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -139,7 +139,7 @@ bool TryExtractConstIntervalInt64(const Expression &expr, int64_t &out_val) {
     }
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
+        const std::string lname = CanonicalFuncName(fn);
         if (lname == "trunc" && fn.children.size() == 1 && fn.children[0]) {
             return TryExtractConstIntervalInt64(*fn.children[0], out_val);
         }
@@ -277,7 +277,7 @@ bool TryExtractConstInterval(const Expression &expr, bool &is_null, interval_t &
         expr.return_type.id() == LogicalTypeId::INTERVAL) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         if (fn.children.size() == 1 && fn.children[0]) {
-            const std::string lname = StringUtil::Lower(fn.function.name);
+            const std::string lname = CanonicalFuncName(fn);
             int64_t n = 0LL;
             if (TryExtractConstIntervalInt64(*fn.children[0], n)) {
                 is_null = false;
@@ -1092,7 +1092,7 @@ bool ExprLoweringBuilder::LowerDecimalRoundTrunc(const BoundFunctionExpression &
 }
 
 bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8_t &out_reg) {
-    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
+    const std::string lname = CanonicalFuncName(fn);
     if (lname == "pi" && fn.children.empty() &&
         fn.return_type.id() == LogicalTypeId::DOUBLE) {
         return EmitConstF64(3.14159265358979323846, out_reg);

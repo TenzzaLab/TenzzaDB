@@ -1,5 +1,6 @@
 #include "executor/ops_m6_longtail.hpp"
 #include "abi/m6_longtail_loader.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -133,7 +134,7 @@ bool TryEvalM6JsonOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                         const BoundFunctionExpression &fn, ExprLoweringSite site, DeviceColumn &out) {
     const auto &args = fn.children;
     if (args.empty() || args.size() > 2 || args[0]->return_type.id() != LogicalTypeId::VARCHAR) return false;
-    const string name = StringUtil::Lower(fn.function.name);
+    const string name = CanonicalFuncName(fn);
     TenzzaJsonEvalSpec spec = {};
     TenzzaDType dtype = TENZZA_DTYPE_VARCHAR;
     const auto result_id = fn.return_type.id();
@@ -180,7 +181,7 @@ bool TryEvalM6TzdbOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                         const BoundFunctionExpression &fn, ExprLoweringSite site, DeviceColumn &out) {
     const auto &args = fn.children;
     if (args.empty() || args.size() > 2) return false;
-    const string name = StringUtil::Lower(fn.function.name);
+    const string name = CanonicalFuncName(fn);
     auto &client = state.exec_ctx.client;
     TenzzaTzdbEvalSpec spec = {};
     string zone, format;
@@ -377,7 +378,7 @@ bool TryEvalM6VectorOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                           const BoundFunctionExpression &fn, ExprLoweringSite site, DeviceColumn &out) {
     if (fn.children.size() != 2 || fn.return_type.id() != LogicalTypeId::FLOAT) return false;
     TenzzaVectorSearchSpec spec = {};
-    spec.metric_kind = VectorMetric(StringUtil::Lower(fn.function.name));
+    spec.metric_kind = VectorMetric(CanonicalFuncName(fn));
     if (spec.metric_kind < 0) return false;
     const Expression *left = fn.children[0].get();
     const Expression *right = fn.children[1].get();

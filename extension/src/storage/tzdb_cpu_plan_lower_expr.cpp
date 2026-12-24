@@ -3,6 +3,7 @@
 // zero NativePlan / legacy / GPU library dependencies).
 
 #include "storage/tzdb_cpu_plan_lower_internal.hpp"
+#include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -238,8 +239,9 @@ bool TryInternalStringCompressResult(const string &name, LogicalTypeId &result_t
 }
 
 bool IsStrictInternalIntegralWrapper(const BoundFunctionExpression &fn) {
+    const string fname = CanonicalFuncName(fn);
     LogicalTypeId expected_type = LogicalTypeId::INVALID;
-    if (TryInternalIntegralCompressResult(fn.function.name, expected_type)) {
+    if (TryInternalIntegralCompressResult(fname, expected_type)) {
         if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
             fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
             fn.return_type.id() != expected_type) {
@@ -250,7 +252,7 @@ bool IsStrictInternalIntegralWrapper(const BoundFunctionExpression &fn) {
                fn.children[0]->return_type == fn.children[1]->return_type &&
                IsInternalIntegralSourceType(fn.children[0]->return_type.id());
     }
-    if (!TryInternalIntegralDecompressResult(fn.function.name, expected_type) ||
+    if (!TryInternalIntegralDecompressResult(fname, expected_type) ||
         fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
         fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
         fn.return_type.id() != expected_type ||
@@ -263,13 +265,14 @@ bool IsStrictInternalIntegralWrapper(const BoundFunctionExpression &fn) {
 }
 
 bool IsStrictInternalStringWrapper(const BoundFunctionExpression &fn) {
+    const string fname = CanonicalFuncName(fn);
     LogicalTypeId expected_type = LogicalTypeId::INVALID;
-    if (TryInternalStringCompressResult(fn.function.name, expected_type)) {
+    if (TryInternalStringCompressResult(fname, expected_type)) {
         return fn.children.size() == 1u && fn.children[0] &&
                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
                fn.return_type.id() == expected_type;
     }
-    if (fn.function.name != "__internal_decompress_string" || fn.children.size() != 1u ||
+    if (fname != "__internal_decompress_string" || fn.children.size() != 1u ||
         !fn.children[0] || fn.return_type.id() != LogicalTypeId::VARCHAR) {
         return false;
     }
@@ -467,7 +470,7 @@ bool TryLowerStringPredicate(const Expression &expr, const ProjectionChain &chai
     }
     if (inner->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const auto &fn = inner->Cast<BoundFunctionExpression>();
-    const string fname = StringUtil::Lower(fn.function.name);
+    const string fname = CanonicalFuncName(fn);
     const bool is_contains_fn = (fname == "contains");
     const bool is_like_fn = (fname == "~~" || fname == "like_escape");
     const bool is_not_like_fn = (fname == "!~~" || fname == "not_like_escape");
@@ -659,7 +662,7 @@ bool PeelFilterProjectionChainToGet(const LogicalOperator *node, ProjectionChain
 // ============================================================================
 
 bool TryMapAggregateKind(const string &raw_name, TzdbCpuAggKind &out_kind) {
-    const string name = StringUtil::Lower(raw_name);
+    const string name = CanonicalizeDuckDbFuncName(raw_name);
     if (name == "count_star") {
         out_kind = TzdbCpuAggKind::COUNT_STAR;
         return true;
@@ -694,7 +697,7 @@ bool TryExtractTemporalGroupKey(const Expression &expr, const ProjectionChain &c
         return false;
     }
     const auto &fn = resolved->Cast<BoundFunctionExpression>();
-    const string fname = StringUtil::Lower(fn.function.name);
+    const string fname = CanonicalFuncName(fn);
     if (fname == "date_trunc" && fn.children.size() == 2u && fn.children[0] && fn.children[1]) {
         if (fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
         const Value &part_v = fn.children[0]->Cast<BoundConstantExpression>().value;
@@ -1047,12 +1050,13 @@ bool TryParseLinearScanInput(const Expression &expr, const ProjectionChain &chai
     if (cur->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const auto &fn = cur->Cast<BoundFunctionExpression>();
     if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) return false;
+    const string fname = CanonicalFuncName(fn);
 
     int64_t cst = 0LL;
     const Expression *affine_child = nullptr;
     if (TryGetLinearOffsetConstant(fn.children[1].get(), cst)) {
         affine_child = fn.children[0].get();
-    } else if (fn.function.name != "-" && TryGetLinearOffsetConstant(fn.children[0].get(), cst)) {
+    } else if (fname != "-" && TryGetLinearOffsetConstant(fn.children[0].get(), cst)) {
         affine_child = fn.children[1].get();
     }
     if (!affine_child) return false;
@@ -1064,15 +1068,15 @@ bool TryParseLinearScanInput(const Expression &expr, const ProjectionChain &chai
                                  depth + 1)) {
         return false;
     }
-    if (fn.function.name == "*") {
+    if (fname == "*") {
         if (!TryMultiplyOperator::Operation(child_scale, cst, out_scale) ||
             !TryMultiplyOperator::Operation(child_offset, cst, out_offset)) {
             return false;
         }
-    } else if (fn.function.name == "+") {
+    } else if (fname == "+") {
         out_scale = child_scale;
         if (!TryAddOperator::Operation(child_offset, cst, out_offset)) return false;
-    } else if (fn.function.name == "-") {
+    } else if (fname == "-") {
         out_scale = child_scale;
         if (!TrySubtractOperator::Operation(child_offset, cst, out_offset)) return false;
     } else {
@@ -1120,7 +1124,7 @@ bool TryParseLinearCountTerm(const Expression *expr,
     cur = StripNonTryCasts(cur);
     if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const auto &fn = cur->Cast<BoundFunctionExpression>();
-    if (fn.function.name != "*" || fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) {
+    if (CanonicalFuncName(fn) != "*" || fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) {
         return false;
     }
     if (TryMatchLinearAggRef(fn.children[0].get(), projs, agg_table_index, agg_infos, true,
@@ -1150,7 +1154,8 @@ bool TryParseLinearAggregateOutput(const Expression &expr,
     cur = StripNonTryCasts(cur);
     if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const auto &fn = cur->Cast<BoundFunctionExpression>();
-    if ((fn.function.name != "+" && fn.function.name != "-") || fn.children.size() != 2u ||
+    const string fname = CanonicalFuncName(fn);
+    if ((fname != "+" && fname != "-") || fn.children.size() != 2u ||
         !fn.children[0] || !fn.children[1]) {
         return false;
     }
@@ -1158,11 +1163,11 @@ bool TryParseLinearAggregateOutput(const Expression &expr,
     if (TryMatchLinearAggRef(fn.children[0].get(), projs, agg_table_index, agg_infos, false,
                              sum_idx) &&
         TryParseLinearCountTerm(fn.children[1].get(), projs, agg_table_index, agg_infos, delta)) {
-        if (fn.function.name == "-") {
+        if (fname == "-") {
             if (delta == std::numeric_limits<int64_t>::min()) return false;
             delta = -delta;
         }
-    } else if (fn.function.name == "+" &&
+    } else if (fname == "+" &&
                TryMatchLinearAggRef(fn.children[1].get(), projs, agg_table_index, agg_infos, false,
                                     sum_idx) &&
                TryParseLinearCountTerm(fn.children[0].get(), projs, agg_table_index, agg_infos,
@@ -1221,7 +1226,7 @@ unique_ptr<TzdbCpuPlan> TryLowerLinearAggregateScan(const LogicalOperator &root)
         }
         const auto &aexpr = agg.expressions[j]->Cast<BoundAggregateExpression>();
         if (aexpr.IsDistinct() || aexpr.filter || aexpr.order_bys) return nullptr;
-        const string fname = StringUtil::Lower(aexpr.function.name);
+        const string fname = CanonicalFuncName(aexpr);
         if ((fname == "sum" || fname == "sum_no_overflow") && aexpr.children.size() == 1u &&
             aexpr.children[0] && aexpr.return_type.id() == LogicalTypeId::HUGEINT) {
             idx_t col = 0;
@@ -1328,7 +1333,7 @@ bool TryResolveRawSignedColumnSlot(const Expression &expr, const ProjectionChain
 bool TryResolveRawSignedAffineSumInput(const BoundAggregateExpression &aexpr,
                                        const ProjectionChain &chain, const TzdbCpuScanSpec &scan,
                                        idx_t &out_slot, int64_t &out_const) {
-    const string fname = StringUtil::Lower(aexpr.function.name);
+    const string fname = CanonicalFuncName(aexpr);
     if ((fname != "sum" && fname != "sum_no_overflow") || aexpr.children.size() != 1u ||
         !aexpr.children[0] || aexpr.return_type.id() != LogicalTypeId::HUGEINT) {
         return false;
@@ -1341,19 +1346,20 @@ bool TryResolveRawSignedAffineSumInput(const BoundAggregateExpression &aexpr,
         return false;
     }
     const auto &fn = in->Cast<BoundFunctionExpression>();
-    if ((fn.function.name != "+" && fn.function.name != "-") || fn.children.size() != 2u ||
+    const string op_name = CanonicalFuncName(fn);
+    if ((op_name != "+" && op_name != "-") || fn.children.size() != 2u ||
         !fn.children[0] || !fn.children[1]) {
         return false;
     }
     int64_t offset = 0LL;
-    if (fn.function.name == "+" && TryGetLinearOffsetConstant(fn.children[0].get(), offset) &&
+    if (op_name == "+" && TryGetLinearOffsetConstant(fn.children[0].get(), offset) &&
         TryResolveRawSignedColumnSlot(*fn.children[1], chain, scan, out_slot)) {
         out_const = offset;
         return true;
     }
     if (TryGetLinearOffsetConstant(fn.children[1].get(), offset) &&
         TryResolveRawSignedColumnSlot(*fn.children[0], chain, scan, out_slot)) {
-        if (fn.function.name == "-") {
+        if (op_name == "-") {
             if (offset == std::numeric_limits<int64_t>::min()) return false;
             offset = -offset;
         }

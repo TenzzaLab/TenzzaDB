@@ -2,6 +2,7 @@
 // Semantic filter provenance capture, survival verification, and optimizer-derived
 // join-range preservation (strict C++11).
 #include "planner/semantic_filter_provenance.hpp"
+#include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -49,7 +50,7 @@ bool BaseColumnResolver::Resolve(const BoundColumnRefExpression &column,
 }
 
 bool BaseColumnResolver::IsLosslessInternalCompressionFunction(const BoundFunctionExpression &fn) {
-    const auto &name = fn.function.name;
+    const std::string name = CanonicalFuncName(fn);
     if (fn.children.empty()) {
         return false;
     }

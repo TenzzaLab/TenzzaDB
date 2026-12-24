@@ -17,6 +17,7 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_relational_ext.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "tenzza_sort_api.h"
@@ -47,7 +48,7 @@ bool TryMatchCreateSortKeyArg(const Expression &expr, std::vector<CreateSortKeyI
         return false;
     }
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-    if (StringUtil::Lower(fn.function.name) != "create_sort_key") {
+    if (CanonicalFuncName(fn) != "create_sort_key") {
         return false;
     }
     if (fn.children.size() < 2u || (fn.children.size() & 1u) != 0u) {
@@ -129,7 +130,7 @@ bool IsSupportedHllInputType(const LogicalType &type) {
 }
 
 bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba) {
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     if (lname != "quantile_cont" || ba.return_type.id() != LogicalTypeId::LIST ||
         ba.children.empty() || !ba.children[0]) {
         return false;
@@ -145,7 +146,7 @@ bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba) {
 }
 
 bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba) {
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     return lname == "count" || lname == "count_star" || lname == "approx_count_distinct" ||
            lname == "hll" || lname == "entropy" || lname == "regr_count";
 }
@@ -153,7 +154,7 @@ bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba) {
 DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state,
                                             const BoundAggregateExpression &ba,
                                             uint64_t row_count) {
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     if (lname == "count" || lname == "count_star" || lname == "approx_count_distinct" ||
         lname == "hll") {
         return MakeConstantColumnOnGpu(Value::BIGINT(0LL), ba.return_type, row_count,
@@ -174,7 +175,7 @@ bool IsHllExtAggregate(const BoundAggregateExpression &ba) {
     if (IsRelationalExtAggregate(ba)) {
         return true;
     }
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     if (lname == "approx_count_distinct" || lname == "hll") {
         return true;
     }
@@ -1212,7 +1213,7 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
         }
         const BoundAggregateExpression &ba =
             node.expressions[a]->Cast<BoundAggregateExpression>();
-        const std::string lname = StringUtil::Lower(ba.function.name);
+        const std::string lname = CanonicalFuncName(ba);
         if (lname == "approx_count_distinct" || lname == "hll") {
             if (ba.children.size() != 1u || !ba.children[0] ||
                 ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) {
@@ -1314,7 +1315,7 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
     for (size_t a = 0u; a < A; ++a) {
         const BoundAggregateExpression &ba =
             node.expressions[a]->Cast<BoundAggregateExpression>();
-        const std::string lname = StringUtil::Lower(ba.function.name);
+        const std::string lname = CanonicalFuncName(ba);
         CheckNonBinaryCollationOrThrow(*ba.children[0]);
         DeviceColumn vc =
             EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
@@ -1466,7 +1467,7 @@ DeviceColumn RunSingleHllExtAggOnGpu(ExecRuntimeState &state, const DeviceTable 
         return RunSingleRelationalExtAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped,
                                               ba);
     }
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
 
     // 1. APPROX_COUNT_DISTINCT / HLL (DISTINCT and ORDER BY are mathematical no-ops).
     if (lname == "approx_count_distinct" || lname == "hll") {

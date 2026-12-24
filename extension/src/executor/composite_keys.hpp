@@ -3,6 +3,7 @@
 // key descriptor. No relation between codes from *different* calls is implied.
 #pragma once
 
+#include "plan/func_alias_canonical.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -536,7 +537,7 @@ inline bool TryMatchRowStructPackExpr(const Expression &expr,
         return false;
     }
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-    const std::string fn_name = StringUtil::Lower(fn.function.name);
+    const std::string fn_name = CanonicalFuncName(fn);
     if ((fn_name != "row" && fn_name != "struct_pack") || fn.children.size() < 2u) {
         return false;
     }

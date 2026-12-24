@@ -7,7 +7,7 @@
 #include "executor/expr_eval_ext.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_r7_math_fmt.hpp"
-#include "planner/func_alias_canonical.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
@@ -162,7 +162,7 @@ bool MatchTimestampDiffExpr(const Expression &expr, const Expression *&ts1_out,
         return false;
     }
     const BoundFunctionExpression &sub = expr.Cast<BoundFunctionExpression>();
-    if (sub.function.name != "-" || sub.children.size() != 2u ||
+    if (CanonicalFuncName(sub) != "-" || sub.children.size() != 2u ||
         !sub.children[0] || !sub.children[1]) {
         return false;
     }

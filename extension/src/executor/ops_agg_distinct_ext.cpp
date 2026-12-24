@@ -16,6 +16,7 @@
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_agg_partitioned_distinct.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "tenzza_sort_api.h"
 
@@ -71,7 +72,7 @@ bool IsCustomDistinctAggregate(const BoundAggregateExpression &ba) {
     if (IsHllExtAggregate(ba)) {
         return false;
     }
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     if (lname == "count" && ba.children.size() >= 2u) {
         return true;
     }
@@ -116,7 +117,7 @@ bool NeedsCustomDistinctAggExec(const ExecNode &node) {
         if (IsCustomDistinctAggregate(ba) || IsHllExtAggregate(ba)) {
             return true;
         }
-        const std::string lname = StringUtil::Lower(ba.function.name);
+        const std::string lname = CanonicalFuncName(ba);
         const bool is_topk_minmax =
             ((lname == "min" || lname == "max") && ba.children.size() == 2u);
         if (ba.IsDistinct() && IsIdempotentDistinctAggName(lname) && !is_topk_minmax) {
@@ -390,7 +391,7 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
                                              const DeviceColumn &dense_gid, uint64_t total_groups,
                                              bool is_ungrouped,
                                              const BoundAggregateExpression &ba) {
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     const bool is_multi_count = (lname == "count" && ba.children.size() >= 2u);
     const bool is_two_arg_distinct =
         (lname == "corr" || lname == "covar_pop" || lname == "covar_samp" ||
@@ -859,7 +860,7 @@ void ExecuteCustomDistinctGroupingSet(ExecRuntimeState &state, const ExecNode &n
             const size_t a = non_custom_indices[i];
             const BoundAggregateExpression &ba =
                 node.expressions[a]->Cast<BoundAggregateExpression>();
-            const std::string lname = StringUtil::Lower(ba.function.name);
+            const std::string lname = CanonicalFuncName(ba);
             const bool is_topk_minmax =
                 ((lname == "min" || lname == "max") && ba.children.size() == 2u);
             const bool strip_dist =
@@ -1273,7 +1274,7 @@ bool TryExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNo
         for (size_t a = 0u; a < node.expressions.size(); ++a) {
             const BoundAggregateExpression &ba =
                 node.expressions[a]->Cast<BoundAggregateExpression>();
-            const std::string lname = StringUtil::Lower(ba.function.name);
+            const std::string lname = CanonicalFuncName(ba);
             const bool is_topk_minmax =
                 ((lname == "min" || lname == "max") && ba.children.size() == 2u);
             const bool strip_dist =

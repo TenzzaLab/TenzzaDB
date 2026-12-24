@@ -12,6 +12,7 @@
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -260,7 +261,7 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
     // Fast Path 2: TRY(strptime(s, fmt)) -> GPU try_strptime (100% GPU-native, 0 host rows).
     if (!tried_fast_path && child.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = child.Cast<BoundFunctionExpression>();
-        if (StringUtil::Lower(fn.function.name) == "strptime" && fn.children.size() == 2u &&
+        if (CanonicalFuncName(fn) == "strptime" && fn.children.size() == 2u &&
             fn.children[0] && fn.children[1] &&
             fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
             fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&

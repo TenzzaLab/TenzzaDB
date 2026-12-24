@@ -9,6 +9,7 @@
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "plan/func_alias_canonical.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -249,7 +250,7 @@ inline bool TryFoldCompressedStringCase(ClientContext &context, const Expression
     if (fn.children.size() != 1u || !fn.children[0]) return false;
     size_t max_len = 0u;
     if (!IsCompressStringUIntType(fn.return_type, max_len)) return false;
-    const std::string lname = StringUtil::Lower(fn.function.name);
+    const std::string lname = CanonicalFuncName(fn);
     if (!StringUtil::StartsWith(lname, "__internal_compress_string_")) return false;
     if (!fn.PropagatesNullValues() || fn.IsVolatile() || fn.HasSubquery() || fn.HasParameter()) {
         return false;

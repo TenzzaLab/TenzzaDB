@@ -7,6 +7,7 @@
 
 #include "executor/ops_scan_limit.hpp"
 
+#include "plan/func_alias_canonical.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/engine_loader.hpp"
@@ -607,7 +608,7 @@ bool IsGuaranteedNonThrowingProjExprRec(const Expression &expr, int depth) {
                 return false;
             }
         }
-        const std::string ln = StringUtil::Lower(fn.function.name);
+        const std::string ln = CanonicalFuncName(fn);
         const LogicalTypeId ret_id = fn.return_type.id();
         const bool ret_float = (ret_id == LogicalTypeId::FLOAT || ret_id == LogicalTypeId::DOUBLE);
         if (ret_float && (ln == "+" || ln == "-" || ln == "*" || ln == "/" || ln == "abs" ||

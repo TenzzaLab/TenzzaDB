@@ -5,7 +5,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/expr_cast_policy.hpp"
-#include "planner/func_alias_canonical.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/scalar_value.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -1207,16 +1207,15 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         // The numeric/UTF-8 instruction set cannot consume an arbitrary key
         // merely because it happens to share a storage width.
+        const std::string flname = CanonicalFuncName(fn);
         for (auto &arg : fn.children) {
             if (!arg || !ResolveColumnType(arg->return_type).UsesKeyEncoding()) continue;
-            const auto &name = fn.function.name;
-            if (name == "normalized_interval" || name == "timetz_byte_comparable" ||
+            if (flname == "normalized_interval" || flname == "timetz_byte_comparable" ||
                 (arg->return_type.id() == LogicalTypeId::INTERVAL && arg->IsFoldable()))
                 continue;
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
                         "function requires a typed argument");
         }
-        const std::string flname = CanonicalizeDuckDbFuncName(fn.function.name);
         // EPOCH_MS(TIMESTAMP|TIMESTAMP_TZ|DATE|TIME) -> BIGINT (+/-infinity -> NULL).
         if (flname == "epoch_ms" && fn.children.size() == 1u && fn.children[0] &&
             fn.return_type.id() == LogicalTypeId::BIGINT) {
@@ -2149,7 +2148,7 @@ std::vector<LoweredExprProgram> ExprProgramLowerer::LowerAggregateExpressions(
             continue;
         }
         const BoundAggregateExpression &bagg = agg.expressions[i]->Cast<BoundAggregateExpression>();
-        const std::string fn = StringUtil::Lower(bagg.function.name);
+        const std::string fn = CanonicalFuncName(bagg);
         const bool is_sum = (fn == "sum" || fn == "sum_no_overflow");
         for (size_t c = 0; c < bagg.children.size(); ++c) {
             if (!bagg.children[c]) continue;

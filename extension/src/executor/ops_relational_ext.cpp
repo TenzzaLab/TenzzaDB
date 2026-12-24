@@ -17,6 +17,7 @@
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_agg_stats_regr.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "tenzza_sort_api.h"
@@ -537,7 +538,7 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
     if (!TryExtractMultiQuantileParams(ba, qs, q_desc, fail_reason) || qs.empty()) {
         throw NotImplementedException("Unsupported multi-quantile params: " + fail_reason);
     }
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     const bool is_cont = (lname == "quantile_cont");
     const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
     if (ba.children.empty() || !ba.children[0] ||
@@ -1441,7 +1442,7 @@ bool IsRelationalExtAggregate(const BoundAggregateExpression &ba) {
         // re-dispatched here with DISTINCT stripped!
         return false;
     }
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     if (lname == "skewness" || lname == "kurtosis" || lname == "kurtosis_pop" || lname == "mad") {
         return true;
     }
@@ -1491,7 +1492,7 @@ DeviceColumn RunSingleRelationalExtAggOnGpu(ExecRuntimeState &state, const Devic
                                             const DeviceColumn &dense_gid, uint64_t total_groups,
                                             bool is_ungrouped,
                                             const BoundAggregateExpression &ba) {
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     if (lname == "skewness" || lname == "kurtosis" || lname == "kurtosis_pop") {
         return RunSkewOrKurtosisOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba,
                                       lname);
