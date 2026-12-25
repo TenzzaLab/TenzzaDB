@@ -6,4 +6,6 @@
 list(
   APPEND
   EXTENSION_SOURCES
-  src/executor/ops_m4_general.cpp)
+  src/executor/ops_m4_window.cpp
+  src/executor/ops_m4_agg.cpp
+  src/executor/ops_m4_join_str.cpp)
