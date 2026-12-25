@@ -3,10 +3,10 @@
 // protected from LRU eviction and capped at <= 80% of the unified VRAM store budget
 // (strict -std=c++11).
 
-#include "executor/tenzza_pin_functions.hpp"
+#include "storage/tenzza_pin_functions.hpp"
 
 #include "storage/gpu_column_store_loader.hpp"
-#include "executor/table_cache_invalidation.hpp"
+#include "storage/table_cache_invalidation.hpp"
 #include "abi/native_backend.hpp"
 #include "tenzza_storage_api.h"
 

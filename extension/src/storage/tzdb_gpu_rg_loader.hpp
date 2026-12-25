@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unified pure-storage TZDB row-group GPU loader, VRAM budget/metadata/ZoneMap tautology
+// pruner, verified min-max metadata extractor, and reusable RG-slice GPU column loaders.
+// Strict -std=c++11; ZERO executor/, optimizer/, or planner/ includes (SC-12).
+#pragma once
+
+#include "abi/column_bridge.hpp"
+#include "plan/exec_ir.hpp"
+#include "storage/tzdb_store.hpp"
+#include "tenzza_storage_api.h"
+
+#include "duckdb/common/types.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+#include "duckdb/common/vector.hpp"
+#include "duckdb/planner/column_binding.hpp"
+#include "duckdb/planner/expression.hpp"
+
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace duckdb {
+
+class ClientContext;
+class DuckTableEntry;
+
+namespace tenzza {
+
+struct TzdbGpuColSpec {
+    StorageIndex storage_idx;
+    uint32_t cidx;
+    LogicalType logical_type;
+    TenzzaDType dtype;
+    bool is_varchar;
+    bool is_row_id;
+
+    TzdbGpuColSpec()
+        : cidx(0u), logical_type(LogicalType::INVALID), dtype(TENZZA_DTYPE_I64),
+          is_varchar(false), is_row_id(false) {}
+    TzdbGpuColSpec(StorageIndex sidx_p, uint32_t cidx_p, LogicalType lt_p, TenzzaDType dt_p,
+                   bool is_v_p, bool is_rid_p = false)
+        : storage_idx(sidx_p), cidx(cidx_p), logical_type(std::move(lt_p)), dtype(dt_p),
+          is_varchar(is_v_p), is_row_id(is_rid_p) {}
+};
+
+// GPU VRAM budget, store layout mapping, and base column resident upload helpers.
+bool IsVramTightForColdColStorage(uint64_t running_resident_bytes, uint64_t est_col_bytes,
+                                  uint64_t budget_bytes);
+uint64_t EstimateCoordinatedStoreBudgetBytesStorage();
+uint64_t GetStoreResidentBytesSafeStorage(const TenzzaColumnStoreAPI *store);
+bool MapTzdbStoreLayoutToStorageKind(int32_t layout, bool is_varchar,
+                                     TenzzaColumnStorageKind &out_kind);
+bool EnsureStoreBaseColumnRefsStorage(ClientContext &client, int32_t device_id,
+                                      const TzdbTableHandle *tz_or_null,
+                                      DuckTableEntry *dt_or_null, const TenzzaColumnStoreAPI *store,
+                                      uint64_t table_hash, uint64_t total_rows,
+                                      const std::vector<TzdbGpuColSpec> &specs,
+                                      std::unordered_map<uint32_t, DeviceColumn> &refs_out);
+
+// TZDB storage metadata, column GPU footprint, touched RGs, and selective row-ID fetch.
+void SetTzdbStorageStatsMeta(const TzdbTableHandle &tz);
+void CollectTouchedTzdbRowGroups(const TzdbTableHandle &tz, const std::vector<uint32_t> &h_rids,
+                                 std::vector<uint32_t> &touched_out);
+uint64_t SumTouchedTzdbUncompBytes(const TzdbTableHandle &tz, uint32_t cidx,
+                                   const std::vector<uint32_t> &touched);
+uint64_t EstimateTzdbFullColGpuBytesStorage(const TzdbTableHandle &tz, uint32_t cidx,
+                                            bool is_varchar, bool is_row_id);
+bool ShouldSelectiveFetchColdTzdbColStorage(const TzdbTableHandle &tz, uint32_t cidx,
+                                            bool is_varchar, bool is_row_id, uint64_t total_rows,
+                                            uint64_t surviving_rows,
+                                            uint64_t running_resident_bytes,
+                                            uint64_t budget_bytes, uint64_t &est_col_bytes_out);
+bool SelectiveFetchColdTzdbColsOnGpu(
+    ClientContext &client, int32_t device_id, const TzdbTableHandle &tz,
+    const TenzzaColumnStoreAPI *store, uint64_t total_rows,
+    const std::vector<TzdbGpuColSpec> &cold_specs, const int32_t *d_row_ids, uint64_t out_rows,
+    std::unordered_map<uint32_t, DeviceColumn> &gathered_out,
+    std::vector<uint32_t> &remaining_upload_cidxs_out);
+bool TryFetchTinyTzdbRowsToHostCollection(
+    ClientContext &client, int32_t device_id, const TzdbTableHandle &tz,
+    const TenzzaColumnStoreAPI *store, uint64_t table_hash, uint64_t total_rows,
+    const std::vector<TzdbGpuColSpec> &final_specs, const vector<LogicalType> &out_types,
+    const void *d_row_ids_u32, uint64_t out_count, const char *d2h_label,
+    shared_ptr<ColumnDataCollection> &host_coll_out);
+
+// ZoneMap tautology pruner & verified min-max metadata extractor.
+void PruneTautologicalTzdbPredsStorage(const TzdbTableHandle &tz,
+                                       const std::vector<TzdbGpuColSpec> &col_specs,
+                                       const vector<ColumnBinding> &col_bindings,
+                                       vector<unique_ptr<Expression>> &preds_io);
+bool TryExtractVerifiedColMinMaxMetadata(ClientContext &client, const ExecNode &agg_node,
+                                         const Expression &val_expr, TenzzaDType val_dtype,
+                                         const LogicalType &val_logical_type, int64_t &min_out,
+                                         int64_t &max_out, bool &is_signed_out);
+
+// Reusable RG-slice GPU loader helpers (ready for scan-limit / SIP RG-batch callers).
+void CopyTzdbRgValidityBitsRange(const uint64_t *src_bits_or_null, uint64_t src_rows,
+                                 uint64_t dst_row_offset, std::vector<uint64_t> &dst_bits,
+                                 bool &any_null_out);
+bool LoadTzdbColumnRgsToGpu(const TzdbTableHandle &tz, const TzdbGpuColSpec &spec,
+                            const std::vector<uint32_t> &rg_ids, uint64_t total_rows,
+                            int32_t device_id, DeviceColumn &col_out);
+
+} // namespace tenzza
+} // namespace duckdb

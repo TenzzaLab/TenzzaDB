@@ -12,7 +12,7 @@
 #include "executor/explain_analyze.hpp"
 #include "executor/physical_gpu_fragment.hpp"
 #include "tenzza_primitives_api.h"
-#include "executor/tenzza_pin_functions.hpp"
+#include "storage/tenzza_pin_functions.hpp"
 #include "planner/plan_json_serializer.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "storage/iceberg_reader.hpp"

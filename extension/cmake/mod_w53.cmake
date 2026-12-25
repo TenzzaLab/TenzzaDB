@@ -12,6 +12,7 @@ list(
   src/executor/expr_eval_conjunction.cpp
   src/executor/ops_common.cpp
   src/executor/ops_filter_preds.cpp
+  src/storage/tzdb_gpu_rg_loader.cpp
   src/executor/ops_store_materialize.cpp
   src/executor/ops_store_scan.cpp
   src/executor/ops_scan_filter_proj.cpp

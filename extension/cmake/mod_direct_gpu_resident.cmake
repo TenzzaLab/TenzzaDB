@@ -7,4 +7,5 @@ list(
   APPEND
   EXTENSION_SOURCES
   src/abi/lakehouse_gpu_loader.cpp
+  src/storage/parquet_gpu_page_decoder.cpp
   src/executor/direct_storage_gpu_resident_scan.cpp)

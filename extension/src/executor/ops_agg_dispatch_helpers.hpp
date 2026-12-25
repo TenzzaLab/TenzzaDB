@@ -9,19 +9,12 @@
 #include "executor/ops_internal.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/gpu_cost_model.hpp"
-#include "storage/row_group_pruner.hpp"
-#include "storage/tzdb_store.hpp"
-#include "storage/tzdb_table_function.hpp"
+#include "storage/tzdb_gpu_rg_loader.hpp"
 
-#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/types/string_type.hpp"
-#include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 
 #include <cstring>
-#include <limits>
-#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -36,189 +29,9 @@ inline bool TryExtractVerifiedColMinMaxForBitmask(ExecRuntimeState &state, const
                                                   const Expression &val_expr,
                                                   const DeviceColumn &val_col, int64_t &min_out,
                                                   int64_t &max_out, bool &is_signed_out) {
-    min_out = 0LL;
-    max_out = 0LL;
-    is_signed_out = true;
-
-    bool have_type_fallback = false;
-    int64_t fb_min = 0LL;
-    int64_t fb_max = 0LL;
-    switch (val_col.dtype) {
-    case TENZZA_DTYPE_BOOL:
-        min_out = 0LL;
-        max_out = 1LL;
-        is_signed_out = false;
-        return true;
-    case TENZZA_DTYPE_I8:
-        is_signed_out = true;
-        have_type_fallback = true;
-        fb_min = -128LL;
-        fb_max = 127LL;
-        break;
-    case TENZZA_DTYPE_U8:
-        is_signed_out = false;
-        have_type_fallback = true;
-        fb_min = 0LL;
-        fb_max = 255LL;
-        break;
-    case TENZZA_DTYPE_I16:
-    case TENZZA_DTYPE_I32:
-    case TENZZA_DTYPE_I64:
-        is_signed_out = true;
-        break;
-    case TENZZA_DTYPE_U16:
-    case TENZZA_DTYPE_U32:
-    case TENZZA_DTYPE_U64:
-        is_signed_out = false;
-        break;
-    default:
-        return false;
-    }
-
-    // Walk down up to 4 simple PROJECTION/FILTER nodes to SEQ_SCAN to inspect RG/column stats.
-    std::vector<const ExecNode *> proj_chain;
-    const ExecNode *cur = (!agg_node.children.empty() && agg_node.children[0])
-                              ? agg_node.children[0].get()
-                              : nullptr;
-    for (int hop = 0; hop < 6 && cur != nullptr; ++hop) {
-        if (cur->kind == ExecNodeKind::SEQ_SCAN) {
-            break;
-        }
-        if (cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u &&
-            cur->children[0]) {
-            proj_chain.push_back(cur);
-            cur = cur->children[0].get();
-        } else if (cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
-                   cur->children[0]) {
-            cur = cur->children[0].get();
-        } else {
-            cur = nullptr;
-            break;
-        }
-    }
-
-    const Expression *col_expr = &val_expr;
-    for (size_t p = 0u; p < proj_chain.size() && col_expr != nullptr; ++p) {
-        if (col_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-            col_expr = nullptr;
-            break;
-        }
-        const BoundColumnRefExpression &cr = col_expr->Cast<BoundColumnRefExpression>();
-        const ExecNode *pn = proj_chain[p];
-        const Expression *next_e = nullptr;
-        for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
-            if (pn->output_bindings[i] == cr.binding) {
-                next_e = pn->expressions[i].get();
-                break;
-            }
-        }
-        col_expr = next_e;
-    }
-
-    if (cur != nullptr && cur->kind == ExecNodeKind::SEQ_SCAN && cur->bind_data &&
-        col_expr != nullptr &&
-        col_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-        const BoundColumnRefExpression &cr = col_expr->Cast<BoundColumnRefExpression>();
-        const bool pushdown_proj = cur->table_function.projection_pushdown;
-        const bool use_proj = (pushdown_proj && !cur->projection_ids.empty());
-        uint32_t cidx = std::numeric_limits<uint32_t>::max();
-        for (size_t i = 0u; i < cur->output_bindings.size(); ++i) {
-            if (cur->output_bindings[i] == cr.binding) {
-                const idx_t rel = use_proj ? cur->projection_ids[i] : i;
-                if (rel < cur->column_ids.size() && !cur->column_ids[rel].IsVirtualColumn()) {
-                    cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
-                }
-                break;
-            }
-        }
-
-        std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(cur->bind_data.get());
-        DuckTableEntry *duck_tbl = nullptr;
-        if (cur->table_function.name == "seq_scan") {
-            TableScanBindData &bind = cur->bind_data->Cast<TableScanBindData>();
-            if (bind.table.IsDuckTable()) {
-                duck_tbl = &bind.table.Cast<DuckTableEntry>();
-                if (!tz) {
-                    tz = TzdbRegistry::Instance().FindForDuckTable(state.exec_ctx.client,
-                                                                   *duck_tbl);
-                }
-            }
-        }
-
-        if (tz && cidx < tz->num_cols() && tz->rg_count() > 0u) {
-            bool all_ok = true;
-            bool any_non_null_rg = false;
-            int64_t gmin_s = std::numeric_limits<int64_t>::max();
-            int64_t gmax_s = std::numeric_limits<int64_t>::min();
-            uint64_t gmin_u = std::numeric_limits<uint64_t>::max();
-            uint64_t gmax_u = 0ULL;
-            const uint32_t nrgs = tz->rg_count();
-            for (uint32_t rg = 0u; rg < nrgs; ++rg) {
-                const TzdbChunkDesc &cd = tz->chunk(cidx, rg);
-                if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
-                    cd.zone_map.null_count >= cd.row_count) {
-                    continue;
-                }
-                const TzdbRgZoneMap &zm = cd.zone_map;
-                if (zm.has_min_max == 0u || zm.is_floating != 0u ||
-                    (zm.is_unsigned != 0u) != (!is_signed_out)) {
-                    all_ok = false;
-                    break;
-                }
-                any_non_null_rg = true;
-                if (is_signed_out) {
-                    if (zm.min_i64 < gmin_s) gmin_s = zm.min_i64;
-                    if (zm.max_i64 > gmax_s) gmax_s = zm.max_i64;
-                } else {
-                    const uint64_t lo = static_cast<uint64_t>(zm.min_i64);
-                    const uint64_t hi = static_cast<uint64_t>(zm.max_i64);
-                    if (lo < gmin_u) gmin_u = lo;
-                    if (hi > gmax_u) gmax_u = hi;
-                }
-            }
-            if (all_ok) {
-                if (!any_non_null_rg) {
-                    min_out = 0LL;
-                    max_out = 0LL;
-                    return true;
-                }
-                if (is_signed_out && gmin_s <= gmax_s) {
-                    min_out = gmin_s;
-                    max_out = gmax_s;
-                    return true;
-                }
-                if (!is_signed_out && gmin_u <= gmax_u) {
-                    min_out = static_cast<int64_t>(gmin_u);
-                    max_out = static_cast<int64_t>(gmax_u);
-                    return true;
-                }
-            }
-        } else if (duck_tbl != nullptr && cidx != std::numeric_limits<uint32_t>::max()) {
-            unique_ptr<BaseStatistics> stats =
-                duck_tbl->GetStatistics(state.exec_ctx.client, NumericCast<column_t>(cidx));
-            if (stats) {
-                if (!stats->CanHaveNoNull()) {
-                    min_out = 0LL;
-                    max_out = 0LL;
-                    return true;
-                }
-                int64_t mn = 0LL;
-                int64_t mx = 0LL;
-                if (RowGroupPruner::ExtractFixedStatsMinMax(*stats, val_col.logical_type, mn, mx)) {
-                    min_out = mn;
-                    max_out = mx;
-                    return true;
-                }
-            }
-        }
-    }
-
-    if (have_type_fallback) {
-        min_out = fb_min;
-        max_out = fb_max;
-        return true;
-    }
-    return false;
+    return TryExtractVerifiedColMinMaxMetadata(state.exec_ctx.client, agg_node, val_expr,
+                                               val_col.dtype, val_col.logical_type, min_out,
+                                               max_out, is_signed_out);
 }
 
 inline bool TryLiftLowCardDictForBitmaskDistinct(ExecRuntimeState &state,
