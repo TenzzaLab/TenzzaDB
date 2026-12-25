@@ -16,7 +16,7 @@
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
 #include "planner/fragment_tpch_ops.hpp"
-#include "planner/func_alias_canonical.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "tenzza_sort_api.h"
 
@@ -217,7 +217,7 @@ bool IsCountStarBoundAggregate(const BoundAggregateExpression &ba) {
     if (ba.IsDistinct() || ba.filter != nullptr) {
         return false;
     }
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     return lname == "count_star" || (lname == "count" && ba.children.empty());
 }
 
@@ -225,7 +225,7 @@ bool IsFirstLikeBoundAggregate(const BoundAggregateExpression &ba) {
     if (ba.IsDistinct() || ba.children.size() != 1u) {
         return false;
     }
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     return lname == "first" || lname == "any_value" || lname == "arbitrary";
 }
 
@@ -289,7 +289,7 @@ bool MatchErrorScalarCall(const Expression &then_expr, std::string &out_msg) {
         return false;
     }
     const auto &fn = unwrapped->Cast<BoundFunctionExpression>();
-    if (StringUtil::Lower(fn.function.name) != "error") {
+    if (CanonicalFuncName(fn) != "error") {
         return false;
     }
     if (fn.children.size() == 1u && fn.children[0]) {
@@ -313,7 +313,7 @@ void InspectExprForCompressedMaterialization(const Expression &expr,
                                              bool &has_string_decompress) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
+        const std::string lname = CanonicalFuncName(fn);
         if (lname.rfind("__internal_compress_integral_", 0u) == 0u) {
             has_integral_compress = true;
         } else if (lname.rfind("__internal_decompress_integral_", 0u) == 0u) {
@@ -463,7 +463,7 @@ bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
         return false;
     }
 
-    const std::string lname = StringUtil::Lower(agg_expr.function.name);
+    const std::string lname = CanonicalFuncName(agg_expr);
     if (lname == "median") {
         if (agg_expr.children.size() != 1u) {
             fail_reason_out = "MEDIAN requires exactly 1 argument";
@@ -549,7 +549,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                                   ExtendedAggItemDesc &out_item,
                                   bool allow_validated_recursive_filter) {
     out_item = ExtendedAggItemDesc();
-    out_item.func_name = StringUtil::Lower(agg_expr.function.name);
+    out_item.func_name = CanonicalFuncName(agg_expr);
     out_item.is_distinct = agg_expr.IsDistinct();
     out_item.has_filter = (agg_expr.filter != nullptr);
 

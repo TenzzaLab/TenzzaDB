@@ -2,13 +2,13 @@
 // Single source of truth for GPU expression capability classification shared across
 // planner aggregate-filter validation, fragment expression admission, and fail-loud
 // zero-unexpected-host-scalar runtime enforcement (SC-08).
-// Strict -std=c++11 compliant; pure plan/ leaf (zero executor/ or optimizer/ includes).
+// Strict -std=c++11 compliant; pure plan/ leaf (zero planner/, optimizer/, or executor/ includes).
 #pragma once
 
+#include "plan/column_type.hpp"
 #include "plan/exec_ir.hpp"
+#include "plan/expr_cast_policy.hpp"
 #include "plan/func_alias_canonical.hpp"
-#include "planner/column_type.hpp"
-#include "planner/expr_cast_policy.hpp"
 #include "tenzza_window_api.h"
 
 #include "duckdb/common/string_util.hpp"

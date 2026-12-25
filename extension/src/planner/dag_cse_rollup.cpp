@@ -7,6 +7,7 @@
 #include "planner/dag_cse_rollup.hpp"
 
 #include "plan/exec_ir.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
 
@@ -451,7 +452,7 @@ enum NormalizedAggFn {
 };
 
 NormalizedAggFn ClassifyAggFunction(const BoundAggregateExpression &ba) {
-    const std::string lname = StringUtil::Lower(ba.function.name);
+    const std::string lname = CanonicalFuncName(ba);
     if (lname == "count_star" || (lname == "count" && ba.children.empty())) {
         return NORM_AGG_COUNT_STAR;
     }

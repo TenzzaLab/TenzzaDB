@@ -44,17 +44,6 @@
 namespace duckdb {
 namespace tenzza {
 
-// ODR-identical token-for-token layout matching executor/ops_agg_hll_ext.hpp (zero executor/ include).
-struct CreateSortKeyItem {
-    const Expression *expr;
-    bool desc;
-    bool nulls_first;
-
-    CreateSortKeyItem() : expr(nullptr), desc(false), nulls_first(false) {}
-    CreateSortKeyItem(const Expression *e, bool d, bool nf)
-        : expr(e), desc(d), nulls_first(nf) {}
-};
-
 namespace {
 
 const Expression *UnwrapSafeCastAst(const Expression *e) {

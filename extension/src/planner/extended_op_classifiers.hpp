@@ -35,7 +35,15 @@ class ClientContext;
 
 namespace tenzza {
 
-struct CreateSortKeyItem;
+struct CreateSortKeyItem {
+    const Expression *expr;
+    bool desc;
+    bool nulls_first;
+
+    CreateSortKeyItem() : expr(nullptr), desc(false), nulls_first(false) {}
+    CreateSortKeyItem(const Expression *e, bool d, bool nf)
+        : expr(e), desc(d), nulls_first(nf) {}
+};
 
 // 0. Shared Pure AST, Binding, Spec & ExecNode IR Helpers
 void CollectExprColumnBindings(const Expression &expr, std::unordered_set<uint64_t> &keys_out);

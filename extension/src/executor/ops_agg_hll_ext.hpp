@@ -9,6 +9,7 @@
 #include "abi/column_bridge.hpp"
 #include "executor/fragment_executor.hpp"
 #include "plan/gpu_capability_contract.hpp"
+#include "planner/extended_op_classifiers.hpp"
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/planner/expression.hpp"
@@ -20,16 +21,6 @@
 
 namespace duckdb {
 namespace tenzza {
-
-struct CreateSortKeyItem {
-    const Expression *expr;
-    bool desc;
-    bool nulls_first;
-
-    CreateSortKeyItem() : expr(nullptr), desc(false), nulls_first(false) {}
-    CreateSortKeyItem(const Expression *e, bool d, bool nf)
-        : expr(e), desc(d), nulls_first(nf) {}
-};
 
 // Matches DuckDB's `create_sort_key(k0, '<dir0>', [k1, '<dir1>', ...])` scalar expression.
 bool TryMatchCreateSortKeyArg(const Expression &expr, std::vector<CreateSortKeyItem> &out_items);
