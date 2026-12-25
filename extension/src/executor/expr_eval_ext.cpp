@@ -10,12 +10,13 @@
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/dict_propagation.hpp"
 #include "executor/expr_eval_dyn_dispatch.hpp"
-#include "executor/expr_eval_fused_chain.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
+#include "planner/fused_string_chain_matcher.hpp"
 #include "planner/regexp_literal.hpp"
 #include "tenzza_execution_mode.hpp"
 
@@ -118,33 +119,6 @@ bool EvalStringConcatBatchOnGpu(ExecRuntimeState &state, const StringExprEngineA
     return true;
 }
 
-bool TryExtractConstIntervalInt64Local(const Expression &expr, int64_t &out_val) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        if (CanonicalFuncName(fn) == "trunc" && fn.children.size() == 1u && fn.children[0]) {
-            return TryExtractConstIntervalInt64Local(*fn.children[0], out_val);
-        }
-    }
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
-        if (!ce.try_cast && ce.child) return TryExtractConstIntervalInt64Local(*ce.child, out_val);
-    }
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
-    const BoundConstantExpression &c = expr.Cast<BoundConstantExpression>();
-    if (c.value.IsNull()) return false;
-    switch (c.return_type.id()) {
-    case LogicalTypeId::TINYINT:  case LogicalTypeId::SMALLINT: case LogicalTypeId::INTEGER: case LogicalTypeId::BIGINT:
-    case LogicalTypeId::UTINYINT: case LogicalTypeId::USMALLINT:case LogicalTypeId::UINTEGER:
-        out_val = c.value.GetValue<int64_t>(); return true;
-    case LogicalTypeId::DOUBLE: case LogicalTypeId::FLOAT: {
-        const double d = c.value.GetValue<double>();
-        if (d >= -1e15 && d <= 1e15) { out_val = static_cast<int64_t>(d); return true; }
-        return false;
-    }
-    default: return false;
-    }
-}
-
 bool TryEvalUnicodeCase2PassFallback(ExecRuntimeState &state, const DeviceColumn &src, int32_t op_code,
                                      const LogicalType &out_lt, DeviceColumn &out_col) {
     if ((op_code != TENZZA_STR_OP_LOWER_UTF8_BMP && op_code != TENZZA_STR_OP_UPPER_UTF8_BMP) || !GetStringUnicodeCase2PassFn()) return false;
@@ -152,35 +126,6 @@ bool TryEvalUnicodeCase2PassFallback(ExecRuntimeState &state, const DeviceColumn
     const DeviceTable *act = dyn_dispatch::GetActiveFilterMaskTable(state);
     return dyn_dispatch::TryEvalUnicodeCase2PassMaskedOnGpu(
         state, (act && act->row_count == src.row_count) ? *act : dummy, src, op_code == TENZZA_STR_OP_UPPER_UTF8_BMP, out_lt, out_col);
-}
-
-bool ExtractRegexpReplaceConstArgs(ClientContext *client_opt, const BoundFunctionExpression &fn, bool throw_nb,
-                                   std::string &pat, std::string &rew, std::string &opts, bool &null_res) {
-    if (CanonicalFuncName(fn) != "regexp_replace" || (fn.children.size() != 3u && fn.children.size() != 4u) ||
-        fn.return_type.id() != LogicalTypeId::VARCHAR) return false;
-    if (throw_nb) CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
-    else if (!StringType::GetCollation(fn.return_type).empty()) return false;
-    opts.clear(); null_res = false;
-    for (size_t i = 0u; i < fn.children.size(); ++i) {
-        if (!fn.children[i] || fn.children[i]->return_type.id() != LogicalTypeId::VARCHAR) return false;
-        if (throw_nb) CheckNonBinaryCollationInTypeOrThrow(fn.children[i]->return_type);
-        else if (!StringType::GetCollation(fn.children[i]->return_type).empty()) return false;
-        if (i == 0u) continue;
-        bool n = false; std::string &v = (i == 1u) ? pat : ((i == 2u) ? rew : opts);
-        if (!TryExtractConstVarcharOpt(client_opt, *fn.children[i], n, v)) return false;
-        null_res = null_res || n;
-    }
-    return true;
-}
-
-bool PlanLiteralRegexpReplace(const BoundFunctionExpression &fn, std::string &pat, std::string &rew, uint8_t &mode, bool &nr) {
-    std::string opts;
-    return ExtractRegexpReplaceConstArgs(nullptr, fn, false, pat, rew, opts, nr) && ParseLiteralRegexpReplace(pat, rew, opts, mode);
-}
-
-bool PlanGeneralRegexpReplace(const BoundFunctionExpression &fn, std::string &pat, std::string &rew, std::string &opts, bool &nr) {
-    std::string err;
-    return ExtractRegexpReplaceConstArgs(nullptr, fn, false, pat, rew, opts, nr) && (nr || ValidateGeneralRegexpReplace(pat, rew, opts, err));
 }
 
 bool RunReplaceSplitWithFlatRetry(ExecRuntimeState &state, const StringExprEngineApiTable &api, DeviceColumn &src,
@@ -270,102 +215,6 @@ bool EvalSplitPartCoreOnGpu(ExecRuntimeState &state, const DeviceTable &input, c
 }
 
 } // namespace
-
-bool IsSplitPartCoalescePattern(const Expression &expr, const Expression **src_out,
-                                const Expression **delim_out, const Expression **idx_out) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
-        expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE || expr.return_type.id() != LogicalTypeId::VARCHAR) return false;
-    const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
-    bool cn = false; std::string cs;
-    if (op.children.size() != 2u || !op.children[0] || !op.children[1] ||
-        !expr_eval_detail::TryExtractConstString(*op.children[1], cn, cs) || cn || !cs.empty() ||
-        op.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &ex = op.children[0]->Cast<BoundFunctionExpression>();
-    const std::string en = CanonicalFuncName(ex);
-    if ((en != "array_extract" && en != "list_extract") || ex.children.size() != 2u || !ex.children[0] || !ex.children[1] ||
-        ex.return_type.id() != LogicalTypeId::VARCHAR || !ex.children[1]->return_type.IsIntegral() ||
-        ex.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &sp = ex.children[0]->Cast<BoundFunctionExpression>();
-    const std::string sn = CanonicalFuncName(sp);
-    if ((sn != "string_split" && sn != "str_split" && sn != "string_to_array" && sn != "split") ||
-        sp.children.size() != 2u || !sp.children[0] || !sp.children[1] ||
-        sp.children[0]->return_type.id() != LogicalTypeId::VARCHAR || sp.children[1]->return_type.id() != LogicalTypeId::VARCHAR) return false;
-    if (src_out) *src_out = sp.children[0].get();
-    if (delim_out) *delim_out = sp.children[1].get();
-    if (idx_out) *idx_out = ex.children[1].get();
-    return true;
-}
-
-bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_reason) {
-    if (fmt.size() > 256u) { fail_reason = "UNSUPPORTED_STRFTIME: format string exceeds 256 bytes"; return false; }
-    for (size_t i = 0u; i < fmt.size(); ++i) {
-        if (fmt[i] != '%') continue;
-        if (i + 1u >= fmt.size()) { fail_reason = "UNSUPPORTED_STRFTIME: trailing bare '%' specifier"; return false; }
-        const char sp = fmt[++i];
-        if (sp == '-') {
-            if (i + 1u >= fmt.size() || !fmt[i + 1u] || !std::strchr("dmyHIMSj", fmt[++i])) {
-                fail_reason = "UNSUPPORTED_STRFTIME: unsupported '%-' specifier"; return false;
-            }
-        } else if (!sp || !std::strchr("YmdHMSjwuVaAbhBGgfnWUyIpcxXTzZ%", sp)) {
-            fail_reason = std::string("UNSUPPORTED_STRFTIME: unsupported '%") + sp + "'"; return false;
-        }
-    }
-    return true;
-}
-
-bool ValidateExtendedRegexpPatternAndOptions(const std::string &pat, const std::string &opts, std::string &fail_reason) {
-    for (size_t i = 0u; i < opts.size(); ++i) {
-        if (!std::strchr("icsp", opts[i])) {
-            fail_reason = std::string("UNSUPPORTED_REGEXP: unsupported option flag '") + opts[i] + "'"; return false;
-        }
-    }
-    bool in_cls = false;
-    for (size_t i = 0u; i < pat.size(); ++i) {
-        const char c = pat[i];
-        if (c == '\\') {
-            if (i + 1u >= pat.size()) { fail_reason = "UNSUPPORTED_REGEXP: trailing backslash in pattern"; return false; }
-            const char nx = pat[++i];
-            if (!in_cls && nx >= '1' && nx <= '9') { fail_reason = "UNSUPPORTED_REGEXP: backreferences are unsupported on GPU"; return false; }
-            if (nx == 'p' || nx == 'P') { fail_reason = "UNSUPPORTED_REGEXP: Unicode property classes are unsupported on GPU"; return false; }
-        } else if (in_cls) { if (c == ']') in_cls = false; }
-        else if (c == '[') {
-            in_cls = true;
-            if (i + 1u < pat.size() && pat[i + 1u] == '^') ++i;
-            if (i + 1u < pat.size() && pat[i + 1u] == ']') ++i;
-        } else if (c == '(' && i + 1u < pat.size() && pat[i + 1u] == '?' && !(i + 2u < pat.size() && pat[i + 2u] == ':')) {
-            fail_reason = "UNSUPPORTED_REGEXP: lookarounds and inline flags are unsupported on GPU"; return false;
-        }
-    }
-    return true;
-}
-
-bool IsSupportedConstantIntervalExpr(const Expression &expr) {
-    if (expr.return_type.id() != LogicalTypeId::INTERVAL) return false;
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) return true;
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
-        if (!ce.try_cast && ce.child) {
-            if (ce.child->return_type.id() == LogicalTypeId::INTERVAL) return IsSupportedConstantIntervalExpr(*ce.child);
-            if (ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && ce.child->return_type.id() == LogicalTypeId::VARCHAR) {
-                const BoundConstantExpression &c = ce.child->Cast<BoundConstantExpression>();
-                interval_t iv; return c.value.IsNull() || Interval::FromString(StringValue::Get(c.value), iv);
-            }
-        }
-        return false;
-    }
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        int64_t dummy = 0LL;
-        if (fn.children.size() == 1u && fn.children[0] && TryExtractConstIntervalInt64Local(*fn.children[0], dummy)) {
-            const std::string n = CanonicalFuncName(fn);
-            static const char *const kU[] = {
-                "to_months", "to_quarters", "to_years", "to_decades", "to_centuries", "to_millennia",
-                "to_days", "to_weeks", "to_hours", "to_minutes", "to_seconds", "to_microseconds"};
-            for (size_t i = 0u; i < sizeof(kU) / sizeof(kU[0]); ++i) if (n == kU[i]) return true;
-        }
-    }
-    return false;
-}
 
 bool HandleExtendedOpUnsupportedOrThrow(ExecRuntimeState &state, const char *op_name, const std::string &detail) {
     if (IsTenzzaRequired(state.exec_ctx.client)) {
@@ -610,11 +459,6 @@ bool TryEvalStringConcatOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         acc = std::move(na); have_acc = true;
     }
     out_col = std::move(acc); return true;
-}
-
-bool CanEvalLiteralRegexpReplace(const BoundFunctionExpression &fn) {
-    std::string p, r, o; uint8_t m = 0u; bool nr = false;
-    return PlanLiteralRegexpReplace(fn, p, r, m, nr) || PlanGeneralRegexpReplace(fn, p, r, o, nr);
 }
 
 bool TryEvalStringReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,

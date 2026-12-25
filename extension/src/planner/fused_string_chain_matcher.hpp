@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// AST matcher for fused zero-intermediate GPU string chains (2-deep, 3-deep I64,
-// and 1-pass LENGTH/STRLEN(REGEXP_REPLACE)). Strict -std=c++11.
+// Pure planner AST matcher for fused zero-intermediate GPU string chains (2-deep,
+// 3-deep I64, and 1-pass LENGTH/STRLEN(REGEXP_REPLACE)). Strict -std=c++11.
+// SC-12 pure planner/ header: ZERO includes of executor/.
 #pragma once
 
-#include "executor/expr_eval.hpp"
-#include "executor/operators/fused_stage_op.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "planner/expr_program_lowerer.hpp"
 #include "planner/regexp_literal.hpp"
 #include "tenzza_string_api.h"
 
 #include "duckdb/common/types/string_type.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -17,6 +19,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 #include <cstring>
 #include <limits>
@@ -26,6 +29,75 @@
 namespace duckdb {
 namespace tenzza {
 namespace fused_chain_detail {
+
+inline bool ExprHasRuntimeRefOrError(const Expression &expr) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
+        cls == ExpressionClass::BOUND_PARAMETER || cls == ExpressionClass::BOUND_SUBQUERY ||
+        cls == ExpressionClass::BOUND_AGGREGATE || cls == ExpressionClass::BOUND_WINDOW ||
+        cls == ExpressionClass::BOUND_UNNEST) {
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION &&
+        CanonicalFuncName(expr.Cast<BoundFunctionExpression>()) == "error") {
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && ExprHasRuntimeRefOrError(child)) found = true;
+    });
+    return found;
+}
+
+inline bool TryEvalConstScalarOpt(ClientContext *client_opt, const Expression &expr, Value &val_out) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        val_out = expr.Cast<BoundConstantExpression>().value;
+        return true;
+    }
+    if (client_opt == nullptr || !expr.IsFoldable() || !expr.IsScalar() || expr.IsVolatile() ||
+        expr.HasParameter() || expr.HasSubquery() || ExprHasRuntimeRefOrError(expr)) {
+        return false;
+    }
+    return ExpressionExecutor::TryEvaluateScalar(*client_opt, expr, val_out);
+}
+
+inline bool TryExtractConstVarcharOpt(ClientContext *client_opt, const Expression &expr,
+                                      bool &is_null, std::string &out_str) {
+    if (expr_lower_detail::TryExtractConstVarchar(expr, is_null, out_str)) return true;
+    Value v;
+    if (!TryEvalConstScalarOpt(client_opt, expr, v)) return false;
+    if (v.IsNull()) { is_null = true; out_str.clear(); return true; }
+    if (v.type().id() != LogicalTypeId::VARCHAR) return false;
+    is_null = false;
+    out_str = StringValue::Get(v);
+    return true;
+}
+
+inline bool TryExtractConstInt64Opt(ClientContext *client_opt, const Expression &expr,
+                                    bool &is_null, int64_t &out_val) {
+    if (expr_lower_detail::IsNullConstExpr(expr)) { is_null = true; out_val = 0LL; return true; }
+    is_null = false;
+    if (expr_lower_detail::TryExtractConstInt64(expr, out_val)) return true;
+    Value v;
+    if (!TryEvalConstScalarOpt(client_opt, expr, v)) return false;
+    if (v.IsNull()) { is_null = true; out_val = 0LL; return true; }
+    switch (v.type().id()) {
+    case LogicalTypeId::TINYINT:   out_val = static_cast<int64_t>(TinyIntValue::Get(v)); return true;
+    case LogicalTypeId::SMALLINT:  out_val = static_cast<int64_t>(SmallIntValue::Get(v)); return true;
+    case LogicalTypeId::INTEGER:   out_val = static_cast<int64_t>(IntegerValue::Get(v)); return true;
+    case LogicalTypeId::BIGINT:    out_val = BigIntValue::Get(v); return true;
+    case LogicalTypeId::UTINYINT:  out_val = static_cast<int64_t>(UTinyIntValue::Get(v)); return true;
+    case LogicalTypeId::USMALLINT: out_val = static_cast<int64_t>(USmallIntValue::Get(v)); return true;
+    case LogicalTypeId::UINTEGER:  out_val = static_cast<int64_t>(UIntegerValue::Get(v)); return true;
+    case LogicalTypeId::UBIGINT: {
+        const uint64_t u = UBigIntValue::Get(v);
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        out_val = static_cast<int64_t>(u);
+        return true;
+    }
+    default: return false;
+    }
+}
 
 inline uint32_t TrimSideFlagsFromName(const std::string &lname, bool &is_trim_out) {
     is_trim_out = true;
@@ -42,14 +114,8 @@ inline bool IsBinVarchar(const Expression *e) {
 }
 
 inline bool IsCaseFnName(const std::string &name, bool &is_upper_out) {
-    if (name == "lower") {
-        is_upper_out = false;
-        return true;
-    }
-    if (name == "upper") {
-        is_upper_out = true;
-        return true;
-    }
+    if (name == "lower") { is_upper_out = false; return true; }
+    if (name == "upper") { is_upper_out = true; return true; }
     return false;
 }
 
@@ -89,13 +155,9 @@ struct MatchedFusedChainSpec {
         base_src = src;
         desc.chain_kind = kind;
         const_null_result = null_res;
-        desc.arg0_bytes = arg0_store.empty()
-                              ? nullptr
-                              : reinterpret_cast<const uint8_t *>(arg0_store.data());
+        desc.arg0_bytes = arg0_store.empty() ? nullptr : reinterpret_cast<const uint8_t *>(arg0_store.data());
         desc.arg0_len = static_cast<uint32_t>(arg0_store.size());
-        desc.arg1_bytes = arg1_store.empty()
-                              ? nullptr
-                              : reinterpret_cast<const uint8_t *>(arg1_store.data());
+        desc.arg1_bytes = arg1_store.empty() ? nullptr : reinterpret_cast<const uint8_t *>(arg1_store.data());
         desc.arg1_len = static_cast<uint32_t>(arg1_store.size());
         return true;
     }
@@ -116,58 +178,44 @@ inline bool TryMatchSplitPartMacro(const BoundCaseExpression &ce, ClientContext 
     }
     const Expression &t = *ce.case_checks[0].then_expr;
     if (t.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
-        t.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
-        return false;
-    }
+        t.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) return false;
     const BoundOperatorExpression &cop = t.Cast<BoundOperatorExpression>();
     if (cop.children.size() != 2u || !cop.children[0] || !cop.children[1]) return false;
     const Expression *c1 =
         allow_folded_when ? UnwrapSameTypeCast(cop.children[1].get()) : cop.children[1].get();
     bool cnull = false;
     std::string cempty;
-    if (c1 == nullptr || !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *c1, cnull, cempty) ||
+    if (c1 == nullptr || !TryExtractConstVarcharOpt(client_opt, *c1, cnull, cempty) ||
         cnull || !cempty.empty() ||
-        cop.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        return false;
-    }
+        cop.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const BoundFunctionExpression &ext_fn = cop.children[0]->Cast<BoundFunctionExpression>();
     const std::string ext_name = CanonicalFuncName(ext_fn);
     if ((ext_name != "array_extract" && ext_name != "list_extract") ||
         ext_fn.children.size() != 2u || !ext_fn.children[0] || !ext_fn.children[1] ||
-        ext_fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        return false;
-    }
+        ext_fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const BoundFunctionExpression &sp_fn = ext_fn.children[0]->Cast<BoundFunctionExpression>();
     const std::string sp_name = CanonicalFuncName(sp_fn);
     if ((sp_name != "string_split" && sp_name != "str_split" &&
          sp_name != "string_to_array" && sp_name != "split") ||
         sp_fn.children.size() != 2u || !sp_fn.children[0] || !sp_fn.children[1] ||
-        !IsBinVarchar(sp_fn.children[0].get())) {
-        return false;
-    }
+        !IsBinVarchar(sp_fn.children[0].get())) return false;
     const Expression *del_e =
         allow_folded_when ? UnwrapSameTypeCast(sp_fn.children[1].get()) : sp_fn.children[1].get();
     const Expression *idx_e =
         allow_folded_when ? UnwrapSameTypeCast(ext_fn.children[1].get()) : ext_fn.children[1].get();
     bool dn = false, in_null = false;
     if (del_e == nullptr || idx_e == nullptr ||
-        !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *del_e, dn, delim_out) ||
-        !fused_stage_op::TryExtractConstInt64Opt(client_opt, *idx_e, in_null, idx_out) ||
-        dn || in_null || idx_out == 0LL) {
-        return false;
-    }
+        !TryExtractConstVarcharOpt(client_opt, *del_e, dn, delim_out) ||
+        !TryExtractConstInt64Opt(client_opt, *idx_e, in_null, idx_out) ||
+        dn || in_null || idx_out == 0LL) return false;
 
     const Expression *w_root = ce.case_checks[0].when_expr.get();
     if (!allow_folded_when) {
         if (w_root->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
-            w_root->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
-            return false;
-        }
+            w_root->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) return false;
         const BoundOperatorExpression &wop = w_root->Cast<BoundOperatorExpression>();
         if (wop.children.size() != 1u || !wop.children[0] ||
-            !wop.children[0]->Equals(*sp_fn.children[0])) {
-            return false;
-        }
+            !wop.children[0]->Equals(*sp_fn.children[0])) return false;
         base_out = sp_fn.children[0].get();
         return true;
     }
@@ -193,9 +241,7 @@ inline bool TryMatchSplitPartMacro(const BoundCaseExpression &ce, ClientContext 
     for (size_t ci = 0u; ci < w_terms.size(); ++ci) {
         const Expression *wt = w_terms[ci];
         if (wt->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
-            wt->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
-            return false;
-        }
+            wt->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) return false;
         const BoundOperatorExpression &wop = wt->Cast<BoundOperatorExpression>();
         if (wop.children.size() != 1u || !wop.children[0]) return false;
         if (wop.children[0]->Equals(*sp_fn.children[0])) {
@@ -203,9 +249,7 @@ inline bool TryMatchSplitPartMacro(const BoundCaseExpression &ce, ClientContext 
         } else {
             const Expression *cu = UnwrapSameTypeCast(wop.children[0].get());
             if (!cu || cu->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-                cu->Cast<BoundConstantExpression>().value.IsNull()) {
-                return false;
-            }
+                cu->Cast<BoundConstantExpression>().value.IsNull()) return false;
         }
     }
     if (!matched_src) return false;
@@ -219,8 +263,7 @@ inline bool CheckOptionalLikeEscape(const BoundFunctionExpression &fn, const std
     if (fn.children.size() != 3u) return true;
     std::string esc_str;
     if (!fn.children[2] ||
-        !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *fn.children[2], esc_null_out,
-                                                   esc_str)) {
+        !TryExtractConstVarcharOpt(client_opt, *fn.children[2], esc_null_out, esc_str)) {
         return false;
     }
     return esc_null_out || esc_str.empty() ||
@@ -233,8 +276,7 @@ inline bool ExtractTrimCharsArg(const BoundFunctionExpression &trim_fn, ClientCo
     chars_null_out = false;
     if (trim_fn.children.size() == 1u) return true;
     if (trim_fn.children.size() == 2u && IsBinVarchar(trim_fn.children[1].get()) &&
-        fused_stage_op::TryExtractConstVarcharOpt(client_opt, *trim_fn.children[1], chars_null_out,
-                                                  chars_out)) {
+        TryExtractConstVarcharOpt(client_opt, *trim_fn.children[1], chars_null_out, chars_out)) {
         has_chars_out = true;
         return true;
     }
@@ -253,8 +295,8 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
     out = MatchedFusedChainSpec();
     const std::string lname = CanonicalFuncName(fn);
 
-    // 0b & 1. LENGTH / STRLEN wrapping SPLIT_PART macro, 3-deep CASE+TRIM / TRIM+CASE,
-    //         REGEXP_REPLACE, SPLIT_PART, or 2-deep TRIM / REPLACE / SUBSTR / LEFT / RIGHT / CASE.
+    // 1. LENGTH / STRLEN wrapping SPLIT_PART macro, 3-deep CASE+TRIM / TRIM+CASE,
+    //    REGEXP_REPLACE, SPLIT_PART, or 2-deep TRIM / REPLACE / SUBSTR / LEFT / RIGHT / CASE.
     if ((lname == "length" || lname == "strlen" || lname == "octet_length") &&
         fn.children.size() == 1u && IsBinVarchar(fn.children[0].get())) {
         const bool is_bytes = (lname != "length");
@@ -265,9 +307,7 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             int64_t idx_v = 0LL;
             bool folded = false;
             if (!TryMatchSplitPartMacro(fn.children[0]->Cast<BoundCaseExpression>(), client_opt,
-                                        true, base, out.arg0_store, idx_v, folded)) {
-                return false;
-            }
+                                        true, base, out.arg0_store, idx_v, folded)) return false;
             out.require_non_null_src = folded;
             out.desc.slice_mode = is_bytes ? 2u : 1u;
             out.desc.start_pos = idx_v;
@@ -314,19 +354,14 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             }
             bool p_null = false, r_null = false, o_null = false;
             std::string pat, rew, opts;
-            if (!fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[1], p_null, pat) ||
-                !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[2], r_null, rew) ||
+            if (!TryExtractConstVarcharOpt(client_opt, *inner.children[1], p_null, pat) ||
+                !TryExtractConstVarcharOpt(client_opt, *inner.children[2], r_null, rew) ||
                 (inner.children.size() == 4u &&
-                 !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[3], o_null, opts))) {
-                return false;
-            }
+                 !TryExtractConstVarcharOpt(client_opt, *inner.children[3], o_null, opts))) return false;
             out.base_src = inner.children[0].get();
             out.is_regexp_replace_len = true;
             out.rx_is_bytes = is_bytes;
-            if (p_null || r_null || o_null) {
-                out.const_null_result = true;
-                return true;
-            }
+            if (p_null || r_null || o_null) { out.const_null_result = true; return true; }
             std::string fail_reason;
             if (!ValidateGeneralRegexpReplace(pat, rew, opts, fail_reason)) return false;
             out.arg0_store = pat;
@@ -340,50 +375,39 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             inner.children[1] && inner.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
             inner.children[2] && inner.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
             bool fn_null = false, tn_null = false;
-            if (!fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[1], fn_null,
-                                                           out.arg0_store) ||
-                !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[2], tn_null,
-                                                           out.arg1_store)) {
+            if (!TryExtractConstVarcharOpt(client_opt, *inner.children[1], fn_null, out.arg0_store) ||
+                !TryExtractConstVarcharOpt(client_opt, *inner.children[2], tn_null, out.arg1_store)) {
                 return false;
             }
             return out.Finish(inner.children[0].get(),
-                              is_bytes ? TENZZA_STR_CHAIN_STRLEN_REPLACE
-                                       : TENZZA_STR_CHAIN_LENGTH_REPLACE,
+                              is_bytes ? TENZZA_STR_CHAIN_STRLEN_REPLACE : TENZZA_STR_CHAIN_LENGTH_REPLACE,
                               fn_null || tn_null);
         }
         if (iname == "substring" && (inner.children.size() == 2u || inner.children.size() == 3u) &&
             IsBinVarchar(inner.children[0].get()) && inner.children[1]) {
             bool sn = false, ln = false;
             int64_t sp = 1LL, sl = -1LL;
-            if (!fused_stage_op::TryExtractConstInt64Opt(client_opt, *inner.children[1], sn, sp) ||
+            if (!TryExtractConstInt64Opt(client_opt, *inner.children[1], sn, sp) ||
                 (inner.children.size() == 3u &&
-                 (!inner.children[2] ||
-                  !fused_stage_op::TryExtractConstInt64Opt(client_opt, *inner.children[2], ln, sl)))) {
+                 (!inner.children[2] || !TryExtractConstInt64Opt(client_opt, *inner.children[2], ln, sl)))) {
                 return false;
             }
             if (!(sn || ln) &&
                 !(sp >= -4294967296LL && sp <= 4294967295LL &&
-                  (inner.children.size() == 2u || (sl >= 0LL && sl <= 4294967295LL)))) {
-                return false;
-            }
+                  (inner.children.size() == 2u || (sl >= 0LL && sl <= 4294967295LL)))) return false;
             out.desc.start_pos = sp;
             out.desc.slice_len = (inner.children.size() == 2u) ? -1LL : sl;
             return out.Finish(inner.children[0].get(),
-                              is_bytes ? TENZZA_STR_CHAIN_STRLEN_SUBSTR
-                                       : TENZZA_STR_CHAIN_LENGTH_SUBSTR,
+                              is_bytes ? TENZZA_STR_CHAIN_STRLEN_SUBSTR : TENZZA_STR_CHAIN_LENGTH_SUBSTR,
                               sn || ln);
         }
         if (iname == "split_part" && inner.children.size() == 3u &&
             IsBinVarchar(inner.children[0].get()) && inner.children[1] && inner.children[2]) {
             bool dn = false, in_null = false;
             int64_t idx_v = 0LL;
-            if (!fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[1], dn,
-                                                           out.arg0_store) ||
-                !fused_stage_op::TryExtractConstInt64Opt(client_opt, *inner.children[2], in_null,
-                                                         idx_v) ||
-                dn || in_null || idx_v == 0LL) {
-                return false;
-            }
+            if (!TryExtractConstVarcharOpt(client_opt, *inner.children[1], dn, out.arg0_store) ||
+                !TryExtractConstInt64Opt(client_opt, *inner.children[2], in_null, idx_v) ||
+                dn || in_null || idx_v == 0LL) return false;
             out.desc.slice_mode = is_bytes ? 2u : 1u;
             out.desc.start_pos = idx_v;
             return out.Finish(inner.children[0].get(), TENZZA_STR_CHAIN_SLICE_SPLIT_PART);
@@ -392,14 +416,11 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             IsBinVarchar(inner.children[0].get()) && inner.children[1]) {
             bool nn = false;
             int64_t nv = 0LL;
-            if (!fused_stage_op::TryExtractConstInt64Opt(client_opt, *inner.children[1], nn, nv)) {
-                return false;
-            }
+            if (!TryExtractConstInt64Opt(client_opt, *inner.children[1], nn, nv)) return false;
             out.desc.slice_mode = (iname == "left") ? 1u : 2u;
             out.desc.slice_len = nv;
             return out.Finish(inner.children[0].get(),
-                              is_bytes ? TENZZA_STR_CHAIN_STRLEN_SUBSTR
-                                       : TENZZA_STR_CHAIN_LENGTH_SUBSTR,
+                              is_bytes ? TENZZA_STR_CHAIN_STRLEN_SUBSTR : TENZZA_STR_CHAIN_LENGTH_SUBSTR,
                               nn);
         }
 
@@ -407,22 +428,17 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
         if (IsCaseFnName(iname, up) && inner.children.size() == 1u &&
             IsBinVarchar(inner.children[0].get())) {
             if (inner.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-                const BoundFunctionExpression &mid =
-                    inner.children[0]->Cast<BoundFunctionExpression>();
+                const BoundFunctionExpression &mid = inner.children[0]->Cast<BoundFunctionExpression>();
                 bool mid_trim = false, has_chars = false, cn = false;
                 const uint32_t mtflags = TrimSideFlagsFromName(CanonicalFuncName(mid), mid_trim);
                 if (mid_trim && !mid.children.empty() && IsBinVarchar(mid.children[0].get()) &&
                     ExtractTrimCharsArg(mid, client_opt, has_chars, cn, out.arg0_store)) {
                     out.desc.trim_side_flags = mtflags;
                     static const uint32_t kCT[2][2][2] = {
-                        {{TENZZA_STR_CHAIN_LENGTH_LOWER_TRIM_WS,
-                          TENZZA_STR_CHAIN_LENGTH_UPPER_TRIM_WS},
-                         {TENZZA_STR_CHAIN_LENGTH_LOWER_TRIM_CHARS,
-                          TENZZA_STR_CHAIN_LENGTH_UPPER_TRIM_CHARS}},
-                        {{TENZZA_STR_CHAIN_STRLEN_LOWER_TRIM_WS,
-                          TENZZA_STR_CHAIN_STRLEN_UPPER_TRIM_WS},
-                         {TENZZA_STR_CHAIN_STRLEN_LOWER_TRIM_CHARS,
-                          TENZZA_STR_CHAIN_STRLEN_UPPER_TRIM_CHARS}},
+                        {{TENZZA_STR_CHAIN_LENGTH_LOWER_TRIM_WS, TENZZA_STR_CHAIN_LENGTH_UPPER_TRIM_WS},
+                         {TENZZA_STR_CHAIN_LENGTH_LOWER_TRIM_CHARS, TENZZA_STR_CHAIN_LENGTH_UPPER_TRIM_CHARS}},
+                        {{TENZZA_STR_CHAIN_STRLEN_LOWER_TRIM_WS, TENZZA_STR_CHAIN_STRLEN_UPPER_TRIM_WS},
+                         {TENZZA_STR_CHAIN_STRLEN_LOWER_TRIM_CHARS, TENZZA_STR_CHAIN_STRLEN_UPPER_TRIM_CHARS}},
                     };
                     return out.Finish(mid.children[0].get(),
                                       kCT[is_bytes ? 1 : 0][has_chars ? 1 : 0][up ? 1 : 0], cn);
@@ -438,10 +454,8 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
 
     // 2. LOWER/UPPER([TRIM_WS](s)) or REPLACE(s, from, to) {LIKE, !LIKE, contains, prefix, suffix}
     const bool is_match = ((lname == "~~" || lname == "!~~") && fn.children.size() == 2u) ||
-                          ((lname == "like_escape" || lname == "not_like_escape") &&
-                           fn.children.size() == 3u) ||
-                          ((lname == "contains" || lname == "prefix" || lname == "suffix") &&
-                           fn.children.size() == 2u);
+                          ((lname == "like_escape" || lname == "not_like_escape") && fn.children.size() == 3u) ||
+                          ((lname == "contains" || lname == "prefix" || lname == "suffix") && fn.children.size() == 2u);
     if (is_match && IsBinVarchar(fn.children[0].get()) && fn.children[1] &&
         fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
@@ -466,8 +480,7 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             const uint32_t mf = TrimSideFlagsFromName(iname, outer_trim);
             if (outer_trim && inner.children.size() == 1u && IsBinVarchar(inner.children[0].get()) &&
                 inner.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-                const BoundFunctionExpression &mid =
-                    inner.children[0]->Cast<BoundFunctionExpression>();
+                const BoundFunctionExpression &mid = inner.children[0]->Cast<BoundFunctionExpression>();
                 if (IsCaseFnName(CanonicalFuncName(mid), up) && mid.children.size() == 1u &&
                     IsBinVarchar(mid.children[0].get())) {
                     tflags = mf;
@@ -478,11 +491,8 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
         const uint8_t negated = (lname == "!~~" || lname == "not_like_escape") ? 1u : 0u;
         if (base_expr != nullptr) {
             bool pat_null = false, esc_null = false;
-            if (!fused_stage_op::TryExtractConstVarcharOpt(client_opt, *fn.children[1], pat_null,
-                                                           out.arg0_store) ||
-                !CheckOptionalLikeEscape(fn, out.arg0_store, client_opt, esc_null)) {
-                return false;
-            }
+            if (!TryExtractConstVarcharOpt(client_opt, *fn.children[1], pat_null, out.arg0_store) ||
+                !CheckOptionalLikeEscape(fn, out.arg0_store, client_opt, esc_null)) return false;
             out.out_dtype = TENZZA_DTYPE_BOOL;
             out.desc.trim_side_flags = tflags;
             out.desc.slice_mode = MatchSliceMode(lname, 0u);
@@ -496,12 +506,10 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             inner.children[2] && inner.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
             bool fn_null = false, tn_null = false, pat_null = false, esc_null = false;
             std::string from_s, to_s, pat_s;
-            if (!fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[1], fn_null, from_s) ||
-                !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *inner.children[2], tn_null, to_s) ||
-                !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *fn.children[1], pat_null, pat_s) ||
-                !CheckOptionalLikeEscape(fn, pat_s, client_opt, esc_null)) {
-                return false;
-            }
+            if (!TryExtractConstVarcharOpt(client_opt, *inner.children[1], fn_null, from_s) ||
+                !TryExtractConstVarcharOpt(client_opt, *inner.children[2], tn_null, to_s) ||
+                !TryExtractConstVarcharOpt(client_opt, *fn.children[1], pat_null, pat_s) ||
+                !CheckOptionalLikeEscape(fn, pat_s, client_opt, esc_null)) return false;
             out.out_dtype = TENZZA_DTYPE_BOOL;
             out.arg0_store = from_s + to_s;
             out.arg1_store = pat_s;
@@ -515,9 +523,7 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
     }
 
     if (!IsBinVarchar(&fn) || fn.children.empty() || !IsBinVarchar(fn.children[0].get()) ||
-        fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        return false;
-    }
+        fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
 
     // 3. LOWER/UPPER(TRIM(s [, chars]))
@@ -530,10 +536,8 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             out.desc.trim_side_flags = tflags;
             return out.Finish(
                 inner.children[0].get(),
-                !has_chars ? (outer_up ? TENZZA_STR_CHAIN_UPPER_TRIM_WS
-                                       : TENZZA_STR_CHAIN_LOWER_TRIM_WS)
-                           : (outer_up ? TENZZA_STR_CHAIN_UPPER_TRIM_CHARS
-                                       : TENZZA_STR_CHAIN_LOWER_TRIM_CHARS),
+                !has_chars ? (outer_up ? TENZZA_STR_CHAIN_UPPER_TRIM_WS : TENZZA_STR_CHAIN_LOWER_TRIM_WS)
+                           : (outer_up ? TENZZA_STR_CHAIN_UPPER_TRIM_CHARS : TENZZA_STR_CHAIN_LOWER_TRIM_CHARS),
                 cn);
         }
         return false;
@@ -551,8 +555,7 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
             return out.Finish(
                 inner.children[0].get(),
                 !has_chars ? (up ? TENZZA_STR_CHAIN_UPPER_TRIM_WS : TENZZA_STR_CHAIN_LOWER_TRIM_WS)
-                           : (up ? TENZZA_STR_CHAIN_TRIM_CHARS_UPPER
-                                 : TENZZA_STR_CHAIN_TRIM_CHARS_LOWER),
+                           : (up ? TENZZA_STR_CHAIN_TRIM_CHARS_UPPER : TENZZA_STR_CHAIN_TRIM_CHARS_LOWER),
                 cn);
         }
         return false;
@@ -564,7 +567,7 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
         int64_t nv = 0LL;
         const uint32_t tflags = TrimSideFlagsFromName(CanonicalFuncName(inner), is_trim);
         if (is_trim && !inner.children.empty() && IsBinVarchar(inner.children[0].get()) &&
-            fused_stage_op::TryExtractConstInt64Opt(client_opt, *fn.children[1], nn, nv) &&
+            TryExtractConstInt64Opt(client_opt, *fn.children[1], nn, nv) &&
             ExtractTrimCharsArg(inner, client_opt, has_chars, cn, out.arg0_store)) {
             out.desc.trim_side_flags = tflags;
             out.desc.slice_len = nv;
@@ -583,9 +586,7 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
     out = MatchedFusedChainSpec();
     const ExpressionType et = cmp.GetExpressionType();
     if ((et != ExpressionType::COMPARE_EQUAL && et != ExpressionType::COMPARE_NOTEQUAL) ||
-        !IsBinVarchar(cmp.left.get()) || !IsBinVarchar(cmp.right.get())) {
-        return false;
-    }
+        !IsBinVarchar(cmp.left.get()) || !IsBinVarchar(cmp.right.get())) return false;
     auto is_cand = [](const Expression &e) -> bool {
         return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION ||
                e.GetExpressionClass() == ExpressionClass::BOUND_CASE;
@@ -593,11 +594,9 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
     const Expression *lhs_side = nullptr;
     bool rhs_null = false;
     std::string rhs_str;
-    if (is_cand(*cmp.left) &&
-        fused_stage_op::TryExtractConstVarcharOpt(client_opt, *cmp.right, rhs_null, rhs_str)) {
+    if (is_cand(*cmp.left) && TryExtractConstVarcharOpt(client_opt, *cmp.right, rhs_null, rhs_str)) {
         lhs_side = cmp.left.get();
-    } else if (is_cand(*cmp.right) &&
-               fused_stage_op::TryExtractConstVarcharOpt(client_opt, *cmp.left, rhs_null, rhs_str)) {
+    } else if (is_cand(*cmp.right) && TryExtractConstVarcharOpt(client_opt, *cmp.left, rhs_null, rhs_str)) {
         lhs_side = cmp.right.get();
     } else {
         return false;
@@ -611,9 +610,7 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
         int64_t idx_v = 0LL;
         bool folded = false;
         if (!TryMatchSplitPartMacro(lhs_side->Cast<BoundCaseExpression>(), client_opt, false, base,
-                                    out.arg0_store, idx_v, folded)) {
-            return false;
-        }
+                                    out.arg0_store, idx_v, folded)) return false;
         out.desc.start_pos = idx_v;
         out.arg1_store = rhs_str;
         return out.Finish(base, TENZZA_STR_CHAIN_SPLIT_PART_EQ, rhs_null);
@@ -636,9 +633,7 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
         IsBinVarchar(fn.children[0].get()) && fn.children[1]) {
         bool kn = false;
         int64_t kv = 0LL;
-        if (!fused_stage_op::TryExtractConstInt64Opt(client_opt, *fn.children[1], kn, kv)) {
-            return false;
-        }
+        if (!TryExtractConstInt64Opt(client_opt, *fn.children[1], kn, kv)) return false;
         out.desc.slice_mode = (lname == "left") ? 1u : 2u;
         out.desc.slice_len = kv;
         out.arg0_store = rhs_str;
@@ -648,10 +643,9 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
         IsBinVarchar(fn.children[0].get()) && fn.children[1]) {
         bool pn = false, ln = false;
         int64_t pv = 0LL, lv = std::numeric_limits<int64_t>::max();
-        if (!fused_stage_op::TryExtractConstInt64Opt(client_opt, *fn.children[1], pn, pv) ||
+        if (!TryExtractConstInt64Opt(client_opt, *fn.children[1], pn, pv) ||
             (fn.children.size() == 3u &&
-             (!fn.children[2] ||
-              !fused_stage_op::TryExtractConstInt64Opt(client_opt, *fn.children[2], ln, lv)))) {
+             (!fn.children[2] || !TryExtractConstInt64Opt(client_opt, *fn.children[2], ln, lv)))) {
             return false;
         }
         out.desc.start_pos = pv;
@@ -664,11 +658,8 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
         fn.children[2]) {
         bool dn = false, in_null = false;
         int64_t idx_v = 0LL;
-        if (!fused_stage_op::TryExtractConstVarcharOpt(client_opt, *fn.children[1], dn,
-                                                       out.arg0_store) ||
-            !fused_stage_op::TryExtractConstInt64Opt(client_opt, *fn.children[2], in_null, idx_v)) {
-            return false;
-        }
+        if (!TryExtractConstVarcharOpt(client_opt, *fn.children[1], dn, out.arg0_store) ||
+            !TryExtractConstInt64Opt(client_opt, *fn.children[2], in_null, idx_v)) return false;
         out.desc.start_pos = idx_v;
         out.arg1_store = rhs_str;
         return out.Finish(fn.children[0].get(), TENZZA_STR_CHAIN_SPLIT_PART_EQ,
@@ -679,10 +670,8 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
         fn.children[2] && fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
         bool fn_null = false, tn_null = false;
         std::string from_s, to_s;
-        if (!fused_stage_op::TryExtractConstVarcharOpt(client_opt, *fn.children[1], fn_null, from_s) ||
-            !fused_stage_op::TryExtractConstVarcharOpt(client_opt, *fn.children[2], tn_null, to_s)) {
-            return false;
-        }
+        if (!TryExtractConstVarcharOpt(client_opt, *fn.children[1], fn_null, from_s) ||
+            !TryExtractConstVarcharOpt(client_opt, *fn.children[2], tn_null, to_s)) return false;
         out.arg0_store = from_s + to_s;
         out.arg1_store = rhs_str;
         out.desc.start_pos = static_cast<int64_t>(from_s.size());

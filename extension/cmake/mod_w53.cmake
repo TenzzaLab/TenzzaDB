@@ -19,7 +19,6 @@ list(
   src/executor/ops_agg_fast_paths.cpp
   src/executor/ops_agg_local_dict.cpp
   src/executor/ops_agg_s1_slice.cpp
-  src/executor/ops_agg_fd_strip.cpp
   src/executor/ops_agg_fused_e3.cpp
   src/executor/ops_agg_special.cpp
   src/executor/ops_agg_dispatch.cpp

@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: Apache-2.0
+// Consolidated pure planner AST rewriters and plan-time expression validators:
+//   1. Functional-Dependency & Constant Group-Key Stripping (with ZoneMap interval proofs)
+//   2. Constant-String CASE Enum-Key & Compressed-Materialization CASE Rewriting
+//   3. Conditional Zero-Literal VARCHAR CASE & Composite COUNT(DISTINCT) AST Matchers
+//   4. Plan-time STRFTIME / REGEXP / REGEXP_REPLACE / SPLIT_PART / INTERVAL Validators
+// Strict -std=c++11; SC-12 pure planner/ header (ZERO executor/ includes).
+#pragma once
+
+#include "plan/exec_ir.hpp"
+
+#include "duckdb/common/types.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+#include "duckdb/common/vector.hpp"
+#include "duckdb/planner/column_binding.hpp"
+#include "duckdb/planner/expression.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace duckdb {
+
+class BoundFunctionExpression;
+class ClientContext;
+
+namespace tenzza {
+
+// ---------------------------------------------------------------------------
+// 1. Functional-Dependency & Constant Group-Key Stripping
+// ---------------------------------------------------------------------------
+
+enum class FdStripKeyKind : uint8_t {
+    KEEP_KEY = 0u,
+    STRIP_CONST = 1u,
+    STRIP_FD = 2u,
+};
+
+struct FdStrippedAggPlan {
+    ExecNode reduced_agg;
+    std::vector<FdStripKeyKind> strip_kinds;
+    std::vector<uint8_t> is_canonical_bare;
+    std::vector<size_t> kept_orig_indices;
+    std::vector<size_t> orig_k_to_kept_pos;
+    std::vector<unique_ptr<Expression>> resolved_keys;
+    std::unordered_map<uint64_t, size_t> canonical_bare_bind_to_orig_k;
+};
+
+// Remaps BOUND_REF indices in-place while leaving BOUND_COLUMN_REF untouched.
+bool RemapBoundRefsAllowColRefInPlace(Expression &expr,
+                                      const std::unordered_map<idx_t, idx_t> &ref_remap);
+
+// Pure AST analyzer & reduced-plan builder for FD & constant group-key stripping.
+// Returns true iff at least one redundant key can be stripped safely.
+bool TryBuildFdStrippedAggPlan(ClientContext &client, const ExecNode &node,
+                               bool groups_can_be_pruned, FdStrippedAggPlan &plan_out);
+
+// ---------------------------------------------------------------------------
+// 2. Constant-String CASE Enum-Key & Compressed-String CASE Rewriter
+// ---------------------------------------------------------------------------
+
+struct CaseEnumKeyDict {
+    bool active;
+    std::vector<std::string> dict_vals;
+    LogicalType orig_type;
+    CaseEnumKeyDict() : active(false), orig_type(LogicalType::VARCHAR) {}
+};
+
+bool TryRewriteVarcharCaseToInt32Enum(const Expression &expr,
+                                      unique_ptr<Expression> &rewritten_out,
+                                      std::vector<std::string> &dict_vals_out);
+
+bool TryFoldCompressedStringCase(ClientContext &context, const Expression &expr,
+                                 unique_ptr<Expression> &rewritten_out);
+
+bool TryBuildCaseEnumRewrittenAggNode(const ExecNode &node, bool has_precomputed_input,
+                                      ExecNode &rewritten_agg_out,
+                                      std::vector<CaseEnumKeyDict> &key_dicts_out,
+                                      ClientContext *context_or_null = nullptr);
+
+// ---------------------------------------------------------------------------
+// 3. Conditional Zero-Literal VARCHAR CASE & Composite COUNT(DISTINCT) Matchers
+// ---------------------------------------------------------------------------
+
+struct CondCaseKeyMatch {
+    bool active;
+    const Expression *when_expr;
+    size_t src_slot;
+    bool col_on_then;
+    bool lit_is_null;
+
+    CondCaseKeyMatch()
+        : active(false), when_expr(nullptr), src_slot(0u), col_on_then(true), lit_is_null(false) {}
+};
+
+struct FusedCondCaseAggPlan {
+    std::vector<CondCaseKeyMatch> case_specs;
+    std::vector<std::vector<uint8_t>> proj_needed;
+    std::vector<uint8_t> direct_needed;
+};
+
+bool TryPeelCondCaseScanChain(const ExecNode &agg_node,
+                              std::vector<const ExecNode *> &proj_chain_out,
+                              const ExecNode *&extra_filter_out,
+                              const ExecNode *&scan_node_out);
+
+bool TryAnalyzeFusedCondCaseAggPlan(const ExecNode &agg_node,
+                                    const std::vector<const ExecNode *> &proj_chain,
+                                    const vector<ColumnBinding> &final_bindings,
+                                    const std::vector<LogicalType> &final_col_types,
+                                    const std::vector<uint8_t> &final_col_is_varchar_store,
+                                    FusedCondCaseAggPlan &plan_out);
+
+struct CompositeSiblingAggSpec {
+    int32_t s1_op;
+    int32_t s2_op;
+    bool has_value_child;
+    bool cast_decimal_to_f64;
+    LogicalType s1_type;
+    TenzzaDType s1_dtype;
+    LogicalType s2_type;
+    TenzzaDType s2_dtype;
+
+    CompositeSiblingAggSpec()
+        : s1_op(TENZZA_AGG_OP_COUNT_STAR), s2_op(TENZZA_AGG_OP_SUM_I128),
+          has_value_child(false), cast_decimal_to_f64(false),
+          s1_type(LogicalType::BIGINT), s1_dtype(TENZZA_DTYPE_I64),
+          s2_type(LogicalType::HUGEINT), s2_dtype(TENZZA_DTYPE_I128) {}
+};
+
+struct CompositeCountDistinctPlan {
+    const ExecNode *peeled_proj;
+    size_t comp_idx;
+    std::vector<const Expression *> comp_fields;
+    const Expression *comp_filter;
+    bool comp_via_proj;
+    std::vector<CompositeSiblingAggSpec> sibling_specs;
+
+    CompositeCountDistinctPlan()
+        : peeled_proj(nullptr), comp_idx(0u), comp_filter(nullptr), comp_via_proj(false) {}
+};
+
+bool TryMatchCompositeCountDistinctAggPlan(const ExecNode &node, bool has_precomputed_input,
+                                           CompositeCountDistinctPlan &plan_out);
+
+// ---------------------------------------------------------------------------
+// 4. Plan-Time Expression Validators (STRFTIME, REGEXP, SPLIT_PART, INTERVAL)
+// ---------------------------------------------------------------------------
+
+bool IsSplitPartCoalescePattern(const Expression &expr, const Expression **src_out,
+                                const Expression **delim_out, const Expression **idx_out);
+
+bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_reason);
+
+bool ValidateExtendedRegexpPatternAndOptions(const std::string &pat, const std::string &opts,
+                                             std::string &fail_reason);
+
+bool IsSupportedConstantIntervalExpr(const Expression &expr);
+
+bool ExtractRegexpReplaceConstArgs(ClientContext *client_opt, const BoundFunctionExpression &fn,
+                                   bool throw_nb, std::string &pat, std::string &rew,
+                                   std::string &opts, bool &null_res);
+
+bool PlanLiteralRegexpReplace(const BoundFunctionExpression &fn, std::string &pat,
+                              std::string &rew, uint8_t &mode, bool &nr);
+
+bool PlanGeneralRegexpReplace(const BoundFunctionExpression &fn, std::string &pat,
+                              std::string &rew, std::string &opts, bool &nr);
+
+bool CanEvalLiteralRegexpReplace(const BoundFunctionExpression &fn);
+
+} // namespace tenzza
+} // namespace duckdb

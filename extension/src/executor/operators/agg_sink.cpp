@@ -22,6 +22,7 @@
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "planner/column_type.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/gpu_cost_model.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -30,6 +31,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -113,6 +115,28 @@ struct ScopedAggActivePlanGuard {
     ScopedAggActivePlanGuard &operator=(const ScopedAggActivePlanGuard &) = delete;
 };
 
+DeviceTable ApplyProjChain(ExecRuntimeState &state, const std::vector<const ExecNode *> &projs,
+                           DeviceTable &&tbl) {
+    DeviceTable cur = std::move(tbl);
+    for (size_t p = projs.size(); p > 0u; --p) {
+        ScopedAggActivePlanGuard proj_guard(state, &projs[p - 1u]->phys_plan);
+        cur = ExecuteProjectionNodeWithInput(state, *projs[p - 1u], std::move(cur));
+    }
+    return cur;
+}
+
+bool IsDisjunctiveCountStarCandidate(const ExecNode &agg_node) {
+    if (!agg_node.groups.empty() || agg_node.expressions.size() != 1u ||
+        agg_node.children.empty() || !agg_node.children[0]) return false;
+    const ExecNode *c = agg_node.children[0].get();
+    for (size_t hop = 0u; hop < 8u && c && c->kind == ExecNodeKind::PROJECTION &&
+                          c->children.size() == 1u && c->children[0]; ++hop) {
+        c = c->children[0].get();
+    }
+    return c && (c->kind == ExecNodeKind::ANY_JOIN || c->kind == ExecNodeKind::COMPARISON_JOIN) &&
+           c->join_type == JoinType::INNER && c->join_conditions.empty() && c->join_predicate != nullptr;
+}
+
 bool TableHasVarcharStoreRef(const DeviceTable &tbl) {
     for (size_t c = 0u; c < tbl.columns.size(); ++c) {
         if (tbl.columns[c].dtype == TENZZA_DTYPE_VARCHAR && tbl.columns[c].IsStoreRef()) return true;
@@ -141,11 +165,8 @@ bool TryProjectBaseOrChunkedVarcharAgg(ExecRuntimeState &state, const ExecNode &
         return true;
     }
     try {
-        DeviceTable stage = chunk_elig ? ShareTable(base_tbl) : std::move(base_tbl);
-        for (size_t p = peeled_projs.size(); p > 0u; --p) {
-            ScopedAggActivePlanGuard proj_guard(state, &peeled_projs[p - 1u]->phys_plan);
-            stage = ExecuteProjectionNodeWithInput(state, *peeled_projs[p - 1u], std::move(stage));
-        }
+        DeviceTable stage = ApplyProjChain(state, peeled_projs,
+                                           chunk_elig ? ShareTable(base_tbl) : std::move(base_tbl));
         EnsureHostTableUploadedToGpu(state, stage);
         projected_out = std::move(stage);
         return true;
@@ -351,40 +372,31 @@ void RecordMeasuredAggBreakerStats(const ExecNode &agg_node, const PhysicalNodeP
                                   agg_node.est_stats.source_committed_epoch,
                                   agg_node.est_stats.stage_fingerprint);
         ObservedBreakerStats obs;
-        obs.actual_rows = actual_groups;
-        obs.actual_ndv = actual_groups;
-        obs.actual_vram_bytes = approx_bytes;
-        obs.observation_count = 1ULL;
+        obs.actual_rows = actual_groups; obs.actual_ndv = actual_groups;
+        obs.actual_vram_bytes = approx_bytes; obs.observation_count = 1ULL;
         default_sink->RecordObservedBreakerStats(key, obs);
         return;
     }
     AqeFallbackPolicy noop_policy;
-    noop_policy.allow_hash_partition_fallback = false;
-    noop_policy.allow_spill_to_host = false;
-    noop_policy.allow_morsel_chunking = false;
-    noop_policy.allow_tier1_downgrade = false;
-    noop_policy.allow_side_swap = false;
-    noop_policy.allow_runtime_sip = false;
+    noop_policy.allow_hash_partition_fallback = noop_policy.allow_spill_to_host =
+        noop_policy.allow_morsel_chunking = noop_policy.allow_tier1_downgrade =
+            noop_policy.allow_side_swap = noop_policy.allow_runtime_sip = false;
     noop_policy.vram_trigger_bytes = 0ULL;
     noop_policy.row_count_trigger = std::numeric_limits<uint64_t>::max();
 
     AqeBreakerObservation obs;
     obs.base.breaker_id = phys_plan.pipeline_stage_id;
-    obs.base.actual_rows = actual_groups;
-    obs.base.actual_bytes = approx_bytes;
-    obs.actual_ndv = actual_groups;
-    obs.is_measured_actual = true;
+    obs.base.actual_rows = actual_groups; obs.base.actual_bytes = approx_bytes;
+    obs.actual_ndv = actual_groups; obs.is_measured_actual = true;
     obs.table_hash = agg_node.est_stats.source_table_hash;
     obs.committed_epoch = agg_node.est_stats.source_committed_epoch;
     obs.stage_fingerprint = agg_node.est_stats.stage_fingerprint;
     obs.current_agg_strategy = phys_plan.agg_strategy;
 
     PipelineBreaker br;
-    br.breaker_id = phys_plan.pipeline_stage_id;
-    br.producer_stage_id = phys_plan.pipeline_stage_id;
+    br.breaker_id = br.producer_stage_id = phys_plan.pipeline_stage_id;
     br.kind = PipelineBreakerKind::HashAggregate;
-    br.estimated_rows = phys_plan.estimated_rows;
-    br.estimated_bytes = phys_plan.estimated_vram_bytes;
+    br.estimated_rows = phys_plan.estimated_rows; br.estimated_bytes = phys_plan.estimated_vram_bytes;
     br.aqe_checkpoint_enabled = true;
     AqeReplanOutcome unused_out;
     (void)aqe_driver_opt->EvaluateBreakerReplan(br, noop_policy, obs, unused_out);
@@ -1301,15 +1313,86 @@ DeviceTable GpuAggSink::FinalizeTable(DeviceId device_id, TenzzaStream stream,
     return final_tbl;
 }
 
-DeviceTable GpuAggSink::ExecuteSingleShotCore(DeviceTable &&input_in,
-                                              CapturedAggWorkTable *captured_work_out) {
+namespace ops_detail {
+
+// Thin GPU executor for Functional-Dependency & Constant Group-Key Stripping;
+// pure AST analysis, ZoneMap interval proofs, and reduced-plan construction live
+// in `planner/fd_strip_and_rewriters.{hpp,cpp}`.
+bool TryExecuteAggregateWithStrippedGroupKeys(ExecRuntimeState &state, const ExecNode &node,
+                                              const GroupedAggExecOptions *override_opts,
+                                              CapturedAggWorkTable *captured_work_out,
+                                              DeviceTable &out_table) {
+    const bool pruned = (override_opts && (override_opts->has_limit || override_opts->min_group_count > 1ULL));
+    FdStrippedAggPlan plan;
+    if (!TryBuildFdStrippedAggPlan(state.exec_ctx.client, node, pruned, plan)) return false;
+
+    DeviceTable reduced_out = ExecuteAggregateNodeImpl(state, plan.reduced_agg, override_opts, nullptr);
+    if (captured_work_out) captured_work_out->valid = false;
+    const uint64_t g_rows = reduced_out.row_count;
+    if (g_rows == 0ULL) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+
+    const size_t num_keys = node.groups.size(), num_aggs = node.expressions.size();
+    const idx_t kDummy = std::numeric_limits<idx_t>::max();
+    DeviceTable eval_tbl; eval_tbl.row_count = g_rows; eval_tbl.device_id = state.device_id;
+    std::unordered_map<idx_t, idx_t> ref_to_slot;
+    for (size_t i = 0u; i < plan.kept_orig_indices.size(); ++i) {
+        const size_t ok = plan.kept_orig_indices[i];
+        if (!plan.is_canonical_bare[ok]) continue;
+        const Expression &ek = *plan.resolved_keys[ok];
+        if (ek.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            eval_tbl.bindings.push_back(ek.Cast<BoundColumnRefExpression>().binding);
+            eval_tbl.columns.push_back(ShareColumn(reduced_out.columns[i]));
+        } else if (ek.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const idx_t slot = static_cast<idx_t>(eval_tbl.columns.size());
+            ref_to_slot[ek.Cast<BoundReferenceExpression>().index] = slot;
+            eval_tbl.bindings.push_back(ColumnBinding(kDummy, slot));
+            eval_tbl.columns.push_back(ShareColumn(reduced_out.columns[i]));
+        }
+    }
+    if (eval_tbl.columns.empty() && !reduced_out.columns.empty()) {
+        eval_tbl.bindings.push_back(ColumnBinding(kDummy, 0u));
+        eval_tbl.columns.push_back(ShareColumn(reduced_out.columns[0]));
+    }
+
+    DeviceTable out; out.row_count = g_rows; out.device_id = state.device_id;
+    out.bindings = node.output_bindings; out.columns.reserve(num_keys + num_aggs);
+    for (size_t k = 0u; k < num_keys; ++k) {
+        if (plan.strip_kinds[k] == FdStripKeyKind::KEEP_KEY) {
+            out.columns.push_back(std::move(reduced_out.columns[plan.orig_k_to_kept_pos[k]])); continue;
+        }
+        const Expression &ek = *plan.resolved_keys[k];
+        DeviceColumn scol;
+        if (ek.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            scol = MakeConstantColumnOnGpu(ek.Cast<BoundConstantExpression>().value, node.output_types[k], g_rows, state.device_id);
+        } else if (ek.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                   plan.canonical_bare_bind_to_orig_k.count(PackBindingKey(ek.Cast<BoundColumnRefExpression>().binding))) {
+            const size_t bk = plan.canonical_bare_bind_to_orig_k[PackBindingKey(ek.Cast<BoundColumnRefExpression>().binding)];
+            scol = ShareColumn(bk < out.columns.size() ? out.columns[bk] : reduced_out.columns[plan.orig_k_to_kept_pos[bk]]);
+        } else {
+            unique_ptr<Expression> ev = ek.Copy();
+            if (!ref_to_slot.empty()) (void)RemapBoundRefsAllowColRefInPlace(*ev, ref_to_slot);
+            scol = EvaluateExprOnGpu(state, eval_tbl, *ev, ExprLoweringSite::GROUP_BY_KEY);
+        }
+        if (scol.logical_type != node.output_types[k]) {
+            TenzzaDType dt = scol.dtype; TryMapLogicalTypeToBridgeDType(node.output_types[k], dt);
+            if (scol.dtype != dt) scol = CastColumnOnGpu(state, scol, node.output_types[k]); else scol.logical_type = node.output_types[k];
+        }
+        out.columns.push_back(std::move(scol));
+    }
+    for (size_t a = 0u; a < num_aggs; ++a) out.columns.push_back(std::move(reduced_out.columns[plan.kept_orig_indices.size() + a]));
+    out_table = std::move(out);
+    return true;
+}
+
+} // namespace ops_detail
+
+DeviceTable GpuAggSink::ExecuteSingleShotCore(DeviceTable &&input_in, CapturedAggWorkTable *captured_work_out) {
     return ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
                                       partition_depth_, std::move(input_in), nullptr, captured_work_out,
                                       total_rows_seen_, total_groups_produced_);
 }
 
-DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
-                                      DeviceTable *precomputed_input_or_null) {
+DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null) {
     CheckQueryCancelled(state_.exec_ctx.client);
     const bool is_tier1 = agg_sink_detail::IsAggTier1Base(state_, &phys_plan_);
     const bool has_limit_opt = (override_opts_ && override_opts_->has_limit);
@@ -1317,8 +1400,7 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
     GroupedAggExecOptions aqe_override_opts;
     const GroupedAggExecOptions *eff_override = override_opts_;
     if (agg_node_.est_stats.populated && agg_node_.est_stats.from_runtime_aqe &&
-        !agg_node_.groups.empty() &&
-        (!override_opts_ || override_opts_->estimated_ndv == 0ULL)) {
+        !agg_node_.groups.empty() && (!override_opts_ || override_opts_->estimated_ndv == 0ULL)) {
         if (override_opts_) aqe_override_opts = *override_opts_;
         aqe_override_opts.estimated_ndv = std::max<uint64_t>(1ULL, agg_node_.est_stats.est_ndv);
         eff_override = &aqe_override_opts;
@@ -1327,18 +1409,16 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
         if (clear_cap && captured_work_out) captured_work_out->valid = false;
         total_groups_produced_ = t.row_count;
         if (partition_depth_ == 0 && !has_limit_opt) {
-            RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_,
-                                          t.row_count, t.row_count * 24ULL);
+            RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_, t.row_count, t.row_count * 24ULL);
         }
         return std::move(t);
     };
     auto ret_empty = [&]() -> DeviceTable {
         if (!agg_node_.groups.empty()) RecordEmptyGroupedAggVariant(state_, override_opts_);
-        if (partition_depth_ == 0 && !has_limit_opt) {
-            RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_, 0ULL, 0ULL);
-        }
-        return MakeEmptyTableFromSchema(agg_node_.output_types, agg_node_.output_bindings, state_.device_id);
+        return ret_direct(MakeEmptyTableFromSchema(agg_node_.output_types, agg_node_.output_bindings, state_.device_id), false);
     };
+    auto run_child = [&](const std::function<bool()> &fn) -> bool { ScopedAggActivePlanGuard g(state_, nullptr); return fn(); };
+    auto exec_child_node = [&](const ExecNode &n) -> DeviceTable { ScopedAggActivePlanGuard g(state_, nullptr); return ExecuteExecNode(state_, n); };
 
     const bool pref_star = !is_tier1 &&
         (phys_plan_.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg ||
@@ -1346,209 +1426,118 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
          agg_node_.opt_prefer_zeromat_star);
     bool tried_star = false;
     DeviceTable fast;
-    if (pref_star && !precomputed_input_or_null && !agg_node_.has_extended_aggs &&
-        !agg_node_.has_grouping_sets && !has_limit_opt) {
+    if (pref_star && !precomputed_input_or_null && !agg_node_.has_extended_aggs && !agg_node_.has_grouping_sets && !has_limit_opt) {
         tried_star = true;
-        ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-        if (TryExecuteStarJoinAggFusion(state_, agg_node_, fast)) return ret_direct(std::move(fast), true);
+        if (run_child([&]() { return TryExecuteStarJoinAggFusion(state_, agg_node_, fast); })) return ret_direct(std::move(fast), true);
     }
-    if (state_.use_morsel_pipeline && !precomputed_input_or_null && !agg_node_.has_extended_aggs &&
-        !agg_node_.has_grouping_sets &&
-        TryExecuteMorselAggregatePipeline(state_, agg_node_, fast, override_opts_)) {
-        return ret_direct(std::move(fast), true);
-    }
+    if (state_.use_morsel_pipeline && !precomputed_input_or_null && !agg_node_.has_extended_aggs && !agg_node_.has_grouping_sets &&
+        TryExecuteMorselAggregatePipeline(state_, agg_node_, fast, override_opts_)) return ret_direct(std::move(fast), true);
     if (!is_tier1 && state_.forced_variant.empty() && no_sec_tb) {
         ExecNode ce_agg; std::vector<CaseEnumKeyDict> ce_dicts;
-        if (TryBuildCaseEnumRewrittenAggNode(agg_node_, precomputed_input_or_null != nullptr,
-                                             ce_agg, ce_dicts, &state_.exec_ctx.client)) {
+        if (TryBuildCaseEnumRewrittenAggNode(agg_node_, precomputed_input_or_null != nullptr, ce_agg, ce_dicts, &state_.exec_ctx.client)) {
             DeviceTable res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(
                 state_, ce_agg, override_opts_, nullptr, precomputed_input_or_null, partition_depth_);
             EnsureHostTableUploadedToGpu(state_, res);
-            for (size_t k = 0u; k < ce_dicts.size() && k < res.columns.size(); ++k) {
-                if (ce_dicts[k].active) {
-                    res.columns[k] = RemapCaseEnumKeyColumnToVarchar(state_, res.columns[k], ce_dicts[k].dict_vals, ce_dicts[k].orig_type);
-                }
-            }
+            for (size_t k = 0u; k < ce_dicts.size() && k < res.columns.size(); ++k)
+                if (ce_dicts[k].active) res.columns[k] = RemapCaseEnumKeyColumnToVarchar(state_, res.columns[k], ce_dicts[k].dict_vals, ce_dicts[k].orig_type);
             return ret_direct(std::move(res), true);
         }
     }
     if (NodeHasM4GeneralAggregates(agg_node_)) {
-        ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
+        ScopedAggActivePlanGuard g(state_, nullptr);
         return ret_direct(ExecuteM4GeneralAggregateNode(state_, agg_node_, precomputed_input_or_null), true);
     }
     if (agg_node_.has_extended_aggs || agg_node_.has_grouping_sets) {
-        const bool child_is_breaker =
-            !agg_node_.children.empty() && IsPipelineBreakerAggChild(agg_node_.children[0].get());
-        if (!is_tier1 && !precomputed_input_or_null && !child_is_breaker &&
-            IsPureCheckedWideSumAvgExtAggNode(agg_node_) &&
-            TryExecuteFusedExprAggregate(state_, agg_node_, eff_override, captured_work_out, fast)) {
-            return ret_direct(std::move(fast), false);
-        }
-        {
-            ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-            if (!TryExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, precomputed_input_or_null)) {
-                throw NotImplementedException("Unsupported grouped aggregate contract");
-            }
-        }
+        const bool child_is_breaker = !agg_node_.children.empty() && IsPipelineBreakerAggChild(agg_node_.children[0].get());
+        if (!is_tier1 && !precomputed_input_or_null && !child_is_breaker && IsPureCheckedWideSumAvgExtAggNode(agg_node_) &&
+            TryExecuteFusedExprAggregate(state_, agg_node_, eff_override, captured_work_out, fast)) return ret_direct(std::move(fast), false);
+        if (!run_child([&]() { return TryExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast, precomputed_input_or_null); }))
+            throw NotImplementedException("Unsupported grouped aggregate contract");
         return ret_direct(std::move(fast), true);
     }
     if (!is_tier1 && !precomputed_input_or_null && !has_limit_opt) {
         if (TryTzdbMetadataCountStar(state_, agg_node_, fast)) return ret_direct(std::move(fast), false);
-        bool is_disjunctive_count_star_cand = false;
-        if (!tried_star && state_.forced_variant.empty() && agg_node_.groups.empty() &&
-            agg_node_.expressions.size() == 1u && !agg_node_.children.empty() &&
-            agg_node_.children[0]) {
-            const ExecNode *c = agg_node_.children[0].get();
-            for (size_t hop = 0u; hop < 8u && c != nullptr && c->kind == ExecNodeKind::PROJECTION &&
-                                  c->children.size() == 1u && c->children[0];
-                 ++hop) {
-                c = c->children[0].get();
-            }
-            if (c != nullptr &&
-                (c->kind == ExecNodeKind::ANY_JOIN || c->kind == ExecNodeKind::COMPARISON_JOIN) &&
-                c->join_type == JoinType::INNER && c->join_conditions.empty() &&
-                c->join_predicate != nullptr) {
-                is_disjunctive_count_star_cand = true;
-            }
-        }
-        if (!tried_star && (!phys_plan_.cost_selected ||
-                            state_.forced_variant == "join.partitioned_zeromat" ||
-                            is_disjunctive_count_star_cand)) {
-            ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-            if (TryExecuteStarJoinAggFusion(state_, agg_node_, fast)) return ret_direct(std::move(fast), true);
-        }
+        const bool disj_cand = !tried_star && state_.forced_variant.empty() && IsDisjunctiveCountStarCandidate(agg_node_);
+        if (!tried_star && (!phys_plan_.cost_selected || state_.forced_variant == "join.partitioned_zeromat" || disj_cand) &&
+            run_child([&]() { return TryExecuteStarJoinAggFusion(state_, agg_node_, fast); })) return ret_direct(std::move(fast), true);
     }
-    if (!is_tier1 && !precomputed_input_or_null && !agg_node_.is_two_stage_gpu_agg &&
-        agg_node_.groups.size() >= 2u && no_sec_tb &&
-        TryExecuteAggregateWithStrippedGroupKeys(state_, agg_node_, override_opts_, captured_work_out, fast)) {
+    if (!is_tier1 && !precomputed_input_or_null && !agg_node_.is_two_stage_gpu_agg && agg_node_.groups.size() >= 2u && no_sec_tb &&
+        TryExecuteAggregateWithStrippedGroupKeys(state_, agg_node_, override_opts_, captured_work_out, fast)) return ret_direct(std::move(fast), false);
+    if (!captured_work_out && run_child([&]() { return TryExecuteCompositeCountDistinctAgg(state_, agg_node_, precomputed_input_or_null, override_opts_, fast); }))
         return ret_direct(std::move(fast), false);
-    }
-    if (!captured_work_out) {
-        ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-        if (TryExecuteCompositeCountDistinctAgg(state_, agg_node_, precomputed_input_or_null, override_opts_, fast)) {
-            return ret_direct(std::move(fast), false);
-        }
-    }
     if (!precomputed_input_or_null) {
-        if (!is_tier1 && TryExecuteFusedExprAggregate(state_, agg_node_, eff_override, captured_work_out, fast)) {
-            return ret_direct(std::move(fast), false);
-        }
-        if (!has_limit_opt && !captured_work_out && state_.forced_variant.empty()) {
-            ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-            if (TryExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast)) {
-                return ret_direct(std::move(fast), false);
-            }
-        }
+        if (!is_tier1 && TryExecuteFusedExprAggregate(state_, agg_node_, eff_override, captured_work_out, fast)) return ret_direct(std::move(fast), false);
+        if (!has_limit_opt && !captured_work_out && state_.forced_variant.empty() &&
+            run_child([&]() { return TryExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast); })) return ret_direct(std::move(fast), false);
     }
 #ifdef TENZZA_PACKED_VARCHAR_130
-    if (!is_tier1 && !precomputed_input_or_null && !has_limit_opt &&
-        TryStoreFilteredCountStar(state_, agg_node_, fast)) {
-        return ret_direct(std::move(fast), false);
-    }
+    if (!is_tier1 && !precomputed_input_or_null && !has_limit_opt && TryStoreFilteredCountStar(state_, agg_node_, fast)) return ret_direct(std::move(fast), false);
 #endif
     const bool block_a3 = (state_.forced_variant != "agg.a3_compressed_preagg" && has_limit_opt &&
                            override_opts_->order_by_agg_idx == std::numeric_limits<uint32_t>::max());
 #ifdef TENZZA_PACKED_VARCHAR_130
-    if (!is_tier1 && !precomputed_input_or_null && !block_a3 && agg_node_.groups.size() == 1u &&
-        no_sec_tb && TryExecuteZeroCopyLocalDictSliceGroupAgg(state_, agg_node_, override_opts_, fast)) {
-        return ret_direct(std::move(fast), true);
-    }
+    if (!is_tier1 && !precomputed_input_or_null && !block_a3 && agg_node_.groups.size() == 1u && no_sec_tb &&
+        TryExecuteZeroCopyLocalDictSliceGroupAgg(state_, agg_node_, override_opts_, fast)) return ret_direct(std::move(fast), true);
 #endif
 
     SingleShotKeyHints hints;
     DeviceTable input;
     if (precomputed_input_or_null) {
         hints.from_precomputed_input = true;
-        DeviceTable res = ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
+        return ret_direct(ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
                                                      partition_depth_, std::move(*precomputed_input_or_null), &hints,
-                                                     captured_work_out, total_rows_seen_, total_groups_produced_);
-        if (partition_depth_ == 0 && !has_limit_opt) {
-            RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_,
-                                          res.row_count, res.row_count * 24ULL);
-        }
-        return res;
+                                                     captured_work_out, total_rows_seen_, total_groups_produced_), false);
     }
 
+    auto adopt_dict_lift = [&](PreparedDictLiftedAgg &dp) -> bool {
+        if (dp.empty_result) return false;
+        hints.dict_lifted_input_slot_for_key = std::move(dp.lifted_input_slot_for_key);
+        hints.dict_lifted_restore_for_key = std::move(dp.lifted_restore_for_key);
+        return true;
+    };
     LocalDictPreAggPlan ld_plan;
     if (!is_tier1 && !block_a3 && AnalyzeLocalDictPreAggPlan(state_, agg_node_, ld_plan)) {
-        DeviceTable base_in;
-        {
-            ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-            base_in = ExecuteExecNode(state_, *ld_plan.base_child);
-        }
+        DeviceTable base_in = exec_child_node(*ld_plan.base_child);
         EnsureHostTableUploadedToGpu(state_, base_in);
         if (base_in.row_count == 0ULL && !agg_node_.groups.empty()) return ret_empty();
-        if (TryExecuteLocalDictCompressedPreAgg(state_, agg_node_, ld_plan, base_in, override_opts_, fast)) {
-            return ret_direct(std::move(fast), true);
-        }
+        if (TryExecuteLocalDictCompressedPreAgg(state_, agg_node_, ld_plan, base_in, override_opts_, fast)) return ret_direct(std::move(fast), true);
         if (ld_plan.below_filter) {
             base_in = DeviceTable();
-            {
-                ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-                input = ExecuteExecNode(state_, *agg_node_.children[0]);
-            }
+            input = exec_child_node(*agg_node_.children[0]);
             EnsureHostTableUploadedToGpu(state_, input);
         } else {
             PreparedDictLiftedAgg dp;
-            bool lifted_ok = false;
-            {
-                ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-                lifted_ok = TryPrepareDictLiftedAggInputOnBase(state_, agg_node_, override_opts_, ld_plan.below_projs, base_in, input, dp);
-            }
-            if (lifted_ok) {
-                if (dp.empty_result) return ret_empty();
-                hints.dict_lifted_input_slot_for_key = std::move(dp.lifted_input_slot_for_key);
-                hints.dict_lifted_restore_for_key = std::move(dp.lifted_restore_for_key);
+            if (run_child([&]() { return TryPrepareDictLiftedAggInputOnBase(state_, agg_node_, override_opts_, ld_plan.below_projs, base_in, input, dp); })) {
+                if (!adopt_dict_lift(dp)) return ret_empty();
             } else {
                 const bool celig = IsAggregateEligibleForChunkedVarchar(agg_node_, ld_plan.below_projs, false, is_tier1);
                 bool ret_dir = false;
-                TryProjectBaseOrChunkedVarcharAgg(state_, agg_node_, ld_plan.below_projs, base_in,
-                                                  override_opts_, has_limit_opt, celig,
-                                                  captured_work_out, fast, input, ret_dir);
+                TryProjectBaseOrChunkedVarcharAgg(state_, agg_node_, ld_plan.below_projs, base_in, override_opts_,
+                                                  has_limit_opt, celig, captured_work_out, fast, input, ret_dir);
                 if (ret_dir) return ret_direct(std::move(fast), false);
             }
         }
     } else {
         bool prep_sp = false, empty_sp = false;
-        if (!is_tier1 && agg_node_.is_two_stage_gpu_agg) {
-            ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-            if (TryPrepareTwoStageGpuAggInput(state_, agg_node_, input)) prep_sp = true;
-        }
+        if (!is_tier1 && agg_node_.is_two_stage_gpu_agg &&
+            run_child([&]() { return TryPrepareTwoStageGpuAggInput(state_, agg_node_, input); })) prep_sp = true;
 #ifdef TENZZA_PACKED_VARCHAR_130
-        if (!is_tier1 && !prep_sp) {
-            ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-            if (TryPrepareFusedCondCaseAggInput(state_, agg_node_, input, hints.pre_eval_keys, hints.has_pre_eval_key, empty_sp)) prep_sp = true;
-        }
+        if (!is_tier1 && !prep_sp &&
+            run_child([&]() { return TryPrepareFusedCondCaseAggInput(state_, agg_node_, input, hints.pre_eval_keys, hints.has_pre_eval_key, empty_sp); })) prep_sp = true;
 #endif
-        if (!is_tier1 && !prep_sp) {
-            ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-            if (agg_sink_detail::TryPrepareNarrowedExtractProjAggInput(
-                    state_, agg_node_, input, hints.narrowed_input_slot_for_key,
-                    hints.narrowed_strftime_fmt_for_key, empty_sp)) prep_sp = true;
-        }
+        if (!is_tier1 && !prep_sp &&
+            run_child([&]() { return agg_sink_detail::TryPrepareNarrowedExtractProjAggInput(state_, agg_node_, input, hints.narrowed_input_slot_for_key, hints.narrowed_strftime_fmt_for_key, empty_sp); })) prep_sp = true;
         if (prep_sp) {
             if (empty_sp) return ret_empty();
         } else {
             std::vector<const ExecNode *> peeled_projs; const ExecNode *base_child = nullptr;
             agg_sink_detail::PeelProjectionsBelow(agg_node_, 4u, peeled_projs, base_child);
             PreparedDictLiftedAgg dp;
-            bool dict_lifted_ok = false;
-            if (!is_tier1 && base_child) {
-                ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-                dict_lifted_ok = TryPrepareDictLiftedAggInput(state_, agg_node_, override_opts_, peeled_projs, base_child, input, dp);
-            }
-            if (dict_lifted_ok) {
-                if (dp.empty_result) return ret_empty();
-                hints.dict_lifted_input_slot_for_key = std::move(dp.lifted_input_slot_for_key);
-                hints.dict_lifted_restore_for_key = std::move(dp.lifted_restore_for_key);
+            if (!is_tier1 && base_child &&
+                run_child([&]() { return TryPrepareDictLiftedAggInput(state_, agg_node_, override_opts_, peeled_projs, base_child, input, dp); })) {
+                if (!adopt_dict_lift(dp)) return ret_empty();
             } else if (base_child && IsAggregateEligibleForChunkedVarchar(agg_node_, peeled_projs, false, is_tier1)) {
-                DeviceTable btbl;
-                if (dp.has_base_table) {
-                    btbl = std::move(dp.base_table);
-                } else {
-                    ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-                    btbl = ExecuteExecNode(state_, *base_child);
-                }
+                DeviceTable btbl = dp.has_base_table ? std::move(dp.base_table) : exec_child_node(*base_child);
                 EnsureHostTableUploadedToGpu(state_, btbl);
                 if (btbl.row_count == 0ULL && !agg_node_.groups.empty()) return ret_empty();
                 bool ret_dir = false;
@@ -1556,29 +1545,18 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
                                                   has_limit_opt, true, captured_work_out, fast, input, ret_dir);
                 if (ret_dir) return ret_direct(std::move(fast), false);
             } else if (dp.has_base_table) {
-                DeviceTable st = std::move(dp.base_table);
-                for (size_t p = peeled_projs.size(); p > 0u; --p) {
-                    ScopedAggActivePlanGuard proj_guard(state_, &peeled_projs[p - 1u]->phys_plan);
-                    st = ExecuteProjectionNodeWithInput(state_, *peeled_projs[p - 1u], std::move(st));
-                }
-                input = std::move(st);
+                input = ApplyProjChain(state_, peeled_projs, std::move(dp.base_table));
             } else {
-                ScopedAggActivePlanGuard child_plan_guard(state_, nullptr);
-                input = ExecuteExecNode(state_, *agg_node_.children[0]);
+                input = exec_child_node(*agg_node_.children[0]);
             }
         }
     }
 
     const bool any_h = !hints.pre_eval_keys.empty() || !hints.narrowed_input_slot_for_key.empty() ||
                        !hints.dict_lifted_input_slot_for_key.empty();
-    DeviceTable res = ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
+    return ret_direct(ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
                                                  partition_depth_, std::move(input), any_h ? &hints : nullptr,
-                                                 captured_work_out, total_rows_seen_, total_groups_produced_);
-    if (partition_depth_ == 0 && !has_limit_opt) {
-        RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_,
-                                      res.row_count, res.row_count * 24ULL);
-    }
-    return res;
+                                                 captured_work_out, total_rows_seen_, total_groups_produced_), false);
 }
 
 namespace agg_sink_detail {
@@ -1747,10 +1725,7 @@ bool TryExecuteScanFilterAggStageOnPipeline(ExecRuntimeState &state, const ExecN
     } else {
         agg_out = sink.ExecuteDirect(nullptr, nullptr);
     }
-    for (size_t p = outer_projs.size(); p > 0u; --p) {
-        ScopedAggActivePlanGuard proj_guard(state, &outer_projs[p - 1u]->phys_plan);
-        agg_out = ExecuteProjectionNodeWithInput(state, *outer_projs[p - 1u], std::move(agg_out));
-    }
+    agg_out = ApplyProjChain(state, outer_projs, std::move(agg_out));
     observed_input_rows_out = sink.TotalRowsSeen();
     observed_groups_out = agg_out.row_count;
     out_table = std::move(agg_out);
@@ -1777,10 +1752,7 @@ bool TryExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &r
                   TryExecutePartitionedTopNOverDistinctAgg(state, *topn_node, stage_out, 0);
     }
     if (!handled) return false;
-    for (size_t p = outer_projs.size(); p > 0u; --p) {
-        ScopedAggActivePlanGuard proj_guard(state, &outer_projs[p - 1u]->phys_plan);
-        stage_out = ExecuteProjectionNodeWithInput(state, *outer_projs[p - 1u], std::move(stage_out));
-    }
+    stage_out = ApplyProjChain(state, outer_projs, std::move(stage_out));
     observed_input_rows_out = agg_node->est_stats.populated ? agg_node->est_stats.est_rows : 0ULL;
     observed_groups_out = stage_out.row_count;
     out_table = std::move(stage_out);
