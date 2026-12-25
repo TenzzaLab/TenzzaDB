@@ -10,7 +10,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "executor/expr_eval_internal.hpp"
-#include "executor/expr_eval_r7_ops.hpp"
+#include "executor/expr_eval_dyn_dispatch.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "tenzza_join_api.h"
 #include "tenzza_sort_api.h"
@@ -366,10 +366,10 @@ bool EvaluateUnicodeLowerOnGpu(ExecRuntimeState &state, const DeviceColumn &src_
     }
     DeviceTable dummy; dummy.row_count = src_col.row_count; dummy.device_id = state.device_id;
     const bool prefer_2pass = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base) || (state.forced_variant == "str.unicode_case_2pass");
-    if (prefer_2pass && r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col)) return true;
+    if (prefer_2pass && dyn_dispatch::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col)) return true;
     if (TryEvalExtendedStringTransformOnGpu(state, TENZZA_STR_OP_LOWER_UTF8_BMP, "lower", src_col,
                                             nullptr, nullptr, LogicalType::VARCHAR, out_col)) { return true; }
-    return r7_ops::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col);
+    return dyn_dispatch::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col);
 }
 bool TryEvalNonAsciiIlikeOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const std::string &pat, bool is_neg, DeviceColumn &out_col) {
     if (!PatternHasNonAsciiBytes(pat)) return false;

@@ -5,4 +5,5 @@
 list(
   APPEND
   EXTENSION_SOURCES
-  src/executor/expr_eval_dynamic_str.cpp)
+  src/executor/expr_eval_dynamic_str.cpp
+  src/executor/expr_eval_scalar_ext.cpp)
