@@ -5,6 +5,7 @@
 list(
   APPEND
   EXTENSION_SOURCES
+  src/storage/direct_storage_cpu_decode.cpp
   src/executor/direct_storage_gpu_scan.cpp)
 
 add_executable(

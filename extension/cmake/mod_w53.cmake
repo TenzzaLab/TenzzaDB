@@ -5,7 +5,8 @@
 list(
   APPEND
   EXTENSION_SOURCES
-  src/abi/column_bridge.cpp
+  src/abi/column_bridge_upload.cpp
+  src/abi/column_bridge_download.cpp
   src/executor/expr_eval_vm.cpp
   src/executor/expr_eval_recursive.cpp
   src/executor/expr_eval_conjunction.cpp
