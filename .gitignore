@@ -1,13 +1,16 @@
-# Third-party and website checkouts
+# Third-party checkouts and stale local website directory
+# Canonical Astro website source lives in sibling repo: TenzzaLab/tenzzadb-website
 /third_party/duckdb/
 /third_party/extension-ci-tools/
 /website/
 
-# Build outputs
+# Build and packaging outputs
 /engine/build*/
 /engine/server/build*/
 /extension/build*/
 /build/
+/dist/
+/wheelhouse/
 /*.egg-info/
 /python/*.egg-info/
 

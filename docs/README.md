@@ -1,36 +1,37 @@
 # TenzzaDB Documentation
 
-The top-level [README](../README.md) is the authoritative project overview for **TenzzaDB** and the shortest path from zero to a verified GPU SQL query. Use this index to jump directly to the guide you need.
+The top-level [README](../README.md) is the authoritative project overview for **TenzzaDB** — a lightweight, VRAM-friendly GPU runtime extension for DuckDB (**Apple Silicon Metal 4 · NVIDIA CUDA · AMD ROCm**) designed for open-lakehouse cold/hot analytics and AI agents' 29x trial-and-error loops. Use this index to jump straight to the guide you need.
 
 ## Use TenzzaDB
 
 | Goal | Guide |
 |---|---|
-| Build from source and run your first SQL query | [Quickstart](../README.md#quickstart) |
-| Use the `tenzza` CLI, Python API (`tenzza.enable()` / `tenzza.connect()`), modes, defaults, and 26-column `tenzza_status()` | [SQL Interface](sql-interface.md) |
-| Check every supported GPU/CPU operator, encoding, 12 pure-C11 ABI headers, `kernel_tier`, and `operator_family` | [Operator Support Matrix](operator-support-matrix.md) |
-| Resolve build, CUDA/ROCm, `--read-only`, or `--require-native` issues | [Troubleshooting](troubleshooting.md) |
+| Drop-in SQL / Python / AI Agent quickstart & source build | [Quickstart](../README.md#30-second-drop-in-start) |
+| Use `tenzza sql` CLI, `tenzza.enable()` / `tenzza.connect()`, 26-column observer-safe `tenzza_status()`, `tenzza_reclaim()`, and Wave A VRAM / remote-cache settings | [SQL Interface](sql-interface.md) |
+| Check every supported GPU/CPU operator, compressed encoding, 12 pure-C11 ABI headers, `kernel_tier`, and `operator_family` | [Operator Support Matrix](operator-support-matrix.md) |
+| Diagnose `LAZY_READY` / `MISSING_ENGINE_LIBRARY` / `NO_GPU_DEVICE`, PyTorch/vLLM GPU coexistence, Metal 4 / CUDA / ROCm builds, or `--require-native` issues | [Troubleshooting](troubleshooting.md) |
 
-SQL is the only public query interface. Benchmark query IDs only select bundled canonical SQL and never choose specialized production paths.
+Standard DuckDB SQL is the only public query interface — zero custom syntax and zero proprietary format lock-in. Benchmark query IDs only select bundled canonical SQL and never choose specialized production paths.
 
 ## Understand the Engine
 
-- [Architecture](architecture.md) covers DuckDB 1.3.0 integration, the **4-Tier Performance Architecture**, the **EXPR `E0`–`E5` Six-Tier Ladder**, the **12 Pure-C11 ABI Headers** (`engine/include/tenzza_*.h`), the **7-Pillar `verification/` Platform**, DuckDB protocol reuse + ~350-LOC GPU governance layers, and zero-cost Apple Silicon Metal / UMA architectural boundaries.
-- [Operator Support Matrix](operator-support-matrix.md) provides 1-to-1 coverage of all 12 pure-C11 ABI headers (`engine/include/tenzza_*.h`), the pure 27-slot `TenzzaColumnStoreAPI` vtable, the 5 active TileLang AOT kernels (`engine/tilelang/`), supported compressed encodings, 26-column `tenzza_status()`, 9-column `tenzza_storage_stats()`, and `--require-native` failure codes.
-- [Roadmap](roadmap.md) documents the M1–M7 v2 Clean-Cut implementation roadmap and the post-M7 **M8 Apple Silicon Mac (Metal 4 / UMA)** roadmap alongside permanent non-scope boundaries.
+- [Architecture](architecture.md) covers DuckDB integration, the **4-Tier Performance Architecture**, the **EXPR `E0`–`E5` Six-Tier Ladder**, the **12 Pure-C11 ABI Headers** (`engine/include/tenzza_*.h`), the **7-Pillar `verification/` Platform**, DuckDB protocol reuse + GPU governance layers, and Apple Silicon Metal 4 / UMA boundaries.
+- [Operator Support Matrix](operator-support-matrix.md) provides 1-to-1 coverage of all 12 pure-C11 ABI headers (`engine/include/tenzza_*.h`), the pure 27-slot `TenzzaColumnStoreAPI` vtable, offline TileLang AOT kernels (`engine/tilelang/`), supported compressed encodings, 26-column `tenzza_status()`, 9-column `tenzza_storage_stats()`, 8-column `tenzza_admission_stats()`, and `--require-native` failure codes.
+- [Roadmap](roadmap.md) tracks the v2 foundation baseline (CUDA, ROCm, and Apple Silicon Metal 4) and the **vNext Wave A–D** evolution alongside permanent non-scope boundaries.
 
 ## Extend & Contribute
 
-- [Extending TenzzaDB with a New GPU Kernel or Physical Variant](extending-kernels.md) gives the step-by-step workflow to author a TileLang PrimFunc or portable HIP kernel, regenerate dual-backend CUDA/ROCm sources, register general topology/encoding matching + telemetry, and pass all CI guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_code_hygiene.py`, `check_tilelang_codegen.py`) and 4-tier verification gates.
+- [Extending TenzzaDB with a New GPU Kernel or Physical Variant](extending-kernels.md) gives the step-by-step workflow to author a TileLang PrimFunc or portable HIP/Metal kernel, regenerate dual-backend sources, register general topology/encoding matching + telemetry, and pass all CI guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_code_hygiene.py`, `check_tilelang_codegen.py`) and 4-tier verification gates.
 - [Contributing](../CONTRIBUTING.md) covers repository conventions, root `Makefile` targets, CI lint guards, verification expectations, and commit/data hygiene.
 - [Repository Guidelines](../AGENTS.md) provide concise engineering rules for automated agents working in this repository.
 - [Implementation Notes](implementation-notes/) retain focused historical engineering notes.
 
-## Verification & Benchmarks
+## Verification, Benchmarks & Release Staging
 
-- [Benchmark Methodology & Multi-Workload Verification](benchmarks.md) covers the 7-pillar `verification/` platform (`differential/`, `plan_fuzz/`, `variants/`, `chaos/`, `generalization/`, `workloads/`, `perf_gate/`), TPC-H SF1 22/22, ClickBench 100M, and `ClickBench/random/` vs ClickHouse widening verification.
+- [Benchmark Methodology & Multi-Workload Verification](benchmarks.md) covers the 7-pillar `verification/` platform (`differential/`, `plan_fuzz/`, `variants/`, `chaos/`, `generalization/`, `workloads/`, `perf_gate/`), verified ClickBench 100M, `ClickBench/random/` vs ClickHouse, Apple Silicon M5 TPC-H SF10, VRAM/binary footprint transparency, and clearly separated Wave A–B engineering targets.
 - [Drop-In ClickBench Suite](../benchmarks/clickbench/README.md) documents the `ClickHouse/ClickBench`-compatible runner, 3-stage tie-aware SQL oracle (`verify_oracle.py`), and `run_random_vs_clickhouse.py`.
 - Validated official ClickBench 100M & `ClickBench/random/` result JSONs live under [`benchmarks/clickbench/results/`](../benchmarks/clickbench/results/).
+- [GitHub About & Website Staging Blueprint](github-about-and-website-staging.md) holds the locally staged GitHub `About` copy, Astro component/data contract for canonical sibling repo `TenzzaLab/tenzzadb-website`, stale `/website/` cleanup plan, and the mandatory `WA-10` Release-Staging Truthfulness Gate checklist.
 
 ## Project & Community
 

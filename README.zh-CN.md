@@ -6,17 +6,18 @@
   <img alt="TenzzaDB" src="docs/assets/tenzzadb-hero-light.svg" width="560">
 </picture>
 
-**一行 Python 让 DuckDB SQL 提速 10x+ ——零改写、零迁移。**<br/>
-顺手用起你闲置的 **NVIDIA**、**AMD** 或*（即将支持的）***Apple** GPU，为分析师与本地 AI Agent 提供毫秒级 Parquet 与本地数据分析——纯原生 C++、与 DuckDB 结果完全一致。
+**PyTorch 有 CUDA，现在 DuckDB 有了 Tenzza。**<br/>
+专为 DuckDB 打造的轻量、显存友好型跨平台 GPU 运行时扩展（**Apple Silicon Metal 4 · NVIDIA CUDA · AMD ROCm**）。<br/>
+一句 `INSTALL`/`LOAD` 或 `tenzza.enable()` 唤醒你桌上 Mac 或模型集群里正在吃灰的 GPU——零改写 SQL、零数据迁移、与 DuckDB 结果严格一致，专为 AI Agent 的 29× 高频模糊试错与湖仓冷热查询而生。
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-0ea5e9.svg)](LICENSE)
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
-[![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
-[![GPUs](https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD%20%7C%20Apple%20Silicon-10b981.svg)](docs/architecture.md)
-[![Runtime](https://img.shields.io/badge/Runtime-Pure%20Native%20C%2B%2B%20%7C%20Zero%20Heavy%20Deps-6366f1.svg)](docs/architecture.md)
+[![DuckDB](https://img.shields.io/badge/DuckDB-Extension-facc15.svg)](pyproject.toml)
+[![GPUs](https://img.shields.io/badge/GPUs-Apple%20Silicon%20Metal%204%20%7C%20CUDA%20%7C%20ROCm-10b981.svg)](docs/architecture.md)
+[![Runtime](https://img.shields.io/badge/Runtime-Pure%20Native%20C%2B%2B%20%7C%20Good%20GPU%20Citizen-6366f1.svg)](docs/architecture.md)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6.svg)](pyproject.toml)
 
-[官网](https://tenzzalab.github.io/tenzzadb-website/) · [快速开始](#快速开始) · [为什么选择 TenzzaDB](#为什么选择-tenzzadb) · [SQL 支持](#sql-与算子支持) · [系统架构](#系统架构) · [自进化](#自进化算子优化) · [路线图](#适用范围与路线图) · [English](README.md)
+[官网](https://tenzzalab.github.io/tenzzadb-website/) · [30 秒开箱](#30-秒开箱即用) · [为什么选择 TenzzaDB](#为什么选择-tenzzadb) · [实测成绩单](#实测成绩单) · [SQL 支持](#执行模式与-sql-支持) · [系统架构](#系统架构) · [路线图](#演进路线图与边界) · [English](README.md)
 
 <sub>本文档为英文版 [README.md](README.md) 的简体中文译文。</sub>
 
@@ -24,174 +25,139 @@
 
 ---
 
-```python
-import duckdb
-import tenzza
+## 30 秒开箱即用
 
-tenzza.enable()
+> **发布状态说明**：预编译 DuckDB 社区扩展（`INSTALL tenzza FROM community`）、官方扩展仓库（`https://ext.tenzzadb.io`）与 PyPI Wheel（`pip install tenzza`）属于 **Wave A** 分发交付项，需先通过干净环境 HTTP 200 验证门禁（见 [发布与官网筹备清单](docs/github-about-and-website-staging.md)）。在预编译包正式上线前，可通过下方 [开发者与源码构建](#开发者与源码构建) 两行命令本地编译使用。
 
-con = duckdb.connect("analytics.duckdb", read_only=True)
-con.execute("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id").fetchall()
+### 1. DuckDB SQL 一句话切换（零新语法）
+
+```sql
+-- macOS Apple Silicon（全内置 Metal 4）与 Linux 薄加载桥（Wave A Community Extension）：
+INSTALL tenzza FROM community;
+LOAD tenzza;
+
+-- Linux 完整 NVIDIA CUDA / AMD ROCm 引擎包（Wave A 官方扩展仓库）：
+-- INSTALL tenzza FROM 'https://ext.tenzzadb.io'; LOAD tenzza;
+
+-- 零改写直查 Parquet、DuckLake、Iceberg、S3/HuggingFace 或 DuckDB 本地表：
+SELECT event_type, COUNT(*) AS hits
+FROM 'events.parquet'
+GROUP BY ALL
+ORDER BY hits DESC
+LIMIT 20;
 ```
 
-- **沿用 `import duckdb`**：`tenzza.enable()` 直接挂载原生 `duckdb.connect()` 并返回标准 `duckdb.DuckDBPyConnection`，现有 SQL、Parquet、Arrow、Polars 与 ADBC 流程无需改动。
-- **利用已有闲置显卡**：现已原生支持 NVIDIA（`sm_75`–`sm_90`）与 AMD（`gfx90a`/`gfx942`/`gfx1100`）GPU，Apple Silicon Mac（Metal）位于 v2 活跃路线图。
-- **自动回退 CPU，结果完全一致**：默认 `mode="auto"` 下，暂不支持的查询形态或显存压力会自动平滑回退原版 DuckDB CPU，语义严格一致。
-- **顺手加速本地 AI Agent**：Claude Code、Codex、Antigravity、Cursor 等本地 Agent 排查日志、分析评测集与 Parquet 数据时本来就在写 DuckDB SQL；加一行 `tenzza.enable()` 或调用 `tenzza sql --show-status` 即可显著压缩多轮探索耗时，且不怕 Agent 生成的复杂 SQL 报错。
-
-<details>
-<summary>可选：给本地 Agent 用的 3 行 <code>AGENTS.md</code> / <code>CLAUDE.md</code> 配置片段</summary>
-
-```markdown
-分析本地大型 DuckDB / Parquet / Vortex 数据时，在 `duckdb.connect()` 前加一行 `import tenzza; tenzza.enable()`
-（或运行 `tenzza sql --show-status`），即可将扫描、正则过滤、Join 与聚合自动卸载到本机 GPU，
-遇到暂不支持的 SQL 自动无损回退 DuckDB CPU。
-```
-
-</details>
-
----
-
-## 快速开始
-
-**环境要求：** Linux `x86_64` · Python `3.11+` · DuckDB `1.3.0` · NVIDIA（`sm_75`–`sm_90`：RTX 4090、A100、H20、H100）或 AMD（`gfx90a`/`gfx942`/`gfx1100`：MI300X、MI325X）GPU · 纯 CPU 主机可通过 `make setup CPU=1` 开发测试 · *（macOS `arm64` / Apple Silicon Metal 后端开发中）*。
-
-### 1. 从源码构建
-
-```bash
-git clone https://github.com/TenzzaLab/TenzzaDB.git
-cd TenzzaDB
-make setup        # 纯 CPU 主机请使用：make setup CPU=1
-make build        # 自动检测本机 CUDA / ROCm 架构（多架构发布包：make build-release-fatbin）
-```
-
-### 2. 在 Python 中查询 DuckDB、Parquet 或 Vortex
-
-访问过的列由**统一显存 LRU 缓存**自动管理（支持直查 `read_parquet` / `read_vortex` 及可写 DuckDB 表的增量 MVCC 失效）；热表或热列可显式固定（安全上限 `<= 80%` 显存预算）：
+### 2. Python、Arrow 与 Polars（继续使用 `import duckdb`）
 
 ```python
 import duckdb
 import tenzza
 
-tenzza.enable()   # 可选参数：mode="auto", device="cuda:0"；调用 tenzza.disable() 可恢复原生 duckdb
+tenzza.enable()  # 可选参数：mode="auto", device="auto"；调用 tenzza.disable() 恢复原版 duckdb
 
-# 查询 DuckDB 数据库（并查看执行遥测）
+# 同时加速 duckdb.sql(...) 默认连接与 duckdb.connect(...)（Wave A 对齐）
+df = duckdb.sql("""
+    SELECT status, COUNT(*) AS cnt
+    FROM read_parquet('logs/*.parquet')
+    GROUP BY status
+    ORDER BY cnt DESC
+""").pl()
+
+# 查询 DuckDB 表，并支持显式固定热列与执行遥测
 con = duckdb.connect("analytics.duckdb", read_only=True)
-tenzza.pin(con, "events", columns=["url", "amount"])  # 可选：显式固定热列（tenzza.unpin 释放）
+tenzza.pin(con, "events", columns=["url", "amount"])  # 可选：显式固定热列（<= 80% 显存上限）
 rows = con.execute("""
     SELECT url, COUNT(*) AS hits, SUM(amount) AS revenue
     FROM events WHERE url LIKE '%checkout%'
     GROUP BY url ORDER BY hits DESC LIMIT 5
 """).fetchall()
 print(rows, tenzza.status(con))
-
-# 或零预载直接查询 Parquet / Vortex 文件
-con_mem = duckdb.connect()
-print(con_mem.execute("SELECT status, COUNT(*) FROM read_parquet('logs/*.parquet') GROUP BY status").fetchall())
 ```
+
+### 3. 给本地 AI Agent（`AGENTS.md` / `CLAUDE.md` / DuckDB MCP）
 
 <details>
-<summary>示例数据库生成脚本、单连接挂载与 SQL 固定语法</summary>
+<summary>复制 3 行配置，让 Claude Code、Codex、Cursor、Antigravity 或 DuckDB MCP 自动唤醒本机 GPU</summary>
 
-```python
-# 生成示例 checkpointed 数据库
-import duckdb
-
-con = duckdb.connect("analytics.duckdb")
-con.execute("""
-CREATE OR REPLACE TABLE events AS
-SELECT
-    CAST(i AS BIGINT) AS event_id,
-    CAST(i % 16 AS INTEGER) AS region_id,
-    CAST((i * 37) % 10000 AS BIGINT) AS amount,
-    CASE WHEN i % 4 = 0 THEN 'https://shop.example.com/checkout/cart'
-         WHEN i % 4 = 1 THEN 'https://shop.example.com/checkout/pay'
-         ELSE 'https://docs.example.com/guide' END AS url
-FROM range(200000) t(i);
-CHECKPOINT;
-""")
-con.close()
+```markdown
+分析本地或湖仓大型 Parquet / DuckLake / DuckDB 数据集时，使用 `LOAD tenzza;`（SQL / MCP）
+或 `import tenzza; tenzza.enable()`（Python）即可自动在本地 GPU 上加速扫描、过滤、Join 与聚合，
+遇到暂不支持的形态在默认 `auto` 模式下静默无损回退原版 DuckDB CPU。
 ```
-
-```python
-# 仅在单个连接上加载（不全局 Hook duckdb.connect）
-con = duckdb.connect("analytics.duckdb", read_only=True, config={"allow_unsigned_extensions": "true"})
-tenzza.load(con, mode="auto", device="cuda:0")
-
-# 或单行辅助函数，同样返回原生 duckdb.DuckDBPyConnection
-con = tenzza.connect("analytics.duckdb", mode="auto", device="cuda:0", read_only=True)
-```
-
-在 SQL 中同样支持 `CALL tenzza_pin('events')`、`CALL tenzza_pin('events', ['url', 'amount'])` 与 `CALL tenzza_unpin('events')`。
 
 </details>
-
-### 3. 命令行（CLI）
-
-```bash
-.venv/bin/tenzza sql --database analytics.duckdb --read-only --format table --show-status \
-  --query "SELECT url, COUNT(*) AS hits FROM events WHERE url LIKE '%checkout%' GROUP BY url ORDER BY hits DESC LIMIT 5"
-```
-
-支持 `--file query.sql`（`-` 从标准输入读取）、`--format table|csv|json` 以及 `--show-status`（向 `stderr` 输出执行遥测 JSON）。
-
-### 执行模式
-
-| 模式 | 行为 | 适用场景 |
-| --- | --- | --- |
-| `auto` *（默认）* | 支持的查询或重算子树自动走 GPU；不支持的形态或显存紧张时平滑回退 DuckDB CPU。 | 生产环境与即席 SQL |
-| `gpu` | 强制整句在 GPU 执行；遇到不支持的形态直接报错而不回退 CPU。 | 基准测试与严格 GPU 验证 |
-| `duckdb` | 运行未修改的 DuckDB CPU 引擎。 | 基线对比与正确性校验 |
-
-常用选项：`device`（`auto`、`cuda:0`、`gpu:0` 或 `cpu`）、`EXPLAIN` / `EXPLAIN ANALYZE`（输出 GPU 算子与耗时画像）。完整接口见 [docs/sql-interface.md](docs/sql-interface.md)。
 
 ---
 
 ## 为什么选择 TenzzaDB
 
-多数 GPU 分析引擎要求迁移至独立服务端、把 SQL 改写为 DataFrame API，或绑定单一显卡厂商。TenzzaDB 选择了更务实的工程取舍：
+传统 GPU 数据库之所以难以普及，是因为它们强迫用户专门采购 GPU 服务器、把 SQL 改写成专有 DataFrame API，或把数据迁入专有格式。TenzzaDB 从相反的前提切入：
 
-1. **进程内 DuckDB 扩展**：直接运行在 DuckDB 连接内部，无独立数据库常驻服务，原样兼容 `.arrow()`、Polars、ADBC、Parquet 与 Vortex。
-2. **压缩列不解压直算**：紧凑编码列（`Bitpack` / `RLE` / `FSST` / `LocalDict` / `TransientDict`）直接过 PCIe，并在 GPU 上面向压缩/字典数据直接完成过滤、变换与聚合，全链路留在卡内执行，避免 CPU↔GPU 来回拷贝。
-3. **跨硬件纯原生 C++ 运行时**：单一自包含动态库（`libtenzza_engine.so`）覆盖 NVIDIA CUDA 与 AMD ROCm，零重型运行时依赖；12 头文件纯 C ABI 与统一内存友好边界同样面向即将到来的 Apple Silicon Metal（`libtenzza_engine.dylib`）。
-4. **高性能通用下限与严格正确性验证**：结合高性能通用 GPU 算子（无循环 CUB/rocPRIM 原语 + 微瓦片字节码 VM）、编码感知算子融合（`TinyAlu`、`ZeroMat`、`L2Radix`、SWAR 字符串核）、离线 TileLang 与规划中的纯 C++ 异步 JIT；CI 内置防作弊静态检查与数万条差分、计划模糊及混沌回归测试。
-5. **开放湖仓与自进化内核**：直查 DuckDB、Parquet 与 Vortex（路线图含 Apache Iceberg、GPUDirect Storage 与 GPU 向量检索），并内置 `tenzza-evolve` Skill 支持按业务负载自动优化通用算子。
+1. **零采购成本——唤醒手头正在吃灰的 GPU**
+   每台 **Apple Silicon** Mac 都自带统一内存 Metal GPU，而大模型与数据团队的开发机、评测节点、推理潮汐节点里也随时有大量空转的 **NVIDIA CUDA**（RTX 4090 / A100 / H100）与 **AMD ROCm**（MI300X / MI325X）显卡。一句 `LOAD tenzza;` 在进程内直接加速原生 DuckDB SQL，零新语法、零迁移、零专有格式绑定。
+2. **轻量与“显存好邻居”（与 PyTorch / vLLM 和平共处）**
+   - **压缩态直算**：紧凑列编码（`BitPacking`、`RLE`、`FSST`、`LocalDict`、`TransientDict`）直接过 PCIe 并在卡内压缩态计算，显存占用相比扁平解压列压缩 **3×–6×**，杜绝 CPU↔GPU 来回拷贝。
+   - **礼貌显存治理（Wave A）**：将全部 7 个临时/编解码/slab/列存池统一纳管在实时空闲显存水位之下（`tenzza_vram_headroom_ratio = 0.85`），取消启动期盲目预占，查询空闲后自动归还显存（`tenzza_idle_trim_ms = 5000`）或按需执行 `SELECT * FROM tenzza_reclaim()`，同机 PyTorch/vLLM 显存吃紧时主动退让 LRU 缓存，绝不抢爆邻居进程。
+   - **极速懒启动与瘦身包体（Wave A 目标）**：`LOAD tenzza;` 目标 `< 10 ms` 严格懒加载，`DESCRIBE`/`SHOW`/元数据与小表（`< tenzza_min_gpu_rows`）零 `dlopen`、零 GPU 上下文唤醒；配合 fatbin 压缩与符号剥离，零重型依赖（不引入 LibTorch、cuDF、Arrow 运行时或 LLVM）。
+3. **打穿开放湖仓 Cold Run 与 Hot Run**
+   在高速 NVMe 或高带宽对象存储上，冷跑 Parquet 的主要瓶颈往往是 CPU 解压与字符串解码。TenzzaDB 将压缩块直接 DMA 过 PCIe（Apple Silicon UMA 直接零拷贝 `mmap`）交给 GPU 批量并行解码与压缩态直算：当前原生支持 DuckDB、`.tzdb`、本地 Parquet 与 Vortex，Wave A 复用 DuckDB `FileSystem` 与 `SecretManager`（`httpfs`）无缝打通 `s3://`、`gs://`、`https://`、`hf://`、**DuckLake**、**Apache Iceberg**、多进程安全 NVMe/VRAM 热缓存及 GPU `COPY ... TO '*.parquet'`。
+4. **专为 AI Agent 的 29× 模糊试错循环打造**
+   AI Agent 在探索数据时会连续发起高频画像、猜错拼写返回 0 行、模糊探值、微调阈值和链式 `TEMP TABLE` 下钻。TenzzaDB 在严格 DuckDB 语义保真与 `auto` 模式静默回退的基础上，将在 Wave B 交付单趟 GPU `SUMMARIZE`、唯一字典域模糊探值（`ILIKE`/`REGEX`/`jaro_winkler_similarity`/`damerau_levenshtein`）、`< 1 ms` 严谨 Bloom/Trigram 0 行短路以及三级跨查询复用（参数化 JIT、过滤位图缓存与 `TEMP TABLE` 显存接力）。
 
 ### 横向对比
 
-| 能力维度 | **TenzzaDB** | 原版 DuckDB | RAPIDS / cuDF | 独立 GPU 数据库 |
+| 能力维度 | **TenzzaDB** | 原版 DuckDB | RAPIDS / cuDF | Sirius / 独立 GPU 数据库 |
 | --- | --- | --- | --- | --- |
-| **接入方式** | 1 行 DuckDB 扩展（`tenzza.enable()`） | 进程内嵌入式 | 独立 DataFrame / Polars API | 独立服务端集群 |
-| **GPU 硬件** | **NVIDIA + AMD** *（规划 Apple Silicon）* | 仅 CPU | 仅 NVIDIA | 以 NVIDIA 为主 |
-| **运行时体积** | **纯原生 C++ 动态库（零重型依赖）** | 单一二进制 | 较重 CUDA / Python 栈 | 重型 JVM / C++ 服务 |
-| **压缩列不解压直算** | **支持**（Bitpack / RLE / FSST / 字典） | CPU 压缩执行 | 以平铺/先解压为主 | 部分支持 |
-| **超显存 / 未覆盖 SQL** | **流式 / LRU 淘汰 + DuckDB 回退** | 落盘 Spill | 易 OOM / 部分回退 | 较严格 SQL 子集 |
-| **开放格式与零拷贝** | **DuckDB / Parquet / Vortex** *（规划 Iceberg）* + `.arrow()` | 支持 | Parquet / Arrow | 以自有存储为主 |
-
-### 适用场景
-
-为低并发报表专门常驻昂贵显卡通常不划算，TenzzaDB 最适合 GPU 本已存在或负载持续充足的场景：
-
-- **本地已有闲置 GPU**：开发工作站、AI 研发机以及*（支持 Metal 后的）* Apple Silicon Mac，在本地分析 Parquet / DuckDB 或运行本地 Agent 时零额外硬件成本顺手加速。
-- **弹性 GPU 池与 AI 数据预处理**：无状态直查 Parquet / Vortex / Iceberg + 快速冷启动，借用 Kubernetes 推理集群的潮汐空闲卡跑 SQL 清洗、去重、正则过滤、Join 与向量过滤。
-- **持续高吞吐分析**：广告归因、量化回测、可观测性与多用户看板等高负载场景，单卡替代多台分布式 CPU 节点并省去跨节点 Shuffle 开销。
-
-可复现、零调优（`"tuned": "no"`）的 ClickBench 100M 与随机 SQL 基准见 [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md)。
+| **接入方式** | 一句话 DuckDB 扩展（`LOAD tenzza;` / `tenzza.enable()`） | 进程内嵌入式 | 独立 DataFrame / Polars API | 仅 Linux CUDA 扩展或独立服务端 |
+| **GPU 硬件** | **Apple Silicon Metal 4 + NVIDIA CUDA + AMD ROCm** | 仅 CPU | 仅 Linux NVIDIA | 以 Linux NVIDIA 为主 |
+| **显存友好 / 好邻居** | **统一实时水位、空闲自动归还与 `tenzza_reclaim()`（Wave A）** | CPU 内存 | 偏重 RMM 池，显存占用高 | 扁平解压或独占显存 |
+| **压缩态直算** | **支持**（`BitPacking` / `RLE` / `FSST` / `LocalDict` / `TransientDict`） | CPU 压缩执行 | 以扁平先解压为主 | 扁平/部分支持 |
+| **超显存 / 未覆盖 SQL** | **流式 / LRU 退让 + `auto` 静默回退 DuckDB CPU** | 落盘 Spill | 易 OOM / 部分回退 | 易频繁往返或受限子集 |
+| **开放湖仓生态** | **DuckDB / Parquet / Vortex**（+ Wave A `s3://`/`hf://`/DuckLake/Iceberg）+ `.arrow()`/Polars | 支持 | Parquet / Arrow | 部分支持 / 专有存储优先 |
 
 ---
 
-## SQL 与算子支持
+## 实测成绩单
+
+以下所有数据均来自仓库内已提交、可复现的实测产物（默认 `"tuned": "no"` 零调优，全量通过独立 DuckDB 1.3.0 Oracle 校验）；Wave A–B 规划目标与已测基线在 [docs/benchmarks.md](docs/benchmarks.md) 中严格区分标注。
+
+### ClickBench 100M 官方协议（43 / 43 查询，99,997,497 行）
+
+| 系统 / 硬件与页缓存模式 | Cold 总耗时 | Hot 总耗时 | Hot Shifted GM | 验证与产物 |
+| --- | ---: | ---: | ---: | --- |
+| **TenzzaDB `auto` — AMD Instinct MI325X 256 GB** *（ROCm 10.0，真实冷盘 `43/43 drop_caches=3`）* | **10.47 s** *（含启动 11.94 s）* | **0.196 s** | **4.36 ms** | 磁盘占用 `7.84 GB`，`452.76 QPS`（10 并发 × 600 s，`0.000` 错误），43/43 双遍 Oracle PASS（[JSON](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json)） |
+| **TenzzaDB `auto` — NVIDIA H100 SXM5 80 GB** *（CUDA 13.0，真实冷盘 `43/43 drop_caches=3`）* | **20.39 s** *（含启动 24.86 s）* | **0.291 s** | **6.38 ms** | 磁盘占用 `7.84 GB`，`323.28 QPS`（10 并发 × 600 s，`0.000` 错误），43/43 双遍 Oracle PASS（[JSON](benchmarks/clickbench/results/20261215/digitalocean-h100-80gb.json)） |
+| **TenzzaDB `auto` — 本机 NVIDIA RTX 4090 24 GB** *（CUDA 13.1，WSL2 热 OS 页缓存）* | **8.10 s** *（常驻：2.32 s）* | **0.197 s** *（常驻：0.250 s）* | **4.24 ms** | 常驻 43Q 峰值显存 `17.2 GB`（`0` OOM）；热跑总耗时比同机 32 核 ClickHouse 快 **34.5×**（[JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json)） |
+| **TenzzaDB `auto` — AMD Instinct MI300X 192 GB** *（ROCm 7.2.4，热缓存 / 真实冷盘）* | **6.06 s** / **18.67 s** | **0.280 s** / **0.283 s** | **5.87 / 5.94 ms** | 热缓存与 `drop_caches=3` 冷盘均 43/43 Oracle PASS（[ClickBench README](benchmarks/clickbench/README.md)） |
+| **ClickHouse `26.12.1.1868`** *（RTX 4090 同机，32 逻辑核，热 OS 页缓存）* | 9.07 s | 6.780 s | 49.14 ms | 同机参考基线（[JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)） |
+
+### 泛化与 Apple Silicon 实测基线
+
+- **上游 `ClickBench/random/`（`20261112`，30 条未见 LLM SQL × 3 轮 × 4 并发 = 90 次执行，RTX 4090）**：TenzzaDB（`mode="auto"`）墙钟耗时 **`31.054 s`**（`90/90 ok`，0 错误），对比同机 32 核 ClickHouse **`49.379 s`**——墙钟快 **`1.59×`**，几何均值快 **`2.37×`**（`random_gap = 0.4213`），展宽 **`1.75× <= 2.0×`**（**Production PASS**，30 题赢下 23 题；[JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)）。
+- **Apple Silicon M5 Metal 4（`engine/metal/` -> `libtenzza_engine.dylib`）**：原生 UMA 后端（零拷贝 `.tzdb` `mmap`、`MTLIOCommandQueue`、GPU 编解码与压缩驻留）已在 TPC-H SF10 验证 **`5.16×` Pure GM**（`0` 驱逐、`MTL_SHADER_VALIDATION=1` 0 错误、完整 `184` 个 C ABI 导出）。
+
+完整评测口径、显存/二进制体积透明度及 Wave A/B 工程目标见 [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md)。
+
+---
+
+## 执行模式与 SQL 支持
+
+| 模式 | 行为 | 适用场景 |
+| --- | --- | --- |
+| `auto` *（默认）* | 支持的查询或重算子树自动走 GPU；不支持的形态、极小表（`< tenzza_min_gpu_rows`，Wave A）、无 GPU 或显存紧张时静默回退 DuckDB CPU。 | 生产环境、交互探索与 AI Agent |
+| `gpu` | 强制整句在 GPU 执行；遇到不支持的形态或无 GPU 时给出明确报错与修复提示。 | 基准测试与严格 GPU 验证 |
+| `duckdb` | 运行未修改的 DuckDB CPU 引擎。 | 基线对比与正确性校验 |
 
 | 类别 | GPU 加速能力 |
 | --- | --- |
-| **扫描与过滤** | 数值/日期/时间戳/布尔扫描、比较运算、`BETWEEN`、`IN`、`IS [NOT] NULL`、ZoneMap 行组剪枝、直查 `read_parquet`（SNAPPY/LZ4 GPU 解压）与 `read_vortex` |
-| **字符串与正则** | 等值比较、`LIKE` / `NOT LIKE`（子串与多 `%`）、正则预过滤与 NFA 匹配、`LENGTH`、`OCTET_LENGTH`、`SUBSTRING`、`LOWER`/`UPPER`、字典 / FSST / DICT_FSST 与 Base-257 基数字符串 |
-| **聚合** | `COUNT(*)`、`COUNT(col)`、`COUNT(DISTINCT col)`、`SUM`、`AVG`、`MIN`、`MAX`、`STDDEV`/`VAR`/`CORR`、`QUANTILE`、最多 16 键 `GROUP BY`、`L2Radix` 高基数分组与位图去重 |
+| **扫描与过滤** | 数值/日期/时间戳/布尔扫描、比较运算、`BETWEEN`、`IN`、`IS [NOT] NULL`、ZoneMap 行组剪枝、直查本地 `read_parquet` 与 `read_vortex`（+ Wave A 远程 `s3://`/`gs://`/`https://`/`hf://`/`DuckLake`/Iceberg 与 GPU `COPY ... TO '*.parquet'`） |
+| **字符串与正则** | 等值比较、`LIKE` / `NOT LIKE`（子串与多 `%`）、统一 Thompson NFA 正则、两趟 Unicode 大小写、`LENGTH`、`OCTET_LENGTH`、`SUBSTRING`、`LOWER`/`UPPER`、字典 / FSST / `DICT_FSST` 与 Base-257 基数字符串（+ Wave B 字典域模糊探值） |
+| **聚合** | `COUNT(*)`、`COUNT(col)`、`COUNT(DISTINCT col)`、`SUM`、`AVG`、`MIN`、`MAX`、`STDDEV`/`VAR`/`CORR`、`QUANTILE`/`MODE`、`STRING_AGG`/`LIST_AGG`、最多 16 键 `GROUP BY`、`L2Radix` 高基数分组与位图去重（+ Wave B 单趟 GPU `SUMMARIZE`） |
 | **排序与 Limit** | 无界多键混合类型 `ORDER BY`、`ORDER BY ... LIMIT [OFFSET]`、分组 Top-N、延迟物化 `TOP_N` over `JOIN`、无序 `LIMIT` 提前终止 |
-| **连接、窗口与集合运算** | `INNER`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI`/`MARK`/`SINGLE`/`EXISTS` 连接（最高 8 路链式）、`TinyAlu` + 字节码 VM 表达式、128 位精确 `DECIMAL`、`ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/累计窗口、`UNION`/`INTERSECT`/`EXCEPT`（含 `ALL`） |
+| **连接、窗口与集合运算** | `INNER`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI`/`MARK`/`SINGLE`/`EXISTS` 连接、Range 与 `ASOF` 连接、`TinyAlu` + 87 操作码字节码 VM + 异步 JIT 表达式、128 位精确 `DECIMAL`、完整 SQL 窗口（`RANGE`/`GROUPS`/`EXCLUDE`/`IGNORE NULLS`/`FILTER`）、`UNION`/`INTERSECT`/`EXCEPT`（含 `ALL`） |
 | **复杂计划（`mode="auto"`）** | 自底向上 `FragmentPushdown` 将可卸载的叶子扫描与流式片段交给 GPU，外层计划由 DuckDB 完成 |
 
-完整算子与 C ABI 参考见 [docs/operator-support-matrix.md](docs/operator-support-matrix.md)。
+完整 SQL 选项（含 Wave A `tenzza_reclaim()`、`tenzza_idle_trim_ms`、`tenzza_vram_headroom_ratio`、`tenzza_min_gpu_rows` 与远程缓存参数）见 [docs/sql-interface.md](docs/sql-interface.md) · [docs/operator-support-matrix.md](docs/operator-support-matrix.md)。
 
 ---
 
@@ -205,13 +171,13 @@ con = tenzza.connect("analytics.duckdb", mode="auto", device="cuda:0", read_only
 </picture>
 </div>
 
-1. **DuckDB 优化器钩子与 GPU 感知规划**：由 DuckDB 完成解析、绑定与逻辑优化，TenzzaDB 经 12 头文件纯 C ABI 路由至整句 GPU、子树片段卸载或原版 DuckDB CPU。
+1. **DuckDB 优化器钩子与 GPU 感知规划**：DuckDB 负责解析、绑定、鉴权/文件系统（`FileSystem`、`SecretManager`）与逻辑优化；TenzzaDB 在严格无环的 7 目录扩展架构内经 12 头文件纯 C11 ABI（`184` 个导出符号）路由至整句 GPU、子树卸载或原版 DuckDB CPU。
 2. **四重可移植计算引擎（纯原生 C++、零重型依赖）**：
-   - *第一重 — 通用算子*：无循环 CUB/rocPRIM 张量原语 + 微瓦片字节码 VM，保障稳健的通用性能下限；
-   - *第二重 — 压缩列直算与正交融合*：`TinyAlu`、`FixedCompCursor`、`TransientDict`、`L2Radix`、`ZeroMat` 星型连接与 SWAR 字符串核；
+   - *第一重 — 通用算子*：无循环 CUB/rocPRIM/MSL 张量原语 + 87 操作码微瓦片字节码 VM，保障无断崖的通用性能下限；
+   - *第二重 — 压缩列直算与正交融合*：`TinyAlu`、`FixedComp` 游标、`LocalDict`/`TransientDict`、`L2Radix`、`ZeroMat` 星型连接与 SWAR 字符串核；
    - *第三重 — 构建期离线 AOT（TileLang）*：密集块/向量核离线生成纯 `.cu`/`.hip`，CI 字节级校验；
-   - *第四重 — 运行期纯 C++ 异步 JIT（`NVRTC`/`hipRTC`，v2 路线图）*：不阻塞冷跑，后台异步编译深嵌套长尾表达式。
-3. **统一显存管理与压缩列存底座**：紧凑定长与字符串编码配合 ZoneMap、LRU 显存仲裁、显式固定以及协作式 `con.interrupt()` 中断。
+   - *第四重 — 运行期纯 C++ 异步 JIT（`NVRTC`/`hipRTC`/MSL）*：不阻塞冷跑，深嵌套表达式以 0 ms 回退第一/二重并后台编译。
+3. **显存友好底座与压缩列存**：单一原生库（Linux CUDA/ROCm `libtenzza_engine.so`；macOS Apple Silicon Metal 4 `libtenzza_engine.dylib`）集成 ZoneMap、LRU 显存仲裁、显式固定、协作中断与 Wave A 统一空闲自动回收。
 
 深入阅读：[docs/architecture.md](docs/architecture.md)。
 
@@ -219,7 +185,7 @@ con = tenzza.connect("analytics.duckdb", mode="auto", device="cuda:0", read_only
 
 ## 自进化算子优化
 
-TenzzaDB 内置 [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-evolve/SKILL.md)，支持编程 Agent（Claude Code、Codex、Antigravity 等）按业务负载自动剖析热点并演进可移植 GPU 算子。
+TenzzaDB 内置 [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-evolve/SKILL.md)，支持编程 Agent 按业务负载自动剖析热点并演进可移植 GPU 算子。
 
 <div align="center">
 <picture>
@@ -229,26 +195,59 @@ TenzzaDB 内置 [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-
 </picture>
 </div>
 
-- 自动剖析热点（`scripts/evolve/profile_workload.py`）并在隔离的 Git worktree 中编写 CUDA/ROCm 可移植候选算子。
-- 主动红队构造边界用例（数据倾斜、NULL、NaN/Inf、超长字符串）并将最小复现固化进回归测试。
+- 自动剖析热点（`scripts/evolve/profile_workload.py`）并在隔离 Git worktree 中编写 CUDA/ROCm/Metal 可移植候选核。
+- 主动红队构造边界用例（倾斜、NULL、NaN/Inf、超长 UTF-8 字符串）并将最小复现固化进回归测试。
 - 由信任基验证器（`scripts/evolve/verify_candidate.py`）把关构建与防作弊 Lint、DuckDB 一致性、未见改名 SQL 泛化与实测 GPU 加速。
 
 ---
 
-## 适用范围与路线图
+## 演进路线图与边界
 
-- **当前边界**：Linux `x86_64` 单机单卡 DuckDB 扩展（NVIDIA & AMD GPU）；超出显存的数据集通过统一缓存自动流式换入换出与优雅回退。
-- **v2 活跃路线图**：
-  - **核心底座**：统一 `MemoryArbitrator` + Host Spill、`VARCHAR_DICT_TRANSIENT` 与原生嵌套列（`LIST`/`STRUCT`/`MAP`）、Morsel 流式流水线、`GpuPostOptimizer` + `DagCteCache`、`GpuAdmissionGate` + `< 2 ms` 设备页中断、内置 GPU `EXPLAIN ANALYZE`。
-  - **SQL 与湖仓**：完整标准窗口（`RANGE`/`GROUPS`/`EXCLUDE`）、`STRING_AGG`/`LIST_AGG`、Range & ASOF Join、可写 `.tzdb` Delta/Delete-Vector/Compaction、**Apache Iceberg** + **GPUDirect Storage（GDS）**、GPU `JSON`、IANA TZDB `TIMESTAMPTZ`、GPU 向量检索（`FLOAT[D]` + 过滤 Top-K / IVF-PQ ANN）及纯 C++ `libnvrtc`/`libhiprtc` 异步整段融合 JIT。
-  - **Apple Silicon Mac（`macOS arm64` / Metal）**：基于 `metal-cpp` 构建原生 Metal 后端（`libtenzza_engine.dylib`），利用 Apple Silicon 统一内存实现零拷贝（`H2D/D2H = 0 ms`、Metal 4 / MSL 运行期编译）。
-  - **分发体验**：预编译 Python Wheel（`pip install tenzza`）与签名 DuckDB 社区扩展（`INSTALL tenzza FROM community`）。
+TenzzaDB 在 v2 推式流水线与 Apple Silicon Metal 4 底座之上按四个 Wave 渐进演进（**明确不做 GPU 向量索引与大规模点查向量检索**，将 100% 显存留给高压缩比结构化/字符串列存与批量试错分析）：
 
-完整追踪列表见 [docs/roadmap.md](docs/roadmap.md)。
+- **Wave A（显存好邻居底座、分发与开放湖仓 Cold Run）**：统一 7 池 `PoolReclaimRegistry` + 实时空闲显存水位 + `tenzza_idle_trim_ms` 自动归还 + `tenzza_reclaim()`；fatbin 压缩与链接期扩展剥离；`< 10 ms` 懒加载 `LOAD tenzza;` 与观察者安全 26 列 `tenzza_status()`；复用 DuckDB `FileSystem`/`SecretManager` 打通 `s3://`/`gs://`/`https://`/`hf://`/`DuckLake` 远程冷跑与多进程安全 NVMe/VRAM 缓存；白名单 GPU `COPY ... TO '*.parquet'`；升级对齐最新稳定版 DuckDB ABI 并推进 Community Extension / `ext.tenzzadb.io` / PyPI 双轨分发。
+- **Wave B（29× AI Agent 模糊试错引擎）**：单趟 GPU 融合 `SUMMARIZE`；唯一字典域模糊探值（`ILIKE`/`LIKE`/`REGEX`/`jaro*`/`damerau_levenshtein`）与 `DISTINCT ... LIMIT K` 早停；`< 1 ms` 严谨 Bloom/Trigram 0 行短路与无序流式 `LIMIT K`；三级跨查询复用（L1 参数化 JIT、L2 异步安全 `FilterBitmapCache`、L3 `TEMP TABLE` 显存接力）；补齐 `UNNEST`、`RECURSIVE_CTE`、`SAMPLE`、平铺 `LIST` Lambda 与原生 DuckDB `json` 扩展路径提取。
+- **Wave C（宽回测、外层 LLM UDF 协同与 AI 零拷贝管道）**：多窗口共享排序、外层未知/LLM UDF（`flock`/`ai`）内层子树 100% 下推保障、`DLPack` / `Arrow C Device Interface` 零拷贝导出以及 Apple Silicon UMA `newBufferWithBytesNoCopy` 扩面。
+- **Wave D（多 Agent 并发、What-If 与单机多卡）**：毫秒级 `client.interrupted` 抢占取消、单查询 VRAM 配额隔离与真多 Stream 并发、事务内轻量 Delta What-If 推演、单机多卡（2×–8× NVLink/xGMI）以及 Windows 原生 CUDA 扩展构建。
+
+完整路线图与永久非目标边界见 [docs/roadmap.md](docs/roadmap.md)。
 
 ---
 
-## 开发与贡献
+## 开发者与源码构建
+
+<details open>
+<summary>从源码构建（Linux CUDA / AMD ROCm / macOS Apple Silicon / 纯 CPU）与 CLI 用法</summary>
+
+**环境要求**：Python `3.11+` · DuckDB `1.3.0`（v2 基线，Wave A 升级至最新稳定版）· NVIDIA CUDA（`sm_75`–`sm_90`）、AMD ROCm（`gfx90a`/`gfx942`/`gfx1100`）或 Apple Silicon Metal 4（`macOS arm64`）· 纯 CPU 主机可通过 `make setup CPU=1` 开发测试。
+
+```bash
+git clone https://github.com/TenzzaLab/TenzzaDB.git
+cd TenzzaDB
+make setup        # 纯 CPU 主机：make setup CPU=1
+make build        # 自动检测本机 CUDA / ROCm / Apple Metal（多架构发布包：make build-release-fatbin）
+```
+
+构建产物位于 `engine/build/libtenzza_engine.so`（macOS 为 `libtenzza_engine.dylib`）与 `extension/build/release/extension/tenzza/tenzza.duckdb_extension`。
+
+```bash
+# 通过内置 CLI 执行 SQL
+.venv/bin/tenzza sql --database analytics.duckdb --read-only --format table --show-status \
+  --query "SELECT url, COUNT(*) AS hits FROM events WHERE url LIKE '%checkout%' GROUP BY url ORDER BY hits DESC LIMIT 5"
+```
+
+```python
+# 仅在单个连接上挂载（不全局 Hook duckdb.connect）
+con = duckdb.connect("analytics.duckdb", read_only=True, config={"allow_unsigned_extensions": "true"})
+tenzza.load(con, mode="auto", device="auto")
+
+# 或单行辅助函数，返回标准 duckdb.DuckDBPyConnection
+con = tenzza.connect("analytics.duckdb", mode="auto", device="auto", read_only=True)
+```
+
+在 SQL 中同样支持 `CALL tenzza_pin('events')`、`CALL tenzza_pin('events', ['url', 'amount'])` 与 `CALL tenzza_unpin('events')`。
+
+</details>
 
 ```bash
 make lint               # 静态防作弊、ROCm 可移植性、代码卫生与 TileLang 代码生成一致性检查
@@ -257,7 +256,7 @@ make verify-packaging   # 可移植 $ORIGIN RPATH、零重型依赖隔离与 C A
 ```
 
 - 贡献与算子开发指南：[CONTRIBUTING.md](CONTRIBUTING.md) · [docs/extending-kernels.md](docs/extending-kernels.md)
-- 更多文档：[SQL 接口](docs/sql-interface.md) · [基准评测](docs/benchmarks.md) · [故障排查](docs/troubleshooting.md) · [文档总览](docs/README.md)
+- 参考文档：[SQL 接口](docs/sql-interface.md) · [基准评测](docs/benchmarks.md) · [故障排查](docs/troubleshooting.md) · [文档总览](docs/README.md) · [发布与官网筹备清单](docs/github-about-and-website-staging.md)
 - 项目政策：[SUPPORT.md](SUPPORT.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [CITATION.cff](CITATION.cff)
 
 <details>
@@ -265,7 +264,7 @@ make verify-packaging   # 可移植 $ORIGIN RPATH、零重型依赖隔离与 C A
 
 ```bibtex
 @software{tenzzadb2026,
-  title   = {TenzzaDB: A Portable Single-GPU Analytical SQL Engine for DuckDB},
+  title   = {TenzzaDB: A Portable GPU Runtime Extension for DuckDB},
   author  = {{TenzzaLab}},
   year    = {2026},
   url     = {https://github.com/TenzzaLab/TenzzaDB},

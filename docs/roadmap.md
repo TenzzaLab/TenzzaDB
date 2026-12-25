@@ -1,72 +1,74 @@
 # Roadmap
 
-**TenzzaDB** is executing the **v2 Clean-Cut Architecture Plan (M1–M7)** to deliver a 100% general, pure-native (zero third-party tensor runtime dependencies), dual-backend (**NVIDIA CUDA + AMD ROCm**) in-process GPU analytical engine inside DuckDB 1.3.0 — followed by **M8: Native Apple Silicon Mac (Metal 4 / UMA)** support.
+**TenzzaDB** is evolving from a source-built single-GPU DuckDB extension into the **Agent-Era DuckDB GPU Runtime Extension** — a lightweight, VRAM-friendly, zero-SQL-rewrite acceleration layer (`INSTALL tenzza; LOAD tenzza;` / `tenzza.enable()`) across **Apple Silicon Metal 4**, **NVIDIA CUDA**, and **AMD ROCm**.
 
 ---
 
-## Active v2 Clean-Cut Milestones (M1–M7)
+## 1. Completed & Closing Foundation Baseline (v2 Clean-Cut + Apple Silicon Metal 4)
 
-### M1: Clean-Cut Foundation & Rebrand
-- **Directory & Dependency Clean-Cut**: Consolidate repository into `engine/`, `extension/`, `python/tenzza/`, 7-pillar `verification/`, `tests/`, `scripts/`, `benchmarks/clickbench/`, and `docs/`. Delete all retired external tensor runtime TUs, legacy scan paths, dead headers, and obsolete tests; eliminate external Python tensor runtimes from `.venv`, `pyproject.toml`, `requirements.txt`, `Makefile`, CMake, and CI (isolating offline TileLang codegen under optional `CODEGEN_PYTHON`).
-- **12 Pure-C11 ABI Headers**: Collapse 58 legacy headers into exactly 12 vendor-type-free `engine/include/tenzza_*.h` headers (`tenzza_storage_api.h` pure 27-slot storage vtable with 0 operator slots; 3 active resident fixed-agg fast paths relocated into `tenzza_agg_api.h`; `TENZZA_BACKEND_METAL = 3` and `uint8_t unified_memory` reserved).
-- **Zero-Allowlist Maintainability**: Split all `> 2,500` LOC monoliths into semantic modules (0 `.inc` files, 0 `CR` bytes, 0 `_a`/`_b`/`_c` opaque suffixes, 0 legacy prefixes), enforce `scripts/ci/check_code_hygiene.py`, prune `tenzza_status()` to 26 active columns with dynamic `max_cpu_cores`, retain 5 active TileLang PrimFuncs (`engine/tilelang/`), compile `engine/` with 0 warnings at C++20 + C++23 canary, achieve `>= 40%` clean-build speedup, and preserve 100% byte-compatible `.tzdb` (`TZDB0001`) reading and upstream `ClickHouse/ClickBench` drop-in compatibility.
+The v2 structural pipeline refactor and unified multi-backend engine establish the permanent architectural foundation:
 
-### M2: Unified IR + `MemoryArbitrator` + Built-In GPU `EXPLAIN ANALYZE`
-- **`MemoryArbitrator` & `HostSpillManager`**: Replace ad-hoc VRAM ratios and `FixedCompMruFlatCache` with a single per-`DeviceContext` VRAM ledger coordinating Evictable Store Pool, per-query Active Query Pool slab reuse, and 3-tier reclamation -> Pinned Host / NVMe spill (`0` OOM on `budgets=256`, 100M 43Q Peak VRAM `<= 19.5 GiB` with 0 evictions).
-- **Final `TenzzaColumnView`**: Ship `FixedComp` zero-decompress `SegmentCursor`, `VARCHAR_DICT_TRANSIENT` (zero-copy `d_row_codes` sharing + canonical `u32` fast paths wired into E1 `lift_aot`), native Arrow-style `NESTED_{LIST,STRUCT,MAP}` (lifting M1 non-reversible `DOUBLE`/`FLOAT` nested fail-closed cases to GPU + DuckDB Oracle parity), and `FIXED_VECTOR`.
-- **Built-In GPU `EXPLAIN ANALYZE`**: Zero-overhead-when-off `GpuProfiler` (`engine/runtime/gpu_profiler.*`) emitting structured text + JSON per-node metrics (`gpu_kernel_ms`, `h2d_ms`, `d2h_ms`, `alloc_ms`, `sync_wait_ms`, `host_ms`, `rows_in/out`, `est_ndv/actual_ndv`, `peak_scratch_bytes`, `spill_bytes`, `rg_pruned/rg_total`, `chosen_variant`, `fallback_or_miss_reason`).
-
-### M3: `MorselPipeline` + GPU-Aware Optimizer + Thin GPU Concurrency & Cancellation
-- **`MorselPipeline` & `StreamRing`**: 1M–4M row RowGroup-aligned morsels overlapping `AsyncIo`, `H2D`, `Decode`, `Compute`, and `Spill` across 2–3 streams with adaptive whole-table resident fast path (`Morsel == FullTable` equivalence; 1B-row simulated streaming with 0 OOM).
-- **`GpuPostOptimizer`, `GpuCostModel` & `DagCteCache`**: Automatically strip DuckDB CPU-only `__internal_compress_*` shells, drive hardware-grounded GPU join reordering, Star-Join `ZeroMat` detection, build-side Bloom/MinMax SIP pushdown, single-materialization `DagCteCache` for ref-count `>= 2` CTEs, and plan-scoped cross-projection CSE.
-- **DuckDB 1.3.0 Protocol Reuse + ~350-LOC GPU Governance**: Reuse DuckDB native clients/protocols (`.arrow()`, Polars, ADBC) while adding `cancel_bridge` + mapped device `d_abort_flag` (`< 2 ms` cancel latency, 0 VRAM leaks, 0 sticky errors), `GpuAdmissionGate` (VRAM-aware interruptible fast/heavy lanes), and fast Pinned D2H `DataChunk` output.
-
-### M4: High-Performance Tier-1 General Operators (100% SQL Closure)
-- **EXPR 87/87 Alignment & Unicode Case**: Close remaining `bytecode_vm` and `inline_eval` opcode gaps across E3/E4/inline plus 2-pass variable-length Unicode case conversion.
-- **Unified Thompson NFA Regex**: Full regex matching with `Save` capture slots and `\1..\9` replacement + SWAR literal prefiltering (removing artificial syntax-subset rejections).
-- **100% Standard SQL Window**: Branch-free primitive implementations for bounded `RANGE BETWEEN` (`O(N)` two-pointer), `GROUPS`, `EXCLUDE`, `IGNORE NULLS`, and Window `FILTER (WHERE ...)`.
-- **Aggregate & Join Closure**: `STRING_AGG`/`LIST_AGG`/`ARRAY_AGG` (`ORDER BY`/`DISTINCT`), multi-point `QUANTILE`/`MODE`, Sort-Merge Range Join, ASOF Join, and skew-resilient 1:N join expansion.
-- **Zero-Cliff Red Line**: Verify pure Tier-1 general paths (`TENZZA_DISABLE_SPECIALIZATIONS=1`) decisively beat CPU DuckDB/ClickHouse across unseen random SQL without cliffs, alongside TPC-H 22/22 and `ddmin` regression lock-in.
-
-### M5: Tier-2 Specializations & 4-Axis Orthogonal AOT Fusion
-- **4-Axis Orthogonal Fusion**: `Source × Filter × Transform × Sink` composable device templates, 15-byte inline `ShortStrKey128`, 32-bit packed narrow fixed keys, `DECIMAL64/128` magic div/mod, and universal `TinyAlu` (`E0`) across Filter, Projection, JoinResidual, SortKey, ZeroMat, and ExtAgg.
-- **Async I/O & Multi-Way Star Fusion**: Multi-column async `io_uring` + multi-stream decode overlap, multi-way Star-Join `Chained Probe -> ZeroMat`, and single-pass `L2Radix` + 64b/256b bitmask distinct + agg fusion.
-- **100M Performance Targets**: 43Q Hot `<= 210 ms` (target `<= 200 ms`), Cold `<= 2.2 s`; Local 39Q `>= 20×` vs 32-thread ClickHouse; Upstream `ClickBench/random/` 30Q Hot GM `<= 16–18 ms` (`>= 10.0×` vs 32-thread ClickHouse).
-
-### M6: Modern Lakehouse & Analytical Long Tail
-- **Writable `.tzdb` Delta Mode**: Delta RowGroup Append, Delete Vector Bitmask (`UPDATE`/`DELETE`), and background compaction with snapshot isolation (preserving pure `flags=0x0` static snapshots for benchmarks).
-- **Open Lakehouse + GPUDirect Storage**: Parquet, Vortex, and **Apache Iceberg** (Manifest + partition + positional/equality delete pruning) over 3-tier `lakehouse_io` (`dlopen` `libcufile.so` GDS -> `io_uring` -> `pread` auto-fallback).
-- **Analytical Long Tail (100% GPU Native)**: GPU `JSON` extraction (`json_extract`, `->>`, `json_type`, `json_array_length`, `json_exists`), device-resident IANA TZDB `TIMESTAMPTZ` / DST-aware temporal functions, and offline TileLang-generated `FLOAT[D]` vector distance (`array_cosine_similarity`, `array_distance`, `array_inner_product`) + SQL-filtered Exact Top-K & IVF-PQ ANN.
-
-### M7: Pure-C++ Dual-Backend Async JIT (`E5`) & Final 10X Certification
-- **Online Pure-C++ Async JIT (`engine/expr/jit_codegen/`)**: Optional `dlopen` `libnvrtc.so` (CUDA) + `libhiprtc.so` (ROCm) whole-stage JIT with 0 ms Tier-1/2 cold fallback, 15–40 ms background compilation keyed by literal-free structural signatures into a bounded LRU cache, and `JIT == TinyAlu == VM` equivalence.
-- **Full Certification**: Pass all 4 verification tiers (`verify-quick`, `verify-full`, `verify-nightly`, `verify-weekly` at `--threads 1,4,8,16`), `compute-sanitizer` (`memcheck` + `synccheck`, 0 errors), and blind unseen-workload 10X audit.
+- **12 Pure-C11 ABI Headers (`engine/include/tenzza_*.h`)**: Vendor-type-free C11 ABI (`184` exported `tenzza_*` symbols, `27`-slot pure `TenzzaColumnStoreAPI` storage vtable) decoupling the strict `-std=c++11` DuckDB extension from the C++20/CUDA/ROCm/Metal compute backends, with zero heavy runtime dependencies (zero LibTorch, cuDF, or TVM).
+- **Acyclic 7-Directory Extension & Push-Based 23-Kind Pipeline**: Strict `common/` -> `plan/` -> `{optimizer/, planner/, storage/, abi/}` -> `executor/` DAG, modular rule-based logical/physical optimizer (`< 300 us` median planning), `MemoryArbitrator` + `HostSpillManager`, `MorselPipeline`, `GpuAdmissionGate`, `< 2 ms` cooperative cancellation, and native GPU `EXPLAIN ANALYZE`.
+- **4-Tier Compute Engine + 7-Pillar Verification**: Cliff-free Tier-1 general operators (87-opcode EXPR VM, 2-pass Unicode case, Thompson NFA regex, full SQL Windows, Range/ASOF Joins), Tier-2 compressed-domain fusion (`TinyAlu`, `FixedComp`, `LocalDict`/`TransientDict`, `L2Radix`, `ZeroMat`), offline TileLang AOT kernels, and pure-C++ async JIT (`NVRTC`/`hipRTC`/MSL).
+- **Apple Silicon Mac (`macOS arm64` / Metal 4 & UMA — `libtenzza_engine.dylib`)**: Native Objective-C++ / MSL backend under `engine/metal/` compiling to `libtenzza_engine.dylib` with zero-copy `.tzdb` `mmap`, `MTLIOCommandQueue`, GPU codecs, and compressed residency (verified at `5.16x` Pure GM on TPC-H SF10 with `0` evictions and `MTL_SHADER_VALIDATION=1` `0` errors).
 
 ---
 
-## Post-M7 Milestone: M8 — Apple Silicon Mac (`macOS arm64` / Metal 4 & UMA)
+## 2. vNext Evolution Roadmap (Waves A–D)
 
-Building directly on the zero-cost architectural reservations established in M1–M7 (`TENZZA_BACKEND_METAL = 3`, `uint8_t unified_memory`, vendor-type-free 12-header C11 ABI, `libtenzza_engine.dylib` discovery, isolated `Primitives` boundary, and decoupled JIT IR frontend):
+Each wave delivers an independently verifiable, zero-new-syntax milestone on top of the v2 foundation.
 
-- **Native `metal-cpp` Backend (`libtenzza_engine.dylib`)**: Compile TenzzaDB natively on `macOS arm64` (M1 / M2 / M3 / M4) targeting Apple Metal / Metal 4 with zero external ML runtime dependencies.
-- **Unified Memory Architecture (UMA) Zero-Copy**: Leverage `DeviceProfile.unified_memory == 1` inside `MemoryArbitrator` using `MTLResourceStorageModeShared` buffers so host-to-GPU and GPU-to-host copies drop to **0 ms** (`H2D/D2H = 0 ms`).
-- **MSL Primitives & Online Runtime Compilation**: Implement Metal Shading Language (`MSL`) branch-free primitives (`radix_sort`, `prefix_sum`, `gather`, `reduce_by_key`) behind the `engine/runtime/primitives*` boundary and plug `MslEmitter` (`MTLDevice::newLibraryWithSource`) into M7's literal-free structural JIT frontend.
-- **Hardware Verification**: Validate build, `ctest`, `verify-quick`, `verify-full`, and local Parquet/DuckDB analytical benchmarks directly on live Apple Silicon hardware (`ssh macbook-air`).
+### Wave A — Lightweight Good-GPU-Citizen Foundation, Distribution & Open-Lakehouse Cold Run (`WA-01..WA-10`)
+- **Good GPU Citizen & Unified 7-Pool VRAM Governance (`WA-01`, `WA-02`)**:
+  - Unify all 7 device/pinned pools (`MemoryArbitrator`, `ScratchArenaPool`, `FastPool`, `CodecWorkspacePool`, `ZstdScratchPool`, `LocalDict`/`TzdbCodec`, `ColumnStore` LRU) under `PoolReclaimRegistry`.
+  - Eliminate automatic startup pre-warm; demand-size `FastPool` ring slots starting at `8 MiB`; replace static baseline VRAM assumptions with live free-VRAM headroom (`tenzza_vram_headroom_ratio = 0.85`, preserving `min(10%, 1 GiB)` for sibling PyTorch/vLLM processes).
+  - Add safe-teardown lazy idle auto-trim (`SET tenzza_idle_trim_ms = 5000`, `0` immediate, `-1` warm), on-demand observer-safe SQL `SELECT * FROM tenzza_reclaim([target_mb])`, and Apple Silicon Metal 4 `recommendedMaxWorkingSetSize` + macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` parity.
+- **Toolkit-Calibrated Binary Slimming & Safe Link-Time Strip (`WA-03`)**:
+  - Enable CUDA fatbin compression (`--compress-mode=size` Zstd on CUDA 12.8+ targeting `<= 42 MB`; `-Xfatbin=-compress-all` LZ4 on CUDA 12.0 targeting `<= 65 MB` hard / `<= 55 MB` goal), `--version-script` + `-Wl,-Bsymbolic` + `-fvisibility=hidden`/`TENZZA_API`, lossless template deduplication, and link-time `-Wl,-s` on `tenzza.duckdb_extension` strictly **before** DuckDB's 512-byte metadata footer.
+- **`< 10 ms` Lazy Startup, Pre-Gate & Clean Python UX (`WA-04`, `WA-05`)**:
+  - Guarantee `< 10 ms` cold `LOAD tenzza;` (`0` `dlopen`, `0` GPU threads, `0 B` VRAM) and O(N) `ShouldWakeGpuRuntime()` bypassing childless DDL, `DESCRIBE`/`SHOW`, catalog queries, and `< tenzza_min_gpu_rows` (`4096`) while cleanly unwrapping CTAS and eligible `COPY TO PARQUET`.
+  - Keep exact 26-column `tenzza_status()` observer-safe (`< 0.05 ms` pre-`dlopen` `LAZY_READY` / `MISSING_ENGINE_LIBRARY` / `NO_GPU_DEVICE`).
+  - Remove default `6GB` `memory_limit` clamp and process-global `OMP_NUM_THREADS`/`MKL_NUM_THREADS` env mutation from `tenzza.enable()`/`tenzza.connect()`, and hook `duckdb.sql()` default connection.
+- **Remote Lakehouse Cold Run, Multi-Process NVMe Cache & GPU `COPY TO PARQUET` (`WA-06`, `WA-07`, `WA-08`)**:
+  - Reuse DuckDB `FileSystem` + `SecretManager` (`httpfs`) via per-worker `FileHandle` pools (`tenzza_remote_io_concurrency = 8`) to accelerate `s3://`, `gs://`, `https://`, `hf://`, **DuckLake** (failing closed on inlined data, deletion files, or non-identity `field_id` schema evolution), and remote **Apache Iceberg** with coalesced pruned Range-GETs directly into GPU decompression.
+  - Add bounded multi-process-safe (`flock()` + atomic rename) NVMe + VRAM compressed cache (`tenzza_remote_cache_dir`, `tenzza_remote_cache_max_bytes = 4 GiB`) caching strictly strongly validated (`ETag` or `Last-Modified` + `Content-Length`) remote objects.
+  - Add allowlisted GPU `COPY ... TO '*.parquet'` (`UNCOMPRESSED`/`SNAPPY`/`LZ4`/`ZSTD`, local & remote, atomic `use_tmp_file`, 0-row Parquet parity) failing closed on unsupported options/modes.
+- **DuckDB Latest-Stable ABI & Dual-Track Distribution (`WA-09`, `WA-10`)**:
+  - Upgrade to latest stable DuckDB ABI with exact `duckdb==<exact_ver>` wheel pins (removing mandatory `pandas`/`sqlglot` runtime deps) and mandatory full test verification under `EXTENSION_STATIC_BUILD=1`.
+  - Ship self-contained `osx_arm64` Apple Silicon Metal 4 extension (`<= 18 MB .gz`) to `duckdb/community-extensions`, plus `linux_amd64` thin Community bridge (`<= 15 MB .gz`, 0 network calls at `LOAD`), compact PyPI CUDA wheel (`< 100 MB`, `sm_80;89;90+compute_90`), and full multi-SM CUDA / AMD ROCm (`tenzza-rocm`) packages on `https://ext.tenzzadb.io` & GitHub Releases.
+  - Apply the rewritten `README.md`, `README.zh-CN.md`, GitHub `About`, and `TenzzaLab/tenzzadb-website` strictly after the [`WA-10` Release-Staging Truthfulness Gate](github-about-and-website-staging.md) verifies live HTTP 200 endpoints and clean-room install smoke tests.
+
+### Wave B — 29x AI Agent Fuzzy Trial-and-Error Engine (`WB-01..WB-08`)
+- **Single-Pass GPU Fused `SUMMARIZE` (`WB-01`)**: Recognize DuckDB's real `UNNEST(list_value) -> PROJECTION -> 0-group AGGREGATE -> <scan>` plan and execute the wide profile scan in **1 GPU compressed pass** with exact `CAST(... AS VARCHAR)`, sample `stddev` (`N - 1`), and `DECIMAL(9, 2)` `null_percentage`.
+- **Dictionary-Domain Fuzzy Probing & `DISTINCT ... LIMIT K` Early Stop (`WB-02`)**: Evaluate `ILIKE`, `LIKE`, `REGEX`, `jaro_similarity`, `jaro_winkler_similarity`, and UTF-8 OSA `damerau_levenshtein` directly over unique dictionary entries (`|D| << N`) with early-stop `DISTINCT ... LIMIT K`. *(Hard lock: `levenshtein` remains strictly `ALLOWED_MASKED_HOST` CPU calibration sentinel until post-R8 governance lift.)*
+- **`< 1 ms` Sound 0-Row Short-Circuit & Streaming `LIMIT K` (`WB-03`)**: Opportunistic Split-Block Bloom + ASCII Trigram skip summaries governed by a strict 5-class soundness preconditions matrix (`0` false negatives on a 500-query randomized soundness fuzzer), plus unordered `LIMIT K` early-stop morsel halts.
+- **3-Tier Cross-Query Reuse (`WB-04`, `WB-05`, `WB-06`)**:
+  - *L1*: Full parameterized JIT/AOT constant buffers across numeric, temporal, decimal, string, and `IN (...)` literals (`0` JIT recompiles on parameter sweeps).
+  - *L2*: Async-safe epoch-keyed `FilterBitmapCache` (`tenzza_filter_cache_mb`) with stream-sync RAII leases and conjunctive-prefix reuse (`WHERE A` -> `WHERE A AND B`).
+  - *L3*: `ClientContextState`-managed `TEMP TABLE` VRAM relay (`tenzza_temp_relay`) with transactional `QueryEnd`/`TransactionRollback` lifecycle, ABA-immune monotonic UIDs, and pre-`DUCKDB`-return DDL/DML invalidation (`0` repeated H2D bytes across chained drill-downs).
+- **Agent Long-Tail Operators & Native DuckDB `json` Extension (`WB-07`, `WB-08`)**: GPU `UNNEST`, `RECURSIVE_CTE`, `SAMPLE` (`BERNOULLI`/`SYSTEM`/`RESERVOIR` with deterministic GPU `REPEATABLE(seed)`), flat `LIST` lambdas (`list_transform`/`list_filter`/`list_contains`/`list_aggregate`), and native `LogicalType::JSON()` extraction (`->`, `->>`, `BIGINT` array index, RFC-quoted safe `->` chain folding, `json_value` with exact DuckDB `WriteVal` semantics, `json_exists`, `json_type`, with full Metal 4 parity).
+
+### Wave C — Wide Backtesting, Outer LLM UDF Co-Execution & AI Zero-Copy Pipelines
+- **Window Sort Sharing & Extreme Late Materialization**: Share identical partition/order sorts across multiple window expressions and defer wide text/feature projection materialization.
+- **Outer Volatile / LLM UDF Subtree Pushdown Guarantee**: When third-party LLM extensions (`flock` / `ai`) wrap a heavy filter/JSON/regex/Top-K query, push the entire inner relational subtree 100% to GPU without whole-tree CPU fallback.
+- **`DLPack` / `Arrow C Device Interface` Zero-Copy Bridge**: Export GPU query results directly into PyTorch/CuPy/Polars without host copies, and accelerate Arrow/Polars replacement scans directly.
+- **Broad Apple Silicon UMA Zero-Copy**: Expand `newBufferWithBytesNoCopy` beyond `.tzdb` onto general DuckDB, Parquet, and Arrow buffers on macOS `arm64`.
+
+### Wave D — Multi-Agent High Concurrency, What-If Overlays & Single-Node Multi-GPU
+- **DuckDB Agent Mode Millisecond Preemption & Multi-Stream Concurrency**: Wire `client.interrupted` hard timeouts to millisecond kernel preemption with per-query VRAM quotas and true multi-stream concurrency.
+- **Resident Base + Lightweight Delta Overlays**: Serve in-transaction What-If `UPDATE`/`DELETE` mutations without falling back to full CPU scans.
+- **Single-Node Multi-GPU & Windows CUDA**: Phase-4 `2x–8x` NVLink/xGMI `MultiGpuExchangeSink` for single-node TB-scale workloads, plus native Windows CUDA extension packaging and `aarch64` Linux GPU (e.g. GH200) validation.
 
 ---
 
-## Distribution & Ecosystem
+## 3. Permanent Non-Scope
 
-- **Prebuilt Releases**: Publish prebuilt Python wheels (`pip install tenzza`) for Linux `x86_64` / `aarch64` (CUDA & ROCm) and macOS `arm64` (Metal), plus signed DuckDB Community Extension binaries (`INSTALL tenzza FROM community; LOAD tenzza;`).
-- **`aarch64` Linux Hardware Verification**: Validate end-to-end build and benchmarks on ARM64 Linux GPU systems (e.g. Grace Hopper GH200).
+To keep TenzzaDB lightweight, embeddable, VRAM-friendly, and zero-friction, the following remain explicitly **out of scope**:
 
----
-
-## Permanent Non-Scope
-
-To keep TenzzaDB lightweight, embeddable, and maintainable, the following remain explicitly **out of scope**:
-
-- **Single-Node In-Process DuckDB Extension**: TenzzaDB is an embedded single-GPU DuckDB extension — not a distributed MPP cluster database.
-- **No Custom Wire Protocols or Heavy Server Daemons**: Reuses DuckDB 1.3.0's native client/driver/Arrow/ADBC ecosystem instead of building custom Arrow Flight SQL, PG Wire, or multi-tenant daemons (`engine/server/tenzza_server` remains a minimal HTTP/1.1 + `/health` harness for ClickBench drop-in compatibility).
-- **Zero Patches to `third_party/duckdb/`**: Extension compiles strictly against stock DuckDB v1.3.0 public headers (`-std=c++11`).
-- **Zero Heavy Runtime Dependencies**: Never links external third-party tensor runtimes, Python, or TVM into `libtenzza_engine.{so,dylib}` or `tenzza.duckdb_extension`.
+- **No GPU Vector Indexing or Large-Scale Point-Lookup Vector Search**: High-dimensional vectors and graph indexes consume large amounts of VRAM and perform disk-friendly point lookups that conflict with GPU bandwidth-bound columnar OLAP; VRAM stays 100% dedicated to compressed columnar scans and batch Agent exploration (use DuckDB CPU / `vss` or dedicated vector databases for ANN point retrieval).
+- **No New SQL Syntax or Proprietary Format Lock-In**: Zero custom DDL/DML clauses, zero manual secondary-index syntax, and zero mandatory `.tzdb` conversion (`.tzdb` remains an optional/transparent acceleration layer).
+- **No Custom Cloud Auth, Catalog, MCP, or Wire Protocol Stack**: 100% reuse of DuckDB's `FileSystem`, `SecretManager`, `httpfs`, `ducklake`, `json`, `.arrow()`, Polars, ADBC, and community MCP ecosystem (`engine/server/tenzza_server` remains a minimal HTTP/1.1 + `/health` harness for ClickBench compatibility).
+- **No Distributed Multi-Node MPP Cluster Scheduler**: TenzzaDB stays an in-process single-node DuckDB extension.
+- **No Silent Network Downloads at `LOAD` Time & No Persistent Background Daemon (Wave A/B)**: Short-lived CLI loops rely on `< 10 ms` lazy init + multi-process-safe NVMe cache `mmap`; Community extensions never perform hidden network I/O during `LOAD tenzza;`.
+- **No Heavy Runtime Dependencies or Patches to `third_party/duckdb/`**: Zero third-party ML/tensor frameworks, Python, or TVM linked into `libtenzza_engine.{so,dylib}` or `tenzza.duckdb_extension`; extension compiles strictly against stock DuckDB public headers.
