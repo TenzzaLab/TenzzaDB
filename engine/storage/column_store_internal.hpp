@@ -6,6 +6,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "tenzza_storage_api.h"
+#include "common/storage_views/vn_dict_view.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_primitives_api.h"
 #include "tilelang/generated_kernels.hpp"
@@ -377,66 +378,9 @@ struct GpuFixedCompCol {
     }
 };
 
-struct VarcharNativeSegDesc {
-    uint64_t row_start = 0;
-    uint32_t row_count = 0;
-    int32_t encoding = TENZZA_VNATIVE_SEG_LOCAL_DICT;
-    uint8_t bit_width = 0;
-    uint8_t has_symtable = 0;
-    uint8_t seg_has_null = 0;
-    uint8_t valid_kind = TENZZA_VALID_ALL_VALID;
-    uint32_t num_entries = 0;
-    uint32_t empty_code = 0xFFFFFFFFu;
-    uint32_t fsst_seg_id = 0xFFFFFFFFu;
-    uint32_t _pad0 = 0;
-    uint64_t packed_off = 0;
-    uint32_t packed_bytes = 0;
-    uint32_t _pad1 = 0;
-    uint64_t idx_off = 0;     // element offset in d_idx (uint32_t)
-    uint32_t idx_count = 0;
-    uint32_t _pad2 = 0;
-    uint64_t bytes_off = 0;   // byte offset in d_bytes (backwards for LOCAL_DICT/FSST/UNCOMP, forward for FLAT)
-    uint32_t bytes_len = 0;
-    uint32_t _pad3 = 0;
-    uint64_t weights_off = 0; // element offset in d_local_weights (uint32_t[num_entries])
-    uint64_t fsst_row_off = 0;// element offset in d_fsst_coffs / d_fsst_clens
-    uint64_t valid_off = 0;   // byte offset in d_valid_bits (8B aligned)
-    uint32_t valid_bytes = 0;
-    uint32_t _pad4 = 0;
-};
+using VarcharNativeSegDesc = tenzza::common::storage_views::VarcharNativeSegDesc;
 
-struct GpuVarcharNativeCompCol {
-    uint64_t total_rows = 0;
-    uint64_t empty_rows = 0;
-    uint64_t null_rows = 0;
-    bool has_null = false;
-
-    uint32_t num_segs = 0;
-    uint32_t num_fsst_segs = 0;
-    uint64_t total_local_entries = 0;
-    uint64_t total_fsst_rows = 0;
-
-    VarcharNativeSegDesc *d_segs = nullptr;
-    uint8_t *d_packed = nullptr;
-    size_t packed_bytes = 0;
-    uint32_t *d_idx = nullptr;
-    size_t idx_count = 0;
-    uint8_t *d_bytes = nullptr;
-    size_t bytes_len = 0;
-    uint32_t *d_local_weights = nullptr;
-    size_t local_weights_bytes = 0;
-    uint32_t *d_fsst_coffs = nullptr;
-    uint32_t *d_fsst_clens = nullptr;
-    uint64_t *d_fsst_syms = nullptr;      // [num_fsst_segs * 256]
-    uint8_t *d_fsst_slens = nullptr;      // [num_fsst_segs * 256]
-    uint8_t *d_fsst_utf8_lens = nullptr;  // [num_fsst_segs * 256]
-    uint64_t *d_fsst_has_nl = nullptr;    // [num_fsst_segs * 4]
-    uint64_t *d_valid_bits = nullptr;
-    size_t valid_bytes = 0;
-
-    std::vector<VarcharNativeSegDesc> h_segs;
-    size_t vram_bytes = 0;
-
+struct GpuVarcharNativeCompCol : tenzza::common::storage_views::GpuVarcharNativeCompCol {
     ~GpuVarcharNativeCompCol() {
         for (void *p : {static_cast<void *>(d_segs), static_cast<void *>(d_packed),
                         static_cast<void *>(d_idx), static_cast<void *>(d_bytes),
@@ -1448,34 +1392,8 @@ int StoreUploadVarcharNativeComp(TenzzaColKey key, const TenzzaVarcharNativeSegI
                                  uint32_t num_segs, uint64_t total_rows, int32_t has_null);
 
 // Shared device view & helpers for reading TENZZA_COL_VARCHAR_NATIVE_COMP rows across operators.
-struct VNativeColView {
-    const VarcharNativeSegDesc *d_segs = nullptr;
-    const uint8_t *d_packed = nullptr;
-    const uint32_t *d_idx = nullptr;
-    const uint8_t *d_bytes = nullptr;
-    const uint32_t *d_fsst_coffs = nullptr;
-    const uint32_t *d_fsst_clens = nullptr;
-    const uint64_t *d_fsst_syms = nullptr;
-    const uint8_t *d_fsst_slens = nullptr;
-    const uint64_t *d_valid_bits = nullptr;
-    uint32_t num_segs = 0u;
-    uint32_t _pad = 0u;
-};
-
-inline VNativeColView MakeVNativeColView(const GpuVarcharNativeCompCol &col) {
-    VNativeColView v{};
-    v.d_segs = col.d_segs;
-    v.d_packed = col.d_packed;
-    v.d_idx = col.d_idx;
-    v.d_bytes = col.d_bytes;
-    v.d_fsst_coffs = col.d_fsst_coffs;
-    v.d_fsst_clens = col.d_fsst_clens;
-    v.d_fsst_syms = col.d_fsst_syms;
-    v.d_fsst_slens = col.d_fsst_slens;
-    v.d_valid_bits = col.d_valid_bits;
-    v.num_segs = col.num_segs;
-    return v;
-}
+using VNativeColView = tenzza::common::storage_views::VNativeColView;
+using tenzza::common::storage_views::MakeVNativeColView;
 
 __device__ __forceinline__ uint32_t FindVNativeSegDev(const VNativeColView &v, uint64_t abs_row,
                                                       uint32_t &row_in_seg_out) {
@@ -1497,15 +1415,13 @@ __device__ __forceinline__ uint32_t FindVNativeSegDev(const VNativeColView &v, u
     return 0xFFFFFFFFu;
 }
 
-__device__ __forceinline__ VarcharNativeRowSpan ReadVNativeSegRowDev(
+__device__ __forceinline__ ::tenzza::tl::VarcharNativeRowSpan ReadVNativeSegRowDev(
     const VNativeColView &v, uint32_t seg_idx, uint32_t row_in_seg,
     const uint64_t *&sym_out, const uint8_t *&slen_out) {
     sym_out = nullptr;
     slen_out = nullptr;
     const VarcharNativeSegDesc &seg = v.d_segs[seg_idx];
-    if ((seg.encoding == TENZZA_VNATIVE_SEG_FSST ||
-         seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
-        seg.has_symtable) {
+    if (tenzza::common::storage_views::HasFsstSymtable(seg, v.d_fsst_syms, v.d_fsst_slens)) {
         const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
         sym_out = v.d_fsst_syms + fbase;
         slen_out = v.d_fsst_slens + fbase;
@@ -1514,22 +1430,19 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadVNativeSegRowDev(
         (seg.valid_kind == TENZZA_VALID_BITMASK && v.d_valid_bits)
             ? (v.d_valid_bits + (seg.valid_off >> 3u))
             : nullptr;
-    return VarcharNativeReadBackwards(
+    const bool is_fsst_flat = tenzza::common::storage_views::IsFsstFlatSeg(seg);
+    return ::tenzza::tl::VarcharNativeReadBackwards(
         seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind, seg.num_entries,
         seg.empty_code, seg.bytes_len,
         v.d_packed ? (v.d_packed + seg.packed_off) : nullptr,
         v.d_idx ? (v.d_idx + seg.idx_off) : nullptr,
         v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr,
-        (seg.encoding == TENZZA_VNATIVE_SEG_FSST && v.d_fsst_coffs)
-            ? (v.d_fsst_coffs + seg.fsst_row_off)
-            : nullptr,
-        (seg.encoding == TENZZA_VNATIVE_SEG_FSST && v.d_fsst_clens)
-            ? (v.d_fsst_clens + seg.fsst_row_off)
-            : nullptr,
+        (is_fsst_flat && v.d_fsst_coffs) ? (v.d_fsst_coffs + seg.fsst_row_off) : nullptr,
+        (is_fsst_flat && v.d_fsst_clens) ? (v.d_fsst_clens + seg.fsst_row_off) : nullptr,
         vwords, row_in_seg);
 }
 
-__device__ __forceinline__ VarcharNativeRowSpan ReadVNativeAbsRowDev(
+__device__ __forceinline__ ::tenzza::tl::VarcharNativeRowSpan ReadVNativeAbsRowDev(
     const VNativeColView &v, uint64_t abs_row,
     const uint64_t *&sym_out, const uint8_t *&slen_out) {
     uint32_t r_in_seg = 0u;
@@ -1537,74 +1450,72 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadVNativeAbsRowDev(
     if (seg_idx == 0xFFFFFFFFu) {
         sym_out = nullptr;
         slen_out = nullptr;
-        VarcharNativeRowSpan nul{};
+        ::tenzza::tl::VarcharNativeRowSpan nul{};
         nul.is_null = 1u;
         return nul;
     }
     return ReadVNativeSegRowDev(v, seg_idx, r_in_seg, sym_out, slen_out);
 }
 
-__device__ __forceinline__ uint32_t VNativeRowDecodedLenDev(const VarcharNativeRowSpan &sp,
-                                                            const uint8_t *slen) {
+__device__ __forceinline__ uint32_t VNativeRowDecodedLenDev(
+    const ::tenzza::tl::VarcharNativeRowSpan &sp, const uint8_t *slen) {
     if (sp.is_null || sp.len == 0u) return 0u;
     if (!sp.is_fsst) return sp.len;
-    return FsstMeasureLen(sp.ptr, 0u, sp.len, slen);
+    return ::tenzza::tl::FsstMeasureLen(sp.ptr, 0u, sp.len, slen);
 }
 
-__device__ __forceinline__ uint64_t VNativeRowHash64Dev(const VarcharNativeRowSpan &sp,
-                                                        const uint64_t *sym,
-                                                        const uint8_t *slen) {
+__device__ __forceinline__ uint64_t VNativeRowHash64Dev(
+    const ::tenzza::tl::VarcharNativeRowSpan &sp, const uint64_t *sym, const uint8_t *slen) {
     if (sp.is_null) return 0x9E3779B97F4A7C15ULL;
     if (sp.len == 0u) return 0xBF58476D1CE4E5B9ULL;
-    if (!sp.is_fsst) return HashBytes64(sp.ptr, 0u, sp.len);
-    return FsstHashBytes64(sp.ptr, 0u, sp.len, sym, slen);
+    if (!sp.is_fsst) return ::tenzza::tl::HashBytes64(sp.ptr, 0u, sp.len);
+    return ::tenzza::tl::FsstHashBytes64(sp.ptr, 0u, sp.len, sym, slen);
 }
 
-__device__ __forceinline__ bool VNativeSpansEqualDev(const VarcharNativeRowSpan &a,
-                                                     const uint64_t *sym_a, const uint8_t *slen_a,
-                                                     const VarcharNativeRowSpan &b,
-                                                     const uint64_t *sym_b, const uint8_t *slen_b) {
+__device__ __forceinline__ bool VNativeSpansEqualDev(
+    const ::tenzza::tl::VarcharNativeRowSpan &a, const uint64_t *sym_a, const uint8_t *slen_a,
+    const ::tenzza::tl::VarcharNativeRowSpan &b, const uint64_t *sym_b, const uint8_t *slen_b) {
     if (a.is_null != b.is_null) return false;
     if (a.is_null) return true;
     if (!a.is_fsst && !b.is_fsst) {
         return a.len == b.len && (a.len == 0u || BytesEqUnaligned(a.ptr, b.ptr, a.len));
     }
     if (a.is_fsst && !b.is_fsst) {
-        return FsstEqualsFlat(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, b.len);
+        return ::tenzza::tl::FsstEqualsFlat(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, b.len);
     }
     if (!a.is_fsst && b.is_fsst) {
-        return FsstEqualsFlat(b.ptr, 0u, b.len, sym_b, slen_b, a.ptr, a.len);
+        return ::tenzza::tl::FsstEqualsFlat(b.ptr, 0u, b.len, sym_b, slen_b, a.ptr, a.len);
     }
-    return FsstCompareFsst(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, 0u, b.len, sym_b, slen_b) == 0;
+    return ::tenzza::tl::FsstCompareFsst(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, 0u, b.len, sym_b,
+                                         slen_b) == 0;
 }
 
-__device__ __forceinline__ bool VNativeSpanContainsDev(const VarcharNativeRowSpan &sp,
-                                                       const uint64_t *sym, const uint8_t *slen,
-                                                       const uint64_t *char_mask, int pat_len,
-                                                       int negate) {
+__device__ __forceinline__ bool VNativeSpanContainsDev(
+    const ::tenzza::tl::VarcharNativeRowSpan &sp, const uint64_t *sym, const uint8_t *slen,
+    const uint64_t *char_mask, int pat_len, int negate) {
     if (sp.is_null) return false; // SQL NULL LIKE/NOT LIKE -> UNKNOWN (filtered out)
     if (pat_len <= 0) return negate == 0;
     uint32_t matched = 0u;
     if (sp.len > 0u) {
         if (sp.is_fsst) {
-            matched = FsstContainsRegOnly(sp.ptr, 0u, sp.len, sym, slen, char_mask, pat_len);
+            matched = ::tenzza::tl::FsstContainsRegOnly(sp.ptr, 0u, sp.len, sym, slen, char_mask,
+                                                        pat_len);
         } else {
-            matched = ContainsShiftAndSpan(sp.ptr, sp.len, char_mask, pat_len);
+            matched = ::tenzza::tl::ContainsShiftAndSpan(sp.ptr, sp.len, char_mask, pat_len);
         }
     }
     return negate ? (matched == 0u) : (matched != 0u);
 }
 
-__device__ __forceinline__ uint32_t VNativeRowCopyBytesDev(const VarcharNativeRowSpan &sp,
-                                                           const uint64_t *sym,
-                                                           const uint8_t *slen,
-                                                           uint8_t *dst, uint32_t dst_off) {
+__device__ __forceinline__ uint32_t VNativeRowCopyBytesDev(
+    const ::tenzza::tl::VarcharNativeRowSpan &sp, const uint64_t *sym, const uint8_t *slen,
+    uint8_t *dst, uint32_t dst_off) {
     if (sp.is_null || sp.len == 0u) return 0u;
     if (!sp.is_fsst) {
         for (uint32_t i = 0u; i < sp.len; ++i) dst[dst_off + i] = sp.ptr[i];
         return sp.len;
     }
-    return FsstDecompressTo(sp.ptr, 0u, sp.len, sym, slen, dst, dst_off);
+    return ::tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, sym, slen, dst, dst_off);
 }
 
 // 7 bytes x 9 bits = 63-bit big-endian lexicographical key at `byte_off` (bit 63 == 0).
@@ -1663,7 +1574,7 @@ __device__ __forceinline__ uint64_t PackLex7x9Fsst(const uint8_t *cbytes, uint32
     return key;
 }
 
-__device__ __forceinline__ uint64_t VNativePackLex7x9Dev(const VarcharNativeRowSpan &sp,
+__device__ __forceinline__ uint64_t VNativePackLex7x9Dev(const ::tenzza::tl::VarcharNativeRowSpan &sp,
                                                          const uint64_t *sym,
                                                          const uint8_t *slen,
                                                          uint32_t byte_off) {
@@ -1722,7 +1633,7 @@ inline FlexStrColDev MakeFlexStrColFromVNative(const GpuVarcharNativeCompCol *vn
     return f;
 }
 
-__device__ __forceinline__ VarcharNativeRowSpan ReadFlexStrRowDev(
+__device__ __forceinline__ ::tenzza::tl::VarcharNativeRowSpan ReadFlexStrRowDev(
     const FlexStrColDev &col, uint64_t row_id,
     const uint64_t *&sym_out, const uint8_t *&slen_out) {
     sym_out = nullptr;
@@ -1730,7 +1641,7 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadFlexStrRowDev(
     if (col.d_row_ids != nullptr) {
         const int32_t mapped = col.d_row_ids[row_id];
         if (mapped < 0) {
-            VarcharNativeRowSpan out{};
+            ::tenzza::tl::VarcharNativeRowSpan out{};
             out.is_null = 1u;
             return out;
         }
@@ -1739,7 +1650,7 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadFlexStrRowDev(
     if (col.kind == 1) {
         return ReadVNativeAbsRowDev(col.vn, row_id, sym_out, slen_out);
     }
-    VarcharNativeRowSpan out{};
+    ::tenzza::tl::VarcharNativeRowSpan out{};
     if (col.kind == 2 && col.d_dict_codes) {
         const uint32_t code = col.d_dict_codes[row_id];
         if (code == 0xFFFFFFFFu) {

@@ -1,29 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // Block-cooperative shared-memory FSST symbol-table and symbol-length caches with
 // double-barrier (WAR + RAW) uniform segment reload for GPU kernels.
+// Delegates pure 4-way FSST decode & measurement to common/storage_views/fsst_decode_core.hpp
+// while keeping CUDA/HIP __syncthreads() SMEM loading cleanly here in engine/storage/.
 // Zero dependency on engine/string/; portable NVIDIA CUDA + AMD ROCm HIP (wave32/64,
 // blockDim.x-generic, trivial POD layout for __shared__ & unions).
 #pragma once
 
+#include "common/storage_views/fsst_decode_core.hpp"
 #include "runtime/gpu_compat.hpp"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace tenzza::storage {
 
-constexpr uint32_t kFsstSymTableSize = 256u;
-constexpr uint32_t kFsstUnloadedSeg = 0xFFFFFFFFu;
-constexpr uint32_t kFsstClearedSeg = 0xFFFFFFFEu;
+using tenzza::common::storage_views::FsstLenTablePod;
+using tenzza::common::storage_views::FsstSymTablePod;
+using tenzza::common::storage_views::kFsstClearedSeg;
+using tenzza::common::storage_views::kFsstSymTableSize;
+using tenzza::common::storage_views::kFsstUnloadedSeg;
 
 // Block-cooperative SMEM cache holding a 256-entry FSST symbol table (sym[256] + slen[256]).
 // Every method calling __syncthreads() MUST execute in 100% block-uniform control flow with
 // a uniform per-thread register `loaded_seg` initialized to kUnloadedSeg (0xFFFFFFFFu).
-struct BlockFsstSymCache {
+struct BlockFsstSymCache : FsstSymTablePod {
     static constexpr uint32_t kUnloadedSeg = kFsstUnloadedSeg;
     static constexpr uint32_t kClearedSeg = kFsstClearedSeg;
-
-    uint64_t sym[kFsstSymTableSize];
-    uint8_t slen[kFsstSymTableSize];
 
     __device__ __forceinline__ bool Load(const uint64_t *__restrict__ d_syms,
                                          const uint8_t *__restrict__ d_slens, uint32_t fsst_seg,
@@ -123,14 +126,32 @@ struct BlockFsstSymCache {
         }
         __syncthreads();
     }
+
+    // Pure 4-way FSST decode & measurement delegates (zero __syncthreads()).
+    __host__ __device__ __forceinline__ bool DecompressBounded(const uint8_t *cptr, uint32_t clen,
+                                                               uint8_t *dst, uint32_t cap,
+                                                               uint32_t &out_len) const {
+        return tenzza::common::storage_views::FsstDecompressBounded(cptr, clen, sym, slen, dst, cap,
+                                                                    out_len);
+    }
+
+    __host__ __device__ __forceinline__ uint32_t DecompressTo(const uint8_t *cptr, uint32_t clen,
+                                                              uint8_t *dst) const {
+        return tenzza::common::storage_views::FsstDecompressTo(cptr, clen, sym, slen, dst);
+    }
+
+    __host__ __device__ __forceinline__ uint32_t MeasureLen(const uint8_t *cptr,
+                                                            uint32_t clen) const {
+        return tenzza::common::storage_views::FsstMeasureLen(cptr, clen, slen);
+    }
 };
+static_assert(std::is_trivial_v<BlockFsstSymCache> && std::is_standard_layout_v<BlockFsstSymCache>,
+              "BlockFsstSymCache must remain trivial standard-layout POD");
 
 // Block-cooperative SMEM cache holding a 256-entry FSST length or derived-byte LUT (slen[256]).
-struct BlockFsstLenCache {
+struct BlockFsstLenCache : FsstLenTablePod {
     static constexpr uint32_t kUnloadedSeg = kFsstUnloadedSeg;
     static constexpr uint32_t kClearedSeg = kFsstClearedSeg;
-
-    uint8_t slen[kFsstSymTableSize];
 
     __device__ __forceinline__ bool Load(const uint8_t *__restrict__ d_slens, uint32_t fsst_seg,
                                          uint32_t &loaded_seg) {
@@ -172,6 +193,13 @@ struct BlockFsstLenCache {
         }
         __syncthreads();
     }
+
+    __host__ __device__ __forceinline__ uint32_t MeasureLen(const uint8_t *cptr,
+                                                            uint32_t clen) const {
+        return tenzza::common::storage_views::FsstMeasureLen(cptr, clen, slen);
+    }
 };
+static_assert(std::is_trivial_v<BlockFsstLenCache> && std::is_standard_layout_v<BlockFsstLenCache>,
+              "BlockFsstLenCache must remain trivial standard-layout POD");
 
 } // namespace tenzza::storage
