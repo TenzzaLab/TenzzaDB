@@ -13,23 +13,17 @@
 #include "executor/fragment_executor.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/operators/agg_sink.hpp"
-#include "executor/operators/join_sink_probe.hpp"
-#include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "planner/gpu_cost_model.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "duckdb/common/types/decimal.hpp"
-#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -42,53 +36,8 @@ uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
 
 namespace {
 
-bool SubstituteSingleProjLayerLocal(unique_ptr<Expression> &expr_ptr, const ExecNode &proj_node,
-                                    const std::unordered_map<uint64_t, size_t> &bind_to_slot,
-                                    std::vector<uint8_t> &used_slots, std::vector<uint8_t> *used_extra_or_null, size_t &budget_remaining) {
-    if (!expr_ptr || budget_remaining == 0u) return false;
-    --budget_remaining; const ExpressionClass cls = expr_ptr->GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF) {
-        size_t slot = 0u;
-        if (cls == ExpressionClass::BOUND_COLUMN_REF) {
-            const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
-            if (cr.depth != 0) return false;
-            std::unordered_map<uint64_t, size_t>::const_iterator it = bind_to_slot.find(PackBindingKey(cr.binding));
-            if (it == bind_to_slot.end()) return false;
-            slot = it->second;
-        } else { slot = static_cast<size_t>(expr_ptr->Cast<BoundReferenceExpression>().index); }
-        if (slot >= proj_node.expressions.size() || !proj_node.expressions[slot] ||
-            proj_node.expressions[slot]->return_type != expr_ptr->return_type) { return false; }
-        used_slots[slot] = 1u;
-        if (used_extra_or_null != nullptr) (*used_extra_or_null)[slot] = 1u;
-        expr_ptr = proj_node.expressions[slot]->Copy();
-        return true;
-    }
-    if (cls == ExpressionClass::BOUND_SUBQUERY || cls == ExpressionClass::BOUND_LAMBDA ||
-        cls == ExpressionClass::BOUND_LAMBDA_REF || cls == ExpressionClass::BOUND_PARAMETER) { return false; }
-    bool ok = true;
-    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) { if (ok && child &&
-            !SubstituteSingleProjLayerLocal(child, proj_node, bind_to_slot, used_slots, used_extra_or_null, budget_remaining)) { ok = false; }
-    });
-    return ok;
-}
-bool RemapBoundRefsThroughFilterProjMap(unique_ptr<Expression> &expr_ptr, const std::vector<idx_t> &pmap) {
-    if (!expr_ptr || pmap.empty()) return true;
-    if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-        BoundReferenceExpression &br = expr_ptr->Cast<BoundReferenceExpression>();
-        if (br.index >= pmap.size()) return false;
-        br.index = pmap[br.index];
-        return true;
-    }
-    bool ok = true;
-    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
-        if (ok && child && !RemapBoundRefsThroughFilterProjMap(child, pmap)) ok = false;
-    });
-    return ok;
-}
 bool IsScalarSipDType(TenzzaDType dt) {
-    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 ||
-           dt == TENZZA_DTYPE_I64 || dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 ||
-           dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64 || dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64 || dt == TENZZA_DTYPE_BOOL;
+    return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) || dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64 || dt == TENZZA_DTYPE_BOOL;
 }
 uint64_t E5EstimateFixedDTypeOutBytes(TenzzaDType dt) {
     switch (dt) {
@@ -100,76 +49,9 @@ uint64_t E5EstimateFixedDTypeOutBytes(TenzzaDType dt) {
     default: return 128ULL;
     }
 }
-const char *E5AggVariantEnumToId(int32_t v) {
-    switch (v) {
-    case TENZZA_AGG_VARIANT_A0_TREE_RLE: return "agg.a0_tree_rle";
-    case TENZZA_AGG_VARIANT_A1_SMEM_DIRECT: return "agg.a1_smem_direct";
-    case TENZZA_AGG_VARIANT_A2_SMEM_SPILL: return "agg.a2_smem_spill";
-    case TENZZA_AGG_VARIANT_A3_COMPRESSED_PREAGG: return "agg.a3_compressed_preagg";
-    case TENZZA_AGG_VARIANT_A4_GLOBAL_HASH: return "agg.a4_global_hash";
-    case TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED: return "agg.a5_radix_partitioned";
-    case TENZZA_AGG_VARIANT_A6_SORT_RADIX257: return "agg.a6_sort_radix257";
-    case TENZZA_AGG_VARIANT_A7_BLOOM_TOPK: return "agg.a7_bloom_topk";
-    case TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT: return "agg.a8_unordered_limit";
-    case TENZZA_AGG_VARIANT_L2_RADIX: return "agg.l2_radix";
-    case TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT: return "agg.l2_radix_bitmask_distinct";
-    default: return "agg.a4_global_hash";
-    }
-}
-const char *E5AggVariantEnumToFamily(int32_t v) {
-    switch (v) {
-    case TENZZA_AGG_VARIANT_A0_TREE_RLE: return "ungrouped_fixed_aggregate";
-    case TENZZA_AGG_VARIANT_A1_SMEM_DIRECT: return "grouped_fixed_count_topn";
-    case TENZZA_AGG_VARIANT_A2_SMEM_SPILL: return "grouped_agg_smem_spill";
-    case TENZZA_AGG_VARIANT_A3_COMPRESSED_PREAGG: return "grouped_agg_compressed_preagg";
-    case TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED: return "grouped_pair_heavy_agg";
-    case TENZZA_AGG_VARIANT_A6_SORT_RADIX257: return "grouped_agg_sort_radix257";
-    case TENZZA_AGG_VARIANT_A7_BLOOM_TOPK: return "grouped_agg_bloom_topk";
-    case TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT: return "grouped_agg_unordered_limit";
-    case TENZZA_AGG_VARIANT_L2_RADIX: return "grouped_agg_l2_radix";
-    case TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT: return "grouped_agg_l2_radix_bitmask";
-    default: return "grouped_aggregate_scan";
-    }
-}
-bool ValidatePeelNodeExprs(const ExecNode &n) {
-    for (size_t i = 0u; i < n.expressions.size(); ++i) {
-        if (!n.expressions[i]) return false;
-        CheckNonBinaryCollationOrThrow(*n.expressions[i]);
-        if (n.expressions[i]->IsVolatile() || n.expressions[i]->HasSubquery() || ExprContainsErrorFunction(*n.expressions[i])) return false;
-    }
-    return true;
-}
 } // namespace
-bool IsCheckedWideAggInputType(const LogicalType &lt) {
-    return lt.id() == LogicalTypeId::HUGEINT || (lt.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(lt) > 28u);
-}
-bool IsPureCheckedWideSumAvgExtAggNode(const ExecNode &node) {
-    if (!node.has_extended_aggs || node.has_grouping_sets || node.has_agg_filters || node.expressions.empty()) return false;
-    bool saw_checked_wide = false;
-    for (size_t a = 0u; a < node.expressions.size(); ++a) {
-        if (!node.expressions[a] || node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
-        const BoundAggregateExpression &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
-        if (agg.IsDistinct() || agg.filter != nullptr || (agg.order_bys && !agg.order_bys->orders.empty())) return false;
-        const std::string lname = CanonicalFuncName(agg);
-        if (lname == "count_star" || (lname == "count" && agg.children.size() <= 1u)) continue;
-        if (lname == "sum" || lname == "sum_no_overflow") {
-            if (agg.children.size() != 1u || !agg.children[0]) return false;
-            if (IsCheckedWideAggInputType(agg.children[0]->return_type)) saw_checked_wide = true;
-            continue;
-        }
-        if (lname == "avg") {
-            if (agg.children.size() != 1u || !agg.children[0] || agg.return_type.id() != LogicalTypeId::DOUBLE) return false;
-            if (IsCheckedWideAggInputType(agg.children[0]->return_type)) saw_checked_wide = true;
-            continue;
-        }
-        if (lname == "min" || lname == "max") {
-            if (agg.children.size() != 1u || !agg.children[0] || agg.children[0]->return_type.id() == LogicalTypeId::INTERVAL) return false;
-            continue;
-        }
-        return false;
-    }
-    return saw_checked_wide;
-}
+bool IsCheckedWideAggInputType(const LogicalType &lt) { return ast_analysis::IsCheckedWideAggInputType(lt); }
+bool IsPureCheckedWideSumAvgExtAggNode(const ExecNode &node) { return ast_analysis::IsPureCheckedWideSumAvgExtAggNode(node); }
 DeviceColumn WrapLiftedDictKeyAsTransientDictOnGpu(ExecRuntimeState &state, DeviceColumn key_u32_col,
                                                    const LiftedDictKeyRestore &restore, uint64_t out_num_groups) {
     if (!restore.active) return key_u32_col;
@@ -201,93 +83,13 @@ DeviceColumn WrapLiftedDictKeyAsTransientDictOnGpu(ExecRuntimeState &state, Devi
 bool PeelInterleavedProjFilterChain(const ExecNode &agg_node, const std::vector<PreparedAggItem> &items,
                                     bool synthetic_count, PeeledProjFilterChain &out) {
     out = PeeledProjFilterChain();
-    if (agg_node.children.size() != 1u || !agg_node.children[0]) return false;
-    const ExecNode *cur = agg_node.children[0].get(); std::vector<const ExecNode *> chain_nodes; size_t non_trivial_projs = 0u, filter_count = 0u;
-    bool saw_any_filter = false;
-    while (cur != nullptr && chain_nodes.size() < 24u) {
-        if (cur->kind == ExecNodeKind::PROJECTION) {
-            if (cur->children.size() != 1u || !cur->children[0]) break;
-            const bool trivial_proj = join_sink_detail::IsTrivialProjNode(*cur);
-            if (!trivial_proj && non_trivial_projs >= 4u) break;
-            if (!ValidatePeelNodeExprs(*cur)) return false;
-            if (!trivial_proj) ++non_trivial_projs;
-            if (saw_any_filter) out.has_proj_below_filter = true;
-            out.proj_chain.push_back(cur); chain_nodes.push_back(cur); cur = cur->children[0].get();
-        } else if (cur->kind == ExecNodeKind::FILTER) {
-            if (cur->children.size() != 1u || !cur->children[0] || cur->has_qualify_topk || filter_count >= 8u) break;
-            if (!ValidatePeelNodeExprs(*cur)) return false;
-            saw_any_filter = true; ++filter_count; out.mid_filters.push_back(cur); chain_nodes.push_back(cur); cur = cur->children[0].get();
-        } else { break; }
-    }
-    if (cur == nullptr) return false;
-    out.base_node = cur; const size_t num_keys = agg_node.groups.size(), eff_num_aggs = items.size(); out.inlined_keys.reserve(num_keys);
-    for (size_t k = 0u; k < num_keys; ++k) out.inlined_keys.push_back(agg_node.groups[k]->Copy());
-    out.inlined_aggs.resize(eff_num_aggs);
-    if (!synthetic_count) {
-        for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
-            if (items[a].has_value_col) {
-                const BoundAggregateExpression &agg = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
-                out.inlined_aggs[a] = agg.children[0]->Copy();
-            }
-        }
-    }
-    std::vector<uint8_t> filter_below(chain_nodes.size(), 0u); bool seen_filter = false;
-    for (size_t rev = chain_nodes.size(); rev > 0u; --rev) {
-        filter_below[rev - 1u] = seen_filter ? 1u : 0u;
-        if (chain_nodes[rev - 1u]->kind == ExecNodeKind::FILTER) seen_filter = true;
-    }
-    std::vector<vector<unique_ptr<Expression>>> pred_batches;
-    for (size_t idx = 0u; idx < chain_nodes.size(); ++idx) {
-        const ExecNode &op = *chain_nodes[idx];
-        if (op.kind == ExecNodeKind::PROJECTION) {
-            std::unordered_map<uint64_t, size_t> bind_to_slot; bind_to_slot.reserve(op.output_bindings.size());
-            for (size_t i = 0u; i < op.output_bindings.size(); ++i) bind_to_slot[PackBindingKey(op.output_bindings[i])] = i;
-            std::vector<uint8_t> used_slots(op.expressions.size(), 0u); std::vector<uint8_t> used_by_pred(op.expressions.size(), 0u);
-            for (size_t k = 0u; k < num_keys; ++k) {
-                size_t budget = 64u;
-                if (!SubstituteSingleProjLayerLocal(out.inlined_keys[k], op, bind_to_slot, used_slots, nullptr, budget)) return false;
-            }
-            for (size_t a = 0u; a < eff_num_aggs; ++a) {
-                if (out.inlined_aggs[a]) {
-                    size_t budget = 64u;
-                    if (!SubstituteSingleProjLayerLocal(out.inlined_aggs[a], op, bind_to_slot, used_slots, nullptr, budget)) return false;
-                }
-            }
-            for (size_t b = 0u; b < pred_batches.size(); ++b) {
-                for (size_t pi = 0u; pi < pred_batches[b].size(); ++pi) {
-                    size_t budget = 64u;
-                    if (!SubstituteSingleProjLayerLocal(pred_batches[b][pi], op, bind_to_slot, used_slots, &used_by_pred, budget)) return false;
-                }
-            }
-            for (size_t s = 0u; s < op.expressions.size(); ++s) {
-                if ((used_slots[s] == 0u || (filter_below[idx] != 0u && used_by_pred[s] != 0u)) && op.expressions[s]->CanThrow()) return false;
-            }
-        } else {
-            if (!op.projection_map.empty()) {
-                for (size_t k = 0u; k < num_keys; ++k) {
-                    if (!RemapBoundRefsThroughFilterProjMap(out.inlined_keys[k], op.projection_map)) return false;
-                }
-                for (size_t a = 0u; a < eff_num_aggs; ++a) {
-                    if (out.inlined_aggs[a] && !RemapBoundRefsThroughFilterProjMap(out.inlined_aggs[a], op.projection_map)) return false;
-                }
-                for (size_t b = 0u; b < pred_batches.size(); ++b) {
-                    for (size_t pi = 0u; pi < pred_batches[b].size(); ++pi) {
-                        if (!RemapBoundRefsThroughFilterProjMap(pred_batches[b][pi], op.projection_map)) return false;
-                    }
-                }
-            }
-            vector<unique_ptr<Expression>> batch; batch.reserve(op.expressions.size());
-            for (size_t i = 0u; i < op.expressions.size(); ++i) {
-                if (filter_below[idx] != 0u && op.expressions[i]->CanThrow()) return false;
-                batch.push_back(op.expressions[i]->Copy());
-            }
-            pred_batches.push_back(std::move(batch));
-        }
-    }
-    for (size_t rev = pred_batches.size(); rev > 0u; --rev) {
-        vector<unique_ptr<Expression>> &batch = pred_batches[rev - 1u];
-        for (size_t pi = 0u; pi < batch.size(); ++pi) out.peeled_preds.push_back(std::move(batch[pi]));
-    }
+    std::vector<uint8_t> has_val(items.size(), 0u);
+    for (size_t a = 0u; a < items.size(); ++a) has_val[a] = items[a].has_value_col ? 1u : 0u;
+    ast_analysis::PeeledProjFilterAst ast;
+    if (!ast_analysis::PeelInterleavedProjFilterChainAst(agg_node, has_val, synthetic_count, ast)) return false;
+    out.base_node = ast.base_node; out.proj_chain = std::move(ast.proj_chain); out.mid_filters = std::move(ast.mid_filters);
+    out.inlined_keys = std::move(ast.inlined_keys); out.inlined_aggs = std::move(ast.inlined_aggs);
+    out.peeled_preds = std::move(ast.peeled_preds); out.has_proj_below_filter = ast.has_proj_below_filter;
     return true;
 }
 bool TryFindMatchingActiveSipBloom(const ExecRuntimeState &state, const ExecNode &agg_node,
@@ -570,7 +372,7 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         }
         if (state.profiler != nullptr) state.profiler->RecordNdvOnActiveNode(opts.estimated_ndv, out_n);
         if (final_res.spill_triggered != 0u) state.RecordVariant("agg.a2_smem_spill", "grouped_agg_smem_spill");
-        state.RecordVariant(E5AggVariantEnumToId(final_res.executed_variant), E5AggVariantEnumToFamily(final_res.executed_variant));
+        agg_sink_detail::RecordExecutedAggVariantCode(state, final_res.executed_variant);
         state.RecordKernelLaunch(1ULL);
         return true;
     }

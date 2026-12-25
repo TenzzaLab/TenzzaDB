@@ -700,6 +700,7 @@ bool TryExtractVerifiedColMinMaxMetadata(ClientContext &client, const ExecNode &
         const bool use_proj = (cur->table_function.projection_pushdown && !cur->projection_ids.empty());
         uint32_t cidx = std::numeric_limits<uint32_t>::max();
         for (size_t i = 0u; i < cur->output_bindings.size(); ++i) {
+            if (use_proj && i >= cur->projection_ids.size()) break;
             if (cur->output_bindings[i] == cr.binding) {
                 const idx_t rel = use_proj ? cur->projection_ids[i] : i;
                 if (rel < cur->column_ids.size() && !cur->column_ids[rel].IsVirtualColumn()) {
@@ -774,8 +775,18 @@ void CopyTzdbRgValidityBitsRange(const uint64_t *src_bits_or_null, uint64_t src_
 bool LoadTzdbColumnRgsToGpu(const TzdbTableHandle &tz, const TzdbGpuColSpec &spec,
                             const std::vector<uint32_t> &rg_ids, uint64_t total_rows,
                             int32_t device_id, DeviceColumn &col_out) {
+    uint64_t sum_rows = 0ULL;
+    const uint32_t nrgs = tz.rg_count();
+    for (size_t i = 0u; i < rg_ids.size(); ++i) {
+        if (rg_ids[i] >= nrgs) return false;
+        const uint64_t rc = static_cast<uint64_t>(tz.row_count(rg_ids[i]));
+        if (rc > std::numeric_limits<uint64_t>::max() - sum_rows) return false;
+        sum_rows += rc;
+    }
+    if (sum_rows != total_rows) return false;
     if (total_rows == 0ULL) { col_out = AllocateDeviceColumn(spec.logical_type, spec.dtype, 0ULL, 0ULL, true, device_id); return true; }
     if (spec.is_row_id) {
+        if (total_rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(int64_t))) return false;
         std::vector<int64_t> rids(static_cast<size_t>(total_rows)); uint64_t dst = 0ULL;
         for (size_t i = 0u; i < rg_ids.size(); ++i) {
             const uint64_t start = tz.row_start(rg_ids[i]); const uint32_t cnt = tz.row_count(rg_ids[i]);
@@ -785,13 +796,16 @@ bool LoadTzdbColumnRgsToGpu(const TzdbTableHandle &tz, const TzdbGpuColSpec &spe
         col_out.has_nulls = false; col_out.data.CopyFromHost(&rids[0], total_rows * sizeof(int64_t));
         return true;
     }
+    if (total_rows > std::numeric_limits<uint64_t>::max() - 63ULL) return false;
     const uint64_t valid_words = BitmaskWordCount(total_rows);
+    if (valid_words > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(uint64_t))) return false;
     std::vector<uint64_t> h_valid(static_cast<size_t>(valid_words), 0ULL);
     bool any_null = false; std::string err;
     if (!spec.is_varchar) {
         const uint64_t elem_w = DTypeElementBytes(spec.dtype);
         if (elem_w == 0ULL || spec.cidx >= tz.num_cols() ||
-            static_cast<uint64_t>(tz.col_schema(spec.cidx).type_width) != elem_w) return false;
+            static_cast<uint64_t>(tz.col_schema(spec.cidx).type_width) != elem_w ||
+            total_rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / elem_w)) return false;
         std::vector<uint8_t> h_vals(static_cast<size_t>(total_rows * elem_w), 0u);
         uint64_t row_off = 0ULL;
         for (size_t i = 0u; i < rg_ids.size(); ++i) {
@@ -809,7 +823,8 @@ bool LoadTzdbColumnRgsToGpu(const TzdbTableHandle &tz, const TzdbGpuColSpec &spe
         if (any_null) col_out.valid_bits.CopyFromHost(&h_valid[0], valid_words * sizeof(uint64_t));
         return true;
     }
-    if (spec.cidx >= tz.num_cols()) return false;
+    if (spec.cidx >= tz.num_cols() ||
+        total_rows >= static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(uint32_t))) return false;
     std::vector<uint32_t> h_offs(1u, 0u), h_lens; std::vector<uint8_t> h_bytes;
     h_offs.reserve(static_cast<size_t>(total_rows) + 1u); h_lens.reserve(static_cast<size_t>(total_rows));
     uint64_t row_off = 0ULL, byte_off = 0ULL;

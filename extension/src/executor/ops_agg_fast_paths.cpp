@@ -7,34 +7,23 @@
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "abi/string_expr_loader.hpp"
-#include "plan/func_alias_canonical.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
-#include "storage/packed_varchar_reader.hpp"
 #include "storage/row_group_pruner.hpp"
 #include "storage/tzdb_store.hpp"
-#include "storage/tzdb_table_function.hpp"
 
-#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/allocator.hpp"
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
-#include "duckdb/function/table/table_scan.hpp"
-#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -49,27 +38,6 @@ using namespace ops_detail;
 
 namespace {
 
-bool IsAllCountStarAggNode(const ExecNode &node, bool require_single_expr) {
-    if (!node.groups.empty() || node.children.size() != 1u || !node.children[0] ||
-        node.expressions.empty() || (require_single_expr && node.expressions.size() != 1u)) {
-        return false;
-    }
-    for (size_t a = 0u; a < node.expressions.size(); ++a) {
-        if (!node.expressions[a] ||
-            node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-            return false;
-        }
-        const BoundAggregateExpression &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
-        const std::string cname = CanonicalFuncName(agg);
-        if (agg.IsDistinct() || agg.filter || (agg.order_bys && !agg.order_bys->orders.empty()) ||
-            !(cname == "count_star" || (cname == "count" && agg.children.empty())) ||
-            agg.return_type.id() != LogicalTypeId::BIGINT) {
-            return false;
-        }
-    }
-    return true;
-}
-
 DeviceTable MakeCountStarHostTable(ExecRuntimeState &state, const ExecNode &node, uint64_t matched,
                                    const char *variant_id = "agg.a0_tree_rle") {
     state.RecordVariant(variant_id, "ungrouped_fixed_aggregate");
@@ -80,56 +48,10 @@ DeviceTable MakeCountStarHostTable(ExecRuntimeState &state, const ExecNode &node
     one_row->Append(ch); return MakeHostBackedTable(state, one_row, node.output_bindings);
 }
 
-std::shared_ptr<TzdbTableHandle> ResolveTzdbHandleForScan(ClientContext &client,
-                                                          const ExecNode &scan_node) {
-    if (!scan_node.bind_data) return nullptr;
-    std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan_node.bind_data.get());
-    if (!tz && IsTableFunctionName(scan_node.table_function, "seq_scan")) {
-        auto &bind = scan_node.bind_data->Cast<TableScanBindData>();
-        if (bind.table.IsDuckTable()) {
-            auto &dt = bind.table.Cast<DuckTableEntry>();
-            if (TenzzaIsReadOnlyCheckpointedTable(client, dt)) {
-                tz = TzdbRegistry::Instance().FindForDuckTable(client, dt);
-            }
-        }
-    }
-    return tz;
-}
-
 #ifdef TENZZA_PACKED_VARCHAR_130
-bool RewriteColRefToRef0InPlace(unique_ptr<Expression> &expr_ptr,
-                                const std::unordered_set<uint64_t> &allowed_bindings,
-                                const std::vector<uint8_t> &allowed_ref_slots,
-                                const LogicalType &col_type) {
-    if (!expr_ptr) return true;
-    const ExpressionClass cls = expr_ptr->GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
-        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
-        if (cr.depth != 0 ||
-            allowed_bindings.find(PackBindingKey(cr.binding)) == allowed_bindings.end()) {
-            return false;
-        }
-        expr_ptr = make_uniq<BoundReferenceExpression>(col_type, 0);
-        return true;
-    }
-    if (cls == ExpressionClass::BOUND_REF) {
-        const BoundReferenceExpression &br = expr_ptr->Cast<BoundReferenceExpression>();
-        if (br.index >= allowed_ref_slots.size() || allowed_ref_slots[br.index] == 0u) return false;
-        expr_ptr = make_uniq<BoundReferenceExpression>(col_type, 0);
-        return true;
-    }
-    bool ok = true;
-    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &ch) {
-        if (ok && !RewriteColRefToRef0InPlace(ch, allowed_bindings, allowed_ref_slots, col_type)) ok = false;
-    });
-    return ok;
-}
-
 inline bool IsDirectRef0(const Expression &e) {
-    return e.GetExpressionClass() == ExpressionClass::BOUND_REF &&
-           e.Cast<BoundReferenceExpression>().index == 0;
+    return e.GetExpressionClass() == ExpressionClass::BOUND_REF && e.Cast<BoundReferenceExpression>().index == 0;
 }
-
 inline bool IsConstEmptyVarchar(const Expression &e) {
     if (e.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
     const Value &v = e.Cast<BoundConstantExpression>().value;
@@ -137,61 +59,16 @@ inline bool IsConstEmptyVarchar(const Expression &e) {
 }
 #endif
 
-uint64_t TemporalExtractUpper(const std::string &u) {
-    if (u == "dow" || u == "dayofweek" || u == "isodow") return 8ULL;
-    if (u == "quarter" || u == "quarters") return 5ULL;
-    if (u == "month" || u == "mon" || u == "months" || u == "mons") return 13ULL;
-    if (u == "hour" || u == "hr" || u == "hours" || u == "hrs") return 25ULL;
-    if (u == "day" || u == "dayofmonth" || u == "days") return 32ULL;
-    if (u == "week" || u == "weeks") return 55ULL;
-    if (u == "minute" || u == "min" || u == "minutes" || u == "mins" ||
-        u == "second" || u == "sec" || u == "seconds" || u == "secs") return 61ULL;
-    if (u == "doy" || u == "dayofyear") return 367ULL;
-    return 0ULL;
-}
-
-uint64_t InferStaticExprNdvUpper(const Expression *e) {
-    uint64_t best = 0ULL;
-    auto upd = [&](uint64_t u) { if (u > 0ULL && (best == 0ULL || u < best)) best = u; };
-    for (int depth = 0; depth < 8 && e != nullptr; ++depth) {
-        const LogicalTypeId rtid = e->return_type.id();
-        if (rtid == LogicalTypeId::BOOLEAN) upd(3ULL);
-        else if (rtid == LogicalTypeId::TINYINT || rtid == LogicalTypeId::UTINYINT) upd(257ULL);
-        else if (rtid == LogicalTypeId::SMALLINT || rtid == LogicalTypeId::USMALLINT) upd(65537ULL);
-        const ExpressionClass ec = e->GetExpressionClass();
-        if (ec == ExpressionClass::BOUND_CONSTANT) { upd(1ULL); break; }
-        if (ec == ExpressionClass::BOUND_CAST) { e = e->Cast<BoundCastExpression>().child.get(); continue; }
-        if (ec == ExpressionClass::BOUND_FUNCTION) {
-            const BoundFunctionExpression &fn = e->Cast<BoundFunctionExpression>();
-            const std::string cname = CanonicalFuncName(fn);
-            if (cname == "__internal_compress_integral_utinyint") upd(257ULL);
-            else if (cname == "__internal_compress_integral_usmallint") upd(65537ULL);
-            else if (fn.children.size() == 1u && fn.children[0]) upd(TemporalExtractUpper(cname));
-            else if ((cname == "date_part" || cname == "extract") && fn.children.size() == 2u &&
-                     fn.children[0] &&
-                     fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-                const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
-                if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
-                    upd(TemporalExtractUpper(StringUtil::Lower(StringValue::Get(uv))));
-                }
-            }
-            break;
-        }
-        break;
-    }
-    return best;
-}
-
 } // namespace
 
 namespace ops_detail {
 
 bool TryTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
-    if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan) || !IsAllCountStarAggNode(node, true) ||
+    if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan) || !ast_analysis::IsAllCountStarAggNode(node, true) ||
         (!state.forced_variant.empty() && state.forced_variant != "agg.a0_tree_rle")) return false;
     const ExecNode &scan_node = *node.children[0];
     if (scan_node.kind != ExecNodeKind::SEQ_SCAN || !scan_node.expressions.empty()) return false;
-    std::shared_ptr<TzdbTableHandle> tz = ResolveTzdbHandleForScan(state.exec_ctx.client, scan_node);
+    std::shared_ptr<TzdbTableHandle> tz = ast_analysis::ResolveTzdbHandleForScan(state.exec_ctx.client, scan_node);
     if (!tz) return false;
 
     uint64_t matched = 0ULL;
@@ -258,23 +135,18 @@ bool TryExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode 
         if (!sp.is_varchar || sp.is_row_id) return false;
         if (!out.has_col) { out.has_col = true; out.col_spec = sp; }
         else if (out.col_spec.cidx != sp.cidx) return false;
-        if (i < filter_bindings.size()) allowed_binds.insert(PackBindingKey(filter_bindings[i]));
+        if (i < filter_bindings.size()) allowed_binds.insert(ast_analysis::PackBindingKey(filter_bindings[i]));
     }
     if (!out.has_col) return false;
     CheckNonBinaryCollationInTypeOrThrow(out.col_spec.logical_type);
 
     std::vector<const Expression *> flat;
-    for (size_t i = 0u; i < all_preds.size(); ++i) {
-        if (all_preds[i]) FlattenAndExprsForPrune(*all_preds[i], flat);
-    }
+    for (size_t i = 0u; i < all_preds.size(); ++i) if (all_preds[i]) ast_analysis::FlattenConjunctionAnd(*all_preds[i], flat);
 
     bool saw_is_not_null = false;
     for (size_t i = 0u; i < flat.size(); ++i) {
         unique_ptr<Expression> cp = flat[i]->Copy();
-        if (!RewriteColRefToRef0InPlace(cp, allowed_binds, filter_slot_used,
-                                        out.col_spec.logical_type)) {
-            return false;
-        }
+        if (!ast_analysis::RewriteColRefToRef0(cp, allowed_binds, filter_slot_used, out.col_spec.logical_type)) return false;
         const Expression *e = cp.get();
         if (!e || e->IsVolatile() || e->HasSubquery() || ExprContainsErrorFunction(*e)) return false;
         CheckNonBinaryCollationOrThrow(*e);
@@ -323,7 +195,7 @@ bool TryExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode 
 }
 
 bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
-    if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan) || !IsAllCountStarAggNode(node, false) ||
+    if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan) || !ast_analysis::IsAllCountStarAggNode(node, false) ||
         (!state.forced_variant.empty() && state.forced_variant != "agg.a0_tree_rle")) return false;
 
     std::vector<const ExecNode *> dummy_projs;
@@ -426,155 +298,8 @@ bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, De
 uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node,
                              const std::vector<const Expression *> &key_exprs,
                              uint64_t input_row_count, uint64_t opt_card_hint) {
-    if (key_exprs.empty() || input_row_count == 0ULL) return 1ULL;
-    uint64_t est = (opt_card_hint > 0ULL) ? std::min<uint64_t>(input_row_count, opt_card_hint) : 0ULL;
-
-    const ExecNode *cur = child_node;
-    bool has_filter = false;
-    std::vector<const ExecNode *> proj_chain;
-    while (cur != nullptr) {
-        if (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER) {
-            if (cur->children.size() != 1u || !cur->children[0]) { cur = nullptr; break; }
-            if (cur->kind == ExecNodeKind::PROJECTION) proj_chain.push_back(cur);
-            else has_filter = true;
-            cur = cur->children[0].get();
-        } else break;
-    }
-    std::shared_ptr<TzdbTableHandle> tz;
-    if (cur && cur->kind == ExecNodeKind::SEQ_SCAN && cur->bind_data) {
-        if ((cur->table_filters && !cur->table_filters->filters.empty()) || !cur->expressions.empty()) has_filter = true;
-        tz = ResolveTzdbHandleForScan(state.exec_ctx.client, *cur);
-        if (tz && tz->rg_count() == 0u) tz.reset();
-    }
-
-    auto peel_wrapper = [](const Expression *e, uint64_t &ccap, uint64_t &tdiv) -> const Expression * {
-        while (e && e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-            const auto &fn = e->Cast<BoundFunctionExpression>();
-            const std::string c = CanonicalFuncName(fn);
-            if ((c == "__internal_compress_integral_utinyint" || c == "__internal_compress_integral_usmallint" ||
-                 c == "__internal_compress_integral_uinteger" || c == "__internal_compress_integral_ubigint") &&
-                fn.children.size() == 2u && fn.children[0]) {
-                if (c == "__internal_compress_integral_utinyint") ccap = ccap ? std::min<uint64_t>(ccap, 257ULL) : 257ULL;
-                else if (c == "__internal_compress_integral_usmallint") ccap = ccap ? std::min<uint64_t>(ccap, 65537ULL) : 65537ULL;
-                e = fn.children[0].get(); continue;
-            }
-            if ((c == "date_trunc" || c == "datetrunc") && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
-                fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-                const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
-                if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
-                    const std::string u = StringUtil::Lower(StringValue::Get(uv));
-                    const LogicalTypeId tid = fn.children[1]->return_type.id();
-                    uint64_t d = 0ULL;
-                    static const struct { const char *a, *b, *c; uint64_t ts, dt; } kU[] = {
-                        {"second","seconds","s",1000000ULL,0ULL}, {"minute","minutes","min",60000000ULL,0ULL},
-                        {"hour","hours","h",3600000000ULL,0ULL}, {"day","days","d",86400000000ULL,1ULL},
-                        {"week","weeks","",604800000000ULL,7ULL}, {"month","months","",2419200000000ULL,28ULL},
-                        {"year","years","",31536000000000ULL,365ULL},
-                    };
-                    for (size_t i = 0u; i < 7u; ++i) {
-                        if (u == kU[i].a || u == kU[i].b || (kU[i].c[0] && u == kU[i].c)) {
-                            d = (tid == LogicalTypeId::DATE) ? kU[i].dt : ((tid == LogicalTypeId::TIMESTAMP || tid == LogicalTypeId::TIMESTAMP_TZ) ? kU[i].ts : 0ULL);
-                            break;
-                        }
-                    }
-                    if (d > 0ULL) { tdiv = std::max<uint64_t>(tdiv, d); e = fn.children[1].get(); continue; }
-                }
-            }
-            break;
-        }
-        return e;
-    };
-
-    uint64_t max_zm = 0ULL, prod_upper = 1ULL;
-    bool all_up = true, up_ovf = false;
-    for (size_t k = 0u; k < key_exprs.size(); ++k) {
-        if (!key_exprs[k]) { all_up = false; continue; }
-        uint64_t zm_k = 0ULL, up_k = 0ULL, ccap = 0ULL, tdiv = 0ULL;
-        auto upd_u = [&](uint64_t u) { if (u > 0ULL) up_k = up_k ? std::min<uint64_t>(up_k, u) : u; };
-        upd_u(InferStaticExprNdvUpper(key_exprs[k]));
-        const Expression *ke = peel_wrapper(key_exprs[k], ccap, tdiv);
-        for (size_t p = 0u; p < proj_chain.size() && ke != nullptr; ++p) {
-            const ExecNode *pn = proj_chain[p]; const Expression *ne = nullptr;
-            if (ke->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                const auto &cr = ke->Cast<BoundColumnRefExpression>();
-                for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
-                    if (pn->output_bindings[i] == cr.binding) { ne = pn->expressions[i].get(); break; }
-                }
-            } else if (ke->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-                const idx_t bi = ke->Cast<BoundReferenceExpression>().index;
-                if (bi < pn->expressions.size()) ne = pn->expressions[bi].get();
-            } else break;
-            upd_u(InferStaticExprNdvUpper(ne));
-            ke = peel_wrapper(ne, ccap, tdiv);
-        }
-        upd_u(ccap); upd_u(InferStaticExprNdvUpper(ke));
-
-        if (tz && cur && ke &&
-            (ke->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ||
-             ke->GetExpressionClass() == ExpressionClass::BOUND_REF)) {
-            const bool use_p = cur->table_function.projection_pushdown && !cur->projection_ids.empty();
-            uint32_t cidx = std::numeric_limits<uint32_t>::max();
-            if (ke->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                const ColumnBinding b = ke->Cast<BoundColumnRefExpression>().binding;
-                for (size_t i = 0u; i < cur->output_bindings.size(); ++i) {
-                    if (!(cur->output_bindings[i] == b)) continue;
-                    const idx_t rel = use_p ? cur->projection_ids[i] : i;
-                    if (rel < cur->column_ids.size() && !cur->column_ids[rel].IsVirtualColumn()) {
-                        cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
-                    }
-                    break;
-                }
-            } else {
-                const idx_t idx = ke->Cast<BoundReferenceExpression>().index;
-                const bool ok = use_p ? (idx < cur->projection_ids.size()) : (idx < cur->column_ids.size());
-                if (ok) {
-                    const idx_t rel = use_p ? cur->projection_ids[idx] : idx;
-                    if (rel < cur->column_ids.size() && !cur->column_ids[rel].IsVirtualColumn()) {
-                        cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
-                    }
-                }
-            }
-            if (cidx < tz->num_cols()) {
-                uint64_t max_rg = 0ULL, sum_rg = 0ULL; bool all_mm = true;
-                int64_t gmin = std::numeric_limits<int64_t>::max(), gmax = std::numeric_limits<int64_t>::min();
-                for (uint32_t rg = 0u; rg < tz->rg_count(); ++rg) {
-                    const TzdbRgZoneMap &zm = tz->chunk(cidx, rg).zone_map;
-                    if (zm.distinct_count > max_rg) max_rg = zm.distinct_count;
-                    sum_rg = (sum_rg <= input_row_count - zm.distinct_count) ? (sum_rg + zm.distinct_count) : input_row_count;
-                    if (zm.has_min_max != 0u && zm.is_floating == 0u && zm.is_unsigned == 0u) {
-                        if (zm.min_i64 < gmin) gmin = zm.min_i64;
-                        if (zm.max_i64 > gmax) gmax = zm.max_i64;
-                    } else all_mm = false;
-                }
-                if (max_rg > 0ULL) {
-                    uint64_t ze = sum_rg;
-                    if (has_filter && tz->total_rows() > 0ULL) {
-                        const double sel = std::min(1.0, static_cast<double>(input_row_count) / static_cast<double>(tz->total_rows()));
-                        ze = std::max<uint64_t>(64ULL, static_cast<uint64_t>(static_cast<double>(sum_rg) * sel));
-                    } else if (sum_rg > max_rg * 8ULL && est > max_rg) {
-                        ze = std::max<uint64_t>(est, max_rg * 2ULL);
-                    }
-                    zm_k = std::min<uint64_t>(input_row_count, ze);
-                }
-                if (all_mm && gmin <= gmax) {
-                    const uint64_t span = static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin);
-                    if (tdiv > 0ULL) upd_u((span / tdiv) + 3ULL);
-                    else if (span < std::numeric_limits<uint64_t>::max() - 2ULL) upd_u(span + 2ULL);
-                }
-            }
-        }
-        if (zm_k > max_zm) max_zm = zm_k;
-        if (up_k == 0ULL) all_up = false;
-        else if (!up_ovf) {
-            if (prod_upper > std::numeric_limits<uint64_t>::max() / up_k) up_ovf = true;
-            else prod_upper *= up_k;
-        }
-    }
-    if (max_zm > 0ULL) est = std::max<uint64_t>(est, std::min<uint64_t>(input_row_count, max_zm));
-    if (all_up && !up_ovf && prod_upper > 0ULL && (est == 0ULL || prod_upper < est)) {
-        est = std::min<uint64_t>(input_row_count, prod_upper);
-    }
-    return est;
+    return ast_analysis::EstimateKeyExprsNdvAst(state.exec_ctx.client, child_node, key_exprs,
+                                                input_row_count, opt_card_hint);
 }
 
 } // namespace ops_detail

@@ -11,29 +11,24 @@
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
-#include "plan/func_alias_canonical.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "storage/duckdb_storage_stats.hpp"
-#include "storage/row_group_pruner.hpp"
-#include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_gpu_rg_loader.hpp"
 #include "storage/tzdb_store.hpp"
-#include "storage/tzdb_table_function.hpp"
 #include "tenzza_storage_api.h"
 #include "tenzza_tzdb_format.h"
 
-#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -59,23 +54,7 @@ ScopedSipBloomFilter::~ScopedSipBloomFilter() {
         active = false;
     }
 }
-bool NodeSubtreeContainsErrorFunc(const ExecNode &node) {
-    for (size_t i = 0u; i < node.expressions.size(); ++i) {
-        if (node.expressions[i] && ExprContainsErrorFunction(*node.expressions[i])) return true;
-    }
-    for (size_t i = 0u; i < node.groups.size(); ++i) {
-        if (node.groups[i] && ExprContainsErrorFunction(*node.groups[i])) return true;
-    }
-    if (node.join_predicate && ExprContainsErrorFunction(*node.join_predicate)) return true;
-    for (size_t i = 0u; i < node.join_conditions.size(); ++i) {
-        if ((node.join_conditions[i].left && ExprContainsErrorFunction(*node.join_conditions[i].left)) ||
-            (node.join_conditions[i].right && ExprContainsErrorFunction(*node.join_conditions[i].right))) { return true; }
-    }
-    for (size_t c = 0u; c < node.children.size(); ++c) {
-        if (node.children[c] && NodeSubtreeContainsErrorFunc(*node.children[c])) return true;
-    }
-    return false;
-}
+bool NodeSubtreeContainsErrorFunc(const ExecNode &node) { return ast_analysis::NodeSubtreeContainsErrorFunc(node); }
 Value SignedI64ToTypedValue(int64_t v, const LogicalType &ltype) {
     switch (ltype.id()) {
     case LogicalTypeId::TINYINT: return Value::TINYINT(static_cast<int8_t>(v));
@@ -134,75 +113,8 @@ void AppendSideProjectedCols(const DeviceTable &src, const vector<idx_t> &proj_m
 
 namespace {
 
-void CopySipValidityBits(const uint64_t *src_bits_or_null, uint64_t src_rows,
-                         uint64_t dst_row_off, std::vector<uint64_t> &dst_valid, bool &any_null_out) {
-    if (src_bits_or_null == nullptr) {
-        for (uint64_t r = 0ULL; r < src_rows; ++r) {
-            const uint64_t d = dst_row_off + r; dst_valid[static_cast<size_t>(d >> 6u)] |= (1ULL << (d & 63u));
-        }
-        return;
-    }
-    for (uint64_t r = 0ULL; r < src_rows; ++r) {
-        if (((src_bits_or_null[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL) {
-            const uint64_t d = dst_row_off + r; dst_valid[static_cast<size_t>(d >> 6u)] |= (1ULL << (d & 63u));
-        } else { any_null_out = true; }
-    }
-}
-bool LoadSipTzdbColumnRgsToGpu(const TzdbTableHandle &tz, const SipTzdbColSpec &spec,
-                               const std::vector<uint32_t> &rg_ids, uint64_t total_rows, int32_t device_id, DeviceColumn &col_out) {
-    if (total_rows == 0ULL) { col_out = AllocateDeviceColumn(spec.logical_type, spec.dtype, 0ULL, 0ULL, true, device_id); return true; }
-    if (spec.is_row_id) {
-        std::vector<int64_t> rids(static_cast<size_t>(total_rows)); uint64_t dst = 0ULL;
-        for (size_t i = 0u; i < rg_ids.size(); ++i) {
-            const uint64_t start = tz.row_start(rg_ids[i]); const uint32_t cnt = tz.row_count(rg_ids[i]);
-            for (uint32_t r = 0u; r < cnt; ++r) rids[static_cast<size_t>(dst++)] = static_cast<int64_t>(start + r);
-        }
-        col_out = AllocateDeviceColumn(spec.logical_type, TENZZA_DTYPE_I64, total_rows, 0ULL, false, device_id); col_out.has_nulls = false;
-        col_out.data.CopyFromHost(&rids[0], total_rows * sizeof(int64_t));
-        return true;
-    }
-    const uint64_t valid_words = BitmaskWordCount(total_rows); std::vector<uint64_t> h_valid(static_cast<size_t>(valid_words), 0ULL);
-    bool any_null = false; std::string err;
-    if (!spec.is_varchar) {
-        const size_t elem_w = DTypeElementBytes(spec.dtype);
-        if (elem_w == 0u || static_cast<uint64_t>(tz.col_schema(spec.tzdb_col_idx).type_width) != elem_w) return false;
-        std::vector<uint8_t> h_vals(static_cast<size_t>(total_rows * elem_w), 0u); uint64_t row_off = 0ULL;
-        for (size_t i = 0u; i < rg_ids.size(); ++i) {
-            const uint32_t rg = rg_ids[i], cnt = tz.row_count(rg);
-            if (cnt == 0u) continue;
-            std::vector<uint64_t> rg_valid(static_cast<size_t>(BitmaskWordCount(cnt)), ~0ULL);
-            if (!tz.DecodeFixedRgCpu(spec.tzdb_col_idx, rg, &h_vals[static_cast<size_t>(row_off * elem_w)], &rg_valid[0], err, false, true)) {
-                return false;
-            }
-            const bool all_valid = (tz.chunk(spec.tzdb_col_idx, rg).validity_mode == TZDB_VAL_ALL_VALID);
-            CopySipValidityBits(all_valid ? nullptr : &rg_valid[0], cnt, row_off, h_valid, any_null); row_off += cnt;
-        }
-        col_out = AllocateDeviceColumn(spec.logical_type, spec.dtype, total_rows, 0ULL, any_null, device_id); col_out.has_nulls = any_null;
-        col_out.data.CopyFromHost(&h_vals[0], total_rows * elem_w);
-        if (any_null) col_out.valid_bits.CopyFromHost(&h_valid[0], valid_words * sizeof(uint64_t));
-        return true;
-    }
-    std::vector<uint32_t> h_offs(1u, 0u), h_lens; std::vector<uint8_t> h_bytes;
-    h_offs.reserve(static_cast<size_t>(total_rows) + 1u); h_lens.reserve(static_cast<size_t>(total_rows)); uint64_t row_off = 0ULL, byte_off = 0ULL;
-    for (size_t i = 0u; i < rg_ids.size(); ++i) {
-        const uint32_t rg = rg_ids[i], cnt = tz.row_count(rg);
-        if (cnt == 0u) continue;
-        std::vector<uint32_t> rg_offs; std::vector<uint8_t> rg_bytes; std::vector<uint64_t> rg_valid;
-        if (!tz.DecodeVarcharRgCpu(spec.tzdb_col_idx, rg, rg_offs, rg_bytes, rg_valid, err, false, true) ||
-            rg_offs.size() < static_cast<size_t>(cnt) + 1u ||
-            byte_off + rg_bytes.size() > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) { return false; }
-        const uint32_t base_b = static_cast<uint32_t>(byte_off);
-        for (uint32_t r = 0u; r < cnt; ++r) { h_lens.push_back(rg_offs[r + 1u] - rg_offs[r]); h_offs.push_back(base_b + rg_offs[r + 1u]); }
-        if (!rg_bytes.empty()) { h_bytes.insert(h_bytes.end(), rg_bytes.begin(), rg_bytes.end()); byte_off += rg_bytes.size(); }
-        CopySipValidityBits(rg_valid.empty() ? nullptr : &rg_valid[0], cnt, row_off, h_valid, any_null); row_off += cnt;
-    }
-    col_out = AllocateDeviceColumn(spec.logical_type, TENZZA_DTYPE_VARCHAR, total_rows, byte_off, any_null, device_id);
-    col_out.has_nulls = any_null; col_out.byte_count = byte_off;
-    if (byte_off > 0ULL) col_out.data.CopyFromHost(&h_bytes[0], byte_off);
-    col_out.offsets.CopyFromHost(&h_offs[0], (total_rows + 1ULL) * sizeof(uint32_t));
-    col_out.lengths.CopyFromHost(&h_lens[0], total_rows * sizeof(uint32_t));
-    if (any_null) col_out.valid_bits.CopyFromHost(&h_valid[0], valid_words * sizeof(uint64_t));
-    return true;
+TzdbGpuColSpec ToGpuColSpec(const SipTzdbColSpec &s) {
+    return TzdbGpuColSpec(StorageIndex(s.is_row_id ? 0u : s.tzdb_col_idx), s.tzdb_col_idx, s.logical_type, s.dtype, s.is_varchar, s.is_row_id);
 }
 void ApplyGpuFilterCompactSip(ExecRuntimeState &state, DeviceTable &tbl, const vector<unique_ptr<Expression>> &preds) {
     ScopedJoinActivePlanGuard flt_plan(state, nullptr);
@@ -212,156 +124,6 @@ void ApplyGpuFilterCompactSip(ExecRuntimeState &state, DeviceTable &tbl, const v
     tbl.has_filter_bitmask = true; tbl.filter_bitmask = PackBoolColumnToBitmaskOnGpu(pred_col, state.device_id);
     tbl.has_filter_surviving_count = false; tbl.filter_surviving_count = 0ULL; tbl.filter_surviving_row_ids.Reset();
     EnsureCompactedOnGpu(tbl, state.device_id);
-}
-struct ScanFilterSubplanSig {
-    const void *table_identity; bool is_tzdb; std::vector<std::string> canonical_preds; std::vector<int64_t> out_phys_cols;
-    std::vector<LogicalType> out_types;
-    ScanFilterSubplanSig() : table_identity(nullptr), is_tzdb(false) {}
-};
-bool CanonicalizeFilterExpr(unique_ptr<Expression> &expr_ptr, const std::unordered_map<uint64_t, int64_t> &bind_to_phys,
-                            const std::vector<int64_t> &slot_to_phys) {
-    if (!expr_ptr || expr_ptr->IsVolatile()) return false;
-    const ExpressionClass cls = expr_ptr->GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
-        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
-        if (cr.depth != 0) return false;
-        auto it = bind_to_phys.find(PackSipBindingKey(cr.binding));
-        if (it == bind_to_phys.end() || it->second < 0LL) return false;
-        expr_ptr = make_uniq<BoundReferenceExpression>(cr.return_type, static_cast<idx_t>(it->second));
-        return true;
-    }
-    if (cls == ExpressionClass::BOUND_REF) {
-        const BoundReferenceExpression &br = expr_ptr->Cast<BoundReferenceExpression>();
-        if (br.index >= slot_to_phys.size() || slot_to_phys[br.index] < 0LL) return false;
-        expr_ptr = make_uniq<BoundReferenceExpression>(br.return_type, static_cast<idx_t>(slot_to_phys[br.index]));
-        return true;
-    }
-    if (cls == ExpressionClass::BOUND_SUBQUERY || cls == ExpressionClass::BOUND_LAMBDA ||
-        cls == ExpressionClass::BOUND_LAMBDA_REF || cls == ExpressionClass::BOUND_PARAMETER) { return false; }
-    bool ok = true;
-    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
-        if (ok && !CanonicalizeFilterExpr(child, bind_to_phys, slot_to_phys)) ok = false;
-    });
-    return ok;
-}
-bool ExtractScanFilterSubplanSig(ExecRuntimeState &state, const ExecNode &root, ScanFilterSubplanSig &sig) {
-    sig = ScanFilterSubplanSig();
-    if (NodeSubtreeContainsErrorFunc(root)) return false;
-    std::vector<const ExecNode *> filters; const ExecNode *cur = &root;
-    while (cur != nullptr && cur->kind == ExecNodeKind::FILTER && filters.size() < 2u && cur->children.size() == 1u && cur->children[0]) {
-        filters.push_back(cur); cur = cur->children[0].get();
-    }
-    if (!cur || cur->kind != ExecNodeKind::SEQ_SCAN || !cur->bind_data || !cur->table_function.projection_pushdown) return false;
-    const ExecNode &scan = *cur; std::shared_ptr<TzdbTableHandle> tz = ResolveTzdbForScanNode(state, scan);
-    if (tz) {
-        sig.table_identity = tz.get(); sig.is_tzdb = true;
-    } else if (IsTableFunctionName(scan.table_function, "seq_scan")) {
-        TableScanBindData &bind = scan.bind_data->Cast<TableScanBindData>();
-        if (!bind.table.IsDuckTable()) return false;
-        sig.table_identity = &bind.table.Cast<DuckTableEntry>(); sig.is_tzdb = false;
-    } else { return false; }
-    auto resolve_phys = [&](idx_t rel_col, int64_t &phys_out) -> bool {
-        if (rel_col >= scan.column_ids.size()) return false;
-        const ColumnIndex &ci = scan.column_ids[rel_col];
-        if (!ci.GetChildIndexes().empty()) return false;
-        if (ci.IsRowIdColumn()) { phys_out = 1000000000LL; return true; }
-        if (ci.IsEmptyColumn() || ci.IsVirtualColumn()) return false;
-        phys_out = static_cast<int64_t>(ci.GetPrimaryIndex());
-        return true;
-    };
-    if (scan.table_filters) {
-        for (const auto &entry : scan.table_filters->filters) {
-            if (!entry.second) continue;
-            int64_t phys = -1LL;
-            if (!resolve_phys(entry.first, phys)) return false;
-            LogicalType ftype = LogicalType::BIGINT;
-            if (entry.first < scan.scan_returned_types.size()) {
-                ftype = scan.scan_returned_types[entry.first];
-            } else if (sig.is_tzdb && phys >= 0LL && static_cast<uint32_t>(phys) < tz->num_cols()) {
-                ftype = tz->duckdb_types()[static_cast<size_t>(phys)];
-            } else { return false; }
-            unique_ptr<Expression> ref = make_uniq<BoundReferenceExpression>(ftype, static_cast<idx_t>(phys));
-            unique_ptr<Expression> fe = entry.second->ToExpression(*ref);
-            if (!fe || fe->IsVolatile()) return false;
-            sig.canonical_preds.push_back("TF:" + ftype.ToString() + ":" + fe->ToString());
-        }
-    }
-    const bool use_proj = !scan.projection_ids.empty(); const size_t n_scan_out = scan.output_bindings.size();
-    if (n_scan_out == 0u || scan.output_types.size() != n_scan_out) return false;
-    std::vector<int64_t> cur_slot_phys(n_scan_out, -1LL); std::vector<LogicalType> cur_slot_types(n_scan_out, LogicalType::INVALID);
-    std::unordered_map<uint64_t, int64_t> cur_bind_phys;
-    for (size_t i = 0u; i < n_scan_out; ++i) {
-        const idx_t rel = use_proj ? scan.projection_ids[i] : static_cast<idx_t>(i); int64_t phys = -1LL;
-        if (!resolve_phys(rel, phys)) return false;
-        cur_slot_phys[i] = phys; cur_slot_types[i] = scan.output_types[i]; cur_bind_phys[PackSipBindingKey(scan.output_bindings[i])] = phys;
-    }
-    for (size_t i = 0u; i < scan.expressions.size(); ++i) {
-        if (!scan.expressions[i]) continue;
-        unique_ptr<Expression> cp = scan.expressions[i]->Copy();
-        if (!CanonicalizeFilterExpr(cp, cur_bind_phys, cur_slot_phys)) return false;
-        sig.canonical_preds.push_back("SE:" + cp->return_type.ToString() + ":" + cp->ToString());
-    }
-    for (size_t f = filters.size(); f > 0u; --f) {
-        const ExecNode &flt = *filters[f - 1u];
-        for (size_t i = 0u; i < flt.expressions.size(); ++i) {
-            if (!flt.expressions[i]) continue;
-            unique_ptr<Expression> cp = flt.expressions[i]->Copy();
-            if (!CanonicalizeFilterExpr(cp, cur_bind_phys, cur_slot_phys)) return false;
-            sig.canonical_preds.push_back("FE:" + cp->return_type.ToString() + ":" + cp->ToString());
-        }
-        if (!flt.projection_map.empty()) {
-            const size_t m = flt.projection_map.size();
-            if (flt.output_bindings.size() != m || flt.output_types.size() != m) return false;
-            std::vector<int64_t> nsp(m, -1LL); std::vector<LogicalType> nst(m, LogicalType::INVALID); std::unordered_map<uint64_t, int64_t> nbp;
-            for (size_t i = 0u; i < m; ++i) {
-                const idx_t src = flt.projection_map[i];
-                if (src >= cur_slot_phys.size()) return false;
-                nsp[i] = cur_slot_phys[src]; nst[i] = cur_slot_types[src]; nbp[PackSipBindingKey(flt.output_bindings[i])] = nsp[i];
-            }
-            cur_slot_phys = std::move(nsp); cur_slot_types = std::move(nst); cur_bind_phys = std::move(nbp);
-        } else {
-            if (flt.output_bindings.size() != cur_slot_phys.size()) return false;
-            std::unordered_map<uint64_t, int64_t> nbp;
-            for (size_t i = 0u; i < flt.output_bindings.size(); ++i) nbp[PackSipBindingKey(flt.output_bindings[i])] = cur_slot_phys[i];
-            cur_bind_phys = std::move(nbp);
-        }
-    }
-    std::sort(sig.canonical_preds.begin(), sig.canonical_preds.end());
-    sig.out_phys_cols = std::move(cur_slot_phys); sig.out_types = std::move(cur_slot_types);
-    return true;
-}
-bool MapSubsetCols(const ScanFilterSubplanSig &sup, const ScanFilterSubplanSig &sub, std::vector<size_t> &map_out) {
-    map_out.clear(); map_out.reserve(sub.out_phys_cols.size());
-    for (size_t j = 0u; j < sub.out_phys_cols.size(); ++j) {
-        size_t found = sup.out_phys_cols.size();
-        for (size_t i = 0u; i < sup.out_phys_cols.size(); ++i) {
-            if (sup.out_phys_cols[i] == sub.out_phys_cols[j] && sup.out_types[i] == sub.out_types[j]) { found = i; break; }
-        }
-        if (found == sup.out_phys_cols.size()) return false;
-        map_out.push_back(found);
-    }
-    return true;
-}
-uint32_t EstimateSipReductionScore(const ExecNode *n) {
-    uint32_t score = 0u; const ExecNode *cur = n;
-    for (size_t depth = 0u; cur != nullptr && depth < 16u; ++depth) {
-        if (cur->kind == ExecNodeKind::PROJECTION) { cur = (cur->children.size() == 1u) ? cur->children[0].get() : nullptr; continue; }
-        if (cur->kind == ExecNodeKind::FILTER) {
-            score += 2u + static_cast<uint32_t>(cur->expressions.size()); cur = (cur->children.size() == 1u) ? cur->children[0].get() : nullptr;
-            continue;
-        }
-        if (cur->kind == ExecNodeKind::AGGREGATE || cur->kind == ExecNodeKind::DISTINCT ||
-            cur->kind == ExecNodeKind::LIMIT || cur->kind == ExecNodeKind::TOP_N) { return score + 4u; }
-        if (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
-            if (cur->table_filters != nullptr && !cur->table_filters->filters.empty()) {
-                score += 2u + static_cast<uint32_t>(cur->table_filters->filters.size());
-            }
-            if (!cur->expressions.empty()) score += 2u + static_cast<uint32_t>(cur->expressions.size());
-            return score;
-        }
-        return score + 1u;
-    }
-    return score;
 }
 void RecordPrunedAllTzdbRgs(const SipProbeTzdbPlan *active_tz) {
     if (active_tz == nullptr) return;
@@ -545,7 +307,7 @@ bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &p
     batch_raw.columns.reserve(plan.batch_cols.size());
     for (size_t c = 0u; c < plan.batch_cols.size(); ++c) {
         DeviceColumn col;
-        if (!LoadSipTzdbColumnRgsToGpu(*plan.tz, plan.batch_cols[c], surviving_rgs, total_rows, state.device_id, col)) return false;
+        if (!LoadTzdbColumnRgsToGpu(*plan.tz, ToGpuColSpec(plan.batch_cols[c]), surviving_rgs, total_rows, state.device_id, col)) return false;
         batch_raw.columns.push_back(std::move(col));
     }
     AddStorageRgLoaded(static_cast<int64_t>(surviving_rgs.size())); state.RecordKernelLaunch(1ULL); const ExecNode &scan_node = *plan.scan_node;
@@ -585,54 +347,22 @@ bool TryPruneTzdbProbeWithBuildBounds(ExecRuntimeState &state, const SipProbeTzd
                                       const std::vector<SipBuildKeyBounds> &key_bounds, DeviceTable &probe_out, bool &all_pruned_out) {
     all_pruned_out = false;
     if (!active_tz.valid || !active_tz.tz || active_tz.tz->rg_count() < 1u) return false;
-    struct TzdbKeyRangeCheck {
-        uint32_t tzdb_col_idx; LogicalType col_type; bool is_ndf; SipBuildKeyBounds bounds;
-    };
-    std::vector<TzdbKeyRangeCheck> sip_rg_checks;
+    std::vector<ast_analysis::SipKeyRangeCheck> checks;
     for (size_t e = 0u; e < probe_key_exprs.size(); ++e) {
-        if (!probe_key_exprs[e] || (!key_bounds[e].has_bounds && !key_bounds[e].has_null)) continue;
-        if (probe_key_exprs[e]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) continue;
-        const BoundColumnRefExpression &cr = probe_key_exprs[e]->Cast<BoundColumnRefExpression>();
-        if (cr.depth != 0) continue;
+        if (!probe_key_exprs[e] || (!key_bounds[e].has_bounds && !key_bounds[e].has_null) ||
+            probe_key_exprs[e]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) continue;
+        const auto &cr = probe_key_exprs[e]->Cast<BoundColumnRefExpression>(); if (cr.depth != 0) continue;
         const uint64_t pk = PackSipBindingKey(cr.binding); auto it = active_tz.root_bind_to_tzdb_col.find(pk);
         if (it == active_tz.root_bind_to_tzdb_col.end()) continue;
-        TzdbKeyRangeCheck chk; chk.tzdb_col_idx = it->second; chk.col_type = active_tz.root_bind_to_type.at(pk);
-        chk.is_ndf = (is_ndf_flags[e] != 0u); chk.bounds = key_bounds[e]; sip_rg_checks.push_back(std::move(chk));
+        ast_analysis::SipKeyRangeCheck chk; chk.tzdb_col_idx = it->second; chk.col_type = active_tz.root_bind_to_type.at(pk);
+        chk.is_ndf = (is_ndf_flags[e] != 0u); chk.has_bounds = key_bounds[e].has_bounds; chk.has_null = key_bounds[e].has_null;
+        chk.min_val = key_bounds[e].min_val; chk.max_val = key_bounds[e].max_val; checks.push_back(std::move(chk));
     }
-    if (sip_rg_checks.empty()) return false;
-    const uint32_t total_rgs = active_tz.tz->rg_count(); std::vector<uint32_t> surviving_rgs; surviving_rgs.reserve(total_rgs);
-    uint32_t pruned_rgs = 0u;
-    for (uint32_t rg = 0u; rg < total_rgs; ++rg) {
-        if (active_tz.tz->row_count(rg) == 0u) { ++pruned_rgs; continue; }
-        bool keep = true;
-        if (active_tz.scan_node->table_filters) {
-            for (const auto &entry : active_tz.scan_node->table_filters->filters) {
-                if (!entry.second) continue;
-                const SipTzdbColSpec &sp = active_tz.batch_cols[active_tz.rel_to_batch_slot.at(entry.first)];
-                if (sp.is_row_id) continue;
-                if (!RowGroupPruner::EvalTableFilterOnTzdbChunk(
-                        *entry.second, active_tz.tz->col_schema(sp.tzdb_col_idx),
-                        active_tz.tz->chunk(sp.tzdb_col_idx, rg), sp.logical_type)) {
-                    keep = false;
-                    break;
-                }
-            }
-        }
-        for (size_t k = 0u; keep && k < sip_rg_checks.size(); ++k) {
-            const TzdbKeyRangeCheck &chk = sip_rg_checks[k]; const TzdbColSchema &sc = active_tz.tz->col_schema(chk.tzdb_col_idx);
-            const TzdbChunkDesc &cd = active_tz.tz->chunk(chk.tzdb_col_idx, rg);
-            if (chk.is_ndf) {
-                if (chk.bounds.has_null && cd.zone_map.null_count > 0ULL) continue;
-                if (!chk.bounds.has_bounds) { keep = false; break; }
-            } else if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.zone_map.null_count >= cd.row_count) { keep = false; break; }
-            if (chk.bounds.has_bounds && (!RowGroupPruner::EvalTzdbComparisonValue(sc, cd, ExpressionType::COMPARE_GREATERTHANOREQUALTO,
-                                                          chk.bounds.min_val, chk.col_type) ||
-                 !RowGroupPruner::EvalTzdbComparisonValue(sc, cd, ExpressionType::COMPARE_LESSTHANOREQUALTO, chk.bounds.max_val, chk.col_type))) {
-                keep = false; break;
-            }
-        }
-        if (keep) surviving_rgs.push_back(rg); else ++pruned_rgs;
-    }
+    if (checks.empty()) return false;
+    std::vector<TzdbGpuColSpec> gspecs; gspecs.reserve(active_tz.batch_cols.size());
+    for (size_t i = 0u; i < active_tz.batch_cols.size(); ++i) gspecs.push_back(ToGpuColSpec(active_tz.batch_cols[i]));
+    const uint32_t total_rgs = active_tz.tz->rg_count(); std::vector<uint32_t> surviving_rgs; uint32_t pruned_rgs = 0u;
+    ast_analysis::PruneTzdbRgsWithBuildRanges(*active_tz.tz, *active_tz.scan_node, gspecs, active_tz.rel_to_batch_slot, checks, surviving_rgs, pruned_rgs);
     if (pruned_rgs == 0u) return false;
     SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(active_tz.tz->transport_kind()));
     AddStorageRgPruned(static_cast<int64_t>(pruned_rgs));
@@ -643,58 +373,42 @@ bool TryPruneTzdbProbeWithBuildBounds(ExecRuntimeState &state, const SipProbeTzd
            LoadPrunedTzdbProbeTable(state, active_tz, surviving_rgs, probe_out);
 }
 bool CanDirectCoreProbeFilterMask(const ExecNode &node, size_t probe_side, const std::string &forced_variant) {
-    if (node.join_conditions.empty() || node.join_predicate != nullptr || node.join_type == JoinType::MARK) return false;
-    if (node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI) {
-        if (probe_side != 1u) return false;
-    } else if (node.join_type != JoinType::INNER && probe_side != 0u) { return false; }
-    if (!forced_variant.empty()) {
-        int32_t hint = TENZZA_JOIN_VARIANT_AUTO;
-        if (TryParseForcedJoinVariant(forced_variant, hint) && !IsCoreJoinVariant(hint)) return false;
-    }
-    for (size_t k = 0u; k < node.join_conditions.size(); ++k) {
-        const ExecJoinCondSpec &cond = node.join_conditions[k];
-        if (!cond.left || !cond.right || cond.left->return_type != cond.right->return_type ||
-            (cond.comparison != ExpressionType::COMPARE_EQUAL && cond.comparison != ExpressionType::COMPARE_NOT_DISTINCT_FROM)) { return false; }
-        const ExpressionClass pcls = ((probe_side == 0u) ? *cond.left : *cond.right).GetExpressionClass();
-        if (pcls != ExpressionClass::BOUND_COLUMN_REF && pcls != ExpressionClass::BOUND_REF && pcls != ExpressionClass::BOUND_CONSTANT) {
-            return false;
-        }
-    }
-    return true;
+    bool forced_non_core = false;
+    if (!forced_variant.empty()) { int32_t hint = TENZZA_JOIN_VARIANT_AUTO; forced_non_core = TryParseForcedJoinVariant(forced_variant, hint) && !IsCoreJoinVariant(hint); }
+    return ast_analysis::CanDirectCoreProbeFilterMask(node, probe_side, forced_non_core);
 }
 bool AreScanFilterSubplansIdentical(ExecRuntimeState &state, const ExecNode &lhs_node, const ExecNode &rhs_node) {
-    ScanFilterSubplanSig sl, sr;
-    if (!ExtractScanFilterSubplanSig(state, lhs_node, sl) || !ExtractScanFilterSubplanSig(state, rhs_node, sr) ||
+    ast_analysis::ScanFilterSubplanSig sl, sr;
+    if (!ast_analysis::ExtractScanFilterSubplanSig(state.exec_ctx.client, lhs_node, sl) ||
+        !ast_analysis::ExtractScanFilterSubplanSig(state.exec_ctx.client, rhs_node, sr) ||
         sl.table_identity == nullptr || sl.table_identity != sr.table_identity ||
-        sl.is_tzdb != sr.is_tzdb || sl.canonical_preds != sr.canonical_preds) { return false; }
-    std::vector<size_t> m;
-    return MapSubsetCols(sl, sr, m) || MapSubsetCols(sr, sl, m);
+        sl.is_tzdb != sr.is_tzdb || sl.canonical_preds != sr.canonical_preds) return false;
+    std::vector<size_t> m; return ast_analysis::MapSubsetCols(sl, sr, m) || ast_analysis::MapSubsetCols(sr, sl, m);
 }
 bool TryExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &lhs_node,
                                        const ExecNode &rhs_node, DeviceTable &lhs_out, DeviceTable &rhs_out) {
-    ScanFilterSubplanSig sl, sr;
-    if (!ExtractScanFilterSubplanSig(state, lhs_node, sl) || !ExtractScanFilterSubplanSig(state, rhs_node, sr) ||
+    ast_analysis::ScanFilterSubplanSig sl, sr;
+    if (!ast_analysis::ExtractScanFilterSubplanSig(state.exec_ctx.client, lhs_node, sl) ||
+        !ast_analysis::ExtractScanFilterSubplanSig(state.exec_ctx.client, rhs_node, sr) ||
         sl.table_identity == nullptr || sl.table_identity != sr.table_identity ||
-        sl.is_tzdb != sr.is_tzdb || sl.canonical_preds != sr.canonical_preds) { return false; }
+        sl.is_tzdb != sr.is_tzdb || sl.canonical_preds != sr.canonical_preds) return false;
     std::vector<size_t> sub_map; bool lhs_is_super = false;
-    if (MapSubsetCols(sl, sr, sub_map)) lhs_is_super = true; else if (!MapSubsetCols(sr, sl, sub_map)) return false;
+    if (ast_analysis::MapSubsetCols(sl, sr, sub_map)) lhs_is_super = true;
+    else if (!ast_analysis::MapSubsetCols(sr, sl, sub_map)) return false;
     auto derive = [&](const DeviceTable &sup_tbl, const ExecNode &sub_node) -> DeviceTable {
         DeviceTable sub_tbl; sub_tbl.row_count = sup_tbl.row_count; sub_tbl.device_id = sup_tbl.device_id;
         sub_tbl.bindings = sub_node.output_bindings; sub_tbl.columns.reserve(sub_map.size());
         for (size_t i = 0u; i < sub_map.size(); ++i) sub_tbl.columns.push_back(ShareColumn(sup_tbl.columns[sub_map[i]]));
-        ShareFilterBitmaskMeta(sup_tbl, sub_tbl);
-        return sub_tbl;
+        ShareFilterBitmaskMeta(sup_tbl, sub_tbl); return sub_tbl;
     };
     if (lhs_is_super) {
         lhs_out = ExecuteJoinChildNode(state, lhs_node); EnsureHostTableUploadedToGpu(state, lhs_out);
-        if (lhs_out.columns.size() != sl.out_phys_cols.size()) {
-            rhs_out = ExecuteJoinChildNode(state, rhs_node); EnsureHostTableUploadedToGpu(state, rhs_out);
-        } else { rhs_out = derive(lhs_out, rhs_node); }
+        if (lhs_out.columns.size() != sl.out_phys_cols.size()) { rhs_out = ExecuteJoinChildNode(state, rhs_node); EnsureHostTableUploadedToGpu(state, rhs_out); }
+        else rhs_out = derive(lhs_out, rhs_node);
     } else {
         rhs_out = ExecuteJoinChildNode(state, rhs_node); EnsureHostTableUploadedToGpu(state, rhs_out);
-        if (rhs_out.columns.size() != sr.out_phys_cols.size()) {
-            lhs_out = ExecuteJoinChildNode(state, lhs_node); EnsureHostTableUploadedToGpu(state, lhs_out);
-        } else { lhs_out = derive(rhs_out, lhs_node); }
+        if (rhs_out.columns.size() != sr.out_phys_cols.size()) { lhs_out = ExecuteJoinChildNode(state, lhs_node); EnsureHostTableUploadedToGpu(state, lhs_out); }
+        else lhs_out = derive(rhs_out, lhs_node);
     }
     return true;
 }
@@ -705,17 +419,7 @@ bool TryExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &
 
 namespace join_sink_detail {
 std::shared_ptr<TzdbTableHandle> ResolveTzdbForScanNode(ExecRuntimeState &state, const ExecNode &scan_node) {
-    if (scan_node.kind != ExecNodeKind::SEQ_SCAN || !scan_node.bind_data) return std::shared_ptr<TzdbTableHandle>();
-    std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan_node.bind_data.get());
-    if (tz) return tz;
-    if (IsTableFunctionName(scan_node.table_function, "seq_scan")) {
-        TableScanBindData &bind = scan_node.bind_data->Cast<TableScanBindData>();
-        if (bind.table.IsDuckTable()) {
-            DuckTableEntry &dt = bind.table.Cast<DuckTableEntry>();
-            if (IsTableCleanForGpuResidentCache(state.exec_ctx.client, dt)) return FindTzdbForDuckTable(state.exec_ctx.client, dt);
-        }
-    }
-    return std::shared_ptr<TzdbTableHandle>();
+    return ast_analysis::ResolveTzdbHandleForScan(state.exec_ctx.client, scan_node);
 }
 bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt, DeviceTable &out_table) {
     if (IsJoinTier1Base(state, &node.phys_plan)) return false;
@@ -745,8 +449,8 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
     if (node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI) {
         probe_side = 1u; build_side = 0u;
     } else if (node.join_type == JoinType::INNER && (!node.phys_plan.cost_selected || node.phys_plan.aqe_fallback.allow_side_swap)) {
-        const uint32_t red0 = EstimateSipReductionScore(node.children[0].get());
-        const uint32_t red1 = EstimateSipReductionScore(node.children[1].get());
+        const uint32_t red0 = ast_analysis::EstimateSipReductionScore(node.children[0].get());
+        const uint32_t red1 = ast_analysis::EstimateSipReductionScore(node.children[1].get());
         const uint64_t e0 = node.children[0]->has_estimated_cardinality ? node.children[0]->estimated_cardinality : 0ULL;
         const uint64_t e1 = node.children[1]->has_estimated_cardinality ? node.children[1]->estimated_cardinality : 0ULL; bool swap_to_p1 = false;
         if (has_tz1 && !has_tz0) {
