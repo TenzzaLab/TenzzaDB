@@ -877,7 +877,7 @@ DeviceTable GpuJoinProbeOp::ExecuteJoinNode(ExecRuntimeState &state, const ExecN
         DeviceTable sq_out;
         if (TryExecuteScalarSubqueryJoinRhs(state, node, sq_out)) return sq_out;
     }
-    if (!IsJoinTier1Base(state, &node.phys_plan)) {
+    {
         DeviceTable rid_out;
         if (TryExecuteRowIdPointLookupJoin(state, node, &base_opts, rid_out)) return rid_out;
     }
