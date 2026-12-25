@@ -200,39 +200,20 @@ bool IsTenzzaProfileEnabled(ClientContext &context) {
            BooleanValue::Get(value);
 }
 
-bool IsTenzzaSpecializationsDisabledEnv() {
-    const char *raw = std::getenv("TENZZA_DISABLE_SPECIALIZATIONS");
-    if (raw == nullptr || raw[0] == '\0') {
-        return false;
-    }
-    if (raw[0] == '1' && raw[1] == '\0') {
-        return true;
-    }
-    const string lowered = StringUtil::Lower(string(raw));
-    return lowered == "true" || lowered == "yes" || lowered == "on";
+ExecutionTier ResolveTenzzaEnvExecutionTier() {
+    return ResolveEnvExecutionTier();
 }
 
-bool IsTenzzaSpecializationsDisabled(const ClientContext &client) {
-    if (IsTenzzaSpecializationsDisabledEnv()) {
-        return true;
-    }
-    Value value;
-    if (const_cast<ClientContext &>(client).TryGetCurrentSetting(
-            "tenzza_disable_specializations", value) &&
-        !value.IsNull() && BooleanValue::Get(value)) {
-        return true;
-    }
-    if (IsNativeDisableSpecializationsThreadActive()) {
-        return true;
-    }
-    if (client.registered_state) {
+ExecutionTier ResolveTenzzaExecutionTier(const ClientContext &client) {
+    bool caller_or_tls_tier1 = IsNativeTier1BaseThreadActive();
+    if (!caller_or_tls_tier1 && client.registered_state) {
         auto hook_state =
             client.registered_state->Get<TenzzaClientContextState>("tenzza_optimizer_hook");
-        if (hook_state && hook_state->IsCallerDisableSpecializationsActive()) {
-            return true;
+        if (hook_state && hook_state->IsCallerTier1BaseActive()) {
+            caller_or_tls_tier1 = true;
         }
     }
-    return false;
+    return ResolveClientExecutionTier(client, caller_or_tls_tier1);
 }
 
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {

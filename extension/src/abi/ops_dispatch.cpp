@@ -8,7 +8,6 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "planner/fragment_tpch_ops.hpp"
-#include "tenzza_execution_mode.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -671,7 +670,7 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
         MakeDesc("join.partitioned_zeromat",
                  LogicalOpClass::HASH_JOIN,
                  "hash_join_partitioned_zeromat",
-                 KernelTierKind::FUSED_AOT, 80, false, false,
+                 KernelTierKind::FUSED_AOT, 80, false, true,
                  PredJoinJ3RadixPartitioned, CostJoinPartitionedZeroMat,
                  "Partitioned hash join fused into zero-mat grouped/ungrouped agg sink (M5)"));
 
@@ -1118,24 +1117,6 @@ int32_t TryDispatchSortMultiKeyExprFiltered(
     const uint64_t *d_filter_bitmask_or_null, uint32_t *d_out_row_ids,
     uint64_t *h_out_count, int32_t device_id) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
-    // M5 Routing Hook D: for bounded Top-N (plan.has_limit != 0 && plan.limit_k > 0), try
-    // `tenzza_sort_tiny_alu_topn` FIRST when specializations are enabled and no other sort
-    // variant is forced; fall back seamlessly to `tenzza_sort_multi_key_expr_filtered` on
-    // TENZZA_SORT_ERR_UNSUPPORTED.
-    const bool spec_disabled =
-        IsTenzzaSpecializationsDisabledEnv() || IsNativeDisableSpecializationsThreadActive();
-    const char *force_env = std::getenv("TENZZA_FORCE_VARIANT");
-    const bool force_other = (force_env != nullptr && force_env[0] != '\0' &&
-                              std::strcmp(force_env, "sort.tiny_alu_topn") != 0);
-    if (!spec_disabled && !force_other && plan.has_limit != 0u && plan.limit_k > 0ULL &&
-        api.HasSortTinyAluTopN()) {
-        const int32_t tiny_rc = api.sort_tiny_alu_topn(
-            &input_table, &plan, key_expr_progs_or_null, d_filter_bitmask_or_null, d_out_row_ids,
-            h_out_count, device_id);
-        if (tiny_rc != TENZZA_SORT_ERR_UNSUPPORTED) {
-            return tiny_rc;
-        }
-    }
     if (!api.HasSortMultiKeyExprFiltered()) {
         return TENZZA_SORT_ERR_UNSUPPORTED;
     }

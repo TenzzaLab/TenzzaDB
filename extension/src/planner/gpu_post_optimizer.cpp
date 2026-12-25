@@ -401,7 +401,7 @@ void RunGpuPostOptimizerWithTelemetryForDevice(ClientContext &context,
                                                int32_t device_id,
                                                GpuPostOptStats *stats_out,
                                                PlanningTelemetry *telemetry_out,
-                                               bool disable_specializations) {
+                                               ExecutionTier execution_tier) {
     GpuPostOptStats local_stats;
     if (!plan || IsPostOptDisabledByEnv()) {
         if (stats_out != nullptr) {
@@ -430,7 +430,8 @@ void RunGpuPostOptimizerWithTelemetryForDevice(ClientContext &context,
     }
 
     if (telemetry_out != nullptr) {
-        telemetry_out->execution_tier = ResolveExecutionTier(context, disable_specializations);
+        telemetry_out->execution_tier =
+            ResolveExecutionTier(context, execution_tier == ExecutionTier::Tier1Base);
     }
     pm.Run(context, plan, telemetry_out);
 
@@ -452,43 +453,127 @@ void RunGpuPostOptimizerWithTelemetry(ClientContext &context,
                                       unique_ptr<LogicalOperator> &plan,
                                       GpuPostOptStats *stats_out,
                                       PlanningTelemetry *telemetry_out,
-                                      bool disable_specializations) {
+                                      ExecutionTier execution_tier) {
     RunGpuPostOptimizerWithTelemetryForDevice(context, plan, 0, stats_out, telemetry_out,
-                                              disable_specializations);
+                                              execution_tier);
 }
 
 void RunGpuPostOptimizer(ClientContext &context,
                          unique_ptr<LogicalOperator> &plan,
                          int32_t device_id,
                          GpuPostOptStats *stats_out) {
-    RunGpuPostOptimizerWithTelemetryForDevice(context, plan, device_id, stats_out, nullptr, false);
+    RunGpuPostOptimizerWithTelemetryForDevice(context, plan, device_id, stats_out, nullptr,
+                                              ExecutionTier::Tier2Spec);
 }
 
-void RunExecTreePostOptimizer(ExecNode &root,
-                              int32_t device_id,
-                              GpuPostOptStats *stats_out,
-                              bool disable_specializations,
-                              const std::string &forced_variant) {
+bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
+                                           ExecNode &root,
+                                           int32_t device_id,
+                                           ExecutionTier execution_tier,
+                                           const std::string &forced_variant,
+                                           const std::vector<std::string> &disabled_rules,
+                                           GpuPostOptStats *stats_out,
+                                           PlanningTelemetry *telemetry_out,
+                                           std::string *error_out) {
     GpuPostOptStats local_stats;
     if (IsPostOptDisabledByEnv()) {
         if (stats_out != nullptr) {
             *stats_out = local_stats;
         }
-        return;
+        return true;
     }
 
-    const bool eff_disable_spec = disable_specializations ||
-                                  IsTenzzaSpecializationsDisabledEnv() ||
-                                  IsNativeDisableSpecializationsThreadActive();
+    bool eff_tier1 = (execution_tier == ExecutionTier::Tier1Base) ||
+                     (ResolveEnvExecutionTier() == ExecutionTier::Tier1Base) ||
+                     IsNativeTier1BaseThreadActive();
+    const ExecutionTier eff_tier =
+        (context != nullptr)
+            ? ResolveClientExecutionTier(*context, eff_tier1)
+            : (eff_tier1 ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec);
 
     PhysicalSelectorInput sel_in;
+    sel_in.client_ctx = context;
     sel_in.device_id = device_id;
-    sel_in.execution_tier =
-        eff_disable_spec ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec;
+    sel_in.execution_tier = eff_tier;
     sel_in.forced_variant = forced_variant;
+    sel_in.disabled_rules =
+        (!disabled_rules.empty() || context == nullptr)
+            ? disabled_rules
+            : GetCanonicalDisabledRules(*context);
+    sel_in.verify_plan_invariants =
+        (context != nullptr) && IsVerifyPlanInvariantsEnabled(*context);
+    sel_in.stats_feedback_sink = GetDefaultRuntimeStatsSink();
 
     PhysicalPlanSelectionReport report;
-    (void)PhysicalPlanSelector::Select(root, sel_in, report);
+    const bool ok = PhysicalPlanSelector::Select(root, sel_in, report);
+
+    if (report.skip_gpu_over_vram) {
+        struct PrecheckRefiner {
+            static bool HasSelectiveDescendant(const ExecNode &n, int depth) {
+                if (depth > 32) return false;
+                if (n.kind == ExecNodeKind::FILTER || n.kind == ExecNodeKind::AGGREGATE ||
+                    n.kind == ExecNodeKind::DISTINCT || n.kind == ExecNodeKind::LIMIT ||
+                    n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::DELIM_JOIN ||
+                    n.kind == ExecNodeKind::DELIM_GET || n.kind == ExecNodeKind::MATERIALIZED_CTE ||
+                    n.kind == ExecNodeKind::CTE_REF) {
+                    return true;
+                }
+                if ((n.kind == ExecNodeKind::SEQ_SCAN ||
+                     n.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) &&
+                    (!n.expressions.empty() ||
+                     (n.table_filters && !n.table_filters->filters.empty()))) {
+                    return true;
+                }
+                for (size_t i = 0u; i < n.children.size(); ++i) {
+                    if (n.children[i] && HasSelectiveDescendant(*n.children[i], depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            static bool Refine(ExecNode &n, bool under_limit, int depth) {
+                if (depth > 48) return false;
+                const bool next_lim =
+                    under_limit ||
+                    ((n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N) &&
+                     n.has_limit && n.limit_val >= 0);
+                bool child_skip = false;
+                for (size_t i = 0u; i < n.children.size(); ++i) {
+                    if (n.children[i] && Refine(*n.children[i], next_lim, depth + 1)) {
+                        child_skip = true;
+                    }
+                }
+                if (n.phys_plan.skip_gpu_over_vram && !child_skip) {
+                    bool reduced = (n.kind == ExecNodeKind::ORDER_BY && under_limit);
+                    for (size_t i = 0u; !reduced && i < n.children.size(); ++i) {
+                        if (n.children[i] && HasSelectiveDescendant(*n.children[i], 0)) {
+                            reduced = true;
+                        }
+                    }
+                    if (reduced) {
+                        n.phys_plan.skip_gpu_over_vram = false;
+                    }
+                }
+                return n.phys_plan.skip_gpu_over_vram || child_skip;
+            }
+        };
+        if (!PrecheckRefiner::Refine(root, false, 0)) {
+            root.phys_plan.skip_gpu_over_vram = false;
+            report.skip_gpu_over_vram = false;
+            report.telemetry.vram_precheck_skipped = false;
+            if (report.host_fallback_reason == "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET") {
+                report.host_fallback_reason.clear();
+            }
+            if (report.telemetry.host_fallback_reason == "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET") {
+                report.telemetry.host_fallback_reason.clear();
+            }
+            auto &reasons = report.telemetry.host_fallback_reasons;
+            reasons.erase(
+                std::remove(reasons.begin(), reasons.end(),
+                            std::string("VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET")),
+                reasons.end());
+        }
+    }
 
     local_stats.star_zeromat_marked = report.star_zeromat_marked;
     local_stats.sip_pushdowns_marked = report.sip_blooms_selected;
@@ -500,6 +585,55 @@ void RunExecTreePostOptimizer(ExecNode &root,
     if (stats_out != nullptr) {
         *stats_out = local_stats;
     }
+    if (telemetry_out != nullptr) {
+        telemetry_out->planning_us += report.telemetry.planning_us;
+        telemetry_out->stats_prop_us = report.telemetry.stats_prop_us;
+        telemetry_out->physical_rules_us = report.telemetry.physical_rules_us;
+        telemetry_out->selectors_us = report.telemetry.selectors_us;
+        telemetry_out->execution_tier = report.effective_tier;
+        if (telemetry_out->disabled_rules.empty() && !sel_in.disabled_rules.empty()) {
+            telemetry_out->disabled_rules = FormatCanonicalDisabledRules(sel_in.disabled_rules);
+        }
+        for (size_t i = 0u; i < report.telemetry.fired_rules.size(); ++i) {
+            const std::string &r = report.telemetry.fired_rules[i];
+            if (!r.empty() &&
+                std::find(telemetry_out->fired_rules.begin(),
+                          telemetry_out->fired_rules.end(), r) ==
+                    telemetry_out->fired_rules.end()) {
+                telemetry_out->fired_rules.push_back(r);
+            }
+        }
+        telemetry_out->stages = report.telemetry.stages;
+        telemetry_out->vram_precheck_skipped = report.telemetry.vram_precheck_skipped;
+        telemetry_out->vram_precheck_us = report.telemetry.vram_precheck_us;
+        if (!report.telemetry.host_fallback_reason.empty()) {
+            telemetry_out->host_fallback_reason = report.telemetry.host_fallback_reason;
+        }
+        for (size_t i = 0u; i < report.telemetry.host_fallback_reasons.size(); ++i) {
+            const std::string &hr = report.telemetry.host_fallback_reasons[i];
+            if (!hr.empty() &&
+                std::find(telemetry_out->host_fallback_reasons.begin(),
+                          telemetry_out->host_fallback_reasons.end(), hr) ==
+                    telemetry_out->host_fallback_reasons.end()) {
+                telemetry_out->host_fallback_reasons.push_back(hr);
+            }
+        }
+    }
+    if (!ok && error_out != nullptr) {
+        *error_out = report.error;
+    }
+    return ok;
+}
+
+void RunExecTreePostOptimizer(ExecNode &root,
+                              int32_t device_id,
+                              GpuPostOptStats *stats_out,
+                              ExecutionTier execution_tier,
+                              const std::string &forced_variant) {
+    std::vector<std::string> empty_disabled;
+    (void)RunExecTreePostOptimizerWithTelemetry(nullptr, root, device_id, execution_tier,
+                                                forced_variant, empty_disabled, stats_out,
+                                                nullptr, nullptr);
 }
 
 } // namespace tenzza

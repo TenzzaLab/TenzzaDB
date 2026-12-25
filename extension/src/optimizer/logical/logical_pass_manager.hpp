@@ -90,14 +90,14 @@ void RunGpuPostOptimizerWithTelemetry(ClientContext &context,
                                       unique_ptr<LogicalOperator> &plan,
                                       GpuPostOptStats *stats_out = nullptr,
                                       PlanningTelemetry *telemetry_out = nullptr,
-                                      bool disable_specializations = false);
+                                      ExecutionTier execution_tier = ExecutionTier::Tier2Spec);
 
 void RunGpuPostOptimizerWithTelemetryForDevice(ClientContext &context,
                                                unique_ptr<LogicalOperator> &plan,
                                                int32_t device_id,
                                                GpuPostOptStats *stats_out = nullptr,
                                                PlanningTelemetry *telemetry_out = nullptr,
-                                               bool disable_specializations = false);
+                                               ExecutionTier execution_tier = ExecutionTier::Tier2Spec);
 
 } // namespace tenzza
 } // namespace duckdb

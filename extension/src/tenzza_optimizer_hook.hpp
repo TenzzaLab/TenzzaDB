@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "common/telemetry_and_profile.hpp"
 #include "tenzza_execution_mode.hpp"
 #include "tenzza_support.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
@@ -11,9 +12,13 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace duckdb {
 namespace tenzza {
+
+struct FragmentPlan;
 
 struct TenzzaHookSnapshot {
     idx_t captured_plans = 0;
@@ -197,12 +202,20 @@ public:
     void BeginInternalPlanning();
     void EndInternalPlanning();
     bool IsInternalPlanningActive();
-    void SetCallerDisableSpecializations(bool disable) {
-        caller_disable_specializations.store(disable, std::memory_order_release);
+    void SetCallerTier1Base(bool tier1_base) {
+        caller_tier1_base_.store(tier1_base, std::memory_order_release);
     }
-    bool IsCallerDisableSpecializationsActive() const {
-        return caller_disable_specializations.load(std::memory_order_acquire);
+    bool IsCallerTier1BaseActive() const {
+        return caller_tier1_base_.load(std::memory_order_acquire);
     }
+    void RecordPlanningTelemetry(const FragmentPlan *plan_key, const PlanningTelemetry &telemetry);
+    bool TryGetPlanningTelemetry(const FragmentPlan *plan_key, PlanningTelemetry &out);
+    void AppendRuntimeAqeTelemetry(const std::vector<AqeTriggerRecord> &triggers,
+                                   const std::string &host_fallback_reason);
+    void GetLastRuntimeAqeTelemetry(std::vector<AqeTriggerRecord> &triggers_out,
+                                    std::vector<std::string> &fallback_reasons_out);
+    void RecordCompiledPolicy(ExecutionTier tier, std::string disabled_rules);
+    bool TryGetCompiledPolicy(ExecutionTier &tier_out, std::string &disabled_rules_out);
     shared_ptr<TenzzaStorageStatsState> GetOrCreateStorageStatsState() {
         lock_guard<mutex> guard(state_lock);
         if (!storage_stats_state) {
@@ -249,7 +262,15 @@ private:
     bool pending_reject_duckdb_fallback = false;
     TenzzaSemanticFilterCapture pending_semantic_filters;
     idx_t internal_planning_depth = 0;
-    std::atomic<bool> caller_disable_specializations{false};
+    std::atomic<bool> caller_tier1_base_{false};
+    bool has_compiled_policy_ = false;
+    ExecutionTier compiled_execution_tier_ = ExecutionTier::Tier2Spec;
+    std::string compiled_disabled_rules_;
+    std::vector<std::pair<const FragmentPlan *, PlanningTelemetry>> plan_telemetry_ring_;
+    PlanningTelemetry last_planning_telemetry_;
+    bool has_last_planning_telemetry_ = false;
+    std::vector<AqeTriggerRecord> last_runtime_aqe_triggers_;
+    std::vector<std::string> last_runtime_fallback_reasons_;
     shared_ptr<TenzzaStorageStatsState> storage_stats_state;
     string last_profile_json;
     string last_profile_text;

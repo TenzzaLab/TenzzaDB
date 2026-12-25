@@ -133,7 +133,7 @@ inline RuntimeExprDispatchPlan ResolveRuntimeExprDispatchPlan(
         if (fv == "expr.tiny_alu" || fv == "expr.e5_jit") {
             throw NotImplementedException(
                 "INELIGIBLE_FORCED_VARIANT: " + fv +
-                " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)");
+                " (disabled under Tier1Base)");
         }
         dp.set_tier1_expr_flag = true;
         return dp;

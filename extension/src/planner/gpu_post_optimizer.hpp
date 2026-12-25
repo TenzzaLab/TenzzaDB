@@ -7,10 +7,13 @@
 // Strict -std=c++11.
 #pragma once
 
+#include "common/config_flags.hpp"
+#include "common/telemetry_and_profile.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 
@@ -60,8 +63,20 @@ void RunGpuPostOptimizer(ClientContext &context,
 void RunExecTreePostOptimizer(ExecNode &root,
                               int32_t device_id,
                               GpuPostOptStats *stats_out = nullptr,
-                              bool disable_specializations = false,
+                              ExecutionTier execution_tier = ExecutionTier::Tier2Spec,
                               const std::string &forced_variant = std::string());
+
+// Runs PhysicalPlanSelector::Select over `root` honoring ClientContext, ExecutionTier,
+// forced_variant, and canonical disabled_rules, merging physical telemetry into `telemetry_out`.
+bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
+                                           ExecNode &root,
+                                           int32_t device_id,
+                                           ExecutionTier execution_tier,
+                                           const std::string &forced_variant,
+                                           const std::vector<std::string> &disabled_rules,
+                                           GpuPostOptStats *stats_out = nullptr,
+                                           PlanningTelemetry *telemetry_out = nullptr,
+                                           std::string *error_out = nullptr);
 
 } // namespace tenzza
 } // namespace duckdb

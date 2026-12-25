@@ -31,9 +31,16 @@
 #include "executor/temporal_eval_extended.hpp"
 #include "planner/regexp_literal.hpp"
 #include "executor/morsel_executor.hpp"
+#include "executor/operators/agg_sink.hpp"
+#include "executor/operators/cte_delim_sink.hpp"
+#include "executor/operators/join_sink_probe.hpp"
+#include "executor/operators/scan_source.hpp"
+#include "executor/operators/window_sort_setop_sink.hpp"
+#include "executor/pipeline_executor.hpp"
 #include "executor/result_emit.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_post_optimizer.hpp"
+#include "planner/pipeline_builder/pipeline_builder.hpp"
 #include "abi/primitives_loader.hpp"
 #include "tenzza_execution_mode.hpp"
 #include "tenzza_optimizer_hook.hpp"
@@ -261,6 +268,71 @@ shared_ptr<ColumnDataCollection> CloneColumnDataCollection(ClientContext &contex
     return dst;
 }
 
+bool ValidateColumnIdsCollation(const LogicalGet &get, const vector<ColumnIndex> &column_ids,
+                                std::string &fail_reason) {
+    for (size_t i = 0u; i < column_ids.size(); ++i) {
+        const ColumnIndex &ci = column_ids[i];
+        if (!ci.IsVirtualColumn() && ci.GetPrimaryIndex() < get.returned_types.size()) {
+            if (!ValidateSupportedTypeAndCollation(get.returned_types[ci.GetPrimaryIndex()],
+                                                   fail_reason)) {
+                return false;
+            }
+        } else if (ci.IsVirtualColumn()) {
+            auto vit = get.virtual_columns.find(ci.GetPrimaryIndex());
+            if (vit != get.virtual_columns.end() &&
+                !ValidateSupportedTypeAndCollation(vit->second.type, fail_reason)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool LowerOrderSpecs(const vector<BoundOrderByNode> &src_orders, vector<ExecOrderSpec> &dst_orders,
+                     std::string &fail_reason) {
+    dst_orders.reserve(src_orders.size());
+    for (size_t i = 0u; i < src_orders.size(); ++i) {
+        if (!src_orders[i].expression ||
+            !ValidateExprCollation(*src_orders[i].expression, fail_reason)) {
+            return false;
+        }
+        ExecOrderSpec spec;
+        spec.type = src_orders[i].type;
+        spec.null_order = src_orders[i].null_order;
+        spec.expression = src_orders[i].expression->Copy();
+        dst_orders.push_back(std::move(spec));
+    }
+    return true;
+}
+
+void AttachScalarSubqueryRhsMeta(const LogicalOperator &op, ExecNode &node) {
+    ScalarSubqueryJoinRhsDesc sq_join;
+    if (MatchScalarSubqueryJoinRhs(op, sq_join)) {
+        node.has_scalar_subquery_rhs = true;
+        node.scalar_subquery_child_idx = sq_join.scalar_child_idx;
+    }
+}
+
+shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOperator &op,
+                                        std::string &fail_reason);
+
+shared_ptr<ExecNode> FinishLowerChildren(ClientContext &context, const LogicalOperator &op,
+                                         shared_ptr<ExecNode> node, size_t expected_children,
+                                         const char *count_err, std::string &fail_reason) {
+    if (expected_children != std::numeric_limits<size_t>::max() &&
+        op.children.size() != expected_children) {
+        fail_reason = count_err;
+        return nullptr;
+    }
+    node->children.reserve(op.children.size());
+    for (size_t i = 0u; i < op.children.size(); ++i) {
+        shared_ptr<ExecNode> ch = LowerNodeRecursive(context, *op.children[i], fail_reason);
+        if (!ch) return nullptr;
+        node->children.push_back(std::move(ch));
+    }
+    return node;
+}
+
 shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOperator &op,
                                            std::string &fail_reason) {
     LogicalOperator &mut_op = const_cast<LogicalOperator &>(op);
@@ -310,28 +382,12 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->projection_ids = get.projection_ids;
             node->scan_returned_types = get.returned_types;
             if (!ValidateSupportedTypesAndCollation(node->direct_storage.output_types,
-                                                    fail_reason)) {
+                                                    fail_reason) ||
+                !ValidateColumnIdsCollation(get, node->column_ids, fail_reason)) {
                 return nullptr;
             }
-            for (size_t ci_idx = 0; ci_idx < node->column_ids.size(); ++ci_idx) {
-                const ColumnIndex &ci = node->column_ids[ci_idx];
-                if (!ci.IsVirtualColumn() && ci.GetPrimaryIndex() < get.returned_types.size()) {
-                    if (!ValidateSupportedTypeAndCollation(get.returned_types[ci.GetPrimaryIndex()],
-                                                           fail_reason)) {
-                        return nullptr;
-                    }
-                } else if (ci.IsVirtualColumn()) {
-                    auto vit = get.virtual_columns.find(ci.GetPrimaryIndex());
-                    if (vit != get.virtual_columns.end() &&
-                        !ValidateSupportedTypeAndCollation(vit->second.type, fail_reason)) {
-                        return nullptr;
-                    }
-                }
-            }
             for (const auto &tf_entry : get.table_filters.filters) {
-                if (!tf_entry.second) {
-                    continue;
-                }
+                if (!tf_entry.second) continue;
                 if (tf_entry.first >= get.returned_types.size()) {
                     fail_reason = "Direct storage table filter column index out of bounds";
                     return nullptr;
@@ -377,32 +433,12 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
         node->projection_ids = get.projection_ids;
         node->scan_returned_types = get.returned_types;
 
-        // Validate binary collation and supported GPU column types across all columns that
-        // ExecuteScanNode will actually scan and upload:
-        // - If the table function lacks projection_pushdown, ExecuteScanNode uploads all
-        //   scan_returned_types columns before projecting column_ids.
-        // - If projection_pushdown is enabled, validate only the referenced column_ids
-        //   (projected and filter-only columns), leaving unreferenced wide-table columns alone.
         if (!node->table_function.projection_pushdown) {
             if (!ValidateSupportedTypesAndCollation(node->scan_returned_types, fail_reason)) {
                 return nullptr;
             }
-        } else {
-            for (size_t ci_idx = 0; ci_idx < node->column_ids.size(); ++ci_idx) {
-                const ColumnIndex &ci = node->column_ids[ci_idx];
-                if (!ci.IsVirtualColumn() && ci.GetPrimaryIndex() < get.returned_types.size()) {
-                    if (!ValidateSupportedTypeAndCollation(get.returned_types[ci.GetPrimaryIndex()],
-                                                           fail_reason)) {
-                        return nullptr;
-                    }
-                } else if (ci.IsVirtualColumn()) {
-                    auto vit = get.virtual_columns.find(ci.GetPrimaryIndex());
-                    if (vit != get.virtual_columns.end() &&
-                        !ValidateSupportedTypeAndCollation(vit->second.type, fail_reason)) {
-                        return nullptr;
-                    }
-                }
-            }
+        } else if (!ValidateColumnIdsCollation(get, node->column_ids, fail_reason)) {
+            return nullptr;
         }
 
         if (!get.table_filters.filters.empty()) {
@@ -513,29 +549,18 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             }
             node->expression_rows.push_back(std::move(row_copy));
         }
-        for (size_t i = 0; i < op.children.size(); ++i) {
-            shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[i], fail_reason);
-            if (!child) {
-                return nullptr;
-            }
-            node->children.push_back(std::move(child));
-        }
-        return node;
+        return FinishLowerChildren(context, op, std::move(node),
+                                   std::numeric_limits<size_t>::max(), "", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_FILTER: {
         const LogicalFilter &flt = op.Cast<LogicalFilter>();
-        if (op.children.size() != 1) {
-            fail_reason = "LogicalFilter must have exactly 1 child";
-            return nullptr;
-        }
+        if (op.children.size() != 1) { fail_reason = "LogicalFilter must have exactly 1 child"; return nullptr; }
         node->kind = ExecNodeKind::FILTER;
         node->projection_map = flt.projection_map;
         node->expressions.reserve(flt.expressions.size());
         for (size_t i = 0; i < flt.expressions.size(); ++i) {
-            if (!ValidateExprCollation(*flt.expressions[i], fail_reason)) {
-                return nullptr;
-            }
+            if (!ValidateExprCollation(*flt.expressions[i], fail_reason)) return nullptr;
             node->expressions.push_back(flt.expressions[i]->Copy());
         }
         WindowQualifyTopKMatch qualify_match;
@@ -548,9 +573,7 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->qualify_strict_lt = qualify_match.strict_lt;
         }
         shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
+        if (!child) return nullptr;
         if (child->kind == ExecNodeKind::DIRECT_STORAGE_SCAN && !node->expressions.empty()) {
             PushFilterExpressionsToDirectStorageScan(*child, node->expressions);
         }
@@ -560,17 +583,12 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
 
     case LogicalOperatorType::LOGICAL_PROJECTION: {
         const LogicalProjection &proj = op.Cast<LogicalProjection>();
-        if (op.children.size() != 1) {
-            fail_reason = "LogicalProjection must have exactly 1 child";
-            return nullptr;
-        }
+        if (op.children.size() != 1) { fail_reason = "LogicalProjection must have exactly 1 child"; return nullptr; }
         node->kind = ExecNodeKind::PROJECTION;
         node->table_index = proj.table_index;
         node->expressions.reserve(proj.expressions.size());
         for (size_t i = 0; i < proj.expressions.size(); ++i) {
-            if (!ValidateExprCollation(*proj.expressions[i], fail_reason)) {
-                return nullptr;
-            }
+            if (!ValidateExprCollation(*proj.expressions[i], fail_reason)) return nullptr;
             node->expressions.push_back(proj.expressions[i]->Copy());
         }
         ScalarSubqueryErrorGuardDesc sq_guard;
@@ -581,12 +599,8 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->scalar_guard_output_expr_idx = sq_guard.guard_output_expr_idx;
             node->scalar_guard_error_message = sq_guard.error_message;
         }
-        shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(child));
-        return node;
+        return FinishLowerChildren(context, op, std::move(node), 1u,
+                                   "LogicalProjection must have exactly 1 child", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
@@ -680,20 +694,13 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 two_stage.has_compressed_materialization_wrapper;
         }
 
-        shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(child));
-        return node;
+        return FinishLowerChildren(context, op, std::move(node), 1u,
+                                   "LogicalAggregate must have exactly 1 child", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_ASOF_JOIN: {
         const LogicalComparisonJoin &join = static_cast<const LogicalComparisonJoin &>(op);
-        if (op.children.size() != 2) {
-            fail_reason = "LogicalAsofJoin must have exactly 2 children";
-            return nullptr;
-        }
+        if (op.children.size() != 2) { fail_reason = "LogicalAsofJoin must have exactly 2 children"; return nullptr; }
         TenzzaJoinKind jkind = TENZZA_JOIN_INNER;
         bool flipped = false;
         if (!TryMapDuckDbJoinType(join.join_type, jkind, flipped) || flipped ||
@@ -709,16 +716,13 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 fail_reason = "ASOF JOIN residual predicate unsupported for SEMI/ANTI";
                 return nullptr;
             }
-            if (!ValidateExprCollation(*join.predicate, fail_reason)) {
-                return nullptr;
-            }
+            if (!ValidateExprCollation(*join.predicate, fail_reason)) return nullptr;
             node->join_predicate = join.predicate->Copy();
         }
         if (join.conditions.empty() || join.conditions.size() > TENZZA_JOIN_MAX_KEYS) {
             fail_reason = "ASOF JOIN key count out of [1..16] range";
             return nullptr;
         }
-
         node->kind = ExecNodeKind::ASOF_JOIN;
         node->join_type = join.join_type;
         node->left_projection_map = join.left_projection_map;
@@ -734,37 +738,22 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 return nullptr;
             }
             if (rop == TENZZA_JOIN_CMP_LT || rop == TENZZA_JOIN_CMP_LE ||
-                rop == TENZZA_JOIN_CMP_GT || rop == TENZZA_JOIN_CMP_GE) {
-                ++n_asof_ineq;
-            } else if (rop != TENZZA_JOIN_CMP_EQ) {
+                rop == TENZZA_JOIN_CMP_GT || rop == TENZZA_JOIN_CMP_GE) ++n_asof_ineq;
+            else if (rop != TENZZA_JOIN_CMP_EQ) {
                 fail_reason = "ASOF JOIN only permits equality and {<, <=, >, >=} inequality";
                 return nullptr;
             }
             if (!ValidateExprCollation(*jc.left, fail_reason) ||
-                !ValidateExprCollation(*jc.right, fail_reason)) {
-                return nullptr;
-            }
+                !ValidateExprCollation(*jc.right, fail_reason)) return nullptr;
             ExecJoinCondSpec spec;
             spec.comparison = jc.comparison;
             spec.left = jc.left->Copy();
             spec.right = jc.right->Copy();
             node->join_conditions.push_back(std::move(spec));
         }
-        if (n_asof_ineq != 1u) {
-            fail_reason = "ASOF JOIN requires exactly 1 inequality condition";
-            return nullptr;
-        }
-        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!lhs) {
-            return nullptr;
-        }
-        shared_ptr<ExecNode> rhs = LowerNodeRecursive(context, *op.children[1], fail_reason);
-        if (!rhs) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(lhs));
-        node->children.push_back(std::move(rhs));
-        return node;
+        if (n_asof_ineq != 1u) { fail_reason = "ASOF JOIN requires exactly 1 inequality condition"; return nullptr; }
+        return FinishLowerChildren(context, op, std::move(node), 2u,
+                                   "LogicalAsofJoin must have exactly 2 children", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -836,33 +825,13 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             }
         }
 
-        if (!is_delim) {
-            ScalarSubqueryJoinRhsDesc sq_join;
-            if (MatchScalarSubqueryJoinRhs(op, sq_join)) {
-                node->has_scalar_subquery_rhs = true;
-                node->scalar_subquery_child_idx = sq_join.scalar_child_idx;
-            }
-        }
-
-        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!lhs) {
-            return nullptr;
-        }
-        shared_ptr<ExecNode> rhs = LowerNodeRecursive(context, *op.children[1], fail_reason);
-        if (!rhs) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(lhs));
-        node->children.push_back(std::move(rhs));
-        return node;
+        if (!is_delim) AttachScalarSubqueryRhsMeta(op, *node);
+        return FinishLowerChildren(context, op, std::move(node), 2u,
+                                   "Comparison/Delim join must have exactly 2 children", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_ANY_JOIN: {
         const LogicalAnyJoin &ajoin = op.Cast<LogicalAnyJoin>();
-        if (op.children.size() != 2) {
-            fail_reason = "LogicalAnyJoin must have exactly 2 children";
-            return nullptr;
-        }
         TenzzaJoinKind jkind = TENZZA_JOIN_INNER;
         bool flipped = false;
         if (!TryMapDuckDbJoinType(ajoin.join_type, jkind, flipped)) {
@@ -875,115 +844,45 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
         node->right_projection_map = ajoin.right_projection_map;
         node->mark_index = ajoin.mark_index;
         if (ajoin.condition) {
-            if (!ValidateExprCollation(*ajoin.condition, fail_reason)) {
-                return nullptr;
-            }
+            if (!ValidateExprCollation(*ajoin.condition, fail_reason)) return nullptr;
             node->join_predicate = ajoin.condition->Copy();
         }
-        {
-            ScalarSubqueryJoinRhsDesc sq_join;
-            if (MatchScalarSubqueryJoinRhs(op, sq_join)) {
-                node->has_scalar_subquery_rhs = true;
-                node->scalar_subquery_child_idx = sq_join.scalar_child_idx;
-            }
-        }
-        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!lhs) {
-            return nullptr;
-        }
-        shared_ptr<ExecNode> rhs = LowerNodeRecursive(context, *op.children[1], fail_reason);
-        if (!rhs) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(lhs));
-        node->children.push_back(std::move(rhs));
-        return node;
+        AttachScalarSubqueryRhsMeta(op, *node);
+        return FinishLowerChildren(context, op, std::move(node), 2u,
+                                   "LogicalAnyJoin must have exactly 2 children", fail_reason);
     }
 
-    case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
-        if (op.children.size() != 2) {
-            fail_reason = "LogicalCrossProduct must have exactly 2 children";
-            return nullptr;
-        }
+    case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
         node->kind = ExecNodeKind::CROSS_PRODUCT;
         node->join_type = JoinType::INNER;
-        {
-            ScalarSubqueryJoinRhsDesc sq_join;
-            if (MatchScalarSubqueryJoinRhs(op, sq_join)) {
-                node->has_scalar_subquery_rhs = true;
-                node->scalar_subquery_child_idx = sq_join.scalar_child_idx;
-            }
-        }
-        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!lhs) {
-            return nullptr;
-        }
-        shared_ptr<ExecNode> rhs = LowerNodeRecursive(context, *op.children[1], fail_reason);
-        if (!rhs) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(lhs));
-        node->children.push_back(std::move(rhs));
-        return node;
-    }
+        AttachScalarSubqueryRhsMeta(op, *node);
+        return FinishLowerChildren(context, op, std::move(node), 2u,
+                                   "LogicalCrossProduct must have exactly 2 children", fail_reason);
 
-    case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN: {
-        if (op.children.size() != 2) {
-            fail_reason = "LogicalPositionalJoin must have exactly 2 children";
-            return nullptr;
-        }
+    case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
         node->kind = ExecNodeKind::CROSS_PRODUCT;
         node->join_type = JoinType::OUTER;
-        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        shared_ptr<ExecNode> rhs =
-            lhs ? LowerNodeRecursive(context, *op.children[1], fail_reason) : nullptr;
-        if (!rhs) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(lhs));
-        node->children.push_back(std::move(rhs));
-        return node;
-    }
+        return FinishLowerChildren(context, op, std::move(node), 2u,
+                                   "LogicalPositionalJoin must have exactly 2 children", fail_reason);
 
     case LogicalOperatorType::LOGICAL_DELIM_GET: {
         const LogicalDelimGet &dget = op.Cast<LogicalDelimGet>();
-        if (!ValidateSupportedTypesAndCollation(dget.chunk_types, fail_reason)) {
-            return nullptr;
-        }
+        if (!ValidateSupportedTypesAndCollation(dget.chunk_types, fail_reason)) return nullptr;
         node->kind = ExecNodeKind::DELIM_GET;
         node->table_index = dget.table_index;
         node->delim_chunk_types = dget.chunk_types;
         return node;
     }
 
-    case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE: {
-        const LogicalMaterializedCTE &cte = op.Cast<LogicalMaterializedCTE>();
-        if (op.children.size() != 2) {
-            fail_reason = "LogicalMaterializedCTE must have exactly 2 children";
-            return nullptr;
-        }
+    case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
         node->kind = ExecNodeKind::MATERIALIZED_CTE;
-        node->cte_index = cte.table_index;
-        shared_ptr<ExecNode> body = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!body) {
-            return nullptr;
-        }
-        shared_ptr<ExecNode> consumer =
-            LowerNodeRecursive(context, *op.children[1], fail_reason);
-        if (!consumer) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(body));
-        node->children.push_back(std::move(consumer));
-        return node;
-    }
+        node->cte_index = op.Cast<LogicalMaterializedCTE>().table_index;
+        return FinishLowerChildren(context, op, std::move(node), 2u,
+                                   "LogicalMaterializedCTE must have exactly 2 children", fail_reason);
 
     case LogicalOperatorType::LOGICAL_CTE_REF: {
         const LogicalCTERef &cref = op.Cast<LogicalCTERef>();
-        if (cref.is_recurring) {
-            fail_reason = "Recursive CTE_REF is unsupported on GPU";
-            return nullptr;
-        }
+        if (cref.is_recurring) { fail_reason = "Recursive CTE_REF is unsupported on GPU"; return nullptr; }
         node->kind = ExecNodeKind::CTE_REF;
         node->table_index = cref.table_index;
         node->cte_index = cref.cte_index;
@@ -992,67 +891,28 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
 
     case LogicalOperatorType::LOGICAL_ORDER_BY: {
         const LogicalOrder &ord = op.Cast<LogicalOrder>();
-        if (op.children.size() != 1) {
-            fail_reason = "LogicalOrder must have exactly 1 child";
-            return nullptr;
-        }
         node->kind = ExecNodeKind::ORDER_BY;
         node->projection_map = ord.projection_map;
-        node->orders.reserve(ord.orders.size());
-        for (size_t i = 0; i < ord.orders.size(); ++i) {
-            if (!ValidateExprCollation(*ord.orders[i].expression, fail_reason)) {
-                return nullptr;
-            }
-            ExecOrderSpec spec;
-            spec.type = ord.orders[i].type;
-            spec.null_order = ord.orders[i].null_order;
-            spec.expression = ord.orders[i].expression->Copy();
-            node->orders.push_back(std::move(spec));
-        }
-        shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(child));
-        return node;
+        if (!LowerOrderSpecs(ord.orders, node->orders, fail_reason)) return nullptr;
+        return FinishLowerChildren(context, op, std::move(node), 1u,
+                                   "LogicalOrder must have exactly 1 child", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_TOP_N: {
         const LogicalTopN &topn = op.Cast<LogicalTopN>();
-        if (op.children.size() != 1) {
-            fail_reason = "LogicalTopN must have exactly 1 child";
-            return nullptr;
-        }
         node->kind = ExecNodeKind::TOP_N;
         node->limit_val = static_cast<int64_t>(topn.limit);
         node->offset_val = static_cast<int64_t>(topn.offset);
         node->has_limit = true;
         node->has_offset = (topn.offset > 0);
-        node->orders.reserve(topn.orders.size());
-        for (size_t i = 0; i < topn.orders.size(); ++i) {
-            if (!ValidateExprCollation(*topn.orders[i].expression, fail_reason)) {
-                return nullptr;
-            }
-            ExecOrderSpec spec;
-            spec.type = topn.orders[i].type;
-            spec.null_order = topn.orders[i].null_order;
-            spec.expression = topn.orders[i].expression->Copy();
-            node->orders.push_back(std::move(spec));
-        }
-        shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(child));
-        return node;
+        if (!LowerOrderSpecs(topn.orders, node->orders, fail_reason)) return nullptr;
+        return FinishLowerChildren(context, op, std::move(node), 1u,
+                                   "LogicalTopN must have exactly 1 child", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_LIMIT: {
         const LogicalLimit &lim = op.Cast<LogicalLimit>();
-        if (op.children.size() != 1) {
-            fail_reason = "LogicalLimit must have exactly 1 child";
-            return nullptr;
-        }
+        if (op.children.size() != 1) { fail_reason = "LogicalLimit must have exactly 1 child"; return nullptr; }
         node->kind = ExecNodeKind::LIMIT;
         auto is_scalar_foldable = [](const Expression &e) -> bool {
             return e.IsFoldable() && e.IsScalar() && !e.IsVolatile() && !e.HasParameter() &&
@@ -1067,27 +927,17 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->expressions.push_back(make_uniq<BoundConstantExpression>(Value::DOUBLE(pct)));
         } else if (lim.limit_val.Type() == LimitNodeType::EXPRESSION_PERCENTAGE) {
             const Expression &pe = lim.limit_val.GetPercentageExpression();
-            if (!is_scalar_foldable(pe)) {
-                fail_reason = "Non-scalar percentage LIMIT expression is unsupported on GPU";
-                return nullptr;
-            }
+            if (!is_scalar_foldable(pe)) { fail_reason = "Non-scalar percentage LIMIT expression is unsupported on GPU"; return nullptr; }
             unique_ptr<Expression> cp = pe.Copy();
-            if (cp->return_type.id() != LogicalTypeId::DOUBLE) {
-                cp = BoundCastExpression::AddCastToType(context, std::move(cp),
-                                                        LogicalType::DOUBLE);
-            }
+            if (cp->return_type.id() != LogicalTypeId::DOUBLE)
+                cp = BoundCastExpression::AddCastToType(context, std::move(cp), LogicalType::DOUBLE);
             node->expressions.push_back(std::move(cp));
         } else if (lim.limit_val.Type() == LimitNodeType::EXPRESSION_VALUE) {
             const Expression &ve = lim.limit_val.GetValueExpression();
-            if (!is_scalar_foldable(ve)) {
-                fail_reason = "Non-scalar LIMIT expression is unsupported on GPU";
-                return nullptr;
-            }
+            if (!is_scalar_foldable(ve)) { fail_reason = "Non-scalar LIMIT expression is unsupported on GPU"; return nullptr; }
             unique_ptr<Expression> cp = ve.Copy();
-            if (cp->return_type.id() != LogicalTypeId::BIGINT) {
-                cp = BoundCastExpression::AddCastToType(context, std::move(cp),
-                                                        LogicalType::BIGINT);
-            }
+            if (cp->return_type.id() != LogicalTypeId::BIGINT)
+                cp = BoundCastExpression::AddCastToType(context, std::move(cp), LogicalType::BIGINT);
             node->expressions.push_back(std::move(cp));
         } else if (lim.limit_val.Type() != LimitNodeType::UNSET) {
             fail_reason = "Unsupported LIMIT kind on GPU";
@@ -1098,60 +948,29 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->offset_val = static_cast<int64_t>(lim.offset_val.GetConstantValue());
         } else if (lim.offset_val.Type() == LimitNodeType::EXPRESSION_VALUE) {
             const Expression &oe = lim.offset_val.GetValueExpression();
-            if (!is_scalar_foldable(oe)) {
-                fail_reason = "Non-scalar OFFSET expression is unsupported on GPU";
-                return nullptr;
-            }
-            if (node->expressions.empty()) {
-                node->expressions.push_back(nullptr);
-            }
+            if (!is_scalar_foldable(oe)) { fail_reason = "Non-scalar OFFSET expression is unsupported on GPU"; return nullptr; }
+            if (node->expressions.empty()) node->expressions.push_back(nullptr);
             node->expressions.push_back(oe.Copy());
         } else if (lim.offset_val.Type() != LimitNodeType::UNSET) {
             fail_reason = "Non-constant or percentage OFFSET is unsupported on GPU";
             return nullptr;
         }
-        shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(child));
-        return node;
+        return FinishLowerChildren(context, op, std::move(node), 1u,
+                                   "LogicalLimit must have exactly 1 child", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_DISTINCT: {
         const LogicalDistinct &dist = op.Cast<LogicalDistinct>();
-        if (op.children.size() != 1) {
-            fail_reason = "LogicalDistinct must have exactly 1 child";
-            return nullptr;
-        }
         node->kind = ExecNodeKind::DISTINCT;
-        if (dist.order_by && !dist.order_by->orders.empty()) {
-            node->orders.reserve(dist.order_by->orders.size());
-            for (size_t i = 0; i < dist.order_by->orders.size(); ++i) {
-                if (!dist.order_by->orders[i].expression ||
-                    !ValidateExprCollation(*dist.order_by->orders[i].expression, fail_reason)) {
-                    return nullptr;
-                }
-                ExecOrderSpec spec;
-                spec.type = dist.order_by->orders[i].type;
-                spec.null_order = dist.order_by->orders[i].null_order;
-                spec.expression = dist.order_by->orders[i].expression->Copy();
-                node->orders.push_back(std::move(spec));
-            }
-        }
+        if (dist.order_by && !dist.order_by->orders.empty() &&
+            !LowerOrderSpecs(dist.order_by->orders, node->orders, fail_reason)) return nullptr;
         node->expressions.reserve(dist.distinct_targets.size());
         for (size_t i = 0; i < dist.distinct_targets.size(); ++i) {
-            if (!ValidateExprCollation(*dist.distinct_targets[i], fail_reason)) {
-                return nullptr;
-            }
+            if (!ValidateExprCollation(*dist.distinct_targets[i], fail_reason)) return nullptr;
             node->expressions.push_back(dist.distinct_targets[i]->Copy());
         }
-        shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(child));
-        return node;
+        return FinishLowerChildren(context, op, std::move(node), 1u,
+                                   "LogicalDistinct must have exactly 1 child", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -1229,26 +1048,15 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->expressions.push_back(win.expressions[i]->Copy());
         }
         node->window_lowering.all_frames_supported = true;
-        shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!child) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(child));
-        return node;
+        return FinishLowerChildren(context, op, std::move(node), 1u,
+                                   "LogicalWindow must have exactly 1 child", fail_reason);
     }
 
     case LogicalOperatorType::LOGICAL_UNION:
     case LogicalOperatorType::LOGICAL_INTERSECT:
     case LogicalOperatorType::LOGICAL_EXCEPT: {
         const LogicalSetOperation &setop = op.Cast<LogicalSetOperation>();
-        if (op.children.size() != 2) {
-            fail_reason = "SetOperation must have exactly 2 children";
-            return nullptr;
-        }
-        if (setop.column_count == 0) {
-            fail_reason = "Set operations need at least one column";
-            return nullptr;
-        }
+        if (setop.column_count == 0) { fail_reason = "Set operations need at least one column"; return nullptr; }
         TenzzaSetOpKind skind = TENZZA_SETOP_UNION;
         if (!TryMapSetOpKind(op.type, setop.setop_all, skind)) {
             fail_reason = "Unsupported SetOperation kind";
@@ -1257,17 +1065,8 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
         node->kind = ExecNodeKind::SET_OP;
         node->table_index = setop.table_index;
         node->setop_all = setop.setop_all;
-        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
-        if (!lhs) {
-            return nullptr;
-        }
-        shared_ptr<ExecNode> rhs = LowerNodeRecursive(context, *op.children[1], fail_reason);
-        if (!rhs) {
-            return nullptr;
-        }
-        node->children.push_back(std::move(lhs));
-        node->children.push_back(std::move(rhs));
-        return node;
+        return FinishLowerChildren(context, op, std::move(node), 2u,
+                                   "SetOperation must have exactly 2 children", fail_reason);
     }
 
     default:
@@ -1277,27 +1076,12 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
 }
 
 int VariantPriorityRank(const std::string &vid) {
-    if (vid.compare(0, 7, "window.") == 0) {
-        return 6;
-    }
-    if (vid.compare(0, 6, "setop.") == 0) {
-        return 6;
-    }
-    if (vid.compare(0, 4, "agg.") == 0) {
-        return 5;
-    }
-    if (vid.compare(0, 5, "join.") == 0) {
-        return 4;
-    }
-    if (vid.compare(0, 5, "sort.") == 0) {
-        return 3;
-    }
-    if (vid.compare(0, 4, "str.") == 0) {
-        return 2;
-    }
-    if (vid.compare(0, 5, "expr.") == 0) {
-        return 1;
-    }
+    if (vid.compare(0, 7, "window.") == 0 || vid.compare(0, 6, "setop.") == 0) return 6;
+    if (vid.compare(0, 4, "agg.") == 0) return 5;
+    if (vid.compare(0, 5, "join.") == 0) return 4;
+    if (vid.compare(0, 5, "sort.") == 0) return 3;
+    if (vid.compare(0, 4, "str.") == 0) return 2;
+    if (vid.compare(0, 5, "expr.") == 0) return 1;
     return 0;
 }
 
@@ -1308,6 +1092,8 @@ struct ExecTreeVariantCaps {
     std::vector<JoinShape> joins;
     bool has_order_by;
     bool has_top_n;
+    bool has_tiny_alu_topn;
+    bool has_partitioned_zeromat;
     bool has_window;
     bool has_set_op;
     bool has_s2_string_op;
@@ -1324,6 +1110,8 @@ struct ExecTreeVariantCaps {
           has_grouped_agg(false),
           has_order_by(false),
           has_top_n(false),
+          has_tiny_alu_topn(false),
+          has_partitioned_zeromat(false),
           has_window(false),
           has_set_op(false),
           has_s2_string_op(false),
@@ -1350,6 +1138,57 @@ bool ExprUsesI128OrVarcharType(const Expression &expr) {
     return found;
 }
 
+bool OrdersSupportTinyAluTopN(const vector<ExecOrderSpec> &orders) {
+    if (orders.empty() || orders.size() > TENZZA_SORT_MAX_KEYS) {
+        return false;
+    }
+    for (size_t i = 0u; i < orders.size(); ++i) {
+        if (!orders[i].expression || ExprContainsErrorFunction(*orders[i].expression) ||
+            ExprUsesI128OrVarcharType(*orders[i].expression)) {
+            return false;
+        }
+        const auto ct = ResolveColumnType(orders[i].expression->return_type);
+        if (ct.dtype > TENZZA_DTYPE_BOOL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AggOverEquiJoinForZeroMat(const ExecNode &agg) {
+    if (agg.kind != ExecNodeKind::AGGREGATE || agg.children.size() != 1u || !agg.children[0] ||
+        agg.has_extended_aggs || agg.has_grouping_sets || agg.has_agg_filters ||
+        agg.groups.size() > TENZZA_AGG_MAX_KEYS || agg.expressions.empty() ||
+        agg.expressions.size() > TENZZA_AGG_MAX_AGGS) {
+        return false;
+    }
+    const ExecNode *cur = agg.children[0].get();
+    for (size_t p = 0u; p < 16u && cur && cur->kind == ExecNodeKind::PROJECTION &&
+                        cur->children.size() == 1u && cur->children[0]; ++p) {
+        cur = cur->children[0].get();
+    }
+    if (cur && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
+        cur->children[0] && !cur->has_qualify_topk) {
+        cur = cur->children[0].get();
+        for (size_t p = 0u; p < 16u && cur && cur->kind == ExecNodeKind::PROJECTION &&
+                            cur->children.size() == 1u && cur->children[0]; ++p) {
+            cur = cur->children[0].get();
+        }
+    }
+    if (!cur || cur->kind != ExecNodeKind::COMPARISON_JOIN || cur->join_predicate ||
+        cur->join_conditions.empty()) {
+        return false;
+    }
+    for (size_t i = 0u; i < cur->join_conditions.size(); ++i) {
+        const ExpressionType cmp = cur->join_conditions[i].comparison;
+        if (cmp == ExpressionType::COMPARE_EQUAL ||
+            cmp == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void InspectExprForVariantCaps(const Expression &expr, ExprLoweringSite site,
                                ExecTreeVariantCaps &caps) {
     const ExpressionClass cls = expr.GetExpressionClass();
@@ -1360,8 +1199,8 @@ void InspectExprForVariantCaps(const Expression &expr, ExprLoweringSite site,
 
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
-        if (lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase") {
+        const std::string lname = CanonicalFuncName(fn);
+        if (lname == "lower" || lname == "upper") {
             caps.has_unicode_case = true;
         } else if (lname == "regexp_matches" || lname == "regexp_full_match" ||
                    lname == "regexp_extract" || lname == "regexp_replace") {
@@ -1397,8 +1236,8 @@ void InspectExprForVariantCaps(const Expression &expr, ExprLoweringSite site,
     // Expressions evaluated recursively on GPU (e.g. SUBSTRING, DECIMAL rescaling, CASE, etc.).
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-        const std::string lname = StringUtil::Lower(fn.function.name);
-        if (lname == "substring" || lname == "substr" || lname == "~~" || lname == "!~~" ||
+        const std::string lname = CanonicalFuncName(fn);
+        if (lname == "substring" || lname == "~~" || lname == "!~~" ||
             lname == "~~*" || lname == "!~~*" || lname == "like_escape" ||
             lname == "not_like_escape" || lname == "ilike_escape" ||
             lname == "not_ilike_escape" || lname == "prefix" ||
@@ -1436,6 +1275,9 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
         }
         break;
     case ExecNodeKind::AGGREGATE:
+        if (AggOverEquiJoinForZeroMat(node)) {
+            caps.has_partitioned_zeromat = true;
+        }
         if (node.has_grouping_sets) {
             for (size_t s = 0; s < node.grouping_sets.size(); ++s) {
                 if (node.grouping_sets[s].empty()) {
@@ -1547,10 +1389,27 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
         break;
     case ExecNodeKind::TOP_N:
         caps.has_top_n = true;
+        if (node.has_limit && node.limit_val > 0LL && OrdersSupportTinyAluTopN(node.orders)) {
+            caps.has_tiny_alu_topn = true;
+        }
         for (size_t i = 0; i < node.orders.size(); ++i) {
             if (node.orders[i].expression) {
                 InspectExprForVariantCaps(*node.orders[i].expression,
                                           ExprLoweringSite::PROJECTION, caps);
+            }
+        }
+        break;
+    case ExecNodeKind::LIMIT:
+        if (node.has_limit && node.limit_val > 0LL && node.children.size() == 1u &&
+            node.children[0]) {
+            const ExecNode *cur = node.children[0].get();
+            for (size_t p = 0u; p < 4u && cur && cur->kind == ExecNodeKind::PROJECTION &&
+                                cur->children.size() == 1u && cur->children[0]; ++p) {
+                cur = cur->children[0].get();
+            }
+            if (cur && cur->kind == ExecNodeKind::ORDER_BY &&
+                OrdersSupportTinyAluTopN(cur->orders)) {
+                caps.has_tiny_alu_topn = true;
             }
         }
         break;
@@ -1739,190 +1598,129 @@ bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state,
 }
 
 // ============================================================================
-// Tree Dispatcher & Public Entrypoints
+// Thin Operator Forwarder & Whole-DAG GpuPipelineExecutor Cutover
 // ============================================================================
 
-static const char *ExecNodeKindName(ExecNodeKind kind) {
-    switch (kind) {
-    case ExecNodeKind::SEQ_SCAN: return "SEQ_SCAN";
-    case ExecNodeKind::DIRECT_STORAGE_SCAN: return "DIRECT_STORAGE_SCAN";
-    case ExecNodeKind::CHUNK_GET: return "CHUNK_GET";
-    case ExecNodeKind::DUMMY_SCAN: return "DUMMY_SCAN";
-    case ExecNodeKind::EMPTY_RESULT: return "EMPTY_RESULT";
-    case ExecNodeKind::EXPRESSION_GET: return "EXPRESSION_GET";
-    case ExecNodeKind::FILTER: return "FILTER";
-    case ExecNodeKind::PROJECTION: return "PROJECTION";
-    case ExecNodeKind::AGGREGATE: return "AGGREGATE";
-    case ExecNodeKind::COMPARISON_JOIN: return "COMPARISON_JOIN";
-    case ExecNodeKind::ANY_JOIN: return "ANY_JOIN";
-    case ExecNodeKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
-    case ExecNodeKind::DELIM_JOIN: return "DELIM_JOIN";
-    case ExecNodeKind::DELIM_GET: return "DELIM_GET";
-    case ExecNodeKind::MATERIALIZED_CTE: return "MATERIALIZED_CTE";
-    case ExecNodeKind::CTE_REF: return "CTE_REF";
-    case ExecNodeKind::ORDER_BY: return "ORDER_BY";
-    case ExecNodeKind::TOP_N: return "TOP_N";
-    case ExecNodeKind::LIMIT: return "LIMIT";
-    case ExecNodeKind::DISTINCT: return "DISTINCT";
-    case ExecNodeKind::WINDOW: return "WINDOW";
-    case ExecNodeKind::SET_OP: return "SET_OP";
-    case ExecNodeKind::ASOF_JOIN: return "ASOF_JOIN";
-    default: return "UNKNOWN";
+static bool TreeHasScalarSubqueryErrorGuard(const ExecNode &node, int depth = 0) {
+    if (depth > 128) return false;
+    if (node.is_scalar_subquery_error_guard) return true;
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i] && TreeHasScalarSubqueryErrorGuard(*node.children[i], depth + 1)) {
+            return true;
+        }
     }
+    return false;
 }
 
-struct ScopedFusionBoundary {
-    ExecRuntimeState &state;
-    GpuFusionBoundaryKind saved;
-    ScopedFusionBoundary(ExecRuntimeState &st, const ExecNode &n)
-        : state(st), saved(st.active_fusion_boundary) {
-        state.active_fusion_boundary = (st.disable_specializations || !st.forced_variant.empty())
-                                           ? GpuFusionBoundaryKind::FUSION_NONE
-                                           : n.opt_fusion_boundary;
+static bool NeedsProfiledFastStageCallback(const ExecNode &root) {
+    const ExecNode *cur = &root;
+    for (int d = 0; d < 2 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
+                    cur->children.size() == 1u && cur->children[0]; ++d) {
+        cur = cur->children[0].get();
     }
-    ~ScopedFusionBoundary() { state.active_fusion_boundary = saved; }
-};
+    if (cur == nullptr || cur->kind != ExecNodeKind::AGGREGATE) return false;
+    if (cur->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar ||
+        cur->phys_plan.shape_encoding_policy == "zeromat_shape" ||
+        (!cur->children.empty() && cur->children[0] &&
+         cur->children[0]->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar)) {
+        return true;
+    }
+    if (cur->children.size() != 1u || !cur->children[0]) return false;
+    const ExecNode *ch = cur->children[0].get();
+    for (int d = 0; d < 8 && ch != nullptr; ++d) {
+        if (ch->kind == ExecNodeKind::SEQ_SCAN || ch->kind == ExecNodeKind::DIRECT_STORAGE_SCAN ||
+            ch->kind == ExecNodeKind::CHUNK_GET || ch->kind == ExecNodeKind::DUMMY_SCAN ||
+            ch->kind == ExecNodeKind::EXPRESSION_GET) {
+            return true;
+        }
+        if ((ch->kind == ExecNodeKind::FILTER || ch->kind == ExecNodeKind::PROJECTION) &&
+            ch->children.size() == 1u && ch->children[0]) {
+            ch = ch->children[0].get();
+            continue;
+        }
+        break;
+    }
+    return false;
+}
 
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
+    static const char *const kNodeNames[] = {
+        "SEQ_SCAN", "DIRECT_STORAGE_SCAN", "CHUNK_GET", "DUMMY_SCAN", "EMPTY_RESULT",
+        "FILTER", "PROJECTION", "AGGREGATE", "COMPARISON_JOIN", "ANY_JOIN", "CROSS_PRODUCT",
+        "DELIM_JOIN", "DELIM_GET", "MATERIALIZED_CTE", "CTE_REF", "ORDER_BY", "TOP_N",
+        "LIMIT", "DISTINCT", "WINDOW", "SET_OP", "EXPRESSION_GET", "ASOF_JOIN"};
     CheckQueryCancelled(state.exec_ctx.client);
-    ScopedFusionBoundary fusion_scope(state, node);
+    const GpuFusionBoundaryKind saved_fb = state.active_fusion_boundary;
+    const PhysicalNodePlan *saved_plan = state.active_node_plan;
+    struct ScopeRestore {
+        ExecRuntimeState &st; GpuFusionBoundaryKind fb; const PhysicalNodePlan *pl;
+        ~ScopeRestore() { st.active_fusion_boundary = fb; st.active_node_plan = pl; }
+    } scope_guard{state, saved_fb, saved_plan};
+    state.active_fusion_boundary =
+        (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base || !state.forced_variant.empty())
+            ? GpuFusionBoundaryKind::FUSION_NONE : node.opt_fusion_boundary;
+    const size_t kidx = static_cast<size_t>(node.kind);
     ScopedGpuProfileNode prof_node(
-        state.profiler, ExecNodeKindName(node.kind),
+        state.profiler, (kidx < sizeof(kNodeNames) / sizeof(kNodeNames[0])) ? kNodeNames[kidx] : "UNKNOWN",
         node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
-
-    const DagSubtreeBinding *dag_binding =
+    auto vis_rows = [](const DeviceTable &t) -> uint64_t {
+        return (t.has_filter_bitmask && t.has_filter_surviving_count) ? t.filter_surviving_count : t.row_count;
+    };
+    const DagSubtreeBinding *dag_b =
         (state.dag_cte_cache != nullptr && state.dag_cte_cache->Summary().shared_groups > 0u)
-            ? state.dag_cte_cache->FindBinding(node)
-            : nullptr;
-    if (dag_binding != nullptr) {
-        DeviceTable cached_res;
-        if (state.dag_cte_cache->TryFetchShared(*dag_binding, node, cached_res)) {
-            if (cached_res.bindings.size() != node.output_bindings.size() ||
-                cached_res.bindings != node.output_bindings) {
-                cached_res.bindings = node.output_bindings;
-            }
-            const uint64_t logical_out =
-                (cached_res.has_filter_bitmask && cached_res.has_filter_surviving_count)
-                    ? cached_res.filter_surviving_count
-                    : cached_res.row_count;
-            prof_node.SetRowsOut(logical_out);
-            return cached_res;
+            ? state.dag_cte_cache->FindBinding(node) : nullptr;
+    if (dag_b != nullptr) {
+        DeviceTable hit;
+        bool ok = state.dag_cte_cache->TryFetchShared(*dag_b, node, hit);
+        if (!ok && (dag_b->is_rollup_consumer || dag_b->superset_template != nullptr)) {
+            ok = dag_b->is_rollup_consumer
+                     ? TryExecuteRollupAggFromCachedProducer(state, node, *dag_b, *state.dag_cte_cache, hit)
+                     : TryExecuteSubsumedAggSuperset(state, node, *dag_b, *state.dag_cte_cache, hit);
         }
-        if (dag_binding->is_rollup_consumer || dag_binding->superset_template != nullptr) {
-            DeviceTable agg_slice;
-            const bool agg_ok =
-                dag_binding->is_rollup_consumer
-                    ? TryExecuteRollupAggFromCachedProducer(state, node, *dag_binding,
-                                                            *state.dag_cte_cache, agg_slice)
-                    : TryExecuteSubsumedAggSuperset(state, node, *dag_binding,
-                                                    *state.dag_cte_cache, agg_slice);
-            if (agg_ok) {
-                if (agg_slice.bindings.size() != node.output_bindings.size() ||
-                    agg_slice.bindings != node.output_bindings) {
-                    agg_slice.bindings = node.output_bindings;
-                }
-                const uint64_t logical_out =
-                    (agg_slice.has_filter_bitmask && agg_slice.has_filter_surviving_count)
-                        ? agg_slice.filter_surviving_count
-                        : agg_slice.row_count;
-                prof_node.SetRowsOut(logical_out);
-                return agg_slice;
-            }
+        if (ok) {
+            if (hit.bindings != node.output_bindings) hit.bindings = node.output_bindings;
+            prof_node.SetRowsOut(vis_rows(hit));
+            return hit;
         }
     }
-
     DeviceTable res;
     {
-    ScopedSuppressActiveSipBlooms suppress_sip(state, dag_binding != nullptr);
-    switch (node.kind) {
-    case ExecNodeKind::SEQ_SCAN:
-    case ExecNodeKind::DIRECT_STORAGE_SCAN:
-    case ExecNodeKind::CHUNK_GET:
-    case ExecNodeKind::DUMMY_SCAN:
-    case ExecNodeKind::EMPTY_RESULT:
-    case ExecNodeKind::EXPRESSION_GET:
-        res = ExecuteScanNode(state, node);
-        break;
-
-    case ExecNodeKind::FILTER:
-        res = ExecuteFilterNode(state, node);
-        break;
-
-    case ExecNodeKind::PROJECTION:
-        res = ExecuteProjectionNode(state, node);
-        break;
-
-    case ExecNodeKind::AGGREGATE:
-        if (!TryExecuteCustomDistinctAggregateNode(state, node, res, nullptr)) {
-            res = ExecuteAggregateNode(state, node);
+        ScopedSuppressActiveSipBlooms suppress_sip(state, dag_b != nullptr);
+        switch (node.kind) {
+        case ExecNodeKind::SEQ_SCAN:
+        case ExecNodeKind::DIRECT_STORAGE_SCAN:
+        case ExecNodeKind::CHUNK_GET:
+        case ExecNodeKind::DUMMY_SCAN:
+        case ExecNodeKind::EMPTY_RESULT:
+        case ExecNodeKind::EXPRESSION_GET: res = scan_source_detail::ExecuteUnifiedScanNode(state, node); break;
+        case ExecNodeKind::FILTER: res = scan_source_detail::ExecuteUnifiedFilterNode(state, node); break;
+        case ExecNodeKind::PROJECTION: res = scan_source_detail::ExecuteUnifiedProjectionNode(state, node); break;
+        case ExecNodeKind::AGGREGATE:
+            if (!TryExecuteCustomDistinctAggregateNode(state, node, res, nullptr))
+                res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, node, nullptr, nullptr, nullptr, 0);
+            break;
+        case ExecNodeKind::COMPARISON_JOIN:
+        case ExecNodeKind::ANY_JOIN:
+        case ExecNodeKind::CROSS_PRODUCT:
+        case ExecNodeKind::ASOF_JOIN: res = GpuJoinProbeOp::ExecuteJoinNode(state, node, nullptr); break;
+        case ExecNodeKind::DELIM_JOIN: res = GpuJoinProbeOp::ExecuteDelimJoinNode(state, node, nullptr); break;
+        case ExecNodeKind::DELIM_GET: res = DelimGetSource::ExecuteDelimGet(state, node); break;
+        case ExecNodeKind::MATERIALIZED_CTE: res = ExecuteMaterializedCteNode(state, node); break;
+        case ExecNodeKind::CTE_REF: res = ExecuteCteRefNode(state, node); break;
+        case ExecNodeKind::ORDER_BY:
+        case ExecNodeKind::TOP_N: res = GpuSortTopNSink::ExecuteSortOrTopN(state, node, nullptr); break;
+        case ExecNodeKind::LIMIT: res = GpuLimitOp::ExecuteLimit(state, node, nullptr); break;
+        case ExecNodeKind::DISTINCT: res = GpuDistinctSink::ExecuteDistinct(state, node, nullptr); break;
+        case ExecNodeKind::WINDOW: res = GpuWindowSink::ExecuteWindow(state, node, nullptr); break;
+        case ExecNodeKind::SET_OP: res = GpuSetOpSink::ExecuteSetOp(state, node, nullptr); break;
+        default: throw NotImplementedException("Unknown ExecNodeKind in GPU pipeline executor");
         }
-        break;
-
-    case ExecNodeKind::COMPARISON_JOIN:
-    case ExecNodeKind::ANY_JOIN:
-    case ExecNodeKind::CROSS_PRODUCT:
-        if (node.original_type == LogicalOperatorType::LOGICAL_POSITIONAL_JOIN) {
-            res = ExecutePositionalJoinNode(state, node);
-        } else {
-            res = ExecuteJoinNode(state, node);
-        }
-        break;
-
-    case ExecNodeKind::DELIM_JOIN:
-        res = ExecuteDelimJoinNode(state, node);
-        break;
-
-    case ExecNodeKind::DELIM_GET:
-        res = ExecuteDelimGetNode(state, node);
-        break;
-
-    case ExecNodeKind::MATERIALIZED_CTE:
-        res = ExecuteMaterializedCteNode(state, node);
-        break;
-
-    case ExecNodeKind::CTE_REF:
-        res = ExecuteCteRefNode(state, node);
-        break;
-
-    case ExecNodeKind::ORDER_BY:
-    case ExecNodeKind::TOP_N:
-        res = ExecuteSortOrTopNNode(state, node);
-        break;
-
-    case ExecNodeKind::LIMIT:
-        res = node.expressions.empty() ? ExecuteLimitNode(state, node)
-                                       : ExecuteLimitPercentNode(state, node);
-        break;
-
-    case ExecNodeKind::DISTINCT:
-        res = ExecuteDistinctNode(state, node);
-        break;
-
-    case ExecNodeKind::WINDOW:
-        res = ExecuteWindowNode(state, node);
-        break;
-
-    case ExecNodeKind::SET_OP:
-        res = ExecuteSetOpNode(state, node);
-        break;
-
-    case ExecNodeKind::ASOF_JOIN:
-        res = ExecuteAsofJoinNode(state, node);
-        break;
-
-    default:
-        throw NotImplementedException("Unknown ExecNodeKind in GPU tree executor");
     }
+    if (dag_b != nullptr && dag_b->group_key != 0ULL && !dag_b->is_rollup_consumer &&
+        dag_b->superset_template == nullptr && dag_b->output_col_map.empty()) {
+        state.dag_cte_cache->StoreShared(dag_b->group_key, res);
     }
-    if (dag_binding != nullptr && dag_binding->group_key != 0ULL &&
-        !dag_binding->is_rollup_consumer && dag_binding->superset_template == nullptr &&
-        dag_binding->output_col_map.empty()) {
-        state.dag_cte_cache->StoreShared(dag_binding->group_key, res);
-    }
-    const uint64_t logical_out = (res.has_filter_bitmask && res.has_filter_surviving_count)
-                                     ? res.filter_surviving_count
-                                     : res.row_count;
-    prof_node.SetRowsOut(logical_out);
+    prof_node.SetRowsOut(vis_rows(res));
     return res;
 }
 
@@ -1948,9 +1746,7 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
     ExecTreeVariantCaps caps;
     CollectExecTreeVariantCaps(root, caps);
 
-    if (forced_variant == "agg.a0_tree_rle") {
-        return caps.has_ungrouped_agg;
-    }
+    if (forced_variant == "agg.a0_tree_rle") return caps.has_ungrouped_agg;
     if (forced_variant == "agg.a1_smem_direct" || forced_variant == "agg.a2_smem_spill" ||
         forced_variant == "agg.a3_compressed_preagg" || forced_variant == "agg.a4_global_hash" ||
         forced_variant == "agg.a5_radix_partitioned" || forced_variant == "agg.a6_sort_radix257" ||
@@ -1958,15 +1754,10 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
         forced_variant == "agg.l2_radix" || forced_variant == "agg.l2_radix_bitmask_distinct") {
         return caps.has_grouped_agg;
     }
-    if (forced_variant == "agg.string_list_t1") {
-        return caps.has_m4_string_list_agg;
-    }
-    if (forced_variant == "agg.multi_quantile_mode_t1") {
-        return caps.has_m4_mqm_agg;
-    }
-    if (forced_variant == "join.j8_asof") {
-        return caps.has_asof_join;
-    }
+    if (forced_variant == "agg.string_list_t1") return caps.has_m4_string_list_agg;
+    if (forced_variant == "agg.multi_quantile_mode_t1") return caps.has_m4_mqm_agg;
+    if (forced_variant == "join.j8_asof") return caps.has_asof_join;
+    if (forced_variant == "join.partitioned_zeromat") return caps.has_partitioned_zeromat;
     int32_t join_hint = TENZZA_JOIN_VARIANT_AUTO;
     if (TryParseForcedJoinVariant(forced_variant, join_hint)) {
         for (const auto &shape : caps.joins) {
@@ -1974,48 +1765,19 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
         }
         return false;
     }
-    if (forced_variant == "sort.v2_multi_key_gpu") {
-        return caps.has_order_by || caps.has_top_n;
-    }
-    if (forced_variant == "sort.v2_topn_gpu") {
-        return caps.has_top_n;
-    }
-    if (forced_variant == "window.native_gpu" || forced_variant == "window.general_t1") {
-        return caps.has_window;
-    }
-    if (forced_variant == "setop.native_gpu") {
-        return caps.has_set_op;
-    }
-    if (forced_variant == "str.s2_flat") {
-        return caps.has_s2_string_op;
-    }
-    if (forced_variant == "str.regex_nfa") {
-        return caps.has_regex_nfa;
-    }
-    if (forced_variant == "str.unicode_case_2pass") {
-        return caps.has_unicode_case;
-    }
-    if (forced_variant == "expr.e3_bytecode_vm") {
-        return caps.has_vm_expr_e3;
-    }
-    if (forced_variant == "expr.tiny_alu" || forced_variant == "expr.e5_jit") {
-        return caps.has_vm_expr_e3 || caps.has_vm_expr_e4;
-    }
-    if (forced_variant == "expr.e4_microtile") {
-        return caps.has_vm_expr_e4;
-    }
-    // Variants not natively dispatched by FragmentExecutor (e.g. expr.e1_lift,
-    // expr.e2_tilelang_aot, str.s1_compressed, str.s3_radix257, str.s4_lex_dict_lut,
-    // str.s5_bloom_topk, scan.*) are declined cleanly at plan time.
+    if (forced_variant == "sort.v2_multi_key_gpu") return caps.has_order_by || caps.has_top_n;
+    if (forced_variant == "sort.v2_topn_gpu") return caps.has_top_n;
+    if (forced_variant == "sort.tiny_alu_topn") return caps.has_tiny_alu_topn;
+    if (forced_variant == "window.native_gpu" || forced_variant == "window.general_t1") return caps.has_window;
+    if (forced_variant == "setop.native_gpu") return caps.has_set_op;
+    if (forced_variant == "str.s2_flat") return caps.has_s2_string_op;
+    if (forced_variant == "str.regex_nfa") return caps.has_regex_nfa;
+    if (forced_variant == "str.unicode_case_2pass") return caps.has_unicode_case;
+    if (forced_variant == "expr.e3_bytecode_vm") return caps.has_vm_expr_e3;
+    if (forced_variant == "expr.tiny_alu" || forced_variant == "expr.e5_jit") return caps.has_vm_expr_e3 || caps.has_vm_expr_e4;
+    if (forced_variant == "expr.e4_microtile") return caps.has_vm_expr_e4;
     return false;
 }
-
-// Defined in ops_agg.cpp: tiny-table batched host projection helpers.
-bool TryExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node,
-                                              const DeviceTable &input,
-                                              ColumnDataCollection &out_collection);
-DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNode &node,
-                                              DeviceTable input);
 
 void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
                              const std::string &forced_variant, int32_t device_id,
@@ -2024,20 +1786,16 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     CheckQueryCancelled(exec_ctx.client);
     stats_out = ExecutionStats();
 
-    // Ensure all native GPU native physical variants are registered in KernelRegistry.
     KernelRegistry &registry = KernelRegistry::Instance();
     EnsureAnalyticalKernelVariantsRegistered(registry);
     RegisterStringExprEngineVariants();
 
     PhysicalKernelDescriptor forced_desc;
-    if (!forced_variant.empty()) {
-        if (!registry.FindById(forced_variant, forced_desc)) {
-            throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: unknown variant '" +
-                                          forced_variant + "'");
-        }
+    if (!forced_variant.empty() && !registry.FindById(forced_variant, forced_desc)) {
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: unknown variant '" +
+                                      forced_variant + "'");
     }
 
-    // Verify libtenzza_engine.so primitives and analytical symbols are ready.
     const PrimitivesApiTable &prim_api = GetPrimitivesApi();
     const NativeAnalyticalApiTable &ana_api = GetNativeAnalyticalApi();
     if (!prim_api.HasCorePrimitives() || !ana_api.HasAllNativeAnalyticalSymbols()) {
@@ -2045,58 +1803,42 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
             "Native GPU runtime (libtenzza_engine.so) is unavailable");
     }
 
-    struct ScopedNativeSpecializationPolicy {
-        decltype(&tenzza_runtime_set_disable_specializations_thread) set_fn;
-        uint32_t prev;
-        bool active;
-        bool effective;
-        ScopedNativeSpecializationPolicy(const PrimitivesApiTable &api, bool requested_disable)
-            : set_fn(api.runtime_set_disable_specializations_thread),
-              prev(0u),
-              active(false),
-              effective(requested_disable) {
-            if (api.runtime_get_disable_specializations_thread != nullptr) {
-                prev = api.runtime_get_disable_specializations_thread();
-                effective = requested_disable || (prev != 0u);
-                if (effective && prev == 0u && set_fn != nullptr) {
-                    prev = set_fn(1u);
-                    active = true;
-                }
-            } else if (set_fn != nullptr) {
-                prev = set_fn(1u);
-                effective = requested_disable || (prev != 0u);
-                if (effective) {
-                    active = (prev == 0u);
-                } else {
-                    (void)set_fn(0u);
-                }
-            }
-        }
-        ~ScopedNativeSpecializationPolicy() {
-            if (active && set_fn != nullptr) {
-                (void)set_fn(prev);
-            }
-        }
-        ScopedNativeSpecializationPolicy(const ScopedNativeSpecializationPolicy &) = delete;
-        ScopedNativeSpecializationPolicy &
-        operator=(const ScopedNativeSpecializationPolicy &) = delete;
-    };
-
-    const bool requested_disable_specializations =
-        IsTenzzaSpecializationsDisabled(exec_ctx.client) ||
-        (hook_state != nullptr && hook_state->IsCallerDisableSpecializationsActive());
+    const bool requested_tier1 =
+        (ResolveTenzzaExecutionTier(exec_ctx.client) == ExecutionTier::Tier1Base) ||
+        (hook_state != nullptr && hook_state->IsCallerTier1BaseActive());
     ScopedMemArbitratorQuery mem_query(device_id);
     ScopedGpuCancelBridge cancel_bridge(exec_ctx.client, device_id);
-    ScopedNativeSpecializationPolicy native_spec_policy(prim_api,
-                                                        requested_disable_specializations);
+    ScopedNativeTier1Policy native_tier1_policy(prim_api, requested_tier1);
+    const ExecutionTier effective_tier =
+        native_tier1_policy.effective_tier1 ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec;
 
-    RunExecTreePostOptimizer(const_cast<ExecNode &>(root), device_id, nullptr,
-                             native_spec_policy.effective, forced_variant);
+    if (!forced_variant.empty() && effective_tier == ExecutionTier::Tier1Base &&
+        forced_desc.is_specialization) {
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + forced_variant +
+                                      " (disabled under Tier1Base)");
+    }
+
+    const std::vector<std::string> disabled_rules = GetCanonicalDisabledRules(exec_ctx.client);
+    std::unique_ptr<GpuProfileCollector> profiler_owner;
+    if (ShouldProfileQueryExecution(exec_ctx.client)) {
+        profiler_owner.reset(new GpuProfileCollector(device_id));
+    }
+    PlanningTelemetry plan_tel;
+    std::string sel_err;
+    if (!RunExecTreePostOptimizerWithTelemetry(&exec_ctx.client, const_cast<ExecNode &>(root),
+                                               device_id, effective_tier, forced_variant,
+                                               disabled_rules, nullptr,
+                                               profiler_owner ? &plan_tel : nullptr, &sel_err) &&
+        !sel_err.empty()) {
+        throw NotImplementedException(sel_err);
+    }
+    if (profiler_owner) {
+        profiler_owner->AttachPlanTelemetry(plan_tel);
+    }
+
     const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
-
     ScopedGpuAdmission admission(exec_ctx.client, device_id, mem_query.QueryId(),
-                                 cost_est.estimated_vram_bytes, cancel_bridge.TokenHandle(),
-                                 /*allow_morsel_spill=*/true);
+                                 cost_est.estimated_vram_bytes, cancel_bridge.TokenHandle(), true);
 
     const uint64_t configured_morsel_rows = GetConfiguredMorselRows(exec_ctx.client);
     bool use_morsel = false;
@@ -2107,67 +1849,82 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     } else if (admission.UseMorselPipeline()) {
         use_morsel = true;
         effective_morsel_rows = (admission.RecommendedMorselRows() > 0ULL)
-                                    ? admission.RecommendedMorselRows()
-                                    : 1966080ULL;
+                                    ? admission.RecommendedMorselRows() : 1966080ULL;
     } else if (cost_est.prefer_morsel_pipeline) {
         use_morsel = true;
         effective_morsel_rows = (cost_est.recommended_morsel_rows > 0ULL)
-                                    ? cost_est.recommended_morsel_rows
-                                    : 1966080ULL;
+                                    ? cost_est.recommended_morsel_rows : 1966080ULL;
     }
 
-    DagCteCache dag_cache(AnalyzeExecTreeForDagCte(root));
-    std::unique_ptr<GpuProfileCollector> profiler_owner;
-    if (ShouldProfileQueryExecution(exec_ctx.client)) {
-        profiler_owner.reset(new GpuProfileCollector(device_id));
-    }
+    PipelineBuildSelectionHints hints;
+    hints.execution_tier = effective_tier;
+    hints.vram_precheck_skipped = root.phys_plan.skip_gpu_over_vram;
+    hints.total_working_set_bytes = cost_est.estimated_vram_bytes;
+    hints.recommended_initial_morsel_rows = effective_morsel_rows;
+    hints.use_morsel_streaming = use_morsel;
+    hints.device_id = device_id;
+    hints.stats_feedback_sink = GetDefaultRuntimeStatsSink();
+    GpuPipelineGraph graph;
+    (void)BuildGpuPipelineGraph(root, &hints, graph);
 
-    ExecRuntimeState state(exec_ctx, device_id, forced_variant, stats_out, hook_state);
-    state.profiler = profiler_owner.get();
-    state.dag_cte_cache = &dag_cache;
-    state.cancel_token_handle = cancel_bridge.TokenHandle();
-    state.use_morsel_pipeline = use_morsel;
-    state.morsel_rows = effective_morsel_rows;
-    state.disable_specializations = native_spec_policy.effective;
-
-    bool root_materialized_to_out = false;
-    DeviceTable result_table;
-    try {
-        if (root.kind == ExecNodeKind::PROJECTION && root.children.size() == 1u &&
-            root.children[0] && root.expressions.size() >= 16u && !state.use_morsel_pipeline &&
-            !state.disable_specializations &&
-            forced_variant != "expr.e3_bytecode_vm" && forced_variant != "expr.e4_microtile" &&
-            forced_variant != "expr.tiny_alu" && forced_variant != "expr.e5_jit" &&
-            forced_variant != "str.s2_flat") {
-            ScopedGpuProfileNode root_prof(
-                state.profiler, "PROJECTION",
-                root.has_estimated_cardinality ? root.estimated_cardinality : 0ULL);
-            DeviceTable child_table = ExecuteExecNode(state, *root.children[0]);
-            if (TryExecuteTinyHostProjectionToCollection(state, root, child_table,
-                                                         out_collection)) {
-                root_materialized_to_out = true;
-                root_prof.SetRowsOut(static_cast<uint64_t>(out_collection.Count()));
-            } else {
-                result_table = ExecuteProjectionNodeWithInput(state, root, std::move(child_table));
-                root_prof.SetRowsOut(result_table.row_count);
+    // Standard whole-DAG cutover executes directly inside GpuPipelineExecutor::Execute(nullptr).
+    // Forced-variant, explicit morsel streaming, profiled runs (needing root-operator profiler
+    // spans across fused stages), and scalar-subquery error-guard trees still run inside
+    // GpuPipelineExecutor::Execute via a thin unified-operator callback.
+    const bool need_param_cb = !forced_variant.empty() || use_morsel ||
+                               (profiler_owner != nullptr && NeedsProfiledFastStageCallback(root)) ||
+                               TreeHasScalarSubqueryErrorGuard(root);
+    LegacyStageExecCallback param_cb;
+    if (need_param_cb) {
+        param_cb = [&](ExecutionContext &cb_ctx, const ExecNode &cb_root, const std::string &,
+                       DeviceId cb_dev, ColumnDataCollection &cb_out, ExecutionStats &cb_stats,
+                       TenzzaClientContextState *cb_hs) {
+            DagCteCache dag_cache(AnalyzeExecTreeForDagCte(cb_root));
+            ExecRuntimeState rt(cb_ctx, static_cast<int32_t>(cb_dev), forced_variant, cb_stats, cb_hs);
+            rt.profiler = profiler_owner.get();
+            rt.dag_cte_cache = &dag_cache;
+            rt.cancel_token_handle = cancel_bridge.TokenHandle();
+            rt.use_morsel_pipeline = use_morsel;
+            rt.morsel_rows = effective_morsel_rows;
+            rt.execution_tier = effective_tier;
+            DeviceTable res_tbl = ExecuteExecNode(rt, cb_root);
+            dag_cache.Clear();
+            cb_stats.executed_on_gpu = true;
+            if (!TryDrainHostBackedTableToCollection(rt, res_tbl, cb_out)) {
+                EnsureHostTableUploadedToGpu(rt, res_tbl);
+                ScopedGpuProfileSpan d2h_span(rt.profiler, TENZZA_PROF_SPAN_D2H);
+                FastDownloadTableToCollection(cb_ctx.client, res_tbl, static_cast<int32_t>(cb_dev),
+                                              rt.cancel_token_handle, cb_out);
             }
-        } else {
-            result_table = ExecuteExecNode(state, root);
-        }
+        };
+    }
+
+    GpuPipelineExecOutcome outcome;
+    try {
+        outcome = GpuPipelineExecutor::Execute(
+            exec_ctx, graph, &root, TenzzaExecutionMode::GPU, static_cast<DeviceId>(device_id),
+            out_collection, stats_out, hook_state, profiler_owner.get(),
+            need_param_cb ? &param_cb : nullptr);
         cancel_bridge.CheckOrThrow();
     } catch (const InterruptException &) {
-        dag_cache.Clear();
         throw;
     } catch (const std::exception &) {
-        dag_cache.Clear();
         if (cancel_bridge.IsCancelled()) {
             throw InterruptException();
         }
         throw;
     }
 
-    // Release cached intermediate DAG/CSE buffers before result download to minimize peak VRAM.
-    dag_cache.Clear();
+    if (outcome.cpu_fallback_requested) {
+        throw GpuVramBudgetExceeded(graph.total_estimated_vram_bytes, 0ULL,
+                                    "GpuVramBudgetExceeded / GPU_VRAM_OOM: " +
+                                        outcome.host_fallback_reason);
+    }
+
+    if (hook_state != nullptr &&
+        (!outcome.aqe_triggers.empty() || !outcome.host_fallback_reason.empty())) {
+        hook_state->AppendRuntimeAqeTelemetry(outcome.aqe_triggers, outcome.host_fallback_reason);
+    }
 
     // Honest forced-variant verification: the forced variant must have genuinely executed.
     if (!forced_variant.empty()) {
@@ -2185,7 +1942,6 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
         stats_out.primary_variant = forced_variant;
         stats_out.primary_operator_family = forced_desc.operator_family;
     } else if (!stats_out.executed_variants.empty()) {
-        // Select the highest-level analytical operator variant as primary telemetry.
         std::string best = stats_out.executed_variants[0];
         int best_rank = VariantPriorityRank(best);
         for (size_t i = 1; i < stats_out.executed_variants.size(); ++i) {
@@ -2200,35 +1956,17 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
         if (registry.FindById(best, best_desc)) {
             stats_out.primary_operator_family = best_desc.operator_family;
         }
-    } else if (stats_out.storage_backend != StorageBackendKind::DUCKDB) {
-        stats_out.primary_variant = "scan.compressed_fixed";
-        stats_out.primary_operator_family = "point_select_fixed";
-    } else {
-        stats_out.primary_variant = "scan.filtered";
-        stats_out.primary_operator_family = "filtered_scan";
+    } else if (stats_out.primary_variant.empty()) {
+        if (stats_out.storage_backend != StorageBackendKind::DUCKDB) {
+            stats_out.primary_variant = "scan.compressed_fixed";
+            stats_out.primary_operator_family = "point_select_fixed";
+        } else {
+            stats_out.primary_variant = "scan.filtered";
+            stats_out.primary_operator_family = "filtered_scan";
+        }
     }
 
     stats_out.executed_on_gpu = true;
-    if (!root_materialized_to_out) {
-        try {
-            if (!TryDrainHostBackedTableToCollection(state, result_table, out_collection)) {
-                EnsureHostTableUploadedToGpu(state, result_table);
-                {
-                    ScopedGpuProfileSpan d2h_span(state.profiler, TENZZA_PROF_SPAN_D2H);
-                    FastDownloadTableToCollection(exec_ctx.client, result_table, device_id,
-                                                  state.cancel_token_handle, out_collection);
-                }
-            }
-            cancel_bridge.CheckOrThrow();
-        } catch (const InterruptException &) {
-            throw;
-        } catch (const std::exception &) {
-            if (cancel_bridge.IsCancelled()) {
-                throw InterruptException();
-            }
-            throw;
-        }
-    }
     if (profiler_owner) {
         GpuProfileSnapshot snap = profiler_owner->Finalize();
         stats_out.peak_scratch_bytes = snap.peak_scratch_bytes;

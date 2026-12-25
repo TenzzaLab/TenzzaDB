@@ -379,8 +379,9 @@ void TenzzaClientContextState::QueryBegin(ClientContext &) {
     }
     current_query_epoch = query_epoch_sequence;
     prepared_policy_proof = TenzzaPreparedPolicyProof();
-    caller_disable_specializations.store(IsNativeDisableSpecializationsThreadActive(),
-                                         std::memory_order_release);
+    caller_tier1_base_.store(IsNativeTier1BaseThreadActive(), std::memory_order_release);
+    last_runtime_aqe_triggers_.clear();
+    last_runtime_fallback_reasons_.clear();
     InvalidateOptimizerPlanningLocked();
 }
 
@@ -393,7 +394,7 @@ void TenzzaClientContextState::QueryEnd(ClientContext &,
     InvalidateOptimizerPlanningLocked();
     current_query_epoch = 0;
     prepared_policy_proof = TenzzaPreparedPolicyProof();
-    caller_disable_specializations.store(false, std::memory_order_release);
+    caller_tier1_base_.store(false, std::memory_order_release);
 }
 
 bool TenzzaClientContextState::CanRequestRebind() {
@@ -706,6 +707,84 @@ TenzzaInternalPlanningGuard::~TenzzaInternalPlanningGuard() {
 TenzzaHookSnapshot TenzzaClientContextState::Snapshot() {
     lock_guard<mutex> guard(state_lock);
     return state;
+}
+
+void TenzzaClientContextState::RecordPlanningTelemetry(const FragmentPlan *plan_key,
+                                                       const PlanningTelemetry &telemetry) {
+    lock_guard<mutex> guard(state_lock);
+    last_planning_telemetry_ = telemetry;
+    has_last_planning_telemetry_ = true;
+    if (plan_key == nullptr) {
+        return;
+    }
+    for (size_t i = 0u; i < plan_telemetry_ring_.size(); ++i) {
+        if (plan_telemetry_ring_[i].first == plan_key) {
+            plan_telemetry_ring_[i].second = telemetry;
+            return;
+        }
+    }
+    static const size_t kMaxTelemetryEntries = 32u;
+    if (plan_telemetry_ring_.size() >= kMaxTelemetryEntries) {
+        plan_telemetry_ring_.erase(plan_telemetry_ring_.begin());
+    }
+    plan_telemetry_ring_.push_back(std::make_pair(plan_key, telemetry));
+}
+
+bool TenzzaClientContextState::TryGetPlanningTelemetry(const FragmentPlan *plan_key,
+                                                       PlanningTelemetry &out) {
+    lock_guard<mutex> guard(state_lock);
+    if (plan_key != nullptr) {
+        for (size_t i = plan_telemetry_ring_.size(); i > 0u; --i) {
+            if (plan_telemetry_ring_[i - 1u].first == plan_key) {
+                out = plan_telemetry_ring_[i - 1u].second;
+                return true;
+            }
+        }
+    }
+    if (has_last_planning_telemetry_) {
+        out = last_planning_telemetry_;
+        return true;
+    }
+    return false;
+}
+
+void TenzzaClientContextState::AppendRuntimeAqeTelemetry(
+    const std::vector<AqeTriggerRecord> &triggers, const std::string &host_fallback_reason) {
+    lock_guard<mutex> guard(state_lock);
+    for (size_t i = 0u; i < triggers.size(); ++i) {
+        last_runtime_aqe_triggers_.push_back(triggers[i]);
+    }
+    if (!host_fallback_reason.empty() &&
+        std::find(last_runtime_fallback_reasons_.begin(), last_runtime_fallback_reasons_.end(),
+                  host_fallback_reason) == last_runtime_fallback_reasons_.end()) {
+        last_runtime_fallback_reasons_.push_back(host_fallback_reason);
+    }
+}
+
+void TenzzaClientContextState::GetLastRuntimeAqeTelemetry(
+    std::vector<AqeTriggerRecord> &triggers_out, std::vector<std::string> &fallback_reasons_out) {
+    lock_guard<mutex> guard(state_lock);
+    triggers_out = last_runtime_aqe_triggers_;
+    fallback_reasons_out = last_runtime_fallback_reasons_;
+}
+
+void TenzzaClientContextState::RecordCompiledPolicy(ExecutionTier tier,
+                                                    std::string disabled_rules) {
+    lock_guard<mutex> guard(state_lock);
+    has_compiled_policy_ = true;
+    compiled_execution_tier_ = tier;
+    compiled_disabled_rules_ = std::move(disabled_rules);
+}
+
+bool TenzzaClientContextState::TryGetCompiledPolicy(ExecutionTier &tier_out,
+                                                    std::string &disabled_rules_out) {
+    lock_guard<mutex> guard(state_lock);
+    if (!has_compiled_policy_) {
+        return false;
+    }
+    tier_out = compiled_execution_tier_;
+    disabled_rules_out = compiled_disabled_rules_;
+    return true;
 }
 
 void RegisterTenzzaStatusFunction(const Connection &connection) {

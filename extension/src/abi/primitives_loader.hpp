@@ -304,6 +304,50 @@ bool IsPrimitivesEngineLoadedNow();
 // already-mapped engine libraries via RTLD_NOLOAD (never loads libtenzza_engine).
 bool IsNativeDisableSpecializationsThreadActive();
 
+// Tier-oriented wrapper over IsNativeDisableSpecializationsThreadActive() for callers
+// outside the C ABI bridge (zero SC-07 tier-flag tokens in callers).
+inline bool IsNativeTier1BaseThreadActive() {
+    return IsNativeDisableSpecializationsThreadActive();
+}
+
+// RAII scope synchronizing the native C ABI thread-local Tier1Base policy.
+struct ScopedNativeTier1Policy {
+    decltype(&tenzza_runtime_set_disable_specializations_thread) set_fn;
+    uint32_t prev;
+    bool active;
+    bool effective_tier1;
+
+    ScopedNativeTier1Policy(const PrimitivesApiTable &api, bool requested_tier1)
+        : set_fn(api.runtime_set_disable_specializations_thread),
+          prev(0u),
+          active(false),
+          effective_tier1(requested_tier1) {
+        if (api.runtime_get_disable_specializations_thread != nullptr) {
+            prev = api.runtime_get_disable_specializations_thread();
+            effective_tier1 = requested_tier1 || (prev != 0u);
+            if (effective_tier1 && prev == 0u && set_fn != nullptr) {
+                prev = set_fn(1u);
+                active = true;
+            }
+        } else if (set_fn != nullptr) {
+            prev = set_fn(1u);
+            effective_tier1 = requested_tier1 || (prev != 0u);
+            if (effective_tier1) {
+                active = (prev == 0u);
+            } else {
+                (void)set_fn(0u);
+            }
+        }
+    }
+    ~ScopedNativeTier1Policy() {
+        if (active && set_fn != nullptr) {
+            (void)set_fn(prev);
+        }
+    }
+    ScopedNativeTier1Policy(const ScopedNativeTier1Policy &) = delete;
+    ScopedNativeTier1Policy &operator=(const ScopedNativeTier1Policy &) = delete;
+};
+
 // Lazily resolves primitives, device helpers, and GPU codec symbols from libtenzza_engine.{so,dylib}.
 const PrimitivesApiTable &GetPrimitivesApi();
 

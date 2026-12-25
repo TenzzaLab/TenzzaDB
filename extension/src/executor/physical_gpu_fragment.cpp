@@ -889,6 +889,89 @@ void ExecuteCpuFallbackPlan(ClientContext &ctx, unique_ptr<LogicalOperator> &lpl
 
 string FormatMs3(double ms) { char b[48]; std::snprintf(b, sizeof(b), "%.3f", ms); return string(b); }
 
+const char *ExplainNodeKindName(ExecNodeKind k) {
+    static const char *const kN[] = {"SEQ_SCAN","DIRECT_STORAGE_SCAN","CHUNK_GET","DUMMY_SCAN","EMPTY_RESULT",
+        "FILTER","PROJECTION","AGGREGATE","COMPARISON_JOIN","ANY_JOIN","CROSS_PRODUCT","DELIM_JOIN","DELIM_GET",
+        "MATERIALIZED_CTE","CTE_REF","ORDER_BY","TOP_N","LIMIT","DISTINCT","WINDOW","SET_OP","EXPRESSION_GET","ASOF_JOIN"};
+    return (static_cast<size_t>(k) < sizeof(kN) / sizeof(kN[0])) ? kN[static_cast<size_t>(k)] : "OP";
+}
+const char *ExplainExprTierLabel(ExprExecTier t, const std::string &var) {
+    return (t == ExprExecTier::AotCompiled) ? "AOT" : ((t == ExprExecTier::E5WholeStageJit) ? "E5" : ((var == "expr.e4_microtile") ? "E4" : "E3"));
+}
+const char *ExplainPhysicalStrategyName(const ExecNode &n) {
+    static const char *const kAgg[] = {"UngroupedFast","HashGroupedGlobal","HashGroupedPartitioned","DictLiftedGrouped","SubtreeMultiAgg","TwoStageCompressed","RollupFromCachedProducer","ChunkedVarcharGrouped"};
+    static const char *const kJoin[] = {"HashJoinMaterialized","HashJoinZeroMatStar","HashJoinPartitioned","HashJoinSipPushdown","NestedLoopOrRangeJoin","AsofJoin","DelimJoin"};
+    static const char *const kSort[] = {"FullRadixOrMergeSort","TopNHeapOrPartial","TinyAluFusedTopN","ChunkedVarcharTopN"};
+    static const char *const kWin[] = {"GeneralPartitioned","QualifyTopK","BoundedRowsFrame","ScratchPartitioned"};
+    static const char *const kScan[] = {"DuckDbChunkUpload","DuckDbResidentCompressed","DirectStorageGpuResident","DirectStorageCpuDecode","TzdbNativeCpuOrGpu"};
+    const PhysicalNodePlan &p = n.phys_plan;
+    if (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::DISTINCT) return kAgg[static_cast<size_t>(p.agg_strategy) % 8u];
+    if (n.kind == ExecNodeKind::COMPARISON_JOIN || n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::CROSS_PRODUCT || n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ASOF_JOIN) return kJoin[static_cast<size_t>(p.join_strategy) % 7u];
+    if (n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY) return kSort[static_cast<size_t>(p.sort_strategy) % 4u];
+    if (n.kind == ExecNodeKind::WINDOW) return kWin[static_cast<size_t>(p.window_strategy) % 4u];
+    if (n.kind == ExecNodeKind::SEQ_SCAN || n.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) return kScan[static_cast<size_t>(p.scan_strategy) % 5u];
+    return ExplainExprTierLabel(p.expr_tier, p.selected_variant);
+}
+void CollectExecWhiteBoxRecursive(const ExecNode &n, int depth, std::string &strats_out, const ExecNode *&primary_out, int &best_score) {
+    if (depth > 64) return;
+    const PhysicalNodePlan &p = n.phys_plan;
+    if (p.cost_selected) {
+        if (!strats_out.empty()) strats_out.append("; ");
+        strats_out.append(ExplainNodeKindName(n.kind)).append(":").append(ExplainPhysicalStrategyName(n))
+            .append("(").append(p.selected_variant.empty() ? "default" : p.selected_variant)
+            .append("|").append(ExplainExprTierLabel(p.expr_tier, p.selected_variant)).append(")");
+        const bool has_cost = p.unified_cost_selected_ms > 0.0 || p.unified_cost_alt_ms > 0.0 || !p.unified_cost_alt_strategy.empty();
+        const bool is_br = (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN ||
+                            n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY || n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT);
+        const int score = (has_cost ? 100 : 0) + (is_br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) +
+                          (!p.distribution_policy.empty() ? 5 : 0) + (!p.shape_encoding_policy.empty() ? 3 : 0);
+        if (score > best_score) { best_score = score; primary_out = &n; }
+    }
+    for (size_t i = 0u; i < n.children.size(); ++i) if (n.children[i]) CollectExecWhiteBoxRecursive(*n.children[i], depth + 1, strats_out, primary_out, best_score);
+}
+void AppendWhiteBoxExplainParams(const shared_ptr<FragmentPlan> &plan, const shared_ptr<TenzzaClientContextState> &hs,
+                                 ExecutionTier compiled_tier, const std::string &compiled_disabled_rules,
+                                 bool executed, InsertionOrderPreservingMap<string> &r) {
+    PlanningTelemetry pt;
+    const bool has_pt = hs && hs->TryGetPlanningTelemetry(plan.get(), pt);
+    pt.execution_tier = compiled_tier;
+    if (!has_pt || (pt.disabled_rules.empty() && !compiled_disabled_rules.empty())) pt.disabled_rules = compiled_disabled_rules;
+    FormatLogicalFragmentExplainParams(pt, r);
+    if (plan && plan->exec_root) {
+        std::string strats; const ExecNode *primary = nullptr; int best_score = -1;
+        CollectExecWhiteBoxRecursive(*plan->exec_root, 0, strats, primary, best_score);
+        if (!strats.empty()) r["physical_strategies"] = strats;
+        if (primary != nullptr) {
+            const PhysicalNodePlan &pp = primary->phys_plan;
+            if (!pp.shape_encoding_policy.empty()) r["shape_encoding_policy"] = pp.shape_encoding_policy;
+            if (!pp.distribution_policy.empty()) r["distribution_policy"] = pp.distribution_policy;
+            if (pp.unified_cost_selected_ms > 0.0 || pp.unified_cost_alt_ms > 0.0 || !pp.unified_cost_alt_strategy.empty()) {
+                r["unified_cost_selected_ms"] = FormatMs3(pp.unified_cost_selected_ms);
+                if (pp.unified_cost_alt_ms > 0.0 || !pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_ms"] = FormatMs3(pp.unified_cost_alt_ms);
+                if (!pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_strategy"] = pp.unified_cost_alt_strategy;
+            }
+        }
+    }
+    std::vector<AqeTriggerRecord> aqe = pt.aqe_triggers; std::vector<std::string> fb = pt.host_fallback_reasons;
+    if (executed && hs) {
+        std::vector<AqeTriggerRecord> ra; std::vector<std::string> rf; hs->GetLastRuntimeAqeTelemetry(ra, rf);
+        aqe.insert(aqe.end(), ra.begin(), ra.end());
+        for (size_t i = 0u; i < rf.size(); ++i) if (std::find(fb.begin(), fb.end(), rf[i]) == fb.end()) fb.push_back(rf[i]);
+    }
+    if (!aqe.empty()) {
+        std::string s;
+        for (size_t i = 0u; i < aqe.size(); ++i) {
+            if (i > 0u) s.append("; ");
+            s.append("S" + std::to_string(aqe[i].stage_id) + ":" + aqe[i].trigger_kind + "(" + aqe[i].from_strategy + "->" + aqe[i].to_strategy + ")");
+        }
+        r["aqe_triggers"] = s;
+    }
+    if (r.find("host_fallback_reason") == r.end() && !fb.empty()) {
+        std::string joined; for (size_t i = 0u; i < fb.size(); ++i) { if (i > 0u) joined.append("; "); joined.append(fb[i]); }
+        r["host_fallback_reason"] = joined;
+    }
+}
+
 PhysicalGpuFragmentSource::PhysicalGpuFragmentSource(
     vector<LogicalType> tp, idx_t ec, shared_ptr<FragmentPlan> fp,
     shared_ptr<const FragmentLeafSourceSpec> ls, shared_ptr<TenzzaClientContextState> hs,
@@ -923,6 +1006,8 @@ InsertionOrderPreservingMap<string> PhysicalGpuFragmentSource::ParamsToString() 
     }
     r["storage"] = !tel.storage_backend.empty() ? tel.storage_backend
                                                 : string(StorageBackendKindToName(PlanStorageBackend(fragment_plan, leaf_spec)));
+    AppendWhiteBoxExplainParams(fragment_plan, hook_state, compiled_tier, compiled_disabled_rules,
+                                tel.executed, r);
     if (tel.executed) {
         r["gpu_kernels"] = std::to_string(tel.gpu_kernels);
         r["gpu_time_ms"] = FormatMs3(tel.gpu_time_ms);
@@ -939,7 +1024,7 @@ InsertionOrderPreservingMap<string>
 PhysicalGpuFragmentSource::ExtraSourceParams(GlobalSourceState &, LocalSourceState &) const { return ParamsToString(); }
 
 unique_ptr<GlobalSourceState> PhysicalGpuFragmentSource::GetGlobalSourceState(ClientContext &ctx) const {
-    if (hook_state && IsNativeDisableSpecializationsThreadActive()) hook_state->SetCallerDisableSpecializations(true);
+    if (hook_state && IsNativeTier1BaseThreadActive()) hook_state->SetCallerTier1Base(true);
     auto ss = hook_state ? hook_state->GetOrCreateStorageStatsState() : shared_ptr<TenzzaStorageStatsState>();
     ScopedStorageStatsContext sg(ss.get());
     tenzza::ResetStorageStats();
@@ -1179,6 +1264,8 @@ InsertionOrderPreservingMap<string> PhysicalGpuFragmentOperator::ParamsToString(
         r["nodes"] = std::to_string(fragment_plan->NodeCount());
         if (!fragment_plan->selected_variant.empty()) r["variant"] = fragment_plan->selected_variant;
     }
+    AppendWhiteBoxExplainParams(fragment_plan, hook_state, compiled_tier, compiled_disabled_rules,
+                                false, r);
     return r;
 }
 
@@ -1350,11 +1437,16 @@ class DefaultPhysicalFragmentFactory final : public PhysicalFragmentFactory {
 public:
     PhysicalOperator &CreatePhysicalFragment(ClientContext &ctx, PhysicalPlanGenerator &planner, LogicalGpuFragment &lo) const override {
         EnsureAnalyticalKernelVariantsRegistered(KernelRegistry::Instance());
-        const bool sd = IsTenzzaSpecializationsDisabled(ctx) ||
-                        (lo.GetHookState() && lo.GetHookState()->IsCallerDisableSpecializationsActive());
-        const ExecutionTier ct = sd ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec;
+        const ExecutionTier ct =
+            (ResolveTenzzaExecutionTier(ctx) == ExecutionTier::Tier1Base ||
+             (lo.GetHookState() && lo.GetHookState()->IsCallerTier1BaseActive()))
+                ? ExecutionTier::Tier1Base
+                : ExecutionTier::Tier2Spec;
         const std::string cdr = FormatCanonicalDisabledRules(GetCanonicalDisabledRules(ctx));
         const shared_ptr<FragmentPlan> &plan = lo.GetFragmentPlan();
+        if (lo.GetHookState() && plan) {
+            lo.GetHookState()->RecordPlanningTelemetry(plan.get(), lo.planning_telemetry);
+        }
         if (lo.children.empty()) {
             if (plan) plan->native_physical_children = 0;
             return planner.Make<PhysicalGpuFragmentSource>(lo.GetOutputTypes(), lo.GetEstimatedRows(), plan, lo.GetLeafSpec(), lo.GetHookState(), ct, cdr);

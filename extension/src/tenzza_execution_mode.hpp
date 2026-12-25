@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "common/config_flags.hpp"
 #include "duckdb/common/common.hpp"
 
 namespace duckdb {
@@ -33,8 +34,8 @@ const char *TenzzaFusionPolicyName(TenzzaFusionPolicy policy);
 TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context);
 bool IsTenzzaProfileEnvEnabled();
 bool IsTenzzaProfileEnabled(ClientContext &context);
-bool IsTenzzaSpecializationsDisabledEnv();
-bool IsTenzzaSpecializationsDisabled(const ClientContext &client);
+ExecutionTier ResolveTenzzaEnvExecutionTier();
+ExecutionTier ResolveTenzzaExecutionTier(const ClientContext &client);
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database);
 
 } // namespace tenzza

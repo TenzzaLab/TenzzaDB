@@ -61,9 +61,8 @@ bool OptimizerPipeline::RunLogicalStage(ClientContext &context,
     if (!plan) {
         return false;
     }
-    const bool tier1_base = (cfg.execution_tier == ExecutionTier::Tier1Base);
     RunGpuPostOptimizerWithTelemetryForDevice(context, plan, cfg.device_id, stats_out,
-                                              telemetry_out, tier1_base);
+                                              telemetry_out, cfg.execution_tier);
     return plan != nullptr;
 }
 
