@@ -156,10 +156,8 @@ bool TryLowerJoinResidualProgram(const Expression &predicate, const DeviceTable 
 // Recursive tree entrypoint (implemented in fragment_executor.cpp).
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node);
 
-// Core unary/scan/agg/sort operators (implemented in ops_agg.cpp).
-DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteProjectionNode(ExecRuntimeState &state, const ExecNode &node);
+// Aggregate, sort/limit/distinct, and deduplication entrypoints
+// (implemented in ops_agg_dispatch.cpp, ops_sort_limit.cpp, and ops_common.cpp).
 DeviceTable ExecuteAggregateNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node);
@@ -167,14 +165,9 @@ DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable DeduplicateTableOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                      const std::vector<idx_t> &key_col_indices);
 
-// Join, correlated delim, CTE, window, and set-op operators (implemented in ops_join_sort.cpp).
-DeviceTable ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteDelimJoinNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteDelimGetNode(ExecRuntimeState &state, const ExecNode &node);
+// CTE operators (implemented in ops_join_delim_setop.cpp).
 DeviceTable ExecuteMaterializedCteNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable ExecuteCteRefNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteWindowNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteSetOpNode(ExecRuntimeState &state, const ExecNode &node);
 
 } // namespace tenzza
 } // namespace duckdb

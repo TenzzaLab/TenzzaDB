@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 
 namespace tenzza::common::text::printf_cast {
 
@@ -1184,24 +1183,24 @@ TENZZA_HD TENZZA_FORCEINLINE bool IsSignedIntCastDType(uint8_t dt) {
 }
 
 TENZZA_HD TENZZA_FORCEINLINE int64_t CastSignedMinFor(uint8_t dt) {
-    if (dt == TENZZA_DTYPE_I8) return std::numeric_limits<int8_t>::min();
-    if (dt == TENZZA_DTYPE_I16) return std::numeric_limits<int16_t>::min();
-    if (dt == TENZZA_DTYPE_I32) return std::numeric_limits<int32_t>::min();
-    return std::numeric_limits<int64_t>::min();
+    if (dt == TENZZA_DTYPE_I8) return INT8_MIN;
+    if (dt == TENZZA_DTYPE_I16) return INT16_MIN;
+    if (dt == TENZZA_DTYPE_I32) return INT32_MIN;
+    return INT64_MIN;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE int64_t CastSignedMaxFor(uint8_t dt) {
-    if (dt == TENZZA_DTYPE_I8) return std::numeric_limits<int8_t>::max();
-    if (dt == TENZZA_DTYPE_I16) return std::numeric_limits<int16_t>::max();
-    if (dt == TENZZA_DTYPE_I32) return std::numeric_limits<int32_t>::max();
-    return std::numeric_limits<int64_t>::max();
+    if (dt == TENZZA_DTYPE_I8) return INT8_MAX;
+    if (dt == TENZZA_DTYPE_I16) return INT16_MAX;
+    if (dt == TENZZA_DTYPE_I32) return INT32_MAX;
+    return INT64_MAX;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE uint64_t CastUnsignedMaxFor(uint8_t dt) {
-    if (dt == TENZZA_DTYPE_U8) return std::numeric_limits<uint8_t>::max();
-    if (dt == TENZZA_DTYPE_U16) return std::numeric_limits<uint16_t>::max();
-    if (dt == TENZZA_DTYPE_U32) return std::numeric_limits<uint32_t>::max();
-    return std::numeric_limits<uint64_t>::max();
+    if (dt == TENZZA_DTYPE_U8) return UINT8_MAX;
+    if (dt == TENZZA_DTYPE_U16) return UINT16_MAX;
+    if (dt == TENZZA_DTYPE_U32) return UINT32_MAX;
+    return UINT64_MAX;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE bool ParseDecimal64DuckDB(const uint8_t *s, uint32_t len,
@@ -1224,12 +1223,12 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseDecimal64DuckDB(const uint8_t *s, uint32_
     const uint32_t ku = static_cast<uint32_t>(keep);
     for (uint32_t i = 0u; i < ku; ++i) {
         const uint8_t d = (i < num.ndig) ? num.digs[i] : 0u;
-        if (acc > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+        if (acc > (UINT64_MAX - d) / 10ULL) return false;
         acc = acc * 10ULL + static_cast<uint64_t>(d);
     }
     const uint8_t next_d = (ku < num.ndig) ? num.digs[ku] : 0u;
     if (next_d >= 5u) {
-        if (acc == std::numeric_limits<uint64_t>::max()) return false;
+        if (acc == UINT64_MAX) return false;
         ++acc;
     }
     const uint64_t max_lim = tenzza::common::semantics::Pow10U64(static_cast<uint32_t>(width));
@@ -1436,7 +1435,7 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseFloatDuckDB(const uint8_t *s, uint32_t le
     for (uint32_t i = 0u; i < take; ++i) {
         mant = mant * 10ULL + static_cast<uint64_t>(num.digs[i]);
     }
-    if (num.ndig > 19u && num.digs[19] >= 5u && mant < std::numeric_limits<uint64_t>::max()) {
+    if (num.ndig > 19u && num.digs[19] >= 5u && mant < UINT64_MAX) {
         ++mant;
     }
 
