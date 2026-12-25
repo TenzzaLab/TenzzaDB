@@ -1365,7 +1365,7 @@ kernel void jf_probe_mark_direct(device const uint *heads [[buffer(0)]],
     }
 }
 
-// Reverse-Probe SEMI/ANTI with 512 KB L2 Bloom Filter (when builds >> probes, e.g. TPC-H Q04 38M x 574K!)
+// Reverse-Probe SEMI/ANTI with 512 KB L2 Bloom Filter when build cardinality greatly exceeds probes.
 kernel void jf_rev_build_probe_ht(device atomic_uint *heads [[buffer(0)]],
                                   device uint *links [[buffer(1)]],
                                   device atomic_uint *bloom [[buffer(2)]],
@@ -1454,7 +1454,7 @@ kernel void jf_rev_emit_semi_anti(device const uint *probeMatched [[buffer(0)]],
     }
 }
 
-// Compacted Reverse-Probe SEMI/ANTI for filtered probes where effProbes << builds (e.g. TPC-H Q04: 574K active in 15M x 37.9M!)
+// Compacted Reverse-Probe SEMI/ANTI for selective filtered probes where active probes << builds.
 kernel void jf_rev_build_compact_ht(device const uint *activeRows [[buffer(0)]],
                                     device atomic_uint *heads [[buffer(1)]],
                                     device uint *links [[buffer(2)]],

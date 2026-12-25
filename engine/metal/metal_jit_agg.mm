@@ -218,7 +218,7 @@ int jitEvalFusedAggGrouped(const TenzzaTableDesc &table,
     if (plan.ndv_hint > 0ull && plan.ndv_hint <= 16ull && plan.num_aggs >= 4u) {
         kSmemSlots = 64u;
     }
-    // Never waste time overflowing SMEM HT on high-cardinality groups (Q42/q001/q003)!
+    // Skip threadgroup SMEM HT when estimated group cardinality exceeds 2x SMEM slot capacity.
     if (plan.ndv_hint > U64(kSmemSlots) * 2ull) return 1;
     const U32 kGlobalCap = kSmemSlots;
 

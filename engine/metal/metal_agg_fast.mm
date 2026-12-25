@@ -572,7 +572,7 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
 
 namespace m8 {
 // ============================================================================
-// 2. COMPACT HIGH-CARD NUMERIC HASH AGG + FUSED GPU TOP-K (Q32, etc.)
+// 2. COMPACT HIGH-CARD NUMERIC HASH AGG + FUSED GPU TOP-K
 // ============================================================================
 // Returns 0 on success, <0 on error, >0 to delegate to generic bounded().
 int tryFastHighCardTopK(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
@@ -709,7 +709,7 @@ int tryFastHighCardTopK(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &p
         // Small group count: extract all groups directly
         cutLo = 0ull; cutHi = UINT64_MAX; capEqual = 0u; maxCand = totalGroups;
     } else if (!hasSec && (minOrd == maxOrd || nonNullGroups == 0ull)) {
-        // All groups tied (e.g., Q32 10M distinct keys all with COUNT(*) = 1) & no secondary ORDER BY:
+        // All groups tied (e.g., high-cardinality unique keys with uniform COUNT(*) = 1) & no secondary ORDER BY:
         // Any targetK occupied slots are an exact valid Top-K!
         cutLo = minOrd; cutHi = maxOrd;
         capEqual = U32(targetK);
@@ -922,7 +922,7 @@ int tryFastHighCardTopK(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &p
 }
 
 // ============================================================================
-// 2B. NON-LIMIT COMPACT TAGGED + SIMD RUN-COALESCED HIGH-CARD HASH AGG (TPCH Q18/Q13, etc.)
+// 2B. NON-LIMIT COMPACT TAGGED + SIMD RUN-COALESCED HIGH-CARD HASH AGG
 // ============================================================================
 
 struct AfInlineDistCfg {
@@ -1214,7 +1214,7 @@ int tryFastHighCardCompact(const TenzzaTableDesc &input, const TenzzaAggPlanDesc
 // 3. FAST HASH-GROUPED AGG WITH COUNT(DISTINCT) (replaces Groups::build sort!)
 // ============================================================================
 // Eliminates multi-pass 10M-row radix sort in Groups::build for 1-key & 2-key
-// numeric grouped aggs containing COUNT(DISTINCT) (q017, q019, Q08, Q09, TPCH Q16).
+// numeric grouped aggs containing COUNT(DISTINCT) across low-to-high cardinality inputs.
 int tryFastHashGroupDistinct(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
                              TenzzaAggResultDesc &out) {
     if (int bmRc = m8::tryAutoSmallSpanBitmaskDistinct(input, plan, out); bmRc <= 0) return bmRc;

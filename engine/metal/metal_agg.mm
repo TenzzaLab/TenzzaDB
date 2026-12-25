@@ -1814,7 +1814,7 @@ extern "C" int32_t tenzza_agg_eval_fused(const TenzzaTableDesc *input, const Ten
         work.d_global_filter_bitmask_or_null = static_cast<uint64_t *>(mask.ptr);
     }
     // Compact low-selectivity global filter bitmask BEFORE materializing agg/key expressions!
-    // Avoids allocating & evaluating 960 MB temp arrays over 60M rows when only 3.8% survive (e.g. TPC-H Q15!).
+    // Avoids allocating & evaluating large temporary expression buffers over full-table inputs when filter selectivity is low.
     std::deque<Buffer> compactBufs;
     std::vector<Column> compactAggColsStore;
     std::vector<const Column *> compactAggColPtrs;

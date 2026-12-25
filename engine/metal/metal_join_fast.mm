@@ -173,7 +173,7 @@ int tryFastDirectJoin(const TenzzaColumnView *cols, uint32_t stride, uint32_t bu
     const U64 rows = U64(probes) + (effOuter ? U64(builds) : 0ull);
     if (rows > INT32_MAX) return 1;
 
-    // Reverse-Probe SEMI/ANTI with 512 KB L2 Bloom Filter when builds >> effProbes (e.g. TPC-H Q04 38M x 574K!).
+    // Reverse-Probe SEMI/ANTI with 512 KB L2 Bloom Filter when build cardinality greatly exceeds active filtered probes.
     const bool revSemiMask = semi && mask && !mark && !effOuter && (out->d_mark_valid_bits_out != nullptr);
     const bool revSemiIds = semi && !mask && !mark && !effOuter && (out->d_probe_row_ids_out != nullptr) &&
                             (out->d_build_row_ids_out == nullptr);

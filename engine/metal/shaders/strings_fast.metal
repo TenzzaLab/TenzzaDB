@@ -884,7 +884,7 @@ kernel void str_bloom_topk_compact(device const uint *htRep [[buffer(0)]],
     }
 }
 
-// ---------- Fused LocalDict / NativeComp Slice-Group-Agg (Q28, q024, general!) ----------
+// ---------- Fused LocalDict / NativeComp String Slice/Capture Group-Agg ----------
 struct StrSliceAggArgs {
     uint rows;
     uint htMask;

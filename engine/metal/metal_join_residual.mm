@@ -619,7 +619,7 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
     const uint64_t *inMaskPtrEarly = filtered ? out->d_mark_valid_bits_out : nullptr;
     const uint32_t maskWordsEarly = uint32_t((uint64_t(probes) + 63ull) / 64ull);
 
-    // Reverse-Probe SEMI/ANTI with L2 Bloom Filter when builds >> probes (e.g. TPC-H Q21 60M x 734K!).
+    // Reverse-Probe SEMI/ANTI with L2 Bloom Filter when build cardinality greatly exceeds probes.
     // Builds a tiny L2-resident HT + 512 KB Bloom on `probes` instead of a 1.2 GB HT on `builds`!
     if ((isSemi || isAnti) && probes > 0u && uint64_t(builds) > uint64_t(probes) * 4ull && probes <= (1u << 22)) {
         const uint64_t pHtCap = std::bit_ceil(std::max<uint64_t>(16ull, uint64_t(probes) * 2ull));

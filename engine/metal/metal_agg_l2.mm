@@ -412,7 +412,7 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
     cfg.totalAccWords = totalAccWords;
     cfg.hasMin = hasMin ? 1u : 0u;
 
-    // Strip dummy all-1s d_valid_bits on 1-key scalar high-row plans so Q21[2] & Q13[4] hit fast 16B SIMD-run Tiny!
+    // Strip dummy all-1s d_valid_bits on 1-key scalar high-row plans so non-null inputs hit fast 16B SIMD-run Tiny!
     if (allKeysScalar && plan.num_keys == 1u && !keyIsXform[0] && rows >= 262144ull) {
         const Column &k0c = input.cols[plan.keys[0].col_idx];
         if (cfg.keys[0].valid && !cfg.keys[0].indexedIds && isBitmaskAllValid(k0c.d_valid_bits, rows)) {
@@ -1227,7 +1227,7 @@ int tryAutoSmallSpanBitmaskDistinct(const TenzzaTableDesc &input, const TenzzaAg
 
     // Exact mathematical lower-bound early reject: for ANY subset S of active rows,
     // (max(S) - min(S)) <= (max(all) - min(all)). Sampling 256 evenly-spaced rows on UMA
-    // takes ~2 us (0 GPU flushes) and immediately rejects wide-span columns like UserID/WindowName!
+    // takes ~2 us (0 GPU flushes) and immediately rejects wide-span integer key distributions!
     if (!m8::shaderValidationEnabled() && !m8::isPtrPending(plan.d_global_filter_bitmask_or_null)) {
         const U64 *gMask = plan.d_global_filter_bitmask_or_null;
         const U64 step = std::max<U64>(1ull, rows / 256ull);
