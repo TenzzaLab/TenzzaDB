@@ -385,7 +385,8 @@ inline bool IsNativeGpuScalarFuncName(const std::string &name) {
         name == "acos" || name == "atan" || name == "atan2" || name == "sinh" ||
         name == "cosh" || name == "tanh" || name == "asinh" || name == "acosh" ||
         name == "atanh" || name == "cot" || name == "degrees" || name == "radians" ||
-        name == "greatest" || name == "least" || name == "nullif" || name == "error") {
+        name == "greatest" || name == "least" || name == "nullif" ||
+        name == "constant_or_null" || name == "error") {
         return true;
     }
     // String, Regex, Hash, Encode, Similarity
@@ -610,6 +611,9 @@ inline bool MatchZeroMatListVarcharFusion(const BoundFunctionExpression &fn,
 inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
                                             const std::string &name) {
     if (name == "error") {
+        return true;
+    }
+    if (name == "constant_or_null" && fn.children.size() >= 2u) {
         return true;
     }
     if (name == "normalized_interval" && fn.children.size() == 1u && fn.children[0] &&

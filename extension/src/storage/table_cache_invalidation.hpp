@@ -10,9 +10,6 @@
 #include "duckdb/common/string.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/storage/data_table.hpp"
-#include "duckdb/storage/table_storage_info.hpp"
-#include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/transaction/local_storage.hpp"
 
 #include <cstdint>
 
@@ -78,56 +75,13 @@ bool IsTableCleanForGpuResidentCache(ClientContext &ctx, DuckTableEntry &dt);
 // Authoritative minimalist MVCC visibility boundary (SC-18b) applied before entering
 // `RESIDENT_STORE` (covering BOTH plain persistent DuckDB tables AND `.tzdb`-attached
 // companion tables):
-//   1. Deleted catalog entry -> DIRTY_UNCOMMITTED_TX.
-//   2. Uncommitted LocalStorage rows (INSERT/append) -> DIRTY_UNCOMMITTED_TX.
-//   3. Any RowGroup partition with count_type != COUNT_EXACT (uncommitted or
-//      uncheckpointed DELETE / version_info) -> DIRTY_UNCOMMITTED_TX.
-//   4. Any ColumnSegmentInfo with has_updates (uncommitted or uncheckpointed UPDATE)
-//      -> DIRTY_UNCOMMITTED_TX; any !persistent segment -> UNCHECKPOINTED_OR_INMEMORY.
-//   5. Delegates final WAL/checkpoint/epoch verification to IsTableCleanForGpuResidentCache
-//      and returns {CLEAN_COMMITTED, ComputeVersionedGpuTableHash(dt)} ONLY when 100% clean.
-inline TableMvccSnapshot CheckTableMvccForResidentCache(ClientContext &ctx, DuckTableEntry &dt) {
-    if (dt.deleted) {
-        return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
-    }
-    DuckTransaction &tx = DuckTransaction::Get(ctx, dt.catalog);
-    DataTable &storage = dt.GetStorage();
-    if (!storage.IsMainTable() || !storage.IsRoot()) {
-        return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
-    }
-    if (LocalStorage::Get(tx).Find(storage)) {
-        return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
-    }
-    const uint64_t total_rows = static_cast<uint64_t>(storage.GetTotalRows());
-    if (total_rows > 0ULL) {
-        const vector<PartitionStatistics> pstats = storage.GetPartitionStats(ctx);
-        uint64_t part_rows = 0ULL;
-        for (size_t i = 0u; i < pstats.size(); ++i) {
-            if (pstats[i].count_type != CountType::COUNT_EXACT) {
-                return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
-            }
-            part_rows += static_cast<uint64_t>(pstats[i].count);
-        }
-        if (part_rows != total_rows) {
-            return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
-        }
-        const vector<ColumnSegmentInfo> segs = storage.GetColumnSegmentInfo();
-        for (size_t i = 0u; i < segs.size(); ++i) {
-            const ColumnSegmentInfo &s = segs[i];
-            if (s.has_updates) {
-                return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
-            }
-            if (!s.persistent) {
-                return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
-            }
-        }
-    }
-    if (IsTableCleanForGpuResidentCache(ctx, dt)) {
-        return TableMvccSnapshot(TableMvccCacheStatus::CLEAN_COMMITTED,
-                                 ComputeVersionedGpuTableHash(dt));
-    }
-    return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
-}
+//   - O(1) fast path for read-only persistent tables (WAL==0, !ChangesMade, !LocalStorage),
+//     0-row `.tzdb` companion shells, and already-certified clean writable tables when
+//     no DML/DDL barrier, WAL write, row-count change, or catalog-version advance occurred
+//     and the transaction is not an older MVCC snapshot predating a post-DML clean checkpoint.
+//   - Full authoritative RowGroup/ColumnSegment inspection on first certification or after
+//     any DML/DDL invalidation, catching uncommitted/uncheckpointed INSERT/DELETE/UPDATE.
+TableMvccSnapshot CheckTableMvccForResidentCache(ClientContext &ctx, DuckTableEntry &dt);
 
 // Incrementally invalidates ONLY the cached GPU columns/sparse-RGs belonging to `table_name`
 // in `(db_path, schema_name)`, leaving all unrelated tables GPU-resident.

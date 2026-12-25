@@ -461,6 +461,48 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const Devic
         return EvalUnaryVmOp(state, TENZZA_EOP_CAST, src, fn.return_type, dt,
                              expr_cast::kLogicalCast, 0u, key);
     }
+    if (lname == "constant_or_null" && fn.children.size() >= 2u && fn.children[0]) {
+        if (fn.return_type.id() == LogicalTypeId::SQLNULL) {
+            return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        }
+        DeviceColumn val =
+            (fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL)
+                ? MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id)
+                : EvaluateExprOnGpu(state, input, *fn.children[0], site);
+        if (val.logical_type != fn.return_type) {
+            val = CastColumnOnGpu(state, val, fn.return_type);
+        }
+        bool has_any_null = false;
+        DeviceColumn any_null;
+        for (size_t i = 1u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) continue;
+            if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) {
+                return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+            }
+            DeviceColumn arg = EvaluateExprOnGpu(state, input, *fn.children[i], site);
+            if (!arg.IsStoreRef() && !arg.has_nulls) continue;
+            if (arg.IsStoreRef() && arg.dtype == TENZZA_DTYPE_VARCHAR) {
+                LoweredStringOp sop;
+                sop.op_kind = TENZZA_STR_OP_STRLEN_BYTES;
+                arg = EvaluateStringOpOnGpu(state, sop, arg);
+            }
+            DeviceColumn arg_is_null = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, arg,
+                                                     LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+            if (!has_any_null) {
+                any_null = std::move(arg_is_null);
+                has_any_null = true;
+            } else {
+                any_null = EvalBinaryVmOp(state, TENZZA_EOP_OR, any_null, arg_is_null,
+                                          LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+            }
+        }
+        if (!has_any_null) {
+            return val;
+        }
+        DeviceColumn all_null =
+            MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        return EvalCaseWhenVmOp(state, any_null, all_null, val, fn.return_type);
+    }
     if (lname == "octet_length" && fn.children.size() == 1u && fn.children[0] &&
         fn.children[0]->return_type.id() == LogicalTypeId::BLOB &&
         fn.return_type.id() == LogicalTypeId::BIGINT) {

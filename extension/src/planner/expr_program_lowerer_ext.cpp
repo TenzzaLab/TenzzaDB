@@ -1128,6 +1128,63 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
     uint8_t dec_w = 0, dec_s = 0;
     if (!MapTypeOrFail(fn.return_type, dst_dt, dec_w, dec_s, "function return")) return false;
 
+    if (lname == "constant_or_null" && fn.children.size() >= 2u && fn.children[0]) {
+        if (fn.return_type.IsNested() || dst_dt == TENZZA_DTYPE_VARCHAR) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "constant_or_null non-scalar return uses recursive GPU path");
+        }
+        uint8_t val_reg = 0u, null_reg = 0u;
+        if (!LowerNodeOrTypedNull(*fn.children[0], fn.return_type, val_reg)) return false;
+        if (RegDType(val_reg) != dst_dt) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                        "constant_or_null value dtype mismatch");
+        }
+        if (!EmitNullConst(fn.return_type, null_reg)) return false;
+        uint8_t any_null_reg = 0u;
+        bool have_any_null = false;
+        for (size_t i = 1u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) return false;
+            if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) {
+                out_reg = null_reg;
+                return true;
+            }
+            if (fn.children[i]->return_type.IsNested()) {
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "constant_or_null nested guard uses recursive GPU path");
+            }
+            uint8_t arg_reg = 0u;
+            if (!LowerNode(*fn.children[i], arg_reg)) return false;
+            if (RegDType(arg_reg) == TENZZA_DTYPE_VARCHAR) {
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "constant_or_null varchar guard uses recursive GPU path");
+            }
+            uint8_t is_null_reg = 0u;
+            if (!EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, arg_reg),
+                           is_null_reg)) {
+                return false;
+            }
+            if (!have_any_null) {
+                any_null_reg = is_null_reg;
+                have_any_null = true;
+            } else {
+                uint8_t next_any = 0u;
+                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_OR, TENZZA_DTYPE_BOOL,
+                                             any_null_reg, is_null_reg),
+                               next_any)) {
+                    return false;
+                }
+                any_null_reg = next_any;
+            }
+        }
+        if (!have_any_null) {
+            out_reg = val_reg;
+            return true;
+        }
+        return EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, dst_dt, any_null_reg,
+                                       null_reg, val_reg, 0u, dec_w, 0LL, dec_s),
+                         out_reg);
+    }
+
     if (fn.children.size() == 1 && fn.children[0] && (lname == "-" || lname == "abs")) {
         const bool is_neg = (lname == "-");
         const bool ret_num_ok =

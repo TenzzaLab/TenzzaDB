@@ -15,9 +15,11 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/checksum.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/operator/helper/physical_execute.hpp"
 #include "duckdb/execution/operator/helper/physical_prepare.hpp"
+#include "duckdb/execution/operator/persistent/physical_batch_insert.hpp"
 #include "duckdb/execution/operator/persistent/physical_delete.hpp"
 #include "duckdb/execution/operator/persistent/physical_insert.hpp"
 #include "duckdb/execution/operator/persistent/physical_update.hpp"
@@ -30,15 +32,21 @@
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/storage/block_manager.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/storage_info.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/local_storage.hpp"
+#include "duckdb/transaction/transaction_manager.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -47,6 +55,9 @@
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace duckdb {
@@ -117,6 +128,11 @@ struct TrackedTableState {
     uint64_t checkpoint_rows;
     uintptr_t checkpoint_storage_ptr;
     uint64_t checkpoint_storage_fingerprint;
+    uint64_t checkpoint_dml_barrier_epoch;
+    idx_t checkpoint_catalog_version;
+    uint64_t checkpoint_header_iteration;
+    bool has_checkpoint_header_iteration;
+    transaction_t clean_certified_min_start_time;
     std::unordered_set<uint64_t> active_hashes;
 
     TrackedTableState()
@@ -125,13 +141,159 @@ struct TrackedTableState {
           dirty_since_checkpoint(false),
           checkpoint_rows(0ULL),
           checkpoint_storage_ptr(0),
-          checkpoint_storage_fingerprint(0ULL) {}
+          checkpoint_storage_fingerprint(0ULL),
+          checkpoint_dml_barrier_epoch(0ULL),
+          checkpoint_catalog_version(0),
+          checkpoint_header_iteration(0ULL),
+          has_checkpoint_header_iteration(false),
+          clean_certified_min_start_time(0) {}
 };
+
+#if !defined(_WIN32)
+struct HeaderFdEntry {
+    int fd;
+    dev_t dev;
+    ino_t ino;
+
+    HeaderFdEntry(int fd_in, dev_t dev_in, ino_t ino_in) : fd(fd_in), dev(dev_in), ino(ino_in) {}
+    ~HeaderFdEntry() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    HeaderFdEntry(const HeaderFdEntry &) = delete;
+    HeaderFdEntry &operator=(const HeaderFdEntry &) = delete;
+};
+
+struct HeaderFdCache {
+    std::mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<HeaderFdEntry>> entries;
+};
+
+HeaderFdCache &DbHeaderFdCache() {
+    static HeaderFdCache cache;
+    return cache;
+}
+
+void EvictDbHeaderFd(const std::string &db_path) {
+    if (db_path.empty()) {
+        return;
+    }
+    auto &cache = DbHeaderFdCache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    cache.entries.erase(db_path);
+}
+
+bool ParseDuckDbHeaderIteration(uint8_t *hdr_base, uint64_t &iter_out) {
+    const size_t kHdrSize = static_cast<size_t>(Storage::FILE_HEADER_SIZE);
+    const size_t kBlkHdr = static_cast<size_t>(Storage::DEFAULT_BLOCK_HEADER_SIZE);
+    uint64_t stored_csum = 0ULL;
+    std::memcpy(&stored_csum, hdr_base, sizeof(uint64_t));
+    const uint64_t computed_csum = Checksum(hdr_base + kBlkHdr, kHdrSize - kBlkHdr);
+    if (stored_csum != computed_csum) {
+        return false;
+    }
+    std::memcpy(&iter_out, hdr_base + kBlkHdr, sizeof(uint64_t));
+    return true;
+}
+#else
+void EvictDbHeaderFd(const std::string &) {}
+#endif
+
+// O(1) authoritative DuckDB checkpoint epoch reader (~1 us from OS page cache).
+// Reads both alternating persisted DatabaseHeader pages (h1 at FILE_HEADER_SIZE,
+// h2 at FILE_HEADER_SIZE * 2), verifies each header's DuckDB checksum, and returns
+// max(h1.iteration, h2.iteration). Fails closed (returns false) for remote, encrypted,
+// non-default block-header, non-POSIX, or mid-write/corrupt header states.
+bool ReadDuckDbCheckpointHeaderIteration(StorageManager &manager, uint64_t &iter_out) {
+    iter_out = 0ULL;
+#if defined(_WIN32)
+    (void)manager;
+    return false;
+#else
+    if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
+        manager.InMemory()) {
+        return false;
+    }
+    BlockManager &bm = manager.GetBlockManager();
+    if (bm.IsRemote() || bm.InMemory()) {
+        return false;
+    }
+    if (bm.GetBlockHeaderSize() != Storage::DEFAULT_BLOCK_HEADER_SIZE) {
+        return false;
+    }
+    const std::string db_path = manager.GetDBPath();
+    if (db_path.empty()) {
+        return false;
+    }
+    struct stat st_path;
+    if (::stat(db_path.c_str(), &st_path) != 0 || !S_ISREG(st_path.st_mode)) {
+        return false;
+    }
+    const size_t kHdrSize = static_cast<size_t>(Storage::FILE_HEADER_SIZE);
+    if (st_path.st_size < static_cast<off_t>(kHdrSize * 3u)) {
+        return false;
+    }
+
+    std::shared_ptr<HeaderFdEntry> holder;
+    {
+        auto &cache = DbHeaderFdCache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto it = cache.entries.find(db_path);
+        if (it != cache.entries.end() && it->second &&
+            it->second->dev == st_path.st_dev && it->second->ino == st_path.st_ino) {
+            holder = it->second;
+        }
+    }
+    if (!holder) {
+        const int fd = ::open(db_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        struct stat st_fd;
+        if (::fstat(fd, &st_fd) != 0 || !S_ISREG(st_fd.st_mode) ||
+            st_fd.st_size < static_cast<off_t>(kHdrSize * 3u)) {
+            ::close(fd);
+            return false;
+        }
+        holder = std::make_shared<HeaderFdEntry>(fd, st_fd.st_dev, st_fd.st_ino);
+        auto &cache = DbHeaderFdCache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.entries.size() >= 64u && cache.entries.find(db_path) == cache.entries.end()) {
+            cache.entries.erase(cache.entries.begin());
+        }
+        cache.entries[db_path] = holder;
+    }
+
+    const size_t kTwoHdrs = kHdrSize * 2u;
+    uint8_t buf[Storage::FILE_HEADER_SIZE * 2u];
+    size_t got = 0u;
+    while (got < kTwoHdrs) {
+        const ssize_t n = ::pread(holder->fd, buf + got, kTwoHdrs - got,
+                                  static_cast<off_t>(kHdrSize + got));
+        if (n <= 0) {
+            return false;
+        }
+        got += static_cast<size_t>(n);
+    }
+    uint64_t iter1 = 0ULL;
+    uint64_t iter2 = 0ULL;
+    if (!ParseDuckDbHeaderIteration(buf, iter1) ||
+        !ParseDuckDbHeaderIteration(buf + kHdrSize, iter2)) {
+        return false;
+    }
+    iter_out = (iter1 >= iter2) ? iter1 : iter2;
+    return true;
+#endif
+}
 
 struct MutationRegistryState {
     std::mutex mu;
     std::unordered_map<std::string, TrackedTableState> tables;
+    uint64_t dml_barrier_epoch;
     TableCacheInvalidationStats stats;
+
+    MutationRegistryState() : dml_barrier_epoch(0ULL) {}
 };
 
 MutationRegistryState &Registry() {
@@ -179,33 +341,63 @@ uint64_t MixBaseHash(const std::string &db_path, const std::string &schema,
 //   4. Computes a deterministic storage fingerprint over all persistent block IDs,
 //      offsets, row counts, and segment stats so any CHECKPOINT rewrite invalidates old
 //      GPU cache entries automatically.
+uint64_t ComputeVersionedHashLocked(TrackedTableState &st,
+                                    const std::shared_ptr<TzdbTableHandle> &tz,
+                                    const std::string &db_path,
+                                    const std::string &schema_name,
+                                    const std::string &table_name,
+                                    uintptr_t storage_ptr) {
+    st.db_path = db_path;
+    const uint64_t h = tz ? tz->table_hash()
+                          : MixBaseHash(db_path, schema_name, table_name, storage_ptr, st.epoch);
+    st.active_hashes.insert(h);
+    return h;
+}
+
 bool InspectWritableTableStorageClean(ClientContext *ctx_or_null, DuckTableEntry &dt,
-                                      uint64_t &fingerprint_out) {
+                                      uint64_t &fingerprint_out,
+                                      TableMvccCacheStatus *dirty_status_out = nullptr) {
     fingerprint_out = 0ULL;
+    auto set_status = [&](TableMvccCacheStatus s) {
+        if (dirty_status_out) {
+            *dirty_status_out = s;
+        }
+    };
+    if (dt.deleted) {
+        set_status(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX);
+        return false;
+    }
     DataTable &storage = dt.GetStorage();
     if (!storage.IsMainTable() || !storage.IsRoot()) {
+        set_status(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX);
         return false;
     }
     const uint64_t total_rows = static_cast<uint64_t>(storage.GetTotalRows());
     if (ctx_or_null != nullptr) {
         if (LocalStorage::Get(DuckTransaction::Get(*ctx_or_null, dt.catalog)).Find(storage)) {
+            set_status(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX);
             return false;
         }
-        const vector<PartitionStatistics> pstats = storage.GetPartitionStats(*ctx_or_null);
-        uint64_t part_rows = 0ULL;
-        for (size_t i = 0; i < pstats.size(); ++i) {
-            if (pstats[i].count_type != CountType::COUNT_EXACT) {
+        if (total_rows > 0ULL) {
+            const vector<PartitionStatistics> pstats = storage.GetPartitionStats(*ctx_or_null);
+            uint64_t part_rows = 0ULL;
+            for (size_t i = 0; i < pstats.size(); ++i) {
+                if (pstats[i].count_type != CountType::COUNT_EXACT) {
+                    set_status(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX);
+                    return false;
+                }
+                part_rows += static_cast<uint64_t>(pstats[i].count);
+            }
+            if (part_rows != total_rows) {
+                set_status(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX);
                 return false;
             }
-            part_rows += static_cast<uint64_t>(pstats[i].count);
-        }
-        if (part_rows != total_rows) {
-            return false;
         }
     }
 
     const vector<ColumnSegmentInfo> segs = storage.GetColumnSegmentInfo();
     if (total_rows > 0ULL && segs.empty()) {
+        set_status(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY);
         return false;
     }
     uint64_t fp = 0xCBF29CE484222325ULL;
@@ -213,7 +405,12 @@ bool InspectWritableTableStorageClean(ClientContext *ctx_or_null, DuckTableEntry
     MixU64(fp, static_cast<uint64_t>(storage.ColumnCount()));
     for (size_t i = 0; i < segs.size(); ++i) {
         const ColumnSegmentInfo &s = segs[i];
-        if (s.has_updates || !s.persistent) {
+        if (s.has_updates) {
+            set_status(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX);
+            return false;
+        }
+        if (!s.persistent) {
+            set_status(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY);
             return false;
         }
         MixU64(fp, static_cast<uint64_t>(s.row_group_index));
@@ -280,10 +477,37 @@ void CollectDmlTargetTables(const LogicalOperator &op, std::vector<TableKey> &ou
 
 void CollectPhysicalDmlTargetTables(const PhysicalOperator &op, std::vector<TableKey> &out) {
     switch (op.type) {
-    case PhysicalOperatorType::INSERT: {
-        const auto &ins = op.Cast<PhysicalInsert>();
-        if (ins.insert_table) {
-            RecordTableKey(*ins.insert_table, out);
+    case PhysicalOperatorType::INSERT:
+    case PhysicalOperatorType::CREATE_TABLE_AS: {
+        const auto *ins = dynamic_cast<const PhysicalInsert *>(&op);
+        if (ins != nullptr) {
+            if (ins->insert_table) {
+                RecordTableKey(*ins->insert_table, out);
+            } else if (ins->schema && ins->info) {
+                TableKey k;
+                k.db_path =
+                    const_cast<AttachedDatabase &>(ins->schema->ParentCatalog().GetAttached()).GetStorageManager().GetDBPath();
+                k.schema = ins->schema->name;
+                k.table = ins->info->Base().table;
+                out.push_back(std::move(k));
+            }
+        }
+        break;
+    }
+    case PhysicalOperatorType::BATCH_INSERT:
+    case PhysicalOperatorType::BATCH_CREATE_TABLE_AS: {
+        const auto *bins = dynamic_cast<const PhysicalBatchInsert *>(&op);
+        if (bins != nullptr) {
+            if (bins->insert_table) {
+                RecordTableKey(*bins->insert_table, out);
+            } else if (bins->schema && bins->info) {
+                TableKey k;
+                k.db_path =
+                    const_cast<AttachedDatabase &>(bins->schema->ParentCatalog().GetAttached()).GetStorageManager().GetDBPath();
+                k.schema = bins->schema->name;
+                k.table = bins->info->Base().table;
+                out.push_back(std::move(k));
+            }
         }
         break;
     }
@@ -390,54 +614,156 @@ bool IsTableEligibleForFastGpuStorePlan(DuckTableEntry &dt) {
         manager.InMemory()) {
         return false;
     }
+    DataTable &storage = dt.GetStorage();
+    const std::string db_path = manager.GetDBPath();
+    const TableKey k{db_path, dt.schema.name, dt.name};
+    const std::string canonical = k.Canonical();
+    const uint64_t total_rows = static_cast<uint64_t>(storage.GetTotalRows());
+    const uintptr_t storage_ptr = reinterpret_cast<uintptr_t>(&storage);
+    uint64_t header_iter = 0ULL;
+    const bool has_header_iter = ReadDuckDbCheckpointHeaderIteration(manager, header_iter);
+    if (!dt.deleted && storage.IsMainTable() && storage.IsRoot() && manager.GetWALSize() == 0 &&
+        has_header_iter) {
+        auto &reg = Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.tables.find(canonical);
+        if (it != reg.tables.end() && it->second.clean_checkpointed &&
+            !it->second.dirty_since_checkpoint && it->second.checkpoint_rows == total_rows &&
+            it->second.checkpoint_storage_ptr == storage_ptr &&
+            it->second.checkpoint_dml_barrier_epoch == reg.dml_barrier_epoch &&
+            it->second.has_checkpoint_header_iteration &&
+            it->second.checkpoint_header_iteration == header_iter) {
+            return true;
+        }
+    }
     uint64_t storage_fp = 0ULL;
     if (!InspectWritableTableStorageClean(nullptr, dt, storage_fp)) {
         return false;
     }
-    const std::string db_path = manager.GetDBPath();
-    const TableKey k{db_path, dt.schema.name, dt.name};
-    const std::string canonical = k.Canonical();
     auto &reg = Registry();
     std::lock_guard<std::mutex> lk(reg.mu);
     auto it = reg.tables.find(canonical);
     if (it != reg.tables.end() && it->second.dirty_since_checkpoint &&
-        it->second.checkpoint_storage_fingerprint == storage_fp) {
+        it->second.checkpoint_storage_fingerprint == storage_fp &&
+        (!has_header_iter || !it->second.has_checkpoint_header_iteration ||
+         it->second.checkpoint_header_iteration == header_iter)) {
         return false;
     }
     return true;
 }
 
-bool IsTableCleanForGpuResidentCache(ClientContext &ctx, DuckTableEntry &dt) {
-    if (!dt.deleted && FindTzdbForDuckTable(ctx, dt)) {
-        if (LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage())) {
-            return false;
-        }
-        return true;
+TableMvccSnapshot CheckTableMvccForResidentCache(ClientContext &ctx, DuckTableEntry &dt) {
+    if (dt.deleted) {
+        return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
     }
-    auto &attached = dt.ParentCatalog().GetAttached();
-    auto &manager = attached.GetStorageManager();
-    if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-        manager.InMemory()) {
-        return false;
+    DataTable &storage = dt.GetStorage();
+    if (!storage.IsMainTable() || !storage.IsRoot()) {
+        return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
     }
-    if (attached.IsReadOnly()) {
-        if (manager.GetWALSize() != 0) {
-            return false;
-        }
-        return !LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage());
-    }
-    if (!WritableResidentCacheEnabled()) {
-        return false;
+    DuckTransaction &tx = DuckTransaction::Get(ctx, dt.catalog);
+    if (LocalStorage::Get(tx).Find(storage)) {
+        return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
     }
 
+    auto &attached = dt.ParentCatalog().GetAttached();
+    auto &manager = attached.GetStorageManager();
+    const bool is_sf = (dynamic_cast<SingleFileStorageManager *>(&manager) != nullptr);
+    const bool persistent_loaded = is_sf && manager.IsLoaded() && !manager.InMemory();
+    const idx_t wal_size = persistent_loaded ? manager.GetWALSize() : 0;
+    const std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt);
+    const uint64_t total_rows = static_cast<uint64_t>(storage.GetTotalRows());
+    const bool tx_changes_made = tx.ChangesMade();
     const std::string db_path = manager.GetDBPath();
     const TableKey k{db_path, dt.schema.name, dt.name};
     const std::string canonical = k.Canonical();
-    const uint64_t total_rows = static_cast<uint64_t>(dt.GetStorage().GetTotalRows());
-    const uintptr_t storage_ptr = reinterpret_cast<uintptr_t>(&dt.GetStorage());
+    const uintptr_t storage_ptr = reinterpret_cast<uintptr_t>(&storage);
 
+    // 1. O(1) fast path for read-only persistent tables (plain DuckDB or .tzdb companion).
+    if (attached.IsReadOnly()) {
+        if (tx_changes_made) {
+            return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
+        }
+        if (!tz && !persistent_loaded) {
+            return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
+        }
+        if (is_sf && wal_size != 0) {
+            return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
+        }
+        auto &reg = Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        TrackedTableState &st = reg.tables[canonical];
+        const uint64_t h = ComputeVersionedHashLocked(
+            st, tz, db_path, dt.schema.name, dt.name, storage_ptr);
+        return TableMvccSnapshot(TableMvccCacheStatus::CLEAN_COMMITTED, h);
+    }
+
+    // 2. O(1) fast path for 0-row `.tzdb` companion shells (uncommitted INSERT already
+    //    rejected above via LocalStorage::Find; committed INSERT raises total_rows > 0).
+    if (tz && total_rows == 0ULL) {
+        if (is_sf && wal_size != 0) {
+            return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
+        }
+        auto &reg = Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        TrackedTableState &st = reg.tables[canonical];
+        const uint64_t h = ComputeVersionedHashLocked(
+            st, tz, db_path, dt.schema.name, dt.name, storage_ptr);
+        return TableMvccSnapshot(TableMvccCacheStatus::CLEAN_COMMITTED, h);
+    }
+
+    // 3. Writable persistent tables (both plain DuckDB AND populated `.tzdb` companions).
+    if (!persistent_loaded) {
+        return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
+    }
+    if (!tz && !WritableResidentCacheEnabled()) {
+        return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
+    }
+
+    DuckTransactionManager *tx_mgr =
+        dynamic_cast<DuckTransactionManager *>(&TransactionManager::Get(attached));
+    const idx_t wal_before = wal_size;
+    const uint64_t total_rows_before = total_rows;
+    const idx_t cat_ver_before = tx_mgr ? tx_mgr->GetCatalogVersion(tx) : 0;
+    uint64_t header_iter_before = 0ULL;
+    const bool has_header_iter_before =
+        ReadDuckDbCheckpointHeaderIteration(manager, header_iter_before);
+
+    // 3a. Snapshot barrier_before strictly before 3b AND perform O(1) clean-checkpointed
+    //     cache lookup when no DML/DDL barrier, WAL write, persisted header iteration
+    //     advance, local tx change, row-count change, or catalog-version advance occurred.
+    uint64_t barrier_before = 0ULL;
+    {
+        auto &reg = Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        barrier_before = reg.dml_barrier_epoch;
+        if (!tx_changes_made && wal_before == 0 && has_header_iter_before) {
+            auto it = reg.tables.find(canonical);
+            if (it != reg.tables.end()) {
+                TrackedTableState &st = it->second;
+                if (st.clean_checkpointed && !st.dirty_since_checkpoint &&
+                    st.checkpoint_rows == total_rows_before &&
+                    st.checkpoint_storage_ptr == storage_ptr &&
+                    st.checkpoint_dml_barrier_epoch == barrier_before &&
+                    st.checkpoint_catalog_version == cat_ver_before &&
+                    st.has_checkpoint_header_iteration &&
+                    st.checkpoint_header_iteration == header_iter_before) {
+                    if (st.clean_certified_min_start_time > 0 &&
+                        tx.start_time < st.clean_certified_min_start_time) {
+                        return TableMvccSnapshot(TableMvccCacheStatus::DIRTY_UNCOMMITTED_TX, 0ULL);
+                    }
+                    const uint64_t h = ComputeVersionedHashLocked(
+                        st, tz, db_path, dt.schema.name, dt.name, storage_ptr);
+                    return TableMvccSnapshot(TableMvccCacheStatus::CLEAN_COMMITTED, h);
+                }
+            }
+        }
+    }
+
+    // 3b. Authoritative cold / post-DML storage inspection (runs once per clean epoch).
     uint64_t storage_fp = 0ULL;
-    const bool storage_clean = InspectWritableTableStorageClean(&ctx, dt, storage_fp);
+    TableMvccCacheStatus dirty_status = TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY;
+    const bool storage_clean =
+        InspectWritableTableStorageClean(&ctx, dt, storage_fp, &dirty_status);
 
     std::vector<uint64_t> stale_hashes;
     if (!storage_clean) {
@@ -462,36 +788,71 @@ bool IsTableCleanForGpuResidentCache(ClientContext &ctx, DuckTableEntry &dt) {
             std::lock_guard<std::mutex> lk(reg.mu);
             reg.stats.bytes_invalidated += freed;
         }
-        return false;
+        return TableMvccSnapshot(dirty_status, 0ULL);
     }
 
-    // Authoritative DuckDB storage check proved:
-    //   - 0 LocalStorage rows, 0 uncommitted/committed deletes (all RowGroups COUNT_EXACT),
-    //   - 0 uncommitted/committed updates (all ColumnSegmentInfo !has_updates && persistent).
-    // If this table was previously dirty or its checkpointed storage layout changed,
-    // bump epoch and evict stale GPU entries before caching the clean post-checkpoint snapshot.
+    // Re-read post-inspection invariants strictly after InspectWritableTableStorageClean
+    // so any concurrent DML, WAL commit, or CHECKPOINT causes fail-closed rejection
+    // rather than certifying stale state.
+    const idx_t wal_after = manager.GetWALSize();
+    const uint64_t total_rows_after = static_cast<uint64_t>(storage.GetTotalRows());
+    const idx_t cat_ver_after = tx_mgr ? tx_mgr->GetCatalogVersion(tx) : 0;
+    uint64_t header_iter_after = 0ULL;
+    const bool has_header_iter_after =
+        ReadDuckDbCheckpointHeaderIteration(manager, header_iter_after);
+
+    uint64_t committed_hash = 0ULL;
+    bool certified = false;
     {
         auto &reg = Registry();
         std::lock_guard<std::mutex> lk(reg.mu);
-        TrackedTableState &st = reg.tables[canonical];
-        st.db_path = db_path;
-        const bool snapshot_changed =
-            st.dirty_since_checkpoint || !st.clean_checkpointed ||
-            st.checkpoint_rows != total_rows || st.checkpoint_storage_ptr != storage_ptr ||
-            st.checkpoint_storage_fingerprint != storage_fp;
-        if (snapshot_changed) {
-            if (!st.active_hashes.empty()) {
-                ++st.epoch;
-                stale_hashes.assign(st.active_hashes.begin(), st.active_hashes.end());
-                st.active_hashes.clear();
-                ++reg.stats.table_invalidations;
+        const bool can_certify_clean =
+            (reg.dml_barrier_epoch == barrier_before) && !tx_changes_made &&
+            (wal_before == 0) && (wal_after == 0) &&
+            has_header_iter_before && has_header_iter_after &&
+            (header_iter_after == header_iter_before) &&
+            (total_rows_after == total_rows_before) &&
+            (cat_ver_after == cat_ver_before);
+        if (can_certify_clean) {
+            TrackedTableState &st = reg.tables[canonical];
+            st.db_path = db_path;
+            const bool was_dirty = st.dirty_since_checkpoint;
+            const bool prev_had_fingerprint = (st.checkpoint_storage_fingerprint != 0ULL);
+            const bool header_iter_changed =
+                !st.has_checkpoint_header_iteration ||
+                st.checkpoint_header_iteration != header_iter_after;
+            const bool snapshot_changed =
+                was_dirty || !st.clean_checkpointed || st.checkpoint_rows != total_rows_after ||
+                st.checkpoint_storage_ptr != storage_ptr ||
+                st.checkpoint_storage_fingerprint != storage_fp || header_iter_changed;
+            if (snapshot_changed) {
+                if (!st.active_hashes.empty()) {
+                    ++st.epoch;
+                    stale_hashes.assign(st.active_hashes.begin(), st.active_hashes.end());
+                    st.active_hashes.clear();
+                    ++reg.stats.table_invalidations;
+                }
+                st.checkpoint_rows = total_rows_after;
+                st.checkpoint_storage_ptr = storage_ptr;
+                st.checkpoint_storage_fingerprint = storage_fp;
+                if (was_dirty || prev_had_fingerprint) {
+                    st.clean_certified_min_start_time =
+                        std::max(st.clean_certified_min_start_time, tx.start_time);
+                }
             }
             st.clean_checkpointed = true;
             st.dirty_since_checkpoint = false;
-            st.checkpoint_rows = total_rows;
-            st.checkpoint_storage_ptr = storage_ptr;
-            st.checkpoint_storage_fingerprint = storage_fp;
+            st.checkpoint_dml_barrier_epoch = barrier_before;
+            st.checkpoint_catalog_version = cat_ver_after;
+            st.checkpoint_header_iteration = header_iter_after;
+            st.has_checkpoint_header_iteration = true;
+            committed_hash = ComputeVersionedHashLocked(
+                st, tz, db_path, dt.schema.name, dt.name, storage_ptr);
+            certified = true;
         }
+    }
+    if (!certified) {
+        return TableMvccSnapshot(TableMvccCacheStatus::UNCHECKPOINTED_OR_INMEMORY, 0ULL);
     }
     if (!stale_hashes.empty()) {
         uint64_t freed = 0ULL;
@@ -502,7 +863,11 @@ bool IsTableCleanForGpuResidentCache(ClientContext &ctx, DuckTableEntry &dt) {
             reg.stats.bytes_invalidated += freed;
         }
     }
-    return true;
+    return TableMvccSnapshot(TableMvccCacheStatus::CLEAN_COMMITTED, committed_hash);
+}
+
+bool IsTableCleanForGpuResidentCache(ClientContext &ctx, DuckTableEntry &dt) {
+    return CheckTableMvccForResidentCache(ctx, dt).status == TableMvccCacheStatus::CLEAN_COMMITTED;
 }
 
 uint64_t InvalidateGpuTableCache(const std::string &db_path, const std::string &schema_name,
@@ -514,6 +879,7 @@ uint64_t InvalidateGpuTableCache(const std::string &db_path, const std::string &
     {
         auto &reg = Registry();
         std::lock_guard<std::mutex> lk(reg.mu);
+        ++reg.dml_barrier_epoch;
         TrackedTableState &st = reg.tables[canonical];
         st.db_path = db_path;
         ++st.epoch;
@@ -546,11 +912,13 @@ uint64_t InvalidateGpuTableCache(const std::string &db_path, const std::string &
 }
 
 uint64_t InvalidateGpuDatabaseCache(const std::string &db_path) {
+    EvictDbHeaderFd(db_path);
     std::vector<uint64_t> hashes_to_evict;
     std::unordered_set<uint64_t> seen_hashes;
     {
         auto &reg = Registry();
         std::lock_guard<std::mutex> lk(reg.mu);
+        ++reg.dml_barrier_epoch;
         for (auto it = reg.tables.begin(); it != reg.tables.end(); ++it) {
             if (!db_path.empty() && it->second.db_path != db_path) {
                 continue;

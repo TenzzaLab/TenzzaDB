@@ -777,8 +777,18 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     const bool has_sip_cand = !has_limit && num_keys > 0u &&
         TryFindMatchingActiveSipBloom(state, node, base_node, use_store_scan, generic_base_col_indices,
                                       key_is_plain, plain_key_slots, base_types, nullptr, nullptr, pre_sip_idx, pre_sip_col);
-    const bool pref_e5 = (node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_WHOLE_STAGE_E5_JIT) &&
-                         !any_distinct && !any_var && !any_v_plain_agg;
+    bool ungrouped_store_e5 = false;
+#ifdef TENZZA_PACKED_VARCHAR_130
+    ungrouped_store_e5 =
+        (num_keys == 0u) && use_store_scan && !deferred_non_e3_store_filter &&
+        !any_distinct && !any_var && !any_v_plain_agg &&
+        eff_num_aggs <= 16u && store_src.total_rows >= 250000ULL &&
+        (state.forced_variant.empty() || state.forced_variant == "agg.a0_tree_rle");
+#endif
+    const bool pref_e5 =
+        ((node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_WHOLE_STAGE_E5_JIT) ||
+         ungrouped_store_e5) &&
+        !any_distinct && !any_var && !any_v_plain_agg;
     if (!filter_prog.active && !any_inline_key && !any_inline_agg && !any_deferred_compress_key &&
         !any_vt_agg && !any_checked_i128 && !has_sip_cand && !pref_e5) return false;
     if (any_distinct && !has_limit && !filter_prog.active && !any_inline_key && state.forced_variant.empty()) return false;
@@ -923,7 +933,19 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 s2f[i] = static_cast<int64_t>(it->second);
             }
         }
-        DeviceTable ctbl = ExecuteExecNode(state, *froot); EnsureHostTableUploadedToGpu(state, ctbl);
+        DeviceTable ctbl;
+        {
+            struct ScopedNullPlanGuard {
+                ExecRuntimeState &st;
+                const PhysicalNodePlan *prev;
+                explicit ScopedNullPlanGuard(ExecRuntimeState &s) : st(s), prev(s.active_node_plan) {
+                    st.active_node_plan = nullptr;
+                }
+                ~ScopedNullPlanGuard() { st.active_node_plan = prev; }
+            } child_plan_guard(state);
+            ctbl = ExecuteExecNode(state, *froot);
+        }
+        EnsureHostTableUploadedToGpu(state, ctbl);
         if (ctbl.row_count == 0ULL) return (num_keys > 0u) ? emit_empty() : false;
         base_table.row_count = ctbl.row_count; base_table.device_id = state.device_id;
         ShareFilterBitmaskMeta(ctbl, base_table); base_table.columns.resize(nslots);
@@ -933,7 +955,19 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             base_table.columns[i] = ShareColumn(ctbl.columns[static_cast<size_t>(s2f[i])]);
         }
     } else {
-        DeviceTable ctbl = ExecuteExecNode(state, *base_node); EnsureHostTableUploadedToGpu(state, ctbl);
+        DeviceTable ctbl;
+        {
+            struct ScopedNullPlanGuard {
+                ExecRuntimeState &st;
+                const PhysicalNodePlan *prev;
+                explicit ScopedNullPlanGuard(ExecRuntimeState &s) : st(s), prev(s.active_node_plan) {
+                    st.active_node_plan = nullptr;
+                }
+                ~ScopedNullPlanGuard() { st.active_node_plan = prev; }
+            } child_plan_guard(state);
+            ctbl = ExecuteExecNode(state, *base_node);
+        }
+        EnsureHostTableUploadedToGpu(state, ctbl);
         if (num_keys > 0u && ctbl.row_count == 0ULL) return emit_empty();
         base_table.row_count = ctbl.row_count; base_table.device_id = state.device_id;
         ShareFilterBitmaskMeta(ctbl, base_table); base_table.columns.reserve(generic_base_col_indices.size());

@@ -115,8 +115,14 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
             }
         }
 
+        const uint64_t stage_build_rows = build_is_left ? l_rows : r_rows;
+        const uint64_t stage_probe_rows = build_is_left ? r_rows : l_rows;
+        if (cur->join_type != JoinType::INNER && stage_build_rows > stage_probe_rows) {
+            star_joins_out.clear();
+            return false;
+        }
         star_joins_out.push_back(cur);
-        total_build_rows += build_is_left ? l_rows : r_rows;
+        total_build_rows += stage_build_rows;
         ++dim_joins;
         ExecNode *next_probe = build_is_left ? rhs : lhs;
         probe_leaf = next_probe;
@@ -139,6 +145,66 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
         return false;
     }
     return true;
+}
+
+bool HasUpsideDownFixedDirStarJoin(const ExecNode &agg_node, bool &peeled_filter_out) {
+    peeled_filter_out = false;
+    if (agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
+        !agg_node.children[0]) {
+        return false;
+    }
+    const ExecNode *cur = agg_node.children[0].get();
+    for (int hop = 0; hop < 4 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
+                      cur->children.size() == 1u && cur->children[0];
+         ++hop) {
+        cur = cur->children[0].get();
+    }
+    if (cur != nullptr && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
+        cur->children[0]) {
+        peeled_filter_out = true;
+        cur = cur->children[0].get();
+        for (int hop = 0; hop < 4 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
+                          cur->children.size() == 1u && cur->children[0];
+             ++hop) {
+            cur = cur->children[0].get();
+        }
+    }
+    uint32_t dim_joins = 0u;
+    while (cur != nullptr && dim_joins < 8u && IsStarEquiJoinNode(*cur)) {
+        const ExecNode *lhs = cur->children[0].get();
+        const ExecNode *rhs = cur->children[1].get();
+        const uint64_t l_rows = NodeEstRows(*lhs);
+        const uint64_t r_rows = NodeEstRows(*rhs);
+        bool build_is_left = cur->phys_plan.swap_join_sides;
+        if (!build_is_left) {
+            if (cur->join_type == JoinType::RIGHT_SEMI ||
+                cur->join_type == JoinType::RIGHT_ANTI ||
+                cur->join_type == JoinType::RIGHT) {
+                build_is_left = true;
+            } else if (cur->join_type == JoinType::INNER) {
+                const bool lhs_join = IsStarEquiJoinNode(*lhs);
+                const bool rhs_join = IsStarEquiJoinNode(*rhs);
+                if (rhs_join && !lhs_join) {
+                    build_is_left = true;
+                } else if (!lhs_join && !rhs_join && l_rows < r_rows) {
+                    build_is_left = true;
+                }
+            }
+        }
+        const uint64_t stage_build_rows = build_is_left ? l_rows : r_rows;
+        const uint64_t stage_probe_rows = build_is_left ? r_rows : l_rows;
+        if (cur->join_type != JoinType::INNER && stage_build_rows > stage_probe_rows) {
+            return true;
+        }
+        ++dim_joins;
+        const ExecNode *next = build_is_left ? rhs : lhs;
+        while (next != nullptr && next->kind == ExecNodeKind::PROJECTION &&
+               next->children.size() == 1u && next->children[0]) {
+            next = next->children[0].get();
+        }
+        cur = (next != nullptr && IsStarEquiJoinNode(*next)) ? next : nullptr;
+    }
+    return false;
 }
 
 uint32_t EstimateAggSlotBytes(const ExecNode &node) {
@@ -251,6 +317,52 @@ bool ChildFilterOrProjEligibleForAggTinyAlu(const ExecNode &agg_node) {
         break;
     }
     return false;
+}
+
+bool IsUngroupedFixedWidthE5Eligible(const ExecNode &node) {
+    if (node.kind != ExecNodeKind::AGGREGATE || !node.groups.empty() ||
+        node.has_grouping_sets || node.has_extended_aggs || node.has_agg_filters ||
+        node.expressions.empty() || node.expressions.size() > 16u ||
+        node.children.empty() || !node.children[0]) {
+        return false;
+    }
+    if (NodeEstRows(*node.children[0]) < 250000ULL) {
+        return false;
+    }
+    for (size_t a = 0u; a < node.expressions.size(); ++a) {
+        if (!node.expressions[a] ||
+            node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            return false;
+        }
+        const BoundAggregateExpression &ba =
+            node.expressions[a]->Cast<BoundAggregateExpression>();
+        if (ba.IsDistinct() || ba.filter != nullptr ||
+            (ba.order_bys && !ba.order_bys->orders.empty())) {
+            return false;
+        }
+        const std::string cname = CanonicalFuncName(ba);
+        if (cname == "count_star" || (cname == "count" && ba.children.empty())) {
+            continue;
+        }
+        if (cname != "count" && cname != "sum" && cname != "sum_no_overflow" &&
+            cname != "avg" && cname != "min" && cname != "max") {
+            return false;
+        }
+        if (ba.children.size() != 1u || !ba.children[0]) {
+            return false;
+        }
+        const LogicalType &vt = ba.children[0]->return_type;
+        if (vt.IsNested()) {
+            return false;
+        }
+        const LogicalTypeId id = vt.id();
+        if (id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BLOB ||
+            id == LogicalTypeId::INTERVAL || id == LogicalTypeId::TIME_TZ ||
+            id == LogicalTypeId::BIT) {
+            return false;
+        }
+    }
+    return true;
 }
 
 const ExecNode *PeelTopNToAggNode(const ExecNode &topn_node) {
@@ -515,6 +627,18 @@ void RunSelector3Recursive(ExecNode &node,
         } else {
             node.phys_plan.selected_variant = "agg.u4_ungrouped";
         }
+        if (forced_variant.empty()) {
+            std::vector<ExecNode *> star_joins;
+            if (ShouldMarkStarZeroMatOnAgg(hw, node, star_joins)) {
+                node.opt_prefer_zeromat_star = true;
+                ++report.star_zeromat_marked;
+                for (size_t i = 0u; i < star_joins.size(); ++i) {
+                    if (star_joins[i] != nullptr) {
+                        star_joins[i]->phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
+                    }
+                }
+            }
+        }
         aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         return;
@@ -710,6 +834,21 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
         FusionBoundaryPlanKind fk =
             forced_variant.empty() ? MapLegacyFusionBoundary(node.opt_fusion_boundary)
                                    : FusionBoundaryPlanKind::None;
+        if (forced_variant.empty() && node.kind == ExecNodeKind::AGGREGATE &&
+            (fk == FusionBoundaryPlanKind::JoinProbeExprAgg || node.opt_prefer_zeromat_star)) {
+            bool peeled_filter = false;
+            const bool upside_down = HasUpsideDownFixedDirStarJoin(node, peeled_filter);
+            if (upside_down || (!node.opt_prefer_zeromat_star && !peeled_filter)) {
+                node.opt_prefer_zeromat_star = false;
+                if (fk == FusionBoundaryPlanKind::JoinProbeExprAgg) {
+                    fk = FusionBoundaryPlanKind::None;
+                }
+                if (node.opt_fusion_boundary ==
+                    GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG) {
+                    node.opt_fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
+                }
+            }
+        }
         // Under Tier2Spec (unless forced E3/E4), stamp Planner-Selected E5WholeStageJit or
         // AotTemplateId::AggTinyAlu strictly on eligible AGGREGATE nodes (never overwriting
         // Selector 2 expr_tier on FILTER/PROJECTION or forced E4Microtile nodes!).
@@ -744,6 +883,20 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
             node.phys_plan.fusion_kind = FusionBoundaryPlanKind::None;
         } else {
         // Refine fusion_kind from Selector 3/4 decisions (ScanFilterAgg, TopNAgg, StarZeroMat).
+        if ((fk == FusionBoundaryPlanKind::None || fk == FusionBoundaryPlanKind::LeanAot) &&
+            node.kind == ExecNodeKind::AGGREGATE &&
+            node.phys_plan.agg_strategy == AggStrategy::UngroupedFast &&
+            node.phys_plan.aot_template != AotTemplateId::CondAffineSum &&
+            node.phys_plan.aot_template != AotTemplateId::DecimalDiscountRevenue &&
+            node.phys_plan.aot_template != AotTemplateId::LinearSumLift) {
+            bool has_fp = false;
+            if (HasLinearScanFilterProjChild(node, has_fp) &&
+                IsUngroupedFixedWidthE5Eligible(node)) {
+                fk = FusionBoundaryPlanKind::WholeStageE5Jit;
+                node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
+                node.phys_plan.aot_template = AotTemplateId::None;
+            }
+        }
         if (fk == FusionBoundaryPlanKind::None) {
             if (node.kind == ExecNodeKind::AGGREGATE && node.opt_prefer_zeromat_star) {
                 fk = FusionBoundaryPlanKind::JoinProbeExprAgg;

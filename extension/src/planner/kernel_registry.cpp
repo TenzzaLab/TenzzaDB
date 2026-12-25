@@ -435,7 +435,7 @@ bool IsGeneralFallbackVariantId(const std::string &id) {
            id == "agg.multi_quantile_mode_t1" ||
            id == "join.j2_chained" || id == "join.j2_chained_probe" ||
            id == "join.j3_radix_partitioned" || id == "join.j5_range_nlj" ||
-           id == "join.j7_sort_merge_range" || id == "join.j8_asof" ||
+           id == "join.j6_skew_coop" || id == "join.j7_sort_merge_range" || id == "join.j8_asof" ||
            id == "sort.native_ordered_scan" || id == "sort.v2_multi_key_gpu" ||
            id == "sort.v2_topn_gpu" ||
            id == "window.native" || id == "window.native_gpu" || id == "window.general_t1" ||
