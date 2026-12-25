@@ -19,16 +19,12 @@
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_relational_ext.hpp"
 #include "plan/func_alias_canonical.hpp"
-#include "planner/column_type.hpp"
-#include "planner/fragment_pushdown.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "tenzza_sort_api.h"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "duckdb/function/create_sort_key.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -44,14 +40,6 @@ using namespace gpu_micro;
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 
 namespace {
-
-inline bool IsArgMinMaxName(const std::string &l) {
-    return l == "arg_min" || l == "argmin" || l == "min_by" || l == "arg_max" || l == "argmax" ||
-           l == "max_by" || l == "arg_min_null" || l == "arg_max_null";
-}
-inline bool IsOrderedPickName(const std::string &l) {
-    return l == "any_value" || l == "arbitrary" || l == "first" || l == "last";
-}
 
 DeviceColumn PrepareHllInputColumn(ExecRuntimeState &state, const DeviceColumn &raw_col) {
     if (raw_col.logical_type.id() == LogicalTypeId::INTERVAL) return MakeTemporalComparisonKey(state, raw_col);
@@ -75,6 +63,12 @@ DeviceColumn PrepareKeyColForExtAgg(ExecRuntimeState &state, const DeviceColumn 
     if (allow_flex) { if (out.IsIndexedStoreRef() && !out.CanUseIndexedFlexStr()) EnsureFlatOnGpu(out, state.device_id); }
     else EnsureFlatIfRef(out, state.device_id);
     return out;
+}
+
+DeviceColumn PrepareScalarHllExtInputCol(ExecRuntimeState &state, HllExtScalarOpKind sk, DeviceColumn vc) {
+    if (sk == HllExtScalarOpKind::HLL) return PrepareHllInputColumn(state, vc);
+    if (sk == HllExtScalarOpKind::PRODUCT) return (vc.logical_type.id() != LogicalTypeId::DOUBLE) ? CastColumnOnGpu(state, vc, LogicalType::DOUBLE) : std::move(vc);
+    return PrepareKeyColForExtAgg(state, vc, true);
 }
 
 const uint64_t *EvalFilterBitmaskOpt(ExecRuntimeState &state, const DeviceTable &input,
@@ -120,12 +114,8 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
     if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL)
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
-    std::vector<CreateSortKeyItem> eff; eff.reserve(raw_sort_items.size());
-    for (size_t i = 0u; i < raw_sort_items.size(); ++i) {
-        CreateSortKeyItem it = raw_sort_items[i];
-        if (flip_direction) { it.desc = !it.desc; it.nulls_first = !it.nulls_first; }
-        eff.push_back(it);
-    }
+    std::vector<CreateSortKeyItem> eff;
+    ApplySortKeyDirectionFlip(raw_sort_items, flip_direction, eff);
     CheckNonBinaryCollationOrThrow(*ba.children[0]);
     DeviceColumn val_col = EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
     std::vector<DeviceColumn> ord_cols; std::vector<uint32_t> ord_flags;
@@ -144,11 +134,8 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
         if (TryMapLogicalTypeToBridgeDType(ba.return_type, out_dt) && out_dt == val_col.dtype) {
             DeviceBuffer fmask;
             const uint64_t *fmask_ptr = EvalFilterBitmaskOpt(state, input, ba.filter.get(), fmask);
-            const TenzzaAggOpKind op = eff[0].desc
-                ? (keep_null_x ? TENZZA_AGG_OP_ARG_MAX_NULL : TENZZA_AGG_OP_ARG_MAX)
-                : (keep_null_x ? TENZZA_AGG_OP_ARG_MIN_NULL : TENZZA_AGG_OP_ARG_MIN);
-            return BatchedDenseGidAgg()
-                .Add(op, &val_col, ba.return_type, out_dt, false, &ord_cols[0], fmask_ptr)
+            const TenzzaAggOpKind op = ResolveOrderedArgFastAggOp(eff[0].desc, keep_null_x);
+            return BatchedDenseGidAgg().Add(op, &val_col, ba.return_type, out_dt, false, &ord_cols[0], fmask_ptr)
                 .RunOne(state, dense_gid, total_groups, is_ungrouped, "agg.ordered_arg_fast");
         }
     }
@@ -215,12 +202,8 @@ DeviceColumn RunOrderedModeOnGpu(ExecRuntimeState &state, const DeviceTable &inp
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
     if (ba.IsDistinct()) {
-        std::vector<CreateSortKeyItem> items; items.reserve(ba.order_bys->orders.size());
-        for (size_t o = 0u; o < ba.order_bys->orders.size(); ++o) {
-            const BoundOrderByNode &ob = ba.order_bys->orders[o];
-            items.push_back(CreateSortKeyItem(ob.expression.get(), ob.type == OrderType::DESCENDING,
-                                              ob.null_order == OrderByNullType::NULLS_FIRST));
-        }
+        std::vector<CreateSortKeyItem> items;
+        ExtractOrderBySortKeyItems(*ba.order_bys, items);
         return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, items, false, false, false);
     }
 
@@ -279,31 +262,17 @@ DeviceColumn RunNonDoubleMultiQuantileContOnGpu(ExecRuntimeState &state, const D
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasGroupedAggExt() || !api.HasAggStringList())
         throw NotImplementedException("GPU multi-point QUANTILE_CONT requires agg_eval_ext and agg_string_list_eval");
-    std::vector<double> qs; bool q_desc = false; std::string fail_reason;
-    if (!TryExtractMultiQuantileParams(ba, qs, q_desc, fail_reason) || qs.empty())
-        throw NotImplementedException("Unsupported multi-point QUANTILE_CONT params: " + fail_reason);
-    const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
-    if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL)
+    std::vector<double> qs; bool q_desc = false, needs_ts_cast = false, narrow_dec = false;
+    TenzzaDType kernel_dt = TENZZA_DTYPE_F64; LogicalType kernel_lt = LogicalType::DOUBLE;
+    if (!PrepareNonDoubleMultiQuantileContPlan(ba, qs, q_desc, needs_ts_cast, narrow_dec, kernel_dt, kernel_lt))
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
+    const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
 
     CheckNonBinaryCollationOrThrow(*ba.children[0]);
     DeviceColumn val_col = EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
-    const LogicalTypeId vid = val_col.logical_type.id();
-    if ((vid == LogicalTypeId::DATE || vid == LogicalTypeId::TIMESTAMP_SEC ||
-         vid == LogicalTypeId::TIMESTAMP_MS || vid == LogicalTypeId::TIMESTAMP_NS) &&
-        child_ret.id() == LogicalTypeId::TIMESTAMP) {
-        val_col = CastColumnOnGpu(state, val_col, LogicalType::TIMESTAMP);
-    }
+    if (needs_ts_cast) val_col = CastColumnOnGpu(state, val_col, LogicalType::TIMESTAMP);
     EnsureFlatForAgg(val_col, state.device_id);
     DeviceBuffer fmask; const uint64_t *fmask_ptr = EvalFilterBitmaskOpt(state, input, ba.filter.get(), fmask);
-
-    const bool narrow_dec = (child_ret.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(child_ret) <= 18u);
-    TenzzaDType kernel_dt = TENZZA_DTYPE_F64; LogicalType kernel_lt = LogicalType::DOUBLE;
-    if (!narrow_dec) {
-        if (!TryMapLogicalTypeToBridgeDType(child_ret, kernel_dt))
-            throw NotImplementedException("Unsupported multi-point QUANTILE_CONT child type: " + child_ret.ToString());
-        kernel_lt = child_ret;
-    }
 
     std::vector<DeviceColumn> q_cols; q_cols.reserve(qs.size());
     for (size_t base = 0u; base < qs.size(); base += static_cast<size_t>(TENZZA_AGG_MAX_AGGS)) {
@@ -348,62 +317,6 @@ DeviceColumn RunNonDoubleMultiQuantileContOnGpu(ExecRuntimeState &state, const D
 
 } // namespace
 
-bool TryMatchCreateSortKeyArg(const Expression &expr, std::vector<CreateSortKeyItem> &out_items) {
-    out_items.clear();
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-    if (CanonicalFuncName(fn) != "create_sort_key" || fn.children.size() < 2u || (fn.children.size() & 1u) != 0u) return false;
-    const size_t num_keys = fn.children.size() / 2u;
-    if (num_keys + 1u > static_cast<size_t>(TENZZA_SORT_MAX_KEYS)) return false;
-    out_items.reserve(num_keys);
-    for (size_t k = 0u; k < num_keys; ++k) {
-        const Expression *ke = fn.children[2u * k].get(), *me = fn.children[2u * k + 1u].get();
-        if (!ke || !me || !ResolveColumnType(ke->return_type).Supported() ||
-            me->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT || me->return_type.id() != LogicalTypeId::VARCHAR) {
-            out_items.clear(); return false;
-        }
-        const BoundConstantExpression &mc = me->Cast<BoundConstantExpression>();
-        if (mc.value.IsNull()) { out_items.clear(); return false; }
-        OrderModifiers mods(OrderType::ASCENDING, OrderByNullType::NULLS_LAST);
-        try { mods = OrderModifiers::Parse(StringValue::Get(mc.value)); } catch (...) { out_items.clear(); return false; }
-        out_items.push_back(CreateSortKeyItem(ke, mods.order_type == OrderType::DESCENDING, mods.null_type == OrderByNullType::NULLS_FIRST));
-    }
-    return !out_items.empty();
-}
-
-bool IsSupportedHllInputType(const LogicalType &type) {
-    switch (type.id()) {
-    case LogicalTypeId::SQLNULL: case LogicalTypeId::BOOLEAN: case LogicalTypeId::TINYINT:
-    case LogicalTypeId::SMALLINT: case LogicalTypeId::INTEGER: case LogicalTypeId::BIGINT:
-    case LogicalTypeId::UTINYINT: case LogicalTypeId::USMALLINT: case LogicalTypeId::UINTEGER:
-    case LogicalTypeId::UBIGINT: case LogicalTypeId::HUGEINT: case LogicalTypeId::FLOAT:
-    case LogicalTypeId::DOUBLE: case LogicalTypeId::DECIMAL: case LogicalTypeId::DATE:
-    case LogicalTypeId::TIME: case LogicalTypeId::TIMESTAMP: case LogicalTypeId::TIMESTAMP_SEC:
-    case LogicalTypeId::TIMESTAMP_MS: case LogicalTypeId::TIMESTAMP_NS: case LogicalTypeId::TIMESTAMP_TZ:
-    case LogicalTypeId::TIME_TZ: case LogicalTypeId::INTERVAL: case LogicalTypeId::BLOB:
-    case LogicalTypeId::UUID: return true;
-    case LogicalTypeId::VARCHAR: return StringType::GetCollation(type).empty();
-    default: return false;
-    }
-}
-
-bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba) {
-    if (CanonicalFuncName(ba) != "quantile_cont" || ba.return_type.id() != LogicalTypeId::LIST ||
-        ba.children.empty() || !ba.children[0]) return false;
-    const LogicalTypeId cid = ListType::GetChildType(ba.return_type).id(), in_id = ba.children[0]->return_type.id();
-    return cid != LogicalTypeId::DOUBLE || in_id == LogicalTypeId::DECIMAL || in_id == LogicalTypeId::DATE ||
-           in_id == LogicalTypeId::TIMESTAMP || in_id == LogicalTypeId::TIMESTAMP_SEC ||
-           in_id == LogicalTypeId::TIMESTAMP_MS || in_id == LogicalTypeId::TIMESTAMP_NS ||
-           in_id == LogicalTypeId::TIMESTAMP_TZ || in_id == LogicalTypeId::TIME ||
-           in_id == LogicalTypeId::FLOAT || in_id == LogicalTypeId::HUGEINT;
-}
-
-bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba) {
-    const std::string l = CanonicalFuncName(ba);
-    return l == "count" || l == "count_star" || l == "approx_count_distinct" || l == "hll" ||
-           l == "entropy" || l == "regr_count";
-}
-
 DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state, const BoundAggregateExpression &ba, uint64_t row_count) {
     const std::string l = CanonicalFuncName(ba);
     if (l == "count" || l == "count_star" || l == "approx_count_distinct" || l == "hll")
@@ -413,39 +326,10 @@ DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state, const Bound
     return MakeAllNullColumnOnGpu(ba.return_type, row_count, state.device_id);
 }
 
-bool IsHllExtAggregate(const BoundAggregateExpression &ba) {
-    if (IsRelationalExtAggregate(ba)) return true;
-    const std::string l = CanonicalFuncName(ba);
-    if (l == "approx_count_distinct" || l == "hll") return true;
-    if (l == "product" || l == "entropy") return !ba.IsDistinct();
-    if (IsArgMinMaxName(l) && ba.children.size() == 2u && ba.children[1]) {
-        std::vector<CreateSortKeyItem> items;
-        if (TryMatchCreateSortKeyArg(*ba.children[1], items)) return true;
-    }
-    if (IsOrderedPickName(l) && ba.order_bys && !ba.order_bys->orders.empty()) return true;
-    if (!ba.IsDistinct() && l == "mode" && ba.order_bys && !ba.order_bys->orders.empty()) return true;
-    return !ba.IsDistinct() && IsNonDoubleMultiQuantileCont(ba);
-}
-
 bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table,
                                     DeviceTable *precomputed_input_or_null) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
-    if (node.has_grouping_sets || node.groups.size() > static_cast<size_t>(TENZZA_AGG_MAX_KEYS) ||
-        node.expressions.empty() || node.expressions.size() > static_cast<size_t>(TENZZA_AGG_MAX_AGGS) ||
-        !api.HasGroupedAggExt()) return false;
-    for (size_t g = 0u; g < node.groups.size(); ++g) {
-        if (!node.groups[g]) return false;
-        const LogicalType &gt = node.groups[g]->return_type;
-        if (gt.IsNested() || gt.id() == LogicalTypeId::INTERVAL || gt.id() == LogicalTypeId::TIME_TZ) return false;
-    }
-    for (size_t a = 0u; a < node.expressions.size(); ++a) {
-        if (!node.expressions[a] || node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
-        const BoundAggregateExpression &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
-        const std::string l = CanonicalFuncName(ba);
-        const bool is_hll = (l == "approx_count_distinct" || l == "hll"), is_pe = (l == "product" || l == "entropy");
-        if ((!is_hll && !is_pe) || (is_pe && ba.IsDistinct()) || ba.children.size() != 1u || !ba.children[0] ||
-            ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) return false;
-    }
+    if (!api.HasGroupedAggExt() || !IsFastNativeHllExtNodeEligible(node)) return false;
 
     CheckQueryCancelled(state.exec_ctx.client);
     DeviceTable input = precomputed_input_or_null ? std::move(*precomputed_input_or_null) : ExecuteExecNode(state, *node.children[0]);
@@ -484,16 +368,9 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
         CheckNonBinaryCollationOrThrow(*ba.children[0]);
         DeviceColumn vc = EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
         agg_specs[a] = TenzzaAggSpec{}; ext_specs[a] = TenzzaAggExtSpec{};
-        if (l == "approx_count_distinct" || l == "hll") {
-            vc = PrepareHllInputColumn(state, vc); agg_specs[a].agg_op = static_cast<int32_t>(TENZZA_AGG_OP_APPROX_COUNT_DISTINCT);
-            out_agg_dtypes.push_back(TENZZA_DTYPE_I64);
-        } else if (l == "product") {
-            if (vc.logical_type.id() != LogicalTypeId::DOUBLE) vc = CastColumnOnGpu(state, vc, LogicalType::DOUBLE);
-            agg_specs[a].agg_op = static_cast<int32_t>(TENZZA_AGG_OP_PRODUCT); out_agg_dtypes.push_back(TENZZA_DTYPE_F64);
-        } else {
-            vc = PrepareKeyColForExtAgg(state, vc, true); agg_specs[a].agg_op = static_cast<int32_t>(TENZZA_AGG_OP_ENTROPY);
-            out_agg_dtypes.push_back(TENZZA_DTYPE_F64);
-        }
+        TenzzaAggOpKind aop = TENZZA_AGG_OP_ENTROPY; TenzzaDType odt = TENZZA_DTYPE_F64; bool zf = false; const char *tag = nullptr;
+        vc = PrepareScalarHllExtInputCol(state, ClassifyHllExtScalarOp(l, aop, odt, zf, tag), std::move(vc)); (void)zf; (void)tag;
+        agg_specs[a].agg_op = static_cast<int32_t>(aop); out_agg_dtypes.push_back(odt);
         out_agg_types.push_back(ba.return_type);
         EnsureFlatForAgg(vc, state.device_id);
         agg_specs[a].value_col_idx = static_cast<uint32_t>(owned_cols.size());
@@ -509,8 +386,7 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
     plan.ndv_hint = node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL;
     plan.keys = (K > 0u) ? key_specs.data() : nullptr; plan.aggs = agg_specs.data();
 
-    uint64_t cap = (K == 0u) ? 1ULL : std::max<uint64_t>(1ULL, std::min<uint64_t>(input.row_count,
-        (node.has_estimated_cardinality && node.estimated_cardinality > 65536ULL) ? node.estimated_cardinality : 65536ULL));
+    uint64_t cap = ComputeFastHllInitGroupCap(node, input.row_count);
     for (int att = 0; att < 12; ++att) {
         CheckQueryCancelled(state.exec_ctx.client);
         std::vector<DeviceColumn> out_keys, out_aggs;
@@ -546,51 +422,26 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
 DeviceColumn RunSingleHllExtAggOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                      const DeviceColumn &dense_gid, uint64_t total_groups,
                                      bool is_ungrouped, const BoundAggregateExpression &ba) {
-    if (IsRelationalExtAggregate(ba))
+    std::vector<CreateSortKeyItem> items;
+    const HllExtDispatchInfo disp = ClassifyHllExtAggDispatch(ba, items);
+    if (disp.kind == HllExtDispatchKind::RELATIONAL_EXT)
         return RunSingleRelationalExtAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
-    const std::string l = CanonicalFuncName(ba);
-
-    // 1-3. Single-child scalar extended ops: HLL / PRODUCT / ENTROPY.
-    if (l == "approx_count_distinct" || l == "hll" || l == "product" || l == "entropy") {
+    if (disp.kind == HllExtDispatchKind::SCALAR_HLL_PROD_ENTROPY) {
+        const std::string l = CanonicalFuncName(ba);
         if (ba.children.size() != 1u || !ba.children[0]) throw InternalException(l + " requires exactly 1 child");
-        if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL)
-            return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
+        if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
         CheckNonBinaryCollationOrThrow(*ba.children[0]);
-        DeviceColumn v = EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
         TenzzaAggOpKind op = TENZZA_AGG_OP_ENTROPY; TenzzaDType odt = TENZZA_DTYPE_F64; bool zf = true; const char *tag = "agg.entropy";
-        if (l == "approx_count_distinct" || l == "hll") {
-            v = PrepareHllInputColumn(state, v); op = TENZZA_AGG_OP_APPROX_COUNT_DISTINCT; odt = TENZZA_DTYPE_I64; tag = "agg.hll";
-        } else if (l == "product") {
-            if (v.logical_type.id() != LogicalTypeId::DOUBLE) v = CastColumnOnGpu(state, v, LogicalType::DOUBLE);
-            op = TENZZA_AGG_OP_PRODUCT; zf = false; tag = "agg.product";
-        } else {
-            v = PrepareKeyColForExtAgg(state, v, true);
-        }
+        DeviceColumn v = PrepareScalarHllExtInputCol(state, ClassifyHllExtScalarOp(l, op, odt, zf, tag),
+                                                     EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT));
         DeviceBuffer fmask; const uint64_t *fmask_ptr = EvalFilterBitmaskOpt(state, input, ba.filter.get(), fmask);
         return BatchedDenseGidAgg().Add(op, &v, ba.return_type, odt, zf, nullptr, fmask_ptr)
             .RunOne(state, dense_gid, total_groups, is_ungrouped, tag);
     }
-    if (IsArgMinMaxName(l) && ba.children.size() == 2u && ba.children[1]) {
-        std::vector<CreateSortKeyItem> items;
-        if (TryMatchCreateSortKeyArg(*ba.children[1], items)) {
-            const bool is_max = (l == "arg_max" || l == "argmax" || l == "max_by" || l == "arg_max_null");
-            const bool keep_null = (l == "arg_min_null" || l == "arg_max_null");
-            return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, items, is_max, false, keep_null);
-        }
-    }
-    if (IsOrderedPickName(l) && ba.order_bys && !ba.order_bys->orders.empty()) {
-        std::vector<CreateSortKeyItem> items; items.reserve(ba.order_bys->orders.size());
-        for (size_t o = 0u; o < ba.order_bys->orders.size(); ++o) {
-            const BoundOrderByNode &ob = ba.order_bys->orders[o];
-            items.push_back(CreateSortKeyItem(ob.expression.get(), ob.type == OrderType::DESCENDING,
-                                              ob.null_order == OrderByNullType::NULLS_FIRST));
-        }
-        return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, items, false, l == "last", l != "any_value");
-    }
-    if (l == "mode" && ba.order_bys && !ba.order_bys->orders.empty())
-        return RunOrderedModeOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
-    if (IsNonDoubleMultiQuantileCont(ba))
-        return RunNonDoubleMultiQuantileContOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
+    if (disp.kind == HllExtDispatchKind::SORT_KEY_ARG_MIN_MAX || disp.kind == HllExtDispatchKind::ORDERED_PICK)
+        return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, items, disp.flip_direction, disp.pick_last, disp.keep_null_x);
+    if (disp.kind == HllExtDispatchKind::ORDERED_MODE) return RunOrderedModeOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
+    if (disp.kind == HllExtDispatchKind::NON_DOUBLE_MULTI_QUANTILE_CONT) return RunNonDoubleMultiQuantileContOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
     throw NotImplementedException("Unsupported HLL/extended aggregate: " + ba.function.name);
 }
 

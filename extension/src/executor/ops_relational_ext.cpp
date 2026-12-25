@@ -19,17 +19,14 @@
 #include "executor/ops_agg_stats_regr.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "plan/func_alias_canonical.hpp"
-#include "planner/column_type.hpp"
-#include "planner/fragment_pushdown.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "tenzza_sort_api.h"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -48,15 +45,6 @@ using namespace gpu_micro;
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 
 namespace {
-
-inline bool IsArgMinMaxRel(const std::string &l) {
-    return l == "arg_min" || l == "argmin" || l == "min_by" || l == "arg_max" || l == "argmax" ||
-           l == "max_by" || l == "arg_min_null" || l == "arg_max_null";
-}
-inline bool IsRegrRel(const std::string &l) {
-    return l == "regr_count" || l == "regr_avgx" || l == "regr_avgy" || l == "regr_sxx" ||
-           l == "regr_syy" || l == "regr_sxy" || l == "regr_slope" || l == "regr_intercept" || l == "regr_r2";
-}
 
 DeviceColumn PrepareSortColRel(ExecRuntimeState &state, const DeviceColumn &raw) {
     if (raw.IsNativeNested()) return EncodeNativeNestedSortKeyOnGpu(raw, state.device_id);
@@ -98,20 +86,8 @@ DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &inp
                                  bool is_ungrouped, const BoundAggregateExpression &ba, const std::string &lname) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasAggStringList()) throw NotImplementedException("tenzza_agg_string_list_eval unavailable for top-k LIST agg");
-    const bool is_minmax = (lname == "min" || lname == "max");
-    const bool is_max = (lname == "max" || lname == "arg_max" || lname == "argmax" || lname == "max_by" || lname == "arg_max_null");
-    const bool allow_null_val = (lname == "arg_min_null" || lname == "arg_max_null");
-    const size_t k_idx = is_minmax ? 1u : 2u;
-    if (ba.children.size() <= k_idx || !ba.children[0] || !ba.children[k_idx])
-        throw InternalException(lname + " top-k LIST aggregate missing required arguments");
-
-    Value kv;
-    if (!ExpressionExecutor::TryEvaluateScalar(state.exec_ctx.client, *ba.children[k_idx], kv))
-        throw NotImplementedException(lname + " top-k requires constant/scalar k on GPU");
-    if (kv.IsNull()) throw InvalidInputException("Invalid Input Error: NULL k is not supported for " + lname);
-    const int64_t k_val = kv.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
-    if (k_val <= 0LL) throw InvalidInputException("Invalid Input Error: k must be greater than 0");
-    if (k_val >= 1000000LL) throw InvalidInputException("Invalid Input Error: k must be less than 1000000");
+    bool is_minmax = false, is_max = false, allow_null_val = false; int64_t k_val = 0LL;
+    ParseTopKListAggParams(state.exec_ctx.client, ba, lname, is_minmax, is_max, allow_null_val, k_val);
 
     if (input.row_count == 0ULL || (!allow_null_val && ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) ||
         (!is_minmax && ba.children[1]->return_type.id() == LogicalTypeId::SQLNULL))
@@ -404,15 +380,6 @@ DeviceColumn RunModeIntervalOnGpu(ExecRuntimeState &state, const DeviceTable &in
     return AlignColumnByDenseGroupIdOnGpu(state, u_ogid, sub_iv, total_groups, ba.return_type, false);
 }
 
-void CollectBindingsRel(const Expression &expr, std::unordered_set<uint64_t> &keys_out) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-        const auto &r = expr.Cast<BoundColumnRefExpression>();
-        keys_out.insert((static_cast<uint64_t>(r.binding.table_index) << 32u) | static_cast<uint64_t>(r.binding.column_index));
-        return;
-    }
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) { CollectBindingsRel(c, keys_out); });
-}
-
 } // namespace
 
 // ============================================================================
@@ -465,39 +432,8 @@ DeviceTable ExecutePositionalJoinNode(ExecRuntimeState &state, const ExecNode &n
 DeviceTable ExecuteLimitPercentNode(ExecRuntimeState &state, const ExecNode &node) {
     CheckQueryCancelled(state.exec_ctx.client);
     if (node.children.size() != 1u || !node.children[0]) throw InternalException("LIMIT PERCENT node requires exactly 1 child");
-    bool has_pct = false, has_expr_cnt = false; double pct_val = 100.0; uint64_t expr_cnt = 0ULL;
-    if (!node.expressions.empty() && node.expressions[0]) {
-        Value lv;
-        if (!ExpressionExecutor::TryEvaluateScalar(state.exec_ctx.client, *node.expressions[0], lv))
-            throw NotImplementedException("Non-scalar LIMIT expression unsupported on GPU");
-        const LogicalTypeId tid = node.expressions[0]->return_type.id();
-        if (tid == LogicalTypeId::DOUBLE || tid == LogicalTypeId::FLOAT) {
-            if (!lv.IsNull()) {
-                pct_val = lv.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
-                if (Value::IsNan(pct_val) || pct_val < 0.0 || pct_val > 100.0)
-                    throw OutOfRangeException("Limit percent out of range, should be between 0% and 100%");
-                has_pct = true;
-            }
-        } else if (!lv.IsNull()) {
-            const int64_t iv = lv.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
-            if (iv < 0LL) throw OutOfRangeException("Limit cannot be negative");
-            has_expr_cnt = true; expr_cnt = static_cast<uint64_t>(iv);
-        }
-    }
-    uint64_t offset = 0ULL;
-    if (node.has_offset) {
-        if (node.offset_val < 0LL) throw OutOfRangeException("Offset cannot be negative");
-        offset = static_cast<uint64_t>(node.offset_val);
-    } else if (node.expressions.size() >= 2u && node.expressions[1]) {
-        Value ov;
-        if (!ExpressionExecutor::TryEvaluateScalar(state.exec_ctx.client, *node.expressions[1], ov))
-            throw NotImplementedException("Non-scalar OFFSET expression unsupported on GPU");
-        if (!ov.IsNull()) {
-            const int64_t iv = ov.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
-            if (iv < 0LL) throw OutOfRangeException("Offset cannot be negative");
-            offset = static_cast<uint64_t>(iv);
-        }
-    }
+    bool has_pct = false, has_expr_cnt = false; double pct_val = 100.0; uint64_t expr_cnt = 0ULL, offset = 0ULL;
+    ParseLimitPercentParams(state.exec_ctx.client, node, has_pct, pct_val, has_expr_cnt, expr_cnt, offset);
 
     DeviceTable input = ExecuteExecNode(state, *node.children[0]);
     EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id);
@@ -553,7 +489,7 @@ DeviceTable ExecuteAsofJoinWithResidualOnGpu(ExecRuntimeState &state, const Exec
     DeviceColumn pass_p = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, 0ULL, 0ULL, false, state.device_id);
     DeviceColumn pass_b = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, 0ULL, 0ULL, false, state.device_id);
     if (cand_n > 0ULL) {
-        std::unordered_set<uint64_t> needed; CollectBindingsRel(*node.join_predicate, needed);
+        std::unordered_set<uint64_t> needed; CollectExprColumnBindings(*node.join_predicate, needed);
         DeviceTable cand_tbl; cand_tbl.row_count = cand_n; cand_tbl.device_id = state.device_id;
         auto gather_needed = [&](const DeviceTable &src, const int32_t *ids) {
             for (size_t c = 0u; c < src.columns.size(); ++c) {
@@ -631,27 +567,8 @@ DeviceTable ExecuteAsofJoinWithResidualOnGpu(ExecRuntimeState &state, const Exec
 }
 
 // ============================================================================
-// 4. Predicate & Dispatcher for Relational Extended Aggregates
+// 4. Dispatcher for Relational Extended Aggregates
 // ============================================================================
-
-bool IsRelationalExtAggregate(const BoundAggregateExpression &ba) {
-    if (ba.IsDistinct()) return false;
-    const std::string l = CanonicalFuncName(ba);
-    if (l == "skewness" || l == "kurtosis" || l == "kurtosis_pop" || l == "mad" || IsRegrRel(l)) return true;
-    if ((l == "min" || l == "max") && ba.children.size() == 2u && ba.return_type.id() == LogicalTypeId::LIST) return true;
-    if (IsArgMinMaxRel(l)) {
-        if (ba.children.size() == 3u && ba.return_type.id() == LogicalTypeId::LIST) return true;
-        if (ba.children.size() == 2u && ba.order_bys && !ba.order_bys->orders.empty()) return true;
-    }
-    if ((l == "quantile_cont" || l == "quantile_disc" || l == "quantile") && ba.return_type.id() == LogicalTypeId::LIST) {
-        std::vector<double> qs; bool q_desc = false; std::string ignored;
-        if (TryExtractMultiQuantileParams(ba, qs, q_desc, ignored)) {
-            if (q_desc) return true;
-            for (size_t i = 0u; i < qs.size(); ++i) if (std::isnan(qs[i])) return true;
-        }
-    }
-    return l == "mode" && ba.children.size() == 1u && ba.children[0] && ba.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
-}
 
 DeviceColumn RunSingleRelationalExtAggOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                             const DeviceColumn &dense_gid, uint64_t total_groups,
@@ -660,10 +577,10 @@ DeviceColumn RunSingleRelationalExtAggOnGpu(ExecRuntimeState &state, const Devic
     if (l == "skewness" || l == "kurtosis" || l == "kurtosis_pop")
         return RunSkewOrKurtosisOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, l);
     if (l == "mad") return RunMadOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
-    if (IsRegrRel(l)) return RunRegressionAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, l);
-    if (((l == "min" || l == "max") && ba.children.size() == 2u) || (IsArgMinMaxRel(l) && ba.children.size() == 3u))
+    if (IsRegrAggName(l)) return RunRegressionAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, l);
+    if (((l == "min" || l == "max") && ba.children.size() == 2u) || (IsArgMinMaxAggName(l) && ba.children.size() == 3u))
         return RunTopKListAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, l);
-    if (IsArgMinMaxRel(l) && ba.children.size() == 2u && ba.order_bys && !ba.order_bys->orders.empty())
+    if (IsArgMinMaxAggName(l) && ba.children.size() == 2u && ba.order_bys && !ba.order_bys->orders.empty())
         return RunOrderedArgMinMaxOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, l);
     if ((l == "quantile_cont" || l == "quantile_disc" || l == "quantile") && ba.return_type.id() == LogicalTypeId::LIST)
         return RunDescMultiQuantileOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);

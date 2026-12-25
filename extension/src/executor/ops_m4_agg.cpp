@@ -17,20 +17,16 @@
 #include "executor/ops_internal.hpp"
 #include "executor/ops_m4_temporal_helpers.hpp"
 #include "planner/column_type.hpp"
+#include "planner/extended_op_classifiers.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "duckdb/common/serializer/binary_deserializer.hpp"
-#include "duckdb/common/serializer/binary_serializer.hpp"
-#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -183,134 +179,6 @@ DeviceBuffer ComputePerRowGroupIdsOnGpu(ExecRuntimeState &state,
 // 4. STRING_AGG / LIST_AGG / ARRAY_AGG & Multi-Point QUANTILE / MODE
 // ============================================================================
 
-bool TryExtractStringAggSeparator(const BoundAggregateExpression &agg_expr,
-                                  std::string &sep_out, bool &sep_is_null_out) {
-    sep_out = ",";
-    sep_is_null_out = false;
-    if (agg_expr.bind_info && agg_expr.function.serialize) {
-        try {
-            MemoryStream stream;
-            {
-                BinarySerializer serializer(stream);
-                serializer.Begin();
-                agg_expr.function.serialize(serializer, agg_expr.bind_info, agg_expr.function);
-                serializer.End();
-            }
-            stream.Rewind();
-            BinaryDeserializer deserializer(stream);
-            deserializer.Begin();
-            string sep;
-            deserializer.ReadProperty(100, "separator", sep);
-            deserializer.End();
-            sep_out = sep;
-            return true;
-        } catch (...) {
-            // Fall through to children[1] check or default ",".
-        }
-    }
-    if (agg_expr.children.size() == 2u && agg_expr.children[1]) {
-        Value v;
-        if (!m4_detail::TryExtractConstValueNoClient(*agg_expr.children[1], v)) {
-            return false;
-        }
-        if (v.IsNull()) {
-            sep_is_null_out = true;
-            sep_out.clear();
-            return true;
-        }
-        if (v.type().id() != LogicalTypeId::VARCHAR) {
-            return false;
-        }
-        sep_out = StringValue::Get(v);
-        return true;
-    }
-    return agg_expr.children.size() == 1u;
-}
-
-bool TryExtractMultiQuantileParams(const BoundAggregateExpression &agg_expr,
-                                   std::vector<double> &quantiles_out, bool &desc_out,
-                                   std::string &fail_reason_out) {
-    quantiles_out.clear();
-    desc_out = false;
-    fail_reason_out.clear();
-
-    if (agg_expr.return_type.id() != LogicalTypeId::LIST) {
-        fail_reason_out = "multi-quantile requires LIST return type";
-        return false;
-    }
-    if (!agg_expr.bind_info || !agg_expr.function.serialize) {
-        fail_reason_out = "missing QuantileBindData metadata for multi-quantile";
-        return false;
-    }
-    try {
-        MemoryStream stream;
-        {
-            BinarySerializer serializer(stream);
-            serializer.Begin();
-            agg_expr.function.serialize(serializer, agg_expr.bind_info, agg_expr.function);
-            serializer.End();
-        }
-        stream.Rewind();
-        BinaryDeserializer deserializer(stream);
-        deserializer.Begin();
-        vector<Value> raw_quantiles;
-        vector<idx_t> order;
-        bool desc = false;
-        deserializer.ReadProperty(100, "quantiles", raw_quantiles);
-        deserializer.ReadProperty(101, "order", order);
-        deserializer.ReadProperty(102, "desc", desc);
-        deserializer.End();
-
-        if (raw_quantiles.empty()) {
-            fail_reason_out = "empty quantile list is unsupported on GPU";
-            return false;
-        }
-        quantiles_out.reserve(raw_quantiles.size());
-        for (size_t i = 0u; i < raw_quantiles.size(); ++i) {
-            if (raw_quantiles[i].IsNull()) {
-                quantiles_out.push_back(std::numeric_limits<double>::quiet_NaN());
-                continue;
-            }
-            const double q =
-                raw_quantiles[i].DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
-            if (!std::isfinite(q) || q < 0.0 || q > 1.0) {
-                fail_reason_out = "multi-quantile fraction out of [0.0, 1.0] bounds";
-                return false;
-            }
-            quantiles_out.push_back(q);
-        }
-        desc_out = desc;
-        return true;
-    } catch (...) {
-        fail_reason_out = "failed to deserialize multi-quantile bind_info";
-        return false;
-    }
-}
-
-bool IsM4GeneralAggOp(TenzzaAggOpKind op) {
-    return op == TENZZA_AGG_OP_STRING_AGG || op == TENZZA_AGG_OP_LIST_AGG ||
-           op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT || op == TENZZA_AGG_OP_MULTI_QUANTILE_DISC ||
-           op == TENZZA_AGG_OP_MODE;
-}
-
-bool NodeHasM4GeneralAggregates(const ExecNode &node) {
-    for (size_t i = 0u; i < node.extended_agg_specs.size(); ++i) {
-        if (!IsM4GeneralAggOp(node.extended_agg_specs[i].agg_op)) {
-            continue;
-        }
-        if (i < node.expressions.size() && node.expressions[i] &&
-            node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
-            const BoundAggregateExpression &ba =
-                node.expressions[i]->Cast<BoundAggregateExpression>();
-            if (IsNonDoubleMultiQuantileCont(ba) || IsHllExtAggregate(ba)) {
-                continue;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNode &node,
                                           DeviceTable *precomputed_input_or_null) {
     CheckQueryCancelled(state.exec_ctx.client);
@@ -359,14 +227,7 @@ DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNod
     // Partition aggregates into non-M4 (standard/extended) vs M4 general.
     std::vector<size_t> non_m4_indices;
     std::vector<size_t> m4_indices;
-    for (size_t a = 0u; a < num_aggs; ++a) {
-        if (a < node.extended_agg_specs.size() &&
-            IsM4GeneralAggOp(node.extended_agg_specs[a].agg_op)) {
-            m4_indices.push_back(a);
-        } else {
-            non_m4_indices.push_back(a);
-        }
-    }
+    PartitionM4GeneralAggIndices(node, non_m4_indices, m4_indices);
 
     std::vector<DeviceColumn> out_key_cols;
     std::vector<DeviceColumn> out_agg_cols(num_aggs);
@@ -376,34 +237,7 @@ DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNod
     // Step 1: For grouped queries, deduplicate group keys + compute any non-M4 aggregates,
     //         then assign exact per-row d_group_ids[0..N-1] via GPU hash join + radix sort.
     if (num_keys > 0u || !non_m4_indices.empty()) {
-        ExecNode base_node;
-        base_node.kind = ExecNodeKind::AGGREGATE;
-        base_node.group_index = node.group_index;
-        base_node.aggregate_index = node.aggregate_index;
-        base_node.groups.reserve(num_keys);
-        for (size_t k = 0u; k < num_keys; ++k) {
-            base_node.groups.push_back(node.groups[k]->Copy());
-            base_node.output_bindings.push_back(node.output_bindings[k]);
-            base_node.output_types.push_back(node.output_types[k]);
-        }
-        bool any_ext = false;
-        bool any_filter = false;
-        for (size_t i = 0u; i < non_m4_indices.size(); ++i) {
-            const size_t a = non_m4_indices[i];
-            base_node.expressions.push_back(node.expressions[a]->Copy());
-            base_node.output_bindings.push_back(node.output_bindings[num_keys + a]);
-            base_node.output_types.push_back(node.output_types[num_keys + a]);
-            if (a < node.extended_agg_specs.size()) {
-                base_node.extended_agg_specs.push_back(node.extended_agg_specs[a]);
-                if (node.extended_agg_specs[a].is_extended_op) any_ext = true;
-                if (node.extended_agg_specs[a].has_filter) any_filter = true;
-            }
-        }
-        base_node.has_extended_aggs = any_ext || any_filter;
-        base_node.has_agg_filters = any_filter;
-        base_node.has_grouping_sets = false;
-        base_node.has_estimated_cardinality = node.has_estimated_cardinality;
-        base_node.estimated_cardinality = node.estimated_cardinality;
+        ExecNode base_node = BuildM4BaseAggregateNode(node, non_m4_indices);
 
         DeviceTable input_share = ShareTable(input);
         DeviceTable base_out;
@@ -546,14 +380,7 @@ DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNod
             mspec.d_filter_bits_or_null = filter_ptr;
             mspec.value_col = &val_view;
             if (espec.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT) {
-                if (ret_type.id() != LogicalTypeId::LIST ||
-                    ListType::GetChildType(ret_type).id() != LogicalTypeId::DOUBLE ||
-                    val_col.logical_type.id() == LogicalTypeId::DECIMAL ||
-                    val_col.logical_type.id() == LogicalTypeId::DATE ||
-                    val_col.logical_type.id() == LogicalTypeId::TIMESTAMP ||
-                    val_col.logical_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
-                    val_col.logical_type.id() == LogicalTypeId::TIME ||
-                    val_col.logical_type.id() == LogicalTypeId::FLOAT) {
+                if (IsUnsupportedM4QuantileContTypes(ret_type, val_col.logical_type)) {
                     throw NotImplementedException(
                         "NATIVE_PLAN_UNAVAILABLE: QUANTILE_CONT list requires DOUBLE output child type");
                 }

@@ -18,18 +18,15 @@
 #include "executor/ops_window_distinct.hpp"
 #include "executor/ops_window_frame_bounds.hpp"
 #include "plan/func_alias_canonical.hpp"
-#include "planner/column_type.hpp"
-#include "planner/fragment_pushdown.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -264,7 +261,7 @@ bool TryExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTa
     DeviceColumn gm = mp.Run(state, mp.Sel(mp.Bin(TENZZA_EOP_GREATER_THAN, r0, mp.I64(0LL), TENZZA_DTYPE_BOOL), r1, mp.I32(-1), TENZZA_DTYPE_I32), TENZZA_DTYPE_I32, LogicalType::INTEGER);
     DeviceColumn masked = GatherColumn(val_orig, gm.data.As<int32_t>(), n, true, state.device_id);
 
-    idx_t stbl = 3000000ULL; for (const auto &b : input.bindings) if (b.table_index >= stbl) stbl = b.table_index + 1ULL; stbl += 31ULL;
+    const idx_t stbl = PickNextSyntheticTableIndex(input.bindings, 3000000ULL, 31ULL);
     DeviceTable work_in = ShareTable(input); const LogicalType vlt = masked.logical_type;
     work_in.columns.push_back(std::move(masked)); work_in.bindings.push_back(ColumnBinding(stbl, 0));
     unique_ptr<Expression> cp = wexpr.Copy(); BoundWindowExpression &wn = cp->Cast<BoundWindowExpression>();
@@ -274,14 +271,6 @@ bool TryExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTa
         out_orig = ExecuteM4GeneralWindowExprOnGpu(state, work_in, wn, fnk, fk, ext); return true;
     }
     return TryEvalZeroExpansionCoreWindow(state, work_in, wn, frame, out_orig);
-}
-
-void CollectBindingsFromExpr(const Expression &expr, std::unordered_set<uint64_t> &keys_out) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-        const auto &r = expr.Cast<BoundColumnRefExpression>();
-        keys_out.insert((static_cast<uint64_t>(r.binding.table_index) << 32u) | static_cast<uint64_t>(r.binding.column_index)); return;
-    }
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) { CollectBindingsFromExpr(c, keys_out); });
 }
 
 DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -297,16 +286,8 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
     uint64_t total_pairs = 0ULL;
     DeviceColumn row_psum = ComputePaddedExclusivePrefixSumWin(state, CastColumnOnGpu(state, row_len_i64, LogicalType::UBIGINT), &total_pairs);
 
-    unique_ptr<BoundAggregateExpression> ba_proto; bool synthetic_fl = false;
-    if (wexpr.type == ExpressionType::WINDOW_AGGREGATE && wexpr.aggregate) {
-        ba_proto = BuildWindowBoundAggExpr(wexpr); const std::string pl = CanonicalFuncName(*ba_proto);
-        if ((pl == "min" || pl == "max") && ba_proto->children.size() == 1u) { ba_proto->aggr_type = AggregateType::NON_DISTINCT; ba_proto->order_bys.reset(); }
-    } else if (wexpr.type == ExpressionType::WINDOW_FIRST_VALUE || wexpr.type == ExpressionType::WINDOW_LAST_VALUE) {
-        synthetic_fl = true; vector<LogicalType> fa(1u, wexpr.return_type);
-        AggregateFunction fd(wexpr.ignore_nulls ? "any_value" : "first", fa, wexpr.return_type, nullptr, nullptr, nullptr, nullptr, nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING);
-        vector<unique_ptr<Expression>> ch; ch.push_back(wexpr.children[0]->Copy());
-        ba_proto = make_uniq<BoundAggregateExpression>(fd, std::move(ch), nullptr, nullptr, AggregateType::NON_DISTINCT); ba_proto->return_type = wexpr.return_type;
-    } else throw NotImplementedException("Unsupported window function for GPU frame expansion");
+    bool synthetic_fl = false;
+    unique_ptr<BoundAggregateExpression> ba_proto = BuildFramedWindowAggProto(wexpr, synthetic_fl);
 
     const bool zero_on_empty = IsZeroOnEmptyAggregate(*ba_proto);
     if (total_pairs == 0ULL) { state.RecordVariant("window.native_gpu", "native_window"); return MakeEmptyAggDefaultColumnOnGpu(state, *ba_proto, n); }
@@ -324,11 +305,9 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
     }
 
     std::unordered_set<uint64_t> needed;
-    for (const auto &c : ba_proto->children) if (c) CollectBindingsFromExpr(*c, needed);
-    if (ba_proto->filter) CollectBindingsFromExpr(*ba_proto->filter, needed);
-    if (ba_proto->order_bys) for (const auto &o : ba_proto->order_bys->orders) if (o.expression) CollectBindingsFromExpr(*o.expression, needed);
+    CollectFramedAggNeededBindings(*ba_proto, needed);
 
-    idx_t stbl = 2500000ULL; for (const auto &b : input.bindings) if (b.table_index >= stbl) stbl = b.table_index + 1ULL; stbl += 29ULL;
+    const idx_t stbl = PickNextSyntheticTableIndex(input.bindings, 2500000ULL, 29ULL);
     vector<LogicalType> pair_types(2u, LogicalType::INTEGER), out_one_type(1u, wexpr.return_type);
     vector<ColumnBinding> pair_binds{ColumnBinding(0, 0), ColumnBinding(0, 1)}, out_one_bind(1u, ColumnBinding(0, 0));
     std::vector<DeviceTable> batch_tables; DeviceColumn single_batch;
@@ -397,24 +376,9 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
                     ba->children[0] = make_uniq<BoundColumnRefExpression>(clt, ColumnBinding(stbl, 2));
                 }
             }
-            ExtendedAggItemDesc cls;
-            if (!TryClassifyExtendedAggregate(*ba, cls, true)) throw NotImplementedException("Unsupported framed window aggregate: " + cls.fail_reason);
-            ExecExtendedAggSpec espec;
-            espec.agg_op = cls.agg_op; espec.is_extended_op = true; espec.is_distinct = cls.is_distinct;
-            espec.is_first_any_value = cls.is_first_any_value; espec.has_filter = cls.has_filter; espec.has_order_arg = cls.has_order_arg;
-            espec.is_quantile = cls.is_quantile; espec.order_col_is_non_binary_collation = cls.order_col_is_non_binary_collation;
-            espec.order_col_idx = cls.ext_spec.order_col_idx; espec.quantile_q = cls.quantile_q; espec.quantile_desc = cls.quantile_desc;
-            espec.ext_spec = cls.ext_spec; espec.is_m4_general_agg = cls.is_m4_general_agg; espec.string_agg_sep = cls.string_agg_sep;
-            espec.string_agg_sep_is_null = cls.string_agg_sep_is_null; espec.preserve_null_elements = cls.preserve_null_elements;
-            espec.multi_quantiles = cls.multi_quantiles; espec.multi_quantile_desc = cls.multi_quantile_desc;
-
-            ExecNode agg_node; agg_node.kind = ExecNodeKind::AGGREGATE; agg_node.has_extended_aggs = true;
-            agg_node.has_agg_filters = (ba->filter != nullptr); agg_node.group_index = stbl + 1ULL; agg_node.aggregate_index = stbl + 2ULL;
-            agg_node.has_estimated_cardinality = true; agg_node.estimated_cardinality = b_rows;
-            agg_node.groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(stbl, 0)));
-            agg_node.output_types.push_back(LogicalType::BIGINT); agg_node.output_bindings.push_back(ColumnBinding(agg_node.group_index, 0));
-            agg_node.extended_agg_specs.push_back(espec); agg_node.expressions.push_back(std::move(ba));
-            agg_node.output_types.push_back(wexpr.return_type); agg_node.output_bindings.push_back(ColumnBinding(agg_node.aggregate_index, 0));
+            ExecNode agg_node;
+            BuildWindowGroupedAggExecNode(std::move(ba), wexpr.return_type, stbl, b_rows, false,
+                                          "Unsupported framed window aggregate: ", agg_node);
             DeviceTable agg_out;
             if (!TryExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &exp_in)) {
                 if (NodeHasM4GeneralAggregates(agg_node)) agg_out = ExecuteM4GeneralAggregateNode(state, agg_node, &exp_in);
@@ -435,41 +399,6 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
 }
 
 } // namespace
-
-bool IsCalendarOrWideRangeWindow(const BoundWindowExpression &wexpr, std::string &fail) {
-    fail.clear();
-    if (!IsRangeOffsetBoundaryWindow(wexpr.start) && !IsRangeOffsetBoundaryWindow(wexpr.end)) return false;
-    if (!ValidateWindowKeysAndFrameSpec(wexpr, fail)) return false;
-    if (wexpr.type == ExpressionType::WINDOW_AGGREGATE) {
-        if (!wexpr.aggregate || wexpr.ignore_nulls) return false;
-        ExtendedAggItemDesc cls;
-        if (!TryClassifyExtendedAggregate(*BuildWindowBoundAggExpr(wexpr), cls, true)) { fail = cls.fail_reason; return false; }
-    } else if (wexpr.type == ExpressionType::WINDOW_FIRST_VALUE || wexpr.type == ExpressionType::WINDOW_LAST_VALUE) {
-        if (wexpr.children.size() != 1u || !wexpr.children[0] || !ResolveColumnType(wexpr.return_type).Supported()) return false;
-    } else return false;
-    TenzzaWindowFrameKind fk = TENZZA_WIN_FRAME_UNSUPPORTED; TenzzaWindowExtFrameSpec ext; std::string m4f;
-    if (!wexpr.distinct && wexpr.arg_orders.empty() && ClassifyM4GeneralWindowFrame(wexpr, fk, ext, m4f)) return false;
-    if (IsRangeOffsetBoundaryWindow(wexpr.start) && (!wexpr.start_expr || !ResolveColumnType(wexpr.start_expr->return_type).Supported())) { fail = "unsupported RANGE start_expr type"; return false; }
-    if (IsRangeOffsetBoundaryWindow(wexpr.end) && (!wexpr.end_expr || !ResolveColumnType(wexpr.end_expr->return_type).Supported())) { fail = "unsupported RANGE end_expr type"; return false; }
-    return true;
-}
-
-bool IsFramedDistinctOrExtendedWindow(const BoundWindowExpression &wexpr, std::string &fail) {
-    fail.clear();
-    if (wexpr.type != ExpressionType::WINDOW_AGGREGATE || !wexpr.aggregate || wexpr.ignore_nulls) return false;
-    std::string wp_ig; if (IsWholePartitionAggViaGroupedExec(wexpr, wp_ig)) return false;
-    if (!wexpr.distinct && wexpr.arg_orders.empty() && IsCoreDirectWindowAggName(CanonicalWindowAggName(wexpr), wexpr.children.size(), wexpr.return_type)) return false;
-    if (!ValidateWindowKeysAndFrameSpec(wexpr, fail)) return false;
-    ExtendedAggItemDesc cls;
-    if (!TryClassifyExtendedAggregate(*BuildWindowBoundAggExpr(wexpr), cls, true)) { fail = cls.fail_reason; return false; }
-    fail.clear(); return true;
-}
-
-bool ShouldExecuteViaFramedWindowOnGpu(const BoundWindowExpression &wexpr, std::string &fail) {
-    std::string f1, f2;
-    if (IsFramedDistinctOrExtendedWindow(wexpr, f1) || IsCalendarOrWideRangeWindow(wexpr, f2)) { fail.clear(); return true; }
-    fail = !f1.empty() ? f1 : f2; return false;
-}
 
 DeviceColumn ExecuteFramedWindowOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundWindowExpression &wexpr) {
     CheckQueryCancelled(state.exec_ctx.client);

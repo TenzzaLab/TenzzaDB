@@ -15,9 +15,7 @@
 #include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_m4_general.hpp"
-#include "plan/func_alias_canonical.hpp"
-#include "planner/column_type.hpp"
-#include "planner/fragment_pushdown.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "tenzza_sort_api.h"
 
 #include "duckdb/common/exception.hpp"
@@ -25,15 +23,9 @@
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/planner/bound_result_modifier.hpp"
-#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -43,102 +35,6 @@ namespace duckdb {
 namespace tenzza {
 
 using namespace gpu_micro;
-
-bool IsRangeOffsetBoundaryWindow(WindowBoundary b) {
-    return b == WindowBoundary::EXPR_PRECEDING_RANGE || b == WindowBoundary::EXPR_FOLLOWING_RANGE;
-}
-
-static bool IsGroupsBoundaryLocal(WindowBoundary b) {
-    return b == WindowBoundary::CURRENT_ROW_GROUPS || b == WindowBoundary::EXPR_PRECEDING_GROUPS ||
-           b == WindowBoundary::EXPR_FOLLOWING_GROUPS;
-}
-
-bool IsCoreDirectWindowAggName(const std::string &l, size_t nargs, const LogicalType &ret_type) {
-    if (l == "count_star" || (l == "count" && nargs <= 1u)) return true;
-    if ((l == "sum" || l == "sum_no_overflow" || l == "min" || l == "max") && nargs == 1u) return true;
-    if (l == "avg" && nargs == 1u) {
-        const LogicalTypeId r = ret_type.id();
-        return r != LogicalTypeId::TIME && r != LogicalTypeId::TIMESTAMP &&
-               r != LogicalTypeId::TIMESTAMP_TZ && r != LogicalTypeId::TIME_TZ && r != LogicalTypeId::INTERVAL;
-    }
-    return false;
-}
-
-static const Expression *UnwrapSimpleCast(const Expression *e) {
-    for (int d = 0; e && d < 8 && e->GetExpressionClass() == ExpressionClass::BOUND_CAST; ++d) {
-        const BoundCastExpression &bc = e->Cast<BoundCastExpression>();
-        if (bc.try_cast || !bc.child) break;
-        e = bc.child.get();
-    }
-    return e;
-}
-
-static bool TryMatchRangeOrderArithInterval(const Expression &bound_expr, const Expression *order_expr,
-                                            bool &is_add_out, interval_t &iv_out, bool &iv_is_null_out) {
-    const Expression *u = UnwrapSimpleCast(&bound_expr);
-    if (!u || u->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &bfn = u->Cast<BoundFunctionExpression>();
-    const std::string fn = CanonicalFuncName(bfn);
-    if ((fn != "+" && fn != "-") || bfn.children.size() != 2u || !bfn.children[0] || !bfn.children[1]) return false;
-    const Expression *lb = UnwrapSimpleCast(bfn.children[0].get()), *ob = UnwrapSimpleCast(order_expr);
-    if (!lb || !ob || !lb->Equals(*ob)) return false;
-    const Expression *c1 = UnwrapSimpleCast(bfn.children[1].get());
-    if (!c1 || c1->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
-    const Value &v = c1->Cast<BoundConstantExpression>().value;
-    is_add_out = (fn == "+");
-    if (v.IsNull()) { iv_is_null_out = true; iv_out = interval_t(); return true; }
-    if (v.type().id() != LogicalTypeId::INTERVAL) return false;
-    iv_is_null_out = false; iv_out = IntervalValue::Get(v); return true;
-}
-
-static bool CheckWindowBinaryCollation(const BoundWindowExpression &w, std::string &fail) {
-    std::string bad;
-    if (HasNonBinaryVarcharCollationInType(w.return_type, bad)) { fail = "NON_BINARY_COLLATION in window return type: " + bad; return false; }
-    auto chk = [&](const Expression *e, const char *ctx) -> bool {
-        if (e && HasNonBinaryVarcharCollationInExpr(*e, bad)) { fail = std::string("NON_BINARY_COLLATION in window ") + ctx + ": " + bad; return false; }
-        return true;
-    };
-    for (size_t i = 0u; i < w.partitions.size(); ++i) if (!chk(w.partitions[i].get(), "PARTITION BY")) return false;
-    for (size_t i = 0u; i < w.orders.size(); ++i) if (!chk(w.orders[i].expression.get(), "ORDER BY")) return false;
-    for (size_t i = 0u; i < w.children.size(); ++i) if (!chk(w.children[i].get(), "argument")) return false;
-    for (size_t i = 0u; i < w.arg_orders.size(); ++i) if (!chk(w.arg_orders[i].expression.get(), "arg ORDER BY")) return false;
-    return chk(w.filter_expr.get(), "FILTER") && chk(w.start_expr.get(), "start_expr") && chk(w.end_expr.get(), "end_expr");
-}
-
-unique_ptr<BoundAggregateExpression> BuildWindowBoundAggExpr(const BoundWindowExpression &w) {
-    vector<unique_ptr<Expression>> ch; ch.reserve(w.children.size());
-    for (size_t i = 0u; i < w.children.size(); ++i) ch.push_back(w.children[i] ? w.children[i]->Copy() : nullptr);
-    auto ba = make_uniq<BoundAggregateExpression>(*w.aggregate, std::move(ch),
-        w.filter_expr ? w.filter_expr->Copy() : nullptr, w.bind_info ? w.bind_info->Copy() : nullptr,
-        w.distinct ? AggregateType::DISTINCT : AggregateType::NON_DISTINCT);
-    ba->return_type = w.return_type;
-    if (!w.arg_orders.empty()) {
-        auto om = make_uniq<BoundOrderModifier>(); om->orders.reserve(w.arg_orders.size());
-        for (size_t o = 0u; o < w.arg_orders.size(); ++o)
-            om->orders.push_back(BoundOrderByNode(w.arg_orders[o].type, w.arg_orders[o].null_order,
-                                                  w.arg_orders[o].expression ? w.arg_orders[o].expression->Copy() : nullptr));
-        ba->order_bys = std::move(om);
-    }
-    return ba;
-}
-
-bool ValidateWindowKeysAndFrameSpec(const BoundWindowExpression &w, std::string &fail) {
-    if (!CheckWindowBinaryCollation(w, fail)) return false;
-    for (size_t p = 0u; p < w.partitions.size(); ++p)
-        if (!w.partitions[p] || !ResolveColumnType(w.partitions[p]->return_type).Supported()) { fail = "unsupported PARTITION BY expression type in framed window"; return false; }
-    for (size_t o = 0u; o < w.orders.size(); ++o)
-        if (!w.orders[o].expression || !ResolveColumnType(w.orders[o].expression->return_type).Supported()) { fail = "unsupported ORDER BY expression type in framed window"; return false; }
-    if (w.filter_expr && w.filter_expr->return_type.id() != LogicalTypeId::BOOLEAN) { fail = "window FILTER clause must evaluate to BOOLEAN"; return false; }
-    if ((IsGroupsBoundaryLocal(w.start) || IsGroupsBoundaryLocal(w.end)) && w.orders.empty()) { fail = "GROUPS window frame requires ORDER BY"; return false; }
-    if (IsRangeOffsetBoundaryWindow(w.start) || IsRangeOffsetBoundaryWindow(w.end)) {
-        if (w.orders.size() != 1u || !w.orders[0].expression) { fail = "bounded RANGE window requires exactly 1 ORDER BY expression"; return false; }
-        const LogicalType &ot = w.orders[0].expression->return_type; TenzzaDType dt = TENZZA_DTYPE_I64;
-        if (ot.IsNested() || ot.id() == LogicalTypeId::SQLNULL || !TryMapLogicalTypeToBridgeDType(ot, dt)) {
-            fail = "unsupported ORDER BY type for GPU RANGE window: " + ot.ToString(); return false;
-        }
-    }
-    return true;
-}
 
 DeviceColumn MakeArangeI32ColWin(ExecRuntimeState &st, uint64_t n) { return MakeArangeI32(st, n); }
 DeviceColumn MakeEmptyColForWinType(const LogicalType &lt, int32_t dev) { return MakeEmptyColumn(lt, dev, true); }
@@ -183,20 +79,6 @@ DeviceColumn ComputePaddedExclusivePrefixSumWin(ExecRuntimeState &state, const D
     return psum;
 }
 
-static bool TryParseFixedOffsetTimezoneMicros(const std::string &zone, int64_t &offset_us_out) {
-    if (zone.size() < 2u || (zone[0] != '+' && zone[0] != '-')) return false;
-    const int64_t sign = (zone[0] == '-') ? -1LL : 1LL;
-    int64_t hh = 0LL, mm = 0LL, ss = 0LL; const char *p = zone.c_str() + 1; char *end = nullptr;
-    hh = std::strtoll(p, &end, 10); if (end == p || hh < 0LL || hh > 23LL) return false;
-    if (*end == ':') {
-        p = end + 1; mm = std::strtoll(p, &end, 10); if (end == p || mm < 0LL || mm > 59LL) return false;
-        if (*end == ':') { p = end + 1; ss = std::strtoll(p, &end, 10); if (end == p || ss < 0LL || ss > 59LL) return false; }
-    }
-    if (*end != '\0') return false;
-    offset_us_out = sign * ((hh * 3600LL + mm * 60LL + ss) * 1000000LL);
-    return true;
-}
-
 static DeviceColumn RunAddMonthsAndMicrosI64(ExecRuntimeState &st, const DeviceColumn &src_i64,
                                              int64_t months, int64_t add_us, const LogicalType &out_lt) {
     const uint8_t ov = static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
@@ -223,8 +105,7 @@ static bool TryEvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, const De
     if (cli.TryGetCurrentSetting("Calendar", cal) && !cal.IsNull() && StringUtil::Lower(cal.GetValue<string>()) != "gregorian") return false;
     std::string zone = (cli.TryGetCurrentSetting("TimeZone", tzv) && !tzv.IsNull()) ? tzv.GetValue<string>() : "UTC";
     if (eff_m == 0LL && eff_d == 0LL) { out_col = RunAddMonthsAndMicrosI64(state, tz_col, 0LL, eff_us, LogicalType::TIMESTAMP_TZ); return true; }
-    const std::string lz = StringUtil::Lower(zone);
-    if (lz == "utc" || lz == "etc/utc" || lz == "gmt" || lz == "etc/gmt" || lz == "uct" || lz == "universal" || lz == "z") {
+    if (IsUtcTimezoneName(zone)) {
         if ((eff_us > 0LL && day_us > std::numeric_limits<int64_t>::max() - eff_us) ||
             (eff_us < 0LL && day_us < std::numeric_limits<int64_t>::min() - eff_us))
             throw OutOfRangeException("TIMESTAMPTZ interval microseconds overflow");
@@ -378,7 +259,7 @@ void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &
     compute_run_bounds(out_frame.s_pid, out_frame.part_lo, out_frame.part_hi, nullptr, nullptr, nullptr);
 
     DeviceColumn peer_gid, peer_starts, peer_ends;
-    const bool need_grp = IsGroupsBoundaryLocal(wexpr.start) || IsGroupsBoundaryLocal(wexpr.end);
+    const bool need_grp = IsGroupsBoundaryWindow(wexpr.start) || IsGroupsBoundaryWindow(wexpr.end);
     if (wexpr.orders.empty()) {
         out_frame.peer_lo = ShareColumn(out_frame.part_lo); out_frame.peer_hi = ShareColumn(out_frame.part_hi);
     } else {

@@ -10,6 +10,7 @@
 #include "executor/expr_eval_internal.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/temporal_key.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -28,72 +29,6 @@ namespace tenzza {
 namespace {
 
 using fused_stage_op::ExprProgBuilder;
-
-bool IsTemporalExtractOrTruncFuncName(const std::string &lname, size_t arity) {
-    if (arity == 1u) {
-        const std::string nu = expr_lower_detail::NormalizeDatePartUnit(lname);
-        static const char *const kUnits[] = {
-            "year", "quarter", "month", "day", "hour", "minute", "second", "millisecond",
-            "microsecond", "dow", "isodow", "doy", "week", "isoyear", "yearweek", "decade",
-            "century", "millennium", "epoch", "julian", "era"};
-        if (lname == "last_day") return true;
-        for (size_t i = 0u; i < sizeof(kUnits) / sizeof(kUnits[0]); ++i) {
-            if (nu == kUnits[i]) return true;
-        }
-        return false;
-    }
-    if (arity == 2u) {
-        return lname == "date_part" || lname == "datepart" || lname == "extract" ||
-               lname == "date_trunc" || lname == "datetrunc" || lname == "time_bucket" ||
-               lname == "+" || lname == "-";
-    }
-    return arity == 3u && (lname == "date_diff" || lname == "datediff" || lname == "time_bucket");
-}
-
-bool IsDateTruncTemporalRetId(LogicalTypeId id) {
-    return id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
-           id == LogicalTypeId::TIMESTAMP_TZ || id == LogicalTypeId::TIMESTAMP_SEC ||
-           id == LogicalTypeId::TIMESTAMP_MS || id == LogicalTypeId::TIMESTAMP_NS;
-}
-
-bool IsDateTruncTemporalArgId(LogicalTypeId id) {
-    return IsDateTruncTemporalRetId(id) || id == LogicalTypeId::INTERVAL;
-}
-
-bool IsSubSecDateTruncUnit(const std::string &lu) {
-    return lu == "microsecond" || lu == "millisecond";
-}
-
-bool IsSubDayDateTruncUnit(const std::string &lu) {
-    return lu == "second" || lu == "epoch" || lu == "minute" || lu == "hour";
-}
-
-bool IsCalendarDateTruncUnit(const std::string &lu) {
-    static const char *const kCal[] = {
-        "day", "dow", "isodow", "doy", "julian", "week", "yearweek", "month", "quarter", "year",
-        "isoyear", "decade", "century", "millennium"};
-    for (size_t i = 0u; i < sizeof(kCal) / sizeof(kCal[0]); ++i) {
-        if (lu == kCal[i]) return true;
-    }
-    return false;
-}
-
-bool IsSupportedDateTruncUnit(const std::string &lu) {
-    return IsSubSecDateTruncUnit(lu) || IsSubDayDateTruncUnit(lu) || IsCalendarDateTruncUnit(lu);
-}
-
-void ValidateTimeBucketIntervalOrThrow(const interval_t &iv) {
-    if (iv.months != 0 && (iv.days != 0 || iv.micros != 0)) {
-        throw InvalidInputException("Month intervals cannot have day or time component");
-    }
-    int64_t bucket_us = 0LL;
-    const bool is_micros =
-        (iv.months == 0 && expr_lower_detail::TryIntervalFixedMicros(iv.days, iv.micros, bucket_us) &&
-         bucket_us > 0LL);
-    if (!is_micros && !(iv.months > 0 && iv.days == 0 && iv.micros == 0)) {
-        throw InvalidInputException("Period must be greater than 0");
-    }
-}
 
 DeviceColumn MakeEmptyColumnForType(const LogicalType &type, int32_t device_id) {
     TenzzaDType dt = TENZZA_DTYPE_I64;
@@ -253,24 +188,7 @@ DeviceColumn EvalIntervalDateTruncOnGpu(ExecRuntimeState &state, const std::stri
     if (src_col.row_count == 0ULL) return MakeEmptyColumnForType(LogicalType::INTERVAL, state.device_id);
     if (lu == "microsecond") return ShareColumn(src_col);
 
-    // Table-driven interval field truncation: >0 truncates to multiple, 0 zeroes, -1 keeps as-is.
-    struct IvTruncRule { const char *unit; int64_t m_div; int64_t d_div; int64_t u_div; };
-    static const IvTruncRule kRules[] = {
-        {"millisecond", -1, -1, 1000LL},
-        {"second",      -1, -1, 1000000LL},
-        {"epoch",       -1, -1, 1000000LL},
-        {"minute",      -1, -1, 60000000LL},
-        {"hour",        -1, -1, 3600000000LL},
-        {"day",         -1, -1, 0}, {"dow", -1, -1, 0}, {"isodow", -1, -1, 0},
-        {"doy",         -1, -1, 0}, {"julian", -1, -1, 0},
-        {"week",        -1, 7LL, 0}, {"yearweek", -1, 7LL, 0},
-        {"month",       -1, 0, 0},
-        {"quarter",     3LL, 0, 0},
-        {"year",        12LL, 0, 0}, {"isoyear", 12LL, 0, 0},
-        {"decade",      120LL, 0, 0},
-        {"century",     1200LL, 0, 0},
-        {"millennium",  12000LL, 0, 0},
-    };
+    int64_t m_div = -1, d_div = -1, u_div = -1;
     DeviceColumn m_col, d_col, u_col;
     UnpackIntervalFieldsOnGpu(state, src_col, m_col, d_col, u_col);
     DeviceColumn zero_col = MakeConstantColumnOnGpu(Value::BIGINT(0LL), LogicalType::BIGINT,
@@ -279,13 +197,10 @@ DeviceColumn EvalIntervalDateTruncOnGpu(ExecRuntimeState &state, const std::stri
         if (div == 0) c = ShareColumn(zero_col);
         else if (div > 0) c = TruncI64MultipleOnGpu(state, c, div);
     };
-    for (size_t i = 0u; i < sizeof(kRules) / sizeof(kRules[0]); ++i) {
-        if (lu == kRules[i].unit) {
-            apply_div(m_col, kRules[i].m_div);
-            apply_div(d_col, kRules[i].d_div);
-            apply_div(u_col, kRules[i].u_div);
-            break;
-        }
+    if (ResolveIntervalDateTruncDivisors(lu, m_div, d_div, u_div)) {
+        apply_div(m_col, m_div);
+        apply_div(d_col, d_div);
+        apply_div(u_col, u_div);
     }
     return PackIntervalFieldsOnGpu(state, m_col, d_col, u_col);
 }
@@ -619,80 +534,6 @@ bool TryEvalGeneralTimeBucketOnGpu(ExecRuntimeState &state, const DeviceTable &i
 
 } // namespace
 
-bool ValidateDateTruncForExec(const BoundFunctionExpression &fn, std::string &fail_reason) {
-    bool supported = false;
-    if (fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
-        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-        IsDateTruncTemporalArgId(fn.children[1]->return_type.id())) {
-        const LogicalTypeId rid = fn.return_type.id();
-        const LogicalTypeId arg_id = fn.children[1]->return_type.id();
-        bool unit_null = false; std::string unit_str;
-        const bool is_const =
-            expr_lower_detail::TryExtractConstVarchar(*fn.children[0], unit_null, unit_str);
-        const std::string lu = is_const && !unit_null ? expr_lower_detail::NormalizeDatePartUnit(unit_str)
-                                                      : std::string();
-        if (arg_id == LogicalTypeId::INTERVAL) {
-            supported = (rid == LogicalTypeId::INTERVAL) &&
-                        (!is_const || unit_null || IsSupportedDateTruncUnit(lu));
-        } else if (arg_id == LogicalTypeId::TIMESTAMP_TZ) {
-            const bool has_tz = (GetM6LongTailApi().eval_tzdb_zone != nullptr);
-            supported = (rid == LogicalTypeId::TIMESTAMP_TZ) &&
-                        (!is_const ? has_tz
-                                   : (unit_null || IsSubSecDateTruncUnit(lu) ||
-                                      (IsSupportedDateTruncUnit(lu) && has_tz)));
-        } else if (IsDateTruncTemporalRetId(rid) && rid != LogicalTypeId::TIMESTAMP_TZ) {
-            supported = !is_const || unit_null || IsSubSecDateTruncUnit(lu) ||
-                        IsCalendarDateTruncUnit(lu) ||
-                        (IsSubDayDateTruncUnit(lu) && rid != LogicalTypeId::DATE);
-        }
-    }
-    if (!supported) {
-        fail_reason = "UNSUPPORTED_DATE_TRUNC: unsupported DATE_TRUNC unit or argument/return type";
-        return false;
-    }
-    return true;
-}
-
-bool ValidateTimeBucketForExec(const BoundFunctionExpression &fn, bool &matched,
-                               std::vector<size_t> &child_indices_to_validate,
-                               std::string &fail_reason) {
-    (void)fail_reason;
-    matched = false;
-    child_indices_to_validate.clear();
-    if ((fn.children.size() != 2u && fn.children.size() != 3u) || !fn.children[0] || !fn.children[1] ||
-        fn.children[0]->return_type.id() != LogicalTypeId::INTERVAL) {
-        return true;
-    }
-    const LogicalTypeId sid = fn.children[1]->return_type.id();
-    if ((sid != LogicalTypeId::DATE && sid != LogicalTypeId::TIMESTAMP &&
-         sid != LogicalTypeId::TIMESTAMP_TZ) ||
-        fn.return_type.id() != sid) {
-        return true;
-    }
-    bool iv_null = false; interval_t iv;
-    if (!expr_lower_detail::TryExtractConstInterval(*fn.children[0], iv_null, iv)) {
-        child_indices_to_validate.push_back(0u);
-    }
-    child_indices_to_validate.push_back(1u);
-    if (fn.children.size() == 3u && fn.children[2]) {
-        const LogicalTypeId id2 = fn.children[2]->return_type.id();
-        if (id2 == LogicalTypeId::INTERVAL) {
-            bool off_null = false; interval_t off_iv;
-            if (!expr_lower_detail::TryExtractConstInterval(*fn.children[2], off_null, off_iv)) {
-                child_indices_to_validate.push_back(2u);
-            }
-        } else if (id2 == sid || (id2 == LogicalTypeId::VARCHAR &&
-                                  sid == LogicalTypeId::TIMESTAMP_TZ &&
-                                  GetM6LongTailApi().eval_tzdb_zone != nullptr)) {
-            child_indices_to_validate.push_back(2u);
-        } else {
-            return true;
-        }
-    }
-    matched = true;
-    return true;
-}
-
 bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                           const BoundFunctionExpression &fn,
                                           const std::string &lname, ExprLoweringSite site,
@@ -744,31 +585,7 @@ bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceT
                                               EvaluateExprOnGpu(state, input, te, site));
             return true;
         }
-        const bool is_date_sub = (lname == "-" && lid == LogicalTypeId::DATE &&
-                                  rid == LogicalTypeId::DATE && ret_id == LogicalTypeId::BIGINT);
-        const bool is_date_int = (ret_id == LogicalTypeId::DATE &&
-                                  ((lid == LogicalTypeId::DATE && fn.children[1]->return_type.IsIntegral()) ||
-                                   (lname == "+" && rid == LogicalTypeId::DATE &&
-                                    fn.children[0]->return_type.IsIntegral())));
-        bool is_const_iv = false;
-        if (ret_id == LogicalTypeId::TIMESTAMP || ret_id == LogicalTypeId::DATE) {
-            const Expression *t_arg = nullptr, *iv_arg = nullptr;
-            if ((lid == LogicalTypeId::DATE || lid == LogicalTypeId::TIMESTAMP) &&
-                rid == LogicalTypeId::INTERVAL) {
-                t_arg = fn.children[0].get(); iv_arg = fn.children[1].get();
-            } else if (lname == "+" && lid == LogicalTypeId::INTERVAL &&
-                       (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP)) {
-                t_arg = fn.children[1].get(); iv_arg = fn.children[0].get();
-            }
-            bool iv_null = false; interval_t iv; int64_t total_us = 0LL;
-            if (t_arg && iv_arg && expr_lower_detail::TryExtractConstInterval(*iv_arg, iv_null, iv) &&
-                (iv_null || (expr_lower_detail::TryIntervalFixedMicros(iv.days, iv.micros, total_us) &&
-                             (ret_id == LogicalTypeId::TIMESTAMP ||
-                              (t_arg->return_type.id() == LogicalTypeId::DATE && iv.micros == 0LL))))) {
-                is_const_iv = true;
-            }
-        }
-        if (!is_date_sub && !is_date_int && !is_const_iv) return false;
+        if (!IsSupportedExtendedTemporalAddSubExpr(fn, lname)) return false;
     }
 
     vector<unique_ptr<Expression>> synth_ch;
@@ -778,18 +595,9 @@ bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceT
     for (size_t i = 0u; i < fn.children.size(); ++i) {
         if (!fn.children[i]) return false;
         const Expression &child = *fn.children[i];
-        bool keep_const = false;
-        if (i == 0u && (lname == "date_part" || lname == "datepart" || lname == "extract" ||
-                        lname == "date_trunc" || lname == "datetrunc" ||
-                        lname == "date_diff" || lname == "datediff")) {
-            bool u_null = false; std::string u_str;
-            if (!expr_lower_detail::TryExtractConstVarchar(child, u_null, u_str)) return false;
-            keep_const = true;
-        } else if ((lname == "+" || lname == "-") && child.return_type.id() == LogicalTypeId::INTERVAL) {
-            bool iv_null = false; interval_t iv;
-            if (!expr_lower_detail::TryExtractConstInterval(child, iv_null, iv)) return false;
-            keep_const = true;
-        }
+        bool invalid_const = false;
+        const bool keep_const = ShouldKeepConstTemporalChild(fn, lname, i, invalid_const);
+        if (invalid_const) return false;
         if (keep_const) {
             synth_ch.push_back(child.Copy());
         } else {

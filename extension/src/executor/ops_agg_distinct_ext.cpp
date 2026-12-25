@@ -18,7 +18,7 @@
 #include "executor/ops_agg_partitioned_distinct.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "plan/func_alias_canonical.hpp"
-#include "planner/fragment_pushdown.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "tenzza_sort_api.h"
 
 #include "duckdb/common/exception.hpp"
@@ -39,57 +39,6 @@ namespace tenzza {
 using namespace gpu_micro;
 
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
-
-bool IsOrderInsensitiveAggName(const std::string &l) {
-    return l == "count" || l == "count_star" || l == "sum" || l == "sum_no_overflow" || l == "fsum" ||
-           l == "kahan_sum" || l == "sumkahan" || l == "avg" || l == "favg" || l == "min" || l == "max" ||
-           l == "var_samp" || l == "variance" || l == "var_pop" || l == "stddev_samp" || l == "stddev" ||
-           l == "stddev_pop" || l == "corr" || l == "covar_pop" || l == "covar_samp" || l == "bool_and" ||
-           l == "every" || l == "bool_or" || l == "bit_and" || l == "bit_or" || l == "bit_xor" ||
-           l == "median" || l == "quantile_cont" || l == "quantile_disc" || l == "quantile" ||
-           l == "approx_count_distinct" || l == "hll" || l == "product" || l == "entropy" ||
-           l == "skewness" || l == "kurtosis" || l == "kurtosis_pop" || l == "mad" ||
-           l == "regr_count" || l == "regr_avgx" || l == "regr_avgy" || l == "regr_sxx" ||
-           l == "regr_syy" || l == "regr_sxy" || l == "regr_slope" || l == "regr_intercept" || l == "regr_r2";
-}
-
-bool IsIdempotentDistinctAggName(const std::string &l) {
-    return l == "min" || l == "max" || l == "bit_and" || l == "bit_or" || l == "bool_and" ||
-           l == "every" || l == "bool_or" || l == "any_value" || l == "arbitrary" ||
-           l == "approx_count_distinct" || l == "hll";
-}
-
-bool IsCustomDistinctAggregate(const BoundAggregateExpression &ba) {
-    if (!ba.IsDistinct() || IsHllExtAggregate(ba)) return false;
-    const std::string l = CanonicalFuncName(ba);
-    if (l == "count" && ba.children.size() >= 2u) return true;
-    if ((l == "min" || l == "max") && ba.children.size() == 2u && ba.return_type.id() == LogicalTypeId::LIST) return true;
-    if (l == "avg" && (ba.return_type.id() == LogicalTypeId::INTERVAL || ba.return_type.id() == LogicalTypeId::TIME_TZ)) return true;
-    return l == "var_samp" || l == "variance" || l == "var_pop" || l == "stddev_samp" || l == "stddev" ||
-           l == "stddev_pop" || l == "median" || l == "quantile_cont" || l == "quantile_disc" || l == "quantile" ||
-           l == "mode" || l == "bit_xor" || l == "fsum" || l == "kahan_sum" || l == "sumkahan" || l == "favg" ||
-           l == "corr" || l == "covar_pop" || l == "covar_samp" || l == "arg_min" || l == "argmin" ||
-           l == "min_by" || l == "arg_max" || l == "argmax" || l == "max_by" || l == "arg_min_null" ||
-           l == "arg_max_null" || l == "product" || l == "entropy" || l == "skewness" || l == "kurtosis" ||
-           l == "kurtosis_pop" || l == "mad" || l == "regr_count" || l == "regr_avgx" || l == "regr_avgy" ||
-           l == "regr_sxx" || l == "regr_syy" || l == "regr_sxy" || l == "regr_slope" ||
-           l == "regr_intercept" || l == "regr_r2";
-}
-
-bool NeedsCustomDistinctAggExec(const ExecNode &node) {
-    if ((node.has_grouping_sets || node.groups.size() > static_cast<size_t>(TENZZA_AGG_MAX_KEYS)) &&
-        NodeHasM4GeneralAggregates(node)) return true;
-    for (size_t a = 0u; a < node.expressions.size(); ++a) {
-        if (!node.expressions[a] || node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
-        const BoundAggregateExpression &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
-        if (IsCustomDistinctAggregate(ba) || IsHllExtAggregate(ba)) return true;
-        const std::string l = CanonicalFuncName(ba);
-        const bool is_topk = ((l == "min" || l == "max") && ba.children.size() == 2u);
-        if (ba.IsDistinct() && IsIdempotentDistinctAggName(l) && !is_topk) return true;
-        if (ba.order_bys && !ba.order_bys->orders.empty() && IsOrderInsensitiveAggName(l)) return true;
-    }
-    return false;
-}
 
 namespace {
 
@@ -159,54 +108,11 @@ bool RunRepRowDedupInternal(ExecRuntimeState &state, const std::vector<DeviceCol
     return false;
 }
 
-idx_t PickSyntheticTableIndex(const DeviceTable &tbl) {
-    idx_t m = 1000000ULL;
-    for (size_t i = 0u; i < tbl.bindings.size(); ++i) if (tbl.bindings[i].table_index >= m) m = tbl.bindings[i].table_index + 1ULL;
-    return m + 17ULL;
-}
-
-unique_ptr<BoundAggregateExpression> CloneAggregateNormalized(
-    const BoundAggregateExpression &ba, bool strip_distinct, bool strip_order_by, bool strip_filter,
-    vector<unique_ptr<Expression>> *override_children) {
-    vector<unique_ptr<Expression>> ch;
-    if (override_children) ch = std::move(*override_children);
-    else { ch.reserve(ba.children.size()); for (size_t i = 0u; i < ba.children.size(); ++i) ch.push_back(ba.children[i] ? ba.children[i]->Copy() : nullptr); }
-    unique_ptr<Expression> flt = (!strip_filter && ba.filter) ? ba.filter->Copy() : nullptr;
-    unique_ptr<FunctionData> bi = ba.bind_info ? ba.bind_info->Copy() : nullptr;
-    auto out = make_uniq<BoundAggregateExpression>(ba.function, std::move(ch), std::move(flt), std::move(bi),
-        (strip_distinct || !ba.IsDistinct()) ? AggregateType::NON_DISTINCT : AggregateType::DISTINCT);
-    out->return_type = ba.return_type;
-    if (!strip_order_by && ba.order_bys && !ba.order_bys->orders.empty()) out->order_bys = ba.order_bys->Copy();
-    return out;
-}
-
-ExecExtendedAggSpec BuildExecExtSpecFromAgg(const BoundAggregateExpression &ba) {
-    ExtendedAggItemDesc cls;
-    if (!TryClassifyExtendedAggregate(ba, cls, true))
-        throw NotImplementedException("Custom DISTINCT aggregate classification failed: " + cls.fail_reason);
-    ExecExtendedAggSpec sp;
-    sp.agg_op = cls.agg_op; sp.is_extended_op = cls.is_extended_op; sp.is_distinct = cls.is_distinct;
-    sp.is_first_any_value = cls.is_first_any_value; sp.has_filter = cls.has_filter; sp.has_order_arg = cls.has_order_arg;
-    sp.is_quantile = cls.is_quantile; sp.order_col_is_non_binary_collation = cls.order_col_is_non_binary_collation;
-    sp.order_col_idx = cls.ext_spec.order_col_idx; sp.quantile_q = cls.quantile_q; sp.quantile_desc = cls.quantile_desc;
-    sp.ext_spec = cls.ext_spec; sp.is_m4_general_agg = cls.is_m4_general_agg; sp.string_agg_sep = cls.string_agg_sep;
-    sp.string_agg_sep_is_null = cls.string_agg_sep_is_null; sp.preserve_null_elements = cls.preserve_null_elements;
-    sp.multi_quantiles = cls.multi_quantiles; sp.multi_quantile_desc = cls.multi_quantile_desc;
-    return sp;
-}
-
 DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                              const DeviceColumn &dense_gid, uint64_t total_groups,
                                              bool is_ungrouped, const BoundAggregateExpression &ba) {
-    const std::string l = CanonicalFuncName(ba);
-    const bool is_multi_cnt = (l == "count" && ba.children.size() >= 2u);
-    const bool is_two_arg = (l == "corr" || l == "covar_pop" || l == "covar_samp" || l == "arg_min" || l == "argmin" ||
-                             l == "min_by" || l == "arg_max" || l == "argmax" || l == "max_by" || l == "arg_min_null" ||
-                             l == "arg_max_null" || l == "regr_count" || l == "regr_avgx" || l == "regr_avgy" ||
-                             l == "regr_sxx" || l == "regr_syy" || l == "regr_sxy" || l == "regr_slope" ||
-                             l == "regr_intercept" || l == "regr_r2");
-    const bool allow_null0 = (l == "arg_min_null" || l == "arg_max_null");
-    const size_t nval = is_multi_cnt ? ba.children.size() : (is_two_arg ? 2u : 1u);
+    bool is_multi_cnt = false, allow_null0 = false, has_ord = false; size_t nval = 1u;
+    ClassifyCustomDistinctAggLayout(ba, is_multi_cnt, allow_null0, nval, has_ord);
     if (ba.children.size() < nval) throw InternalException("Custom DISTINCT aggregate missing required child expression");
     for (size_t i = 0u; i < nval; ++i) {
         if (!ba.children[i]) throw InternalException("Null child expression in custom DISTINCT aggregate");
@@ -214,7 +120,6 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
             return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
     }
 
-    const bool has_ord = (ba.order_bys && !ba.order_bys->orders.empty() && !IsOrderInsensitiveAggName(l));
     std::vector<DeviceColumn> cols; cols.reserve(1u + nval); cols.push_back(ShareColumn(dense_gid));
     for (size_t i = 0u; i < nval; ++i) {
         CheckNonBinaryCollationOrThrow(*ba.children[i]);
@@ -273,7 +178,7 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
             .RunOne(state, dgid, total_groups, false);
     }
 
-    const idx_t stbl = PickSyntheticTableIndex(input);
+    const idx_t stbl = PickNextSyntheticTableIndex(input.bindings, 1000000ULL, 17ULL);
     DeviceTable dedup_tbl; dedup_tbl.row_count = dedup_rows; dedup_tbl.device_id = state.device_id;
     ExecNode sub; sub.kind = ExecNodeKind::AGGREGATE; sub.group_index = stbl + 1ULL; sub.aggregate_index = stbl + 2ULL;
     DeviceColumn dgid_hll;
@@ -355,7 +260,7 @@ void ExecuteCustomDistinctGroupingSet(ExecRuntimeState &state, const ExecNode &n
     }
 
     if (!non_custom.empty()) {
-        const idx_t stbl = PickSyntheticTableIndex(input);
+        const idx_t stbl = PickNextSyntheticTableIndex(input.bindings, 1000000ULL, 17ULL);
         DeviceTable base_in = ShareTable(input);
         ExecNode base; base.kind = ExecNodeKind::AGGREGATE; base.group_index = node.group_index;
         base.aggregate_index = node.aggregate_index; base.has_estimated_cardinality = true; base.estimated_cardinality = total_groups;
@@ -496,34 +401,8 @@ bool TryExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNo
     CheckQueryCancelled(state.exec_ctx.client);
     if (TryExecuteFastNativeHllExtNode(state, node, out_table, precomputed_input_or_null)) return true;
 
-    bool needs_full = ((node.has_grouping_sets || node.groups.size() > static_cast<size_t>(TENZZA_AGG_MAX_KEYS)) &&
-                       NodeHasM4GeneralAggregates(node));
-    for (size_t a = 0u; !needs_full && a < node.expressions.size(); ++a) {
-        if (node.expressions[a] && node.expressions[a]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
-            const BoundAggregateExpression &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
-            if (IsCustomDistinctAggregate(ba) || IsHllExtAggregate(ba)) needs_full = true;
-        }
-    }
-
-    if (!needs_full) {
-        ExecNode rw;
-        rw.kind = node.kind; rw.original_type = node.original_type; rw.table_index = node.table_index;
-        rw.group_index = node.group_index; rw.aggregate_index = node.aggregate_index; rw.groupings_index = node.groupings_index;
-        rw.output_bindings = node.output_bindings; rw.output_types = node.output_types; rw.children = node.children;
-        rw.grouping_sets = node.grouping_sets; rw.grouping_functions = node.grouping_functions;
-        rw.has_grouping_sets = node.has_grouping_sets; rw.has_agg_filters = node.has_agg_filters;
-        rw.has_estimated_cardinality = node.has_estimated_cardinality; rw.estimated_cardinality = node.estimated_cardinality;
-        for (size_t g = 0u; g < node.groups.size(); ++g) rw.groups.push_back(node.groups[g]->Copy());
-        for (size_t a = 0u; a < node.expressions.size(); ++a) {
-            const BoundAggregateExpression &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
-            const std::string l = CanonicalFuncName(ba);
-            const bool is_topk = ((l == "min" || l == "max") && ba.children.size() == 2u);
-            auto nb = CloneAggregateNormalized(ba, ba.IsDistinct() && IsIdempotentDistinctAggName(l) && !is_topk,
-                ba.order_bys && !ba.order_bys->orders.empty() && IsOrderInsensitiveAggName(l), false, nullptr);
-            rw.extended_agg_specs.push_back(BuildExecExtSpecFromAgg(*nb));
-            rw.expressions.push_back(std::move(nb));
-        }
-        rw.has_extended_aggs = true;
+    if (!NeedsFullCustomDistinctExec(node)) {
+        ExecNode rw = RewriteNormalizedDistinctAggNode(node);
         if (NodeHasM4GeneralAggregates(rw)) { out_table = ExecuteM4GeneralAggregateNode(state, rw, precomputed_input_or_null); return true; }
         if (!TryExecuteExtendedOrGroupingSetsAggregate(state, rw, out_table, precomputed_input_or_null))
             throw NotImplementedException("Normalized DISTINCT/ORDER BY aggregate failed on GPU");

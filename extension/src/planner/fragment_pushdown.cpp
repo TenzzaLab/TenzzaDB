@@ -641,7 +641,7 @@ void WalkMixedModeBottomUp(ClientContext &context, unique_ptr<LogicalOperator> &
     //    (supersedes legacy LogicalGpuFragment without ever opening libtenzza_engine.so).
     //    Bypassed under AC-M4.5 Tier1Base execution tier.
     if (options.allow_leaf_source && FragmentPushdown::IsSubtreePushdownEnabled() &&
-        ResolveClientExecutionTier(context, false) == ExecutionTier::Tier2Spec) {
+        ResolveTenzzaExecutionTier(context) == ExecutionTier::Tier2Spec) {
         shared_ptr<const FragmentSubtreeMultiAggSpec> multi_agg_spec;
         vector<ColumnBinding> out_bindings;
         vector<LogicalType> out_types;
