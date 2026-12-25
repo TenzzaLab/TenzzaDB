@@ -14,6 +14,8 @@
 #include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/common/types.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
@@ -27,6 +29,7 @@
 #include "duckdb/planner/operator/logical_window.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -34,12 +37,15 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
 namespace tenzza {
 
 namespace {
+
+std::atomic<IRuntimeStatsSink *> g_default_runtime_stats_sink(nullptr);
 
 static const uint64_t kMaxCostModelRows = (1ULL << 40);
 static const uint64_t kMinDefaultVramBytes = (8ULL << 30);
@@ -249,7 +255,8 @@ bool IsSipEligibleJoin(const ExecNode &node) {
         return false;
     }
     if (node.join_type != JoinType::INNER && node.join_type != JoinType::SEMI &&
-        node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::RIGHT) {
+        node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::ANTI &&
+        node.join_type != JoinType::RIGHT_ANTI) {
         return false;
     }
     for (size_t i = 0u; i < node.join_conditions.size(); ++i) {
@@ -373,15 +380,73 @@ uint64_t InferExecNodeRowsQuick(const ExecNode &node, int depth) {
     }
 }
 
-bool CheckExecStarZeroMatCandidate(const GpuHardwareCostProfile &hw, const ExecNode &agg_node) {
-    if (agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
-        !agg_node.children[0]) {
+uint64_t PackCostBindingKey(const ColumnBinding &b) {
+    return (static_cast<uint64_t>(b.table_index) << 32u) |
+           static_cast<uint64_t>(static_cast<uint32_t>(b.column_index));
+}
+
+bool CollectCostExprBindingsRec(const Expression &expr,
+                                const std::vector<const ExecNode *> &peeled_projs,
+                                size_t proj_idx,
+                                std::unordered_set<uint64_t> &bindings_out,
+                                int depth) {
+    if (depth > 32) {
         return false;
     }
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CONSTANT) {
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            return false;
+        }
+        for (size_t p = proj_idx; p < peeled_projs.size(); ++p) {
+            const ExecNode *pn = peeled_projs[p];
+            if (!pn) {
+                continue;
+            }
+            for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
+                if (pn->output_bindings[i] == cr.binding) {
+                    if (!pn->expressions[i]) {
+                        return false;
+                    }
+                    return CollectCostExprBindingsRec(*pn->expressions[i], peeled_projs, p + 1u,
+                                                      bindings_out, depth + 1);
+                }
+            }
+        }
+        bindings_out.insert(PackCostBindingKey(cr.binding));
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_SUBQUERY ||
+        cls == ExpressionClass::BOUND_LAMBDA || cls == ExpressionClass::BOUND_LAMBDA_REF ||
+        cls == ExpressionClass::BOUND_PARAMETER) {
+        return false;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (ok && !CollectCostExprBindingsRec(child, peeled_projs, proj_idx, bindings_out,
+                                              depth + 1)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+bool CheckExecStarZeroMatCandidate(const GpuHardwareCostProfile &hw, const ExecNode &agg_node) {
+    if (agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
+        !agg_node.children[0] || agg_node.has_grouping_sets || agg_node.has_extended_aggs ||
+        agg_node.has_agg_filters) {
+        return false;
+    }
+    std::vector<const ExecNode *> peeled_projs;
     const ExecNode *cur = agg_node.children[0].get();
     for (int hop = 0; hop < 4 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
                       cur->children.size() == 1u && cur->children[0];
          ++hop) {
+        peeled_projs.push_back(cur);
         cur = cur->children[0].get();
     }
     if (!cur || !IsStarJoinStageKind(*cur)) {
@@ -391,6 +456,9 @@ bool CheckExecStarZeroMatCandidate(const GpuHardwareCostProfile &hw, const ExecN
     uint32_t dim_joins = 0u;
     uint64_t total_build_rows = 0ULL;
     const ExecNode *probe_leaf = nullptr;
+    std::unordered_set<uint64_t> build_bindings;
+    uint64_t dim_domain_bound = 1ULL;
+    bool dim_domain_valid = true;
 
     while (cur != nullptr && dim_joins < 8u && IsStarJoinStageKind(*cur)) {
         const ExecNode *lhs = cur->children[0].get();
@@ -398,29 +466,50 @@ bool CheckExecStarZeroMatCandidate(const GpuHardwareCostProfile &hw, const ExecN
         const uint64_t l_rows = InferExecNodeRowsQuick(*lhs, 0);
         const uint64_t r_rows = InferExecNodeRowsQuick(*rhs, 0);
 
-        bool build_is_left = false;
-        if (cur->join_type == JoinType::RIGHT_SEMI || cur->join_type == JoinType::RIGHT_ANTI ||
-            cur->join_type == JoinType::RIGHT) {
-            build_is_left = true;
-        } else if (cur->join_type == JoinType::INNER) {
-            const bool lhs_is_join = IsStarJoinStageKind(*lhs);
-            const bool rhs_is_join = IsStarJoinStageKind(*rhs);
-            if (rhs_is_join && !lhs_is_join) {
+        bool build_is_left = cur->phys_plan.swap_join_sides;
+        if (!build_is_left) {
+            if (cur->join_type == JoinType::RIGHT_SEMI || cur->join_type == JoinType::RIGHT_ANTI ||
+                cur->join_type == JoinType::RIGHT) {
                 build_is_left = true;
-            } else if (!lhs_is_join && !rhs_is_join && l_rows < r_rows) {
-                build_is_left = true;
+            } else if (cur->join_type == JoinType::INNER) {
+                const bool lhs_is_join = IsStarJoinStageKind(*lhs);
+                const bool rhs_is_join = IsStarJoinStageKind(*rhs);
+                if (rhs_is_join && !lhs_is_join) {
+                    build_is_left = true;
+                } else if (!lhs_is_join && !rhs_is_join && l_rows < r_rows) {
+                    build_is_left = true;
+                }
             }
         }
 
+        const ExecNode *build_child = build_is_left ? lhs : rhs;
         const ExecNode *probe_child = build_is_left ? rhs : lhs;
-        total_build_rows = SaturatingAdd(total_build_rows,
-                                         build_is_left ? l_rows : r_rows);
+        const uint64_t stage_build_rows = build_is_left ? l_rows : r_rows;
+        const uint64_t stage_probe_rows = build_is_left ? r_rows : l_rows;
+        if (stage_build_rows > stage_probe_rows) {
+            return false;
+        }
+        for (size_t i = 0u; i < build_child->output_bindings.size(); ++i) {
+            build_bindings.insert(PackCostBindingKey(build_child->output_bindings[i]));
+        }
+        if (stage_build_rows == 0ULL) {
+            dim_domain_valid = false;
+        } else if (dim_domain_valid) {
+            const uint64_t cap_b = std::min<uint64_t>(stage_build_rows, 1048576ULL);
+            if (dim_domain_bound > 1048576ULL / std::max<uint64_t>(1ULL, cap_b)) {
+                dim_domain_valid = false;
+            } else {
+                dim_domain_bound *= cap_b;
+            }
+        }
+        total_build_rows = SaturatingAdd(total_build_rows, stage_build_rows);
         ++dim_joins;
         probe_leaf = probe_child;
 
         const ExecNode *next = probe_child;
         while (next != nullptr && next->kind == ExecNodeKind::PROJECTION &&
                next->children.size() == 1u && next->children[0]) {
+            peeled_projs.push_back(next);
             next = next->children[0].get();
         }
         cur = next;
@@ -430,7 +519,68 @@ bool CheckExecStarZeroMatCandidate(const GpuHardwareCostProfile &hw, const ExecN
         return false;
     }
     const uint64_t probe_rows = InferExecNodeRowsQuick(*probe_leaf, 0);
-    return EvaluateStarZeroMatBenefit(hw, probe_rows, total_build_rows, dim_joins);
+
+    StarZeroMatCostInput zm;
+    zm.probe_rows = probe_rows;
+    zm.total_build_rows = total_build_rows;
+    zm.est_join_out_rows =
+        (!agg_node.children.empty() && agg_node.children[0])
+            ? InferExecNodeRowsQuick(*agg_node.children[0], 0)
+            : 0ULL;
+    zm.num_dimension_joins = dim_joins;
+    zm.num_group_keys = static_cast<uint32_t>(agg_node.groups.size());
+    zm.num_aggs = std::max<uint32_t>(1u, static_cast<uint32_t>(agg_node.expressions.size()));
+
+    uint32_t key_bytes = 0u;
+    bool all_dim = !agg_node.groups.empty();
+    for (size_t g = 0u; g < agg_node.groups.size(); ++g) {
+        if (!agg_node.groups[g]) {
+            all_dim = false;
+            continue;
+        }
+        const LogicalType &gt = agg_node.groups[g]->return_type;
+        if (gt.id() == LogicalTypeId::VARCHAR || gt.id() == LogicalTypeId::BLOB) {
+            zm.has_varchar_group_key = true;
+            key_bytes += 24u;
+        } else {
+            key_bytes += 8u;
+        }
+        if (all_dim) {
+            std::unordered_set<uint64_t> refs;
+            if (!CollectCostExprBindingsRec(*agg_node.groups[g], peeled_projs, 0u, refs, 0)) {
+                all_dim = false;
+            } else {
+                for (std::unordered_set<uint64_t>::const_iterator it = refs.begin();
+                     it != refs.end(); ++it) {
+                    if (build_bindings.count(*it) == 0u) {
+                        all_dim = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    zm.agg_slot_bytes = std::max<uint32_t>(8u, key_bytes) + zm.num_aggs * 16u;
+    zm.all_keys_bounded_by_dim = all_dim;
+    zm.ndv_is_verified =
+        (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe) ||
+        (all_dim && dim_domain_valid);
+    if (!agg_node.groups.empty()) {
+        uint64_t ndv = 0ULL;
+        if (agg_node.est_stats.populated && agg_node.est_stats.est_ndv > 0ULL) {
+            ndv = agg_node.est_stats.est_ndv;
+        } else if (agg_node.has_estimated_cardinality && agg_node.estimated_cardinality > 0ULL) {
+            ndv = agg_node.estimated_cardinality;
+        } else {
+            ndv = std::max<uint64_t>(1ULL, probe_rows / 8ULL);
+        }
+        if (all_dim && dim_domain_valid &&
+            !(agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe)) {
+            ndv = std::min<uint64_t>(ndv, dim_domain_bound);
+        }
+        zm.est_ndv = ndv;
+    }
+    return EvaluateStarZeroMatBenefit(hw, zm);
 }
 
 ExecWalkResult WalkExecTreeCost(const ExecNode &node, const GpuHardwareCostProfile &hw, int depth) {
@@ -1182,11 +1332,9 @@ bool ShouldSwapJoinBuildSideForGpu(const GpuHardwareCostProfile &hw,
 }
 
 bool EvaluateStarZeroMatBenefit(const GpuHardwareCostProfile &hw,
-                                uint64_t probe_rows,
-                                uint64_t total_build_rows,
-                                uint32_t num_dimension_joins) {
-    if (num_dimension_joins == 0u || num_dimension_joins > 8u || probe_rows < 4096ULL ||
-        total_build_rows == 0ULL) {
+                                const StarZeroMatCostInput &in) {
+    if (in.num_dimension_joins == 0u || in.num_dimension_joins > 8u || in.probe_rows < 4096ULL ||
+        in.total_build_rows == 0ULL) {
         return false;
     }
     const uint64_t vram =
@@ -1194,25 +1342,119 @@ bool EvaluateStarZeroMatBenefit(const GpuHardwareCostProfile &hw,
     const uint64_t l2 =
         hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
 
-    const uint64_t build_ht_bytes = SaturatingMul(ClampRows(total_build_rows), 40ULL);
+    const uint64_t build_ht_bytes = SaturatingMul(ClampRows(in.total_build_rows), 40ULL);
     if (build_ht_bytes > vram / 3ULL) {
         return false;
     }
 
+    const double p_rows = static_cast<double>(ClampRows(in.probe_rows));
     // Eliminating intermediate join row-ID + payload materialization saves ~24 B/row per stage.
-    // M5 partitioned zero-mat keeps probe lookups L2-resident even when build_ht_bytes > L2/2.
-    const double saved_bytes = static_cast<double>(ClampRows(probe_rows)) *
-                               static_cast<double>(num_dimension_joins) * 24.0;
-    const bool partitioned_zeromat =
-        ShouldUsePartitionedZeroMatJoin(hw, total_build_rows, 40u, probe_rows);
-    const double l2_pressure_overhead =
-        partitioned_zeromat
-            ? static_cast<double>(build_ht_bytes) * 0.12
-            : ((build_ht_bytes > SaturatingMul(l2, 4ULL))
-                   ? static_cast<double>(build_ht_bytes) * 0.25
-                   : 0.0);
-    return saved_bytes > l2_pressure_overhead &&
-           (probe_rows >= 4096ULL || num_dimension_joins >= 2u);
+    const double saved_bytes = p_rows * static_cast<double>(in.num_dimension_joins) * 24.0;
+
+    // Ungrouped (nk == 0): block-level SMEM/register tree reduction -> zero group hash table.
+    if (in.num_group_keys == 0u) {
+        const bool partitioned_zeromat =
+            ShouldUsePartitionedZeroMatJoin(hw, in.total_build_rows, 40u, in.probe_rows);
+        const double l2_pressure_overhead =
+            partitioned_zeromat
+                ? static_cast<double>(build_ht_bytes) * 0.12
+                : ((build_ht_bytes > SaturatingMul(l2, 4ULL))
+                       ? static_cast<double>(build_ht_bytes) * 0.25
+                       : 0.0);
+        // Deep multi-stage chained probe (>= 3 stages) pays heavy per-probe-row register pressure
+        // instead of compacting after selective stage 1.
+        const double multi_stage_overhead =
+            (in.num_dimension_joins >= 3u)
+                ? p_rows * static_cast<double>(in.num_dimension_joins - 2u) * 24.0
+                : 0.0;
+        return saved_bytes > (l2_pressure_overhead + multi_stage_overhead);
+    }
+
+    // Grouped StarJoin ZeroMat: fail closed whenever group cardinality is unverified and
+    // not provably bounded by dimension build sides (never gamble on fact-table NDV!).
+    if (!in.all_keys_bounded_by_dim && !in.ndv_is_verified) {
+        return false;
+    }
+    // Inline ZeroMat has no dict-lifting and performs multi-table random-HBM string comparisons
+    // inside the join probe loop; materialized Join + dedicated GpuAggSink is strictly faster.
+    if (in.has_varchar_group_key) {
+        return false;
+    }
+    // Partitioned ZeroMat partitions only on the join key, NOT the group key (all partitions still
+    // contend on a single unpartitioned global agg hash table), so require L2-resident build.
+    if (build_ht_bytes > (l2 / 2ULL) || in.total_build_rows >= in.probe_rows) {
+        return false;
+    }
+
+    const uint32_t na = std::max<uint32_t>(1u, in.num_aggs);
+    const uint64_t eff_ndv = std::max<uint64_t>(1ULL, ClampRows(in.est_ndv));
+    const uint32_t eff_slot = std::max<uint32_t>(32u, in.agg_slot_bytes);
+    const uint64_t ht_slot_bytes = 48ULL + static_cast<uint64_t>(eff_slot);
+    // Open-address 50% load factor global hash table working set.
+    const uint64_t agg_ht_bytes = SaturatingMul(SaturatingMul(eff_ndv, 2ULL), ht_slot_bytes);
+    const uint64_t l2_half = std::max<uint64_t>(1ULL, l2 / 2ULL);
+
+    // Fail closed to Materialized Join + Radix-Partitioned Agg (A5) when unpartitioned inline
+    // group table exceeds L2/2 or exceeds the small-NDV regime where ZeroMat SMEM pre-agg works.
+    if (agg_ht_bytes > l2_half ||
+        ShouldUseL2RadixAgg(hw, eff_ndv, static_cast<uint32_t>(ht_slot_bytes)) ||
+        eff_ndv > 16384ULL) {
+        return false;
+    }
+
+    // Materialized Join + Dedicated Agg only materializes surviving join rows (`est_join_out_rows`),
+    // NOT rejected probe rows. When selective dimension filters discard most probe rows, saved
+    // materialization bytes scale with `saved_mat_rows`, while multi-stage `join_chained_probe`
+    // (`S >= 2`) still pays fused register-pressure overhead across all `in.probe_rows`.
+    const uint64_t saved_mat_rows =
+        (in.est_join_out_rows > 0ULL && in.est_join_out_rows < in.probe_rows)
+            ? in.est_join_out_rows
+            : in.probe_rows;
+    const double m_rows = static_cast<double>(ClampRows(saved_mat_rows));
+    const double grouped_saved_bytes =
+        m_rows * (24.0 + 16.0 * static_cast<double>(in.num_dimension_joins - 1u));
+
+    // Explicitly model ZeroMatBlockPreAgg SMEM cache miss rate (<= 128 slots in 8 KiB SMEM),
+    // multi-stage chained probe overhead, and non-inline multi-key lookup overhead.
+    // (Tables exceeding L2/2 have already failed closed above.)
+    const uint64_t smem_slot_stride = 4ULL + 24ULL * static_cast<uint64_t>(na);
+    const uint64_t smem_slots = ClampU64(8192ULL / smem_slot_stride, 4ULL, 128ULL);
+    const double smem_miss_rate =
+        (eff_ndv <= smem_slots)
+            ? 0.05
+            : ClampDouble(1.0 - static_cast<double>(smem_slots) / static_cast<double>(eff_ndv),
+                          0.05, 0.99);
+    const double inline_atomic_penalty_bytes =
+        m_rows * smem_miss_rate * (6.0 + 3.0 * static_cast<double>(na));
+    const double multi_stage_probe_overhead =
+        (in.num_dimension_joins >= 2u)
+            ? (p_rows * static_cast<double>(in.num_dimension_joins) * 16.0)
+            : 0.0;
+    // Multi-key grouped ZeroMat cannot use inline 64-bit key lookup (`IsZeroMatInlineFixedKey`),
+    // incurring multi-table HBM key reads on every probe.
+    const double multi_key_lookup_penalty_bytes =
+        (in.num_group_keys > 1u)
+            ? (m_rows * static_cast<double>(in.num_group_keys) * 48.0)
+            : 0.0;
+    const double build_l2_penalty =
+        (build_ht_bytes > (l2 / 4ULL)) ? (static_cast<double>(build_ht_bytes) * 0.25) : 0.0;
+
+    return grouped_saved_bytes >
+           (inline_atomic_penalty_bytes + multi_stage_probe_overhead +
+            multi_key_lookup_penalty_bytes + build_l2_penalty);
+}
+
+bool EvaluateStarZeroMatBenefit(const GpuHardwareCostProfile &hw,
+                                uint64_t probe_rows,
+                                uint64_t total_build_rows,
+                                uint32_t num_dimension_joins) {
+    StarZeroMatCostInput in;
+    in.probe_rows = probe_rows;
+    in.total_build_rows = total_build_rows;
+    in.num_dimension_joins = num_dimension_joins;
+    in.num_group_keys = 0u;
+    in.num_aggs = 1u;
+    return EvaluateStarZeroMatBenefit(hw, in);
 }
 
 bool ShouldUseL2RadixAgg(const GpuHardwareCostProfile &hw,
@@ -1447,6 +1689,14 @@ uint64_t EstimateLogicalPlanVramBytes(const LogicalOperator &root, int32_t devic
     }
     const LogicalVramWalk walk = WalkLogicalPlanVram(root, 0);
     return std::max<uint64_t>(walk.peak_vram, kMinPlanVramFloorBytes);
+}
+
+void RegisterDefaultRuntimeStatsSink(IRuntimeStatsSink *sink) {
+    g_default_runtime_stats_sink.store(sink, std::memory_order_release);
+}
+
+IRuntimeStatsSink *GetDefaultRuntimeStatsSink() {
+    return g_default_runtime_stats_sink.load(std::memory_order_acquire);
 }
 
 } // namespace tenzza

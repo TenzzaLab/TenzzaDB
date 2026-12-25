@@ -140,10 +140,38 @@ bool IsSemiAntiDedupType(JoinType jt) {
            jt == JoinType::RIGHT_ANTI || jt == JoinType::MARK;
 }
 
+// Outer joins (`LEFT`/`RIGHT`/`OUTER`) must preserve all probe rows even on misses,
+// so semi-join Bloom pushdown (`SIP`) cannot prune probe-side rows and only adds
+// build+probe overhead; restrict SIP strictly to row-pruning join types.
 bool IsSipEligibleJoinType(JoinType jt) {
     return jt == JoinType::INNER || jt == JoinType::SEMI || jt == JoinType::RIGHT_SEMI ||
-           jt == JoinType::ANTI || jt == JoinType::RIGHT_ANTI || jt == JoinType::LEFT ||
-           jt == JoinType::RIGHT;
+           jt == JoinType::ANTI || jt == JoinType::RIGHT_ANTI;
+}
+
+// Returns true when `node` is a bare base-table scan (with optional projection) carrying
+// zero filter predicates. An unfiltered L2-resident INNER build table (e.g., an unfiltered
+// dimension table in a FK join) has no static evidence of selective key pruning, so building
+// and probing a SIP Bloom filter adds pure overhead over probing the L2-resident hash table.
+bool IsUnfilteredBaseScanSubtree(const ExecNode *node) {
+    const ExecNode *cur = node;
+    for (int hop = 0; hop < 4 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::SEQ_SCAN ||
+            cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+            const bool has_tfilters =
+                (cur->table_filters != nullptr && !cur->table_filters->filters.empty()) ||
+                (cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN &&
+                 cur->direct_storage.table_filters != nullptr &&
+                 !cur->direct_storage.table_filters->filters.empty());
+            return !has_tfilters && cur->expressions.empty();
+        }
+        if (cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u &&
+            cur->children[0]) {
+            cur = cur->children[0].get();
+            continue;
+        }
+        return false;
+    }
+    return false;
 }
 
 bool IsBuildOnLeftByJoinType(const ExecNode &node) {
@@ -444,9 +472,17 @@ void RunSelector2Recursive(ExecNode &node,
     const bool radix_j3_preferred =
         part_zeromat_ok || (build_ht_bytes > (l2 / 2ULL) && probe_rows >= 65536ULL);
 
+    const ExecNode *build_child_ptr =
+        (node.children.size() >= 2u)
+            ? (build_is_left ? node.children[0].get() : node.children[1].get())
+            : nullptr;
+    const bool unfiltered_l2_inner_build =
+        (node.join_type == JoinType::INNER) && IsUnfilteredBaseScanSubtree(build_child_ptr) &&
+        (build_ht_bytes <= l2);
+
     const bool sip_beneficial =
         forced_variant.empty() && (tier == ExecutionTier::Tier2Spec) && sip_type_ok &&
-        scalar_fixed_equi &&
+        !unfiltered_l2_inner_build && scalar_fixed_equi &&
         !ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, probe_rows, num_keys) &&
         EvaluateSipPushdownBenefit(hw, build_rows, probe_rows);
 
@@ -556,8 +592,8 @@ void RunSelector2Recursive(ExecNode &node,
     // `allow_side_swap` is STRICTLY true ONLY for INNER / CROSS (NEVER SEMI/ANTI/LEFT/RIGHT/MARK).
     aqe.allow_side_swap = (node.join_type == JoinType::INNER);
     aqe.allow_runtime_sip =
-        (tier == ExecutionTier::Tier2Spec) && sip_type_ok && HasAnyEquiCondition(node) &&
-        forced_variant.empty();
+        (tier == ExecutionTier::Tier2Spec) && sip_type_ok && !unfiltered_l2_inner_build &&
+        HasAnyEquiCondition(node) && forced_variant.empty();
     aqe.vram_trigger_bytes = std::max<uint64_t>(l2, build_ht_bytes * 2ULL);
     aqe.row_count_trigger = std::max<uint64_t>(65536ULL, build_rows * 4ULL);
 

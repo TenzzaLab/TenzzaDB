@@ -16,6 +16,13 @@ class LogicalOperator;
 namespace tenzza {
 
 struct ExecNode;
+class IRuntimeStatsSink;
+
+// Registers/queries the process-wide default AQE runtime stats feedback sink
+// (wired by PhysicalPlanSelector/OptimizerPipeline to RuntimeStatsCache::Instance(),
+// keeping executor/ strictly free of optimizer/ includes).
+void RegisterDefaultRuntimeStatsSink(IRuntimeStatsSink *sink);
+IRuntimeStatsSink *GetDefaultRuntimeStatsSink();
 
 // Hardware-derived cost coefficients populated from tenzza_device_info() (never hardcoded GPU models).
 struct GpuHardwareCostProfile {
@@ -82,7 +89,42 @@ bool ShouldSwapJoinBuildSideForGpu(const GpuHardwareCostProfile &hw,
                                    uint32_t right_row_bytes,
                                    uint32_t num_join_keys);
 
-// Evaluates whether a join->agg subtree benefits from ZeroMat star-join fusion on GPU.
+// Full hardware-grounded inputs for evaluating Fused Star-Join ZeroMat vs
+// Materialized Join + Dedicated (A1/A4/A5 Radix-Partitioned) Agg.
+struct StarZeroMatCostInput {
+    uint64_t probe_rows;
+    uint64_t total_build_rows;
+    uint64_t est_join_out_rows;
+    uint32_t num_dimension_joins;
+    uint64_t est_ndv;
+    uint32_t num_group_keys;
+    uint32_t num_aggs;
+    uint32_t agg_slot_bytes;
+    bool has_varchar_group_key;
+    bool all_keys_bounded_by_dim;
+    bool ndv_is_verified;
+
+    StarZeroMatCostInput()
+        : probe_rows(0ULL),
+          total_build_rows(0ULL),
+          est_join_out_rows(0ULL),
+          num_dimension_joins(0u),
+          est_ndv(0ULL),
+          num_group_keys(0u),
+          num_aggs(1u),
+          agg_slot_bytes(32u),
+          has_varchar_group_key(false),
+          all_keys_bounded_by_dim(false),
+          ndv_is_verified(false) {}
+};
+
+// Evaluates whether a join->agg subtree benefits from ZeroMat star-join fusion on GPU,
+// explicitly modeling inline hash-table L2-miss & atomic write-amplification costs and
+// failing closed to Materialized Join + Partitioned Agg when NDV bounds are unverified.
+bool EvaluateStarZeroMatBenefit(const GpuHardwareCostProfile &hw,
+                                const StarZeroMatCostInput &in);
+
+// Backward-compatible ungrouped / conservative 4-arg Star-Join ZeroMat benefit helper.
 bool EvaluateStarZeroMatBenefit(const GpuHardwareCostProfile &hw,
                                 uint64_t probe_rows,
                                 uint64_t total_build_rows,

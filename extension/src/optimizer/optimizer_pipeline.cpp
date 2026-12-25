@@ -75,6 +75,9 @@ bool OptimizerPipeline::RunPhysicalStage(ClientContext *context,
     IRuntimeStatsSink *effective_sink =
         (cfg.stats_feedback_sink != nullptr) ? cfg.stats_feedback_sink
                                              : &RuntimeStatsCache::Instance();
+    if (cfg.stats_feedback_sink == nullptr) {
+        RegisterDefaultRuntimeStatsSink(&RuntimeStatsCache::Instance());
+    }
 
     PhysicalSelectorInput in;
     in.client_ctx = context;
@@ -89,7 +92,9 @@ bool OptimizerPipeline::RunPhysicalStage(ClientContext *context,
     in.verify_plan_invariants = cfg.verify_plan_invariants;
     in.live_vram_budget_bytes = cfg.live_vram_budget_bytes;
     in.stats_provider = cfg.stats_provider;
-    in.runtime_stats_cache = cfg.runtime_stats_cache;
+    in.runtime_stats_cache = (cfg.runtime_stats_cache != nullptr)
+                                 ? cfg.runtime_stats_cache
+                                 : &RuntimeStatsCache::Instance();
     in.stats_feedback_sink = effective_sink;
 
     if (!PhysicalPlanSelector::Select(root, in, report_out)) {

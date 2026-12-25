@@ -1701,7 +1701,13 @@ void PropagateStatsPostOrder(ClientContext *ctx,
     }
 
     uint64_t observed_vram = 0ULL;
-    if (IsExecNodePipelineBreaker(node.kind)) {
+    const bool is_join_breaker =
+        (node.kind == ExecNodeKind::COMPARISON_JOIN || node.kind == ExecNodeKind::ANY_JOIN ||
+         node.kind == ExecNodeKind::CROSS_PRODUCT || node.kind == ExecNodeKind::DELIM_JOIN ||
+         node.kind == ExecNodeKind::ASOF_JOIN);
+    // Join build sinks record build-side rows rather than join output cardinality, so only
+    // apply output-cardinality breaker feedback to non-join pipeline breakers (e.g. AGGREGATE).
+    if (IsExecNodePipelineBreaker(node.kind) && !is_join_breaker) {
         ObservedBreakerStats obs;
         if (rt_cache.Lookup(BreakerStatsKey(st.source_table_hash, st.source_committed_epoch,
                                             st.stage_fingerprint), obs)) {

@@ -15,6 +15,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/pipeline_ir.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/gpu_cost_model.hpp"
@@ -722,6 +723,47 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
             agg_key_specs[k].is_expr = 1u; agg_key_specs[k].expr_program_or_null = &agg_key_progs[k].program;
         }
     }
+    uint64_t est_ndv_src = 0ULL;
+    if (agg_node.est_stats.populated && agg_node.est_stats.est_ndv > 0ULL) {
+        est_ndv_src = agg_node.est_stats.est_ndv;
+    } else if (agg_node.has_estimated_cardinality && agg_node.estimated_cardinality > 0ULL) {
+        est_ndv_src = agg_node.estimated_cardinality;
+    }
+    // Fail closed BEFORE flattening refs or building per-stage SIP Bloom filters.
+    if (state.forced_variant.empty() && nk > 0u && eff_probe_rows > 0ULL && total_build_rows > 0ULL) {
+        StarZeroMatCostInput rt_zm;
+        rt_zm.probe_rows = eff_probe_rows;
+        rt_zm.total_build_rows = total_build_rows;
+        rt_zm.est_join_out_rows =
+            (!agg_node.children.empty() && agg_node.children[0] &&
+             agg_node.children[0]->est_stats.populated)
+                ? agg_node.children[0]->est_stats.est_rows
+                : 0ULL;
+        rt_zm.num_dimension_joins = S;
+        rt_zm.num_group_keys = nk;
+        rt_zm.num_aggs = std::max<uint32_t>(1u, na);
+        rt_zm.agg_slot_bytes = nk * 8u + rt_zm.num_aggs * 16u;
+        for (uint32_t k = 0u; k < nk; ++k) {
+            if (out_key_dtypes[k] == TENZZA_DTYPE_VARCHAR) {
+                rt_zm.has_varchar_group_key = true;
+                rt_zm.agg_slot_bytes += 16u;
+            }
+        }
+        rt_zm.all_keys_bounded_by_dim = all_keys_from_builds;
+        const bool aqe_verified = (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe);
+        rt_zm.ndv_is_verified = aqe_verified || all_keys_from_builds || domain_cap_known;
+        uint64_t rt_ndv = (est_ndv_src > 0ULL) ? est_ndv_src : eff_probe_rows;
+        if (all_keys_from_builds && build_key_domain_cap > 0ULL && !aqe_verified) {
+            rt_ndv = std::min<uint64_t>(rt_ndv, build_key_domain_cap);
+        }
+        if (domain_cap_known && key_domain_cap > 0ULL && !aqe_verified) {
+            rt_ndv = std::min<uint64_t>(rt_ndv, key_domain_cap);
+        }
+        rt_zm.est_ndv = std::max<uint64_t>(1ULL, rt_ndv);
+        if (!EvaluateStarZeroMatBenefit(hw_prof, rt_zm)) {
+            return false;
+        }
+    }
     std::vector<TenzzaAggSpec> agg_specs(na); std::vector<LoweredExprProgram> agg_val_progs(na);
     for (uint32_t a = 0u; a < na; ++a) {
         std::memset(&agg_specs[a], 0, sizeof(TenzzaAggSpec)); agg_specs[a].agg_op = static_cast<int32_t>(agg_items[a].agg_op);
@@ -774,7 +816,7 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     TenzzaAggPlanDesc agg_plan{};
     agg_plan.variant_hint = (nk == 0u) ? TENZZA_AGG_VARIANT_A0_TREE_RLE : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
     agg_plan.num_keys = nk; agg_plan.num_aggs = na; agg_plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
-    agg_plan.ndv_hint = (agg_node.has_estimated_cardinality && agg_node.estimated_cardinality > 0ULL) ? agg_node.estimated_cardinality : 0ULL;
+    agg_plan.ndv_hint = est_ndv_src;
     agg_plan.keys = (nk > 0u) ? &agg_key_specs[0] : nullptr; agg_plan.aggs = &agg_specs[0];
     agg_plan.d_global_filter_bitmask_or_null = probe_table.has_filter_bitmask ? probe_table.filter_bitmask.As<uint64_t>() : nullptr;
     stage_plans[S - 1u].enable_zero_mat_agg_sink = 1u; stage_plans[S - 1u].chained_agg_plan_or_null = &agg_plan; uint64_t gcap = 1ULL;
@@ -788,9 +830,13 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
                 ? ops_detail::ComputeSafeHighCardGroupCap(state.device_id, observed_ndv_cap, agg_plan.ndv_hint,
                                                           false, nk, na, true, static_cast<uint64_t>(nk + na) * 16ULL,
                                                           4194304ULL, 64ULL) : 1048576ULL;
-        const uint64_t hint_cap = (agg_plan.ndv_hint > 0ULL) ? std::min<uint64_t>(upper_cap_limit, agg_plan.ndv_hint * 2ULL) : 4096ULL;
-        uint64_t upper_bound = std::min<uint64_t>(upper_cap_limit, std::max<uint64_t>(64ULL, observed_ndv_cap));
-        if (S == 1u && build_tables[0].row_count <= 4096ULL) upper_bound = std::min<uint64_t>(upper_bound, 65536ULL);
+        const bool ndv_bounded = all_keys_from_builds || domain_cap_known ||
+                                 (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe);
+        const uint64_t fallback_hint = ndv_bounded ? 4096ULL : 65536ULL;
+        const uint64_t hint_cap = (agg_plan.ndv_hint > 0ULL)
+                ? std::min<uint64_t>(upper_cap_limit, std::max<uint64_t>(agg_plan.ndv_hint * 2ULL, ndv_bounded ? 64ULL : 16384ULL))
+                : std::min<uint64_t>(upper_cap_limit, fallback_hint);
+        const uint64_t upper_bound = std::min<uint64_t>(upper_cap_limit, std::max<uint64_t>(64ULL, observed_ndv_cap));
         gcap = std::max<uint64_t>(std::max<uint64_t>(64ULL, std::min<uint64_t>(upper_bound, 1024ULL)), std::min<uint64_t>(upper_bound, hint_cap));
         agg_plan.ndv_hint = std::min<uint64_t>(agg_plan.ndv_hint, gcap);
     }
@@ -904,6 +950,21 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
             RunGroupedAggWithRetry(state, agg_work, m_kspecs, m_aspecs, m_atypes, m_adtypes,
                                    m_avcaps, agg_vhint, true, &gopts, d_rep, m_okeys, m_oaggs, m_res);
             FinalizeStarAggOutputColumns(state, agg_node, m_res.out_num_groups, case_enum_dicts, nullptr, agg_items, m_okeys, m_oaggs, out_table);
+            if (agg_node.est_stats.populated &&
+                (agg_node.est_stats.source_table_hash != 0ULL || agg_node.est_stats.stage_fingerprint != 0ULL)) {
+                IRuntimeStatsSink *default_sink = GetDefaultRuntimeStatsSink();
+                if (default_sink != nullptr) {
+                    const BreakerStatsKey key(agg_node.est_stats.source_table_hash,
+                                              agg_node.est_stats.source_committed_epoch,
+                                              agg_node.est_stats.stage_fingerprint);
+                    ObservedBreakerStats obs;
+                    obs.actual_rows = m_res.out_num_groups;
+                    obs.actual_ndv = m_res.out_num_groups;
+                    obs.actual_vram_bytes = m_res.out_num_groups * 24ULL;
+                    obs.observation_count = 1ULL;
+                    default_sink->RecordObservedBreakerStats(key, obs);
+                }
+            }
             return true;
         }
         if (bm_rc != TENZZA_JOIN_ERR_UNSUPPORTED) ThrowOnJoinStatus(bm_rc);
@@ -922,7 +983,8 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
             const TenzzaDType bdt = build_tables[0].columns[c].dtype;
             build_row_bytes += (bdt == TENZZA_DTYPE_VARCHAR) ? 24u : static_cast<uint32_t>(std::max<size_t>(1u, DTypeElementBytes(bdt)));
         }
-        if (forced_part_zeromat || ShouldUsePartitionedZeroMatJoin(hw_prof, build_tables[0].row_count, build_row_bytes, eff_probe_rows)) {
+        if (forced_part_zeromat ||
+            (nk == 0u && ShouldUsePartitionedZeroMatJoin(hw_prof, build_tables[0].row_count, build_row_bytes, eff_probe_rows))) {
             part_zm_plan.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT;
             if (part_zm_plan.partition_bits == 0u && build_tables[0].row_count > 0ULL) {
                 part_zm_plan.partition_bits = SelectAdaptiveL2RadixPartBits(hw_prof, build_tables[0].row_count, build_row_bytes, 4u, 8u);
@@ -999,6 +1061,21 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     state.RecordKernelLaunch(1ULL);
     FinalizeStarAggOutputColumns(state, agg_node, agg_res.out_num_groups, case_enum_dicts,
                                  &deferred_compress_exprs, agg_items, out_key_cols, out_agg_cols, out_table);
+    if (agg_node.est_stats.populated &&
+        (agg_node.est_stats.source_table_hash != 0ULL || agg_node.est_stats.stage_fingerprint != 0ULL)) {
+        IRuntimeStatsSink *default_sink = GetDefaultRuntimeStatsSink();
+        if (default_sink != nullptr) {
+            const BreakerStatsKey key(agg_node.est_stats.source_table_hash,
+                                      agg_node.est_stats.source_committed_epoch,
+                                      agg_node.est_stats.stage_fingerprint);
+            ObservedBreakerStats obs;
+            obs.actual_rows = agg_res.out_num_groups;
+            obs.actual_ndv = agg_res.out_num_groups;
+            obs.actual_vram_bytes = agg_res.out_num_groups * 24ULL;
+            obs.observation_count = 1ULL;
+            default_sink->RecordObservedBreakerStats(key, obs);
+        }
+    }
     return true;
 }
 

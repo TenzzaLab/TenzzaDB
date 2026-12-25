@@ -22,6 +22,7 @@
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "planner/column_type.hpp"
+#include "planner/gpu_cost_model.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -307,7 +308,9 @@ void ApplyAqeBreakerReplan(ExecRuntimeState &state, const ExecNode &agg_node,
     AqeBreakerObservation obs;
     obs.base.breaker_id = phys_plan.pipeline_stage_id;
     obs.base.actual_rows = observed_rows; obs.base.actual_bytes = observed_rows * 24ULL;
-    obs.is_measured_actual = true; obs.live_free_vram_bytes = live_hr;
+    // Pre-agg input cardinality check: do NOT pollute RuntimeStatsCache with input_rows;
+    // true post-agg distinct group count is recorded once aggregation completes.
+    obs.is_measured_actual = false; obs.live_free_vram_bytes = live_hr;
     obs.current_agg_strategy = active_strategy;
     if (agg_node.est_stats.populated) {
         obs.table_hash = agg_node.est_stats.source_table_hash;
@@ -334,6 +337,57 @@ void ApplyAqeBreakerReplan(ExecRuntimeState &state, const ExecNode &agg_node,
         if (active_strategy == AggStrategy::HashGroupedPartitioned) variant_hint = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
         else if (active_strategy == AggStrategy::HashGroupedGlobal && is_tier1) variant_hint = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
     }
+}
+
+void RecordMeasuredAggBreakerStats(const ExecNode &agg_node, const PhysicalNodePlan &phys_plan,
+                                   AqeRuntimeDriver *aqe_driver_opt, uint64_t actual_groups,
+                                   uint64_t approx_bytes) {
+    if (!agg_node.est_stats.populated) return;
+    if (agg_node.est_stats.source_table_hash == 0ULL && agg_node.est_stats.stage_fingerprint == 0ULL) return;
+    if (!aqe_driver_opt) {
+        IRuntimeStatsSink *default_sink = GetDefaultRuntimeStatsSink();
+        if (!default_sink) return;
+        const BreakerStatsKey key(agg_node.est_stats.source_table_hash,
+                                  agg_node.est_stats.source_committed_epoch,
+                                  agg_node.est_stats.stage_fingerprint);
+        ObservedBreakerStats obs;
+        obs.actual_rows = actual_groups;
+        obs.actual_ndv = actual_groups;
+        obs.actual_vram_bytes = approx_bytes;
+        obs.observation_count = 1ULL;
+        default_sink->RecordObservedBreakerStats(key, obs);
+        return;
+    }
+    AqeFallbackPolicy noop_policy;
+    noop_policy.allow_hash_partition_fallback = false;
+    noop_policy.allow_spill_to_host = false;
+    noop_policy.allow_morsel_chunking = false;
+    noop_policy.allow_tier1_downgrade = false;
+    noop_policy.allow_side_swap = false;
+    noop_policy.allow_runtime_sip = false;
+    noop_policy.vram_trigger_bytes = 0ULL;
+    noop_policy.row_count_trigger = std::numeric_limits<uint64_t>::max();
+
+    AqeBreakerObservation obs;
+    obs.base.breaker_id = phys_plan.pipeline_stage_id;
+    obs.base.actual_rows = actual_groups;
+    obs.base.actual_bytes = approx_bytes;
+    obs.actual_ndv = actual_groups;
+    obs.is_measured_actual = true;
+    obs.table_hash = agg_node.est_stats.source_table_hash;
+    obs.committed_epoch = agg_node.est_stats.source_committed_epoch;
+    obs.stage_fingerprint = agg_node.est_stats.stage_fingerprint;
+    obs.current_agg_strategy = phys_plan.agg_strategy;
+
+    PipelineBreaker br;
+    br.breaker_id = phys_plan.pipeline_stage_id;
+    br.producer_stage_id = phys_plan.pipeline_stage_id;
+    br.kind = PipelineBreakerKind::HashAggregate;
+    br.estimated_rows = phys_plan.estimated_rows;
+    br.estimated_bytes = phys_plan.estimated_vram_bytes;
+    br.aqe_checkpoint_enabled = true;
+    AqeReplanOutcome unused_out;
+    (void)aqe_driver_opt->EvaluateBreakerReplan(br, noop_policy, obs, unused_out);
 }
 
 void ClampSmallTemporalExtractNdv(const ExecNode &agg_node, uint64_t input_rows,
@@ -445,7 +499,9 @@ DeviceTable ExecuteSingleShotWithHints(
     const bool is_breaker = (has_hints && hints_opt->from_precomputed_input) ||
                             (!agg_node.children.empty() && IsPipelineBreakerAggChild(agg_node.children[0].get()));
     if (eff_opts.estimated_ndv == 0ULL && num_keys > 0u) {
-        if (is_breaker && observed_rows >= 262144ULL) {
+        if (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe) {
+            eff_opts.estimated_ndv = std::max<uint64_t>(1ULL, agg_node.est_stats.est_ndv);
+        } else if (is_breaker && observed_rows >= 262144ULL) {
             std::vector<const Expression *> kexprs; kexprs.reserve(num_keys);
             for (size_t k = 0u; k < num_keys; ++k) kexprs.push_back(agg_node.groups[k].get());
             eff_opts.estimated_ndv = EstimateKeyExprsNdv(
@@ -595,6 +651,42 @@ DeviceTable ExecuteSingleShotWithHints(
                 }
 
                 items.clear(); items.reserve(synthetic_count ? 1u : num_aggs);
+                if (!synthetic_count && num_aggs >= 2u && input.row_count > 0ULL) {
+                    bool any_indexed_ref = false;
+                    for (size_t c = 0u; c < input.columns.size(); ++c) {
+                        if (input.columns[c].IsIndexedStoreRef()) {
+                            any_indexed_ref = true;
+                            break;
+                        }
+                    }
+                    if (any_indexed_ref) {
+                        std::vector<uint32_t> col_agg_refs(input.columns.size(), 0u);
+                        for (size_t a = 0u; a < num_aggs; ++a) {
+                            if (!agg_node.expressions[a] ||
+                                agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+                                continue;
+                            }
+                            const auto &ba = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
+                            std::vector<uint8_t> needed(input.columns.size(), 0u);
+                            for (size_t ch = 0u; ch < ba.children.size(); ++ch) {
+                                if (ba.children[ch]) {
+                                    fused_stage_op::CollectExprColRefs(input, *ba.children[ch], needed, nullptr);
+                                }
+                            }
+                            if (ba.filter) {
+                                fused_stage_op::CollectExprColRefs(input, *ba.filter, needed, nullptr);
+                            }
+                            for (size_t c = 0u; c < input.columns.size(); ++c) {
+                                if (needed[c] != 0u) ++col_agg_refs[c];
+                            }
+                        }
+                        for (size_t c = 0u; c < input.columns.size(); ++c) {
+                            if (col_agg_refs[c] >= 2u && input.columns[c].IsIndexedStoreRef()) {
+                                EnsureFlatOnGpu(input.columns[c], state.device_id);
+                            }
+                        }
+                    }
+                }
                 if (synthetic_count) {
                     PreparedAggItem d; d.agg_op = TENZZA_AGG_OP_COUNT_STAR;
                     d.return_type = LogicalType::BIGINT; d.kernel_out_dtype = TENZZA_DTYPE_I64;
@@ -1197,6 +1289,10 @@ DeviceTable GpuAggSink::FinalizeTable(DeviceId device_id, TenzzaStream stream,
         }
     }
     total_groups_produced_ = final_tbl.row_count;
+    if (partition_depth_ == 0 && !(override_opts_ && override_opts_->has_limit)) {
+        RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_,
+                                      final_tbl.row_count, final_tbl.row_count * 24ULL);
+    }
     if (registry_opt && publish_buffer_id > 0u && consumer_ref_count > 0u) {
         std::vector<StreamScopedDeviceBuf> empty_bufs;
         registry_opt->Publish(publish_buffer_id, ShareTable(final_tbl), std::move(empty_bufs),
@@ -1218,13 +1314,29 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
     const bool is_tier1 = agg_sink_detail::IsAggTier1Base(state_, &phys_plan_);
     const bool has_limit_opt = (override_opts_ && override_opts_->has_limit);
     const bool no_sec_tb = (!override_opts_ || (override_opts_->sec_tiebreak_flags & 0x01u) == 0u);
+    GroupedAggExecOptions aqe_override_opts;
+    const GroupedAggExecOptions *eff_override = override_opts_;
+    if (agg_node_.est_stats.populated && agg_node_.est_stats.from_runtime_aqe &&
+        !agg_node_.groups.empty() &&
+        (!override_opts_ || override_opts_->estimated_ndv == 0ULL)) {
+        if (override_opts_) aqe_override_opts = *override_opts_;
+        aqe_override_opts.estimated_ndv = std::max<uint64_t>(1ULL, agg_node_.est_stats.est_ndv);
+        eff_override = &aqe_override_opts;
+    }
     auto ret_direct = [&](DeviceTable &&t, bool clear_cap) -> DeviceTable {
         if (clear_cap && captured_work_out) captured_work_out->valid = false;
         total_groups_produced_ = t.row_count;
+        if (partition_depth_ == 0 && !has_limit_opt) {
+            RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_,
+                                          t.row_count, t.row_count * 24ULL);
+        }
         return std::move(t);
     };
     auto ret_empty = [&]() -> DeviceTable {
         if (!agg_node_.groups.empty()) RecordEmptyGroupedAggVariant(state_, override_opts_);
+        if (partition_depth_ == 0 && !has_limit_opt) {
+            RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_, 0ULL, 0ULL);
+        }
         return MakeEmptyTableFromSchema(agg_node_.output_types, agg_node_.output_bindings, state_.device_id);
     };
 
@@ -1265,8 +1377,11 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
         return ret_direct(ExecuteM4GeneralAggregateNode(state_, agg_node_, precomputed_input_or_null), true);
     }
     if (agg_node_.has_extended_aggs || agg_node_.has_grouping_sets) {
-        if (!is_tier1 && !precomputed_input_or_null && IsPureCheckedWideSumAvgExtAggNode(agg_node_) &&
-            TryExecuteFusedExprAggregate(state_, agg_node_, override_opts_, captured_work_out, fast)) {
+        const bool child_is_breaker =
+            !agg_node_.children.empty() && IsPipelineBreakerAggChild(agg_node_.children[0].get());
+        if (!is_tier1 && !precomputed_input_or_null && !child_is_breaker &&
+            IsPureCheckedWideSumAvgExtAggNode(agg_node_) &&
+            TryExecuteFusedExprAggregate(state_, agg_node_, eff_override, captured_work_out, fast)) {
             return ret_direct(std::move(fast), false);
         }
         {
@@ -1315,7 +1430,7 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
         }
     }
     if (!precomputed_input_or_null) {
-        if (!is_tier1 && TryExecuteFusedExprAggregate(state_, agg_node_, override_opts_, captured_work_out, fast)) {
+        if (!is_tier1 && TryExecuteFusedExprAggregate(state_, agg_node_, eff_override, captured_work_out, fast)) {
             return ret_direct(std::move(fast), false);
         }
         if (!has_limit_opt && !captured_work_out && state_.forced_variant.empty()) {
@@ -1344,9 +1459,14 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
     DeviceTable input;
     if (precomputed_input_or_null) {
         hints.from_precomputed_input = true;
-        return ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
-                                          partition_depth_, std::move(*precomputed_input_or_null), &hints,
-                                          captured_work_out, total_rows_seen_, total_groups_produced_);
+        DeviceTable res = ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
+                                                     partition_depth_, std::move(*precomputed_input_or_null), &hints,
+                                                     captured_work_out, total_rows_seen_, total_groups_produced_);
+        if (partition_depth_ == 0 && !has_limit_opt) {
+            RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_,
+                                          res.row_count, res.row_count * 24ULL);
+        }
+        return res;
     }
 
     LocalDictPreAggPlan ld_plan;
@@ -1451,9 +1571,14 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out,
 
     const bool any_h = !hints.pre_eval_keys.empty() || !hints.narrowed_input_slot_for_key.empty() ||
                        !hints.dict_lifted_input_slot_for_key.empty();
-    return ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
-                                      partition_depth_, std::move(input), any_h ? &hints : nullptr,
-                                      captured_work_out, total_rows_seen_, total_groups_produced_);
+    DeviceTable res = ExecuteSingleShotWithHints(state_, agg_node_, phys_plan_, override_opts_, aqe_driver_opt_,
+                                                 partition_depth_, std::move(input), any_h ? &hints : nullptr,
+                                                 captured_work_out, total_rows_seen_, total_groups_produced_);
+    if (partition_depth_ == 0 && !has_limit_opt) {
+        RecordMeasuredAggBreakerStats(agg_node_, phys_plan_, aqe_driver_opt_,
+                                      res.row_count, res.row_count * 24ULL);
+    }
+    return res;
 }
 
 namespace agg_sink_detail {

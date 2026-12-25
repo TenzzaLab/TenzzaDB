@@ -14,10 +14,13 @@
 #include "planner/gpu_fusion_boundary_planner.hpp"
 
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 
 namespace duckdb {
 namespace tenzza {
@@ -71,27 +74,146 @@ bool IsStarEquiJoinNode(const ExecNode &node) {
     }
 }
 
-bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
-                                const ExecNode &agg_node,
-                                std::vector<ExecNode *> &star_joins_out) {
-    star_joins_out.clear();
-    if (agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
-        !agg_node.children[0]) {
+uint64_t PackAggBindingKey(const ColumnBinding &b) {
+    return (static_cast<uint64_t>(b.table_index) << 32u) |
+           static_cast<uint64_t>(static_cast<uint32_t>(b.column_index));
+}
+
+bool CollectAggGroupKeyBindingsRec(const Expression &expr,
+                                   const std::vector<const ExecNode *> &peeled_projs,
+                                   size_t proj_idx,
+                                   std::unordered_set<uint64_t> &bindings_out,
+                                   int depth) {
+    if (depth > 32) {
         return false;
     }
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CONSTANT) {
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            return false;
+        }
+        for (size_t p = proj_idx; p < peeled_projs.size(); ++p) {
+            const ExecNode *pn = peeled_projs[p];
+            if (!pn) {
+                continue;
+            }
+            for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
+                if (pn->output_bindings[i] == cr.binding) {
+                    if (!pn->expressions[i]) {
+                        return false;
+                    }
+                    return CollectAggGroupKeyBindingsRec(*pn->expressions[i], peeled_projs, p + 1u,
+                                                         bindings_out, depth + 1);
+                }
+            }
+        }
+        bindings_out.insert(PackAggBindingKey(cr.binding));
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_SUBQUERY ||
+        cls == ExpressionClass::BOUND_LAMBDA || cls == ExpressionClass::BOUND_LAMBDA_REF ||
+        cls == ExpressionClass::BOUND_PARAMETER) {
+        return false;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (ok && !CollectAggGroupKeyBindingsRec(child, peeled_projs, proj_idx, bindings_out,
+                                                 depth + 1)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+uint32_t EstimateAggSlotBytes(const ExecNode &node);
+
+bool IsAggEligibleForStarZeroMatShape(const ExecNode &agg_node) {
+    if (agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
+        !agg_node.children[0] || agg_node.has_extended_aggs || agg_node.has_grouping_sets ||
+        agg_node.has_agg_filters || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS ||
+        agg_node.expressions.empty() || agg_node.expressions.size() > TENZZA_AGG_MAX_AGGS) {
+        return false;
+    }
+    for (size_t i = 0u; i < agg_node.extended_agg_specs.size(); ++i) {
+        const ExecExtendedAggSpec &sp = agg_node.extended_agg_specs[i];
+        if (sp.is_extended_op || sp.is_distinct || sp.is_quantile || sp.is_m4_general_agg) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < agg_node.expressions.size(); ++i) {
+        if (!agg_node.expressions[i] ||
+            agg_node.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            return false;
+        }
+        const BoundAggregateExpression &ba =
+            agg_node.expressions[i]->Cast<BoundAggregateExpression>();
+        if (ba.IsDistinct() || ba.filter != nullptr ||
+            (ba.order_bys && !ba.order_bys->orders.empty())) {
+            return false;
+        }
+        const std::string cname = CanonicalFuncName(ba);
+        if (cname != "count_star" && cname != "count" && cname != "sum" &&
+            cname != "sum_no_overflow" && cname != "avg" && cname != "min" && cname != "max") {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
+                                const ExecNode &agg_node,
+                                std::vector<ExecNode *> &star_joins_out,
+                                bool allow_post_join_filter = false) {
+    star_joins_out.clear();
+    if (!IsAggEligibleForStarZeroMatShape(agg_node)) {
+        return false;
+    }
+    if (!agg_node.groups.empty() &&
+        (agg_node.phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned ||
+         agg_node.phys_plan.agg_strategy == AggStrategy::ChunkedVarcharGrouped ||
+         agg_node.phys_plan.agg_strategy == AggStrategy::RollupFromCachedProducer ||
+         agg_node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg)) {
+        return false;
+    }
+
+    std::vector<const ExecNode *> peeled_projs;
     ExecNode *cur = agg_node.children[0].get();
     for (int hop = 0; hop < 4 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
                       cur->children.size() == 1u && cur->children[0];
          ++hop) {
+        peeled_projs.push_back(cur);
         cur = cur->children[0].get();
     }
+    bool saw_post_join_filter = false;
+    if (allow_post_join_filter && cur != nullptr && cur->kind == ExecNodeKind::FILTER &&
+        cur->children.size() == 1u && cur->children[0] && !cur->has_qualify_topk) {
+        saw_post_join_filter = true;
+        cur = cur->children[0].get();
+        for (int hop = 0; hop < 4 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
+                          cur->children.size() == 1u && cur->children[0];
+             ++hop) {
+            peeled_projs.push_back(cur);
+            cur = cur->children[0].get();
+        }
+    }
     if (cur == nullptr || !IsStarEquiJoinNode(*cur)) {
+        return false;
+    }
+    if (saw_post_join_filter && cur->join_type != JoinType::INNER) {
         return false;
     }
 
     uint32_t dim_joins = 0u;
     uint64_t total_build_rows = 0ULL;
     const ExecNode *probe_leaf = nullptr;
+    std::unordered_set<uint64_t> build_bindings;
+    uint64_t dim_domain_bound = 1ULL;
+    bool dim_domain_valid = true;
+
     while (cur != nullptr && dim_joins < 8u && IsStarEquiJoinNode(*cur)) {
         ExecNode *lhs = cur->children[0].get();
         ExecNode *rhs = cur->children[1].get();
@@ -115,11 +237,25 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
             }
         }
 
+        const ExecNode *build_child = build_is_left ? lhs : rhs;
         const uint64_t stage_build_rows = build_is_left ? l_rows : r_rows;
         const uint64_t stage_probe_rows = build_is_left ? r_rows : l_rows;
-        if (cur->join_type != JoinType::INNER && stage_build_rows > stage_probe_rows) {
+        if (stage_build_rows > stage_probe_rows) {
             star_joins_out.clear();
             return false;
+        }
+        for (size_t i = 0u; i < build_child->output_bindings.size(); ++i) {
+            build_bindings.insert(PackAggBindingKey(build_child->output_bindings[i]));
+        }
+        if (stage_build_rows == 0ULL) {
+            dim_domain_valid = false;
+        } else if (dim_domain_valid) {
+            const uint64_t cap_b = std::min<uint64_t>(stage_build_rows, 1048576ULL);
+            if (dim_domain_bound > 1048576ULL / std::max<uint64_t>(1ULL, cap_b)) {
+                dim_domain_valid = false;
+            } else {
+                dim_domain_bound *= cap_b;
+            }
         }
         star_joins_out.push_back(cur);
         total_build_rows += stage_build_rows;
@@ -130,6 +266,7 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
         ExecNode *next = next_probe;
         while (next != nullptr && next->kind == ExecNodeKind::PROJECTION &&
                next->children.size() == 1u && next->children[0]) {
+            peeled_projs.push_back(next);
             next = next->children[0].get();
         }
         cur = (next != nullptr && IsStarEquiJoinNode(*next)) ? next : nullptr;
@@ -140,11 +277,146 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
         return false;
     }
     const uint64_t probe_rows = NodeEstRows(*probe_leaf);
-    if (!EvaluateStarZeroMatBenefit(hw, probe_rows, total_build_rows, dim_joins)) {
+
+    StarZeroMatCostInput zm;
+    zm.probe_rows = probe_rows;
+    zm.total_build_rows = total_build_rows;
+    zm.est_join_out_rows =
+        (!agg_node.children.empty() && agg_node.children[0])
+            ? NodeEstRows(*agg_node.children[0])
+            : 0ULL;
+    zm.num_dimension_joins = dim_joins;
+    zm.num_group_keys = static_cast<uint32_t>(agg_node.groups.size());
+    zm.num_aggs = std::max<uint32_t>(1u, static_cast<uint32_t>(agg_node.expressions.size()));
+    zm.agg_slot_bytes = EstimateAggSlotBytes(agg_node);
+
+    bool all_dim = !agg_node.groups.empty();
+    for (size_t g = 0u; g < agg_node.groups.size(); ++g) {
+        if (!agg_node.groups[g]) {
+            all_dim = false;
+            continue;
+        }
+        const LogicalType &gt = agg_node.groups[g]->return_type;
+        if (gt.id() == LogicalTypeId::VARCHAR || gt.id() == LogicalTypeId::BLOB) {
+            zm.has_varchar_group_key = true;
+        }
+        if (all_dim) {
+            std::unordered_set<uint64_t> refs;
+            if (!CollectAggGroupKeyBindingsRec(*agg_node.groups[g], peeled_projs, 0u, refs, 0)) {
+                all_dim = false;
+            } else {
+                for (std::unordered_set<uint64_t>::const_iterator it = refs.begin();
+                     it != refs.end(); ++it) {
+                    if (build_bindings.count(*it) == 0u) {
+                        all_dim = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    zm.all_keys_bounded_by_dim = all_dim;
+    zm.ndv_is_verified =
+        (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe) ||
+        (all_dim && dim_domain_valid);
+    if (!agg_node.groups.empty()) {
+        uint64_t est_ndv =
+            (agg_node.est_stats.populated && agg_node.est_stats.est_ndv > 0ULL)
+                ? agg_node.est_stats.est_ndv
+                : std::max<uint64_t>(1ULL, NodeEstRows(agg_node));
+        if (all_dim && dim_domain_valid &&
+            !(agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe)) {
+            est_ndv = std::min<uint64_t>(est_ndv, dim_domain_bound);
+        }
+        zm.est_ndv = est_ndv;
+    }
+
+    if (!EvaluateStarZeroMatBenefit(hw, zm)) {
         star_joins_out.clear();
         return false;
     }
     return true;
+}
+
+void ClearStarZeroMatSpineRecursive(ExecNode &node, uint32_t stage_id, int depth) {
+    if (depth > kMaxAggWalkDepth || node.opt_pipeline_stage_id != stage_id) {
+        return;
+    }
+    node.opt_prefer_zeromat_star = false;
+    if (node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG) {
+        node.opt_fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
+    }
+    if (node.phys_plan.fusion_boundary == GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG) {
+        node.phys_plan.fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
+    }
+    if (node.phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg) {
+        node.phys_plan.fusion_kind = FusionBoundaryPlanKind::None;
+    }
+    if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
+        node.phys_plan.join_strategy = JoinStrategy::HashJoinMaterialized;
+        if (node.phys_plan.selected_variant == "join.partitioned_zeromat") {
+            node.phys_plan.selected_variant = "join.j2_chained";
+        }
+    }
+    for (size_t c = 0u; c < node.children.size(); ++c) {
+        if (node.children[c] && node.children[c]->opt_pipeline_stage_id == stage_id) {
+            ClearStarZeroMatSpineRecursive(*node.children[c], stage_id, depth + 1);
+        }
+    }
+}
+
+void CollectApprovedStarAggNodesRec(const ExecNode &node,
+                                    std::unordered_set<const ExecNode *> &approved_out,
+                                    int depth) {
+    if (depth > kMaxAggWalkDepth) {
+        return;
+    }
+    if (node.kind == ExecNodeKind::AGGREGATE && node.opt_prefer_zeromat_star) {
+        approved_out.insert(&node);
+    }
+    for (size_t c = 0u; c < node.children.size(); ++c) {
+        if (node.children[c]) {
+            CollectApprovedStarAggNodesRec(*node.children[c], approved_out, depth + 1);
+        }
+    }
+}
+
+bool HasVerifiedOrBoundedGroupNdv(const ExecNode &agg_node, uint64_t input_rows) {
+    if (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe) {
+        return true;
+    }
+    if (input_rows <= 65536ULL) {
+        return true;
+    }
+    bool all_cols_have_ndv = !agg_node.groups.empty();
+    for (size_t g = 0u; g < agg_node.groups.size(); ++g) {
+        if (g >= agg_node.est_stats.col_stats.size() ||
+            !agg_node.est_stats.col_stats[g].has_stats ||
+            !agg_node.est_stats.col_stats[g].has_distinct_count) {
+            all_cols_have_ndv = false;
+            break;
+        }
+    }
+    if (all_cols_have_ndv) {
+        return true;
+    }
+    // Single-table linear Scan -> [Filter/Proj] -> Agg without post-join cardinality blowup.
+    const ExecNode *cur =
+        (!agg_node.children.empty() && agg_node.children[0]) ? agg_node.children[0].get() : nullptr;
+    for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::SEQ_SCAN ||
+            cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+            return true;
+        }
+        if ((cur->kind == ExecNodeKind::FILTER || cur->kind == ExecNodeKind::PROJECTION) &&
+            cur->children.size() == 1u && cur->children[0]) {
+            cur = cur->children[0].get();
+            continue;
+        }
+        return false;
+    }
+    return false;
 }
 
 bool HasUpsideDownFixedDirStarJoin(const ExecNode &agg_node, bool &peeled_filter_out) {
@@ -684,6 +956,8 @@ void RunSelector3Recursive(ExecNode &node,
         return;
     }
 
+    const bool ndv_grounded_for_smem = HasVerifiedOrBoundedGroupNdv(node, input_rows);
+
     // Tier2Spec grouped aggregation selection
     if (is_rollup_consumer) {
         node.phys_plan.agg_strategy = AggStrategy::RollupFromCachedProducer;
@@ -706,20 +980,22 @@ void RunSelector3Recursive(ExecNode &node,
     } else if (dict_lift_ok) {
         node.phys_plan.agg_strategy = AggStrategy::DictLiftedGrouped;
         node.phys_plan.selected_variant =
-            (est_ndv <= 4096ULL) ? "agg.a1_smem_direct" : "agg.a4_global_hash";
+            (ndv_grounded_for_smem && est_ndv <= 4096ULL) ? "agg.a1_smem_direct"
+                                                          : "agg.a4_global_hash";
     } else if (node.is_two_stage_gpu_agg && !has_varchar_key) {
         node.phys_plan.agg_strategy = AggStrategy::TwoStageCompressed;
         node.phys_plan.selected_variant =
-            (est_ndv <= 4096ULL) ? "agg.a1_smem_direct" : "agg.a2_smem_spill";
+            (ndv_grounded_for_smem && est_ndv <= 4096ULL) ? "agg.a1_smem_direct"
+                                                          : "agg.a2_smem_spill";
     } else if (has_varchar_key && input_rows >= varchar_chunk_thresh) {
         node.phys_plan.agg_strategy = AggStrategy::ChunkedVarcharGrouped;
         node.phys_plan.selected_variant = "agg.a4_global_hash";
     } else if (!has_varchar_key && !has_hll_ext && !node.has_grouping_sets &&
-               est_ndv > 0ULL && est_ndv <= 4096ULL) {
+               ndv_grounded_for_smem && est_ndv > 0ULL && est_ndv <= 4096ULL) {
         node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
         node.phys_plan.selected_variant = "agg.a1_smem_direct";
     } else if (!has_varchar_key && !has_hll_ext && !node.has_grouping_sets &&
-               est_ndv > 4096ULL && est_ndv <= 32768ULL && !use_l2_radix) {
+               ndv_grounded_for_smem && est_ndv > 4096ULL && est_ndv <= 32768ULL && !use_l2_radix) {
         node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
         node.phys_plan.selected_variant = "agg.a2_smem_spill";
     } else if (use_l2_radix) {
@@ -733,10 +1009,11 @@ void RunSelector3Recursive(ExecNode &node,
     // Honor explicit grouped agg.* forced_variant under Tier2Spec.
     ApplyForcedGroupedAggVariant(node, tier, forced_variant, report);
 
-    // Star-ZeroMat evaluation under Tier2Spec (respecting forced_variant).
-    if (forced_variant.empty()) {
+    // Star-ZeroMat evaluation under Tier2Spec: strictly cost-gated against Materialized Join +
+    // Dedicated/Partitioned Agg (never blindly overrides HashGroupedPartitioned or unverified high-NDV).
+    if (forced_variant.empty() && !has_distinct && !has_m4_general && !has_extended_agg) {
         std::vector<ExecNode *> star_joins;
-        if (ShouldMarkStarZeroMatOnAgg(hw, node, star_joins)) {
+        if (ShouldMarkStarZeroMatOnAgg(hw, node, star_joins, false)) {
             node.opt_prefer_zeromat_star = true;
             ++report.star_zeromat_marked;
             for (size_t i = 0u; i < star_joins.size(); ++i) {
@@ -798,9 +1075,11 @@ GpuFusionBoundaryKind MapPlanFusionToLegacy(FusionBoundaryPlanKind k) {
 }
 
 void SyncFusionAndStageFieldsRecursive(ExecNode &node,
+                                       const GpuHardwareCostProfile &hw,
                                        ExecutionTier tier,
                                        const std::string &forced_variant,
                                        bool dict_propagation_disabled,
+                                       const std::unordered_set<const ExecNode *> &selector3_approved_star,
                                        uint32_t &classified_count,
                                        int depth) {
     if (depth > kMaxAggWalkDepth) {
@@ -838,15 +1117,14 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
             (fk == FusionBoundaryPlanKind::JoinProbeExprAgg || node.opt_prefer_zeromat_star)) {
             bool peeled_filter = false;
             const bool upside_down = HasUpsideDownFixedDirStarJoin(node, peeled_filter);
-            if (upside_down || (!node.opt_prefer_zeromat_star && !peeled_filter)) {
-                node.opt_prefer_zeromat_star = false;
-                if (fk == FusionBoundaryPlanKind::JoinProbeExprAgg) {
-                    fk = FusionBoundaryPlanKind::None;
-                }
-                if (node.opt_fusion_boundary ==
-                    GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG) {
-                    node.opt_fusion_boundary = GpuFusionBoundaryKind::FUSION_NONE;
-                }
+            bool cost_approved = (selector3_approved_star.count(&node) != 0u);
+            if (!cost_approved && peeled_filter && !upside_down) {
+                std::vector<ExecNode *> peeled_star_joins;
+                cost_approved = ShouldMarkStarZeroMatOnAgg(hw, node, peeled_star_joins, true);
+            }
+            if (upside_down || !cost_approved) {
+                ClearStarZeroMatSpineRecursive(node, node.opt_pipeline_stage_id, 0);
+                fk = FusionBoundaryPlanKind::None;
             }
         }
         // Under Tier2Spec (unless forced E3/E4), stamp Planner-Selected E5WholeStageJit or
@@ -928,9 +1206,9 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
 
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c]) {
-            SyncFusionAndStageFieldsRecursive(*node.children[c], tier, forced_variant,
-                                              dict_propagation_disabled, classified_count,
-                                              depth + 1);
+            SyncFusionAndStageFieldsRecursive(*node.children[c], hw, tier, forced_variant,
+                                              dict_propagation_disabled, selector3_approved_star,
+                                              classified_count, depth + 1);
         }
     }
 }
@@ -956,6 +1234,10 @@ void RunSelector5FusionBoundary(ExecNode &root,
                                 bool dict_propagation_disabled,
                                 PhysicalPlanSelectionReport &report) {
     const bool disable_spec = (tier == ExecutionTier::Tier1Base);
+    std::unordered_set<const ExecNode *> selector3_approved_star;
+    if (!disable_spec && forced_variant.empty()) {
+        CollectApprovedStarAggNodesRec(root, selector3_approved_star, 0);
+    }
     GpuFusionBoundaryStats fb_stats;
     RunGpuFusionBoundaryPlanner(root, hw, dag_summary, disable_spec, forced_variant, &fb_stats);
     report.pipeline_stages_sliced = fb_stats.pipeline_stages_sliced;
@@ -963,8 +1245,8 @@ void RunSelector5FusionBoundary(ExecNode &root,
         (disable_spec || dict_propagation_disabled) ? 0u : fb_stats.dict_demand_nodes_annotated;
 
     uint32_t classified_nodes = 0u;
-    SyncFusionAndStageFieldsRecursive(root, tier, forced_variant, dict_propagation_disabled,
-                                      classified_nodes, 0);
+    SyncFusionAndStageFieldsRecursive(root, hw, tier, forced_variant, dict_propagation_disabled,
+                                      selector3_approved_star, classified_nodes, 0);
     const uint32_t legacy_classified =
         fb_stats.fusion_join_probe_agg + fb_stats.fusion_scan_expr_topn +
         fb_stats.fusion_whole_stage_e5_jit + fb_stats.fusion_lean_aot;

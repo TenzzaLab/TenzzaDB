@@ -234,11 +234,14 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
     {
         const std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
         static const ColumnStatsProvider kDefaultStatsProvider(64u);
-        static const RuntimeStatsCache kDefaultRuntimeCache(64u);
         const ColumnStatsProvider &provider =
             (in.stats_provider != nullptr) ? *in.stats_provider : kDefaultStatsProvider;
-        const RuntimeStatsCache &rt_cache =
-            (in.runtime_stats_cache != nullptr) ? *in.runtime_stats_cache : kDefaultRuntimeCache;
+        if (in.runtime_stats_cache == nullptr) {
+            RegisterDefaultRuntimeStatsSink(&RuntimeStatsCache::Instance());
+        }
+        const RuntimeStatsCache &rt_cache = (in.runtime_stats_cache != nullptr)
+                                                ? *in.runtime_stats_cache
+                                                : RuntimeStatsCache::Instance();
 
         PropagatePlanStats(in.client_ctx, root, provider, rt_cache);
         out.stats_prop_us = ElapsedMicros(t1, std::chrono::steady_clock::now());

@@ -42,6 +42,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/planner.hpp"
 
@@ -2403,6 +2404,72 @@ void TestReviewRegressionsP1AndP2() {
         FormatLogicalFragmentExplainParams(pt, m);
         CHECK_TRUE(m["host_fallback_reason"] == "UNSUPPORTED_OP_FALLBACK",
                    "P2-5: host_fallback_reason emitted even when vram_precheck_skipped == false");
+    }
+
+    // S-4F1b-1: Default OptimizerPipeline wires RuntimeStatsCache::Instance() for BOTH write & read
+    {
+        RuntimeStatsCache::Instance().Clear();
+        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db);
+        CHECK_TRUE(!con.Query("CREATE TABLE aqe_fb_t(k INT, v BIGINT)")->HasError(), "aqe_fb create");
+        CHECK_TRUE(!con.Query("INSERT INTO aqe_fb_t SELECT (i % 16)::INT, i::BIGINT FROM range(0, 2000) t(i)")->HasError(), "aqe_fb insert");
+        auto run_once = [&](shared_ptr<ExecNode> &out_root, OptimizerPipelineResult &out_res) {
+            con.BeginTransaction(); Parser parser; parser.ParseQuery("SELECT k, SUM(v) FROM aqe_fb_t GROUP BY k");
+            Planner planner(*con.context); planner.CreatePlan(std::move(parser.statements[0]));
+            unique_ptr<LogicalOperator> plan = std::move(planner.plan);
+            OptimizerPipelineConfig cfg; cfg.hw = hw8; cfg.hw_explicit = true;
+            const bool ok = OptimizerPipeline::RunFull(*con.context, plan, cfg, out_root, out_res);
+            con.Commit(); CHECK_TRUE(ok && out_res.ok && out_root != nullptr, "aqe_fb RunFull ok");
+        };
+        shared_ptr<ExecNode> r1, r2; OptimizerPipelineResult p1, p2; run_once(r1, p1);
+        const ExecNode *a1 = (r1->kind == ExecNodeKind::PROJECTION && !r1->children.empty()) ? r1->children[0].get() : r1.get();
+        CHECK_TRUE(a1 && a1->kind == ExecNodeKind::AGGREGATE && !a1->est_stats.from_runtime_aqe, "aqe_fb run1 static");
+        CHECK_TRUE(p1.physical_report.pipeline_graph.stats_feedback_sink == &RuntimeStatsCache::Instance(), "aqe_fb default sink");
+        ObservedBreakerStats obs; obs.actual_rows = 600000ULL; obs.actual_ndv = 600000ULL;
+        p1.physical_report.pipeline_graph.stats_feedback_sink->RecordObservedBreakerStats(
+            BreakerStatsKey(a1->est_stats.source_table_hash, a1->est_stats.source_committed_epoch, a1->est_stats.stage_fingerprint), obs);
+        run_once(r2, p2);
+        const ExecNode *a2 = (r2->kind == ExecNodeKind::PROJECTION && !r2->children.empty()) ? r2->children[0].get() : r2.get();
+        CHECK_TRUE(a2 && a2->est_stats.from_runtime_aqe && a2->est_stats.est_ndv == 600000ULL &&
+                       a2->phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned, "aqe_fb run2 escalates A5");
+        RuntimeStatsCache::Instance().Clear();
+    }
+    // S-4F1b-2: Shape-first StarJoinAgg cost gate (fail-closed on fact/VARCHAR keys; allow small dim key)
+    {
+        vector<LogicalType> f_types(2u, LogicalType::BIGINT), d_str_types;
+        d_str_types.push_back(LogicalType::BIGINT); d_str_types.push_back(LogicalType::VARCHAR);
+        auto check_star = [&](const vector<LogicalType> &d_types, size_t grp_idx, bool expect_zm, const char *lbl) {
+            shared_ptr<ExecNode> fact = MakeSyntheticScan(640, 2000000ULL, f_types), dim = MakeSyntheticScan(641, 365ULL, d_types);
+            shared_ptr<ExecNode> j = MakeSyntheticEquiJoin(JoinType::INNER, fact, dim);
+            shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(642, 643, j, grp_idx, 1u, 100ULL);
+            PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; PhysicalPlanSelectionReport rep;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*agg, in, rep) && rep.ok, std::string(lbl) + " ok");
+            CHECK_TRUE(agg->opt_prefer_zeromat_star == expect_zm &&
+                           (j->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) == expect_zm &&
+                           (agg->phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg) == expect_zm, lbl);
+        };
+        check_star(f_types, 1u, false, "S-4F1b: fact-table GROUP BY fails closed");
+        check_star(f_types, 3u, true, "S-4F1b: bounded fixed dim-key GROUP BY allows ZeroMat");
+        check_star(d_str_types, 3u, false, "S-4F1b: VARCHAR dim-key GROUP BY fails closed");
+    }
+    // S-4F1b-3 (P1-1): DIRECT_STORAGE_SCAN direct_storage.table_filters SIP classification
+    {
+        auto check_ds_sip = [&](bool with_ds_filter, bool expect_sip, const char *lbl) {
+            vector<LogicalType> t2(2u, LogicalType::BIGINT);
+            shared_ptr<ExecNode> probe = MakeSyntheticScan(644, 2000000ULL, t2), build = MakeSyntheticScan(645, 10000ULL, t2);
+            build->kind = ExecNodeKind::DIRECT_STORAGE_SCAN; build->table_filters.reset();
+            if (with_ds_filter) {
+                build->direct_storage.table_filters = make_uniq<TableFilterSet>();
+                build->direct_storage.table_filters->PushFilter(
+                    ColumnIndex(0), make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, Value::BIGINT(7)));
+            }
+            shared_ptr<ExecNode> j = MakeSyntheticEquiJoin(JoinType::INNER, probe, build);
+            PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; PhysicalPlanSelectionReport rep;
+            CHECK_TRUE(PhysicalPlanSelector::Select(*j, in, rep) && rep.ok, std::string(lbl) + " ok");
+            CHECK_TRUE(j->phys_plan.use_sip_bloom == expect_sip &&
+                           j->phys_plan.aqe_fallback.allow_runtime_sip == expect_sip, lbl);
+        };
+        check_ds_sip(true, true, "S-4F1b: filtered DIRECT_STORAGE_SCAN enables SIP");
+        check_ds_sip(false, false, "S-4F1b: unfiltered L2 DIRECT_STORAGE_SCAN suppresses SIP");
     }
 }
 
