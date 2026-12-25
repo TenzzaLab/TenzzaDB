@@ -13,4 +13,5 @@ list(
   src/executor/aqe_runtime.cpp
   src/executor/operators/scan_source.cpp
   src/executor/operators/agg_sink.cpp
+  src/executor/operators/join_sink_probe.cpp
   src/executor/pipeline_executor.cpp)
