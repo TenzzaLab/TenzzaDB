@@ -10,13 +10,23 @@
 #include "common/duckdb_type_bridge.hpp"
 #include "optimizer/cost/gpu_cost_profile.hpp"
 #include "planner/gpu_cost_model.hpp"
+#include "storage/tzdb_store.hpp"
+#include "storage/tzdb_table_function.hpp"
 
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/types/string_type.hpp"
+#include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 
 namespace duckdb {
@@ -29,9 +39,45 @@ static const int kMaxJoinWalkDepth = 128;
 static const uint64_t kDefaultL2Bytes = (4ULL << 20);
 static const uint64_t kDefaultSmemBytes = 49152ULL;
 
+std::shared_ptr<TzdbTableHandle> ResolveMultiRgTzdbForScan(const ExecNode *scan) {
+    if (scan == nullptr || scan->kind != ExecNodeKind::SEQ_SCAN || !scan->bind_data) {
+        return std::shared_ptr<TzdbTableHandle>();
+    }
+    std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan->bind_data.get());
+    if (!tz) {
+        const TableScanBindData *ts = dynamic_cast<const TableScanBindData *>(scan->bind_data.get());
+        if (ts != nullptr && ts->table.IsDuckTable()) {
+            DuckTableEntry &dt = const_cast<TableCatalogEntry &>(ts->table).Cast<DuckTableEntry>();
+            tz = TzdbRegistry::Instance().FindForDuckTable(dt);
+        }
+    }
+    if (!tz || tz->rg_count() < 2u || tz->total_rows() == 0ULL) {
+        return std::shared_ptr<TzdbTableHandle>();
+    }
+    return tz;
+}
+
 uint64_t NodeEstRows(const ExecNode &node) {
-    if (node.est_stats.populated) return node.est_stats.est_rows;
-    if (node.has_estimated_cardinality) return node.estimated_cardinality;
+    uint64_t est = 0ULL;
+    bool have = false;
+    if (node.est_stats.populated) {
+        est = node.est_stats.est_rows;
+        have = true;
+    } else if (node.has_estimated_cardinality) {
+        est = node.estimated_cardinality;
+        have = true;
+    }
+    if (have) {
+        // Companion `.tzdb` over a 0-row DuckDB metadata stub reports 0 rows in DuckDB storage;
+        // consult the cached TZDB handle only when no pushed-down filters could explain est == 0.
+        if (est == 0ULL && node.kind == ExecNodeKind::SEQ_SCAN && node.bind_data &&
+            (!node.table_filters || node.table_filters->filters.empty()) &&
+            node.expressions.empty()) {
+            const std::shared_ptr<TzdbTableHandle> tz = ResolveMultiRgTzdbForScan(&node);
+            if (tz) return tz->total_rows();
+        }
+        return est;
+    }
     if (node.kind == ExecNodeKind::EMPTY_RESULT) return 0ULL;
     if (node.kind == ExecNodeKind::DUMMY_SCAN) return 1ULL;
     return 65536ULL;
@@ -151,8 +197,251 @@ struct UnifiedJoinSipCost {
     UnifiedJoinSipCost() : direct_ms(0.0), sip_ms(0.0), sip_cheaper(false) {}
 };
 
-// Evaluates Direct Probe vs SIP Bloom + Probe on a single unified latency-cost scale (ms):
-// HBM read/write materialization bytes / est_hbm_bw + L2-miss lookup amplification + launches.
+bool IsValuePreservingWideningCast(const LogicalType &src, const LogicalType &dst) {
+    if (src == dst) return true;
+    auto signed_w = [](LogicalTypeId id) -> int {
+        switch (id) {
+        case LogicalTypeId::TINYINT: return 1;
+        case LogicalTypeId::SMALLINT: return 2;
+        case LogicalTypeId::INTEGER: return 4;
+        case LogicalTypeId::BIGINT: return 8;
+        default: return 0;
+        }
+    };
+    auto unsigned_w = [](LogicalTypeId id) -> int {
+        switch (id) {
+        case LogicalTypeId::UTINYINT: return 1;
+        case LogicalTypeId::USMALLINT: return 2;
+        case LogicalTypeId::UINTEGER: return 4;
+        case LogicalTypeId::UBIGINT: return 8;
+        default: return 0;
+        }
+    };
+    const int sw_s = signed_w(src.id()), sw_d = signed_w(dst.id());
+    if (sw_s > 0 && sw_d >= sw_s) return true;
+    const int uw_s = unsigned_w(src.id()), uw_d = unsigned_w(dst.id());
+    if (uw_s > 0 && uw_d >= uw_s) return true;
+    if (uw_s > 0 && sw_d > uw_s) return true;
+    if (src.id() == LogicalTypeId::FLOAT && dst.id() == LogicalTypeId::DOUBLE) return true;
+    if (src.id() == LogicalTypeId::DECIMAL && dst.id() == LogicalTypeId::DECIMAL &&
+        src.InternalType() != PhysicalType::INT128 && dst.InternalType() != PhysicalType::INT128 &&
+        DecimalType::GetScale(src) == DecimalType::GetScale(dst) &&
+        DecimalType::GetWidth(dst) >= DecimalType::GetWidth(src)) {
+        return true;
+    }
+    return false;
+}
+
+const Expression *StripValuePreservingCasts(const Expression *cur) {
+    for (int d = 0; d < 4 && cur != nullptr &&
+                    cur->GetExpressionClass() == ExpressionClass::BOUND_CAST; ++d) {
+        const BoundCastExpression &ce = cur->Cast<BoundCastExpression>();
+        if (ce.try_cast || !ce.child ||
+            !IsValuePreservingWideningCast(ce.child->return_type, ce.return_type)) {
+            break;
+        }
+        cur = ce.child.get();
+    }
+    return cur;
+}
+
+const ColumnStatSummary *ResolveJoinKeyColStat(const Expression &expr, const ExecNode *child) {
+    if (child == nullptr) return nullptr;
+    const Expression *cur = StripValuePreservingCasts(&expr);
+    if (cur == nullptr) return nullptr;
+    const size_t n = child->est_stats.col_stats.size();
+    if (cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) return nullptr;
+        for (size_t i = 0u; i < child->output_bindings.size() && i < n; ++i) {
+            if (child->output_bindings[i] == cr.binding) return &child->est_stats.col_stats[i];
+        }
+    } else if (cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = cur->Cast<BoundReferenceExpression>().index;
+        if (idx < n) return &child->est_stats.col_stats[static_cast<size_t>(idx)];
+    }
+    return nullptr;
+}
+
+bool ExtractColStatBoundsF64(const ColumnStatSummary &st, double &lo_out, double &hi_out) {
+    if (!st.has_min_max) return false;
+    if (st.is_floating_min_max) {
+        lo_out = st.min_f64;
+        hi_out = st.max_f64;
+    } else if (st.is_unsigned_min_max) {
+        uint64_t lo_u = 0ULL, hi_u = 0ULL;
+        std::memcpy(&lo_u, &st.min_i64, sizeof(lo_u));
+        std::memcpy(&hi_u, &st.max_i64, sizeof(hi_u));
+        lo_out = static_cast<double>(lo_u);
+        hi_out = static_cast<double>(hi_u);
+    } else {
+        lo_out = static_cast<double>(st.min_i64);
+        hi_out = static_cast<double>(st.max_i64);
+    }
+    return std::isfinite(lo_out) && std::isfinite(hi_out) && hi_out >= lo_out;
+}
+
+bool TraceProbeExprToTzdbColIdx(const Expression &expr,
+                                const std::vector<const ExecNode *> &chain,
+                                const ExecNode &scan_node,
+                                uint32_t &cidx_out) {
+    const Expression *cur = StripValuePreservingCasts(&expr);
+    for (size_t h = 0u; h < chain.size(); ++h) {
+        if (cur == nullptr) return false;
+        const ExecNode &st = *chain[h];
+        if (st.kind == ExecNodeKind::PROJECTION) {
+            size_t slot = st.expressions.size();
+            if (cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+                if (cr.depth != 0) return false;
+                for (size_t i = 0u; i < st.output_bindings.size() && i < st.expressions.size(); ++i) {
+                    if (st.output_bindings[i] == cr.binding) { slot = i; break; }
+                }
+            } else if (cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                slot = static_cast<size_t>(cur->Cast<BoundReferenceExpression>().index);
+            }
+            if (slot >= st.expressions.size() || !st.expressions[slot]) return false;
+            cur = StripValuePreservingCasts(st.expressions[slot].get());
+        } else if (st.kind == ExecNodeKind::FILTER && !st.projection_map.empty() &&
+                   cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const idx_t idx = cur->Cast<BoundReferenceExpression>().index;
+            if (idx >= st.projection_map.size()) return false;
+            // Handled cleanly below when column bindings match scan_node.output_bindings.
+            return false;
+        }
+    }
+    if (cur == nullptr) return false;
+    size_t scan_slot = scan_node.output_bindings.size();
+    if (cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) return false;
+        for (size_t i = 0u; i < scan_node.output_bindings.size(); ++i) {
+            if (scan_node.output_bindings[i] == cr.binding) { scan_slot = i; break; }
+        }
+    } else if (cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        scan_slot = static_cast<size_t>(cur->Cast<BoundReferenceExpression>().index);
+    }
+    if (scan_slot >= scan_node.output_bindings.size()) return false;
+    const idx_t rel = scan_node.projection_ids.empty()
+                          ? static_cast<idx_t>(scan_slot)
+                          : (scan_slot < scan_node.projection_ids.size()
+                                 ? scan_node.projection_ids[scan_slot]
+                                 : static_cast<idx_t>(scan_node.column_ids.size()));
+    if (rel >= scan_node.column_ids.size()) return false;
+    const ColumnIndex &ci = scan_node.column_ids[rel];
+    if (ci.IsVirtualColumn() || ci.IsRowIdColumn() || ci.IsEmptyColumn()) return false;
+    cidx_out = static_cast<uint32_t>(ci.GetPrimaryIndex());
+    return true;
+}
+
+// Estimates the fraction of probe row-groups surviving ZoneMap min/max pruning (F5) over a
+// multi-RG `.tzdb` probe table using O(1) cached column statistics and sampled RG ZoneMaps.
+// Returns 1.0 when probe is not a multi-RG `.tzdb` or build bounds cover all probe RGs (e.g.,
+// unfiltered FK->PK joins against full-range dimension tables), keeping direct-probe wins intact.
+double EstimateMultiRgTzdbZoneMapKeepRatio(const ExecNode &join_node,
+                                           bool build_is_left,
+                                           uint64_t build_rows,
+                                           const ExecNode *build_child,
+                                           const ExecNode *probe_root,
+                                           uint64_t &eff_probe_rows_io) {
+    if (probe_root == nullptr) return 1.0;
+    std::vector<const ExecNode *> chain;
+    const ExecNode *cur = probe_root;
+    for (int hop = 0; hop < 4 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::SEQ_SCAN) break;
+        if ((cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER) &&
+            cur->children.size() == 1u && cur->children[0]) {
+            chain.push_back(cur);
+            cur = cur->children[0].get();
+            continue;
+        }
+        return 1.0;
+    }
+    const std::shared_ptr<TzdbTableHandle> tz = ResolveMultiRgTzdbForScan(cur);
+    if (!tz) return 1.0;
+    eff_probe_rows_io = std::max<uint64_t>(eff_probe_rows_io, tz->total_rows());
+
+    if (build_rows == 0ULL) return 0.0;
+
+    const uint32_t rg_count = tz->rg_count();
+    const uint32_t sample_count = std::min<uint32_t>(rg_count, 32u);
+    double best_keep = 1.0;
+    for (size_t k = 0u; k < join_node.join_conditions.size(); ++k) {
+        const ExecJoinCondSpec &cond = join_node.join_conditions[k];
+        if (!IsEquiComparison(cond.comparison) || !cond.left || !cond.right) continue;
+        const Expression &bexpr = build_is_left ? *cond.left : *cond.right;
+        const Expression &pexpr = build_is_left ? *cond.right : *cond.left;
+        const bool is_ndf = (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
+        const ColumnStatSummary *bstat = ResolveJoinKeyColStat(bexpr, build_child);
+        if (bstat == nullptr) continue;
+        if (!is_ndf && bstat->has_stats && !bstat->can_have_no_null) return 0.0;
+
+        double b_lo = 0.0, b_hi = 0.0;
+        if (!ExtractColStatBoundsF64(*bstat, b_lo, b_hi)) continue;
+        uint32_t cidx = 0u;
+        if (!TraceProbeExprToTzdbColIdx(pexpr, chain, *cur, cidx) || cidx >= tz->num_cols()) {
+            continue;
+        }
+        const uint8_t zt = tz->col_schema(cidx).logical_type;
+        if (zt == TZDB_TYPE_VARCHAR || zt == TZDB_TYPE_HUGEINT) continue;
+        uint32_t surv = 0u;
+        for (uint32_t s = 0u; s < sample_count; ++s) {
+            const uint32_t rg = (sample_count >= rg_count || sample_count <= 1u)
+                                    ? s
+                                    : static_cast<uint32_t>(
+                                          (static_cast<uint64_t>(s) * (rg_count - 1u)) /
+                                          (sample_count - 1u));
+            const TzdbChunkDesc &cd = tz->chunk(cidx, rg);
+            const TzdbRgZoneMap &zm = cd.zone_map;
+            if (is_ndf && bstat->can_have_null && zm.null_count > 0ULL) {
+                ++surv;
+                continue;
+            }
+            if (zm.has_min_max == 0u) {
+                if (zm.null_count < cd.row_count) ++surv;
+                continue;
+            }
+            bool overlap = true;
+            if (!bstat->is_floating_min_max && !bstat->is_unsigned_min_max &&
+                zm.is_floating == 0u && zm.is_unsigned == 0u) {
+                if (zm.max_i64 < zm.min_i64) {
+                    ++surv;
+                    continue;
+                }
+                overlap = !(b_hi < static_cast<double>(zm.min_i64) ||
+                            b_lo > static_cast<double>(zm.max_i64)) &&
+                          !(bstat->max_i64 < zm.min_i64 || bstat->min_i64 > zm.max_i64);
+            } else {
+                double z_lo = 0.0, z_hi = 0.0;
+                if (zm.is_floating != 0u) {
+                    z_lo = zm.min_f64;
+                    z_hi = zm.max_f64;
+                } else if (zm.is_unsigned != 0u) {
+                    uint64_t lo_u = 0ULL, hi_u = 0ULL;
+                    std::memcpy(&lo_u, &zm.min_i64, sizeof(lo_u));
+                    std::memcpy(&hi_u, &zm.max_i64, sizeof(hi_u));
+                    z_lo = static_cast<double>(lo_u);
+                    z_hi = static_cast<double>(hi_u);
+                } else {
+                    z_lo = static_cast<double>(zm.min_i64);
+                    z_hi = static_cast<double>(zm.max_i64);
+                }
+                if (std::isfinite(z_lo) && std::isfinite(z_hi) && z_hi >= z_lo) {
+                    overlap = !(b_hi < z_lo || b_lo > z_hi);
+                }
+            }
+            if (overlap) ++surv;
+        }
+        const double col_keep =
+            static_cast<double>(surv) / static_cast<double>(std::max<uint32_t>(1u, sample_count));
+        if (col_keep < best_keep) best_keep = col_keep;
+    }
+    return best_keep;
+}
+
+// Evaluates Direct Probe vs SIP (ZoneMap RG Pruning + Bloom) + Probe on a single unified
+// latency-cost scale (ms): HBM read/write materialization bytes / est_hbm_bw + L2-miss lookup
+// amplification + kernel launches.
 UnifiedJoinSipCost EvaluateUnifiedJoinSipCostMs(const GpuHardwareCostProfile &hw,
                                                 uint64_t build_rows,
                                                 uint64_t probe_rows,
@@ -160,9 +449,10 @@ UnifiedJoinSipCost EvaluateUnifiedJoinSipCostMs(const GpuHardwareCostProfile &hw
                                                 uint32_t probe_bpr,
                                                 uint32_t num_keys,
                                                 bool sip_type_ok,
-                                                bool unfiltered_l2_inner_build) {
+                                                bool unfiltered_l2_inner_build,
+                                                double zm_rg_keep_ratio) {
     UnifiedJoinSipCost res;
-    if (build_rows == 0ULL || probe_rows == 0ULL) {
+    if (probe_rows == 0ULL || (build_rows == 0ULL && (!sip_type_ok || zm_rg_keep_ratio >= 1.0))) {
         res.direct_ms = 0.02;
         res.sip_ms = 0.04;
         res.sip_cheaper = false;
@@ -202,14 +492,26 @@ UnifiedJoinSipCost EvaluateUnifiedJoinSipCostMs(const GpuHardwareCostProfile &hw
     const bool bloom_in_l2 = (bloom_bytes <= l2_bytes);
     const double bloom_overhead_ms =
         (b_rows * 16.0 + p_rows * (bloom_in_l2 ? 4.0 : 12.0)) / hbm_bytes_per_ms + 0.002;
-    // Unfiltered L2-resident INNER builds and outer joins yield no static pruning selectivity,
-    // so SIP adds pure Bloom build+probe overhead over Direct Probe.
+    // Unfiltered L2-resident INNER builds without ZoneMap RG pruning yield no static pruning
+    // selectivity, so SIP adds pure Bloom build+probe overhead over Direct Probe.
     double est_sel = 1.0;
     if (sip_type_ok && !unfiltered_l2_inner_build) {
         est_sel = std::max(0.01, std::min(0.75, b_rows / p_rows));
     }
     res.sip_ms = build_ms + bloom_overhead_ms +
                  (p_rows * est_sel * probe_per_row_b) / hbm_bytes_per_ms + 0.035;
+
+    // Multi-RG `.tzdb` ZoneMap RG pruning (F5): skips entire non-overlapping probe row-groups
+    // BEFORE reading probe storage/HBM, costing only O(build_rows) min/max extraction.
+    if (sip_type_ok && zm_rg_keep_ratio < 1.0) {
+        const double keep = std::max(0.0, std::min(1.0, zm_rg_keep_ratio));
+        const double zm_sip_ms =
+            (build_rows == 0ULL)
+                ? 0.02
+                : (build_ms + (b_rows * 16.0) / hbm_bytes_per_ms + 0.015 +
+                   (p_rows * keep * probe_per_row_b) / hbm_bytes_per_ms + 0.035);
+        res.sip_ms = unfiltered_l2_inner_build ? zm_sip_ms : std::min(res.sip_ms, zm_sip_ms);
+    }
     res.sip_cheaper = (res.sip_ms < res.direct_ms);
     return res;
 }
@@ -570,21 +872,40 @@ void RunSelector2Recursive(ExecNode &node,
         (node.children.size() >= 2u)
             ? (build_is_left ? node.children[0].get() : node.children[1].get())
             : nullptr;
+    const ExecNode *probe_child_ptr =
+        (node.children.size() >= 2u)
+            ? (build_is_left ? node.children[1].get() : node.children[0].get())
+            : nullptr;
     const bool unfiltered_l2_inner_build =
         (node.join_type == JoinType::INNER) && IsUnfilteredBaseScanSubtree(build_child_ptr) &&
         (build_ht_bytes <= l2);
 
-    // Unified latency-cost evaluation: compare SIP Bloom + Probe vs Direct Probe on the
-    // same millisecond scale (preserving conservative safety & L2-unfiltered guards).
+    uint64_t eff_probe_rows = probe_rows;
+    double zm_rg_keep_ratio = 1.0;
+    if (forced_variant.empty() && (tier == ExecutionTier::Tier2Spec) && sip_type_ok &&
+        (unfiltered_l2_inner_build || build_rows == 0ULL)) {
+        zm_rg_keep_ratio = EstimateMultiRgTzdbZoneMapKeepRatio(
+            node, build_is_left, build_rows, build_child_ptr, probe_child_ptr, eff_probe_rows);
+    }
+
+    // Unified latency-cost evaluation: compare SIP (ZoneMap RG Pruning + Bloom) + Probe vs
+    // Direct Probe on the same millisecond scale (preserving conservative L2-unfiltered guards).
     const UnifiedJoinSipCost sip_cost = EvaluateUnifiedJoinSipCostMs(
-        hw, build_rows, probe_rows, build_bpr, probe_bpr, num_keys, sip_type_ok,
-        unfiltered_l2_inner_build);
+        hw, build_rows, eff_probe_rows, build_bpr, probe_bpr, num_keys, sip_type_ok,
+        unfiltered_l2_inner_build, zm_rg_keep_ratio);
+
+    const bool zm_rg_pruning_wins = (zm_rg_keep_ratio < 0.85) && sip_cost.sip_cheaper;
+    const bool suppress_unfiltered_l2_sip = unfiltered_l2_inner_build && !zm_rg_pruning_wins;
+
+    const bool bloom_sip_beneficial =
+        scalar_fixed_equi &&
+        !ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, eff_probe_rows, num_keys) &&
+        EvaluateSipPushdownBenefit(hw, build_rows, eff_probe_rows);
 
     const bool sip_beneficial =
         forced_variant.empty() && (tier == ExecutionTier::Tier2Spec) && sip_type_ok &&
-        !unfiltered_l2_inner_build && scalar_fixed_equi && sip_cost.sip_cheaper &&
-        !ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, probe_rows, num_keys) &&
-        EvaluateSipPushdownBenefit(hw, build_rows, probe_rows);
+        !suppress_unfiltered_l2_sip && sip_cost.sip_cheaper &&
+        (zm_rg_pruning_wins || bloom_sip_beneficial);
 
     node.phys_plan.use_sip_bloom = sip_beneficial;
     node.opt_prefer_sip_pushdown = sip_beneficial;
@@ -714,7 +1035,7 @@ void RunSelector2Recursive(ExecNode &node,
                 node.phys_plan.unified_cost_alt_strategy = "direct_probe";
             } else {
                 node.phys_plan.distribution_policy =
-                    unfiltered_l2_inner_build
+                    suppress_unfiltered_l2_sip
                         ? "sip_suppressed_unfiltered_l2"
                         : (radix_j3_preferred ? "radix_partitioned_j3" : "tier1_general");
                 node.phys_plan.unified_cost_selected_ms = sip_cost.direct_ms;
@@ -728,7 +1049,7 @@ void RunSelector2Recursive(ExecNode &node,
     // `allow_side_swap` is STRICTLY true ONLY for INNER / CROSS (NEVER SEMI/ANTI/LEFT/RIGHT/MARK).
     aqe.allow_side_swap = (node.join_type == JoinType::INNER);
     aqe.allow_runtime_sip =
-        (tier == ExecutionTier::Tier2Spec) && sip_type_ok && !unfiltered_l2_inner_build &&
+        (tier == ExecutionTier::Tier2Spec) && sip_type_ok && !suppress_unfiltered_l2_sip &&
         HasAnyEquiCondition(node) && forced_variant.empty();
     aqe.vram_trigger_bytes = std::max<uint64_t>(l2, build_ht_bytes * 2ULL);
     aqe.row_count_trigger = std::max<uint64_t>(65536ULL, build_rows * 4ULL);
