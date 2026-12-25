@@ -2,7 +2,9 @@
 // Modular resident GPU leaf multi-aggregate & Top-N subtree matcher.
 // Inspects standard DuckDB post-optimizer logical operators and fixed-width column types;
 // schema-agnostic, strict -std=c++11, pure native dependency.
-#include "executor/fragment_subtree_multi_agg_internal.hpp"
+#include "planner/subtree_multi_agg_internal.hpp"
+#include "abi/native_backend.hpp"
+#include "abi/ops_dispatch.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 
@@ -41,7 +43,9 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unordered_map>
@@ -49,6 +53,75 @@
 
 namespace duckdb {
 namespace tenzza {
+
+namespace subtree_multi_agg_detail {
+
+namespace {
+
+bool IsTruthyEnvValue(const char *raw) {
+    if (!raw || raw[0] == '\0') {
+        return false;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return true;
+    }
+    const string lowered = StringUtil::Lower(string(raw));
+    return lowered == "true" || lowered == "yes" || lowered == "on";
+}
+
+} // namespace
+
+bool SubtreeMultiAggPushdownEnabled() {
+    const char *env = std::getenv("TENZZA_GPU_SUBTREE_PUSHDOWN");
+    if (env && env[0] == '0' && env[1] == '\0') {
+        return false;
+    }
+    const char *store_env = std::getenv("TENZZA_GPU_COLUMN_STORE");
+    if (store_env && store_env[0] == '0' && store_env[1] == '\0') {
+        return false;
+    }
+    return true;
+}
+
+uint64_t SubtreeMultiAggMinRows() {
+    const char *env = std::getenv("TENZZA_GPU_SUBTREE_MIN_ROWS");
+    if (!env || env[0] == '\0' || env[0] < '0' || env[0] > '9') {
+        return 100000ULL;
+    }
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0') {
+        return 100000ULL;
+    }
+    return static_cast<uint64_t>(parsed);
+}
+
+bool SubtreeMultiAggForceCpuFallback() {
+    if (IsTruthyEnvValue(std::getenv("FORCE_CPU_FALLBACK"))) {
+        return true;
+    }
+    return IsTruthyEnvValue(std::getenv("TENZZA_GPU_SUBTREE_FORCE_CPU_FALLBACK"));
+}
+
+bool DeviceAllowsGpu0(ClientContext &context) {
+    const string dev = NormalizeTenzzaDevice(GetTenzzaDevice(context));
+    return dev == "auto" || dev == "gpu" || dev == "cuda:0" || dev == "gpu:0";
+}
+
+const TenzzaColumnStoreAPI *ResolveSubtreeGpuStore() {
+    try {
+        const auto *api = NativeEngineBackend::FastGpuColumnStoreAPI();
+        if (!api || !api->has_col || !api->upload_fixed || !HasAggResFixedMultiApi()) {
+            return nullptr;
+        }
+        return api;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+} // namespace subtree_multi_agg_detail
 
 namespace {
 
@@ -1259,7 +1332,7 @@ bool BuildSubtreeBaseSpec(ClientContext &ctx, LogicalAggregate &agg, uint64_t mi
     }
     const auto &get = cur->Cast<LogicalGet>();
     if (!get.children.empty() || !get.projected_input.empty() ||
-        get.function.name != "seq_scan" || !get.bind_data ||
+        !IsTableFunctionName(get.function, "seq_scan") || !get.bind_data ||
         get.extra_info.sample_options || !get.extra_info.file_filters.empty()) {
         return false;
     }
@@ -1370,42 +1443,6 @@ bool BuildSubtreeBaseSpec(ClientContext &ctx, LogicalAggregate &agg, uint64_t mi
     spec.table_name = dt.name;
     spec.expected_row_count = total_rows;
     return true;
-}
-
-uint64_t SubtreeKeyTransformUpperBound(const SubtreeMultiAggKeyOutput &k) {
-    switch (k.gpu_key.transform) {
-    case TENZZA_MA_KEY_COND_NE:
-    case TENZZA_MA_KEY_COND_EQ:
-    case TENZZA_MA_KEY_COND_GT:
-    case TENZZA_MA_KEY_COND_GE:
-    case TENZZA_MA_KEY_COND_LT:
-    case TENZZA_MA_KEY_COND_LE:
-        return 3ULL;
-    case TENZZA_MA_KEY_TS_HOUR:
-        return 25ULL;
-    case TENZZA_MA_KEY_TS_MINUTE:
-        return 61ULL;
-    case TENZZA_MA_KEY_DATE_DAY:
-        return 32ULL;
-    case TENZZA_MA_KEY_DATE_MONTH:
-        return 13ULL;
-    case TENZZA_MA_KEY_DATE_YEAR:
-        return 4096ULL;
-    case TENZZA_MA_KEY_IDENTITY:
-        switch (k.col_type.id()) {
-        case LogicalTypeId::TINYINT:
-        case LogicalTypeId::UTINYINT:
-            return 257ULL;
-        case LogicalTypeId::SMALLINT:
-        case LogicalTypeId::USMALLINT:
-        case LogicalTypeId::DATE:
-            return 65537ULL;
-        default:
-            return 0ULL;
-        }
-    default:
-        return 0ULL;
-    }
 }
 
 bool TzdbChunkCanMatchMultiAggFilter(const TzdbChunkDesc &cd, const TenzzaResAggFilter &f) {

@@ -6,7 +6,8 @@
 list(
   APPEND
   EXTENSION_SOURCES
-  src/executor/fragment_subtree_multi_agg_match.cpp
+  src/planner/subtree_multi_agg_match.cpp
+  src/storage/subtree_column_loader.cpp
   src/executor/subtree_multi_agg_gpu.cpp
   src/executor/subtree_multi_agg_cpu.cpp)
 

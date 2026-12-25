@@ -3,7 +3,9 @@
 // subtree_multi_agg_cpu.cpp. Schema-agnostic, strict -std=c++11.
 #pragma once
 
-#include "executor/fragment_subtree_multi_agg_internal.hpp"
+#include "executor/fragment_subtree_multi_agg.hpp"
+#include "planner/subtree_multi_agg_internal.hpp"
+#include "storage/subtree_column_loader.hpp"
 #include "tenzza_agg_api.h"
 
 #include "duckdb/common/exception.hpp"
@@ -34,6 +36,25 @@ struct SubtreeMaterializedResult {
 
     SubtreeMaterializedResult()
         : used_gpu(false), is_topn_result(false), num_rows(0), col_stride(0) {}
+};
+
+struct CpuGroupKey {
+    int64_t k0;
+    int64_t k1;
+    uint8_t null_mask;
+    CpuGroupKey() : k0(0LL), k1(0LL), null_mask(0u) {}
+    bool operator==(const CpuGroupKey &o) const {
+        return k0 == o.k0 && k1 == o.k1 && null_mask == o.null_mask;
+    }
+};
+
+struct CpuGroupKeyHash {
+    size_t operator()(const CpuGroupKey &k) const noexcept {
+        uint64_t h = static_cast<uint64_t>(k.k0) * 0x9E3779B97F4A7C15ULL;
+        h ^= (static_cast<uint64_t>(k.k1) + 0xBF58476D1CE4E5B9ULL) + (h << 6u) + (h >> 2u);
+        h ^= static_cast<uint64_t>(k.null_mask) * 0x94D049BB133111EBULL;
+        return static_cast<size_t>(h ^ (h >> 30u));
+    }
 };
 
 template <class Fn>

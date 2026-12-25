@@ -4,7 +4,7 @@
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO SC-07/SC-08 violations.
 
 #include "executor/case_enum_key.hpp"
-#include "executor/fragment_subtree_multi_agg_internal.hpp"
+#include "planner/subtree_multi_agg_internal.hpp"
 #include "executor/join_runtime_aqe.hpp"
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/ops_internal.hpp"

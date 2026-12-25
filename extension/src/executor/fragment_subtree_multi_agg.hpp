@@ -4,10 +4,7 @@
 // Schema-agnostic, strict -std=c++11, pure native dependency.
 #pragma once
 
-#include "plan/exec_ir.hpp"
-#include "plan/gpu_capability_contract.hpp"
-#include "tenzza_storage_api.h"
-#include "tenzza_agg_api.h"
+#include "planner/subtree_multi_agg_internal.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/value.hpp"

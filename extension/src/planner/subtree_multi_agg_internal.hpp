@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Internal helpers shared between fragment_subtree_multi_agg_match.cpp and
-// fragment_subtree_multi_agg_exec.cpp. Schema-agnostic, strict -std=c++11.
+// Internal helpers shared between planner/subtree_multi_agg_match.cpp and
+// executor/subtree_multi_agg_{gpu,cpu}.cpp.
+// Schema-agnostic, strict -std=c++11; ZERO executor/ includes (SC-12).
 #pragma once
 
-#include "executor/fragment_subtree_multi_agg.hpp"
+#include "plan/exec_ir.hpp"
+#include "plan/gpu_capability_contract.hpp"
+#include "storage/subtree_column_loader.hpp"
+#include "tenzza_agg_api.h"
+#include "tenzza_storage_api.h"
 
 #include "duckdb/common/types.hpp"
 
@@ -17,7 +22,7 @@ class DuckTableEntry;
 namespace tenzza {
 namespace subtree_multi_agg_detail {
 
-// Environment policy helpers:
+// Environment policy helpers (defined in planner/subtree_multi_agg_match.cpp):
 //   TENZZA_GPU_SUBTREE_PUSHDOWN, TENZZA_GPU_COLUMN_STORE,
 //   TENZZA_GPU_SUBTREE_MIN_ROWS (default 100000),
 //   TENZZA_GPU_SUBTREE_FORCE_CPU_FALLBACK, FORCE_CPU_FALLBACK.
@@ -28,10 +33,6 @@ bool DeviceAllowsGpu0(ClientContext &context);
 
 // Fast-only GPU column store resolution (libtenzza_engine.so only; never loads legacy).
 const TenzzaColumnStoreAPI *ResolveSubtreeGpuStore();
-
-// Checkpointed read-only DuckDB storage eligibility & bit-exact resident table hash.
-bool IsReadOnlyCheckpointedTableForSubtree(ClientContext &ctx, DuckTableEntry &dt);
-uint64_t ComputeSubtreeGpuTableHash(DuckTableEntry &dt);
 
 inline bool IsSupportedFixedIntegralType(LogicalTypeId id) {
     switch (id) {
@@ -53,27 +54,6 @@ inline bool IsSupportedFixedColumnType(LogicalTypeId id) {
            id == LogicalTypeId::DATE ||
            id == LogicalTypeId::TIMESTAMP ||
            id == LogicalTypeId::TIMESTAMP_TZ;
-}
-
-inline int32_t SignedUploadWidthBytes(LogicalTypeId id) {
-    switch (id) {
-    case LogicalTypeId::TINYINT: return 1;
-    case LogicalTypeId::SMALLINT:
-    case LogicalTypeId::UTINYINT: return 2; // UTINYINT widened losslessly to int16_t
-    case LogicalTypeId::INTEGER:
-    case LogicalTypeId::DATE:
-    case LogicalTypeId::USMALLINT: return 4; // USMALLINT widened losslessly to int32_t
-    case LogicalTypeId::BIGINT:
-    case LogicalTypeId::TIMESTAMP:
-    case LogicalTypeId::TIMESTAMP_TZ:
-    case LogicalTypeId::UINTEGER: return 8; // UINTEGER widened losslessly to int64_t
-    default: return 0;
-    }
-}
-
-inline bool IsResidentFixedLayout(int32_t layout) {
-    return layout == TENZZA_COL_FIXED_COMP ||
-           layout == TENZZA_COL_FIXED;
 }
 
 inline int SignedIntRank(LogicalTypeId id) {
@@ -111,6 +91,42 @@ inline bool IsLosslessWideningIntCast(LogicalTypeId src, LogicalTypeId dst) {
         return UnsignedIntRank(dst) >= usr || SignedIntRank(dst) > usr;
     }
     return false;
+}
+
+inline uint64_t SubtreeKeyTransformUpperBound(const SubtreeMultiAggKeyOutput &k) {
+    switch (k.gpu_key.transform) {
+    case TENZZA_MA_KEY_COND_NE:
+    case TENZZA_MA_KEY_COND_EQ:
+    case TENZZA_MA_KEY_COND_GT:
+    case TENZZA_MA_KEY_COND_GE:
+    case TENZZA_MA_KEY_COND_LT:
+    case TENZZA_MA_KEY_COND_LE:
+        return 3ULL;
+    case TENZZA_MA_KEY_TS_HOUR:
+        return 25ULL;
+    case TENZZA_MA_KEY_TS_MINUTE:
+        return 61ULL;
+    case TENZZA_MA_KEY_DATE_DAY:
+        return 32ULL;
+    case TENZZA_MA_KEY_DATE_MONTH:
+        return 13ULL;
+    case TENZZA_MA_KEY_DATE_YEAR:
+        return 4096ULL;
+    case TENZZA_MA_KEY_IDENTITY:
+        switch (k.col_type.id()) {
+        case LogicalTypeId::TINYINT:
+        case LogicalTypeId::UTINYINT:
+            return 257ULL;
+        case LogicalTypeId::SMALLINT:
+        case LogicalTypeId::USMALLINT:
+        case LogicalTypeId::DATE:
+            return 65537ULL;
+        default:
+            return 0ULL;
+        }
+    default:
+        return 0ULL;
+    }
 }
 
 inline void CivilFromDaysHost(int64_t z_in, int64_t &y_out, int64_t &m_out, int64_t &d_out) {
