@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-CPU architectural invariants (SC-01, SC-02, SC-04, SC-12).
+"""Pure-CPU architectural invariants (SC-01, SC-02, SC-04, SC-07, SC-08, SC-09, SC-12, SC-18c).
 
 Zero GPU imports or runtime initialization; runs purely over repository sources
 (and optionally inspects an already-built libtenzza_engine shared library via nm).
@@ -83,21 +83,30 @@ def _read_lower_cached(path: Path) -> str:
     return _read_text_cached(path).lower()
 
 
+_SAFE_PREFILTER_FLAGS = (
+    re.IGNORECASE | re.MULTILINE | re.DOTALL | re.VERBOSE | re.UNICODE | re.ASCII
+)
+_UNSAFE_INLINE_PREFILTER_FLAGS = re.LOCALE
+
+
 def _extract_required_lits(parsed) -> tuple[str, ...] | None:
-    """Conservative (zero-false-negative) lowercase literal prefilter from a regex AST."""
+    """Conservative (zero-false-negative) ASCII lowercase literal prefilter from a regex AST."""
     sre_parse = re._parser  # type: ignore[attr-defined]
     best_run = ""
     cur: list[str] = []
     branches: list[tuple[str, ...]] = []
     for op, av in parsed:
-        if op is sre_parse.LITERAL:
+        if op is sre_parse.LITERAL and av < 128:
             cur.append(chr(av).lower())
             continue
         if len(cur) > len(best_run):
             best_run = "".join(cur)
         cur = []
         if op is sre_parse.SUBPATTERN:
-            sub = _extract_required_lits(av[3])
+            _, add_flags, _, subpattern = av
+            if add_flags & _UNSAFE_INLINE_PREFILTER_FLAGS:
+                continue
+            sub = _extract_required_lits(subpattern)
             if sub is not None:
                 if len(sub) == 1 and len(sub[0]) > len(best_run):
                     best_run = sub[0]
@@ -132,9 +141,13 @@ def _compiled_anti_hack_prefilters():
     out = []
     for rule in anti_hack.CONTENT_RULES:
         lits = None
-        if sre_parse is not None:
+        flags = rule.pattern.flags
+        if sre_parse is not None and not (flags & ~_SAFE_PREFILTER_FLAGS):
             try:
-                lits = _extract_required_lits(sre_parse.parse(rule.pattern.pattern))
+                parsed = sre_parse.parse(rule.pattern.pattern, flags)
+                candidate = _extract_required_lits(parsed)
+                if candidate is not None and all(lit.isascii() for lit in candidate):
+                    lits = candidate
             except Exception:
                 lits = None
         out.append((rule, lits))
@@ -148,14 +161,17 @@ def _scan_anti_hack_rules(path: Path, root: Path, content_rules, path_rules) -> 
         if rule.pattern.search(rel_posix):
             violations.append(f"{rel_posix}:0: [{rule.name}] {rel_posix}")
     file_text = _read_text_cached(path)
-    file_lower = _read_lower_cached(path)
     prefilters = _compiled_anti_hack_prefilters()
     if len(prefilters) != len(content_rules):
         prefilters = tuple((r, None) for r in content_rules)
+    file_lower: str | None = None
     lines: list[str] | None = None
     for rule, lits in prefilters:
-        if lits is not None and not any(lit in file_lower for lit in lits):
-            continue
+        if lits is not None:
+            if file_lower is None:
+                file_lower = _read_lower_cached(path)
+            if not any(lit in file_lower for lit in lits):
+                continue
         pat = rule.pattern
         if "^" not in pat.pattern and "$" not in pat.pattern and pat.search(file_text) is None:
             continue
@@ -551,17 +567,8 @@ def test_vnative_seg_allowlist_sc04() -> None:
 # ---------------------------------------------------------------------------
 
 _PLAN_FORBIDDEN_INCLUDE_RE = re.compile(
-    r'^\s*#\s*include\s+[<"]((?:\.\./)*(?:executor|optimizer|planner)/[^>"]+)[>"]',
+    r'^\s*#\s*include\s+[<"](?!duckdb/)((?:[^>"]*/)?(?:executor|optimizer|planner)/[^>"]+)[>"]',
     re.M,
-)
-# Temporary Phase-1 leaf allowlist for S-3C gpu_capability_contract.hpp;
-# deleted in S-4A1a/S-4A2b when those 3 leaves move to common/ or plan/.
-_PLAN_PHASE1_ALLOWED_PLANNER_LEAVES: frozenset[str] = frozenset(
-    {
-        "planner/func_alias_canonical.hpp",
-        "planner/column_type.hpp",
-        "planner/expr_cast_policy.hpp",
-    }
 )
 _COMMON_FORBIDDEN_INCLUDE_RE = re.compile(
     r'^\s*#\s*include\s+[<"](?:\.\./)*(?:ops|expr|string|storage|metal)/',
@@ -583,15 +590,13 @@ def test_plan_and_common_include_dag_sc12() -> None:
     violations: list[str] = []
 
     plan_dir = REPO_ROOT / "extension" / "src" / "plan"
-    if plan_dir.is_dir():
-        for path in _iter_source_files(plan_dir, frozenset({".hpp", ".h", ".cpp"})):
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            cleaned = _read_cleaned_cached(path)
-            for match in _PLAN_FORBIDDEN_INCLUDE_RE.finditer(cleaned):
-                if match.group(1) in _PLAN_PHASE1_ALLOWED_PLANNER_LEAVES:
-                    continue
-                lineno = _line_number(cleaned, match.start())
-                violations.append(f"{rel}:{lineno}: {match.group(0).strip()}")
+    assert plan_dir.is_dir(), "extension/src/plan directory is missing"
+    for path in _iter_source_files(plan_dir, frozenset({".hpp", ".h", ".cpp"})):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        cleaned = _read_cleaned_cached(path)
+        for match in _PLAN_FORBIDDEN_INCLUDE_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, match.start())
+            violations.append(f"{rel}:{lineno}: {match.group(0).strip()}")
 
     common_dir = ENGINE_DIR / "common"
     if common_dir.is_dir():
@@ -747,4 +752,282 @@ def test_engine_common_and_metal_anti_hack_sc12() -> None:
     assert not violations, (
         f"Anti-hack violation(s) in engine/common ({scanned_counts.get('common', 0)} files) / "
         f"engine/metal ({scanned_counts.get('metal', 0)} files):\n" + "\n".join(violations)
+    )
+# ---------------------------------------------------------------------------
+# SC-12: Explicit executor/ -> optimizer/ Zero-Include DAG Gate
+# ---------------------------------------------------------------------------
+
+_EXECUTOR_OPTIMIZER_INCLUDE_RE = re.compile(
+    r'^\s*#\s*include\s+[<"](?:[^>"]*/)?optimizer/',
+    re.M,
+)
+
+
+def test_zero_executor_includes_of_optimizer_sc12() -> None:
+    """Lock 0 includes of optimizer/ inside extension/src/executor/** (SC-12)."""
+    exec_dir = REPO_ROOT / "extension" / "src" / "executor"
+    assert exec_dir.is_dir(), "extension/src/executor directory is missing"
+    violations: list[str] = []
+    for path in _iter_source_files(exec_dir, frozenset({".hpp", ".h", ".cpp", ".cc"})):
+        raw = _read_text_cached(path)
+        if "optimizer/" not in raw:
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        cleaned = _read_cleaned_cached(path)
+        for match in _EXECUTOR_OPTIMIZER_INCLUDE_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, match.start())
+            violations.append(f"{rel}:{lineno}: {match.group(0).strip()}")
+    assert not violations, (
+        "extension/src/executor/** must have 0 includes of optimizer/ (SC-12):\n"
+        + "\n".join(violations)
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-07: Single-Point Disable-Specializations Policy Containment
+# ---------------------------------------------------------------------------
+
+_SC07_POLICY_RE = re.compile(
+    r"(?:disable_specializations"
+    r"|Is[A-Za-z0-9_]*SpecializationsDisabled[A-Za-z0-9_]*"
+    r"|IsNativeDisableSpecializationsThreadActive"
+    r"|TENZZA_DISABLE_SPECIALIZATIONS)",
+    re.I,
+)
+_SC07_EXEMPT_EXPR_FLAG_RE = re.compile(r"\bTENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS\b")
+_SC07_EXEMPT_OPTION_REG_RE = re.compile(
+    r'AddExtensionOption\s*\(\s*"tenzza_disable_specializations"',
+    re.DOTALL,
+)
+_SC07_EXEMPT_FILES = frozenset(
+    {
+        "extension/src/abi/primitives_loader.cpp",
+        "extension/src/abi/primitives_loader.hpp",
+    }
+)
+_SC07_FORBIDDEN_PREFIXES = (
+    "extension/src/executor/operators/",
+    "extension/src/planner/",
+    "extension/src/optimizer/logical/",
+    "extension/src/storage/",
+    "extension/src/plan/",
+)
+_SC07_FORBIDDEN_FILES = frozenset(
+    {
+        "extension/src/abi/ops_dispatch.cpp",
+        "extension/src/abi/ops_dispatch.hpp",
+    }
+)
+_SC07_MAX_NON_EXEMPT_HITS = 15
+
+
+def test_disable_specializations_containment_sc07() -> None:
+    """Enforce SC-07: <15 non-exempt policy hits across extension/src/** and 0 in forbidden layers."""
+    ext_src = REPO_ROOT / "extension" / "src"
+    assert ext_src.is_dir(), "extension/src directory is missing"
+
+    non_exempt_hits: list[str] = []
+    forbidden_hits: list[str] = []
+    for path in _iter_source_files(ext_src, frozenset({".cpp", ".hpp", ".h", ".cc"})):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in _SC07_EXEMPT_FILES:
+            continue
+        low = _read_lower_cached(path)
+        if "specializations" not in low:
+            continue
+        cleaned = _read_cleaned_cached(path)
+        scrubbed = _SC07_EXEMPT_EXPR_FLAG_RE.sub("", cleaned)
+        if rel == "extension/src/tenzza_extension.cpp":
+            scrubbed = _SC07_EXEMPT_OPTION_REG_RE.sub('AddExtensionOption("")', scrubbed)
+        in_forbidden = rel in _SC07_FORBIDDEN_FILES or rel.startswith(_SC07_FORBIDDEN_PREFIXES)
+        for match in _SC07_POLICY_RE.finditer(scrubbed):
+            lineno = _line_number(scrubbed, match.start())
+            entry = f"{rel}:{lineno}: {match.group(0)}"
+            non_exempt_hits.append(entry)
+            if in_forbidden:
+                forbidden_hits.append(entry)
+
+    assert not forbidden_hits, (
+        "SC-07 violation: disable_specializations policy query/branch in forbidden layer:\n"
+        + "\n".join(forbidden_hits)
+    )
+    assert len(non_exempt_hits) >= 1, (
+        "SC-07 sanity check: expected canonical policy definition hits in extension/src/common/config_flags.hpp"
+    )
+    assert len(non_exempt_hits) < _SC07_MAX_NON_EXEMPT_HITS, (
+        f"SC-07 violation: {len(non_exempt_hits)} non-exempt policy hits "
+        f"(limit < {_SC07_MAX_NON_EXEMPT_HITS}):\n" + "\n".join(non_exempt_hits)
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-08: Canonical Function-Name Routing (Zero Ad-Hoc Lower/CIEquals)
+# ---------------------------------------------------------------------------
+
+_SC08_RAW_FUNC_NAME_RE = re.compile(
+    r"\bStringUtil::(?:Lower|CIEquals)\s*\([^;{}]*(?:\.|->)function\.name\b",
+    re.DOTALL,
+)
+_SC08_ALLOWED_FILES = frozenset(
+    {
+        "extension/src/plan/func_alias_canonical.hpp",
+        "extension/src/plan/plan_json_serializer.cpp",
+    }
+)
+
+
+def test_canonical_function_name_routing_sc08() -> None:
+    """Enforce SC-08: 0 uncanonicalized StringUtil::Lower/CIEquals(.*.function.name) outside plan/."""
+    ext_src = REPO_ROOT / "extension" / "src"
+    violations: list[str] = []
+    for path in _iter_source_files(ext_src, frozenset({".cpp", ".hpp", ".h", ".cc"})):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in _SC08_ALLOWED_FILES:
+            continue
+        raw = _read_text_cached(path)
+        if "function.name" not in raw:
+            continue
+        cleaned = _read_cleaned_cached(path)
+        for match in _SC08_RAW_FUNC_NAME_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, match.start())
+            snippet = " ".join(match.group(0).split())[:120]
+            violations.append(f"{rel}:{lineno}: {snippet}")
+    assert not violations, (
+        "SC-08 violation: uncanonicalized function.name comparison found outside "
+        f"{sorted(_SC08_ALLOWED_FILES)}:\n" + "\n".join(violations)
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-09: Dual LOC & Per-File Size Budgets
+# ---------------------------------------------------------------------------
+
+_SC09_MAX_EXECUTOR_LOC = 55_000
+_SC09_MAX_COMBINED_5DIR_LOC = 141_000
+_SC09_MAX_EXT_FILE_LOC = 2_500
+_SC09_MAX_ENGINE_COMMON_FILE_LOC = 1_500
+_SC09_FIVE_DIRS = ("common", "plan", "optimizer", "planner", "executor")
+
+
+def test_loc_and_file_size_budgets_sc09() -> None:
+    """Enforce SC-09 dual LOC ceilings and per-file LOC caps across extension/src and engine/common."""
+    ext_src = REPO_ROOT / "extension" / "src"
+    assert ext_src.is_dir(), "extension/src directory is missing"
+    common_dir = ENGINE_DIR / "common"
+    assert common_dir.is_dir(), "engine/common directory is missing"
+    cpp_exts = frozenset({".cpp", ".cc", ".hpp", ".h"})
+
+    executor_loc = 0
+    combined_loc = 0
+    ext_oversized: list[str] = []
+
+    for path in _iter_source_files(ext_src, cpp_exts):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        loc = len(_read_text_cached(path).splitlines())
+        if loc > _SC09_MAX_EXT_FILE_LOC:
+            ext_oversized.append(f"{rel}: {loc} LOC (> {_SC09_MAX_EXT_FILE_LOC})")
+        parts = path.relative_to(ext_src).parts
+        if parts:
+            top = parts[0]
+            if top == "executor":
+                executor_loc += loc
+            if top in _SC09_FIVE_DIRS:
+                combined_loc += loc
+
+    common_oversized: list[str] = []
+    for path in _iter_source_files(common_dir, cpp_exts):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        loc = len(_read_text_cached(path).splitlines())
+        if loc > _SC09_MAX_ENGINE_COMMON_FILE_LOC:
+            common_oversized.append(f"{rel}: {loc} LOC (> {_SC09_MAX_ENGINE_COMMON_FILE_LOC})")
+
+    assert executor_loc <= _SC09_MAX_EXECUTOR_LOC, (
+        f"SC-09 violation: extension/src/executor/** LOC = {executor_loc} > {_SC09_MAX_EXECUTOR_LOC}"
+    )
+    assert combined_loc <= _SC09_MAX_COMBINED_5DIR_LOC, (
+        f"SC-09 violation: combined extension/src/{{common,plan,optimizer,planner,executor}}/** "
+        f"LOC = {combined_loc} > {_SC09_MAX_COMBINED_5DIR_LOC}"
+    )
+    assert not ext_oversized, (
+        f"SC-09 violation: extension/src/** files exceeding {_SC09_MAX_EXT_FILE_LOC} LOC:\n"
+        + "\n".join(ext_oversized)
+    )
+    assert not common_oversized, (
+        f"SC-09 violation: engine/common/** files exceeding {_SC09_MAX_ENGINE_COMMON_FILE_LOC} LOC:\n"
+        + "\n".join(common_oversized)
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-18c: Pipeline Concurrency & Default Stream-0 Sync Hygiene
+# ---------------------------------------------------------------------------
+
+_SC18C_DEFAULT_STREAM_SYNC_RE = re.compile(
+    r"\b(?:(?:hip|cuda)(?:StreamSynchronize\s*\(\s*(?:0|nullptr|NULL)\s*\)|DeviceSynchronize\s*\(\s*\))"
+    r"|(?:tenzza_)?device_sync\s*\()"
+)
+_SC18C_THREAD_LOCAL_RE = re.compile(r"\bthread_local\b")
+
+
+def test_pipeline_concurrency_and_stream0_sync_hygiene_sc18c() -> None:
+    """Enforce SC-18c: 0 stream-0/device syncs in pipeline/aqe/operators & engine/pipeline, and 0 thread_local statics."""
+    exec_dir = REPO_ROOT / "extension" / "src" / "executor"
+    suffixes = frozenset({".cpp", ".cc", ".hpp", ".h"})
+
+    exec_targets: list[Path] = []
+    for stem in ("pipeline_executor", "aqe_runtime"):
+        matched = sorted(
+            p for p in exec_dir.glob(f"{stem}.*") if p.is_file() and p.suffix in suffixes
+        )
+        assert matched, f"SC-18c expected files matching {exec_dir / (stem + '.*')}"
+        exec_targets.extend(matched)
+    ops_dir = exec_dir / "operators"
+    assert ops_dir.is_dir(), "extension/src/executor/operators directory is missing"
+    op_files = list(_iter_source_files(ops_dir, suffixes))
+    assert op_files, "No source files found under extension/src/executor/operators/**"
+    exec_targets.extend(op_files)
+
+    engine_pipe_dir = ENGINE_DIR / "pipeline"
+    assert engine_pipe_dir.is_dir(), "engine/pipeline directory is missing"
+    engine_pipe_files = list(
+        _iter_source_files(engine_pipe_dir, frozenset({".cpp", ".cc", ".hpp", ".h", ".hip", ".cu"}))
+    )
+    assert engine_pipe_files, "No source files found under engine/pipeline/**"
+
+    sync_violations: list[str] = []
+    tl_violations: list[str] = []
+    for path in exec_targets:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        raw = _read_text_cached(path)
+        has_sync_hint = ("Synchronize" in raw) or ("device_sync" in raw)
+        has_tl_hint = "thread_local" in raw
+        if not has_sync_hint and not has_tl_hint:
+            continue
+        cleaned = _read_cleaned_cached(path)
+        if has_sync_hint:
+            for match in _SC18C_DEFAULT_STREAM_SYNC_RE.finditer(cleaned):
+                lineno = _line_number(cleaned, match.start())
+                sync_violations.append(f"{rel}:{lineno}: {match.group(0)}")
+        if has_tl_hint:
+            for match in _SC18C_THREAD_LOCAL_RE.finditer(cleaned):
+                lineno = _line_number(cleaned, match.start())
+                tl_violations.append(f"{rel}:{lineno}: thread_local")
+
+    for path in engine_pipe_files:
+        raw = _read_text_cached(path)
+        if ("Synchronize" not in raw) and ("device_sync" not in raw):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        cleaned = _read_cleaned_cached(path)
+        for match in _SC18C_DEFAULT_STREAM_SYNC_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, match.start())
+            sync_violations.append(f"{rel}:{lineno}: {match.group(0)}")
+
+    assert not sync_violations, (
+        "SC-18c violation: default-stream-0 / whole-device sync in pipeline/aqe/operators or engine/pipeline:\n"
+        + "\n".join(sync_violations)
+    )
+    assert not tl_violations, (
+        "SC-18c violation: thread_local mutable static in pipeline/aqe/operators:\n"
+        + "\n".join(tl_violations)
     )

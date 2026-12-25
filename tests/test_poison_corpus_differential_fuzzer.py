@@ -40,9 +40,13 @@ def _detect_gpu_device() -> str | None:
     if raw == "cpu":
         return None
     if raw:
-        m = re.fullmatch(r"(?:cuda|gpu|rocm|hip):(\d+)", raw)
+        m = re.fullmatch(r"(?:cuda|gpu|rocm|hip|metal):(\d+)", raw)
         if m:
-            return f"cuda:{m.group(1)}" if raw.startswith("cuda:") else f"gpu:{m.group(1)}"
+            if raw.startswith("cuda:"):
+                return f"cuda:{m.group(1)}"
+            if raw.startswith("metal:"):
+                return f"metal:{m.group(1)}"
+            return f"gpu:{m.group(1)}"
     from tenzza._probe import detect_gpu_device
 
     return detect_gpu_device()
@@ -51,7 +55,7 @@ def _detect_gpu_device() -> str | None:
 _GPU_DEVICE = _detect_gpu_device()
 pytestmark = pytest.mark.skipif(
     _GPU_DEVICE is None,
-    reason="Poison-corpus differential fuzzer requires a CUDA or ROCm/HIP GPU",
+    reason="Poison-corpus differential fuzzer requires a CUDA, ROCm/HIP, or Metal GPU",
 )
 
 _CPU_CACHE: dict[tuple[str, str, str], list[tuple[Any, ...]]] = {}
@@ -159,10 +163,23 @@ def _cpu_error_cached(ref_db: Path, sql: str, timezone: str = "UTC") -> tuple[ty
     return _CPU_ERR_CACHE[key]
 
 
+_ALLOWED_MASKED_HOST_QUERIES: frozenset[str] = frozenset(
+    {
+        "try_general_failing_leaf_isolation",
+    }
+)
+
+
 def _run_gpu_batch(
     ref_db: Path, gpu_db: Path, queries: list[tuple[str, str]], *, disable_spec: bool,
     layout_tag: str, monkeypatch: pytest.MonkeyPatch, timezone: str = "UTC", require_zero_hsr: bool = True,
 ) -> None:
+    if not require_zero_hsr:
+        disallowed = [name for name, _ in queries if name not in _ALLOWED_MASKED_HOST_QUERIES]
+        assert not disallowed, (
+            f"[{layout_tag}] SC-03 violation: require_zero_hsr=False is strictly gated to "
+            f"_ALLOWED_MASKED_HOST_QUERIES={sorted(_ALLOWED_MASKED_HOST_QUERIES)}, got {disallowed}"
+        )
     expected_map = {name: _cpu_query_cached(ref_db, sql, timezone) for name, sql in queries}
     if disable_spec:
         monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
@@ -1668,7 +1685,7 @@ for job in jobs:
     finally:
         con.close()
 
-so = next(c for c in (root / "build/engine/libtenzza_engine.so", root / "engine/build/libtenzza_engine.so", root / "build/libtenzza_engine.so") if c.exists())
+so = next(c for d in (root / "build/engine", root / "engine/build", root / "build") for lib_name in ("libtenzza_engine.so", "libtenzza_engine.dylib") for c in (d / lib_name,) if c.exists())
 lib = ct.CDLL(str(so))
 lib.tenzza_expr_jit_stats.argtypes = [ct.POINTER(_JitStats)]
 lib.tenzza_expr_jit_stats.restype = ct.c_int32

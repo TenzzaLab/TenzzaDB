@@ -50,9 +50,9 @@ help:
 		'  make build-release-fatbin Build multi-SM/multi-GFX release fatbin libtenzza_engine.so (engine/build-fatbin/).' \
 		'  make build-server        Build minimal C++ HTTP/1.1 server (engine/server/build/tenzza_server).' \
 		'  make verify-packaging    Verify portable $$ORIGIN RPATH, zero heavy DT_NEEDED, and >=100 tenzza_* exports.' \
-		'  make lint                Run anti-hack, ROCm portability, code hygiene, and TileLang codegen sync guards.' \
+		'  make lint                Run anti-hack, ROCm portability, code hygiene, TileLang sync, and static arch invariants.' \
 		'                           Options: REQUIRE_CODEGEN=1 CODEGEN_PYTHON=.venv-codegen/bin/python' \
-		'  make verify-quick        Tier 1 (~1-2m): core tests/, smoke differential, plan_fuzz, and variants.' \
+		'  make verify-quick        Tier 1 (~1-2m): core tests/ + runtime arch invariants, smoke differential, plan_fuzz, variants.' \
 		'  make verify-full         Tier 2 (~10m): extension ctest, tests/, full 6-profile differential, plan_fuzz,' \
 		'                           variants, chaos, generalization, and TPC-H workloads.' \
 		'  make verify-nightly      Tier 3 (~30-45m): verify-full + SQLGlot mutations, guided fuzz, 3-way cover, ddmin.' \
@@ -115,6 +115,7 @@ lint:
 		echo "$(PYTHON) scripts/ci/check_tilelang_codegen.py"; \
 		$(PYTHON) scripts/ci/check_tilelang_codegen.py; \
 	fi
+	PYTHONPATH=python:. $(PYTHON) -m pytest -q tests/test_arch_invariants.py
 
 verify-differential:
 	@dest="$(SQL_OUT)"; test -n "$$dest" || dest=$$(mktemp -d -t tenzza-sql-report.XXXXXXXX); \
@@ -122,7 +123,11 @@ verify-differential:
 	$(PYTHON) -m verification.differential $(SQL_ARGS) --out "$$dest"
 
 verify-quick:
-	$(PYTHON) -m pytest -q $(PYTEST_QUICK_TESTS)
+	PYTHONPATH=python:. $(PYTHON) -m pytest -q $(PYTEST_QUICK_TESTS)
+	@case " $(PYTEST_QUICK_TESTS) " in \
+		*" tests/ "*|*" tests "*|*" tests/test_arch_runtime_invariants.py "*) ;; \
+		*) PYTHONPATH=python:. $(PYTHON) -m pytest -q tests/test_arch_runtime_invariants.py ;; \
+	esac
 	$(MAKE) verify-differential SQL_ARGS="--device $(SQL_DEVICE) --suite smoke --profiles uniform,nulls --rows 257 --seeds 71747 --rounds 8"
 	$(PYTHON) -m verification.plan_fuzz.plan_fuzzer --device $(SQL_DEVICE) --seed 71747 --rows 2048 --queries 8
 	$(PYTHON) -m pytest -q verification/variants/

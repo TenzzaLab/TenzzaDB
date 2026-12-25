@@ -78,6 +78,13 @@ def _assert_multiset_parity(
                 assert va == vb, f"[{label}] value mismatch at row {idx}: {ra} vs {rb}"
 
 
+def _warmup_gpu_clocks(con: Any, warmup_sql: str, passes: int = 3) -> None:
+    """Ramp GPU clocks (WSL2 WDDM P8 -> P0) before timing No-Cliff comparisons."""
+    con.execute("SET tenzza_disable_specializations = false")
+    for _ in range(passes):
+        con.execute(warmup_sql).fetchall()
+
+
 def _time_hot_ms(con: Any, sql: str, runs: int = 3) -> tuple[list[tuple[Any, ...]], float, dict[str, Any]]:
     # Warm pass + measured hot passes (min reduces scheduling jitter).
     rows = con.execute(sql).fetchall()
@@ -90,6 +97,51 @@ def _time_hot_ms(con: Any, sql: str, runs: int = 3) -> tuple[list[tuple[Any, ...
             best_ms = dt_ms
     st = read_status(con)
     return rows, best_ms, st
+
+
+def _time_interleaved_ds0_ds1(
+    con: Any,
+    sql: str,
+    runs: int = 3,
+) -> tuple[
+    list[tuple[Any, ...]],
+    float,
+    dict[str, Any],
+    list[tuple[Any, ...]],
+    float,
+    dict[str, Any],
+]:
+    """Warm both modes then interleave DS=0 / DS=1 hot passes to cancel WDDM clock/thermal drift."""
+    con.execute("SET tenzza_disable_specializations = false")
+    r0 = con.execute(sql).fetchall()
+    st0 = read_status(con)
+
+    con.execute("SET tenzza_disable_specializations = true")
+    r1 = con.execute(sql).fetchall()
+    st1 = read_status(con)
+
+    best0 = float("inf")
+    best1 = float("inf")
+    for idx in range(runs):
+        order = (False, True) if (idx % 2 == 0) else (True, False)
+        for disable_spec in order:
+            con.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            t0 = time.perf_counter()
+            rows = con.execute(sql).fetchall()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            if disable_spec:
+                r1 = rows
+                st1 = read_status(con)
+                if dt_ms < best1:
+                    best1 = dt_ms
+            else:
+                r0 = rows
+                st0 = read_status(con)
+                if dt_ms < best0:
+                    best0 = dt_ms
+    return r0, best0, st0, r1, best1, st1
 
 
 def _assert_no_cliff(ds0_ms: float, ds1_ms: float, *, label: str) -> None:
@@ -355,15 +407,16 @@ def test_multi_shape_distribution_no_cliff_guard(tmp_path: Path) -> None:
         str(db_path), mode="gpu", device=dev, require_native=True, read_only=True
     )
     try:
+        _warmup_gpu_clocks(
+            gpu_con,
+            "SELECT COUNT(*), SUM(val) FROM fact_m",
+            passes=3,
+        )
         for label, sql in queries:
             ref = refs[label]
 
-            gpu_con.execute("SET tenzza_disable_specializations = false")
-            r0, ms0, st0 = _time_hot_ms(gpu_con, sql, runs=3)
+            r0, ms0, st0, r1, ms1, st1 = _time_interleaved_ds0_ds1(gpu_con, sql, runs=3)
             assert int(st0["cpu_fallback_executions"]) == 0, f"[{label}] DS=0 CPU fallback"
-
-            gpu_con.execute("SET tenzza_disable_specializations = true")
-            r1, ms1, st1 = _time_hot_ms(gpu_con, sql, runs=3)
             assert int(st1["cpu_fallback_executions"]) == 0, f"[{label}] DS=1 CPU fallback"
 
             _assert_multiset_parity(r0, ref, label=f"{label}_ds0")

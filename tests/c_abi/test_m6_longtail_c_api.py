@@ -266,12 +266,15 @@ def test_json_rejects_pointer_and_noncanonical_float_at_c_abi(gpu):
 
 
 def test_fixed_offsets_and_unknown_zone(gpu):
-    for name, minutes in [("+05:45", 345), ("-03:30", -210), ("UTC", 0)]:
+    # IANA fixed-offset zones (POSIX sign inversion: Etc/GMT+5 = UTC-5, Etc/GMT-5 = UTC+5).
+    for name, minutes in [("UTC", 0), ("Etc/GMT+5", -300), ("Etc/GMT-5", 300)]:
         delta = minutes * 60_000_000
         local = gpu.zone([-1, None, 1], 0, name)
         assert local == [delta - 1, None, delta + 1]
         assert gpu.zone(local, 1, name) == [-1, None, 1]
-    gpu.zone([0], 0, "Unknown/Nowhere", status=UNSUPPORTED)
+    # DuckDB 1.3.0 rejects raw numeric fixed-offset strings and unknown IANA zones.
+    for bad in ("+05:45", "-03:30", "Unknown/Nowhere"):
+        gpu.zone([0], 0, bad, status=UNSUPPORTED)
 
 
 def test_distance_nulls_zero_norm_and_invalid_dimension(gpu):

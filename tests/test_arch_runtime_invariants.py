@@ -28,7 +28,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import statistics
 import sys
+import time
 from typing import Any
 import uuid
 
@@ -63,7 +65,7 @@ def _detect_gpu_device() -> str | None:
 _GPU_DEVICE = _detect_gpu_device()
 pytestmark = pytest.mark.skipif(
     _GPU_DEVICE is None,
-    reason="Runtime architectural invariants suite requires a CUDA or ROCm/HIP GPU",
+    reason="Runtime architectural invariants suite requires a CUDA, ROCm/HIP, or Metal GPU",
 )
 
 
@@ -758,13 +760,17 @@ def test_logical_optimizer_verify_plan_invariants_sql_parity_sc17(
 
 
 def _find_engine_lib_path() -> Path:
-    candidates = (
-        PROJECT_ROOT / "engine/build/libtenzza_engine.so",
-        PROJECT_ROOT / "build/engine/libtenzza_engine.so",
-        PROJECT_ROOT / "build/libtenzza_engine.so",
+    candidates = tuple(
+        d / name
+        for d in (
+            PROJECT_ROOT / "engine/build",
+            PROJECT_ROOT / "build/engine",
+            PROJECT_ROOT / "build",
+        )
+        for name in ("libtenzza_engine.so", "libtenzza_engine.dylib")
     )
     so_path = next((c for c in candidates if c.exists()), None)
-    assert so_path is not None, f"Could not locate libtenzza_engine.so under {PROJECT_ROOT}"
+    assert so_path is not None, f"Could not locate libtenzza_engine.{{so,dylib}} under {PROJECT_ROOT}"
     return so_path
 
 
@@ -1198,5 +1204,518 @@ def test_linear_scan_filter_proj_aqe_overflow_retry_no_data_loss() -> None:
         assert rows[0] == (0, 8192) and rows[-1] == (n_rows - 1, 8192), f"Endpoints mismatch: {rows[0]}, {rows[-1]}"
         assert sum(r[1] for r in rows) == n_rows * 8192
         assert tenzza.status(con)["selected_engine"] == "tenzza"
+    finally:
+        con.close()
+# ---------------------------------------------------------------------------
+# Slice S-5C: Permanent v2 Runtime Architectural Invariants (U1-U4) &
+# Wave 4 Initial 5-Distribution No-Cliff Matrix
+# ---------------------------------------------------------------------------
+
+
+def test_sc07_prepared_statement_bidirectional_rebind(
+    arch_runtime_db: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Journey U1 (SC-07): PREPARE -> EXECUTE (Tier2Spec) -> DS=1 (Tier1Base) -> DS=0 (Tier2Spec)."""
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    device = _GPU_DEVICE
+    assert device is not None
+    fc_src = arch_runtime_db["fc_src"]
+    fc_view = arch_runtime_db["fc_view"]
+
+    sql = (
+        "SELECT grp, COUNT(*)::BIGINT AS cnt, SUM(val * 3 + id)::BIGINT AS s_val "
+        "FROM fc_tbl WHERE val >= 100 GROUP BY grp ORDER BY grp"
+    )
+    oracle = duckdb.connect(str(fc_src), read_only=True, config={"threads": "2"})
+    try:
+        expected = oracle.execute(sql).fetchall()
+    finally:
+        oracle.close()
+
+    con = tenzza.connect(
+        str(fc_view), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET tenzza_disable_specializations = false")
+        con.execute(f"PREPARE q_sc07_rebind AS {sql}")
+
+        # 1. Default Tier2Spec execution
+        rows_t2_a = con.execute("EXECUTE q_sc07_rebind").fetchall()
+        st_a = tenzza.status(con)
+        prof_a = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st_a.get("selected_engine") == "tenzza", st_a
+        assert int(st_a.get("cpu_fallback_executions", 0)) == 0, st_a
+        assert prof_a.get("execution_tier") == "Tier2Spec", prof_a
+        _assert_rows_equal(rows_t2_a, expected, "U1_rebind_Tier2Spec_initial")
+
+        # 2. Switch to DS=1 -> prepared plan MUST rebind to Tier1Base with bit-exact parity
+        con.execute("SET tenzza_disable_specializations = true")
+        rows_t1 = con.execute("EXECUTE q_sc07_rebind").fetchall()
+        st_b = tenzza.status(con)
+        prof_b = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st_b.get("selected_engine") == "tenzza", st_b
+        assert int(st_b.get("cpu_fallback_executions", 0)) == 0, st_b
+        assert prof_b.get("execution_tier") == "Tier1Base", prof_b
+        _assert_rows_equal(rows_t1, expected, "U1_rebind_Tier1Base")
+
+        # 3. Switch back to DS=0 -> prepared plan MUST rebind back to Tier2Spec with bit-exact parity
+        con.execute("SET tenzza_disable_specializations = false")
+        rows_t2_b = con.execute("EXECUTE q_sc07_rebind").fetchall()
+        st_c = tenzza.status(con)
+        prof_c = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert st_c.get("selected_engine") == "tenzza", st_c
+        assert int(st_c.get("cpu_fallback_executions", 0)) == 0, st_c
+        assert prof_c.get("execution_tier") == "Tier2Spec", prof_c
+        _assert_rows_equal(rows_t2_b, expected, "U1_rebind_Tier2Spec_restored")
+    finally:
+        con.close()
+
+
+def test_sc07_ds1_clean_subprocess_zero_jit_zero_eviction(
+    arch_runtime_db: dict[str, Path],
+) -> None:
+    """Journey U1 (SC-07): Clean subprocess under TENZZA_DISABLE_SPECIALIZATIONS=1 has 0 JIT, 0 eviction, 0 fallback, 0 HSR."""
+    device = _GPU_DEVICE
+    assert device is not None
+    main_db = arch_runtime_db["main"]
+    fc_view = arch_runtime_db["fc_view"]
+
+    code = f"""
+import ctypes as ct
+import json
+from pathlib import Path
+import re
+import tenzza
+
+root = Path({str(PROJECT_ROOT)!r})
+lib_path = next(
+    d / name
+    for d in (root / "build/engine", root / "engine/build", root / "build")
+    for name in ("libtenzza_engine.so", "libtenzza_engine.dylib")
+    if (d / name).exists()
+)
+
+class _JitStats(ct.Structure):
+    _fields_ = [
+        ("cache_hits", ct.c_uint64),
+        ("cache_misses", ct.c_uint64),
+        ("async_enqueued", ct.c_uint64),
+        ("compile_succeeded", ct.c_uint64),
+        ("compile_failed", ct.c_uint64),
+        ("evictions", ct.c_uint64),
+        ("resident_modules", ct.c_uint32),
+        ("rtc_available", ct.c_uint32),
+        ("total_compile_us", ct.c_uint64),
+    ]
+
+checks = [
+    ({str(fc_view)!r}, [
+        ("fc_agg", "SELECT grp, COUNT(*)::BIGINT, SUM(val * 3 + id)::BIGINT FROM fc_tbl WHERE val > 50 GROUP BY grp ORDER BY grp"),
+        ("fc_topn", "SELECT id, val FROM fc_tbl WHERE grp < 16 ORDER BY val DESC, id ASC LIMIT 32"),
+    ]),
+    ({str(main_db)!r}, [
+        ("main_str_expr", "SELECT id, len(a), lower(b), split_part(csv_s, ',', 2), (iv * 3 + 7) FROM t WHERE iv >= -10 ORDER BY id"),
+    ]),
+]
+
+for db_path, queries in checks:
+    con = tenzza.connect(db_path, mode="gpu", device={device!r}, require_native=True, read_only=True, cpu_threads=2)
+    try:
+        ev0 = int(tenzza.storage_stats(con).get("eviction_count", 0))
+        for qname, qsql in queries:
+            rows = con.execute(qsql).fetchall()
+            assert rows, f"{{qname}}: empty result"
+            st = tenzza.status(con)
+            ev1 = int(tenzza.storage_stats(con).get("eviction_count", 0))
+            m = re.search(r"host_scalar_rows=(\\d+)", str(st.get("support_message") or ""))
+            hsr = int(m.group(1)) if m else 0
+            assert st.get("selected_engine") == "tenzza", f"{{qname}}: {{st}}"
+            assert st.get("support_code") == "SUPPORTED", f"{{qname}}: {{st}}"
+            assert int(st.get("cpu_fallback_executions", 0)) == 0, f"{{qname}}: {{st}}"
+            assert hsr == 0, f"{{qname}}: host_scalar_rows={{hsr}} ({{st}})"
+            assert ev1 - ev0 == 0, f"{{qname}}: eviction {{ev0}} -> {{ev1}}"
+            ev0 = ev1
+    finally:
+        con.close()
+
+lib = ct.CDLL(str(lib_path))
+lib.tenzza_expr_jit_stats.argtypes = [ct.POINTER(_JitStats)]
+lib.tenzza_expr_jit_stats.restype = ct.c_int32
+jst = _JitStats()
+assert lib.tenzza_expr_jit_stats(ct.byref(jst)) == 0
+jit_out = {{
+    "compile": int(jst.compile_succeeded) + int(jst.compile_failed),
+    "enqueue": int(jst.async_enqueued),
+    "reuse": int(jst.cache_hits),
+    "resident_modules": int(jst.resident_modules),
+}}
+assert jit_out["compile"] == 0, jit_out
+assert jit_out["enqueue"] == 0, jit_out
+assert jit_out["reuse"] == 0, jit_out
+assert jit_out["resident_modules"] == 0, jit_out
+print("SC07_DS1_CLEAN_AUDIT_OK", json.dumps(jit_out))
+"""
+    proc = _run_isolated_gpu_snippet(
+        code,
+        env_overrides={
+            "TENZZA_DISABLE_SPECIALIZATIONS": "1",
+            "TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR": "1",
+        },
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "SC07_DS1_CLEAN_AUDIT_OK" in proc.stdout
+
+
+def test_sc17_disable_rule_prepared_rebind_and_wave2_whitebox_explain(
+    arch_runtime_db: dict[str, Path],
+) -> None:
+    """Journey U2 (SC-17): SET tenzza_disable_rule triggers prepared rebind & physical EXPLAIN emits Wave 2 fields."""
+    device = _GPU_DEVICE
+    assert device is not None
+    main_db = arch_runtime_db["main"]
+    fc_view = arch_runtime_db["fc_view"]
+
+    rule_sql = (
+        "SELECT id, len(a), substr(b, 1, 3), split_part(csv_s, ',', 2), md5_number_lower(a) "
+        "FROM t WHERE iv > 0 ORDER BY id"
+    )
+    oracle = duckdb.connect(str(main_db), read_only=True, config={"threads": "2"})
+    try:
+        expected = oracle.execute(rule_sql).fetchall()
+    finally:
+        oracle.close()
+
+    con = tenzza.connect(
+        str(main_db), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET tenzza_disable_rule = ''")
+        con.execute(f"PREPARE q_sc17_rule AS {rule_sql}")
+
+        r0 = con.execute("EXECUTE q_sc17_rule").fetchall()
+        p0 = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert p0.get("disabled_rules") == [], p0
+        _assert_rows_equal(r0, expected, "U2_rule_default")
+
+        # Setting tenzza_disable_rule MUST rebind the prepared plan cleanly
+        con.execute("SET tenzza_disable_rule = 'InlineLogicalCse'")
+        r1 = con.execute("EXECUTE q_sc17_rule").fetchall()
+        p1 = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert "InlineLogicalCse" in p1.get("disabled_rules", []), p1
+        _assert_rows_equal(r1, expected, "U2_rule_disabled_rebind")
+
+        # Resetting tenzza_disable_rule = '' MUST rebind back cleanly
+        con.execute("SET tenzza_disable_rule = ''")
+        r2 = con.execute("EXECUTE q_sc17_rule").fetchall()
+        p2 = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+        assert p2.get("disabled_rules") == [], p2
+        _assert_rows_equal(r2, expected, "U2_rule_reset_rebind")
+    finally:
+        con.close()
+
+    # White-box physical EXPLAIN emits Wave 2 Shape-vs-Distribution & unified cost breakdown
+    con_fc = tenzza.connect(
+        str(fc_view), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con_fc.execute("SET explain_output = 'all'")
+        exp_rows = con_fc.execute(
+            "EXPLAIN (FORMAT JSON) SELECT grp, COUNT(*)::BIGINT, SUM(val)::BIGINT "
+            "FROM fc_tbl GROUP BY grp"
+        ).fetchall()
+        phys_rows = [str(val) for key, val in exp_rows if key == "physical_plan"]
+        assert phys_rows, f"Expected physical_plan row in EXPLAIN: {exp_rows}"
+        phys_text = "\n".join(phys_rows)
+        for field in (
+            "execution_tier",
+            "planning_us",
+            "physical_strategies",
+            "shape_encoding_policy",
+            "distribution_policy",
+            "unified_cost_selected_ms",
+        ):
+            assert field in phys_text, f"Missing Wave 2 white-box field {field!r} in EXPLAIN:\n{phys_text}"
+    finally:
+        con_fc.close()
+
+
+def test_sc06_planner_forced_aot_variants_and_tier1_fail_closed(
+    arch_runtime_db: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Journey U3 (SC-06): Forced expr.tiny_alu & sort.tiny_alu_topn run natively; DS=1 fails closed."""
+    device = _GPU_DEVICE
+    assert device is not None
+    fc_src = arch_runtime_db["fc_src"]
+    fc_view = arch_runtime_db["fc_view"]
+
+    sql_tiny_alu = (
+        "SELECT id, (val * 3 + 7)::BIGINT AS x "
+        "FROM fc_tbl WHERE val > 100 AND grp < 8 ORDER BY id LIMIT 64"
+    )
+    sql_tiny_topn = (
+        "SELECT id, val "
+        "FROM fc_tbl WHERE grp < 16 ORDER BY val DESC, id ASC LIMIT 32"
+    )
+
+    oracle = duckdb.connect(str(fc_src), read_only=True, config={"threads": "2"})
+    try:
+        exp_alu = oracle.execute(sql_tiny_alu).fetchall()
+        exp_topn = oracle.execute(sql_tiny_topn).fetchall()
+    finally:
+        oracle.close()
+
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    con = tenzza.connect(
+        str(fc_view), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET tenzza_disable_specializations = false")
+
+        # 1. TENZZA_FORCE_VARIANT=expr.tiny_alu runs natively with exact parity
+        monkeypatch.setenv("TENZZA_FORCE_VARIANT", "expr.tiny_alu")
+        got_alu = con.execute(sql_tiny_alu).fetchall()
+        st_alu = tenzza.status(con)
+        assert st_alu.get("selected_engine") == "tenzza", st_alu
+        assert int(st_alu.get("cpu_fallback_executions", 0)) == 0, st_alu
+        assert st_alu.get("physical_variant") == "expr.tiny_alu", st_alu
+        _assert_rows_equal(got_alu, exp_alu, "U3_forced_expr_tiny_alu")
+
+        # 2. TENZZA_FORCE_VARIANT=sort.tiny_alu_topn runs natively with exact parity
+        monkeypatch.setenv("TENZZA_FORCE_VARIANT", "sort.tiny_alu_topn")
+        got_topn = con.execute(sql_tiny_topn).fetchall()
+        st_topn = tenzza.status(con)
+        assert st_topn.get("selected_engine") == "tenzza", st_topn
+        assert int(st_topn.get("cpu_fallback_executions", 0)) == 0, st_topn
+        assert st_topn.get("physical_variant") == "sort.tiny_alu_topn", st_topn
+        _assert_rows_equal(got_topn, exp_topn, "U3_forced_sort_tiny_alu_topn")
+
+        # 3. Forcing expr.tiny_alu under DS=1 MUST fail closed with INELIGIBLE_FORCED_VARIANT
+        monkeypatch.setenv("TENZZA_FORCE_VARIANT", "expr.tiny_alu")
+        monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        con.execute("SET tenzza_disable_specializations = true")
+        with pytest.raises(duckdb.NotImplementedException) as exc_info:
+            con.execute(sql_tiny_alu).fetchall()
+        assert "INELIGIBLE_FORCED_VARIANT" in str(exc_info.value), str(exc_info.value)
+    finally:
+        monkeypatch.delenv("TENZZA_FORCE_VARIANT", raising=False)
+        monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+        con.close()
+
+
+def test_sc05_planning_latency_median_under_300us(
+    arch_runtime_db: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Journey U4 (SC-05): Median planning_us < 300 across representative 8-query multi-op suite."""
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    device = _GPU_DEVICE
+    assert device is not None
+    fc_src = arch_runtime_db["fc_src"]
+    fc_view = arch_runtime_db["fc_view"]
+
+    suite = [
+        ("scan_filter", "SELECT id, val FROM fc_tbl WHERE grp = 3 AND val > 500 ORDER BY id LIMIT 64"),
+        ("expr_proj", "SELECT id, (val * 3 + id)::BIGINT AS y FROM fc_tbl WHERE grp = 5 ORDER BY id LIMIT 64"),
+        ("ungrouped_agg", "SELECT COUNT(*)::BIGINT, SUM(val)::BIGINT, AVG(score) FROM fc_tbl"),
+        ("grouped_agg", "SELECT grp, COUNT(*)::BIGINT, SUM(val)::BIGINT, MAX(score) FROM fc_tbl GROUP BY grp ORDER BY grp"),
+        (
+            "join_agg",
+            "SELECT a.grp, COUNT(*)::BIGINT, SUM(a.val + b.max_v)::BIGINT "
+            "FROM fc_tbl a "
+            "JOIN (SELECT grp, MAX(val) AS max_v FROM fc_tbl GROUP BY grp) b ON a.grp = b.grp "
+            "GROUP BY a.grp ORDER BY a.grp",
+        ),
+        (
+            "window_rn",
+            "SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC, id ASC) AS rn "
+            "FROM fc_tbl WHERE grp < 4 ORDER BY grp, rn LIMIT 64",
+        ),
+        ("topn_sort", "SELECT id, val, score FROM fc_tbl WHERE grp < 12 ORDER BY val DESC, id ASC LIMIT 50"),
+        ("distinct_filter", "SELECT DISTINCT grp FROM fc_tbl WHERE val > 1000 ORDER BY grp"),
+    ]
+
+    oracle = duckdb.connect(str(fc_src), read_only=True, config={"threads": "2"})
+    try:
+        expected_map = {name: oracle.execute(sql).fetchall() for name, sql in suite}
+    finally:
+        oracle.close()
+
+    con = tenzza.connect(
+        str(fc_view), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET tenzza_disable_specializations = false")
+        # Warm catalog/resident store once before measuring steady-state planning_us
+        con.execute("SELECT COUNT(*)::BIGINT FROM fc_tbl").fetchall()
+
+        planning_us_samples: list[int] = []
+        for name, sql in suite:
+            actual = con.execute(sql).fetchall()
+            st = tenzza.status(con)
+            prof = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+            assert st.get("selected_engine") == "tenzza", f"{name}: {st}"
+            assert int(st.get("cpu_fallback_executions", 0)) == 0, f"{name}: {st}"
+            _assert_rows_equal(actual, expected_map[name], f"SC05_{name}")
+            plan_us = int(prof.get("planning_us", 0))
+            assert plan_us > 0, f"{name}: expected positive planning_us in profile: {prof}"
+            planning_us_samples.append(plan_us)
+
+        median_us = statistics.median(planning_us_samples)
+        assert median_us < 300.0, (
+            f"SC-05 planning latency regression: median={median_us:.1f}us >= 300us "
+            f"(samples={dict(zip([n for n, _ in suite], planning_us_samples))})"
+        )
+    finally:
+        con.close()
+
+
+def test_wave4_five_distribution_no_cliff_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 4 Initial 5-Distribution No-Cliff Matrix: 3-way exact parity + DS=0 <= 1.15 * DS=1 (5 ms floor)."""
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    device = _GPU_DEVICE
+    assert device is not None
+    db_path = tmp_path / "wave4_five_dist.duckdb"
+
+    init_con = duckdb.connect(str(db_path), config={"threads": "4"})
+    try:
+        init_con.execute(
+            """
+            CREATE TABLE w4_dist AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 10)::INTEGER AS k_tiny,
+                (i % 10000)::INTEGER AS k_med,
+                (i % 500000)::INTEGER AS k_high,
+                LEAST(
+                    50000,
+                    GREATEST(
+                        1,
+                        FLOOR(POWER(((((i * 2654435761::BIGINT) & 1048575) + 0.5) / 1048576.0), -1.25))
+                    )
+                )::INTEGER AS k_zipf,
+                (i % 1000)::INTEGER AS sel_col,
+                ((i * 13) % 10000)::BIGINT AS val,
+                ((i % 500) * 0.5)::DOUBLE AS amt
+            FROM range(0, 600000) t(i);
+            CHECKPOINT;
+            """
+        )
+        zipf_ndv, zipf_max = init_con.execute(
+            "SELECT COUNT(*), MAX(c) FROM (SELECT k_zipf, COUNT(*) AS c FROM w4_dist GROUP BY k_zipf)"
+        ).fetchone()
+        assert zipf_ndv >= 200 and zipf_max >= 200000, (
+            f"Expected heavy Zipf s~1.8 skew (hot key >= 200K, tail >= 200 keys), got ndv={zipf_ndv}, max={zipf_max}"
+        )
+    finally:
+        init_con.close()
+
+    # Same grouped-aggregation shape across 5 distinct distributions; outer summary
+    # checks exact parity over ALL groups (up to 500K) while keeping GPU timing free of
+    # Python 500K-tuple marshalling noise.
+    def _agg_shape(key_col: str, where_clause: str = "") -> str:
+        where_sql = f" WHERE {where_clause}" if where_clause else ""
+        return (
+            f"SELECT COUNT(*)::BIGINT AS n_groups, SUM(cnt)::BIGINT AS total_rows, "
+            f"SUM(s_val)::BIGINT AS total_val, ROUND(SUM(a_amt), 2) AS sum_avg_amt "
+            f"FROM ("
+            f"  SELECT {key_col} AS k, COUNT(*)::BIGINT AS cnt, SUM(val)::BIGINT AS s_val, AVG(amt) AS a_amt "
+            f"  FROM w4_dist{where_sql} GROUP BY {key_col}"
+            f") g"
+        )
+
+    distributions = [
+        ("1_tiny_ndv_10", _agg_shape("k_tiny")),
+        ("2_med_ndv_10k", _agg_shape("k_med")),
+        ("3_high_ndv_500k", _agg_shape("k_high")),
+        ("4_heavy_zipf_s18", _agg_shape("k_zipf")),
+        ("5a_sel_0_1pct", _agg_shape("k_med", "sel_col = 0")),
+        ("5b_sel_99pct", _agg_shape("k_med", "sel_col >= 10")),
+    ]
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        refs = {label: oracle.execute(sql).fetchall() for label, sql in distributions}
+    finally:
+        oracle.close()
+
+    # Sanity-check that the 5 distributions actually span expected cardinalities/selectivities.
+    assert refs["1_tiny_ndv_10"][0][0] == 10
+    assert refs["2_med_ndv_10k"][0][0] == 10000
+    assert refs["3_high_ndv_500k"][0][0] == 500000
+    assert refs["5a_sel_0_1pct"][0][1] == 600
+    assert refs["5b_sel_99pct"][0][1] == 594000
+
+    con = tenzza.connect(
+        str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        # Short GPU clock-warmup query before timing (WSL2 WDDM P8 -> P0 ramp)
+        con.execute("SET tenzza_disable_specializations = false")
+        for _ in range(3):
+            con.execute("SELECT COUNT(*)::BIGINT, SUM(val)::BIGINT FROM w4_dist").fetchall()
+
+        timings: list[str] = []
+        for label, sql in distributions:
+            ref = refs[label]
+
+            # Warm both modes once (loads resident store + populates AQE cache cleanly)
+            con.execute("SET tenzza_disable_specializations = false")
+            r0 = con.execute(sql).fetchall()
+            st0 = tenzza.status(con)
+            assert st0.get("selected_engine") == "tenzza", f"[{label}] DS=0 engine: {st0}"
+            assert int(st0.get("cpu_fallback_executions", 0)) == 0, f"[{label}] DS=0 fallback: {st0}"
+
+            con.execute("SET tenzza_disable_specializations = true")
+            r1 = con.execute(sql).fetchall()
+            st1 = tenzza.status(con)
+            assert st1.get("selected_engine") == "tenzza", f"[{label}] DS=1 engine: {st1}"
+            assert int(st1.get("cpu_fallback_executions", 0)) == 0, f"[{label}] DS=1 fallback: {st1}"
+
+            # Interleaved 3 hot runs per mode to cancel WDDM clock/thermal jitter
+            best_ds0_ms = float("inf")
+            best_ds1_ms = float("inf")
+            for idx in range(3):
+                order = (False, True) if (idx % 2 == 0) else (True, False)
+                for disable_spec in order:
+                    con.execute(
+                        f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+                    )
+                    t0 = time.perf_counter()
+                    rows = con.execute(sql).fetchall()
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    if disable_spec:
+                        r1 = rows
+                        st1 = tenzza.status(con)
+                        if dt_ms < best_ds1_ms:
+                            best_ds1_ms = dt_ms
+                    else:
+                        r0 = rows
+                        st0 = tenzza.status(con)
+                        if dt_ms < best_ds0_ms:
+                            best_ds0_ms = dt_ms
+
+            assert int(st0.get("cpu_fallback_executions", 0)) == 0, f"[{label}] DS=0 fallback: {st0}"
+            assert int(st1.get("cpu_fallback_executions", 0)) == 0, f"[{label}] DS=1 fallback: {st1}"
+            _assert_rows_equal(r0, ref, f"[Wave4 {label}] DS0 vs CPU")
+            _assert_rows_equal(r1, ref, f"[Wave4 {label}] DS1 vs CPU")
+            _assert_rows_equal(r0, r1, f"[Wave4 {label}] DS0 vs DS1")
+
+            ratio = best_ds0_ms / best_ds1_ms if best_ds1_ms > 0.0 else 0.0
+            timings.append(f"{label}: DS0={best_ds0_ms:.2f}ms DS1={best_ds1_ms:.2f}ms (ratio={ratio:.3f})")
+            if best_ds0_ms - best_ds1_ms > 5.0:
+                assert best_ds0_ms <= 1.15 * best_ds1_ms, (
+                    f"[Wave4 {label}] No-Cliff violation: DS=0 ({best_ds0_ms:.2f} ms) > "
+                    f"1.15 * DS=1 ({best_ds1_ms:.2f} ms); all={timings}"
+                )
+        print("WAVE4_5DIST_TIMINGS: " + " | ".join(timings))
     finally:
         con.close()
