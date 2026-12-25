@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Phase-2 Cost-Based Selectors 4 & 6 (strict -std=c++11; ZERO executor/ includes):
-//   - SINGLE centralized `disable_specializations` / `ExecutionTier` planning gate
+//   - SINGLE centralized `ExecutionTier` (`Tier1Base` / `Tier2Spec`) planning gate
 //     with fail-closed `forced_variant` validation against `KernelRegistry`
 //   - Selector 4: Stage ExecTier (Planner-Selected AOT first-class + preserved
 //     C ABI E1/E2 AOT/Lift + E5 JIT / E4 Microtile / E3 BytecodeVM) & Sort/Window/Scan
@@ -23,11 +23,13 @@
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 
 #include <algorithm>
@@ -448,6 +450,53 @@ bool AreAllWindowExprsPartitioned(const ExecNode &node) {
     return saw_window;
 }
 
+bool IsSingleShortVarcharSortKeyEligible(const ExecNode &node, uint64_t est_rows,
+                                         const std::string &forced_variant) {
+    if (node.orders.size() != 1u || !node.orders[0].expression ||
+        !IsVarcharOrBlob(node.orders[0].expression->return_type)) {
+        return false;
+    }
+    if (forced_variant == "str.short_key128") {
+        return true;
+    }
+    const Expression &ord_expr = *node.orders[0].expression;
+    const ExecNode *child = (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr;
+    auto check_slot = [&](const EstimatedNodeStats &st, size_t idx) -> bool {
+        if (idx >= st.col_stats.size()) {
+            return false;
+        }
+        const ColumnStatSummary &cs = st.col_stats[idx];
+        return cs.has_max_str_len &&
+               IsShortStringKey128Eligible(cs.max_str_len, std::max<uint64_t>(1ULL, est_rows));
+    };
+    if (ord_expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const size_t idx = static_cast<size_t>(ord_expr.Cast<BoundReferenceExpression>().index);
+        if (child != nullptr && idx < child->est_stats.col_stats.size()) {
+            return check_slot(child->est_stats, idx);
+        }
+        return check_slot(node.est_stats, idx);
+    }
+    if (ord_expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const ColumnBinding &b = ord_expr.Cast<BoundColumnRefExpression>().binding;
+        if (child != nullptr) {
+            for (size_t i = 0u; i < child->output_bindings.size(); ++i) {
+                if (child->output_bindings[i] == b) {
+                    if (i < child->est_stats.col_stats.size()) {
+                        return check_slot(child->est_stats, i);
+                    }
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0u; i < node.output_bindings.size(); ++i) {
+            if (node.output_bindings[i] == b) {
+                return check_slot(node.est_stats, i);
+            }
+        }
+    }
+    return false;
+}
+
 void RunSelector4NodeRecursive(ExecNode &node,
                                const GpuHardwareCostProfile &hw,
                                ExecutionTier tier,
@@ -502,14 +551,32 @@ void RunSelector4NodeRecursive(ExecNode &node,
                     has_varchar_key = true;
                 }
             }
-            node.phys_plan.sort_strategy = has_varchar_key ? SortStrategy::ChunkedVarcharTopN
-                                                           : SortStrategy::TopNHeapOrPartial;
-            node.phys_plan.selected_variant = "sort.v2_topn_gpu";
+            if (forced_variant == "sort.v2_multi_key_gpu") {
+                node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
+                node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
+            } else {
+                node.phys_plan.sort_strategy = has_varchar_key ? SortStrategy::ChunkedVarcharTopN
+                                                               : SortStrategy::TopNHeapOrPartial;
+                node.phys_plan.selected_variant = "sort.v2_topn_gpu";
+            }
+            node.phys_plan.aqe_fallback.allow_tier1_downgrade = true;
+            node.phys_plan.cost_selected = true;
             break;
         }
         case ExecNodeKind::ORDER_BY:
             node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
             node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
+            node.phys_plan.cost_selected = true;
+            break;
+        case ExecNodeKind::DISTINCT:
+            node.phys_plan.agg_strategy =
+                (t1_has_varchar && est_rows > plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold)
+                    ? AggStrategy::ChunkedVarcharGrouped
+                    : AggStrategy::HashGroupedGlobal;
+            node.phys_plan.selected_variant =
+                (forced_variant == "agg.a5_radix_partitioned") ? "agg.a5_radix_partitioned"
+                                                               : "agg.a4_global_hash";
+            node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::FILTER:
         case ExecNodeKind::PROJECTION:
@@ -517,6 +584,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.selected_variant =
                 (forced_variant == "expr.e4_microtile") ? "expr.e4_microtile"
                                                         : "expr.e3_bytecode_vm";
+            node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::WINDOW: {
             const uint64_t vram_budget =
@@ -532,6 +600,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 node.phys_plan.window_strategy = WindowStrategy::GeneralPartitioned;
             }
             node.phys_plan.selected_variant = "window.general_t1";
+            node.phys_plan.cost_selected = true;
             break;
         }
         case ExecNodeKind::SEQ_SCAN:
@@ -540,16 +609,35 @@ void RunSelector4NodeRecursive(ExecNode &node,
                     ? ScanStrategy::TzdbNativeCpuOrGpu
                     : ScanStrategy::DuckDbChunkUpload;
             node.phys_plan.selected_variant = "scan.filtered";
+            node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::DIRECT_STORAGE_SCAN:
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageCpuDecode;
             node.phys_plan.selected_variant = "scan.filtered";
+            node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::SET_OP:
             node.phys_plan.selected_variant = "setop.native";
+            node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::LIMIT:
             node.phys_plan.selected_variant = "limit.slice";
+            node.phys_plan.cost_selected = true;
+            break;
+        case ExecNodeKind::MATERIALIZED_CTE:
+            node.phys_plan.is_pipeline_breaker = true;
+            if (node.phys_plan.dag_cte_key == 0ULL) node.phys_plan.dag_cte_key = node.opt_dag_cte_key;
+            node.phys_plan.selected_variant = "cte.materialize";
+            node.phys_plan.cost_selected = true;
+            break;
+        case ExecNodeKind::CTE_REF:
+            if (node.phys_plan.dag_cte_key == 0ULL) node.phys_plan.dag_cte_key = node.opt_dag_cte_key;
+            node.phys_plan.selected_variant = "cte.ref_scan";
+            node.phys_plan.cost_selected = true;
+            break;
+        case ExecNodeKind::DELIM_GET:
+            node.phys_plan.selected_variant = "delim.get_scan";
+            node.phys_plan.cost_selected = true;
             break;
         default:
             break;
@@ -606,8 +694,22 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.has_limit && node.limit_val > 0 && node.limit_val <= kTinyAluTopNMaxLimit;
         const bool tiny_topn_ok =
             limit_eligible && !node.orders.empty() && key_shape.IsTinyAluEligible();
+        const bool short_key_ok =
+            IsSingleShortVarcharSortKeyEligible(node, est_rows, forced_variant);
 
-        if (forced_variant == "sort.v2_topn_gpu") {
+        node.phys_plan.string_strategy =
+            short_key_ok ? StringStrategy::ShortStrKey128
+                         : (key_shape.has_varchar ? StringStrategy::ChunkedVarchar
+                                                  : StringStrategy::FlatMaterialized);
+        node.phys_plan.aqe_fallback.allow_tier1_downgrade = true;
+        node.phys_plan.cost_selected = true;
+
+        if (forced_variant == "sort.v2_multi_key_gpu") {
+            node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
+            node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+            node.phys_plan.aot_template = AotTemplateId::None;
+            node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
+        } else if (forced_variant == "sort.v2_topn_gpu") {
             node.phys_plan.sort_strategy = key_shape.has_varchar ? SortStrategy::ChunkedVarcharTopN
                                                                  : SortStrategy::TopNHeapOrPartial;
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
@@ -640,9 +742,14 @@ void RunSelector4NodeRecursive(ExecNode &node,
 
     if (node.kind == ExecNodeKind::ORDER_BY) {
         node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
+        node.phys_plan.string_strategy =
+            IsSingleShortVarcharSortKeyEligible(node, est_rows, forced_variant)
+                ? StringStrategy::ShortStrKey128
+                : StringStrategy::FlatMaterialized;
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
+        node.phys_plan.cost_selected = true;
         return;
     }
 
@@ -650,12 +757,13 @@ void RunSelector4NodeRecursive(ExecNode &node,
         const uint64_t vram_budget =
             EffectiveQueryVramBudgetBytes(hw, effective_vram_budget);
         const uint64_t est_scratch = EstimateBreakerVramBytes(node, node.est_stats);
+        const bool force_general_t1 = (forced_variant == "window.general_t1");
         if (AreAllWindowExprsPartitioned(node) &&
             plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(vram_budget, est_rows,
                                                                     est_scratch)) {
             node.phys_plan.window_strategy = WindowStrategy::ScratchPartitioned;
-            node.phys_plan.selected_variant = "window.native";
-        } else if (node.has_qualify_topk) {
+            node.phys_plan.selected_variant = force_general_t1 ? "window.general_t1" : "window.native";
+        } else if (!force_general_t1 && node.has_qualify_topk) {
             node.phys_plan.window_strategy = WindowStrategy::QualifyTopK;
             node.phys_plan.selected_variant = "window.native";
         } else if (node.window_lowering.has_bounded_frame) {
@@ -663,10 +771,11 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.selected_variant = "window.general_t1";
         } else {
             node.phys_plan.window_strategy = WindowStrategy::GeneralPartitioned;
-            node.phys_plan.selected_variant = "window.native";
+            node.phys_plan.selected_variant = force_general_t1 ? "window.general_t1" : "window.native";
         }
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.cost_selected = true;
         return;
     }
 
@@ -882,10 +991,65 @@ void RunSelector4NodeRecursive(ExecNode &node,
         return;
     }
 
-    if (node.kind == ExecNodeKind::SET_OP) {
+    if (node.kind == ExecNodeKind::DISTINCT) {
+        bool dist_has_varchar = false;
+        for (size_t i = 0u; !dist_has_varchar && i < node.output_types.size(); ++i) {
+            dist_has_varchar = IsVarcharOrBlob(node.output_types[i]);
+        }
+        for (size_t i = 0u; !dist_has_varchar && i < node.expressions.size(); ++i) {
+            if (node.expressions[i] && IsVarcharOrBlob(node.expressions[i]->return_type)) {
+                dist_has_varchar = true;
+            }
+        }
+        node.phys_plan.agg_strategy =
+            (dist_has_varchar && est_rows > plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold)
+                ? AggStrategy::ChunkedVarcharGrouped
+                : AggStrategy::HashGroupedGlobal;
+        node.phys_plan.string_strategy =
+            dist_has_varchar ? StringStrategy::CompressedNative : StringStrategy::FlatMaterialized;
+        node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+        node.phys_plan.aot_template = AotTemplateId::None;
+        if (forced_variant == "agg.a5_radix_partitioned" ||
+            forced_variant == "agg.l2_radix_bitmask_distinct") {
+            node.phys_plan.selected_variant = forced_variant;
+        } else {
+            node.phys_plan.selected_variant = "agg.a4_global_hash";
+        }
+        node.phys_plan.cost_selected = true;
+    } else if (node.kind == ExecNodeKind::SET_OP) {
+        node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+        node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.selected_variant = "setop.native";
+        node.phys_plan.cost_selected = true;
     } else if (node.kind == ExecNodeKind::LIMIT) {
-        node.phys_plan.selected_variant = "limit.unordered_fast";
+        node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+        node.phys_plan.aot_template = AotTemplateId::None;
+        if (forced_variant == "agg.a8_unordered_limit") {
+            node.phys_plan.selected_variant = "agg.a8_unordered_limit";
+        } else if (forced_variant == "limit.slice") {
+            node.phys_plan.selected_variant = "limit.slice";
+        } else {
+            node.phys_plan.selected_variant = "limit.unordered_fast";
+        }
+        node.phys_plan.cost_selected = true;
+    } else if (node.kind == ExecNodeKind::MATERIALIZED_CTE) {
+        node.phys_plan.is_pipeline_breaker = true;
+        if (node.phys_plan.dag_cte_key == 0ULL) node.phys_plan.dag_cte_key = node.opt_dag_cte_key;
+        node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+        node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.selected_variant = "cte.materialize";
+        node.phys_plan.cost_selected = true;
+    } else if (node.kind == ExecNodeKind::CTE_REF) {
+        if (node.phys_plan.dag_cte_key == 0ULL) node.phys_plan.dag_cte_key = node.opt_dag_cte_key;
+        node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+        node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.selected_variant = "cte.ref_scan";
+        node.phys_plan.cost_selected = true;
+    } else if (node.kind == ExecNodeKind::DELIM_GET) {
+        node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+        node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.selected_variant = "delim.get_scan";
+        node.phys_plan.cost_selected = true;
     }
 }
 

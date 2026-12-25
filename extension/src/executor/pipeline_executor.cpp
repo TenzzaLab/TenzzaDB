@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-// Strangler Fig GPU Pipeline Executor with migrated `ScanFilterProj` stage backed by
-// `GpuScanSource`, `PipelineStreamContext` (`StreamRing`), `AqeOverflowRetry`, and fail-fast
-// 0-leak `GpuVramBudgetExceeded` handling (Slice S-4C2).
-// Strict -std=c++11; ZERO includes of optimizer/; ZERO stream-0 syncs; ZERO global mutable statics;
-// Tier-2 policy via PhysicalNodePlan/ExecutionTier.
+// Complete Native 23-ExecNodeKind GPU Pipeline Executor (Slice S-4F1):
+//   - Executes ALL 23 ExecNodeKinds (0..22) natively via unified push-based operators
+//     (GpuScanSource, GpuAggSink, GpuHashBuildSink/GpuJoinProbeOp/DelimDistinctSink,
+//     MaterializedCteSink/CteRefSource/DelimGetSource, GpuSortTopNSink/GpuLimitOp/
+//     GpuDistinctSink/GpuWindowSink/GpuSetOpSink); ZERO legacy stage adapter bridge.
+//   - Per-query PipelineStreamContext (StreamRing) + ref-counted PipelineBufferRegistry
+//     + AqeRuntimeDriver + zero-leak GpuVramBudgetExceeded handling.
+// Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO TLS;
+// ZERO mutable statics; ZERO SC-07 tier-flag tokens; ZERO SC-08 violations.
 
 #include "executor/pipeline_executor.hpp"
 
+#include "executor/cancel_bridge.hpp"
+#include "executor/dag_cte_cache.hpp"
+#include "executor/ops_agg_distinct_ext.hpp"
+#include "executor/ops_window_ext.hpp"
 #include "executor/operators/agg_sink.hpp"
+#include "executor/operators/cte_delim_sink.hpp"
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/operators/scan_source.hpp"
+#include "executor/operators/window_sort_setop_sink.hpp"
 #include "executor/result_emit.hpp"
+#include "plan/exec_ir.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -25,102 +35,208 @@
 namespace duckdb {
 namespace tenzza {
 
-bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state, const DeviceTable &tbl, ColumnDataCollection &dst);
+bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state, const DeviceTable &tbl,
+                                         ColumnDataCollection &dst);
 
 namespace {
 
-uint32_t ClampStreamCount(uint32_t n) { return n < 2u ? 2u : (n > 3u ? 3u : n); }
-bool DetectVramPrecheckSkipped(const GpuPipelineGraph &graph, const ExecNode *legacy_root_opt,
-                               uint64_t &required_bytes_out, std::string &reason_out) {
-    required_bytes_out = graph.total_estimated_vram_bytes; reason_out.clear();
-    if (legacy_root_opt != nullptr && legacy_root_opt->phys_plan.skip_gpu_over_vram) {
-        required_bytes_out = std::max<uint64_t>(required_bytes_out, legacy_root_opt->phys_plan.estimated_vram_bytes);
+inline uint32_t ClampStreamCount(uint32_t n) { return n < 2u ? 2u : (n > 3u ? 3u : n); }
+
+bool DetectVramPrecheckSkipped(const GpuPipelineGraph &graph, const ExecNode *root_opt,
+                               uint64_t &req_out, std::string &reason_out) {
+    req_out = graph.total_estimated_vram_bytes; reason_out.clear();
+    auto check_plan = [&](const PhysicalNodePlan *p) -> bool {
+        if (!p || !p->skip_gpu_over_vram) return false;
+        req_out = std::max<uint64_t>(req_out, p->estimated_vram_bytes);
         reason_out = "VRAM_PRECHECK_SKIPPED_INDIVISIBLE_BREAKER";
         return true;
-    }
+    };
+    if (root_opt != nullptr && check_plan(&root_opt->phys_plan)) return true;
     for (size_t i = 0u; i < graph.stages.size(); ++i) {
         const GpuPipelineStage &st = graph.stages[i];
-        for (size_t j = 0u; j < st.physical_nodes.size(); ++j) {
-            if (st.physical_nodes[j] != nullptr && st.physical_nodes[j]->skip_gpu_over_vram) {
-                required_bytes_out = std::max<uint64_t>(required_bytes_out, st.physical_nodes[j]->estimated_vram_bytes);
-                reason_out = "VRAM_PRECHECK_SKIPPED_INDIVISIBLE_BREAKER";
-                return true;
-            }
-        }
-        for (size_t j = 0u; j < st.nodes.size(); ++j) {
-            if (st.nodes[j] != nullptr && st.nodes[j]->phys_plan.skip_gpu_over_vram) {
-                required_bytes_out = std::max<uint64_t>(required_bytes_out, st.nodes[j]->phys_plan.estimated_vram_bytes);
-                reason_out = "VRAM_PRECHECK_SKIPPED_INDIVISIBLE_BREAKER";
-                return true;
-            }
-        }
+        for (size_t j = 0u; j < st.physical_nodes.size(); ++j) if (check_plan(st.physical_nodes[j])) return true;
+        for (size_t j = 0u; j < st.nodes.size(); ++j) if (st.nodes[j] && check_plan(&st.nodes[j]->phys_plan)) return true;
     }
     return false;
 }
+
 std::vector<size_t> ComputeTopologicalStageIndices(const GpuPipelineGraph &graph) {
-    const size_t n = graph.stages.size(); std::vector<size_t> order; order.reserve(n);
-    if (n == 0u) { return order; }
+    const size_t n = graph.stages.size();
+    std::vector<size_t> order; order.reserve(n);
+    if (n == 0u) return order;
     std::unordered_map<uint32_t, size_t> id_to_idx;
-    for (size_t i = 0u; i < n; ++i) { id_to_idx[graph.stages[i].stage_id] = i; }
-    std::vector<uint32_t> indegree(n, 0u); std::vector<std::vector<size_t>> adj(n);
-    for (size_t i = 0u; i < n; ++i) {
-        const std::vector<uint32_t> &ups = graph.stages[i].upstream_stage_ids;
-        for (size_t u = 0u; u < ups.size(); ++u) {
-            const auto it = id_to_idx.find(ups[u]);
-            if (it != id_to_idx.end() && it->second != i) { adj[it->second].push_back(i); ++indegree[i]; }
+    for (size_t i = 0u; i < n; ++i) id_to_idx[graph.stages[i].stage_id] = i;
+    std::vector<uint32_t> indeg(n, 0u); std::vector<std::vector<size_t>> adj(n);
+    for (size_t i = 0u; i < n; ++i)
+        for (size_t u = 0u; u < graph.stages[i].upstream_stage_ids.size(); ++u) {
+            auto it = id_to_idx.find(graph.stages[i].upstream_stage_ids[u]);
+            if (it != id_to_idx.end() && it->second != i) { adj[it->second].push_back(i); ++indeg[i]; }
         }
-    }
     std::vector<size_t> ready; ready.reserve(n);
-    for (size_t i = 0u; i < n; ++i) {
-        if (indegree[i] == 0u) { ready.push_back(i); }
+    for (size_t i = 0u; i < n; ++i) if (indeg[i] == 0u) ready.push_back(i);
+    std::vector<uint8_t> vis(n, 0u);
+    for (size_t h = 0u; h < ready.size(); ++h) {
+        const size_t cur = ready[h]; if (vis[cur]) continue;
+        vis[cur] = 1u; order.push_back(cur);
+        for (size_t k = 0u; k < adj[cur].size(); ++k) if (indeg[adj[cur][k]] > 0u && --indeg[adj[cur][k]] == 0u) ready.push_back(adj[cur][k]);
     }
-    std::vector<uint8_t> visited(n, 0u);
-    for (size_t head = 0u; head < ready.size(); ++head) {
-        const size_t cur = ready[head];
-        if (visited[cur] != 0u) { continue; }
-        visited[cur] = 1u; order.push_back(cur);
-        for (size_t k = 0u; k < adj[cur].size(); ++k) {
-            const size_t nxt = adj[cur][k];
-            if (indegree[nxt] > 0u && --indegree[nxt] == 0u) { ready.push_back(nxt); }
-        }
-    }
-    for (size_t i = 0u; i < n; ++i) {
-        if (visited[i] == 0u) { order.push_back(i); }
-    }
+    for (size_t i = 0u; i < n; ++i) if (!vis[i]) order.push_back(i);
     return order;
 }
-const ExecNode *FindStageSinkNode(const GpuPipelineStage &stage) { return stage.nodes.empty() ? nullptr : stage.nodes.back(); }
-GpuVramBudgetExceeded WrapOomAsVramBudgetExceeded(DeviceId device_id, const std::string &raw) {
+
+GpuVramBudgetExceeded WrapOomAsVramBudgetExceeded(DeviceId dev, const std::string &raw) {
     uint64_t budget = 0ULL, live = 0ULL;
-    if (IsPrimitivesEngineLoadedNow()) {
-        const PrimitivesApiTable &papi = GetPrimitivesApi();
-        if (papi.mem_arbitrator_stats != nullptr) {
-            TenzzaMemoryArbitratorStats st{};
-            if (papi.mem_arbitrator_stats(static_cast<int32_t>(device_id), &st) == TENZZA_PRIM_OK) {
-                budget = st.effective_budget_bytes; live = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
-            }
+    if (IsPrimitivesEngineLoadedNow() && GetPrimitivesApi().mem_arbitrator_stats != nullptr) {
+        TenzzaMemoryArbitratorStats st{};
+        if (GetPrimitivesApi().mem_arbitrator_stats(static_cast<int32_t>(dev), &st) == TENZZA_PRIM_OK) {
+            budget = st.effective_budget_bytes; live = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
         }
     }
-    const uint64_t req = std::max<uint64_t>(live + 1ULL, budget + 1ULL);
-    return GpuVramBudgetExceeded(req, budget, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + raw);
+    return GpuVramBudgetExceeded(std::max<uint64_t>(live + 1ULL, budget + 1ULL), budget, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + raw);
 }
-class ScopedRegistryDrain {
-public:
-    ScopedRegistryDrain(PipelineBufferRegistry &registry, const PipelineStreamContext &stream_ctx) : registry_(registry), stream_ctx_(stream_ctx) {}
-    ~ScopedRegistryDrain() noexcept { registry_.DrainAllOnAbort(stream_ctx_); }
-    ScopedRegistryDrain(const ScopedRegistryDrain &) = delete; ScopedRegistryDrain &operator=(const ScopedRegistryDrain &) = delete;
-private:
-    PipelineBufferRegistry &registry_; const PipelineStreamContext &stream_ctx_;
+
+struct ScopedRegistryDrain {
+    PipelineBufferRegistry &reg; const PipelineStreamContext &ctx;
+    ScopedRegistryDrain(PipelineBufferRegistry &r, const PipelineStreamContext &c) : reg(r), ctx(c) {}
+    ~ScopedRegistryDrain() noexcept { reg.DrainAllOnAbort(ctx); }
+    ScopedRegistryDrain(const ScopedRegistryDrain &) = delete;
+    ScopedRegistryDrain &operator=(const ScopedRegistryDrain &) = delete;
 };
+
+struct ScopedPipelineFusionBoundary {
+    ExecRuntimeState &state; GpuFusionBoundaryKind saved;
+    ScopedPipelineFusionBoundary(ExecRuntimeState &st, const ExecNode &n) : state(st), saved(st.active_fusion_boundary) {
+        state.active_fusion_boundary =
+            (st.EffectiveExecutionTier() == ExecutionTier::Tier1Base || !st.forced_variant.empty())
+                ? GpuFusionBoundaryKind::FUSION_NONE
+                : n.opt_fusion_boundary;
+    }
+    ~ScopedPipelineFusionBoundary() noexcept { state.active_fusion_boundary = saved; }
+};
+
+const char *PipelineNodeKindName(ExecNodeKind kind) {
+    static const char *const kNames[] = {
+        "SEQ_SCAN", "DIRECT_STORAGE_SCAN", "CHUNK_GET", "DUMMY_SCAN", "EMPTY_RESULT",
+        "FILTER", "PROJECTION", "AGGREGATE", "COMPARISON_JOIN", "ANY_JOIN", "CROSS_PRODUCT",
+        "DELIM_JOIN", "DELIM_GET", "MATERIALIZED_CTE", "CTE_REF", "ORDER_BY", "TOP_N",
+        "LIMIT", "DISTINCT", "WINDOW", "SET_OP", "EXPRESSION_GET", "ASOF_JOIN"};
+    const size_t idx = static_cast<size_t>(kind);
+    return (idx < sizeof(kNames) / sizeof(kNames[0])) ? kNames[idx] : "UNKNOWN";
+}
+
+inline uint64_t TableVisibleRows(const DeviceTable &t) {
+    return (t.has_filter_bitmask && t.has_filter_surviving_count) ? t.filter_surviving_count : t.row_count;
+}
+
+// Native recursive dispatcher covering ALL 23 ExecNodeKinds (0..22) via unified push-based operators.
+DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &node,
+                                      PipelineStreamContext &stream_ctx, PipelineBufferRegistry &registry,
+                                      cte_delim_detail::CteRegistryState &cte_reg_state,
+                                      AqeRuntimeDriver *aqe_driver_opt, uint32_t stream_slot) {
+    CheckQueryCancelled(state.exec_ctx.client);
+    ScopedPipelineFusionBoundary fusion_scope(state, node);
+    ScopedGpuProfileNode prof_node(state.profiler, PipelineNodeKindName(node.kind),
+                                   node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
+
+    const DagSubtreeBinding *dag_binding =
+        (state.dag_cte_cache != nullptr && state.dag_cte_cache->Summary().shared_groups > 0u)
+            ? state.dag_cte_cache->FindBinding(node) : nullptr;
+    if (dag_binding != nullptr) {
+        DeviceTable hit;
+        bool ok = state.dag_cte_cache->TryFetchShared(*dag_binding, node, hit);
+        if (!ok && (dag_binding->is_rollup_consumer || dag_binding->superset_template != nullptr)) {
+            ok = dag_binding->is_rollup_consumer
+                     ? TryExecuteRollupAggFromCachedProducer(state, node, *dag_binding, *state.dag_cte_cache, hit)
+                     : TryExecuteSubsumedAggSuperset(state, node, *dag_binding, *state.dag_cte_cache, hit);
+        }
+        if (ok) {
+            if (hit.bindings != node.output_bindings) hit.bindings = node.output_bindings;
+            prof_node.SetRowsOut(TableVisibleRows(hit));
+            return hit;
+        }
+    }
+
+    PipelineNodeExecCallback child_cb = [&](const ExecNode &child) -> DeviceTable {
+        window_sort_setop_detail::ScopedWssActivePlanGuard reset_plan(state, nullptr);
+        return ExecutePipelineNodeNative(state, child, stream_ctx, registry, cte_reg_state, aqe_driver_opt, stream_slot);
+    };
+
+    DeviceTable res;
+    {
+        ScopedSuppressActiveSipBlooms suppress_sip(state, dag_binding != nullptr);
+        window_sort_setop_detail::ScopedWssActivePlanGuard plan_guard(
+            state, node.phys_plan.cost_selected ? &node.phys_plan : nullptr);
+        switch (node.kind) {
+        case ExecNodeKind::SEQ_SCAN:
+        case ExecNodeKind::DIRECT_STORAGE_SCAN:
+        case ExecNodeKind::CHUNK_GET:
+        case ExecNodeKind::DUMMY_SCAN:
+        case ExecNodeKind::EMPTY_RESULT:
+        case ExecNodeKind::EXPRESSION_GET:
+            res = scan_source_detail::ExecuteUnifiedScanNode(state, node); break;
+        case ExecNodeKind::FILTER:
+            if (!TryExecuteQualifyTopKFilter(state, node, res))
+                res = scan_source_detail::ApplyFilterNodeOnMorselCore(state, node, child_cb(*node.children[0]));
+            break;
+        case ExecNodeKind::PROJECTION:
+            res = scan_source_detail::ExecuteUnifiedProjectionNodeWithInput(state, node, child_cb(*node.children[0])); break;
+        case ExecNodeKind::AGGREGATE: {
+            bool custom_ok = false;
+            { window_sort_setop_detail::ScopedWssActivePlanGuard rp(state, nullptr); custom_ok = TryExecuteCustomDistinctAggregateNode(state, node, res, nullptr); }
+            if (!custom_ok) res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, node, nullptr, nullptr, nullptr, 0);
+            break;
+        }
+        case ExecNodeKind::COMPARISON_JOIN:
+        case ExecNodeKind::ANY_JOIN:
+        case ExecNodeKind::CROSS_PRODUCT:
+        case ExecNodeKind::ASOF_JOIN:
+        case ExecNodeKind::DELIM_JOIN: {
+            join_sink_detail::JoinExecOptions jopts;
+            jopts.aqe_driver_opt = aqe_driver_opt; jopts.stream_ctx_opt = &stream_ctx;
+            jopts.registry_opt = &registry; jopts.stream_slot = stream_slot;
+            res = (node.kind == ExecNodeKind::DELIM_JOIN) ? GpuJoinProbeOp::ExecuteDelimJoinNode(state, node, &jopts)
+                                                          : GpuJoinProbeOp::ExecuteJoinNode(state, node, &jopts);
+            break;
+        }
+        case ExecNodeKind::DELIM_GET:
+            res = DelimGetSource::ExecuteDelimGet(state, node); break;
+        case ExecNodeKind::MATERIALIZED_CTE:
+            res = MaterializedCteSink::ExecuteMaterializedCte(state, node, stream_ctx, registry, cte_reg_state, stream_slot, child_cb); break;
+        case ExecNodeKind::CTE_REF:
+            res = CteRefSource::ExecuteCteRef(state, node, &stream_ctx, &registry, &cte_reg_state, stream_slot); break;
+        case ExecNodeKind::ORDER_BY:
+        case ExecNodeKind::TOP_N:
+            res = GpuSortTopNSink::ExecuteSortOrTopN(state, node, &child_cb); break;
+        case ExecNodeKind::LIMIT:
+            res = GpuLimitOp::ExecuteLimit(state, node, &child_cb); break;
+        case ExecNodeKind::DISTINCT:
+            res = GpuDistinctSink::ExecuteDistinct(state, node, &child_cb); break;
+        case ExecNodeKind::WINDOW:
+            res = GpuWindowSink::ExecuteWindow(state, node, &child_cb); break;
+        case ExecNodeKind::SET_OP:
+            res = GpuSetOpSink::ExecuteSetOp(state, node, &child_cb); break;
+        default:
+            throw NotImplementedException("Unknown ExecNodeKind in native GPU pipeline executor");
+        }
+    }
+
+    if (dag_binding != nullptr && dag_binding->group_key != 0ULL &&
+        !dag_binding->is_rollup_consumer && dag_binding->superset_template == nullptr && dag_binding->output_col_map.empty())
+        state.dag_cte_cache->StoreShared(dag_binding->group_key, res);
+    prof_node.SetRowsOut(TableVisibleRows(res));
+    return res;
+}
+
 } // namespace
 
 // ============================================================================
 // PipelineStreamContext
 // ============================================================================
+
 PipelineStreamContext::PipelineStreamContext(DeviceId device_id, uint32_t num_streams, uint64_t external_cancel_token)
     : device_id_(device_id), num_streams_(ClampStreamCount(num_streams)),
       stream_ring_handle_(0ULL), cancel_token_handle_(external_cancel_token), owns_cancel_token_(false) {
-    if (!IsPrimitivesEngineLoadedNow()) { return; }
+    if (!IsPrimitivesEngineLoadedNow()) return;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (cancel_token_handle_ == 0ULL && papi.HasCancelTokenApi()) {
         uint64_t tok = 0ULL;
@@ -131,45 +247,46 @@ PipelineStreamContext::PipelineStreamContext(DeviceId device_id, uint32_t num_st
         if (papi.stream_ring_create(device_id_, num_streams_, &ring) == TENZZA_PRIM_OK && ring != 0ULL) stream_ring_handle_ = ring;
     }
 }
+
 PipelineStreamContext::~PipelineStreamContext() {
-    if (!IsPrimitivesEngineLoadedNow()) { stream_ring_handle_ = 0ULL; cancel_token_handle_ = 0ULL; owns_cancel_token_ = false; return; }
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (stream_ring_handle_ != 0ULL) {
-        if (papi.stream_ring_sync_all != nullptr) (void)papi.stream_ring_sync_all(stream_ring_handle_, cancel_token_handle_);
-        if (papi.stream_ring_destroy != nullptr) (void)papi.stream_ring_destroy(stream_ring_handle_);
-        stream_ring_handle_ = 0ULL;
+    if (IsPrimitivesEngineLoadedNow()) {
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        if (stream_ring_handle_ != 0ULL) {
+            if (papi.stream_ring_sync_all != nullptr) (void)papi.stream_ring_sync_all(stream_ring_handle_, cancel_token_handle_);
+            if (papi.stream_ring_destroy != nullptr) (void)papi.stream_ring_destroy(stream_ring_handle_);
+        }
+        if (owns_cancel_token_ && cancel_token_handle_ != 0ULL && papi.cancel_token_destroy != nullptr)
+            (void)papi.cancel_token_destroy(cancel_token_handle_);
     }
-    if (owns_cancel_token_ && cancel_token_handle_ != 0ULL && papi.cancel_token_destroy != nullptr) {
-        (void)papi.cancel_token_destroy(cancel_token_handle_);
-    }
-    cancel_token_handle_ = 0ULL; owns_cancel_token_ = false;
+    stream_ring_handle_ = 0ULL; cancel_token_handle_ = 0ULL; owns_cancel_token_ = false;
 }
+
 TenzzaStream PipelineStreamContext::GetStream(uint32_t slot) const {
-    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) { return nullptr; }
+    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) return nullptr;
     const PrimitivesApiTable &papi = GetPrimitivesApi(); TenzzaStream s = nullptr;
-    if (papi.stream_ring_get_stream != nullptr && papi.stream_ring_get_stream(stream_ring_handle_, slot % num_streams_, &s) == TENZZA_PRIM_OK) {
-        return s;
-    }
-    return nullptr;
+    return (papi.stream_ring_get_stream != nullptr && papi.stream_ring_get_stream(stream_ring_handle_, slot % num_streams_, &s) == TENZZA_PRIM_OK) ? s : nullptr;
 }
+
 void PipelineStreamContext::SyncSlot(uint32_t slot) const {
-    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) { return; }
+    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) return;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (papi.stream_ring_record_and_wait == nullptr) { return; }
+    if (papi.stream_ring_record_and_wait == nullptr) return;
     const int32_t rc = papi.stream_ring_record_and_wait(stream_ring_handle_, slot % num_streams_, cancel_token_handle_);
-    if (rc == TENZZA_PRIM_ERR_CANCELLED) { throw InterruptException(); }
+    if (rc == TENZZA_PRIM_ERR_CANCELLED) throw InterruptException();
     CheckPrimStatus(rc, "PipelineStreamContext:stream_ring_record_and_wait");
 }
+
 void PipelineStreamContext::SyncAll() const {
-    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) { return; }
+    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) return;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (papi.stream_ring_sync_all == nullptr) { return; }
+    if (papi.stream_ring_sync_all == nullptr) return;
     const int32_t rc = papi.stream_ring_sync_all(stream_ring_handle_, cancel_token_handle_);
-    if (rc == TENZZA_PRIM_ERR_CANCELLED) { throw InterruptException(); }
+    if (rc == TENZZA_PRIM_ERR_CANCELLED) throw InterruptException();
     CheckPrimStatus(rc, "PipelineStreamContext:stream_ring_sync_all");
 }
+
 void PipelineStreamContext::SyncAllNoThrow() const noexcept {
-    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) { return; }
+    if (stream_ring_handle_ == 0ULL || !IsPrimitivesEngineLoadedNow()) return;
     try {
         const PrimitivesApiTable &papi = GetPrimitivesApi();
         if (papi.stream_ring_sync_all != nullptr) (void)papi.stream_ring_sync_all(stream_ring_handle_, cancel_token_handle_);
@@ -179,223 +296,196 @@ void PipelineStreamContext::SyncAllNoThrow() const noexcept {
 // ============================================================================
 // PipelineBufferRegistry
 // ============================================================================
+
 void PipelineBufferRegistry::SyncTouchedMask(uint32_t mask, const PipelineStreamContext &stream_ctx) {
-    if (mask == 0u || !stream_ctx.HasActiveRing()) { return; }
-    const uint32_t n = stream_ctx.NumStreams();
-    for (uint32_t s = 0u; s < n && s < 32u; ++s) {
-        if ((mask & (1u << s)) != 0u) { stream_ctx.SyncSlot(s); }
-    }
+    if (mask == 0u || !stream_ctx.HasActiveRing()) return;
+    for (uint32_t s = 0u, n = stream_ctx.NumStreams(); s < n && s < 32u; ++s)
+        if ((mask & (1u << s)) != 0u) stream_ctx.SyncSlot(s);
 }
+
 void PipelineBufferRegistry::Publish(uint32_t buffer_id, DeviceTable &&table, std::vector<StreamScopedDeviceBuf> &&owned_bufs,
-                                     uint32_t consumer_ref_count, DeviceId device_id, uint32_t stream_slot, uint64_t approx_bytes,
-                                     const PipelineStreamContext *stream_ctx_opt) {
+                                     uint32_t consumer_ref_count, DeviceId device_id, uint32_t stream_slot,
+                                     uint64_t approx_bytes, const PipelineStreamContext *stream_ctx_opt) {
     auto existing = entries_.find(buffer_id);
     if (existing != entries_.end()) {
         if (stream_ctx_opt != nullptr) SyncTouchedMask(existing->second.touched_stream_mask, *stream_ctx_opt);
         entries_.erase(existing);
     }
     if (consumer_ref_count == 0u) {
-        if (stream_ctx_opt != nullptr) { stream_ctx_opt->SyncSlot(stream_slot); }
-        owned_bufs.clear(); table = DeviceTable();
-        return;
+        if (stream_ctx_opt != nullptr) stream_ctx_opt->SyncSlot(stream_slot);
+        owned_bufs.clear(); table = DeviceTable(); return;
     }
-    Entry entry; entry.table = std::move(table); entry.owned_bufs = std::move(owned_bufs);
-    entry.remaining_consumers = consumer_ref_count; entry.device_id = device_id;
-    entry.last_stream_slot = stream_slot; entry.touched_stream_mask = (1u << (stream_slot & 31u));
-    entry.approx_bytes = approx_bytes; entries_[buffer_id] = std::move(entry);
+    Entry e; e.table = std::move(table); e.owned_bufs = std::move(owned_bufs);
+    e.remaining_consumers = consumer_ref_count; e.device_id = device_id;
+    e.last_stream_slot = stream_slot; e.touched_stream_mask = (1u << (stream_slot & 31u)); e.approx_bytes = approx_bytes;
+    entries_[buffer_id] = std::move(e);
 }
-const PipelineBufferRegistry::Entry * PipelineBufferRegistry::AcquireReadOnly(uint32_t buffer_id) const {
-    const auto it = entries_.find(buffer_id);
-    return (it == entries_.end()) ? nullptr : &it->second;
+
+const PipelineBufferRegistry::Entry *PipelineBufferRegistry::AcquireReadOnly(uint32_t id) const {
+    auto it = entries_.find(id); return (it == entries_.end()) ? nullptr : &it->second;
 }
-bool PipelineBufferRegistry::HasBuffer(uint32_t buffer_id) const { return entries_.find(buffer_id) != entries_.end(); }
-uint32_t PipelineBufferRegistry::RemainingConsumers(uint32_t buffer_id) const {
-    const auto it = entries_.find(buffer_id);
-    return (it == entries_.end()) ? 0u : it->second.remaining_consumers;
-}
-uint32_t PipelineBufferRegistry::TouchedStreamMask(uint32_t buffer_id) const {
-    const auto it = entries_.find(buffer_id);
-    return (it == entries_.end()) ? 0u : it->second.touched_stream_mask;
-}
+bool PipelineBufferRegistry::HasBuffer(uint32_t id) const { return entries_.find(id) != entries_.end(); }
+uint32_t PipelineBufferRegistry::RemainingConsumers(uint32_t id) const { auto it = entries_.find(id); return (it == entries_.end()) ? 0u : it->second.remaining_consumers; }
+uint32_t PipelineBufferRegistry::TouchedStreamMask(uint32_t id) const { auto it = entries_.find(id); return (it == entries_.end()) ? 0u : it->second.touched_stream_mask; }
 uint64_t PipelineBufferRegistry::LiveApproxBytes() const {
-    uint64_t total = 0ULL;
-    for (auto it = entries_.begin(); it != entries_.end(); ++it) total += it->second.approx_bytes;
-    return total;
+    uint64_t total = 0ULL; for (auto it = entries_.begin(); it != entries_.end(); ++it) total += it->second.approx_bytes; return total;
 }
+
 bool PipelineBufferRegistry::ReleaseConsumer(uint32_t buffer_id, const PipelineStreamContext &stream_ctx, uint32_t consumer_stream_slot) {
-    auto it = entries_.find(buffer_id);
-    if (it == entries_.end()) { return false; }
+    auto it = entries_.find(buffer_id); if (it == entries_.end()) return false;
     Entry &e = it->second;
-    if (consumer_stream_slot == kAnyStreamSlot) {
-        const uint32_t n = std::min<uint32_t>(stream_ctx.NumStreams(), 31u); e.touched_stream_mask |= ((1u << n) - 1u);
-    } else { e.touched_stream_mask |= (1u << (consumer_stream_slot & 31u)); }
-    if (e.remaining_consumers > 0u) { --e.remaining_consumers; }
-    if (e.remaining_consumers > 0u) { return false; }
+    if (consumer_stream_slot == kAnyStreamSlot) e.touched_stream_mask |= ((1u << std::min<uint32_t>(stream_ctx.NumStreams(), 31u)) - 1u);
+    else e.touched_stream_mask |= (1u << (consumer_stream_slot & 31u));
+    if (e.remaining_consumers > 0u) --e.remaining_consumers;
+    if (e.remaining_consumers > 0u) return false;
     const uint32_t mask = e.touched_stream_mask;
-    try {
-        SyncTouchedMask(mask, stream_ctx);
-    } catch (...) {
-        stream_ctx.SyncAllNoThrow(); entries_.erase(it); throw;
-    }
-    entries_.erase(it);
-    return true;
+    try { SyncTouchedMask(mask, stream_ctx); }
+    catch (...) { stream_ctx.SyncAllNoThrow(); entries_.erase(it); throw; }
+    entries_.erase(it); return true;
 }
+
 void PipelineBufferRegistry::DrainAllOnAbort(const PipelineStreamContext &stream_ctx) noexcept {
-    try { stream_ctx.SyncAll(); } catch (...) {}
-    entries_.clear();
+    stream_ctx.SyncAllNoThrow(); entries_.clear();
 }
 
 // ============================================================================
-// LegacyExecNodeStageAdapter & GpuPipelineExecutor
+// GpuPipelineExecutor (ALL 23 ExecNodeKinds Native; Zero Legacy Bridge)
 // ============================================================================
-void LegacyExecNodeStageAdapter::Execute(ExecutionContext &exec_ctx, const ExecNode &root, const std::string &forced_variant, DeviceId device_id,
-                                         ColumnDataCollection &out_collection, ExecutionStats &stats_out,
-                                         TenzzaClientContextState *hook_state, const LegacyStageExecCallback *override_cb_opt) {
-    if (override_cb_opt != nullptr && static_cast<bool>(*override_cb_opt)) {
-        (*override_cb_opt)(exec_ctx, root, forced_variant, device_id, out_collection, stats_out, hook_state);
-        return;
-    }
-    ExecuteExecTreeOnGpu(exec_ctx, root, forced_variant, static_cast<int32_t>(device_id), out_collection, stats_out, hook_state);
-}
-GpuPipelineExecOutcome GpuPipelineExecutor::Execute(ExecutionContext &exec_ctx, const GpuPipelineGraph &graph, const ExecNode *legacy_root_opt,
+
+GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
+    ExecutionContext &exec_ctx, const GpuPipelineGraph &graph, const ExecNode *root_opt,
     TenzzaExecutionMode exec_mode, DeviceId device_id, ColumnDataCollection &out_collection,
     ExecutionStats &stats_out, TenzzaClientContextState *hook_state,
-    GpuProfileCollector *profile_opt, const LegacyStageExecCallback *legacy_override_opt) {
+    GpuProfileCollector *profile_opt, const LegacyStageExecCallback *override_cb_opt) {
     GpuPipelineExecOutcome outcome;
-    const bool allow_auto_cpu_fallback = (exec_mode == TenzzaExecutionMode::AUTO && !IsTenzzaRequired(exec_ctx.client));
-    // Step 1: <0.5 ms zero-allocation indivisible-breaker VRAM pre-check.
-    uint64_t required_bytes = 0ULL; std::string skip_reason;
-    if (DetectVramPrecheckSkipped(graph, legacy_root_opt, required_bytes, skip_reason)) {
-        if (profile_opt != nullptr) { profile_opt->RecordHostFallbackReason(skip_reason); }
+    const bool allow_auto_cpu = (exec_mode == TenzzaExecutionMode::AUTO && !IsTenzzaRequired(exec_ctx.client));
+
+    uint64_t req_bytes = 0ULL; std::string skip_reason;
+    if (DetectVramPrecheckSkipped(graph, root_opt, req_bytes, skip_reason)) {
+        if (profile_opt) profile_opt->RecordHostFallbackReason(skip_reason);
         outcome.executed_on_gpu = false; outcome.host_fallback_reason = skip_reason;
-        if (allow_auto_cpu_fallback) { outcome.cpu_fallback_requested = true; return outcome; }
-        throw GpuVramBudgetExceeded(required_bytes, 0ULL, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + skip_reason);
+        if (allow_auto_cpu) { outcome.cpu_fallback_requested = true; return outcome; }
+        throw GpuVramBudgetExceeded(req_bytes, 0ULL, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + skip_reason);
     }
-    // Step 2: Per-query StreamRing + buffer registry + AQE runtime driver (0 global statics).
-    PipelineStreamContext stream_ctx(device_id, 3u, 0ULL); PipelineBufferRegistry registry; ScopedRegistryDrain abort_guard(registry, stream_ctx);
+
+    PipelineStreamContext stream_ctx(device_id, 3u, 0ULL);
+    PipelineBufferRegistry registry;
+    ScopedRegistryDrain abort_guard(registry, stream_ctx);
+    cte_delim_detail::CteRegistryState cte_reg_state;
     AqeRuntimeDriver aqe_driver(graph.stats_feedback_sink, profile_opt, graph.execution_tier);
-    std::unordered_map<uint32_t, uint32_t> stage_consumer_counts;
-    for (size_t i = 0u; i < graph.stages.size(); ++i) {
-        const auto &ups = graph.stages[i].upstream_stage_ids;
-        for (size_t u = 0u; u < ups.size(); ++u) { ++stage_consumer_counts[ups[u]]; }
-    }
+
+    std::unordered_map<uint32_t, uint32_t> stage_consumers;
+    for (size_t i = 0u; i < graph.stages.size(); ++i)
+        for (size_t u = 0u; u < graph.stages[i].upstream_stage_ids.size(); ++u) ++stage_consumers[graph.stages[i].upstream_stage_ids[u]];
     std::unordered_map<uint32_t, std::vector<const PipelineBreaker *>> stage_breakers;
     for (size_t i = 0u; i < graph.breakers.size(); ++i) stage_breakers[graph.breakers[i].producer_stage_id].push_back(&graph.breakers[i]);
-    const std::vector<size_t> topo_indices = ComputeTopologicalStageIndices(graph); bool root_executed = false;
+    const std::vector<size_t> topo = ComputeTopologicalStageIndices(graph);
+    bool root_executed = false;
+
+    auto execute_root_native = [&](uint32_t slot, uint64_t &obs_build_rows_out, bool &measured_out) {
+        if (override_cb_opt != nullptr && static_cast<bool>(*override_cb_opt)) {
+            (*override_cb_opt)(exec_ctx, *root_opt, std::string(), device_id, out_collection, stats_out, hook_state);
+            root_executed = true; measured_out = stats_out.executed_on_gpu; return;
+        }
+        ExecRuntimeState rt(exec_ctx, static_cast<int32_t>(device_id), std::string(), stats_out, hook_state);
+        rt.execution_tier = graph.execution_tier; rt.profiler = profile_opt;
+        rt.cancel_token_handle = stream_ctx.CancelTokenHandle(); rt.active_stream = stream_ctx.GetStream(slot);
+        rt.active_node_plan = nullptr;
+        DagCteCache dag_cache(AnalyzeExecTreeForDagCte(*root_opt));
+        rt.dag_cte_cache = &dag_cache;
+
+        // Declare GPU `stage_out` strictly BEFORE stack-local sync guard so StreamRing ALWAYS
+        // syncs before GPU buffer destructors on normal exit or exception unwind.
+        DeviceTable stage_out;
+        window_sort_setop_detail::ScopedWssStreamSyncFirstGuard stage_sync_guard(stream_ctx);
+
+        bool fast_handled = false; uint64_t obs_in = 0ULL, obs_grp = 0ULL, obs_bld = 0ULL;
+        auto set_default_var = [&](const char *v, const char *fam) {
+            if (stats_out.primary_variant.empty()) { stats_out.primary_variant = v; stats_out.primary_operator_family = fam; }
+        };
+        if (IsPrimitivesEngineLoadedNow()) {
+            std::vector<const ExecNode *> ops_bu; const ExecNode *leaf_scan = nullptr;
+            if (scan_source_detail::UnwindLinearScanFilterProjChain(*root_opt, ops_bu, leaf_scan) && leaf_scan &&
+                scan_source_detail::TryExecuteScanFilterProjStageOnPipeline(rt, *root_opt, stream_ctx, stage_out)) {
+                fast_handled = true; set_default_var("scan.filtered", "filtered_scan");
+            }
+            if (!fast_handled && agg_sink_detail::TryExecuteScanFilterAggStageOnPipeline(rt, *root_opt, stream_ctx, &aqe_driver, stage_out, obs_in, obs_grp)) {
+                fast_handled = true; set_default_var("agg.a4_global_hash", "grouped_aggregate_scan");
+            }
+            if (!fast_handled && agg_sink_detail::TryExecuteTopNAggStageOnPipeline(rt, *root_opt, stream_ctx, &aqe_driver, stage_out, obs_in, obs_grp)) {
+                fast_handled = true;
+                const bool t1 = (graph.execution_tier == ExecutionTier::Tier1Base);
+                set_default_var(t1 ? "agg.a4_global_hash" : "agg.a7_bloom_topk", t1 ? "grouped_aggregate_scan" : "grouped_agg_bloom_topk");
+            }
+            if (!fast_handled && join_sink_detail::TryExecuteJoinStageOnPipeline(rt, *root_opt, stream_ctx, registry, &aqe_driver, stage_out, obs_bld, obs_in)) {
+                fast_handled = true; obs_build_rows_out = obs_bld; set_default_var("join.j2_chained", "gpu_join_pipeline");
+            }
+        }
+        if (!fast_handled) stage_out = ExecutePipelineNodeNative(rt, *root_opt, stream_ctx, registry, cte_reg_state, &aqe_driver, slot);
+        stream_ctx.SyncAll();
+        dag_cache.Clear(); stats_out.executed_on_gpu = true;
+        if (!TryDrainHostBackedTableToCollection(rt, stage_out, out_collection)) {
+            EnsureHostTableUploadedToGpu(rt, stage_out);
+            FastDownloadTableToCollection(exec_ctx.client, stage_out, static_cast<int32_t>(device_id), stream_ctx.CancelTokenHandle(), out_collection);
+        }
+        root_executed = true; measured_out = true;
+    };
+
+    auto finish_vram_ex = [&](const std::string &reason) -> bool {
+        registry.DrainAllOnAbort(stream_ctx);
+        if (profile_opt) profile_opt->RecordHostFallbackReason(reason);
+        outcome.executed_on_gpu = false; outcome.host_fallback_reason = reason;
+        outcome.aqe_triggers = aqe_driver.RecordedTriggers();
+        if (allow_auto_cpu) { outcome.cpu_fallback_requested = true; return true; }
+        return false;
+    };
+
     try {
-        for (size_t step = 0u; step < topo_indices.size(); ++step) {
-            ThrowIfContextInterrupted(exec_ctx.client); const GpuPipelineStage &stage = graph.stages[topo_indices[step]];
-            const uint32_t slot = static_cast<uint32_t>(step % stream_ctx.NumStreams()); ++outcome.stages_scheduled;
-            bool stage_has_measured_output = false; uint64_t stage_obs_build_rows = 0ULL;
-            const bool is_root_stage = (stage.stage_id == graph.root_stage_id || step + 1u == topo_indices.size());
-            // Migrated S-4C2 ScanFilterProj + S-4D ScanFilterAgg / TopNAgg push-pipeline stages
-            // via GpuScanSource + GpuAggSink + StreamRing + AqeRuntimeDriver (sync-before-free).
-            if (legacy_root_opt != nullptr && !root_executed && is_root_stage && legacy_override_opt == nullptr && IsPrimitivesEngineLoadedNow()) {
-                ExecRuntimeState rt_state(exec_ctx, static_cast<int32_t>(device_id), std::string(), stats_out, hook_state);
-                rt_state.execution_tier = graph.execution_tier; rt_state.profiler = profile_opt;
-                rt_state.cancel_token_handle = stream_ctx.CancelTokenHandle(); rt_state.active_stream = stream_ctx.GetStream(slot);
-                rt_state.active_node_plan = nullptr;
-                // Declare GPU stage_out BEFORE stack-local sync guard so StreamRing ALWAYS syncs
-                // strictly before GPU buffer destructors on normal exit or exception unwind.
-                DeviceTable stage_out; agg_sink_detail::ScopedAggStreamSyncFirstGuard stage_sync_guard(stream_ctx); bool migrated_handled = false;
-                uint64_t obs_in_rows = 0ULL, obs_groups = 0ULL, obs_build_rows = 0ULL;
-                if (stage.sink_breaker == PipelineBreakerKind::RootResult && stage.upstream_stage_ids.empty()) {
-                    std::vector<const ExecNode *> ops_bottom_up; const ExecNode *leaf_scan = nullptr;
-                    if (scan_source_detail::UnwindLinearScanFilterProjChain(
-                            *legacy_root_opt, ops_bottom_up, leaf_scan) &&
-                        leaf_scan != nullptr && scan_source_detail::TryExecuteScanFilterProjStageOnPipeline(
-                            rt_state, *legacy_root_opt, stream_ctx, stage_out)) {
-                        migrated_handled = true;
-                        if (stats_out.primary_variant.empty()) {
-                            stats_out.primary_variant = "scan.filtered"; stats_out.primary_operator_family = "filtered_scan";
-                        }
-                    }
-                }
-                if (!migrated_handled && agg_sink_detail::TryExecuteScanFilterAggStageOnPipeline(
-                        rt_state, *legacy_root_opt, stream_ctx, &aqe_driver, stage_out, obs_in_rows, obs_groups)) {
-                    migrated_handled = true;
-                    if (stats_out.primary_variant.empty()) {
-                        stats_out.primary_variant = "agg.a4_global_hash"; stats_out.primary_operator_family = "grouped_aggregate_scan";
-                    }
-                }
-                if (!migrated_handled && agg_sink_detail::TryExecuteTopNAggStageOnPipeline(
-                        rt_state, *legacy_root_opt, stream_ctx, &aqe_driver, stage_out, obs_in_rows, obs_groups)) {
-                    migrated_handled = true;
-                    if (stats_out.primary_variant.empty()) {
-                        const bool is_t1 = (graph.execution_tier == ExecutionTier::Tier1Base);
-                        stats_out.primary_variant = is_t1 ? "agg.a4_global_hash" : "agg.a7_bloom_topk";
-                        stats_out.primary_operator_family = is_t1 ? "grouped_aggregate_scan" : "grouped_agg_bloom_topk";
-                    }
-                }
-                if (!migrated_handled && join_sink_detail::TryExecuteJoinStageOnPipeline(
-                        rt_state, *legacy_root_opt, stream_ctx, registry, &aqe_driver, stage_out, obs_build_rows, obs_in_rows)) {
-                    migrated_handled = true; stage_obs_build_rows = obs_build_rows;
-                    if (stats_out.primary_variant.empty()) {
-                        stats_out.primary_variant = "join.j2_chained"; stats_out.primary_operator_family = "gpu_join_pipeline";
-                    }
-                }
-                if (migrated_handled) {
-                    stats_out.executed_on_gpu = true;
-                    if (!TryDrainHostBackedTableToCollection(rt_state, stage_out, out_collection)) {
-                        EnsureHostTableUploadedToGpu(rt_state, stage_out);
-                        FastDownloadTableToCollection(exec_ctx.client, stage_out, static_cast<int32_t>(device_id),
-                                                      stream_ctx.CancelTokenHandle(), out_collection);
-                    }
-                    root_executed = true; stage_has_measured_output = true;
-                }
-            }
-            if (legacy_root_opt != nullptr && !root_executed && is_root_stage) {
-                LegacyExecNodeStageAdapter::Execute(exec_ctx, *legacy_root_opt, std::string(), device_id, out_collection, stats_out,
-                                                    hook_state, legacy_override_opt);
-                root_executed = true; stage_has_measured_output = stats_out.executed_on_gpu;
-            }
-            if (stage.stage_id != graph.root_stage_id) {
-                const uint32_t refs = stage_consumer_counts[stage.stage_id];
-                if (refs > 0u) {
-                    DeviceTable empty_tbl; empty_tbl.device_id = static_cast<int32_t>(device_id); std::vector<StreamScopedDeviceBuf> empty_bufs;
-                    registry.Publish(stage.stage_id, std::move(empty_tbl), std::move(empty_bufs),
-                                     refs, device_id, slot, stage.estimated_vram_bytes, &stream_ctx);
-                }
+        for (size_t step = 0u; step < topo.size(); ++step) {
+            ThrowIfContextInterrupted(exec_ctx.client);
+            const GpuPipelineStage &stage = graph.stages[topo[step]];
+            const uint32_t slot = static_cast<uint32_t>(step % stream_ctx.NumStreams());
+            ++outcome.stages_scheduled;
+            bool measured = false; uint64_t obs_bld = 0ULL;
+            if (root_opt != nullptr && !root_executed && (stage.stage_id == graph.root_stage_id || step + 1u == topo.size()))
+                execute_root_native(slot, obs_bld, measured);
+            if (stage.stage_id != graph.root_stage_id && stage_consumers[stage.stage_id] > 0u) {
+                DeviceTable empty_tbl; empty_tbl.device_id = static_cast<int32_t>(device_id);
+                std::vector<StreamScopedDeviceBuf> eb;
+                registry.Publish(stage.stage_id, std::move(empty_tbl), std::move(eb), stage_consumers[stage.stage_id], device_id, slot, stage.estimated_vram_bytes, &stream_ctx);
             }
             const auto bit = stage_breakers.find(stage.stage_id);
             if (bit != stage_breakers.end()) {
-                const ExecNode *sink_node = FindStageSinkNode(stage);
+                const ExecNode *sink = stage.nodes.empty() ? nullptr : stage.nodes.back();
                 for (size_t b = 0u; b < bit->second.size(); ++b) {
                     const PipelineBreaker &br = *bit->second[b]; AqeBreakerMetrics m; m.breaker_id = br.breaker_id;
-                    const bool use_build = (br.kind == PipelineBreakerKind::HashJoinBuild && stage_obs_build_rows > 0ULL);
-                    m.actual_rows = use_build ? stage_obs_build_rows : (stage_has_measured_output ? static_cast<uint64_t>(out_collection.Count()) : br.estimated_rows);
-                    m.actual_bytes = stage_has_measured_output ? stats_out.peak_scratch_bytes : br.estimated_bytes; AqeRuntimeDecision dec;
-                    (void)aqe_driver.EvaluateBreakerReplan(br, sink_node, m, dec, stage_has_measured_output || use_build); ++outcome.breakers_evaluated;
+                    const bool use_b = (br.kind == PipelineBreakerKind::HashJoinBuild && obs_bld > 0ULL);
+                    m.actual_rows = use_b ? obs_bld : (measured ? static_cast<uint64_t>(out_collection.Count()) : br.estimated_rows);
+                    m.actual_bytes = measured ? stats_out.peak_scratch_bytes : br.estimated_bytes;
+                    AqeRuntimeDecision dec; (void)aqe_driver.EvaluateBreakerReplan(br, sink, m, dec, measured || use_b);
+                    ++outcome.breakers_evaluated;
                 }
             }
-            for (size_t u = 0u; u < stage.upstream_stage_ids.size(); ++u) {
-                (void)registry.ReleaseConsumer(stage.upstream_stage_ids[u], stream_ctx, slot);
-            }
+            for (size_t u = 0u; u < stage.upstream_stage_ids.size(); ++u) (void)registry.ReleaseConsumer(stage.upstream_stage_ids[u], stream_ctx, slot);
         }
-        if (legacy_root_opt != nullptr && !root_executed) {
-            LegacyExecNodeStageAdapter::Execute(exec_ctx, *legacy_root_opt, std::string(),
-                                                device_id, out_collection, stats_out, hook_state, legacy_override_opt);
-            root_executed = true;
-        }
-        stream_ctx.SyncAll(); registry.DrainAllOnAbort(stream_ctx); outcome.executed_on_gpu = true; outcome.cpu_fallback_requested = false;
+        if (root_opt != nullptr && !root_executed) { uint64_t ob = 0ULL; bool ms = false; execute_root_native(0u, ob, ms); }
+        stream_ctx.SyncAll(); registry.DrainAllOnAbort(stream_ctx);
+        outcome.executed_on_gpu = true; outcome.cpu_fallback_requested = false;
         outcome.aqe_triggers = aqe_driver.RecordedTriggers();
         return outcome;
     } catch (const InterruptException &) {
         registry.DrainAllOnAbort(stream_ctx); throw;
-    } catch (const GpuVramBudgetExceeded &vram_ex) {
-        registry.DrainAllOnAbort(stream_ctx); const std::string reason(vram_ex.what());
-        if (profile_opt != nullptr) { profile_opt->RecordHostFallbackReason(reason); }
-        outcome.executed_on_gpu = false; outcome.host_fallback_reason = reason; outcome.aqe_triggers = aqe_driver.RecordedTriggers();
-        if (allow_auto_cpu_fallback) { outcome.cpu_fallback_requested = true; return outcome; }
+    } catch (const GpuVramBudgetExceeded &ex) {
+        if (finish_vram_ex(ex.what())) return outcome;
         throw;
-    } catch (const OutOfMemoryException &oom_ex) {
-        registry.DrainAllOnAbort(stream_ctx); GpuVramBudgetExceeded typed_ex = WrapOomAsVramBudgetExceeded(device_id, oom_ex.what());
-        const std::string reason(typed_ex.what());
-        if (profile_opt != nullptr) { profile_opt->RecordHostFallbackReason(reason); }
-        outcome.executed_on_gpu = false; outcome.host_fallback_reason = reason; outcome.aqe_triggers = aqe_driver.RecordedTriggers();
-        if (allow_auto_cpu_fallback) { outcome.cpu_fallback_requested = true; return outcome; }
-        throw typed_ex;
-    } catch (...) { registry.DrainAllOnAbort(stream_ctx); throw; }
+    } catch (const OutOfMemoryException &oom) {
+        GpuVramBudgetExceeded typed = WrapOomAsVramBudgetExceeded(device_id, oom.what());
+        if (finish_vram_ex(typed.what())) return outcome;
+        throw typed;
+    } catch (...) {
+        registry.DrainAllOnAbort(stream_ctx); throw;
+    }
 }
+
 } // namespace tenzza
 } // namespace duckdb
