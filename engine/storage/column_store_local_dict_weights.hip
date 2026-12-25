@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ephemeral LocalDict Compressed-Domain Weighted Extraction (Tenzza A3).
 // Pure native GPU dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
+#include "common/storage_views/vn_dict_view.hpp"
 #include "storage/block_fsst_sym_cache.hpp"
 #include "storage/column_store_internal.hpp"
 #include "runtime/device_context.hpp"
@@ -379,15 +380,16 @@ struct LocalDictWeightsHandle {
 __device__ __forceinline__ tenzza::tl::VarcharNativeRowSpan LocalDictReadSlotSpanDev(
     const VarcharNativeSegDesc &seg, uint32_t code,
     const uint32_t *d_idx, const uint8_t *d_bytes) {
-    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-        seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) {
-        const uint32_t *idx_buf = d_idx ? (d_idx + seg.idx_off) : nullptr;
-        const uint8_t *seg_bytes = d_bytes ? (d_bytes + seg.bytes_off) : nullptr;
-        return tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+    using tenzza::common::storage_views::IsDictSeg;
+    using tenzza::common::storage_views::IsFsstFlatSeg;
+    using tenzza::common::storage_views::IsUncompInblockSeg;
+    using tenzza::common::storage_views::VNativeDictView;
+    if (IsDictSeg(seg)) {
+        const auto view = VNativeDictView::FromSeg(seg, nullptr, d_idx, d_bytes);
+        return static_cast<tenzza::tl::VarcharNativeRowSpan>(view.ReadEntryRaw(code));
     }
     tenzza::tl::VarcharNativeRowSpan out{};
-    if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+    if (IsFsstFlatSeg(seg)) {
         // Admitted only when has_symtable == 0 (constant empty string "").
         return out;
     }
@@ -398,7 +400,7 @@ __device__ __forceinline__ tenzza::tl::VarcharNativeRowSpan LocalDictReadSlotSpa
     const uint32_t row_in_seg = code - 1u;
     const uint32_t *idx_buf = d_idx ? (d_idx + seg.idx_off) : nullptr;
     const uint8_t *seg_bytes = d_bytes ? (d_bytes + seg.bytes_off) : nullptr;
-    if (seg.encoding == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK) {
+    if (IsUncompInblockSeg(seg)) {
         if (!idx_buf) return out;
         const uint32_t end_off = idx_buf[row_in_seg];
         const uint32_t prev_off = (row_in_seg > 0u) ? idx_buf[row_in_seg - 1u] : 0u;
@@ -409,7 +411,7 @@ __device__ __forceinline__ tenzza::tl::VarcharNativeRowSpan LocalDictReadSlotSpa
                       : nullptr;
         return out;
     }
-    // TENZZA_VNATIVE_SEG_FALLBACK_FLAT: forward offsets idx_buf[row]..idx_buf[row + 1]
+    // Fallback flat segment: forward offsets idx_buf[row]..idx_buf[row + 1]
     if (!idx_buf) return out;
     const uint32_t b0 = idx_buf[row_in_seg];
     const uint32_t b1 = idx_buf[row_in_seg + 1u];
@@ -472,7 +474,7 @@ __global__ void LocalDictFilteredCountWeightsKernel(
                 ? (d_valid_bits + (seg.valid_off >> 3u))
                 : nullptr;
 
-        if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+        if (tenzza::common::storage_views::IsFsstFlatSeg(seg)) {
             // Admitted only when has_symtable == 0 (all valid rows are empty string "").
             uint32_t loc_valid = 0u;
             uint64_t loc_null = 0ULL;
@@ -512,8 +514,7 @@ __global__ void LocalDictFilteredCountWeightsKernel(
             continue;
         }
 
-        if (seg.encoding == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK ||
-            seg.encoding == TENZZA_VNATIVE_SEG_FALLBACK_FLAT) {
+        if (tenzza::common::storage_views::IsFlatSeg(seg)) {
             uint64_t loc_null = 0ULL;
             for (uint32_t r = tile.row_start + tx; r < r_end; r += 256u) {
                 if (d_filter_bitmask != nullptr) {
@@ -542,7 +543,7 @@ __global__ void LocalDictFilteredCountWeightsKernel(
             continue;
         }
 
-        // TENZZA_VNATIVE_SEG_LOCAL_DICT
+        // Local-dict / dict-FSST segment via VNativeDictView
         const uint32_t nonnull_slots = (seg.num_entries > 1u) ? (seg.num_entries - 1u) : 0u;
         const uint32_t smem_n = (nonnull_slots < kLdSmemHistCap) ? nonnull_slots : kLdSmemHistCap;
         for (uint32_t i = tx; i < smem_n; i += 256u) {
@@ -550,7 +551,8 @@ __global__ void LocalDictFilteredCountWeightsKernel(
         }
         __syncthreads();
 
-        const uint8_t *packed = d_packed ? (d_packed + seg.packed_off) : nullptr;
+        const auto dict_view = tenzza::common::storage_views::VNativeDictView::FromSeg(
+            seg, d_packed, nullptr, nullptr, nullptr, d_valid_bits);
         uint64_t loc_null = 0ULL;
         for (uint32_t r = tile.row_start + tx; r < r_end; r += 256u) {
             if (d_filter_bitmask != nullptr) {
@@ -559,19 +561,8 @@ __global__ void LocalDictFilteredCountWeightsKernel(
                     continue;
                 }
             }
-            if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vwords, r)) {
-                ++loc_null;
-                continue;
-            }
-            uint32_t code = 0u;
-            if (packed != nullptr && seg.bit_width > 0u) {
-                if (seg.bit_width == 32u) {
-                    code = tenzza::tl::ReadU32Unaligned(packed + static_cast<uint64_t>(r) * 4ULL);
-                } else {
-                    code = tenzza::tl::UnpackBitpackedU32(packed, r, seg.bit_width);
-                }
-            }
-            if (code == 0u || code >= seg.num_entries) {
+            const uint32_t code = dict_view.ReadCode(r);
+            if (code == 0u) {
                 ++loc_null;
                 continue;
             }
@@ -620,9 +611,7 @@ __global__ void LocalDictSumPrecompNullWeightsKernel(
         if (seg.row_count == 0u) continue;
         if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             loc += static_cast<uint64_t>(seg.row_count);
-        } else if ((seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                    seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST) &&
-                   seg.num_entries > 0u) {
+        } else if (tenzza::common::storage_views::IsDictSeg(seg) && seg.num_entries > 0u) {
             loc += static_cast<uint64_t>(d_local_weights[seg.weights_off]);
         }
     }
@@ -683,8 +672,7 @@ __global__ void LocalDictCompactSurvivingMetaKernel(
         const LocalDictEntryTile tile = d_tiles[ti];
         const VarcharNativeSegDesc seg = d_segs[tile.seg_idx];
         const uint32_t *precomp_w = UsePrecompWeights ? (d_local_weights + seg.weights_off) : nullptr;
-        const bool is_df = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                            seg.has_symtable != 0u && d_fsst_slens != nullptr);
+        const bool is_df = tenzza::common::storage_views::HasDictFsstSlenTable(seg, d_fsst_slens);
         if (is_df) {
             s_len.Load(d_fsst_slens, seg.fsst_seg_id, loaded_fsst);
         }
@@ -759,8 +747,7 @@ __global__ void LocalDictMaterializeKernel(
                 if (seg_first == seg_last) {
                     s_uniform_seg = seg_first;
                     const VarcharNativeSegDesc &seg = d_segs[seg_first];
-                    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                        d_fsst_syms != nullptr && d_fsst_slens != nullptr) {
+                    if (tenzza::common::storage_views::HasDictFsstSymtable(seg, d_fsst_syms, d_fsst_slens)) {
                         s_use_smem_fsst = 1u;
                     }
                 }
@@ -788,9 +775,7 @@ __global__ void LocalDictMaterializeKernel(
                         if (s_use_smem_fsst != 0u) {
                             (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_fsst.sym,
                                                                s_fsst.slen, dst, 0u);
-                        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                                   seg.has_symtable != 0u && d_fsst_syms != nullptr &&
-                                   d_fsst_slens != nullptr) {
+                        } else if (tenzza::common::storage_views::HasDictFsstSymtable(seg, d_fsst_syms, d_fsst_slens)) {
                             const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
                             (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len,
                                                                d_fsst_syms + fbase,
@@ -901,9 +886,7 @@ __global__ void LocalDictMaterializeSliceKernel(
                     if (seg_first == seg_last) {
                         s_uniform_seg = seg_first;
                         const VarcharNativeSegDesc &seg = d_segs[seg_first];
-                        if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                            seg.has_symtable != 0u && d_fsst_syms != nullptr &&
-                            d_fsst_slens != nullptr) {
+                        if (tenzza::common::storage_views::HasDictFsstSymtable(seg, d_fsst_syms, d_fsst_slens)) {
                             s_use_smem_fsst = 1u;
                         }
                     }
@@ -933,9 +916,7 @@ __global__ void LocalDictMaterializeSliceKernel(
                         if (s_use_smem_fsst != 0u) {
                             (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, s_fsst.sym,
                                                                s_fsst.slen, dst, 0u);
-                        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                                   seg.has_symtable != 0u && d_fsst_syms != nullptr &&
-                                   d_fsst_slens != nullptr) {
+                        } else if (tenzza::common::storage_views::HasDictFsstSymtable(seg, d_fsst_syms, d_fsst_slens)) {
                             const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
                             (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len,
                                                                d_fsst_syms + fbase,
@@ -1025,8 +1006,7 @@ __global__ void LocalDictMaterializeGatherKernel(
                     LocalDictReadSlotSpanDev(seg, d_surv_code[gid], d_idx, d_bytes);
                 if (!sp.is_null && sp.ptr != nullptr) {
                     uint8_t *dst = d_out_bytes + off64;
-                    if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable != 0u &&
-                        d_fsst_syms != nullptr && d_fsst_slens != nullptr) {
+                    if (tenzza::common::storage_views::HasDictFsstSymtable(seg, d_fsst_syms, d_fsst_slens)) {
                         const uint64_t fbase = static_cast<uint64_t>(seg.fsst_seg_id) * 256ULL;
                         (void)tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len,
                                                            d_fsst_syms + fbase,
@@ -1152,10 +1132,7 @@ static int32_t LocalDictWeightsPrepareImpl(
         uint64_t seg_slots = 0ULL;
         if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             seg_slots = 0ULL;
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-                   (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST &&
-                    (seg.has_symtable == 0u ||
-                     (col.d_fsst_syms != nullptr && col.d_fsst_slens != nullptr)))) {
+        } else if (tenzza::common::storage_views::IsDecodableDictSeg(seg, col.d_fsst_syms, col.d_fsst_slens)) {
             if (seg.num_entries == 0u) {
                 seg_slots = 0ULL;
                 use_precomp = false;
@@ -1172,12 +1149,11 @@ static int32_t LocalDictWeightsPrepareImpl(
                     use_precomp = false;
                 }
             }
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST && seg.has_symtable == 0u) {
+        } else if (tenzza::common::storage_views::IsFsstFlatSeg(seg) && seg.has_symtable == 0u) {
             // Constant empty-string segment (with optional validity bitmask).
             seg_slots = 1ULL;
             use_precomp = false;
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK ||
-                   seg.encoding == TENZZA_VNATIVE_SEG_FALLBACK_FLAT) {
+        } else if (tenzza::common::storage_views::IsFlatSeg(seg)) {
             seg_slots = static_cast<uint64_t>(active_rows);
             need_idx = true;
             use_precomp = false;

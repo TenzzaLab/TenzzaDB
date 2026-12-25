@@ -2,13 +2,15 @@
 // Inline key packing, key tuple hashing/equality/comparison, and VNative segment cursors.
 #pragma once
 
+#include "common/hash_and_keys/hash_primitives.hpp"
+#include "common/hash_and_keys/key_encoding.hpp"
 #include "ops/agg/agg_value_access.hpp"
 
 namespace tenzza::agg {
 
 __host__ __device__ inline uint64_t HashSingleValue(const GaggDeviceCol &col, uint64_t row) {
     if (col.val_transform != TENZZA_AGG_VAL_IDENTITY) {
-        return SplitMix64(EncodeTotalOrderKey64(col, row));
+        return tenzza::common::hash::SplitMix64(EncodeTotalOrderKey64(col, row));
     }
     switch (col.dtype) {
     case TENZZA_DTYPE_I8:
@@ -22,10 +24,10 @@ __host__ __device__ inline uint64_t HashSingleValue(const GaggDeviceCol &col, ui
     case TENZZA_DTYPE_BOOL:
     case TENZZA_DTYPE_F32:
     case TENZZA_DTYPE_F64:
-        return SplitMix64(EncodeTotalOrderKey64(col, row));
+        return tenzza::common::hash::SplitMix64(EncodeTotalOrderKey64(col, row));
     case TENZZA_DTYPE_I128: {
         const TenzzaI128 v = static_cast<const TenzzaI128 *>(col.data)[row];
-        return CombineHash64(SplitMix64(v.lo), SplitMix64(static_cast<uint64_t>(v.hi)));
+        return tenzza::common::hash::CombineHash64(tenzza::common::hash::SplitMix64(v.lo), tenzza::common::hash::SplitMix64(static_cast<uint64_t>(v.hi)));
     }
     case TENZZA_DTYPE_VARCHAR:
         return HashVarcharRow(col, row);
@@ -84,26 +86,19 @@ __host__ __device__ inline bool CanPackKeyAsU32(const GaggDeviceCol &col) {
 }
 
 __host__ __device__ inline uint32_t InlineKeyColValBits(const GaggDeviceCol &col) {
+    tenzza::common::keys::CompositeKeyColumnDesc desc{};
     if (col.is_flex_varchar == 2u) {
-        return (col.d_flex != nullptr && col.byte_count < 0xFFFFFFFFULL) ? 32u : 0u;
+        if (col.d_flex == nullptr || col.byte_count >= 0xFFFFFFFFULL) return 0u;
+        desc.is_dict_u32 = 1u;
+        return tenzza::common::keys::CompositeColBitWidth(desc, /*allow_float_inline=*/false);
     }
-    if (col.is_flex_varchar != 0u || col.data == nullptr || !IsFixed64EncodableDType(col.dtype) ||
-        col.dtype == TENZZA_DTYPE_F32 || col.dtype == TENZZA_DTYPE_F64) {
+    if (col.is_flex_varchar != 0u || col.data == nullptr || !IsFixed64EncodableDType(col.dtype)) {
         return 0u;
     }
-    if (col.dtype == TENZZA_DTYPE_BOOL) return 1u;
-    if (col.dtype == TENZZA_DTYPE_I8 || col.dtype == TENZZA_DTYPE_U8) return 8u;
-    if (col.dtype == TENZZA_DTYPE_I16 || col.dtype == TENZZA_DTYPE_U16) return 16u;
-    if (col.dtype == TENZZA_DTYPE_I32 || col.dtype == TENZZA_DTYPE_U32) {
-        return 32u;
-    }
-    if (col.dtype == TENZZA_DTYPE_I64 || col.dtype == TENZZA_DTYPE_U64) {
-        if (col.fixed_width == 1u) return 8u;
-        if (col.fixed_width == 2u) return 16u;
-        if (col.fixed_width == 4u) return 32u;
-        return 64u;
-    }
-    return 0u;
+    desc.dtype = col.dtype;
+    desc.fixed_width = col.fixed_width;
+    desc.has_nulls = col.has_nulls;
+    return tenzza::common::keys::CompositeColBitWidth(desc, /*allow_float_inline=*/false);
 }
 
 struct InlineKeyPackPlan {
@@ -124,116 +119,45 @@ struct InlineKeyMaterializeView {
     const uint64_t *d_k1 = nullptr;
 };
 
+static_assert(TENZZA_AGG_MAX_KEYS == tenzza::common::keys::kCompositeMaxKeys,
+              "TENZZA_AGG_MAX_KEYS must match kCompositeMaxKeys");
+
 __host__ __device__ inline InlineKeyPackPlan BuildInlineKeyPackPlan(const GaggKeySet &keys) {
     InlineKeyPackPlan p{};
     if (keys.num_keys == 0u || keys.num_keys > TENZZA_AGG_MAX_KEYS) return p;
     p.num_keys = static_cast<uint8_t>(keys.num_keys);
     for (uint32_t k = 0u; k < TENZZA_AGG_MAX_KEYS; ++k) p.valid_word[k] = 0xFFu;
 
-    // Fast path 1: single non-null fixed-width <= 64-bit column (excluding F32/F64 so
-    // GROUP BY / DISTINCT preserves original signed-zero bits via rep_row_id).
-    if (keys.num_keys == 1u) {
-        const GaggDeviceCol &c0 = keys.cols[0];
-        if (c0.has_nulls == 0u && c0.is_flex_varchar == 0u && c0.data != nullptr &&
-            IsFixed64EncodableDType(c0.dtype) && c0.dtype != TENZZA_DTYPE_F32 &&
-            c0.dtype != TENZZA_DTYPE_F64) {
-            p.mode = 1u;
-            p.fast_kind = 1u;
-            p.word_idx[0] = 0u;
-            p.val_shift[0] = 0u;
-            p.val_bits[0] = 64u;
-            return p;
-        }
-    }
-    // Fast path 2: two non-null fixed-width <= 32-bit columns.
-    if (keys.num_keys == 2u && CanPackKeyAsU32(keys.cols[0]) && CanPackKeyAsU32(keys.cols[1])) {
-        p.mode = 1u;
-        p.fast_kind = 2u;
-        p.word_idx[0] = 0u;
-        p.val_shift[0] = 32u;
-        p.val_bits[0] = 32u;
-        p.word_idx[1] = 0u;
-        p.val_shift[1] = 0u;
-        p.val_bits[1] = 32u;
-        return p;
-    }
-
-    uint32_t vbits[TENZZA_AGG_MAX_KEYS]{};
-    uint8_t needs_vb[TENZZA_AGG_MAX_KEYS]{};
-    uint32_t total_bits = 0u;
-    uint8_t any_vdict = 0u;
+    tenzza::common::keys::CompositeKeyColumnDesc descs[TENZZA_AGG_MAX_KEYS]{};
     for (uint32_t k = 0u; k < keys.num_keys; ++k) {
         const GaggDeviceCol &c = keys.cols[k];
-        const uint32_t vb = InlineKeyColValBits(c);
-        if (vb == 0u) return p;
-        if (c.is_flex_varchar == 2u) any_vdict = 1u;
-        const uint8_t nv = (c.is_flex_varchar == 0u && c.has_nulls != 0u) ? 1u : 0u;
-        vbits[k] = vb;
-        needs_vb[k] = nv;
-        total_bits += vb + static_cast<uint32_t>(nv);
-    }
-    p.has_vdict = any_vdict;
-
-    // General 64-bit inline packing (supports nullable keys, TENZZA_COL_VARCHAR_DICT, 3-4+ narrow keys).
-    if (total_bits <= 64u) {
-        uint32_t bit = 0u;
-        for (uint32_t k = 0u; k < keys.num_keys; ++k) {
-            p.word_idx[k] = 0u;
-            p.val_shift[k] = static_cast<uint8_t>(bit);
-            p.val_bits[k] = static_cast<uint8_t>(vbits[k]);
-            bit += vbits[k];
-            if (needs_vb[k] != 0u) {
-                p.valid_word[k] = 0u;
-                p.valid_bit[k] = static_cast<uint8_t>(bit);
-                ++bit;
+        if (c.is_flex_varchar == 2u) {
+            if (c.d_flex == nullptr || c.byte_count >= 0xFFFFFFFFULL) return p;
+            descs[k].is_dict_u32 = 1u;
+        } else {
+            if (c.is_flex_varchar != 0u || c.data == nullptr || !IsFixed64EncodableDType(c.dtype)) {
+                return p;
             }
+            descs[k].dtype = c.dtype;
+            descs[k].fixed_width = c.fixed_width;
+            descs[k].has_nulls = c.has_nulls;
+            descs[k].is_dict_u32 = 0u;
         }
-        p.mode = 1u;
-        p.fast_kind = 0u;
-        return p;
     }
 
-    // Fast path 3: two non-null fixed-width 64-bit columns -> 128-bit inline key.
-    if (keys.num_keys == 2u && any_vdict == 0u && needs_vb[0] == 0u && needs_vb[1] == 0u) {
-        p.mode = 2u;
-        p.fast_kind = 3u;
-        p.word_idx[0] = 0u;
-        p.val_shift[0] = 0u;
-        p.val_bits[0] = 64u;
-        p.word_idx[1] = 1u;
-        p.val_shift[1] = 0u;
-        p.val_bits[1] = 64u;
-        return p;
-    }
-
-    // General 128-bit inline packing: First-Fit Decreasing over power-of-two value widths into
-    // two 64-bit words, then pack any 1-bit validity flags into remaining bits.
-    if (total_bits <= 128u) {
-        uint32_t used[2] = {0u, 0u};
-        const uint32_t sizes[5] = {64u, 32u, 16u, 8u, 1u};
-        for (uint32_t si = 0u; si < 5u; ++si) {
-            const uint32_t sz = sizes[si];
-            for (uint32_t k = 0u; k < keys.num_keys; ++k) {
-                if (vbits[k] != sz) continue;
-                uint8_t w = (used[0] + sz <= 64u) ? 0u : ((used[1] + sz <= 64u) ? 1u : 0xFFu);
-                if (w == 0xFFu) return p;
-                p.word_idx[k] = w;
-                p.val_shift[k] = static_cast<uint8_t>(used[w]);
-                p.val_bits[k] = static_cast<uint8_t>(sz);
-                used[w] += sz;
-            }
-        }
-        for (uint32_t k = 0u; k < keys.num_keys; ++k) {
-            if (needs_vb[k] == 0u) continue;
-            uint8_t w = (used[0] < 64u) ? 0u : ((used[1] < 64u) ? 1u : 0xFFu);
-            if (w == 0xFFu) return p;
-            p.valid_word[k] = w;
-            p.valid_bit[k] = static_cast<uint8_t>(used[w]);
-            ++used[w];
-        }
-        p.mode = 2u;
-        p.fast_kind = 0u;
-        return p;
+    const auto cp = tenzza::common::keys::BuildCompositeKeyPackPlan(
+        descs, keys.num_keys, /*allow_float_inline=*/false);
+    if (cp.mode == 0u) return p;
+    p.mode = cp.mode;
+    p.num_keys = cp.num_keys;
+    p.fast_kind = cp.fast_kind;
+    p.has_vdict = cp.has_dict;
+    for (uint32_t k = 0u; k < TENZZA_AGG_MAX_KEYS; ++k) {
+        p.word_idx[k] = cp.word_idx[k];
+        p.val_shift[k] = cp.val_shift[k];
+        p.val_bits[k] = cp.val_bits[k];
+        p.valid_word[k] = cp.valid_word[k];
+        p.valid_bit[k] = cp.valid_bit[k];
     }
     return p;
 }
@@ -301,11 +225,9 @@ __host__ __device__ inline uint64_t LoadInlineFixed64KeyWithPlan(const GaggKeySe
                                                                  uint64_t row) {
     if (plan.fast_kind == 1u) return EncodeTotalOrderKey64Fixed(keys.cols[0], row);
     if (plan.fast_kind == 2u) {
-        const uint64_t hi = static_cast<uint64_t>(
-            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[0], row)));
-        const uint64_t lo = static_cast<uint64_t>(
+        return tenzza::common::keys::PackPairU32ToU64(
+            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[0], row)),
             static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[1], row)));
-        return (hi << 32u) | lo;
     }
     uint64_t packed = 0ULL;
     for (uint32_t k = 0u; k < plan.num_keys; ++k) {
@@ -326,11 +248,9 @@ __host__ __device__ inline uint64_t LoadInlineFixed64Key(const GaggKeySet &keys,
     }
     if (keys.num_keys == 2u && keys.cols[0].has_nulls == 0u && keys.cols[1].has_nulls == 0u &&
         keys.cols[0].is_flex_varchar == 0u && keys.cols[1].is_flex_varchar == 0u) {
-        const uint64_t hi = static_cast<uint64_t>(
-            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[0], row)));
-        const uint64_t lo = static_cast<uint64_t>(
+        return tenzza::common::keys::PackPairU32ToU64(
+            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[0], row)),
             static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[1], row)));
-        return (hi << 32u) | lo;
     }
     uint64_t packed = 0ULL;
     uint32_t bit = 0u;
@@ -388,12 +308,9 @@ __host__ __device__ inline void LoadInlineFixed128Key(const GaggKeySet &keys, ui
 }
 
 __host__ __device__ inline uint64_t HashInlineFixed2Key128(const GaggKeySet &keys, uint64_t row) {
-    uint64_t k0 = 0ULL;
-    uint64_t k1 = 0ULL;
-    LoadInlineFixed128Key(keys, row, k0, k1);
-    uint64_t h = 0x243F6A8885A308D3ULL;
-    h = CombineHash64(h, SplitMix64(k0));
-    h = CombineHash64(h, SplitMix64(k1));
+    tenzza::common::keys::CompositeKey128 ck{};
+    LoadInlineFixed128Key(keys, row, ck.w0, ck.w1);
+    const uint64_t h = tenzza::common::keys::HashCompositeKey128(ck);
     return (h == 0ULL) ? 1ULL : h;
 }
 
@@ -451,9 +368,9 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
             if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
                 const uint32_t code = NormGaggDictCode(fref, row);
                 if (code == 0xFFFFFFFFu) {
-                    h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+                    h = tenzza::common::hash::CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                 } else {
-                    h = CombineHash64(h, SplitMix64(static_cast<uint64_t>(code)));
+                    h = tenzza::common::hash::CombineHash64(h, tenzza::common::hash::SplitMix64(static_cast<uint64_t>(code)));
                 }
             } else if (fc.kind == 1 && IsSingleSegUniqueDictFsstDev(fc.vn, 0u)) {
                 uint64_t r_vn = row;
@@ -470,16 +387,16 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
                     }
                 }
                 if (is_null) {
-                    h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+                    h = tenzza::common::hash::CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                 } else {
-                    h = CombineHash64(h, SplitMix64(static_cast<uint64_t>(code)));
+                    h = tenzza::common::hash::CombineHash64(h, tenzza::common::hash::SplitMix64(static_cast<uint64_t>(code)));
                 }
             } else if (fc.kind == 1 && fc.d_row_ids == nullptr) {
                 uint32_t r_in_seg = 0u;
                 const uint32_t seg_idx =
                     tenzza::storage::internal::FindVNativeSegDev(fc.vn, row, r_in_seg);
                 if (seg_idx == 0xFFFFFFFFu) {
-                    h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+                    h = tenzza::common::hash::CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                 } else {
                     bool hashed_fast = false;
                     if (fref.d_ephemeral_dict_h64 != nullptr &&
@@ -491,10 +408,10 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
                             if (TryReadVNativeLocalDictFromSeg(fc.vn, seg_idx, r_in_seg, code,
                                                                is_null)) {
                                 if (is_null) {
-                                    h = CombineHash64(
+                                    h = tenzza::common::hash::CombineHash64(
                                         h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                                 } else {
-                                    h = CombineHash64(h, fref.d_ephemeral_dict_h64[seg_base + code]);
+                                    h = tenzza::common::hash::CombineHash64(h, fref.d_ephemeral_dict_h64[seg_base + code]);
                                 }
                                 hashed_fast = true;
                             }
@@ -506,9 +423,9 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
                         const auto sp = tenzza::storage::internal::ReadVNativeSegRowDev(
                             fc.vn, seg_idx, r_in_seg, sym, slen);
                         if (sp.is_null != 0u) {
-                            h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+                            h = tenzza::common::hash::CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                         } else {
-                            h = CombineHash64(h, FastVNativeRowHash64Dev(sp, sym, slen));
+                            h = tenzza::common::hash::CombineHash64(h, FastVNativeRowHash64Dev(sp, sym, slen));
                         }
                     }
                 }
@@ -517,18 +434,18 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
                 const uint8_t *slen = nullptr;
                 const auto sp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
                 if (sp.is_null != 0u) {
-                    h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+                    h = tenzza::common::hash::CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                 } else {
-                    h = CombineHash64(h, FastVNativeRowHash64Dev(sp, sym, slen));
+                    h = tenzza::common::hash::CombineHash64(h, FastVNativeRowHash64Dev(sp, sym, slen));
                 }
             }
 #endif
             continue;
         }
         if (!ColRowValid(col, row)) {
-            h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+            h = tenzza::common::hash::CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
         } else {
-            h = CombineHash64(h, HashSingleValue(col, row));
+            h = tenzza::common::hash::CombineHash64(h, HashSingleValue(col, row));
         }
     }
     return (h == 0ULL) ? 1ULL : h;
@@ -754,7 +671,7 @@ __device__ inline uint64_t HashVNativeKeyWithSlot(const GaggFlexVarcharRef &fref
         if (code == 0u || code >= slot.num_entries) {
             return 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(key_k);
         }
-        return SplitMix64(static_cast<uint64_t>(code));
+        return tenzza::common::hash::SplitMix64(static_cast<uint64_t>(code));
     }
     if (slot.IsLocalDict() != 0u && slot.seg_base != 0xFFFFFFFFu) {
         if (!tenzza::tl::ValidityBitIsValid(slot.ValidKind(), slot.vwords, row_in_seg)) {
@@ -819,10 +736,10 @@ __device__ inline uint64_t FastHashKeyWithCursor(const GaggKeySet &keys, uint64_
                     const uint64_t term =
                         (code == 0xFFFFFFFFu)
                             ? (0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k))
-                            : SplitMix64(static_cast<uint64_t>(code));
-                    h = CombineHash64(h, term);
+                            : tenzza::common::hash::SplitMix64(static_cast<uint64_t>(code));
+                    h = tenzza::common::hash::CombineHash64(h, term);
                 } else {
-                    h = CombineHash64(h, HashVNativeKeyWithSlot(fref, k, row, cur.s0));
+                    h = tenzza::common::hash::CombineHash64(h, HashVNativeKeyWithSlot(fref, k, row, cur.s0));
                 }
             } else {
                 const bool valid =
@@ -832,9 +749,9 @@ __device__ inline uint64_t FastHashKeyWithCursor(const GaggKeySet &keys, uint64_
                                ? ((col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u))
                                : RowIsValid(col.valid_bits, row));
                 if (!valid) {
-                    h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+                    h = tenzza::common::hash::CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                 } else {
-                    h = CombineHash64(h, SplitMix64(EncodeTotalOrderKey64Fixed(col, row)));
+                    h = tenzza::common::hash::CombineHash64(h, tenzza::common::hash::SplitMix64(EncodeTotalOrderKey64Fixed(col, row)));
                 }
             }
         }
@@ -961,7 +878,7 @@ __device__ __forceinline__ uint32_t ResolveInlineKeyGid(const InlineKeyGidLookup
         return ReadOnlyLoadU32(&lk.d_slot_gid[lk.ht_cap]);
     }
     const uint64_t cap_mask = lk.ht_cap - 1ULL;
-    uint64_t sl = SplitMix64(key) & cap_mask;
+    uint64_t sl = tenzza::common::hash::SplitMix64(key) & cap_mask;
     for (uint64_t step = 0ULL; step < lk.ht_cap; ++step) {
         const uint64_t cur = ReadOnlyLoadU64(&lk.d_inline_keys[sl]);
         if (cur == key) return ReadOnlyLoadU32(&lk.d_slot_gid[sl]);

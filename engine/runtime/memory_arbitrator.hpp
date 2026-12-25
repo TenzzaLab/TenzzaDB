@@ -6,6 +6,7 @@
 #pragma once
 
 #include "tenzza_primitives_api.h"
+#include "common/runtime_utils/memory_arbitrator_core.hpp"
 #include "runtime/gpu_compat.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/host_spill.hpp"
@@ -55,43 +56,11 @@ public:
     uint64_t ColdUploadHeadroomBytes() const noexcept;
 
 private:
-    struct PoolArenaExtent {
-        uint64_t off = 0ULL;
-        uint64_t len = 0ULL;
-    };
-
-    struct PoolArenaSlab {
-        uint64_t id = 0ULL;
-        uint8_t *base = nullptr;
-        uint64_t bytes = 0ULL;
-        uint64_t used_bytes = 0ULL;
-        uint64_t last_use_seq = 0ULL;
-        std::vector<PoolArenaExtent> free_extents; // ascending by off, always coalesced
-    };
-
-    struct LiveAllocMeta {
-        uint64_t req_bytes = 0ULL;
-        uint64_t alloc_bytes = 0ULL;
-        uint64_t slab_id = 0ULL; // 0 == standalone unpooled hipMalloc
-        uint64_t slab_off = 0ULL;
-        uint64_t query_id = 0ULL;
-        int32_t pool_class = static_cast<int32_t>(TENZZA_MEM_POOL_QUERY);
-        int32_t _pad = 0;
-    };
-
-    struct QueryLease {
-        uint64_t query_id = 0ULL;
-        uint64_t soft_quota_bytes = 0ULL;
-        uint64_t live_bytes = 0ULL;
-        uint64_t peak_bytes = 0ULL;
-    };
-
-    struct RuntimeEnvConfig {
-        uint64_t force_oom_bytes = 0ULL;
-        uint64_t vram_limit_bytes = 0ULL;
-        uint64_t pool_max_override_bytes = 0ULL;
-        bool pool_disabled = false;
-    };
+    using PoolArenaExtent = tenzza::common::runtime_utils::PoolArenaExtent;
+    using PoolArenaSlab = tenzza::common::runtime_utils::PoolArenaSlab;
+    using LiveAllocMeta = tenzza::common::runtime_utils::LiveAllocMeta;
+    using QueryLease = tenzza::common::runtime_utils::QueryLease;
+    using RuntimeEnvConfig = tenzza::common::runtime_utils::RuntimeEnvConfig;
 
     struct DeferredFreeEntry {
         void *ptr = nullptr;

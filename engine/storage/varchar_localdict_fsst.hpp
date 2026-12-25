@@ -5,6 +5,7 @@
 #pragma once
 
 #include "runtime/prim_compat.hpp"
+#include "common/storage_views/vn_dict_view.hpp"
 #include "storage/block_fsst_sym_cache.hpp"
 #include "storage/varchar_native_internal.hpp"
 
@@ -503,9 +504,9 @@ __global__ void FsstSampleWinnersKernel(
         const uint32_t seg_idx = FsstFindSegByEidDev(d_seg_prefix, num_old_segs, eid);
         const uint32_t code = eid - d_seg_prefix[seg_idx];
         const VarcharNativeSegDesc seg = d_old_segs[seg_idx];
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, d_old_idx + seg.idx_off,
-            d_old_bytes + seg.bytes_off);
+        const auto view = tenzza::common::storage_views::VNativeDictView::FromSeg(
+            seg, nullptr, d_old_idx, d_old_bytes);
+        const auto sp = view.ReadEntryRaw(code);
         if (sp.is_null != 0u || sp.ptr == nullptr || sp.len == 0u) continue;
         const uint32_t take = (sp.len < kFsstSampleMaxPerStr) ? sp.len : kFsstSampleMaxPerStr;
         const uint32_t off = atomicAdd(d_cursor, take);
@@ -548,9 +549,9 @@ __global__ void FsstMeasureWinnersKernel(
         const uint32_t seg_idx = FsstFindSegByEidDev(d_seg_prefix, num_old_segs, eid);
         const uint32_t code = eid - d_seg_prefix[seg_idx];
         const VarcharNativeSegDesc seg = d_old_segs[seg_idx];
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, d_old_idx + seg.idx_off,
-            d_old_bytes + seg.bytes_off);
+        const auto view = tenzza::common::storage_views::VNativeDictView::FromSeg(
+            seg, nullptr, d_old_idx, d_old_bytes);
+        const auto sp = view.ReadEntryRaw(code);
         uint32_t clen = 0u;
         if (sp.is_null == 0u && sp.ptr != nullptr && sp.len > 0u) {
             clen = FsstEncodeSpanDev<false>(sp.ptr, sp.len, s_tbl, nullptr);
@@ -616,9 +617,9 @@ __global__ void FsstEncodeWinnersKernel(
         const uint32_t seg_idx = FsstFindSegByEidDev(d_seg_prefix, num_old_segs, eid);
         const uint32_t code = eid - d_seg_prefix[seg_idx];
         const VarcharNativeSegDesc seg = d_old_segs[seg_idx];
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, d_old_idx + seg.idx_off,
-            d_old_bytes + seg.bytes_off);
+        const auto view = tenzza::common::storage_views::VNativeDictView::FromSeg(
+            seg, nullptr, d_old_idx, d_old_bytes);
+        const auto sp = view.ReadEntryRaw(code);
         if (sp.is_null != 0u || sp.ptr == nullptr || sp.len == 0u) {
             atomicOr(d_err, 1u);
             continue;
@@ -649,9 +650,9 @@ __global__ void FsstVerifyWinnersKernel(
         const uint32_t seg_idx = FsstFindSegByEidDev(d_seg_prefix, num_old_segs, eid);
         const uint32_t code = eid - d_seg_prefix[seg_idx];
         const VarcharNativeSegDesc seg = d_old_segs[seg_idx];
-        const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
-            code, seg.num_entries, seg.empty_code, seg.bytes_len, d_old_idx + seg.idx_off,
-            d_old_bytes + seg.bytes_off);
+        const auto view = tenzza::common::storage_views::VNativeDictView::FromSeg(
+            seg, nullptr, d_old_idx, d_old_bytes);
+        const auto sp = view.ReadEntryRaw(code);
         const uint32_t pos_v = d_entry_pos[nc];
         const uint32_t clen = d_entry_clen[nc];
         if (sp.is_null != 0u || sp.ptr == nullptr || sp.len == 0u) {
@@ -1138,6 +1139,7 @@ inline bool TryCompactLocalDictWinnersToFsst(
     VarcharNativeSegDesc new_seg{};
     new_seg.row_start = 0ULL;
     new_seg.row_count = static_cast<uint32_t>(col.total_rows);
+    // Encoder-only segment kind write (SC-04): emit compacted DICT_FSST or FSST segment.
     new_seg.encoding = use_dict_fsst ? TENZZA_VNATIVE_SEG_DICT_FSST : TENZZA_VNATIVE_SEG_FSST;
     new_seg.bit_width = use_dict_fsst ? new_bw : 0u;
     new_seg.has_symtable = 1u;

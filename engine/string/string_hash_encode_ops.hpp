@@ -4,12 +4,14 @@
 // and DECODE (UTF-8 validation) GPU kernels (CUDA & AMD ROCm HIP portable).
 #pragma once
 
+#include "common/hash_and_keys/hash_primitives.hpp"
+#include "common/semantics/duckdb_semantics.hpp"
 #include "string/string_extended_ops_common.hpp"
 
 namespace tenzza::string::ext {
 namespace r7_hash_enc {
 
-constexpr uint64_t kNullHashConst = 0xbf58476d1ce4e5b9ULL;
+constexpr uint64_t kNullHashConst = tenzza::common::hash::kDuckDbNullHash;
 constexpr uint32_t kHashMaxArgs = 32u;
 
 // Tag byte per argument in h_sep_or_null for TENZZA_STR_DYN_HASH_MULTI:
@@ -31,44 +33,9 @@ struct HashArgDev {
     uint8_t _pad[5]{};
 };
 
-__device__ __forceinline__ uint64_t Murmur64Dev(uint64_t x) {
-    x ^= x >> 32u;
-    x *= 0xd6e8feb86659fd93ULL;
-    x ^= x >> 32u;
-    x *= 0xd6e8feb86659fd93ULL;
-    x ^= x >> 32u;
-    return x;
-}
-
-__device__ __forceinline__ uint64_t CombineHashDev(uint64_t a, uint64_t b) {
-    a ^= a >> 32u;
-    a *= 0xd6e8feb86659fd93ULL;
-    return a ^ b;
-}
-
 __device__ __forceinline__ uint64_t HashBytesSpanDev(const ExtStrRowRawOrFsst &sp) {
     if (!sp.is_fsst) {
-        const uint64_t len = static_cast<uint64_t>(sp.len);
-        uint64_t h = 0xe17a1465ULL ^ (len * 0xc6a4a7935bd1e995ULL);
-        uint32_t pos = 0u;
-        for (; pos + 8u <= sp.len; pos += 8u) {
-            uint64_t w = 0ULL;
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                w |= static_cast<uint64_t>(sp.ptr[pos + k]) << (k << 3u);
-            }
-            h ^= w;
-            h *= 0xd6e8feb86659fd93ULL;
-        }
-        const uint32_t rem = sp.len - pos;
-        if (rem > 0u) {
-            uint64_t hr = 0ULL;
-            for (uint32_t k = 0u; k < rem; ++k) {
-                hr |= static_cast<uint64_t>(sp.ptr[pos + k]) << (k << 3u);
-            }
-            h ^= hr;
-            h *= 0xd6e8feb86659fd93ULL;
-        }
-        return Murmur64Dev(h);
+        return tenzza::common::hash::DuckDbHashBytes64(sp.ptr, sp.len);
     }
     const uint64_t len = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
     uint64_t h = 0xe17a1465ULL ^ (len * 0xc6a4a7935bd1e995ULL);
@@ -90,7 +57,7 @@ __device__ __forceinline__ uint64_t HashBytesSpanDev(const ExtStrRowRawOrFsst &s
         h ^= acc;
         h *= 0xd6e8feb86659fd93ULL;
     }
-    return Murmur64Dev(h);
+    return tenzza::common::hash::MurmurHash64(h);
 }
 
 __device__ __forceinline__ uint64_t HashOneArgDev(const HashArgDev &arg, uint64_t row) {
@@ -104,16 +71,16 @@ __device__ __forceinline__ uint64_t HashOneArgDev(const HashArgDev &arg, uint64_
     if (!tenzza::runtime::prim::BitmaskRowValid(arg.d_valid_bits, r)) return kNullHashConst;
     if (arg.tag == 5u) {
         const int16_t v = static_cast<int16_t>(static_cast<const int64_t *>(arg.d_data)[r]);
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<uint32_t>(v)));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<uint32_t>(v)));
     }
     if (arg.tag == 6u) {
         const int32_t v = static_cast<int32_t>(static_cast<const int64_t *>(arg.d_data)[r]);
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<uint32_t>(v)));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<uint32_t>(v)));
     }
     if (arg.tag == 2u) {
         const TenzzaI128 v = static_cast<const TenzzaI128 *>(arg.d_data)[r];
         const uint64_t hi = static_cast<uint64_t>(v.hi) ^ (1ULL << 63u);
-        return Murmur64Dev(v.lo) ^ Murmur64Dev(hi);
+        return tenzza::common::hash::MurmurHash64(v.lo) ^ tenzza::common::hash::MurmurHash64(hi);
     }
     if (arg.tag == 3u) {
         const TenzzaI128 bits = static_cast<const TenzzaI128 *>(arg.d_data)[r];
@@ -127,54 +94,51 @@ __device__ __forceinline__ uint64_t HashOneArgDev(const HashArgDev &arg, uint64_
         const int64_t extra_months = days / 30LL;
         days -= extra_months * 30LL;
         months += extra_months;
-        return Murmur64Dev(static_cast<uint64_t>(days)) ^
-               Murmur64Dev(static_cast<uint64_t>(months)) ^
-               Murmur64Dev(static_cast<uint64_t>(micros));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(days)) ^
+               tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(months)) ^
+               tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(micros));
     }
     switch (arg.dtype) {
     case TENZZA_DTYPE_BOOL:
     case TENZZA_DTYPE_I8: {
         const int8_t v = static_cast<const int8_t *>(arg.d_data)[r];
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<uint32_t>(v)));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<uint32_t>(v)));
     }
     case TENZZA_DTYPE_I16: {
         const int16_t v = static_cast<const int16_t *>(arg.d_data)[r];
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<uint32_t>(v)));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<uint32_t>(v)));
     }
     case TENZZA_DTYPE_I32: {
         const int32_t v = static_cast<const int32_t *>(arg.d_data)[r];
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<uint32_t>(v)));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<uint32_t>(v)));
     }
     case TENZZA_DTYPE_I64:
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<const int64_t *>(arg.d_data)[r]));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<const int64_t *>(arg.d_data)[r]));
     case TENZZA_DTYPE_U8:
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<const uint8_t *>(arg.d_data)[r]));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<const uint8_t *>(arg.d_data)[r]));
     case TENZZA_DTYPE_U16:
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<const uint16_t *>(arg.d_data)[r]));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<const uint16_t *>(arg.d_data)[r]));
     case TENZZA_DTYPE_U32:
-        return Murmur64Dev(static_cast<uint64_t>(static_cast<const uint32_t *>(arg.d_data)[r]));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<const uint32_t *>(arg.d_data)[r]));
     case TENZZA_DTYPE_U64:
-        return Murmur64Dev(static_cast<const uint64_t *>(arg.d_data)[r]);
+        return tenzza::common::hash::MurmurHash64(static_cast<const uint64_t *>(arg.d_data)[r]);
     case TENZZA_DTYPE_F32: {
-        uint32_t bits = static_cast<const uint32_t *>(arg.d_data)[r];
-        if ((bits & 0x7FFFFFFFu) == 0u) bits = 0u; // -0.0f -> +0.0f
-        else if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u) {
-            bits = 0x7FC00000u; // canonical quiet NaN
-        }
-        return Murmur64Dev(static_cast<uint64_t>(bits));
+        const uint32_t raw_bits = static_cast<const uint32_t *>(arg.d_data)[r];
+        const uint32_t bits = tenzza::common::semantics::FloatToBits(
+            tenzza::common::semantics::CanonicalizeF32(
+                tenzza::common::semantics::BitsToFloat(raw_bits)));
+        return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(bits));
     }
     case TENZZA_DTYPE_F64: {
-        uint64_t bits = static_cast<const uint64_t *>(arg.d_data)[r];
-        if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) bits = 0ULL; // -0.0 -> +0.0
-        else if ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
-                 (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL) {
-            bits = 0x7FF8000000000000ULL; // canonical quiet NaN
-        }
-        return Murmur64Dev(bits);
+        const uint64_t raw_bits = static_cast<const uint64_t *>(arg.d_data)[r];
+        const uint64_t bits = tenzza::common::semantics::DoubleToBits(
+            tenzza::common::semantics::CanonicalizeF64(
+                tenzza::common::semantics::BitsToDouble(raw_bits)));
+        return tenzza::common::hash::MurmurHash64(bits);
     }
     case TENZZA_DTYPE_I128: {
         const TenzzaI128 v = static_cast<const TenzzaI128 *>(arg.d_data)[r];
-        return Murmur64Dev(v.lo) ^ Murmur64Dev(static_cast<uint64_t>(v.hi));
+        return tenzza::common::hash::MurmurHash64(v.lo) ^ tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(v.hi));
     }
     default:
         return kNullHashConst;
@@ -194,7 +158,7 @@ __global__ void MultiArgHashKernel(const HashArgDev *__restrict__ args, uint32_t
         }
         uint64_t h = HashOneArgDev(args[0], row);
         for (uint32_t k = 1u; k < num_args; ++k) {
-            h = CombineHashDev(h, HashOneArgDev(args[k], row));
+            h = tenzza::common::hash::DuckDbCombineHash64(h, HashOneArgDev(args[k], row));
         }
         dst_u64[row] = h;
     }

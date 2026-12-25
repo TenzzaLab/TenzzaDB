@@ -7,6 +7,7 @@ Zero GPU imports or runtime initialization; runs purely over repository sources
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 import re
@@ -60,6 +61,113 @@ def _strip_c_comments(text: str) -> str:
         return tok
 
     return _COMMENT_OR_STRING_RE.sub(_repl, text)
+
+
+@functools.lru_cache(maxsize=None)
+def _read_text_cached(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+@functools.lru_cache(maxsize=None)
+def _read_cleaned_cached(path: Path) -> str:
+    return _strip_c_comments(_read_text_cached(path))
+
+
+@functools.lru_cache(maxsize=1)
+def _load_anti_hack_cached():
+    return _load_anti_hack_module()
+
+
+@functools.lru_cache(maxsize=None)
+def _read_lower_cached(path: Path) -> str:
+    return _read_text_cached(path).lower()
+
+
+def _extract_required_lits(parsed) -> tuple[str, ...] | None:
+    """Conservative (zero-false-negative) lowercase literal prefilter from a regex AST."""
+    sre_parse = re._parser  # type: ignore[attr-defined]
+    best_run = ""
+    cur: list[str] = []
+    branches: list[tuple[str, ...]] = []
+    for op, av in parsed:
+        if op is sre_parse.LITERAL:
+            cur.append(chr(av).lower())
+            continue
+        if len(cur) > len(best_run):
+            best_run = "".join(cur)
+        cur = []
+        if op is sre_parse.SUBPATTERN:
+            sub = _extract_required_lits(av[3])
+            if sub is not None:
+                if len(sub) == 1 and len(sub[0]) > len(best_run):
+                    best_run = sub[0]
+                elif len(sub) > 1:
+                    branches.append(sub)
+        elif op is sre_parse.BRANCH:
+            branch_lits: list[str] = []
+            ok = True
+            for br in av[1]:
+                bl = _extract_required_lits(br)
+                if not bl:
+                    ok = False
+                    break
+                branch_lits.extend(bl)
+            if ok and branch_lits:
+                branches.append(tuple(dict.fromkeys(branch_lits)))
+    if len(cur) > len(best_run):
+        best_run = "".join(cur)
+    if len(best_run) >= 2:
+        return (best_run,)
+    if branches:
+        best_br = max(branches, key=lambda b: min(len(x) for x in b))
+        if min(len(x) for x in best_br) >= 2:
+            return best_br
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _compiled_anti_hack_prefilters():
+    anti_hack = _load_anti_hack_cached()
+    sre_parse = getattr(re, "_parser", None)
+    out = []
+    for rule in anti_hack.CONTENT_RULES:
+        lits = None
+        if sre_parse is not None:
+            try:
+                lits = _extract_required_lits(sre_parse.parse(rule.pattern.pattern))
+            except Exception:
+                lits = None
+        out.append((rule, lits))
+    return tuple(out)
+
+
+def _scan_anti_hack_rules(path: Path, root: Path, content_rules, path_rules) -> list[str]:
+    rel_posix = path.relative_to(root).as_posix()
+    violations: list[str] = []
+    for rule in path_rules:
+        if rule.pattern.search(rel_posix):
+            violations.append(f"{rel_posix}:0: [{rule.name}] {rel_posix}")
+    file_text = _read_text_cached(path)
+    file_lower = _read_lower_cached(path)
+    prefilters = _compiled_anti_hack_prefilters()
+    if len(prefilters) != len(content_rules):
+        prefilters = tuple((r, None) for r in content_rules)
+    lines: list[str] | None = None
+    for rule, lits in prefilters:
+        if lits is not None and not any(lit in file_lower for lit in lits):
+            continue
+        pat = rule.pattern
+        if "^" not in pat.pattern and "$" not in pat.pattern and pat.search(file_text) is None:
+            continue
+        if lines is None:
+            lines = file_text.splitlines()
+        for lineno, line in enumerate(lines, start=1):
+            if pat.search(line):
+                snippet = line.strip()
+                if len(snippet) > 160:
+                    snippet = snippet[:157] + "..."
+                violations.append(f"{rel_posix}:{lineno}: [{rule.name}] {snippet}")
+    return violations
 
 
 def _line_number(text: str, offset: int) -> int:
@@ -183,7 +291,9 @@ def test_zero_raw_fsst_smem_arrays_sc02() -> None:
         rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in _FSST_SMEM_ALLOWLIST or rel.startswith("engine/metal/"):
             continue
-        cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
+        if "__shared__" not in _read_text_cached(path):
+            continue
+        cleaned = _read_cleaned_cached(path)
         for match in _FSST_SMEM_RE.finditer(cleaned):
             lineno = _line_number(cleaned, match.start())
             violations.append(f"{rel}:{lineno}: {match.group(0)}")
@@ -252,7 +362,7 @@ def test_zero_local_raii_device_buf_or_sync_clones_sc02() -> None:
         rel = path.relative_to(REPO_ROOT).as_posix()
         if rel == "engine/runtime/stream_scoped_buf.hpp" or rel.startswith("engine/metal/"):
             continue
-        cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
+        cleaned = _read_cleaned_cached(path)
         for match in _RAII_DEF_RE.finditer(cleaned):
             type_name = match.group(1)
             if (rel, type_name) not in _ALLOWED_NON_CLONE_GUARDS:
@@ -295,8 +405,6 @@ _FLOAT_NEG0_EXCLUDED_FILES = frozenset(
     {
         "engine/runtime/duckdb_semantics.hpp",
         "engine/common/semantics/duckdb_semantics.hpp",
-        # Phase-1/2 temporary 1-file allowlist (scheduled for Slice S-5A3).
-        "engine/string/string_hash_encode_ops.hpp",
     }
 )
 
@@ -312,7 +420,17 @@ def test_zero_raw_float_neg0_canonicalizers_sc04() -> None:
             or (rel.startswith("engine/expr/jit_codegen/") and path.suffix == ".cpp")
         ):
             continue
-        cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
+        low = _read_lower_cached(path)
+        if (
+            "0x7fffffff" not in low
+            and "0.0" not in low
+            and "bitstofloat" not in low
+            and "bitstodouble" not in low
+            and "floattobits" not in low
+            and "doubletobits" not in low
+        ):
+            continue
+        cleaned = _read_cleaned_cached(path)
         for rule_name, pattern in _FLOAT_NEG0_PATTERNS:
             for match in pattern.finditer(cleaned):
                 lineno = _line_number(cleaned, match.start())
@@ -328,31 +446,45 @@ def test_zero_raw_float_neg0_canonicalizers_sc04() -> None:
 # SC-04: VarcharNative Segment / Local-Dict Allowlist
 # ---------------------------------------------------------------------------
 
-_VNATIVE_SEG_RE = re.compile(r"TENZZA_VNATIVE_SEG_|VarcharNativeReadLocalDictEntry")
+_VNATIVE_SEG_CONST_RE = re.compile(r"\bTENZZA_VNATIVE_SEG_\w+")
+_VNATIVE_LOCAL_DICT_READER_RE = re.compile(r"\bVarcharNativeReadLocalDictEntry\b")
+_VNATIVE_ENCODER_WRITE_LINE_RE = re.compile(
+    r"^\s*new_seg\.encoding\s*=\s*[^=]*TENZZA_VNATIVE_SEG_"
+)
 
-_VNATIVE_PERMANENT_ALLOWLIST = frozenset(
+# Tightly closed SC-04 non-Metal allowlist for TENZZA_VNATIVE_SEG_* tokens:
+# ONLY C ABI enum, single-source VNativeDictView, static_assert bridge, *upload*.hip,
+# and encoder-only assignment in varchar_localdict_fsst.hpp (zero raw consumer readers).
+_VNATIVE_SEG_ALLOWLIST = frozenset(
     {
         "engine/include/tenzza_storage_api.h",
-        "engine/storage/vnative_dict_view.hpp",
         "engine/common/storage_views/vn_dict_view.hpp",
         "engine/storage/varchar_native_internal.hpp",
         "engine/storage/varchar_native_upload.hip",
         "engine/storage/varchar_native_tzdb_upload.hip",
     }
 )
-
-_VNATIVE_TEMP_ALLOWLIST = frozenset(
+_VNATIVE_ENCODER_ONLY_FILES = frozenset(
     {
-        "engine/storage/column_store_internal.hpp",
-        "engine/storage/column_store_local_dict_weights.hip",
         "engine/storage/varchar_localdict_fsst.hpp",
-        "engine/tilelang/tl_runtime.hpp",
+    }
+)
+# Metal backend files pending Metal VNativeDictView migration (strictly locked to 2 files).
+_VNATIVE_METAL_BACKEND_ALLOWLIST = frozenset(
+    {
         "engine/metal/metal_varchar_native.mm",
         "engine/metal/metal_varchar_store.mm",
     }
 )
-
-_VNATIVE_ALLOWLIST = _VNATIVE_PERMANENT_ALLOWLIST | _VNATIVE_TEMP_ALLOWLIST
+# Tightly closed SC-04 allowlist for VarcharNativeReadLocalDictEntry:
+# ONLY single-source definition, thin tenzza::tl:: delegating shim, and TZDB uploader.
+_VNATIVE_LOCAL_DICT_READER_ALLOWLIST = frozenset(
+    {
+        "engine/common/storage_views/vn_dict_view.hpp",
+        "engine/tilelang/tl_runtime.hpp",
+        "engine/storage/varchar_native_tzdb_upload.hip",
+    }
+)
 
 
 def test_vnative_seg_allowlist_sc04() -> None:
@@ -361,15 +493,50 @@ def test_vnative_seg_allowlist_sc04() -> None:
     suffixes = frozenset({".hpp", ".hip", ".cu", ".h", ".mm"})
     for path in _iter_source_files(ENGINE_DIR, suffixes):
         rel = path.relative_to(REPO_ROOT).as_posix()
-        cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
-        match = _VNATIVE_SEG_RE.search(cleaned)
-        if match is None:
+        raw = _read_text_cached(path)
+        if "TENZZA_VNATIVE_SEG_" not in raw and "VarcharNativeReadLocalDictEntry" not in raw:
             continue
-        lineno = _line_number(cleaned, match.start())
-        if rel.startswith(("engine/expr/", "engine/ops/", "engine/string/")):
-            forbidden_layer_hits.append(f"{rel}:{lineno}: {match.group(0)}")
-        if rel not in _VNATIVE_ALLOWLIST:
-            violations.append(f"{rel}:{lineno}: {match.group(0)}")
+        cleaned = _read_cleaned_cached(path)
+
+        seg_match = _VNATIVE_SEG_CONST_RE.search(cleaned)
+        if seg_match is not None:
+            lineno = _line_number(cleaned, seg_match.start())
+            if rel.startswith(("engine/expr/", "engine/ops/", "engine/string/")):
+                forbidden_layer_hits.append(f"{rel}:{lineno}: {seg_match.group(0)}")
+            if rel in _VNATIVE_ENCODER_ONLY_FILES:
+                for line_idx, line in enumerate(cleaned.splitlines(), start=1):
+                    if _VNATIVE_SEG_CONST_RE.search(
+                        line
+                    ) and not _VNATIVE_ENCODER_WRITE_LINE_RE.search(line):
+                        violations.append(
+                            f"{rel}:{line_idx}: non-encoder TENZZA_VNATIVE_SEG_* use: {line.strip()}"
+                        )
+            elif (
+                rel not in _VNATIVE_SEG_ALLOWLIST
+                and rel not in _VNATIVE_METAL_BACKEND_ALLOWLIST
+            ):
+                violations.append(f"{rel}:{lineno}: {seg_match.group(0)}")
+
+        rdr_match = _VNATIVE_LOCAL_DICT_READER_RE.search(cleaned)
+        if rdr_match is not None:
+            lineno = _line_number(cleaned, rdr_match.start())
+            if rel.startswith(("engine/expr/", "engine/ops/", "engine/string/")):
+                forbidden_layer_hits.append(f"{rel}:{lineno}: {rdr_match.group(0)}")
+            if rel not in _VNATIVE_LOCAL_DICT_READER_ALLOWLIST:
+                violations.append(f"{rel}:{lineno}: {rdr_match.group(0)}")
+
+    tl_text = _strip_c_comments(
+        (ENGINE_DIR / "tilelang" / "tl_runtime.hpp").read_text(encoding="utf-8")
+    )
+    assert "tenzza::common::storage_views::VarcharNativeReadLocalDictEntry" in tl_text, (
+        "engine/tilelang/tl_runtime.hpp must delegate VarcharNativeReadLocalDictEntry "
+        "to common/storage_views/vn_dict_view.hpp"
+    )
+    assert "tenzza::common::storage_views::VarcharNativeReadBackwards" in tl_text, (
+        "engine/tilelang/tl_runtime.hpp must delegate VarcharNativeReadBackwards "
+        "to common/storage_views/vn_dict_view.hpp"
+    )
+
     assert not forbidden_layer_hits, (
         "Direct VarcharNative segment access forbidden in expr/ops/string:\n"
         + "\n".join(forbidden_layer_hits)
@@ -419,7 +586,7 @@ def test_plan_and_common_include_dag_sc12() -> None:
     if plan_dir.is_dir():
         for path in _iter_source_files(plan_dir, frozenset({".hpp", ".h", ".cpp"})):
             rel = path.relative_to(REPO_ROOT).as_posix()
-            cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
+            cleaned = _read_cleaned_cached(path)
             for match in _PLAN_FORBIDDEN_INCLUDE_RE.finditer(cleaned):
                 if match.group(1) in _PLAN_PHASE1_ALLOWED_PLANNER_LEAVES:
                     continue
@@ -432,14 +599,15 @@ def test_plan_and_common_include_dag_sc12() -> None:
             common_dir, frozenset({".hpp", ".h", ".hip", ".cu", ".cpp"})
         ):
             rel = path.relative_to(REPO_ROOT).as_posix()
-            cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
+            cleaned = _read_cleaned_cached(path)
             for match in _COMMON_FORBIDDEN_INCLUDE_RE.finditer(cleaned):
                 lineno = _line_number(cleaned, match.start())
                 violations.append(f"{rel}:{lineno}: {match.group(0).strip()}")
-        anti_hack = _load_anti_hack_module()
+        anti_hack = _load_anti_hack_cached()
         for path in _iter_source_files(common_dir, frozenset(anti_hack.SOURCE_EXTENSIONS)):
-            for v in anti_hack.scan_file(path, REPO_ROOT):
-                violations.append(v.format())
+            violations.extend(
+                _scan_anti_hack_rules(path, REPO_ROOT, anti_hack.CONTENT_RULES, anti_hack.PATH_RULES)
+            )
 
     assert not violations, "Include DAG / engine/common violations:\n" + "\n".join(violations)
 
@@ -463,7 +631,9 @@ def test_zero_non_executor_includes_of_executor_sc12() -> None:
 
     for path in _iter_source_files(ext_src, suffixes):
         rel = path.relative_to(REPO_ROOT).as_posix()
-        cleaned = _strip_c_comments(path.read_text(encoding="utf-8", errors="replace"))
+        if "#include" not in _read_text_cached(path):
+            continue
+        cleaned = _read_cleaned_cached(path)
         if (
             not rel.startswith("extension/src/executor/")
             and rel != "extension/src/tenzza_extension.cpp"
@@ -483,4 +653,98 @@ def test_zero_non_executor_includes_of_executor_sc12() -> None:
     assert not common_violations, (
         "extension/src/common/ leaf files must not include upper layers (SC-12):\n"
         + "\n".join(common_violations)
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-12 / S-5A3: Pure-Host C++20 Check, Purity & Common/Metal Anti-Hack Guard
+# ---------------------------------------------------------------------------
+
+_COMMON_FORBIDDEN_RUNTIME_OR_UPWARD_INCLUDE_RE = re.compile(
+    r'^\s*#\s*include\s+[<"](?:'
+    r'(?:[^>"]*/)?(?:cuda_runtime(?:_api)?|cuda|hip_runtime(?:_api)?|gpu_compat|prim_compat)\.(?:h|hpp)'
+    r'|(?:hip|cuda|cub|thrust|rocprim|hipcub|Metal|Foundation|QuartzCore)/'
+    r'|(?:\.\./)*(?:ops|expr|string|storage|metal|runtime|pipeline|tilelang|server)/'
+    r')',
+    re.M,
+)
+_COMMON_FORBIDDEN_DEVICE_SYNTAX_RE = re.compile(r"\b(?:__syncthreads|__global__)\b")
+
+
+def test_engine_common_pure_host_cxx20_and_purity_sc12() -> None:
+    """Single-TU pure-host C++20 -Wall -Wextra -Werror + static purity check over engine/common/**."""
+    common_dir = ENGINE_DIR / "common"
+    assert common_dir.is_dir(), "engine/common directory is missing"
+
+    common_headers = sorted(_iter_source_files(common_dir, frozenset({".hpp"})))
+    assert common_headers, "No headers found under engine/common/**/*.hpp"
+
+    purity_violations: list[str] = []
+    for path in _iter_source_files(common_dir, frozenset({".h", ".hpp", ".cpp", ".hip", ".cu"})):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        cleaned = _read_cleaned_cached(path)
+        for match in _COMMON_FORBIDDEN_RUNTIME_OR_UPWARD_INCLUDE_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, match.start())
+            purity_violations.append(f"{rel}:{lineno}: forbidden include: {match.group(0).strip()}")
+        for match in _COMMON_FORBIDDEN_DEVICE_SYNTAX_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, match.start())
+            purity_violations.append(f"{rel}:{lineno}: forbidden device syntax: {match.group(0)}")
+    assert not purity_violations, (
+        "engine/common/** purity violations:\n" + "\n".join(purity_violations)
+    )
+
+    tu_lines = [f'#include "{hdr.relative_to(ENGINE_DIR).as_posix()}"' for hdr in common_headers]
+    tu_lines.append("int main() { return 0; }")
+    tu_src = "\n".join(tu_lines) + "\n"
+
+    proc = subprocess.run(
+        [
+            "c++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{ENGINE_DIR / 'include'}",
+            f"-I{ENGINE_DIR}",
+            "-x",
+            "c++",
+            "-fsyntax-only",
+            "-",
+        ],
+        input=tu_src,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Pure-host C++20 check failed for {len(common_headers)} engine/common/**/*.hpp headers "
+        f"(rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+    )
+
+
+def test_engine_common_and_metal_anti_hack_sc12() -> None:
+    """Enforce check_anti_hack.py CONTENT_RULES + PATH_RULES across engine/common/** and engine/metal/**."""
+    anti_hack = _load_anti_hack_cached()
+    content_rules = anti_hack.CONTENT_RULES
+    path_rules = anti_hack.PATH_RULES
+
+    scan_targets = (
+        (ENGINE_DIR / "common", frozenset({".h", ".hpp", ".cpp"})),
+        (ENGINE_DIR / "metal", frozenset({".h", ".hpp", ".mm", ".metal", ".py"})),
+    )
+
+    violations: list[str] = []
+    scanned_counts: dict[str, int] = {}
+    for target_dir, exts in scan_targets:
+        assert target_dir.is_dir(), f"Missing target directory: {target_dir}"
+        count = 0
+        for path in _iter_source_files(target_dir, exts):
+            count += 1
+            violations.extend(_scan_anti_hack_rules(path, REPO_ROOT, content_rules, path_rules))
+        scanned_counts[target_dir.name] = count
+        assert count > 0, f"Expected non-zero files in {target_dir}"
+
+    assert not violations, (
+        f"Anti-hack violation(s) in engine/common ({scanned_counts.get('common', 0)} files) / "
+        f"engine/metal ({scanned_counts.get('metal', 0)} files):\n" + "\n".join(violations)
     )

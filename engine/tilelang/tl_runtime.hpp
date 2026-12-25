@@ -6,6 +6,7 @@
 #pragma once
 
 #include "runtime/gpu_compat.hpp"
+#include "common/storage_views/vn_dict_view.hpp"
 #include "tenzza_string_api.h"
 #include <cstdint>
 #include <limits>
@@ -537,112 +538,40 @@ __device__ __forceinline__ uint32_t ReadU32Unaligned(const uchar *p) {
 }
 
 // Unpacks one uint32_t value at index `row_in_seg` from a 32-element LSB-first bitpacked stream.
-// Alignment-safe and shift-UB-free for all bit_width in [0..32].
+// Delegates cleanly to single-source common/storage_views/vn_dict_view.hpp.
 __device__ __forceinline__ uint32_t UnpackBitpackedU32(const uchar *packed, uint32_t row_in_seg,
                                                        uint8_t bit_width) {
-    if (bit_width == 0u) return 0u;
-    const uint32_t w = static_cast<uint32_t>(bit_width);
-    if (w >= 32u) {
-        return ReadU32Unaligned(packed + static_cast<uint64_t>(row_in_seg) * 4ULL);
-    }
-    const uint64_t bit_pos = static_cast<uint64_t>(row_in_seg) * static_cast<uint64_t>(w);
-    const uint64_t word_idx = bit_pos >> 5u;
-    const uint32_t bit_in_word = static_cast<uint32_t>(bit_pos & 31ULL);
-    const uint32_t w0 = ReadU32Unaligned(packed + (word_idx << 2u));
-    const uint32_t mask = (1u << w) - 1u;
-    if (bit_in_word + w <= 32u) {
-        return (w0 >> bit_in_word) & mask;
-    }
-    const uint32_t w1 = ReadU32Unaligned(packed + ((word_idx + 1ULL) << 2u));
-    return ((w0 >> bit_in_word) | (w1 << (32u - bit_in_word))) & mask;
+    return tenzza::common::storage_views::UnpackBitpackedU32(packed, row_in_seg, bit_width);
 }
 
 __device__ __forceinline__ bool ValidityBitIsValid(uint8_t valid_kind,
                                                    const uint64_t *valid_words,
                                                    uint32_t row_in_seg) {
-    if (valid_kind == kVNativeValidAllValid) return true;
-    if (valid_kind == kVNativeValidAllNull) return false;
-    if (!valid_words) return true;
-    const uint64_t word = valid_words[row_in_seg >> 6u];
-    return ((word >> (row_in_seg & 63u)) & 1ULL) != 0ULL;
+    return tenzza::common::storage_views::ValidityBitIsValid(valid_kind, valid_words, row_in_seg);
 }
 
 // Entry-level backwards-pool reader for LOCAL_DICT segments (code 0 == NULL).
+// Delegates cleanly to common/storage_views/vn_dict_view.hpp while keeping tenzza::tl:: ABI.
 __device__ __forceinline__ VarcharNativeRowSpan VarcharNativeReadLocalDictEntry(
     uint32_t entry_code, uint32_t num_entries, uint32_t empty_code, uint32_t bytes_len,
     const uint32_t *idx_buf, const uchar *seg_bytes) {
-    VarcharNativeRowSpan out{};
-    if (entry_code == 0u || entry_code >= num_entries) {
-        out.is_null = 1u;
-        return out;
-    }
-    if (entry_code == empty_code) {
-        return out; // non-null empty string ""
-    }
-    const uint32_t end_off = idx_buf[entry_code];
-    const uint32_t prev_off = idx_buf[entry_code - 1u];
-    const uint32_t len = (end_off >= prev_off) ? (end_off - prev_off) : 0u;
-    out.len = len;
-    out.ptr = (len > 0u && end_off <= bytes_len) ? (seg_bytes + (bytes_len - end_off)) : nullptr;
-    return out;
+    return static_cast<VarcharNativeRowSpan>(
+        tenzza::common::storage_views::VarcharNativeReadLocalDictEntry(
+            entry_code, num_entries, empty_code, bytes_len, idx_buf, seg_bytes));
 }
 
-// Unified native compressed VARCHAR row reader:
-// - LOCAL_DICT (0): backwards pool at seg_bytes + bytes_len - idx_buf[code]
-// - FSST (1): compressed slice at seg_bytes + fsst_coffs[row_in_seg] of length fsst_clens[row_in_seg]
-// - UNCOMPRESSED_INBLOCK (2): BACKWARDS pool at seg_bytes + bytes_len - idx_buf[row_in_seg]
-// - FALLBACK_FLAT (3): forward pool at seg_bytes + idx_buf[row_in_seg]
-// Enforces validity (ALL_VALID / ALL_NULL / BITMASK) and exact NULL vs "" distinction.
+// Unified native compressed VARCHAR row reader delegating to common/storage_views/vn_dict_view.hpp.
+// Preserves exact tenzza::tl:: signature and VarcharNativeRowSpan return type across include orders.
 __device__ __forceinline__ VarcharNativeRowSpan VarcharNativeReadBackwards(
     int32_t encoding, uint8_t bit_width, uint8_t has_symtable, uint8_t valid_kind,
     uint32_t num_entries, uint32_t empty_code, uint32_t bytes_len,
     const uchar *packed, const uint32_t *idx_buf, const uchar *seg_bytes,
     const uint32_t *fsst_coffs, const uint32_t *fsst_clens,
     const uint64_t *valid_words, uint32_t row_in_seg) {
-    VarcharNativeRowSpan out{};
-    if (!ValidityBitIsValid(valid_kind, valid_words, row_in_seg)) {
-        out.is_null = 1u;
-        return out;
-    }
-    if (encoding == kVNativeEncLocalDict || encoding == kVNativeEncDictFsst) {
-        const uint32_t code = UnpackBitpackedU32(packed, row_in_seg, bit_width);
-        VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
-            code, num_entries, empty_code, bytes_len, idx_buf, seg_bytes);
-        if (encoding == kVNativeEncDictFsst && sp.is_null == 0u && sp.len > 0u &&
-            has_symtable != 0u) {
-            sp.is_fsst = 1u;
-        }
-        return sp;
-    }
-    if (encoding == kVNativeEncFsst) {
-        if (!has_symtable || !fsst_coffs || !fsst_clens) {
-            return out; // valid empty string ""
-        }
-        const uint32_t clen = fsst_clens[row_in_seg];
-        if (clen == 0u) {
-            return out; // valid empty string ""
-        }
-        const uint32_t coff = fsst_coffs[row_in_seg];
-        out.ptr = seg_bytes + coff;
-        out.len = clen;
-        out.is_fsst = 1u;
-        return out;
-    }
-    if (encoding == kVNativeEncUncompInblock) {
-        const uint32_t end_off = idx_buf[row_in_seg];
-        const uint32_t prev_off = (row_in_seg > 0u) ? idx_buf[row_in_seg - 1u] : 0u;
-        const uint32_t len = (end_off >= prev_off) ? (end_off - prev_off) : 0u;
-        out.len = len;
-        out.ptr = (len > 0u && end_off <= bytes_len) ? (seg_bytes + (bytes_len - end_off)) : nullptr;
-        return out;
-    }
-    // FALLBACK_FLAT (forward offsets ends[row_in_seg]..ends[row_in_seg + 1])
-    const uint32_t b0 = idx_buf[row_in_seg];
-    const uint32_t b1 = idx_buf[row_in_seg + 1u];
-    const uint32_t len = (b1 >= b0) ? (b1 - b0) : 0u;
-    out.len = len;
-    out.ptr = (len > 0u && b1 <= bytes_len) ? (seg_bytes + b0) : nullptr;
-    return out;
+    return static_cast<VarcharNativeRowSpan>(
+        tenzza::common::storage_views::VarcharNativeReadBackwards(
+            encoding, bit_width, has_symtable, valid_kind, num_entries, empty_code, bytes_len,
+            packed, idx_buf, seg_bytes, fsst_coffs, fsst_clens, valid_words, row_in_seg));
 }
 
 // Compute exact UTF-8 codepoint count (LENGTH) of an FSST-compressed string without decompression.

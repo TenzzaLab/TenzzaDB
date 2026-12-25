@@ -12,7 +12,7 @@ add_custom_command(OUTPUT ${embedded}
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/metal/embed_shaders.py ${embedded} ${shaders}
     DEPENDS metal/embed_shaders.py ${shaders} VERBATIM)
 add_library(tenzza_engine SHARED ${sources} "${tzdb_cpu_ref}" ${embedded})
-target_include_directories(tenzza_engine PRIVATE include metal ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(tenzza_engine PRIVATE include common metal ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(tenzza_engine PRIVATE -std=c++20 -Wall -Wextra -Werror
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_link_libraries(tenzza_engine PRIVATE "-framework Foundation" "-framework Metal")

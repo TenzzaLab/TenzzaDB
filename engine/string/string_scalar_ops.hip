@@ -6,6 +6,7 @@
 //   - RFC 1321 MD5 hex and DuckDB HashBytes (HASH(VARCHAR))
 //   - IEEE-754 DOUBLE math functions (LOG2, CBRT, SIN, COS, TAN, ASIN, ACOS, ATAN, ATAN2, DEGREES, RADIANS)
 
+#include "common/hash_and_keys/hash_primitives.hpp"
 #include "string/string_extended_ops_common.hpp"
 
 #include <cmath>
@@ -18,7 +19,6 @@ constexpr uint32_t kScalarFlagRangeErr = 4u;
 constexpr uint32_t kScalarFlagInvalidInput = 8u;
 constexpr uint32_t kScalarFlagSyntaxErr = 16u;
 constexpr int64_t kScalarI64Max = 9223372036854775807LL;
-constexpr uint64_t kDuckDbNullHash = 0xbf58476d1ce4e5b9ULL;
 constexpr double kDuckDbPi = 3.14159265358979323846;
 
 struct ScalarOpMeta {
@@ -1666,38 +1666,9 @@ __global__ void DynamicMd5WriteKernel(ExtStrInputDev src,
     }
 }
 
-__device__ __forceinline__ uint64_t DuckDbMurmurHash64Dev(uint64_t x) {
-    x ^= x >> 32u;
-    x *= 0xd6e8feb86659fd93ULL;
-    x ^= x >> 32u;
-    x *= 0xd6e8feb86659fd93ULL;
-    x ^= x >> 32u;
-    return x;
-}
-
 __device__ __forceinline__ uint64_t DuckDbHashBytesSpanDev(const ExtStrRowRawOrFsst &sp) {
     if (!sp.is_fsst) {
-        const uint64_t len = static_cast<uint64_t>(sp.len);
-        uint64_t h = 0xe17a1465ULL ^ (len * 0xc6a4a7935bd1e995ULL);
-        uint32_t pos = 0u;
-        for (; pos + 8u <= sp.len; pos += 8u) {
-            uint64_t w = 0ULL;
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                w |= static_cast<uint64_t>(sp.ptr[pos + k]) << (k << 3u);
-            }
-            h ^= w;
-            h *= 0xd6e8feb86659fd93ULL;
-        }
-        const uint32_t rem = sp.len - pos;
-        if (rem > 0u) {
-            uint64_t hr = 0ULL;
-            for (uint32_t k = 0u; k < rem; ++k) {
-                hr |= static_cast<uint64_t>(sp.ptr[pos + k]) << (k << 3u);
-            }
-            h ^= hr;
-            h *= 0xd6e8feb86659fd93ULL;
-        }
-        return DuckDbMurmurHash64Dev(h);
+        return tenzza::common::hash::DuckDbHashBytes64(sp.ptr, sp.len);
     }
     const uint64_t len = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
     uint64_t h = 0xe17a1465ULL ^ (len * 0xc6a4a7935bd1e995ULL);
@@ -1719,7 +1690,7 @@ __device__ __forceinline__ uint64_t DuckDbHashBytesSpanDev(const ExtStrRowRawOrF
         h ^= acc;
         h *= 0xd6e8feb86659fd93ULL;
     }
-    return DuckDbMurmurHash64Dev(h);
+    return tenzza::common::hash::MurmurHash64(h);
 }
 
 __global__ void DynamicHashStrKernel(ExtStrInputDev src,
@@ -1750,7 +1721,7 @@ __global__ void DynamicHashStrKernel(ExtStrInputDev src,
                 vf = 1u;
                 ExtStrRowRawOrFsst sp{};
                 if (!ReadExtStrRowSpanCachedDev(src, row, cache_src ? &s_src_cache : nullptr, sp)) {
-                    dst_u64[row] = kDuckDbNullHash;
+                    dst_u64[row] = tenzza::common::hash::kDuckDbNullHash;
                 } else {
                     dst_u64[row] = DuckDbHashBytesSpanDev(sp);
                 }
