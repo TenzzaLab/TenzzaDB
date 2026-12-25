@@ -2,6 +2,7 @@
 // Cost-Model Physical Kernel Selector with fail-closed TENZZA_FORCE_VARIANT
 // override support (strict -std=c++11).
 
+#include "common/config_flags.hpp"
 #include "planner/kernel_registry.hpp"
 
 #include <cmath>
@@ -33,23 +34,6 @@ std::string TrimAscii(const std::string &input) {
         --end;
     }
     return input.substr(start, end - start);
-}
-
-bool IsSpecializationsDisabledEnvLocal() {
-    const char *raw = std::getenv("TENZZA_DISABLE_SPECIALIZATIONS");
-    if (raw == nullptr || raw[0] == '\0') {
-        return false;
-    }
-    if (raw[0] == '1' && raw[1] == '\0') {
-        return true;
-    }
-    std::string trimmed = TrimAscii(std::string(raw));
-    for (size_t i = 0; i < trimmed.size(); ++i) {
-        if (trimmed[i] >= 'A' && trimmed[i] <= 'Z') {
-            trimmed[i] = static_cast<char>(trimmed[i] - 'A' + 'a');
-        }
-    }
-    return trimmed == "1" || trimmed == "true" || trimmed == "yes" || trimmed == "on";
 }
 
 bool IsDescriptorEligible(const PhysicalKernelDescriptor &desc,
@@ -115,7 +99,7 @@ KernelSelectionResult KernelSelector::Select(LogicalOpClass op_class,
     KernelRegistry &registry = KernelRegistry::Instance();
     registry.EnsureBuiltinRegistered();
 
-    const bool spec_disabled = IsSpecializationsDisabledEnvLocal();
+    const bool tier1_base = (ResolveEnvExecutionTier() == ExecutionTier::Tier1Base);
     const std::string forced_id = forced_override.empty()
                                       ? ActiveForcedVariantEnv()
                                       : TrimAscii(forced_override);
@@ -130,9 +114,9 @@ KernelSelectionResult KernelSelector::Select(LogicalOpClass op_class,
             fail.fail_reason = "UNKNOWN_PHYSICAL_VARIANT: " + forced_id;
             return fail;
         }
-        if (spec_disabled && desc.is_specialization) {
+        if (tier1_base && desc.is_specialization) {
             fail.fail_reason = "INELIGIBLE_FORCED_VARIANT: " + forced_id +
-                               " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)";
+                               " (disabled under Tier1Base)";
             return fail;
         }
         if (desc.op_class != op_class || !IsDescriptorEligible(desc, features)) {
@@ -150,7 +134,7 @@ KernelSelectionResult KernelSelector::Select(LogicalOpClass op_class,
 
     for (size_t i = 0; i < candidates.size(); ++i) {
         const PhysicalKernelDescriptor &cand = candidates[i];
-        if (spec_disabled && cand.is_specialization) {
+        if (tier1_base && cand.is_specialization) {
             continue;
         }
         if (!IsDescriptorEligible(cand, features)) {
@@ -193,7 +177,7 @@ KernelSelectionResult KernelSelector::SelectForLegacyFamily(
         !default_id.empty() && registry.FindById(default_id, default_desc);
 
     if (!forced_id.empty()) {
-        const bool spec_disabled = IsSpecializationsDisabledEnvLocal();
+        const bool tier1_base = (ResolveEnvExecutionTier() == ExecutionTier::Tier1Base);
         PhysicalKernelDescriptor forced_desc;
         if (!registry.FindById(forced_id, forced_desc)) {
             KernelSelectionResult fail;
@@ -205,13 +189,13 @@ KernelSelectionResult KernelSelector::SelectForLegacyFamily(
             fail.fail_reason = "UNKNOWN_PHYSICAL_VARIANT: " + forced_id;
             return fail;
         }
-        if (spec_disabled && forced_desc.is_specialization) {
+        if (tier1_base && forced_desc.is_specialization) {
             KernelSelectionResult fail;
             fail.found = false;
             fail.forced = true;
             fail.op_class = has_default ? default_desc.op_class : forced_desc.op_class;
             fail.fail_reason = "INELIGIBLE_FORCED_VARIANT: " + forced_id +
-                               " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)";
+                               " (disabled under Tier1Base)";
             return fail;
         }
         if (!has_default) {

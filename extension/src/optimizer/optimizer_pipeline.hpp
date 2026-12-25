@@ -33,7 +33,6 @@ struct OptimizerPipelineConfig {
     GpuHardwareCostProfile hw;
     bool hw_explicit;
     ExecutionTier execution_tier;
-    bool disable_specializations;
     std::string forced_variant;
     std::vector<std::string> disabled_rules;
     bool verify_plan_invariants;
@@ -46,7 +45,6 @@ struct OptimizerPipelineConfig {
         : device_id(0),
           hw_explicit(false),
           execution_tier(ExecutionTier::Tier2Spec),
-          disable_specializations(false),
           verify_plan_invariants(false),
           live_vram_budget_bytes(0ULL),
           stats_provider(nullptr),

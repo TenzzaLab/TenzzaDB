@@ -1556,12 +1556,14 @@ void TestTier1BaseVsTier2SpecSeparation() {
         in_t1.hw = hw;
         in_t1.hw_explicit = true;
         in_t1.execution_tier = ExecutionTier::Tier1Base;
-        in_t1.disable_specializations = true;
         PhysicalPlanSelectionReport rep_t1;
         CHECK_TRUE(PhysicalPlanSelector::Select(*topn, in_t1, rep_t1), "Tier1Base Select ok");
         CHECK_TRUE(rep_t1.ok && rep_t1.effective_tier == ExecutionTier::Tier1Base,
                    "Tier1Base report ok");
         AssertAllNodesTier1Clean(*topn, 0);
+        CHECK_TRUE(agg->phys_plan.distribution_policy == "tier1_general" &&
+                       topn->phys_plan.distribution_policy == "tier1_general",
+                   "Tier1Base records distribution_policy=tier1_general");
         CHECK_TRUE(agg->phys_plan.selected_variant == "agg.a4_global_hash",
                    "Tier1Base routes low-NDV grouped agg to general agg.a4_global_hash");
         CHECK_TRUE(topn->phys_plan.sort_strategy == SortStrategy::TopNHeapOrPartial,
@@ -1657,8 +1659,12 @@ void TestPlannerSelectedAotAndFailClosedForcedVariant() {
         vector<unique_ptr<Expression>> add_args;
         add_args.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(300, 0)));
         add_args.push_back(MakeFuncExpr("+", LogicalType::BIGINT, std::move(mul_args)));
-        run_proj_aot(MakeFuncExpr("+", LogicalType::BIGINT, std::move(add_args)),
-                     50000ULL, AotTemplateId::TinyAlu, ExprExecTier::AotCompiled, "TinyAlu");
+        const PhysicalNodePlan pp =
+            run_proj_aot(MakeFuncExpr("+", LogicalType::BIGINT, std::move(add_args)),
+                         50000ULL, AotTemplateId::TinyAlu, ExprExecTier::AotCompiled, "TinyAlu");
+        CHECK_TRUE(pp.shape_encoding_policy == "tiny_alu" &&
+                       pp.distribution_policy == "tier1_general",
+                   "TinyAlu records shape_encoding_policy=tiny_alu & distribution_policy=tier1_general");
     }
 
     // 2. Preserved C ABI E2 AOT: CondAffineSum (`CASE WHEN col0 > 0 THEN col1 ELSE 0 END`)
@@ -1819,7 +1825,6 @@ void TestPlannerSelectedAotAndFailClosedForcedVariant() {
             in_bad.hw = hw;
             in_bad.hw_explicit = true;
             in_bad.execution_tier = ExecutionTier::Tier1Base;
-            in_bad.disable_specializations = true;
             in_bad.forced_variant = kSpecVariants[i];
             PhysicalPlanSelectionReport rep_bad;
             CHECK_TRUE(!PhysicalPlanSelector::Select(*topn, in_bad, rep_bad),
@@ -1827,17 +1832,14 @@ void TestPlannerSelectedAotAndFailClosedForcedVariant() {
                            kSpecVariants[i]);
             const std::string expected_err =
                 std::string("INELIGIBLE_FORCED_VARIANT: ") + kSpecVariants[i] +
-                " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)";
+                " (disabled under Tier1Base)";
             CHECK_TRUE(!rep_bad.ok && rep_bad.error == expected_err,
                        "Exact INELIGIBLE_FORCED_VARIANT diagnostic: got '" + rep_bad.error + "'");
         }
-
-        // General Tier-1 variant forced under Tier1Base succeeds
         PhysicalSelectorInput in_ok;
         in_ok.hw = hw;
         in_ok.hw_explicit = true;
         in_ok.execution_tier = ExecutionTier::Tier1Base;
-        in_ok.disable_specializations = true;
         in_ok.forced_variant = "expr.e3_bytecode_vm";
         PhysicalPlanSelectionReport rep_ok;
         CHECK_TRUE(PhysicalPlanSelector::Select(*topn, in_ok, rep_ok) && rep_ok.ok,
@@ -2030,7 +2032,6 @@ void TestAqePolicyOptimizerPipelineAndWhiteBoxJson() {
             in_t1.hw = hw;
             in_t1.hw_explicit = true;
             in_t1.execution_tier = ExecutionTier::Tier1Base;
-            in_t1.disable_specializations = true;
             PhysicalPlanSelectionReport rep_t1;
             CHECK_TRUE(PhysicalPlanSelector::Select(*j, in_t1, rep_t1), "Join AQE T1 Select ok");
             CHECK_TRUE(j->phys_plan.aqe_fallback.allow_side_swap == expect_swap,
@@ -2204,24 +2205,15 @@ void TestReviewRegressionsP1AndP2() {
 
     // P1-1: Explicit ExecutionTier::Tier1Base preserved even when client_ctx has DS=false
     {
-        DuckDB db(nullptr);
-        LoadTenzzaStatic(db);
-        Connection con(db);
-        CHECK_TRUE(!con.Query("SET tenzza_disable_specializations = false")->HasError(),
-                   "P1-1: set DS=false on connection");
+        DuckDB db(nullptr); LoadTenzzaStatic(db); Connection con(db);
+        CHECK_TRUE(!con.Query("SET tenzza_disable_specializations = false")->HasError(), "P1-1: set DS=false");
         shared_ptr<ExecNode> scan = MakeSyntheticScan(600, 10000ULL, kv_types);
         shared_ptr<ExecNode> tn = MakeSyntheticTopN(scan, 0u, 20);
-
-        PhysicalSelectorInput in;
-        in.client_ctx = con.context.get();
-        in.hw = hw8;
-        in.hw_explicit = true;
+        PhysicalSelectorInput in; in.client_ctx = con.context.get(); in.hw = hw8; in.hw_explicit = true;
         in.execution_tier = ExecutionTier::Tier1Base;
-        in.disable_specializations = false;
         PhysicalPlanSelectionReport rep;
         CHECK_TRUE(PhysicalPlanSelector::Select(*tn, in, rep) && rep.ok, "P1-1: Select ok");
-        CHECK_TRUE(rep.effective_tier == ExecutionTier::Tier1Base,
-                   "P1-1: explicit Tier1Base not overwritten by client_ctx DS=false");
+        CHECK_TRUE(rep.effective_tier == ExecutionTier::Tier1Base, "P1-1: Tier1Base preserved");
         CHECK_TRUE(tn->phys_plan.set_disable_spec_expr_flag &&
                        tn->phys_plan.sort_strategy == SortStrategy::TopNHeapOrPartial,
                    "P1-1: Tier1Base enforced on TopN");
@@ -2229,39 +2221,23 @@ void TestReviewRegressionsP1AndP2() {
 
     // P1-2: JoinType::SEMI NEVER sets swap_join_sides = true
     {
-        shared_ptr<ExecNode> small_lhs = MakeSyntheticScan(601, 500ULL, kv_types);
-        shared_ptr<ExecNode> large_rhs = MakeSyntheticScan(602, 500000ULL, kv_types);
+        shared_ptr<ExecNode> small_lhs = MakeSyntheticScan(601, 500ULL, kv_types), large_rhs = MakeSyntheticScan(602, 500000ULL, kv_types);
         shared_ptr<ExecNode> semi = MakeSyntheticEquiJoin(JoinType::SEMI, small_lhs, large_rhs);
-        PhysicalSelectorInput in;
-        in.hw = hw8;
-        in.hw_explicit = true;
-        PhysicalPlanSelectionReport rep;
+        PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; PhysicalPlanSelectionReport rep;
         CHECK_TRUE(PhysicalPlanSelector::Select(*semi, in, rep) && rep.ok, "P1-2: SEMI Select ok");
-        CHECK_TRUE(!semi->phys_plan.swap_join_sides && rep.joins_swapped == 0u,
-                   "P1-2: JoinType::SEMI never swaps build side");
+        CHECK_TRUE(!semi->phys_plan.swap_join_sides && rep.joins_swapped == 0u, "P1-2: SEMI never swaps");
     }
-
     // P1-3: disabled_rules = {"DictPropagation"} zeroes opt_dict_output_mask & dict_meta
     {
-        vector<LogicalType> str_types;
-        str_types.push_back(LogicalType::VARCHAR);
-        str_types.push_back(LogicalType::BIGINT);
-        shared_ptr<ExecNode> scan = MakeSyntheticScan(603, 50000ULL, str_types);
-        shared_ptr<ExecNode> agg = MakeSyntheticGroupedAgg(604, 605, scan, 0u, 1u, 32ULL);
-
-        PhysicalSelectorInput in;
-        in.hw = hw8;
-        in.hw_explicit = true;
-        in.execution_tier = ExecutionTier::Tier2Spec;
+        vector<LogicalType> str_types; str_types.push_back(LogicalType::VARCHAR); str_types.push_back(LogicalType::BIGINT);
+        shared_ptr<ExecNode> scan = MakeSyntheticScan(603, 50000ULL, str_types), agg = MakeSyntheticGroupedAgg(604, 605, scan, 0u, 1u, 32ULL);
+        PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; in.execution_tier = ExecutionTier::Tier2Spec;
         in.disabled_rules.push_back("DictPropagation");
         PhysicalPlanSelectionReport rep;
         CHECK_TRUE(PhysicalPlanSelector::Select(*agg, in, rep) && rep.ok, "P1-3: Select ok");
-        CHECK_TRUE(scan->opt_dict_output_mask == 0ULL &&
-                       scan->phys_plan.dict_meta.dict_output_mask == 0ULL &&
-                       agg->opt_dict_output_mask == 0ULL &&
-                       agg->phys_plan.dict_meta.dict_output_mask == 0ULL &&
-                       !agg->phys_plan.dict_meta.can_lift_agg_on_codes &&
-                       rep.dict_demand_nodes_annotated == 0u,
+        CHECK_TRUE(scan->opt_dict_output_mask == 0ULL && scan->phys_plan.dict_meta.dict_output_mask == 0ULL &&
+                       agg->opt_dict_output_mask == 0ULL && agg->phys_plan.dict_meta.dict_output_mask == 0ULL &&
+                       !agg->phys_plan.dict_meta.can_lift_agg_on_codes && rep.dict_demand_nodes_annotated == 0u,
                    "P1-3: DictPropagation disabled zeroes all dict masks & annotations");
     }
 
@@ -2430,10 +2406,13 @@ void TestReviewRegressionsP1AndP2() {
         run_once(r2, p2);
         const ExecNode *a2 = (r2->kind == ExecNodeKind::PROJECTION && !r2->children.empty()) ? r2->children[0].get() : r2.get();
         CHECK_TRUE(a2 && a2->est_stats.from_runtime_aqe && a2->est_stats.est_ndv == 600000ULL &&
-                       a2->phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned, "aqe_fb run2 escalates A5");
+                       a2->phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned &&
+                       a2->phys_plan.distribution_policy == "radix_partitioned_a5" &&
+                       a2->phys_plan.unified_cost_selected_ms > 0.0,
+                   "aqe_fb run2 escalates A5 with unified cost & distribution_policy");
         RuntimeStatsCache::Instance().Clear();
     }
-    // S-4F1b-2: Shape-first StarJoinAgg cost gate (fail-closed on fact/VARCHAR keys; allow small dim key)
+    // S-4F1b-2 + Wave 2: Shape-first StarJoinAgg unified latency-cost gate & two-layer taxonomy
     {
         vector<LogicalType> f_types(2u, LogicalType::BIGINT), d_str_types;
         d_str_types.push_back(LogicalType::BIGINT); d_str_types.push_back(LogicalType::VARCHAR);
@@ -2446,12 +2425,18 @@ void TestReviewRegressionsP1AndP2() {
             CHECK_TRUE(agg->opt_prefer_zeromat_star == expect_zm &&
                            (j->phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) == expect_zm &&
                            (agg->phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg) == expect_zm, lbl);
+            CHECK_TRUE(agg->phys_plan.unified_cost_selected_ms > 0.0 &&
+                           agg->phys_plan.unified_cost_selected_ms < agg->phys_plan.unified_cost_alt_ms &&
+                           !agg->phys_plan.shape_encoding_policy.empty() &&
+                           agg->phys_plan.distribution_policy ==
+                               (expect_zm ? "zeromat_dim_bounded" : "zeromat_rejected_high_ndv"),
+                       std::string(lbl) + " Wave2 unified cost & taxonomy");
         };
         check_star(f_types, 1u, false, "S-4F1b: fact-table GROUP BY fails closed");
         check_star(f_types, 3u, true, "S-4F1b: bounded fixed dim-key GROUP BY allows ZeroMat");
         check_star(d_str_types, 3u, false, "S-4F1b: VARCHAR dim-key GROUP BY fails closed");
     }
-    // S-4F1b-3 (P1-1): DIRECT_STORAGE_SCAN direct_storage.table_filters SIP classification
+    // S-4F1b-3 + Wave 2: DIRECT_STORAGE_SCAN SIP unified latency-cost comparison & taxonomy
     {
         auto check_ds_sip = [&](bool with_ds_filter, bool expect_sip, const char *lbl) {
             vector<LogicalType> t2(2u, LogicalType::BIGINT);
@@ -2466,7 +2451,11 @@ void TestReviewRegressionsP1AndP2() {
             PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; PhysicalPlanSelectionReport rep;
             CHECK_TRUE(PhysicalPlanSelector::Select(*j, in, rep) && rep.ok, std::string(lbl) + " ok");
             CHECK_TRUE(j->phys_plan.use_sip_bloom == expect_sip &&
-                           j->phys_plan.aqe_fallback.allow_runtime_sip == expect_sip, lbl);
+                           j->phys_plan.aqe_fallback.allow_runtime_sip == expect_sip &&
+                           j->phys_plan.unified_cost_selected_ms > 0.0 &&
+                           j->phys_plan.unified_cost_selected_ms < j->phys_plan.unified_cost_alt_ms &&
+                           j->phys_plan.distribution_policy ==
+                               (expect_sip ? "sip_bloom_filtered" : "sip_suppressed_unfiltered_l2"), lbl);
         };
         check_ds_sip(true, true, "S-4F1b: filtered DIRECT_STORAGE_SCAN enables SIP");
         check_ds_sip(false, false, "S-4F1b: unfiltered L2 DIRECT_STORAGE_SCAN suppresses SIP");

@@ -483,7 +483,6 @@ void RunExecTreePostOptimizer(ExecNode &root,
 
     PhysicalSelectorInput sel_in;
     sel_in.device_id = device_id;
-    sel_in.disable_specializations = eff_disable_spec;
     sel_in.execution_tier =
         eff_disable_spec ? ExecutionTier::Tier1Base : ExecutionTier::Tier2Spec;
     sel_in.forced_variant = forced_variant;

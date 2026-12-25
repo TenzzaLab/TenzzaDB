@@ -541,6 +541,10 @@ void RunSelector4NodeRecursive(ExecNode &node,
              est_rows > plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold)
                 ? StringStrategy::ChunkedVarchar
                 : StringStrategy::FlatMaterialized;
+        if (node.phys_plan.shape_encoding_policy.empty()) {
+            node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+        }
+        node.phys_plan.distribution_policy = "tier1_general";
 
         switch (node.kind) {
         case ExecNodeKind::TOP_N: {
@@ -665,6 +669,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
 
         if (node.phys_plan.dict_meta.dict_output_mask != 0ULL) {
             node.phys_plan.string_strategy = StringStrategy::DictCodePropagated;
+            node.phys_plan.shape_encoding_policy = "local_dict";
         } else {
             bool all_short_str = false;
             for (size_t i = 0u; i < node.est_stats.col_stats.size(); ++i) {
@@ -677,7 +682,10 @@ void RunSelector4NodeRecursive(ExecNode &node,
             }
             node.phys_plan.string_strategy =
                 all_short_str ? StringStrategy::ShortStrKey128 : StringStrategy::FlatMaterialized;
+            node.phys_plan.shape_encoding_policy =
+                all_short_str ? "short_str_key128" : "fixed_comp";
         }
+        node.phys_plan.distribution_policy = "tier1_general";
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         return;
@@ -703,49 +711,63 @@ void RunSelector4NodeRecursive(ExecNode &node,
                                                   : StringStrategy::FlatMaterialized);
         node.phys_plan.aqe_fallback.allow_tier1_downgrade = true;
         node.phys_plan.cost_selected = true;
+        node.phys_plan.distribution_policy = "tier1_general";
 
         if (forced_variant == "sort.v2_multi_key_gpu") {
             node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
+            node.phys_plan.shape_encoding_policy =
+                short_key_ok ? "short_str_key128" : "scan_filter_proj";
         } else if (forced_variant == "sort.v2_topn_gpu") {
             node.phys_plan.sort_strategy = key_shape.has_varchar ? SortStrategy::ChunkedVarcharTopN
                                                                  : SortStrategy::TopNHeapOrPartial;
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "sort.v2_topn_gpu";
+            node.phys_plan.shape_encoding_policy =
+                short_key_ok ? "short_str_key128" : "scan_filter_proj";
         } else if (forced_variant == "sort.radix_topn") {
             node.phys_plan.sort_strategy = SortStrategy::TopNHeapOrPartial;
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "sort.radix_topn";
+            node.phys_plan.shape_encoding_policy =
+                short_key_ok ? "short_str_key128" : "scan_filter_proj";
         } else if (forced_variant == "sort.tiny_alu_topn" ||
                    (forced_variant.empty() && tiny_topn_ok)) {
             node.phys_plan.sort_strategy = SortStrategy::TinyAluFusedTopN;
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::SortTinyAluTopN;
             node.phys_plan.selected_variant = "sort.tiny_alu_topn";
+            node.phys_plan.shape_encoding_policy = "tiny_alu";
         } else if (key_shape.has_varchar) {
             node.phys_plan.sort_strategy = SortStrategy::ChunkedVarcharTopN;
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "sort.v2_topn_gpu";
+            node.phys_plan.shape_encoding_policy =
+                short_key_ok ? "short_str_key128" : "fsst";
         } else {
             node.phys_plan.sort_strategy = SortStrategy::TopNHeapOrPartial;
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "sort.radix_topn";
+            node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         }
         return;
     }
 
     if (node.kind == ExecNodeKind::ORDER_BY) {
+        const bool short_ord =
+            IsSingleShortVarcharSortKeyEligible(node, est_rows, forced_variant);
         node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
         node.phys_plan.string_strategy =
-            IsSingleShortVarcharSortKeyEligible(node, est_rows, forced_variant)
-                ? StringStrategy::ShortStrKey128
-                : StringStrategy::FlatMaterialized;
+            short_ord ? StringStrategy::ShortStrKey128 : StringStrategy::FlatMaterialized;
+        node.phys_plan.shape_encoding_policy =
+            short_ord ? "short_str_key128" : "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
@@ -773,6 +795,8 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.window_strategy = WindowStrategy::GeneralPartitioned;
             node.phys_plan.selected_variant = force_general_t1 ? "window.general_t1" : "window.native";
         }
+        node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.cost_selected = true;
@@ -858,6 +882,21 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
         }
+        // Refine shape_encoding_policy with AOT template when Selector 3 left generic default.
+        if (node.phys_plan.shape_encoding_policy.empty() ||
+            node.phys_plan.shape_encoding_policy == "scan_filter_proj") {
+            if (node.phys_plan.aot_template == AotTemplateId::DictDomainLift) {
+                node.phys_plan.shape_encoding_policy = "local_dict";
+            } else if (node.phys_plan.expr_tier == ExprExecTier::AotCompiled &&
+                       node.phys_plan.aot_template != AotTemplateId::None) {
+                node.phys_plan.shape_encoding_policy = "tiny_alu";
+            } else if (node.phys_plan.shape_encoding_policy.empty()) {
+                node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+            }
+        }
+        if (node.phys_plan.distribution_policy.empty()) {
+            node.phys_plan.distribution_policy = "tier1_general";
+        }
         return;
     }
 
@@ -870,15 +909,20 @@ void RunSelector4NodeRecursive(ExecNode &node,
             }
         }
 
+        node.phys_plan.distribution_policy = "tier1_general";
         if (forced_variant == "str.s2_flat") {
             node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
+            node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         } else if (node.phys_plan.dict_meta.can_lift_filter_on_codes ||
                    node.phys_plan.dict_meta.dict_output_mask != 0ULL) {
             node.phys_plan.string_strategy = StringStrategy::DictCodePropagated;
+            node.phys_plan.shape_encoding_policy = "local_dict";
         } else if (shape.has_varchar) {
             node.phys_plan.string_strategy = StringStrategy::CompressedNative;
+            node.phys_plan.shape_encoding_policy = "fsst";
         } else {
             node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
+            node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         }
 
         if (forced_variant == "expr.tiny_alu") {
@@ -892,6 +936,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
                 node.phys_plan.aot_template = AotTemplateId::TinyAlu;
                 node.phys_plan.selected_variant = "expr.tiny_alu";
+                node.phys_plan.shape_encoding_policy = "tiny_alu";
             }
             return;
         }
@@ -919,30 +964,35 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::CondAffineSum;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
+            node.phys_plan.shape_encoding_policy = "tiny_alu";
             return;
         }
         if (shape.has_decimal_mul_affine && !shape.has_nested_or_complex) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::DecimalDiscountRevenue;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
+            node.phys_plan.shape_encoding_policy = "tiny_alu";
             return;
         }
         if (shape.has_extract_year && !shape.has_nested_or_complex) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::ExtractYear;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
+            node.phys_plan.shape_encoding_policy = "tiny_alu";
             return;
         }
         if (shape.has_date_trunc_min && !shape.has_nested_or_complex) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::DateTruncMin;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
+            node.phys_plan.shape_encoding_policy = "tiny_alu";
             return;
         }
         if (shape.has_varchar && node.phys_plan.dict_meta.can_lift_filter_on_codes) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::DictDomainLift;
             node.phys_plan.selected_variant = "expr.e1_lift";
+            node.phys_plan.shape_encoding_policy = "local_dict";
             return;
         }
         const uint64_t eval_rows =
@@ -956,6 +1006,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::RleEvalLift;
             node.phys_plan.selected_variant = "expr.e1_lift";
+            node.phys_plan.shape_encoding_policy = "fixed_comp";
             return;
         }
 
@@ -965,6 +1016,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "expr.e5_jit";
+            node.phys_plan.shape_encoding_policy = "scan_filter_proj";
             return;
         }
 
@@ -973,6 +1025,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::TinyAlu;
             node.phys_plan.selected_variant = "expr.tiny_alu";
+            node.phys_plan.shape_encoding_policy = "tiny_alu";
             return;
         }
 
@@ -1305,7 +1358,7 @@ bool ValidateForcedVariantForTier(const std::string &forced_variant,
     }
     if (tier == ExecutionTier::Tier1Base && desc.is_specialization) {
         error_out = "INELIGIBLE_FORCED_VARIANT: " + forced_variant +
-                    " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)";
+                    " (disabled under Tier1Base)";
         return false;
     }
     return true;

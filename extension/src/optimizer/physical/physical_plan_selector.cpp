@@ -203,11 +203,11 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
 
     // Resolve single effective ExecutionTier for the entire planning invocation.
     ExecutionTier eff_tier = in.execution_tier;
-    if (in.execution_tier == ExecutionTier::Tier1Base || in.disable_specializations ||
-        IsTruthyEnvString(std::getenv("TENZZA_DISABLE_SPECIALIZATIONS"))) {
+    if (in.execution_tier == ExecutionTier::Tier1Base ||
+        ResolveEnvExecutionTier() == ExecutionTier::Tier1Base) {
         eff_tier = ExecutionTier::Tier1Base;
     } else if (in.client_ctx != nullptr) {
-        eff_tier = ResolveExecutionTier(*in.client_ctx, false);
+        eff_tier = ResolveClientExecutionTier(*in.client_ctx, false);
     }
     out.effective_tier = eff_tier;
     out.telemetry.execution_tier = eff_tier;

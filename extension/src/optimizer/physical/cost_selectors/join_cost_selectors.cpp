@@ -135,6 +135,85 @@ bool HasBinaryVarcharEquiKey(const ExecNode &node) {
     return false;
 }
 
+bool HasNarrow32EquiKey(const ExecNode &node) {
+    if (node.join_conditions.size() != 1u) return false;
+    const ExecJoinCondSpec &cond = node.join_conditions[0];
+    if (!IsEquiComparison(cond.comparison) || !cond.left || !cond.right) return false;
+    const size_t w = DuckDbScalarByteWidth(cond.left->return_type);
+    return w > 0u && w <= 4u && cond.left->return_type == cond.right->return_type;
+}
+
+struct UnifiedJoinSipCost {
+    double direct_ms;
+    double sip_ms;
+    bool sip_cheaper;
+
+    UnifiedJoinSipCost() : direct_ms(0.0), sip_ms(0.0), sip_cheaper(false) {}
+};
+
+// Evaluates Direct Probe vs SIP Bloom + Probe on a single unified latency-cost scale (ms):
+// HBM read/write materialization bytes / est_hbm_bw + L2-miss lookup amplification + launches.
+UnifiedJoinSipCost EvaluateUnifiedJoinSipCostMs(const GpuHardwareCostProfile &hw,
+                                                uint64_t build_rows,
+                                                uint64_t probe_rows,
+                                                uint32_t build_bpr,
+                                                uint32_t probe_bpr,
+                                                uint32_t num_keys,
+                                                bool sip_type_ok,
+                                                bool unfiltered_l2_inner_build) {
+    UnifiedJoinSipCost res;
+    if (build_rows == 0ULL || probe_rows == 0ULL) {
+        res.direct_ms = 0.02;
+        res.sip_ms = 0.04;
+        res.sip_cheaper = false;
+        return res;
+    }
+    const double hbm_bytes_per_ms = std::max(50.0, hw.est_hbm_bw_gbps) * 1.0e6;
+    const double l2_bytes = static_cast<double>(
+        (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : kDefaultL2Bytes);
+    const double smem_bytes = static_cast<double>(
+        (hw.max_shared_mem_bytes > 0u) ? hw.max_shared_mem_bytes : kDefaultSmemBytes);
+    const double b_rows = static_cast<double>(build_rows);
+    const double p_rows = static_cast<double>(probe_rows);
+    const double key_bytes = static_cast<double>(std::max<uint32_t>(1u, num_keys)) * 8.0;
+    const double b_w = static_cast<double>(std::max<uint32_t>(4u, build_bpr));
+    const double p_w = static_cast<double>(std::max<uint32_t>(4u, probe_bpr));
+
+    const double ht_bytes = b_rows * (32.0 + key_bytes);
+    const double l2_budget = l2_bytes * 0.75;
+    double build_pen = 1.15;
+    if (ht_bytes > l2_budget) {
+        build_pen = 1.15 + 1.85 * (1.0 - (l2_budget / ht_bytes));
+    }
+    const double build_ms =
+        (ht_bytes * build_pen + b_rows * b_w * 0.50) / hbm_bytes_per_ms + 0.035;
+
+    double probe_lookup_b = 8.0;
+    if (build_rows <= 4096ULL && ht_bytes <= smem_bytes * 2.0) {
+        probe_lookup_b = 2.0;
+    } else if (ht_bytes > l2_budget) {
+        const double l2_hit = std::max(0.0, std::min(1.0, l2_budget / ht_bytes));
+        probe_lookup_b = l2_hit * 8.0 + (1.0 - l2_hit) * 64.0;
+    }
+    const double probe_per_row_b = key_bytes + probe_lookup_b + p_w + 16.0;
+    res.direct_ms = build_ms + (p_rows * probe_per_row_b) / hbm_bytes_per_ms + 0.035;
+
+    const double bloom_bytes = std::max(4096.0, (b_rows * 10.0) / 8.0);
+    const bool bloom_in_l2 = (bloom_bytes <= l2_bytes);
+    const double bloom_overhead_ms =
+        (b_rows * 16.0 + p_rows * (bloom_in_l2 ? 4.0 : 12.0)) / hbm_bytes_per_ms + 0.002;
+    // Unfiltered L2-resident INNER builds and outer joins yield no static pruning selectivity,
+    // so SIP adds pure Bloom build+probe overhead over Direct Probe.
+    double est_sel = 1.0;
+    if (sip_type_ok && !unfiltered_l2_inner_build) {
+        est_sel = std::max(0.01, std::min(0.75, b_rows / p_rows));
+    }
+    res.sip_ms = build_ms + bloom_overhead_ms +
+                 (p_rows * est_sel * probe_per_row_b) / hbm_bytes_per_ms + 0.035;
+    res.sip_cheaper = (res.sip_ms < res.direct_ms);
+    return res;
+}
+
 bool IsSemiAntiDedupType(JoinType jt) {
     return jt == JoinType::SEMI || jt == JoinType::ANTI || jt == JoinType::RIGHT_SEMI ||
            jt == JoinType::RIGHT_ANTI || jt == JoinType::MARK;
@@ -364,6 +443,8 @@ void RunSelector2Recursive(ExecNode &node,
     if (node.original_type == LogicalOperatorType::LOGICAL_POSITIONAL_JOIN) {
         node.phys_plan.join_strategy = JoinStrategy::NestedLoopOrRangeJoin;
         node.phys_plan.selected_variant = "join.j5_range_nlj";
+        node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
         AppendUniqueJoinStrategy(aqe.allowed_join_strategies, JoinStrategy::NestedLoopOrRangeJoin);
         aqe.vram_trigger_bytes = std::max<uint64_t>(l2, node.phys_plan.estimated_vram_bytes * 2ULL);
         aqe.row_count_trigger = std::max<uint64_t>(65536ULL, NodeEstRows(node) * 2ULL);
@@ -374,6 +455,8 @@ void RunSelector2Recursive(ExecNode &node,
     if (node.kind == ExecNodeKind::ASOF_JOIN) {
         node.phys_plan.join_strategy = JoinStrategy::AsofJoin;
         node.phys_plan.selected_variant = "join.j8_asof";
+        node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
         AppendUniqueJoinStrategy(aqe.allowed_join_strategies, JoinStrategy::AsofJoin);
         aqe.vram_trigger_bytes = std::max<uint64_t>(l2, node.phys_plan.estimated_vram_bytes * 2ULL);
         aqe.row_count_trigger = std::max<uint64_t>(65536ULL, NodeEstRows(node) * 2ULL);
@@ -384,18 +467,26 @@ void RunSelector2Recursive(ExecNode &node,
     if (node.kind == ExecNodeKind::DELIM_JOIN) {
         node.phys_plan.join_strategy = JoinStrategy::DelimJoin;
         node.phys_plan.selected_variant = "join.j2_chained";
+        node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
         AppendUniqueJoinStrategy(aqe.allowed_join_strategies, JoinStrategy::DelimJoin);
         AppendUniqueJoinStrategy(aqe.allowed_join_strategies, JoinStrategy::HashJoinMaterialized);
         AppendUniqueJoinStrategy(aqe.allowed_join_strategies, JoinStrategy::HashJoinPartitioned);
         aqe.allow_side_swap = (node.join_type == JoinType::INNER);
         if (tier == ExecutionTier::Tier2Spec) {
             node.phys_plan.dict_meta.can_lift_join_on_codes = HasBinaryVarcharEquiKey(node);
+            if (node.phys_plan.dict_meta.can_lift_join_on_codes) {
+                node.phys_plan.shape_encoding_policy = "local_dict";
+            }
             if (forced_variant.empty()) {
                 const bool flattenable = IsCorrelatedSemiAntiDelimFlattenable(node);
                 aqe.allow_runtime_sip = HasAnyEquiCondition(node);
                 if (flattenable) {
                     node.phys_plan.use_sip_bloom = aqe.allow_runtime_sip;
                     node.opt_prefer_sip_pushdown = aqe.allow_runtime_sip;
+                    if (aqe.allow_runtime_sip) {
+                        node.phys_plan.distribution_policy = "sip_bloom_filtered";
+                    }
                 }
                 if (aqe.allow_runtime_sip) {
                     AppendUniqueJoinStrategy(aqe.allowed_join_strategies,
@@ -416,6 +507,8 @@ void RunSelector2Recursive(ExecNode &node,
             (tier == ExecutionTier::Tier2Spec) && forced_variant.empty() &&
             IsDisjunctiveOrEquiPredicate(node.join_predicate.get());
         node.phys_plan.join_strategy = JoinStrategy::NestedLoopOrRangeJoin;
+        node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
         if (tier == ExecutionTier::Tier2Spec && node.kind == ExecNodeKind::COMPARISON_JOIN &&
             HasAnyRangeCondition(node) && forced_variant != "join.j5_range_nlj") {
             node.phys_plan.selected_variant = "join.j7_sort_merge_range";
@@ -448,6 +541,7 @@ void RunSelector2Recursive(ExecNode &node,
     const uint64_t build_rows = build_is_left ? left_rows : right_rows;
     const uint64_t probe_rows = build_is_left ? right_rows : left_rows;
     const uint32_t build_bpr = build_is_left ? left_bpr : right_bpr;
+    const uint32_t probe_bpr = build_is_left ? right_bpr : left_bpr;
     const uint32_t num_keys =
         std::max<uint32_t>(1u, static_cast<uint32_t>(node.join_conditions.size()));
     const bool scalar_fixed_equi = HasScalarFixedWidthEquiKey(node);
@@ -480,9 +574,15 @@ void RunSelector2Recursive(ExecNode &node,
         (node.join_type == JoinType::INNER) && IsUnfilteredBaseScanSubtree(build_child_ptr) &&
         (build_ht_bytes <= l2);
 
+    // Unified latency-cost evaluation: compare SIP Bloom + Probe vs Direct Probe on the
+    // same millisecond scale (preserving conservative safety & L2-unfiltered guards).
+    const UnifiedJoinSipCost sip_cost = EvaluateUnifiedJoinSipCostMs(
+        hw, build_rows, probe_rows, build_bpr, probe_bpr, num_keys, sip_type_ok,
+        unfiltered_l2_inner_build);
+
     const bool sip_beneficial =
         forced_variant.empty() && (tier == ExecutionTier::Tier2Spec) && sip_type_ok &&
-        !unfiltered_l2_inner_build && scalar_fixed_equi &&
+        !unfiltered_l2_inner_build && scalar_fixed_equi && sip_cost.sip_cheaper &&
         !ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, probe_rows, num_keys) &&
         EvaluateSipPushdownBenefit(hw, build_rows, probe_rows);
 
@@ -527,6 +627,12 @@ void RunSelector2Recursive(ExecNode &node,
             node.phys_plan.join_strategy = JoinStrategy::HashJoinMaterialized;
             node.phys_plan.selected_variant = "join.j6_skew_coop";
         }
+        node.phys_plan.shape_encoding_policy =
+            HasNarrow32EquiKey(node) ? "packed_narrow_key32" : "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
+        node.phys_plan.unified_cost_selected_ms = sip_cost.direct_ms;
+        node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
+        node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
     } else {
         if (node.opt_prefer_zeromat_star && !has_residual && forced_variant.empty()) {
             node.phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
@@ -584,6 +690,36 @@ void RunSelector2Recursive(ExecNode &node,
                 node.phys_plan.fusion_kind = FusionBoundaryPlanKind::JoinProbeExprAgg;
                 node.opt_prefer_zeromat_star = true;
                 node.phys_plan.selected_variant = "join.partitioned_zeromat";
+            }
+        }
+
+        // Stamp explicit two-layer taxonomy & unified SIP vs Direct Probe costs.
+        if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
+            node.phys_plan.shape_encoding_policy = "zeromat_shape";
+            node.phys_plan.distribution_policy = "zeromat_dim_bounded";
+        } else if (node.phys_plan.dict_meta.can_lift_join_on_codes) {
+            node.phys_plan.shape_encoding_policy = "local_dict";
+        } else if (HasNarrow32EquiKey(node)) {
+            node.phys_plan.shape_encoding_policy = "packed_narrow_key32";
+        } else {
+            node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+        }
+
+        if (node.phys_plan.join_strategy != JoinStrategy::HashJoinZeroMatStar) {
+            if (sip_beneficial ||
+                node.phys_plan.join_strategy == JoinStrategy::HashJoinSipPushdown) {
+                node.phys_plan.distribution_policy = "sip_bloom_filtered";
+                node.phys_plan.unified_cost_selected_ms = sip_cost.sip_ms;
+                node.phys_plan.unified_cost_alt_ms = sip_cost.direct_ms;
+                node.phys_plan.unified_cost_alt_strategy = "direct_probe";
+            } else {
+                node.phys_plan.distribution_policy =
+                    unfiltered_l2_inner_build
+                        ? "sip_suppressed_unfiltered_l2"
+                        : (radix_j3_preferred ? "radix_partitioned_j3" : "tier1_general");
+                node.phys_plan.unified_cost_selected_ms = sip_cost.direct_ms;
+                node.phys_plan.unified_cost_alt_ms = sip_cost.sip_ms;
+                node.phys_plan.unified_cost_alt_strategy = "sip_bloom_probe";
             }
         }
     }

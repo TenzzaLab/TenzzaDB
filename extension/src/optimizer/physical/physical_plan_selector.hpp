@@ -4,7 +4,7 @@
 //   2. Rule-Based PhysicalPassManager (4 canonical physical rules)
 //   3. All 6 targeted O(N) cost-based selectors (JoinOrder/ResidualGroup,
 //      JoinStrategy/SIP, AggStrategy/AQE, Stage ExecTier/AOT + single
-//      centralized Tier1Base/disable_specializations planning gate,
+//      centralized Tier1Base execution-tier planning gate,
 //      FusionBoundary, and Adaptive Morsel Size + <0.5 ms VRAM pre-check skip)
 // Strict -std=c++11; ZERO executor/ includes.
 #pragma once
@@ -35,7 +35,6 @@ struct PhysicalSelectorInput {
     GpuHardwareCostProfile hw;
     bool hw_explicit;
     ExecutionTier execution_tier;
-    bool disable_specializations;
     std::string forced_variant;
     std::vector<std::string> disabled_rules;
     bool verify_plan_invariants;
@@ -49,7 +48,6 @@ struct PhysicalSelectorInput {
           device_id(0),
           hw_explicit(false),
           execution_tier(ExecutionTier::Tier2Spec),
-          disable_specializations(false),
           verify_plan_invariants(false),
           live_vram_budget_bytes(0ULL),
           stats_provider(nullptr),

@@ -164,21 +164,184 @@ bool IsAggEligibleForStarZeroMatShape(const ExecNode &agg_node) {
     return true;
 }
 
+struct UnifiedStarZeroMatEval {
+    bool is_star_candidate;
+    bool approved;
+    double cost_fused_ms;
+    double cost_mat_agg_ms;
+    std::string mat_strategy_label;
+
+    UnifiedStarZeroMatEval()
+        : is_star_candidate(false),
+          approved(false),
+          cost_fused_ms(0.0),
+          cost_mat_agg_ms(0.0) {}
+};
+
+// Evaluates Fused StarZeroMat vs Materialized Join + Upstream Selected Agg on a single
+// unified latency-cost scale (ms): HBM materialization traffic / est_hbm_bw + L2-miss &
+// atomic write amplification + kernel launch overhead.
+void EvaluateUnifiedStarZeroMatCostMs(const GpuHardwareCostProfile &hw,
+                                      const StarZeroMatCostInput &zm,
+                                      AggStrategy upstream_strategy,
+                                      const std::string &upstream_variant,
+                                      UnifiedStarZeroMatEval &out) {
+    const double hbm_bytes_per_ms = std::max(50.0, hw.est_hbm_bw_gbps) * 1.0e6;
+    const double l2_bytes = static_cast<double>(
+        (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : (4ULL << 20));
+    const double kLaunchMs = 0.015;
+    const double p_rows = static_cast<double>(std::max<uint64_t>(1ULL, zm.probe_rows));
+    const double b_rows = static_cast<double>(std::max<uint64_t>(1ULL, zm.total_build_rows));
+    const uint64_t mat_rows_u64 =
+        (zm.est_join_out_rows > 0ULL && zm.est_join_out_rows < zm.probe_rows)
+            ? zm.est_join_out_rows
+            : std::max<uint64_t>(1ULL, zm.probe_rows);
+    const double m_rows = static_cast<double>(mat_rows_u64);
+    const double dims = static_cast<double>(std::max<uint32_t>(1u, zm.num_dimension_joins));
+
+    const double build_ht_bytes = b_rows * 40.0;
+    const double build_ms = (build_ht_bytes * 1.2) / hbm_bytes_per_ms + dims * kLaunchMs;
+
+    const double probe_read_fused =
+        p_rows * (16.0 + ((zm.num_dimension_joins >= 2u) ? (dims * 16.0) : 8.0));
+    const double probe_read_mat = p_rows * (16.0 + dims * 8.0);
+    const double mat_bytes = (zm.num_group_keys == 0u)
+                                 ? (p_rows * dims * 24.0)
+                                 : (m_rows * (24.0 + 16.0 * (dims - 1.0)));
+
+    if (zm.num_group_keys == 0u) {
+        const double multi_stage_pen =
+            (zm.num_dimension_joins >= 3u) ? (p_rows * (dims - 2.0) * 24.0) : 0.0;
+        const double l2_press_pen =
+            (build_ht_bytes > l2_bytes * 4.0) ? (build_ht_bytes * 0.25) : 0.0;
+        const double inline_agg_bytes = m_rows * 0.5 + multi_stage_pen + l2_press_pen;
+        out.cost_fused_ms =
+            build_ms + (probe_read_fused + inline_agg_bytes) / hbm_bytes_per_ms + kLaunchMs;
+        out.mat_strategy_label = "mat_join+ungrouped_agg";
+        out.cost_mat_agg_ms = build_ms +
+                              (probe_read_mat + mat_bytes + m_rows * 8.0) / hbm_bytes_per_ms +
+                              (dims * 2.0 + 1.0) * kLaunchMs;
+        return;
+    }
+
+    const uint32_t na_u32 = std::max<uint32_t>(1u, zm.num_aggs);
+    const double na = static_cast<double>(na_u32);
+    const uint64_t eff_ndv = std::max<uint64_t>(1ULL, zm.est_ndv);
+    const bool unverified_fact_keys = (!zm.all_keys_bounded_by_dim && !zm.ndv_is_verified);
+    // Conservative risk cardinality & surviving rows when group keys are unverified fact columns.
+    const uint64_t risk_ndv =
+        unverified_fact_keys
+            ? std::max<uint64_t>(
+                  eff_ndv,
+                  std::min<uint64_t>(std::max<uint64_t>(1ULL, zm.probe_rows / 4ULL), 524288ULL))
+            : eff_ndv;
+    const double risk_m_rows =
+        unverified_fact_keys
+            ? std::max(m_rows, p_rows * 0.25)
+            : std::max(m_rows, static_cast<double>(std::min<uint64_t>(eff_ndv, zm.probe_rows)));
+    const double ht_slot_bytes = 48.0 + static_cast<double>(std::max<uint32_t>(32u, zm.agg_slot_bytes));
+    const double agg_ht_bytes = 2.0 * static_cast<double>(risk_ndv) * ht_slot_bytes;
+    const double l2_half = std::max(1.0, l2_bytes * 0.5);
+
+    const uint64_t smem_stride = 4ULL + 24ULL * static_cast<uint64_t>(na_u32);
+    const uint64_t smem_slots =
+        std::max<uint64_t>(4ULL, std::min<uint64_t>(128ULL, 8192ULL / smem_stride));
+    const double smem_miss_rate =
+        (risk_ndv <= smem_slots)
+            ? 0.05
+            : std::max(0.05, std::min(0.99, 1.0 - static_cast<double>(smem_slots) /
+                                                      static_cast<double>(risk_ndv)));
+    double atomic_b = 6.0 + 3.0 * na;
+    if (agg_ht_bytes > l2_half) {
+        const double l2_miss_frac = 1.0 - (l2_half / agg_ht_bytes);
+        atomic_b += l2_miss_frac * 96.0;
+    }
+    const double multi_key_b =
+        (zm.num_group_keys > 1u)
+            ? (risk_m_rows * static_cast<double>(zm.num_group_keys) * 48.0)
+            : 0.0;
+    // Inline ZeroMat has no dict-lifting and pays flat multi-table string dereference overhead.
+    const double varchar_b = zm.has_varchar_group_key ? (p_rows * 48.0 + m_rows * 96.0) : 0.0;
+    const double build_spill_b =
+        (build_ht_bytes > l2_half)
+            ? (p_rows * 32.0 + build_ht_bytes * 0.5)
+            : ((build_ht_bytes > l2_bytes * 0.25) ? (build_ht_bytes * 0.25) : 0.0);
+    const double inline_agg_bytes =
+        risk_m_rows * smem_miss_rate * atomic_b + multi_key_b + varchar_b + build_spill_b +
+        agg_ht_bytes;
+    out.cost_fused_ms =
+        build_ms + (probe_read_fused + inline_agg_bytes) / hbm_bytes_per_ms + kLaunchMs;
+
+    const double ded_ht_bytes = static_cast<double>(eff_ndv) * ht_slot_bytes;
+    double agg_bytes = m_rows * 20.0 + ded_ht_bytes;
+    double agg_launch_ms = 2.0 * kLaunchMs;
+    if (upstream_strategy == AggStrategy::HashGroupedPartitioned) {
+        out.mat_strategy_label = "mat_join+radix_agg";
+        agg_bytes = m_rows * 32.0 + ded_ht_bytes;
+        agg_launch_ms = 3.0 * kLaunchMs;
+    } else if (upstream_variant == "agg.a1_smem_direct" ||
+               upstream_variant == "agg.a2_smem_spill") {
+        out.mat_strategy_label = "mat_join+smem_agg";
+        agg_bytes = m_rows * 16.0 + ded_ht_bytes;
+        agg_launch_ms = 2.0 * kLaunchMs;
+    } else {
+        out.mat_strategy_label = "mat_join+global_agg";
+    }
+    out.cost_mat_agg_ms = build_ms +
+                          (probe_read_mat + mat_bytes + agg_bytes) / hbm_bytes_per_ms +
+                          dims * 2.0 * kLaunchMs + agg_launch_ms;
+}
+
+void EvaluateUnifiedGroupedAggCostMs(const GpuHardwareCostProfile &hw,
+                                     uint64_t input_rows,
+                                     uint64_t est_ndv,
+                                     uint32_t slot_bytes,
+                                     double &global_ms_out,
+                                     double &radix_ms_out) {
+    const double hbm_bytes_per_ms = std::max(50.0, hw.est_hbm_bw_gbps) * 1.0e6;
+    const double l2_bytes = static_cast<double>(
+        (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : (4ULL << 20));
+    const double l2_half = std::max(1.0, l2_bytes * 0.5);
+    const double in_r = static_cast<double>(std::max<uint64_t>(1ULL, input_rows));
+    const double ndv_d = static_cast<double>(std::max<uint64_t>(1ULL, est_ndv));
+    const double eff_slot = static_cast<double>(std::max<uint32_t>(16u, slot_bytes));
+    const double ht_bytes = 2.0 * ndv_d * eff_slot;
+
+    double update_b = (est_ndv <= 4096ULL) ? 2.0 : 8.0;
+    if (ht_bytes > l2_half) {
+        const double l2_miss = 1.0 - (l2_half / ht_bytes);
+        update_b = 8.0 + 72.0 * l2_miss;
+    }
+    global_ms_out = (in_r * (16.0 + update_b) + ht_bytes) / hbm_bytes_per_ms + 0.0525;
+    radix_ms_out = (in_r * 40.0 + ht_bytes) / hbm_bytes_per_ms + 0.1225;
+}
+
+bool HasNarrow32GroupKey(const ExecNode &node) {
+    if (node.groups.size() != 1u || !node.groups[0]) {
+        return false;
+    }
+    const size_t w = DuckDbScalarByteWidth(node.groups[0]->return_type);
+    return w > 0u && w <= 4u;
+}
+
 bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
                                 const ExecNode &agg_node,
                                 std::vector<ExecNode *> &star_joins_out,
-                                bool allow_post_join_filter = false) {
+                                bool allow_post_join_filter = false,
+                                UnifiedStarZeroMatEval *eval_out = nullptr) {
     star_joins_out.clear();
+    if (eval_out != nullptr) {
+        *eval_out = UnifiedStarZeroMatEval();
+    }
     if (!IsAggEligibleForStarZeroMatShape(agg_node)) {
         return false;
     }
-    if (!agg_node.groups.empty() &&
+    const bool upstream_blocks_zeromat =
+        !agg_node.groups.empty() &&
         (agg_node.phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned ||
          agg_node.phys_plan.agg_strategy == AggStrategy::ChunkedVarcharGrouped ||
          agg_node.phys_plan.agg_strategy == AggStrategy::RollupFromCachedProducer ||
-         agg_node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg)) {
-        return false;
-    }
+         agg_node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg);
 
     std::vector<const ExecNode *> peeled_projs;
     ExecNode *cur = agg_node.children[0].get();
@@ -332,7 +495,20 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
         zm.est_ndv = est_ndv;
     }
 
-    if (!EvaluateStarZeroMatBenefit(hw, zm)) {
+    UnifiedStarZeroMatEval local_eval;
+    local_eval.is_star_candidate = true;
+    EvaluateUnifiedStarZeroMatCostMs(hw, zm, agg_node.phys_plan.agg_strategy,
+                                     agg_node.phys_plan.selected_variant, local_eval);
+    // Monotonic Non-Overwrite Invariant: never overwrite a lower-cost upstream strategy
+    // or a blocked partitioned/chunked/rollup strategy; adopt ZeroMat ONLY when BOTH
+    // unified latency cost favors fusion AND conservative safety checks pass.
+    const bool safety_ok = !upstream_blocks_zeromat && EvaluateStarZeroMatBenefit(hw, zm);
+    const bool cost_ok = (local_eval.cost_fused_ms < local_eval.cost_mat_agg_ms);
+    local_eval.approved = safety_ok && cost_ok;
+    if (eval_out != nullptr) {
+        *eval_out = local_eval;
+    }
+    if (!local_eval.approved) {
         star_joins_out.clear();
         return false;
     }
@@ -352,6 +528,12 @@ void ClearStarZeroMatSpineRecursive(ExecNode &node, uint32_t stage_id, int depth
     }
     if (node.phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg) {
         node.phys_plan.fusion_kind = FusionBoundaryPlanKind::None;
+    }
+    if (node.phys_plan.shape_encoding_policy == "zeromat_shape") {
+        node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+    }
+    if (node.phys_plan.distribution_policy == "zeromat_dim_bounded") {
+        node.phys_plan.distribution_policy = "zeromat_rejected_high_ndv";
     }
     if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
         node.phys_plan.join_strategy = JoinStrategy::HashJoinMaterialized;
@@ -766,16 +948,35 @@ void RunSelector3Recursive(ExecNode &node,
                 }
             }
         }
+        double global_ms = 0.0;
+        double radix_ms = 0.0;
+        EvaluateUnifiedGroupedAggCostMs(hw, input_rows, est_ndv, slot_bytes, global_ms, radix_ms);
         if (tier == ExecutionTier::Tier2Spec && has_varchar && all_binary_varchar &&
             node.phys_plan.dict_meta.dict_input_mask != 0ULL) {
             node.phys_plan.agg_strategy = AggStrategy::DictLiftedGrouped;
             node.phys_plan.selected_variant = "agg.a4_global_hash";
+            node.phys_plan.shape_encoding_policy = "local_dict";
+            node.phys_plan.distribution_policy = "tier1_general";
+            node.phys_plan.unified_cost_selected_ms = global_ms;
+            node.phys_plan.unified_cost_alt_ms = radix_ms;
+            node.phys_plan.unified_cost_alt_strategy = "radix_partitioned_a5";
         } else if (use_l2_radix) {
             node.phys_plan.agg_strategy = AggStrategy::HashGroupedPartitioned;
             node.phys_plan.selected_variant = "agg.a5_radix_partitioned";
+            node.phys_plan.shape_encoding_policy = has_varchar ? "fsst" : "scan_filter_proj";
+            node.phys_plan.distribution_policy =
+                (tier == ExecutionTier::Tier1Base) ? "tier1_general" : "radix_partitioned_a5";
+            node.phys_plan.unified_cost_selected_ms = radix_ms;
+            node.phys_plan.unified_cost_alt_ms = global_ms;
+            node.phys_plan.unified_cost_alt_strategy = "global_hash_a4";
         } else {
             node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
             node.phys_plan.selected_variant = "agg.a4_global_hash";
+            node.phys_plan.shape_encoding_policy = has_varchar ? "fsst" : "scan_filter_proj";
+            node.phys_plan.distribution_policy = "tier1_general";
+            node.phys_plan.unified_cost_selected_ms = global_ms;
+            node.phys_plan.unified_cost_alt_ms = radix_ms;
+            node.phys_plan.unified_cost_alt_strategy = "radix_partitioned_a5";
         }
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedPartitioned);
@@ -883,6 +1084,8 @@ void RunSelector3Recursive(ExecNode &node,
                 node.phys_plan.selected_variant = "agg.a4_global_hash";
                 aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
             }
+            node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+            node.phys_plan.distribution_policy = "tier1_general";
             return;
         }
         node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
@@ -899,16 +1102,37 @@ void RunSelector3Recursive(ExecNode &node,
         } else {
             node.phys_plan.selected_variant = "agg.u4_ungrouped";
         }
+        node.phys_plan.shape_encoding_policy =
+            (node.phys_plan.selected_variant == "agg.a0_tree_rle") ? "fixed_comp"
+                                                                   : "scan_filter_proj";
+        node.phys_plan.distribution_policy = "tier1_general";
         if (forced_variant.empty()) {
             std::vector<ExecNode *> star_joins;
-            if (ShouldMarkStarZeroMatOnAgg(hw, node, star_joins)) {
+            UnifiedStarZeroMatEval star_eval;
+            if (ShouldMarkStarZeroMatOnAgg(hw, node, star_joins, false, &star_eval)) {
                 node.opt_prefer_zeromat_star = true;
+                node.phys_plan.shape_encoding_policy = "zeromat_shape";
+                node.phys_plan.distribution_policy = "zeromat_dim_bounded";
+                node.phys_plan.unified_cost_selected_ms = star_eval.cost_fused_ms;
+                node.phys_plan.unified_cost_alt_ms = star_eval.cost_mat_agg_ms;
+                node.phys_plan.unified_cost_alt_strategy = star_eval.mat_strategy_label;
                 ++report.star_zeromat_marked;
                 for (size_t i = 0u; i < star_joins.size(); ++i) {
                     if (star_joins[i] != nullptr) {
                         star_joins[i]->phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
+                        star_joins[i]->phys_plan.shape_encoding_policy = "zeromat_shape";
+                        star_joins[i]->phys_plan.distribution_policy = "zeromat_dim_bounded";
+                        star_joins[i]->phys_plan.unified_cost_selected_ms = star_eval.cost_fused_ms;
+                        star_joins[i]->phys_plan.unified_cost_alt_ms = star_eval.cost_mat_agg_ms;
+                        star_joins[i]->phys_plan.unified_cost_alt_strategy =
+                            star_eval.mat_strategy_label;
                     }
                 }
+            } else if (star_eval.is_star_candidate) {
+                node.phys_plan.distribution_policy = "zeromat_rejected_high_ndv";
+                node.phys_plan.unified_cost_selected_ms = star_eval.cost_mat_agg_ms;
+                node.phys_plan.unified_cost_alt_ms = star_eval.cost_fused_ms;
+                node.phys_plan.unified_cost_alt_strategy = "fused_zeromat_star";
             }
         }
         aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
@@ -926,6 +1150,11 @@ void RunSelector3Recursive(ExecNode &node,
         (node.phys_plan.dict_meta.can_lift_agg_on_codes ||
          (has_varchar_key &&
           (has_dict_encoded_key_hint || node.phys_plan.dict_meta.dict_input_mask != 0ULL)));
+
+    double grouped_global_ms = 0.0;
+    double grouped_radix_ms = 0.0;
+    EvaluateUnifiedGroupedAggCostMs(hw, input_rows, est_ndv, slot_bytes, grouped_global_ms,
+                                    grouped_radix_ms);
 
     if (tier == ExecutionTier::Tier1Base) {
         // Tier1Base: strictly general strategies only (NEVER A1 SMEM direct, DictLifted,
@@ -949,6 +1178,20 @@ void RunSelector3Recursive(ExecNode &node,
         }
 
         ApplyForcedGroupedAggVariant(node, tier, forced_variant, report);
+
+        node.phys_plan.shape_encoding_policy =
+            HasNarrow32GroupKey(node) ? "packed_narrow_key32"
+                                      : (has_varchar_key ? "fsst" : "scan_filter_proj");
+        node.phys_plan.distribution_policy = "tier1_general";
+        if (node.phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned) {
+            node.phys_plan.unified_cost_selected_ms = grouped_radix_ms;
+            node.phys_plan.unified_cost_alt_ms = grouped_global_ms;
+            node.phys_plan.unified_cost_alt_strategy = "global_hash_a4";
+        } else {
+            node.phys_plan.unified_cost_selected_ms = grouped_global_ms;
+            node.phys_plan.unified_cost_alt_ms = grouped_radix_ms;
+            node.phys_plan.unified_cost_alt_strategy = "radix_partitioned_a5";
+        }
 
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedPartitioned);
@@ -1009,18 +1252,70 @@ void RunSelector3Recursive(ExecNode &node,
     // Honor explicit grouped agg.* forced_variant under Tier2Spec.
     ApplyForcedGroupedAggVariant(node, tier, forced_variant, report);
 
-    // Star-ZeroMat evaluation under Tier2Spec: strictly cost-gated against Materialized Join +
-    // Dedicated/Partitioned Agg (never blindly overrides HashGroupedPartitioned or unverified high-NDV).
+    // Populate two-layer taxonomy & baseline grouped-agg unified latency costs.
+    if (node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped) {
+        node.phys_plan.shape_encoding_policy = "local_dict";
+    } else if (node.phys_plan.agg_strategy == AggStrategy::TwoStageCompressed) {
+        node.phys_plan.shape_encoding_policy = "fixed_comp";
+    } else if (node.phys_plan.selected_variant == "agg.l2_radix_bitmask_distinct") {
+        node.phys_plan.shape_encoding_policy = "bitmask_pushdown";
+    } else if (HasNarrow32GroupKey(node)) {
+        node.phys_plan.shape_encoding_policy = "packed_narrow_key32";
+    } else if (has_varchar_key) {
+        node.phys_plan.shape_encoding_policy = "fsst";
+    } else {
+        node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+    }
+
+    if (node.phys_plan.selected_variant == "agg.a1_smem_direct") {
+        node.phys_plan.distribution_policy = "aqe_verified_smem_a1";
+    } else if (node.phys_plan.selected_variant == "agg.a2_smem_spill") {
+        node.phys_plan.distribution_policy = "aqe_verified_spill_a2";
+    } else if (node.phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned) {
+        node.phys_plan.distribution_policy = "radix_partitioned_a5";
+    } else {
+        node.phys_plan.distribution_policy = "tier1_general";
+    }
+
+    if (node.phys_plan.agg_strategy == AggStrategy::HashGroupedPartitioned) {
+        node.phys_plan.unified_cost_selected_ms = grouped_radix_ms;
+        node.phys_plan.unified_cost_alt_ms = grouped_global_ms;
+        node.phys_plan.unified_cost_alt_strategy = "global_hash_a4";
+    } else {
+        node.phys_plan.unified_cost_selected_ms = grouped_global_ms;
+        node.phys_plan.unified_cost_alt_ms = grouped_radix_ms;
+        node.phys_plan.unified_cost_alt_strategy = "radix_partitioned_a5";
+    }
+
+    // Star-ZeroMat evaluation under Tier2Spec: unified latency-cost comparison against
+    // Materialized Join + Selected Grouped Agg (monotonic non-overwrite invariant).
     if (forced_variant.empty() && !has_distinct && !has_m4_general && !has_extended_agg) {
         std::vector<ExecNode *> star_joins;
-        if (ShouldMarkStarZeroMatOnAgg(hw, node, star_joins, false)) {
+        UnifiedStarZeroMatEval star_eval;
+        if (ShouldMarkStarZeroMatOnAgg(hw, node, star_joins, false, &star_eval)) {
             node.opt_prefer_zeromat_star = true;
+            node.phys_plan.shape_encoding_policy = "zeromat_shape";
+            node.phys_plan.distribution_policy = "zeromat_dim_bounded";
+            node.phys_plan.unified_cost_selected_ms = star_eval.cost_fused_ms;
+            node.phys_plan.unified_cost_alt_ms = star_eval.cost_mat_agg_ms;
+            node.phys_plan.unified_cost_alt_strategy = star_eval.mat_strategy_label;
             ++report.star_zeromat_marked;
             for (size_t i = 0u; i < star_joins.size(); ++i) {
                 if (star_joins[i] != nullptr) {
                     star_joins[i]->phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
+                    star_joins[i]->phys_plan.shape_encoding_policy = "zeromat_shape";
+                    star_joins[i]->phys_plan.distribution_policy = "zeromat_dim_bounded";
+                    star_joins[i]->phys_plan.unified_cost_selected_ms = star_eval.cost_fused_ms;
+                    star_joins[i]->phys_plan.unified_cost_alt_ms = star_eval.cost_mat_agg_ms;
+                    star_joins[i]->phys_plan.unified_cost_alt_strategy =
+                        star_eval.mat_strategy_label;
                 }
             }
+        } else if (star_eval.is_star_candidate) {
+            node.phys_plan.distribution_policy = "zeromat_rejected_high_ndv";
+            node.phys_plan.unified_cost_selected_ms = star_eval.cost_mat_agg_ms;
+            node.phys_plan.unified_cost_alt_ms = star_eval.cost_fused_ms;
+            node.phys_plan.unified_cost_alt_strategy = "fused_zeromat_star";
         }
     }
 
@@ -1118,12 +1413,27 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
             bool peeled_filter = false;
             const bool upside_down = HasUpsideDownFixedDirStarJoin(node, peeled_filter);
             bool cost_approved = (selector3_approved_star.count(&node) != 0u);
+            UnifiedStarZeroMatEval peeled_eval;
             if (!cost_approved && peeled_filter && !upside_down) {
                 std::vector<ExecNode *> peeled_star_joins;
-                cost_approved = ShouldMarkStarZeroMatOnAgg(hw, node, peeled_star_joins, true);
+                cost_approved =
+                    ShouldMarkStarZeroMatOnAgg(hw, node, peeled_star_joins, true, &peeled_eval);
+                if (cost_approved) {
+                    node.phys_plan.shape_encoding_policy = "zeromat_shape";
+                    node.phys_plan.distribution_policy = "zeromat_dim_bounded";
+                    node.phys_plan.unified_cost_selected_ms = peeled_eval.cost_fused_ms;
+                    node.phys_plan.unified_cost_alt_ms = peeled_eval.cost_mat_agg_ms;
+                    node.phys_plan.unified_cost_alt_strategy = peeled_eval.mat_strategy_label;
+                }
             }
             if (upside_down || !cost_approved) {
                 ClearStarZeroMatSpineRecursive(node, node.opt_pipeline_stage_id, 0);
+                if (peeled_eval.is_star_candidate) {
+                    node.phys_plan.distribution_policy = "zeromat_rejected_high_ndv";
+                    node.phys_plan.unified_cost_selected_ms = peeled_eval.cost_mat_agg_ms;
+                    node.phys_plan.unified_cost_alt_ms = peeled_eval.cost_fused_ms;
+                    node.phys_plan.unified_cost_alt_strategy = "fused_zeromat_star";
+                }
                 fk = FusionBoundaryPlanKind::None;
             }
         }
@@ -1233,16 +1543,16 @@ void RunSelector5FusionBoundary(ExecNode &root,
                                 const DagCtePlanSummary &dag_summary,
                                 bool dict_propagation_disabled,
                                 PhysicalPlanSelectionReport &report) {
-    const bool disable_spec = (tier == ExecutionTier::Tier1Base);
+    const bool tier1_base = (tier == ExecutionTier::Tier1Base);
     std::unordered_set<const ExecNode *> selector3_approved_star;
-    if (!disable_spec && forced_variant.empty()) {
+    if (!tier1_base && forced_variant.empty()) {
         CollectApprovedStarAggNodesRec(root, selector3_approved_star, 0);
     }
     GpuFusionBoundaryStats fb_stats;
-    RunGpuFusionBoundaryPlanner(root, hw, dag_summary, disable_spec, forced_variant, &fb_stats);
+    RunGpuFusionBoundaryPlanner(root, hw, dag_summary, tier, forced_variant, &fb_stats);
     report.pipeline_stages_sliced = fb_stats.pipeline_stages_sliced;
     report.dict_demand_nodes_annotated =
-        (disable_spec || dict_propagation_disabled) ? 0u : fb_stats.dict_demand_nodes_annotated;
+        (tier1_base || dict_propagation_disabled) ? 0u : fb_stats.dict_demand_nodes_annotated;
 
     uint32_t classified_nodes = 0u;
     SyncFusionAndStageFieldsRecursive(root, hw, tier, forced_variant, dict_propagation_disabled,

@@ -487,6 +487,13 @@ struct PhysicalNodePlan {
     DictPropagationMeta dict_meta;
     AqeFallbackPolicy aqe_fallback;
     std::string selected_variant;
+    // Explicit two-layer taxonomy (shape/encoding vs distribution policy)
+    // and unified end-to-end latency-cost comparison (ms) for white-box EXPLAIN.
+    std::string shape_encoding_policy;
+    std::string distribution_policy;
+    double unified_cost_selected_ms;
+    double unified_cost_alt_ms;
+    std::string unified_cost_alt_strategy;
     std::vector<PhysicalNodePlan> children;
 
     PhysicalNodePlan()
@@ -516,7 +523,9 @@ struct PhysicalNodePlan {
           skip_gpu_over_vram(false),
           set_disable_spec_expr_flag(false),
           subtree_multi_agg_matched(false),
-          cost_selected(false) {}
+          cost_selected(false),
+          unified_cost_selected_ms(0.0),
+          unified_cost_alt_ms(0.0) {}
 };
 
 // Self-contained executable relational node cloned from DuckDB's post-optimizer LogicalOperator.

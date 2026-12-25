@@ -3,6 +3,8 @@
 // WHOLE_QUERY_ROOT / LEAF_SOURCE / STREAMING_OPERATOR GPU-native lowering.
 // Strict -std=c++11.
 #include "planner/fragment_pushdown.hpp"
+#include "common/config_flags.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "tenzza_execution_mode.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 
@@ -86,12 +88,14 @@ bool HasNonBinaryVarcharCollation(const LogicalType &type) {
     return !col.empty() && col != "binary";
 }
 
-bool IsStringOperationName(const string &raw_name) {
-    const string name = StringUtil::Lower(raw_name);
-    return name == "~~" || name == "!~~" || name == "like_escape" || name == "not_like_escape" ||
-           name == "prefix" || name == "suffix" || name == "contains" || name == "length" ||
-           name == "strlen" || name == "lower" || name == "upper" || name == "substr" ||
-           name == "substring" || name == "regexp_matches" || name == "regexp_replace";
+bool IsStringOperationName(const string &canonical_name) {
+    return canonical_name == "~~" || canonical_name == "!~~" || canonical_name == "like_escape" ||
+           canonical_name == "not_like_escape" || canonical_name == "prefix" ||
+           canonical_name == "suffix" || canonical_name == "contains" ||
+           canonical_name == "length" || canonical_name == "strlen" ||
+           canonical_name == "lower" || canonical_name == "upper" ||
+           canonical_name == "substr" || canonical_name == "substring" ||
+           canonical_name == "regexp_matches" || canonical_name == "regexp_replace";
 }
 
 void InspectExpressionForStringAndCollation(const Expression &expr, bool &has_string_op,
@@ -101,7 +105,7 @@ void InspectExpressionForStringAndCollation(const Expression &expr, bool &has_st
     }
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
-        if (IsStringOperationName(fn.function.name)) {
+        if (IsStringOperationName(CanonicalFuncName(fn))) {
             has_string_op = true;
         }
     }
@@ -238,7 +242,7 @@ bool MapAggregateKind(const BoundAggregateExpression &agg_expr, StreamingAggKind
     if (agg_expr.filter || agg_expr.order_bys) {
         return false;
     }
-    const string name = StringUtil::Lower(agg_expr.function.name);
+    const string name = CanonicalFuncName(agg_expr);
     if (name == "count_star" || (name == "count" && agg_expr.children.empty())) {
         if (agg_expr.IsDistinct()) {
             return false;
@@ -635,9 +639,9 @@ void WalkMixedModeBottomUp(ClientContext &context, unique_ptr<LogicalOperator> &
 
     // 0. Fast-path resident GPU fixed multi-agg / Top-N leaf subtree replacement
     //    (supersedes legacy LogicalGpuFragment without ever opening libtenzza_engine.so).
-    //    Bypassed under AC-M4.5 TENZZA_DISABLE_SPECIALIZATIONS=1 / tenzza_disable_specializations.
+    //    Bypassed under AC-M4.5 Tier1Base execution tier.
     if (options.allow_leaf_source && FragmentPushdown::IsSubtreePushdownEnabled() &&
-        !IsTenzzaSpecializationsDisabled(context)) {
+        ResolveClientExecutionTier(context, false) == ExecutionTier::Tier2Spec) {
         shared_ptr<const FragmentSubtreeMultiAggSpec> multi_agg_spec;
         vector<ColumnBinding> out_bindings;
         vector<LogicalType> out_types;

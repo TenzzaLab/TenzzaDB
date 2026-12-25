@@ -110,33 +110,43 @@ inline bool IsTruthyEnvString(const char *raw) {
     if (trimmed.size() == 1u && trimmed[0] == '1') {
         return true;
     }
-    const std::string lowered = StringUtil::Lower(trimmed);
+    std::string lowered = trimmed;
+    for (size_t i = 0u; i < lowered.size(); ++i) {
+        lowered[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(lowered[i])));
+    }
     return lowered == "true" || lowered == "yes" || lowered == "on";
 }
 
-inline bool IsSpecializationsDisabledFromEnvOrContext(const ClientContext &ctx) {
-    if (IsTruthyEnvString(std::getenv("TENZZA_DISABLE_SPECIALIZATIONS"))) {
-        return true;
+inline ExecutionTier ResolveEnvExecutionTier() {
+    return IsTruthyEnvString(std::getenv("TENZZA_DISABLE_SPECIALIZATIONS"))
+               ? ExecutionTier::Tier1Base
+               : ExecutionTier::Tier2Spec;
+}
+
+inline ExecutionTier ResolveClientExecutionTier(const ClientContext &ctx,
+                                                bool native_thread_tier1 = false) {
+    if (native_thread_tier1 || ResolveEnvExecutionTier() == ExecutionTier::Tier1Base) {
+        return ExecutionTier::Tier1Base;
     }
     Value value;
     if (ctx.TryGetCurrentSetting("tenzza_disable_specializations", value) &&
         !value.IsNull() && BooleanValue::Get(value)) {
-        return true;
+        return ExecutionTier::Tier1Base;
     }
-    return false;
+    return ExecutionTier::Tier2Spec;
+}
+
+inline bool IsSpecializationsDisabledFromEnvOrContext(const ClientContext &ctx) {
+    return ResolveClientExecutionTier(ctx, false) == ExecutionTier::Tier1Base;
 }
 
 // Resolves the active execution tier for `ctx`.
 // Note: `common/` is a pure leaf and intentionally does not include `abi/` or
-// `tenzza_optimizer_hook.hpp`. Non-leaf callers (`optimizer/` / `executor/`) MUST
-// pass `IsNativeDisableSpecializationsThreadActive() ||
-// hook_state->IsCallerDisableSpecializationsActive()` via `caller_or_tls_disabled`
-// for full parity with `IsTenzzaSpecializationsDisabled()`.
+// `tenzza_optimizer_hook.hpp`. Non-leaf callers pass any active thread/caller
+// Tier1Base override via `caller_or_tls_tier1`.
 inline ExecutionTier ResolveExecutionTier(const ClientContext &ctx,
-                                          bool caller_or_tls_disabled = false) {
-    return (caller_or_tls_disabled || IsSpecializationsDisabledFromEnvOrContext(ctx))
-               ? ExecutionTier::Tier1Base
-               : ExecutionTier::Tier2Spec;
+                                          bool caller_or_tls_tier1 = false) {
+    return ResolveClientExecutionTier(ctx, caller_or_tls_tier1);
 }
 
 inline void ParseAndValidateDisabledRules(const std::string &raw,

@@ -2,12 +2,13 @@
 // Unified GPU Pipeline Fusion Boundary Planner & Cross-Operator Dict Demand Pass:
 //   1. Slices ExecNode trees into explicit pipeline stages across all GPU pipeline breakers.
 //   2. Classifies each stage top-down into a unified GpuFusionBoundaryKind driven by
-//      GpuHardwareCostProfile (never overriding forced_variant or disable_specializations).
+//      GpuHardwareCostProfile (never overriding forced_variant or Tier1Base).
 //   3. Propagates top-down dictionary-as-integer demand masks (opt_dict_output_mask) so
 //      interior operators avoid unnecessary flat VARCHAR materialization before D2H emission.
 // Strict -std=c++11.
 #pragma once
 
+#include "common/config_flags.hpp"
 #include "planner/gpu_cost_model.hpp"
 
 #include <cstdint>
@@ -41,7 +42,7 @@ struct GpuFusionBoundaryStats {
 void RunGpuFusionBoundaryPlanner(ExecNode &root,
                                  const GpuHardwareCostProfile &hw,
                                  const DagCtePlanSummary &dag_summary,
-                                 bool disable_specializations = false,
+                                 ExecutionTier execution_tier = ExecutionTier::Tier2Spec,
                                  const std::string &forced_variant = std::string(),
                                  GpuFusionBoundaryStats *stats_out = nullptr);
 

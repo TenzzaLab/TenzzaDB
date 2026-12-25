@@ -61,10 +61,9 @@ bool OptimizerPipeline::RunLogicalStage(ClientContext &context,
     if (!plan) {
         return false;
     }
-    const bool eff_disable_spec =
-        cfg.disable_specializations || (cfg.execution_tier == ExecutionTier::Tier1Base);
+    const bool tier1_base = (cfg.execution_tier == ExecutionTier::Tier1Base);
     RunGpuPostOptimizerWithTelemetryForDevice(context, plan, cfg.device_id, stats_out,
-                                              telemetry_out, eff_disable_spec);
+                                              telemetry_out, tier1_base);
     return plan != nullptr;
 }
 
@@ -85,8 +84,6 @@ bool OptimizerPipeline::RunPhysicalStage(ClientContext *context,
     in.hw = cfg.hw;
     in.hw_explicit = cfg.hw_explicit;
     in.execution_tier = cfg.execution_tier;
-    in.disable_specializations =
-        cfg.disable_specializations || (cfg.execution_tier == ExecutionTier::Tier1Base);
     in.forced_variant = cfg.forced_variant;
     in.disabled_rules = cfg.disabled_rules;
     in.verify_plan_invariants = cfg.verify_plan_invariants;
@@ -133,9 +130,8 @@ bool OptimizerPipeline::RunFull(ClientContext &context,
     }
 
     PlanningTelemetry logical_tel;
-    const bool eff_disable_spec =
-        cfg.disable_specializations || (cfg.execution_tier == ExecutionTier::Tier1Base);
-    logical_tel.execution_tier = ResolveExecutionTier(context, eff_disable_spec);
+    const bool tier1_base = (cfg.execution_tier == ExecutionTier::Tier1Base);
+    logical_tel.execution_tier = ResolveClientExecutionTier(context, tier1_base);
 
     // Stage 1: Rule-based logical optimizer + GPU join reordering.
     if (!RunLogicalStage(context, logical_plan, cfg, &result_out.logical_stats, &logical_tel)) {

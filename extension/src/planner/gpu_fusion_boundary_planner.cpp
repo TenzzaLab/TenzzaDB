@@ -1279,7 +1279,7 @@ void PropagateDictDemandRecursive(ExecNode &node,
             }
             const BoundAggregateExpression &ba =
                 node.expressions[a]->Cast<BoundAggregateExpression>();
-            const std::string lname = StringUtil::Lower(ba.function.name);
+            const std::string lname = CanonicalFuncName(ba);
             if (!ba.IsDistinct() && lname == "count" && ba.children.size() == 1u &&
                 ba.children[0]) {
                 size_t slot = 0u;
@@ -1410,7 +1410,7 @@ void PropagateDictDemandRecursive(ExecNode &node,
 void RunGpuFusionBoundaryPlanner(ExecNode &root,
                                  const GpuHardwareCostProfile &hw,
                                  const DagCtePlanSummary &dag_summary,
-                                 bool disable_specializations,
+                                 ExecutionTier execution_tier,
                                  const std::string &forced_variant,
                                  GpuFusionBoundaryStats *stats_out) {
     GpuFusionBoundaryStats local_stats;
@@ -1420,8 +1420,8 @@ void RunGpuFusionBoundaryPlanner(ExecNode &root,
     SlicePipelineStagesRecursive(root, 1u, false, next_stage_id, dag_summary, 0);
     local_stats.pipeline_stages_sliced = (next_stage_id > 1u) ? (next_stage_id - 1u) : 1u;
 
-    // Never override explicit forced_variant or disable_specializations.
-    if (disable_specializations || !forced_variant.empty()) {
+    // Never override explicit forced_variant or Tier1Base.
+    if (execution_tier == ExecutionTier::Tier1Base || !forced_variant.empty()) {
         ResetFusionAndDictHintsRecursive(root, 0);
         if (stats_out != nullptr) {
             *stats_out = local_stats;
