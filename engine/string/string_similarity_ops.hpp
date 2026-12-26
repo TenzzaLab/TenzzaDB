@@ -276,6 +276,18 @@ __device__ __forceinline__ double EvalJaroBitParShortDev(
     return (sim >= cutoff) ? sim : 0.0;
 }
 
+__device__ __forceinline__ void InitJaroMasks(const uint8_t *literal, uint32_t length,
+                                               uint8_t *bytes, uint64_t *masks) {
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t code = tid; code < 256u; code += kBlockThreads) masks[code] = 0ULL;
+    if (tid < length) bytes[tid] = literal[tid];
+    __syncthreads();
+    if (tid == 0u) {
+        for (uint32_t pos = 0u; pos < length; ++pos) masks[bytes[pos]] |= 1ULL << pos;
+    }
+    __syncthreads();
+}
+
 __global__ void DictEvalJaroShortConstKernel(DictPushdownDev dp,
                                              const uint8_t *__restrict__ d_const,
                                              uint32_t const_len, bool winkler, double cutoff,
@@ -289,13 +301,7 @@ __global__ void DictEvalJaroShortConstKernel(DictPushdownDev dp,
     __shared__ uint32_t s_seg_base;
     __shared__ VarcharNativeSegDesc s_seg_desc;
     const uint32_t tid = threadIdx.x;
-    for (uint32_t c = tid; c < 256u; c += kBlockThreads) s_char_mask[c] = 0ULL;
-    if (tid < const_len) s_const[tid] = d_const[tid];
-    __syncthreads();
-    if (tid == 0u) {
-        for (uint32_t j = 0u; j < const_len; ++j) s_char_mask[s_const[j]] |= (1ULL << j);
-    }
-    __syncthreads();
+    InitJaroMasks(d_const, const_len, s_const, s_char_mask);
 
     uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
     const uint32_t n = dp.total_entries;
@@ -379,6 +385,66 @@ __global__ void DictEvalJaroShortConstKernel(DictPushdownDev dp,
         }
     }
     if (l_ovf != 0u) atomicAdd(d_ovf_count, l_ovf);
+}
+
+__global__ void DictEvalJaroShortConstOvfKernel(
+    DictPushdownDev dp, const uint8_t *literal, uint32_t length, bool winkler, double cutoff,
+    const uint32_t *eids, const uint32_t *lengths, const uint32_t *collected, uint32_t capacity,
+    double *values, uint8_t *states) {
+    __shared__ uint64_t masks[256];
+    __shared__ uint8_t bytes[64];
+    InitJaroMasks(literal, length, bytes, masks);
+    const uint32_t count = *collected < capacity ? *collected : capacity;
+    const uint64_t full = ~0ULL >> (64u - length);
+    for (uint32_t idx = blockIdx.x * kBlockThreads + threadIdx.x; idx < count;
+         idx += gridDim.x * kBlockThreads) {
+        const uint32_t eid = eids[idx], decoded = lengths[idx];
+        ExtStrRowRawOrFsst span{};
+        values[eid] = 0.0;
+        states[eid] = static_cast<uint8_t>(kExtFlagUnsup & 0x3Fu);
+        if (decoded == 0xFFFFFFFFu || decoded <= 256u) continue;
+        if (!ReadDictEntrySpanDev(dp, eid, span)) {
+            states[eid] = 0u;
+            continue;
+        }
+        const uint32_t bound = decoded / 2u - 1u;
+        ExtFsstCursor cursor{};
+        uint8_t matched[64];
+        uint32_t matches = 0u, prefix = 0u;
+        uint64_t used = 0ULL;
+        bool valid = true;
+        for (uint32_t pos = 0u; pos < bound + length; ++pos) {
+            uint8_t byte;
+            if (span.is_fsst != 0u) {
+                if (!cursor.NextByte(span.ptr, span.len, span.fsst_syms, span.fsst_slens, byte)) {
+                    valid = false;
+                    break;
+                }
+            } else {
+                byte = span.ptr[pos];
+            }
+            if (pos == prefix && pos < 4u && pos < length && byte == bytes[pos]) ++prefix;
+            const uint32_t lower = pos > bound ? pos - bound : 0u;
+            const uint64_t available = masks[byte] & ~used & (~0ULL << lower);
+            if (available == 0ULL) continue;
+            used |= available & (0ULL - available);
+            matched[matches++] = byte;
+            if (used == full) break;
+        }
+        if (!valid) continue;
+        states[eid] = 0x80u;
+        if (matches == 0u) continue;
+        uint32_t mismatches = 0u;
+        for (uint32_t rank = 0u; rank < matches; ++rank) {
+            const int pos = __ffsll(static_cast<long long>(used)) - 1;
+            mismatches += matched[rank] != bytes[pos];
+            used &= used - 1ULL;
+        }
+        const double common = static_cast<double>(matches);
+        double score = (common / decoded + common / length + (common - mismatches / 2u) / common) / 3.0;
+        if (winkler && score > 0.7) score += static_cast<double>(prefix) * 0.1 * (1.0 - score);
+        values[eid] = score >= cutoff ? score : 0.0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,9 +612,11 @@ inline int32_t TryRunDictSimilarityTyped(
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     auto *d_meta_u32 = b_meta.As<uint32_t>();
+    const bool short_jaro = std::is_same_v<OutT, double> &&
+        (sim_op == kSimJaro || sim_op == kSimJaroWinkler) &&
+        const_len > 0u && const_len <= 64u && d_const != nullptr;
     if constexpr (std::is_same_v<OutT, double>) {
-        if ((sim_op == kSimJaro || sim_op == kSimJaroWinkler) && const_len > 0u &&
-            const_len <= 64u && d_const != nullptr) {
+        if (short_jaro) {
             DictEvalJaroShortConstKernel<<<GridBlocksFor(n_ent), kBlockThreads, 0, stream>>>(
                 dph.dev, d_const, const_len, sim_op == kSimJaroWinkler, cutoff,
                 b_evals.As<double>(), b_estate.As<uint8_t>(), d_meta_u32 + 2);
@@ -573,27 +641,37 @@ inline int32_t TryRunDictSimilarityTyped(
     }
     guard.dirty = false;
 
-    if (h_ovf > 0u) {
-        const uint32_t ovf_n = h_ovf;
-        ScopedDeviceBuf b_eids(device_id), b_lens(device_id), b_pos(device_id),
-            b_soffs(device_id), b_boffs(device_id), b_sbuf(device_id), b_bsbuf(device_id);
-        StreamSyncGuard ovf_guard(stream);
+    const uint32_t ovf_n = h_ovf;
+    ScopedDeviceBuf b_eids(device_id), b_lens(device_id), b_pos(device_id);
+    StreamSyncGuard collect_guard(stream);
+    if (ovf_n > 0u) {
         if (!b_eids.Alloc(static_cast<uint64_t>(ovf_n) * sizeof(uint32_t)) ||
             !b_lens.Alloc(static_cast<uint64_t>(ovf_n) * sizeof(uint32_t)) ||
             !b_pos.Alloc(sizeof(uint32_t))) {
             return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }
-        ovf_guard.dirty = true;
+        collect_guard.dirty = true;
         if (HipFail(hipMemsetAsync(b_pos.ptr, 0, sizeof(uint32_t), stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         DictCollectOvfEidsKernel<0><<<GridBlocksFor(n_ent), kBlockThreads, 0, stream>>>(
             dph.dev, b_estate.As<uint8_t>(), b_eids.As<uint32_t>(), b_lens.As<uint32_t>(),
             b_pos.As<uint32_t>(), ovf_n);
+        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        if (short_jaro) {
+            DictEvalJaroShortConstOvfKernel<<<GridBlocksFor(ovf_n), kBlockThreads, 0, stream>>>(
+                dph.dev, d_const, const_len, sim_op == kSimJaroWinkler, cutoff,
+                b_eids.As<uint32_t>(), b_lens.As<uint32_t>(), b_pos.As<uint32_t>(), ovf_n,
+                b_evals.As<double>(), b_estate.As<uint8_t>());
+            if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+    }
+    if (ovf_n > 0u && !short_jaro) {
+        ScopedDeviceBuf b_soffs(device_id), b_boffs(device_id), b_sbuf(device_id), b_bsbuf(device_id);
+        StreamSyncGuard ovf_guard(stream);
         std::vector<uint32_t> h_lens(ovf_n, 0u);
         uint32_t h_got = 0u;
-        if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(h_lens.data(), b_lens.ptr,
+        if (HipFail(hipMemcpyAsync(h_lens.data(), b_lens.ptr,
                                    static_cast<size_t>(ovf_n) * sizeof(uint32_t),
                                    hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipMemcpyAsync(&h_got, b_pos.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
@@ -601,7 +679,7 @@ inline int32_t TryRunDictSimilarityTyped(
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
-        ovf_guard.dirty = false;
+        collect_guard.dirty = false;
         const uint32_t eff_n = (h_got < ovf_n) ? h_got : ovf_n;
         const bool is_jaro = (sim_op == kSimJaro || sim_op == kSimJaroWinkler);
         const uint64_t const_words = (static_cast<uint64_t>(const_len) + 63ULL) >> 6u;
@@ -681,6 +759,7 @@ inline int32_t TryRunDictSimilarityTyped(
     }
     guard.dirty = false;
 
+    collect_guard.dirty = false;
     const uint32_t ferr = h_flags[1] & 0x3Fu;
     if ((ferr & kSimFlagInvalidInput) != 0u) {
         dst_out->has_nulls = 3u;
