@@ -349,7 +349,16 @@ inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) 
     }
     if (sid == LogicalTypeId::TIMESTAMP_TZ || did == LogicalTypeId::TIMESTAMP_TZ) {
         const LogicalTypeId other = (sid == LogicalTypeId::TIMESTAMP_TZ) ? did : sid;
-        return other == LogicalTypeId::TIMESTAMP || other == LogicalTypeId::DATE;
+        if (other == LogicalTypeId::TIMESTAMP || other == LogicalTypeId::DATE) {
+            return true;
+        }
+        return did == LogicalTypeId::TIMESTAMP_TZ &&
+               (sid == LogicalTypeId::TIMESTAMP_SEC || sid == LogicalTypeId::TIMESTAMP_MS ||
+                sid == LogicalTypeId::TIMESTAMP_NS);
+    }
+    if ((sid == LogicalTypeId::TIME_TZ && did == LogicalTypeId::TIME) ||
+        (sid == LogicalTypeId::TIME && did == LogicalTypeId::TIME_TZ)) {
+        return true;
     }
     if (sid == LogicalTypeId::UHUGEINT || did == LogicalTypeId::UHUGEINT) {
         const LogicalType &other = (sid == LogicalTypeId::UHUGEINT) ? dst : src;
@@ -440,7 +449,8 @@ inline bool IsNativeGpuScalarFuncName(const std::string &name) {
         name == "try_strptime" || name == "make_date" || name == "make_timestamp" ||
         name == "make_timestamp_ns" || name == "make_timestamptz" || name == "make_time" ||
         name == "to_timestamp" || name == "last_day" || name == "time_bucket" ||
-        name == "age" || name == "timezone" || name == "dayname" || name == "monthname" ||
+        name == "age" || name == "timezone" || name == "timezone_hour" ||
+        name == "timezone_minute" || name == "dayname" || name == "monthname" ||
         name == "normalized_interval" || name == "timetz_byte_comparable") {
         return true;
     }
@@ -756,6 +766,21 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
         return (id0 == LogicalTypeId::TIMESTAMP || id0 == LogicalTypeId::TIMESTAMP_TZ) &&
                id0 == id1;
     }
+    if (name == "sign" && fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT &&
+        fn.return_type.id() == LogicalTypeId::TINYINT) {
+        return true;
+    }
+    if (name == "abs" && fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT &&
+        fn.return_type.id() == LogicalTypeId::UHUGEINT) {
+        return true;
+    }
+    if ((name == "-" || name == "negate") && fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL &&
+        fn.return_type.id() == LogicalTypeId::INTERVAL) {
+        return true;
+    }
     if ((name == "+" || name == "-") && fn.children.size() == 2u && fn.children[0] &&
         fn.children[1]) {
         const LogicalTypeId rid = fn.return_type.id();
@@ -767,19 +792,92 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
                 return true;
             }
         }
-        if (name == "-" && rid == LogicalTypeId::INTERVAL &&
-            (id0 == LogicalTypeId::TIMESTAMP || id0 == LogicalTypeId::TIMESTAMP_TZ) &&
-            id0 == id1) {
+        if (rid == LogicalTypeId::TIME || rid == LogicalTypeId::TIME_TZ) {
+            if ((id0 == rid && id1 == LogicalTypeId::INTERVAL) ||
+                (name == "+" && id0 == LogicalTypeId::INTERVAL && id1 == rid)) {
+                return true;
+            }
+        }
+        if (rid == LogicalTypeId::INTERVAL && id0 == LogicalTypeId::INTERVAL &&
+            id1 == LogicalTypeId::INTERVAL) {
+            return true;
+        }
+        if (name == "+" && rid == LogicalTypeId::TIMESTAMP_TZ &&
+            ((id0 == LogicalTypeId::DATE && id1 == LogicalTypeId::TIME_TZ) ||
+             (id0 == LogicalTypeId::TIME_TZ && id1 == LogicalTypeId::DATE))) {
+            return true;
+        }
+        if (name == "-" && rid == LogicalTypeId::INTERVAL && id0 == id1 &&
+            (id0 == LogicalTypeId::TIMESTAMP || id0 == LogicalTypeId::TIMESTAMP_TZ ||
+             id0 == LogicalTypeId::TIMESTAMP_SEC || id0 == LogicalTypeId::TIMESTAMP_MS ||
+             id0 == LogicalTypeId::TIMESTAMP_NS)) {
             return true;
         }
     }
+    if ((name == "date_trunc" || name == "datetrunc") && fn.children.size() == 2u &&
+        fn.children[0] && fn.children[1] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL &&
+        fn.return_type.id() == LogicalTypeId::INTERVAL) {
+        return true;
+    }
     if (name == "time_bucket" && (fn.children.size() == 2u || fn.children.size() == 3u) &&
         fn.children[0] && fn.children[1] &&
-        fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL &&
-        fn.children[0]->IsFoldable()) {
-        return fn.return_type.id() == LogicalTypeId::DATE ||
-               fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
-               fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ;
+        fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL) {
+        const LogicalTypeId sid = fn.children[1]->return_type.id();
+        if ((sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
+             sid == LogicalTypeId::TIMESTAMP_TZ) &&
+            fn.return_type.id() == sid) {
+            if (fn.children.size() == 2u) {
+                return true;
+            }
+            if (fn.children[2]) {
+                const LogicalTypeId id2 = fn.children[2]->return_type.id();
+                return id2 == LogicalTypeId::INTERVAL || id2 == sid ||
+                       (id2 == LogicalTypeId::VARCHAR && sid == LogicalTypeId::TIMESTAMP_TZ);
+            }
+        }
+        return false;
+    }
+    if ((name == "printf" || name == "format") && !fn.children.empty() && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.return_type.id() == LogicalTypeId::VARCHAR) {
+        for (size_t i = 1u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) return false;
+            const LogicalType &ct = fn.children[i]->return_type;
+            if (ResolveColumnType(ct).UsesKeyEncoding() &&
+                ct.id() != LogicalTypeId::UUID && ct.id() != LogicalTypeId::BLOB) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ((name == "concat" || name == "||" || name == "concat_ws") && !fn.children.empty() &&
+        fn.children.size() <= 255u && fn.return_type.id() == LogicalTypeId::VARCHAR) {
+        for (size_t i = 0u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) return false;
+            const LogicalType &ct = fn.children[i]->return_type;
+            if (ResolveColumnType(ct).UsesKeyEncoding() &&
+                ct.id() != LogicalTypeId::INTERVAL && ct.id() != LogicalTypeId::UUID &&
+                ct.id() != LogicalTypeId::BLOB && ct.id() != LogicalTypeId::UHUGEINT) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ((name == "greatest" || name == "least") && fn.children.size() >= 2u &&
+        fn.children.size() <= 255u) {
+        const LogicalTypeId rid = fn.return_type.id();
+        if (rid == LogicalTypeId::UHUGEINT || rid == LogicalTypeId::UUID ||
+            rid == LogicalTypeId::BLOB || rid == LogicalTypeId::TIME_TZ ||
+            rid == LogicalTypeId::INTERVAL) {
+            for (size_t i = 0u; i < fn.children.size(); ++i) {
+                if (!fn.children[i]) return false;
+                const LogicalTypeId cid = fn.children[i]->return_type.id();
+                if (cid != rid && cid != LogicalTypeId::SQLNULL) return false;
+            }
+            return true;
+        }
     }
     if (IsIntervalExtractUnitFuncName(name) && !fn.return_type.IsNested()) {
         if (fn.children.size() == 1u && fn.children[0] &&
@@ -790,6 +888,37 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
             fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
             fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL) {
             return true;
+        }
+    }
+    if (!fn.return_type.IsNested()) {
+        auto is_timetz_unit = [](const std::string &u) -> bool {
+            return u == "hour" || u == "minute" || u == "second" || u == "millisecond" ||
+                   u == "milliseconds" || u == "microsecond" || u == "microseconds" ||
+                   u == "epoch" || u == "timezone" || u == "timezone_hour" ||
+                   u == "timezone_minute";
+        };
+        if (fn.children.size() == 1u && fn.children[0] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::TIME_TZ && is_timetz_unit(name)) {
+            return true;
+        }
+        if ((name == "extract" || name == "date_part" || name == "datepart") &&
+            fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            fn.children[1]->return_type.id() == LogicalTypeId::TIME_TZ &&
+            IsConstVarcharOrNull(*fn.children[0])) {
+            if (fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) return true;
+            const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
+            if (uv.IsNull()) return true;
+            std::string lu = StringUtil::Lower(StringValue::Get(uv));
+            if (lu == "hours") lu = "hour";
+            else if (lu == "minutes") lu = "minute";
+            else if (lu == "seconds") lu = "second";
+            else if (lu == "msecs" || lu == "msec") lu = "millisecond";
+            else if (lu == "usecs" || lu == "usec") lu = "microsecond";
+            else if (lu == "tz") lu = "timezone";
+            else if (lu == "tz_hour") lu = "timezone_hour";
+            else if (lu == "tz_minute") lu = "timezone_minute";
+            return is_timetz_unit(lu);
         }
     }
     return false;
@@ -1001,6 +1130,14 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             SetReason(reason_out, "UNSUPPORTED_GPU_FUNCTION: " + fn.function.name);
             return ExprGpuCapability::UNSUPPORTED;
         }
+        if ((name == "timezone_hour" || name == "timezone_minute") &&
+            !(fn.children.size() == 1u && fn.children[0] &&
+              fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ &&
+              fn.return_type.IsIntegral())) {
+            SetReason(reason_out, "UNSUPPORTED_GPU_FUNCTION: " + fn.function.name);
+            return ExprGpuCapability::UNSUPPORTED;
+        }
+        bool any_hugeint = (fn.return_type.id() == LogicalTypeId::HUGEINT);
         bool any_key_enc = ResolveColumnType(fn.return_type).UsesKeyEncoding();
         for (size_t i = 0u; i < fn.children.size(); ++i) {
             if (!fn.children[i]) {
@@ -1012,9 +1149,19 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
                 SetReason(reason_out, "NON_BINARY_COLLATION: " + ccoll);
                 return ExprGpuCapability::UNSUPPORTED;
             }
+            if (fn.children[i]->return_type.id() == LogicalTypeId::HUGEINT) {
+                any_hugeint = true;
+            }
             if (ResolveColumnType(fn.children[i]->return_type).UsesKeyEncoding()) {
                 any_key_enc = true;
             }
+        }
+        if (any_hugeint &&
+            (name == "&" || name == "|" || name == "#" || name == "xor" || name == "<<" ||
+             name == ">>" || name == "~" || name == "bit_count" || name == "gcd" ||
+             name == "lcm" || (name == "round" && fn.return_type.id() == LogicalTypeId::HUGEINT))) {
+            SetReason(reason_out, "UNSUPPORTED_HUGEINT_FUNCTION: " + fn.function.name);
+            return ExprGpuCapability::UNSUPPORTED;
         }
         if (any_key_enc && !IsKeyEncodedFuncHandledNatively(fn, name)) {
             SetReason(reason_out, "UNSUPPORTED_KEY_ENCODED_FUNCTION: " + fn.function.name);

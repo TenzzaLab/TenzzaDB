@@ -752,6 +752,354 @@ bool TryCastFixedArrayToVarcharOnGpu(ExecRuntimeState &state, const DeviceColumn
     return true;
 }
 
+DeviceColumn UnpackIntervalMicrosOnGpu(ExecRuntimeState &state, const DeviceColumn &iv_in) {
+    DeviceColumn iv = ShareColumn(iv_in);
+    EnsureFlatOnGpu(iv, state.device_id);
+    const uint64_t n = iv.row_count;
+    if (n == 0ULL) return AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL, 0ULL, false, state.device_id);
+    DeviceColumn flat_i64;
+    flat_i64.logical_type = LogicalType::BIGINT;
+    flat_i64.dtype = TENZZA_DTYPE_I64;
+    flat_i64.row_count = n * 2ULL;
+    flat_i64.byte_count = n * 2ULL * sizeof(int64_t);
+    flat_i64.device_id = state.device_id;
+    flat_i64.data = iv.data.Share();
+    DeviceColumn arange = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, n, 0ULL, false, state.device_id);
+    arange.data = MakeArangeI32OnGpu(0LL, n, state.device_id);
+    DeviceColumn c2 = MakeConstantColumnOnGpu(Value::INTEGER(2), LogicalType::INTEGER, n, state.device_id);
+    DeviceColumn even_ids = EvalBinaryVmOp(state, TENZZA_EOP_MULTIPLY, arange, c2, LogicalType::INTEGER, TENZZA_DTYPE_I32);
+    DeviceColumn lo_col = GatherColumn(flat_i64, even_ids.data.As<int32_t>(), n, false, state.device_id);
+    if (iv.has_nulls && !iv.valid_bits.Empty()) {
+        lo_col.has_nulls = true;
+        lo_col.valid_bits = iv.valid_bits.Share();
+    }
+    fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I64);
+    b.Col(0, 0, TENZZA_DTYPE_I64);
+    b.ConstI64(1, TENZZA_DTYPE_I64, std::numeric_limits<int64_t>::min());
+    b.Emit(TENZZA_EOP_BIT_XOR, 2, 0, 1, 0, TENZZA_DTYPE_I64);
+    return RunCompiledProgramOnGpu(state, b.prog, {&lo_col}, LogicalType::BIGINT);
+}
+
+std::string NormalizeTimeTzUnit(const std::string &raw) {
+    const std::string lu = StringUtil::Lower(raw);
+    if (lu == "hours") return "hour";
+    if (lu == "minutes") return "minute";
+    if (lu == "seconds") return "second";
+    if (lu == "msecs" || lu == "msec") return "millisecond";
+    if (lu == "usecs" || lu == "usec") return "microsecond";
+    if (lu == "tz") return "timezone";
+    if (lu == "tz_hour") return "timezone_hour";
+    if (lu == "tz_minute") return "timezone_minute";
+    return lu;
+}
+
+bool TryEvalTimeTzOrTstzUnitOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                  const BoundFunctionExpression &fn, const std::string &lname,
+                                  ExprLoweringSite site, DeviceColumn &out_col) {
+    if (fn.return_type.IsNested()) return false;
+    std::string unit;
+    const Expression *src_e = nullptr;
+    if (fn.children.size() == 1u && fn.children[0]) {
+        unit = NormalizeTimeTzUnit(lname);
+        src_e = fn.children[0].get();
+    } else if ((lname == "extract" || lname == "date_part" || lname == "datepart") &&
+               fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+               fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
+        bool un = false; std::string us;
+        if (!TryExtractConstString(*fn.children[0], un, us)) return false;
+        if (un) {
+            if (fn.children[1]->return_type.id() == LogicalTypeId::TIME_TZ) {
+                out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+                return true;
+            }
+            return false;
+        }
+        unit = NormalizeTimeTzUnit(us);
+        src_e = fn.children[1].get();
+    } else {
+        return false;
+    }
+    const LogicalTypeId sid = src_e->return_type.id();
+    if (sid == LogicalTypeId::TIMESTAMP_TZ &&
+        (unit == "timezone" || unit == "timezone_hour" || unit == "timezone_minute")) {
+        DeviceColumn src = EvaluateExprOnGpu(state, input, *src_e, site);
+        DeviceColumn local_ts;
+        if (!dyn_dispatch::TryEvalExtendedCastOnGpu(state, input, src, LogicalType::TIMESTAMP, false, local_ts)) {
+            return false;
+        }
+        fused_stage_op::ExprProgBuilder b(2u, TENZZA_DTYPE_I64);
+        b.Col(0, 0, TENZZA_DTYPE_I64);
+        b.Col(1, 1, TENZZA_DTYPE_I64);
+        b.ConstI64(2, TENZZA_DTYPE_I64, std::numeric_limits<int64_t>::max());
+        b.ConstI64(3, TENZZA_DTYPE_I64, -std::numeric_limits<int64_t>::max());
+        b.Emit(TENZZA_EOP_EQUAL, 4, 0, 2, 0, TENZZA_DTYPE_BOOL);
+        b.Emit(TENZZA_EOP_EQUAL, 5, 0, 3, 0, TENZZA_DTYPE_BOOL);
+        b.Emit(TENZZA_EOP_OR, 6, 4, 5, 0, TENZZA_DTYPE_BOOL);
+        b.ConstI64(7, TENZZA_DTYPE_I64, 0LL);
+        b.Emit(TENZZA_EOP_CASE_WHEN, 8, 6, 7, 1, TENZZA_DTYPE_I64);
+        b.Emit(TENZZA_EOP_CASE_WHEN, 9, 6, 7, 0, TENZZA_DTYPE_I64);
+        b.Emit(TENZZA_EOP_SUBTRACT, 10, 8, 9, 0, TENZZA_DTYPE_I64);
+        b.ConstI64(11, TENZZA_DTYPE_I64, 1000000LL);
+        b.Emit(TENZZA_EOP_DIVIDE, 12, 10, 11, 0, TENZZA_DTYPE_I64);
+        uint8_t val_reg = 12u;
+        if (unit == "timezone_hour") {
+            b.ConstI64(13, TENZZA_DTYPE_I64, 3600LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 14, 12, 13, 0, TENZZA_DTYPE_I64);
+            val_reg = 14u;
+        } else if (unit == "timezone_minute") {
+            b.ConstI64(13, TENZZA_DTYPE_I64, 3600LL);
+            b.Emit(TENZZA_EOP_MOD, 14, 12, 13, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(15, TENZZA_DTYPE_I64, 60LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 16, 14, 15, 0, TENZZA_DTYPE_I64);
+            val_reg = 16u;
+        }
+        const uint8_t nreg = static_cast<uint8_t>(val_reg + 1u);
+        const uint8_t oreg = static_cast<uint8_t>(val_reg + 2u);
+        b.ConstI64(nreg, TENZZA_DTYPE_I64, 0LL, TENZZA_EXPR_INSTR_FLAG_CONST_NULL);
+        b.Emit(TENZZA_EOP_CASE_WHEN, oreg, 6, nreg, val_reg, TENZZA_DTYPE_I64);
+        DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src, &local_ts}, LogicalType::BIGINT);
+        out_col = (fn.return_type == LogicalType::BIGINT) ? std::move(res) : CastColumnOnGpu(state, res, fn.return_type);
+        return true;
+    }
+    if (sid != LogicalTypeId::TIME_TZ) return false;
+    const bool is_tz = (unit == "timezone" || unit == "timezone_hour" || unit == "timezone_minute");
+    const bool is_time = (unit == "hour" || unit == "minute" || unit == "second" ||
+                          unit == "millisecond" || unit == "milliseconds" ||
+                          unit == "microsecond" || unit == "microseconds" || unit == "epoch");
+    if (!is_tz && !is_time) return false;
+    DeviceColumn src = EvaluateExprOnGpu(state, input, *src_e, site);
+    if (unit == "epoch") {
+        fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_F64);
+        b.Col(0, 0, TENZZA_DTYPE_I64);
+        b.ConstI64(1, TENZZA_DTYPE_I64, 24LL);
+        b.Emit(TENZZA_EOP_BIT_SHR, 2, 0, 1, 0, TENZZA_DTYPE_I64);
+        b.ConstI64(3, TENZZA_DTYPE_I64, 0xFFFFFFFFFFLL);
+        b.Emit(TENZZA_EOP_BIT_AND, 4, 2, 3, 0, TENZZA_DTYPE_I64);
+        b.Emit(TENZZA_EOP_CAST, 5, 4, 0, 0, TENZZA_DTYPE_F64);
+        b.ConstF64(6, 1000000.0);
+        b.Emit(TENZZA_EOP_DIVIDE, 7, 5, 6, 0, TENZZA_DTYPE_F64);
+        DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src}, LogicalType::DOUBLE);
+        out_col = (fn.return_type == LogicalType::DOUBLE) ? std::move(res) : CastColumnOnGpu(state, res, fn.return_type);
+        return true;
+    }
+    fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I64);
+    b.Col(0, 0, TENZZA_DTYPE_I64);
+    if (is_tz) {
+        b.ConstI64(1, TENZZA_DTYPE_I64, 0xFFFFFFLL);
+        b.Emit(TENZZA_EOP_BIT_AND, 2, 0, 1, 0, TENZZA_DTYPE_I64);
+        b.ConstI64(3, TENZZA_DTYPE_I64, 57599LL);
+        b.Emit(TENZZA_EOP_SUBTRACT, 4, 3, 2, 0, TENZZA_DTYPE_I64);
+        if (unit == "timezone_hour") {
+            b.ConstI64(5, TENZZA_DTYPE_I64, 3600LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+        } else if (unit == "timezone_minute") {
+            b.ConstI64(5, TENZZA_DTYPE_I64, 3600LL);
+            b.Emit(TENZZA_EOP_MOD, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(7, TENZZA_DTYPE_I64, 60LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 8, 6, 7, 0, TENZZA_DTYPE_I64);
+        }
+    } else {
+        b.ConstI64(1, TENZZA_DTYPE_I64, 24LL);
+        b.Emit(TENZZA_EOP_BIT_SHR, 2, 0, 1, 0, TENZZA_DTYPE_I64);
+        b.ConstI64(3, TENZZA_DTYPE_I64, 0xFFFFFFFFFFLL);
+        b.Emit(TENZZA_EOP_BIT_AND, 4, 2, 3, 0, TENZZA_DTYPE_I64);
+        if (unit == "hour") {
+            b.ConstI64(5, TENZZA_DTYPE_I64, 3600000000LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+        } else if (unit == "minute") {
+            b.ConstI64(5, TENZZA_DTYPE_I64, 60000000LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(7, TENZZA_DTYPE_I64, 60LL);
+            b.Emit(TENZZA_EOP_MOD, 8, 6, 7, 0, TENZZA_DTYPE_I64);
+        } else if (unit == "second") {
+            b.ConstI64(5, TENZZA_DTYPE_I64, 1000000LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(7, TENZZA_DTYPE_I64, 60LL);
+            b.Emit(TENZZA_EOP_MOD, 8, 6, 7, 0, TENZZA_DTYPE_I64);
+        } else if (unit == "millisecond" || unit == "milliseconds") {
+            b.ConstI64(5, TENZZA_DTYPE_I64, 1000LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(7, TENZZA_DTYPE_I64, 60000LL);
+            b.Emit(TENZZA_EOP_MOD, 8, 6, 7, 0, TENZZA_DTYPE_I64);
+        } else {
+            b.ConstI64(5, TENZZA_DTYPE_I64, 60000000LL);
+            b.Emit(TENZZA_EOP_MOD, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+        }
+    }
+    DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src}, LogicalType::BIGINT);
+    out_col = (fn.return_type == LogicalType::BIGINT) ? std::move(res) : CastColumnOnGpu(state, res, fn.return_type);
+    return true;
+}
+
+bool TryEvalKeyEncodedExtOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                               const BoundFunctionExpression &fn, const std::string &lname,
+                               ExprLoweringSite site, DeviceColumn &out_col) {
+    if (lname == "abs" && fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT &&
+        fn.return_type.id() == LogicalTypeId::UHUGEINT) {
+        out_col = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+        return true;
+    }
+    if ((lname == "-" || lname == "negate") && fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL &&
+        fn.return_type.id() == LogicalTypeId::INTERVAL) {
+        vector<unique_ptr<Expression>> ch;
+        interval_t zero_iv; zero_iv.months = 0; zero_iv.days = 0; zero_iv.micros = 0LL;
+        ch.push_back(make_uniq<BoundConstantExpression>(Value::INTERVAL(zero_iv)));
+        ch.push_back(fn.children[0]->Copy());
+        BoundFunctionExpression synth(fn.return_type, fn.function, std::move(ch), nullptr, true);
+        return TryEvalExtendedTemporalFunctionOnGpu(state, input, synth, "-", site, out_col);
+    }
+    if ((lname == "+" || lname == "-") && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+        (fn.return_type.id() == LogicalTypeId::TIME || fn.return_type.id() == LogicalTypeId::TIME_TZ)) {
+        const LogicalTypeId rid = fn.return_type.id();
+        const LogicalTypeId id0 = fn.children[0]->return_type.id();
+        const LogicalTypeId id1 = fn.children[1]->return_type.id();
+        const Expression *te = nullptr, *ive = nullptr;
+        if (id0 == rid && id1 == LogicalTypeId::INTERVAL) { te = fn.children[0].get(); ive = fn.children[1].get(); }
+        else if (lname == "+" && id0 == LogicalTypeId::INTERVAL && id1 == rid) { te = fn.children[1].get(); ive = fn.children[0].get(); }
+        if (te && ive) {
+            DeviceColumn tcol = EvaluateExprOnGpu(state, input, *te, site);
+            DeviceColumn iv_us = UnpackIntervalMicrosOnGpu(state, EvaluateExprOnGpu(state, input, *ive, site));
+            const int64_t kDayUs = 86400000000LL;
+            fused_stage_op::ExprProgBuilder b(2u, TENZZA_DTYPE_I64);
+            b.Col(0, 0, TENZZA_DTYPE_I64);
+            b.Col(1, 1, TENZZA_DTYPE_I64);
+            b.ConstI64(2, TENZZA_DTYPE_I64, kDayUs);
+            uint8_t tus_reg = 0u;
+            if (rid == LogicalTypeId::TIME_TZ) {
+                b.ConstI64(3, TENZZA_DTYPE_I64, 24LL);
+                b.Emit(TENZZA_EOP_BIT_SHR, 4, 0, 3, 0, TENZZA_DTYPE_I64);
+                b.ConstI64(5, TENZZA_DTYPE_I64, 0xFFFFFFFFFFLL);
+                b.Emit(TENZZA_EOP_BIT_AND, 6, 4, 5, 0, TENZZA_DTYPE_I64);
+                tus_reg = 6u;
+            }
+            b.Emit(TENZZA_EOP_MOD, 7, tus_reg, 2, 0, TENZZA_DTYPE_I64);
+            b.Emit(TENZZA_EOP_MOD, 8, 1, 2, 0, TENZZA_DTYPE_I64);
+            b.Emit(lname == "+" ? TENZZA_EOP_ADD : TENZZA_EOP_SUBTRACT, 9, 7, 8, 0, TENZZA_DTYPE_I64);
+            b.Emit(TENZZA_EOP_ADD, 10, 9, 2, 0, TENZZA_DTYPE_I64);
+            b.Emit(TENZZA_EOP_MOD, 11, 10, 2, 0, TENZZA_DTYPE_I64);
+            if (rid == LogicalTypeId::TIME_TZ) {
+                b.Emit(TENZZA_EOP_BIT_SHL, 12, 11, 3, 0, TENZZA_DTYPE_I64);
+                b.ConstI64(13, TENZZA_DTYPE_I64, 0xFFFFFFLL);
+                b.Emit(TENZZA_EOP_BIT_AND, 14, 0, 13, 0, TENZZA_DTYPE_I64);
+                b.Emit(TENZZA_EOP_BIT_OR, 15, 12, 14, 0, TENZZA_DTYPE_I64);
+            }
+            out_col = RunCompiledProgramOnGpu(state, b.prog, {&tcol, &iv_us}, fn.return_type);
+            return true;
+        }
+    }
+    if ((lname == "greatest" || lname == "least") && fn.children.size() >= 2u && fn.children.size() <= 255u) {
+        const LogicalType &rt = fn.return_type;
+        const LogicalTypeId rid = rt.id();
+        const bool is_least = (lname == "least");
+        if (rid == LogicalTypeId::BLOB) {
+            std::vector<DeviceColumn> owned; owned.reserve(fn.children.size());
+            std::vector<const DeviceColumn *> args; args.reserve(fn.children.size());
+            bool any_nn = false;
+            for (size_t i = 0u; i < fn.children.size(); ++i) {
+                if (!fn.children[i]) return false;
+                if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) { args.push_back(nullptr); continue; }
+                if (fn.children[i]->return_type.id() != LogicalTypeId::BLOB) return false;
+                owned.push_back(EvaluateExprOnGpu(state, input, *fn.children[i], site));
+                args.push_back(&owned.back()); any_nn = true;
+            }
+            if (!any_nn) { out_col = MakeAllNullColumnOnGpu(rt, input.row_count, state.device_id); return true; }
+            return TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_GREATEST_LEAST_STR),
+                                    args, nullptr, is_least ? 1u : 0u, rt, TENZZA_DTYPE_VARCHAR,
+                                    "str.greatest_least", out_col);
+        }
+        if (rid == LogicalTypeId::UHUGEINT || rid == LogicalTypeId::UUID ||
+            rid == LogicalTypeId::TIME_TZ || rid == LogicalTypeId::INTERVAL) {
+            const bool need_key = (rid == LogicalTypeId::TIME_TZ || rid == LogicalTypeId::INTERVAL);
+            auto make_temp_key = [&](const DeviceColumn &col) -> DeviceColumn {
+                uint64_t tkey = 0u;
+                if (rid == LogicalTypeId::INTERVAL &&
+                    PlanTemporalKey("normalized_interval", LogicalTypeId::INTERVAL, LogicalTypeId::INTERVAL, tkey)) {
+                    return EvalUnaryVmOp(state, TENZZA_EOP_CAST, col, LogicalType::INTERVAL, TENZZA_DTYPE_I128,
+                                         expr_cast::kLogicalCast, 0u, tkey);
+                }
+                if (rid == LogicalTypeId::TIME_TZ &&
+                    PlanTemporalKey("timetz_byte_comparable", LogicalTypeId::TIME_TZ, LogicalTypeId::UBIGINT, tkey)) {
+                    return EvalUnaryVmOp(state, TENZZA_EOP_CAST, col, LogicalType::UBIGINT, TENZZA_DTYPE_U64,
+                                         expr_cast::kLogicalCast, 0u, tkey);
+                }
+                return ShareColumn(col);
+            };
+            bool have_acc = false; DeviceColumn acc, acc_k;
+            for (size_t i = 0u; i < fn.children.size(); ++i) {
+                if (!fn.children[i]) return false;
+                if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) continue;
+                if (fn.children[i]->return_type != rt) return false;
+                DeviceColumn cur = EvaluateExprOnGpu(state, input, *fn.children[i], site);
+                DeviceColumn cur_k = need_key ? make_temp_key(cur) : ShareColumn(cur);
+                if (!have_acc) { acc = std::move(cur); acc_k = std::move(cur_k); have_acc = true; continue; }
+                DeviceColumn acc_null = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, acc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+                DeviceColumn cmp = EvalBinaryVmOp(state, is_least ? TENZZA_EOP_LESS_THAN : TENZZA_EOP_GREATER_THAN,
+                                                  cur_k, acc_k, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+                DeviceColumn take_cur = EvalBinaryVmOp(state, TENZZA_EOP_OR, acc_null, cmp, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+                acc = EvalCaseWhenVmOp(state, take_cur, cur, acc, rt);
+                if (need_key) acc_k = EvalCaseWhenVmOp(state, take_cur, cur_k, acc_k, acc_k.logical_type);
+                else acc_k = ShareColumn(acc);
+            }
+            out_col = have_acc ? std::move(acc) : MakeAllNullColumnOnGpu(rt, input.row_count, state.device_id);
+            return true;
+        }
+    }
+    return TryEvalTimeTzOrTstzUnitOnGpu(state, input, fn, lname, site, out_col);
+}
+
+bool IsPostKeyEncodedNativeGpuFunc(const BoundFunctionExpression &fn, const std::string &lname) {
+    if (lname == "sign" && fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT) return true;
+    if ((lname == "+" || lname == "-") && fn.children.size() == 2u && fn.children[0] && fn.children[1]) {
+        const LogicalTypeId id0 = fn.children[0]->return_type.id();
+        const LogicalTypeId id1 = fn.children[1]->return_type.id();
+        const LogicalTypeId rid = fn.return_type.id();
+        if (id0 == LogicalTypeId::INTERVAL && id1 == LogicalTypeId::INTERVAL && rid == LogicalTypeId::INTERVAL) return true;
+        if (lname == "+" && rid == LogicalTypeId::TIMESTAMP_TZ &&
+            ((id0 == LogicalTypeId::DATE && id1 == LogicalTypeId::TIME_TZ) ||
+             (id0 == LogicalTypeId::TIME_TZ && id1 == LogicalTypeId::DATE))) return true;
+        if ((rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP) &&
+            ((id1 == LogicalTypeId::INTERVAL && fn.children[1]->IsFoldable()) ||
+             (lname == "+" && id0 == LogicalTypeId::INTERVAL && fn.children[0]->IsFoldable()))) return true;
+    }
+    if ((lname == "date_trunc" || lname == "datetrunc") && fn.children.size() == 2u &&
+        fn.children[0] && fn.children[1] &&
+        fn.children[1]->return_type.id() == LogicalTypeId::INTERVAL &&
+        fn.return_type.id() == LogicalTypeId::INTERVAL) return true;
+    if (lname == "time_bucket" && (fn.children.size() == 2u || fn.children.size() == 3u) &&
+        fn.children[0] && fn.children[1] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL &&
+        (fn.return_type.id() == LogicalTypeId::DATE ||
+         fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
+         fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ)) return true;
+    if ((lname == "printf" || lname == "format") && !fn.children.empty() && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.return_type.id() == LogicalTypeId::VARCHAR) {
+        for (size_t i = 1u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) return false;
+            const LogicalType &ct = fn.children[i]->return_type;
+            if (ResolveColumnType(ct).UsesKeyEncoding() &&
+                ct.id() != LogicalTypeId::UUID && ct.id() != LogicalTypeId::BLOB) return false;
+        }
+        return true;
+    }
+    if ((lname == "concat" || lname == "||" || lname == "concat_ws") &&
+        !fn.children.empty() && fn.children.size() <= 255u &&
+        fn.return_type.id() == LogicalTypeId::VARCHAR) {
+        for (size_t i = 0u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) return false;
+            const LogicalType &ct = fn.children[i]->return_type;
+            if (ResolveColumnType(ct).UsesKeyEncoding() &&
+                ct.id() != LogicalTypeId::INTERVAL && ct.id() != LogicalTypeId::UUID &&
+                ct.id() != LogicalTypeId::BLOB && ct.id() != LogicalTypeId::UHUGEINT) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                             const BoundFunctionExpression &fn, ExprLoweringSite site) {
     const std::string lname = CanonicalFuncName(fn);
@@ -796,15 +1144,16 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const Devic
         if (TryEvalM6VectorOnGpu(state, input, fn, site, r) ||
             TryEvalTsDiffExtractOnGpu(state, input, fn, lname, site, r) ||
             dyn_dispatch::TryEvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, site, r) ||
+            TryEvalKeyEncodedExtOnGpu(state, input, fn, lname, site, r) ||
             TryEvalListOrArrayExtractOnGpu(state, input, fn, lname, site, r)) return r;
     }
-    for (const auto &arg : fn.children) {
-        if (!arg || !ResolveColumnType(arg->return_type).UsesKeyEncoding()) continue;
-        if (arg->return_type.id() == LogicalTypeId::INTERVAL && arg->IsFoldable() &&
-            (fn.return_type.id() == LogicalTypeId::DATE || fn.return_type.id() == LogicalTypeId::TIMESTAMP)) continue;
-        return EvaluateBoundFunctionLeaf(state, input, fn, site);
+    if (!IsPostKeyEncodedNativeGpuFunc(fn, lname)) {
+        for (const auto &arg : fn.children) {
+            if (!arg || !ResolveColumnType(arg->return_type).UsesKeyEncoding()) continue;
+            return EvaluateBoundFunctionLeaf(state, input, fn, site);
+        }
+        if (ResolveColumnType(fn.return_type).UsesKeyEncoding()) return EvaluateBoundFunctionLeaf(state, input, fn, site);
     }
-    if (ResolveColumnType(fn.return_type).UsesKeyEncoding()) return EvaluateBoundFunctionLeaf(state, input, fn, site);
     {
         DeviceColumn r;
         if ((sp.allow_transient_dict && TryEvalTransientDictStringChainOnGpu(state, input, fn, site, r)) ||
@@ -813,7 +1162,10 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const Devic
 
     if ((lname == "~~" || lname == "!~~" || lname == "~~*" || lname == "!~~*" ||
          lname == "prefix" || lname == "suffix" || lname == "contains") &&
-        fn.children.size() == 2u && fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
+        (fn.children.size() == 2u ||
+         (lname == "contains" && fn.children.size() == 3u && fn.children[2] &&
+          fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR)) &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
         bool rn = false; std::string pat;
         if (TryExtractConstString(*fn.children[1], rn, pat)) {
             if (rn) return MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
@@ -996,6 +1348,29 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const Devic
             if (lname != kS[i].n || fn.return_type.id() != kS[i].lid) continue;
             CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
             DeviceColumn src = eval_c(0u), comp;
+            if (src.row_count == input.row_count && input.has_filter_bitmask && !input.filter_bitmask.Empty()) {
+                DeviceBuffer surv_ids; const uint32_t *surv_ptr = nullptr; uint64_t surv = input.row_count;
+                if (ResolveFilterSurvivingRowsOnGpu(state, input, surv_ids, surv_ptr, surv) && surv < input.row_count) {
+                    if (surv == 0ULL) {
+                        state.RecordVariant("str.compress_string", "compress_string");
+                        return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+                    }
+                    DeviceColumn csrc = GatherColumn(src, reinterpret_cast<const int32_t *>(surv_ptr),
+                                                     surv, false, state.device_id);
+                    surv_ids.Reset();
+                    if (csrc.IsIndexedStoreRef() || csrc.IsStoreRef() || csrc.IsTransientDict()) {
+                        csrc = MaterializeStoreRefToFlatOnGpu(csrc, state.device_id);
+                    }
+                    if (TryCompressStringColumnOnGpu(csrc, fn.return_type, kS[i].dt, state.device_id, comp)) {
+                        state.RecordVariant("str.compress_string", "compress_string");
+                        state.RecordKernelLaunch(1ULL);
+                        return ScatterCompactedColumnToMaskOnGpu(state, comp, input.filter_bitmask, input.row_count);
+                    }
+                    return ScatterCompactedColumnToMaskOnGpu(
+                        state, EvaluateLeafNodeViaDuckDB(state, fn, {&csrc}, {fn.children[0]->return_type}),
+                        input.filter_bitmask, input.row_count);
+                }
+            }
             if (src.IsIndexedStoreRef()) src = MaterializeStoreRefToFlatOnGpu(src, state.device_id);
             if (TryCompressStringColumnOnGpu(src, fn.return_type, kS[i].dt, state.device_id, comp)) {
                 state.RecordVariant("str.compress_string", "compress_string"); state.RecordKernelLaunch(1ULL); return comp;
@@ -1174,6 +1549,35 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         if (src.id() == LogicalTypeId::SQLNULL) return MakeAllNullColumnOnGpu(dst, input.row_count, state.device_id);
         if ((src.id() == LogicalTypeId::VARCHAR && dyn_dispatch::TryEvalCastOrTryCastVarcharOnGpu(state, input, ch, dst, ce.try_cast, r)) ||
             dyn_dispatch::TryEvalExtendedCastOnGpu(state, input, ch, dst, ce.try_cast, r)) return r;
+        if (src.id() == LogicalTypeId::TIME_TZ && dst.id() == LogicalTypeId::TIME) {
+            fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I64);
+            b.Col(0, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(1, TENZZA_DTYPE_I64, 24LL);
+            b.Emit(TENZZA_EOP_BIT_SHR, 2, 0, 1, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(3, TENZZA_DTYPE_I64, 0xFFFFFFFFFFLL);
+            b.Emit(TENZZA_EOP_BIT_AND, 4, 2, 3, 0, TENZZA_DTYPE_I64);
+            return RunCompiledProgramOnGpu(state, b.prog, {&ch}, dst);
+        }
+        if (src.id() == LogicalTypeId::TIME && dst.id() == LogicalTypeId::TIME_TZ) {
+            fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I64);
+            b.Col(0, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(1, TENZZA_DTYPE_I64, 24LL);
+            b.Emit(TENZZA_EOP_BIT_SHL, 2, 0, 1, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(3, TENZZA_DTYPE_I64, 57599LL);
+            b.Emit(TENZZA_EOP_BIT_OR, 4, 2, 3, 0, TENZZA_DTYPE_I64);
+            return RunCompiledProgramOnGpu(state, b.prog, {&ch}, dst);
+        }
+        if ((src.id() == LogicalTypeId::TIMESTAMP_SEC || src.id() == LogicalTypeId::TIMESTAMP_MS ||
+             src.id() == LogicalTypeId::TIMESTAMP_NS) && dst.id() == LogicalTypeId::TIMESTAMP_TZ) {
+            uint64_t ts_meta = 0u;
+            if (PlanGpuCast(src, LogicalType::TIMESTAMP, ts_meta)) {
+                const uint8_t tfl = (ts_meta ? expr_cast::kLogicalCast : 0u) |
+                                    (ce.try_cast ? 0u : TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+                DeviceColumn as_ts = EvalUnaryVmOp(state, ce.try_cast ? TENZZA_EOP_TRY_CAST : TENZZA_EOP_CAST,
+                                                   ch, LogicalType::TIMESTAMP, TENZZA_DTYPE_I64, tfl, 0u, ts_meta);
+                if (dyn_dispatch::TryEvalExtendedCastOnGpu(state, input, as_ts, dst, ce.try_cast, r)) return r;
+            }
+        }
         uint64_t meta = 0u; TenzzaDType dst_dt = TENZZA_DTYPE_I64;
         if (PlanGpuCast(src, dst, meta) && TryMapLogicalTypeToBridgeDType(dst, dst_dt)) {
             const uint8_t fl = (meta ? expr_cast::kLogicalCast : 0u) | (ce.try_cast ? 0u : TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);

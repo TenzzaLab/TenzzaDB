@@ -127,15 +127,77 @@ inline uint64_t EstimateBreakerVramBytes(const ExecNode &node, const EstimatedNo
         }
         const uint64_t groups =
             std::max<uint64_t>(1ULL, (st.est_ndv > 0ULL) ? st.est_ndv : rows);
+        if (node.has_grouping_sets && node.grouping_sets.size() > 1u) {
+            // Grouping sets execute sequentially per set: estimate each set's NDV separately
+            // (capped by prod(col_ndv) and input rows) and compute sequential peak VRAM as
+            // total materialized output across sets plus the single largest set's HT overhead
+            // (never double-multiplying already-summed st.est_ndv by grouping_sets.size()).
+            uint64_t in_rows = rows;
+            if (!node.children.empty() && node.children[0] &&
+                node.children[0]->est_stats.populated && node.children[0]->est_stats.est_rows > 0ULL) {
+                in_rows = node.children[0]->est_stats.est_rows;
+            }
+            const uint64_t row_cap = std::max<uint64_t>(1ULL, (in_rows > 0ULL) ? in_rows : groups);
+            const uint64_t out_row_w = static_cast<uint64_t>(key_bytes + agg_state_bytes);
+            bool any_col_stat = false;
+            for (size_t g = 0u; g < node.groups.size() && g < st.col_stats.size(); ++g) {
+                if (st.col_stats[g].has_stats || st.col_stats[g].distinct_count > 0ULL) {
+                    any_col_stat = true;
+                    break;
+                }
+            }
+            if (any_col_stat) {
+                const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+                uint64_t sum_out_bytes = 0ULL;
+                uint64_t peak_set_extra = 0ULL;
+                uint64_t peak_set_ht = 0ULL;
+                for (size_t s = 0u; s < node.grouping_sets.size(); ++s) {
+                    const GroupingSet &gset = node.grouping_sets[s];
+                    uint64_t set_groups = 1ULL;
+                    uint32_t set_key_bytes = 0u;
+                    if (!gset.empty()) {
+                        uint64_t prod_ndv = 1ULL;
+                        for (GroupingSet::const_iterator it = gset.begin(); it != gset.end(); ++it) {
+                            const idx_t gi = *it;
+                            if (gi < node.groups.size()) {
+                                set_key_bytes += cost_detail::EstimateExprReturnBytes(
+                                    node.groups[gi].get(), 16u);
+                            }
+                            uint64_t c_ndv = row_cap;
+                            if (gi < st.col_stats.size() && st.col_stats[gi].distinct_count > 0ULL) {
+                                c_ndv = st.col_stats[gi].distinct_count;
+                            }
+                            prod_ndv = cost_detail::SaturatingMulU64(prod_ndv, c_ndv);
+                        }
+                        set_groups = std::max<uint64_t>(1ULL, std::min<uint64_t>(row_cap, prod_ndv));
+                    }
+                    if (set_key_bytes < 8u) {
+                        set_key_bytes = 8u;
+                    }
+                    const uint64_t set_out = cost_detail::SaturatingMulU64(set_groups, out_row_w);
+                    const uint64_t set_raw = cost_detail::SaturatingMulU64(
+                        set_groups, static_cast<uint64_t>(set_key_bytes + agg_state_bytes));
+                    const uint64_t set_ht = cost_detail::ScaleBytesU64(set_raw, 2.2);
+                    const uint64_t set_extra = (set_ht > set_out) ? (set_ht - set_out) : 0ULL;
+                    if (sum_out_bytes > max_u64 - set_out) {
+                        sum_out_bytes = max_u64;
+                    } else {
+                        sum_out_bytes += set_out;
+                    }
+                    peak_set_extra = std::max<uint64_t>(peak_set_extra, set_extra);
+                    peak_set_ht = std::max<uint64_t>(peak_set_ht, set_ht);
+                }
+                const uint64_t seq_peak =
+                    (sum_out_bytes > max_u64 - peak_set_extra) ? max_u64
+                                                               : (sum_out_bytes + peak_set_extra);
+                return std::max<uint64_t>(peak_set_ht, seq_peak);
+            }
+            const uint64_t raw_bytes = cost_detail::SaturatingMulU64(groups, out_row_w);
+            return cost_detail::ScaleBytesU64(raw_bytes, 2.2);
+        }
         const uint64_t raw_bytes =
             cost_detail::SaturatingMulU64(groups, static_cast<uint64_t>(key_bytes + agg_state_bytes));
-        uint64_t ht_bytes = cost_detail::ScaleBytesU64(raw_bytes, 2.2);
-        if (node.has_grouping_sets && node.grouping_sets.size() > 1u) {
-            const uint64_t mult = std::min<uint64_t>(
-                16ULL, static_cast<uint64_t>(node.grouping_sets.size()));
-            ht_bytes = cost_detail::SaturatingMulU64(ht_bytes, mult);
-        }
-        return ht_bytes;
+        return cost_detail::ScaleBytesU64(raw_bytes, 2.2);
     }
 
     case ExecNodeKind::DISTINCT: {

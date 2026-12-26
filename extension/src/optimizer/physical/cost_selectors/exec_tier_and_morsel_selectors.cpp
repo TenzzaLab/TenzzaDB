@@ -1197,7 +1197,8 @@ bool CanBreakerPartitionStream(const ExecNode &node, uint64_t vram_budget) {
         if (node.groups.empty() && !node.has_grouping_sets) {
             return true;
         }
-        if (node.has_grouping_sets || !node.phys_plan.aqe_fallback.allow_hash_partition_fallback ||
+        // Grouping sets execute sequentially per set, so each set can partition-stream cleanly.
+        if (!node.phys_plan.aqe_fallback.allow_hash_partition_fallback ||
             !node.phys_plan.aqe_fallback.allow_morsel_chunking) {
             return false;
         }

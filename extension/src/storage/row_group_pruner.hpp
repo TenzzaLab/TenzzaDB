@@ -1271,7 +1271,11 @@ struct RowGroupPruner {
                 return true;
             }
             const auto &fn = ef.expr->Cast<BoundFunctionExpression>();
-            if (fn.children.size() != 2u || !fn.children[1] ||
+            // Strictly require 2-arg form on bare column reference (fail open on wrapped
+            // expressions like lower(col), 3-arg LIKE ... ESCAPE ..., or NOT LIKE).
+            if (fn.children.size() != 2u || !fn.children[0] ||
+                fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF ||
+                !fn.children[1] ||
                 fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
                 return true;
             }

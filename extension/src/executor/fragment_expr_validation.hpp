@@ -59,15 +59,27 @@ inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::
             break;
         }
     }
-    if (!has_non_ascii || pat.size() > 255u) return false;
-    if (rew != nullptr && rew->size() > 255u) return false;
+    bool has_uni_flag = false;
+    bool lit_mode = false;
     for (size_t i = 0u; i < opts.size(); ++i) {
         const char ch = opts[i];
+        if (ch == 'm' || ch == 'l') {
+            has_uni_flag = true;
+        }
+        if (ch == 'l') {
+            lit_mode = true;
+        }
+        if (ch == 'g' && rew == nullptr) {
+            return false;
+        }
         if (ch != 'i' && ch != 'c' && ch != 's' && ch != 'p' && ch != 'm' && ch != 'g' &&
             ch != 'l') {
             return false;
         }
     }
+    if ((!has_non_ascii && !has_uni_flag) || pat.size() > 255u) return false;
+    if (rew != nullptr && rew->size() > 255u) return false;
+    if (lit_mode) return true;
     for (size_t i = 0u; i + 1u < pat.size(); ++i) {
         if (pat[i] == '(' && pat[i + 1u] == '?') {
             if (i + 2u < pat.size() && (pat[i + 2u] == '=' || pat[i + 2u] == '!' || pat[i + 2u] == '<')) {
