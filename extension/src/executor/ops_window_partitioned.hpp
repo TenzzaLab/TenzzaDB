@@ -7,6 +7,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
+#include "abi/window_mapped_spill.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/ops_agg_ext.hpp"
@@ -334,7 +335,6 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
     const uint64_t est_scratch = EstimateWindowScratchBytes(node, &input, win_needed_or_null, input.row_count, false, is_t1);
     const bool fast_fits = (headroom != std::numeric_limits<uint64_t>::max() && est_scratch <= (1024ULL << 20) && est_scratch <= headroom);
     const bool planner_part = !fast_fits && (node.phys_plan.cost_selected && node.phys_plan.window_strategy == WindowStrategy::ScratchPartitioned);
-    if (!planner_part && (headroom == std::numeric_limits<uint64_t>::max() || !plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, input.row_count, est_scratch))) return false;
 
     const auto &papi = GetPrimitivesApi();
     if (!papi.library_loaded || !papi.select_nonzero) return false;
@@ -352,7 +352,13 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
             fixed_win_bpr += std::max<uint64_t>(8ULL, DTypeElementBytes(dt)) * 2ULL + 1ULL;
         }
     }
-    const uint64_t harness_bytes = total_n * (9ULL + fixed_win_bpr);
+#if defined(__linux__)
+    const bool spill = fixed_win_bpr && total_n * (9ULL + fixed_win_bpr) > headroom - headroom / 4;
+#else
+    const bool spill = false;
+#endif
+    if (!spill && !planner_part && !plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, total_n, est_scratch)) return false;
+    const uint64_t harness_bytes = total_n * (spill ? 12ULL + n_win : 9ULL + fixed_win_bpr);
     const uint32_t num_parts = ComputeWindowPartitionCount(est_scratch, (headroom == std::numeric_limits<uint64_t>::max()) ? (256ULL << 20) : headroom, harness_bytes);
 
     std::vector<uint8_t> win_used(input.columns.size(), 0u);
@@ -369,7 +375,7 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
     DeviceBuffer d_rids(total_n * sizeof(uint32_t), state.device_id);
     DeviceBuffer d_all_rids(total_n * sizeof(uint32_t), state.device_id);
     std::vector<DeviceColumn> concat_fixed(n_win), concat_valid_u8(n_win);
-    std::vector<uint8_t> fixed_init(n_win, 0u), fixed_has_null(n_win, 0u);
+    std::vector<std::shared_ptr<WindowMappedSpill>> staging(n_win);
     std::vector<std::vector<DeviceTable>> win_col_tables(n_win);
     for (size_t w = 0u; w < n_win; ++w) if (!is_fixed_win[w]) win_col_tables[w].reserve(num_parts);
 
@@ -390,20 +396,19 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
                 DeviceColumn &pwc = part_win.columns[w];
                 if (pwc.IsStoreRef()) EnsureFlatOnGpu(pwc, state.device_id);
                 const uint64_t eb = DTypeElementBytes(pwc.dtype);
-                if (!fixed_init[w]) {
-                    concat_fixed[w] = AllocateDeviceColumn(pwc.logical_type, pwc.dtype, total_n, 0ULL, false, state.device_id);
-                    concat_fixed[w].has_nulls = false;
-                    fixed_init[w] = 1u;
+                auto &cat = concat_fixed[w];
+                if (!row_off) {
+                    cat = AllocateDeviceColumn(pwc.logical_type, pwc.dtype, spill ? 0ULL : total_n, 0ULL, false, state.device_id);
+                    cat.row_count = total_n; cat.has_nulls = false;
+                    if (spill) staging[w] = WindowMappedSpill::Allocate(total_n * eb, state.device_id);
                 }
-                CheckPrimStatus(DeviceMemcpyD2D(papi, static_cast<uint8_t *>(concat_fixed[w].data.Data()) + row_off * eb,
-                                                pwc.data.Data(), part_n * eb, state.device_id),
-                                "TryExecutePartitionedWindow:copy_fixed_out");
+                if (spill) staging[w]->Store(pwc.data, row_off * eb, part_n * eb);
+                else CheckPrimStatus(DeviceMemcpyD2D(papi, cat.data.As<uint8_t>() + row_off * eb, pwc.data.Data(), part_n * eb, state.device_id), "TryExecutePartitionedWindow:copy_fixed_out");
                 if (pwc.has_nulls && !pwc.valid_bits.Empty()) {
-                    if (!fixed_has_null[w]) {
+                    if (concat_valid_u8[w].data.Empty()) {
                         concat_valid_u8[w] = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, total_n, 0ULL, false, state.device_id);
                         CheckPrimStatus(papi.device_memset(concat_valid_u8[w].data.Data(), 1, total_n, state.device_id),
                                         "TryExecutePartitionedWindow:init_valid_u8");
-                        fixed_has_null[w] = 1u;
                     }
                     TenzzaExprProgramDesc vp{}; vp.num_instructions = 2u; vp.output_reg = 1u; vp.output_dtype = TENZZA_DTYPE_BOOL; vp.num_inputs = 1u; vp.max_live_regs = 2u;
                     SetJoinInstr(vp.instructions[0], TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, static_cast<uint8_t>(pwc.dtype));
@@ -420,23 +425,19 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
         }
         row_off += part_n;
     }
+    if (row_off != total_n) throw InternalException("Incomplete window partition permutation");
     part_u8 = DeviceColumn();
     d_rids.Reset();
 
     // Compute O(N) inverse permutation `d_inv[all_rids[i]] = i` with ZERO sort scratch.
     DeviceBuffer d_inv(total_n * sizeof(uint32_t), state.device_id);
     if (papi.histogram_scatter) {
-        DeviceColumn ar_w; ar_w.logical_type = LogicalType::UINTEGER; ar_w.dtype = TENZZA_DTYPE_U32;
-        ar_w.row_count = total_n; ar_w.device_id = state.device_id; ar_w.has_nulls = false;
-        ar_w.data = MakeArangeI32OnGpu(0LL, total_n, state.device_id);
-        DeviceColumn inv_c; inv_c.logical_type = LogicalType::UINTEGER; inv_c.dtype = TENZZA_DTYPE_U32;
-        inv_c.row_count = total_n; inv_c.device_id = state.device_id; inv_c.has_nulls = false;
-        inv_c.data = std::move(d_inv);
-        TenzzaColumnView wv = ar_w.MakeView(), iv = inv_c.MakeMutableView();
+        DeviceBuffer arange = MakeArangeI32OnGpu(0LL, total_n, state.device_id);
+        TenzzaColumnView wv{}; wv.dtype = TENZZA_DTYPE_U32; wv.row_count = total_n; wv.d_data = arange.Data();
+        TenzzaColumnView iv = wv; iv.d_data = d_inv.Data();
         CheckPrimStatus(papi.histogram_scatter(d_all_rids.As<uint32_t>(), &wv, total_n, static_cast<uint32_t>(total_n), &iv, state.device_id),
                         "TryExecutePartitionedWindow:inv_perm_scatter");
         state.RecordKernelLaunch(1ULL);
-        d_inv = std::move(inv_c.data);
     } else {
         DeviceColumn rcol; rcol.logical_type = LogicalType::UINTEGER; rcol.dtype = TENZZA_DTYPE_U32;
         rcol.row_count = total_n; rcol.device_id = state.device_id; rcol.has_nulls = false; rcol.data = std::move(d_all_rids);
@@ -455,12 +456,19 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
     for (size_t w = 0u; w < n_win; ++w) {
         if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) { out.columns.push_back(DeviceColumn()); continue; }
         if (is_fixed_win[w]) {
-            if (fixed_has_null[w]) {
+            if (!concat_valid_u8[w].data.Empty()) {
                 concat_fixed[w].valid_bits = PackBoolColumnToBitmaskOnGpu(concat_valid_u8[w], state.device_id);
                 concat_fixed[w].has_nulls = true;
                 concat_valid_u8[w] = DeviceColumn();
             }
-            out.columns.push_back(GatherColumn(concat_fixed[w], d_inv.As<int32_t>(), total_n, false, state.device_id));
+            if (spill) concat_fixed[w].data = WindowMappedSpill::View(staging[w], state.device_id);
+            auto ordered = GatherColumn(concat_fixed[w], d_inv.As<int32_t>(), total_n, false, state.device_id);
+            if (spill) {
+                concat_fixed[w].data.Reset();
+                staging[w]->Store(ordered.data, 0, total_n * DTypeElementBytes(ordered.dtype));
+                ordered.data = WindowMappedSpill::View(staging[w], state.device_id);
+            }
+            out.columns.push_back(std::move(ordered));
             concat_fixed[w] = DeviceColumn();
         } else {
             DeviceTable cat_w = ConcatDeviceTablesOnGpu(state, win_col_tables[w], vector<LogicalType>(1u, win_col_tables[w][0].columns[0].logical_type), vector<ColumnBinding>(1u, ColumnBinding(0, 0)));
