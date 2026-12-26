@@ -1579,6 +1579,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             return TENZZA_EXPR_ERR_INVALID_ARG;
         }
 
+        const bool is_single_df = tenzza::storage::IsSingleSegDictFsst(vn);
+        const bool single_df_ident = is_single_df && all_identity;
+        const uint64_t eff_max_entries =
+            single_df_ident ? 33554432ULL : static_cast<uint64_t>(kMaxLocalDictEntries);
         std::vector<uint32_t> h_seg_prefix(static_cast<size_t>(vn.num_segs) + 1u, 0u);
         uint64_t total_m = 0ULL;
         for (uint32_t s = 0u; s < vn.num_segs; ++s) {
@@ -1594,13 +1598,13 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             }
             const uint32_t valid_ents = (seg.num_entries > 1u) ? (seg.num_entries - 1u) : 0u;
             total_m += static_cast<uint64_t>(valid_ents);
-            if (total_m > static_cast<uint64_t>(kMaxLocalDictEntries)) {
+            if (total_m > eff_max_entries) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             }
         }
         h_seg_prefix[vn.num_segs] = static_cast<uint32_t>(total_m);
         const uint64_t card_cap = std::min<uint64_t>(
-            std::max<uint64_t>(n / 2ULL, 65536ULL), static_cast<uint64_t>(kMaxLocalDictEntries));
+            std::max<uint64_t>(n / 2ULL, 65536ULL), eff_max_entries);
         if (total_m > card_cap) return TENZZA_EXPR_ERR_UNSUPPORTED;
 
         const uint32_t m = static_cast<uint32_t>(total_m);
@@ -1662,6 +1666,29 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         if (h_raw_bytes > static_cast<U64>(std::numeric_limits<uint32_t>::max())) {
             return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
         }
+        if (single_df_ident && m > kMaxLocalDictEntries) {
+            size_t free_b = 0u, total_b = 0u;
+            uint64_t eff_free = 0ULL;
+            if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
+                eff_free = static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(device_id);
+            }
+            TenzzaMemoryArbitratorStats mst{};
+            if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK &&
+                mst.effective_budget_bytes > 0ULL) {
+                const uint64_t used_b =
+                    mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+                const uint64_t arb_rem = (mst.effective_budget_bytes > used_b)
+                                             ? (mst.effective_budget_bytes - used_b)
+                                             : 0ULL;
+                eff_free = (eff_free > 0ULL) ? std::min<uint64_t>(eff_free, arb_rem) : arb_rem;
+            }
+            const uint64_t need_b =
+                static_cast<uint64_t>(h_raw_bytes) + n * sizeof(uint32_t) + (64ULL << 20);
+            if (static_cast<uint64_t>(h_raw_bytes) > (2048ULL << 20) ||
+                eff_free == 0ULL || need_b > eff_free / 2ULL) {
+                return TENZZA_EXPR_ERR_UNSUPPORTED;
+            }
+        }
         const int32_t rsc = RunExclusiveSumU32(raw_dict.lens.As<uint32_t>(),
                                                raw_dict.offs.As<uint32_t>(),
                                                static_cast<size_t>(m) + 1u, device_id, stream);
@@ -1679,18 +1706,24 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             }
         }
 
-        // Step 2: Transform M dictionary entries ONCE.
+        // Step 2: Transform M dictionary entries ONCE (skip on identity).
         OwnedDictBuf final_dict(device_id, stream);
-        const int32_t trc = ApplyOpChainToDict(
-            raw_dict.data.As<uint8_t>(), raw_dict.offs.As<uint32_t>(), raw_dict.lens.As<uint32_t>(),
-            nullptr, m, ops, num_ops, device_id, stream, final_dict);
-        if (trc != TENZZA_EXPR_OK) return trc;
-        raw_dict = OwnedDictBuf(device_id, stream);
+        if (all_identity) {
+            final_dict = std::move(raw_dict);
+        } else {
+            const int32_t trc = ApplyOpChainToDict(
+                raw_dict.data.As<uint8_t>(), raw_dict.offs.As<uint32_t>(),
+                raw_dict.lens.As<uint32_t>(), nullptr, m, ops, num_ops, device_id, stream,
+                final_dict);
+            if (trc != TENZZA_EXPR_OK) return trc;
+            raw_dict = OwnedDictBuf(device_id, stream);
+        }
 
-        // Step 3: If canonicalize != 0, deduplicate M entries FIRST to get tiny old_to_new[M].
+        // Step 3: If canonicalize != 0, deduplicate M entries FIRST to get tiny old_to_new[M]
+        // (single-segment DICT_FSST identity codes are already globally unique -> zero sort!).
         StreamScopedDeviceBuf old_to_new(device_id, stream);
-        uint8_t is_canon = 0u;
-        if (canonicalize != 0u) {
+        uint8_t is_canon = single_df_ident ? 1u : 0u;
+        if (canonicalize != 0u && !single_df_ident) {
             OwnedDictBuf canon(device_id, stream);
             bool already_unique = false;
             const int32_t crc = CanonicalizeDictEntries(

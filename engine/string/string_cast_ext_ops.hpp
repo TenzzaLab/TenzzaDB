@@ -13,7 +13,11 @@
 // Portable NVIDIA CUDA & AMD ROCm HIP.
 #pragma once
 
+#include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "string/string_extended_ops_common.hpp"
+#define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
+#include "string/string_dict_transforms.hpp"
+#undef TENZZA_DICT_TRANSFORMS_CORE_ONLY
 #include "string/string_temporal_ext_ops.hpp"
 #include "runtime/duckdb_semantics.hpp"
 
@@ -192,43 +196,95 @@ __device__ __forceinline__ bool ParseUuidStrDev(const uint8_t *p, uint32_t len, 
     return true;
 }
 
+__device__ __forceinline__ unsigned __int128 Pow10U128R8Dev(uint32_t e) {
+    unsigned __int128 p = 1;
+    for (uint32_t i = 0u; i < e; ++i) p *= 10u;
+    return p;
+}
+
 __device__ __forceinline__ bool ParseUhugeintStrDev(const uint8_t *p, uint32_t len, TenzzaI128 &out) {
     uint32_t i = 0u;
     while (i < len && IsSpaceR8Dev(p[i])) ++i;
-    while (len > i && IsSpaceR8Dev(p[len - 1u])) --len;
     if (i >= len) return false;
     if (p[i] == '-') {
-        ++i;
-        if (i >= len) return false;
-        for (; i < len; ++i) {
-            if (p[i] != '0') return false;
+        if (i + 1u >= len) return false;
+        for (uint32_t q = i + 1u; q < len; ++q) {
+            if (p[q] != '0') return false;
         }
         out.lo = 0ULL;
         out.hi = static_cast<int64_t>(1ULL << 63u);
         return true;
     }
-    if (p[i] == '+') ++i;
-    if (i >= len) return false;
-    unsigned __int128 acc = 0;
-    constexpr unsigned __int128 kMaxDiv10 = (~static_cast<unsigned __int128>(0)) / 10u;
-    constexpr uint32_t kMaxMod10 = static_cast<uint32_t>((~static_cast<unsigned __int128>(0)) % 10u);
-    bool any_d = false;
-    while (i < len) {
-        if (p[i] < '0' || p[i] > '9') return false;
-        any_d = true;
-        const uint32_t d = static_cast<uint32_t>(p[i++] - '0');
-        if (acc > kMaxDiv10 || (acc == kMaxDiv10 && d > kMaxMod10)) return false;
-        acc = acc * 10u + d;
-        if (i < len && p[i] == '_') {
-            ++i;
-            if (i >= len || p[i] < '0' || p[i] > '9') return false;
-        }
+    if (len - i >= 2u && p[i] == '0' &&
+        (p[i + 1u] == 'x' || p[i + 1u] == 'X' || p[i + 1u] == 'b' || p[i + 1u] == 'B')) {
+        return false;
     }
-    if (!any_d) return false;
-    out.lo = static_cast<uint64_t>(acc);
-    // Tenzza stores UHUGEINT biased by (1ULL << 63) in hi.
-    out.hi = static_cast<int64_t>(static_cast<uint64_t>(acc >> 64u) ^ (1ULL << 63u));
-    return true;
+    const uint32_t start = (p[i] == '+') ? (i + 1u) : i;
+    constexpr unsigned __int128 kU128Max = ~static_cast<unsigned __int128>(0);
+    unsigned __int128 res = 0, dec = 0;
+    uint16_t dec_digs = 0u;
+    auto on_fin = [&]() -> bool {
+        while (dec > 10u) { dec /= 10u; --dec_digs; }
+        if (dec_digs == 1u && dec >= 5u) {
+            if (res == kU128Max) return false;
+            ++res;
+        }
+        out.lo = static_cast<uint64_t>(res);
+        // Tenzza stores UHUGEINT biased by (1ULL << 63) in hi.
+        out.hi = static_cast<int64_t>(static_cast<uint64_t>(res >> 64u) ^ (1ULL << 63u));
+        return true;
+    };
+    auto on_dig = [&](uint8_t d) -> bool {
+        if (res > (kU128Max - static_cast<unsigned __int128>(d)) / 10u) return false;
+        res = res * 10u + static_cast<unsigned __int128>(d);
+        return true;
+    };
+    auto on_dec = [&](uint8_t d) -> bool {
+        if (dec <= (kU128Max - static_cast<unsigned __int128>(d)) / 10u) {
+            ++dec_digs;
+            dec = dec * 10u + static_cast<unsigned __int128>(d);
+        }
+        return true;
+    };
+    auto on_exp = [&](int16_t exp_val) -> bool {
+        int32_t e = static_cast<int32_t>(exp_val);
+        if (e < 0) {
+            if (e < -39) { res = 0; dec = 0; dec_digs = 0u; return on_fin(); }
+            while (e++ < 0) { dec = res % 10u; res /= 10u; }
+            dec_digs = 1u;
+            return on_fin();
+        }
+        while (res != 0u && e-- > 0) {
+            if (res > kU128Max / 10u) return false;
+            res *= 10u;
+        }
+        if (dec == 0u) return on_fin();
+        int32_t de = static_cast<int32_t>(exp_val) - static_cast<int32_t>(dec_digs);
+        unsigned __int128 rem = 0;
+        if (de < 0) {
+            const uint32_t ne = static_cast<uint32_t>(-de);
+            if (ne <= 38u) {
+                const unsigned __int128 pw = Pow10U128R8Dev(ne);
+                rem = dec % pw;
+                dec /= pw;
+            } else {
+                dec = 0;
+            }
+            dec_digs = static_cast<uint16_t>(ne <= 38u ? ne : 0u);
+        } else {
+            while (de-- > 0) {
+                if (dec > kU128Max / 10u) return false;
+                dec *= 10u;
+            }
+            dec_digs = 0u;
+        }
+        if (res > kU128Max - dec) return false;
+        res += dec;
+        dec = rem;
+        return on_fin();
+    };
+    return tenzza::common::text::printf_cast::RunDuckDbIntCastLoop(
+        p, len, start, on_dig, on_dec, on_exp, on_fin);
 }
 
 __device__ __forceinline__ bool ParseTsResStrDev(const uint8_t *p, uint32_t len, uint8_t res_kind,
@@ -772,6 +828,58 @@ __global__ void NumericCastArithExtKernel(uint32_t subop, uint8_t p0, uint8_t p1
     if (l_err) atomicOr(&d_flags[1], l_err);
 }
 
+struct CastExtDictI64Op {
+    uint32_t subop;
+    uint8_t p0;
+    uint8_t p1;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, int64_t &out_v,
+                                               uint8_t &err_m) const {
+        uint8_t sbuf[kDynFsstStackBuf];
+        const uint8_t *ptr = nullptr;
+        uint32_t slen = 0u;
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, kDynFsstStackBuf, ptr, slen)) {
+            err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+            return false;
+        }
+        const bool ok = (subop == kCastOpVarcharToTime) ? ParseTimeStrDev(ptr, slen, out_v)
+                                                        : ParseTsResStrDev(ptr, slen, p1, out_v);
+        if (!ok && p0 == 0u) err_m |= static_cast<uint8_t>(kCastFlagConvErr);
+        return ok;
+    }
+};
+
+struct CastExtDictI128Op {
+    uint32_t subop;
+    uint8_t p0;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, TenzzaI128 &out_v,
+                                               uint8_t &err_m) const {
+        uint8_t sbuf[kDynFsstStackBuf];
+        const uint8_t *ptr = nullptr;
+        uint32_t slen = 0u;
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, kDynFsstStackBuf, ptr, slen)) {
+            err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+            return false;
+        }
+        if (subop == kCastOpCompressStrHugeint) {
+            uint8_t raw[16]{};
+            const uint32_t clen = (slen <= 15u) ? slen : 15u;
+            raw[0] = static_cast<uint8_t>(clen);
+            for (uint32_t k = 0u; k < clen; ++k) raw[15u - k] = ptr[k];
+            uint64_t lo = 0ULL, hi = 0ULL;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                lo |= (static_cast<uint64_t>(raw[k]) << (k << 3u));
+                hi |= (static_cast<uint64_t>(raw[8u + k]) << (k << 3u));
+            }
+            out_v = TenzzaI128{lo, static_cast<int64_t>(hi)};
+            return true;
+        }
+        const bool ok = (subop == kCastOpVarcharToUuid) ? ParseUuidStrDev(ptr, slen, out_v)
+                                                        : ParseUhugeintStrDev(ptr, slen, out_v);
+        if (!ok && p0 == 0u) err_m |= static_cast<uint8_t>(kCastFlagConvErr);
+        return ok;
+    }
+};
+
 inline int32_t EvalCastExtOpsHost(const TenzzaColumnView *inputs, uint32_t num_inputs,
                                   const char *h_params, uint32_t subop, uint8_t sep_is_null,
                                   TenzzaColumnView *dst_out, int32_t device_id) {
@@ -905,12 +1013,31 @@ inline int32_t EvalCastExtOpsHost(const TenzzaColumnView *inputs, uint32_t num_i
         const int32_t out_dt = is_128 ? TENZZA_DTYPE_I128 : TENZZA_DTYPE_I64;
         ResetOutView(dst_out, out_dt);
         std::vector<std::shared_ptr<GpuColEntry>> pinned;
+        std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+        std::shared_ptr<GpuVarcharDictCol> vdict;
         ExtStrInputDev src{};
-        const int32_t rc = ResolveStringInput(inputs[0], src, pinned);
+        const int32_t rc = ResolveStringInput(inputs[0], src, pinned, &vnative, &vdict);
         if (rc != TENZZA_STRING_OK) return rc;
         uint64_t nrows = src.row_count;
         if (has_fv && fr > nrows) nrows = fr;
         if (src.row_count == 0ULL || nrows == 0ULL) return TENZZA_STRING_OK;
+        uint32_t dict_err = 0u;
+        const int32_t drc_dict =
+            is_128 ? TryEvalUnaryFixedOpOnVNativeDict<TenzzaI128>(
+                         src, vnative, vdict, d_fb, nrows, CastExtDictI128Op{subop, p0}, dict_err,
+                         dst_out, device_id)
+                   : TryEvalUnaryFixedOpOnVNativeDict<int64_t>(
+                         src, vnative, vdict, d_fb, nrows, CastExtDictI64Op{subop, p0, p1},
+                         dict_err, dst_out, device_id);
+        if (drc_dict != kDictPushdownFallback) {
+            if (drc_dict != TENZZA_STRING_OK) return drc_dict;
+            if ((dict_err & kCastFlagConvErr) != 0u) {
+                dst_out->has_nulls = 7u;
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            if ((dict_err & kExtFlagUnsup) != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+            return TENZZA_STRING_OK;
+        }
         ScopedDeviceBuf b_data(device_id), b_valid(device_id);
         if (!b_data.Alloc(nrows * (is_128 ? sizeof(TenzzaI128) : sizeof(int64_t))) ||
             !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {

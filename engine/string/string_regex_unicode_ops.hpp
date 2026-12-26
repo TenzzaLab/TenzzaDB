@@ -7,6 +7,9 @@
 #pragma once
 
 #include "string/string_extended_ops_common.hpp"
+#define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
+#include "string/string_dict_transforms.hpp"
+#undef TENZZA_DICT_TRANSFORMS_CORE_ONLY
 #include "runtime/duckdb_semantics.hpp"
 
 namespace tenzza::string::ext {
@@ -673,8 +676,7 @@ inline bool CompileUniRegexHost(const char *pat, uint32_t pat_len, const char *o
         if (ch == 'i') prog_out.ci = 1u;
         else if (ch == 'c') prog_out.ci = 0u;
         else if (ch == 's') prog_out.dot_nl = 1u;
-        else if (ch == 'p') prog_out.dot_nl = 0u;
-        else if (ch == 'm') prog_out.multiline = 1u;
+        else if (ch == 'p' || ch == 'm' || ch == 'n') prog_out.dot_nl = 0u;
         else if (ch == 'g') prog_out.global_rep = 1u;
         else if (ch == 'l') lit_mode = true;
         else return false;
@@ -694,9 +696,10 @@ inline bool CompileUniRegexHost(const char *pat, uint32_t pat_len, const char *o
 // Device PikeVM Execution Engine (Leftmost-First + Capture Slots)
 // ---------------------------------------------------------------------------
 
-struct UniThread {
+template <uint32_t kMaxSlots>
+struct UniThreadT {
     uint8_t pc;
-    int32_t slots[kUniMaxCaptures * 2u];
+    int32_t slots[kMaxSlots];
 };
 
 __device__ __forceinline__ bool EvalAssertDev(uint8_t op, const uint8_t *s, uint32_t pos,
@@ -710,17 +713,18 @@ __device__ __forceinline__ bool EvalAssertDev(uint8_t op, const uint8_t *s, uint
     return (op == kUiWordB) ? (prev_w != next_w) : (prev_w == next_w);
 }
 
+template <uint32_t kMaxSlots>
 __device__ __forceinline__ void AddUniThreadDev(const UniRegexProg &prog, const uint8_t *s,
                                                 uint32_t pos, uint32_t len, uint8_t start_pc,
                                                 const int32_t *base_slots, uint32_t nslots,
-                                                UniThread *list, uint32_t &count,
+                                                UniThreadT<kMaxSlots> *list, uint32_t &count,
                                                 uint64_t visited[2], bool &ovf) {
     // Iterative epsilon-closure DFS (preserves exact leftmost-first priority order).
     uint8_t stk_pc[64];
     int8_t stk_save_slot[64];
     int32_t stk_save_old[64];
     uint32_t sp = 0u;
-    int32_t cur_slots[kUniMaxCaptures * 2u];
+    int32_t cur_slots[kMaxSlots];
     for (uint32_t i = 0u; i < nslots; ++i) cur_slots[i] = base_slots[i];
 
     stk_pc[sp] = start_pc;
@@ -782,20 +786,21 @@ __device__ __forceinline__ void AddUniThreadDev(const UniRegexProg &prog, const 
 }
 
 // Finds leftmost-first match starting at or after `search_from` (or anchored at 0 if full_match).
-__device__ __forceinline__ bool FindUniRegexMatchDev(const UniRegexProg &prog, const uint8_t *s,
-                                                     uint32_t len, uint32_t search_from,
-                                                     bool full_match, int32_t *out_slots,
-                                                     uint32_t nslots, bool &ovf) {
-    UniThread cur[kUniMaxThreads];
-    UniThread nxt[kUniMaxThreads];
+template <uint32_t kMaxSlots = kUniMaxCaptures * 2u>
+__device__ __noinline__ bool FindUniRegexMatchDev(const UniRegexProg &prog, const uint8_t *s,
+                                                  uint32_t len, uint32_t search_from,
+                                                  bool full_match, int32_t *out_slots,
+                                                  uint32_t nslots, bool &ovf) {
+    UniThreadT<kMaxSlots> cur[kUniMaxThreads];
+    UniThreadT<kMaxSlots> nxt[kUniMaxThreads];
     uint32_t cur_n = 0u;
-    int32_t init_slots[kUniMaxCaptures * 2u];
+    int32_t init_slots[kMaxSlots];
     for (uint32_t i = 0u; i < nslots; ++i) init_slots[i] = -1;
 
     bool found = false;
     uint32_t pos = search_from;
     uint64_t vis[2] = {0ULL, 0ULL};
-    AddUniThreadDev(prog, s, pos, len, 0u, init_slots, nslots, cur, cur_n, vis, ovf);
+    AddUniThreadDev<kMaxSlots>(prog, s, pos, len, 0u, init_slots, nslots, cur, cur_n, vis, ovf);
 
     while (true) {
         uint32_t step = 0u;
@@ -826,14 +831,15 @@ __device__ __forceinline__ bool FindUniRegexMatchDev(const UniRegexProg &prog, c
                 ok_ch = MatchUniClassDev(prog.classes[ins.arg], cp, prog.ci);
             }
             if (ok_ch) {
-                AddUniThreadDev(prog, s, pos + step, len, ins.out1, cur[t].slots, nslots,
-                                nxt, nxt_n, nvis, ovf);
+                AddUniThreadDev<kMaxSlots>(prog, s, pos + step, len, ins.out1, cur[t].slots, nslots,
+                                           nxt, nxt_n, nvis, ovf);
             }
         }
         if (at_end) break;
         if (!full_match && !found) {
             // Spawn unanchored start at next codepoint position (lower priority than existing).
-            AddUniThreadDev(prog, s, pos + step, len, 0u, init_slots, nslots, nxt, nxt_n, nvis, ovf);
+            AddUniThreadDev<kMaxSlots>(prog, s, pos + step, len, 0u, init_slots, nslots, nxt, nxt_n,
+                                       nvis, ovf);
         }
         pos += step;
         cur_n = nxt_n;
@@ -940,14 +946,13 @@ __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg 
         }
         return c;
     }
-    const uint32_t nslots = static_cast<uint32_t>(prog.num_groups) * 2u;
-    int32_t slots[kUniMaxCaptures * 2u];
+    int32_t slots[2];
     int64_t count = 0LL;
     if (is_split) {
         // Exact DuckDB StringSplitter::Split semantics (matches string_split.cpp:76-103).
         uint32_t cur = 0u;
         while (cur < len) {
-            if (!FindUniRegexMatchDev(prog, s + cur, len - cur, 0u, false, slots, nslots, ovf) ||
+            if (!FindUniRegexMatchDev<2u>(prog, s + cur, len - cur, 0u, false, slots, 2u, ovf) ||
                 ovf) {
                 break;
             }
@@ -967,7 +972,7 @@ __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg 
     }
     uint32_t search_pos = 0u;
     while (search_pos <= len) {
-        if (!FindUniRegexMatchDev(prog, s, len, search_pos, false, slots, nslots, ovf) || ovf) {
+        if (!FindUniRegexMatchDev<2u>(prog, s, len, search_pos, false, slots, 2u, ovf) || ovf) {
             break;
         }
         const uint32_t me = static_cast<uint32_t>(slots[1]);
@@ -1087,7 +1092,7 @@ __global__ void UniRegexScalarKernel(ExtStrInputDev src, const UniRegexProg *__r
                                      uint32_t *__restrict__ d_flags) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ BlockVNativeSegCache s_src_cache;
-    const UniRegexProg prog = *d_prog;
+    const UniRegexProg &prog = *d_prog;
     const uint32_t tid = threadIdx.x;
     uint32_t l_null = 0u, l_err = 0u;
     const bool cache_src = (src.row_count > 1ULL);
@@ -1116,10 +1121,10 @@ __global__ void UniRegexScalarKernel(ExtStrInputDev src, const UniRegexProg *__r
                     bool ovf = false;
                     vf = 1u;
                     if (prog.op_mode == kUniModeMatches || prog.op_mode == kUniModeFullMatch) {
-                        int32_t slots[kUniMaxCaptures * 2u];
-                        const bool m = FindUniRegexMatchDev(prog, ptr, slen, 0u,
-                                                            prog.op_mode == kUniModeFullMatch,
-                                                            slots, 2u, ovf);
+                        int32_t slots[2];
+                        const bool m = FindUniRegexMatchDev<2u>(prog, ptr, slen, 0u,
+                                                                prog.op_mode == kUniModeFullMatch,
+                                                                slots, 2u, ovf);
                         static_cast<uint8_t *>(dst_out)[row] = m ? 1u : 0u;
                     } else {
                         const bool is_sp = (prog.op_mode == kUniModeSplitRegexLen);
@@ -1149,7 +1154,7 @@ __global__ void UniRegexStrMeasureKernel(ExtStrInputDev src, DynIntInputDev idx_
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
     __shared__ BlockVNativeSegCache s_src_cache;
-    const UniRegexProg prog = *d_prog;
+    const UniRegexProg &prog = *d_prog;
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
     uint32_t l_null = 0u, l_err = 0u;
@@ -1229,7 +1234,7 @@ __global__ void UniRegexReplaceWriteKernel(ExtStrInputDev src,
                                            const uint32_t *__restrict__ d_row_len,
                                            uint64_t row_count, uint8_t *__restrict__ dst_chars) {
     __shared__ BlockVNativeSegCache s_src_cache;
-    const UniRegexProg prog = *d_prog;
+    const UniRegexProg &prog = *d_prog;
     const uint32_t tid = threadIdx.x;
     const bool cache_src = (src.row_count > 1ULL);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -1252,6 +1257,83 @@ __global__ void UniRegexReplaceWriteKernel(ExtStrInputDev src,
         }
     }
 }
+
+__device__ __noinline__ bool EvalUniRegexDictBoolSlowDev(const UniRegexProg *d_prog,
+                                                         const ExtStrRowRawOrFsst &sp,
+                                                         uint8_t &out_v, uint8_t &err_m) {
+    uint8_t sbuf[kFsstStackBufBytes];
+    const uint8_t *ptr = nullptr;
+    uint32_t slen = 0u;
+    if (!DecodeRawOrFsstToBufDev(sp, sbuf, kFsstStackBufBytes, ptr, slen)) {
+        err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+        return false;
+    }
+    const UniRegexProg &prog = *d_prog;
+    bool ovf = false;
+    int32_t slots[2];
+    const bool m = FindUniRegexMatchDev<2u>(prog, ptr, slen, 0u,
+                                            prog.op_mode == kUniModeFullMatch, slots, 2u, ovf);
+    if (ovf) err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+    out_v = m ? 1u : 0u;
+    return true;
+}
+
+__device__ __noinline__ bool EvalUniRegexDictI64SlowDev(const UniRegexProg *d_prog,
+                                                        const ExtStrRowRawOrFsst &sp,
+                                                        int64_t &out_v, uint8_t &err_m) {
+    uint8_t sbuf[kFsstStackBufBytes];
+    const uint8_t *ptr = nullptr;
+    uint32_t slen = 0u;
+    if (!DecodeRawOrFsstToBufDev(sp, sbuf, kFsstStackBufBytes, ptr, slen)) {
+        err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+        return false;
+    }
+    const UniRegexProg &prog = *d_prog;
+    bool ovf = false;
+    out_v = CountExtractAllOrSplitDev(prog, ptr, slen, prog.op_mode == kUniModeSplitRegexLen, ovf);
+    if (ovf) err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+    return true;
+}
+
+struct UniRegexDictBoolOp {
+    const UniRegexProg *d_prog;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, uint8_t &out_v,
+                                               uint8_t &err_m) const {
+        uint8_t sbuf[512];
+        const uint8_t *ptr = nullptr;
+        uint32_t slen = 0u;
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, 512u, ptr, slen)) {
+            return EvalUniRegexDictBoolSlowDev(d_prog, sp, out_v, err_m);
+        }
+        const UniRegexProg &prog = *d_prog;
+        bool ovf = false;
+        int32_t slots[2];
+        const bool m = FindUniRegexMatchDev<2u>(prog, ptr, slen, 0u,
+                                                prog.op_mode == kUniModeFullMatch, slots, 2u, ovf);
+        if (ovf) err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+        out_v = m ? 1u : 0u;
+        return true;
+    }
+};
+
+struct UniRegexDictI64Op {
+    const UniRegexProg *d_prog;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, int64_t &out_v,
+                                               uint8_t &err_m) const {
+        uint8_t sbuf[512];
+        const uint8_t *ptr = nullptr;
+        uint32_t slen = 0u;
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, 512u, ptr, slen)) {
+            return EvalUniRegexDictI64SlowDev(d_prog, sp, out_v, err_m);
+        }
+        const UniRegexProg &prog = *d_prog;
+        bool ovf = false;
+        out_v = CountExtractAllOrSplitDev(prog, ptr, slen, prog.op_mode == kUniModeSplitRegexLen,
+                                          ovf);
+        if (ovf) err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+        return true;
+    }
+};
 
 // Payload format in h_sep_or_null (total length `sep_len`):
 //   byte 0: op_mode (UniOpMode)
@@ -1293,8 +1375,10 @@ inline int32_t EvalUnicodeRegexOpsHost(const TenzzaColumnView *inputs, uint32_t 
     if (drc != TENZZA_STRING_OK) return drc;
 
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
+    std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+    std::shared_ptr<GpuVarcharDictCol> vdict;
     ExtStrInputDev src{};
-    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned);
+    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned, &vnative, &vdict);
     if (s_rc != TENZZA_STRING_OK) return s_rc;
     uint64_t nrows = src.row_count;
     bool any_zero = (src.row_count == 0ULL);
@@ -1307,11 +1391,6 @@ inline int32_t EvalUnicodeRegexOpsHost(const TenzzaColumnView *inputs, uint32_t 
         if (op_in != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
         if (has_fv && fr > nrows) nrows = fr;
         if (any_zero || nrows == 0ULL) return TENZZA_STRING_OK;
-        const size_t esz = (out_dt == TENZZA_DTYPE_I64) ? sizeof(int64_t) : sizeof(uint8_t);
-        ScopedDeviceBuf b_data(device_id), b_valid(device_id);
-        if (!b_data.Alloc(nrows * esz) || !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
-            return TENZZA_STRING_ERR_DEVICE_ALLOC;
-        }
         const size_t need = AlignUp(sizeof(DynStringMeasureMeta)) + AlignUp(sizeof(UniRegexProg));
         DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
@@ -1327,6 +1406,26 @@ inline int32_t EvalUnicodeRegexOpsHost(const TenzzaColumnView *inputs, uint32_t 
         if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
             HipFail(hipMemcpyAsync(d_prog, &prog, sizeof(prog), hipMemcpyHostToDevice, stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        uint32_t dict_err = 0u;
+        const int32_t drc_dict =
+            (out_dt == TENZZA_DTYPE_BOOL)
+                ? TryEvalUnaryFixedOpOnVNativeDict<uint8_t>(
+                      src, vnative, vdict, d_fb, nrows, UniRegexDictBoolOp{d_prog}, dict_err,
+                      dst_out, device_id, stream)
+                : TryEvalUnaryFixedOpOnVNativeDict<int64_t>(
+                      src, vnative, vdict, d_fb, nrows, UniRegexDictI64Op{d_prog}, dict_err,
+                      dst_out, device_id, stream);
+        if (drc_dict != kDictPushdownFallback) {
+            guard.dirty = false;
+            if (drc_dict != TENZZA_STRING_OK) return drc_dict;
+            if ((dict_err & kExtFlagUnsup) != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+            return TENZZA_STRING_OK;
+        }
+        const size_t esz = (out_dt == TENZZA_DTYPE_I64) ? sizeof(int64_t) : sizeof(uint8_t);
+        ScopedDeviceBuf b_data(device_id), b_valid(device_id);
+        if (!b_data.Alloc(nrows * esz) || !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }
         const uint32_t grid = GridBlocksFor(nrows);
         if (src.kind == kInVNativeFsst) {

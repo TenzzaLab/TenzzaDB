@@ -4,6 +4,9 @@
 #pragma once
 
 #include "string/string_extended_ops_common.hpp"
+#define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
+#include "string/string_dict_transforms.hpp"
+#undef TENZZA_DICT_TRANSFORMS_CORE_ONLY
 #include "string/unicode_strip_accents_lut.hpp"
 #include "runtime/duckdb_semantics.hpp"
 
@@ -589,17 +592,16 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
     bool has_md = false;
     int32_t tz_off_sec = 0;
     uint32_t pos = 0u;
+    while (pos < len && IsAsciiSpaceDev(p[pos])) ++pos;
 
-    // DuckDB 1.3.0 StrpTimeFormat::Parse checks leading-ws-trimmed 'infinity', '-infinity', 'epoch'
-    // before format-token matching; strptime returns special value while try_strptime's
-    // TryToTimestamp ignores is_special and returns default {1900,1,1,0,0,0}.
+    // DuckDB 1.3.0 StrpTimeFormat::Parse skips leading ASCII whitespace unconditionally, then
+    // checks 'infinity', '-infinity', 'epoch' before format-token matching; strptime returns
+    // special value while try_strptime's TryToTimestamp returns default {1900,1,1,0,0,0}.
     {
-        uint32_t sp = 0u;
-        while (sp < len && IsAsciiSpaceDev(p[sp])) ++sp;
         int32_t special_kind = 0; // 1=inf, 2=-inf, 3=epoch
-        if (MatchCiWordExactDev(p, sp, len, "infinity", 8u)) special_kind = 1;
-        else if (MatchCiWordExactDev(p, sp, len, "-infinity", 9u)) special_kind = 2;
-        else if (MatchCiWordExactDev(p, sp, len, "epoch", 5u)) special_kind = 3;
+        if (MatchCiWordExactDev(p, pos, len, "infinity", 8u)) special_kind = 1;
+        else if (MatchCiWordExactDev(p, pos, len, "-infinity", 9u)) special_kind = 2;
+        else if (MatchCiWordExactDev(p, pos, len, "epoch", 5u)) special_kind = 3;
         if (special_kind != 0) {
             if (prog.try_mode != 0u) {
                 const int64_t d1900 = CivilToDaysStrpDev(1900, 1, 1);
@@ -835,8 +837,7 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
     }
     int64_t days = 0LL;
     if (!has_md && doy_val > 0) {
-        const int32_t max_doy = IsLeapYearStrpDev(year) ? 366 : 365;
-        if (doy_val > max_doy) return false;
+        // DuckDB 1.3.0 allows %j == 366 even in non-leap years (rolls over to next Jan 1).
         days = CivilToDaysStrpDev(year, 1, 1) + static_cast<int64_t>(doy_val - 1);
     } else {
         if (day > DaysInMonthStrpDev(year, month)) return false;
@@ -860,6 +861,23 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
     }
     return true;
 }
+
+struct StrptimeDictOp {
+    StrpProg prog;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, int64_t &out_v,
+                                               uint8_t &err_m) const {
+        uint8_t sbuf[kDynFsstStackBuf];
+        const uint8_t *ptr = nullptr;
+        uint32_t slen = 0u;
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, kDynFsstStackBuf, ptr, slen)) {
+            err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+            return false;
+        }
+        if (ParseStrptimeRowDev(prog, ptr, slen, out_v)) return true;
+        if (prog.try_mode == 0u) err_m |= static_cast<uint8_t>(kDynFlagRangeErr);
+        return false;
+    }
+};
 
 template <bool SrcFsst>
 __global__ void StrptimeKernel(ExtStrInputDev src, StrpProg prog,
@@ -1004,8 +1022,10 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
     }
 
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
+    std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+    std::shared_ptr<GpuVarcharDictCol> vdict;
     ExtStrInputDev src{};
-    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned);
+    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned, &vnative, &vdict);
     if (s_rc != TENZZA_STRING_OK) return s_rc;
     uint64_t nrows = src.row_count;
     if (has_fv && fr > nrows) nrows = fr;
@@ -1021,6 +1041,18 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
             return TENZZA_STRING_ERR_UNSUPPORTED_OP;
         }
         if (src.row_count == 0ULL || nrows == 0ULL) return TENZZA_STRING_OK;
+        uint32_t dict_err = 0u;
+        const int32_t drc_dict = TryEvalUnaryFixedOpOnVNativeDict<int64_t>(
+            src, vnative, vdict, d_fb, nrows, StrptimeDictOp{prog}, dict_err, dst_out, device_id);
+        if (drc_dict != kDictPushdownFallback) {
+            if (drc_dict != TENZZA_STRING_OK) return drc_dict;
+            if ((dict_err & kDynFlagRangeErr) != 0u) {
+                dst_out->has_nulls = 3u;
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            if ((dict_err & kExtFlagUnsup) != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+            return TENZZA_STRING_OK;
+        }
         ScopedDeviceBuf b_data(device_id), b_valid(device_id);
         if (!b_data.Alloc(nrows * sizeof(int64_t)) ||
             !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {

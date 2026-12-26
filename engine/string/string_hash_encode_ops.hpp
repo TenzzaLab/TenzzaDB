@@ -7,6 +7,9 @@
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "string/string_extended_ops_common.hpp"
+#define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
+#include "string/string_dict_transforms.hpp"
+#undef TENZZA_DICT_TRANSFORMS_CORE_ONLY
 
 namespace tenzza::string::ext {
 namespace r7_hash_enc {
@@ -400,6 +403,49 @@ __global__ void Sha256WriteKernel(ExtStrInputDev src, const uint32_t *__restrict
         }
     }
 }
+
+struct Md5NumDictI128Op {
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, TenzzaI128 &out_v,
+                                               uint8_t & /*err_m*/) const {
+        Md5NumDev md5{};
+        md5.Init();
+        if (!sp.is_fsst) {
+            for (uint32_t i = 0u; i < sp.len; ++i) md5.UpdateByte(sp.ptr[i]);
+        } else {
+            ExtFsstCursor cur{};
+            uint8_t b = 0u;
+            while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+                md5.UpdateByte(b);
+            }
+        }
+        uint64_t lo_le = 0ULL, hi_le = 0ULL;
+        md5.Finish(lo_le, hi_le);
+        out_v = TenzzaI128{lo_le, static_cast<int64_t>(hi_le ^ (1ULL << 63u))};
+        return true;
+    }
+};
+
+struct Md5NumDictU64Op {
+    uint32_t submode;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, uint64_t &out_v,
+                                               uint8_t & /*err_m*/) const {
+        Md5NumDev md5{};
+        md5.Init();
+        if (!sp.is_fsst) {
+            for (uint32_t i = 0u; i < sp.len; ++i) md5.UpdateByte(sp.ptr[i]);
+        } else {
+            ExtFsstCursor cur{};
+            uint8_t b = 0u;
+            while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+                md5.UpdateByte(b);
+            }
+        }
+        uint64_t lo_le = 0ULL, hi_le = 0ULL;
+        md5.Finish(lo_le, hi_le);
+        out_v = (submode == 1u) ? hi_le : lo_le;
+        return true;
+    }
+};
 
 __global__ void Md5NumberKernel(ExtStrInputDev src, uint32_t submode,
                                 const uint64_t *__restrict__ d_filter_bits, uint64_t row_count,
@@ -1178,8 +1224,10 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
 
     // 3. String/Blob input ops: SHA256, MD5_NUMBER, HEX/UNHEX/BASE64/FROM_BASE64/URL/DECODE
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
+    std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+    std::shared_ptr<GpuVarcharDictCol> vdict;
     ExtStrInputDev src{};
-    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned);
+    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned, &vnative, &vdict);
     if (s_rc != TENZZA_STRING_OK) return s_rc;
     uint64_t nrows = src.row_count;
     if (has_fv && fr > nrows) nrows = fr;
@@ -1194,6 +1242,16 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
     if (mode == TENZZA_STR_DYN_MD5_NUMBER) {
         const int32_t out_dt = (sep_len == 0u) ? TENZZA_DTYPE_I128 : TENZZA_DTYPE_U64;
         ResetOutView(dst_out, out_dt);
+        uint32_t dict_err = 0u;
+        const int32_t drc_dict =
+            (sep_len == 0u)
+                ? TryEvalUnaryFixedOpOnVNativeDict<TenzzaI128>(
+                      src, vnative, vdict, d_fb, nrows, Md5NumDictI128Op{}, dict_err, dst_out,
+                      device_id)
+                : TryEvalUnaryFixedOpOnVNativeDict<uint64_t>(
+                      src, vnative, vdict, d_fb, nrows, Md5NumDictU64Op{sep_len}, dict_err,
+                      dst_out, device_id);
+        if (drc_dict != kDictPushdownFallback) return drc_dict;
         const size_t esz = (sep_len == 0u) ? sizeof(TenzzaI128) : sizeof(uint64_t);
         ScopedDeviceBuf b_data(device_id), b_valid(device_id);
         if (!b_data.Alloc(nrows * esz) || !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {

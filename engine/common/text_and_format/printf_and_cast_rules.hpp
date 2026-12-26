@@ -312,6 +312,21 @@ struct BigUInt {
         while (n > 0u && w[n - 1u] == 0u) --n;
     }
 
+    TENZZA_HD TENZZA_FORCEINLINE void AddSmall(uint32_t a) {
+        uint64_t c = static_cast<uint64_t>(a);
+        for (uint32_t i = 0u; i < n && c != 0ULL; ++i) {
+            const uint64_t s = static_cast<uint64_t>(w[i]) + c;
+            w[i] = static_cast<uint32_t>(s & 0xFFFFFFFFULL);
+            c = s >> 32u;
+        }
+        if (c != 0ULL && n < 40u) w[n++] = static_cast<uint32_t>(c);
+    }
+
+    TENZZA_HD TENZZA_FORCEINLINE int32_t BitLen() const {
+        if (n == 0u) return 0;
+        return static_cast<int32_t>((n - 1u) * 32u) + (64 - Clz64(static_cast<uint64_t>(w[n - 1u])));
+    }
+
     TENZZA_HD TENZZA_FORCEINLINE uint32_t DivDigit(const BigUInt &den) {
         uint32_t q = 0u;
         while (Cmp(*this, den) >= 0) {
@@ -1021,468 +1036,464 @@ TENZZA_HD TENZZA_FORCEINLINE bool MatchCiLiteral(const uint8_t *s, uint32_t len,
 
 // Exact DuckDB 1.3.0 TryCastStringBool(data, len, result, strict=false): no whitespace trimming.
 TENZZA_HD TENZZA_FORCEINLINE bool ParseBoolDuckDB(const uint8_t *s, uint32_t len, uint64_t &out) {
-    switch (len) {
-    case 1u: {
+    if (len == 1u) {
         const uint8_t c = AsciiLower(s[0]);
-        if (c == 't' || c == 'y' || c == '1') {
-            out = 1ULL;
-            return true;
-        }
-        if (c == 'f' || c == 'n' || c == '0') {
-            out = 0ULL;
-            return true;
-        }
-        return false;
-    }
-    case 2u:
-        if (AsciiLower(s[0]) == 'n' && AsciiLower(s[1]) == 'o') {
-            out = 0ULL;
-            return true;
-        }
-        return false;
-    case 3u:
-        if (AsciiLower(s[0]) == 'y' && AsciiLower(s[1]) == 'e' && AsciiLower(s[2]) == 's') {
-            out = 1ULL;
-            return true;
-        }
-        return false;
-    case 4u:
-        if (MatchCiLiteral(s, len, 0u, "true", 4u)) {
-            out = 1ULL;
-            return true;
-        }
-        return false;
-    case 5u:
-        if (MatchCiLiteral(s, len, 0u, "false", 5u)) {
-            out = 0ULL;
-            return true;
-        }
-        return false;
-    default:
-        return false;
-    }
-}
-
-struct ParsedDecNumber {
-    bool neg;
-    uint8_t digs[40];
-    uint32_t ndig;
-    bool has_extra_nonzero;
-    int64_t int_pos; // value = 0.(digs[0..ndig-1]) * 10^int_pos
-};
-
-TENZZA_HD TENZZA_FORCEINLINE bool ParseDecStream(const uint8_t *s, uint32_t len,
-                                                 ParsedDecNumber &out) {
-    out.neg = false;
-    out.ndig = 0u;
-    out.has_extra_nonzero = false;
-    out.int_pos = 0LL;
-
-    uint32_t p = 0u;
-    while (p < len && IsAsciiSpace(s[p])) ++p;
-    uint32_t end = len;
-    while (end > p && IsAsciiSpace(s[end - 1u])) --end;
-    if (p >= end) return false;
-
-    if (s[p] == static_cast<uint8_t>('-')) {
-        out.neg = true;
-        ++p;
-    } else if (s[p] == static_cast<uint8_t>('+')) {
-        ++p;
-    }
-    if (p >= end) return false;
-
-    bool seen_digit = false;
-    bool seen_dot = false;
-    bool prev_underscore = false;
-    bool prev_digit = false;
-    int64_t int_digits = 0LL;
-    int64_t leading_frac_zeros = 0LL;
-
-    while (p < end) {
-        const uint8_t c = s[p];
-        if (IsAsciiDigit(c)) {
-            const uint8_t d = static_cast<uint8_t>(c - static_cast<uint8_t>('0'));
-            seen_digit = true;
-            prev_underscore = false;
-            prev_digit = true;
-            if (!seen_dot) {
-                if (out.ndig > 0u || d != 0u) {
-                    ++int_digits;
-                    if (out.ndig < 40u) {
-                        out.digs[out.ndig++] = d;
-                    } else if (d != 0u) {
-                        out.has_extra_nonzero = true;
-                    }
-                }
-            } else {
-                if (out.ndig == 0u && d == 0u) {
-                    ++leading_frac_zeros;
-                } else {
-                    if (out.ndig < 40u) {
-                        out.digs[out.ndig++] = d;
-                    } else if (d != 0u) {
-                        out.has_extra_nonzero = true;
-                    }
-                }
-            }
-            ++p;
-        } else if (c == static_cast<uint8_t>('_')) {
-            if (!prev_digit || prev_underscore) return false;
-            prev_underscore = true;
-            prev_digit = false;
-            ++p;
-        } else if (c == static_cast<uint8_t>('.')) {
-            if (seen_dot || prev_underscore) return false;
-            seen_dot = true;
-            prev_digit = false;
-            ++p;
-        } else if (c == static_cast<uint8_t>('e') || c == static_cast<uint8_t>('E')) {
-            if (!seen_digit || prev_underscore) return false;
-            ++p;
-            break;
-        } else {
-            return false;
-        }
-    }
-    if (!seen_digit || prev_underscore) return false;
-
-    int64_t exp_val = 0LL;
-    if (p < end) {
-        bool exp_neg = false;
-        if (s[p] == static_cast<uint8_t>('-')) {
-            exp_neg = true;
-            ++p;
-        } else if (s[p] == static_cast<uint8_t>('+')) {
-            ++p;
-        }
-        if (p >= end || !IsAsciiDigit(s[p])) return false;
-        while (p < end && IsAsciiDigit(s[p])) {
-            const int64_t d = static_cast<int64_t>(s[p] - static_cast<uint8_t>('0'));
-            if (exp_val < 1000000LL) exp_val = exp_val * 10LL + d;
-            ++p;
-        }
-        if (p != end) return false;
-        if (exp_neg) exp_val = -exp_val;
-    } else if (s[end - 1u] == static_cast<uint8_t>('e') ||
-               s[end - 1u] == static_cast<uint8_t>('E')) {
-        return false;
-    }
-
-    if (out.ndig == 0u) {
-        out.int_pos = 0LL;
-        return true;
-    }
-    out.int_pos = ((int_digits > 0LL) ? int_digits : -leading_frac_zeros) + exp_val;
-    return true;
+        if (c == 't' || c == 'y' || c == '1') { out = 1ULL; return true; }
+        if (c == 'f' || c == 'n' || c == '0') { out = 0ULL; return true; }
+    } else if (len == 2u && MatchCiLiteral(s, len, 0u, "no", 2u)) { out = 0ULL; return true; }
+    else if (len == 3u && MatchCiLiteral(s, len, 0u, "yes", 3u)) { out = 1ULL; return true; }
+    else if (len == 4u && MatchCiLiteral(s, len, 0u, "true", 4u)) { out = 1ULL; return true; }
+    else if (len == 5u && MatchCiLiteral(s, len, 0u, "false", 5u)) { out = 0ULL; return true; }
+    return false;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE bool IsSignedIntCastDType(uint8_t dt) {
-    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 ||
-           dt == TENZZA_DTYPE_I64;
+    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64;
 }
-
 TENZZA_HD TENZZA_FORCEINLINE int64_t CastSignedMinFor(uint8_t dt) {
-    if (dt == TENZZA_DTYPE_I8) return INT8_MIN;
-    if (dt == TENZZA_DTYPE_I16) return INT16_MIN;
-    if (dt == TENZZA_DTYPE_I32) return INT32_MIN;
-    return INT64_MIN;
+    return (dt == TENZZA_DTYPE_I8) ? INT8_MIN : ((dt == TENZZA_DTYPE_I16) ? INT16_MIN : ((dt == TENZZA_DTYPE_I32) ? INT32_MIN : INT64_MIN));
 }
-
 TENZZA_HD TENZZA_FORCEINLINE int64_t CastSignedMaxFor(uint8_t dt) {
-    if (dt == TENZZA_DTYPE_I8) return INT8_MAX;
-    if (dt == TENZZA_DTYPE_I16) return INT16_MAX;
-    if (dt == TENZZA_DTYPE_I32) return INT32_MAX;
-    return INT64_MAX;
+    return (dt == TENZZA_DTYPE_I8) ? INT8_MAX : ((dt == TENZZA_DTYPE_I16) ? INT16_MAX : ((dt == TENZZA_DTYPE_I32) ? INT32_MAX : INT64_MAX));
 }
-
 TENZZA_HD TENZZA_FORCEINLINE uint64_t CastUnsignedMaxFor(uint8_t dt) {
-    if (dt == TENZZA_DTYPE_U8) return UINT8_MAX;
-    if (dt == TENZZA_DTYPE_U16) return UINT16_MAX;
-    if (dt == TENZZA_DTYPE_U32) return UINT32_MAX;
-    return UINT64_MAX;
+    return (dt == TENZZA_DTYPE_U8) ? UINT8_MAX : ((dt == TENZZA_DTYPE_U16) ? UINT16_MAX : ((dt == TENZZA_DTYPE_U32) ? UINT32_MAX : UINT64_MAX));
 }
 
-TENZZA_HD TENZZA_FORCEINLINE bool ParseDecimal64DuckDB(const uint8_t *s, uint32_t len,
-                                                       int32_t width, int32_t scale,
-                                                       uint8_t dst_dt, uint64_t &out) {
-    ParsedDecNumber num{};
-    if (!ParseDecStream(s, len, num)) return false;
-    if (num.ndig == 0u) {
-        out = 0ULL;
-        return true;
-    }
-    const int64_t keep = num.int_pos + static_cast<int64_t>(scale);
-    if (keep < 0LL) {
-        out = 0ULL;
-        return true;
-    }
-    if (keep > static_cast<int64_t>(width) + 1LL) return false;
-
-    uint64_t acc = 0ULL;
-    const uint32_t ku = static_cast<uint32_t>(keep);
-    for (uint32_t i = 0u; i < ku; ++i) {
-        const uint8_t d = (i < num.ndig) ? num.digs[i] : 0u;
-        if (acc > (UINT64_MAX - d) / 10ULL) return false;
-        acc = acc * 10ULL + static_cast<uint64_t>(d);
-    }
-    const uint8_t next_d = (ku < num.ndig) ? num.digs[ku] : 0u;
-    if (next_d >= 5u) {
-        if (acc == UINT64_MAX) return false;
-        ++acc;
-    }
-    const uint64_t max_lim = tenzza::common::semantics::Pow10U64(static_cast<uint32_t>(width));
-    if (acc >= max_lim) return false;
-
-    const int64_t sval = num.neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
-    if (sval < CastSignedMinFor(dst_dt) || sval > CastSignedMaxFor(dst_dt)) {
-        return false;
-    }
-    out = static_cast<uint64_t>(sval);
-    return true;
-}
-
-TENZZA_HD TENZZA_FORCEINLINE bool ParseIntDuckDB(const uint8_t *s, uint32_t len, uint8_t dst_dt,
-                                                 uint64_t &out) {
-    uint32_t p = 0u;
-    while (p < len && IsAsciiSpace(s[p])) ++p;
-    uint32_t end = len;
-    while (end > p && IsAsciiSpace(s[end - 1u])) --end;
-    if (p >= end) return false;
-
-    const bool is_signed = IsSignedIntCastDType(dst_dt);
-    const uint64_t umax = CastUnsignedMaxFor(dst_dt);
-    const int64_t smin = CastSignedMinFor(dst_dt);
-    const int64_t smax = CastSignedMaxFor(dst_dt);
-    const uint64_t smin_mag = static_cast<uint64_t>(-(smin + 1LL)) + 1ULL;
-
-    bool neg = false;
-    if (s[p] == static_cast<uint8_t>('-')) {
-        neg = true;
-        ++p;
-    } else if (s[p] == static_cast<uint8_t>('+')) {
-        ++p;
-    }
-    if (p >= end) return false;
-
-    if (!neg && (end - p) >= 3u && s[p] == static_cast<uint8_t>('0') &&
-        (s[p + 1u] == static_cast<uint8_t>('x') || s[p + 1u] == static_cast<uint8_t>('X') ||
-         s[p + 1u] == static_cast<uint8_t>('b') || s[p + 1u] == static_cast<uint8_t>('B'))) {
-        const bool is_hex =
-            (s[p + 1u] == static_cast<uint8_t>('x') || s[p + 1u] == static_cast<uint8_t>('X'));
-        const uint64_t base = is_hex ? 16ULL : 2ULL;
-        const uint64_t lim = is_signed ? static_cast<uint64_t>(smax) : umax;
-        p += 2u;
-        uint64_t acc = 0ULL;
-        bool seen = false;
-        bool prev_us = false;
-        for (; p < end; ++p) {
-            const uint8_t c = s[p];
-            if (c == static_cast<uint8_t>('_')) {
-                if (!seen || prev_us) return false;
-                prev_us = true;
-                continue;
-            }
-            uint64_t d = 0ULL;
-            if (IsAsciiDigit(c)) {
-                d = static_cast<uint64_t>(c - static_cast<uint8_t>('0'));
-            } else if (is_hex && AsciiLower(c) >= 'a' && AsciiLower(c) <= 'f') {
-                d = 10ULL + static_cast<uint64_t>(AsciiLower(c) - static_cast<uint8_t>('a'));
-            } else {
-                return false;
-            }
-            if (d >= base || acc > (lim - d) / base) return false;
-            acc = acc * base + d;
-            seen = true;
-            prev_us = false;
-        }
-        if (!seen || prev_us) return false;
-        out = acc;
-        return true;
-    }
-
-    uint32_t q = p;
-    uint64_t acc = 0ULL;
-    bool seen = false;
-    bool prev_us = false;
-    bool hit_dec_or_exp = false;
-    const uint64_t lim = is_signed ? (neg ? smin_mag : static_cast<uint64_t>(smax)) : umax;
-    for (; q < end; ++q) {
-        const uint8_t c = s[q];
-        if (IsAsciiDigit(c)) {
-            const uint64_t d = static_cast<uint64_t>(c - static_cast<uint8_t>('0'));
-            if (acc > (lim - d) / 10ULL) {
-                hit_dec_or_exp = true;
-                break;
-            }
-            acc = acc * 10ULL + d;
-            seen = true;
-            prev_us = false;
-        } else if (c == static_cast<uint8_t>('_')) {
-            if (!seen || prev_us) return false;
-            prev_us = true;
-        } else if (c == static_cast<uint8_t>('.') || c == static_cast<uint8_t>('e') ||
-                   c == static_cast<uint8_t>('E')) {
-            hit_dec_or_exp = true;
+// Exact DuckDB 1.3.0 IntegerCastLoop<int16_t> for scientific exponent [-32768, 32767].
+TENZZA_HD TENZZA_FORCEINLINE bool ParseExpI16DuckDB(const uint8_t *s, uint32_t len, uint32_t pos, int16_t &exp_out) {
+    if (pos >= len) return false;
+    const bool neg = (s[pos] == static_cast<uint8_t>('-'));
+    const uint32_t start = (neg || s[pos] == static_cast<uint8_t>('+')) ? (pos + 1u) : pos;
+    uint32_t p = start;
+    int16_t res = 0;
+    while (p < len) {
+        if (IsAsciiDigit(s[p])) {
+            const int16_t d = static_cast<int16_t>(s[p++] - static_cast<uint8_t>('0'));
+            if (neg) { if (res < (INT16_MIN + d) / 10) return false; res = static_cast<int16_t>(res * 10 - d); }
+            else { if (res > (INT16_MAX - d) / 10) return false; res = static_cast<int16_t>(res * 10 + d); }
+            if (p < len && s[p] == static_cast<uint8_t>('_')) { ++p; if (p >= len || !IsAsciiDigit(s[p])) return false; }
+        } else if (IsAsciiSpace(s[p])) {
+            while (++p < len) { if (!IsAsciiSpace(s[p])) return false; }
             break;
-        } else {
+        } else { return false; }
+    }
+    exp_out = res;
+    return p > start;
+}
+
+// Shared DuckDB 1.3.0 IntegerCastLoop skeleton (integer/decimal/exponent/underscore/space rules).
+template <typename OnDigit, typename OnDec, typename OnExp, typename OnFin>
+TENZZA_HD TENZZA_FORCEINLINE bool RunDuckDbIntCastLoop(const uint8_t *s, uint32_t len, uint32_t start,
+                                                       OnDigit on_dig, OnDec on_dec, OnExp on_exp, OnFin on_fin) {
+    uint32_t pos = start;
+    while (pos < len) {
+        if (!IsAsciiDigit(s[pos])) {
+            if (s[pos] == static_cast<uint8_t>('.')) {
+                const bool before = (pos > start); ++pos; const uint32_t sd = pos;
+                while (pos < len && IsAsciiDigit(s[pos])) {
+                    if (!on_dec(static_cast<uint8_t>(s[pos++] - static_cast<uint8_t>('0')))) return false;
+                    if (pos < len && s[pos] == static_cast<uint8_t>('_')) { ++pos; if (pos >= len || !IsAsciiDigit(s[pos])) return false; }
+                }
+                if (!(before || pos > sd)) return false;
+                if (pos >= len) break;
+            }
+            if (IsAsciiSpace(s[pos])) { while (++pos < len) { if (!IsAsciiSpace(s[pos])) return false; } break; }
+            if ((s[pos] == static_cast<uint8_t>('e') || s[pos] == static_cast<uint8_t>('E')) && pos > start) {
+                int16_t exp16 = 0;
+                return ParseExpI16DuckDB(s, len, pos + 1u, exp16) && on_exp(exp16);
+            }
             return false;
         }
+        if (!on_dig(static_cast<uint8_t>(s[pos++] - static_cast<uint8_t>('0')))) return false;
+        if (pos < len && s[pos] == static_cast<uint8_t>('_')) { ++pos; if (pos >= len || !IsAsciiDigit(s[pos])) return false; }
     }
-
-    if (!hit_dec_or_exp) {
-        if (!seen || prev_us) return false;
-        if (!is_signed) {
-            if (neg && acc != 0ULL) return false;
-            out = acc;
-            return true;
-        }
-        if (neg) {
-            out = (acc == smin_mag) ? static_cast<uint64_t>(smin)
-                                    : static_cast<uint64_t>(-static_cast<int64_t>(acc));
-        } else {
-            out = acc;
-        }
-        return true;
-    }
-
-    ParsedDecNumber num{};
-    if (!ParseDecStream(s, len, num)) return false;
-    if (!is_signed && num.neg) return false;
-    if (num.ndig == 0u || num.int_pos < 0LL) {
-        out = 0ULL;
-        return true;
-    }
-    if (num.int_pos > 20LL) return false;
-    uint64_t mag = 0ULL;
-    const uint32_t ku = static_cast<uint32_t>(num.int_pos);
-    for (uint32_t i = 0u; i < ku; ++i) {
-        const uint8_t d = (i < num.ndig) ? num.digs[i] : 0u;
-        if (mag > (lim - d) / 10ULL) return false;
-        mag = mag * 10ULL + static_cast<uint64_t>(d);
-    }
-    const uint8_t next_d = (ku < num.ndig) ? num.digs[ku] : 0u;
-    if (next_d >= 5u) {
-        if (mag >= lim) return false;
-        ++mag;
-    }
-    if (!is_signed) {
-        if (num.neg && mag != 0ULL) return false;
-        out = mag;
-        return true;
-    }
-    if (num.neg) {
-        out = (mag == smin_mag) ? static_cast<uint64_t>(smin)
-                                : static_cast<uint64_t>(-static_cast<int64_t>(mag));
-    } else {
-        out = mag;
-    }
-    return true;
+    return on_fin() && (pos > start);
 }
 
-TENZZA_HD TENZZA_FORCEINLINE bool ParseFloatDuckDB(const uint8_t *s, uint32_t len, bool is_f32,
-                                                   uint64_t &out) {
+template <typename StoreT, bool IsSignedStore>
+TENZZA_HD TENZZA_FORCEINLINE bool ParseIntDecCore(const uint8_t *s, uint32_t len, uint32_t p, bool neg,
+                                                  bool is_signed, int64_t smin, int64_t smax, uint64_t umax,
+                                                  uint64_t &out) {
+    const uint32_t start = (neg || s[p] == static_cast<uint8_t>('+')) ? (p + 1u) : p;
+    StoreT res = 0, dec = 0;
+    uint16_t dec_digs = 0u;
+    constexpr StoreT kMaxStore = IsSignedStore ? static_cast<StoreT>(INT64_MAX) : static_cast<StoreT>(UINT64_MAX);
+    auto on_fin = [&]() -> bool {
+        if constexpr (IsSignedStore) {
+            if (is_signed) { if (res < smin || res > smax) return false; }
+            else if (res < 0 || static_cast<uint64_t>(res) > umax) return false;
+        }
+        while (dec > static_cast<StoreT>(10)) { dec = static_cast<StoreT>(dec / static_cast<StoreT>(10)); --dec_digs; }
+        if (dec_digs == 1u && dec >= static_cast<StoreT>(5)) {
+            if (neg) {
+                if constexpr (IsSignedStore) { if (res == smin) return false; --res; } else { return false; }
+            } else {
+                if (static_cast<uint64_t>(res) >= (is_signed ? static_cast<uint64_t>(smax) : umax)) return false;
+                ++res;
+            }
+        }
+        out = static_cast<uint64_t>(res);
+        return true;
+    };
+    auto on_dig = [&](uint8_t d) -> bool {
+        if constexpr (IsSignedStore) {
+            if (neg) { if (res < (INT64_MIN + static_cast<int64_t>(d)) / 10) return false; res = res * 10 - static_cast<int64_t>(d); }
+            else { if (res > (INT64_MAX - static_cast<int64_t>(d)) / 10) return false; res = res * 10 + static_cast<int64_t>(d); }
+        } else {
+            if (res > (UINT64_MAX - static_cast<uint64_t>(d)) / 10ULL) { return false; }
+            res = res * 10ULL + static_cast<uint64_t>(d);
+        }
+        return true;
+    };
+    auto on_dec = [&](uint8_t d) -> bool {
+        if (dec <= static_cast<StoreT>((kMaxStore - static_cast<StoreT>(d)) / static_cast<StoreT>(10))) {
+            ++dec_digs; dec = static_cast<StoreT>(dec * static_cast<StoreT>(10) + static_cast<StoreT>(d));
+        }
+        return true;
+    };
+    auto on_exp = [&](int16_t exp_val) -> bool {
+        int16_t e = exp_val;
+        if (e < 0) {
+            while (res != 0 && e++ < 0) {
+                const StoreT m = static_cast<StoreT>(res % static_cast<StoreT>(10));
+                if constexpr (IsSignedStore) dec = (m < 0) ? static_cast<StoreT>(-m) : m; else dec = m;
+                res = static_cast<StoreT>(res / static_cast<StoreT>(10));
+            }
+            if constexpr (IsSignedStore) { if (dec < 0) dec = static_cast<StoreT>(-dec); }
+            dec_digs = 1u; return on_fin();
+        }
+        while (res != 0 && e-- > 0) {
+            if constexpr (IsSignedStore) { if (res < INT64_MIN / 10 || res > INT64_MAX / 10) return false; }
+            else { if (res > UINT64_MAX / 10ULL) return false; }
+            res = static_cast<StoreT>(res * static_cast<StoreT>(10));
+        }
+        if (dec == 0) return on_fin();
+        int16_t de = static_cast<int16_t>(exp_val - static_cast<int16_t>(dec_digs));
+        StoreT rem = 0;
+        if (de < 0) {
+            const uint32_t ne = static_cast<uint32_t>(-static_cast<int32_t>(de));
+            constexpr uint32_t kDigs = IsSignedStore ? 19u : 20u;
+            if (ne < kDigs) {
+                const uint64_t pw = tenzza::common::semantics::Pow10U64(ne);
+                rem = static_cast<StoreT>(static_cast<uint64_t>(dec) % pw);
+                dec = static_cast<StoreT>(static_cast<uint64_t>(dec) / pw);
+            } else if (ne == kDigs) { rem = dec; dec = 0; } else { dec = 0; }
+        } else {
+            while (de-- > 0) {
+                if (dec > static_cast<StoreT>(kMaxStore / static_cast<StoreT>(10))) return false;
+                dec = static_cast<StoreT>(dec * static_cast<StoreT>(10));
+            }
+        }
+        dec_digs = static_cast<uint16_t>(dec_digs - static_cast<uint16_t>(exp_val));
+        if constexpr (IsSignedStore) {
+            if (neg) { if (res < INT64_MIN + dec) return false; res = static_cast<StoreT>(res - dec); }
+            else { if (res > INT64_MAX - dec) return false; res = static_cast<StoreT>(res + dec); }
+        } else { if (res > UINT64_MAX - dec) return false; res = static_cast<StoreT>(res + dec); }
+        dec = rem; return on_fin();
+    };
+    return RunDuckDbIntCastLoop(s, len, start, on_dig, on_dec, on_exp, on_fin);
+}
+
+TENZZA_HD TENZZA_FORCEINLINE bool ParseIntDuckDB(const uint8_t *s, uint32_t len, uint8_t dst_dt, uint64_t &out) {
     uint32_t p = 0u;
     while (p < len && IsAsciiSpace(s[p])) ++p;
-    uint32_t end = len;
-    while (end > p && IsAsciiSpace(s[end - 1u])) --end;
-    if (p >= end) return false;
-
-    bool neg = false;
-    if (s[p] == static_cast<uint8_t>('-')) {
-        neg = true;
-        ++p;
-    } else if (s[p] == static_cast<uint8_t>('+')) {
-        ++p;
+    if (p >= len) return false;
+    const bool is_signed = IsSignedIntCastDType(dst_dt);
+    const int64_t smin = CastSignedMinFor(dst_dt), smax = CastSignedMaxFor(dst_dt);
+    const uint64_t umax = CastUnsignedMaxFor(dst_dt);
+    const bool neg = (s[p] == static_cast<uint8_t>('-'));
+    if (neg && !is_signed) {
+        if (p + 1u >= len) return false;
+        for (uint32_t q = p + 1u; q < len; ++q) { if (s[q] != static_cast<uint8_t>('0')) return false; }
+        out = 0ULL; return true;
     }
-    if (p >= end) return false;
+    if (!neg && len - p >= 2u && s[p] == static_cast<uint8_t>('0') &&
+        (AsciiLower(s[p + 1u]) == 'x' || AsciiLower(s[p + 1u]) == 'b')) {
+        const bool is_hex = (AsciiLower(s[p + 1u]) == 'x');
+        const uint64_t base = is_hex ? 16ULL : 2ULL, lim = is_signed ? static_cast<uint64_t>(smax) : umax;
+        uint32_t q = p + 2u;
+        if (q >= len) return false;
+        uint64_t acc = 0ULL;
+        while (q < len) {
+            const uint8_t lc = AsciiLower(s[q++]);
+            uint64_t d = IsAsciiDigit(lc) ? static_cast<uint64_t>(lc - '0')
+                                          : ((is_hex && lc >= 'a' && lc <= 'f') ? (10ULL + static_cast<uint64_t>(lc - 'a')) : base);
+            if (d >= base || acc > (lim - d) / base) return false;
+            acc = acc * base + d;
+            if (q < len && s[q] == static_cast<uint8_t>('_')) {
+                ++q; if (q >= len) return false;
+                const uint8_t nc = AsciiLower(s[q]);
+                if (!(is_hex ? (IsAsciiDigit(nc) || (nc >= 'a' && nc <= 'f')) : (nc == '0' || nc == '1'))) return false;
+            }
+        }
+        out = acc; return true;
+    }
+    return (dst_dt == TENZZA_DTYPE_U64)
+        ? ParseIntDecCore<uint64_t, false>(s, len, p, false, false, 0, 0, umax, out)
+        : ParseIntDecCore<int64_t, true>(s, len, p, neg, is_signed, smin, smax, umax, out);
+}
 
-    const uint32_t rem = end - p;
-    if ((rem == 3u && MatchCiLiteral(s, end, p, "inf", 3u)) ||
-        (rem == 8u && MatchCiLiteral(s, end, p, "infinity", 8u))) {
-        if (is_f32) {
-            out = neg ? 0xFF800000ULL : 0x7F800000ULL;
+TENZZA_HD TENZZA_FORCEINLINE bool ParseDecimal64DuckDB(const uint8_t *s, uint32_t len, int32_t width,
+                                                       int32_t scale, uint8_t dst_dt, uint64_t &out) {
+    uint32_t p = 0u;
+    while (p < len && IsAsciiSpace(s[p])) ++p;
+    if (p >= len) return false;
+    const bool neg = (s[p] == static_cast<uint8_t>('-'));
+    if (!neg && len - p >= 2u && s[p] == static_cast<uint8_t>('0') &&
+        (AsciiLower(s[p + 1u]) == 'x' || AsciiLower(s[p + 1u]) == 'b')) return false;
+    const uint32_t start = (neg || s[p] == static_cast<uint8_t>('+')) ? (p + 1u) : p;
+    int64_t res = 0LL;
+    const uint8_t w8 = static_cast<uint8_t>(width), sc8 = static_cast<uint8_t>(scale);
+    const uint8_t max_sw = (dst_dt == TENZZA_DTYPE_I16) ? 4u : ((dst_dt == TENZZA_DTYPE_I32) ? 9u : 18u);
+    const int64_t limit = static_cast<int64_t>(tenzza::common::semantics::Pow10U64(w8));
+    uint8_t dig_cnt = 0u, dec_cnt = 0u, exc_dec = 0u, exp_type = 0u;
+    bool round_set = false, should_round = false;
+    auto on_dig = [&](uint8_t d) -> bool {
+        if (res == 0LL && d == 0u) return true;
+        if (dig_cnt == static_cast<uint8_t>(w8 - sc8)) return false;
+        ++dig_cnt; res = neg ? (res * 10LL - static_cast<int64_t>(d)) : (res * 10LL + static_cast<int64_t>(d));
+        return true;
+    };
+    auto on_dec = [&](uint8_t d) -> bool {
+        if (dec_cnt == sc8 && !round_set) { round_set = true; should_round = (d >= 5u); }
+        if (static_cast<uint32_t>(dig_cnt) + static_cast<uint32_t>(dec_cnt) < max_sw) {
+            ++dec_cnt; res = neg ? (res * 10LL - static_cast<int64_t>(d)) : (res * 10LL + static_cast<int64_t>(d));
+        }
+        return true;
+    };
+    auto on_fin = [&]() -> bool {
+        if (exp_type != 1u && dec_cnt > sc8) exc_dec = static_cast<uint8_t>(dec_cnt - sc8);
+        if (exc_dec != 0u) {
+            bool rup = false;
+            for (uint8_t i = 0u; i < exc_dec; ++i) { const int64_t m = res % 10LL; rup = neg ? (m <= -5LL) : (m >= 5LL); res /= 10LL; }
+            if (exp_type == 1u && rup) res += neg ? -1LL : 1LL;
+            dec_cnt = sc8;
+        }
+        if (exp_type == 0u && round_set && should_round) res += neg ? -1LL : 1LL;
+        for (uint8_t i = dec_cnt; i < sc8; ++i) res *= 10LL;
+        return neg ? (res > -limit) : (res < limit);
+    };
+    auto on_exp = [&](int16_t exp16) -> bool {
+        int32_t e = static_cast<int32_t>(exp16), dex = (dec_cnt > sc8) ? static_cast<int32_t>(dec_cnt - sc8) : 0;
+        if (e > 0) { exp_type = 1u; if (dex > e) { exc_dec = static_cast<uint8_t>(dex - e); e = 0; } else e -= dex; }
+        else if (e < 0) exp_type = 2u;
+        if (!on_fin()) return false;
+        if (e < 0) {
+            bool rup = false;
+            for (int32_t i = 0; i < -e; ++i) { const int64_t m = res % 10LL; rup = neg ? (m <= -5LL) : (m >= 5LL); res /= 10LL; if (res == 0LL) break; }
+            if (rup) res += neg ? -1LL : 1LL;
         } else {
-            out = neg ? 0xFFF0000000000000ULL : 0x7FF0000000000000ULL;
+            for (int32_t i = 0; i < e && res != 0LL; ++i) {
+                if (dig_cnt == static_cast<uint8_t>(w8 - sc8) ||
+                    (neg ? (res <= (-limit) / 10LL) : (res >= limit / 10LL))) return false;
+                ++dig_cnt; res *= 10LL;
+            }
         }
         return true;
-    }
-    if (rem == 3u && MatchCiLiteral(s, end, p, "nan", 3u)) {
-        out = is_f32 ? 0x7FC00000ULL : 0x7FF8000000000000ULL;
-        return true;
-    }
-
-    ParsedDecNumber num{};
-    if (!ParseDecStream(s, len, num)) return false;
-    if (num.ndig == 0u) {
-        if (is_f32) out = num.neg ? 0x80000000ULL : 0ULL;
-        else out = num.neg ? 0x8000000000000000ULL : 0ULL;
-        return true;
-    }
-    if (num.int_pos > 310LL) {
-        if (is_f32) out = num.neg ? 0xFF800000ULL : 0x7F800000ULL;
-        else out = num.neg ? 0xFFF0000000000000ULL : 0x7FF0000000000000ULL;
-        return true;
-    }
-    if (num.int_pos < -325LL) {
-        if (is_f32) out = num.neg ? 0x80000000ULL : 0ULL;
-        else out = num.neg ? 0x8000000000000000ULL : 0ULL;
-        return true;
-    }
-
-    const uint32_t take = (num.ndig <= 19u) ? num.ndig : 19u;
-    uint64_t mant = 0ULL;
-    for (uint32_t i = 0u; i < take; ++i) {
-        mant = mant * 10ULL + static_cast<uint64_t>(num.digs[i]);
-    }
-    if (num.ndig > 19u && num.digs[19] >= 5u && mant < UINT64_MAX) {
-        ++mant;
-    }
-
-    int64_t exp10 = num.int_pos - static_cast<int64_t>(take);
-    constexpr double kExactPow10[23] = {
-        1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
-        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-    double val = static_cast<double>(mant);
-    if (exp10 > 0LL) {
-        while (exp10 > 22LL) {
-            val *= 1e22;
-            exp10 -= 22LL;
-        }
-        val *= kExactPow10[exp10];
-    } else if (exp10 < 0LL) {
-        int64_t e = -exp10;
-        while (e > 22LL) {
-            val /= 1e22;
-            e -= 22LL;
-        }
-        val /= kExactPow10[e];
-    }
-    if (num.neg) val = -val;
-    if (is_f32) {
-        out = static_cast<uint64_t>(
-            tenzza::common::semantics::FloatToBits(static_cast<float>(val)));
-    } else {
-        out = tenzza::common::semantics::DoubleToBits(val);
-    }
+    };
+    if (!RunDuckDbIntCastLoop(s, len, start, on_dig, on_dec, on_exp, on_fin) ||
+        res < CastSignedMinFor(dst_dt) || res > CastSignedMaxFor(dst_dt)) return false;
+    out = static_cast<uint64_t>(res);
     return true;
 }
-
-// Formats a boolean or signed/unsigned 64-bit integer to canonical DuckDB VARCHAR bytes.
-TENZZA_HD TENZZA_FORCEINLINE uint32_t CastBoolToString(bool v, uint8_t *dst_or_null) {
-    const char *s = v ? "true" : "false";
-    const uint32_t n = v ? 4u : 5u;
-    if (dst_or_null) {
-        for (uint32_t i = 0u; i < n; ++i) dst_or_null[i] = static_cast<uint8_t>(s[i]);
+TENZZA_HD TENZZA_FORCEINLINE uint64_t PackIeee754Bits(uint64_t sig, int32_t biased, bool neg, bool is_f32) {
+    const uint64_t sign_bit = neg ? (1ULL << (is_f32 ? 31u : 63u)) : 0ULL;
+    const int32_t p_bits = is_f32 ? 24 : 53, max_exp = is_f32 ? 255 : 2047;
+    if (biased <= 0) biased = (sig == (1ULL << static_cast<uint32_t>(p_bits - 1))) ? 1 : 0;
+    else if (sig == (1ULL << static_cast<uint32_t>(p_bits))) {
+        sig >>= 1u;
+        if (++biased >= max_exp) return sign_bit | (is_f32 ? 0x7F800000ULL : 0x7FF0000000000000ULL);
     }
+    const uint32_t mb = is_f32 ? 23u : 52u;
+    return sign_bit | (static_cast<uint64_t>(biased) << mb) | (sig & ((1ULL << mb) - 1ULL));
+}
+TENZZA_HD TENZZA_FORCEINLINE bool ComputeFloatEiselLemire(uint64_t mant, int64_t q, bool neg, bool is_f32, uint64_t &out) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || (!defined(__CUDACC__) && !defined(__HIPCC__))
+    const uint64_t sign_bit = neg ? (1ULL << (is_f32 ? 31u : 63u)) : 0ULL;
+    const uint64_t inf_bits = sign_bit | (is_f32 ? 0x7F800000ULL : 0x7FF0000000000000ULL);
+    if (mant == 0ULL || q < -343LL) { out = sign_bit; return true; }
+    if (q > 325LL) { out = inf_bits; return true; }
+    if (q < -341LL) return false;
+    uint64_t p_lo = 0ULL, p_hi = 0ULL; int32_t e2_p5 = 0;
+    if (q >= 0LL) {
+        const uint64_t lo = flt::kDoublePow5Split[q][0], hi = flt::kDoublePow5Split[q][1];
+        p_hi = (hi << 3u) | (lo >> 61u); p_lo = lo << 3u; e2_p5 = flt::Pow5Bits(static_cast<int32_t>(q)) - 128;
+    } else {
+        const uint64_t lo = flt::kDoublePow5InvSplit[-q][0], hi = flt::kDoublePow5InvSplit[-q][1];
+        const uint64_t ilo = lo - 1ULL, ihi = hi - (lo == 0ULL ? 1ULL : 0ULL);
+        p_hi = (ihi << 3u) | (ilo >> 61u); p_lo = ilo << 3u; e2_p5 = -127 - flt::Pow5Bits(static_cast<int32_t>(-q));
+    }
+    const int32_t lz = Clz64(mant);
+    const uint64_t m_norm = mant << static_cast<uint32_t>(lz);
+    uint64_t mid_lo = 0ULL, hi = 0ULL, lo_lo = 0ULL, lo_hi = 0ULL;
+    flt::Umul128(m_norm, p_hi, mid_lo, hi); flt::Umul128(m_norm, p_lo, lo_lo, lo_hi);
+    const uint64_t mid = mid_lo + lo_hi;
+    if (mid < mid_lo) ++hi;
+    const int32_t up = static_cast<int32_t>(hi >> 63u), bias = is_f32 ? 127 : 1023, p_bits = is_f32 ? 24 : 53;
+    const int32_t biased = static_cast<int32_t>(q) - lz + e2_p5 + 190 + up + bias;
+    if (biased >= (is_f32 ? 255 : 2047)) { out = inf_bits; return true; }
+    const int32_t sh = (63 + up) - p_bits + ((biased <= 0) ? (1 - biased) : 0);
+    if (sh > 64) { out = sign_bit; return true; }
+    if (sh == 64) return false;
+    const uint64_t rem_hi = hi & ((1ULL << static_cast<uint32_t>(sh)) - 1ULL), half = 1ULL << static_cast<uint32_t>(sh - 1);
+    if (mid >= (~0ULL - 9ULL) || (rem_hi == half && mid == 0ULL)) return false;
+    out = PackIeee754Bits((hi >> static_cast<uint32_t>(sh)) + ((rem_hi >= half) ? 1ULL : 0ULL), biased, neg, is_f32);
+    return true;
+#else
+    (void)mant; (void)q; (void)neg; (void)is_f32; (void)out; return false;
+#endif
+}
+TENZZA_HD TENZZA_FORCEINLINE uint64_t ParseFloatBigUIntFallback(const uint8_t *s, uint32_t start, uint32_t end,
+                                                                int64_t exp_num, bool neg, bool is_f32) {
+    const uint64_t sign_bit = neg ? (1ULL << (is_f32 ? 31u : 63u)) : 0ULL;
+    const uint64_t inf_bits = sign_bit | (is_f32 ? 0x7F800000ULL : 0x7FF0000000000000ULL);
+    uint8_t digs[82]; uint32_t nd = 0u; int64_t dec_pt = 0LL; bool seen_dot = false, trunc = false;
+    for (uint32_t p = start; p < end; ++p) {
+        const uint8_t c = s[p];
+        if (IsAsciiDigit(c)) {
+            const uint8_t d = static_cast<uint8_t>(c - static_cast<uint8_t>('0'));
+            if (nd > 0u || d != 0u) { if (nd < 80u) digs[nd++] = d; else if (d != 0u) trunc = true; if (!seen_dot) ++dec_pt; }
+            else if (seen_dot) { --dec_pt; }
+        } else if (c == static_cast<uint8_t>('.')) { seen_dot = true; } else if (c != static_cast<uint8_t>('_')) { break; }
+    }
+    if (nd == 0u) return sign_bit;
+    dec_pt += exp_num;
+    if (dec_pt > (is_f32 ? 40LL : 310LL)) return inf_bits;
+    if (dec_pt < (is_f32 ? -48LL : -326LL)) return sign_bit;
+    if (trunc) digs[nd++] = 1u;
+    const int32_t q10 = static_cast<int32_t>(dec_pt) - static_cast<int32_t>(nd);
+    BigUInt num{}, den{}; num.SetU64(0ULL); den.SetU64(1ULL);
+    for (uint32_t i = 0u; i < nd; i += 9u) {
+        uint32_t chunk = 0u, mult = 1u;
+        for (uint32_t j = 0u; j < 9u && (i + j) < nd; ++j) { chunk = chunk * 10u + digs[i + j]; mult *= 10u; }
+        num.MulSmall(mult); num.AddSmall(chunk);
+    }
+    if (q10 >= 0) num.MulPow5(static_cast<uint32_t>(q10)); else den.MulPow5(static_cast<uint32_t>(-q10));
+    int32_t diff = num.BitLen() - den.BitLen();
+    if (diff > 0) den.ShiftLeft(static_cast<uint32_t>(diff)); else if (diff < 0) num.ShiftLeft(static_cast<uint32_t>(-diff));
+    if (BigUInt::Cmp(num, den) < 0) { num.ShiftLeft(1u); --diff; }
+    const int32_t p_bits = is_f32 ? 24 : 53, biased = diff + q10 + (is_f32 ? 127 : 1023);
+    if (biased >= (is_f32 ? 255 : 2047)) return inf_bits;
+    const int32_t req = (biased <= 0) ? (p_bits + biased - 1) : p_bits;
+    if (req < 0) return sign_bit;
+    uint64_t sig = 0ULL;
+    for (int32_t i = 0; i < req; ++i) {
+        sig <<= 1u;
+        if (BigUInt::Cmp(num, den) >= 0) { num.Sub(den); sig |= 1ULL; }
+        num.ShiftLeft(1u);
+    }
+    const int32_t rc = BigUInt::Cmp(num, den);
+    if (rc > 0 || (rc == 0 && (sig & 1ULL) != 0ULL)) ++sig;
+    return PackIeee754Bits(sig, biased, neg, is_f32);
+}
+TENZZA_HD TENZZA_FORCEINLINE bool ParseFloatDuckDB(const uint8_t *s, uint32_t len, bool is_f32, uint64_t &out) {
+    uint32_t p = 0u;
+    while (p < len && IsAsciiSpace(s[p])) ++p;
+    if (p >= len) return false;
+    if (s[p] == static_cast<uint8_t>('+')) { ++p; if (p >= len) return false; }
+    const uint32_t num_start = p;
+    const bool neg = (s[p] == static_cast<uint8_t>('-'));
+    if (neg) { ++p; if (p >= len) return false; }
+    const uint32_t start_digits = p; uint32_t num_end = p;
+    bool pns_valid = false, too_many = false; uint64_t mant = 0ULL; int64_t exp = 0LL, exp_num = 0LL;
+    auto scan_digs = [&](uint32_t &q, uint32_t lim, uint64_t &acc, uint64_t stop_at, int64_t &sk_us) -> bool {
+        while ((stop_at == 0ULL || acc < stop_at) && q < lim && IsAsciiDigit(s[q])) {
+            acc = acc * 10ULL + static_cast<uint64_t>(s[q++] - static_cast<uint8_t>('0'));
+            if (q < lim && s[q] == static_cast<uint8_t>('_')) { ++q; ++sk_us; if (q >= lim || !IsAsciiDigit(s[q])) return false; }
+        }
+        return true;
+    };
+    if (IsAsciiDigit(s[p]) || s[p] == static_cast<uint8_t>('.')) {
+        int64_t sk0 = 0LL; bool ok = scan_digs(p, len, mant, 0ULL, sk0);
+        const uint32_t end_int = p; int64_t dcnt = static_cast<int64_t>(end_int - start_digits);
+        if (ok && p < len && s[p] == static_cast<uint8_t>('.')) {
+            ++p;
+            auto skip8 = [&]() -> bool {
+                if (p + 8u > len) return false;
+                for (uint32_t k = 0u; k < 8u; ++k) { if (!IsAsciiDigit(s[p + k])) return false; }
+                for (uint32_t k = 0u; k < 8u; ++k) mant = mant * 10ULL + static_cast<uint64_t>(s[p++] - '0');
+                return true;
+            };
+            if (skip8()) { (void)skip8(); }
+            int64_t sk = 0LL; ok = scan_digs(p, len, mant, 0ULL, sk);
+            exp = static_cast<int64_t>(end_int + 1u) - static_cast<int64_t>(p) + sk; dcnt -= exp;
+        }
+        if (ok && dcnt > 0LL) {
+            if (p < len && (s[p] == static_cast<uint8_t>('e') || s[p] == static_cast<uint8_t>('E'))) {
+                ++p; const bool eneg = (p < len && s[p] == static_cast<uint8_t>('-'));
+                if (eneg || (p < len && s[p] == static_cast<uint8_t>('+'))) ++p;
+                if (p >= len || !IsAsciiDigit(s[p])) { ok = false; } else {
+                    while (p < len && IsAsciiDigit(s[p])) {
+                        if (exp_num < 0x10000LL) exp_num = exp_num * 10LL + static_cast<int64_t>(s[p] - '0');
+                        ++p; if (p < len && s[p] == static_cast<uint8_t>('_')) { ++p; if (p >= len || !IsAsciiDigit(s[p])) { ok = false; break; } }
+                    }
+                    if (eneg) { exp_num = -exp_num; }
+                    exp += exp_num;
+                }
+            }
+            num_end = p; while (p < len && IsAsciiSpace(s[p])) ++p;
+            if (ok && p == len) {
+                if (dcnt > 19LL) {
+                    for (uint32_t st = start_digits; st < num_end && (s[st] == '0' || s[st] == '.'); ++st) { if (s[st] == '0') --dcnt; }
+                    if (dcnt > 19LL) {
+                        too_many = true; mant = 0ULL; uint32_t q = start_digits; int64_t sk = 0LL;
+                        constexpr uint64_t kMin19 = 1000000000000000000ULL;
+                        ok = scan_digs(q, num_end, mant, kMin19, sk);
+                        if (ok && mant >= kMin19) { exp = static_cast<int64_t>(end_int) - static_cast<int64_t>(q) + exp_num; }
+                        else if (ok && q < num_end && s[q] == static_cast<uint8_t>('.')) {
+                            ++q; const uint32_t fa = q; sk = 0LL; ok = scan_digs(q, num_end, mant, kMin19, sk);
+                            exp = static_cast<int64_t>(fa) - static_cast<int64_t>(q) + exp_num + sk;
+                        }
+                    }
+                }
+                if (ok) pns_valid = true;
+            }
+        }
+    }
+    if (!pns_valid) {
+        uint32_t q = neg ? (num_start + 1u) : num_start; uint64_t spec = 0ULL;
+        if (MatchCiLiteral(s, len, q, "nan", 3u)) {
+            q += 3u;
+            if (q < len && s[q] == static_cast<uint8_t>('(')) {
+                for (uint32_t k = q + 1u; k < len; ++k) {
+                    if (s[k] == ')') { q = k + 1u; break; }
+                    const uint8_t c = s[k];
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || IsAsciiDigit(c) || c == '_')) break;
+                }
+            }
+            spec = is_f32 ? (neg ? 0xFFC00000ULL : 0x7FC00000ULL) : (neg ? 0xFFF8000000000000ULL : 0x7FF8000000000000ULL);
+        } else if (MatchCiLiteral(s, len, q, "inf", 3u)) {
+            q += MatchCiLiteral(s, len, q + 3u, "inity", 5u) ? 8u : 3u;
+            spec = is_f32 ? (neg ? 0xFF800000ULL : 0x7F800000ULL) : (neg ? 0xFFF0000000000000ULL : 0x7FF0000000000000ULL);
+        } else { return false; }
+        while (q < len && IsAsciiSpace(s[q])) ++q;
+        if (q != len) return false;
+        out = spec; return true;
+    }
+    if (!too_many && exp >= (is_f32 ? -10LL : -22LL) && exp <= (is_f32 ? 10LL : 22LL) && mant <= (is_f32 ? (1ULL << 24u) : (1ULL << 53u))) {
+        constexpr double kP10[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+        if (is_f32) {
+            const float f = static_cast<float>(mant), p10 = static_cast<float>(kP10[exp < 0LL ? -exp : exp]);
+            out = static_cast<uint64_t>(tenzza::common::semantics::FloatToBits(neg ? -(exp < 0LL ? f / p10 : f * p10) : (exp < 0LL ? f / p10 : f * p10)));
+        } else {
+            const double d = static_cast<double>(mant), p10 = kP10[exp < 0LL ? -exp : exp];
+            out = tenzza::common::semantics::DoubleToBits(neg ? -(exp < 0LL ? d / p10 : d * p10) : (exp < 0LL ? d / p10 : d * p10));
+        }
+        return true;
+    }
+    uint64_t r1 = 0ULL;
+    bool ok = ComputeFloatEiselLemire(mant, exp, neg, is_f32, r1);
+    if (ok && too_many) { uint64_t r2 = 0ULL; ok = ComputeFloatEiselLemire(mant + 1ULL, exp, neg, is_f32, r2) && (r1 == r2); }
+    out = ok ? r1 : ParseFloatBigUIntFallback(s, start_digits, num_end, exp_num, neg, is_f32);
+    return true;
+}
+TENZZA_HD TENZZA_FORCEINLINE uint32_t CastBoolToString(bool v, uint8_t *dst_or_null) {
+    const char *s = v ? "true" : "false"; const uint32_t n = v ? 4u : 5u;
+    if (dst_or_null) { for (uint32_t i = 0u; i < n; ++i) dst_or_null[i] = static_cast<uint8_t>(s[i]); }
     return n;
 }
-
-TENZZA_HD TENZZA_FORCEINLINE uint32_t CastIntToString(uint64_t raw_u64, bool is_signed,
-                                                      uint8_t *dst_or_null) {
-    const FmtSpecDesc sp{0u, static_cast<uint8_t>(is_signed ? 'd' : 'u'), kFmtAlignDefault,
-                         static_cast<uint8_t>(' '), 0u, 0u, 0u, 0u};
-    return FormatIntArg(raw_u64, is_signed, sp, dst_or_null);
+TENZZA_HD TENZZA_FORCEINLINE uint32_t CastIntToString(uint64_t raw_u64, bool is_signed, uint8_t *dst_or_null) {
+    return FormatIntArg(raw_u64, is_signed, FmtSpecDesc{0u, static_cast<uint8_t>(is_signed ? 'd' : 'u'), kFmtAlignDefault, ' ', 0u, 0u, 0u, 0u}, dst_or_null);
 }
-
 } // namespace tenzza::common::text::printf_cast

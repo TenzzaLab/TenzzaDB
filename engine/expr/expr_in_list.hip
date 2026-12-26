@@ -10,6 +10,7 @@
 //      across integers, floats, bool, DATE, TIMESTAMP, and DECIMAL64.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "expr/expr_bytecode_vm.hpp"
 #define TENZZA_EXPR_FAST_ONLY_STRFTIME 1
 #include "expr/expr_fast_kernels.hpp"
@@ -17,9 +18,11 @@
 #undef TENZZA_EXPR_FAST_ONLY_STRFTIME
 #include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
+#include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/stream_scoped_buf.hpp"
+#include "storage/block_fsst_sym_cache.hpp"
 #include "storage/column_store_internal.hpp"
 #include "storage/vnative_dict_view.hpp"
 
@@ -223,7 +226,8 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                 uint64_t total_ents = 0ULL;
                 bool all_ld = true;
                 for (const auto &seg : entry->vnative->h_segs) {
-                    if (!tenzza::storage::IsDictSeg(seg)) {
+                    if (!tenzza::storage::IsDecodableDictSeg(
+                            seg, entry->vnative->d_fsst_syms, entry->vnative->d_fsst_slens, true)) {
                         all_ld = false;
                         break;
                     }
@@ -272,6 +276,13 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
         out.tdict_valid_bits = v.d_dict_valid_bits;
         out.tdict_indexed_row_ids = v.d_indexed_row_ids;
         out.tdict_cardinality = v.dict_cardinality;
+        if (dict_meta != nullptr && v.dict_cardinality > 0u &&
+            static_cast<uint64_t>(v.dict_cardinality) < v.row_count &&
+            v.dict_cardinality <= (1u << 25u)) {
+            dict_meta->eligible = true;
+            dict_meta->is_global_dict = 2u;
+            dict_meta->total_entries = v.dict_cardinality;
+        }
         return TENZZA_EXPR_OK;
     }
     return TENZZA_EXPR_ERR_UNSUPPORTED;
@@ -892,389 +903,133 @@ __device__ inline bool ParseBoolDuckDB(const uint8_t *s, uint32_t len, uint64_t 
 
 // Shared exact decimal-digit-stream parser used by DECIMAL64 and integer decimal fallback.
 // Parses [+-]? digits [._digits]* [eE [+-]? digits] (already trimmed).
-struct ParsedDecNumber {
-    bool neg;
-    uint8_t digs[40];
-    uint32_t ndig;
-    bool has_extra_nonzero;
-    int64_t int_pos; // value = 0.(digs[0..ndig-1]) * 10^int_pos
-};
-
-__device__ inline bool ParseDecStream(const uint8_t *s, uint32_t len, ParsedDecNumber &out) {
-    out.neg = false;
-    out.ndig = 0u;
-    out.has_extra_nonzero = false;
-    out.int_pos = 0LL;
-
-    uint32_t p = 0u;
-    while (p < len && IsAsciiSpace(s[p])) ++p;
-    uint32_t end = len;
-    while (end > p && IsAsciiSpace(s[end - 1u])) --end;
-    if (p >= end) return false;
-
-    if (s[p] == static_cast<uint8_t>('-')) {
-        out.neg = true;
-        ++p;
-    } else if (s[p] == static_cast<uint8_t>('+')) {
-        ++p;
-    }
-    if (p >= end) return false;
-
-    bool seen_digit = false;
-    bool seen_dot = false;
-    bool prev_underscore = false;
-    bool prev_digit = false;
-    int64_t int_digits = 0LL;
-    int64_t leading_frac_zeros = 0LL;
-
-    while (p < end) {
-        const uint8_t c = s[p];
-        if (IsAsciiDigit(c)) {
-            const uint8_t d = static_cast<uint8_t>(c - static_cast<uint8_t>('0'));
-            seen_digit = true;
-            prev_underscore = false;
-            prev_digit = true;
-            if (!seen_dot) {
-                if (out.ndig > 0u || d != 0u) {
-                    ++int_digits;
-                    if (out.ndig < 40u) {
-                        out.digs[out.ndig++] = d;
-                    } else if (d != 0u) {
-                        out.has_extra_nonzero = true;
-                    }
-                }
-            } else {
-                if (out.ndig == 0u && d == 0u) {
-                    ++leading_frac_zeros;
-                } else {
-                    if (out.ndig < 40u) {
-                        out.digs[out.ndig++] = d;
-                    } else if (d != 0u) {
-                        out.has_extra_nonzero = true;
-                    }
-                }
-            }
-            ++p;
-        } else if (c == static_cast<uint8_t>('_')) {
-            if (!prev_digit || prev_underscore) return false;
-            prev_underscore = true;
-            prev_digit = false;
-            ++p;
-        } else if (c == static_cast<uint8_t>('.')) {
-            if (seen_dot || prev_underscore) return false;
-            seen_dot = true;
-            prev_digit = false;
-            ++p;
-        } else if (c == static_cast<uint8_t>('e') || c == static_cast<uint8_t>('E')) {
-            if (!seen_digit || prev_underscore) return false;
-            ++p;
-            break;
-        } else {
-            return false;
-        }
-    }
-    if (!seen_digit || prev_underscore) return false;
-
-    int64_t exp_val = 0LL;
-    if (p < end) {
-        bool exp_neg = false;
-        if (s[p] == static_cast<uint8_t>('-')) {
-            exp_neg = true;
-            ++p;
-        } else if (s[p] == static_cast<uint8_t>('+')) {
-            ++p;
-        }
-        if (p >= end || !IsAsciiDigit(s[p])) return false;
-        while (p < end && IsAsciiDigit(s[p])) {
-            const int64_t d = static_cast<int64_t>(s[p] - static_cast<uint8_t>('0'));
-            if (exp_val < 1000000LL) exp_val = exp_val * 10LL + d;
-            ++p;
-        }
-        if (p != end) return false;
-        if (exp_neg) exp_val = -exp_val;
-    } else if (s[end - 1u] == static_cast<uint8_t>('e') ||
-               s[end - 1u] == static_cast<uint8_t>('E')) {
-        return false;
-    }
-
-    if (out.ndig == 0u) {
-        out.int_pos = 0LL;
-        return true;
-    }
-    out.int_pos = (int_digits > 0LL ? int_digits : -leading_frac_zeros) + exp_val;
-    return true;
+__device__ inline __int128 Pow10I128Dev(uint32_t e) {
+    __int128 p = 1;
+    for (uint32_t i = 0u; i < e; ++i) p *= 10;
+    return p;
 }
 
-__device__ inline bool ParseDecimal64DuckDB(const uint8_t *s, uint32_t len, int32_t width,
-                                            int32_t scale, uint8_t dst_dt, uint64_t &out) {
-    ParsedDecNumber num{};
-    if (!ParseDecStream(s, len, num)) return false;
-    if (num.ndig == 0u) {
-        out = 0ULL;
-        return true;
-    }
-    const int64_t keep = num.int_pos + static_cast<int64_t>(scale);
-    if (keep < 0LL) {
-        out = 0ULL;
-        return true;
-    }
-    if (keep > static_cast<int64_t>(width) + 1LL) return false;
-
-    uint64_t acc = 0ULL;
-    const uint32_t ku = static_cast<uint32_t>(keep);
-    for (uint32_t i = 0u; i < ku; ++i) {
-        const uint8_t d = (i < num.ndig) ? num.digs[i] : 0u;
-        if (acc > (UINT64_MAX - d) / 10ULL) return false;
-        acc = acc * 10ULL + static_cast<uint64_t>(d);
-    }
-    const uint8_t next_d = (ku < num.ndig) ? num.digs[ku] : 0u;
-    if (next_d >= 5u) {
-        if (acc == UINT64_MAX) return false;
-        ++acc;
-    }
-    const uint64_t max_lim = tenzza::runtime::semantics::Pow10U64(static_cast<uint32_t>(width));
-    if (acc >= max_lim) return false;
-
-    const int64_t sval = num.neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
-    if (sval < tenzza::expr::SignedMinFor(dst_dt) || sval > tenzza::expr::SignedMaxFor(dst_dt)) {
-        return false;
-    }
-    out = static_cast<uint64_t>(sval);
-    return true;
-}
-
-__device__ inline bool ParseIntDuckDB(const uint8_t *s, uint32_t len, uint8_t dst_dt,
-                                      uint64_t &out) {
+__device__ inline bool ParseHugeint128DuckDB(const uint8_t *s, uint32_t len, TenzzaI128 &out) {
     uint32_t p = 0u;
     while (p < len && IsAsciiSpace(s[p])) ++p;
-    uint32_t end = len;
-    while (end > p && IsAsciiSpace(s[end - 1u])) --end;
-    if (p >= end) return false;
-
-    const bool is_signed = tenzza::expr::IsSignedIntDType(dst_dt);
-    const uint64_t umax = tenzza::expr::UnsignedMaxFor(dst_dt);
-    const int64_t smin = tenzza::expr::SignedMinFor(dst_dt);
-    const int64_t smax = tenzza::expr::SignedMaxFor(dst_dt);
-    const uint64_t smin_mag = static_cast<uint64_t>(-(smin + 1LL)) + 1ULL;
-
-    bool neg = false;
-    if (s[p] == static_cast<uint8_t>('-')) {
-        neg = true;
-        ++p;
-    } else if (s[p] == static_cast<uint8_t>('+')) {
-        ++p;
-    }
-    if (p >= end) return false;
-
-    // Fast path for 0x / 0b integer literals.
-    if (!neg && (end - p) >= 3u && s[p] == static_cast<uint8_t>('0') &&
-        (s[p + 1u] == static_cast<uint8_t>('x') || s[p + 1u] == static_cast<uint8_t>('X') ||
-         s[p + 1u] == static_cast<uint8_t>('b') || s[p + 1u] == static_cast<uint8_t>('B'))) {
-        const bool is_hex =
-            (s[p + 1u] == static_cast<uint8_t>('x') || s[p + 1u] == static_cast<uint8_t>('X'));
-        const uint64_t base = is_hex ? 16ULL : 2ULL;
-        const uint64_t lim = is_signed ? static_cast<uint64_t>(smax) : umax;
-        p += 2u;
-        uint64_t acc = 0ULL;
-        bool seen = false;
-        bool prev_us = false;
-        for (; p < end; ++p) {
-            const uint8_t c = s[p];
-            if (c == static_cast<uint8_t>('_')) {
-                if (!seen || prev_us) return false;
-                prev_us = true;
-                continue;
-            }
-            uint64_t d = 0ULL;
-            if (IsAsciiDigit(c)) {
-                d = static_cast<uint64_t>(c - static_cast<uint8_t>('0'));
-            } else if (is_hex && AsciiLower(c) >= 'a' && AsciiLower(c) <= 'f') {
-                d = 10ULL + static_cast<uint64_t>(AsciiLower(c) - static_cast<uint8_t>('a'));
-            } else {
-                return false;
-            }
-            if (d >= base || acc > (lim - d) / base) return false;
-            acc = acc * base + d;
-            seen = true;
-            prev_us = false;
+    if (p >= len) return false;
+    const bool neg = (s[p] == static_cast<uint8_t>('-'));
+    if (!neg && len - p >= 2u && s[p] == static_cast<uint8_t>('0') &&
+        (AsciiLower(s[p + 1u]) == 'x' || AsciiLower(s[p + 1u]) == 'b')) return false;
+    const uint32_t start = (neg || s[p] == static_cast<uint8_t>('+')) ? (p + 1u) : p;
+    constexpr __int128 kI128Min = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127u);
+    constexpr __int128 kI128Max = ~kI128Min;
+    constexpr unsigned __int128 kU128Max = ~static_cast<unsigned __int128>(0);
+    __int128 res = 0; unsigned __int128 dec = 0; uint16_t dec_digs = 0u;
+    auto on_fin = [&]() -> bool {
+        while (dec > 10u) { dec /= 10u; --dec_digs; }
+        if (dec_digs == 1u && dec >= 5u) {
+            if (neg) { if (res == kI128Min) return false; --res; }
+            else { if (res == kI128Max) return false; ++res; }
         }
-        if (!seen || prev_us) return false;
-        out = acc;
+        out.lo = static_cast<uint64_t>(static_cast<unsigned __int128>(res));
+        out.hi = static_cast<int64_t>(static_cast<unsigned __int128>(res) >> 64u);
         return true;
-    }
-
-    // Fast pure-integer decimal loop; falls through to decimal-rounded parser on '.' or 'e'/'E'.
-    uint32_t q = p;
-    uint64_t acc = 0ULL;
-    bool seen = false;
-    bool prev_us = false;
-    bool hit_dec_or_exp = false;
-    const uint64_t lim = is_signed ? (neg ? smin_mag : static_cast<uint64_t>(smax)) : umax;
-    for (; q < end; ++q) {
-        const uint8_t c = s[q];
-        if (IsAsciiDigit(c)) {
-            const uint64_t d = static_cast<uint64_t>(c - static_cast<uint8_t>('0'));
-            if (acc > (lim - d) / 10ULL) {
-                hit_dec_or_exp = true;
-                break;
-            }
-            acc = acc * 10ULL + d;
-            seen = true;
-            prev_us = false;
-        } else if (c == static_cast<uint8_t>('_')) {
-            if (!seen || prev_us) return false;
-            prev_us = true;
-        } else if (c == static_cast<uint8_t>('.') || c == static_cast<uint8_t>('e') ||
-                   c == static_cast<uint8_t>('E')) {
-            hit_dec_or_exp = true;
-            break;
-        } else {
-            return false;
+    };
+    auto on_dig = [&](uint8_t d) -> bool {
+        if (neg) { if (res < (kI128Min + d) / 10) return false; res = res * 10 - d; }
+        else { if (res > (kI128Max - d) / 10) return false; res = res * 10 + d; }
+        return true;
+    };
+    auto on_dec = [&](uint8_t d) -> bool {
+        if (dec <= (kU128Max - d) / 10u) { ++dec_digs; dec = dec * 10u + d; }
+        return true;
+    };
+    auto on_exp = [&](int16_t exp_val) -> bool {
+        int32_t e = static_cast<int32_t>(exp_val);
+        if (e < 0) {
+            if (e < -39) { res = 0; dec = 0; dec_digs = 0u; return on_fin(); }
+            while (e++ < 0) { const __int128 m = res % 10; dec = static_cast<unsigned __int128>(m < 0 ? -m : m); res /= 10; }
+            dec_digs = 1u; return on_fin();
         }
-    }
-
-    if (!hit_dec_or_exp) {
-        if (!seen || prev_us) return false;
-        if (!is_signed) {
-            if (neg && acc != 0ULL) return false;
-            out = acc;
-            return true;
+        while (res != 0 && e-- > 0) { if (res < kI128Min / 10 || res > kI128Max / 10) return false; res *= 10; }
+        if (dec == 0u) return on_fin();
+        int32_t de = static_cast<int32_t>(exp_val) - static_cast<int32_t>(dec_digs);
+        unsigned __int128 rem = 0;
+        if (de < 0) {
+            const uint32_t ne = static_cast<uint32_t>(-de);
+            if (ne <= 38u) { const auto pw = static_cast<unsigned __int128>(Pow10I128Dev(ne)); rem = dec % pw; dec /= pw; }
+            else { dec = 0; }
+            dec_digs = static_cast<uint16_t>(ne <= 38u ? ne : 0u);
+        } else {
+            while (de-- > 0) { if (dec > kU128Max / 10u) return false; dec *= 10u; }
+            dec_digs = 0u;
         }
         if (neg) {
-            if (acc == smin_mag) {
-                out = static_cast<uint64_t>(smin);
-            } else {
-                out = static_cast<uint64_t>(-static_cast<int64_t>(acc));
-            }
+            if (dec > static_cast<unsigned __int128>(res) - static_cast<unsigned __int128>(kI128Min)) return false;
+            res = static_cast<__int128>(static_cast<unsigned __int128>(res) - dec);
         } else {
-            out = acc;
+            if (dec > static_cast<unsigned __int128>(kI128Max) - static_cast<unsigned __int128>(res)) return false;
+            res = static_cast<__int128>(static_cast<unsigned __int128>(res) + dec);
         }
-        return true;
-    }
-
-    // DuckDB 1.3.0 IntegerDecimalCastOperation fallback (rounds half-away-from-zero).
-    ParsedDecNumber num{};
-    if (!ParseDecStream(s, len, num)) return false;
-    if (!is_signed && num.neg) return false;
-    if (num.ndig == 0u || num.int_pos < 0LL) {
-        out = 0ULL;
-        return true;
-    }
-    if (num.int_pos > 20LL) return false;
-    uint64_t mag = 0ULL;
-    const uint32_t ku = static_cast<uint32_t>(num.int_pos);
-    for (uint32_t i = 0u; i < ku; ++i) {
-        const uint8_t d = (i < num.ndig) ? num.digs[i] : 0u;
-        if (mag > (lim - d) / 10ULL) return false;
-        mag = mag * 10ULL + static_cast<uint64_t>(d);
-    }
-    const uint8_t next_d = (ku < num.ndig) ? num.digs[ku] : 0u;
-    if (next_d >= 5u) {
-        if (mag >= lim) return false;
-        ++mag;
-    }
-    if (!is_signed) {
-        if (num.neg && mag != 0ULL) return false;
-        out = mag;
-        return true;
-    }
-    if (num.neg) {
-        if (mag == smin_mag) {
-            out = static_cast<uint64_t>(smin);
-        } else {
-            out = static_cast<uint64_t>(-static_cast<int64_t>(mag));
-        }
-    } else {
-        out = mag;
-    }
-    return true;
+        dec = rem; return on_fin();
+    };
+    return tenzza::common::text::printf_cast::RunDuckDbIntCastLoop(s, len, start, on_dig, on_dec, on_exp, on_fin);
 }
 
-__device__ inline bool ParseFloatDuckDB(const uint8_t *s, uint32_t len, bool is_f32,
-                                        uint64_t &out) {
+__device__ inline bool ParseDecimal128DuckDB(const uint8_t *s, uint32_t len, uint8_t width,
+                                             uint8_t scale, TenzzaI128 &out) {
     uint32_t p = 0u;
     while (p < len && IsAsciiSpace(s[p])) ++p;
-    uint32_t end = len;
-    while (end > p && IsAsciiSpace(s[end - 1u])) --end;
-    if (p >= end) return false;
-
-    bool neg = false;
-    if (s[p] == static_cast<uint8_t>('-')) {
-        neg = true;
-        ++p;
-    } else if (s[p] == static_cast<uint8_t>('+')) {
-        ++p;
-    }
-    if (p >= end) return false;
-
-    const uint32_t rem = end - p;
-    if ((rem == 3u && MatchCiLiteral(s, end, p, "inf", 3u)) ||
-        (rem == 8u && MatchCiLiteral(s, end, p, "infinity", 8u))) {
-        if (is_f32) {
-            out = neg ? 0xFF800000ULL : 0x7F800000ULL;
+    if (p >= len) return false;
+    const bool neg = (s[p] == static_cast<uint8_t>('-'));
+    if (!neg && len - p >= 2u && s[p] == static_cast<uint8_t>('0') &&
+        (AsciiLower(s[p + 1u]) == 'x' || AsciiLower(s[p + 1u]) == 'b')) return false;
+    const uint32_t start = (neg || s[p] == static_cast<uint8_t>('+')) ? (p + 1u) : p;
+    __int128 res = 0; const __int128 limit = Pow10I128Dev(width);
+    uint8_t dig_cnt = 0u, dec_cnt = 0u, exc_dec = 0u, exp_type = 0u;
+    bool round_set = false, should_round = false;
+    auto on_dig = [&](uint8_t d) -> bool {
+        if (res == 0 && d == 0u) return true;
+        if (dig_cnt == static_cast<uint8_t>(width - scale)) return false;
+        ++dig_cnt; res = neg ? (res * 10 - d) : (res * 10 + d); return true;
+    };
+    auto on_dec = [&](uint8_t d) -> bool {
+        if (dec_cnt == scale && !round_set) { round_set = true; should_round = (d >= 5u); }
+        if (static_cast<uint32_t>(dig_cnt) + static_cast<uint32_t>(dec_cnt) < 38u) {
+            ++dec_cnt; res = neg ? (res * 10 - d) : (res * 10 + d);
+        }
+        return true;
+    };
+    auto on_fin = [&]() -> bool {
+        if (exp_type != 1u && dec_cnt > scale) exc_dec = static_cast<uint8_t>(dec_cnt - scale);
+        if (exc_dec != 0u) {
+            bool rup = false;
+            for (uint8_t i = 0u; i < exc_dec; ++i) { const __int128 m = res % 10; rup = neg ? (m <= -5) : (m >= 5); res /= 10; }
+            if (exp_type == 1u && rup) res += neg ? -1 : 1;
+            dec_cnt = scale;
+        }
+        if (exp_type == 0u && round_set && should_round) res += neg ? -1 : 1;
+        for (uint8_t i = dec_cnt; i < scale; ++i) res *= 10;
+        return neg ? (res > -limit) : (res < limit);
+    };
+    auto on_exp = [&](int16_t exp16) -> bool {
+        int32_t e = static_cast<int32_t>(exp16), dex = (dec_cnt > scale) ? static_cast<int32_t>(dec_cnt - scale) : 0;
+        if (e > 0) { exp_type = 1u; if (dex > e) { exc_dec = static_cast<uint8_t>(dex - e); e = 0; } else e -= dex; }
+        else if (e < 0) exp_type = 2u;
+        if (!on_fin()) return false;
+        if (e < 0) {
+            bool rup = false;
+            for (int32_t i = 0; i < -e; ++i) { const __int128 m = res % 10; rup = neg ? (m <= -5) : (m >= 5); res /= 10; if (res == 0) break; }
+            if (rup) res += neg ? -1 : 1;
         } else {
-            out = neg ? 0xFFF0000000000000ULL : 0x7FF0000000000000ULL;
+            for (int32_t i = 0; i < e && res != 0; ++i) {
+                if (dig_cnt == static_cast<uint8_t>(width - scale) ||
+                    (neg ? (res <= (-limit) / 10) : (res >= limit / 10))) return false;
+                ++dig_cnt;
+                res *= 10;
+            }
         }
         return true;
-    }
-    if (rem == 3u && MatchCiLiteral(s, end, p, "nan", 3u)) {
-        out = is_f32 ? 0x7FC00000ULL : 0x7FF8000000000000ULL;
-        return true;
-    }
-
-    ParsedDecNumber num{};
-    if (!ParseDecStream(s, len, num)) return false;
-    if (num.ndig == 0u) {
-        if (is_f32) out = num.neg ? 0x80000000ULL : 0ULL;
-        else out = num.neg ? 0x8000000000000000ULL : 0ULL;
-        return true;
-    }
-
-    if (num.int_pos > 310LL) {
-        if (is_f32) out = num.neg ? 0xFF800000ULL : 0x7F800000ULL;
-        else out = num.neg ? 0xFFF0000000000000ULL : 0x7FF0000000000000ULL;
-        return true;
-    }
-    if (num.int_pos < -325LL) {
-        if (is_f32) out = num.neg ? 0x80000000ULL : 0ULL;
-        else out = num.neg ? 0x8000000000000000ULL : 0ULL;
-        return true;
-    }
-
-    const uint32_t take = (num.ndig <= 19u) ? num.ndig : 19u;
-    uint64_t mant = 0ULL;
-    for (uint32_t i = 0u; i < take; ++i) {
-        mant = mant * 10ULL + static_cast<uint64_t>(num.digs[i]);
-    }
-    if (num.ndig > 19u && num.digs[19] >= 5u && mant < UINT64_MAX) {
-        ++mant;
-    }
-
-    int64_t exp10 = num.int_pos - static_cast<int64_t>(take);
-    static constexpr double kExactPow10[23] = {
-        1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
-        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-    double val = static_cast<double>(mant);
-    if (exp10 > 0LL) {
-        while (exp10 > 22LL) {
-            val *= 1e22;
-            exp10 -= 22LL;
-        }
-        val *= kExactPow10[exp10];
-    } else if (exp10 < 0LL) {
-        int64_t e = -exp10;
-        while (e > 22LL) {
-            val /= 1e22;
-            e -= 22LL;
-        }
-        val /= kExactPow10[e];
-    }
-    if (num.neg) val = -val;
-    if (is_f32) {
-        out = static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(static_cast<float>(val)));
-    } else {
-        out = tenzza::runtime::semantics::DoubleToBits(val);
-    }
+    };
+    if (!tenzza::common::text::printf_cast::RunDuckDbIntCastLoop(s, len, start, on_dig, on_dec, on_exp, on_fin)) return false;
+    out.lo = static_cast<uint64_t>(static_cast<unsigned __int128>(res));
+    out.hi = static_cast<int64_t>(static_cast<unsigned __int128>(res) >> 64u);
     return true;
 }
 
@@ -1496,13 +1251,15 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
     return true;
 }
 
-// Streaming FSST decode into a bounded 192-byte stack buffer (trimming leading spaces unless
-// `preserve_ws` is set for BOOL). Returns false if non-whitespace payload exceeds 192 bytes.
+// Streaming FSST decode into a bounded 256-byte stack buffer (trimming leading spaces unless
+// `preserve_ws` is set for BOOL). Sets `may_be_valid_ovf = true` iff non-whitespace payload
+// exceeds `cap` AND its first byte could begin a valid >256-byte numeric/NaN(...) literal.
 __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen,
                                             const uint64_t *sym, const uint8_t *slen,
                                             bool preserve_ws, uint8_t *buf, uint32_t cap,
-                                            uint32_t &out_len) {
+                                            uint32_t &out_len, bool &may_be_valid_ovf) {
     out_len = 0u;
+    may_be_valid_ovf = false;
     bool skipping_lead = !preserve_ws;
     bool hit_cap = false;
 
@@ -1518,7 +1275,13 @@ __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen
             }
             hit_cap = true;
         }
-        return !preserve_ws && IsAsciiSpace(b);
+        if (!preserve_ws && IsAsciiSpace(b)) return true;
+        if (!preserve_ws && out_len > 0u) {
+            const uint8_t b0 = buf[0];
+            may_be_valid_ovf = (b0 == '+' || b0 == '-' || b0 == '.' ||
+                                (b0 >= '0' && b0 <= '9') || b0 == 'n' || b0 == 'N');
+        }
+        return false;
     };
 
     for (uint32_t i = 0u; i < clen;) {
@@ -1556,20 +1319,60 @@ __device__ inline bool EvalTryCastOneStr(const uint8_t *ptr, uint32_t len, int32
     case TENZZA_TRYCAST_U16:
     case TENZZA_TRYCAST_U32:
     case TENZZA_TRYCAST_U64:
-        return ParseIntDuckDB(ptr, len, out_dtype, val_out);
+        return tenzza::common::text::printf_cast::ParseIntDuckDB(ptr, len, out_dtype, val_out);
     case TENZZA_TRYCAST_F32:
-        return ParseFloatDuckDB(ptr, len, true, val_out);
+        return tenzza::common::text::printf_cast::ParseFloatDuckDB(ptr, len, true, val_out);
     case TENZZA_TRYCAST_F64:
-        return ParseFloatDuckDB(ptr, len, false, val_out);
+        return tenzza::common::text::printf_cast::ParseFloatDuckDB(ptr, len, false, val_out);
     case TENZZA_TRYCAST_DATE:
         return ParseDateDuckDB(ptr, len, val_out);
     case TENZZA_TRYCAST_TIMESTAMP:
         return ParseTimestampDuckDB(ptr, len, val_out);
     case TENZZA_TRYCAST_DECIMAL64:
-        return ParseDecimal64DuckDB(ptr, len, dec_width, dec_scale, out_dtype, val_out);
+        return tenzza::common::text::printf_cast::ParseDecimal64DuckDB(
+            ptr, len, dec_width, dec_scale, out_dtype, val_out);
     default:
         return false;
     }
+}
+
+__device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
+                                             const uint64_t *sym, const uint8_t *slen,
+                                             int32_t target_kind, int32_t dec_width,
+                                             int32_t dec_scale, uint8_t out_dtype,
+                                             uint8_t is_tstz, int32_t default_tz_off_sec,
+                                             TenzzaI128 &out128, uint64_t &out64,
+                                             bool &row_unsup, bool &row_fsst_ovf) {
+    out128 = TenzzaI128{0ULL, 0LL};
+    out64 = 0ULL;
+    row_unsup = false;
+    row_fsst_ovf = false;
+    uint8_t dec_buf[256];
+    const uint8_t *p = sp.ptr;
+    uint32_t plen = sp.len;
+    bool dec_ok = (plen > 0u);
+    if (dec_ok && sp.is_fsst != 0u) {
+        dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen,
+                                      target_kind == TENZZA_TRYCAST_BOOL, dec_buf, sizeof(dec_buf),
+                                      plen, row_fsst_ovf);
+        p = dec_buf;
+    }
+    if (!dec_ok) return false;
+    if (out_dtype == TENZZA_DTYPE_I128) {
+        if (dec_width > 0) {
+            return ParseDecimal128DuckDB(p, plen, static_cast<uint8_t>(dec_width),
+                                         static_cast<uint8_t>(dec_scale), out128);
+        }
+        return ParseHugeint128DuckDB(p, plen, out128);
+    }
+    if (is_tstz != 0u) {
+        int64_t utc_us = 0LL;
+        const bool ok = tenzza::expr::vcast::ParseTimestampTzDev(
+            p, plen, default_tz_off_sec, utc_us, row_unsup);
+        out64 = static_cast<uint64_t>(utc_us);
+        return ok;
+    }
+    return EvalTryCastOneStr(p, plen, target_kind, dec_width, dec_scale, out_dtype, out64);
 }
 
 __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
@@ -1580,7 +1383,6 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    const bool preserve_ws = (target_kind == TENZZA_TRYCAST_BOOL);
     uint32_t local_null = 0u;
     uint32_t local_parse_err = 0u;
     uint32_t local_unsup = 0u;
@@ -1612,45 +1414,18 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
                     }
                     local_null = 1u;
                 } else {
-                    uint8_t dec_buf[192];
-                    const uint8_t *p = sp.ptr;
-                    uint32_t plen = sp.len;
-                    bool dec_ok = (plen > 0u);
+                    TenzzaI128 out128{0ULL, 0LL};
+                    uint64_t out64 = 0ULL;
                     bool row_unsup = false;
                     bool row_fsst_ovf = false;
-                    if (dec_ok && sp.is_fsst != 0u) {
-                        dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, preserve_ws,
-                                                      dec_buf, sizeof(dec_buf), plen);
-                        if (!dec_ok) row_fsst_ovf = true;
-                        p = dec_buf;
-                    }
-                    bool ok = false;
+                    const bool ok = EvalTryCastRowSpanDev(
+                        sp, sym, slen, target_kind, dec_width, dec_scale, out_dtype, is_tstz,
+                        default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf);
                     if (out_dtype == TENZZA_DTYPE_I128) {
-                        TenzzaI128 out128{0ULL, 0LL};
-                        if (dec_ok) {
-                            if (dec_width > 0) {
-                                ok = tenzza::expr::vcast::ParseDecimal128Dev(
-                                    p, plen, static_cast<uint8_t>(dec_width),
-                                    static_cast<uint8_t>(dec_scale), out128, row_unsup);
-                            } else {
-                                ok = tenzza::expr::vcast::ParseI128Dev(p, plen, out128, row_unsup);
-                            }
-                        }
-                        static_cast<TenzzaI128 *>(dst_data)[row] = ok ? out128 : TenzzaI128{0ULL, 0LL};
+                        static_cast<TenzzaI128 *>(dst_data)[row] =
+                            ok ? out128 : TenzzaI128{0ULL, 0LL};
                     } else {
-                        uint64_t out_val = 0ULL;
-                        if (dec_ok) {
-                            if (is_tstz != 0u) {
-                                int64_t utc_us = 0LL;
-                                ok = tenzza::expr::vcast::ParseTimestampTzDev(
-                                    p, plen, default_tz_off_sec, utc_us, row_unsup);
-                                out_val = static_cast<uint64_t>(utc_us);
-                            } else {
-                                ok = EvalTryCastOneStr(p, plen, target_kind, dec_width, dec_scale,
-                                                       out_dtype, out_val);
-                            }
-                        }
-                        tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, ok ? out_val : 0ULL);
+                        tenzza::expr::StoreScalar64ToCol(dst_data, out_dtype, row, ok ? out64 : 0ULL);
                     }
                     if (ok) {
                         vf = 1u;
@@ -1669,6 +1444,251 @@ __global__ __launch_bounds__(kBlockThreads) void EvalTryCastVarcharKernel(
     const uint32_t err_mask = (local_parse_err != 0u ? 1u : 0u) | (local_unsup != 0u ? 2u : 0u) |
                               (local_fsst_ovf != 0u ? 4u : 0u);
     if (err_mask != 0u) atomicOr(&d_flags[1], err_mask);
+}
+
+__global__ __launch_bounds__(kBlockThreads) void TryCastPopcntMaskKernel(
+    const uint64_t *__restrict__ d_mask, uint64_t nrows, unsigned long long *__restrict__ d_out) {
+    __shared__ uint64_t s_sum[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t nw = (nrows + 63ULL) >> 6u;
+    const uint64_t rem = nrows & 63ULL;
+    const uint64_t last_m = (rem == 0ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);
+    uint64_t acc = 0ULL;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid; w < nw; w += stride) {
+        uint64_t word = d_mask[w];
+        if (w + 1ULL == nw) word &= last_m;
+        acc += static_cast<uint64_t>(__popcll(word));
+    }
+    s_sum[tid] = acc;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_sum[0] > 0ULL) atomicAdd(d_out, static_cast<unsigned long long>(s_sum[0]));
+}
+
+__global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesTryCastKernel(
+    VarcharSrcDev src, uint8_t dict_kind, const uint32_t *__restrict__ d_seg_base,
+    uint32_t total_entries, int32_t target_kind, int32_t dec_width, int32_t dec_scale,
+    uint8_t out_dtype, uint8_t strict_mode, uint8_t is_tstz, int32_t default_tz_off_sec,
+    void *__restrict__ d_entry_vals, uint8_t *__restrict__ d_entry_state) {
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
+    __shared__ uint32_t s_seg_uniform;
+    __shared__ uint32_t s_seg_base;
+    __shared__ tenzza::storage::internal::VarcharNativeSegDesc s_seg_desc;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    const bool check_vn = (dict_kind == 0u && src.flex.vn.num_segs > 0u);
+    const uint32_t nsegs = check_vn ? src.flex.vn.num_segs : 0u;
+    for (uint32_t br = blockIdx.x * kBlockThreads; br < total_entries; br += stride) {
+        if (check_vn && src.flex.vn.d_fsst_syms != nullptr) {
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t lo = 0u, hi = nsegs;
+                while (lo + 1u < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (d_seg_base[mid] <= br) lo = mid;
+                    else hi = mid;
+                }
+                const uint32_t bend = (br + kBlockThreads < total_entries) ? (br + kBlockThreads)
+                                                                           : total_entries;
+                const auto seg = src.flex.vn.d_segs[lo];
+                if (bend <= d_seg_base[lo + 1u] && tenzza::storage::IsDictFsstSeg(seg) &&
+                    seg.has_symtable) {
+                    s_seg_uniform = 1u;
+                    s_seg_base = d_seg_base[lo];
+                    s_seg_desc = seg;
+                } else {
+                    s_seg_uniform = 0u;
+                }
+            }
+            __syncthreads();
+            if (s_seg_uniform != 0u) {
+                s_fsst.Load(src.flex.vn.d_fsst_syms, src.flex.vn.d_fsst_slens,
+                            s_seg_desc.fsst_seg_id, loaded_fsst_seg);
+            }
+        }
+        const uint32_t eid = br + tid;
+        if (eid >= total_entries) continue;
+        VarcharNativeRowSpan sp{};
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        if (dict_kind == 1u) {
+            if (eid > 0u) {
+                sp.len = src.flex.d_dict_len[eid];
+                sp.ptr = (sp.len > 0u) ? (src.flex.d_dict_bytes + src.flex.d_dict_off[eid])
+                                       : nullptr;
+            }
+        } else if (dict_kind == 2u) {
+            if (!tenzza::expr::BitmaskValid(src.tdict_valid_bits, eid)) {
+                sp.is_null = 1u;
+            } else {
+                const uint32_t off = src.flat_offsets[eid];
+                sp.len = src.flat_lengths ? src.flat_lengths[eid]
+                                          : (src.flat_offsets[eid + 1u] - off);
+                sp.ptr = (sp.len > 0u && src.flat_data) ? (src.flat_data + off) : nullptr;
+            }
+        } else if (check_vn && src.flex.vn.d_fsst_syms != nullptr && s_seg_uniform != 0u) {
+            const uint32_t code = eid - s_seg_base;
+            const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                s_seg_desc, nullptr, src.flex.vn.d_idx, src.flex.vn.d_bytes, nullptr, nullptr,
+                src.flex.vn.d_fsst_syms, src.flex.vn.d_fsst_slens);
+            if (sv.IsNullCode(code)) {
+                sp.is_null = 1u;
+            } else {
+                sp = sv.ReadEntryRaw(code);
+                if (sp.is_fsst != 0u) {
+                    sym = s_fsst.sym;
+                    slen = s_fsst.slen;
+                }
+            }
+        } else {
+            uint32_t lo = 0u, hi = nsegs;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (d_seg_base[mid] <= eid) lo = mid;
+                else hi = mid;
+            }
+            const uint32_t code = eid - d_seg_base[lo];
+            const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                src.flex.vn.d_segs[lo], nullptr, src.flex.vn.d_idx, src.flex.vn.d_bytes, nullptr,
+                nullptr, src.flex.vn.d_fsst_syms, src.flex.vn.d_fsst_slens);
+            if (sv.IsNullCode(code)) {
+                sp.is_null = 1u;
+            } else {
+                sp = sv.ReadEntryRaw(code);
+                if (sp.is_fsst != 0u) {
+                    sym = sv.FsstSyms();
+                    slen = sv.FsstSlens();
+                }
+            }
+        }
+        uint8_t state = 0u;
+        TenzzaI128 out128{0ULL, 0LL};
+        uint64_t out64 = 0ULL;
+        if (sp.is_null == 0u) {
+            bool row_unsup = false, row_fsst_ovf = false;
+            const bool ok = EvalTryCastRowSpanDev(
+                sp, sym, slen, target_kind, dec_width, dec_scale, out_dtype, is_tstz,
+                default_tz_off_sec, out128, out64, row_unsup, row_fsst_ovf);
+            if (ok) {
+                state = 0x80u;
+            } else {
+                if (row_fsst_ovf) state |= 4u;
+                if (row_unsup) state |= 2u;
+                if (strict_mode != 0u && !row_fsst_ovf) state |= 1u;
+            }
+        }
+        if (out_dtype == TENZZA_DTYPE_I128) {
+            static_cast<TenzzaI128 *>(d_entry_vals)[eid] =
+                ((state & 0x80u) != 0u) ? out128 : TenzzaI128{0ULL, 0LL};
+        } else {
+            static_cast<uint64_t *>(d_entry_vals)[eid] = ((state & 0x80u) != 0u) ? out64 : 0ULL;
+        }
+        d_entry_state[eid] = state;
+    }
+}
+
+__device__ __forceinline__ uint32_t FindTryCastVnSegDev(
+    const tenzza::storage::internal::VarcharNativeSegDesc *d_segs, uint32_t num_segs,
+    uint64_t row) {
+    uint32_t lo = 0u, hi = num_segs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        const uint64_t rs = d_segs[mid].row_start;
+        if (row < rs) hi = mid;
+        else if (row >= rs + static_cast<uint64_t>(d_segs[mid].row_count)) lo = mid + 1u;
+        else return mid;
+    }
+    return 0xFFFFFFFFu;
+}
+
+__global__ __launch_bounds__(kBlockThreads) void BroadcastDictTryCastKernel(
+    VarcharSrcDev src, uint8_t dict_kind, const uint32_t *__restrict__ d_seg_base,
+    uint32_t total_entries, const void *__restrict__ d_entry_vals,
+    const uint8_t *__restrict__ d_entry_state, uint64_t row_count, uint8_t out_dtype,
+    const uint64_t *__restrict__ d_filter_bits, void *__restrict__ dst_data,
+    uint64_t *__restrict__ dst_valid, uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ tenzza::storage::internal::VarcharNativeSegDesc s_seg;
+    __shared__ uint32_t s_seg_idx, s_seg_unif;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_null = 0u, local_err = 0u;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        if (dict_kind == 0u) {
+            __syncthreads();
+            if (tid == 0u) {
+                const uint64_t bend = (br + kBlockThreads < row_count) ? (br + kBlockThreads) : row_count;
+                const uint32_t si = FindTryCastVnSegDev(src.flex.vn.d_segs, src.flex.vn.num_segs, br);
+                if (si != 0xFFFFFFFFu &&
+                    bend - 1ULL < src.flex.vn.d_segs[si].row_start +
+                                      static_cast<uint64_t>(src.flex.vn.d_segs[si].row_count)) {
+                    s_seg = src.flex.vn.d_segs[si]; s_seg_idx = si; s_seg_unif = 1u;
+                } else { s_seg_unif = 0u; }
+            }
+            __syncthreads();
+        }
+        const uint64_t row = br + tid;
+        uint8_t vf = 0u;
+        if (row < row_count) {
+            const bool active =
+                (d_filter_bits == nullptr) || tenzza::expr::BitmaskValid(d_filter_bits, row);
+            bool has_eid = false; uint32_t eid = 0u;
+            if (active) {
+                if (dict_kind == 1u) {
+                    const uint32_t c = src.flex.d_dict_codes[row];
+                    if (c != 0xFFFFFFFFu) { eid = (c < total_entries) ? c : 0u; has_eid = true; }
+                } else if (dict_kind == 2u) {
+                    uint64_t sr = row; bool ok_r = true;
+                    if (src.tdict_indexed_row_ids != nullptr) {
+                        const int32_t m = src.tdict_indexed_row_ids[row];
+                        if (m < 0) ok_r = false; else sr = static_cast<uint64_t>(m);
+                    }
+                    if (ok_r && tenzza::expr::BitmaskValid(src.flat_valid_bits, sr)) {
+                        const uint32_t c = src.tdict_codes[sr];
+                        if (c != 0xFFFFFFFFu && c < total_entries &&
+                            tenzza::expr::BitmaskValid(src.tdict_valid_bits, c)) {
+                            eid = c; has_eid = true;
+                        }
+                    }
+                } else {
+                    const uint32_t si = (s_seg_unif != 0u) ? s_seg_idx
+                        : FindTryCastVnSegDev(src.flex.vn.d_segs, src.flex.vn.num_segs, row);
+                    if (si != 0xFFFFFFFFu) {
+                        const auto seg = (s_seg_unif != 0u) ? s_seg : src.flex.vn.d_segs[si];
+                        const uint32_t lr = static_cast<uint32_t>(row - seg.row_start);
+                        const uint64_t *vw = (seg.valid_kind == TENZZA_VALID_BITMASK && src.flex.vn.d_valid_bits)
+                            ? (src.flex.vn.d_valid_bits + (seg.valid_off >> 3u)) : nullptr;
+                        if (tenzza::tl::ValidityBitIsValid(seg.valid_kind, vw, lr)) {
+                            const uint8_t *pk = src.flex.vn.d_packed ? (src.flex.vn.d_packed + seg.packed_off) : nullptr;
+                            const uint32_t c = tenzza::tl::UnpackBitpackedU32(pk, lr, seg.bit_width);
+                            if (c != 0u && c < seg.num_entries) { eid = d_seg_base[si] + c; has_eid = true; }
+                        }
+                    }
+                }
+            }
+            const uint8_t st = has_eid ? d_entry_state[eid] : 0u;
+            if (has_eid) local_err |= static_cast<uint32_t>(st & 0x7Fu);
+            const bool ok = has_eid && ((st & 0x80u) != 0u);
+            if (out_dtype == TENZZA_DTYPE_I128) {
+                static_cast<TenzzaI128 *>(dst_data)[row] =
+                    ok ? static_cast<const TenzzaI128 *>(d_entry_vals)[eid] : TenzzaI128{0ULL, 0LL};
+            } else {
+                tenzza::expr::StoreScalar64ToCol(
+                    dst_data, out_dtype, row,
+                    ok ? static_cast<const uint64_t *>(d_entry_vals)[eid] : 0ULL);
+            }
+            if (ok) vf = 1u; else local_null = 1u;
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+    if (local_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_err != 0u) atomicOr(&d_flags[1], local_err);
 }
 
 } // namespace
@@ -2304,7 +2324,8 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
 
     std::vector<std::shared_ptr<void>> pins;
     VarcharSrcDev src_dev{};
-    const int32_t rrc = ResolveVarcharSrc(*str_col, device_id, pins, src_dev);
+    VarcharDictInMeta dict_meta{};
+    const int32_t rrc = ResolveVarcharSrc(*str_col, device_id, pins, src_dev, &dict_meta);
     if (rrc != TENZZA_EXPR_OK) return rrc;
 
     DefaultStreamFence fence;
@@ -2315,25 +2336,94 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     if (!fence.Wait(stream)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    uint32_t *d_flags = ba.Alloc<uint32_t>(4u);
     if (!d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 4u, stream))) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
 
     const auto *d_filter_bits = reinterpret_cast<const uint64_t *>(str_col->_reserved_m2);
-    EvalTryCastVarcharKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
-        src_dev, rows, eff_kind, decimal_width, decimal_scale,
-        static_cast<uint8_t>(dst_out->dtype), strict_mode, is_tstz, default_tz_off_sec,
-        d_filter_bits, dst_out->d_data, dst_out->d_valid_bits, d_flags);
-    if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    bool ran_dict = false;
+    if (dict_meta.eligible && dict_meta.total_entries > 0u) {
+        const size_t val_sz = (dst_out->dtype == TENZZA_DTYPE_I128) ? sizeof(TenzzaI128)
+                                                                    : sizeof(uint64_t);
+        const uint64_t dict_bytes =
+            static_cast<uint64_t>(dict_meta.total_entries) * (val_sz + sizeof(uint8_t));
+        const auto prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+        const uint64_t max_dict_b = std::min<uint64_t>(
+            384ULL << 20,
+            std::max<uint64_t>(16ULL << 20, (prof.total_vram_bytes > 0u)
+                                                ? (prof.total_vram_bytes / 32u)
+                                                : (128ULL << 20)));
+        bool use_dict = (dict_bytes <= max_dict_b);
+        if (use_dict && d_filter_bits != nullptr && dict_meta.total_entries > 131072u) {
+            auto *d_act = reinterpret_cast<unsigned long long *>(d_flags + 2);
+            const uint64_t nw = (rows + 63ULL) >> 6u;
+            TryCastPopcntMaskKernel<<<GridBlocksFor(nw), kBlockThreads, 0, stream>>>(
+                d_filter_bits, rows, d_act);
+            unsigned long long h_act = 0ULL;
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(&h_act, d_act, sizeof(h_act), hipMemcpyDeviceToHost,
+                                       stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            if (static_cast<uint64_t>(dict_meta.total_entries) >= static_cast<uint64_t>(h_act)) {
+                use_dict = false;
+            }
+        }
+        if (use_dict) {
+            tenzza::runtime::StreamScopedDeviceBuf b_evals(device_id), b_estate(device_id),
+                b_sbase(device_id);
+            tenzza::runtime::StreamSyncGuard guard(stream);
+            const bool need_sb = (dict_meta.is_global_dict == 0u);
+            if (b_evals.Alloc(static_cast<uint64_t>(dict_meta.total_entries) * val_sz) &&
+                b_estate.Alloc(static_cast<uint64_t>(dict_meta.total_entries)) &&
+                (!need_sb ||
+                 (b_sbase.Alloc(dict_meta.h_seg_entry_base.size() * sizeof(uint32_t)) &&
+                  !HipFail(hipMemcpyAsync(b_sbase.ptr, dict_meta.h_seg_entry_base.data(),
+                                          dict_meta.h_seg_entry_base.size() * sizeof(uint32_t),
+                                          hipMemcpyHostToDevice, stream))))) {
+                guard.dirty = true;
+                EvalDictEntriesTryCastKernel<<<GridBlocksFor(dict_meta.total_entries),
+                                               kBlockThreads, 0, stream>>>(
+                    src_dev, dict_meta.is_global_dict,
+                    need_sb ? b_sbase.As<uint32_t>() : nullptr, dict_meta.total_entries, eff_kind,
+                    decimal_width, decimal_scale, static_cast<uint8_t>(dst_out->dtype), strict_mode,
+                    is_tstz, default_tz_off_sec, b_evals.ptr, b_estate.As<uint8_t>());
+                BroadcastDictTryCastKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+                    src_dev, dict_meta.is_global_dict,
+                    need_sb ? b_sbase.As<uint32_t>() : nullptr, dict_meta.total_entries,
+                    b_evals.ptr, b_estate.As<uint8_t>(), rows,
+                    static_cast<uint8_t>(dst_out->dtype), d_filter_bits, dst_out->d_data,
+                    dst_out->d_valid_bits, d_flags);
+                if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+                if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u,
+                                           hipMemcpyDeviceToHost, stream)) ||
+                    HipFail(hipStreamSynchronize(stream))) {
+                    return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                }
+                guard.dirty = false;
+                ran_dict = true;
+            }
+        }
+    }
+    if (!ran_dict) {
+        EvalTryCastVarcharKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            src_dev, rows, eff_kind, decimal_width, decimal_scale,
+            static_cast<uint8_t>(dst_out->dtype), strict_mode, is_tstz, default_tz_off_sec,
+            d_filter_bits, dst_out->d_data, dst_out->d_valid_bits, d_flags);
+        if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+    }
 
     auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
-        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    }
 
     dst_out->row_count = rows;
     dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;

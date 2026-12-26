@@ -68,8 +68,14 @@ __device__ __forceinline__ bool EvalFsstMultiPred(const MaskPredOpsDev &ops,
             if (!matched) return false;
             continue;
         }
-        const uint64_t *cm = (k == 0u && cm0_ptr) ? cm0_ptr : cp.d_char_mask;
-        if (!FsstEvalPredicate(op, seg_bytes, coff, clen, s_sym, s_slen, cp, cm)) return false;
+        if (cp.has_wildcard != 0u) {
+            if (!FsstEvalLikeWildcardUtf8(op, seg_bytes, coff, clen, s_sym, s_slen, cp)) {
+                return false;
+            }
+        } else {
+            const uint64_t *cm = (k == 0u && cm0_ptr) ? cm0_ptr : cp.d_char_mask;
+            if (!FsstEvalPredicate(op, seg_bytes, coff, clen, s_sym, s_slen, cp, cm)) return false;
+        }
     }
     return true;
 }

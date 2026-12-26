@@ -1078,6 +1078,60 @@ inline int32_t RunLdPartitionedDedupImpl(
     return TENZZA_AGG_OK;
 }
 
+__global__ void DistinctSingleSegDfMultiGroupHashKernel(
+    tenzza::storage::internal::VNativeColView vn, const uint64_t *global_filter,
+    const uint64_t *local_filter, const uint32_t *d_row_ids_or_null,
+    const uint32_t *d_row_gids_or_null, uint64_t num_rows, uint32_t num_groups,
+    uint64_t *d_ht, uint64_t cap_mask, uint64_t max_probe, uint64_t *d_counts_out,
+    uint32_t *d_ovf) {
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    const auto seg = vn.d_segs[0];
+    const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+    uint64_t prev_key = 0ULL;
+    uint32_t iter = 0u;
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads, ++iter) {
+        if ((iter & 31u) == 0u && *reinterpret_cast<const volatile uint32_t *>(d_ovf) != 0u) return;
+        const uint32_t gid = d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+        if (gid >= num_groups) continue;
+        const uint32_t r =
+            d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
+        if (!RowPassesFilter(global_filter, local_filter, r)) continue;
+        uint32_t code = 0u;
+        if (!sv.ReadCode(r, code) || code == 0u) continue;
+        const uint64_t key = (static_cast<uint64_t>(gid) << 32u) | static_cast<uint64_t>(code);
+        if (key == prev_key) continue;
+        prev_key = key;
+        uint64_t sl = SplitMix64(key) & cap_mask;
+        bool ok = false;
+        for (uint64_t p = 0ULL; p < max_probe; ++p) {
+            const uint64_t cur = d_ht[sl];
+            if (cur == key) {
+                ok = true;
+                break;
+            }
+            if (cur == 0ULL) {
+                const uint64_t prev = AtomicCasU64(&d_ht[sl], 0ULL, key);
+                if (prev == 0ULL) {
+                    AtomicAddU64(&d_counts_out[gid], 1ULL);
+                    ok = true;
+                    break;
+                }
+                if (prev == key) {
+                    ok = true;
+                    break;
+                }
+            }
+            sl = (sl + 1ULL) & cap_mask;
+        }
+        if (!ok) {
+            atomicOr(d_ovf, 1u);
+            return;
+        }
+    }
+}
+
 } // namespace
 
 int32_t RunLdPartitionedDedupCanon(
@@ -1099,7 +1153,7 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
                                              uint64_t num_groups, uint64_t *d_distinct_counts_out,
                                              ScratchBudgetTracker &tracker, bool &done_out) {
     done_out = false;
-    if (num_groups == 0ULL || num_groups > 64ULL || num_rows == 0ULL) return TENZZA_AGG_OK;
+    if (num_groups == 0ULL || num_rows == 0ULL) return TENZZA_AGG_OK;
     if (agg.distinct_tier_hint == TENZZA_AGG_DISTINCT_SORT_DEDUP ||
         agg.val_transform != TENZZA_AGG_VAL_IDENTITY || agg.val_col.is_flex_varchar != 1u ||
         agg.host_vnative == nullptr || agg.host_vnative->num_segs == 0u ||
@@ -1109,6 +1163,81 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
 
     const auto *vn = agg.host_vnative;
     const bool is_single_unique_df = tenzza::storage::IsSingleSegDictFsst(*vn);
+    if (num_groups > 64ULL) {
+        if (!is_single_unique_df || num_groups > 0xFFFFFFFFULL || vn->h_segs[0].num_entries <= 1u) {
+            return TENZZA_AGG_OK;
+        }
+        const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+        size_t free_b = 0u, total_b = 0u;
+        uint64_t scratch_cap =
+            (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
+        if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
+            scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+        }
+        if (tracker.budget_bytes > 0ULL) {
+            const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                     ? (tracker.budget_bytes - tracker.current_bytes)
+                                     : 0ULL;
+            scratch_cap = std::min<uint64_t>(scratch_cap, rem);
+        }
+        const uint64_t est_pairs =
+            std::min<uint64_t>(num_rows, std::max<uint64_t>(vn->h_segs[0].num_entries, num_groups));
+        uint64_t ht_cap = std::clamp<uint64_t>(NextPow2(est_pairs * 2ULL), 1024ULL, 67108864ULL);
+        const uint64_t max_ht_cap = 67108864ULL;
+        while (ht_cap > 1024ULL &&
+               (ht_cap * sizeof(uint64_t) + 4096ULL > scratch_cap ||
+                (tracker.budget_bytes > 0ULL &&
+                 !tracker.CanReserve(ht_cap * sizeof(uint64_t) + 4096ULL)))) {
+            ht_cap >>= 1u;
+        }
+        if (ht_cap * sizeof(uint64_t) + 4096ULL > scratch_cap ||
+            (tracker.budget_bytes > 0ULL &&
+             !tracker.CanReserve(ht_cap * sizeof(uint64_t) + 4096ULL))) {
+            return TENZZA_AGG_OK;
+        }
+        const auto vn_view = tenzza::storage::internal::MakeVNativeColView(*vn);
+        const uint64_t *lfilt = agg.has_filter ? agg.filter_bits : nullptr;
+        const uint32_t grid =
+            std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+        DeviceBuf d_ovf;
+        if (!d_ovf.Alloc(sizeof(uint32_t), &tracker)) return TENZZA_AGG_OK;
+        for (uint32_t attempt = 0u; attempt < 3u; ++attempt) {
+            const uint64_t need_b = ht_cap * sizeof(uint64_t);
+            if (need_b + 4096ULL > scratch_cap ||
+                (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_b))) {
+                break;
+            }
+            DeviceBuf d_ht;
+            if (!d_ht.Alloc(static_cast<size_t>(need_b), &tracker)) break;
+            if (HipFail(hipMemsetAsync(d_ht.ptr, 0, static_cast<size_t>(need_b), stream)) ||
+                HipFail(hipMemsetAsync(d_ovf.ptr, 0, sizeof(uint32_t), stream)) ||
+                HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
+                                       static_cast<size_t>(num_groups) * sizeof(uint64_t),
+                                       stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            const uint64_t max_probe = std::min<uint64_t>(128ULL, ht_cap);
+            DistinctSingleSegDfMultiGroupHashKernel<<<grid, kBlockThreads, 0, stream>>>(
+                vn_view, d_global_filter, lfilt, d_row_ids_or_null, d_row_gids, num_rows,
+                static_cast<uint32_t>(num_groups), d_ht.As<uint64_t>(), ht_cap - 1ULL, max_probe,
+                d_distinct_counts_out, d_ovf.As<uint32_t>());
+            uint32_t h_ovf = 1u;
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(h_meta, d_ovf.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                       stream)) ||
+                !FastDistSyncStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            std::memcpy(&h_ovf, h_meta, sizeof(uint32_t));
+            if (h_ovf == 0u) {
+                done_out = true;
+                return TENZZA_AGG_OK;
+            }
+            if (ht_cap >= max_ht_cap) break;
+            ht_cap = std::min<uint64_t>(max_ht_cap, ht_cap << 1u);
+        }
+        return TENZZA_AGG_OK;
+    }
     uint64_t total_entries = 0ULL;
     uint64_t non_ld_rows = 0ULL;
     std::vector<uint32_t> h_ld_prefix;
