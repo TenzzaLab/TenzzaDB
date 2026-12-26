@@ -926,7 +926,25 @@ inline bool TryExtractUniformConstStrHost(const ExtStrInputDev &csrc, uint64_t n
                                           uint32_t &clen_out) {
     d_cptr_out = nullptr;
     clen_out = 0u;
-    if (csrc.kind == kInFlat && csrc.row_count == 1ULL) {
+    if (csrc.kind != kInFlat || csrc.row_offset != 0ULL || csrc.d_offsets == nullptr) {
+        return false;
+    }
+    auto read_row0_span = [&](uint32_t &off0_out, uint32_t &len0_out) -> bool {
+        if (csrc.d_lengths != nullptr) {
+            return !HipFail(hipMemcpy(&off0_out, csrc.d_offsets, sizeof(uint32_t),
+                                      hipMemcpyDeviceToHost)) &&
+                   !HipFail(hipMemcpy(&len0_out, csrc.d_lengths, sizeof(uint32_t),
+                                      hipMemcpyDeviceToHost));
+        }
+        uint32_t h_offs[2] = {0u, 0u};
+        if (HipFail(hipMemcpy(h_offs, csrc.d_offsets, sizeof(h_offs), hipMemcpyDeviceToHost))) {
+            return false;
+        }
+        off0_out = h_offs[0];
+        len0_out = (h_offs[1] >= h_offs[0]) ? (h_offs[1] - h_offs[0]) : 0u;
+        return true;
+    };
+    if (csrc.row_count == 1ULL) {
         if (csrc.d_valid_bits != nullptr) {
             uint64_t vw = 0ULL;
             if (HipFail(hipMemcpy(&vw, csrc.d_valid_bits, sizeof(uint64_t), hipMemcpyDeviceToHost)) ||
@@ -934,21 +952,15 @@ inline bool TryExtractUniformConstStrHost(const ExtStrInputDev &csrc, uint64_t n
                 return false;
             }
         }
-        uint32_t h_offs[2] = {0u, 0u};
-        if (HipFail(hipMemcpy(h_offs, csrc.d_offsets, sizeof(h_offs), hipMemcpyDeviceToHost))) {
-            return false;
-        }
-        clen_out = (h_offs[1] >= h_offs[0]) ? (h_offs[1] - h_offs[0]) : 0u;
-        d_cptr_out = (clen_out > 0u && csrc.d_bytes) ? (csrc.d_bytes + h_offs[0]) : nullptr;
+        uint32_t off0 = 0u, len0 = 0u;
+        if (!read_row0_span(off0, len0)) return false;
+        clen_out = len0;
+        d_cptr_out = (len0 > 0u && csrc.d_bytes) ? (csrc.d_bytes + off0) : nullptr;
         return true;
     }
-    if (csrc.kind == kInFlat && csrc.row_count == nrows && nrows > 1ULL &&
-        csrc.d_offsets != nullptr && csrc.d_bytes != nullptr) {
-        uint32_t h_offs[2] = {0u, 0u};
-        if (HipFail(hipMemcpy(h_offs, csrc.d_offsets, sizeof(h_offs), hipMemcpyDeviceToHost))) {
-            return false;
-        }
-        const uint32_t clen = (h_offs[1] >= h_offs[0]) ? (h_offs[1] - h_offs[0]) : 0u;
+    if (csrc.row_count == nrows && nrows > 1ULL && csrc.d_bytes != nullptr) {
+        uint32_t off0 = 0u, clen = 0u;
+        if (!read_row0_span(off0, clen)) return false;
         if (clen == 0u || clen > 64u ||
             csrc.byte_count != nrows * static_cast<uint64_t>(clen)) {
             return false;
@@ -966,7 +978,7 @@ inline bool TryExtractUniformConstStrHost(const ExtStrInputDev &csrc, uint64_t n
             return false;
         }
         clen_out = clen;
-        d_cptr_out = csrc.d_bytes + h_offs[0];
+        d_cptr_out = csrc.d_bytes + off0;
         return true;
     }
     return false;

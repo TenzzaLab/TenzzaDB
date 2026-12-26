@@ -240,19 +240,46 @@ int32_t MaterializeFsstInputFlatGpu(const ExtStrInputDev &src_fsst, uint64_t row
 // Exact RE2 Unicode Case-Folding Post-Processing & Device Matchers
 // ---------------------------------------------------------------------------
 
-inline void PostProcessNfaProgHost(const TenzzaRegexNfaSpec &spec, NfaProgramDev &prog) {
+inline bool PostProcessNfaProgHost(const TenzzaRegexNfaSpec &spec, NfaProgramDev &prog) {
     NfaParsedOptions opts{};
     (void)ParseNfaOptionsHost(spec, opts);
-    bool has_inline_group = false;
+    bool inline_i_on = false, inline_i_off = false;
     if (!opts.literal_mode && spec.h_pattern != nullptr && spec.pattern_len >= 2u) {
-        for (uint32_t i = 0u; i + 1u < spec.pattern_len; ++i) {
-            if (spec.h_pattern[i] == '\\') { ++i; continue; }
-            if (spec.h_pattern[i] == '(' && spec.h_pattern[i + 1u] == '?') {
-                has_inline_group = true;
-                break;
+        const char *pat = spec.h_pattern;
+        const uint32_t plen = spec.pattern_len;
+        for (uint32_t i = 0u; i < plen; ++i) {
+            if (pat[i] == '\\') { ++i; continue; }
+            if (pat[i] == '[') {
+                ++i;
+                if (i < plen && pat[i] == '^') ++i;
+                if (i < plen && pat[i] == ']') ++i;
+                while (i < plen && pat[i] != ']') {
+                    if (pat[i] == '\\') { ++i; }
+                    else if (pat[i] == '[' && i + 1u < plen && pat[i + 1u] == ':') {
+                        i += 2u;
+                        while (i + 1u < plen && !(pat[i] == ':' && pat[i + 1u] == ']')) ++i;
+                        if (i + 1u < plen) ++i;
+                    }
+                    ++i;
+                }
+                continue;
+            }
+            if (pat[i] == '(' && i + 1u < plen && pat[i + 1u] == '?') {
+                uint32_t j = i + 2u;
+                if (j < plen && pat[j] != ':' && pat[j] != '=' && pat[j] != '!' &&
+                    pat[j] != '<' && pat[j] != '>') {
+                    bool clr = false;
+                    while (j < plen && pat[j] != ')' && pat[j] != ':') {
+                        if (pat[j] == '-') clr = true;
+                        else if (pat[j] == 'i') { if (clr) inline_i_off = true; else inline_i_on = true; }
+                        ++j;
+                    }
+                }
+                i = j;
             }
         }
     }
+    const bool mixed_icase = (opts.icase && inline_i_off) || (!opts.icase && inline_i_on);
     for (uint32_t i = 0u; i < prog.num_insts; ++i) {
         NfaInst &ins = prog.insts[i];
         ins._pad = 0u;
@@ -261,22 +288,12 @@ inline void PostProcessNfaProgHost(const TenzzaRegexNfaSpec &spec, NfaProgramDev
                 ins.arg = 0x0130u; // Turkish İ does not fold to ASCII 'i' in RE2
             } else {
                 const uint32_t canon = tenzza::common::text::utf8_case::Re2CaseFoldCanon(ins.arg);
-                if (canon < 0x80u) {
-                    ins.op = kNfaOpByteIcase;
-                    ins.arg = canon;
-                } else {
-                    ins.arg = canon;
-                }
+                if (canon < 0x80u) { ins.op = kNfaOpByteIcase; ins.arg = canon; }
+                else { ins.arg = canon; }
             }
         } else if (ins.op == kNfaOpClass) {
-            if (!has_inline_group) {
-                ins._pad = opts.icase ? 1u : 0u;
-            } else {
-                const NfaCharClass &cc = prog.classes[ins.arg];
-                const bool k_eq = (((cc.hi >> ('k' - 64u)) & 1ULL) == ((cc.hi >> ('K' - 64u)) & 1ULL));
-                const bool s_eq = (((cc.hi >> ('s' - 64u)) & 1ULL) == ((cc.hi >> ('S' - 64u)) & 1ULL));
-                ins._pad = (k_eq && s_eq) ? 1u : 0u;
-            }
+            if (mixed_icase) return false;
+            ins._pad = opts.icase ? 1u : 0u;
         }
     }
     prog._pad = 0u;
@@ -290,14 +307,12 @@ inline void PostProcessNfaProgHost(const TenzzaRegexNfaSpec &spec, NfaProgramDev
             return pc;
         };
         const uint32_t cpc = skip_e(prog.start_pc);
-        if (cpc < prog.num_insts && cpc < 255u) {
-            const uint8_t op = prog.insts[cpc].op;
-            if (op >= kNfaOpByte && op <= kNfaOpClass &&
-                skip_e(prog.insts[cpc].out0) == prog.match_pc) {
-                prog._pad = static_cast<uint8_t>(cpc + 1u);
-            }
+        if (cpc < prog.num_insts && cpc < 255u && prog.insts[cpc].op >= kNfaOpByte &&
+            prog.insts[cpc].op <= kNfaOpClass && skip_e(prog.insts[cpc].out0) == prog.match_pc) {
+            prog._pad = static_cast<uint8_t>(cpc + 1u);
         }
     }
+    return true;
 }
 
 __device__ __forceinline__ bool NfaInstMatchesCpExact(const NfaProgramDev &prog, const NfaInst &ins,
@@ -1255,7 +1270,8 @@ __global__ void DictNfaBoolSymNfaWaveKernel(
                 if (check_fsst && s_seg_uniform != 0u && d_entry_state[eid] == 0x80u &&
                     d_entry_vals[eid] == 0u) {
                     ExtStrRowRawOrFsst sp{};
-                    if (ReadDictEntryFastDev(dp, eid, true, 1u, s_seg_base, s_seg_desc, s_fsst, sp)) {
+                    if (ReadDictEntryFastDev(dp, eid, true, 1u, s_seg_base, s_seg_desc, s_fsst, sp) &&
+                        sp.is_fsst != 0u) {
                         const uint8_t mr = HybridFsstSymNfaMatchWaveDev(
                             sp.ptr, sp.len, s_nfa, s_fsst.slen, s_mreq, w_beg, w_cnt);
                         if (mr == 1u && s_mreq.exact_literal_only != 0u) d_entry_vals[eid] = 1u;
@@ -2402,51 +2418,34 @@ int32_t EvalRegexNfaInternal(const TenzzaColumnView *src_col, const TenzzaRegexN
     NfaRewriteDev h_rew{};
     const int32_t crc = CompileNfaSpecHost(*spec, h_prog, h_rew);
     if (crc != TENZZA_STRING_OK) return crc;
-    PostProcessNfaProgHost(*spec, h_prog);
-
+    if (!PostProcessNfaProgHost(*spec, h_prog)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_STRING_OK) return drc;
-
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
     std::shared_ptr<GpuVarcharNativeCompCol> vnative_opt;
     std::shared_ptr<GpuVarcharDictCol> vdict_opt;
     ExtStrInputDev src_dev{};
     const int32_t rrc = ResolveStringInput(*src_col, src_dev, pinned, &vnative_opt, &vdict_opt);
     if (rrc != TENZZA_STRING_OK) return rrc;
-
     uint64_t rows = 0ULL;
-    const int32_t sl_rc =
-        ApplySliceToExtStrInput(src_dev, slice_row_offset, slice_row_count, rows);
+    const int32_t sl_rc = ApplySliceToExtStrInput(src_dev, slice_row_offset, slice_row_count, rows);
     if (sl_rc != TENZZA_STRING_OK) return sl_rc;
-
     if (rows == 0ULL) return TENZZA_STRING_OK;
-    if (rows >= std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
-        return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
-    }
-
+    if (rows >= std::numeric_limits<size_t>::max() / sizeof(uint32_t)) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
     const uint8_t empty_group_fast =
         (spec->op_mode == TENZZA_REGEX_NFA_EXTRACT &&
-         static_cast<uint32_t>(spec->extract_group_idx) > h_prog.num_groups)
-            ? 1u
-            : 0u;
-
+         static_cast<uint32_t>(spec->extract_group_idx) > h_prog.num_groups) ? 1u : 0u;
     auto run_once = [&](const ExtStrInputDev &cur_src,
                         const std::shared_ptr<GpuVarcharNativeCompCol> &cur_vn,
-                        const std::shared_ptr<GpuVarcharDictCol> &cur_dict,
-                        bool &need_flat) -> int32_t {
-        if (spec->op_mode == TENZZA_REGEX_NFA_MATCHES ||
-            spec->op_mode == TENZZA_REGEX_NFA_FULL_MATCH) {
-            return DispatchNfaBool(cur_src, cur_vn, cur_dict, h_prog, rows, dst_out, device_id,
-                                   need_flat);
+                        const std::shared_ptr<GpuVarcharDictCol> &cur_dict, bool &need_flat) -> int32_t {
+        if (spec->op_mode == TENZZA_REGEX_NFA_MATCHES || spec->op_mode == TENZZA_REGEX_NFA_FULL_MATCH) {
+            return DispatchNfaBool(cur_src, cur_vn, cur_dict, h_prog, rows, dst_out, device_id, need_flat);
         }
         if (spec->op_mode == TENZZA_REGEX_NFA_EXTRACT) {
-            return DispatchNfaExtract(cur_src, cur_vn, cur_dict, h_prog, empty_group_fast, rows,
-                                      dst_out, device_id, need_flat);
+            return DispatchNfaExtract(cur_src, cur_vn, cur_dict, h_prog, empty_group_fast, rows, dst_out, device_id, need_flat);
         }
-        return DispatchNfaReplace(cur_src, cur_vn, cur_dict, h_prog, h_rew, replace_out_mode, rows,
-                                  dst_out, device_id, need_flat);
+        return DispatchNfaReplace(cur_src, cur_vn, cur_dict, h_prog, h_rew, replace_out_mode, rows, dst_out, device_id, need_flat);
     };
-
     bool need_flat_fsst = false;
     int32_t rc = run_once(src_dev, vnative_opt, vdict_opt, need_flat_fsst);
     if (rc == TENZZA_STRING_OK && need_flat_fsst) {
@@ -2461,6 +2460,14 @@ int32_t EvalRegexNfaInternal(const TenzzaColumnView *src_col, const TenzzaRegexN
     return rc;
 }
 
+int32_t ValidateRegexNfaSpecHost(const TenzzaRegexNfaSpec &spec) {
+    NfaProgramDev prog{};
+    NfaRewriteDev rew{};
+    const int32_t rc = CompileNfaSpecHost(spec, prog, rew);
+    if (rc != TENZZA_STRING_OK) return rc;
+    return PostProcessNfaProgHost(spec, prog) ? TENZZA_STRING_OK : TENZZA_STRING_ERR_UNSUPPORTED_OP;
+}
+
 } // namespace tenzza::string::nfa
 
 extern "C" {
@@ -2470,18 +2477,11 @@ int32_t tenzza_string_regex_nfa_validate(const char *h_pattern, uint32_t pattern
                                          const char *h_options_or_null, uint32_t options_len,
                                          uint8_t op_mode, int32_t group_idx) {
     TenzzaRegexNfaSpec spec{};
-    spec.op_mode = op_mode;
-    spec.extract_group_idx = group_idx;
-    spec.pattern_len = pattern_len;
-    spec.h_pattern = h_pattern;
-    spec.h_rewrite_or_null = h_rewrite_or_null;
-    spec.rewrite_len = rewrite_len;
-    spec.options_len = options_len;
-    spec.h_options_or_null = h_options_or_null;
-
-    tenzza::string::nfa::NfaProgramDev prog{};
-    tenzza::string::nfa::NfaRewriteDev rew{};
-    return tenzza::string::nfa::CompileNfaSpecHost(spec, prog, rew);
+    spec.op_mode = op_mode; spec.extract_group_idx = group_idx;
+    spec.pattern_len = pattern_len; spec.h_pattern = h_pattern;
+    spec.h_rewrite_or_null = h_rewrite_or_null; spec.rewrite_len = rewrite_len;
+    spec.options_len = options_len; spec.h_options_or_null = h_options_or_null;
+    return tenzza::string::nfa::ValidateRegexNfaSpecHost(spec);
 }
 
 int32_t tenzza_string_regex_nfa_eval(const TenzzaColumnView *src_col,

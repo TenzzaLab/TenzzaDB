@@ -274,47 +274,35 @@ __device__ __forceinline__ bool ParseTimestampFullR8Dev(const uint8_t *p, uint32
     int64_t time_us = 0LL;
     if (!ParseTimeInternalR8Dev(p + pos, len - pos, tpos, time_us, want_ns, ns_out)) return false;
     if (time_us > tenzza::runtime::semantics::kMicrosPerDay) return false;
-    if (time_us == tenzza::runtime::semantics::kMicrosPerDay && ns_out != 0) return false;
     pos += tpos;
     int64_t total_us = 0LL;
     if (!tenzza::runtime::semantics::CheckedAddI64(base_us, time_us, total_us)) return false;
     if (pos < len) {
         if (p[pos] == 'Z') {
             ++pos;
-        } else if (p[pos] == '+' || p[pos] == '-') {
+        } else if (pos + 3u <= len && (p[pos] == '+' || p[pos] == '-') && p[pos + 1u] >= '0' &&
+                   p[pos + 1u] <= '9' && p[pos + 2u] >= '0' && p[pos + 2u] <= '9') {
+            // Exact mirror of DuckDB 1.3.0 Timestamp::TryParseUTCOffset
             const bool neg_o = (p[pos++] == '-');
-            int32_t oh = 0, om = 0, os = 0;
-            if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' || p[pos + 1u] < '0' ||
-                p[pos + 1u] > '9') {
-                return false;
-            }
-            oh = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
+            const int32_t oh = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
             pos += 2u;
-            if (oh > 15) return false;
-            if (pos < len && p[pos] == ':') {
-                ++pos;
-                if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' || p[pos + 1u] < '0' ||
-                    p[pos + 1u] > '9') {
-                    return false;
-                }
-                om = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-                pos += 2u;
-                if (om > 59) return false;
-                if (pos < len && p[pos] == ':') {
-                    ++pos;
-                    if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' || p[pos + 1u] < '0' ||
-                        p[pos + 1u] > '9') {
-                        return false;
-                    }
-                    os = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
+            int32_t om = 0, os = 0;
+            if (pos < len) {
+                const bool colons = (p[pos] == ':');
+                if (colons) ++pos;
+                if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' && p[pos + 1u] >= '0' &&
+                    p[pos + 1u] <= '9') {
+                    om = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
                     pos += 2u;
-                    if (os > 59) return false;
+                    if (pos < len && colons && p[pos] == ':') {
+                        ++pos;
+                        if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' &&
+                            p[pos + 1u] >= '0' && p[pos + 1u] <= '9') {
+                            os = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
+                            pos += 2u;
+                        }
+                    }
                 }
-            } else if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' && p[pos + 1u] >= '0' &&
-                       p[pos + 1u] <= '9') {
-                om = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-                pos += 2u;
-                if (om > 59) return false;
             }
             int64_t delta = (static_cast<int64_t>(oh) * 3600LL + static_cast<int64_t>(om) * 60LL +
                              static_cast<int64_t>(os)) *

@@ -1159,52 +1159,41 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
         return true;
     }
 
-    const uint8_t tsep = s[pos];
-    if (tsep == static_cast<uint8_t>(' ') || tsep == static_cast<uint8_t>('T')) {
-        ++pos;
-        if (tsep == static_cast<uint8_t>(' ')) {
-            while (pos < len && IsAsciiSpace(s[pos])) ++pos;
-        }
-        if (pos == len) return false;
-    } else {
-        return false;
-    }
+    // Mirror DuckDB 1.3.0 Timestamp::TryConvertTimestampTZ + Time::TryConvertInternal(strict=false)
+    if (s[pos] == static_cast<uint8_t>(' ') || s[pos] == static_cast<uint8_t>('T')) ++pos;
+    while (pos < len && IsAsciiSpace(s[pos])) ++pos;
+    if (pos >= len || !IsAsciiDigit(s[pos])) return false;
 
-    int32_t hh = 0;
-    int32_t mm = 0;
-    int32_t ss = 0;
-    int32_t frac_us = 0;
-    if (!ParseDoubleDigitDev(s, len, pos, hh)) return false;
+    int64_t hh = 0LL;
+    int32_t h_digs = 9;
+    while (pos < len && IsAsciiDigit(s[pos])) {
+        if (h_digs-- > 0) hh = hh * 10LL + static_cast<int64_t>(s[pos++] - static_cast<uint8_t>('0'));
+        else return false;
+    }
     if (pos >= len || s[pos++] != static_cast<uint8_t>(':')) return false;
-    if (!ParseDoubleDigitDev(s, len, pos, mm)) return false;
-    if (pos < len && s[pos] == static_cast<uint8_t>(':')) {
-        ++pos;
-        if (!ParseDoubleDigitDev(s, len, pos, ss)) return false;
-        if (pos < len && s[pos] == static_cast<uint8_t>('.')) {
-            ++pos;
-            if (pos >= len || !IsAsciiDigit(s[pos])) return false;
-            int32_t mult = 100000;
-            while (pos < len && IsAsciiDigit(s[pos])) {
-                const int32_t d = static_cast<int32_t>(s[pos++] - static_cast<uint8_t>('0'));
-                if (mult > 0) {
-                    frac_us += d * mult;
-                    mult /= 10;
-                }
-            }
+    int32_t mm = 0, ss = 0;
+    if (pos < len) {
+        if (!ParseDoubleDigitDev(s, len, pos, mm) || mm < 0 || mm >= 60) return false;
+    }
+    if (pos < len) {
+        if (s[pos++] != static_cast<uint8_t>(':')) return false;
+        if (pos < len) {
+            if (!ParseDoubleDigitDev(s, len, pos, ss) || ss < 0 || ss >= 60) return false;
         }
     }
-
-    int64_t time_us = 0LL;
-    if (hh == 24 && mm == 0 && ss == 0 && frac_us == 0) {
-        time_us = tenzza::runtime::semantics::kMicrosPerDay;
-    } else if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59) {
-        time_us = (static_cast<int64_t>(hh) * 3600LL + static_cast<int64_t>(mm) * 60LL +
-                   static_cast<int64_t>(ss)) *
-                      1000000LL +
-                  static_cast<int64_t>(frac_us);
-    } else {
-        return false;
+    int64_t frac_us = 0LL;
+    if (pos < len && s[pos] == static_cast<uint8_t>('.')) {
+        ++pos;
+        int64_t mult = 100000LL;
+        while (pos < len && IsAsciiDigit(s[pos])) {
+            if (mult > 0LL) frac_us += static_cast<int64_t>(s[pos] - static_cast<uint8_t>('0')) * mult;
+            ++pos;
+            mult /= 10LL;
+        }
     }
+    const int64_t time_us = hh * 3600000000LL + static_cast<int64_t>(mm) * 60000000LL +
+                            static_cast<int64_t>(ss) * 1000000LL + frac_us;
+    if (time_us > tenzza::runtime::semantics::kMicrosPerDay) return false;
 
     int64_t total_us = 0LL;
     if (!tenzza::runtime::semantics::CheckedAddI64(base_us, time_us, total_us)) return false;
@@ -1212,24 +1201,31 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
     if (pos < len) {
         if (s[pos] == static_cast<uint8_t>('Z')) {
             ++pos;
-        } else if (s[pos] == static_cast<uint8_t>('+') || s[pos] == static_cast<uint8_t>('-')) {
+        } else if (pos + 3u <= len &&
+                   (s[pos] == static_cast<uint8_t>('+') || s[pos] == static_cast<uint8_t>('-')) &&
+                   IsAsciiDigit(s[pos + 1u]) && IsAsciiDigit(s[pos + 2u])) {
+            // Exact mirror of DuckDB 1.3.0 Timestamp::TryParseUTCOffset
             const bool neg_off = (s[pos++] == static_cast<uint8_t>('-'));
-            int32_t oh = 0;
-            int32_t om = 0;
-            int32_t os = 0;
-            if (!ParseDoubleDigitDev(s, len, pos, oh) || oh > 15) return false;
-            if (pos < len && s[pos] == static_cast<uint8_t>(':')) {
-                ++pos;
-                if (!ParseDoubleDigitDev(s, len, pos, om) || om > 59) return false;
-                if (pos < len && s[pos] == static_cast<uint8_t>(':')) {
-                    ++pos;
-                    if (!ParseDoubleDigitDev(s, len, pos, os) || os > 59) return false;
+            const int32_t oh = static_cast<int32_t>(s[pos] - '0') * 10 +
+                               static_cast<int32_t>(s[pos + 1u] - '0');
+            pos += 2u;
+            int32_t om = 0, os = 0;
+            if (pos < len) {
+                const bool colons = (s[pos] == static_cast<uint8_t>(':'));
+                if (colons) ++pos;
+                if (pos + 2u <= len && IsAsciiDigit(s[pos]) && IsAsciiDigit(s[pos + 1u])) {
+                    om = static_cast<int32_t>(s[pos] - '0') * 10 +
+                         static_cast<int32_t>(s[pos + 1u] - '0');
+                    pos += 2u;
+                    if (pos < len && colons && s[pos] == static_cast<uint8_t>(':')) {
+                        ++pos;
+                        if (pos + 2u <= len && IsAsciiDigit(s[pos]) && IsAsciiDigit(s[pos + 1u])) {
+                            os = static_cast<int32_t>(s[pos] - '0') * 10 +
+                                 static_cast<int32_t>(s[pos + 1u] - '0');
+                            pos += 2u;
+                        }
+                    }
                 }
-            } else if (pos + 1u < len && IsAsciiDigit(s[pos]) && IsAsciiDigit(s[pos + 1u])) {
-                om = static_cast<int32_t>(s[pos] - '0') * 10 +
-                     static_cast<int32_t>(s[pos + 1u] - '0');
-                pos += 2u;
-                if (om > 59) return false;
             }
             int64_t delta =
                 (static_cast<int64_t>(oh) * 3600LL + static_cast<int64_t>(om) * 60LL +
@@ -1238,16 +1234,19 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
             if (neg_off) delta = -delta;
             if (!tenzza::runtime::semantics::CheckedSubI64(total_us, delta, total_us)) return false;
         } else if (s[pos] == static_cast<uint8_t>(' ')) {
-            uint32_t sp_pos = pos;
-            while (sp_pos < len && IsAsciiSpace(s[sp_pos])) ++sp_pos;
-            if (sp_pos < len) {
-                if (MatchCiLiteral(s, len, sp_pos, "utc", 3u)) {
-                    pos = sp_pos + 3u;
-                } else {
-                    return false;
-                }
-            } else {
-                pos = sp_pos;
+            ++pos;
+            const uint32_t tz_start = pos;
+            while (pos < len) {
+                const uint8_t c = s[pos];
+                const bool ok_c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                  (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '+' ||
+                                  c == '-';
+                if (!ok_c) break;
+                ++pos;
+            }
+            const uint32_t tz_len = pos - tz_start;
+            if (tz_len != 0u && !(tz_len == 3u && MatchCiLiteral(s, len, tz_start, "utc", 3u))) {
+                return false;
             }
         } else {
             return false;
