@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -38,9 +39,31 @@ namespace tenzza {
 bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state, const DeviceTable &tbl,
                                          ColumnDataCollection &dst);
 
+namespace scan_source_detail {
+DeviceTable ExecuteUnifiedFilterNodeWithCb(ExecRuntimeState &state, const ExecNode &node,
+                                           const PipelineNodeExecCallback *child_cb);
+DeviceTable ExecuteUnifiedProjectionNodeWithCb(ExecRuntimeState &state, const ExecNode &node,
+                                               const PipelineNodeExecCallback *child_cb);
+} // namespace scan_source_detail
+
 namespace {
 
-inline uint32_t ClampStreamCount(uint32_t n) { return n < 2u ? 2u : (n > 3u ? 3u : n); }
+inline uint32_t ClampStreamCount(uint32_t n) { return n <= 1u ? 1u : (n > 3u ? 3u : n); }
+
+bool NeedsMultiStreamRing(const ClientContext &client, const GpuPipelineGraph &graph,
+                          const ExecNode *root_opt) {
+    if (scan_source_detail::ReadConfiguredMorselRows(client) > 0ULL) return true;
+    if (root_opt != nullptr && root_opt->phys_plan.use_morsel_streaming) return true;
+    for (size_t i = 0u; i < graph.stages.size(); ++i) {
+        const GpuPipelineStage &st = graph.stages[i];
+        for (size_t j = 0u; j < st.physical_nodes.size(); ++j)
+            if (st.physical_nodes[j] && st.physical_nodes[j]->use_morsel_streaming) return true;
+        for (size_t j = 0u; j < st.nodes.size(); ++j)
+            if (st.nodes[j] && st.nodes[j]->phys_plan.use_morsel_streaming) return true;
+    }
+    const char *eb = std::getenv("TENZZA_VRAM_BUDGET_MB");
+    return eb != nullptr && eb[0] != '\0';
+}
 
 bool DetectVramPrecheckSkipped(const GpuPipelineGraph &graph, const ExecNode *root_opt,
                                uint64_t &req_out, std::string &reason_out) {
@@ -175,11 +198,9 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
         case ExecNodeKind::EXPRESSION_GET:
             res = scan_source_detail::ExecuteUnifiedScanNode(state, node); break;
         case ExecNodeKind::FILTER:
-            if (!TryExecuteQualifyTopKFilter(state, node, res))
-                res = scan_source_detail::ApplyFilterNodeOnMorselCore(state, node, child_cb(*node.children[0]));
-            break;
+            res = scan_source_detail::ExecuteUnifiedFilterNodeWithCb(state, node, &child_cb); break;
         case ExecNodeKind::PROJECTION:
-            res = scan_source_detail::ExecuteUnifiedProjectionNodeWithInput(state, node, child_cb(*node.children[0])); break;
+            res = scan_source_detail::ExecuteUnifiedProjectionNodeWithCb(state, node, &child_cb); break;
         case ExecNodeKind::AGGREGATE: {
             bool custom_ok = false;
             { window_sort_setop_detail::ScopedWssActivePlanGuard rp(state, nullptr); custom_ok = TryExecuteCustomDistinctAggregateNode(state, node, res, nullptr); }
@@ -236,7 +257,7 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
 PipelineStreamContext::PipelineStreamContext(DeviceId device_id, uint32_t num_streams, uint64_t external_cancel_token)
     : device_id_(device_id), num_streams_(ClampStreamCount(num_streams)),
       stream_ring_handle_(0ULL), cancel_token_handle_(external_cancel_token), owns_cancel_token_(false) {
-    if (!IsPrimitivesEngineLoadedNow()) return;
+    if (num_streams_ <= 1u || !IsPrimitivesEngineLoadedNow()) return;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (cancel_token_handle_ == 0ULL && papi.HasCancelTokenApi()) {
         uint64_t tok = 0ULL;
@@ -345,6 +366,7 @@ bool PipelineBufferRegistry::ReleaseConsumer(uint32_t buffer_id, const PipelineS
 }
 
 void PipelineBufferRegistry::DrainAllOnAbort(const PipelineStreamContext &stream_ctx) noexcept {
+    if (entries_.empty()) return;
     stream_ctx.SyncAllNoThrow(); entries_.clear();
 }
 
@@ -368,7 +390,8 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
         throw GpuVramBudgetExceeded(req_bytes, 0ULL, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + skip_reason);
     }
 
-    PipelineStreamContext stream_ctx(device_id, 3u, 0ULL);
+    const bool need_stream_ring = NeedsMultiStreamRing(exec_ctx.client, graph, root_opt);
+    PipelineStreamContext stream_ctx(device_id, need_stream_ring ? 3u : 1u, 0ULL);
     PipelineBufferRegistry registry;
     ScopedRegistryDrain abort_guard(registry, stream_ctx);
     cte_delim_detail::CteRegistryState cte_reg_state;
@@ -422,7 +445,7 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
             }
         }
         if (!fast_handled) stage_out = ExecutePipelineNodeNative(rt, *root_opt, stream_ctx, registry, cte_reg_state, &aqe_driver, slot);
-        stream_ctx.SyncAll();
+        if (stream_ctx.HasActiveRing()) stream_ctx.SyncAll();
         dag_cache.Clear(); stats_out.executed_on_gpu = true;
         if (!TryDrainHostBackedTableToCollection(rt, stage_out, out_collection)) {
             EnsureHostTableUploadedToGpu(rt, stage_out);
@@ -469,7 +492,8 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
             for (size_t u = 0u; u < stage.upstream_stage_ids.size(); ++u) (void)registry.ReleaseConsumer(stage.upstream_stage_ids[u], stream_ctx, slot);
         }
         if (root_opt != nullptr && !root_executed) { uint64_t ob = 0ULL; bool ms = false; execute_root_native(0u, ob, ms); }
-        stream_ctx.SyncAll(); registry.DrainAllOnAbort(stream_ctx);
+        if (stream_ctx.HasActiveRing() && !root_executed) stream_ctx.SyncAll();
+        registry.DrainAllOnAbort(stream_ctx);
         outcome.executed_on_gpu = true; outcome.cpu_fallback_requested = false;
         outcome.aqe_triggers = aqe_driver.RecordedTriggers();
         return outcome;

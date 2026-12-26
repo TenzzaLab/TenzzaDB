@@ -127,6 +127,7 @@ bool IsUnconditionallyRecursiveFunc(const std::string &lname) {
         "regexp_matches", "regexp_full_match", "regexp_extract",
         "__internal_compress_string_utinyint", "__internal_compress_string_usmallint",
         "__internal_compress_string_uinteger", "__internal_compress_string_ubigint",
+        "__internal_compress_string_hugeint",
         "__internal_decompress_string", "length_grapheme", "left_grapheme", "right_grapheme",
         "substring_grapheme", "substr_grapheme", "hash", "md5", "md5_number", "md5_number_lower",
         "md5_number_upper", "sha256", "hex", "to_hex", "from_hex", "base64", "from_base64", "bin",
@@ -746,18 +747,9 @@ bool ContainsErrorFunction(const Expression &expr) {
     return found;
 }
 
-bool TryFormatTextOnGpu(ExecRuntimeState &state, const DeviceColumn &src, const LogicalType &target, DeviceColumn &out) {
-    TenzzaTextFormat fmt = {};
-    if (target.id() != LogicalTypeId::VARCHAR || src.dtype != ResolveColumnType(src.logical_type).dtype) return false;
-    if (!ResolveTextFormat(src.logical_type, fmt)) {
-        int32_t om = 0; uint8_t ti = 0u; std::string tn;
-        if (src.logical_type.id() != LogicalTypeId::TIMESTAMP_TZ ||
-            !dyn_dispatch::TryQueryFixedSessionTz(state.exec_ctx.client, om, ti, tn) ||
-            !ResolveTextFormatWithTz(src.logical_type, om, fmt)) return false;
-    }
-    const StringExprEngineApiTable &api = GetStringExprEngineApi();
-    const bool typed = api.string_cast_typed_to_varchar != nullptr;
-    if (!typed && (fmt.domain != TENZZA_TEXT_INT_OR_BOOL || !api.string_cast_int_to_varchar)) return false;
+bool TryFormatTextDirectOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
+                              const LogicalType &target, const TenzzaTextFormat &fmt,
+                              const StringExprEngineApiTable &api, bool typed, DeviceColumn &out) {
     const int32_t dev = state.device_id;
     DeviceColumn flat = src.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(src, dev) : ShareColumn(src);
     const TenzzaColumnView sv = flat.MakeView();
@@ -769,7 +761,10 @@ bool TryFormatTextOnGpu(ExecRuntimeState &state, const DeviceColumn &src, const 
         const int32_t rc = typed ? api.string_cast_typed_to_varchar(&sv, &fmt, &dv, dev)
                                  : api.string_cast_int_to_varchar(&sv, &dv, dev);
         if (rc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL) {
-            if (typed || pass || dv.byte_count <= cap || dv.byte_count > 0xF0000000ULL) return false;
+            if (typed || pass || dv.byte_count <= cap || dv.byte_count > 0xF0000000ULL) {
+                throw FlatVarcharOverflowException(
+                    "NATIVE_PLAN_UNAVAILABLE: TryFormatTextOnGpu: materialized flat VARCHAR output exceeds 32-bit offset limit");
+            }
             cap = dv.byte_count; continue;
         }
         if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return false;
@@ -784,6 +779,59 @@ bool TryFormatTextOnGpu(ExecRuntimeState &state, const DeviceColumn &src, const 
         out = std::move(res); return true;
     }
     return false;
+}
+
+bool TryFormatTextOnGpu(ExecRuntimeState &state, const DeviceColumn &src, const LogicalType &target, DeviceColumn &out) {
+    TenzzaTextFormat fmt = {};
+    if (target.id() != LogicalTypeId::VARCHAR || src.dtype != ResolveColumnType(src.logical_type).dtype) return false;
+    if (!ResolveTextFormat(src.logical_type, fmt)) {
+        int32_t om = 0; uint8_t ti = 0u; std::string tn;
+        if (src.logical_type.id() != LogicalTypeId::TIMESTAMP_TZ ||
+            !dyn_dispatch::TryQueryFixedSessionTz(state.exec_ctx.client, om, ti, tn) ||
+            !ResolveTextFormatWithTz(src.logical_type, om, fmt)) return false;
+    }
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    const bool typed = api.string_cast_typed_to_varchar != nullptr;
+    if (!typed && (fmt.domain != TENZZA_TEXT_INT_OR_BOOL || !api.string_cast_int_to_varchar)) return false;
+    const int32_t dev = state.device_id;
+    const DeviceTable *act = dyn_dispatch::GetActiveFilterMaskTable(state);
+    const bool has_mask = (act != nullptr && act->has_filter_bitmask && !act->filter_bitmask.Empty() &&
+                           act->row_count == src.row_count && src.row_count > 0ULL);
+    auto format_compacted_active = [&](bool &handled_out) -> bool {
+        handled_out = false;
+        if (!has_mask) return false;
+        DeviceBuffer owned_ids; const uint32_t *ids_ptr = nullptr; uint64_t surv = src.row_count;
+        if (!ResolveFilterSurvivingRowsOnGpu(state, *act, owned_ids, ids_ptr, surv) || surv >= src.row_count) {
+            return false;
+        }
+        handled_out = true;
+        if (surv == 0ULL) {
+            out = MakeAllNullColumnOnGpu(target, src.row_count, dev);
+            return true;
+        }
+        DeviceColumn compact_src = GatherColumn(src, reinterpret_cast<const int32_t *>(ids_ptr), surv, false, dev);
+        state.RecordKernelLaunch(1ULL);
+        owned_ids.Reset();
+        DeviceColumn compact_out;
+        if (!TryFormatTextDirectOnGpu(state, compact_src, target, fmt, api, typed, compact_out)) return false;
+        out = ScatterCompactedColumnToMaskOnGpu(state, compact_out, act->filter_bitmask, src.row_count);
+        return true;
+    };
+    if (has_mask && act->has_filter_surviving_count && act->filter_surviving_count * 2ULL < src.row_count) {
+        bool handled = false;
+        const bool ok = format_compacted_active(handled);
+        if (handled) return ok;
+    }
+    try {
+        return TryFormatTextDirectOnGpu(state, src, target, fmt, api, typed, out);
+    } catch (const FlatVarcharOverflowException &) {
+        if (has_mask) {
+            bool handled = false;
+            const bool ok = format_compacted_active(handled);
+            if (handled) return ok;
+        }
+        throw;
+    }
 }
 
 void CollectReferencedInputCols(const Expression &expr, const DeviceTable &input,

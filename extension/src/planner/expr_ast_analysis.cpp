@@ -134,12 +134,19 @@ bool IsNonThrowingExprRec(const Expression &expr, NonThrowingProofMode mode, int
         bool ok = in_list(kCommonSafe, sizeof(kCommonSafe) / sizeof(kCommonSafe[0])) ||
                   (ret_flt && in_list(kCommonFlt, sizeof(kCommonFlt) / sizeof(kCommonFlt[0])));
         if (!ok && mode == NonThrowingProofMode::PAYLOAD_PRUNER) {
-            ok = StringUtil::StartsWith(ln, "__internal_decompress_") || ln == "sign" || ln == "date_trunc" || ln == "date_part" || ln == "extract" ||
+            ok = StringUtil::StartsWith(ln, "__internal_decompress_") ||
+                 StringUtil::StartsWith(ln, "__internal_compress_string_") ||
+                 StringUtil::StartsWith(ln, "__internal_compress_integral_") ||
+                 ln == "sign" || ln == "date_trunc" || ln == "date_part" || ln == "extract" ||
                  (ret_flt && (ln == "exp" || ln == "round")) ||
                  ((ln == "regexp_replace" || ln == "regexp_matches" || ln == "regexp_full_match" || (ln == "regexp_extract" && fn.children.size() == 2u)) &&
                   fn.children.size() >= 2u && fn.children[1] && fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
         } else if (!ok) {
-            ok = in_list(kScanExtra, sizeof(kScanExtra) / sizeof(kScanExtra[0])) || (ret_flt && (ln == "sign" || ln == "ceiling")) ||
+            ok = in_list(kScanExtra, sizeof(kScanExtra) / sizeof(kScanExtra[0])) ||
+                 StringUtil::StartsWith(ln, "__internal_decompress_") ||
+                 StringUtil::StartsWith(ln, "__internal_compress_string_") ||
+                 StringUtil::StartsWith(ln, "__internal_compress_integral_") ||
+                 (ret_flt && (ln == "sign" || ln == "ceiling")) ||
                  ((ln == "regexp_replace" || ln == "regexp_matches" || ln == "regexp_extract") &&
                   fn.children.size() >= 2u && fn.children[1] && fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) ||
                  ((ln == "date_trunc" || ln == "datetrunc" || ln == "date_part" || ln == "datepart" || ln == "extract") &&

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace duckdb {
@@ -284,6 +285,31 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
                                         violation);
             }
             return false;
+        }
+
+        // Shape-First VRAM/memory-bounded guard: gate HashAggregate -> HashGroupedPartitioned
+        // proposals strictly on real physical VRAM pressure (tight headroom or vram_trigger_bytes
+        // breach), never blind input-row overrides (`observed_rows >= 8M`) or static NDV guesses.
+        if (breaker.kind == PipelineBreakerKind::HashAggregate &&
+            candidate.agg_strategy_changed &&
+            candidate.target_agg_strategy == AggStrategy::HashGroupedPartitioned) {
+            static const uint64_t kTightHeadroomBytes = 4ULL << 30;
+            const bool known_free =
+                (live_free > 0ULL && live_free != std::numeric_limits<uint64_t>::max());
+            const uint64_t mem_bytes =
+                actual.is_measured_actual
+                    ? actual.base.actual_bytes
+                    : (breaker.estimated_bytes > 0ULL ? breaker.estimated_bytes
+                                                      : actual.base.actual_bytes);
+            const bool tight_headroom =
+                known_free &&
+                (live_free < kTightHeadroomBytes ||
+                 (mem_bytes > 0ULL && mem_bytes * 2ULL > live_free));
+            const bool vram_trigger_hit =
+                (policy.vram_trigger_bytes > 0ULL && mem_bytes > policy.vram_trigger_bytes);
+            if (!tight_headroom && !vram_trigger_hit) {
+                return false;
+            }
         }
 
         outcome_out = candidate;

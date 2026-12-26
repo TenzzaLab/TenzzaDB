@@ -5,12 +5,19 @@
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO SC-07 tier-flag tokens.
 #pragma once
 
+#include "abi/engine_loader.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_pruner_helpers.hpp"
+#include "planner/expr_ast_analysis.hpp"
+#include "storage/duckdb_storage_stats.hpp"
+#include "storage/tzdb_gpu_rg_loader.hpp"
+#include "storage/tzdb_store.hpp"
+#include "tenzza_storage_api.h"
 
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -19,7 +26,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -130,6 +139,324 @@ inline DeviceTable DedupKeyColsOnlyOnGpu(ExecRuntimeState &state, DeviceTable &k
     return out;
 }
 
+inline void MergeDistinctBatchOnGpu(ExecRuntimeState &state, const ExecNode &cur,
+                                    const vector<unique_ptr<Expression>> &key_exprs,
+                                    const vector<ColumnBinding> &child_bindings,
+                                    bool is_zero_agg_node, DeviceTable &&batch_in,
+                                    DeviceTable &accum, bool &have_accum) {
+    if (batch_in.row_count == 0ULL) return;
+    DeviceTable batch_dedup;
+    if (is_zero_agg_node) {
+        DeviceTable ktbl; ktbl.row_count = batch_in.row_count; ktbl.device_id = state.device_id;
+        ktbl.columns.reserve(key_exprs.size());
+        for (size_t k = 0u; k < key_exprs.size(); ++k) {
+            ktbl.columns.push_back(EvaluateExprOnGpu(state, batch_in, *key_exprs[k], ExprLoweringSite::GROUP_BY_KEY));
+        }
+        batch_dedup = DedupKeyColsOnlyOnGpu(state, ktbl, cur.output_types, cur.output_bindings);
+    } else if (key_exprs.empty()) {
+        std::vector<idx_t> all_cols(batch_in.columns.size());
+        for (idx_t c = 0u; c < batch_in.columns.size(); ++c) all_cols[c] = c;
+        batch_dedup = DeduplicateTableOnGpu(state, batch_in, all_cols);
+        batch_dedup.bindings = cur.output_bindings;
+    } else {
+        batch_dedup = DedupByKeyExprsOnGpu(state, batch_in, key_exprs, cur.output_bindings, true);
+    }
+    if (batch_dedup.row_count == 0ULL) return;
+    if (!have_accum) { accum = std::move(batch_dedup); have_accum = true; return; }
+    std::vector<DeviceTable> pair_t;
+    pair_t.push_back(std::move(accum));
+    pair_t.push_back(std::move(batch_dedup));
+    DeviceTable cat = ConcatDeviceTablesOnGpu(state, pair_t, cur.output_types, cur.output_bindings);
+    pair_t.clear();
+    if (is_zero_agg_node) accum = DedupKeyColsOnlyOnGpu(state, cat, cur.output_types, cur.output_bindings);
+    else if (key_exprs.empty()) {
+        std::vector<idx_t> all_cols(cat.columns.size());
+        for (idx_t c = 0u; c < cat.columns.size(); ++c) all_cols[c] = c;
+        accum = DeduplicateTableOnGpu(state, cat, all_cols); accum.bindings = cur.output_bindings;
+    } else {
+        cat.bindings = child_bindings;
+        accum = DedupByKeyExprsOnGpu(state, cat, key_exprs, cur.output_bindings, false);
+    }
+}
+
+// Direct general streaming early-stop over [0..2 PROJECTION] -> [0..1 FILTER] -> SEQ_SCAN(.tzdb)
+// BEFORE calling ExecuteExecNode (works for ANY column type, cold or warm, DS=0 or DS=1):
+//   - Warm resident: growing GPU slices (4K -> 32K -> 256K -> 2M) without scanning/filtering 100M rows!
+//   - Cold .tzdb: tiny 512-row point-extract prefix (unfiltered) or 1-RG-at-a-time streaming (capped at 8 RGs)!
+inline bool TryStreamDirectScanForDistinctLimit(ExecRuntimeState &state, const ExecNode &cur,
+                                                const vector<unique_ptr<Expression>> &key_exprs,
+                                                bool is_zero_agg_node, uint64_t target_rows,
+                                                DeviceTable &accum_out, bool &have_accum_out) {
+    have_accum_out = false;
+    const ExecNode *ch = cur.children[0].get();
+    std::vector<const ExecNode *> mid_projs;
+    while (ch && ch->kind == ExecNodeKind::PROJECTION && mid_projs.size() < 2u) {
+        if (ch->children.size() != 1u || !ch->children[0] || ch->expressions.size() != ch->output_bindings.size()) return false;
+        for (size_t i = 0u; i < ch->expressions.size(); ++i) {
+            if (!ch->expressions[i]) return false;
+            CheckNonBinaryCollationOrThrow(*ch->expressions[i]);
+            if (!pruner_helpers::IsNonThrowingPayloadExpr(*ch->expressions[i])) return false;
+        }
+        mid_projs.push_back(ch);
+        ch = ch->children[0].get();
+    }
+    const ExecNode *flt_node = nullptr;
+    if (ch && ch->kind == ExecNodeKind::FILTER && ch->children.size() == 1u && ch->children[0]) {
+        flt_node = ch;
+        ch = ch->children[0].get();
+    }
+    if (!ch || ch->kind != ExecNodeKind::SEQ_SCAN || !ch->bind_data || !ch->table_function.projection_pushdown) return false;
+    const ExecNode &scan_node = *ch;
+    for (size_t i = 0u; i < scan_node.expressions.size(); ++i)
+        if (scan_node.expressions[i] && ExprContainsErrorFunction(*scan_node.expressions[i])) return false;
+    if (flt_node) {
+        for (size_t i = 0u; i < flt_node->expressions.size(); ++i)
+            if (flt_node->expressions[i] && ExprContainsErrorFunction(*flt_node->expressions[i])) return false;
+    }
+    std::shared_ptr<TzdbTableHandle> tz = ast_analysis::ResolveTzdbHandleForScan(state.exec_ctx.client, scan_node);
+    if (!tz || tz->rg_count() == 0u || tz->total_rows() == 0ULL ||
+        tz->total_rows() > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
+
+    const bool use_proj_ids = !scan_node.projection_ids.empty();
+    const size_t n_scan_out = scan_node.output_bindings.size();
+    std::vector<idx_t> scan_out_rel(n_scan_out);
+    for (size_t i = 0u; i < n_scan_out; ++i) {
+        if (use_proj_ids && i >= scan_node.projection_ids.size()) return false;
+        const idx_t rc = use_proj_ids ? scan_node.projection_ids[i] : static_cast<idx_t>(i);
+        if (rc >= scan_node.column_ids.size()) return false;
+        scan_out_rel[i] = rc;
+    }
+
+    bool has_tf = false;
+    if (scan_node.table_filters) {
+        for (const auto &e : scan_node.table_filters->filters) if (e.second) { has_tf = true; break; }
+    }
+    const bool has_flt = has_tf || !scan_node.expressions.empty() || (flt_node && !flt_node->expressions.empty());
+    const vector<ColumnBinding> &child_bindings = cur.children[0]->output_bindings;
+    const TenzzaColumnStoreAPI *store = NativeEngineBackend::FastGpuColumnStoreAPI();
+
+    // Collect needed columns for filter + distinct/agg keys (never decoding unused columns!).
+    std::vector<TzdbGpuColSpec> needed_cols;
+    std::unordered_map<idx_t, size_t> rel_to_nslot;
+    auto reg_rel = [&](idx_t rel) -> bool {
+        if (rel_to_nslot.count(rel)) return true;
+        if (rel >= scan_node.column_ids.size()) return false;
+        const ColumnIndex &ci = scan_node.column_ids[rel]; TzdbGpuColSpec sp;
+        if (ci.IsRowIdColumn()) sp = TzdbGpuColSpec(StorageIndex(0u), 0xFFFFFFFFu, LogicalType::BIGINT, TENZZA_DTYPE_I64, false, true);
+        else if (ci.IsVirtualColumn()) return false;
+        else {
+            const uint32_t cidx = static_cast<uint32_t>(ci.GetPrimaryIndex());
+            if (cidx >= tz->num_cols() || tz->col_schema(cidx).logical_type == TZDB_TYPE_HUGEINT) return false;
+            const LogicalType &lt = tz->duckdb_types()[cidx]; std::string coll; TenzzaDType dt = TENZZA_DTYPE_I64;
+            if (HasNonBinaryVarcharCollationInType(lt, coll) || !TryMapLogicalTypeToBridgeDType(lt, dt) || dt == TENZZA_DTYPE_I128) return false;
+            sp = TzdbGpuColSpec(StorageIndex(cidx), cidx, lt, dt, (tz->col_schema(cidx).logical_type == TZDB_TYPE_VARCHAR || dt == TENZZA_DTYPE_VARCHAR), false);
+        }
+        rel_to_nslot[rel] = needed_cols.size();
+        needed_cols.push_back(sp);
+        return true;
+    };
+    if (scan_node.table_filters) {
+        for (const auto &e : scan_node.table_filters->filters) if (e.second && !reg_rel(e.first)) return false;
+    }
+    for (size_t i = 0u; i < n_scan_out; ++i) if (!reg_rel(scan_out_rel[i])) return false;
+
+    std::vector<TzdbGpuColSpec> scan_out_specs; scan_out_specs.reserve(n_scan_out);
+    for (size_t i = 0u; i < n_scan_out; ++i) scan_out_specs.push_back(needed_cols[rel_to_nslot[scan_out_rel[i]]]);
+
+    std::vector<uint32_t> surviving_rgs; uint32_t pruned_rgs = 0u;
+    ast_analysis::PruneTzdbRowGroupsForEarlyStop(*tz, scan_node, flt_node, needed_cols, scan_out_specs, rel_to_nslot, surviving_rgs, pruned_rgs);
+    SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(tz->transport_kind()));
+    if (pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pruned_rgs));
+    if (surviving_rgs.empty()) return true;
+
+    vector<unique_ptr<Expression>> tf_exprs;
+    if (scan_node.table_filters) {
+        for (const auto &e : scan_node.table_filters->filters) {
+            if (!e.second) continue;
+            const size_t sl = rel_to_nslot[e.first];
+            unique_ptr<Expression> ref = make_uniq<BoundReferenceExpression>(needed_cols[sl].logical_type, sl);
+            tf_exprs.push_back(e.second->ToExpression(*ref));
+        }
+    }
+
+    auto filter_and_project_window = [&](DeviceTable &raw_tbl, DeviceTable &child_out) -> bool {
+        auto compact_preds = [&](DeviceTable &t, const vector<unique_ptr<Expression>> &ps) {
+            if (t.row_count == 0ULL || ps.empty()) return;
+            DeviceColumn pc = EvaluateConjunctionOnGpu(state, t, ps, ExprLoweringSite::WHERE_FILTER);
+            if (pc.IsStoreRef()) EnsureFlatOnGpu(pc, state.device_id);
+            if (pc.dtype != TENZZA_DTYPE_BOOL) pc = CastColumnOnGpu(state, pc, LogicalType::BOOLEAN);
+            t.has_filter_bitmask = true; t.filter_bitmask = PackBoolColumnToBitmaskOnGpu(pc, state.device_id);
+            t.has_filter_surviving_count = false; t.filter_surviving_count = 0ULL; t.filter_surviving_row_ids.Reset();
+            EnsureCompactedOnGpu(t, state.device_id);
+        };
+        if (!tf_exprs.empty()) compact_preds(raw_tbl, tf_exprs);
+        if (raw_tbl.row_count == 0ULL) { child_out = DeviceTable(); return true; }
+        DeviceTable st; st.row_count = raw_tbl.row_count; st.device_id = state.device_id; st.bindings = scan_node.output_bindings;
+        st.columns.reserve(n_scan_out);
+        for (size_t i = 0u; i < n_scan_out; ++i) {
+            DeviceColumn c = ShareColumn(raw_tbl.columns[rel_to_nslot[scan_out_rel[i]]]);
+            if (i < scan_node.output_types.size() && c.logical_type != scan_node.output_types[i]) c = CastColumnOnGpu(state, c, scan_node.output_types[i]);
+            st.columns.push_back(std::move(c));
+        }
+        if (!scan_node.expressions.empty()) compact_preds(st, scan_node.expressions);
+        if (st.row_count == 0ULL) { child_out = DeviceTable(); return true; }
+        if (flt_node) {
+            if (!flt_node->expressions.empty()) compact_preds(st, flt_node->expressions);
+            if (st.row_count == 0ULL) { child_out = DeviceTable(); return true; }
+            if (!flt_node->projection_map.empty()) {
+                DeviceTable mapped; mapped.row_count = st.row_count; mapped.device_id = state.device_id; mapped.bindings = flt_node->output_bindings;
+                mapped.columns.reserve(flt_node->projection_map.size());
+                for (size_t p = 0u; p < flt_node->projection_map.size(); ++p) mapped.columns.push_back(ShareColumn(st.columns[flt_node->projection_map[p]]));
+                st = std::move(mapped);
+            } else st.bindings = flt_node->output_bindings;
+        }
+        for (size_t mp = mid_projs.size(); mp > 0u; --mp) {
+            st = ApplyProjectionOnTable(state, *mid_projs[mp - 1u], st);
+        }
+        child_out = std::move(st);
+        return true;
+    };
+
+    bool all_warm = !needed_cols.empty() && (state.device_id == 0 && store != nullptr && store->has_col != nullptr);
+    for (size_t c = 0u; all_warm && c < needed_cols.size(); ++c) {
+        if (needed_cols[c].is_row_id ||
+            store->has_col(TenzzaColKey{tz->table_hash(), tz->total_rows(), needed_cols[c].cidx, 0u}) == TENZZA_COL_ABSENT) {
+            all_warm = false;
+        }
+    }
+
+    // Fast Path D3: Warm resident growing-window streaming (4K -> 32K -> 256K -> 2M) without
+    // running the filter over all 100M rows first!
+#ifdef TENZZA_PACKED_VARCHAR_130
+    if (all_warm) {
+        StoreScanSource src;
+        if (TryResolveStoreScanSource(state, scan_node, src)) {
+            std::vector<StoreColSpec> nspecs; nspecs.reserve(needed_cols.size());
+            for (size_t c = 0u; c < needed_cols.size(); ++c) {
+                StoreColSpec sp; sp.cidx = needed_cols[c].cidx; sp.logical_type = needed_cols[c].logical_type;
+                sp.dtype = needed_cols[c].dtype; sp.is_varchar = needed_cols[c].is_varchar; sp.is_row_id = needed_cols[c].is_row_id;
+                nspecs.push_back(sp);
+            }
+            std::unordered_map<uint32_t, DeviceColumn> rrefs;
+            if (EnsureStoreBaseColumnRefs(state, src, nspecs, rrefs)) {
+                std::vector<std::pair<uint64_t, uint64_t>> spans;
+                for (size_t i = 0u; i < surviving_rgs.size(); ++i) {
+                    const uint64_t rs = tz->row_start(surviving_rgs[i]), rc = static_cast<uint64_t>(tz->row_count(surviving_rgs[i]));
+                    if (!rc) continue;
+                    if (!spans.empty() && spans.back().first + spans.back().second == rs) spans.back().second += rc;
+                    else spans.push_back(std::make_pair(rs, rc));
+                }
+                static const uint64_t kWinSchedule[4] = {4096ULL, 32768ULL, 262144ULL, 2097152ULL};
+                size_t sp_idx = 0u; uint64_t sp_off = 0ULL;
+                for (size_t wstep = 0u; wstep < 4u && sp_idx < spans.size(); ++wstep) {
+                    CheckQueryCancelled(state.exec_ctx.client);
+                    uint64_t want_w = std::max<uint64_t>(kWinSchedule[wstep], target_rows * 4ULL);
+                    std::vector<std::pair<uint64_t, uint64_t>> sub_spans; uint64_t w_rows = 0ULL;
+                    while (sp_idx < spans.size() && w_rows < want_w) {
+                        const uint64_t avail = spans[sp_idx].second - sp_off;
+                        const uint64_t take_s = std::min<uint64_t>(avail, want_w - w_rows);
+                        sub_spans.push_back(std::make_pair(spans[sp_idx].first + sp_off, take_s));
+                        w_rows += take_s; sp_off += take_s;
+                        if (sp_off >= spans[sp_idx].second) { ++sp_idx; sp_off = 0ULL; }
+                    }
+                    if (!w_rows) break;
+                    DeviceBuffer d_gids;
+                    if (sub_spans.size() == 1u) {
+                        d_gids = MakeArangeI32OnGpu(static_cast<int64_t>(sub_spans[0].first), sub_spans[0].second, state.device_id);
+                        state.RecordKernelLaunch(1ULL);
+                    } else if (GetPrimitivesApi().fill_spans_u32) {
+                        std::vector<uint32_t> hs(sub_spans.size()), ho(sub_spans.size()), hl(sub_spans.size()); uint64_t run = 0ULL;
+                        for (size_t s = 0u; s < sub_spans.size(); ++s) { hs[s] = static_cast<uint32_t>(sub_spans[s].first); ho[s] = static_cast<uint32_t>(run); hl[s] = static_cast<uint32_t>(sub_spans[s].second); run += sub_spans[s].second; }
+                        d_gids.Allocate(run * sizeof(uint32_t), state.device_id);
+                        CheckPrimStatus(GetPrimitivesApi().fill_spans_u32(&hs[0], &ho[0], &hl[0], static_cast<uint32_t>(sub_spans.size()), run, d_gids.As<uint32_t>(), state.device_id),
+                                        "EarlyStopDistinct:fill_spans");
+                        state.RecordKernelLaunch(1ULL);
+                    } else break;
+                    std::vector<DeviceColumn> wcols;
+                    if (!MaterializeSelectedStoreColsOnGpu(state, src, nspecs, d_gids.As<int32_t>(), w_rows, rrefs, wcols, &d_gids)) break;
+                    DeviceTable raw_w; raw_w.row_count = w_rows; raw_w.device_id = state.device_id; raw_w.columns = std::move(wcols);
+                    DeviceTable batch_in;
+                    filter_and_project_window(raw_w, batch_in);
+                    MergeDistinctBatchOnGpu(state, cur, key_exprs, child_bindings, is_zero_agg_node, std::move(batch_in), accum_out, have_accum_out);
+                    if (have_accum_out && accum_out.row_count >= target_rows) return true;
+                }
+                if (sp_idx >= spans.size()) return true;
+                // Low-NDV / rare-filter: fall back cleanly to standard full-table path.
+                have_accum_out = false; accum_out = DeviceTable();
+                return false;
+            }
+        }
+    }
+#endif
+
+    // Fast Path D2a: Unfiltered cold .tzdb tiny 512-row point-extract probe (<1ms!)
+    if (!has_flt && target_rows <= 256ULL) {
+        std::vector<uint32_t> tz_cids; vector<LogicalType> tz_types; bool pt_ok = !n_scan_out ? false : true;
+        for (size_t i = 0u; pt_ok && i < n_scan_out; ++i) {
+            const ColumnIndex &ci = scan_node.column_ids[scan_out_rel[i]];
+            if (ci.IsRowIdColumn()) { tz_cids.push_back(TzdbTableHandle::kRowIdColSentinel); tz_types.push_back(LogicalType::BIGINT); }
+            else if (ci.IsVirtualColumn()) pt_ok = false;
+            else { const uint32_t cidx = static_cast<uint32_t>(ci.GetPrimaryIndex()); tz_cids.push_back(cidx); tz_types.push_back(tz->duckdb_types()[cidx]); }
+        }
+        if (pt_ok) {
+            const uint64_t probe_n = std::min<uint64_t>(tz->total_rows(), std::max<uint64_t>(512ULL, target_rows * 8ULL));
+            std::vector<uint64_t> rids(static_cast<size_t>(probe_n));
+            for (uint64_t i = 0ULL; i < probe_n; ++i) rids[static_cast<size_t>(i)] = i;
+            ColumnDataCollection coll(state.exec_ctx.client, tz_types); std::string rerr;
+            if (tz->ReadRowsByRowIds(tz_cids, tz_types, rids, coll, rerr) && static_cast<uint64_t>(coll.Count()) == probe_n) {
+                DeviceTable batch_in = UploadCollectionToTable(coll, scan_node.output_bindings, state.device_id);
+                for (size_t i = 0u; i < batch_in.columns.size() && i < scan_node.output_types.size(); ++i) {
+                    if (batch_in.columns[i].logical_type != scan_node.output_types[i]) batch_in.columns[i] = CastColumnOnGpu(state, batch_in.columns[i], scan_node.output_types[i]);
+                }
+                if (flt_node && !flt_node->projection_map.empty()) {
+                    DeviceTable mapped; mapped.row_count = batch_in.row_count; mapped.device_id = state.device_id; mapped.bindings = flt_node->output_bindings;
+                    for (size_t p = 0u; p < flt_node->projection_map.size(); ++p) mapped.columns.push_back(ShareColumn(batch_in.columns[flt_node->projection_map[p]]));
+                    batch_in = std::move(mapped);
+                } else batch_in.bindings = flt_node ? flt_node->output_bindings : scan_node.output_bindings;
+                for (size_t mp = mid_projs.size(); mp > 0u; --mp) {
+                    batch_in = ApplyProjectionOnTable(state, *mid_projs[mp - 1u], batch_in);
+                }
+                MergeDistinctBatchOnGpu(state, cur, key_exprs, child_bindings, is_zero_agg_node, std::move(batch_in), accum_out, have_accum_out);
+                if ((have_accum_out && accum_out.row_count >= target_rows) || probe_n >= tz->total_rows()) return true;
+                have_accum_out = false; accum_out = DeviceTable();
+            }
+        }
+    }
+
+    // Fast Path D2b: Cold .tzdb 1-RG-at-a-time streaming (capped at 8 RGs so rare filters / tiny NDV fall back cleanly!)
+    static const size_t kMaxColdDistinctRgs = 8u;
+    size_t rg_cursor = 0u, batch_rgs = 1u, rgs_loaded = 0u;
+    while (rg_cursor < surviving_rgs.size()) {
+        CheckQueryCancelled(state.exec_ctx.client);
+        if (rgs_loaded >= kMaxColdDistinctRgs) {
+            have_accum_out = false; accum_out = DeviceTable();
+            return false;
+        }
+        const size_t step = std::min<size_t>(batch_rgs, kMaxColdDistinctRgs - rgs_loaded);
+        const size_t end = std::min<size_t>(rg_cursor + std::max<size_t>(1u, step), surviving_rgs.size());
+        std::vector<uint32_t> cur_rgs(surviving_rgs.begin() + rg_cursor, surviving_rgs.begin() + end);
+        rg_cursor = end; rgs_loaded += cur_rgs.size();
+        uint64_t brows = 0ULL;
+        for (size_t i = 0u; i < cur_rgs.size(); ++i) brows += static_cast<uint64_t>(tz->row_count(cur_rgs[i]));
+        if (!brows) continue;
+        DeviceTable raw_rg; raw_rg.row_count = brows; raw_rg.device_id = state.device_id; raw_rg.columns.reserve(needed_cols.size());
+        for (size_t c = 0u; c < needed_cols.size(); ++c) {
+            DeviceColumn col;
+            if (!LoadTzdbColumnRgsToGpu(*tz, needed_cols[c], cur_rgs, brows, state.device_id, col)) {
+                have_accum_out = false; accum_out = DeviceTable(); return false;
+            }
+            raw_rg.columns.push_back(std::move(col));
+        }
+        AddStorageRgLoaded(static_cast<int64_t>(cur_rgs.size())); state.RecordKernelLaunch(1ULL);
+        DeviceTable batch_in;
+        filter_and_project_window(raw_rg, batch_in);
+        MergeDistinctBatchOnGpu(state, cur, key_exprs, child_bindings, is_zero_agg_node, std::move(batch_in), accum_out, have_accum_out);
+        if (have_accum_out && accum_out.row_count >= target_rows) return true;
+        if (batch_rgs < 4u) batch_rgs *= 2u;
+    }
+    return true;
+}
+
 // Streaming early-stop execution for:
 //   LIMIT K [OFFSET M] -> [0..4 non-throwing PROJECTION] -> (DISTINCT | 0-agg AGGREGATE)
 // Works cleanly in both Tier2Spec and Tier1Base without materializing full-table VARCHAR columns.
@@ -175,6 +502,26 @@ inline bool TryExecuteEarlyStopDistinctLimit(ExecRuntimeState &state, const Exec
         ~ScopedPlanResetLocal() noexcept { st.active_node_plan = saved; }
     };
     ScopedPlanResetLocal reset_limit_plan(state, nullptr);
+    DeviceTable accum; bool have_accum = false;
+    if (TryStreamDirectScanForDistinctLimit(state, *cur, key_exprs, is_zero_agg_node, target_rows, accum, have_accum)) {
+        if (!have_accum || accum.row_count <= off) {
+            out_table = MakeEmptyTableFromSchema(limit_node.output_types, limit_node.output_bindings, state.device_id);
+            return true;
+        }
+        DeviceTable stage = SliceTable(accum, off, std::min<uint64_t>(lim, accum.row_count - off), state.device_id);
+        stage.bindings = cur->output_bindings;
+        for (size_t p = proj_chain.size(); p > 0u; --p) {
+            ScopedPlanResetLocal pguard(state, proj_chain[p - 1u]->phys_plan.cost_selected ? &proj_chain[p - 1u]->phys_plan : nullptr);
+            stage = ApplyProjectionOnTable(state, *proj_chain[p - 1u], stage);
+        }
+        stage.bindings = limit_node.output_bindings;
+        if (state.EffectiveExecutionTier() != ExecutionTier::Tier1Base) {
+            state.RecordVariant("agg.a8_unordered_limit", "grouped_agg_unordered_limit");
+        }
+        out_table = std::move(stage);
+        return true;
+    }
+
     DeviceTable child_tbl = ExecuteExecNode(state, *cur->children[0]);
     if (IsHostBackedTable(child_tbl)) EnsureHostTableUploadedToGpu(state, child_tbl);
     if (child_tbl.row_count == 0ULL) {
@@ -202,7 +549,7 @@ inline bool TryExecuteEarlyStopDistinctLimit(ExecRuntimeState &state, const Exec
 
     uint64_t batch_rows = std::min<uint64_t>(65536ULL, std::max<uint64_t>(4096ULL, ((target_rows * 16ULL + 63ULL) & ~63ULL)));
     const uint64_t max_batch_rows = 2097152ULL;
-    DeviceTable accum; bool have_accum = false;
+    accum = DeviceTable(); have_accum = false;
 
     for (uint64_t cursor = 0ULL; cursor < total_scan_len;) {
         const uint64_t win_n = std::min<uint64_t>(batch_rows, total_scan_len - cursor);

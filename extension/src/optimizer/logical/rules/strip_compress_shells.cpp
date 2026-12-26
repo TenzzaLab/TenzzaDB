@@ -647,15 +647,12 @@ bool StripCompressShellsOrderTopNDistinct(LogicalProjection &decomp_proj,
 
         bool mid_ok = true;
         // DuckDB 1.3.0 encodes <=15B VARCHAR via signed HUGEINT where leading UTF-8 bytes >= 0x80
-        // are negative and sort before ASCII. Keep __internal_compress_string_hugeint intact around
-        // LOGICAL_ORDER_BY / LOGICAL_TOP_N so GPU sort order matches DuckDB 1.3.0 CPU exactly,
-        // while keeping unsigned string widths (utinyint..ubigint) and equality ops stripped.
-        if (comp.kind == CompressShellKind::STRING &&
-            comp.comp_type.id() == LogicalTypeId::HUGEINT &&
-            (mid_op.type == LogicalOperatorType::LOGICAL_ORDER_BY ||
-             mid_op.type == LogicalOperatorType::LOGICAL_TOP_N)) {
-            continue;
-        }
+        // are negative and sort before ASCII. Keep __internal_compress_string_hugeint intact ONLY
+        // when the column is actually referenced as an ORDER_BY / TOP_N sort key, while still
+        // stripping unreferenced payload columns and unsigned widths (utinyint..ubigint).
+        const bool is_hugeint_str_comp =
+            (comp.kind == CompressShellKind::STRING &&
+             comp.comp_type.id() == LogicalTypeId::HUGEINT);
         if (mid_op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
             LogicalOrder &ord = mid_op.Cast<LogicalOrder>();
             for (size_t k = 0u; k < ord.orders.size(); ++k) {
@@ -666,9 +663,10 @@ bool StripCompressShellsOrderTopNDistinct(LogicalProjection &decomp_proj,
                 if (oe.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
                     oe.Cast<BoundColumnRefExpression>().depth == 0 &&
                     oe.Cast<BoundColumnRefExpression>().binding == b_comp) {
-                    if (comp.kind != CompressShellKind::INTEGRAL &&
-                        !(comp.kind == CompressShellKind::STRING &&
-                          StringType::GetCollation(comp.orig_type).empty())) {
+                    if (is_hugeint_str_comp ||
+                        (comp.kind != CompressShellKind::INTEGRAL &&
+                         !(comp.kind == CompressShellKind::STRING &&
+                           StringType::GetCollation(comp.orig_type).empty()))) {
                         mid_ok = false;
                         break;
                     }
@@ -687,9 +685,10 @@ bool StripCompressShellsOrderTopNDistinct(LogicalProjection &decomp_proj,
                 if (oe.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
                     oe.Cast<BoundColumnRefExpression>().depth == 0 &&
                     oe.Cast<BoundColumnRefExpression>().binding == b_comp) {
-                    if (comp.kind != CompressShellKind::INTEGRAL &&
-                        !(comp.kind == CompressShellKind::STRING &&
-                          StringType::GetCollation(comp.orig_type).empty())) {
+                    if (is_hugeint_str_comp ||
+                        (comp.kind != CompressShellKind::INTEGRAL &&
+                         !(comp.kind == CompressShellKind::STRING &&
+                           StringType::GetCollation(comp.orig_type).empty()))) {
                         mid_ok = false;
                         break;
                     }
