@@ -942,7 +942,7 @@ __device__ __forceinline__ void BmFinalizeOneGroup(const BmPlanDev &p, const BmO
             else static_cast<double *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF64(dv);
         } else if (sa.agg_op == TENZZA_AGG_OP_AVG) {
             const double dv = (sa.is_int_avg != 0u)
-                ? (SignedI128ToDouble(tenzza::runtime::semantics::SignedI128{st.lo, st.hi}) / static_cast<double>(st.count))
+                ? DivI128ByU64ToDoubleExact(tenzza::runtime::semantics::SignedI128{st.lo, st.hi}, st.count)
                 : (tenzza::runtime::semantics::BitsToDouble(st.lo) / static_cast<double>(st.count));
             if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(dv));
             else static_cast<double *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF64(dv);

@@ -1452,12 +1452,24 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
             if (ht_cap >= 0xFFFFFFFFULL ||
                 !CheckedMul(static_cast<size_t>(ht_cap), per_slot, need_128)) {
                 use_inline128 = false;
-            } else if (tracker.budget_bytes > 0ULL) {
-                if (!tracker.CanReserve(need_128 + 65536u)) use_inline128 = false;
-            } else if (need_128 > std::max<uint64_t>(l2_bytes, 32ULL << 20)) {
-                const uint64_t total_b = prof.total_vram_bytes;
-                if (total_b > 0ULL && static_cast<uint64_t>(need_128) > total_b / 12ULL) {
+            } else {
+                if (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_128 + 65536u)) {
                     use_inline128 = false;
+                }
+                if (use_inline128 && need_128 > std::max<uint64_t>(l2_bytes, 32ULL << 20)) {
+                    uint64_t eff_free = 0ULL;
+                    uint64_t scratch_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
+                    if (eff_free == 0ULL) scratch_cap = 0ULL;
+                    if (tracker.budget_bytes > 0ULL) {
+                        const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                                 ? (tracker.budget_bytes - tracker.current_bytes)
+                                                 : 0ULL;
+                        scratch_cap = std::min<uint64_t>(scratch_cap, rem);
+                    }
+                    const uint64_t cap_128 = scratch_cap / 4ULL;
+                    if (static_cast<uint64_t>(need_128) > cap_128) {
+                        use_inline128 = false;
+                    }
                 }
             }
             if (use_inline128) {
@@ -1489,23 +1501,19 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 if (!tracker.CanReserve(static_cast<uint64_t>(slot_soa_bytes) + 65536ULL)) {
                     ma_ok = false;
                 }
-            } else if (ma_ok && (slot_soa_bytes > std::max<uint64_t>(l2_bytes, 32ULL << 20) ||
-                                 ht_cap > kFusedMultiAggMaxCap)) {
-                const uint64_t total_b = prof.total_vram_bytes;
-                uint64_t max_soa_b = (total_b > 0ULL) ? (total_b / 4ULL) : (2ULL << 30);
-                size_t free_b = 0u;
-                size_t tot_mem = 0u;
-                if (!HipFail(hipMemGetInfo(&free_b, &tot_mem))) {
-                    const uint64_t eff_free =
-                        static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(device_id);
-                    if (eff_free > 0ULL) {
-                        const uint64_t min_res =
-                            std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
-                        const uint64_t avail_b =
-                            (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
-                        max_soa_b = std::min<uint64_t>(max_soa_b, avail_b / 2ULL);
-                    }
+            }
+            if (ma_ok && (slot_soa_bytes > std::max<uint64_t>(l2_bytes, 32ULL << 20) ||
+                          ht_cap > kFusedMultiAggMaxCap)) {
+                uint64_t eff_free = 0ULL;
+                uint64_t scratch_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
+                if (eff_free == 0ULL) scratch_cap = 0ULL;
+                if (tracker.budget_bytes > 0ULL) {
+                    const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                             ? (tracker.budget_bytes - tracker.current_bytes)
+                                             : 0ULL;
+                    scratch_cap = std::min<uint64_t>(scratch_cap, rem);
                 }
+                const uint64_t max_soa_b = scratch_cap / 2ULL;
                 if (static_cast<uint64_t>(slot_soa_bytes) > max_soa_b) {
                     ma_ok = false;
                 }

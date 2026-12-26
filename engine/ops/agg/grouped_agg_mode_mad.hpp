@@ -528,17 +528,20 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
                                 static_cast<uint64_t>(rtmp_est) +
                                 out_groups * 2ULL * sizeof(uint32_t) + (16ULL << 20);
     int32_t cur_dev = 0;
-    (void)hipGetDevice(&cur_dev);
+    if (hipGetDevice(&cur_dev) != hipSuccess || cur_dev < 0) {
+        (void)hipGetLastError();
+        cur_dev = 0;
+    }
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(cur_dev);
-    size_t free_b = 0u, total_b = 0u;
-    uint64_t soft_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
-        const uint64_t eff_free =
-            static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(cur_dev);
-        if (eff_free > 0ULL) {
-            const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
-            soft_cap = (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
-        }
+    uint64_t eff_free = 0ULL;
+    (void)ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+    const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
+    uint64_t soft_cap = (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
+    if (tracker.budget_bytes > 0ULL) {
+        const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                 ? (tracker.budget_bytes - tracker.current_bytes)
+                                 : 0ULL;
+        soft_cap = std::min<uint64_t>(soft_cap, rem);
     }
     if (need_bytes > soft_cap || (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_bytes))) {
         return TENZZA_AGG_OK;

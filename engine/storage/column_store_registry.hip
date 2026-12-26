@@ -168,7 +168,7 @@ static size_t ComputeCoordinatedStoreBudget() {
         const uint64_t mb = std::strtoull(env_mb, nullptr, 10);
         if (mb > 0ULL) {
             const uint64_t total_b_lim = mb << 20u;
-            const uint64_t share = (total_b_lim * 90ULL) / 100ULL;
+            const uint64_t share = (total_b_lim * 76ULL) / 100ULL;
             return static_cast<size_t>(
                 std::min<uint64_t>(total_b_lim, std::max<uint64_t>(16ULL << 20, share)));
         }
@@ -209,7 +209,32 @@ static void EnsureCoordinatedStoreBudget() {
     }
 }
 
-// Proactive OS free-VRAM headroom guard strictly OUTSIDE Store().mu.
+// Computes effective free VRAM strictly OUTSIDE Store().mu as min(phys_free, arbitrator_headroom)
+// so explicit TENZZA_VRAM_BUDGET_MB ceilings are enforced proactively alongside physical free VRAM.
+static bool QueryEffectiveFreeVramBytes(uint64_t &eff_free_out, uint64_t &eff_total_out) {
+    size_t free_b = 0u, total_b = 0u;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
+        (void)hipGetLastError();
+        return false;
+    }
+    uint64_t eff_free = static_cast<uint64_t>(free_b);
+    uint64_t eff_total = static_cast<uint64_t>(total_b);
+    TenzzaMemoryArbitratorStats mst{};
+    if (tenzza_mem_arbitrator_stats(0, &mst) == TENZZA_PRIM_OK &&
+        mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b = mst.store_live_bytes + mst.query_live_bytes +
+                                mst.scratch_live_bytes + mst.query_pool_cached_bytes;
+        const uint64_t arb_headroom =
+            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
+        eff_free = std::min<uint64_t>(eff_free, arb_headroom);
+        eff_total = std::min<uint64_t>(eff_total, mst.effective_budget_bytes);
+    }
+    eff_free_out = eff_free;
+    eff_total_out = eff_total;
+    return true;
+}
+
+// Proactive OS + Arbitrator free-VRAM headroom guard strictly OUTSIDE Store().mu.
 // Called ONLY on cold column uploads and large scratch pool misses (NEVER on hot Find() hits).
 void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
                                    const void *protect) {
@@ -221,71 +246,67 @@ void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
         }
     }
     EnsureCoordinatedStoreBudget();
-    size_t free_b = 0u, total_b = 0u;
-    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-        (void)hipGetLastError();
+    uint64_t eff_free = 0ULL, eff_total = 0ULL;
+    if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
         return;
     }
-    const uint64_t total_u64 = static_cast<uint64_t>(total_b);
-    const uint64_t reserve = std::min<uint64_t>(raw_reserve, total_u64 / 3ULL);
+    const uint64_t reserve = std::min<uint64_t>(raw_reserve, eff_total / 3ULL);
     const uint64_t inc_u64 = static_cast<uint64_t>(incoming_bytes);
     const uint64_t soft_reserve = std::max<uint64_t>(
-        reserve, tenzza::runtime::GetDeviceContext(0).Arbitrator().ColdUploadHeadroomBytes());
+        reserve,
+        std::min<uint64_t>(
+            tenzza::runtime::GetDeviceContext(0).Arbitrator().ColdUploadHeadroomBytes(),
+            eff_total / 3ULL));
     const uint64_t soft_need =
         (inc_u64 <= std::numeric_limits<uint64_t>::max() - soft_reserve)
             ? (inc_u64 + soft_reserve)
             : inc_u64;
-    if (static_cast<uint64_t>(free_b) < soft_need) {
+    if (eff_free < soft_need) {
         DrainIdleScratchPools();
-        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-            (void)hipGetLastError();
+        if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
             return;
         }
-        if (static_cast<uint64_t>(free_b) < soft_need) {
+        if (eff_free < soft_need) {
             const size_t soft_keep = static_cast<size_t>(
-                std::min<uint64_t>(384ULL << 20, total_u64 / 64ULL));
+                std::min<uint64_t>(384ULL << 20, eff_total / 64ULL));
             TryTrimOptionalDevicePool(0, soft_keep);
-            if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-                (void)hipGetLastError();
+            if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
                 return;
             }
         }
     }
     const uint64_t need =
         (inc_u64 <= std::numeric_limits<uint64_t>::max() - reserve) ? (inc_u64 + reserve) : inc_u64;
-    if (static_cast<uint64_t>(free_b) >= need) {
+    if (eff_free >= need) {
         return;
     }
     // Reclaim idle scratch pools (LocalDict, TzdbCodec, FastPool device staging, heavy arena
-    // slots) first, and only trim query pool slabs if OS free VRAM is still below target headroom.
+    // slots) first, and only trim query pool slabs if effective free VRAM is still below headroom.
     DrainIdleScratchPools();
-    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-        (void)hipGetLastError();
+    if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
         return;
     }
-    if (static_cast<uint64_t>(free_b) >= need) {
+    if (eff_free >= need) {
         return;
     }
     TryTrimOptionalDevicePool(0);
-    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-        (void)hipGetLastError();
+    if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
         return;
     }
-    if (static_cast<uint64_t>(free_b) >= need) {
+    if (eff_free >= need) {
         return;
     }
     // Proactively shed detachable soft lazy_flat caches (leaving compressed base columns 100%
     // resident in GPU VRAM) before touching any cold base column.
-    if (Store().TrimSoftCachesToFree(need - static_cast<uint64_t>(free_b), protect) > 0ULL) {
-        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-            (void)hipGetLastError();
+    if (Store().TrimSoftCachesToFree(need - eff_free, protect) > 0ULL) {
+        if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
             return;
         }
-        if (static_cast<uint64_t>(free_b) >= need) {
+        if (eff_free >= need) {
             return;
         }
     }
-    const uint64_t deficit = need - static_cast<uint64_t>(free_b);
+    const uint64_t deficit = need - eff_free;
     if (protect == nullptr) {
         (void)Store().EvictToFree(deficit);
         return;
@@ -315,7 +336,7 @@ void EnsureColdUploadVramHeadroom(size_t incoming_bytes) {
 }
 
 // Reclaims idle fast-pool device staging buffers after cold uploads when resident store
-// approaches its budget and physical free VRAM dips near the safety reserve window.
+// approaches its budget and effective free VRAM dips near the safety reserve window.
 void MaybeDrainIdleFastPoolAfterColdUpload() {
     if (!tenzza::runtime::fast_pool::HasIdleDeviceStaging()) {
         return;
@@ -332,15 +353,14 @@ void MaybeDrainIdleFastPoolAfterColdUpload() {
     if (budget_now == 0u || used_now < (budget_now * 70u) / 100u) {
         return;
     }
-    size_t free_b = 0u, total_b = 0u;
-    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
-        (void)hipGetLastError();
+    uint64_t eff_free = 0ULL, eff_total = 0ULL;
+    if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
         return;
     }
-    const uint64_t total_u64 = static_cast<uint64_t>(total_b);
     const uint64_t low_watermark =
-        std::max<uint64_t>(profile.ScratchReserveBytes() * 2ULL, total_u64 / 4ULL);
-    if (static_cast<uint64_t>(free_b) < low_watermark) {
+        std::min<uint64_t>(eff_total / 2ULL,
+                           std::max<uint64_t>(profile.ScratchReserveBytes() * 2ULL, eff_total / 4ULL));
+    if (eff_free < low_watermark) {
         tenzza::runtime::fast_pool::DrainIdleDeviceStaging();
     }
 }
@@ -381,38 +401,34 @@ static void StoreBudgetEvictForArena(size_t target_free_bytes) {
         return;
     }
 
-    // Proactive physical free-VRAM headroom request for a transient scratch borrow:
-    // NEVER evict resident store columns simply because store_used + B > store_budget when
-    // physical free VRAM is already sufficient. Drain idle scratch/query pools first,
-    // and evict only the remaining physical free-VRAM deficit if still insufficient.
-    size_t free_b = 0u, total_b = 0u;
-    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b >= target_free_bytes) {
+    // Proactive effective free-VRAM headroom request for a transient scratch borrow:
+    // drain idle scratch/query pools first, then detachable soft caches, and evict resident store
+    // columns only for any remaining effective free-VRAM deficit.
+    const uint64_t target_u64 = static_cast<uint64_t>(target_free_bytes);
+    uint64_t eff_free = 0ULL, eff_total = 0ULL;
+    if (QueryEffectiveFreeVramBytes(eff_free, eff_total) && eff_free >= target_u64) {
         return;
     }
-    (void)hipGetLastError();
 
     DrainIdleScratchPools();
-    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b >= target_free_bytes) {
+    if (QueryEffectiveFreeVramBytes(eff_free, eff_total) && eff_free >= target_u64) {
         return;
     }
-    (void)hipGetLastError();
 
     TryTrimOptionalDevicePool(0);
-    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-        (void)hipGetLastError();
+    if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
         return;
     }
-    if (free_b < target_free_bytes) {
-        const uint64_t soft_deficit = static_cast<uint64_t>(target_free_bytes - free_b);
+    if (eff_free < target_u64) {
+        const uint64_t soft_deficit = target_u64 - eff_free;
         if (Store().TrimSoftCachesToFree(soft_deficit) > 0ULL) {
-            if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-                (void)hipGetLastError();
+            if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
                 return;
             }
         }
     }
-    if (free_b < target_free_bytes) {
-        const uint64_t deficit = static_cast<uint64_t>(target_free_bytes - free_b);
+    if (eff_free < target_u64) {
+        const uint64_t deficit = target_u64 - eff_free;
         (void)Store().EvictToFree(deficit);
     }
 }

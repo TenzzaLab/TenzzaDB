@@ -624,14 +624,25 @@ __global__ void A7DictFsstWinKeyCopyKernel(tenzza::storage::internal::VNativeCol
 }
 
 __global__ void A7DictFsstCollectTopWeightsKernel(
-    const uint32_t *__restrict__ d_w, uint32_t n, uint32_t t_gt, uint32_t t_eq, uint32_t rem_eq,
-    uint32_t max_out, uint32_t *__restrict__ d_out_codes, uint32_t *__restrict__ d_out_weights,
+    const uint32_t *__restrict__ d_w, uint32_t n, uint8_t is_asc, uint8_t inclusive_bound,
+    uint32_t t_bound, uint32_t t_eq, uint32_t rem_eq, uint32_t max_out,
+    uint32_t *__restrict__ d_out_codes, uint32_t *__restrict__ d_out_weights,
     uint32_t *__restrict__ d_out_cnt, uint32_t *__restrict__ d_eq_cnt) {
+    const bool asc_eq_only = (is_asc != 0u && inclusive_bound == 0u && t_bound <= 1u);
     uint64_t b0 = 0ULL, b1 = 0ULL;
     ComputeBlockRowChunk(static_cast<uint64_t>(n), b0, b1);
     for (uint64_t i = b0 + threadIdx.x; i < b1; i += kBlockThreads) {
+        if (asc_eq_only &&
+            *reinterpret_cast<const volatile uint32_t *>(d_eq_cnt) >= rem_eq) {
+            break;
+        }
         const uint32_t w = StreamLoadU32(&d_w[i]);
-        bool keep = (w > t_gt);
+        bool keep = false;
+        if (is_asc == 0u) {
+            keep = (inclusive_bound != 0u) ? (w >= t_bound) : (w > t_bound);
+        } else {
+            keep = (w > 0u) && ((inclusive_bound != 0u) ? (w <= t_bound) : (w < t_bound));
+        }
         if (!keep && rem_eq > 0u && w == t_eq) {
             if (*reinterpret_cast<const volatile uint32_t *>(d_eq_cnt) < rem_eq) {
                 keep = (atomicAdd(d_eq_cnt, 1u) < rem_eq);
@@ -720,11 +731,12 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
          ctx.inline_exprs.inline_key_mask == 0u);
     bool &deferred_ld_hashes_computed = st.deferred_ld_hashes_computed;
     deferred_ld_hashes_computed = false;
+    const bool order_desc = ((plan->order_desc & 0x01u) != 0u);
     if ((all_unfiltered_cstar || order_is_unfiltered_cstar) &&
         plan->d_global_filter_bitmask_or_null == nullptr &&
         ctx.aggs.global_filter == nullptr && d_act_rows == nullptr &&
         active_rows == ctx.row_count && limit_sum_safe && needed_window >= 1ULL &&
-        needed_window <= 2048ULL && ((plan->order_desc & 0x01u) != 0u) && active_rows >= 262144ULL &&
+        needed_window <= 2048ULL && active_rows >= 262144ULL &&
         (plan->vram_budget_bytes == 0ULL || plan->vram_budget_bytes >= (64ULL << 20))) {
         int32_t k_ld = -1;
         bool is_single_unique_df = false;
@@ -744,7 +756,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                 }
                 k_ld = static_cast<int32_t>(k);
                 is_single_unique_df = true;
-            } else if (vn != nullptr && ctx.key_ephemeral_dict_h64[k] != nullptr &&
+            } else if (order_desc && vn != nullptr && ctx.key_ephemeral_dict_h64[k] != nullptr &&
                        ctx.key_ephemeral_ld_prefix[k] != nullptr &&
                        ctx.key_ephemeral_total_entries[k] > 0u) {
                 if (k_ld >= 0 || vn->d_local_weights == nullptr || vn->total_rows != ctx.row_count ||
@@ -852,23 +864,35 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                         return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A7_BLOOM_TOPK,
                                                    result);
                     }
-                    uint64_t gt_cnt = 0ULL;
+                    uint64_t prefix_cnt = 0ULL;
                     uint64_t bin_cnt = 0ULL;
                     uint32_t b_cut = 0u;
-                    for (int32_t b = 31; b >= 0; --b) {
-                        const uint64_t c = h_hist32[b];
-                        if (gt_cnt + c >= needed_window || b == 0) {
-                            b_cut = static_cast<uint32_t>(b);
-                            bin_cnt = c;
-                            break;
+                    if (order_desc) {
+                        for (int32_t b = 31; b >= 0; --b) {
+                            const uint64_t c = h_hist32[b];
+                            if (prefix_cnt + c >= needed_window || b == 0) {
+                                b_cut = static_cast<uint32_t>(b);
+                                bin_cnt = c;
+                                break;
+                            }
+                            prefix_cnt += c;
                         }
-                        gt_cnt += c;
+                    } else {
+                        for (uint32_t b = 0u; b < 32u; ++b) {
+                            const uint64_t c = h_hist32[b];
+                            if (prefix_cnt + c >= needed_window || b == 31u) {
+                                b_cut = b;
+                                bin_cnt = c;
+                                break;
+                            }
+                            prefix_cnt += c;
+                        }
                     }
                     uint32_t r_lo = (1u << b_cut);
                     uint32_t r_hi =
                         (b_cut == 31u) ? 0xFFFFFFFFu : ((1u << (b_cut + 1u)) - 1u);
                     bool refine_ok = true;
-                    while (refine_ok && r_lo < r_hi && gt_cnt + bin_cnt > kMaxCand) {
+                    while (refine_ok && r_lo < r_hi && prefix_cnt + bin_cnt > kMaxCand) {
                         const uint32_t step = static_cast<uint32_t>(
                             (static_cast<uint64_t>(r_hi - r_lo) >> 8u) + 1ULL);
                         if (HipFail(hipMemsetAsync(d_hist_buf.ptr, 0, 256u * sizeof(uint32_t),
@@ -888,14 +912,26 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                         }
                         std::memcpy(h_sub, h_meta, sizeof(h_sub));
                         uint32_t cut_bi = 0u;
-                        for (int32_t bi = 255; bi >= 0; --bi) {
-                            const uint64_t c = h_sub[bi];
-                            if (gt_cnt + c >= needed_window || bi == 0) {
-                                cut_bi = static_cast<uint32_t>(bi);
-                                bin_cnt = c;
-                                break;
+                        if (order_desc) {
+                            for (int32_t bi = 255; bi >= 0; --bi) {
+                                const uint64_t c = h_sub[bi];
+                                if (prefix_cnt + c >= needed_window || bi == 0) {
+                                    cut_bi = static_cast<uint32_t>(bi);
+                                    bin_cnt = c;
+                                    break;
+                                }
+                                prefix_cnt += c;
                             }
-                            gt_cnt += c;
+                        } else {
+                            for (uint32_t bi = 0u; bi < 256u; ++bi) {
+                                const uint64_t c = h_sub[bi];
+                                if (prefix_cnt + c >= needed_window || bi == 255u) {
+                                    cut_bi = bi;
+                                    bin_cnt = c;
+                                    break;
+                                }
+                                prefix_cnt += c;
+                            }
                         }
                         const uint64_t new_lo =
                             static_cast<uint64_t>(r_lo) + static_cast<uint64_t>(cut_bi) * step;
@@ -907,16 +943,18 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                     d_hist_buf.Reset();
 
                     if (refine_ok) {
-                        const bool exact_tie_cut = (gt_cnt + bin_cnt > kMaxCand);
-                        const uint32_t t_gt = exact_tie_cut ? r_lo : (r_lo - 1u);
+                        const bool exact_tie_cut = (prefix_cnt + bin_cnt > kMaxCand);
+                        const uint8_t is_asc = order_desc ? 0u : 1u;
+                        const uint8_t inclusive_bound = exact_tie_cut ? 0u : 1u;
+                        const uint32_t t_bound = order_desc ? r_lo : (exact_tie_cut ? r_lo : r_hi);
                         const uint32_t t_eq = exact_tie_cut ? r_lo : 0u;
                         const uint32_t rem_eq =
-                            (exact_tie_cut && needed_window > gt_cnt)
-                                ? static_cast<uint32_t>(needed_window - gt_cnt)
+                            (exact_tie_cut && needed_window > prefix_cnt)
+                                ? static_cast<uint32_t>(needed_window - prefix_cnt)
                                 : 0u;
                         const uint32_t cand_cap = static_cast<uint32_t>(std::min<uint64_t>(
                             static_cast<uint64_t>(kMaxCand),
-                            exact_tie_cut ? needed_window : (gt_cnt + bin_cnt)));
+                            exact_tie_cut ? needed_window : (prefix_cnt + bin_cnt)));
                         DeviceBuf d_c_codes, d_c_weights, d_c_meta;
                         if (cand_cap > 0u &&
                             d_c_codes.Alloc(static_cast<size_t>(cand_cap) * sizeof(uint32_t),
@@ -927,8 +965,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                             !HipFail(hipMemsetAsync(d_c_meta.ptr, 0, 2u * sizeof(uint32_t),
                                                     stream))) {
                             A7DictFsstCollectTopWeightsKernel<<<egrid, kBlockThreads, 0, stream>>>(
-                                d_w, num_entries, t_gt, t_eq, rem_eq, cand_cap,
-                                d_c_codes.As<uint32_t>(), d_c_weights.As<uint32_t>(),
+                                d_w, num_entries, is_asc, inclusive_bound, t_bound, t_eq, rem_eq,
+                                cand_cap, d_c_codes.As<uint32_t>(), d_c_weights.As<uint32_t>(),
                                 d_c_meta.As<uint32_t>(), d_c_meta.As<uint32_t>() + 1u);
                             uint32_t h_cc[2] = {0u, 0u};
                             if (!HipFail(hipGetLastError()) &&
@@ -960,7 +998,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                         ord.begin(), ord.begin() + static_cast<ptrdiff_t>(keep_n),
                                         ord.end(), [&](uint32_t a, uint32_t b) {
                                             if (h_weights[a] != h_weights[b]) {
-                                                return h_weights[a] > h_weights[b];
+                                                return order_desc ? (h_weights[a] > h_weights[b])
+                                                                  : (h_weights[a] < h_weights[b]);
                                             }
                                             return h_codes[a] < h_codes[b];
                                         });
@@ -1367,7 +1406,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
             }
             return TENZZA_AGG_OK;
         }
-        if (ld_eligible && all_unfiltered_cstar) {
+        if (ld_eligible && all_unfiltered_cstar && order_desc) {
             const uint32_t k_idx = static_cast<uint32_t>(k_ld);
             const auto *vn_host = ctx.key_host_vnative[k_idx];
             const auto vn_view = tenzza::storage::internal::MakeVNativeColView(*vn_host);

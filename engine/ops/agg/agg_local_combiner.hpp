@@ -6,6 +6,9 @@
 
 namespace tenzza::agg {
 
+__host__ __device__ inline double DivI128ByU64ToDoubleExact(
+    tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt);
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 
 // Ultra-lean compile-time 512/256/128-slot write-once direct-mapped SMEM combiner (2048 pool words
@@ -1006,7 +1009,7 @@ __device__ inline uint8_t FinalizeSingleAggToDst(const GaggAggDesc &ad, const Ag
                 const tenzza::runtime::semantics::SignedI128 sv{p.u64_a[g], static_cast<int64_t>(p.u64_b[g])};
                 WriteF64Dst(dst_data, dst_dtype, dst_i,
                             tenzza::runtime::semantics::CanonicalizeF64(
-                                SignedI128ToDouble(sv) / static_cast<double>(p.u64_d[g])));
+                                DivI128ByU64ToDoubleExact(sv, p.u64_d[g])));
                 return 1u;
             }
         } else if (p.u64_b[g] > 0ULL) {

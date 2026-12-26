@@ -1167,13 +1167,15 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
         if (!is_single_unique_df || num_groups > 0xFFFFFFFFULL || vn->h_segs[0].num_entries <= 1u) {
             return TENZZA_AGG_OK;
         }
-        const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
-        size_t free_b = 0u, total_b = 0u;
-        uint64_t scratch_cap =
-            (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-        if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-            scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+        int32_t cur_dev = 0;
+        if (hipGetDevice(&cur_dev) != hipSuccess || cur_dev < 0) {
+            (void)hipGetLastError();
+            cur_dev = 0;
         }
+        const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(cur_dev);
+        uint64_t eff_free = 0ULL;
+        uint64_t scratch_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+        if (eff_free == 0ULL) scratch_cap = 0ULL;
         if (tracker.budget_bytes > 0ULL) {
             const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
                                      ? (tracker.budget_bytes - tracker.current_bytes)
@@ -1288,14 +1290,15 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
         return TENZZA_AGG_OK;
     }
 
-    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
-    size_t free_b = 0u;
-    size_t total_b = 0u;
-    uint64_t scratch_cap =
-        (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-        scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+    int32_t cur_dev = 0;
+    if (hipGetDevice(&cur_dev) != hipSuccess || cur_dev < 0) {
+        (void)hipGetLastError();
+        cur_dev = 0;
     }
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(cur_dev);
+    uint64_t eff_free = 0ULL;
+    uint64_t scratch_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+    if (eff_free == 0ULL) scratch_cap = 0ULL;
     if (tracker.budget_bytes > 0ULL) {
         const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
                                  ? (tracker.budget_bytes - tracker.current_bytes)
