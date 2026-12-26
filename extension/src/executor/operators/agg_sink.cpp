@@ -875,11 +875,11 @@ DeviceTable ExecuteSingleShotWithHints(
             std::memset(&res_desc, 0, sizeof(res_desc));
             bool vt_unsupported = false;
             bool *vt_ptr = (allow_inline_vlen && any_val_transform) ? &vt_unsupported : nullptr;
-            defer_dict_topk = eff_opts.has_limit && (eff_opts.sec_tiebreak_flags & 0x01u) != 0u &&
-                              static_cast<size_t>(eff_opts.sec_tiebreak_key_idx) < lifted_dict_restore.size() &&
-                              lifted_dict_restore[eff_opts.sec_tiebreak_key_idx].active;
+            defer_dict_topk = eff_opts.has_limit && (agg_specs.size() > TENZZA_AGG_MAX_AGGS ||
+                std::find(typed_avgs.begin(), typed_avgs.end(), eff_opts.order_by_agg_idx) != typed_avgs.end() ||
+                ((eff_opts.sec_tiebreak_flags & 0x01u) && eff_opts.sec_tiebreak_key_idx < lifted_dict_restore.size() &&
+                 lifted_dict_restore[eff_opts.sec_tiebreak_key_idx].active));
             GroupedAggExecOptions run_opts = eff_opts;
-            if (eff_opts.has_limit && !typed_avgs.empty()) defer_dict_topk = true;
             if (defer_dict_topk) agg_sink_detail::ClearAggLimitOptions(run_opts);
 
             if (agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
