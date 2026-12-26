@@ -304,7 +304,7 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             const bool tight_headroom =
                 known_free &&
                 (live_free < kTightHeadroomBytes ||
-                 (mem_bytes > 0ULL && mem_bytes * 2ULL > live_free));
+                 (mem_bytes > live_free / 2ULL));
             const bool vram_trigger_hit =
                 (policy.vram_trigger_bytes > 0ULL && mem_bytes > policy.vram_trigger_bytes);
             if (!tight_headroom && !vram_trigger_hit) {

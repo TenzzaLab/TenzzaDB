@@ -207,11 +207,27 @@ inline bool TryStreamDirectScanForDistinctLimit(ExecRuntimeState &state, const E
     }
     if (!ch || ch->kind != ExecNodeKind::SEQ_SCAN || !ch->bind_data || !ch->table_function.projection_pushdown) return false;
     const ExecNode &scan_node = *ch;
-    for (size_t i = 0u; i < scan_node.expressions.size(); ++i)
-        if (scan_node.expressions[i] && ExprContainsErrorFunction(*scan_node.expressions[i])) return false;
+    for (size_t i = 0u; i < scan_node.output_types.size(); ++i) CheckNonBinaryCollationInTypeOrThrow(scan_node.output_types[i]);
     if (flt_node) {
-        for (size_t i = 0u; i < flt_node->expressions.size(); ++i)
-            if (flt_node->expressions[i] && ExprContainsErrorFunction(*flt_node->expressions[i])) return false;
+        for (size_t i = 0u; i < flt_node->output_types.size(); ++i) CheckNonBinaryCollationInTypeOrThrow(flt_node->output_types[i]);
+    }
+    for (size_t i = 0u; i < scan_node.expressions.size(); ++i) {
+        if (!scan_node.expressions[i]) continue;
+        CheckNonBinaryCollationOrThrow(*scan_node.expressions[i]);
+        if (ExprContainsErrorFunction(*scan_node.expressions[i]) ||
+            !ast_analysis::IsNonThrowingExpr(*scan_node.expressions[i], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) {
+            return false;
+        }
+    }
+    if (flt_node) {
+        for (size_t i = 0u; i < flt_node->expressions.size(); ++i) {
+            if (!flt_node->expressions[i]) continue;
+            CheckNonBinaryCollationOrThrow(*flt_node->expressions[i]);
+            if (ExprContainsErrorFunction(*flt_node->expressions[i]) ||
+                !ast_analysis::IsNonThrowingExpr(*flt_node->expressions[i], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) {
+                return false;
+            }
+        }
     }
     std::shared_ptr<TzdbTableHandle> tz = ast_analysis::ResolveTzdbHandleForScan(state.exec_ctx.client, scan_node);
     if (!tz || tz->rg_count() == 0u || tz->total_rows() == 0ULL ||
@@ -348,6 +364,7 @@ inline bool TryStreamDirectScanForDistinctLimit(ExecRuntimeState &state, const E
                 }
                 static const uint64_t kWinSchedule[4] = {4096ULL, 32768ULL, 262144ULL, 2097152ULL};
                 size_t sp_idx = 0u; uint64_t sp_off = 0ULL;
+                bool win_ok = true;
                 for (size_t wstep = 0u; wstep < 4u && sp_idx < spans.size(); ++wstep) {
                     CheckQueryCancelled(state.exec_ctx.client);
                     uint64_t want_w = std::max<uint64_t>(kWinSchedule[wstep], target_rows * 4ULL);
@@ -371,16 +388,16 @@ inline bool TryStreamDirectScanForDistinctLimit(ExecRuntimeState &state, const E
                         CheckPrimStatus(GetPrimitivesApi().fill_spans_u32(&hs[0], &ho[0], &hl[0], static_cast<uint32_t>(sub_spans.size()), run, d_gids.As<uint32_t>(), state.device_id),
                                         "EarlyStopDistinct:fill_spans");
                         state.RecordKernelLaunch(1ULL);
-                    } else break;
+                    } else { win_ok = false; break; }
                     std::vector<DeviceColumn> wcols;
-                    if (!MaterializeSelectedStoreColsOnGpu(state, src, nspecs, d_gids.As<int32_t>(), w_rows, rrefs, wcols, &d_gids)) break;
+                    if (!MaterializeSelectedStoreColsOnGpu(state, src, nspecs, d_gids.As<int32_t>(), w_rows, rrefs, wcols, &d_gids)) { win_ok = false; break; }
                     DeviceTable raw_w; raw_w.row_count = w_rows; raw_w.device_id = state.device_id; raw_w.columns = std::move(wcols);
                     DeviceTable batch_in;
                     filter_and_project_window(raw_w, batch_in);
                     MergeDistinctBatchOnGpu(state, cur, key_exprs, child_bindings, is_zero_agg_node, std::move(batch_in), accum_out, have_accum_out);
                     if (have_accum_out && accum_out.row_count >= target_rows) return true;
                 }
-                if (sp_idx >= spans.size()) return true;
+                if (win_ok && sp_idx >= spans.size()) return true;
                 // Low-NDV / rare-filter: fall back cleanly to standard full-table path.
                 have_accum_out = false; accum_out = DeviceTable();
                 return false;

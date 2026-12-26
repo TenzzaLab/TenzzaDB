@@ -329,11 +329,59 @@ bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit
         for (size_t i = 0u; i < proj_chain[p]->expressions.size(); ++i)
             if (proj_chain[p]->expressions[i]) CheckNonBinaryCollationOrThrow(*proj_chain[p]->expressions[i]);
 
-    if (lim == 0ULL || off >= tz->total_rows()) {
+    if (lim == 0ULL) {
         SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(tz->transport_kind()));
         state.RecordVariant("scan.filtered", "filtered_scan"); state.RecordKernelLaunch(1ULL);
         out_table = ops_detail::MakeEmptyTableFromSchema(limit_node.output_types, limit_node.output_bindings, state.device_id);
         return true;
+    }
+
+    bool has_table_filters = false;
+    if (scan_node.table_filters) {
+        for (const auto &e : scan_node.table_filters->filters) {
+            if (e.second) { has_table_filters = true; break; }
+        }
+    }
+    bool has_chain_filters = false;
+    for (size_t f = 0u; f < filter_chain.size(); ++f) {
+        if (!filter_chain[f]->expressions.empty()) { has_chain_filters = true; break; }
+    }
+    const bool has_any_filter = has_table_filters || !scan_node.expressions.empty() || has_chain_filters;
+
+    bool all_filters_non_throwing = true;
+    for (size_t i = 0u; all_filters_non_throwing && i < scan_node.expressions.size(); ++i) {
+        if (scan_node.expressions[i] &&
+            !ast_analysis::IsNonThrowingExpr(*scan_node.expressions[i], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) {
+            all_filters_non_throwing = false;
+        }
+    }
+    for (size_t f = 0u; all_filters_non_throwing && f < filter_chain.size(); ++f) {
+        for (size_t i = 0u; all_filters_non_throwing && i < filter_chain[f]->expressions.size(); ++i) {
+            if (filter_chain[f]->expressions[i] &&
+                !ast_analysis::IsNonThrowingExpr(*filter_chain[f]->expressions[i], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) {
+                all_filters_non_throwing = false;
+            }
+        }
+    }
+
+    bool proj_all_non_throwing = true;
+    for (size_t p = 0u; proj_all_non_throwing && p < proj_chain.size(); ++p) {
+        for (size_t e = 0u; e < proj_chain[p]->expressions.size(); ++e) {
+            if (!proj_chain[p]->expressions[e] ||
+                !ast_analysis::IsNonThrowingExpr(*proj_chain[p]->expressions[e], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) {
+                proj_all_non_throwing = false; break;
+            }
+        }
+    }
+
+    if (off >= tz->total_rows()) {
+        if ((!has_any_filter || all_filters_non_throwing) && (proj_chain.empty() || proj_all_non_throwing)) {
+            SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(tz->transport_kind()));
+            state.RecordVariant("scan.filtered", "filtered_scan"); state.RecordKernelLaunch(1ULL);
+            out_table = ops_detail::MakeEmptyTableFromSchema(limit_node.output_types, limit_node.output_bindings, state.device_id);
+            return true;
+        }
+        return false;
     }
 
     const bool use_proj_ids = !scan_node.projection_ids.empty();
@@ -366,16 +414,6 @@ bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit
     const vector<LogicalType> &post_flt_types =
         filter_chain.empty() ? scan_node.output_types : filter_chain.front()->output_types;
     if (post_flt_scan_slots.size() != post_flt_bindings.size()) return false;
-
-    bool proj_all_non_throwing = true;
-    for (size_t p = 0u; proj_all_non_throwing && p < proj_chain.size(); ++p) {
-        for (size_t e = 0u; e < proj_chain[p]->expressions.size(); ++e) {
-            if (!proj_chain[p]->expressions[e] ||
-                !ast_analysis::IsNonThrowingExpr(*proj_chain[p]->expressions[e], ast_analysis::NonThrowingProofMode::SCAN_LIMIT_PROJ)) {
-                proj_all_non_throwing = false; break;
-            }
-        }
-    }
 
     const TenzzaColumnStoreAPI *store = NativeEngineBackend::FastGpuColumnStoreAPI();
     auto is_cidx_warm = [&](uint32_t cidx) -> bool {
@@ -523,19 +561,6 @@ bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit
         return false;
     };
 
-    // Determine whether any filter actually exists on scan_node or filter_chain.
-    bool has_table_filters = false;
-    if (scan_node.table_filters) {
-        for (const auto &e : scan_node.table_filters->filters) {
-            if (e.second) { has_table_filters = true; break; }
-        }
-    }
-    bool has_chain_filters = false;
-    for (size_t f = 0u; f < filter_chain.size(); ++f) {
-        if (!filter_chain[f]->expressions.empty()) { has_chain_filters = true; break; }
-    }
-    const bool has_any_filter = has_table_filters || !scan_node.expressions.empty() || has_chain_filters;
-
     // =========================================================================
     // PATH A: Unfiltered LIMIT K [OFFSET M] -> O(1) point extract / warm slice
     // =========================================================================
@@ -547,6 +572,9 @@ bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit
                 for (uint64_t i = 0ULL; i < take; ++i) exact_rids[static_cast<size_t>(i)] = off + i;
                 if (materialize_winning_rids(exact_rids, true)) return true;
             }
+        }
+        if (target_rows > 4096ULL || tz->total_rows() > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            return false;
         }
     }
 
@@ -823,10 +851,10 @@ bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit
                     }
                 }
                 if (win_ok && (accum_rids.size() >= static_cast<size_t>(target_rows) || sp_idx >= spans.size())) {
-                    if (materialize_winning_rids(accum_rids, false)) return true;
+                    return materialize_winning_rids(accum_rids, false);
                 }
-                // Rare filter after testing ~2.4M rows: switch to S1 compressed GPU full-table filter
-                // (evaluates ONLY filter columns on GPU in ~12-15ms, then late-mat <= K payload rows!).
+                // Rare filter after testing prefix windows: switch to S1 compressed GPU full-table filter
+                // (evaluates ONLY filter columns on GPU, then late-mat <= K payload rows!).
                 if (win_ok && filter_chain.size() <= 1u) {
                     bool has_sel = false; DeviceBuffer d_surv; uint64_t surv = src.total_rows;
                     if (ops_detail::TryEvalStoreScanFiltersToSelection(
@@ -845,10 +873,13 @@ bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit
                             std::vector<uint64_t> rids64(h_ids.begin(), h_ids.end());
                             if (materialize_winning_rids(rids64, false)) return true;
                         } else if (!has_sel) {
-                            const uint64_t take = std::min<uint64_t>(lim, src.total_rows - off);
+                            const bool can_skip_off = (off == 0ULL || proj_chain.empty() || proj_all_non_throwing);
+                            const uint64_t take = can_skip_off
+                                                      ? std::min<uint64_t>(lim, src.total_rows - off)
+                                                      : std::min<uint64_t>(target_rows, src.total_rows);
                             std::vector<uint64_t> exact_rids(static_cast<size_t>(take));
-                            for (uint64_t i = 0ULL; i < take; ++i) exact_rids[static_cast<size_t>(i)] = off + i;
-                            if (materialize_winning_rids(exact_rids, true)) return true;
+                            for (uint64_t i = 0ULL; i < take; ++i) exact_rids[static_cast<size_t>(i)] = can_skip_off ? (off + i) : i;
+                            if (materialize_winning_rids(exact_rids, can_skip_off)) return true;
                         }
                     }
                 }
@@ -861,6 +892,7 @@ bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit
     // =========================================================================
     // PATH C: Cold filter columns -> decode ONLY filter cols per RG, capped at 8 RGs!
     // =========================================================================
+    if (tz->total_rows() > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     static const size_t kMaxColdEarlyStopRgs = 8u;
     std::vector<uint64_t> accum_rids;
     accum_rids.reserve(static_cast<size_t>(std::min<uint64_t>(target_rows, 4096ULL)));

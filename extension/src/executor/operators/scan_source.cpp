@@ -947,7 +947,10 @@ DeviceTable ExecuteUnifiedProjectionNodeWithCb(ExecRuntimeState &state, const Ex
 #ifdef TENZZA_PACKED_VARCHAR_130
     const bool child_dag_cached =
         (node.children.size() == 1u && node.children[0] && state.dag_cte_cache != nullptr &&
-         state.dag_cte_cache->FindBinding(*node.children[0]) != nullptr);
+         (state.dag_cte_cache->FindBinding(*node.children[0]) != nullptr ||
+          (node.children[0]->kind == ExecNodeKind::FILTER &&
+           node.children[0]->children.size() == 1u && node.children[0]->children[0] &&
+           state.dag_cte_cache->FindBinding(*node.children[0]->children[0]) != nullptr)));
     if (!child_dag_cached && TryExecuteFusedStoreScanProjection(state, node, out)) return out;
     if (!child_dag_cached && node.children.size() == 1u && node.children[0]) {
         bool pcomp = false;
