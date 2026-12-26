@@ -11,6 +11,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
@@ -433,21 +434,27 @@ bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &top
 
 bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNode &agg_node) {
     if (!state.forced_variant.empty() || agg_node.children.size() != 1u || !agg_node.children[0]) return false;
-    bool has_dist = false, touches_v = false;
+    const bool agg_tier1 = agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan);
+    bool has_dist = false, touches_v = false, has_vx = false;
     for (size_t a = 0u; a < agg_node.expressions.size(); ++a) {
         if (!agg_node.expressions[a] || agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
         const auto &ba = agg_node.expressions[a]->Cast<BoundAggregateExpression>(); if (ba.IsDistinct()) has_dist = true;
+        if (!has_vx && ExprHasComputedVarcharTransform(ba, false, agg_tier1)) has_vx = true;
         for (size_t c = 0u; !touches_v && c < ba.children.size(); ++c) if (ba.children[c] && ba.children[c]->return_type.id() == LogicalTypeId::VARCHAR) touches_v = true;
     }
     if (!has_dist) return false;
-    for (size_t k = 0u; !touches_v && k < agg_node.groups.size(); ++k) if (agg_node.groups[k] && agg_node.groups[k]->return_type.id() == LogicalTypeId::VARCHAR) touches_v = true;
-    const bool agg_tier1 = agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan); bool has_below_vx = false;
+    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
+        if (!agg_node.groups[k]) continue;
+        if (agg_node.groups[k]->return_type.id() == LogicalTypeId::VARCHAR) touches_v = true;
+        if (!has_vx && ExprHasComputedVarcharTransform(*agg_node.groups[k], false, agg_tier1)) has_vx = true;
+    }
     const ExecNode *bc = agg_node.children[0].get();
     for (size_t bd = 0u; bc && bc->kind == ExecNodeKind::PROJECTION && bd < 4u && bc->children.size() == 1u && bc->children[0]; ++bd, bc = bc->children[0].get())
-        for (size_t i = 0u; !has_below_vx && i < bc->expressions.size(); ++i) if (bc->expressions[i] && ExprHasComputedVarcharTransform(*bc->expressions[i], false, agg_tier1)) has_below_vx = true;
+        for (size_t i = 0u; !has_vx && i < bc->expressions.size(); ++i) if (bc->expressions[i] && ExprHasComputedVarcharTransform(*bc->expressions[i], false, agg_tier1)) has_vx = true;
     const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    const bool hr_known = (live_hr != std::numeric_limits<uint64_t>::max());
-    return (has_below_vx && (agg_tier1 || (hr_known && live_hr < (5120ULL << 20)))) || (touches_v && hr_known && live_hr < (3584ULL << 20));
+    const bool hr_known = (live_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    return (has_vx && (agg_tier1 || (hr_known && live_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB))) ||
+           (touches_v && hr_known && live_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB);
 }
 
 } // namespace
@@ -478,7 +485,7 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
     if (!agg_node || agg_node->kind != ExecNodeKind::AGGREGATE || agg_node->groups.empty() || agg_node->has_extended_aggs ||
         agg_node->has_grouping_sets || agg_node->expressions.empty() || agg_node->expressions.size() > TENZZA_AGG_MAX_AGGS ||
         IsNodeCteCachedTopNAgg(state, *agg_node)) return false;
-    if (!having_filter && ShouldYieldDistinctTopNToPartitioned(state, *agg_node)) return false;
+    if (ShouldYieldDistinctTopNToPartitioned(state, *agg_node)) return false;
 
     uint64_t having_min_cnt = 0ULL; bool having_subsumed = false; uint32_t having_cs_idx = std::numeric_limits<uint32_t>::max();
     if (having_filter) {

@@ -62,6 +62,15 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
     spec.ignore_nulls = ext_frame_in.ignore_nulls;
     spec.has_filter_clause = (wexpr.filter_expr != nullptr) ? 1u : 0u;
 
+    auto ensure_m4_col_ready = [&](DeviceColumn &c) {
+        if (c.IsTransientDict()) { EnsureFlatOnGpu(c, state.device_id); return; }
+        if (!c.IsStoreRef()) return;
+        if (state.device_id != 0 || (c.IsIndexedStoreRef() && !c.CanUseIndexedFlexStr()) ||
+            (c.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF &&
+             (c.dtype == TENZZA_DTYPE_I128 || c.dtype == TENZZA_DTYPE_VARCHAR))) {
+            EnsureFlatOnGpu(c, state.device_id);
+        }
+    };
     auto bind_m4_keys = [&](bool ordered) -> uint32_t {
         const CompositeKeyLayout layout(ordered ? wexpr.orders.size() : wexpr.partitions.size());
         uint32_t *slots = ordered ? spec.order_col_idxs : spec.partition_col_idxs;
@@ -75,8 +84,8 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
             } else if (col.logical_type.id() == LogicalTypeId::INTERVAL ||
                        col.logical_type.id() == LogicalTypeId::TIME_TZ) {
                 col = MakeTemporalComparisonKey(state, col);
-            } else if (col.IsStoreRef() || col.IsTransientDict()) {
-                EnsureFlatOnGpu(col, state.device_id);
+            } else {
+                ensure_m4_col_ready(col);
             }
             return col;
         };
@@ -91,9 +100,7 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
             }
             DeviceColumn projected =
                 ProjectCompositeKey(state, input.row_count, layout, i, column_at, flags_at);
-            if (projected.IsStoreRef() || projected.IsTransientDict()) {
-                EnsureFlatOnGpu(projected, state.device_id);
-            }
+            ensure_m4_col_ready(projected);
             work.columns.push_back(std::move(projected));
         }
         return static_cast<uint32_t>(layout.Size());
@@ -130,12 +137,11 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
                 val_ltype = LogicalType::DOUBLE;
             }
         }
-        if (vcol.IsStoreRef() || vcol.IsTransientDict()) {
-            EnsureFlatOnGpu(vcol, state.device_id);
-        }
+        ensure_m4_col_ready(vcol);
         val_dtype = vcol.dtype;
         if (val_dtype == TENZZA_DTYPE_VARCHAR) {
-            init_varchar_cap = std::max<uint64_t>(256ULL, vcol.byte_count * 2ULL);
+            init_varchar_cap = vcol.IsFlat() ? std::max<uint64_t>(256ULL, vcol.byte_count * 2ULL)
+                                             : std::max<uint64_t>(256ULL, input.row_count * 16ULL);
         }
 
         if (func_kind == TENZZA_WIN_LAG || func_kind == TENZZA_WIN_LEAD) {
@@ -235,6 +241,9 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
          func_kind == TENZZA_WIN_LEAD_ROW_ID) &&
         ext_frame.ignore_nulls != 0u;
     if (indirect_ignore_nulls) {
+        if (indirect_payload.has_nulls && indirect_payload.IsStoreRef()) {
+            EnsureFlatOnGpu(indirect_payload, state.device_id);
+        }
         if (indirect_payload.has_nulls && !indirect_payload.valid_bits.Empty()) {
             ext_frame.d_filter_valid_bits_or_null = indirect_payload.valid_bits.As<uint64_t>();
         } else {
@@ -259,7 +268,14 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
     }
 
     std::vector<TenzzaColumnView> work_views;
-    const TenzzaTableDesc work_desc = work.BuildTableDesc(work_views);
+    work_views.reserve(work.columns.size());
+    for (size_t c = 0u; c < work.columns.size(); ++c) {
+        work_views.push_back(work.columns[c].MakeViewAllowIndexed());
+    }
+    TenzzaTableDesc work_desc{};
+    work_desc.num_cols = static_cast<uint32_t>(work_views.size());
+    work_desc.row_count = work.row_count;
+    work_desc.cols = work_views.empty() ? nullptr : work_views.data();
 
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasWindowGeneral()) {

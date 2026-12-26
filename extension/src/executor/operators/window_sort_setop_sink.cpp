@@ -42,6 +42,9 @@
 #include <cstring>
 #include <limits>
 #include <unordered_set>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 namespace duckdb {
 namespace tenzza {
@@ -54,6 +57,7 @@ bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &
                                    DeviceColumn &out_hi_col, DeviceColumn &out_lo_col);
 #ifdef TENZZA_PACKED_VARCHAR_130
 bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
+bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const ExecNode &top_node, DeviceTable &out_table);
 #endif
 bool TryExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, DeviceTable &out_table);
 } // namespace ops_detail
@@ -470,6 +474,10 @@ bool TryExecuteLimitOverAggregate(ExecRuntimeState &state, const ExecNode &ln, D
     std::vector<const ExecNode *> pc; const ExecNode *agg = ln.children[0].get();
     while (agg && agg->kind == ExecNodeKind::PROJECTION) { if (agg->children.size() != 1u || !agg->children[0]) return false; pc.push_back(agg); agg = agg->children[0].get(); }
     if (!agg || agg->kind != ExecNodeKind::AGGREGATE || agg->groups.empty() || agg->has_extended_aggs || agg->has_grouping_sets || agg->expressions.empty() || agg->expressions.size() > TENZZA_AGG_MAX_AGGS) return false;
+    if (state.forced_variant.empty() && AggNodeHasDistinctExpr(*agg)) {
+        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        if (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB) return false;
+    }
     GroupedAggExecOptions a8{}; a8.has_limit = true; a8.limit_k = static_cast<uint64_t>(ln.limit_val);
     a8.offset_m = (ln.has_offset && ln.offset_val > 0LL) ? static_cast<uint64_t>(ln.offset_val) : 0ULL; a8.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
     if (!a8.limit_k) { RecordEmptyGroupedAggVariant(state, &a8); out_table = MakeEmptyTableFromSchema(ln.output_types, ln.output_bindings, state.device_id); return true; }
@@ -502,9 +510,136 @@ bool TryExecuteLimitOverOrderBy(ExecRuntimeState &state, const ExecNode &ln, con
 
 inline bool IsDistinctAggEligibleType(const LogicalType &t) { return t.id() != LogicalTypeId::INTERVAL && !t.IsNested(); }
 
+// Fast LocalDict compressed-domain unique extraction for `TOP_N(ORDER BY col LIMIT K) -> DISTINCT(col)`
+// over an unfiltered resident VARCHAR_NATIVE_REF column (Rank 6.3, E24: 0 full-table 100M scan, ev=0).
+bool TryExecuteLocalDictTopNOverDistinct(ExecRuntimeState &state, const ExecNode &tn, DeviceTable &out_table) {
+#if defined(TENZZA_PACKED_VARCHAR_130) && !defined(_WIN32)
+    if (IsWssTier1Base(state, &tn.phys_plan) || tn.kind != ExecNodeKind::TOP_N || !tn.has_limit || tn.limit_val < 0LL ||
+        (tn.has_offset && tn.offset_val < 0LL) || tn.orders.size() != 1u || !tn.orders[0].expression ||
+        !state.forced_variant.empty() || tn.children.size() != 1u || !tn.children[0]) return false;
+    const uint64_t lim = static_cast<uint64_t>(tn.limit_val);
+    const uint64_t off = (tn.has_offset && tn.offset_val > 0LL) ? static_cast<uint64_t>(tn.offset_val) : 0ULL;
+    if (lim == 0ULL) { out_table = MakeEmptyTableFromSchema(tn.output_types, tn.output_bindings, state.device_id); return true; }
+    if (lim + off > 4096ULL) return false;
+    const ExecNode *cur = tn.children[0].get();
+    if (!cur || cur->output_types.size() != 1u || cur->output_types[0].id() != LogicalTypeId::VARCHAR ||
+        !ast_analysis::HasBinaryVarcharCollation(cur->output_types[0]) || cur->children.size() != 1u || !cur->children[0]) return false;
+    const bool is_dist = (cur->kind == ExecNodeKind::DISTINCT && cur->orders.empty());
+    const bool is_zagg = (cur->kind == ExecNodeKind::AGGREGATE && cur->groups.size() == 1u && cur->expressions.empty() &&
+                          !cur->has_grouping_sets && !cur->has_extended_aggs);
+    if (!is_dist && !is_zagg) return false;
+    // Order expression must directly reference the single distinct column.
+    size_t ord_slot = 0u;
+    if (!ast_analysis::ResolveExprColSlotAst(*tn.orders[0].expression, cur->output_bindings, 1u, ord_slot) ||
+        ord_slot != 0u || tn.orders[0].expression->return_type != cur->output_types[0]) return false;
+    const ExecNode *leaf_ptr = cur->children[0].get();
+    if (leaf_ptr && leaf_ptr->kind == ExecNodeKind::PROJECTION && leaf_ptr->expressions.size() == 1u &&
+        leaf_ptr->expressions[0] && leaf_ptr->output_types.size() == 1u &&
+        leaf_ptr->output_types[0] == cur->output_types[0] && leaf_ptr->children.size() == 1u && leaf_ptr->children[0]) {
+        const ExecNode &gch = *leaf_ptr->children[0];
+        size_t psl = 0u;
+        if (gch.kind == ExecNodeKind::SEQ_SCAN && gch.output_types.size() == 1u &&
+            gch.output_types[0] == cur->output_types[0] &&
+            ast_analysis::ResolveExprColSlotAst(*leaf_ptr->expressions[0], gch.output_bindings, 1u, psl) && psl == 0u) {
+            leaf_ptr = &gch;
+        }
+    }
+    if (!leaf_ptr || leaf_ptr->kind != ExecNodeKind::SEQ_SCAN || leaf_ptr->output_types.size() != 1u ||
+        leaf_ptr->output_types[0] != cur->output_types[0] || !leaf_ptr->expressions.empty() ||
+        (leaf_ptr->table_filters && !leaf_ptr->table_filters->filters.empty())) return false;
+    const ExecNode &leaf = *leaf_ptr;
+    const vector<ColumnBinding> &child_binds = cur->children[0]->output_bindings;
+    if (is_dist && !cur->expressions.empty()) {
+        size_t sl = 0u;
+        if (cur->expressions.size() != 1u || !cur->expressions[0] ||
+            !ast_analysis::ResolveExprColSlotAst(*cur->expressions[0], child_binds, 1u, sl) || sl != 0u) return false;
+    } else if (is_zagg) {
+        size_t sl = 0u;
+        if (!cur->groups[0] || !ast_analysis::ResolveExprColSlotAst(*cur->groups[0], child_binds, 1u, sl) || sl != 0u) return false;
+    }
+
+    // Resolve local_dict_weights ABI symbols without mutable statics (SC-18c compliant).
+    typedef int32_t (*PrepFn)(uint64_t, uint64_t, uint32_t, const uint64_t *, uint64_t, uint64_t, TenzzaLocalDictWeightsPlan *, void **, int32_t);
+    typedef int32_t (*MatFn)(void *, void *, uint32_t *, uint32_t *, uint64_t *, int64_t *, int32_t);
+    typedef void (*DestFn)(void *);
+    void *dlh = nullptr;
+    const TenzzaColumnStoreAPI *sa = NativeEngineBackend::FastGpuColumnStoreAPI();
+    if (sa && sa->has_col) {
+        Dl_info info; std::memset(&info, 0, sizeof(info)); void *fa = nullptr; std::memcpy(&fa, &sa->has_col, sizeof(fa));
+        if (dladdr(fa, &info) && info.dli_fname) dlh = dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    }
+    if (!dlh && GetPrimitivesApi().library_loaded && !GetPrimitivesApi().library_path.empty()) {
+        dlh = dlopen(GetPrimitivesApi().library_path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    }
+    if (!dlh) return false;
+    PrepFn ld_prep = nullptr; MatFn ld_mat = nullptr; DestFn ld_dest = nullptr;
+    void *p0 = dlsym(dlh, "tenzza_storage_local_dict_weights_prepare");
+    void *p1 = dlsym(dlh, "tenzza_storage_local_dict_weights_materialize");
+    void *p2 = dlsym(dlh, "tenzza_storage_local_dict_weights_destroy");
+    if (!p0 || !p1 || !p2) return false;
+    std::memcpy(&ld_prep, &p0, sizeof(ld_prep)); std::memcpy(&ld_mat, &p1, sizeof(ld_mat)); std::memcpy(&ld_dest, &p2, sizeof(ld_dest));
+
+    DeviceTable scan_tbl;
+    { ScopedWssActivePlanGuard rp(state, nullptr); scan_tbl = ExecuteExecNode(state, leaf); }
+    if (IsHostBackedTable(scan_tbl) || scan_tbl.has_filter_bitmask || scan_tbl.columns.size() != 1u) return false;
+    const DeviceColumn &col = scan_tbl.columns[0];
+    if (!col.IsDirectStoreRef() || col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+        col.row_count < 100000ULL || col.row_count != col.ref_table_rows || col.device_id != state.device_id) return false;
+
+    TenzzaLocalDictWeightsPlan ldp; std::memset(&ldp, 0, sizeof(ldp));
+    // Only materialize the local dictionary directly when compact (<= 256K entries, <= 32 MiB);
+    // high-cardinality columns (e.g. 18M distinct URLs) are far faster via deferred StoreRef A5 + TopN.
+    void *raw_h = nullptr;
+    const uint64_t max_cap = std::min<uint64_t>(col.row_count, 262144ULL);
+    if (ld_prep(col.ref_table_hash, col.ref_table_rows, col.ref_col_idx, nullptr, col.row_count, max_cap, &ldp, &raw_h, state.device_id) != 0) {
+        if (raw_h) ld_dest(raw_h);
+        return false;
+    }
+    struct HandleGuardLocal { void *h; DestFn fn; ~HandleGuardLocal() { if (h && fn) fn(h); } } hg{raw_h, ld_dest};
+    if (ldp.out_rows == 0ULL) { out_table = MakeEmptyTableFromSchema(tn.output_types, tn.output_bindings, state.device_id); return true; }
+    if (ldp._pad[0] != 0u || ldp.out_rows > 262144ULL || ldp.out_bytes > (32ULL << 20)) return false;
+
+    const uint64_t keep_k = lim + off;
+    const LogicalType &vt = tn.output_types[0];
+    ExecNode chunk_topn;
+    chunk_topn.kind = ExecNodeKind::TOP_N; chunk_topn.has_limit = true; chunk_topn.limit_val = static_cast<int64_t>(keep_k);
+    chunk_topn.output_types.push_back(vt); chunk_topn.output_bindings = cur->output_bindings;
+    { ExecOrderSpec os; os.type = tn.orders[0].type; os.null_order = tn.orders[0].null_order; os.expression = make_uniq<BoundReferenceExpression>(vt, 0u); chunk_topn.orders.push_back(std::move(os)); }
+
+    auto extract_chunk_topk = [&](DeviceColumn &&dstr) -> DeviceTable {
+        if (dstr.row_count == 0ULL) return DeviceTable();
+        DeviceTable ct; ct.row_count = dstr.row_count; ct.device_id = state.device_id;
+        ct.bindings = cur->output_bindings; ct.columns.push_back(std::move(dstr));
+        DeviceTable raw_top = GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, chunk_topn, ShareTable(ct));
+        DeviceTable ded_top = DedupKeyColsOnlyOnGpu(state, raw_top, chunk_topn.output_types, cur->output_bindings);
+        if (ded_top.row_count == raw_top.row_count) return ded_top;
+        // Multi-segment duplicate fell inside top-K window: deduplicate full chunk for exactness.
+        DeviceTable ded_full = DedupKeyColsOnlyOnGpu(state, ct, chunk_topn.output_types, cur->output_bindings);
+        return GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, chunk_topn, std::move(ded_full));
+    };
+
+    const bool hn = (ldp.out_has_nulls != 0u);
+    DeviceColumn dstr = AllocateDeviceColumn(vt, TENZZA_DTYPE_VARCHAR, ldp.out_rows, ldp.out_bytes, hn, state.device_id);
+    dstr.has_nulls = hn;
+    DeviceColumn dw = AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, ldp.out_rows, 0ULL, false, state.device_id);
+    if (ld_mat(hg.h, dstr.data.Data(), dstr.offsets.As<uint32_t>(), dstr.lengths.As<uint32_t>(),
+               hn ? dstr.valid_bits.As<uint64_t>() : nullptr, dw.data.As<int64_t>(), state.device_id) != 0) return false;
+    dw = DeviceColumn();
+    if (hg.h) { ld_dest(hg.h); hg.h = nullptr; }
+
+    DeviceTable comb = extract_chunk_topk(std::move(dstr));
+    if (comb.row_count == 0ULL) { out_table = MakeEmptyTableFromSchema(tn.output_types, tn.output_bindings, state.device_id); return true; }
+    comb = DedupKeyColsOnlyOnGpu(state, comb, cur->output_types, cur->output_bindings);
+    out_table = GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, tn, std::move(comb));
+    return true;
+#else
+    (void)state; (void)tn; (void)out_table; return false;
+#endif
+}
+
 bool TryExecutePlainDistinctAsFusedAgg(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
     int32_t fa = TENZZA_AGG_VARIANT_AUTO;
-    if (IsWssTier1Base(state, &node.phys_plan) || node.children.size() != 1u || !node.children[0] || (!state.forced_variant.empty() && !TryParseForcedAggVariant(state.forced_variant, fa))) return false;
+    if (node.children.size() != 1u || !node.children[0] || (!state.forced_variant.empty() && !TryParseForcedAggVariant(state.forced_variant, fa))) return false;
     const ExecNode &ch = *node.children[0]; const size_t nout = node.output_bindings.size();
     if (!nout || nout > TENZZA_AGG_MAX_KEYS || node.output_types.size() != nout || ch.output_bindings.size() != nout || ch.output_types.size() != nout) return false;
     for (size_t c = 0u; c < nout; ++c) { if (!IsDistinctAggEligibleType(node.output_types[c]) || node.output_types[c] != ch.output_types[c]) return false; CheckNonBinaryCollationInTypeOrThrow(node.output_types[c]); }
@@ -517,20 +652,22 @@ bool TryExecutePlainDistinctAsFusedAgg(ExecRuntimeState &state, const ExecNode &
         }
         if (cc != nout) return false;
     }
+    const bool t1 = IsWssTier1Base(state, &node.phys_plan);
     ExecNode agg; agg.kind = ExecNodeKind::AGGREGATE; agg.original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
     agg.children.push_back(node.children[0]); agg.output_bindings = node.output_bindings; agg.output_types = node.output_types;
     agg.has_estimated_cardinality = node.has_estimated_cardinality; agg.estimated_cardinality = node.estimated_cardinality;
+    agg.est_stats = node.est_stats; agg.phys_plan.execution_tier = EffectiveWssTier(state, &node.phys_plan);
     agg.opt_fusion_boundary = node.opt_fusion_boundary; agg.opt_dict_output_mask = node.opt_dict_output_mask;
     for (size_t c = 0u; c < nout; ++c) agg.groups.push_back(make_uniq<BoundColumnRefExpression>(ch.output_types[c], ch.output_bindings[c]));
     ScopedWssActivePlanGuard rp(state, nullptr); DeviceTable out;
-    if (!TryExecuteFusedExprAggregate(state, agg, nullptr, nullptr, out)) out = ExecuteAggregateNodeImpl(state, agg, nullptr);
+    if (t1 || !TryExecuteFusedExprAggregate(state, agg, nullptr, nullptr, out)) out = ExecuteAggregateNodeImpl(state, agg, nullptr);
     out.bindings = node.output_bindings; out_table = std::move(out); return true;
 }
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 bool TryExecuteDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
     int32_t fa = TENZZA_AGG_VARIANT_AUTO; StoreScanProjFilterStack stack;
-    if (IsWssTier1Base(state, &node.phys_plan) || node.expressions.empty() || node.expressions.size() > TENZZA_AGG_MAX_KEYS ||
+    if (node.expressions.empty() || node.expressions.size() > TENZZA_AGG_MAX_KEYS ||
         node.children.size() != 1u || !node.children[0] || (!state.forced_variant.empty() && !TryParseForcedAggVariant(state.forced_variant, fa)) ||
         !PeelStoreScanProjFilterStack(state, node.children[0].get(), true, stack)) return false;
     std::vector<const Expression *> te; for (size_t k = 0u; k < node.expressions.size(); ++k) te.push_back(node.expressions[k].get());
@@ -686,6 +823,13 @@ DeviceTable GpuSortTopNSink::ExecuteSortOrTopNOnTable(ExecRuntimeState &state, c
 DeviceTable GpuSortTopNSink::ExecuteSortOrTopN(ExecRuntimeState &state, const ExecNode &node, const PipelineNodeExecCallback *ccb) {
     const bool t1 = IsWssTier1Base(state, &node.phys_plan);
     if (t1 && IsTier2OnlySortForcedVariant(state.forced_variant)) throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant + " (disabled by Tier1Base)");
+    if (node.kind == ExecNodeKind::TOP_N && state.forced_variant.empty() && node.has_limit && node.limit_val >= 0LL && node.children.size() == 1u && node.children[0]) {
+        DeviceTable fo; ScopedWssActivePlanGuard rp(state, nullptr);
+#ifdef TENZZA_PACKED_VARCHAR_130
+        if (TryExecuteTopNOrLimitOverOrderedDistinctOn(state, node, fo)) return fo;
+#endif
+        if (!t1 && TryExecuteLocalDictTopNOverDistinct(state, node, fo)) return fo;
+    }
     if (!t1 && node.kind == ExecNodeKind::TOP_N && state.forced_variant != "sort.tiny_alu_topn" && state.forced_variant != "str.short_key128") {
         DeviceTable fo; ScopedWssActivePlanGuard rp(state, nullptr);
         try { if (TryExecuteTopNOverAggregate(state, node, fo)) return fo; } catch (const FlatVarcharOverflowException &) {}
@@ -730,7 +874,11 @@ DeviceTable GpuLimitOp::ExecuteLimit(ExecRuntimeState &state, const ExecNode &no
     {
         DeviceTable fo;
         { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteLimitOverOrderBy(state, node, ccb, fo)) return fo; }
+#ifdef TENZZA_PACKED_VARCHAR_130
+        { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteTopNOrLimitOverOrderedDistinctOn(state, node, fo)) return fo; }
+#endif
         try { if (TryExecuteLimitOverAggregate(state, node, fo)) return fo; } catch (const FlatVarcharOverflowException &) {}
+        { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecutePartitionedChunkedTopNOverAgg(state, node, fo) || TryExecutePartitionedTopNOverDistinctAgg(state, node, fo)) return fo; }
         { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; }
         if (!t1) { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteEarlyStopScanLimit(state, node, fo)) return fo; }
     }
@@ -759,9 +907,9 @@ DeviceTable GpuLimitOp::ExecuteLimit(ExecRuntimeState &state, const ExecNode &no
 void GpuDistinctSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &reg) { PublishIfNeeded(dev, ExecuteDistinctOnTable(state_, node_, DrainMorselsToTable()), reg); }
 
 DeviceTable GpuDistinctSink::ExecuteDistinctOnTable(ExecRuntimeState &state, const ExecNode &node, DeviceTable in) {
-    const bool t1 = IsWssTier1Base(state, &node.phys_plan), hord = !node.orders.empty(); EnsureHostTableUploadedToGpu(state, in);
+    const bool hord = !node.orders.empty(); EnsureHostTableUploadedToGpu(state, in);
     if (!in.row_count) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
-    if (!t1 && hord) { DeviceTable ao; ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteOrderedDistinctOnAsArgMinMax(state, node, in, ao)) return ao; }
+    if (hord) { DeviceTable ao; ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteOrderedDistinctOnAsArgMinMax(state, node, in, ao)) return ao; }
     if (hord) {
         if (in.has_filter_bitmask) { EnsureCompactedOnGpu(in, state.device_id); if (!in.row_count) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); }
         if (in.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) throw NotImplementedException("DISTINCT ON with ORDER BY exceeds 2B rows on GPU");
@@ -796,15 +944,15 @@ DeviceTable GpuDistinctSink::ExecuteDistinctOnTable(ExecRuntimeState &state, con
 }
 
 DeviceTable GpuDistinctSink::ExecuteDistinct(ExecRuntimeState &state, const ExecNode &node, const PipelineNodeExecCallback *ccb) {
-    const bool t1 = IsWssTier1Base(state, &node.phys_plan), hord = !node.orders.empty();
-    if (!t1 && !hord) {
+    const bool hord = !node.orders.empty();
+    if (!hord) {
         DeviceTable po; if (TryExecutePlainDistinctAsFusedAgg(state, node, po)) return po;
 #ifdef TENZZA_PACKED_VARCHAR_130
         { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteDistinctOnOverStoreScan(state, node, po)) return po; }
 #endif
     }
 #ifdef TENZZA_PACKED_VARCHAR_130
-    if (!t1 && hord) { DeviceTable oo; ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteOrderedDistinctOnOverStoreScan(state, node, oo)) return oo; }
+    if (hord) { DeviceTable oo; ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteOrderedDistinctOnOverStoreScan(state, node, oo)) return oo; }
 #endif
     return ExecuteDistinctOnTable(state, node, ExecuteWssChildNode(state, *node.children[0], ccb));
 }
@@ -819,6 +967,259 @@ DeviceTable GpuWindowSink::ExecuteWindow(ExecRuntimeState &state, const ExecNode
 }
 
 void GpuSetOpSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &reg) { PublishIfNeeded(dev, DrainMorselsToTable(), reg); }
+
+namespace {
+
+inline bool SameBaseStoreRefCol(const DeviceColumn &a, const DeviceColumn &b) {
+    return a.IsGpuColumnStoreRef() && b.IsGpuColumnStoreRef() &&
+           a.storage_kind == b.storage_kind && a.dtype == b.dtype &&
+           a.ref_table_hash != 0ULL && a.ref_table_hash == b.ref_table_hash &&
+           a.ref_table_rows == b.ref_table_rows && a.ref_col_idx == b.ref_col_idx &&
+           !a.indexed_allow_null_sentinel && !b.indexed_allow_null_sentinel;
+}
+
+bool TryLowerSharedVarcharKeyToU32SetOp(ExecRuntimeState &state, const DeviceColumn &lcol,
+                                        const DeviceColumn &rcol, DeviceColumn &lu32_out,
+                                        DeviceColumn &ru32_out) {
+    if (lcol.dtype != TENZZA_DTYPE_VARCHAR || rcol.dtype != TENZZA_DTYPE_VARCHAR) return false;
+    if (TryBindSharedDictJoinKeyAsU32(state, lcol, rcol, TENZZA_JOIN_CMP_EQ, lu32_out, ru32_out)) return true;
+    if (!SameBaseStoreRefCol(lcol, rcol) || lcol.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+        !ast_analysis::HasBinaryVarcharCollation(lcol.logical_type)) return false;
+    const auto &sapi = GetStringExprEngineApi(); const auto &papi = GetPrimitivesApi();
+    if (!sapi.HasTransientDictApi() || !papi.library_loaded || !papi.device_free) return false;
+
+    auto extract_codes = [&](const DeviceColumn &src, DeviceColumn &u32_out, uint32_t &card_out) -> bool {
+        card_out = 0u;
+        TenzzaTransientDictOpDesc id_op; std::memset(&id_op, 0, sizeof(id_op));
+        id_op.op_kind = TENZZA_TDICT_OP_IDENTITY;
+        TenzzaColumnView sv = src.MakeViewAllowIndexed(), dv; std::memset(&dv, 0, sizeof(dv));
+        uint8_t owns_codes = 0u;
+        const int32_t rc = sapi.expr_eval_transient_dict_string(&sv, &id_op, 1u, 1u, &dv, &owns_codes, state.device_id);
+        if (dv.d_data) (void)papi.device_free(dv.d_data, state.device_id);
+        if (dv.d_offs) (void)papi.device_free(dv.d_offs, state.device_id);
+        if (dv.d_lens) (void)papi.device_free(dv.d_lens, state.device_id);
+        if (dv.d_valid_bits) (void)papi.device_free(dv.d_valid_bits, state.device_id);
+        if (dv.d_dict_valid_bits) (void)papi.device_free(const_cast<uint64_t *>(dv.d_dict_valid_bits), state.device_id);
+        if (rc != TENZZA_EXPR_OK || !dv.dict_is_canonical || !owns_codes ||
+            (src.row_count > 0ULL && !dv.d_dict_codes)) {
+            if (owns_codes && dv.d_dict_codes) (void)papi.device_free(const_cast<uint32_t *>(dv.d_dict_codes), state.device_id);
+            return false;
+        }
+        card_out = dv.dict_cardinality;
+        DeviceColumn c; c.logical_type = LogicalType::UINTEGER; c.dtype = TENZZA_DTYPE_U32;
+        c.row_count = src.row_count; c.byte_count = src.row_count * sizeof(uint32_t);
+        c.device_id = state.device_id; c.storage_kind = TENZZA_STORAGE_FLAT; c.has_nulls = false;
+        if (src.row_count > 0ULL) c.data = DeviceBuffer::Adopt(const_cast<uint32_t *>(dv.d_dict_codes), c.byte_count, state.device_id);
+        if (dv.has_nulls != 0u && src.row_count > 0ULL) {
+            gpu_micro::GpuProg p; const uint8_t r0 = p.In(c);
+            DeviceColumn nn = p.Run(state, p.Bin(TENZZA_EOP_NOT_EQUAL, r0, p.Const(TENZZA_DTYPE_U32, static_cast<int64_t>(0xFFFFFFFFu)), TENZZA_DTYPE_BOOL), TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+            c.valid_bits = PackBoolColumnToBitmaskOnGpu(nn, state.device_id);
+            c.has_nulls = true; state.RecordKernelLaunch(1ULL);
+        }
+        u32_out = std::move(c);
+        return true;
+    };
+    uint32_t lc = 0u, rc = 0u;
+    DeviceColumn lu, ru;
+    if (!extract_codes(lcol, lu, lc) || !extract_codes(rcol, ru, rc) || lc != rc) return false;
+    lu32_out = std::move(lu); ru32_out = std::move(ru);
+    return true;
+}
+
+DeviceColumn ComposeSharedStoreRefSetOpOutput(ExecRuntimeState &state, const DeviceColumn &lcol,
+                                              const DeviceColumn &rcol, const DeviceColumn &is_lhs,
+                                              const DeviceColumn &lidx, const DeviceColumn &ridx,
+                                              uint64_t out_n) {
+    auto map_base = [&](const DeviceColumn &col, const DeviceColumn &idx) -> DeviceColumn {
+        if (!col.IsIndexedStoreRef()) return ShareColumn(idx);
+        DeviceColumn rc_col; rc_col.logical_type = LogicalType::INTEGER; rc_col.dtype = TENZZA_DTYPE_I32;
+        rc_col.row_count = col.row_count; rc_col.device_id = state.device_id;
+        rc_col.data = col.indexed_row_ids.Share();
+        return GatherColumn(rc_col, idx.data.As<int32_t>(), out_n, true, state.device_id);
+    };
+    DeviceColumn lb = map_base(lcol, lidx), rb = map_base(rcol, ridx);
+    DeviceColumn base_rids = MuxColumnsOnBoolOnGpu(state, is_lhs, lb, rb, LogicalType::INTEGER);
+    DeviceColumn out = MakeStoreRefColumn(lcol.logical_type, lcol.dtype, lcol.storage_kind,
+                                          lcol.ref_table_hash, lcol.ref_table_rows, lcol.ref_col_idx,
+                                          lcol.has_nulls || rcol.has_nulls, state.device_id);
+    out.row_count = out_n;
+    out.indexed_row_ids = std::move(base_rids.data);
+    out.indexed_allow_null_sentinel = false;
+    return out;
+}
+
+DeviceTable MaterializeSetOpResultFromSideIds(ExecRuntimeState &state, const ExecNode &node,
+                                              const DeviceTable &lhs, const DeviceTable &rhs,
+                                              DeviceBuffer &&d_side, DeviceBuffer &&d_ids, uint64_t out_n) {
+    const size_t ncols = node.output_types.size();
+    if (!out_n) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    DeviceColumn sc; sc.logical_type = LogicalType::UTINYINT; sc.dtype = TENZZA_DTYPE_U8;
+    sc.row_count = out_n; sc.device_id = state.device_id; sc.data = std::move(d_side);
+    DeviceColumn rc = gpu_micro::WrapI32Buf(std::move(d_ids), out_n, state.device_id);
+    DeviceColumn is_lhs = gpu_micro::EvalConstOrCastOp(state, sc, TENZZA_EOP_EQUAL, TENZZA_DTYPE_U8, 0LL, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+    auto mask_idx = [&](bool on_lhs) {
+        gpu_micro::GpuProg p; const uint8_t rb = p.In(is_lhs), ri = p.In(rc), rn = p.I32(-1);
+        return p.Run(state, on_lhs ? p.Sel(rb, ri, rn, TENZZA_DTYPE_I32) : p.Sel(rb, rn, ri, TENZZA_DTYPE_I32), TENZZA_DTYPE_I32, LogicalType::INTEGER);
+    };
+    DeviceColumn lidx = mask_idx(true), ridx = mask_idx(false);
+    DeviceTable out; out.row_count = out_n; out.device_id = state.device_id; out.bindings = node.output_bindings; out.columns.reserve(ncols);
+    for (size_t c = 0u; c < ncols; ++c) {
+        if (SameBaseStoreRefCol(lhs.columns[c], rhs.columns[c]) && lhs.columns[c].dtype == TENZZA_DTYPE_VARCHAR) {
+            out.columns.push_back(ComposeSharedStoreRefSetOpOutput(state, lhs.columns[c], rhs.columns[c], is_lhs, lidx, ridx, out_n));
+        } else {
+            DeviceColumn lg = GatherColumn(lhs.columns[c], lidx.data.As<int32_t>(), out_n, true, state.device_id);
+            DeviceColumn rg = GatherColumn(rhs.columns[c], ridx.data.As<int32_t>(), out_n, true, state.device_id);
+            out.columns.push_back(MuxColumnsOnBoolOnGpu(state, is_lhs, lg, rg, node.output_types[c]));
+        }
+    }
+    return out;
+}
+
+void RunSingleSetOpDispatch(ExecRuntimeState &state, const ExecNode &node, TenzzaSetOpKind kind,
+                            const DeviceTable &lhs, const DeviceTable &rhs,
+                            DeviceTable &lk, DeviceTable &rk,
+                            DeviceBuffer &d_side_out, DeviceBuffer &d_ids_out, uint64_t &out_n_out) {
+    const size_t ncols = node.output_types.size();
+    const uint64_t cap = lhs.row_count + rhs.row_count;
+    TenzzaSetOpSpec spec{}; spec.setop_kind = static_cast<int32_t>(kind);
+    d_side_out.Allocate(std::max<uint64_t>(1ULL, cap), state.device_id);
+    d_ids_out.Allocate(std::max<uint64_t>(1ULL, cap) * sizeof(uint32_t), state.device_id);
+    TenzzaSetOpResult res{}; res.capacity_rows = cap;
+    res.d_out_side = d_side_out.As<uint8_t>(); res.d_out_row_ids = d_ids_out.As<uint32_t>();
+    EnsureTableFlatOnGpu(lk, state.device_id); EnsureTableFlatOnGpu(rk, state.device_id);
+    for (size_t c = 0u; c < ncols; ++c) {
+        if (lk.columns[c].IsNativeNested()) {
+            lk.columns[c] = EncodeNativeNestedSortKeyOnGpu(lk.columns[c], state.device_id);
+            rk.columns[c] = EncodeNativeNestedSortKeyOnGpu(rk.columns[c], state.device_id);
+        } else if (node.output_types[c].id() == LogicalTypeId::INTERVAL) {
+            lk.columns[c] = MakeTemporalComparisonKey(state, lk.columns[c]);
+            rk.columns[c] = MakeTemporalComparisonKey(state, rk.columns[c]);
+        }
+    }
+    if (ncols > TENZZA_WINDOW_MAX_KEYS) {
+        vector<LogicalType> ct; for (size_t c = 0u; c < ncols; ++c) ct.push_back(lk.columns[c].logical_type);
+        std::vector<DeviceTable> parts; parts.push_back(std::move(lk)); parts.push_back(std::move(rk));
+        DeviceTable all = ConcatDeviceTablesOnGpu(state, parts, ct, node.output_bindings);
+        DeviceTable codes; codes.row_count = cap; codes.device_id = state.device_id;
+        codes.columns.push_back(RankCompositeKeys(state, all.columns, {}));
+        lk = SliceTable(codes, 0, lhs.row_count, state.device_id);
+        rk = SliceTable(codes, lhs.row_count, rhs.row_count, state.device_id);
+    }
+    spec.num_cols = static_cast<uint32_t>(lk.columns.size());
+    std::vector<TenzzaColumnView> lv, rv;
+    DispatchSetOp(lk.BuildTableDesc(lv), rk.BuildTableDesc(rv), spec, res, state.device_id);
+    state.RecordVariant("setop.native_gpu", "native_set_op"); state.RecordKernelLaunch(1ULL);
+    out_n_out = res.out_row_count;
+}
+
+bool TryExecutePartitionedVarcharSetOp(ExecRuntimeState &state, const ExecNode &node, TenzzaSetOpKind kind,
+                                       const DeviceTable &lhs, const DeviceTable &rhs, DeviceTable &out_table) {
+    const size_t ncols = node.output_types.size();
+    const uint64_t total_rows = lhs.row_count + rhs.row_count;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!papi.library_loaded || !papi.select_nonzero || ncols == 0u || ncols > 32u ||
+        lhs.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        rhs.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
+
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const uint64_t eff_hr = (hr == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (4ULL << 30) : hr;
+    const uint64_t est_bytes = total_rows * 160ULL;
+    const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, eff_hr / 4ULL);
+    uint32_t raw_p = std::max<uint32_t>(8u, static_cast<uint32_t>((est_bytes + safe_slice - 1ULL) / safe_slice));
+    if (total_rows > 32000000ULL) raw_p = std::max<uint32_t>(raw_p, 16u);
+    uint32_t np = 8u;
+    while (np < raw_p && np < 32u) np <<= 1u;
+
+    ScopedStoreRefPinGuardWin pin_l(lhs, nullptr), pin_r(rhs, nullptr);
+    vector<unique_ptr<Expression>> ref_exprs; std::vector<const Expression *> kexprs;
+    ref_exprs.reserve(ncols); kexprs.reserve(ncols);
+    for (size_t c = 0u; c < ncols; ++c) {
+        ref_exprs.push_back(make_uniq<BoundReferenceExpression>(node.output_types[c], c));
+        kexprs.push_back(ref_exprs.back().get());
+    }
+    DeviceColumn l_part, r_part;
+    if ((lhs.row_count > 0ULL && !ComputeChunkedPartitionIdsU8OnGpu(state, lhs, kexprs, np, l_part)) ||
+        (rhs.row_count > 0ULL && !ComputeChunkedPartitionIdsU8OnGpu(state, rhs, kexprs, np, r_part))) {
+        return false;
+    }
+
+    std::vector<uint8_t> shared_vref(ncols, 0u);
+    for (size_t c = 0u; c < ncols; ++c) {
+        if (SameBaseStoreRefCol(lhs.columns[c], rhs.columns[c]) && lhs.columns[c].dtype == TENZZA_DTYPE_VARCHAR) {
+            shared_vref[c] = 1u;
+        }
+    }
+    DeviceBuffer d_lids, d_rids;
+    if (lhs.row_count > 0ULL) d_lids.Allocate(lhs.row_count * sizeof(uint32_t), state.device_id);
+    if (rhs.row_count > 0ULL) d_rids.Allocate(rhs.row_count * sizeof(uint32_t), state.device_id);
+
+    std::vector<DeviceTable> out_parts; out_parts.reserve(np);
+    uint64_t total_out_n = 0ULL;
+    for (uint32_t p = 0u; p < np; ++p) {
+        CheckQueryCancelled(state.exec_ctx.client);
+        const uint64_t ln = (lhs.row_count > 0ULL) ? SelectPartitionRowIdsReuseOnGpu(state, l_part, p, lhs.row_count, d_lids, "PartitionedSetOp:lhs_sel") : 0ULL;
+        const uint64_t rn = (rhs.row_count > 0ULL) ? SelectPartitionRowIdsReuseOnGpu(state, r_part, p, rhs.row_count, d_rids, "PartitionedSetOp:rhs_sel") : 0ULL;
+        if ((kind == TENZZA_SETOP_INTERSECT || kind == TENZZA_SETOP_INTERSECT_ALL) && (!ln || !rn)) continue;
+        if ((kind == TENZZA_SETOP_EXCEPT || kind == TENZZA_SETOP_EXCEPT_ALL) && !ln) continue;
+        if (!ln && !rn) continue;
+
+        DeviceTable lp = ln ? GatherTable(lhs, d_lids.As<int32_t>(), ln, false, state.device_id)
+                            : MakeEmptyTableFromSchema(node.output_types, lhs.bindings, state.device_id);
+        DeviceTable rp = rn ? GatherTable(rhs, d_rids.As<int32_t>(), rn, false, state.device_id)
+                            : MakeEmptyTableFromSchema(node.output_types, rhs.bindings, state.device_id);
+        DeviceTable lk = ShareTable(lp), rk = ShareTable(rp);
+        DeviceBuffer d_side_p, d_ids_p; uint64_t out_n_p = 0ULL;
+        RunSingleSetOpDispatch(state, node, kind, lp, rp, lk, rk, d_side_p, d_ids_p, out_n_p);
+        lk = DeviceTable(); rk = DeviceTable();
+        if (!out_n_p) continue;
+        DeviceTable op = MaterializeSetOpResultFromSideIds(state, node, lp, rp, std::move(d_side_p), std::move(d_ids_p), out_n_p);
+        total_out_n += op.row_count;
+        out_parts.push_back(std::move(op));
+    }
+    l_part = DeviceColumn(); r_part = DeviceColumn(); d_lids.Reset(); d_rids.Reset();
+    if (out_parts.empty() || !total_out_n) {
+        out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+        return true;
+    }
+    if (out_parts.size() == 1u) { out_table = std::move(out_parts[0]); return true; }
+
+    // Stitch shared VARCHAR StoreRef columns purely via 4-byte base row IDs (zero flat unpack!).
+    DeviceTable final_t; final_t.row_count = total_out_n; final_t.device_id = state.device_id;
+    final_t.bindings = node.output_bindings; final_t.columns.reserve(ncols);
+    for (size_t c = 0u; c < ncols; ++c) {
+        if (shared_vref[c]) {
+            DeviceBuffer all_rids(total_out_n * sizeof(int32_t), state.device_id);
+            uint64_t off = 0ULL; bool any_null = false;
+            for (size_t i = 0u; i < out_parts.size(); ++i) {
+                const DeviceColumn &pc = out_parts[i].columns[c];
+                any_null = any_null || pc.has_nulls;
+                CheckPrimStatus(DeviceMemcpyD2D(papi, all_rids.As<int32_t>() + off, pc.indexed_row_ids.Data(),
+                                                pc.row_count * sizeof(int32_t), state.device_id),
+                                "PartitionedSetOp:concat_shared_rids");
+                off += pc.row_count;
+                out_parts[i].columns[c] = DeviceColumn();
+            }
+            DeviceColumn col = MakeStoreRefColumn(lhs.columns[c].logical_type, lhs.columns[c].dtype, lhs.columns[c].storage_kind,
+                                                  lhs.columns[c].ref_table_hash, lhs.columns[c].ref_table_rows, lhs.columns[c].ref_col_idx,
+                                                  any_null, state.device_id);
+            col.row_count = total_out_n; col.indexed_row_ids = std::move(all_rids); col.indexed_allow_null_sentinel = false;
+            final_t.columns.push_back(std::move(col));
+        } else {
+            std::vector<DeviceTable> cparts; cparts.reserve(out_parts.size());
+            for (size_t i = 0u; i < out_parts.size(); ++i) {
+                DeviceTable t; t.row_count = out_parts[i].row_count; t.device_id = state.device_id;
+                t.bindings.push_back(ColumnBinding(0, 0)); t.columns.push_back(std::move(out_parts[i].columns[c]));
+                cparts.push_back(std::move(t));
+            }
+            DeviceTable cc = ConcatDeviceTablesOnGpu(state, cparts, vector<LogicalType>(1u, node.output_types[c]), vector<ColumnBinding>(1u, ColumnBinding(0, 0)));
+            final_t.columns.push_back(std::move(cc.columns[0]));
+        }
+    }
+    out_table = std::move(final_t);
+    return true;
+}
+
+} // namespace
 
 DeviceTable GpuSetOpSink::ExecuteSetOp(ExecRuntimeState &state, const ExecNode &node, const PipelineNodeExecCallback *ccb) {
     DeviceTable lhs = ExecuteWssChildNode(state, *node.children[0], ccb), rhs = ExecuteWssChildNode(state, *node.children[1], ccb);
@@ -838,45 +1239,44 @@ DeviceTable GpuSetOpSink::ExecuteSetOp(ExecRuntimeState &state, const ExecNode &
         DeviceTable out = ConcatDeviceTablesOnGpu(state, parts, node.output_types, node.output_bindings);
         state.RecordVariant("setop.native_gpu", "native_set_op"); return out;
     }
-    TenzzaSetOpSpec spec{}; spec.setop_kind = static_cast<int32_t>(kind);
-    const uint64_t cap = lhs.row_count + rhs.row_count;
-    DeviceBuffer d_side(cap, state.device_id), d_ids(cap * sizeof(uint32_t), state.device_id);
-    TenzzaSetOpResult res{}; res.capacity_rows = cap; res.d_out_side = d_side.As<uint8_t>(); res.d_out_row_ids = d_ids.As<uint32_t>();
-    EnsureTableFlatOnGpu(lhs, state.device_id); EnsureTableFlatOnGpu(rhs, state.device_id);
-    {
-        DeviceTable lk = ShareTable(lhs), rk = ShareTable(rhs);
-        for (size_t c = 0u; c < ncols; ++c) {
-            if (lhs.columns[c].IsNativeNested()) { lk.columns[c] = EncodeNativeNestedSortKeyOnGpu(lhs.columns[c], state.device_id); rk.columns[c] = EncodeNativeNestedSortKeyOnGpu(rhs.columns[c], state.device_id); }
-            else if (node.output_types[c].id() == LogicalTypeId::INTERVAL) { lk.columns[c] = MakeTemporalComparisonKey(state, lhs.columns[c]); rk.columns[c] = MakeTemporalComparisonKey(state, rhs.columns[c]); }
-        }
-        if (ncols > TENZZA_WINDOW_MAX_KEYS) {
-            vector<LogicalType> ct; for (size_t c = 0u; c < ncols; ++c) ct.push_back(lk.columns[c].logical_type);
-            std::vector<DeviceTable> parts; parts.push_back(std::move(lk)); parts.push_back(std::move(rk));
-            DeviceTable all = ConcatDeviceTablesOnGpu(state, parts, ct, node.output_bindings);
-            DeviceTable codes; codes.row_count = cap; codes.device_id = state.device_id; codes.columns.push_back(RankCompositeKeys(state, all.columns, {}));
-            lk = SliceTable(codes, 0, lhs.row_count, state.device_id); rk = SliceTable(codes, lhs.row_count, rhs.row_count, state.device_id);
-        }
-        spec.num_cols = static_cast<uint32_t>(lk.columns.size()); std::vector<TenzzaColumnView> lv, rv;
-        DispatchSetOp(lk.BuildTableDesc(lv), rk.BuildTableDesc(rv), spec, res, state.device_id);
-    }
-    state.RecordVariant("setop.native_gpu", "native_set_op"); state.RecordKernelLaunch(1ULL);
-    const uint64_t out_n = res.out_row_count; if (!out_n) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
 
-    DeviceColumn sc; sc.logical_type = LogicalType::UTINYINT; sc.dtype = TENZZA_DTYPE_U8; sc.row_count = out_n; sc.device_id = state.device_id; sc.data = std::move(d_side);
-    DeviceColumn rc = gpu_micro::WrapI32Buf(std::move(d_ids), out_n, state.device_id);
-    DeviceColumn is_lhs = gpu_micro::EvalConstOrCastOp(state, sc, TENZZA_EOP_EQUAL, TENZZA_DTYPE_U8, 0LL, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
-    auto mask_idx = [&](bool on_lhs) {
-        gpu_micro::GpuProg p; const uint8_t rb = p.In(is_lhs), ri = p.In(rc), rn = p.I32(-1);
-        return p.Run(state, on_lhs ? p.Sel(rb, ri, rn, TENZZA_DTYPE_I32) : p.Sel(rb, rn, ri, TENZZA_DTYPE_I32), TENZZA_DTYPE_I32, LogicalType::INTEGER);
-    };
-    DeviceColumn lidx = mask_idx(true), ridx = mask_idx(false);
-    DeviceTable out; out.row_count = out_n; out.device_id = state.device_id; out.bindings = node.output_bindings; out.columns.reserve(ncols);
+    // Fast path 1: lower shared-dictionary VARCHAR columns to canonical U32 codes (zero flat unpack, hash SetOp).
+    const bool t1 = IsWssTier1Base(state, &node.phys_plan);
+    DeviceTable lk = ShareTable(lhs), rk = ShareTable(rhs);
+    bool any_remaining_varchar = false;
     for (size_t c = 0u; c < ncols; ++c) {
-        DeviceColumn lg = GatherColumn(lhs.columns[c], lidx.data.As<int32_t>(), out_n, true, state.device_id);
-        DeviceColumn rg = GatherColumn(rhs.columns[c], ridx.data.As<int32_t>(), out_n, true, state.device_id);
-        out.columns.push_back(MuxColumnsOnBoolOnGpu(state, is_lhs, lg, rg, node.output_types[c]));
+        if (lhs.columns[c].dtype != TENZZA_DTYPE_VARCHAR) continue;
+        DeviceColumn lu32, ru32;
+        if (!t1 && TryLowerSharedVarcharKeyToU32SetOp(state, lhs.columns[c], rhs.columns[c], lu32, ru32)) {
+            lk.columns[c] = std::move(lu32); rk.columns[c] = std::move(ru32);
+        } else {
+            any_remaining_varchar = true;
+        }
     }
-    return out;
+
+    // General path 2: hash-partition large un-lowered VARCHAR SetOps to prevent >4 GiB flat overflow & VRAM evictions.
+    const uint64_t cap = lhs.row_count + rhs.row_count;
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const bool need_part = any_remaining_varchar && cap > 2097152ULL &&
+                           (cap > 4000000ULL || (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && cap * 160ULL > hr / 3ULL));
+    if (need_part) {
+        lk = DeviceTable(); rk = DeviceTable();
+        DeviceTable pout;
+        if (TryExecutePartitionedVarcharSetOp(state, node, kind, lhs, rhs, pout)) return pout;
+        lk = ShareTable(lhs); rk = ShareTable(rhs);
+    }
+
+    DeviceBuffer d_side, d_ids; uint64_t out_n = 0ULL;
+    try {
+        RunSingleSetOpDispatch(state, node, kind, lhs, rhs, lk, rk, d_side, d_ids, out_n);
+    } catch (const FlatVarcharOverflowException &) {
+        lk = DeviceTable(); rk = DeviceTable(); d_side.Reset(); d_ids.Reset();
+        DeviceTable pout;
+        if (any_remaining_varchar && TryExecutePartitionedVarcharSetOp(state, node, kind, lhs, rhs, pout)) return pout;
+        throw;
+    }
+    lk = DeviceTable(); rk = DeviceTable();
+    return MaterializeSetOpResultFromSideIds(state, node, lhs, rhs, std::move(d_side), std::move(d_ids), out_n);
 }
 
 } // namespace tenzza

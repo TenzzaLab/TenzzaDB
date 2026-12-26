@@ -9,15 +9,18 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/cancel_bridge.hpp"
+#include "executor/chunked_varchar_ops.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_agg_hll_ext.hpp"
+#include "executor/ops_internal.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_window_distinct.hpp"
 #include "executor/ops_window_frame_bounds.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/extended_op_classifiers.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
@@ -73,8 +76,8 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
     if (wexpr.type == ExpressionType::WINDOW_FIRST_VALUE || wexpr.type == ExpressionType::WINDOW_LAST_VALUE) {
         if (wexpr.ignore_nulls || wexpr.children.empty() || !wexpr.children[0]) return false;
         DeviceColumn vo = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::PROJECTION);
-        EnsureFlatNonNested(vo, state.device_id);
         DeviceColumn sv = GatherColumn(vo, frame.perm_i32.data.As<int32_t>(), n, false, state.device_id);
+        vo = DeviceColumn();
         DeviceColumn pick = MakeConstantColumnOnGpu(Value::INTEGER(-1), LogicalType::INTEGER, n, state.device_id);
         if (wexpr.type == ExpressionType::WINDOW_FIRST_VALUE) {
             for (int k = frame.num_spans - 1; k >= 0; --k)
@@ -105,8 +108,13 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
             out_orig = MakeConstantColumnOnGpu(Value::BIGINT(0LL), wexpr.return_type, n, state.device_id);
             state.RecordVariant("window.general_t1", "window_general_t1"); return true;
         }
-        DeviceColumn v = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT); EnsureFlatNonNested(v, state.device_id);
+        DeviceColumn v = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
+        if (v.IsStoreRef() && !v.has_nulls) {
+            return finish(EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, BuildSortedActiveFlagI64Win(state, input, frame, nullptr, wexpr.filter_expr.get()))));
+        }
         DeviceColumn sv = GatherColumn(v, frame.perm_i32.data.As<int32_t>(), n, false, state.device_id);
+        v = DeviceColumn();
+        if (sv.has_nulls) EnsureFlatNonNested(sv, state.device_id);
         return finish(EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, BuildSortedActiveFlagI64Win(state, input, frame, &sv, wexpr.filter_expr.get()))));
     }
 
@@ -207,42 +215,70 @@ bool TryExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTa
         CheckNonBinaryCollationOrThrow(*wexpr.children[0]);
         val_orig = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
     }
-    EnsureFlatNonNested(val_orig, state.device_id);
 
     SortedWindowFrame frame; ComputeSortedWindowFrameBounds(state, input, wexpr, frame);
     DeviceColumn s_val = GatherColumn(val_orig, frame.perm_i32.data.As<int32_t>(), n, false, state.device_id);
-    DeviceColumn act_u8 = CastColumnOnGpu(state, BuildSortedActiveFlagI64Win(state, input, frame, &s_val, wexpr.filter_expr.get()), LogicalType::BOOLEAN);
+    DeviceColumn s_nn_opt;
+    const bool deferred_nn = s_val.has_nulls && s_val.IsIndexedStoreRef() && val_orig.IsDirectStoreRef();
+    if (deferred_nn) {
+        DeviceColumn nn_orig = EvalUnaryOp(state, val_orig, TENZZA_EOP_IS_NOT_NULL, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+        s_nn_opt = GatherColumn(nn_orig, frame.perm_i32.data.As<int32_t>(), n, false, state.device_id);
+    }
+    if (is_cnt) val_orig = DeviceColumn();
+    if (!deferred_nn && s_val.has_nulls && s_val.IsIndexedStoreRef()) EnsureFlatNonNested(s_val, state.device_id);
+    DeviceColumn act_u8 = CastColumnOnGpu(state, BuildSortedActiveFlagI64Win(state, input, frame, deferred_nn ? nullptr : &s_val, wexpr.filter_expr.get()), LogicalType::BOOLEAN);
+    if (deferred_nn) act_u8 = EvalBinaryOp(state, act_u8, s_nn_opt, TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+    s_nn_opt = DeviceColumn();
     EnsureFlatOnGpu(act_u8, state.device_id);
     DeviceBuffer d_surv_s(n * sizeof(uint32_t), state.device_id); uint64_t surv_n = 0ULL;
     CheckPrimStatus(papi.select_nonzero(act_u8.data.As<uint8_t>(), nullptr, n, d_surv_s.As<uint32_t>(), &surv_n, state.device_id), "CumulativeDistinct:select_surv");
+    act_u8 = DeviceColumn();
     state.RecordKernelLaunch(1ULL);
     if (surv_n == 0ULL) {
         out_orig = is_cnt ? MakeConstantColumnOnGpu(Value::BIGINT(0LL), wexpr.return_type, n, state.device_id) : MakeAllNullColumnOnGpu(wexpr.return_type, n, state.device_id);
         state.RecordVariant("window.native_gpu", "native_window"); return true;
     }
 
-    std::vector<DeviceColumn> pkeys; pkeys.reserve(2u);
-    pkeys.push_back(GatherColumn(frame.s_pid, d_surv_s.As<int32_t>(), surv_n, false, state.device_id));
-    pkeys.push_back(GatherColumn(s_val, d_surv_s.As<int32_t>(), surv_n, false, state.device_id));
-    DeviceColumn pair_gid; std::vector<DeviceColumn> pu; uint64_t num_pairs = 0ULL;
-    if (!AssignDenseGroupIdsOnGpu(state, pkeys, surv_n, pair_gid, pu, num_pairs)) return false;
-    EnsureFlatOnGpu(pair_gid, state.device_id);
+    // Single-pass GROUP BY (p_pid, p_val) -> MIN(surv_pos) without materializing unused keys or pair_gid.
+    DeviceTable pair_tbl; pair_tbl.row_count = surv_n; pair_tbl.device_id = state.device_id;
+    pair_tbl.columns.reserve(3u);
+    pair_tbl.columns.push_back(GatherColumn(frame.s_pid, d_surv_s.As<int32_t>(), surv_n, false, state.device_id));
+    DeviceColumn p_val = GatherColumn(s_val, d_surv_s.As<int32_t>(), surv_n, false, state.device_id);
+    s_val = DeviceColumn();
+    if (p_val.IsNativeNested()) p_val = EncodeNativeNestedSortKeyOnGpu(p_val, state.device_id);
+    else if (p_val.IsTransientDict()) EnsureFlatOnGpu(p_val, state.device_id);
+    else if (p_val.IsIndexedStoreRef() && !p_val.CanUseIndexedFlexStr()) EnsureFlatOnGpu(p_val, state.device_id);
+    pair_tbl.columns.push_back(std::move(p_val));
+    pair_tbl.columns.push_back(WrapI32Buf(std::move(d_surv_s), surv_n, state.device_id));
 
-    DeviceColumn surv_pos = WrapI32Buf(std::move(d_surv_s), surv_n, state.device_id);
-    TenzzaColumnView av[2] = {pair_gid.MakeView(), surv_pos.MakeView()};
-    TenzzaTableDesc td{}; td.num_cols = 2u; td.row_count = surv_n; td.cols = av;
-    TenzzaAggKeySpec ks{}; TenzzaAggSpec as{}; as.agg_op = static_cast<int32_t>(TENZZA_AGG_OP_MIN); as.value_col_idx = 1u;
-    TenzzaAggPlanDesc pl{}; pl.variant_hint = TENZZA_AGG_VARIANT_AUTO; pl.num_keys = 1u; pl.num_aggs = 1u;
-    pl.order_by_agg_idx = std::numeric_limits<uint32_t>::max(); pl.ndv_hint = num_pairs; pl.keys = &ks; pl.aggs = &as;
-    const uint64_t cap = std::max<uint64_t>(1ULL, num_pairs);
-    DeviceColumn ok = AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, cap, 0ULL, true, state.device_id);
-    DeviceColumn first_s = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, cap, 0ULL, true, state.device_id);
-    TenzzaColumnView okv = ok.MakeMutableView(), fsv = first_s.MakeMutableView();
-    TenzzaAggResultDesc ares{}; ares.capacity_groups = cap; ares.out_key_cols = &okv; ares.out_agg_cols = &fsv;
-    const int32_t arc = api.agg_eval(&td, &pl, &ares, state.device_id);
-    if (arc == TENZZA_ERR_CANCELLED) throw InterruptException();
-    if (arc != TENZZA_AGG_OK) return false;
-    state.RecordKernelLaunch(1ULL); first_s.row_count = ares.out_num_groups;
+    std::vector<TenzzaAggKeySpec> ksp(2u);
+    std::memset(&ksp[0], 0, 2u * sizeof(TenzzaAggKeySpec));
+    ksp[0].col_idx = 0u; ksp[1].col_idx = 1u;
+    std::vector<TenzzaAggSpec> asp(1u);
+    std::memset(&asp[0], 0, sizeof(TenzzaAggSpec));
+    asp[0].agg_op = static_cast<int32_t>(TENZZA_AGG_OP_MIN); asp[0].value_col_idx = 2u;
+    std::vector<LogicalType> olt(1u, LogicalType::INTEGER);
+    std::vector<TenzzaDType> odt(1u, TENZZA_DTYPE_I32);
+    std::vector<uint64_t> ovc(1u, 0ULL);
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const bool use_a5 = (surv_n > 4000000ULL) &&
+                        (pair_tbl.columns[1].dtype == TENZZA_DTYPE_VARCHAR ||
+                         (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
+                          hr < plan::MemoryBoundedPolicy::kTightHeadroom5GiB));
+    int32_t vhint = use_a5 ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED : TENZZA_AGG_VARIANT_AUTO;
+    DeviceBuffer d_rep; std::vector<DeviceColumn> ok, oa; TenzzaAggResultDesc ares{};
+    bool unsup = false;
+    ops_detail::RunGroupedAggWithRetry(state, pair_tbl, ksp, asp, olt, odt, ovc, vhint, false, nullptr,
+                                       d_rep, ok, oa, ares, nullptr, nullptr, nullptr,
+                                       use_a5 ? &unsup : nullptr);
+    if (unsup) {
+        ops_detail::RunGroupedAggWithRetry(state, pair_tbl, ksp, asp, olt, odt, ovc, TENZZA_AGG_VARIANT_AUTO,
+                                           false, nullptr, d_rep, ok, oa, ares);
+    }
+    pair_tbl = DeviceTable(); d_rep.Reset(); ok.clear();
+    if (oa.empty()) return false;
+    DeviceColumn first_s = std::move(oa[0]);
+    first_s.row_count = ares.out_num_groups;
 
     DeviceColumn is_first = AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, n, 0ULL, false, state.device_id);
     CheckPrimStatus(papi.device_memset(is_first.data.Data(), 0, n * sizeof(int64_t), state.device_id), "CumulativeDistinct:zero_is_first");
@@ -292,13 +328,16 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
     const bool zero_on_empty = IsZeroOnEmptyAggregate(*ba_proto);
     if (total_pairs == 0ULL) { state.RecordVariant("window.native_gpu", "native_window"); return MakeEmptyAggDefaultColumnOnGpu(state, *ba_proto, n); }
 
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const uint64_t pair_budget =
+        (hr < (2ULL << 30)) ? 2000000ULL : ((hr < (4ULL << 30)) ? 4000000ULL : ((hr < (6ULL << 30)) ? 8000000ULL : kPairBatchBudget));
     std::vector<std::pair<uint64_t, uint64_t>> batches;
-    if (total_pairs <= kPairBatchBudget) batches.push_back(std::make_pair(0ULL, n));
+    if (total_pairs <= pair_budget) batches.push_back(std::make_pair(0ULL, n));
     else {
         std::vector<uint64_t> hp(static_cast<size_t>(n + 1ULL), 0ULL);
         CheckPrimStatus(papi.memcpy_d2h(hp.data(), row_psum.data.Data(), (n + 1ULL) * sizeof(uint64_t), state.device_id), "FrameExpand:d2h_row_psum");
         for (uint64_t cur = 0ULL; cur < n; ) {
-            auto it = std::upper_bound(hp.begin() + static_cast<ptrdiff_t>(cur + 1ULL), hp.end(), hp[static_cast<size_t>(cur)] + kPairBatchBudget);
+            auto it = std::upper_bound(hp.begin() + static_cast<ptrdiff_t>(cur + 1ULL), hp.end(), hp[static_cast<size_t>(cur)] + pair_budget);
             uint64_t end = std::max<uint64_t>(cur + 1ULL, static_cast<uint64_t>(it - hp.begin()) - 1ULL);
             batches.push_back(std::make_pair(cur, end)); cur = end;
         }
@@ -354,8 +393,9 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
             for (size_t c = 0u; c < input.columns.size(); ++c) {
                 const uint64_t k = (static_cast<uint64_t>(input.bindings[c].table_index) << 32u) | static_cast<uint64_t>(input.bindings[c].column_index);
                 if (!needed.count(k)) continue;
-                DeviceColumn sc = ShareColumn(input.columns[c]); EnsureFlatNonNested(sc, state.device_id);
-                exp_in.columns.push_back(GatherColumn(sc, eorig.data.As<int32_t>(), b_pairs, false, state.device_id)); exp_in.bindings.push_back(input.bindings[c]);
+                DeviceColumn gc = GatherColumn(input.columns[c], eorig.data.As<int32_t>(), b_pairs, false, state.device_id);
+                if (!gc.CanUseIndexedFlexStr()) EnsureFlatNonNested(gc, state.device_id);
+                exp_in.columns.push_back(std::move(gc)); exp_in.bindings.push_back(input.bindings[c]);
             }
             DeviceColumn os64 = CastColumnOnGpu(state, os32, LogicalType::BIGINT); EnsureFlatOnGpu(os64, state.device_id);
             exp_in.columns.push_back(std::move(os64)); exp_in.bindings.push_back(ColumnBinding(stbl, 0));
