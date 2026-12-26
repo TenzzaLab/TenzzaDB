@@ -554,7 +554,7 @@ inline bool TryExecuteWeightedChunkedMadOnInput(ExecRuntimeState &state, const E
                                                 const DeviceTable &input, const GroupedAggExecOptions *override_opts,
                                                 DeviceTable &out_table) {
     if (input.has_filter_bitmask || input.row_count < 4096ULL || agg_node.has_grouping_sets ||
-        agg_node.groups.empty() || agg_node.expressions.size() != 1u || !agg_node.expressions[0] ||
+        agg_node.groups.empty() || agg_node.groups.size() >= TENZZA_AGG_MAX_KEYS || agg_node.expressions.size() != 1u || !agg_node.expressions[0] ||
         agg_node.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
     const auto &ba = agg_node.expressions[0]->Cast<BoundAggregateExpression>();
     if (CanonicalFuncName(ba) != "mad" || ba.IsDistinct() || ba.filter || ba.children.size() != 1u || !ba.children[0] ||
@@ -615,7 +615,7 @@ inline bool TryExecuteWeightedChunkedMadOnInput(ExecRuntimeState &state, const E
     std::vector<std::vector<std::pair<double, uint64_t>>> by_g(ng); std::vector<uint64_t> gtot(ng, 0ULL);
     for (uint64_t i = 0ULL; i < M; ++i) {
         if (vn && (((hv[i >> 6u] >> (i & 63u)) & 1ULL) == 0ULL)) continue;
-        if (std::isnan(hval[i])) return false;
+        if (!std::isfinite(hval[i])) return false;
         const uint64_t g = static_cast<uint64_t>(hgid[i]); const uint64_t c = static_cast<uint64_t>(hcnt[i]);
         if (g < ng && c > 0ULL) { by_g[g].push_back(std::make_pair(hval[i], c)); gtot[g] += c; }
     }
