@@ -12,6 +12,7 @@
 
 #include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "expr/expr_bytecode_vm.hpp"
+#include "expr/expr_interval_parse.hpp"
 #define TENZZA_EXPR_FAST_ONLY_STRFTIME 1
 #include "expr/expr_fast_kernels.hpp"
 #include "expr/expr_varchar_cast_helpers.hpp"
@@ -1135,32 +1136,7 @@ __device__ inline bool ParseDateDuckDB(const uint8_t *s, uint32_t len, uint64_t 
     return true;
 }
 
-__device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint64_t &out) {
-    uint32_t pos = 0u;
-    int32_t days = 0;
-    int special = 0;
-    if (!ParseDatePrefixDuckDB(s, len, pos, days, special)) return false;
-    if (special != 0) {
-        if (special == 1) out = static_cast<uint64_t>(INT64_MAX);
-        else if (special == -1) out = static_cast<uint64_t>(-INT64_MAX);
-        else out = 0ULL;
-        return true;
-    }
-
-    int64_t base_us = 0LL;
-    if (!tenzza::runtime::semantics::CheckedMulI64(static_cast<int64_t>(days), tenzza::runtime::semantics::kMicrosPerDay,
-                                       base_us)) {
-        return false;
-    }
-
-    if (pos == len) {
-        if (base_us >= INT64_MAX || base_us <= -INT64_MAX) return false;
-        out = static_cast<uint64_t>(base_us);
-        return true;
-    }
-
-    // Mirror DuckDB 1.3.0 Timestamp::TryConvertTimestampTZ + Time::TryConvertInternal(strict=false)
-    if (s[pos] == static_cast<uint8_t>(' ') || s[pos] == static_cast<uint8_t>('T')) ++pos;
+__device__ inline bool ParseClockDuckDB(const uint8_t *s, uint32_t len, uint32_t &pos, int64_t &time_us) {
     while (pos < len && IsAsciiSpace(s[pos])) ++pos;
     if (pos >= len || !IsAsciiDigit(s[pos])) return false;
 
@@ -1191,8 +1167,41 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
             mult /= 10LL;
         }
     }
-    const int64_t time_us = hh * 3600000000LL + static_cast<int64_t>(mm) * 60000000LL +
+    time_us = hh * 3600000000LL + static_cast<int64_t>(mm) * 60000000LL +
                             static_cast<int64_t>(ss) * 1000000LL + frac_us;
+    return true;
+}
+
+__device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint64_t &out,
+                                            int32_t offset = 0, bool *unsupported = nullptr) {
+    uint32_t pos = 0u;
+    int32_t days = 0;
+    int special = 0;
+    if (!ParseDatePrefixDuckDB(s, len, pos, days, special)) return false;
+    if (special != 0) {
+        if (special == 1) out = static_cast<uint64_t>(INT64_MAX);
+        else if (special == -1) out = static_cast<uint64_t>(-INT64_MAX);
+        else out = static_cast<uint64_t>(-static_cast<int64_t>(offset) * 1000000LL);
+        return true;
+    }
+
+    int64_t base_us = 0LL;
+    if (!tenzza::runtime::semantics::CheckedMulI64(static_cast<int64_t>(days), tenzza::runtime::semantics::kMicrosPerDay,
+                                       base_us)) {
+        return false;
+    }
+
+    if (pos == len) {
+        if (!tenzza::runtime::semantics::CheckedSubI64(base_us, static_cast<int64_t>(offset) * 1000000LL, base_us)) return false;
+        if (base_us >= INT64_MAX || base_us <= -INT64_MAX) return false;
+        out = static_cast<uint64_t>(base_us);
+        return true;
+    }
+
+    // Mirror DuckDB 1.3.0 Timestamp::TryConvertTimestampTZ + Time::TryConvertInternal(strict=false)
+    if (s[pos] == static_cast<uint8_t>(' ') || s[pos] == static_cast<uint8_t>('T')) ++pos;
+    int64_t time_us = 0;
+    if (!ParseClockDuckDB(s, len, pos, time_us)) return false;
     if (time_us > tenzza::runtime::semantics::kMicrosPerDay) return false;
 
     int64_t total_us = 0LL;
@@ -1201,38 +1210,9 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
     if (pos < len) {
         if (s[pos] == static_cast<uint8_t>('Z')) {
             ++pos;
-        } else if (pos + 3u <= len &&
-                   (s[pos] == static_cast<uint8_t>('+') || s[pos] == static_cast<uint8_t>('-')) &&
-                   IsAsciiDigit(s[pos + 1u]) && IsAsciiDigit(s[pos + 2u])) {
-            // Exact mirror of DuckDB 1.3.0 Timestamp::TryParseUTCOffset
-            const bool neg_off = (s[pos++] == static_cast<uint8_t>('-'));
-            const int32_t oh = static_cast<int32_t>(s[pos] - '0') * 10 +
-                               static_cast<int32_t>(s[pos + 1u] - '0');
-            pos += 2u;
-            int32_t om = 0, os = 0;
-            if (pos < len) {
-                const bool colons = (s[pos] == static_cast<uint8_t>(':'));
-                if (colons) ++pos;
-                if (pos + 2u <= len && IsAsciiDigit(s[pos]) && IsAsciiDigit(s[pos + 1u])) {
-                    om = static_cast<int32_t>(s[pos] - '0') * 10 +
-                         static_cast<int32_t>(s[pos + 1u] - '0');
-                    pos += 2u;
-                    if (pos < len && colons && s[pos] == static_cast<uint8_t>(':')) {
-                        ++pos;
-                        if (pos + 2u <= len && IsAsciiDigit(s[pos]) && IsAsciiDigit(s[pos + 1u])) {
-                            os = static_cast<int32_t>(s[pos] - '0') * 10 +
-                                 static_cast<int32_t>(s[pos + 1u] - '0');
-                            pos += 2u;
-                        }
-                    }
-                }
-            }
-            int64_t delta =
-                (static_cast<int64_t>(oh) * 3600LL + static_cast<int64_t>(om) * 60LL +
-                 static_cast<int64_t>(os)) *
-                1000000LL;
-            if (neg_off) delta = -delta;
-            if (!tenzza::runtime::semantics::CheckedSubI64(total_us, delta, total_us)) return false;
+            offset = 0;
+        } else if (s[pos] == '+' || s[pos] == '-') {
+            if (!tenzza::expr::vcast::ParseUtcOffsetDev(s, len, pos, offset)) return false;
         } else if (s[pos] == static_cast<uint8_t>(' ')) {
             ++pos;
             const uint32_t tz_start = pos;
@@ -1246,8 +1226,11 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
             }
             const uint32_t tz_len = pos - tz_start;
             if (tz_len != 0u && !(tz_len == 3u && MatchCiLiteral(s, len, tz_start, "utc", 3u))) {
+                while (pos < len && IsAsciiSpace(s[pos])) ++pos;
+                if (unsupported && pos == len) *unsupported = true;
                 return false;
             }
+            if (tz_len) offset = 0;
         } else {
             return false;
         }
@@ -1255,8 +1238,30 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
         if (pos != len) return false;
     }
 
+    if (!tenzza::runtime::semantics::CheckedSubI64(total_us, static_cast<int64_t>(offset) * 1000000LL, total_us)) return false;
     if (total_us >= INT64_MAX || total_us <= -INT64_MAX) return false;
     out = static_cast<uint64_t>(total_us);
+    return true;
+}
+
+__device__ inline bool ParseTimeTzDuckDB(const uint8_t *text, uint32_t len, int32_t offset, uint64_t &out) {
+    uint32_t pos = 0;
+    int64_t micros = 0;
+    if (ParseClockDuckDB(text, len, pos, micros)) {
+        while (pos < len && IsAsciiSpace(text[pos])) ++pos;
+        if (pos < len && !tenzza::expr::vcast::ParseUtcOffsetDev(text, len, pos, offset)) return false;
+    } else {
+        uint64_t stamp = 0;
+        if (!ParseTimestampDuckDB(text, len, stamp)) return false;
+        const int64_t value = static_cast<int64_t>(stamp);
+        if (value == INT64_MAX || value == -INT64_MAX) return false;
+        constexpr int64_t day = tenzza::runtime::semantics::kMicrosPerDay;
+        micros = value % day;
+        if (micros < 0) micros += day;
+    }
+    constexpr int32_t max_offset = 16 * 3600 - 1;
+    if (offset < -max_offset || offset > max_offset) return false;
+    out = (static_cast<uint64_t>(micros) << 24u) | static_cast<uint64_t>(max_offset - offset);
     return true;
 }
 
@@ -1384,12 +1389,15 @@ __device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
     bool dec_ok = (plen > 0u);
     if (dec_ok && sp.is_fsst != 0u) {
         dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen,
-                                      target_kind == TENZZA_TRYCAST_BOOL, dec_buf, sizeof(dec_buf),
+                                      target_kind == TENZZA_TRYCAST_BOOL || target_kind == kIntervalCastKind,
+                                      dec_buf, sizeof(dec_buf),
                                       plen, row_fsst_ovf);
+        if (!dec_ok && target_kind == kIntervalCastKind) row_fsst_ovf = true;
         p = dec_buf;
     }
     if (!dec_ok) return false;
     if (out_dtype == TENZZA_DTYPE_I128) {
+        if (target_kind == kIntervalCastKind) return ParseIntervalDuckDB(p, plen, out128);
         if (dec_width > 0) {
             return ParseDecimal128DuckDB(p, plen, static_cast<uint8_t>(dec_width),
                                          static_cast<uint8_t>(dec_scale), out128);
@@ -1397,11 +1405,8 @@ __device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
         return ParseHugeint128DuckDB(p, plen, out128);
     }
     if (is_tstz != 0u) {
-        int64_t utc_us = 0LL;
-        const bool ok = tenzza::expr::vcast::ParseTimestampTzDev(
-            p, plen, default_tz_off_sec, utc_us, row_unsup);
-        out64 = static_cast<uint64_t>(utc_us);
-        return ok;
+        if (target_kind == 15) return ParseTimeTzDuckDB(p, plen, default_tz_off_sec, out64);
+        return ParseTimestampDuckDB(p, plen, out64, default_tz_off_sec, &row_unsup);
     }
     return EvalTryCastOneStr(p, plen, target_kind, dec_width, dec_scale, out_dtype, out64);
 }
@@ -2303,6 +2308,10 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     case TENZZA_TRYCAST_BOOL:
         if (dst_out->dtype != eff_kind) return TENZZA_EXPR_ERR_INVALID_ARG;
         break;
+    case kIntervalCastKind:
+        if (dst_out->dtype != TENZZA_DTYPE_I128 || is_tstz || decimal_width || decimal_scale)
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        break;
     case 14: /* Extended TRYCAST I128 (HUGEINT / DECIMAL128; avoids collision with TIMESTAMP=12) */
         if (dst_out->dtype != TENZZA_DTYPE_I128) return TENZZA_EXPR_ERR_INVALID_ARG;
         if (decimal_width != 0 &&
@@ -2314,6 +2323,9 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     case TENZZA_TRYCAST_DATE:
         if (dst_out->dtype != TENZZA_DTYPE_I32) return TENZZA_EXPR_ERR_INVALID_ARG;
         break;
+    case 15:
+        if (!is_tstz) return TENZZA_EXPR_ERR_INVALID_ARG;
+        [[fallthrough]];
     case TENZZA_TRYCAST_TIMESTAMP:
         if (dst_out->dtype != TENZZA_DTYPE_I64) return TENZZA_EXPR_ERR_INVALID_ARG;
         if (is_tstz != 0u) {

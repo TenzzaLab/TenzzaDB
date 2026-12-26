@@ -256,6 +256,54 @@ inline bool IsSupportedBoundOperator(const BoundOperatorExpression &op) {
            (et == ExpressionType::OPERATOR_TRY && op.children.size() == 1u);
 }
 
+inline bool IsNestedTextLeaf(const LogicalType &type) {
+    switch (type.id()) {
+    case LogicalTypeId::VARCHAR:
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+        return true;
+    default: return false;
+    }
+}
+
+inline bool IsNativeNestedText(const LogicalType &type) {
+    if (type.id() == LogicalTypeId::LIST) return IsNestedTextLeaf(ListType::GetChildType(type));
+    if (type.id() == LogicalTypeId::MAP)
+        return IsNestedTextLeaf(MapType::KeyType(type)) && IsNestedTextLeaf(MapType::ValueType(type));
+    if (type.id() != LogicalTypeId::STRUCT) return false;
+    const auto &fields = StructType::GetChildTypes(type);
+    for (const auto &field : fields) if (!IsNestedTextLeaf(field.second)) return false;
+    return !fields.empty();
+}
+
+inline bool NativeNestedExtract(const BoundFunctionExpression &fn, const std::string &name, idx_t &field) {
+    if (name != "struct_extract" && name != "map_extract_value") return false;
+    if (fn.children.size() != 2 || !fn.children[0] || !fn.children[1]) return false;
+    const auto &type = fn.children[0]->return_type;
+    const auto &key = *fn.children[1];
+    std::string coll;
+    if (!IsNestedTextLeaf(fn.return_type) || HasNonBinaryCollationRecursive(type, coll) ||
+        HasNonBinaryCollationRecursive(key.return_type, coll)) return false;
+    if (name == "map_extract_value" && type.id() == LogicalTypeId::MAP)
+        return MapType::KeyType(type).id() == LogicalTypeId::VARCHAR &&
+               key.return_type.id() == LogicalTypeId::VARCHAR && MapType::ValueType(type) == fn.return_type;
+    if (name != "struct_extract" || type.id() != LogicalTypeId::STRUCT ||
+        key.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
+    const auto &value = key.Cast<BoundConstantExpression>().value;
+    if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) return false;
+    const auto &fields = StructType::GetChildTypes(type);
+    for (field = 0; field < fields.size(); ++field) {
+        if (StringUtil::CIEquals(fields[field].first, StringValue::Get(value)))
+            return fields[field].second == fn.return_type;
+    }
+    return false;
+}
+
 inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) {
     if (!ResolveColumnType(src).Supported() || !ResolveColumnType(dst).Supported()) {
         return false;
@@ -275,6 +323,7 @@ inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) 
         return dim >= 1u && !elem_t.IsNested() && elem_t == ListType::GetChildType(dst);
     }
     if (did == LogicalTypeId::VARCHAR) {
+        if (IsNativeNestedText(src)) return true;
         if (sid == LogicalTypeId::ARRAY) {
             const idx_t dim = ArrayType::GetSize(src);
             const LogicalType &elem_t = ArrayType::GetChildType(src);
@@ -335,6 +384,7 @@ inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) 
         case LogicalTypeId::TIMESTAMP_MS:
         case LogicalTypeId::TIMESTAMP_NS:
         case LogicalTypeId::TIME:
+        case LogicalTypeId::TIME_TZ:
         case LogicalTypeId::HUGEINT:
         case LogicalTypeId::UHUGEINT:
         case LogicalTypeId::UUID:
@@ -533,6 +583,21 @@ inline const Expression *UnwrapFixedArrayArg(const Expression &expr) {
         }
     }
     return nullptr;
+}
+
+inline bool IsNativeListSort(const BoundFunctionExpression &fn, const std::string &name) {
+    if (name != "list_sort" || !fn.bind_info || !fn.function.bind || fn.children.empty() ||
+        fn.children.size() > 3u || !fn.children[0] || fn.return_type.id() != LogicalTypeId::LIST ||
+        fn.children[0]->return_type != fn.return_type) return false;
+    const auto &elem = ListType::GetChildType(fn.return_type);
+    const auto type = ResolveColumnType(elem);
+    if (elem.IsNested() || !type.Supported() || type.UsesKeyEncoding()) return false;
+    for (size_t idx = 1; idx < fn.children.size(); ++idx) {
+        if (!fn.children[idx] || fn.children[idx]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+            fn.children[idx]->return_type.id() != LogicalTypeId::VARCHAR ||
+            fn.children[idx]->Cast<BoundConstantExpression>().value.IsNull()) return false;
+    }
+    return true;
 }
 
 inline bool IsListOrFixedArrayConstExtract(const BoundFunctionExpression &fn,
@@ -965,6 +1030,9 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
         return (id0 == LogicalTypeId::TIMESTAMP || id0 == LogicalTypeId::TIMESTAMP_TZ) &&
                id0 == id1;
     }
+    if (name == "*" && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+        fn.return_type.id() == LogicalTypeId::UHUGEINT && fn.children[0]->return_type == fn.return_type &&
+        fn.children[1]->return_type == fn.return_type) return true;
     if (name == "sign" && fn.children.size() == 1u && fn.children[0] &&
         fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT &&
         fn.return_type.id() == LogicalTypeId::TINYINT) {
@@ -1272,6 +1340,8 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             SetReason(reason_out, "NON_BINARY_COLLATION: " + child_coll);
             return ExprGpuCapability::UNSUPPORTED;
         }
+        if (ce.try_cast && ce.child->return_type.id() == LogicalTypeId::VARCHAR &&
+            ce.return_type.id() == LogicalTypeId::INTERVAL) return ExprGpuCapability::NATIVE_GPU;
         if (!IsNativeGpuCastPair(ce.child->return_type, ce.return_type)) {
             SetReason(reason_out, "UNSUPPORTED_GPU_CAST: " + ce.child->return_type.ToString() +
                                       " -> " + ce.return_type.ToString());
@@ -1308,8 +1378,9 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
         if (MatchZeroMatListVarcharFusion(fn, name, fused_prod, fused_is_split)) {
             return ExprGpuCapability::NATIVE_GPU;
         }
-        if (IsVarcharBracketSliceOrExtract(fn, name) ||
-            IsListOrFixedArrayConstExtract(fn, name)) {
+        idx_t nested_field = 0;
+        if (NativeNestedExtract(fn, name, nested_field) || IsVarcharBracketSliceOrExtract(fn, name) ||
+            IsListOrFixedArrayConstExtract(fn, name) || IsNativeListSort(fn, name)) {
             return ExprGpuCapability::NATIVE_GPU;
         }
         if (!IsNativeGpuScalarFuncName(name)) {

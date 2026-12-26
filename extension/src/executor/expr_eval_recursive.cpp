@@ -12,11 +12,13 @@
 #include "executor/expr_eval_ext.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/expr_eval_try_op.hpp"
+#include "executor/gpu_micro_ops.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_chunked_filter_proj.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_m6_longtail.hpp"
 #include "executor/temporal_eval_extended.hpp"
+#include "executor/gpu_nested_expr.hpp"
 
 #include "plan/func_alias_canonical.hpp"
 #include "plan/gpu_capability_contract.hpp"
@@ -1132,6 +1134,52 @@ bool IsPostKeyEncodedNativeGpuFunc(const BoundFunctionExpression &fn, const std:
     return false;
 }
 
+uint32_t BoundListSortFlags(ClientContext &client, const BoundFunctionExpression &fn) {
+    for (bool desc : {false, true}) {
+        for (bool first : {false, true}) {
+            auto func = fn.function;
+            vector<unique_ptr<Expression>> args;
+            args.push_back(make_uniq<BoundReferenceExpression>(fn.return_type, 0));
+            args.push_back(make_uniq<BoundConstantExpression>(Value(desc ? "DESC" : "ASC")));
+            args.push_back(make_uniq<BoundConstantExpression>(Value(first ? "NULLS_FIRST" : "NULLS_LAST")));
+            auto candidate = func.bind(client, func, args);
+            if (candidate && fn.bind_info->Equals(*candidate)) return gpu_micro::EncodeSortFlags(desc, first);
+        }
+    }
+    throw NotImplementedException("Unsupported bound list_sort ordering");
+}
+
+DeviceColumn EvalListSortOnGpu(ExecRuntimeState &state, DeviceColumn lists, uint32_t flags) {
+    const auto dev = state.device_id;
+    gpu_micro::EnsureFlatIfRef(lists, dev);
+    if (!lists.row_count) return lists;
+    if (lists.storage_kind != TENZZA_STORAGE_NESTED_LIST || lists.nested_children.size() != 1u ||
+        lists.row_count > INT32_MAX || lists.offsets.SizeBytes() < (lists.row_count + 1ULL) * sizeof(uint32_t))
+        throw NotImplementedException("list_sort requires native list offsets");
+    auto &child = lists.nested_children[0];
+    const auto count = child.row_count;
+    if (count < 2ULL) return lists;
+    if (count > INT32_MAX) throw OutOfRangeException("list_sort exceeds GPU gather index range");
+    gpu_micro::EnsureFlatIfRef(child, dev);
+    auto starts = gpu_micro::WrapI32Buf(lists.offsets.Share(), lists.row_count, dev);
+    auto positions = gpu_micro::MakeArangeI32(state, count);
+    auto segments = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, count, 0ULL, false, dev);
+    auto offsets = starts.MakeView(), indices = positions.MakeView();
+    const auto search = GetPrimitivesApi().binary_search;
+    if (!search || search(&offsets, &indices, TENZZA_BSEARCH_UPPER_BOUND, segments.data.As<uint32_t>(), dev) != TENZZA_PRIM_OK)
+        throw InternalException("GPU list_sort segment lookup failed");
+    state.RecordKernelLaunch(1ULL);
+    std::vector<DeviceColumn> keys;
+    keys.push_back(std::move(segments));
+    keys.push_back(ShareColumn(child));
+    uint64_t sorted = 0ULL;
+    gpu_micro::SortKeysToPerm(state, keys, {0u, flags}, count, positions.data.As<uint32_t>(), sorted);
+    if (sorted != count) throw InternalException("GPU list_sort permutation length mismatch");
+    child = GatherColumn(child, positions.data.As<int32_t>(), count, false, dev);
+    state.RecordKernelLaunch(1ULL);
+    return lists;
+}
+
 DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                             const BoundFunctionExpression &fn, ExprLoweringSite site) {
     const std::string lname = CanonicalFuncName(fn);
@@ -1139,7 +1187,18 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const Devic
     const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
     auto eval_c = [&](size_t i) { return EvaluateExprOnGpu(state, input, *fn.children[i], site); };
     auto null_ret = [&]() { return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); };
+    idx_t nested_field = 0;
+    if (plan::detail::NativeNestedExtract(fn, lname, nested_field)) {
+        auto parent = eval_c(0);
+        if (lname == "struct_extract") return nested_expr::Extract(state, std::move(parent), nested_field, nullptr);
+        auto lookup = eval_c(1);
+        return nested_expr::Extract(state, std::move(parent), 0, &lookup);
+    }
 
+    if (plan::detail::IsNativeListSort(fn, lname)) {
+        const auto flags = BoundListSortFlags(state.exec_ctx.client, fn);
+        return EvalListSortOnGpu(state, eval_c(0u), flags);
+    }
     uint64_t key = 0u;
     if (fn.children.size() == 1u && fn.children[0] &&
         PlanTemporalKey(lname, fn.children[0]->return_type.id(), fn.return_type.id(), key)) {
@@ -1588,6 +1647,8 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
         const LogicalType &src = ce.child->return_type, &dst = ce.return_type;
         if (src == dst) return ch;
         if (src.id() == LogicalTypeId::SQLNULL) return MakeAllNullColumnOnGpu(dst, input.row_count, state.device_id);
+        if (dst.id() == LogicalTypeId::VARCHAR && plan::detail::IsNativeNestedText(src))
+            return nested_expr::Format(state, std::move(ch));
         if ((src.id() == LogicalTypeId::VARCHAR && dyn_dispatch::TryEvalCastOrTryCastVarcharOnGpu(state, input, ch, dst, ce.try_cast, r)) ||
             dyn_dispatch::TryEvalExtendedCastOnGpu(state, input, ch, dst, ce.try_cast, r)) return r;
         if (src.id() == LogicalTypeId::TIME_TZ && dst.id() == LogicalTypeId::TIME) {

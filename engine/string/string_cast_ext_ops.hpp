@@ -13,6 +13,7 @@
 // Portable NVIDIA CUDA & AMD ROCm HIP.
 #pragma once
 
+#include "common/semantics/soft_f64_i128.hpp"
 #include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "string/string_extended_ops_common.hpp"
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
@@ -34,6 +35,7 @@ constexpr uint32_t kCastOpUhugeintInt = 7u;
 constexpr uint32_t kCastOpDecimalMod = 8u;
 constexpr uint32_t kCastOpHugeintDivMod = 9u;
 constexpr uint32_t kCastOpCompressStrHugeint = 10u;
+constexpr uint32_t kCastOpUhugeintMul = 11u;
 
 constexpr uint32_t kCastFlagConvErr = 32u; // Maps to dst_out->has_nulls = 7u (ConversionException)
 
@@ -904,6 +906,23 @@ __global__ void NumericCastArithExtKernel(uint32_t subop, uint8_t p0, uint8_t p1
                         if (p0 == 0u) l_err |= kCastFlagConvErr;
                     }
                 }
+            } else if (subop == kCastOpUhugeintMul) {
+                if (!ok0 || !d1 || !tenzza::runtime::prim::BitmaskRowValid(v1, s1)) {
+                    l_null = 1u;
+                } else {
+                    constexpr uint64_t bias = 1ULL << 63u;
+                    const auto lhs = static_cast<const TenzzaI128 *>(d0)[s0];
+                    const auto rhs = static_cast<const TenzzaI128 *>(d1)[s1];
+                    bool overflow = false;
+                    const auto product = tenzza::common::soft::u128_mul(
+                        tenzza::common::soft::u128_words(lhs.lo, lhs.hi ^ bias),
+                        tenzza::common::soft::u128_words(rhs.lo, rhs.hi ^ bias), overflow);
+                    if (overflow) l_err |= kDynFlagRangeErr;
+                    else {
+                        static_cast<TenzzaI128 *>(dst)[row] = {product.lo, static_cast<int64_t>(product.hi ^ bias)};
+                        vf = 1u;
+                    }
+                }
             } else if (subop == kCastOpDecimalMod || subop == kCastOpHugeintDivMod) {
                 // For DecimalMod: operands already aligned to common scale by DuckDB; mod-by-0 -> NULL.
                 // For HugeintDivMod: p0 == 0 -> '//', p0 == 1 -> '%'; div-by-0 -> NULL; INT128_MIN // -1 -> OutOfRange!
@@ -1245,8 +1264,10 @@ inline int32_t EvalCastExtOpsHost(const TenzzaColumnView *inputs, uint32_t num_i
     }
 
     // C. Numeric Cast / Arith ops: UHUGEINT <-> int, DECIMAL %, HUGEINT // & %
-    const bool is_bin = (subop == kCastOpDecimalMod || subop == kCastOpHugeintDivMod);
+    const bool is_bin = subop == kCastOpDecimalMod || subop == kCastOpHugeintDivMod || subop == kCastOpUhugeintMul;
     if ((is_bin && op_in != 2u) || (!is_bin && op_in != 1u)) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (subop == kCastOpUhugeintMul && (inputs[0].dtype != TENZZA_DTYPE_I128 ||
+        inputs[1].dtype != TENZZA_DTYPE_I128 || p2 != TENZZA_DTYPE_I128)) return TENZZA_STRING_ERR_INVALID_ARG;
     const uint8_t out_dt = (subop == kCastOpHugeintDivMod) ? static_cast<uint8_t>(TENZZA_DTYPE_I128) : p2;
     size_t esz = 8u;
     switch (out_dt) {

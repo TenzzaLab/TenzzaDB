@@ -6,6 +6,7 @@
 #pragma once
 
 #include "abi/column_bridge.hpp"
+#include "plan/dynamic_scalar_specs.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 
@@ -86,74 +87,6 @@ bool TryRunDynOpOnGpu(ExecRuntimeState &state, const DeviceTable &input, uint8_t
                       const char *h_sep_or_null, uint32_t sep_len, const LogicalType &out_ltype,
                       TenzzaDType out_dtype, const char *variant_tag, DeviceColumn &out_col,
                       bool allow_store_ref_retry = true, uint64_t dst_reserved_m2_init = 0ULL);
-
-enum DynArgKind : uint8_t {
-    DYN_ARG_NONE = 0,
-    DYN_ARG_VARCHAR,
-    DYN_ARG_VARCHAR_OR_BLOB,
-    DYN_ARG_BLOB,
-    DYN_ARG_DYN_INT,
-    DYN_ARG_INT_ANY,
-    DYN_ARG_INT_OR_HUGE,
-    DYN_ARG_UINT_OR_HUGE,
-    DYN_ARG_INT_NO_HUGE,
-    DYN_ARG_F64,
-    DYN_ARG_FLOAT_OR_F64,
-    DYN_ARG_SAME_AS_RET,
-    DYN_ARG_ANY_TO_F64,
-    DYN_ARG_SIGN_ANY,
-    DYN_ARG_TEMPORAL_FINITE,
-    DYN_ARG_ANY_PASSTHROUGH,
-    DYN_ARG_INT_TO_I32_OR_I64
-};
-
-enum DynRetKind : uint8_t {
-    DYN_RET_VARCHAR = 0,
-    DYN_RET_BLOB,
-    DYN_RET_BOOL,
-    DYN_RET_I8,
-    DYN_RET_I32,
-    DYN_RET_I64_CAST_INT,
-    DYN_RET_U64,
-    DYN_RET_U128,
-    DYN_RET_I128,
-    DYN_RET_F64,
-    DYN_RET_FLOAT_OR_F64,
-    DYN_RET_TIME,
-    DYN_RET_TS_NS,
-    DYN_RET_TS_TZ,
-    DYN_RET_INT_NO_HUGE_I64,
-    DYN_RET_ROUND_DYN_TYPE
-};
-
-enum DynSubOpKind : uint8_t {
-    DYN_SUBOP_CONST = 0,
-    DYN_SUBOP_UHUGE_FLAG_0_1,
-    DYN_SUBOP_UHUGE_FLAG_1_2,
-    DYN_SUBOP_PARAM0_UHUGE_0_1,
-    DYN_SUBOP_ROUND_DYN
-};
-
-enum DynSpecFlags : uint8_t {
-    DYN_FLAG_NONE = 0u,
-    DYN_FLAG_NULL_SC = 1u,
-    DYN_FLAG_COERCE_ARGS_I64 = 2u,
-    DYN_FLAG_COERCE_ARG1_I32 = 4u,
-    DYN_FLAG_COERCE_LAST_F64 = 8u
-};
-
-struct DynScalarOpSpec {
-    const char *name;
-    uint8_t min_args;
-    uint8_t max_args;
-    uint8_t mode;
-    uint8_t ret_kind;
-    uint8_t arg_kinds[3];
-    uint8_t sub_op_kind;
-    uint32_t sub_op;
-    uint8_t flags;
-    const char *variant_tag;
-};
 
 bool TryDispatchDynScalarOpTableOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                       const BoundFunctionExpression &fn, const std::string &lname,

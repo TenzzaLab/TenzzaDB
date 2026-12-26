@@ -175,10 +175,13 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
 
     const Expression &child = *op.children[0];
     DeviceColumn fast_res;
-    bool tried_fast = false;
+    const bool masked_cast = child.GetExpressionClass() == ExpressionClass::BOUND_CAST &&
+        plan::ClassifyExprLeafCapability(op) == plan::ExprGpuCapability::ALLOWED_MASKED_HOST &&
+        dyn_dispatch::IsInsideAllowedMaskedTryHostScope(state);
+    bool tried_fast = masked_cast;
 
     // Fast Path 1: TRY(CAST(x AS T)) -> GPU TRY_CAST
-    if (child.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+    if (!masked_cast && child.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
         tried_fast = true;
         unique_ptr<Expression> cast_copy = child.Copy();
         cast_copy->Cast<BoundCastExpression>().try_cast = true;
@@ -262,7 +265,7 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
     }
     owned_ids.Reset();
 
-    if (compacted_by_mask &&
+    if (!masked_cast && compacted_by_mask &&
         try_op_detail::TryEvalGpuCatchable(state, active_dense, *rewritten_op.children[0],
                                            op.return_type, site, fast_res)) {
         return expr_eval_detail::ScatterCompactedColumnToMaskOnGpu(
@@ -270,7 +273,9 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
     }
 
     DeviceColumn active_res;
-    if (ref_cols.empty() && !rewritten_op.IsVolatile()) {
+    if (masked_cast) {
+        active_res = try_op_detail::EvalTryDenseSliceViaDuckDb(state, active_dense, rewritten_op, dense_types);
+    } else if (ref_cols.empty() && !rewritten_op.IsVolatile()) {
         DeviceColumn one_row = try_op_detail::EvalTryDenseSliceViaDuckDb(
             state, active_dense, rewritten_op, dense_types, 1ULL);
         if (active_dense.row_count == 1ULL) {
