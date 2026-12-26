@@ -9,6 +9,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "executor/gpu_micro_ops.hpp"
+#include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
@@ -402,56 +403,6 @@ bool AnalyzeDecomposableAggs(const ExecNode &an, std::vector<ChunkAggSpecInfo> &
     return true;
 }
 
-DeviceColumn ComputeSafeAvgDivisionOnGpu(ExecRuntimeState &state, const DeviceColumn &sum_col, const DeviceColumn &cnt) {
-    const uint8_t dec_scale = (sum_col.logical_type.id() == LogicalTypeId::DECIMAL) ? DecimalType::GetScale(sum_col.logical_type) : 0u;
-    DeviceColumn sf64, cf64;
-    if (sum_col.dtype == TENZZA_DTYPE_I128 && sum_col.row_count > 0ULL) {
-        bool need_exact = (dec_scale > 0u);
-        if (!need_exact) {
-            sf64 = CastColumnOnGpu(state, sum_col, LogicalType::DOUBLE);
-            cf64 = CastColumnOnGpu(state, cnt, LogicalType::DOUBLE);
-            // Match DuckDB 1.3.0 80-bit long double rounding whenever |sum| >= 2^52 or cnt >= 2048.
-            gpu_micro::GpuProg chk; const uint8_t rs = chk.In(sf64), rc = chk.In(cf64), lim = chk.F64(4503599627370496.0);
-            const uint8_t b0 = chk.Bin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, rs, lim, TENZZA_DTYPE_BOOL),
-                          b1 = chk.Bin(TENZZA_EOP_LESS_THAN_OR_EQUAL, rs, chk.F64(-4503599627370496.0), TENZZA_DTYPE_BOOL),
-                          b2 = chk.Bin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, rc, chk.F64(2048.0), TENZZA_DTYPE_BOOL);
-            DeviceColumn big = chk.Run(state, chk.Bin(TENZZA_EOP_OR, chk.Bin(TENZZA_EOP_OR, b0, b1, TENZZA_DTYPE_BOOL), b2, TENZZA_DTYPE_BOOL), TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
-            uint64_t big_cnt = 1ULL;
-            need_exact = (!ops_detail::TryCountBoolTrueOnGpu(state, big, big_cnt) || big_cnt > 0ULL);
-        }
-        if (need_exact) {
-            DeviceColumn sf = ShareColumn(sum_col), cf = (cnt.dtype == TENZZA_DTYPE_U64) ? ShareColumn(cnt) : CastColumnOnGpu(state, cnt, LogicalType::UBIGINT);
-            gpu_micro::EnsureFlatIfRef(sf, state.device_id); gpu_micro::EnsureFlatIfRef(cf, state.device_id);
-            const uint64_t n = sf.row_count, nwords = BitmaskWordCount(n);
-            std::vector<TenzzaI128> hsum(n); std::vector<uint64_t> hcnt(n), hv;
-            sf.data.CopyToHost(hsum.data(), n * sizeof(TenzzaI128)); cf.data.CopyToHost(hcnt.data(), n * sizeof(uint64_t));
-            const bool sn = sf.has_nulls && !sf.valid_bits.Empty();
-            if (sn) { hv.resize(nwords, 0ULL); sf.valid_bits.CopyToHost(hv.data(), nwords * sizeof(uint64_t)); }
-            const double scale_d = (dec_scale > 0u && dec_scale <= 38u) ? Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[dec_scale]) : 1.0;
-            std::vector<double> hout(n, 0.0); std::vector<uint64_t> ov(nwords, 0ULL); bool any_null = false;
-            for (uint64_t i = 0ULL; i < n; ++i) {
-                const bool sv = !sn || (((hv[i >> 6u] >> (i & 63u)) & 1ULL) != 0ULL);
-                if (sv && hcnt[i] > 0ULL) {
-                    hugeint_t h128; h128.upper = hsum[i].hi; h128.lower = hsum[i].lo;
-                    long double div_ld = static_cast<long double>(hcnt[i]);
-                    if (dec_scale > 0u) div_ld *= static_cast<long double>(scale_d);
-                    hout[i] = static_cast<double>(Hugeint::Cast<long double>(h128) / div_ld);
-                    ov[i >> 6u] |= (1ULL << (i & 63u));
-                } else { any_null = true; }
-            }
-            DeviceColumn dst = AllocateDeviceColumn(LogicalType::DOUBLE, TENZZA_DTYPE_F64, n, 0ULL, any_null, state.device_id);
-            dst.data.CopyFromHost(hout.data(), n * sizeof(double));
-            if (any_null) dst.valid_bits.CopyFromHost(ov.data(), nwords * sizeof(uint64_t));
-            dst.row_count = n; dst.has_nulls = any_null; return dst;
-        }
-    } else {
-        sf64 = (sum_col.dtype == TENZZA_DTYPE_F64 && sum_col.logical_type == LogicalType::DOUBLE) ? ShareColumn(sum_col) : CastColumnOnGpu(state, sum_col, LogicalType::DOUBLE);
-        cf64 = CastColumnOnGpu(state, cnt, LogicalType::DOUBLE);
-    }
-    gpu_micro::GpuProg p; const uint8_t rs = p.In(sf64), rc = p.In(cf64), gt = p.Bin(TENZZA_EOP_GREATER_THAN, rc, p.F64(0.0), TENZZA_DTYPE_BOOL);
-    return p.Run(state, p.Bin(TENZZA_EOP_DIVIDE, rs, p.Sel(gt, rc, p.F64(1.0), TENZZA_DTYPE_F64), TENZZA_DTYPE_F64), TENZZA_DTYPE_F64, LogicalType::DOUBLE);
-}
-
 void ExtractActiveIdsOnce(ExecRuntimeState &state, const DeviceTable &base, DeviceBuffer &owned, const int32_t *&ptr, uint64_t &arows) {
     const uint32_t *u32 = nullptr;
     if (fused_stage_op::ResolveActiveFilterRowIdsOnGpu(state, base, owned, u32, arows, "ChunkedVarcharOps:select_nonzero")) ptr = reinterpret_cast<const int32_t *>(u32);
@@ -574,7 +525,10 @@ bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const ExecNode &
     DeviceTable ft; ft.row_count = merged.row_count; ft.device_id = state.device_id; ft.bindings = an.output_bindings; ft.columns.reserve(nk + na);
     for (size_t k = 0u; k < nk; ++k) ft.columns.push_back(std::move(merged.columns[k]));
     for (size_t a = 0u; a < na; ++a) {
-        DeviceColumn col = (infos[a].kind == CHUNK_AGG_AVG) ? ComputeSafeAvgDivisionOnGpu(state, merged.columns[infos[a].pa], merged.columns[infos[a].pb]) : std::move(merged.columns[infos[a].pa]);
+        DeviceColumn col = infos[a].kind == CHUNK_AGG_AVG
+            ? agg_sink_detail::FinalizeMorselAvg(state, merged.columns[infos[a].pa], merged.columns[infos[a].pb],
+                  an.expressions[a]->Cast<BoundAggregateExpression>().children[0]->return_type)
+            : std::move(merged.columns[infos[a].pa]);
         if (col.logical_type != infos[a].final_type) col = CastColumnOnGpu(state, col, infos[a].final_type);
         ft.columns.push_back(std::move(col));
     }
