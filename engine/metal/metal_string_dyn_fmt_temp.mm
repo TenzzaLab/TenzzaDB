@@ -73,7 +73,10 @@ inline void resetOut(TenzzaColumnView *dst, int32_t dt) {
     dst->storage_kind = TENZZA_STORAGE_FLAT;
 }
 
+inline bool badBroadcast(uint64_t r, uint64_t rows) { return r != rows && r != 1ull; }
+
 inline int32_t finalizeEmptyVarchar(TenzzaColumnView *dstOut) {
+    resetOut(dstOut, TENZZA_DTYPE_VARCHAR);
     DevBuf offs;
     if (!offs.alloc(4u)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     static_cast<uint32_t *>(offs.ptr)[0] = 0u;
@@ -1010,6 +1013,9 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
     uint64_t rows = std::max(in0.rowCount, fr);
     if (isBin) rows = std::max(rows, in1.rowCount);
     if (in0.rowCount == 0ull || (isBin && in1.rowCount == 0ull) || rows == 0ull) return TENZZA_STRING_OK;
+    if (badBroadcast(in0.rowCount, rows) || (isBin && badBroadcast(in1.rowCount, rows)) || (fb && fr != rows)) {
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
     if (!fo.init(rows, outDt)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1095,12 +1101,33 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
                     case 11: out = (mi % kMicrosPerMin) / 1000ll; break;
                     case 12: out = mi % kMicrosPerMin; break;
                     case 13: out = (mi % kMicrosPerMin) * 1000ll; break;
-                    case 15: out = mo * 2592000000ll + da * 86400000ll + (mi / 1000ll); break;
-                    case 16: out = mo * 2592000000000ll + da * kMicrosPerDay + mi; break;
+                    case 15: {
+                        const __int128 tot = static_cast<__int128>(mo) * 2592000000ll +
+                                             static_cast<__int128>(da) * 86400000ll +
+                                             static_cast<__int128>(mi / 1000ll);
+                        if (tot > static_cast<__int128>(INT64_MAX) || tot < static_cast<__int128>(INT64_MIN)) {
+                            dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG;
+                        }
+                        out = int64_t(tot); break;
+                    }
+                    case 16: {
+                        const __int128 tot = static_cast<__int128>(mo) * 2592000000000ll +
+                                             static_cast<__int128>(da) * kMicrosPerDay +
+                                             static_cast<__int128>(mi);
+                        if (tot > static_cast<__int128>(INT64_MAX) || tot < static_cast<__int128>(INT64_MIN)) {
+                            dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG;
+                        }
+                        out = int64_t(tot); break;
+                    }
                     case 17: {
-                        const int64_t totUs = mo * 2592000000000ll + da * kMicrosPerDay + mi;
-                        if (totUs > INT64_MAX / 1000ll || totUs < INT64_MIN / 1000ll) { dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG; }
-                        out = totUs * 1000ll; break;
+                        const __int128 totUs = static_cast<__int128>(mo) * 2592000000000ll +
+                                               static_cast<__int128>(da) * kMicrosPerDay +
+                                               static_cast<__int128>(mi);
+                        if (totUs > static_cast<__int128>(INT64_MAX / 1000ll) ||
+                            totUs < static_cast<__int128>(INT64_MIN / 1000ll)) {
+                            dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG;
+                        }
+                        out = int64_t(totUs) * 1000ll; break;
                     }
                     default: break;
                     }
@@ -1125,10 +1152,14 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
             else if (a == 0ll || b == 0ll) fo.as<int64_t>()[r] = 0ll;
             else {
                 const int64_t g = gcdI64(a, b, ovf);
-                const __int128 prod = static_cast<__int128>(a) * static_cast<__int128>(b / g);
-                const __int128 ap = (prod < 0) ? -prod : prod;
-                if (ovf || ap > static_cast<__int128>(INT64_MAX)) ovf = true;
-                else fo.as<int64_t>()[r] = int64_t(ap);
+                if (ovf || g == 0ll) {
+                    ovf = true;
+                } else {
+                    const __int128 prod = static_cast<__int128>(a) * static_cast<__int128>(b / g);
+                    const __int128 ap = (prod < 0) ? -prod : prod;
+                    if (ap > static_cast<__int128>(INT64_MAX)) ovf = true;
+                    else fo.as<int64_t>()[r] = int64_t(ap);
+                }
             }
             if (ovf) { dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG; }
         } else if (subop == 18u) {
@@ -1152,7 +1183,10 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
             if (IsTimestampFinite(tsUs)) {
                 if (p0 >= 1 && p0 <= 3) {
                     const int64_t n = (dt1 == TENZZA_DTYPE_I32) ? int64_t(in1.at<int32_t>(s1)) : in1.at<int64_t>(s1);
-                    if (!AddMonthsClampTimestamp(tsUs, sgn * n * ((p0 == 1) ? 12ll : ((p0 == 3) ? 3ll : 1ll)), outUs)) {
+                    const int64_t mult = (p0 == 1) ? 12ll : ((p0 == 3) ? 3ll : 1ll);
+                    const __int128 totMo = static_cast<__int128>(sgn) * static_cast<__int128>(n) * static_cast<__int128>(mult);
+                    if (totMo > static_cast<__int128>(INT64_MAX) || totMo < static_cast<__int128>(INT64_MIN) ||
+                        !AddMonthsClampTimestamp(tsUs, int64_t(totMo), outUs)) {
                         dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG;
                     }
                 } else {
@@ -1195,6 +1229,7 @@ int32_t evalPrintfFmt(const TenzzaColumnView *inputs, uint32_t opIn, const char 
     else { if (!numIn.init(inputs[0], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG; srcRows = numIn.rowCount; }
     const uint64_t rows = std::max(srcRows, fr);
     if (srcRows == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+    if (badBroadcast(srcRows, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
     auto readNum = [&](uint64_t idx, bool &isS, bool &isF, double &fv) -> uint64_t {
@@ -1263,6 +1298,10 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
         rows = std::max(rows, ins[i].rowCount);
     }
     if (rows == 0ull) return TENZZA_STRING_OK;
+    if (fb && fr != rows) return TENZZA_STRING_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < opIn; ++i) {
+        if (badBroadcast(ins[i].rowCount, rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
     if (!fo.init(rows, outDt)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1408,6 +1447,7 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
         else { if (!ivIn.init(inputs[0], anyPending) || ivIn.view.dtype != TENZZA_DTYPE_I128) return TENZZA_STRING_ERR_INVALID_ARG; srcRows = ivIn.rowCount; }
         const uint64_t rows = std::max(srcRows, fr);
         if (srcRows == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (badBroadcast(srcRows, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         return runVarcharOp(rows, dstOut,
             [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
@@ -1443,6 +1483,7 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
         if (!src.init(inputs[0], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
         const uint64_t rows = std::max(src.rowCount, fr);
         if (src.rowCount == 0ull || rows == 0ull) return TENZZA_STRING_OK;
+        if (badBroadcast(src.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         FixedOut fo;
         if (!fo.init(rows, dt)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1476,6 +1517,9 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
     uint64_t rows = std::max(in0.rowCount, fr);
     if (isBin) rows = std::max(rows, in1.rowCount);
     if (in0.rowCount == 0ull || (isBin && in1.rowCount == 0ull) || rows == 0ull) return TENZZA_STRING_OK;
+    if (badBroadcast(in0.rowCount, rows) || (isBin && badBroadcast(in1.rowCount, rows)) || (fb && fr != rows)) {
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
     if (!fo.init(rows, int32_t(outDt))) return TENZZA_STRING_ERR_DEVICE_ALLOC;

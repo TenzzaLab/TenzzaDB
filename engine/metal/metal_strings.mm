@@ -260,17 +260,28 @@ int flatOp(const Column *src, int op, const Pattern *pat, const Slice *slice,
         const bool hasChars = (op == TENZZA_STR_OP_TRIM_CHARS || op == TENZZA_STR_OP_LTRIM_CHARS ||
                                op == TENZZA_STR_OP_RTRIM_CHARS);
         if (hasChars && (!pat || (pat->total_pattern_bytes && !pat->pattern_bytes))) return invalid;
-        TenzzaFusedStringChainDesc cdesc{};
-        cdesc.chain_kind = hasChars ? TENZZA_STR_CHAIN_SLICE_TRIM_CHARS : TENZZA_STR_CHAIN_SLICE_TRIM_WS;
-        cdesc.trim_side_flags =
-            (op == TENZZA_STR_OP_LTRIM_WS || op == TENZZA_STR_OP_LTRIM_CHARS) ? 1u :
-            ((op == TENZZA_STR_OP_RTRIM_WS || op == TENZZA_STR_OP_RTRIM_CHARS) ? 2u : 3u);
+        const uint8_t dynMode =
+            (op == TENZZA_STR_OP_LTRIM_WS || op == TENZZA_STR_OP_LTRIM_CHARS) ? TENZZA_STR_DYN_LTRIM :
+            ((op == TENZZA_STR_OP_RTRIM_WS || op == TENZZA_STR_OP_RTRIM_CHARS) ? TENZZA_STR_DYN_RTRIM :
+                                                                                  TENZZA_STR_DYN_TRIM);
+        Column dynInputs[2]{};
+        dynInputs[0] = *src;
+        Buffer charsData, charsOffs;
         if (hasChars) {
-            cdesc.arg0_bytes = pat->pattern_bytes;
-            cdesc.arg0_len = pat->total_pattern_bytes;
+            const U32 clen = pat->total_pattern_bytes;
+            const U32 offs2[2] = {0u, clen};
+            if (!charsOffs.make(sizeof(offs2), offs2)) return allocation;
+            if (clen && !charsData.make(clen, pat->pattern_bytes)) return allocation;
+            dynInputs[1].dtype = TENZZA_DTYPE_VARCHAR;
+            dynInputs[1].storage_kind = TENZZA_STORAGE_FLAT;
+            dynInputs[1].row_count = 1ull;
+            dynInputs[1].byte_count = clen;
+            dynInputs[1].d_data = clen ? charsData.ptr : nullptr;
+            dynInputs[1].d_offs = static_cast<U32 *>(charsOffs.ptr);
         }
         Column tmp{};
-        int crc = tenzza_string_fused_chain(src, &cdesc, &tmp, device);
+        int crc = m8::evalDynamicStringOp(dynInputs, hasChars ? 2u : 1u, dynMode,
+                                          nullptr, 0u, 0u, &tmp, device);
         if (crc) return crc;
         if (owned) {
             *dst = tmp;
@@ -641,31 +652,18 @@ extern "C" int32_t tenzza_string_cast_int_to_varchar(const Column *src, Column *
 }
 
 namespace {
-bool materializeAnyVarchar(const Column *src, Column &out, std::vector<std::shared_ptr<const void>> &pins,
-                           std::vector<std::unique_ptr<Buffer>> &bufs, int device);
-
 int castTypedToVarchar(const Column *src, const TenzzaTextFormat &fmt, Column *dst, int32_t device) {
     if (device || !src || !dst || src->row_count >= INT32_MAX) return invalid;
-    Column source = *src;
-    std::shared_ptr<void> fixedPin;
-    std::vector<std::shared_ptr<const void>> strPins;
-    std::vector<std::unique_ptr<Buffer>> strBufs;
-    if (source.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && !source.d_indexed_row_ids) {
-        fixedPin = m8::pinFixed(source);
-        if (!fixedPin) return invalid;
-    } else if (fmt.domain == TENZZA_TEXT_BLOB && source.storage_kind != TENZZA_STORAGE_FLAT &&
-               !source.d_indexed_row_ids) {
-        if (!materializeAnyVarchar(src, source, strPins, strBufs, device)) return invalid;
-    }
-    if (source.storage_kind != TENZZA_STORAGE_FLAT || dst->storage_kind != TENZZA_STORAGE_FLAT ||
-        dst->dtype != TENZZA_DTYPE_VARCHAR ||
-        !tenzza::string::text::ValidFormat(fmt, source.dtype) || !dst->d_offs) {
+    if (src->storage_kind != TENZZA_STORAGE_FLAT || src->d_indexed_row_ids ||
+        dst->storage_kind != TENZZA_STORAGE_FLAT || dst->dtype != TENZZA_DTYPE_VARCHAR ||
+        !tenzza::string::text::ValidFormat(fmt, src->dtype) || !dst->d_offs) {
         return invalid;
     }
     if (dst->d_data || dst->byte_count ||
         (dst->d_valid_bits && dst->d_valid_bits != src->d_valid_bits)) {
         return invalid;
     }
+    Column source = *src;
     const U64 rows = source.row_count;
     if (rows) {
         if (fmt.domain == TENZZA_TEXT_BLOB) {
@@ -1547,8 +1545,68 @@ extern "C" int32_t tenzza_string_regexp(const Column *src, uint8_t mode, const c
 extern "C" int32_t tenzza_string_regexp_replace(const Column *src, const char *pattern, U32 length,
         const char *rewrite, U32 rewriteSize, const char *options, U32 optionSize, U64 offset, U64 count,
         Column *dst, int32_t device) {
+    if (!src || !dst) return invalid;
+    uint32_t outMode = TENZZA_RXREP_OUT_VARCHAR;
+    if (dst->dtype == TENZZA_DTYPE_I64 &&
+        dst->store_table_hash == TENZZA_RXREP_OUT_MODE_MAGIC &&
+        (dst->store_col_idx == TENZZA_RXREP_OUT_LENGTH_UTF8 ||
+         dst->store_col_idx == TENZZA_RXREP_OUT_LENGTH_BYTES)) {
+        outMode = dst->store_col_idx;
+    }
     auto spec = regexSpec(3, pattern, length, options, optionSize, 0, rewrite, rewriteSize);
-    return src ? regexOp(src, &spec, dst, device, offset, count) : invalid;
+    if (outMode == TENZZA_RXREP_OUT_VARCHAR) {
+        return regexOp(src, &spec, dst, device, offset, count);
+    }
+    Column tmp{};
+    int rc = regexOp(src, &spec, &tmp, device, offset, count);
+    if (rc) return rc;
+    struct TmpGuard {
+        Column &c;
+        ~TmpGuard() {
+            if (c.d_data) tenzza_device_free(c.d_data, 0);
+            if (c.d_offs) tenzza_device_free(c.d_offs, 0);
+            if (c.d_lens) tenzza_device_free(c.d_lens, 0);
+            if (c.d_valid_bits) tenzza_device_free(c.d_valid_bits, 0);
+        }
+    } guard{tmp};
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
+    const U64 rows = tmp.row_count;
+    Buffer outBuf;
+    if (rows && !outBuf.make(size_t(rows) * sizeof(int64_t))) return allocation;
+    auto *outLens = static_cast<int64_t *>(outBuf.ptr);
+    const auto *sBytes = static_cast<const uint8_t *>(tmp.d_data);
+    for (U64 r = 0u; r < rows; ++r) {
+        const bool ok = !tmp.d_valid_bits ||
+                        (((tmp.d_valid_bits[r >> 6u] >> (r & 63u)) & 1ull) != 0ull);
+        if (!ok) {
+            outLens[r] = 0ll;
+            continue;
+        }
+        const U32 off = tmp.d_offs ? tmp.d_offs[r] : 0u;
+        const U32 blen = tmp.d_lens ? tmp.d_lens[r] : (tmp.d_offs ? (tmp.d_offs[r + 1u] - off) : 0u);
+        if (outMode == TENZZA_RXREP_OUT_LENGTH_BYTES) {
+            outLens[r] = int64_t(blen);
+        } else {
+            int64_t cps = 0ll;
+            if (blen && sBytes) {
+                const uint8_t *p = sBytes + off;
+                for (U32 i = 0u; i < blen; ++i) {
+                    if ((p[i] & 0xC0u) != 0x80u) ++cps;
+                }
+            }
+            outLens[r] = cps;
+        }
+    }
+    Column res{};
+    res.dtype = TENZZA_DTYPE_I64;
+    res.storage_kind = TENZZA_STORAGE_FLAT;
+    res.row_count = rows;
+    res.byte_count = rows * sizeof(int64_t);
+    res.has_nulls = tmp.has_nulls;
+    res.d_data = rows ? outBuf.take<void>() : nullptr;
+    res.d_valid_bits = std::exchange(tmp.d_valid_bits, nullptr);
+    *dst = res;
+    return 0;
 }
 
 namespace {

@@ -46,6 +46,75 @@ inline int strCompare(device const uchar *text, uint size, device const uchar *p
     return int(size > length) - int(size < length);
 }
 
+inline uint strAdvanceUtf8Cp(device const uchar *text, uint size, uint pos) {
+    ++pos;
+    while (pos < size && (text[pos] & 0xC0u) == 0x80u) ++pos;
+    return pos;
+}
+
+inline bool strMatchSegUtf8At(device const uchar *text, uint size, uint pos,
+                              device const uchar *pat, device const uchar *wild,
+                              uint segOff, uint segLen, bool fold, thread uint &endOut) {
+    uint cur = pos;
+    for (uint j = 0u; j < segLen; ++j) {
+        if (cur >= size) return false;
+        if (wild && wild[segOff + j]) {
+            cur = strAdvanceUtf8Cp(text, size, cur);
+        } else {
+            uint lhs = fold ? strFold(text[cur]) : text[cur];
+            uint rhs = fold ? strFold(pat[segOff + j]) : pat[segOff + j];
+            if (lhs != rhs) return false;
+            ++cur;
+        }
+    }
+    endOut = cur;
+    return true;
+}
+
+inline bool strFindEarliestSegUtf8(device const uchar *text, uint size, thread uint &pos,
+                                   device const uchar *pat, device const uchar *wild,
+                                   uint segOff, uint segLen, bool fold) {
+    if (segLen == 0u) return true;
+    if (pos > size || size - pos < segLen) return false;
+    bool leadWc = (wild != nullptr && wild[segOff] != 0u);
+    uint leadLit = leadWc ? 0u : (fold ? strFold(pat[segOff]) : pat[segOff]);
+    for (uint p = pos; p + segLen <= size; ++p) {
+        if (leadWc) {
+            if (p > 0u && (text[p] & 0xC0u) == 0x80u) continue;
+        } else if ((fold ? strFold(text[p]) : text[p]) != leadLit) {
+            continue;
+        }
+        uint endPos = 0u;
+        if (strMatchSegUtf8At(text, size, p, pat, wild, segOff, segLen, fold, endPos)) {
+            pos = endPos;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool strMatchAnchoredEndSegUtf8(device const uchar *text, uint size, uint minPos,
+                                       device const uchar *pat, device const uchar *wild,
+                                       uint segOff, uint segLen, bool fold) {
+    if (segLen == 0u) return true;
+    if (minPos > size || size - minPos < segLen) return false;
+    bool leadWc = (wild != nullptr && wild[segOff] != 0u);
+    uint leadLit = leadWc ? 0u : (fold ? strFold(pat[segOff]) : pat[segOff]);
+    for (uint p = minPos; p + segLen <= size; ++p) {
+        if (leadWc) {
+            if (p > 0u && (text[p] & 0xC0u) == 0x80u) continue;
+        } else if ((fold ? strFold(text[p]) : text[p]) != leadLit) {
+            continue;
+        }
+        uint endPos = 0u;
+        if (strMatchSegUtf8At(text, size, p, pat, wild, segOff, segLen, fold, endPos) &&
+            endPos == size) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool strPredicate(device const uchar *text, uint size, device const uchar *pat,
                          device const uchar *wild, constant StrArgs &args) {
     bool fold = (args.flags & 4) != 0;
@@ -61,6 +130,38 @@ inline bool strPredicate(device const uchar *text, uint size, device const uchar
         }
     }
     if (!args.segments) return (args.flags & 3) != 3 || !size;
+    if (wild) {
+        uint pos = 0u;
+        for (uint part = 0u; part < args.segments; ++part) {
+            uint length = args.lengths[part], offset = args.offsets[part];
+            bool first = (part == 0u) && ((args.flags & 1u) != 0u);
+            bool last = (part + 1u == args.segments) && ((args.flags & 2u) != 0u);
+            if (first && last) {
+                uint endPos = 0u;
+                if (!strMatchSegUtf8At(text, size, 0u, pat, wild, offset, length, fold, endPos) ||
+                    endPos != size) {
+                    return false;
+                }
+                pos = endPos;
+            } else if (first) {
+                uint endPos = 0u;
+                if (!strMatchSegUtf8At(text, size, 0u, pat, wild, offset, length, fold, endPos)) {
+                    return false;
+                }
+                pos = endPos;
+            } else if (last) {
+                if (!strMatchAnchoredEndSegUtf8(text, size, pos, pat, wild, offset, length, fold)) {
+                    return false;
+                }
+                pos = size;
+            } else {
+                if (!strFindEarliestSegUtf8(text, size, pos, pat, wild, offset, length, fold)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     if (args.segments == 1 && !wild && !fold && (args.flags & 3) == 1) {
         uint length = args.lengths[0];
         if (size < length) return false;
@@ -431,7 +532,7 @@ kernel void str_flat(device const uchar *data [[buffer(0)]], device const uint *
                 ++pos;
             } else {
                 uint code = strDecode(text, size, pos);
-                uint mapped = (code < 65536u) ? lut[code] : code;
+                uint mapped = (code < 0x110000u) ? lut[code] : code;
                 written += strEncode(dst ? dst + written : nullptr, mapped);
             }
         }
@@ -529,7 +630,7 @@ inline bool strAnchor(uint op, device const uchar *text, uint size, uint pos) {
 inline bool strAccept(device const StrProgram &prog, StrInst inst, uint code, device const uint *lut) {
     if (inst.op == 1 || inst.op == 3) return inst.arg == code;
     if (inst.op == 2) return code < 128 && strFold(code) == inst.arg;
-    if (inst.op == 4) return code == inst.arg || (code < 65536u && lut[code] == inst.arg);
+    if (inst.op == 4) return code == inst.arg || (code < 0x110000u && lut[code] == inst.arg);
     if (inst.op == 5) return code != 10;
     if (inst.op == 6) return true;
     StrClass setBits = prog.sets[inst.arg];

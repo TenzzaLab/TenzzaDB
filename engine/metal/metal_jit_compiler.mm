@@ -702,11 +702,13 @@ void emitProgramMslImpl(std::ostringstream &os,
             const int st = regTypes[s0];
             os << "  if (!" << V(s0) << ") { " << dv << " = false; " << dr << " = 0ul; } else { " << dv << " = true; ";
             if (st == TENZZA_DTYPE_F64) {
-                os << "int _c = f64_cmp_total_order(SoftF64{" << R(s0) << "}, SoftF64{0ul}); "
-                   << dr << " = ulong(long((_c > 0) - (_c < 0)));";
+                os << "ulong _sb = " << R(s0)
+                   << "; if ((_sb & 0x7FFFFFFFFFFFFFFFul) > 0x7FF0000000000000ul) { " << dr
+                   << " = 0ul; } else { int _c = f64_cmp_total_order(SoftF64{_sb}, SoftF64{0ul}); "
+                   << dr << " = ulong(long((_c > 0) - (_c < 0))); }";
             } else if (st == TENZZA_DTYPE_F32) {
-                os << "int _c = f64_cmp_total_order(f64_from_f32(as_type<float>(uint(" << R(s0) << "))), SoftF64{0ul}); "
-                   << dr << " = ulong(long((_c > 0) - (_c < 0)));";
+                os << "float _f = as_type<float>(uint(" << R(s0) << ")); "
+                   << dr << " = ulong(long((_f > 0.0f) - (_f < 0.0f)));";
             } else if (st == TENZZA_DTYPE_U64) {
                 os << dr << " = ulong(" << R(s0) << " != 0ul);";
             } else {
@@ -1544,6 +1546,10 @@ int jitEvalFusedAggUngrouped(const TenzzaTableDesc &table,
             aggInputType[a] = table.cols[sp.value_col_idx].dtype;
         } else {
             aggInputType[a] = TENZZA_DTYPE_I64;
+        }
+        if ((op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) &&
+            (aggInputType[a] == TENZZA_DTYPE_F32 || aggInputType[a] == TENZZA_DTYPE_F64)) {
+            return 1;
         }
     }
 

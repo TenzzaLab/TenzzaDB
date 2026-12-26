@@ -728,8 +728,323 @@ int uploadNativeFsstSegments(TenzzaColKey key, const TenzzaVarcharNativeSegInput
     return 0;
 }
 
+// Host FSST symbol-table trainer & deduplicated NativeFsst compaction for large .tzdb dicts
+// (matches CUDA/HIP varchar_localdict_fsst.hpp Boncz 8-generation longest-match algorithm).
+struct TzdbFsstSym { uint64_t val = 0ull; uint8_t len = 0u; };
+struct TzdbFsstEnc {
+    uint64_t bktWord[256]{};
+    uint64_t bktMask[256]{};
+    uint16_t bktStart[256]{};
+    uint16_t bktEnd[256]{};
+    uint8_t bktCode[256]{};
+    uint8_t bktLen[256]{};
+    uint8_t singleCode[256]{};
+};
+
+inline uint64_t fsstLenMaskHost(uint8_t len) {
+    return (len >= 8u) ? ~0ull : ((len == 0u) ? 0ull : ((1ull << (uint32_t(len) * 8u)) - 1ull));
+}
+
+inline uint64_t fsstLoadUpTo8Host(const uint8_t *p, uint32_t rem) {
+    uint64_t w = 0ull;
+    if (rem >= 8u) { std::memcpy(&w, p, 8u); return w; }
+    for (uint32_t k = 0u; k < rem; ++k) w |= uint64_t(p[k]) << (k << 3u);
+    return w;
+}
+
+void buildTzdbFsstEnc(const std::vector<TzdbFsstSym> &syms, TzdbFsstEnc &enc) {
+    enc = TzdbFsstEnc{};
+    std::memset(enc.singleCode, 0xFF, sizeof(enc.singleCode));
+    struct Rec { uint8_t b0, len, code; uint64_t word; };
+    std::vector<Rec> multis;
+    multis.reserve(syms.size());
+    for (size_t i = 0u; i < syms.size() && i < 255u; ++i) {
+        const uint8_t l = syms[i].len, c = uint8_t(i);
+        if (l == 1u) enc.singleCode[uint8_t(syms[i].val & 0xFFull)] = c;
+        else if (l >= 2u && l <= 8u) multis.push_back(Rec{uint8_t(syms[i].val & 0xFFull), l, c, syms[i].val});
+    }
+    std::sort(multis.begin(), multis.end(), [](const Rec &a, const Rec &b) {
+        if (a.b0 != b.b0) return a.b0 < b.b0;
+        if (a.len != b.len) return a.len > b.len;
+        return a.code < b.code;
+    });
+    uint16_t cur = 0u;
+    for (uint32_t b = 0u; b < 256u; ++b) {
+        enc.bktStart[b] = cur;
+        while (cur < multis.size() && multis[cur].b0 == uint8_t(b)) {
+            enc.bktWord[cur] = multis[cur].word;
+            enc.bktMask[cur] = fsstLenMaskHost(multis[cur].len);
+            enc.bktCode[cur] = multis[cur].code;
+            enc.bktLen[cur] = multis[cur].len;
+            ++cur;
+        }
+        enc.bktEnd[b] = cur;
+    }
+}
+
+void encodeTzdbFsstStr(const TzdbFsstEnc &enc, const uint8_t *p, uint32_t slen, std::vector<uint8_t> &out) {
+    uint32_t pos = 0u;
+    while (pos < slen) {
+        const uint32_t rem = slen - pos;
+        const uint8_t b0 = p[pos];
+        const uint32_t lo = enc.bktStart[b0], hi = enc.bktEnd[b0];
+        uint32_t mlen = 0u;
+        uint8_t code = 255u;
+        if (lo < hi && rem >= 2u) {
+            const uint64_t w = fsstLoadUpTo8Host(p + pos, rem);
+            for (uint32_t k = lo; k < hi; ++k) {
+                const uint32_t cl = enc.bktLen[k];
+                if (cl <= rem && ((w ^ enc.bktWord[k]) & enc.bktMask[k]) == 0ull) {
+                    mlen = cl; code = enc.bktCode[k]; break;
+                }
+            }
+        }
+        if (mlen > 0u) {
+            out.push_back(code);
+            pos += mlen;
+        } else if (enc.singleCode[b0] != 255u) {
+            out.push_back(enc.singleCode[b0]);
+            ++pos;
+        } else {
+            out.push_back(255u);
+            out.push_back(b0);
+            ++pos;
+        }
+    }
+}
+
+bool trainTzdbFsstTable(const std::vector<uint8_t> &sBytes, const std::vector<uint32_t> &sOffs,
+                        const std::vector<uint32_t> &sLens, uint64_t symTable[256],
+                        uint8_t symLen[256], TzdbFsstEnc &encOut,
+                        uint64_t &sampleRawOut, uint64_t &sampleCompOut) {
+    sampleRawOut = 0ull; sampleCompOut = 0ull;
+    if (sLens.empty() || sBytes.size() < 1024u) return false;
+    std::vector<TzdbFsstSym> syms;
+    syms.reserve(255u);
+    TzdbFsstEnc curEnc{};
+    static constexpr uint32_t kGenPct[8] = {12u, 24u, 38u, 52u, 68u, 84u, 100u, 100u};
+    std::vector<uint32_t> c1(512u, 0u), c2(512u * 512u, 0u);
+    std::vector<uint16_t> active;
+    active.reserve(512u);
+
+    for (uint32_t gen = 0u; gen < 8u; ++gen) {
+        buildTzdbFsstEnc(syms, curEnc);
+        std::fill(c1.begin(), c1.end(), 0u);
+        std::fill(c2.begin(), c2.end(), 0u);
+        const uint32_t budget = std::max<uint32_t>(4096u, uint32_t((uint64_t(sBytes.size()) * kGenPct[gen]) / 100ull));
+        uint32_t seen = 0u;
+        for (size_t si = 0u; si < sLens.size() && seen < budget; ++si) {
+            const uint32_t sl = sLens[si], so = sOffs[si];
+            if (sl == 0u || so > sBytes.size() || sl > sBytes.size() - so) continue;
+            const uint8_t *p = sBytes.data() + so;
+            uint32_t pos = 0u, prevVc = 512u;
+            while (pos < sl) {
+                const uint32_t rem = sl - pos;
+                const uint8_t b0 = p[pos];
+                const uint32_t lo = curEnc.bktStart[b0], hi = curEnc.bktEnd[b0];
+                uint32_t mlen = 0u, vc = 256u + b0;
+                if (lo < hi && rem >= 2u) {
+                    const uint64_t w = fsstLoadUpTo8Host(p + pos, rem);
+                    for (uint32_t k = lo; k < hi; ++k) {
+                        const uint32_t cl = curEnc.bktLen[k];
+                        if (cl <= rem && ((w ^ curEnc.bktWord[k]) & curEnc.bktMask[k]) == 0ull) {
+                            mlen = cl; vc = curEnc.bktCode[k]; break;
+                        }
+                    }
+                }
+                if (mlen == 0u) {
+                    if (curEnc.singleCode[b0] != 255u) vc = curEnc.singleCode[b0];
+                    mlen = 1u;
+                }
+                ++c1[vc];
+                if (prevVc < 512u) ++c2[prevVc * 512u + vc];
+                prevVc = vc;
+                pos += mlen;
+            }
+            seen += sl;
+        }
+        auto vcSym = [&](uint32_t vc) -> TzdbFsstSym {
+            return (vc < syms.size()) ? syms[vc] : TzdbFsstSym{uint64_t(vc - 256u), 1u};
+        };
+        active.clear();
+        for (uint32_t c = 0u; c < 512u; ++c) if (c1[c] > 0u) active.push_back(uint16_t(c));
+        if (active.empty()) return false;
+        struct CK {
+            uint64_t v; uint8_t l;
+            bool operator==(const CK &o) const noexcept { return v == o.v && l == o.l; }
+        };
+        struct CKH {
+            size_t operator()(const CK &k) const noexcept {
+                uint64_t h = k.v ^ (uint64_t(k.l) * 0x9E3779B97F4A7C15ull);
+                h = (h ^ (h >> 33u)) * 0xFF51AFD7ED558CCDull;
+                return size_t(h ^ (h >> 33u));
+            }
+        };
+        std::unordered_map<CK, uint64_t, CKH> gains;
+        gains.reserve(active.size() * 8u);
+        for (uint16_t a1 : active) {
+            const TzdbFsstSym s1 = vcSym(a1);
+            if (s1.len == 0u || s1.len > 8u) continue;
+            const uint64_t g1 = uint64_t(c1[a1]) * uint64_t(s1.len);
+            gains[CK{s1.val, s1.len}] += (s1.len == 1u) ? (g1 * 8ull) : g1;
+            if (s1.len >= 8u) continue;
+            const uint32_t *row2 = c2.data() + size_t(a1) * 512u;
+            for (uint16_t a2 : active) {
+                const uint32_t cnt2 = row2[a2];
+                if (cnt2 < 2u) continue;
+                const TzdbFsstSym s2 = vcSym(a2);
+                const uint32_t ml = uint32_t(s1.len) + uint32_t(s2.len);
+                if (s2.len == 0u || ml > 8u) continue;
+                gains[CK{s1.val | (s2.val << (uint32_t(s1.len) * 8u)), uint8_t(ml)}] += uint64_t(cnt2) * ml;
+            }
+        }
+        struct SC { uint64_t v, g; uint8_t l; };
+        std::vector<SC> ranked;
+        ranked.reserve(gains.size());
+        for (const auto &kv : gains) ranked.push_back(SC{kv.first.v, kv.second, kv.first.l});
+        const size_t keep = std::min<size_t>(255u, ranked.size());
+        if (keep == 0u) return false;
+        std::partial_sort(ranked.begin(), ranked.begin() + ptrdiff_t(keep), ranked.end(),
+                          [](const SC &a, const SC &b) {
+                              if (a.g != b.g) return a.g > b.g;
+                              if (a.l != b.l) return a.l > b.l;
+                              return a.v < b.v;
+                          });
+        syms.clear();
+        for (size_t i = 0u; i < keep; ++i) syms.push_back(TzdbFsstSym{ranked[i].v, ranked[i].l});
+    }
+    if (syms.empty()) return false;
+    std::memset(symTable, 0, 256u * sizeof(uint64_t));
+    std::memset(symLen, 0, 256u);
+    for (size_t c = 0u; c < syms.size() && c < 255u; ++c) {
+        symTable[c] = syms[c].val & fsstLenMaskHost(syms[c].len);
+        symLen[c] = syms[c].len;
+    }
+    buildTzdbFsstEnc(syms, encOut);
+    std::vector<uint8_t> scratch;
+    scratch.reserve(1024u);
+    for (size_t si = 0u; si < sLens.size(); ++si) {
+        const uint32_t sl = sLens[si], so = sOffs[si];
+        if (sl == 0u || so > sBytes.size() || sl > sBytes.size() - so) continue;
+        sampleRawOut += sl;
+        scratch.clear();
+        encodeTzdbFsstStr(encOut, sBytes.data() + so, sl, scratch);
+        sampleCompOut += scratch.size();
+    }
+    return sampleRawOut > 0ull;
+}
+
+int tryInstallTzdbFsstCompacted(TenzzaColKey key, uint32_t numChunks, uint64_t totalRows, bool anyNull,
+                                uint32_t card, uint32_t codeBw, const std::vector<uint8_t> &gBytes,
+                                const std::vector<uint32_t> &gOffs, const uint32_t *outC) {
+    if (card < 64u || gBytes.size() < (4ULL << 20)) return 0;
+    const size_t validWords = (anyNull && totalRows > 0u) ? size_t((totalRows + 63ull) >> 6) : 0u;
+    const size_t bpBytes = (totalRows > 0u && codeBw > 0u)
+                               ? size_t((totalRows + 31ull) >> 5) * size_t(codeBw) * 4u
+                               : 0u;
+    const size_t dictResEst = std::max<size_t>(16u, gBytes.size()) + gOffs.size() * 4u +
+                              size_t(card) * 4u + validWords * 8u + bpBytes;
+
+    std::vector<uint8_t> sBytes;
+    std::vector<uint32_t> sOffs, sLens;
+    constexpr uint32_t kMaxSampleStrs = 4096u, kMaxSamplePerStr = 512u, kMaxSampleBytes = 256u << 10;
+    sBytes.reserve(kMaxSampleBytes);
+    const uint32_t stride = std::max<uint32_t>(1u, card / kMaxSampleStrs);
+    for (uint32_t e = 0u; e < card && sLens.size() < kMaxSampleStrs && sBytes.size() < kMaxSampleBytes; e += stride) {
+        const uint32_t sl = gOffs[e + 1u] - gOffs[e];
+        if (sl == 0u) continue;
+        const uint32_t take = std::min<uint32_t>(sl, std::min<uint32_t>(kMaxSamplePerStr, kMaxSampleBytes - uint32_t(sBytes.size())));
+        sOffs.push_back(uint32_t(sBytes.size()));
+        sLens.push_back(take);
+        sBytes.insert(sBytes.end(), gBytes.data() + gOffs[e], gBytes.data() + gOffs[e] + take);
+    }
+
+    uint64_t symTable[256]{};
+    uint8_t symLen[256]{};
+    TzdbFsstEnc enc{};
+    uint64_t sRaw = 0ull, sComp = 0ull;
+    if (!trainTzdbFsstTable(sBytes, sOffs, sLens, symTable, symLen, enc, sRaw, sComp)) return 0;
+    if (sComp * 100ull >= sRaw * 90ull) return 0;
+
+    std::vector<uint8_t> cBytes;
+    cBytes.reserve(std::max<size_t>(1024u, gBytes.size() / 2u));
+    std::vector<uint32_t> eCOff(card, 0u), eCLen(card, 0u);
+    for (uint32_t e = 0u; e < card; ++e) {
+        const uint32_t sl = gOffs[e + 1u] - gOffs[e];
+        eCOff[e] = uint32_t(cBytes.size());
+        if (sl > 0u) {
+            encodeTzdbFsstStr(enc, gBytes.data() + gOffs[e], sl, cBytes);
+            if (cBytes.size() > 0x7FFFFFFFu) return 0;
+            eCLen[e] = uint32_t(cBytes.size()) - eCOff[e];
+        }
+    }
+
+    const size_t cBytesAlloc = std::max<size_t>(16u, (cBytes.size() + 15u) & ~size_t(15u));
+    const size_t fsstResEst = std::max<size_t>(16u, sizeof(VnNativeFsstSegDesc)) + cBytesAlloc +
+                              256u * 8u + 256u +
+                              std::max<size_t>(16u, size_t(totalRows)) * 8u + validWords * 8u;
+    if (fsstResEst >= dictResEst || fsstResEst >= gBytes.size()) return 0;
+
+    auto entry = std::make_shared<m8::VarcharEntry>();
+    entry->mode = m8::VarcharMode::NativeFsst;
+    entry->reportedLayout = TENZZA_COL_VARCHAR_NATIVE_COMP;
+    entry->isDict = false;
+    entry->isMonotonicFlat = true;
+    entry->totalRows = totalRows;
+    entry->numFsstSegs = 1u;
+    entry->hasNulls = anyNull;
+
+    size_t rbytes = 0u;
+    void *dSegs = nullptr, *dCBytes = nullptr;
+    if (m8::allocStore(std::max<size_t>(16u, sizeof(VnNativeFsstSegDesc)), &dSegs) != 0 || !dSegs) return -1;
+    entry->dFsstSegs = dSegs;
+    rbytes += std::max<size_t>(16u, sizeof(VnNativeFsstSegDesc));
+    if (m8::allocStore(cBytesAlloc, &dCBytes) != 0 || !dCBytes) return -1;
+    entry->dFsstCBytes = dCBytes;
+    rbytes += cBytesAlloc;
+    if (!cBytes.empty()) std::memcpy(dCBytes, cBytes.data(), cBytes.size());
+
+    if (!allocStoreCopy(entry->dFsstSymTables, 256u, symTable, 256u * sizeof(uint64_t), rbytes) ||
+        !allocStoreCopy(entry->dFsstSymLens, 256u, symLen, 256u, rbytes) ||
+        !allocStoreCopy(entry->dFsstRowCOff, std::max<size_t>(16u, size_t(totalRows)), nullptr, 0u, rbytes) ||
+        !allocStoreCopy(entry->dFsstRowCLen, std::max<size_t>(16u, size_t(totalRows)), nullptr, 0u, rbytes)) {
+        return -1;
+    }
+    if (validWords > 0u) {
+        if (!allocStoreCopy(entry->dValidBits, validWords, nullptr, 0u, rbytes)) return -1;
+        std::memset(entry->dValidBits, 0, validWords * sizeof(uint64_t));
+    }
+
+    VnNativeFsstSegDesc seg0{};
+    seg0.rowStart = 0ull;
+    seg0.cBytesOff = 0ull;
+    seg0.rowCount = uint32_t(totalRows);
+    seg0.cBytesLen = uint32_t(cBytes.size());
+    seg0.hasSymtable = 2u;
+    seg0.validKind = anyNull ? TENZZA_VALID_BITMASK : TENZZA_VALID_ALL_VALID;
+    seg0.symIdx = 0u;
+    *static_cast<VnNativeFsstSegDesc *>(dSegs) = seg0;
+
+    for (uint64_t r = 0u; r < totalRows; ++r) {
+        const uint32_t code = outC[r];
+        if (code < card) {
+            entry->dFsstRowCOff[r] = eCOff[code];
+            entry->dFsstRowCLen[r] = eCLen[code];
+            if (entry->dValidBits) entry->dValidBits[r >> 6u] |= (1ull << (r & 63u));
+        } else {
+            entry->dFsstRowCOff[r] = 0u;
+            entry->dFsstRowCLen[r] = 0u;
+        }
+    }
+
+    entry->byteCount = cBytes.size();
+    entry->residentBytes = rbytes;
+    m8::installVarcharEntry(key, std::move(entry), numChunks);
+    return 1;
+}
+
 // Convert decoded .tzdb per-RG local dicts (backwards bytes, dict_ends, 32-bit local codes) into
-// compact DictPacked (<= 65K unique) or NativeLocalDict (> 65K unique, bitpacked codes per RG!).
+// compact DictPacked (<= 65K unique), NativeFsst (>= 4 MiB unique compressible), or NativeLocalDict.
 int installDecodedTzdbVarchar(TenzzaColKey key, uint32_t numChunks, uint64_t totalRows, int32_t hasNull,
                               const std::vector<TzdbVarcharDecodedRgMeta> &metas,
                               const uint8_t *dictBytesBack, const uint32_t *dictEnds,
@@ -794,6 +1109,12 @@ int installDecodedTzdbVarchar(TenzzaColKey key, uint32_t numChunks, uint64_t tot
                 uint32_t lc = rc[r];
                 outC[m.row_start + r] = (lc > 0u && lc < m.dict_entries) ? codeMap[mOff + lc] : 0xFFFFFFFFu;
             }
+        }
+
+        if (const int fsstRc = tryInstallTzdbFsstCompacted(
+                key, numChunks, totalRows, anyNull, card, codeBw, gBytes, gOffs, outC);
+            fsstRc != 0) {
+            return (fsstRc > 0) ? 0 : -1;
         }
 
         auto entry = std::make_shared<m8::VarcharEntry>();

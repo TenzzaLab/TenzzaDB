@@ -53,7 +53,10 @@ inline void resetOut(TenzzaColumnView *dst, int32_t dt) {
     dst->storage_kind = TENZZA_STORAGE_FLAT;
 }
 
+inline bool badBroadcast(uint64_t r, uint64_t rows) { return r != rows && r != 1ull; }
+
 inline int32_t finalizeEmptyVarchar(TenzzaColumnView *dstOut) {
+    resetOut(dstOut, TENZZA_DTYPE_VARCHAR);
     DevBuf offs;
     if (!offs.alloc(4u)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     static_cast<uint32_t *>(offs.ptr)[0] = 0u;
@@ -346,7 +349,11 @@ inline int matchSqlLike(const uint8_t *s, uint32_t slen, const uint8_t *p, uint3
                 ++pi; ++si; if (!ci) while (si < slen && !isUtf8Lead(s[si])) ++si; continue;
             } else if ((ci ? asciiLower(s[si]) : s[si]) == pc) { ++pi; ++si; continue; }
         }
-        if (starP != 0xFFFFFFFFu) { si = ++starS; pi = starP; continue; }
+        if (starP != 0xFFFFFFFFu) {
+            ++starS;
+            if (!ci) while (starS < slen && !isUtf8Lead(s[starS])) ++starS;
+            si = starS; pi = starP; continue;
+        }
         return 0;
     }
     while (pi < plen && p[pi] == '%') ++pi;
@@ -901,14 +908,15 @@ inline uint32_t writeRewrite(const Prog &prog, const uint8_t *s, const int32_t *
     return out;
 }
 
-inline uint32_t evalReplace(const Prog &prog, const uint8_t *s, uint32_t len, uint8_t *dst, bool &ovf) {
+inline uint64_t evalReplace(const Prog &prog, const uint8_t *s, uint32_t len, uint8_t *dst, bool &ovf) {
     const uint32_t nslots = uint32_t(prog.numGroups) * 2u; int32_t slots[kMaxCaps * 2u];
-    uint32_t out = 0u, lastEnd = 0u, sp = 0u;
+    uint64_t out = 0ull; uint32_t lastEnd = 0u, sp = 0u;
     while (sp <= len) {
         if (!findMatch(prog, s, len, sp, false, slots, nslots, ovf) || ovf) break;
         const uint32_t ms = uint32_t(slots[0]), me = uint32_t(slots[1]);
         if (dst && ms > lastEnd) std::memcpy(dst + out, s + lastEnd, ms - lastEnd);
-        out += (ms - lastEnd) + writeRewrite(prog, s, slots, nslots, dst ? (dst + out + (ms - lastEnd)) : nullptr);
+        out += uint64_t(ms - lastEnd) + uint64_t(writeRewrite(prog, s, slots, nslots, dst ? (dst + out + (ms - lastEnd)) : nullptr));
+        if (!dst && out > kMaxOutBytes) return out;
         lastEnd = me;
         if (!prog.globalRep) break;
         if (me > sp) sp = me;
@@ -917,9 +925,10 @@ inline uint32_t evalReplace(const Prog &prog, const uint8_t *s, uint32_t len, ui
             uint32_t st = 1u; (void)decodeUtf8Loose(s, me, len, st);
             if (dst) std::memcpy(dst + out, s + me, st);
             out += st; lastEnd = me + st; sp = me + st;
+            if (!dst && out > kMaxOutBytes) return out;
         }
     }
-    if (lastEnd < len) { if (dst) std::memcpy(dst + out, s + lastEnd, len - lastEnd); out += (len - lastEnd); }
+    if (lastEnd < len) { if (dst) std::memcpy(dst + out, s + lastEnd, len - lastEnd); out += uint64_t(len - lastEnd); }
     return out;
 }
 
@@ -1306,6 +1315,10 @@ int32_t evalHashMulti(const TenzzaColumnView *inputs, uint32_t opIn, const char 
         else if (!flatR[i].init(inputs[i], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
     }
     if (anyZero || rows == 0ull) return TENZZA_STRING_OK;
+    if (fb && fr != rows) return TENZZA_STRING_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < opIn; ++i) {
+        if (badBroadcast(inputs[i].row_count, rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     DevBuf data;
     if (!data.alloc(size_t(rows) * sizeof(uint64_t))) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1382,6 +1395,7 @@ int32_t evalRegexUnicode(const TenzzaColumnView *inputs, uint32_t opIn, const ch
         resetOut(dstOut, outDt);
         if (opIn != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
         if (src.rowCount == 0ull || rows == 0ull) return TENZZA_STRING_OK;
+        if (badBroadcast(src.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         FixedOut fo;
         if (!fo.init(rows, outDt == TENZZA_DTYPE_I64 ? 8u : 1u)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1412,6 +1426,9 @@ int32_t evalRegexUnicode(const TenzzaColumnView *inputs, uint32_t opIn, const ch
         rows = std::max(rows, idxR.rowCount);
     } else if (opIn != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
     if (src.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+    if (badBroadcast(src.rowCount, rows) || (needIdx && badBroadcast(idxR.rowCount, rows)) || (fb && fr != rows)) {
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
     std::vector<uint32_t> rels(opMode == uni_re::kReplace ? 0u : size_t(rows), 0u);
@@ -1433,7 +1450,10 @@ int32_t evalRegexUnicode(const TenzzaColumnView *inputs, uint32_t opIn, const ch
                     }
                 }
             } else if (opMode == uni_re::kReplace) {
-                valid = true; outLen = uni_re::evalReplace(prog, sp, sl, nullptr, ovf);
+                valid = true;
+                const uint64_t repLen = uni_re::evalReplace(prog, sp, sl, nullptr, ovf);
+                if (!ovf && repLen > kMaxOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+                outLen = uint32_t(repLen);
             } else {
                 valid = uni_re::extractItem(prog, sp, sl, opMode == uni_re::kSplitExtract, iv, rels[size_t(r)], outLen, ovf);
             }
@@ -1459,6 +1479,10 @@ int32_t evalSimilarity(const TenzzaColumnView *inputs, uint32_t opIn, uint32_t s
     uint64_t rows = std::max({s0.rowCount, s1.rowCount, fr});
     if (opIn == 3u) rows = std::max(rows, cutR.rowCount);
     if (s0.rowCount == 0ull || s1.rowCount == 0ull || (opIn == 3u && cutR.rowCount == 0ull) || rows == 0ull) return TENZZA_STRING_OK;
+    if (badBroadcast(s0.rowCount, rows) || badBroadcast(s1.rowCount, rows) ||
+        (opIn == 3u && badBroadcast(cutR.rowCount, rows)) || (fb && fr != rows)) {
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    }
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     FixedOut fo;
     if (!fo.init(rows, 8u)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1512,6 +1536,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (!src.init(inputs[0], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
         const uint64_t rows = std::max(src.rowCount, fr);
         if (src.rowCount == 0ull || rows == 0ull) return TENZZA_STRING_OK;
+        if (badBroadcast(src.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         DevBuf data;
         if (!data.alloc(size_t(rows))) return TENZZA_STRING_ERR_DEVICE_ALLOC;
         std::memset(data.ptr, 0, size_t(rows));
@@ -1534,6 +1559,10 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
             rows = std::max(rows, cols[i].rowCount);
         }
         if (anyZero || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (fb && fr != rows) return TENZZA_STRING_ERR_INVALID_ARG;
+        for (uint32_t i = 0u; i < opIn; ++i) {
+            if (badBroadcast(cols[i].rowCount, rows)) return TENZZA_STRING_ERR_INVALID_ARG;
+        }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         if (mode == TENZZA_STR_DYN_GREATEST_LEAST_STR) {
             const bool isLeast = (sepLen != 0u);
@@ -1594,6 +1623,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (!cpR.init(inputs[0], anyPending) || !isIntDtype(cpR.view.dtype)) return TENZZA_STRING_ERR_INVALID_ARG;
         const uint64_t rows = std::max(cpR.rowCount, fr);
         if (cpR.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (badBroadcast(cpR.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         return runVarcharOp(rows, dstOut,
             [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
@@ -1618,6 +1648,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
             dt != TENZZA_DTYPE_U64 && dt != TENZZA_DTYPE_I128) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
         const uint64_t rows = std::max(in0.rowCount, fr);
         if (in0.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (badBroadcast(in0.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         const bool biased = (sepLen != 0u);
         auto decomp = [&](uint64_t idx, uint8_t *dst) -> uint32_t {
@@ -1651,6 +1682,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (!in0.init(inputs[0], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
         const uint64_t rows = std::max(in0.rowCount, fr);
         if (in0.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (badBroadcast(in0.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         const uint32_t shift = (mode == TENZZA_STR_DYN_BIN) ? 1u : 4u; const bool biased = (sepLen == 2u);
         auto readBits = [&](uint64_t idx, uint64_t &lo, uint64_t &hi, bool &is128) {
@@ -1689,6 +1721,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (!in0.init(inputs[0], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
         const uint64_t rows = std::max(in0.rowCount, fr);
         if (in0.rowCount == 0ull || rows == 0ull) return TENZZA_STRING_OK;
+        if (badBroadcast(in0.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         FixedOut fo;
         if (!fo.init(rows, 8u)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1712,6 +1745,10 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         uint64_t rows = std::max({numR.rowCount, radR.rowCount, fr});
         if (hasMl) rows = std::max(rows, mlR.rowCount);
         if (numR.rowCount == 0ull || radR.rowCount == 0ull || (hasMl && mlR.rowCount == 0ull) || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (badBroadcast(numR.rowCount, rows) || badBroadcast(radR.rowCount, rows) ||
+            (hasMl && badBroadcast(mlR.rowCount, rows)) || (fb && fr != rows)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         auto fmtBase = [](int64_t num, int64_t rad, int64_t ml, uint8_t *dst, bool &bad) -> uint32_t {
             if (num < 0ll || rad < 2ll || rad > 36ll || ml < 0ll || ml > 64ll) { bad = true; return 0u; }
@@ -1781,6 +1818,10 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (hasS1) rows = std::max(rows, s1.rowCount);
         if (hasS2) rows = std::max(rows, s2.rowCount);
         if (src.rowCount == 0ull || (hasS1 && s1.rowCount == 0ull) || (hasS2 && s2.rowCount == 0ull) || rows == 0ull) return TENZZA_STRING_OK;
+        if (badBroadcast(src.rowCount, rows) || (hasS1 && badBroadcast(s1.rowCount, rows)) ||
+            (hasS2 && badBroadcast(s2.rowCount, rows)) || (fb && fr != rows)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         FixedOut fo;
         if (!fo.init(rows, esz)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
@@ -1867,6 +1908,11 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (hasI2) rows = std::max(rows, int2.rowCount);
         if (src.rowCount == 0ull || (hasS1 && str1.rowCount == 0ull) || (hasI1 && int1.rowCount == 0ull) || (hasI2 && int2.rowCount == 0ull) || rows == 0ull) {
             return finalizeEmptyVarchar(dstOut);
+        }
+        if (badBroadcast(src.rowCount, rows) || (hasS1 && badBroadcast(str1.rowCount, rows)) ||
+            (hasI1 && badBroadcast(int1.rowCount, rows)) || (hasI2 && badBroadcast(int2.rowCount, rows)) ||
+            (fb && fr != rows)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
         }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         std::vector<uint32_t> rels(size_t(rows), 0u);
@@ -1974,6 +2020,9 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (!s1.init(inputs[1], anyPending) || !s2.init(inputs[2], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
         const uint64_t rows = std::max({src.rowCount, s1.rowCount, s2.rowCount, fr});
         if (src.rowCount == 0ull || s1.rowCount == 0ull || s2.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (badBroadcast(src.rowCount, rows) || badBroadcast(s1.rowCount, rows) || badBroadcast(s2.rowCount, rows) || (fb && fr != rows)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         return runVarcharOp(rows, dstOut,
             [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
@@ -2026,6 +2075,9 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
         if (!lenR.init(inputs[1], anyPending) || !isIntDtype(lenR.view.dtype) || !padR.init(inputs[2], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
         const uint64_t rows = std::max({src.rowCount, lenR.rowCount, padR.rowCount, fr});
         if (src.rowCount == 0ull || lenR.rowCount == 0ull || padR.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+        if (badBroadcast(src.rowCount, rows) || badBroadcast(lenR.rowCount, rows) || badBroadcast(padR.rowCount, rows) || (fb && fr != rows)) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
         if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         const bool isRpad = (mode == TENZZA_STR_DYN_RPAD);
         return runVarcharOp(rows, dstOut,
@@ -2065,6 +2117,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
     if (opIn != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
     const uint64_t rows = std::max(src.rowCount, fr);
     if (src.rowCount == 0ull || rows == 0ull) return finalizeEmptyVarchar(dstOut);
+    if (badBroadcast(src.rowCount, rows) || (fb && fr != rows)) return TENZZA_STRING_ERR_INVALID_ARG;
     if (anyPending && !::m8::flush()) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     return runVarcharOp(rows, dstOut,
         [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
@@ -2115,16 +2168,17 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
                 outLen = sl; return TENZZA_STRING_OK;
             case TENZZA_STR_DYN_STRIP_ACCENTS: {
                 if (isAllAscii(sp, sl)) { outLen = sl; return TENZZA_STRING_OK; }
-                uint32_t n = 0u;
+                uint64_t n = 0ull;
                 for (uint32_t pos = 0u; pos < sl; ) {
                     if (sp[pos] < 0x80u) { ++n; ++pos; continue; }
                     uint32_t cp = 0u, sz = 1u; if (!decodeUtf8Strict(sp, pos, sl, cp, sz)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
                     bool unsup = false; const uint32_t m = sacc::StripAccentCp(cp, unsup);
                     if (unsup) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
-                    if (m) n += (m < 0x80u) ? 1u : ((m < 0x800u) ? 2u : ((m < 0x10000u) ? 3u : 4u));
+                    if (m) n += (m < 0x80u) ? 1ull : ((m < 0x800u) ? 2ull : ((m < 0x10000u) ? 3ull : 4ull));
                     pos += sz;
                 }
-                outLen = n; return TENZZA_STRING_OK;
+                if (n > kMaxOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+                outLen = uint32_t(n); return TENZZA_STRING_OK;
             }
             case TENZZA_STR_DYN_REGEXP_ESCAPE: {
                 uint64_t n = 0ull; for (uint32_t i = 0u; i < sl; ++i) n += needsQuoteMeta(sp[i]) ? 2ull : 1ull;
