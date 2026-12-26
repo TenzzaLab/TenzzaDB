@@ -384,7 +384,9 @@ inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) 
         case LogicalTypeId::TIMESTAMP_MS:
         case LogicalTypeId::TIMESTAMP_NS:
         case LogicalTypeId::TIME:
+#ifndef __APPLE__
         case LogicalTypeId::TIME_TZ:
+#endif
         case LogicalTypeId::HUGEINT:
         case LogicalTypeId::UHUGEINT:
         case LogicalTypeId::UUID:
@@ -1340,8 +1342,10 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             SetReason(reason_out, "NON_BINARY_COLLATION: " + child_coll);
             return ExprGpuCapability::UNSUPPORTED;
         }
+#ifndef __APPLE__
         if (ce.try_cast && ce.child->return_type.id() == LogicalTypeId::VARCHAR &&
             ce.return_type.id() == LogicalTypeId::INTERVAL) return ExprGpuCapability::NATIVE_GPU;
+#endif
         if (!IsNativeGpuCastPair(ce.child->return_type, ce.return_type)) {
             SetReason(reason_out, "UNSUPPORTED_GPU_CAST: " + ce.child->return_type.ToString() +
                                       " -> " + ce.return_type.ToString());

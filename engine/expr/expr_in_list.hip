@@ -1181,7 +1181,7 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
     if (special != 0) {
         if (special == 1) out = static_cast<uint64_t>(INT64_MAX);
         else if (special == -1) out = static_cast<uint64_t>(-INT64_MAX);
-        else out = static_cast<uint64_t>(-static_cast<int64_t>(offset) * 1000000LL);
+        else out = 0ULL;
         return true;
     }
 

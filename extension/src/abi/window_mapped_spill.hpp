@@ -38,16 +38,36 @@ public:
     static DeviceBuffer View(const std::shared_ptr<WindowMappedSpill> &lease, int32_t device) {
         return DeviceBuffer::Borrow(lease->host, lease->reserved, device, lease);
     }
+    static uint64_t CapBytes() {
+#if defined(__linux__)
+        const long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+        uint64_t cap = pages > 0 && page_size > 0 ? std::min<uint64_t>(16ULL << 30, uint64_t(pages) * page_size / 4) : 0;
+        if (const char *value = std::getenv("TENZZA_HOST_SPILL_MAX_MB"))
+            cap = std::min<uint64_t>(cap >> 20, std::strtoull(value, nullptr, 10)) << 20;
+        return cap;
+#else
+        return 0;
+#endif
+    }
+    static uint64_t BudgetBytes(int32_t device = 0) {
+#if defined(__linux__)
+        const auto &api = GetPrimitivesApi();
+        TenzzaMemoryArbitratorStats stats{};
+        if (!api.mem_arbitrator_stats || api.mem_arbitrator_stats(device, &stats)) return 0;
+        const uint64_t cap = CapBytes(), live = Live().load();
+        return (live < cap && stats.host_spill_live_bytes < cap - live) ? (cap - live - stats.host_spill_live_bytes) : 0;
+#else
+        (void)device;
+        return 0;
+#endif
+    }
     static std::shared_ptr<WindowMappedSpill> Allocate(uint64_t bytes, int32_t device) {
 #if defined(__linux__)
         const auto &api = GetPrimitivesApi();
         TenzzaMemoryArbitratorStats stats{};
         if (!api.mem_arbitrator_stats || api.mem_arbitrator_stats(device, &stats))
             throw OutOfMemoryException("Window spill requires memory accounting");
-        const long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
-        uint64_t cap = pages > 0 && page_size > 0 ? std::min<uint64_t>(16ULL << 30, uint64_t(pages) * page_size / 4) : 0;
-        if (const char *value = std::getenv("TENZZA_HOST_SPILL_MAX_MB"))
-            cap = std::min<uint64_t>(cap >> 20, std::strtoull(value, nullptr, 10)) << 20;
+        const uint64_t cap = CapBytes();
         auto lease = std::make_shared<WindowMappedSpill>();
         uint64_t live = Live().load();
         do {
@@ -68,7 +88,7 @@ public:
         auto map = reinterpret_cast<GetMapping>(dlsym(driver, hip ? "hipHostGetDevicePointer" : "cuMemHostGetDevicePointer_v2"));
         lease->release = reinterpret_cast<Release>(dlsym(driver, hip ? "hipHostFree" : "cuMemFreeHost"));
         void *mapped = nullptr;
-        if (!alloc || !map || !lease->release || alloc(&lease->host, bytes, 2u) ||
+        if (!alloc || !map || !lease->release || alloc(&lease->host, bytes, 3u) ||
             map(&mapped, lease->host, 0u) || mapped != lease->host)
             throw OutOfMemoryException("Window spill requires unified mapped host memory");
         return lease;

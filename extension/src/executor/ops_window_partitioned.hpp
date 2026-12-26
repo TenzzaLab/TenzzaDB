@@ -353,7 +353,8 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
         }
     }
 #if defined(__linux__)
-    const bool spill = fixed_win_bpr && total_n * (9ULL + fixed_win_bpr) > headroom - headroom / 4;
+    const bool spill = fixed_win_bpr && total_n * (9ULL + fixed_win_bpr) > headroom / 2 &&
+                       (WindowMappedSpill::BudgetBytes(state.device_id) >= total_n * (fixed_win_bpr / 2) || total_n * (9ULL + fixed_win_bpr) > headroom);
 #else
     const bool spill = false;
 #endif
@@ -385,11 +386,11 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
         const uint64_t part_n = SelectPartitionRowIdsReuseOnGpu(state, part_u8, p, total_n, d_rids, "TryExecutePartitionedWindow:select_nonzero");
         if (part_n == 0ULL) continue;
         DeviceTable part_in = GatherPartitionSliceTableOnGpu(input, win_used, d_rids.As<int32_t>(), part_n, state.device_id);
-        DeviceTable part_win = exec_slice_fn(part_in, partition_depth + 1);
-        part_in = DeviceTable();
-
         CheckPrimStatus(DeviceMemcpyD2D(papi, d_all_rids.As<uint32_t>() + row_off, d_rids.Data(), part_n * sizeof(uint32_t), state.device_id),
                         "TryExecutePartitionedWindow:copy_all_rids");
+        if (spill) d_rids.Reset();
+        DeviceTable part_win = exec_slice_fn(part_in, partition_depth + 1);
+        part_in = DeviceTable();
         for (size_t w = 0u; w < n_win; ++w) {
             if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) continue;
             if (is_fixed_win[w]) {

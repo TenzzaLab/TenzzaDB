@@ -1140,16 +1140,19 @@ __global__ void ExtSelectQuantileVarcharRowKernel(const uint32_t *d_sorted_rows,
 // Portable Sort Helpers (Used by SUM/AVG_DISTINCT & I128/VARCHAR Quantiles)
 // ---------------------------------------------------------------------------
 
+// Sorts (d_in_gids, d_in_keys) into (d_sorted_gids_out, d_sorted_keys_out) by double-buffering
+// directly against the caller-owned dead input scratch buffers (saving ~2.2 GiB at 100M rows).
 inline int32_t SortPairsByGidAndKey64(hipStream_t stream, uint32_t vcnt, uint64_t out_groups,
-                                      const uint32_t *d_in_gids, const uint64_t *d_in_keys,
+                                      uint32_t *d_in_gids, uint64_t *d_in_keys,
                                       DeviceBuf &d_sorted_gids_out, DeviceBuf &d_sorted_keys_out,
                                       ScratchBudgetTracker &tracker) {
     const size_t vn = static_cast<size_t>(vcnt);
     if (out_groups <= 1ULL) {
         size_t tmp_bytes = 0u;
-        if (HipFail(tenzza::runtime::prim::RadixSortKeys(nullptr, tmp_bytes, d_in_keys,
-                                                 static_cast<uint64_t *>(nullptr), vn, false,
-                                                 nullptr))) {
+        int ksel = 0;
+        if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer(
+                nullptr, tmp_bytes, static_cast<uint64_t *>(nullptr),
+                static_cast<uint64_t *>(nullptr), ksel, vn, false, 0u, 64u, nullptr))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         DeviceBuf d_tmp(stream);
@@ -1158,50 +1161,71 @@ inline int32_t SortPairsByGidAndKey64(hipStream_t stream, uint32_t vcnt, uint64_
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
         size_t run_tmp = d_tmp.bytes;
-        if (HipFail(tenzza::runtime::prim::RadixSortKeys(d_tmp.ptr, run_tmp, d_in_keys,
-                                                 d_sorted_keys_out.As<uint64_t>(), vn, false,
-                                                 stream)) ||
-            !SyncExtStream(stream)) {
+        if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer(
+                d_tmp.ptr, run_tmp, d_in_keys, d_sorted_keys_out.As<uint64_t>(), ksel, vn, false,
+                0u, 64u, stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
+        if (vn > 0u && ksel == 0 &&
+            HipFail(hipMemcpyAsync(d_sorted_keys_out.ptr, d_in_keys, vn * sizeof(uint64_t),
+                                   hipMemcpyDeviceToDevice, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        if (!SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        d_tmp.MarkSynced();
+        d_sorted_keys_out.MarkSynced();
         return TENZZA_AGG_OK;
     }
 
     const unsigned int gid_end_bit = static_cast<unsigned int>(QuantileBitsForCount(out_groups));
     size_t t1 = 0u;
     size_t t2 = 0u;
-    if (HipFail(tenzza::runtime::prim::RadixSortPairs(
-            nullptr, t1, static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr),
-            static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), vn, false,
-            nullptr)) ||
-        HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-            nullptr, t2, static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
-            static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr), vn, false,
-            gid_end_bit, nullptr))) {
+    int ksel1 = 0, vsel1 = 0, ksel2 = 0, vsel2 = 0;
+    if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            nullptr, t1, static_cast<uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr),
+            static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), ksel1, vsel1, vn,
+            false, 0u, 64u, nullptr)) ||
+        HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            nullptr, t2, static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+            static_cast<uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr), ksel2, vsel2, vn,
+            false, 0u, gid_end_bit, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    DeviceBuf d_key_mid(stream), d_gid_mid(stream), d_tmp(stream);
-    if (!d_key_mid.Alloc(vn * sizeof(uint64_t), &tracker) ||
-        !d_gid_mid.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker, stream) ||
+    DeviceBuf d_tmp(stream);
+    if (!d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker, stream) ||
         !d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker, stream) ||
         !d_tmp.Alloc(std::max<size_t>(kScratchAlign, std::max(t1, t2)), &tracker)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
     size_t s1 = d_tmp.bytes;
-    if (HipFail(tenzza::runtime::prim::RadixSortPairs(d_tmp.ptr, s1, d_in_keys, d_key_mid.As<uint64_t>(),
-                                              d_in_gids, d_gid_mid.As<uint32_t>(), vn, false,
-                                              stream))) {
+    if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            d_tmp.ptr, s1, d_in_keys, d_sorted_keys_out.As<uint64_t>(), d_in_gids,
+            d_sorted_gids_out.As<uint32_t>(), ksel1, vsel1, vn, false, 0u, 64u, stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    ksel2 = vsel1;
+    vsel2 = ksel1;
     size_t s2 = d_tmp.bytes;
-    if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-            d_tmp.ptr, s2, d_gid_mid.As<uint32_t>(), d_sorted_gids_out.As<uint32_t>(),
-            d_key_mid.As<uint64_t>(), d_sorted_keys_out.As<uint64_t>(), vn, false, gid_end_bit,
-            stream)) ||
-        !SyncExtStream(stream)) {
+    if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            d_tmp.ptr, s2, d_in_gids, d_sorted_gids_out.As<uint32_t>(), d_in_keys,
+            d_sorted_keys_out.As<uint64_t>(), ksel2, vsel2, vn, false, 0u, gid_end_bit,
+            stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    if (vn > 0u && ksel2 == 0 &&
+        HipFail(hipMemcpyAsync(d_sorted_gids_out.ptr, d_in_gids, vn * sizeof(uint32_t),
+                               hipMemcpyDeviceToDevice, stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    if (vn > 0u && vsel2 == 0 &&
+        HipFail(hipMemcpyAsync(d_sorted_keys_out.ptr, d_in_keys, vn * sizeof(uint64_t),
+                               hipMemcpyDeviceToDevice, stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    if (!SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    d_tmp.MarkSynced();
+    d_sorted_gids_out.MarkSynced();
+    d_sorted_keys_out.MarkSynced();
     return TENZZA_AGG_OK;
 }
 
@@ -1213,14 +1237,15 @@ inline int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val
     const unsigned int gid_end_bit = static_cast<unsigned int>(QuantileBitsForCount(out_groups));
     size_t t64 = 0u;
     size_t t32 = 0u;
-    if (HipFail(tenzza::runtime::prim::RadixSortPairs(
-            nullptr, t64, static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr),
-            static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), vn, false,
-            nullptr)) ||
-        HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-            nullptr, t32, static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
-            static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), vn, false,
-            gid_end_bit, nullptr))) {
+    int ksel_q = 0, vsel_q = 0;
+    if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            nullptr, t64, static_cast<uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr),
+            static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), ksel_q, vsel_q,
+            vn, false, 0u, 64u, nullptr)) ||
+        HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            nullptr, t32, static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+            static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), ksel_q, vsel_q,
+            vn, false, 0u, gid_end_bit, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     DeviceBuf d_k64_a(stream), d_k64_b(stream), d_idx_a(stream), d_idx_b(stream), d_tmp(stream);
@@ -1236,39 +1261,48 @@ inline int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val
     ExtExtractI128LoKernel<<<grid, kBlockThreads, 0, stream>>>(
         val_col, d_in_rows, vcnt, d_k64_a.As<uint64_t>(), d_idx_a.As<uint32_t>());
     size_t s1 = d_tmp.bytes;
+    int ksel1 = 0, isel = 0;
     if (HipFail(hipGetLastError()) ||
-        HipFail(tenzza::runtime::prim::RadixSortPairs(d_tmp.ptr, s1, d_k64_a.As<uint64_t>(),
-                                              d_k64_b.As<uint64_t>(), d_idx_a.As<uint32_t>(),
-                                              d_idx_b.As<uint32_t>(), vn, false, stream))) {
+        HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            d_tmp.ptr, s1, d_k64_a.As<uint64_t>(), d_k64_b.As<uint64_t>(),
+            d_idx_a.As<uint32_t>(), d_idx_b.As<uint32_t>(), ksel1, isel, vn, false, 0u, 64u,
+            stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    const uint32_t *d_idx_cur = isel ? d_idx_b.As<uint32_t>() : d_idx_a.As<uint32_t>();
     ExtExtractI128HiOrdKernel<<<grid, kBlockThreads, 0, stream>>>(
-        val_col, d_in_rows, d_idx_b.As<uint32_t>(), vcnt, d_k64_a.As<uint64_t>());
+        val_col, d_in_rows, d_idx_cur, vcnt, d_k64_a.As<uint64_t>());
     size_t s2 = d_tmp.bytes;
+    int ksel2 = 0;
     if (HipFail(hipGetLastError()) ||
-        HipFail(tenzza::runtime::prim::RadixSortPairs(d_tmp.ptr, s2, d_k64_a.As<uint64_t>(),
-                                              d_k64_b.As<uint64_t>(), d_idx_b.As<uint32_t>(),
-                                              d_idx_a.As<uint32_t>(), vn, false, stream))) {
+        HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+            d_tmp.ptr, s2, d_k64_a.As<uint64_t>(), d_k64_b.As<uint64_t>(),
+            d_idx_a.As<uint32_t>(), d_idx_b.As<uint32_t>(), ksel2, isel, vn, false, 0u, 64u,
+            stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    d_idx_cur = isel ? d_idx_b.As<uint32_t>() : d_idx_a.As<uint32_t>();
 
-    const uint32_t *d_final_idx = d_idx_a.As<uint32_t>();
+    const uint32_t *d_final_idx = d_idx_cur;
     DeviceBuf d_gid_in(stream);
+    int gsel = 1;
     if (out_groups > 1ULL) {
         if (!d_gid_in.Alloc(vn * sizeof(uint32_t), &tracker) ||
             !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker, stream)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
         ExtGatherU32ByIdxKernel<<<grid, kBlockThreads, 0, stream>>>(
-            d_in_gids, d_idx_a.As<uint32_t>(), vcnt, d_gid_in.As<uint32_t>());
+            d_in_gids, d_idx_cur, vcnt, d_gid_in.As<uint32_t>());
         size_t s3 = d_tmp.bytes;
+        gsel = 0;
         if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+            HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
                 d_tmp.ptr, s3, d_gid_in.As<uint32_t>(), d_sorted_gids_out.As<uint32_t>(),
-                d_idx_a.As<uint32_t>(), d_idx_b.As<uint32_t>(), vn, false, gid_end_bit, stream))) {
+                d_idx_a.As<uint32_t>(), d_idx_b.As<uint32_t>(), gsel, isel, vn, false, 0u,
+                gid_end_bit, stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
-        d_final_idx = d_idx_b.As<uint32_t>();
+        d_final_idx = isel ? d_idx_b.As<uint32_t>() : d_idx_a.As<uint32_t>();
     }
 
     if (!d_sorted_rows_out.Alloc(vn * sizeof(uint32_t), &tracker, stream)) {
@@ -1277,6 +1311,15 @@ inline int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val
     ExtGatherU32ByIdxKernel<<<grid, kBlockThreads, 0, stream>>>(
         d_in_rows, d_final_idx, vcnt, d_sorted_rows_out.As<uint32_t>());
     if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    d_k64_a.MarkSynced();
+    d_k64_b.MarkSynced();
+    d_idx_a.MarkSynced();
+    d_idx_b.MarkSynced();
+    d_tmp.MarkSynced();
+    d_gid_in.MarkSynced();
+    d_sorted_gids_out.MarkSynced();
+    d_sorted_rows_out.MarkSynced();
+    if (out_groups > 1ULL && gsel == 0) std::swap(d_sorted_gids_out, d_gid_in);
     return TENZZA_AGG_OK;
 }
 

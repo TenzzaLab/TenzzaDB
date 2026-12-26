@@ -8,6 +8,7 @@
 #include "tenzza_expr_api.h"
 #include "tenzza_primitives_api.h"
 #include "../expr/expr_cast_spec.hpp"
+#include "../ops/agg/exact_avg.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -128,7 +129,12 @@ int validate(const TenzzaExprProgramDesc &prog, const TenzzaColumnView *inputs, 
                 if (!tenzza::expr::cast::ValidSpec(ins.imm_u64, types[first], ins.result_type))
                     return TENZZA_EXPR_ERR_INVALID_ARG;
             }
-            if ((op == 27 || op == 28 || (op >= 21 && op <= 23) || (op >= 29 && op <= 31) || op >= 86) &&
+            if (op == TENZZA_EOP_DECIMAL128_DIV && ins.result_type == TENZZA_DTYPE_F64) {
+                if (types[first] != TENZZA_DTYPE_I128 || types[second] != TENZZA_DTYPE_I64 ||
+                    (ins.aux_u8 != 1u && ins.aux_u8 != 2u) || ins.imm_i64 != 0LL ||
+                    ins.imm_u64 < 0x3FF0000000000000ULL || ins.imm_u64 >= (1150ULL << 52u))
+                    return TENZZA_EXPR_ERR_INVALID_ARG;
+            } else if ((op == 27 || op == 28 || (op >= 21 && op <= 23) || (op >= 29 && op <= 31) || op >= 86) &&
                 (ins.result_type == 8 || ins.result_type == 9 || types[first] == 8 || types[first] == 9 ||
                  types[second] == 8 || types[second] == 9)) return TENZZA_EXPR_ERR_UNSUPPORTED;
             if (op >= 68 && op <= 73 && ins.result_type >= 8)
@@ -290,6 +296,99 @@ int applyExactScaledAverage(int rc, const TenzzaExprProgramDesc *prog, const Ten
     return rc;
 }
 
+int tryEvalDecimal128DivF64(const TenzzaExprProgramDesc &prog, const TenzzaColumnView *inputs,
+                            uint32_t count, uint64_t rows, TenzzaColumnView *out) {
+    bool hasAvgDiv = false;
+    for (unsigned pc = 0u; pc < prog.num_instructions; ++pc) {
+        const auto &ins = prog.instructions[pc];
+        if (ins.opcode == TENZZA_EOP_DECIMAL128_DIV && ins.result_type == TENZZA_DTYPE_F64) {
+            hasAvgDiv = true;
+            break;
+        }
+    }
+    if (!hasAvgDiv) return 1;
+    if (prog.num_instructions != 3u ||
+        prog.instructions[0].opcode != TENZZA_EOP_COLUMN ||
+        prog.instructions[1].opcode != TENZZA_EOP_COLUMN) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    const auto &c0 = prog.instructions[0];
+    const auto &c1 = prog.instructions[1];
+    const auto &divIns = prog.instructions[2];
+    if (divIns.opcode != TENZZA_EOP_DECIMAL128_DIV || divIns.result_type != TENZZA_DTYPE_F64 ||
+        divIns.dst_reg != prog.output_reg || c0.dst_reg == c1.dst_reg) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    uint32_t sumColIdx = UINT32_MAX, cntColIdx = UINT32_MAX;
+    if (divIns.src0_reg == c0.dst_reg && divIns.src1_reg == c1.dst_reg) {
+        sumColIdx = c0.src0_reg;
+        cntColIdx = c1.src0_reg;
+    } else if (divIns.src0_reg == c1.dst_reg && divIns.src1_reg == c0.dst_reg) {
+        sumColIdx = c1.src0_reg;
+        cntColIdx = c0.src0_reg;
+    } else {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
+    if (sumColIdx >= count || cntColIdx >= count) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (out->storage_kind != TENZZA_STORAGE_FLAT || out->dtype != TENZZA_DTYPE_F64 ||
+        (out->row_count && out->row_count != rows)) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (!rows) {
+        out->row_count = out->has_nulls = 0u;
+        return TENZZA_EXPR_OK;
+    }
+    const TenzzaColumnView &sumView = inputs[sumColIdx];
+    const TenzzaColumnView &cntView = inputs[cntColIdx];
+    if (sumView.storage_kind != TENZZA_STORAGE_FLAT || cntView.storage_kind != TENZZA_STORAGE_FLAT ||
+        sumView.d_indexed_row_ids || cntView.d_indexed_row_ids ||
+        sumView.row_count != rows || cntView.row_count != rows) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    const size_t maskBytes = ((rows + 63ull) / 64ull) * 8ull;
+    if (!sumView.d_data || !cntView.d_data || !out->d_data ||
+        !spans(sumView.d_data, rows * sizeof(TenzzaI128)) ||
+        !spans(cntView.d_data, rows * sizeof(int64_t)) ||
+        !spans(out->d_data, rows * sizeof(double)) ||
+        (sumView.d_valid_bits && !spans(sumView.d_valid_bits, maskBytes)) ||
+        (cntView.d_valid_bits && !spans(cntView.d_valid_bits, maskBytes)) ||
+        (out->d_valid_bits && !spans(out->d_valid_bits, maskBytes))) return TENZZA_EXPR_ERR_INVALID_ARG;
+    const bool pending = m8::isPtrPending(sumView.d_data) ||
+                         (sumView.d_valid_bits && m8::isPtrPending(sumView.d_valid_bits)) ||
+                         m8::isPtrPending(cntView.d_data) ||
+                         (cntView.d_valid_bits && m8::isPtrPending(cntView.d_valid_bits)) ||
+                         m8::isPtrPending(out->d_data) ||
+                         (out->d_valid_bits && m8::isPtrPending(out->d_valid_bits));
+    if (pending && !m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    const auto *sums = static_cast<const TenzzaI128 *>(sumView.d_data);
+    const auto *cnts = static_cast<const int64_t *>(cntView.d_data);
+    auto *dst = static_cast<double *>(out->d_data);
+    uint64_t *dstValid = out->d_valid_bits;
+    if (dstValid && maskBytes) std::memset(dstValid, 0, maskBytes);
+    auto bitOk = [](const uint64_t *bits, uint64_t r) -> bool {
+        return !bits || (((bits[r >> 6u] >> (r & 63u)) & 1ull) != 0ull);
+    };
+    const double scaleFactor = tenzza::runtime::semantics::BitsToDouble(divIns.imm_u64);
+    const bool narrow = (divIns.aux_u8 == 2u);
+    bool anyNull = false;
+    for (uint64_t r = 0ull; r < rows; ++r) {
+        if (!bitOk(sumView.d_valid_bits, r) || !bitOk(cntView.d_valid_bits, r)) {
+            dst[r] = 0.0;
+            anyNull = true;
+            continue;
+        }
+        const int64_t cnt = cnts[r];
+        if (cnt <= 0) {
+            dst[r] = 0.0;
+            anyNull = true;
+            continue;
+        }
+        const TenzzaI128 s = sums[r];
+        dst[r] = narrow
+            ? static_cast<double>(static_cast<int64_t>(s.lo)) /
+                  (static_cast<double>(cnt) * scaleFactor)
+            : tenzza::agg::DivI128ByU64ScaleToDoubleExact(
+                  tenzza::runtime::semantics::SignedI128{s.lo, s.hi},
+                  static_cast<uint64_t>(cnt), divIns.imm_u64);
+        if (dstValid) dstValid[r >> 6u] |= (1ull << (r & 63u));
+    }
+    out->row_count = rows;
+    out->has_nulls = anyNull ? 1u : 0u;
+    return TENZZA_EXPR_OK;
+}
+
 int evaluate(const TenzzaExprProgramDesc *prog, const TenzzaColumnView *inputs, uint32_t count,
              const uint8_t *predicates, uint32_t numPreds, TenzzaColumnView *out, int device, bool tiled) {
     if (device || !prog || !out || (count && !inputs) || count > 256 || prog->output_dtype != out->dtype)
@@ -318,6 +417,8 @@ int evaluate(const TenzzaExprProgramDesc *prog, const TenzzaColumnView *inputs, 
     bool needed[256]{};
     int rc = validate(*prog, inputs, count, numPreds, tiled ? 64 : 16, needed);
     if (rc) return rc;
+    int avgRc = tryEvalDecimal128DivF64(*prog, inputs, count, rows, out);
+    if (avgRc <= 0) return avgRc;
     VmParams args{};
     args.program = *prog;
     args.rows = rows;

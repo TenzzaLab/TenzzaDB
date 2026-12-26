@@ -7,6 +7,7 @@
 #include "metal_varchar_store.hpp"
 #include "common/semantics/datetime_calendar.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
+#include "common/semantics/soft_f64_i128.hpp"
 #include "common/text_and_format/float_format.hpp"
 #include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "tenzza_primitives_api.h"
@@ -1433,7 +1434,7 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
 
 int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *hParams,
                     uint32_t subop, const uint64_t *fb, uint64_t fr, TenzzaColumnView *dstOut) {
-    if (subop < 1u || subop > 10u) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (subop < 1u || subop > 11u) return TENZZA_STRING_ERR_INVALID_ARG;
     const uint8_t p0 = hParams ? uint8_t(hParams[0]) : 0u;
     const uint8_t p1 = hParams ? uint8_t(hParams[1]) : 0u;
     const uint8_t p2 = hParams ? uint8_t(hParams[2]) : 0u;
@@ -1507,9 +1508,11 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
         return fo.finish(dstOut, rows);
     }
 
-    // C. Numeric Cast / Arith ops: 7=UHUGEINT<->scalar, 8=DECIMAL%, 9=HUGEINT // & %
-    const bool isBin = (subop == 8u || subop == 9u);
+    // C. Numeric Cast / Arith ops: 7=UHUGEINT<->scalar, 8=DECIMAL%, 9=HUGEINT // & %, 11=UHUGEINT*
+    const bool isBin = (subop == 8u || subop == 9u || subop == 11u);
     if ((isBin && opIn != 2u) || (!isBin && opIn != 1u)) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (subop == 11u && (inputs[0].dtype != TENZZA_DTYPE_I128 ||
+        inputs[1].dtype != TENZZA_DTYPE_I128 || p2 != TENZZA_DTYPE_I128)) return TENZZA_STRING_ERR_INVALID_ARG;
     const uint8_t outDt = (subop == 9u) ? uint8_t(TENZZA_DTYPE_I128) : p2;
     resetOut(dstOut, int32_t(outDt));
     FlatReader in0, in1;
@@ -1566,6 +1569,20 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
             if (okC) fo.setValid(r);
             else if (p0 != 0u) fo.anyNull = true;
             else { dstOut->has_nulls = 7u; return TENZZA_STRING_ERR_INVALID_ARG; }
+        } else if (subop == 11u) {
+            constexpr uint64_t bias = 1ull << 63u;
+            const TenzzaI128 lhs = in0.at<TenzzaI128>(s0);
+            const TenzzaI128 rhs = in1.at<TenzzaI128>(s1);
+            bool overflow = false;
+            const auto product = tenzza::common::soft::u128_mul(
+                tenzza::common::soft::u128_words(lhs.lo, uint64_t(lhs.hi) ^ bias),
+                tenzza::common::soft::u128_words(rhs.lo, uint64_t(rhs.hi) ^ bias), overflow);
+            if (overflow) {
+                dstOut->has_nulls = 2u;
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            fo.as<TenzzaI128>()[r] = TenzzaI128{product.lo, int64_t(uint64_t(product.hi) ^ bias)};
+            fo.setValid(r);
         } else {
             const __int128 a = in0.readI128(s0), b = in1.readI128(s1);
             if (b == 0) { fo.anyNull = true; continue; }

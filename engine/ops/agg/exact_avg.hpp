@@ -1,10 +1,11 @@
-#pragma once
+#ifndef TENZZA_OPS_AGG_EXACT_AVG_HPP
+#define TENZZA_OPS_AGG_EXACT_AVG_HPP
 
 #include "runtime/duckdb_semantics.hpp"
 
 namespace tenzza::agg {
 // Portable count-leading-zeros for non-zero uint64_t (CUDA, ROCm HIP, and Host C++).
-__host__ __device__ inline int ClzU64Portable(uint64_t x) {
+TENZZA_HD inline int ClzU64Portable(uint64_t x) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __clzll(static_cast<long long>(x));
 #elif defined(__GNUC__) || defined(__clang__)
@@ -22,7 +23,7 @@ __host__ __device__ inline int ClzU64Portable(uint64_t x) {
 }
 
 // Exact 128-by-64 unsigned division for normalized divisor v >= 2^63 and u1 < v (Knuth Alg. D).
-__host__ __device__ inline uint64_t DivMod128By64Norm(uint64_t u1, uint64_t u0, uint64_t v,
+TENZZA_HD inline uint64_t DivMod128By64Norm(uint64_t u1, uint64_t u0, uint64_t v,
                                                       uint64_t &rem_out) {
     constexpr uint64_t kBase32 = 1ULL << 32u;
     const uint64_t v1 = v >> 32u;
@@ -53,7 +54,7 @@ __host__ __device__ inline uint64_t DivMod128By64Norm(uint64_t u1, uint64_t u0, 
 // Portable 64-bit integer emulation of x86-64 80-bit long double (64-bit significand)
 // division: round |sum| to 64-bit significand RNE -> 64-bit significand divide RNE ->
 // 53-bit IEEE-754 binary64 RNE. Matches DuckDB 1.3.0 AVG(BIGINT/HUGEINT) 0-ULP bit-for-bit.
-__host__ __device__ inline double DivI128ByU64ScaleToDoubleExact(
+TENZZA_HD inline double DivI128ByU64ScaleToDoubleExact(
     tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt, uint64_t scale_bits) {
     if (cnt == 0ULL || (sum.hi == 0LL && sum.lo == 0ULL)) return 0.0;
 
@@ -170,8 +171,10 @@ __host__ __device__ inline double DivI128ByU64ScaleToDoubleExact(
     return tenzza::runtime::semantics::BitsToDouble(bits);
 }
 
-__host__ __device__ inline double DivI128ByU64ToDoubleExact(
+TENZZA_HD inline double DivI128ByU64ToDoubleExact(
     tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt) {
     return DivI128ByU64ScaleToDoubleExact(sum, cnt, 0x3FF0000000000000ULL);
 }
 }
+
+#endif // TENZZA_OPS_AGG_EXACT_AVG_HPP

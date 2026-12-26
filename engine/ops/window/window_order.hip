@@ -1637,20 +1637,24 @@ int32_t MultiPassSortBytes(const WindowOrderPlan &plan, size_t n, size_t &total)
     size_t temp = 0u;
     if (need32) {
         size_t t32 = 0u;
-        if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-                nullptr, t32, static_cast<const uint32_t *>(nullptr),
-                static_cast<uint32_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
-                static_cast<uint32_t *>(nullptr), n, false, max_bits32, nullptr))) {
+        int ksel = 0, vsel = 0;
+        if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+                nullptr, t32, static_cast<uint32_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), ksel, vsel, n, false, 0u, max_bits32,
+                nullptr))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         }
         temp = std::max(temp, t32);
     }
     if (need64) {
         size_t t64 = 0u;
-        if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-                nullptr, t64, static_cast<const uint64_t *>(nullptr),
-                static_cast<uint64_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
-                static_cast<uint32_t *>(nullptr), n, false, max_bits64, nullptr))) {
+        int ksel = 0, vsel = 0;
+        if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+                nullptr, t64, static_cast<uint64_t *>(nullptr),
+                static_cast<uint64_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), ksel, vsel, n, false, 0u, max_bits64,
+                nullptr))) {
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         }
         temp = std::max(temp, t64);
@@ -1710,9 +1714,11 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
         }
     }
 
-    // Parity targeting: land the final pass directly in `order.rows` with zero extra copy.
-    uint32_t *rows_src = ((plan.pass_count & 1u) != 0u) ? d_aux_rows : order.rows;
-    uint32_t *rows_dst = ((plan.pass_count & 1u) != 0u) ? order.rows : d_aux_rows;
+    // Double-buffered radix sort ping-pongs directly between (d_k_in, d_k_out) and
+    // (order.rows, d_aux_rows), avoiding an internal third copy in d_rad_tmp.
+    uint32_t *rows_src = order.rows;
+    uint32_t *rows_dst = d_aux_rows;
+    void *last_keys = d_k_out;
 
     auto is_light_field = [&](const OrderField &f) -> bool {
         return f.kind != kFieldI128Lo && f.kind != kFieldI128LoRaw64 &&
@@ -1781,6 +1787,7 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
         const OrderPass &pass = plan.passes[p];
         const bool seed = (p == 0u);
         size_t avail = rad_cap;
+        int ksel = 0, vsel = 0;
 
         if (pass.is_varchar) {
             const WinDeviceCol &vcol = h_cols[pass.varchar_key];
@@ -1790,16 +1797,20 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
                 vcol, 0u, pass.varchar_desc, pass.varchar_nulls_last, seed, plan.reverse,
                 rows_src, n, kin64, seed ? rows_src : nullptr);
             if (HipFail(hipGetLastError()) ||
-                HipFail(tenzza::runtime::prim::RadixSortPairsBits(d_rad_tmp, avail, kin64, kout64,
-                                                          rows_src, rows_dst, n, false, 64u,
-                                                          stream))) {
+                HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+                    d_rad_tmp, avail, kin64, kout64, rows_src, rows_dst, ksel, vsel, n, false,
+                    0u, 64u, stream))) {
                 return TENZZA_WIN_ERR_KERNEL_LAUNCH;
             }
+            last_keys = (ksel == 0) ? d_k_in : d_k_out;
+            if (vsel != 0) std::swap(rows_src, rows_dst);
+            auto *sorted_k64 = static_cast<const uint64_t *>(last_keys);
             if (HipFail(hipMemsetAsync(d_tie_flag, 0, sizeof(uint32_t), stream))) {
                 return TENZZA_WIN_ERR_KERNEL_LAUNCH;
             }
             CheckVarcharPrefixTiesKernel<<<grid, kBlockThreads, 0, stream>>>(
-                vcol, pass.varchar_desc, pass.varchar_nulls_last, kout64, rows_dst, n, d_tie_flag);
+                vcol, pass.varchar_desc, pass.varchar_nulls_last, sorted_k64, rows_src, n,
+                d_tie_flag);
             uint32_t any_tie = 0u;
             if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
             const int32_t crc =
@@ -1807,8 +1818,8 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
             if (crc != TENZZA_WIN_OK) return crc;
             if (any_tie != 0u) {
                 const int32_t rrc = RefineVarcharEqualPrefixRuns(
-                    vcol, pass.varchar_desc, pass.varchar_nulls_last, kout64, nullptr, rows_dst, n,
-                    order.host_scalar, device_id, stream);
+                    vcol, pass.varchar_desc, pass.varchar_nulls_last, sorted_k64, nullptr,
+                    rows_src, n, order.host_scalar, device_id, stream);
                 if (rrc != TENZZA_WIN_OK) return rrc;
             }
         } else if (pass.bits <= 32u) {
@@ -1816,27 +1827,44 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
             auto *kout32 = static_cast<uint32_t *>(d_k_out);
             const int32_t erc = launch_encode(p, pass, seed, true);
             if (erc != TENZZA_WIN_OK) return erc;
-            if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(d_rad_tmp, avail, kin32, kout32,
-                                                          rows_src, rows_dst, n, false, pass.bits,
-                                                          stream))) {
+            if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+                    d_rad_tmp, avail, kin32, kout32, rows_src, rows_dst, ksel, vsel, n, false,
+                    0u, pass.bits, stream))) {
                 return TENZZA_WIN_ERR_KERNEL_LAUNCH;
             }
+            last_keys = (ksel == 0) ? d_k_in : d_k_out;
+            if (vsel != 0) std::swap(rows_src, rows_dst);
         } else {
             auto *kin64 = static_cast<uint64_t *>(d_k_in);
             auto *kout64 = static_cast<uint64_t *>(d_k_out);
             const int32_t erc = launch_encode(p, pass, seed, false);
             if (erc != TENZZA_WIN_OK) return erc;
-            if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(d_rad_tmp, avail, kin64, kout64,
-                                                          rows_src, rows_dst, n, false, pass.bits,
-                                                          stream))) {
+            if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer(
+                    d_rad_tmp, avail, kin64, kout64, rows_src, rows_dst, ksel, vsel, n, false,
+                    0u, pass.bits, stream))) {
                 return TENZZA_WIN_ERR_KERNEL_LAUNCH;
             }
+            last_keys = (ksel == 0) ? d_k_in : d_k_out;
+            if (vsel != 0) std::swap(rows_src, rows_dst);
         }
-        std::swap(rows_src, rows_dst);
+    }
+
+    if (n > 0u && rows_src != order.rows) {
+        if (HipFail(hipMemcpyAsync(order.rows, rows_src, n * sizeof(uint32_t),
+                                   hipMemcpyDeviceToDevice, stream))) {
+            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        }
     }
 
     const OrderPass &last_pass = plan.passes[plan.pass_count - 1u];
+    const size_t last_key_elem = (last_pass.bits <= 32u) ? sizeof(uint32_t) : sizeof(uint64_t);
+    auto ensure_keys_in_d_k_out = [&]() -> bool {
+        if (n == 0u || last_keys == d_k_out) return true;
+        return !HipFail(hipMemcpyAsync(d_k_out, last_keys, n * last_key_elem,
+                                       hipMemcpyDeviceToDevice, stream));
+    };
     if (plan.single_packed && (order.parts || order.peers)) {
+        if (!ensure_keys_in_d_k_out()) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
         if (last_pass.bits <= 32u) {
             MarkPackedWindowKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
                 static_cast<const uint32_t *>(d_k_out), plan.partition_mask, plan.unique_order, n,
@@ -1853,14 +1881,17 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
             if (HipFail(hipMemsetAsync(order.parts, 0, n * sizeof(uint32_t), stream))) {
                 return TENZZA_WIN_ERR_KERNEL_LAUNCH;
             }
-        } else if (last_pass.bits <= 32u) {
-            MarkPackedWindowKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
-                static_cast<const uint32_t *>(d_k_out), plan.last_pass_part_mask, false, n,
-                order.parts, nullptr);
         } else {
-            MarkPackedWindowKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
-                static_cast<const uint64_t *>(d_k_out), plan.last_pass_part_mask, false, n,
-                order.parts, nullptr);
+            if (!ensure_keys_in_d_k_out()) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+            if (last_pass.bits <= 32u) {
+                MarkPackedWindowKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                    static_cast<const uint32_t *>(d_k_out), plan.last_pass_part_mask, false, n,
+                    order.parts, nullptr);
+            } else {
+                MarkPackedWindowKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                    static_cast<const uint64_t *>(d_k_out), plan.last_pass_part_mask, false, n,
+                    order.parts, nullptr);
+            }
         }
         return HipFail(hipGetLastError()) ? TENZZA_WIN_ERR_KERNEL_LAUNCH : TENZZA_WIN_OK;
     }
