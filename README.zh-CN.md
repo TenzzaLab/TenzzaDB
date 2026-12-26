@@ -149,10 +149,10 @@ df = duckdb.sql("SELECT status, COUNT(*) AS cnt FROM read_parquet('logs/*.parque
 ### 泛化、v2 推式流水线与 Apple Silicon M5 Metal 4 实机验证
 
 - **上游 `ClickBench/random/`（`20261112`，30 条未见 LLM SQL × 3 轮 × 4 并发 = 90 次执行，RTX 4090）**：TenzzaDB（`mode="auto"`）墙钟耗时 **`31.054 s`**（`90/90 ok`，0 错误），对比同机 32 核 ClickHouse **`49.379 s`**——墙钟快 **`1.59×`**，几何均值快 **`2.37×`**（`random_gap = 0.4213`），展宽 **`1.75× <= 2.0×`**（**Production PASS**，30 题赢下 23 题；[JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)）。
-- **v2 推式流水线 RTX 4090 100M 实测**：ClickBench 43Q **`245.9 ms`**（`43/43` 精确一致，`0` 回退），Random 30Q **`8.75×`** 对比 32 核 ClickHouse，毒语料差分模糊测试 **`54/54` PASS**，**`11/11` `ctest` PASS**，并开启 `TENZZA_DISABLE_SPECIALIZATIONS=1` 验证通用执行。
+- **v2 推式流水线 RTX 4090 100M 实测**：ClickBench 43Q **`250.39 ms`**（`tenzza_server` TSV 5×-min）/ **`256.54 ms`**（Python `tenzza.connect()` 5×-min，commit `aa38b26`；commit `f88fb7d` 实测 `257.33 ms` best-sum / `263.05 ms` med-sum，`0` 回退、`0` 驱逐、`0` host scalar 行），CUDA 毒语料差分模糊测试 **`54/54` PASS**（`DS=0` 与 `DS=1`，commit `eb4e125`），**`11/11` `ctest` PASS**，并开启 `TENZZA_DISABLE_SPECIALIZATIONS=1` 验证通用执行。
 - **Apple Silicon M5 Metal 4 实机验证（`engine/metal/` -> `libtenzza_engine.dylib`，`macOS arm64` 统一内存，commit `2d686d6`）**：
-  - **正确性与 ABI**：开启 `MTL_SHADER_VALIDATION=1` 通过 **`54/54` 毒语料差分模糊测试**（`0` 着色器校验故障），**`11/11` `ctest` PASS**，精确 **`184` 个纯 C ABI 导出**（`-Werror` 零警告）。
-  - **性能实测（对比 10 核 DuckDB CPU）**：**ClickBench 43Q @ 10M** `43/43` PASS，总耗时快 **`4.74×`**（`2.05×` Pure GM，`CB_Q14` `13.56 ms`）；**TPC-H SF10** `22/22` PASS，总耗时快 **`2.06×`** / **`2.42×` Pure GM**（**`Q21` `85.5 ms`**，较此前 `2,488 ms` 大幅下降）；**Random 30Q @ 10M** **`30/30` PASS**（`1.44×` Total / `2.06×` Pure GM，`DS=0` 与 `DS=1` 双验）。
+  - **构建、ABI 与安全校验**：`-Werror` 零警告，精确 **`184` 个纯 C ABI 导出**，**`11/11` `ctest` PASS**，开启 `MTL_SHADER_VALIDATION=1` 通过 **`3/3` 新 M5 回归测试**（`0` 着色器校验故障）。
+  - **性能实测（对比 10 核 DuckDB CPU）**：**ClickBench 43Q @ 10M** `43/43` PASS，总耗时快 **`4.74×`**（`2.05×` Pure GM，`CB_Q14` `13.56 ms`）；**TPC-H SF10** `22/22` PASS，总耗时快 **`2.06×`** / **`2.42×` Pure GM**（**`Q21` `85.5–101.6 ms`**，较此前 `2,488 ms` 大幅下降）；**Random 30Q @ 10M** **`30/30` PASS**（`1.44×` Total / `2.06×` Pure GM，`R02` `DS=0` 与 `DS=1` 双验）。
 
 完整评测口径、显存/二进制体积透明度及 Wave A/B 工程目标见 [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md)。
 

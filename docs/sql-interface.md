@@ -100,7 +100,7 @@ Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-sta
 |---|---|---|
 | `--database` / `--db` / `database` | `:memory:` | Target DuckDB file or in-memory database. |
 | `--mode` / `mode` | `auto` | Execution mode: `auto` (GPU with silent DuckDB CPU fallback), `gpu` (strict GPU execution), or `duckdb` (stock DuckDB CPU). |
-| `--device` / `device` | `auto` | Target device: `auto`, `cpu`, `gpu`, `cuda:N`, or `gpu:N` (covers NVIDIA CUDA, AMD ROCm HIP, and Apple Silicon Metal; regex `^(?:auto\|cpu\|gpu\|(?:cuda\|gpu):\d+)$`). |
+| `--device` / `device` | `auto` | Target device: `auto`, `cpu`, `gpu`, `cuda:N`, `gpu:N`, or `metal:N` (covers NVIDIA CUDA, AMD ROCm HIP, and Apple Silicon Metal; regex `^(?:auto\|cpu\|gpu\|(?:cuda\|gpu\|metal):\d+)$`). |
 | `--cpu-threads` / `cpu_threads` | Host cores (`os.cpu_count()`) | Per-connection DuckDB thread count (dynamically bounded by host CPU cores or `TENZZA_MAX_CPU_THREADS`; never hardcoded to 8). |
 | `--memory-limit` / `memory_limit` | `6GB` *(v2)* -> `None` *(Wave A)* | Per-connection DuckDB memory limit (`<positive int>(KB\|MB\|GB\|TB)`). Wave A removes the `6GB` clamp so DuckDB uses its native host-scaled default unless explicitly overridden. |
 | `--temp-directory` / `temp_directory` | `None` | Optional explicit DuckDB disk spill directory. |
@@ -121,7 +121,7 @@ Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-sta
 |---|---|---|
 | `tenzza_execution_mode` | `'auto'` | `'auto'` (GPU + silent DuckDB CPU fallback) \| `'gpu'` (strict GPU) \| `'duckdb'` (CPU bypass). |
 | `tenzza_required` | `false` | When `true`, fail closed instead of falling back to DuckDB CPU. |
-| `tenzza_device` | `'auto'` | `'auto'` \| `'cpu'` \| `'gpu'` \| `'cuda:N'` \| `'gpu:N'`. |
+| `tenzza_device` | `'auto'` | `'auto'` \| `'cpu'` \| `'gpu'` \| `'cuda:N'` \| `'gpu:N'` \| `'metal:N'`. |
 | `tenzza_expression_fusion` | `'auto'` | `'auto'` \| `'on'` \| `'off'`. |
 | `tenzza_morsel_rows` | `0` | `0` = automatic adaptive VRAM-resident fast path; `> 0` = explicit morsel row size override. |
 | `tenzza_disable_specializations` | `false` | Forces pure Tier-1 general GPU execution (bypassing Tier-2 fast paths for generalization testing). |
@@ -192,7 +192,7 @@ Before the first GPU-eligible query triggers `dlopen`, Wave A `tenzza_status()` 
 | `0` | `extension_version` | `VARCHAR` | TenzzaDB / DuckDB library version string |
 | `1` | `execution_mode` | `VARCHAR` | Active `tenzza_execution_mode` (`auto`, `duckdb`, `gpu`) |
 | `2` | `required` | `BOOLEAN` | Active `tenzza_required` setting |
-| `3` | `device` | `VARCHAR` | Normalized `tenzza_device` (`auto`, `cpu`, `gpu`, `cuda:N`, `gpu:N`) |
+| `3` | `device` | `VARCHAR` | Normalized `tenzza_device` (`auto`, `cpu`, `gpu`, `cuda:N`, `gpu:N`, `metal:N`) |
 | `4` | `engine_loaded` | `BOOLEAN` | `true` iff `libtenzza_engine.{so,dylib}` is loaded |
 | `5` | `gpu_available` | `BOOLEAN` | `true` iff active GPU probe succeeded |
 | `6` | `gpu_device_count` | `UINTEGER` | Visible GPU count (`0` if CPU-only) |

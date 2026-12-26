@@ -58,7 +58,7 @@ Validated official 4-worker artifact: [`benchmarks/clickbench/results/20261206/r
 | **TenzzaDB (`mode="auto"`, RTX 4090)** | **31.054 s** | **90/90 ok** | — | — | — | 0 errors / timeouts / restarts / crashes |
 | **vs ClickHouse `26.12.1.1868` (32 logical cores)** | 49.379 s | 90/90 ok | **0.2408** | **0.4213** (**2.37x faster** GM) | **1.75x <= 2.0x** | **Production PASS (`level = "production"`)**; TenzzaDB **1.59x faster** wall time, wins 23/30 queries |
 
-- **v2 Push-Based Pipeline Live RTX 4090 100M Verification (`arch/tenzza-v2-clean-cut`)**: ClickBench 43Q **`245.9 ms`** (`43/43` exact, `0` fallbacks), Random 30Q **`8.75x`** vs 32-thread ClickHouse, Poison-Corpus Differential Fuzzer **`54/54` PASS** (`tests/test_poison_corpus_differential_fuzzer.py`, `DS=0` & `DS=1`, `compute-sanitizer` 0 errors), **`11/11` `ctest` PASS**, and zero-hack general execution verified under `TENZZA_DISABLE_SPECIALIZATIONS=1`.
+- **v2 Push-Based Pipeline RTX 4090 100M Verification**: ClickBench 43Q **`250.39 ms`** (`tenzza_server` TSV 5x-min) / **`256.54 ms`** (Python `tenzza.connect()` 5x-min; commit `aa38b26`, with TPC-DS SF10 `99/99` PASS at `2,456.24 ms` 5x-min; and **`257.33 ms`** best-sum / `263.05 ms` median-sum, `0` fallbacks, `0` evictions, `0` host scalar rows at commit `f88fb7d`), Poison-Corpus Differential Fuzzer **`54/54` PASS** on CUDA (`tests/test_poison_corpus_differential_fuzzer.py`, `DS=0` & `DS=1`, `TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR=1`, commit `eb4e125`), **`11/11` `ctest` PASS**, and zero-hack general execution verified under `TENZZA_DISABLE_SPECIALIZATIONS=1`.
 
 ### 2.3 Apple Silicon M5 Metal 4 Live Verification (`engine/metal/`)
 
@@ -66,10 +66,10 @@ Measured live on macOS `arm64` Apple Silicon M5 (`libtenzza_engine.dylib`, Unifi
 
 | Suite / Verification Gate | Parity & Safety Signal | Verified Result |
 |---|---|---|
-| **Poison-Corpus Differential Fuzzer** | `MTL_SHADER_VALIDATION=1` (`0` shader validation faults) | **`54 / 54` PASS** |
 | **Extension CTest & Pure-C11 ABI** | `0` warnings under `-Werror`, exact **`184`** C ABI exports | **`11 / 11` PASS** |
+| **Metal Shader Validation Regressions** | `MTL_SHADER_VALIDATION=1` (`0` shader validation faults) | **`3 / 3` PASS** |
 | **ClickBench 43Q @ 10M** | `43/43` DuckDB oracle match (`CB_Q14` `13.56 ms` vs `98.3 ms` prior) | **`4.74x` Total** (`2.05x` Pure GM) |
-| **TPC-H SF10 (22 / 22)** | `22/22` DuckDB oracle match (**`Q21` `85.5 ms`** vs `2,488 ms` prior) | **`2.06x` Total / `2.42x` Pure GM** |
+| **TPC-H SF10 (22 / 22)** | `22/22` DuckDB oracle match (**`Q21` `85.5–101.6 ms`** vs `2,488 ms` prior) | **`2.06x` Total / `2.42x` Pure GM** |
 | **ClickBench/random 30Q @ 10M** | `30/30` PASS (`R02` `DS=0` & `DS=1` verified) | **`1.44x` Total / `2.06x` Pure GM** |
 
 - *Note*: Dedicated 100M-scale Apple Silicon M5 ClickBench and remote Parquet Cold-Run JSON artifacts are pending Wave A runs and are not published until verified and committed.
@@ -83,8 +83,8 @@ Transparently recording current measured baselines before Wave A slimming (`WA-0
 | **ClickBench 100M Persistent Peak VRAM (RTX 4090 24 GB)** | **`17.2 GB`** (`0` OOM, 43/43 queries) | Local RTX 4090 persistent run ([ClickBench README](../benchmarks/clickbench/README.md)) |
 | **ClickBench 100M Compressed Storage Size (`.tzdb` v2)** | **`7.84 GB`** (`7,835,560,208 B` on MI325X) | `flags=0x0`, `emit_agg_stats=false` ([JSON](../benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json)) |
 | **ClickBench 100M Cold Startup (Server Process)** | **`0.034 s`** (MI325X) / **`0.104 s`** (H100) | Official `startup_time` ([MI325X JSON](../benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json), [H100 JSON](../benchmarks/clickbench/results/20261215/digitalocean-h100-80gb.json)) |
-| **`libtenzza_engine.so` Footprint (Pre-Slimming CUDA 12.0)** | **`170 MB`** (`.nv_fatbin = 154.68 MB` uncompressed, `2,032` dynamic symbols) | Local single-arch `sm_89` dev build prior to `WA-S2` fatbin compression & `--version-script` |
-| **`tenzza.duckdb_extension` Footprint (Dynamic Dev Build)** | **`11 MB`** (`not stripped`, `.text = 7.49 MB`) | Local `EXTENSION_STATIC_BUILD=OFF` build prior to `WA-S2` link-time `-Wl,-s` |
+| **`libtenzza_engine.so` Footprint (Pre-Slimming CUDA 12.0)** | **`170 MB`** (`.nv_fatbin = 154.68 MB` uncompressed, `2,032` dynamic symbols) | Local pre-Wave-A single-arch `sm_89` dev-build measurement snapshot prior to `WA-S2` fatbin compression & `--version-script` *(not a committed `2d686d6` JSON artifact)* |
+| **`tenzza.duckdb_extension` Footprint (Dynamic Dev Build)** | **`11 MB`** (`not stripped`, `.text = 7.49 MB`) | Local pre-Wave-A `EXTENSION_STATIC_BUILD=OFF` dev-build measurement snapshot prior to `WA-S2` link-time `-Wl,-s` *(not a committed `2d686d6` JSON artifact)* |
 
 ---
 

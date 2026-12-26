@@ -53,7 +53,7 @@ TenzzaLab/tenzzadb-website/
    - Keyboard-accessible (`role="tablist"`, `ArrowLeft`/`ArrowRight`/`Home`/`End`) with one-click clipboard copy (`aria-live="polite"` feedback).
    - **Truthfulness Split**: Each tab presents **`Working Today · Source Build`** (`git clone && make setup && make build`, `import tenzza; tenzza.enable()`, `.venv/bin/tenzza sql`, `AGENTS.md` instructions) side-by-side with **`Wave A (In Progress)`** 1-line installs (`INSTALL tenzza FROM community; LOAD tenzza;`, `INSTALL tenzza FROM 'https://ext.tenzzadb.io'; LOAD tenzza;`, `pip install tenzza`) so visitors never hit a 404 command.
 3. **Why TenzzaDB — 5 Product Pillars & 6-Step AI Agent 29x Loop**:
-   - Covers (1) Zero-Procurement Idle GPU Wakeup (`184`-symbol pure-C11 ABI, Metal 4 + CUDA + ROCm, zero PyTorch/cuDF/Arrow bloat), (2) Good GPU Citizen (`3x–6x` compressed-domain VRAM amplification + Wave A unified 7-pool reclaim & idle auto-trim), (3) Cold Run & Hot Run Both Fast (ZoneMap/Bloom pruning, `io_uring`/DMA, Apple UMA zero-copy `mmap`), (4) AI Agents' 29x Trial-and-Error Loops (6-step workflow `LOAD/DESCRIBE` -> `SUMMARIZE` -> 0-row short-circuit -> dict-domain fuzzy probing -> L1/L2 iterative drill-down -> L3 `TEMP TABLE` relay), and (5) 100% DuckDB Bit-Exact Semantics & Anti-Hack Verified (`54/54` Poison-Corpus Differential Fuzzer on BOTH CUDA and Apple Silicon M5 Metal 4 with `MTL_SHADER_VALIDATION=1`, `TENZZA_DISABLE_SPECIALIZATIONS=1`).
+   - Covers (1) Zero-Procurement Idle GPU Wakeup (`184`-symbol pure-C11 ABI, Metal 4 + CUDA + ROCm, zero PyTorch/cuDF/Arrow bloat), (2) Good GPU Citizen (`3x–6x` compressed-domain VRAM amplification + Wave A unified 7-pool reclaim & idle auto-trim), (3) Cold Run & Hot Run Both Fast (ZoneMap/Bloom pruning, `io_uring`/DMA, Apple UMA zero-copy `mmap`), (4) AI Agents' 29x Trial-and-Error Loops (6-step workflow `LOAD/DESCRIBE` -> `SUMMARIZE` -> 0-row short-circuit -> dict-domain fuzzy probing -> L1/L2 iterative drill-down -> L3 `TEMP TABLE` relay), and (5) 100% DuckDB Bit-Exact Semantics & Anti-Hack Verified (`54/54` Poison-Corpus Differential Fuzzer PASS on NVIDIA CUDA `git:eb4e125`, live Apple Silicon M5 Metal 4 `11/11` `ctest` + `MTL_SHADER_VALIDATION=1` `0` faults `git:2d686d6`, `TENZZA_DISABLE_SPECIALIZATIONS=1`), plus explicit permanent non-scope (no GPU vector indexing, no proprietary format lock-in).
    - Every Wave A/B capability carries an explicit `Wave A Target` / `Wave B Target` badge distinct from `Measured` / `Working Today` items.
 4. **Empirically Verified Hardware Scoreboard (`#/performance` & Home Preview)**:
    - Every numeric figure maps 1-to-1 to a committed `TenzzaDB` artifact or live hardware verification commit (`status == "measured"`), summarized in the schema-checked manifest below:
@@ -117,14 +117,19 @@ TenzzaLab/tenzzadb-website/
     {
       "id": "rtx4090-v2-push-pipeline-100m",
       "platform": "NVIDIA RTX 4090 24 GB (v2 Push-Based Pipeline)",
-      "workload": "ClickBench 43Q 100M + Random 30Q + Poison Fuzzer",
+      "workload": "ClickBench 43Q 100M + Poison Fuzzer + Anti-Hack",
       "status": "measured",
-      "clickbench_43q_ms": 245.9,
-      "random_30q_vs_32t_clickhouse_x": 8.75,
-      "poison_fuzzer": "54/54 PASS (DS=0 & DS=1)",
+      "clickbench_43q_server_5xmin_ms": 250.39,
+      "clickbench_43q_python_5xmin_ms": 256.54,
+      "clickbench_43q_best_sum_ms_f88fb7d": 257.33,
+      "poison_fuzzer_cuda": "54/54 PASS (DS=0 & DS=1, git:eb4e125)",
       "ctest": "11/11 PASS",
       "anti_hack": "TENZZA_DISABLE_SPECIALIZATIONS=1 verified",
-      "artifact_path": "git:arch/tenzza-v2-clean-cut"
+      "artifact_path": "git:aa38b26",
+      "secondary_sources": [
+        "git:f88fb7d",
+        "git:eb4e125"
+      ]
     },
     {
       "id": "rtx4090-random-30q-concurrent",
@@ -133,8 +138,10 @@ TenzzaLab/tenzzadb-website/
       "status": "measured",
       "tenzza_wall_s": 31.054,
       "clickhouse_wall_s": 49.379,
+      "wall_speedup_x": 1.59,
       "random_gm_speedup_x": 2.37,
       "widening_ratio": 1.75,
+      "wins": "23/30",
       "verdict": "Production PASS (<= 2.0x)",
       "artifact_path": "benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json"
     },
@@ -159,17 +166,19 @@ TenzzaLab/tenzzadb-website/
     {
       "id": "apple-m5-metal4-live",
       "platform": "Apple Silicon M5 (macOS arm64, Metal 4 UMA)",
-      "workload": "Poison Fuzzer + ClickBench 10M + TPC-H SF10 + Random 30Q @ 10M",
+      "workload": "CTest + Metal Shader Validation + ClickBench 10M + TPC-H SF10 + Random 30Q @ 10M",
       "status": "measured",
-      "poison_fuzzer": "54/54 PASS (MTL_SHADER_VALIDATION=1, 0 faults)",
+      "metal_shader_validation": "MTL_SHADER_VALIDATION=1 3/3 new M5 regression tests PASS (0 faults)",
       "ctest": "11/11 PASS",
       "c_abi_exports": 184,
+      "build_warnings": "0 (-Werror)",
       "clickbench_10m_total_speedup_x": 4.74,
       "clickbench_10m_pure_gm_speedup_x": 2.05,
+      "clickbench_10m_cb_q14_ms": 13.56,
       "tpch_sf10_total_speedup_x": 2.06,
       "tpch_sf10_pure_gm_speedup_x": 2.42,
-      "tpch_sf10_q21_ms": 85.5,
-      "random_30q_10m": "30/30 PASS (1.44x Total / 2.06x Pure GM)",
+      "tpch_sf10_q21_ms_range": "85.5-101.6",
+      "random_30q_10m": "30/30 PASS (1.44x Total / 2.06x Pure GM, R02 DS=0 & DS=1)",
       "artifact_path": "git:2d686d6"
     },
     {
