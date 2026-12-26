@@ -50,59 +50,85 @@ inline bool ValidateSupportedTypesAndCollation(const vector<LogicalType> &types,
     return true;
 }
 
-inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::string *rew,
-                                             const std::string &opts) {
+inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::string *rew, const std::string &opts) {
     if (pat.size() > 255u || (rew != nullptr && rew->size() > 255u)) return false;
     bool lit_mode = false;
     for (size_t i = 0u; i < opts.size(); ++i) {
-        const char ch = opts[i];
-        if (ch == 'l') lit_mode = true;
-        if ((ch == 'g' && rew == nullptr) || !std::strchr("icspmgl", ch)) return false;
+        if (opts[i] == 'l') lit_mode = true;
+        if ((opts[i] == 'g' && rew == nullptr) || !std::strchr("icspmgl", opts[i])) return false;
     }
     if (lit_mode) return pat.size() <= 120u;
-    // Conservatively bound UniRegexProg (kUniMaxInst=128, kUniMaxClasses=16, kUniMaxCaptures=10).
-    uint32_t est = 3u, grps = 1u, clss = 0u, last = 1u; std::vector<uint32_t> gs;
+    // Conservatively bound UniRegexProg (128 insts, 16 classes, 32 ranges/class, 10 captures, 32 outs).
+    auto hx = [](char h) -> int { return (h >= '0' && h <= '9') ? (h - '0') : ((h >= 'a' && h <= 'f') ? (h - 'a' + 10) : ((h >= 'A' && h <= 'F') ? (h - 'A' + 10) : -1)); };
+    auto dec = [&](size_t &p) -> uint32_t {
+        unsigned char b = static_cast<unsigned char>(pat[p++]);
+        uint32_t cp = (b < 0x80u) ? b : ((b >= 0xF0u) ? (b & 7u) : ((b >= 0xE0u) ? (b & 15u) : (b & 31u)));
+        if (b >= 0x80u) while (p < pat.size() && (static_cast<unsigned char>(pat[p]) & 0xC0u) == 0x80u) cp = (cp << 6) | (static_cast<unsigned char>(pat[p++]) & 0x3Fu);
+        return cp;
+    };
+    uint32_t est = 3u, grps = 1u, clss = 0u, outs = 1u, last = 1u; std::vector<uint32_t> gs;
     for (size_t i = 0u; i < pat.size(); ++i) {
         if ((static_cast<unsigned char>(pat[i]) & 0xC0u) == 0x80u) continue;
         const char c = pat[i];
         if (c == '\\') {
-            if (i + 1u >= pat.size()) return false;
-            const char nx = pat[++i];
+            if (++i >= pat.size()) return false;
+            const char nx = pat[i];
             if ((nx >= '1' && nx <= '9') || nx == 'p' || nx == 'P') return false;
+            if (nx == 'x') { if (i + 2u >= pat.size() || hx(pat[i + 1u]) < 0 || hx(pat[i + 2u]) < 0) return false; i += 2u; }
             if (std::strchr("dDwWsS", nx)) ++clss;
             ++est; last = 1u;
         } else if (c == '[') {
-            ++clss; ++i;
+            ++clss; ++i; uint32_t rngs = 0u; bool first = true, cl = false;
             if (i < pat.size() && pat[i] == '^') ++i;
-            if (i < pat.size() && pat[i] == ']') ++i;
-            bool cl = false;
+            auto cc_cp = [&](bool &is_cls, bool allow_cls, uint32_t &cp) -> bool {
+                is_cls = false; if (i >= pat.size()) return false;
+                if (pat[i] != '\\') { cp = dec(i); return true; }
+                if (++i >= pat.size()) return false;
+                const char nx = pat[i++];
+                if ((nx >= '1' && nx <= '9') || std::strchr("pPAzbB", nx)) return false;
+                if (std::strchr("dDwWsS", nx)) { is_cls = true; return allow_cls; }
+                if (nx == 'x') { if (i + 2u > pat.size() || hx(pat[i]) < 0 || hx(pat[i + 1u]) < 0) return false; cp = static_cast<uint32_t>((hx(pat[i]) << 4) | hx(pat[i + 1u])); i += 2u; return true; }
+                cp = (nx == 'n') ? '\n' : (nx == 'r') ? '\r' : (nx == 't') ? '\t' : (nx == 'f') ? '\f' : (nx == 'v') ? '\v' : (--i, dec(i));
+                return true;
+            };
             while (i < pat.size()) {
-                if (pat[i] == '\\' && i + 1u < pat.size()) { i += 2u; continue; }
-                if (pat[i] == ']') { cl = true; break; }
-                ++i;
+                if (pat[i] == ']' && !first) { cl = true; break; }
+                first = false;
+                if (pat[i] == '[' && i + 1u < pat.size() && pat[i + 1u] == ':') {
+                    const size_t e = pat.find(":]", i + 2u); if (e == std::string::npos) return false;
+                    const std::string nm = pat.substr(i + 2u, e - (i + 2u));
+                    if (nm == "lower" || nm == "upper") rngs += 1u; else if (nm == "alpha") rngs += 2u;
+                    else if (nm == "alnum" || nm == "xdigit") rngs += 3u;
+                    else if (nm != "digit" && nm != "space" && nm != "word") return false;
+                    i = e + 2u;
+                } else {
+                    bool is_cls = false, is_cls2 = false; uint32_t cp1 = 0u, cp2 = 0u;
+                    if (!cc_cp(is_cls, true, cp1)) return false;
+                    if (!is_cls) {
+                        if (i + 1u < pat.size() && pat[i] == '-' && pat[i + 1u] != ']') { ++i; if (!cc_cp(is_cls2, false, cp2) || cp1 > cp2) return false; }
+                        ++rngs;
+                    }
+                }
+                if (rngs > 32u) return false;
             }
             if (!cl) return false;
             ++est; last = 1u;
         } else if (c == '(') {
-            if (i + 1u < pat.size() && pat[i + 1u] == '?') {
-                if (i + 2u >= pat.size() || pat[i + 2u] != ':') return false;
-                gs.push_back(est); i += 2u;
-            } else { if (++grps > 10u) return false; gs.push_back(est); est += 2u; }
-        } else if (c == ')') {
-            if (gs.empty()) return false;
-            last = std::max<uint32_t>(1u, est - gs.back()); gs.pop_back();
-        } else if (c == '|') { est += 4u; last = 1u; }
-        else if (c == '*' || c == '+' || c == '?') { est += 2u; }
+            if (i + 1u < pat.size() && pat[i + 1u] == '?') { if (i + 2u >= pat.size() || pat[i + 2u] != ':') return false; gs.push_back(est); i += 2u; }
+            else { if (++grps > 10u) return false; gs.push_back(est); est += 2u; }
+        } else if (c == ')') { if (gs.empty()) return false; last = std::max<uint32_t>(1u, est - gs.back()); gs.pop_back(); }
+        else if (c == '|') { est += 2u; ++outs; last = 1u; }
+        else if (c == '*' || c == '+' || c == '?') { est += 2u; if (c == '?') ++outs; }
         else if (c == '{') {
             size_t j = i + 1u; uint32_t m = 0u, n = 0u; bool hm = false, hc = false, hn = false;
             while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') { hm = true; m = std::min<uint32_t>(200u, m * 10u + static_cast<uint32_t>(pat[j++] - '0')); }
             if (j < pat.size() && pat[j] == ',') { hc = true; ++j; while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') { hn = true; n = std::min<uint32_t>(200u, n * 10u + static_cast<uint32_t>(pat[j++] - '0')); } }
-            if (j < pat.size() && pat[j] == '}' && hm) { if (m > 16u || n > 16u || (hn && n < m)) return false; est += (hn ? n : (hc ? m + 1u : m)) * (last + 1u) + 2u; i = j; }
+            if (j < pat.size() && pat[j] == '}' && hm) { if (m > 16u || n > 16u || (hn && n < m)) return false; if (hn && n > m) ++outs; est += (hn ? n : (hc ? m + 1u : m)) * (last + 1u) + 2u; i = j; }
             else { ++est; last = 1u; }
         } else { ++est; last = 1u; }
-        if (est > 120u || clss > 16u) return false;
+        if (est > 120u || clss > 16u || outs > 32u) return false;
     }
-    return gs.empty() && est <= 120u && clss <= 16u;
+    return gs.empty() && est <= 120u && clss <= 16u && outs <= 32u;
 }
 
 inline bool ValidateSimilarToPatternLocal(const std::string &sim_pat, std::string &fail_reason) {
@@ -309,73 +335,39 @@ inline bool ValidateExprDetailsRecursive(const Expression &expr, std::string &fa
             if (!pc.value.IsNull() && !ValidateSimilarToPatternLocal(StringValue::Get(pc.value), fail_reason)) return false;
         }
         if (lname == "date_trunc" || lname == "datetrunc") {
-            if (!ValidateDateTruncForExec(fn, fail_reason)) {
-                return false;
-            }
+            if (!ValidateDateTruncForExec(fn, fail_reason)) return false;
         } else if (lname == "regexp_replace") {
             bool supported = false;
-            if ((fn.children.size() == 3 || fn.children.size() == 4) && fn.children[0] &&
-                fn.children[1] && fn.children[2] &&
-                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-                fn.return_type.id() == LogicalTypeId::VARCHAR &&
-                StringType::GetCollation(fn.children[0]->return_type).empty() &&
-                StringType::GetCollation(fn.return_type).empty() &&
-                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-                fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
+            if ((fn.children.size() == 3 || fn.children.size() == 4) && fn.children[0] && fn.children[1] && fn.children[2] &&
+                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR && fn.return_type.id() == LogicalTypeId::VARCHAR &&
+                StringType::GetCollation(fn.children[0]->return_type).empty() && StringType::GetCollation(fn.return_type).empty() &&
+                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
                 const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
                 const auto &rc = fn.children[2]->Cast<BoundConstantExpression>();
-                bool opts_ok = true;
-                bool opts_null = false;
-                std::string opts_str;
+                bool opts_ok = true, opts_null = false; std::string opts_str;
                 if (fn.children.size() == 4) {
-                    if (!fn.children[3] ||
-                        fn.children[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-                        fn.children[3]->return_type.id() != LogicalTypeId::VARCHAR) {
-                        opts_ok = false;
-                    } else {
-                        const auto &oc = fn.children[3]->Cast<BoundConstantExpression>();
-                        opts_null = oc.value.IsNull();
-                        if (!opts_null) {
-                            opts_str = StringValue::Get(oc.value);
-                        }
-                    }
+                    if (!fn.children[3] || fn.children[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                        fn.children[3]->return_type.id() != LogicalTypeId::VARCHAR) opts_ok = false;
+                    else { const auto &oc = fn.children[3]->Cast<BoundConstantExpression>(); opts_null = oc.value.IsNull(); if (!opts_null) opts_str = StringValue::Get(oc.value); }
                 }
                 if (opts_ok) {
-                    if (pc.value.IsNull() || rc.value.IsNull() || opts_null) {
-                        supported = true;
-                    } else {
-                        const std::string pat_s = StringValue::Get(pc.value);
-                        const std::string rew_s = StringValue::Get(rc.value);
-                        std::string dummy_err;
-                        if ((pat_s.size() <= 120u &&
-                             ValidateRegexNfaWithEngine(pat_s, &rew_s, opts_str,
-                                                        TENZZA_REGEX_NFA_REPLACE, 0)) ||
+                    if (pc.value.IsNull() || rc.value.IsNull() || opts_null) supported = true;
+                    else {
+                        const std::string pat_s = StringValue::Get(pc.value), rew_s = StringValue::Get(rc.value); std::string dummy_err;
+                        if ((pat_s.size() <= 120u && ValidateRegexNfaWithEngine(pat_s, &rew_s, opts_str, TENZZA_REGEX_NFA_REPLACE, 0)) ||
                             ValidateGeneralRegexpReplace(pat_s, rew_s, opts_str, dummy_err) ||
-                            CanValidateUniRegexFallbackLocal(pat_s, &rew_s, opts_str)) {
-                            supported = true;
-                        } else if (fn.children.size() == 3) {
-                            TenzzaDelimitedCaptureSpec cap_spec;
-                            supported = ParseAnchoredDelimitedCapture(pat_s, rew_s, cap_spec);
-                        }
+                            CanValidateUniRegexFallbackLocal(pat_s, &rew_s, opts_str)) supported = true;
+                        else if (fn.children.size() == 3) { TenzzaDelimitedCaptureSpec cap_spec; supported = ParseAnchoredDelimitedCapture(pat_s, rew_s, cap_spec); }
                     }
                 }
             }
             supported = supported || CanEvalLiteralRegexpReplace(fn);
-            if (!supported) {
-                fail_reason =
-                    "UNSUPPORTED_REGEXP_REPLACE: pattern or replacement is outside GPU NFA regex grammar";
-                return false;
-            }
+            if (!supported) { fail_reason = "UNSUPPORTED_REGEXP_REPLACE: pattern or replacement is outside GPU NFA regex grammar"; return false; }
         }
     }
     bool ok = true;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        if (ok && !ValidateExprDetailsRecursive(child, fail_reason)) {
-            ok = false;
-        }
-    });
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { if (ok && !ValidateExprDetailsRecursive(child, fail_reason)) ok = false; });
     return ok;
 }
 
