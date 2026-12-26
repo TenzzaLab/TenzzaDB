@@ -108,6 +108,17 @@ bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xf, bool &ne
     bool child_un = false;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &ch) { if (AnalyzeVarcharTransformShape(ch, any_xf, needs_pro, in_opt, force_t1)) child_un = true; });
     const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_FUNCTION && ExprRefsAnyCol(expr)) {
+        const auto &bf = expr.Cast<BoundFunctionExpression>();
+        const std::string ln = CanonicalFuncName(bf);
+        if (ln == "string_split" || ln == "str_split" || ln == "string_to_array" ||
+            ln == "regexp_extract_all" || ln == "string_split_regex" || ln == "str_split_regex" || ln == "parse_path") {
+            any_xf = needs_pro = true; return true;
+        }
+        size_t vc = 0u;
+        for (size_t i = 0u; i < bf.children.size(); ++i) if (bf.children[i] && ExprRefsAnyVarcharCol(*bf.children[i])) ++vc;
+        if (vc >= 2u) { any_xf = needs_pro = true; return true; }
+    }
     if (expr.return_type.id() != LogicalTypeId::VARCHAR || (cls != ExpressionClass::BOUND_FUNCTION && cls != ExpressionClass::BOUND_CAST && cls != ExpressionClass::BOUND_CASE && cls != ExpressionClass::BOUND_OPERATOR) || !ExprRefsAnyCol(expr)) return false;
     any_xf = true; bool shrink = false, concat = false;
     if (cls == ExpressionClass::BOUND_FUNCTION) {
@@ -389,10 +400,82 @@ bool AnalyzeDecomposableAggs(const ExecNode &an, std::vector<ChunkAggSpecInfo> &
     return true;
 }
 
+double DivI128ByU64ToDoubleExact(TenzzaI128 s, uint64_t cnt) {
+    if (cnt == 0ULL || (s.lo == 0ULL && s.hi == 0LL)) return 0.0;
+    const bool neg = (s.hi < 0LL);
+    uint64_t lo = s.lo, hi = static_cast<uint64_t>(s.hi);
+    if (neg) { lo = 0ULL - lo; hi = ~hi + ((lo == 0ULL) ? 1ULL : 0ULL); }
+    auto clz64 = [](uint64_t x) -> int {
+#if defined(__GNUC__) || defined(__clang__)
+        return __builtin_clzll(x);
+#else
+        int n = 0; for (int b = 63; b >= 0; --b) { if ((x >> b) & 1ULL) break; ++n; } return n;
+#endif
+    };
+    const int n_msb = hi ? (127 - clz64(hi)) : (63 - clz64(lo));
+    uint64_t m64 = lo; int shift_sum = 0;
+    if (n_msb >= 64) {
+        const uint32_t drop = static_cast<uint32_t>(n_msb - 63); shift_sum = static_cast<int>(drop);
+        uint64_t q = (drop == 64u) ? hi : ((hi << (64u - drop)) | (lo >> drop));
+        const uint64_t half = (lo >> (drop - 1u)) & 1ULL;
+        const bool sticky = (drop == 64u) ? ((lo & 0x7FFFFFFFFFFFFFFFULL) != 0ULL) : (drop > 1u && ((lo & ((1ULL << (drop - 1u)) - 1ULL)) != 0ULL));
+        if (half && (sticky || (q & 1ULL))) { ++q; if (!q) { q = 1ULL << 63u; ++shift_sum; } }
+        m64 = q;
+    }
+    const int m_msb = 63 - clz64(m64), d_msb = 63 - clz64(cnt);
+    const uint64_t m_norm = m64 << static_cast<uint32_t>(63 - m_msb), d_norm = cnt << static_cast<uint32_t>(63 - d_msb);
+    int exp_q = (m_msb + shift_sum) - d_msb;
+    uint64_t num_hi = (m_norm >= d_norm) ? (m_norm >> 1u) : m_norm, num_lo = (m_norm >= d_norm) ? (m_norm << 63u) : 0ULL;
+    if (m_norm < d_norm) --exp_q;
+    uint64_t rem = num_hi, q64 = 0ULL;
+    for (int i = 63; i >= 0; --i) {
+        const uint64_t top = rem >> 63u; rem = (rem << 1u) | ((num_lo >> static_cast<uint32_t>(i)) & 1ULL);
+        if (top || rem >= d_norm) { rem -= d_norm; q64 |= (1ULL << static_cast<uint32_t>(i)); }
+    }
+    const uint64_t rhs = d_norm - rem;
+    if (rem > rhs || (rem == rhs && (q64 & 1ULL))) { ++q64; if (!q64) { q64 = 1ULL << 63u; ++exp_q; } }
+    uint64_t sig53 = q64 >> 11u; const uint64_t rem11 = q64 & 0x7FFULL;
+    if (rem11 > 0x400ULL || (rem11 == 0x400ULL && (sig53 & 1ULL))) { ++sig53; if (sig53 >= (1ULL << 53u)) { sig53 >>= 1u; ++exp_q; } }
+    const int biased = exp_q + 1023; const uint64_t sign_bits = neg ? (1ULL << 63u) : 0ULL;
+    uint64_t bits = 0ULL;
+    if (biased >= 2047) bits = sign_bits | 0x7FF0000000000000ULL;
+    else if (biased <= 0) { const int rs = 1 - biased; bits = (rs >= 54) ? sign_bits : (sign_bits | (sig53 >> static_cast<uint32_t>(rs))); }
+    else bits = sign_bits | (static_cast<uint64_t>(biased) << 52u) | (sig53 & 0x000FFFFFFFFFFFFFULL);
+    double out = 0.0; std::memcpy(&out, &bits, sizeof(double)); return out;
+}
+
 DeviceColumn ComputeSafeAvgDivisionOnGpu(ExecRuntimeState &state, const DeviceColumn &sum_col, const DeviceColumn &cnt) {
     DeviceColumn sf64 = (sum_col.dtype == TENZZA_DTYPE_F64 && sum_col.logical_type == LogicalType::DOUBLE)
                             ? ShareColumn(sum_col) : CastColumnOnGpu(state, sum_col, LogicalType::DOUBLE);
     DeviceColumn cf64 = CastColumnOnGpu(state, cnt, LogicalType::DOUBLE);
+    if (sum_col.dtype == TENZZA_DTYPE_I128 && sum_col.row_count > 0ULL) {
+        // Check on GPU in <0.1ms if any sum or count exceeds exact 52-bit double range; only then use exact 128-bit division.
+        gpu_micro::GpuProg chk; const uint8_t rs = chk.In(sf64), rc = chk.In(cf64), lim = chk.F64(4503599627370496.0);
+        const uint8_t b0 = chk.Bin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, rs, lim, TENZZA_DTYPE_BOOL),
+                      b1 = chk.Bin(TENZZA_EOP_LESS_THAN_OR_EQUAL, rs, chk.F64(-4503599627370496.0), TENZZA_DTYPE_BOOL),
+                      b2 = chk.Bin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, rc, lim, TENZZA_DTYPE_BOOL);
+        DeviceColumn big = chk.Run(state, chk.Bin(TENZZA_EOP_OR, chk.Bin(TENZZA_EOP_OR, b0, b1, TENZZA_DTYPE_BOOL), b2, TENZZA_DTYPE_BOOL), TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+        uint64_t big_cnt = 1ULL;
+        if (!ops_detail::TryCountBoolTrueOnGpu(state, big, big_cnt) || big_cnt > 0ULL) {
+            DeviceColumn sf = ShareColumn(sum_col), cf = (cnt.dtype == TENZZA_DTYPE_U64) ? ShareColumn(cnt) : CastColumnOnGpu(state, cnt, LogicalType::UBIGINT);
+            gpu_micro::EnsureFlatIfRef(sf, state.device_id); gpu_micro::EnsureFlatIfRef(cf, state.device_id);
+            const uint64_t n = sf.row_count, nwords = BitmaskWordCount(n);
+            std::vector<TenzzaI128> hsum(n); std::vector<uint64_t> hcnt(n), hv;
+            sf.data.CopyToHost(hsum.data(), n * sizeof(TenzzaI128)); cf.data.CopyToHost(hcnt.data(), n * sizeof(uint64_t));
+            const bool sn = sf.has_nulls && !sf.valid_bits.Empty();
+            if (sn) { hv.resize(nwords, 0ULL); sf.valid_bits.CopyToHost(hv.data(), nwords * sizeof(uint64_t)); }
+            std::vector<double> hout(n, 0.0); std::vector<uint64_t> ov(nwords, 0ULL); bool any_null = false;
+            for (uint64_t i = 0ULL; i < n; ++i) {
+                const bool sv = !sn || (((hv[i >> 6u] >> (i & 63u)) & 1ULL) != 0ULL);
+                if (sv && hcnt[i] > 0ULL) { hout[i] = DivI128ByU64ToDoubleExact(hsum[i], hcnt[i]); ov[i >> 6u] |= (1ULL << (i & 63u)); }
+                else any_null = true;
+            }
+            DeviceColumn dst = AllocateDeviceColumn(LogicalType::DOUBLE, TENZZA_DTYPE_F64, n, 0ULL, any_null, state.device_id);
+            dst.data.CopyFromHost(hout.data(), n * sizeof(double));
+            if (any_null) dst.valid_bits.CopyFromHost(ov.data(), nwords * sizeof(uint64_t));
+            dst.row_count = n; dst.has_nulls = any_null; return dst;
+        }
+    }
     gpu_micro::GpuProg p; const uint8_t rs = p.In(sf64), rc = p.In(cf64), gt = p.Bin(TENZZA_EOP_GREATER_THAN, rc, p.F64(0.0), TENZZA_DTYPE_BOOL);
     return p.Run(state, p.Bin(TENZZA_EOP_DIVIDE, rs, p.Sel(gt, rc, p.F64(1.0), TENZZA_DTYPE_F64), TENZZA_DTYPE_F64), TENZZA_DTYPE_F64, LogicalType::DOUBLE);
 }
@@ -1117,9 +1200,16 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
     if (!cur || cur->kind != ExecNodeKind::AGGREGATE || cur->groups.empty() || cur->groups.size() > 32u || cur->children.size() != 1u || !cur->children[0]) return false;
     const ExecNode &an = *cur; std::vector<ChunkAggSpecInfo> infos; if (!AnalyzeDecomposableAggs(an, infos)) return false;
     const ExecNode *bch = CollectLinearProjChain(an.children[0].get(), bprojs); if (!bch) return false;
-    bool hvgk = false;
-    for (size_t k = 0u; k < an.groups.size(); ++k) if (an.groups[k] && (an.groups[k]->return_type.id() == LogicalTypeId::VARCHAR || ExprRefsAnyVarcharCol(*an.groups[k]))) { hvgk = true; break; }
-    if (!IsAggregateEligibleForChunkedVarchar(an, bprojs, false, t1) && !(plan::MemoryBoundedPolicy::ShouldForceVarcharGroupKeyTopNPartition(hr, t2_ok) && hvgk)) return false;
+    bool hvgk = false; uint64_t key_bpr = 0ULL;
+    for (size_t k = 0u; k < an.groups.size(); ++k) {
+        if (!an.groups[k]) continue;
+        if (an.groups[k]->return_type.id() == LogicalTypeId::VARCHAR || ExprRefsAnyVarcharCol(*an.groups[k])) { hvgk = true; key_bpr += 64ULL; }
+        else key_bpr += (an.groups[k]->return_type.id() == LogicalTypeId::HUGEINT || an.groups[k]->return_type.id() == LogicalTypeId::UHUGEINT) ? 16ULL : 8ULL;
+    }
+    const bool tight_fixed = (t1 || (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && hr < plan::MemoryBoundedPolicy::kTightHeadroom6GiB)) &&
+                             (an.groups.size() >= 2u || !an.has_estimated_cardinality || an.estimated_cardinality > 1000000ULL);
+    if (!IsAggregateEligibleForChunkedVarchar(an, bprojs, false, t1) &&
+        !(plan::MemoryBoundedPolicy::ShouldForceVarcharGroupKeyTopNPartition(hr, t2_ok) && hvgk) && !tight_fixed) return false;
     const uint64_t off = (tn.has_offset && tn.offset_val > 0LL) ? static_cast<uint64_t>(tn.offset_val) : 0ULL, lim = static_cast<uint64_t>(tn.limit_val);
     if (!lim) { out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id); return true; }
     if (lim > (1ULL << 20) || off > (1ULL << 20)) return false;
@@ -1129,6 +1219,14 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
     const uint64_t phr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     if (!plan::MemoryBoundedPolicy::ShouldConsiderPartitionedTopNOverAgg(phr, t2_ok)) return false;
     uint32_t np = plan::MemoryBoundedPolicy::ComputeTopNOverAggPartitions(phr, t2_ok);
+    const uint64_t harness = base.row_count * 5ULL;
+    const uint64_t net_hr = (phr != plan::MemoryBoundedPolicy::kHeadroomUnknown && phr > harness + (256ULL << 20)) ? (phr - harness) : (256ULL << 20);
+    const uint64_t bpr = std::max<uint64_t>(160ULL, key_bpr * 2ULL + static_cast<uint64_t>(an.expressions.size()) * 40ULL + 64ULL);
+    const uint64_t safe_sl = std::max<uint64_t>(64ULL << 20, net_hr / 3ULL);
+    const uint32_t raw_np = static_cast<uint32_t>((base.row_count * bpr + safe_sl - 1ULL) / safe_sl);
+    uint32_t scaled_np = (t1 && base.row_count > 32000000ULL && (an.groups.size() >= 2u || key_bpr >= 8ULL)) ? 32u : 4u;
+    while (scaled_np < raw_np && scaled_np < 64u) scaled_np <<= 1u;
+    np = std::max<uint32_t>(np, scaled_np);
     if (phr != plan::MemoryBoundedPolicy::kHeadroomUnknown && phr < (2560ULL << 20)) np = std::max<uint32_t>(np, 32u);
     else if (is_limit) np = std::max<uint32_t>(np, 16u);
 

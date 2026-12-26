@@ -10,6 +10,7 @@
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "tenzza_string_api.h"
@@ -210,6 +211,7 @@ inline bool TryEvalChunkedVarcharFilterToBitmask(ExecRuntimeState &state, const 
         !papi.library_loaded || !papi.elementwise_where) return false;
 
     const uint64_t init_chunk = std::min<uint64_t>(2097152ULL, plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(headroom, input.row_count));
+    ScopedStoreRefPinGuard pin_guard(input, used);
     DeviceBuffer combined_bits(BitmaskWordCount(input.row_count) * sizeof(uint64_t), state.device_id);
     fused_stage_op::StreamChunkedRowsWithOverflowRetry(
         ctx, input.row_count, init_chunk, plan::MemoryBoundedPolicy::kMinChunkRows, 64ULL,

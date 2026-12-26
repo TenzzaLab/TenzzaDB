@@ -10,6 +10,7 @@
 #include "executor/agg_temporal_quantile.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/ops_table_concat_detail.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 
@@ -18,6 +19,7 @@
 #include "abi/primitives_loader.hpp"
 #include "executor/composite_keys.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/column_type.hpp"
 #include "planner/extended_op_classifiers.hpp"
 #include "planner/fragment_pushdown.hpp"
@@ -511,7 +513,8 @@ bool TryExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, De
 
 void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
                                  const std::vector<idx_t> &act_grps, AggExprEvalCache &cache,
-                                 std::vector<DeviceColumn> &out_k_final, std::vector<DeviceColumn> &out_a_final, uint64_t &out_rows) {
+                                 std::vector<DeviceColumn> &out_k_final, std::vector<DeviceColumn> &out_a_final,
+                                 uint64_t &out_rows, int partition_depth = 0) {
     out_k_final.clear(); out_a_final.clear(); out_rows = 0ULL;
     const size_t nk = act_grps.size(), na = node.expressions.size();
     const bool wide_keys = nk > TENZZA_AGG_MAX_KEYS;
@@ -528,6 +531,61 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
     if (input.row_count == 0ULL) { emit_empty(); return; }
     CompactInputIfErrorExpr(state, node, act_grps, input, cache);
     if (input.row_count == 0ULL) { emit_empty(); return; }
+
+    if (partition_depth == 0 && nk > 0u && nk <= 32u && (node.has_extended_aggs || node.has_grouping_sets) &&
+        input.row_count >= 4096ULL && input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && state.forced_variant.empty()) {
+        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        bool any_vk = false, any_va = false, kvalid = (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && papi.library_loaded && papi.select_nonzero);
+        std::vector<const Expression *> kexprs; kexprs.reserve(nk);
+        for (size_t k = 0u; kvalid && k < nk; ++k) {
+            const Expression *ge = node.groups[act_grps[k]].get();
+            if (!ge || ge->IsVolatile() || ge->HasSubquery() || ExprContainsErrorFunction(*ge)) { kvalid = false; break; }
+            CheckNonBinaryCollationOrThrow(*ge); if (ops_detail::ExprTouchesVarcharWin(*ge)) any_vk = true;
+            kexprs.push_back(ge);
+        }
+        for (size_t a = 0u; kvalid && !any_va && a < na; ++a) if (node.expressions[a] && ops_detail::ExprTouchesVarcharWin(*node.expressions[a])) any_va = true;
+        const uint64_t eff_n = (input.has_filter_bitmask && input.has_filter_surviving_count && input.filter_surviving_count <= input.row_count) ? input.filter_surviving_count : input.row_count;
+        const uint64_t est = eff_n * ((any_vk ? 160ULL : 64ULL) + (node.has_extended_aggs ? 48ULL : 0ULL) + (any_va ? 64ULL : 0ULL));
+        if (kvalid && eff_n >= 4096ULL && est > hr / 2ULL) {
+            EnsureCompactedOnGpu(input, state.device_id); cache.Clear();
+            if (!input.row_count) { emit_empty(); return; }
+            const uint32_t np = ops_detail::ComputeWindowPartitionCount(est, hr, input.row_count * 5ULL);
+            std::vector<uint8_t> used(input.columns.size(), 0u);
+            for (idx_t gi : act_grps) ops_detail::CollectWinInputColsLocal(input, *node.groups[gi], used);
+            for (size_t a = 0u; a < na; ++a) if (node.expressions[a]) ops_detail::CollectWinInputColsLocal(input, *node.expressions[a], used);
+            ops_detail::ScopedStoreRefPinGuard pg(input, used); ops_detail::ScopedSuppressDagCseGuard nc(state);
+            DeviceColumn part_u8;
+            if (ops_detail::ComputeChunkedPartitionIdsU8OnGpu(state, input, kexprs, np, part_u8)) {
+                DeviceBuffer d_rids(input.row_count * sizeof(uint32_t), state.device_id);
+                vector<LogicalType> stypes; vector<ColumnBinding> sbinds; stypes.reserve(nk + na); sbinds.reserve(nk + na);
+                for (size_t k = 0u; k < nk; ++k) { const idx_t gi = act_grps[k]; stypes.push_back((gi < node.output_types.size()) ? node.output_types[gi] : node.groups[gi]->return_type); sbinds.push_back(ColumnBinding(0, k)); }
+                for (size_t a = 0u; a < na; ++a) { stypes.push_back((node.groups.size() + a < node.output_types.size()) ? node.output_types[node.groups.size() + a] : node.expressions[a]->return_type); sbinds.push_back(ColumnBinding(0, nk + a)); }
+                std::vector<DeviceTable> pouts; pouts.reserve(np);
+                for (uint32_t p = 0u; p < np; ++p) {
+                    CheckQueryCancelled(state.exec_ctx.client);
+                    const uint64_t pn = ops_detail::SelectPartitionRowIdsReuseOnGpu(state, part_u8, p, input.row_count, d_rids, "PartitionedExtAgg:part_sel");
+                    if (!pn) continue;
+                    DeviceTable sl = ops_detail::GatherPartitionSliceTableOnGpu(input, used, d_rids.As<int32_t>(), pn, state.device_id);
+                    AggExprEvalCache pcache; std::vector<DeviceColumn> pk, pa; uint64_t pr = 0ULL;
+                    ExecuteSingleGroupingSetAgg(state, node, sl, act_grps, pcache, pk, pa, pr, 1); sl = DeviceTable();
+                    if (!pr) continue;
+                    DeviceTable pt; pt.row_count = pr; pt.device_id = state.device_id; pt.bindings = sbinds; pt.columns.reserve(nk + na);
+                    for (auto &c : pk) pt.columns.push_back(std::move(c));
+                    for (auto &c : pa) pt.columns.push_back(std::move(c));
+                    pouts.push_back(std::move(pt));
+                }
+                part_u8 = DeviceColumn(); d_rids.Reset();
+                DeviceTable cat = ConcatDeviceTablesOnGpu(state, pouts, stypes, sbinds); out_rows = cat.row_count;
+                if (out_rows) {
+                    out_k_final.reserve(nk); out_a_final.reserve(na);
+                    for (size_t k = 0u; k < nk; ++k) out_k_final.push_back(std::move(cat.columns[k]));
+                    for (size_t a = 0u; a < na; ++a) out_a_final.push_back(std::move(cat.columns[nk + a]));
+                }
+                return;
+            }
+        }
+    }
 
     const bool synth = (na == 0u);
     DeviceTable work; std::vector<DeviceColumn> orig_keys; std::vector<TenzzaAggKeySpec> kspecs; std::vector<PreparedExtAggItem> items;
@@ -712,10 +770,68 @@ DeviceTable ConcatDeviceTablesOnGpu(ExecRuntimeState &state, std::vector<DeviceT
             if (s.columns[c].logical_type != output_types[c]) s.columns[c] = CastColumnOnGpu(state, s.columns[c], output_types[c]);
         s.bindings = output_bindings; return s;
     }
+    const size_t ncols = output_types.size();
+    uint64_t total_n = 0ULL;
+    for (auto &t : ne) { EnsureHostTableUploadedToGpu(state, t); EnsureCompactedOnGpu(t, state.device_id); total_n += t.row_count; }
+    if (!ncols) {
+        DeviceTable z; z.row_count = total_n; z.device_id = state.device_id; z.bindings = output_bindings; return z;
+    }
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (ne.size() >= 2u && total_n <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) && papi.library_loaded) {
+        DeviceTable out; out.row_count = total_n; out.device_id = state.device_id; out.bindings = output_bindings; out.columns.reserve(ncols);
+        for (size_t c = 0u; c < ncols; ++c) {
+            const DeviceColumn &c0 = ne[0].columns[c];
+            bool all_idx = c0.IsIndexedStoreRef() && !c0.indexed_row_ids.Empty() && !c0.indexed_allow_null_sentinel && c0.logical_type == output_types[c];
+            bool all_fnn = c0.IsFlat() && !c0.IsNativeNested() && c0.dtype != TENZZA_DTYPE_VARCHAR && (!c0.has_nulls || c0.valid_bits.Empty()) && c0.logical_type == output_types[c];
+            bool any_null = c0.has_nulls && !c0.valid_bits.Empty();
+            for (size_t i = 1u; i < ne.size(); ++i) {
+                const DeviceColumn &ci = ne[i].columns[c]; any_null = any_null || (ci.has_nulls && !ci.valid_bits.Empty());
+                if (all_idx && (!ci.IsIndexedStoreRef() || ci.indexed_row_ids.Empty() || ci.indexed_allow_null_sentinel || ci.logical_type != output_types[c] ||
+                    ci.storage_kind != c0.storage_kind || ci.ref_table_hash != c0.ref_table_hash || ci.ref_table_rows != c0.ref_table_rows || ci.ref_col_idx != c0.ref_col_idx)) all_idx = false;
+                if (all_fnn && (!ci.IsFlat() || ci.IsNativeNested() || ci.dtype != c0.dtype || (ci.has_nulls && !ci.valid_bits.Empty()) || ci.logical_type != output_types[c])) all_fnn = false;
+            }
+            if (all_idx) {
+                DeviceColumn dst = MakeStoreRefColumn(c0.logical_type, c0.dtype, c0.storage_kind, c0.ref_table_hash, c0.ref_table_rows, c0.ref_col_idx, c0.has_nulls || any_null, state.device_id);
+                dst.row_count = total_n; dst.indexed_allow_null_sentinel = false; dst.indexed_row_ids.Allocate(total_n * sizeof(int32_t), state.device_id);
+                uint64_t off = 0ULL;
+                for (size_t i = 0u; i < ne.size(); ++i) {
+                    dst.has_nulls = dst.has_nulls || ne[i].columns[c].has_nulls;
+                    CheckPrimStatus(DeviceMemcpyD2D(papi, dst.indexed_row_ids.As<int32_t>() + off, ne[i].columns[c].indexed_row_ids.Data(), ne[i].row_count * sizeof(int32_t), state.device_id), "ConcatDeviceTablesOnGpu:idx_d2d");
+                    off += ne[i].row_count; ne[i].columns[c] = DeviceColumn();
+                }
+                out.columns.push_back(std::move(dst));
+            } else if (all_fnn) {
+                const uint64_t eb = DTypeElementBytes(c0.dtype);
+                DeviceColumn dst = AllocateDeviceColumn(output_types[c], c0.dtype, total_n, 0ULL, false, state.device_id); dst.row_count = total_n; dst.has_nulls = false;
+                uint64_t off = 0ULL;
+                for (size_t i = 0u; i < ne.size(); ++i) {
+                    CheckPrimStatus(DeviceMemcpyD2D(papi, static_cast<uint8_t *>(dst.data.Data()) + off * eb, ne[i].columns[c].data.Data(), ne[i].row_count * eb, state.device_id), "ConcatDeviceTablesOnGpu:flat_d2d");
+                    off += ne[i].row_count; ne[i].columns[c] = DeviceColumn();
+                }
+                out.columns.push_back(std::move(dst));
+            } else {
+                std::vector<DeviceTable> cur; cur.reserve(ne.size());
+                const vector<LogicalType> st(1u, output_types[c]); const vector<ColumnBinding> sb(1u, ColumnBinding(0, 0));
+                for (size_t i = 0u; i < ne.size(); ++i) { DeviceTable t; t.row_count = ne[i].row_count; t.device_id = state.device_id; t.columns.push_back(std::move(ne[i].columns[c])); cur.push_back(std::move(t)); }
+                while (cur.size() > 1u) {
+                    std::vector<DeviceTable> nxt; nxt.reserve((cur.size() + 1u) / 2u);
+                    for (size_t i = 0u; i < cur.size(); i += 2u) {
+                        if (i + 1u < cur.size()) { nxt.push_back(agg_ext_concat_detail::ConcatTwoTablesOnGpu(state, cur[i], cur[i + 1u], st, sb)); cur[i] = DeviceTable(); cur[i + 1u] = DeviceTable(); }
+                        else nxt.push_back(std::move(cur[i]));
+                    }
+                    cur = std::move(nxt);
+                }
+                out.columns.push_back(std::move(cur[0].columns[0]));
+            }
+        }
+        return out;
+    }
     while (ne.size() > 1u) {
         std::vector<DeviceTable> nxt; nxt.reserve((ne.size() + 1u) / 2u);
-        for (size_t i = 0u; i < ne.size(); i += 2u)
-            nxt.push_back((i + 1u < ne.size()) ? agg_ext_concat_detail::ConcatTwoTablesOnGpu(state, ne[i], ne[i + 1u], output_types, output_bindings) : std::move(ne[i]));
+        for (size_t i = 0u; i < ne.size(); i += 2u) {
+            if (i + 1u < ne.size()) { nxt.push_back(agg_ext_concat_detail::ConcatTwoTablesOnGpu(state, ne[i], ne[i + 1u], output_types, output_bindings)); ne[i] = DeviceTable(); ne[i + 1u] = DeviceTable(); }
+            else nxt.push_back(std::move(ne[i]));
+        }
         ne = std::move(nxt);
     }
     ne[0].bindings = output_bindings; return std::move(ne[0]);
@@ -748,6 +864,7 @@ bool TryExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state, const Ex
     if (precomputed_input_or_null) input = std::move(*precomputed_input_or_null);
     else if (!TryEvalPeeledProjInput(state, node, input)) input = ExecuteExecNode(state, *node.children[0]);
     EnsureHostTableUploadedToGpu(state, input);
+    ops_detail::ScopedStoreRefPinGuard input_pin_guard(input, nullptr);
 
     const size_t G = node.groups.size(); AggExprEvalCache cache;
     if (!node.has_grouping_sets) {
@@ -808,6 +925,7 @@ bool TryExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state, const Ex
         }
         std::vector<DeviceColumn> sk, sa; uint64_t sr = 0ULL;
         ExecuteSingleGroupingSetAgg(state, node, input, act, cache, sk, sa, sr);
+        if (eff_sets.size() > 1u && input.row_count > 1048576ULL) cache.Clear();
         if (sr > 0ULL) per_set.push_back(BuildGroupingSetOutputTable(state, node, gset, pos, sk, sa, sr));
     }
     out_table = ConcatDeviceTablesOnGpu(state, per_set, node.output_types, node.output_bindings);

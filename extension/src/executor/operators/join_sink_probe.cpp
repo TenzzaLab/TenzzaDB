@@ -15,6 +15,8 @@
 #include "executor/ops_join_residual_rewrite.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_relational_ext.hpp"
+#include "executor/ops_window_partitioned.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -530,6 +532,34 @@ DeviceTable GpuJoinProbeOp::ExecuteJoinOnTables(ExecRuntimeState &state, const E
     const TenzzaJoinKind exec_join_kind = post_filter_non_inner ? TENZZA_JOIN_INNER : join_kind;
     const size_t base_build_cols = has_inline_residual ? pred_build.columns.size() : 0u;
     const size_t base_probe_cols = has_inline_residual ? pred_probe.columns.size() : 0u;
+    ScopedStoreRefPinGuard join_pin_l(lhs_table, nullptr), join_pin_r(rhs_table, nullptr);
+    const bool ind_probe = (join_kind == TENZZA_JOIN_INNER) || (!flipped_sides && (join_kind == TENZZA_JOIN_LEFT || join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI));
+    bool has_non_equi_cond = false;
+    for (size_t k = 0u; !has_non_equi_cond && k < key_count; ++k) {
+        const ExpressionType cmp = node.join_conditions[k].comparison;
+        if (cmp != ExpressionType::COMPARE_EQUAL && cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) has_non_equi_cond = true;
+    }
+    if ((has_inline_residual || post_filter_residual || has_non_equi_cond) && ind_probe && !opts.late_override && !opts.late_mat_opt &&
+        !probe_src.has_filter_bitmask && probe_src.row_count > 16777216ULL && !wide_keys) {
+        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        bool any_pv = false;
+        for (size_t c = 0u; !any_pv && c < (has_inline_residual ? base_probe_cols : probe_src.columns.size()); ++c)
+            if ((has_inline_residual ? pred_probe : probe_src).columns[c].dtype == TENZZA_DTYPE_VARCHAR) any_pv = true;
+        const uint64_t res_bpr = 32ULL + (any_pv ? 64ULL : 24ULL) * std::max<uint64_t>(1ULL, base_probe_cols + key_count);
+        if (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && probe_src.row_count * res_bpr > hr / 3ULL) {
+            const uint64_t raw_cn = (hr / 4ULL) / res_bpr;
+            const uint64_t chunk_n = (raw_cn >= 16777216ULL && hr >= (6ULL << 30)) ? 16777216ULL : ((raw_cn >= 8388608ULL && hr >= (3584ULL << 20)) ? 8388608ULL : 4194304ULL);
+            pred_probe = DeviceTable(); pred_build = DeviceTable(); JoinExecOptions copts = opts; copts.sip_bloom = nullptr;
+            std::vector<DeviceTable> parts;
+            for (uint64_t pos = 0ULL; pos < probe_src.row_count; pos += chunk_n) {
+                CheckQueryCancelled(state.exec_ctx.client);
+                DeviceTable ps = SliceTable(probe_src, pos, std::min<uint64_t>(chunk_n, probe_src.row_count - pos), state.device_id);
+                DeviceTable co = ExecuteJoinOnTables(state, node, swapped ? ShareTable(lhs_table) : std::move(ps), swapped ? std::move(ps) : ShareTable(rhs_table), copts);
+                if (co.row_count) parts.push_back(std::move(co));
+            }
+            return ConcatDeviceTablesOnGpu(state, parts, node.output_types, node.output_bindings);
+        }
+    }
     if (has_inline_residual) {
         const uint64_t count = uint64_t(base_build_cols) + base_probe_cols + 2ULL * key_count;
         if (count > UINT8_MAX) throw NotImplementedException("Join predicate exceeds expression addressing range");

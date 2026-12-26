@@ -13,6 +13,7 @@
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "plan/pipeline_ir.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_program_lowerer.hpp"
@@ -337,7 +338,11 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     const uint64_t eff_probe_rows = EffectiveObservedRows(probe_table); uint64_t total_build_rows = 0ULL;
     for (uint32_t s = 0u; s < S; ++s) total_build_rows += build_tables[s].row_count;
     if (state.forced_variant.empty() && eff_probe_rows > 0ULL && total_build_rows > 0ULL) {
-        const uint64_t vram_budget = (hw_prof.total_vram_bytes > 0ULL) ? (hw_prof.total_vram_bytes / 3ULL) : (2ULL << 30);
+        const uint64_t hw_cap = (hw_prof.total_vram_bytes > 0ULL) ? (hw_prof.total_vram_bytes / 3ULL) : (2ULL << 30);
+        const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        const uint64_t vram_budget = (live_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown)
+                                         ? std::min<uint64_t>(hw_cap, live_hr / 2ULL)
+                                         : hw_cap;
         if (total_build_rows > vram_budget / 40ULL || (!EvaluateStarZeroMatBenefit(hw_prof, eff_probe_rows, total_build_rows, S) &&
              (total_build_rows > 65536ULL || total_build_rows > eff_probe_rows))) { return false; }
     }

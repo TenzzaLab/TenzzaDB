@@ -432,7 +432,11 @@ bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &top
     out_table = ApplyProjectionMapOrRebind(std::move(win_tbl), topn_node.projection_map, topn_node.output_bindings, state.device_id); return true;
 }
 
-bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNode &agg_node) {
+bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNode &topn_node,
+                                          const std::vector<const ExecNode *> &upper_projs,
+                                          const ExecNode *having_filter,
+                                          const std::vector<const ExecNode *> &lower_projs,
+                                          const ExecNode &agg_node) {
     if (!state.forced_variant.empty() || agg_node.children.size() != 1u || !agg_node.children[0]) return false;
     const bool agg_tier1 = agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan);
     bool has_dist = false, touches_v = false, has_vx = false;
@@ -451,6 +455,29 @@ bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNod
     const ExecNode *bc = agg_node.children[0].get();
     for (size_t bd = 0u; bc && bc->kind == ExecNodeKind::PROJECTION && bd < 4u && bc->children.size() == 1u && bc->children[0]; ++bd, bc = bc->children[0].get())
         for (size_t i = 0u; !has_vx && i < bc->expressions.size(); ++i) if (bc->expressions[i] && ExprHasComputedVarcharTransform(*bc->expressions[i], false, agg_tier1)) has_vx = true;
+    if (!has_vx && !agg_tier1 && topn_node.has_limit && topn_node.limit_val > 0LL &&
+        !topn_node.orders.empty() && topn_node.orders[0].expression) {
+        const uint64_t lim = static_cast<uint64_t>(topn_node.limit_val);
+        const uint64_t off = (topn_node.has_offset && topn_node.offset_val > 0LL) ? static_cast<uint64_t>(topn_node.offset_val) : 0ULL;
+        size_t rslot = 0u;
+        if (lim <= 2048ULL && off <= 2048ULL - lim &&
+            ast_analysis::ResolveOrderExprToAggSlot(topn_node.orders[0].expression.get(), upper_projs, having_filter, lower_projs, agg_node, 1, rslot) &&
+            rslot >= agg_node.groups.size() && (rslot - agg_node.groups.size()) < agg_node.expressions.size() &&
+            agg_node.expressions[rslot - agg_node.groups.size()] &&
+            agg_node.expressions[rslot - agg_node.groups.size()]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+            const auto &oa = agg_node.expressions[rslot - agg_node.groups.size()]->Cast<BoundAggregateExpression>();
+            const std::string oc = CanonicalFuncName(oa);
+            const OrderType ot = topn_node.orders[0].type;
+            if (!oa.IsDistinct() && !oa.filter && (oc == "count_star" || oc == "count") &&
+                (ot == OrderType::DESCENDING || (!having_filter && ot == OrderType::ASCENDING))) {
+                return false;
+            }
+            if (oa.IsDistinct() && oc == "count" && !having_filter && ot == OrderType::DESCENDING &&
+                !oa.children.empty() && oa.children[0] && oa.children[0]->return_type.id() != LogicalTypeId::VARCHAR) {
+                return false;
+            }
+        }
+    }
     uint64_t upper_rows = 0ULL;
     const ExecNode *rc = agg_node.children[0].get();
     for (size_t rd = 0u; rc && rd < 8u; ++rd) {
@@ -501,7 +528,7 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
     if (!agg_node || agg_node->kind != ExecNodeKind::AGGREGATE || agg_node->groups.empty() || agg_node->has_extended_aggs ||
         agg_node->has_grouping_sets || agg_node->expressions.empty() || agg_node->expressions.size() > TENZZA_AGG_MAX_AGGS ||
         IsNodeCteCachedTopNAgg(state, *agg_node)) return false;
-    if (ShouldYieldDistinctTopNToPartitioned(state, *agg_node)) return false;
+    if (ShouldYieldDistinctTopNToPartitioned(state, topn_node, upper_projs, having_filter, lower_projs, *agg_node)) return false;
 
     uint64_t having_min_cnt = 0ULL; bool having_subsumed = false; uint32_t having_cs_idx = std::numeric_limits<uint32_t>::max();
     if (having_filter) {

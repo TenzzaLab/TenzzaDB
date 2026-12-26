@@ -12,6 +12,7 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_pruner_helpers.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "tenzza_sort_api.h"
@@ -92,38 +93,82 @@ inline bool ExprTouchesVarcharWin(const Expression &expr) {
     return found;
 }
 
+inline bool IsWinHashFastPartKeys(const BoundWindowExpression &we, const DeviceTable *in_opt) {
+    if (we.partitions.empty()) return true;
+    auto fixed_dt = [](const LogicalType &lt, uint32_t mb) {
+        TenzzaDType dt = TENZZA_DTYPE_I64;
+        return !lt.IsNested() && lt.id() != LogicalTypeId::VARCHAR && lt.id() != LogicalTypeId::BLOB &&
+               TryMapLogicalTypeToBridgeDType(lt, dt) && dt != TENZZA_DTYPE_VARCHAR && dt != TENZZA_DTYPE_I128 && DTypeElementBytes(dt) <= mb;
+    };
+    if (we.partitions.size() == 1u && we.partitions[0]) {
+        if (fixed_dt(we.partitions[0]->return_type, 8u)) return true;
+        if (in_opt && we.partitions[0]->return_type.id() == LogicalTypeId::VARCHAR) {
+            idx_t sl = in_opt->columns.size();
+            const ExpressionClass cls = we.partitions[0]->GetExpressionClass();
+            if (cls == ExpressionClass::BOUND_COLUMN_REF) { if (!in_opt->FindColumnByBinding(we.partitions[0]->Cast<BoundColumnRefExpression>().binding, sl)) sl = in_opt->columns.size(); }
+            else if (cls == ExpressionClass::BOUND_REF) sl = we.partitions[0]->Cast<BoundReferenceExpression>().index;
+            if (sl < in_opt->columns.size()) {
+                const auto &c = in_opt->columns[sl];
+                return (c.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF || c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) &&
+                       (c.IsDirectStoreRef() || c.CanUseIndexedFlexStr());
+            }
+        }
+        return false;
+    }
+    return we.partitions.size() == 2u && we.partitions[0] && we.partitions[1] &&
+           fixed_dt(we.partitions[0]->return_type, 4u) && fixed_dt(we.partitions[1]->return_type, 4u);
+}
+
+inline DeviceTable GatherPartitionSliceTableOnGpu(const DeviceTable &in, const std::vector<uint8_t> &used,
+                                                  const int32_t *d_rids, uint64_t pn, int32_t dev) {
+    DeviceTable sl; sl.row_count = pn; sl.device_id = dev; sl.bindings = in.bindings; sl.columns.reserve(in.columns.size());
+    for (size_t c = 0u; c < in.columns.size(); ++c)
+        sl.columns.push_back(used[c] ? GatherColumn(in.columns[c], d_rids, pn, false, dev)
+                                     : AllocateDeviceColumn(in.columns[c].logical_type, in.columns[c].dtype, 0ULL, 0ULL, false, dev));
+    return sl;
+}
+
 inline uint64_t EstimateWindowScratchBytes(const ExecNode &node, const DeviceTable *input_opt,
                                            const std::vector<uint8_t> *win_needed_or_null,
-                                           uint64_t row_count) {
-    bool any_vkey = false, any_vval = false, any_heavy = false;
-    size_t active_wins = 0u;
+                                           uint64_t row_count, bool is_qualify_top1 = false,
+                                           bool is_tier1 = false) {
+    bool any_vkey = false, any_vval = false, any_heavy = false, any_i128 = false, all_unord_fast = !is_tier1;
+    size_t active_wins = 0u; const BoundWindowExpression *first_we = nullptr;
     for (size_t w = 0u; w < node.expressions.size(); ++w) {
         if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) continue;
         if (!node.expressions[w] || node.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) continue;
-        ++active_wins;
-        const auto &we = node.expressions[w]->Cast<BoundWindowExpression>();
-        for (size_t i = 0u; !any_vkey && i < we.partitions.size(); ++i)
-            if (we.partitions[i] && ExprTouchesVarcharWin(*we.partitions[i])) any_vkey = true;
-        for (size_t i = 0u; !any_vkey && i < we.orders.size(); ++i)
-            if (we.orders[i].expression && ExprTouchesVarcharWin(*we.orders[i].expression)) any_vkey = true;
-        for (size_t i = 0u; !any_vval && i < we.children.size(); ++i)
-            if (we.children[i] && ExprTouchesVarcharWin(*we.children[i])) any_vval = true;
+        ++active_wins; const auto &we = node.expressions[w]->Cast<BoundWindowExpression>(); if (!first_we) first_we = &we;
+        if (we.return_type.id() == LogicalTypeId::HUGEINT || we.return_type.id() == LogicalTypeId::UHUGEINT) any_i128 = true;
+        for (size_t i = 0u; !any_vkey && i < we.partitions.size(); ++i) if (we.partitions[i] && ExprTouchesVarcharWin(*we.partitions[i])) any_vkey = true;
+        for (size_t i = 0u; !any_vkey && i < we.orders.size(); ++i) if (we.orders[i].expression && ExprTouchesVarcharWin(*we.orders[i].expression)) any_vkey = true;
+        for (size_t i = 0u; !any_vval && i < we.children.size(); ++i) if (we.children[i] && ExprTouchesVarcharWin(*we.children[i])) any_vval = true;
         if (we.return_type.id() == LogicalTypeId::VARCHAR) any_vval = true;
-        if (we.distinct || we.exclude_clause != WindowExcludeMode::NO_OTHER || we.ignore_nulls ||
-            we.filter_expr != nullptr || !we.arg_orders.empty() ||
+        if (we.distinct || we.exclude_clause != WindowExcludeMode::NO_OTHER || we.ignore_nulls || we.filter_expr != nullptr || !we.arg_orders.empty() ||
+            we.start == WindowBoundary::EXPR_PRECEDING_ROWS || we.start == WindowBoundary::EXPR_FOLLOWING_ROWS ||
+            we.end == WindowBoundary::EXPR_PRECEDING_ROWS || we.end == WindowBoundary::EXPR_FOLLOWING_ROWS ||
             we.start == WindowBoundary::EXPR_PRECEDING_RANGE || we.start == WindowBoundary::EXPR_FOLLOWING_RANGE ||
             we.end == WindowBoundary::EXPR_PRECEDING_RANGE || we.end == WindowBoundary::EXPR_FOLLOWING_RANGE ||
             we.start == WindowBoundary::EXPR_PRECEDING_GROUPS || we.start == WindowBoundary::EXPR_FOLLOWING_GROUPS ||
-            we.end == WindowBoundary::EXPR_PRECEDING_GROUPS || we.end == WindowBoundary::EXPR_FOLLOWING_GROUPS) {
-            any_heavy = true;
+            we.end == WindowBoundary::EXPR_PRECEDING_GROUPS || we.end == WindowBoundary::EXPR_FOLLOWING_GROUPS) any_heavy = true;
+        if (all_unord_fast) {
+            const bool fp = we.orders.empty() && we.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+                            (we.end == WindowBoundary::UNBOUNDED_FOLLOWING || we.end == WindowBoundary::CURRENT_ROW_RANGE) &&
+                            !we.distinct && !we.ignore_nulls && !we.filter_expr && we.arg_orders.empty() &&
+                            we.exclude_clause == WindowExcludeMode::NO_OTHER && we.GetExpressionType() == ExpressionType::WINDOW_AGGREGATE && we.aggregate;
+            const std::string fn = fp ? CanonicalizeDuckDbFuncName(we.aggregate->name) : std::string();
+            if (!fp || any_vval || !IsWinHashFastPartKeys(we, input_opt) ||
+                !(fn == "count_star" || fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max")) all_unord_fast = false;
         }
     }
-    (void)input_opt;
-    uint64_t bpr = 64ULL;
+    if (!is_tier1 && is_qualify_top1 && active_wins == 1u && first_we && !first_we->distinct && !first_we->filter_expr && IsWinHashFastPartKeys(*first_we, input_opt))
+        return std::min<uint64_t>(any_vkey ? (1024ULL << 20) : (512ULL << 20), row_count * (any_vkey ? 24ULL : 16ULL));
+    if (all_unord_fast && active_wins >= 1u) return std::min<uint64_t>(512ULL << 20, row_count * 16ULL);
+    uint64_t bpr = any_i128 ? 96ULL : 64ULL;
     if (any_vkey) bpr = std::max<uint64_t>(bpr, 160ULL);
     if (any_heavy) bpr = std::max<uint64_t>(bpr, any_vval ? 224ULL : 160ULL);
     if (any_vval) bpr += 64ULL;
-    if (active_wins > 1u) bpr += static_cast<uint64_t>(active_wins - 1u) * 16ULL;
+    if (active_wins > 1u) bpr += static_cast<uint64_t>(active_wins - 1u) * 24ULL;
+    if (node.expressions.size() > active_wins && active_wins >= 1u) bpr += 32ULL;
     return row_count * bpr;
 }
 
@@ -256,12 +301,13 @@ inline uint64_t SelectPartitionRowIdsReuseOnGpu(ExecRuntimeState &state, const D
     state.RecordKernelLaunch(1ULL); return cnt;
 }
 
-inline uint32_t ComputeWindowPartitionCount(uint64_t est_scratch, uint64_t headroom) {
-    const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, headroom / 3ULL);
+inline uint32_t ComputeWindowPartitionCount(uint64_t est_scratch, uint64_t headroom, uint64_t harness_bytes = 0ULL) {
+    const uint64_t net_hr = (headroom > harness_bytes + (256ULL << 20)) ? (headroom - harness_bytes) : (256ULL << 20);
+    const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, net_hr / 3ULL);
     const uint32_t raw = static_cast<uint32_t>((est_scratch + safe_slice - 1ULL) / safe_slice);
     uint32_t p = 4u;
-    while (p < raw && p < 32u) p <<= 1u;
-    return std::min<uint32_t>(p, 32u);
+    while (p < raw && p < 64u) p <<= 1u;
+    return std::min<uint32_t>(p, 64u);
 }
 
 inline void RecordPartitionedWinAqe(ExecRuntimeState &state, const ExecNode &node, const char *from_s, const char *to_s,
@@ -282,14 +328,33 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
     std::vector<const Expression *> part_exprs;
     if (!ExtractSharedPartitionKeyExprs(node, win_needed_or_null, part_exprs)) return false;
 
+    const bool is_t1 = (state.execution_tier == ExecutionTier::Tier1Base) ||
+                       (node.phys_plan.execution_tier == ExecutionTier::Tier1Base);
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    const uint64_t est_scratch = EstimateWindowScratchBytes(node, &input, win_needed_or_null, input.row_count);
-    const bool planner_part = (node.phys_plan.cost_selected && node.phys_plan.window_strategy == WindowStrategy::ScratchPartitioned);
+    const uint64_t est_scratch = EstimateWindowScratchBytes(node, &input, win_needed_or_null, input.row_count, false, is_t1);
+    const bool fast_fits = (headroom != std::numeric_limits<uint64_t>::max() && est_scratch <= (1024ULL << 20) && est_scratch <= headroom);
+    const bool planner_part = !fast_fits && (node.phys_plan.cost_selected && node.phys_plan.window_strategy == WindowStrategy::ScratchPartitioned);
     if (!planner_part && (headroom == std::numeric_limits<uint64_t>::max() || !plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, input.row_count, est_scratch))) return false;
-    const uint32_t num_parts = ComputeWindowPartitionCount(est_scratch, (headroom == std::numeric_limits<uint64_t>::max()) ? (256ULL << 20) : headroom);
 
     const auto &papi = GetPrimitivesApi();
     if (!papi.library_loaded || !papi.select_nonzero) return false;
+    const uint64_t total_n = input.row_count;
+    const size_t n_win = node.expressions.size();
+    std::vector<uint8_t> is_fixed_win(n_win, 0u);
+    uint64_t fixed_win_bpr = 0ULL;
+    for (size_t w = 0u; w < n_win; ++w) {
+        if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) continue;
+        TenzzaDType dt = TENZZA_DTYPE_I64;
+        const LogicalType &rt = node.expressions[w]->return_type;
+        if (!rt.IsNested() && rt.id() != LogicalTypeId::VARCHAR && rt.id() != LogicalTypeId::BLOB &&
+            TryMapLogicalTypeToBridgeDType(rt, dt) && dt != TENZZA_DTYPE_VARCHAR) {
+            is_fixed_win[w] = 1u;
+            fixed_win_bpr += std::max<uint64_t>(8ULL, DTypeElementBytes(dt)) * 2ULL + 1ULL;
+        }
+    }
+    const uint64_t harness_bytes = total_n * (9ULL + fixed_win_bpr);
+    const uint32_t num_parts = ComputeWindowPartitionCount(est_scratch, (headroom == std::numeric_limits<uint64_t>::max()) ? (256ULL << 20) : headroom, harness_bytes);
+
     std::vector<uint8_t> win_used(input.columns.size(), 0u);
     for (size_t w = 0u; w < node.expressions.size(); ++w)
         if (!win_needed_or_null || w >= win_needed_or_null->size() || (*win_needed_or_null)[w])
@@ -300,19 +365,6 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
     DeviceColumn part_u8;
     if (!ComputeChunkedPartitionIdsU8OnGpu(state, input, part_exprs, num_parts, part_u8)) return false;
     RecordPartitionedWinAqe(state, node, "GeneralPartitioned", "ScratchPartitioned", input.row_count, num_parts);
-
-    const uint64_t total_n = input.row_count;
-    const size_t n_win = node.expressions.size();
-    std::vector<uint8_t> is_fixed_win(n_win, 0u);
-    for (size_t w = 0u; w < n_win; ++w) {
-        if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) continue;
-        TenzzaDType dt = TENZZA_DTYPE_I64;
-        const LogicalType &rt = node.expressions[w]->return_type;
-        if (!rt.IsNested() && rt.id() != LogicalTypeId::VARCHAR && rt.id() != LogicalTypeId::BLOB &&
-            TryMapLogicalTypeToBridgeDType(rt, dt) && dt != TENZZA_DTYPE_VARCHAR) {
-            is_fixed_win[w] = 1u;
-        }
-    }
 
     DeviceBuffer d_rids(total_n * sizeof(uint32_t), state.device_id);
     DeviceBuffer d_all_rids(total_n * sizeof(uint32_t), state.device_id);
@@ -326,11 +378,7 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
         CheckQueryCancelled(state.exec_ctx.client);
         const uint64_t part_n = SelectPartitionRowIdsReuseOnGpu(state, part_u8, p, total_n, d_rids, "TryExecutePartitionedWindow:select_nonzero");
         if (part_n == 0ULL) continue;
-        DeviceTable part_in; part_in.row_count = part_n; part_in.device_id = state.device_id; part_in.bindings = input.bindings;
-        part_in.columns.reserve(input.columns.size());
-        for (size_t c = 0u; c < input.columns.size(); ++c)
-            part_in.columns.push_back(win_used[c] ? GatherColumn(input.columns[c], d_rids.As<int32_t>(), part_n, false, state.device_id)
-                                                  : AllocateDeviceColumn(input.columns[c].logical_type, input.columns[c].dtype, 0ULL, 0ULL, false, state.device_id));
+        DeviceTable part_in = GatherPartitionSliceTableOnGpu(input, win_used, d_rids.As<int32_t>(), part_n, state.device_id);
         DeviceTable part_win = exec_slice_fn(part_in, partition_depth + 1);
         part_in = DeviceTable();
 
@@ -438,7 +486,8 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
                                                const std::vector<const ExecNode *> &peeled_projs,
                                                const ExecNode &win_node, ExecWinSliceFn exec_slice_fn,
                                                DeviceTable &out_table, int partition_depth = 0,
-                                               DeviceTable *pre_in_or_null = nullptr) {
+                                               DeviceTable *pre_in_or_null = nullptr,
+                                               bool slice_already_filtered = false) {
     if (partition_depth > 0 || filter_node.expressions.empty() || win_node.children.size() != 1u || !win_node.children[0] || win_node.expressions.empty()) return false;
     for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
         if (!filter_node.expressions[fi] || ExprContainsErrorFunction(*filter_node.expressions[fi])) return false;
@@ -462,9 +511,11 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
     if (base_in.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
 
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    const uint64_t est_scratch = EstimateWindowScratchBytes(win_node, &base_in, nullptr, base_in.row_count);
+    const bool is_t1 = (state.execution_tier == ExecutionTier::Tier1Base) ||
+                       (win_node.phys_plan.execution_tier == ExecutionTier::Tier1Base);
+    const uint64_t est_scratch = EstimateWindowScratchBytes(win_node, &base_in, nullptr, base_in.row_count, false, is_t1);
     const uint32_t num_parts = plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, base_in.row_count, est_scratch)
-                                   ? ComputeWindowPartitionCount(est_scratch, headroom) : 1u;
+                                   ? ComputeWindowPartitionCount(est_scratch, headroom, base_in.row_count * 5ULL) : 1u;
     const auto &papi = GetPrimitivesApi();
     if (!papi.library_loaded || !papi.select_nonzero) return false;
 
@@ -473,7 +524,7 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
     const size_t bc = base_in.columns.size(), nw = win_node.expressions.size(), np = peeled_projs.size();
     std::vector<uint8_t> early_cols(bc, 0u);
     std::vector<std::vector<uint8_t>> proj_filter_need(np);
-    bool can_late_mat = (win_node.output_bindings.size() == bc + nw);
+    bool can_late_mat = !slice_already_filtered && (win_node.output_bindings.size() == bc + nw);
     if (can_late_mat) {
         for (size_t w = 0u; w < nw; ++w)
             CollectBoundWindowAllRefsLocal(base_in, win_node.expressions[w]->Cast<BoundWindowExpression>(), early_cols);
@@ -535,15 +586,8 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
         } else {
             part_n = SelectPartitionRowIdsReuseOnGpu(state, part_u8, p, base_in.row_count, d_rids, "TryExecutePartitionedQualifyFilter:part_select");
             if (part_n == 0ULL) continue;
-            if (can_late_mat) {
-                slice_in.row_count = part_n; slice_in.device_id = state.device_id; slice_in.bindings = base_in.bindings;
-                slice_in.columns.reserve(bc);
-                for (size_t c = 0u; c < bc; ++c)
-                    slice_in.columns.push_back(early_cols[c] ? GatherColumn(base_in.columns[c], d_rids.As<int32_t>(), part_n, false, state.device_id)
-                                                             : AllocateDeviceColumn(base_in.columns[c].logical_type, base_in.columns[c].dtype, 0ULL, 0ULL, false, state.device_id));
-            } else {
-                slice_in = GatherTable(base_in, d_rids.As<int32_t>(), part_n, false, state.device_id);
-            }
+            if (can_late_mat) slice_in = GatherPartitionSliceTableOnGpu(base_in, early_cols, d_rids.As<int32_t>(), part_n, state.device_id);
+            else slice_in = GatherTable(base_in, d_rids.As<int32_t>(), part_n, false, state.device_id);
         }
         DeviceTable win_stage;
         state.active_node_plan = nullptr;
@@ -551,6 +595,10 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
         catch (...) { state.active_node_plan = saved_plan; throw; }
         state.active_node_plan = saved_plan;
         slice_in = DeviceTable();
+        if (slice_already_filtered) {
+            if (win_stage.row_count > 0ULL) surv_parts.push_back(std::move(win_stage));
+            continue;
+        }
 
         DeviceTable eval_stage = can_late_mat ? ShareTable(win_stage) : std::move(win_stage);
         for (size_t pi = np; pi > 0u; --pi) {
