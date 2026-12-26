@@ -1719,3 +1719,250 @@ def test_wave4_five_distribution_no_cliff_matrix(
         print("WAVE4_5DIST_TIMINGS: " + " | ".join(timings))
     finally:
         con.close()
+
+
+def test_sparse_column_chunked_distinct_preserve_pruned(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for GatherTablePreservePruned on sparse chunks (ops_agg_partitioned_distinct & chunked_varchar_ops).
+
+    Uses >4M skewed rows with a WHERE-only filter column and sibling decomposable agg column so
+    GatherCompactTableSubset / EvalProjectedChunkOnGpu leave unreferenced columns as 0-row
+    placeholders before FILTER, non-NULL, and sub-partition gathers in BOTH DS=0 and DS=1.
+    """
+    device = _GPU_DEVICE
+    assert device is not None
+    db_path = tmp_path / "sparse_chunked_distinct.duckdb"
+    init_con = duckdb.connect(str(db_path), config={"threads": "4"})
+    try:
+        init_con.execute(
+            """
+            CREATE TABLE sparse_dist AS
+            SELECT
+                (CASE WHEN i % 100000 = 0 THEN 1 ELSE 0 END)::INTEGER AS grp,
+                (i % 10)::INTEGER AS filt_col,
+                (i % 5)::INTEGER AS flag_col,
+                (i % 17)::BIGINT AS extra_i,
+                (CASE WHEN i % 7 = 0 THEN NULL ELSE 'K_' || (i % 512)::VARCHAR END)::VARCHAR AS s
+            FROM range(0, 4150000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        init_con.close()
+
+    queries = [
+        (
+            "grouped_skewed_distinct_filter_nulls_sparse",
+            """
+            SELECT grp,
+                   COUNT(*)::BIGINT AS cnt,
+                   SUM(extra_i)::BIGINT AS s_extra,
+                   COUNT(DISTINCT lower(s)) FILTER (WHERE flag_col <> 0)::BIGINT AS cd_s
+            FROM sparse_dist
+            WHERE filt_col >= 0
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+        (
+            "ungrouped_chunked_distinct_filter_nulls_sparse",
+            """
+            SELECT COUNT(*)::BIGINT AS cnt,
+                   SUM(extra_i)::BIGINT AS s_extra,
+                   COUNT(DISTINCT lower(s)) FILTER (WHERE flag_col = 1)::BIGINT AS cd_s
+            FROM sparse_dist
+            WHERE filt_col >= 0
+            """,
+        ),
+        (
+            "topn_partitioned_distinct_unmasked_below_proj_sparse",
+            """
+            SELECT UPPER(TRIM(s)) AS s_norm,
+                   COUNT(*)::BIGINT AS cnt,
+                   COUNT(DISTINCT extra_i)::BIGINT AS d_extra
+            FROM sparse_dist
+            GROUP BY s_norm
+            ORDER BY cnt DESC, s_norm ASC
+            LIMIT 10
+            """,
+        ),
+    ]
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected_map = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    for disable_spec in (False, True):
+        _configure_mode_env(monkeypatch, disable_spec)
+        con_gpu = tenzza.connect(
+            str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+        )
+        try:
+            con_gpu.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            for name, sql in queries:
+                actual = con_gpu.execute(sql).fetchall()
+                st = tenzza.status(con_gpu)
+                assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+                assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+        finally:
+            con_gpu.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_equi_plus_non_equi_join_parity_and_null_semantics(
+    tmp_path: Path,
+    disable_spec: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for 1-equi + 1..3 non-equi (<, <=, >, >=, <>) INNER/LEFT/RIGHT/FULL/SEMI/ANTI joins.
+
+    Exercises both forward hash-probe and reverse-probe L2-Bloom SEMI/ANTI (builds >> probes),
+    verifies exact probe-vs-build operand order, NULL-as-UNKNOWN semantics on equi & non-equi keys,
+    and zero Metal Shader Validation / CPU fallback issues in BOTH DS=0 and DS=1.
+    """
+    _configure_mode_env(monkeypatch, disable_spec)
+    device = _GPU_DEVICE
+    assert device is not None
+    db_path = tmp_path / f"equi_nonequi_ds{int(disable_spec)}.duckdb"
+
+    init_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        init_con.execute(
+            """
+            CREATE TABLE j_probe AS
+            SELECT
+                i::INTEGER AS id,
+                (CASE WHEN i % 19 = 0 THEN NULL ELSE (i % 60)::INTEGER END) AS k,
+                (CASE WHEN i % 13 = 0 THEN NULL ELSE ((i % 15) - 7)::INTEGER END) AS v,
+                (CASE WHEN i % 17 = 0 THEN NULL ELSE ((i % 9) * 1.5 - 4.5)::DOUBLE END) AS dv
+            FROM range(0, 400) t(i);
+
+            CREATE TABLE j_build AS
+            SELECT
+                i::INTEGER AS bid,
+                (CASE WHEN i % 23 = 0 THEN NULL ELSE (i % 60)::INTEGER END) AS k,
+                (CASE WHEN i % 11 = 0 THEN NULL ELSE ((i % 15) - 7)::INTEGER END) AS v,
+                (CASE WHEN i % 29 = 0 THEN NULL ELSE ((i % 9) * 1.5 - 4.5)::DOUBLE END) AS dv
+            FROM range(0, 600) t(i);
+
+            -- Large build table (builds > 4 * probes) to trigger reverse-probe L2-Bloom SEMI/ANTI
+            CREATE TABLE j_big_build AS
+            SELECT
+                i::INTEGER AS bid,
+                (CASE WHEN i % 31 = 0 THEN NULL ELSE (i % 60)::INTEGER END) AS k,
+                (CASE WHEN i % 17 = 0 THEN NULL ELSE ((i % 15) - 7)::INTEGER END) AS v
+            FROM range(0, 4000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        init_con.close()
+
+    queries = [
+        (
+            "inner_lt",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v < b.v",
+        ),
+        (
+            "inner_le",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v <= b.v",
+        ),
+        (
+            "inner_gt",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v > b.v",
+        ),
+        (
+            "inner_ge",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v >= b.v",
+        ),
+        (
+            "inner_neq",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v <> b.v",
+        ),
+        (
+            "inner_multi_nonequi_mixed_types",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v < b.v AND p.dv >= b.dv AND p.id <> b.bid",
+        ),
+        (
+            "left_lt_nulls",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COUNT(b.bid)::BIGINT "
+            "FROM j_probe p LEFT JOIN j_build b ON p.k = b.k AND p.v < b.v",
+        ),
+        (
+            "right_gt_nulls",
+            "SELECT COUNT(*)::BIGINT, COUNT(p.id)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p RIGHT JOIN j_build b ON p.k = b.k AND p.v > b.v",
+        ),
+        (
+            "full_neq_nulls",
+            "SELECT COUNT(*)::BIGINT, COUNT(p.id)::BIGINT, COUNT(b.bid)::BIGINT "
+            "FROM j_probe p FULL OUTER JOIN j_build b ON p.k = b.k AND p.v <> b.v",
+        ),
+        (
+            "semi_fwd_lt",
+            "SELECT p.id FROM j_probe p "
+            "WHERE EXISTS (SELECT 1 FROM j_build b WHERE b.k = p.k AND p.v < b.v) ORDER BY p.id",
+        ),
+        (
+            "semi_fwd_gt",
+            "SELECT p.id FROM j_probe p "
+            "WHERE EXISTS (SELECT 1 FROM j_build b WHERE b.k = p.k AND p.v > b.v) ORDER BY p.id",
+        ),
+        (
+            "anti_fwd_neq",
+            "SELECT p.id FROM j_probe p "
+            "WHERE NOT EXISTS (SELECT 1 FROM j_build b WHERE b.k = p.k AND b.v <> p.v) ORDER BY p.id",
+        ),
+        (
+            "semi_rev_bloom_neq_q21_shape",
+            "SELECT p.id FROM j_probe p "
+            "WHERE EXISTS (SELECT 1 FROM j_big_build b WHERE b.k = p.k AND b.v <> p.v) ORDER BY p.id",
+        ),
+        (
+            "anti_rev_bloom_lt_q21_shape",
+            "SELECT p.id FROM j_probe p "
+            "WHERE NOT EXISTS (SELECT 1 FROM j_big_build b WHERE b.k = p.k AND p.v < b.v) ORDER BY p.id",
+        ),
+        (
+            "anti_rev_bloom_gt_nulls",
+            "SELECT p.id FROM j_probe p "
+            "WHERE NOT EXISTS (SELECT 1 FROM j_big_build b WHERE b.k = p.k AND p.v > b.v) ORDER BY p.id",
+        ),
+    ]
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected_map = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    con_gpu = tenzza.connect(
+        str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con_gpu.execute(
+            f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+        )
+        for name, sql in queries:
+            actual = con_gpu.execute(sql).fetchall()
+            st = tenzza.status(con_gpu)
+            assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+            assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+    finally:
+        con_gpu.close()

@@ -816,6 +816,27 @@ inline DeviceTable GatherCompactTableSubset(const DeviceTable &src,
     return out;
 }
 
+inline DeviceTable GatherTablePreservePruned(const DeviceTable &src, const int32_t *d_row_ids,
+                                             uint64_t out_rows, bool allow_null_sentinel,
+                                             int32_t device_id) {
+    DeviceTable dst;
+    dst.row_count = out_rows;
+    dst.device_id = device_id;
+    dst.bindings = src.bindings;
+    dst.columns.reserve(src.columns.size());
+    for (size_t c = 0u; c < src.columns.size(); ++c) {
+        const DeviceColumn &col = src.columns[c];
+        if (src.row_count > 0ULL && col.row_count == 0ULL) {
+            dst.columns.push_back(AllocateDeviceColumn(col.logical_type, col.dtype, 0ULL, 0ULL,
+                                                       false, device_id));
+        } else {
+            dst.columns.push_back(
+                GatherColumn(col, d_row_ids, out_rows, allow_null_sentinel, device_id));
+        }
+    }
+    return dst;
+}
+
 inline DeviceTable MakeEmptyTableFromSchema(const vector<LogicalType> &types,
                                             const vector<ColumnBinding> &bindings,
                                             int32_t device_id) {

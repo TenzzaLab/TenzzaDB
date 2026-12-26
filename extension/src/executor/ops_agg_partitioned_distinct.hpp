@@ -219,19 +219,14 @@ inline bool ComputeChunkedPartitionIdsFilteredOnGpu(
     for (uint64_t pos = 0ULL; pos < active_n; pos += chunk_cap) {
         CheckQueryCancelled(state.exec_ctx.client);
         const uint64_t want = std::min<uint64_t>(chunk_cap, active_n - pos);
-        DeviceTable slice;
-        if (d_active_ptr) {
-            slice = fused_stage_op::GatherCompactTableSubset(base_in, key_used, d_active_ptr + pos, want, false, state.device_id);
-        } else {
-            DeviceTable kv; kv.row_count = base_in.row_count; kv.device_id = state.device_id; kv.bindings = base_in.bindings;
-            kv.columns.reserve(base_in.columns.size());
-            for (size_t c = 0u; c < base_in.columns.size(); ++c) {
-                kv.columns.push_back(key_used[c] ? ShareColumn(base_in.columns[c])
-                                                 : AllocateDeviceColumn(base_in.columns[c].logical_type,
-                                                                        base_in.columns[c].dtype, 0ULL, 0ULL, false, state.device_id));
-            }
-            slice = SliceTable(kv, pos, want, state.device_id);
+        DeviceBuffer d_ar;
+        const int32_t *slice_ids = d_active_ptr ? (d_active_ptr + pos) : nullptr;
+        if (!slice_ids) {
+            d_ar = MakeArangeI32OnGpu(static_cast<int64_t>(pos), want, state.device_id);
+            slice_ids = d_ar.As<int32_t>();
         }
+        DeviceTable slice = fused_stage_op::GatherCompactTableSubset(
+            base_in, key_used, slice_ids, want, false, state.device_id);
         for (size_t bp = below_projs.size(); bp > 0u; --bp) {
             slice = ExecuteKeyOnlyProjectionOnGpu(state, *below_projs[bp - 1u], slice, needed_below[bp - 1u]);
         }
@@ -449,7 +444,7 @@ inline bool TryExecuteSkewedDistinctSliceChunkedOnGpu(
                                                             ch.row_count, fids.As<uint32_t>(), &fcnt, state.device_id), "SkewedDistinctSlice:agg_filter");
                         state.RecordKernelLaunch(1ULL);
                         if (!fcnt) continue;
-                        if (fcnt < ch.row_count) ch = GatherTable(ch, fids.As<int32_t>(), fcnt, false, state.device_id);
+                        if (fcnt < ch.row_count) ch = fused_stage_op::GatherTablePreservePruned(ch, fids.As<int32_t>(), fcnt, false, state.device_id);
                     }
                     DeviceColumn vc = EvaluateExprOnGpu(state, ch, *agg.children[0], ExprLoweringSite::AGG_INPUT);
                     if (vc.IsStoreRef() || vc.IsTransientDict()) EnsureFlatOnGpu(vc, state.device_id);
@@ -461,7 +456,7 @@ inline bool TryExecuteSkewedDistinctSliceChunkedOnGpu(
                         if (!nnc) continue;
                         if (nnc < vc.row_count) {
                             vc = GatherColumn(vc, nn.As<int32_t>(), nnc, false, state.device_id);
-                            ch = GatherTable(ch, nn.As<int32_t>(), nnc, false, state.device_id);
+                            ch = fused_stage_op::GatherTablePreservePruned(ch, nn.As<int32_t>(), nnc, false, state.device_id);
                         }
                     }
                     DeviceColumn mod_u8;
@@ -474,7 +469,7 @@ inline bool TryExecuteSkewedDistinctSliceChunkedOnGpu(
                     if (!scnt) continue;
                     if (scnt < vc.row_count) {
                         vc = GatherColumn(vc, sids.As<int32_t>(), scnt, false, state.device_id);
-                        ch = GatherTable(ch, sids.As<int32_t>(), scnt, false, state.device_id);
+                        ch = fused_stage_op::GatherTablePreservePruned(ch, sids.As<int32_t>(), scnt, false, state.device_id);
                     }
                     DeviceTable kv; kv.row_count = scnt; kv.device_id = state.device_id; kv.bindings = kv_binds;
                     kv.columns.reserve(nk + 1u);
@@ -581,8 +576,12 @@ inline bool TryExecutePartitionedDistinctAggOnInput(
             if (ExprHasComputedVarcharTransform(*agg_node.expressions[a], false, is_t1)) any_vx = true;
             if (ExprTouchesVarcharLocal(*agg_node.expressions[a])) any_v = true;
         }
-        if (!any_vx && !(any_v && hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
-                         hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB)) return false;
+        const bool tight_for_rows =
+            hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
+            hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
+            (eff_rows > 16000000ULL ||
+             (eff_rows <= (std::numeric_limits<uint64_t>::max() / 256ULL) && eff_rows * 256ULL > hr));
+        if (!any_vx && !(any_v && tight_for_rows)) return false;
         std::vector<const ExecNode *> no_projs;
         return TryExecuteChunkedVarcharAggregateOnBase(state, agg_node, no_projs, input, out_table);
     }
@@ -811,11 +810,17 @@ inline bool TryExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, co
     const uint64_t eff_rows = agg_sink_detail::ComputeEffectiveRowCount(state, base_in);
     const uint64_t post_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const uint64_t est_scratch = EstimateGroupedDistinctScratchBytes(agg_node, eff_rows, is_tier1);
+    const bool tight_for_rows =
+        post_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
+        post_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
+        (eff_rows > 16000000ULL ||
+         (eff_rows <= (std::numeric_limits<uint64_t>::max() / 256ULL) && eff_rows * 256ULL > post_hr));
     const bool need_part_for_vx =
         has_any_varchar_xform && eff_rows > 4000000ULL &&
-        (is_tier1 || (post_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
-                      (post_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB ||
-                       eff_rows * 192ULL > post_hr)));
+        (is_tier1 || tight_for_rows ||
+         (post_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
+          eff_rows <= (std::numeric_limits<uint64_t>::max() / 192ULL) &&
+          eff_rows * 192ULL > post_hr));
 
     auto run_projs = [&](const std::vector<const ExecNode *> &ps, DeviceTable st) -> DeviceTable {
         for (size_t i = ps.size(); i > 0u; --i) {

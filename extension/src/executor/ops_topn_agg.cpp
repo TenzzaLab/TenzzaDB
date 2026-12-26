@@ -451,10 +451,26 @@ bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNod
     const ExecNode *bc = agg_node.children[0].get();
     for (size_t bd = 0u; bc && bc->kind == ExecNodeKind::PROJECTION && bd < 4u && bc->children.size() == 1u && bc->children[0]; ++bd, bc = bc->children[0].get())
         for (size_t i = 0u; !has_vx && i < bc->expressions.size(); ++i) if (bc->expressions[i] && ExprHasComputedVarcharTransform(*bc->expressions[i], false, agg_tier1)) has_vx = true;
+    uint64_t upper_rows = 0ULL;
+    const ExecNode *rc = agg_node.children[0].get();
+    for (size_t rd = 0u; rc && rd < 8u; ++rd) {
+        if (rc->has_estimated_cardinality) {
+            upper_rows = std::max<uint64_t>(upper_rows, rc->estimated_cardinality);
+        }
+        if ((rc->kind != ExecNodeKind::PROJECTION && rc->kind != ExecNodeKind::FILTER) ||
+            rc->children.size() != 1u || !rc->children[0]) {
+            break;
+        }
+        rc = rc->children[0].get();
+    }
     const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const bool hr_known = (live_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
-    return (has_vx && (agg_tier1 || (hr_known && live_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB))) ||
-           (touches_v && hr_known && live_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB);
+    const bool tight_for_rows =
+        hr_known && live_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
+        (upper_rows == 0ULL || upper_rows > 16000000ULL ||
+         (upper_rows <= (std::numeric_limits<uint64_t>::max() / 256ULL) &&
+          upper_rows * 256ULL > live_hr));
+    return (has_vx && (agg_tier1 || tight_for_rows)) || (touches_v && tight_for_rows);
 }
 
 } // namespace

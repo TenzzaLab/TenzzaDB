@@ -496,7 +496,7 @@ bool ExecutePureDecomposableChunkedAgg(ExecRuntimeState &state, const ExecNode &
                 DeviceBuffer pids(ch.row_count * sizeof(uint32_t), state.device_id); uint64_t pcnt = 0ULL;
                 if (papi.select_nonzero(pm.data.As<uint8_t>(), nullptr, ch.row_count, pids.As<uint32_t>(), &pcnt, state.device_id) != TENZZA_PRIM_OK) { hab = true; return; }
                 if (!pcnt) return;
-                if (pcnt < ch.row_count) ch = GatherTable(ch, pids.As<int32_t>(), pcnt, false, state.device_id);
+                if (pcnt < ch.row_count) ch = fused_stage_op::GatherTablePreservePruned(ch, pids.As<int32_t>(), pcnt, false, state.device_id);
             }
             DeviceTable pt = ExecuteAggregateNodeOnTable(state, pnode, std::move(ch));
             if (pt.row_count > 0ULL) push_tier(std::move(pt));
@@ -617,7 +617,7 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
                                                 ch.row_count, fids.As<uint32_t>(), &fcnt, state.device_id), "chunked_count_distinct:filter");
             state.RecordKernelLaunch(1ULL);
             if (!fcnt) { val_out = DeviceColumn(); return true; }
-            if (fcnt < ch.row_count) ch = GatherTable(ch, fids.As<int32_t>(), fcnt, false, state.device_id);
+            if (fcnt < ch.row_count) ch = fused_stage_op::GatherTablePreservePruned(ch, fids.As<int32_t>(), fcnt, false, state.device_id);
         }
         if (!ch.row_count) { val_out = DeviceColumn(); return true; }
         DeviceColumn vc = EvaluateExprOnGpu(state, ch, *agg.children[0], ExprLoweringSite::AGG_INPUT);
@@ -965,9 +965,13 @@ bool ShouldProactivelyChunkAggInput(const ExecNode &an, const DeviceTable &in) {
             const auto &ba = an.expressions[a]->Cast<BoundAggregateExpression>();
             if (ba.children[0] && ExprHasComputedVarcharTransform(*ba.children[0], false)) return true;
             const uint64_t hr = QueryLiveArbitratorHeadroomBytes(in.device_id);
-            if (ba.children[0] && ExprRefsVarcharStoreRef(in, *ba.children[0], false) &&
+            const bool tight_for_rows =
                 hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
-                hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB) return true;
+                hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
+                (in.row_count > 16000000ULL ||
+                 (in.row_count <= (std::numeric_limits<uint64_t>::max() / 256ULL) &&
+                  in.row_count * 256ULL > hr));
+            if (ba.children[0] && ExprRefsVarcharStoreRef(in, *ba.children[0], false) && tight_for_rows) return true;
         }
     }
     for (size_t k = 0u; k < an.groups.size(); ++k) {
