@@ -1252,14 +1252,19 @@ int32_t TryComputeDistinctDirectFixed64InlineKey(
         return TENZZA_AGG_ERR_UNSUPPORTED;
     }
 
-    uint64_t max_ht_bytes = 0ULL;
-    const uint64_t total_b = tenzza::runtime::hw::GetGpuDeviceProfile(-1).total_vram_bytes;
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+    const uint64_t total_b = prof.total_vram_bytes;
+    int cur_dev = 0;
+    if (HipFail(hipGetDevice(&cur_dev))) cur_dev = 0;
+    uint64_t eff_free = 0ULL;
+    uint64_t arb_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+    if (eff_free == 0ULL) arb_cap = 0ULL;
+    uint64_t max_ht_bytes = (arb_cap * 3ULL) / 4ULL;
     if (tracker.budget_bytes > 0ULL) {
-        max_ht_bytes = (tracker.budget_bytes > tracker.current_bytes)
-                           ? ((tracker.budget_bytes - tracker.current_bytes) * 3ULL) / 4ULL
-                           : 0ULL;
-    } else {
-        max_ht_bytes = (total_b > 0ULL) ? (total_b / 3ULL) : (2ULL << 30);
+        const uint64_t trk_cap = (tracker.budget_bytes > tracker.current_bytes)
+                                     ? ((tracker.budget_bytes - tracker.current_bytes) * 3ULL) / 4ULL
+                                     : 0ULL;
+        max_ht_bytes = std::min<uint64_t>(max_ht_bytes, trk_cap);
     }
     const uint64_t pool_safe_bytes =
         std::min<uint64_t>(1024ULL << 20, std::max<uint64_t>(256ULL << 20, total_b / 24ULL));
@@ -1612,14 +1617,19 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
             if (total_entries == 0ULL) {
                 return TENZZA_AGG_OK;
             }
-            uint64_t max_ld_bytes = 0ULL;
+            const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+            int cur_dev = 0;
+            if (HipFail(hipGetDevice(&cur_dev))) cur_dev = 0;
+            uint64_t eff_free = 0ULL;
+            uint64_t arb_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+            if (eff_free == 0ULL) arb_cap = 0ULL;
+            uint64_t max_ld_bytes = (arb_cap * 3ULL) / 4ULL;
             if (tracker.budget_bytes > 0ULL) {
-                max_ld_bytes = (tracker.budget_bytes > tracker.current_bytes)
-                                   ? ((tracker.budget_bytes - tracker.current_bytes) * 3ULL) / 4ULL
-                                   : 0ULL;
-            } else {
-                const uint64_t total_b = tenzza::runtime::hw::GetGpuDeviceProfile(-1).total_vram_bytes;
-                max_ld_bytes = (total_b > 0ULL) ? (total_b / 3ULL) : (2ULL << 30);
+                const uint64_t trk_cap =
+                    (tracker.budget_bytes > tracker.current_bytes)
+                        ? ((tracker.budget_bytes - tracker.current_bytes) * 3ULL) / 4ULL
+                        : 0ULL;
+                max_ld_bytes = std::min<uint64_t>(max_ld_bytes, trk_cap);
             }
             const uint64_t max_ld_cap =
                 std::min<uint64_t>(134217728ULL, NextPow2(std::max<uint64_t>(256ULL, total_entries * 4ULL)));
@@ -1779,13 +1789,11 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         // + 1 __popcll finalize without radix partitioning or hash tables.
         if (have_dom && diff <= 255ULL && num_groups <= static_cast<uint64_t>(kInvalidGroupId)) {
             const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
-            size_t free_b = 0u;
-            size_t total_b = 0u;
-            uint64_t scratch_cap =
-                (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-            if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-                scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
-            }
+            int cur_dev = 0;
+            if (HipFail(hipGetDevice(&cur_dev))) cur_dev = 0;
+            uint64_t eff_free = 0ULL;
+            uint64_t scratch_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+            if (eff_free == 0ULL) scratch_cap = 0ULL;
             if (tracker.budget_bytes > 0ULL) {
                 const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
                                          ? (tracker.budget_bytes - tracker.current_bytes)
@@ -1939,13 +1947,17 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
 
         const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
         const uint64_t total_b = prof.total_vram_bytes;
-        uint64_t max_ht_bytes = 0ULL;
+        int cur_dev = 0;
+        if (HipFail(hipGetDevice(&cur_dev))) cur_dev = 0;
+        uint64_t eff_free = 0ULL;
+        uint64_t arb_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+        if (eff_free == 0ULL) arb_cap = 0ULL;
+        uint64_t max_ht_bytes = (arb_cap * 3ULL) / 4ULL;
         if (tracker.budget_bytes > 0ULL) {
-            max_ht_bytes = (tracker.budget_bytes > tracker.current_bytes)
-                               ? ((tracker.budget_bytes - tracker.current_bytes) * 3ULL) / 4ULL
-                               : 0ULL;
-        } else {
-            max_ht_bytes = (total_b > 0ULL) ? (total_b / 3ULL) : (2ULL << 30);
+            const uint64_t trk_cap = (tracker.budget_bytes > tracker.current_bytes)
+                                         ? ((tracker.budget_bytes - tracker.current_bytes) * 3ULL) / 4ULL
+                                         : 0ULL;
+            max_ht_bytes = std::min<uint64_t>(max_ht_bytes, trk_cap);
         }
         const uint64_t pool_safe_bytes =
             std::min<uint64_t>(1024ULL << 20, std::max<uint64_t>(256ULL << 20, total_b / 24ULL));

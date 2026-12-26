@@ -2130,6 +2130,43 @@ def test_outer_join_window_over_vnative_indexed_null_sentinel(
             ORDER BY sort_k
             """,
         ),
+        (
+            "tzdb_left_join_row_number_part_vnative",
+            """
+            SELECT
+                a.id,
+                ROW_NUMBER() OVER (PARTITION BY b.s ORDER BY a.id) AS rn,
+                FIRST_VALUE(b.s) OVER (PARTITION BY b.s ORDER BY a.id) AS fv_bs
+            FROM (SELECT id, rk FROM r_tz WHERE id < 350) a
+            LEFT JOIN r_tz b ON a.rk = b.id
+            ORDER BY a.id
+            """,
+        ),
+        (
+            "tzdb_direct_scan_row_number_part_vnative",
+            """
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY s ORDER BY id) AS rn
+            FROM r_tz
+            ORDER BY id
+            """,
+        ),
+        (
+            "tzdb_direct_scan_first_value_part_fixed_comp",
+            """
+            SELECT id, FIRST_VALUE(s) OVER (PARTITION BY grp ORDER BY id) AS fv
+            FROM r_tz
+            ORDER BY id
+            """,
+        ),
+        (
+            "tzdb_qualify_topk_part_vnative",
+            """
+            SELECT id, s
+            FROM r_tz
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY s ORDER BY id) <= 2
+            ORDER BY id
+            """,
+        ),
     ]
 
     for ref_path, gpu_path, qlist in (

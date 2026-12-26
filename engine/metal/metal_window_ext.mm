@@ -83,9 +83,15 @@ struct ColReader {
     bool init(const Column &src, uint64_t rows) {
         col = src;
         if (col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
-            if (col.d_indexed_row_ids) return false;
+            const int32_t *savedIdx = col.d_indexed_row_ids;
+            const uint8_t savedAllow = col.indexed_allow_null_sentinel;
+            const uint64_t savedRows = col.row_count;
             pin = pinFixed(col);
             if (!pin) return false;
+            physRows = col.row_count;
+            col.d_indexed_row_ids = savedIdx;
+            col.indexed_allow_null_sentinel = savedAllow;
+            col.row_count = savedRows;
         } else if (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF || col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
             vpin = pinVarchar(col);
             if (!vpin) return false;
@@ -119,7 +125,7 @@ struct ColReader {
         if (col.d_indexed_row_ids) {
             if (r >= col.row_count) return false;
             int32_t idx = col.d_indexed_row_ids[r];
-            if (idx < 0 || (vpin && uint64_t(idx) >= physRows)) return false;
+            if (idx < 0 || ((pin || vpin) && uint64_t(idx) >= physRows)) return false;
             srOut = uint32_t(idx);
             return true;
         }
@@ -487,14 +493,13 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                               : spec->order_col_idxs[k - spec->num_partition_keys];
             if (ci >= table->num_cols) return TENZZA_WIN_ERR_INVALID_ARG;
             const Column &kc = table->cols[ci];
-            if ((kc.storage_kind != TENZZA_STORAGE_FLAT &&
-                 kc.storage_kind != TENZZA_STORAGE_FIXED_COMP_REF) ||
-                kc.d_indexed_row_ids != nullptr) {
+            if (kc.storage_kind != TENZZA_STORAGE_FLAT || kc.d_indexed_row_ids != nullptr) {
                 needMat = true;
                 break;
             }
         }
         if (needMat) {
+            if (hasPendingWork() && !flush()) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
             sortCols.assign(table->cols, table->cols + table->num_cols);
             std::vector<uint8_t> doneCol(table->num_cols, 0u);
             for (uint32_t k = 0u; k < totalKeys; ++k) {
@@ -503,14 +508,13 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                                   : spec->order_col_idxs[k - spec->num_partition_keys];
                 if (doneCol[ci]) continue;
                 const Column &kc = table->cols[ci];
-                if ((kc.storage_kind == TENZZA_STORAGE_FLAT ||
-                     kc.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) &&
-                    kc.d_indexed_row_ids == nullptr) {
+                if (kc.storage_kind == TENZZA_STORAGE_FLAT && kc.d_indexed_row_ids == nullptr) {
                     continue;
                 }
                 doneCol[ci] = 1u;
                 ColReader kr{};
                 if (!kr.init(kc, count)) return TENZZA_WIN_ERR_UNSUPPORTED_OP;
+                if (hasPendingWork() && !flush()) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
                 Column flat{};
                 flat.dtype = kr.col.dtype;
                 flat.storage_kind = TENZZA_STORAGE_FLAT;

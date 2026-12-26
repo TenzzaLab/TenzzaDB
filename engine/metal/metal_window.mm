@@ -177,8 +177,23 @@ int evaluate(const Table *table, const Spec *spec, const Ext *ext, Column *out, 
                                ? table->cols[spec->value_col_idx].storage_kind : 0;
     const bool earlyIgnoreNulls = (spec->ignore_nulls != 0u) || (ext && ext->ignore_nulls != 0u);
     const bool earlyDiscreteAvg = (earlyFunc == TENZZA_WIN_AVG && out->dtype == TENZZA_DTYPE_I64);
+    bool nonFlatOrIndexedKeyOrVal =
+        (earlyHasVal && spec->value_col_idx < table->num_cols &&
+         table->cols[spec->value_col_idx].d_indexed_row_ids != nullptr);
+    const uint32_t totalEarlyKeys = spec->num_partition_keys + spec->num_order_keys;
+    for (uint32_t k = 0u; !nonFlatOrIndexedKeyOrVal && k < totalEarlyKeys; ++k) {
+        const uint32_t ci = (k < spec->num_partition_keys)
+                                ? spec->partition_col_idxs[k]
+                                : spec->order_col_idxs[k - spec->num_partition_keys];
+        if (ci < table->num_cols) {
+            const Column &kc = table->cols[ci];
+            if (kc.storage_kind != TENZZA_STORAGE_FLAT || kc.d_indexed_row_ids != nullptr) {
+                nonFlatOrIndexedKeyOrVal = true;
+            }
+        }
+    }
     const bool needsExt =
-        earlyIgnoreNulls || earlyDiscreteAvg ||
+        earlyIgnoreNulls || earlyDiscreteAvg || nonFlatOrIndexedKeyOrVal ||
         ((earlyFunc == TENZZA_WIN_MIN || earlyFunc == TENZZA_WIN_MAX) &&
          (earlyValDt == TENZZA_DTYPE_F32 || earlyValDt == TENZZA_DTYPE_F64)) ||
         earlyFunc == TENZZA_WIN_MIN_ROW_ID || earlyFunc == TENZZA_WIN_MAX_ROW_ID ||
