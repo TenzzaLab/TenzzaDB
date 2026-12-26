@@ -810,18 +810,80 @@ bool hasPendingWork() {
     return false;
 }
 
+struct Metal3RangeEntry {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    __weak id<MTLBuffer> buffer = nil;
+};
+
+static std::mutex g_metal3MapMutex;
+static std::vector<Metal3RangeEntry> g_metal3Ranges;
+static thread_local std::vector<id<MTLBuffer>> t_metal3Resources;
+
+static void metal3RememberBuffer(id<MTLBuffer> buffer) {
+    if (!buffer) return;
+    const uint64_t start = buffer.gpuAddress;
+    const uint64_t len = uint64_t(buffer.length);
+    if (len == 0u || start > UINT64_MAX - len) return;
+    const uint64_t end = start + len;
+    std::lock_guard<std::mutex> guard(g_metal3MapMutex);
+    for (auto &e : g_metal3Ranges) {
+        if (e.start == start && e.end == end) {
+            e.buffer = buffer;
+            return;
+        }
+    }
+    if (g_metal3Ranges.size() >= 1024u) {
+        std::erase_if(g_metal3Ranges, [](const Metal3RangeEntry &e) { return e.buffer == nil; });
+    }
+    g_metal3Ranges.push_back(Metal3RangeEntry{start, end, buffer});
+}
+
+static void metal3TrackBuffer(id<MTLBuffer> buffer) {
+    if (!buffer) return;
+    for (id<MTLBuffer> existing : t_metal3Resources) {
+        if (existing == buffer) return;
+    }
+    t_metal3Resources.push_back(buffer);
+}
+
+static void metal3TrackRange(uint64_t start, uint64_t end) {
+    if (end <= start) return;
+    std::vector<id<MTLBuffer>> matched;
+    {
+        std::lock_guard<std::mutex> guard(g_metal3MapMutex);
+        for (const auto &e : g_metal3Ranges) {
+            id<MTLBuffer> b = e.buffer;
+            if (b && start < e.end && e.start < end) matched.push_back(b);
+        }
+    }
+    for (id<MTLBuffer> b : matched) metal3TrackBuffer(b);
+}
+
+struct Metal3ResourceScope {
+    ~Metal3ResourceScope() { t_metal3Resources.clear(); }
+};
+
 void trackPendingBuffer(id<MTLBuffer> buffer) {
     if (!buffer) return;
     if (@available(macOS 26.0, *)) {
-        if (hasMetal4()) tls4().trackBuffer(buffer);
+        if (hasMetal4()) {
+            tls4().trackBuffer(buffer);
+            return;
+        }
     }
+    metal3TrackBuffer(buffer);
 }
 
 void trackPendingRange(uint64_t gpuStart, uint64_t gpuEnd) {
     if (gpuEnd <= gpuStart) return;
     if (@available(macOS 26.0, *)) {
-        if (hasMetal4()) tls4().trackRange(gpuStart, gpuEnd);
+        if (hasMetal4()) {
+            tls4().trackRange(gpuStart, gpuEnd);
+            return;
+        }
     }
+    metal3TrackRange(gpuStart, gpuEnd);
 }
 
 bool inBatch() {
@@ -984,6 +1046,7 @@ static bool dispatchPipelineImpl(Pipeline state, size_t count, size_t groupSize,
                 offsets[index] = alloc.offset;
                 gpuStarts[index] = alloc.gpuStart;
                 gpuEnds[index] = alloc.gpuEnd;
+                if (!hasMetal4()) metal3RememberBuffer(alloc.buffer);
             }
             ++index;
         }
@@ -996,6 +1059,7 @@ static bool dispatchPipelineImpl(Pipeline state, size_t count, size_t groupSize,
                                              writeMask, pureDirect);
             }
         }
+        Metal3ResourceScope m3Scope;
         if (bytes) {
             buffers[index] = [device() newBufferWithBytes:params length:bytes options:MTLResourceStorageModeShared];
             if (!buffers[index]) return false;
@@ -1008,6 +1072,9 @@ static bool dispatchPipelineImpl(Pipeline state, size_t count, size_t groupSize,
         [encoder setComputePipelineState:state];
         for (size_t i = 0; i < index; ++i)
             if (buffers[i]) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+        for (id<MTLBuffer> res : t_metal3Resources) {
+            if (res) [encoder useResource:res usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
         if (isGroups) [encoder dispatchThreadgroups:grid threadsPerThreadgroup:group];
         else [encoder dispatchThreads:grid threadsPerThreadgroup:group];
         [encoder endEncoding];
@@ -1062,6 +1129,7 @@ bool dispatchPipelineIndirect(Pipeline state, const void *indirectArgsPtr, size_
             return false;
         ResolvedAlloc indAlloc{};
         if (!resolveAlloc(indirectArgsPtr, indAlloc, 12u)) return false;
+        if (!hasMetal4()) metal3RememberBuffer(indAlloc.buffer);
         Buffers buffers{};
         Offsets offsets{};
         std::array<uint64_t, 31> gpuStarts{};
@@ -1076,6 +1144,7 @@ bool dispatchPipelineIndirect(Pipeline state, const void *indirectArgsPtr, size_
                 offsets[index] = alloc.offset;
                 gpuStarts[index] = alloc.gpuStart;
                 gpuEnds[index] = alloc.gpuEnd;
+                if (!hasMetal4()) metal3RememberBuffer(alloc.buffer);
             }
             ++index;
         }
@@ -1086,6 +1155,7 @@ bool dispatchPipelineIndirect(Pipeline state, const void *indirectArgsPtr, size_
                                                      index, params, bytes, group, barrier);
             }
         }
+        Metal3ResourceScope m3Scope;
         if (bytes) {
             buffers[index] = [device() newBufferWithBytes:params length:bytes options:MTLResourceStorageModeShared];
             if (!buffers[index]) return false;
@@ -1098,6 +1168,9 @@ bool dispatchPipelineIndirect(Pipeline state, const void *indirectArgsPtr, size_
         [encoder setComputePipelineState:state];
         for (size_t i = 0; i < index; ++i)
             if (buffers[i]) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+        for (id<MTLBuffer> res : t_metal3Resources) {
+            if (res) [encoder useResource:res usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
         [encoder dispatchThreadgroupsWithIndirectBuffer:indAlloc.buffer
                                    indirectBufferOffset:indAlloc.offset
                                   threadsPerThreadgroup:group];

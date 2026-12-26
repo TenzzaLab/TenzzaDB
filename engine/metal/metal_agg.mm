@@ -343,7 +343,12 @@ struct Groups {
         U32 *reps = out.d_rep_row_ids_out;
         if (!reps && !representatives.allocate(count * 4ull, scratch)) return allocation;
         if (!reps) reps = representatives.words();
-        if (!m8::dispatch("agg_reps", count, {ranges.ptr, indices.ptr, reps})) return launch;
+        U32 findMin = 0u;
+        for (U32 k = 0u; k < plan.num_keys; ++k) {
+            int dt = input.cols[plan.keys[k].col_idx].dtype;
+            if (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64) findMin = 1u;
+        }
+        if (!m8::dispatch("agg_reps", count, {ranges.ptr, indices.ptr, reps}, &findMin, sizeof(findMin))) return launch;
         if (out.out_key_cols) {
             for (U32 index = 0; index < plan.num_keys; ++index) {
                 const auto &src = input.cols[plan.keys[index].col_idx];
@@ -601,7 +606,12 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
             const U32 *repsForSort = nullptr;
             if ((plan._pad[0] & 0x01u) != 0u && U32(plan._pad[1]) < plan.num_keys) {
                 if (!allReps.allocate(count * 4ull, out.peak_scratch_bytes)) return allocation;
-                if (!m8::dispatch("agg_reps", count, {groups.ranges.ptr, groups.indices.ptr, allReps.ptr})) return launch;
+                U32 findMin = 0u;
+                for (U32 k = 0u; k < plan.num_keys; ++k) {
+                    int dt = input.cols[plan.keys[k].col_idx].dtype;
+                    if (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64) findMin = 1u;
+                }
+                if (!m8::dispatch("agg_reps", count, {groups.ranges.ptr, groups.indices.ptr, allReps.ptr}, &findMin, sizeof(findMin))) return launch;
                 repsForSort = allReps.words();
             }
             uint64_t sortedN = 0;
@@ -1073,8 +1083,7 @@ int tryFastHighCardGrouped(const TenzzaTableDesc &input, const TenzzaAggPlanDesc
             ad.mode = (spec.agg_op == TENZZA_AGG_OP_MIN) ? 2u : 3u;
             accStride += 2u;
         } else if ((spec.agg_op == TENZZA_AGG_OP_MIN || spec.agg_op == TENZZA_AGG_OP_MAX) &&
-                   (src.dtype == TENZZA_DTYPE_I64 || src.dtype == TENZZA_DTYPE_U64 ||
-                    src.dtype == TENZZA_DTYPE_F32 || src.dtype == TENZZA_DTYPE_F64)) {
+                   (src.dtype == TENZZA_DTYPE_I64 || src.dtype == TENZZA_DTYPE_U64)) {
             if (accStride & 1u) ++accStride; // ensure 8-byte alignment for atomic_ulong CAS!
             ad.smemOff = accStride;
             ad.mode = (spec.agg_op == TENZZA_AGG_OP_MIN) ? 6u : 7u;

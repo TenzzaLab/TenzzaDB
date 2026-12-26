@@ -255,8 +255,14 @@ kernel void agg_sorted_ranges(device const uint* ends [[buffer(0)]], device uint
 }
 
 kernel void agg_reps(device const uint2* ranges [[buffer(0)]], device const uint* indices [[buffer(1)]],
-                     device uint* reps [[buffer(2)]], uint group [[thread_position_in_grid]]) {
-    reps[group] = indices[ranges[group].x];
+                     device uint* reps [[buffer(2)]], constant uint& findMin [[buffer(3)]],
+                     uint group [[thread_position_in_grid]]) {
+    uint2 b = ranges[group];
+    uint best = indices[b.x];
+    if (findMin) {
+        for (uint pos = b.x + 1u; pos < b.y; ++pos) best = min(best, indices[pos]);
+    }
+    reps[group] = best;
 }
 
 struct AggState { MetalI128 value; uint count; uint overflow; };
@@ -421,10 +427,16 @@ kernel void agg_res_reduce_a0(device const uchar* data [[buffer(0)]], device con
 
 inline void agg_merge(thread AggState& acc, AggState rhs, constant AggArgs& args) {
     if (!rhs.count) return;
-    if (!acc.count) { acc = rhs; return; }
+    bool fp = args.dtype == 8 || args.dtype == 9;
+    if (!acc.count) {
+        acc = rhs;
+        if (fp && (args.op == 2 || args.op == 3 || args.op == 4 || args.op == 33 || args.op == 36)) {
+            acc.value.lo = f64_add(SoftF64{0ul}, SoftF64{rhs.value.lo}).bits;
+        }
+        return;
+    }
     acc.count += rhs.count;
     acc.overflow |= rhs.overflow;
-    bool fp = args.dtype == 8 || args.dtype == 9;
     switch (args.op) {
         case 2: case 3: case 4: case 33: case 36:
             if (fp) acc.value.lo = f64_add(SoftF64{acc.value.lo}, SoftF64{rhs.value.lo}).bits;
@@ -437,7 +449,10 @@ inline void agg_merge(thread AggState& acc, AggState rhs, constant AggArgs& args
         case 5: case 6: {
             int cmp = fp ? f64_cmp_total_order(SoftF64{rhs.value.lo}, SoftF64{acc.value.lo})
                          : i128_cmp(rhs.value, acc.value);
-            if (args.op == 5 ? cmp < 0 : cmp > 0) acc.value = rhs.value;
+            if ((args.op == 5 ? cmp < 0 : cmp > 0) ||
+                (fp && cmp == 0 && ulong(rhs.value.hi) < ulong(acc.value.hi))) {
+                acc.value = rhs.value;
+            }
             break;
         }
         case 14: case 16: acc.value.lo &= rhs.value.lo; acc.value.hi &= rhs.value.hi; break;
@@ -626,7 +641,9 @@ kernel void agg_reduce_a0_part(device const uchar* data [[buffer(0)]], device co
             if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
             if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
             if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
-            agg_merge(acc, AggState{agg_load(data, args.dtype, row), 1u, 0u}, args);
+            MetalI128 v = agg_load(data, args.dtype, row);
+            if ((args.dtype == 8 || args.dtype == 9) && (args.op == 5 || args.op == 6)) v.hi = long(row);
+            agg_merge(acc, AggState{v, 1u, 0u}, args);
         }
     }
     tree[tid] = acc;
@@ -746,7 +763,9 @@ kernel void agg_reduce(device const uchar* data [[buffer(0)]], device const uint
                     if ((args.flags & 1u) && !agg_bit(validity, row)) continue;
                     if ((args.flags & 2u) && !agg_bit(filter, row)) continue;
                     if ((args.flags & 4u) && !agg_bit(globalMask, row)) continue;
-                    agg_merge(acc, AggState{agg_load(data, args.dtype, row), 1u, 0u}, args);
+                    MetalI128 v = agg_load(data, args.dtype, row);
+                    if ((args.dtype == 8 || args.dtype == 9) && (args.op == 5 || args.op == 6)) v.hi = long(row);
+                    agg_merge(acc, AggState{v, 1u, 0u}, args);
                 }
             }
         }
@@ -891,7 +910,10 @@ kernel void agg_grouped_smem_part(device atomic_uint* htRep [[buffer(0)]],
         uint slot = 0xffffffffu;
         if (cSlot < htSlots) {
             uint cRep = atomic_load_explicit(htRep + cSlot, memory_order_relaxed);
-            if (cRep && fast_keys_equal(cfg, row, cRep - 1u)) slot = cSlot;
+            if (cRep && fast_keys_equal(cfg, row, cRep - 1u)) {
+                if (row + 1u < cRep) atomic_fetch_min_explicit(htRep + cSlot, row + 1u, memory_order_relaxed);
+                slot = cSlot;
+            }
         }
         if (slot == 0xffffffffu) {
             uint cur = h & htMask;
@@ -908,6 +930,7 @@ kernel void agg_grouped_smem_part(device atomic_uint* htRep [[buffer(0)]],
                     owner = expected;
                 }
                 if (fast_keys_equal(cfg, row, owner - 1u)) {
+                    if (row + 1u < owner) atomic_fetch_min_explicit(htRep + cur, row + 1u, memory_order_relaxed);
                     slot = cur;
                     break;
                 }
@@ -1129,6 +1152,7 @@ inline void agg_global_hash_row(device atomic_uint* htRep,
         }
         uint other = owner - 1u;
         if (fast_keys_equal(cfg, other, row)) {
+            if (row + 1u < owner) atomic_fetch_min_explicit(htRep + cur, row + 1u, memory_order_relaxed);
             slot = cur;
             break;
         }

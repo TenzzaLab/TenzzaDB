@@ -1,7 +1,8 @@
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
-#include "runtime/duckdb_semantics.hpp"
+#include "common/hash_and_keys/hash_primitives.hpp"
+#include "common/semantics/duckdb_semantics.hpp"
 #include "runtime/temporal_average.hpp"
 #include "tenzza_window_api.h"
 #include <algorithm>
@@ -25,7 +26,7 @@ using Table = TenzzaTableDesc;
 using Spec = TenzzaWindowSpec;
 using Column = TenzzaColumnView;
 using Ext = TenzzaWindowExtFrameSpec;
-using SemI128 = tenzza::runtime::semantics::SignedI128;
+using SemI128 = tenzza::common::semantics::SignedI128;
 
 struct WinTemp {
     void *data = nullptr;
@@ -211,7 +212,7 @@ struct ColReader {
             return sa.len < sb.len ? -1 : (sa.len > sb.len ? 1 : 0);
         }
         if (col.dtype == TENZZA_DTYPE_I128) {
-            return tenzza::runtime::semantics::CmpI128(readI128(ra), readI128(rb));
+            return tenzza::common::semantics::CmpI128(readI128(ra), readI128(rb));
         }
         if (col.dtype == TENZZA_DTYPE_F32 || col.dtype == TENZZA_DTYPE_F64) {
             uint64_t ka = f64OrderKey(readDouble(ra));
@@ -228,6 +229,36 @@ struct ColReader {
         return a < b ? -1 : (a > b ? 1 : 0);
     }
 };
+
+// Bit-exact DuckDB 1.3.0 VectorOperations::Hash for WindowHashGroup partition bin assignment.
+inline uint64_t hashPartKeyDuckDb(const ColReader &col, uint32_t row) {
+    using namespace tenzza::common::hash;
+    using namespace tenzza::common::semantics;
+    if (col.isNull(row)) return kDuckDbNullHash;
+    if (col.isVarchar) {
+        StrSlice s = col.readStr(row);
+        return DuckDbHashBytes64(s.ptr, s.len);
+    }
+    if (col.col.dtype == TENZZA_DTYPE_I128) {
+        SemI128 v = col.readI128(row);
+        return MurmurHash64(v.lo) ^ MurmurHash64(uint64_t(v.hi));
+    }
+    uint64_t raw = col.readU64Raw(row);
+    switch (col.col.dtype) {
+        case TENZZA_DTYPE_BOOL: return MurmurHash64((uint8_t(raw) != 0u) ? 1ull : 0ull);
+        case TENZZA_DTYPE_I8:   return MurmurHash64(uint64_t(uint32_t(int32_t(int8_t(raw)))));
+        case TENZZA_DTYPE_I16:  return MurmurHash64(uint64_t(uint32_t(int32_t(int16_t(raw)))));
+        case TENZZA_DTYPE_I32:  return MurmurHash64(uint64_t(uint32_t(int32_t(raw))));
+        case TENZZA_DTYPE_I64:  return MurmurHash64(raw);
+        case TENZZA_DTYPE_U8:   return MurmurHash64(raw & 0xFFull);
+        case TENZZA_DTYPE_U16:  return MurmurHash64(raw & 0xFFFFull);
+        case TENZZA_DTYPE_U32:  return MurmurHash64(raw & 0xFFFFFFFFull);
+        case TENZZA_DTYPE_U64:  return MurmurHash64(raw);
+        case TENZZA_DTYPE_F32:  return MurmurHash64(uint64_t(CanonicalizeFloatHashBits32(uint32_t(raw))));
+        case TENZZA_DTYPE_F64:  return MurmurHash64(CanonicalizeFloatHashBits64(raw));
+        default: return kDuckDbNullHash;
+    }
+}
 
 inline bool isExcluded(uint32_t idx, uint32_t excludeKind, uint32_t pos, uint32_t peer, uint32_t peerEnd) {
     if (excludeKind == TENZZA_WIN_EXCLUDE_CURRENT_ROW) return idx == pos;
@@ -442,9 +473,11 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
     const uint8_t *hdPtr = static_cast<const uint8_t *>(heads.data);
     const uint64_t *fValid = filtered ? ext->d_filter_valid_bits_or_null : nullptr;
     const uint32_t excludeKind = ext ? uint32_t(ext->exclude_kind) : 0u;
+    const bool isFloatMinMax = (func == TENZZA_WIN_MIN || func == TENZZA_WIN_MAX) &&
+                               (val.col.dtype == TENZZA_DTYPE_F32 || val.col.dtype == TENZZA_DTYPE_F64);
 
     // Metal 4 GPU parallel full-partition fast path for large tables (MIN/MAX/MIN_ROW_ID/MAX_ROW_ID/COUNT*/COUNT)
-    if (count >= 4096u && !outIsVarchar && frame == TENZZA_WIN_FRAME_FULL_PARTITION &&
+    if (count >= 4096u && !outIsVarchar && !isFloatMinMax && frame == TENZZA_WIN_FRAME_FULL_PARTITION &&
         excludeKind == 0u &&
         (func == TENZZA_WIN_MIN || func == TENZZA_WIN_MAX ||
          func == TENZZA_WIN_MIN_ROW_ID || func == TENZZA_WIN_MAX_ROW_ID ||
@@ -509,7 +542,56 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
         return true;
     };
 
-    for (uint32_t begin = 0u; begin < count; ) {
+    // Precompute DuckDB 1.3.0 WindowHashGroup per-partition base offsets for 16-ary segment-tree
+    // signed-zero tie-break parity on F32/F64 MIN/MAX frames.
+    std::vector<uint32_t> partTreeOff;
+    if (isFloatMinMax && spec->num_partition_keys > 0u) {
+        std::vector<uint32_t> pStarts, pEnds;
+        for (uint32_t b = 0u; b < count; ) {
+            uint32_t s = b + 1u;
+            while (s < count && !(hdPtr[s] & 2u)) ++s;
+            pStarts.push_back(b);
+            pEnds.push_back(s);
+            b = s;
+        }
+        const uint32_t numParts = uint32_t(pStarts.size());
+        partTreeOff.assign(numParts, 0u);
+        if (numParts > 1u) {
+            ColReader partCols[16];
+            bool allPartOk = true;
+            for (uint32_t k = 0u; k < spec->num_partition_keys; ++k) {
+                uint32_t ci = spec->partition_col_idxs[k];
+                if (ci >= table->num_cols || !partCols[k].init(table->cols[ci], count)) {
+                    allPartOk = false;
+                    break;
+                }
+            }
+            if (allPartOk) {
+                uint32_t radixBits = 4u;
+                while (radixBits < 10u && (uint64_t(count) / (1ull << radixBits)) > 122880ull) {
+                    ++radixBits;
+                }
+                const uint32_t numBins = 1u << radixBits;
+                const uint32_t shift = 48u - radixBits;
+                const uint32_t mask = numBins - 1u;
+                std::vector<uint32_t> binCursor(numBins, 0u);
+                for (uint32_t p = 0u; p < numParts; ++p) {
+                    const uint32_t repRow = idPtr[pStarts[p]];
+                    uint64_t h = hashPartKeyDuckDb(partCols[0], repRow);
+                    for (uint32_t k = 1u; k < spec->num_partition_keys; ++k) {
+                        h = tenzza::common::hash::DuckDbCombineHash64(
+                            h, hashPartKeyDuckDb(partCols[k], repRow));
+                    }
+                    const uint32_t bin = uint32_t((h >> shift) & uint64_t(mask));
+                    partTreeOff[p] = binCursor[bin];
+                    binCursor[bin] += (pEnds[p] - pStarts[p]);
+                }
+            }
+        }
+    }
+
+    uint32_t partIdx = 0u;
+    for (uint32_t begin = 0u; begin < count; ++partIdx) {
         uint32_t stop = begin + 1u;
         while (stop < count && !(hdPtr[stop] & 2u)) ++stop;
         const uint32_t partSize = stop - begin;
@@ -611,6 +693,91 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                 prefCnt[i + 1u] = prefCnt[i] + (inc ? 1ull : 0ull);
             }
         }
+        // 16-ary DuckDB 1.3.0 WindowSegmentTree traversal for F32/F64 MIN/MAX on non-full frames.
+        const bool isMaxFloat = (func == TENZZA_WIN_MAX);
+        const uint64_t partBaseOff =
+            (isFloatMinMax && partIdx < partTreeOff.size()) ? uint64_t(partTreeOff[partIdx]) : 0ull;
+        size_t segSz = 0u;
+        std::vector<uint32_t> segTree;
+        auto combineFloatSeg = [&](uint32_t a, uint32_t b) -> uint32_t {
+            if (a == UINT32_MAX) return b;
+            if (b == UINT32_MAX) return a;
+            int c = val.compareNonNull(b, a);
+            return (isMaxFloat ? (c > 0) : (c < 0)) ? b : a;
+        };
+        if (isFloatMinMax) {
+            segSz = std::bit_ceil(std::max<size_t>(1u, size_t(partSize)));
+            segTree.assign(2u * segSz, UINT32_MAX);
+            for (uint32_t i = 0u; i < partSize; ++i) {
+                uint32_t sr = idPtr[begin + i];
+                if ((!filtered || wBit(fValid, sr)) && !val.isNull(sr)) {
+                    segTree[segSz + i] = sr;
+                }
+            }
+            for (size_t i = segSz - 1u; i > 0u; --i) {
+                segTree[i] = combineFloatSeg(segTree[2u * i], segTree[2u * i + 1u]);
+            }
+        }
+        auto queryFloatRange = [&](uint64_t a, uint64_t b) -> uint32_t {
+            if (a >= b) return UINT32_MAX;
+            size_t l = segSz + size_t(a - begin);
+            size_t r = segSz + size_t(b - begin);
+            uint32_t lBest = UINT32_MAX;
+            size_t rNodes[32];
+            uint32_t rCnt = 0u;
+            while (l < r) {
+                if (l & 1u) lBest = combineFloatSeg(lBest, segTree[l++]);
+                if (r & 1u) rNodes[rCnt++] = --r;
+                l >>= 1u;
+                r >>= 1u;
+            }
+            uint32_t rBest = UINT32_MAX;
+            for (uint32_t k = rCnt; k > 0u; --k) {
+                rBest = combineFloatSeg(segTree[rNodes[k - 1u]], rBest);
+            }
+            return combineFloatSeg(lBest, rBest);
+        };
+        auto selectFloatFrameExtremum = [&](uint64_t fBegin, uint64_t fEnd,
+                                            bool injectCur, uint64_t curPos) -> uint32_t {
+            constexpr uint64_t kFanout = 16ull;
+            uint32_t winner = UINT32_MAX;
+            if (fBegin >= fEnd) {
+                if (injectCur) winner = combineFloatSeg(winner, queryFloatRange(curPos, curPos + 1ull));
+                return winner;
+            }
+            auto visit = [&](uint64_t a, uint64_t b) {
+                if (a < b) {
+                    winner = combineFloatSeg(
+                        winner,
+                        queryFloatRange(uint64_t(begin) + (a - partBaseOff),
+                                        uint64_t(begin) + (b - partBaseOff)));
+                }
+            };
+            const uint64_t b0 = partBaseOff + (fBegin - uint64_t(begin));
+            const uint64_t e0 = partBaseOff + (fEnd - uint64_t(begin));
+            const uint64_t left = ((b0 + kFanout - 1ull) / kFanout) * kFanout;
+            const uint64_t right = (e0 / kFanout) * kFanout;
+            if (left >= right) {
+                if (injectCur) winner = combineFloatSeg(winner, queryFloatRange(curPos, curPos + 1ull));
+                visit(b0, e0);
+                return winner;
+            }
+            uint64_t a = left, b = right;
+            for (uint64_t span = kFanout * kFanout; a < b; span *= kFanout) {
+                if (a / span == b / span) { visit(a, b); break; }
+                const uint64_t l = ((a + span - 1ull) / span) * span;
+                const uint64_t r = (b / span) * span;
+                visit(a, l);
+                visit(r, b);
+                a = l;
+                b = r;
+            }
+            if (injectCur) winner = combineFloatSeg(winner, queryFloatRange(curPos, curPos + 1ull));
+            visit(b0, left);
+            visit(right, e0);
+            return winner;
+        };
+
         std::deque<uint32_t> mmDq;
         uint32_t mmLo = begin, mmHi = begin;
         uint32_t runHi = begin;
@@ -849,7 +1016,32 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                        func == TENZZA_WIN_MIN_ROW_ID || func == TENZZA_WIN_MAX_ROW_ID) {
                 const bool isMax = (func == TENZZA_WIN_MAX || func == TENZZA_WIN_MAX_ROW_ID);
                 uint32_t bestRow = 0u;
-                if (excludeKind == 0u) {
+                if (isFloatMinMax) {
+                    uint32_t hit = UINT32_MAX;
+                    if (lower < limit) {
+                        if (excludeKind == 0u) {
+                            hit = selectFloatFrameExtremum(lower, limit, false, 0ull);
+                        } else if (excludeKind == TENZZA_WIN_EXCLUDE_CURRENT_ROW) {
+                            const uint64_t lHi = std::min<uint64_t>(limit, pos);
+                            const uint64_t rLo = std::max<uint64_t>(lower, uint64_t(pos) + 1ull);
+                            hit = combineFloatSeg(
+                                selectFloatFrameExtremum(lower, lHi, false, 0ull),
+                                selectFloatFrameExtremum(rLo, limit, false, 0ull));
+                        } else {
+                            const uint64_t lHi = std::min<uint64_t>(limit, peer);
+                            const uint64_t rLo = std::max<uint64_t>(lower, peerEnd);
+                            const bool injectCur =
+                                (excludeKind == TENZZA_WIN_EXCLUDE_TIES) && (lower <= pos && pos < limit);
+                            hit = combineFloatSeg(
+                                selectFloatFrameExtremum(lower, lHi, false, 0ull),
+                                selectFloatFrameExtremum(rLo, limit, injectCur, pos));
+                        }
+                    }
+                    if (hit != UINT32_MAX) {
+                        present = true;
+                        bestRow = hit;
+                    }
+                } else if (excludeKind == 0u) {
                     if (lower < mmLo || limit < mmHi) {
                         mmDq.clear();
                         mmLo = lower;
@@ -925,7 +1117,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                         if (filtered && !wBit(fValid, src)) continue;
                         if (val.isNull(src)) continue;
                         SemI128 next{};
-                        if (!tenzza::runtime::semantics::CheckedAddI128(runI128, val.readI128(src), next)) {
+                        if (!tenzza::common::semantics::CheckedAddI128(runI128, val.readI128(src), next)) {
                             return TENZZA_WIN_ERR_OVERFLOW;
                         }
                         runI128 = next;
@@ -941,7 +1133,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                         if (filtered && !wBit(fValid, src)) continue;
                         if (val.isNull(src)) continue;
                         SemI128 next{};
-                        if (!tenzza::runtime::semantics::CheckedAddI128(sum, val.readI128(src), next)) {
+                        if (!tenzza::common::semantics::CheckedAddI128(sum, val.readI128(src), next)) {
                             return TENZZA_WIN_ERR_OVERFLOW;
                         }
                         sum = next;
@@ -960,7 +1152,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                         if (filtered && !wBit(fValid, src)) continue;
                         if (val.isNull(src)) continue;
                         SemI128 next{};
-                        if (!tenzza::runtime::semantics::CheckedAddI128(sum, val.readI128(src), next)) {
+                        if (!tenzza::common::semantics::CheckedAddI128(sum, val.readI128(src), next)) {
                             return TENZZA_WIN_ERR_OVERFLOW;
                         }
                         sum = next;
@@ -1019,7 +1211,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                     int64_t utc = tenzza::runtime::temporal::NormalizeTimeTz(val.readU64Raw(src));
                     SemI128 next{};
                     SemI128 add{uint64_t(utc), utc < 0 ? -1ll : 0ll};
-                    if (!tenzza::runtime::semantics::CheckedAddI128(sum, add, next)) {
+                    if (!tenzza::common::semantics::CheckedAddI128(sum, add, next)) {
                         return TENZZA_WIN_ERR_OVERFLOW;
                     }
                     sum = next;

@@ -6,7 +6,8 @@
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
-#include "runtime/duckdb_semantics.hpp"
+#include "common/hash_and_keys/hash_primitives.hpp"
+#include "common/semantics/duckdb_semantics.hpp"
 #include "runtime/temporal_average.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_expr_api.h"
@@ -25,7 +26,7 @@
 namespace m8 {
 namespace {
 
-using SemI128 = tenzza::runtime::semantics::SignedI128;
+using SemI128 = tenzza::common::semantics::SignedI128;
 
 inline bool bitValid(const uint64_t *bits, uint64_t r) {
     return !bits || (((bits[r >> 6u] >> (r & 63u)) & 1ull) != 0ull);
@@ -47,10 +48,7 @@ inline bool isFloatDType(int32_t dt) {
 }
 
 inline uint64_t splitMix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27u)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31u);
+    return tenzza::common::hash::SplitMix64(x);
 }
 
 // ---------------------------------------------------------------------------
@@ -62,31 +60,11 @@ constexpr uint32_t kHllM = 1u << kHllP; // 64
 constexpr double kHllAlpha = 0.721347520444481703680; // 1 / (2 log(2))
 
 inline uint64_t duckDbMurmurHash64(uint64_t x) {
-    x ^= x >> 32u;
-    x *= 0xd6e8feb86659fd93ull;
-    x ^= x >> 32u;
-    x *= 0xd6e8feb86659fd93ull;
-    x ^= x >> 32u;
-    return x;
+    return tenzza::common::hash::MurmurHash64(x);
 }
 
 inline uint64_t duckDbHashBytes(const uint8_t *ptr, uint32_t len) {
-    uint64_t h = 0xe17a1465ull ^ (uint64_t(len) * 0xc6a4a7935bd1e995ull);
-    const uint32_t rem = len & 7u;
-    const uint32_t full = len - rem;
-    for (uint32_t off = 0u; off < full; off += 8u) {
-        uint64_t w = 0ull;
-        std::memcpy(&w, ptr + off, 8u);
-        h ^= w;
-        h *= 0xd6e8feb86659fd93ull;
-    }
-    if (rem != 0u) {
-        uint64_t hr = 0ull;
-        for (uint32_t j = 0u; j < rem; ++j) hr |= uint64_t(ptr[full + j]) << (j * 8u);
-        h ^= hr;
-        h *= 0xd6e8feb86659fd93ull;
-    }
-    return duckDbMurmurHash64(h);
+    return tenzza::common::hash::DuckDbHashBytes64(ptr, len);
 }
 
 inline double duckDbHllSigma(double x) {
@@ -1200,7 +1178,7 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 else {
                     double res = sum + comp;
                     if (op == TENZZA_AGG_OP_FAVG) res /= double(cnt);
-                    writeF64Out(dst.d_data, dst.dtype, g, tenzza::runtime::semantics::CanonicalizeF64(res));
+                    writeF64Out(dst.d_data, dst.dtype, g, tenzza::common::semantics::CanonicalizeF64(res));
                     setOutBit(dst.d_valid_bits, g);
                 }
             }
@@ -1372,7 +1350,7 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 std::sort(vals.begin(), vals.end(), [&](uint32_t r0, uint32_t r1) {
                     int c = cmpRowsNonNull(vc, r0, r1);
                     if (desc) c = -c;
-                    return c < 0;
+                    return c != 0 ? (c < 0) : (r0 < r1);
                 });
                 const uint32_t n = uint32_t(vals.size());
                 const double maxPos = double(n - 1u);
@@ -1384,13 +1362,41 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 if (isFloatDType(dst.dtype)) {
                     double loV = 0.0, hiV = 0.0;
                     vc.readF64(vals[loOff], loV);
-                    if (loOff == hiOff) {
+                    loV = (vc.view.dtype == TENZZA_DTYPE_F32)
+                              ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(loV)))
+                              : tenzza::common::semantics::CanonicalizeNaNF64(loV);
+                    if (loOff == hiOff || frac <= 0.0) {
                         writeF64Out(dst.d_data, dst.dtype, g, loV);
                     } else {
                         vc.readF64(vals[hiOff], hiV);
-                        volatile double tLo = loV * (1.0 - frac);
-                        volatile double tHi = hiV * frac;
-                        writeF64Out(dst.d_data, dst.dtype, g, (loV == hiV) ? loV : (tLo + tHi));
+                        hiV = (vc.view.dtype == TENZZA_DTYPE_F32)
+                                  ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(hiV)))
+                                  : tenzza::common::semantics::CanonicalizeNaNF64(hiV);
+                        if (frac >= 1.0) {
+                            writeF64Out(dst.d_data, dst.dtype, g, hiV);
+                        } else {
+                            // Exact DuckDB 1.3.0 CastInterpolation::Interpolate parity:
+                            // DOUBLE: lo*(1-d) + hi*d (preserves -0.0 iff both -0.0);
+                            // FLOAT:  lo + (hi - lo)*d (all +/-0.0 pairs with 0 < d < 1 yield +0.0f).
+                            double res = loV;
+                            const bool bothZero = (loV == 0.0 && hiV == 0.0);
+                            if (bothZero ||
+                                tenzza::common::semantics::DoubleToBits(loV) !=
+                                    tenzza::common::semantics::DoubleToBits(hiV)) {
+                                if (dst.dtype == TENZZA_DTYPE_F64) {
+                                    const volatile double tLo = loV * (1.0 - frac);
+                                    const volatile double tHi = hiV * frac;
+                                    res = tLo + tHi;
+                                } else {
+                                    const volatile float flo = float(loV);
+                                    const volatile float fhi = float(hiV);
+                                    const volatile float fdelta = fhi - flo;
+                                    const volatile double prod = double(fdelta) * frac;
+                                    res = double(flo) + prod;
+                                }
+                            }
+                            writeF64Out(dst.d_data, dst.dtype, g, res);
+                        }
                     }
                 } else {
                     __int128 loV = 0, hiV = 0;

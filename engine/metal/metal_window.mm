@@ -179,6 +179,8 @@ int evaluate(const Table *table, const Spec *spec, const Ext *ext, Column *out, 
     const bool earlyDiscreteAvg = (earlyFunc == TENZZA_WIN_AVG && out->dtype == TENZZA_DTYPE_I64);
     const bool needsExt =
         earlyIgnoreNulls || earlyDiscreteAvg ||
+        ((earlyFunc == TENZZA_WIN_MIN || earlyFunc == TENZZA_WIN_MAX) &&
+         (earlyValDt == TENZZA_DTYPE_F32 || earlyValDt == TENZZA_DTYPE_F64)) ||
         earlyFunc == TENZZA_WIN_MIN_ROW_ID || earlyFunc == TENZZA_WIN_MAX_ROW_ID ||
         earlyFunc == TENZZA_WIN_AVG_TIME_TZ || earlyFunc == TENZZA_WIN_AVG_INTERVAL ||
         earlyFunc == TENZZA_WIN_NTILE || earlyFunc == TENZZA_WIN_NTH_ROW_ID ||

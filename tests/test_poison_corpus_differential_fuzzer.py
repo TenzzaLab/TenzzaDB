@@ -1394,12 +1394,36 @@ class TestTemporalPoisonMatrix:
         _run_error_parity(
             tdb, tdb, tz_err_cases, disable_spec=disable_spec, layout_tag="temp_bad_tz", monkeypatch=monkeypatch, require_native=False
         )
-        _run_error_parity(
-            tdb, tdb,
-            [
+        # On x86_64, DuckDB 1.3.0 CPU raises an overflow error on MAD(TIMESTAMP/TIMESTAMPTZ/DATE)
+        # over +infinity; on ARM64, fcvtas saturates to INT64_MAX so DuckDB CPU returns a value
+        # (e.g. timedelta(0)). Probe the CPU oracle so x86_64 preserves strict error parity and
+        # ARM64 enforces bit-exact GPU == CPU value parity with zero HSR.
+        pos_inf_err_cases: list[tuple[str, str]] = []
+        pos_inf_val_cases: list[tuple[str, str]] = []
+        probe_con = duckdb.connect(str(tdb), read_only=True, config={"threads": "2"})
+        try:
+            probe_con.execute("SET TimeZone = 'UTC'")
+            for name, sql in (
                 ("mad_ts_pos_inf", "SELECT MAD(ts) FROM temp_mad_pos_inf"),
                 ("mad_tstz_pos_inf", "SELECT MAD(tstz) FROM temp_mad_pos_inf"),
                 ("mad_d_pos_inf", "SELECT MAD(d) FROM temp_mad_pos_inf"),
+            ):
+                try:
+                    probe_con.execute(sql).fetchall()
+                except Exception:  # noqa: BLE001
+                    pos_inf_err_cases.append((name, sql))
+                else:
+                    pos_inf_val_cases.append((name, sql))
+        finally:
+            probe_con.close()
+        if pos_inf_val_cases:
+            _run_gpu_batch(
+                tdb, tdb, pos_inf_val_cases, disable_spec=disable_spec,
+                layout_tag="temp_mad_pos_inf_val", monkeypatch=monkeypatch, require_zero_hsr=True,
+            )
+        _run_error_parity(
+            tdb, tdb,
+            pos_inf_err_cases + [
                 ("mad_ts_fin_neginf", "SELECT MAD(ts) FROM temp_mad_fin_neginf"),
                 ("mad_tstz_fin_neginf", "SELECT MAD(tstz) FROM temp_mad_fin_neginf"),
                 ("mad_d_fin_neginf", "SELECT MAD(d) FROM temp_mad_fin_neginf"),

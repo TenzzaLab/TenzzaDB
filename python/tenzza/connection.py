@@ -13,13 +13,14 @@ from typing import Any, Callable, Mapping, Sequence
 import duckdb
 
 from ._probe import (
-    DEVICE_PATTERN,
     PROJECT_ROOT,
     default_cpu_threads,
     engine_library_path as resolve_engine_library_path,
     extension_path as resolve_extension_path,
     find_engine_library,
 )
+
+DEVICE_PATTERN = re.compile(r"^(?:auto|cpu|gpu|(?:cuda|gpu|metal):\d+)$")
 
 
 MODE_VALUES: tuple[str, ...] = ("auto", "duckdb", "gpu")
@@ -272,16 +273,16 @@ def normalize_mode(mode: str) -> str:
 
 
 def normalize_device(device: str) -> str:
-    """Validate and normalize device specifier (``auto``, ``cpu``, ``gpu``, ``cuda:N``, ``gpu:N``)."""
+    """Validate and normalize device specifier (``auto``, ``cpu``, ``gpu``, ``cuda:N``, ``gpu:N``, ``metal:N``)."""
 
     if not isinstance(device, str):
         raise ValueError(
-            f"device must be auto, cpu, gpu, cuda:N, or gpu:N; got {device!r}"
+            f"device must be auto, cpu, gpu, cuda:N, gpu:N, or metal:N; got {device!r}"
         )
     normalized = device.strip().lower()
     if not DEVICE_PATTERN.fullmatch(normalized):
         raise ValueError(
-            f"device must be auto, cpu, gpu, cuda:N, or gpu:N; got {device!r}"
+            f"device must be auto, cpu, gpu, cuda:N, gpu:N, or metal:N; got {device!r}"
         )
     return normalized
 
