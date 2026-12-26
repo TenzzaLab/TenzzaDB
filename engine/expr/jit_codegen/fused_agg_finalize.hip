@@ -9,6 +9,7 @@
 #include "fused_agg_finalize.hpp"
 
 #include "expr/expr_compressed_reader.hpp"
+#include "ops/agg/exact_avg.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/prim_compat.hpp"
 #include "storage/column_store_internal.hpp"
@@ -169,10 +170,13 @@ __device__ __forceinline__ uint8_t FinalizeAggValueDev(
         return 0u;
     case TENZZA_AGG_OP_AVG:
         if (cnt > 0ULL) {
-            const double num = (d.is_int_avg != 0u)
-                                   ? SignedI128ToDoubleDev(u0, static_cast<int64_t>(u1))
-                                   : f64_sum;
-            WriteF64Dst(d.dst_data, d.dst_dtype, dst_i, num / static_cast<double>(cnt));
+            const bool wide = d.input_dtype == TENZZA_DTYPE_I32 || d.input_dtype == TENZZA_DTYPE_I64 ||
+                              d.input_dtype == TENZZA_DTYPE_I128;
+            const double avg = d.is_int_avg && wide
+                ? tenzza::agg::DivI128ByU64ToDoubleExact({u0, static_cast<int64_t>(u1)}, cnt)
+                : (d.is_int_avg ? SignedI128ToDoubleDev(u0, static_cast<int64_t>(u1)) : f64_sum) /
+                      static_cast<double>(cnt);
+            WriteF64Dst(d.dst_data, d.dst_dtype, dst_i, avg);
             return 1u;
         }
         WriteF64Dst(d.dst_data, d.dst_dtype, dst_i, 0.0);
