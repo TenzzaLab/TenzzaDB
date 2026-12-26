@@ -450,20 +450,21 @@ kernel void jr_probe_inner_append(device const uint *htHead [[buffer(0)]],
     uint warpHits = simd_sum(hits);
     if (warpHits == 0u) return;
     uint myOff = simd_prefix_exclusive_sum(hits);
-    uint baseLo = 0u, baseHi = 0u;
+    uint baseLo = 0u, skipStore = 0u;
     if (lane == 0u) {
         uint oldLo = atomic_fetch_add_explicit(&outCount64[0], warpHits, memory_order_relaxed);
         uint carry = (oldLo + warpHits < oldLo) ? 1u : 0u;
         uint oldHi = carry ? atomic_fetch_add_explicit(&outCount64[1], 1u, memory_order_relaxed)
                            : atomic_load_explicit(&outCount64[1], memory_order_relaxed);
-        if (carry) atomic_store_explicit(&stats[2], 1u, memory_order_relaxed);
+        if (carry != 0u || oldHi != 0u) atomic_store_explicit(&stats[2], 1u, memory_order_relaxed);
         baseLo = oldLo;
-        baseHi = (carry || atomic_load_explicit(&stats[2], memory_order_relaxed) != 0u) ? max(oldHi, 1u) : oldHi;
+        skipStore = (carry != 0u || oldHi != 0u || atomic_load_explicit(&stats[2], memory_order_relaxed) != 0u) ? 1u : 0u;
     }
     baseLo = simd_broadcast(baseLo, 0u);
-    baseHi = simd_broadcast(baseHi, 0u);
-    ulong basePos = (ulong(baseLo) | (ulong(baseHi) << 32u)) + ulong(myOff);
-    if (hits == 0u || basePos >= cfg.capPairs) return;
+    skipStore = simd_broadcast(skipStore, 0u);
+    if (hits == 0u || skipStore != 0u) return;
+    ulong basePos = ulong(baseLo) + ulong(myOff);
+    if (basePos >= cfg.capPairs) return;
     uint cachedN = min(hits, 8u);
     for (uint i = 0u; i < cachedN; ++i) {
         ulong pos = basePos + ulong(i);

@@ -753,7 +753,7 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
     }
     // Selective global-filter fast path: when effRows <= 16384 out of a large table, extract active
     // row IDs directly on UMA and evaluate via tryUmaSmallAggWithLimit (0 GPU radix passes!).
-    if (plan.d_global_filter_bitmask_or_null && effRows > 0ull && effRows <= 16384ull &&
+    if (plan.d_global_filter_bitmask_or_null && rows >= 262144ull && effRows > 0ull && effRows <= 16384ull &&
         !topKMode && !distinctLimitOnly && numHints == 0u && allKeysScalar &&
         !out.d_rep_row_ids_out && !m8::shaderValidationEnabled()) {
         bool canUmaFiltered = true;

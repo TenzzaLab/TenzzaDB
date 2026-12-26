@@ -121,6 +121,9 @@ int validate(const TenzzaExprProgramDesc &prog, const TenzzaColumnView *inputs, 
                                 ((op == 83 || op == 84 || op == 85) && second != 255u) || op >= 86;
             if (!defined(first) || (binary && !defined(second)) ||
                 ((op == 17 || op == 82) && !defined(ins.src2_reg))) return TENZZA_EXPR_ERR_INVALID_ARG;
+            if (op == 59 && second != 255u &&
+                (types[second] < TENZZA_DTYPE_I8 || types[second] > TENZZA_DTYPE_U64))
+                return TENZZA_EXPR_ERR_INVALID_ARG;
             if ((op == 16 || op == 76) && (ins.flags & 8)) {
                 if (!tenzza::expr::cast::ValidSpec(ins.imm_u64, types[first], ins.result_type))
                     return TENZZA_EXPR_ERR_INVALID_ARG;

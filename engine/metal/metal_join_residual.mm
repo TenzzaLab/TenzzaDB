@@ -865,7 +865,7 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
     }
 
     // INNER: 1-pass L2-Bloom + SIMD-coalesced direct atomic-append (0 counts/offs scratch, 0 prefix sum!)
-    if (!isLeft && !isRight) {
+    if (!isLeft && !isRight && emitCap <= 0xFFFFFFFFull && builds <= (1u << 26)) {
         DevBuf outCount64;
         if (!outCount64.alloc(8u)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
         cfg.capPairs = emitCap;

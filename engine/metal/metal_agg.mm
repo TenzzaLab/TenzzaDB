@@ -737,6 +737,9 @@ int bounded(const TenzzaTableDesc &input, TenzzaAggPlanDesc plan, TenzzaAggResul
             }
             if (smRc > 0) smRc = tryFastSmemGrouped(input, plan, pRes);
             if (smRc > 0 && (plan.ndv_hint == 0ull || plan.ndv_hint <= probeCap * 2ull)) {
+                pRes.out_num_groups = 0;
+                pRes.executed_variant = 0;
+                pRes.peak_scratch_bytes = 0;
                 TenzzaAggPlanDesc distPlan = plan;
                 if (distPlan.variant_hint == TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) {
                     distPlan.variant_hint = TENZZA_AGG_VARIANT_AUTO;
