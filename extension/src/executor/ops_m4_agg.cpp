@@ -294,7 +294,13 @@ DeviceTable ExecuteM4GeneralAggregateOnInputAtDepth(ExecRuntimeState &state, con
             val_col.logical_type.id() != LogicalTypeId::VARCHAR) {
             val_col = CastColumnOnGpu(state, val_col, LogicalType::VARCHAR);
         }
-        if (val_col.IsStoreRef() || val_col.IsTransientDict()) {
+        bool keep_native = false;
+#ifndef __APPLE__
+        keep_native = espec.agg_op == TENZZA_AGG_OP_STRING_AGG && ba.IsDistinct() &&
+                      num_keys == 0u && (!ba.order_bys || ba.order_bys->orders.empty()) &&
+                      val_col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF && !val_col.IsIndexedStoreRef();
+#endif
+        if (!keep_native && (val_col.IsStoreRef() || val_col.IsTransientDict())) {
             EnsureFlatOnGpu(val_col, state.device_id);
         }
         const TenzzaColumnView val_view = val_col.MakeView();

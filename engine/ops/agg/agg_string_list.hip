@@ -442,7 +442,7 @@ extern "C" int32_t tenzza_agg_string_list_eval(const TenzzaStringListAggSpec *sp
     if (dev_rc != TENZZA_AGG_OK) return dev_rc;
     if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
 
-    const uint64_t row_count = spec->row_count;
+    uint64_t row_count = spec->row_count;
     const uint64_t num_groups = spec->num_groups;
     if (row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
         num_groups > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -453,6 +453,55 @@ extern "C" int32_t tenzza_agg_string_list_eval(const TenzzaStringListAggSpec *sp
     if (num_groups == 0ULL || row_count == 0ULL || (!is_list && spec->sep_is_null != 0u)) {
         return is_list ? EmitAllNullOrEmptyList(*spec->value_col, num_groups, dst_out, device_id)
                        : EmitAllNullOrEmptyVarchar(num_groups, dst_out, device_id);
+    }
+
+    ScopedDevBuf payload(device_id), offsets(device_id), lengths(device_id), validity(device_id);
+    TenzzaColumnView compact{};
+    TenzzaStringListAggSpec reduced{};
+    const auto &native_input = *spec->value_col;
+    if (!is_list && spec->is_distinct && !spec->num_order_cols && num_groups == 1ULL &&
+        !spec->d_group_ids_or_null && native_input.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF &&
+        !native_input.d_indexed_row_ids) {
+        TenzzaLocalDictWeightsPlan plan{};
+        void *raw = nullptr;
+        const int32_t rc = tenzza_storage_local_dict_weights_prepare(
+            native_input.store_table_hash, native_input.store_table_rows ? native_input.store_table_rows : row_count,
+            native_input.store_col_idx, spec->d_filter_bits_or_null, row_count, row_count / 2ULL,
+            &plan, &raw, device_id);
+        std::unique_ptr<void, decltype(&tenzza_storage_local_dict_weights_destroy)> handle(
+            raw, tenzza_storage_local_dict_weights_destroy);
+        if (rc < 0) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        if (rc == 0) {
+            if (!plan.out_rows) return EmitAllNullOrEmptyVarchar(num_groups, dst_out, device_id);
+            ScopedDevBuf weights(device_id);
+            if (!payload.Alloc(std::max<uint64_t>(1ULL, plan.out_bytes)) ||
+                !offsets.Alloc((plan.out_rows + 1ULL) * sizeof(uint32_t)) ||
+                !lengths.Alloc(plan.out_rows * sizeof(uint32_t)) ||
+                !weights.Alloc(plan.out_rows * sizeof(int64_t)) ||
+                (plan.out_has_nulls && !validity.Alloc(NumBitmaskWords(plan.out_rows) * sizeof(uint64_t)))) {
+                return TENZZA_AGG_ERR_DEVICE_ALLOC;
+            }
+            compact.storage_kind = TENZZA_STORAGE_FLAT;
+            compact.dtype = TENZZA_DTYPE_VARCHAR;
+            compact.row_count = plan.out_rows;
+            compact.byte_count = plan.out_bytes;
+            compact.has_nulls = plan.out_has_nulls;
+            compact.d_data = payload.ptr;
+            compact.d_offs = offsets.As<uint32_t>();
+            compact.d_lens = lengths.As<uint32_t>();
+            compact.d_valid_bits = validity.As<uint64_t>();
+            if (tenzza_storage_local_dict_weights_materialize(
+                    handle.get(), compact.d_data, compact.d_offs, compact.d_lens,
+                    compact.d_valid_bits, weights.As<int64_t>(), device_id) != 0) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            reduced = *spec;
+            reduced.value_col = &compact;
+            reduced.d_filter_bits_or_null = nullptr;
+            reduced.row_count = plan.out_rows;
+            spec = &reduced;
+            row_count = reduced.row_count;
+        }
     }
 
     std::vector<std::shared_ptr<void>> pins;
