@@ -36,19 +36,36 @@ namespace duckdb {
 namespace tenzza {
 namespace ops_detail {
 
-struct ScopedSuppressDagCseGuardWin {
+struct ScopedSuppressDagCseGuard {
     ExecRuntimeState &st;
     DagCteCache *prev;
-    explicit ScopedSuppressDagCseGuardWin(ExecRuntimeState &s) : st(s), prev(s.dag_cte_cache) { st.dag_cte_cache = nullptr; }
-    ~ScopedSuppressDagCseGuardWin() { st.dag_cte_cache = prev; }
-    ScopedSuppressDagCseGuardWin(const ScopedSuppressDagCseGuardWin &) = delete;
-    ScopedSuppressDagCseGuardWin &operator=(const ScopedSuppressDagCseGuardWin &) = delete;
+    explicit ScopedSuppressDagCseGuard(ExecRuntimeState &s) : st(s), prev(s.dag_cte_cache) { st.dag_cte_cache = nullptr; }
+    ~ScopedSuppressDagCseGuard() { st.dag_cte_cache = prev; }
+    ScopedSuppressDagCseGuard(const ScopedSuppressDagCseGuard &) = delete;
+    ScopedSuppressDagCseGuard &operator=(const ScopedSuppressDagCseGuard &) = delete;
 };
 
-struct ScopedStoreRefPinGuardWin {
+struct ScopedStoreRefPinGuard {
     std::vector<std::pair<uint64_t, uint32_t>> pinned_cols;
     const TenzzaColumnStoreAPI *api;
-    ScopedStoreRefPinGuardWin(const DeviceTable &tbl, const std::vector<uint8_t> *used_or_null) : api(nullptr) {
+    ScopedStoreRefPinGuard(const DeviceTable &tbl, const std::vector<uint8_t> *used_or_null = nullptr) : api(nullptr) {
+        PinUsed(tbl, used_or_null);
+    }
+    ScopedStoreRefPinGuard(const DeviceTable &tbl, const std::vector<uint8_t> &used) : api(nullptr) {
+        PinUsed(tbl, &used);
+    }
+    ~ScopedStoreRefPinGuard() {
+        if (!api || !api->set_table_pinned) return;
+        for (size_t i = 0u; i < pinned_cols.size(); ++i) {
+            const uint32_t cid = pinned_cols[i].second;
+            (void)api->set_table_pinned(pinned_cols[i].first, &cid, 1u, 0, nullptr);
+        }
+    }
+    ScopedStoreRefPinGuard(const ScopedStoreRefPinGuard &) = delete;
+    ScopedStoreRefPinGuard &operator=(const ScopedStoreRefPinGuard &) = delete;
+
+private:
+    void PinUsed(const DeviceTable &tbl, const std::vector<uint8_t> *used_or_null) {
 #ifdef TENZZA_PACKED_VARCHAR_130
         api = NativeEngineBackend::FastGpuColumnStoreAPI();
         if (!api || !api->set_table_pinned || !api->pinned_bytes) { api = nullptr; return; }
@@ -64,15 +81,6 @@ struct ScopedStoreRefPinGuardWin {
         (void)tbl; (void)used_or_null;
 #endif
     }
-    ~ScopedStoreRefPinGuardWin() {
-        if (!api || !api->set_table_pinned) return;
-        for (size_t i = 0u; i < pinned_cols.size(); ++i) {
-            const uint32_t cid = pinned_cols[i].second;
-            (void)api->set_table_pinned(pinned_cols[i].first, &cid, 1u, 0, nullptr);
-        }
-    }
-    ScopedStoreRefPinGuardWin(const ScopedStoreRefPinGuardWin &) = delete;
-    ScopedStoreRefPinGuardWin &operator=(const ScopedStoreRefPinGuardWin &) = delete;
 };
 
 inline bool ExprTouchesVarcharWin(const Expression &expr) {
@@ -110,18 +118,7 @@ inline uint64_t EstimateWindowScratchBytes(const ExecNode &node, const DeviceTab
             any_heavy = true;
         }
     }
-    if (input_opt && !any_vkey && !any_vval) {
-        std::vector<uint8_t> u(input_opt->columns.size(), 0u);
-        for (size_t w = 0u; w < node.expressions.size(); ++w) {
-            if (win_needed_or_null && w < win_needed_or_null->size() && !(*win_needed_or_null)[w]) continue;
-            if (node.expressions[w] && node.expressions[w]->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
-                const auto &we = node.expressions[w]->Cast<BoundWindowExpression>();
-                for (size_t i = 0u; i < we.partitions.size(); ++i)
-                    if (we.partitions[i] && we.partitions[i]->return_type.id() == LogicalTypeId::VARCHAR) any_vkey = true;
-            }
-        }
-        (void)u;
-    }
+    (void)input_opt;
     uint64_t bpr = 64ULL;
     if (any_vkey) bpr = std::max<uint64_t>(bpr, 160ULL);
     if (any_heavy) bpr = std::max<uint64_t>(bpr, any_vval ? 224ULL : 160ULL);
@@ -297,8 +294,8 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
     for (size_t w = 0u; w < node.expressions.size(); ++w)
         if (!win_needed_or_null || w >= win_needed_or_null->size() || (*win_needed_or_null)[w])
             CollectBoundWindowAllRefsLocal(input, node.expressions[w]->Cast<BoundWindowExpression>(), win_used);
-    ScopedStoreRefPinGuardWin pin_guard(input, &win_used);
-    ScopedSuppressDagCseGuardWin no_cse_guard(state);
+    ScopedStoreRefPinGuard pin_guard(input, &win_used);
+    ScopedSuppressDagCseGuard no_cse_guard(state);
 
     DeviceColumn part_u8;
     if (!ComputeChunkedPartitionIdsU8OnGpu(state, input, part_exprs, num_parts, part_u8)) return false;
@@ -454,7 +451,7 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
     const PhysicalNodePlan *saved_plan = state.active_node_plan;
     DeviceTable base_in;
     if (pre_in_or_null) {
-        base_in = std::move(*pre_in_or_null);
+        base_in = ShareTable(*pre_in_or_null);
     } else {
         state.active_node_plan = nullptr;
         try { base_in = ExecuteExecNode(state, *win_node.children[0]); } catch (...) { state.active_node_plan = saved_plan; throw; }
@@ -508,8 +505,8 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
         if (!any_late) can_late_mat = false;
     }
 
-    ScopedStoreRefPinGuardWin pin_guard(base_in, nullptr);
-    ScopedSuppressDagCseGuardWin no_cse_guard(state);
+    ScopedStoreRefPinGuard pin_guard(base_in, nullptr);
+    ScopedSuppressDagCseGuard no_cse_guard(state);
     DeviceColumn part_u8;
     if (num_parts > 1u) {
         bool part_ok = false;

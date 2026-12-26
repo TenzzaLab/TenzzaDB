@@ -351,7 +351,8 @@ bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const Exe
 bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const ExecNode &top_node, DeviceTable &out_table) {
     const bool is_topn = (top_node.kind == ExecNodeKind::TOP_N), is_limit = (top_node.kind == ExecNodeKind::LIMIT);
     if ((!is_topn && !is_limit) || !top_node.has_limit || top_node.limit_val < 0LL ||
-        (top_node.has_offset && top_node.offset_val < 0LL) || (is_topn && top_node.orders.empty()) ||
+        (top_node.has_offset && top_node.offset_val < 0LL) ||
+        (is_topn && (top_node.orders.empty() || top_node.orders.size() > TENZZA_SORT_MAX_KEYS)) ||
         !state.forced_variant.empty() || top_node.children.size() != 1u || !top_node.children[0]) return false;
     const uint64_t lim = static_cast<uint64_t>(top_node.limit_val);
     const uint64_t off = (top_node.has_offset && top_node.offset_val > 0LL) ? static_cast<uint64_t>(top_node.offset_val) : 0ULL;
@@ -405,7 +406,10 @@ bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const E
         for (size_t p = 0u; p < outer_projs.size(); ++p)
             for (size_t i = 0u; i < outer_projs[p]->output_bindings.size(); ++i) obmaps[p][PackBindingKey(outer_projs[p]->output_bindings[i])] = i;
         for (size_t o = 0u; o < top_node.orders.size(); ++o) {
-            if (!top_node.orders[o].expression || ExprContainsErrorFunction(*top_node.orders[o].expression)) return false;
+            if (!top_node.orders[o].expression) return false;
+            CheckNonBinaryCollationOrThrow(*top_node.orders[o].expression);
+            if (top_node.orders[o].expression->IsVolatile() || top_node.orders[o].expression->HasSubquery() ||
+                ExprContainsErrorFunction(*top_node.orders[o].expression)) return false;
             unique_ptr<Expression> cp = top_node.orders[o].expression->Copy(); size_t bud = 256u;
             for (size_t p = 0u; p < outer_projs.size(); ++p) if (!InlineSingleProjLayer(cp, *outer_projs[p], obmaps[p], bud)) return false;
             // Remap DISTINCT output bindings -> DISTINCT child bindings if they differ.
@@ -426,7 +430,10 @@ bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const E
             }
             unique_ptr<Expression> norm;
             std::unordered_set<idx_t> orefs; bool obad = false;
-            if (!InlineNormalizeStoreExpr(stack, *cp, 256u, norm) || ExprContainsErrorFunction(*norm) ||
+            if (!InlineNormalizeStoreExpr(stack, *cp, 256u, norm)) return false;
+            CheckNonBinaryCollationOrThrow(*norm);
+            if (norm->IsVolatile() || norm->HasSubquery() || ExprContainsErrorFunction(*norm) ||
+                !IsOrdDistOrderEligibleType(norm->return_type) || norm->return_type.id() == LogicalTypeId::TIME_TZ ||
                 !ast_analysis::CollectExprRefsAst(*norm, obinds, orefs, obad) || obad || !orefs.empty()) return false;
             inlined_top_ords.push_back(std::move(norm));
         }
@@ -475,7 +482,9 @@ bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const E
         for (size_t o = 0u; o < inlined_top_ords.size(); ++o) {
             TenzzaSortKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(ktbl.columns.size());
             ks.order_flags = gpu_micro::EncodeOrderFlags(top_node.orders[o].type, top_node.orders[o].null_order);
-            ktbl.columns.push_back(EvaluateExprOnGpu(state, obase, *inlined_top_ords[o], ExprLoweringSite::PROJECTION));
+            DeviceColumn sc = EvaluateExprOnGpu(state, obase, *inlined_top_ords[o], ExprLoweringSite::PROJECTION);
+            if (sc.IsTransientDict()) EnsureFlatOnGpu(sc, state.device_id);
+            ktbl.columns.push_back(std::move(sc));
             ksp.push_back(ks);
         }
         obase = DeviceTable();

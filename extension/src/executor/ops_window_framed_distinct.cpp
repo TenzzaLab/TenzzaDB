@@ -246,6 +246,8 @@ bool TryExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTa
     DeviceColumn p_val = GatherColumn(s_val, d_surv_s.As<int32_t>(), surv_n, false, state.device_id);
     s_val = DeviceColumn();
     if (p_val.IsNativeNested()) p_val = EncodeNativeNestedSortKeyOnGpu(p_val, state.device_id);
+    else if (p_val.logical_type.id() == LogicalTypeId::INTERVAL || p_val.logical_type.id() == LogicalTypeId::TIME_TZ)
+        p_val = MakeTemporalComparisonKey(state, p_val);
     else if (p_val.IsTransientDict()) EnsureFlatOnGpu(p_val, state.device_id);
     else if (p_val.IsIndexedStoreRef() && !p_val.CanUseIndexedFlexStr()) EnsureFlatOnGpu(p_val, state.device_id);
     pair_tbl.columns.push_back(std::move(p_val));

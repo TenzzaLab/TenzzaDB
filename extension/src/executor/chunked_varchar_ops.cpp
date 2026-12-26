@@ -12,6 +12,7 @@
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
@@ -52,39 +53,8 @@ thread_local int t_chunked_agg_depth = 0;
 thread_local int t_chunked_fixed_depth = 0;
 
 struct ScopedDepthInc { int &r; explicit ScopedDepthInc(int &x) : r(x) { ++r; } ~ScopedDepthInc() { --r; } };
-
-// Ephemeral chunk/partition tables allocate fresh buffers per chunk; suppress
-// `dag_cte_cache` CSE storage so per-chunk VARCHAR intermediates never accumulate.
-struct ScopedSuppressDagCseGuard {
-    ExecRuntimeState &st;
-    DagCteCache *prev;
-    explicit ScopedSuppressDagCseGuard(ExecRuntimeState &s) : st(s), prev(s.dag_cte_cache) { st.dag_cte_cache = nullptr; }
-    ~ScopedSuppressDagCseGuard() { st.dag_cte_cache = prev; }
-    ScopedSuppressDagCseGuard(const ScopedSuppressDagCseGuard &) = delete;
-    ScopedSuppressDagCseGuard &operator=(const ScopedSuppressDagCseGuard &) = delete;
-};
-
-struct ScopedStoreRefPinGuard {
-    std::vector<std::pair<uint64_t, uint32_t>> pinned_cols;
-    const TenzzaColumnStoreAPI *api;
-    ScopedStoreRefPinGuard(const DeviceTable &tbl, const std::vector<uint8_t> &used) : api(nullptr) {
-#ifdef TENZZA_PACKED_VARCHAR_130
-        api = NativeEngineBackend::FastGpuColumnStoreAPI();
-        if (!api || !api->set_table_pinned || !api->pinned_bytes) { api = nullptr; return; }
-        for (size_t c = 0u; c < tbl.columns.size(); ++c) {
-            if ((c < used.size() && !used[c]) || !tbl.columns[c].IsStoreRef()) continue;
-            const uint64_t before = api->pinned_bytes(); uint64_t after = before; const uint32_t cid = tbl.columns[c].ref_col_idx;
-            if (api->set_table_pinned(tbl.columns[c].ref_table_hash, &cid, 1u, 1, &after) == 0 && after > before) pinned_cols.push_back(std::make_pair(tbl.columns[c].ref_table_hash, cid));
-        }
-#else
-        (void)tbl; (void)used;
-#endif
-    }
-    ~ScopedStoreRefPinGuard() {
-        if (!api || !api->set_table_pinned) return;
-        for (size_t i = 0u; i < pinned_cols.size(); ++i) { const uint32_t cid = pinned_cols[i].second; (void)api->set_table_pinned(pinned_cols[i].first, &cid, 1u, 0, nullptr); }
-    }
-};
+using ops_detail::ScopedStoreRefPinGuard;
+using ops_detail::ScopedSuppressDagCseGuard;
 
 bool ComputeKeyHashMaskModPOnGpu(ExecRuntimeState &state, const DeviceTable &chunk, const ExecNode &agg_node,
                                  uint32_t num_parts, uint32_t part_id, DeviceColumn &mask_out) {
@@ -333,7 +303,8 @@ void TrimOversizedFlatVarcharSlack(DeviceTable &tbl, int32_t dev) {
 
 bool EvalChunkedFixedExprCore(ExecRuntimeState &state, const DeviceTable &in, const Expression &expr, ExprLoweringSite site, DeviceColumn &out_col) {
     TenzzaDType odt = TENZZA_DTYPE_I64;
-    if (expr.return_type.id() == LogicalTypeId::VARCHAR || !TryMapLogicalTypeToBridgeDType(expr.return_type, odt)) return false;
+    if (expr.return_type.id() == LogicalTypeId::VARCHAR || !TryMapLogicalTypeToBridgeDType(expr.return_type, odt) ||
+        in.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     std::vector<uint8_t> used(in.columns.size(), 0u); fused_stage_op::CollectExprColRefs(in, expr, used);
     if (std::find(used.begin(), used.end(), static_cast<uint8_t>(1u)) == used.end()) return false;
     const bool has_fmask = in.has_filter_bitmask && !in.filter_bitmask.Empty();
@@ -561,7 +532,7 @@ bool IsSingleArgCountDistinctAgg(const Expression &expr) {
         agg.children.size() != 1u || !agg.children[0]) return false;
     if (CanonicalFuncName(agg) != "count") return false;
     const LogicalType &ct = agg.children[0]->return_type;
-    return !ct.IsNested() && ct.id() != LogicalTypeId::INTERVAL;
+    return !ct.IsNested() && ct.id() != LogicalTypeId::INTERVAL && ct.id() != LogicalTypeId::TIME_TZ;
 }
 
 bool DedupSingleColValuesOnGpu(ExecRuntimeState &state, DeviceColumn &&in_col, DeviceColumn &out_col) {

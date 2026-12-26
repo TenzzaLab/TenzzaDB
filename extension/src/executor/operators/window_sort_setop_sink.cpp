@@ -572,6 +572,7 @@ bool TryExecuteLocalDictTopNOverDistinct(ExecRuntimeState &state, const ExecNode
         dlh = dlopen(GetPrimitivesApi().library_path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
     }
     if (!dlh) return false;
+    struct DlCloseGuard { void *h; ~DlCloseGuard() { if (h) dlclose(h); } } dl_guard{dlh};
     PrepFn ld_prep = nullptr; MatFn ld_mat = nullptr; DestFn ld_dest = nullptr;
     void *p0 = dlsym(dlh, "tenzza_storage_local_dict_weights_prepare");
     void *p1 = dlsym(dlh, "tenzza_storage_local_dict_weights_materialize");
@@ -581,7 +582,8 @@ bool TryExecuteLocalDictTopNOverDistinct(ExecRuntimeState &state, const ExecNode
 
     DeviceTable scan_tbl;
     { ScopedWssActivePlanGuard rp(state, nullptr); scan_tbl = ExecuteExecNode(state, leaf); }
-    if (IsHostBackedTable(scan_tbl) || scan_tbl.has_filter_bitmask || scan_tbl.columns.size() != 1u) return false;
+    if (IsHostBackedTable(scan_tbl) || scan_tbl.has_filter_bitmask ||
+        !scan_tbl.filter_surviving_row_ids.Empty() || scan_tbl.columns.size() != 1u) return false;
     const DeviceColumn &col = scan_tbl.columns[0];
     if (!col.IsDirectStoreRef() || col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
         col.row_count < 100000ULL || col.row_count != col.ref_table_rows || col.device_id != state.device_id) return false;
@@ -690,8 +692,9 @@ bool TryExecuteDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &
 
     std::vector<TenzzaAggSpec> as(1u); std::memset(&as[0], 0, sizeof(TenzzaAggSpec)); as[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;
     std::vector<LogicalType> at(1u, LogicalType::BIGINT); std::vector<TenzzaDType> ad(1u, TENZZA_DTYPE_I64); std::vector<uint64_t> av(1u, 0ULL);
+    const bool t1 = IsWssTier1Base(state, &node.phys_plan);
     DeviceBuffer d_rep; std::vector<DeviceColumn> ok, oa; TenzzaAggResultDesc rdesc{}; bool ran_fused = false;
-    if (any_ek && GetNativeAnalyticalApi().HasGroupedAggFused() && kbase.columns.size() <= 255u) {
+    if (!t1 && any_ek && GetNativeAnalyticalApi().HasGroupedAggFused() && kbase.columns.size() <= 255u) {
         const size_t nk = ikeys.size(); std::vector<TenzzaAggKeySpec> fks(nk); std::vector<LoweredExprProgram> kprogs(nk); std::vector<uint8_t> is_ek(nk, 0u);
         std::vector<LogicalType> fkt; std::vector<TenzzaDType> fkd; std::vector<std::vector<TenzzaColumnView>> pkv(nk); bool lok = true;
         for (size_t k = 0u; k < nk && lok; ++k) {
@@ -1066,6 +1069,10 @@ DeviceTable MaterializeSetOpResultFromSideIds(ExecRuntimeState &state, const Exe
     for (size_t c = 0u; c < ncols; ++c) {
         if (SameBaseStoreRefCol(lhs.columns[c], rhs.columns[c]) && lhs.columns[c].dtype == TENZZA_DTYPE_VARCHAR) {
             out.columns.push_back(ComposeSharedStoreRefSetOpOutput(state, lhs.columns[c], rhs.columns[c], is_lhs, lidx, ridx, out_n));
+        } else if (rhs.row_count == 0ULL && lhs.columns[c].dtype == TENZZA_DTYPE_VARCHAR && lhs.columns[c].IsStoreRef()) {
+            out.columns.push_back(GatherColumn(lhs.columns[c], lidx.data.As<int32_t>(), out_n, false, state.device_id));
+        } else if (lhs.row_count == 0ULL && rhs.columns[c].dtype == TENZZA_DTYPE_VARCHAR && rhs.columns[c].IsStoreRef()) {
+            out.columns.push_back(GatherColumn(rhs.columns[c], ridx.data.As<int32_t>(), out_n, false, state.device_id));
         } else {
             DeviceColumn lg = GatherColumn(lhs.columns[c], lidx.data.As<int32_t>(), out_n, true, state.device_id);
             DeviceColumn rg = GatherColumn(rhs.columns[c], ridx.data.As<int32_t>(), out_n, true, state.device_id);
@@ -1130,7 +1137,7 @@ bool TryExecutePartitionedVarcharSetOp(ExecRuntimeState &state, const ExecNode &
     uint32_t np = 8u;
     while (np < raw_p && np < 32u) np <<= 1u;
 
-    ScopedStoreRefPinGuardWin pin_l(lhs, nullptr), pin_r(rhs, nullptr);
+    ScopedStoreRefPinGuard pin_l(lhs, nullptr), pin_r(rhs, nullptr);
     vector<unique_ptr<Expression>> ref_exprs; std::vector<const Expression *> kexprs;
     ref_exprs.reserve(ncols); kexprs.reserve(ncols);
     for (size_t c = 0u; c < ncols; ++c) {
@@ -1183,11 +1190,21 @@ bool TryExecutePartitionedVarcharSetOp(ExecRuntimeState &state, const ExecNode &
     }
     if (out_parts.size() == 1u) { out_table = std::move(out_parts[0]); return true; }
 
-    // Stitch shared VARCHAR StoreRef columns purely via 4-byte base row IDs (zero flat unpack!).
+    // Stitch shared VARCHAR StoreRef columns purely via 4-byte base row IDs when every
+    // partition retained a valid indexed StoreRef over the same base column; otherwise
+    // fall back to ConcatDeviceTablesOnGpu (e.g. empty-side or dict-transient promotions).
     DeviceTable final_t; final_t.row_count = total_out_n; final_t.device_id = state.device_id;
     final_t.bindings = node.output_bindings; final_t.columns.reserve(ncols);
     for (size_t c = 0u; c < ncols; ++c) {
-        if (shared_vref[c]) {
+        bool can_stitch_rids = (shared_vref[c] != 0u);
+        for (size_t i = 0u; can_stitch_rids && i < out_parts.size(); ++i) {
+            const DeviceColumn &pc = out_parts[i].columns[c];
+            if (!pc.IsIndexedStoreRef() || pc.indexed_row_ids.Empty() ||
+                !SameBaseStoreRefCol(pc, lhs.columns[c])) {
+                can_stitch_rids = false;
+            }
+        }
+        if (can_stitch_rids) {
             DeviceBuffer all_rids(total_out_n * sizeof(int32_t), state.device_id);
             uint64_t off = 0ULL; bool any_null = false;
             for (size_t i = 0u; i < out_parts.size(); ++i) {

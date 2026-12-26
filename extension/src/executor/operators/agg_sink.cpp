@@ -505,7 +505,7 @@ DeviceTable ExecuteSingleShotWithHints(
         }
     }
     std::vector<uint8_t> all_in_used(input.columns.size(), 1u);
-    ScopedStoreRefPinGuardDist agg_pin_guard(input, all_in_used);
+    ScopedStoreRefPinGuard agg_pin_guard(input, all_in_used);
 
     if (input.has_filter_bitmask) {
         bool need_compact = false, has_cv = false, has_wv = false;

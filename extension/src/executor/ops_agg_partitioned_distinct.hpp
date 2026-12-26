@@ -37,45 +37,6 @@ namespace duckdb {
 namespace tenzza {
 namespace ops_detail {
 
-struct ScopedSuppressDagCseGuardDist {
-    ExecRuntimeState &st;
-    DagCteCache *prev;
-    explicit ScopedSuppressDagCseGuardDist(ExecRuntimeState &s) : st(s), prev(s.dag_cte_cache) { st.dag_cte_cache = nullptr; }
-    ~ScopedSuppressDagCseGuardDist() { st.dag_cte_cache = prev; }
-    ScopedSuppressDagCseGuardDist(const ScopedSuppressDagCseGuardDist &) = delete;
-    ScopedSuppressDagCseGuardDist &operator=(const ScopedSuppressDagCseGuardDist &) = delete;
-};
-
-struct ScopedStoreRefPinGuardDist {
-    std::vector<std::pair<uint64_t, uint32_t>> pinned_cols;
-    const TenzzaColumnStoreAPI *api;
-    ScopedStoreRefPinGuardDist(const DeviceTable &tbl, const std::vector<uint8_t> &used) : api(nullptr) {
-#ifdef TENZZA_PACKED_VARCHAR_130
-        api = NativeEngineBackend::FastGpuColumnStoreAPI();
-        if (!api || !api->set_table_pinned || !api->pinned_bytes) { api = nullptr; return; }
-        for (size_t c = 0u; c < tbl.columns.size(); ++c) {
-            if ((c < used.size() && !used[c]) || !tbl.columns[c].IsStoreRef()) continue;
-            const uint64_t before = api->pinned_bytes(); uint64_t after = before;
-            const uint32_t cid = tbl.columns[c].ref_col_idx;
-            if (api->set_table_pinned(tbl.columns[c].ref_table_hash, &cid, 1u, 1, &after) == 0 && after > before) {
-                pinned_cols.push_back(std::make_pair(tbl.columns[c].ref_table_hash, cid));
-            }
-        }
-#else
-        (void)tbl; (void)used;
-#endif
-    }
-    ~ScopedStoreRefPinGuardDist() {
-        if (!api || !api->set_table_pinned) return;
-        for (size_t i = 0u; i < pinned_cols.size(); ++i) {
-            const uint32_t cid = pinned_cols[i].second;
-            (void)api->set_table_pinned(pinned_cols[i].first, &cid, 1u, 0, nullptr);
-        }
-    }
-    ScopedStoreRefPinGuardDist(const ScopedStoreRefPinGuardDist &) = delete;
-    ScopedStoreRefPinGuardDist &operator=(const ScopedStoreRefPinGuardDist &) = delete;
-};
-
 inline bool AggNodeHasDistinctExpr(const ExecNode &node) {
     for (size_t a = 0u; a < node.expressions.size(); ++a) {
         if (node.expressions[a] &&
@@ -296,7 +257,7 @@ inline bool IsSingleArgCountDistinctForSkew(const Expression &expr) {
     if (!agg.IsDistinct() || (agg.order_bys && !agg.order_bys->orders.empty()) ||
         agg.children.size() != 1u || !agg.children[0] || CanonicalFuncName(agg) != "count") return false;
     const LogicalType &ct = agg.children[0]->return_type;
-    return !ct.IsNested() && ct.id() != LogicalTypeId::INTERVAL;
+    return !ct.IsNested() && ct.id() != LogicalTypeId::INTERVAL && ct.id() != LogicalTypeId::TIME_TZ;
 }
 
 inline bool HashSingleValModU8Dist(ExecRuntimeState &state, const DeviceColumn &col, uint32_t np,
@@ -386,7 +347,7 @@ inline bool TryExecuteSkewedDistinctSliceChunkedOnGpu(
         for (size_t i = 0u; i < below_projs.back()->expressions.size(); ++i)
             if (below_projs.back()->expressions[i]) fused_stage_op::CollectExprColRefs(slice_in, *below_projs.back()->expressions[i], used);
     } else CollectAggExprUsedCols(agg_node, slice_in, true, used);
-    ScopedStoreRefPinGuardDist pin_s(slice_in, used);
+    ScopedStoreRefPinGuard pin_s(slice_in, used);
 
     const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const uint64_t chunk_cap = (hr < (2ULL << 30)) ? 524288ULL : ((hr < (3584ULL << 20)) ? 1048576ULL : 2097152ULL);
@@ -678,8 +639,8 @@ inline bool TryExecutePartitionedDistinctAggOnInput(
     std::vector<uint8_t> used_cols(input.columns.size(), 0u), key_used(input.columns.size(), 0u);
     CollectAggExprUsedCols(agg_node, input, true, used_cols);
     CollectAggExprUsedCols(agg_node, input, false, key_used);
-    ScopedStoreRefPinGuardDist pin_g(input, used_cols);
-    ScopedSuppressDagCseGuardDist no_cse_g(state);
+    ScopedStoreRefPinGuard pin_g(input, used_cols);
+    ScopedSuppressDagCseGuard no_cse_g(state);
     bool any_distinct_v = false;
     for (size_t a = 0u; !any_distinct_v && a < agg_node.expressions.size(); ++a) {
         if (!agg_node.expressions[a] || agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
@@ -926,8 +887,8 @@ inline bool TryExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, co
     } else {
         std::fill(used_cols.begin(), used_cols.end(), 1u);
     }
-    ScopedStoreRefPinGuardDist pin_g(base_in, used_cols);
-    ScopedSuppressDagCseGuardDist no_cse_g(state);
+    ScopedStoreRefPinGuard pin_g(base_in, used_cols);
+    ScopedSuppressDagCseGuard no_cse_g(state);
     bool any_distinct_v = false;
     for (size_t a = 0u; !any_distinct_v && a < agg_node.expressions.size(); ++a) {
         if (!agg_node.expressions[a] || agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
