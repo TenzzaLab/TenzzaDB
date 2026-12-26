@@ -833,6 +833,26 @@ bool TryBuildFixedCompDirectView(const std::shared_ptr<tenzza::storage::internal
 }
 
 
+inline uint64_t ComputeTopKEffectiveFreeVram(int32_t device_id) {
+    size_t free_b = 0u, total_b = 0u;
+    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &total_b));
+    TenzzaMemoryArbitratorStats mst{};
+    const bool have_arb =
+        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
+    const uint64_t idle_pool =
+        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
+    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
+    uint64_t eff_free = phys_avail;
+    if (have_arb && mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b =
+            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+        const uint64_t arb_rem =
+            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
+        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
+    }
+    return eff_free;
+}
+
 TopKFastResult TryTopKFastAndCascade(
     const SortKeyColDev *keys_host, uint32_t num_keys,
     const std::vector<PreparedSortExprKey> &expr_keys, const int32_t *key_to_expr_idx,
@@ -846,7 +866,13 @@ TopKFastResult TryTopKFastAndCascade(
     }
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-    const uint64_t soft_cap = prof.ScratchSoftCapBytes(prof.total_vram_bytes);
+    const uint64_t eff_free = ComputeTopKEffectiveFreeVram(device_id);
+    const uint64_t soft_cap =
+        (eff_free == 0ULL)
+            ? 0ULL
+            : std::min<uint64_t>(eff_free, std::max<uint64_t>(prof.ScratchSoftCapBytes(eff_free),
+                                                              eff_free / 4ULL));
+    if (soft_cap <= (4ULL << 20)) return res;
     const uint64_t cap_vram = std::max<uint64_t>(
         target_window * 2ULL, std::min<uint64_t>(kTopKMaxCompactCap, soft_cap / 64ULL));
     const uint64_t compact_cap = std::min<uint64_t>(n, std::min<uint64_t>(kTopKMaxCompactCap, cap_vram));

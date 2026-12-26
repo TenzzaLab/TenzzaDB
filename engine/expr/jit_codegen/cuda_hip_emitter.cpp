@@ -626,6 +626,10 @@ bool CudaHipEmitter::Eligible(const StructuralJitProgram &program) const {
         if (op == TENZZA_EOP_NEG && expr::IsUnsignedIntDType(dtype)) return false;
         if (op == TENZZA_EOP_DIVIDE && !expr::IsFloatDType(dtype) &&
             (registers[ins.src0_reg] != dtype || registers[ins.src1_reg] != dtype)) return false;
+        if ((op == TENZZA_EOP_ROUND || (op >= TENZZA_EOP_BIT_AND && op <= TENZZA_EOP_BIT_NOT)) &&
+            (dtype == TENZZA_DTYPE_I128 ||
+             ((use & 1u) && registers[ins.src0_reg] == TENZZA_DTYPE_I128) ||
+             ((use & 2u) && registers[ins.src1_reg] == TENZZA_DTYPE_I128))) return false;
         registers[ins.dst_reg] = dtype;
     }
     return registers[program.output_reg] == program.output_dtype;

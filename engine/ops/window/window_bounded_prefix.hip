@@ -8,6 +8,125 @@
 namespace tenzza::window::ext {
 namespace {
 
+__host__ __device__ __forceinline__ int WinPrefixClz64(uint64_t x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __clzll(static_cast<long long>(x));
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_clzll(x);
+#else
+    int n = 0;
+    for (int b = 63; b >= 0; --b) {
+        if ((x >> b) & 1ULL) break;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+// Bit-exact DuckDB 1.3.0 AVG(BIGINT/I128) finalizer: emulates IEEE-754 80-bit extended
+// precision (64-bit significand round-to-nearest-even) for
+//   double(Hugeint::Cast<long double>(sum) / static_cast<long double>(cnt))
+// with portable 64-bit integer arithmetic (handles cnt == 0, sum == 0, INT128_MIN).
+__host__ __device__ inline double WinDivI128ByU64ToDoubleExact(TenzzaI128 sum, uint64_t cnt) {
+    if (cnt == 0ULL || (sum.lo == 0ULL && sum.hi == 0LL)) return 0.0;
+    const bool neg = (sum.hi < 0LL);
+    uint64_t lo = sum.lo;
+    uint64_t hi = static_cast<uint64_t>(sum.hi);
+    if (neg) {
+        lo = 0ULL - lo;
+        hi = ~hi + ((lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    const int n_msb = (hi != 0ULL) ? (127 - WinPrefixClz64(hi)) : (63 - WinPrefixClz64(lo));
+    uint64_t m64 = lo;
+    int shift_sum = 0;
+    if (n_msb >= 64) {
+        const uint32_t drop = static_cast<uint32_t>(n_msb - 63);
+        shift_sum = static_cast<int>(drop);
+        uint64_t q = 0ULL;
+        uint64_t half = 0ULL;
+        bool sticky = false;
+        if (drop == 64u) {
+            q = hi;
+            half = (lo >> 63u) & 1ULL;
+            sticky = (lo & 0x7FFFFFFFFFFFFFFFULL) != 0ULL;
+        } else {
+            q = (hi << (64u - drop)) | (lo >> drop);
+            half = (lo >> (drop - 1u)) & 1ULL;
+            sticky = (drop > 1u) && ((lo & ((1ULL << (drop - 1u)) - 1ULL)) != 0ULL);
+        }
+        if (half != 0ULL && (sticky || ((q & 1ULL) != 0ULL))) {
+            ++q;
+            if (q == 0ULL) {
+                q = 1ULL << 63u;
+                ++shift_sum;
+            }
+        }
+        m64 = q;
+    }
+
+    const int m_msb = 63 - WinPrefixClz64(m64);
+    const int d_msb = 63 - WinPrefixClz64(cnt);
+    const uint64_t m_norm = m64 << static_cast<uint32_t>(63 - m_msb);
+    const uint64_t d_norm = cnt << static_cast<uint32_t>(63 - d_msb);
+    int exp_q = (m_msb + shift_sum) - d_msb;
+
+    uint64_t num_hi = 0ULL;
+    uint64_t num_lo = 0ULL;
+    if (m_norm >= d_norm) {
+        num_hi = m_norm >> 1u;
+        num_lo = m_norm << 63u;
+    } else {
+        num_hi = m_norm;
+        num_lo = 0ULL;
+        --exp_q;
+    }
+
+    uint64_t rem = num_hi;
+    uint64_t q64 = 0ULL;
+    for (int i = 63; i >= 0; --i) {
+        const uint64_t top = rem >> 63u;
+        rem = (rem << 1u) | ((num_lo >> static_cast<uint32_t>(i)) & 1ULL);
+        if (top != 0ULL || rem >= d_norm) {
+            rem -= d_norm;
+            q64 |= (1ULL << static_cast<uint32_t>(i));
+        }
+    }
+
+    const uint64_t rhs = d_norm - rem;
+    if (rem > rhs || (rem == rhs && ((q64 & 1ULL) != 0ULL))) {
+        ++q64;
+        if (q64 == 0ULL) {
+            q64 = 1ULL << 63u;
+            ++exp_q;
+        }
+    }
+
+    uint64_t sig53 = q64 >> 11u;
+    const uint64_t rem11 = q64 & 0x7FFULL;
+    if (rem11 > 0x400ULL || (rem11 == 0x400ULL && ((sig53 & 1ULL) != 0ULL))) {
+        ++sig53;
+        if (sig53 >= (1ULL << 53u)) {
+            sig53 >>= 1u;
+            ++exp_q;
+        }
+    }
+
+    const int biased = exp_q + 1023;
+    const uint64_t sign_bits = neg ? (1ULL << 63u) : 0ULL;
+    if (biased >= 2047) {
+        return tenzza::runtime::semantics::BitsToDouble(sign_bits | 0x7FF0000000000000ULL);
+    }
+    if (biased <= 0) {
+        const int rshift = 1 - biased;
+        if (rshift >= 54) return tenzza::runtime::semantics::BitsToDouble(sign_bits);
+        return tenzza::runtime::semantics::BitsToDouble(
+            sign_bits | (sig53 >> static_cast<uint32_t>(rshift)));
+    }
+    const uint64_t bits =
+        sign_bits | (static_cast<uint64_t>(biased) << 52u) | (sig53 & 0x000FFFFFFFFFFFFFULL);
+    return tenzza::runtime::semantics::BitsToDouble(bits);
+}
+
 __global__ void PrepI64RunningSumKernel(const uint32_t *sorted_rows, WinFixedColLight col,
                                         uint64_t n, int64_t *out) {
     const uint8_t fw = col.fixed_width;
@@ -187,8 +306,9 @@ __global__ void EvalI128PrefixBoundedKernel(
             static_cast<int64_t *>(dst_data)[orig_row] = fn == TENZZA_WIN_AVG_TIME_TZ
                 ? static_cast<int64_t>(tenzza::runtime::temporal::EncodeTimeTzUtc(ticks)) : ticks;
         } else {
-            double v = I128ToDouble(frame.sum);
-            if (fn == TENZZA_WIN_AVG) v /= static_cast<double>(frame.count);
+            const double v = (fn == TENZZA_WIN_AVG)
+                                 ? WinDivI128ByU64ToDoubleExact(frame.sum, static_cast<uint64_t>(frame.count))
+                                 : I128ToDouble(frame.sum);
             if (out_dtype == TENZZA_DTYPE_F32) {
                 static_cast<float *>(dst_data)[orig_row] = static_cast<float>(v);
             } else {

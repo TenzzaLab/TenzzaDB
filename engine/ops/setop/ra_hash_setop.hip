@@ -622,7 +622,24 @@ bool TryExecuteHashSetOp(const TenzzaColumnView *lhs_cols, uint64_t lhs_n,
 
     size_t free_vram = 0u, total_vram = 0u;
     if (HipFail(hipMemGetInfo(&free_vram, &total_vram))) return false;
-    if (need_dev > kMaxHashScratchBytes || need_dev > free_vram / 2u) return false;
+    uint64_t eff_free = static_cast<uint64_t>(free_vram);
+    TenzzaMemoryArbitratorStats mst{};
+    if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK) {
+        eff_free = static_cast<uint64_t>(free_vram) + mst.query_pool_cached_bytes;
+        if (mst.effective_budget_bytes > 0ULL) {
+            const uint64_t used_b =
+                mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+            const uint64_t arb_rem = (mst.effective_budget_bytes > used_b)
+                                         ? (mst.effective_budget_bytes - used_b)
+                                         : 0ULL;
+            eff_free = std::min<uint64_t>(eff_free, arb_rem);
+        }
+    } else {
+        eff_free = static_cast<uint64_t>(free_vram) + tenzza_pool_idle_bytes(device_id);
+    }
+    if (need_dev > kMaxHashScratchBytes || eff_free == 0ULL || need_dev > eff_free / 2ULL) {
+        return false;
+    }
 
     const size_t h_col_bytes = static_cast<size_t>(num_cols) * sizeof(SetOpFixedColDev);
     const size_t h_rhs_off = AlignUp(h_col_bytes, 64u);

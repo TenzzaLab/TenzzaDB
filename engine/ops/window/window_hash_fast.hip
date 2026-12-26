@@ -36,6 +36,145 @@ inline uint64_t WinFloorPow2(uint64_t v) {
     return (up == v) ? v : (up >> 1u);
 }
 
+inline uint64_t ComputeWinEffectiveFreeVram(int32_t device_id) {
+    size_t free_b = 0u, total_b = 0u;
+    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &total_b));
+    TenzzaMemoryArbitratorStats mst{};
+    const bool have_arb =
+        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
+    const uint64_t idle_pool =
+        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
+    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
+    uint64_t eff_free = phys_avail;
+    if (have_arb && mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b =
+            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+        const uint64_t arb_rem =
+            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
+        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
+    }
+    return eff_free;
+}
+
+__host__ __device__ __forceinline__ int WinHashClz64(uint64_t x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __clzll(static_cast<long long>(x));
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_clzll(x);
+#else
+    int n = 0;
+    for (int b = 63; b >= 0; --b) {
+        if ((x >> b) & 1ULL) break;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+// Bit-exact DuckDB 1.3.0 AVG(BIGINT/I128) finalizer: emulates IEEE-754 80-bit extended
+// precision (64-bit significand round-to-nearest-even) for
+//   double(Hugeint::Cast<long double>(sum) / static_cast<long double>(cnt))
+// with portable 64-bit integer arithmetic (handles cnt == 0, sum == 0, INT128_MIN).
+__host__ __device__ inline double WinDivI128ByU64ToDoubleExact(TenzzaI128 sum, uint64_t cnt) {
+    if (cnt == 0ULL || (sum.lo == 0ULL && sum.hi == 0LL)) return 0.0;
+    const bool neg = (sum.hi < 0LL);
+    uint64_t lo = sum.lo;
+    uint64_t hi = static_cast<uint64_t>(sum.hi);
+    if (neg) {
+        lo = 0ULL - lo;
+        hi = ~hi + ((lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    const int n_msb = (hi != 0ULL) ? (127 - WinHashClz64(hi)) : (63 - WinHashClz64(lo));
+    uint64_t m64 = lo;
+    int shift_sum = 0;
+    if (n_msb >= 64) {
+        const uint32_t drop = static_cast<uint32_t>(n_msb - 63);
+        shift_sum = static_cast<int>(drop);
+        uint64_t q = 0ULL;
+        uint64_t half = 0ULL;
+        bool sticky = false;
+        if (drop == 64u) {
+            q = hi;
+            half = (lo >> 63u) & 1ULL;
+            sticky = (lo & 0x7FFFFFFFFFFFFFFFULL) != 0ULL;
+        } else {
+            q = (hi << (64u - drop)) | (lo >> drop);
+            half = (lo >> (drop - 1u)) & 1ULL;
+            sticky = (drop > 1u) && ((lo & ((1ULL << (drop - 1u)) - 1ULL)) != 0ULL);
+        }
+        if (half != 0ULL && (sticky || ((q & 1ULL) != 0ULL))) {
+            ++q;
+            if (q == 0ULL) {
+                q = 1ULL << 63u;
+                ++shift_sum;
+            }
+        }
+        m64 = q;
+    }
+
+    const int m_msb = 63 - WinHashClz64(m64);
+    const int d_msb = 63 - WinHashClz64(cnt);
+    const uint64_t m_norm = m64 << static_cast<uint32_t>(63 - m_msb);
+    const uint64_t d_norm = cnt << static_cast<uint32_t>(63 - d_msb);
+    int exp_q = (m_msb + shift_sum) - d_msb;
+
+    uint64_t num_hi = 0ULL;
+    uint64_t num_lo = 0ULL;
+    if (m_norm >= d_norm) {
+        num_hi = m_norm >> 1u;
+        num_lo = m_norm << 63u;
+    } else {
+        num_hi = m_norm;
+        num_lo = 0ULL;
+        --exp_q;
+    }
+
+    uint64_t rem = num_hi;
+    uint64_t q64 = 0ULL;
+    for (int i = 63; i >= 0; --i) {
+        const uint64_t top = rem >> 63u;
+        rem = (rem << 1u) | ((num_lo >> static_cast<uint32_t>(i)) & 1ULL);
+        if (top != 0ULL || rem >= d_norm) {
+            rem -= d_norm;
+            q64 |= (1ULL << static_cast<uint32_t>(i));
+        }
+    }
+
+    const uint64_t rhs = d_norm - rem;
+    if (rem > rhs || (rem == rhs && ((q64 & 1ULL) != 0ULL))) {
+        ++q64;
+        if (q64 == 0ULL) {
+            q64 = 1ULL << 63u;
+            ++exp_q;
+        }
+    }
+
+    uint64_t sig53 = q64 >> 11u;
+    const uint64_t rem11 = q64 & 0x7FFULL;
+    if (rem11 > 0x400ULL || (rem11 == 0x400ULL && ((sig53 & 1ULL) != 0ULL))) {
+        ++sig53;
+        if (sig53 >= (1ULL << 53u)) {
+            sig53 >>= 1u;
+            ++exp_q;
+        }
+    }
+
+    const int biased = exp_q + 1023;
+    const uint64_t sign_bits = neg ? (1ULL << 63u) : 0ULL;
+    if (biased >= 2047) {
+        return tenzza::runtime::semantics::BitsToDouble(sign_bits | 0x7FF0000000000000ULL);
+    }
+    if (biased <= 0) {
+        const int rshift = 1 - biased;
+        if (rshift >= 54) return tenzza::runtime::semantics::BitsToDouble(sign_bits);
+        return tenzza::runtime::semantics::BitsToDouble(
+            sign_bits | (sig53 >> static_cast<uint32_t>(rshift)));
+    }
+    const uint64_t bits =
+        sign_bits | (static_cast<uint64_t>(biased) << 52u) | (sig53 & 0x000FFFFFFFFFFFFFULL);
+    return tenzza::runtime::semantics::BitsToDouble(bits);
+}
+
 __device__ __forceinline__ uint64_t WinSplitMix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -618,8 +757,9 @@ __device__ __forceinline__ uint8_t WriteWinHashAggOutput(const WinHashAggItem &i
             static_cast<int64_t *>(dst_data)[out_row] =
                 tenzza::runtime::temporal::AverageTicks(sum.lo, static_cast<uint64_t>(sum.hi), s.cnt);
         } else {
-            double v = I128ToDouble(sum);
-            if (it.fn == TENZZA_WIN_AVG) v /= static_cast<double>(s.cnt);
+            const double v = (it.fn == TENZZA_WIN_AVG)
+                                 ? WinDivI128ByU64ToDoubleExact(sum, s.cnt)
+                                 : I128ToDouble(sum);
             if (it.out_dtype == TENZZA_DTYPE_F32)
                 static_cast<float *>(dst_data)[out_row] = static_cast<float>(v);
             else static_cast<double *>(dst_data)[out_row] = v;
@@ -1081,7 +1221,8 @@ int32_t TryEvalUnorderedFullPartitionFast(const TenzzaWindowSpec *specs,
     if (!TryBuildWinPartKeySpec(key_cols, part_keys, pk)) return TENZZA_WIN_OK;
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-    const uint64_t soft_cap = prof.ScratchSoftCapBytes(prof.total_vram_bytes);
+    const uint64_t eff_free = ComputeWinEffectiveFreeVram(device_id);
+    const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
     const uint64_t bytes_per_slot =
         sizeof(uint64_t) + static_cast<uint64_t>(count) * sizeof(WinHashAggSlot);
     if (soft_cap <= (4ULL << 20)) return TENZZA_WIN_OK;
@@ -1508,7 +1649,8 @@ int32_t TryQualifyPartitionedTop1Hash(const TenzzaWindowSpec *spec, const WinDev
         IsFixed64WinDType(h_key_cols[spec->num_partition_keys].dtype);
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-    const uint64_t soft_cap = prof.ScratchSoftCapBytes(prof.total_vram_bytes);
+    const uint64_t eff_free = ComputeWinEffectiveFreeVram(device_id);
+    const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
     const uint64_t bytes_per_slot = packed32_ord ? 16ULL : 20ULL;
     if (soft_cap <= (4ULL << 20)) return TENZZA_WIN_OK;
     const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(

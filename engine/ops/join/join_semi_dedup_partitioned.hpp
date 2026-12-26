@@ -774,11 +774,46 @@ bool ExecutePartitionedDedupHashSet(
     const uint32_t max_bits = (prof.max_shared_mem_per_block >= 16384u) ? kMaxPartBits : 8u;
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
 
+    size_t free_b = 0u, tot_b = 0u;
+    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &tot_b));
+    TenzzaMemoryArbitratorStats mst{};
+    const bool have_arb =
+        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
+    const uint64_t idle_pool =
+        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
+    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
+    uint64_t eff_free = phys_avail;
+    uint64_t arb_rem = UINT64_MAX;
+    if (have_arb && mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b =
+            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+        arb_rem = (mst.effective_budget_bytes > used_b)
+                      ? (mst.effective_budget_bytes - used_b)
+                      : 0ULL;
+        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
+    }
+    const bool have_vram_limit =
+        have_hip || (have_arb && mst.effective_budget_bytes > 0ULL) ||
+        (plan->vram_budget_bytes > 0ULL);
+    uint64_t soft_vram = eff_free * 3ULL / 4ULL;
+    if (plan->vram_budget_bytes > 0ULL) {
+        soft_vram = (have_hip || (have_arb && mst.effective_budget_bytes > 0ULL))
+                        ? std::min<uint64_t>(plan->vram_budget_bytes, soft_vram)
+                        : plan->vram_budget_bytes;
+    }
+    if (have_vram_limit && soft_vram == 0ULL) return false;
+    const bool tight_arb = (arb_rem < (4ULL << 30)) || (eff_free < (4ULL << 30));
+
     uint32_t pbits = std::min<uint32_t>(max_bits, 8u);
+    const uint64_t part_target =
+        tight_arb ? std::min<uint64_t>(l2_target, std::max<uint64_t>(2ULL << 20, eff_free / 256ULL))
+                  : l2_target;
+    const uint64_t part_ndv_basis =
+        tight_arb ? std::max<uint64_t>(est_ndv, build_rows / 4ULL) : est_ndv;
     while (pbits < max_bits) {
-        const uint64_t part_u = (est_ndv + (1ULL << pbits) - 1ULL) >> pbits;
+        const uint64_t part_u = (part_ndv_basis + (1ULL << pbits) - 1ULL) >> pbits;
         const uint64_t part_slots = NextPow2Unbounded(std::max<uint64_t>(64ULL, part_u * 2ULL));
-        if (part_slots * sizeof(uint64_t) * 2ULL <= l2_target) break;
+        if (part_slots * sizeof(uint64_t) * 2ULL <= part_target) break;
         ++pbits;
     }
     const uint32_t nparts = 1u << pbits;
@@ -799,16 +834,10 @@ bool ExecutePartitionedDedupHashSet(
     }
     const size_t scan_tb = std::max<size_t>(256u, std::max(scan_tb_b, scan_tb_p));
 
-    size_t free_b = 0u, tot_b = 0u;
-    (void)hipMemGetInfo(&free_b, &tot_b);
-    const uint64_t soft_vram = (plan->vram_budget_bytes > 0ULL)
-                                   ? std::min<uint64_t>(plan->vram_budget_bytes,
-                                                        static_cast<uint64_t>(free_b) * 3ULL / 4ULL)
-                                   : (static_cast<uint64_t>(free_b) * 3ULL / 4ULL);
     const uint64_t max_rows = std::max(build_rows, probe_rows);
     const bool cache_varchar_hash =
-        is_varchar && (max_rows * sizeof(uint64_t) <= (512ULL << 20)) &&
-        (soft_vram == 0ULL || max_rows * sizeof(uint64_t) * 4ULL <= soft_vram);
+        is_varchar && !tight_arb && (max_rows * sizeof(uint64_t) <= (512ULL << 20)) &&
+        (!have_vram_limit || max_rows * sizeof(uint64_t) * 4ULL <= soft_vram);
 
     const uint64_t avg_part_slots =
         NextPow2Unbounded(std::max<uint64_t>(64ULL, ((build_rows + nparts - 1ULL) / nparts) * 2ULL));
@@ -847,7 +876,7 @@ bool ExecutePartitionedDedupHashSet(
         return false;
     }
     if (plan->vram_budget_bytes > 0ULL && need > plan->vram_budget_bytes) return false;
-    if (soft_vram > 0ULL && need > soft_vram) return false;
+    if (have_vram_limit && need > soft_vram) return false;
 
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneFor(need), need, device_id);

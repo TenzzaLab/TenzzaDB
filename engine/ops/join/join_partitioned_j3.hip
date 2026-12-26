@@ -1311,8 +1311,23 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
 
     if (!act_parts.empty()) {
         size_t free_b = 0u, tot_b = 0u;
-        (void)hipMemGetInfo(&free_b, &tot_b);
-        const uint64_t soft_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+        const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &tot_b));
+        TenzzaMemoryArbitratorStats mst{};
+        const bool have_arb = (tenzza_mem_arbitrator_stats(dev, &mst) == TENZZA_PRIM_OK);
+        const uint64_t idle_pool =
+            have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
+        const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
+        uint64_t eff_free = phys_avail;
+        uint64_t arb_rem = UINT64_MAX;
+        if (have_arb && mst.effective_budget_bytes > 0ULL) {
+            const uint64_t used_b =
+                mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+            arb_rem = (mst.effective_budget_bytes > used_b)
+                          ? (mst.effective_budget_bytes - used_b)
+                          : 0ULL;
+            eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
+        }
+        const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
         const size_t fin_reserve = ZeroMatFinalizeReserveBytes(za);
         const size_t avail_ba = (ba.cap > ba.off + fin_reserve) ? (ba.cap - ba.off - fin_reserve) : 0u;
         const uint64_t min_wave_slots = std::max<uint64_t>(64ULL, max_part_slots);
@@ -1321,9 +1336,16 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
                                         static_cast<uint64_t>(total_dup_rows) * sizeof(uint32_t);
         const uint64_t min_wave_bytes =
             min_wave_slots * sizeof(J3ChainSlot8) + min_wave_dup * sizeof(uint32_t);
-        const uint64_t l2_wave_cap = std::min<uint64_t>(
+        uint64_t l2_wave_cap = std::min<uint64_t>(
             prof.L2PartitionTargetBytes(),
             std::max<uint64_t>(min_wave_bytes, soft_cap / 3ULL));
+        const size_t ba_slack = kScratchAlign * 2u;
+        if (avail_ba > min_wave_bytes + ba_slack) {
+            const uint64_t ba_cap = static_cast<uint64_t>(avail_ba - ba_slack);
+            if (arb_rem < (4ULL << 30) || eff_free < (4ULL << 30) || ba_cap < l2_wave_cap) {
+                l2_wave_cap = std::min<uint64_t>(l2_wave_cap, ba_cap);
+            }
+        }
         const uint64_t wave_cap_bytes = std::max<uint64_t>(
             min_wave_bytes, std::min<uint64_t>(total_ht_bytes, l2_wave_cap));
 

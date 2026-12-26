@@ -1132,6 +1132,28 @@ int32_t RunEmptyCoreJoin(int32_t variant, const TenzzaJoinPlanDesc *plan, uint64
 
 #include "ops/join/join_probe_reduce.hpp"
 
+inline uint64_t ComputeJoinEffectiveFreeVram(int32_t dev, uint64_t *arb_rem_out = nullptr) {
+    size_t free_b = 0u, tot_b = 0u;
+    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &tot_b));
+    TenzzaMemoryArbitratorStats mst{};
+    const bool have_arb = (tenzza_mem_arbitrator_stats(dev, &mst) == TENZZA_PRIM_OK);
+    const uint64_t idle_pool =
+        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
+    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
+    uint64_t eff_free = phys_avail;
+    uint64_t arb_rem = UINT64_MAX;
+    if (have_arb && mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b =
+            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+        arb_rem = (mst.effective_budget_bytes > used_b)
+                      ? (mst.effective_budget_bytes - used_b)
+                      : 0ULL;
+        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
+    }
+    if (arb_rem_out) *arb_rem_out = arb_rem;
+    return eff_free;
+}
+
 int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
                           uint64_t max_cap, const std::vector<JoinKeyColumnDevice> &hb,
                           const std::vector<JoinKeyColumnDevice> &hp, const std::vector<uint8_t> &tail_ops,
@@ -1184,12 +1206,15 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         }
     }
     const auto &german_prof = tenzza::runtime::hw::GetGpuDeviceProfile(dev);
+    uint64_t arb_rem = UINT64_MAX;
+    const uint64_t eff_free = ComputeJoinEffectiveFreeVram(dev, &arb_rem);
+    const bool tight_arb = (arb_rem < (4ULL << 30)) || (eff_free < (4ULL << 30));
     const uint64_t german_b_bytes =
         brows * static_cast<uint64_t>(sizeof(tenzza::string::german::TenzzaGermanStr16));
     const uint64_t german_vram_cap =
-        (german_prof.total_vram_bytes > 0ULL)
-            ? std::clamp<uint64_t>(german_prof.total_vram_bytes / 8ULL, 32ULL << 20, 256ULL << 20)
-            : (128ULL << 20);
+        (eff_free == 0ULL)
+            ? 0ULL
+            : std::min<uint64_t>(eff_free / 8ULL, tight_arb ? (32ULL << 20) : (256ULL << 20));
     const bool want_build_german =
         single_varchar_host && (dict_pp_mode == 0u) && (hb[0].str.encoding_kind == 0u) &&
         (brows > 0ULL) && (german_b_bytes <= german_vram_cap) &&
@@ -1210,8 +1235,21 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO) && !use_smem && anti_equi_no_ndf &&
         (brows > 4096ULL) && (prows >= 32768ULL) && (brows * 10ULL <= prows * 7ULL) &&
         (brows <= anti_bl_blocks * 48ULL) &&
+        (eff_free > 0ULL && anti_bl_blocks * 64ULL * 4ULL <= eff_free) &&
         (plan->vram_budget_bytes == 0ULL || anti_bl_blocks * 64ULL * 4ULL <= plan->vram_budget_bytes);
-    const uint32_t pbits = is_j3 ? ChooseJ3PartBits(plan, brows, dedup_build, dev) : 0u;
+    uint32_t pbits = is_j3 ? ChooseJ3PartBits(plan, brows, dedup_build, dev) : 0u;
+    if (is_j3 && tight_arb && plan->partition_bits == 0u) {
+        const uint32_t max_j3_bits =
+            (german_prof.max_shared_mem_per_block >= 16384u) ? kMaxJ3PartBits : 8u;
+        const uint64_t tight_part_cap = std::max<uint64_t>(2ULL << 20, eff_free / 128ULL);
+        while (pbits < max_j3_bits) {
+            const uint64_t p_rows = (brows + (1ULL << pbits) - 1ULL) >> pbits;
+            const uint64_t p_ht = J3PartSlotsFor(p_rows) * sizeof(J3ChainSlot8) +
+                                  (dedup_build ? 0ULL : p_rows * sizeof(uint32_t));
+            if (p_ht <= tight_part_cap) break;
+            ++pbits;
+        }
+    }
     const uint32_t nparts = is_j3 ? (1u << pbits) : 0u;
     const uint32_t b_hist_blks = is_j3 ? ChooseJ3HistBlocks(brows, dev) : 0u;
     const uint32_t p_hist_blks = is_j3 ? ChooseJ3HistBlocks(prows, dev) : 0u;
@@ -1220,7 +1258,10 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     const size_t max_hist_n = std::max(b_hist_n, p_hist_n);
     const bool j3_need_inactive =
         is_j3 && (J3ProbeCanHaveInactive(plan, hp, equi_nk, tail_count) || use_inline_anti_bloom);
-    const bool j3_cache_hashes = is_j3 && J3ShouldCacheHashes(plan, hb, hp, equi_nk, brows, prows);
+    const bool j3_cache_hashes =
+        is_j3 && !tight_arb &&
+        J3ShouldCacheHashes(plan, hb, hp, equi_nk, brows, prows) &&
+        (eff_free > 0ULL && std::max(brows, prows) * sizeof(uint64_t) * 4ULL <= eff_free);
     const uint64_t ht_cap = is_j3 ? 0ULL : (dir_bkt ? static_cast<uint64_t>(kJ1SmemSlots) : NextPow2(brows * 2ULL));
     size_t scan_tb = 0u;
     if (is_j3) {
@@ -1279,7 +1320,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     const size_t base_need = need;
     auto reduction = (tail_count || is_j3 || bitmask_out || has_probe_fmask || dedup_build) ? ProbeReduction{} :
         PlanProbeReduction(variant, *plan, *res, za, hcols, hb, brows, prows, ht_cap,
-                           JoinLimitsForDevice(dev), sc.d_cap(), need);
+                           JoinLimitsForDevice(dev), dev, sc.d_cap(), need);
     // Optional growth may race another user of the device. Re-establish the
     // original workspace and run ordinary exact probing if it is unavailable.
     if (need > sc.d_cap() && !sc.Ensure(need, kScratchAlign, dev)) {
@@ -1366,6 +1407,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
         VarcharDictPreprobeDesc dict_pp{};
         if (dict_pp_mode != 0u) {
             uint32_t *d_ld_pfx = nullptr;
+            const uint64_t pp_entry_bytes = dedup_build ? 4ULL : 16ULL;
             if (dict_pp_mode == 4u) {
                 const auto &vn = hp[0].str.flex.vn;
                 const uint32_t max_pp_entries = 50331648u;
@@ -1375,11 +1417,12 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                     ScanVNativeLocalDictPrefixKernel<<<1u, 1u, 0, st>>>(
                         vn, max_pp_entries, d_ld_pfx, d_tot);
                     uint32_t h_tot = 0u;
-                    const uint64_t pp_entry_bytes = dedup_build ? 4ULL : 16ULL;
                     if (!HipFail(hipGetLastError()) &&
                         !HipFail(hipMemcpyAsync(&h_tot, d_tot, sizeof(uint32_t), hipMemcpyDeviceToHost, st)) &&
                         !HipFail(hipStreamSynchronize(st)) &&
                         h_tot > 0u && h_tot <= max_pp_entries &&
+                        (eff_free > 0ULL &&
+                         static_cast<uint64_t>(h_tot) * pp_entry_bytes * 4ULL <= eff_free) &&
                         (plan->vram_budget_bytes == 0ULL ||
                          static_cast<uint64_t>(h_tot) * pp_entry_bytes * 4ULL <=
                              plan->vram_budget_bytes) &&
@@ -1391,6 +1434,11 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                 } else {
                     dict_pp_mode = 0u;
                 }
+            }
+            if (dict_pp_mode != 0u && dict_pp_len > 0u &&
+                (eff_free == 0ULL ||
+                 static_cast<uint64_t>(dict_pp_len) * pp_entry_bytes * 4ULL > eff_free)) {
+                dict_pp_mode = 0u;
             }
             if (dict_pp_mode != 0u && dict_pp_len > 0u) {
                 auto *d_dh_out = fb.Alloc<int32_t>(dict_pp_len);

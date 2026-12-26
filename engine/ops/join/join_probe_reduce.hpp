@@ -30,7 +30,8 @@ inline ProbeReduction PlanProbeReduction(int32_t variant, const TenzzaJoinPlanDe
                                         const std::vector<MultiTableColDev> &cols,
                                         const std::vector<JoinKeyColumnDevice> &keys,
                                         uint64_t brows, uint64_t prows, uint64_t ht_cap,
-                                        const JoinDeviceLimits &device, size_t slot_cap, size_t &need) {
+                                        const JoinDeviceLimits &device, int32_t dev,
+                                        size_t slot_cap, size_t &need) {
     if ((variant != TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE && variant != TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST) ||
         !z.enabled || z.num_tables != 2u || !brows || !prows ||
         plan.join_kind != TENZZA_JOIN_INNER || plan.residual_expr_or_null || plan.bloom_pushdown_or_null ||
@@ -108,8 +109,23 @@ inline ProbeReduction PlanProbeReduction(int32_t variant, const TenzzaJoinPlanDe
             // small. Do not make pressure worse by growing a budgeted cache.
             if (stripes > 1u || !device.l2_bytes || std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES")) continue;
             size_t free_bytes = 0u, total_bytes = 0u;
-            if (HipFail(hipMemGetInfo(&free_bytes, &total_bytes)) ||
-                total > free_bytes / (active + 1u)) continue;
+            if (HipFail(hipMemGetInfo(&free_bytes, &total_bytes))) continue;
+            TenzzaMemoryArbitratorStats mst{};
+            const bool have_arb = (tenzza_mem_arbitrator_stats(dev, &mst) == TENZZA_PRIM_OK);
+            const uint64_t idle_pool =
+                have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
+            uint64_t eff_free = static_cast<uint64_t>(free_bytes) + idle_pool;
+            uint64_t arb_rem = UINT64_MAX;
+            if (have_arb && mst.effective_budget_bytes > 0ULL) {
+                const uint64_t used_b =
+                    mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+                arb_rem = (mst.effective_budget_bytes > used_b)
+                              ? (mst.effective_budget_bytes - used_b)
+                              : 0ULL;
+                eff_free = std::min<uint64_t>(eff_free, arb_rem);
+            }
+            if (eff_free == 0ULL || total > eff_free / (active + 1u) ||
+                (arb_rem < (4ULL << 30) && total > eff_free / 4ULL)) continue;
         }
         r.stripes = stripes;
         need = total;

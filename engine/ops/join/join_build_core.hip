@@ -510,8 +510,21 @@ int32_t PrepareStageKeysHost(const TenzzaTableDesc *btbls, uint32_t sidx, uint32
                     (plan.vram_budget_bytes && bytes > plan.vram_budget_bytes), TENZZA_JOIN_ERR_DEVICE_ALLOC);
         if (bytes > tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes) {
             size_t available = 0u, total = 0u;
-            TENZZA_HJ_CHK(HipFail(hipMemGetInfo(&available, &total)) || bytes > available,
-                        TENZZA_JOIN_ERR_DEVICE_ALLOC);
+            TENZZA_HJ_CHK(HipFail(hipMemGetInfo(&available, &total)), TENZZA_JOIN_ERR_DEVICE_ALLOC);
+            TenzzaMemoryArbitratorStats mst{};
+            const bool have_arb = (tenzza_mem_arbitrator_stats(dev, &mst) == TENZZA_PRIM_OK);
+            const uint64_t idle_pool =
+                have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
+            uint64_t eff_free = static_cast<uint64_t>(available) + idle_pool;
+            if (have_arb && mst.effective_budget_bytes > 0ULL) {
+                const uint64_t used_b =
+                    mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+                const uint64_t arb_rem = (mst.effective_budget_bytes > used_b)
+                                             ? (mst.effective_budget_bytes - used_b)
+                                             : 0ULL;
+                eff_free = std::min<uint64_t>(eff_free, arb_rem);
+            }
+            TENZZA_HJ_CHK(eff_free == 0ULL || bytes > eff_free, TENZZA_JOIN_ERR_DEVICE_ALLOC);
         }
         for (uint32_t k = 0; k < plan.num_keys; ++k) {
             const auto op = plan.keys[k].cmp_op;
