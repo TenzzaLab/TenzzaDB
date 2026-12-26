@@ -607,34 +607,68 @@ void WriteCaseMapKeyColumn(DataChunk &chunk, idx_t col_idx, const SubtreeMultiAg
     if (k.output_type.id() == LogicalTypeId::VARCHAR) {
         auto *dst = FlatVector::GetData<string_t>(vec);
         auto &validity = FlatVector::Validity(vec);
-        const bool t_null = k.case_true_val.IsNull();
-        const bool f_null = k.case_false_val.IsNull();
-        const string t_str = t_null ? string() : StringValue::Get(k.case_true_val);
-        const string f_str = f_null ? string() : StringValue::Get(k.case_false_val);
+        const bool tn = k.case_true_val.IsNull(), fn = k.case_false_val.IsNull();
+        const string ts = tn ? string() : StringValue::Get(k.case_true_val);
+        const string fs = fn ? string() : StringValue::Get(k.case_false_val);
         for (idx_t r = 0; r < count; ++r) {
             const size_t idx = start + static_cast<size_t>(r);
-            const bool is_true = (!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL;
-            if (is_true) {
-                if (t_null) {
-                    validity.SetInvalid(r);
-                } else {
-                    dst[r] = StringVector::AddString(vec, t_str);
-                }
-            } else {
-                if (f_null) {
-                    validity.SetInvalid(r);
-                } else {
-                    dst[r] = StringVector::AddString(vec, f_str);
-                }
-            }
+            const bool is_t = (!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL;
+            if (is_t ? tn : fn) validity.SetInvalid(r);
+            else dst[r] = StringVector::AddString(vec, is_t ? ts : fs);
         }
         return;
     }
     for (idx_t r = 0; r < count; ++r) {
         const size_t idx = start + static_cast<size_t>(r);
-        const bool is_true = (!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL;
-        chunk.SetValue(col_idx, r, is_true ? k.case_true_val : k.case_false_val);
+        chunk.SetValue(col_idx, r, ((!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL) ? k.case_true_val : k.case_false_val);
     }
+}
+
+static inline void NormU128ToExt64(unsigned __int128 v, uint64_t &m, int &e) {
+    const uint64_t hi = static_cast<uint64_t>(v >> 64u), lo = static_cast<uint64_t>(v);
+    int msb = hi ? (127 - __builtin_clzll(hi)) : (63 - __builtin_clzll(lo));
+    if (msb < 64) { m = lo << static_cast<unsigned>(63 - msb); e = msb; return; }
+    const unsigned d = static_cast<unsigned>(msb - 63);
+    uint64_t q = static_cast<uint64_t>(v >> d);
+    const unsigned __int128 half = static_cast<unsigned __int128>(1u) << (d - 1u), rem = v - (static_cast<unsigned __int128>(q) << d);
+    if (rem > half || (rem == half && (q & 1ULL))) { if (++q == 0ULL) { q = 1ULL << 63u; ++msb; } }
+    m = q; e = msb;
+}
+
+double DivI128ByU64ScaleToDoubleExact(uint64_t lo, int64_t hi, uint64_t cnt, uint8_t dec_scale) {
+    if (cnt == 0ULL || (hi == 0LL && lo == 0ULL)) return 0.0;
+    const bool neg = (hi < 0LL);
+    unsigned __int128 mag = (static_cast<unsigned __int128>(static_cast<uint64_t>(hi)) << 64u) | lo;
+    if (neg) mag = static_cast<unsigned __int128>(0u) - mag;
+    uint64_t nm = 0ULL, dm = 0ULL; int ne = 0, de = 0;
+    NormU128ToExt64(mag, nm, ne); NormU128ToExt64(static_cast<unsigned __int128>(cnt), dm, de);
+    if (dec_scale > 0u && dec_scale <= 38u) {
+        const double sd = Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[dec_scale]);
+        uint64_t sb = 0ULL, pm = 0ULL; int pe = 0; std::memcpy(&sb, &sd, 8u);
+        NormU128ToExt64(static_cast<unsigned __int128>(dm) * (((1ULL << 52u) | (sb & 0x000FFFFFFFFFFFFFULL)) << 11u), pm, pe);
+        dm = pm; de += (static_cast<int>((sb >> 52u) & 0x7FFu) - 1023) + pe - 126;
+    }
+    int eq = ne - de - (nm < dm ? 1 : 0);
+    const unsigned __int128 num = static_cast<unsigned __int128>(nm) << ((nm >= dm) ? 63u : 64u);
+    uint64_t q64 = static_cast<uint64_t>(num / dm);
+    const uint64_t rem = static_cast<uint64_t>(num % dm), rhs = dm - rem;
+    if (rem > rhs || (rem == rhs && (q64 & 1ULL))) { if (++q64 == 0ULL) { q64 = 1ULL << 63u; ++eq; } }
+    const uint64_t sb = neg ? (1ULL << 63u) : 0ULL; uint64_t bits = sb;
+    if (eq < -1022) {
+        const int sh = -1011 - eq;
+        if (sh <= 64) {
+            uint64_t sig = (sh == 64) ? 0ULL : (q64 >> static_cast<unsigned>(sh));
+            const uint64_t half = 1ULL << static_cast<unsigned>(sh - 1), rsub = (sh == 64) ? q64 : (q64 & ((1ULL << static_cast<unsigned>(sh)) - 1ULL));
+            if (rsub > half || (rsub == half && (sig & 1ULL))) ++sig;
+            bits = sb | sig;
+        }
+    } else {
+        uint64_t s53 = q64 >> 11u; const uint64_t r11 = q64 & 0x7FFULL;
+        if (r11 > 0x400ULL || (r11 == 0x400ULL && (s53 & 1ULL))) { if (++s53 >= (1ULL << 53u)) { s53 >>= 1u; ++eq; } }
+        const int bi = eq + 1023;
+        bits = (bi >= 2047) ? (sb | 0x7FF0000000000000ULL) : (sb | (static_cast<uint64_t>(bi) << 52u) | (s53 & 0x000FFFFFFFFFFFFFULL));
+    }
+    double out = 0.0; std::memcpy(&out, &bits, 8u); return out;
 }
 
 void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
@@ -647,9 +681,7 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
     if (kind == TENZZA_MA_AGG_COUNT_STAR || kind == TENZZA_MA_AGG_COUNT_NONNULL ||
         kind == TENZZA_MA_AGG_COUNT_DISTINCT_I64) {
         auto *dst = FlatVector::GetData<int64_t>(vec);
-        for (idx_t r = 0; r < count; ++r) {
-            dst[r] = static_cast<int64_t>(lo[start + static_cast<size_t>(r)]);
-        }
+        for (idx_t r = 0; r < count; ++r) dst[r] = static_cast<int64_t>(lo[start + static_cast<size_t>(r)]);
         return;
     }
 
@@ -660,24 +692,15 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
             auto *dst = FlatVector::GetData<hugeint_t>(vec);
             for (idx_t r = 0; r < count; ++r) {
                 const size_t idx = start + static_cast<size_t>(r);
-                if (null_if_empty && cnt[idx] == 0) {
-                    validity.SetInvalid(r);
-                    dst[r] = hugeint_t(0);
-                } else {
-                    dst[r].lower = lo[idx];
-                    dst[r].upper = use_hi ? hi[idx] : 0LL;
-                }
+                if (null_if_empty && cnt[idx] == 0) { validity.SetInvalid(r); dst[r] = hugeint_t(0); }
+                else { dst[r].lower = lo[idx]; dst[r].upper = use_hi ? hi[idx] : 0LL; }
             }
         } else {
             auto *dst = FlatVector::GetData<int64_t>(vec);
             for (idx_t r = 0; r < count; ++r) {
                 const size_t idx = start + static_cast<size_t>(r);
-                if (null_if_empty && cnt[idx] == 0) {
-                    validity.SetInvalid(r);
-                    dst[r] = 0LL;
-                } else {
-                    dst[r] = static_cast<int64_t>(lo[idx]);
-                }
+                if (null_if_empty && cnt[idx] == 0) { validity.SetInvalid(r); dst[r] = 0LL; }
+                else dst[r] = static_cast<int64_t>(lo[idx]);
             }
         }
         return;
@@ -685,19 +708,13 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
 
     if (kind == TENZZA_MA_AGG_AVG_I64) {
         auto *dst = FlatVector::GetData<double>(vec);
+        const bool use_f64 = (a.col_type.id() == LogicalTypeId::SMALLINT);
         for (idx_t r = 0; r < count; ++r) {
             const size_t idx = start + static_cast<size_t>(r);
-            if (cnt[idx] == 0) {
-                validity.SetInvalid(r);
-                dst[r] = 0.0;
-            } else {
-                const int64_t h = hi ? hi[idx] : 0LL;
-                const unsigned __int128 u128 =
-                    (static_cast<unsigned __int128>(static_cast<uint64_t>(h)) << 64) |
-                    static_cast<unsigned __int128>(lo[idx]);
-                const __int128 s128 = static_cast<__int128>(u128);
-                dst[r] = static_cast<double>(s128) / static_cast<double>(cnt[idx]);
-            }
+            if (cnt[idx] == 0) { validity.SetInvalid(r); dst[r] = 0.0; continue; }
+            const int64_t h = hi ? hi[idx] : 0LL;
+            dst[r] = use_f64 ? (static_cast<double>(static_cast<__int128>((static_cast<unsigned __int128>(static_cast<uint64_t>(h)) << 64) | lo[idx])) / static_cast<double>(cnt[idx]))
+                             : DivI128ByU64ScaleToDoubleExact(lo[idx], h, static_cast<uint64_t>(cnt[idx]), 0u);
         }
         return;
     }

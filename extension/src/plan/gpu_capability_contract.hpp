@@ -1348,12 +1348,38 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
                 any_key_enc = true;
             }
         }
-        if (any_hugeint &&
-            (name == "&" || name == "|" || name == "#" || name == "xor" || name == "<<" ||
-             name == ">>" || name == "~" || name == "bit_count" || name == "gcd" ||
-             name == "lcm" || (name == "round" && fn.return_type.id() == LogicalTypeId::HUGEINT))) {
-            SetReason(reason_out, "UNSUPPORTED_HUGEINT_FUNCTION: " + fn.function.name);
-            return ExprGpuCapability::UNSUPPORTED;
+        if (any_hugeint) {
+            const bool huge_bit_bin =
+                (name == "&" || name == "|" || name == "#" || name == "xor" || name == "<<" ||
+                 name == ">>");
+            const bool huge_bit_ok =
+                huge_bit_bin && fn.return_type.id() == LogicalTypeId::HUGEINT &&
+                fn.children.size() == 2u &&
+                (fn.children[0]->return_type.id() == LogicalTypeId::HUGEINT ||
+                 fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) &&
+                (fn.children[1]->return_type.id() == LogicalTypeId::HUGEINT ||
+                 fn.children[1]->return_type.id() == LogicalTypeId::SQLNULL);
+            const bool huge_not_ok =
+                (name == "~") && fn.return_type.id() == LogicalTypeId::HUGEINT &&
+                fn.children.size() == 1u &&
+                (fn.children[0]->return_type.id() == LogicalTypeId::HUGEINT ||
+                 fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL);
+            const bool huge_round_ok =
+                (name == "round") && fn.return_type.id() == LogicalTypeId::HUGEINT &&
+                (fn.children.size() == 1u || fn.children.size() == 2u) &&
+                (fn.children[0]->return_type.id() == LogicalTypeId::HUGEINT ||
+                 fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) &&
+                (fn.children.size() == 1u ||
+                 fn.children[1]->return_type.id() == LogicalTypeId::SQLNULL ||
+                 (fn.children[1]->return_type.IsIntegral() &&
+                  fn.children[1]->return_type.id() != LogicalTypeId::UHUGEINT));
+            if ((huge_bit_bin && !huge_bit_ok) || (name == "~" && !huge_not_ok) ||
+                (name == "round" && fn.return_type.id() == LogicalTypeId::HUGEINT &&
+                 !huge_round_ok) ||
+                name == "bit_count" || name == "gcd" || name == "lcm") {
+                SetReason(reason_out, "UNSUPPORTED_HUGEINT_FUNCTION: " + fn.function.name);
+                return ExprGpuCapability::UNSUPPORTED;
+            }
         }
         if (any_key_enc && !IsKeyEncodedFuncHandledNatively(fn, name)) {
             SetReason(reason_out, "UNSUPPORTED_KEY_ENCODED_FUNCTION: " + fn.function.name);

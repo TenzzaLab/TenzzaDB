@@ -15,6 +15,8 @@
 #include "executor/pipeline_executor.hpp"
 #include "plan/func_alias_canonical.hpp"
 
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -27,6 +29,10 @@
 
 namespace duckdb {
 namespace tenzza {
+
+namespace subtree_multi_agg_detail {
+double DivI128ByU64ScaleToDoubleExact(uint64_t lo, int64_t hi, uint64_t cnt, uint8_t dec_scale);
+}
 
 using namespace ops_detail;
 
@@ -60,7 +66,7 @@ private:
 };
 
 enum MorselAggDecompKind { MORSEL_AGG_COUNT = 0, MORSEL_AGG_SUM = 1, MORSEL_AGG_MIN = 2, MORSEL_AGG_MAX = 3, MORSEL_AGG_AVG = 4 };
-struct MorselAggSpecInfo { MorselAggDecompKind kind; size_t col_a, col_b; };
+struct MorselAggSpecInfo { MorselAggDecompKind kind; size_t col_a, col_b; uint8_t avg_mode, dec_scale; };
 
 bool AnalyzeMorselDecomposableAggs(const ExecNode &agg_node, std::vector<MorselAggSpecInfo> &infos_out) {
     infos_out.clear();
@@ -74,13 +80,21 @@ bool AnalyzeMorselDecomposableAggs(const ExecNode &agg_node, std::vector<MorselA
         const auto &ba = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
         if (ba.IsDistinct() || (ba.order_bys && !ba.order_bys->orders.empty()) || ba.IsVolatile() || ba.HasSubquery()) return false;
         const std::string cname = CanonicalFuncName(ba);
-        MorselAggSpecInfo info = {MORSEL_AGG_COUNT, 0u, 0u};
+        MorselAggSpecInfo info = {MORSEL_AGG_COUNT, 0u, 0u, 0u, 0u};
         if (cname == "count_star" || cname == "count") info.kind = MORSEL_AGG_COUNT;
         else if (cname == "sum" || cname == "sum_no_overflow") info.kind = MORSEL_AGG_SUM;
         else if (cname == "min") info.kind = MORSEL_AGG_MIN;
         else if (cname == "max") info.kind = MORSEL_AGG_MAX;
-        else if (cname == "avg" && ba.children.size() == 1u && ba.return_type.id() == LogicalTypeId::DOUBLE) info.kind = MORSEL_AGG_AVG;
-        else return false;
+        else if (cname == "avg" && ba.children.size() == 1u && ba.children[0] && ba.return_type.id() == LogicalTypeId::DOUBLE) {
+            info.kind = MORSEL_AGG_AVG;
+            const LogicalType &it = ba.children[0]->return_type;
+            if (it.id() == LogicalTypeId::DECIMAL) {
+                info.dec_scale = DecimalType::GetScale(it);
+                info.avg_mode = (DecimalType::GetWidth(it) <= 4u) ? 2u : 1u;
+            } else if (it.IsIntegral() && it.id() != LogicalTypeId::UHUGEINT) {
+                info.avg_mode = (it.id() == LogicalTypeId::SMALLINT) ? 2u : 1u;
+            }
+        } else return false;
         infos_out.push_back(info);
     }
     return true;
@@ -101,6 +115,38 @@ DeviceColumn ComputeAvgDivOnGpu(ExecRuntimeState &state, const DeviceColumn &sum
     pb.Emit(TENZZA_EOP_DIVIDE, 6u, 0u, 5u, 0u, TENZZA_DTYPE_F64);
     std::vector<const DeviceColumn *> ins = {&sum_f64, &cnt_f64};
     return RunCompiledProgramOnGpu(state, pb.prog, ins, LogicalType::DOUBLE);
+}
+
+DeviceColumn ComputeAvgI128DivExact(ExecRuntimeState &state, const DeviceColumn &sum_col,
+                                    const DeviceColumn &cnt_col, uint8_t avg_mode, uint8_t dec_scale) {
+    if (sum_col.dtype != TENZZA_DTYPE_I128 || cnt_col.dtype != TENZZA_DTYPE_I64)
+        return ComputeAvgDivOnGpu(state, CastColumnOnGpu(state, sum_col, LogicalType::DOUBLE), cnt_col);
+    const uint64_t G = sum_col.row_count; const int32_t dev = state.device_id;
+    if (G == 0ULL) return AllocateDeviceColumn(LogicalType::DOUBLE, TENZZA_DTYPE_F64, 0ULL, 0ULL, true, dev);
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    DeviceColumn sf = sum_col.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(sum_col, dev) : ShareColumn(sum_col);
+    DeviceColumn cf = cnt_col.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(cnt_col, dev) : ShareColumn(cnt_col);
+    std::vector<TenzzaI128> hs(G); std::vector<int64_t> hc(G);
+    CheckPrimStatus(papi.memcpy_d2h(hs.data(), sf.data.Data(), G * sizeof(TenzzaI128), dev), "morsel avg sum d2h");
+    CheckPrimStatus(papi.memcpy_d2h(hc.data(), cf.data.Data(), G * sizeof(int64_t), dev), "morsel avg cnt d2h");
+    const size_t nw = BitmaskWordCount(G); std::vector<uint64_t> hsv, hcv, hvo(nw, 0ULL);
+    if (sf.has_nulls && sf.ValidBitsPtr()) { hsv.resize(nw, 0ULL); CheckPrimStatus(papi.memcpy_d2h(hsv.data(), sf.ValidBitsPtr(), nw * sizeof(uint64_t), dev), "morsel avg sv d2h"); }
+    if (cf.has_nulls && cf.ValidBitsPtr()) { hcv.resize(nw, 0ULL); CheckPrimStatus(papi.memcpy_d2h(hcv.data(), cf.ValidBitsPtr(), nw * sizeof(uint64_t), dev), "morsel avg cv d2h"); }
+    std::vector<double> ho(G, 0.0); bool any_null = false;
+    const double dscale = (dec_scale > 0u && dec_scale <= 38u) ? Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[dec_scale]) : 1.0;
+    for (uint64_t g = 0ULL; g < G; ++g) {
+        if ((!hsv.empty() && ((hsv[g >> 6u] >> (g & 63u)) & 1ULL) == 0ULL) ||
+            (!hcv.empty() && ((hcv[g >> 6u] >> (g & 63u)) & 1ULL) == 0ULL) || hc[g] <= 0LL) { any_null = true; continue; }
+        hvo[g >> 6u] |= (1ULL << (g & 63u));
+        ho[g] = (avg_mode == 2u)
+            ? (static_cast<double>(static_cast<__int128>((static_cast<unsigned __int128>(static_cast<uint64_t>(hs[g].hi)) << 64u) | hs[g].lo)) /
+               (static_cast<double>(static_cast<uint64_t>(hc[g])) * dscale))
+            : subtree_multi_agg_detail::DivI128ByU64ScaleToDoubleExact(hs[g].lo, hs[g].hi, static_cast<uint64_t>(hc[g]), dec_scale);
+    }
+    DeviceColumn dst = AllocateDeviceColumn(LogicalType::DOUBLE, TENZZA_DTYPE_F64, G, 0ULL, any_null, dev);
+    CheckPrimStatus(papi.memcpy_h2d(dst.data.Data(), ho.data(), G * sizeof(double), dev), "morsel avg out h2d");
+    if (any_null) CheckPrimStatus(papi.memcpy_h2d(dst.valid_bits.Data(), hvo.data(), nw * sizeof(uint64_t), dev), "morsel avg valid h2d");
+    dst.has_nulls = any_null; return dst;
 }
 
 } // namespace
@@ -161,32 +207,32 @@ bool TryExecuteMorselAggregatePipeline(ExecRuntimeState &state, const ExecNode &
         merge_node.output_bindings.push_back(ColumnBinding(0, slot));
         cast_i64.push_back(ci64);
     };
+    auto push_part = [&](unique_ptr<Expression> expr, const LogicalType &rt) -> size_t {
+        const size_t slot = next_pcol++;
+        partial_node.expressions.push_back(std::move(expr));
+        partial_node.output_types.push_back(rt);
+        partial_node.output_bindings.push_back(ColumnBinding(0, slot));
+        return slot;
+    };
     for (size_t a = 0u; a < num_aggs; ++a) {
         const auto &orig = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
         MorselAggSpecInfo &info = infos[a];
         if (info.kind == MORSEL_AGG_AVG) {
             auto psu = orig.Copy(); auto &ps = psu->Cast<BoundAggregateExpression>();
-            ps.function.name = "sum"; ps.return_type = LogicalType::DOUBLE;
-            if (ps.children[0]->return_type.id() != LogicalTypeId::DOUBLE) {
+            const LogicalType sum_t = (info.avg_mode == 0u)
+                ? LogicalType::DOUBLE
+                : ((orig.children[0]->return_type.id() == LogicalTypeId::DECIMAL) ? LogicalType::DECIMAL(38, info.dec_scale) : LogicalType::HUGEINT);
+            ps.function.name = "sum"; ps.return_type = sum_t;
+            if (info.avg_mode == 0u && ps.children[0]->return_type.id() != LogicalTypeId::DOUBLE)
                 ps.children[0] = BoundCastExpression::AddCastToType(state.exec_ctx.client, std::move(ps.children[0]), LogicalType::DOUBLE);
-            }
-            info.col_a = next_pcol++;
-            partial_node.expressions.push_back(std::move(psu));
-            partial_node.output_types.push_back(LogicalType::DOUBLE);
-            partial_node.output_bindings.push_back(ColumnBinding(0, info.col_a));
+            info.col_a = push_part(std::move(psu), sum_t);
             auto pcu = orig.Copy(); auto &pc = pcu->Cast<BoundAggregateExpression>();
             pc.function.name = "count"; pc.return_type = LogicalType::BIGINT;
-            info.col_b = next_pcol++;
-            partial_node.expressions.push_back(std::move(pcu));
-            partial_node.output_types.push_back(LogicalType::BIGINT);
-            partial_node.output_bindings.push_back(ColumnBinding(0, info.col_b));
-            push_merge(orig, "sum", LogicalType::DOUBLE, LogicalType::DOUBLE, info.col_a, 0u);
+            info.col_b = push_part(std::move(pcu), LogicalType::BIGINT);
+            push_merge(orig, "sum", sum_t, sum_t, info.col_a, 0u);
             push_merge(orig, "sum", LogicalType::HUGEINT, LogicalType::BIGINT, info.col_b, 1u);
         } else {
-            info.col_a = next_pcol++;
-            partial_node.expressions.push_back(orig.Copy());
-            partial_node.output_types.push_back(orig.return_type);
-            partial_node.output_bindings.push_back(ColumnBinding(0, info.col_a));
+            info.col_a = push_part(orig.Copy(), orig.return_type);
             const bool is_cnt = (info.kind == MORSEL_AGG_COUNT);
             const char *mfn = (info.kind == MORSEL_AGG_MIN) ? "min" : (info.kind == MORSEL_AGG_MAX ? "max" : "sum");
             push_merge(orig, mfn, is_cnt ? LogicalType::HUGEINT : orig.return_type, orig.return_type, info.col_a, is_cnt ? 1u : 0u);
@@ -254,7 +300,9 @@ bool TryExecuteMorselAggregatePipeline(ExecRuntimeState &state, const ExecNode &
     for (size_t a = 0u; a < num_aggs; ++a) {
         final_tbl.columns.push_back(
             (infos[a].kind == MORSEL_AGG_AVG)
-                ? ComputeAvgDivOnGpu(state, merged.columns[infos[a].col_a], merged.columns[infos[a].col_b])
+                ? ((infos[a].avg_mode != 0u)
+                       ? ComputeAvgI128DivExact(state, merged.columns[infos[a].col_a], merged.columns[infos[a].col_b], infos[a].avg_mode, infos[a].dec_scale)
+                       : ComputeAvgDivOnGpu(state, merged.columns[infos[a].col_a], merged.columns[infos[a].col_b]))
                 : std::move(merged.columns[infos[a].col_a]));
     }
     if (override_opts && override_opts->has_limit) {

@@ -1020,8 +1020,37 @@ bool TryEvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input,
 bool TryEvalDecimalHugeintModDivOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                       const BoundFunctionExpression &fn, const std::string &lname,
                                       ExprLoweringSite site, DeviceColumn &out_col) {
-    if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) return false;
     const LogicalTypeId rid = fn.return_type.id();
+    if (rid == LogicalTypeId::HUGEINT && fn.children.size() == 1u && fn.children[0] && (lname == "~" || lname == "round")) {
+        const LogicalTypeId c0 = fn.children[0]->return_type.id();
+        if (c0 == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
+        if (c0 == LogicalTypeId::HUGEINT) {
+            DeviceColumn a = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+            out_col = (lname == "round") ? std::move(a) : EvalUnaryVmOp(state, TENZZA_EOP_BIT_NOT, a, fn.return_type, TENZZA_DTYPE_I128);
+            return true;
+        }
+    }
+    if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) return false;
+    if (rid == LogicalTypeId::HUGEINT) {
+        const LogicalTypeId c0 = fn.children[0]->return_type.id(), c1 = fn.children[1]->return_type.id();
+        TenzzaExprOp op = TENZZA_EOP_ROUND;
+        const bool is_rnd = (lname == "round") && (c1 == LogicalTypeId::SQLNULL || (fn.children[1]->return_type.IsIntegral() && c1 != LogicalTypeId::UHUGEINT));
+        const bool is_bit = !is_rnd && (c1 == LogicalTypeId::HUGEINT || c1 == LogicalTypeId::SQLNULL) &&
+            ((lname == "&" && ((op = TENZZA_EOP_BIT_AND), true)) || (lname == "|" && ((op = TENZZA_EOP_BIT_OR), true)) ||
+             ((lname == "xor" || lname == "#") && ((op = TENZZA_EOP_BIT_XOR), true)) ||
+             (lname == "<<" && ((op = TENZZA_EOP_BIT_SHL), true)) || (lname == ">>" && ((op = TENZZA_EOP_BIT_SHR), true)));
+        if ((is_rnd || is_bit) && (c0 == LogicalTypeId::HUGEINT || c0 == LogicalTypeId::SQLNULL)) {
+            if (c0 == LogicalTypeId::SQLNULL || c1 == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
+            DeviceColumn l = EvaluateExprOnGpu(state, input, *fn.children[0], site), r = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+            if (op == TENZZA_EOP_BIT_SHL && input.has_filter_bitmask && !input.filter_bitmask.Empty() && l.row_count > 0ULL && l.row_count == input.row_count) {
+                if (l.IsStoreRef() || l.IsTransientDict()) EnsureFlatOnGpu(l, state.device_id);
+                l.valid_bits = (l.has_nulls && !l.valid_bits.Empty()) ? IntersectBitmasksOnGpu(l.valid_bits, input.filter_bitmask, l.row_count, state.device_id) : input.filter_bitmask.Share();
+                l.borrowed_valid_bits = nullptr; l.has_nulls = true;
+            }
+            out_col = EvalBinaryVmOp(state, op, l, r, fn.return_type, TENZZA_DTYPE_I128, (op == TENZZA_EOP_BIT_SHL) ? TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW : 0u);
+            return true;
+        }
+    }
     const bool dec_mod = (lname == "%" || lname == "mod") && rid == LogicalTypeId::DECIMAL &&
                          fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL &&
                          fn.children[1]->return_type.id() == LogicalTypeId::DECIMAL;
@@ -1637,10 +1666,21 @@ bool TryDispatchDynScalarOpTableOnGpu(ExecRuntimeState &state, const DeviceTable
         }
         if (any_null) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
 
+        const bool is_sim = (sp.mode == static_cast<uint8_t>(TENZZA_STR_DYN_SIMILARITY));
+        bool sn[3] = {false, false, false}, sc[3] = {false, false, false};
+        for (size_t a = 0u; is_sim && a < arity && a < 3u; ++a) {
+            if (fn.children[a]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) continue;
+            const auto &ce = fn.children[a]->Cast<BoundConstantExpression>();
+            if (ce.value.IsNull()) sn[a] = true; else sc[a] = (a >= 2u || ce.return_type.id() == LogicalTypeId::VARCHAR);
+        }
+        if (sn[0] || sn[1] || sn[2]) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
         std::vector<DeviceColumn> owned; owned.reserve(arity);
         std::vector<const DeviceColumn *> args; args.reserve(arity);
         for (size_t a = 0u; a < arity; ++a) {
-            DeviceColumn c = EvaluateExprOnGpu(state, input, *fn.children[a], site);
+            const bool use_1row = is_sim && input.row_count > 1ULL &&
+                ((a < 2u && sc[0] != sc[1] && sc[a]) || (a == 2u && sc[2] && !(sc[0] && sc[1])));
+            DeviceColumn c = use_1row ? MakeConstantColumnOnGpu(fn.children[a]->Cast<BoundConstantExpression>().value, fn.children[a]->return_type, 1ULL, state.device_id)
+                                      : EvaluateExprOnGpu(state, input, *fn.children[a], site);
             const DynArgKind ak = static_cast<DynArgKind>(sp.arg_kinds[a]);
             if (ak == DYN_ARG_ANY_TO_F64 && c.dtype != TENZZA_DTYPE_F64) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
             else if (ak == DYN_ARG_INT_TO_I32_OR_I64 && c.dtype != TENZZA_DTYPE_I32 && c.dtype != TENZZA_DTYPE_I64) c = CastColumnOnGpu(state, c, LogicalType::BIGINT);
