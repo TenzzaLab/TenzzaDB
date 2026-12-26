@@ -1,3 +1,4 @@
+#include "common/runtime_utils/memory_arbitrator_core.hpp"
 #include "metal_memory.hpp"
 #include "metal_context.hpp"
 #include "../include/tenzza_primitives_api.h"
@@ -150,11 +151,7 @@ void residencyRemoveLocked(Buffer buf) {
 
 struct Query { uint64_t quota, live; };
 uint64_t envU64(const char *name) {
-    const char *v = std::getenv(name);
-    if (!v || !v[0]) return 0ull;
-    char *end = nullptr;
-    unsigned long long parsed = std::strtoull(v, &end, 10);
-    return (end && end != v) ? static_cast<uint64_t>(parsed) : 0ull;
+    return tenzza::common::runtime_utils::ParseEnvU64OrZero(name);
 }
 
 struct MetalMemoryArbitrator : MetalBufferRegistry {
@@ -174,7 +171,7 @@ struct MetalMemoryArbitrator : MetalBufferRegistry {
         // pipelines, uniform rings, shader validation, and Apple Silicon UMA host pages.
         uint64_t ceil = (total * 90ull) / 100ull;
         if (uint64_t forceMb = envU64("TENZZA_GPU_VRAM_LIMIT_MB")) {
-            ceil = std::min<uint64_t>(ceil, forceMb << 20u);
+            ceil = std::min<uint64_t>(ceil, tenzza::common::runtime_utils::MiBToBytesClamped(forceMb));
         }
         if (uint64_t forceB = envU64("TENZZA_TEST_FORCE_GPU_OOM_BYTES")) {
             ceil = std::min<uint64_t>(ceil, forceB);
@@ -386,6 +383,7 @@ bool m8::resolveSpan(const void *ptr, size_t bytes, uint64_t &gpuAddress) {
         std::shared_lock lock(memory.mutex);
         if (!memory.lookupAlloc(ptr, r, bytes)) return false;
     }
+    m8::trackPendingBuffer(r.buffer);
     m8::trackPendingRange(r.gpuStart, r.gpuEnd);
     gpuAddress = r.buffer.gpuAddress + r.offset;
     return true;

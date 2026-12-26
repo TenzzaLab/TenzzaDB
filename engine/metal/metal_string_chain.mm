@@ -3,6 +3,7 @@
 // Implements all 46 TenzzaFusedStringChainKind operations (I64, BOOL, VARCHAR)
 // with zero-copy UMA access and O(|dict|) evaluation on DictPacked / Dict32 / LocalDict columns.
 
+#include "common/text_and_format/unicode_case_strip_lut.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
@@ -50,10 +51,6 @@ inline bool isBoolKind(int32_t k) {
 inline bool isVarcharKind(int32_t k) {
     return (k >= TENZZA_STR_CHAIN_LOWER_TRIM_WS && k <= TENZZA_STR_CHAIN_LEFT_TRIM_CHARS) ||
            (k >= TENZZA_STR_CHAIN_SLICE_LOWER && k <= TENZZA_STR_CHAIN_SLICE_SPLIT_PART);
-}
-
-inline bool isAsciiWs(uint8_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
 inline uint8_t toLowerAscii(uint8_t c) { return (c >= 'A' && c <= 'Z') ? uint8_t(c + 32u) : c; }
@@ -141,15 +138,7 @@ struct TrimCharSet {
 };
 
 void computeTrimWs(const uint8_t *p, U32 len, bool tLeft, bool tRight, U32 &ro, U32 &rl) {
-    U32 b = 0u, e = len;
-    if (tLeft) {
-        while (b < e && isAsciiWs(p[b])) ++b;
-    }
-    if (tRight) {
-        while (e > b && isAsciiWs(p[e - 1u])) --e;
-    }
-    ro = b;
-    rl = e - b;
+    tenzza::common::text::utf8_case::ComputeTrimWsSpan(p, len, tLeft, tRight, ro, rl);
 }
 
 void computeTrimChars(const uint8_t *p, U32 len, const TrimCharSet &ts, bool tLeft, bool tRight,
