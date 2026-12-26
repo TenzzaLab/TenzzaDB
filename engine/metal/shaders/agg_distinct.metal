@@ -5,8 +5,8 @@
 struct DistL2Cfg {
     uint rows;
     uint groups;         // 1 for ungrouped, G for grouped
-    uint numParts;       // 128 or 256
-    uint logParts;       // 7 or 8
+    uint numParts;       // 128..1024
+    uint logParts;       // 7..10
     uint numHistBlocks;  // <= 512
     uint htCap;          // per-worker power-of-2 HT capacity (2048..65536)
     uint numWorkers;     // persistent threadgroups
@@ -119,7 +119,7 @@ kernel void dist_l2_hist(device const uchar *data [[buffer(0)]],
                          uint bid [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup atomic_uint sHist[256];
+    threadgroup atomic_uint sHist[1024];
     const uint P = cfg.numParts;
     for (uint p = tid; p < P; p += 256u) {
         atomic_store_explicit(&sHist[p], 0u, memory_order_relaxed);
@@ -151,8 +151,8 @@ kernel void dist_l2_prefix(device const uint *blockHist [[buffer(0)]],
                            device uint *partOff [[buffer(2)]],
                            constant DistL2Cfg &cfg [[buffer(3)]],
                            uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint sPartCnt[256];
-    threadgroup uint sPartBase[256];
+    threadgroup uint sPartCnt[1024];
+    threadgroup uint sPartBase[1024];
     const uint P = cfg.numParts;
     const uint B = cfg.numHistBlocks;
     for (uint p = tid; p < P; p += 256u) {
@@ -195,7 +195,7 @@ kernel void dist_l2_scatter(device const uchar *data [[buffer(0)]],
                             uint bid [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup atomic_uint sOff[256];
+    threadgroup atomic_uint sOff[1024];
     const uint P = cfg.numParts;
     device const uint *myOff = blockOff + ulong(bid) * P;
     for (uint p = tid; p < P; p += 256u) {
@@ -229,25 +229,36 @@ kernel void dist_l2_reduce(device const uint *partOff [[buffer(0)]],
                            uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint sPart;
     threadgroup atomic_uint sSmemHt[2048]; // 8 KB on-chip SRAM fast path for small partitions!
-    threadgroup atomic_uint sUniq;
+    threadgroup atomic_uint sGrpCnt[512];  // 2 KB on-chip per-group distinct accumulator (eliminates global atomic storm!)
     const uint maxHtCap = cfg.htCap;
     device atomic_uint *wRep = htRep + ulong(bid) * maxHtCap;
     const bool singleGroup = (cfg.groups == 1u);
+    const bool useLocalGrp = (cfg.groups <= 512u);
 
     while (true) {
         if (tid == 0u) {
-            sPart = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
-            atomic_store_explicit(&sUniq, 0u, memory_order_relaxed);
+            uint np = cfg.numParts;
+            if (atomic_load_explicit(&overflow[0], memory_order_relaxed) == 0u) {
+                while (true) {
+                    uint cand = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+                    if (cand >= cfg.numParts || partOff[cand + 1u] > partOff[cand]) { np = cand; break; }
+                }
+            }
+            sPart = np;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint p = sPart;
         if (p >= cfg.numParts) break;
-        if (atomic_load_explicit(&overflow[0], memory_order_relaxed) != 0u) break;
 
         uint pStart = partOff[p];
         uint pEnd = partOff[p + 1u];
         uint pCnt = pEnd - pStart;
-        if (pCnt == 0u) continue;
+
+        if (useLocalGrp) {
+            for (uint g = tid; g < cfg.groups; g += 256u) {
+                atomic_store_explicit(&sGrpCnt[g], 0u, memory_order_relaxed);
+            }
+        }
 
         if (pCnt <= 1024u) {
             // 100% ON-CHIP THREADGROUP SRAM DEDUP (ZERO device HT traffic!)
@@ -278,17 +289,21 @@ kernel void dist_l2_reduce(device const uint *partOff [[buffer(0)]],
                 }
                 if (inserted) {
                     if (singleGroup) ++localUniq;
+                    else if (useLocalGrp) atomic_fetch_add_explicit(&sGrpCnt[t.z], 1u, memory_order_relaxed);
                     else atomic_fetch_add_explicit(&gCounts[t.z], 1u, memory_order_relaxed);
                 }
             }
             if (singleGroup && localUniq) {
-                atomic_fetch_add_explicit(&sUniq, localUniq, memory_order_relaxed);
+                atomic_fetch_add_explicit(&sGrpCnt[0], localUniq, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (singleGroup && tid == 0u) {
-                uint u = atomic_load_explicit(&sUniq, memory_order_relaxed);
-                if (u) atomic_fetch_add_explicit(&gCounts[0], u, memory_order_relaxed);
+            if (useLocalGrp) {
+                for (uint g = tid; g < cfg.groups; g += 256u) {
+                    uint u = atomic_load_explicit(&sGrpCnt[g], memory_order_relaxed);
+                    if (u) atomic_fetch_add_explicit(&gCounts[g], u, memory_order_relaxed);
+                }
             }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             continue;
         }
 
@@ -331,17 +346,21 @@ kernel void dist_l2_reduce(device const uint *partOff [[buffer(0)]],
             }
             if (inserted) {
                 if (singleGroup) ++localUniq;
+                else if (useLocalGrp) atomic_fetch_add_explicit(&sGrpCnt[t.z], 1u, memory_order_relaxed);
                 else atomic_fetch_add_explicit(&gCounts[t.z], 1u, memory_order_relaxed);
             }
         }
         if (singleGroup && localUniq) {
-            atomic_fetch_add_explicit(&sUniq, localUniq, memory_order_relaxed);
+            atomic_fetch_add_explicit(&sGrpCnt[0], localUniq, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        if (singleGroup && tid == 0u) {
-            uint u = atomic_load_explicit(&sUniq, memory_order_relaxed);
-            if (u) atomic_fetch_add_explicit(&gCounts[0], u, memory_order_relaxed);
+        if (useLocalGrp) {
+            for (uint g = tid; g < cfg.groups; g += 256u) {
+                uint u = atomic_load_explicit(&sGrpCnt[g], memory_order_relaxed);
+                if (u) atomic_fetch_add_explicit(&gCounts[g], u, memory_order_relaxed);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
 

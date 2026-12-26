@@ -283,6 +283,8 @@ struct JrCfg {
     uint32_t hasInMask;
     uint32_t numBoolOps;
     uint32_t outBoolReg;
+    uint32_t useBloom;
+    uint32_t pad0;
     uint64_t capPairs;
     JrColDesc buildKey;
     JrColDesc probeKey;
@@ -302,7 +304,7 @@ struct JrIndCfg {
 static_assert(sizeof(JrColDesc) == 32u);
 static_assert(sizeof(JrPred) == 56u);
 static_assert(sizeof(JrBoolOp) == 16u);
-static_assert(sizeof(JrCfg) == 776u);
+static_assert(sizeof(JrCfg) == 784u);
 static_assert(sizeof(JrIndCfg) == 24u);
 
 inline int jrCmpClass(int32_t dt) {
@@ -740,12 +742,21 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
 
     const uint64_t htCap = std::clamp<uint64_t>(std::bit_ceil(uint64_t(builds) * 2ull), 1024ull, 1ull << 24);
     cfg.htMask = uint32_t(htCap - 1ull);
+    const bool useBloom = (builds <= 4194304u && probes >= 65536u);
+    const bool useInlineKey = (!isLeft && !isRight && !isSemi && !isAnti && !isSingle &&
+                               !maskOut && builds <= 4194304u && probes >= 65536u);
+    cfg.useBloom = (useBloom ? 1u : 0u) | (useInlineKey ? 2u : 0u);
+    constexpr size_t kBloomBytes = 2u * 1024u * 1024u; // 16M-bit single-word blocked 2-hash L2 Bloom
 
-    DevBuf htHead, htNext, statsBuf, inMaskCopy;
+    DevBuf htHead, htNext, bloomBuf, htKeyBuf, statsBuf, inMaskCopy;
     if (!htHead.alloc(size_t(htCap) * 4u) || !htNext.alloc(size_t(builds) * 4u) ||
+        (useBloom && !bloomBuf.alloc(kBloomBytes)) ||
+        (useInlineKey && !htKeyBuf.alloc(size_t(builds) * 8u)) ||
         !statsBuf.alloc(16u)) {
         return TENZZA_JOIN_ERR_DEVICE_ALLOC;
     }
+    void *bloomPtr = useBloom ? bloomBuf.ptr : htHead.ptr;
+    void *htKeyPtr = useInlineKey ? htKeyBuf.ptr : htHead.ptr;
 
     const uint64_t *inMaskPtr = filtered ? out->d_mark_valid_bits_out : nullptr;
     const uint32_t maskWords = uint32_t((uint64_t(probes) + 63ull) / 64ull);
@@ -764,15 +775,16 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
                 }
             }
             if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+                (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
                 !m8::fillZero(statsBuf.ptr, 16u)) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
-            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr}, &cfg, sizeof(cfg))) {
+            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
             const size_t maskGrid = size_t(maskWords) * 64u;
             if (!m8::dispatch("jr_probe_semi_anti_mask", maskGrid,
-                              {htHead.ptr, htNext.ptr, filtered ? inMaskCopy.ptr : nullptr,
+                              {htHead.ptr, htNext.ptr, bloomPtr, filtered ? inMaskCopy.ptr : nullptr,
                                out->d_mark_valid_bits_out, statsBuf.ptr},
                               &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
@@ -802,15 +814,16 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
         {
             m8::BatchScope batch;
             if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+                (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
                 !m8::fillZero(statsBuf.ptr, 16u)) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
-            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr}, &cfg, sizeof(cfg))) {
+            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
             const size_t simdProbes = ((size_t(probes) + 31u) / 32u) * 32u;
             if (!m8::dispatch("jr_probe_semi_anti_single_ids", simdProbes,
-                              {htHead.ptr, htNext.ptr, inMaskPtr, keepFlag.ptr, firstBuild.ptr, statsBuf.ptr},
+                              {htHead.ptr, htNext.ptr, bloomPtr, inMaskPtr, keepFlag.ptr, firstBuild.ptr, statsBuf.ptr},
                               &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
@@ -851,7 +864,50 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
         return TENZZA_JOIN_OK;
     }
 
-    // INNER / LEFT / RIGHT / FULL
+    // INNER: 1-pass L2-Bloom + SIMD-coalesced direct atomic-append (0 counts/offs scratch, 0 prefix sum!)
+    if (!isLeft && !isRight) {
+        DevBuf outCount64;
+        if (!outCount64.alloc(8u)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        cfg.capPairs = emitCap;
+        void *dstP = outPtrsReady ? static_cast<void *>(out->d_probe_row_ids_out) : statsBuf.ptr;
+        void *dstB = outPtrsReady ? static_cast<void *>(out->d_build_row_ids_out) : statsBuf.ptr;
+        {
+            m8::BatchScope batch;
+            if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+                (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
+                !m8::fillZero(statsBuf.ptr, 16u) ||
+                !m8::fillZero(outCount64.ptr, 8u)) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+            const size_t simdProbes = ((size_t(probes) + 31u) / 32u) * 32u;
+            if (!m8::dispatch("jr_probe_inner_append", simdProbes,
+                              {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr, inMaskPtr,
+                               outCount64.ptr, dstP, dstB, statsBuf.ptr},
+                              &cfg, sizeof(cfg))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+        }
+        if (m8::hasPendingWork() && !m8::flush()) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        const uint64_t total = static_cast<const uint64_t *>(outCount64.ptr)[0];
+        const auto *st = static_cast<const uint32_t *>(statsBuf.ptr);
+        out->executed_variant = execVariant;
+        out->max_chain_len_observed = st[1];
+        out->bloom_pruned_rows = 0ull;
+        out->out_match_count = total;
+        if (!total) return TENZZA_JOIN_OK;
+        if (total > out->capacity_pairs || (plan->max_output_pairs && total > plan->max_output_pairs)) {
+            return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+        }
+        if (!outPtrsReady) return TENZZA_JOIN_ERR_INVALID_ARG;
+        m8::markValidRowIds(out->d_probe_row_ids_out, total, probes);
+        m8::markValidRowIds(out->d_build_row_ids_out, total, builds);
+        return TENZZA_JOIN_OK;
+    }
+
+    // LEFT / RIGHT / FULL
     const uint64_t countN = uint64_t(probes) + (isRight ? uint64_t(builds) : 0ull);
     DevBuf buildMatched, countsBuf, offsBuf, indProbe, indRight;
     if ((isRight && !buildMatched.alloc(size_t(builds) * 4u)) ||
@@ -864,17 +920,18 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
     {
         m8::BatchScope batch;
         if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+            (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
             !m8::fillZero(statsBuf.ptr, 16u) ||
             !m8::fillZero(countsBuf.ptr, size_t(countN + 1ull) * 8u) ||
             (isRight && !m8::fillZero(buildMatched.ptr, size_t(builds) * 4u))) {
             return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         }
-        if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr}, &cfg, sizeof(cfg))) {
+        if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
             return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         }
         const size_t simdProbes = ((size_t(probes) + 31u) / 32u) * 32u;
         if (!m8::dispatch("jr_probe_pairs_count", simdProbes,
-                          {htHead.ptr, htNext.ptr, inMaskPtr, buildMatched.ptr, countsBuf.ptr, statsBuf.ptr},
+                          {htHead.ptr, htNext.ptr, bloomPtr, inMaskPtr, buildMatched.ptr, countsBuf.ptr, statsBuf.ptr},
                           &cfg, sizeof(cfg))) {
             return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         }

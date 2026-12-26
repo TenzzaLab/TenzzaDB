@@ -40,6 +40,37 @@ inline SoftF64 vmDouble(VmValue value) {
     if (value.bits.hi < 0) result.bits |= 1ul << 63;
     return result;
 }
+inline bool vmIsFiniteF64(SoftF64 v) {
+    return ((v.bits >> 52u) & 2047ul) != 2047ul;
+}
+inline SoftF64 vmRoundHalfAwayF64(SoftF64 number) {
+    ulong mag = number.bits & 0x7FFFFFFFFFFFFFFFul;
+    if (mag == 0ul) return number;
+    int exponent = int((number.bits >> 52u) & 2047ul) - 1023;
+    if (exponent >= 52) return number;
+    ulong sign = number.bits & (1ul << 63u);
+    if (exponent < 0) {
+        ulong r = sign;
+        if (exponent == -1) r |= 0x3FF0000000000000ul;
+        return SoftF64{r};
+    }
+    ulong unit = 1ul << uint(52 - exponent);
+    ulong frac = number.bits & (unit - 1ul);
+    ulong bits = number.bits - frac;
+    if (frac >= (unit >> 1u)) bits += unit;
+    return SoftF64{bits};
+}
+inline SoftF64 vmPow10F64(uint e) {
+    if (e > 308u) return SoftF64{0x7FF0000000000000ul};
+    SoftF64 res = SoftF64{0x3FF0000000000000ul};
+    SoftF64 base = SoftF64{0x4024000000000000ul};
+    while (e > 0u) {
+        if (e & 1u) res = f64_mul(res, base);
+        e >>= 1u;
+        if (e > 0u) base = f64_mul(base, base);
+    }
+    return res;
+}
 inline bool vmTruth(VmValue value) {
     if (vmFloat(value.type)) return (vmDouble(value).bits << 1) != 0;
     return value.bits.lo || value.bits.hi;
@@ -706,7 +737,7 @@ inline VmValue vmApply(VmInstruction ins, VmValue lhs, VmValue rhs, VmValue thir
         return lhs;
     }
     if (op == 60) return vmInt(vmCompare(lhs,vmInt(0),args));
-    if (op >= 56 && op <= 59) {
+    if (op >= 56 && op <= 58) {
         if (!vmFloat(lhs.type)) return lhs;
         SoftF64 number = vmDouble(lhs);
         int exponent = int((number.bits >> 52) & 2047) - 1023;
@@ -716,13 +747,70 @@ inline VmValue vmApply(VmInstruction ins, VmValue lhs, VmValue rhs, VmValue thir
         bool increment = (op == 56 && negative) || (op == 57 && !negative);
         if (exponent < 0) {
             number.bits &= 1ul << 63;
-            if (increment || (op == 59 && exponent == -1)) number.bits |= 0x3ff0000000000000ul;
+            if (increment) number.bits |= 0x3ff0000000000000ul;
         } else {
             ulong fraction = number.bits & (unit - 1);
             number.bits -= fraction;
-            if ((increment && fraction) || (op == 59 && fraction >= unit / 2)) number.bits += unit;
+            if (increment && fraction) number.bits += unit;
         }
         return vmReal(number);
+    }
+    if (op == 59) {
+        long digits = ins.imm;
+        if (ins.second != 255u) {
+            if (!rhs.valid) return VmValue{};
+            if (rhs.type >= 4u && rhs.type <= 7u) {
+                digits = (rhs.bits.lo > 400ul) ? 400l : long(rhs.bits.lo);
+            } else {
+                digits = as_type<long>(rhs.bits.lo);
+            }
+        }
+        if (vmFloat(ins.type) || vmFloat(lhs.type)) {
+            SoftF64 x = vmDouble(lhs);
+            SoftF64 r = x;
+            if (digits == 0l) {
+                SoftF64 rv = vmRoundHalfAwayF64(x);
+                r = vmIsFiniteF64(rv) ? rv : x;
+            } else if (digits < 0l) {
+                if (digits < -308l) {
+                    r = SoftF64{0ul};
+                } else {
+                    SoftF64 mod = vmPow10F64(uint(-digits));
+                    SoftF64 rv = f64_mul(vmRoundHalfAwayF64(f64_div(x, mod)), mod);
+                    r = vmIsFiniteF64(rv) ? rv : SoftF64{0ul};
+                }
+            } else {
+                if (digits > 308l) {
+                    r = x;
+                } else {
+                    SoftF64 mod = vmPow10F64(uint(digits));
+                    SoftF64 rv = f64_div(vmRoundHalfAwayF64(f64_mul(x, mod)), mod);
+                    r = vmIsFiniteF64(rv) ? rv : x;
+                }
+            }
+            return vmReal(r);
+        }
+        if (ins.type <= 3u) {
+            if (digits >= 0l) return lhs;
+            if (digits <= -19l) {
+                VmValue z = vmInt(0);
+                z.type = ins.type;
+                return z;
+            }
+            long p10 = long(vmPow10U64(uint(-digits)));
+            long sa = as_type<long>(lhs.bits.lo);
+            long halfStep = p10 / 2l;
+            long adj = (sa < 0l) ? -halfStep : halfStep;
+            long sum = as_type<long>(ulong(sa) + ulong(adj));
+            long q = sum / p10;
+            ulong prod = ulong(q) * ulong(p10);
+            uint shift = 64u - (8u << (ins.type & 3u));
+            long masked = as_type<long>(prod << shift) >> shift;
+            VmValue res = vmInt(masked);
+            res.type = ins.type;
+            return res;
+        }
+        return lhs;
     }
     if (op != 73 && !rhs.valid) return VmValue{};
     if (op >= 7 && op <= 12) {
@@ -863,6 +951,7 @@ inline VmValue vmExecute(device const VmColumn *cols, device const uchar *predic
             value.valid = pred < 2;
         } else {
             bool binary = (op >= 3 && op <= 14) || op == 17 || (op >= 21 && op <= 31 && op != 24) ||
+                          (op == 59 && ins.second != 255u) ||
                           (op >= 66 && op <= 75 && op != 73) || op == 82 ||
                           ((op == 83 || op == 84 || op == 85) && ins.second != 255u) || op >= 86;
             value = vmApply<ExtTemporal>(ins,regs[ins.first],binary ? regs[ins.second] : VmValue{},

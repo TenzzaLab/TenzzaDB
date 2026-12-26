@@ -597,7 +597,7 @@ int32_t tenzza_expr_eval_transient_dict_string(
     }
     if (!resolved.d_dict_codes || !resolved.d_offs) return TENZZA_EXPR_ERR_INVALID_ARG;
     uint32_t d = resolved.dict_cardinality;
-    if (d > 65536u) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    if (d > (1u << 20)) return TENZZA_EXPR_ERR_UNSUPPORTED;
 
     const auto *bytes = static_cast<const uint8_t *>(resolved.d_data);
     bool allAscii = true;

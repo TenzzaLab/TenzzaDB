@@ -116,6 +116,7 @@ int validate(const TenzzaExprProgramDesc &prog, const TenzzaColumnView *inputs, 
             if ((op >= 61 && op <= 65) || op == 34)
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             const bool binary = (op >= 3 && op <= 14) || op == 17 || (op >= 21 && op <= 31 && op != 24) ||
+                                (op == 59 && second != 255u) ||
                                 (op >= 66 && op <= 75 && op != 73) || op == 82 ||
                                 ((op == 83 || op == 84 || op == 85) && second != 255u) || op >= 86;
             if (!defined(first) || (binary && !defined(second)) ||
@@ -127,7 +128,7 @@ int validate(const TenzzaExprProgramDesc &prog, const TenzzaColumnView *inputs, 
             if ((op == 27 || op == 28 || (op >= 21 && op <= 23) || (op >= 29 && op <= 31) || op >= 86) &&
                 (ins.result_type == 8 || ins.result_type == 9 || types[first] == 8 || types[first] == 9 ||
                  types[second] == 8 || types[second] == 9)) return TENZZA_EXPR_ERR_UNSUPPORTED;
-            if ((op == 59 && ins.imm_i64 != 0) || (op >= 68 && op <= 73 && ins.result_type >= 8))
+            if (op >= 68 && op <= 73 && ins.result_type >= 8)
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             const bool text = types[first] == 11 || (binary && types[second] == 11) || ins.result_type == 11 ||
                               ((op == 17 || op == 82) && types[ins.src2_reg] == 11);

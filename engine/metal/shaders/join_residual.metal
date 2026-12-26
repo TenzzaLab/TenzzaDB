@@ -40,6 +40,8 @@ struct JrCfg {
     uint hasInMask;
     uint numBoolOps;
     uint outBoolReg;
+    uint useBloom;
+    uint pad0;
     ulong capPairs;
     JrColDesc buildKey;
     JrColDesc probeKey;
@@ -240,22 +242,39 @@ kernel void jr_copy_u64(device const ulong *src [[buffer(0)]],
 
 kernel void jr_hash_build(device atomic_uint *htHead [[buffer(0)]],
                           device uint *htNext [[buffer(1)]],
-                          constant JrCfg &cfg [[buffer(2)]],
+                          device atomic_uint *bloom [[buffer(2)]],
+                          device ulong *htKey [[buffer(3)]],
+                          constant JrCfg &cfg [[buffer(4)]],
                           uint b [[thread_position_in_grid]]) {
     if (b >= cfg.builds) return;
     ulong key = 0ul;
     if (!jrLoadKey(cfg.buildKey, b, key)) return;
-    uint slot = uint(jrHash64(key)) & cfg.htMask;
+    if ((cfg.useBloom & 2u) != 0u) htKey[b] = key;
+    ulong h = jrHash64(key);
+    if ((cfg.useBloom & 1u) != 0u && bloom) {
+        uint w = uint(h) & 524287u;
+        uint mask = (1u << (uint(h >> 19u) & 31u)) | (1u << (uint(h >> 24u) & 31u));
+        atomic_fetch_or_explicit(&bloom[w], mask, memory_order_relaxed);
+    }
+    uint slot = uint(h) & cfg.htMask;
     uint prev = atomic_exchange_explicit(&htHead[slot], b, memory_order_relaxed);
     htNext[b] = prev;
 }
 
+inline bool jrBloomCheck(device const uint *bloom, ulong h, uint useBloom) {
+    if ((useBloom & 1u) == 0u) return true;
+    uint w = uint(h) & 524287u;
+    uint mask = (1u << (uint(h >> 19u) & 31u)) | (1u << (uint(h >> 24u) & 31u));
+    return (bloom[w] & mask) == mask;
+}
+
 kernel void jr_probe_semi_anti_mask(device const uint *htHead [[buffer(0)]],
                                     device const uint *htNext [[buffer(1)]],
-                                    device const ulong *inMask [[buffer(2)]],
-                                    device uint *outMaskU32 [[buffer(3)]],
-                                    device atomic_uint *stats [[buffer(4)]],
-                                    constant JrCfg &cfg [[buffer(5)]],
+                                    device const uint *bloom [[buffer(2)]],
+                                    device const ulong *inMask [[buffer(3)]],
+                                    device uint *outMaskU32 [[buffer(4)]],
+                                    device atomic_uint *stats [[buffer(5)]],
+                                    constant JrCfg &cfg [[buffer(6)]],
                                     uint p [[thread_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
     bool active = (p < cfg.probes) && (!cfg.hasInMask || jrBit(inMask, p));
@@ -264,15 +283,18 @@ kernel void jr_probe_semi_anti_mask(device const uint *htHead [[buffer(0)]],
     if (active) {
         ulong pKey = 0ul;
         if (jrLoadKey(cfg.probeKey, p, pKey)) {
-            uint b = htHead[uint(jrHash64(pKey)) & cfg.htMask];
-            while (b != 0xFFFFFFFFu) {
-                ++steps;
-                ulong bKey = 0ul;
-                if (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey && jrEvalPreds(cfg, b, p)) {
-                    matched = true;
-                    break;
+            ulong h = jrHash64(pKey);
+            if (jrBloomCheck(bloom, h, cfg.useBloom)) {
+                uint b = htHead[uint(h) & cfg.htMask];
+                while (b != 0xFFFFFFFFu) {
+                    ++steps;
+                    ulong bKey = 0ul;
+                    if (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey && jrEvalPreds(cfg, b, p)) {
+                        matched = true;
+                        break;
+                    }
+                    b = htNext[b];
                 }
-                b = htNext[b];
             }
         }
     }
@@ -291,11 +313,12 @@ kernel void jr_probe_semi_anti_mask(device const uint *htHead [[buffer(0)]],
 
 kernel void jr_probe_semi_anti_single_ids(device const uint *htHead [[buffer(0)]],
                                           device const uint *htNext [[buffer(1)]],
-                                          device const ulong *inMask [[buffer(2)]],
-                                          device uint *keepFlag [[buffer(3)]],
-                                          device int *firstBuild [[buffer(4)]],
-                                          device atomic_uint *stats [[buffer(5)]],
-                                          constant JrCfg &cfg [[buffer(6)]],
+                                          device const uint *bloom [[buffer(2)]],
+                                          device const ulong *inMask [[buffer(3)]],
+                                          device uint *keepFlag [[buffer(4)]],
+                                          device int *firstBuild [[buffer(5)]],
+                                          device atomic_uint *stats [[buffer(6)]],
+                                          constant JrCfg &cfg [[buffer(7)]],
                                           uint p [[thread_position_in_grid]],
                                           uint lane [[thread_index_in_simdgroup]]) {
     bool active = (p < cfg.probes) && (!cfg.hasInMask || jrBit(inMask, p));
@@ -305,22 +328,25 @@ kernel void jr_probe_semi_anti_single_ids(device const uint *htHead [[buffer(0)]
     if (active) {
         ulong pKey = 0ul;
         if (jrLoadKey(cfg.probeKey, p, pKey)) {
-            uint b = htHead[uint(jrHash64(pKey)) & cfg.htMask];
-            while (b != 0xFFFFFFFFu) {
-                ++steps;
-                ulong bKey = 0ul;
-                if (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey && jrEvalPreds(cfg, b, p)) {
-                    if (!found) {
-                        found = true;
-                        fb = int(b);
-                        if (cfg.joinKind != 7u) break; // SEMI/ANTI exit on first match
-                    } else {
-                        // SINGLE multi-match violation
-                        atomic_store_explicit(&stats[2], 1u, memory_order_relaxed);
-                        break;
+            ulong h = jrHash64(pKey);
+            if (jrBloomCheck(bloom, h, cfg.useBloom)) {
+                uint b = htHead[uint(h) & cfg.htMask];
+                while (b != 0xFFFFFFFFu) {
+                    ++steps;
+                    ulong bKey = 0ul;
+                    if (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey && jrEvalPreds(cfg, b, p)) {
+                        if (!found) {
+                            found = true;
+                            fb = int(b);
+                            if (cfg.joinKind != 7u) break; // SEMI/ANTI exit on first match
+                        } else {
+                            // SINGLE multi-match violation
+                            atomic_store_explicit(&stats[2], 1u, memory_order_relaxed);
+                            break;
+                        }
                     }
+                    b = htNext[b];
                 }
-                b = htNext[b];
             }
         }
     }
@@ -380,13 +406,100 @@ kernel void jr_emit_semi_anti_ids(device const uint *keepFlag [[buffer(0)]],
     if (outB) outB[pos] = firstBuild[p];
 }
 
+kernel void jr_probe_inner_append(device const uint *htHead [[buffer(0)]],
+                                  device const uint *htNext [[buffer(1)]],
+                                  device const uint *bloom [[buffer(2)]],
+                                  device const ulong *htKey [[buffer(3)]],
+                                  device const ulong *inMask [[buffer(4)]],
+                                  device atomic_uint *outCount64 [[buffer(5)]],
+                                  device int *outP [[buffer(6)]],
+                                  device int *outB [[buffer(7)]],
+                                  device atomic_uint *stats [[buffer(8)]],
+                                  constant JrCfg &cfg [[buffer(9)]],
+                                  uint p [[thread_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    bool active = (p < cfg.probes) && (!cfg.hasInMask || jrBit(inMask, p));
+    bool inlineKey = (cfg.useBloom & 2u) != 0u;
+    uint hits = 0u;
+    uint steps = 0u;
+    uint savedBucket = 0u;
+    ulong pKey = 0ul;
+    int cachedB[8];
+    if (active && jrLoadKey(cfg.probeKey, p, pKey)) {
+        ulong h = jrHash64(pKey);
+        if (jrBloomCheck(bloom, h, cfg.useBloom)) {
+            savedBucket = uint(h) & cfg.htMask;
+            uint b = htHead[savedBucket];
+            while (b != 0xFFFFFFFFu) {
+                ++steps;
+                ulong bKey = 0ul;
+                bool keyMatch = inlineKey ? (htKey[b] == pKey)
+                                          : (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey);
+                if (keyMatch && jrEvalPreds(cfg, b, p)) {
+                    if (hits < 8u) cachedB[hits] = int(b);
+                    ++hits;
+                }
+                b = htNext[b];
+            }
+        }
+    }
+    uint maxS = simd_max(steps);
+    if (lane == 0u && maxS) {
+        atomic_fetch_max_explicit(&stats[1], maxS, memory_order_relaxed);
+    }
+    uint warpHits = simd_sum(hits);
+    if (warpHits == 0u) return;
+    uint myOff = simd_prefix_exclusive_sum(hits);
+    uint baseLo = 0u, baseHi = 0u;
+    if (lane == 0u) {
+        uint oldLo = atomic_fetch_add_explicit(&outCount64[0], warpHits, memory_order_relaxed);
+        uint carry = (oldLo + warpHits < oldLo) ? 1u : 0u;
+        uint oldHi = carry ? atomic_fetch_add_explicit(&outCount64[1], 1u, memory_order_relaxed)
+                           : atomic_load_explicit(&outCount64[1], memory_order_relaxed);
+        if (carry) atomic_store_explicit(&stats[2], 1u, memory_order_relaxed);
+        baseLo = oldLo;
+        baseHi = (carry || atomic_load_explicit(&stats[2], memory_order_relaxed) != 0u) ? max(oldHi, 1u) : oldHi;
+    }
+    baseLo = simd_broadcast(baseLo, 0u);
+    baseHi = simd_broadcast(baseHi, 0u);
+    ulong basePos = (ulong(baseLo) | (ulong(baseHi) << 32u)) + ulong(myOff);
+    if (hits == 0u || basePos >= cfg.capPairs) return;
+    uint cachedN = min(hits, 8u);
+    for (uint i = 0u; i < cachedN; ++i) {
+        ulong pos = basePos + ulong(i);
+        if (pos >= cfg.capPairs) return;
+        outP[pos] = int(p);
+        outB[pos] = cachedB[i];
+    }
+    if (hits > 8u) {
+        uint seen = 0u;
+        uint b = htHead[savedBucket];
+        while (b != 0xFFFFFFFFu) {
+            ulong bKey = 0ul;
+            bool keyMatch = inlineKey ? (htKey[b] == pKey)
+                                      : (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey);
+            if (keyMatch && jrEvalPreds(cfg, b, p)) {
+                if (seen >= 8u) {
+                    ulong pos = basePos + ulong(seen);
+                    if (pos >= cfg.capPairs) return;
+                    outP[pos] = int(p);
+                    outB[pos] = int(b);
+                }
+                ++seen;
+            }
+            b = htNext[b];
+        }
+    }
+}
+
 kernel void jr_probe_pairs_count(device const uint *htHead [[buffer(0)]],
                                  device const uint *htNext [[buffer(1)]],
-                                 device const ulong *inMask [[buffer(2)]],
-                                 device atomic_uint *buildMatched [[buffer(3)]],
-                                 device ulong *counts [[buffer(4)]],
-                                 device atomic_uint *stats [[buffer(5)]],
-                                 constant JrCfg &cfg [[buffer(6)]],
+                                 device const uint *bloom [[buffer(2)]],
+                                 device const ulong *inMask [[buffer(3)]],
+                                 device atomic_uint *buildMatched [[buffer(4)]],
+                                 device ulong *counts [[buffer(5)]],
+                                 device atomic_uint *stats [[buffer(6)]],
+                                 constant JrCfg &cfg [[buffer(7)]],
                                  uint p [[thread_position_in_grid]],
                                  uint lane [[thread_index_in_simdgroup]]) {
     bool active = (p < cfg.probes) && (!cfg.hasInMask || jrBit(inMask, p));
@@ -397,15 +510,18 @@ kernel void jr_probe_pairs_count(device const uint *htHead [[buffer(0)]],
     if (active) {
         ulong pKey = 0ul;
         if (jrLoadKey(cfg.probeKey, p, pKey)) {
-            uint b = htHead[uint(jrHash64(pKey)) & cfg.htMask];
-            while (b != 0xFFFFFFFFu) {
-                ++steps;
-                ulong bKey = 0ul;
-                if (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey && jrEvalPreds(cfg, b, p)) {
-                    ++cnt;
-                    if (isRight) atomic_store_explicit(&buildMatched[b], 1u, memory_order_relaxed);
+            ulong h = jrHash64(pKey);
+            if (jrBloomCheck(bloom, h, cfg.useBloom)) {
+                uint b = htHead[uint(h) & cfg.htMask];
+                while (b != 0xFFFFFFFFu) {
+                    ++steps;
+                    ulong bKey = 0ul;
+                    if (jrLoadKey(cfg.buildKey, b, bKey) && bKey == pKey && jrEvalPreds(cfg, b, p)) {
+                        ++cnt;
+                        if (isRight) atomic_store_explicit(&buildMatched[b], 1u, memory_order_relaxed);
+                    }
+                    b = htNext[b];
                 }
-                b = htNext[b];
             }
         }
         if (isLeft && cnt == 0u) cnt = 1u;

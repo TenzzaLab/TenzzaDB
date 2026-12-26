@@ -417,16 +417,23 @@ kernel void win_part_rank(device const uint *partOff [[buffer(0)]],
     const bool nullsLast = (cfg.orderFlags & 2u) != 0u;
 
     while (true) {
-        if (tid == 0u) sPart = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+        if (tid == 0u) {
+            uint np = cfg.numParts;
+            if (atomic_load_explicit(&overflow[0], memory_order_relaxed) == 0u) {
+                while (true) {
+                    uint cand = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+                    if (cand >= cfg.numParts || partOff[cand + 1u] > partOff[cand]) { np = cand; break; }
+                }
+            }
+            sPart = np;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint p = sPart;
         if (p >= cfg.numParts) break;
-        if (atomic_load_explicit(&overflow[0], memory_order_relaxed) != 0u) break;
 
         uint pStart = partOff[p];
         uint pEnd = partOff[p + 1u];
         uint pCnt = pEnd - pStart;
-        if (pCnt == 0u) continue;
 
         for (uint s = tid; s < htCap; s += 256u) {
             atomic_store_explicit(&wHeads[s], 0u, memory_order_relaxed);
@@ -474,6 +481,6 @@ kernel void win_part_rank(device const uint *partOff [[buffer(0)]],
             }
             outVals[t.rowId] = ulong(lessCnt + 1u);
         }
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }

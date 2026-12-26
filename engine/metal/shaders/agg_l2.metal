@@ -438,6 +438,8 @@ kernel void agg_l2_scatter_tiny(device const uint *blockOff [[buffer(0)]],
         const bool isMinMax = (cfg.flags & 64u) != 0u;
         const uint valDt = cfg.stdAggs[0].inDtype;
         const bool valSigned = (valDt <= 3u);
+        const bool narrowRunSum = isSum && (cfg.stdAggs[0].narrowSum == 2u);
+        const long sumOorLim = narrowRunSum ? ((1L << 62) / long(max(cfg.rows, 1u))) : (1L << 55);
         for (uint base = bid * 256u; base < cfg.rows; base += stride) {
             uint row = base + tid;
             bool active = (row < cfg.rows) && (!cfg.globalMask || afBitTest(cfg.globalMask, row));
@@ -455,7 +457,7 @@ kernel void agg_l2_scatter_tiny(device const uint *blockOff [[buffer(0)]],
                 if (active) {
                     ulong raw = afLoadFixed(cfg.stdAggs[0].data, valDt, row);
                     acc = valSigned ? as_type<long>(raw) : long(raw);
-                    if (valDt == 3u && (acc >= (1L << 55) || acc <= -(1L << 55))) {
+                    if ((narrowRunSum || valDt == 3u) && (acc >= sumOorLim || acc <= -sumOorLim)) {
                         atomic_store_explicit(oorFlag, 1u, memory_order_relaxed);
                     }
                 }
@@ -767,7 +769,7 @@ inline void l2ExtractRank(device const uint *slotAcc, constant L2AggCfg &cfg,
     if (ad.op == 0u || ad.op == 1u) {
         ord = ulong(src[0]);
     } else if (ad.op == 2u) {
-        uint cnt = ad.narrowSum ? src[2] : src[3];
+        uint cnt = (ad.narrowSum == 2u) ? 1u : (ad.narrowSum ? src[2] : src[3]);
         if (cnt == 0u) {
             isNull = true;
         } else {
@@ -865,7 +867,7 @@ inline void l2WriteAggOutputs(device const uint *slotAcc, constant L2AggCfg &cfg
         if (ad.op == 0u || ad.op == 1u) {
             ((device ulong *)ad.outData)[outIdx] = ulong(src[0]);
         } else if (ad.op == 2u) {
-            uint cnt = ad.narrowSum ? src[2] : src[3];
+            uint cnt = (ad.narrowSum == 2u) ? 1u : (ad.narrowSum ? src[2] : src[3]);
             if (cnt == 0u) {
                 valid = false;
                 if (ad.outDtype == 12u) {
@@ -986,6 +988,7 @@ kernel void agg_l2_reduce_tiny(device const uint *partOff [[buffer(0)]],
                                uint lane [[thread_index_in_simdgroup]],
                                uint sidx [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint sPart;
+    threadgroup uint sOverflow;
     threadgroup uint sCnt[256];
     threadgroup uint sBase;
     threadgroup uint sN[256];
@@ -1007,16 +1010,23 @@ kernel void agg_l2_reduce_tiny(device const uint *partOff [[buffer(0)]],
     const bool tiny1Agg = tiny1Sum || tiny1MinMax || tiny1CountV;
 
     while (true) {
-        if (tid == 0u) sPart = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+        if (tid == 0u) {
+            uint np = cfg.numParts;
+            if (atomic_load_explicit(&status[0], memory_order_relaxed) == 0u) {
+                while (true) {
+                    uint cand = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+                    if (cand >= cfg.numParts || partOff[cand + 1u] > partOff[cand]) { np = cand; break; }
+                }
+            }
+            sPart = np;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint p = sPart;
         if (p >= cfg.numParts) break;
-        if (atomic_load_explicit(&status[0], memory_order_relaxed) != 0u) break;
 
         uint pStart = partOff[p];
         uint pEnd = partOff[p + 1u];
         uint pCnt = pEnd - pStart;
-        if (pCnt == 0u) continue;
 
         const uint htCap = l2PartCap(pCnt, maxHtCap);
         const uint htMask = htCap - 1u;
@@ -1075,7 +1085,9 @@ kernel void agg_l2_reduce_tiny(device const uint *partOff [[buffer(0)]],
                 bool runSigned = ((cfg.flags & 32u) != 0u) || (ad.inDtype <= 3u);
                 if (ad.narrowSum) {
                     afAtomicAddI64(dst, as_type<long>(raw));
-                    atomic_fetch_add_explicit(dst + 2u, 1u, memory_order_relaxed);
+                    if (ad.narrowSum == 1u) {
+                        atomic_fetch_add_explicit(dst + 2u, 1u, memory_order_relaxed);
+                    }
                 } else {
                     afAtomicAddI96(dst, raw, runSigned);
                     atomic_fetch_add_explicit(dst + 3u, 1u, memory_order_relaxed);
@@ -1102,7 +1114,9 @@ kernel void agg_l2_reduce_tiny(device const uint *partOff [[buffer(0)]],
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
-        if (atomic_load_explicit(&status[0], memory_order_relaxed) != 0u) break;
+        if (tid == 0u) sOverflow = atomic_load_explicit(&status[0], memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sOverflow != 0u) break;
 
         if (cfg.topK == 0u) {
             // FULL OUTPUT MODE (only 2 TG barriers per partition!)
@@ -1276,7 +1290,7 @@ kernel void agg_l2_reduce_tiny(device const uint *partOff [[buffer(0)]],
                 l2WriteAggOutputs((device const uint *)(wAcc + ulong(s) * totW), cfg, idx);
             }
         }
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
 
@@ -1386,6 +1400,7 @@ kernel void agg_l2_reduce_wide(device const uint *partOff [[buffer(0)]],
                                uint bid [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint sPart;
+    threadgroup uint sOverflow;
     threadgroup uint sCnt[256];
     threadgroup uint sBase;
     threadgroup uint sN[256];
@@ -1403,16 +1418,23 @@ kernel void agg_l2_reduce_wide(device const uint *partOff [[buffer(0)]],
     const bool needRep = (cfg.flags & 1u) != 0u;
 
     while (true) {
-        if (tid == 0u) sPart = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+        if (tid == 0u) {
+            uint np = cfg.numParts;
+            if (atomic_load_explicit(&status[0], memory_order_relaxed) == 0u) {
+                while (true) {
+                    uint cand = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+                    if (cand >= cfg.numParts || partOff[cand + 1u] > partOff[cand]) { np = cand; break; }
+                }
+            }
+            sPart = np;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint p = sPart;
         if (p >= cfg.numParts) break;
-        if (atomic_load_explicit(&status[0], memory_order_relaxed) != 0u) break;
 
         uint pStart = partOff[p];
         uint pEnd = partOff[p + 1u];
         uint pCnt = pEnd - pStart;
-        if (pCnt == 0u) continue;
 
         const uint htCap = l2PartCap(pCnt, maxHtCap);
         const uint htMask = htCap - 1u;
@@ -1467,7 +1489,9 @@ kernel void agg_l2_reduce_wide(device const uint *partOff [[buffer(0)]],
             l2AccumWideTuple(wAcc + ulong(found) * totW, oorFlag, cfg, wr, found, wAcc, totW);
         }
         threadgroup_barrier(mem_flags::mem_device);
-        if (atomic_load_explicit(&status[0], memory_order_relaxed) != 0u) break;
+        if (tid == 0u) sOverflow = atomic_load_explicit(&status[0], memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sOverflow != 0u) break;
 
         if (cfg.topK == 0u) {
             uint myCnt = 0u;
@@ -1621,7 +1645,7 @@ kernel void agg_l2_reduce_wide(device const uint *partOff [[buffer(0)]],
                 l2WriteAggOutputs((device const uint *)(wAcc + ulong(s) * totW), cfg, idx);
             }
         }
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
 

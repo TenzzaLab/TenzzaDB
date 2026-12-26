@@ -158,8 +158,13 @@ struct MetalMemoryArbitrator : MetalBufferRegistry {
     mutable std::shared_mutex mutex;
     TenzzaMemoryArbitratorStats stats{};
     uint64_t live = 0, peak = 0, committed = 0, limit = 0;
+    struct IdleEntry {
+        Buffer buffer;
+        uint64_t lruTick;
+    };
+    uint64_t idleClock = 0;
     std::map<uint64_t, Query> queries;
-    std::multimap<uint64_t, Buffer> idle;
+    std::multimap<uint64_t, IdleEntry> idle;
     std::map<uint64_t, Buffer> spills;
     std::vector<ResidentSlab> slabs;
     std::array<std::vector<SubFreeSlot>, kNumSubClasses> subFree;
@@ -261,8 +266,15 @@ struct MetalMemoryArbitrator : MetalBufferRegistry {
         auto before = cached;
         @autoreleasepool {
             while (cached > keep && !idle.empty()) {
-                auto iter = std::prev(idle.end());
-                residencyRemoveLocked(iter->second);
+                auto iter = idle.begin();
+                if (keep > 0ull) {
+                    auto oldest = idle.begin();
+                    for (auto it = std::next(idle.begin()); it != idle.end(); ++it) {
+                        if (it->second.lruTick < oldest->second.lruTick) oldest = it;
+                    }
+                    iter = oldest;
+                }
+                residencyRemoveLocked(iter->second.buffer);
                 cached = cached >= iter->first ? (cached - iter->first) : 0;
                 idle.erase(iter);
             }
@@ -445,7 +457,7 @@ void m8::retireDeferredBuffers(const DeferredBuffer *items, size_t count) {
                 needCommit = true;
             } else {
                 try {
-                    memory.idle.emplace(capacity, items[i].buffer);
+                    memory.idle.emplace(capacity, MetalMemoryArbitrator::IdleEntry{items[i].buffer, ++memory.idleClock});
                     memory.stats.query_pool_cached_bytes += capacity;
                 } catch (...) {
                     residencyRemoveLocked(items[i].buffer);
@@ -687,7 +699,7 @@ int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
         auto iter = memory.idle.lower_bound(minCap);
         if (iter != memory.idle.end() && iter->first <= maxReuse && memory.committed < hardCeil && iter->first <= hardCeil - memory.committed) {
             capacity = iter->first;
-            buffer = iter->second;
+            buffer = iter->second.buffer;
             memory.idle.erase(iter);
             stats.query_pool_cached_bytes =
                 stats.query_pool_cached_bytes >= capacity ? (stats.query_pool_cached_bytes - capacity) : 0;
@@ -699,12 +711,12 @@ int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
                     rounded = 4096ull;
                 } else if (minCap <= (4ULL << 20)) {
                     rounded = std::bit_ceil(minCap);
-                } else if (minCap <= (64ULL << 20)) {
+                } else if (minCap <= (512ULL << 20)) {
                     uint64_t step = std::bit_floor(minCap) >> 2u;
                     rounded = (minCap + step - 1ull) & ~(step - 1ull);
                 }
             }
-            if (!quotaTight && memory.committed < budget && rounded <= budget / 16 && rounded <= budget - memory.committed) capacity = rounded;
+            if (!quotaTight && memory.committed < budget && rounded <= budget / 4 && rounded <= budget - memory.committed) capacity = rounded;
             uint64_t avail = budget > (memory.committed + capacity) ? (budget - memory.committed - capacity) : 0ull;
             uint64_t room = quotaTight ? 0ull : std::min<uint64_t>(avail, memory.maxIdleKeepLocked(budget));
             if ([gpu currentAllocatedSize] + capacity > hardCeil) room = 0ull;
@@ -790,7 +802,7 @@ int32_t tenzza_mem_free_for_query(uint64_t query, void *ptr, int32_t dev) { @aut
             needCommit = true;
         } else {
             try {
-                memory.idle.emplace(capacity, block.buffer);
+                memory.idle.emplace(capacity, MetalMemoryArbitrator::IdleEntry{block.buffer, ++memory.idleClock});
                 memory.stats.query_pool_cached_bytes += capacity;
                 uint64_t trimmed = memory.trim(memory.maxIdleKeepLocked(b));
                 if (trimmed >= (64ULL << 20)) needCommit = true;
