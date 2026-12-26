@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 
 namespace duckdb {
@@ -80,15 +81,27 @@ inline bool IsExecNodePipelineBreaker(ExecNodeKind kind) {
 }
 
 // Computes the effective per-query GPU VRAM budget in bytes: honors a live
-// arbitrator-supplied budget when non-zero, otherwise 80% of device total VRAM.
+// arbitrator-supplied budget (or TENZZA_VRAM_BUDGET_MB) clamped to device total VRAM,
+// otherwise 80% of device total VRAM.
 inline uint64_t EffectiveQueryVramBudgetBytes(const GpuHardwareCostProfile &hw,
                                               uint64_t arbitrator_budget_or_zero) {
-    if (arbitrator_budget_or_zero > 0ULL) {
-        return arbitrator_budget_or_zero;
-    }
     const uint64_t total_vram =
         (hw.total_vram_bytes > 0ULL) ? hw.total_vram_bytes : (8ULL << 30);
-    return cost_detail::ScaleBytesU64(total_vram, 0.80);
+    if (arbitrator_budget_or_zero > 0ULL) {
+        return (hw.total_vram_bytes > 0ULL)
+                   ? std::min<uint64_t>(hw.total_vram_bytes, arbitrator_budget_or_zero)
+                   : arbitrator_budget_or_zero;
+    }
+    const uint64_t default_budget = cost_detail::ScaleBytesU64(total_vram, 0.80);
+    if (const char *raw = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
+        char *ep = nullptr;
+        const unsigned long long mb = std::strtoull(raw, &ep, 10);
+        if (ep != nullptr && ep != raw && mb > 0ULL) {
+            const uint64_t env_bytes = static_cast<uint64_t>(mb) * (1ULL << 20);
+            return std::min<uint64_t>(default_budget, env_bytes);
+        }
+    }
+    return default_budget;
 }
 
 // Estimates working-set VRAM bytes required by a pipeline breaker or operator node

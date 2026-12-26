@@ -187,17 +187,19 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
             return fast_res;
         }
     }
-    // Fast Path 2: TRY(strptime(s, fmt)) -> GPU try_strptime
+    // Fast Path 2: TRY(strptime(s, fmt)) -> GPU strptime with try_mode=2 (preserves 'infinity'/'epoch')
     if (!tried_fast && child.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = child.Cast<BoundFunctionExpression>();
         if (CanonicalFuncName(fn) == "strptime" && fn.children.size() == 2u &&
             fn.children[0] && fn.children[1] &&
             fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
             fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-            fn.return_type.id() == LogicalTypeId::TIMESTAMP) {
+            (fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
+             fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
+             fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS)) {
             tried_fast = true;
             unique_ptr<Expression> fn_copy = child.Copy();
-            fn_copy->Cast<BoundFunctionExpression>().function.name = "try_strptime";
+            fn_copy->Cast<BoundFunctionExpression>().function.name = "__tenzza_try_op_strptime";
             if (try_op_detail::TryEvalGpuCatchable(state, input, *fn_copy, op.return_type, site,
                                                    fast_res)) {
                 return fast_res;

@@ -1120,6 +1120,7 @@ struct VramScanAccum {
     uint64_t max_est_rows;
     uint32_t max_row_bytes;
     bool has_varchar;
+    bool has_grouping_sets;
     bool any_breaker_skipped;
 
     VramScanAccum()
@@ -1127,8 +1128,41 @@ struct VramScanAccum {
           max_est_rows(0ULL),
           max_row_bytes(16u),
           has_varchar(false),
+          has_grouping_sets(false),
           any_breaker_skipped(false) {}
 };
+
+bool IsBareColumnExprForSelector(const Expression *expr) {
+    if (!expr) return false;
+    const ExpressionClass cls = expr->GetExpressionClass();
+    return cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF;
+}
+
+bool HasUnverifiedExprKeyBreaker(const ExecNode &node) {
+    if (node.est_stats.from_runtime_aqe) {
+        return false;
+    }
+    const vector<unique_ptr<Expression>> &keys =
+        (node.kind == ExecNodeKind::AGGREGATE) ? node.groups : node.expressions;
+    bool any_expr_key = false;
+    for (size_t i = 0u; i < keys.size(); ++i) {
+        if (keys[i] && !IsBareColumnExprForSelector(keys[i].get())) {
+            any_expr_key = true;
+            break;
+        }
+    }
+    if (!any_expr_key) {
+        return false;
+    }
+    const size_t n_keys = std::min(keys.size(), node.est_stats.col_stats.size());
+    for (size_t i = 0u; i < n_keys; ++i) {
+        if (node.est_stats.col_stats[i].has_stats &&
+            node.est_stats.col_stats[i].has_distinct_count) {
+            return false;
+        }
+    }
+    return true;
+}
 
 uint64_t EffectiveBreakerGroupCount(const ExecNode &node) {
     uint64_t groups =
@@ -1202,11 +1236,10 @@ bool CanBreakerPartitionStream(const ExecNode &node, uint64_t vram_budget) {
             !node.phys_plan.aqe_fallback.allow_morsel_chunking) {
             return false;
         }
-        for (size_t i = 0u; i < node.extended_agg_specs.size(); ++i) {
-            const ExecExtendedAggSpec &sp = node.extended_agg_specs[i];
-            if (sp.is_m4_general_agg || sp.is_quantile) {
-                return false;
-            }
+        // Expression-key GROUP BY without verified runtime/column NDV stats should not fail
+        // closed on pessimistic full-table NDV estimates when hash-partitioning/AQE can run it.
+        if (HasUnverifiedExprKeyBreaker(node)) {
+            return true;
         }
         // Even with K-way radix partitioning, if the final distinct-group output table itself
         // exceeds the effective VRAM budget, the aggregate breaker cannot fit in VRAM.
@@ -1220,6 +1253,9 @@ bool CanBreakerPartitionStream(const ExecNode &node, uint64_t vram_budget) {
         if (!node.phys_plan.aqe_fallback.allow_hash_partition_fallback ||
             !node.phys_plan.aqe_fallback.allow_morsel_chunking) {
             return false;
+        }
+        if (HasUnverifiedExprKeyBreaker(node)) {
+            return true;
         }
         const uint64_t est_groups = EffectiveBreakerGroupCount(node);
         const uint64_t output_table_bytes =
@@ -1239,17 +1275,14 @@ bool CanBreakerPartitionStream(const ExecNode &node, uint64_t vram_budget) {
     case ExecNodeKind::TOP_N:
         return true;
 
-    case ExecNodeKind::WINDOW: {
-        if (!AreAllWindowExprsPartitioned(node)) {
-            return false;
-        }
-        const uint64_t win_bytes = EstimateBreakerVramBytes(node, node.est_stats);
-        return win_bytes <= cost_detail::SaturatingMulU64(vram_budget, 4ULL);
-    }
+    case ExecNodeKind::WINDOW:
+        return AreAllWindowExprsPartitioned(node);
+
+    case ExecNodeKind::SET_OP:
+        return true;
 
     case ExecNodeKind::ORDER_BY:
     case ExecNodeKind::MATERIALIZED_CTE:
-    case ExecNodeKind::SET_OP:
     case ExecNodeKind::CROSS_PRODUCT:
     case ExecNodeKind::ANY_JOIN:
     case ExecNodeKind::ASOF_JOIN:
@@ -1277,6 +1310,9 @@ void InspectVramAndBreakersRecursive(ExecNode &node,
     acc.max_est_rows = std::max(acc.max_est_rows, est_rows);
     acc.max_row_bytes = std::max(acc.max_row_bytes, row_bytes);
 
+    if (node.kind == ExecNodeKind::AGGREGATE && node.has_grouping_sets) {
+        acc.has_grouping_sets = true;
+    }
     for (size_t i = 0u; i < node.output_types.size(); ++i) {
         if (IsVarcharOrBlob(node.output_types[i])) {
             acc.has_varchar = true;
@@ -1445,8 +1481,15 @@ void RunSelector6MorselAndVramPrecheck(ExecNode &root,
         const uint64_t aligned = AlignDownToRowGroup(capped_rows);
         if (capped_rows < kMinAlignedMorselRows) {
             // Tight VRAM / wide rows: keep RowGroup-aligned budget cap (floored at 1 RowGroup);
-            // never clamp up above budget_rows.
-            morsel_rows = aligned;
+            // never clamp up above budget_rows, except fixed-width ROLLUP/GROUPING SETS which
+            // process sets sequentially and should keep a >= 8-RG floor to avoid 122K thrashing.
+            const uint64_t rollup_floor = 8ULL * kRowGroupRows;
+            if (acc.has_grouping_sets && !acc.has_varchar && aligned < rollup_floor &&
+                acc.max_est_rows >= rollup_floor) {
+                morsel_rows = rollup_floor;
+            } else {
+                morsel_rows = aligned;
+            }
         } else {
             morsel_rows =
                 std::max<uint64_t>(kMinAlignedMorselRows,

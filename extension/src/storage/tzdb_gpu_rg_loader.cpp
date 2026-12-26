@@ -84,6 +84,26 @@ TenzzaMemGetInfoFn ResolveGpuMemGetInfoFn() {
 #endif
 }
 
+uint64_t QueryEnvVramBudgetBytesStorage() {
+    if (const char *raw = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
+        char *ep = nullptr;
+        const unsigned long long mb = std::strtoull(raw, &ep, 10);
+        if (ep != nullptr && ep != raw && mb > 0ULL) {
+            return static_cast<uint64_t>(mb) * (1ULL << 20);
+        }
+    }
+    return 0ULL;
+}
+
+bool QueryArbitratorStatsStorage(TenzzaMemoryArbitratorStats &st_out) {
+    std::memset(&st_out, 0, sizeof(st_out));
+    if (!IsPrimitivesEngineLoadedNow()) return false;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!papi.mem_arbitrator_stats) return false;
+    return papi.mem_arbitrator_stats(0, &st_out) == TENZZA_PRIM_OK &&
+           st_out.effective_budget_bytes > 0ULL;
+}
+
 uint64_t QueryGpuTotalVramBytesCached() {
     static std::mutex mu; static uint64_t cached = 0ULL;
     std::lock_guard<std::mutex> lk(mu);
@@ -96,6 +116,11 @@ uint64_t QueryGpuTotalVramBytesCached() {
     return cached;
 }
 uint64_t QueryGpuFreeVramBytesLive() {
+    TenzzaMemoryArbitratorStats st;
+    if (QueryArbitratorStatsStorage(st)) {
+        const uint64_t live = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
+        return (st.effective_budget_bytes > live) ? (st.effective_budget_bytes - live) : 0ULL;
+    }
     TenzzaMemGetInfoFn fn = ResolveGpuMemGetInfoFn();
     size_t fb = 0u, tb = 0u;
     return (fn && fn(&fb, &tb) == 0 && tb > 0u) ? static_cast<uint64_t>(fb) : 0ULL;
@@ -296,6 +321,14 @@ bool IsVramTightForColdColStorage(uint64_t running_resident_bytes, uint64_t est_
                                   uint64_t budget_bytes) {
     if (budget_bytes > 0ULL &&
         (est_col_bytes > budget_bytes || running_resident_bytes > budget_bytes - est_col_bytes)) return true;
+    TenzzaMemoryArbitratorStats arb_st;
+    if (QueryArbitratorStatsStorage(arb_st)) {
+        const uint64_t live = arb_st.store_live_bytes + arb_st.query_live_bytes + arb_st.scratch_live_bytes;
+        const uint64_t avail = (arb_st.effective_budget_bytes > live) ? (arb_st.effective_budget_bytes - live) : 0ULL;
+        const uint64_t res = std::min<uint64_t>(arb_st.effective_budget_bytes / 6ULL, (1024ULL << 20));
+        const uint64_t need = (est_col_bytes <= UINT64_MAX - res) ? (est_col_bytes + res) : UINT64_MAX;
+        return avail < need;
+    }
     const uint64_t total_b = QueryGpuTotalVramBytesCached();
     if (total_b > 0ULL) {
         const uint64_t free_b = QueryGpuFreeVramBytesLive();
@@ -314,7 +347,16 @@ uint64_t EstimateCoordinatedStoreBudgetBytesStorage() {
         const unsigned long long v = std::strtoull(env, &end, 10);
         if (end && end != env && v > 0ULL) return static_cast<uint64_t>(v);
     }
-    const uint64_t total_b = QueryGpuTotalVramBytesCached();
+    TenzzaMemoryArbitratorStats arb_st;
+    if (QueryArbitratorStatsStorage(arb_st)) {
+        return (arb_st.effective_budget_bytes / 100ULL) * 76ULL;
+    }
+    uint64_t total_b = QueryGpuTotalVramBytesCached();
+    const uint64_t env_vram = QueryEnvVramBudgetBytesStorage();
+    if (env_vram > 0ULL) {
+        const uint64_t eff = (total_b > 0ULL) ? std::min<uint64_t>(total_b, env_vram) : env_vram;
+        return (eff / 100ULL) * 76ULL;
+    }
     if (total_b == 0ULL) return 8ULL << 30;
     const uint64_t raw = (total_b >= (40ULL << 30)) ? ((total_b / 100ULL) * 80ULL) : ((total_b / 100ULL) * 71ULL);
     return (raw > (256ULL << 20)) ? (raw - (128ULL << 20)) : raw;

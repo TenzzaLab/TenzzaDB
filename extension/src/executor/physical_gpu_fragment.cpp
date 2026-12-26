@@ -373,7 +373,9 @@ uint64_t QueryLiveVramBudgetZeroAlloc(int32_t device_id, uint64_t &live_out) {
 
 bool HasSelectiveDescendantFast(const ExecNode &n, int depth) {
     if (depth > 32) return false;
-    if (n.kind == ExecNodeKind::FILTER || n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::DISTINCT || n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N) return true;
+    if (n.kind == ExecNodeKind::FILTER || n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::DISTINCT ||
+        n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::DELIM_JOIN ||
+        n.kind == ExecNodeKind::DELIM_GET || n.kind == ExecNodeKind::MATERIALIZED_CTE || n.kind == ExecNodeKind::CTE_REF) return true;
     if ((n.kind == ExecNodeKind::SEQ_SCAN || n.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) && (!n.expressions.empty() || (n.table_filters && !n.table_filters->filters.empty()))) return true;
     for (size_t i = 0u; i < n.children.size(); ++i) if (n.children[i] && HasSelectiveDescendantFast(*n.children[i], depth + 1)) return true;
     return false;
@@ -381,10 +383,10 @@ bool HasSelectiveDescendantFast(const ExecNode &n, int depth) {
 
 bool CheckSelectorVramPrecheckRecursive(const ExecNode &n, uint64_t budget, bool under_lim, int depth, uint64_t &req_out, std::string &reason_out) {
     if (depth > 48) return false;
-    const uint64_t est = std::max<uint64_t>(n.phys_plan.estimated_vram_bytes, n.est_stats.est_vram_bytes);
+    const uint64_t est = (n.phys_plan.estimated_vram_bytes > 0ULL) ? n.phys_plan.estimated_vram_bytes : n.est_stats.est_vram_bytes;
     if (n.phys_plan.skip_gpu_over_vram) { req_out = std::max<uint64_t>(est, budget + 1ULL); reason_out = "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET (selector skip_gpu_over_vram)"; return true; }
     const bool next_lim = under_lim || ((n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N) && n.has_limit && n.limit_val >= 0);
-    bool indiv = (n.kind == ExecNodeKind::ORDER_BY && !under_lim) || n.kind == ExecNodeKind::CROSS_PRODUCT || n.kind == ExecNodeKind::SET_OP ||
+    bool indiv = (n.kind == ExecNodeKind::ORDER_BY && !under_lim) || n.kind == ExecNodeKind::CROSS_PRODUCT ||
                  n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::ASOF_JOIN;
     if (!indiv && n.kind == ExecNodeKind::WINDOW && !n.has_qualify_topk && !n.expressions.empty()) {
         indiv = true;

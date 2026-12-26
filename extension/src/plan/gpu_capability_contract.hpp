@@ -302,6 +302,7 @@ inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) 
         case LogicalTypeId::UUID:
         case LogicalTypeId::DATE:
         case LogicalTypeId::TIME:
+        case LogicalTypeId::TIME_TZ:
         case LogicalTypeId::TIMESTAMP_SEC:
         case LogicalTypeId::TIMESTAMP_MS:
         case LogicalTypeId::TIMESTAMP:
@@ -409,7 +410,7 @@ inline bool IsNativeGpuScalarFuncName(const std::string &name) {
         name == "cosh" || name == "tanh" || name == "asinh" || name == "acosh" ||
         name == "atanh" || name == "cot" || name == "degrees" || name == "radians" ||
         name == "greatest" || name == "least" || name == "nullif" ||
-        name == "constant_or_null" || name == "error") {
+        name == "constant_or_null" || name == "nullif" || name == "error") {
         return true;
     }
     // String, Regex, Hash, Encode, Similarity
@@ -769,9 +770,11 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
     auto is_str_arg = [](LogicalTypeId id) {
         return id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BOOLEAN ||
                id == LogicalTypeId::DATE || id == LogicalTypeId::TIME ||
-               id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_SEC ||
-               id == LogicalTypeId::TIMESTAMP_MS || id == LogicalTypeId::TIMESTAMP_NS ||
-               id == LogicalTypeId::TIMESTAMP_TZ || id == LogicalTypeId::UUID ||
+               id == LogicalTypeId::TIME_TZ || id == LogicalTypeId::TIMESTAMP ||
+               id == LogicalTypeId::TIMESTAMP_SEC || id == LogicalTypeId::TIMESTAMP_MS ||
+               id == LogicalTypeId::TIMESTAMP_NS || id == LogicalTypeId::TIMESTAMP_TZ ||
+               id == LogicalTypeId::HUGEINT || id == LogicalTypeId::UHUGEINT ||
+               id == LogicalTypeId::INTERVAL || id == LogicalTypeId::UUID ||
                id == LogicalTypeId::BLOB;
     };
     if (name == "printf") {
@@ -867,6 +870,7 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
                     const bool is_ic = (cv == 'd' || cv == 'b' || cv == 'o' ||
                                         cv == 'x' || cv == 'X');
                     if ((!is_ic && !is_flt(cv) && cv != 's') ||
+                        (cv == 's' && !is_str_arg(at.id())) ||
                         (is_ic && ((fl & 16u) || !is_sint(at))) ||
                         (is_flt(cv) && !is_fdec(at))) {
                         return false;
@@ -882,8 +886,8 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
     }
     for (size_t a = 0u; a < num_args; ++a) {
         if (!arg_used[a]) {
-            if (!fn.children[1u + a] ||
-                fn.children[1u + a]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+            if (!fn.children[1u + a] || fn.children[1u + a]->return_type.IsNested() ||
+                !ResolveColumnType(fn.children[1u + a]->return_type).Supported()) {
                 return false;
             }
         }
@@ -893,83 +897,7 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
 
 inline bool HasUnsupportedPrintfOrFormatArgs(const BoundFunctionExpression &fn,
                                              const std::string &name) {
-    if (fn.children.empty() || !fn.children[0] || !IsConstVarcharOrNull(*fn.children[0])) {
-        return true;
-    }
-    if (fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) {
-        return false;
-    }
-    const Value &fv = fn.children[0]->Cast<BoundConstantExpression>().value;
-    if (fv.IsNull()) {
-        return false;
-    }
-    const std::string fmt = StringValue::Get(fv);
-    const size_t num_args = fn.children.size() - 1u;
-    std::vector<bool> arg_used(num_args, false);
-    if (name == "printf") {
-        size_t next_arg = 0u;
-        for (size_t i = 0u; i < fmt.size(); ++i) {
-            if (fmt[i] != '%') continue;
-            if (i + 1u >= fmt.size()) return false;
-            if (fmt[i + 1u] == '%') { ++i; continue; }
-            size_t j = i + 1u;
-            uint8_t fl = 0u;
-            while (j < fmt.size() && (fmt[j] == '-' || fmt[j] == '+' || fmt[j] == ' ' ||
-                                      fmt[j] == '0' || fmt[j] == '#')) {
-                ++j;
-            }
-            uint32_t w = 0u, pr = 0u;
-            if (!ParsePrintfWidthAndPrecLocal(fmt, j, fl, w, pr)) return false;
-            while (j < fmt.size() && fmt[j] == 'l') ++j;
-            if (j >= fmt.size() || next_arg >= num_args || !fn.children[1u + next_arg]) return false;
-            if (fn.children[1u + next_arg]->return_type.id() == LogicalTypeId::SQLNULL) return false;
-            arg_used[next_arg++] = true;
-            i = j;
-        }
-    } else {
-        size_t auto_idx = 0u;
-        bool saw_auto = false, saw_man = false;
-        for (size_t i = 0u; i < fmt.size(); ++i) {
-            const char c = fmt[i];
-            if (c == '{') {
-                if (i + 1u < fmt.size() && fmt[i + 1u] == '{') { ++i; continue; }
-                const size_t close = fmt.find('}', i + 1u);
-                if (close == std::string::npos) return false;
-                const std::string in = fmt.substr(i + 1u, close - i - 1u);
-                const size_t col = in.find(':');
-                const std::string ip = (col == std::string::npos) ? in : in.substr(0u, col);
-                size_t idx = 0u;
-                if (ip.empty()) {
-                    if (saw_man) return false;
-                    saw_auto = true;
-                    idx = auto_idx++;
-                } else {
-                    if (saw_auto) return false;
-                    saw_man = true;
-                    for (size_t k = 0u; k < ip.size(); ++k) {
-                        if (ip[k] < '0' || ip[k] > '9') return false;
-                        idx = idx * 10u + static_cast<size_t>(ip[k] - '0');
-                        if (idx >= num_args) return false;
-                    }
-                }
-                if (idx >= num_args || !fn.children[1u + idx]) return false;
-                if (fn.children[1u + idx]->return_type.id() == LogicalTypeId::SQLNULL) return false;
-                arg_used[idx] = true;
-                i = close;
-            } else if (c == '}') {
-                if (i + 1u < fmt.size() && fmt[i + 1u] == '}') { ++i; continue; }
-                return false;
-            }
-        }
-    }
-    for (size_t a = 0u; a < num_args; ++a) {
-        if (!arg_used[a] &&
-            (!fn.children[1u + a] ||
-             fn.children[1u + a]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) {
-            return true;
-        }
-    }
-    return false;
+    return !IsKeyEncodedPrintfOrFormatHandledNatively(fn, name);
 }
 
 // Mirrors expr_eval_recursive.cpp pre-UsesKeyEncoding() GPU dispatch handlers.
@@ -979,6 +907,11 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
         return true;
     }
     if (name == "constant_or_null" && fn.children.size() >= 2u) {
+        return true;
+    }
+    if (name == "nullif" && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+        !fn.return_type.IsNested() && !fn.children[0]->return_type.IsNested() &&
+        !fn.children[1]->return_type.IsNested()) {
         return true;
     }
     if (name == "normalized_interval" && fn.children.size() == 1u && fn.children[0] &&
@@ -1385,7 +1318,8 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
         }
         if ((name == "timezone_hour" || name == "timezone_minute") &&
             !(fn.children.size() == 1u && fn.children[0] &&
-              fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ &&
+              (fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
+               fn.children[0]->return_type.id() == LogicalTypeId::TIME_TZ) &&
               fn.return_type.IsIntegral())) {
             SetReason(reason_out, "UNSUPPORTED_GPU_FUNCTION: " + fn.function.name);
             return ExprGpuCapability::UNSUPPORTED;

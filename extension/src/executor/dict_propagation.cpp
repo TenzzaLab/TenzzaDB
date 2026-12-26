@@ -424,13 +424,16 @@ bool EnsureLexSortedTransientDictOnGpu(DeviceColumn &col, int32_t device_id) {
 }
 bool PatternHasNonAsciiBytes(const std::string &pat) {
     for (size_t i = 0u; i < pat.size(); ++i) {
-        if (static_cast<uint8_t>(pat[i]) >= 0x80u) return true;
+        const uint8_t b = static_cast<uint8_t>(pat[i]);
+        // U+0130 ('İ' -> 'i') and U+212A ('K' -> 'k') fold to ASCII under Unicode lowercasing.
+        if (b >= 0x80u || b == 'i' || b == 'I' || b == 'k' || b == 'K') return true;
     }
     return false;
 }
 bool PatternHasNonAsciiBytes(const std::vector<uint8_t> &pat_bytes) {
     for (size_t i = 0u; i < pat_bytes.size(); ++i) {
-        if (pat_bytes[i] >= 0x80u) return true;
+        const uint8_t b = pat_bytes[i];
+        if (b >= 0x80u || b == 'i' || b == 'I' || b == 'k' || b == 'K') return true;
     }
     return false;
 }

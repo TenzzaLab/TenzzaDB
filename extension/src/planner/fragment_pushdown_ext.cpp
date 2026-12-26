@@ -1138,7 +1138,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         const bool is_interval = (cid == LogicalTypeId::INTERVAL);
         const bool is_direct_key_eq =
             (cid == LogicalTypeId::UHUGEINT || cid == LogicalTypeId::UUID ||
-             cid == LogicalTypeId::BLOB);
+             cid == LogicalTypeId::BLOB || cid == LogicalTypeId::TIME_TZ);
         if (cid == LogicalTypeId::LIST || cid == LogicalTypeId::STRUCT ||
             cid == LogicalTypeId::MAP || cid == LogicalTypeId::ARRAY ||
             (!is_interval && !is_direct_key_eq &&

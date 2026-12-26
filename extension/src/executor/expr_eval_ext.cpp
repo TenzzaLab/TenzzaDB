@@ -108,15 +108,24 @@ void FlattenConcatOpTree(const Expression &expr, std::vector<const Expression *>
 }
 
 bool EvalStringConcatBatchOnGpu(ExecRuntimeState &state, const StringExprEngineApiTable &api,
-                                const std::vector<TenzzaColumnView> &views, uint8_t mode, const char *sp,
+                                const std::vector<DeviceColumn *> &cols, uint8_t mode, const char *sp,
                                 uint32_t sl, uint8_t snull, const LogicalType &out_lt, DeviceColumn &out_col) {
-    ScopedRawViewGuard rg(state.device_id);
-    const int32_t rc = api.string_concat(views.data(), static_cast<uint32_t>(views.size()), mode, sp, sl, snull, &rg.view, state.device_id);
-    if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
-        return HandleExtendedOpUnsupportedOrThrow(state, "concat", "unsupported GPU string concatenation inputs");
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<TenzzaColumnView> views; views.reserve(cols.size());
+        for (size_t i = 0u; i < cols.size(); ++i) views.push_back(cols[i] ? cols[i]->MakeView() : MakeConstNullVarcharBroadcastView());
+        ScopedRawViewGuard rg(state.device_id);
+        const int32_t rc = api.string_concat(views.data(), static_cast<uint32_t>(views.size()), mode, sp, sl, snull, &rg.view, state.device_id);
+        if (rc == TENZZA_STRING_OK) { AdoptRawStringResult(state, rc, rg, out_lt, TENZZA_DTYPE_VARCHAR, "tenzza_string_concat", "str.concat", "string_concat", out_col); return true; }
+        if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP && pass == 0) {
+            bool any_comp = false;
+            for (size_t i = 0u; i < cols.size(); ++i)
+                if (cols[i] && (cols[i]->IsStoreRef() || cols[i]->IsTransientDict())) { EnsureFlatOnGpu(*cols[i], state.device_id); any_comp = true; }
+            if (any_comp) continue;
+        }
+        if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return HandleExtendedOpUnsupportedOrThrow(state, "concat", "unsupported GPU string concatenation inputs");
+        AdoptRawStringResult(state, rc, rg, out_lt, TENZZA_DTYPE_VARCHAR, "tenzza_string_concat", "str.concat", "string_concat", out_col);
     }
-    AdoptRawStringResult(state, rc, rg, out_lt, TENZZA_DTYPE_VARCHAR, "tenzza_string_concat", "str.concat", "string_concat", out_col);
-    return true;
+    return false;
 }
 
 bool TryEvalUnicodeCase2PassFallback(ExecRuntimeState &state, const DeviceColumn &src, int32_t op_code,
@@ -209,7 +218,7 @@ bool EvalSplitPartCoreOnGpu(ExecRuntimeState &state, const DeviceTable &input, c
                                       "tenzza_string_replace_split:split_part", "str.split_part", "string_split_part", res)) return false;
     if (coalesce_empty && res.has_nulls && api.string_concat) {
         DeviceColumn co;
-        if (EvalStringConcatBatchOnGpu(state, api, {res.MakeView()}, 0u, nullptr, 0u, 0u, out_lt, co)) { out_col = std::move(co); return true; }
+        if (EvalStringConcatBatchOnGpu(state, api, {&res}, 0u, nullptr, 0u, 0u, out_lt, co)) { out_col = std::move(co); return true; }
     }
     out_col = std::move(res); return true;
 }
@@ -442,20 +451,20 @@ bool TryEvalStringConcatOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         else { bool cn = false; std::string cs; (void)TryExtractConstVarcharOpt(&state.exec_ctx.client, *args[0], cn, cs);
                slots[0].col = MakeConstantColumnOnGpu(Value(cs), LogicalType::VARCHAR, input.row_count, state.device_id); }
     }
-    auto mv = [](const VarcharEvalSlot &sl) { return sl.is_const_null ? MakeConstNullVarcharBroadcastView() : sl.col.MakeView(); };
+    auto mp = [](VarcharEvalSlot &sl) -> DeviceColumn * { return sl.is_const_null ? nullptr : &sl.col; };
     if (slots.size() <= 16u) {
-        std::vector<TenzzaColumnView> vs; vs.reserve(slots.size());
-        for (size_t i = 0u; i < slots.size(); ++i) vs.push_back(mv(slots[i]));
-        return EvalStringConcatBatchOnGpu(state, api, vs, mode, sep.empty() ? nullptr : sep.data(),
+        std::vector<DeviceColumn *> ps; ps.reserve(slots.size());
+        for (size_t i = 0u; i < slots.size(); ++i) ps.push_back(mp(slots[i]));
+        return EvalStringConcatBatchOnGpu(state, api, ps, mode, sep.empty() ? nullptr : sep.data(),
                                           static_cast<uint32_t>(sep.size()), snull, fn.return_type, out_col);
     }
     size_t pos = 0u; DeviceColumn acc; bool have_acc = false;
     while (pos < slots.size()) {
-        std::vector<TenzzaColumnView> bv; bv.reserve(16u);
-        if (have_acc) bv.push_back(acc.MakeView());
-        while (pos < slots.size() && bv.size() < 16u) bv.push_back(mv(slots[pos++]));
+        std::vector<DeviceColumn *> bp; bp.reserve(16u);
+        if (have_acc) bp.push_back(&acc);
+        while (pos < slots.size() && bp.size() < 16u) bp.push_back(mp(slots[pos++]));
         DeviceColumn na;
-        if (!EvalStringConcatBatchOnGpu(state, api, bv, mode, nullptr, 0u, 0u, fn.return_type, na)) return false;
+        if (!EvalStringConcatBatchOnGpu(state, api, bp, mode, nullptr, 0u, 0u, fn.return_type, na)) return false;
         acc = std::move(na); have_acc = true;
     }
     out_col = std::move(acc); return true;
@@ -568,6 +577,66 @@ bool TryEvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &inp
     if (input.row_count == 0ULL) { out_col = AllocateDeviceColumn(ce.return_type, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true, state.device_id); return true; }
 
     const size_t tb = ce.case_checks.size();
+    const fused_stage_op::FusedStageExecContext sc(state);
+    if (fused_stage_op::ResolveStringExecPolicy(sc).allow_transient_dict &&
+        input.row_count > static_cast<uint64_t>(tb + 1u) * 4ULL && tb <= 255u) {
+        bool all_const = true, e_null = true; std::string e_str;
+        std::vector<bool> t_null(tb, false); std::vector<std::string> t_str(tb);
+        for (size_t b = 0u; b < tb && all_const; ++b) {
+            const Expression &te = *ce.case_checks[b].then_expr;
+            if (te.return_type.id() == LogicalTypeId::SQLNULL) { t_null[b] = true; continue; }
+            bool cn = false;
+            if (te.return_type.id() != LogicalTypeId::VARCHAR || !TryExtractConstVarcharOpt(&state.exec_ctx.client, te, cn, t_str[b])) all_const = false;
+            else t_null[b] = cn;
+        }
+        if (all_const && ce.else_expr && ce.else_expr->return_type.id() != LogicalTypeId::SQLNULL) {
+            if (ce.else_expr->return_type.id() != LogicalTypeId::VARCHAR || !TryExtractConstVarcharOpt(&state.exec_ctx.client, *ce.else_expr, e_null, e_str)) all_const = false;
+        }
+        if (all_const) {
+            std::vector<std::string> dict;
+            for (size_t b = 0u; b < tb; ++b) if (!t_null[b]) dict.push_back(t_str[b]);
+            if (!e_null) dict.push_back(e_str);
+            std::sort(dict.begin(), dict.end());
+            dict.erase(std::unique(dict.begin(), dict.end()), dict.end());
+            if (dict.empty()) { out_col = MakeAllNullColumnOnGpu(ce.return_type, input.row_count, state.device_id); return true; }
+            auto code_of = [&](const std::string &s) -> uint32_t {
+                return static_cast<uint32_t>(std::lower_bound(dict.begin(), dict.end(), s) - dict.begin());
+            };
+            std::vector<DeviceColumn> conds(tb);
+            for (size_t b = 0u; b < tb; ++b) {
+                DeviceColumn c = EvaluateExprOnGpu(state, input, *ce.case_checks[b].when_expr, site);
+                if (c.dtype != TENZZA_DTYPE_BOOL) c = CastColumnOnGpu(state, c, LogicalType::BOOLEAN);
+                if (c.IsStoreRef()) EnsureFlatOnGpu(c, state.device_id);
+                conds[b] = std::move(c);
+            }
+            DeviceColumn acc; bool have_acc = false;
+            for (size_t end = tb; end > 0u;) {
+                const size_t st = (end > 15u) ? (end - 15u) : 0u, cnt = end - st;
+                fused_stage_op::ExprProgBuilder pb(static_cast<uint8_t>(cnt + (have_acc ? 1u : 0u)), TENZZA_DTYPE_U32);
+                std::vector<const DeviceColumn *> ins; ins.reserve(cnt + 1u);
+                if (have_acc) { ins.push_back(&acc); pb.Col(0, 0, TENZZA_DTYPE_U32); }
+                else { pb.ConstI64(0, TENZZA_DTYPE_U32, e_null ? 0LL : static_cast<int64_t>(code_of(e_str)), e_null ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL) : static_cast<uint8_t>(0u)); }
+                for (size_t k = cnt; k > 0u; --k) {
+                    const size_t b = st + k - 1u; ins.push_back(&conds[b]);
+                    pb.Col(1, static_cast<uint8_t>(ins.size() - 1u), TENZZA_DTYPE_BOOL);
+                    pb.ConstI64(2, TENZZA_DTYPE_U32, t_null[b] ? 0LL : static_cast<int64_t>(code_of(t_str[b])), t_null[b] ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL) : static_cast<uint8_t>(0u));
+                    pb.Emit(TENZZA_EOP_CASE_WHEN, 0, 1, 2, 0, TENZZA_DTYPE_U32);
+                }
+                acc = RunCompiledProgramOnGpu(state, pb.prog, ins, LogicalType::UINTEGER);
+                have_acc = true; end = st;
+            }
+            std::vector<uint32_t> ho(dict.size() + 1u, 0u), hl(dict.size(), 0u); std::string hb;
+            for (size_t i = 0u; i < dict.size(); ++i) { hl[i] = static_cast<uint32_t>(dict[i].size()); hb.append(dict[i]); ho[i + 1u] = static_cast<uint32_t>(hb.size()); }
+            DeviceColumn dc = AllocateDeviceColumn(ce.return_type, TENZZA_DTYPE_VARCHAR, dict.size(), hb.size(), false, state.device_id);
+            dc.offsets.CopyFromHost(ho.data(), ho.size() * sizeof(uint32_t)); dc.lengths.CopyFromHost(hl.data(), hl.size() * sizeof(uint32_t));
+            if (!hb.empty()) dc.data.CopyFromHost(hb.data(), hb.size());
+            dc.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT; dc.row_count = input.row_count; dc.byte_count = hb.size();
+            dc.dict_cardinality = static_cast<uint32_t>(dict.size()); dc.dict_codes = std::move(acc.data); dc.valid_bits = std::move(acc.valid_bits);
+            dc.has_nulls = acc.has_nulls; dc.dict_is_canonical = true; dc.dict_is_sorted_lex = true;
+            state.RecordVariant("str.case_when_dict", "string_case_when");
+            out_col = std::move(dc); return true;
+        }
+    }
     std::vector<DeviceColumn> conds(tb); std::vector<VarcharEvalSlot> thens(tb);
     for (size_t b = 0u; b < tb; ++b) {
         DeviceColumn c = EvaluateExprOnGpu(state, input, *ce.case_checks[b].when_expr, site);
