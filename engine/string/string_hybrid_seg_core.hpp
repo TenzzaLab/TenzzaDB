@@ -26,7 +26,7 @@ constexpr uint8_t kHybridErrUnsup = 1u;
 constexpr uint8_t kHybridErrOvf = 2u;
 constexpr uint8_t kHybridErrFsstLong = 4u;
 constexpr uint32_t kFsstFastStackBytes = 512u;
-constexpr uint32_t kRegexMultiReqLitMax = 4u;
+constexpr uint32_t kRegexMultiReqLitMax = 16u;
 
 struct RegexMultiReqLit {
     RegexReqLit lits[kRegexMultiReqLitMax]{};
@@ -36,13 +36,13 @@ struct RegexMultiReqLit {
 };
 
 // Provably sound multi-literal alternation extractor over Thompson-NFA RegexProgramDev.
-// Handles both single dominator literals (count == 1) and top-level alternations a|b|c|d
-// (2 <= count <= 4) where EVERY branch has a mandatory ASCII literal of length >= 2.
+// Handles both single dominator literals (count == 1) and top-level alternations a|b|...|p
+// (2 <= count <= 16) where EVERY branch has a mandatory ASCII literal of length >= 2.
 template <typename ProgT>
 inline bool ExtractRegexMultiReqLitFromProg(const ProgT &prog, RegexMultiReqLit &out) {
     out = RegexMultiReqLit{};
     auto branch_is_pure_lit = [&](uint8_t root_pc, uint8_t *buf_out, uint32_t &len_out) -> bool {
-        if (prog.full_match != 0u || prog.case_insensitive != 0u) return false;
+        if (prog.full_match != 0u || prog.anchored_start != 0u) return false;
         constexpr uint8_t kOpC = 0u, kOpSv = 8u, kOpJm = 7u;
         const uint32_t nn = prog.num_insts;
         uint32_t cur = root_pc;
@@ -60,14 +60,16 @@ inline bool ExtractRegexMultiReqLitFromProg(const ProgT &prog, RegexMultiReqLit 
             }
             if (cur == prog.accept_pc) {
                 len_out = len;
-                return len >= 2u && len <= 15u;
+                return len >= kRegexReqLitMinLen && len <= 15u;
             }
-            if (op != kOpC || len >= 15u) return false;
+            if (op != kOpC || len >= 15u || prog.insts[cur].arg > 0xFFu) return false;
+            const uint8_t ch = static_cast<uint8_t>(prog.insts[cur].arg);
+            if (prog.case_insensitive != 0u && ch >= 0x80u) return false;
             uint64_t &vw = (cur < 64u) ? vis0 : vis1;
             const uint64_t vb = 1ULL << (cur & 63u);
             if ((vw & vb) != 0ULL) return false;
             vw |= vb;
-            buf_out[len++] = static_cast<uint8_t>(prog.insts[cur].arg);
+            buf_out[len++] = (prog.case_insensitive != 0u) ? ReqLitAsciiLower(ch) : ch;
             cur = prog.insts[cur].out1;
         }
         return false;
@@ -79,7 +81,11 @@ inline bool ExtractRegexMultiReqLitFromProg(const ProgT &prog, RegexMultiReqLit 
         if (prog.num_insts <= 128u && prog.start_pc < prog.num_insts &&
             branch_is_pure_lit(static_cast<uint8_t>(prog.start_pc), tmp, tlen) &&
             tlen == out.lits[0].len) {
-            out.exact_literal_only = 1u;
+            bool eq = true;
+            for (uint32_t j = 0u; j < tlen; ++j) {
+                if (tmp[j] != out.lits[0].bytes[j]) { eq = false; break; }
+            }
+            if (eq) out.exact_literal_only = 1u;
         }
         return true;
     }
@@ -156,12 +162,13 @@ inline bool ExtractRegexMultiReqLitFromProg(const ProgT &prog, RegexMultiReqLit 
         if (!reaches_accept_from(roots[b], kMaxStates)) return false;
         uint8_t best[kRegexReqLitMaxLen]{};
         uint32_t best_len = 0u;
+        constexpr uint32_t kMultiSymNfaMaxLen = 15u;
         for (uint32_t s = 0u; s < n; ++s) {
             if (prog.insts[s].op != kOpChar || reaches_accept_from(roots[b], s)) continue;
             uint8_t run[kRegexReqLitMaxLen]{};
             uint32_t rlen = 0u, cur = s;
             uint64_t seen0 = 0ULL, seen1 = 0ULL;
-            while (rlen < kRegexReqLitMaxLen && cur < n && prog.insts[cur].op == kOpChar) {
+            while (rlen < kMultiSymNfaMaxLen && cur < n && prog.insts[cur].op == kOpChar) {
                 uint64_t &sw = (cur < 64u) ? seen0 : seen1;
                 const uint64_t sbit = 1ULL << (cur & 63u);
                 if ((sw & sbit) != 0ULL) break;
@@ -181,7 +188,7 @@ inline bool ExtractRegexMultiReqLitFromProg(const ProgT &prog, RegexMultiReqLit 
         }
     }
     out.count = static_cast<uint8_t>(nroots);
-    if (nroots <= 2u && prog.full_match == 0u && prog.case_insensitive == 0u) {
+    if (nroots <= kRegexMultiReqLitMax && prog.full_match == 0u && prog.anchored_start == 0u) {
         bool all_pure = true;
         for (uint32_t b = 0u; b < nroots; ++b) {
             uint8_t tmp[16]{};
@@ -510,6 +517,7 @@ __device__ __forceinline__ uint8_t HybridFsstReqLitByteMaskDev(uint8_t ch, const
 
 __device__ __forceinline__ uint16_t HybridFsstMultiByteMaskDev(uint8_t ch,
                                                                const RegexMultiReqLit &mreq) {
+    if (mreq.count > 4u) return 0u;
     uint16_t mask = 0u;
     for (uint32_t b = 0u; b < static_cast<uint32_t>(mreq.count); ++b) {
         mask |= static_cast<uint16_t>(HybridFsstReqLitByteMaskDev(ch, mreq.lits[b])) << (b * 4u);
@@ -519,6 +527,7 @@ __device__ __forceinline__ uint16_t HybridFsstMultiByteMaskDev(uint8_t ch,
 
 __device__ __forceinline__ uint16_t HybridFsstComputeMultiSymMaskDev(uint64_t sym_w, uint8_t sym_l,
                                                                      const RegexMultiReqLit &mreq) {
+    if (mreq.count > 4u) return 0u;
     uint16_t m = 0u;
     const uint32_t L = static_cast<uint32_t>(sym_l);
     for (uint32_t k = 0u; k < L; ++k) {
@@ -531,7 +540,7 @@ __device__ __forceinline__ bool HybridFsstMayContainMultiReqLitDev(const uint8_t
                                                                    uint32_t clen,
                                                                    const uint16_t *s_sym_mask,
                                                                    const RegexMultiReqLit &mreq) {
-    if (mreq.count == 0u) return true;
+    if (mreq.count == 0u || mreq.count > 4u) return true;
     uint16_t seen = 0u;
     uint32_t i = 0u;
     while (i < clen) {
@@ -554,43 +563,39 @@ __device__ __forceinline__ bool HybridFsstMayContainMultiReqLitDev(const uint8_t
     return false;
 }
 
-struct HybridFsstSymNfaTrans {
-    uint16_t and0;
-    uint16_t gen0;
-    uint16_t hit0;
-    uint16_t and1;
-    uint16_t gen1;
-    uint16_t hit1;
-    uint8_t slen;
-    uint8_t _pad[3];
+constexpr uint32_t kHybridFsstSymNfaWave = 4u;
+constexpr uint16_t kHybridSymNfaHitBit = 0x8000u;
+constexpr uint16_t kHybridSymNfaUtf8FoldBit = 0x8000u;
+constexpr uint16_t kHybridSymNfaStateMask = 0x7FFFu;
+
+struct HybridFsstSymNfaOne {
+    uint16_t and_m;
+    uint16_t gen_m; // bit 15 = saw Unicode case-fold guard byte (0xC5/0xE2 when icase && ci_has_ks)
+    uint16_t hit_m; // bit 15 = definite literal match inside this symbol
 };
 
 __host__ __device__ __forceinline__ bool CanUseHybridFsstSymNfa(const RegexMultiReqLit &mreq) {
-    if (mreq.count < 1u || mreq.count > 2u) return false;
+    if (mreq.count < 1u || mreq.count > kRegexMultiReqLitMax) return false;
     for (uint32_t b = 0u; b < static_cast<uint32_t>(mreq.count); ++b) {
         if (mreq.lits[b].len < 1u || mreq.lits[b].len > 15u) return false;
     }
     return true;
 }
 
-__device__ __forceinline__ void BuildOneHybridFsstSymNfaDev(uint64_t sym_w, uint8_t sym_l,
-                                                            const RegexReqLit &req,
-                                                            uint16_t &and_out, uint16_t &gen_out,
-                                                            uint16_t &hit_out) {
+__device__ __forceinline__ HybridFsstSymNfaOne BuildOneHybridFsstSymNfaDev(
+    uint64_t sym_w, uint8_t sym_l, const RegexReqLit &req) {
     const uint32_t plen = static_cast<uint32_t>(req.len);
     const uint16_t accept = static_cast<uint16_t>(1u << (plen - 1u));
     const uint16_t pmask = static_cast<uint16_t>((1u << plen) - 1u);
     uint16_t and_m = pmask;
     uint16_t gen_m = 0u;
     uint16_t hit_m = 0u;
+    bool maybe_utf8_fold = false;
     for (uint32_t t = 0u; t < static_cast<uint32_t>(sym_l); ++t) {
         uint8_t b = static_cast<uint8_t>((sym_w >> (t * 8u)) & 0xFFu);
         if (req.icase != 0u) {
-            if (b == 0xC5u || b == 0xE2u) {
-                hit_m = 0x8000u;
-                and_m = pmask;
-                gen_m = pmask;
-                break;
+            if (req.ci_has_ks != 0u && (b == 0xC5u || b == 0xE2u)) {
+                maybe_utf8_fold = true;
             }
             b = ReqLitAsciiLower(b);
         }
@@ -600,86 +605,121 @@ __device__ __forceinline__ void BuildOneHybridFsstSymNfaDev(uint64_t sym_w, uint
         }
         const uint16_t new_and = static_cast<uint16_t>((and_m << 1u) & cm & pmask);
         const uint16_t new_gen = static_cast<uint16_t>(((gen_m << 1u) | 1u) & cm & pmask);
-        if ((new_gen & accept) != 0u) hit_m |= 0x8000u;
+        if ((new_gen & accept) != 0u) hit_m |= kHybridSymNfaHitBit;
         if ((new_and & accept) != 0u && (t + 1u) < plen) {
             hit_m |= static_cast<uint16_t>(1u << (plen - 1u - (t + 1u)));
         }
         and_m = new_and;
         gen_m = new_gen;
     }
-    and_out = and_m;
-    gen_out = gen_m;
-    hit_out = hit_m;
+    if (maybe_utf8_fold) gen_m |= kHybridSymNfaUtf8FoldBit;
+    return HybridFsstSymNfaOne{and_m, gen_m, hit_m};
 }
 
-__device__ __forceinline__ HybridFsstSymNfaTrans BuildHybridFsstSymNfaDev(
-    uint64_t sym_w, uint8_t sym_l, const RegexMultiReqLit &mreq) {
-    HybridFsstSymNfaTrans tr{};
-    tr.slen = sym_l;
-    if (mreq.count >= 1u && mreq.lits[0].len >= 1u && mreq.lits[0].len <= 15u) {
-        BuildOneHybridFsstSymNfaDev(sym_w, sym_l, mreq.lits[0], tr.and0, tr.gen0, tr.hit0);
+// Evaluates kBatch (1..4) patterns simultaneously with compile-time unrolled registers.
+// Returns: 0 = definite NO_MATCH, 1 = definite EXACT_MATCH, 2 = saw Unicode fold byte (verify NFA).
+template <uint32_t kBatch>
+__device__ __forceinline__ uint8_t HybridFsstSymNfaMatchWaveBatchDev(
+    const uint8_t *cptr, uint32_t clen,
+    const HybridFsstSymNfaOne s_nfa[kHybridFsstSymNfaWave][256u],
+    const uint8_t *s_slen, const RegexMultiReqLit &mreq, uint32_t w_beg) {
+    uint32_t plens[kBatch];
+    uint16_t accs[kBatch];
+    uint16_t st[kBatch];
+    #pragma unroll
+    for (uint32_t k = 0u; k < kBatch; ++k) {
+        plens[k] = static_cast<uint32_t>(mreq.lits[w_beg + k].len);
+        accs[k] = static_cast<uint16_t>(1u << (plens[k] - 1u));
+        st[k] = 0u;
     }
-    if (mreq.count >= 2u && mreq.lits[1].len >= 1u && mreq.lits[1].len <= 15u) {
-        BuildOneHybridFsstSymNfaDev(sym_w, sym_l, mreq.lits[1], tr.and1, tr.gen1, tr.hit1);
-    }
-    return tr;
-}
-
-__device__ __forceinline__ bool HybridFsstSymNfaMatchDev(const uint8_t *cptr, uint32_t clen,
-                                                         const HybridFsstSymNfaTrans *s_nfa,
-                                                         const RegexMultiReqLit &mreq) {
-    const uint32_t plen0 = static_cast<uint32_t>(mreq.lits[0].len);
-    const uint16_t acc0 = static_cast<uint16_t>(1u << (plen0 - 1u));
-    const bool has1 = (mreq.count >= 2u);
-    const uint32_t plen1 = has1 ? static_cast<uint32_t>(mreq.lits[1].len) : 1u;
-    const uint16_t acc1 = static_cast<uint16_t>(1u << (plen1 - 1u));
-    uint16_t st0 = 0u;
-    uint16_t st1 = 0u;
+    bool saw_utf8_fold = false;
     for (uint32_t i = 0u; i < clen;) {
         const uint8_t c = cptr[i];
         if (c == 255u) {
             if (i + 1u < clen) {
                 const uint8_t raw_b = cptr[i + 1u];
-                uint8_t b0 = raw_b;
-                if (mreq.lits[0].icase != 0u) {
-                    if (b0 == 0xC5u || b0 == 0xE2u) return true;
-                    b0 = ReqLitAsciiLower(b0);
-                }
-                uint16_t cm0 = 0u;
-                for (uint32_t j = 0u; j < plen0; ++j) {
-                    if (b0 == mreq.lits[0].bytes[j]) cm0 |= static_cast<uint16_t>(1u << j);
-                }
-                st0 = static_cast<uint16_t>(((st0 << 1u) | 1u) & cm0);
-                if ((st0 & acc0) != 0u) return true;
-                if (has1) {
-                    uint8_t b1 = raw_b;
-                    if (mreq.lits[1].icase != 0u) {
-                        if (b1 == 0xC5u || b1 == 0xE2u) return true;
-                        b1 = ReqLitAsciiLower(b1);
+                #pragma unroll
+                for (uint32_t k = 0u; k < kBatch; ++k) {
+                    const RegexReqLit &req = mreq.lits[w_beg + k];
+                    uint8_t b = raw_b;
+                    if (req.icase != 0u) {
+                        if (req.ci_has_ks != 0u && (b == 0xC5u || b == 0xE2u)) {
+                            saw_utf8_fold = true;
+                        }
+                        b = ReqLitAsciiLower(b);
                     }
-                    uint16_t cm1 = 0u;
-                    for (uint32_t j = 0u; j < plen1; ++j) {
-                        if (b1 == mreq.lits[1].bytes[j]) cm1 |= static_cast<uint16_t>(1u << j);
+                    uint16_t cm = 0u;
+                    const uint32_t plen = plens[k];
+                    for (uint32_t j = 0u; j < plen; ++j) {
+                        if (b == req.bytes[j]) cm |= static_cast<uint16_t>(1u << j);
                     }
-                    st1 = static_cast<uint16_t>(((st1 << 1u) | 1u) & cm1);
-                    if ((st1 & acc1) != 0u) return true;
+                    st[k] = static_cast<uint16_t>(((st[k] << 1u) | 1u) & cm);
+                    if ((st[k] & accs[k]) != 0u) return 1u;
                 }
             }
             i += 2u;
         } else {
-            const HybridFsstSymNfaTrans tr = s_nfa[c];
-            if ((tr.hit0 & 0x8000u) != 0u || (st0 & tr.hit0) != 0u) return true;
-            st0 = static_cast<uint16_t>(((static_cast<uint32_t>(st0) << tr.slen) & tr.and0) |
-                                        tr.gen0);
-            if (has1) {
-                if ((tr.hit1 & 0x8000u) != 0u || (st1 & tr.hit1) != 0u) return true;
-                st1 = static_cast<uint16_t>(((static_cast<uint32_t>(st1) << tr.slen) & tr.and1) |
-                                            tr.gen1);
+            const uint32_t sl = static_cast<uint32_t>(s_slen[c]);
+            #pragma unroll
+            for (uint32_t k = 0u; k < kBatch; ++k) {
+                const HybridFsstSymNfaOne tr = s_nfa[k][c];
+                if ((tr.hit_m & kHybridSymNfaHitBit) != 0u || (st[k] & tr.hit_m) != 0u) return 1u;
+                if ((tr.gen_m & kHybridSymNfaUtf8FoldBit) != 0u) saw_utf8_fold = true;
+                st[k] = static_cast<uint16_t>(
+                    ((static_cast<uint32_t>(st[k]) << sl) & tr.and_m) |
+                    (tr.gen_m & kHybridSymNfaStateMask));
             }
             i += 1u;
         }
     }
-    return false;
+    return saw_utf8_fold ? 2u : 0u;
+}
+
+__device__ __forceinline__ uint8_t HybridFsstSymNfaMatchWaveDev(
+    const uint8_t *cptr, uint32_t clen,
+    const HybridFsstSymNfaOne s_nfa[kHybridFsstSymNfaWave][256u],
+    const uint8_t *s_slen, const RegexMultiReqLit &mreq, uint32_t w_beg, uint32_t w_cnt) {
+    if (w_cnt == 1u) return HybridFsstSymNfaMatchWaveBatchDev<1u>(cptr, clen, s_nfa, s_slen, mreq, w_beg);
+    if (w_cnt == 2u) return HybridFsstSymNfaMatchWaveBatchDev<2u>(cptr, clen, s_nfa, s_slen, mreq, w_beg);
+    if (w_cnt == 3u) return HybridFsstSymNfaMatchWaveBatchDev<3u>(cptr, clen, s_nfa, s_slen, mreq, w_beg);
+    return HybridFsstSymNfaMatchWaveBatchDev<4u>(cptr, clen, s_nfa, s_slen, mreq, w_beg);
+}
+
+// Exact literal matcher for uncompressed / boundary tiles when exact_literal_only == 1.
+// Returns 0 = NO_MATCH, 1 = EXACT_MATCH, 2 = saw Unicode fold byte (verify NFA).
+__device__ __forceinline__ uint8_t MatchAnyExactLitDev(const uint8_t *p, uint32_t len,
+                                                       const RegexMultiReqLit &mreq) {
+    bool saw_utf8_fold = false;
+    for (uint32_t b = 0u; b < static_cast<uint32_t>(mreq.count); ++b) {
+        const RegexReqLit &req = mreq.lits[b];
+        const uint32_t rlen = static_cast<uint32_t>(req.len);
+        if (req.icase != 0u && req.ci_has_ks != 0u) {
+            for (uint32_t i = 0u; i < len; ++i) {
+                if (p[i] == 0xC5u || p[i] == 0xE2u) { saw_utf8_fold = true; break; }
+            }
+        }
+        if (len < rlen) continue;
+        const uint8_t f = req.bytes[0], l = req.bytes[rlen - 1u];
+        const uint32_t last_off = rlen - 1u, limit = len - rlen;
+        if (req.icase == 0u) {
+            for (uint32_t i = 0u; i <= limit; ++i) {
+                if (p[i] == f && p[i + last_off] == l) {
+                    uint32_t k = 1u;
+                    while (k < last_off && p[i + k] == req.bytes[k]) ++k;
+                    if (k == last_off) return 1u;
+                }
+            }
+        } else {
+            for (uint32_t i = 0u; i <= limit; ++i) {
+                if (ReqLitAsciiLower(p[i]) == f && ReqLitAsciiLower(p[i + last_off]) == l) {
+                    uint32_t k = 1u;
+                    while (k < last_off && ReqLitAsciiLower(p[i + k]) == req.bytes[k]) ++k;
+                    if (k == last_off) return 1u;
+                }
+            }
+        }
+    }
+    return saw_utf8_fold ? 2u : 0u;
 }
 
 __host__ __device__ __forceinline__ bool ContainsAnyReqLitDev(const uint8_t *p, uint32_t len,
@@ -1545,16 +1585,19 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
     __shared__ uint32_t s_same_seg;
     __shared__ std::conditional_t<HasDictFsst, tenzza::storage::BlockFsstSymCache, uint32_t> s_fsst;
     __shared__ uint16_t s_sym_mask[HasDictFsst ? 256u : 1u];
-    __shared__ HybridFsstSymNfaTrans s_fsst_nfa[HasDictFsst ? 256u : 1u];
+    __shared__ HybridFsstSymNfaOne s_fsst_nfa[HasDictFsst ? kHybridFsstSymNfaWave : 1u]
+                                             [HasDictFsst ? 256u : 1u];
     EvalOp::LoadShared(args, s_op);
     const uint32_t tid = threadIdx.x;
     const bool use_sym_nfa = HasDictFsst && CanUseHybridFsstSymNfa(mreq_lit);
     uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    uint32_t loaded_nfa_wave = 0xFFFFFFFFu;
     if constexpr (!HasDictFsst) {
         (void)s_fsst;
         (void)s_sym_mask;
         (void)s_fsst_nfa;
         (void)loaded_fsst_seg;
+        (void)loaded_nfa_wave;
         (void)use_sym_nfa;
     }
     for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
@@ -1582,10 +1625,18 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
         if constexpr (HasDictFsst) {
             if (s_same_seg != 0u &&
                 tenzza::storage::HasDictFsstSymtable(s_seg, src.d_fsst_syms, src.d_fsst_slens)) {
+                const bool seg_changed = (s_seg.fsst_seg_id != loaded_fsst_seg);
+                const uint32_t w0_cnt =
+                    (static_cast<uint32_t>(mreq_lit.count) < kHybridFsstSymNfaWave)
+                        ? static_cast<uint32_t>(mreq_lit.count)
+                        : kHybridFsstSymNfaWave;
                 s_fsst.LoadWith(src.d_fsst_syms, src.d_fsst_slens, s_seg.fsst_seg_id,
                                 loaded_fsst_seg, [&](uint32_t i, uint64_t sw, uint8_t sl) {
                                     if (use_sym_nfa) {
-                                        s_fsst_nfa[i] = BuildHybridFsstSymNfaDev(sw, sl, mreq_lit);
+                                        for (uint32_t b = 0u; b < w0_cnt; ++b) {
+                                            s_fsst_nfa[b][i] =
+                                                BuildOneHybridFsstSymNfaDev(sw, sl, mreq_lit.lits[b]);
+                                        }
                                     } else {
                                         s_sym_mask[i] =
                                             (mreq_lit.count != 0u)
@@ -1593,20 +1644,60 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
                                                 : 0u;
                                     }
                                 });
+                if (seg_changed && use_sym_nfa) loaded_nfa_wave = 0u;
             }
         }
         const uint32_t eid = base + tid;
+        const uint8_t *ptr = nullptr;
+        uint32_t len = 0u;
+        bool is_fsst = false;
+        uint32_t fsid = 0xFFFFFFFFu;
+        bool ok = false;
         if (eid < total_entries) {
-            const uint8_t *ptr = nullptr;
-            uint32_t len = 0u;
-            bool is_fsst = false;
-            uint32_t fsid = 0xFFFFFFFFu;
-            const bool ok =
-                (s_same_seg != 0u)
-                    ? ReadHybridLdEntryWithSegExDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
-                                                    len, is_fsst, fsid)
-                    : ReadHybridLdEntryExDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld,
-                                             eid, ptr, len, is_fsst, fsid);
+            ok = (s_same_seg != 0u)
+                     ? ReadHybridLdEntryWithSegExDev(src, s_seg, d_local_weights, eid - s_ebase,
+                                                     ptr, len, is_fsst, fsid)
+                     : ReadHybridLdEntryExDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld,
+                                              eid, ptr, len, is_fsst, fsid);
+        }
+        uint8_t nfa_res = 0u;
+        if constexpr (HasDictFsst) {
+            if (use_sym_nfa && s_same_seg != 0u && s_seg.has_symtable != 0u &&
+                loaded_fsst_seg == s_seg.fsst_seg_id &&
+                loaded_fsst_seg != tenzza::storage::BlockFsstSymCache::kUnloadedSeg) {
+                const uint32_t total_lits = static_cast<uint32_t>(mreq_lit.count);
+                if (total_lits <= kHybridFsstSymNfaWave) {
+                    if (ok && is_fsst && loaded_fsst_seg == fsid) {
+                        nfa_res = HybridFsstSymNfaMatchWaveDev(ptr, len, s_fsst_nfa, s_fsst.slen,
+                                                               mreq_lit, 0u, total_lits);
+                    }
+                } else {
+                    for (uint32_t w = 0u; w < total_lits; w += kHybridFsstSymNfaWave) {
+                        const uint32_t w_cnt = (total_lits - w < kHybridFsstSymNfaWave)
+                                                   ? (total_lits - w)
+                                                   : kHybridFsstSymNfaWave;
+                        if (loaded_nfa_wave != w) {
+                            __syncthreads();
+                            const uint64_t sw = s_fsst.sym[tid];
+                            const uint8_t sl = s_fsst.slen[tid];
+                            for (uint32_t b = 0u; b < w_cnt; ++b) {
+                                s_fsst_nfa[b][tid] =
+                                    BuildOneHybridFsstSymNfaDev(sw, sl, mreq_lit.lits[w + b]);
+                            }
+                            __syncthreads();
+                            loaded_nfa_wave = w;
+                        }
+                        if (ok && is_fsst && loaded_fsst_seg == fsid && nfa_res != 1u) {
+                            const uint8_t wr = HybridFsstSymNfaMatchWaveDev(
+                                ptr, len, s_fsst_nfa, s_fsst.slen, mreq_lit, w, w_cnt);
+                            if (wr == 1u) nfa_res = 1u;
+                            else if (wr == 2u) nfa_res = 2u;
+                        }
+                    }
+                }
+            }
+        }
+        if (eid < total_entries) {
             if (ok) {
                 bool u = false;
                 bool flong = false;
@@ -1614,48 +1705,67 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
                 if constexpr (HasDictFsst) {
                     if (is_fsst) {
                         const bool use_smem_tbl = (s_same_seg != 0u && loaded_fsst_seg == fsid);
-                        bool pass_pre = true;
-                        if (use_smem_tbl) {
-                            if (use_sym_nfa) {
-                                pass_pre = HybridFsstSymNfaMatchDev(ptr, len, s_fsst_nfa, mreq_lit);
-                            } else if (mreq_lit.count != 0u) {
+                        if (use_smem_tbl && use_sym_nfa) {
+                            if (nfa_res == 1u && mreq_lit.exact_literal_only != 0u) {
+                                hit = true;
+                            } else if (nfa_res != 0u) {
+                                uint8_t dec[kFsstFastStackBytes];
+                                uint32_t dl = 0u;
+                                if (FsstDecompressBoundedDev(ptr, len, s_fsst.sym, s_fsst.slen,
+                                                             dec, kFsstFastStackBytes, dl)) {
+                                    hit = EvalOp::EvalBool(s_op, dec, dl, u);
+                                } else {
+                                    flong = true;
+                                }
+                            }
+                        } else {
+                            bool pass_pre = true;
+                            if (use_smem_tbl && mreq_lit.count != 0u) {
                                 pass_pre =
                                     HybridFsstMayContainMultiReqLitDev(ptr, len, s_sym_mask, mreq_lit);
                             }
-                        }
-                        if (use_smem_tbl && use_sym_nfa && mreq_lit.exact_literal_only != 0u) {
-                            hit = pass_pre;
-                        } else if (pass_pre) {
-                            const uint64_t *sym =
-                                use_smem_tbl
-                                    ? s_fsst.sym
-                                    : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
-                            const uint8_t *slen =
-                                use_smem_tbl
-                                    ? s_fsst.slen
-                                    : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
-                            uint8_t dec[kFsstFastStackBytes];
-                            uint32_t dl = 0u;
-                            if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec,
-                                                         kFsstFastStackBytes, dl)) {
-                                if (mreq_lit.exact_literal_only != 0u) {
-                                    hit = ContainsAnyReqLitDev(dec, dl, mreq_lit);
+                            if (pass_pre) {
+                                const uint64_t *sym =
+                                    use_smem_tbl
+                                        ? s_fsst.sym
+                                        : (src.d_fsst_syms + static_cast<uint64_t>(fsid) * 256ULL);
+                                const uint8_t *slen =
+                                    use_smem_tbl
+                                        ? s_fsst.slen
+                                        : (src.d_fsst_slens + static_cast<uint64_t>(fsid) * 256ULL);
+                                uint8_t dec[kFsstFastStackBytes];
+                                uint32_t dl = 0u;
+                                if (FsstDecompressBoundedDev(ptr, len, sym, slen, dec,
+                                                             kFsstFastStackBytes, dl)) {
+                                    if (mreq_lit.exact_literal_only != 0u) {
+                                        const uint8_t er = MatchAnyExactLitDev(dec, dl, mreq_lit);
+                                        hit = (er == 1u)
+                                                  ? true
+                                                  : ((er == 2u) ? EvalOp::EvalBool(s_op, dec, dl, u)
+                                                                : false);
+                                    } else {
+                                        hit = ContainsAnyReqLitDev(dec, dl, mreq_lit) &&
+                                              EvalOp::EvalBool(s_op, dec, dl, u);
+                                    }
                                 } else {
-                                    hit = ContainsAnyReqLitDev(dec, dl, mreq_lit) &&
-                                          EvalOp::EvalBool(s_op, dec, dl, u);
+                                    flong = true;
                                 }
-                            } else {
-                                flong = true;
                             }
                         }
                     } else if (mreq_lit.exact_literal_only != 0u) {
-                        hit = ContainsAnyReqLitDev(ptr, len, mreq_lit);
+                        const uint8_t er = MatchAnyExactLitDev(ptr, len, mreq_lit);
+                        hit = (er == 1u)
+                                  ? true
+                                  : ((er == 2u) ? EvalOp::EvalBool(s_op, ptr, len, u) : false);
                     } else {
                         hit = ContainsAnyReqLitDev(ptr, len, mreq_lit) &&
                               EvalOp::EvalBool(s_op, ptr, len, u);
                     }
                 } else if (mreq_lit.exact_literal_only != 0u) {
-                    hit = ContainsAnyReqLitDev(ptr, len, mreq_lit);
+                    const uint8_t er = MatchAnyExactLitDev(ptr, len, mreq_lit);
+                    hit = (er == 1u)
+                              ? true
+                              : ((er == 2u) ? EvalOp::EvalBool(s_op, ptr, len, u) : false);
                 } else {
                     hit = ContainsAnyReqLitDev(ptr, len, mreq_lit) &&
                           EvalOp::EvalBool(s_op, ptr, len, u);

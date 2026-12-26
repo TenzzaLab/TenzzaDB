@@ -48,34 +48,38 @@ __device__ __forceinline__ double EvalJaccardDev(const uint8_t *a, uint32_t la,
 }
 
 // Exact DuckDB / rapidfuzz byte-level Jaro & Jaro-Winkler similarity.
-// Uses compact 64-byte stack bitsets for strings up to 512 bytes (returns unsup if >512B).
-__device__ __forceinline__ double EvalJaroCoreDev(const uint8_t *s1, uint32_t l1,
-                                                  const uint8_t *s2, uint32_t l2,
-                                                  bool winkler, double cutoff, bool &unsup) {
-    if (l1 == 0u || l2 == 0u) return 0.0;
-    if (l1 > 512u || l2 > 512u) {
-        unsup = true;
-        return 0.0;
-    }
-    // Check exact equality fast path (matches rapidfuzz: returns 1.0 if cutoff <= 1.0).
-    if (l1 == l2) {
-        bool eq = true;
-        for (uint32_t i = 0u; i < l1; ++i) {
-            if (s1[i] != s2[i]) { eq = false; break; }
-        }
-        if (eq) return (1.0 >= cutoff) ? 1.0 : 0.0;
-    }
-
+// Fast inline 64B stack bitsets for <=512B; cold noinline 256B bitsets for 513..2048B
+// (matching kDynFsstStackBuf = 2048u so occupancy on short strings stays maximal).
+template <uint32_t kMaxWords>
+__device__ __forceinline__ double EvalJaroCoreImpl(const uint8_t *s1, uint32_t l1,
+                                                   const uint8_t *s2, uint32_t l2,
+                                                   bool winkler, double cutoff) {
     const uint32_t max_len = (l1 > l2) ? l1 : l2;
     const uint32_t bound = (max_len >= 2u) ? (max_len / 2u - 1u) : 0u;
 
-    uint64_t f1[8] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
-    uint64_t f2[8] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    uint64_t f1[kMaxWords];
+    uint64_t f2[kMaxWords];
+    const uint32_t w1 = (l1 + 63u) >> 6u;
+    const uint32_t w2 = (l2 + 63u) >> 6u;
+    for (uint32_t w = 0u; w < w1; ++w) f1[w] = 0ULL;
+    for (uint32_t w = 0u; w < w2; ++w) f2[w] = 0ULL;
+
+    uint64_t s2_has[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    if constexpr (kMaxWords > 8u) {
+        for (uint32_t j = 0u; j < l2; ++j) {
+            const uint8_t c2 = s2[j];
+            s2_has[c2 >> 6u] |= (1ULL << (c2 & 63u));
+        }
+    }
+
     uint32_t matches = 0u;
     for (uint32_t i = 0u; i < l1; ++i) {
+        const uint8_t ch = s1[i];
+        if constexpr (kMaxWords > 8u) {
+            if (((s2_has[ch >> 6u] >> (ch & 63u)) & 1ULL) == 0ULL) continue;
+        }
         const uint32_t lo = (i > bound) ? (i - bound) : 0u;
         const uint32_t hi = (i + bound + 1u < l2) ? (i + bound + 1u) : l2;
-        const uint8_t ch = s1[i];
         for (uint32_t j = lo; j < hi; ++j) {
             if (((f2[j >> 6u] >> (j & 63u)) & 1ULL) == 0ULL && s2[j] == ch) {
                 f1[i >> 6u] |= (1ULL << (i & 63u));
@@ -107,6 +111,34 @@ __device__ __forceinline__ double EvalJaroCoreDev(const uint8_t *s1, uint32_t l1
         sim += static_cast<double>(prefix) * 0.1 * (1.0 - sim);
     }
     return (sim >= cutoff) ? sim : 0.0;
+}
+
+__device__ __noinline__ double EvalJaroLongDev(const uint8_t *s1, uint32_t l1,
+                                               const uint8_t *s2, uint32_t l2,
+                                               bool winkler, double cutoff) {
+    return EvalJaroCoreImpl<32u>(s1, l1, s2, l2, winkler, cutoff);
+}
+
+__device__ __forceinline__ double EvalJaroCoreDev(const uint8_t *s1, uint32_t l1,
+                                                  const uint8_t *s2, uint32_t l2,
+                                                  bool winkler, double cutoff, bool &unsup) {
+    if (l1 == 0u || l2 == 0u) return 0.0;
+    if (l1 > 2048u || l2 > 2048u) {
+        unsup = true;
+        return 0.0;
+    }
+    // Check exact equality fast path (matches rapidfuzz: returns 1.0 if cutoff <= 1.0).
+    if (l1 == l2) {
+        bool eq = true;
+        for (uint32_t i = 0u; i < l1; ++i) {
+            if (s1[i] != s2[i]) { eq = false; break; }
+        }
+        if (eq) return (1.0 >= cutoff) ? 1.0 : 0.0;
+    }
+    if (l1 <= 512u && l2 <= 512u) {
+        return EvalJaroCoreImpl<8u>(s1, l1, s2, l2, winkler, cutoff);
+    }
+    return EvalJaroLongDev(s1, l1, s2, l2, winkler, cutoff);
 }
 
 template <bool AnyFsst>

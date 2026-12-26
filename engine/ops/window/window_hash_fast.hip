@@ -120,24 +120,70 @@ inline bool WinColMaybeNullable(const WinDeviceCol &col) {
 }
 
 // ---------------------------------------------------------------------------
-// Compact Partition Key Hash Extractor (1 fixed <=64b key or 2 non-null <=32b keys)
+// Compact Partition Key Hash Extractor:
+//   mode 0 = single fixed <=64b non-null
+//   mode 1 = single fixed <=64b nullable
+//   mode 2 = pair of fixed <=32b non-null
+//   mode 3 = single IsSingleSegDictFsst canonical uint32_t code (NULL -> slot ht_cap+1)
+//   mode 4 = single TENZZA_COL_VARCHAR_DICT canonical uint32_t code (NULL -> slot ht_cap+1)
 // ---------------------------------------------------------------------------
 
 struct WinPartKeySpec {
     WinFixedColLight c0;
     WinFixedColLight c1;
-    uint8_t mode; // 0 = single non-null, 1 = single nullable, 2 = pair32 non-null
-    uint8_t _pad[7];
+    const uint8_t *vn_packed;
+    const uint64_t *vn_vwords;
+    const int32_t *vn_row_ids;
+    uint32_t vn_row_count;
+    uint32_t vn_num_entries;
+    uint8_t vn_bit_width;
+    uint8_t vn_valid_kind;
+    uint8_t mode;
+    uint8_t _pad[5];
 };
 
 inline bool TryBuildWinPartKeySpec(const WinDeviceCol *keys, uint32_t num_part_keys,
                                    WinPartKeySpec &out) {
     out = WinPartKeySpec{};
     if (num_part_keys == 1u) {
-        if (!IsFixed64WinDType(keys[0].dtype)) return false;
-        out.c0 = MakeWinFixedColLight(keys[0]);
-        out.mode = WinColMaybeNullable(keys[0]) ? 1u : 0u;
-        return true;
+        if (IsFixed64WinDType(keys[0].dtype)) {
+            out.c0 = MakeWinFixedColLight(keys[0]);
+            out.mode = WinColMaybeNullable(keys[0]) ? 1u : 0u;
+            return true;
+        }
+        if (keys[0].dtype == TENZZA_DTYPE_VARCHAR && keys[0].is_flex_str != 0u) {
+            const auto &fx = keys[0].flex_str;
+            if (fx.kind == 1 && fx.vn.num_segs == 1u && fx.vn.d_segs != nullptr &&
+                fx.vn.d_packed != nullptr) {
+                tenzza::storage::internal::VarcharNativeSegDesc seg0{};
+                if (hipMemcpy(&seg0, fx.vn.d_segs, sizeof(seg0), hipMemcpyDeviceToHost) ==
+                        hipSuccess &&
+                    tenzza::common::storage_views::IsSingleSegDictFsst(1u, seg0) &&
+                    seg0.row_start == 0ULL &&
+                    seg0.num_entries > 0u) {
+                    out.vn_packed = fx.vn.d_packed + seg0.packed_off;
+                    out.vn_vwords = (seg0.valid_kind == TENZZA_VALID_BITMASK &&
+                                     fx.vn.d_valid_bits != nullptr)
+                                        ? (fx.vn.d_valid_bits + (seg0.valid_off >> 3u))
+                                        : nullptr;
+                    out.vn_row_ids = fx.d_row_ids;
+                    out.vn_row_count = seg0.row_count;
+                    out.vn_num_entries = seg0.num_entries;
+                    out.vn_bit_width = seg0.bit_width;
+                    out.vn_valid_kind = seg0.valid_kind;
+                    out.mode = 3u;
+                    return true;
+                }
+                (void)hipGetLastError();
+            } else if (fx.kind == 2 && fx.d_dict_codes != nullptr) {
+                out.c0.data = fx.d_dict_codes;
+                out.vn_row_ids = fx.d_row_ids;
+                out.vn_num_entries = fx.dict_num_unique;
+                out.mode = 4u;
+                return true;
+            }
+        }
+        return false;
     }
     if (num_part_keys == 2u) {
         if (!IsFixed32WinDType(keys[0].dtype) || !IsFixed32WinDType(keys[1].dtype)) return false;
@@ -152,6 +198,51 @@ inline bool TryBuildWinPartKeySpec(const WinDeviceCol *keys, uint32_t num_part_k
 
 __device__ __forceinline__ bool ExtractWinPartKey(const WinPartKeySpec &pk, uint64_t row,
                                                   uint64_t &key_out) {
+    if (pk.mode == 3u) {
+        uint64_t r = row;
+        if (pk.vn_row_ids != nullptr) {
+            const int32_t mapped = pk.vn_row_ids[row];
+            if (mapped < 0) {
+                key_out = 0ULL;
+                return false;
+            }
+            r = static_cast<uint64_t>(mapped);
+        }
+        if (r >= static_cast<uint64_t>(pk.vn_row_count)) {
+            key_out = 0ULL;
+            return false;
+        }
+        const uint32_t lr = static_cast<uint32_t>(r);
+        if (!tenzza::tl::ValidityBitIsValid(pk.vn_valid_kind, pk.vn_vwords, lr)) {
+            key_out = 0ULL;
+            return false;
+        }
+        const uint32_t code = tenzza::tl::UnpackBitpackedU32(pk.vn_packed, lr, pk.vn_bit_width);
+        if (code == 0u || code >= pk.vn_num_entries) {
+            key_out = 0ULL;
+            return false;
+        }
+        key_out = static_cast<uint64_t>(code);
+        return true;
+    }
+    if (pk.mode == 4u) {
+        uint64_t r = row;
+        if (pk.vn_row_ids != nullptr) {
+            const int32_t mapped = pk.vn_row_ids[row];
+            if (mapped < 0) {
+                key_out = 0ULL;
+                return false;
+            }
+            r = static_cast<uint64_t>(mapped);
+        }
+        const uint32_t code = static_cast<const uint32_t *>(pk.c0.data)[r];
+        if (code == 0xFFFFFFFFu) {
+            key_out = 0ULL;
+            return false;
+        }
+        key_out = (code > pk.vn_num_entries) ? 0ULL : static_cast<uint64_t>(code);
+        return true;
+    }
     if (pk.mode == 1u && !WinFixedColRowValid(pk.c0, row)) {
         key_out = 0ULL;
         return false; // NULL -> dedicated slot (ht_cap + 1)

@@ -19,6 +19,7 @@ namespace tenzza::pipeline {
 namespace {
 
 constexpr size_t kMaxPooledEventsPerDevice = 128u;
+constexpr size_t kMaxPooledStreamsPerDevice = 32u;
 
 class ScopedDeviceGuard {
 public:
@@ -105,6 +106,58 @@ void ReleasePooledEvent(int32_t device_id, hipEvent_t ev) noexcept {
     }
 }
 
+struct RingStreamPool {
+    std::mutex mu;
+    std::unordered_map<int32_t, std::vector<hipStream_t>> free_by_dev;
+};
+
+RingStreamPool &GetRingStreamPool() {
+    static auto *pool = new RingStreamPool();
+    return *pool;
+}
+
+hipStream_t AcquirePooledStream(int32_t device_id) noexcept {
+    {
+        auto &pool = GetRingStreamPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        auto it = pool.free_by_dev.find(device_id);
+        if (it != pool.free_by_dev.end() && !it->second.empty()) {
+            hipStream_t s = it->second.back();
+            it->second.pop_back();
+            return s;
+        }
+    }
+    hipStream_t s = nullptr;
+    if (hipStreamCreateWithFlags(&s, hipStreamNonBlocking) != hipSuccess || s == nullptr) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+    return s;
+}
+
+void ReleasePooledStream(int32_t device_id, hipStream_t s) noexcept {
+    if (s == nullptr) return;
+    hipError_t q = hipStreamQuery(s);
+    if (q == hipErrorNotReady) {
+        if (hipPeekAtLastError() == hipErrorNotReady) (void)hipGetLastError();
+        q = hipStreamSynchronize(s);
+    }
+    if (q == hipSuccess) {
+        auto &pool = GetRingStreamPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        auto &bucket = pool.free_by_dev[device_id];
+        if (bucket.size() < kMaxPooledStreamsPerDevice) {
+            bucket.push_back(s);
+            return;
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    if (hipStreamDestroy(s) != hipSuccess) {
+        (void)hipGetLastError();
+    }
+}
+
 struct StreamRingRegistry {
     std::mutex mu;
     std::atomic<uint64_t> next_handle{1ULL};
@@ -144,16 +197,14 @@ int32_t StreamRing::Init(int32_t device_id, uint32_t num_streams) noexcept {
     num_streams_ = num_streams;
 
     for (uint32_t i = 0u; i < num_streams; ++i) {
-        hipStream_t s = nullptr;
-        if (hipStreamCreateWithFlags(&s, hipStreamNonBlocking) != hipSuccess || s == nullptr) {
-            (void)hipGetLastError();
+        hipStream_t s = AcquirePooledStream(device_id);
+        if (s == nullptr) {
             Reset();
             return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         }
         hipEvent_t ev = AcquirePooledEvent(device_id);
         if (ev == nullptr) {
-            (void)hipStreamDestroy(s);
-            (void)hipGetLastError();
+            ReleasePooledStream(device_id, s);
             Reset();
             return TENZZA_PRIM_ERR_DEVICE_ALLOC;
         }
@@ -169,15 +220,13 @@ void StreamRing::Reset() noexcept {
     if (num_streams_ == 0u && !initialized_) return;
     ScopedDeviceGuard dev_guard(device_id_);
     for (uint32_t i = 0u; i < kMaxStreams; ++i) {
+        if (slots_[i].stream != nullptr) {
+            ReleasePooledStream(device_id_, slots_[i].stream);
+            slots_[i].stream = nullptr;
+        }
         if (slots_[i].done_event != nullptr) {
             ReleasePooledEvent(device_id_, slots_[i].done_event);
             slots_[i].done_event = nullptr;
-        }
-        if (slots_[i].stream != nullptr) {
-            if (hipStreamDestroy(slots_[i].stream) != hipSuccess) {
-                (void)hipGetLastError();
-            }
-            slots_[i].stream = nullptr;
         }
         slots_[i].event_pending = false;
     }

@@ -666,7 +666,18 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         std::lock_guard<std::mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
         const bool store_over_half = (limit > 0u && Store().used_bytes > limit / 2u);
-        if (store_over_half) {
+        auto has_explicit_vram_budget = [&]() -> bool {
+            if (Store().arbitrator_budget_override > 0u) return true;
+            if (const char *env = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
+                if (std::strtoull(env, nullptr, 10) > 0ULL) return true;
+            }
+            if (const char *env = std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES")) {
+                if (std::strtoull(env, nullptr, 10) >= (16ULL << 20)) return true;
+            }
+            return false;
+        };
+        const bool inflates_vram = (promoted_vram > entry->vram_bytes);
+        if (store_over_half || (inflates_vram && (has_explicit_vram_budget() || limit <= (16ULL << 30)))) {
             allow_inplace_promote = false;
         }
         if (allow_inplace_promote) {

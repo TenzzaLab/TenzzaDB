@@ -84,7 +84,8 @@ constexpr uint32_t kNotMult1M = 8u;
 constexpr uint32_t kNotMult1K = 16u;
 constexpr uint32_t kNotMult1B = 32u;
 constexpr size_t kVarcharRefineCutoff = 65536u;
-constexpr uint32_t kVarcharMaxSuffixRounds = 3u;
+constexpr uint32_t kVarcharMaxSuffixRounds = 6u;
+constexpr size_t kVarcharNarrowSliceThreshold = 16u << 20;
 
 constexpr uint64_t kInv125U64 = 0x1CAC083126E978D5ULL;
 constexpr uint64_t kMaxQ125U64 = 0x020C49BA5E353F7CULL;
@@ -936,11 +937,75 @@ __global__ void GatherActiveRunsKernel(const uint32_t *orig_pos, const uint32_t 
     }
 }
 
+__device__ __forceinline__ uint32_t EncodeWinVarcharSlice32(const WinDeviceCol &col, uint64_t row,
+                                                            uint32_t byte_off, bool descending,
+                                                            bool nulls_last) {
+    const uint64_t *sym = nullptr;
+    const uint8_t *slen = nullptr;
+    const VarcharNativeRowSpan sp = ReadVarcharWinRowDev(col, row, sym, slen);
+    if (sp.is_null != 0u) {
+        return nulls_last ? 0xFFFFFFFFu : 0x00000000u;
+    }
+    uint32_t pref = 0u;
+    uint32_t out_len = 0u;
+    if (!sp.is_fsst) {
+        const uint32_t rem = (sp.len > byte_off) ? (sp.len - byte_off) : 0u;
+        const uint32_t take = (rem < 3u) ? rem : 3u;
+        for (uint32_t j = 0u; j < take; ++j) {
+            pref |= static_cast<uint32_t>(sp.ptr[byte_off + j]) << (24u - (j << 3u));
+        }
+        out_len = (rem < 4u) ? rem : 4u;
+    } else {
+        uint32_t i = 0u;
+        uint32_t decoded = 0u;
+        const uint32_t target = byte_off + 4u;
+        while (i < sp.len && decoded < target) {
+            const uint8_t c = sp.ptr[i];
+            if (c == 255u) {
+                if (i + 1u < sp.len) {
+                    if (decoded >= byte_off && decoded < byte_off + 3u) {
+                        pref |= static_cast<uint32_t>(sp.ptr[i + 1u])
+                                << (24u - ((decoded - byte_off) << 3u));
+                    }
+                    ++decoded;
+                }
+                i += 2u;
+            } else {
+                uint64_t w = sym[c];
+                const uint32_t L = static_cast<uint32_t>(slen[c]);
+                for (uint32_t k = 0u; k < L && decoded < target; ++k) {
+                    if (decoded >= byte_off && decoded < byte_off + 3u) {
+                        pref |= static_cast<uint32_t>(w & 0xFFULL)
+                                << (24u - ((decoded - byte_off) << 3u));
+                    }
+                    w >>= 8u;
+                    ++decoded;
+                }
+                i += 1u;
+            }
+        }
+        out_len = (decoded > byte_off) ? (decoded - byte_off) : 0u;
+    }
+    const uint32_t asc_code = pref | static_cast<uint32_t>(out_len + 1u);
+    return descending ? ~asc_code : asc_code;
+}
+
+__device__ __forceinline__ bool HasLongVarcharSliceTag32(uint32_t code, bool descending) {
+    if (code == 0x00000000u || code == 0xFFFFFFFFu) return false;
+    const uint32_t asc = descending ? ~code : code;
+    return (asc & 0xFFu) == 5u;
+}
+
+template <typename SliceKeyT>
 __global__ void EncodeActiveVarcharSliceKernel(WinDeviceCol col, uint32_t byte_off, bool descending,
                                                bool nulls_last, const uint32_t *act_row, uint64_t m,
-                                               uint64_t *out_keys, uint32_t *out_idx) {
+                                               SliceKeyT *out_keys, uint32_t *out_idx) {
     TENZZA_WIN_GRID_STRIDE(j, m) {
-        out_keys[j] = EncodeWinVarcharSlice64(col, act_row[j], byte_off, descending, nulls_last);
+        if constexpr (sizeof(SliceKeyT) == 4u) {
+            out_keys[j] = EncodeWinVarcharSlice32(col, act_row[j], byte_off, descending, nulls_last);
+        } else {
+            out_keys[j] = EncodeWinVarcharSlice64(col, act_row[j], byte_off, descending, nulls_last);
+        }
         out_idx[j] = static_cast<uint32_t>(j);
     }
 }
@@ -950,20 +1015,22 @@ __global__ void GatherU32ByIdxWinKernel(const uint32_t *src, const uint32_t *idx
     TENZZA_WIN_GRID_STRIDE(j, m) { dst[j] = src[idx[j]]; }
 }
 
+template <typename SliceKeyT>
 __global__ void ApplyRefinedPermKernel(const uint32_t *orig_pos, const uint32_t *old_row,
-                                       const uint64_t *old_slice, const uint32_t *perm, uint64_t m,
-                                       uint32_t *new_row, uint64_t *new_slice,
+                                       const SliceKeyT *old_slice, const uint32_t *perm, uint64_t m,
+                                       uint32_t *new_row, SliceKeyT *new_slice,
                                        uint32_t *sorted_rows_out) {
     TENZZA_WIN_GRID_STRIDE(j, m) {
         const uint32_t src_j = perm[j];
         const uint32_t row = old_row[src_j];
         new_row[j] = row;
-        new_slice[j] = old_slice[src_j];
+        if (new_slice != nullptr) new_slice[j] = old_slice[src_j];
         sorted_rows_out[orig_pos[j]] = row;
     }
 }
 
-__global__ void MarkSubRunHeadsKernel(const uint32_t *runs, const uint64_t *slices, uint64_t m,
+template <typename SliceKeyT>
+__global__ void MarkSubRunHeadsKernel(const uint32_t *runs, const SliceKeyT *slices, uint64_t m,
                                       uint32_t *heads) {
     TENZZA_WIN_GRID_STRIDE(j, m) {
         heads[j] = (j == 0ULL || runs[j] != runs[j - 1ULL] || slices[j] != slices[j - 1ULL])
@@ -972,13 +1039,16 @@ __global__ void MarkSubRunHeadsKernel(const uint32_t *runs, const uint64_t *slic
     }
 }
 
+template <typename SliceKeyT>
 __global__ void MarkDirtySubRunsKernel(WinDeviceCol col, bool descending, bool nulls_last,
-                                       const uint32_t *sub_runs, const uint64_t *slices,
+                                       const uint32_t *sub_runs, const SliceKeyT *slices,
                                        const uint32_t *rows, uint64_t m, uint8_t *dirty) {
     TENZZA_WIN_GRID_STRIDE(j, m) {
         if (j == 0ULL) continue;
-        if (sub_runs[j] != sub_runs[j - 1ULL] || !HasLongVarcharSliceTag(slices[j], descending))
-            continue;
+        const bool is_long = (sizeof(SliceKeyT) == 4u)
+                                 ? HasLongVarcharSliceTag32(static_cast<uint32_t>(slices[j]), descending)
+                                 : HasLongVarcharSliceTag(static_cast<uint64_t>(slices[j]), descending);
+        if (sub_runs[j] != sub_runs[j - 1ULL] || !is_long) continue;
         if (CompareWinColPair(col, rows[j - 1ULL], col, rows[j], descending, nulls_last) != 0) {
             dirty[sub_runs[j]] = 1u;
         }
@@ -1124,56 +1194,272 @@ __global__ void IndexWindowRunsKernel(const uint32_t *parts, const uint32_t *pee
     }
 }
 
+template <typename SliceKeyT>
+int32_t RefineVarcharOneSuffixRound(
+    const WinDeviceCol &col, uint32_t byte_off, bool descending, bool nulls_last,
+    bool single_run, uint32_t cur_max_run, uint32_t *d_sorted_rows,
+    tenzza::runtime::StreamScopedDeviceBuf &d_orig_pos_buf,
+    tenzza::runtime::StreamScopedDeviceBuf &d_act_run_buf,
+    tenzza::runtime::StreamScopedDeviceBuf &d_act_row_buf,
+    uint64_t *d_count, size_t &m_inout, uint32_t &max_run_inout, bool &done_out,
+    void *host_scalar, int32_t device_id, hipStream_t stream) {
+    done_out = false;
+    const size_t m = m_inout;
+    const uint32_t mgrid = GridBlocksFor(m);
+    const uint32_t run_bits = std::max<uint32_t>(1u, BitWidthU64(cur_max_run));
+    const uint32_t key_bits = static_cast<uint32_t>(sizeof(SliceKeyT) * 8u);
+
+    size_t tk = 0u, trun = 0u, ts = 0u, tsel = 0u;
+    if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+            nullptr, tk, static_cast<const SliceKeyT *>(nullptr), static_cast<SliceKeyT *>(nullptr),
+            static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), m, false,
+            key_bits, nullptr)) ||
+        (!single_run &&
+         HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+             nullptr, trun, static_cast<const uint32_t *>(nullptr),
+             static_cast<uint32_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
+             static_cast<uint32_t *>(nullptr), m, false, run_bits, nullptr))) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, ts,
+                                                    static_cast<const uint32_t *>(nullptr),
+                                                    static_cast<uint32_t *>(nullptr), m, nullptr)) ||
+        HipFail(tenzza::runtime::prim::SelectFlagged(
+            nullptr, tsel, static_cast<const uint32_t *>(nullptr),
+            static_cast<const uint8_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+            static_cast<uint64_t *>(nullptr), m, nullptr))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+
+    auto sync_free = [&](tenzza::runtime::StreamScopedDeviceBuf &b) -> bool {
+        if (!b) return true;
+        if (HipFail(hipStreamSynchronize(stream))) return false;
+        b.MarkSynced();
+        b.Reset();
+        return true;
+    };
+
+    const size_t rad_cap = std::max(tk, trun) + kTempHeadroomBytes;
+    tenzza::runtime::StreamScopedDeviceBuf d_sk_a_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_sk_b_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_idx_a_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_idx_b_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_rad_tmp_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_run_mid_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_sub_run_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_sub_dirty_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_sub_act_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_sel_idx_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_aux_tmp_buf(device_id, stream);
+    tenzza::runtime::StreamSyncGuard rguard;
+    rguard.Arm(stream);
+
+    // Sub-step A: Sort active slice by next key bytes (disjoint lifetime from sub-steps B/C).
+    if (!d_sk_a_buf.Alloc(m * sizeof(SliceKeyT)) || !d_sk_b_buf.Alloc(m * sizeof(SliceKeyT)) ||
+        !d_idx_a_buf.Alloc(m * sizeof(uint32_t)) || !d_idx_b_buf.Alloc(m * sizeof(uint32_t)) ||
+        !d_rad_tmp_buf.Alloc(rad_cap)) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    EncodeActiveVarcharSliceKernel<SliceKeyT><<<mgrid, kBlockThreads, 0, stream>>>(
+        col, byte_off, descending, nulls_last, d_act_row_buf.As<uint32_t>(), m,
+        d_sk_a_buf.As<SliceKeyT>(), d_idx_a_buf.As<uint32_t>());
+    size_t avail = rad_cap;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+            d_rad_tmp_buf.ptr, avail, d_sk_a_buf.As<SliceKeyT>(), d_sk_b_buf.As<SliceKeyT>(),
+            d_idx_a_buf.As<uint32_t>(), d_idx_b_buf.As<uint32_t>(), m, false, key_bits, stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+
+    // Sub-step B: Restore run grouping (skipped if single dirty run!) and apply permutation.
+    if (single_run) {
+        if (!sync_free(d_rad_tmp_buf) || !sync_free(d_sk_a_buf)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        // d_idx_a_buf is dead -> reuse as d_row_new; d_sk_b_buf already holds sorted slices!
+        ApplyRefinedPermKernel<SliceKeyT><<<mgrid, kBlockThreads, 0, stream>>>(
+            d_orig_pos_buf.As<uint32_t>(), d_act_row_buf.As<uint32_t>(),
+            static_cast<const SliceKeyT *>(nullptr), d_idx_b_buf.As<uint32_t>(), m,
+            d_idx_a_buf.As<uint32_t>(), static_cast<SliceKeyT *>(nullptr), d_sorted_rows);
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
+            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        d_idx_b_buf.MarkSynced();
+        d_idx_b_buf.Reset();
+        d_act_row_buf.MarkSynced();
+        d_act_row_buf.Reset();
+        std::swap(d_act_row_buf, d_idx_a_buf);
+    } else {
+        // d_sk_b_buf is dead after Step A -> free before allocating d_run_mid_buf (4B/item).
+        if (!sync_free(d_sk_b_buf)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        if (!d_run_mid_buf.Alloc(m * sizeof(uint32_t))) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+        GatherU32ByIdxWinKernel<<<mgrid, kBlockThreads, 0, stream>>>(
+            d_act_run_buf.As<uint32_t>(), d_idx_b_buf.As<uint32_t>(), m,
+            d_run_mid_buf.As<uint32_t>());
+        // d_act_run_buf is dead after Gather -> reuse directly as sorted run output!
+        avail = rad_cap;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+                d_rad_tmp_buf.ptr, avail, d_run_mid_buf.As<uint32_t>(),
+                d_act_run_buf.As<uint32_t>(), d_idx_b_buf.As<uint32_t>(),
+                d_idx_a_buf.As<uint32_t>(), m, false, run_bits, stream))) {
+            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        }
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        d_rad_tmp_buf.MarkSynced();
+        d_rad_tmp_buf.Reset();
+        d_idx_b_buf.MarkSynced();
+        d_idx_b_buf.Reset();
+        // Reuse d_run_mid_buf as d_row_new; allocate d_sk_b_buf for permuted slices.
+        if (!d_sk_b_buf.Alloc(m * sizeof(SliceKeyT))) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+        ApplyRefinedPermKernel<SliceKeyT><<<mgrid, kBlockThreads, 0, stream>>>(
+            d_orig_pos_buf.As<uint32_t>(), d_act_row_buf.As<uint32_t>(),
+            d_sk_a_buf.As<SliceKeyT>(), d_idx_a_buf.As<uint32_t>(), m,
+            d_run_mid_buf.As<uint32_t>(), d_sk_b_buf.As<SliceKeyT>(), d_sorted_rows);
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
+            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        d_sk_a_buf.MarkSynced();
+        d_sk_a_buf.Reset();
+        d_idx_a_buf.MarkSynced();
+        d_idx_a_buf.Reset();
+        d_act_row_buf.MarkSynced();
+        d_act_row_buf.Reset();
+        std::swap(d_act_row_buf, d_run_mid_buf);
+    }
+
+    // Sub-step C: Mark sub-runs and filter only still-dirty items.
+    const size_t aux_cap = std::max(ts, tsel) + kTempHeadroomBytes;
+    if (!d_sub_run_buf.Alloc(m * sizeof(uint32_t)) || !d_aux_tmp_buf.Alloc(aux_cap)) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    MarkSubRunHeadsKernel<SliceKeyT><<<mgrid, kBlockThreads, 0, stream>>>(
+        d_act_run_buf.As<uint32_t>(), d_sk_b_buf.As<SliceKeyT>(), m, d_sub_run_buf.As<uint32_t>());
+    avail = aux_cap;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(
+            d_aux_tmp_buf.ptr, avail, d_sub_run_buf.As<uint32_t>(), d_sub_run_buf.As<uint32_t>(),
+            m, stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+    uint32_t sub_max = 0u;
+    int32_t rc = CopyScalarToHostSync(stream, d_sub_run_buf.As<uint32_t>() + (m - 1u), host_scalar,
+                                      sub_max);
+    if (rc != TENZZA_WIN_OK) return rc;
+    const size_t sd_len = static_cast<size_t>(sub_max) + 1u;
+    if (!d_sub_dirty_buf.Alloc(sd_len) ||
+        HipFail(hipMemsetAsync(d_sub_dirty_buf.ptr, 0, sd_len, stream))) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    MarkDirtySubRunsKernel<SliceKeyT><<<mgrid, kBlockThreads, 0, stream>>>(
+        col, descending, nulls_last, d_sub_run_buf.As<uint32_t>(), d_sk_b_buf.As<SliceKeyT>(),
+        d_act_row_buf.As<uint32_t>(), m, d_sub_dirty_buf.As<uint8_t>());
+    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    // Release sorted slices and old run IDs before allocating SelectFlagged scratch.
+    d_sk_b_buf.MarkSynced();
+    d_sk_b_buf.Reset();
+    d_act_run_buf.MarkSynced();
+    d_act_run_buf.Reset();
+
+    if (!d_sub_act_buf.Alloc(m) || !d_idx_b_buf.Alloc(m * sizeof(uint32_t)) ||
+        !d_sel_idx_buf.Alloc(m * sizeof(uint32_t))) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    ExpandDirtyRunFlagsKernel<<<mgrid, kBlockThreads, 0, stream>>>(
+        d_sub_run_buf.As<uint32_t>(), d_sub_dirty_buf.As<uint8_t>(), m,
+        d_sub_act_buf.As<uint8_t>(), d_idx_b_buf.As<uint32_t>());
+    avail = aux_cap;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::SelectFlagged(
+            d_aux_tmp_buf.ptr, avail, d_idx_b_buf.As<uint32_t>(), d_sub_act_buf.As<uint8_t>(),
+            d_sel_idx_buf.As<uint32_t>(), d_count, m, stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+    uint64_t next_m64 = 0ULL;
+    rc = CopyScalarToHostSync(stream, d_count, host_scalar, next_m64);
+    if (rc != TENZZA_WIN_OK) return rc;
+    d_sub_dirty_buf.MarkSynced();
+    d_sub_dirty_buf.Reset();
+    d_sub_act_buf.MarkSynced();
+    d_sub_act_buf.Reset();
+    d_idx_b_buf.MarkSynced();
+    d_idx_b_buf.Reset();
+    d_aux_tmp_buf.MarkSynced();
+    d_aux_tmp_buf.Reset();
+
+    const size_t next_m = static_cast<size_t>(next_m64);
+    if (next_m <= 1u) {
+        rguard.Disarm();
+        done_out = true;
+        return TENZZA_WIN_OK;
+    }
+
+    tenzza::runtime::StreamScopedDeviceBuf d_next_pos(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_next_run(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_next_row(device_id, stream);
+    if (!d_next_pos.Alloc(next_m * sizeof(uint32_t)) ||
+        !d_next_run.Alloc(next_m * sizeof(uint32_t)) ||
+        !d_next_row.Alloc(next_m * sizeof(uint32_t))) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    GatherNextActiveKernel<<<GridBlocksFor(next_m), kBlockThreads, 0, stream>>>(
+        d_sel_idx_buf.As<uint32_t>(), d_orig_pos_buf.As<uint32_t>(),
+        d_sub_run_buf.As<uint32_t>(), d_act_row_buf.As<uint32_t>(), next_m,
+        d_next_pos.As<uint32_t>(), d_next_run.As<uint32_t>(), d_next_row.As<uint32_t>());
+    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    rguard.Disarm();
+    d_orig_pos_buf.MarkSynced();
+    d_act_row_buf.MarkSynced();
+    d_sub_run_buf.MarkSynced();
+    d_sel_idx_buf.MarkSynced();
+    std::swap(d_orig_pos_buf, d_next_pos);
+    std::swap(d_act_run_buf, d_next_run);
+    std::swap(d_act_row_buf, d_next_row);
+    m_inout = next_m;
+    max_run_inout = sub_max;
+    return TENZZA_WIN_OK;
+}
+
 // Resolves equal-7B-prefix VARCHAR runs stably in-place inside `sorted_rows` without ever sorting
-// already-resolved rows. Uses up to 3 suffix radix refinement rounds for large dirty sets and
-// local MergeSortPairs on only the remaining unresolved items. All temporary buffers come from
-// DevicePool slabs (zero raw hipMalloc/hipFree stalls).
+// already-resolved rows. Releases dead prefix keys & per-phase buffers immediately via
+// StreamScopedDeviceBuf (keeping peak live VRAM <= ~4 GB even when ~99M rows share a 7B prefix).
 int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, bool nulls_last,
-                                     const uint64_t *d_sorted_keys, uint32_t *d_sorted_rows,
-                                     size_t n, void *host_scalar, int32_t device_id,
-                                     hipStream_t stream) {
+                                     const uint64_t *d_sorted_keys,
+                                     tenzza::runtime::StreamScopedDeviceBuf *d_sorted_keys_owner,
+                                     uint32_t *d_sorted_rows, size_t n, void *host_scalar,
+                                     int32_t device_id, hipStream_t stream) {
     tenzza::runtime::StreamScopedDeviceBuf d_orig_pos_buf(device_id, stream);
     tenzza::runtime::StreamScopedDeviceBuf d_act_run_buf(device_id, stream);
     tenzza::runtime::StreamScopedDeviceBuf d_act_row_buf(device_id, stream);
     tenzza::runtime::StreamScopedDeviceBuf d_count_buf(device_id, stream);
-    tenzza::runtime::StreamScopedDeviceBuf d_p1_slab(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_run_ids_buf(device_id, stream);
     tenzza::runtime::StreamScopedDeviceBuf d_dirty_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_active_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_pos_in_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_aux_tmp_buf(device_id, stream);
     tenzza::runtime::StreamSyncGuard guard;
     guard.Arm(stream);
 
     size_t scan_tmp = 0u, sel_tmp = 0u;
-    if (HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, scan_tmp, static_cast<const uint32_t *>(nullptr),
-                                            static_cast<uint32_t *>(nullptr), n, nullptr)) ||
-        HipFail(tenzza::runtime::prim::SelectFlagged(nullptr, sel_tmp, static_cast<const uint32_t *>(nullptr),
-                                             static_cast<const uint8_t *>(nullptr),
-                                             static_cast<uint32_t *>(nullptr),
-                                             static_cast<uint64_t *>(nullptr), n, nullptr))) {
+    if (HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, scan_tmp,
+                                                    static_cast<const uint32_t *>(nullptr),
+                                                    static_cast<uint32_t *>(nullptr), n, nullptr)) ||
+        HipFail(tenzza::runtime::prim::SelectFlagged(
+            nullptr, sel_tmp, static_cast<const uint32_t *>(nullptr),
+            static_cast<const uint8_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+            static_cast<uint64_t *>(nullptr), n, nullptr))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     const size_t tmp_cap = std::max(scan_tmp, sel_tmp) + kTempHeadroomBytes;
-    size_t p1_bytes = 0u;
-    if (!AddRegion(p1_bytes, n, sizeof(uint32_t)) || !AddRegion(p1_bytes, n, sizeof(uint8_t)) ||
-        !AddRegion(p1_bytes, n, sizeof(uint32_t)) || !AddRegion(p1_bytes, tmp_cap, 1u) ||
-        !d_p1_slab.Alloc(p1_bytes ? p1_bytes : 16ULL) ||
-        !d_orig_pos_buf.Alloc(n ? n * sizeof(uint32_t) : 16ULL) ||
-        !d_count_buf.Alloc(sizeof(uint64_t))) {
+    if (!d_run_ids_buf.Alloc(n ? n * sizeof(uint32_t) : 16ULL) ||
+        !d_aux_tmp_buf.Alloc(tmp_cap) || !d_count_buf.Alloc(sizeof(uint64_t))) {
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
-
-    BumpAlloc p1_ba(static_cast<uint8_t *>(d_p1_slab.ptr), p1_bytes);
-    auto *d_run_ids = p1_ba.Alloc<uint32_t>(n);
-    auto *d_active = p1_ba.Alloc<uint8_t>(n);
-    auto *d_pos_in = p1_ba.Alloc<uint32_t>(n);
-    void *d_tmp = p1_ba.AllocBytes(tmp_cap);
-    auto *d_orig_pos = static_cast<uint32_t *>(d_orig_pos_buf.ptr);
-    auto *d_count = static_cast<uint64_t *>(d_count_buf.ptr);
-    if (!d_run_ids || !d_active || !d_pos_in || !d_tmp) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    auto *d_run_ids = d_run_ids_buf.As<uint32_t>();
+    auto *d_count = d_count_buf.As<uint64_t>();
     const uint32_t grid = GridBlocksFor(n);
 
     MarkPrefixRunHeadsKernel<<<grid, kBlockThreads, 0, stream>>>(d_sorted_keys, n, d_run_ids);
     size_t run_scan = tmp_cap;
     if (HipFail(hipGetLastError()) ||
-        HipFail(tenzza::runtime::prim::InclusiveSum(d_tmp, run_scan, d_run_ids, d_run_ids, n, stream))) {
+        HipFail(tenzza::runtime::prim::InclusiveSum(d_aux_tmp_buf.ptr, run_scan, d_run_ids,
+                                                    d_run_ids, n, stream))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     uint32_t max_run_id = 0u;
@@ -1185,209 +1471,146 @@ int32_t RefineVarcharEqualPrefixRuns(const WinDeviceCol &col, bool descending, b
         HipFail(hipMemsetAsync(d_dirty_buf.ptr, 0, dirty_len, stream))) {
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
-    auto *d_dirty = static_cast<uint8_t *>(d_dirty_buf.ptr);
     MarkDirtyPrefixRunsKernel<<<grid, kBlockThreads, 0, stream>>>(
-        col, descending, nulls_last, d_sorted_keys, d_sorted_rows, d_run_ids, n, d_dirty);
-    ExpandDirtyRunFlagsKernel<<<grid, kBlockThreads, 0, stream>>>(d_run_ids, d_dirty, n, d_active,
-                                                                  d_pos_in);
+        col, descending, nulls_last, d_sorted_keys, d_sorted_rows, d_run_ids, n,
+        d_dirty_buf.As<uint8_t>());
+    if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    // Free initial 7B sorted prefix keys (800 MB @ 100M) immediately once dirty runs are marked!
+    if (d_sorted_keys_owner != nullptr && *d_sorted_keys_owner) {
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        d_sorted_keys_owner->MarkSynced();
+        d_sorted_keys_owner->Reset();
+    }
+
+    if (!d_active_buf.Alloc(n ? n : 16ULL) || !d_pos_in_buf.Alloc(n ? n * sizeof(uint32_t) : 16ULL) ||
+        !d_orig_pos_buf.Alloc(n ? n * sizeof(uint32_t) : 16ULL)) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    ExpandDirtyRunFlagsKernel<<<grid, kBlockThreads, 0, stream>>>(
+        d_run_ids, d_dirty_buf.As<uint8_t>(), n, d_active_buf.As<uint8_t>(),
+        d_pos_in_buf.As<uint32_t>());
     size_t run_sel = tmp_cap;
     if (HipFail(hipGetLastError()) ||
-        HipFail(tenzza::runtime::prim::SelectFlagged(d_tmp, run_sel, d_pos_in, d_active, d_orig_pos,
-                                             d_count, n, stream))) {
+        HipFail(tenzza::runtime::prim::SelectFlagged(
+            d_aux_tmp_buf.ptr, run_sel, d_pos_in_buf.As<uint32_t>(), d_active_buf.As<uint8_t>(),
+            d_orig_pos_buf.As<uint32_t>(), d_count, n, stream))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     uint64_t m64 = 0ULL;
     rc = CopyScalarToHostSync(stream, d_count, host_scalar, m64);
     if (rc != TENZZA_WIN_OK) return rc;
+    d_dirty_buf.MarkSynced();
+    d_dirty_buf.Reset();
+    d_active_buf.MarkSynced();
+    d_active_buf.Reset();
+    d_pos_in_buf.MarkSynced();
+    d_pos_in_buf.Reset();
+    d_aux_tmp_buf.MarkSynced();
+    d_aux_tmp_buf.Reset();
+
     size_t m = static_cast<size_t>(m64);
     if (m <= 1u) {
         guard.Disarm();
         return TENZZA_WIN_OK;
+    }
+    // Shrink d_orig_pos_buf if active subset is much smaller than n.
+    if (m * 2u < n) {
+        tenzza::runtime::StreamScopedDeviceBuf compact_pos(device_id, stream);
+        if (compact_pos.Alloc(m * sizeof(uint32_t)) &&
+            !HipFail(hipMemcpyAsync(compact_pos.ptr, d_orig_pos_buf.ptr, m * sizeof(uint32_t),
+                                    hipMemcpyDeviceToDevice, stream)) &&
+            !HipFail(hipStreamSynchronize(stream))) {
+            d_orig_pos_buf.MarkSynced();
+            std::swap(d_orig_pos_buf, compact_pos);
+        }
     }
 
     if (!d_act_run_buf.Alloc(m * sizeof(uint32_t)) || !d_act_row_buf.Alloc(m * sizeof(uint32_t))) {
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
     GatherActiveRunsKernel<<<GridBlocksFor(m), kBlockThreads, 0, stream>>>(
-        d_orig_pos, d_run_ids, d_sorted_rows, m, static_cast<uint32_t *>(d_act_run_buf.ptr),
-        static_cast<uint32_t *>(d_act_row_buf.ptr));
+        d_orig_pos_buf.As<uint32_t>(), d_run_ids, d_sorted_rows, m, d_act_run_buf.As<uint32_t>(),
+        d_act_row_buf.As<uint32_t>());
     if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-
-    // Release O(N) slabs back to DevicePool before refinement rounds over the compact active slice M.
-    d_p1_slab.MarkSynced();
-    d_p1_slab.Reset();
-    d_dirty_buf.MarkSynced();
-    d_dirty_buf.Reset();
+    d_run_ids_buf.MarkSynced();
+    d_run_ids_buf.Reset();
 
     uint32_t cur_max_run = max_run_id;
+    uint32_t byte_off = 7u;
     for (uint32_t round = 0u; round < kVarcharMaxSuffixRounds && m > kVarcharRefineCutoff;
          ++round) {
-        const uint32_t byte_off = 7u * (round + 1u);
-        size_t t64 = 0u, t32 = 0u, ts = 0u, tsel = 0u;
-        const uint32_t run_bits = std::max<uint32_t>(1u, BitWidthU64(cur_max_run));
-        if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-                nullptr, t64, static_cast<const uint64_t *>(nullptr),
-                static_cast<uint64_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
-                static_cast<uint32_t *>(nullptr), m, false, 64u, nullptr)) ||
-            HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-                nullptr, t32, static_cast<const uint32_t *>(nullptr),
-                static_cast<uint32_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
-                static_cast<uint32_t *>(nullptr), m, false, run_bits, nullptr)) ||
-            HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, ts, static_cast<const uint32_t *>(nullptr),
-                                                static_cast<uint32_t *>(nullptr), m, nullptr)) ||
-            HipFail(tenzza::runtime::prim::SelectFlagged(
-                nullptr, tsel, static_cast<const uint32_t *>(nullptr),
-                static_cast<const uint8_t *>(nullptr), static_cast<uint32_t *>(nullptr),
-                static_cast<uint64_t *>(nullptr), m, nullptr))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        const size_t rtmp = std::max({t64, t32, ts, tsel}) + kTempHeadroomBytes;
-        size_t r_bytes = 0u;
-        if (!AddRegion(r_bytes, m, sizeof(uint64_t)) || !AddRegion(r_bytes, m, sizeof(uint64_t)) ||
-            !AddRegion(r_bytes, m, sizeof(uint32_t)) || !AddRegion(r_bytes, m, sizeof(uint32_t)) ||
-            !AddRegion(r_bytes, m, sizeof(uint32_t)) || !AddRegion(r_bytes, m, sizeof(uint32_t)) ||
-            !AddRegion(r_bytes, m, sizeof(uint32_t)) || !AddRegion(r_bytes, m, sizeof(uint32_t)) ||
-            !AddRegion(r_bytes, m, sizeof(uint8_t)) || !AddRegion(r_bytes, m, sizeof(uint32_t)) ||
-            !AddRegion(r_bytes, rtmp, 1u)) {
-            return TENZZA_WIN_ERR_DEVICE_ALLOC;
-        }
-        tenzza::runtime::StreamScopedDeviceBuf r_slab(device_id, stream);
-        tenzza::runtime::StreamScopedDeviceBuf d_sub_dirty(device_id, stream);
-        tenzza::runtime::StreamScopedDeviceBuf d_next_pos(device_id, stream);
-        tenzza::runtime::StreamScopedDeviceBuf d_next_run(device_id, stream);
-        tenzza::runtime::StreamScopedDeviceBuf d_next_row(device_id, stream);
-        tenzza::runtime::StreamSyncGuard rguard;
-        rguard.Arm(stream);
-        if (!r_slab.Alloc(r_bytes ? r_bytes : 16ULL)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
-        BumpAlloc rba(static_cast<uint8_t *>(r_slab.ptr), r_bytes);
-        auto *d_sk_a = rba.Alloc<uint64_t>(m);
-        auto *d_sk_b = rba.Alloc<uint64_t>(m);
-        auto *d_idx_a = rba.Alloc<uint32_t>(m);
-        auto *d_idx_b = rba.Alloc<uint32_t>(m);
-        auto *d_run_mid = rba.Alloc<uint32_t>(m);
-        auto *d_run_out = rba.Alloc<uint32_t>(m);
-        auto *d_row_new = rba.Alloc<uint32_t>(m);
-        auto *d_sub_run = rba.Alloc<uint32_t>(m);
-        auto *d_sub_act = rba.Alloc<uint8_t>(m);
-        auto *d_sel_idx = rba.Alloc<uint32_t>(m);
-        void *d_rtmp = rba.AllocBytes(rtmp);
-        if (!d_sk_a || !d_sk_b || !d_idx_a || !d_idx_b || !d_run_mid || !d_run_out || !d_row_new ||
-            !d_sub_run || !d_sub_act || !d_sel_idx || !d_rtmp) {
-            return TENZZA_WIN_ERR_DEVICE_ALLOC;
-        }
-
-        const uint32_t mgrid = GridBlocksFor(m);
-        auto *act_run = static_cast<uint32_t *>(d_act_run_buf.ptr);
-        auto *act_row = static_cast<uint32_t *>(d_act_row_buf.ptr);
-        auto *orig_pos = static_cast<uint32_t *>(d_orig_pos_buf.ptr);
-        EncodeActiveVarcharSliceKernel<<<mgrid, kBlockThreads, 0, stream>>>(
-            col, byte_off, descending, nulls_last, act_row, m, d_sk_a, d_idx_a);
-        size_t avail = rtmp;
-        if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::RadixSortPairsBits(d_rtmp, avail, d_sk_a, d_sk_b, d_idx_a,
-                                                      d_idx_b, m, false, 64u, stream))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        GatherU32ByIdxWinKernel<<<mgrid, kBlockThreads, 0, stream>>>(act_run, d_idx_b, m,
-                                                                     d_run_mid);
-        avail = rtmp;
-        if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::RadixSortPairsBits(d_rtmp, avail, d_run_mid, d_run_out, d_idx_b,
-                                                      d_idx_a, m, false, run_bits, stream))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        ApplyRefinedPermKernel<<<mgrid, kBlockThreads, 0, stream>>>(
-            orig_pos, act_row, d_sk_a, d_idx_a, m, d_row_new, d_sk_b, d_sorted_rows);
-        MarkSubRunHeadsKernel<<<mgrid, kBlockThreads, 0, stream>>>(d_run_out, d_sk_b, m, d_sub_run);
-        avail = rtmp;
-        if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::InclusiveSum(d_rtmp, avail, d_sub_run, d_sub_run, m, stream))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        uint32_t sub_max = 0u;
-        rc = CopyScalarToHostSync(stream, d_sub_run + (m - 1u), host_scalar, sub_max);
+        // d_act_run is monotonically non-decreasing: O(1) exact check for single dirty run.
+        uint32_t first_run = 0u, last_run = 1u;
+        rc = CopyScalarToHostSync(stream, d_act_run_buf.As<uint32_t>(), host_scalar, first_run);
         if (rc != TENZZA_WIN_OK) return rc;
-        const size_t sd_len = static_cast<size_t>(sub_max) + 1u;
-        if (!d_sub_dirty.Alloc(sd_len) ||
-            HipFail(hipMemsetAsync(d_sub_dirty.ptr, 0, sd_len, stream))) {
-            return TENZZA_WIN_ERR_DEVICE_ALLOC;
-        }
-        MarkDirtySubRunsKernel<<<mgrid, kBlockThreads, 0, stream>>>(
-            col, descending, nulls_last, d_sub_run, d_sk_b, d_row_new, m,
-            static_cast<uint8_t *>(d_sub_dirty.ptr));
-        ExpandDirtyRunFlagsKernel<<<mgrid, kBlockThreads, 0, stream>>>(
-            d_sub_run, static_cast<uint8_t *>(d_sub_dirty.ptr), m, d_sub_act, d_idx_b);
-        avail = rtmp;
-        if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::SelectFlagged(d_rtmp, avail, d_idx_b, d_sub_act, d_sel_idx,
-                                                 d_count, m, stream))) {
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        }
-        uint64_t next_m64 = 0ULL;
-        rc = CopyScalarToHostSync(stream, d_count, host_scalar, next_m64);
+        rc = CopyScalarToHostSync(stream, d_act_run_buf.As<uint32_t>() + (m - 1u), host_scalar,
+                                  last_run);
         if (rc != TENZZA_WIN_OK) return rc;
-        const size_t next_m = static_cast<size_t>(next_m64);
-        if (next_m <= 1u) {
-            rguard.Disarm();
+        const bool single_run = (first_run == last_run);
+        const bool use32 = (m > kVarcharNarrowSliceThreshold);
+        bool done = false;
+        if (use32) {
+            rc = RefineVarcharOneSuffixRound<uint32_t>(
+                col, byte_off, descending, nulls_last, single_run, cur_max_run, d_sorted_rows,
+                d_orig_pos_buf, d_act_run_buf, d_act_row_buf, d_count, m, cur_max_run, done,
+                host_scalar, device_id, stream);
+            byte_off += 3u;
+        } else {
+            rc = RefineVarcharOneSuffixRound<uint64_t>(
+                col, byte_off, descending, nulls_last, single_run, cur_max_run, d_sorted_rows,
+                d_orig_pos_buf, d_act_run_buf, d_act_row_buf, d_count, m, cur_max_run, done,
+                host_scalar, device_id, stream);
+            byte_off += 7u;
+        }
+        if (rc != TENZZA_WIN_OK) return rc;
+        if (done) {
             guard.Disarm();
             return TENZZA_WIN_OK;
         }
-        if (!d_next_pos.Alloc(next_m * sizeof(uint32_t)) ||
-            !d_next_run.Alloc(next_m * sizeof(uint32_t)) ||
-            !d_next_row.Alloc(next_m * sizeof(uint32_t))) {
-            return TENZZA_WIN_ERR_DEVICE_ALLOC;
-        }
-        GatherNextActiveKernel<<<GridBlocksFor(next_m), kBlockThreads, 0, stream>>>(
-            d_sel_idx, orig_pos, d_sub_run, d_row_new, next_m,
-            static_cast<uint32_t *>(d_next_pos.ptr), static_cast<uint32_t *>(d_next_run.ptr),
-            static_cast<uint32_t *>(d_next_row.ptr));
-        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
-            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
-        rguard.Disarm();
-        std::swap(d_orig_pos_buf, d_next_pos);
-        std::swap(d_act_run_buf, d_next_run);
-        std::swap(d_act_row_buf, d_next_row);
-        m = next_m;
-        cur_max_run = sub_max;
     }
 
     // Final exact comparison tie-break on ONLY the remaining `m` active items.
+    // Pack items first, then FREE d_act_run_buf & d_act_row_buf BEFORE allocating merge temp!
+    tenzza::runtime::StreamScopedDeviceBuf d_items_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_vals_buf(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf d_mtmp_buf(device_id, stream);
+    tenzza::runtime::StreamSyncGuard mguard;
+    mguard.Arm(stream);
+    if (!d_items_buf.Alloc(m * sizeof(WinVarcharTieItem)) ||
+        !d_vals_buf.Alloc(m * sizeof(uint32_t))) {
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    }
+    const uint32_t mgrid = GridBlocksFor(m);
+    PackVarcharTieItemsKernel<<<mgrid, kBlockThreads, 0, stream>>>(
+        d_act_run_buf.As<uint32_t>(), d_orig_pos_buf.As<uint32_t>(), d_act_row_buf.As<uint32_t>(),
+        m, d_items_buf.As<WinVarcharTieItem>(), d_vals_buf.As<uint32_t>());
+    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    d_act_run_buf.MarkSynced();
+    d_act_run_buf.Reset();
+    d_act_row_buf.MarkSynced();
+    d_act_row_buf.Reset();
+
     WinVarcharTieCompare cmp{col, static_cast<uint8_t>(descending),
                              static_cast<uint8_t>(nulls_last), {0u, 0u}};
     size_t merge_tmp = 0u;
     if (HipFail(tenzza::runtime::prim::MergeSortPairs(nullptr, merge_tmp,
-                                              static_cast<WinVarcharTieItem *>(nullptr),
-                                              static_cast<uint32_t *>(nullptr), m, cmp, nullptr))) {
+                                                      static_cast<WinVarcharTieItem *>(nullptr),
+                                                      static_cast<uint32_t *>(nullptr), m, cmp,
+                                                      nullptr))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     const size_t mtmp_cap = merge_tmp + kTempHeadroomBytes;
-    size_t m_bytes = 0u;
-    if (!AddRegion(m_bytes, m, sizeof(WinVarcharTieItem)) ||
-        !AddRegion(m_bytes, m, sizeof(uint32_t)) || !AddRegion(m_bytes, mtmp_cap, 1u)) {
-        return TENZZA_WIN_ERR_DEVICE_ALLOC;
-    }
-    tenzza::runtime::StreamScopedDeviceBuf m_slab(device_id, stream);
-    tenzza::runtime::StreamSyncGuard mguard;
-    mguard.Arm(stream);
-    if (!m_slab.Alloc(m_bytes ? m_bytes : 16ULL)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
-    BumpAlloc mba(static_cast<uint8_t *>(m_slab.ptr), m_bytes);
-    auto *d_items = mba.Alloc<WinVarcharTieItem>(m);
-    auto *d_vals = mba.Alloc<uint32_t>(m);
-    void *d_mtmp = mba.AllocBytes(mtmp_cap);
-    if (!d_items || !d_vals || !d_mtmp) return TENZZA_WIN_ERR_DEVICE_ALLOC;
-
-    const uint32_t mgrid = GridBlocksFor(m);
-    PackVarcharTieItemsKernel<<<mgrid, kBlockThreads, 0, stream>>>(
-        static_cast<uint32_t *>(d_act_run_buf.ptr), static_cast<uint32_t *>(d_orig_pos_buf.ptr),
-        static_cast<uint32_t *>(d_act_row_buf.ptr), m, d_items, d_vals);
+    if (!d_mtmp_buf.Alloc(mtmp_cap)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
     size_t mavail = mtmp_cap;
-    if (HipFail(hipGetLastError()) ||
-        HipFail(tenzza::runtime::prim::MergeSortPairs(d_mtmp, mavail, d_items, d_vals, m, cmp, stream))) {
+    if (HipFail(tenzza::runtime::prim::MergeSortPairs(d_mtmp_buf.ptr, mavail,
+                                                      d_items_buf.As<WinVarcharTieItem>(),
+                                                      d_vals_buf.As<uint32_t>(), m, cmp, stream))) {
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     ScatterVarcharTieItemsKernel<<<mgrid, kBlockThreads, 0, stream>>>(
-        static_cast<uint32_t *>(d_orig_pos_buf.ptr), d_items, m, d_sorted_rows);
+        d_orig_pos_buf.As<uint32_t>(), d_items_buf.As<WinVarcharTieItem>(), m, d_sorted_rows);
     if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
         return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     mguard.Disarm();
@@ -1584,7 +1807,7 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
             if (crc != TENZZA_WIN_OK) return crc;
             if (any_tie != 0u) {
                 const int32_t rrc = RefineVarcharEqualPrefixRuns(
-                    vcol, pass.varchar_desc, pass.varchar_nulls_last, kout64, rows_dst, n,
+                    vcol, pass.varchar_desc, pass.varchar_nulls_last, kout64, nullptr, rows_dst, n,
                     order.host_scalar, device_id, stream);
                 if (rrc != TENZZA_WIN_OK) return rrc;
             }
@@ -1644,6 +1867,253 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
     return TENZZA_WIN_OK;
 }
 
+// Executes multi-pass LSD sort for plans containing >= 1 VARCHAR key strictly BEFORE acquiring
+// WindowOrder's large maps/workspace arena, releasing dead sort scratch before VARCHAR tie
+// refinement so peak live VRAM stays <= ~4 GB even on 100M rows with 99M 7-byte prefix ties.
+int32_t SortWindowMultiPassVarcharAware(const WindowOrderPlan &plan, const WinDeviceCol *h_cols,
+                                        uint32_t count, size_t n, int32_t device_id,
+                                        ScopedDeviceRaw &d_sorted_rows_out) {
+    d_sorted_rows_out.Reset();
+    const uint32_t grid = GridBlocksFor(n);
+    const size_t cols_bytes = AlignUp(count * sizeof(WinDeviceCol));
+    const size_t passes_bytes = AlignUp(std::max<size_t>(1u, plan.pass_count) * sizeof(OrderPass));
+    const size_t tiny_dev = AlignUp(sizeof(uint32_t)) + cols_bytes + passes_bytes;
+    const size_t tiny_host = cols_bytes + passes_bytes + 256u;
+
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+        tenzza::runtime::arena_pool::ExecLane::FAST, tiny_dev, device_id);
+    if (!sc || !sc.Ensure(tiny_dev, tiny_host, device_id)) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+
+    BumpAlloc meta_ba(sc.d_base(), tiny_dev);
+    auto *d_tie_flag = meta_ba.Alloc<uint32_t>(1u);
+    auto *d_cols = meta_ba.Alloc<WinDeviceCol>(count);
+    auto *d_passes_dev = meta_ba.Alloc<OrderPass>(std::max<size_t>(1u, plan.pass_count));
+    if (!d_tie_flag || !d_cols || !d_passes_dev) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+
+    uint8_t *h_meta = sc.h_meta();
+    void *host_scalar = h_meta + cols_bytes + passes_bytes;
+    std::memcpy(h_meta, h_cols, count * sizeof(WinDeviceCol));
+    if (HipFail(hipMemcpyAsync(d_cols, h_meta, count * sizeof(WinDeviceCol),
+                               hipMemcpyHostToDevice, stream))) {
+        return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
+    bool any_wide_pass = false;
+    for (uint32_t p = 0u; p < plan.pass_count; ++p) {
+        if (!plan.passes[p].is_varchar && plan.passes[p].field_count > 2u) {
+            any_wide_pass = true;
+            break;
+        }
+    }
+    if (any_wide_pass) {
+        const size_t pbytes = static_cast<size_t>(plan.pass_count) * sizeof(OrderPass);
+        std::memcpy(h_meta + cols_bytes, plan.passes, pbytes);
+        if (HipFail(hipMemcpyAsync(d_passes_dev, h_meta + cols_bytes, pbytes,
+                                   hipMemcpyHostToDevice, stream))) {
+            return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        }
+    }
+
+    auto is_light_field = [&](const OrderField &f) -> bool {
+        return f.kind != kFieldI128Lo && f.kind != kFieldI128LoRaw64 &&
+               f.kind != kFieldI128Hi && f.kind != kFieldI128HiRaw64 &&
+               h_cols[f.key].dtype != TENZZA_DTYPE_I128 &&
+               h_cols[f.key].dtype != TENZZA_DTYPE_VARCHAR;
+    };
+
+    ScopedDeviceRaw rows_src_buf(device_id, stream);
+    ScopedDeviceRaw rows_dst_buf(device_id, stream);
+    tenzza::runtime::StreamSyncGuard guard;
+    guard.Arm(stream);
+
+    for (uint32_t p = 0u; p < plan.pass_count; ++p) {
+        const OrderPass &pass = plan.passes[p];
+        const bool seed = (p == 0u);
+        if (!rows_src_buf && !rows_src_buf.Alloc(n * sizeof(uint32_t))) {
+            return TENZZA_WIN_ERR_DEVICE_ALLOC;
+        }
+        if (!rows_dst_buf.Alloc(n * sizeof(uint32_t))) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+        auto *rows_src = rows_src_buf.As<uint32_t>();
+        auto *rows_dst = rows_dst_buf.As<uint32_t>();
+
+        if (pass.is_varchar) {
+            const WinDeviceCol &vcol = h_cols[pass.varchar_key];
+            size_t t64 = 0u;
+            if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+                    nullptr, t64, static_cast<const uint64_t *>(nullptr),
+                    static_cast<uint64_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
+                    static_cast<uint32_t *>(nullptr), n, false, 64u, nullptr))) {
+                return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+            }
+            const size_t rad_cap = t64 + kTempHeadroomBytes;
+            ScopedDeviceRaw d_k_in_buf(device_id, stream);
+            ScopedDeviceRaw d_k_out_buf(device_id, stream);
+            ScopedDeviceRaw d_rad_tmp_buf(device_id, stream);
+            if (!d_k_in_buf.Alloc(n * sizeof(uint64_t)) ||
+                !d_k_out_buf.Alloc(n * sizeof(uint64_t)) || !d_rad_tmp_buf.Alloc(rad_cap)) {
+                return TENZZA_WIN_ERR_DEVICE_ALLOC;
+            }
+            auto *kin64 = d_k_in_buf.As<uint64_t>();
+            auto *kout64 = d_k_out_buf.As<uint64_t>();
+            EncodeVarcharPassKernel<<<grid, kBlockThreads, 0, stream>>>(
+                vcol, 0u, pass.varchar_desc, pass.varchar_nulls_last, seed, plan.reverse, rows_src,
+                n, kin64, seed ? rows_src : nullptr);
+            size_t avail = rad_cap;
+            if (HipFail(hipGetLastError()) ||
+                HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+                    d_rad_tmp_buf.ptr, avail, kin64, kout64, rows_src, rows_dst, n, false, 64u,
+                    stream))) {
+                return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+            }
+            if (HipFail(hipMemsetAsync(d_tie_flag, 0, sizeof(uint32_t), stream))) {
+                return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+            }
+            CheckVarcharPrefixTiesKernel<<<grid, kBlockThreads, 0, stream>>>(
+                vcol, pass.varchar_desc, pass.varchar_nulls_last, kout64, rows_dst, n, d_tie_flag);
+            uint32_t any_tie = 0u;
+            if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+            const int32_t crc = CopyScalarToHostSync(stream, d_tie_flag, host_scalar, any_tie);
+            if (crc != TENZZA_WIN_OK) return crc;
+
+            // Stream is synced by CopyScalarToHostSync -> FREE all dead sort scratch BEFORE refine!
+            rows_src_buf.MarkSynced();
+            rows_src_buf.Reset();
+            d_k_in_buf.MarkSynced();
+            d_k_in_buf.Reset();
+            d_rad_tmp_buf.MarkSynced();
+            d_rad_tmp_buf.Reset();
+
+            if (any_tie != 0u) {
+                const int32_t rrc = RefineVarcharEqualPrefixRuns(
+                    vcol, pass.varchar_desc, pass.varchar_nulls_last, kout64, &d_k_out_buf,
+                    rows_dst, n, host_scalar, device_id, stream);
+                if (rrc != TENZZA_WIN_OK) return rrc;
+            }
+            if (d_k_out_buf) {
+                if (HipFail(hipStreamSynchronize(stream))) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                d_k_out_buf.MarkSynced();
+                d_k_out_buf.Reset();
+            }
+        } else {
+            const bool use32 = (pass.bits <= 32u);
+            const size_t key_elem = use32 ? sizeof(uint32_t) : sizeof(uint64_t);
+            size_t t_rad = 0u;
+            if (use32) {
+                if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+                        nullptr, t_rad, static_cast<const uint32_t *>(nullptr),
+                        static_cast<uint32_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
+                        static_cast<uint32_t *>(nullptr), n, false, pass.bits, nullptr))) {
+                    return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                }
+            } else {
+                if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+                        nullptr, t_rad, static_cast<const uint64_t *>(nullptr),
+                        static_cast<uint64_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
+                        static_cast<uint32_t *>(nullptr), n, false, pass.bits, nullptr))) {
+                    return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                }
+            }
+            const size_t rad_cap = t_rad + kTempHeadroomBytes;
+            ScopedDeviceRaw d_k_in_buf(device_id, stream);
+            ScopedDeviceRaw d_k_out_buf(device_id, stream);
+            ScopedDeviceRaw d_rad_tmp_buf(device_id, stream);
+            if (!d_k_in_buf.Alloc(n * key_elem) || !d_k_out_buf.Alloc(n * key_elem) ||
+                !d_rad_tmp_buf.Alloc(rad_cap)) {
+                return TENZZA_WIN_ERR_DEVICE_ALLOC;
+            }
+            if (pass.field_count == 1u) {
+                if (is_light_field(pass.fields[0])) {
+                    const WinFixedColLight c0 = MakeWinFixedColLight(h_cols[pass.fields[0].key]);
+                    if (use32) {
+                        EncodeOrderPass1LightKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                            c0, pass.fields[0], seed, plan.reverse, rows_src, n,
+                            d_k_in_buf.As<uint32_t>(), seed ? rows_src : nullptr);
+                    } else {
+                        EncodeOrderPass1LightKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                            c0, pass.fields[0], seed, plan.reverse, rows_src, n,
+                            d_k_in_buf.As<uint64_t>(), seed ? rows_src : nullptr);
+                    }
+                } else if (use32) {
+                    EncodeOrderPass1Kernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                        d_cols, pass.fields[0], seed, plan.reverse, rows_src, n,
+                        d_k_in_buf.As<uint32_t>(), seed ? rows_src : nullptr);
+                } else {
+                    EncodeOrderPass1Kernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                        d_cols, pass.fields[0], seed, plan.reverse, rows_src, n,
+                        d_k_in_buf.As<uint64_t>(), seed ? rows_src : nullptr);
+                }
+            } else if (pass.field_count == 2u) {
+                if (is_light_field(pass.fields[0]) && is_light_field(pass.fields[1])) {
+                    const WinFixedColLight c0 = MakeWinFixedColLight(h_cols[pass.fields[0].key]);
+                    const WinFixedColLight c1 = MakeWinFixedColLight(h_cols[pass.fields[1].key]);
+                    if (use32) {
+                        EncodeOrderPass2LightKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                            c0, pass.fields[0], c1, pass.fields[1], seed, plan.reverse, rows_src, n,
+                            d_k_in_buf.As<uint32_t>(), seed ? rows_src : nullptr);
+                    } else {
+                        EncodeOrderPass2LightKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                            c0, pass.fields[0], c1, pass.fields[1], seed, plan.reverse, rows_src, n,
+                            d_k_in_buf.As<uint64_t>(), seed ? rows_src : nullptr);
+                    }
+                } else if (use32) {
+                    EncodeOrderPass2Kernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                        d_cols, pass.fields[0], pass.fields[1], seed, plan.reverse, rows_src, n,
+                        d_k_in_buf.As<uint32_t>(), seed ? rows_src : nullptr);
+                } else {
+                    EncodeOrderPass2Kernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                        d_cols, pass.fields[0], pass.fields[1], seed, plan.reverse, rows_src, n,
+                        d_k_in_buf.As<uint64_t>(), seed ? rows_src : nullptr);
+                }
+            } else {
+                if (use32) {
+                    EncodeOrderPassNKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                        d_cols, d_passes_dev + p, seed, plan.reverse, rows_src, n,
+                        d_k_in_buf.As<uint32_t>(), seed ? rows_src : nullptr);
+                } else {
+                    EncodeOrderPassNKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                        d_cols, d_passes_dev + p, seed, plan.reverse, rows_src, n,
+                        d_k_in_buf.As<uint64_t>(), seed ? rows_src : nullptr);
+                }
+            }
+            size_t avail = rad_cap;
+            if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+            if (use32) {
+                if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+                        d_rad_tmp_buf.ptr, avail, d_k_in_buf.As<uint32_t>(),
+                        d_k_out_buf.As<uint32_t>(), rows_src, rows_dst, n, false, pass.bits,
+                        stream))) {
+                    return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                }
+            } else {
+                if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
+                        d_rad_tmp_buf.ptr, avail, d_k_in_buf.As<uint64_t>(),
+                        d_k_out_buf.As<uint64_t>(), rows_src, rows_dst, n, false, pass.bits,
+                        stream))) {
+                    return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+                }
+            }
+            if (HipFail(hipStreamSynchronize(stream))) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+            rows_src_buf.MarkSynced();
+            rows_src_buf.Reset();
+            d_k_in_buf.MarkSynced();
+            d_k_in_buf.Reset();
+            d_k_out_buf.MarkSynced();
+            d_k_out_buf.Reset();
+            d_rad_tmp_buf.MarkSynced();
+            d_rad_tmp_buf.Reset();
+        }
+        std::swap(rows_src_buf, rows_dst_buf);
+    }
+
+    if (HipFail(hipStreamSynchronize(stream))) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    guard.Disarm();
+    rows_src_buf.MarkSynced();
+    d_sorted_rows_out = std::move(rows_src_buf);
+    return TENZZA_WIN_OK;
+}
+
 } // namespace
 
 int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec *spec,
@@ -1663,14 +2133,29 @@ int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec 
         return TENZZA_WIN_ERR_INVALID_ARG;
     const bool peer_ids =
         need_peers && !(global_dense && plan.enabled && plan.single_packed && plan.unique_order);
+    bool plan_has_varchar = false;
+    if (plan.enabled) {
+        for (uint32_t p = 0u; p < plan.pass_count; ++p) {
+            if (plan.passes[p].is_varchar) {
+                plan_has_varchar = true;
+                break;
+            }
+        }
+    }
     bool external = false;
-    if (!plan.enabled && count) {
+    bool sorted_varchar_presorted = false;
+    if (plan.enabled && plan_has_varchar && count) {
+        rc = SortWindowMultiPassVarcharAware(plan, keys, count, n, device_id, presorted);
+        if (rc != TENZZA_WIN_OK) return rc;
+        external = true;
+        sorted_varchar_presorted = true;
+    } else if (!plan.enabled && count) {
         rc = TryPreSortViaSortV2(input, spec, n, device_id, presorted, external);
         if (rc != TENZZA_WIN_OK) return rc;
     }
     const bool merge = count && !external && !plan.enabled;
     size_t sort_bytes = 0u, scan_bytes = 0u, prefix = 0u;
-    if (plan.enabled) {
+    if (plan.enabled && !sorted_varchar_presorted) {
         rc = MultiPassSortBytes(plan, n, sort_bytes);
         if (rc != TENZZA_WIN_OK) return rc;
     } else if (merge) {
@@ -1717,6 +2202,7 @@ int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec 
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     hipStream_t stream = lease.stream();
     if (!fence.Wait(stream)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    if (external && presorted) presorted.BindStream(stream);
     host_scalar = lease.h_meta() + scalar_offset;
     BumpAlloc ba(lease.d_base(), need);
     auto *d_keys = count ? ba.Alloc<WinDeviceCol>(count) : nullptr;
@@ -1745,7 +2231,7 @@ int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec 
             return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     }
     const uint32_t grid = GridBlocksFor(n);
-    if (plan.enabled) {
+    if (plan.enabled && !sorted_varchar_presorted) {
         rc = SortWindowMultiPass(plan, keys, d_keys, n, sort, *this, device_id, stream);
         if (rc != TENZZA_WIN_OK) return rc;
         if (!plan.single_packed && count) {
@@ -1798,9 +2284,10 @@ int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec 
     const bool parts_all_zero =
         (parts != nullptr && count > 0u) &&
         (spec->num_partition_keys == 0u ||
-         (plan.enabled && plan.single_packed && plan.partition_mask == 0ULL) ||
-         (plan.enabled && !plan.single_packed && plan.last_pass_exact_parts &&
-          plan.last_pass_part_mask == 0ULL));
+         (!sorted_varchar_presorted && plan.enabled && plan.single_packed &&
+          plan.partition_mask == 0ULL) ||
+         (!sorted_varchar_presorted && plan.enabled && !plan.single_packed &&
+          plan.last_pass_exact_parts && plan.last_pass_part_mask == 0ULL));
     for (uint32_t *ids : {parts, peers}) {
         if (!ids) continue;
         if (ids == parts && parts_all_zero) continue;
