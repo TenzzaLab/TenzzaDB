@@ -13,14 +13,13 @@ from typing import Any, Callable, Mapping, Sequence
 import duckdb
 
 from ._probe import (
+    DEVICE_PATTERN,
     PROJECT_ROOT,
     default_cpu_threads,
     engine_library_path as resolve_engine_library_path,
     extension_path as resolve_extension_path,
     find_engine_library,
 )
-
-DEVICE_PATTERN = re.compile(r"^(?:auto|cpu|gpu|(?:cuda|gpu|metal):\d+)$")
 
 
 MODE_VALUES: tuple[str, ...] = ("auto", "duckdb", "gpu")
@@ -424,7 +423,12 @@ def load(
                 _export_duckdb_symbols()
             raw.execute(f"LOAD '{quoted_extension}'")
     raw.execute(f"SET tenzza_execution_mode='{canonical_mode}'")
-    raw.execute(f"SET tenzza_device='{device_norm}'")
+    sql_device = (
+        f"gpu:{device_norm.split(':', 1)[1]}"
+        if device_norm.startswith("metal:")
+        else device_norm
+    )
+    raw.execute(f"SET tenzza_device='{sql_device}'")
     raw.execute(f"SET tenzza_required={'true' if is_required else 'false'}")
     raw.execute(f"SET tenzza_expression_fusion='{fusion_norm}'")
     if sys.platform == "darwin" and canonical_mode == "auto" and find_engine_library():

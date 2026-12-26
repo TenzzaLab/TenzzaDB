@@ -723,17 +723,12 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
             size_t l = segSz + size_t(a - begin);
             size_t r = segSz + size_t(b - begin);
             uint32_t lBest = UINT32_MAX;
-            size_t rNodes[32];
-            uint32_t rCnt = 0u;
+            uint32_t rBest = UINT32_MAX;
             while (l < r) {
                 if (l & 1u) lBest = combineFloatSeg(lBest, segTree[l++]);
-                if (r & 1u) rNodes[rCnt++] = --r;
+                if (r & 1u) rBest = combineFloatSeg(segTree[--r], rBest);
                 l >>= 1u;
                 r >>= 1u;
-            }
-            uint32_t rBest = UINT32_MAX;
-            for (uint32_t k = rCnt; k > 0u; --k) {
-                rBest = combineFloatSeg(segTree[rNodes[k - 1u]], rBest);
             }
             return combineFloatSeg(lBest, rBest);
         };
@@ -1017,10 +1012,22 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                 const bool isMax = (func == TENZZA_WIN_MAX || func == TENZZA_WIN_MAX_ROW_ID);
                 uint32_t bestRow = 0u;
                 if (isFloatMinMax) {
+                    const bool isConstFullFrame =
+                        (frame == TENZZA_WIN_FRAME_FULL_PARTITION) ||
+                        ((frame == TENZZA_WIN_FRAME_ROWS_BOUNDED ||
+                          frame == TENZZA_WIN_FRAME_RANGE_BOUNDED ||
+                          frame == TENZZA_WIN_FRAME_GROUPS_BOUNDED) &&
+                         ext != nullptr &&
+                         ext->start_kind == TENZZA_WIN_BOUND_UNBOUNDED_PRECEDING &&
+                         ext->end_kind == TENZZA_WIN_BOUND_UNBOUNDED_FOLLOWING) ||
+                        (frame == TENZZA_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT &&
+                         spec->num_order_keys == 0u);
                     uint32_t hit = UINT32_MAX;
                     if (lower < limit) {
                         if (excludeKind == 0u) {
-                            hit = selectFloatFrameExtremum(lower, limit, false, 0ull);
+                            hit = isConstFullFrame
+                                      ? queryFloatRange(lower, limit)
+                                      : selectFloatFrameExtremum(lower, limit, false, 0ull);
                         } else if (excludeKind == TENZZA_WIN_EXCLUDE_CURRENT_ROW) {
                             const uint64_t lHi = std::min<uint64_t>(limit, pos);
                             const uint64_t rLo = std::max<uint64_t>(lower, uint64_t(pos) + 1ull);
