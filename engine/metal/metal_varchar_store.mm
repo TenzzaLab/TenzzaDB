@@ -2,6 +2,7 @@
 #include "metal_column_store.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
+#include "common/storage_views/vn_dict_view.hpp"
 #include <atomic>
 #include "tenzza_primitives_api.h"
 
@@ -850,27 +851,15 @@ int dictBuilderFinish(void *raw) try {
 
 
 namespace {
-inline uint32_t unpackBitpacked32(const uint8_t *packed, uint32_t bitWidth, uint32_t row) {
-    if (bitWidth == 0u || !packed) return 0u;
-    const uint64_t bitPos = uint64_t(row) * bitWidth;
-    const uint64_t wIdx = bitPos >> 5u;
-    const uint32_t bInW = uint32_t(bitPos & 31u);
-    uint32_t w0 = 0u;
-    std::memcpy(&w0, packed + wIdx * 4u, 4u);
-    uint64_t v = uint64_t(w0) >> bInW;
-    if (bInW + bitWidth > 32u) {
-        uint32_t w1 = 0u;
-        std::memcpy(&w1, packed + (wIdx + 1u) * 4u, 4u);
-        v |= uint64_t(w1) << (32u - bInW);
-    }
-    const uint64_t mask = (bitWidth == 32u) ? 0xFFFFFFFFull : ((1ull << bitWidth) - 1ull);
-    return uint32_t(v & mask);
+inline uint32_t unpackSegCode(const TenzzaVarcharNativeSegInput &seg, uint32_t r) {
+    if (!seg.packed_ptr || seg.bit_width == 0u) return 0u;
+    return tenzza::common::storage_views::UnpackBitpackedU32(
+        seg.packed_ptr, r, static_cast<uint8_t>(seg.bit_width));
 }
 
 inline bool segRowValid(const TenzzaVarcharNativeSegInput &seg, uint32_t r) {
-    if (seg.valid_kind == TENZZA_VALID_ALL_NULL) return false;
-    if (seg.valid_kind == TENZZA_VALID_ALL_VALID || !seg.valid_bits_ptr) return true;
-    return ((seg.valid_bits_ptr[r >> 6u] >> (r & 63u)) & 1ull) != 0ull;
+    return tenzza::common::storage_views::ValidityBitIsValid(
+        seg.valid_kind, seg.valid_bits_ptr, r);
 }
 
 inline void decodeFsstBytes(const uint8_t *src, uint32_t clen,
@@ -908,8 +897,7 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
             dictBuilderDestroy(builder);
             return -1;
         }
-        if (seg.encoding < TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-            seg.encoding > TENZZA_VNATIVE_SEG_DICT_FSST ||
+        if (!tenzza::common::storage_views::IsValidSegKind(seg.encoding) ||
             seg.valid_kind > TENZZA_VALID_BITMASK) {
             dictBuilderDestroy(builder);
             return -1;
@@ -921,9 +909,10 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
                 return -1;
             }
         }
-        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT ||
-            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable <= 1u)) {
-            const bool isDictFsst = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 1u);
+        if (tenzza::common::storage_views::IsLocalDictSeg(seg.encoding) ||
+            (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable <= 1u)) {
+            const bool isDictFsst =
+                (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable == 1u);
             if (seg.bit_width > 32u || seg.num_entries == 0u || seg.idx_count != seg.num_entries || !seg.idx_ptr) {
                 dictBuilderDestroy(builder);
                 return -1;
@@ -947,7 +936,7 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
             }
             for (uint32_t r = 0u; r < seg.row_count; ++r) {
                 const uint32_t absRow = uint32_t(seg.row_start + r);
-                const uint32_t code = unpackBitpacked32(seg.packed_ptr, seg.bit_width, r);
+                const uint32_t code = unpackSegCode(seg, r);
                 if (!segRowValid(seg, r) || code == 0u || code >= seg.num_entries) {
                     b->markNullLocked(absRow);
                 } else if (code == seg.empty_code) {
@@ -964,14 +953,15 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
                             dictBuilderDestroy(builder);
                             return -1;
                         }
-                        const uint8_t *rawPtr = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
-                                                    ? (seg.bytes_ptr + prevOff)
-                                                    : (seg.bytes_ptr + (seg.bytes_len - endOff));
+                        const uint8_t *rawPtr =
+                            tenzza::common::storage_views::IsDictFsstSeg(seg.encoding)
+                                ? (seg.bytes_ptr + prevOff)
+                                : (seg.bytes_ptr + (seg.bytes_len - endOff));
                         b->pushRowLocked(absRow, rawPtr, len);
                     }
                 }
             }
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+        } else if (tenzza::common::storage_views::IsFsstFlatSeg(seg.encoding)) {
             if (seg.bit_width > 32u) { dictBuilderDestroy(builder); return -1; }
             if (seg.has_symtable && (!seg.fsst_sym_table || !seg.fsst_sym_len)) {
                 dictBuilderDestroy(builder);
@@ -981,7 +971,7 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
             for (uint32_t r = 0u; r < seg.row_count; ++r) {
                 const uint32_t absRow = uint32_t(seg.row_start + r);
                 const bool ok = segRowValid(seg, r);
-                const uint32_t clen = seg.has_symtable ? unpackBitpacked32(seg.packed_ptr, seg.bit_width, r) : 0u;
+                const uint32_t clen = seg.has_symtable ? unpackSegCode(seg, r) : 0u;
                 curBack += clen;
                 if (!ok) {
                     b->markNullLocked(absRow);
@@ -995,7 +985,8 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
                     if (!tmpDec.empty()) b->pushRowLocked(absRow, tmpDec.data(), uint32_t(tmpDec.size()));
                 }
             }
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 2u) {
+        } else if (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) &&
+                   seg.has_symtable == 2u) {
             if (!seg.idx_ptr || seg.idx_count != seg.row_count + 1u) {
                 dictBuilderDestroy(builder);
                 return -1;
@@ -1015,7 +1006,7 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
                     if (!tmpDec.empty()) b->pushRowLocked(absRow, tmpDec.data(), uint32_t(tmpDec.size()));
                 }
             }
-        } else if (seg.encoding == TENZZA_VNATIVE_SEG_UNCOMPRESSED_INBLOCK) {
+        } else if (tenzza::common::storage_views::IsUncompInblockSeg(seg.encoding)) {
             if (seg.idx_count != seg.row_count || (seg.row_count > 0u && !seg.idx_ptr)) {
                 dictBuilderDestroy(builder);
                 return -1;
@@ -1035,7 +1026,7 @@ int uploadVarcharNativeFallback(TenzzaColKey key, const TenzzaVarcharNativeSegIn
                 }
             }
         } else {
-            // TENZZA_VNATIVE_SEG_FALLBACK_FLAT
+            // Fallback flat segment
             if (seg.idx_count != seg.row_count + 1u || !seg.idx_ptr) {
                 dictBuilderDestroy(builder);
                 return -1;

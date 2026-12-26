@@ -105,10 +105,12 @@ inline ulong afToOrderKey64(uint dtype, ulong raw) {
     if (dtype <= 3u) return raw ^ 0x8000000000000000ul;
     if (dtype == 8u) {
         uint bits = uint(raw);
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return 0xFFFFFFFFul;
         uint k = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
         return ulong(k);
     }
     if (dtype == 9u) {
+        if ((raw & 0x7FFFFFFFFFFFFFFFul) > 0x7FF0000000000000ul) return 0xFFFFFFFFFFFFFFFFul;
         return (raw & 0x8000000000000000ul) ? ~raw : (raw ^ 0x8000000000000000ul);
     }
     return raw;
@@ -118,10 +120,12 @@ inline ulong afFromOrderKey64(uint dtype, ulong key) {
     if (dtype <= 3u) return key ^ 0x8000000000000000ul;
     if (dtype == 8u) {
         uint k = uint(key);
+        if (k == 0xFFFFFFFFu) return 0x7FC00000ul;
         uint bits = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
         return ulong(bits);
     }
     if (dtype == 9u) {
+        if (key == 0xFFFFFFFFFFFFFFFFul) return 0x7FF8000000000000ul;
         return (key & 0x8000000000000000ul) ? (key ^ 0x8000000000000000ul) : ~key;
     }
     return key;

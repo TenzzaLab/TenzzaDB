@@ -3,10 +3,10 @@
 #include <memory>
 #include "tenzza_primitives_api.h"
 #include "tenzza_string_api.h"
-#include "../string/string_unicode_case_lut.hpp"
-#if __has_include("string/regex_nfa.hpp")
-#include "string/regex_nfa.hpp"
-#endif
+#include "common/text_and_format/unicode_case_strip_lut.hpp"
+#include "common/text_and_format/regex_nfa_ir.hpp"
+#include "common/text_and_format/float_format.hpp"
+#include "string/string_typed_format.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -15,7 +15,8 @@
 
 namespace m8 {
 int32_t evalDynamicStringOp(const TenzzaColumnView *inputs, uint32_t numInputs, uint8_t mode,
-                            uint8_t sepIsNull, TenzzaColumnView *dstOut, int32_t device);
+                            const char *sep, uint32_t sepLen, uint8_t sepIsNull,
+                            TenzzaColumnView *dstOut, int32_t device);
 int32_t evalReverseFlatOp(const TenzzaColumnView *src, TenzzaColumnView *dst, int32_t device);
 } // namespace m8
 
@@ -103,7 +104,7 @@ template<bool Upper> const U32 *caseMap() {
             if (!storage.make(0x110000 * sizeof(U32))) return;
             auto entries = static_cast<U32 *>(storage.ptr);
             for (U32 code = 0; code < 0x110000; ++code)
-                entries[code] = tenzza::string::utf8_case::LookupUnicodeCase<Upper>(code);
+                entries[code] = tenzza::common::text::utf8_case::LookupUnicodeCase<Upper>(code);
         }
     };
     static const Map map;
@@ -639,11 +640,98 @@ extern "C" int32_t tenzza_string_cast_int_to_varchar(const Column *src, Column *
     return castIntToVarchar(src, dst, false, device);
 }
 
+namespace {
+bool materializeAnyVarchar(const Column *src, Column &out, std::vector<std::shared_ptr<const void>> &pins,
+                           std::vector<std::unique_ptr<Buffer>> &bufs, int device);
+
+int castTypedToVarchar(const Column *src, const TenzzaTextFormat &fmt, Column *dst, int32_t device) {
+    if (device || !src || !dst || src->row_count >= INT32_MAX) return invalid;
+    Column source = *src;
+    std::shared_ptr<void> fixedPin;
+    std::vector<std::shared_ptr<const void>> strPins;
+    std::vector<std::unique_ptr<Buffer>> strBufs;
+    if (source.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF && !source.d_indexed_row_ids) {
+        fixedPin = m8::pinFixed(source);
+        if (!fixedPin) return invalid;
+    } else if (fmt.domain == TENZZA_TEXT_BLOB && source.storage_kind != TENZZA_STORAGE_FLAT &&
+               !source.d_indexed_row_ids) {
+        if (!materializeAnyVarchar(src, source, strPins, strBufs, device)) return invalid;
+    }
+    if (source.storage_kind != TENZZA_STORAGE_FLAT || dst->storage_kind != TENZZA_STORAGE_FLAT ||
+        dst->dtype != TENZZA_DTYPE_VARCHAR ||
+        !tenzza::string::text::ValidFormat(fmt, source.dtype) || !dst->d_offs) {
+        return invalid;
+    }
+    if (dst->d_data || dst->byte_count ||
+        (dst->d_valid_bits && dst->d_valid_bits != src->d_valid_bits)) {
+        return invalid;
+    }
+    const U64 rows = source.row_count;
+    if (rows) {
+        if (fmt.domain == TENZZA_TEXT_BLOB) {
+            if (!source.d_offs || (source.byte_count && !source.d_data)) return invalid;
+        } else if (!source.d_data) {
+            return invalid;
+        }
+        if (source.has_nulls && !source.d_valid_bits) return invalid;
+    }
+    if (!rows) {
+        dst->d_offs[0] = 0u;
+        dst->row_count = 0u;
+        dst->byte_count = 0u;
+        dst->has_nulls = 0u;
+        return 0;
+    }
+    if (m8::hasPendingWork() && !m8::flush()) return launch;
+    if (!source.has_nulls) source.d_valid_bits = nullptr;
+
+    U64 totalBytes = 0ull;
+    dst->d_offs[0] = 0u;
+    for (U64 r = 0u; r < rows; ++r) {
+        U32 outLen = 0u;
+        const bool ok = !source.d_valid_bits ||
+                        (((source.d_valid_bits[r >> 6u] >> (r & 63u)) & 1ull) != 0ull);
+        if (ok) {
+            const U64 n = tenzza::string::text::FormatRow(source, fmt, r, nullptr);
+            if (n > 0xF0000000ull || totalBytes > 0xF0000000ull - n) {
+                dst->byte_count = (n > 0xF0000000ull) ? n : (totalBytes + n);
+                return small;
+            }
+            outLen = static_cast<U32>(n);
+            totalBytes += n;
+        }
+        if (dst->d_lens) dst->d_lens[r] = outLen;
+        dst->d_offs[r + 1u] = static_cast<U32>(totalBytes);
+    }
+
+    Buffer ownedData;
+    if (totalBytes > 0ull) {
+        if (!ownedData.make(totalBytes)) return allocation;
+        auto *outBytes = static_cast<uint8_t *>(ownedData.ptr);
+        for (U64 r = 0u; r < rows; ++r) {
+            const bool ok = !source.d_valid_bits ||
+                            (((source.d_valid_bits[r >> 6u] >> (r & 63u)) & 1ull) != 0ull);
+            if (ok) {
+                (void)tenzza::string::text::FormatRow(source, fmt, r, outBytes + dst->d_offs[r]);
+            }
+        }
+    }
+    dst->has_nulls = source.has_nulls ? 1u : 0u;
+    dst->d_valid_bits = source.d_valid_bits;
+    dst->d_data = totalBytes > 0ull ? ownedData.take<void>() : nullptr;
+    dst->row_count = rows;
+    dst->byte_count = totalBytes;
+    return 0;
+}
+}
+
 extern "C" int32_t tenzza_string_cast_typed_to_varchar(const Column *src, const TenzzaTextFormat *format,
         Column *dst, int32_t device) {
     if (!format || format->reserved) return invalid;
-    if (format->domain != TENZZA_TEXT_INT_OR_BOOL) return unsupported;
-    return castIntToVarchar(src, dst, true, device);
+    if (format->domain == TENZZA_TEXT_INT_OR_BOOL) {
+        return castIntToVarchar(src, dst, true, device);
+    }
+    return castTypedToVarchar(src, *format, dst, device);
 }
 
 namespace {
@@ -822,8 +910,8 @@ int combine(const Column *values, U32 count, const Column *conds, const Column *
 extern "C" int32_t tenzza_string_concat(const Column *inputs, U32 count, uint8_t mode,
         const char *sep, U32 length, uint8_t nullSep, Column *dst, int32_t device) {
     if (!inputs || !count) return invalid;
-    if (mode >= TENZZA_STR_DYN_CONTAINS_2COL && mode <= TENZZA_STR_DYN_REPEAT) {
-        return m8::evalDynamicStringOp(inputs, count, mode, nullSep, dst, device);
+    if (mode >= TENZZA_STR_DYN_CONTAINS_2COL && mode <= TENZZA_STR_DYN_CAST_EXT) {
+        return m8::evalDynamicStringOp(inputs, count, mode, sep, length, nullSep, dst, device);
     }
     if (mode > 2 || count > 256) return unsupported;
     U64 rows = 0;
@@ -1145,8 +1233,7 @@ Spec regexSpec(uint8_t mode, const char *pattern, U32 length, const char *option
     return spec;
 }
 
-#if __has_include("string/regex_nfa.hpp")
-using namespace tenzza::string::nfa;
+using namespace tenzza::common::text::nfa;
 static_assert(offsetof(NfaProgramDev, insts) == 60 && offsetof(NfaProgramDev, classes) == 3136);
 static_assert(sizeof(NfaRewriteDev) == 1044);
 bool parseAnchoredDelimCapture(const Spec &spec, Capture &out) {
@@ -1438,9 +1525,6 @@ int regexOp(const Column *src, const Spec *spec, Column *dst, int device, U64 of
         return true;
     });
 }
-#else
-int regexOp(const Column *, const Spec *, Column *, int, U64, U64) { return unsupported; }
-#endif
 }
 
 extern "C" int32_t tenzza_string_regex_nfa_validate(const char *pattern, U32 length, const char *rewrite,

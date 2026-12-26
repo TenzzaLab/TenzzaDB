@@ -235,7 +235,8 @@ bool mapAggOp(int op, int inDt, int outDt, U32 &zmOp, U32 &checked) {
             return true;
         case TENZZA_AGG_OP_MIN:
         case TENZZA_AGG_OP_MAX:
-            if (inDt == TENZZA_DTYPE_VARCHAR || inDt == TENZZA_DTYPE_I128 || outDt != inDt) return false;
+            if (inDt == TENZZA_DTYPE_VARCHAR || inDt == TENZZA_DTYPE_I128 ||
+                inDt == TENZZA_DTYPE_F32 || inDt == TENZZA_DTYPE_F64 || outDt != inDt) return false;
             zmOp = (op == TENZZA_AGG_OP_MIN) ? 5u : 6u;
             return true;
         default:

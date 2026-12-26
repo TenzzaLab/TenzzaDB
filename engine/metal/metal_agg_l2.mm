@@ -212,7 +212,8 @@ bool mapL2StdAgg(const TenzzaAggSpec &spec, const Column *cols, U32 numCols, U64
         if (spec.value_col_idx >= numCols) return false;
         const Column &src = cols[spec.value_col_idx];
         if (src.storage_kind != TENZZA_STORAGE_FLAT || src.d_indexed_row_ids) return false;
-        if (!isFixedScalar(src.dtype) || dst.dtype != src.dtype) return false;
+        if (!isFixedScalar(src.dtype) || dst.dtype != src.dtype ||
+            src.dtype == TENZZA_DTYPE_F32 || src.dtype == TENZZA_DTYPE_F64) return false;
         if (accWords & 1u) ++accWords;
         ad.op = (spec.agg_op == TENZZA_AGG_OP_MIN) ? 4u : 5u;
         ad.inDtype = U32(src.dtype);

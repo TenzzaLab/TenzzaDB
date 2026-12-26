@@ -431,7 +431,8 @@ kernel void str_flat(device const uchar *data [[buffer(0)]], device const uint *
                 ++pos;
             } else {
                 uint code = strDecode(text, size, pos);
-                written += strEncode(dst ? dst + written : nullptr, lut[code]);
+                uint mapped = (code < 65536u) ? lut[code] : code;
+                written += strEncode(dst ? dst + written : nullptr, mapped);
             }
         }
     } else {
@@ -528,7 +529,7 @@ inline bool strAnchor(uint op, device const uchar *text, uint size, uint pos) {
 inline bool strAccept(device const StrProgram &prog, StrInst inst, uint code, device const uint *lut) {
     if (inst.op == 1 || inst.op == 3) return inst.arg == code;
     if (inst.op == 2) return code < 128 && strFold(code) == inst.arg;
-    if (inst.op == 4) return code == inst.arg || lut[code] == inst.arg;
+    if (inst.op == 4) return code == inst.arg || (code < 65536u && lut[code] == inst.arg);
     if (inst.op == 5) return code != 10;
     if (inst.op == 6) return true;
     StrClass setBits = prog.sets[inst.arg];

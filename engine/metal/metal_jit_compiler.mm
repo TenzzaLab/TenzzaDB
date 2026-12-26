@@ -254,7 +254,8 @@ bool canJitProgram(const TenzzaExprProgramDesc &prog, const int *colTypes, U32 n
                 regTypes[ins.src0_reg] < 0 || regTypes[ins.src1_reg] < 0) return false;
             const int t0 = regTypes[ins.src0_reg];
             const int t1 = regTypes[ins.src1_reg];
-            if (t0 == TENZZA_DTYPE_F64 || t1 == TENZZA_DTYPE_F64) needsSoftF64 = true;
+            if (t0 == TENZZA_DTYPE_F64 || t1 == TENZZA_DTYPE_F64 ||
+                t0 == TENZZA_DTYPE_F32 || t1 == TENZZA_DTYPE_F32) needsSoftF64 = true;
             // Native 64-bit mul + mulhi handles exact overflow checking for MULTIPLY & DECIMAL_MULTIPLY without soft_i128.
             if ((op == TENZZA_EOP_DECIMAL_ADD || op == TENZZA_EOP_DECIMAL_SUBTRACT ||
                  op == TENZZA_EOP_DECIMAL_MULTIPLY) && ins.aux_u8 > 18u) {
@@ -704,8 +705,8 @@ void emitProgramMslImpl(std::ostringstream &os,
                 os << "int _c = f64_cmp_total_order(SoftF64{" << R(s0) << "}, SoftF64{0ul}); "
                    << dr << " = ulong(long((_c > 0) - (_c < 0)));";
             } else if (st == TENZZA_DTYPE_F32) {
-                os << "float _f = as_type<float>(uint(" << R(s0) << ")); "
-                   << dr << " = ulong(long((_f > 0.0f) - (_f < 0.0f)));";
+                os << "int _c = f64_cmp_total_order(f64_from_f32(as_type<float>(uint(" << R(s0) << "))), SoftF64{0ul}); "
+                   << dr << " = ulong(long((_c > 0) - (_c < 0)));";
             } else if (st == TENZZA_DTYPE_U64) {
                 os << dr << " = ulong(" << R(s0) << " != 0ul);";
             } else {
@@ -784,7 +785,7 @@ void emitProgramMslImpl(std::ostringstream &os,
             const bool cmpU64 = (!cmpF64 && !cmpF32 && (t0 == TENZZA_DTYPE_U64 || t1 == TENZZA_DTYPE_U64));
             auto emitCmpExpr = [&]() -> std::string {
                 if (cmpF64) return "f64_cmp_total_order(" + toF64(s0, t0) + ", " + toF64(s1, t1) + ")";
-                if (cmpF32) return "((" + toF32(s0, t0) + " > " + toF32(s1, t1) + ") - (" + toF32(s0, t0) + " < " + toF32(s1, t1) + "))";
+                if (cmpF32) return "f64_cmp_total_order(f64_from_f32(" + toF32(s0, t0) + "), f64_from_f32(" + toF32(s1, t1) + "))";
                 if (cmpU64) return "((" + R(s0) + " > " + R(s1) + ") - (" + R(s0) + " < " + R(s1) + "))";
                 return "((long(" + R(s0) + ") > long(" + R(s1) + ")) - (long(" + R(s0) + ") < long(" + R(s1) + ")))";
             };

@@ -6,6 +6,7 @@
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_tzdb_codec.hpp"
+#include "common/storage_views/vn_dict_view.hpp"
 #include "tenzza_primitives_api.h"
 #include "tenzza_storage_api.h"
 #include "tenzza_string_api.h"
@@ -260,7 +261,7 @@ int uploadNativeDictSegments(TenzzaColKey key, const TenzzaVarcharNativeSegInput
             return -1;
         }
         const bool isDictFsst =
-            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 1u);
+            (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable == 1u);
         if (isDictFsst && seg.bytes_len > 0u && (!seg.fsst_sym_table || !seg.fsst_sym_len)) {
             return -1;
         }
@@ -293,9 +294,10 @@ int uploadNativeDictSegments(TenzzaColKey key, const TenzzaVarcharNativeSegInput
                 uint32_t slen = 0u;
                 if (rawLen > 0u) {
                     if (!seg.bytes_ptr || endOff > seg.bytes_len) return -1;
-                    const uint8_t *rawPtr = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
-                                                ? (seg.bytes_ptr + prevOff)
-                                                : (seg.bytes_ptr + (seg.bytes_len - endOff));
+                    const uint8_t *rawPtr =
+                        tenzza::common::storage_views::IsDictFsstSeg(seg.encoding)
+                            ? (seg.bytes_ptr + prevOff)
+                            : (seg.bytes_ptr + (seg.bytes_len - endOff));
                     if (isDictFsst) {
                         decodeFsstHost(rawPtr, rawLen,
                                        seg.fsst_sym_table, seg.fsst_sym_len, tmpDec);
@@ -474,7 +476,7 @@ int uploadNativeDictSegments(TenzzaColKey key, const TenzzaVarcharNativeSegInput
     for (uint32_t s = 0u; s < numSegs; ++s) {
         const auto &seg = segs[s];
         const bool isDictFsst =
-            (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 1u);
+            (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable == 1u);
         segDictBase[s] = uint32_t(ldOffs.size());
 
         // Entry 0 per segment is reserved for NULL
@@ -491,9 +493,10 @@ int uploadNativeDictSegments(TenzzaColKey key, const TenzzaVarcharNativeSegInput
                 appendLdEntry(nullptr, 0u);
             } else {
                 if (!seg.bytes_ptr || endOff > seg.bytes_len) return -1;
-                const uint8_t *rawPtr = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST)
-                                            ? (seg.bytes_ptr + prevOff)
-                                            : (seg.bytes_ptr + (seg.bytes_len - endOff));
+                const uint8_t *rawPtr =
+                    tenzza::common::storage_views::IsDictFsstSeg(seg.encoding)
+                        ? (seg.bytes_ptr + prevOff)
+                        : (seg.bytes_ptr + (seg.bytes_len - endOff));
                 if (isDictFsst) {
                     decodeFsstHost(rawPtr, rawLen,
                                    seg.fsst_sym_table, seg.fsst_sym_len, tmpDec);
@@ -577,7 +580,8 @@ int uploadNativeFsstSegments(TenzzaColKey key, const TenzzaVarcharNativeSegInput
     for (uint32_t s = 0u; s < numSegs; ++s) {
         const auto &seg = segs[s];
         if (seg.row_start + uint64_t(seg.row_count) > totalRows) return -1;
-        const bool isForward = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 2u);
+        const bool isForward =
+            (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable == 2u);
         if (isForward) {
             if (!seg.idx_ptr || seg.idx_count != seg.row_count + 1u) return -1;
             totIdx += size_t(seg.idx_count);
@@ -652,7 +656,8 @@ int uploadNativeFsstSegments(TenzzaColKey key, const TenzzaVarcharNativeSegInput
     uint32_t idxOff = 0u, symIdx = 0u;
     for (uint32_t s = 0u; s < numSegs; ++s) {
         const auto &seg = segs[s];
-        const bool isForward = (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 2u);
+        const bool isForward =
+            (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable == 2u);
         VnNativeFsstSegDesc d{};
         d.rowStart = seg.row_start;
         d.rowCount = seg.row_count;
@@ -1021,10 +1026,12 @@ int uploadVarcharNativeComp(TenzzaColKey key, const TenzzaVarcharNativeSegInput 
     bool allFsst = true;
     for (uint32_t s = 0u; s < numSegs; ++s) {
         const auto &seg = segs[s];
-        const bool isDictSeg = (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) ||
-                               (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable <= 1u);
-        const bool isFsstSeg = (seg.encoding == TENZZA_VNATIVE_SEG_FSST) ||
-                               (seg.encoding == TENZZA_VNATIVE_SEG_DICT_FSST && seg.has_symtable == 2u);
+        const bool isDictSeg =
+            tenzza::common::storage_views::IsLocalDictSeg(seg.encoding) ||
+            (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable <= 1u);
+        const bool isFsstSeg =
+            tenzza::common::storage_views::IsFsstFlatSeg(seg.encoding) ||
+            (tenzza::common::storage_views::IsDictFsstSeg(seg.encoding) && seg.has_symtable == 2u);
         if (!isDictSeg) allDict = false;
         if (!isFsstSeg) allFsst = false;
     }

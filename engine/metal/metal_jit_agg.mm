@@ -189,7 +189,7 @@ int jitEvalFusedAggGrouped(const TenzzaTableDesc &table,
         }
         if ((op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX) &&
             (aggInputType[a] == TENZZA_DTYPE_I64 || aggInputType[a] == TENZZA_DTYPE_U64 ||
-             aggInputType[a] == TENZZA_DTYPE_F64)) {
+             aggInputType[a] == TENZZA_DTYPE_F32 || aggInputType[a] == TENZZA_DTYPE_F64)) {
             return 1;
         }
         accOff[a] = accWordsPerSlot;
@@ -639,7 +639,7 @@ int jitEvalFusedAggGrouped(const TenzzaTableDesc &table,
             if (inDt <= TENZZA_DTYPE_I32) {
                 src << "        uint ok32 = actA ? (uint(int(av" << a << ")) ^ 0x80000000u) : " << (isMin ? "0xFFFFFFFFu" : "0u") << ";\n";
             } else if (inDt == TENZZA_DTYPE_F32) {
-                src << "        uint fb = uint(av" << a << "); uint ord = (fb & 0x80000000u) ? ~fb : (fb ^ 0x80000000u);\n"
+                src << "        uint fb = uint(av" << a << "); uint ord = ((fb & 0x7FFFFFFFu) > 0x7F800000u) ? 0xFFFFFFFFu : ((fb & 0x80000000u) ? ~fb : (fb ^ 0x80000000u));\n"
                     << "        uint ok32 = actA ? ord : " << (isMin ? "0xFFFFFFFFu" : "0u") << ";\n";
             } else {
                 src << "        uint ok32 = actA ? uint(av" << a << ") : " << (isMin ? "0xFFFFFFFFu" : "0u") << ";\n";
@@ -718,7 +718,7 @@ int jitEvalFusedAggGrouped(const TenzzaTableDesc &table,
             if (inDt <= TENZZA_DTYPE_I32) {
                 src << "        uint ok32 = uint(int(av" << a << ")) ^ 0x80000000u;\n";
             } else if (inDt == TENZZA_DTYPE_F32) {
-                src << "        uint fb = uint(av" << a << "); uint ok32 = (fb & 0x80000000u) ? ~fb : (fb ^ 0x80000000u);\n";
+                src << "        uint fb = uint(av" << a << "); uint ok32 = ((fb & 0x7FFFFFFFu) > 0x7F800000u) ? 0xFFFFFFFFu : ((fb & 0x80000000u) ? ~fb : (fb ^ 0x80000000u));\n";
             } else {
                 src << "        uint ok32 = uint(av" << a << ");\n";
             }
@@ -1037,7 +1037,8 @@ int jitEvalFusedAggGrouped(const TenzzaTableDesc &table,
                     if (inDt <= TENZZA_DTYPE_I32) {
                         raw = U64(I64(int32_t(ok32 ^ 0x80000000u)));
                     } else if (inDt == TENZZA_DTYPE_F32) {
-                        U32 fb = (ok32 & 0x80000000u) ? (ok32 ^ 0x80000000u) : ~ok32;
+                        U32 fb = (ok32 == 0xFFFFFFFFu) ? 0x7FC00000u
+                               : ((ok32 & 0x80000000u) ? (ok32 ^ 0x80000000u) : ~ok32);
                         raw = U64(fb);
                     } else {
                         raw = U64(ok32);

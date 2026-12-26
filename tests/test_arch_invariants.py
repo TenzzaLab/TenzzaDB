@@ -485,13 +485,8 @@ _VNATIVE_ENCODER_ONLY_FILES = frozenset(
         "engine/storage/varchar_localdict_fsst.hpp",
     }
 )
-# Metal backend files pending Metal VNativeDictView migration (strictly locked to 2 files).
-_VNATIVE_METAL_BACKEND_ALLOWLIST = frozenset(
-    {
-        "engine/metal/metal_varchar_native.mm",
-        "engine/metal/metal_varchar_store.mm",
-    }
-)
+# Metal backend VNativeDictView migration complete (strictly locked to 0 files).
+_VNATIVE_METAL_BACKEND_ALLOWLIST: frozenset[str] = frozenset()
 # Tightly closed SC-04 allowlist for VarcharNativeReadLocalDictEntry:
 # ONLY single-source definition, thin tenzza::tl:: delegating shim, and TZDB uploader.
 _VNATIVE_LOCAL_DICT_READER_ALLOWLIST = frozenset(

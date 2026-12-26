@@ -4,6 +4,7 @@
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
+#include "common/text_and_format/unicode_grapheme_lut.hpp"
 #include "tenzza_primitives_api.h"
 #include "tenzza_string_api.h"
 #include <algorithm>
@@ -12,6 +13,15 @@
 #include <limits>
 #include <memory>
 #include <vector>
+
+namespace tenzza::m8 {
+int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInputs, uint8_t mode,
+                                const char *sep, uint32_t sepLen, uint8_t sepIsNull,
+                                TenzzaColumnView *dstOut, int32_t device);
+int32_t evalDynamicStringFmtTempOp(const TenzzaColumnView *inputs, uint32_t numInputs, uint8_t mode,
+                                   const char *sep, uint32_t sepLen, uint8_t sepIsNull,
+                                   TenzzaColumnView *dstOut, int32_t device);
+} // namespace tenzza::m8
 
 namespace m8 {
 namespace {
@@ -275,105 +285,131 @@ inline void computeLeftRightSpan(const uint8_t *p, uint32_t len, int64_t pos, bo
     computeSubstringSpan(p, len, ncp - take + 1ll, take, true, relOff, outLen, rangeErr);
 }
 
-inline uint32_t decodeUtf8Cp(const uint8_t *p, uint32_t i, uint32_t len, uint32_t &cpLen) {
-    uint8_t b0 = p[i];
-    if (b0 < 0x80u) { cpLen = 1u; return b0; }
-    if ((b0 & 0xE0u) == 0xC0u && i + 1u < len && (p[i + 1u] & 0xC0u) == 0x80u) {
-        cpLen = 2u; return ((uint32_t(b0 & 0x1Fu)) << 6u) | uint32_t(p[i + 1u] & 0x3Fu);
-    }
-    if ((b0 & 0xF0u) == 0xE0u && i + 2u < len && (p[i + 1u] & 0xC0u) == 0x80u &&
-        (p[i + 2u] & 0xC0u) == 0x80u) {
-        cpLen = 3u;
-        return ((uint32_t(b0 & 0x0Fu)) << 12u) | ((uint32_t(p[i + 1u] & 0x3Fu)) << 6u) |
-               uint32_t(p[i + 2u] & 0x3Fu);
-    }
-    if ((b0 & 0xF8u) == 0xF0u && i + 3u < len && (p[i + 1u] & 0xC0u) == 0x80u &&
-        (p[i + 2u] & 0xC0u) == 0x80u && (p[i + 3u] & 0xC0u) == 0x80u) {
-        cpLen = 4u;
-        return ((uint32_t(b0 & 0x07u)) << 18u) | ((uint32_t(p[i + 1u] & 0x3Fu)) << 12u) |
-               ((uint32_t(p[i + 2u] & 0x3Fu)) << 6u) | uint32_t(p[i + 3u] & 0x3Fu);
-    }
-    cpLen = 1u; return b0;
-}
-
-inline bool isSafeReverseUtf8Cp(uint32_t cp) {
-    if (cp >= 0x0020u && cp <= 0x007Eu) return true;
-    if (cp >= 0x00A0u && cp <= 0x036Fu && cp != 0x00ADu) return true;
-    if (cp >= 0x0370u && cp <= 0x052Fu && !(cp >= 0x0483u && cp <= 0x0489u)) return true;
-    if (cp >= 0x2010u && cp <= 0x2027u) return true;
-    if (cp >= 0x2030u && cp <= 0x205Eu) return true;
-    if (cp >= 0x2100u && cp <= 0x2BFFu) return true;
-    if (cp >= 0x3000u && cp <= 0x3029u) return true;
-    if (cp >= 0x3030u && cp <= 0x3098u) return true;
-    if (cp >= 0x309Bu && cp <= 0x30FFu) return true;
-    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;
-    if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;
-    if (cp >= 0x1F600u && cp <= 0x1F64Fu) return true;
-    if (cp >= 0x1F680u && cp <= 0x1F6FFu) return true;
-    if (cp >= 0x1F900u && cp <= 0x1F9FFu) return true;
-    return false;
-}
-
-inline bool isReverseUtf8Supported(const uint8_t *src, uint32_t len) {
-    uint32_t i = 0u;
-    while (i < len && src[i] < 0x80u) ++i;
-    if (i == len) return true;
-    for (uint32_t j = 0u; j < i; ++j) {
-        if (!isSafeReverseUtf8Cp(src[j])) return false;
-    }
-    while (i < len) {
-        uint8_t b0 = src[i];
-        uint32_t cp = 0u, cpLen = 1u;
-        if (b0 < 0x80u) {
-            cp = b0;
-        } else if ((b0 & 0xE0u) == 0xC0u) {
-            if (i + 1u >= len || (src[i + 1u] & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t(b0 & 0x1Fu)) << 6u) | uint32_t(src[i + 1u] & 0x3Fu);
-            if (cp < 0x80u) return false;
-            cpLen = 2u;
-        } else if ((b0 & 0xF0u) == 0xE0u) {
-            if (i + 2u >= len || (src[i + 1u] & 0xC0u) != 0x80u || (src[i + 2u] & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t(b0 & 0x0Fu)) << 12u) | ((uint32_t(src[i + 1u] & 0x3Fu)) << 6u) |
-                 uint32_t(src[i + 2u] & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-            cpLen = 3u;
-        } else if ((b0 & 0xF8u) == 0xF0u) {
-            if (i + 3u >= len || (src[i + 1u] & 0xC0u) != 0x80u ||
-                (src[i + 2u] & 0xC0u) != 0x80u || (src[i + 3u] & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t(b0 & 0x07u)) << 18u) | ((uint32_t(src[i + 1u] & 0x3Fu)) << 12u) |
-                 ((uint32_t(src[i + 2u] & 0x3Fu)) << 6u) | uint32_t(src[i + 3u] & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
-            cpLen = 4u;
-        } else {
-            return false;
+inline int32_t decodeUtf8GraphemeCp(const uint8_t *p, uint32_t pos, uint32_t len, uint32_t &szOut) {
+    const uint8_t u0 = p[pos];
+    if (u0 <= 0x7Fu) { szOut = 1u; return int32_t(u0); }
+    if (u0 >= 0xC2u && u0 <= 0xDFu) {
+        if (pos + 2u <= len && (p[pos + 1u] & 0xC0u) == 0x80u) {
+            szOut = 2u;
+            return (int32_t(u0 - 0xC0u) << 6) | int32_t(p[pos + 1u] - 0x80u);
         }
-        if (!isSafeReverseUtf8Cp(cp)) return false;
-        i += cpLen;
+        szOut = 1u; return -1;
     }
-    return true;
+    if (u0 >= 0xE0u && u0 <= 0xEFu) {
+        if (pos + 3u <= len) {
+            const uint8_t u1 = p[pos + 1u], u2 = p[pos + 2u];
+            if ((u1 & 0xC0u) == 0x80u && (u2 & 0xC0u) == 0x80u &&
+                !(u0 == 0xE0u && u1 < 0xA0u) && !(u0 == 0xEDu && (u1 & 0xA0u) == 0xA0u)) {
+                szOut = 3u;
+                return (int32_t(u0 - 0xE0u) << 12) | (int32_t(u1 - 0x80u) << 6) | int32_t(u2 - 0x80u);
+            }
+        }
+        szOut = 1u; return -1;
+    }
+    if (u0 >= 0xF0u && u0 <= 0xF4u) {
+        if (pos + 4u <= len) {
+            const uint8_t u1 = p[pos + 1u], u2 = p[pos + 2u], u3 = p[pos + 3u];
+            if ((u1 & 0xC0u) == 0x80u && (u2 & 0xC0u) == 0x80u && (u3 & 0xC0u) == 0x80u &&
+                !(u0 == 0xF0u && u1 < 0x90u) && !(u0 == 0xF4u && u1 > 0x8Fu)) {
+                szOut = 4u;
+                return (int32_t(u0 - 0xF0u) << 18) | (int32_t(u1 - 0x80u) << 12) |
+                       (int32_t(u2 - 0x80u) << 6) | int32_t(u3 - 0x80u);
+            }
+        }
+        szOut = 1u; return -1;
+    }
+    szOut = 1u; return -1;
+}
+
+inline bool graphemeBreakStateful(int32_t c1, int32_t c2, int32_t &state) {
+    using namespace tenzza::common::text::grapheme;
+    const uint8_t p1 = LookupGraphemeProps(c1);
+    const uint8_t p2 = LookupGraphemeProps(c2);
+    const uint8_t c1Bc = p1 & 0x1Fu, c2Bc = p2 & 0x1Fu;
+    const uint8_t c1Icb = (p1 >> 5u) & 0x3u, c2Icb = (p2 >> 5u) & 0x3u;
+    int32_t stateBc = state & 0xFF;
+    int32_t stateIcb = state >> 8;
+    if (stateIcb == 0) {
+        if (c1Icb == kIcbConsonant) {
+            if (c2Icb == kIcbLinker) stateIcb = 2;
+            else if (c2Icb == kIcbExtend) stateIcb = 1;
+        }
+    } else if (stateIcb == 1) {
+        if (c2Icb == kIcbLinker) stateIcb = 2;
+        else if (c2Icb != kIcbExtend) stateIcb = 0;
+    } else if (stateIcb == 2) {
+        if (c2Icb == kIcbConsonant) {
+            stateIcb = 0;
+            stateBc = kBcStart;
+            state = stateBc + (stateIcb << 8);
+            return false;
+        } else if (c2Icb != kIcbExtend && c2Icb != kIcbLinker) {
+            stateIcb = 0;
+        }
+    }
+    if (stateBc == kBcStart) stateBc = int32_t(c1Bc);
+    bool gbreak = false;
+    if (stateBc == kBcExtPict && c2Bc == kBcZwj) {
+        stateBc = kBcEZwg;
+    } else if (stateBc == kBcExtPict && c2Bc == kBcExtend) {
+        // stay in ExtPict across Extend
+    } else if (stateBc == kBcRegionalIndicator && c2Bc == kBcRegionalIndicator) {
+        stateBc = kBcOther;
+        state = stateBc + (stateIcb << 8);
+        return false;
+    } else {
+        if (c1Bc == kBcCr && c2Bc == kBcLf) gbreak = false;
+        else if (c1Bc == kBcControl || c1Bc == kBcCr || c1Bc == kBcLf ||
+                 c2Bc == kBcControl || c2Bc == kBcCr || c2Bc == kBcLf) gbreak = true;
+        else if ((c1Bc == kBcL && (c2Bc == kBcL || c2Bc == kBcV || c2Bc == kBcLv || c2Bc == kBcLvt)) ||
+                 ((c1Bc == kBcLv || c1Bc == kBcV) && (c2Bc == kBcV || c2Bc == kBcT)) ||
+                 ((c1Bc == kBcLvt || c1Bc == kBcT) && c2Bc == kBcT)) gbreak = false;
+        else if (c2Bc == kBcExtend || c2Bc == kBcZwj || c2Bc == kBcSpacingMark || c1Bc == kBcPrepend) gbreak = false;
+        else if (stateBc == kBcEZwg && c2Bc == kBcExtPict) gbreak = false;
+        else gbreak = true;
+        stateBc = gbreak ? kBcStart : int32_t(c2Bc);
+        if (gbreak) stateIcb = 0;
+    }
+    state = stateBc + (stateIcb << 8);
+    return gbreak;
+}
+
+inline uint32_t nextGraphemeCluster(const uint8_t *p, uint32_t len, uint32_t start) {
+    if (start >= len) return len;
+    uint32_t sz = 0u;
+    int32_t prev = decodeUtf8GraphemeCp(p, start, len, sz);
+    uint32_t pos = start + sz;
+    if (prev < 0) return pos;
+    int32_t state = 0;
+    while (pos < len) {
+        uint32_t nsz = 0u;
+        const int32_t next = decodeUtf8GraphemeCp(p, pos, len, nsz);
+        if (next < 0) break;
+        if (graphemeBreakStateful(prev, next, state)) break;
+        pos += nsz;
+        prev = next;
+    }
+    return pos;
 }
 
 inline void reverseUtf8(const uint8_t *src, uint32_t len, uint8_t *dst) {
     if (len == 0u) return;
     bool isAscii = true;
     for (uint32_t i = 0u; i < len; ++i) {
-        if (src[i] >= 0x80u) { isAscii = false; break; }
-        dst[len - 1u - i] = src[i];
+        if ((src[i] & 0x80u) != 0u) { isAscii = false; break; }
     }
-    if (isAscii) return;
-    uint32_t i = 0u;
-    while (i < len) {
-        uint32_t cpLen = 1u;
-        (void)decodeUtf8Cp(src, i, len, cpLen);
-        uint32_t end = i + cpLen;
-        while (end < len) {
-            uint32_t nlen = 1u;
-            uint32_t ncp = decodeUtf8Cp(src, end, len, nlen);
-            if (ncp >= 0x0300u && ncp <= 0x036Fu) { end += nlen; continue; }
-            break;
-        }
-        std::memcpy(dst + (len - end), src + i, end - i);
-        i = end;
+    if (isAscii) {
+        for (uint32_t i = 0u; i < len; ++i) dst[i] = src[len - 1u - i];
+        return;
+    }
+    uint32_t pos = 0u;
+    uint32_t writeEnd = len;
+    while (pos < len) {
+        const uint32_t nextPos = nextGraphemeCluster(src, len, pos);
+        const uint32_t clen = nextPos - pos;
+        writeEnd -= clen;
+        std::memcpy(dst + writeEnd, src + pos, clen);
+        pos = nextPos;
     }
 }
 
@@ -394,8 +430,19 @@ void resetOut(TenzzaColumnView *dst, int32_t dt) {
 } // namespace
 
 int32_t evalDynamicStringOp(const TenzzaColumnView *inputs, uint32_t numInputs, uint8_t mode,
-                            uint8_t sepIsNull, TenzzaColumnView *dstOut, int32_t device) {
+                            const char *sep, uint32_t sepLen, uint8_t sepIsNull,
+                            TenzzaColumnView *dstOut, int32_t device) {
     if (device || !dstOut) return TENZZA_STRING_ERR_INVALID_ARG;
+    if ((mode >= TENZZA_STR_DYN_MATH_UNARY_F64 && mode <= TENZZA_STR_DYN_TS_DIFF_INTERVAL) ||
+        mode == TENZZA_STR_DYN_STRPTIME || mode == TENZZA_STR_DYN_MATH_EXT ||
+        (mode >= TENZZA_STR_DYN_PRINTF_FMT && mode <= TENZZA_STR_DYN_CAST_EXT)) {
+        return tenzza::m8::evalDynamicStringFmtTempOp(
+            inputs, numInputs, mode, sep, sepLen, sepIsNull, dstOut, device);
+    }
+    if (mode >= TENZZA_STR_DYN_REVERSE_UNSUP_MASK && mode <= TENZZA_STR_DYN_SIMILARITY) {
+        return tenzza::m8::evalDynamicStringTextOp(
+            inputs, numInputs, mode, sep, sepLen, sepIsNull, dstOut, device);
+    }
     int32_t outDt = TENZZA_DTYPE_VARCHAR;
     if (mode == TENZZA_STR_DYN_CONTAINS_2COL || mode == TENZZA_STR_DYN_PREFIX_2COL ||
         mode == TENZZA_STR_DYN_SUFFIX_2COL) {
@@ -603,7 +650,6 @@ int32_t evalDynamicStringOp(const TenzzaColumnView *inputs, uint32_t numInputs, 
         }
         uint32_t outLen = 0u;
         if (mode == TENZZA_STR_DYN_REVERSE) {
-            if (!isReverseUtf8Supported(sp, slen)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
             outLen = slen;
         } else if (mode == TENZZA_STR_DYN_REPEAT) {
             if (slen == 0u || (!u1Hi && v1 <= 0ll)) {
@@ -676,7 +722,7 @@ int32_t evalDynamicStringOp(const TenzzaColumnView *inputs, uint32_t numInputs, 
 int32_t evalReverseFlatOp(const TenzzaColumnView *src, TenzzaColumnView *dst, int32_t device) {
     if (device || !src || !dst) return TENZZA_STRING_ERR_INVALID_ARG;
     TenzzaColumnView owned{};
-    int32_t rc = evalDynamicStringOp(src, 1u, TENZZA_STR_DYN_REVERSE, 0u, &owned, device);
+    int32_t rc = evalDynamicStringOp(src, 1u, TENZZA_STR_DYN_REVERSE, nullptr, 0u, 0u, &owned, device);
     if (rc != TENZZA_STRING_OK) return rc;
     const bool callerPreAlloc = (dst->d_offs != nullptr);
     if (!callerPreAlloc) {

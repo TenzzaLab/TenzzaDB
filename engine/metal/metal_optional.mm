@@ -5,10 +5,14 @@
 #include "tenzza_setop_api.h"
 #include "tenzza_string_api.h"
 #include "tenzza_agg_api.h"
-#include "runtime/duckdb_semantics.hpp"
+#include "common/semantics/duckdb_semantics.hpp"
+#include "common/semantics/tzdb_zone_table.hpp"
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -149,7 +153,7 @@ inline uint32_t formatTemporalRow(const SfProg &prog, bool isDate, int64_t raw, 
         std::memcpy(dst, s, n);
         return n;
     }
-    using namespace tenzza::runtime::semantics;
+    using namespace tenzza::common::semantics;
     const int64_t days = isDate ? int64_t(int32_t(raw)) : FloorDivI64(raw, kMicrosPerDay);
     const CivilDateYMD c = CivilFromDays(days);
     const int32_t dowSun0 = int32_t(FloorModI64(days + 4ll, 7ll));
@@ -794,10 +798,170 @@ int32_t tenzza_expr_eval_json(
     TenzzaColumnView *,
     int32_t) { return TENZZA_ERR_UNSUPPORTED; }
 int32_t tenzza_expr_eval_tzdb_zone(
-    const TenzzaColumnView *,
-    const TenzzaTzdbEvalSpec *,
-    TenzzaColumnView *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
+    const TenzzaColumnView *src_ts_col,
+    const TenzzaTzdbEvalSpec *spec,
+    TenzzaColumnView *dst_out,
+    int32_t device_id) {
+    if (!src_ts_col || !spec || !dst_out) return TENZZA_EXPR_ERR_INVALID_ARG;
+    try {
+        const uint64_t rows = src_ts_col->row_count;
+        const bool format = (spec->op_kind == TENZZA_TZ_STRFTIME);
+        if (src_ts_col->storage_kind != TENZZA_STORAGE_FLAT ||
+            dst_out->storage_kind != TENZZA_STORAGE_FLAT ||
+            src_ts_col->d_indexed_row_ids != nullptr ||
+            dst_out->d_indexed_row_ids != nullptr ||
+            src_ts_col->dtype != TENZZA_DTYPE_I64 ||
+            spec->op_kind < TENZZA_TZ_TO_LOCAL_TS ||
+            spec->op_kind > TENZZA_TZ_STRFTIME) {
+            return TENZZA_EXPR_ERR_UNSUPPORTED;
+        }
+        if ((spec->op_kind == TENZZA_TZ_DATE_TRUNC || spec->op_kind == TENZZA_TZ_EXTRACT) &&
+            (spec->date_part < TENZZA_TZ_PART_SECOND ||
+             spec->date_part >
+                 (spec->op_kind == TENZZA_TZ_DATE_TRUNC ? TENZZA_TZ_PART_YEAR
+                                                        : TENZZA_TZ_PART_DOY))) {
+            return TENZZA_EXPR_ERR_UNSUPPORTED;
+        }
+        if (device_id != 0 || !spec->h_tz_name || !spec->tz_name_len ||
+            (format && !spec->h_fmt_utf8) ||
+            dst_out->dtype != (format ? TENZZA_DTYPE_VARCHAR : TENZZA_DTYPE_I64) ||
+            (dst_out->row_count && dst_out->row_count != rows) ||
+            (rows && (!src_ts_col->d_data || (format ? !dst_out->d_offs : !dst_out->d_data) ||
+                      (src_ts_col->has_nulls &&
+                       (!src_ts_col->d_valid_bits || !dst_out->d_valid_bits))))) {
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        }
+        if (format) {
+            for (uint32_t i = 0u; i + 1u < spec->fmt_len; ++i) {
+                if (spec->h_fmt_utf8[i] == '%' &&
+                    (spec->h_fmt_utf8[i + 1u] == 'z' || spec->h_fmt_utf8[i + 1u] == 'Z')) {
+                    return TENZZA_EXPR_ERR_UNSUPPORTED;
+                }
+            }
+        }
+        if (rows >= SIZE_MAX / sizeof(int64_t)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+
+        struct CachedHostZone {
+            std::vector<tenzza::common::tzdb::Transition> owned;
+            const tenzza::common::tzdb::Transition *entries = nullptr;
+            uint32_t count = 0u;
+            int32_t initial = 0;
+            tenzza::common::tzdb::PosixTz posix{};
+            uint8_t proleptic = 0u;
+        };
+        static std::mutex g_tz_cache_mu;
+        static std::unordered_map<std::string, std::unique_ptr<CachedHostZone>> g_tz_cache;
+
+        tenzza::common::tzdb::ZoneView view{};
+        const std::string key(spec->h_tz_name, spec->tz_name_len);
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> guard(g_tz_cache_mu);
+            auto it = g_tz_cache.find(key);
+            if (it != g_tz_cache.end()) {
+                const CachedHostZone &z = *it->second;
+                view = tenzza::common::tzdb::ZoneView{
+                    z.entries, z.count, z.initial, z.posix, z.proleptic};
+                found = true;
+            }
+        }
+        if (!found) {
+            tenzza::common::tzdb::ParsedHostZone parsed{};
+            if (!tenzza::common::tzdb::ResolveZoneHost(
+                    std::string_view(spec->h_tz_name, spec->tz_name_len), parsed)) {
+                return TENZZA_EXPR_ERR_UNSUPPORTED;
+            }
+            std::lock_guard<std::mutex> guard(g_tz_cache_mu);
+            auto it = g_tz_cache.find(key);
+            if (it != g_tz_cache.end()) {
+                const CachedHostZone &z = *it->second;
+                view = tenzza::common::tzdb::ZoneView{
+                    z.entries, z.count, z.initial, z.posix, z.proleptic};
+            } else {
+                auto entry = std::make_unique<CachedHostZone>();
+                entry->initial = parsed.initial;
+                entry->posix = parsed.posix;
+                entry->proleptic = parsed.proleptic ? 1u : 0u;
+                if (parsed.builtin_zone != nullptr) {
+                    if (parsed.builtin_zone->count > 1u) {
+                        entry->entries = tenzza::common::tzdb::kTransitions +
+                                         parsed.builtin_zone->begin;
+                        entry->count = parsed.builtin_zone->count;
+                    }
+                } else if (!parsed.transitions.empty()) {
+                    entry->owned = std::move(parsed.transitions);
+                    entry->entries = entry->owned.data();
+                    entry->count = static_cast<uint32_t>(entry->owned.size());
+                }
+                view = tenzza::common::tzdb::ZoneView{
+                    entry->entries, entry->count, entry->initial, entry->posix, entry->proleptic};
+                g_tz_cache.emplace(key, std::move(entry));
+            }
+        }
+
+        if (rows == 0u) {
+            if (format) {
+                return tenzza_expr_eval_strftime(
+                    src_ts_col, spec->h_fmt_utf8, spec->fmt_len, dst_out, device_id);
+            }
+            dst_out->row_count = 0u;
+            dst_out->has_nulls = 0u;
+            return TENZZA_EXPR_OK;
+        }
+
+        if (m8::hasPendingWork() && !m8::flush()) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+
+        struct ScopedDevMem {
+            void *ptr = nullptr;
+            ~ScopedDevMem() { if (ptr) tenzza_device_free(ptr, 0); }
+        } scratch;
+        int64_t *output = nullptr;
+        if (format) {
+            if (tenzza_device_alloc(rows * sizeof(int64_t), &scratch.ptr, 0) != 0 ||
+                !scratch.ptr) {
+                return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            }
+            output = static_cast<int64_t *>(scratch.ptr);
+        } else {
+            output = static_cast<int64_t *>(dst_out->d_data);
+        }
+
+        const auto *input = static_cast<const int64_t *>(src_ts_col->d_data);
+        const uint64_t *valid = src_ts_col->d_valid_bits;
+        for (uint64_t r = 0u; r < rows; ++r) {
+            if (valid && ((valid[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) {
+                output[r] = 0;
+                continue;
+            }
+            int64_t result = 0;
+            if (!tenzza::common::tzdb::Evaluate(view, spec->op_kind, spec->date_part, input[r], result)) {
+                return TENZZA_EXPR_ERR_UNSUPPORTED;
+            }
+            output[r] = result;
+        }
+
+        if (format) {
+            TenzzaColumnView local = *src_ts_col;
+            local.d_data = output;
+            return tenzza_expr_eval_strftime(
+                &local, spec->h_fmt_utf8, spec->fmt_len, dst_out, device_id);
+        }
+
+        if (dst_out->d_valid_bits && dst_out->d_valid_bits != src_ts_col->d_valid_bits) {
+            const size_t mask_bytes = static_cast<size_t>((rows + 63u) / 64u) * sizeof(uint64_t);
+            if (src_ts_col->d_valid_bits) {
+                std::memcpy(dst_out->d_valid_bits, src_ts_col->d_valid_bits, mask_bytes);
+            } else {
+                std::memset(dst_out->d_valid_bits, 0xff, mask_bytes);
+            }
+        }
+        dst_out->row_count = rows;
+        dst_out->has_nulls = src_ts_col->has_nulls;
+        return TENZZA_EXPR_OK;
+    } catch (...) {
+        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    }
+}
 int32_t tenzza_vector_distance_eval(
     const TenzzaColumnView *,
     const TenzzaColumnView *,
