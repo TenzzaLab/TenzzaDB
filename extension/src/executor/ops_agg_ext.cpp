@@ -6,6 +6,7 @@
 
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
+#include "executor/ops_m4_general.hpp"
 #include "executor/agg_temporal_quantile.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/ops_table_concat_detail.hpp"
@@ -18,6 +19,7 @@
 #include "executor/composite_keys.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/fragment_pushdown.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -719,9 +721,26 @@ DeviceTable ConcatDeviceTablesOnGpu(ExecRuntimeState &state, std::vector<DeviceT
     ne[0].bindings = output_bindings; return std::move(ne[0]);
 }
 
+static bool HasExplicitCustomOrNormalizedAgg(const ExecNode &node) {
+    for (size_t a = 0u; a < node.expressions.size(); ++a) {
+        if (!node.expressions[a] || node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
+        const BoundAggregateExpression &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
+        if (IsCustomDistinctAggregate(ba) || IsHllExtAggregate(ba)) return true;
+        const std::string l = CanonicalFuncName(ba);
+        const bool is_topk = ((l == "min" || l == "max") && ba.children.size() == 2u);
+        if (ba.IsDistinct() && IsIdempotentDistinctAggName(l) && !is_topk) return true;
+        if (ba.order_bys && !ba.order_bys->orders.empty() && IsOrderInsensitiveAggName(l)) return true;
+    }
+    return false;
+}
+
 bool TryExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state, const ExecNode &node,
                                                DeviceTable &out_table, DeviceTable *precomputed_input_or_null) {
-    if (TryExecuteCustomDistinctAggregateNode(state, node, out_table, precomputed_input_or_null)) return true;
+    const bool has_m4 = NodeHasM4GeneralAggregates(node);
+    const bool direct_m4_gsets =
+        node.has_grouping_sets && has_m4 && node.groups.size() <= static_cast<size_t>(TENZZA_AGG_MAX_KEYS) &&
+        !HasExplicitCustomOrNormalizedAgg(node);
+    if (!direct_m4_gsets && TryExecuteCustomDistinctAggregateNode(state, node, out_table, precomputed_input_or_null)) return true;
     if (!node.has_extended_aggs && !node.has_grouping_sets && node.groups.size() <= TENZZA_AGG_MAX_KEYS &&
         (precomputed_input_or_null || !state.forced_variant.empty() || !PreferSharedIntegerGroup(node))) return false;
 
@@ -745,10 +764,48 @@ bool TryExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state, const Ex
 
     vector<GroupingSet> eff_sets = node.grouping_sets;
     if (eff_sets.empty()) { GroupingSet full; for (idx_t g = 0; g < G; ++g) full.insert(g); eff_sets.push_back(std::move(full)); }
-    if (TryExecuteFinestSetRollup(state, node, input, eff_sets, cache, out_table)) return true;
+    if (!has_m4 && TryExecuteFinestSetRollup(state, node, input, eff_sets, cache, out_table)) return true;
+    if (has_m4) EnsureCompactedOnGpu(input, state.device_id);
     std::vector<DeviceTable> per_set; per_set.reserve(eff_sets.size());
     for (const auto &gset : eff_sets) {
         std::vector<idx_t> act; std::unordered_map<idx_t, size_t> pos; BuildActiveGroupMap(gset, act, pos);
+        if (has_m4) {
+            ExecNode sub;
+            sub.kind = ExecNodeKind::AGGREGATE;
+            sub.original_type = node.original_type;
+            sub.group_index = node.group_index;
+            sub.aggregate_index = node.aggregate_index;
+            sub.groups.reserve(act.size());
+            sub.output_types.reserve(act.size() + node.expressions.size());
+            sub.output_bindings.reserve(act.size() + node.expressions.size());
+            for (size_t k = 0u; k < act.size(); ++k) {
+                const idx_t gi = act[k];
+                sub.groups.push_back(node.groups[gi]->Copy());
+                sub.output_types.push_back((gi < node.output_types.size()) ? node.output_types[gi] : node.groups[gi]->return_type);
+                sub.output_bindings.push_back((gi < node.output_bindings.size()) ? node.output_bindings[gi] : ColumnBinding(node.group_index, gi));
+            }
+            sub.expressions.reserve(node.expressions.size());
+            for (size_t a = 0u; a < node.expressions.size(); ++a) {
+                sub.expressions.push_back(node.expressions[a]->Copy());
+                sub.output_types.push_back((G + a < node.output_types.size()) ? node.output_types[G + a] : node.expressions[a]->return_type);
+                sub.output_bindings.push_back((G + a < node.output_bindings.size()) ? node.output_bindings[G + a] : ColumnBinding(node.aggregate_index, static_cast<idx_t>(a)));
+            }
+            sub.extended_agg_specs = node.extended_agg_specs;
+            sub.has_extended_aggs = node.has_extended_aggs;
+            sub.has_agg_filters = node.has_agg_filters;
+            sub.has_grouping_sets = false;
+            sub.has_estimated_cardinality = node.has_estimated_cardinality;
+            sub.estimated_cardinality = node.estimated_cardinality;
+            DeviceTable sub_out = ExecuteM4GeneralAggregateOnInput(state, sub, input);
+            if (sub_out.row_count > 0ULL) {
+                std::vector<DeviceColumn> sk, sa;
+                sk.reserve(act.size()); sa.reserve(node.expressions.size());
+                for (size_t k = 0u; k < act.size(); ++k) sk.push_back(std::move(sub_out.columns[k]));
+                for (size_t a = 0u; a < node.expressions.size(); ++a) sa.push_back(std::move(sub_out.columns[act.size() + a]));
+                per_set.push_back(BuildGroupingSetOutputTable(state, node, gset, pos, sk, sa, sub_out.row_count));
+            }
+            continue;
+        }
         std::vector<DeviceColumn> sk, sa; uint64_t sr = 0ULL;
         ExecuteSingleGroupingSetAgg(state, node, input, act, cache, sk, sa, sr);
         if (sr > 0ULL) per_set.push_back(BuildGroupingSetOutputTable(state, node, gset, pos, sk, sa, sr));

@@ -179,18 +179,10 @@ DeviceBuffer ComputePerRowGroupIdsOnGpu(ExecRuntimeState &state,
 // 4. STRING_AGG / LIST_AGG / ARRAY_AGG & Multi-Point QUANTILE / MODE
 // ============================================================================
 
-DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNode &node,
-                                          DeviceTable *precomputed_input_or_null) {
+DeviceTable ExecuteM4GeneralAggregateOnInput(ExecRuntimeState &state, const ExecNode &node,
+                                             DeviceTable &input) {
     CheckQueryCancelled(state.exec_ctx.client);
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
-
-    // Evaluate and compact input table once.
-    DeviceTable input;
-    if (precomputed_input_or_null != nullptr) {
-        input = std::move(*precomputed_input_or_null);
-    } else {
-        input = ExecuteExecNode(state, *node.children[0]);
-    }
     EnsureHostTableUploadedToGpu(state, input);
     EnsureCompactedOnGpu(input, state.device_id);
 
@@ -449,6 +441,20 @@ DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNod
         out.columns.push_back(std::move(out_agg_cols[a]));
     }
     return out;
+}
+
+DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNode &node,
+                                          DeviceTable *precomputed_input_or_null) {
+    CheckQueryCancelled(state.exec_ctx.client);
+    DeviceTable input;
+    if (precomputed_input_or_null != nullptr) {
+        input = std::move(*precomputed_input_or_null);
+    } else {
+        input = ExecuteExecNode(state, *node.children[0]);
+    }
+    EnsureHostTableUploadedToGpu(state, input);
+    EnsureCompactedOnGpu(input, state.device_id);
+    return ExecuteM4GeneralAggregateOnInput(state, node, input);
 }
 
 } // namespace tenzza

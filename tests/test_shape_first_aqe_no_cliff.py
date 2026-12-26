@@ -102,7 +102,7 @@ def _time_hot_ms(con: Any, sql: str, runs: int = 3) -> tuple[list[tuple[Any, ...
 def _time_interleaved_ds0_ds1(
     con: Any,
     sql: str,
-    runs: int = 3,
+    runs: int = 5,
 ) -> tuple[
     list[tuple[Any, ...]],
     float,
@@ -111,14 +111,15 @@ def _time_interleaved_ds0_ds1(
     float,
     dict[str, Any],
 ]:
-    """Warm both modes then interleave DS=0 / DS=1 hot passes to cancel WDDM clock/thermal drift."""
-    con.execute("SET tenzza_disable_specializations = false")
-    r0 = con.execute(sql).fetchall()
-    st0 = read_status(con)
+    """Warm both modes twice then interleave DS=0 / DS=1 hot passes to cancel WDDM clock/thermal drift."""
+    for _ in range(2):
+        con.execute("SET tenzza_disable_specializations = false")
+        r0 = con.execute(sql).fetchall()
+        st0 = read_status(con)
 
-    con.execute("SET tenzza_disable_specializations = true")
-    r1 = con.execute(sql).fetchall()
-    st1 = read_status(con)
+        con.execute("SET tenzza_disable_specializations = true")
+        r1 = con.execute(sql).fetchall()
+        st1 = read_status(con)
 
     best0 = float("inf")
     best1 = float("inf")
@@ -415,7 +416,7 @@ def test_multi_shape_distribution_no_cliff_guard(tmp_path: Path) -> None:
         for label, sql in queries:
             ref = refs[label]
 
-            r0, ms0, st0, r1, ms1, st1 = _time_interleaved_ds0_ds1(gpu_con, sql, runs=3)
+            r0, ms0, st0, r1, ms1, st1 = _time_interleaved_ds0_ds1(gpu_con, sql)
             assert int(st0["cpu_fallback_executions"]) == 0, f"[{label}] DS=0 CPU fallback"
             assert int(st1["cpu_fallback_executions"]) == 0, f"[{label}] DS=1 CPU fallback"
 

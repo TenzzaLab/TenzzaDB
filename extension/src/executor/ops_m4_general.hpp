@@ -71,6 +71,9 @@ bool IsM4GeneralAggOp(TenzzaAggOpKind op);
 
 bool NodeHasM4GeneralAggregates(const ExecNode &node);
 
+DeviceTable ExecuteM4GeneralAggregateOnInput(ExecRuntimeState &state, const ExecNode &node,
+                                             DeviceTable &input);
+
 DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNode &node,
                                           DeviceTable *precomputed_input_or_null = nullptr);
 

@@ -1444,7 +1444,7 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out, D
             return ret_direct(std::move(res), true);
         }
     }
-    if (NodeHasM4GeneralAggregates(agg_node_)) {
+    if (!agg_node_.has_grouping_sets && NodeHasM4GeneralAggregates(agg_node_)) {
         ScopedAggActivePlanGuard g(state_, nullptr);
         return ret_direct(ExecuteM4GeneralAggregateNode(state_, agg_node_, precomputed_input_or_null), true);
     }

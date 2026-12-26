@@ -18,7 +18,12 @@
 #include "tenzza_types.h"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
+#include "duckdb/common/types/vector.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -105,6 +110,202 @@ bool TryDispatchInlineExprStoreTopN(ExecRuntimeState &state, const ExecNode &top
                                                            d_fbits, d_rids.As<uint32_t>(), &ocnt, state.device_id);
     if (rc == TENZZA_SORT_ERR_UNSUPPORTED) return false;
     ThrowOnSortStatus(rc); state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn"); state.RecordKernelLaunch(1ULL); return true;
+}
+
+// Exact order-key-first sampled-threshold pruning for bounded filtered Top-N over large
+// store tables when primary order key k0 is a fixed-width integral/temporal column and the
+// filter references at least one VARCHAR column. Evaluates k0 <=_order T (inclusive of ties
+// and respecting ASC/DESC + NULLS FIRST/LAST) on k0 first, then evaluates the VARCHAR filter
+// only on the small candidate prefix C. Exactness theorem: if |{r in C : filter(r)}| >= tw,
+// every row outside C is strictly worse on k0 than all >= tw surviving rows in C, so Top-tw
+// of (C && filter) is bit-for-bit identical to global Top-tw including secondary keys & ties.
+bool TryOrderKeyThresholdFilteredTopN(ExecRuntimeState &state, const StoreScanSource &src,
+                                      const ExecNode &snode, const ExecNode *mflt,
+                                      const std::vector<StoreColSpec> &scan_out_specs,
+                                      const StoreColSpec &o0s, bool o0_desc, bool o0_nf,
+                                      uint64_t tw, std::unordered_map<uint32_t, DeviceColumn> &rrefs,
+                                      DeviceBuffer &d_surv_out, uint64_t &surv_out, bool &has_sel_out) {
+    const PhysicalType o0p = o0s.logical_type.InternalType();
+    const bool is_signed = (o0p == PhysicalType::INT8 || o0p == PhysicalType::INT16 ||
+                            o0p == PhysicalType::INT32 || o0p == PhysicalType::INT64);
+    const bool is_unsigned = (o0p == PhysicalType::UINT8 || o0p == PhysicalType::UINT16 ||
+                              o0p == PhysicalType::UINT32 || o0p == PhysicalType::UINT64);
+    if (o0s.is_row_id || o0s.is_varchar || (!is_signed && !is_unsigned) ||
+        src.total_rows < 1000000ULL || src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        tw == 0ULL || tw > 4096ULL) {
+        return false;
+    }
+    std::vector<StoreColSpec> rfs; vector<ColumnBinding> rfb; vector<unique_ptr<Expression>> rfp; std::vector<uint8_t> rfu;
+    if (!CollectStoreScanFilterSpecsAndPreds(src, snode, mflt, scan_out_specs, rfs, rfb, rfp, rfu) || rfp.empty()) {
+        return false;
+    }
+    std::vector<StoreColSpec> afs; std::vector<size_t> asl; bool any_flt_vc = false;
+    for (size_t fi = 0u; fi < rfs.size(); ++fi) {
+        if (fi >= rfu.size() || rfu[fi]) { afs.push_back(rfs[fi]); asl.push_back(fi); any_flt_vc = any_flt_vc || rfs[fi].is_varchar; }
+    }
+    if (!any_flt_vc || afs.empty()) return false;
+    for (size_t i = 0u; i < rfp.size(); ++i) {
+        if (!rfp[i] || rfp[i]->IsVolatile() || rfp[i]->HasSubquery() || rfp[i]->CanThrow() || ExprContainsErrorFunction(*rfp[i])) return false;
+        CheckNonBinaryCollationOrThrow(*rfp[i]);
+    }
+    std::vector<StoreColSpec> o0_one(1u, o0s);
+    if (!EnsureStoreBaseColumnRefs(state, src, o0_one, rrefs)) return false;
+    auto o0_rit = rrefs.find(o0s.cidx);
+    if (o0_rit == rrefs.end()) return false;
+    const DeviceColumn &o0_ref = o0_rit->second;
+    bool o0_all_valid = !o0_ref.has_nulls;
+    if (!o0_all_valid && src.tz && o0s.cidx < src.tz->num_cols()) {
+        o0_all_valid = true;
+        for (uint32_t rg = 0u; rg < src.tz->rg_count(); ++rg) {
+            const auto &cd = src.tz->chunk(o0s.cidx, rg);
+            if (cd.row_count && cd.validity_mode != TZDB_VAL_ALL_VALID) { o0_all_valid = false; break; }
+        }
+    }
+
+    static const uint64_t kSampleN = 2048ULL;
+    std::vector<int32_t> h_sids(static_cast<size_t>(kSampleN), 0);
+    for (uint64_t i = 0ULL; i < kSampleN; ++i) h_sids[static_cast<size_t>(i)] = static_cast<int32_t>((i * src.total_rows) / kSampleN);
+    DeviceBuffer d_sids(kSampleN * sizeof(int32_t), state.device_id);
+    CheckPrimStatus(GetPrimitivesApi().memcpy_h2d(d_sids.Data(), &h_sids[0], kSampleN * sizeof(int32_t), state.device_id), "TopNThresh:sids_h2d");
+    DeviceColumn scol = GatherColumn(o0_ref, d_sids.As<int32_t>(), kSampleN, false, state.device_id);
+    state.RecordKernelLaunch(1ULL);
+    Vector svec(o0s.logical_type, static_cast<idx_t>(kSampleN));
+    DownloadColumnToVector(scol, 0ULL, kSampleN, state.device_id, svec);
+
+    struct SampleEnt { bool is_null; int64_t sv; uint64_t uv; uint32_t idx; };
+    std::vector<SampleEnt> ents(static_cast<size_t>(kSampleN));
+    const ValidityMask &vm = FlatVector::Validity(svec);
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(kSampleN); ++i) {
+        SampleEnt &e = ents[i]; e.idx = i; e.is_null = !vm.RowIsValid(i); e.sv = 0LL; e.uv = 0ULL;
+        if (e.is_null) continue;
+        switch (o0p) {
+        case PhysicalType::INT8: e.sv = FlatVector::GetData<int8_t>(svec)[i]; break;
+        case PhysicalType::INT16: e.sv = FlatVector::GetData<int16_t>(svec)[i]; break;
+        case PhysicalType::INT32: e.sv = FlatVector::GetData<int32_t>(svec)[i]; break;
+        case PhysicalType::INT64: e.sv = FlatVector::GetData<int64_t>(svec)[i]; break;
+        case PhysicalType::UINT8: e.uv = FlatVector::GetData<uint8_t>(svec)[i]; break;
+        case PhysicalType::UINT16: e.uv = FlatVector::GetData<uint16_t>(svec)[i]; break;
+        case PhysicalType::UINT32: e.uv = FlatVector::GetData<uint32_t>(svec)[i]; break;
+        case PhysicalType::UINT64: e.uv = FlatVector::GetData<uint64_t>(svec)[i]; break;
+        default: return false;
+        }
+    }
+    std::sort(ents.begin(), ents.end(), [is_signed, o0_desc, o0_nf](const SampleEnt &a, const SampleEnt &b) {
+        if (a.is_null != b.is_null) return o0_nf ? a.is_null : b.is_null;
+        if (a.is_null) return a.idx < b.idx;
+        if (is_signed) return o0_desc ? (a.sv > b.sv) : (a.sv < b.sv);
+        return o0_desc ? (a.uv > b.uv) : (a.uv < b.uv);
+    });
+
+    const uint64_t target_rows = std::min<uint64_t>(500000ULL, std::max<uint64_t>(65536ULL, std::max<uint64_t>(tw * 64ULL, src.total_rows / 300ULL)));
+    const size_t t_idx = std::min<size_t>(static_cast<size_t>(kSampleN) - 1u, std::max<size_t>(1u, static_cast<size_t>((target_rows * kSampleN) / src.total_rows)));
+    const SampleEnt &tent = ents[t_idx];
+    if (tent.is_null && !o0_nf) return false;
+
+    const ColumnBinding k0_bind(0, 0);
+    unique_ptr<Expression> k0_pred;
+    if (tent.is_null) {
+        auto isn = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+        isn->children.push_back(make_uniq<BoundColumnRefExpression>(o0s.logical_type, k0_bind));
+        k0_pred = std::move(isn);
+    } else {
+        const Value tv = svec.GetValue(tent.idx);
+        if (tv.IsNull()) return false;
+        auto cmp = make_uniq<BoundComparisonExpression>(
+            o0_desc ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_LESSTHANOREQUALTO,
+            make_uniq<BoundColumnRefExpression>(o0s.logical_type, k0_bind),
+            make_uniq<BoundConstantExpression>(tv));
+        if (o0_nf && !o0_all_valid) {
+            auto isn = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+            isn->children.push_back(make_uniq<BoundColumnRefExpression>(o0s.logical_type, k0_bind));
+            auto disj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+            disj->children.push_back(std::move(isn));
+            disj->children.push_back(std::move(cmp));
+            k0_pred = std::move(disj);
+        } else {
+            k0_pred = std::move(cmp);
+        }
+    }
+
+    vector<ColumnBinding> o0_binds(1u, k0_bind);
+    vector<unique_ptr<Expression>> k0_preds;
+    k0_preds.push_back(std::move(k0_pred));
+    DeviceBuffer d_zm_ids; uint64_t zm_cnt = 0ULL; bool has_zm_ids = false;
+    if (src.tz) {
+        RowGroupPruneResult zpr;
+        if (TryPruneTzdbRowGroupsFromGpuPreds(*src.tz, o0_one, o0_binds, k0_preds, zpr)) {
+            if (zpr.surviving.empty()) return false;
+            if (zpr.pruned_rgs > 0u && zpr.surviving_rows * 2ULL < src.total_rows &&
+                pruner_helpers::BuildRowIdsFromRowGroupsOnGpu(state, zpr.surviving, d_zm_ids, zm_cnt) && zm_cnt > 0ULL) {
+                has_zm_ids = true;
+            }
+        }
+    }
+
+    DeviceBuffer d_cand; uint64_t cand_cnt = 0ULL;
+    if (has_zm_ids) {
+        DeviceTable o0_sub; o0_sub.row_count = zm_cnt; o0_sub.device_id = state.device_id; o0_sub.bindings = o0_binds;
+        o0_sub.columns.push_back(GatherColumn(o0_ref, d_zm_ids.As<int32_t>(), zm_cnt, false, state.device_id));
+        state.RecordKernelLaunch(1ULL);
+        DeviceBuffer d_loc, cbits; uint64_t pop = 0ULL; bool hpop = false;
+        std::vector<const Expression *> raw_p(1u, k0_preds[0].get());
+        if (pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(state, o0_sub, raw_p, ExprLoweringSite::WHERE_FILTER, cbits, nullptr, &pop, &hpop)) {
+            if (hpop && (pop == 0ULL || pop > src.total_rows / 8ULL)) return false;
+            d_loc.Allocate((hpop ? std::min<uint64_t>(pop, zm_cnt) : zm_cnt) * sizeof(uint32_t), state.device_id);
+            CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, cbits.As<uint64_t>(), zm_cnt, d_loc.As<uint32_t>(), &cand_cnt, state.device_id), "TopNThresh:zm_select_bits");
+            state.RecordKernelLaunch(1ULL);
+        } else {
+            DeviceColumn kp = EvaluateConjunctionOnGpu(state, o0_sub, k0_preds, ExprLoweringSite::WHERE_FILTER);
+            if (kp.IsStoreRef()) EnsureFlatOnGpu(kp, state.device_id);
+            cand_cnt = SelectNonZeroRowIds(state, kp, zm_cnt, d_loc, "TopNThresh:zm_select");
+        }
+        if (cand_cnt == 0ULL || cand_cnt > src.total_rows / 8ULL) return false;
+        if (cand_cnt == zm_cnt) d_cand = std::move(d_zm_ids);
+        else MapLocalRowIdsThroughSelection(state, d_zm_ids, zm_cnt, d_loc, cand_cnt, d_cand, "TopNThresh:zm_map");
+    } else {
+        DeviceTable o0_tbl; o0_tbl.row_count = src.total_rows; o0_tbl.device_id = state.device_id; o0_tbl.bindings = o0_binds;
+        DeviceColumn c0 = ShareColumn(o0_ref); c0.logical_type = o0s.logical_type; o0_tbl.columns.push_back(std::move(c0));
+        if (!TryEvaluateConjunctionToRowIdsOnGpu(state, o0_tbl, k0_preds, ExprLoweringSite::WHERE_FILTER, nullptr, 0ULL, d_cand, cand_cnt)) {
+            DeviceBuffer cbits; uint64_t pop = 0ULL; bool hpop = false;
+            std::vector<const Expression *> raw_p(1u, k0_preds[0].get());
+            if (pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(state, o0_tbl, raw_p, ExprLoweringSite::WHERE_FILTER, cbits, nullptr, &pop, &hpop)) {
+                if (hpop && (pop == 0ULL || pop > src.total_rows / 8ULL)) return false;
+                d_cand.Allocate((hpop ? std::min<uint64_t>(pop, src.total_rows) : src.total_rows) * sizeof(uint32_t), state.device_id);
+                CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, cbits.As<uint64_t>(), src.total_rows, d_cand.As<uint32_t>(), &cand_cnt, state.device_id), "TopNThresh:select_bits");
+                state.RecordKernelLaunch(1ULL);
+            } else {
+                DeviceColumn kp = EvaluateConjunctionOnGpu(state, o0_tbl, k0_preds, ExprLoweringSite::WHERE_FILTER);
+                if (kp.IsStoreRef()) EnsureFlatOnGpu(kp, state.device_id);
+                cand_cnt = SelectNonZeroRowIds(state, kp, src.total_rows, d_cand, "TopNThresh:select_bool");
+            }
+        }
+        if (cand_cnt == 0ULL || cand_cnt > src.total_rows / 8ULL) return false;
+    }
+
+    try {
+        std::vector<DeviceColumn> fc;
+        if (!MaterializeSelectedStoreColsOnGpu(state, src, afs, d_cand.As<int32_t>(), cand_cnt, rrefs, fc, &d_cand)) return false;
+        DeviceTable ftbl; ftbl.row_count = cand_cnt; ftbl.device_id = state.device_id; ftbl.bindings = rfb; ftbl.columns.resize(rfs.size());
+        for (size_t fi = 0u; fi < rfs.size(); ++fi) {
+            ftbl.columns[fi].logical_type = rfs[fi].logical_type; ftbl.columns[fi].dtype = rfs[fi].dtype;
+            ftbl.columns[fi].row_count = cand_cnt; ftbl.columns[fi].device_id = state.device_id;
+        }
+        for (size_t ai = 0u; ai < asl.size(); ++ai) ftbl.columns[asl[ai]] = std::move(fc[ai]);
+        DeviceColumn fp = EvaluateConjunctionOnGpu(state, ftbl, rfp, ExprLoweringSite::WHERE_FILTER);
+        if (fp.IsStoreRef()) EnsureFlatOnGpu(fp, state.device_id);
+        DeviceBuffer sp; const uint64_t ss = SelectNonZeroRowIds(state, fp, cand_cnt, sp, "TopNThresh:filter_select");
+        if (ss < tw) return false;
+        if (ss == cand_cnt) d_surv_out = std::move(d_cand);
+        else MapLocalRowIdsThroughSelection(state, d_cand, cand_cnt, sp, ss, d_surv_out, "TopNThresh:map_surv_ids");
+        surv_out = ss; has_sel_out = (ss < src.total_rows);
+        return true;
+    } catch (const OutOfRangeException &) {
+        return false;
+    } catch (const ConversionException &) {
+        return false;
+    } catch (const InvalidInputException &) {
+        return false;
+    }
 }
 } // namespace
 
@@ -303,10 +504,23 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn, 
         }
     }
     const bool fet = (topn.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_SCAN_EXPR_TOPN), esa = GetNativeAnalyticalApi().HasSortMultiKeyExprFiltered();
-    const bool try_fd = has_flt && (fapi.Available() || esa) && !ord_err && !any_rid && !cold_ov &&
+    bool has_sel = false, thresh_ok = false; DeviceBuffer d_surv, dbm; uint64_t surv = src.total_rows; DeviceColumn pcol;
+    if (has_flt && tw >= 1ULL && tw <= 4096ULL && !ord_err && !throw_o && !any_rid &&
+        (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") &&
+        iords[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const auto &o0cr = iords[0]->Cast<BoundColumnRefExpression>();
+        auto o0it = (o0cr.depth == 0) ? bbmap.find(PackBindingKey(o0cr.binding)) : bbmap.end();
+        if (o0it != bbmap.end() && bspecs[o0it->second].logical_type == iords[0]->return_type) {
+            const bool o0d = (topn.orders[0].type == OrderType::DESCENDING);
+            const bool o0nf = (topn.orders[0].null_order == OrderByNullType::NULLS_FIRST);
+            thresh_ok = TryOrderKeyThresholdFilteredTopN(state, src, *snode, mflt, stack.scan_out_specs,
+                                                         bspecs[o0it->second], o0d, o0nf, tw, rrefs,
+                                                         d_surv, surv, has_sel);
+        }
+    }
+    const bool try_fd = !thresh_ok && has_flt && (fapi.Available() || esa) && !ord_err && !any_rid && !cold_ov &&
                         (ord_vc || ospecs.size() > 2u || src.total_rows > 250000000ULL || (all_res && src.total_rows >= 131072ULL && off <= 65536ULL && lim <= 65536ULL - off) || ((any_eo || fet) && esa));
-    bool has_sel = false; DeviceBuffer d_surv, dbm; uint64_t surv = src.total_rows; DeviceColumn pcol;
-    if (!TryEvalStoreScanFiltersToSelection(state, src, *snode, mflt, stack.scan_out_specs, rrefs, has_sel, d_surv, surv, &pcol, try_fd, ord_vc, false, &dbm)) return false;
+    if (!thresh_ok && !TryEvalStoreScanFiltersToSelection(state, src, *snode, mflt, stack.scan_out_specs, rrefs, has_sel, d_surv, surv, &pcol, try_fd, ord_vc, false, &dbm)) return false;
 
     if (try_fd && has_sel && (!dbm.Empty() || (pcol.row_count == src.total_rows && pcol.dtype == TENZZA_DTYPE_BOOL))) {
         const bool hbm = !dbm.Empty(); DeviceBuffer fb = hbm ? std::move(dbm) : PackBoolColumnToBitmaskOnGpu(pcol, state.device_id); if (!hbm) state.RecordKernelLaunch(1ULL);

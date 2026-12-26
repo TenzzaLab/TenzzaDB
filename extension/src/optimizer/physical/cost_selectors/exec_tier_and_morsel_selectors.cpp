@@ -49,7 +49,9 @@ static const int kMaxExprDepth = 48;
 static const uint32_t kTinyAluMaxInstrs = 48u;
 static const uint32_t kTinyAluMaxLiveRegs = 8u;
 static const int64_t kTinyAluTopNMaxLimit = 65536;
-static const uint64_t kE5JitMinRows = 250000ULL;
+static const uint64_t kE5JitLargeMinRows = 250000ULL;
+static const uint64_t kE5ExprJitMinRows = 4096ULL;
+static const uint32_t kE5ExprMediumMinComputeOps = 6u;
 static const uint64_t kE4MicrotileMinRows = 65536ULL;
 static const uint64_t kRowGroupRows = 122880ULL;
 static const uint64_t kMinAlignedMorselRows = 18ULL * kRowGroupRows; // 2,211,840 (>= 2,097,152)
@@ -874,7 +876,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
                     node.phys_plan.agg_strategy == AggStrategy::TwoStageCompressed)) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::AggTinyAlu;
-        } else if (est_rows >= kE5JitMinRows && shape.all_fixed_width &&
+        } else if (est_rows >= kE5JitLargeMinRows && shape.all_fixed_width &&
                    !shape.has_nested_or_complex && shape.compute_ops >= 2u) {
             node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
             node.phys_plan.aot_template = AotTemplateId::None;
@@ -1010,9 +1012,16 @@ void RunSelector4NodeRecursive(ExecNode &node,
             return;
         }
 
-        // 2. E5 Whole-Stage JIT for large fused multi-op fixed pipelines (>= 250K rows).
-        if (eval_rows >= kE5JitMinRows && shape.all_fixed_width && !shape.has_nested_or_complex &&
-            (shape.compute_ops >= 4u || (HasChainedComputeChild(node) && shape.compute_ops >= 2u))) {
+        // 2. E5 Whole-Stage JIT for fused multi-op fixed pipelines:
+        //    large batches (>= 250K rows) amortize dispatch at >= 4 ops (or >= 2 chained ops);
+        //    medium batches (4K..250K rows) prefer AOT TinyAlu unless deep compute (>= 6 ops).
+        const bool e5_large_eligible =
+            eval_rows >= kE5JitLargeMinRows &&
+            (shape.compute_ops >= 4u || (HasChainedComputeChild(node) && shape.compute_ops >= 2u));
+        const bool e5_medium_deep_eligible =
+            eval_rows >= kE5ExprJitMinRows && shape.compute_ops >= kE5ExprMediumMinComputeOps;
+        if (shape.all_fixed_width && !shape.has_nested_or_complex &&
+            (e5_large_eligible || e5_medium_deep_eligible)) {
             node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "expr.e5_jit";

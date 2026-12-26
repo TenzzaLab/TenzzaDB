@@ -581,3 +581,75 @@ def test_m4_reviewer_audit_regressions() -> None:
             gpu.execute(huge_iv_sql).fetchall()
         assert gpu.execute("SELECT COUNT(*) FROM q_reg").fetchall() == [(20,)]
     oracle.close()
+
+
+def test_m4_rollup_cube_grouping_sets_parity_ds0_ds1() -> None:
+    """P0-1 regression: ROLLUP/CUBE/GROUPING SETS + M4 string_agg/list + GROUPING(...) on non-empty & empty inputs (DS=0 & DS=1)."""
+    dev = _require_gpu()
+    oracle = duckdb.connect(":memory:", config={"threads": "2"})
+    setup_sql = (
+        "CREATE TABLE m4_gs (a INT, b VARCHAR, s VARCHAR, x INT);"
+        "INSERT INTO m4_gs VALUES "
+        "(1, 'x', 'alpha', 10), (1, 'x', 'beta', 20), (1, 'y', NULL, 30), "
+        "(1, NULL, 'gamma', NULL), (2, 'x', 'delta', 40), (NULL, 'y', 'eps', 50), "
+        "(NULL, NULL, NULL, NULL);"
+        "CREATE TABLE m4_gs_empty (a INT, b VARCHAR, s VARCHAR, x INT);"
+    )
+    oracle.execute(setup_sql)
+    queries = [
+        # Non-empty ROLLUP with string_agg + list + GROUPING(...) + NULL keys/payloads
+        (
+            "SELECT a, b, GROUPING(a, b) AS gid, COUNT(*) AS cnt, SUM(x) AS sx, "
+            "STRING_AGG(s, ',' ORDER BY s) AS sa, LIST(x ORDER BY x NULLS LAST) AS lx "
+            "FROM m4_gs GROUP BY ROLLUP(a, b) ORDER BY gid, a NULLS LAST, b NULLS LAST"
+        ),
+        # Non-empty CUBE with M4-only aggregates + GROUPING(...)
+        (
+            "SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, "
+            "STRING_AGG(DISTINCT s, '|' ORDER BY s DESC) AS sa, LIST(s ORDER BY s NULLS FIRST) AS ls "
+            "FROM m4_gs GROUP BY CUBE(a, b) ORDER BY ga, gb, a NULLS LAST, b NULLS LAST"
+        ),
+        # Non-empty GROUPING SETS (with and without empty grand-total set)
+        (
+            "SELECT a, b, GROUPING(a, b) AS gid, COUNT(x) AS cx, "
+            "STRING_AGG(s, ';' ORDER BY s) AS sa, LIST(x ORDER BY x DESC NULLS LAST) AS lx "
+            "FROM m4_gs GROUP BY GROUPING SETS ((a), (b), ()) ORDER BY gid, a NULLS LAST, b NULLS LAST"
+        ),
+        (
+            "SELECT a, b, GROUPING(a, b) AS gid, STRING_AGG(s, ',' ORDER BY s) AS sa, LIST(x ORDER BY x) AS lx "
+            "FROM m4_gs GROUP BY GROUPING SETS ((a), (b)) ORDER BY gid, a NULLS LAST, b NULLS LAST"
+        ),
+        # Empty table: ROLLUP (produces 1 grand-total row), CUBE (1 grand-total row), GROUPING SETS without () (0 rows)
+        (
+            "SELECT a, b, GROUPING(a, b) AS gid, COUNT(*) AS cnt, "
+            "STRING_AGG(s, ',') AS sa, LIST(x) AS lx "
+            "FROM m4_gs_empty GROUP BY ROLLUP(a, b)"
+        ),
+        (
+            "SELECT a, b, GROUPING(a, b) AS gid, COUNT(*) AS cnt, "
+            "STRING_AGG(s, ',') AS sa, LIST(x) AS lx "
+            "FROM m4_gs_empty GROUP BY CUBE(a, b)"
+        ),
+        (
+            "SELECT a, b, GROUPING(a, b) AS gid, COUNT(*) AS cnt, "
+            "STRING_AGG(s, ',') AS sa, LIST(x) AS lx "
+            "FROM m4_gs_empty GROUP BY GROUPING SETS ((a), (b))"
+        ),
+    ]
+    refs = [oracle.execute(q).fetchall() for q in queries]
+    oracle.close()
+
+    with tenzza.connect(":memory:", mode="gpu", device=dev, require_native=True) as gpu:
+        gpu.execute(setup_sql)
+        for disable_spec in (False, True):
+            gpu.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
+            st_before = read_status(gpu)
+            for q, ref in zip(queries, refs):
+                got = gpu.execute(q).fetchall()
+                assert got == ref, f"DS={int(disable_spec)} mismatch for {q}:\ngot={got}\nref={ref}"
+            st_after = read_status(gpu)
+            assert int(st_after["cpu_fallback_executions"]) == int(st_before["cpu_fallback_executions"]), (
+                f"DS={int(disable_spec)} triggered CPU fallback on ROLLUP/CUBE/GROUPING SETS + M4"
+            )
+            # Confirm DB remains healthy (no FatalException invalidation)
+            assert gpu.execute("SELECT COUNT(*) FROM m4_gs").fetchall() == [(7,)]

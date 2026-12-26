@@ -269,7 +269,21 @@ inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) 
     }
     const LogicalTypeId sid = src.id();
     const LogicalTypeId did = dst.id();
+    if (sid == LogicalTypeId::ARRAY && did == LogicalTypeId::LIST) {
+        const idx_t dim = ArrayType::GetSize(src);
+        const LogicalType &elem_t = ArrayType::GetChildType(src);
+        return dim >= 1u && !elem_t.IsNested() && elem_t == ListType::GetChildType(dst);
+    }
     if (did == LogicalTypeId::VARCHAR) {
+        if (sid == LogicalTypeId::ARRAY) {
+            const idx_t dim = ArrayType::GetSize(src);
+            const LogicalType &elem_t = ArrayType::GetChildType(src);
+            return dim >= 1u && dim <= 16u && !elem_t.IsNested() &&
+                   elem_t.id() != LogicalTypeId::VARCHAR &&
+                   elem_t.id() != LogicalTypeId::BLOB &&
+                   elem_t.id() != LogicalTypeId::INTERVAL &&
+                   IsNativeGpuCastPair(elem_t, dst);
+        }
         switch (sid) {
         case LogicalTypeId::BOOLEAN:
         case LogicalTypeId::TINYINT:
@@ -462,6 +476,81 @@ inline bool IsVarcharBracketSliceOrExtract(const BoundFunctionExpression &fn,
                IsDynamicIntArgType(fn.children[1]->return_type);
     }
     return false;
+}
+
+inline bool IsConstIntegralOrNull(const Expression &expr) {
+    if (expr.return_type.id() == LogicalTypeId::SQLNULL) {
+        return true;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &ce = expr.Cast<BoundCastExpression>();
+        return ce.child && !ce.try_cast && ce.return_type.IsIntegral() &&
+               IsConstIntegralOrNull(*ce.child);
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const Value &v = expr.Cast<BoundConstantExpression>().value;
+    if (v.IsNull()) {
+        return true;
+    }
+    switch (v.type().id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline const Expression *UnwrapFixedArrayArg(const Expression &expr) {
+    if (expr.return_type.id() == LogicalTypeId::ARRAY) {
+        return &expr;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST &&
+        expr.return_type.id() == LogicalTypeId::LIST) {
+        const auto &ce = expr.Cast<BoundCastExpression>();
+        if (!ce.try_cast && ce.child && ce.child->return_type.id() == LogicalTypeId::ARRAY &&
+            ArrayType::GetChildType(ce.child->return_type) ==
+                ListType::GetChildType(ce.return_type)) {
+            return ce.child.get();
+        }
+    }
+    return nullptr;
+}
+
+inline bool IsListOrFixedArrayConstExtract(const BoundFunctionExpression &fn,
+                                           const std::string &name) {
+    if ((name != "array_extract" && name != "list_extract") || fn.children.size() != 2u ||
+        !fn.children[0] || !fn.children[1]) {
+        return false;
+    }
+    const LogicalType &arg_t = fn.children[0]->return_type;
+    LogicalType elem_t;
+    if (arg_t.id() == LogicalTypeId::ARRAY) {
+        if (ArrayType::GetSize(arg_t) == 0u) {
+            return false;
+        }
+        elem_t = ArrayType::GetChildType(arg_t);
+    } else if (arg_t.id() == LogicalTypeId::LIST) {
+        elem_t = ListType::GetChildType(arg_t);
+    } else {
+        return false;
+    }
+    if (elem_t.IsNested() || fn.return_type != elem_t ||
+        !ResolveColumnType(arg_t).Supported() || !ResolveColumnType(elem_t).Supported()) {
+        return false;
+    }
+    std::string coll;
+    if (HasNonBinaryCollationRecursive(arg_t, coll)) {
+        return false;
+    }
+    return IsConstIntegralOrNull(*fn.children[1]);
 }
 
 // Matches zero-materialization LIST(VARCHAR) producer + consumer fusions.
@@ -904,7 +993,8 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
         if (MatchZeroMatListVarcharFusion(fn, name, fused_prod, fused_is_split)) {
             return ExprGpuCapability::NATIVE_GPU;
         }
-        if (IsVarcharBracketSliceOrExtract(fn, name)) {
+        if (IsVarcharBracketSliceOrExtract(fn, name) ||
+            IsListOrFixedArrayConstExtract(fn, name)) {
             return ExprGpuCapability::NATIVE_GPU;
         }
         if (!IsNativeGpuScalarFuncName(name)) {
