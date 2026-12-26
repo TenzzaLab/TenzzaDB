@@ -596,12 +596,9 @@ bool TryEvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &inp
             std::vector<std::string> dict;
             for (size_t b = 0u; b < tb; ++b) if (!t_null[b]) dict.push_back(t_str[b]);
             if (!e_null) dict.push_back(e_str);
-            std::sort(dict.begin(), dict.end());
-            dict.erase(std::unique(dict.begin(), dict.end()), dict.end());
+            std::sort(dict.begin(), dict.end()); dict.erase(std::unique(dict.begin(), dict.end()), dict.end());
             if (dict.empty()) { out_col = MakeAllNullColumnOnGpu(ce.return_type, input.row_count, state.device_id); return true; }
-            auto code_of = [&](const std::string &s) -> uint32_t {
-                return static_cast<uint32_t>(std::lower_bound(dict.begin(), dict.end(), s) - dict.begin());
-            };
+            auto code_of = [&](const std::string &s) -> uint32_t { return static_cast<uint32_t>(std::lower_bound(dict.begin(), dict.end(), s) - dict.begin()); };
             std::vector<DeviceColumn> conds(tb);
             for (size_t b = 0u; b < tb; ++b) {
                 DeviceColumn c = EvaluateExprOnGpu(state, input, *ce.case_checks[b].when_expr, site);
@@ -617,13 +614,11 @@ bool TryEvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &inp
                 if (have_acc) { ins.push_back(&acc); pb.Col(0, 0, TENZZA_DTYPE_U32); }
                 else { pb.ConstI64(0, TENZZA_DTYPE_U32, e_null ? 0LL : static_cast<int64_t>(code_of(e_str)), e_null ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL) : static_cast<uint8_t>(0u)); }
                 for (size_t k = cnt; k > 0u; --k) {
-                    const size_t b = st + k - 1u; ins.push_back(&conds[b]);
-                    pb.Col(1, static_cast<uint8_t>(ins.size() - 1u), TENZZA_DTYPE_BOOL);
+                    const size_t b = st + k - 1u; ins.push_back(&conds[b]); pb.Col(1, static_cast<uint8_t>(ins.size() - 1u), TENZZA_DTYPE_BOOL);
                     pb.ConstI64(2, TENZZA_DTYPE_U32, t_null[b] ? 0LL : static_cast<int64_t>(code_of(t_str[b])), t_null[b] ? static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL) : static_cast<uint8_t>(0u));
                     pb.Emit(TENZZA_EOP_CASE_WHEN, 0, 1, 2, 0, TENZZA_DTYPE_U32);
                 }
-                acc = RunCompiledProgramOnGpu(state, pb.prog, ins, LogicalType::UINTEGER);
-                have_acc = true; end = st;
+                acc = RunCompiledProgramOnGpu(state, pb.prog, ins, LogicalType::UINTEGER); have_acc = true; end = st;
             }
             std::vector<uint32_t> ho(dict.size() + 1u, 0u), hl(dict.size(), 0u); std::string hb;
             for (size_t i = 0u; i < dict.size(); ++i) { hl[i] = static_cast<uint32_t>(dict[i].size()); hb.append(dict[i]); ho[i + 1u] = static_cast<uint32_t>(hb.size()); }
@@ -633,8 +628,7 @@ bool TryEvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &inp
             dc.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT; dc.row_count = input.row_count; dc.byte_count = hb.size();
             dc.dict_cardinality = static_cast<uint32_t>(dict.size()); dc.dict_codes = std::move(acc.data); dc.valid_bits = std::move(acc.valid_bits);
             dc.has_nulls = acc.has_nulls; dc.dict_is_canonical = true; dc.dict_is_sorted_lex = true;
-            state.RecordVariant("str.case_when_dict", "string_case_when");
-            out_col = std::move(dc); return true;
+            state.RecordVariant("str.case_when_dict", "string_case_when"); out_col = std::move(dc); return true;
         }
     }
     std::vector<DeviceColumn> conds(tb); std::vector<VarcharEvalSlot> thens(tb);

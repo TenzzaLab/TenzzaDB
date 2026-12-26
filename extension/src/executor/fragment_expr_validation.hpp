@@ -52,38 +52,57 @@ inline bool ValidateSupportedTypesAndCollation(const vector<LogicalType> &types,
 
 inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::string *rew,
                                              const std::string &opts) {
-    if (pat.size() > 255u) return false;
-    if (rew != nullptr && rew->size() > 255u) return false;
+    if (pat.size() > 255u || (rew != nullptr && rew->size() > 255u)) return false;
     bool lit_mode = false;
     for (size_t i = 0u; i < opts.size(); ++i) {
         const char ch = opts[i];
-        if (ch == 'l') {
-            lit_mode = true;
-        }
-        if (ch == 'g' && rew == nullptr) {
-            return false;
-        }
-        if (ch != 'i' && ch != 'c' && ch != 's' && ch != 'p' && ch != 'm' && ch != 'g' &&
-            ch != 'l') {
-            return false;
-        }
+        if (ch == 'l') lit_mode = true;
+        if ((ch == 'g' && rew == nullptr) || !std::strchr("icspmgl", ch)) return false;
     }
-    if (lit_mode) {
-        return pat.size() <= 120u;
-    }
-    for (size_t i = 0u; i + 1u < pat.size(); ++i) {
-        if (pat[i] == '(' && pat[i + 1u] == '?') {
-            if (i + 2u < pat.size() && (pat[i + 2u] == '=' || pat[i + 2u] == '!' || pat[i + 2u] == '<')) {
-                return false;
+    if (lit_mode) return pat.size() <= 120u;
+    // Conservatively bound UniRegexProg (kUniMaxInst=128, kUniMaxClasses=16, kUniMaxCaptures=10).
+    uint32_t est = 3u, grps = 1u, clss = 0u, last = 1u; std::vector<uint32_t> gs;
+    for (size_t i = 0u; i < pat.size(); ++i) {
+        if ((static_cast<unsigned char>(pat[i]) & 0xC0u) == 0x80u) continue;
+        const char c = pat[i];
+        if (c == '\\') {
+            if (i + 1u >= pat.size()) return false;
+            const char nx = pat[++i];
+            if ((nx >= '1' && nx <= '9') || nx == 'p' || nx == 'P') return false;
+            if (std::strchr("dDwWsS", nx)) ++clss;
+            ++est; last = 1u;
+        } else if (c == '[') {
+            ++clss; ++i;
+            if (i < pat.size() && pat[i] == '^') ++i;
+            if (i < pat.size() && pat[i] == ']') ++i;
+            bool cl = false;
+            while (i < pat.size()) {
+                if (pat[i] == '\\' && i + 1u < pat.size()) { i += 2u; continue; }
+                if (pat[i] == ']') { cl = true; break; }
+                ++i;
             }
-        }
-        if (pat[i] == '\\') {
-            const char nx = pat[i + 1u];
-            if (nx >= '1' && nx <= '9') return false;
-            ++i;
-        }
+            if (!cl) return false;
+            ++est; last = 1u;
+        } else if (c == '(') {
+            if (i + 1u < pat.size() && pat[i + 1u] == '?') {
+                if (i + 2u >= pat.size() || pat[i + 2u] != ':') return false;
+                gs.push_back(est); i += 2u;
+            } else { if (++grps > 10u) return false; gs.push_back(est); est += 2u; }
+        } else if (c == ')') {
+            if (gs.empty()) return false;
+            last = std::max<uint32_t>(1u, est - gs.back()); gs.pop_back();
+        } else if (c == '|') { est += 4u; last = 1u; }
+        else if (c == '*' || c == '+' || c == '?') { est += 2u; }
+        else if (c == '{') {
+            size_t j = i + 1u; uint32_t m = 0u, n = 0u; bool hm = false, hc = false, hn = false;
+            while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') { hm = true; m = std::min<uint32_t>(200u, m * 10u + static_cast<uint32_t>(pat[j++] - '0')); }
+            if (j < pat.size() && pat[j] == ',') { hc = true; ++j; while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') { hn = true; n = std::min<uint32_t>(200u, n * 10u + static_cast<uint32_t>(pat[j++] - '0')); } }
+            if (j < pat.size() && pat[j] == '}' && hm) { if (m > 16u || n > 16u || (hn && n < m)) return false; est += (hn ? n : (hc ? m + 1u : m)) * (last + 1u) + 2u; i = j; }
+            else { ++est; last = 1u; }
+        } else { ++est; last = 1u; }
+        if (est > 120u || clss > 16u) return false;
     }
-    return true;
+    return gs.empty() && est <= 120u && clss <= 16u;
 }
 
 inline bool ValidateSimilarToPatternLocal(const std::string &sim_pat, std::string &fail_reason) {

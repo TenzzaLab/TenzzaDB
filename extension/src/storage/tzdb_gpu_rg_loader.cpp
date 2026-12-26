@@ -86,10 +86,13 @@ TenzzaMemGetInfoFn ResolveGpuMemGetInfoFn() {
 
 uint64_t QueryEnvVramBudgetBytesStorage() {
     if (const char *raw = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
-        char *ep = nullptr;
-        const unsigned long long mb = std::strtoull(raw, &ep, 10);
-        if (ep != nullptr && ep != raw && mb > 0ULL) {
-            return static_cast<uint64_t>(mb) * (1ULL << 20);
+        if (raw[0] != '\0' && raw[0] != '-') {
+            char *ep = nullptr;
+            const unsigned long long mb = std::strtoull(raw, &ep, 10);
+            if (ep != nullptr && ep != raw && mb > 0ULL &&
+                mb <= (std::numeric_limits<uint64_t>::max() >> 20)) {
+                return static_cast<uint64_t>(mb) * (1ULL << 20);
+            }
         }
     }
     return 0ULL;

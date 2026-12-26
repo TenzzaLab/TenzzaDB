@@ -410,7 +410,7 @@ inline bool IsNativeGpuScalarFuncName(const std::string &name) {
         name == "cosh" || name == "tanh" || name == "asinh" || name == "acosh" ||
         name == "atanh" || name == "cot" || name == "degrees" || name == "radians" ||
         name == "greatest" || name == "least" || name == "nullif" ||
-        name == "constant_or_null" || name == "nullif" || name == "error") {
+        name == "constant_or_null" || name == "error") {
         return true;
     }
     // String, Regex, Hash, Encode, Similarity

@@ -76,27 +76,8 @@ bool ExprLoweringBuilder::EmitFloorBucketI64(uint8_t val_reg, int64_t width, uin
     uint8_t cW = 0u, c0 = 0u;
     if (!EmitConstI64(width, cW) || !EmitConstI64(0LL, c0)) return false;
 
-    uint8_t val_chk = val_reg;
     uint8_t orig_r = 0u;
     const bool use_orig = has_orig_reg || (orig_mod_const != 0LL);
-    if (use_orig) {
-        uint8_t orig_full = orig_mod_reg;
-        if (!has_orig_reg && !EmitConstI64(orig_mod_const, orig_full)) {
-            return false;
-        }
-        // DuckDB 1.3.0 performs checked `val - origin` before reducing by bucket width,
-        // so extreme BC timestamps overflow INT64 subtraction even when origin % width == 0.
-        uint8_t sub_chk = 0u, zero_dep = 0u;
-        if (!EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, val_reg, orig_full, 0u,
-                                     ov_fl),
-                       sub_chk) ||
-            !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, sub_chk, sub_chk),
-                       zero_dep) ||
-            !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, val_reg, zero_dep),
-                       val_chk)) {
-            return false;
-        }
-    }
     if (has_orig_reg) {
         if (!EmitInstr(MakeExprInstr(TENZZA_EOP_MOD, TENZZA_DTYPE_I64, orig_mod_reg, cW), orig_r)) {
             return false;
@@ -105,9 +86,9 @@ bool ExprLoweringBuilder::EmitFloorBucketI64(uint8_t val_reg, int64_t width, uin
         if (!EmitConstI64(orig_mod_const % width, orig_r)) return false;
     }
 
-    uint8_t d_adj = val_chk;
+    uint8_t d_adj = val_reg;
     if (use_orig) {
-        if (!EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, val_chk, orig_r, 0u,
+        if (!EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, val_reg, orig_r, 0u,
                                      ov_fl),
                        d_adj)) {
             return false;
@@ -776,6 +757,25 @@ bool ExprLoweringBuilder::LowerTimeBucket(const BoundFunctionExpression &fn, uin
                 if (!apply_ts_offset(ts_in, -off_iv.months, -off_fixed_us, ts_in)) return false;
             }
             uint8_t b_ts = 0u;
+            const bool check_tstz_sub_ovf =
+                (sid == LogicalTypeId::TIMESTAMP_TZ && iv.days == 0 && iv.micros > 0LL);
+            auto emit_tstz_sub_guard = [&](uint8_t orig_full_reg) -> bool {
+                // DuckDB icu-timebucket.cpp:69 checks `ts_micros - origin_micros` before
+                // modulo ONLY for sub-day TIMESTAMPTZ buckets (months == 0, days == 0, micros > 0).
+                uint8_t sub_chk = 0u, zero_dep = 0u, ts_chk = 0u;
+                if (!EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I64, ts_in,
+                                             orig_full_reg, 0u, ov_fl),
+                               sub_chk) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_BIT_XOR, TENZZA_DTYPE_I64, sub_chk,
+                                             sub_chk),
+                               zero_dep) ||
+                    !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I64, ts_in, zero_dep),
+                               ts_chk)) {
+                    return false;
+                }
+                ts_in = ts_chk;
+                return true;
+            };
             if (arg2_is_origin) {
                 uint8_t o_ts = orig_safe;
                 if (sid == LogicalTypeId::DATE) {
@@ -786,8 +786,16 @@ bool ExprLoweringBuilder::LowerTimeBucket(const BoundFunctionExpression &fn, uin
                         return false;
                     }
                 }
+                if (check_tstz_sub_ovf && !emit_tstz_sub_guard(o_ts)) return false;
                 if (!EmitFloorBucketI64(ts_in, bucket_us, o_ts, true, 0LL, b_ts)) return false;
             } else {
+                if (check_tstz_sub_ovf) {
+                    uint8_t c_orig = 0u;
+                    if (!EmitConstI64(kDefaultOriginMicros, c_orig) ||
+                        !emit_tstz_sub_guard(c_orig)) {
+                        return false;
+                    }
+                }
                 if (!EmitFloorBucketI64(ts_in, bucket_us, 0u, false, kDefaultOriginMicros, b_ts)) {
                     return false;
                 }

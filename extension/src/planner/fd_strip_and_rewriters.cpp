@@ -1509,17 +1509,10 @@ bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_re
 
 bool ValidateExtendedRegexpPatternAndOptions(const std::string &pat, const std::string &opts,
                                              std::string &fail_reason) {
-    bool literal_mode = false;
     for (size_t i = 0u; i < opts.size(); ++i) {
-        if (!std::strchr("icspml", opts[i])) {
+        if (!std::strchr("icsp", opts[i])) {
             fail_reason = std::string("UNSUPPORTED_REGEXP: unsupported option flag '") + opts[i] + "'"; return false;
         }
-        if (opts[i] == 'l') {
-            literal_mode = true;
-        }
-    }
-    if (literal_mode) {
-        return true;
     }
     bool in_cls = false;
     for (size_t i = 0u; i < pat.size(); ++i) {

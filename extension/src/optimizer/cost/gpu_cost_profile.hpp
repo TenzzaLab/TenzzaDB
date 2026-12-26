@@ -94,11 +94,14 @@ inline uint64_t EffectiveQueryVramBudgetBytes(const GpuHardwareCostProfile &hw,
     }
     const uint64_t default_budget = cost_detail::ScaleBytesU64(total_vram, 0.80);
     if (const char *raw = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
-        char *ep = nullptr;
-        const unsigned long long mb = std::strtoull(raw, &ep, 10);
-        if (ep != nullptr && ep != raw && mb > 0ULL) {
-            const uint64_t env_bytes = static_cast<uint64_t>(mb) * (1ULL << 20);
-            return std::min<uint64_t>(default_budget, env_bytes);
+        if (raw[0] != '\0' && raw[0] != '-') {
+            char *ep = nullptr;
+            const unsigned long long mb = std::strtoull(raw, &ep, 10);
+            if (ep != nullptr && ep != raw && mb > 0ULL &&
+                mb <= (std::numeric_limits<uint64_t>::max() >> 20)) {
+                const uint64_t env_bytes = static_cast<uint64_t>(mb) * (1ULL << 20);
+                return std::min<uint64_t>(default_budget, env_bytes);
+            }
         }
     }
     return default_budget;
