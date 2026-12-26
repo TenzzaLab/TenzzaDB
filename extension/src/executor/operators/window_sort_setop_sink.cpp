@@ -1308,9 +1308,10 @@ DeviceTable GpuSetOpSink::ExecuteSetOp(ExecRuntimeState &state, const ExecNode &
 
     // Fast path 1: lower shared-dictionary VARCHAR columns to canonical U32 codes (zero flat unpack, hash SetOp).
     DeviceTable lk = ShareTable(lhs), rk = ShareTable(rhs);
-    bool any_remaining_varchar = false;
+    bool any_input_varchar = false, any_remaining_varchar = false;
     for (size_t c = 0u; c < ncols; ++c) {
         if (lhs.columns[c].dtype != TENZZA_DTYPE_VARCHAR) continue;
+        any_input_varchar = true;
         DeviceColumn lu32, ru32;
         if (!t1 && TryLowerSharedVarcharKeyToU32SetOp(state, lhs.columns[c], rhs.columns[c], lu32, ru32)) {
             lk.columns[c] = std::move(lu32); rk.columns[c] = std::move(ru32);
@@ -1328,7 +1329,7 @@ DeviceTable GpuSetOpSink::ExecuteSetOp(ExecRuntimeState &state, const ExecNode &
     if (v_part || f_part) {
         lk = DeviceTable(); rk = DeviceTable();
         DeviceTable pout;
-        if (TryExecutePartitionedVarcharSetOp(state, node, kind, lhs, rhs, pout, any_remaining_varchar)) return pout;
+        if (TryExecutePartitionedVarcharSetOp(state, node, kind, lhs, rhs, pout, any_input_varchar)) return pout;
         lk = ShareTable(lhs); rk = ShareTable(rhs);
     }
 
