@@ -1096,35 +1096,13 @@ TENZZA_SEM_HD inline void EvalBitwiseOpI128(uint8_t op, tenzza::runtime::semanti
     }
 }
 
-// Exact DuckDB 1.3.0 BIT_COUNT(HUGEINT) -> TINYINT (128 wraps to -128 for -1::HUGEINT).
-TENZZA_SEM_HD inline int8_t EvalBitCountI128(tenzza::runtime::semantics::SignedI128 a) {
-    const uint64_t hi_u = static_cast<uint64_t>(a.hi);
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t cnt =
-        static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(a.lo))) +
-        static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(hi_u)));
-#elif defined(__GNUC__) || defined(__clang__)
-    const uint32_t cnt = static_cast<uint32_t>(__builtin_popcountll(a.lo)) +
-                         static_cast<uint32_t>(__builtin_popcountll(hi_u));
-#else
-    auto pop64 = [](uint64_t x) -> uint32_t {
-        x -= (x >> 1u) & 0x5555555555555555ULL;
-        x = (x & 0x3333333333333333ULL) + ((x >> 2u) & 0x3333333333333333ULL);
-        x = (x + (x >> 4u)) & 0x0F0F0F0F0F0F0F0FULL;
-        return static_cast<uint32_t>((x * 0x0101010101010101ULL) >> 56u);
-    };
-    const uint32_t cnt = pop64(a.lo) + pop64(hi_u);
-#endif
-    return static_cast<int8_t>(static_cast<uint8_t>(cnt));
-}
-
 TENZZA_SEM_HD inline int64_t ResolveRoundDigitsI128(
     uint8_t src1_dt, tenzza::runtime::semantics::SignedI128 reg_b_128, uint64_t reg_b_64,
     int64_t imm_i64, bool has_reg_b) {
     if (!has_reg_b) return imm_i64;
     if (src1_dt == TENZZA_DTYPE_I128) {
         if (reg_b_128.hi >= 0LL) return 0LL;
-        if (reg_b_128.hi < -1LL || static_cast<int64_t>(reg_b_128.lo) <= -39LL) return -39LL;
+        if (reg_b_128.hi < -1LL || reg_b_128.lo <= static_cast<uint64_t>(-39LL)) return -39LL;
         return static_cast<int64_t>(reg_b_128.lo);
     }
     if (IsUnsignedIntDType(src1_dt)) return 0LL;

@@ -1318,13 +1318,12 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
             have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
         const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
         uint64_t eff_free = phys_avail;
-        uint64_t arb_rem = UINT64_MAX;
         if (have_arb && mst.effective_budget_bytes > 0ULL) {
             const uint64_t used_b =
                 mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-            arb_rem = (mst.effective_budget_bytes > used_b)
-                          ? (mst.effective_budget_bytes - used_b)
-                          : 0ULL;
+            const uint64_t arb_rem = (mst.effective_budget_bytes > used_b)
+                                         ? (mst.effective_budget_bytes - used_b)
+                                         : 0ULL;
             eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
         }
         const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
@@ -1342,9 +1341,7 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
         const size_t ba_slack = kScratchAlign * 2u;
         if (avail_ba > min_wave_bytes + ba_slack) {
             const uint64_t ba_cap = static_cast<uint64_t>(avail_ba - ba_slack);
-            if (arb_rem < (4ULL << 30) || eff_free < (4ULL << 30) || ba_cap < l2_wave_cap) {
-                l2_wave_cap = std::min<uint64_t>(l2_wave_cap, ba_cap);
-            }
+            l2_wave_cap = std::min<uint64_t>(l2_wave_cap, ba_cap);
         }
         const uint64_t wave_cap_bytes = std::max<uint64_t>(
             min_wave_bytes, std::min<uint64_t>(total_ht_bytes, l2_wave_cap));

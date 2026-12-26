@@ -1087,7 +1087,7 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
                                         ? 400LL
                                         : ((b128.hi < -1LL ||
                                             (b128.hi == -1LL &&
-                                             static_cast<int64_t>(b128.lo) < -400LL))
+                                             b128.lo < static_cast<uint64_t>(-400LL)))
                                                ? -400LL
                                                : static_cast<int64_t>(b128.lo)));
                             } else {
