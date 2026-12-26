@@ -7,6 +7,7 @@
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/expr_eval_ext.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_internal.hpp"
@@ -212,6 +213,12 @@ inline bool TryEvalChunkedVarcharFilterToBitmask(ExecRuntimeState &state, const 
 
     const uint64_t init_chunk = std::min<uint64_t>(2097152ULL, plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(headroom, input.row_count));
     ScopedStoreRefPinGuard pin_guard(input, used);
+    DeviceColumn membership;
+    if (sp.allow_transient_dict && preds.size() == 1u && preds[0] && TryEvalDictCaseIn(state, input, *preds[0], ExprLoweringSite::WHERE_FILTER, membership)) {
+        out_bits = PackBoolColumnToBitmaskOnGpu(membership, state.device_id);
+        if (input.has_filter_bitmask) out_bits = IntersectBitmasksOnGpu(input.filter_bitmask, out_bits, input.row_count, state.device_id);
+        return true;
+    }
     DeviceBuffer combined_bits(BitmaskWordCount(input.row_count) * sizeof(uint64_t), state.device_id);
     fused_stage_op::StreamChunkedRowsWithOverflowRetry(
         ctx, input.row_count, init_chunk, plan::MemoryBoundedPolicy::kMinChunkRows, 64ULL,

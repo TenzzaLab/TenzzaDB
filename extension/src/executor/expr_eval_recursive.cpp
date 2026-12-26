@@ -1895,6 +1895,21 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
 
 using namespace expr_eval_detail;
 
+bool TryEvalDictCaseIn(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr, ExprLoweringSite site, DeviceColumn &out) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
+        (expr.GetExpressionType() != ExpressionType::COMPARE_IN && expr.GetExpressionType() != ExpressionType::COMPARE_NOT_IN)) return false;
+    const auto &op = expr.Cast<BoundOperatorExpression>();
+    if (op.children.size() < 2u || !op.children[0] || op.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const auto &fn = op.children[0]->Cast<BoundFunctionExpression>();
+    const auto name = CanonicalFuncName(fn); size_t slot = 0u;
+    if ((name != "lower" && name != "upper") || fn.children.size() != 1u || !fn.children[0] ||
+        !fused_stage_op::ResolveBoundColSlot(input, *fn.children[0], slot) || !input.columns[slot].IsDirectStoreRef()) return false;
+    for (size_t idx = 1u; idx < op.children.size(); ++idx) if (!op.children[idx] || op.children[idx]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
+    DeviceColumn dict;
+    return TryEvalTransientDictStringChainOnGpu(state, input, fn, site, dict) && dict.IsTransientDict() &&
+           TryEvalInListOnGpu(state, input, op, site, out, &dict);
+}
+
 DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                const Expression &expr, ExprLoweringSite site) {
     CheckNonBinaryCollationOrThrow(expr);

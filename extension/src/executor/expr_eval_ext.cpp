@@ -311,7 +311,7 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
 }
 
 bool TryEvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundOperatorExpression &op,
-                        ExprLoweringSite site, DeviceColumn &out_col) {
+                        ExprLoweringSite site, DeviceColumn &out_col, DeviceColumn *case_dict) {
     const ExpressionType et = op.GetExpressionType();
     const StringExprEngineApiTable &api = GetStringExprEngineApi();
     if ((et != ExpressionType::COMPARE_IN && et != ExpressionType::COMPARE_NOT_IN) || op.children.empty() ||
@@ -342,7 +342,7 @@ bool TryEvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input, const
         }
         vals.push_back(std::move(v));
     }
-    DeviceColumn lhs = EvaluateExprOnGpu(state, input, *op.children[0], site);
+    DeviceColumn lhs = case_dict ? std::move(*case_dict) : EvaluateExprOnGpu(state, input, *op.children[0], site);
     if (lhs.row_count == 0ULL) { out_col = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, 0ULL, 0ULL, true, state.device_id); return true; }
 
     DeviceColumn lcol; TenzzaColumnView lview; std::memset(&lview, 0, sizeof(lview));
@@ -363,7 +363,9 @@ bool TryEvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input, const
     }
     if (lhs.IsNativeNested()) lhs = EncodeNativeNestedSortKeyOnGpu(lhs, state.device_id);
     else if (lhs.IsTransientDict()) {
-        if (TryEvalInListOnTransientDict(state, lhs, lptr, has_null, not_in, out_col)) return true;
+        const bool case_lut = case_dict && lhs.DictCodesPtr() && lhs.dict_cardinality <= lhs.row_count / 2ULL;
+        if ((case_lut || IsEligibleForTransientDictUnaryLut(state, lhs)) && TryEvalInListOnTransientDict(state, lhs, lptr, has_null, not_in, out_col)) return true;
+        if (case_dict) return false;
         EnsureFlatOnGpu(lhs, state.device_id);
     } else if (lhs.IsIndexedStoreRef()) EnsureFlatOnGpu(lhs, state.device_id);
 

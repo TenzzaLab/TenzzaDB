@@ -58,9 +58,9 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
                                          const LogicalType &out_ltype, DeviceColumn &out_col);
 
 // Evaluates constant-RHS `COMPARE_IN` / `COMPARE_NOT_IN` on GPU via `tenzza_expr_eval_in_list`.
-bool TryEvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                        const BoundOperatorExpression &op, ExprLoweringSite site,
-                        DeviceColumn &out_col);
+bool TryEvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundOperatorExpression &op,
+                        ExprLoweringSite site, DeviceColumn &out_col, DeviceColumn *case_dict = nullptr);
+bool TryEvalDictCaseIn(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr, ExprLoweringSite site, DeviceColumn &out);
 
 // Evaluates `STRFTIME(DATE|TIMESTAMP, const_fmt)` or `STRFTIME(const_fmt, DATE|TIMESTAMP)` on GPU.
 bool TryEvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input,

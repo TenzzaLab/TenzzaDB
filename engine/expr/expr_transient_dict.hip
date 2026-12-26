@@ -9,6 +9,7 @@
 #include "tenzza_expr_api.h"
 #include "tenzza_primitives_api.h"
 #include "runtime/gpu_compat.hpp"
+#include "runtime/cancellation.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -24,6 +25,12 @@
 #include <limits>
 #include <memory>
 #include <vector>
+
+namespace tenzza::string::ucase {
+void LaunchDictCase(tenzza::storage::internal::VNativeColView source, const uint32_t *prefix,
+                    uint32_t count, bool upper, uint32_t *lengths, unsigned long long *meta,
+                    const uint32_t *offsets, uint8_t *data, hipStream_t stream);
+}
 
 namespace tenzza::expr::transient_dict {
 namespace {
@@ -1581,8 +1588,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
 
         const bool is_single_df = tenzza::storage::IsSingleSegDictFsst(vn);
         const bool single_df_ident = is_single_df && all_identity;
+        const bool dict_case = num_ops == 1u && (ops[0].op_kind == TENZZA_TDICT_OP_LOWER_ASCII ||
+                                                 ops[0].op_kind == TENZZA_TDICT_OP_UPPER_ASCII);
         const uint64_t eff_max_entries =
-            single_df_ident ? 33554432ULL : static_cast<uint64_t>(kMaxLocalDictEntries);
+            (single_df_ident || dict_case) ? 33554432ULL : static_cast<uint64_t>(kMaxLocalDictEntries);
         std::vector<uint32_t> h_seg_prefix(static_cast<size_t>(vn.num_segs) + 1u, 0u);
         uint64_t total_m = 0ULL;
         for (uint32_t s = 0u; s < vn.num_segs; ++s) {
@@ -1646,27 +1655,37 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
         OwnedDictBuf raw_dict(device_id, stream);
         raw_dict.cardinality = m;
         StreamScopedDeviceBuf d_raw_bytes_cnt(device_id, stream);
+        U64 meta[2]{};
         if (!raw_dict.lens.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
             !raw_dict.offs.AllocElems<uint32_t>(static_cast<uint64_t>(m) + 1ULL, device_id, stream) ||
-            !d_raw_bytes_cnt.Alloc(sizeof(U64), device_id, stream) ||
-            HipFail(hipMemsetAsync(d_raw_bytes_cnt.ptr, 0, sizeof(U64), stream))) {
+            !d_raw_bytes_cnt.Alloc(sizeof(meta), device_id, stream) ||
+            HipFail(hipMemsetAsync(d_raw_bytes_cnt.ptr, 0, sizeof(meta), stream))) {
             return TENZZA_EXPR_ERR_DEVICE_ALLOC;
         }
         const uint32_t grid_m = std::max<uint32_t>(1u, GridBlocksFor(m));
-        MeasureLocalDictEntriesKernel<<<grid_m, kBlockThreads, 0, stream>>>(
-            vn_view, d_seg_prefix.As<uint32_t>(), vn.num_segs, m, raw_dict.lens.As<uint32_t>(),
-            d_raw_bytes_cnt.As<U64>());
-        U64 h_raw_bytes = 0ULL;
+        auto launch_case = [&](uint8_t *data) {
+            tenzza::string::ucase::LaunchDictCase(vn_view, d_seg_prefix.As<uint32_t>(), m,
+                ops[0].op_kind == TENZZA_TDICT_OP_UPPER_ASCII, raw_dict.lens.As<uint32_t>(),
+                d_raw_bytes_cnt.As<U64>(), raw_dict.offs.As<uint32_t>(), data, stream);
+        };
+        if (dict_case) launch_case(nullptr);
+        else MeasureLocalDictEntriesKernel<<<grid_m, kBlockThreads, 0, stream>>>(
+                vn_view, d_seg_prefix.As<uint32_t>(), vn.num_segs, m, raw_dict.lens.As<uint32_t>(),
+                d_raw_bytes_cnt.As<U64>());
         if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(&h_raw_bytes, d_raw_bytes_cnt.ptr, sizeof(U64),
+            HipFail(hipMemcpyAsync(meta, d_raw_bytes_cnt.ptr, sizeof(meta),
                                    hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
         }
+        if (dict_case && tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+        if (meta[1]) return TENZZA_EXPR_ERR_UNSUPPORTED;
+        const U64 h_raw_bytes = meta[0];
         if (h_raw_bytes > static_cast<U64>(std::numeric_limits<uint32_t>::max())) {
+            if (dict_case) return TENZZA_EXPR_ERR_UNSUPPORTED;
             return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
         }
-        if (single_df_ident && m > kMaxLocalDictEntries) {
+        if (dict_case || (single_df_ident && m > kMaxLocalDictEntries)) {
             size_t free_b = 0u, total_b = 0u;
             uint64_t eff_free = 0ULL;
             if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
@@ -1682,10 +1701,10 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
                                              : 0ULL;
                 eff_free = (eff_free > 0ULL) ? std::min<uint64_t>(eff_free, arb_rem) : arb_rem;
             }
-            const uint64_t need_b =
-                static_cast<uint64_t>(h_raw_bytes) + n * sizeof(uint32_t) + (64ULL << 20);
-            if (static_cast<uint64_t>(h_raw_bytes) > (2048ULL << 20) ||
-                eff_free == 0ULL || need_b > eff_free / 2ULL) {
+            const uint64_t canon_bytes = dict_case && canonicalize ? h_raw_bytes + 80ULL * m : 0ULL;
+            const uint64_t need_b = h_raw_bytes + n * sizeof(uint32_t) + canon_bytes + (64ULL << 20);
+            if ((!dict_case && h_raw_bytes > (2048ULL << 20)) || eff_free == 0ULL ||
+                need_b > (dict_case ? eff_free : eff_free / 2ULL)) {
                 return TENZZA_EXPR_ERR_UNSUPPORTED;
             }
         }
@@ -1698,7 +1717,8 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             if (!raw_dict.data.Alloc(raw_dict.byte_count, device_id, stream)) {
                 return TENZZA_EXPR_ERR_DEVICE_ALLOC;
             }
-            CopyLocalDictEntriesKernel<<<grid_m, kBlockThreads, 0, stream>>>(
+            if (dict_case) launch_case(raw_dict.data.As<uint8_t>());
+            else CopyLocalDictEntriesKernel<<<grid_m, kBlockThreads, 0, stream>>>(
                 vn_view, d_seg_prefix.As<uint32_t>(), vn.num_segs, m, raw_dict.offs.As<uint32_t>(),
                 raw_dict.data.As<uint8_t>());
             if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
@@ -1708,7 +1728,8 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
 
         // Step 2: Transform M dictionary entries ONCE (skip on identity).
         OwnedDictBuf final_dict(device_id, stream);
-        if (all_identity) {
+        if (dict_case && tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+        if (all_identity || dict_case) {
             final_dict = std::move(raw_dict);
         } else {
             const int32_t trc = ApplyOpChainToDict(

@@ -272,7 +272,7 @@ bool TryEvalStringCmpConstOnTransientDict(ExecRuntimeState &state, const DeviceC
 }
 bool TryEvalInListOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
                                   const TenzzaColumnView *list_view_ptr, uint8_t list_has_null, bool is_not_in, DeviceColumn &out_col) {
-    if (!IsEligibleForTransientDictUnaryLut(state, dict_col)) return false;
+    if (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base || !dict_col.IsTransientDict() || !dict_col.DictCodesPtr()) return false;
     if (list_view_ptr == nullptr && list_has_null == 0u) {
         out_col = MakeConstantColumnOnGpu(Value::BOOLEAN(is_not_in), LogicalType::BOOLEAN, dict_col.row_count, state.device_id);
         state.RecordVariant("expr.in_list", "expr_in_list"); state.RecordKernelLaunch(1ULL);
