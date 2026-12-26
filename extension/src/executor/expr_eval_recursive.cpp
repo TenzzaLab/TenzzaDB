@@ -787,9 +787,6 @@ std::string NormalizeTimeTzUnit(const std::string &raw) {
     if (lu == "seconds") return "second";
     if (lu == "msecs" || lu == "msec") return "millisecond";
     if (lu == "usecs" || lu == "usec") return "microsecond";
-    if (lu == "tz") return "timezone";
-    if (lu == "tz_hour") return "timezone_hour";
-    if (lu == "tz_minute") return "timezone_minute";
     return lu;
 }
 
@@ -823,41 +820,64 @@ bool TryEvalTimeTzOrTstzUnitOnGpu(ExecRuntimeState &state, const DeviceTable &in
     if (sid == LogicalTypeId::TIMESTAMP_TZ &&
         (unit == "timezone" || unit == "timezone_hour" || unit == "timezone_minute")) {
         DeviceColumn src = EvaluateExprOnGpu(state, input, *src_e, site);
+        const int64_t kMaxInf = std::numeric_limits<int64_t>::max();
+        const int64_t kMinInf = -std::numeric_limits<int64_t>::max();
+        const int64_t kShiftUs = 3LL * 86400000000LL;
+        DeviceColumn safe_src;
+        {
+            fused_stage_op::ExprProgBuilder sb(1u, TENZZA_DTYPE_I64);
+            sb.Col(0, 0, TENZZA_DTYPE_I64);
+            sb.ConstI64(1, TENZZA_DTYPE_I64, kMaxInf);
+            sb.ConstI64(2, TENZZA_DTYPE_I64, kMinInf);
+            sb.Emit(TENZZA_EOP_EQUAL, 3, 0, 1, 0, TENZZA_DTYPE_BOOL);
+            sb.Emit(TENZZA_EOP_EQUAL, 4, 0, 2, 0, TENZZA_DTYPE_BOOL);
+            sb.Emit(TENZZA_EOP_OR, 5, 3, 4, 0, TENZZA_DTYPE_BOOL);
+            sb.ConstI64(6, TENZZA_DTYPE_I64, 0LL);
+            sb.Emit(TENZZA_EOP_CASE_WHEN, 7, 5, 6, 0, TENZZA_DTYPE_I64);
+            sb.ConstI64(8, TENZZA_DTYPE_I64, kMaxInf - kShiftUs);
+            sb.ConstI64(9, TENZZA_DTYPE_I64, kMinInf + kShiftUs);
+            sb.ConstI64(10, TENZZA_DTYPE_I64, kShiftUs);
+            sb.Emit(TENZZA_EOP_GREATER_THAN, 11, 7, 8, 0, TENZZA_DTYPE_BOOL);
+            sb.Emit(TENZZA_EOP_SUBTRACT, 12, 7, 10, 0, TENZZA_DTYPE_I64);
+            sb.Emit(TENZZA_EOP_CASE_WHEN, 13, 11, 12, 7, TENZZA_DTYPE_I64);
+            sb.Emit(TENZZA_EOP_LESS_THAN, 14, 13, 9, 0, TENZZA_DTYPE_BOOL);
+            sb.Emit(TENZZA_EOP_ADD, 15, 13, 10, 0, TENZZA_DTYPE_I64);
+            sb.Emit(TENZZA_EOP_CASE_WHEN, 16, 14, 15, 13, TENZZA_DTYPE_I64);
+            safe_src = RunCompiledProgramOnGpu(state, sb.prog, {&src}, LogicalType::TIMESTAMP_TZ);
+        }
         DeviceColumn local_ts;
-        if (!dyn_dispatch::TryEvalExtendedCastOnGpu(state, input, src, LogicalType::TIMESTAMP, false, local_ts)) {
+        if (!dyn_dispatch::TryEvalExtendedCastOnGpu(state, input, safe_src, LogicalType::TIMESTAMP, false, local_ts)) {
             return false;
         }
-        fused_stage_op::ExprProgBuilder b(2u, TENZZA_DTYPE_I64);
+        fused_stage_op::ExprProgBuilder b(3u, TENZZA_DTYPE_I64);
         b.Col(0, 0, TENZZA_DTYPE_I64);
         b.Col(1, 1, TENZZA_DTYPE_I64);
-        b.ConstI64(2, TENZZA_DTYPE_I64, std::numeric_limits<int64_t>::max());
-        b.ConstI64(3, TENZZA_DTYPE_I64, -std::numeric_limits<int64_t>::max());
-        b.Emit(TENZZA_EOP_EQUAL, 4, 0, 2, 0, TENZZA_DTYPE_BOOL);
+        b.Col(2, 2, TENZZA_DTYPE_I64);
+        b.ConstI64(3, TENZZA_DTYPE_I64, kMaxInf);
+        b.ConstI64(4, TENZZA_DTYPE_I64, kMinInf);
         b.Emit(TENZZA_EOP_EQUAL, 5, 0, 3, 0, TENZZA_DTYPE_BOOL);
-        b.Emit(TENZZA_EOP_OR, 6, 4, 5, 0, TENZZA_DTYPE_BOOL);
-        b.ConstI64(7, TENZZA_DTYPE_I64, 0LL);
-        b.Emit(TENZZA_EOP_CASE_WHEN, 8, 6, 7, 1, TENZZA_DTYPE_I64);
-        b.Emit(TENZZA_EOP_CASE_WHEN, 9, 6, 7, 0, TENZZA_DTYPE_I64);
-        b.Emit(TENZZA_EOP_SUBTRACT, 10, 8, 9, 0, TENZZA_DTYPE_I64);
-        b.ConstI64(11, TENZZA_DTYPE_I64, 1000000LL);
-        b.Emit(TENZZA_EOP_DIVIDE, 12, 10, 11, 0, TENZZA_DTYPE_I64);
-        uint8_t val_reg = 12u;
+        b.Emit(TENZZA_EOP_EQUAL, 6, 0, 4, 0, TENZZA_DTYPE_BOOL);
+        b.Emit(TENZZA_EOP_OR, 7, 5, 6, 0, TENZZA_DTYPE_BOOL);
+        b.Emit(TENZZA_EOP_SUBTRACT, 8, 2, 1, 0, TENZZA_DTYPE_I64);
+        b.ConstI64(9, TENZZA_DTYPE_I64, 1000000LL);
+        b.Emit(TENZZA_EOP_DIVIDE, 10, 8, 9, 0, TENZZA_DTYPE_I64);
+        uint8_t val_reg = 10u;
         if (unit == "timezone_hour") {
-            b.ConstI64(13, TENZZA_DTYPE_I64, 3600LL);
+            b.ConstI64(11, TENZZA_DTYPE_I64, 3600LL);
+            b.Emit(TENZZA_EOP_DIVIDE, 12, 10, 11, 0, TENZZA_DTYPE_I64);
+            val_reg = 12u;
+        } else if (unit == "timezone_minute") {
+            b.ConstI64(11, TENZZA_DTYPE_I64, 3600LL);
+            b.Emit(TENZZA_EOP_MOD, 12, 10, 11, 0, TENZZA_DTYPE_I64);
+            b.ConstI64(13, TENZZA_DTYPE_I64, 60LL);
             b.Emit(TENZZA_EOP_DIVIDE, 14, 12, 13, 0, TENZZA_DTYPE_I64);
             val_reg = 14u;
-        } else if (unit == "timezone_minute") {
-            b.ConstI64(13, TENZZA_DTYPE_I64, 3600LL);
-            b.Emit(TENZZA_EOP_MOD, 14, 12, 13, 0, TENZZA_DTYPE_I64);
-            b.ConstI64(15, TENZZA_DTYPE_I64, 60LL);
-            b.Emit(TENZZA_EOP_DIVIDE, 16, 14, 15, 0, TENZZA_DTYPE_I64);
-            val_reg = 16u;
         }
         const uint8_t nreg = static_cast<uint8_t>(val_reg + 1u);
         const uint8_t oreg = static_cast<uint8_t>(val_reg + 2u);
         b.ConstI64(nreg, TENZZA_DTYPE_I64, 0LL, TENZZA_EXPR_INSTR_FLAG_CONST_NULL);
-        b.Emit(TENZZA_EOP_CASE_WHEN, oreg, 6, nreg, val_reg, TENZZA_DTYPE_I64);
-        DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src, &local_ts}, LogicalType::BIGINT);
+        b.Emit(TENZZA_EOP_CASE_WHEN, oreg, 7, nreg, val_reg, TENZZA_DTYPE_I64);
+        DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src, &safe_src, &local_ts}, LogicalType::BIGINT);
         out_col = (fn.return_type == LogicalType::BIGINT) ? std::move(res) : CastColumnOnGpu(state, res, fn.return_type);
         return true;
     }
@@ -1074,17 +1094,7 @@ bool IsPostKeyEncodedNativeGpuFunc(const BoundFunctionExpression &fn, const std:
         (fn.return_type.id() == LogicalTypeId::DATE ||
          fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
          fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ)) return true;
-    if ((lname == "printf" || lname == "format") && !fn.children.empty() && fn.children[0] &&
-        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-        fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        for (size_t i = 1u; i < fn.children.size(); ++i) {
-            if (!fn.children[i]) return false;
-            const LogicalType &ct = fn.children[i]->return_type;
-            if (ResolveColumnType(ct).UsesKeyEncoding() &&
-                ct.id() != LogicalTypeId::UUID && ct.id() != LogicalTypeId::BLOB) return false;
-        }
-        return true;
-    }
+    if (plan::detail::IsKeyEncodedPrintfOrFormatHandledNatively(fn, lname)) return true;
     if ((lname == "concat" || lname == "||" || lname == "concat_ws") &&
         !fn.children.empty() && fn.children.size() <= 255u &&
         fn.return_type.id() == LogicalTypeId::VARCHAR) {

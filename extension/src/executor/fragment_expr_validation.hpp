@@ -59,12 +59,13 @@ inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::
             break;
         }
     }
-    bool has_uni_flag = false;
+    if (!has_non_ascii || pat.size() > 255u) return false;
+    if (rew != nullptr && rew->size() > 255u) return false;
     bool lit_mode = false;
     for (size_t i = 0u; i < opts.size(); ++i) {
         const char ch = opts[i];
-        if (ch == 'm' || ch == 'l') {
-            has_uni_flag = true;
+        if (ch == 'm') {
+            return false;
         }
         if (ch == 'l') {
             lit_mode = true;
@@ -72,14 +73,13 @@ inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::
         if (ch == 'g' && rew == nullptr) {
             return false;
         }
-        if (ch != 'i' && ch != 'c' && ch != 's' && ch != 'p' && ch != 'm' && ch != 'g' &&
-            ch != 'l') {
+        if (ch != 'i' && ch != 'c' && ch != 's' && ch != 'p' && ch != 'g' && ch != 'l') {
             return false;
         }
     }
-    if ((!has_non_ascii && !has_uni_flag) || pat.size() > 255u) return false;
-    if (rew != nullptr && rew->size() > 255u) return false;
-    if (lit_mode) return true;
+    if (lit_mode) {
+        return pat.size() <= 120u;
+    }
     for (size_t i = 0u; i + 1u < pat.size(); ++i) {
         if (pat[i] == '(' && pat[i + 1u] == '?') {
             if (i + 2u < pat.size() && (pat[i + 2u] == '=' || pat[i + 2u] == '!' || pat[i + 2u] == '<')) {
@@ -307,6 +307,7 @@ inline bool ValidateExprDetailsRecursive(const Expression &expr, std::string &fa
                 const std::string pat_str = StringValue::Get(pc.value);
                 const bool nfa_ok =
                     (grp_val >= 0) &&
+                    (nfa_mode != TENZZA_REGEX_NFA_EXTRACT || pat_str.size() <= 120u) &&
                     ValidateRegexNfaWithEngine(pat_str, nullptr, opts_str, nfa_mode, grp_val);
                 if (!nfa_ok &&
                     !CanValidateUniRegexFallbackLocal(pat_str, nullptr, opts_str) &&
@@ -356,8 +357,9 @@ inline bool ValidateExprDetailsRecursive(const Expression &expr, std::string &fa
                         const std::string pat_s = StringValue::Get(pc.value);
                         const std::string rew_s = StringValue::Get(rc.value);
                         std::string dummy_err;
-                        if (ValidateRegexNfaWithEngine(pat_s, &rew_s, opts_str,
-                                                       TENZZA_REGEX_NFA_REPLACE, 0) ||
+                        if ((pat_s.size() <= 120u &&
+                             ValidateRegexNfaWithEngine(pat_s, &rew_s, opts_str,
+                                                        TENZZA_REGEX_NFA_REPLACE, 0)) ||
                             ValidateGeneralRegexpReplace(pat_s, rew_s, opts_str, dummy_err) ||
                             CanValidateUniRegexFallbackLocal(pat_s, &rew_s, opts_str)) {
                             supported = true;

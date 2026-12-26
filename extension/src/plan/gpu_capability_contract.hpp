@@ -706,6 +706,272 @@ inline bool MatchZeroMatListVarcharFusion(const BoundFunctionExpression &fn,
     return true;
 }
 
+inline bool ParsePrintfWidthAndPrecLocal(const std::string &s, size_t &pos, uint8_t &flags,
+                                         uint32_t &w, uint32_t &p) {
+    w = p = 0u;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        w = w * 10u + static_cast<uint32_t>(s[pos++] - '0');
+        if (w > 255u) return false;
+    }
+    if (pos < s.size() && s[pos] == '.') {
+        ++pos;
+        flags |= 16u;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            p = p * 10u + static_cast<uint32_t>(s[pos++] - '0');
+            if (p > 64u) return false;
+        }
+    }
+    return true;
+}
+
+inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpression &fn,
+                                                      const std::string &name) {
+    if ((name != "printf" && name != "format") || fn.children.empty() || !fn.children[0] ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    const LogicalTypeId f0_id = fn.children[0]->return_type.id();
+    if (f0_id != LogicalTypeId::VARCHAR && f0_id != LogicalTypeId::SQLNULL) {
+        return false;
+    }
+    if (!IsConstVarcharOrNull(*fn.children[0])) {
+        return false;
+    }
+    for (size_t i = 1u; i < fn.children.size(); ++i) {
+        if (!fn.children[i]) return false;
+        const LogicalType &ct = fn.children[i]->return_type;
+        if (ResolveColumnType(ct).UsesKeyEncoding() &&
+            ct.id() != LogicalTypeId::UUID && ct.id() != LogicalTypeId::BLOB) {
+            return false;
+        }
+    }
+    if (f0_id == LogicalTypeId::SQLNULL) {
+        return true;
+    }
+    const Value &fv = fn.children[0]->Cast<BoundConstantExpression>().value;
+    if (fv.IsNull()) {
+        return true;
+    }
+    const std::string fmt = StringValue::Get(fv);
+    const size_t num_args = fn.children.size() - 1u;
+    std::vector<bool> arg_used(num_args, false);
+    auto is_flt = [](char ch) {
+        return ch == 'f' || ch == 'F' || ch == 'e' || ch == 'E' || ch == 'g' || ch == 'G';
+    };
+    auto is_sint = [](const LogicalType &t) {
+        return t.IsIntegral() && t.id() != LogicalTypeId::HUGEINT &&
+               t.id() != LogicalTypeId::UHUGEINT;
+    };
+    auto is_fdec = [](const LogicalType &t) {
+        return t.id() == LogicalTypeId::FLOAT || t.id() == LogicalTypeId::DOUBLE ||
+               t.id() == LogicalTypeId::DECIMAL;
+    };
+    auto is_str_arg = [](LogicalTypeId id) {
+        return id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BOOLEAN ||
+               id == LogicalTypeId::DATE || id == LogicalTypeId::TIME ||
+               id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_SEC ||
+               id == LogicalTypeId::TIMESTAMP_MS || id == LogicalTypeId::TIMESTAMP_NS ||
+               id == LogicalTypeId::TIMESTAMP_TZ || id == LogicalTypeId::UUID ||
+               id == LogicalTypeId::BLOB;
+    };
+    if (name == "printf") {
+        size_t next_arg = 0u;
+        for (size_t i = 0u; i < fmt.size(); ++i) {
+            if (fmt[i] != '%') continue;
+            if (i + 1u >= fmt.size()) return false;
+            if (fmt[i + 1u] == '%') { ++i; continue; }
+            size_t j = i + 1u;
+            uint8_t fl = 0u;
+            while (j < fmt.size()) {
+                const char fc = fmt[j];
+                if (fc == '-' || fc == '+' || fc == ' ' || fc == '0' || fc == '#') {
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            uint32_t w = 0u, pr = 0u;
+            if (!ParsePrintfWidthAndPrecLocal(fmt, j, fl, w, pr)) return false;
+            const size_t ls = j;
+            while (j < fmt.size() && fmt[j] == 'l') ++j;
+            if (j >= fmt.size() || j - ls > 2u || next_arg >= num_args ||
+                !fn.children[1u + next_arg]) {
+                return false;
+            }
+            const char sp = fmt[j];
+            const bool is_isp = (sp == 'd' || sp == 'i' || sp == 'u' || sp == 'x' ||
+                                 sp == 'X' || sp == 'o');
+            if (sp != 's' && !is_isp && !is_flt(sp)) return false;
+            const LogicalType &at = fn.children[1u + next_arg]->return_type;
+            if (at.id() == LogicalTypeId::SQLNULL) return true;
+            if ((sp == 's' && (j != ls || !is_str_arg(at.id()))) ||
+                (is_isp && !is_sint(at)) || (is_flt(sp) && !is_fdec(at))) {
+                return false;
+            }
+            arg_used[next_arg++] = true;
+            i = j;
+        }
+    } else {
+        size_t auto_idx = 0u;
+        bool saw_auto = false, saw_man = false;
+        for (size_t i = 0u; i < fmt.size(); ++i) {
+            const char c = fmt[i];
+            if (c == '{') {
+                if (i + 1u < fmt.size() && fmt[i + 1u] == '{') { ++i; continue; }
+                const size_t close = fmt.find('}', i + 1u);
+                if (close == std::string::npos) return false;
+                const std::string in = fmt.substr(i + 1u, close - i - 1u);
+                const size_t col = in.find(':');
+                const std::string ip = (col == std::string::npos) ? in : in.substr(0u, col);
+                const std::string sp = (col == std::string::npos) ? std::string() : in.substr(col + 1u);
+                size_t idx = 0u;
+                if (ip.empty()) {
+                    if (saw_man) return false;
+                    saw_auto = true;
+                    idx = auto_idx++;
+                } else {
+                    if (saw_auto) return false;
+                    saw_man = true;
+                    idx = 0u;
+                    for (size_t k = 0u; k < ip.size(); ++k) {
+                        if (ip[k] < '0' || ip[k] > '9') return false;
+                        idx = idx * 10u + static_cast<size_t>(ip[k] - '0');
+                        if (idx >= num_args) return false;
+                    }
+                }
+                if (idx >= num_args || !fn.children[1u + idx]) return false;
+                const LogicalType &at = fn.children[1u + idx]->return_type;
+                if (at.id() == LogicalTypeId::SQLNULL) return true;
+                if (col != std::string::npos && !sp.empty()) {
+                    size_t k = 0u;
+                    uint8_t fl = 0u;
+                    auto is_al = [](char ch) { return ch == '<' || ch == '>' || ch == '^'; };
+                    if (sp.size() >= 2u && is_al(sp[1])) {
+                        if (static_cast<unsigned char>(sp[0]) >= 0x80u) return false;
+                        k = 2u;
+                    } else if (is_al(sp[0])) {
+                        k = 1u;
+                    }
+                    if (k < sp.size() && (sp[k] == '+' || sp[k] == '-' || sp[k] == ' ')) ++k;
+                    if (k < sp.size() && sp[k] == '#') ++k;
+                    if (k < sp.size() && sp[k] == '0') ++k;
+                    uint32_t w = 0u, pr = 0u;
+                    if (!ParsePrintfWidthAndPrecLocal(sp, k, fl, w, pr)) return false;
+                    char cv = (k < sp.size()) ? sp[k++] : 0;
+                    if (k != sp.size()) return false;
+                    if (cv == 0) {
+                        if (is_sint(at)) cv = 'd';
+                        else if (is_fdec(at)) return false;
+                        else cv = 's';
+                    }
+                    const bool is_ic = (cv == 'd' || cv == 'b' || cv == 'o' ||
+                                        cv == 'x' || cv == 'X');
+                    if ((!is_ic && !is_flt(cv) && cv != 's') ||
+                        (is_ic && ((fl & 16u) || !is_sint(at))) ||
+                        (is_flt(cv) && !is_fdec(at))) {
+                        return false;
+                    }
+                }
+                arg_used[idx] = true;
+                i = close;
+            } else if (c == '}') {
+                if (i + 1u < fmt.size() && fmt[i + 1u] == '}') { ++i; continue; }
+                return false;
+            }
+        }
+    }
+    for (size_t a = 0u; a < num_args; ++a) {
+        if (!arg_used[a]) {
+            if (!fn.children[1u + a] ||
+                fn.children[1u + a]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool HasUnsupportedPrintfOrFormatArgs(const BoundFunctionExpression &fn,
+                                             const std::string &name) {
+    if (fn.children.empty() || !fn.children[0] || !IsConstVarcharOrNull(*fn.children[0])) {
+        return true;
+    }
+    if (fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) {
+        return false;
+    }
+    const Value &fv = fn.children[0]->Cast<BoundConstantExpression>().value;
+    if (fv.IsNull()) {
+        return false;
+    }
+    const std::string fmt = StringValue::Get(fv);
+    const size_t num_args = fn.children.size() - 1u;
+    std::vector<bool> arg_used(num_args, false);
+    if (name == "printf") {
+        size_t next_arg = 0u;
+        for (size_t i = 0u; i < fmt.size(); ++i) {
+            if (fmt[i] != '%') continue;
+            if (i + 1u >= fmt.size()) return false;
+            if (fmt[i + 1u] == '%') { ++i; continue; }
+            size_t j = i + 1u;
+            uint8_t fl = 0u;
+            while (j < fmt.size() && (fmt[j] == '-' || fmt[j] == '+' || fmt[j] == ' ' ||
+                                      fmt[j] == '0' || fmt[j] == '#')) {
+                ++j;
+            }
+            uint32_t w = 0u, pr = 0u;
+            if (!ParsePrintfWidthAndPrecLocal(fmt, j, fl, w, pr)) return false;
+            while (j < fmt.size() && fmt[j] == 'l') ++j;
+            if (j >= fmt.size() || next_arg >= num_args || !fn.children[1u + next_arg]) return false;
+            if (fn.children[1u + next_arg]->return_type.id() == LogicalTypeId::SQLNULL) return false;
+            arg_used[next_arg++] = true;
+            i = j;
+        }
+    } else {
+        size_t auto_idx = 0u;
+        bool saw_auto = false, saw_man = false;
+        for (size_t i = 0u; i < fmt.size(); ++i) {
+            const char c = fmt[i];
+            if (c == '{') {
+                if (i + 1u < fmt.size() && fmt[i + 1u] == '{') { ++i; continue; }
+                const size_t close = fmt.find('}', i + 1u);
+                if (close == std::string::npos) return false;
+                const std::string in = fmt.substr(i + 1u, close - i - 1u);
+                const size_t col = in.find(':');
+                const std::string ip = (col == std::string::npos) ? in : in.substr(0u, col);
+                size_t idx = 0u;
+                if (ip.empty()) {
+                    if (saw_man) return false;
+                    saw_auto = true;
+                    idx = auto_idx++;
+                } else {
+                    if (saw_auto) return false;
+                    saw_man = true;
+                    for (size_t k = 0u; k < ip.size(); ++k) {
+                        if (ip[k] < '0' || ip[k] > '9') return false;
+                        idx = idx * 10u + static_cast<size_t>(ip[k] - '0');
+                        if (idx >= num_args) return false;
+                    }
+                }
+                if (idx >= num_args || !fn.children[1u + idx]) return false;
+                if (fn.children[1u + idx]->return_type.id() == LogicalTypeId::SQLNULL) return false;
+                arg_used[idx] = true;
+                i = close;
+            } else if (c == '}') {
+                if (i + 1u < fmt.size() && fmt[i + 1u] == '}') { ++i; continue; }
+                return false;
+            }
+        }
+    }
+    for (size_t a = 0u; a < num_args; ++a) {
+        if (!arg_used[a] &&
+            (!fn.children[1u + a] ||
+             fn.children[1u + a]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Mirrors expr_eval_recursive.cpp pre-UsesKeyEncoding() GPU dispatch handlers.
 inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
                                             const std::string &name) {
@@ -839,17 +1105,7 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
         }
         return false;
     }
-    if ((name == "printf" || name == "format") && !fn.children.empty() && fn.children[0] &&
-        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-        fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        for (size_t i = 1u; i < fn.children.size(); ++i) {
-            if (!fn.children[i]) return false;
-            const LogicalType &ct = fn.children[i]->return_type;
-            if (ResolveColumnType(ct).UsesKeyEncoding() &&
-                ct.id() != LogicalTypeId::UUID && ct.id() != LogicalTypeId::BLOB) {
-                return false;
-            }
-        }
+    if (IsKeyEncodedPrintfOrFormatHandledNatively(fn, name)) {
         return true;
     }
     if ((name == "concat" || name == "||" || name == "concat_ws") && !fn.children.empty() &&
@@ -915,9 +1171,6 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
             else if (lu == "seconds") lu = "second";
             else if (lu == "msecs" || lu == "msec") lu = "millisecond";
             else if (lu == "usecs" || lu == "usec") lu = "microsecond";
-            else if (lu == "tz") lu = "timezone";
-            else if (lu == "tz_hour") lu = "timezone_hour";
-            else if (lu == "tz_minute") lu = "timezone_minute";
             return is_timetz_unit(lu);
         }
     }
@@ -1135,6 +1388,11 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
               fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ &&
               fn.return_type.IsIntegral())) {
             SetReason(reason_out, "UNSUPPORTED_GPU_FUNCTION: " + fn.function.name);
+            return ExprGpuCapability::UNSUPPORTED;
+        }
+        if ((name == "printf" || name == "format") &&
+            HasUnsupportedPrintfOrFormatArgs(fn, name)) {
+            SetReason(reason_out, "UNSUPPORTED_GPU_PRINTF_FORMAT: " + fn.function.name);
             return ExprGpuCapability::UNSUPPORTED;
         }
         bool any_hugeint = (fn.return_type.id() == LogicalTypeId::HUGEINT);
