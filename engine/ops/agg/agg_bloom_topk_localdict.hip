@@ -1015,10 +1015,17 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                              result->out_key_cols != nullptr &&
                                              (ctx.inline_exprs.inline_key_mask & (1u << k_idx)) == 0u &&
                                              ctx.keys.cols[k_idx].dtype == TENZZA_DTYPE_VARCHAR);
+                                        TenzzaColumnView *kdst_direct =
+                                            direct_code_decode ? &result->out_key_cols[k_idx]
+                                                               : nullptr;
+                                        const uint64_t orig_kdst_cap =
+                                            kdst_direct ? kdst_direct->byte_count : 0ULL;
+                                        bool kdst_mutated = false;
+                                        StreamSyncGuard sg_direct;
                                         uint32_t h_miss = 1u;
                                         int32_t direct_skip_key = -1;
                                         if (direct_code_decode) {
-                                            TenzzaColumnView *kdst = &result->out_key_cols[k_idx];
+                                            TenzzaColumnView *kdst = kdst_direct;
                                             if (kdst->d_offs != nullptr && kdst->d_lens != nullptr &&
                                                 !HipFail(hipMemsetAsync(
                                                     d_sel_reps.ptr, 0,
@@ -1066,6 +1073,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                     kdst->row_count = out_groups;
                                                     kdst->byte_count = static_cast<uint64_t>(total_b);
                                                     kdst->has_nulls = (any_null != 0u) ? 1u : 0u;
+                                                    kdst_mutated = true;
                                                     if (avail_b > 0ULL &&
                                                         static_cast<uint64_t>(total_b) > avail_b) {
                                                         result->out_num_groups = out_groups;
@@ -1077,6 +1085,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                         if (!kdst->d_data) {
                                                             copy_ok = false;
                                                         } else {
+                                                            sg_direct.Arm(stream);
                                                             A7DictFsstWinKeyCopyKernel<<<
                                                                 wgrid, kBlockThreads, 0, stream>>>(
                                                                 vn_view, d_win_eids.As<uint32_t>(),
@@ -1117,6 +1126,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                         }
                                         if (all_unfiltered_cstar && h_miss == 0u) {
                                             DeviceBuf d_ld_soa_buf;
+                                            StreamSyncGuard sg_cstar;
                                             AggSoaSet ld_soa{};
                                             const size_t ld_soa_bytes =
                                                 EstimateAggSoaBytes(ctx.aggs, out_groups, false);
@@ -1125,6 +1135,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                               d_ld_soa_buf.bytes);
                                                 if (AllocAndInitAggSoa(ctx.aggs, out_groups, lba,
                                                                        stream, ld_soa, false)) {
+                                                    sg_cstar.Arm(stream);
                                                     bool cp_ok = true;
                                                     for (uint32_t a = 0u; a < ctx.aggs.num_aggs;
                                                          ++a) {
@@ -1146,6 +1157,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                             nullptr, nullptr, direct_skip_key);
                                                         handled_out = true;
                                                         if (mrc != TENZZA_AGG_OK) return mrc;
+                                                        sg_cstar.Disarm();
+                                                        sg_direct.Disarm();
                                                         result->executed_variant =
                                                             TENZZA_AGG_VARIANT_A7_BLOOM_TOPK;
                                                         result->spill_triggered = 0u;
@@ -1321,11 +1334,12 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                                             result, tracker,
                                                                             nullptr, nullptr,
                                                                             direct_skip_key);
-                                                                    sg.Disarm();
                                                                     handled_out = true;
                                                                     if (mrc != TENZZA_AGG_OK) {
                                                                         return mrc;
                                                                     }
+                                                                    sg.Disarm();
+                                                                    sg_direct.Disarm();
                                                                     result->executed_variant =
                                                                         TENZZA_AGG_VARIANT_A7_BLOOM_TOPK;
                                                                     result->spill_triggered = 0u;
@@ -1338,6 +1352,11 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                     }
                                                 }
                                             }
+                                        }
+                                        if (kdst_mutated && kdst_direct != nullptr) {
+                                            kdst_direct->byte_count = orig_kdst_cap;
+                                            kdst_direct->row_count = 0ULL;
+                                            kdst_direct->has_nulls = 0u;
                                         }
                                     }
                                 }

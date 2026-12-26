@@ -184,7 +184,8 @@ struct VarcharDictInMeta {
 
 inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
                                  std::vector<std::shared_ptr<void>> &pins, VarcharSrcDev &out,
-                                 VarcharDictInMeta *dict_meta = nullptr) {
+                                 VarcharDictInMeta *dict_meta = nullptr,
+                                 bool allow_transient_dict = false) {
     out = VarcharSrcDev{};
     if (dict_meta != nullptr) *dict_meta = VarcharDictInMeta{};
     if (v.dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_EXPR_ERR_INVALID_ARG;
@@ -276,7 +277,7 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
         out.tdict_valid_bits = v.d_dict_valid_bits;
         out.tdict_indexed_row_ids = v.d_indexed_row_ids;
         out.tdict_cardinality = v.dict_cardinality;
-        if (dict_meta != nullptr && v.dict_cardinality > 0u &&
+        if (allow_transient_dict && dict_meta != nullptr && v.dict_cardinality > 0u &&
             static_cast<uint64_t>(v.dict_cardinality) < v.row_count &&
             v.dict_cardinality <= (1u << 25u)) {
             dict_meta->eligible = true;
@@ -1262,6 +1263,7 @@ __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen
     may_be_valid_ovf = false;
     bool skipping_lead = !preserve_ws;
     bool hit_cap = false;
+    const uint32_t payload_cap = (!preserve_ws && cap > 1u) ? (cap - 1u) : cap;
 
     auto emit_byte = [&](uint8_t b) -> bool {
         if (skipping_lead) {
@@ -1269,13 +1271,18 @@ __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen
             skipping_lead = false;
         }
         if (!hit_cap) {
-            if (out_len < cap) {
+            if (out_len < payload_cap) {
                 buf[out_len++] = b;
                 return true;
             }
             hit_cap = true;
         }
-        if (!preserve_ws && IsAsciiSpace(b)) return true;
+        if (!preserve_ws && IsAsciiSpace(b)) {
+            if (out_len == payload_cap && out_len < cap) {
+                buf[out_len++] = static_cast<uint8_t>(' ');
+            }
+            return true;
+        }
         if (!preserve_ws && out_len > 0u) {
             const uint8_t b0 = buf[0];
             may_be_valid_ovf = (b0 == '+' || b0 == '-' || b0 == '.' ||
@@ -2325,7 +2332,7 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     std::vector<std::shared_ptr<void>> pins;
     VarcharSrcDev src_dev{};
     VarcharDictInMeta dict_meta{};
-    const int32_t rrc = ResolveVarcharSrc(*str_col, device_id, pins, src_dev, &dict_meta);
+    const int32_t rrc = ResolveVarcharSrc(*str_col, device_id, pins, src_dev, &dict_meta, true);
     if (rrc != TENZZA_EXPR_OK) return rrc;
 
     DefaultStreamFence fence;

@@ -1396,6 +1396,7 @@ inline int32_t EvalUnicodeRegexOpsHost(const TenzzaColumnView *inputs, uint32_t 
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
         if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
+        ScopedDeviceBuf b_data(device_id), b_valid(device_id);
         StreamSyncGuard guard(stream);
         if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         BumpAlloc ba(sc.d_base(), sc.d_cap());
@@ -1423,7 +1424,6 @@ inline int32_t EvalUnicodeRegexOpsHost(const TenzzaColumnView *inputs, uint32_t 
             return TENZZA_STRING_OK;
         }
         const size_t esz = (out_dt == TENZZA_DTYPE_I64) ? sizeof(int64_t) : sizeof(uint8_t);
-        ScopedDeviceBuf b_data(device_id), b_valid(device_id);
         if (!b_data.Alloc(nrows * esz) || !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
             return TENZZA_STRING_ERR_DEVICE_ALLOC;
         }

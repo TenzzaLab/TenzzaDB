@@ -1106,7 +1106,7 @@ __global__ void DistinctSingleSegDfMultiGroupHashKernel(
         uint64_t sl = SplitMix64(key) & cap_mask;
         bool ok = false;
         for (uint64_t p = 0ULL; p < max_probe; ++p) {
-            const uint64_t cur = d_ht[sl];
+            const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&d_ht[sl]);
             if (cur == key) {
                 ok = true;
                 break;
@@ -1182,8 +1182,8 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
         }
         const uint64_t est_pairs =
             std::min<uint64_t>(num_rows, std::max<uint64_t>(vn->h_segs[0].num_entries, num_groups));
-        uint64_t ht_cap = std::clamp<uint64_t>(NextPow2(est_pairs * 2ULL), 1024ULL, 67108864ULL);
-        const uint64_t max_ht_cap = 67108864ULL;
+        const uint64_t max_ht_cap = 134217728ULL;
+        uint64_t ht_cap = std::clamp<uint64_t>(NextPow2(est_pairs * 2ULL), 1024ULL, max_ht_cap);
         while (ht_cap > 1024ULL &&
                (ht_cap * sizeof(uint64_t) + 4096ULL > scratch_cap ||
                 (tracker.budget_bytes > 0ULL &&
@@ -1201,6 +1201,7 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
             std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
         DeviceBuf d_ovf;
         if (!d_ovf.Alloc(sizeof(uint32_t), &tracker)) return TENZZA_AGG_OK;
+        bool launched_any = false;
         for (uint32_t attempt = 0u; attempt < 3u; ++attempt) {
             const uint64_t need_b = ht_cap * sizeof(uint64_t);
             if (need_b + 4096ULL > scratch_cap ||
@@ -1214,9 +1215,14 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
                 HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
                                        static_cast<size_t>(num_groups) * sizeof(uint64_t),
                                        stream))) {
+                (void)FastDistSyncStream(stream);
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
-            const uint64_t max_probe = std::min<uint64_t>(128ULL, ht_cap);
+            launched_any = true;
+            const bool is_last_try = (ht_cap >= max_ht_cap) || (attempt == 2u);
+            const uint64_t max_probe =
+                is_last_try ? std::min<uint64_t>(512ULL, ht_cap)
+                            : std::min<uint64_t>(256ULL, ht_cap);
             DistinctSingleSegDfMultiGroupHashKernel<<<grid, kBlockThreads, 0, stream>>>(
                 vn_view, d_global_filter, lfilt, d_row_ids_or_null, d_row_gids, num_rows,
                 static_cast<uint32_t>(num_groups), d_ht.As<uint64_t>(), ht_cap - 1ULL, max_probe,
@@ -1226,6 +1232,7 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
                 HipFail(hipMemcpyAsync(h_meta, d_ovf.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                        stream)) ||
                 !FastDistSyncStream(stream)) {
+                (void)FastDistSyncStream(stream);
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             std::memcpy(&h_ovf, h_meta, sizeof(uint32_t));
@@ -1235,6 +1242,11 @@ int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
             }
             if (ht_cap >= max_ht_cap) break;
             ht_cap = std::min<uint64_t>(max_ht_cap, ht_cap << 1u);
+        }
+        if (launched_any &&
+            HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
+                                   static_cast<size_t>(num_groups) * sizeof(uint64_t), stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         return TENZZA_AGG_OK;
     }

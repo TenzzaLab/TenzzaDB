@@ -47,24 +47,8 @@ struct FmtSpecDesc {
 static_assert(sizeof(FmtSpecDesc) == 8u, "FmtSpecDesc must be 8 bytes");
 
 TENZZA_HD TENZZA_FORCEINLINE bool IsSupportedFmtConv(uint8_t ch) {
-    switch (ch) {
-    case 'd':
-    case 'u':
-    case 'x':
-    case 'X':
-    case 'o':
-    case 'b':
-    case 'f':
-    case 'F':
-    case 'e':
-    case 'E':
-    case 'g':
-    case 'G':
-    case 's':
-        return true;
-    default:
-        return false;
-    }
+    return ch == 'd' || ch == 'u' || ch == 'x' || ch == 'X' || ch == 'o' || ch == 'b' ||
+           ch == 'f' || ch == 'F' || ch == 'e' || ch == 'E' || ch == 'g' || ch == 'G' || ch == 's';
 }
 
 // Parses a single printf conversion specifier `%[flags][width][.prec][length]conv`.
@@ -75,28 +59,14 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParsePrintfSpec(const uint8_t *pat, uint32_t l
     uint32_t p = 1u;
     while (p < len) {
         const uint8_t c = pat[p];
-        if (c == static_cast<uint8_t>('-')) {
-            out.align = kFmtAlignLeft;
-            ++p;
-        } else if (c == static_cast<uint8_t>('+')) {
-            out.flags |= kFmtFlagPlus;
-            ++p;
-        } else if (c == static_cast<uint8_t>(' ')) {
-            out.flags |= kFmtFlagSpace;
-            ++p;
-        } else if (c == static_cast<uint8_t>('#')) {
-            out.flags |= kFmtFlagAlt;
-            ++p;
-        } else if (c == static_cast<uint8_t>('0')) {
-            out.flags |= kFmtFlagZeroPad;
-            ++p;
-        } else {
-            break;
-        }
+        if (c == static_cast<uint8_t>('-')) { out.align = kFmtAlignLeft; ++p; }
+        else if (c == static_cast<uint8_t>('+')) { out.flags |= kFmtFlagPlus; ++p; }
+        else if (c == static_cast<uint8_t>(' ')) { out.flags |= kFmtFlagSpace; ++p; }
+        else if (c == static_cast<uint8_t>('#')) { out.flags |= kFmtFlagAlt; ++p; }
+        else if (c == static_cast<uint8_t>('0')) { out.flags |= kFmtFlagZeroPad; ++p; }
+        else { break; }
     }
-    if (out.align == kFmtAlignLeft) {
-        out.flags &= static_cast<uint8_t>(~kFmtFlagZeroPad);
-    }
+    if (out.align == kFmtAlignLeft) out.flags &= static_cast<uint8_t>(~kFmtFlagZeroPad);
     uint32_t w = 0u;
     while (p < len && pat[p] >= static_cast<uint8_t>('0') && pat[p] <= static_cast<uint8_t>('9')) {
         w = w * 10u + static_cast<uint32_t>(pat[p++] - static_cast<uint8_t>('0'));
@@ -135,51 +105,28 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseFormatSpec(const uint8_t *pat, uint32_t l
                                                   uint8_t default_conv, FmtSpecDesc &out) {
     out = FmtSpecDesc{1u, default_conv, kFmtAlignDefault, static_cast<uint8_t>(' '), 0u, 0u, 0u, 0u};
     if (!pat && len > 0u) return false;
-    uint32_t p = 0u;
-    uint32_t end = len;
-    if (len >= 2u && pat[0] == static_cast<uint8_t>('{') &&
-        pat[len - 1u] == static_cast<uint8_t>('}')) {
-        p = 1u;
-        end = len - 1u;
-        if (p < end && pat[p] == static_cast<uint8_t>(':')) {
-            ++p;
-        } else if (p != end) {
-            return false;
-        }
+    uint32_t p = 0u, end = len;
+    if (len >= 2u && pat[0] == static_cast<uint8_t>('{') && pat[len - 1u] == static_cast<uint8_t>('}')) {
+        p = 1u; end = len - 1u;
+        if (p < end && pat[p] == static_cast<uint8_t>(':')) { ++p; } else if (p != end) { return false; }
     }
     auto decode_align = [](uint8_t c) -> uint8_t {
         if (c == static_cast<uint8_t>('<')) return kFmtAlignLeft;
         if (c == static_cast<uint8_t>('>')) return kFmtAlignRight;
-        if (c == static_cast<uint8_t>('^')) return kFmtAlignCenter;
-        return 0u;
+        return (c == static_cast<uint8_t>('^')) ? kFmtAlignCenter : 0u;
     };
     if (p + 1u < end && pat[p] < 0x80u && decode_align(pat[p + 1u]) != 0u) {
-        out.fill_ch = pat[p];
-        out.align = decode_align(pat[p + 1u]);
-        p += 2u;
+        out.fill_ch = pat[p]; out.align = decode_align(pat[p + 1u]); p += 2u;
     } else if (p < end && decode_align(pat[p]) != 0u) {
-        out.align = decode_align(pat[p]);
-        ++p;
+        out.align = decode_align(pat[p++]);
     }
     if (p < end) {
-        if (pat[p] == static_cast<uint8_t>('+')) {
-            out.flags |= kFmtFlagPlus;
-            ++p;
-        } else if (pat[p] == static_cast<uint8_t>(' ')) {
-            out.flags |= kFmtFlagSpace;
-            ++p;
-        } else if (pat[p] == static_cast<uint8_t>('-')) {
-            ++p;
-        }
+        if (pat[p] == static_cast<uint8_t>('+')) { out.flags |= kFmtFlagPlus; ++p; }
+        else if (pat[p] == static_cast<uint8_t>(' ')) { out.flags |= kFmtFlagSpace; ++p; }
+        else if (pat[p] == static_cast<uint8_t>('-')) { ++p; }
     }
-    if (p < end && pat[p] == static_cast<uint8_t>('#')) {
-        out.flags |= kFmtFlagAlt;
-        ++p;
-    }
-    if (p < end && pat[p] == static_cast<uint8_t>('0')) {
-        out.flags |= kFmtFlagZeroPad;
-        ++p;
-    }
+    if (p < end && pat[p] == static_cast<uint8_t>('#')) { out.flags |= kFmtFlagAlt; ++p; }
+    if (p < end && pat[p] == static_cast<uint8_t>('0')) { out.flags |= kFmtFlagZeroPad; ++p; }
     uint32_t w = 0u;
     while (p < end && pat[p] >= static_cast<uint8_t>('0') && pat[p] <= static_cast<uint8_t>('9')) {
         w = w * 10u + static_cast<uint32_t>(pat[p++] - static_cast<uint8_t>('0'));
@@ -187,24 +134,18 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseFormatSpec(const uint8_t *pat, uint32_t l
     }
     out.width = static_cast<uint8_t>(w);
     if (p < end && pat[p] == static_cast<uint8_t>('.')) {
-        ++p;
-        out.flags |= kFmtFlagHasPrec;
-        if (p >= end || pat[p] < static_cast<uint8_t>('0') || pat[p] > static_cast<uint8_t>('9')) {
-            return false;
-        }
+        ++p; out.flags |= kFmtFlagHasPrec;
+        if (p >= end || pat[p] < static_cast<uint8_t>('0') || pat[p] > static_cast<uint8_t>('9')) return false;
         uint32_t pr = 0u;
-        while (p < end && pat[p] >= static_cast<uint8_t>('0') &&
-               pat[p] <= static_cast<uint8_t>('9')) {
+        while (p < end && pat[p] >= static_cast<uint8_t>('0') && pat[p] <= static_cast<uint8_t>('9')) {
             pr = pr * 10u + static_cast<uint32_t>(pat[p++] - static_cast<uint8_t>('0'));
             if (pr > 64u) return false;
         }
         out.prec = static_cast<uint8_t>(pr);
     }
     if (p < end) {
-        if (p + 1u != end) return false;
-        const uint8_t conv = pat[p];
-        if (!IsSupportedFmtConv(conv)) return false;
-        out.conv = conv;
+        if (p + 1u != end || !IsSupportedFmtConv(pat[p])) return false;
+        out.conv = pat[p];
     }
     return IsSupportedFmtConv(out.conv);
 }
@@ -243,29 +184,23 @@ struct BigUInt {
     uint32_t n;
 
     TENZZA_HD TENZZA_FORCEINLINE void SetU64(uint64_t v) {
-        w[0] = static_cast<uint32_t>(v & 0xFFFFFFFFULL);
-        w[1] = static_cast<uint32_t>(v >> 32u);
+        w[0] = static_cast<uint32_t>(v & 0xFFFFFFFFULL); w[1] = static_cast<uint32_t>(v >> 32u);
         n = (w[1] != 0u) ? 2u : ((w[0] != 0u) ? 1u : 0u);
     }
-
     TENZZA_HD TENZZA_FORCEINLINE void MulSmall(uint32_t m) {
         uint64_t carry = 0ULL;
         for (uint32_t i = 0u; i < n; ++i) {
             const uint64_t prod = static_cast<uint64_t>(w[i]) * static_cast<uint64_t>(m) + carry;
-            w[i] = static_cast<uint32_t>(prod & 0xFFFFFFFFULL);
-            carry = prod >> 32u;
+            w[i] = static_cast<uint32_t>(prod & 0xFFFFFFFFULL); carry = prod >> 32u;
         }
         if (carry != 0ULL && n < 40u) w[n++] = static_cast<uint32_t>(carry);
     }
-
     TENZZA_HD TENZZA_FORCEINLINE void ShiftLeft(uint32_t bits) {
         if (n == 0u || bits == 0u) return;
-        const uint32_t words = bits >> 5u;
-        const uint32_t rem = bits & 31u;
+        const uint32_t words = bits >> 5u, rem = bits & 31u;
         if (words > 0u) {
             const uint32_t new_n = (n + words < 40u) ? (n + words) : 40u;
-            for (int32_t i = static_cast<int32_t>(new_n) - 1;
-                 i >= static_cast<int32_t>(words); --i) {
+            for (int32_t i = static_cast<int32_t>(new_n) - 1; i >= static_cast<int32_t>(words); --i) {
                 w[i] = w[i - static_cast<int32_t>(words)];
             }
             for (uint32_t i = 0u; i < words && i < 40u; ++i) w[i] = 0u;
@@ -275,19 +210,14 @@ struct BigUInt {
             uint32_t carry = 0u;
             for (uint32_t i = 0u; i < n; ++i) {
                 const uint32_t next_c = w[i] >> (32u - rem);
-                w[i] = (w[i] << rem) | carry;
-                carry = next_c;
+                w[i] = (w[i] << rem) | carry; carry = next_c;
             }
             if (carry != 0u && n < 40u) w[n++] = carry;
         }
         while (n > 0u && w[n - 1u] == 0u) --n;
     }
-
     TENZZA_HD TENZZA_FORCEINLINE void MulPow5(uint32_t p) {
-        while (p >= 13u) {
-            MulSmall(1220703125u);
-            p -= 13u;
-        }
+        while (p >= 13u) { MulSmall(1220703125u); p -= 13u; }
         uint32_t f = 1u;
         for (uint32_t i = 0u; i < p; ++i) f *= 5u;
         if (f > 1u) MulSmall(f);
@@ -1337,41 +1267,48 @@ TENZZA_HD TENZZA_FORCEINLINE bool ComputeFloatEiselLemire(uint64_t mant, int64_t
     if (sh > 64) { out = sign_bit; return true; }
     if (sh == 64) return false;
     const uint64_t rem_hi = hi & ((1ULL << static_cast<uint32_t>(sh)) - 1ULL), half = 1ULL << static_cast<uint32_t>(sh - 1);
-    if (mid >= (~0ULL - 9ULL) || (rem_hi == half && mid == 0ULL)) return false;
-    out = PackIeee754Bits((hi >> static_cast<uint32_t>(sh)) + ((rem_hi >= half) ? 1ULL : 0ULL), biased, neg, is_f32);
+    uint64_t sig = hi >> static_cast<uint32_t>(sh);
+    if (biased > 0 && q >= 0LL && q <= (is_f32 ? 10LL : 23LL)) {
+        if (rem_hi > half || (rem_hi == half && (mid != 0ULL || (sig & 1ULL) != 0ULL))) ++sig;
+        out = PackIeee754Bits(sig, biased, neg, is_f32); return true;
+    }
+    if (mid >= (~0ULL - 9ULL) || (rem_hi == half && mid == 0ULL)) {
+        if (biased > 0 && q < 0LL && q >= (is_f32 ? -17LL : -4LL)) {
+            if (rem_hi == half || rem_hi + 1ULL == half) {
+                uint64_t p5 = 1ULL; for (int64_t k = 0LL; k < -q; ++k) p5 *= 5ULL;
+                uint64_t rlo = 0ULL, rhi = 0ULL, llo = mant, lhi = 0ULL;
+                flt::Umul128((sig << 1u) | 1ULL, p5, rlo, rhi);
+                const int32_t s2 = (biased - bias - p_bits) - static_cast<int32_t>(q);
+                if (s2 > 0 && s2 < 64) { const uint32_t u = static_cast<uint32_t>(s2); rhi = (rhi << u) | (rlo >> (64u - u)); rlo <<= u; }
+                else if (s2 < 0 && -s2 < 64) { const uint32_t u = static_cast<uint32_t>(-s2); lhi = llo >> (64u - u); llo <<= u; }
+                else if (s2 != 0) { return false; }
+                if ((lhi > rhi) || (lhi == rhi && llo > rlo) || (lhi == rhi && llo == rlo && (sig & 1ULL) != 0ULL)) ++sig;
+            } else if (rem_hi > half) { ++sig; }
+            out = PackIeee754Bits(sig, biased, neg, is_f32); return true;
+        }
+        return false;
+    }
+    out = PackIeee754Bits(sig + ((rem_hi >= half) ? 1ULL : 0ULL), biased, neg, is_f32);
     return true;
 #else
     (void)mant; (void)q; (void)neg; (void)is_f32; (void)out; return false;
 #endif
 }
-TENZZA_HD TENZZA_FORCEINLINE uint64_t ParseFloatBigUIntFallback(const uint8_t *s, uint32_t start, uint32_t end,
-                                                                int64_t exp_num, bool neg, bool is_f32) {
+TENZZA_HD TENZZA_FORCEINLINE uint64_t BigUIntRoundFloat(const uint8_t *digs, uint32_t nd,
+                                                        int32_t dec_pt, bool add_one, bool neg, bool is_f32) {
     const uint64_t sign_bit = neg ? (1ULL << (is_f32 ? 31u : 63u)) : 0ULL;
     const uint64_t inf_bits = sign_bit | (is_f32 ? 0x7F800000ULL : 0x7FF0000000000000ULL);
-    uint8_t digs[82]; uint32_t nd = 0u; int64_t dec_pt = 0LL; bool seen_dot = false, trunc = false;
-    for (uint32_t p = start; p < end; ++p) {
-        const uint8_t c = s[p];
-        if (IsAsciiDigit(c)) {
-            const uint8_t d = static_cast<uint8_t>(c - static_cast<uint8_t>('0'));
-            if (nd > 0u || d != 0u) { if (nd < 80u) digs[nd++] = d; else if (d != 0u) trunc = true; if (!seen_dot) ++dec_pt; }
-            else if (seen_dot) { --dec_pt; }
-        } else if (c == static_cast<uint8_t>('.')) { seen_dot = true; } else if (c != static_cast<uint8_t>('_')) { break; }
-    }
-    if (nd == 0u) return sign_bit;
-    dec_pt += exp_num;
-    if (dec_pt > (is_f32 ? 40LL : 310LL)) return inf_bits;
-    if (dec_pt < (is_f32 ? -48LL : -326LL)) return sign_bit;
-    if (trunc) digs[nd++] = 1u;
-    const int32_t q10 = static_cast<int32_t>(dec_pt) - static_cast<int32_t>(nd);
+    const int32_t q10 = dec_pt - static_cast<int32_t>(nd);
     BigUInt num{}, den{}; num.SetU64(0ULL); den.SetU64(1ULL);
     for (uint32_t i = 0u; i < nd; i += 9u) {
         uint32_t chunk = 0u, mult = 1u;
         for (uint32_t j = 0u; j < 9u && (i + j) < nd; ++j) { chunk = chunk * 10u + digs[i + j]; mult *= 10u; }
         num.MulSmall(mult); num.AddSmall(chunk);
     }
-    if (q10 >= 0) num.MulPow5(static_cast<uint32_t>(q10)); else den.MulPow5(static_cast<uint32_t>(-q10));
+    if (add_one) num.AddSmall(1u);
+    if (q10 >= 0) { num.MulPow5(static_cast<uint32_t>(q10)); } else { den.MulPow5(static_cast<uint32_t>(-q10)); }
     int32_t diff = num.BitLen() - den.BitLen();
-    if (diff > 0) den.ShiftLeft(static_cast<uint32_t>(diff)); else if (diff < 0) num.ShiftLeft(static_cast<uint32_t>(-diff));
+    if (diff > 0) { den.ShiftLeft(static_cast<uint32_t>(diff)); } else if (diff < 0) { num.ShiftLeft(static_cast<uint32_t>(-diff)); }
     if (BigUInt::Cmp(num, den) < 0) { num.ShiftLeft(1u); --diff; }
     const int32_t p_bits = is_f32 ? 24 : 53, biased = diff + q10 + (is_f32 ? 127 : 1023);
     if (biased >= (is_f32 ? 255 : 2047)) return inf_bits;
@@ -1386,6 +1323,65 @@ TENZZA_HD TENZZA_FORCEINLINE uint64_t ParseFloatBigUIntFallback(const uint8_t *s
     const int32_t rc = BigUInt::Cmp(num, den);
     if (rc > 0 || (rc == 0 && (sig & 1ULL) != 0ULL)) ++sig;
     return PackIeee754Bits(sig, biased, neg, is_f32);
+}
+TENZZA_HD TENZZA_FORCEINLINE uint64_t ParseFloatBigUIntFallback(const uint8_t *s, uint32_t start, uint32_t end,
+                                                                bool neg, bool is_f32) {
+    const uint64_t sign_bit = neg ? (1ULL << (is_f32 ? 31u : 63u)) : 0ULL;
+    const uint64_t inf_bits = sign_bit | (is_f32 ? 0x7F800000ULL : 0x7FF0000000000000ULL);
+    uint8_t digs[80]; uint32_t nd = 0u, sig_start = end, p = start;
+    int64_t dec_pt = 0LL; bool seen_dot = false, trunc = false;
+    for (; p < end; ++p) {
+        const uint8_t c = s[p];
+        if (IsAsciiDigit(c)) {
+            const uint8_t d = static_cast<uint8_t>(c - static_cast<uint8_t>('0'));
+            if (nd > 0u || d != 0u) {
+                if (nd == 0u) sig_start = p;
+                if (nd < 80u) { digs[nd++] = d; } else if (d != 0u) { trunc = true; }
+                if (!seen_dot) ++dec_pt;
+            } else if (seen_dot) { --dec_pt; }
+        } else if (c == static_cast<uint8_t>('.') && !seen_dot) { seen_dot = true; } else { break; }
+    }
+    const uint32_t parse_end = p;
+    if (nd == 0u) return sign_bit;
+    if (p < end && (s[p] == static_cast<uint8_t>('e') || s[p] == static_cast<uint8_t>('E'))) {
+        ++p; const bool eneg = (p < end && s[p] == static_cast<uint8_t>('-'));
+        if (eneg || (p < end && s[p] == static_cast<uint8_t>('+'))) ++p;
+        int64_t le = 0LL;
+        while (p < end && IsAsciiDigit(s[p])) {
+            if (le < 0x10000LL) le = le * 10LL + static_cast<int64_t>(s[p] - static_cast<uint8_t>('0'));
+            ++p;
+        }
+        dec_pt += eneg ? -le : le;
+    }
+    if (dec_pt > (is_f32 ? 40LL : 310LL)) return inf_bits;
+    if (dec_pt < (is_f32 ? -48LL : -326LL)) return sign_bit;
+    const int32_t dp = static_cast<int32_t>(dec_pt);
+    const uint64_t lo = BigUIntRoundFloat(digs, nd, dp, false, neg, is_f32);
+    if (!trunc) return lo;
+    const uint64_t hi = BigUIntRoundFloat(digs, nd, dp, true, neg, is_f32);
+    if (lo == hi) return lo;
+    const uint64_t alo = lo & ~sign_bit;
+    const uint32_t mb = is_f32 ? 23u : 52u;
+    const int32_t bias = is_f32 ? 127 : 1023, eb = static_cast<int32_t>(alo >> mb), k = dp - 1;
+    const uint64_t frac = alo & ((1ULL << mb) - 1ULL);
+    const uint64_t m = (eb == 0) ? (2ULL * frac + 1ULL) : (2ULL * ((1ULL << mb) | frac) + 1ULL);
+    const int32_t p2 = ((eb == 0) ? (-bias - static_cast<int32_t>(mb)) : (eb - bias - static_cast<int32_t>(mb) - 1)) - k;
+    BigUInt num{}, den{}; num.SetU64(m); den.SetU64(1ULL);
+    if (p2 > 0) { num.ShiftLeft(static_cast<uint32_t>(p2)); } else if (p2 < 0) { den.ShiftLeft(static_cast<uint32_t>(-p2)); }
+    if (k < 0) { num.MulPow5(static_cast<uint32_t>(-k)); } else if (k > 0) { den.MulPow5(static_cast<uint32_t>(k)); }
+    int32_t cmp = 0;
+    for (uint32_t q = sig_start; q < parse_end; ++q) {
+        if (s[q] == static_cast<uint8_t>('.')) continue;
+        const uint32_t ds = static_cast<uint32_t>(s[q] - static_cast<uint8_t>('0')), dm = num.DivDigit(den);
+        if (ds != dm) { cmp = (ds > dm) ? 1 : -1; break; }
+        num.MulSmall(10u);
+        if (num.n == 0u) {
+            for (uint32_t r = q + 1u; r < parse_end; ++r) { if (s[r] > '0' && s[r] <= '9') { cmp = 1; break; } }
+            break;
+        }
+    }
+    if (cmp == 0 && num.n != 0u) cmp = -1;
+    return (cmp > 0 || (cmp == 0 && (lo & 1ULL) != 0ULL)) ? hi : lo;
 }
 TENZZA_HD TENZZA_FORCEINLINE bool ParseFloatDuckDB(const uint8_t *s, uint32_t len, bool is_f32, uint64_t &out) {
     uint32_t p = 0u;
@@ -1485,7 +1481,7 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseFloatDuckDB(const uint8_t *s, uint32_t le
     uint64_t r1 = 0ULL;
     bool ok = ComputeFloatEiselLemire(mant, exp, neg, is_f32, r1);
     if (ok && too_many) { uint64_t r2 = 0ULL; ok = ComputeFloatEiselLemire(mant + 1ULL, exp, neg, is_f32, r2) && (r1 == r2); }
-    out = ok ? r1 : ParseFloatBigUIntFallback(s, start_digits, num_end, exp_num, neg, is_f32);
+    out = ok ? r1 : ParseFloatBigUIntFallback(s, start_digits, num_end, neg, is_f32);
     return true;
 }
 TENZZA_HD TENZZA_FORCEINLINE uint32_t CastBoolToString(bool v, uint8_t *dst_or_null) {
