@@ -628,7 +628,7 @@ __device__ __forceinline__ bool ProbeVarcharInHashDev(
 }
 
 __global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesInListKernel(
-    tenzza::storage::internal::FlexStrColDev flex, uint32_t total_entries,
+    VarcharSrcDev col_src, uint8_t dict_kind, uint32_t total_entries,
     const uint32_t *d_seg_entry_base, const uint8_t *list_data, const uint32_t *list_offsets,
     const uint32_t *list_lengths, const uint32_t *d_ht_idx, const uint64_t *d_ht_hash,
     size_t cap_mask, uint8_t *d_entry_res) {
@@ -639,42 +639,42 @@ __global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesInListKernel(
         VarcharNativeRowSpan sp{};
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        if (flex.kind == 2) {
-            if (eid > 0u && eid <= flex.dict_num_unique) {
-                sp.len = flex.d_dict_len[eid];
-                sp.ptr = (sp.len > 0u) ? (flex.d_dict_bytes + flex.d_dict_off[eid]) : nullptr;
+        if (dict_kind == 2u) {
+            if (eid >= total_entries || !tenzza::expr::BitmaskValid(col_src.tdict_valid_bits, eid)) {
+                sp.is_null = 1u;
+            } else {
+                const uint32_t off = col_src.flat_offsets[eid];
+                sp.len = col_src.flat_lengths
+                             ? col_src.flat_lengths[eid]
+                             : ((col_src.flat_offsets[eid + 1u] >= off)
+                                    ? (col_src.flat_offsets[eid + 1u] - off)
+                                    : 0u);
+                sp.ptr = (sp.len > 0u && col_src.flat_data) ? (col_src.flat_data + off) : nullptr;
+            }
+        } else if (dict_kind == 1u) {
+            if (eid > 0u && eid <= col_src.flex.dict_num_unique) {
+                sp.len = col_src.flex.d_dict_len[eid];
+                sp.ptr = (sp.len > 0u) ? (col_src.flex.d_dict_bytes + col_src.flex.d_dict_off[eid]) : nullptr;
             }
         } else {
-            uint32_t lo = 0u, hi = flex.vn.num_segs;
+            uint32_t lo = 0u, hi = col_src.flex.vn.num_segs;
             while (lo + 1u < hi) {
                 const uint32_t mid = lo + ((hi - lo) >> 1u);
-                if (d_seg_entry_base[mid] <= eid) lo = mid;
-                else hi = mid;
+                if (d_seg_entry_base[mid] <= eid) lo = mid; else hi = mid;
             }
-            const auto &seg = flex.vn.d_segs[lo];
-            const uint32_t code = eid - d_seg_entry_base[lo];
-            const auto sv = tenzza::storage::VNativeDictSegView::FromColView(flex.vn, seg);
-            sp = sv.ReadEntryRaw(code);
-            if (sp.is_fsst != 0u && sv.HasGlobalFsstTables()) {
-                sym = sv.fsst_syms;
-                slen = sv.fsst_slens;
-            } else {
-                sp.is_fsst = 0u;
-            }
+            const auto sv = tenzza::storage::VNativeDictSegView::FromColView(
+                col_src.flex.vn, col_src.flex.vn.d_segs[lo]);
+            sp = sv.ReadEntryRaw(eid - d_seg_entry_base[lo]);
+            if (sp.is_fsst != 0u && sv.HasGlobalFsstTables()) { sym = sv.fsst_syms; slen = sv.fsst_slens; }
+            else { sp.is_fsst = 0u; }
         }
-        if (sp.is_null != 0u) {
-            d_entry_res[eid] = 2u;
-        } else {
-            d_entry_res[eid] = ProbeVarcharInHashDev(sp, sym, slen, list_data, list_offsets,
-                                                     list_lengths, d_ht_idx, d_ht_hash, cap_mask)
-                                   ? 1u
-                                   : 0u;
-        }
+        d_entry_res[eid] = (sp.is_null != 0u) ? 2u
+            : (ProbeVarcharInHashDev(sp, sym, slen, list_data, list_offsets, list_lengths, d_ht_idx, d_ht_hash, cap_mask) ? 1u : 0u);
     }
 }
 
 __global__ __launch_bounds__(kBlockThreads) void BroadcastDictInListKernel(
-    tenzza::storage::internal::FlexStrColDev flex, uint32_t total_entries,
+    VarcharSrcDev col_src, uint8_t dict_kind, uint32_t total_entries,
     const uint32_t *d_seg_entry_base, const uint8_t *d_entry_res, uint64_t row_count,
     uint8_t eff_list_has_null, uint8_t is_not_in, uint8_t *dst_bool, uint64_t *dst_valid,
     uint32_t *d_any_null) {
@@ -688,20 +688,16 @@ __global__ __launch_bounds__(kBlockThreads) void BroadcastDictInListKernel(
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
-        if (flex.kind == 1) {
+        if (dict_kind == 0u) {
             if (tid == 0u) {
                 s_seg_uniform = 0u;
                 uint32_t r_in = 0u;
-                const uint32_t s0 = tenzza::storage::internal::FindVNativeSegDev(flex.vn, block_row, r_in);
+                const uint32_t s0 = tenzza::storage::internal::FindVNativeSegDev(col_src.flex.vn, block_row, r_in);
                 if (s0 != 0xFFFFFFFFu) {
-                    const tenzza::storage::internal::VarcharNativeSegDesc seg0 = flex.vn.d_segs[s0];
-                    const uint64_t bend = (block_row + kBlockThreads < row_count)
-                                              ? (block_row + kBlockThreads)
-                                              : row_count;
+                    const auto seg0 = col_src.flex.vn.d_segs[s0];
+                    const uint64_t bend = (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
                     if (bend <= seg0.row_start + static_cast<uint64_t>(seg0.row_count)) {
-                        s_seg_idx = s0;
-                        s_seg = seg0;
-                        s_seg_uniform = 1u;
+                        s_seg_idx = s0; s_seg = seg0; s_seg_uniform = 1u;
                     }
                 }
             }
@@ -711,31 +707,35 @@ __global__ __launch_bounds__(kBlockThreads) void BroadcastDictInListKernel(
         uint8_t vf = 0u;
         if (row < row_count) {
             uint8_t res = 2u; // 2 = NULL, 1 = found, 0 = not found
-            if (flex.kind == 2) {
-                const uint32_t code = flex.d_dict_codes[row];
+            if (dict_kind == 2u) {
+                uint64_t sr = row; bool ok_r = true;
+                if (col_src.tdict_indexed_row_ids != nullptr) {
+                    const int32_t m = col_src.tdict_indexed_row_ids[row];
+                    if (m < 0) ok_r = false; else sr = static_cast<uint64_t>(m);
+                }
+                if (ok_r && tenzza::expr::BitmaskValid(col_src.flat_valid_bits, sr)) {
+                    const uint32_t code = col_src.tdict_codes[sr];
+                    if (code != 0xFFFFFFFFu && code < total_entries) res = d_entry_res[code];
+                }
+            } else if (dict_kind == 1u) {
+                const uint32_t code = col_src.flex.d_dict_codes[row];
                 if (code != 0xFFFFFFFFu) res = d_entry_res[(code < total_entries) ? code : 0u];
             } else {
                 uint32_t sidx = 0xFFFFFFFFu, r_in = 0u;
                 tenzza::storage::internal::VarcharNativeSegDesc seg{};
                 if (s_seg_uniform != 0u) {
-                    sidx = s_seg_idx;
-                    seg = s_seg;
-                    r_in = static_cast<uint32_t>(row - seg.row_start);
+                    sidx = s_seg_idx; seg = s_seg; r_in = static_cast<uint32_t>(row - seg.row_start);
                 } else {
-                    sidx = tenzza::storage::internal::FindVNativeSegDev(flex.vn, row, r_in);
-                    if (sidx != 0xFFFFFFFFu) seg = flex.vn.d_segs[sidx];
+                    sidx = tenzza::storage::internal::FindVNativeSegDev(col_src.flex.vn, row, r_in);
+                    if (sidx != 0xFFFFFFFFu) seg = col_src.flex.vn.d_segs[sidx];
                 }
                 if (sidx != 0xFFFFFFFFu) {
-                    const uint64_t *vw = (seg.valid_kind == TENZZA_VALID_BITMASK && flex.vn.d_valid_bits)
-                                             ? (flex.vn.d_valid_bits + (seg.valid_off >> 3u))
-                                             : nullptr;
+                    const uint64_t *vw = (seg.valid_kind == TENZZA_VALID_BITMASK && col_src.flex.vn.d_valid_bits)
+                        ? (col_src.flex.vn.d_valid_bits + (seg.valid_off >> 3u)) : nullptr;
                     if (tenzza::tl::ValidityBitIsValid(seg.valid_kind, vw, r_in)) {
                         const uint32_t code = tenzza::tl::UnpackBitpackedU32(
-                            flex.vn.d_packed ? (flex.vn.d_packed + seg.packed_off) : nullptr, r_in,
-                            seg.bit_width);
-                        if (code > 0u && code < seg.num_entries) {
-                            res = d_entry_res[d_seg_entry_base[sidx] + code];
-                        }
+                            col_src.flex.vn.d_packed ? (col_src.flex.vn.d_packed + seg.packed_off) : nullptr, r_in, seg.bit_width);
+                        if (code > 0u && code < seg.num_entries) res = d_entry_res[d_seg_entry_base[sidx] + code];
                     }
                 }
             }
@@ -920,13 +920,28 @@ __device__ inline bool ParseHugeint128DuckDB(const uint8_t *s, uint32_t len, Ten
     const uint32_t start = (neg || s[p] == static_cast<uint8_t>('+')) ? (p + 1u) : p;
     constexpr __int128 kI128Min = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127u);
     constexpr __int128 kI128Max = ~kI128Min;
-    constexpr unsigned __int128 kU128Max = ~static_cast<unsigned __int128>(0);
-    __int128 res = 0; unsigned __int128 dec = 0; uint16_t dec_digs = 0u;
+    __int128 res = 0, dec = 0; int64_t dec_int = 0LL; uint32_t dec_id = 0u, dec_td = 0u;
+    auto flush_dec = [&]() -> bool {
+        if (dec_id == 0u) return true;
+        if (dec != 0) {
+            if (dec_id > 38u) return false;
+            const __int128 pw = Pow10I128Dev(dec_id);
+            if (dec > kI128Max / pw) return false;
+            dec *= pw;
+            if (dec > kI128Max - static_cast<__int128>(dec_int)) return false;
+            dec += static_cast<__int128>(dec_int);
+        } else { dec = static_cast<__int128>(dec_int); }
+        dec_td += dec_id; dec_int = 0LL; dec_id = 0u; return true;
+    };
     auto on_fin = [&]() -> bool {
-        while (dec > 10u) { dec /= 10u; --dec_digs; }
-        if (dec_digs == 1u && dec >= 5u) {
-            if (neg) { if (res == kI128Min) return false; --res; }
-            else { if (res == kI128Max) return false; ++res; }
+        if (!flush_dec()) return false;
+        if (dec != 0 && dec_td != 0u) {
+            while (dec_td > 38u) { dec /= Pow10I128Dev(38u); dec_td -= 38u; }
+            dec /= Pow10I128Dev(dec_td - 1u);
+            if (dec >= 5) {
+                if (neg) { if (res == kI128Min) return false; --res; }
+                else { if (res == kI128Max) return false; ++res; }
+            }
         }
         out.lo = static_cast<uint64_t>(static_cast<unsigned __int128>(res));
         out.hi = static_cast<int64_t>(static_cast<unsigned __int128>(res) >> 64u);
@@ -938,36 +953,41 @@ __device__ inline bool ParseHugeint128DuckDB(const uint8_t *s, uint32_t len, Ten
         return true;
     };
     auto on_dec = [&](uint8_t d) -> bool {
-        if (dec <= (kU128Max - d) / 10u) { ++dec_digs; dec = dec * 10u + d; }
+        if (dec_int > (INT64_MAX - static_cast<int64_t>(d)) / 10LL && !flush_dec()) return false;
+        dec_int = dec_int * 10LL + static_cast<int64_t>(d); ++dec_id;
         return true;
     };
     auto on_exp = [&](int16_t exp_val) -> bool {
-        int32_t e = static_cast<int32_t>(exp_val);
+        const int32_t e = static_cast<int32_t>(exp_val);
+        if (e < -38) { res = 0; dec = 0; dec_int = 0LL; dec_id = 0u; dec_td = 0u; return on_fin(); }
         if (e < 0) {
-            if (e < -39) { res = 0; dec = 0; dec_digs = 0u; return on_fin(); }
-            while (e++ < 0) { const __int128 m = res % 10; dec = static_cast<unsigned __int128>(m < 0 ? -m : m); res /= 10; }
-            dec_digs = 1u; return on_fin();
+            const __int128 pw = Pow10I128Dev(static_cast<uint32_t>(-e));
+            __int128 rem = res % pw; res /= pw; if (rem < 0) rem = -rem;
+            dec = rem; dec_td = static_cast<uint32_t>(-e); dec_int = 0LL; dec_id = 0u;
+            return on_fin();
         }
-        while (res != 0 && e-- > 0) { if (res < kI128Min / 10 || res > kI128Max / 10) return false; res *= 10; }
-        if (dec == 0u) return on_fin();
-        int32_t de = static_cast<int32_t>(exp_val) - static_cast<int32_t>(dec_digs);
-        unsigned __int128 rem = 0;
+        if (res != 0) {
+            if (e > 38) return false;
+            const __int128 pw = Pow10I128Dev(static_cast<uint32_t>(e));
+            if (res < kI128Min / pw || res > kI128Max / pw) return false;
+            res *= pw;
+        }
+        if (!flush_dec()) return false;
+        if (dec == 0) return on_fin();
+        const int32_t de = e - static_cast<int32_t>(dec_td);
+        __int128 rem = 0;
         if (de < 0) {
-            const uint32_t ne = static_cast<uint32_t>(-de);
-            if (ne <= 38u) { const auto pw = static_cast<unsigned __int128>(Pow10I128Dev(ne)); rem = dec % pw; dec /= pw; }
-            else { dec = 0; }
-            dec_digs = static_cast<uint16_t>(ne <= 38u ? ne : 0u);
+            if (de < -38) return false;
+            const __int128 pw = Pow10I128Dev(static_cast<uint32_t>(-de));
+            rem = dec % pw; dec /= pw; dec_td -= static_cast<uint32_t>(e);
         } else {
-            while (de-- > 0) { if (dec > kU128Max / 10u) return false; dec *= 10u; }
-            dec_digs = 0u;
+            if (de > 38) return false;
+            const __int128 pw = Pow10I128Dev(static_cast<uint32_t>(de));
+            if (dec > kI128Max / pw) return false;
+            dec *= pw; dec_td = 0u;
         }
-        if (neg) {
-            if (dec > static_cast<unsigned __int128>(res) - static_cast<unsigned __int128>(kI128Min)) return false;
-            res = static_cast<__int128>(static_cast<unsigned __int128>(res) - dec);
-        } else {
-            if (dec > static_cast<unsigned __int128>(kI128Max) - static_cast<unsigned __int128>(res)) return false;
-            res = static_cast<__int128>(static_cast<unsigned __int128>(res) + dec);
-        }
+        if (neg) { if (res < kI128Min + dec) return false; res -= dec; }
+        else { if (res > kI128Max - dec) return false; res += dec; }
         dec = rem; return on_fin();
     };
     return tenzza::common::text::printf_cast::RunDuckDbIntCastLoop(s, len, start, on_dig, on_dec, on_exp, on_fin);
@@ -1063,7 +1083,7 @@ __device__ inline bool ParseDatePrefixDuckDB(const uint8_t *s, uint32_t len, uin
             pos += 8u;
             special_kind = yearneg ? -1 : 1;
             days_out = yearneg ? -INT32_MAX : INT32_MAX;
-        } else if (!yearneg && MatchCiLiteral(s, len, pos, "epoch", 5u)) {
+        } else if (MatchCiLiteral(s, len, pos, "epoch", 5u)) {
             pos += 5u;
             special_kind = 2;
             days_out = 0;
@@ -1140,24 +1160,13 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
     }
 
     const uint8_t tsep = s[pos];
-    if (tsep == static_cast<uint8_t>(' ') || tsep == static_cast<uint8_t>('T') ||
-        tsep == static_cast<uint8_t>('t')) {
+    if (tsep == static_cast<uint8_t>(' ') || tsep == static_cast<uint8_t>('T')) {
         ++pos;
         if (tsep == static_cast<uint8_t>(' ')) {
             while (pos < len && IsAsciiSpace(s[pos])) ++pos;
-            if (pos == len) {
-                if (base_us >= INT64_MAX || base_us <= -INT64_MAX) return false;
-                out = static_cast<uint64_t>(base_us);
-                return true;
-            }
         }
+        if (pos == len) return false;
     } else {
-        while (pos < len && IsAsciiSpace(s[pos])) ++pos;
-        if (pos == len) {
-            if (base_us >= INT64_MAX || base_us <= -INT64_MAX) return false;
-            out = static_cast<uint64_t>(base_us);
-            return true;
-        }
         return false;
     }
 
@@ -1201,7 +1210,7 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
     if (!tenzza::runtime::semantics::CheckedAddI64(base_us, time_us, total_us)) return false;
 
     if (pos < len) {
-        if (s[pos] == static_cast<uint8_t>('Z') || s[pos] == static_cast<uint8_t>('z')) {
+        if (s[pos] == static_cast<uint8_t>('Z')) {
             ++pos;
         } else if (s[pos] == static_cast<uint8_t>('+') || s[pos] == static_cast<uint8_t>('-')) {
             const bool neg_off = (s[pos++] == static_cast<uint8_t>('-'));
@@ -1284,9 +1293,25 @@ __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen
             return true;
         }
         if (!preserve_ws && out_len > 0u) {
-            const uint8_t b0 = buf[0];
-            may_be_valid_ovf = (b0 == '+' || b0 == '-' || b0 == '.' ||
-                                (b0 >= '0' && b0 <= '9') || b0 == 'n' || b0 == 'N');
+            const uint32_t q = (buf[0] == '+' || buf[0] == '-') ? 1u : 0u;
+            if (q + 4u <= out_len && AsciiLower(buf[q]) == 'n' && AsciiLower(buf[q + 1u]) == 'a' &&
+                AsciiLower(buf[q + 2u]) == 'n' && buf[q + 3u] == '(') {
+                may_be_valid_ovf = true;
+            } else if (q < out_len && (IsAsciiDigit(buf[q]) || buf[q] == '.')) {
+                bool ok_n = true;
+                for (uint32_t k = q; k < out_len; ++k) {
+                    const uint8_t ch = buf[k];
+                    if (!(IsAsciiDigit(ch) || ch == '.' || ch == '_' || ch == '+' || ch == '-' ||
+                          ch == 'e' || ch == 'E')) { ok_n = false; break; }
+                }
+                if (!ok_n && q + 200u <= out_len) {
+                    ok_n = true;
+                    for (uint32_t k = q; k < q + 200u; ++k) {
+                        if (buf[k] != '0') { ok_n = false; break; }
+                    }
+                }
+                may_be_valid_ovf = ok_n;
+            }
         }
         return false;
     };
@@ -1788,7 +1813,7 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
         std::vector<std::shared_ptr<void>> pins;
         VarcharSrcDev col_src{};
         VarcharDictInMeta dict_meta{};
-        const int32_t rrc = ResolveVarcharSrc(*col, device_id, pins, col_src, &dict_meta);
+        const int32_t rrc = ResolveVarcharSrc(*col, device_id, pins, col_src, &dict_meta, true);
         if (rrc != TENZZA_EXPR_OK) return rrc;
 
         size_t cap_min = 0u;
@@ -1866,12 +1891,13 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
             }
             EvalDictEntriesInListKernel<<<GridBlocksFor(dict_meta.total_entries), kBlockThreads, 0,
                                           stream>>>(
-                col_src.flex, dict_meta.total_entries, d_seg_base,
+                col_src, dict_meta.is_global_dict, dict_meta.total_entries, d_seg_base,
                 static_cast<const uint8_t *>(list_col->d_data), list_col->d_offs, list_col->d_lens,
                 d_ht_idx, d_ht_hash, cap - 1u, d_entry_res);
             BroadcastDictInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
-                col_src.flex, dict_meta.total_entries, d_seg_base, d_entry_res, row_count, eff_null,
-                is_not_in, static_cast<uint8_t *>(dst_out->d_data), dst_out->d_valid_bits, &d_meta[2]);
+                col_src, dict_meta.is_global_dict, dict_meta.total_entries, d_seg_base, d_entry_res,
+                row_count, eff_null, is_not_in, static_cast<uint8_t *>(dst_out->d_data),
+                dst_out->d_valid_bits, &d_meta[2]);
         } else {
             EvalVarcharInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
                 col_src, row_count, static_cast<const uint8_t *>(list_col->d_data), list_col->d_offs,

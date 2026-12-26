@@ -252,13 +252,6 @@ public:
         prog_.case_insensitive = ci_ ? 1u : 0u;
         prog_.dotall = dotall_ ? 1u : 0u;
 
-        // Fail closed on non-ASCII bytes in pattern when case-insensitive 'i' is requested.
-        if (ci_) {
-            for (uint32_t i = 0u; i < len_; ++i) {
-                if (pat_[i] >= 0x80u) return false;
-            }
-        }
-
         const bool wrap_g0 = extract_ && (group_slot_map_[0] != 0xFFu);
         const uint8_t g0_slot_s = wrap_g0 ? static_cast<uint8_t>(group_slot_map_[0] * 2u) : 0u;
         const uint8_t g0_slot_e = wrap_g0 ? static_cast<uint8_t>(g0_slot_s + 1u) : 0u;
@@ -820,7 +813,14 @@ private:
         if (step < 2u) return false;
         pos_ += step;
         uint8_t pc = 0u;
-        if (!Emit(RegexInst{RX_UTF8_LIT, 0u, 0u, 0u, cp}, pc)) return false;
+        if (ci_) {
+            const uint32_t fcp = tenzza::common::text::utf8_case::Re2CaseFoldCanon(cp);
+            if (!Emit(RegexInst{(fcp < 0x80u) ? RX_CHAR : RX_UTF8_LIT, 0u, 0u, 0u, fcp}, pc)) {
+                return false;
+            }
+        } else {
+            if (!Emit(RegexInst{RX_UTF8_LIT, 0u, 0u, 0u, cp}, pc)) return false;
+        }
         out = MakeSingleFrag(pc, lo, prog_.num_insts, pc, 0u);
         return true;
     }
@@ -935,12 +935,23 @@ __device__ __forceinline__ bool BitsetTest(uint64_t lo, uint64_t hi, uint32_t b)
 __device__ __forceinline__ bool InstMatchesCp(const RegexProgramDev &prog, const RegexInst &inst,
                                               uint32_t cp, bool valid_utf8) {
     if (inst.op == RX_CHAR) {
-        if (cp >= 128u) return false;
-        const uint8_t b = prog.case_insensitive ? RxAsciiLower(static_cast<uint8_t>(cp))
-                                                : static_cast<uint8_t>(cp);
-        return static_cast<uint32_t>(b) == inst.arg;
+        if (cp < 128u) {
+            const uint8_t b = prog.case_insensitive ? RxAsciiLower(static_cast<uint8_t>(cp))
+                                                    : static_cast<uint8_t>(cp);
+            return static_cast<uint32_t>(b) == inst.arg;
+        }
+        if (prog.case_insensitive != 0u && valid_utf8) {
+            return (cp == 0x017Fu && inst.arg == static_cast<uint32_t>('s')) ||
+                   (cp == 0x212Au && inst.arg == static_cast<uint32_t>('k'));
+        }
+        return false;
     }
-    if (inst.op == RX_UTF8_LIT) return valid_utf8 && cp == inst.arg;
+    if (inst.op == RX_UTF8_LIT) {
+        if (!valid_utf8) return false;
+        return (prog.case_insensitive != 0u)
+                   ? (tenzza::common::text::utf8_case::Re2CaseFoldCanon(cp) == inst.arg)
+                   : (cp == inst.arg);
+    }
     if (inst.op == RX_ANY) {
         if (!valid_utf8) return false;
         return (prog.dotall != 0u) ? true : (cp != static_cast<uint32_t>('\n'));
@@ -950,6 +961,10 @@ __device__ __forceinline__ bool InstMatchesCp(const RegexProgramDev &prog, const
         const RegexCharClass &cc = prog.classes[inst.arg];
         if (cp < 64u) return ((cc.lo >> cp) & 1ULL) != 0ULL;
         if (cp < 128u) return ((cc.hi >> (cp - 64u)) & 1ULL) != 0ULL;
+        if (prog.case_insensitive != 0u) {
+            if (cp == 0x017Fu) return ((cc.hi >> (static_cast<uint32_t>('s') - 64u)) & 1ULL) != 0ULL;
+            if (cp == 0x212Au) return ((cc.hi >> (static_cast<uint32_t>('k') - 64u)) & 1ULL) != 0ULL;
+        }
         return cc.match_non_ascii != 0u;
     }
     return false;
@@ -1074,10 +1089,6 @@ __device__ __forceinline__ bool EvalRegexBoolDev(const RegexProgramDev &prog, co
             cp = static_cast<uint32_t>(p[pos]);
             step = 1u;
         }
-        if (prog.case_insensitive != 0u && (cp == 0x017Fu || cp == 0x212Au)) {
-            unsup_out = true;
-            return false;
-        }
 
         uint64_t nxt_lo = 0ULL, nxt_hi = 0ULL;
         uint64_t scan_lo = cur_lo, scan_hi = cur_hi;
@@ -1192,10 +1203,6 @@ __device__ __forceinline__ void EvalRegexExtractDev(const RegexProgramDev &prog,
             if (!valid_utf8) {
                 cp = static_cast<uint32_t>(p[pos]);
                 step = 1u;
-            }
-            if (prog.case_insensitive != 0u && (cp == 0x017Fu || cp == 0x212Au)) {
-                unsup_out = true;
-                return;
             }
         }
 
@@ -1383,10 +1390,6 @@ __device__ __forceinline__ bool EvalRegexFindNextMatchDev(const RegexProgramDev 
                 cp = static_cast<uint32_t>(p[pos]);
                 step = 1u;
             }
-            if (prog.case_insensitive != 0u && (cp == 0x017Fu || cp == 0x212Au)) {
-                unsup_out = true;
-                return false;
-            }
         }
 
         uint32_t nxt_n = 0u;
@@ -1450,12 +1453,12 @@ __device__ __forceinline__ bool FastClassMatchesAtDev(const RegexCharClass &cc,
         step_out = 1u;
         return false;
     }
-    if (case_insensitive != 0u && (cp == 0x017Fu || cp == 0x212Au)) {
-        unsup_out = true;
-        step_out = adv;
-        return false;
-    }
+    (void)unsup_out;
     step_out = adv;
+    if (case_insensitive != 0u) {
+        if (cp == 0x017Fu) return ((cc.hi >> (static_cast<uint32_t>('s') - 64u)) & 1ULL) != 0ULL;
+        if (cp == 0x212Au) return ((cc.hi >> (static_cast<uint32_t>('k') - 64u)) & 1ULL) != 0ULL;
+    }
     return cc.match_non_ascii != 0u;
 }
 
@@ -2166,7 +2169,8 @@ inline int32_t EvalRegexReplaceHost(const TenzzaColumnView *src_col, const char 
     }
 
     const bool use_dict =
-        (src.kind == kInGlobalDict || src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst)
+        (src.kind == kInGlobalDict || src.kind == kInTransientDict ||
+         src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst)
             ? PrepareDictPushdownHost(src, vnative, vdict, row_count,
                                       out_mode == TENZZA_RXREP_OUT_VARCHAR, device_id, stream, dph,
                                       true)
@@ -2197,7 +2201,9 @@ inline int32_t TryRunDictRegexpBoolHost(const ExtStrInputDev &src,
                                         TenzzaColumnView *dst_out, int32_t device_id) {
     const bool is_vnative =
         (src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst) && vnative;
-    if (!is_vnative && src.kind != kInGlobalDict) return kDictPushdownFallback;
+    if (!is_vnative && src.kind != kInGlobalDict && src.kind != kInTransientDict) {
+        return kDictPushdownFallback;
+    }
 
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
@@ -2272,7 +2278,9 @@ inline int32_t TryRunDictRegexpExtractHost(const ExtStrInputDev &src,
                                            TenzzaColumnView *dst_out, int32_t device_id) {
     const bool is_vnative =
         (src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst) && vnative;
-    if (!is_vnative && src.kind != kInGlobalDict) return kDictPushdownFallback;
+    if (!is_vnative && src.kind != kInGlobalDict && src.kind != kInTransientDict) {
+        return kDictPushdownFallback;
+    }
 
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);

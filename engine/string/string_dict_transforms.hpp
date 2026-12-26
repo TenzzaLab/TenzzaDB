@@ -90,7 +90,11 @@ inline size_t MaxDictMaterializeBytes(int32_t device_id) {
     const auto prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
     const size_t cap_by_vram =
         (prof.total_vram_bytes > 0u) ? (prof.total_vram_bytes / 32u) : (128ULL << 20);
-    return std::min<size_t>(384ULL << 20, std::max<size_t>(16ULL << 20, cap_by_vram));
+    const size_t hard_cap =
+        (prof.total_vram_bytes >= (20ULL << 30))
+            ? (768ULL << 20)
+            : ((prof.total_vram_bytes >= (16ULL << 30)) ? (512ULL << 20) : (256ULL << 20));
+    return std::min<size_t>(hard_cap, std::max<size_t>(16ULL << 20, cap_by_vram));
 }
 
 // Prepares O(|dict|) dictionary pushdown for TENZZA_COL_VARCHAR_DICT or LOCAL_DICT/DICT_FSST VNative.
@@ -399,10 +403,14 @@ __global__ void DictPopcountMaskKernel(const uint64_t *__restrict__ d_mask, uint
     if (tid == 0u && s_sum[0] > 0ULL) atomicAdd(d_out, static_cast<unsigned long long>(s_sum[0]));
 }
 
+constexpr uint8_t kDictEntryStateOvf = 0x40u; // Entry FSST > fast stack cap; re-eval via side-list
+constexpr uint64_t kDictOvfBatchMaxBytes = 64ULL << 20;
+
 template <typename OutT, typename EntryFn>
 __global__ void DictEvalUnaryFixedKernel(DictPushdownDev dp, EntryFn fn,
                                          OutT *__restrict__ d_entry_vals,
-                                         uint8_t *__restrict__ d_entry_state) {
+                                         uint8_t *__restrict__ d_entry_state,
+                                         uint32_t *__restrict__ d_ovf_count) {
     __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
     __shared__ uint32_t s_seg_uniform;
     __shared__ uint32_t s_seg_base;
@@ -413,6 +421,7 @@ __global__ void DictEvalUnaryFixedKernel(DictPushdownDev dp, EntryFn fn,
     const uint32_t stride = gridDim.x * kBlockThreads;
     const bool check_fsst = (dp.is_global_dict == 0u && dp.has_dict_fsst != 0u);
     const uint32_t nsegs = dp.seg_hi - dp.seg_lo;
+    uint32_t l_ovf = 0u;
     for (uint32_t br = blockIdx.x * kBlockThreads; br < n; br += stride) {
         if (check_fsst) {
             __syncthreads();
@@ -470,11 +479,88 @@ __global__ void DictEvalUnaryFixedKernel(DictPushdownDev dp, EntryFn fn,
             if (has_val) {
                 uint8_t err_m = 0u;
                 const bool ok = fn(sp, out_v, err_m);
-                state = static_cast<uint8_t>((ok ? 0x80u : 0u) | (err_m & 0x7Fu));
+                if ((err_m & kDictEntryStateOvf) != 0u) {
+                    state = kDictEntryStateOvf;
+                    ++l_ovf;
+                } else {
+                    state = static_cast<uint8_t>((ok ? 0x80u : 0u) | (err_m & 0x3Fu));
+                }
             }
             d_entry_vals[eid] = out_v;
             d_entry_state[eid] = state;
         }
+    }
+    if (l_ovf != 0u) atomicAdd(d_ovf_count, l_ovf);
+}
+
+template <int kUnused = 0>
+__global__ void DictCollectOvfEidsKernel(DictPushdownDev dp,
+                                         const uint8_t *__restrict__ d_entry_state,
+                                         uint32_t *__restrict__ d_ovf_eids,
+                                         uint32_t *__restrict__ d_ovf_lens,
+                                         uint32_t *__restrict__ d_ovf_pos, uint32_t max_ovf) {
+    const uint32_t n = dp.total_entries;
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n; eid += stride) {
+        if (d_entry_state[eid] != kDictEntryStateOvf) continue;
+        const uint32_t slot = atomicAdd(d_ovf_pos, 1u);
+        if (slot < max_ovf) {
+            ExtStrRowRawOrFsst sp{};
+            uint32_t dlen = 0u;
+            if (ReadDictEntrySpanDev(dp, eid, sp)) {
+                const uint64_t l64 =
+                    (sp.is_fsst != 0u) ? ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens)
+                                       : static_cast<uint64_t>(sp.len);
+                dlen = (l64 < kMaxU32) ? static_cast<uint32_t>(l64) : 0xFFFFFFFFu;
+            }
+            d_ovf_eids[slot] = eid;
+            d_ovf_lens[slot] = dlen;
+        }
+    }
+}
+
+template <typename OutT, typename EntryFn>
+__global__ void DictEvalOvfBatchKernel(DictPushdownDev dp, EntryFn fn,
+                                       const uint32_t *__restrict__ d_batch_eids,
+                                       const uint64_t *__restrict__ d_batch_offs,
+                                       const uint32_t *__restrict__ d_batch_lens,
+                                       uint32_t batch_count, uint8_t *__restrict__ d_batch_buf,
+                                       OutT *__restrict__ d_entry_vals,
+                                       uint8_t *__restrict__ d_entry_state) {
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    for (uint32_t idx = blockIdx.x * kBlockThreads + threadIdx.x; idx < batch_count; idx += stride) {
+        const uint32_t eid = d_batch_eids[idx];
+        const uint32_t dlen = d_batch_lens[idx];
+        if (dlen == 0xFFFFFFFFu) {
+            d_entry_vals[eid] = OutT{};
+            d_entry_state[eid] = static_cast<uint8_t>(kExtFlagUnsup & 0x3Fu);
+            continue;
+        }
+        ExtStrRowRawOrFsst sp{};
+        OutT out_v{};
+        uint8_t state = 0u;
+        if (ReadDictEntrySpanDev(dp, eid, sp)) {
+            uint8_t err_m = 0u;
+            bool ok = false;
+            if (sp.is_fsst != 0u) {
+                uint8_t *dst = d_batch_buf + d_batch_offs[idx];
+                const uint32_t dec_n =
+                    (dlen > 0u)
+                        ? tenzza::tl::FsstDecompressTo(sp.ptr, 0u, sp.len, sp.fsst_syms,
+                                                       sp.fsst_slens, dst, 0u)
+                        : 0u;
+                ExtStrRowRawOrFsst flat_sp{};
+                flat_sp.ptr = (dec_n > 0u) ? dst : nullptr;
+                flat_sp.len = dec_n;
+                flat_sp.is_fsst = 0u;
+                ok = fn(flat_sp, out_v, err_m);
+            } else {
+                ok = fn(sp, out_v, err_m);
+            }
+            state = static_cast<uint8_t>((ok ? 0x80u : 0u) | (err_m & 0x3Fu));
+        }
+        d_entry_vals[eid] = out_v;
+        d_entry_state[eid] = state;
     }
 }
 
@@ -524,8 +610,10 @@ __global__ void DictBroadcastUnaryFixedKernel(DictPushdownDev dp,
 }
 
 // Evaluates any unary VARCHAR -> fixed-width/bool op in O(|dict|) on LOCAL_DICT / DICT_FSST /
-// GlobalDict / TransientDict when profitable and within VRAM budget. Returns kDictPushdownFallback
-// if ineligible. On TENZZA_STRING_OK, sets `err_flags_out`; populates `dst_out` iff err_flags_out == 0.
+// GlobalDict / TransientDict when profitable and within VRAM budget. Supports 2-pass long-entry
+// FSST spillover via `kDictEntryStateOvf` so >512B dict entries never abort to 100M flat.
+// Returns kDictPushdownFallback if ineligible. On TENZZA_STRING_OK, sets `err_flags_out`;
+// populates `dst_out` iff err_flags_out == 0.
 template <typename OutT, typename EntryFn>
 inline int32_t TryEvalUnaryFixedOpOnVNativeDict(
     const ExtStrInputDev &src, const std::shared_ptr<GpuVarcharNativeCompCol> &vnative,
@@ -595,11 +683,107 @@ inline int32_t TryEvalUnaryFixedOpOnVNativeDict(
     if (HipFail(hipMemsetAsync(b_meta.ptr, 0, 16u, stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
+    auto *d_meta_u32 = b_meta.As<uint32_t>();
     DictEvalUnaryFixedKernel<OutT, EntryFn><<<GridBlocksFor(n_ent), kBlockThreads, 0, stream>>>(
-        dph.dev, entry_fn, b_evals.As<OutT>(), b_estate.As<uint8_t>());
+        dph.dev, entry_fn, b_evals.As<OutT>(), b_estate.As<uint8_t>(), d_meta_u32 + 2);
+    uint32_t h_ovf = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(&h_ovf, d_meta_u32 + 2, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    guard.dirty = false;
+
+    if (h_ovf > 0u) {
+        const uint32_t ovf_n = h_ovf;
+        ScopedDeviceBuf b_ovf_eids(device_id), b_ovf_lens(device_id), b_ovf_pos(device_id),
+            b_batch_offs(device_id), b_batch_buf(device_id);
+        StreamSyncGuard ovf_guard(stream);
+        if (!b_ovf_eids.Alloc(static_cast<uint64_t>(ovf_n) * sizeof(uint32_t)) ||
+            !b_ovf_lens.Alloc(static_cast<uint64_t>(ovf_n) * sizeof(uint32_t)) ||
+            !b_ovf_pos.Alloc(sizeof(uint32_t))) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        ovf_guard.dirty = true;
+        if (HipFail(hipMemsetAsync(b_ovf_pos.ptr, 0, sizeof(uint32_t), stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        DictCollectOvfEidsKernel<0><<<GridBlocksFor(n_ent), kBlockThreads, 0, stream>>>(
+            dph.dev, b_estate.As<uint8_t>(), b_ovf_eids.As<uint32_t>(), b_ovf_lens.As<uint32_t>(),
+            b_ovf_pos.As<uint32_t>(), ovf_n);
+        std::vector<uint32_t> h_ovf_lens(ovf_n, 0u);
+        uint32_t h_collected = 0u;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_ovf_lens.data(), b_ovf_lens.ptr,
+                                   static_cast<size_t>(ovf_n) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipMemcpyAsync(&h_collected, b_ovf_pos.ptr, sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        ovf_guard.dirty = false;
+        const uint32_t eff_n = (h_collected < ovf_n) ? h_collected : ovf_n;
+        struct OvfBatch {
+            uint32_t lo;
+            uint32_t cnt;
+            uint64_t bytes;
+        };
+        std::vector<OvfBatch> batches;
+        uint64_t max_batch_bytes = 0ULL;
+        uint32_t max_batch_cnt = 0u;
+        for (uint32_t i = 0u; i < eff_n;) {
+            uint32_t j = i;
+            uint64_t acc = 0ULL;
+            while (j < eff_n) {
+                const uint32_t L = (h_ovf_lens[j] == 0xFFFFFFFFu) ? 0u : h_ovf_lens[j];
+                if (j > i && acc + L > kDictOvfBatchMaxBytes) break;
+                acc += L;
+                ++j;
+            }
+            const uint32_t cnt = j - i;
+            batches.push_back(OvfBatch{i, cnt, acc});
+            if (acc > max_batch_bytes) max_batch_bytes = acc;
+            if (cnt > max_batch_cnt) max_batch_cnt = cnt;
+            i = j;
+        }
+        if (max_batch_cnt > 0u) {
+            if (!b_batch_offs.Alloc(static_cast<uint64_t>(max_batch_cnt) * sizeof(uint64_t)) ||
+                (max_batch_bytes > 0ULL && !b_batch_buf.Alloc(max_batch_bytes))) {
+                return TENZZA_STRING_ERR_DEVICE_ALLOC;
+            }
+            std::vector<uint64_t> h_offs(max_batch_cnt, 0ULL);
+            for (const auto &bt : batches) {
+                uint64_t off = 0ULL;
+                for (uint32_t k = 0u; k < bt.cnt; ++k) {
+                    h_offs[k] = off;
+                    const uint32_t L = h_ovf_lens[bt.lo + k];
+                    if (L != 0xFFFFFFFFu) off += L;
+                }
+                ovf_guard.dirty = true;
+                if (HipFail(hipMemcpyAsync(b_batch_offs.ptr, h_offs.data(),
+                                           static_cast<size_t>(bt.cnt) * sizeof(uint64_t),
+                                           hipMemcpyHostToDevice, stream))) {
+                    return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                }
+                DictEvalOvfBatchKernel<OutT, EntryFn>
+                    <<<GridBlocksFor(bt.cnt), kBlockThreads, 0, stream>>>(
+                        dph.dev, entry_fn, b_ovf_eids.As<uint32_t>() + bt.lo,
+                        b_batch_offs.As<uint64_t>(), b_ovf_lens.As<uint32_t>() + bt.lo, bt.cnt,
+                        b_batch_buf.As<uint8_t>(), b_evals.As<OutT>(), b_estate.As<uint8_t>());
+                if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+                    return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                }
+                ovf_guard.dirty = false;
+            }
+        }
+    }
+
+    guard.dirty = true;
     DictBroadcastUnaryFixedKernel<OutT><<<GridBlocksFor(nrows), kBlockThreads, 0, stream>>>(
         dph.dev, b_evals.As<OutT>(), b_estate.As<uint8_t>(), d_fb, nrows, b_data.As<OutT>(),
-        b_valid.As<uint64_t>(), b_meta.As<uint32_t>());
+        b_valid.As<uint64_t>(), d_meta_u32);
     uint32_t h_flags[2] = {0u, 0u};
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(h_flags, b_meta.ptr, sizeof(h_flags), hipMemcpyDeviceToHost,
@@ -608,7 +792,8 @@ inline int32_t TryEvalUnaryFixedOpOnVNativeDict(
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
-    err_flags_out = h_flags[1];
+
+    err_flags_out = h_flags[1] & 0x3Fu;
     if (err_flags_out == 0u) {
         dst_out->d_data = b_data.Release();
         if (h_flags[0] != 0u) {
@@ -616,6 +801,152 @@ inline int32_t TryEvalUnaryFixedOpOnVNativeDict(
             dst_out->has_nulls = 1u;
         }
         dst_out->row_count = nrows;
+    }
+    return TENZZA_STRING_OK;
+}
+
+template <int kUnused = 0>
+__global__ void DictBroadcastVarcharMeasureCoreKernel(
+    DictPushdownDev dp, const uint32_t *__restrict__ d_entry_len,
+    const uint8_t *__restrict__ d_entry_err, const uint64_t *__restrict__ d_fb, uint64_t row_count,
+    uint32_t *__restrict__ d_row_len, uint32_t *__restrict__ dst_offsets,
+    uint64_t *__restrict__ dst_valid, uint32_t *__restrict__ d_flags,
+    unsigned long long *__restrict__ d_total_bytes) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    __shared__ BlockVNativeSegCache s_cache;
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
+    uint32_t l_null = 0u;
+    uint32_t l_err = 0u;
+    uint64_t l_bytes = 0ULL;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+        LoadDictBlockSegCache(dp, br, row_count, s_cache);
+        const uint64_t row = br + tid;
+        uint8_t vf = 0u;
+        if (row < row_count) {
+            const bool active =
+                (d_fb == nullptr) || tenzza::runtime::prim::BitmaskRowValid(d_fb, row);
+            uint32_t eid = 0u;
+            if (active && LookupRowDictEntryDev(dp, row, &s_cache, eid)) {
+                vf = 1u;
+                if (d_entry_err != nullptr) {
+                    const uint8_t e = d_entry_err[eid];
+                    if (e != 0u) l_err |= e;
+                }
+                const uint32_t rlen = d_entry_len[eid];
+                d_row_len[row] = rlen;
+                l_bytes += rlen;
+            } else {
+                d_row_len[row] = 0u;
+                l_null = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+    if (l_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (l_err != 0u) atomicOr(&d_flags[1], l_err);
+    BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
+}
+
+template <int kUnused = 0>
+__global__ void DictBroadcastVarcharCopyCoreKernel(
+    DictPushdownDev dp, const uint8_t *__restrict__ d_entry_bytes,
+    const uint32_t *__restrict__ d_entry_off, const uint32_t *__restrict__ d_entry_len,
+    const uint64_t *__restrict__ d_fb, uint64_t row_count, const uint32_t *__restrict__ dst_offsets,
+    uint8_t *__restrict__ dst_bytes) {
+    __shared__ BlockVNativeSegCache s_cache;
+    const uint32_t tid = threadIdx.x;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+        LoadDictBlockSegCache(dp, br, row_count, s_cache);
+        const uint64_t row = br + tid;
+        if (row >= row_count) continue;
+        if (d_fb != nullptr && !tenzza::runtime::prim::BitmaskRowValid(d_fb, row)) continue;
+        uint32_t eid = 0u;
+        if (!LookupRowDictEntryDev(dp, row, &s_cache, eid)) continue;
+        const uint32_t rlen = d_entry_len[eid];
+        if (rlen == 0u) continue;
+        CopyBytesSimple(dst_bytes + dst_offsets[row], d_entry_bytes + d_entry_off[eid], rlen);
+    }
+}
+
+inline int32_t BroadcastDictVarcharCoreOutput(const DictPushdownDev &dp,
+                                              const uint8_t *d_entry_bytes,
+                                              const uint32_t *d_entry_off,
+                                              const uint32_t *d_entry_len, const uint64_t *d_fb,
+                                              uint64_t row_count, TenzzaColumnView *dst_out,
+                                              int32_t device_id, hipStream_t stream,
+                                              const uint8_t *d_entry_err = nullptr,
+                                              uint32_t *err_flags_out = nullptr) {
+    if (err_flags_out != nullptr) *err_flags_out = 0u;
+    const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
+    ScopedDeviceBuf b_off(device_id), b_len(device_id), b_val(device_id), b_data(device_id),
+        b_scan_tmp(device_id), b_meta(device_id);
+    struct MetaPod {
+        uint32_t flags[2];
+        unsigned long long total_bytes;
+    } h_meta{};
+    StreamSyncGuard guard(stream);
+    if (!b_off.Alloc((row_count + 1ULL) * sizeof(uint32_t)) ||
+        !b_len.Alloc(row_count * sizeof(uint32_t)) ||
+        !b_val.Alloc(valid_words * sizeof(uint64_t)) || !b_meta.Alloc(16u)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    guard.dirty = true;
+    if (HipFail(hipMemsetAsync(b_meta.ptr, 0, 16u, stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    auto *d_flags = b_meta.As<uint32_t>();
+    auto *d_total = reinterpret_cast<unsigned long long *>(d_flags + 2);
+    size_t scan_tmp_bytes = 0u;
+    if (HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, scan_tmp_bytes, b_len.As<uint32_t>(),
+                                                    b_off.As<uint32_t>() + 1,
+                                                    static_cast<size_t>(row_count), stream)) ||
+        !b_scan_tmp.Alloc(scan_tmp_bytes)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    const uint32_t grid = GridBlocksFor(row_count);
+    DictBroadcastVarcharMeasureCoreKernel<0><<<grid, kBlockThreads, 0, stream>>>(
+        dp, d_entry_len, d_entry_err, d_fb, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(),
+        b_val.As<uint64_t>(), d_flags, d_total);
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(b_scan_tmp.ptr, scan_tmp_bytes,
+                                                    b_len.As<uint32_t>(), b_off.As<uint32_t>() + 1,
+                                                    static_cast<size_t>(row_count), stream)) ||
+        HipFail(hipMemcpyAsync(&h_meta, b_meta.ptr, sizeof(h_meta), hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    guard.dirty = false;
+    if (err_flags_out != nullptr) *err_flags_out = h_meta.flags[1];
+    if (h_meta.flags[1] != 0u) return TENZZA_STRING_OK;
+    const uint64_t total_bytes = static_cast<uint64_t>(h_meta.total_bytes);
+    if (total_bytes > kMaxExtOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+    if (total_bytes > 0ULL) {
+        if (!b_data.Alloc(total_bytes)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        guard.dirty = true;
+        DictBroadcastVarcharCopyCoreKernel<0><<<grid, kBlockThreads, 0, stream>>>(
+            dp, d_entry_bytes, d_entry_off, d_entry_len, d_fb, row_count, b_off.As<uint32_t>(),
+            b_data.As<uint8_t>());
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+    }
+    dst_out->dtype = TENZZA_DTYPE_VARCHAR;
+    dst_out->storage_kind = TENZZA_STORAGE_FLAT;
+    dst_out->row_count = row_count;
+    dst_out->byte_count = total_bytes;
+    dst_out->d_data = b_data.Release();
+    dst_out->d_offs = static_cast<uint32_t *>(b_off.Release());
+    dst_out->d_lens = static_cast<uint32_t *>(b_len.Release());
+    if (h_meta.flags[0] != 0u) {
+        dst_out->d_valid_bits = static_cast<uint64_t *>(b_val.Release());
+        dst_out->has_nulls = 1u;
+    } else {
+        dst_out->d_valid_bits = nullptr;
+        dst_out->has_nulls = 0u;
     }
     return TENZZA_STRING_OK;
 }

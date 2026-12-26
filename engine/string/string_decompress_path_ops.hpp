@@ -272,43 +272,135 @@ __device__ __forceinline__ uint32_t WriteUtf8CpDev(uint32_t cp, uint8_t *dst) {
     return 4u;
 }
 
-__device__ __forceinline__ uint32_t StripAccentsRowDev(const uint8_t *p, uint32_t len,
-                                                       uint8_t *dst_or_null, bool &unsup) {
-    bool all_ascii = true;
-    for (uint32_t i = 0u; i < len; ++i) {
-        if ((p[i] & 0x80u) != 0u) { all_ascii = false; break; }
-    }
-    if (all_ascii) {
-        if (dst_or_null) {
-            for (uint32_t i = 0u; i < len; ++i) dst_or_null[i] = p[i];
+__device__ __forceinline__ bool CanStartHangulComposeDev(uint32_t cp) {
+    return (cp >= 0x1100u && cp <= 0x1112u) ||
+           (cp >= 0xAC00u && cp <= 0xD7A3u && ((cp - 0xAC00u) % 28u) == 0u);
+}
+
+__device__ __forceinline__ uint32_t StripAccentsSpanDev(const ExtStrRowRawOrFsst &sp,
+                                                        uint8_t *dst_or_null) {
+    if (!sp.is_fsst) {
+        bool all_ascii = true;
+        for (uint32_t i = 0u; i < sp.len; ++i) {
+            if ((sp.ptr[i] & 0x80u) != 0u) { all_ascii = false; break; }
         }
-        return len;
+        if (all_ascii) {
+            if (dst_or_null && sp.len > 0u) CopyBytesSimple(dst_or_null, sp.ptr, sp.len);
+            return sp.len;
+        }
     }
     uint32_t out = 0u;
-    uint32_t pos = 0u;
-    while (pos < len) {
-        const uint8_t b0 = p[pos];
-        if (b0 < 0x80u) {
-            if (dst_or_null) dst_or_null[out] = b0;
-            ++out;
-            ++pos;
-            continue;
+    bool has_pend = false;
+    uint32_t pend_cp = 0u;
+    auto emit_cp = [&](uint32_t cp) {
+        if (dst_or_null) out += WriteUtf8CpDev(cp, dst_or_null + out);
+        else out += Utf8CpByteLenDev(cp);
+    };
+    auto flush_pend = [&]() {
+        if (has_pend) {
+            emit_cp(pend_cp);
+            has_pend = false;
         }
-        uint32_t sz = 0u;
-        const int32_t cp = r7_grapheme::DecodeUtf8GraphemeCpDev(p, pos, len, sz);
-        if (cp < 0) {
-            unsup = true;
-            return 0u;
+    };
+    auto feed_cp = [&](uint32_t cp) {
+        bool dummy = false;
+        const uint32_t mapped = tenzza::string::strip_accents::StripAccentCpDev(cp, dummy);
+        if (mapped == 0u) return;
+        if (has_pend) {
+            if (pend_cp >= 0x1100u && pend_cp <= 0x1112u && mapped >= 0x1161u &&
+                mapped <= 0x1175u) {
+                pend_cp = 0xAC00u + ((pend_cp - 0x1100u) * 21u + (mapped - 0x1161u)) * 28u;
+                return;
+            }
+            if (pend_cp >= 0xAC00u && pend_cp <= 0xD7A3u && ((pend_cp - 0xAC00u) % 28u) == 0u &&
+                mapped >= 0x11A8u && mapped <= 0x11C2u) {
+                emit_cp(pend_cp + (mapped - 0x11A7u));
+                has_pend = false;
+                return;
+            }
+            emit_cp(pend_cp);
+            if (CanStartHangulComposeDev(mapped)) {
+                pend_cp = mapped;
+            } else {
+                emit_cp(mapped);
+                has_pend = false;
+            }
+        } else if (CanStartHangulComposeDev(mapped)) {
+            pend_cp = mapped;
+            has_pend = true;
+        } else {
+            emit_cp(mapped);
         }
-        const uint32_t mapped =
-            tenzza::string::strip_accents::StripAccentCpDev(static_cast<uint32_t>(cp), unsup);
-        if (unsup) return 0u;
-        if (mapped != 0u) {
-            if (dst_or_null) out += WriteUtf8CpDev(mapped, dst_or_null + out);
-            else out += Utf8CpByteLenDev(mapped);
+    };
+
+    if (!sp.is_fsst) {
+        uint32_t pos = 0u;
+        while (pos < sp.len) {
+            const uint8_t b0 = sp.ptr[pos];
+            if (b0 < 0x80u) {
+                flush_pend();
+                if (dst_or_null) dst_or_null[out] = b0;
+                ++out;
+                ++pos;
+                continue;
+            }
+            uint32_t sz = 0u;
+            const int32_t cp = r7_grapheme::DecodeUtf8GraphemeCpDev(sp.ptr, pos, sp.len, sz);
+            if (cp < 0) {
+                flush_pend();
+                if (dst_or_null) dst_or_null[out] = b0;
+                ++out;
+                ++pos;
+                continue;
+            }
+            feed_cp(static_cast<uint32_t>(cp));
+            pos += sz;
         }
-        pos += sz;
+    } else {
+        ExtFsstCursor cur{};
+        uint8_t win[4];
+        uint32_t wlen = 0u;
+        bool eof = false;
+        auto refill = [&]() {
+            while (!eof && wlen < 4u) {
+                uint8_t b = 0u;
+                if (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+                    win[wlen++] = b;
+                } else {
+                    eof = true;
+                }
+            }
+        };
+        auto consume = [&](uint32_t n) {
+            for (uint32_t k = n; k < wlen; ++k) win[k - n] = win[k];
+            wlen -= n;
+        };
+        refill();
+        while (wlen > 0u) {
+            const uint8_t b0 = win[0];
+            if (b0 < 0x80u) {
+                flush_pend();
+                if (dst_or_null) dst_or_null[out] = b0;
+                ++out;
+                consume(1u);
+                refill();
+                continue;
+            }
+            uint32_t sz = 0u;
+            const int32_t cp = r7_grapheme::DecodeUtf8GraphemeCpDev(win, 0u, wlen, sz);
+            if (cp < 0) {
+                flush_pend();
+                if (dst_or_null) dst_or_null[out] = b0;
+                ++out;
+                consume(1u);
+            } else {
+                feed_cp(static_cast<uint32_t>(cp));
+                consume(sz);
+            }
+            refill();
+        }
     }
+    flush_pend();
     return out;
 }
 
@@ -320,12 +412,13 @@ __global__ void StripAccentsMeasureKernel(ExtStrInputDev src,
                                           uint64_t *__restrict__ dst_valid,
                                           uint32_t *__restrict__ d_flags,
                                           unsigned long long *__restrict__ d_total_bytes) {
+    (void)SrcFsst;
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
     __shared__ BlockVNativeSegCache s_src_cache;
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
-    uint32_t l_null = 0u, l_err = 0u;
+    uint32_t l_null = 0u;
     uint64_t tbytes = 0ULL;
     const bool cache_src = (src.row_count > 1ULL);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -343,17 +436,7 @@ __global__ void StripAccentsMeasureKernel(ExtStrInputDev src,
                 l_null = 1u;
             } else {
                 vf = 1u;
-                uint8_t sbuf[SrcFsst ? kFsstStackBufBytes : 1u];
-                const uint8_t *ptr = nullptr;
-                uint32_t slen = 0u;
-                bool unsup = false;
-                if (!DecodeRawOrFsstToBufDev(sp, SrcFsst ? sbuf : nullptr,
-                                             SrcFsst ? kFsstStackBufBytes : 0u, ptr, slen)) {
-                    l_err |= kExtFlagUnsup;
-                } else {
-                    out_len = StripAccentsRowDev(ptr, slen, nullptr, unsup);
-                    if (unsup) l_err |= kExtFlagUnsup;
-                }
+                out_len = StripAccentsSpanDev(sp, nullptr);
             }
             d_row_len[row] = out_len;
             tbytes += static_cast<uint64_t>(out_len);
@@ -362,7 +445,6 @@ __global__ void StripAccentsMeasureKernel(ExtStrInputDev src,
     }
     BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
     if (l_null) atomicOr(&d_flags[0], 1u);
-    if (l_err) atomicOr(&d_flags[1], l_err);
 }
 
 template <bool SrcFsst>
@@ -370,6 +452,7 @@ __global__ void StripAccentsWriteKernel(ExtStrInputDev src,
                                         const uint32_t *__restrict__ dst_offsets,
                                         const uint32_t *__restrict__ d_row_len, uint64_t row_count,
                                         uint8_t *__restrict__ dst_chars) {
+    (void)SrcFsst;
     __shared__ BlockVNativeSegCache s_src_cache;
     const uint32_t tid = threadIdx.x;
     const bool cache_src = (src.row_count > 1ULL);
@@ -381,15 +464,43 @@ __global__ void StripAccentsWriteKernel(ExtStrInputDev src,
         if (row < row_count && d_row_len[row] > 0u) {
             ExtStrRowRawOrFsst sp{};
             if (ReadExtStrRowSpanCachedDev(src, row, cache_src ? &s_src_cache : nullptr, sp)) {
-                uint8_t sbuf[SrcFsst ? kFsstStackBufBytes : 1u];
-                const uint8_t *ptr = nullptr;
-                uint32_t slen = 0u;
-                bool unsup = false;
-                if (DecodeRawOrFsstToBufDev(sp, SrcFsst ? sbuf : nullptr,
-                                            SrcFsst ? kFsstStackBufBytes : 0u, ptr, slen)) {
-                    (void)StripAccentsRowDev(ptr, slen, dst_chars + dst_offsets[row], unsup);
-                }
+                (void)StripAccentsSpanDev(sp, dst_chars + dst_offsets[row]);
             }
+        }
+    }
+}
+
+__global__ void DictStripAccentsMeasureKernel(DictPushdownDev dp,
+                                              uint32_t *__restrict__ d_entry_len,
+                                              uint32_t *__restrict__ d_entry_off,
+                                              unsigned long long *__restrict__ d_total_bytes) {
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
+    uint64_t l_bytes = 0ULL;
+    const uint32_t n = dp.total_entries;
+    for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
+         eid += gridDim.x * kBlockThreads) {
+        ExtStrRowRawOrFsst sp{};
+        uint32_t olen = 0u;
+        if (ReadDictEntrySpanDev(dp, eid, sp)) olen = StripAccentsSpanDev(sp, nullptr);
+        d_entry_len[eid] = olen;
+        l_bytes += olen;
+    }
+    BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
+}
+
+__global__ void DictStripAccentsWriteKernel(DictPushdownDev dp,
+                                            const uint32_t *__restrict__ d_entry_len,
+                                            const uint32_t *__restrict__ d_entry_off,
+                                            uint8_t *__restrict__ d_entry_bytes) {
+    const uint32_t n = dp.total_entries;
+    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
+         eid += gridDim.x * kBlockThreads) {
+        if (d_entry_len[eid] == 0u) continue;
+        ExtStrRowRawOrFsst sp{};
+        if (ReadDictEntrySpanDev(dp, eid, sp)) {
+            (void)StripAccentsSpanDev(sp, d_entry_bytes + d_entry_off[eid]);
         }
     }
 }
@@ -603,7 +714,7 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
         else if (MatchCiWordExactDev(p, pos, len, "-infinity", 9u)) special_kind = 2;
         else if (MatchCiWordExactDev(p, pos, len, "epoch", 5u)) special_kind = 3;
         if (special_kind != 0) {
-            if (prog.try_mode != 0u) {
+            if (prog.try_mode == 1u) {
                 const int64_t d1900 = CivilToDaysStrpDev(1900, 1, 1);
                 ts_out = prog.ns_mode ? (d1900 * 86400000000000LL) : (d1900 * 86400000000LL);
                 return true;
@@ -866,11 +977,31 @@ struct StrptimeDictOp {
     StrpProg prog;
     __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, int64_t &out_v,
                                                uint8_t &err_m) const {
-        uint8_t sbuf[kDynFsstStackBuf];
+        // 1-symbol FSST leading-byte early reject for numeric-leading formats (e.g. %Y-%m-%d):
+        // rejects non-date strings like URLs after reading 1 FSST symbol instead of full decode.
+        if (sp.is_fsst != 0u && prog.num_toks > 0u) {
+            const uint8_t k0 = prog.toks[0].kind;
+            const bool num0 = (k0 >= kSpYear4 && k0 <= kSpNanos) || k0 == kSpDoy ||
+                              k0 == kSpWday06 || k0 == kSpWday17;
+            if (num0) {
+                ExtFsstCursor cur{};
+                uint8_t b = 0u;
+                bool got = false;
+                while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+                    if (!IsAsciiSpaceDev(b)) { got = true; break; }
+                }
+                if (!got || !((b >= '0' && b <= '9') || b == '-' || b == 'i' || b == 'I' ||
+                              b == 'e' || b == 'E')) {
+                    if (prog.try_mode == 0u) err_m |= static_cast<uint8_t>(kDynFlagRangeErr);
+                    return false;
+                }
+            }
+        }
+        uint8_t sbuf[512];
         const uint8_t *ptr = nullptr;
         uint32_t slen = 0u;
-        if (!DecodeRawOrFsstToBufDev(sp, sbuf, kDynFsstStackBuf, ptr, slen)) {
-            err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, 512u, ptr, slen)) {
+            err_m |= kDictEntryStateOvf;
             return false;
         }
         if (ParseStrptimeRowDev(prog, ptr, slen, out_v)) return true;
@@ -1031,9 +1162,11 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
     if (has_fv && fr > nrows) nrows = fr;
     const bool has_fsst = (src.kind == kInVNativeFsst);
 
-    // 2. STRPTIME / TRY_STRPTIME
+    // 2. STRPTIME / TRY_STRPTIME / TRY(STRPTIME)
     if (mode == TENZZA_STR_DYN_STRPTIME) {
-        const uint8_t try_mode = ((dst_out->_reserved_m2 & 1ULL) != 0ULL) ? 1u : 0u;
+        const uint8_t try_mode = ((dst_out->_reserved_m2 & 4ULL) != 0ULL)
+                                     ? 2u
+                                     : (((dst_out->_reserved_m2 & 1ULL) != 0ULL) ? 1u : 0u);
         const uint8_t ns_mode = ((dst_out->_reserved_m2 & 2ULL) != 0ULL) ? 1u : 0u;
         ResetOutView(dst_out, TENZZA_DTYPE_I64);
         StrpProg prog{};
@@ -1106,6 +1239,73 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
     // 3. PARSE_PATH (dirname/dirpath/filename) & STRIP_ACCENTS
     ResetOutView(dst_out, TENZZA_DTYPE_VARCHAR);
     if (src.row_count == 0ULL || nrows == 0ULL) return TENZZA_STRING_OK;
+    const bool is_path = (mode == TENZZA_STR_DYN_PARSE_PATH);
+    if (!is_path && src.row_count == nrows) {
+        DefaultStreamFence fence_d;
+        auto sc_d = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+            tenzza::runtime::arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+        if (sc_d && sc_d.Ensure(kScratchAlign, kScratchAlign, device_id) &&
+            fence_d.Wait(sc_d.stream())) {
+            hipStream_t st_d = sc_d.stream();
+            DictPushdownHost dph(device_id);
+            ScopedDeviceBuf b_elen(device_id), b_eoff(device_id), b_etot(device_id),
+                b_escan(device_id), b_ebytes(device_id);
+            StreamSyncGuard guard_d(st_d);
+            if (PrepareDictPushdownHost(src, vnative, vdict, nrows, true, device_id, st_d, dph,
+                                        true)) {
+                const uint32_t n_ent = dph.dev.total_entries;
+                size_t escan_b = 0u;
+                unsigned long long h_etot = 0ULL;
+                guard_d.dirty = true;
+                if (b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) &&
+                    b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) &&
+                    b_etot.Alloc(sizeof(unsigned long long)) &&
+                    !HipFail(hipMemsetAsync(b_etot.ptr, 0, sizeof(unsigned long long), st_d)) &&
+                    !HipFail(tenzza::runtime::prim::InclusiveSum(
+                        nullptr, escan_b, b_elen.As<uint32_t>(), b_eoff.As<uint32_t>() + 1, n_ent,
+                        st_d)) &&
+                    b_escan.Alloc(escan_b)) {
+                    const uint32_t egrid = GridBlocksFor(n_ent);
+                    DictStripAccentsMeasureKernel<<<egrid, kBlockThreads, 0, st_d>>>(
+                        dph.dev, b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(),
+                        b_etot.As<unsigned long long>());
+                    if (!HipFail(hipGetLastError()) &&
+                        !HipFail(tenzza::runtime::prim::InclusiveSum(
+                            b_escan.ptr, escan_b, b_elen.As<uint32_t>(), b_eoff.As<uint32_t>() + 1,
+                            n_ent, st_d)) &&
+                        !HipFail(hipMemcpyAsync(&h_etot, b_etot.ptr, sizeof(unsigned long long),
+                                                hipMemcpyDeviceToHost, st_d)) &&
+                        !HipFail(hipStreamSynchronize(st_d))) {
+                        guard_d.dirty = false;
+                        const uint64_t db = static_cast<uint64_t>(h_etot);
+                        if (db <= MaxDictMaterializeBytes(device_id) && db <= kMaxExtOutBytes) {
+                            bool ok_w = true;
+                            if (db > 0ULL) {
+                                if (!b_ebytes.Alloc(db)) {
+                                    ok_w = false;
+                                } else {
+                                    guard_d.dirty = true;
+                                    DictStripAccentsWriteKernel<<<egrid, kBlockThreads, 0, st_d>>>(
+                                        dph.dev, b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(),
+                                        b_ebytes.As<uint8_t>());
+                                    if (HipFail(hipGetLastError()) ||
+                                        HipFail(hipStreamSynchronize(st_d))) {
+                                        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                                    }
+                                    guard_d.dirty = false;
+                                }
+                            }
+                            if (ok_w) {
+                                return BroadcastDictVarcharCoreOutput(
+                                    dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                                    b_elen.As<uint32_t>(), d_fb, nrows, dst_out, device_id, st_d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     const size_t scan_count = static_cast<size_t>(nrows);
     size_t temp_bytes = 0u;
     if (HipFail(tenzza::runtime::prim::InclusiveSum(
@@ -1119,7 +1319,6 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
         !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
-    const bool is_path = (mode == TENZZA_STR_DYN_PARSE_PATH);
     const size_t need = AlignUp(sizeof(DynStringMeasureMeta)) +
                         (is_path ? AlignUp(scan_count * sizeof(uint32_t)) : 0u) +
                         AlignUp(temp_bytes == 0u ? kScratchAlign : temp_bytes);

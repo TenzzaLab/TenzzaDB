@@ -132,44 +132,237 @@ __device__ __forceinline__ bool IsSpaceR8Dev(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
-__device__ __forceinline__ bool ParseTimeStrDev(const uint8_t *p, uint32_t len, int64_t &us_out) {
-    uint32_t i = 0u;
-    while (i < len && IsSpaceR8Dev(p[i])) ++i;
-    while (len > i && IsSpaceR8Dev(p[len - 1u])) --len;
-    if (i >= len) return false;
-    auto parse_u = [&](uint32_t max_d, uint32_t &out_v) -> bool {
-        uint32_t d = 0u, v = 0u;
-        while (i < len && d < max_d && p[i] >= '0' && p[i] <= '9') {
-            v = v * 10u + static_cast<uint32_t>(p[i++] - '0');
-            ++d;
-        }
-        out_v = v;
-        return d > 0u;
-    };
-    uint32_t hh = 0u, mm = 0u, ss = 0u, us = 0u;
-    if (!parse_u(2u, hh) || i >= len || p[i++] != ':') return false;
-    if (!parse_u(2u, mm)) return false;
-    if (i < len && p[i] == ':') {
-        ++i;
-        if (!parse_u(2u, ss)) return false;
-        if (i < len && p[i] == '.') {
-            ++i;
-            uint32_t fd = 0u;
-            while (i < len && p[i] >= '0' && p[i] <= '9') {
-                if (fd < 6u) us = us * 10u + static_cast<uint32_t>(p[i] - '0');
-                ++fd;
-                ++i;
-            }
-            if (fd == 0u) return false;
-            while (fd < 6u) { us *= 10u; ++fd; }
+__device__ __forceinline__ bool ParseDoubleDigitR8Dev(const uint8_t *p, uint32_t len, uint32_t &i,
+                                                      int32_t &out_v) {
+    if (i >= len || p[i] < '0' || p[i] > '9') return false;
+    out_v = static_cast<int32_t>(p[i++] - '0');
+    if (i < len && p[i] >= '0' && p[i] <= '9') {
+        out_v = out_v * 10 + static_cast<int32_t>(p[i++] - '0');
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool MatchCiLitR8Dev(const uint8_t *p, uint32_t len, uint32_t pos,
+                                                const char *lit, uint32_t ll) {
+    if (pos + ll > len) return false;
+    for (uint32_t k = 0u; k < ll; ++k) {
+        uint8_t c = p[pos + k];
+        if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32u);
+        if (c != static_cast<uint8_t>(lit[k])) return false;
+    }
+    return true;
+}
+
+// Mirrors DuckDB 1.3.0 Time::TryConvertInternal(buf, len, pos, result, strict=false, nanos).
+__device__ __forceinline__ bool ParseTimeInternalR8Dev(const uint8_t *p, uint32_t len,
+                                                       uint32_t &pos_out, int64_t &us_out,
+                                                       bool want_ns, int32_t &ns_out) {
+    pos_out = 0u;
+    us_out = 0LL;
+    ns_out = 0;
+    if (len == 0u) return false;
+    uint32_t pos = 0u;
+    while (pos < len && IsSpaceR8Dev(p[pos])) ++pos;
+    if (pos >= len || p[pos] < '0' || p[pos] > '9') return false;
+    int64_t hh = 0LL;
+    int32_t digits = 9;
+    while (pos < len && p[pos] >= '0' && p[pos] <= '9') {
+        if (digits-- > 0) hh = hh * 10LL + static_cast<int64_t>(p[pos++] - '0');
+        else return false;
+    }
+    if (pos >= len || p[pos++] != ':') return false;
+    int32_t mm = 0, ss = 0;
+    if (pos < len) {
+        if (!ParseDoubleDigitR8Dev(p, len, pos, mm) || mm < 0 || mm >= 60) return false;
+    }
+    if (pos < len) {
+        if (p[pos++] != ':') return false;
+        if (pos < len) {
+            if (!ParseDoubleDigitR8Dev(p, len, pos, ss) || ss < 0 || ss >= 60) return false;
         }
     }
-    if (i != len) return false;
-    if (hh > 24u || mm >= 60u || ss >= 60u) return false;
-    if (hh == 24u && (mm != 0u || ss != 0u || us != 0u)) return false;
-    us_out = static_cast<int64_t>(hh) * 3600000000LL + static_cast<int64_t>(mm) * 60000000LL +
-             static_cast<int64_t>(ss) * 1000000LL + static_cast<int64_t>(us);
+    int64_t micros = 0LL;
+    if (pos < len && p[pos] == '.') {
+        ++pos;
+        int64_t mult = want_ns ? 100000000LL : 100000LL;
+        while (pos < len && p[pos] >= '0' && p[pos] <= '9') {
+            if (mult > 0LL) micros += static_cast<int64_t>(p[pos] - '0') * mult;
+            ++pos;
+            mult /= 10LL;
+        }
+        if (want_ns) {
+            ns_out = static_cast<int32_t>(micros % 1000LL);
+            micros /= 1000LL;
+        }
+    }
+    pos_out = pos;
+    us_out = hh * 3600000000LL + static_cast<int64_t>(mm) * 60000000LL +
+             static_cast<int64_t>(ss) * 1000000LL + micros;
     return true;
+}
+
+// Mirrors DuckDB 1.3.0 Timestamp::TryConvertTimestamp (with optional nanos).
+// Sets special_out: 0=finite, 1=+inf, -1=-inf.
+__device__ __forceinline__ bool ParseTimestampFullR8Dev(const uint8_t *p, uint32_t len,
+                                                        bool want_ns, int64_t &ts_us_out,
+                                                        int32_t &ns_out, int32_t &special_out) {
+    ts_us_out = 0LL;
+    ns_out = 0;
+    special_out = 0;
+    uint32_t pos = 0u;
+    while (pos < len && IsSpaceR8Dev(p[pos])) ++pos;
+    if (pos >= len) return false;
+    bool yearneg = false;
+    if (p[pos] == '-') {
+        yearneg = true;
+        ++pos;
+        if (pos >= len) return false;
+    }
+    int32_t days = 0;
+    if (p[pos] < '0' || p[pos] > '9') {
+        if (MatchCiLitR8Dev(p, len, pos, "infinity", 8u)) {
+            pos += 8u;
+            special_out = yearneg ? -1 : 1;
+            ts_us_out = yearneg ? -INT64_MAX : INT64_MAX;
+        } else if (MatchCiLitR8Dev(p, len, pos, "epoch", 5u)) {
+            pos += 5u;
+            ts_us_out = 0LL;
+        } else {
+            return false;
+        }
+        while (pos < len && IsSpaceR8Dev(p[pos])) ++pos;
+        return pos == len;
+    }
+    int64_t year = 0LL;
+    while (pos < len && p[pos] >= '0' && p[pos] <= '9') {
+        if (year >= 100000000LL) return false;
+        year = year * 10LL + static_cast<int64_t>(p[pos++] - '0');
+    }
+    if (yearneg) year = -year;
+    if (pos >= len) return false;
+    const uint8_t sep = p[pos++];
+    if (sep != '-' && sep != '/' && sep != ' ' && sep != '\\') return false;
+    int32_t mo = 0, dd = 0;
+    if (!ParseDoubleDigitR8Dev(p, len, pos, mo)) return false;
+    if (pos >= len || p[pos++] != sep) return false;
+    if (!ParseDoubleDigitR8Dev(p, len, pos, dd)) return false;
+    if (len - pos >= 5u && IsSpaceR8Dev(p[pos]) && p[pos + 1u] == '(' &&
+        (p[pos + 2u] == 'b' || p[pos + 2u] == 'B') && (p[pos + 3u] == 'c' || p[pos + 3u] == 'C') &&
+        p[pos + 4u] == ')') {
+        if (yearneg || year == 0LL) return false;
+        year = -year + 1LL;
+        pos += 5u;
+    }
+    if (pos < len && p[pos] >= '0' && p[pos] <= '9') return false;
+    if (!tenzza::runtime::semantics::MakeDateChecked(year, static_cast<int64_t>(mo),
+                                                     static_cast<int64_t>(dd), days)) {
+        return false;
+    }
+    int64_t base_us = 0LL;
+    if (!tenzza::runtime::semantics::CheckedMulI64(static_cast<int64_t>(days),
+                                                   tenzza::runtime::semantics::kMicrosPerDay,
+                                                   base_us)) {
+        return false;
+    }
+    if (pos == len) {
+        if (base_us >= INT64_MAX || base_us <= -INT64_MAX) return false;
+        ts_us_out = base_us;
+        return true;
+    }
+    if (p[pos] == ' ' || p[pos] == 'T') ++pos;
+    uint32_t tpos = 0u;
+    int64_t time_us = 0LL;
+    if (!ParseTimeInternalR8Dev(p + pos, len - pos, tpos, time_us, want_ns, ns_out)) return false;
+    if (time_us > tenzza::runtime::semantics::kMicrosPerDay) return false;
+    if (time_us == tenzza::runtime::semantics::kMicrosPerDay && ns_out != 0) return false;
+    pos += tpos;
+    int64_t total_us = 0LL;
+    if (!tenzza::runtime::semantics::CheckedAddI64(base_us, time_us, total_us)) return false;
+    if (pos < len) {
+        if (p[pos] == 'Z') {
+            ++pos;
+        } else if (p[pos] == '+' || p[pos] == '-') {
+            const bool neg_o = (p[pos++] == '-');
+            int32_t oh = 0, om = 0, os = 0;
+            if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' || p[pos + 1u] < '0' ||
+                p[pos + 1u] > '9') {
+                return false;
+            }
+            oh = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
+            pos += 2u;
+            if (oh > 15) return false;
+            if (pos < len && p[pos] == ':') {
+                ++pos;
+                if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' || p[pos + 1u] < '0' ||
+                    p[pos + 1u] > '9') {
+                    return false;
+                }
+                om = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
+                pos += 2u;
+                if (om > 59) return false;
+                if (pos < len && p[pos] == ':') {
+                    ++pos;
+                    if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' || p[pos + 1u] < '0' ||
+                        p[pos + 1u] > '9') {
+                        return false;
+                    }
+                    os = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
+                    pos += 2u;
+                    if (os > 59) return false;
+                }
+            } else if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' && p[pos + 1u] >= '0' &&
+                       p[pos + 1u] <= '9') {
+                om = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
+                pos += 2u;
+                if (om > 59) return false;
+            }
+            int64_t delta = (static_cast<int64_t>(oh) * 3600LL + static_cast<int64_t>(om) * 60LL +
+                             static_cast<int64_t>(os)) *
+                            1000000LL;
+            if (neg_o) delta = -delta;
+            if (!tenzza::runtime::semantics::CheckedSubI64(total_us, delta, total_us)) return false;
+        } else if (p[pos] == ' ') {
+            ++pos;
+            const uint32_t tz_start = pos;
+            while (pos < len) {
+                const uint8_t c = p[pos];
+                const bool ok_c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                  (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '+' ||
+                                  c == '-';
+                if (!ok_c) break;
+                ++pos;
+            }
+            const uint32_t tz_len = pos - tz_start;
+            if (tz_len != 0u && !(tz_len == 3u && MatchCiLitR8Dev(p, len, tz_start, "utc", 3u))) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        while (pos < len && IsSpaceR8Dev(p[pos])) ++pos;
+        if (pos != len) return false;
+    }
+    if (total_us >= INT64_MAX || total_us <= -INT64_MAX) return false;
+    ts_us_out = total_us;
+    return true;
+}
+
+__device__ __forceinline__ bool ParseTimeStrDev(const uint8_t *p, uint32_t len, int64_t &us_out) {
+    uint32_t pos = 0u;
+    int32_t dummy_ns = 0;
+    if (ParseTimeInternalR8Dev(p, len, pos, us_out, false, dummy_ns)) {
+        return us_out <= tenzza::runtime::semantics::kMicrosPerDay;
+    }
+    int64_t ts_us = 0LL;
+    int32_t special = 0;
+    if (ParseTimestampFullR8Dev(p, len, false, ts_us, dummy_ns, special)) {
+        if (special != 0) return false;
+        int64_t rem = ts_us % tenzza::runtime::semantics::kMicrosPerDay;
+        if (rem < 0LL) rem += tenzza::runtime::semantics::kMicrosPerDay;
+        us_out = rem;
+        return true;
+    }
+    return false;
 }
 
 __device__ __forceinline__ bool ParseUuidStrDev(const uint8_t *p, uint32_t len, TenzzaI128 &out) {
@@ -221,13 +414,35 @@ __device__ __forceinline__ bool ParseUhugeintStrDev(const uint8_t *p, uint32_t l
     }
     const uint32_t start = (p[i] == '+') ? (i + 1u) : i;
     constexpr unsigned __int128 kU128Max = ~static_cast<unsigned __int128>(0);
-    unsigned __int128 res = 0, dec = 0;
-    uint16_t dec_digs = 0u;
+    unsigned __int128 res = 0u, dec = 0u;
+    int64_t dec_int = 0LL;
+    uint32_t dec_id = 0u, dec_td = 0u;
+    auto flush_dec = [&]() -> bool {
+        if (dec_id == 0u) return true;
+        if (dec != 0u) {
+            if (dec_id > 38u) return false;
+            const unsigned __int128 pw = Pow10U128R8Dev(dec_id);
+            if (dec > kU128Max / pw) return false;
+            dec *= pw;
+            if (dec > kU128Max - static_cast<unsigned __int128>(dec_int)) return false;
+            dec += static_cast<unsigned __int128>(dec_int);
+        } else {
+            dec = static_cast<unsigned __int128>(dec_int);
+        }
+        dec_td += dec_id;
+        dec_int = 0LL;
+        dec_id = 0u;
+        return true;
+    };
     auto on_fin = [&]() -> bool {
-        while (dec > 10u) { dec /= 10u; --dec_digs; }
-        if (dec_digs == 1u && dec >= 5u) {
-            if (res == kU128Max) return false;
-            ++res;
+        if (!flush_dec()) return false;
+        if (dec != 0u && dec_td != 0u) {
+            while (dec_td > 38u) { dec /= Pow10U128R8Dev(38u); dec_td -= 38u; }
+            dec /= Pow10U128R8Dev(dec_td - 1u);
+            if (dec >= 5u) {
+                if (res == kU128Max) return false;
+                ++res;
+            }
         }
         out.lo = static_cast<uint64_t>(res);
         // Tenzza stores UHUGEINT biased by (1ULL << 63) in hi.
@@ -240,43 +455,46 @@ __device__ __forceinline__ bool ParseUhugeintStrDev(const uint8_t *p, uint32_t l
         return true;
     };
     auto on_dec = [&](uint8_t d) -> bool {
-        if (dec <= (kU128Max - static_cast<unsigned __int128>(d)) / 10u) {
-            ++dec_digs;
-            dec = dec * 10u + static_cast<unsigned __int128>(d);
-        }
+        if (dec_int > (INT64_MAX - static_cast<int64_t>(d)) / 10LL && !flush_dec()) return false;
+        dec_int = dec_int * 10LL + static_cast<int64_t>(d);
+        ++dec_id;
         return true;
     };
     auto on_exp = [&](int16_t exp_val) -> bool {
-        int32_t e = static_cast<int32_t>(exp_val);
+        const int32_t e = static_cast<int32_t>(exp_val);
+        if (e < -38) { res = 0u; dec = 0u; dec_int = 0LL; dec_id = 0u; dec_td = 0u; return on_fin(); }
         if (e < 0) {
-            if (e < -39) { res = 0; dec = 0; dec_digs = 0u; return on_fin(); }
-            while (e++ < 0) { dec = res % 10u; res /= 10u; }
-            dec_digs = 1u;
+            const unsigned __int128 pw = Pow10U128R8Dev(static_cast<uint32_t>(-e));
+            const unsigned __int128 rem = res % pw;
+            res /= pw;
+            dec = rem;
+            dec_td = static_cast<uint32_t>(-e);
+            dec_int = 0LL;
+            dec_id = 0u;
             return on_fin();
         }
-        while (res != 0u && e-- > 0) {
-            if (res > kU128Max / 10u) return false;
-            res *= 10u;
+        if (res != 0u) {
+            if (e > 38) return false;
+            const unsigned __int128 pw = Pow10U128R8Dev(static_cast<uint32_t>(e));
+            if (res > kU128Max / pw) return false;
+            res *= pw;
         }
+        if (!flush_dec()) return false;
         if (dec == 0u) return on_fin();
-        int32_t de = static_cast<int32_t>(exp_val) - static_cast<int32_t>(dec_digs);
-        unsigned __int128 rem = 0;
+        const int32_t de = e - static_cast<int32_t>(dec_td);
+        unsigned __int128 rem = 0u;
         if (de < 0) {
-            const uint32_t ne = static_cast<uint32_t>(-de);
-            if (ne <= 38u) {
-                const unsigned __int128 pw = Pow10U128R8Dev(ne);
-                rem = dec % pw;
-                dec /= pw;
-            } else {
-                dec = 0;
-            }
-            dec_digs = static_cast<uint16_t>(ne <= 38u ? ne : 0u);
+            if (de < -38) return false;
+            const unsigned __int128 pw = Pow10U128R8Dev(static_cast<uint32_t>(-de));
+            rem = dec % pw;
+            dec /= pw;
+            dec_td -= static_cast<uint32_t>(e);
         } else {
-            while (de-- > 0) {
-                if (dec > kU128Max / 10u) return false;
-                dec *= 10u;
-            }
-            dec_digs = 0u;
+            if (de > 38) return false;
+            const unsigned __int128 pw = Pow10U128R8Dev(static_cast<uint32_t>(de));
+            if (dec > kU128Max / pw) return false;
+            dec *= pw;
+            dec_td = 0u;
         }
         if (res > kU128Max - dec) return false;
         res += dec;
@@ -290,83 +508,17 @@ __device__ __forceinline__ bool ParseUhugeintStrDev(const uint8_t *p, uint32_t l
 __device__ __forceinline__ bool ParseTsResStrDev(const uint8_t *p, uint32_t len, uint8_t res_kind,
                                                  int64_t &out_val) {
     // res_kind: 1=TS_S, 2=TS_MS, 3=TS_NS
-    uint32_t i = 0u;
-    while (i < len && IsSpaceR8Dev(p[i])) ++i;
-    while (len > i && IsSpaceR8Dev(p[len - 1u])) --len;
-    if (i >= len) return false;
-    const uint32_t sl = len - i;
-    auto eq_ci = [&](const char *w, uint32_t wl) -> bool {
-        if (sl != wl) return false;
-        for (uint32_t k = 0u; k < wl; ++k) {
-            uint8_t c = p[i + k];
-            if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32u);
-            if (c != static_cast<uint8_t>(w[k])) return false;
-        }
+    int64_t ts_us = 0LL;
+    int32_t ns = 0;
+    int32_t special = 0;
+    if (!ParseTimestampFullR8Dev(p, len, res_kind == 3u, ts_us, ns, special)) return false;
+    if (special != 0) {
+        out_val = (special > 0) ? INT64_MAX : -INT64_MAX;
         return true;
-    };
-    if (eq_ci("infinity", 8u)) { out_val = INT64_MAX; return true; }
-    if (eq_ci("-infinity", 9u)) { out_val = -INT64_MAX; return true; }
-    if (eq_ci("epoch", 5u)) { out_val = 0LL; return true; }
-
-    bool neg_y = false;
-    if (p[i] == '-') { neg_y = true; ++i; }
-    auto parse_u = [&](uint32_t max_d, uint32_t &v) -> bool {
-        uint32_t d = 0u; v = 0u;
-        while (i < len && d < max_d && p[i] >= '0' && p[i] <= '9') {
-            v = v * 10u + static_cast<uint32_t>(p[i++] - '0');
-            ++d;
-        }
-        return d > 0u;
-    };
-    uint32_t yy = 0u, mo = 0u, dd = 0u;
-    if (!parse_u(6u, yy) || i >= len || (p[i] != '-' && p[i] != '/')) return false;
-    const uint8_t sep = p[i++];
-    if (!parse_u(2u, mo) || i >= len || p[i++] != sep) return false;
-    if (!parse_u(2u, dd)) return false;
-    const int32_t year = neg_y ? -static_cast<int32_t>(yy) : static_cast<int32_t>(yy);
-    if (mo < 1u || mo > 12u || dd < 1u ||
-        dd > static_cast<uint32_t>(r8_temporal::DaysInMonthR8Dev(year, static_cast<int32_t>(mo)))) {
-        return false;
     }
-    uint32_t hh = 0u, mi = 0u, ss = 0u, ns = 0u;
-    if (i < len) {
-        if (p[i] != ' ' && p[i] != 'T' && p[i] != 't') return false;
-        ++i;
-        while (i < len && p[i] == ' ') ++i;
-        if (!parse_u(2u, hh) || i >= len || p[i++] != ':') return false;
-        if (!parse_u(2u, mi)) return false;
-        if (i < len && p[i] == ':') {
-            ++i;
-            if (!parse_u(2u, ss)) return false;
-            if (i < len && p[i] == '.') {
-                ++i;
-                uint32_t fd = 0u;
-                while (i < len && p[i] >= '0' && p[i] <= '9') {
-                    if (fd < 9u) ns = ns * 10u + static_cast<uint32_t>(p[i] - '0');
-                    ++fd;
-                    ++i;
-                }
-                if (fd == 0u) return false;
-                while (fd < 9u) { ns *= 10u; ++fd; }
-            }
-        }
-    }
-    if (i != len) return false;
-    if (hh > 24u || mi >= 60u || ss >= 60u) return false;
-    if (hh == 24u && (mi != 0u || ss != 0u || ns != 0u)) return false;
-    const int64_t days = r8_temporal::CivilToDaysR8Dev(year, static_cast<int32_t>(mo),
-                                                       static_cast<int32_t>(dd));
-    const __int128 total_s = static_cast<__int128>(days) * 86400 +
-                             static_cast<__int128>(hh) * 3600 +
-                             static_cast<__int128>(mi) * 60 + static_cast<__int128>(ss);
     if (res_kind == 1u || res_kind == 2u) {
         // Exact DuckDB Timestamp::GetEpochRounded half-away-from-epoch rounding.
-        const __int128 us128 = total_s * 1000000 + static_cast<__int128>(ns / 1000u);
-        if (us128 >= static_cast<__int128>(INT64_MAX) ||
-            us128 <= static_cast<__int128>(-INT64_MAX)) {
-            return false;
-        }
-        int64_t uv = static_cast<int64_t>(us128);
+        int64_t uv = ts_us;
         const int64_t scaling = (res_kind == 1u) ? 500000LL : 500LL;
         uv /= scaling;
         if (uv < 0LL) --uv;
@@ -375,11 +527,13 @@ __device__ __forceinline__ bool ParseTsResStrDev(const uint8_t *p, uint32_t len,
         out_val = uv;
         return true;
     }
-    const __int128 scaled = total_s * 1000000000 + static_cast<__int128>(ns);
-    if (scaled >= static_cast<__int128>(INT64_MAX) || scaled <= static_cast<__int128>(-INT64_MAX)) {
+    int64_t scaled = 0LL;
+    if (!tenzza::runtime::semantics::CheckedMulI64(ts_us, 1000LL, scaled) ||
+        !tenzza::runtime::semantics::CheckedAddI64(scaled, static_cast<int64_t>(ns), scaled)) {
         return false;
     }
-    out_val = static_cast<int64_t>(scaled);
+    if (scaled >= INT64_MAX || scaled <= -INT64_MAX) return false;
+    out_val = scaled;
     return true;
 }
 
@@ -834,11 +988,25 @@ struct CastExtDictI64Op {
     uint8_t p1;
     __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, int64_t &out_v,
                                                uint8_t &err_m) const {
-        uint8_t sbuf[kDynFsstStackBuf];
+        // 1-symbol FSST leading-byte early reject for TIME / TIMESTAMP_S|MS|NS.
+        if (sp.is_fsst != 0u) {
+            ExtFsstCursor cur{};
+            uint8_t b = 0u;
+            bool got = false;
+            while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+                if (!IsSpaceR8Dev(b)) { got = true; break; }
+            }
+            if (!got || !((b >= '0' && b <= '9') || b == '-' || b == 'i' || b == 'I' ||
+                          b == 'e' || b == 'E')) {
+                if (p0 == 0u) err_m |= static_cast<uint8_t>(kCastFlagConvErr);
+                return false;
+            }
+        }
+        uint8_t sbuf[512];
         const uint8_t *ptr = nullptr;
         uint32_t slen = 0u;
-        if (!DecodeRawOrFsstToBufDev(sp, sbuf, kDynFsstStackBuf, ptr, slen)) {
-            err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, 512u, ptr, slen)) {
+            err_m |= kDictEntryStateOvf;
             return false;
         }
         const bool ok = (subop == kCastOpVarcharToTime) ? ParseTimeStrDev(ptr, slen, out_v)
@@ -853,11 +1021,11 @@ struct CastExtDictI128Op {
     uint8_t p0;
     __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, TenzzaI128 &out_v,
                                                uint8_t &err_m) const {
-        uint8_t sbuf[kDynFsstStackBuf];
+        uint8_t sbuf[512];
         const uint8_t *ptr = nullptr;
         uint32_t slen = 0u;
-        if (!DecodeRawOrFsstToBufDev(sp, sbuf, kDynFsstStackBuf, ptr, slen)) {
-            err_m |= static_cast<uint8_t>(kExtFlagUnsup);
+        if (!DecodeRawOrFsstToBufDev(sp, sbuf, 512u, ptr, slen)) {
+            err_m |= kDictEntryStateOvf;
             return false;
         }
         if (subop == kCastOpCompressStrHugeint) {
