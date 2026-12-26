@@ -956,7 +956,26 @@ bool AggExprNeedsFlatVarcharMaterialization(const DeviceTable &in, const Express
 
 bool IsInsideChunkedVarcharAgg() { return t_chunked_agg_depth > 0; }
 
-bool ShouldProactivelyChunkAggInput(const ExecNode &an, const DeviceTable &in) {
+bool IsDirectUnindexedVarcharStoreRef(const DeviceTable &in, const Expression &e) {
+    size_t sl = 0u;
+    if (!fused_stage_op::ResolveBoundColSlot(in, e, sl)) return false;
+    const auto &c = in.columns[sl];
+    return (c.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF || c.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) && !c.IsIndexedStoreRef();
+}
+bool IsDirectCompressedUngroupedDistinctFastPath(const ExecNode &an, const DeviceTable &in, bool is_tier1) {
+    if (is_tier1 || !an.groups.empty() || in.has_filter_bitmask || an.expressions.empty()) return false;
+    bool has_cd = false;
+    for (size_t a = 0u; a < an.expressions.size(); ++a) {
+        if (!an.expressions[a]) continue;
+        if (AggExprNeedsFlatVarcharMaterialization(in, *an.expressions[a])) return false;
+        if (an.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE || !an.expressions[a]->Cast<BoundAggregateExpression>().IsDistinct()) continue;
+        const auto &ba = an.expressions[a]->Cast<BoundAggregateExpression>();
+        if (!IsSingleArgCountDistinctAgg(*an.expressions[a]) || ba.filter || !ba.children[0]) return false;
+        if (ba.children[0]->return_type.id() == LogicalTypeId::VARCHAR) { if (!IsDirectUnindexedVarcharStoreRef(in, *ba.children[0])) return false; has_cd = true; }
+    }
+    return has_cd;
+}
+bool ShouldProactivelyChunkAggInput(const ExecNode &an, const DeviceTable &in, bool is_tier1) {
     if (t_chunked_agg_depth > 0 || in.row_count <= kProactiveChunkThreshold) return false;
     for (size_t a = 0u; a < an.expressions.size(); ++a) {
         if (!an.expressions[a]) continue;
@@ -964,14 +983,11 @@ bool ShouldProactivelyChunkAggInput(const ExecNode &an, const DeviceTable &in) {
         if (an.groups.empty() && IsSingleArgCountDistinctAgg(*an.expressions[a])) {
             const auto &ba = an.expressions[a]->Cast<BoundAggregateExpression>();
             if (ba.children[0] && ExprHasComputedVarcharTransform(*ba.children[0], false)) return true;
+            if (!is_tier1 && !in.has_filter_bitmask && !ba.filter && ba.children[0] && IsDirectUnindexedVarcharStoreRef(in, *ba.children[0])) continue;
             const uint64_t hr = QueryLiveArbitratorHeadroomBytes(in.device_id);
-            const bool tight_for_rows =
-                hr != plan::MemoryBoundedPolicy::kHeadroomUnknown &&
-                hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
-                (in.row_count > 16000000ULL ||
-                 (in.row_count <= (std::numeric_limits<uint64_t>::max() / 256ULL) &&
-                  in.row_count * 256ULL > hr));
-            if (ba.children[0] && ExprRefsVarcharStoreRef(in, *ba.children[0], false) && tight_for_rows) return true;
+            const bool tight = hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
+                (in.row_count > 16000000ULL || (in.row_count <= (std::numeric_limits<uint64_t>::max() / 256ULL) && in.row_count * 256ULL > hr));
+            if (ba.children[0] && ExprRefsVarcharStoreRef(in, *ba.children[0], false) && tight) return true;
         }
     }
     for (size_t k = 0u; k < an.groups.size(); ++k) {

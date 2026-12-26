@@ -1966,3 +1966,341 @@ def test_equi_plus_non_equi_join_parity_and_null_semantics(
             _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
     finally:
         con_gpu.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_outer_join_window_over_vnative_indexed_null_sentinel(
+    tmp_path: Path,
+    disable_spec: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for P0-1: Metal ColReader::resolveRow OOB segfault on IndexedStoreRef -1 NULL sentinel.
+
+    Creates both a persistent DuckDB resident-store VARCHAR_NATIVE_REF table (`r` joined with `l`)
+    and a persistent `.tzdb` VARCHAR_NATIVE_REF table (`r_tz` self-outer-joined), runs LEFT JOIN
+    and FULL OUTER JOIN into ROW_NUMBER / FIRST_VALUE / COUNT window functions over unmatched
+    NULL-sentinel rows, and asserts exact DuckDB parity with zero CPU fallbacks or host-scalar rows
+    in BOTH DS=0 and DS=1.
+    """
+    _configure_mode_env(monkeypatch, disable_spec)
+    device = _GPU_DEVICE
+    assert device is not None
+
+    # 1. Persistent DuckDB DB with two tables: l (left) and r (resident compressed VARCHAR_NATIVE_REF)
+    db_path = tmp_path / f"outer_join_win_vnative_ds{int(disable_spec)}.duckdb"
+    init_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        init_con.execute(
+            """
+            CREATE TABLE r AS
+            SELECT
+                i::INTEGER AS id,
+                CASE
+                    WHEN i % 11 = 0 THEN NULL
+                    ELSE 'val_' || CAST((i % 37) AS VARCHAR) || '_tag'
+                END AS s
+            FROM range(0, 4096) t(i);
+
+            CREATE TABLE l AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 13)::INTEGER AS grp,
+                CASE
+                    WHEN i % 3 = 0 THEN (i + 50000)::INTEGER   -- unmatched in r -> -1 sentinel
+                    WHEN i % 17 = 0 THEN NULL                  -- NULL join key -> -1 sentinel
+                    ELSE (i * 2)::INTEGER                      -- matches even ids in r
+                END AS rk
+            FROM range(0, 400) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        init_con.close()
+
+    # 2. Companion .tzdb table guaranteeing TENZZA_STORAGE_VARCHAR_NATIVE_REF on both CUDA and Metal
+    tz_src_db = tmp_path / f"outer_join_win_tz_src_ds{int(disable_spec)}.duckdb"
+    tz_view_db = tmp_path / f"outer_join_win_tz_view_ds{int(disable_spec)}.duckdb"
+    tz_file = tz_view_db.with_suffix(".tzdb")
+    con_src = duckdb.connect(str(tz_src_db), config={"threads": "2"})
+    try:
+        con_src.execute(
+            """
+            CREATE TABLE r_tz AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 9)::INTEGER AS grp,
+                CASE
+                    WHEN i % 3 = 0 THEN (i + 20000)::INTEGER
+                    WHEN i % 19 = 0 THEN NULL
+                    ELSE (i % 500)::INTEGER
+                END AS rk,
+                CASE
+                    WHEN i % 13 = 0 THEN NULL
+                    ELSE 'tz_str_' || CAST((i % 29) AS VARCHAR)
+                END AS s
+            FROM range(0, 4096) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con_src.close()
+
+    con_sh = duckdb.connect(str(tz_view_db), config={"threads": "2"})
+    try:
+        con_sh.execute(
+            "CREATE TABLE r_tz (id INTEGER, grp INTEGER, rk INTEGER, s VARCHAR)"
+        )
+        con_sh.execute("CHECKPOINT")
+    finally:
+        con_sh.close()
+
+    con_exp = tenzza.connect(str(tz_src_db), mode="auto", device=device, read_only=True, cpu_threads=2)
+    try:
+        con_exp.execute(
+            f"COPY (SELECT * FROM r_tz) TO '{tz_file}' (FORMAT tenzza, RG_SIZE 1024)"
+        )
+    finally:
+        con_exp.close()
+
+    lr_queries = [
+        (
+            "left_join_win_vnative",
+            """
+            SELECT
+                l.id,
+                r.s,
+                ROW_NUMBER() OVER (PARTITION BY r.s ORDER BY l.id) AS rn,
+                FIRST_VALUE(r.s) OVER (PARTITION BY l.grp ORDER BY l.id) AS fv,
+                COUNT(r.s) OVER (PARTITION BY l.grp ORDER BY l.id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cnt_s
+            FROM l
+            LEFT JOIN r ON l.rk = r.id
+            ORDER BY l.id
+            """,
+        ),
+        (
+            "full_outer_join_win_vnative",
+            """
+            SELECT
+                COALESCE(l.id, -1000000 - r.id) AS sort_k,
+                r.s,
+                ROW_NUMBER() OVER (PARTITION BY r.s ORDER BY l.id NULLS LAST, r.id NULLS LAST) AS rn,
+                FIRST_VALUE(r.s) OVER (PARTITION BY COALESCE(l.grp, -1) ORDER BY l.id NULLS LAST, r.id NULLS LAST) AS fv,
+                COUNT(r.s) OVER (PARTITION BY COALESCE(l.grp, -1)) AS cnt_s
+            FROM l
+            FULL OUTER JOIN (SELECT id, s FROM r WHERE id < 320) r ON l.rk = r.id
+            ORDER BY sort_k
+            """,
+        ),
+    ]
+
+    tz_queries = [
+        (
+            "tzdb_left_join_win_vnative",
+            """
+            SELECT
+                a.id,
+                b.s,
+                ROW_NUMBER() OVER (PARTITION BY a.grp ORDER BY a.id) AS rn,
+                FIRST_VALUE(b.s) OVER (PARTITION BY a.grp ORDER BY a.id) AS fv_grp,
+                FIRST_VALUE(b.s IGNORE NULLS) OVER (PARTITION BY b.s ORDER BY a.id) AS fv_bs_ign,
+                FIRST_VALUE(b.s IGNORE NULLS) OVER (PARTITION BY a.grp ORDER BY a.id) AS fv_grp_ign,
+                COUNT(b.s) OVER (PARTITION BY a.grp ORDER BY a.id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cnt_grp,
+                COUNT(b.s) OVER (PARTITION BY b.s ORDER BY a.id) AS cnt_bs,
+                MIN(b.s) OVER (PARTITION BY a.grp) AS min_s,
+                MAX(b.s) OVER (PARTITION BY b.s) AS max_bs,
+                LAG(b.s, 1) OVER (PARTITION BY a.grp ORDER BY a.id) AS lag_s
+            FROM (SELECT id, grp, rk FROM r_tz WHERE id < 350) a
+            LEFT JOIN r_tz b ON a.rk = b.id
+            ORDER BY a.id
+            """,
+        ),
+        (
+            "tzdb_full_outer_join_win_vnative",
+            """
+            SELECT
+                COALESCE(a.id, -1000000 - b.id) AS sort_k,
+                b.s,
+                ROW_NUMBER() OVER (PARTITION BY COALESCE(a.grp, -1) ORDER BY a.id NULLS LAST, b.id NULLS LAST) AS rn,
+                FIRST_VALUE(b.s) OVER (PARTITION BY COALESCE(a.grp, -1) ORDER BY a.id NULLS LAST, b.id NULLS LAST) AS fv_grp,
+                FIRST_VALUE(b.s IGNORE NULLS) OVER (PARTITION BY b.s ORDER BY a.id NULLS LAST, b.id NULLS LAST) AS fv_bs_ign,
+                COUNT(b.s) OVER (PARTITION BY COALESCE(a.grp, -1)) AS cnt_grp,
+                COUNT(b.s) OVER (PARTITION BY b.s) AS cnt_bs
+            FROM (SELECT id, grp, rk FROM r_tz WHERE id < 250) a
+            FULL OUTER JOIN (SELECT id, s FROM r_tz WHERE id < 300) b ON a.rk = b.id
+            ORDER BY sort_k
+            """,
+        ),
+    ]
+
+    for ref_path, gpu_path, qlist in (
+        (db_path, db_path, lr_queries),
+        (tz_src_db, tz_view_db, tz_queries),
+    ):
+        oracle = duckdb.connect(str(ref_path), read_only=True, config={"threads": "2"})
+        try:
+            expected_map = {name: oracle.execute(sql).fetchall() for name, sql in qlist}
+        finally:
+            oracle.close()
+
+        con_gpu = tenzza.connect(
+            str(gpu_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+        )
+        try:
+            con_gpu.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            for name, sql in qlist:
+                actual = con_gpu.execute(sql).fetchall()
+                st = tenzza.status(con_gpu)
+                assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+                assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+        finally:
+            con_gpu.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
+    tmp_path: Path,
+    disable_spec: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for P0-2: Metal evalChainBool slice_mode dispatch (CONTAINS/PREFIX/SUFFIX) + Kelvin ILIKE.
+
+    Verifies CONTAINS/PREFIX/SUFFIX over LOWER(s)/UPPER(s), literal '%' and '_' inside CONTAINS,
+    and s ILIKE '%\u212a%' (Kelvin sign U+212A folding to 'k') with NULLs and mixed ASCII/Unicode
+    strings across both flat and dict-pushdown tables in BOTH DS=0 and DS=1.
+    """
+    _configure_mode_env(monkeypatch, disable_spec)
+    device = _GPU_DEVICE
+    assert device is not None
+    db_path = tmp_path / f"fused_str_slice_mode_ds{int(disable_spec)}.duckdb"
+
+    base_rows = [
+        (0, None),
+        (1, ""),
+        (2, "Hello World"),
+        (3, "HELLO_WORLD"),
+        (4, "prefix_HELLO_suffix"),
+        (5, "say hello to the WORLD!"),
+        (6, "100% legit"),
+        (7, "no_percent_here"),
+        (8, "plain text without symbols"),
+        (9, "hello k world"),
+        (10, "hello K world"),
+        (11, "hello \u212a world"),
+        (12, "Caf\u00e9 WORLD"),
+        (13, "\u00dcber_test%"),
+        (14, "hello"),
+        (15, "world"),
+        (16, "  Hello World  "),
+        (17, "a_b"),
+        (18, "axb"),
+        (19, "%"),
+    ]
+    # Also populate a 512-row ASCII-only dict-friendly table so Metal O(|dict|) fused chain path executes.
+    ascii_seed = [
+        None,
+        "",
+        "Hello World",
+        "HELLO_WORLD",
+        "100% legit",
+        "say hello to the WORLD!",
+        "hello k world",
+        "hello K world",
+        "plain text",
+        "  Hello World  ",
+        "world",
+        "hello",
+    ]
+
+    init_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        init_con.execute("CREATE TABLE s_mix (id INTEGER, s VARCHAR)")
+        init_con.executemany("INSERT INTO s_mix VALUES (?, ?)", base_rows)
+        init_con.execute("CREATE TABLE s_ascii (id INTEGER, s VARCHAR)")
+        init_con.executemany(
+            "INSERT INTO s_ascii VALUES (?, ?)",
+            [(i, ascii_seed[i % len(ascii_seed)]) for i in range(512)],
+        )
+        init_con.execute("CHECKPOINT")
+    finally:
+        init_con.close()
+
+    queries = [
+        (
+            "mix_contains_prefix_suffix_pct_underscore",
+            """
+            SELECT
+                id,
+                CONTAINS(LOWER(s), 'world') AS c_world,
+                PREFIX(LOWER(s), 'hello') AS p_hello,
+                SUFFIX(LOWER(s), 'world') AS s_world,
+                CONTAINS(LOWER(s), '%') AS c_pct,
+                CONTAINS(UPPER(s), '_') AS c_und,
+                PREFIX(UPPER(s), 'HELLO') AS pu_hello,
+                SUFFIX(UPPER(s), 'WORLD') AS su_world,
+                CONTAINS(LOWER(TRIM(s)), 'world') AS ct_world,
+                s ILIKE '%\u212a%' AS ilike_kelvin
+            FROM s_mix
+            ORDER BY id
+            """,
+        ),
+        (
+            "ascii_contains_prefix_suffix_pct_underscore",
+            """
+            SELECT
+                id,
+                CONTAINS(LOWER(s), 'world') AS c_world,
+                PREFIX(LOWER(s), 'hello') AS p_hello,
+                SUFFIX(LOWER(s), 'world') AS s_world,
+                CONTAINS(LOWER(s), '%') AS c_pct,
+                CONTAINS(UPPER(s), '_') AS c_und,
+                CONTAINS(LOWER(s), '') AS c_empty,
+                PREFIX(LOWER(s), '') AS p_empty,
+                SUFFIX(LOWER(s), '') AS s_empty,
+                s ILIKE '%world%' AS ilike_world
+            FROM s_ascii
+            WHERE id < 32
+            ORDER BY id
+            """,
+        ),
+        (
+            "ascii_filter_contains_pct_and_suffix",
+            """
+            SELECT COUNT(*)::BIGINT, COALESCE(SUM(id), 0)::BIGINT
+            FROM s_ascii
+            WHERE CONTAINS(LOWER(s), '%') OR SUFFIX(LOWER(s), 'world') OR PREFIX(LOWER(s), 'hello')
+            """,
+        ),
+        (
+            "mix_filter_kelvin",
+            """
+            SELECT id FROM s_mix WHERE s ILIKE '%\u212a%' ORDER BY id
+            """,
+        ),
+    ]
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected_map = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    con_gpu = tenzza.connect(
+        str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con_gpu.execute(
+            f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+        )
+        for name, sql in queries:
+            actual = con_gpu.execute(sql).fetchall()
+            st = tenzza.status(con_gpu)
+            assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+            assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+    finally:
+        con_gpu.close()

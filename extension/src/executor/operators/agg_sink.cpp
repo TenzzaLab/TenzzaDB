@@ -49,7 +49,8 @@ namespace duckdb {
 namespace tenzza {
 
 bool IsInsideChunkedVarcharAgg();
-bool ShouldProactivelyChunkAggInput(const ExecNode &agg_node, const DeviceTable &input);
+bool ShouldProactivelyChunkAggInput(const ExecNode &agg_node, const DeviceTable &input, bool is_tier1 = true);
+bool IsDirectCompressedUngroupedDistinctFastPath(const ExecNode &agg_node, const DeviceTable &input, bool is_tier1);
 bool TryExecuteChunkedVarcharAggWithLimitOpts(
     ExecRuntimeState &state, const ExecNode &agg_node,
     const std::vector<const ExecNode *> &proj_chain, const DeviceTable &base_table,
@@ -486,7 +487,7 @@ DeviceTable ExecuteSingleShotWithHints(
     if (num_keys > 0u && input.row_count == 0ULL) return make_empty_grouped();
     rows_seen_out = input.row_count;
 
-    if (!has_hints && ShouldProactivelyChunkAggInput(agg_node, input) &&
+    if (!has_hints && ShouldProactivelyChunkAggInput(agg_node, input, is_tier1) &&
         (!has_limit_opt || state.forced_variant.empty())) {
         std::vector<const ExecNode *> no_projs; DeviceTable cout;
         if (TryExecuteChunkedVarcharAggWithLimitOpts(state, agg_node, no_projs, input, override_opts, cout)) {
@@ -494,7 +495,8 @@ DeviceTable ExecuteSingleShotWithHints(
             groups_out = cout.row_count; return cout;
         }
     }
-    if (AggNodeHasDistinctExpr(agg_node)) {
+    if (AggNodeHasDistinctExpr(agg_node) &&
+        (!agg_node.groups.empty() || !IsDirectCompressedUngroupedDistinctFastPath(agg_node, input, is_tier1))) {
         DeviceTable pout; const int next_d = partition_depth + 1;
         auto run_part = [&](DeviceTable &pin) -> DeviceTable {
             return agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, agg_node, nullptr, nullptr, &pin, next_d);

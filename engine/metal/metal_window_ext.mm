@@ -76,6 +76,7 @@ struct ColReader {
     bool isVarchar = false;
     bool isDict = false;
     uint32_t width = 0u;
+    uint64_t physRows = 0u;
     std::shared_ptr<void> pin;
     std::shared_ptr<const VarcharEntry> vpin;
 
@@ -90,7 +91,9 @@ struct ColReader {
             if (!vpin) return false;
             Column mat{};
             fillVarcharView(*vpin, mat);
+            physRows = mat.row_count;
             mat.d_indexed_row_ids = col.d_indexed_row_ids;
+            mat.indexed_allow_null_sentinel = col.indexed_allow_null_sentinel;
             mat.row_count = col.row_count;
             col = mat;
         }
@@ -112,12 +115,21 @@ struct ColReader {
         return true;
     }
 
-    inline uint32_t resolveRow(uint32_t r) const {
-        return col.d_indexed_row_ids ? col.d_indexed_row_ids[r] : r;
+    inline bool resolveRow(uint32_t r, uint32_t &srOut) const {
+        if (col.d_indexed_row_ids) {
+            if (r >= col.row_count) return false;
+            int32_t idx = col.d_indexed_row_ids[r];
+            if (idx < 0 || (vpin && uint64_t(idx) >= physRows)) return false;
+            srOut = uint32_t(idx);
+            return true;
+        }
+        srOut = r;
+        return true;
     }
 
     inline bool isNull(uint32_t r) const {
-        uint32_t sr = resolveRow(r);
+        uint32_t sr = 0u;
+        if (!resolveRow(r, sr)) return true;
         if (!wBit(col.d_valid_bits, sr)) return true;
         if (isVarchar && isDict) {
             uint32_t code = col.d_dict_codes[sr];
@@ -128,7 +140,8 @@ struct ColReader {
 
     inline StrSlice readStr(uint32_t r) const {
         StrSlice s{};
-        uint32_t sr = resolveRow(r);
+        uint32_t sr = 0u;
+        if (!resolveRow(r, sr)) return s;
         if (!wBit(col.d_valid_bits, sr)) return s;
         uint32_t idx = sr;
         if (isDict) {
@@ -144,15 +157,17 @@ struct ColReader {
     }
 
     inline uint64_t readU64Raw(uint32_t r) const {
-        uint32_t sr = resolveRow(r);
+        uint32_t sr = 0u;
+        if (!resolveRow(r, sr)) return 0ull;
         uint64_t v = 0ull;
         std::memcpy(&v, static_cast<const uint8_t *>(col.d_data) + size_t(sr) * width, width);
         return v;
     }
 
     inline SemI128 readI128(uint32_t r) const {
-        uint32_t sr = resolveRow(r);
         SemI128 v{0ull, 0ll};
+        uint32_t sr = 0u;
+        if (!resolveRow(r, sr)) return v;
         if (col.dtype == TENZZA_DTYPE_I128) {
             const uint8_t *p = static_cast<const uint8_t *>(col.d_data) + size_t(sr) * 16u;
             std::memcpy(&v.lo, p, 8u);
@@ -460,9 +475,115 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
 
     WinTemp ids(size_t(count) * 4u), heads(count);
     if (!ids.data || !heads.data) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    Table sortTable = *table;
+    std::vector<Column> sortCols;
+    std::vector<std::unique_ptr<WinTemp>> sortTemps;
+    {
+        bool needMat = false;
+        const uint32_t totalKeys = spec->num_partition_keys + spec->num_order_keys;
+        for (uint32_t k = 0u; k < totalKeys; ++k) {
+            uint32_t ci = (k < spec->num_partition_keys)
+                              ? spec->partition_col_idxs[k]
+                              : spec->order_col_idxs[k - spec->num_partition_keys];
+            if (ci >= table->num_cols) return TENZZA_WIN_ERR_INVALID_ARG;
+            const Column &kc = table->cols[ci];
+            if ((kc.storage_kind != TENZZA_STORAGE_FLAT &&
+                 kc.storage_kind != TENZZA_STORAGE_FIXED_COMP_REF) ||
+                kc.d_indexed_row_ids != nullptr) {
+                needMat = true;
+                break;
+            }
+        }
+        if (needMat) {
+            sortCols.assign(table->cols, table->cols + table->num_cols);
+            std::vector<uint8_t> doneCol(table->num_cols, 0u);
+            for (uint32_t k = 0u; k < totalKeys; ++k) {
+                uint32_t ci = (k < spec->num_partition_keys)
+                                  ? spec->partition_col_idxs[k]
+                                  : spec->order_col_idxs[k - spec->num_partition_keys];
+                if (doneCol[ci]) continue;
+                const Column &kc = table->cols[ci];
+                if ((kc.storage_kind == TENZZA_STORAGE_FLAT ||
+                     kc.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) &&
+                    kc.d_indexed_row_ids == nullptr) {
+                    continue;
+                }
+                doneCol[ci] = 1u;
+                ColReader kr{};
+                if (!kr.init(kc, count)) return TENZZA_WIN_ERR_UNSUPPORTED_OP;
+                Column flat{};
+                flat.dtype = kr.col.dtype;
+                flat.storage_kind = TENZZA_STORAGE_FLAT;
+                flat.row_count = count;
+                const uint32_t words = (count + 63u) / 64u;
+                auto vbBuf = std::make_unique<WinTemp>(size_t(words) * 8u);
+                if (!vbBuf->data) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+                flat.d_valid_bits = static_cast<uint64_t *>(vbBuf->data);
+                sortTemps.push_back(std::move(vbBuf));
+                std::vector<uint8_t> kflags(count, 0u);
+                if (kr.isVarchar) {
+                    auto offBuf = std::make_unique<WinTemp>((size_t(count) + 1u) * 4u);
+                    auto lenBuf = std::make_unique<WinTemp>(size_t(count) * 4u);
+                    if (!offBuf->data || !lenBuf->data) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+                    flat.d_offs = static_cast<uint32_t *>(offBuf->data);
+                    flat.d_lens = static_cast<uint32_t *>(lenBuf->data);
+                    sortTemps.push_back(std::move(offBuf));
+                    sortTemps.push_back(std::move(lenBuf));
+                    uint64_t totalBytes = 0ull;
+                    for (uint32_t r = 0u; r < count; ++r) {
+                        flat.d_offs[r] = uint32_t(totalBytes);
+                        StrSlice s = kr.readStr(r);
+                        kflags[r] = s.valid ? 1u : 0u;
+                        uint32_t ln = s.valid ? s.len : 0u;
+                        flat.d_lens[r] = ln;
+                        totalBytes += ln;
+                    }
+                    if (totalBytes > UINT32_MAX) return TENZZA_WIN_ERR_UNSUPPORTED_OP;
+                    flat.d_offs[count] = uint32_t(totalBytes);
+                    flat.byte_count = totalBytes;
+                    if (totalBytes > 0ull) {
+                        auto datBuf = std::make_unique<WinTemp>(size_t(totalBytes));
+                        if (!datBuf->data) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+                        uint8_t *dst = static_cast<uint8_t *>(datBuf->data);
+                        for (uint32_t r = 0u; r < count; ++r) {
+                            if (!kflags[r]) continue;
+                            StrSlice s = kr.readStr(r);
+                            if (s.valid && s.len > 0u) std::memcpy(dst + flat.d_offs[r], s.ptr, s.len);
+                        }
+                        flat.d_data = datBuf->data;
+                        sortTemps.push_back(std::move(datBuf));
+                    }
+                } else {
+                    auto datBuf = std::make_unique<WinTemp>(size_t(count) * kr.width);
+                    if (!datBuf->data) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+                    flat.d_data = datBuf->data;
+                    flat.byte_count = uint64_t(count) * kr.width;
+                    sortTemps.push_back(std::move(datBuf));
+                    for (uint32_t r = 0u; r < count; ++r) {
+                        if (kr.isNull(r)) {
+                            writeFixedOut(flat, r, 0ull, 0ull);
+                        } else {
+                            kflags[r] = 1u;
+                            if (flat.dtype == TENZZA_DTYPE_I128) {
+                                SemI128 x = kr.readI128(r);
+                                writeFixedOut(flat, r, x.lo, uint64_t(x.hi));
+                            } else {
+                                writeFixedOut(flat, r, kr.readU64Raw(r), 0ull);
+                            }
+                        }
+                    }
+                }
+                int vrc = packValidMask(flat, count, kflags);
+                if (vrc != TENZZA_WIN_OK) return vrc;
+                if (!flat.has_nulls) flat.d_valid_bits = nullptr;
+                sortCols[ci] = flat;
+            }
+            sortTable.cols = sortCols.data();
+        }
+    }
     {
         BatchScope batch;
-        int rc = orderGroups(*table, nullptr, spec->num_partition_keys, spec->num_order_keys,
+        int rc = orderGroups(sortTable, nullptr, spec->num_partition_keys, spec->num_order_keys,
                              spec->partition_col_idxs, spec->order_col_idxs, spec->order_flags,
                              ids.data, heads.data);
         if (rc) return rc;

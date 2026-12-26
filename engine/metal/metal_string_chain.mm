@@ -388,7 +388,35 @@ bool evalChainBool(const TenzzaFusedStringChainDesc &d, const uint8_t *p, U32 le
     const bool toUp = (d.chain_kind == TENZZA_STR_CHAIN_UPPER_LIKE);
     std::vector<uint8_t> folded(len);
     for (U32 i = 0u; i < len; ++i) folded[i] = toUp ? toUpperAscii(p[i]) : toLowerAscii(p[i]);
-    bool hit = evalLikeBytes(folded.data(), len, d.arg0_bytes, d.arg0_len);
+    bool hit = false;
+    switch (d.slice_mode) {
+    case 0u:
+        hit = evalLikeBytes(folded.data(), len, d.arg0_bytes, d.arg0_len);
+        break;
+    case 1u:
+        if (d.arg0_len == 0u) {
+            hit = true;
+        } else if (len >= d.arg0_len) {
+            for (U32 i = 0u; i + d.arg0_len <= len; ++i) {
+                if (folded[i] == d.arg0_bytes[0] &&
+                    (d.arg0_len == 1u || std::memcmp(folded.data() + i, d.arg0_bytes, d.arg0_len) == 0)) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        break;
+    case 2u:
+        hit = (len >= d.arg0_len) &&
+              (d.arg0_len == 0u || std::memcmp(folded.data(), d.arg0_bytes, d.arg0_len) == 0);
+        break;
+    case 3u:
+        hit = (len >= d.arg0_len) &&
+              (d.arg0_len == 0u || std::memcmp(folded.data() + (len - d.arg0_len), d.arg0_bytes, d.arg0_len) == 0);
+        break;
+    default:
+        return false;
+    }
     outVal = (d.negated ? !hit : hit) ? 1u : 0u;
     return true;
 }
@@ -506,6 +534,7 @@ extern "C" int32_t tenzza_string_fused_chain(const TenzzaColumnView *src_col,
         const bool outBool = isBoolKind(kind);
         const bool outVc = isVarcharKind(kind);
         if (!outI64 && !outBool && !outVc) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+        if (outBool && desc->slice_mode > 3u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
         if (desc->arg0_len > 0u && !desc->arg0_bytes) return TENZZA_STRING_ERR_INVALID_ARG;
         if (desc->arg1_len > 0u && !desc->arg1_bytes) return TENZZA_STRING_ERR_INVALID_ARG;
         if (src_col->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_STRING_ERR_INVALID_ARG;
