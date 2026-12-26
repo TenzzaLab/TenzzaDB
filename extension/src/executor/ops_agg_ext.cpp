@@ -113,7 +113,7 @@ struct PreparedExtAggItem {
     LogicalType return_type = LogicalType::BIGINT, kernel_out_type = LogicalType::BIGINT;
     TenzzaDType kernel_out_dtype = TENZZA_DTYPE_I64;
     uint64_t varchar_out_cap = 0ULL;
-    uint8_t decimal_post_scale = 0u;
+    bool typed_avg = false;
     bool decimal_cont_quantile_trunc = false, has_interval_quantile_gather = false;
     DeviceColumn interval_quantile_sorted_src;
     PreparedExtAggItem() : ext_spec() { ext_spec.order_col_idx = std::numeric_limits<uint32_t>::max(); ext_spec.quantile_q = 0.5; }
@@ -452,7 +452,8 @@ bool TryExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, De
     for (size_t k = 0u; k < kf; ++k) ftbl.columns.push_back(ShareColumn(fk_cols[k]));
     for (size_t p = 0u; p < fp_cols.size(); ++p) ftbl.columns.push_back(ShareColumn(fp_cols[p]));
 
-    if (frows <= 4096ULL && !synth && !fbatch.has_ext && eff_sets.size() >= 2u) {
+    if (frows <= 4096ULL && !synth && !fbatch.has_ext && eff_sets.size() >= 2u &&
+        std::none_of(pitems.begin(), pitems.end(), [](const RollupAggPlanItem &item) { return item.has_second_partial; })) {
         std::vector<TinyHostRollupAggSpec> hspecs(A);
         for (size_t a = 0u; a < A; ++a)
             hspecs[a] = TinyHostRollupAggSpec{pitems[a].orig_op, pitems[a].rollup_op0, pitems[a].partial_idx0, pitems[a].partial_idx1,
@@ -479,8 +480,8 @@ bool TryExecuteFinestSetRollup(ExecRuntimeState &state, const ExecNode &node, De
                 const DeviceColumn &sc = parts[it.partial_idx0], &cc = parts[it.partial_idx1];
                 if (sc.row_count == 0ULL) out_a.push_back(MakeEmptyColumn(it.return_type, state.device_id));
                 else {
-                    DeviceColumn avg = agg_sink_detail::ComputeSafeAvgDivF64OnGpu(state, sc, cc);
-                    if (it.decimal_post_scale > 0u) avg = ScaleDecimalF64OnGpu(state, avg, it.decimal_post_scale);
+                    const auto &arg = node.expressions[a]->Cast<BoundAggregateExpression>().children[0];
+                    DeviceColumn avg = agg_sink_detail::FinalizeMorselAvg(state, sc, cc, arg->return_type);
                     out_a.push_back(agg_sink_detail::CastAggColToReturnType(state, std::move(avg), it.return_type));
                 }
             } else out_a.push_back(agg_sink_detail::CastAggColToReturnType(state, ShareColumn(parts[it.partial_idx0]), it.return_type));
@@ -626,7 +627,13 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
                 it.has_value_col = true; it.kernel_out_dtype = TENZZA_DTYPE_F64; need_dec_f64 = (!ba.children.empty() && pos_dec(ba.children[0])); break;
             case TENZZA_AGG_OP_AVG: case TENZZA_AGG_OP_AVG_CHECKED_I128: case TENZZA_AGG_OP_AVG_DISTINCT:
                 it.has_value_col = true; it.kernel_out_dtype = TENZZA_DTYPE_F64;
-                if (!ba.children.empty() && ba.children[0]->return_type.id() == LogicalTypeId::DECIMAL) it.decimal_post_scale = DecimalType::GetScale(ba.children[0]->return_type); break;
+                it.typed_avg = !ba.children.empty() && agg_sink_detail::NeedsTypedAvg(ba.children[0]->return_type);
+                if (it.typed_avg) {
+                    it.agg_op = it.agg_op == TENZZA_AGG_OP_AVG_DISTINCT ? TENZZA_AGG_OP_SUM_DISTINCT :
+                                it.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128 ? TENZZA_AGG_OP_SUM_CHECKED_I128 : TENZZA_AGG_OP_SUM_I128;
+                    it.kernel_out_type = LogicalType::HUGEINT; it.kernel_out_dtype = TENZZA_DTYPE_I128;
+                }
+                break;
             case TENZZA_AGG_OP_SUM_DISTINCT:
                 it.has_value_col = true;
                 if (ba.return_type.id() == LogicalTypeId::DOUBLE || ba.return_type.id() == LogicalTypeId::FLOAT) { it.kernel_out_dtype = TENZZA_DTYPE_F64; need_dec_f64 = (!ba.children.empty() && pos_dec(ba.children[0])); }
@@ -700,6 +707,11 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
     for (auto &it : items) full.Push(it.agg_op, it.value_col_idx, it.has_filter_mask ? 1u : 0u,
                                      it.has_filter_mask ? it.filter_bitmask.As<uint64_t>() : nullptr, &it.ext_spec,
                                      it.is_extended_op, it.kernel_out_type, it.kernel_out_dtype, it.varchar_out_cap);
+    for (auto &it : items) if (it.typed_avg) {
+        const auto op = it.agg_op == TENZZA_AGG_OP_SUM_DISTINCT ? TENZZA_AGG_OP_COUNT_DISTINCT : TENZZA_AGG_OP_COUNT;
+        full.Push(op, it.value_col_idx, it.has_filter_mask ? 1u : 0u,
+                  it.has_filter_mask ? it.filter_bitmask.As<uint64_t>() : nullptr, nullptr, false, LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL);
+    }
 
     const uint64_t ndv_hint = (node.has_estimated_cardinality && node.estimated_cardinality > 0ULL) ? std::min<uint64_t>(input.row_count, node.estimated_cardinality) : 0ULL;
     std::vector<DeviceColumn> rk, ra; DeviceBuffer reps; uint64_t og = 0ULL;
@@ -713,7 +725,9 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
         ra.reserve(full.aggs.size());
         for (size_t off = 0u; off < full.aggs.size(); off += TENZZA_AGG_MAX_AGGS) {
             const size_t end = std::min(off + static_cast<size_t>(TENZZA_AGG_MAX_AGGS), full.aggs.size());
-            bool bext = false; for (size_t i = off; i < end; ++i) bext = bext || items[i].is_extended_op || items[i].agg_op >= TENZZA_AGG_OP_ARG_MIN;
+            bool bext = false;
+            for (size_t idx = off; idx < end; ++idx)
+                bext = bext || (idx < items.size() && items[idx].is_extended_op) || full.aggs[idx].agg_op >= TENZZA_AGG_OP_ARG_MIN;
             std::vector<DeviceColumn> sk, sa; TenzzaAggResultDesc sres{};
             RunExtendedAggBatchWithRetry(state, work, kspecs, full.Slice(off, end, bext), (nk == 0u) ? 0ULL : ((off == 0u) ? ndv_hint : og),
                                          true, sk, sa, sres, (wide_keys && off == 0u) ? &reps : nullptr, (nk > 0u) && shared_a4);
@@ -739,9 +753,13 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
     CastKeysToExpectedOutputTypes(state, node, act_grps, out_k_final);
     if (!synth) {
         out_a_final.reserve(na);
+        size_t count_slot = na;
         for (size_t a = 0u; a < na; ++a) {
             DeviceColumn col = std::move(ra[a]);
-            if (items[a].decimal_post_scale > 0u) col = ScaleDecimalF64OnGpu(state, col, items[a].decimal_post_scale);
+            if (items[a].typed_avg) {
+                const auto &arg = node.expressions[a]->Cast<BoundAggregateExpression>().children[0];
+                col = agg_sink_detail::FinalizeMorselAvg(state, col, ra[count_slot++], arg->return_type);
+            }
             if (items[a].has_interval_quantile_gather) col = GatherIntervalFromRankOnGpu(state, items[a].interval_quantile_sorted_src, col);
             else if (items[a].decimal_cont_quantile_trunc) col = TruncF64ToNarrowDecimal(state, col, items[a].return_type);
             else col = agg_sink_detail::CastAggColToReturnType(state, std::move(col), items[a].return_type);

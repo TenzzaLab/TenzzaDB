@@ -10,6 +10,7 @@
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
+#include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/pipeline_executor.hpp"
@@ -29,10 +30,6 @@
 
 namespace duckdb {
 namespace tenzza {
-
-namespace subtree_multi_agg_detail {
-double DivI128ByU64ScaleToDoubleExact(uint64_t lo, int64_t hi, uint64_t cnt, uint8_t dec_scale);
-}
 
 using namespace ops_detail;
 
@@ -119,37 +116,33 @@ DeviceColumn ComputeAvgDivOnGpu(ExecRuntimeState &state, const DeviceColumn &sum
 
 DeviceColumn ComputeAvgI128DivExact(ExecRuntimeState &state, const DeviceColumn &sum_col,
                                     const DeviceColumn &cnt_col, uint8_t avg_mode, uint8_t dec_scale) {
-    if (sum_col.dtype != TENZZA_DTYPE_I128 || cnt_col.dtype != TENZZA_DTYPE_I64)
-        return ComputeAvgDivOnGpu(state, CastColumnOnGpu(state, sum_col, LogicalType::DOUBLE), cnt_col);
-    const uint64_t G = sum_col.row_count; const int32_t dev = state.device_id;
-    if (G == 0ULL) return AllocateDeviceColumn(LogicalType::DOUBLE, TENZZA_DTYPE_F64, 0ULL, 0ULL, true, dev);
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    DeviceColumn sf = sum_col.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(sum_col, dev) : ShareColumn(sum_col);
-    DeviceColumn cf = cnt_col.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(cnt_col, dev) : ShareColumn(cnt_col);
-    std::vector<TenzzaI128> hs(G); std::vector<int64_t> hc(G);
-    CheckPrimStatus(papi.memcpy_d2h(hs.data(), sf.data.Data(), G * sizeof(TenzzaI128), dev), "morsel avg sum d2h");
-    CheckPrimStatus(papi.memcpy_d2h(hc.data(), cf.data.Data(), G * sizeof(int64_t), dev), "morsel avg cnt d2h");
-    const size_t nw = BitmaskWordCount(G); std::vector<uint64_t> hsv, hcv, hvo(nw, 0ULL);
-    if (sf.has_nulls && sf.ValidBitsPtr()) { hsv.resize(nw, 0ULL); CheckPrimStatus(papi.memcpy_d2h(hsv.data(), sf.ValidBitsPtr(), nw * sizeof(uint64_t), dev), "morsel avg sv d2h"); }
-    if (cf.has_nulls && cf.ValidBitsPtr()) { hcv.resize(nw, 0ULL); CheckPrimStatus(papi.memcpy_d2h(hcv.data(), cf.ValidBitsPtr(), nw * sizeof(uint64_t), dev), "morsel avg cv d2h"); }
-    std::vector<double> ho(G, 0.0); bool any_null = false;
-    const double dscale = (dec_scale > 0u && dec_scale <= 38u) ? Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[dec_scale]) : 1.0;
-    for (uint64_t g = 0ULL; g < G; ++g) {
-        if ((!hsv.empty() && ((hsv[g >> 6u] >> (g & 63u)) & 1ULL) == 0ULL) ||
-            (!hcv.empty() && ((hcv[g >> 6u] >> (g & 63u)) & 1ULL) == 0ULL) || hc[g] <= 0LL) { any_null = true; continue; }
-        hvo[g >> 6u] |= (1ULL << (g & 63u));
-        ho[g] = (avg_mode == 2u)
-            ? (static_cast<double>(static_cast<__int128>((static_cast<unsigned __int128>(static_cast<uint64_t>(hs[g].hi)) << 64u) | hs[g].lo)) /
-               (static_cast<double>(static_cast<uint64_t>(hc[g])) * dscale))
-            : subtree_multi_agg_detail::DivI128ByU64ScaleToDoubleExact(hs[g].lo, hs[g].hi, static_cast<uint64_t>(hc[g]), dec_scale);
-    }
-    DeviceColumn dst = AllocateDeviceColumn(LogicalType::DOUBLE, TENZZA_DTYPE_F64, G, 0ULL, any_null, dev);
-    CheckPrimStatus(papi.memcpy_h2d(dst.data.Data(), ho.data(), G * sizeof(double), dev), "morsel avg out h2d");
-    if (any_null) CheckPrimStatus(papi.memcpy_h2d(dst.valid_bits.Data(), hvo.data(), nw * sizeof(uint64_t), dev), "morsel avg valid h2d");
-    dst.has_nulls = any_null; return dst;
+    if (sum_col.dtype != TENZZA_DTYPE_I128 || cnt_col.dtype != TENZZA_DTYPE_I64 ||
+        sum_col.row_count != cnt_col.row_count || dec_scale > 38u)
+        throw InternalException("Invalid integer AVG partial state");
+    const double factor = dec_scale ? Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[dec_scale]) : 1.0;
+    uint64_t scale_bits;
+    std::memcpy(&scale_bits, &factor, sizeof(scale_bits));
+    fused_stage_op::ExprProgBuilder pb(2u, TENZZA_DTYPE_F64, TENZZA_EXPR_PROG_FLAG_USES_INT128);
+    pb.Col(0u, 0u, TENZZA_DTYPE_I128);
+    pb.Col(1u, 1u, TENZZA_DTYPE_I64);
+    pb.Emit(TENZZA_EOP_DECIMAL128_DIV, 2u, 0u, 1u, 0u, TENZZA_DTYPE_F64, 0u, avg_mode, 0LL, scale_bits);
+    return RunCompiledProgramOnGpu(state, pb.prog, {&sum_col, &cnt_col}, LogicalType::DOUBLE,
+                                   TENZZA_EXPR_VARIANT_E4_MICROTILE);
 }
 
 } // namespace
+
+DeviceColumn agg_sink_detail::FinalizeMorselAvg(ExecRuntimeState &state, const DeviceColumn &sum_col,
+                                               const DeviceColumn &cnt_col, const LogicalType &input_type) {
+    if (sum_col.dtype == TENZZA_DTYPE_F64) return ComputeAvgDivOnGpu(state, sum_col, cnt_col);
+    if (sum_col.dtype != TENZZA_DTYPE_I128 || sum_col.row_count != cnt_col.row_count)
+        throw InternalException("Invalid AVG partial state");
+    const bool decimal = input_type.id() == LogicalTypeId::DECIMAL;
+    const uint8_t scale = decimal ? DecimalType::GetScale(input_type) : 0u;
+    const bool narrow = decimal ? DecimalType::GetWidth(input_type) <= 4u : input_type.id() == LogicalTypeId::SMALLINT;
+    DeviceColumn count = cnt_col.dtype == TENZZA_DTYPE_I64 ? ShareColumn(cnt_col) : CastColumnOnGpu(state, cnt_col, LogicalType::BIGINT);
+    return ComputeAvgI128DivExact(state, sum_col, count, narrow ? 2u : 1u, scale);
+}
 
 uint64_t GetConfiguredMorselRows(ClientContext &context) {
     return scan_source_detail::ReadConfiguredMorselRows(context);

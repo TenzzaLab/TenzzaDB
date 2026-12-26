@@ -224,7 +224,11 @@ inline TenzzaSortPlanDesc BuildAscAlignSortPlan(size_t num_keys,
     return plan;
 }
 
-DeviceColumn ComputeSafeAvgDivF64OnGpu(ExecRuntimeState &state, const DeviceColumn &sum_col, const DeviceColumn &cnt_col);
+inline bool NeedsTypedAvg(const LogicalType &type) {
+    return type.id() == LogicalTypeId::DECIMAL || type.id() == LogicalTypeId::SMALLINT;
+}
+DeviceColumn FinalizeMorselAvg(ExecRuntimeState &state, const DeviceColumn &sum_col, const DeviceColumn &cnt_col,
+                               const LogicalType &input_type);
 bool PrepareWorkTableViews(ExecRuntimeState &state, const DeviceTable &work_table,
                            const std::vector<TenzzaAggSpec> &agg_specs, const std::vector<TenzzaAggExtSpec> *ext_specs_opt,
                            bool allow_nested, bool force_flat_indexed, bool flat_all_dict,
@@ -276,7 +280,7 @@ bool ComposeExprThroughProjections(const Expression &expr,
                                    unique_ptr<Expression> &out_expr);
 uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl);
 bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var,
-                        ops_detail::PreparedAggItem &item_out, std::string *err_out = nullptr);
+                        ops_detail::PreparedAggItem &item_out, std::string *err_out = nullptr, bool typed_avg = false);
 
 struct SmallDomainExtractSpec {
     bool active;

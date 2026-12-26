@@ -9,6 +9,7 @@
 #include "expr/expr_compressed_reader.hpp"
 #include "expr/expr_wide_cast.hpp"
 #include "expr/expr_row_errors.hpp"
+#include "ops/agg/exact_avg.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
@@ -747,6 +748,19 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
                     } else if (!get_valid(s0) || !get_valid(s1)) {
                         write_u64(dst, 0ULL);
                         set_valid(dst, false);
+                    } else if (op == TENZZA_EOP_DECIMAL128_DIV) {
+                        const auto sum = read_i128_any(s0, s0_dt);
+                        const int64_t count = static_cast<int64_t>(read_u64(s1));
+                        double result = 0.0;
+                        if (count > 0) {
+                            result = ins.aux_u8 == 2u
+                                ? static_cast<double>(static_cast<int64_t>(sum.lo)) /
+                                      (static_cast<double>(count) * tenzza::runtime::semantics::BitsToDouble(ins.imm_u64))
+                                : tenzza::agg::DivI128ByU64ScaleToDoubleExact(
+                                      sum, static_cast<uint64_t>(count), ins.imm_u64);
+                        }
+                        write_u64(dst, tenzza::runtime::semantics::DoubleToBits(result));
+                        set_valid(dst, count > 0);
                     } else {
                         uint64_t res = 0ULL;
                         bool rv = true;

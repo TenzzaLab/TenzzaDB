@@ -592,6 +592,7 @@ DeviceTable ExecuteSingleShotWithHints(
     DeviceTable work_table;
     std::vector<TenzzaAggKeySpec> key_specs;
     std::vector<PreparedAggItem> items;
+    std::vector<size_t> typed_avgs;
     DeviceBuffer d_rep_row_ids;
     std::vector<DeviceColumn> out_key_cols, out_agg_cols;
     TenzzaAggResultDesc res_desc; std::memset(&res_desc, 0, sizeof(res_desc));
@@ -712,7 +713,7 @@ DeviceTable ExecuteSingleShotWithHints(
                     if (eff_opts.estimated_ndv == 0ULL || eff_opts.estimated_ndv > cap) eff_opts.estimated_ndv = cap;
                 }
 
-                items.clear(); items.reserve(synthetic_count ? 1u : num_aggs);
+                typed_avgs.clear(); items.clear(); items.reserve(synthetic_count ? 1u : num_aggs);
                 if (!synthetic_count && num_aggs >= 2u && input.row_count > 0ULL) {
                     bool any_indexed_ref = false;
                     for (size_t c = 0u; c < input.columns.size(); ++c) {
@@ -763,18 +764,15 @@ DeviceTable ExecuteSingleShotWithHints(
                         CheckNonBinaryCollationOrThrow(agg);
                         if (agg.order_bys && !agg.order_bys->orders.empty()) throw NotImplementedException("Ordered aggregates unsupported");
                         PreparedAggItem item; std::string perr;
-                        if (!agg_sink_detail::ParseStandardAggOp(agg, true, true, item, &perr)) throw NotImplementedException(perr);
+                        if (!agg_sink_detail::ParseStandardAggOp(agg, true, true, item, &perr, true)) throw NotImplementedException(perr);
                         if (item.has_value_col) {
                             if (agg.children.empty() || !agg.children[0]) throw InternalException("Aggregate missing input child");
                             const bool is_var = (item.agg_op == TENZZA_AGG_OP_VAR_SAMP || item.agg_op == TENZZA_AGG_OP_VAR_POP ||
                                                  item.agg_op == TENZZA_AGG_OP_STDDEV_SAMP || item.agg_op == TENZZA_AGG_OP_STDDEV_POP);
                             const Expression &ve = is_var ? agg_sink_detail::PeelLosslessFloatCast(*agg.children[0]) : *agg.children[0];
-                            bool need_dec_f64 = false;
-                            if (ve.return_type.id() == LogicalTypeId::DECIMAL) {
-                                const uint8_t ds = DecimalType::GetScale(ve.return_type);
-                                if (item.agg_op == TENZZA_AGG_OP_AVG && ds > 0u) item.decimal_post_scale = ds;
-                                else if (ds > 0u && (item.agg_op == TENZZA_AGG_OP_SUM_F64 || is_var)) need_dec_f64 = true;
-                            }
+                            if (item.agg_op == TENZZA_AGG_OP_AVG && agg_sink_detail::NeedsTypedAvg(ve.return_type)) typed_avgs.push_back(a);
+                            const bool need_dec_f64 = (item.agg_op == TENZZA_AGG_OP_SUM_F64 || is_var) &&
+                                ve.return_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(ve.return_type) > 0u;
                             uint32_t vsrc = 0u; uint8_t vvt = static_cast<uint8_t>(TENZZA_AGG_VAL_IDENTITY);
                             if (allow_inline_vlen && !need_dec_f64 && IsAggOpEligibleForVarcharLenTransform(item.agg_op) &&
                                 TryExtractVarcharLenAggInput(ve, input.bindings, in_types, vsrc, vvt)) {
@@ -865,6 +863,13 @@ DeviceTable ExecuteSingleShotWithHints(
                 out_agg_dtypes.push_back(items[i].kernel_out_dtype);
                 out_agg_vcaps.push_back(items[i].varchar_out_cap);
             }
+            for (size_t slot : typed_avgs) {
+                auto count = agg_specs[slot]; count.agg_op = TENZZA_AGG_OP_COUNT;
+                agg_specs[slot].agg_op = TENZZA_AGG_OP_SUM_I128;
+                out_agg_types[slot] = LogicalType::HUGEINT; out_agg_dtypes[slot] = TENZZA_DTYPE_I128;
+                agg_specs.push_back(count); out_agg_types.push_back(LogicalType::BIGINT);
+                out_agg_dtypes.push_back(TENZZA_DTYPE_I64); out_agg_vcaps.push_back(0ULL);
+            }
 
             d_rep_row_ids.Reset(); out_key_cols.clear(); out_agg_cols.clear();
             std::memset(&res_desc, 0, sizeof(res_desc));
@@ -874,11 +879,12 @@ DeviceTable ExecuteSingleShotWithHints(
                               static_cast<size_t>(eff_opts.sec_tiebreak_key_idx) < lifted_dict_restore.size() &&
                               lifted_dict_restore[eff_opts.sec_tiebreak_key_idx].active;
             GroupedAggExecOptions run_opts = eff_opts;
+            if (eff_opts.has_limit && !typed_avgs.empty()) defer_dict_topk = true;
             if (defer_dict_topk) agg_sink_detail::ClearAggLimitOptions(run_opts);
 
             if (agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
                 RunMultiBatchAggSplit(state, work_table, key_specs, agg_specs, out_agg_types,
-                                      out_agg_dtypes, out_agg_vcaps, variant_hint, eff_opts, vt_ptr,
+                                      out_agg_dtypes, out_agg_vcaps, variant_hint, run_opts, vt_ptr,
                                       out_key_cols, out_agg_cols, res_desc);
             } else {
                 bool bitmask_ran = false;
@@ -985,9 +991,14 @@ DeviceTable ExecuteSingleShotWithHints(
         out.columns.push_back(std::move(kcol));
     }
     if (!synthetic_count) {
-        for (size_t a = 0u; a < out_agg_cols.size(); ++a) {
+        size_t count_slot = num_aggs;
+        for (size_t slot : typed_avgs) {
+            const auto &arg = agg_node.expressions[slot]->Cast<BoundAggregateExpression>().children[0];
+            out_agg_cols[slot] = out.row_count ? agg_sink_detail::FinalizeMorselAvg(state, out_agg_cols[slot], out_agg_cols[count_slot++], arg->return_type)
+                                              : gpu_micro::MakeEmptyColumn(items[slot].return_type, state.device_id);
+        }
+        for (size_t a = 0u; a < num_aggs; ++a) {
             DeviceColumn col = std::move(out_agg_cols[a]);
-            if (items[a].decimal_post_scale > 0u) col = ScaleDecimalF64OnGpu(state, col, items[a].decimal_post_scale);
             out.columns.push_back(agg_sink_detail::CastAggColToReturnType(state, std::move(col), items[a].return_type));
         }
     }
@@ -1003,22 +1014,6 @@ DeviceTable ExecuteSingleShotWithHints(
 } // namespace
 
 namespace agg_sink_detail {
-
-DeviceColumn ComputeSafeAvgDivF64OnGpu(ExecRuntimeState &state, const DeviceColumn &sum_col,
-                                       const DeviceColumn &cnt_col) {
-    DeviceColumn sum_f64 = (sum_col.dtype == TENZZA_DTYPE_F64 && sum_col.logical_type == LogicalType::DOUBLE)
-                               ? ShareColumn(sum_col) : CastColumnOnGpu(state, sum_col, LogicalType::DOUBLE);
-    DeviceColumn cnt_f64 = (cnt_col.dtype == TENZZA_DTYPE_F64 && cnt_col.logical_type == LogicalType::DOUBLE)
-                               ? ShareColumn(cnt_col) : CastColumnOnGpu(state, cnt_col, LogicalType::DOUBLE);
-    fused_stage_op::ExprProgBuilder pb(2u, TENZZA_DTYPE_F64);
-    pb.Col(0u, 0u, TENZZA_DTYPE_F64); pb.Col(1u, 1u, TENZZA_DTYPE_F64);
-    pb.ConstF64(2u, 0.0); pb.ConstF64(3u, 1.0);
-    pb.Emit(TENZZA_EOP_GREATER_THAN, 4u, 1u, 2u, 0u, TENZZA_DTYPE_BOOL);
-    pb.Emit(TENZZA_EOP_CASE_WHEN, 5u, 4u, 1u, 3u, TENZZA_DTYPE_F64);
-    pb.Emit(TENZZA_EOP_DIVIDE, 6u, 0u, 5u, 0u, TENZZA_DTYPE_F64);
-    std::vector<const DeviceColumn *> ins; ins.push_back(&sum_f64); ins.push_back(&cnt_f64);
-    return RunCompiledProgramOnGpu(state, pb.prog, ins, LogicalType::DOUBLE);
-}
 
 bool SubstituteExprThroughProjInPlace(unique_ptr<Expression> &expr_ptr, const ExecNode &proj) {
     if (!expr_ptr) return true;
@@ -1056,7 +1051,7 @@ uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl) {
 }
 
 bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var,
-                        PreparedAggItem &item_out, std::string *err_out) {
+                        PreparedAggItem &item_out, std::string *err_out, bool typed_avg) {
     const std::string c = CanonicalFuncName(agg);
     const bool dist = agg.IsDistinct();
     item_out = PreparedAggItem(); item_out.return_type = agg.return_type;
@@ -1078,6 +1073,7 @@ bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct
         return true;
     }
     if (c == "avg") {
+        if (!typed_avg && !agg.children.empty() && NeedsTypedAvg(agg.children[0]->return_type)) return false;
         if (dist) { if (err_out) *err_out = "AVG(DISTINCT) is unsupported on GPU"; return false; }
         item_out.agg_op = TENZZA_AGG_OP_AVG; item_out.has_value_col = true; item_out.kernel_out_dtype = TENZZA_DTYPE_F64;
         return true;
@@ -1183,22 +1179,17 @@ void GpuAggSink::InitDecomposablePlanIfEligible() {
         merge_cast_i64_.push_back(cast_i64);
         ++pcol;
     };
-    auto is_exact_int_avg_type = [](const LogicalType &t) -> bool {
-        switch (t.id()) {
-        case LogicalTypeId::TINYINT: case LogicalTypeId::SMALLINT: case LogicalTypeId::INTEGER: case LogicalTypeId::BIGINT:
-        case LogicalTypeId::UTINYINT: case LogicalTypeId::USMALLINT: case LogicalTypeId::UINTEGER: case LogicalTypeId::UBIGINT:
-            return true;
-        default: return false;
-        }
-    };
     for (size_t a = 0u; a < na; ++a) {
         const auto &ba = agg_node_.expressions[a]->Cast<BoundAggregateExpression>();
         specs[a].col_a = pcol;
         if (specs[a].kind == DECOMP_AVG) {
             specs[a].col_b = pcol + 1u;
-            const bool exact_int = ba.children[0] && is_exact_int_avg_type(ba.children[0]->return_type);
-            const LogicalType sum_lt = exact_int ? LogicalType::HUGEINT : LogicalType::DOUBLE;
-            unique_ptr<Expression> cf = (exact_int || ba.children[0]->return_type.id() == LogicalTypeId::DOUBLE)
+            const auto &input_type = ba.children[0]->return_type;
+            const bool exact_int = input_type.IsIntegral() && input_type.id() != LogicalTypeId::UHUGEINT;
+            const LogicalType sum_lt = input_type.id() == LogicalTypeId::DECIMAL
+                ? LogicalType::DECIMAL(38, DecimalType::GetScale(input_type))
+                : (exact_int ? LogicalType::HUGEINT : LogicalType::DOUBLE);
+            unique_ptr<Expression> cf = (sum_lt != LogicalType::DOUBLE || input_type == LogicalType::DOUBLE)
                                             ? ba.children[0]->Copy()
                                             : BoundCastExpression::AddCastToType(state_.exec_ctx.client, ba.children[0]->Copy(), LogicalType::DOUBLE);
             push_pm(CloneMutatedAggExpr(ba, "sum", sum_lt, std::move(cf)), ba, "sum", sum_lt, sum_lt, 0u);
@@ -1355,7 +1346,8 @@ DeviceTable GpuAggSink::FinalizeTable(DeviceId device_id, TenzzaStream stream,
         for (size_t a = 0u; a < na; ++a) {
             final_tbl.columns.push_back(
                 (decomp_specs_[a].kind == DECOMP_AVG)
-                    ? agg_sink_detail::ComputeSafeAvgDivF64OnGpu(state_, merged.columns[decomp_specs_[a].col_a], merged.columns[decomp_specs_[a].col_b])
+                    ? agg_sink_detail::FinalizeMorselAvg(state_, merged.columns[decomp_specs_[a].col_a],
+                          merged.columns[decomp_specs_[a].col_b], agg_node_.expressions[a]->Cast<BoundAggregateExpression>().children[0]->return_type)
                     : std::move(merged.columns[decomp_specs_[a].col_a]));
         }
         if (override_opts_ && override_opts_->has_limit) {
@@ -1482,7 +1474,12 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out, D
     auto run_child = [&](const std::function<bool()> &fn) -> bool { ScopedAggActivePlanGuard g(state_, nullptr); return fn(); };
     auto exec_child_node = [&](const ExecNode &n) -> DeviceTable { ScopedAggActivePlanGuard g(state_, nullptr); return ExecuteExecNode(state_, n); };
 
-    const bool pref_star = !is_tier1 &&
+    const bool typed_avg = std::any_of(agg_node_.expressions.begin(), agg_node_.expressions.end(), [](const unique_ptr<Expression> &expr) {
+        if (!expr || expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
+        const auto &agg = expr->Cast<BoundAggregateExpression>();
+        return CanonicalFuncName(agg) == "avg" && !agg.children.empty() && agg_sink_detail::NeedsTypedAvg(agg.children[0]->return_type);
+    });
+    const bool pref_star = !typed_avg && !is_tier1 &&
         (phys_plan_.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg ||
          agg_node_.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_JOIN_PROBE_EXPR_AGG ||
          agg_node_.opt_prefer_zeromat_star);
@@ -1520,7 +1517,7 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out, D
     if (!is_tier1 && !precomputed_input_or_null && !has_limit_opt) {
         if (TryTzdbMetadataCountStar(state_, agg_node_, fast)) return ret_direct(std::move(fast), false);
         const bool disj_cand = !tried_star && state_.forced_variant.empty() && IsDisjunctiveCountStarCandidate(agg_node_);
-        if (!tried_star && (!phys_plan_.cost_selected || state_.forced_variant == "join.partitioned_zeromat" || disj_cand) &&
+        if (!typed_avg && !tried_star && (!phys_plan_.cost_selected || state_.forced_variant == "join.partitioned_zeromat" || disj_cand) &&
             run_child([&]() { return TryExecuteStarJoinAggFusion(state_, agg_node_, fast); })) return ret_direct(std::move(fast), true);
     }
     if (!is_tier1 && !precomputed_input_or_null && !agg_node_.is_two_stage_gpu_agg && agg_node_.groups.size() >= 2u && no_sec_tb &&
@@ -1538,7 +1535,7 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out, D
     const bool block_a3 = (state_.forced_variant != "agg.a3_compressed_preagg" && has_limit_opt &&
                            override_opts_->order_by_agg_idx == std::numeric_limits<uint32_t>::max());
 #ifdef TENZZA_PACKED_VARCHAR_130
-    if (!is_tier1 && !precomputed_input_or_null && !block_a3 && agg_node_.groups.size() == 1u && no_sec_tb &&
+    if (!typed_avg && !is_tier1 && !precomputed_input_or_null && !block_a3 && agg_node_.groups.size() == 1u && no_sec_tb &&
         TryExecuteZeroCopyLocalDictSliceGroupAgg(state_, agg_node_, override_opts_, fast)) return ret_direct(std::move(fast), true);
 #endif
 
@@ -1558,7 +1555,7 @@ DeviceTable GpuAggSink::ExecuteDirect(CapturedAggWorkTable *captured_work_out, D
         return true;
     };
     LocalDictPreAggPlan ld_plan;
-    if (!is_tier1 && !block_a3 && AnalyzeLocalDictPreAggPlan(state_, agg_node_, ld_plan)) {
+    if (!typed_avg && !is_tier1 && !block_a3 && AnalyzeLocalDictPreAggPlan(state_, agg_node_, ld_plan)) {
         DeviceTable base_in = exec_child_node(*ld_plan.base_child);
         EnsureHostTableUploadedToGpu(state_, base_in);
         if (base_in.row_count == 0ULL && !agg_node_.groups.empty()) return ret_empty();

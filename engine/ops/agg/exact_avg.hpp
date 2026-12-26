@@ -53,8 +53,8 @@ __host__ __device__ inline uint64_t DivMod128By64Norm(uint64_t u1, uint64_t u0, 
 // Portable 64-bit integer emulation of x86-64 80-bit long double (64-bit significand)
 // division: round |sum| to 64-bit significand RNE -> 64-bit significand divide RNE ->
 // 53-bit IEEE-754 binary64 RNE. Matches DuckDB 1.3.0 AVG(BIGINT/HUGEINT) 0-ULP bit-for-bit.
-__host__ __device__ inline double DivI128ByU64ToDoubleExact(
-    tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt) {
+__host__ __device__ inline double DivI128ByU64ScaleToDoubleExact(
+    tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt, uint64_t scale_bits) {
     if (cnt == 0ULL || (sum.hi == 0LL && sum.lo == 0ULL)) return 0.0;
 
     const bool neg = (sum.hi < 0LL);
@@ -96,9 +96,29 @@ __host__ __device__ inline double DivI128ByU64ToDoubleExact(
 
     // Step 2: Divide 64-bit significand m64 by 64-bit cnt with 64-bit significand RNE.
     const int m_msb = 63 - ClzU64Portable(m64);
-    const int d_msb = 63 - ClzU64Portable(cnt);
+    int d_msb = 63 - ClzU64Portable(cnt);
     const uint64_t m_norm = m64 << static_cast<uint32_t>(63 - m_msb);
-    const uint64_t d_norm = cnt << static_cast<uint32_t>(63 - d_msb);
+    uint64_t d_norm = cnt << static_cast<uint32_t>(63 - d_msb);
+    if (scale_bits != 0x3FF0000000000000ULL) {
+        constexpr uint64_t half = 1ULL << 63u;
+        const uint64_t factor = half | (scale_bits << 11u);
+        uint64_t tail, mantissa;
+        tenzza::runtime::semantics::MulU64Wide(d_norm, factor, tail, mantissa);
+        d_msb += static_cast<int>(scale_bits >> 52u) - 1023;
+        if (mantissa & half) {
+            ++d_msb;
+        } else {
+            mantissa = (mantissa << 1u) | (tail >> 63u);
+            tail <<= 1u;
+        }
+        if (tail > half || (tail == half && (mantissa & 1ULL))) {
+            if (++mantissa == 0ULL) {
+                mantissa = half;
+                ++d_msb;
+            }
+        }
+        d_norm = mantissa;
+    }
     int exp_q = (m_msb + shift_sum) - d_msb;
 
     uint64_t num_hi = 0ULL;
@@ -148,5 +168,10 @@ __host__ __device__ inline double DivI128ByU64ToDoubleExact(
     const uint64_t bits =
         sign_bits | (static_cast<uint64_t>(biased) << 52u) | (sig53 & 0x000FFFFFFFFFFFFFULL);
     return tenzza::runtime::semantics::BitsToDouble(bits);
+}
+
+__host__ __device__ inline double DivI128ByU64ToDoubleExact(
+    tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt) {
+    return DivI128ByU64ScaleToDoubleExact(sum, cnt, 0x3FF0000000000000ULL);
 }
 }

@@ -235,15 +235,6 @@ __global__ void EvalTinyAluV2Kernel(
                 } else if constexpr (kBitmaskOut) {
                     bit_flag = (valid && val != 0ULL) ? 1u : 0u;
                 } else if (valid) {
-                    if (out_dt == TENZZA_DTYPE_F32) {
-                        const float f = tenzza::runtime::semantics::CanonicalizeNaNF32(
-                            tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(val)));
-                        val = static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(f));
-                    } else if (out_dt == TENZZA_DTYPE_F64) {
-                        const double d = tenzza::runtime::semantics::CanonicalizeNaNF64(
-                            tenzza::runtime::semantics::BitsToDouble(val));
-                        val = tenzza::runtime::semantics::DoubleToBits(d);
-                    }
                     tenzza::expr::StoreScalar64ToCol(dst_data, out_dt, row, val);
                     bit_flag = 1u;
                 } else {

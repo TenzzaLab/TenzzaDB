@@ -521,11 +521,8 @@ TENZZA_SEM_HD inline void EvalUnary64(uint8_t opcode, uint8_t dt, uint64_t a, ui
         if (dt == TENZZA_DTYPE_F32) { out = a & 0x7FFFFFFFULL; return; }
         if (IsUnsignedIntDType(dt) || static_cast<int64_t>(a) >= 0LL) { out = a; return; }
     } else {
-        if (dt == TENZZA_DTYPE_F64) { out = tenzza::runtime::semantics::DoubleToBits(-tenzza::runtime::semantics::BitsToDouble(a)); return; }
-        if (dt == TENZZA_DTYPE_F32) {
-            out = tenzza::runtime::semantics::FloatToBits(-tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(a)));
-            return;
-        }
+        if (dt == TENZZA_DTYPE_F64) { out = a ^ 0x8000000000000000ULL; return; }
+        if (dt == TENZZA_DTYPE_F32) { out = static_cast<uint32_t>(a) ^ 0x80000000u; return; }
     }
     const int64_t sa = static_cast<int64_t>(a);
     int64_t sr = 0LL;
@@ -1792,13 +1789,18 @@ inline int32_t ValidateAndAnalyzeProgram(const TenzzaExprProgramDesc *prog,
         case TENZZA_EOP_DECIMAL128_DIV: {
             meta.uses_int128 = 1u;
             if (!allow_int128) return TENZZA_EXPR_ERR_UNSUPPORTED;
-            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
-                ins.result_type != TENZZA_DTYPE_I128 || ins.aux_u8 > 38u) {
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) || ins.aux_u8 > 38u) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }
             const uint8_t d0 = reg_dtype[ins.src0_reg], d1 = reg_dtype[ins.src1_reg];
-            if ((d0 != TENZZA_DTYPE_I128 && d0 != TENZZA_DTYPE_I64) ||
-                (d1 != TENZZA_DTYPE_I128 && d1 != TENZZA_DTYPE_I64)) {
+            if (ins.opcode == TENZZA_EOP_DECIMAL128_DIV && ins.result_type == TENZZA_DTYPE_F64) {
+                if (d0 != TENZZA_DTYPE_I128 || d1 != TENZZA_DTYPE_I64 ||
+                    (ins.aux_u8 != 1u && ins.aux_u8 != 2u) || ins.imm_i64 != 0LL ||
+                    ins.imm_u64 < 0x3FF0000000000000ULL || ins.imm_u64 >= (1150ULL << 52u))
+                    return TENZZA_EXPR_ERR_INVALID_ARG;
+            } else if (ins.result_type != TENZZA_DTYPE_I128 ||
+                       (d0 != TENZZA_DTYPE_I128 && d0 != TENZZA_DTYPE_I64) ||
+                       (d1 != TENZZA_DTYPE_I128 && d1 != TENZZA_DTYPE_I64)) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }
             meta.src0_dtype[pc] = d0;
