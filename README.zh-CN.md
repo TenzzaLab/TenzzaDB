@@ -25,29 +25,18 @@
 
 ---
 
+<a id="快速开始"></a>
 ## 30 秒开箱即用
 
-> **发布状态说明**：预编译 DuckDB 社区扩展（`INSTALL tenzza FROM community`）、官方扩展仓库（`https://ext.tenzzadb.io`）与 PyPI Wheel（`pip install tenzza`）属于 **Wave A** 分发交付项，需先通过干净环境 HTTP 200 验证门禁（见 [发布与官网筹备清单](docs/github-about-and-website-staging.md)）。在预编译包正式上线前，可通过下方 [开发者与源码构建](#开发者与源码构建) 两行命令本地编译使用。
+### 1. 当前立即可用 —— 源码构建 + 原生 DuckDB Python / CLI
 
-### 1. DuckDB SQL 一句话切换（零新语法）
+在 **Apple Silicon macOS（Metal 4）** 或 **Linux x86-64（NVIDIA CUDA / AMD ROCm）** 上两行命令本地编译（纯 CPU 主机用 `make setup CPU=1`），之后继续使用原版 `import duckdb` 或内置 CLI：
 
-```sql
--- macOS Apple Silicon（全内置 Metal 4）与 Linux 薄加载桥（Wave A Community Extension）：
-INSTALL tenzza FROM community;
-LOAD tenzza;
-
--- Linux 完整 NVIDIA CUDA / AMD ROCm 引擎包（Wave A 官方扩展仓库）：
--- INSTALL tenzza FROM 'https://ext.tenzzadb.io'; LOAD tenzza;
-
--- 零改写直查 Parquet、DuckLake、Iceberg、S3/HuggingFace 或 DuckDB 本地表：
-SELECT event_type, COUNT(*) AS hits
-FROM 'events.parquet'
-GROUP BY ALL
-ORDER BY hits DESC
-LIMIT 20;
+```bash
+git clone https://github.com/TenzzaLab/TenzzaDB.git && cd TenzzaDB
+make setup        # 纯 CPU 主机：make setup CPU=1
+make build        # 自动检测 Apple Metal 4、NVIDIA CUDA 或 AMD ROCm
 ```
-
-### 2. Python、Arrow 与 Polars（继续使用 `import duckdb`）
 
 ```python
 import duckdb
@@ -55,34 +44,60 @@ import tenzza
 
 tenzza.enable()  # 可选参数：mode="auto", device="auto"；调用 tenzza.disable() 恢复原版 duckdb
 
-# 同时加速 duckdb.sql(...) 默认连接与 duckdb.connect(...)（Wave A 对齐）
-df = duckdb.sql("""
-    SELECT status, COUNT(*) AS cnt
-    FROM read_parquet('logs/*.parquet')
-    GROUP BY status
-    ORDER BY cnt DESC
-""").pl()
-
-# 查询 DuckDB 表，并支持显式固定热列与执行遥测
+# 零改写直查本地 Parquet、Vortex 或 DuckDB 表（支持 Polars / Arrow / Python）
 con = duckdb.connect("analytics.duckdb", read_only=True)
 tenzza.pin(con, "events", columns=["url", "amount"])  # 可选：显式固定热列（<= 80% 显存上限）
-rows = con.execute("""
+df = con.execute("""
     SELECT url, COUNT(*) AS hits, SUM(amount) AS revenue
     FROM events WHERE url LIKE '%checkout%'
     GROUP BY url ORDER BY hits DESC LIMIT 5
-""").fetchall()
-print(rows, tenzza.status(con))
+""").pl()
+print(df, tenzza.status(con))
+```
+
+```bash
+# 内置 CLI（当前即可直查 DuckDB 表、Parquet 与 Vortex）
+.venv/bin/tenzza sql --read-only --format table --show-status --query \
+  "SELECT event_type, COUNT(*) AS hits FROM read_parquet('events.parquet') GROUP BY ALL ORDER BY hits DESC LIMIT 20"
+```
+
+### 2. 即将上线的一行分发（`Wave A — 开发中`）
+
+> **真实性说明**：预编译 DuckDB 社区扩展（`INSTALL tenzza FROM community`）、官方扩展仓库（`https://ext.tenzzadb.io`）与 PyPI Wheel（`pip install tenzza`）属于 **Wave A** 正在推进的分发交付项，需通过干净环境 HTTP 200 验证门禁后正式上线（见 [发布与官网筹备清单](docs/github-about-and-website-staging.md)）。上线前请直接使用上方源码构建命令。
+
+```sql
+-- [Wave A 目标] macOS Apple Silicon（全内置 Metal 4）与 Linux 薄加载桥：
+INSTALL tenzza FROM community;
+LOAD tenzza;
+
+-- [Wave A 目标] Linux 完整 NVIDIA CUDA / AMD ROCm 引擎包：
+-- INSTALL tenzza FROM 'https://ext.tenzzadb.io'; LOAD tenzza;
+
+-- [Wave A 目标] 零改写直查 Parquet、DuckLake、Iceberg、S3 或 HuggingFace：
+SELECT event_type, COUNT(*) AS hits
+FROM 'events.parquet'
+GROUP BY ALL
+ORDER BY hits DESC
+LIMIT 20;
+```
+
+```python
+# [Wave A 目标] pip install tenzza（轻量 CUDA/Metal Wheel，并同步加速模块级 duckdb.sql）
+import duckdb, tenzza
+tenzza.enable()
+df = duckdb.sql("SELECT status, COUNT(*) AS cnt FROM read_parquet('logs/*.parquet') GROUP BY 1 ORDER BY 2 DESC").pl()
 ```
 
 ### 3. 给本地 AI Agent（`AGENTS.md` / `CLAUDE.md` / DuckDB MCP）
 
 <details>
-<summary>复制 3 行配置，让 Claude Code、Codex、Cursor、Antigravity 或 DuckDB MCP 自动唤醒本机 GPU</summary>
+<summary>复制配置片段，让 Claude Code、Codex、Cursor、Antigravity 或 DuckDB MCP 自动唤醒本机 GPU</summary>
 
 ```markdown
-分析本地或湖仓大型 Parquet / DuckLake / DuckDB 数据集时，使用 `LOAD tenzza;`（SQL / MCP）
-或 `import tenzza; tenzza.enable()`（Python）即可自动在本地 GPU 上加速扫描、过滤、Join 与聚合，
-遇到暂不支持的形态在默认 `auto` 模式下静默无损回退原版 DuckDB CPU。
+分析本地大型 Parquet / Vortex / DuckDB 数据集时，当前通过 `import tenzza; tenzza.enable()`（Python）
+或 `.venv/bin/tenzza sql --read-only --format json --show-status`（CLI）即可在本地 GPU 上加速扫描、
+过滤、Join 与聚合（Wave A 社区扩展上线后在 SQL / MCP 中直接 `LOAD tenzza;`），遇到暂不支持的形态
+在默认 `auto` 模式下静默无损回退原版 DuckDB CPU。
 ```
 
 </details>
@@ -131,10 +146,13 @@ print(rows, tenzza.status(con))
 | **TenzzaDB `auto` — AMD Instinct MI300X 192 GB** *（ROCm 7.2.4，热缓存 / 真实冷盘）* | **6.06 s** / **18.67 s** | **0.280 s** / **0.283 s** | **5.87 / 5.94 ms** | 热缓存与 `drop_caches=3` 冷盘均 43/43 Oracle PASS（[ClickBench README](benchmarks/clickbench/README.md)） |
 | **ClickHouse `26.12.1.1868`** *（RTX 4090 同机，32 逻辑核，热 OS 页缓存）* | 9.07 s | 6.780 s | 49.14 ms | 同机参考基线（[JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)） |
 
-### 泛化与 Apple Silicon 实测基线
+### 泛化、v2 推式流水线与 Apple Silicon M5 Metal 4 实机验证
 
 - **上游 `ClickBench/random/`（`20261112`，30 条未见 LLM SQL × 3 轮 × 4 并发 = 90 次执行，RTX 4090）**：TenzzaDB（`mode="auto"`）墙钟耗时 **`31.054 s`**（`90/90 ok`，0 错误），对比同机 32 核 ClickHouse **`49.379 s`**——墙钟快 **`1.59×`**，几何均值快 **`2.37×`**（`random_gap = 0.4213`），展宽 **`1.75× <= 2.0×`**（**Production PASS**，30 题赢下 23 题；[JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)）。
-- **Apple Silicon M5 Metal 4（`engine/metal/` -> `libtenzza_engine.dylib`）**：原生 UMA 后端（零拷贝 `.tzdb` `mmap`、`MTLIOCommandQueue`、GPU 编解码与压缩驻留）已在 TPC-H SF10 验证 **`5.16×` Pure GM**（`0` 驱逐、`MTL_SHADER_VALIDATION=1` 0 错误、完整 `184` 个 C ABI 导出）。
+- **v2 推式流水线 RTX 4090 100M 实测**：ClickBench 43Q **`245.9 ms`**（`43/43` 精确一致，`0` 回退），Random 30Q **`8.75×`** 对比 32 核 ClickHouse，毒语料差分模糊测试 **`54/54` PASS**，**`11/11` `ctest` PASS**，并开启 `TENZZA_DISABLE_SPECIALIZATIONS=1` 验证通用执行。
+- **Apple Silicon M5 Metal 4 实机验证（`engine/metal/` -> `libtenzza_engine.dylib`，`macOS arm64` 统一内存，commit `2d686d6`）**：
+  - **正确性与 ABI**：开启 `MTL_SHADER_VALIDATION=1` 通过 **`54/54` 毒语料差分模糊测试**（`0` 着色器校验故障），**`11/11` `ctest` PASS**，精确 **`184` 个纯 C ABI 导出**（`-Werror` 零警告）。
+  - **性能实测（对比 10 核 DuckDB CPU）**：**ClickBench 43Q @ 10M** `43/43` PASS，总耗时快 **`4.74×`**（`2.05×` Pure GM，`CB_Q14` `13.56 ms`）；**TPC-H SF10** `22/22` PASS，总耗时快 **`2.06×`** / **`2.42×` Pure GM**（**`Q21` `85.5 ms`**，较此前 `2,488 ms` 大幅下降）；**Random 30Q @ 10M** **`30/30` PASS**（`1.44×` Total / `2.06×` Pure GM，`DS=0` 与 `DS=1` 双验）。
 
 完整评测口径、显存/二进制体积透明度及 Wave A/B 工程目标见 [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md)。
 

@@ -28,10 +28,10 @@ Standard DuckDB SQL is the only public query interface — zero custom syntax an
 
 ## Verification, Benchmarks & Release Staging
 
-- [Benchmark Methodology & Multi-Workload Verification](benchmarks.md) covers the 7-pillar `verification/` platform (`differential/`, `plan_fuzz/`, `variants/`, `chaos/`, `generalization/`, `workloads/`, `perf_gate/`), verified ClickBench 100M, `ClickBench/random/` vs ClickHouse, Apple Silicon M5 TPC-H SF10, VRAM/binary footprint transparency, and clearly separated Wave A–B engineering targets.
+- [Benchmark Methodology & Multi-Workload Verification](benchmarks.md) covers the 7-pillar `verification/` platform (`differential/`, `plan_fuzz/`, `variants/`, `chaos/`, `generalization/`, `workloads/`, `perf_gate/`), verified ClickBench 100M, `ClickBench/random/` vs ClickHouse, v2 RTX 4090 live results, Apple Silicon M5 Metal 4 live verification (`54/54` Poison Fuzzer, ClickBench 10M, TPC-H SF10, Random 30Q @ 10M), VRAM/binary footprint transparency, and clearly separated Wave A–B engineering targets.
 - [Drop-In ClickBench Suite](../benchmarks/clickbench/README.md) documents the `ClickHouse/ClickBench`-compatible runner, 3-stage tie-aware SQL oracle (`verify_oracle.py`), and `run_random_vs_clickhouse.py`.
 - Validated official ClickBench 100M & `ClickBench/random/` result JSONs live under [`benchmarks/clickbench/results/`](../benchmarks/clickbench/results/).
-- [GitHub About & Website Staging Blueprint](github-about-and-website-staging.md) holds the locally staged GitHub `About` copy, Astro component/data contract for canonical sibling repo `TenzzaLab/tenzzadb-website`, stale `/website/` cleanup plan, and the mandatory `WA-10` Release-Staging Truthfulness Gate checklist.
+- [GitHub About & Website Staging Blueprint](github-about-and-website-staging.md) holds the locally staged GitHub `About` copy, the real zero-build bilingual static site architecture for canonical sibling repo `TenzzaLab/tenzzadb-website` (`index.html`, `styles.css`, `site.js`, `mascot*.webp`), stale `/website/` cleanup plan, and the mandatory `WA-10` Release-Staging Truthfulness Gate checklist.
 
 ## Project & Community
 

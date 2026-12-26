@@ -23,29 +23,18 @@ One line (`INSTALL`/`LOAD` or `tenzza.enable()`) wakes the idle GPU already on y
 
 ---
 
+<a id="quickstart"></a>
 ## 30-Second Drop-In Start
 
-> **Release-Staging Notice**: Prebuilt DuckDB Community Extension (`INSTALL tenzza FROM community`), Extension Repo (`https://ext.tenzzadb.io`), and PyPI wheels (`pip install tenzza`) are part of the **Wave A** distribution release and are gated on clean-room HTTP 200 verification ([staging checklist](docs/github-about-and-website-staging.md)). Until Wave A binaries publish, build locally from source in two commands under [Build from Source](#developer--build-from-source).
+### 1. Working Today — Build from Source & Run Unchanged DuckDB SQL
 
-### 1. DuckDB SQL (Zero New Syntax)
+Build once on **Apple Silicon macOS (Metal 4)** or **Linux x86-64 (NVIDIA CUDA / AMD ROCm)** (or CPU-only via `make setup CPU=1`), then keep using standard `import duckdb` or the built-in CLI:
 
-```sql
--- macOS Apple Silicon (Metal 4 self-contained) & Linux thin bridge (Wave A Community Extension):
-INSTALL tenzza FROM community;
-LOAD tenzza;
-
--- Linux full NVIDIA CUDA / AMD ROCm engine package (Wave A Extension Repo):
--- INSTALL tenzza FROM 'https://ext.tenzzadb.io'; LOAD tenzza;
-
--- Query Parquet, DuckLake, Iceberg, S3/HuggingFace, or local DuckDB tables unchanged:
-SELECT event_type, COUNT(*) AS hits
-FROM 'events.parquet'
-GROUP BY ALL
-ORDER BY hits DESC
-LIMIT 20;
+```bash
+git clone https://github.com/TenzzaLab/TenzzaDB.git && cd TenzzaDB
+make setup        # CPU-only host: make setup CPU=1
+make build        # auto-detects Apple Metal 4, NVIDIA CUDA, or AMD ROCm
 ```
-
-### 2. Python, Arrow & Polars (Keep `import duckdb`)
 
 ```python
 import duckdb
@@ -53,34 +42,60 @@ import tenzza
 
 tenzza.enable()  # optional: mode="auto", device="auto"; tenzza.disable() restores stock duckdb
 
-# Accelerates both duckdb.sql(...) and duckdb.connect(...) directly (Wave A default-connection parity)
-df = duckdb.sql("""
-    SELECT status, COUNT(*) AS cnt
-    FROM read_parquet('logs/*.parquet')
-    GROUP BY status
-    ORDER BY cnt DESC
-""").pl()
-
-# Query checkpointed DuckDB tables with optional explicit VRAM pinning & telemetry
+# Query local Parquet, Vortex, or checkpointed DuckDB tables unchanged (Polars / Arrow / Python)
 con = duckdb.connect("analytics.duckdb", read_only=True)
 tenzza.pin(con, "events", columns=["url", "amount"])  # optional: pin hot columns (<= 80% store cap)
-rows = con.execute("""
+df = con.execute("""
     SELECT url, COUNT(*) AS hits, SUM(amount) AS revenue
     FROM events WHERE url LIKE '%checkout%'
     GROUP BY url ORDER BY hits DESC LIMIT 5
-""").fetchall()
-print(rows, tenzza.status(con))
+""").pl()
+print(df, tenzza.status(con))
+```
+
+```bash
+# Built-in CLI (works today on DuckDB tables, Parquet, and Vortex)
+.venv/bin/tenzza sql --read-only --format table --show-status --query \
+  "SELECT event_type, COUNT(*) AS hits FROM read_parquet('events.parquet') GROUP BY ALL ORDER BY hits DESC LIMIT 20"
+```
+
+### 2. Upcoming 1-Line Distribution (`Wave A — In Progress`)
+
+> **Truthfulness Notice**: Prebuilt DuckDB Community Extensions (`INSTALL tenzza FROM community`), the official Extension Repo (`https://ext.tenzzadb.io`), and PyPI wheels (`pip install tenzza`) are **Wave A** distribution targets currently in progress and gated on clean-room HTTP 200 verification ([staging checklist](docs/github-about-and-website-staging.md)). Until Wave A binaries publish, use the working source build above.
+
+```sql
+-- [Wave A Target] macOS Apple Silicon (Metal 4 self-contained) & Linux thin bridge:
+INSTALL tenzza FROM community;
+LOAD tenzza;
+
+-- [Wave A Target] Linux full NVIDIA CUDA / AMD ROCm engine package:
+-- INSTALL tenzza FROM 'https://ext.tenzzadb.io'; LOAD tenzza;
+
+-- [Wave A Target] Unchanged SQL over Parquet, DuckLake, Iceberg, S3, or HuggingFace:
+SELECT event_type, COUNT(*) AS hits
+FROM 'events.parquet'
+GROUP BY ALL
+ORDER BY hits DESC
+LIMIT 20;
+```
+
+```python
+# [Wave A Target] pip install tenzza (compact CUDA/Metal wheel; also hooks module-level duckdb.sql)
+import duckdb, tenzza
+tenzza.enable()
+df = duckdb.sql("SELECT status, COUNT(*) AS cnt FROM read_parquet('logs/*.parquet') GROUP BY 1 ORDER BY 2 DESC").pl()
 ```
 
 ### 3. AI Coding & Data Agents (`AGENTS.md` / `CLAUDE.md` / DuckDB MCP)
 
 <details>
-<summary>Copy-paste 3-line snippet for Claude Code, Codex, Cursor, Antigravity, or DuckDB MCP</summary>
+<summary>Copy-paste snippet for Claude Code, Codex, Cursor, Antigravity, or DuckDB MCP</summary>
 
 ```markdown
-When querying large local or lakehouse Parquet / DuckLake / DuckDB datasets, enable TenzzaDB
-with `LOAD tenzza;` (SQL / MCP) or `import tenzza; tenzza.enable()` (Python) so scans, filters,
-joins, and aggregations run on the local GPU with silent DuckDB CPU fallback on unsupported shapes.
+When querying large local Parquet, Vortex, or DuckDB datasets, enable TenzzaDB today via
+`import tenzza; tenzza.enable()` (Python) or `.venv/bin/tenzza sql --read-only --format json --show-status`
+(CLI) — and `LOAD tenzza;` in DuckDB SQL / MCP once Wave A Community packages publish — so scans,
+filters, joins, and aggregations run on the local GPU with silent DuckDB CPU fallback on unsupported shapes.
 ```
 
 </details>
@@ -129,10 +144,13 @@ Every number below is empirically measured from committed, reproducible artifact
 | **TenzzaDB `auto` — AMD Instinct MI300X 192 GB** *(ROCm 7.2.4, Warm / Genuine Cold Disk)* | **6.06 s** / **18.67 s** | **0.280 s** / **0.283 s** | **5.87 / 5.94 ms** | 43/43 Oracle PASS on both warm OS cache and `drop_caches=3` ([ClickBench README](benchmarks/clickbench/README.md)) |
 | **ClickHouse `26.12.1.1868`** *(Same machine as RTX 4090, 32 logical cores, Warm OS cache)* | 9.07 s | 6.780 s | 49.14 ms | Reference baseline ([JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)) |
 
-### Generalization & Apple Silicon Baseline
+### Generalization, v2 Push-Based Pipeline & Live Apple Silicon M5 Metal 4 Verification
 
 - **Upstream `ClickBench/random/` (`20261112`, 30 unseen LLM SQL queries × 3 repeats × 4 concurrent workers = 90 executions on RTX 4090)**: TenzzaDB (`mode="auto"`) finishes in **`31.054 s`** (`90/90 ok`, 0 errors) vs same-machine 32-core ClickHouse **`49.379 s`** — **`1.59x` faster** wall time, **`2.37x` faster** shifted geomean (`random_gap = 0.4213`), widening **`1.75x <= 2.0x`** (**Production PASS**, wins 23/30 queries; [JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)).
-- **Apple Silicon M5 Metal 4 (`engine/metal/` -> `libtenzza_engine.dylib`)**: Native UMA backend with zero-copy `.tzdb` `mmap`, `MTLIOCommandQueue`, GPU codecs, and compressed residency verified at **`5.16x` Pure GM on TPC-H SF10** (`0` evictions, `MTL_SHADER_VALIDATION=1` `0` errors, `184` C ABI exports).
+- **v2 Push-Based Pipeline Live RTX 4090 100M Verification**: ClickBench 43Q **`245.9 ms`** (`43/43` exact, `0` fallbacks), Random 30Q **`8.75x`** vs 32-thread ClickHouse, Poison-Corpus Differential Fuzzer **`54/54` PASS**, **`11/11` `ctest` PASS**, and zero-hack general execution verified under `TENZZA_DISABLE_SPECIALIZATIONS=1`.
+- **Apple Silicon M5 Metal 4 Live Verified (`engine/metal/` -> `libtenzza_engine.dylib`, `macOS arm64` UMA, commit `2d686d6`)**:
+  - **Correctness & ABI**: **`54/54` Poison-Corpus Differential Fuzzer PASS** under `MTL_SHADER_VALIDATION=1` (`0` shader validation faults), **`11/11` `ctest` PASS**, exact **`184` C ABI exports** (`0` warnings under `-Werror`).
+  - **Benchmarks (vs 10-thread DuckDB CPU)**: **ClickBench 43Q @ 10M** `43/43` PASS at **`4.74x` Total** (`2.05x` Pure GM, `CB_Q14` `13.56 ms`); **TPC-H SF10** `22/22` PASS at **`2.06x` Total / `2.42x` Pure GM** (**`Q21` `85.5 ms`** vs `2,488 ms` prior); **Random 30Q @ 10M** **`30/30` PASS** (`1.44x` Total / `2.06x` Pure GM, `DS=0` & `DS=1`).
 
 Full methodology, VRAM & binary footprint transparency, and Wave A/B targets: [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md).
 

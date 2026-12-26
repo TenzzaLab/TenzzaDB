@@ -11,7 +11,7 @@ Every number in **Section 2** is empirically measured from committed, reproducib
 | Tier | Command | Scope & Cadence |
 |---|---|---|
 | **Tier 1** | `make verify-quick` | Core `tests/` (unit, contract, C ABI, TileLang, CLI, fuzz) + smoke `verification.differential` + `verification.plan_fuzz` + `verification/variants/` (~1–2 min) |
-| **Tier 2** | `make verify-full` | 9 extension `ctest` targets + `tests/` + 6-profile `verification.differential` (`uniform,skew,nulls,empty,wide,nonfinite`) + `plan_fuzz` + `subplan_equiv` + `variants/` + `chaos/` + `generalization/` + TPC-H 22Q (~10 min) |
+| **Tier 2** | `make verify-full` | 11 extension `ctest` targets + `tests/` + 6-profile `verification.differential` (`uniform,skew,nulls,empty,wide,nonfinite`) + `plan_fuzz` + `subplan_equiv` + `variants/` + `chaos/` + `generalization/` + TPC-H 22Q (~10 min) |
 | **Tier 3** | `make verify-nightly` | `verify-full` + SQLGlot AST mutations (`--mutations 32 --guided 8 --cover-strength 3 --budgets 0,256 --reduce 2` with `ddmin` minimization) (~30–45 min) |
 | **Tier 4** | `make verify-weekly` | 1M-row multi-thread (`--threads 1,4,8,16`) throughput & physical-profile verification + 100M `verification/perf_gate/` (43Q / 39Q-vs-CH / Random-30Q) (~60 min) |
 
@@ -34,7 +34,7 @@ Every number in **Section 2** is empirically measured from committed, reproducib
 
 ---
 
-## 2. Measured Baseline Results (`2026-12-06` – `2026-12-24`)
+## 2. Measured Baseline Results (`2026-12-06` – `2026-12-26`)
 
 ### 2.1 ClickBench 100M Official Protocol (43 / 43 Queries, 99,997,497 Rows)
 
@@ -49,19 +49,30 @@ Driven via [`benchmarks/clickbench/`](../benchmarks/clickbench/README.md) HTTP/T
 | **ClickHouse `26.12.1.1868` (Same machine as RTX 4090, 32 logical cores, Warm OS Page Cache)** | 9.073 s | 73.20 ms | 6.780 s | 49.14 ms | Same-machine reference ([JSON](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)): TenzzaDB RTX 4090 **34.5x faster** hot total (`standard_gap = 0.2408`). |
 | Upstream ClickBench References (`intent-gizmosql`, `elosdb`, `Sirius` GH200 / H100) | — | — | 0.519 / 0.584 / 1.075 / 1.499 s | — | Upstream ClickBench leaderboard references. |
 
-### 2.2 Upstream `ClickBench/random/` (`20261112`, 100M Rows) Head-to-Head vs ClickHouse
+### 2.2 Upstream `ClickBench/random/` (`20261112`, 100M Rows) & v2 Push-Based Pipeline Verification
 
-Validated artifact: [`benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json`](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) (30 unseen LLM SQL queries × 3 repeats × 4 concurrent workers = 90 executions):
+Validated official 4-worker artifact: [`benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json`](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) (30 unseen LLM SQL queries × 3 repeats × 4 concurrent workers = 90 executions):
 
 | Engine | Wall Time (s) | Executions | `standard_gap` | `random_gap` | Widening (`random / std`) | Verdict |
 |---|---:|---|---:|---:|---:|---|
 | **TenzzaDB (`mode="auto"`, RTX 4090)** | **31.054 s** | **90/90 ok** | — | — | — | 0 errors / timeouts / restarts / crashes |
 | **vs ClickHouse `26.12.1.1868` (32 logical cores)** | 49.379 s | 90/90 ok | **0.2408** | **0.4213** (**2.37x faster** GM) | **1.75x <= 2.0x** | **Production PASS (`level = "production"`)**; TenzzaDB **1.59x faster** wall time, wins 23/30 queries |
 
-### 2.3 Apple Silicon Metal 4 Baseline (`engine/metal/`)
+- **v2 Push-Based Pipeline Live RTX 4090 100M Verification (`arch/tenzza-v2-clean-cut`)**: ClickBench 43Q **`245.9 ms`** (`43/43` exact, `0` fallbacks), Random 30Q **`8.75x`** vs 32-thread ClickHouse, Poison-Corpus Differential Fuzzer **`54/54` PASS** (`tests/test_poison_corpus_differential_fuzzer.py`, `DS=0` & `DS=1`, `compute-sanitizer` 0 errors), **`11/11` `ctest` PASS**, and zero-hack general execution verified under `TENZZA_DISABLE_SPECIALIZATIONS=1`.
 
-- **Apple Silicon M5 Metal 4 (`libtenzza_engine.dylib`, repo commit `b80c773`)**: Native UMA backend with zero-copy `.tzdb` `mmap`, `MTLIOCommandQueue`, GPU codecs, and compressed column residency verified at **`5.16x` Pure GM on TPC-H SF10** (`0` evictions, `ctest 9/9`, `MTL_SHADER_VALIDATION=1` `0` errors, `184` exported C ABI symbols).
-- *Note*: Dedicated Apple Silicon M5 ClickBench 100M and remote Parquet Cold-Run numbers are not published until the Wave A M5 suite executes and commits reproducible JSON artifacts.
+### 2.3 Apple Silicon M5 Metal 4 Live Verification (`engine/metal/`)
+
+Measured live on macOS `arm64` Apple Silicon M5 (`libtenzza_engine.dylib`, Unified Memory Architecture, zero-copy `.tzdb` `mmap`, `MTLIOCommandQueue`, GPU codecs, and compressed column residency; repo commit `2d686d6`, compared against 10-thread DuckDB CPU):
+
+| Suite / Verification Gate | Parity & Safety Signal | Verified Result |
+|---|---|---|
+| **Poison-Corpus Differential Fuzzer** | `MTL_SHADER_VALIDATION=1` (`0` shader validation faults) | **`54 / 54` PASS** |
+| **Extension CTest & Pure-C11 ABI** | `0` warnings under `-Werror`, exact **`184`** C ABI exports | **`11 / 11` PASS** |
+| **ClickBench 43Q @ 10M** | `43/43` DuckDB oracle match (`CB_Q14` `13.56 ms` vs `98.3 ms` prior) | **`4.74x` Total** (`2.05x` Pure GM) |
+| **TPC-H SF10 (22 / 22)** | `22/22` DuckDB oracle match (**`Q21` `85.5 ms`** vs `2,488 ms` prior) | **`2.06x` Total / `2.42x` Pure GM** |
+| **ClickBench/random 30Q @ 10M** | `30/30` PASS (`R02` `DS=0` & `DS=1` verified) | **`1.44x` Total / `2.06x` Pure GM** |
+
+- *Note*: Dedicated 100M-scale Apple Silicon M5 ClickBench and remote Parquet Cold-Run JSON artifacts are pending Wave A runs and are not published until verified and committed.
 
 ### 2.4 Measured Resource Footprint Baseline (Pre-Wave-A Slimming)
 

@@ -1,5 +1,5 @@
 # Third-party checkouts and stale local website directory
-# Canonical Astro website source lives in sibling repo: TenzzaLab/tenzzadb-website
+# Canonical zero-build bilingual static website lives in sibling repo: TenzzaLab/tenzzadb-website
 /third_party/duckdb/
 /third_party/extension-ci-tools/
 /website/
