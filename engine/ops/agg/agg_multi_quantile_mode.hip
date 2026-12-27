@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating quantile selection changes are licensed under LicenseRef-MITNAR-1.0.
 // Tier-1 GPU Multi-Point QUANTILE_CONT/DISC(x, [...]) & MODE(x):
 //   - tenzza_agg_multi_quantile_mode_eval
 // Branch-free pipeline: active non-null mask -> tenzza_sort_multi_key_filtered(gid, val) ->
@@ -7,6 +8,8 @@
 // + gather. Portable across NVIDIA CUDA and AMD ROCm HIP (zero CUB/rocPRIM headers).
 
 #include "ops/agg/agg_multi_quantile_mode.hpp"
+#include "ops/agg/quantile_selection.hpp"
+#include "common/semantics/quantile_list.hpp"
 #include "runtime/memory_arbitrator.hpp"
 
 namespace tenzza::agg::t1 {
@@ -571,7 +574,7 @@ __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val
                                              uint64_t num_groups,
                                              uint64_t *__restrict__ d_active_mask,
                                              unsigned long long *__restrict__ d_active_count,
-                                             uint32_t *__restrict__ d_oob_flag,
+                                             uint32_t *__restrict__ d_flags, bool check_float,
                                              const volatile uint32_t *d_abort_flag) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_cnt[kBlockThreads];
@@ -579,7 +582,7 @@ __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint64_t local_cnt = 0ULL;
-    uint32_t local_oob = 0u;
+    uint8_t flags = 0u;
     uint32_t cancel_iter = 0u;
 
     for (uint64_t blk = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; blk < row_count;
@@ -597,7 +600,7 @@ __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val
             bool ok = true;
             if (d_group_ids_or_null != nullptr &&
                 static_cast<uint64_t>(d_group_ids_or_null[row]) >= num_groups) {
-                local_oob = 1u;
+                flags |= 1u;
                 ok = false;
             }
             if (ok && d_filter_bits_or_null != nullptr &&
@@ -610,21 +613,28 @@ __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val
             if (ok) {
                 active = 1u;
                 ++local_cnt;
+                if (check_float)
+                    flags |= static_cast<uint8_t>(tenzza::common::quantile::SelectionFlags(
+                        ReadAggNumericAsDoubleDev(*d_val_col, row)) << 1u);
             }
         }
         PackBlockValidBits(s_valid, active, blk, row_count, d_active_mask, nullptr);
     }
 
+    s_valid[tid] = flags;
     s_cnt[tid] = local_cnt;
     __syncthreads();
     for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
-        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        if (tid < s) {
+            s_cnt[tid] += s_cnt[tid + s];
+            s_valid[tid] |= s_valid[tid + s];
+        }
         __syncthreads();
     }
     if (tid == 0u && s_cnt[0] > 0ULL) {
         atomicAdd(d_active_count, static_cast<unsigned long long>(s_cnt[0]));
     }
-    if (local_oob != 0u) atomicOr(d_oob_flag, 1u);
+    if (tid == 0u && s_valid[0]) atomicOr(d_flags, static_cast<uint32_t>(s_valid[0]));
 }
 
 __global__ void FindSortedGroupBoundsKernel(const uint32_t *__restrict__ d_sorted_rows,
@@ -659,7 +669,7 @@ __global__ void FindSortedGroupBoundsKernel(const uint32_t *__restrict__ d_sorte
 __global__ void BuildQuantileListMetaKernel(const uint32_t *__restrict__ d_grp_start,
                                             const uint32_t *__restrict__ d_grp_end,
                                             uint64_t num_groups,
-                                            uint32_t num_quantiles,
+                                            uint32_t num_quantiles, uint64_t overflow,
                                             uint32_t *__restrict__ d_list_lens,
                                             uint64_t *__restrict__ d_list_valid,
                                             uint32_t *__restrict__ d_any_null,
@@ -676,6 +686,7 @@ __global__ void BuildQuantileListMetaKernel(const uint32_t *__restrict__ d_grp_s
         uint8_t vf = 0u;
         if (g < num_groups) {
             const bool nonempty = (d_grp_end[g] > d_grp_start[g]);
+            if (d_grp_end[g] - d_grp_start[g] >= overflow) atomicOr(d_any_null, 2u);
             d_list_lens[g] = nonempty ? num_quantiles : 0u;
             vf = nonempty ? 1u : 0u;
             if (nonempty) ++local_ne;
@@ -702,10 +713,10 @@ __global__ void EvalQuantileContSlotsKernel(const AggColDev *__restrict__ d_val_
                                             const uint32_t *__restrict__ d_grp_start,
                                             const uint32_t *__restrict__ d_grp_end,
                                             const uint32_t *__restrict__ d_list_offs,
-                                            const double *__restrict__ d_quantiles,
+                                            const TenzzaAggExtSpec *__restrict__ d_quantiles,
                                             uint64_t num_groups,
                                             uint64_t total_child,
-                                            double *__restrict__ d_out_f64,
+                                            void *__restrict__ d_out, bool single_output,
                                             const volatile uint32_t *d_abort_flag) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t cancel_iter = 0u;
@@ -720,8 +731,9 @@ __global__ void EvalQuantileContSlotsKernel(const AggColDev *__restrict__ d_val_
         const uint32_t q_idx = static_cast<uint32_t>(out_idx) - d_list_offs[g];
         const uint32_t st = d_grp_start[g];
         const uint32_t cnt = d_grp_end[g] - st;
-        d_out_f64[out_idx] =
-            EvalDuckDbQuantileContDev(*d_val_col, d_sorted_rows, st, cnt, d_quantiles[q_idx]);
+        const double value = EvalDuckDbQuantileContDev(
+            *d_val_col, d_sorted_rows, st, cnt, d_quantiles[q_idx]);
+        tenzza::agg::selection::StoreValue(d_out, single_output, out_idx, value);
     }
 }
 
@@ -729,7 +741,7 @@ __global__ void PickQuantileDiscSlotsKernel(const uint32_t *__restrict__ d_sorte
                                             const uint32_t *__restrict__ d_grp_start,
                                             const uint32_t *__restrict__ d_grp_end,
                                             const uint32_t *__restrict__ d_list_offs,
-                                            const double *__restrict__ d_quantiles,
+                                            const TenzzaAggExtSpec *__restrict__ d_quantiles,
                                             uint64_t num_groups,
                                             uint64_t total_child,
                                             int32_t *__restrict__ d_pick_rows,
@@ -747,7 +759,7 @@ __global__ void PickQuantileDiscSlotsKernel(const uint32_t *__restrict__ d_sorte
         const uint32_t q_idx = static_cast<uint32_t>(out_idx) - d_list_offs[g];
         const uint32_t st = d_grp_start[g];
         const uint32_t cnt = d_grp_end[g] - st;
-        const uint32_t local_idx = ComputeDuckDbQuantileDiscIdx(cnt, d_quantiles[q_idx]);
+        const uint32_t local_idx = tenzza::common::quantile::Index(cnt, d_quantiles[q_idx], true);
         d_pick_rows[out_idx] = static_cast<int32_t>(d_sorted_rows[st + local_idx]);
     }
 }
@@ -889,7 +901,8 @@ int32_t EmitEmptyOrAllNullQuantileList(int32_t child_dtype,
         }
     }
 
-    TenzzaColumnView child{};
+    auto children = std::make_unique<TenzzaColumnView[]>(1u);
+    auto &child = children[0];
     child.dtype = child_dtype;
     child.storage_kind = TENZZA_STORAGE_FLAT;
     child.row_count = 0ULL;
@@ -902,15 +915,13 @@ int32_t EmitEmptyOrAllNullQuantileList(int32_t child_dtype,
         child.d_offs = static_cast<uint32_t *>(d_coffs.Release());
     }
 
-    auto *children = new TenzzaColumnView[1]{};
-    children[0] = child;
     dst_out->d_offs = static_cast<uint32_t *>(d_offs.Release());
     if (num_groups > 0ULL) {
         dst_out->d_valid_bits = static_cast<uint64_t *>(d_valid.Release());
         dst_out->has_nulls = 1u;
     }
     dst_out->nested_num_children = 1u;
-    dst_out->nested_children = children;
+    dst_out->nested_children = children.release();
     return TENZZA_AGG_OK;
 }
 
@@ -982,7 +993,7 @@ int32_t EmitEmptyOrAllNullScalar(int32_t dtype,
 
 extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantileModeSpec *spec,
                                                        TenzzaColumnView *dst_out,
-                                                       int32_t device_id) {
+                                                       int32_t device_id) try {
     using namespace tenzza::agg::t1;
     if (!spec || !dst_out || !spec->value_col) return TENZZA_AGG_ERR_INVALID_ARG;
     *dst_out = TenzzaColumnView{};
@@ -991,30 +1002,16 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     if (spec->num_groups > 1ULL && spec->row_count > 0ULL && !spec->d_group_ids_or_null) {
         return TENZZA_AGG_ERR_INVALID_ARG;
     }
-    if (spec->mode_kind != TENZZA_MQM_QUANTILE_CONT_LIST &&
-        spec->mode_kind != TENZZA_MQM_QUANTILE_DISC_LIST &&
-        spec->mode_kind != TENZZA_MQM_MODE) {
-        return TENZZA_AGG_ERR_INVALID_ARG;
-    }
-
-    const bool is_mode = (spec->mode_kind == TENZZA_MQM_MODE);
-    const bool is_qcont = (spec->mode_kind == TENZZA_MQM_QUANTILE_CONT_LIST);
+    const bool is_mode = spec->mode_kind == TENZZA_MQM_MODE;
+    tenzza::common::quantile::ListPlan plan;
+    if (!is_mode && !plan.Decode(*spec)) return TENZZA_AGG_ERR_INVALID_ARG;
+    const bool is_qcont = plan.continuous;
     const int32_t src_dtype = spec->value_col->dtype;
     if (is_qcont) {
         if (!IsNumericDType(src_dtype)) return TENZZA_AGG_ERR_UNSUPPORTED;
     } else {
         if (!IsScalarDType(src_dtype)) return TENZZA_AGG_ERR_UNSUPPORTED;
     }
-    if (!is_mode) {
-        if (spec->num_quantiles == 0u || !spec->h_quantiles_or_null) {
-            return TENZZA_AGG_ERR_INVALID_ARG;
-        }
-        for (uint32_t q = 0u; q < spec->num_quantiles; ++q) {
-            const double p = spec->h_quantiles_or_null[q];
-            if (std::isnan(p) || p < 0.0 || p > 1.0) return TENZZA_AGG_ERR_INVALID_ARG;
-        }
-    }
-
     const int32_t dev_rc = ValidateDevice(device_id);
     if (dev_rc != TENZZA_AGG_OK) return dev_rc;
     if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
@@ -1026,7 +1023,8 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         return TENZZA_AGG_ERR_UNSUPPORTED;
     }
 
-    const int32_t list_child_dtype = is_qcont ? TENZZA_DTYPE_F64 : src_dtype;
+    const int32_t list_child_dtype = plan.child;
+    const bool single_output = plan.child == TENZZA_DTYPE_F32;
     if (num_groups == 0ULL || row_count == 0ULL) {
         return is_mode ? EmitEmptyOrAllNullScalar(src_dtype, num_groups, dst_out, device_id)
                        : EmitEmptyOrAllNullQuantileList(list_child_dtype, num_groups, dst_out,
@@ -1060,33 +1058,35 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     const uint64_t mask_bytes = NumBitmaskWords(row_count) * sizeof(uint64_t);
     ScopedDevBuf d_active_mask(device_id);
     ScopedDevBuf d_active_cnt_buf(device_id);
-    ScopedDevBuf d_oob_flag(device_id);
+    ScopedDevBuf d_flags(device_id);
     if (!d_active_mask.Alloc(mask_bytes) || !d_active_cnt_buf.Alloc(sizeof(unsigned long long)) ||
-        !d_oob_flag.Alloc(sizeof(uint32_t))) {
+        !d_flags.Alloc(sizeof(uint32_t))) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
     if (tenzza_device_memset(d_active_cnt_buf.ptr, 0, sizeof(unsigned long long), device_id) !=
             TENZZA_PRIM_OK ||
-        tenzza_device_memset(d_oob_flag.ptr, 0, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
+        tenzza_device_memset(d_flags.ptr, 0, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
+    const bool check_float = !is_mode && (src_dtype == TENZZA_DTYPE_F32 || src_dtype == TENZZA_DTYPE_F64);
     BuildNonNullActiveMaskKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
         d_val_col.As<AggColDev>(), spec->d_group_ids_or_null, spec->d_filter_bits_or_null,
         row_count, num_groups, d_active_mask.As<uint64_t>(),
-        d_active_cnt_buf.As<unsigned long long>(), d_oob_flag.As<uint32_t>(), d_abort_flag);
+        d_active_cnt_buf.As<unsigned long long>(), d_flags.As<uint32_t>(), check_float, d_abort_flag);
     if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     int32_t wrc = SyncDefaultCooperative();
     if (wrc != TENZZA_AGG_OK) return wrc;
 
     unsigned long long h_active_ull = 0ULL;
-    uint32_t h_oob = 0u;
+    uint32_t h_flags = 0u;
     if (tenzza_memcpy_d2h(&h_active_ull, d_active_cnt_buf.ptr, sizeof(unsigned long long),
                           device_id) != TENZZA_PRIM_OK ||
-        tenzza_memcpy_d2h(&h_oob, d_oob_flag.ptr, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
+        tenzza_memcpy_d2h(&h_flags, d_flags.ptr, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    if (h_oob != 0u) return TENZZA_AGG_ERR_INVALID_ARG;
+    if ((h_flags & 1u) != 0u) return TENZZA_AGG_ERR_INVALID_ARG;
+    const bool select = tenzza::common::quantile::NeedsSelection(h_flags >> 1u);
     const uint64_t active_cnt = static_cast<uint64_t>(h_active_ull);
     if (active_cnt == 0ULL) {
         return is_mode ? EmitEmptyOrAllNullScalar(src_dtype, num_groups, dst_out, device_id)
@@ -1097,9 +1097,6 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     // Step 2: Sort active rows by (group_id ASC, value ASC) with stable_tiebreak = 1.
     std::vector<OwnedColView> sort_mats;
     TenzzaColumnView val_sview{};
-    const int32_t prc =
-        PrepareSortCompatibleView(*spec->value_col, row_count, device_id, sort_mats, val_sview);
-    if (prc != TENZZA_AGG_OK) return prc;
 
     const bool has_gid_col = (num_groups > 1ULL || spec->d_group_ids_or_null != nullptr);
     TenzzaColumnView scols[2]{};
@@ -1116,10 +1113,17 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         skeys[nk].order_flags = TENZZA_ORDER_ASC;
         ++nk;
     }
-    scols[nk] = val_sview;
-    skeys[nk].col_idx = nk;
-    skeys[nk].order_flags = TENZZA_ORDER_ASC | TENZZA_ORDER_NULLS_LAST;
-    ++nk;
+    // A partial order needs input order within each group. Ordinary
+    // quantiles and MODE still use the stable full value sort.
+    if (!select) {
+        const int32_t prc =
+            PrepareSortCompatibleView(*spec->value_col, row_count, device_id, sort_mats, val_sview);
+        if (prc != TENZZA_AGG_OK) return prc;
+        scols[nk] = val_sview;
+        skeys[nk].col_idx = nk;
+        skeys[nk].order_flags = (plan.descending ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) | TENZZA_ORDER_NULLS_LAST;
+        ++nk;
+    }
 
     TenzzaTableDesc sort_tbl{};
     sort_tbl.num_cols = nk;
@@ -1134,14 +1138,22 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     ScopedDevBuf d_sorted_rows(device_id);
     if (!d_sorted_rows.Alloc(active_cnt * sizeof(uint32_t))) return TENZZA_AGG_ERR_DEVICE_ALLOC;
     uint64_t sorted_cnt = 0ULL;
-    const int32_t src = tenzza_sort_multi_key_filtered(
-        &sort_tbl, &splan, d_active_mask.As<uint64_t>(), d_sorted_rows.As<uint32_t>(), &sorted_cnt,
-        device_id);
-    if (src == TENZZA_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
-    if (src == TENZZA_SORT_ERR_NON_BINARY_COLLATION) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
-    if (src == TENZZA_SORT_ERR_DEVICE_ALLOC) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-    if (src == TENZZA_SORT_ERR_UNSUPPORTED) return TENZZA_AGG_ERR_UNSUPPORTED;
-    if (src != TENZZA_SORT_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    if (!nk) {
+        const int32_t rc = tenzza_prim_select_nonzero(
+            nullptr, d_active_mask.As<uint64_t>(), row_count, d_sorted_rows.As<uint32_t>(),
+            &sorted_cnt, device_id);
+        if (rc == TENZZA_PRIM_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
+        if (rc != TENZZA_PRIM_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    } else {
+        const int32_t src = tenzza_sort_multi_key_filtered(
+            &sort_tbl, &splan, d_active_mask.As<uint64_t>(), d_sorted_rows.As<uint32_t>(), &sorted_cnt,
+            device_id);
+        if (src == TENZZA_ERR_CANCELLED) return TENZZA_ERR_CANCELLED;
+        if (src == TENZZA_SORT_ERR_NON_BINARY_COLLATION) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
+        if (src == TENZZA_SORT_ERR_DEVICE_ALLOC) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (src == TENZZA_SORT_ERR_UNSUPPORTED) return TENZZA_AGG_ERR_UNSUPPORTED;
+        if (src != TENZZA_SORT_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
 
     // Branch A: MODE(x) -> run-head compaction -> block-reduced segmented argmax -> gather.
     if (is_mode) {
@@ -1233,7 +1245,7 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     }
 
     BuildQuantileListMetaKernel<<<GridBlocksFor(num_groups), kBlockThreads, 0, nullptr>>>(
-        d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), num_groups, spec->num_quantiles,
+        d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), num_groups, plan.count, plan.overflow,
         d_list_lens.As<uint32_t>(), d_list_valid.As<uint64_t>(), d_any_null.As<uint32_t>(),
         d_nonempty_cnt.As<unsigned long long>());
     if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
@@ -1249,9 +1261,10 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
+    if (h_any_null & 2u) return TENZZA_AGG_ERR_OVERFLOW;
     uint64_t total_child = 0ULL;
     if (MulOverflowU64(static_cast<uint64_t>(h_ne_groups),
-                       static_cast<uint64_t>(spec->num_quantiles), &total_child) ||
+                       static_cast<uint64_t>(plan.count), &total_child) ||
         total_child > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
         return TENZZA_AGG_ERR_OVERFLOW;
     }
@@ -1260,47 +1273,78 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         d_list_lens.As<uint32_t>(), d_list_offs.As<uint32_t>(), num_groups + 1ULL, device_id);
     if (scan_rc != TENZZA_AGG_OK) return scan_rc;
 
-    ScopedDevBuf d_quantiles(device_id);
-    const uint64_t q_bytes = static_cast<uint64_t>(spec->num_quantiles) * sizeof(double);
-    if (!d_quantiles.Alloc(q_bytes)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-    if (tenzza_memcpy_h2d(d_quantiles.ptr, spec->h_quantiles_or_null, q_bytes, device_id) !=
-        TENZZA_PRIM_OK) {
-        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    ScopedDevBuf d_quantiles(device_id), d_selection(device_id);
+    if (select) {
+        if (!d_selection.Alloc(sorted_cnt * 2ULL * sizeof(uint32_t))) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    } else {
+        const uint64_t q_bytes = static_cast<uint64_t>(plan.count) * sizeof(TenzzaAggExtSpec);
+        if (!d_quantiles.Alloc(q_bytes)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (tenzza_memcpy_h2d(d_quantiles.ptr, plan.ranks.data(), q_bytes, device_id) !=
+            TENZZA_PRIM_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
-    TenzzaColumnView child_view{};
+    auto select_list = [&](void *values, int32_t *picks) -> int32_t {
+        const auto blocks = static_cast<uint32_t>(std::min<uint64_t>(num_groups, kMaxGridBlocks));
+        const tenzza::agg::selection::Column col{val_col_h.data, val_col_h.indexed_row_ids,
+                                                 src_dtype == TENZZA_DTYPE_F32, plan.descending};
+        TenzzaAggExtSpec previous{};
+        for (uint32_t q : plan.order) {
+            const auto &rank = plan.ranks[q];
+            tenzza::agg::selection::SelectKernel<<<blocks, tenzza::agg::selection::kThreads, 0, nullptr>>>(
+                col, d_sorted_rows.As<uint32_t>(), d_selection.As<uint32_t>(),
+                d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), num_groups,
+                static_cast<uint32_t>(sorted_cnt), is_qcont, rank, previous,
+                d_list_offs.As<uint32_t>(), q, values, single_output, picks, d_abort_flag);
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            previous = rank;
+        }
+        return TENZZA_AGG_OK;
+    };
+
+    auto children = std::make_unique<TenzzaColumnView[]>(1u);
+    auto &child_view = children[0];
     if (is_qcont) {
-        ScopedDevBuf d_child_f64(device_id);
-        uint64_t f64_bytes = 0ULL;
-        if (MulOverflowU64(total_child, sizeof(double), &f64_bytes)) {
+        ScopedDevBuf d_child_values(device_id);
+        uint64_t value_bytes = 0ULL;
+        if (MulOverflowU64(total_child, single_output ? sizeof(float) : sizeof(double), &value_bytes)) {
             return TENZZA_AGG_ERR_OVERFLOW;
         }
         if (total_child > 0ULL) {
-            if (!d_child_f64.Alloc(f64_bytes)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-            EvalQuantileContSlotsKernel<<<GridBlocksFor(total_child), kBlockThreads, 0, nullptr>>>(
-                d_val_col.As<AggColDev>(), d_sorted_rows.As<uint32_t>(),
-                d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), d_list_offs.As<uint32_t>(),
-                d_quantiles.As<double>(), num_groups, total_child, d_child_f64.As<double>(),
-                d_abort_flag);
-            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            if (!d_child_values.Alloc(value_bytes)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+            if (select) {
+                wrc = select_list(d_child_values.ptr, nullptr);
+                if (wrc != TENZZA_AGG_OK) return wrc;
+            } else {
+                EvalQuantileContSlotsKernel<<<GridBlocksFor(total_child), kBlockThreads, 0, nullptr>>>(
+                    d_val_col.As<AggColDev>(), d_sorted_rows.As<uint32_t>(),
+                    d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), d_list_offs.As<uint32_t>(),
+                    d_quantiles.As<TenzzaAggExtSpec>(), num_groups, total_child, d_child_values.ptr, single_output,
+                    d_abort_flag);
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
             wrc = SyncDefaultCooperative();
             if (wrc != TENZZA_AGG_OK) return wrc;
         }
-        child_view.dtype = TENZZA_DTYPE_F64;
+        child_view.dtype = list_child_dtype;
         child_view.storage_kind = TENZZA_STORAGE_FLAT;
         child_view.row_count = total_child;
-        child_view.d_data = d_child_f64.Release();
+        child_view.d_data = d_child_values.Release();
     } else {
         ScopedDevBuf d_pick_rows(device_id);
         if (total_child > 0ULL) {
             if (!d_pick_rows.Alloc(total_child * sizeof(int32_t))) {
                 return TENZZA_AGG_ERR_DEVICE_ALLOC;
             }
-            PickQuantileDiscSlotsKernel<<<GridBlocksFor(total_child), kBlockThreads, 0, nullptr>>>(
-                d_sorted_rows.As<uint32_t>(), d_grp_start.As<uint32_t>(),
-                d_grp_end.As<uint32_t>(), d_list_offs.As<uint32_t>(), d_quantiles.As<double>(),
-                num_groups, total_child, d_pick_rows.As<int32_t>(), d_abort_flag);
-            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            if (select) {
+                wrc = select_list(nullptr, d_pick_rows.As<int32_t>());
+                if (wrc != TENZZA_AGG_OK) return wrc;
+            } else {
+                PickQuantileDiscSlotsKernel<<<GridBlocksFor(total_child), kBlockThreads, 0, nullptr>>>(
+                    d_sorted_rows.As<uint32_t>(), d_grp_start.As<uint32_t>(),
+                    d_grp_end.As<uint32_t>(), d_list_offs.As<uint32_t>(), d_quantiles.As<TenzzaAggExtSpec>(),
+                    num_groups, total_child, d_pick_rows.As<int32_t>(), d_abort_flag);
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
             wrc = SyncDefaultCooperative();
             if (wrc != TENZZA_AGG_OK) return wrc;
         }
@@ -1312,8 +1356,6 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         child_view = disc_child.Release();
     }
 
-    auto *children = new TenzzaColumnView[1]{};
-    children[0] = child_view;
     dst_out->dtype = TENZZA_DTYPE_LIST;
     dst_out->storage_kind = TENZZA_STORAGE_NESTED_LIST;
     dst_out->row_count = num_groups;
@@ -1325,6 +1367,8 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         dst_out->has_nulls = 0u;
     }
     dst_out->nested_num_children = 1u;
-    dst_out->nested_children = children;
+    dst_out->nested_children = children.release();
     return TENZZA_AGG_OK;
+} catch (...) {
+    return TENZZA_AGG_ERR_DEVICE_ALLOC;
 }

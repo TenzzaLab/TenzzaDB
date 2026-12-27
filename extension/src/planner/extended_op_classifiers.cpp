@@ -6,7 +6,7 @@
 // Strict -std=c++11; ZERO executor/ or optimizer/ includes (SC-12); ZERO SC-08 violations.
 
 #include "planner/extended_op_classifiers.hpp"
-#include "../../../engine/common/semantics/quantile_rank.hpp"
+#include "../../../engine/common/semantics/quantile_list.hpp"
 
 #include "abi/column_bridge.hpp"
 #include "abi/m6_longtail_loader.hpp"
@@ -525,7 +525,9 @@ void LowerDiscreteQuantileRank(const Value &value, TenzzaAggExtSpec &spec) {
 }
 
 bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vector<double> &quantiles_out,
-                              bool &desc_out, std::string &fail_reason_out, std::vector<TenzzaAggExtSpec> *ranks) {
+                              bool &desc_out, std::string &fail_reason_out, std::vector<TenzzaAggExtSpec> *ranks,
+                              std::vector<double> *bound_list) {
+    if (bound_list) bound_list->clear();
     if (ranks) ranks->clear();
     quantiles_out.clear(); desc_out = false; fail_reason_out.clear();
     if (agg_expr.return_type.id() != LogicalTypeId::LIST) { fail_reason_out = "multi-quantile requires LIST return type"; return false; }
@@ -561,6 +563,15 @@ bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vec
                 else if (date) ::tenzza::common::quantile::BindDate(rank);
             }
             quantiles_out.push_back(q);
+        }
+        if (bound_list && ranks && !agg_expr.children.empty() && agg_expr.children[0]) {
+            const auto input = agg_expr.children[0]->return_type.id();
+            if ((input == LogicalTypeId::FLOAT || input == LogicalTypeId::DOUBLE) &&
+                std::none_of(quantiles_out.begin(), quantiles_out.end(), [](double q) { return std::isnan(q); }) &&
+                !::tenzza::common::quantile::EncodeList(*ranks, order, *bound_list)) {
+                fail_reason_out = "invalid floating quantile list order or size";
+                return false;
+            }
         }
         desc_out = desc; return true;
     } catch (...) { fail_reason_out = "failed to deserialize multi-quantile bind_info"; return false; }
@@ -625,6 +636,8 @@ ExecNode BuildM4BaseAggregateNode(const ExecNode &node, const std::vector<size_t
 
 bool IsUnsupportedM4QuantileContTypes(const LogicalType &ret_type, const LogicalType &val_type) {
     const LogicalTypeId vid = val_type.id();
+    if (vid == LogicalTypeId::FLOAT && ret_type.id() == LogicalTypeId::LIST &&
+        ListType::GetChildType(ret_type).id() == LogicalTypeId::FLOAT) return false;
     return ret_type.id() != LogicalTypeId::LIST || ListType::GetChildType(ret_type).id() != LogicalTypeId::DOUBLE ||
            vid == LogicalTypeId::DECIMAL || vid == LogicalTypeId::DATE || vid == LogicalTypeId::TIMESTAMP ||
            vid == LogicalTypeId::TIMESTAMP_TZ || vid == LogicalTypeId::TIME || vid == LogicalTypeId::FLOAT;
@@ -887,6 +900,7 @@ bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba) {
     if (CanonicalFuncName(ba) != "quantile_cont" || ba.return_type.id() != LogicalTypeId::LIST ||
         ba.children.empty() || !ba.children[0]) return false;
     const LogicalTypeId cid = ListType::GetChildType(ba.return_type).id(), in_id = ba.children[0]->return_type.id();
+    if (cid == LogicalTypeId::FLOAT && in_id == LogicalTypeId::FLOAT) return false;
     return cid != LogicalTypeId::DOUBLE || in_id == LogicalTypeId::DECIMAL || in_id == LogicalTypeId::DATE ||
            in_id == LogicalTypeId::TIMESTAMP || in_id == LogicalTypeId::TIMESTAMP_SEC ||
            in_id == LogicalTypeId::TIMESTAMP_MS || in_id == LogicalTypeId::TIMESTAMP_NS ||
@@ -1177,9 +1191,13 @@ bool IsRelationalExtAggregate(const BoundAggregateExpression &ba) {
         std::vector<double> qs; bool q_desc = false; std::string ignored;
         std::vector<TenzzaAggExtSpec> ranks;
         if (LowerMultiQuantileParams(ba, qs, q_desc, ignored, &ranks)) {
+            for (double q : qs) if (std::isnan(q)) return true;
+            if (!ba.children.empty() && ba.children[0]) {
+                const auto id = ba.children[0]->return_type.id();
+                if (id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE) return false;
+            }
             if (q_desc) return true;
             for (const auto &rank : ranks) if (::tenzza::common::quantile::IsDecimal(rank)) return true;
-            for (size_t i = 0u; i < qs.size(); ++i) if (std::isnan(qs[i])) return true;
         }
     }
     return l == "mode" && ba.children.size() == 1u && ba.children[0] && ba.children[0]->return_type.id() == LogicalTypeId::INTERVAL;

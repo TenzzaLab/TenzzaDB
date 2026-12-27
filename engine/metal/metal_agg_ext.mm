@@ -7,6 +7,7 @@
 #include "common/semantics/ordered_float.hpp"
 #include "common/semantics/quantile_wide.hpp"
 #include "common/semantics/quantile_date.hpp"
+#include "common/semantics/quantile_selection.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
@@ -951,8 +952,29 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
             continue;
         }
 
+        // Independent scalar quantiles start in original row order.
+        auto orderQuantile = [&](std::vector<uint32_t> &vals) {
+            const bool desc = extSpecs[a].quantile_desc != 0u;
+            if (!isFloatDType(vc.effDType())) {
+                std::sort(vals.begin(), vals.end(), [&](uint32_t r0, uint32_t r1) {
+                    int c = cmpRowsNonNull(vc, r0, r1);
+                    if (desc) c = -c;
+                    return c != 0 ? (c < 0) : (r0 < r1);
+                });
+                return;
+            }
+            auto less = [&](uint32_t r0, uint32_t r1) {
+                double l = 0.0, r = 0.0;
+                vc.readF64(r0, l);
+                vc.readF64(r1, r);
+                return desc ? r < l : l < r;
+            };
+            const bool continuous = op == TENZZA_AGG_OP_QUANTILE_CONT;
+            const auto rank = tenzza::common::quantile::Ranks(uint32_t(vals.size()), continuous, extSpecs[a]);
+            tenzza::common::quantile::SelectHost(vals, 0u, rank, less);
+        };
+
         if (op == TENZZA_AGG_OP_QUANTILE_DISC) {
-            const bool desc = (extSpecs[a].quantile_desc != 0u);
             std::vector<int32_t> winners(size_t(G), -1);
             std::vector<uint32_t> vals;
             for (uint64_t g = 0; g < G; ++g) {
@@ -962,11 +984,7 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                     if (rowActive(r) && vc.isValid(r)) vals.push_back(r);
                 }
                 if (vals.empty()) continue;
-                std::sort(vals.begin(), vals.end(), [&](uint32_t r0, uint32_t r1) {
-                    int c = cmpRowsNonNull(vc, r0, r1);
-                    if (desc) c = -c;
-                    return c != 0 ? (c < 0) : (r0 < r1);
-                });
+                orderQuantile(vals);
                 if (vals.size() >= tenzza::common::quantile::FirstOverflowCount(extSpecs[a])) return TENZZA_AGG_ERR_OVERFLOW;
                 const uint32_t idx = tenzza::common::quantile::Index(uint32_t(vals.size()), extSpecs[a], true);
                 winners[g] = int32_t(vals[idx]);
@@ -1325,7 +1343,6 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
             }
         } else if (op == TENZZA_AGG_OP_QUANTILE_CONT) {
             const double q = extSpecs[a].quantile_q;
-            const bool desc = (extSpecs[a].quantile_desc != 0u);
             std::vector<uint32_t> vals;
             for (uint64_t g = 0; g < G; ++g) {
                 vals.clear();
@@ -1338,11 +1355,7 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                     zeroOutSlot(dst.d_data, dst.dtype, g);
                     continue;
                 }
-                std::sort(vals.begin(), vals.end(), [&](uint32_t r0, uint32_t r1) {
-                    int c = cmpRowsNonNull(vc, r0, r1);
-                    if (desc) c = -c;
-                    return c != 0 ? (c < 0) : (r0 < r1);
-                });
+                orderQuantile(vals);
                 const uint32_t n = uint32_t(vals.size());
                 const double maxPos = double(n - 1u);
                 const double rn = maxPos * q;

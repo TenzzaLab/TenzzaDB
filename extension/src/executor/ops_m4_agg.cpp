@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating quantile list changes are licensed under LicenseRef-MITNAR-1.0.
 // M4 Tier-1 General Aggregate GPU Executor (strict -std=c++11).
 // Implements STRING_AGG / LIST_AGG / ARRAY_AGG (ORDER BY / DISTINCT) and
 // Multi-Point QUANTILE / MODE over the frozen M4 C11 Engine ABI.
 
 #include "executor/ops_m4_general.hpp"
+#include "../../../engine/common/semantics/quantile_list.hpp"
 #include "executor/ops_m4_internal.hpp"
 
 #include "abi/column_bridge.hpp"
@@ -351,7 +353,7 @@ DeviceTable ExecuteM4GeneralAggregateOnInputAtDepth(ExecRuntimeState &state, con
             mspec.d_filter_bits_or_null = filter_ptr; mspec.value_col = &val_view;
             if (espec.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT) {
                 if (IsUnsupportedM4QuantileContTypes(ret_type, val_col.logical_type))
-                    throw NotImplementedException("NATIVE_PLAN_UNAVAILABLE: QUANTILE_CONT list requires DOUBLE output child type");
+                    throw NotImplementedException("NATIVE_PLAN_UNAVAILABLE: unsupported QUANTILE_CONT list child type");
                 mspec.mode_kind = static_cast<int32_t>(TENZZA_MQM_QUANTILE_CONT_LIST);
                 mspec.num_quantiles = static_cast<uint32_t>(espec.multi_quantiles.size());
                 mspec.h_quantiles_or_null = espec.multi_quantiles.empty() ? nullptr : espec.multi_quantiles.data();
@@ -372,6 +374,8 @@ DeviceTable ExecuteM4GeneralAggregateOnInputAtDepth(ExecRuntimeState &state, con
                 mspec.mode_kind = static_cast<int32_t>(TENZZA_MQM_MODE);
             }
             TenzzaColumnView raw_out{};
+            if (mspec.mode_kind != TENZZA_MQM_MODE && (val_view.dtype == TENZZA_DTYPE_F32 || val_view.dtype == TENZZA_DTYPE_F64))
+                mspec.mode_kind = ::tenzza::common::quantile::BoundListKind(mspec.mode_kind, espec.multi_quantile_desc);
             DispatchAggMultiQuantileMode(mspec, raw_out, state.device_id);
             DeviceColumn adopted = AdoptNativeNestedColumn(raw_out, ret_type, state.device_id, api.agg_free_nested_output);
             if (!m4_detail::IsNativeNestedOrArrayType(ret_type)) {

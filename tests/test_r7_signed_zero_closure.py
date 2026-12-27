@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Floating quantile selection tests are licensed under LicenseRef-MITNAR-1.0.
 """R7 bit-exact signed-zero (-0.0 vs +0.0) closure regression suite.
 
 Verifies GPU vs live DuckDB 1.3.0 CPU (`config={"threads": "2"}`) in BOTH
@@ -1440,3 +1441,99 @@ def test_r8_rank4_groupby_distinct_float_key_first_seen_parity(
     lg = expected["groupby_large_20k_int_f64_f32"]
     assert math.copysign(1.0, lg[0][1]) > 0.0 and math.copysign(1.0, lg[0][2]) > 0.0
     assert math.copysign(1.0, lg[1][1]) < 0.0 and math.copysign(1.0, lg[1][2]) < 0.0
+
+
+def test_float_quantile_selection_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A list advances one partitioned suffix, independent scalars start afresh."""
+    path = tmp_path / "float_selection.duckdb"
+    with duckdb.connect(str(path)) as db:
+        db.execute("PRAGMA force_compression=uncompressed")
+        db.execute(
+            """
+            CREATE TABLE mixed AS
+            SELECT i::INTEGER i,
+                   CASE WHEN i = 100 THEN 1.0::DOUBLE
+                        WHEN i % 2 = 0 THEN '-0.0'::DOUBLE ELSE 0::DOUBLE END d
+            FROM range(101) t(i)
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE varied AS
+            SELECT i, g, d, d::FLOAT f FROM (
+                SELECT i::INTEGER i, (i % 5)::INTEGER g,
+                       CASE WHEN g = 4 OR i % 17 = 0 THEN NULL
+                            WHEN g = 3 AND i % 23 = 0 THEN 'NaN'::DOUBLE
+                            WHEN i % 11 = 0 THEN -2.0::DOUBLE
+                            WHEN i % 7 = 0 THEN 5.0::DOUBLE
+                            WHEN i % 3 = 0 THEN '-0.0'::DOUBLE ELSE 0::DOUBLE END d
+                FROM range(4097) t(i)
+            )
+            """
+        )
+        db.execute("CREATE TABLE nan_tail(d DOUBLE)")
+        db.execute("INSERT INTO nan_tail VALUES (2), ('NaN'), (1)")
+        db.execute("CHECKPOINT")
+    queries = [
+        (
+            "nan_tail",
+            """
+            SELECT QUANTILE_DISC(d, 0.0), MEDIAN(d), QUANTILE_DISC(d, 1.0),
+                   QUANTILE_DISC(d, [0.0,0.5,1.0]), QUANTILE_CONT(d, [0.0,0.5,1.0])
+            FROM nan_tail
+            """,
+        ),
+        (
+            "scalar_and_list",
+            """
+            SELECT COUNT(*) FILTER (WHERE SIGNBIT(d)),
+                   QUANTILE_DISC(d, 0), QUANTILE_DISC(d, 0.5), MEDIAN(d),
+                   QUANTILE_DISC(d, [0.0,0.25,0.5,0.75,1.0]),
+                   QUANTILE_CONT(d, [0.75,0.0,0.125,0.5,0.75])
+            FROM mixed
+            """,
+        ),
+        (
+            "multi_batch",
+            """
+            SELECT QUANTILE_DISC(d, [0.05,0.10,0.15,0.20,0.25,0.30,0.35,0.40,0.45,
+                                     0.50,0.55,0.60,0.65,0.70,0.75,0.80,0.85]),
+                   QUANTILE_DISC(d, [0.50000000000000000000,0.49999999999999999999]) FILTER (WHERE i < 9),
+                   QUANTILE_DISC(d, [0.5,0.5]) FILTER (WHERE i < 9),
+                   QUANTILE_CONT(d::FLOAT, [-0.85,-0.80,-0.75,-0.70,-0.65,-0.60,-0.55,
+                                            -0.50,-0.45,-0.40,-0.35,-0.30,-0.25,-0.20,-0.15,-0.10,-0.05])
+            FROM mixed
+            """,
+        ),
+        (
+            "sorted_float",
+            """
+            SELECT QUANTILE_CONT(f, [-0.75,-0.25,-0.5]),
+                   QUANTILE_DISC(d, [-0.55,-0.25,-0.5,0.0])
+            FROM varied WHERE d <> 0 AND g < 3
+            """,
+        ),
+        (
+            "grouped_scalar",
+            """
+            SELECT g, MEDIAN(d), QUANTILE_DISC(f, 0.45), QUANTILE_DISC(d, -0.5),
+                   QUANTILE_CONT(d, 0.125) FILTER (WHERE i % 2 = 0),
+                   QUANTILE_CONT(f, -0.625) FILTER (WHERE i % 3 <> 1)
+            FROM varied GROUP BY g ORDER BY g
+            """,
+        ),
+        (
+            "grouped_list",
+            """
+            SELECT g, QUANTILE_DISC(d, [0.5,0.0,0.25,0.5]) FILTER (WHERE i % 2 = 0),
+                   QUANTILE_CONT(d, [0.375,0.125,0.75,0.5]),
+                   QUANTILE_CONT(f, [0.75,0.25,0.5]),
+                   QUANTILE_DISC(f, [-0.55,-0.25,-0.5,0.0])
+            FROM varied GROUP BY g ORDER BY g
+            """,
+        ),
+    ]
+    rows = _run_parity_matrix(path, queries, monkeypatch)
+    assert rows["scalar_and_list"][0][0] == 50
+    assert rows["grouped_scalar"][-1] == (4, None, None, None, None, None)
+    assert rows["grouped_list"][-1] == (4, None, None, None, None)

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Exact DuckDB 1.3.0 signed-zero-preserving scalar QUANTILE_DISC / QUANTILE_CONT / MEDIAN
-// for F32 and F64 columns. Sorts by (gid ASC, canonical_float_key ASC/DESC, row_id ASC)
-// where -0.0 == +0.0, then reads original float/double values at sorted row_ids for exact
-// selection and interpolation. 100% NVIDIA CUDA + AMD ROCm HIP portable.
+// for F32 and F64 columns. Inputs with observable ties use order selection
+// from the original rows. Ordinary columns retain the shared radix sort.
 #pragma once
+
+#include "ops/agg/quantile_selection.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -25,6 +26,22 @@ __device__ __forceinline__ void WriteFloatQuantileContVal(
     const double result = lo_i == hi_i ? v_lo :
         tenzza::common::quantile::InterpolateFloating(v_lo, v_hi, frac, dst_dtype == TENZZA_DTYPE_F32);
     WriteF64Dst(dst_data, dst_dtype, g, result);
+}
+
+__global__ void PackSelectionRowsKernel(const uint32_t *gids, const uint32_t *rows,
+                                          uint32_t n, uint64_t *packed) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        packed[i] = (static_cast<uint64_t>(gids[i]) << 32u) | rows[i];
+}
+
+__global__ void UnpackSelectionRowsKernel(const uint64_t *packed, uint32_t n, uint32_t *gids,
+                                          uint32_t *rows) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        if (gids) gids[i] = static_cast<uint32_t>(packed[i] >> 32u);
+        rows[i] = static_cast<uint32_t>(packed[i]);
+    }
 }
 
 __global__ void ExtPackF32CanonRowKernel(GaggDeviceCol val_col, const uint32_t *d_rows,
@@ -84,18 +101,11 @@ __global__ void ExtFinalizeQuantileFloatKernel(GaggDeviceCol val_col,
                 WriteF64Dst(dst_data, dst_dtype, g, v);
                 vf = 1u;
             } else {
-                uint32_t lo_i = 0u;
-                uint32_t hi_i = 0u;
-                double frac = 0.0;
-                // Sorted rows are already ordered in ASC/DESC direction with ascending row_id ties.
-                ComputeQuantileContBounds(n, spec.quantile_q, 0u, lo_i, hi_i, frac);
-                const double v_lo =
-                    LoadFloatColPreserveZero(val_col, d_sorted_rows[start + lo_i]);
-                const double v_hi =
-                    (lo_i == hi_i)
-                        ? v_lo
-                        : LoadFloatColPreserveZero(val_col, d_sorted_rows[start + hi_i]);
-                WriteFloatQuantileContVal(dst_data, dst_dtype, g, v_lo, v_hi, lo_i, hi_i, frac);
+                const auto rank = tenzza::common::quantile::Ranks(n, true, spec);
+                const double lo = LoadFloatColPreserveZero(val_col, d_sorted_rows[start + rank.lo]);
+                const double hi = rank.lo == rank.hi ? lo :
+                    LoadFloatColPreserveZero(val_col, d_sorted_rows[start + rank.hi]);
+                WriteFloatQuantileContVal(dst_data, dst_dtype, g, lo, hi, rank.lo, rank.hi, rank.fraction);
                 vf = 1u;
             }
         }
@@ -119,14 +129,14 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
     DeviceBuf d_sorted_gids, d_sorted_rows, d_grp_start, d_grp_end, d_any_nulls;
     StreamSyncGuard sync_guard;
 
-    if (!d_cnt_dev.Alloc(sizeof(uint32_t), &tracker) ||
+    if (!d_cnt_dev.Alloc(2u * sizeof(uint32_t), &tracker) ||
         !d_in_gids.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker) ||
         !d_in_rows.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
     sync_guard.Arm(stream);
 
-    if (HipFail(hipMemsetAsync(d_cnt_dev.ptr, 0, sizeof(uint32_t), stream))) {
+    if (HipFail(hipMemsetAsync(d_cnt_dev.ptr, 0, 2u * sizeof(uint32_t), stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     const uint32_t rgrid =
@@ -134,17 +144,20 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
     ExtCompactValidRowsIdKernel<<<rgrid, kBlockThreads, 0, stream>>>(
         ad.val_col, aggs.global_filter, ad.has_filter ? ad.filter_bits : nullptr,
         d_row_gids_or_null, num_rows, d_in_gids.As<uint32_t>(), d_in_rows.As<uint32_t>(),
-        d_cnt_dev.As<uint32_t>());
+        d_cnt_dev.As<uint32_t>(), d_cnt_dev.As<uint32_t>() + 1u);
     uint32_t vcnt = 0u;
     if (HipFail(hipGetLastError()) ||
-        HipFail(hipMemcpyAsync(h_meta, d_cnt_dev.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+        HipFail(hipMemcpyAsync(h_meta, d_cnt_dev.ptr, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream)) ||
         !SyncExtStream(stream)) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
+    uint32_t flags = 0;
+    std::memcpy(&flags, h_meta + sizeof(uint32_t), sizeof(flags));
+    const bool select = tenzza::common::quantile::NeedsSelection(flags);
     d_cnt_dev.Reset();
-    d_in_gids.Reset();
+    if (!select) d_in_gids.Reset();
 
     if (vcnt == 0u) {
         sync_guard.Disarm();
@@ -163,7 +176,7 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
     const unsigned int gid_end_bit = static_cast<unsigned int>(QuantileBitsForCount(out_groups));
 
     size_t t_gid = 0u;
-    if (out_groups > 1ULL) {
+    if (!select && out_groups > 1ULL) {
         if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
                 nullptr, t_gid, static_cast<const uint32_t *>(nullptr),
                 static_cast<uint32_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
@@ -172,7 +185,32 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
         }
     }
 
-    if (ad.val_col.dtype == TENZZA_DTYPE_F32) {
+    if (select) {
+        // Restore original within-group order after atomic compaction. The
+        // first radix buffer subsequently provides all partition scratch.
+        if (!d_k64_a.Alloc(vn * sizeof(uint64_t), &tracker) ||
+            !d_k64_b.Alloc(vn * sizeof(uint64_t), &tracker) ||
+            !d_sorted_rows.Alloc(vn * sizeof(uint32_t), &tracker) ||
+            (out_groups > 1ULL && !d_sorted_gids.Alloc(vn * sizeof(uint32_t), &tracker)))
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        int selector = 0;
+        size_t bytes = 0;
+        const unsigned bits = out_groups > 1ULL ? 32u + gid_end_bit : QuantileBitsForCount(num_rows);
+        auto sort = [&](void *temp) {
+            return tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer(
+                temp, bytes, d_k64_a.As<uint64_t>(), d_k64_b.As<uint64_t>(), selector,
+                vn, false, 0u, bits, stream);
+        };
+        if (HipFail(sort(nullptr))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        if (!d_tmp.Alloc(std::max(kScratchAlign, bytes), &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        PackSelectionRowsKernel<<<vgrid, kBlockThreads, 0, stream>>>(
+            d_in_gids.As<uint32_t>(), d_in_rows.As<uint32_t>(), vcnt, d_k64_a.As<uint64_t>());
+        if (HipFail(hipGetLastError()) || HipFail(sort(d_tmp.ptr))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        UnpackSelectionRowsKernel<<<vgrid, kBlockThreads, 0, stream>>>(
+            selector ? d_k64_b.As<uint64_t>() : d_k64_a.As<uint64_t>(), vcnt,
+            d_sorted_gids.As<uint32_t>(), d_sorted_rows.As<uint32_t>());
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    } else if (ad.val_col.dtype == TENZZA_DTYPE_F32) {
         size_t t_keys = 0u;
         if (HipFail(tenzza::runtime::prim::RadixSortKeys(
                 nullptr, t_keys, static_cast<const uint64_t *>(nullptr),
@@ -299,8 +337,25 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
         const auto &es = ext_specs[orig];
         TenzzaColumnView &dst = destinations[orig];
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
+        uint32_t *rows = d_sorted_rows.As<uint32_t>();
+        if (select) {
+            if (qi + 1u < q_count) {
+                if (HipFail(hipMemcpyAsync(d_in_rows.ptr, rows, vn * sizeof(uint32_t),
+                                           hipMemcpyDeviceToDevice, stream)))
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                rows = d_in_rows.As<uint32_t>();
+            }
+            const auto blocks = static_cast<uint32_t>(std::min<uint64_t>(out_groups, kMaxGridBlocks));
+            const selection::Column col{ad.val_col.data, nullptr, ad.val_col.dtype == TENZZA_DTYPE_F32,
+                                        desc != 0u};
+            selection::SelectKernel<<<blocks, selection::kThreads, 0, stream>>>(
+                col, rows, d_k64_a.As<uint32_t>(), d_gs, d_ge, out_groups, vcnt, is_cont != 0u,
+                es, TenzzaAggExtSpec{}, nullptr, 0u, nullptr, false, nullptr,
+                tenzza::runtime::GetActiveThreadCancelFlag());
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
         ExtFinalizeQuantileFloatKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-            ad.val_col, d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups, is_cont,
+            ad.val_col, rows, d_gs, d_ge, vcnt, out_groups, is_cont,
             es, dst.d_data, dst.dtype, dst.d_valid_bits,
             d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;

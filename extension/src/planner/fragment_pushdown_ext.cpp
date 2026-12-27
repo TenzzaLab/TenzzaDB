@@ -1055,7 +1055,8 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             std::vector<double> qs;
             bool q_desc = false;
             std::vector<TenzzaAggExtSpec> ranks;
-            if (!LowerMultiQuantileParams(agg_expr, qs, q_desc, out_item.fail_reason, &ranks)) {
+            std::vector<double> bound_list;
+            if (!LowerMultiQuantileParams(agg_expr, qs, q_desc, out_item.fail_reason, &ranks, &bound_list)) {
                 return false;
             }
             bool has_null_q = false;
@@ -1073,6 +1074,12 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.is_m4_general_agg = (!q_desc && !has_null_q);
             for (const auto &rank : ranks) if (rank._pad[0]) out_item.is_m4_general_agg = false;
             out_item.is_quantile = true;
+            // A floating list must keep its full selection order across all
+            // points, even when it exceeds the scalar aggregate batch width.
+            if (!bound_list.empty()) {
+                out_item.is_m4_general_agg = true;
+                qs.swap(bound_list);
+            }
             out_item.multi_quantiles = std::move(qs);
             out_item.multi_quantile_desc = q_desc;
             out_item.supported = true;

@@ -5,7 +5,8 @@
 //     tenzza_prim_nested_encode_sort_key, tenzza_prim_hash_nested_column
 //   - Tier-1 extended aggregates: tenzza_agg_free_nested_output, tenzza_agg_string_list_eval,
 //     tenzza_agg_multi_quantile_mode_eval
-#include "common/semantics/quantile_rank.hpp"
+#include "common/semantics/quantile_selection.hpp"
+#include "common/semantics/quantile_list.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
@@ -442,6 +443,8 @@ int32_t gatherNestedRec(const TenzzaColumnView &src, const int32_t *rowIds, uint
                 if (m8::hasPendingWork() && !m8::flush()) {
                     tenzza_device_free(dp, 0);
                     if (vbits) tenzza_device_free(vbits, 0);
+                    dst.d_data = nullptr;
+                    dst.d_valid_bits = nullptr;
                     return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
                 }
                 if (!dst.has_nulls && vbits) {
@@ -635,15 +638,14 @@ int32_t emitEmptyList(const TenzzaColumnView &elemProto, uint64_t numGroups, Ten
         dst->d_valid_bits = vb;
         dst->has_nulls = 1u;
     }
-    auto *children = new TenzzaColumnView[1]{};
+    auto children = std::make_unique<TenzzaColumnView[]>(1u);
     int32_t crc = gatherNestedRec(elemProto, nullptr, 0ull, 0u, children[0], 0u);
     if (crc != TENZZA_PRIM_OK) {
-        delete[] children;
         tenzza_prim_free_nested_column(dst, 0);
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
     dst->nested_num_children = 1u;
-    dst->nested_children = children;
+    dst->nested_children = children.release();
     return TENZZA_AGG_OK;
 }
 
@@ -1067,16 +1069,9 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         return TENZZA_AGG_ERR_INVALID_ARG;
     }
     const bool isMode = (spec->mode_kind == TENZZA_MQM_MODE);
-    const bool isQCont = (spec->mode_kind == TENZZA_MQM_QUANTILE_CONT_LIST);
-    const bool isQDisc = (spec->mode_kind == TENZZA_MQM_QUANTILE_DISC_LIST);
-    if (!isMode && !isQCont && !isQDisc) return TENZZA_AGG_ERR_INVALID_ARG;
-    if (!isMode) {
-        if (spec->num_quantiles == 0u || !spec->h_quantiles_or_null) return TENZZA_AGG_ERR_INVALID_ARG;
-        for (uint32_t q = 0u; q < spec->num_quantiles; ++q) {
-            double p = spec->h_quantiles_or_null[q];
-            if (std::isnan(p) || p < 0.0 || p > 1.0) return TENZZA_AGG_ERR_INVALID_ARG;
-        }
-    }
+    tenzza::common::quantile::ListPlan plan;
+    if (!isMode && !plan.Decode(*spec)) return TENZZA_AGG_ERR_INVALID_ARG;
+    const bool isQCont = plan.continuous;
     if (m8::hasPendingWork() && !m8::flush()) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
     ResolvedScalar vc;
@@ -1092,7 +1087,7 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
             return grc == TENZZA_PRIM_OK ? TENZZA_AGG_OK : TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
         TenzzaColumnView proto{};
-        proto.dtype = isQCont ? TENZZA_DTYPE_F64 : spec->value_col->dtype;
+        proto.dtype = plan.child;
         proto.storage_kind = TENZZA_STORAGE_FLAT;
         return emitEmptyList(proto, G, dstOut);
     }
@@ -1138,15 +1133,24 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     }
 
     // Multi-point QUANTILE_CONT_LIST or QUANTILE_DISC_LIST -> NESTED_LIST
-    const uint32_t Q = spec->num_quantiles;
-    auto *offs = static_cast<uint32_t *>(devAlloc((size_t(G) + 1u) * 4u));
-    const size_t mw = (size_t(G) + 63u) / 64u;
-    auto *vb = static_cast<uint64_t *>(devAlloc(mw * 8u));
-    if (!offs || !vb) {
-        if (offs) tenzza_device_free(offs, 0);
-        if (vb) tenzza_device_free(vb, 0);
-        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    const uint32_t Q = plan.count;
+    uint64_t required = 0;
+    for (const auto &rows : grpRows) {
+        if (rows.empty()) continue;
+        if (rows.size() >= plan.overflow || required > UINT32_MAX - Q)
+            return TENZZA_AGG_ERR_OVERFLOW;
+        required += Q;
     }
+    auto children = std::make_unique<TenzzaColumnView[]>(1u);
+    auto &child = children[0];
+    const auto freeDevice = [](void *ptr) { tenzza_device_free(ptr, 0); };
+    using Buffer = std::unique_ptr<void, decltype(freeDevice)>;
+    Buffer offsets(devAlloc((size_t(G) + 1u) * 4u), freeDevice);
+    const size_t mw = (size_t(G) + 63u) / 64u;
+    Buffer validity(devAlloc(mw * 8u), freeDevice);
+    if (!offsets || !validity) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    auto *offs = static_cast<uint32_t *>(offsets.get());
+    auto *vb = static_cast<uint64_t *>(validity.get());
     std::memset(vb, 0, mw * 8u);
     bool anyNull = false;
     uint64_t totalChild = 0ull;
@@ -1161,84 +1165,75 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     }
     offs[G] = uint32_t(totalChild);
 
-    TenzzaColumnView child{};
-    if (isQCont) {
-        double *outF64 = totalChild ? static_cast<double *>(devAlloc(size_t(totalChild) * 8u)) : nullptr;
-        if (totalChild && !outF64) {
-            tenzza_device_free(offs, 0); tenzza_device_free(vb, 0);
-            return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        }
-        size_t pos = 0u;
-        for (uint64_t g = 0; g < G; ++g) {
-            auto &rows = grpRows[g];
-            if (rows.empty()) continue;
+    const bool floating = vc.view.dtype == TENZZA_DTYPE_F32 || vc.view.dtype == TENZZA_DTYPE_F64;
+    auto selectList = [&](std::vector<uint32_t> &rows, auto emit) {
+        if (!floating) {
             std::sort(rows.begin(), rows.end(), [&](uint32_t r0, uint32_t r1) {
                 int c = cmpScalarNonNull(vc, r0, r1);
                 return c != 0 ? (c < 0) : (r0 < r1);
             });
-            const uint32_t n = uint32_t(rows.size());
-            const double maxPos = double(n - 1u);
-            for (uint32_t q = 0u; q < Q; ++q) {
-                const double p = spec->h_quantiles_or_null[q];
-                const double rn = maxPos * p;
-                const double frnD = std::floor(rn), crnD = std::ceil(rn);
-                const uint32_t loOff = (frnD <= 0.0) ? 0u : ((frnD >= maxPos) ? (n - 1u) : uint32_t(frnD));
-                const uint32_t hiOff = (crnD <= 0.0) ? 0u : ((crnD >= maxPos) ? (n - 1u) : uint32_t(crnD));
-                const double frac = rn - double(loOff);
-                double loV = 0.0, hiV = 0.0;
-                vc.readF64(rows[loOff], loV);
-                loV = (vc.view.dtype == TENZZA_DTYPE_F32)
-                          ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(loV)))
-                          : tenzza::common::semantics::CanonicalizeNaNF64(loV);
-                if (loOff == hiOff || frac <= 0.0) {
-                    outF64[pos++] = loV;
-                } else {
-                    vc.readF64(rows[hiOff], hiV);
-                    hiV = (vc.view.dtype == TENZZA_DTYPE_F32)
-                              ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(hiV)))
-                              : tenzza::common::semantics::CanonicalizeNaNF64(hiV);
-                    outF64[pos++] = tenzza::common::quantile::InterpolateFloating(
-                        loV, hiV, frac, vc.view.dtype == TENZZA_DTYPE_F32);
-                }
-            }
         }
-        child.dtype = TENZZA_DTYPE_F64;
+        uint32_t begin = 0u;
+        for (const uint32_t q : plan.order) {
+            const auto rank = tenzza::common::quantile::Ranks(uint32_t(rows.size()), isQCont, plan.ranks[q]);
+            if (floating) {
+                tenzza::common::quantile::SelectHost(rows, begin <= rank.lo ? begin : 0u, rank, [&](uint32_t r0, uint32_t r1) {
+                    double l = 0.0, r = 0.0;
+                    vc.readF64(r0, l);
+                    vc.readF64(r1, r);
+                    return plan.descending ? r < l : l < r;
+                });
+            }
+            emit(q, rank);
+            begin = rank.lo;
+        }
+    };
+
+    if (isQCont) {
+        const bool single = plan.child == TENZZA_DTYPE_F32;
+        Buffer values(totalChild ? devAlloc(size_t(totalChild) * (single ? 4u : 8u)) : nullptr, freeDevice);
+        if (totalChild && !values) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        for (uint64_t g = 0; g < G; ++g) {
+            auto &rows = grpRows[g];
+            if (rows.empty()) continue;
+            selectList(rows, [&](uint32_t q, tenzza::common::quantile::SelectionRanks rank) {
+                double lo = 0.0, hi = 0.0;
+                vc.readF64(rows[rank.lo], lo);
+                vc.readF64(rows[rank.hi], hi);
+                const auto result = tenzza::common::quantile::InterpolateFloating(
+                    lo, hi, rank.fraction, vc.view.dtype == TENZZA_DTYPE_F32);
+                if (single) static_cast<float *>(values.get())[offs[g] + q] = float(result);
+                else static_cast<double *>(values.get())[offs[g] + q] = tenzza::common::semantics::CanonicalizeNaNF64(result);
+            });
+        }
+        child.dtype = plan.child;
         child.storage_kind = TENZZA_STORAGE_FLAT;
         child.row_count = totalChild;
-        child.d_data = outF64;
+        child.d_data = values.release();
     } else {
-        std::vector<int32_t> pickRows;
-        pickRows.reserve(size_t(totalChild));
+        std::vector<int32_t> pickRows(static_cast<size_t>(totalChild));
         for (uint64_t g = 0; g < G; ++g) {
             auto &rows = grpRows[g];
             if (rows.empty()) continue;
-            std::sort(rows.begin(), rows.end(), [&](uint32_t r0, uint32_t r1) {
-                int c = cmpScalarNonNull(vc, r0, r1);
-                return c != 0 ? (c < 0) : (r0 < r1);
+            selectList(rows, [&](uint32_t q, tenzza::common::quantile::SelectionRanks rank) {
+                pickRows[offs[g] + q] = int32_t(rows[rank.lo]);
             });
-            const uint32_t n = uint32_t(rows.size());
-            for (uint32_t q = 0u; q < Q; ++q) {
-                pickRows.push_back(int32_t(rows[tenzza::common::quantile::FloatingIndex(n, spec->h_quantiles_or_null[q])]));
-            }
         }
         int32_t grc = gatherNestedRec(*spec->value_col, pickRows.empty() ? nullptr : pickRows.data(),
                                       totalChild, 0u, child, 0u);
-        if (grc != TENZZA_PRIM_OK) {
-            tenzza_device_free(offs, 0); tenzza_device_free(vb, 0);
-            return TENZZA_AGG_ERR_DEVICE_ALLOC;
-        }
+        if (grc != TENZZA_PRIM_OK) return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
 
-    auto *children = new TenzzaColumnView[1]{};
-    children[0] = child;
     dstOut->dtype = TENZZA_DTYPE_LIST;
     dstOut->storage_kind = TENZZA_STORAGE_NESTED_LIST;
     dstOut->row_count = G;
-    dstOut->d_offs = offs;
-    if (anyNull) { dstOut->d_valid_bits = vb; dstOut->has_nulls = 1u; }
-    else { tenzza_device_free(vb, 0); dstOut->has_nulls = 0u; }
+    dstOut->d_offs = static_cast<uint32_t *>(offsets.release());
+    if (anyNull) {
+        dstOut->d_valid_bits = static_cast<uint64_t *>(validity.release());
+        dstOut->has_nulls = 1u;
+    }
     dstOut->nested_num_children = 1u;
-    dstOut->nested_children = children;
+    dstOut->nested_children = children.release();
     return TENZZA_AGG_OK;
 } catch (...) {
     if (dstOut) tenzza_prim_free_nested_column(dstOut, dev);

@@ -8,6 +8,7 @@
 
 #include "common/semantics/quantile_date.hpp"
 #include "common/semantics/quantile_wide.hpp"
+#include "common/semantics/quantile_selection.hpp"
 
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/grouped_agg_bivariate.hpp"
@@ -341,7 +342,8 @@ __global__ void ExtCompactValidRowsIdKernel(GaggDeviceCol val_col, const uint64_
                                             const uint64_t *agg_filter,
                                             const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                             uint32_t *d_out_gids, uint32_t *d_out_rows,
-                                            uint32_t *d_cnt) {
+                                            uint32_t *d_cnt, uint32_t *d_selection = nullptr) {
+    uint32_t flags = 0u;
     __shared__ uint32_t s_scan[kBlockThreads];
     __shared__ uint32_t s_base;
     const uint32_t tid = threadIdx.x;
@@ -381,8 +383,19 @@ __global__ void ExtCompactValidRowsIdKernel(GaggDeviceCol val_col, const uint64_
             const uint32_t pos = s_base + (s_scan[tid] - 1u);
             d_out_gids[pos] = gid;
             d_out_rows[pos] = static_cast<uint32_t>(r);
+            if (d_selection)
+                flags |= tenzza::common::quantile::SelectionFlags(LoadNumericAsDoubleFixed(val_col, r));
         }
         __syncthreads();
+    }
+    if (d_selection) {
+        s_scan[tid] = flags;
+        __syncthreads();
+        for (uint32_t step = kBlockThreads / 2u; step; step >>= 1u) {
+            if (tid < step) s_scan[tid] |= s_scan[tid + step];
+            __syncthreads();
+        }
+        if (!tid && s_scan[0]) atomicOr(d_selection, s_scan[0]);
     }
 }
 

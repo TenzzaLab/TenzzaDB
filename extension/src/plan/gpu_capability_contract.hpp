@@ -1634,7 +1634,8 @@ void LowerDiscreteQuantileRank(const Value &value, TenzzaAggExtSpec &spec);
 bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr,
                               std::vector<double> &quantiles_out, bool &desc_out,
                               std::string &fail_reason_out,
-                              std::vector<TenzzaAggExtSpec> *ranks = nullptr);
+                              std::vector<TenzzaAggExtSpec> *ranks = nullptr,
+                              std::vector<double> *bound_list = nullptr);
 
 bool TryExtractStringAggSeparator(const BoundAggregateExpression &agg_expr,
                                   std::string &sep_out, bool &sep_is_null_out);
