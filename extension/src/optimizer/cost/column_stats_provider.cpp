@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The floating-point metadata changes are licensed under LicenseRef-MITNAR-1.0.
 // O(1) Plan-Time Column Statistics Provider, Epoch-Invalidated Bounded LRU
 // RuntimeStatsCache, and O(N) bottom-up cardinality/NDV/VRAM propagation.
 // Strict -std=c++11; ZERO executor/ includes; ZERO cold disk I/O at plan time.
@@ -10,6 +11,7 @@
 #include "storage/local_file_metadata_cache.hpp"
 #include "storage/parquet_skip_index.hpp"
 #include "storage/table_cache_invalidation.hpp"
+#include "storage/tzdb_float_bounds.hpp"
 #include "storage/tzdb_skip_index.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -433,7 +435,9 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
     size_t rle_rgs = 0u;
     bool all_rgs_dict = scan_all_rgs;
     bool all_rgs_rle = scan_all_rgs;
-    bool all_rgs_exact_int_mm = scan_all_rgs && (sc.logical_type != TZDB_TYPE_VARCHAR);
+    const bool floating = IsTzdbFixedFloating(sc.logical_type);
+    bool complete_float_bounds = scan_all_rgs;
+    bool all_rgs_exact_int_mm = scan_all_rgs && !floating && (sc.logical_type != TZDB_TYPE_VARCHAR);
     bool all_rgs_have_ndv = scan_all_rgs;
     bool all_ascii = (sc.logical_type == TZDB_TYPE_VARCHAR);
 
@@ -496,16 +500,18 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
                 all_ascii = false;
             }
             varchar_uncomp_bytes += cd.uncompressed_bytes;
-        } else if (zm.has_min_max != 0u) {
-            if (zm.is_floating != 0u) {
-                all_rgs_exact_int_mm = false;
-                if (std::isfinite(zm.min_f64) && std::isfinite(zm.max_f64)) {
-                    mm_float = true;
-                    min_f = have_mm ? std::min(min_f, zm.min_f64) : zm.min_f64;
-                    max_f = have_mm ? std::max(max_f, zm.max_f64) : zm.max_f64;
-                    have_mm = true;
-                }
-            } else if (zm.is_unsigned != 0u) {
+        } else if (floating) {
+            if (cd.row_count <= zm.null_count) continue;
+            if (!TzdbFloatBoundsAreComplete(cd)) {
+                complete_float_bounds = false;
+                continue;
+            }
+            mm_float = true;
+            min_f = have_mm ? std::min(min_f, zm.min_f64) : zm.min_f64;
+            max_f = have_mm ? std::max(max_f, zm.max_f64) : zm.max_f64;
+            have_mm = true;
+        } else if (zm.has_min_max != 0u && !zm.is_floating) {
+            if (zm.is_unsigned != 0u) {
                 mm_unsigned = true;
                 uint64_t lo = 0ULL;
                 uint64_t hi = 0ULL;
@@ -540,7 +546,7 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
         out.exact_storage_dict_size = sum_dict_entries;
     }
 
-    if (have_mm) {
+    if (have_mm && (!floating || complete_float_bounds)) {
         out.has_min_max = true;
         out.is_floating_min_max = mm_float;
         out.is_unsigned_min_max = mm_unsigned;

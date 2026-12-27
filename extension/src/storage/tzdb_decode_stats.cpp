@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+// The floating-point metadata changes are licensed under LicenseRef-MITNAR-1.0.
 // Public `.tzdb` type/codec helpers, CPU chunk decoders, vector writers, and column statistics.
 // Strict -std=c++11; zero patches to third_party/duckdb.
+#include "storage/tzdb_float_bounds.hpp"
 #include "storage/tzdb_store_internal.hpp"
 
 namespace duckdb {
@@ -1232,8 +1234,7 @@ unique_ptr<BaseStatistics> BuildTzdbColumnStatistics(const TzdbTableHandle &hand
                     sum.all_valid_rgs_have_minmax = false;
                 }
             } else if (is_floating) {
-                if (zm.has_min_max && zm.is_floating &&
-                    std::isfinite(zm.min_f64) && std::isfinite(zm.max_f64)) {
+                if (TzdbFloatBoundsAreComplete(cd)) {
                     if (zm.min_f64 < sum.min_f64) sum.min_f64 = zm.min_f64;
                     if (zm.max_f64 > sum.max_f64) sum.max_f64 = zm.max_f64;
                 } else {
