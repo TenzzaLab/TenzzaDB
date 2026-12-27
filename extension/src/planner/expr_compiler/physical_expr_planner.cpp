@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic single-pass O(N) planner pre-compiler for `PhysicalExprPlan`.
 // Strict -std=c++11; ZERO includes of executor/ or optimizer/; ZERO regex compilation;
@@ -889,7 +890,9 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         bool is_list_fusion = false;
         if (IsNestedListStructMapFunc(fn, cname, is_list_fusion)) {
             node->kind = ExprOpDispatchKind::NestedListStructMap;
-            if (is_list_fusion) {
+            if (plan::detail::IsNativeStructConstructor(fn, cname)) {
+                node->flags |= expr_plan_flags::kStructConstructor;
+            } else if (is_list_fusion) {
                 node->flags |= expr_plan_flags::kListVarcharFusion;
             }
             return node;

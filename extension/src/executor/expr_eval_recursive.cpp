@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic flat table-driven (`kExprOpTable[node.kind]`) GPU expression
 // evaluator over pre-compiled `PhysicalExprPlan` / `CompiledExprNode` trees.
@@ -1649,6 +1650,29 @@ DeviceColumn EvalTemporalExtOp(ExecRuntimeState &state, const DeviceTable &input
 DeviceColumn EvalNestedListStructMapOp(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
                                        const CompiledExprNode &node, ExprLoweringSite site) {
     const ExprLoweringSite csite = DowngradeFilterSite(site);
+    if (node.flags & expr_plan_flags::kStructConstructor) {
+        ops_detail::ScopedStoreRefPinGuard pins(input);
+        DeviceColumn result;
+        result.logical_type = node.return_type;
+        result.dtype = TENZZA_DTYPE_STRUCT;
+        result.storage_kind = TENZZA_STORAGE_NESTED_STRUCT;
+        result.nested_schema_hash = ComputeNestedSchemaHash(node.return_type);
+        result.device_id = state.device_id;
+        result.row_count = input.row_count;
+        result.nested_children.reserve(node.children.size());
+        for (const auto &child : node.children) {
+            if (!child || !child->source_expr)
+                throw InternalException("[OWNER:PLANNER_LOWER] Missing compiled struct field");
+            auto field = EvaluateExprOnGpu(state, input, *child->source_expr, csite, child.get());
+            if (field.row_count != input.row_count)
+                throw InternalException("[OWNER:EXECUTOR_EXEC] Struct field cardinality mismatch");
+            // Nested gathers and downloads consume owned flat leaves, retaining
+            // their individual validity masks and the original IEEE bit patterns.
+            EnsureFlatOnGpu(field, state.device_id);
+            result.nested_children.push_back(std::move(field));
+        }
+        return result;
+    }
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
     std::string scratch; const std::string &lname = ResolveNodeFuncName(fn, node, scratch);
     idx_t nested_field = 0;

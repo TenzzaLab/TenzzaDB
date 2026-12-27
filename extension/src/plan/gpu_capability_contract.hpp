@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Single source of truth for GPU expression capability classification shared across
@@ -270,6 +271,19 @@ inline bool IsNativeNestedText(const LogicalType &type) {
     const auto &fields = StructType::GetChildTypes(type);
     for (const auto &field : fields) if (!IsNestedTextLeaf(field.second)) return false;
     return !fields.empty();
+}
+
+// Constructor arguments are positional even when STRUCT_PACK binds field names.
+// The parent is always valid, including tuples whose fields are all NULL.
+inline bool IsNativeStructConstructor(const BoundFunctionExpression &fn, const std::string &name) {
+    if ((name != "row" && name != "struct_pack") || fn.return_type.id() != LogicalTypeId::STRUCT ||
+        !ResolveColumnType(fn.return_type).IsNativeNested()) return false;
+    const auto &fields = StructType::GetChildTypes(fn.return_type);
+    if (fields.empty() || fields.size() != fn.children.size()) return false;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        if (!fn.children[i] || fn.children[i]->return_type != fields[i].second) return false;
+    }
+    return true;
 }
 
 inline bool NativeNestedExtract(const BoundFunctionExpression &fn, const std::string &name, idx_t &field) {
@@ -1331,7 +1345,8 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             return ExprGpuCapability::NATIVE_GPU;
         }
         idx_t nested_field = 0;
-        if (NativeNestedExtract(fn, name, nested_field) || IsVarcharBracketSliceOrExtract(fn, name) ||
+        if (IsNativeStructConstructor(fn, name) || NativeNestedExtract(fn, name, nested_field) ||
+            IsVarcharBracketSliceOrExtract(fn, name) ||
             IsListOrFixedArrayConstExtract(fn, name) || IsNativeListSort(fn, name)) {
             return ExprGpuCapability::NATIVE_GPU;
         }
