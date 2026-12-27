@@ -733,9 +733,9 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
     bool can_index = live != plan::MemoryBoundedPolicy::kHeadroomUnknown && arows <= live / 3ULL / index_bpr &&
                      arows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
                      (!agg.filter || ast_analysis::IsBareColOrBoundRef(*agg.children[0])) &&
-                     !agg.IsVolatile() && !agg.HasSubquery() && !ExprContainsErrorFunction(agg);
+                     !agg.HasSubquery() && !ExprContainsErrorFunction(agg);
     for (const auto *proj : pc) for (const auto &e : proj->expressions)
-        if (!e || e->IsVolatile() || e->HasSubquery() || ExprContainsErrorFunction(*e)) can_index = false;
+        if (!e || e->HasSubquery() || ExprContainsErrorFunction(*e)) can_index = false;
     DeviceColumn partitions;
     if (can_index) {
         ExecNode key; key.kind = ExecNodeKind::AGGREGATE; key.groups.push_back(agg.children[0]->Copy());
@@ -926,7 +926,20 @@ bool TryEvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &state, const DeviceT
     return t_chunked_fixed_depth == 0 && in.row_count > kMinChunkRows && expr.return_type.id() != LogicalTypeId::VARCHAR && EvalChunkedFixedExprCore(state, in, expr, site, out);
 }
 
+// Chunk retries, hash buckets and mixed aggregate plans can revisit a row.
+// Volatile inputs must first be materialized by the ordinary projection path.
+static bool CanReplayAggregateInputs(const ExecNode &agg, const std::vector<const ExecNode *> &projections) {
+    for (const auto &group : agg.groups) if (group && group->IsVolatile()) return false;
+    for (const auto &expr : agg.expressions) if (expr && expr->IsVolatile()) return false;
+    for (const auto *projection : projections) {
+        if (!projection) return false;
+        for (const auto &expr : projection->expressions) if (expr && expr->IsVolatile()) return false;
+    }
+    return true;
+}
+
 bool IsAggregateEligibleForChunkedVarchar(const ExecNode &an, const std::vector<const ExecNode *> &pc, bool req_ns, bool force_t1) {
+    if (!CanReplayAggregateInputs(an, pc)) return false;
     std::vector<ChunkAggSpecInfo> infos;
     const bool all_decomp = AnalyzeDecomposableAggs(an, infos);
     bool ungrouped_cd = false;
@@ -953,7 +966,7 @@ bool IsAggregateEligibleForChunkedVarchar(const ExecNode &an, const std::vector<
 
 bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state, const ExecNode &an, const std::vector<const ExecNode *> &pc,
                                              const DeviceTable &base, DeviceTable &out_table) {
-    if (t_chunked_agg_depth > 0) return false;
+    if (t_chunked_agg_depth > 0 || !CanReplayAggregateInputs(an, pc)) return false;
     ScopedDepthInc dg(t_chunked_agg_depth);
     std::vector<ChunkAggSpecInfo> infos;
     if (AnalyzeDecomposableAggs(an, infos)) return ExecutePureDecomposableChunkedAgg(state, an, pc, base, infos, out_table);
@@ -1182,6 +1195,7 @@ bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const Exec
     if (!cur || cur->kind != ExecNodeKind::AGGREGATE || cur->groups.empty() || cur->groups.size() > 32u || cur->children.size() != 1u || !cur->children[0]) return false;
     const ExecNode &an = *cur; std::vector<ChunkAggSpecInfo> infos; if (!AnalyzeDecomposableAggs(an, infos)) return false;
     const ExecNode *bch = CollectLinearProjChain(an.children[0].get(), bprojs); if (!bch) return false;
+    if (!CanReplayAggregateInputs(an, bprojs)) return false;
     bool hvgk = false; uint64_t key_bpr = 0ULL;
     for (size_t k = 0u; k < an.groups.size(); ++k) {
         if (!an.groups[k]) continue;

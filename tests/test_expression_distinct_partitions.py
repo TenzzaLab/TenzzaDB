@@ -44,6 +44,12 @@ def test_distinct_expression_partitions(tmp_path: Path, monkeypatch: pytest.Monk
             "THEN repeat('a', 104) ELSE repeat('b', 480) END) FROM items"
         )
         expected.append(ref.execute("SELECT count(DISTINCT seq) FROM items").fetchall())
+        # Each prefix is unique. Replaying the volatile suffix independently
+        # per bucket can cause a given prefix to be counted zero or multiple times.
+        queries.append(
+            "SELECT count(DISTINCT seq::VARCHAR || ':' || uuid()::VARCHAR || repeat('x',64)) FROM items"
+        )
+        expected.append(expected[-1])
 
     for disabled in ("0", "1"):
         monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", disabled)
