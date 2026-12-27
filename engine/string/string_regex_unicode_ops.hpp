@@ -76,7 +76,7 @@ struct UniRegexProg {
     uint8_t num_classes;
     uint8_t num_groups; // total groups incl. group 0 (1..10)
     uint8_t op_mode;    // UniOpMode
-    uint8_t sub_op;     // for EXTRACT_ALL_EXTRACT / SPLIT_REGEX_EXTRACT: 0=idx, 1=first, 2=last
+    uint8_t sub_op;     // for EXTRACT_ALL_EXTRACT / SPLIT_REGEX_EXTRACT: 0=idx, 1=first, 2=last, 3=skip NULL captures
     uint8_t global_rep; // 'g'
     uint8_t ci;         // 'i'
     uint8_t dot_nl;     // 's'
@@ -963,7 +963,8 @@ __device__ __forceinline__ uint32_t EvalUniReplaceRowDev(const UniRegexProg &pro
 __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg &prog,
                                                              const uint8_t *s, uint32_t len,
                                                              bool is_split, bool &ovf) {
-    if (prog.fast_class_plus != 0u) {
+    const bool skip_nulls = !is_split && prog.sub_op == 3u;
+    if (prog.fast_class_plus != 0u && !skip_nulls) {
         const UniCharClass &cls = prog.classes[prog.fast_class_idx];
         int64_t runs = 0LL;
         bool in_run = false;
@@ -991,7 +992,7 @@ __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg 
         }
         return c;
     }
-    int32_t slots[2];
+    int32_t slots[kUniMaxCaptures * 2u];
     int64_t count = 0LL;
     if (is_split) {
         // Exact DuckDB StringSplitter::Split semantics (matches string_split.cpp:76-103).
@@ -1017,11 +1018,11 @@ __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg 
     }
     uint32_t search_pos = 0u;
     while (search_pos <= len) {
-        if (!FindUniRegexMatchDev<2u>(prog, s, len, search_pos, false, slots, 2u, ovf) || ovf) {
-            break;
-        }
+        const uint32_t nslots = skip_nulls ? 2u * prog.num_groups : 2u;
+        if (!FindUniRegexMatchDispatchDev(prog, s, len, search_pos, false, slots, nslots, ovf) || ovf) break;
         const uint32_t me = static_cast<uint32_t>(slots[1]);
-        ++count;
+        const uint32_t g = 2u * prog.group_idx;
+        if (!skip_nulls || (g + 1u < nslots && slots[g] >= 0 && slots[g + 1u] >= slots[g])) ++count;
         if (me > search_pos) {
             search_pos = me;
         } else {
@@ -1105,7 +1106,7 @@ __device__ __forceinline__ bool ExtractListItemRegexDev(const UniRegexProg &prog
             break;
         }
         const uint32_t me = static_cast<uint32_t>(slots[1]);
-        if (cur_idx == target0) {
+        if (cur_idx == target0 || prog.sub_op == 3u) {
             const uint32_t g = prog.group_idx;
             if (g * 2u + 1u < nslots && slots[g * 2u] >= 0 &&
                 slots[g * 2u + 1u] >= slots[g * 2u]) {
@@ -1113,7 +1114,7 @@ __device__ __forceinline__ bool ExtractListItemRegexDev(const UniRegexProg &prog
                 out_len = static_cast<uint32_t>(slots[g * 2u + 1u] - slots[g * 2u]);
                 return true;
             }
-            return false; // NULL for unmatched optional capture group in regexp_extract_all
+            if (prog.sub_op != 3u) return false; // positional access preserves unmatched NULLs
         }
         ++cur_idx;
         if (me > search_pos) {
@@ -1220,7 +1221,7 @@ __global__ void UniRegexStrMeasureKernel(ExtStrInputDev src, DynIntInputDev idx_
         if (row < row_count) {
             const bool active = (d_fb == nullptr) || tenzza::runtime::prim::BitmaskRowValid(d_fb, row);
             ExtStrRowRawOrFsst sp{};
-            int64_t idx_val = (prog.sub_op == 1u) ? 1LL : ((prog.sub_op == 2u) ? -1LL : 0LL);
+            int64_t idx_val = (prog.sub_op == 1u || prog.sub_op == 3u) ? 1LL : ((prog.sub_op == 2u) ? -1LL : 0LL);
             bool hi_ovf = false;
             const bool idx_ok = !need_idx || ReadDynIntRowDev(idx_in, row, idx_val, hi_ovf);
             if (!active || !idx_ok || hi_ovf ||
@@ -1409,7 +1410,7 @@ __global__ void DictUniRegexReplaceWriteKernel(DictPushdownDev dp,
 
 // Payload format in h_sep_or_null (total length `sep_len`):
 //   byte 0: op_mode (UniOpMode)
-//   byte 1: sub_op (0=idx, 1=first, 2=last)
+//   byte 1: sub_op (0=idx, 1=first, 2=last, 3=skip NULL captures)
 //   byte 2: group_idx (0..9)
 //   byte 3: opts_len
 //   bytes 4..5 (u16 LE): pat_len

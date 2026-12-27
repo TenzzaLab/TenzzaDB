@@ -9,6 +9,7 @@
 #include "plan/exec_ir.hpp"
 #include "plan/expr_cast_policy.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/regex_unicode_policy.hpp"
 #include "tenzza_window_api.h"
 
 #include "duckdb/common/string_util.hpp"
@@ -149,18 +150,6 @@ inline bool IsConstEmptyListBound(const Expression &expr) {
     const Value &v = expr.Cast<BoundConstantExpression>().value;
     return !v.IsNull() && v.type().id() == LogicalTypeId::LIST &&
            ListValue::GetChildren(v).empty();
-}
-
-inline bool IsConstFirstOrLastStr(const Expression &expr) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-        return false;
-    }
-    const Value &v = expr.Cast<BoundConstantExpression>().value;
-    if (v.IsNull() || v.type().id() != LogicalTypeId::VARCHAR) {
-        return false;
-    }
-    const std::string s = StringUtil::Lower(StringValue::Get(v));
-    return s == "first" || s == "last";
 }
 
 inline bool IsDynamicIntArgType(const LogicalType &t) {
@@ -631,20 +620,71 @@ inline bool IsListOrFixedArrayConstExtract(const BoundFunctionExpression &fn,
     return IsConstIntegralOrNull(*fn.children[1]);
 }
 
-// Matches zero-materialization LIST(VARCHAR) producer + consumer fusions.
-// Mirrors fragment_pushdown_ext / expr_eval_r7_ops / expr_eval_r8_ops.
-inline bool MatchZeroMatListVarcharFusion(const BoundFunctionExpression &fn,
-                                          const std::string &name,
-                                          const BoundFunctionExpression *&prod_out,
-                                          bool &is_string_split_out) {
-    prod_out = nullptr;
-    is_string_split_out = false;
-    if (fn.children.empty() || !fn.children[0] ||
-        fn.children[0]->return_type.id() != LogicalTypeId::LIST ||
-        fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        return false;
+// A fused consumer must preserve both parent validity and element validity.
+// DuckDB 1.3 expands list_count(x) to list_aggr(x, 'count'), which ignores
+// NULL elements. Only the full regex match (group zero) is always present.
+enum class ListConsumer : uint8_t { Unsupported, Length, Extract, First, Last, Contains, Position, CountValid, FirstValid };
+
+struct ListVarcharFusion {
+    const BoundFunctionExpression *producer;
+    bool is_string_split;
+    ListConsumer consumer;
+};
+
+inline ListConsumer ClassifyListConsumer(const BoundFunctionExpression &fn, const std::string &name,
+                                          bool is_string_split, bool nullable_elements) {
+    const size_t n = fn.children.size();
+    const bool text = fn.return_type.id() == LogicalTypeId::VARCHAR;
+    if (n == 1u) {
+        if ((name == "length" || name == "array_length") && fn.return_type.IsIntegral()) return ListConsumer::Length;
+        if (name == "list_count" && fn.return_type.IsIntegral())
+            return nullable_elements ? ListConsumer::CountValid : ListConsumer::Length;
+        if (name == "list_first" && text) return ListConsumer::First;
+        if (name == "list_last" && text) return ListConsumer::Last;
+        return ListConsumer::Unsupported;
     }
-    const auto &prod = fn.children[0]->Cast<BoundFunctionExpression>();
+    if (n != 2u || !fn.children[1]) return ListConsumer::Unsupported;
+    const Expression &arg = *fn.children[1];
+    if ((name == "list_aggr" || name == "list_aggregate" || name == "array_aggr" ||
+         name == "array_aggregate") && arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        const auto &value = arg.Cast<BoundConstantExpression>().value;
+        if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) return ListConsumer::Unsupported;
+        const auto aggregate = StringUtil::Lower(StringValue::Get(value));
+        if (aggregate == "count" && fn.return_type.id() == LogicalTypeId::BIGINT)
+            return nullable_elements ? ListConsumer::CountValid : ListConsumer::Length;
+        if (text && aggregate == "any_value")
+            return nullable_elements ? ListConsumer::FirstValid : ListConsumer::First;
+        if (text && (aggregate == "first" || aggregate == "arbitrary")) return ListConsumer::First;
+        if (text && aggregate == "last") return ListConsumer::Last;
+    }
+    int64_t dim = 0;
+    if ((name == "length" || name == "array_length") && fn.return_type.IsIntegral() &&
+        TryReadConstInt64(arg, dim) && dim == 1) return ListConsumer::Length;
+    if ((name == "list_extract" || name == "array_extract") && text &&
+        IsDynamicIntArgType(arg.return_type)) return ListConsumer::Extract;
+    if (!is_string_split) return ListConsumer::Unsupported;
+    if ((name == "list_contains" || name == "array_contains" || name == "list_has") &&
+        arg.return_type.id() == LogicalTypeId::VARCHAR && fn.return_type.id() == LogicalTypeId::BOOLEAN)
+        return ListConsumer::Contains;
+    if ((name == "list_position" || name == "array_position" || name == "list_indexof" ||
+         name == "array_indexof") && fn.return_type.IsIntegral() &&
+        (arg.return_type.id() == LogicalTypeId::VARCHAR || arg.return_type.id() == LogicalTypeId::SQLNULL))
+        return ListConsumer::Position;
+    return ListConsumer::Unsupported;
+}
+
+// CSE supplies the producer behind its projected column before inlining it.
+// Both admission and execution use the very same producer-consumer contract.
+inline bool MatchZeroMatListVarcharFusion(const BoundFunctionExpression &fn,
+                                          const std::string &name, ListVarcharFusion &match,
+                                          const Expression *source = nullptr) {
+    if (fn.children.empty() || !fn.children[0] || fn.children[0]->return_type.id() != LogicalTypeId::LIST)
+        return false;
+    if (!source) source = fn.children[0].get();
+    if (source->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        source->return_type != fn.children[0]->return_type ||
+        ListType::GetChildType(source->return_type).id() != LogicalTypeId::VARCHAR) return false;
+    const auto &prod = source->Cast<BoundFunctionExpression>();
     if (prod.HasSubquery() || prod.HasParameter()) {
         return false;
     }
@@ -667,6 +707,7 @@ inline bool MatchZeroMatListVarcharFusion(const BoundFunctionExpression &fn,
          prod_name == "regexp_split_to_array");
     const bool is_regexp_extract_all = (prod_name == "regexp_extract_all");
     const bool is_parse_path = (prod_name == "parse_path");
+    bool nullable_elements = false;
 
     if (is_string_split) {
         if (prod.children.size() != 2u ||
@@ -674,103 +715,17 @@ inline bool MatchZeroMatListVarcharFusion(const BoundFunctionExpression &fn,
             prod.children[1]->return_type.id() != LogicalTypeId::VARCHAR) {
             return false;
         }
-    } else if (is_parse_path) {
-        if ((prod.children.size() != 1u && prod.children.size() != 2u) ||
-            prod.children[0]->return_type.id() != LogicalTypeId::VARCHAR) {
-            return false;
-        }
-        if (prod.children.size() == 2u && !IsConstVarcharOrNull(*prod.children[1])) {
-            return false;
-        }
-    } else if (is_split_regex) {
-        if ((prod.children.size() != 2u && prod.children.size() != 3u) ||
-            prod.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
-            prod.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
-            !IsConstVarcharOrNull(*prod.children[1])) {
-            return false;
-        }
-        if (prod.children.size() == 3u &&
-            (prod.children[2]->return_type.id() != LogicalTypeId::VARCHAR ||
-             !IsConstVarcharOrNull(*prod.children[2]))) {
-            return false;
-        }
-    } else if (is_regexp_extract_all) {
-        if (prod.children.size() < 2u || prod.children.size() > 4u ||
-            prod.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
-            prod.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
-            !IsConstVarcharOrNull(*prod.children[1])) {
-            return false;
-        }
-        if (prod.children.size() >= 3u) {
-            if (!prod.children[2]->return_type.IsIntegral()) {
-                return false;
-            }
-            const Expression *gu = UnwrapNonTryCasts(prod.children[2].get());
-            if (!gu || gu->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-                return false;
-            }
-            const Value &gv = gu->Cast<BoundConstantExpression>().value;
-            if (!gv.IsNull()) {
-                int64_t grp = -1LL;
-                if (!TryReadConstInt64(*prod.children[2], grp) || grp < 0LL || grp > 9LL) {
-                    return false;
-                }
-            }
-        }
-        if (prod.children.size() == 4u &&
-            (prod.children[3]->return_type.id() != LogicalTypeId::VARCHAR ||
-             !IsConstVarcharOrNull(*prod.children[3]))) {
-            return false;
-        }
-    } else {
+    } else if (!(is_parse_path || is_split_regex || is_regexp_extract_all) ||
+               !IsInfallibleRegexOrPathConfig(prod, &nullable_elements)) {
         return false;
     }
 
-    bool consumer_ok = false;
-    if ((name == "length" || name == "array_length" || name == "list_count") &&
-        (fn.children.size() == 1u || fn.children.size() == 2u) && fn.return_type.IsIntegral()) {
-        consumer_ok = true;
-        if (fn.children.size() == 2u) {
-            int64_t dim_val = 0LL;
-            if (!fn.children[1] || !TryReadConstInt64(*fn.children[1], dim_val) ||
-                dim_val != 1LL) {
-                consumer_ok = false;
-            }
-        }
-    } else if ((name == "list_extract" || name == "array_extract") && fn.children.size() == 2u &&
-               fn.children[1] && fn.return_type.id() == LogicalTypeId::VARCHAR &&
-               (is_string_split ? fn.children[1]->return_type.IsIntegral()
-                                : IsDynamicIntArgType(fn.children[1]->return_type))) {
-        consumer_ok = true;
-    } else if ((name == "list_first" || name == "list_last") && fn.children.size() == 1u &&
-               fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        consumer_ok = true;
-    } else if ((name == "list_aggr" || name == "list_aggregate" || name == "array_aggr" ||
-                name == "array_aggregate") &&
-               fn.children.size() == 2u && fn.children[1] &&
-               IsConstFirstOrLastStr(*fn.children[1]) &&
-               fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        consumer_ok = true;
-    } else if (is_string_split) {
-        if ((name == "list_contains" || name == "array_contains" || name == "list_has") &&
-            fn.children.size() == 2u && fn.children[1] &&
-            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-            fn.return_type.id() == LogicalTypeId::BOOLEAN) {
-            consumer_ok = true;
-        } else if ((name == "list_position" || name == "array_position" ||
-                    name == "list_indexof" || name == "array_indexof") &&
-                   fn.children.size() == 2u && fn.children[1] &&
-                   (fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR ||
-                    fn.children[1]->return_type.id() == LogicalTypeId::SQLNULL) &&
-                   fn.return_type.IsIntegral()) {
-            consumer_ok = true;
-        }
-    }
-    if (!consumer_ok) {
-        return false;
-    }
-    prod_out = &prod;
-    is_string_split_out = is_string_split;
+    const auto consumer = ClassifyListConsumer(fn, name, is_string_split, nullable_elements);
+    if (consumer == ListConsumer::Unsupported) return false;
+    // A NULL regex delimiter produces the single token [source], just like string_split.
+    const bool null_delimiter = is_split_regex &&
+        prod.children[1]->Cast<BoundConstantExpression>().value.IsNull();
+    match = ListVarcharFusion{&prod, is_string_split || null_delimiter, consumer};
     return true;
 }
 
@@ -1377,9 +1332,8 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             }
             return ExprGpuCapability::ALLOWED_MASKED_HOST;
         }
-        const BoundFunctionExpression *fused_prod = nullptr;
-        bool fused_is_split = false;
-        if (MatchZeroMatListVarcharFusion(fn, name, fused_prod, fused_is_split)) {
+        ListVarcharFusion fusion;
+        if (MatchZeroMatListVarcharFusion(fn, name, fusion)) {
             return ExprGpuCapability::NATIVE_GPU;
         }
         idx_t nested_field = 0;
@@ -1560,16 +1514,16 @@ inline ExprGpuCapability ClassifyExprGpuCapability(
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         const std::string name = CanonicalizeDuckDbFuncName(fn.function.name);
-        const BoundFunctionExpression *prod = nullptr;
-        bool is_string_split = false;
+        detail::ListVarcharFusion fusion;
         if (ResolveColumnType(fn.return_type).Supported() &&
-            detail::MatchZeroMatListVarcharFusion(fn, name, prod, is_string_split)) {
+            detail::MatchZeroMatListVarcharFusion(fn, name, fusion)) {
+            const auto *prod = fusion.producer;
             if (opts.reject_volatile && prod->IsVolatile()) {
                 detail::SetReason(reason_out, "UNSUPPORTED_VOLATILE_EXPR: " + prod->ToString());
                 return ExprGpuCapability::UNSUPPORTED;
             }
             ExprGpuCapability cap = ClassifyExprGpuCapability(*prod->children[0], reason_out, opts);
-            if (is_string_split) {
+            if (fusion.is_string_split) {
                 cap = detail::CombineCapability(
                     cap, ClassifyExprGpuCapability(*prod->children[1], reason_out, opts));
             }

@@ -15,6 +15,7 @@
 #include "executor/expr_eval_internal.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/gpu_capability_contract.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
 
@@ -268,44 +269,6 @@ bool TryParsePathSepKind(ClientContext &client, const Expression &sep_expr, uint
     return true;
 }
 
-bool MatchStringSplitExpr(const Expression &expr, const Expression *&src_out, const Expression *&delim_out) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &sp = expr.Cast<BoundFunctionExpression>();
-    const std::string spn = CanonicalizeDuckDbFuncName(sp.function.name);
-    if ((spn != "string_split" && spn != "str_split" && spn != "string_to_array" && spn != "split") ||
-        sp.children.size() != 2u || !sp.children[0] || !sp.children[1] ||
-        sp.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
-        sp.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
-        !StringType::GetCollation(sp.children[0]->return_type).empty() ||
-        !StringType::GetCollation(sp.children[1]->return_type).empty()) {
-        return false;
-    }
-    src_out = sp.children[0].get();
-    delim_out = sp.children[1].get();
-    return true;
-}
-
-bool MatchListFirstOrLastExpr(const BoundFunctionExpression &fn, const std::string &lname,
-                              const Expression *&list_arg_out, bool &is_last_out) {
-    if ((lname == "list_first" || lname == "list_last") && fn.children.size() == 1u &&
-        fn.children[0] && fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        list_arg_out = fn.children[0].get(); is_last_out = (lname == "list_last"); return true;
-    }
-    if ((lname == "list_aggr" || lname == "list_aggregate" || lname == "array_aggr" ||
-         lname == "array_aggregate") && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
-        fn.return_type.id() == LogicalTypeId::VARCHAR &&
-        fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-        const Value &v = fn.children[1]->Cast<BoundConstantExpression>().value;
-        if (!v.IsNull() && v.type().id() == LogicalTypeId::VARCHAR) {
-            const std::string ag = StringUtil::Lower(StringValue::Get(v));
-            if (ag == "first" || ag == "last") {
-                list_arg_out = fn.children[0].get(); is_last_out = (ag == "last"); return true;
-            }
-        }
-    }
-    return false;
-}
-
 bool IsEmptyListSliceBound(const Expression &expr) {
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
     const Value &v = expr.Cast<BoundConstantExpression>().value;
@@ -418,74 +381,56 @@ bool TryEvalBitLenEncodeSliceOnGpu(ExecRuntimeState &state, const DeviceTable &i
 bool TryEvalListProducerFusionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                     const BoundFunctionExpression &fn, const std::string &lname,
                                     ExprLoweringSite site, DeviceColumn &out_col) {
-    uint8_t ckind = 0u; // 1=len, 2=extract(idx), 3=first, 4=last, 5=contains, 6=position
-    const Expression *prod_e = nullptr, *extra_arg = nullptr;
-    if ((lname == "length" || lname == "array_length" || lname == "list_count") &&
-        (fn.children.size() == 1u || fn.children.size() == 2u) && fn.children[0] &&
-        fn.return_type.IsIntegral()) {
-        bool dn = false; int64_t dv = 1LL;
-        if (fn.children.size() == 2u &&
-            (!fn.children[1] || !TryExtractConstInt64Value(*fn.children[1], dn, dv) || dn || dv != 1LL)) {
-            return false;
-        }
-        ckind = 1u; prod_e = fn.children[0].get();
-    } else if (fn.children.size() == 2u && fn.children[0] && fn.children[1]) {
-        if ((lname == "list_extract" || lname == "array_extract") &&
-            fn.return_type.id() == LogicalTypeId::VARCHAR && fn.children[1]->return_type.IsIntegral()) {
-            ckind = 2u;
-        } else if ((lname == "list_contains" || lname == "array_contains" || lname == "list_has") &&
-                   fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-                   fn.return_type.id() == LogicalTypeId::BOOLEAN) {
-            ckind = 5u;
-        } else if ((lname == "list_position" || lname == "array_position" ||
-                    lname == "list_indexof" || lname == "array_indexof") &&
-                   fn.return_type.IsIntegral()) {
-            ckind = 6u;
-        }
-        if (ckind != 0u) { prod_e = fn.children[0].get(); extra_arg = fn.children[1].get(); }
-    }
-    if (ckind == 0u) {
-        const Expression *larg = nullptr; bool is_last = false;
-        if (MatchListFirstOrLastExpr(fn, lname, larg, is_last)) { ckind = is_last ? 4u : 3u; prod_e = larg; }
-    }
-    if (ckind == 0u || !prod_e || prod_e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-
-    const Expression *sp_src = nullptr, *sp_delim = nullptr;
-    if (MatchStringSplitExpr(*prod_e, sp_src, sp_delim)) {
-        if (ckind == 6u) {
+    using plan::detail::ListConsumer;
+    plan::detail::ListVarcharFusion fusion;
+    if (!plan::detail::MatchZeroMatListVarcharFusion(fn, lname, fusion)) return false;
+    const auto kind = fusion.consumer;
+    const auto &prod = *fusion.producer;
+    const Expression *extra_arg = fn.children.size() == 2u ? fn.children[1].get() : nullptr;
+    if (fusion.is_string_split) {
+        if (kind == ListConsumer::Position) {
             if (extra_arg->return_type.id() == LogicalTypeId::SQLNULL) {
                 out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true;
             }
             if (extra_arg->return_type.id() != LogicalTypeId::VARCHAR) return false;
             CheckNonBinaryCollationInTypeOrThrow(extra_arg->return_type);
-        } else if (ckind == 5u) CheckNonBinaryCollationInTypeOrThrow(extra_arg->return_type);
-        else if (ckind != 1u) CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+        } else if (kind == ListConsumer::Contains) CheckNonBinaryCollationInTypeOrThrow(extra_arg->return_type);
+        else if (kind != ListConsumer::Length) CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
 
-        DeviceColumn src = EvaluateExprOnGpu(state, input, *sp_src, site);
-        DeviceColumn delim = EvaluateExprOnGpu(state, input, *sp_delim, site), third;
+        // The source fixes the output cardinality. The split kernels broadcast scalar arguments.
+        auto argument = [&](const Expression &arg) -> DeviceColumn {
+            if (arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT)
+                return MakeConstantColumnOnGpu(arg.Cast<BoundConstantExpression>().value, arg.return_type, 1ULL, state.device_id);
+            return EvaluateExprOnGpu(state, input, arg, site);
+        };
+        DeviceColumn src = EvaluateExprOnGpu(state, input, *prod.children[0], site);
+        DeviceColumn delim = argument(*prod.children[1]), third;
         std::vector<const DeviceColumn *> args = {&src, &delim};
-        if (ckind == 2u || ckind == 5u || ckind == 6u) {
-            third = EvaluateExprOnGpu(state, input, *extra_arg, site); args.push_back(&third);
-        } else if (ckind == 3u || ckind == 4u) {
-            third = MakeConstantColumnOnGpu(Value::BIGINT(ckind == 4u ? -1LL : 1LL), LogicalType::BIGINT, 1ULL, state.device_id);
+        if (kind == ListConsumer::Extract || kind == ListConsumer::Contains || kind == ListConsumer::Position) {
+            third = argument(*extra_arg); args.push_back(&third);
+        } else if (kind == ListConsumer::First || kind == ListConsumer::Last) {
+            third = MakeConstantColumnOnGpu(Value::BIGINT(kind == ListConsumer::Last ? -1LL : 1LL), LogicalType::BIGINT, 1ULL, state.device_id);
             args.push_back(&third);
         }
-        if (ckind == 1u || ckind == 6u) {
+        if (kind == ListConsumer::Length || kind == ListConsumer::Position) {
             DeviceColumn res;
-            return TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(ckind == 1u ? TENZZA_STR_DYN_SPLIT_LENGTH : TENZZA_STR_DYN_SPLIT_POSITION),
-                                    args, nullptr, 0u, LogicalType::BIGINT, TENZZA_DTYPE_I64,
-                                    ckind == 1u ? "str.split_length" : "str.split_position", res) &&
+            const bool length = kind == ListConsumer::Length;
+            const auto mode = length ? TENZZA_STR_DYN_SPLIT_LENGTH : TENZZA_STR_DYN_SPLIT_POSITION;
+            return TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(mode), args, nullptr, 0u,
+                                    LogicalType::BIGINT, TENZZA_DTYPE_I64,
+                                    length ? "str.split_length" : "str.split_position", res) &&
                    FinishCastIfNeeded(state, res, fn.return_type, out_col);
         }
-        return TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(ckind == 5u ? TENZZA_STR_DYN_SPLIT_CONTAINS : TENZZA_STR_DYN_SPLIT_EXTRACT),
-                                args, nullptr, 0u, ckind == 5u ? LogicalType::BOOLEAN : fn.return_type,
-                                ckind == 5u ? TENZZA_DTYPE_BOOL : TENZZA_DTYPE_VARCHAR,
-                                ckind == 5u ? "str.split_contains" : (ckind == 2u ? "str.split_extract" : "str.split_first_last"),
-                                out_col);
+        const bool contains = kind == ListConsumer::Contains;
+        const auto mode = contains ? TENZZA_STR_DYN_SPLIT_CONTAINS : TENZZA_STR_DYN_SPLIT_EXTRACT;
+        const char *tag = contains ? "str.split_contains" :
+                          (kind == ListConsumer::Extract ? "str.split_extract" : "str.split_first_last");
+        return TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(mode), args, nullptr, 0u, fn.return_type,
+                                contains ? TENZZA_DTYPE_BOOL : TENZZA_DTYPE_VARCHAR, tag, out_col);
     }
 
-    if (ckind > 4u || (ckind == 2u && !IsDynamicIntArgType(extra_arg->return_type))) return false;
-    const BoundFunctionExpression &prod = prod_e->Cast<BoundFunctionExpression>();
+    // Parse-path and regex list operators use the same zero-based extraction modes.
+    const uint8_t extraction = kind == ListConsumer::First ? 1u : (kind == ListConsumer::Last ? 2u : 0u);
     const std::string pn = CanonicalizeDuckDbFuncName(prod.function.name);
 
     if (pn == "parse_path" && (prod.children.size() == 1u || prod.children.size() == 2u) &&
@@ -496,9 +441,9 @@ bool TryEvalListProducerFusionOnGpu(ExecRuntimeState &state, const DeviceTable &
             (!prod.children[1] || !TryParsePathSepKind(state.exec_ctx.client, *prod.children[1], sep_k))) return false;
         DeviceColumn src = EvaluateExprOnGpu(state, input, *prod.children[0], site), idx_h;
         std::vector<const DeviceColumn *> args(1u, &src);
-        if (ckind == 2u) { idx_h = EvaluateExprOnGpu(state, input, *extra_arg, site); args.push_back(&idx_h); }
-        const uint32_t submode = static_cast<uint32_t>(ckind - 1u) | (sep_k << 2u);
-        if (ckind == 1u) {
+        if (kind == ListConsumer::Extract) { idx_h = EvaluateExprOnGpu(state, input, *extra_arg, site); args.push_back(&idx_h); }
+        const uint32_t submode = (kind == ListConsumer::Length ? 0u : 1u + extraction) | (sep_k << 2u);
+        if (kind == ListConsumer::Length) {
             DeviceColumn res;
             return TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_PARSE_PATH_LIST_OP),
                                     args, nullptr, submode, LogicalType::BIGINT, TENZZA_DTYPE_I64,
@@ -528,22 +473,26 @@ bool TryEvalListProducerFusionOnGpu(ExecRuntimeState &state, const DeviceTable &
     if (prod.children.size() == max_ch &&
         (!prod.children[max_ch - 1u] || prod.children[max_ch - 1u]->return_type.id() != LogicalTypeId::VARCHAR ||
          !TryExtractConstVarcharOpt(&state.exec_ctx.client, *prod.children[max_ch - 1u], opt_n, opts))) return false;
+    plan::NormalizeListRegexOptions(opts);
     if (pat_n || g_n || opt_n) {
         out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true;
     }
     DeviceColumn src = EvaluateExprOnGpu(state, input, *prod.children[0], site), idx_h;
-    if (ckind == 1u) {
+    // Regex sub-operation 3 skips unmatched capture groups while preserving empty captures.
+    const bool skip_nulls = kind == ListConsumer::CountValid || kind == ListConsumer::FirstValid;
+    const uint8_t sub_op = skip_nulls ? 3u : extraction;
+    if (kind == ListConsumer::Length || kind == ListConsumer::CountValid) {
         DeviceColumn res;
-        return TryRunUniRegexOnGpu(state, input, is_ext_all ? 4u : 6u, 0u, static_cast<uint8_t>(grp), pat, opts,
+        return TryRunUniRegexOnGpu(state, input, is_ext_all ? 4u : 6u, sub_op, static_cast<uint8_t>(grp), pat, opts,
                                    std::string(), src, nullptr, LogicalType::BIGINT, TENZZA_DTYPE_I64,
                                    "str.regex_list_len", res) &&
                FinishCastIfNeeded(state, res, fn.return_type, out_col);
     }
     CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
-    if (ckind == 2u) idx_h = EvaluateExprOnGpu(state, input, *extra_arg, site);
-    return TryRunUniRegexOnGpu(state, input, is_ext_all ? 5u : 7u, static_cast<uint8_t>(ckind - 2u),
+    if (kind == ListConsumer::Extract) idx_h = EvaluateExprOnGpu(state, input, *extra_arg, site);
+    return TryRunUniRegexOnGpu(state, input, is_ext_all ? 5u : 7u, sub_op,
                                static_cast<uint8_t>(grp), pat, opts, std::string(), src,
-                               ckind == 2u ? &idx_h : nullptr, fn.return_type, TENZZA_DTYPE_VARCHAR,
+                               kind == ListConsumer::Extract ? &idx_h : nullptr, fn.return_type, TENZZA_DTYPE_VARCHAR,
                                "str.regex_list_extract", out_col);
 }
 
