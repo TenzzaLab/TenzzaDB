@@ -731,9 +731,6 @@ inline bool ExecutePartitionedDistinctAggOnInput(
     return true;
 }
 
-template <typename ExecAggSliceFn>
-inline bool TryExecutePartitionedDistinctAggOnInput(ExecRuntimeState &s, const ExecNode &n, DeviceTable &in, const GroupedAggExecOptions *o, ExecAggSliceFn fn, DeviceTable &out, int d = 0) { return ExecutePartitionedDistinctAggOnInput(s, n, in, o, fn, out, d); } // ZT-TEMP-ALIAS
-
 // Hash-partitioned `(TOP_N|LIMIT) -> [0..4 PROJ] -> [FILTER(HAVING)] -> [0..4 PROJ] -> AGGREGATE(GROUP BY ..., COUNT(DISTINCT ...))`.
 inline bool ExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, const ExecNode &topn_node,
                                                   DeviceTable &out_table, int partition_depth = 0) {
@@ -895,8 +892,6 @@ inline bool ExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, const
     else { out_table = SliceTable(merged, off, lim, state.device_id); out_table.bindings = topn_node.output_bindings; }
     return true;
 }
-
-inline bool TryExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &s, const ExecNode &n, DeviceTable &out, int d = 0) { return ExecutePartitionedTopNOverDistinctAgg(s, n, out, d); } // ZT-TEMP-ALIAS
 
 } // namespace ops_detail
 } // namespace tenzza

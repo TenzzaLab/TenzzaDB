@@ -596,8 +596,6 @@ inline bool ExecuteEarlyStopDistinctLimit(ExecRuntimeState &state, const ExecNod
     return finalize_accum(accum, have_accum);
 }
 
-inline bool TryExecuteEarlyStopDistinctLimit(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o) { return ExecuteEarlyStopDistinctLimit(s, n, o); } // ZT-TEMP-ALIAS
-
 } // namespace ops_detail
 } // namespace tenzza
 } // namespace duckdb

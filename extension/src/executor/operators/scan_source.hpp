@@ -232,7 +232,6 @@ DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode 
 DeviceTable ApplyLinearUnaryOpsOnMorsel(ExecRuntimeState &state, const std::vector<const ExecNode *> &ops_bottom_up, DeviceTable morsel);
 bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx,
                                           DeviceTable &out_table, const PhysicalNodePlan *plan_opt = nullptr);
-inline bool TryExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &s, const ExecNode &r, PipelineStreamContext &sc, DeviceTable &o) { return ExecuteScanFilterProjStageOnPipeline(s, r, sc, o); } // ZT-TEMP-ALIAS
 DeviceTable ExecuteUnifiedScanNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable ExecuteUnifiedFilterNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable ExecuteUnifiedFilterNodeWithCb(ExecRuntimeState &state, const ExecNode &node, const PipelineNodeExecCallback *child_cb);

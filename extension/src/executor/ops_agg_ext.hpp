@@ -33,7 +33,5 @@ bool ExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state,
                                             DeviceTable *precomputed_input_or_null = nullptr,
                                             uint64_t measured_group_hint = 0ULL);
 
-inline bool TryExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o, DeviceTable *in = nullptr) { return ExecuteExtendedOrGroupingSetsAggregate(s, n, o, in); } // ZT-TEMP-ALIAS
-
 } // namespace tenzza
 } // namespace duckdb

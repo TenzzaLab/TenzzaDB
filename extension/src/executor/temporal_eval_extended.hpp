@@ -21,7 +21,5 @@ bool EvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceTabl
                                        ExprLoweringSite site, DeviceColumn &out_col,
                                        const CompiledExprNode *compiled_opt = nullptr);
 
-inline bool TryEvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &s, const DeviceTable &in, const BoundFunctionExpression &fn, const std::string &l, ExprLoweringSite si, DeviceColumn &out) { return EvalExtendedTemporalFunctionOnGpu(s, in, fn, l, si, out); } // ZT-TEMP-ALIAS
-
 } // namespace tenzza
 } // namespace duckdb

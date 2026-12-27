@@ -29,9 +29,5 @@ bool ExecuteFusedExprSortOnTable(ExecRuntimeState &state, const ExecNode &node,
                                  const DeviceTable &input, DeviceTable &out_table,
                                  const PhysicalNodePlan *plan_opt = nullptr);
 
-inline bool TryExecuteEarlyStopScanLimit(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o) { return ExecuteEarlyStopScanLimit(s, n, o); } // ZT-TEMP-ALIAS
-inline bool TryExecuteFusedExprSortTopN(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o, DeviceTable *fb = nullptr, bool *hfb = nullptr) { return ExecuteFusedExprSortTopN(s, n, o, fb, hfb); } // ZT-TEMP-ALIAS
-inline bool TryExecuteFusedExprSortOnTable(ExecRuntimeState &s, const ExecNode &n, const DeviceTable &in, DeviceTable &o) { return ExecuteFusedExprSortOnTable(s, n, in, o); } // ZT-TEMP-ALIAS
-
 } // namespace tenzza
 } // namespace duckdb

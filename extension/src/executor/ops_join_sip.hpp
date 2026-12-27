@@ -81,14 +81,11 @@ bool ExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node, DeviceTab
 
 // F6: Star-Join `Hash Join Probe -> Grouped/Ungrouped Agg` zero-mat fusion (ops_join_agg.cpp).
 bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &out_table);
-inline bool TryExecuteStarJoinAggFusion(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o) { return ExecuteStarJoinAggFusion(s, n, o); } // ZT-TEMP-ALIAS
 
 // F13: Scalar Subquery error-guard, constant folding, & 2-stage GPU Agg (ops_join_agg.cpp).
 bool ExecuteScalarSubqueryErrorGuardProjection(ExecRuntimeState &state, const ExecNode &proj_node, DeviceTable &out_table);
-inline bool TryExecuteScalarSubqueryErrorGuardProjection(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o) { return ExecuteScalarSubqueryErrorGuardProjection(s, n, o); } // ZT-TEMP-ALIAS
 bool ExecuteScalarSubqueryJoinRhs(ExecRuntimeState &state, const ExecNode &join_node, DeviceTable &out_table);
 bool PrepareTwoStageGpuAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out);
-inline bool TryPrepareTwoStageGpuAggInput(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o) { return PrepareTwoStageGpuAggInput(s, n, o); } // ZT-TEMP-ALIAS
 
 } // namespace tenzza
 } // namespace duckdb

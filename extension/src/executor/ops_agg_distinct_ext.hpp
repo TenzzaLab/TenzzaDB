@@ -54,7 +54,5 @@ bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state,
                                         DeviceTable &out_table,
                                         DeviceTable *precomputed_input_or_null = nullptr);
 
-inline bool TryExecuteCustomDistinctAggregateNode(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o, DeviceTable *in = nullptr) { return ExecuteCustomDistinctAggregateNode(s, n, o, in); } // ZT-TEMP-ALIAS
-
 } // namespace tenzza
 } // namespace duckdb

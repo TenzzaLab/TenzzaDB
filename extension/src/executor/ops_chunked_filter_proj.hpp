@@ -88,7 +88,6 @@ inline bool EvalDirect2ColVarcharCmpOnGpu(ExecRuntimeState &state, const DeviceT
     state.RecordVariant("expr.e3_bytecode_vm", "expr_bytecode_vm"); state.RecordKernelLaunch(1ULL);
     out_col = std::move(dst); return true;
 }
-inline bool TryEvalDirect2ColVarcharCmpOnGpu(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, DeviceColumn &o) { return EvalDirect2ColVarcharCmpOnGpu(s, in, e, o); } // ZT-TEMP-ALIAS
 
 inline bool EvalDirect2ColVarcharCmpBitmaskOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                                  const vector<unique_ptr<Expression>> &preds,

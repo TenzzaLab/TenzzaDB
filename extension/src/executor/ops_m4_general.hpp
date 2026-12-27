@@ -30,7 +30,6 @@ bool ValidateRegexNfaWithEngine(const std::string &pattern, const std::string *r
                                 const std::string &options, TenzzaRegexNfaMode mode, int32_t group_idx);
 bool EvalM4RegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                          ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt = nullptr);
-inline bool TryEvalRegexNfaOnGpu(ExecRuntimeState &s, const DeviceTable &in, const BoundFunctionExpression &fn, ExprLoweringSite si, DeviceColumn &out) { return EvalM4RegexNfaOnGpu(s, in, fn, si, out); } // ZT-TEMP-ALIAS
 
 // 3. Standard SQL Window & 4. General Aggregate
 DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -46,7 +45,6 @@ bool ExecuteRangeSortMergeJoinOnGpu(ExecRuntimeState &state, const DeviceTable &
                                     const TenzzaTableDesc &build_desc, const TenzzaTableDesc &probe_desc,
                                     const TenzzaJoinPlanDesc &plan, uint64_t init_cap_pairs,
                                     DeviceBuffer &d_probe_ids, DeviceBuffer &d_build_ids, TenzzaJoinResultDesc &res_out);
-inline bool TryExecuteRangeSortMergeJoinOnGpu(ExecRuntimeState &s, const DeviceTable &b, const DeviceTable &p, const TenzzaTableDesc &bd, const TenzzaTableDesc &pd, const TenzzaJoinPlanDesc &pl, uint64_t cap, DeviceBuffer &pi, DeviceBuffer &bi, TenzzaJoinResultDesc &res) { return ExecuteRangeSortMergeJoinOnGpu(s, b, p, bd, pd, pl, cap, pi, bi, res); } // ZT-TEMP-ALIAS
 DeviceTable ExecuteAsofJoinNode(ExecRuntimeState &state, const ExecNode &node);
 
 } // namespace tenzza
