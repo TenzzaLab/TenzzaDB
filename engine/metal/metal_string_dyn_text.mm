@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The Unicode replacement changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Text, Grapheme, Hash, Encode, Path, Glob, Regex-Unicode,
 // and Similarity Operators (TenzzaStringDynamicMode 19..36, 41..62, 64, 66..76).
 // Backed by single-source engine/common/ LUTs, hash primitives, and DuckDB semantics.
@@ -7,6 +8,7 @@
 #include "metal_varchar_store.hpp"
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
+#include "common/text_and_format/regex_replace.hpp"
 #include "common/text_and_format/unicode_case_strip_lut.hpp"
 #include "common/text_and_format/unicode_grapheme_lut.hpp"
 #include "tenzza_primitives_api.h"
@@ -811,7 +813,11 @@ inline bool compileProg(const char *pat, uint32_t patLen, const char *opts, uint
     if (rewLen > kMaxRewrite || grpIdx >= kMaxCaps) return false;
     out.rewriteLen = uint16_t(rewLen);
     if (rewLen > 0u && rew) std::memcpy(out.rewrite, rew, rewLen);
-    return Compiler(reinterpret_cast<const uint8_t *>(pat), patLen, out, lit).compile();
+    if (!Compiler(reinterpret_cast<const uint8_t *>(pat), patLen, out, lit).compile()) return false;
+    if (opMode == kReplace) {
+        tenzza::common::text::PrepareRegexRewrite(out.rewrite, out.rewriteLen, out.numGroups, out.globalRep != 0u);
+    }
+    return true;
 }
 
 struct Thread { uint8_t pc; int32_t slots[kMaxCaps * 2u]; };
@@ -885,51 +891,13 @@ inline bool findMatch(const Prog &prog, const uint8_t *s, uint32_t len, uint32_t
     return found;
 }
 
-inline uint32_t writeRewrite(const Prog &prog, const uint8_t *s, const int32_t *slots, uint32_t nslots, uint8_t *dst) {
-    uint32_t out = 0u;
-    for (uint32_t i = 0u; i < prog.rewriteLen; ++i) {
-        const uint8_t c = prog.rewrite[i];
-        if (c == '\\' && i + 1u < prog.rewriteLen) {
-            const uint8_t nx = prog.rewrite[i + 1u];
-            if (nx == '\\') { if (dst) dst[out] = '\\'; ++out; ++i; continue; }
-            if (nx >= '0' && nx <= '9') {
-                const uint32_t g = uint32_t(nx - '0');
-                if (g * 2u + 1u < nslots && slots[g * 2u] >= 0 && slots[g * 2u + 1u] >= slots[g * 2u]) {
-                    const uint32_t gs = uint32_t(slots[g * 2u]), ge = uint32_t(slots[g * 2u + 1u]);
-                    if (dst && ge > gs) std::memcpy(dst + out, s + gs, ge - gs);
-                    out += (ge - gs);
-                }
-                ++i; continue;
-            }
-        }
-        if (dst) dst[out] = c;
-        ++out;
-    }
-    return out;
-}
-
 inline uint64_t evalReplace(const Prog &prog, const uint8_t *s, uint32_t len, uint8_t *dst, bool &ovf) {
     const uint32_t nslots = uint32_t(prog.numGroups) * 2u; int32_t slots[kMaxCaps * 2u];
-    uint64_t out = 0ull; uint32_t lastEnd = 0u, sp = 0u;
-    while (sp <= len) {
-        if (!findMatch(prog, s, len, sp, false, slots, nslots, ovf) || ovf) break;
-        const uint32_t ms = uint32_t(slots[0]), me = uint32_t(slots[1]);
-        if (dst && ms > lastEnd) std::memcpy(dst + out, s + lastEnd, ms - lastEnd);
-        out += uint64_t(ms - lastEnd) + uint64_t(writeRewrite(prog, s, slots, nslots, dst ? (dst + out + (ms - lastEnd)) : nullptr));
-        if (!dst && out > kMaxOutBytes) return out;
-        lastEnd = me;
-        if (!prog.globalRep) break;
-        if (me > sp) sp = me;
-        else {
-            if (me >= len) break;
-            uint32_t st = 1u; (void)decodeUtf8Loose(s, me, len, st);
-            if (dst) std::memcpy(dst + out, s + me, st);
-            out += st; lastEnd = me + st; sp = me + st;
-            if (!dst && out > kMaxOutBytes) return out;
-        }
+    tenzza::common::text::RegexReplaceWriter writer{s, len, dst};
+    while (findMatch(prog, s, len, writer.pos, false, slots, nslots, ovf) && !ovf) {
+        if (!writer.Consume(slots, prog.rewrite, prog.rewriteLen, prog.globalRep != 0u)) break;
     }
-    if (lastEnd < len) { if (dst) std::memcpy(dst + out, s + lastEnd, len - lastEnd); out += uint64_t(len - lastEnd); }
-    return out;
+    return writer.Finish();
 }
 
 inline bool nextSplitPiece(const Prog &prog, const uint8_t *s, uint32_t len, uint32_t cur,

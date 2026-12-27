@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The Unicode replacement changes are licensed under LicenseRef-MITNAR-1.0.
 // UTF-8 Codepoint-Aware GPU PikeVM / Thompson NFA Regex Engine & Fused List Ops:
 //   - Full Unicode character class ranges (e.g. Cyrillic, Greek, Latin-Extended)
 //   - REGEXP_MATCHES, REGEXP_FULL_MATCH, REGEXP_EXTRACT, REGEXP_REPLACE
@@ -6,6 +7,7 @@
 // Portable NVIDIA CUDA & AMD ROCm HIP (zero warp-width assumptions).
 #pragma once
 
+#include "common/text_and_format/regex_replace.hpp"
 #include "common/text_and_format/unicode_case_strip_lut.hpp"
 #include "string/string_extended_ops_common.hpp"
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
@@ -675,6 +677,10 @@ inline bool CompileUniRegexHost(const char *pat, uint32_t pat_len, const char *o
     UniCompiler comp(reinterpret_cast<const uint8_t *>(pat), pat_len, prog_out, lit_mode);
     if (!comp.Compile()) return false;
     if (group_idx >= kUniMaxCaptures) return false;
+    if (op_mode == kUniModeReplace) {
+        tenzza::common::text::PrepareRegexRewrite(prog_out.rewrite, prog_out.rewrite_len,
+                                                 prog_out.num_groups, prog_out.global_rep != 0u);
+    }
     // Detect pure greedy <kUiClass>+ (e.g. [0-9]+, \d+, \w+, [a-z]+) for linear-scan fast path.
     auto skip_eps = [&](uint8_t pc) -> uint8_t {
         for (uint32_t s = 0u; s < prog_out.num_inst && pc < prog_out.num_inst; ++s) {
@@ -859,41 +865,6 @@ __device__ __noinline__ bool FindUniRegexMatchDev(const UniRegexProg &prog, cons
     return found;
 }
 
-__device__ __forceinline__ uint32_t WriteUniRewriteDev(const UniRegexProg &prog, const uint8_t *s,
-                                                       const int32_t *slots, uint32_t nslots,
-                                                       uint8_t *dst_or_null) {
-    uint32_t out = 0u;
-    for (uint32_t i = 0u; i < prog.rewrite_len; ++i) {
-        const uint8_t c = prog.rewrite[i];
-        if (c == '\\' && i + 1u < prog.rewrite_len) {
-            const uint8_t nx = prog.rewrite[i + 1u];
-            if (nx == '\\') {
-                if (dst_or_null) dst_or_null[out] = '\\';
-                ++out;
-                ++i;
-                continue;
-            }
-            if (nx >= '0' && nx <= '9') {
-                const uint32_t g = static_cast<uint32_t>(nx - '0');
-                if (g * 2u + 1u < nslots && slots[g * 2u] >= 0 &&
-                    slots[g * 2u + 1u] >= slots[g * 2u]) {
-                    const uint32_t gs = static_cast<uint32_t>(slots[g * 2u]);
-                    const uint32_t ge = static_cast<uint32_t>(slots[g * 2u + 1u]);
-                    if (dst_or_null) {
-                        for (uint32_t k = gs; k < ge; ++k) dst_or_null[out + (k - gs)] = s[k];
-                    }
-                    out += (ge - gs);
-                }
-                ++i;
-                continue;
-            }
-        }
-        if (dst_or_null) dst_or_null[out] = c;
-        ++out;
-    }
-    return out;
-}
-
 __device__ __forceinline__ bool FindUniRegexMatchDispatchDev(const UniRegexProg &prog,
                                                              const uint8_t *s, uint32_t len,
                                                              uint32_t search_from, bool full_match,
@@ -916,48 +887,16 @@ __device__ __forceinline__ uint32_t EvalUniReplaceRowDev(const UniRegexProg &pro
                                                          bool &ovf) {
     const uint32_t nslots = static_cast<uint32_t>(prog.num_groups) * 2u;
     int32_t slots[kUniMaxCaptures * 2u];
-    uint32_t out = 0u;
-    uint32_t last_end = 0u;
-    uint32_t search_pos = 0u;
-    while (search_pos <= len) {
-        if (!FindUniRegexMatchDispatchDev(prog, s, len, search_pos, false, slots, nslots, ovf)) {
-            break;
-        }
-        if (ovf) break;
-        const uint32_t ms = static_cast<uint32_t>(slots[0]);
-        const uint32_t me = static_cast<uint32_t>(slots[1]);
-        if (dst_or_null) {
-            for (uint32_t k = last_end; k < ms; ++k) dst_or_null[out++] = s[k];
-        } else {
-            out += (ms - last_end);
-        }
-        out += WriteUniRewriteDev(prog, s, slots, nslots,
-                                  dst_or_null ? (dst_or_null + out) : nullptr);
-        last_end = me;
-        if (prog.global_rep == 0u) break;
-        if (me > search_pos) {
-            search_pos = me;
-        } else {
-            if (me >= len) break;
-            uint32_t st = 0u;
-            (void)DecodeUtf8Step(s, me, len, st);
-            if (dst_or_null) {
-                for (uint32_t k = 0u; k < st; ++k) dst_or_null[out++] = s[me + k];
-            } else {
-                out += st;
-            }
-            last_end = me + st;
-            search_pos = me + st;
-        }
+    tenzza::common::text::RegexReplaceWriter writer{s, len, dst_or_null};
+    while (FindUniRegexMatchDispatchDev(prog, s, len, writer.pos, false, slots, nslots, ovf) && !ovf) {
+        if (!writer.Consume(slots, prog.rewrite, prog.rewrite_len, prog.global_rep != 0u)) break;
     }
-    if (last_end < len) {
-        if (dst_or_null) {
-            for (uint32_t k = last_end; k < len; ++k) dst_or_null[out++] = s[k];
-        } else {
-            out += (len - last_end);
-        }
+    const uint64_t bytes = writer.Finish();
+    if (bytes > kMaxU32) {
+        ovf = true;
+        return 0u;
     }
-    return out;
+    return static_cast<uint32_t>(bytes);
 }
 
 __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg &prog,
