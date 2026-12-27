@@ -21,6 +21,7 @@
 #include "plan/pipeline_ir.hpp"
 #include "plan/plan_json_serializer.hpp"
 #include "tenzza_extension.hpp"
+#include "scan_stats_test.hpp"
 
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/enums/join_type.hpp"
@@ -199,6 +200,8 @@ void TestColumnStatsProviderAndCostHelpers() {
     CHECK_TRUE(s_tag.has_stats && s_tag.has_max_str_len, "tag has max_str_len");
     CHECK_TRUE(s_tag.max_str_len == 24u, "tag max_str_len == 24");
     CHECK_TRUE(s_tag.avg_str_len == 12u, "tag avg_str_len == Clamp(24/2, 4, 64) == 12");
+
+    TestBoundScanStatistics(con, *scan, provider, CheckTrue);
 
     // O(1) fallback defaults when scan has no bind_data.
     vector<LogicalType> syn_types;

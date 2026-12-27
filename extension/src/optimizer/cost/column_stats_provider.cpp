@@ -55,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
@@ -63,6 +64,31 @@
 
 namespace duckdb {
 namespace tenzza {
+
+// A scan borrows its bind data only for one propagation pass. Resolve its identity,
+// cardinality and immutable footer once, including for filters outside the projection.
+class BoundScanStats {
+public:
+    enum class Request { Columns, Identity, ExactRows, Estimate };
+    BoundScanStats(const ColumnStatsProvider &provider, ClientContext *ctx, const ExecNode &scan,
+                   Request request = Request::Columns);
+
+    bool QueryOutput(size_t index, ColumnStatSummary &out) const;
+    bool QueryPhysical(column_t column, const LogicalType &type, ColumnStatSummary &out) const;
+
+    uint64_t table_hash = 0;
+    uint64_t committed_epoch = 0;
+    uint64_t rows = 0;
+    bool exact = false;
+
+private:
+    const ColumnStatsProvider &provider;
+    ClientContext *ctx;
+    const ExecNode &scan;
+    std::shared_ptr<TzdbTableHandle> tz;
+    std::shared_ptr<const ParquetCachedMetadata> parquet;
+    std::shared_ptr<const VortexCachedMetadata> vortex;
+};
 
 namespace {
 
@@ -659,32 +685,10 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
     return true;
 }
 
-bool TryPopulateFromCachedParquetOrVortex(const ExecNode &scan,
-                                          column_t phys_col,
-                                          const LogicalType &col_type,
-                                          ColumnStatSummary &out) {
-#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
-    std::string local_path;
-    struct stat st;
-    if (!TryExtractLocalFilePathFromMultiFileBind(ActiveScanBindData(scan), local_path) ||
-        ::stat(local_path.c_str(), &st) != 0) {
-        return false;
-    }
-    const bool is_vortex = (scan.kind == ExecNodeKind::DIRECT_STORAGE_SCAN &&
-                            scan.direct_storage.expected_backend == StorageBackendKind::VORTEX);
-    if (is_vortex) {
-        const std::shared_ptr<const VortexCachedMetadata> vmeta =
-            LocalFileMetadataCache::Instance().LookupVortex(
-                MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::VORTEX));
-        if (!vmeta) return false;
-        out = MakeDefaultColumnStat(col_type, vmeta->total_row_count);
-        out.has_stats = true;
-        return true;
-    }
-
-    const std::shared_ptr<const ParquetCachedMetadata> meta =
-        LocalFileMetadataCache::Instance().LookupParquet(
-            MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::PARQUET));
+bool TryPopulateFromCachedParquet(const std::shared_ptr<const ParquetCachedMetadata> &meta,
+                                   column_t phys_col,
+                                   const LogicalType &col_type,
+                                   ColumnStatSummary &out) {
     if (!meta || meta->file_meta.row_groups.empty()) return false;
 
     const size_t num_rgs = meta->file_meta.row_groups.size();
@@ -814,10 +818,6 @@ bool TryPopulateFromCachedParquetOrVortex(const ExecNode &scan,
         out.max_str_len = std::max<uint32_t>(out.avg_str_len * 2u, 16u);
     }
     return true;
-#else
-    (void)scan; (void)phys_col; (void)col_type; (void)out;
-    return false;
-#endif
 }
 
 bool HasUncommittedLocalStorage(ClientContext *ctx, DuckTableEntry &dt) {
@@ -1565,13 +1565,8 @@ void PropagateStatsPostOrder(ClientContext *ctx,
     uint64_t table_hash = 0ULL;
     uint64_t committed_epoch = 0ULL;
 
-    if (node.kind == ExecNodeKind::SEQ_SCAN || node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
-        provider.ResolveScanIdentity(ctx, node, table_hash, committed_epoch);
-        if (table_hash == 0ULL && pre_table_hash != 0ULL && !ActiveScanBindData(node)) {
-            table_hash = pre_table_hash;
-            committed_epoch = pre_epoch;
-        }
-    } else if (!node.children.empty()) {
+    if (!node.children.empty() && node.kind != ExecNodeKind::SEQ_SCAN &&
+        node.kind != ExecNodeKind::DIRECT_STORAGE_SCAN) {
         bool any_unidentified_child = false;
         for (size_t c = 0u; c < node.children.size(); ++c) {
             if (!node.children[c]) continue;
@@ -1598,10 +1593,6 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         table_hash = pre_table_hash;
         committed_epoch = pre_epoch;
     }
-
-    st.source_table_hash = table_hash;
-    st.source_committed_epoch = committed_epoch;
-    st.stage_fingerprint = ComputeNodeStageFingerprint(node, table_hash);
 
     switch (node.kind) {
     case ExecNodeKind::EMPTY_RESULT:
@@ -1644,11 +1635,15 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         break;
     case ExecNodeKind::SEQ_SCAN:
     case ExecNodeKind::DIRECT_STORAGE_SCAN: {
-        uint64_t exact_scan_rows = 0ULL;
-        const bool has_exact_rows = provider.HasExactScanRowCount(ctx, node, exact_scan_rows);
-        const uint64_t base_rows =
-            ClampRows(has_exact_rows ? exact_scan_rows : provider.EstimateScanRowCount(ctx, node));
-        if (has_exact_rows) {
+        const BoundScanStats stats(provider, ctx, node);
+        table_hash = stats.table_hash;
+        committed_epoch = stats.committed_epoch;
+        if (!table_hash && pre_table_hash && !ActiveScanBindData(node)) {
+            table_hash = pre_table_hash;
+            committed_epoch = pre_epoch;
+        }
+        const uint64_t base_rows = ClampRows(stats.rows);
+        if (stats.exact) {
             st.row_count_trust = DataFeatureTrust::StorageMetadataExact;
             st.exact_row_upper_bound = base_rows;
         } else if (!ActiveScanBindData(node) && pre_populated && pre_row_trust != DataFeatureTrust::UnverifiedEstimate) {
@@ -1657,7 +1652,7 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         }
         st.col_stats.resize(node.output_types.size());
         for (size_t i = 0u; i < node.output_types.size(); ++i) {
-            if (!provider.QueryScanColumnStats(ctx, node, i, st.col_stats[i]) &&
+            if (!stats.QueryOutput(i, st.col_stats[i]) &&
                 !ActiveScanBindData(node) && pre_populated && i < node.est_stats.col_stats.size() &&
                 node.est_stats.col_stats[i].has_stats) {
                 st.col_stats[i] = node.est_stats.col_stats[i];
@@ -1668,61 +1663,57 @@ void PropagateStatsPostOrder(ClientContext *ctx,
             (node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN && node.direct_storage.table_filters)
                 ? node.direct_storage.table_filters.get()
                 : node.table_filters.get();
-        if (tfs != nullptr) {
-            const bool is_direct = (node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN);
-            for (map<idx_t, unique_ptr<TableFilter>>::const_iterator it = tfs->filters.begin();
-                 it != tfs->filters.end(); ++it) {
+        if (tfs != nullptr && !tfs->filters.empty()) {
+            // Direct filters use physical IDs. Sequential filters use positions in
+            // column_ids, which projection_ids may reorder, duplicate or omit.
+            const bool direct = node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN;
+            const bool positional = !direct && node.projection_ids.empty();
+            const bool single = tfs->filters.size() == 1u;
+            std::unordered_map<idx_t, size_t> outputs;
+            size_t single_output = st.col_stats.size();
+            if (!positional) {
+                if (!single) outputs.reserve(st.col_stats.size());
+                for (size_t i = 0; i < st.col_stats.size(); ++i) {
+                    column_t key;
+                    if (direct) {
+                        if (!ResolveScanPhysicalCol(node, i, key)) continue;
+                    } else {
+                        if (i >= node.projection_ids.size()) break;
+                        key = node.projection_ids[i];
+                    }
+                    if (!single) {
+                        outputs.emplace(key, i);
+                    } else if (key == tfs->filters.begin()->first) {
+                        single_output = i;
+                        break;
+                    }
+                }
+            }
+            for (auto it = tfs->filters.begin(); it != tfs->filters.end(); ++it) {
                 if (!it->second) continue;
-                const idx_t filter_key = it->first;
+                const idx_t key = it->first;
+                size_t index = positional ? static_cast<size_t>(key) : single_output;
+                if (!positional && !single) {
+                    const auto hit = outputs.find(key);
+                    if (hit != outputs.end()) index = hit->second;
+                }
                 const ColumnStatSummary *cs = nullptr;
                 ColumnStatSummary unprojected_stat;
-                if (is_direct) {
-                    // DIRECT_STORAGE_SCAN table_filters are keyed directly by physical column index.
-                    const column_t target_phys = static_cast<column_t>(filter_key);
-                    for (size_t out_i = 0u; out_i < st.col_stats.size(); ++out_i) {
-                        column_t out_phys = 0u;
-                        if (ResolveScanPhysicalCol(node, out_i, out_phys) &&
-                            out_phys == target_phys) {
-                            cs = &st.col_stats[out_i];
-                            break;
-                        }
-                    }
-                    if (cs == nullptr) {
-                        const LogicalType ftype =
-                            (filter_key < node.direct_storage.returned_types.size())
-                                ? node.direct_storage.returned_types[filter_key]
-                                : LogicalType::SQLNULL;
-                        provider.QueryScanPhysicalColumnStats(
-                            ctx, node, target_phys, ftype, unprojected_stat);
+                if (index < st.col_stats.size()) {
+                    cs = &st.col_stats[index];
+                } else if (direct) {
+                    const auto &types = node.direct_storage.returned_types;
+                    stats.QueryPhysical(key, key < types.size() ? types[key] : LogicalType::SQLNULL,
+                                        unprojected_stat);
+                    cs = &unprojected_stat;
+                } else if (key < node.column_ids.size()) {
+                    const auto &cid = node.column_ids[key];
+                    if (!cid.IsRowIdColumn() && !cid.IsVirtualColumn() && !cid.IsEmptyColumn()) {
+                        const column_t phys = cid.GetPrimaryIndex();
+                        const auto &types = node.scan_returned_types;
+                        stats.QueryPhysical(phys, phys < types.size() ? types[phys] : LogicalType::SQLNULL,
+                                            unprojected_stat);
                         cs = &unprojected_stat;
-                    }
-                } else {
-                    // SEQ_SCAN table_filters are keyed by rel_col index into node.column_ids.
-                    if (!node.projection_ids.empty()) {
-                        for (size_t out_i = 0u;
-                             out_i < node.projection_ids.size() && out_i < st.col_stats.size();
-                             ++out_i) {
-                            if (node.projection_ids[out_i] == filter_key) {
-                                cs = &st.col_stats[out_i];
-                                break;
-                            }
-                        }
-                    } else if (filter_key < st.col_stats.size()) {
-                        cs = &st.col_stats[filter_key];
-                    }
-                    if (cs == nullptr && filter_key < node.column_ids.size()) {
-                        const ColumnIndex &cid = node.column_ids[filter_key];
-                        if (!cid.IsRowIdColumn() && !cid.IsVirtualColumn() &&
-                            !cid.IsEmptyColumn()) {
-                            const column_t phys_col = cid.GetPrimaryIndex();
-                            const LogicalType ftype =
-                                (phys_col < node.scan_returned_types.size())
-                                    ? node.scan_returned_types[phys_col]
-                                    : LogicalType::SQLNULL;
-                            provider.QueryScanPhysicalColumnStats(
-                                ctx, node, phys_col, ftype, unprojected_stat);
-                            cs = &unprojected_stat;
-                        }
                     }
                 }
                 sel *= EstimateTableFilterSelectivity(*it->second, cs, base_rows, 0);
@@ -2110,6 +2101,10 @@ void PropagateStatsPostOrder(ClientContext *ctx,
     }
     }
 
+    st.source_table_hash = table_hash;
+    st.source_committed_epoch = committed_epoch;
+    st.stage_fingerprint = ComputeNodeStageFingerprint(node, table_hash);
+
     uint64_t observed_vram = 0ULL;
     const bool is_join_breaker =
         (node.kind == ExecNodeKind::COMPARISON_JOIN || node.kind == ExecNodeKind::ANY_JOIN ||
@@ -2137,10 +2132,10 @@ void PropagateStatsPostOrder(ClientContext *ctx,
     st.est_row_bytes = EstimateRowBytes(node.output_types, st.col_stats);
     st.est_vram_bytes = (observed_vram > 0ULL) ? observed_vram : EstimateBreakerVramBytes(node, st);
     st.populated = true;
-    node.est_stats = st;
+    node.est_stats = std::move(st);
     node.phys_plan.exec_node = &node;
-    node.phys_plan.estimated_rows = st.est_rows;
-    node.phys_plan.estimated_vram_bytes = st.est_vram_bytes;
+    node.phys_plan.estimated_rows = node.est_stats.est_rows;
+    node.phys_plan.estimated_vram_bytes = node.est_stats.est_vram_bytes;
     node.phys_plan.is_pipeline_breaker = IsExecNodePipelineBreaker(node.kind);
 }
 
@@ -2284,155 +2279,142 @@ void ColumnStatsProvider::StoreCachedColumn(const ColCacheKey &key,
     }
 }
 
-void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx,
-                                              const ExecNode &scan,
-                                              uint64_t &table_hash_out,
-                                              uint64_t &committed_epoch_out) const {
-    table_hash_out = 0ULL;
-    committed_epoch_out = 0ULL;
-    const FunctionData *bind_ptr = ActiveScanBindData(scan);
-    if (bind_ptr == nullptr) return;
-
-    const std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(bind_ptr);
+BoundScanStats::BoundScanStats(const ColumnStatsProvider &source, ClientContext *client,
+                               const ExecNode &node, Request request)
+    : provider(source), ctx(client), scan(node) {
+    const bool identify = request == Request::Columns || request == Request::Identity;
+    const FunctionData *bind = ActiveScanBindData(scan);
+    tz = GetTzdbHandleFromBindData(bind);
     if (tz) {
-        table_hash_out = tz->table_hash();
-        uint64_t ep = kFnvOffsetBasis;
-        FnvMixU64(ep, static_cast<uint64_t>(tz->mtime_sec()));
-        FnvMixU64(ep, static_cast<uint64_t>(tz->mtime_nsec()));
-        FnvMixU64(ep, tz->file_size());
-        FnvMixU64(ep, tz->total_rows());
-        committed_epoch_out = ep;
+        exact = true;
+        rows = tz->total_rows();
+        if (identify) {
+            table_hash = tz->table_hash();
+            committed_epoch = kFnvOffsetBasis;
+            FnvMixU64(committed_epoch, static_cast<uint64_t>(tz->mtime_sec()));
+            FnvMixU64(committed_epoch, static_cast<uint64_t>(tz->mtime_nsec()));
+            FnvMixU64(committed_epoch, tz->file_size());
+            FnvMixU64(committed_epoch, rows);
+        }
         return;
     }
-    const TableScanBindData *ts = dynamic_cast<const TableScanBindData *>(bind_ptr);
-    if (ts != nullptr) {
-        DuckTableEntry *dt = dynamic_cast<DuckTableEntry *>(&ts->table);
-        if (dt != nullptr) {
-            if (HasUncommittedLocalStorage(ctx, *dt)) {
+    const auto *ts = dynamic_cast<const TableScanBindData *>(bind);
+    auto *dt = ts ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
+    if (dt && !HasUncommittedLocalStorage(ctx, *dt)) {
+        exact = true;
+        rows = static_cast<uint64_t>(dt->GetStorage().GetTotalRows());
+        if (identify) {
+            table_hash = kFnvOffsetBasis;
+            FnvMixString(table_hash, dt->name);
+            FnvMixU64(table_hash, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dt->GetStorage())));
+            committed_epoch = ComputeVersionedGpuTableHash(*dt);
+        }
+        return;
+    }
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+    std::string local_path;
+    if (!dt && TryExtractLocalFilePathFromMultiFileBind(bind, local_path)) {
+        struct stat st;
+        if (identify) {
+            table_hash = kFnvOffsetBasis;
+            FnvMixString(table_hash, local_path);
+        }
+        // Derive the epoch and acquire the cached footer from the same stat result.
+        if (::stat(local_path.c_str(), &st) == 0) {
+            const auto key = MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::PARQUET);
+            if (identify) {
+                committed_epoch = kFnvOffsetBasis;
+                FnvMixU64(committed_epoch, key.size);
+                FnvMixU64(committed_epoch, static_cast<uint64_t>(key.mtime_sec));
+                FnvMixU64(committed_epoch, static_cast<uint64_t>(key.mtime_nsec));
+            }
+            if (request == Request::Identity) return;
+            auto &cache = LocalFileMetadataCache::Instance();
+            parquet = cache.LookupParquet(key);
+            if (!parquet || (scan.kind == ExecNodeKind::DIRECT_STORAGE_SCAN &&
+                             scan.direct_storage.expected_backend == StorageBackendKind::VORTEX)) {
+                vortex = cache.LookupVortex(MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::VORTEX));
+            }
+            if (parquet || vortex) {
+                rows = parquet ? parquet->total_row_count : vortex->total_row_count;
+                exact = true;
                 return;
             }
-            uint64_t th = kFnvOffsetBasis;
-            FnvMixString(th, dt->name);
-            FnvMixU64(th, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dt->GetStorage())));
-            table_hash_out = th;
-            committed_epoch_out = ComputeVersionedGpuTableHash(*dt);
-            return;
-        }
-    }
-#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
-    std::string local_path;
-    if (TryExtractLocalFilePathFromMultiFileBind(bind_ptr, local_path)) {
-        uint64_t th = kFnvOffsetBasis;
-        FnvMixString(th, local_path);
-        table_hash_out = th;
-        struct stat st;
-        if (::stat(local_path.c_str(), &st) == 0) {
-            const FileMetaCacheKey k = MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::PARQUET);
-            uint64_t ep = kFnvOffsetBasis;
-            FnvMixU64(ep, k.size);
-            FnvMixU64(ep, static_cast<uint64_t>(k.mtime_sec));
-            FnvMixU64(ep, static_cast<uint64_t>(k.mtime_nsec));
-            committed_epoch_out = ep;
         }
     }
 #endif
-}
-
-bool ColumnStatsProvider::HasExactScanRowCount(ClientContext *ctx,
-                                               const ExecNode &scan,
-                                               uint64_t &exact_rows_out) const {
-    exact_rows_out = 0ULL;
-    const FunctionData *bind_ptr = ActiveScanBindData(scan);
-    const std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(bind_ptr);
-    if (tz) {
-        exact_rows_out = tz->total_rows();
-        return true;
-    }
-#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
-    std::string local_path;
-    struct stat st;
-    if (TryExtractLocalFilePathFromMultiFileBind(bind_ptr, local_path) &&
-        ::stat(local_path.c_str(), &st) == 0) {
-        const std::shared_ptr<const ParquetCachedMetadata> pmeta =
-            LocalFileMetadataCache::Instance().LookupParquet(
-                MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::PARQUET));
-        if (pmeta) {
-            exact_rows_out = pmeta->total_row_count;
-            return true;
-        }
-        const std::shared_ptr<const VortexCachedMetadata> vmeta =
-            LocalFileMetadataCache::Instance().LookupVortex(
-                MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::VORTEX));
-        if (vmeta) {
-            exact_rows_out = vmeta->total_row_count;
-            return true;
-        }
-    }
-#endif
-    if (bind_ptr != nullptr) {
-        const TableScanBindData *ts = dynamic_cast<const TableScanBindData *>(bind_ptr);
-        DuckTableEntry *dt = (ts != nullptr) ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
-        if (dt != nullptr && !HasUncommittedLocalStorage(ctx, *dt)) {
-            exact_rows_out = static_cast<uint64_t>(dt->GetStorage().GetTotalRows());
-            return true;
-        }
-    }
-    return false;
-}
-
-uint64_t ColumnStatsProvider::EstimateScanRowCount(ClientContext *ctx,
-                                                   const ExecNode &scan) const {
-    uint64_t exact_rows = 0ULL;
-    if (HasExactScanRowCount(ctx, scan, exact_rows)) return exact_rows;
-    const FunctionData *bind_ptr = ActiveScanBindData(scan);
-    if (bind_ptr != nullptr && ctx != nullptr && scan.table_function.cardinality != nullptr) {
+    if (request == Request::Identity || request == Request::ExactRows) return;
+    rows = scan.has_estimated_cardinality ? scan.estimated_cardinality : kDefaultUnknownScanRows;
+    if (bind && ctx && scan.table_function.cardinality) {
         try {
-            unique_ptr<NodeStatistics> ns = scan.table_function.cardinality(*ctx, bind_ptr);
-            if (ns && ns->has_estimated_cardinality) return static_cast<uint64_t>(ns->estimated_cardinality);
+            auto ns = scan.table_function.cardinality(*ctx, bind);
+            if (ns && ns->has_estimated_cardinality) rows = static_cast<uint64_t>(ns->estimated_cardinality);
         } catch (...) {
         }
     }
-    return scan.has_estimated_cardinality ? scan.estimated_cardinality : kDefaultUnknownScanRows;
 }
 
-bool ColumnStatsProvider::QueryScanPhysicalColumnStats(ClientContext *ctx,
-                                                       const ExecNode &scan,
-                                                       column_t phys_col,
-                                                       const LogicalType &col_type,
-                                                       ColumnStatSummary &out) const {
-    const uint64_t est_rows = EstimateScanRowCount(ctx, scan);
-    uint64_t table_hash = 0ULL;
-    uint64_t committed_epoch = 0ULL;
-    ResolveScanIdentity(ctx, scan, table_hash, committed_epoch);
-    const ColCacheKey ckey = {table_hash, committed_epoch, static_cast<uint64_t>(phys_col)};
-    if (table_hash != 0ULL && LookupCachedColumn(ckey, out)) return out.has_stats;
+bool BoundScanStats::QueryPhysical(column_t phys_col, const LogicalType &type, ColumnStatSummary &out) const {
+    const ColumnStatsProvider::ColCacheKey key = {table_hash, committed_epoch, static_cast<uint64_t>(phys_col)};
+    if (table_hash && provider.LookupCachedColumn(key, out)) return out.has_stats;
 
-    const std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(ActiveScanBindData(scan));
-    if ((tz && phys_col < tz->num_cols() &&
-         TryPopulateFromTzdb(tz, static_cast<uint32_t>(phys_col), out)) ||
-        TryPopulateFromCachedParquetOrVortex(scan, phys_col, col_type, out) ||
-        TryPopulateFromDuckDbBaseStats(ctx, scan, phys_col, est_rows, out)) {
-        if (table_hash != 0ULL) StoreCachedColumn(ckey, out);
-        return true;
+    const bool is_vortex = scan.kind == ExecNodeKind::DIRECT_STORAGE_SCAN &&
+                           scan.direct_storage.expected_backend == StorageBackendKind::VORTEX;
+    bool found = false;
+    if (tz && phys_col < tz->num_cols()) {
+        found = TryPopulateFromTzdb(tz, static_cast<uint32_t>(phys_col), out);
+    } else if (is_vortex && vortex) {
+        out = MakeDefaultColumnStat(type, vortex->total_row_count);
+        out.has_stats = true;
+        found = true;
+    } else if (!is_vortex && parquet) {
+        found = TryPopulateFromCachedParquet(parquet, phys_col, type, out);
     }
-
-    out = MakeDefaultColumnStat(col_type, est_rows);
-    return false;
-}
-
-bool ColumnStatsProvider::QueryScanColumnStats(ClientContext *ctx,
-                                               const ExecNode &scan,
-                                               size_t out_col_idx,
-                                               ColumnStatSummary &out) const {
-    const LogicalType col_type = (out_col_idx < scan.output_types.size())
-                                     ? scan.output_types[out_col_idx]
-                                     : LogicalType::SQLNULL;
-    column_t phys_col = 0u;
-    if (!ResolveScanPhysicalCol(scan, out_col_idx, phys_col)) {
-        out = MakeDefaultColumnStat(col_type, EstimateScanRowCount(ctx, scan));
+    if (!found && !TryPopulateFromDuckDbBaseStats(ctx, scan, phys_col, rows, out)) {
+        out = MakeDefaultColumnStat(type, rows);
         return false;
     }
-    return QueryScanPhysicalColumnStats(ctx, scan, phys_col, col_type, out);
+    if (table_hash) provider.StoreCachedColumn(key, out);
+    return true;
+}
+
+bool BoundScanStats::QueryOutput(size_t index, ColumnStatSummary &out) const {
+    const LogicalType type = index < scan.output_types.size() ? scan.output_types[index] : LogicalType::SQLNULL;
+    column_t phys_col = 0u;
+    if (!ResolveScanPhysicalCol(scan, index, phys_col)) {
+        out = MakeDefaultColumnStat(type, rows);
+        return false;
+    }
+    return QueryPhysical(phys_col, type, out);
+}
+
+void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx, const ExecNode &scan,
+                                             uint64_t &table_hash_out, uint64_t &committed_epoch_out) const {
+    const BoundScanStats stats(*this, ctx, scan, BoundScanStats::Request::Identity);
+    table_hash_out = stats.table_hash;
+    committed_epoch_out = stats.committed_epoch;
+}
+
+bool ColumnStatsProvider::HasExactScanRowCount(ClientContext *ctx, const ExecNode &scan,
+                                             uint64_t &exact_rows_out) const {
+    const BoundScanStats stats(*this, ctx, scan, BoundScanStats::Request::ExactRows);
+    exact_rows_out = stats.rows;
+    return stats.exact;
+}
+
+uint64_t ColumnStatsProvider::EstimateScanRowCount(ClientContext *ctx, const ExecNode &scan) const {
+    return BoundScanStats(*this, ctx, scan, BoundScanStats::Request::Estimate).rows;
+}
+
+bool ColumnStatsProvider::QueryScanPhysicalColumnStats(ClientContext *ctx, const ExecNode &scan,
+                                                      column_t phys_col, const LogicalType &col_type,
+                                                      ColumnStatSummary &out) const {
+    return BoundScanStats(*this, ctx, scan).QueryPhysical(phys_col, col_type, out);
+}
+
+bool ColumnStatsProvider::QueryScanColumnStats(ClientContext *ctx, const ExecNode &scan,
+                                              size_t out_col_idx, ColumnStatSummary &out) const {
+    return BoundScanStats(*this, ctx, scan).QueryOutput(out_col_idx, out);
 }
 
 bool TryResolveHardDomainTypeBound(const LogicalType &col_type, uint64_t &domain_bound_out) {

@@ -108,6 +108,8 @@ public:
     void ClearCache();
 
 private:
+    friend class BoundScanStats;
+
     struct ColCacheKey {
         uint64_t table_hash;
         uint64_t committed_epoch;
