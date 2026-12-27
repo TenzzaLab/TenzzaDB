@@ -9,6 +9,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/allocator.hpp"
@@ -364,6 +365,7 @@ bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const Exe
              (!key_fn.children[2] || !TryExtractConstExactInt64Local(*key_fn.children[2], slice_len)))) {
             return false;
         }
+        if (!NormalizeSubstringSlice(key_fn, start_pos, slice_len)) return false;
         slice_desc.start_pos = start_pos;
         slice_desc.slice_len = slice_len;
         slice_desc.is_utf8 = 1u;

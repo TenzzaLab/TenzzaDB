@@ -7,6 +7,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -1332,7 +1333,8 @@ bool TryMatchNativeTransientDictChain(const Expression &ke, std::vector<TenzzaTr
         else if (c == "rtrim" && fn.children.size() == 1u) d.op_kind = TENZZA_TDICT_OP_RTRIM_WS;
         else if (c == "substring" && (fn.children.size() == 2u || fn.children.size() == 3u) && fn.children[1]) {
             int64_t sp = 1LL, sl = -1LL; if (!expr_lower_detail::TryExtractConstInt64(*fn.children[1], sp)) return false;
-            if (fn.children.size() == 3u && (!fn.children[2] || !expr_lower_detail::TryExtractConstInt64(*fn.children[2], sl) || sl < 0LL)) return false;
+            if (fn.children.size() == 3u && (!fn.children[2] || !expr_lower_detail::TryExtractConstInt64(*fn.children[2], sl))) return false;
+            if (!NormalizeSubstringSlice(fn, sp, sl)) return false;
             d.op_kind = TENZZA_TDICT_OP_SUBSTRING_UTF8; d.param0 = sp; d.param1 = (fn.children.size() == 2u) ? -1LL : sl;
         } else if (c == "left" && fn.children.size() == 2u && fn.children[1]) {
             int64_t kl = 0LL; if (!expr_lower_detail::TryExtractConstInt64(*fn.children[1], kl) || kl < 0LL) return false;

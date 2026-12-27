@@ -8,6 +8,7 @@
 // and optional row filter bitmasks so masked-out rows perform zero string work.
 
 #include "string/string_extended_ops_common.hpp"
+#include "common/text_and_format/substring.hpp"
 
 namespace tenzza::string::ext {
 namespace {
@@ -393,7 +394,7 @@ __global__ void DynamicBinaryStrPredKernel(ExtStrInputDev hay, ExtStrInputDev nd
 
 template <bool SrcFsst>
 __global__ void DynamicSliceMeasureKernel(ExtStrInputDev src, DynIntInputDev arg1,
-                                          DynIntInputDev arg2, uint8_t has_arg2, uint8_t mode,
+                                          DynIntInputDev arg2, uint8_t has_arg2, uint8_t mode, bool clamp_start,
                                           const uint64_t *__restrict__ d_filter_bits,
                                           uint64_t row_count, uint32_t *__restrict__ d_rel_off,
                                           uint32_t *__restrict__ d_row_len,
@@ -453,6 +454,9 @@ __global__ void DynamicSliceMeasureKernel(ExtStrInputDev src, DynIntInputDev arg
                             if (u1_hi || (has_arg2 && u2_hi)) {
                                 r_err = true;
                             } else {
+                                if (clamp_start) {
+                                    v1 = tenzza::common::text::ClampAsciiCursor(slen, v1, v2);
+                                }
                                 ComputeSubstringSpanDev(ptr, slen, v1, v2, has_arg2 != 0u, rel_off,
                                                         out_len, r_err);
                             }
@@ -1325,13 +1329,15 @@ int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inp
     const uint32_t grid = GridBlocksFor(total_rows);
     const bool src_fsst = (src_dev.kind == kInVNativeFsst);
     if (is_slice_op) {
+        const bool clamp_start = mode == TENZZA_STR_DYN_SUBSTRING_UTF8 &&
+                                 sep_len == 1u && h_sep_or_null && h_sep_or_null[0] != 0;
         if (!src_fsst) {
             DynamicSliceMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, arg1_dev, arg2_dev, has_arg2, mode, d_filter_bits, total_rows, d_rel_off,
+                src_dev, arg1_dev, arg2_dev, has_arg2, mode, clamp_start, d_filter_bits, total_rows, d_rel_off,
                 d_row_len, d_offsets, b_valid.As<uint64_t>(), d_meta->flags, &d_meta->total_bytes);
         } else {
             DynamicSliceMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, arg1_dev, arg2_dev, has_arg2, mode, d_filter_bits, total_rows, d_rel_off,
+                src_dev, arg1_dev, arg2_dev, has_arg2, mode, clamp_start, d_filter_bits, total_rows, d_rel_off,
                 d_row_len, d_offsets, b_valid.As<uint64_t>(), d_meta->flags, &d_meta->total_bytes);
         }
     } else if (mode == TENZZA_STR_DYN_REVERSE) {

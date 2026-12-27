@@ -6,6 +6,7 @@
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
 #include "planner/scalar_value.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -910,7 +911,11 @@ bool ExprLoweringBuilder::LowerStringFunction(const BoundFunctionExpression &fn,
         int64_t c_start = 1, c_len = -1;
         const bool h_start = TryExtractConstInt64(*fn.children[1], c_start);
         const bool h_len = (fn.children.size() == 2) || TryExtractConstInt64(*fn.children[2], c_len);
-        if (IsDirectColumnExpr(*fn.children[0]) && h_start && h_len &&
+        if (!h_start || !h_len || (fn.children.size() == 3u && c_len < 0) ||
+            !NormalizeSubstringSlice(fn, c_start, c_len)) {
+            return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "substring requires checked dynamic slicing");
+        }
+        if (IsDirectColumnExpr(*fn.children[0]) &&
             out.string_ops.size() < 255u) {
             uint8_t col_idx = 0;
             if (FindOrAddInputColumn(*fn.children[0], col_idx)) {

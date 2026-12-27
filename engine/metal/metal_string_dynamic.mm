@@ -2,6 +2,7 @@
 // Native Metal UMA dynamic multi-column string ops (TenzzaStringDynamicMode 10..18)
 // and UTF-8 aware REVERSE (TENZZA_STR_OP_REVERSE = 33) with DuckDB 1.3.0 parity.
 #include "metal_context.hpp"
+#include "common/text_and_format/substring.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
 #include "common/text_and_format/unicode_grapheme_lut.hpp"
@@ -664,7 +665,12 @@ int32_t evalDynamicStringOp(const TenzzaColumnView *inputs, uint32_t numInputs, 
             bool rangeErr = false;
             if (mode == TENZZA_STR_DYN_SUBSTRING_UTF8) {
                 if (u1Hi || (hasArg2 && u2Hi)) rangeErr = true;
-                else computeSubstringSpan(sp, slen, v1, v2, hasArg2, rel, outLen, rangeErr);
+                else {
+                    if (sepLen == 1u && sep && sep[0]) {
+                        v1 = tenzza::common::text::ClampAsciiCursor(slen, v1, v2);
+                    }
+                    computeSubstringSpan(sp, slen, v1, v2, hasArg2, rel, outLen, rangeErr);
+                }
             } else {
                 computeLeftRightSpan(sp, slen, v1, u1Hi, mode == TENZZA_STR_DYN_RIGHT_UTF8, rel, outLen, rangeErr);
             }

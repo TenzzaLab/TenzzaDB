@@ -5,6 +5,7 @@
 #pragma once
 
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/regexp_literal.hpp"
 #include "tenzza_string_api.h"
@@ -392,9 +393,7 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
                  (!inner.children[2] || !TryExtractConstInt64Opt(client_opt, *inner.children[2], ln, sl)))) {
                 return false;
             }
-            if (!(sn || ln) &&
-                !(sp >= -4294967296LL && sp <= 4294967295LL &&
-                  (inner.children.size() == 2u || (sl >= 0LL && sl <= 4294967295LL)))) return false;
+            if (!sn && !ln && !NormalizeSubstringSlice(inner, sp, sl)) return false;
             out.desc.start_pos = sp;
             out.desc.slice_len = (inner.children.size() == 2u) ? -1LL : sl;
             return out.Finish(inner.children[0].get(),
@@ -648,6 +647,7 @@ inline bool MatchFusedStringComparison(ClientContext *client_opt,
              (!fn.children[2] || !TryExtractConstInt64Opt(client_opt, *fn.children[2], ln, lv)))) {
             return false;
         }
+        if (!pn && !ln && !NormalizeSubstringSlice(fn, pv, lv)) return false;
         out.desc.start_pos = pv;
         out.desc.slice_len = lv;
         out.arg0_store = rhs_str;

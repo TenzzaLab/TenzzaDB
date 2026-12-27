@@ -15,6 +15,7 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -182,7 +183,8 @@ bool MatchSingleOpDirectSlice(ClientContext *cli, const BoundFunctionExpression 
     if (ln == "substring" && (nc == 2u || nc == 3u) && fn.children[1]) {
         bool sn = false, ln_n = false; int64_t sp = 1LL, sl = -1LL;
         if (fused_stage_op::TryExtractConstInt64Opt(cli, *fn.children[1], sn, sp) && (nc == 2u || (fn.children[2] && fused_stage_op::TryExtractConstInt64Opt(cli, *fn.children[2], ln_n, sl)))) {
-            o.const_null = sn || ln_n; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SUBSTR; o.desc.slice_mode = 0u; o.desc.start_pos = sp; o.desc.slice_len = (nc == 2u) ? -1LL : (sl < 0LL ? 0LL : sl); return true;
+            if (!sn && !ln_n && !NormalizeSubstringSlice(fn, sp, sl)) return false;
+            o.const_null = sn || ln_n; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SUBSTR; o.desc.slice_mode = 0u; o.desc.start_pos = sp; o.desc.slice_len = sl; return true;
         }
         return false;
     }

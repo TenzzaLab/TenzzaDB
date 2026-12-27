@@ -21,6 +21,7 @@
 #include "executor/gpu_nested_expr.hpp"
 
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_text_format.hpp"
@@ -140,7 +141,7 @@ bool TryEvalTransientDictStringChainOnGpu(ExecRuntimeState &state, const DeviceT
             if (!TryExtractConstInt64Value(*cfn.children[1], sn, sp) ||
                 (cfn.children.size() == 3u && (!cfn.children[2] || !TryExtractConstInt64Value(*cfn.children[2], ln, sl)))) break;
             if (sn || ln) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-            if (sp < -4294967296LL || sp > 4294967295LL || (cfn.children.size() == 3u && (sl < 0LL || sl > 4294967295LL))) break;
+            if (!NormalizeSubstringSlice(cfn, sp, sl)) break;
             d.op_kind = TENZZA_TDICT_OP_SUBSTRING_UTF8; d.param0 = sp; d.param1 = (cfn.children.size() == 2u) ? -1LL : sl;
         } else if (cn == "left" && cfn.children.size() == 2u && cfn.children[1]) {
             bool ln = false; int64_t kl = 0LL;
@@ -1309,16 +1310,22 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state, const Devic
         const bool os = TryExtractConstInt64Value(*fn.children[1], sn, pos);
         const bool ol = fn.children.size() == 2u || TryExtractConstInt64Value(*fn.children[2], ln, len);
         if ((os && sn) || (fn.children.size() == 3u && ol && ln)) return null_ret();
-        if (os && ol && pos >= -4294967296LL && pos <= 4294967295LL && (fn.children.size() == 2u || (len >= 0LL && len <= 4294967295LL))) {
+        if (os && ol && NormalizeSubstringSlice(fn, pos, len)) {
             LoweredStringOp sop; sop.op_kind = TENZZA_STR_OP_SUBSTRING_UTF8; sop.has_slice_desc = true;
             sop.slice_desc.start_pos = pos; sop.slice_desc.slice_len = fn.children.size() == 2u ? -1LL : len; sop.slice_desc.is_utf8 = 1u;
             DeviceColumn r = EvaluateStringOpOnGpu(state, sop, eval_c(0u)); r.logical_type = fn.return_type; return r;
         }
         if (IsDynamicIntArgType(fn.children[1]->return_type) && (fn.children.size() == 2u || IsDynamicIntArgType(fn.children[2]->return_type))) {
-            DeviceColumn h = eval_c(0u), s = eval_c(1u), l, r;
+            auto index_arg = [&](size_t i) -> DeviceColumn {
+                const auto &arg = *fn.children[i];
+                if (arg.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return eval_c(i);
+                return MakeConstantColumnOnGpu(arg.Cast<BoundConstantExpression>().value, arg.return_type, 1ULL, state.device_id);
+            };
+            DeviceColumn h = eval_c(0u), s = index_arg(1u), l, r;
             std::vector<const DeviceColumn *> args = {&h, &s};
-            if (fn.children.size() == 3u) { l = eval_c(2u); args.push_back(&l); }
-            if (TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_SUBSTRING_UTF8), args, nullptr, 0u,
+            if (fn.children.size() == 3u) { l = index_arg(2u); args.push_back(&l); }
+            const char clamp = static_cast<char>(SubstringClampsStart(fn));
+            if (TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_SUBSTRING_UTF8), args, &clamp, 1u,
                                  fn.return_type, TENZZA_DTYPE_VARCHAR, "str.dynamic_substring", r)) return r;
         }
     }
