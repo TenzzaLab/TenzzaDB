@@ -13,7 +13,6 @@
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
-#include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_window_partitioned.hpp"
 #include "plan/func_alias_canonical.hpp"

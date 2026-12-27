@@ -7,7 +7,6 @@
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
-#include "executor/ops_join_sip.hpp"
 
 namespace duckdb {
 namespace tenzza {
