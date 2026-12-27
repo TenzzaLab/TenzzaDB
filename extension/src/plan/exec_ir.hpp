@@ -954,6 +954,16 @@ struct ExecNode {
           opt_dict_output_mask(0ULL) {}
 };
 
+inline void CopyDuckDbLogicalOpCardinality(ExecNode &node, const LogicalOperator &op) {
+    node.has_estimated_cardinality = op.has_estimated_cardinality;
+    node.estimated_cardinality = static_cast<uint64_t>(op.estimated_cardinality);
+}
+
+inline void InitDuckDbLogicalOpCardinality(LogicalOperator &op, idx_t rows) {
+    op.has_estimated_cardinality = true;
+    op.estimated_cardinality = rows;
+}
+
 struct ExecutionStats {
     std::string primary_variant;
     std::string primary_operator_family;

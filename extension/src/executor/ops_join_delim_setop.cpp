@@ -300,10 +300,10 @@ bool ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
                     shared_ptr<ColumnDataCollection> cc = pcoll; bool hok = true;
                     if (cand.proj_node) {
                         auto pc = make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client, cand.proj_node->output_types);
-                        if (TryExecuteHostProjectionOnCollection(state, *cand.proj_node, *cc, cand.scan_node->output_bindings, *pc)) cc = pc; else hok = false;
+                        if (ExecuteHostProjectionOnCollection(state, *cand.proj_node, *cc, cand.scan_node->output_bindings, *pc)) cc = pc; else hok = false;
                     }
                     if (hok) {
-                        auto oc = TryProjectHostCollectionByMap(state.exec_ctx.client, cc, (cand.probe_side == 0u) ? node.left_projection_map : node.right_projection_map, node.output_types);
+                        auto oc = ProjectHostCollectionByMap(state.exec_ctx.client, cc, (cand.probe_side == 0u) ? node.left_projection_map : node.right_projection_map, node.output_types);
                         if (oc && oc->ColumnCount() == node.output_bindings.size()) { out_table = MakeHostBackedTable(state, oc, node.output_bindings); return true; }
                     }
                 }

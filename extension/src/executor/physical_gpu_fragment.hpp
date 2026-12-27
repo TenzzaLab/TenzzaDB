@@ -31,7 +31,7 @@ namespace tenzza {
 class PhysicalGpuFragmentSource : public PhysicalOperator {
 public:
     PhysicalGpuFragmentSource(vector<LogicalType> types_p,
-                              idx_t estimated_cardinality_p,
+                              idx_t estimated_rows_p,
                               shared_ptr<FragmentPlan> fragment_plan_p,
                               shared_ptr<const FragmentLeafSourceSpec> leaf_spec_p,
                               shared_ptr<TenzzaClientContextState> hook_state_p,
@@ -94,7 +94,7 @@ private:
 class PhysicalGpuFragmentOperator : public PhysicalOperator {
 public:
     PhysicalGpuFragmentOperator(vector<LogicalType> types_p,
-                                idx_t estimated_cardinality_p,
+                                idx_t estimated_rows_p,
                                 shared_ptr<FragmentPlan> fragment_plan_p,
                                 shared_ptr<const FragmentStreamingOpSpec> streaming_spec_p,
                                 shared_ptr<TenzzaClientContextState> hook_state_p,

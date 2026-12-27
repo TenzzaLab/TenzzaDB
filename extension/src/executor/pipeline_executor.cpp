@@ -36,8 +36,8 @@
 namespace duckdb {
 namespace tenzza {
 
-bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state, const DeviceTable &tbl,
-                                         ColumnDataCollection &dst);
+bool DrainHostBackedTableToCollection(const ExecRuntimeState &state, const DeviceTable &tbl,
+                                      ColumnDataCollection &dst);
 
 namespace scan_source_detail {
 DeviceTable ExecuteUnifiedFilterNodeWithCb(ExecRuntimeState &state, const ExecNode &node,
@@ -158,19 +158,18 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
                                       AqeRuntimeDriver *aqe_driver_opt, uint32_t stream_slot) {
     CheckQueryCancelled(state.exec_ctx.client);
     ScopedPipelineFusionBoundary fusion_scope(state, node);
-    ScopedGpuProfileNode prof_node(state.profiler, PipelineNodeKindName(node.kind),
-                                   node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
+    ScopedGpuProfileNode prof_node(state.profiler, PipelineNodeKindName(node.kind), node);
 
     const DagSubtreeBinding *dag_binding =
         (state.dag_cte_cache != nullptr && state.dag_cte_cache->Summary().shared_groups > 0u)
             ? state.dag_cte_cache->FindBinding(node) : nullptr;
     if (dag_binding != nullptr) {
         DeviceTable hit;
-        bool ok = state.dag_cte_cache->TryFetchShared(*dag_binding, node, hit);
+        bool ok = state.dag_cte_cache->FetchShared(*dag_binding, node, hit);
         if (!ok && (dag_binding->is_rollup_consumer || dag_binding->superset_template != nullptr)) {
             ok = dag_binding->is_rollup_consumer
-                     ? TryExecuteRollupAggFromCachedProducer(state, node, *dag_binding, *state.dag_cte_cache, hit)
-                     : TryExecuteSubsumedAggSuperset(state, node, *dag_binding, *state.dag_cte_cache, hit);
+                     ? ExecuteRollupAggFromCachedProducer(state, node, *dag_binding, *state.dag_cte_cache, hit)
+                     : ExecuteSubsumedAggSuperset(state, node, *dag_binding, *state.dag_cte_cache, hit);
         }
         if (ok) {
             if (hit.bindings != node.output_bindings) hit.bindings = node.output_bindings;
@@ -203,7 +202,7 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
             res = scan_source_detail::ExecuteUnifiedProjectionNodeWithCb(state, node, &child_cb); break;
         case ExecNodeKind::AGGREGATE: {
             bool custom_ok = false;
-            { window_sort_setop_detail::ScopedWssActivePlanGuard rp(state, nullptr); custom_ok = TryExecuteCustomDistinctAggregateNode(state, node, res, nullptr); }
+            { window_sort_setop_detail::ScopedWssActivePlanGuard rp(state, nullptr); custom_ok = ExecuteCustomDistinctAggregateNode(state, node, res, nullptr); }
             if (!custom_ok) res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, node, nullptr, nullptr, nullptr, 0);
             break;
         }
@@ -429,25 +428,25 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
         if (IsPrimitivesEngineLoadedNow()) {
             std::vector<const ExecNode *> ops_bu; const ExecNode *leaf_scan = nullptr;
             if (scan_source_detail::UnwindLinearScanFilterProjChain(*root_opt, ops_bu, leaf_scan) && leaf_scan &&
-                scan_source_detail::TryExecuteScanFilterProjStageOnPipeline(rt, *root_opt, stream_ctx, stage_out)) {
+                scan_source_detail::ExecuteScanFilterProjStageOnPipeline(rt, *root_opt, stream_ctx, stage_out)) {
                 fast_handled = true; set_default_var("scan.filtered", "filtered_scan");
             }
-            if (!fast_handled && agg_sink_detail::TryExecuteScanFilterAggStageOnPipeline(rt, *root_opt, stream_ctx, &aqe_driver, stage_out, obs_in, obs_grp)) {
+            if (!fast_handled && agg_sink_detail::ExecuteScanFilterAggStageOnPipeline(rt, *root_opt, stream_ctx, &aqe_driver, stage_out, obs_in, obs_grp)) {
                 fast_handled = true; set_default_var("agg.a4_global_hash", "grouped_aggregate_scan");
             }
-            if (!fast_handled && agg_sink_detail::TryExecuteTopNAggStageOnPipeline(rt, *root_opt, stream_ctx, &aqe_driver, stage_out, obs_in, obs_grp)) {
+            if (!fast_handled && agg_sink_detail::ExecuteTopNAggStageOnPipeline(rt, *root_opt, stream_ctx, &aqe_driver, stage_out, obs_in, obs_grp)) {
                 fast_handled = true;
                 const bool t1 = (graph.execution_tier == ExecutionTier::Tier1Base);
                 set_default_var(t1 ? "agg.a4_global_hash" : "agg.a7_bloom_topk", t1 ? "grouped_aggregate_scan" : "grouped_agg_bloom_topk");
             }
-            if (!fast_handled && join_sink_detail::TryExecuteJoinStageOnPipeline(rt, *root_opt, stream_ctx, registry, &aqe_driver, stage_out, obs_bld, obs_in)) {
+            if (!fast_handled && join_sink_detail::ExecuteJoinStageOnPipeline(rt, *root_opt, stream_ctx, registry, &aqe_driver, stage_out, obs_bld, obs_in)) {
                 fast_handled = true; obs_build_rows_out = obs_bld; set_default_var("join.j2_chained", "gpu_join_pipeline");
             }
         }
         if (!fast_handled) stage_out = ExecutePipelineNodeNative(rt, *root_opt, stream_ctx, registry, cte_reg_state, &aqe_driver, slot);
         if (stream_ctx.HasActiveRing()) stream_ctx.SyncAll();
         dag_cache.Clear(); stats_out.executed_on_gpu = true;
-        if (!TryDrainHostBackedTableToCollection(rt, stage_out, out_collection)) {
+        if (!DrainHostBackedTableToCollection(rt, stage_out, out_collection)) {
             EnsureHostTableUploadedToGpu(rt, stage_out);
             FastDownloadTableToCollection(exec_ctx.client, stage_out, static_cast<int32_t>(device_id), stream_ctx.CancelTokenHandle(), out_collection);
         }

@@ -130,7 +130,7 @@ inline uint64_t EffectiveTableRowsFast(const DeviceTable &t) {
     return (t.has_filter_bitmask && t.has_filter_surviving_count && t.filter_surviving_count <= t.row_count) ? t.filter_surviving_count : t.row_count;
 }
 
-bool TryResolveDirectColKey(const Expression &e, const std::unordered_map<uint64_t, uint64_t> &b2k,
+bool ResolveDirectColKey(const Expression &e, const std::unordered_map<uint64_t, uint64_t> &b2k,
                             const std::vector<uint64_t> &s2k, uint64_t &kout) {
     if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
         const auto &cr = e.Cast<BoundColumnRefExpression>(); if (cr.depth != 0) return false;
@@ -148,7 +148,7 @@ void CollectStrictNullRejectingColKeys(const Expression &expr, const std::unorde
                                        const std::vector<uint64_t> &s2k, std::unordered_set<uint64_t> &sk, bool allow_not) {
     auto add = [&](const Expression *a) {
         const Expression *b = a ? UnwrapStrictColArg(*a) : nullptr; uint64_t k = 0ULL;
-        if (b && TryResolveDirectColKey(*b, b2k, s2k, k)) sk.insert(k);
+        if (b && ResolveDirectColKey(*b, b2k, s2k, k)) sk.insert(k);
     };
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_CONJUNCTION && expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND && allow_not) {
@@ -337,7 +337,7 @@ DeviceTable MakeEmptyTableFromSchema(const vector<LogicalType> &types, const vec
     return gpu_micro::MakeEmptySchemaTable(types, bindings, device_id, true);
 }
 
-bool TryParseForcedAggVariant(const std::string &f, int32_t &out_hint) {
+bool ParseForcedAggVariant(const std::string &f, int32_t &out_hint) {
     static const struct { const char *n; int32_t c; } kM[] = {
         {"agg.a0_tree_rle", TENZZA_AGG_VARIANT_A0_TREE_RLE}, {"agg.a1_smem_direct", TENZZA_AGG_VARIANT_A1_SMEM_DIRECT},
         {"agg.a2_smem_spill", TENZZA_AGG_VARIANT_A2_SMEM_SPILL}, {"agg.a3_compressed_preagg", TENZZA_AGG_VARIANT_A3_COMPRESSED_PREAGG},
@@ -356,7 +356,7 @@ bool IsAggOpEligibleForVarcharLenTransform(TenzzaAggOpKind op) {
            op == TENZZA_AGG_OP_VAR_POP || op == TENZZA_AGG_OP_STDDEV_SAMP || op == TENZZA_AGG_OP_STDDEV_POP || op == TENZZA_AGG_OP_COUNT;
 }
 
-bool TryExtractVarcharLenAggInput(const Expression &expr, const vector<ColumnBinding> &in_bindings,
+bool ExtractVarcharLenAggInput(const Expression &expr, const vector<ColumnBinding> &in_bindings,
                                   const std::vector<LogicalType> &in_types, uint32_t &src_col_idx_out, uint8_t &val_transform_out) {
     const Expression *cur = &expr;
     for (int d = 0; d < 4 && cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST; ++d) {
@@ -365,7 +365,7 @@ bool TryExtractVarcharLenAggInput(const Expression &expr, const vector<ColumnBin
         const bool safe = (s == LogicalTypeId::INTEGER && (dst == LogicalTypeId::INTEGER || dst == LogicalTypeId::BIGINT || dst == LogicalTypeId::HUGEINT || dst == LogicalTypeId::DOUBLE)) ||
                           (s == LogicalTypeId::BIGINT && (dst == LogicalTypeId::BIGINT || dst == LogicalTypeId::HUGEINT || dst == LogicalTypeId::DOUBLE)) ||
                           (s == LogicalTypeId::HUGEINT && (dst == LogicalTypeId::HUGEINT || dst == LogicalTypeId::DOUBLE));
-        if (!safe) return false; cur = bc.child.get();
+        if (!safe) { return false; } cur = bc.child.get();
     }
     if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
     const auto &fn = cur->Cast<BoundFunctionExpression>();
@@ -379,7 +379,7 @@ bool TryExtractVarcharLenAggInput(const Expression &expr, const vector<ColumnBin
     src_col_idx_out = static_cast<uint32_t>(sl); val_transform_out = vt; return true;
 }
 
-bool TryCountBoolTrueOnGpu(ExecRuntimeState &state, const DeviceColumn &bc, uint64_t &cnt_out) {
+bool CountBoolTrueOnGpu(ExecRuntimeState &state, const DeviceColumn &bc, uint64_t &cnt_out) {
     cnt_out = 0ULL;
     if (bc.dtype != TENZZA_DTYPE_BOOL || !bc.IsFlat()) return false;
     if (!bc.row_count || bc.data.Empty()) return true;
@@ -390,7 +390,7 @@ bool TryCountBoolTrueOnGpu(ExecRuntimeState &state, const DeviceColumn &bc, uint
     return RunSingleColUngroupedA0Reduce(state, iv, bc.row_count, TENZZA_AGG_OP_SUM_I128, LogicalType::HUGEINT, TENZZA_DTYPE_I128, cnt_out);
 }
 
-bool TryCountBitmaskSetBitsOnGpu(ExecRuntimeState &state, const DeviceBuffer &bm, uint64_t rows, uint64_t &cnt_out) {
+bool CountBitmaskSetBitsOnGpu(ExecRuntimeState &state, const DeviceBuffer &bm, uint64_t rows, uint64_t &cnt_out) {
     cnt_out = 0ULL; if (!rows || bm.Empty()) return true;
     if (rows >= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) return false;
     TenzzaColumnView iv{}; iv.d_data = bm.Data(); iv.d_valid_bits = bm.As<uint64_t>(); iv.row_count = rows;
@@ -600,7 +600,7 @@ bool CollectExprRefsRecursive(const Expression &expr, std::unordered_set<uint64_
 bool RemapBoundRefsInPlace(Expression &expr, const std::unordered_map<idx_t, idx_t> &remap) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
         auto &br = expr.Cast<BoundReferenceExpression>(); auto it = remap.find(br.index);
-        if (it == remap.end()) return false; br.index = it->second; return true;
+        if (it == remap.end()) { return false; } br.index = it->second; return true;
     }
     bool ok = true; ExpressionIterator::EnumerateChildren(expr, [&](Expression &ch) { if (ok && !RemapBoundRefsInPlace(ch, remap)) ok = false; });
     return ok;
@@ -642,7 +642,7 @@ unique_ptr<Expression> TableFilterToGpuExpression(const TableFilter &tf, const E
             if (!ch[i]) continue;
             bool cn = false; unique_ptr<Expression> ce = TableFilterToGpuExpression(*ch[i], col_ref, depth + 1, cn);
             if (cn) { if (is_or) { noop_out = true; return nullptr; } continue; }
-            if (!ce) return nullptr; kept.push_back(std::move(ce));
+            if (!ce) { return nullptr; } kept.push_back(std::move(ce));
         }
         if (kept.empty()) { if (is_or) return tf.ToExpression(col_ref); noop_out = true; return nullptr; }
         if (kept.size() == 1u) return std::move(kept[0]);
@@ -684,7 +684,7 @@ void PruneRedundantIsNotNullPreds(vector<unique_ptr<Expression>> &preds_io, cons
         if (e->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR && e->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
             const auto &op = e->Cast<BoundOperatorExpression>();
             const Expression *base = (op.children.size() == 1u && op.children[0]) ? UnwrapStrictColArg(*op.children[0]) : nullptr; uint64_t k = 0ULL;
-            if (base && TryResolveDirectColKey(*base, b2k, s2k, k)) { if (sk.count(k) || all_valid.count(k) || kinn.count(k)) { pruned = true; continue; } kinn.insert(k); }
+            if (base && ResolveDirectColKey(*base, b2k, s2k, k)) { if (sk.count(k) || all_valid.count(k) || kinn.count(k)) { pruned = true; continue; } kinn.insert(k); }
         }
         kept.push_back(e);
     }
@@ -738,7 +738,7 @@ DeviceTable ApplyProjectionOnTable(ExecRuntimeState &state, const ExecNode &pn, 
     if (IsHostBackedTable(in)) {
         if (auto ic = GetHostBackedCollection(state, in)) {
             auto oc = make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client, pn.output_types);
-            if (TryExecuteHostProjectionOnCollection(state, pn, *ic, in.bindings, *oc)) return MakeHostBackedTable(state, oc, pn.output_bindings);
+            if (ExecuteHostProjectionOnCollection(state, pn, *ic, in.bindings, *oc)) return MakeHostBackedTable(state, oc, pn.output_bindings);
         }
     }
     DeviceTable out; out.row_count = in.row_count; out.device_id = state.device_id; out.bindings = pn.output_bindings;
@@ -758,7 +758,7 @@ DeviceTable ApplyProjectionOnTable(ExecRuntimeState &state, const ExecNode &pn, 
     return out;
 }
 
-bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggKeySpec> &ks,
+bool RunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &wtbl, const std::vector<TenzzaAggKeySpec> &ks,
                                       const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &oat,
                                       const std::vector<TenzzaDType> &oad, const std::vector<uint64_t> &oavc,
                                       const std::vector<TenzzaBitmaskDistinctHint> &hints, const GroupedAggExecOptions &opts,
@@ -797,7 +797,7 @@ bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable
     return false;
 }
 
-bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &sc, const uint64_t *fb_opt,
+bool PackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &sc, const uint64_t *fb_opt,
                                    DeviceColumn &hi_out, DeviceColumn &lo_out) {
     if (agg_sink_detail::IsAggTier1Base(state) || sc.dtype != TENZZA_DTYPE_VARCHAR || !sc.row_count || sc.IsIndexedStoreRef() || sc.IsTransientDict()) return false;
     const auto pack_fn = GetStringPackShortKey128Fn(); if (!pack_fn) return false;
@@ -810,6 +810,9 @@ bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &
     hi.has_nulls = lo.has_nulls = false; state.RecordVariant("str.short_key128", "string_short_key128"); state.RecordKernelLaunch(1ULL);
     hi_out = std::move(hi); lo_out = std::move(lo); return true;
 }
+
+bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &s, const DeviceTable &w, const std::vector<TenzzaAggKeySpec> &ks, const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &oat, const std::vector<TenzzaDType> &oad, const std::vector<uint64_t> &oavc, const std::vector<TenzzaBitmaskDistinctHint> &h, const GroupedAggExecOptions &o, DeviceBuffer &dr, std::vector<DeviceColumn> &okc, std::vector<DeviceColumn> &oac, TenzzaAggResultDesc &fr) { return RunL2RadixBitmaskAggWithRetry(s, w, ks, as, oat, oad, oavc, h, o, dr, okc, oac, fr); } // ZT-TEMP-ALIAS
+bool TryPackShortStringKey128OnGpu(ExecRuntimeState &s, const DeviceColumn &sc, const uint64_t *fb, DeviceColumn &hi, DeviceColumn &lo) { return PackShortStringKey128OnGpu(s, sc, fb, hi, lo); } // ZT-TEMP-ALIAS
 
 } // namespace ops_detail
 

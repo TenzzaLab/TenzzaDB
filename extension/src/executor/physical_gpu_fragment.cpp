@@ -200,7 +200,7 @@ void ExecuteLimitStage(ClientContext &ctx, const ColumnDataCollection &in, const
         const idx_t n = ic.size(); if (!n) continue;
         if (seen + n <= skip) { seen += n; continue; }
         const idx_t s0 = seen < skip ? (skip - seen) : 0; idx_t tk = n - s0;
-        if (hlim && em + tk > max_e) tk = max_e - em; seen += n; if (!tk) break;
+        if (hlim && em + tk > max_e) { tk = max_e - em; } seen += n; if (!tk) break;
         oc.Reset();
         if (!s0 && tk == n) for (idx_t c = 0; c < ic.ColumnCount(); ++c) oc.data[c].Reference(ic.data[c]);
         else { SelectionVector sel(tk); for (idx_t i = 0; i < tk; ++i) sel.set_index(i, s0 + i); for (idx_t c = 0; c < ic.ColumnCount(); ++c) oc.data[c].Slice(ic.data[c], sel, tk); }
@@ -233,7 +233,7 @@ void ExecuteOrderOrTopNStage(ClientContext &ctx, const ColumnDataCollection &in,
     ColumnDataScanState ss; in.InitializeScan(ss); DataChunk ic, kc; in.InitializeScanChunk(ic); if (no) kc.Initialize(ctx, kt);
     std::vector<std::vector<Value>> rows, keys; const bool hp = !st.order_projections.empty(); const idx_t ocols = hp ? st.order_projections.size() : in.ColumnCount();
     while (in.Scan(ss, ic)) {
-        if (!ic.size()) continue; if (no) { kc.Reset(); kex.Execute(ic, kc); }
+        if (!ic.size()) { continue; } if (no) { kc.Reset(); kex.Execute(ic, kc); }
         for (idx_t r = 0; r < ic.size(); ++r) {
             std::vector<Value> row, kr;
             for (idx_t c = 0; c < ocols; ++c) row.push_back(ic.GetValue(hp ? st.order_projections[c] : c, r));
@@ -248,7 +248,7 @@ void ExecuteOrderOrTopNStage(ClientContext &ctx, const ColumnDataCollection &in,
             for (size_t k = 0; k < no; ++k) {
                 const Value &a = keys[l][k], &b = keys[r][k]; const bool an = a.IsNull(), bn = b.IsNull();
                 if (an || bn) { if (an && bn) continue; return (st.orders[k].null_order == OrderByNullType::NULLS_FIRST) ? an : bn; }
-                if (a == b) continue; return (st.orders[k].type == OrderType::DESCENDING) ? (b < a) : (a < b);
+                if (a == b) { continue; } return (st.orders[k].type == OrderType::DESCENDING) ? (b < a) : (a < b);
             }
             return false;
         });
@@ -502,13 +502,13 @@ bool IsFragmentForceCpuFallbackEnabled() {
 LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> ob, vector<LogicalType> ot, idx_t er,
                                        shared_ptr<FragmentPlan> fp, shared_ptr<FragmentLeafSourceSpec> ls, shared_ptr<TenzzaClientContextState> hs)
     : output_bindings(std::move(ob)), output_types(std::move(ot)), estimated_rows(er), fragment_plan(std::move(fp)), leaf_spec(std::move(ls)), hook_state(std::move(hs)) {
-    types = output_types; has_estimated_cardinality = true; estimated_cardinality = estimated_rows;
+    types = output_types; InitDuckDbLogicalOpCardinality(*this, estimated_rows);
 }
 
 LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> ob, vector<LogicalType> ot, idx_t er,
                                        shared_ptr<FragmentPlan> fp, shared_ptr<FragmentStreamingOpSpec> ss, unique_ptr<LogicalOperator> ch, shared_ptr<TenzzaClientContextState> hs)
     : output_bindings(std::move(ob)), output_types(std::move(ot)), estimated_rows(er), fragment_plan(std::move(fp)), streaming_spec(std::move(ss)), hook_state(std::move(hs)) {
-    types = output_types; has_estimated_cardinality = true; estimated_cardinality = estimated_rows;
+    types = output_types; InitDuckDbLogicalOpCardinality(*this, estimated_rows);
     if (ch) children.push_back(std::move(ch));
 }
 
@@ -794,7 +794,7 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                     runtime_telemetry.executed_variant = fb ? string("cpu_fallback") : fragment_plan->selected_variant; runtime_telemetry.storage_backend = "duckdb";
                     if (ShouldProfileQueryExecution(context.client)) {
                         auto sn = BuildSingleNodeProfileSnapshot("SUBTREE_MULTI_AGG", fb ? "cpu_fallback" : fragment_plan->selected_variant.c_str(), fb ? "subtree_cpu_fallback" : nullptr, ms, 0ULL, static_cast<uint64_t>(gstate.output.Count()), stats_state);
-                        if (hook_state) hook_state->SetLastProfile(sn.json, sn.text); runtime_telemetry.profile_compact_tree = sn.compact_tree;
+                        if (hook_state) { hook_state->SetLastProfile(sn.json, sn.text); } runtime_telemetry.profile_compact_tree = sn.compact_tree;
                     }
                     if (stats_state) { runtime_telemetry.rg_pruned = stats_state->rg_pruned.load(std::memory_order_relaxed); runtime_telemetry.rg_loaded = stats_state->rg_loaded.load(std::memory_order_relaxed); }
                 } else if (leaf_spec) {
@@ -808,7 +808,7 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                         runtime_telemetry.storage_backend = StorageBackendKindToName(leaf_spec->storage_backend);
                         if (ShouldProfileQueryExecution(context.client)) {
                             auto sn = BuildSingleNodeProfileSnapshot("LEAF_SOURCE", fcpu ? "cpu_fallback" : "leaf_source", nullptr, ms, static_cast<uint64_t>(scanned.Count()), static_cast<uint64_t>(gstate.output.Count()), shared_ptr<TenzzaStorageStatsState>());
-                            if (hook_state) hook_state->SetLastProfile(sn.json, sn.text); runtime_telemetry.profile_compact_tree = sn.compact_tree;
+                            if (hook_state) { hook_state->SetLastProfile(sn.json, sn.text); } runtime_telemetry.profile_compact_tree = sn.compact_tree;
                         }
                     }
                     if (hook_state) {
