@@ -648,35 +648,6 @@ string PlanJsonSerializer::CreatePlanJson(const LogicalOperator &root) {
 
 namespace {
 
-void SelectPrimaryExecNodeImpl(const ExecNode &n, int depth, const ExecNode *&best, int &best_score) {
-	if (depth > 64) {
-		return;
-	}
-	const PhysicalNodePlan &p = n.phys_plan;
-	if (p.cost_selected) {
-		const bool hc = p.unified_cost_selected_ms > 0.0 || p.unified_cost_alt_ms > 0.0 ||
-		                !p.unified_cost_alt_strategy.empty();
-		const bool br = (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN ||
-		                 n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::CROSS_PRODUCT ||
-		                 n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ASOF_JOIN ||
-		                 n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY ||
-		                 n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT ||
-		                 n.kind == ExecNodeKind::SET_OP);
-		const int sc = (hc ? 100 : 0) + (br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) +
-		               (static_cast<int>(p.aot_gate_class) * 4) + (!p.distribution_policy.empty() ? 5 : 0) +
-		               (!p.shape_encoding_policy.empty() ? 3 : 0);
-		if (sc > best_score) {
-			best_score = sc;
-			best = &n;
-		}
-	}
-	for (size_t i = 0u; i < n.children.size(); ++i) {
-		if (n.children[i]) {
-			SelectPrimaryExecNodeImpl(*n.children[i], depth + 1, best, best_score);
-		}
-	}
-}
-
 void CollectExecPreorder(const ExecNode &n, int depth, std::vector<const ExecNode *> &out) {
 	if (depth > 128) {
 		return;
@@ -792,6 +763,9 @@ bool ParseJsonStringToken(const string &s, size_t &pos, string *decoded_out) {
 		if (c == '"') {
 			return true;
 		}
+		if (static_cast<unsigned char>(c) < 0x20u) {
+			return false;
+		}
 		if (c == '\\') {
 			if (pos >= s.size()) {
 				return false;
@@ -813,17 +787,21 @@ bool ParseJsonStringToken(const string &s, size_t &pos, string *decoded_out) {
 				if (decoded_out) {
 					decoded_out->push_back(code < 0x80 ? static_cast<char>(code) : '?');
 				}
-			} else if (decoded_out) {
+			} else {
+				char unescaped = 0;
 				switch (esc) {
-				case '"': decoded_out->push_back('"'); break;
-				case '\\': decoded_out->push_back('\\'); break;
-				case '/': decoded_out->push_back('/'); break;
-				case 'b': decoded_out->push_back('\b'); break;
-				case 'f': decoded_out->push_back('\f'); break;
-				case 'n': decoded_out->push_back('\n'); break;
-				case 'r': decoded_out->push_back('\r'); break;
-				case 't': decoded_out->push_back('\t'); break;
-				default: decoded_out->push_back(esc); break;
+				case '"': unescaped = '"'; break;
+				case '\\': unescaped = '\\'; break;
+				case '/': unescaped = '/'; break;
+				case 'b': unescaped = '\b'; break;
+				case 'f': unescaped = '\f'; break;
+				case 'n': unescaped = '\n'; break;
+				case 'r': unescaped = '\r'; break;
+				case 't': unescaped = '\t'; break;
+				default: return false;
+				}
+				if (decoded_out) {
+					decoded_out->push_back(unescaped);
 				}
 			}
 		} else if (decoded_out) {
@@ -973,6 +951,8 @@ bool SkipJsonValueToken(const string &s, size_t &pos, int depth) {
 
 struct JsonMemberSpan {
 	string key;
+	size_t key_start;
+	size_t key_end;
 	size_t val_start;
 	size_t val_end;
 };
@@ -1041,15 +1021,19 @@ bool RewritePlanOperatorObject(const string &src, size_t &pos, bool is_root, siz
 	SkipJsonWs(src, pos);
 
 	std::vector<JsonMemberSpan> members;
+	bool closed = false;
 	if (pos < src.size() && src[pos] == '}') {
 		++pos;
+		closed = true;
 	} else {
 		while (pos < src.size()) {
 			SkipJsonWs(src, pos);
 			JsonMemberSpan mem;
+			mem.key_start = pos;
 			if (!ParseJsonStringToken(src, pos, &mem.key)) {
 				return false;
 			}
+			mem.key_end = pos;
 			SkipJsonWs(src, pos);
 			if (pos >= src.size() || src[pos] != ':') {
 				return false;
@@ -1072,10 +1056,14 @@ bool RewritePlanOperatorObject(const string &src, size_t &pos, bool is_root, siz
 			}
 			if (src[pos] == '}') {
 				++pos;
+				closed = true;
 				break;
 			}
 			return false;
 		}
+	}
+	if (!closed) {
+		return false;
 	}
 
 	string op_name;
@@ -1156,8 +1144,10 @@ bool RewritePlanOperatorObject(const string &src, size_t &pos, bool is_root, siz
 			++cpos;
 			SkipJsonWs(src, cpos);
 			size_t ci = 0u;
+			bool arr_closed = false;
 			if (cpos < m.val_end && src[cpos] == ']') {
 				++cpos;
+				arr_closed = true;
 			} else {
 				while (cpos < m.val_end) {
 					if (ci > 0u) {
@@ -1187,10 +1177,14 @@ bool RewritePlanOperatorObject(const string &src, size_t &pos, bool is_root, siz
 					}
 					if (src[cpos] == ']') {
 						++cpos;
+						arr_closed = true;
 						break;
 					}
 					return false;
 				}
+			}
+			if (!arr_closed) {
+				return false;
 			}
 			out.push_back(']');
 			continue;
@@ -1199,7 +1193,8 @@ bool RewritePlanOperatorObject(const string &src, size_t &pos, bool is_root, siz
 			out.push_back(',');
 		}
 		wrote_any = true;
-		writer << JsonString(m.key) << ":";
+		out.append(src, m.key_start, m.key_end - m.key_start);
+		out.push_back(':');
 		out.append(src, m.val_start, m.val_end - m.val_start);
 	}
 	if (!wrote_attr) {
@@ -1212,10 +1207,7 @@ bool RewritePlanOperatorObject(const string &src, size_t &pos, bool is_root, siz
 } // namespace
 
 const ExecNode *PlanJsonSerializer::SelectPrimaryExecNode(const ExecNode &exec_root) {
-	const ExecNode *best = nullptr;
-	int best_score = -1;
-	SelectPrimaryExecNodeImpl(exec_root, 0, best, best_score);
-	return best != nullptr ? best : &exec_root;
+	return SelectPrimaryExecNodeInTree(exec_root);
 }
 
 string PlanJsonSerializer::OverlayExecAttribution(const string &logical_plan_json, const ExecNode &exec_root) {

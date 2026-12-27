@@ -1832,6 +1832,9 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     }
     if (profiler_owner) {
         profiler_owner->AttachPlanTelemetry(plan_tel);
+        if (const ExecNode *pri = SelectPrimaryExecNodeInTree(root)) {
+            profiler_owner->RecordNodeAttribution(*pri);
+        }
     }
 
     const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);

@@ -484,6 +484,10 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
                 outcome_out.decision.swap_join_build_side && !outcome_out.join_strategy_changed) {
                 from_lbl = std::string(cur_label) + (actual.current_swap_join_sides ? ":lhs_build" : ":rhs_build");
                 to_lbl = std::string(cur_label) + (actual.current_swap_join_sides ? ":rhs_build" : ":lhs_build");
+            } else if (outcome_out.toggle_runtime_sip && !outcome_out.join_strategy_changed &&
+                       !outcome_out.agg_strategy_changed && !outcome_out.decision.swap_join_build_side) {
+                from_lbl = actual.current_use_sip_bloom ? "sip_enabled" : "sip_disabled";
+                to_lbl = outcome_out.target_use_sip_bloom ? "sip_enabled" : "sip_disabled";
             }
             outcome_out.decision.reason = "policy_authorized_transition";
             push_trig("authorized_replan", from_lbl, to_lbl, 0ULL, actual.base.actual_rows,
@@ -540,7 +544,8 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
                 outcome_out.decision.reason = "sip_bloom_pass_ratio_too_high_disable";
                 defer_trig("runtime_sip_toggle", "sip_enabled", "sip_disabled",
                            0ULL, actual.base.actual_rows, outcome_out.decision.reason);
-            } else if (!actual.current_use_sip_bloom && actual.base.actual_rows > 0ULL &&
+            } else if (execution_tier_ == ExecutionTier::Tier2Spec &&
+                       !actual.current_use_sip_bloom && actual.base.actual_rows > 0ULL &&
                        actual.base.actual_rows <= 262144ULL &&
                        actual.measured_bloom_pass_ratio > 0.0 &&
                        actual.measured_bloom_pass_ratio <= 0.35) {
@@ -598,9 +603,13 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
     if (!IsAuthorizedTransition(policy, actual, outcome_out, final_violation, execution_tier_)) {
         outcome_out.authorization_rejected = true;
         outcome_out.decision = AqeRuntimeDecision();
+        outcome_out.decision.reason = final_violation;
         outcome_out.join_strategy_changed = false;
+        outcome_out.target_join_strategy = actual.current_join_strategy;
         outcome_out.agg_strategy_changed = false;
+        outcome_out.target_agg_strategy = actual.current_agg_strategy;
         outcome_out.toggle_runtime_sip = false;
+        outcome_out.target_use_sip_bloom = actual.current_use_sip_bloom;
         if (actual.strict_invariant_check) {
             throw InternalException("[AqeRuntime] unauthorized strategy transition: %s", final_violation);
         }

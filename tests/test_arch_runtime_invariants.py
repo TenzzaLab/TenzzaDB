@@ -2288,6 +2288,8 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
         "CREATE TEMP TABLE dim_t AS SELECT i::TINYINT AS dk, (i * 10 + 1)::BIGINT AS dv FROM range(16) t(i)"
     )
     sql_a1 = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law4_t WHERE val > 0 GROUP BY tiny_k"
+    sql_topn = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law4_t WHERE val > 0 GROUP BY tiny_k ORDER BY sv DESC, tiny_k ASC LIMIT 5"
+    sql_scan = "SELECT id, (val * 2 + 5)::BIGINT AS x FROM law4_t WHERE val > 100 LIMIT 16"
     sql_join = "SELECT t.tiny_k, SUM(t.val + d.dv)::BIGINT AS sv FROM law4_t t JOIN dim_t d ON t.tiny_k = d.dk GROUP BY t.tiny_k"
     sql_mad = "SELECT LOWER(s) AS ls, MAD(val) AS m FROM law4_t GROUP BY LOWER(s) ORDER BY ls LIMIT 8"
 
@@ -2295,6 +2297,7 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
     try:
         oracle.execute(setup_sql)
         exp_a1 = sorted(oracle.execute(sql_a1).fetchall())
+        exp_topn = oracle.execute(sql_topn).fetchall()
         exp_join = sorted(oracle.execute(sql_join).fetchall())
         exp_mad = oracle.execute(sql_mad).fetchall()
     finally:
@@ -2309,6 +2312,22 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
                 return found
         return None
 
+    def _extract_gpu_extra(phys_json: str) -> dict[str, Any]:
+        def _walk(obj: Any) -> dict[str, Any] | None:
+            if isinstance(obj, list):
+                for it in obj:
+                    got = _walk(it)
+                    if got is not None:
+                        return got
+            elif isinstance(obj, dict):
+                if "TENZZA_GPU_FRAGMENT" in str(obj.get("name", "")) and isinstance(obj.get("extra_info"), dict):
+                    return obj["extra_info"]
+                return _walk(obj.get("children") or [])
+            return None
+        res = _walk(json.loads(phys_json))
+        assert res is not None, f"Missing TENZZA_GPU_FRAGMENT extra_info in {phys_json}"
+        return res
+
     con = tenzza.connect(":memory:", mode="gpu", device=device, require_native=True, cpu_threads=2)
     try:
         con.execute(setup_sql)
@@ -2317,59 +2336,67 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
         con.execute("SET tenzza_disable_specializations = false")
         con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
 
-        # Surface 1: EXPLAIN (FORMAT JSON)
-        phys_text = "\n".join(str(v) for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql_a1).fetchall() if k == "physical_plan")
-        for tok in ("physical_strategies", "stages", "agg.a1_smem_direct", "distribution_policy",
-                    "agg_dispatch", "dispatch", "DataFeatureDependent", "HardDomainBound", "[OWNER:OPTIMIZER_ROUTE]"):
-            assert tok in phys_text, f"Missing {tok!r} in EXPLAIN (FORMAT JSON):\n{phys_text}"
+        def _assert_4surfaces(sql: str, label: str) -> tuple[list[Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+            phys_text = "\n".join(str(v) for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql).fetchall() if k == "physical_plan")
+            ex_info = _extract_gpu_extra(phys_text)
+            ea_text = "\n".join(str(v) for _, v in con.execute("EXPLAIN ANALYZE " + sql).fetchall())
+            st0 = tenzza.status(con)
+            rows = con.execute(sql).fetchall()
+            cur = con.execute("SELECT * FROM tenzza_status()")
+            cols = [d[0] for d in cur.description]
+            assert len(cols) == 26, f"Expected locked 26-column tenzza_status(), got {len(cols)}: {cols}"
+            st = dict(zip(cols, cur.fetchone()))
+            assert int(st["captured_plans"]) == int(st0["captured_plans"]) + 1, f"{label}: captured_plans delta != 1"
+            assert st.get("selected_engine") == "tenzza" and int(st.get("cpu_fallback_executions", 0)) == 0, st
+            assert _extract_host_scalar_rows(st) == 0, st
+            lp = json.loads(str(st["last_plan_json"]))
+            prof = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+            for k in ("dispatch", "aot_gate_class", "data_feature_trust", "owner_component"):
+                assert ex_info.get(k) and ex_info.get(k) == lp.get(k) == prof.get(k), (
+                    f"{label}: 4-surface mismatch on {k}: ex={ex_info.get(k)!r} lp={lp.get(k)!r} prof={prof.get(k)!r}"
+                )
+                assert str(ex_info[k]) in ea_text, f"{label}: missing {k}={ex_info[k]!r} in EXPLAIN ANALYZE"
+            dkeys = [k for k in ex_info if k.endswith("_dispatch")]
+            for dk in dkeys:
+                assert ex_info[dk] == lp.get(dk) == prof.get(dk) == ex_info["dispatch"], (
+                    f"{label}: 4-surface mismatch on {dk}: ex={ex_info.get(dk)!r} lp={lp.get(dk)!r} prof={prof.get(dk)!r}"
+                )
+                assert dk in ea_text, f"{label}: missing {dk!r} in EXPLAIN ANALYZE"
+            return rows, ex_info, lp, prof
 
-        # Surface 2: EXPLAIN ANALYZE
-        ea_text = "\n".join(str(v) for _, v in con.execute("EXPLAIN ANALYZE " + sql_a1).fetchall())
-        for tok in ("agg_dispatch", "dispatch", "DataFeatureDependent", "HardDomainBound", "[OWNER:OPTIMIZER_ROUTE]"):
-            assert tok in ea_text, f"Missing {tok!r} in EXPLAIN ANALYZE:\n{ea_text}"
+        # 1. Core A1 HardDomainBound query across ALL 4 surfaces + HASH_GROUP_BY child
+        rows_a1, ex_a1, lp_a1, prof_a1 = _assert_4surfaces(sql_a1, "law4_a1")
+        _assert_rows_equal(sorted(rows_a1), exp_a1, "law4_a1_hard_domain")
+        for tok in ("agg.a1_smem_direct",):
+            assert tok in str(ex_a1.get("physical_strategies", "")) and ex_a1.get("stages") and ex_a1.get("distribution_policy"), ex_a1
+        agg_node = _find_plan_op(lp_a1, "HASH_GROUP_BY")
+        assert agg_node is not None, lp_a1
+        for obj in (lp_a1, agg_node, prof_a1):
+            assert obj.get("agg_dispatch") and obj.get("dispatch") == obj.get("agg_dispatch"), obj
+            assert obj.get("aot_gate_class") == "DataFeatureDependent" and obj.get("data_feature_trust") == "HardDomainBound", obj
+            assert obj.get("owner_component") == "[OWNER:OPTIMIZER_ROUTE]", obj
+        assert isinstance(prof_a1.get("aqe_triggers"), list), prof_a1
 
-        # Observe status once so subsequent query captures plan JSON, then verify captured_plans += 1
-        st0 = tenzza.status(con)
-        cap_before = int(st0.get("captured_plans", 0))
-        _assert_rows_equal(sorted(con.execute(sql_a1).fetchall()), exp_a1, "law4_a1_hard_domain")
-
-        # Surface 3: locked 26-column tenzza_status()["last_plan_json"] (root + HASH_GROUP_BY child)
-        cur = con.execute("SELECT * FROM tenzza_status()")
-        cols = [d[0] for d in cur.description]
-        assert len(cols) == 26, f"Expected locked 26-column tenzza_status(), got {len(cols)}: {cols}"
-        st = dict(zip(cols, cur.fetchone()))
-        assert int(st["captured_plans"]) == cap_before + 1, f"Expected captured_plans+=1, got {st['captured_plans']} vs {cap_before}"
-        assert st.get("selected_engine") == "tenzza" and int(st.get("cpu_fallback_executions", 0)) == 0, st
-        assert _extract_host_scalar_rows(st) == 0, st
-        plan_json = json.loads(str(st["last_plan_json"]))
-        agg_node = _find_plan_op(plan_json, "HASH_GROUP_BY")
-        assert agg_node is not None, f"Missing HASH_GROUP_BY node in last_plan_json: {plan_json}"
-        for target_obj in (plan_json, agg_node):
-            assert target_obj.get("agg_dispatch") and target_obj.get("dispatch") == target_obj.get("agg_dispatch"), target_obj
-            assert target_obj.get("aot_gate_class") == "DataFeatureDependent", target_obj
-            assert target_obj.get("data_feature_trust") == "HardDomainBound", target_obj
-            assert target_obj.get("owner_component") == "[OWNER:OPTIMIZER_ROUTE]", target_obj
-
-        # Surface 4: tenzza_last_profile_json() agrees 100% with EXPLAIN & last_plan_json
-        prof = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
-        assert prof.get("dispatch") == plan_json.get("dispatch") == plan_json.get("agg_dispatch"), (prof, plan_json)
-        assert prof.get("aot_gate_class") == "DataFeatureDependent", prof
-        assert prof.get("data_feature_trust") == "HardDomainBound", prof
-        assert prof.get("owner_component") == "[OWNER:OPTIMIZER_ROUTE]" and isinstance(prof.get("aqe_triggers"), list), prof
-
-        # P1-1 live check: 16-row dim_t JOIN 100K law4_t emits 0 phantom/static-estimate AQE triggers
+        # 2. Fast-stage pipelines (TopN-over-Agg & Filtered Scan TinyAlu): exact 4-surface agreement
+        rows_topn, _, _, _ = _assert_4surfaces(sql_topn, "law4_fast_topn_agg")
+        _assert_rows_equal(rows_topn, exp_topn, "law4_fast_topn_agg")
         con.execute("SET tenzza_disable_rule = ''")
-        _assert_rows_equal(sorted(con.execute(sql_join).fetchall()), exp_join, "law4_dim16_join_100k")
-        st_j = tenzza.status(con)
-        assert int(st_j.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_j) == 0, st_j
-        prof_j = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
-        for tr in prof_j.get("aqe_triggers", []):
-            assert int(tr.get("actual_rows", 0)) != 88889, f"Phantom static-estimate AQE trigger: {tr}"
-            assert tr.get("trigger_kind") != "join_side_swap", f"Bogus join_side_swap on 16-row dim_t: {tr}"
-            assert tr.get("from_strategy") != tr.get("to_strategy"), f"Self-transition AQE trigger: {tr}"
+        rows_scan, _, _, _ = _assert_4surfaces(sql_scan, "law4_fast_scan_alu")
+        assert len(rows_scan) == 16 and all(x == (rid * 3 + 7) * 2 + 5 for rid, x in rows_scan), rows_scan[:4]
 
-        # DS=1 partitioned/chunked MAD must emit [OWNER:AQE_RUNTIME] trigger with 0 self-transitions
-        con.execute("SET tenzza_disable_specializations = true")
+        # 3. P1-1 live check + 4-surface agreement on 16-row dim_t JOIN 100K law4_t in BOTH DS=0 and DS=1
+        _assert_rows_equal(sorted(con.execute(sql_join).fetchall()), exp_join, "law4_dim16_join_100k_cold")
+        for ds_flag in (False, True):
+            con.execute(f"SET tenzza_disable_specializations = {'true' if ds_flag else 'false'}")
+            rows_j, _, lp_j, prof_j = _assert_4surfaces(sql_join, f"law4_join_ds{int(ds_flag)}")
+            _assert_rows_equal(sorted(rows_j), exp_join, f"law4_dim16_join_100k_ds{int(ds_flag)}")
+            assert prof_j.get("agg_dispatch") == lp_j.get("agg_dispatch"), (prof_j, lp_j)
+            for tr in prof_j.get("aqe_triggers", []):
+                assert int(tr.get("actual_rows", 0)) != 88889, f"Phantom static-estimate AQE trigger: {tr}"
+                assert tr.get("trigger_kind") != "join_side_swap", f"Bogus join_side_swap on 16-row dim_t: {tr}"
+                assert tr.get("from_strategy") != tr.get("to_strategy"), f"Self-transition AQE trigger: {tr}"
+
+        # 4. DS=1 partitioned/chunked MAD must emit [OWNER:AQE_RUNTIME] trigger with 0 self-transitions
         _assert_rows_equal(con.execute(sql_mad).fetchall(), exp_mad, "law4_ds1_aqe_mad")
         st_mad = tenzza.status(con)
         assert int(st_mad.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_mad) == 0, st_mad

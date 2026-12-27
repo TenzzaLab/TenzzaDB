@@ -1216,11 +1216,56 @@ inline const char *ActiveDispatchFieldKey(ExecNodeKind kind) {
     }
 }
 
+inline int PrimaryExecNodeScore(const ExecNode &n) {
+    const PhysicalNodePlan &p = n.phys_plan;
+    const bool hc = p.unified_cost_selected_ms > 0.0 || p.unified_cost_alt_ms > 0.0 ||
+                    !p.unified_cost_alt_strategy.empty();
+    const bool br =
+        (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN ||
+         n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::CROSS_PRODUCT ||
+         n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ASOF_JOIN ||
+         n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY ||
+         n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT ||
+         n.kind == ExecNodeKind::SET_OP);
+    return (hc ? 100 : 0) + (br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) +
+           (static_cast<int>(p.aot_gate_class) * 4) +
+           (!p.distribution_policy.empty() ? 5 : 0) +
+           (!p.shape_encoding_policy.empty() ? 3 : 0);
+}
+
+inline void SelectPrimaryExecNodeInTreeImpl(const ExecNode &n, int depth,
+                                            const ExecNode *&best, int &best_score) {
+    if (depth > 64) {
+        return;
+    }
+    if (n.phys_plan.cost_selected) {
+        const int sc = PrimaryExecNodeScore(n);
+        if (sc > best_score) {
+            best_score = sc;
+            best = &n;
+        }
+    }
+    for (size_t i = 0u; i < n.children.size(); ++i) {
+        if (n.children[i]) {
+            SelectPrimaryExecNodeInTreeImpl(*n.children[i], depth + 1, best, best_score);
+        }
+    }
+}
+
+inline const ExecNode *SelectPrimaryExecNodeInTree(const ExecNode &root) {
+    const ExecNode *best = nullptr;
+    int best_score = -1;
+    SelectPrimaryExecNodeInTreeImpl(root, 0, best, best_score);
+    return (best != nullptr) ? best : &root;
+}
+
 struct PlanAttributionMeta {
     AotGateClass aot_gate_class;
     DataFeatureTrust data_feature_trust;
     OwnerComponent owner_component;
     const char *dispatch_name;
+    const char *dispatch_field_key;
+    int primary_score;
     bool populated;
 
     PlanAttributionMeta()
@@ -1228,23 +1273,21 @@ struct PlanAttributionMeta {
           data_feature_trust(DataFeatureTrust::UnverifiedEstimate),
           owner_component(OwnerComponent::OptimizerRoute),
           dispatch_name("Standard"),
+          dispatch_field_key("dispatch"),
+          primary_score(-2),
           populated(false) {}
 };
 
 inline void MergePlanAttributionFromNode(PlanAttributionMeta &dst, const ExecNode &node) {
     const PhysicalNodePlan &p = node.phys_plan;
-    const bool is_breaker =
-        (node.kind == ExecNodeKind::AGGREGATE || node.kind == ExecNodeKind::COMPARISON_JOIN ||
-         node.kind == ExecNodeKind::DELIM_JOIN || node.kind == ExecNodeKind::ASOF_JOIN ||
-         node.kind == ExecNodeKind::WINDOW || node.kind == ExecNodeKind::TOP_N ||
-         node.kind == ExecNodeKind::ORDER_BY || node.kind == ExecNodeKind::DISTINCT ||
-         node.kind == ExecNodeKind::SET_OP);
-    if (!dst.populated || is_breaker ||
-        static_cast<uint8_t>(p.aot_gate_class) > static_cast<uint8_t>(dst.aot_gate_class)) {
+    const int sc = p.cost_selected ? PrimaryExecNodeScore(node) : -1;
+    if (!dst.populated || sc > dst.primary_score) {
         dst.aot_gate_class = p.aot_gate_class;
         dst.data_feature_trust = p.data_feature_trust;
         dst.owner_component = p.owner_component;
         dst.dispatch_name = ActiveDispatchName(node.kind, p);
+        dst.dispatch_field_key = ActiveDispatchFieldKey(node.kind);
+        dst.primary_score = sc;
         dst.populated = true;
     }
 }
@@ -1292,10 +1335,11 @@ inline std::string AugmentProfileJsonWithAttribution(std::string json,
     }
     const bool is_empty_obj = (prev > 0u && json[prev - 1u] == '{');
     std::string extra;
-    extra.reserve(160u);
+    extra.reserve(200u);
     if (!is_empty_obj) {
         extra.push_back(',');
     }
+    const char *dname = meta.dispatch_name != nullptr ? meta.dispatch_name : "Standard";
     extra.append("\"aot_gate_class\":\"");
     extra.append(ToString(meta.aot_gate_class));
     extra.append("\",\"data_feature_trust\":\"");
@@ -1303,9 +1347,16 @@ inline std::string AugmentProfileJsonWithAttribution(std::string json,
     extra.append("\",\"owner_component\":\"");
     extra.append(OwnerTag(meta.owner_component));
     extra.append("\",\"dispatch\":\"");
-    AppendJsonEscapedInline(extra,
-                            meta.dispatch_name != nullptr ? meta.dispatch_name : "Standard");
+    AppendJsonEscapedInline(extra, dname);
     extra.push_back('"');
+    if (meta.dispatch_field_key != nullptr &&
+        std::strcmp(meta.dispatch_field_key, "dispatch") != 0) {
+        extra.append(",\"");
+        AppendJsonEscapedInline(extra, meta.dispatch_field_key);
+        extra.append("\":\"");
+        AppendJsonEscapedInline(extra, dname);
+        extra.push_back('"');
+    }
     if (json.find("\"aqe_triggers\"") == std::string::npos) {
         extra.append(",\"aqe_triggers\":[]");
     }

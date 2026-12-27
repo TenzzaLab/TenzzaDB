@@ -1127,26 +1127,57 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
         }
         CHECK_TRUE(threw_strict, "AqeRuntimeDriver strict_invariant_check throws InternalException");
 
-        // Step-2 AQE rejection by IsAuthorizedTransition must leak 0 triggers into drv or out.
+        // Under Tier1Base, misconfigured allow_runtime_sip=true must NOT inject unauthorized SIP-enable
+        // or block co-occurring valid join_side_swap; with allow_side_swap=false, 0 triggers are emitted.
         {
-            AqeRuntimeDriver step2_rej_drv(nullptr, nullptr, ExecutionTier::Tier1Base);
-            AqeFallbackPolicy rej_pol;
-            rej_pol.allow_side_swap = true;
-            rej_pol.allow_runtime_sip = true;
-            rej_pol.allow_hash_partition_fallback = false;
-            rej_pol.allow_morsel_chunking = false;
-            AqeBreakerObservation rej_obs;
-            rej_obs.base.actual_rows = 100000ULL;
-            rej_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
-            rej_obs.current_use_sip_bloom = false;
-            rej_obs.current_swap_join_sides = false;
-            rej_obs.measured_bloom_pass_ratio = 0.2;
-            rej_obs.strict_invariant_check = false;
-            AqeReplanOutcome rej_out;
-            CHECK_TRUE(!step2_rej_drv.EvaluateBreakerReplan(br, rej_pol, rej_obs, rej_out) &&
-                           rej_out.authorization_rejected && rej_out.triggers.empty() &&
-                           step2_rej_drv.RecordedTriggers().empty(),
-                       "Step-2 rejected AQE transition leaks 0 triggers into driver or outcome");
+            AqeRuntimeDriver t1_drv(nullptr, nullptr, ExecutionTier::Tier1Base);
+            AqeFallbackPolicy t1_pol;
+            t1_pol.allow_side_swap = true;
+            t1_pol.allow_runtime_sip = true;
+            t1_pol.allow_hash_partition_fallback = false;
+            t1_pol.allow_morsel_chunking = false;
+            AqeBreakerObservation t1_obs;
+            t1_obs.base.actual_rows = 100000ULL;
+            t1_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+            t1_obs.current_use_sip_bloom = false;
+            t1_obs.current_swap_join_sides = false;
+            t1_obs.measured_bloom_pass_ratio = 0.2;
+            AqeReplanOutcome t1_out;
+            CHECK_TRUE(t1_drv.EvaluateBreakerReplan(br, t1_pol, t1_obs, t1_out) &&
+                           !t1_out.authorization_rejected && !t1_out.toggle_runtime_sip &&
+                           !t1_out.target_use_sip_bloom && t1_out.decision.swap_join_build_side &&
+                           t1_out.triggers.size() == 1u &&
+                           t1_out.triggers[0].trigger_kind == "join_side_swap" &&
+                           t1_out.triggers[0].from_strategy == "HashJoinMaterialized:rhs_build" &&
+                           t1_out.triggers[0].to_strategy == "HashJoinMaterialized:lhs_build",
+                       "Tier1Base Step-2 skips SIP-enable and preserves valid join_side_swap");
+
+            AqeRuntimeDriver t1_noswap_drv(nullptr, nullptr, ExecutionTier::Tier1Base);
+            t1_pol.allow_side_swap = false;
+            AqeReplanOutcome t1_noswap_out;
+            CHECK_TRUE(!t1_noswap_drv.EvaluateBreakerReplan(br, t1_pol, t1_obs, t1_noswap_out) &&
+                           !t1_noswap_out.toggle_runtime_sip && t1_noswap_out.triggers.empty() &&
+                           t1_noswap_drv.RecordedTriggers().empty(),
+                       "Tier1Base Step-2 without side swap leaks 0 triggers when SIP-enable is gated");
+        }
+
+        // Step-1 SIP-only authorized toggle emits directional sip_disabled->sip_enabled labels.
+        {
+            AqeRuntimeDriver sip_drv(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            AqeFallbackPolicy sip_pol;
+            sip_pol.allow_runtime_sip = true;
+            AqeBreakerObservation sip_obs;
+            sip_obs.base.actual_rows = 4096ULL;
+            sip_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+            sip_obs.current_use_sip_bloom = false;
+            sip_obs.propose_runtime_sip_toggle = true;
+            AqeReplanOutcome sip_out;
+            CHECK_TRUE(sip_drv.EvaluateBreakerReplan(br, sip_pol, sip_obs, sip_out) &&
+                           sip_out.toggle_runtime_sip && sip_out.target_use_sip_bloom &&
+                           sip_out.triggers.size() == 1u &&
+                           sip_out.triggers[0].from_strategy == "sip_disabled" &&
+                           sip_out.triggers[0].to_strategy == "sip_enabled",
+                       "Step-1 SIP-only toggle emits directional sip_disabled->sip_enabled");
         }
 
         // Authorized Step-2 join_side_swap emits directional from_strategy != to_strategy.
@@ -1173,8 +1204,17 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
                        "Authorized Step-2 join_side_swap emits directional rhs_build->lhs_build trigger");
         }
 
-        // PlanJsonSerializer::OverlayExecAttribution preserves op/params/children & stamps real attribution.
+        // PlanJsonSerializer::OverlayExecAttribution + SSOT PlanAttributionMeta checks.
         {
+            auto join = duckdb::make_shared_ptr<ExecNode>();
+            join->kind = ExecNodeKind::COMPARISON_JOIN;
+            join->original_type = duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+            join->phys_plan.cost_selected = true;
+            join->phys_plan.join_dispatch = JoinDispatchKind::StandardHashJoin;
+            join->phys_plan.aot_gate_class = AotGateClass::None;
+            join->phys_plan.data_feature_trust = DataFeatureTrust::UnverifiedEstimate;
+            join->phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+
             auto agg = duckdb::make_shared_ptr<ExecNode>();
             agg->kind = ExecNodeKind::AGGREGATE;
             agg->original_type = duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
@@ -1183,11 +1223,26 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
             agg->phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
             agg->phys_plan.data_feature_trust = DataFeatureTrust::HardDomainBound;
             agg->phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+            agg->children.push_back(join);
+
             auto proj = duckdb::make_shared_ptr<ExecNode>();
             proj->kind = ExecNodeKind::PROJECTION;
             proj->original_type = duckdb::LogicalOperatorType::LOGICAL_PROJECTION;
             proj->phys_plan.cost_selected = true;
             proj->children.push_back(agg);
+
+            // Seeded primary AGGREGATE must not be overwritten by descendant COMPARISON_JOIN,
+            // and AugmentProfileJsonWithAttribution must emit both "dispatch" and "agg_dispatch".
+            PlanAttributionMeta meta;
+            MergePlanAttributionFromNode(meta, *SelectPrimaryExecNodeInTree(*proj));
+            MergePlanAttributionFromNode(meta, *join);
+            const std::string pjson = AugmentProfileJsonWithAttribution("{\"nodes\":[]}", meta);
+            CHECK_TRUE(pjson.find("\"dispatch\":\"FusedExprAgg\"") != std::string::npos &&
+                           pjson.find("\"agg_dispatch\":\"FusedExprAgg\"") != std::string::npos &&
+                           pjson.find("\"aot_gate_class\":\"DataFeatureDependent\"") != std::string::npos &&
+                           pjson.find("\"data_feature_trust\":\"HardDomainBound\"") != std::string::npos,
+                       "MergePlanAttributionFromNode keeps primary AGGREGATE over descendant JOIN & emits agg_dispatch");
+
             const std::string raw =
                 "{\"op\":\"PROJECTION\",\"params\":{\"lit\":\"{\\\"aot_gate_class\\\":\\\"None\\\"}\"},"
                 "\"aot_gate_class\":\"None\",\"data_feature_trust\":\"UnverifiedEstimate\","
@@ -1203,6 +1258,14 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
                            out_json.find("\"owner_component\":\"[OWNER:OPTIMIZER_ROUTE]\"") != std::string::npos &&
                            out_json.find("[OWNER:PLAN_ADMIT]") == std::string::npos,
                        "OverlayExecAttribution preserves params literals and overlays root+child Law 4 fields");
+
+            // Truncated/malformed JSON must fall back safely to input unchanged.
+            CHECK_TRUE(PlanJsonSerializer::OverlayExecAttribution("{", *proj) == "{" &&
+                           PlanJsonSerializer::OverlayExecAttribution("{\"op\":\"PROJECTION\",", *proj) ==
+                               "{\"op\":\"PROJECTION\"," &&
+                           PlanJsonSerializer::OverlayExecAttribution("{\"op\":\"PROJECTION\",\"b\":\"\\x\"}", *proj) ==
+                               "{\"op\":\"PROJECTION\",\"b\":\"\\x\"}",
+                       "OverlayExecAttribution returns malformed/truncated JSON unchanged");
         }
 
         // Overflow retry halves morsel rows aligned to RowGroup and cleans up on every unwind.

@@ -1559,7 +1559,8 @@ _SC19B_STATIC_ESTIMATE_RE = re.compile(
     r"\b(?:estimated_cardinality|has_estimated_cardinality|est_ndv|est_max_ndv|selectivity)\b"
 )
 _SC19B_BREAKER_ESTIMATE_READ_RE = re.compile(
-    r"(?:\b(?:br|breaker)(?:\.|->)estimated_(?:rows|bytes)\b|(?:\.|->)estimated_bytes\b)(?!\s*=(?!=))"
+    r"(?:(?:\b(?:b|br|breaker[A-Za-z0-9_]*|stage[A-Za-z0-9_]*)(?:\.|->)|\]\s*(?:\.|->))estimated_rows\b"
+    r"|(?:\.|->)estimated_bytes\b)(?!\s*=(?!=))"
 )
 _SC19B_EXEMPT_RELPATHS = frozenset(
     {
@@ -1584,8 +1585,9 @@ def test_zero_static_estimates_in_executor_sc19b() -> None:
     # Adversarial positive/negative self-check on breaker estimate read guard.
     pos_hits = _find_static_estimate_hits(
         "uint64_t r = ok ? x : br.estimated_rows; uint64_t b = br.estimated_bytes;\n"
+        "uint64_t r2 = b.estimated_rows + graph.breakers[i].estimated_rows;\n"
     )
-    assert len(pos_hits) == 2, f"SC-19b breaker estimate read guard failed positive check: {pos_hits}"
+    assert len(pos_hits) == 4, f"SC-19b breaker estimate read guard failed positive check: {pos_hits}"
     neg_hits = _find_static_estimate_hits(
         "br.estimated_rows = actual_rows; br.estimated_bytes = actual_bytes; rec.estimated_rows = 0ULL;\n"
     )
