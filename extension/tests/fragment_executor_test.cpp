@@ -19,7 +19,9 @@
 #include "plan/expr_exec_plan.hpp"
 #include "plan/plan_json_serializer.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/gpu_cost_model.hpp"
+#include "planner/gpu_post_optimizer.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -44,6 +46,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -1371,6 +1374,139 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
     std::cout << "[PASS] ZT-09 OwnerTag + AqeRuntimeDriver + PhysicalExprPlan unit tests" << std::endl;
 }
 
+void RunPrebuiltFdStripOverSubtreeTopNTest() {
+    using namespace duckdb::tenzza;
+    const std::string tmp_db = "/tmp/tenzza_cl_x5b_fd_test.duckdb";
+    struct TmpDbCleaner {
+        std::string path;
+        ~TmpDbCleaner() {
+            std::remove(path.c_str());
+            std::remove((path + ".wal").c_str());
+        }
+    } cleaner{tmp_db};
+    std::remove(tmp_db.c_str());
+    std::remove((tmp_db + ".wal").c_str());
+
+    {
+        duckdb::DuckDB setup_db(tmp_db);
+        duckdb::Connection setup_con(setup_db);
+        CHECK_TRUE(!setup_con.Query("CREATE TABLE t_fd_topn AS "
+                                    "SELECT (100000 + (i % 100000))::INTEGER AS k "
+                                    "FROM range(200000) tbl(i)")
+                        ->HasError(),
+                   "CL-X5b: create 200K-row t_fd_topn ok");
+        CHECK_TRUE(!setup_con.Query("CREATE TABLE t_fd_ovf AS "
+                                    "SELECT CASE WHEN i = 0 THEN -2147483648 ELSE (i % 64)::INTEGER END AS k "
+                                    "FROM range(200000) tbl(i)")
+                        ->HasError(),
+                   "CL-X5b: create 200K-row t_fd_ovf ok");
+        CHECK_TRUE(!setup_con.Query("FORCE CHECKPOINT")->HasError(),
+                   "CL-X5b: force checkpoint temp db ok");
+    }
+
+    duckdb::DuckDB db(tmp_db);
+    duckdb::Connection con(db);
+
+    auto find_agg = [](const ExecNode &n) -> const ExecNode * {
+        const ExecNode *cur = &n;
+        for (int h = 0; h < 8 && cur != nullptr; ++h) {
+            if (cur->kind == ExecNodeKind::AGGREGATE) return cur;
+            cur = (!cur->children.empty() && cur->children[0]) ? cur->children[0].get() : nullptr;
+        }
+        return nullptr;
+    };
+
+    auto lower_and_opt = [&](const std::string &sql,
+                             duckdb::shared_ptr<ExecNode> &root_out) -> bool {
+        con.context->transaction.BeginTransaction();
+        duckdb::Parser parser;
+        parser.ParseQuery(sql);
+        duckdb::Planner planner(*con.context);
+        planner.CreatePlan(std::move(parser.statements[0]));
+        duckdb::Optimizer opt(*planner.binder, *con.context);
+        duckdb::unique_ptr<duckdb::LogicalOperator> lp = opt.Optimize(std::move(planner.plan));
+        RunGpuPostOptimizer(*con.context, lp, 0, nullptr);
+        std::string fail_reason;
+        root_out = LowerLogicalPlanToExecTree(*con.context, *lp, fail_reason);
+        if (!root_out) {
+            con.context->transaction.Rollback(nullptr);
+            return false;
+        }
+        std::vector<std::string> no_disabled;
+        std::string opt_err;
+        const bool ok = RunExecTreePostOptimizerWithTelemetry(
+            con.context.get(), *root_out, 0, ExecutionTier::Tier2Spec, "", no_disabled, nullptr,
+            nullptr, &opt_err);
+        con.context->transaction.Commit();
+        return ok;
+    };
+
+    // 1. Safe ZoneMap 200K-row TOP_N -> AGGREGATE(GROUP BY k, k-1, k-2, k-3):
+    //    SubtreeMultiAggRecognize fires, yet PrebuiltFdStrippedAggPlan (unpruned + pruned) MUST
+    //    attach and promote agg_dispatch = FdStrippedAgg so single-key A7 Bloom Top-K runs.
+    {
+        const std::string sql =
+            "SELECT k, k - 1, k - 2, k - 3, COUNT(*) AS c FROM t_fd_topn "
+            "GROUP BY k, k - 1, k - 2, k - 3 ORDER BY c DESC LIMIT 10";
+        duckdb::shared_ptr<ExecNode> root;
+        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt safe 200K TopN FD-strip ok");
+        const ExecNode *agg = find_agg(*root);
+        CHECK_TRUE(agg != nullptr, "CL-X5b: found AGGREGATE node");
+        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
+            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
+        CHECK_TRUE(agg->phys_plan.subtree_multi_agg_matched,
+                   "CL-X5b: SubtreeMultiAggRecognize fired on safe 200K TopN agg");
+        CHECK_TRUE(fd != nullptr, "CL-X5b: PrebuiltFdStrippedAggPlan attached on safe 200K TopN");
+        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr,
+                   "CL-X5b: unpruned FD-strip plan built on safe 200K TopN");
+        CHECK_TRUE(fd != nullptr && fd->pruned != nullptr,
+                   "CL-X5b: pruned FD-strip plan built on safe 200K TopN");
+        CHECK_TRUE(fd != nullptr && fd->pruned != nullptr &&
+                       fd->pruned->reduced_agg.groups.size() == 1u,
+                   "CL-X5b: pruned FD-strip reduced 4 keys to 1 base key");
+        CHECK_TRUE(agg->phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg,
+                   "CL-X5b: safe 200K TopN promotes agg_dispatch = FdStrippedAgg over SubtreeMultiAgg");
+    }
+
+    // 2. Overflow-capable INT32_MIN 200K-row TOP_N -> AGGREGATE(GROUP BY k, k - 1):
+    //    pruned FD-strip MUST be rejected (fd->pruned == nullptr) so INT32_MIN - 1 still throws.
+    {
+        const std::string sql =
+            "SELECT k, k - 1, COUNT(*) AS c FROM t_fd_ovf "
+            "GROUP BY k, k - 1 ORDER BY c DESC LIMIT 5";
+        duckdb::shared_ptr<ExecNode> root;
+        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt ovf 200K TopN ok");
+        const ExecNode *agg = find_agg(*root);
+        CHECK_TRUE(agg != nullptr, "CL-X5b: found ovf AGGREGATE node");
+        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
+            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
+        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr && fd->pruned == nullptr &&
+                       agg->phys_plan.agg_dispatch != AggDispatchKind::FdStrippedAgg,
+                   "CL-X5b: INT32_MIN under TopN keeps pruned=nullptr and refuses FdStrippedAgg");
+    }
+
+    // 3. Unpruned 200K-row AGGREGATE(GROUP BY k, k - 1):
+    //    unpruned FD-strip promotes FdStrippedAgg over SubtreeMultiAgg (post-agg reconstruction
+    //    still evaluates k - 1 on every group, preserving overflow exceptions).
+    {
+        const std::string sql =
+            "SELECT k, k - 1, COUNT(*) AS c FROM t_fd_topn GROUP BY k, k - 1";
+        duckdb::shared_ptr<ExecNode> root;
+        CHECK_TRUE(lower_and_opt(sql, root), "CL-X5b: lower_and_opt unpruned 200K FD-strip ok");
+        const ExecNode *agg = find_agg(*root);
+        CHECK_TRUE(agg != nullptr, "CL-X5b: found unpruned AGGREGATE node");
+        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd =
+            GetPrebuiltFdStrippedAggPlan(agg->phys_plan);
+        CHECK_TRUE(fd != nullptr && fd->unpruned != nullptr &&
+                       fd->unpruned->reduced_agg.groups.size() == 1u &&
+                       agg->phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg,
+                   "CL-X5b: unpruned 200K agg promotes FdStrippedAgg over SubtreeMultiAgg");
+    }
+
+    std::cout << "[PASS] CL-X5b PrebuiltFdStrippedAgg over SubtreeMultiAgg & pruned overflow safety"
+              << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -1415,6 +1551,7 @@ int main() {
     }
 
     RunZt09OwnerTagAqeAndExprPlanUnitTests();
+    RunPrebuiltFdStripOverSubtreeTopNTest();
     RunWindowSetOpSingleAndForcedSuite();
     RunTpch22Suite();
     VerifyEngineProcessMaps();

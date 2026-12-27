@@ -412,7 +412,7 @@ void InitDerivedRewriteNodePlan(ExecNode &derived, const ExecNode &orig) {
     derived.phys_plan.execution_tier = orig.phys_plan.execution_tier;
     derived.phys_plan.aqe_fallback = orig.phys_plan.aqe_fallback;
     derived.phys_plan.pipeline_stage_id = orig.phys_plan.pipeline_stage_id;
-    derived.phys_plan.agg_strategy = orig.phys_plan.agg_strategy;
+    derived.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
     derived.phys_plan.cost_selected = false;
     derived.phys_plan.prebuilt_case_enum_plan.reset();
     derived.phys_plan.prebuilt_fd_stripped_plan.reset();
@@ -434,15 +434,8 @@ std::shared_ptr<PrebuiltFdStrippedAggPlan> BuildPrebuiltFdBundle(ClientContext *
     try {
         ok_unpruned = TryBuildFdStrippedAggPlan(context, node, false, *unpruned);
     } catch (const Exception &) {
-        return nullptr;
+        ok_unpruned = false;
     }
-    if (!ok_unpruned) {
-        return nullptr;
-    }
-    InitDerivedRewriteNodePlan(unpruned->reduced_agg, node);
-    std::shared_ptr<PrebuiltFdStrippedAggPlan> bundle(new PrebuiltFdStrippedAggPlan());
-    bundle->unpruned = unpruned;
-
     std::shared_ptr<FdStrippedAggPlan> pruned(new FdStrippedAggPlan());
     bool ok_pruned = false;
     try {
@@ -450,8 +443,16 @@ std::shared_ptr<PrebuiltFdStrippedAggPlan> BuildPrebuiltFdBundle(ClientContext *
     } catch (const Exception &) {
         ok_pruned = false;
     }
+    if (!ok_unpruned && !ok_pruned) {
+        return nullptr;
+    }
+    std::shared_ptr<PrebuiltFdStrippedAggPlan> bundle(new PrebuiltFdStrippedAggPlan());
+    if (ok_unpruned) {
+        InitDerivedRewriteNodePlan(unpruned->reduced_agg, node);
+        bundle->unpruned = unpruned;
+    }
     if (ok_pruned) {
-        if (pruned->strip_kinds == unpruned->strip_kinds) {
+        if (ok_unpruned && pruned->strip_kinds == unpruned->strip_kinds) {
             bundle->pruned = unpruned;
         } else {
             InitDerivedRewriteNodePlan(pruned->reduced_agg, node);
@@ -464,12 +465,21 @@ std::shared_ptr<PrebuiltFdStrippedAggPlan> BuildPrebuiltFdBundle(ClientContext *
 void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
                                         ExecutionTier eff_tier,
                                         const std::string &forced_variant,
-                                        bool fd_strip_disabled, int depth) {
+                                        bool fd_strip_disabled,
+                                        bool under_pruned_parent, int depth) {
     if (depth > 128) return;
+    bool child_under_pruned = false;
+    if (node.kind == ExecNodeKind::TOP_N || node.kind == ExecNodeKind::LIMIT ||
+        node.kind == ExecNodeKind::FILTER) {
+        child_under_pruned = true;
+    } else if (node.kind == ExecNodeKind::PROJECTION) {
+        child_under_pruned = under_pruned_parent;
+    }
     for (size_t i = 0u; i < node.children.size(); ++i) {
         if (node.children[i]) {
             AttachPrebuiltAggRewritesRecursive(context, *node.children[i], eff_tier,
-                                               forced_variant, fd_strip_disabled, depth + 1);
+                                               forced_variant, fd_strip_disabled,
+                                               child_under_pruned, depth + 1);
         }
     }
     node.phys_plan.prebuilt_case_enum_plan.reset();
@@ -499,9 +509,7 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
     };
 
     const AggDispatchKind prev_disp = node.phys_plan.agg_dispatch;
-    const bool ce_allowed_over_dispatch =
-        (prev_disp != AggDispatchKind::StarJoinAgg &&
-         prev_disp != AggDispatchKind::SubtreeMultiAgg);
+    const bool ce_allowed_over_dispatch = (prev_disp != AggDispatchKind::StarJoinAgg);
     std::shared_ptr<PrebuiltCaseEnumAggPlan> ce_plan;
     if (ce_allowed_over_dispatch && !node.is_two_stage_gpu_agg && !node.groups.empty()) {
         std::shared_ptr<PrebuiltCaseEnumAggPlan> cand(new PrebuiltCaseEnumAggPlan());
@@ -555,6 +563,8 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
     const AggDispatchKind after_ce = node.phys_plan.agg_dispatch;
     const bool fd_allowed_over_dispatch =
         (after_ce == AggDispatchKind::FdStrippedAgg ||
+         after_ce == AggDispatchKind::SubtreeMultiAgg ||
+         after_ce == AggDispatchKind::TopNAgg ||
          after_ce == AggDispatchKind::StandardAgg ||
          after_ce == AggDispatchKind::FusedExprAgg ||
          after_ce == AggDispatchKind::DictLiftedAgg ||
@@ -564,10 +574,14 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
         fd_bundle = BuildPrebuiltFdBundle(context, node);
         if (fd_bundle) {
             SetPrebuiltFdStrippedAggPlan(node.phys_plan, fd_bundle);
-            node.phys_plan.agg_dispatch = AggDispatchKind::FdStrippedAgg;
         }
     }
-    if (!fd_bundle && after_ce == AggDispatchKind::FdStrippedAgg) {
+    const bool promote_fd_dispatch =
+        fd_bundle && (under_pruned_parent ? (fd_bundle->pruned != nullptr)
+                                          : (fd_bundle->unpruned != nullptr));
+    if (promote_fd_dispatch) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::FdStrippedAgg;
+    } else if (after_ce == AggDispatchKind::FdStrippedAgg) {
         reset_dispatch_to_fallback();
     }
 
@@ -772,7 +786,7 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
         std::find(sel_in.disabled_rules.begin(), sel_in.disabled_rules.end(),
                   std::string("FunctionalDependencyStrip")) != sel_in.disabled_rules.end();
     AttachPrebuiltAggRewritesRecursive(context, root, report.effective_tier, forced_variant,
-                                       fd_strip_disabled, 0);
+                                       fd_strip_disabled, false, 0);
 
     // Pre-compile PhysicalExprPlan once AFTER all logical/structural rewrites complete
     // so every ExecNode carries a 1:1 deterministic expression dispatch plan.
