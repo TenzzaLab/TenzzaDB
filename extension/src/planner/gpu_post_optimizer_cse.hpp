@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The expression lowering changes are licensed under LicenseRef-MITNAR-1.0.
 // General GPU CSE-hoisted expression inliner for LogicalOperator plans:
 //   1. Inlines CSE-hoisted BIT / UHUGEINT->BIT->VARCHAR wrappers (and md5_number inside BIT casts)
 //      into parent PROJECTION / AGGREGATE / FILTER / ORDER_BY / TOP_N nodes so BIT columns never
@@ -876,7 +877,17 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
             }
         }
 
-        if (!found_closing_barrier || analysis.any_unsafe_depth) continue;
+        // A projection may return the original value and also consume it in
+        // a BIT wrapper. Inline only the wrapper input and keep the live slot.
+        // End the rewrite at a projection so extra forwarded columns cannot
+        // change the visible schema of a pass-through root.
+        if (analysis.any_unsafe_depth) continue;
+        if (!found_closing_barrier) {
+            if (kind != kCseMd5NumberOnlyInBit || !analysis.bit_cast_refs) continue;
+            while (!chain.empty() && chain.back().op->type != LogicalOperatorType::LOGICAL_PROJECTION)
+                chain.pop_back();
+            if (chain.empty()) continue;
+        }
         const bool inner_may_throw = CseInnerExprMayThrow(*inner.expressions[s], kind);
         if (crossed_row_reducing && inner_may_throw) {
             continue;
@@ -894,7 +905,7 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
             if (analysis.bit_cast_refs > 0u) {
                 do_inline = true;
                 only_in_bit = true;
-                replace_slot_with_zero = (analysis.bit_cast_refs == analysis.total_refs);
+                replace_slot_with_zero = found_closing_barrier && analysis.bit_cast_refs == analysis.total_refs;
             }
         } else if (kind == kCseCreateSortKey) {
             if ((analysis.total_refs > 0u || !inner_may_throw) &&
