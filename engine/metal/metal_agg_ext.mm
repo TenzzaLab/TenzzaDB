@@ -606,7 +606,7 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
         if (op == TENZZA_AGG_OP_ARG_MIN || op == TENZZA_AGG_OP_ARG_MAX ||
             op == TENZZA_AGG_OP_ARG_MIN_NULL || op == TENZZA_AGG_OP_ARG_MAX_NULL ||
             op == TENZZA_AGG_OP_CORR || op == TENZZA_AGG_OP_COVAR_POP ||
-            op == TENZZA_AGG_OP_COVAR_SAMP) {
+            op == TENZZA_AGG_OP_COVAR_SAMP || ordered_float::Paired(op)) {
             if (!extSpecs) return TENZZA_AGG_ERR_INVALID_ARG;
             if (extSpecs[a].order_col_is_non_binary_collation) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
             if (extSpecs[a].order_col_idx >= input->num_cols) return TENZZA_AGG_ERR_INVALID_ARG;
@@ -645,7 +645,7 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
         if (op == TENZZA_AGG_OP_ARG_MIN || op == TENZZA_AGG_OP_ARG_MAX ||
             op == TENZZA_AGG_OP_ARG_MIN_NULL || op == TENZZA_AGG_OP_ARG_MAX_NULL ||
             op == TENZZA_AGG_OP_CORR || op == TENZZA_AGG_OP_COVAR_POP ||
-            op == TENZZA_AGG_OP_COVAR_SAMP) {
+            op == TENZZA_AGG_OP_COVAR_SAMP || ordered_float::Paired(op)) {
             int32_t rc = ordCols[a].initView(input->cols[extSpecs[a].order_col_idx], TENZZA_AGG_VAL_IDENTITY);
             if (rc != TENZZA_AGG_OK) return rc;
             hasOrdCol[a] = true;
@@ -1169,21 +1169,31 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 }
             }
         } else if (ordered_float::Supported(op) || op == TENZZA_AGG_OP_FSUM || op == TENZZA_AGG_OP_FAVG) {
-            const bool direct = ordered_float::Supported(op);
+            const bool direct = ordered_float::Supported(op), stats = ordered_float::Statistical(op);
+            const bool paired = ordered_float::Paired(op);
             if (direct && (vc.effDType() != TENZZA_DTYPE_F64 || dst.dtype != TENZZA_DTYPE_F64 ||
+                           (paired && ordCols[a].effDType() != TENZZA_DTYPE_F64) ||
                            as.val_transform != TENZZA_AGG_VAL_IDENTITY)) return TENZZA_AGG_ERR_UNSUPPORTED;
             for (uint64_t g = 0; g < G; ++g) {
                 ordered_float::State fp{op == ordered_float::Product ? 1.0 : 0.0, 0.0};
+                ordered_float::Statistics moments{};
                 uint64_t cnt = 0ull;
                 for (uint32_t i = grpOffsets[g]; i < grpOffsets[g + 1u]; ++i) {
                     if (!(i & 1023u) && m8::cancelled()) return TENZZA_ERR_CANCELLED;
                     const uint32_t r = grpRows[i];
-                    double x = 0.0;
-                    if (!rowActive(r) || !vc.readF64(r, x)) continue;
-                    fp.Update(op, x);
+                    double y = 0.0, x = 0.0;
+                    if (!rowActive(r) || !vc.readF64(r, y) || (paired && !ordCols[a].readF64(r, x))) continue;
                     ++cnt;
+                    if (stats) moments.Update(op, double(cnt), y, x);
+                    else fp.Update(op, y);
                 }
-                if (!cnt) { anyNull = true; zeroOutSlot(dst.d_data, dst.dtype, g); }
+                if (stats) {
+                    const auto result = moments.Finalize(op, double(cnt));
+                    if (result.overflow) return TENZZA_AGG_ERR_OVERFLOW;
+                    if (result.valid) setOutBit(dst.d_valid_bits, g);
+                    else anyNull = true;
+                    writeF64Out(dst.d_data, dst.dtype, g, result.value);
+                } else if (!cnt) { anyNull = true; zeroOutSlot(dst.d_data, dst.dtype, g); }
                 else {
                     const double res = direct ? fp.FinalizeOrdered(op, double(cnt))
                                               : fp.Finalize(op == TENZZA_AGG_OP_FAVG, double(cnt));

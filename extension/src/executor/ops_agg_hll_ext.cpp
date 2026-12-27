@@ -193,15 +193,18 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
     return (out.logical_type != ba.return_type) ? CastColumnOnGpu(state, out, ba.return_type) : std::move(out);
 }
 
-DeviceColumn RunOrderedUnaryOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+DeviceColumn RunOrderedAggregateOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                    const DeviceColumn &dense_gid, uint64_t total_groups,
                                    bool is_ungrouped, const BoundAggregateExpression &ba,
                                    const HllExtDispatchInfo &disp) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     const bool numeric = disp.kind == HllExtDispatchKind::ORDERED_FLOAT;
     if (!numeric && !api.HasAggMultiQuantileMode()) throw NotImplementedException("tenzza_agg_multi_quantile_mode_eval unavailable");
-    if (ba.children.empty() || !ba.children[0]) throw InternalException("Ordered unary aggregate missing value");
-    if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL)
+    const bool paired = ::tenzza::common::ordered_float::Paired(disp.ordered_float_op);
+    if (ba.children.empty() || !ba.children[0] || (paired && (ba.children.size() != 2u || !ba.children[1])))
+        throw InternalException("Ordered aggregate missing value");
+    if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL ||
+        (paired && ba.children[1]->return_type.id() == LogicalTypeId::SQLNULL))
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
     if (!numeric && ba.IsDistinct()) {
@@ -212,6 +215,11 @@ DeviceColumn RunOrderedUnaryOnGpu(ExecRuntimeState &state, const DeviceTable &in
 
     CheckNonBinaryCollationOrThrow(*ba.children[0]);
     DeviceColumn val_col = EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
+    DeviceColumn x_col;
+    if (paired) {
+        CheckNonBinaryCollationOrThrow(*ba.children[1]);
+        x_col = EvaluateExprOnGpu(state, input, *ba.children[1], ExprLoweringSite::AGG_INPUT);
+    }
     std::vector<DeviceColumn> ord_cols; std::vector<uint32_t> ord_flags;
     ord_cols.reserve(ba.order_bys->orders.size()); ord_flags.reserve(ba.order_bys->orders.size());
     for (size_t o = 0u; o < ba.order_bys->orders.size(); ++o) {
@@ -222,8 +230,9 @@ DeviceColumn RunOrderedUnaryOnGpu(ExecRuntimeState &state, const DeviceTable &in
     }
 
     DeviceColumn gid_cur = ShareColumn(dense_gid); uint64_t cur_rows = input.row_count;
-    std::vector<DeviceColumn *> all_cols; all_cols.reserve(2u + ord_cols.size());
+    std::vector<DeviceColumn *> all_cols; all_cols.reserve(3u + ord_cols.size());
     all_cols.push_back(&gid_cur); all_cols.push_back(&val_col);
+    if (paired) all_cols.push_back(&x_col);
     for (size_t k = 0u; k < ord_cols.size(); ++k) all_cols.push_back(&ord_cols[k]);
     ApplyFilterMaskIfPresent(state, input, ba.filter.get(), all_cols, cur_rows);
     if (cur_rows == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
@@ -241,10 +250,16 @@ DeviceColumn RunOrderedUnaryOnGpu(ExecRuntimeState &state, const DeviceTable &in
         // order. The grouped reducer preserves that order within each group.
         if (sorted_val.logical_type.id() != LogicalTypeId::DOUBLE)
             sorted_val = CastColumnOnGpu(state, sorted_val, LogicalType::DOUBLE);
-        DeviceColumn sorted_gid;
+        DeviceColumn sorted_gid, sorted_x;
+        if (paired) {
+            sorted_x = GatherColumn(x_col, d_perm.As<int32_t>(), sorted_n, false, state.device_id);
+            EnsureFlatIfRef(sorted_x, state.device_id);
+            if (sorted_x.logical_type.id() != LogicalTypeId::DOUBLE)
+                sorted_x = CastColumnOnGpu(state, sorted_x, LogicalType::DOUBLE);
+        }
         if (!is_ungrouped)
             sorted_gid = GatherColumn(gid_cur, d_perm.As<int32_t>(), sorted_n, false, state.device_id);
-        return BatchedDenseGidAgg().AddOrderedFloat(disp.ordered_float_op, sorted_val)
+        return BatchedDenseGidAgg().AddOrderedFloat(disp.ordered_float_op, sorted_val, paired ? &sorted_x : nullptr)
             .RunOne(state, sorted_gid, total_groups, is_ungrouped, "agg.ordered_float");
     }
     DeviceColumn sorted_gid_u32;
@@ -455,7 +470,7 @@ DeviceColumn RunSingleHllExtAggOnGpu(ExecRuntimeState &state, const DeviceTable 
     if (disp.kind == HllExtDispatchKind::SORT_KEY_ARG_MIN_MAX || disp.kind == HllExtDispatchKind::ORDERED_PICK)
         return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, items, disp.flip_direction, disp.pick_last, disp.keep_null_x);
     if (disp.kind == HllExtDispatchKind::ORDERED_MODE || disp.kind == HllExtDispatchKind::ORDERED_FLOAT)
-        return RunOrderedUnaryOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, disp);
+        return RunOrderedAggregateOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, disp);
     if (disp.kind == HllExtDispatchKind::NON_DOUBLE_MULTI_QUANTILE_CONT) return RunNonDoubleMultiQuantileContOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
     throw NotImplementedException("Unsupported HLL/extended aggregate: " + ba.function.name);
 }

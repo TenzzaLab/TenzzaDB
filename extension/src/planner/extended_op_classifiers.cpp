@@ -916,11 +916,29 @@ bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba) {
 
 ::tenzza::common::ordered_float::Kind OrderedFloatOp(const BoundAggregateExpression &ba) {
     namespace fp = ::tenzza::common::ordered_float;
-    if (!ba.order_bys || ba.order_bys->orders.empty() || ba.children.size() != 1u ||
+    if (!ba.order_bys || ba.order_bys->orders.empty() || ba.children.empty() ||
         !ba.children[0] || ba.return_type.id() != LogicalTypeId::DOUBLE) return fp::None;
+    const std::string name = CanonicalFuncName(ba);
+    if (ba.children.size() == 2u && ba.children[1]) {
+        if (name == "covar_samp") return fp::CovarSamp;
+        if (name == "covar_pop") return fp::CovarPop;
+        if (name == "corr") return fp::Corr;
+        if (name == "regr_avgx") return fp::AvgX;
+        if (name == "regr_avgy") return fp::AvgY;
+        if (name == "regr_sxx") return fp::Sxx;
+        if (name == "regr_syy") return fp::Syy;
+        if (name == "regr_sxy") return fp::Sxy;
+        if (name == "regr_slope") return fp::Slope;
+        if (name == "regr_intercept") return fp::Intercept;
+        if (name == "regr_r2") return fp::R2;
+    }
+    if (ba.children.size() != 1u) return fp::None;
+    if (name == "var_samp" || name == "variance") return fp::VarSamp;
+    if (name == "var_pop") return fp::VarPop;
+    if (name == "stddev_samp" || name == "stddev") return fp::StddevSamp;
+    if (name == "stddev_pop") return fp::StddevPop;
     const LogicalTypeId type = ba.children[0]->return_type.id();
     if (type != LogicalTypeId::FLOAT && type != LogicalTypeId::DOUBLE) return fp::None;
-    const std::string name = CanonicalFuncName(ba);
     if (name == "sum" || name == "sum_no_overflow") return fp::Sum;
     if (name == "avg") return fp::Avg;
     if (name == "fsum" || name == "kahan_sum" || name == "sumkahan") return fp::FSum;

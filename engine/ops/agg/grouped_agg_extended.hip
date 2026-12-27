@@ -1743,7 +1743,7 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
         if (as.agg_op == TENZZA_AGG_OP_ARG_MIN || as.agg_op == TENZZA_AGG_OP_ARG_MAX ||
             as.agg_op == TENZZA_AGG_OP_ARG_MIN_NULL || as.agg_op == TENZZA_AGG_OP_ARG_MAX_NULL ||
             as.agg_op == TENZZA_AGG_OP_CORR || as.agg_op == TENZZA_AGG_OP_COVAR_POP ||
-            as.agg_op == TENZZA_AGG_OP_COVAR_SAMP) {
+            as.agg_op == TENZZA_AGG_OP_COVAR_SAMP || ordered_float::Paired(as.agg_op)) {
             if (!ext_specs_or_null) return TENZZA_AGG_ERR_INVALID_ARG;
             const TenzzaAggExtSpec &es = ext_specs_or_null[a];
             if (es.order_col_is_non_binary_collation != 0u) {
@@ -1844,12 +1844,18 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
                 ad.val_col.val_transform = as.val_transform;
             }
             const int32_t vdt = ad.val_col.dtype;
+            if (ordered_float::Supported(as.agg_op)) {
+                if (vdt != TENZZA_DTYPE_F64) return TENZZA_AGG_ERR_UNSUPPORTED;
+                if (ordered_float::Paired(as.agg_op)) {
+                    const auto &xv = input_table->cols[ext_specs_or_null[a].order_col_idx];
+                    const int32_t rc = ResolveExtColumnView(xv, ctx.row_count, device_id, ctx, h_flex,
+                        h_vnative_ptrs, h_need_eh, false, ord_flex_idx[a], ext_order_cols[a]);
+                    if (rc != TENZZA_AGG_OK) return rc;
+                    if (ext_order_cols[a].dtype != TENZZA_DTYPE_F64) return TENZZA_AGG_ERR_UNSUPPORTED;
+                }
+                continue;
+            }
             switch (as.agg_op) {
-            case ordered_float::Sum:
-            case ordered_float::Avg:
-            case ordered_float::FSum:
-            case ordered_float::FAvg:
-            case ordered_float::Product:
             case TENZZA_AGG_OP_FSUM:
             case TENZZA_AGG_OP_FAVG:
                 if (vdt != TENZZA_DTYPE_F64) return TENZZA_AGG_ERR_UNSUPPORTED;
@@ -2231,6 +2237,15 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
         const GaggAggDesc &ad = ctx.aggs.aggs[a];
         TenzzaColumnView *dst = &result_inout->out_agg_cols[a];
         int32_t arc = TENZZA_AGG_ERR_UNSUPPORTED;
+        const int32_t op = ad.agg_op;
+        if (ordered_float::Supported(op) || op == TENZZA_AGG_OP_FSUM || op == TENZZA_AGG_OP_FAVG ||
+            op == TENZZA_AGG_OP_AVG_CHECKED_I128 || op == TENZZA_AGG_OP_SUM_CHECKED_I128 ||
+            op == TENZZA_AGG_OP_AVG_TIMETZ || op == TENZZA_AGG_OP_AVG_INTERVAL) {
+            arc = EvalOrderedAgg(stream, h_meta, ctx.aggs, a, d_gids_ptr, num_rows, out_groups,
+                                 result_inout->out_agg_cols, finished, ordered_rows, tracker, ext_order_cols[a]);
+            if (arc != TENZZA_AGG_OK) return arc;
+            continue;
+        }
         switch (ad.agg_op) {
         case TENZZA_AGG_OP_COUNT_DISTINCT:
         case TENZZA_AGG_OP_MIN:
@@ -2250,20 +2265,6 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
         case TENZZA_AGG_OP_LAST:
             arc = EvalOrdinalAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr, num_rows,
                                  out_groups, dst, tracker);
-            break;
-        case ordered_float::Sum:
-        case ordered_float::Avg:
-        case ordered_float::FSum:
-        case ordered_float::FAvg:
-        case ordered_float::Product:
-        case TENZZA_AGG_OP_FSUM:
-        case TENZZA_AGG_OP_FAVG:
-        case TENZZA_AGG_OP_AVG_CHECKED_I128:
-        case TENZZA_AGG_OP_SUM_CHECKED_I128:
-        case TENZZA_AGG_OP_AVG_TIMETZ:
-        case TENZZA_AGG_OP_AVG_INTERVAL:
-            arc = EvalOrderedAgg(stream, h_meta, ctx.aggs, a, d_gids_ptr, num_rows, out_groups,
-                                 result_inout->out_agg_cols, finished, ordered_rows, tracker);
             break;
         case TENZZA_AGG_OP_SUM_DISTINCT:
         case TENZZA_AGG_OP_AVG_DISTINCT:

@@ -224,8 +224,9 @@ struct BatchedDenseGidAgg {
         Item it{static_cast<int32_t>(op), v, o, fm, TenzzaAggExtSpec{}, lt, dt, zero}; if (ex) it.ext = *ex;
         items.push_back(std::move(it)); return *this;
     }
-    BatchedDenseGidAgg &AddOrderedFloat(::tenzza::common::ordered_float::Kind op, const DeviceColumn &v) {
-        items.push_back(Item{op, &v, nullptr, nullptr, TenzzaAggExtSpec{}, LogicalType::DOUBLE, TENZZA_DTYPE_F64, false});
+    BatchedDenseGidAgg &AddOrderedFloat(::tenzza::common::ordered_float::Kind op, const DeviceColumn &v,
+                                         const DeviceColumn *x = nullptr) {
+        items.push_back(Item{op, &v, x, nullptr, TenzzaAggExtSpec{}, LogicalType::DOUBLE, TENZZA_DTYPE_F64, false});
         return *this;
     }
     std::vector<DeviceColumn> Run(ExecRuntimeState &st, const DeviceColumn &gid, uint64_t total_groups, bool ungrp, const char *tag = nullptr) const {

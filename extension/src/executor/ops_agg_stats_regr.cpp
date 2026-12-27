@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal quantile and temporal MAD changes are licensed under LicenseRef-MITNAR-1.0.
+// The decimal quantile, temporal MAD and ordered regression changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU executors for SKEWNESS / KURTOSIS / KURTOSIS_POP / MAD and all 9 REGR_*
 // regression aggregates, plus shared grouped-by-dense-GID helper bridges.
 // Strict -std=c++11.
@@ -22,6 +22,7 @@
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/planner/bound_result_modifier.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -307,12 +308,22 @@ DeviceColumn RunRegressionAggOnGpu(ExecRuntimeState &state, const DeviceTable &i
     if (ba.children.size() != 2u || !ba.children[0] || !ba.children[1]) {
         throw InternalException(lname + " requires exactly 2 child expressions (y, x)");
     }
-    if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL ||
-        ba.children[1]->return_type.id() == LogicalTypeId::SQLNULL || input.row_count == 0ULL) {
-        return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
+    if (!input.row_count) return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
+    const bool null_y = ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL;
+    const bool null_x = ba.children[1]->return_type.id() == LogicalTypeId::SQLNULL;
+    if (!ba.order_bys && (null_y || null_x)) return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
+    DeviceColumn y_col, x_col;
+    if (!null_y) y_col = EvalDoubleInput(state, input, *ba.children[0]);
+    if (!null_x) x_col = EvalDoubleInput(state, input, *ba.children[1]);
+    // REGR_COUNT can omit the permutation. DuckDB still evaluates every
+    // retained sort expression before applying FILTER or dropping NULL pairs.
+    if (ba.order_bys) {
+        for (const auto &order : ba.order_bys->orders) {
+            CheckNonBinaryCollationOrThrow(*order.expression);
+            (void)EvaluateExprOnGpu(state, input, *order.expression, ExprLoweringSite::AGG_INPUT);
+        }
     }
-    DeviceColumn y_col = EvalDoubleInput(state, input, *ba.children[0]);
-    DeviceColumn x_col = EvalDoubleInput(state, input, *ba.children[1]);
+    if (null_y || null_x) return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
     DeviceColumn gid_cur = ShareColumn(dense_gid); EnsureFlatOnGpu(gid_cur, state.device_id);
     uint64_t cur_rows = input.row_count;
     std::vector<DeviceColumn *> cols;

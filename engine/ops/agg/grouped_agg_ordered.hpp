@@ -241,16 +241,18 @@ __global__ void ExtCheckFloatBoundKernel(const ExtExactFloatState *partials, uin
 // Floating point compensation and checked calendar or integer addition are order
 // sensitive. Parallelize across groups and load tiles cooperatively, keeping
 // the DuckDB per-group update sequence (including intermediate overflow).
-template <bool kWide>
+template <bool kWide, bool kStats = false>
 __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                        const uint32_t *gids, const uint64_t *order,
                                        uint64_t rows, uint64_t groups, void *dst,
                                        uint64_t *valid, uint32_t *flags, ExtKahanPeer peer,
-                                       const volatile uint32_t *cancel) {
+                                       const volatile uint32_t *cancel, GaggDeviceCol x_col) {
     __shared__ uint64_t begin, end;
     __shared__ uint32_t stop;
     __shared__ uint64_t lo[kBlockThreads];
     __shared__ int64_t hi[kWide ? kBlockThreads : 1u];
+    __shared__ double x_values[kStats ? kBlockThreads : 1u];
+    const bool paired = kStats && ordered_float::Paired(ad.agg_op);
     __shared__ uint8_t seen[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     for (uint64_t g = blockIdx.x; g < groups; g += gridDim.x) {
@@ -261,6 +263,7 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
         __syncthreads();
         tenzza::runtime::semantics::SignedI128 total{0ULL, 0LL};
         tenzza::runtime::temporal::IntervalSum interval{};
+        ordered_float::Statistics stats{};
         ordered_float::State fp{ad.agg_op == ordered_float::Product ? 1.0 : 0.0, 0.0};
         uint64_t n = 0ULL;
         for (uint64_t base = begin; base < end; base += kBlockThreads) {
@@ -272,7 +275,8 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
                 if ((!gids || gids[r] == g) &&
                     RowPassesFilter(gids ? nullptr : global_filter,
                                     ad.has_filter ? ad.filter_bits : nullptr, r) &&
-                    ColRowValidFixed(ad.val_col, r)) {
+                    ColRowValidFixed(ad.val_col, r) && (!paired || ColRowValidFixed(x_col, r))) {
+                    if constexpr (kStats) x_values[tid] = paired ? LoadNumericAsDoubleFixed(x_col, r) : 0.0;
                     if constexpr (kWide) {
                         const auto v = LoadNumericAsI128Fixed(ad.val_col, r);
                         lo[tid] = v.lo;
@@ -298,6 +302,9 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
                             if (!tenzza::runtime::semantics::CheckedAddI128(total, v, total))
                                 atomicOr(flags + 1u, 1u);
                         }
+                    } else if constexpr (kStats) {
+                        stats.Update(ad.agg_op, static_cast<double>(n + 1u),
+                                     tenzza::runtime::semantics::BitsToDouble(lo[j]), x_values[j]);
                     } else {
                         fp.Update(ad.agg_op, tenzza::runtime::semantics::BitsToDouble(lo[j]));
                     }
@@ -307,9 +314,13 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
             __syncthreads();
         }
         if (tid == 0u) {
-            if (!n) atomicOr(flags, 1u);
-            else if (valid) AtomicOrU64(valid + (g >> 6u), 1ULL << (g & 63u));
-            if constexpr (kWide) {
+            bool nonnull = n > 0;
+            if constexpr (kStats) {
+                const auto answer = stats.Finalize(ad.agg_op, static_cast<double>(n));
+                nonnull = answer.valid;
+                if (answer.overflow) atomicOr(flags + 1u, 1u);
+                static_cast<double *>(dst)[g] = answer.value;
+            } else if constexpr (kWide) {
                 if (ad.agg_op == TENZZA_AGG_OP_AVG_TIMETZ) {
                     const int64_t ticks = n ? tenzza::runtime::temporal::AverageTicks(
                         total.lo, static_cast<uint64_t>(total.hi), n) : 0LL;
@@ -335,6 +346,8 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
                     if (n && peer.valid) AtomicOrU64(peer.valid + (g >> 6u), 1ULL << (g & 63u));
                 }
             }
+            if (!nonnull) atomicOr(flags, 1u);
+            else if (valid) AtomicOrU64(valid + (g >> 6u), 1ULL << (g & 63u));
         }
         __syncthreads();
     }
@@ -343,7 +356,8 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
 inline int32_t EvalOrderedAgg(hipStream_t stream, uint8_t *meta, const GaggAggSet &aggs,
                               uint32_t first, const uint32_t *gids, uint64_t rows, uint64_t groups,
                               TenzzaColumnView *destinations, bool *finished,
-                              DeviceBuf &order, ScratchBudgetTracker &tracker) {
+                              DeviceBuf &order, ScratchBudgetTracker &tracker,
+                              const GaggDeviceCol &x_col) {
     const auto &ad = aggs.aggs[first];
     auto *dst = &destinations[first];
     const auto *global_filter = aggs.global_filter;
@@ -423,16 +437,21 @@ inline int32_t EvalOrderedAgg(hipStream_t stream, uint8_t *meta, const GaggAggSe
         if (rc != TENZZA_AGG_OK) return rc;
     }
     const uint32_t grid = static_cast<uint32_t>(std::min<uint64_t>(groups, kMaxGridBlocks));
-    if (wide_result || timetz || ad.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
+    if (ordered_float::Statistical(ad.agg_op)) {
+        ExtOrderedReduceKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
+            ad, global_filter, gids, order.As<uint64_t>(), rows, groups,
+            dst->d_data, dst->d_valid_bits, flags.As<uint32_t>(), peer,
+            tenzza::runtime::GetActiveThreadCancelFlag(), x_col);
+    } else if (wide_result || timetz || ad.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
         ExtOrderedReduceKernel<true><<<grid, kBlockThreads, 0, stream>>>(
             ad, global_filter, gids, order.As<uint64_t>(), rows, groups,
             dst->d_data, dst->d_valid_bits, flags.As<uint32_t>(), peer,
-            tenzza::runtime::GetActiveThreadCancelFlag());
+            tenzza::runtime::GetActiveThreadCancelFlag(), x_col);
     } else {
         ExtOrderedReduceKernel<false><<<grid, kBlockThreads, 0, stream>>>(
             ad, global_filter, gids, order.As<uint64_t>(), rows, groups,
             dst->d_data, dst->d_valid_bits, flags.As<uint32_t>(), peer,
-            tenzza::runtime::GetActiveThreadCancelFlag());
+            tenzza::runtime::GetActiveThreadCancelFlag(), x_col);
     }
     uint32_t status[2]{};
     if (HipFail(hipGetLastError()) ||

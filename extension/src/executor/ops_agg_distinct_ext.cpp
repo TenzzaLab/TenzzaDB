@@ -112,8 +112,8 @@ bool RunRepRowDedupInternal(ExecRuntimeState &state, const std::vector<DeviceCol
 DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                              const DeviceColumn &dense_gid, uint64_t total_groups,
                                              bool is_ungrouped, const BoundAggregateExpression &ba) {
-    bool is_multi_cnt = false, allow_null0 = false, has_ord = false; size_t nval = 1u;
-    ClassifyCustomDistinctAggLayout(ba, is_multi_cnt, allow_null0, nval, has_ord);
+    bool is_multi_cnt = false, allow_null0 = false, needs_sorted_rows = false; size_t nval = 1u;
+    ClassifyCustomDistinctAggLayout(ba, is_multi_cnt, allow_null0, nval, needs_sorted_rows);
     if (ba.children.size() < nval) throw InternalException("Custom DISTINCT aggregate missing required child expression");
     for (size_t i = 0u; i < nval; ++i) {
         if (!ba.children[i]) throw InternalException("Null child expression in custom DISTINCT aggregate");
@@ -127,13 +127,15 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
         cols.push_back(EvaluateExprOnGpu(state, input, *ba.children[i], ExprLoweringSite::AGG_INPUT));
     }
     std::vector<DeviceColumn> ord_cols; std::vector<uint32_t> ord_flags;
-    if (has_ord) {
+    // Every sort expression retained by DuckDB participates in DISTINCT,
+    // even when the reduction consumes the distinct tuples in any order.
+    if (ba.order_bys) {
         ord_cols.reserve(ba.order_bys->orders.size()); ord_flags.reserve(ba.order_bys->orders.size());
         for (size_t o = 0u; o < ba.order_bys->orders.size(); ++o) {
             const BoundOrderByNode &ob = ba.order_bys->orders[o];
             CheckNonBinaryCollationOrThrow(*ob.expression);
             ord_cols.push_back(EvaluateExprOnGpu(state, input, *ob.expression, ExprLoweringSite::AGG_INPUT));
-            ord_flags.push_back(EncodeOrderFlags(ob.type, ob.null_order));
+            if (needs_sorted_rows) ord_flags.push_back(EncodeOrderFlags(ob.type, ob.null_order));
         }
     }
 
@@ -149,7 +151,7 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
     }
     if (cur_rows == 0ULL) return MakeEmptyAggDefaultColumnOnGpu(state, ba, total_groups);
 
-    if (has_ord && cur_rows > 1ULL) {
+    if (needs_sorted_rows && cur_rows > 1ULL) {
         std::vector<DeviceColumn> prep; prep.reserve(ord_cols.size());
         for (size_t o = 0u; o < ord_cols.size(); ++o) prep.push_back(NormalizeEqualityKeyCol(state, ord_cols[o], true));
         std::vector<DeviceColumn> scols; std::vector<uint32_t> sflags;
@@ -171,10 +173,10 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
     for (size_t i = 0u; i < nval; ++i) dkeys.push_back(ShareColumn(cols[1u + i]));
     for (auto &col : ord_cols) dkeys.push_back(std::move(col));
     DeviceBuffer d_rep; DeviceColumn dedup_ord_pos; uint64_t dedup_rows = 0ULL;
-    if (!RunRepRowDedupInternal(state, dkeys, cur_rows, d_rep, dedup_rows, has_ord ? &dedup_ord_pos : nullptr))
+    if (!RunRepRowDedupInternal(state, dkeys, cur_rows, d_rep, dedup_rows, needs_sorted_rows ? &dedup_ord_pos : nullptr))
         throw NotImplementedException("GPU deduplication failed for custom DISTINCT aggregate");
     dkeys.clear();
-    const int32_t *rep_ids = has_ord ? dedup_ord_pos.data.As<int32_t>() : d_rep.As<int32_t>();
+    const int32_t *rep_ids = needs_sorted_rows ? dedup_ord_pos.data.As<int32_t>() : d_rep.As<int32_t>();
 
     if (is_multi_cnt) {
         if (is_ungrouped) return MakeConstantColumnOnGpu(Value::BIGINT(static_cast<int64_t>(dedup_rows)), ba.return_type, 1ULL, state.device_id);
@@ -205,7 +207,7 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
     }
     for (size_t i = nval; i < ba.children.size(); ++i) nch.push_back(ba.children[i] ? ba.children[i]->Copy() : nullptr);
     auto clean_ba = CloneAggregateNormalized(ba, true, true, true, &nch);
-    if (has_ord) {
+    if (needs_sorted_rows) {
         const idx_t os = static_cast<idx_t>(dedup_tbl.columns.size());
         dedup_tbl.columns.push_back(std::move(dedup_ord_pos)); dedup_tbl.bindings.push_back(ColumnBinding(stbl, os));
         auto om = make_uniq<BoundOrderModifier>();
