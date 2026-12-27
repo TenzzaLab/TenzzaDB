@@ -565,10 +565,10 @@ bool DedupSingleColValuesOnGpu(ExecRuntimeState &state, DeviceColumn &&in_col, D
     return true;
 }
 
-bool ComputeSingleColHashModU8OnGpu(ExecRuntimeState &state, const DeviceColumn &col, uint32_t num_parts,
-                                    DeviceColumn &mod_out) {
+bool ComputeDistinctPartitionMask(ExecRuntimeState &state, const DeviceColumn &col, uint64_t num_parts,
+                                  uint64_t part_id, DeviceColumn &mask) {
     const auto &sapi = GetStringExprEngineApi();
-    if (!sapi.library_loaded || !sapi.string_concat || num_parts < 2u || num_parts > 255u) return false;
+    if (!sapi.library_loaded || !sapi.string_concat || num_parts < 2u || part_id >= num_parts) return false;
     DeviceColumn fh; const DeviceColumn *c = &col;
     if (c->IsStoreRef() || c->IsTransientDict()) { fh = MaterializeStoreRefToFlatOnGpu(*c, state.device_id); c = &fh; }
     const LogicalTypeId lid = c->logical_type.id();
@@ -581,9 +581,14 @@ bool ComputeSingleColHashModU8OnGpu(ExecRuntimeState &state, const DeviceColumn 
     if (sapi.string_concat(&v, 1u, static_cast<uint8_t>(TENZZA_STR_DYN_HASH_MULTI), &tag, 1u, 0u, &rg.view, state.device_id) != TENZZA_STRING_OK || !rg.view.d_data) return false;
     DeviceColumn hc = fused_stage_op::AdoptRawViewToOwnedColumnOnGpu(rg, LogicalType::UBIGINT, TENZZA_DTYPE_U64, state.device_id);
     gpu_micro::GpuProg p; const uint8_t r0 = p.In(hc), rm = p.Bin(TENZZA_EOP_MOD, r0, p.U64(num_parts), TENZZA_DTYPE_U64);
-    mod_out = p.Run(state, p.Cast(rm, TENZZA_DTYPE_U8), TENZZA_DTYPE_U8, LogicalType::UTINYINT);
+    mask = p.Run(state, p.Bin(TENZZA_EOP_EQUAL, rm, p.U64(part_id), TENZZA_DTYPE_BOOL), TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
     return true;
 }
+
+bool ComputePrePartitionIdsU8ForAgg(ExecRuntimeState &state, const DeviceTable &base,
+                                    const std::vector<const ExecNode *> &bprojs, const ExecNode &an,
+                                    const int32_t *d_active_ids, uint64_t arows, uint32_t np,
+                                    DeviceColumn &part_u8_out);
 
 bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTable &base,
                                         const std::vector<const ExecNode *> &pc,
@@ -609,17 +614,11 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
     if (!arows) return true;
 
     ScopedStoreRefPinGuard pin_g(base, used);
-    const DirectBottomProjPlan dp = PrepareDirectBottomProjPlan(state, base, pc, d_ids);
+    ScopedSuppressDagCseGuard no_cse(state);
     const fused_stage_op::FusedStageExecContext sctx(state);
-    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    const uint64_t icap = (hr < (5ULL << 30)) ? ((hr < (2ULL << 30)) ? 524288ULL : ((hr < (3584ULL << 20)) ? 1048576ULL : 2097152ULL)) : kDefaultChunkRows;
-    const uint64_t max_single_bytes = (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown)
-                                          ? std::min<uint64_t>(384ULL << 20, std::max<uint64_t>(64ULL << 20, hr / 6ULL))
-                                          : (384ULL << 20);
-    const uint64_t merge_cap = std::max<uint64_t>(32ULL << 20, max_single_bytes / 2ULL);
-
-    auto eval_nonnull_val_chunk = [&](uint64_t pos, uint64_t &cn, DeviceColumn &val_out) -> bool {
-        DeviceTable ch = EvalProjectedChunkOnGpu(state, base, pc, dp, used, d_ids, pos, cn);
+    auto eval_nonnull_val_chunk = [&](const DirectBottomProjPlan &dp, const int32_t *ids,
+                                       uint64_t pos, uint64_t &cn, DeviceColumn &val_out) -> bool {
+        DeviceTable ch = EvalProjectedChunkOnGpu(state, base, pc, dp, used, ids, pos, cn);
         if (agg.filter && ch.row_count > 0ULL) {
             DeviceColumn fc = EvaluateExprOnGpu(state, ch, *agg.filter, ExprLoweringSite::AGG_FILTER);
             if (fc.IsStoreRef()) EnsureFlatOnGpu(fc, state.device_id);
@@ -647,8 +646,13 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
         return true;
     };
 
-    auto run_pass = [&](uint32_t hparts, uint32_t hpid, bool allow_spill_abort, uint64_t &out_cnt, bool &aborted_high_card) -> bool {
-        out_cnt = 0ULL; aborted_high_card = false;
+    auto run_pass = [&](const int32_t *ids, uint64_t rows, uint64_t hparts, uint64_t hpid,
+                        uint64_t &out_cnt, uint32_t &split) -> bool {
+        out_cnt = 0ULL; split = 1u;
+        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        const uint64_t max_single_bytes = std::min<uint64_t>(384ULL << 20, std::max<uint64_t>(64ULL << 20, hr / 6ULL));
+        const uint64_t merge_cap = max_single_bytes / 2ULL;
+        const DirectBottomProjPlan dp = PrepareDirectBottomProjPlan(state, base, pc, ids);
         struct DTier { DeviceTable tbl; uint64_t ab; };
         std::vector<DTier> tiers; uint64_t tab = 0ULL;
         const vector<LogicalType> ot(1u, ct); const vector<ColumnBinding> ob(1u, ColumnBinding(0, 0));
@@ -670,59 +674,107 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
             push_col(std::move(merged_c));
             return true;
         };
-        uint64_t pos = 0ULL, achunk = std::min<uint64_t>(icap, arows);
-        while (pos < arows) {
+        uint64_t pos = 0ULL, achunk = plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(hr, rows);
+        while (pos < rows) {
             CheckQueryCancelled(state.exec_ctx.client);
-            uint64_t want = std::min<uint64_t>(achunk, arows - pos);
+            uint64_t want = std::min<uint64_t>(achunk, rows - pos);
             bool step_ok = true;
             fused_stage_op::ExecuteChunkedWithAqeOverflowRetry(sctx, want, achunk, kMinChunkRows, 1ULL, "chunked_count_distinct", [&](uint64_t &cn) {
                 DeviceColumn vc;
-                if (!eval_nonnull_val_chunk(pos, cn, vc)) { step_ok = false; return; }
+                if (!eval_nonnull_val_chunk(dp, ids, pos, cn, vc)) { step_ok = false; return; }
                 if (!vc.row_count) return;
                 if (hparts > 1u) {
-                    DeviceColumn mod_u8;
-                    if (!ComputeSingleColHashModU8OnGpu(state, vc, hparts, mod_u8)) { step_ok = false; return; }
-                    gpu_micro::GpuProg ep; const uint8_t r0 = ep.In(mod_u8);
-                    DeviceColumn pm = ep.Run(state, ep.Bin(TENZZA_EOP_EQUAL, r0, ep.Const(TENZZA_DTYPE_U8, static_cast<int64_t>(hpid)), TENZZA_DTYPE_BOOL), TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+                    DeviceColumn pm;
+                    if (!ComputeDistinctPartitionMask(state, vc, hparts, hpid, pm)) { step_ok = false; return; }
                     DeviceBuffer pids(vc.row_count * sizeof(uint32_t), state.device_id); uint64_t pcnt = 0ULL;
-                    CheckPrimStatus(papi.select_nonzero(pm.data.As<uint8_t>(), nullptr, vc.row_count, pids.As<uint32_t>(), &pcnt, state.device_id), "chunked_count_distinct:part_sel");
+                    CheckPrimStatus(papi.select_nonzero(pm.data.As<uint8_t>(), nullptr, vc.row_count, pids.As<uint32_t>(),
+                                                        &pcnt, state.device_id), "chunked_count_distinct:part_sel");
                     state.RecordKernelLaunch(1ULL);
                     if (!pcnt) return;
                     if (pcnt < vc.row_count) vc = GatherColumn(vc, pids.As<int32_t>(), pcnt, false, state.device_id);
                 }
+                if (vc.dtype == TENZZA_DTYPE_VARCHAR && vc.byte_count > max_single_bytes && cn > kMinChunkRows)
+                    throw FlatVarcharOverflowException("DISTINCT input chunk exceeds live byte budget");
                 DeviceColumn uc;
                 if (!DedupSingleColValuesOnGpu(state, std::move(vc), uc)) { step_ok = false; return; }
                 push_col(std::move(uc));
             });
             if (!step_ok) return false;
             pos += want; achunk = std::min<uint64_t>(achunk, want);
+            // Split before concatenation can exceed the flat offset limit. Use measured
+            // deduplicated bytes for sizing only. Every retry rechecks the live budget.
+            auto request_split = [&]() {
+                const double pressure = (double(tab) / double(max_single_bytes)) * (double(rows) / double(pos));
+                split = 2u;
+                while (split < 128u && split < pressure) split <<= 1u;
+            };
+            if (tab > 2ULL * max_single_bytes && tiers.size() > 1u) { request_split(); return true; }
             while (tiers.size() >= 2u) {
                 const auto &pv = tiers[tiers.size() - 2u], &tp = tiers.back();
                 const bool bal = (tp.ab * 2ULL >= pv.ab) && (tp.ab >= kGeometricMergeMinVBytes || tiers.size() >= 4u);
                 if (!bal && tab < merge_cap && tiers.size() < 8u) break;
                 if (!merge_top2()) return false;
             }
-            if (allow_spill_abort && !tiers.empty() && tab >= max_single_bytes) {
-                while (tiers.size() >= 2u) { if (!merge_top2()) return false; }
-                if (tiers[0].ab >= max_single_bytes) { aborted_high_card = true; return true; }
-            }
+            if (pos < rows && tab >= max_single_bytes) { request_split(); return true; }
         }
         while (tiers.size() >= 2u) { if (!merge_top2()) return false; }
         out_cnt = tiers.empty() ? 0ULL : tiers[0].tbl.row_count;
         return true;
     };
 
-    uint64_t single_cnt = 0ULL; bool high_card = false;
-    if (!run_pass(1u, 0u, true, single_cnt, high_card)) return false;
-    if (!high_card) { count_out = single_cnt; return true; }
+    uint64_t single_cnt = 0ULL; uint32_t np = 1u;
+    if (!run_pass(d_ids, arows, 1u, 0u, single_cnt, np)) return false;
+    if (np == 1u) { count_out = single_cnt; return true; }
 
-    const uint32_t np = (hr < (2ULL << 30)) ? 32u : ((hr < (3584ULL << 20)) ? 16u : 8u);
+    // Hash each active key once. Only row IDs cross partitions, and exact keys
+    // still decide equality. FILTER may suppress errors in a computed argument.
+    const uint64_t live = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const uint64_t index_bpr = d_ids ? 9ULL : 6ULL; // U8 + local IDs + max(mask, remapped IDs)
+    bool can_index = live != plan::MemoryBoundedPolicy::kHeadroomUnknown && arows <= live / 3ULL / index_bpr &&
+                     arows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
+                     (!agg.filter || ast_analysis::IsBareColOrBoundRef(*agg.children[0])) &&
+                     !agg.IsVolatile() && !agg.HasSubquery() && !ExprContainsErrorFunction(agg);
+    for (const auto *proj : pc) for (const auto &e : proj->expressions)
+        if (!e || e->IsVolatile() || e->HasSubquery() || ExprContainsErrorFunction(*e)) can_index = false;
+    DeviceColumn partitions;
+    if (can_index) {
+        ExecNode key; key.kind = ExecNodeKind::AGGREGATE; key.groups.push_back(agg.children[0]->Copy());
+        can_index = ComputePrePartitionIdsU8ForAgg(state, base, pc, key, d_ids, arows, np, partitions);
+    }
+    DeviceBuffer local;
     uint64_t total_cnt = 0ULL;
     for (uint32_t p = 0u; p < np; ++p) {
         CheckQueryCancelled(state.exec_ctx.client);
-        uint64_t pcnt = 0ULL; bool dummy = false;
-        if (!run_pass(np, p, false, pcnt, dummy)) return false;
-        total_cnt += pcnt;
+        const int32_t *ids = d_ids;
+        uint64_t rows = arows;
+        DeviceColumn mapped;
+        if (can_index) {
+            rows = ops_detail::SelectPartitionRowIdsReuseOnGpu(
+                state, partitions, p, arows, local, "chunked_count_distinct:active_part");
+            if (!rows) continue;
+            ids = local.As<int32_t>();
+            if (d_ids) {
+                DeviceColumn active; active.logical_type = LogicalType::INTEGER; active.dtype = TENZZA_DTYPE_I32;
+                active.row_count = arows; active.device_id = state.device_id;
+                active.data = owned_ids.Empty() ? base.filter_surviving_row_ids.Share() : owned_ids.Share();
+                mapped = GatherColumn(active, ids, rows, false, state.device_id);
+                ids = mapped.data.As<int32_t>();
+            }
+        }
+        // Subdivide only overflowing buckets. Residues p + k*m modulo m*split
+        // are disjoint and cover exactly p modulo m, even with skew or collisions.
+        struct Bucket { uint64_t modulus, residue; };
+        std::vector<Bucket> pending(1u, Bucket{np, p});
+        while (!pending.empty()) {
+            const Bucket bucket = pending.back(); pending.pop_back();
+            const bool indexed = can_index && bucket.modulus == np;
+            uint64_t pcnt = 0ULL; uint32_t split = 1u;
+            if (!run_pass(ids, rows, indexed ? 1ULL : bucket.modulus, bucket.residue, pcnt, split)) return false;
+            if (split == 1u) { total_cnt += pcnt; continue; }
+            if (bucket.modulus > std::numeric_limits<uint64_t>::max() / split) return false;
+            for (uint32_t k = 0u; k < split; ++k)
+                pending.push_back(Bucket{bucket.modulus * split, bucket.residue + k * bucket.modulus});
+        }
     }
     count_out = total_cnt;
     return true;
