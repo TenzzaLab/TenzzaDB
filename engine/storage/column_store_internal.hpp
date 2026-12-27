@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Idle cache reclamation changes are licensed under LicenseRef-MITNAR-1.0.
 // Internal shared structures & device helpers for GPU Resident Column Store operators.
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero external framework).
 #pragma once
@@ -549,25 +550,6 @@ struct GpuStoreManager {
                                             /*idle_only_lazy_flat=*/true)) {
                     break;
                 }
-                freed += static_cast<uint64_t>(sub_bytes);
-            }
-        }
-        garbage.clear();
-        return freed;
-    }
-
-    // Proactively trims LRU detachable soft lazy_flat caches outside lock (zero base-column
-    // evictions; does NOT increment eviction_count).
-    uint64_t TrimSoftCachesToFree(uint64_t target_free_bytes, const void *protect = nullptr) {
-        std::vector<std::shared_ptr<void>> garbage;
-        uint64_t freed = 0ULL;
-        {
-            tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
-                tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
-            while (freed < target_free_bytes) {
-                size_t sub_bytes = 0u;
-                if (!TrimOneSoftCacheLocked(garbage, protect, &sub_bytes)) break;
                 freed += static_cast<uint64_t>(sub_bytes);
             }
         }

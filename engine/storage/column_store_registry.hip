@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Idle cache reclamation changes are licensed under LicenseRef-MITNAR-1.0.
 // GPU Resident Column Store Registry, Coordinated VRAM Budget/Eviction, Upload Entry Points,
 // Runtime Warmup, and TenzzaColumnStoreAPI vtable export.
 // Pure native GPU dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
@@ -330,9 +331,9 @@ void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
     if (eff_free >= need) {
         return;
     }
-    // Proactively shed detachable soft lazy_flat caches (leaving compressed base columns 100%
-    // resident in GPU VRAM) before touching any cold base column.
-    if (Store().TrimSoftCachesToFree(need - eff_free, protect) > 0ULL) {
+    // Match the arbitrator's reclaim order. Idle derived caches on pinned
+    // bases may be shed, while borrowed buffers stay resident and charged.
+    if (Store().ReclaimDetachableCaches(need - eff_free, protect) > 0ULL) {
         if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
             return;
         }
@@ -455,7 +456,7 @@ static void StoreBudgetEvictForArena(size_t target_free_bytes) {
     }
     if (eff_free < target_u64) {
         const uint64_t soft_deficit = target_u64 - eff_free;
-        if (Store().TrimSoftCachesToFree(soft_deficit) > 0ULL) {
+        if (Store().ReclaimDetachableCaches(soft_deficit) > 0ULL) {
             if (!QueryEffectiveFreeVramBytes(eff_free, eff_total)) {
                 return;
             }
