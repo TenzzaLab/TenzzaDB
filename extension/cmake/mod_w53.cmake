@@ -26,6 +26,7 @@ list(
   src/executor/ops_topn_store_scan.cpp
   src/executor/ops_join_exec.cpp
   src/executor/ops_join_delim_setop.cpp
+  src/planner/logical_plan_lowerer.cpp
   src/executor/fragment_executor.cpp)
 
 add_executable(

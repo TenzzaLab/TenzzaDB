@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-// Plan-time expression & type validation helpers for FragmentExecutor.
-// Strict -std=c++11.
+// Plan-time expression & type validation helpers for logical-plan lowering ([OWNER:PLANNER_LOWER]).
+// Strict -std=c++11; ZERO executor/ includes (SC-12).
 #pragma once
 
 #include "abi/column_bridge.hpp"
-#include "executor/expr_eval_ext.hpp"
-#include "executor/ops_m4_general.hpp"
-#include "executor/temporal_eval_extended.hpp"
+#include "abi/string_expr_loader.hpp"
+#include "plan/column_type.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "plan/regex_unicode_policy.hpp"
 #include "planner/expr_program_lowerer.hpp"
-#include "planner/func_alias_canonical.hpp"
+#include "planner/extended_op_classifiers.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
+#include "planner/fragment_pushdown.hpp"
+#include "planner/fragment_tpch_ops.hpp"
 #include "planner/regexp_literal.hpp"
 
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"

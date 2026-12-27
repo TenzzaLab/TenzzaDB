@@ -7,13 +7,10 @@
 
 #include "plan/exec_ir.hpp"
 #include "storage/compressed_storage_source.hpp"
+#include "storage/direct_storage_plan_capture.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/common/vector.hpp"
-#include "duckdb/function/table_function.hpp"
-#include "duckdb/planner/expression.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
 #include <cstdint>
@@ -67,20 +64,6 @@ struct OpenedDirectStorageSource {
         : backend(StorageBackendKind::DUCKDB), source(nullptr), manifest_files_pruned(0) {}
 };
 
-// Returns true iff `get` is a supported local Parquet, Vortex, or Iceberg scan function
-// (`parquet_scan`, `read_parquet`, `read_vortex`, `vortex_scan`, `read_iceberg`, `iceberg_scan`).
-bool IsDirectExternalStorageGet(const LogicalGet &get);
-
-// Clones the minimal scan descriptor from a LogicalGet so execution can run after
-// the LogicalOperator tree is released by DuckDB.
-bool CaptureDirectStorageScanSpec(const LogicalGet &get, DirectStorageScanSpec &out,
-                                  std::string &fail_reason);
-
-// Probes whether the external Parquet/Vortex/Iceberg source is directly openable by
-// StorageSourceFactory (fail-closed on remote FS, encrypted Parquet, Iceberg deletes, nested types).
-bool CanOpenDirectExternalStorage(ClientContext &context, const LogicalGet &get,
-                                  StorageBackendKind &backend_out, std::string &fail_reason);
-
 // Opens the concrete direct storage adapter (ParquetDirectAdapter, ParquetMultiFileAdapter,
 // local Iceberg ParquetMultiFileAdapter, or VortexDirectAdapter) once with fail-closed validation.
 bool OpenDirectStorageAdapters(ClientContext &context, const DirectStorageScanSpec &spec,
@@ -95,12 +78,6 @@ bool EvalDirectTableFilterOnBlockStats(const TableFilter &tf, const StorageBlock
 bool EvalDirectParquetBloomOnTableFilter(const OpenedDirectStorageSource &opened, uint32_t blk,
                                          uint32_t phys_col, const TableFilter &tf,
                                          const LogicalType &col_type);
-
-// Extracts sound column-level TableFilters from a parent FILTER node's expressions and merges
-// them into `scan_node.direct_storage.table_filters` for ZoneMap/Bloom/Filter-First pruning
-// (particularly for table functions without filter_pushdown such as read_vortex / read_iceberg).
-void PushFilterExpressionsToDirectStorageScan(ExecNode &scan_node,
-                                              const vector<unique_ptr<Expression>> &expressions);
 
 // End-to-end zero-bounce GPU-resident scan for local Parquet & delete-free local Iceberg:
 // Disk -> VRAM (tenzza_lakehouse_io_read_batch) -> GPU D2D Decompress -> GPU Inner Decode

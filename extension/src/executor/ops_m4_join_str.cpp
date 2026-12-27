@@ -61,16 +61,6 @@ DeviceColumn PrepareAsofKeyCol(ExecRuntimeState &st, const DeviceTable &tbl, con
 // 1. Unified GPU NFA Regex (MATCHES / FULL_MATCH / EXTRACT / REPLACE)
 // ============================================================================
 
-bool ValidateRegexNfaWithEngine(const std::string &pat, const std::string *rew, const std::string &opts,
-                                TenzzaRegexNfaMode mode, int32_t group_idx) {
-    TenzzaStringRegexNfaValidateAccessorFn vfn = GetStringRegexNfaValidateFn();
-    if (!vfn) return false;
-    return vfn(pat.empty() ? "" : pat.data(), static_cast<uint32_t>(pat.size()),
-               rew ? (rew->empty() ? "" : rew->data()) : nullptr, rew ? static_cast<uint32_t>(rew->size()) : 0u,
-               opts.empty() ? nullptr : opts.data(), static_cast<uint32_t>(opts.size()),
-               static_cast<uint8_t>(mode), group_idx) == TENZZA_STRING_OK;
-}
-
 bool EvalM4RegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                          ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt) {
     const CompiledExprNode *cn = dyn_dispatch::ResolveCompiledExprNode(state, fn, compiled_opt);
