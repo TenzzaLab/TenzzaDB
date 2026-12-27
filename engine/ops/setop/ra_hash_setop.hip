@@ -8,6 +8,7 @@
 #include "ops/setop/ra_hash_setop.hpp"
 #include "runtime/gpu_compat.hpp"
 #include "runtime/gpu_device_profile.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -620,24 +621,11 @@ bool TryExecuteHashSetOp(const TenzzaColumnView *lhs_cols, uint64_t lhs_n,
         return false;
     }
 
-    size_t free_vram = 0u, total_vram = 0u;
-    if (HipFail(hipMemGetInfo(&free_vram, &total_vram))) return false;
-    uint64_t eff_free = static_cast<uint64_t>(free_vram);
-    TenzzaMemoryArbitratorStats mst{};
-    if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK) {
-        eff_free = static_cast<uint64_t>(free_vram) + mst.query_pool_cached_bytes;
-        if (mst.effective_budget_bytes > 0ULL) {
-            const uint64_t used_b =
-                mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-            const uint64_t arb_rem = (mst.effective_budget_bytes > used_b)
-                                         ? (mst.effective_budget_bytes - used_b)
-                                         : 0ULL;
-            eff_free = std::min<uint64_t>(eff_free, arb_rem);
-        }
-    } else {
-        eff_free = static_cast<uint64_t>(free_vram) + tenzza_pool_idle_bytes(device_id);
-    }
-    if (need_dev > kMaxHashScratchBytes || eff_free == 0ULL || need_dev > eff_free / 2ULL) {
+    uint64_t total_vram = 0ULL;
+    const uint64_t eff_free =
+        tenzza::runtime::QueryEffectiveFreeVramBytes(device_id, nullptr, &total_vram);
+    if (total_vram == 0ULL || need_dev > kMaxHashScratchBytes || eff_free == 0ULL ||
+        need_dev > eff_free / 2ULL) {
         return false;
     }
 

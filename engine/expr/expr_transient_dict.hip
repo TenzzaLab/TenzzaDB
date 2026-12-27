@@ -10,6 +10,7 @@
 #include "tenzza_primitives_api.h"
 #include "runtime/gpu_compat.hpp"
 #include "runtime/cancellation.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -1686,21 +1687,7 @@ int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
             return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
         }
         if (dict_case || (single_df_ident && m > kMaxLocalDictEntries)) {
-            size_t free_b = 0u, total_b = 0u;
-            uint64_t eff_free = 0ULL;
-            if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
-                eff_free = static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(device_id);
-            }
-            TenzzaMemoryArbitratorStats mst{};
-            if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK &&
-                mst.effective_budget_bytes > 0ULL) {
-                const uint64_t used_b =
-                    mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-                const uint64_t arb_rem = (mst.effective_budget_bytes > used_b)
-                                             ? (mst.effective_budget_bytes - used_b)
-                                             : 0ULL;
-                eff_free = (eff_free > 0ULL) ? std::min<uint64_t>(eff_free, arb_rem) : arb_rem;
-            }
+            const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(device_id);
             const uint64_t canon_bytes = dict_case && canonicalize ? h_raw_bytes + 80ULL * m : 0ULL;
             const uint64_t need_b = h_raw_bytes + n * sizeof(uint32_t) + canon_bytes + (64ULL << 20);
             if ((!dict_case && h_raw_bytes > (2048ULL << 20)) || eff_free == 0ULL ||

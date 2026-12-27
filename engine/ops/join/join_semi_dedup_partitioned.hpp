@@ -4,6 +4,14 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #pragma once
 
+} // namespace
+} // namespace tenzza::join::dedup
+
+#include "runtime/memory_arbitrator.hpp"
+
+namespace tenzza::join::dedup {
+namespace {
+
 // ---------------------------------------------------------------------------
 // 3. Tier 2: L2-Partitioned High-NDV Dedup HashSet (256..1024 Partitions)
 //    - Inline 64-bit keys (pack_mode 0/1): ZERO build-key DRAM pointer chases!
@@ -774,32 +782,15 @@ bool ExecutePartitionedDedupHashSet(
     const uint32_t max_bits = (prof.max_shared_mem_per_block >= 16384u) ? kMaxPartBits : 8u;
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
 
-    size_t free_b = 0u, tot_b = 0u;
-    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &tot_b));
-    TenzzaMemoryArbitratorStats mst{};
-    const bool have_arb =
-        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
-    const uint64_t idle_pool =
-        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
-    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
-    uint64_t eff_free = phys_avail;
     uint64_t arb_rem = UINT64_MAX;
-    if (have_arb && mst.effective_budget_bytes > 0ULL) {
-        const uint64_t used_b =
-            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-        arb_rem = (mst.effective_budget_bytes > used_b)
-                      ? (mst.effective_budget_bytes - used_b)
-                      : 0ULL;
-        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
-    }
-    const bool have_vram_limit =
-        have_hip || (have_arb && mst.effective_budget_bytes > 0ULL) ||
-        (plan->vram_budget_bytes > 0ULL);
+    bool have_free = false;
+    const uint64_t eff_free =
+        tenzza::runtime::QueryEffectiveFreeVramBytes(device_id, &arb_rem, nullptr, &have_free);
+    const bool have_vram_limit = have_free || (plan->vram_budget_bytes > 0ULL);
     uint64_t soft_vram = eff_free * 3ULL / 4ULL;
     if (plan->vram_budget_bytes > 0ULL) {
-        soft_vram = (have_hip || (have_arb && mst.effective_budget_bytes > 0ULL))
-                        ? std::min<uint64_t>(plan->vram_budget_bytes, soft_vram)
-                        : plan->vram_budget_bytes;
+        soft_vram = have_free ? std::min<uint64_t>(plan->vram_budget_bytes, soft_vram)
+                              : plan->vram_budget_bytes;
     }
     if (have_vram_limit && soft_vram == 0ULL) return false;
     const bool tight_arb = (arb_rem < (4ULL << 30)) || (eff_free < (4ULL << 30));

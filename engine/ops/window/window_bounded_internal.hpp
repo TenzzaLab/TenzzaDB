@@ -4,7 +4,8 @@
 #pragma once
 
 #include "ops/window/window_bounded_common.hpp"
-#include "ops/agg/exact_avg.hpp"
+#include "common/semantics/exact_avg.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "tenzza_expr_api.h"
 
@@ -61,23 +62,7 @@ inline bool HipFail(hipError_t err) {
 }
 
 inline uint64_t ComputeWinEffectiveFreeVram(int32_t device_id) {
-    size_t free_b = 0u, total_b = 0u;
-    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &total_b));
-    TenzzaMemoryArbitratorStats mst{};
-    const bool have_arb =
-        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
-    const uint64_t idle_pool =
-        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
-    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
-    uint64_t eff_free = phys_avail;
-    if (have_arb && mst.effective_budget_bytes > 0ULL) {
-        const uint64_t used_b =
-            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-        const uint64_t arb_rem =
-            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
-        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
-    }
-    return eff_free;
+    return tenzza::runtime::QueryEffectiveFreeVramBytes(device_id);
 }
 
 inline uint32_t GridBlocksFor(uint64_t items) {
@@ -148,7 +133,7 @@ __device__ inline double FinalizeWindowAverage(TenzzaI128 sum, uint64_t count,
         return static_cast<double>(static_cast<int64_t>(sum.lo)) /
                (static_cast<double>(count) * tenzza::runtime::semantics::BitsToDouble(scale_bits));
     }
-    return tenzza::agg::DivI128ByU64ScaleToDoubleExact({sum.lo, sum.hi}, count, scale_bits);
+    return tenzza::common::semantics::DivI128ByU64ScaleToDoubleExact({sum.lo, sum.hi}, count, scale_bits);
 }
 
 inline int32_t ResolveWinCol(const TenzzaColumnView &v, uint64_t expected_rows, int32_t device_id,

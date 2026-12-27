@@ -12,9 +12,11 @@
 #include "runtime/host_spill.hpp"
 #include "runtime/workspace_policy.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -126,5 +128,103 @@ private:
 // Cross-device helper used by tenzza_device_vram_stats and tenzza_pool_trim.
 void GetGlobalDeviceVramStats(uint64_t *live_bytes_out, uint64_t *peak_bytes_out);
 void TrimAllDevicePoolsToKeepBytes(uint64_t keep_bytes);
+
+// Cached per-device total physical VRAM lookup (single driver query per device via
+// GpuDeviceProfile; returns 0 if unavailable).
+inline uint64_t QueryDeviceTotalVramBytesCached(int32_t device_id = -1) {
+    return hw::GetGpuDeviceProfile(device_id).total_vram_bytes;
+}
+
+// Single centralized effective free VRAM headroom helper for operator scratch sizing.
+// Honors BOTH physical free device VRAM (plus reusable idle query-pool slabs) AND any
+// active MemoryArbitrator effective budget ceiling:
+//   eff_free = min(device_free + query_pool_cached_bytes,
+//                  max(0, effective_budget_bytes - (store_live + query_live + scratch_live)))
+//
+// Out-parameters (all optional):
+//   *arb_rem_out:    remaining arbitrator budget bytes (UINT64_MAX if no budget active)
+//   *total_vram_out: physical device total VRAM from driver query (0 if driver query failed)
+//   *have_free_out:  true iff either physical free VRAM OR an active arbitrator budget was read
+//
+// Lock-order contract: MUST NEVER be called while holding MemoryArbitrator::mu_ or
+// GpuStoreManager::mu (invokes tenzza_mem_arbitrator_stats -> MemoryArbitrator::GetStats()).
+inline uint64_t QueryEffectiveFreeVramBytes(int32_t device_id,
+                                            uint64_t *arb_rem_out = nullptr,
+                                            uint64_t *total_vram_out = nullptr,
+                                            bool *have_free_out = nullptr) {
+    if (device_id < 0) {
+        int cur = 0;
+        if (hipGetDevice(&cur) == hipSuccess && cur >= 0) {
+            device_id = static_cast<int32_t>(cur);
+        } else {
+            (void)hipGetLastError();
+            device_id = 0;
+        }
+    }
+
+    int prev_dev = -1;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess && prev_dev >= 0);
+    if (!have_prev) (void)hipGetLastError();
+    bool switched = false;
+    bool dev_ready = true;
+    if (!have_prev || prev_dev != device_id) {
+        if (hipSetDevice(device_id) == hipSuccess) {
+            switched = true;
+        } else {
+            (void)hipGetLastError();
+            dev_ready = false;
+        }
+    }
+
+    size_t free_b = 0u;
+    size_t total_b = 0u;
+    bool have_hip = false;
+    if (dev_ready) {
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+            have_hip = true;
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+    if (switched && have_prev) {
+        if (hipSetDevice(prev_dev) != hipSuccess) (void)hipGetLastError();
+    }
+
+    TenzzaMemoryArbitratorStats mst{};
+    const bool have_arb =
+        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
+    const uint64_t idle_pool =
+        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
+    const uint64_t free_u64 = static_cast<uint64_t>(free_b);
+    const uint64_t phys_avail =
+        have_hip
+            ? ((free_u64 > std::numeric_limits<uint64_t>::max() - idle_pool)
+                   ? std::numeric_limits<uint64_t>::max()
+                   : (free_u64 + idle_pool))
+            : 0ULL;
+
+    uint64_t eff_free = phys_avail;
+    uint64_t arb_rem = std::numeric_limits<uint64_t>::max();
+    bool have_free = have_hip;
+    if (have_arb && mst.effective_budget_bytes > 0ULL) {
+        uint64_t used_b = mst.store_live_bytes;
+        used_b = (mst.query_live_bytes > std::numeric_limits<uint64_t>::max() - used_b)
+                     ? std::numeric_limits<uint64_t>::max()
+                     : (used_b + mst.query_live_bytes);
+        used_b = (mst.scratch_live_bytes > std::numeric_limits<uint64_t>::max() - used_b)
+                     ? std::numeric_limits<uint64_t>::max()
+                     : (used_b + mst.scratch_live_bytes);
+        arb_rem = (mst.effective_budget_bytes > used_b)
+                      ? (mst.effective_budget_bytes - used_b)
+                      : 0ULL;
+        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
+        have_free = true;
+    }
+
+    if (arb_rem_out) *arb_rem_out = arb_rem;
+    if (total_vram_out) *total_vram_out = have_hip ? static_cast<uint64_t>(total_b) : 0ULL;
+    if (have_free_out) *have_free_out = have_free;
+    return eff_free;
+}
 
 } // namespace tenzza::runtime

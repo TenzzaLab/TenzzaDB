@@ -7,6 +7,7 @@
 // + gather. Portable across NVIDIA CUDA and AMD ROCm HIP (zero CUB/rocPRIM headers).
 
 #include "ops/agg/agg_multi_quantile_mode.hpp"
+#include "runtime/memory_arbitrator.hpp"
 
 namespace tenzza::agg::t1 {
 namespace {
@@ -395,28 +396,6 @@ __global__ void PackModeValidBitsKernel(const uint8_t *__restrict__ d_valid_u8,
     }
 }
 
-inline uint64_t ComputeModeHistEffectiveFreeVram(int32_t device_id) {
-    size_t free_b = 0u;
-    size_t total_b = 0u;
-    uint64_t eff_free = 0ULL;
-    bool have_free = false;
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
-        eff_free = static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(device_id);
-        have_free = true;
-    }
-    TenzzaMemoryArbitratorStats mst{};
-    if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK &&
-        mst.effective_budget_bytes > 0ULL) {
-        const uint64_t used_b =
-            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-        const uint64_t arb_rem =
-            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
-        eff_free = have_free ? std::min<uint64_t>(eff_free, arb_rem) : arb_rem;
-        have_free = true;
-    }
-    return have_free ? eff_free : 0ULL;
-}
-
 int32_t TryRunModeIntHistFastPath(const TenzzaMultiQuantileModeSpec *spec,
                                   const AggColDev *d_val_col,
                                   const volatile uint32_t *d_abort_flag,
@@ -483,7 +462,7 @@ int32_t TryRunModeIntHistFastPath(const TenzzaMultiQuantileModeSpec *spec,
         MulOverflowU64(hist_elems, sizeof(uint32_t), &hist_bytes)) {
         return TENZZA_AGG_OK;
     }
-    const uint64_t eff_free = ComputeModeHistEffectiveFreeVram(device_id);
+    const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(device_id);
     const uint64_t hard_cap = (span <= 256ULL) ? (128ULL << 20) : (64ULL << 20);
     const uint64_t budget_cap = std::min<uint64_t>(hard_cap, eff_free / 4ULL);
     const uint64_t aux_bytes =
