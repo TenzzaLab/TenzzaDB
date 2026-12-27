@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Apple Silicon UMA implementation of tenzza_agg_eval_ext covering all 47
 // TenzzaAggOpKind operations (including bit-exact DuckDB 1.3.0 HLL++ APPROX_COUNT_DISTINCT,
 // PRODUCT, ENTROPY, Welford VAR/STDDEV/CORR/COVAR, Kahan FSUM/FAVG, QUANTILE_CONT/DISC,
 // ARG_MIN/MAX[_NULL], SUM/AVG_DISTINCT, AVG_DISCRETE, AVG_TIMETZ, AVG_INTERVAL).
+#include "common/semantics/quantile_rank.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
@@ -556,18 +558,6 @@ inline int32_t copyRowValuesToOut(const ExtCol &src, const std::vector<int32_t> 
     return TENZZA_AGG_OK;
 }
 
-inline uint32_t duckDbQuantileDiscIdx(uint32_t n, double q) {
-    if (n <= 1u || q <= 0.0) return 0u;
-    if (q >= 1.0) return n - 1u;
-    const double dn = double(n);
-    volatile double scaledQ = dn * q;
-    const double diff = dn - scaledQ;
-    const double flD = (diff <= 0.0) ? 0.0 : std::floor(diff);
-    const uint64_t floored = (flD <= 0.0) ? 0ull : uint64_t(flD);
-    const uint64_t rem = (uint64_t(n) > floored) ? (uint64_t(n) - floored) : 1ull;
-    const uint64_t idx = rem - 1ull;
-    return (idx >= uint64_t(n)) ? (n - 1u) : uint32_t(idx);
-}
 
 inline bool checkedAddI128(__int128 a, __int128 b, __int128 &out) {
     return !__builtin_add_overflow(a, b, &out);
@@ -958,7 +948,6 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
         }
 
         if (op == TENZZA_AGG_OP_QUANTILE_DISC) {
-            const double q = extSpecs[a].quantile_q;
             const bool desc = (extSpecs[a].quantile_desc != 0u);
             std::vector<int32_t> winners(size_t(G), -1);
             std::vector<uint32_t> vals;
@@ -974,7 +963,8 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                     if (desc) c = -c;
                     return c != 0 ? (c < 0) : (r0 < r1);
                 });
-                const uint32_t idx = duckDbQuantileDiscIdx(uint32_t(vals.size()), q);
+                if (vals.size() >= tenzza::common::quantile::FirstOverflowCount(extSpecs[a])) return TENZZA_AGG_ERR_OVERFLOW;
+                const uint32_t idx = tenzza::common::quantile::Index(uint32_t(vals.size()), extSpecs[a], true);
                 winners[g] = int32_t(vals[idx]);
             }
             int32_t wrc = copyRowValuesToOut(vc, winners, dst);
@@ -1372,31 +1362,9 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                         hiV = (vc.view.dtype == TENZZA_DTYPE_F32)
                                   ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(hiV)))
                                   : tenzza::common::semantics::CanonicalizeNaNF64(hiV);
-                        if (frac >= 1.0) {
-                            writeF64Out(dst.d_data, dst.dtype, g, hiV);
-                        } else {
-                            // Exact DuckDB 1.3.0 CastInterpolation::Interpolate parity:
-                            // DOUBLE: lo*(1-d) + hi*d (preserves -0.0 iff both -0.0);
-                            // FLOAT:  lo + (hi - lo)*d (all +/-0.0 pairs with 0 < d < 1 yield +0.0f).
-                            double res = loV;
-                            const bool bothZero = (loV == 0.0 && hiV == 0.0);
-                            if (bothZero ||
-                                tenzza::common::semantics::DoubleToBits(loV) !=
-                                    tenzza::common::semantics::DoubleToBits(hiV)) {
-                                if (dst.dtype == TENZZA_DTYPE_F64) {
-                                    const volatile double tLo = loV * (1.0 - frac);
-                                    const volatile double tHi = hiV * frac;
-                                    res = tLo + tHi;
-                                } else {
-                                    const volatile float flo = float(loV);
-                                    const volatile float fhi = float(hiV);
-                                    const volatile float fdelta = fhi - flo;
-                                    const volatile double prod = double(fdelta) * frac;
-                                    res = double(flo) + prod;
-                                }
-                            }
-                            writeF64Out(dst.d_data, dst.dtype, g, res);
-                        }
+                        const double result = tenzza::common::quantile::InterpolateFloating(
+                            loV, hiV, frac, dst.dtype == TENZZA_DTYPE_F32);
+                        writeF64Out(dst.d_data, dst.dtype, g, result);
                     }
                 } else {
                     __int128 loV = 0, hiV = 0;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure native GPU Ungrouped Histogram-Select, Packed-Sort, Counting-Scatter,
 // and Unified Multi-Quantile Batch Host Drivers.
 // 100% AMD ROCm HIP + NVIDIA CUDA portable (pure __syncthreads(), wave32/wave64 safe).
@@ -102,7 +103,7 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
         const uint32_t orig = q_indices[qi];
         const auto &es = ext_specs[orig];
         if (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_DISC) {
-            const uint32_t r0 = ComputeQuantileDiscIndex(vcnt, es.quantile_q, es.quantile_desc);
+            const uint32_t r0 = tenzza::common::quantile::Index(vcnt, es);
             const uint32_t t0 = add_target(r0);
             q_lo_t[qi] = t0;
             q_hi_t[qi] = t0;
@@ -475,8 +476,7 @@ template <typename PackedT, uint32_t kValShift>
 __global__ void ExtFinalizeQuantilePackedKernel(const PackedT *d_sorted,
                                                 const uint32_t *d_grp_start,
                                                 const uint32_t *d_grp_end, uint64_t out_groups,
-                                                int32_t src_dtype, uint8_t is_cont, double q,
-                                                uint8_t desc, void *dst_data, int32_t dst_dtype,
+                                                int32_t src_dtype, uint8_t is_cont, TenzzaAggExtSpec spec, void *dst_data, int32_t dst_dtype,
                                                 uint64_t *dst_valid, uint32_t *d_any_null) {
     constexpr uint64_t kValMask = (kValShift == 16u) ? 0xFFFFULL : 0xFFFFFFFFULL;
     __shared__ uint8_t s_valid[kBlockThreads];
@@ -493,14 +493,14 @@ __global__ void ExtFinalizeQuantilePackedKernel(const PackedT *d_sorted,
             if (n == 0u) {
                 ZeroSingleDstSlot(dst_data, dst_dtype, g);
             } else if (is_cont == 0u) {
-                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                const uint32_t idx = tenzza::common::quantile::Index(n, spec);
                 const uint64_t k = static_cast<uint64_t>(d_sorted[start + idx]) & kValMask;
                 WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype, k);
                 vf = 1u;
             } else {
                 uint32_t lo_i = 0u, hi_i = 0u;
                 double frac = 0.0;
-                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                 const uint64_t k_lo = static_cast<uint64_t>(d_sorted[start + lo_i]) & kValMask;
                 const uint64_t k_hi = static_cast<uint64_t>(d_sorted[start + hi_i]) & kValMask;
                 WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac);
@@ -637,7 +637,7 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
         ExtFinalizeQuantilePackedKernel<PackedT, kValShift><<<ggrid, kBlockThreads, 0, stream>>>(
             d_sorted_packed, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
-            ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc, dst.d_data, dst.dtype,
+            ad.val_col.dtype, is_cont, es, dst.d_data, dst.dtype,
             dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
@@ -919,7 +919,7 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
         ExtFinalizeQuantileGroupedKernel<KeyT><<<ggrid, kBlockThreads, 0, stream>>>(
             d_keys.As<KeyT>(), d_grp_start.As<uint32_t>(), d_grp_cnt.As<uint32_t>(), out_groups,
-            ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc, dst.d_data, dst.dtype,
+            ad.val_col.dtype, is_cont, es, dst.d_data, dst.dtype,
             dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
@@ -968,6 +968,21 @@ inline bool SameQuantileInputCol(const GaggDeviceCol &a, const GaggDeviceCol &b)
     return SameResolvedFixedColumn(a, b);
 }
 
+// Only very high-scale DECIMAL fractions can overflow n*10^scale. Count
+// exactly the participating rows for each group before resolving those ranks.
+__global__ void CheckDiscScaleKernel(GaggDeviceCol values, const uint64_t *global_filter,
+                                     const uint64_t *agg_filter, const uint32_t *gids,
+                                     uint64_t rows, uint32_t limit, uint32_t *counts,
+                                     uint32_t *overflow) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < rows; r += stride) {
+        const uint32_t g = gids ? gids[r] : 0u;
+        if (g == kInvalidGroupId || (!gids && global_filter && !RowIsValid(global_filter, r)) ||
+            (agg_filter && !RowIsValid(agg_filter, r)) || !ColRowValid(values, r)) continue;
+        if (atomicAdd(counts + g, 1u) == limit - 1u) atomicExch(overflow, 1u);
+    }
+}
+
 inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const GaggAggSet &aggs,
                                  const TenzzaAggExtSpec *ext_specs, uint32_t first,
                                  const uint32_t *d_row_gids_or_null, uint64_t num_rows,
@@ -1010,6 +1025,32 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
             finished[orig] = true;
         }
         return TENZZA_AGG_OK;
+    }
+
+    uint64_t limit = uint64_t(1) << 32u;
+    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+        const uint32_t index = q_indices[qi];
+        if (aggs.aggs[index].agg_op == TENZZA_AGG_OP_QUANTILE_DISC)
+            limit = std::min(limit, tenzza::common::quantile::FirstOverflowCount(ext_specs[index]));
+    }
+    if (num_rows >= limit && out_groups) {
+        DeviceBuf counters(stream);
+        const size_t bytes = (static_cast<size_t>(out_groups) + 1u) * sizeof(uint32_t);
+        if (!counters.Alloc(bytes, &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        StreamSyncGuard guard;
+        guard.Arm(stream);
+        if (HipFail(hipMemsetAsync(counters.ptr, 0, bytes, stream))) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        uint32_t *overflow = counters.As<uint32_t>() + out_groups;
+        CheckDiscScaleKernel<<<GridBlocksFor(num_rows), kBlockThreads, 0, stream>>>(
+            ad.val_col, aggs.global_filter, ad.has_filter ? ad.filter_bits : nullptr, d_row_gids_or_null,
+            num_rows, static_cast<uint32_t>(limit), counters.As<uint32_t>(), overflow);
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_meta, overflow, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
+            !SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        guard.Disarm();
+        uint32_t failed = 0;
+        std::memcpy(&failed, h_meta, sizeof(failed));
+        if (failed) return TENZZA_AGG_ERR_OVERFLOW;
     }
 
     if (is_float) {
@@ -1130,8 +1171,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
             const uint32_t orig = q_indices[qi];
             const auto &es = ext_specs[orig];
             ExtSelectQuantileVarcharRowKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-                d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups, es.quantile_q,
-                es.quantile_desc, d_pick_rows.As<uint32_t>());
+                d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups, es, d_pick_rows.As<uint32_t>());
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             const int32_t grc = GatherSingleColumnByRowIds(
                 stream, h_meta, ad.val_col, d_pick_rows.As<uint32_t>(), out_groups,
@@ -1155,7 +1195,7 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
         ExtFinalizeQuantile128Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
             ad.val_col, d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups, is_cont,
-            es.quantile_q, es.quantile_desc, dst.d_data, dst.dtype, dst.d_valid_bits,
+            es, dst.d_data, dst.dtype, dst.d_valid_bits,
             d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }

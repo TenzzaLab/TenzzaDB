@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure planner-side extended operator classifiers, window frame/range/default AST
 // extractors, aggregate capability/distinct/HLL/relational-ext/temporal validators,
 // and ExecNode IR builders (Slice S-5B1d).
 // Strict -std=c++11; ZERO executor/ or optimizer/ includes (SC-12); ZERO SC-08 violations.
 
 #include "planner/extended_op_classifiers.hpp"
+#include "../../../engine/common/semantics/quantile_rank.hpp"
 
 #include "abi/column_bridge.hpp"
 #include "abi/m6_longtail_loader.hpp"
@@ -515,8 +517,16 @@ bool TryExtractStringAggSeparator(const BoundAggregateExpression &agg_expr, std:
     return agg_expr.children.size() == 1u;
 }
 
-bool TryExtractMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vector<double> &quantiles_out,
-                                   bool &desc_out, std::string &fail_reason_out) {
+void LowerDiscreteQuantileRank(const Value &value, TenzzaAggExtSpec &spec) {
+    if (value.type().id() != LogicalTypeId::DECIMAL) return;
+    const auto raw = IntegralValue::Get(value);
+    ::tenzza::common::quantile::BindDecimal(spec, static_cast<uint64_t>(raw.upper), raw.lower,
+                                            DecimalType::GetScale(value.type()));
+}
+
+bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vector<double> &quantiles_out,
+                              bool &desc_out, std::string &fail_reason_out, std::vector<TenzzaAggExtSpec> *ranks) {
+    if (ranks) ranks->clear();
     quantiles_out.clear(); desc_out = false; fail_reason_out.clear();
     if (agg_expr.return_type.id() != LogicalTypeId::LIST) { fail_reason_out = "multi-quantile requires LIST return type"; return false; }
     if (!agg_expr.bind_info || !agg_expr.function.serialize) { fail_reason_out = "missing QuantileBindData metadata for multi-quantile"; return false; }
@@ -532,10 +542,18 @@ bool TryExtractMultiQuantileParams(const BoundAggregateExpression &agg_expr, std
         deser.End();
         if (raw_quantiles.empty()) { fail_reason_out = "empty quantile list is unsupported on GPU"; return false; }
         quantiles_out.reserve(raw_quantiles.size());
+        if (ranks) ranks->resize(raw_quantiles.size());
+        const bool discrete = CanonicalFuncName(agg_expr) != "quantile_cont";
         for (size_t i = 0u; i < raw_quantiles.size(); ++i) {
             if (raw_quantiles[i].IsNull()) { quantiles_out.push_back(std::numeric_limits<double>::quiet_NaN()); continue; }
             const double q = raw_quantiles[i].DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
             if (!std::isfinite(q) || q < 0.0 || q > 1.0) { fail_reason_out = "multi-quantile fraction out of [0.0, 1.0] bounds"; return false; }
+            if (ranks) {
+                auto &rank = (*ranks)[i];
+                rank.quantile_q = q;
+                rank.quantile_desc = desc ? 1u : 0u;
+                if (discrete) LowerDiscreteQuantileRank(raw_quantiles[i], rank);
+            }
             quantiles_out.push_back(q);
         }
         desc_out = desc; return true;
@@ -547,15 +565,20 @@ bool IsM4GeneralAggOp(TenzzaAggOpKind op) {
            op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT || op == TENZZA_AGG_OP_MULTI_QUANTILE_DISC || op == TENZZA_AGG_OP_MODE;
 }
 
+// A mixed projection must partition its aggregates using the same decision
+// as a stand-alone aggregate, including typed, descending and nullable lists.
+static bool UsesM4Kernel(const ExecNode &node, size_t i) {
+    if (i >= node.extended_agg_specs.size() || !IsM4GeneralAggOp(node.extended_agg_specs[i].agg_op))
+        return false;
+    if (i >= node.expressions.size() || !node.expressions[i] ||
+        node.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return true;
+    const auto &ba = node.expressions[i]->Cast<BoundAggregateExpression>();
+    return !IsNonDoubleMultiQuantileCont(ba) && !IsHllExtAggregate(ba);
+}
+
 bool NodeHasM4GeneralAggregates(const ExecNode &node) {
     for (size_t i = 0u; i < node.extended_agg_specs.size(); ++i) {
-        if (!IsM4GeneralAggOp(node.extended_agg_specs[i].agg_op)) continue;
-        if (i < node.expressions.size() && node.expressions[i] &&
-            node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
-            const BoundAggregateExpression &ba = node.expressions[i]->Cast<BoundAggregateExpression>();
-            if (IsNonDoubleMultiQuantileCont(ba) || IsHllExtAggregate(ba)) continue;
-        }
-        return true;
+        if (UsesM4Kernel(node, i)) return true;
     }
     return false;
 }
@@ -563,8 +586,7 @@ bool NodeHasM4GeneralAggregates(const ExecNode &node) {
 void PartitionM4GeneralAggIndices(const ExecNode &node, std::vector<size_t> &non_m4_indices, std::vector<size_t> &m4_indices) {
     non_m4_indices.clear(); m4_indices.clear();
     for (size_t a = 0u; a < node.expressions.size(); ++a) {
-        if (a < node.extended_agg_specs.size() && IsM4GeneralAggOp(node.extended_agg_specs[a].agg_op)) m4_indices.push_back(a);
-        else non_m4_indices.push_back(a);
+        (UsesM4Kernel(node, a) ? m4_indices : non_m4_indices).push_back(a);
     }
 }
 
@@ -980,7 +1002,7 @@ bool PrepareNonDoubleMultiQuantileContPlan(const BoundAggregateExpression &ba, s
                                            bool &q_desc_out, bool &needs_ts_cast_out, bool &narrow_dec_out,
                                            TenzzaDType &kernel_dt_out, LogicalType &kernel_lt_out) {
     std::string fail_reason;
-    if (!TryExtractMultiQuantileParams(ba, qs_out, q_desc_out, fail_reason) || qs_out.empty())
+    if (!LowerMultiQuantileParams(ba, qs_out, q_desc_out, fail_reason) || qs_out.empty())
         throw NotImplementedException("Unsupported multi-point QUANTILE_CONT params: " + fail_reason);
     if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) return false;
     const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
@@ -1130,8 +1152,10 @@ bool IsRelationalExtAggregate(const BoundAggregateExpression &ba) {
     }
     if ((l == "quantile_cont" || l == "quantile_disc" || l == "quantile") && ba.return_type.id() == LogicalTypeId::LIST) {
         std::vector<double> qs; bool q_desc = false; std::string ignored;
-        if (TryExtractMultiQuantileParams(ba, qs, q_desc, ignored)) {
+        std::vector<TenzzaAggExtSpec> ranks;
+        if (LowerMultiQuantileParams(ba, qs, q_desc, ignored, &ranks)) {
             if (q_desc) return true;
+            for (const auto &rank : ranks) if (::tenzza::common::quantile::IsDecimal(rank)) return true;
             for (size_t i = 0u; i < qs.size(); ++i) if (std::isnan(qs[i])) return true;
         }
     }

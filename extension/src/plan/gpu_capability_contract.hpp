@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Single source of truth for GPU expression capability classification shared across
 // planner aggregate-filter validation, fragment expression admission, and fail-loud
 // zero-unexpected-host-scalar runtime enforcement (SC-08).
@@ -1646,9 +1647,11 @@ bool IsSplitPartCoalescePattern(const Expression &expr, const Expression **src_o
 bool IsSupportedHllInputType(const LogicalType &type);
 
 // Plan-time helpers for M4 general aggregates & standard SQL windows.
-bool TryExtractMultiQuantileParams(const BoundAggregateExpression &agg_expr,
-                                   std::vector<double> &quantiles_out, bool &desc_out,
-                                   std::string &fail_reason_out);
+void LowerDiscreteQuantileRank(const Value &value, TenzzaAggExtSpec &spec);
+bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr,
+                              std::vector<double> &quantiles_out, bool &desc_out,
+                              std::string &fail_reason_out,
+                              std::vector<TenzzaAggExtSpec> *ranks = nullptr);
 
 bool TryExtractStringAggSeparator(const BoundAggregateExpression &agg_expr,
                                   std::string &sep_out, bool &sep_is_null_out);

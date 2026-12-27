@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Apple Silicon UMA implementation of:
 //   - Nested column primitives: tenzza_prim_free_nested_column, tenzza_prim_gather_nested_column,
 //     tenzza_prim_nested_encode_sort_key, tenzza_prim_hash_nested_column
 //   - Tier-1 extended aggregates: tenzza_agg_free_nested_output, tenzza_agg_string_list_eval,
 //     tenzza_agg_multi_quantile_mode_eval
+#include "common/semantics/quantile_rank.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
@@ -588,18 +590,6 @@ int32_t gatherNestedRec(const TenzzaColumnView &src, const int32_t *rowIds, uint
     return TENZZA_ERR_UNSUPPORTED;
 }
 
-inline uint32_t duckDbQuantileDiscIdx(uint32_t n, double q) {
-    if (n <= 1u || q <= 0.0) return 0u;
-    if (q >= 1.0) return n - 1u;
-    const double dn = double(n);
-    volatile double scaledQ = dn * q;
-    const double diff = dn - scaledQ;
-    const double flD = (diff <= 0.0) ? 0.0 : std::floor(diff);
-    const uint64_t floored = (flD <= 0.0) ? 0ull : uint64_t(flD);
-    const uint64_t rem = (uint64_t(n) > floored) ? (uint64_t(n) - floored) : 1ull;
-    const uint64_t idx = rem - 1ull;
-    return (idx >= uint64_t(n)) ? (n - 1u) : uint32_t(idx);
-}
 
 int32_t emitEmptyVarchar(uint64_t numGroups, TenzzaColumnView *dst) {
     *dst = {};
@@ -1207,31 +1197,8 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
                     hiV = (vc.view.dtype == TENZZA_DTYPE_F32)
                               ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(hiV)))
                               : tenzza::common::semantics::CanonicalizeNaNF64(hiV);
-                    if (frac >= 1.0) {
-                        outF64[pos++] = hiV;
-                    } else {
-                        // Exact DuckDB 1.3.0 CastInterpolation::Interpolate parity:
-                        // DOUBLE: lo*(1-d) + hi*d (preserves -0.0 iff both -0.0);
-                        // FLOAT:  lo + (hi - lo)*d (all +/-0.0 pairs with 0 < d < 1 yield +0.0f).
-                        double res = loV;
-                        const bool bothZero = (loV == 0.0 && hiV == 0.0);
-                        if (bothZero ||
-                            tenzza::common::semantics::DoubleToBits(loV) !=
-                                tenzza::common::semantics::DoubleToBits(hiV)) {
-                            if (vc.view.dtype == TENZZA_DTYPE_F32) {
-                                const volatile float flo = float(loV);
-                                const volatile float fhi = float(hiV);
-                                const volatile float fdelta = fhi - flo;
-                                const volatile double prod = double(fdelta) * frac;
-                                res = double(flo) + prod;
-                            } else {
-                                const volatile double tLo = loV * (1.0 - frac);
-                                const volatile double tHi = hiV * frac;
-                                res = tLo + tHi;
-                            }
-                        }
-                        outF64[pos++] = res;
-                    }
+                    outF64[pos++] = tenzza::common::quantile::InterpolateFloating(
+                        loV, hiV, frac, vc.view.dtype == TENZZA_DTYPE_F32);
                 }
             }
         }
@@ -1251,7 +1218,7 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
             });
             const uint32_t n = uint32_t(rows.size());
             for (uint32_t q = 0u; q < Q; ++q) {
-                pickRows.push_back(int32_t(rows[duckDbQuantileDiscIdx(n, spec->h_quantiles_or_null[q])]));
+                pickRows.push_back(int32_t(rows[tenzza::common::quantile::FloatingIndex(n, spec->h_quantiles_or_null[q])]));
             }
         }
         int32_t grc = gatherNestedRec(*spec->value_col, pickRows.empty() ? nullptr : pickRows.data(),

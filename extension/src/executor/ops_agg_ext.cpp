@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for extended aggregates, exact composite grouping, mixed standard +
 // extended aggregates, universal per-aggregate FILTER (WHERE ...), GROUPING SETS / ROLLUP / CUBE
 // + GROUPING(...) bitmask materialization, and multi-table GPU concatenation.
@@ -623,7 +624,8 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
             if (!ResolveExtendedAggSpecForNode(node, a, ba, lspec, &cerr)) throw NotImplementedException(cerr);
             PreparedExtAggItem it; it.agg_op = lspec.agg_op; it.is_extended_op = lspec.is_extended_op;
             it.return_type = it.kernel_out_type = ba.return_type; it.ext_spec = lspec.ext_spec;
-            it.ext_spec.order_col_idx = std::numeric_limits<uint32_t>::max(); it.ext_spec.order_col_is_non_binary_collation = 0u;
+            if (it.agg_op != TENZZA_AGG_OP_QUANTILE_DISC) it.ext_spec.order_col_idx = std::numeric_limits<uint32_t>::max();
+            it.ext_spec.order_col_is_non_binary_collation = 0u;
             it.ext_spec.quantile_q = lspec.quantile_q; it.ext_spec.quantile_desc = lspec.quantile_desc ? 1u : 0u;
 
             bool need_dec_f64 = false, need_ord_dec_f64 = false, need_d2ts = false, cast_to_ret = false;

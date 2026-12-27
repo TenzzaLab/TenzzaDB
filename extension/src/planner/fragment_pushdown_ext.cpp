@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Extended planner admission & pattern recognition for unified GPU FragmentPushdown:
 //   - Extended aggregates (ARG_MIN/ARG_MAX, BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR,
 //     SUM/AVG(DISTINCT), scalar QUANTILE_CONT/QUANTILE_DISC/MEDIAN, CORR/COVAR_POP/COVAR_SAMP;
@@ -450,9 +451,9 @@ bool TryMatchScalarSubquerySide(const LogicalOperator &candidate,
 // Extended Aggregate Admission, Scalar Quantile Extraction & GROUPING SETS
 // ============================================================================
 
-bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
-                                    double &out_q, bool &out_desc,
-                                    std::string &fail_reason_out) {
+static bool LowerScalarQuantileParams(const BoundAggregateExpression &agg_expr,
+                                      double &out_q, bool &out_desc, std::string &fail_reason_out,
+                                      TenzzaAggExtSpec *rank) {
     out_q = 0.5;
     out_desc = false;
     fail_reason_out.clear();
@@ -514,7 +515,13 @@ bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
                 fail_reason_out = "quantile fraction out of [0.0, 1.0] bounds";
                 return false;
             }
-            out_q = q;
+            if (rank && lname != "quantile_cont") {
+                rank->quantile_q = q;
+                LowerDiscreteQuantileRank(raw_quantiles[0], *rank);
+                out_q = rank->quantile_q;
+            } else {
+                out_q = q;
+            }
             out_desc = desc;
             return true;
         } catch (...) {
@@ -543,6 +550,11 @@ bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
 
     fail_reason_out = "missing scalar quantile parameter metadata";
     return false;
+}
+
+bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
+                                    double &out_q, bool &out_desc, std::string &fail_reason_out) {
+    return LowerScalarQuantileParams(agg_expr, out_q, out_desc, fail_reason_out, nullptr);
 }
 
 bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
@@ -1038,7 +1050,8 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             }
             std::vector<double> qs;
             bool q_desc = false;
-            if (!TryExtractMultiQuantileParams(agg_expr, qs, q_desc, out_item.fail_reason)) {
+            std::vector<TenzzaAggExtSpec> ranks;
+            if (!LowerMultiQuantileParams(agg_expr, qs, q_desc, out_item.fail_reason, &ranks)) {
                 return false;
             }
             bool has_null_q = false;
@@ -1051,7 +1064,10 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.agg_op = (lname == "quantile_cont") ? TENZZA_AGG_OP_MULTI_QUANTILE_CONT
                                                          : TENZZA_AGG_OP_MULTI_QUANTILE_DISC;
             out_item.is_extended_op = true;
+            // The plain M4 list ABI accepts binary64 probabilities. Decimal
+            // ranks that require an exact denominator use the typed batch.
             out_item.is_m4_general_agg = (!q_desc && !has_null_q);
+            for (const auto &rank : ranks) if (rank._pad[0]) out_item.is_m4_general_agg = false;
             out_item.is_quantile = true;
             out_item.multi_quantiles = std::move(qs);
             out_item.multi_quantile_desc = q_desc;
@@ -1060,7 +1076,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         }
         double q = 0.5;
         bool q_desc = false;
-        if (!TryExtractScalarQuantileParams(agg_expr, q, q_desc, out_item.fail_reason)) {
+        if (!LowerScalarQuantileParams(agg_expr, q, q_desc, out_item.fail_reason, &out_item.ext_spec)) {
             return false;
         }
         if (lname == "quantile_cont") {

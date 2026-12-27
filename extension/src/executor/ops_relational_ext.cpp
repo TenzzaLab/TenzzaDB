@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU executors for POSITIONAL JOIN, LIMIT PERCENT, ASOF JOIN residual predicate,
 // top-k MIN(x, k) / MAX(x, k) / ARG_MIN(v, o, k) / ARG_MAX(v, o, k), ordered ARG_MIN/MAX,
 // descending / NULL-entry multi-point QUANTILE_*, and MODE(INTERVAL).
@@ -225,7 +226,8 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
     if (!api.HasGroupedAggExt() || !api.HasAggStringList())
         throw NotImplementedException("GPU descending multi-quantile requires agg_eval_ext");
     std::vector<double> qs; bool q_desc = false; std::string fail_reason;
-    if (!TryExtractMultiQuantileParams(ba, qs, q_desc, fail_reason) || qs.empty())
+    std::vector<TenzzaAggExtSpec> ranks;
+    if (!LowerMultiQuantileParams(ba, qs, q_desc, fail_reason, &ranks) || qs.empty())
         throw NotImplementedException("Unsupported multi-quantile params: " + fail_reason);
     const bool is_cont = (CanonicalFuncName(ba) == "quantile_cont");
     const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
@@ -243,13 +245,16 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
     ApplyFilterMaskIfPresent(state, input, ba.filter.get(), cols, cur_rows);
     if (cur_rows == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
-    const bool gather_iv = (!is_cont && child_ret.id() == LogicalTypeId::INTERVAL);
-    DeviceColumn sorted_iv;
-    if (gather_iv) BuildNormalizedIntervalRankColumnOnGpu(state, val_col, sorted_iv, val_col);
+    // Rank variable-width values first so the dense batch only emits row IDs.
+    const bool gather_rank = !is_cont && (child_ret.id() == LogicalTypeId::INTERVAL ||
+                                          child_ret.id() == LogicalTypeId::TIME_TZ ||
+                                          val_col.dtype == TENZZA_DTYPE_VARCHAR);
+    DeviceColumn sorted_values;
+    if (gather_rank) BuildNormalizedIntervalRankColumnOnGpu(state, val_col, sorted_values, val_col);
     const bool narrow_dec = (is_cont && child_ret.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(child_ret) <= 18u);
-    TenzzaDType kdt = gather_iv ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_F64;
-    LogicalType klt = gather_iv ? LogicalType::INTEGER : LogicalType::DOUBLE;
-    if (!gather_iv && !narrow_dec) {
+    TenzzaDType kdt = gather_rank ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_F64;
+    LogicalType klt = gather_rank ? LogicalType::INTEGER : LogicalType::DOUBLE;
+    if (!gather_rank && !narrow_dec) {
         if (!TryMapLogicalTypeToBridgeDType(child_ret, kdt))
             throw NotImplementedException("Unsupported multi-quantile child type: " + child_ret.ToString());
         klt = child_ret;
@@ -270,13 +275,17 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
         const size_t chunk = std::min<size_t>(valid_q.size() - base, static_cast<size_t>(TENZZA_AGG_MAX_AGGS));
         BatchedDenseGidAgg b;
         for (size_t i = 0u; i < chunk; ++i) {
-            TenzzaAggExtSpec es{}; es.quantile_q = qs[valid_q[base + i]]; es.quantile_desc = q_desc ? 1u : 0u;
+            const auto &es = ranks[valid_q[base + i]];
             b.Add(is_cont ? TENZZA_AGG_OP_QUANTILE_CONT : TENZZA_AGG_OP_QUANTILE_DISC, &val_col, klt, kdt, false, nullptr, nullptr, &es);
         }
         std::vector<DeviceColumn> batch = b.Run(state, gid_cur, total_groups, is_ungrouped);
         for (size_t i = 0u; i < chunk; ++i) {
             DeviceColumn c = std::move(batch[i]);
-            if (gather_iv) c = GatherIntervalFromRankOnGpu(state, sorted_iv, c);
+            if (gather_rank) {
+                const auto ids = CoalesceNullToNegOneI32(state, c);
+                c = GatherColumn(sorted_values, ids.data.As<int32_t>(), ids.row_count, true, state.device_id);
+                state.RecordKernelLaunch(1ULL);
+            }
             else if (narrow_dec) c = TruncF64ToNarrowDecimal(state, c, child_ret);
             q_cols[valid_q[base + i]] = std::move(c);
         }

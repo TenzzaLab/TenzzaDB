@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Grouped Small-G (2 <= G <= 64) O(N) Radix Histogram-Select Quantiles.
 // Eliminates O(N) full-table counting-scatter + 100M radix sort by computing
 // per-group 256-bin top-byte histograms, jumping directly over identical leading
@@ -500,7 +501,7 @@ template <typename PackedT>
 __global__ void ExtFinalizeQuantilePackedDeltaKernel(
     const PackedT *d_sorted, const uint32_t *d_grp_start, const uint32_t *d_grp_end,
     uint64_t out_groups, uint64_t val_mask, uint64_t min_base, int32_t src_dtype, uint8_t is_cont,
-    double q, uint8_t desc, void *dst_data, int32_t dst_dtype, uint64_t *dst_valid,
+    TenzzaAggExtSpec spec, void *dst_data, int32_t dst_dtype, uint64_t *dst_valid,
     uint32_t *d_any_null) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
@@ -516,7 +517,7 @@ __global__ void ExtFinalizeQuantilePackedDeltaKernel(
             if (n == 0u) {
                 ZeroSingleDstSlot(dst_data, dst_dtype, g);
             } else if (is_cont == 0u) {
-                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                const uint32_t idx = tenzza::common::quantile::Index(n, spec);
                 const uint64_t k =
                     min_base + (static_cast<uint64_t>(d_sorted[start + idx]) & val_mask);
                 WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype, k);
@@ -524,7 +525,7 @@ __global__ void ExtFinalizeQuantilePackedDeltaKernel(
             } else {
                 uint32_t lo_i = 0u, hi_i = 0u;
                 double frac = 0.0;
-                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                 const uint64_t k_lo =
                     min_base + (static_cast<uint64_t>(d_sorted[start + lo_i]) & val_mask);
                 const uint64_t k_hi =
@@ -661,7 +662,7 @@ inline int32_t TryRunCompactPackedQuantileSort(
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
         ExtFinalizeQuantilePackedDeltaKernel<PackedT><<<ggrid, kBlockThreads, 0, stream>>>(
             d_sorted_packed, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
-            val_mask, 0ULL, eff_dtype, is_cont, es.quantile_q, es.quantile_desc, dst.d_data,
+            val_mask, 0ULL, eff_dtype, is_cont, es, dst.d_data,
             dst.dtype, dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
@@ -911,7 +912,7 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
             const bool is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT);
             const size_t idx = static_cast<size_t>(qi) * ng + g;
             if (!is_cont) {
-                const uint32_t ridx = ComputeQuantileDiscIndex(n, es.quantile_q, es.quantile_desc);
+                const uint32_t ridx = tenzza::common::quantile::Index(n, es);
                 lo_refs[idx] = locate_rank(ridx);
                 hi_refs[idx] = lo_refs[idx];
                 q_fracs[idx] = 0.0;
@@ -1478,8 +1479,7 @@ __global__ void ExtFindU16GroupRangesKernel(const uint16_t *d_sorted_gids, uint3
 __global__ void ExtFinalizeQuantileSorted64Kernel(const uint64_t *d_sorted_keys,
                                                   const uint32_t *d_grp_start,
                                                   const uint32_t *d_grp_end, uint64_t out_groups,
-                                                  int32_t src_dtype, uint8_t is_cont, double q,
-                                                  uint8_t desc, void *dst_data, int32_t dst_dtype,
+                                                  int32_t src_dtype, uint8_t is_cont, TenzzaAggExtSpec spec, void *dst_data, int32_t dst_dtype,
                                                   uint64_t *dst_valid, uint32_t *d_any_null) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
@@ -1495,7 +1495,7 @@ __global__ void ExtFinalizeQuantileSorted64Kernel(const uint64_t *d_sorted_keys,
             if (n == 0u) {
                 ZeroSingleDstSlot(dst_data, dst_dtype, g);
             } else if (is_cont == 0u) {
-                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                const uint32_t idx = tenzza::common::quantile::Index(n, spec);
                 WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype,
                                            d_sorted_keys[start + idx]);
                 vf = 1u;
@@ -1503,7 +1503,7 @@ __global__ void ExtFinalizeQuantileSorted64Kernel(const uint64_t *d_sorted_keys,
                 uint32_t lo_i = 0u;
                 uint32_t hi_i = 0u;
                 double frac = 0.0;
-                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                 WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype,
                                          d_sorted_keys[start + lo_i], d_sorted_keys[start + hi_i],
                                          frac);
@@ -1724,7 +1724,7 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
                             <<<ggrid, kBlockThreads, 0, stream>>>(
                                 d_sorted32, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(),
                                 out_groups, val_mask, h_mm[0], ad.val_col.dtype, is_cont,
-                                es.quantile_q, es.quantile_desc, dst.d_data, dst.dtype,
+                                es, dst.d_data, dst.dtype,
                                 dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
                         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                     }
@@ -1797,7 +1797,7 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
                     (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
                 ExtFinalizeQuantilePackedDeltaKernel<uint64_t><<<ggrid, kBlockThreads, 0, stream>>>(
                     d_sorted64, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
-                    val_mask, h_mm[0], ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc,
+                    val_mask, h_mm[0], ad.val_col.dtype, is_cont, es,
                     dst.d_data, dst.dtype, dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
                 if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
@@ -1885,7 +1885,7 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
         ExtFinalizeQuantileSorted64Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
             d_sorted_keys, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
-            ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc, dst.d_data, dst.dtype,
+            ad.val_col.dtype, is_cont, es, dst.d_data, dst.dtype,
             dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }

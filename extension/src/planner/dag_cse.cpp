@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Plan-Scoped DAG CTE Structural Subtree Analysis, Aggregate-Superset Subsumption,
 // and Deterministic Cross-Projection Expression CSE Hashing.
 // Zero table/column/query hardcoding — 100% general relational AST equivalence.
 // Strict -std=c++11.
 
 #include "plan/exec_ir.hpp"
+#include "plan/func_alias_canonical.hpp"
 #include "planner/dag_cse_rollup.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -428,6 +432,21 @@ bool CanonicalizeExprToString(const Expression &expr,
     }
     case ExpressionClass::BOUND_AGGREGATE: {
         const BoundAggregateExpression &ba = expr.Cast<BoundAggregateExpression>();
+        // DuckDB erases quantile arguments at bind time. Include their
+        // original types, order and full precision in the aggregate identity.
+        const auto name = CanonicalFuncName(ba);
+        if (ba.bind_info && (name == "quantile" || name == "quantile_disc" || name == "quantile_cont")) {
+            if (!ba.function.serialize) return false;
+            try {
+                MemoryStream stream;
+                BinarySerializer writer(stream);
+                writer.Begin();
+                ba.function.serialize(writer, ba.bind_info, ba.function);
+                writer.End();
+                oss << "Q" << stream.GetPosition() << ":";
+                oss.write(reinterpret_cast<const char *>(stream.GetData()), stream.GetPosition());
+            } catch (...) { return false; }
+        }
         oss << "AGG:" << ba.function.name << ":" << static_cast<int>(ba.aggr_type) << ":"
             << (ba.bind_info ? 1 : 0) << "[";
         for (size_t i = 0u; i < ba.children.size(); ++i) {

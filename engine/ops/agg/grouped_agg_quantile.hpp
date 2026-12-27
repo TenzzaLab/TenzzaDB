@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure native GPU O(N) Radix Histogram-Select (Ungrouped), 1-Pass Counting-Scatter +
 // SMEM Bitonic / Async Per-Group Radix Sort (Grouped), Multi-Quantile Batching,
 // and Portable Block-Prefix Compaction for QUANTILE_CONT / QUANTILE_DISC / MEDIAN.
 // 100% AMD ROCm HIP + NVIDIA CUDA portable (pure __syncthreads(), wave32/wave64 safe).
 #pragma once
+
+#include "common/semantics/quantile_rank.hpp"
 
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/grouped_agg_bivariate.hpp"
@@ -165,26 +168,6 @@ __device__ inline tenzza::runtime::semantics::SignedI128 InterpolateI128Trunc(te
     const double lo_d = SignedI128ToDouble(s_lo);
     const double hi_d = SignedI128ToDouble(s_hi);
     return DoubleTruncToSignedI128(lo_d * (1.0 - frac) + hi_d * frac);
-}
-
-__host__ __device__ inline uint32_t ComputeQuantileDiscIndex(uint32_t n, double q, uint8_t desc) {
-    uint32_t idx = 0u;
-    if (q <= 0.0) {
-        idx = 0u;
-    } else if (q >= 1.0) {
-        idx = n - 1u;
-    } else {
-        const double qn = q * static_cast<double>(n);
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-        const int64_t raw = static_cast<int64_t>(ceil(qn)) - 1LL;
-#else
-        const int64_t raw = static_cast<int64_t>(std::ceil(qn)) - 1LL;
-#endif
-        if (raw <= 0LL) idx = 0u;
-        else if (raw >= static_cast<int64_t>(n)) idx = n - 1u;
-        else idx = static_cast<uint32_t>(raw);
-    }
-    return (desc != 0u) ? ((n - 1u) - idx) : idx;
 }
 
 __host__ __device__ inline void ComputeQuantileContBounds(uint32_t n, double q, uint8_t desc,
@@ -1020,8 +1003,7 @@ template <typename KeyT>
 __global__ void ExtFinalizeQuantileGroupedKernel(const KeyT *d_sorted_keys,
                                                  const uint32_t *d_grp_start,
                                                  const uint32_t *d_grp_cnt, uint64_t out_groups,
-                                                 int32_t src_dtype, uint8_t is_cont, double q,
-                                                 uint8_t desc, void *dst_data, int32_t dst_dtype,
+                                                 int32_t src_dtype, uint8_t is_cont, TenzzaAggExtSpec spec, void *dst_data, int32_t dst_dtype,
                                                  uint64_t *dst_valid, uint32_t *d_any_null) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
@@ -1037,7 +1019,7 @@ __global__ void ExtFinalizeQuantileGroupedKernel(const KeyT *d_sorted_keys,
             } else {
                 const uint32_t start = d_grp_start[g];
                 if (is_cont == 0u) {
-                    const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                    const uint32_t idx = tenzza::common::quantile::Index(n, spec);
                     WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype,
                                                static_cast<uint64_t>(d_sorted_keys[start + idx]));
                     vf = 1u;
@@ -1045,7 +1027,7 @@ __global__ void ExtFinalizeQuantileGroupedKernel(const KeyT *d_sorted_keys,
                     uint32_t lo_i = 0u;
                     uint32_t hi_i = 0u;
                     double frac = 0.0;
-                    ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                    ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                     WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype,
                                         static_cast<uint64_t>(d_sorted_keys[start + lo_i]),
                                         static_cast<uint64_t>(d_sorted_keys[start + hi_i]), frac);
@@ -1061,8 +1043,7 @@ __global__ void ExtFinalizeQuantile128Kernel(GaggDeviceCol val_col, const uint32
                                              const uint32_t *d_grp_start_or_null,
                                              const uint32_t *d_grp_end_or_null,
                                              uint32_t single_group_n, uint64_t out_groups,
-                                             uint8_t is_cont, double q, uint8_t desc,
-                                             void *dst_data, int32_t dst_dtype,
+                                             uint8_t is_cont, TenzzaAggExtSpec spec, void *dst_data, int32_t dst_dtype,
                                              uint64_t *dst_valid, uint32_t *d_any_null) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
@@ -1078,7 +1059,7 @@ __global__ void ExtFinalizeQuantile128Kernel(GaggDeviceCol val_col, const uint32
             if (n == 0u) {
                 ZeroSingleDstSlot(dst_data, dst_dtype, g);
             } else if (is_cont == 0u) {
-                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                const uint32_t idx = tenzza::common::quantile::Index(n, spec);
                 const auto v = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + idx]);
                 if (dst_dtype == TENZZA_DTYPE_I128) {
                     static_cast<TenzzaI128 *>(dst_data)[g] = TenzzaI128{v.lo, v.hi};
@@ -1092,7 +1073,7 @@ __global__ void ExtFinalizeQuantile128Kernel(GaggDeviceCol val_col, const uint32
                 uint32_t lo_i = 0u;
                 uint32_t hi_i = 0u;
                 double frac = 0.0;
-                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                 const auto v_lo = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + lo_i]);
                 const auto v_hi = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + hi_i]);
                 if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
@@ -1120,7 +1101,7 @@ __global__ void ExtSelectQuantileVarcharRowKernel(const uint32_t *d_sorted_rows,
                                                   const uint32_t *d_grp_start_or_null,
                                                   const uint32_t *d_grp_end_or_null,
                                                   uint32_t single_group_n, uint64_t out_groups,
-                                                  double q, uint8_t desc, uint32_t *d_out_rows) {
+                                                  TenzzaAggExtSpec spec, uint32_t *d_out_rows) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < out_groups;
          g += stride) {
@@ -1130,7 +1111,7 @@ __global__ void ExtSelectQuantileVarcharRowKernel(const uint32_t *d_sorted_rows,
         if (n == 0u) {
             d_out_rows[g] = kEmptyRowId;
         } else {
-            const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+            const uint32_t idx = tenzza::common::quantile::Index(n, spec);
             d_out_rows[g] = d_sorted_rows[start + idx];
         }
     }

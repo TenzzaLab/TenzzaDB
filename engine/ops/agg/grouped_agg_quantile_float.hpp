@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Exact DuckDB 1.3.0 signed-zero-preserving scalar QUANTILE_DISC / QUANTILE_CONT / MEDIAN
 // for F32 and F64 columns. Sorts by (gid ASC, canonical_float_key ASC/DESC, row_id ASC)
 // where -0.0 == +0.0, then reads original float/double values at sorted row_ids for exact
@@ -7,21 +8,6 @@
 
 namespace tenzza::agg {
 namespace {
-
-__device__ __forceinline__ uint32_t ComputeFloatQuantileDiscIdx(uint32_t n, double q) {
-    if (n <= 1u || q <= 0.0) return 0u;
-    if (q >= 1.0) return n - 1u;
-    const double dn = static_cast<double>(n);
-    const volatile double scaled_q = dn * q;
-    const double diff = dn - scaled_q;
-    const double fl_d = (diff <= 0.0) ? 0.0 : floor(diff);
-    const uint64_t floored = (fl_d <= 0.0) ? 0ULL : static_cast<uint64_t>(fl_d);
-    const uint64_t rem = (static_cast<uint64_t>(n) > floored)
-                             ? (static_cast<uint64_t>(n) - floored)
-                             : 1ULL;
-    const uint64_t idx = rem - 1ULL;
-    return (idx >= static_cast<uint64_t>(n)) ? (n - 1u) : static_cast<uint32_t>(idx);
-}
 
 __device__ __forceinline__ double LoadFloatColPreserveZero(const GaggDeviceCol &col,
                                                            uint32_t row) {
@@ -36,47 +22,9 @@ __device__ __forceinline__ double LoadFloatColPreserveZero(const GaggDeviceCol &
 __device__ __forceinline__ void WriteFloatQuantileContVal(
     void *dst_data, int32_t dst_dtype, uint64_t g, double v_lo, double v_hi,
     uint32_t lo_i, uint32_t hi_i, double frac) {
-    if (lo_i == hi_i || frac <= 0.0) {
-        WriteF64Dst(dst_data, dst_dtype, g, v_lo);
-        return;
-    }
-    if (frac >= 1.0) {
-        WriteF64Dst(dst_data, dst_dtype, g, v_hi);
-        return;
-    }
-    double res = v_lo;
-    if (v_lo == 0.0 && v_hi == 0.0) {
-        // DuckDB 1.3.0 CastInterpolation::Interpolate:
-        // DOUBLE uses lo*(1-d)+hi*d (preserves -0.0 iff both -0.0);
-        // FLOAT uses lo + (hi-lo)*d (all +/-0.0 pairs with 0 < d < 1 yield +0.0f).
-        if (dst_dtype == TENZZA_DTYPE_F64) {
-            const double one_m_frac = 1.0 - frac;
-            const volatile double t_lo = v_lo * one_m_frac;
-            const volatile double t_hi = v_hi * frac;
-            res = t_lo + t_hi;
-        } else {
-            const volatile float flo = static_cast<float>(v_lo);
-            const volatile float fhi = static_cast<float>(v_hi);
-            const volatile float fdelta = fhi - flo;
-            const volatile double prod = static_cast<double>(fdelta) * frac;
-            res = static_cast<double>(flo) + prod;
-        }
-    } else if (tenzza::runtime::semantics::DoubleToBits(v_lo) !=
-               tenzza::runtime::semantics::DoubleToBits(v_hi)) {
-        if (dst_dtype == TENZZA_DTYPE_F64) {
-            const double one_m_frac = 1.0 - frac;
-            const volatile double t_lo = v_lo * one_m_frac;
-            const volatile double t_hi = v_hi * frac;
-            res = t_lo + t_hi;
-        } else {
-            const float flo = static_cast<float>(v_lo);
-            const float fhi = static_cast<float>(v_hi);
-            const volatile float fdelta = fhi - flo;
-            const volatile double prod = static_cast<double>(fdelta) * frac;
-            res = static_cast<double>(flo) + prod;
-        }
-    }
-    WriteF64Dst(dst_data, dst_dtype, g, res);
+    const double result = lo_i == hi_i ? v_lo :
+        tenzza::common::quantile::InterpolateFloating(v_lo, v_hi, frac, dst_dtype == TENZZA_DTYPE_F32);
+    WriteF64Dst(dst_data, dst_dtype, g, result);
 }
 
 __global__ void ExtPackF32CanonRowKernel(GaggDeviceCol val_col, const uint32_t *d_rows,
@@ -114,7 +62,7 @@ __global__ void ExtFinalizeQuantileFloatKernel(GaggDeviceCol val_col,
                                                const uint32_t *d_grp_start_or_null,
                                                const uint32_t *d_grp_end_or_null,
                                                uint32_t single_group_n, uint64_t out_groups,
-                                               uint8_t is_cont, double q, void *dst_data,
+                                               uint8_t is_cont, TenzzaAggExtSpec spec, void *dst_data,
                                                int32_t dst_dtype, uint64_t *dst_valid,
                                                uint32_t *d_any_null) {
     __shared__ uint8_t s_valid[kBlockThreads];
@@ -131,7 +79,7 @@ __global__ void ExtFinalizeQuantileFloatKernel(GaggDeviceCol val_col,
             if (n == 0u) {
                 ZeroSingleDstSlot(dst_data, dst_dtype, g);
             } else if (is_cont == 0u) {
-                const uint32_t idx = ComputeFloatQuantileDiscIdx(n, q);
+                const uint32_t idx = tenzza::common::quantile::Index(n, spec, true);
                 const double v = LoadFloatColPreserveZero(val_col, d_sorted_rows[start + idx]);
                 WriteF64Dst(dst_data, dst_dtype, g, v);
                 vf = 1u;
@@ -140,7 +88,7 @@ __global__ void ExtFinalizeQuantileFloatKernel(GaggDeviceCol val_col,
                 uint32_t hi_i = 0u;
                 double frac = 0.0;
                 // Sorted rows are already ordered in ASC/DESC direction with ascending row_id ties.
-                ComputeQuantileContBounds(n, q, 0u, lo_i, hi_i, frac);
+                ComputeQuantileContBounds(n, spec.quantile_q, 0u, lo_i, hi_i, frac);
                 const double v_lo =
                     LoadFloatColPreserveZero(val_col, d_sorted_rows[start + lo_i]);
                 const double v_hi =
@@ -353,7 +301,7 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
         ExtFinalizeQuantileFloatKernel<<<ggrid, kBlockThreads, 0, stream>>>(
             ad.val_col, d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups, is_cont,
-            es.quantile_q, dst.d_data, dst.dtype, dst.d_valid_bits,
+            es, dst.d_data, dst.dtype, dst.d_valid_bits,
             d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
