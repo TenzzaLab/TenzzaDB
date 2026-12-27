@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Provably sound mandatory-literal pre-filter helpers for GPU regex predicate evaluation.
 // Extracts a contiguous ASCII literal substring (2..16 bytes) guaranteed to appear in every
-// match (from raw pattern syntax or compiled NFA dominators), plus portable device checks.
+// match (from compiled NFA dominators), plus portable device checks.
 // 100% NVIDIA CUDA + AMD ROCm HIP portable (zero warp-size assumptions or warp-sync intrinsics).
 #pragma once
 
@@ -14,7 +14,6 @@ namespace tenzza::string::ext {
 
 constexpr uint32_t kRegexReqLitMinLen = 2u;
 constexpr uint32_t kRegexReqLitMaxLen = 16u;
-constexpr uint32_t kRegexReqLitMaxRep = 64u;
 
 struct RegexReqLit {
     uint8_t bytes[kRegexReqLitMaxLen]{};
@@ -39,134 +38,6 @@ inline void FinalizeRegexReqLit(const uint8_t *best, uint32_t best_len, bool ica
         out.bytes[i] = c;
         if (icase && (c == 'k' || c == 's')) out.ci_has_ks = 1u;
     }
-}
-
-inline bool ConsumeRegexQuantifier(const uint8_t *pat, uint32_t len, uint32_t &pos,
-                                   uint32_t &min_rep, bool &var_rep) {
-    min_rep = 1u; var_rep = false;
-    if (pos >= len) return true;
-    const uint8_t q = pat[pos];
-    if (q == '?' || q == '*' || q == '+') {
-        if (++pos < len && pat[pos] == '?') ++pos;
-        min_rep = (q == '+') ? 1u : 0u; var_rep = true;
-        return true;
-    }
-    if (q != '{') return true;
-    uint32_t p = pos + 1u, m = 0u, n = 0u;
-    bool has_m = false, has_comma = false, has_n = false;
-    while (p < len && pat[p] >= '0' && pat[p] <= '9') {
-        has_m = true;
-        if ((m = m * 10u + static_cast<uint32_t>(pat[p++] - '0')) > kRegexReqLitMaxRep) return false;
-    }
-    if (!has_m) return false;
-    if (p < len && pat[p] == ',') {
-        has_comma = true; ++p;
-        while (p < len && pat[p] >= '0' && pat[p] <= '9') {
-            has_n = true;
-            if ((n = n * 10u + static_cast<uint32_t>(pat[p++] - '0')) > kRegexReqLitMaxRep) return false;
-        }
-    }
-    if (p >= len || pat[p] != '}' || (has_comma && has_n && n < m)) return false;
-    if (++p < len && pat[p] == '?') ++p;
-    pos = p; min_rep = m; var_rep = has_comma && (!has_n || n > m);
-    return true;
-}
-
-inline bool SkipRegexCharClass(const uint8_t *pat, uint32_t len, uint32_t &pos) {
-    if (pos >= len || pat[pos] != '[') return false;
-    if (++pos < len && pat[pos] == '^') ++pos;
-    if (pos < len && pat[pos] == ']') ++pos;
-    while (pos < len) {
-        const uint8_t c = pat[pos++];
-        if (c == '\\') { if (pos >= len) return false; ++pos; }
-        else if (c == ']') return true;
-    }
-    return false;
-}
-
-// Provably sound top-level pattern extractor (length 2..16, zero false negatives).
-inline bool ExtractRegexReqLitFromPattern(const uint8_t *pat, uint32_t len, bool icase,
-                                          RegexReqLit &out) {
-    out = RegexReqLit{};
-    if (!pat || len < kRegexReqLitMinLen) return false;
-    uint32_t depth = 0u;
-    for (uint32_t i = 0u; i < len;) {
-        const uint8_t c = pat[i];
-        if (icase && c >= 0x80u) return false;
-        if (c == '\\') { if (i + 1u >= len) return false; i += 2u; }
-        else if (c == '[') { if (!SkipRegexCharClass(pat, len, i)) return false; }
-        else if (c == '(') { ++depth; ++i; }
-        else if (c == ')') { if (depth == 0u) return false; --depth; ++i; }
-        else if (c == '|' && depth == 0u) return false;
-        else ++i;
-    }
-    if (depth != 0u) return false;
-
-    uint8_t cur[kRegexReqLitMaxLen]{}, best[kRegexReqLitMaxLen]{};
-    uint32_t cur_len = 0u, best_len = 0u;
-    auto flush_run = [&]() {
-        if (cur_len >= kRegexReqLitMinLen && cur_len >= best_len) {
-            best_len = cur_len; std::memcpy(best, cur, cur_len);
-        }
-        cur_len = 0u;
-    };
-    auto push_byte = [&](uint8_t b) {
-        if (cur_len == kRegexReqLitMaxLen) {
-            if (cur_len >= best_len) { best_len = cur_len; std::memcpy(best, cur, cur_len); }
-            std::memmove(cur, cur + 1u, kRegexReqLitMaxLen - 1u);
-            cur[kRegexReqLitMaxLen - 1u] = b;
-        } else cur[cur_len++] = b;
-    };
-
-    for (uint32_t pos = 0u; pos < len;) {
-        const uint8_t ch = pat[pos];
-        bool is_lit = false; uint8_t lit = 0u;
-        if (ch == '(') {
-            if (pos + 1u < len && pat[pos + 1u] == '?' &&
-                (pos + 2u >= len || pat[pos + 2u] != ':')) return false;
-            uint32_t d = 1u;
-            for (++pos; pos < len && d > 0u;) {
-                if (pat[pos] == '\\') { if (pos + 1u >= len) return false; pos += 2u; }
-                else if (pat[pos] == '[') { if (!SkipRegexCharClass(pat, len, pos)) return false; }
-                else if (pat[pos] == '(') { ++d; ++pos; }
-                else if (pat[pos] == ')') { --d; ++pos; }
-                else ++pos;
-            }
-            if (d != 0u) return false;
-        } else if (ch == '[') { if (!SkipRegexCharClass(pat, len, pos)) return false; }
-        else if (ch == '^' || ch == '$' || ch == '.') { ++pos; }
-        else if (ch == '\\') {
-            if (++pos >= len) return false;
-            const uint8_t e = pat[pos++];
-            if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' ||
-                e == 'b' || e == 'B' || e == 'A' || e == 'Z' || e == 'z') is_lit = false;
-            else if (e == 'n' || e == 'r' || e == 't' || e == 'f' || e == 'v') {
-                is_lit = true;
-                lit = (e == 'n') ? '\n' : ((e == 'r') ? '\r' : ((e == 't') ? '\t' : ((e == 'f') ? '\f' : '\v')));
-            } else if (e >= 0x20u && e < 0x7Fu &&
-                       !((e >= '0' && e <= '9') || (e >= 'A' && e <= 'Z') || (e >= 'a' && e <= 'z'))) {
-                is_lit = true; lit = e;
-            } else return false;
-        } else if (ch == '*' || ch == '+' || ch == '?' || ch == '{' || ch == ')' || ch == '|') {
-            return false;
-        } else if (ch >= 0x80u) {
-            for (++pos; pos < len && (pat[pos] & 0xC0u) == 0x80u; ++pos) {}
-        } else { is_lit = true; lit = ch; ++pos; }
-        uint32_t min_rep = 1u; bool var_rep = false;
-        if (!ConsumeRegexQuantifier(pat, len, pos, min_rep, var_rep)) return false;
-        if (pos < len && (pat[pos] == '*' || pat[pos] == '+' || pat[pos] == '?' || pat[pos] == '{')) return false;
-        if (!is_lit || min_rep == 0u) flush_run();
-        else if (!var_rep) { for (uint32_t r = 0u; r < min_rep; ++r) push_byte(lit); }
-        else {
-            for (uint32_t r = 0u; r < min_rep; ++r) push_byte(lit);
-            flush_run();
-            const uint32_t seed = (min_rep < kRegexReqLitMaxLen) ? min_rep : kRegexReqLitMaxLen;
-            for (uint32_t r = 0u; r < seed; ++r) cur[cur_len++] = lit;
-        }
-    }
-    flush_run();
-    FinalizeRegexReqLit(best, best_len, icase, out);
-    return out.len >= kRegexReqLitMinLen;
 }
 
 // Provably sound NFA dominator extractor over compiled Thompson-NFA RegexProgramDev (length 2..16).

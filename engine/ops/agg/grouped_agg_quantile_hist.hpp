@@ -7,7 +7,7 @@
 // 100% AMD ROCm HIP + NVIDIA CUDA portable (pure __syncthreads(), wave32/wave64 safe).
 #pragma once
 
-#include "ops/fusion_axes.hpp"
+#include "common/fusion_and_vm/fusion_axes.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -411,7 +411,7 @@ __global__ void ExtQuantileGroupedHistFinalizeKernel(const KeyT *d_sorted_keys,
 
 // ---------------------------------------------------------------------------
 // Compact Single-Key Packed Sort for 8/16/32-bit & Narrowed I64/U64 Columns
-// Uses tenzza::fusion::PackBiasI8/I16/I32ToU32 & PackPairU16ToU32 to fuse
+// Uses tenzza::common::fusion::PackBiasI8/I16/I32ToU32 & PackPairU16ToU32 to fuse
 // (gid, order_key) into a single uint32_t (G <= 65536, <=16-bit values) or
 // uint64_t (G <= 2^24, <=32-bit values) RadixSortKeys call (zero pair sort).
 // ---------------------------------------------------------------------------
@@ -422,15 +422,15 @@ __device__ __forceinline__ uint32_t EncodeCompactOrderU32(const GaggDeviceCol &c
     case TENZZA_DTYPE_BOOL:
         return (static_cast<const uint8_t *>(col.data)[r] != 0u) ? 1u : 0u;
     case TENZZA_DTYPE_I8:
-        return tenzza::fusion::PackBiasI8ToU32(static_cast<const int8_t *>(col.data)[r]);
+        return tenzza::common::fusion::PackBiasI8ToU32(static_cast<const int8_t *>(col.data)[r]);
     case TENZZA_DTYPE_U8:
         return static_cast<uint32_t>(static_cast<const uint8_t *>(col.data)[r]);
     case TENZZA_DTYPE_I16:
-        return tenzza::fusion::PackBiasI16ToU32(static_cast<const int16_t *>(col.data)[r]);
+        return tenzza::common::fusion::PackBiasI16ToU32(static_cast<const int16_t *>(col.data)[r]);
     case TENZZA_DTYPE_U16:
         return static_cast<uint32_t>(static_cast<const uint16_t *>(col.data)[r]);
     case TENZZA_DTYPE_I32:
-        return tenzza::fusion::PackBiasI32ToU32(static_cast<const int32_t *>(col.data)[r]);
+        return tenzza::common::fusion::PackBiasI32ToU32(static_cast<const int32_t *>(col.data)[r]);
     case TENZZA_DTYPE_U32:
         return static_cast<const uint32_t *>(col.data)[r];
     case TENZZA_DTYPE_F32:
@@ -465,7 +465,7 @@ __global__ void ExtPackCompactQuantileKeysKernel(GaggDeviceCol val_col, int32_t 
                 ColRowValidFixed(val_col, r)) {
                 const uint32_t ord = EncodeCompactOrderU32(val_col, eff_dtype, r);
                 if constexpr (sizeof(PackedT) == 4u && kValShift == 16u) {
-                    packed = tenzza::fusion::PackPairU16ToU32(static_cast<uint16_t>(gid),
+                    packed = tenzza::common::fusion::PackPairU16ToU32(static_cast<uint16_t>(gid),
                                                               static_cast<uint16_t>(ord));
                 } else {
                     packed = (static_cast<PackedT>(gid) << kValShift) | static_cast<PackedT>(ord);

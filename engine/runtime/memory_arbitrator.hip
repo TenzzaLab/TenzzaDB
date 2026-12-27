@@ -442,21 +442,6 @@ uint64_t MemoryArbitrator::TrimIdleByBytes(uint64_t target_free_bytes) {
     return deferred_freed + slab_freed;
 }
 
-uint64_t MemoryArbitrator::TrimIdleToKeepBytes(uint64_t keep_bytes) {
-    const uint64_t deferred_freed = DrainDeferredFrees(/*sync_all=*/true);
-    std::vector<void *> to_free;
-    uint64_t freed = 0ULL;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        const uint64_t idle = ArenaIdleBytesLocked();
-        if (idle > keep_bytes) {
-            freed = EvictIdleSlabsLocked(idle - keep_bytes, to_free);
-        }
-    }
-    FreeDevicePtrList(to_free);
-    return deferred_freed + freed;
-}
-
 hipEvent_t MemoryArbitrator::AcquireDeferredEvent() {
     {
         std::lock_guard<std::mutex> lk(deferred_mu_);

@@ -40,60 +40,6 @@ __device__ __forceinline__ int64_t ReadFixedValDev(const void *data, uint8_t wid
     return static_cast<const int64_t *>(data)[idx];
 }
 
-__device__ __forceinline__ int64_t TransformIntDev(int64_t v, int32_t tr) {
-    if (tr == TENZZA_TR_IDENTITY) return v;
-    // DuckDB TIMESTAMP is signed int64 microseconds since 1970-01-01 00:00:00.
-    constexpr int64_t kUsPerSec = 1000000LL;
-    constexpr int64_t kUsPerMin = 60000000LL;
-    constexpr int64_t kUsPerHour = 3600000000LL;
-    constexpr int64_t kUsPerDay = 86400000000LL;
-    if (tr == TENZZA_TR_EXTRACT_MINUTE_US) {
-        int64_t rem = v % kUsPerHour;
-        if (rem < 0) rem += kUsPerHour;
-        return rem / kUsPerMin;
-    }
-    // DuckDB 1.3.0 timestamp_t::infinity() = INT64_MAX, timestamp_t::ninfinity() = -INT64_MAX
-    // (date_t::infinity() = INT32_MAX, date_t::ninfinity() = -INT32_MAX); also guard INT64_MIN defensively.
-    constexpr int64_t kTsNInfinity = -INT64_MAX;
-    if (tr == TENZZA_TR_DATE_TRUNC_SECOND_US || tr == TENZZA_TR_DATE_TRUNC_MINUTE_US ||
-        tr == TENZZA_TR_DATE_TRUNC_HOUR_US) {
-        if (v == INT64_MIN || v == kTsNInfinity || v == INT64_MAX) return v;
-        const int64_t step = (tr == TENZZA_TR_DATE_TRUNC_SECOND_US)
-                                 ? kUsPerSec
-                                 : ((tr == TENZZA_TR_DATE_TRUNC_MINUTE_US) ? kUsPerMin : kUsPerHour);
-        int64_t q = v / step;
-        if (v < 0 && (v % step) != 0) --q;
-        return q * step;
-    }
-    if (tr == TENZZA_TR_DATE_TRUNC_DAY_DAYS) {
-        if (v == INT64_MIN) return -2147483648LL;
-        if (v == kTsNInfinity) return -2147483647LL;
-        if (v == INT64_MAX) return 2147483647LL;
-        int64_t q = v / kUsPerDay;
-        if (v < 0 && (v % kUsPerDay) != 0) --q;
-        return q;
-    }
-    return v;
-}
-
-__device__ __forceinline__ bool EvalPredValDev(int64_t v, int32_t op, int32_t in_count,
-                                               const int64_t vals[8]) {
-    switch (op) {
-    case TENZZA_PRED_EQ: return v == vals[0];
-    case TENZZA_PRED_NE: return v != vals[0];
-    case TENZZA_PRED_LT: return v < vals[0];
-    case TENZZA_PRED_LE: return v <= vals[0];
-    case TENZZA_PRED_GT: return v > vals[0];
-    case TENZZA_PRED_GE: return v >= vals[0];
-    case TENZZA_PRED_IN:
-        for (int32_t i = 0; i < in_count; ++i) {
-            if (v == vals[i]) return true;
-        }
-        return false;
-    default: return false;
-    }
-}
-
 __device__ __forceinline__ bool BytesEqUnaligned(const uint8_t *a, const uint8_t *b, uint32_t len) {
     uint32_t i = 0;
     for (; i + 8u <= len; i += 8u) {
@@ -121,49 +67,6 @@ __device__ __forceinline__ bool VolatileBytesEq4(const uint8_t *a,
         if (a[i] != b[i]) return false;
     }
     return true;
-}
-
-__device__ __forceinline__ bool VolatileWordBytesEqRes(const uint8_t *a,
-                                                       const volatile uint8_t *b, uint32_t len) {
-    uint32_t i = 0;
-    const auto *vb = reinterpret_cast<const volatile uint64_t *>(b);
-    for (; i + 8u <= len; i += 8u) {
-        uint64_t wa;
-        __builtin_memcpy(&wa, a + i, 8);
-        if (wa != vb[i >> 3]) return false;
-    }
-    for (; i < len; ++i) {
-        if (a[i] != b[i]) return false;
-    }
-    return true;
-}
-
-__device__ __forceinline__ int BytesCmpUnaligned(const uint8_t *a, uint32_t la,
-                                                 const uint8_t *b, uint32_t lb) {
-    const uint32_t common = la < lb ? la : lb;
-    for (uint32_t i = 0; i < common; ++i) {
-        if (a[i] != b[i]) return int(a[i]) - int(b[i]);
-    }
-    return (la > lb) - (la < lb);
-}
-
-__device__ __forceinline__ int VolatileBytesCmpRes(const uint8_t *a, uint32_t la,
-                                                   const volatile uint8_t *b, uint32_t lb) {
-    const uint32_t common = la < lb ? la : lb;
-    for (uint32_t i = 0; i < common; ++i) {
-        const uint8_t x = a[i], y = b[i];
-        if (x != y) return int(x) - int(y);
-    }
-    return (la > lb) - (la < lb);
-}
-
-inline void PrepareHorspool256(const uint8_t *lit, unsigned len, uint8_t pat[64], uint8_t shift[256]) {
-    std::memset(pat, 0, 64);
-    for (unsigned i = 0; i < 256; ++i) shift[i] = static_cast<uint8_t>(len);
-    for (unsigned i = 0; i < len; ++i) {
-        pat[i] = lit[i];
-        if (i + 1u < len) shift[lit[i]] = static_cast<uint8_t>(len - i - 1u);
-    }
 }
 
 struct BumpAlloc {
@@ -882,37 +785,6 @@ struct GpuStoreManager {
         return it->second;
     }
 
-    void InsertSparseRg(const SparseRgKey &key, std::shared_ptr<GpuSparseRgSlice> slice,
-                        uint64_t compressed_segs_delta = 0) {
-        const size_t limit = BaseAdmissionLimit(slice->vram_bytes);
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
-            auto it = sparse_rgs.find(key);
-            bool preserve_pin = false;
-            if (it != sparse_rgs.end()) {
-                preserve_pin = it->second && it->second->pinned;
-                used_bytes = (used_bytes >= it->second->vram_bytes)
-                                 ? (used_bytes - it->second->vram_bytes)
-                                 : 0u;
-                garbage.push_back(std::move(it->second));
-                sparse_rgs.erase(it);
-            }
-            EvictForLocked(slice->vram_bytes, garbage, limit);
-            if (preserve_pin && PinnedBytesLocked() + slice->vram_bytes <= PinBudgetLocked()) {
-                slice->pinned = true;
-            }
-            slice->last_use = ++tick;
-            used_bytes += slice->vram_bytes;
-            last_col_layout = static_cast<int32_t>(slice->layout);
-            compressed_segs_loaded += compressed_segs_delta;
-            sparse_rgs.emplace(key, std::move(slice));
-        }
-        // Evicted allocations are freed strictly outside Store().mu.
-        garbage.clear();
-    }
-
     std::shared_ptr<GpuFixedCol> GetLazyFlat(const std::shared_ptr<GpuColEntry> &entry) {
         if (!entry) return nullptr;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
@@ -1496,23 +1368,6 @@ __device__ __forceinline__ bool VNativeSpansEqualDev(
                                          slen_b) == 0;
 }
 
-__device__ __forceinline__ bool VNativeSpanContainsDev(
-    const ::tenzza::tl::VarcharNativeRowSpan &sp, const uint64_t *sym, const uint8_t *slen,
-    const uint64_t *char_mask, int pat_len, int negate) {
-    if (sp.is_null) return false; // SQL NULL LIKE/NOT LIKE -> UNKNOWN (filtered out)
-    if (pat_len <= 0) return negate == 0;
-    uint32_t matched = 0u;
-    if (sp.len > 0u) {
-        if (sp.is_fsst) {
-            matched = ::tenzza::tl::FsstContainsRegOnly(sp.ptr, 0u, sp.len, sym, slen, char_mask,
-                                                        pat_len);
-        } else {
-            matched = ::tenzza::tl::ContainsShiftAndSpan(sp.ptr, sp.len, char_mask, pat_len);
-        }
-    }
-    return negate ? (matched == 0u) : (matched != 0u);
-}
-
 __device__ __forceinline__ uint32_t VNativeRowCopyBytesDev(
     const ::tenzza::tl::VarcharNativeRowSpan &sp, const uint64_t *sym, const uint8_t *slen,
     uint8_t *dst, uint32_t dst_off) {
@@ -1617,20 +1472,6 @@ inline FlexStrColDev MakeFlexStrColDev(const GpuColEntry *e,
         f.d_dict_bytes = e->vdict->d_dict_bytes;
         f.d_dict_off = e->vdict->d_dict_off;
         f.d_dict_len = e->vdict->d_dict_len;
-    }
-    if (view != nullptr) {
-        f.d_row_ids = view->d_indexed_row_ids;
-        f.allow_null_sentinel = view->indexed_allow_null_sentinel;
-    }
-    return f;
-}
-
-inline FlexStrColDev MakeFlexStrColFromVNative(const GpuVarcharNativeCompCol *vn,
-                                               const TenzzaColumnView *view = nullptr) {
-    FlexStrColDev f{};
-    if (vn) {
-        f.kind = 1;
-        f.vn = MakeVNativeColView(*vn);
     }
     if (view != nullptr) {
         f.d_row_ids = view->d_indexed_row_ids;

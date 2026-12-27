@@ -23,70 +23,12 @@ __device__ inline void WriteRawBitsIntDst(void *dst, int32_t dtype, uint64_t idx
     }
 }
 
-// A fixed staging slot is sufficient for all partial sums. Input cardinality
-// is below 2^32 and the largest admitted source magnitude is below 2^64.
-// Wider SUM/AVG inputs stay on the checked 192-bit per-row path.
-inline bool CanReduceScalarIntegral(const GaggAggDesc &ad) {
-    if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR) return true;
-    if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY || ad.val_col.is_flex_varchar) return false;
-    if (ad.agg_op == TENZZA_AGG_OP_COUNT) return true;
-    return (IsIntegerDType(ad.val_col.dtype) || ad.val_col.dtype == TENZZA_DTYPE_BOOL) &&
-           (ad.agg_op == TENZZA_AGG_OP_SUM_I128 ||
-            (ad.agg_op == TENZZA_AGG_OP_AVG && ad.is_int_avg));
-}
-
 __device__ inline bool ExtScalarRowPasses(const uint64_t *global_filter,
                                          const uint64_t *agg_filter, const uint32_t *gids,
                                          uint64_t row) {
     // When a GROUP BY yields one group, the gid array already encodes WHERE.
     return (gids ? gids[row] != kInvalidGroupId : (!global_filter || RowIsValid(global_filter, row))) &&
            (!agg_filter || RowIsValid(agg_filter, row));
-}
-
-__global__ void ExtScalarIntegralKernel(GaggAggDesc ad, const uint64_t *global_filter,
-                                        const uint32_t *gids, uint64_t num_rows, AggSoaPtrs dst) {
-    const uint32_t tid = threadIdx.x;
-    const uint64_t *filter = ad.has_filter ? ad.filter_bits : nullptr;
-    const bool is_star = ad.agg_op == TENZZA_AGG_OP_COUNT_STAR;
-    const bool only_count = is_star || ad.agg_op == TENZZA_AGG_OP_COUNT;
-    if (only_count && (is_star || !ad.val_col.has_nulls) && !gids && !global_filter && !filter) {
-        if (blockIdx.x == 0 && tid == 0) *dst.u64_a = num_rows;
-        return;
-    }
-
-    RegCoalSlot part{};
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < num_rows;
-         r += stride) {
-        if (!ExtScalarRowPasses(global_filter, filter, gids, r)) continue;
-        if (is_star) ++part.cnt;
-        else RegCoalAccumSlot(ad, part, static_cast<uint32_t>(r));
-    }
-
-    __shared__ uint64_t lo[kBlockThreads], hi[kBlockThreads], count[kBlockThreads];
-    lo[tid] = part.a.u;
-    hi[tid] = static_cast<uint64_t>(part.hi);
-    count[tid] = part.cnt;
-    __syncthreads();
-    for (uint32_t s = kBlockThreads / 2u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            if (!only_count) {
-                const uint64_t old = lo[tid];
-                lo[tid] = old + lo[tid + s];
-                hi[tid] += hi[tid + s] + static_cast<uint64_t>(lo[tid] < old);
-            }
-            count[tid] += count[tid + s];
-        }
-        __syncthreads();
-    }
-    if (tid != 0u || count[0] == 0ULL) return;
-    if (only_count) {
-        AtomicAddU64(dst.u64_a, count[0]);
-    } else {
-        AtomicAddI128Checked(dst.u64_a, dst.u64_b, dst.u64_c,
-                             tenzza::runtime::semantics::SignedI128{lo[0], static_cast<int64_t>(hi[0])});
-        AtomicAddU64(dst.u64_d, count[0]);
-    }
 }
 
 __device__ inline uint64_t AtomicAndU64(uint64_t *addr, uint64_t val) {

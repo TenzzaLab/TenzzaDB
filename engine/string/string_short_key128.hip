@@ -5,7 +5,7 @@
 // Portable across NVIDIA CUDA & AMD ROCm HIP (wave32/wave64 safe, zero <cub>/<rocprim>).
 
 #include "tenzza_string_api.h"
-#include "ops/fusion_axes.hpp"
+#include "common/fusion_and_vm/fusion_axes.hpp"
 #include "string/string_extended_ops_common.hpp"
 
 #include <cstddef>
@@ -16,10 +16,10 @@
 namespace tenzza::string::short_key128 {
 namespace {
 
-using tenzza::fusion::kShortStrMaxBytes;
-using tenzza::fusion::MakeShortStrNull;
-using tenzza::fusion::PackShortStrKey128;
-using tenzza::fusion::ShortStrKey128;
+using tenzza::common::fusion::kShortStrMaxBytes;
+using tenzza::common::fusion::MakeShortStrNull;
+using tenzza::common::fusion::PackShortStrKey128;
+using tenzza::common::fusion::ShortStrKey128;
 using tenzza::string::ext::BlockVNativeSegCache;
 using tenzza::string::ext::DefaultStreamFence;
 using tenzza::string::ext::ExtFsstCursor;
