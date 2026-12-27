@@ -1,8 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Companion ownership changes: MITNAR-1.0, TenzzaLab 2026.
 // TzdbTableHandle open, lazy column metadata loading, aligned span I/O, and TzdbRegistry.
 // Strict -std=c++11; zero patches to third_party/duckdb.
 #include "storage/tzdb_store_internal.hpp"
 #include "storage/tzdb_delta_compactor.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
 
 namespace duckdb {
 namespace tenzza {
@@ -1074,7 +1076,44 @@ inline void BumpTzdbRegistryEpoch() {
     g_tzdb_registry_epoch.fetch_add(1ULL, std::memory_order_acq_rel);
 }
 
+// An unqualified archive names a table or falls back to the database stem.
+// A matching column layout and row count alone cannot identify the owner.
+// Recheck cached paths against the visible catalog after DDL and on reopen.
+bool IsUniqueCompanionOwner(ClientContext *ctx, DuckTableEntry &table,
+                            const TzdbTableHandle &handle, bool named) {
+    bool seen = false, ambiguous = false;
+    auto inspect = [&](CatalogEntry &entry) {
+        if (ambiguous || entry.internal || entry.type != CatalogType::TABLE_ENTRY) return;
+        auto *other = dynamic_cast<DuckTableEntry *>(&entry);
+        if (!other) return;
+        if (other == &table) {
+            seen = true;
+            return;
+        }
+        // Both a bare table name and a database-qualified name omit the schema.
+        if (EqualsIgnoreCaseAscii(other->name, table.name) ||
+            (!named && handle.MatchesDuckSchema(other->GetColumns()))) ambiguous = true;
+    };
+    auto &catalog = table.ParentCatalog();
+    if (ctx) {
+        const auto schemas = catalog.GetSchemas(*ctx);
+        for (auto &schema : schemas) {
+            schema.get().Scan(*ctx, CatalogType::TABLE_ENTRY, inspect);
+            if (ambiguous) break;
+        }
+    } else {
+        auto *duck_catalog = dynamic_cast<DuckCatalog *>(&catalog);
+        if (!duck_catalog) return false;
+        duck_catalog->ScanSchemas([&](SchemaCatalogEntry &schema) {
+            if (!ambiguous) schema.Scan(CatalogType::TABLE_ENTRY, inspect);
+        });
+    }
+    return seen && !ambiguous;
+}
+
 struct IntraQueryTzdbMemoSlot {
+    // Addresses and query identifiers can repeat after a database is reopened.
+    weak_ptr<DatabaseInstance> owner;
     const ClientContext *ctx;
     const DuckTableEntry *dt;
     const DuckTransaction *dtx;
@@ -1428,6 +1467,8 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
     //    check the strictly intra-query verification memo (expires automatically on next query_id
     //    or any registry invalidation) to avoid O(num_cols) repeated realpath/stat/schema checks
     //    during wide-projection optimizer statistics propagation.
+    // The lookup and insert paths must share the same per-thread slots.
+    thread_local IntraQueryTzdbMemo tl_memo;
     const DuckTransaction *dtx_ptr = nullptr;
     transaction_t dtx_id = 0;
     transaction_t active_qid = MAXIMUM_QUERY_ID;
@@ -1441,12 +1482,11 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
         dtx_id = dtx.transaction_id;
         active_qid = dtx.active_query.load(std::memory_order_relaxed);
         if (active_qid != MAXIMUM_QUERY_ID) {
-            thread_local IntraQueryTzdbMemo tl_memo;
             for (size_t i = 0u; i < IntraQueryTzdbMemo::kSlots; ++i) {
                 const IntraQueryTzdbMemoSlot &s = tl_memo.slots[i];
                 if (s.valid && s.ctx == ctx && s.dt == &dt && s.dtx == dtx_ptr &&
                     s.tx_id == dtx_id && s.qid == active_qid && s.duck_rows == duck_rows &&
-                    s.reg_epoch == reg_epoch) {
+                    s.reg_epoch == reg_epoch && s.owner.lock().get() == ctx->db.get()) {
                     if (!s.has_handle) {
                         return std::shared_ptr<TzdbTableHandle>();
                     }
@@ -1464,7 +1504,6 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
         -> std::shared_ptr<TzdbTableHandle> {
         if (ctx != nullptr && dtx_ptr != nullptr && active_qid != MAXIMUM_QUERY_ID &&
             g_tzdb_registry_epoch.load(std::memory_order_acquire) == reg_epoch) {
-            thread_local IntraQueryTzdbMemo tl_memo;
             size_t slot_idx = tl_memo.next_slot;
             for (size_t i = 0u; i < IntraQueryTzdbMemo::kSlots; ++i) {
                 const IntraQueryTzdbMemoSlot &s = tl_memo.slots[i];
@@ -1477,6 +1516,7 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
                 tl_memo.next_slot = (tl_memo.next_slot + 1u) % IntraQueryTzdbMemo::kSlots;
             }
             IntraQueryTzdbMemoSlot &dst = tl_memo.slots[slot_idx];
+            dst.owner = ctx->db;
             dst.ctx = ctx;
             dst.dt = &dt;
             dst.dtx = dtx_ptr;
@@ -1503,6 +1543,7 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
 
     // 2. Check in-process invalidation and cached path lookup under registry mutex.
     std::string known_path;
+    bool explicitly_named = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!is_ro_zero_stub &&
@@ -1517,6 +1558,7 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
             explicit_table_paths_.find(key);
         if (eit != explicit_table_paths_.end()) {
             known_path = eit->second;
+            explicitly_named = true;
         } else {
             std::unordered_map<std::string, std::string>::const_iterator dit =
                 discovered_table_paths_.find(key);
@@ -1568,6 +1610,16 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
         if (!h || !h->MatchesDuckSchema(dt.GetColumns())) {
             return false;
         }
+        std::string db_dir, db_stem, archive_dir, archive_stem;
+        SplitPathDirStem(db_path, db_dir, db_stem);
+        SplitPathDirStem(h->path(), archive_dir, archive_stem);
+        // <db>.tzdb is a database-wide candidate even when one table happens
+        // to share the database stem. A table-specific path disambiguates it.
+        const bool named = explicitly_named ||
+                           (!EqualsIgnoreCaseAscii(archive_stem, db_stem) &&
+                            EqualsIgnoreCaseAscii(archive_stem, table_name)) ||
+                           EqualsIgnoreCaseAscii(archive_stem, db_stem + "." + table_name);
+        if (!IsUniqueCompanionOwner(ctx, dt, *h, named)) return false;
         // Strictly preserve 0-row metadata stubs (duck_rows == 0).
         if (duck_rows == 0ULL) {
             return true;
@@ -1686,14 +1738,16 @@ uint32_t PreopenCompanionTzdbMetadata(ClientContext &ctx) {
                 schema.ParentCatalog().IsTemporaryCatalog()) {
                 continue;
             }
+            // CatalogSet::Scan holds the table-set lock during its callback.
+            // Resolve ownership only after the scan releases that lock.
+            std::vector<DuckTableEntry *> tables;
             schema.Scan(ctx, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
                 if (entry.type != CatalogType::TABLE_ENTRY || entry.internal) return;
-                auto *dt = dynamic_cast<DuckTableEntry *>(&entry);
-                if (!dt) return;
-                if (TzdbRegistry::Instance().FindForDuckTable(ctx, *dt)) {
-                    ++opened;
-                }
+                if (auto *dt = dynamic_cast<DuckTableEntry *>(&entry)) tables.push_back(dt);
             });
+            for (auto *dt : tables) {
+                if (TzdbRegistry::Instance().FindForDuckTable(ctx, *dt)) ++opened;
+            }
         }
     } catch (...) {
         // Metadata pre-open is strictly best-effort; never fail catalog open.

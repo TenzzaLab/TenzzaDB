@@ -1,10 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Prepared companion rebinding: MITNAR-1.0, TenzzaLab 2026.
 #include "tenzza_optimizer_hook.hpp"
 
 #include "abi/native_backend.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "common/config_flags.hpp"
 #include "optimizer/logical/logical_pass_manager.hpp"
+#include "plan/exec_ir.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/pipeline_ir.hpp"
 #include "storage/table_cache_invalidation.hpp"
@@ -861,6 +863,45 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     }
 }
 
+// Both fallback table scans and lowered native scans can retain an
+// immutable companion handle. DML changes its visibility without changing
+// the catalog version. Repeat discovery in the executing transaction.
+bool HasBoundCompanionScan(const ExecNode &node) {
+    if (IsCompanionFallbackTzdbBindData(node.bind_data.get())) return true;
+    for (const auto &child : node.children) {
+        if (child && HasBoundCompanionScan(*child)) return true;
+    }
+    return false;
+}
+
+bool HasBoundCompanionScan(const PhysicalOperator &op) {
+    if (const auto *source = dynamic_cast<const PhysicalTzdbCpuSource *>(&op)) {
+        const auto &plan = source->GetCpuPlan();
+        if (!plan || !plan->scan || !plan->scan->bind_data || plan->scan->function.name != "seq_scan")
+            return false;
+        const auto &bind = plan->scan->bind_data->Cast<TableScanBindData>();
+        // A metadata-only or compressed CPU source cannot switch to an
+        // MVCC scan in GetData after writes have invalidated its snapshot.
+        return !bind.table.ParentCatalog().GetAttached().IsReadOnly();
+    }
+    if (const auto fragment = GetGpuFragmentPlanIfSource(op)) {
+        if (fragment->exec_root && HasBoundCompanionScan(*fragment->exec_root)) return true;
+        if (fragment->subtree_multi_agg_spec &&
+            IsCompanionFallbackTzdbBindData(fragment->subtree_multi_agg_spec->bind_data.get())) return true;
+    }
+    if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+        const auto &scan = op.Cast<PhysicalTableScan>();
+        return scan.function.name == TENZZA_SCAN_TZDB_FUNCTION &&
+               IsCompanionFallbackTzdbBindData(scan.bind_data.get());
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE)
+        return HasBoundCompanionScan(op.Cast<PhysicalExecute>().plan);
+    for (auto &child : op.GetChildren()) {
+        if (HasBoundCompanionScan(child.get())) return true;
+    }
+    return false;
+}
+
 bool PhysicalPlanContainsStorageMetadataOnlyTzdbCpuSource(const PhysicalOperator &op) {
     if (const auto *src = dynamic_cast<const PhysicalTzdbCpuSource *>(&op)) {
         const auto &cpu_plan = src->GetCpuPlan();
@@ -898,6 +939,9 @@ RebindQueryInfo TenzzaClientContextState::GuardPreparedPolicy(
         return current_rebind;
     }
     const PhysicalOperator &root = prepared.physical_plan->Root();
+    if (prepared.unbound_statement && HasBoundCompanionScan(root)) {
+        return RebindQueryInfo::ATTEMPT_TO_REBIND;
+    }
     const ExecutionTier current_tier = ResolveTenzzaExecutionTier(context);
     const std::string current_disabled_rules =
         FormatCanonicalDisabledRules(GetCanonicalDisabledRules(context));
