@@ -60,6 +60,26 @@ inline bool HipFail(hipError_t err) {
     return true;
 }
 
+inline uint64_t ComputeWinEffectiveFreeVram(int32_t device_id) {
+    size_t free_b = 0u, total_b = 0u;
+    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &total_b));
+    TenzzaMemoryArbitratorStats mst{};
+    const bool have_arb =
+        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
+    const uint64_t idle_pool =
+        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
+    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
+    uint64_t eff_free = phys_avail;
+    if (have_arb && mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b =
+            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+        const uint64_t arb_rem =
+            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
+        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
+    }
+    return eff_free;
+}
+
 inline uint32_t GridBlocksFor(uint64_t items) {
     if (items == 0ULL) return 0u;
     const uint64_t blocks = (items + kBlockThreads - 1ULL) / kBlockThreads;
@@ -341,13 +361,13 @@ int32_t TryEvalUnorderedFullPartitionFast(const TenzzaWindowSpec *specs,
                                           const WinDeviceCol *key_cols,
                                           const WinDeviceCol *val_cols, uint32_t count, uint64_t n,
                                           TenzzaColumnView *outputs, int32_t device_id,
-                                          bool &used_fast);
+                                          bool &used_fast, uint64_t fallback_budget);
 
 int32_t TryQualifyPartitionedTop1Hash(const TenzzaWindowSpec *spec, const WinDeviceCol *h_key_cols,
                                       uint64_t n, uint64_t max_rank_incl, uint32_t *d_out_row_ids,
                                       uint64_t *h_out_count,
                                       TenzzaColumnView *out_rank_col_or_null, uint64_t rank_cap,
-                                      int32_t device_id, bool &used_fast);
+                                      int32_t device_id, bool &used_fast, uint64_t fallback_budget);
 
 constexpr uint32_t kWinHashMaxBatch = 8u;
 

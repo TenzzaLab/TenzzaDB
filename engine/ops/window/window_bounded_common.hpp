@@ -95,6 +95,9 @@ using ScopedDeviceRaw = tenzza::runtime::StreamScopedDeviceBuf;
 // A single permutation, valid only for one call on one input. Adjacent starts
 // delimit half-open runs. The last start is the terminal row count.
 struct WindowOrder {
+    // A hash candidate can decline after observing the partition cardinality.
+    // Its fallback must fit in the same remaining budget, including frame scratch.
+    uint64_t hash_fallback_budget = std::numeric_limits<uint64_t>::max();
     ScopedDeviceRaw presorted;
     tenzza::runtime::arena_pool::ExecSlotLease lease;
     uint32_t *rows = nullptr;

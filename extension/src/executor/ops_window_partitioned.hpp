@@ -303,12 +303,10 @@ inline uint64_t SelectPartitionRowIdsReuseOnGpu(ExecRuntimeState &state, const D
 }
 
 inline uint32_t ComputeWindowPartitionCount(uint64_t est_scratch, uint64_t headroom, uint64_t harness_bytes = 0ULL) {
-    const uint64_t net_hr = (headroom > harness_bytes + (256ULL << 20)) ? (headroom - harness_bytes) : (256ULL << 20);
-    const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, net_hr / 3ULL);
-    const uint32_t raw = static_cast<uint32_t>((est_scratch + safe_slice - 1ULL) / safe_slice);
+    const uint64_t slice = headroom > harness_bytes ? (headroom - harness_bytes) / 3ULL : 0ULL;
     uint32_t p = 4u;
-    while (p < raw && p < 64u) p <<= 1u;
-    return std::min<uint32_t>(p, 64u);
+    while (p < 64u && est_scratch / p + (est_scratch % p != 0ULL) > slice) p <<= 1u;
+    return p;
 }
 
 inline void RecordPartitionedWinAqe(ExecRuntimeState &state, const ExecNode &node, const char *from_s, const char *to_s,
@@ -324,7 +322,7 @@ template <typename ExecWinSliceFn>
 inline bool TryExecutePartitionedWindowOnPreparedInput(
     ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
     const std::vector<uint8_t> *win_needed_or_null, bool share_input_cols,
-    ExecWinSliceFn exec_slice_fn, DeviceTable &out_table, int partition_depth = 0) {
+    ExecWinSliceFn exec_slice_fn, DeviceTable &out_table, int partition_depth = 0, bool retry_sort = false) {
     if (partition_depth > 0 || input.row_count < 4096ULL || input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     std::vector<const Expression *> part_exprs;
     if (!ExtractSharedPartitionKeyExprs(node, win_needed_or_null, part_exprs)) return false;
@@ -332,7 +330,7 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
     const bool is_t1 = (state.execution_tier == ExecutionTier::Tier1Base) ||
                        (node.phys_plan.execution_tier == ExecutionTier::Tier1Base);
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
-    const uint64_t est_scratch = EstimateWindowScratchBytes(node, &input, win_needed_or_null, input.row_count, false, is_t1);
+    const uint64_t est_scratch = EstimateWindowScratchBytes(node, &input, win_needed_or_null, input.row_count, false, is_t1 || retry_sort);
     const bool fast_fits = (headroom != std::numeric_limits<uint64_t>::max() && est_scratch <= (1024ULL << 20) && est_scratch <= headroom);
     const bool planner_part = !fast_fits && (node.phys_plan.cost_selected && node.phys_plan.window_strategy == WindowStrategy::ScratchPartitioned);
 
@@ -358,7 +356,7 @@ inline bool TryExecutePartitionedWindowOnPreparedInput(
 #else
     const bool spill = false;
 #endif
-    if (!spill && !planner_part && !plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, total_n, est_scratch)) return false;
+    if (!retry_sort && !spill && !planner_part && !plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, total_n, est_scratch)) return false;
     const uint64_t harness_bytes = total_n * (spill ? 12ULL + n_win : 9ULL + fixed_win_bpr);
     const uint32_t num_parts = ComputeWindowPartitionCount(est_scratch, (headroom == std::numeric_limits<uint64_t>::max()) ? (256ULL << 20) : headroom, harness_bytes);
 
@@ -496,7 +494,7 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
                                                const ExecNode &win_node, ExecWinSliceFn exec_slice_fn,
                                                DeviceTable &out_table, int partition_depth = 0,
                                                DeviceTable *pre_in_or_null = nullptr,
-                                               bool slice_already_filtered = false) {
+                                               bool slice_already_filtered = false, bool retry_sort = false) {
     if (partition_depth > 0 || filter_node.expressions.empty() || win_node.children.size() != 1u || !win_node.children[0] || win_node.expressions.empty()) return false;
     for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
         if (!filter_node.expressions[fi] || ExprContainsErrorFunction(*filter_node.expressions[fi])) return false;
@@ -523,7 +521,7 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
     const bool is_t1 = (state.execution_tier == ExecutionTier::Tier1Base) ||
                        (win_node.phys_plan.execution_tier == ExecutionTier::Tier1Base);
     const uint64_t est_scratch = EstimateWindowScratchBytes(win_node, &base_in, nullptr, base_in.row_count, false, is_t1);
-    const uint32_t num_parts = plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, base_in.row_count, est_scratch)
+    const uint32_t num_parts = (retry_sort || plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(headroom, base_in.row_count, est_scratch))
                                    ? ComputeWindowPartitionCount(est_scratch, headroom, base_in.row_count * 5ULL) : 1u;
     const auto &papi = GetPrimitivesApi();
     if (!papi.library_loaded || !papi.select_nonzero) return false;
@@ -598,6 +596,7 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
             if (can_late_mat) slice_in = GatherPartitionSliceTableOnGpu(base_in, early_cols, d_rids.As<int32_t>(), part_n, state.device_id);
             else slice_in = GatherTable(base_in, d_rids.As<int32_t>(), part_n, false, state.device_id);
         }
+        if (!can_late_mat && d_rids.SizeBytes() > headroom / 8ULL) d_rids.Reset();
         DeviceTable win_stage;
         state.active_node_plan = nullptr;
         try { win_stage = exec_slice_fn(slice_in, partition_depth + 1); }
@@ -688,6 +687,7 @@ inline bool TryExecutePartitionedQualifyFilter(ExecRuntimeState &state, const Ex
             surv_parts.push_back(std::move(kept));
         }
     }
+    part_u8 = DeviceColumn(); d_rids.Reset();
     if (surv_parts.empty()) out_table = MakeEmptyTableFromSchema(filter_node.output_types, filter_node.output_bindings, state.device_id);
     else if (surv_parts.size() == 1u) out_table = std::move(surv_parts[0]);
     else out_table = ConcatDeviceTablesOnGpu(state, surv_parts, filter_node.output_types, filter_node.output_bindings);

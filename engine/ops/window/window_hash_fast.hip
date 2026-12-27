@@ -36,26 +36,6 @@ inline uint64_t WinFloorPow2(uint64_t v) {
     return (up == v) ? v : (up >> 1u);
 }
 
-inline uint64_t ComputeWinEffectiveFreeVram(int32_t device_id) {
-    size_t free_b = 0u, total_b = 0u;
-    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &total_b));
-    TenzzaMemoryArbitratorStats mst{};
-    const bool have_arb =
-        (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK);
-    const uint64_t idle_pool =
-        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(device_id);
-    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
-    uint64_t eff_free = phys_avail;
-    if (have_arb && mst.effective_budget_bytes > 0ULL) {
-        const uint64_t used_b =
-            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-        const uint64_t arb_rem =
-            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
-        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
-    }
-    return eff_free;
-}
-
 __device__ __forceinline__ uint64_t WinSplitMix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -1038,7 +1018,7 @@ int32_t TryEvalUnorderedFullPartitionFast(const TenzzaWindowSpec *specs,
                                           const WinDeviceCol *key_cols,
                                           const WinDeviceCol *val_cols, uint32_t count, uint64_t n,
                                           TenzzaColumnView *outputs, int32_t device_id,
-                                          bool &used_fast) {
+                                          bool &used_fast, uint64_t fallback_budget) {
     used_fast = false;
     if (count == 0u || count > kWinHashMaxBatch || n == 0ULL) return TENZZA_WIN_OK;
     if (specs[0].num_order_keys != 0u) return TENZZA_WIN_OK;
@@ -1102,8 +1082,7 @@ int32_t TryEvalUnorderedFullPartitionFast(const TenzzaWindowSpec *specs,
     if (!TryBuildWinPartKeySpec(key_cols, part_keys, pk)) return TENZZA_WIN_OK;
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-    const uint64_t eff_free = ComputeWinEffectiveFreeVram(device_id);
-    const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
+    const uint64_t soft_cap = prof.ScratchSoftCapBytes(fallback_budget);
     const uint64_t bytes_per_slot =
         sizeof(uint64_t) + static_cast<uint64_t>(count) * sizeof(WinHashAggSlot);
     if (soft_cap <= (4ULL << 20)) return TENZZA_WIN_OK;
@@ -1510,7 +1489,7 @@ int32_t TryQualifyPartitionedTop1Hash(const TenzzaWindowSpec *spec, const WinDev
                                       uint64_t n, uint64_t max_rank_incl, uint32_t *d_out_row_ids,
                                       uint64_t *h_out_count,
                                       TenzzaColumnView *out_rank_col_or_null, uint64_t rank_cap,
-                                      int32_t device_id, bool &used_fast) {
+                                      int32_t device_id, bool &used_fast, uint64_t fallback_budget) {
     used_fast = false;
     if (spec->func_kind != TENZZA_WIN_ROW_NUMBER || max_rank_incl != 1ULL ||
         spec->num_partition_keys == 0u || n < 4096ULL) {
@@ -1530,8 +1509,7 @@ int32_t TryQualifyPartitionedTop1Hash(const TenzzaWindowSpec *spec, const WinDev
         IsFixed64WinDType(h_key_cols[spec->num_partition_keys].dtype);
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-    const uint64_t eff_free = ComputeWinEffectiveFreeVram(device_id);
-    const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
+    const uint64_t soft_cap = prof.ScratchSoftCapBytes(fallback_budget);
     const uint64_t bytes_per_slot = packed32_ord ? 16ULL : 20ULL;
     if (soft_cap <= (4ULL << 20)) return TENZZA_WIN_OK;
     const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(

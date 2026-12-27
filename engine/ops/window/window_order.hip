@@ -2175,12 +2175,20 @@ int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec 
     }
     bool external = false;
     bool sorted_varchar_presorted = false;
+    // Before external sorting, account for the row and key ping-pong buffers,
+    // tie refinement (position, run and row IDs), and the radix temporary.
+    // A different phase owns the final maps and frame workspace.
     if (plan.enabled && plan_has_varchar && count) {
+        constexpr size_t tie_bytes = 4u * sizeof(uint32_t) +
+                                     3u * (sizeof(uint64_t) + sizeof(uint32_t));
+        if (n > hash_fallback_budget / tie_bytes) return TENZZA_WIN_ERR_DEVICE_ALLOC;
         rc = SortWindowMultiPassVarcharAware(plan, keys, count, n, device_id, presorted);
         if (rc != TENZZA_WIN_OK) return rc;
         external = true;
         sorted_varchar_presorted = true;
-    } else if (!plan.enabled && count) {
+    } else if (!plan.enabled && count && hash_fallback_budget == std::numeric_limits<uint64_t>::max()) {
+        // The external sort has no scratch-size query. Budgeted fallbacks
+        // use the merge below, whose entire workspace is sized up front.
         rc = TryPreSortViaSortV2(input, spec, n, device_id, presorted, external);
         if (rc != TENZZA_WIN_OK) return rc;
     }
@@ -2225,11 +2233,22 @@ int32_t WindowOrder::Build(const TenzzaTableDesc *input, const TenzzaWindowSpec 
     size_t need = prefix;
     if (!AddRegion(need, std::max({sort_bytes, scans, maps}), 1u))
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    // Charge the actual maximum of sort, scan and frame storage. A presorted
+    // row vector is still live outside this arena. Reject before the allocator
+    // has to evict a store column; the executor can retry disjoint partitions.
+    const uint64_t pinned_rows = external ? n * sizeof(uint32_t) : 0ULL;
+    if (pinned_rows > hash_fallback_budget) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    // The live snapshot already charged resident arena slots. When no new
+    // scratch fits, a slice may still run entirely inside a warmed fast slot.
+    const bool reuse_only = need > hash_fallback_budget - pinned_rows;
+    if (reuse_only && need > tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes)
+        return TENZZA_WIN_ERR_DEVICE_ALLOC;
     const size_t flag_offset = AlignUp(count * sizeof(WinDeviceCol));
     const size_t scalar_offset = flag_offset + AlignUp(sizeof(flags));
     DefaultStreamFence fence;
-    lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
-    if (!lease || !lease.Ensure(need, scalar_offset + 128u + AlignUp(kMaxOrderPasses * sizeof(OrderPass)), device_id))
+    lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), reuse_only ? 0u : need, device_id);
+    if (!lease || (reuse_only && need > lease.d_cap()) ||
+        !lease.Ensure(need, scalar_offset + 128u + AlignUp(kMaxOrderPasses * sizeof(OrderPass)), device_id))
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     hipStream_t stream = lease.stream();
     if (!fence.Wait(stream)) return TENZZA_WIN_ERR_KERNEL_LAUNCH;

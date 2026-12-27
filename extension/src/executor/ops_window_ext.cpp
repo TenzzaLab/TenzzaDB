@@ -376,14 +376,17 @@ DeviceTable ProjectByFilterMap(DeviceTable &&stage, const ExecNode &fn, int32_t 
     return res;
 }
 
+DeviceTable ExecuteWindowBatch(ExecRuntimeState &, const ExecNode &, DeviceTable &, const std::vector<uint8_t> *, bool);
+
 DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
                                             const std::vector<uint8_t> *win_needed, bool share_input_cols, int partition_depth = 0) {
     ops_detail::ScopedStoreRefPinGuard win_pin_guard(input, nullptr);
-    {
-        DeviceTable part_out;
-        auto run_slice = [&](DeviceTable &slice_in, int next_depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, slice_in, win_needed, false, next_depth); };
-        if (ops_detail::TryExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth)) return part_out;
-    }
+    DeviceTable part_out;
+    auto run_slice = [&](DeviceTable &si, int depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, si, win_needed, false, depth); };
+    auto partition = [&](bool retry) -> bool {
+        return ops_detail::TryExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth, retry);
+    };
+    if (partition(false)) return part_out;
     if (partition_depth == 0 && node.expressions.size() > 1u && input.row_count >= 4096ULL) {
         const size_t ne0 = node.expressions.size(); std::vector<std::vector<size_t>> pgroups; bool any_pg = false;
         for (size_t w = 0u; w < ne0; ++w) {
@@ -412,6 +415,23 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             return out;
         }
     }
+    // Release batch outputs before retrying with the general sort footprint.
+    try { return ExecuteWindowBatch(state, node, input, win_needed, share_input_cols); }
+    catch (const OutOfMemoryException &) {
+        if (partition_depth || !state.forced_variant.empty()) throw;
+        for (size_t w = 0; w < node.expressions.size(); ++w) {
+            if (win_needed && w < win_needed->size() && !(*win_needed)[w]) continue;
+            const auto &e = node.expressions[w];
+            if (!e || e->IsVolatile() || e->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
+                !e->Cast<BoundWindowExpression>().orders.empty()) throw;
+        }
+        if (!partition(true)) throw;
+        return part_out;
+    }
+}
+
+DeviceTable ExecuteWindowBatch(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
+                               const std::vector<uint8_t> *win_needed, bool share_input_cols) {
     DeviceTable out; out.row_count = input.row_count; out.device_id = state.device_id;
     if (share_input_cols) { out.bindings = node.output_bindings; out.columns.reserve(input.columns.size() + node.expressions.size()); for (const auto &c : input.columns) out.columns.push_back(ShareColumn(c)); }
     else out.columns.reserve(node.expressions.size());
@@ -711,11 +731,12 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
             if (rcol_out.dtype != edt) rcol_out = CastColumnOnGpu(state, rcol_out, wexpr.return_type); else rcol_out.logical_type = wexpr.return_type;
         }
     };
-    if (state.forced_variant.empty()) {
-        const bool is_top1 = (qfn == TENZZA_WIN_ROW_NUMBER && ((qk == 1LL && !qslt) || (qk == 2LL && qslt)));
+    const bool is_top1 = qfn == TENZZA_WIN_ROW_NUMBER && ((qk == 1LL && !qslt) || (qk == 2LL && qslt));
+    auto partition = [&](bool retry) -> bool {
+        if (!state.forced_variant.empty()) return false;
         const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
         const uint64_t est_sc = ops_detail::EstimateWindowScratchBytes(wn, &base_in, nullptr, lm.act_rows, is_top1, tier1);
-        if (plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(hr, lm.act_rows, est_sc)) {
+        if (retry || plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(hr, lm.act_rows, est_sc)) {
             if (np == 0u && !has_res && nw == 1u) {
                 auto rq = [&](DeviceTable &si, int) -> DeviceTable {
                     if (!si.row_count) return MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id);
@@ -730,12 +751,14 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
                     }
                     return sout;
                 };
-                if (ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rq, out_table, 0, &base_in, true)) return true;
+                if (ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rq, out_table, 0, &base_in, true, retry)) return true;
             }
             auto rp = [&](DeviceTable &si, int d) -> DeviceTable { ScopedWssActivePlanGuard wp(state, nullptr); return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d); };
-            if (ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0, &base_in)) return true;
+            return ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0, &base_in, false, retry);
         }
-    }
+        return false;
+    };
+    if (partition(false)) return true;
 
     DeviceTable ks_st; const DeviceTable *ks = &base_in;
     if (base_in.has_filter_bitmask && lm.act_rows < base_in.row_count) {
@@ -748,7 +771,13 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     } else if (base_in.has_filter_bitmask) { base_in.has_filter_bitmask = false; base_in.filter_bitmask.Reset(); }
 
     DeviceBuffer rids; DeviceColumn rcol; uint64_t surv = 0ULL;
-    exec_qualify_topk_core(*ks, lm.act_rows, rids, rcol, surv);
+    try { exec_qualify_topk_core(*ks, lm.act_rows, rids, rcol, surv); }
+    catch (const OutOfMemoryException &) {
+        if (!is_top1 || wexpr.partitions.empty() || wexpr.IsVolatile()) throw;
+        rids.Reset(); rcol = DeviceColumn(); ks_st = DeviceTable(); lm.owned.Reset();
+        if (!partition(true)) throw;
+        return true;
+    }
     if (surv == 0ULL) return empty(false);
     if (lm.used_lazy) rids = lm.MapToBase(state, base_in, rids.As<int32_t>(), surv);
 
