@@ -97,6 +97,15 @@ bool IsCalendarOrWideRangeWindow(const BoundWindowExpression &wexpr, std::string
 bool IsFramedDistinctOrExtendedWindow(const BoundWindowExpression &wexpr, std::string &fail_reason_out);
 unique_ptr<BoundAggregateExpression> BuildFramedWindowAggProto(const BoundWindowExpression &wexpr,
                                                                bool &synthetic_fl_out);
+struct MovingQuantilePlan {
+    int64_t min_rows = 0, max_rows = 0;
+    int64_t trailing_width = -1, peer_start_offset = -1;
+    bool floating = false, keep_current = false;
+};
+struct WindowRadixLayout { int64_t mask, shift; uint32_t bins; };
+WindowRadixLayout WindowPayloadLayout(ClientContext &client, const BoundWindowExpression &window, uint64_t rows);
+MovingQuantilePlan PlanMovingQuantile(const BoundWindowExpression &window, uint64_t rows);
+bool BindAscendingWindowQuantile(BoundAggregateExpression &agg);
 void CollectFramedAggNeededBindings(const BoundAggregateExpression &ba_proto,
                                     std::unordered_set<uint64_t> &needed_out);
 

@@ -26,6 +26,7 @@ struct SortedWindowFrame {
     DeviceColumn s_pid;        // BIGINT dense partition id in sorted order
     DeviceColumn part_lo;      // I32 [0..N)
     DeviceColumn part_hi;      // I32 (0..N]
+    DeviceColumn payload_rows; // rows in the window hash bucket, in window order
     DeviceColumn peer_lo;      // I32
     DeviceColumn peer_hi;      // I32
     DeviceColumn frame_lo;     // I32

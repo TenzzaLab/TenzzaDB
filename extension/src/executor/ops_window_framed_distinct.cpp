@@ -322,6 +322,176 @@ bool ExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTable
     return EvalZeroExpansionCoreWindow(state, work_in, wn, frame, out_orig);
 }
 
+// The skip list appends equal keys and removes the rightmost equal key.
+// The signs of zero therefore form a stack. For a trailing ROWS frame,
+// each zero writes the depth it occupies when it first enters. An ASOF
+// lookup recovers the most recent writer of a depth, even across batches.
+struct MovingZeros {
+    DeviceColumn active, depth, base, writers, positions, through, nan_rows;
+
+    bool keep_current = false;
+
+    // Empty frames leave DuckDB's skip list untouched. Find the last
+    // nonempty frame before each peer boundary, including filtered gaps.
+    static DeviceColumn PreviousFrame(ExecRuntimeState &state, const SortedWindowFrame &frame,
+                                      const DeviceColumn &included) {
+        const uint64_t n = frame.n;
+        auto counts = EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, included));
+        auto present = EvalConstOrCastOp(state, counts, TENZZA_EOP_GREATER_THAN, TENZZA_DTYPE_I64, 0,
+                                         TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true);
+        DeviceBuffer ids(n * sizeof(int32_t), state.device_id);
+        uint64_t kept = 0;
+        CheckPrimStatus(GetPrimitivesApi().select_nonzero(present.data.As<uint8_t>(), nullptr, n,
+                        ids.As<uint32_t>(), &kept, state.device_id), "MovingQuantile:nonempty");
+        state.RecordKernelLaunch(1ULL);
+        if (!kept) return DeviceColumn();
+        auto prefix = ComputePaddedExclusivePrefixSumWin(state, CastColumnOnGpu(state, present, LogicalType::BIGINT));
+        auto end = GatherColumn(prefix, frame.peer_hi.data.As<int32_t>(), n, false, state.device_id);
+        auto ordinal = RunUnaryI32OpWin(state, CastColumnOnGpu(state, end, LogicalType::INTEGER), TENZZA_EOP_SUBTRACT, 1);
+        // A row that writes a zero always has a nonempty current frame.
+        ordinal = RunUnaryI32OpWin(state, ordinal, TENZZA_EOP_GREATEST, 0);
+        return GatherColumn(WrapI32Buf(std::move(ids), kept, state.device_id), ordinal.data.As<int32_t>(),
+                            n, false, state.device_id);
+    }
+
+    // EXCLUDE TIES retains a temporary current item. At the peer boundary
+    // it becomes permanent before the other peers are appended. Removing
+    // an outgoing zero pops that item, preserving the older sign at its depth.
+    void TieWriters(ExecRuntimeState &state, const SortedWindowFrame &frame, const DeviceColumn &included,
+                    const DeviceColumn &sums, const DeviceColumn &prior, const DeviceColumn &offset,
+                    const DeviceColumn &admitted) {
+        auto prev = PreviousFrame(state, frame, included);
+        if (!prev.row_count) return;
+        const uint64_t n = frame.n;
+        auto prev_zero = GatherColumn(active, prev.data.As<int32_t>(), n, false, state.device_id);
+        auto prev_lo = GatherColumn(frame.frame_lo, prev.data.As<int32_t>(), n, false, state.device_id);
+        auto old = GatherColumn(sums, prev_lo.data.As<int32_t>(), n, false, state.device_id);
+        auto peers = GatherColumn(sums, frame.peer_lo.data.As<int32_t>(), n, false, state.device_id);
+        auto same = EvalCmpOp(state, positions, prev, TENZZA_EOP_EQUAL);
+        GpuProg m;
+        const auto limit = m.Bin(TENZZA_EOP_LEAST, m.In(peers), m.In(prior), TENZZA_DTYPE_I32);
+        const auto popped = m.Bin(TENZZA_EOP_GREATER_THAN, limit, m.In(old), TENZZA_DTYPE_BOOL);
+        const auto lost = m.Bin(TENZZA_EOP_AND, popped, m.In(same), TENZZA_DTYPE_BOOL);
+        const auto write = m.Bin(TENZZA_EOP_AND, m.In(admitted), m.Un(TENZZA_EOP_NOT, lost, TENZZA_DTYPE_BOOL),
+                                 TENZZA_DTYPE_BOOL);
+        auto valid = m.Run(state, write, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true);
+
+        GpuProg p;
+        const auto last = p.In(same);
+        const auto extra = p.Bin(TENZZA_EOP_AND, p.In(prev_zero), p.Un(TENZZA_EOP_NOT, last, TENZZA_DTYPE_BOOL),
+                                 TENZZA_DTYPE_BOOL);
+        const auto appended = p.Bin(TENZZA_EOP_ADD, p.In(depth), p.Cast(extra, TENZZA_DTYPE_I32), TENZZA_DTYPE_I32);
+        const auto bottom = p.Bin(TENZZA_EOP_GREATEST, p.In(peers), p.In(prior), TENZZA_DTYPE_I32);
+        const auto carried = p.Bin(TENZZA_EOP_ADD, bottom, p.I32(1), TENZZA_DTYPE_I32);
+        auto levels = p.Run(state, p.Sel(last, carried, appended, TENZZA_DTYPE_I32),
+                            TENZZA_DTYPE_I32, LogicalType::INTEGER, true);
+        writers = Keys(state, valid, levels, offset, -1);
+    }
+
+    void Prepare(ExecRuntimeState &state, const DeviceTable &input, const SortedWindowFrame &frame,
+                 const BoundAggregateExpression &ba, const DeviceColumn &use_skip, const MovingQuantilePlan &moving) {
+        const uint64_t n = frame.n;
+        auto val = EvaluateExprOnGpu(state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
+        auto sorted = GatherColumn(val, frame.perm_i32.data.As<int32_t>(), n, false, state.device_id);
+        EnsureFlatOnGpu(sorted, state.device_id);
+        const bool single = sorted.dtype == TENZZA_DTYPE_F32;
+        auto bits = ShareColumn(sorted);
+        bits.dtype = single ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64;
+        bits.logical_type = single ? LogicalType::INTEGER : LogicalType::BIGINT;
+        const auto dt = static_cast<uint8_t>(bits.dtype);
+        auto included = BuildSortedActiveFlagI64Win(state, input, frame, &sorted, ba.filter.get());
+        GpuProg mask;
+        const auto in_frame = mask.Bin(TENZZA_EOP_EQUAL, mask.In(included), mask.I64(1), TENZZA_DTYPE_BOOL);
+        auto eligible = mask.Run(state, mask.Bin(TENZZA_EOP_AND, in_frame, mask.In(use_skip), TENZZA_DTYPE_BOOL),
+                                 TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true);
+        // The skip list rejects a NaN on insertion. A filtered row or
+        // a row beyond the last frame end is never inserted.
+        GpuProg check;
+        const auto mag = check.Bin(TENZZA_EOP_BIT_AND, check.In(bits),
+                                   check.Const(dt, single ? INT32_MAX : INT64_MAX), dt);
+        const auto bad = check.Bin(TENZZA_EOP_GREATER_THAN, mag,
+                                   check.Const(dt, single ? 0x7f800000 : 0x7ff0000000000000LL), TENZZA_DTYPE_BOOL);
+        auto invalid = check.Run(state, check.Bin(TENZZA_EOP_AND, bad, check.In(eligible), TENZZA_DTYPE_BOOL),
+                                 TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+        if (AnyTrueOnGpu(state, invalid)) nan_rows = std::move(invalid);
+        if (moving.trailing_width < 0) return;
+        auto negzero = EvalConstOrCastOp(state, bits, TENZZA_EOP_EQUAL, dt, single ? INT32_MIN : INT64_MIN,
+                                         TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+        if (!AnyTrueOnGpu(state, negzero)) return;
+        GpuProg p;
+        const auto eq = p.Bin(TENZZA_EOP_EQUAL, p.In(sorted), p.Const(sorted.dtype, 0), TENZZA_DTYPE_BOOL);
+        active = p.Run(state, p.Bin(TENZZA_EOP_AND, p.In(eligible), p.Un(TENZZA_EOP_IS_TRUE, eq, TENZZA_DTYPE_BOOL),
+                                      TENZZA_DTYPE_BOOL), TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true);
+        auto prefix = ComputePaddedExclusivePrefixSumWin(state, CastColumnOnGpu(state, active, LogicalType::BIGINT));
+        auto sums = CastColumnOnGpu(state, prefix, LogicalType::INTEGER);
+        positions = MakeArangeI32(state, n);
+        auto after = RunUnaryI32OpWin(state, positions, TENZZA_EOP_ADD, 1);
+        depth = GatherColumn(sums, after.data.As<int32_t>(), n, false, state.device_id);
+        auto before = GatherColumn(sums, frame.frame_lo.data.As<int32_t>(), n, false, state.device_id);
+        // Adding the partition start keeps depth keys disjoint and within INT32_MAX.
+        base = RunBinaryI32OpWin(state, frame.part_lo, before, TENZZA_EOP_SUBTRACT);
+        // An item s first enters when the trailing end reaches s. Bound
+        // probes to the last included row, also for EXCLUDE CURRENT ROW.
+        auto start = RunUnaryI32OpWin(state, positions, TENZZA_EOP_SUBTRACT, moving.trailing_width);
+        auto admitted = ShareColumn(active);
+        if (moving.peer_start_offset >= 0) {
+            // A group-excluded source s enters at max(peer_hi[s], s + end).
+            // If it has already expired at that point it never writes.
+            auto release = RunUnaryI32OpWin(state, frame.peer_hi, TENZZA_EOP_SUBTRACT, moving.peer_start_offset);
+            start = RunBinaryI32OpWin(state, start, release, TENZZA_EOP_GREATEST);
+            auto fits = EvalCmpOp(state, start, positions, TENZZA_EOP_LESS_THAN_OR_EQUAL);
+            admitted = EvalBinaryOp(state, active, fits, TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+        }
+        start = RunBinaryI32OpWin(state, start, frame.part_lo, TENZZA_EOP_GREATEST);
+        auto prior = GatherColumn(sums, start.data.As<int32_t>(), n, false, state.device_id);
+        auto offset = RunBinaryI32OpWin(state, frame.part_lo, prior, TENZZA_EOP_SUBTRACT);
+        keep_current = moving.keep_current;
+        if (keep_current) TieWriters(state, frame, included, sums, prior, offset, admitted);
+        else writers = Keys(state, admitted, depth, offset, -1);
+        through = RunUnaryI32OpWin(state, frame.span_hi[0], TENZZA_EOP_SUBTRACT, 1);
+    }
+
+    static DeviceColumn Keys(ExecRuntimeState &state, const DeviceColumn &valid, const DeviceColumn &levels,
+                             const DeviceColumn &offset, int32_t missing) {
+        GpuProg p;
+        const auto key = p.Bin(TENZZA_EOP_ADD, p.In(levels), p.In(offset), TENZZA_DTYPE_I32);
+        return p.Run(state, p.Sel(p.In(valid), key, p.I32(missing), TENZZA_DTYPE_I32),
+                     TENZZA_DTYPE_I32, LogicalType::INTEGER, true);
+    }
+
+    DeviceColumn Remap(ExecRuntimeState &state, const DeviceColumn &sources, const DeviceColumn &outputs,
+                       uint64_t first) const {
+        const uint64_t n = sources.row_count;
+        auto rows = RunUnaryI32OpWin(state, outputs, TENZZA_EOP_ADD, static_cast<int64_t>(first));
+        auto end = GatherColumn(through, rows.data.As<int32_t>(), n, false, state.device_id);
+        auto valid = GatherColumn(active, sources.data.As<int32_t>(), n, false, state.device_id);
+        if (keep_current) {
+            auto permanent = EvalCmpOp(state, sources, rows, TENZZA_EOP_NOT_EQUAL);
+            valid = EvalBinaryOp(state, valid, permanent, TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+        }
+        auto levels = GatherColumn(depth, sources.data.As<int32_t>(), n, false, state.device_id);
+        auto offset = GatherColumn(base, rows.data.As<int32_t>(), n, false, state.device_id);
+        auto keys = Keys(state, valid, levels, offset, 0);
+        TenzzaColumnView build[] = {writers.MakeView(), positions.MakeView()}, probe[] = {keys.MakeView(), end.MakeView()};
+        TenzzaTableDesc bd{}, pd{}; bd.num_cols = pd.num_cols = 2u; bd.cols = build; pd.cols = probe;
+        bd.row_count = writers.row_count; pd.row_count = n;
+        TenzzaJoinKeySpec eq{}; eq.cmp_op = TENZZA_JOIN_CMP_EQ;
+        TenzzaAsofJoinPlanDesc ap{}; ap.join_kind = TENZZA_JOIN_LEFT; ap.num_equi_keys = 1u;
+        ap.equi_keys_or_null = &eq; ap.build_asof_col_idx = ap.probe_asof_col_idx = 1u;
+        ap.asof_cmp_op = TENZZA_JOIN_CMP_GE;
+        auto match = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, n, 0ULL, false, state.device_id);
+        DeviceBuffer dp(n * sizeof(int32_t), state.device_id);
+        TenzzaJoinResultDesc jr{}; jr.capacity_pairs = n;
+        jr.d_probe_row_ids_out = dp.As<int32_t>(); jr.d_build_row_ids_out = match.data.As<int32_t>();
+        const auto &api = GetNativeAnalyticalApi();
+        if (!api.HasJoinAsof()) throw NotImplementedException("ASOF required by moving quantile");
+        ThrowOnJoinStatus(api.join_asof_eval(&bd, &pd, &ap, &jr, state.device_id));
+        if (jr.out_match_count != n) throw InternalException("Invalid moving quantile row count");
+        state.RecordKernelLaunch(1ULL);
+        return RunI32SelectWin(state, valid, match, sources);
+    }
+};
+
 DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                            const BoundWindowExpression &wexpr, const SortedWindowFrame &frame) {
     const PrimitivesApiTable &papi = GetPrimitivesApi(); const uint64_t n = frame.n;
@@ -340,6 +510,30 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
 
     const bool zero_on_empty = IsZeroOnEmptyAggregate(*ba_proto);
     if (total_pairs == 0ULL) { state.RecordVariant("window.native_gpu", "native_window"); return MakeEmptyAggDefaultColumnOnGpu(state, *ba_proto, n); }
+
+    const auto moving = PlanMovingQuantile(wexpr, n);
+    DeviceColumn use_skip, use_tree;
+    MovingZeros zeros;
+    unique_ptr<BoundAggregateExpression> tree_proto;
+    if (moving.max_rows) {
+        auto sizes = frame.payload_rows.row_count ? ShareColumn(frame.payload_rows)
+                                                  : RunBinaryI32OpWin(state, frame.part_hi, frame.part_lo, TENZZA_EOP_SUBTRACT);
+        GpuProg p;
+        const auto m = p.In(sizes);
+        const auto lower = p.Bin(TENZZA_EOP_GREATER_THAN_OR_EQUAL, m, p.I32(moving.min_rows), TENZZA_DTYPE_BOOL);
+        const auto upper = p.Bin(TENZZA_EOP_LESS_THAN_OR_EQUAL, m, p.I32(moving.max_rows), TENZZA_DTYPE_BOOL);
+        use_skip = p.Run(state, p.Bin(TENZZA_EOP_AND, lower, upper, TENZZA_DTYPE_BOOL),
+                          TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true);
+        if (AnyTrueOnGpu(state, use_skip)) {
+            if (moving.floating) zeros.Prepare(state, input, frame, *ba_proto, use_skip, moving);
+            unique_ptr<BoundAggregateExpression> asc(static_cast<BoundAggregateExpression *>(ba_proto->Copy().release()));
+            if (BindAscendingWindowQuantile(*asc)) {
+                auto tree = EvalUnaryOp(state, use_skip, TENZZA_EOP_NOT, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+                if (AnyTrueOnGpu(state, tree)) { tree_proto = std::move(ba_proto); use_tree = std::move(tree); }
+                ba_proto = std::move(asc);
+            }
+        }
+    }
 
     const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const uint64_t pair_budget =
@@ -401,6 +595,10 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
             DeviceTable ptbl = (stbls.size() == 1u) ? std::move(stbls[0]) : ConcatDeviceTablesOnGpu(state, stbls, pair_types, pair_binds);
             DeviceColumn os32 = std::move(ptbl.columns[0]), es32 = std::move(ptbl.columns[1]);
             EnsureFlatOnGpu(os32, state.device_id); EnsureFlatOnGpu(es32, state.device_id);
+            if (zeros.nan_rows.row_count && AnyTrueOnGpu(state, GatherColumn(
+                    zeros.nan_rows, es32.data.As<int32_t>(), b_pairs, false, state.device_id)))
+                throw Exception(ExceptionType::EXECUTOR, "Moving quantile cannot insert a NaN into the skip list");
+            if (zeros.writers.row_count) es32 = zeros.Remap(state, es32, os32, b_lo);
             DeviceColumn eorig = GatherColumn(frame.perm_i32, es32.data.As<int32_t>(), b_pairs, false, state.device_id); EnsureFlatOnGpu(eorig, state.device_id);
             DeviceTable exp_in; exp_in.row_count = b_pairs; exp_in.device_id = state.device_id;
             for (size_t c = 0u; c < input.columns.size(); ++c) {
@@ -429,18 +627,36 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
                     ba->children[0] = make_uniq<BoundColumnRefExpression>(clt, ColumnBinding(stbl, 2));
                 }
             }
-            ExecNode agg_node;
-            BuildWindowGroupedAggExecNode(std::move(ba), wexpr.return_type, stbl, b_rows, false,
-                                          "Unsupported framed window aggregate: ", agg_node, &wexpr);
-            DeviceTable agg_out;
-            if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &exp_in)) {
-                if (NodeHasM4GeneralAggregates(agg_node)) agg_out = ExecuteM4GeneralAggregateNode(state, agg_node, &exp_in);
-                else if (!ExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &exp_in))
-                    throw NotImplementedException("GPU framed window grouped execution failed");
+            auto reduce = [&](unique_ptr<BoundAggregateExpression> expr, DeviceTable &expanded) -> DeviceColumn {
+                ExecNode agg_node;
+                BuildWindowGroupedAggExecNode(std::move(expr), wexpr.return_type, stbl, b_rows, false,
+                                              "Unsupported framed window aggregate: ", agg_node, &wexpr);
+                DeviceTable agg_out;
+                if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &expanded)) {
+                    if (NodeHasM4GeneralAggregates(agg_node)) agg_out = ExecuteM4GeneralAggregateNode(state, agg_node, &expanded);
+                    else if (!ExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &expanded))
+                        throw NotImplementedException("GPU framed window grouped execution failed");
+                }
+                EnsureHostTableUploadedToGpu(state, agg_out);
+                if (agg_out.columns.size() < 2u) throw InternalException("Framed window grouped aggregate returned invalid schema");
+                return AlignColumnByDenseGroupIdOnGpu(state, agg_out.columns[0], agg_out.columns[1], b_rows, wexpr.return_type, zero_on_empty);
+            };
+            if (!tree_proto) batch_aligned = reduce(std::move(ba), exp_in);
+            else {
+                // Small partitions can fail the FrameStats bound even
+                // when the rest of this input uses the ascending skip list.
+                auto other = ShareTable(exp_in);
+                auto tree = unique_ptr<BoundAggregateExpression>(static_cast<BoundAggregateExpression *>(tree_proto->Copy().release()));
+                std::vector<DeviceTable> both(2);
+                for (auto &t : both) { t.row_count = b_rows; t.device_id = state.device_id; t.bindings = out_one_bind; }
+                both[0].columns.push_back(reduce(std::move(ba), exp_in));
+                both[1].columns.push_back(reduce(std::move(tree), other));
+                auto all = ConcatDeviceTablesOnGpu(state, both, out_one_type, out_one_bind);
+                auto mask = is_full ? ShareColumn(use_tree) : GatherColumn(use_tree, b_rids.As<int32_t>(), b_rows, false, state.device_id);
+                auto second = RunUnaryI32OpWin(state, local_ar, TENZZA_EOP_ADD, b_rows);
+                auto ids = RunI32SelectWin(state, mask, second, local_ar);
+                batch_aligned = GatherColumn(all.columns[0], ids.data.As<int32_t>(), b_rows, false, state.device_id);
             }
-            EnsureHostTableUploadedToGpu(state, agg_out);
-            if (agg_out.columns.size() < 2u) throw InternalException("Framed window grouped aggregate returned invalid schema");
-            batch_aligned = AlignColumnByDenseGroupIdOnGpu(state, agg_out.columns[0], agg_out.columns[1], b_rows, wexpr.return_type, zero_on_empty);
         }
         if (batches.size() == 1u) single_batch = std::move(batch_aligned);
         else { DeviceTable bt; bt.row_count = b_rows; bt.device_id = state.device_id; bt.bindings = out_one_bind; bt.columns.push_back(std::move(batch_aligned)); batch_tables.push_back(std::move(bt)); }

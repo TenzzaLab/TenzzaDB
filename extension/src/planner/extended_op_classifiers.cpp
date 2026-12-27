@@ -42,6 +42,8 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/common/sort/partition_state.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -897,6 +899,109 @@ unique_ptr<BoundAggregateExpression> BuildFramedWindowAggProto(const BoundWindow
         ba->return_type = wexpr.return_type; return ba;
     }
     throw NotImplementedException("Unsupported window function for GPU frame expansion");
+}
+
+// Ask DuckDB's partitioner for its radix layout at the observed cardinality.
+// This metadata-only state has a hash column and never sinks any rows.
+WindowRadixLayout WindowPayloadLayout(ClientContext &client, const BoundWindowExpression &window, uint64_t rows) {
+    PartitionGlobalSinkState layout(client, window.partitions, {}, {}, window.partitions_stats, rows);
+    const auto bits = layout.grouping_data->GetRadixBits();
+    return {static_cast<int64_t>(RadixPartitioning::Mask(bits)), static_cast<int64_t>(RadixPartitioning::Shift(bits)),
+            static_cast<uint32_t>(RadixPartitioning::NumberOfPartitions(bits))};
+}
+
+// DuckDB 1.3 WindowAggregateExecutor::Finalize / QuantileOperation::WindowInit.
+// Only a PRECEDING start and CURRENT ROW or PRECEDING end can have a
+// positive guaranteed overlap. Unknown bounds retain [-count, count].
+MovingQuantilePlan PlanMovingQuantile(const BoundWindowExpression &w, uint64_t rows) {
+    MovingQuantilePlan plan;
+    if (!w.aggregate || !w.aggregate->window || w.distinct || w.children.empty() || !w.children[0] ||
+        (!w.arg_orders.empty() && w.aggregate->order_dependent != AggregateOrderDependent::NOT_ORDER_DEPENDENT) ||
+        w.start != WindowBoundary::EXPR_PRECEDING_ROWS ||
+        (w.end != WindowBoundary::CURRENT_ROW_ROWS && w.end != WindowBoundary::EXPR_PRECEDING_ROWS)) return plan;
+    const auto name = CanonicalizeDuckDbFuncName(w.aggregate->name);
+    if (name != "quantile" && name != "quantile_disc" && name != "quantile_cont" && name != "median") return plan;
+    struct Bounds { int64_t lo, hi; };
+    auto preceding = [&](size_t slot, const Expression *expr, Bounds &out) {
+        const auto base = slot < w.expr_stats.size() ? w.expr_stats[slot].get() : nullptr;
+        if (base && base->GetStatsType() == StatisticsType::NUMERIC_STATS && NumericStats::HasMinMax(*base)) {
+            out.lo = NumericStats::GetMin<int64_t>(*base);
+            out.hi = NumericStats::GetMax<int64_t>(*base);
+            return out.lo >= 0 && out.hi >= out.lo;
+        }
+        // A copied plan may keep the constant and omit its statistics.
+        std::string reason;
+        if (!expr || !TryExtractNonNegativeInt64OffsetM4(*expr, out.lo, reason)) return false;
+        out.hi = out.lo;
+        return true;
+    };
+    Bounds start{}, end{};
+    const bool current = w.end == WindowBoundary::CURRENT_ROW_ROWS;
+    if (!preceding(0, w.start_expr.get(), start) ||
+        (!current && !preceding(1, w.end_expr.get(), end))) return plan;
+    const int64_t count = static_cast<int64_t>(rows);
+    const int64_t cutoff = std::max(start.lo, end.hi);
+    if (cutoff >= count) return plan;
+    auto delta = [](int64_t n, const Bounds &b) {
+        Bounds d{-n, n};
+        if (d.lo < b.hi && b.hi < d.hi) d.lo = -b.hi;
+        if (d.lo < b.lo && b.lo < d.hi) d.hi = 1 - b.lo;
+        return d;
+    };
+    auto use_skip = [&](int64_t n) {
+        const Bounds left = delta(n, start), right = current ? Bounds{0, 0} : delta(n, end);
+        const double overlap = static_cast<double>(right.lo - left.hi);
+        const double cover = static_cast<double>(right.hi - left.lo);
+        return overlap > 0 && cover > 0 && overlap / cover > 0.75;
+    };
+    // Until both inner bounds fit there is no guaranteed overlap. After
+    // that the overlap is fixed and the cover can only grow.
+    int64_t lo = cutoff + 1, hi = count;
+    if (!use_skip(lo)) return plan;
+    plan.min_rows = lo;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (use_skip(mid)) lo = mid;
+        else hi = mid - 1;
+    }
+    plan.max_rows = lo;
+    const auto type = w.children[0]->return_type.id();
+    plan.floating = (type == LogicalTypeId::FLOAT || type == LogicalTypeId::DOUBLE) &&
+        !w.children[0]->IsVolatile() && (!w.filter_expr || !w.filter_expr->IsVolatile());
+    if (start.lo == start.hi && end.lo == end.hi) {
+        const int64_t effective_end = current && w.exclude_clause == WindowExcludeMode::CURRENT_ROW ? 1 : end.lo;
+        plan.trailing_width = start.lo - effective_end;
+        if (w.exclude_clause == WindowExcludeMode::GROUP || w.exclude_clause == WindowExcludeMode::TIES)
+            plan.peer_start_offset = start.lo;
+        plan.keep_current = current && w.exclude_clause == WindowExcludeMode::TIES;
+    }
+    return plan;
+}
+
+// All list/scalar paths re-read DuckDB's bound fractions. Change only the
+// direction in our private copy, retaining exact decimals and list order.
+bool BindAscendingWindowQuantile(BoundAggregateExpression &agg) {
+    if (!agg.bind_info || !agg.function.serialize || !agg.function.deserialize) return false;
+    MemoryStream src;
+    { BinarySerializer s(src); s.Begin(); agg.function.serialize(s, agg.bind_info, agg.function); s.End(); }
+    src.Rewind();
+    vector<Value> fractions; vector<idx_t> order; bool descending = false;
+    BinaryDeserializer d(src); d.Begin();
+    d.ReadProperty(100, "quantiles", fractions);
+    d.ReadProperty(101, "order", order);
+    d.ReadProperty(102, "desc", descending);
+    d.End();
+    if (!descending) return false;
+    MemoryStream dst;
+    { BinarySerializer s(dst); s.Begin();
+      s.WriteProperty(100, "quantiles", fractions); s.WriteProperty(101, "order", order);
+      s.WriteProperty(102, "desc", false); s.End(); }
+    dst.Rewind();
+    BinaryDeserializer ascending(dst); ascending.Begin();
+    auto fn = agg.function;
+    agg.bind_info = fn.deserialize(ascending, fn);
+    ascending.End();
+    return true;
 }
 
 void CollectFramedAggNeededBindings(const BoundAggregateExpression &ba_proto, std::unordered_set<uint64_t> &needed_out) {

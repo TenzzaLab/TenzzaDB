@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Tuple hash continuation changes are licensed under LicenseRef-MITNAR-1.0.
 // The Unicode replacement, escape, assertion and accent normalization changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Text, Grapheme, Hash, Encode, Path, Glob, Regex-Unicode,
 // and Similarity Operators (TenzzaStringDynamicMode 19..36, 41..62, 64, 66..76).
@@ -7,6 +8,7 @@
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
 #include "common/hash_and_keys/hash_primitives.hpp"
+#include "common/hash_and_keys/hash_chain.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "common/text_and_format/regex_escape.hpp"
 #include "common/text_and_format/regex_fragment.hpp"
@@ -1303,7 +1305,7 @@ int32_t runVarcharOp(uint64_t rows, TenzzaColumnView *dstOut, MeasureFn &&measur
 int32_t evalHashMulti(const TenzzaColumnView *inputs, uint32_t opIn, const char *tags,
                       uint32_t tagLen, const uint64_t *fb, uint64_t fr, TenzzaColumnView *dstOut) {
     resetOut(dstOut, TENZZA_DTYPE_U64);
-    if (opIn == 0u || opIn > 32u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    if (opIn == 0u || opIn > chash::kTupleHashInputs) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     if (tags && tagLen < opIn) return TENZZA_STRING_ERR_INVALID_ARG;
     bool anyPending = fb && ::m8::isPtrPending(fb);
     std::vector<uint8_t> tagVec(opIn); std::vector<StrReader> strR(opIn); std::vector<FlatReader> flatR(opIn);
@@ -1312,6 +1314,8 @@ int32_t evalHashMulti(const TenzzaColumnView *inputs, uint32_t opIn, const char 
         tagVec[i] = tags ? uint8_t(tags[i]) : (inputs[i].dtype == TENZZA_DTYPE_VARCHAR ? 1u : 0u);
         if (inputs[i].row_count == 0ull) anyZero = true;
         rows = std::max(rows, inputs[i].row_count);
+        if (tagVec[i] == chash::kTupleHashPrefix && (i || inputs[i].dtype != TENZZA_DTYPE_U64))
+            return TENZZA_STRING_ERR_INVALID_ARG;
         if (tagVec[i] == 4u) continue;
         if (tagVec[i] == 1u) { if (!strR[i].init(inputs[i], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG; }
         else if (!flatR[i].init(inputs[i], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
@@ -1336,6 +1340,7 @@ int32_t evalHashMulti(const TenzzaColumnView *inputs, uint32_t opIn, const char 
         uint64_t idx = 0ull;
         if (!flatR[k].resolveRow(r, idx)) return chash::kDuckDbNullHash;
         const void *dp = flatR[k].view.d_data;
+        if (tg == chash::kTupleHashPrefix) return static_cast<const uint64_t *>(dp)[idx];
         if (tg == 5u) return chash::MurmurHash64(uint64_t(uint32_t(int16_t(static_cast<const int64_t *>(dp)[idx]))));
         if (tg == 6u) return chash::MurmurHash64(uint64_t(uint32_t(int32_t(static_cast<const int64_t *>(dp)[idx]))));
         if (tg == 2u) { const TenzzaI128 v = static_cast<const TenzzaI128 *>(dp)[idx]; return chash::MurmurHash64(v.lo) ^ chash::MurmurHash64(uint64_t(v.hi) ^ (1ull << 63u)); }

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+// Tuple hash continuation changes are licensed under LicenseRef-MITNAR-1.0.
 // General Multi-Arg HASH (ALL types matching DuckDB 1.3.0), SHA256, MD5_NUMBER,
 // HEX/TO_HEX, UNHEX/FROM_HEX, BASE64/FROM_BASE64, BIN/TO_BINARY, URL_ENCODE/DECODE,
 // and DECODE (UTF-8 validation) GPU kernels (CUDA & AMD ROCm HIP portable).
 #pragma once
 
 #include "common/hash_and_keys/hash_primitives.hpp"
+#include "common/hash_and_keys/hash_chain.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "string/string_extended_ops_common.hpp"
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
@@ -15,7 +17,7 @@ namespace tenzza::string::ext {
 namespace r7_hash_enc {
 
 constexpr uint64_t kNullHashConst = tenzza::common::hash::kDuckDbNullHash;
-constexpr uint32_t kHashMaxArgs = 32u;
+constexpr uint32_t kHashMaxArgs = tenzza::common::hash::kTupleHashInputs;
 
 // Tag byte per argument in h_sep_or_null for TENZZA_STR_DYN_HASH_MULTI:
 //   0 = native scalar (I8..U64, BOOL, F32, F64, I128 HUGEINT/UUID)
@@ -72,6 +74,7 @@ __device__ __forceinline__ uint64_t HashOneArgDev(const HashArgDev &arg, uint64_
     }
     const uint64_t r = (arg.row_count == 1ULL) ? 0ULL : row;
     if (!tenzza::runtime::prim::BitmaskRowValid(arg.d_valid_bits, r)) return kNullHashConst;
+    if (arg.tag == tenzza::common::hash::kTupleHashPrefix) return static_cast<const uint64_t *>(arg.d_data)[r];
     if (arg.tag == 5u) {
         const int16_t v = static_cast<int16_t>(static_cast<const int64_t *>(arg.d_data)[r]);
         return tenzza::common::hash::MurmurHash64(static_cast<uint64_t>(static_cast<uint32_t>(v)));
@@ -1190,6 +1193,8 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
             const uint8_t tag = (h_sep_or_null != nullptr)
                                     ? static_cast<uint8_t>(h_sep_or_null[i])
                                     : ((inputs[i].dtype == TENZZA_DTYPE_VARCHAR) ? 1u : 0u);
+            if (tag == tenzza::common::hash::kTupleHashPrefix && (i || inputs[i].dtype != TENZZA_DTYPE_U64))
+                return TENZZA_STRING_ERR_INVALID_ARG;
             h_args[i].tag = tag;
             h_args[i].dtype = static_cast<uint8_t>(inputs[i].dtype);
             h_args[i].row_count = inputs[i].row_count;

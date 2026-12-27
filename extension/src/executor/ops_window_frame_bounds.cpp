@@ -6,6 +6,7 @@
 // Strict -std=c++11.
 
 #include "executor/ops_window_frame_bounds.hpp"
+#include "../../../engine/common/hash_and_keys/hash_chain.hpp"
 
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -13,6 +14,8 @@
 #include "executor/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/gpu_micro_ops.hpp"
+#include "executor/expr_eval_dyn_dispatch.hpp"
+#include "tenzza_string_api.h"
 #include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_m4_general.hpp"
@@ -212,6 +215,62 @@ DeviceColumn ComputeWindowPermutation(ExecRuntimeState &state, const DeviceTable
     return permutation;
 }
 
+// DuckDB StructLoopHash folds fields into the same running hash as
+// top-level partition keys, in field order, including nested structs.
+static void AppendWindowHashFields(const DeviceColumn &col, std::vector<char> &tags,
+                                   std::vector<const DeviceColumn *> &values) {
+    if (col.logical_type.id() == LogicalTypeId::STRUCT && !col.nested_children.empty()) {
+        for (const auto &field : col.nested_children) AppendWindowHashFields(field, tags, values);
+        return;
+    }
+    uint8_t tag = 0;
+    if (!ResolveHashArgTag(col.logical_type, tag))
+        throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported window partition hash type: " + col.logical_type.ToString());
+    tags.push_back(static_cast<char>(tag));
+    values.push_back(&col);
+}
+
+// WindowHashGroup passes the radix bucket cardinality to every partition
+// in that bucket. Use the original partition expressions, before dense IDs.
+static DeviceColumn WindowPayloadRows(ExecRuntimeState &state, const DeviceTable &input,
+                                      const BoundWindowExpression &w, const DeviceColumn &perm,
+                                      const std::vector<DeviceColumn> &partitions) {
+    std::vector<char> tags;
+    std::vector<const DeviceColumn *> values;
+    for (const auto &col : partitions) AppendWindowHashFields(col, tags, values);
+    // Continue wide tuples from the previous accumulator. A pair of
+    // independently hashed tuples would have a different association.
+    DeviceColumn hash;
+    for (size_t first = 0; first < values.size();) {
+        const size_t count = std::min<size_t>(values.size() - first,
+            ::tenzza::common::hash::kTupleHashInputs - (first ? 1u : 0u));
+        std::vector<const DeviceColumn *> cols(values.begin() + first, values.begin() + first + count);
+        std::vector<char> codes(tags.begin() + first, tags.begin() + first + count);
+        if (first) {
+            cols.insert(cols.begin(), &hash);
+            codes.insert(codes.begin(), static_cast<char>(::tenzza::common::hash::kTupleHashPrefix));
+        }
+        DeviceColumn next;
+        if (!dyn_dispatch::ExecDynOpOnGpu(state, input, TENZZA_STR_DYN_HASH_MULTI, cols, codes.data(),
+                static_cast<uint32_t>(codes.size()), LogicalType::UBIGINT, TENZZA_DTYPE_U64, "expr.hash_multi", next))
+            throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported window partition hash");
+        hash = std::move(next);
+        first += count;
+    }
+    const auto layout = WindowPayloadLayout(state.exec_ctx.client, w, input.row_count);
+    GpuProg p;
+    const auto masked = p.Bin(TENZZA_EOP_BIT_AND, p.In(hash), p.Const(TENZZA_DTYPE_U64, layout.mask), TENZZA_DTYPE_U64);
+    const auto bin = p.Bin(TENZZA_EOP_BIT_SHR, masked, p.Const(TENZZA_DTYPE_U64, layout.shift), TENZZA_DTYPE_U64);
+    auto ids = p.Run(state, p.Cast(bin, TENZZA_DTYPE_I32), TENZZA_DTYPE_I32, LogicalType::INTEGER, true);
+    auto counts = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, layout.bins, 0, false, state.device_id);
+    auto dst = counts.MakeMutableView();
+    CheckPrimStatus(GetPrimitivesApi().histogram_scatter(ids.data.As<uint32_t>(), nullptr, input.row_count,
+                    layout.bins, &dst, state.device_id), "WindowFrame:payload_sizes");
+    state.RecordKernelLaunch(1ULL);
+    auto sorted = GatherColumn(ids, perm.data.As<int32_t>(), input.row_count, false, state.device_id);
+    return GatherColumn(counts, sorted.data.As<int32_t>(), input.row_count, false, state.device_id);
+}
+
 void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &input,
                                     const BoundWindowExpression &wexpr, SortedWindowFrame &out_frame) {
     const PrimitivesApiTable &papi = GetPrimitivesApi();
@@ -232,6 +291,8 @@ void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &
 
     std::vector<DeviceColumn> orig_ords, sort_ords;
     out_frame.perm_i32 = ComputeWindowPermutation(state, input, wexpr, dense_pid, orig_ords, sort_ords);
+    if (!part_cols.empty() && PlanMovingQuantile(wexpr, n).max_rows)
+        out_frame.payload_rows = WindowPayloadRows(state, input, wexpr, out_frame.perm_i32, part_cols);
 
     DeviceColumn arange_i32 = MakeArangeI32(state, n);
     DeviceColumn sk_u32 = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, n, 0ULL, false, state.device_id);
