@@ -11,6 +11,8 @@ from tenzza._probe import detect_gpu_device
 def _cases():
     wide = ", ".join([f"i % {d} DESC" for d in range(2, 19)] + ["i"])
     return [
+        "SELECT min(x,3 ORDER BY i), max(x,3 ORDER BY i), min(x::FLOAT,5 ORDER BY i DESC) FROM signs",
+        "SELECT i%2, min(x,3 ORDER BY i), max(x,4 ORDER BY i DESC) FROM signs GROUP BY i%2 ORDER BY i%2",
         "SELECT arg_min(i,0,3 ORDER BY i), arg_max(i,0,5 ORDER BY i DESC) FROM items",
         "SELECT arg_min(i,score,6 ORDER BY i), arg_max(i,score,6 ORDER BY i) FROM items",
         "SELECT g, arg_min(v,s,3 ORDER BY t NULLS FIRST,i), "
@@ -37,6 +39,12 @@ def _invalid_lengths():
 
 
 def _setup(cpu):
+    cpu.execute("PRAGMA force_compression=uncompressed")
+    cpu.execute("CREATE TABLE signs(i INTEGER, x DOUBLE)")
+    cpu.executemany("INSERT INTO signs VALUES (?, ?)", [(i, 0.0 if i % 3 else -0.0) for i in range(10)] + [(10, 1.0)])
+    cpu.execute("CHECKPOINT")
+    cpu.execute("RESET force_compression")
+    assert cpu.execute("SELECT count(*) FILTER(WHERE signbit(x)) FROM signs").fetchone() == (4,)
     cpu.execute("""CREATE TABLE items AS
         SELECT i, i % 401 AS g, (i*5)%9 AS score FROM range(10000) r(i)""")
     cpu.execute("""CREATE TABLE samples AS SELECT * FROM (VALUES
@@ -70,7 +78,7 @@ def test_ordered_arg_topk(tmp_path, monkeypatch, disabled):
     with tenzza.connect(db, device=device, mode="gpu", require_native=True, read_only=True, cpu_threads=2) as gpu:
         gpu.execute(f"SET tenzza_disable_specializations={disabled}")
         for sql, rows in zip(queries, expected):
-            assert gpu.execute(sql).fetchall() == rows, sql
+            assert repr(gpu.execute(sql).fetchall()) == repr(rows), sql
             status = tenzza.status(gpu)
             assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
         for sql, message in _invalid_lengths():

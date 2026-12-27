@@ -175,8 +175,11 @@ DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &inp
     scols.push_back(PrepareRankValue(state, key_col)); sflags.push_back(EncodeSortFlags(is_max, false));
     for (size_t o = 0u; o < extra_ords.size(); ++o) { scols.push_back(PrepareSortColRel(state, extra_ords[o])); sflags.push_back(extra_flags[o]); }
     DeviceBuffer d_perm; uint64_t sn = 0ULL;
-    const bool ordered_arg = !is_minmax && !extra_ords.empty();
-    if (ordered_arg) OrderedArgTopK(state, scols, sflags, is_ungrouped, k_val, cur_rows, d_perm, sn);
+    // Equal floating values can carry different sign bits. Unary top-k
+    // uses the same heap tie order as arg_min/arg_max in DuckDB.
+    const bool use_heap = !extra_ords.empty() &&
+        (!is_minmax || key_col.dtype == TENZZA_DTYPE_F32 || key_col.dtype == TENZZA_DTYPE_F64);
+    if (use_heap) OrderedArgTopK(state, scols, sflags, is_ungrouped, k_val, cur_rows, d_perm, sn);
     else SortRelColsToPerm(state, scols, sflags, cur_rows, d_perm, sn);
 
     DeviceColumn s_val = GatherColumn(val_col, d_perm.As<int32_t>(), sn, false, state.device_id);
@@ -196,7 +199,7 @@ DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &inp
         state.RecordKernelLaunch(1ULL);
         DeviceColumn ar = MakeArangeI32(state, sn);
         rank_i32 = EvalBinaryOp(state, ar, grp_start, TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I32, LogicalType::INTEGER);
-        if (!ordered_arg) {
+        if (!use_heap) {
             DeviceColumn keep_mask = EvalConstOrCastOp(state, rank_i32, TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_I32, k_val, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
             std::vector<DeviceColumn *> kcols{&s_gid, &s_val, &rank_i32}; uint64_t kept = sn;
             CompactByMask(state, keep_mask, kcols, kept);
