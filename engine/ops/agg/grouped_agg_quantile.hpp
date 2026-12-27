@@ -238,17 +238,9 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
     if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
         const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
         const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-        double res = d_lo;
-        if (d_lo == 0.0 && d_hi == 0.0) {
-            // DuckDB 1.3.0 CastInterpolation::Interpolate:
-            // DOUBLE uses lo*(1-d)+hi*d (preserves -0.0 iff both -0.0);
-            // FLOAT uses lo + (hi-lo)*d (-0.0 + +0.0 = +0.0f).
-            res = (dst_dtype == TENZZA_DTYPE_F64)
-                      ? (d_lo * (1.0 - frac) + d_hi * frac)
-                      : (d_lo + frac * (d_hi - d_lo));
-        } else if (d_lo != d_hi) {
-            res = d_lo + frac * (d_hi - d_lo);
-        }
+        // Interpolate in the bound result type even for integer inputs.
+        const double res = tenzza::common::quantile::InterpolateFloating(
+            d_lo, d_hi, frac, dst_dtype == TENZZA_DTYPE_F32);
         WriteF64Dst(dst, dst_dtype, idx, res);
         return;
     }

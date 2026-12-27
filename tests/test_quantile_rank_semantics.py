@@ -134,3 +134,28 @@ def test_quantile_rank_semantics(tmp_path: Path, monkeypatch, disabled: bool):
             assert "host_scalar_rows=" not in (status["support_message"] or ""), status
         with pytest.raises(duckdb.OutOfRangeException):
             gpu.execute(overflow).fetchall()
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_integer_quantiles_interpolate_as_double(tmp_path, monkeypatch, disabled):
+    device = os.getenv("TENZZA_TEST_DEVICE") or detect_gpu_device()
+    if not device or device == "cpu":
+        pytest.skip("GPU required")
+    db = str(tmp_path / "interpolation.db")
+    queries = [
+        "SELECT id, quantile_cont(x, 0.07) OVER (PARTITION BY grp ORDER BY id "
+        "ROWS BETWEEN 49 PRECEDING AND 50 FOLLOWING) FROM items ORDER BY id",
+        "SELECT grp, quantile_cont(x, 0.07), quantile_cont(x, -0.14) FROM items GROUP BY grp ORDER BY grp",
+        "SELECT quantile_cont(x, 0.07), quantile_cont(x,[0.07,0.14]) FROM items",
+    ]
+    with duckdb.connect(db, config={"threads": 2}) as cpu:
+        cpu.execute("""CREATE TABLE items AS SELECT i id, i % 5 grp,
+            CASE WHEN i % 13 <> 1 THEN (i%37-18)::INTEGER END x FROM range(1777)t(i)""")
+        expected = [_exact(cpu.execute(q).fetchall()) for q in queries]
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disabled)))
+    with tenzza.connect(db, mode="gpu", device=device, read_only=True, require_native=True, cpu_threads=2) as gpu:
+        gpu.execute(f"SET tenzza_disable_specializations={int(disabled)}")
+        for q, rows in zip(queries, expected):
+            assert _exact(gpu.execute(q).fetchall()) == rows, q
+            status = tenzza.status(gpu)
+            assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
