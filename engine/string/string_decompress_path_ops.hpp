@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Accent normalization changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // GPU __internal_decompress_string, PARSE_{DIRNAME,DIRPATH,FILENAME}, STRIP_ACCENTS,
 // and STRPTIME / TRY_STRPTIME (CUDA & AMD ROCm HIP portable).
@@ -9,7 +10,7 @@
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
 #include "string/string_dict_transforms.hpp"
 #undef TENZZA_DICT_TRANSFORMS_CORE_ONLY
-#include "string/unicode_strip_accents_lut.hpp"
+#include "common/text_and_format/strip_accents_writer.hpp"
 #include "runtime/duckdb_semantics.hpp"
 
 namespace tenzza::string::ext {
@@ -244,43 +245,8 @@ __global__ void ParsePathMeasureKernel(ExtStrInputDev src, uint32_t submode,
 // 3. STRIP_ACCENTS (ASCII fast path + full-Unicode LUT)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ uint32_t Utf8CpByteLenDev(uint32_t cp) {
-    if (cp < 0x80u) return 1u;
-    if (cp < 0x800u) return 2u;
-    if (cp < 0x10000u) return 3u;
-    return 4u;
-}
-
-__device__ __forceinline__ uint32_t WriteUtf8CpDev(uint32_t cp, uint8_t *dst) {
-    if (cp < 0x80u) {
-        dst[0] = static_cast<uint8_t>(cp);
-        return 1u;
-    }
-    if (cp < 0x800u) {
-        dst[0] = static_cast<uint8_t>(0xC0u | (cp >> 6u));
-        dst[1] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-        return 2u;
-    }
-    if (cp < 0x10000u) {
-        dst[0] = static_cast<uint8_t>(0xE0u | (cp >> 12u));
-        dst[1] = static_cast<uint8_t>(0x80u | ((cp >> 6u) & 0x3Fu));
-        dst[2] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-        return 3u;
-    }
-    dst[0] = static_cast<uint8_t>(0xF0u | (cp >> 18u));
-    dst[1] = static_cast<uint8_t>(0x80u | ((cp >> 12u) & 0x3Fu));
-    dst[2] = static_cast<uint8_t>(0x80u | ((cp >> 6u) & 0x3Fu));
-    dst[3] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-    return 4u;
-}
-
-__device__ __forceinline__ bool CanStartHangulComposeDev(uint32_t cp) {
-    return (cp >= 0x1100u && cp <= 0x1112u) ||
-           (cp >= 0xAC00u && cp <= 0xD7A3u && ((cp - 0xAC00u) % 28u) == 0u);
-}
-
 __device__ __forceinline__ uint32_t StripAccentsSpanDev(const ExtStrRowRawOrFsst &sp,
-                                                        uint8_t *dst_or_null) {
+                                                        uint8_t *dst_or_null, uint32_t capacity = UINT32_MAX) {
     if (!sp.is_fsst) {
         bool all_ascii = true;
         for (uint32_t i = 0u; i < sp.len; ++i) {
@@ -291,71 +257,24 @@ __device__ __forceinline__ uint32_t StripAccentsSpanDev(const ExtStrRowRawOrFsst
             return sp.len;
         }
     }
-    uint32_t out = 0u;
-    bool has_pend = false;
-    uint32_t pend_cp = 0u;
-    auto emit_cp = [&](uint32_t cp) {
-        if (dst_or_null) out += WriteUtf8CpDev(cp, dst_or_null + out);
-        else out += Utf8CpByteLenDev(cp);
-    };
-    auto flush_pend = [&]() {
-        if (has_pend) {
-            emit_cp(pend_cp);
-            has_pend = false;
-        }
-    };
-    auto feed_cp = [&](uint32_t cp) {
-        bool dummy = false;
-        const uint32_t mapped = tenzza::string::strip_accents::StripAccentCpDev(cp, dummy);
-        if (mapped == 0u) return;
-        if (has_pend) {
-            if (pend_cp >= 0x1100u && pend_cp <= 0x1112u && mapped >= 0x1161u &&
-                mapped <= 0x1175u) {
-                pend_cp = 0xAC00u + ((pend_cp - 0x1100u) * 21u + (mapped - 0x1161u)) * 28u;
-                return;
-            }
-            if (pend_cp >= 0xAC00u && pend_cp <= 0xD7A3u && ((pend_cp - 0xAC00u) % 28u) == 0u &&
-                mapped >= 0x11A8u && mapped <= 0x11C2u) {
-                emit_cp(pend_cp + (mapped - 0x11A7u));
-                has_pend = false;
-                return;
-            }
-            emit_cp(pend_cp);
-            if (CanStartHangulComposeDev(mapped)) {
-                pend_cp = mapped;
-            } else {
-                emit_cp(mapped);
-                has_pend = false;
-            }
-        } else if (CanStartHangulComposeDev(mapped)) {
-            pend_cp = mapped;
-            has_pend = true;
-        } else {
-            emit_cp(mapped);
-        }
-    };
-
+    tenzza::common::text::strip_accents::Writer writer{dst_or_null, capacity};
     if (!sp.is_fsst) {
         uint32_t pos = 0u;
         while (pos < sp.len) {
             const uint8_t b0 = sp.ptr[pos];
             if (b0 < 0x80u) {
-                flush_pend();
-                if (dst_or_null) dst_or_null[out] = b0;
-                ++out;
+                if (!writer.Byte(b0)) break;
                 ++pos;
                 continue;
             }
             uint32_t sz = 0u;
             const int32_t cp = r7_grapheme::DecodeUtf8GraphemeCpDev(sp.ptr, pos, sp.len, sz);
             if (cp < 0) {
-                flush_pend();
-                if (dst_or_null) dst_or_null[out] = b0;
-                ++out;
+                if (!writer.Byte(b0)) break;
                 ++pos;
                 continue;
             }
-            feed_cp(static_cast<uint32_t>(cp));
+            if (!writer.NonAscii(static_cast<uint32_t>(cp))) break;
             pos += sz;
         }
     } else {
@@ -381,9 +300,7 @@ __device__ __forceinline__ uint32_t StripAccentsSpanDev(const ExtStrRowRawOrFsst
         while (wlen > 0u) {
             const uint8_t b0 = win[0];
             if (b0 < 0x80u) {
-                flush_pend();
-                if (dst_or_null) dst_or_null[out] = b0;
-                ++out;
+                if (!writer.Byte(b0)) break;
                 consume(1u);
                 refill();
                 continue;
@@ -391,19 +308,16 @@ __device__ __forceinline__ uint32_t StripAccentsSpanDev(const ExtStrRowRawOrFsst
             uint32_t sz = 0u;
             const int32_t cp = r7_grapheme::DecodeUtf8GraphemeCpDev(win, 0u, wlen, sz);
             if (cp < 0) {
-                flush_pend();
-                if (dst_or_null) dst_or_null[out] = b0;
-                ++out;
+                if (!writer.Byte(b0)) break;
                 consume(1u);
             } else {
-                feed_cp(static_cast<uint32_t>(cp));
+                if (!writer.NonAscii(static_cast<uint32_t>(cp))) break;
                 consume(sz);
             }
             refill();
         }
     }
-    flush_pend();
-    return out;
+    return writer.Finish();
 }
 
 template <bool SrcFsst>
@@ -466,7 +380,7 @@ __global__ void StripAccentsWriteKernel(ExtStrInputDev src,
         if (row < row_count && d_row_len[row] > 0u) {
             ExtStrRowRawOrFsst sp{};
             if (ReadExtStrRowSpanCachedDev(src, row, cache_src ? &s_src_cache : nullptr, sp)) {
-                (void)StripAccentsSpanDev(sp, dst_chars + dst_offsets[row]);
+                (void)StripAccentsSpanDev(sp, dst_chars + dst_offsets[row], d_row_len[row]);
             }
         }
     }
@@ -502,7 +416,7 @@ __global__ void DictStripAccentsWriteKernel(DictPushdownDev dp,
         if (d_entry_len[eid] == 0u) continue;
         ExtStrRowRawOrFsst sp{};
         if (ReadDictEntrySpanDev(dp, eid, sp)) {
-            (void)StripAccentsSpanDev(sp, d_entry_bytes + d_entry_off[eid]);
+            (void)StripAccentsSpanDev(sp, d_entry_bytes + d_entry_off[eid], d_entry_len[eid]);
         }
     }
 }

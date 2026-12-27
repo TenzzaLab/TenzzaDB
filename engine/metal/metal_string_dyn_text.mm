@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The Unicode replacement changes are licensed under LicenseRef-MITNAR-1.0.
+// The Unicode replacement, assertion matching and accent normalization changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Text, Grapheme, Hash, Encode, Path, Glob, Regex-Unicode,
 // and Similarity Operators (TenzzaStringDynamicMode 19..36, 41..62, 64, 66..76).
 // Backed by single-source engine/common/ LUTs, hash primitives, and DuckDB semantics.
@@ -8,7 +8,9 @@
 #include "metal_varchar_store.hpp"
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
+#include "common/text_and_format/regex_fragment.hpp"
 #include "common/text_and_format/regex_replace.hpp"
+#include "common/text_and_format/strip_accents_writer.hpp"
 #include "common/text_and_format/unicode_case_strip_lut.hpp"
 #include "common/text_and_format/unicode_grapheme_lut.hpp"
 #include "tenzza_primitives_api.h"
@@ -244,6 +246,20 @@ inline bool decodeUtf8Strict(const uint8_t *p, uint32_t i, uint32_t len, uint32_
         cpOut = cp; szOut = 4u; return true;
     }
     return false;
+}
+
+inline bool writeAccents(const uint8_t *sp, uint32_t len, sacc::Writer &writer) {
+    for (uint32_t pos = 0; pos < len;) {
+        if (sp[pos] < 0x80u) {
+            if (!writer.Byte(sp[pos++])) break;
+        } else {
+            uint32_t cp = 0u, sz = 1u;
+            if (!decodeUtf8Strict(sp, pos, len, cp, sz)) return false;
+            if (!writer.NonAscii(cp)) break;
+            pos += sz;
+        }
+    }
+    return true;
 }
 
 inline uint32_t decodeUtf8Loose(const uint8_t *p, uint32_t i, uint32_t len, uint32_t &szOut) {
@@ -552,25 +568,21 @@ struct Prog {
     uint16_t numInst = 0u, rewriteLen = 0u;
     uint8_t numClasses = 0u, numGroups = 1u, opMode = 0u, subOp = 0u;
     uint8_t globalRep = 0u, ci = 0u, dotNl = 0u, multiline = 0u, emptyPat = 0u, groupIdx = 0u;
+    bool hasNotWordBoundary = false;
     Inst inst[kMaxInst]{}; CharClass classes[kMaxClasses]{}; uint8_t rewrite[kMaxRewrite]{};
 };
 
-inline uint32_t foldLower(uint32_t cp) { return (cp < 65536u) ? ucase::LookupUnicodeCase<false>(cp) : cp; }
-inline uint32_t foldUpper(uint32_t cp) { return (cp < 65536u) ? ucase::LookupUnicodeCase<true>(cp) : cp; }
-inline bool isWordCh(uint32_t cp) { return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '_'; }
-inline bool isSpaceCh(uint32_t cp) { return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v'; }
-
 inline bool matchClass(const CharClass &cls, uint32_t cp, uint8_t ci) {
     bool hit = false;
-    const uint32_t lcp = ci ? foldLower(cp) : cp, ucp = ci ? foldUpper(cp) : cp;
     if (cls.asciiFlags) {
-        const bool d = (cp >= '0' && cp <= '9'), w = isWordCh(cp), s = isSpaceCh(cp);
+        const bool d = (cp >= '0' && cp <= '9'), w = tenzza::common::text::RegexWord(cp, ci != 0u),
+                   s = tenzza::common::text::RegexSpace(cp);
         hit = ((cls.asciiFlags & 1u) && d) || ((cls.asciiFlags & 2u) && w) || ((cls.asciiFlags & 4u) && s) ||
               ((cls.asciiFlags & 8u) && !d) || ((cls.asciiFlags & 16u) && !w) || ((cls.asciiFlags & 32u) && !s);
     }
     for (uint8_t i = 0u; !hit && i < cls.numRanges; ++i) {
         const uint32_t lo = cls.ranges[i].lo, hi = cls.ranges[i].hi;
-        if ((cp >= lo && cp <= hi) || (ci && ((lcp >= lo && lcp <= hi) || (ucp >= lo && ucp <= hi)))) hit = true;
+        hit = ci ? ucase::Re2CaseFoldMatchesRange(cp, lo, hi) : (cp >= lo && cp <= hi);
     }
     return cls.neg ? !hit : hit;
 }
@@ -579,28 +591,27 @@ struct Compiler {
     const uint8_t *pat; uint32_t len, pos = 0u;
     Prog &prog; bool ok = true, litMode; uint8_t nextGroup = 1u;
     Compiler(const uint8_t *p, uint32_t l, Prog &pr, bool lm) : pat(p), len(l), prog(pr), litMode(lm) {}
-    struct Frag { uint8_t start = 0u, outPatch[32]{}, outWhich[32]{}, numOut = 0u; };
+    using Frag = tenzza::common::text::RegexFragment;
 
     uint8_t emit(uint8_t op, uint8_t o1 = 255u, uint8_t o2 = 255u, uint8_t arg = 0u, uint32_t cp = 0u) {
         if (!ok || prog.numInst >= kMaxInst) { ok = false; return 0u; }
         const uint8_t idx = uint8_t(prog.numInst++); prog.inst[idx] = Inst{op, o1, o2, arg, cp}; return idx;
     }
-    void patch(const Frag &f, uint8_t tgt) {
-        for (uint8_t i = 0u; i < f.numOut; ++i)
-            (f.outWhich[i] == 1u ? prog.inst[f.outPatch[i]].out1 : prog.inst[f.outPatch[i]].out2) = tgt;
+    void patch(const Frag &f, uint8_t target) { f.Patch(prog.inst, target); }
+
+    Frag single(uint8_t pc) {
+        const uint8_t op = prog.inst[pc].op;
+        return Frag::Single(pc, op != kChar && op != kAny && op != kClass);
     }
-    Frag appendOut(Frag a, const Frag &b) {
-        for (uint8_t i = 0u; i < b.numOut; ++i) {
-            if (a.numOut >= 32u) { ok = false; break; }
-            a.outPatch[a.numOut] = b.outPatch[i]; a.outWhich[a.numOut++] = b.outWhich[i];
-        }
-        return a;
+
+    Frag concat(const Frag &a, const Frag &b) { return a.Concat(prog.inst, b); }
+
+    Frag quantify(const Frag &f, uint8_t op, bool lazy) {
+        return f.Quantify(prog.inst, op, lazy, [&](uint8_t a, uint8_t b) {
+            return emit(kSplit, a, b);
+        }, ok);
     }
-    Frag single(uint8_t pc) { Frag f{}; f.start = pc; f.outPatch[0] = pc; f.outWhich[0] = 1u; f.numOut = 1u; return f; }
-    Frag concat(Frag a, const Frag &b) {
-        if (!ok || a.numOut == 0u) return a.numOut == 0u ? b : a;
-        patch(a, b.start); Frag r = b; r.start = a.start; return r;
-    }
+
     int addClass(const CharClass &cls) {
         if (prog.numClasses >= kMaxClasses) { ok = false; return 0; }
         const int idx = prog.numClasses++; prog.classes[idx] = cls; return idx;
@@ -680,8 +691,8 @@ struct Compiler {
             if (ins.out2 != 255u && ins.out2 >= s0 && ins.out2 < e0) ins.out2 = uint8_t(int32_t(ins.out2) + delta);
             prog.inst[prog.numInst++] = ins;
         }
-        Frag nf{}; nf.start = uint8_t(int32_t(orig.start) + delta); nf.numOut = orig.numOut;
-        for (uint8_t i = 0u; i < orig.numOut; ++i) { nf.outPatch[i] = uint8_t(int32_t(orig.outPatch[i]) + delta); nf.outWhich[i] = orig.outWhich[i]; }
+        Frag nf = orig; nf.start = uint8_t(int32_t(orig.start) + delta);
+        for (uint8_t i = 0u; i < orig.num_out; ++i) { nf.out_patch[i] = uint8_t(int32_t(orig.out_patch[i]) + delta); }
         return nf;
     }
     Frag parseAtom() {
@@ -698,8 +709,8 @@ struct Compiler {
             if (!cap) return inner;
             const uint8_t so = emit(kSave, 255u, 255u, uint8_t(gid * 2u)), sc = emit(kSave, 255u, 255u, uint8_t(gid * 2u + 1u));
             if (!ok) return Frag{};
-            if (inner.numOut == 0u) prog.inst[so].out1 = sc; else { prog.inst[so].out1 = inner.start; patch(inner, sc); }
-            Frag r = single(sc); r.start = so; return r;
+            if (inner.num_out == 0u) prog.inst[so].out1 = sc; else { prog.inst[so].out1 = inner.start; patch(inner, sc); }
+            Frag r = Frag::Single(sc, inner.nullable); r.start = so; return r;
         }
         if (c == '[') { ++pos; return parseClass(); }
         if (c == '.') { ++pos; return single(emit(kAny)); }
@@ -711,23 +722,20 @@ struct Compiler {
             if (!ok) return Frag{};
             if (ia) return single(emit(ao));
             if (ic) { CharClass cls{}; cls.asciiFlags = cf; return single(emit(kClass, 255u, 255u, uint8_t(addClass(cls)))); }
-            return single(emit(kChar, 255u, 255u, 0u, prog.ci ? foldLower(cp) : cp));
+            return single(emit(kChar, 255u, 255u, 0u, prog.ci ? ucase::Re2CaseFoldCanon(cp) : cp));
         }
         uint32_t st = 1u; const uint32_t cp = decodeUtf8Loose(pat, pos, len, st); pos += st;
-        return single(emit(kChar, 255u, 255u, 0u, prog.ci ? foldLower(cp) : cp));
+        return single(emit(kChar, 255u, 255u, 0u, prog.ci ? ucase::Re2CaseFoldCanon(cp) : cp));
     }
     Frag parseQuant() {
         const uint8_t b0 = uint8_t(prog.numInst); Frag f = parseAtom();
-        if (!ok || f.numOut == 0u) return f;
+        if (!ok) return f;
         const uint8_t a0 = uint8_t(prog.numInst);
         if (pos >= len) return f;
         const uint8_t q = pat[pos];
         if (q == '*' || q == '+' || q == '?') {
             ++pos; const bool lazy = (pos < len && pat[pos] == '?'); if (lazy) ++pos;
-            const uint8_t sp = emit(kSplit, lazy ? 255u : f.start, lazy ? f.start : 255u);
-            Frag r{}; r.start = (q == '+') ? f.start : sp; r.outPatch[0] = sp; r.outWhich[0] = lazy ? 1u : 2u; r.numOut = 1u;
-            if (q == '?') return appendOut(r, f);
-            patch(f, sp); return r;
+            return quantify(f, q, lazy);
         }
         if (q == '{') {
             const uint32_t saveP = pos++; uint32_t mn = 0u, mx = 0u; bool hMin = false, hCom = false, hMax = false;
@@ -738,22 +746,14 @@ struct Compiler {
             if (!hCom) { hMax = true; mx = mn; }
             if (hMax && mx < mn) { ok = false; return Frag{}; }
             if (mn == 0u && hMax && mx == 0u) { prog.numInst = b0; return Frag{}; }
-            Frag res{}; uint32_t built = 0u;
-            if (mn > 0u) { res = f; built = 1u; for (uint32_t k = 1u; ok && k < mn; ++k) { res = concat(res, cloneFrag(b0, a0, f)); ++built; } }
-            if (!hMax) {
-                Frag tail = (built == 0u) ? f : cloneFrag(b0, a0, f);
-                const uint8_t sp = emit(kSplit, lazy ? 255u : tail.start, lazy ? tail.start : 255u);
-                patch(tail, sp);
-                Frag star{}; star.start = sp; star.outPatch[0] = sp; star.outWhich[0] = lazy ? 1u : 2u; star.numOut = 1u;
-                res = (built == 0u) ? star : concat(res, star);
-            } else {
-                for (uint32_t k = mn; ok && k < mx; ++k) {
-                    Frag opt = (built == 0u && k == 0u) ? f : cloneFrag(b0, a0, f); ++built;
-                    const uint8_t sp = emit(kSplit, lazy ? 255u : opt.start, lazy ? opt.start : 255u);
-                    Frag qf{}; qf.start = sp; qf.outPatch[0] = sp; qf.outWhich[0] = lazy ? 1u : 2u; qf.numOut = 1u;
-                    res = (res.numOut == 0u) ? appendOut(qf, opt) : concat(res, appendOut(qf, opt));
-                }
-            }
+            // X{m,} ends in X+ for m > 0. A separate X* could overwrite
+            // the final mandatory capture with an empty match.
+            const uint32_t prefix = (!hMax && mn) ? mn - 1u : mn;
+            Frag res{};
+            auto copy = [&](uint32_t i) { return i ? cloneFrag(b0, a0, f) : f; };
+            for (uint32_t i = 0; ok && i < prefix; ++i) res = concat(res, copy(i));
+            if (!hMax) return concat(res, quantify(copy(prefix), mn ? '+' : '*', lazy));
+            for (uint32_t i = mn; ok && i < mx; ++i) res = concat(res, quantify(copy(i), '?', lazy));
             return res;
         }
         return f;
@@ -763,7 +763,7 @@ struct Compiler {
         while (ok && pos < len && pat[pos] != '|' && pat[pos] != ')') {
             Frag item = parseQuant();
             if (!ok) return Frag{};
-            if (item.numOut != 0u) acc = concat(acc, item);
+            if (item.num_out != 0u) acc = concat(acc, item);
         }
         return acc;
     }
@@ -772,10 +772,10 @@ struct Compiler {
         while (ok && pos < len && pat[pos] == '|') {
             ++pos; Frag right = parseSeq();
             if (!ok) return Frag{};
-            if (left.numOut == 0u) left = single(emit(kJmp, 255u));
-            if (right.numOut == 0u) right = single(emit(kJmp, 255u));
+            if (left.num_out == 0u) left = single(emit(kJmp, 255u));
+            if (right.num_out == 0u) right = single(emit(kJmp, 255u));
             const uint8_t sp = emit(kSplit, left.start, right.start);
-            left = appendOut(left, right); left.start = sp;
+            left.AppendOut(right, ok); left.start = sp;
         }
         return left;
     }
@@ -785,7 +785,7 @@ struct Compiler {
             Frag acc = single(s0);
             for (uint32_t p = 0u; ok && p < len; ) {
                 uint32_t st = 1u; const uint32_t cp = decodeUtf8Loose(pat, p, len, st); p += st;
-                acc = concat(acc, single(emit(kChar, 255u, 255u, 0u, prog.ci ? foldLower(cp) : cp)));
+                acc = concat(acc, single(emit(kChar, 255u, 255u, 0u, prog.ci ? ucase::Re2CaseFoldCanon(cp) : cp)));
             }
             const uint8_t s1 = emit(kSave, 255u, 255u, 1u), m = emit(kMatch);
             prog.inst[s1].out1 = m; patch(acc, s1); prog.numGroups = 1u; return ok;
@@ -794,7 +794,7 @@ struct Compiler {
         if (!ok || pos != len) return false;
         const uint8_t s1 = emit(kSave, 255u, 255u, 1u), m = emit(kMatch);
         prog.inst[s1].out1 = m;
-        if (body.numOut == 0u) prog.inst[s0].out1 = s1; else { prog.inst[s0].out1 = body.start; patch(body, s1); }
+        if (body.num_out == 0u) prog.inst[s0].out1 = s1; else { prog.inst[s0].out1 = body.start; patch(body, s1); }
         prog.numGroups = nextGroup; return ok;
     }
 };
@@ -814,6 +814,9 @@ inline bool compileProg(const char *pat, uint32_t patLen, const char *opts, uint
     out.rewriteLen = uint16_t(rewLen);
     if (rewLen > 0u && rew) std::memcpy(out.rewrite, rew, rewLen);
     if (!Compiler(reinterpret_cast<const uint8_t *>(pat), patLen, out, lit).compile()) return false;
+    for (uint32_t i = 0; i < out.numInst; ++i) {
+        if (out.inst[i].op == kNotWordB) out.hasNotWordBoundary = true;
+    }
     if (opMode == kReplace) {
         tenzza::common::text::PrepareRegexRewrite(out.rewrite, out.rewriteLen, out.numGroups, out.globalRep != 0u);
     }
@@ -827,7 +830,7 @@ inline bool evalAssert(uint8_t op, const uint8_t *s, uint32_t pos, uint32_t len,
     if (op == kEot) return pos == len;
     if (op == kBol) return pos == 0u || (ml && s[pos - 1u] == '\n');
     if (op == kEol) return pos == len || (ml && s[pos] == '\n');
-    const bool pw = (pos > 0u) && isWordCh(s[pos - 1u]), nw = (pos < len) && isWordCh(s[pos]);
+    const bool pw = (pos > 0u) && tenzza::common::text::RegexWord(s[pos - 1u]), nw = (pos < len) && tenzza::common::text::RegexWord(s[pos]);
     return (op == kWordB) ? (pw != nw) : (pw == nw);
 }
 
@@ -876,16 +879,31 @@ inline bool findMatch(const Prog &prog, const uint8_t *s, uint32_t len, uint32_t
                 if (!fullMatch || atEnd) { std::memcpy(outSlots, cur[t].slots, nslots * sizeof(int32_t)); found = true; break; }
                 continue;
             }
-            if (atEnd) continue;
-            const bool ok = (ins.op == kChar) ? ((prog.ci ? foldLower(cp) : cp) == ins.cp)
+            if (atEnd || !isUtf8Lead(s[pos])) continue;
+            const bool ok = (ins.op == kChar) ? ((prog.ci ? ucase::Re2CaseFoldCanon(cp) : cp) == ins.cp)
                           : ((ins.op == kAny) ? (prog.dotNl || cp != '\n')
                           : (ins.op == kClass && matchClass(prog.classes[ins.arg], cp, prog.ci)));
             if (ok) addThread(prog, s, pos + step, len, ins.out1, cur[t].slots, nslots, nxt, nxtN, nvis, ovf);
         }
         if (atEnd) break;
+        // A byte-based \B can match inside the codepoint after a word.
+        // Preserve the higher priority threads already stored in nxt.
+        if (!fullMatch && !found && prog.hasNotWordBoundary && step > 1u &&
+            pos && tenzza::common::text::RegexWord(s[pos - 1u])) {
+            vis[0] = vis[1] = 0;
+            curN = 0;
+            addThread(prog, s, pos + 1u, len, 0u, initS, nslots, cur, curN, vis, ovf);
+            for (uint32_t t = 0; t < curN; ++t) {
+                if (prog.inst[cur[t].pc].op != kMatch) continue;
+                std::memcpy(outSlots, cur[t].slots, nslots * sizeof(int32_t));
+                found = true;
+                break;
+            }
+        }
         if (!fullMatch && !found) addThread(prog, s, pos + step, len, 0u, initS, nslots, nxt, nxtN, nvis, ovf);
         pos += step; curN = nxtN;
-        if (curN == 0u) break;
+        // Unanchored assertions may become true at any later boundary.
+        if (!curN && (found || fullMatch)) break;
         std::memcpy(cur, nxt, curN * sizeof(Thread));
     }
     return found;
@@ -930,8 +948,7 @@ inline int64_t countItems(const Prog &prog, const uint8_t *s, uint32_t len, bool
         const uint32_t me = uint32_t(slots[1]);
         const uint32_t g = 2u * prog.groupIdx;
         if (prog.subOp != 3u || (g + 1u < nslots && slots[g] >= 0 && slots[g + 1u] >= slots[g])) ++cnt;
-        if (me > sp) sp = me;
-        else { if (me >= len) break; uint32_t st = 1u; (void)decodeUtf8Loose(s, me, len, st); sp = me + st; }
+        if (!tenzza::common::text::AdvanceExtractAll(s, len, me, sp)) break;
     }
     return cnt;
 }
@@ -978,8 +995,7 @@ inline bool extractItem(const Prog &prog, const uint8_t *s, uint32_t len, bool i
             if (prog.subOp != 3u) return false;
         }
         ++curIdx;
-        if (me > sp) sp = me;
-        else { if (me >= len) break; uint32_t st = 1u; (void)decodeUtf8Loose(s, me, len, st); sp = me + st; }
+        if (!tenzza::common::text::AdvanceExtractAll(s, len, me, sp)) break;
     }
     return false;
 }
@@ -2139,17 +2155,10 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
                 outLen = sl; return TENZZA_STRING_OK;
             case TENZZA_STR_DYN_STRIP_ACCENTS: {
                 if (isAllAscii(sp, sl)) { outLen = sl; return TENZZA_STRING_OK; }
-                uint64_t n = 0ull;
-                for (uint32_t pos = 0u; pos < sl; ) {
-                    if (sp[pos] < 0x80u) { ++n; ++pos; continue; }
-                    uint32_t cp = 0u, sz = 1u; if (!decodeUtf8Strict(sp, pos, sl, cp, sz)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
-                    bool unsup = false; const uint32_t m = sacc::StripAccentCp(cp, unsup);
-                    if (unsup) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
-                    if (m) n += (m < 0x80u) ? 1ull : ((m < 0x800u) ? 2ull : ((m < 0x10000u) ? 3ull : 4ull));
-                    pos += sz;
-                }
-                if (n > kMaxOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
-                outLen = uint32_t(n); return TENZZA_STRING_OK;
+                sacc::Writer writer{nullptr, UINT32_MAX};
+                if (!writeAccents(sp, sl, writer)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+                outLen = writer.Finish();
+                return TENZZA_STRING_OK;
             }
             case TENZZA_STR_DYN_REGEXP_ESCAPE: {
                 uint64_t n = 0ull; for (uint32_t i = 0u; i < sl; ++i) n += needsQuoteMeta(sp[i]) ? 2ull : 1ull;
@@ -2162,7 +2171,7 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
             default: return TENZZA_STRING_ERR_UNSUPPORTED_OP;
             }
         },
-        [&](uint64_t r, uint8_t *dp, uint32_t /*len*/) {
+        [&](uint64_t r, uint8_t *dp, uint32_t len) {
             static constexpr char kHexUp[17] = "0123456789ABCDEF";
             static constexpr char kB64[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             const uint8_t *sp = nullptr; uint32_t sl = 0u; (void)src.read(r, sp, sl);
@@ -2226,13 +2235,9 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
             case TENZZA_STR_DYN_DECODE_UTF8: std::memcpy(dp, sp, sl); break;
             case TENZZA_STR_DYN_STRIP_ACCENTS: {
                 if (isAllAscii(sp, sl)) { std::memcpy(dp, sp, sl); break; }
-                for (uint32_t pos = 0u, o = 0u; pos < sl; ) {
-                    if (sp[pos] < 0x80u) { dp[o++] = sp[pos++]; continue; }
-                    uint32_t cp = 0u, sz = 1u; (void)decodeUtf8Strict(sp, pos, sl, cp, sz);
-                    bool unsup = false; const uint32_t m = sacc::StripAccentCp(cp, unsup);
-                    if (m) { uint8_t tmp[4]; uint32_t n = 0u; (void)encodeUtf8Cp(int64_t(m), tmp, n); std::memcpy(dp + o, tmp, n); o += n; }
-                    pos += sz;
-                }
+                sacc::Writer writer{dp, len};
+                (void)writeAccents(sp, sl, writer);
+                writer.Flush();
                 break;
             }
             case TENZZA_STR_DYN_REGEXP_ESCAPE:

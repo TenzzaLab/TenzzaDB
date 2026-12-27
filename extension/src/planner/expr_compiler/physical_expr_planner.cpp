@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
-// Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
+// Byte assertion planning and native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic single-pass O(N) planner pre-compiler for `PhysicalExprPlan`.
 // Strict -std=c++11; ZERO includes of executor/ or optimizer/; ZERO regex compilation;
@@ -98,6 +98,17 @@ inline bool BytesContainNonAscii(const std::string &s) {
         if (static_cast<unsigned char>(s[i]) >= 0x80u) {
             return true;
         }
+    }
+    return false;
+}
+
+// A non-word assertion can begin inside a multibyte codepoint even when
+// the pattern is entirely ASCII. Use the byte-aware PikeVM for its grammar.
+bool NeedsByteAssertionVm(const std::string &pat, const std::string *rewrite, const std::string &opts) {
+    if (opts.find('l') != std::string::npos) return false;
+    for (size_t i = 0; i + 1u < pat.size(); ++i) {
+        if (pat[i] != '\\') continue;
+        if (pat[++i] == 'B') return plan::CanCompileUnicodeRegex(pat, rewrite, opts);
     }
     return false;
 }
@@ -838,6 +849,10 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             bool has_non_ascii = false;
             bool ci = false;
             (void)PatternOrOptionsRequireUnicodeRegex(pat, opts, has_non_ascii, ci);
+            if (NeedsByteAssertionVm(pat, &rew, opts)) {
+                node->regex_byte_assertion = true;
+                node->kind = ExprOpDispatchKind::RegexUnicode;
+            }
             if (has_non_ascii || BytesContainNonAscii(rew)) {
                 node->flags |= expr_plan_flags::kRegexHasNonAscii;
             }
@@ -884,6 +899,9 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             // does not accept SQL SIMILAR TO syntax).
             node->kind = (!is_similar_to && need_unicode) ? ExprOpDispatchKind::RegexUnicode
                                                           : ExprOpDispatchKind::RegexNfa;
+            if (!is_similar_to && need_unicode && NeedsByteAssertionVm(pat, nullptr, opts)) {
+                node->regex_byte_assertion = true;
+            }
             if (cname == "not_similar_to") {
                 node->flags |= expr_plan_flags::kRegexNegated;
             }

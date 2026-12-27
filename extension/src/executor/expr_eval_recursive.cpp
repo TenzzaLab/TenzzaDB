@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
-// Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
+// Byte assertion dispatch and native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic flat table-driven (`kExprOpTable[node.kind]`) GPU expression
 // evaluator over pre-compiled `PhysicalExprPlan` / `CompiledExprNode` trees.
@@ -1516,6 +1516,10 @@ DeviceColumn EvalRegexUnicodeOp(ExecRuntimeState &state, const DeviceTable &inpu
     const fused_stage_op::FusedStageExecContext sc(state);
     const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
     DeviceColumn r;
+    if (node.regex_byte_assertion) {
+        if (dyn_dispatch::EvalRegexUnicodeExprOnGpu(state, input, fn, csite, r, &node)) return r;
+        throw NotImplementedException("[OWNER:PLANNER_LOWER] Unsupported byte assertion program");
+    }
     if (sp.force_regex_nfa && GetStringRegexNfaEvalFn() && EvalM4RegexNfaOnGpu(state, input, fn, csite, r, &node)) return r;
     if (lname == "regexp_matches" || lname == "regexp_full_match" || lname == "regexp_extract") {
         if ((node.flags & expr_plan_flags::kRegexHasNonAscii) == 0u) {

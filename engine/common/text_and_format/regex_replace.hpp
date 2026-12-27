@@ -7,6 +7,33 @@
 
 namespace tenzza::common::text {
 
+// RE2 uses ASCII word boundaries. Case-insensitive character classes
+// additionally match the two non-ASCII folds that become ASCII letters.
+TENZZA_HD TENZZA_FORCEINLINE bool RegexWord(uint32_t cp, bool fold = false) {
+    return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') ||
+           (cp >= 'a' && cp <= 'z') || cp == '_' ||
+           (fold && (cp == 0x017Fu || cp == 0x212Au));
+}
+
+TENZZA_HD TENZZA_FORCEINLINE bool RegexSpace(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f';
+}
+
+// DuckDB 1.3 ExtractAll advances from the previous search offset. An
+// assertion found after that offset is returned again at the new offset.
+// With zero progress, move past the rest of the UTF-8 codepoint, including
+// when an ASCII word assertion matched at a continuation byte.
+TENZZA_HD TENZZA_FORCEINLINE bool AdvanceExtractAll(const uint8_t *s, uint32_t len,
+                                                    uint32_t end, uint32_t &offset) {
+    if (end > offset) {
+        offset = end;
+        return true;
+    }
+    if (offset >= len) return false;
+    do { ++offset; } while (offset < len && (s[offset] & 0xC0u) == 0x80u);
+    return true;
+}
+
 // RE2 validates references against the complete pattern before matching.
 // A missing group leaves the input unchanged. A malformed escape aborts
 // Replace, while GlobalReplace keeps the prefix written before that escape.
@@ -79,9 +106,12 @@ struct RegexReplaceWriter {
         if (!after_nonempty) {
             if (pos == size) return false;
             // A repeat at this exact position would be another empty match.
-            // Preserve one complete code point and resume at its boundary.
+            // RE2 GlobalReplace copies one rune, or one byte if this offset
+            // is itself inside a rune. ExtractAll has different progress rules.
             ++pos;
-            while (pos < size && (input[pos] & 0xC0u) == 0x80u) ++pos;
+            if ((input[end] & 0xC0u) != 0x80u) {
+                while (pos < size && (input[pos] & 0xC0u) == 0x80u) ++pos;
+            }
             Copy(end, pos);
         }
         return true;

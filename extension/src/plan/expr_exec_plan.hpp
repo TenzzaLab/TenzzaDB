@@ -136,6 +136,7 @@ struct CompiledExprNode {
     uint32_t spec_id;
     int32_t const_arg_idx;
     uint32_t flags;
+    bool regex_byte_assertion = false;
     std::string canonical_name;
     LogicalType return_type;
     const Expression *source_expr;
