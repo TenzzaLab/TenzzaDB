@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure backend-agnostic DuckDB 1.3.0 Gregorian calendar, DATE/TIME/TIMESTAMP/INTERVAL
 // arithmetic, DATE_TRUNC, EXTRACT, AGE, MAKE_DATE, MAKE_TIME, and DATE_DIFF helpers.
 // Portable across pure C++20 host, NVIDIA CUDA, AMD ROCm HIP, and Apple Metal host code.
@@ -417,30 +418,89 @@ TENZZA_HD TENZZA_FORCEINLINE bool EpochMsChecked(int64_t ms, int64_t &micros_out
     return true;
 }
 
+// Values correspond to the temporal error categories consumed by the scalar
+// bridge. Keep the exception category even when a caller only needs validity.
+enum class TemporalStatus : uint8_t { Ok = 0, Range = 2, InvalidInput = 3, Conversion = 7 };
+
+namespace detail {
+TENZZA_HD TENZZA_FORCEINLINE bool FitsInt32(int64_t v) {
+    return v >= INT32_MIN && v <= INT32_MAX;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE double NearestSecond(double v) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return nearbyint(v);
+#else
+    return std::nearbyint(v);
+#endif
+}
+TENZZA_HD TENZZA_FORCEINLINE int64_t RoundFraction(double v) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return llround(v);
+#else
+    return std::llround(v);
+#endif
+}
+} // namespace detail
+
+TENZZA_HD TENZZA_FORCEINLINE TemporalStatus MakeTimeStatus(
+    int64_t hour, int64_t minute, double second, int64_t &time_us_out) {
+    const double rounded = detail::NearestSecond(second);
+    if (!detail::FitsInt32(hour) || !detail::FitsInt32(minute) ||
+        !(rounded >= INT32_MIN && rounded <= INT32_MAX)) return TemporalStatus::InvalidInput;
+    // DuckDB truncates seconds in [0,60], otherwise uses a checked integer cast.
+    const int64_t sec = static_cast<int64_t>((second < 0.0 || second > 60.0) ? rounded : second);
+    const int64_t us = detail::RoundFraction((second - static_cast<double>(sec)) * 1000000.0);
+    if (hour < 0 || hour > 24 || minute < 0 || minute >= 60 || sec < 0 || sec > 60 ||
+        us < 0 || us > kMicrosPerSec || (hour == 24 && (minute || sec || us)))
+        return TemporalStatus::Conversion;
+    time_us_out = hour * kMicrosPerHour + minute * kMicrosPerMin + sec * kMicrosPerSec + us;
+    return TemporalStatus::Ok;
+}
+
 TENZZA_HD TENZZA_FORCEINLINE bool MakeTimeChecked(int64_t hour, int64_t minute, double second,
                                                   int64_t &time_us_out) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const bool finite_s = isfinite(second);
-#else
-    const bool finite_s = std::isfinite(second);
-#endif
-    if (!finite_s || hour < 0LL || hour > 24LL || minute < 0LL || minute >= 60LL || second < 0.0 ||
-        second >= 60.0) {
-        return false;
-    }
-    if (hour == 24LL && (minute != 0LL || second != 0.0)) return false;
-    const int64_t sec_i = static_cast<int64_t>(second);
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    const int64_t us_i = static_cast<int64_t>(llrint((second - static_cast<double>(sec_i)) * 1000000.0));
-#else
-    const int64_t us_i =
-        static_cast<int64_t>(std::llrint((second - static_cast<double>(sec_i)) * 1000000.0));
-#endif
-    const int64_t total =
-        hour * kMicrosPerHour + minute * kMicrosPerMin + sec_i * kMicrosPerSec + us_i;
-    if (total < 0LL || total > kMicrosPerDay) return false;
-    time_us_out = total;
-    return true;
+    return MakeTimeStatus(hour, minute, second, time_us_out) == TemporalStatus::Ok;
+}
+
+TENZZA_HD TENZZA_FORCEINLINE TemporalStatus MakeTimestampNsStatus(int64_t ns) {
+    return ns == kTsPosInf || ns == kTsNegInf ? TemporalStatus::Conversion : TemporalStatus::Ok;
+}
+
+// ICU sets calendar fields leniently. Normalize the month before converting
+// the first of the month, then let day and time carry across civil boundaries.
+TENZZA_HD TENZZA_FORCEINLINE TemporalStatus MakeTimestampTzStatus(
+    int64_t year, int64_t month, int64_t day, int64_t hour, int64_t minute,
+    double seconds, int32_t offset_minutes, int64_t &utc_us) {
+    if (month == INT64_MIN) return TemporalStatus::Range;
+    if (year < 0) ++year;
+    --month;
+    const double sec = detail::NearestSecond(seconds);
+    if (!detail::FitsInt32(year) || !detail::FitsInt32(month) || !detail::FitsInt32(day) ||
+        !detail::FitsInt32(hour) || !detail::FitsInt32(minute) ||
+        !(sec >= INT32_MIN && sec <= INT32_MAX)) return TemporalStatus::InvalidInput;
+    const int64_t years = FloorDivI64(month, 12LL);
+    if (!detail::FitsInt32(year + years)) return TemporalStatus::Conversion;
+    const auto mo = static_cast<int32_t>(month - years * 12LL + 1LL);
+    const int64_t days = DaysFromCivil(year + years, mo, 1) + day - 1LL;
+    const double fraction_ms = (seconds - sec) * 1000.0;
+    const int64_t ms = static_cast<int64_t>(fraction_ms);
+    const int64_t us = detail::RoundFraction((fraction_ms - static_cast<double>(ms)) * 1000.0);
+    // Validated 32-bit fields bound this term to fewer than 8e15 milliseconds.
+    const int64_t time_ms = hour * 3600000LL + (minute - offset_minutes) * 60000LL +
+                            static_cast<int64_t>(sec) * 1000LL + ms;
+    int64_t midnight, millis;
+    if (!detail::CheckedMulI64Cal(days, 86400000LL, midnight) ||
+        !detail::CheckedAddI64Cal(midnight, time_ms, millis) ||
+        millis < INT64_MIN / 1000LL || millis > INT64_MAX / 1000LL) return TemporalStatus::Conversion;
+    // ICU stores milliseconds in binary64. Restore the sub-millisecond part
+    // only after matching this rounding and checking the full date floor.
+    const double udate = static_cast<double>(millis);
+    int64_t base;
+    if (!detail::CheckedMulI64Cal(static_cast<int64_t>(udate), 1000LL, base) ||
+        !detail::CheckedAddI64Cal(base, us, utc_us) ||
+        utc_us < (INT64_MIN / kMicrosPerDay) * kMicrosPerDay) return TemporalStatus::Conversion;
+    return TemporalStatus::Ok;
 }
 
 TENZZA_HD TENZZA_FORCEINLINE bool AddMonthsClampDate(int32_t date_days, int64_t months,

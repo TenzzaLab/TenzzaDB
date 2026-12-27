@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 """Validate device temporal parsing against DuckDB with exact timestamp units."""
 
 from __future__ import annotations
@@ -6,7 +7,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-import sys
 
 import duckdb
 import pytest
@@ -36,6 +36,7 @@ def _load_inputs(con: duckdb.DuckDBPyConnection) -> None:
         "2024-Jan-000", "2024-Feb-367", "2023-Bad-035", "2024-02-29-001",
         "2023-02-29-060", "2023-02-28-367", "2023-002-003", None,
     ]
+    offsets.extend(["  +05:30", " +00  ", "  epoch", "  -infinity"])
     columns = [offsets, nanos, zoned, ordinals]
     count = max(map(len, columns))
     rows = [(i, *(col[i % len(col)] for col in columns)) for i in range(count)]
@@ -68,6 +69,7 @@ def _queries() -> list[str]:
         "SELECT try_cast(zoned AS TIMESTAMP) AS ts, try_cast(zoned AS TIMESTAMP_MS) AS ms, "
         "try_cast(zoned AS TIMESTAMP_NS) AS ns FROM samples ORDER BY k"
     )
+    sql.append("SELECT epoch_us(try_cast(zoned AS TIME)) AS tod FROM samples ORDER BY k")
     return sql
 
 
@@ -80,8 +82,8 @@ def _results(con: duckdb.DuckDBPyConnection, sql: str) -> dict:
 @pytest.mark.parametrize("disabled", [False, True])
 def test_temporal_parsing_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disabled: bool) -> None:
     device = os.environ.get("TENZZA_TEST_DEVICE") or detect_gpu_device()
-    if not device or device == "cpu" or device.startswith("metal:") or sys.platform == "darwin":
-        pytest.skip("Device string parser requires CUDA or ROCm")
+    if not device or device == "cpu":
+        pytest.skip("A native device is required for temporal parsing")
     db = tmp_path / "temporal.duckdb"
     with duckdb.connect(str(db), config={"threads": "2"}) as cpu:
         cpu.execute("SET TimeZone='UTC'")
@@ -100,3 +102,49 @@ def test_temporal_parsing_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             assert status["cpu_fallback_executions"] == 0, (sql, status)
             assert not re.search(r"host_scalar_rows=[1-9]", str(status["support_message"])), (sql, status)
             assert actual == oracle, sql
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_temporal_construction_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disabled: bool) -> None:
+    device = os.environ.get("TENZZA_TEST_DEVICE") or detect_gpu_device()
+    if not device or device == "cpu":
+        pytest.skip("A native device is required for temporal construction")
+    db = str(tmp_path / "construction.duckdb")
+    queries = [
+        "SELECT id, epoch_us(to_seconds(z)), epoch_us(TIMESTAMP '1970-01-01' + to_seconds(z)) "
+        "FROM edges ORDER BY id",
+        "SELECT id, epoch_us(to_milliseconds(ms)), epoch_us(TIMESTAMP '1970-01-01' + to_milliseconds(ms)) "
+        "FROM edges ORDER BY id",
+        "SELECT id, make_time(12,10,sec), epoch_us(make_timestamptz(2024, 2, d, h, 0, 0.125, 'UTC')) "
+        "FROM edges ORDER BY id",
+        "SELECT id, TRY(make_timestamp_ns(ns)) IS NULL FROM edges ORDER BY id",
+        "SELECT id, make_timestamp_ns(ns) IS NULL FROM edges WHERE id >= 2 ORDER BY id",
+    ]
+    with duckdb.connect(db, config={"threads": "2"}) as cpu:
+        cpu.execute("SET TimeZone='UTC'")
+        cpu.execute("""
+            CREATE TABLE edges AS
+            SELECT id, z::DOUBLE AS z, ms::DOUBLE AS ms, sec::DOUBLE AS sec,
+                   d::BIGINT AS d, h::BIGINT AS h, ns::BIGINT AS ns
+            FROM (VALUES
+                (0, 9100000000000, 9100000000000000, 60.0, 30, 31, 9223372036854775807),
+                (1,-9100000000000,-9100000000000000, 0.0000005, 29, 12, -9223372036854775807),
+                (2, 0.0000015, 0.0015, 59.9999999, 1, 0, 0),
+                (3, 1.25, 1.25, 12.012345, 1, 11, 12345678),
+                (4, NULL, NULL, NULL, NULL, NULL, NULL)
+            ) t(id,z,ms,sec,d,h,ns)
+        """)
+        expected = [cpu.execute(q).fetchall() for q in queries]
+        assert expected[0][0][1:] == (9100000000000000000, 9100000000000000000)
+        assert expected[3] == [(0, True), (1, True), (2, False), (3, False), (4, True)]
+    monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disabled)))
+    with tenzza.connect(db, mode="gpu", device=device, require_native=True, read_only=True) as gpu:
+        gpu.execute("SET TimeZone='UTC'")
+        gpu.execute(f"SET tenzza_disable_specializations = {str(disabled).lower()}")
+        for q, rows in zip(queries, expected):
+            assert gpu.execute(q).fetchall() == rows, q
+            status = tenzza.status(gpu)
+            assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"], status
+            assert not re.search(r"host_scalar_rows=[1-9]", str(status["support_message"])), status
+        with pytest.raises(duckdb.ConversionException):
+            gpu.execute("SELECT make_timestamp_ns(ns) FROM edges").fetchall()

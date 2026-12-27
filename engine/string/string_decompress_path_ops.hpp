@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+// The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // GPU __internal_decompress_string, PARSE_{DIRNAME,DIRPATH,FILENAME}, STRIP_ACCENTS,
 // and STRPTIME / TRY_STRPTIME (CUDA & AMD ROCm HIP portable).
 #pragma once
 
-#include "common/text_and_format/utc_offset.hpp"
+#include "common/text_and_format/temporal_parsing.hpp"
 #include "string/string_extended_ops_common.hpp"
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
 #include "string/string_dict_transforms.hpp"
@@ -510,458 +511,24 @@ __global__ void DictStripAccentsWriteKernel(DictPushdownDev dp,
 // 4. STRPTIME / TRY_STRPTIME (constant format string compiled to GPU parser)
 // ---------------------------------------------------------------------------
 
-enum StrpTokKind : uint8_t {
-    kSpLit = 0,
-    kSpYear4 = 1,     // %Y
-    kSpYear2 = 2,     // %y
-    kSpMonth = 3,     // %m / %-m
-    kSpDay = 4,       // %d / %-d
-    kSpHour24 = 5,    // %H / %-H
-    kSpHour12 = 6,    // %I / %-I
-    kSpMin = 7,       // %M / %-M
-    kSpSec = 8,       // %S / %-S
-    kSpMicros = 9,    // %f (1..6 digits)
-    kSpMillis = 10,   // %g (1..3 digits)
-    kSpNanos = 11,    // %n (1..9 digits)
-    kSpAmPm = 12,     // %p
-    kSpMonthAbbr = 13,// %b / %h
-    kSpMonthFull = 14,// %B
-    kSpDoy = 15,      // %j / %-j
-    kSpUtcOff = 16,   // %z
-    kSpWdayAbbr = 17, // %a
-    kSpWdayFull = 18, // %A
-    kSpWday06 = 19,   // %w (0..6)
-    kSpWday17 = 20    // %u (1..7)
-};
-
-struct StrpTok {
-    uint8_t kind;
-    uint8_t lit_off;
-    uint8_t lit_len;
-    uint8_t max_w;
-};
-
-struct StrpProg {
-    uint8_t num_toks;
-    uint8_t has_tz;
-    uint8_t try_mode; // 1 = try_strptime (NULL on parse error)
-    uint8_t ns_mode;  // 1 = return TIMESTAMP_NS (nanoseconds)
-    uint8_t lits[128];
-    StrpTok toks[48];
-};
-
-inline bool CompileStrptimeFormatHost(const char *fmt, uint32_t fmt_len, uint8_t try_mode,
-                                      uint8_t ns_mode, StrpProg &out) {
-    out = StrpProg{};
-    out.try_mode = try_mode;
-    out.ns_mode = ns_mode;
-    if (!fmt || fmt_len == 0u || fmt_len > 128u) return false;
-    uint8_t lit_used = 0u;
-    uint8_t ntoks = 0u;
-    auto push_lit_byte = [&](uint8_t b, uint8_t &cur_start, uint8_t &cur_len) -> bool {
-        if (lit_used >= 128u) return false;
-        if (cur_len == 0u) cur_start = lit_used;
-        out.lits[lit_used++] = b;
-        ++cur_len;
-        return true;
-    };
-    auto flush_lit = [&](uint8_t start_off, uint8_t len) -> bool {
-        if (len == 0u) return true;
-        if (ntoks >= 48u) return false;
-        out.toks[ntoks++] = StrpTok{kSpLit, start_off, len, 0u};
-        return true;
-    };
-    auto push_tok = [&](uint8_t kind, uint8_t mw) -> bool {
-        if (ntoks >= 48u) return false;
-        out.toks[ntoks++] = StrpTok{kind, 0u, 0u, mw};
-        return true;
-    };
-    auto push_single_lit = [&](uint8_t ch) -> bool {
-        if (lit_used >= 128u || ntoks >= 48u) return false;
-        const uint8_t off = lit_used;
-        out.lits[lit_used++] = ch;
-        out.toks[ntoks++] = StrpTok{kSpLit, off, 1u, 0u};
-        return true;
-    };
-    uint8_t cur_lit_start = 0u;
-    uint8_t cur_lit_len = 0u;
-    for (uint32_t i = 0u; i < fmt_len; ++i) {
-        if (fmt[i] != '%') {
-            if (!push_lit_byte(static_cast<uint8_t>(fmt[i]), cur_lit_start, cur_lit_len)) return false;
-            continue;
-        }
-        if (i + 1u >= fmt_len) return false;
-        char c = fmt[++i];
-        if (c == '%') {
-            if (!push_lit_byte('%', cur_lit_start, cur_lit_len)) return false;
-            continue;
-        }
-        if (!flush_lit(cur_lit_start, cur_lit_len)) return false;
-        cur_lit_len = 0u;
-        if (c == '-') {
-            if (i + 1u >= fmt_len) return false;
-            c = fmt[++i];
-        }
-        if (c == 'T' || c == 'X') {
-            if (!push_tok(kSpHour24, 2u) || !push_single_lit(':') || !push_tok(kSpMin, 2u) ||
-                !push_single_lit(':') || !push_tok(kSpSec, 2u)) {
-                return false;
-            }
-            continue;
-        }
-        if (c == 'x') {
-            if (!push_tok(kSpYear4, 4u) || !push_single_lit('-') || !push_tok(kSpMonth, 2u) ||
-                !push_single_lit('-') || !push_tok(kSpDay, 2u)) {
-                return false;
-            }
-            continue;
-        }
-        if (c == 'c') {
-            if (!push_tok(kSpYear4, 4u) || !push_single_lit('-') || !push_tok(kSpMonth, 2u) ||
-                !push_single_lit('-') || !push_tok(kSpDay, 2u) || !push_single_lit(' ') ||
-                !push_tok(kSpHour24, 2u) || !push_single_lit(':') || !push_tok(kSpMin, 2u) ||
-                !push_single_lit(':') || !push_tok(kSpSec, 2u)) {
-                return false;
-            }
-            continue;
-        }
-        uint8_t kind = 0u;
-        uint8_t mw = 0u;
-        switch (c) {
-        case 'Y': kind = kSpYear4; mw = 4u; break;
-        case 'y': kind = kSpYear2; mw = 2u; break;
-        case 'm': kind = kSpMonth; mw = 2u; break;
-        case 'd': kind = kSpDay; mw = 2u; break;
-        case 'H': kind = kSpHour24; mw = 2u; break;
-        case 'I': kind = kSpHour12; mw = 2u; break;
-        case 'M': kind = kSpMin; mw = 2u; break;
-        case 'S': kind = kSpSec; mw = 2u; break;
-        case 'f': kind = kSpMicros; mw = 6u; break;
-        case 'g': kind = kSpMillis; mw = 3u; break;
-        case 'n': kind = kSpNanos; mw = 9u; break;
-        case 'p': kind = kSpAmPm; mw = 2u; break;
-        case 'b': case 'h': kind = kSpMonthAbbr; mw = 3u; break;
-        case 'B': kind = kSpMonthFull; mw = 9u; break;
-        case 'j': kind = kSpDoy; mw = 3u; break;
-        case 'z': kind = kSpUtcOff; mw = 9u; out.has_tz = 1u; break;
-        case 'a': kind = kSpWdayAbbr; mw = 3u; break;
-        case 'A': kind = kSpWdayFull; mw = 9u; break;
-        case 'w': kind = kSpWday06; mw = 1u; break;
-        case 'u': kind = kSpWday17; mw = 1u; break;
-        default: return false;
-        }
-        if (!push_tok(kind, mw)) return false;
-    }
-    if (!flush_lit(cur_lit_start, cur_lit_len)) return false;
-    out.num_toks = ntoks;
-    return true;
-}
-
-__device__ __forceinline__ bool IsAsciiSpaceDev(uint8_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-}
-
-__device__ __forceinline__ uint8_t ToLowerAsciiDev(uint8_t c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + 32u) : c;
-}
-
-__device__ __forceinline__ bool IsLeapYearStrpDev(int32_t y) {
-    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
-}
-
-__device__ __forceinline__ int32_t DaysInMonthStrpDev(int32_t y, int32_t m) {
-    static constexpr uint8_t kDim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (m < 1 || m > 12) return 0;
-    return (m == 2 && IsLeapYearStrpDev(y)) ? 29 : static_cast<int32_t>(kDim[m - 1]);
-}
-
-__device__ __forceinline__ int64_t CivilToDaysStrpDev(int32_t y, int32_t m, int32_t d) {
-    const int64_t yr = static_cast<int64_t>(y) - (m <= 2 ? 1 : 0);
-    const int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
-    const uint64_t yoe = static_cast<uint64_t>(yr - era * 400);
-    const uint64_t doy = (153ULL * static_cast<uint64_t>(m + (m > 2 ? -3 : 9)) + 2ULL) / 5ULL +
-                         static_cast<uint64_t>(d) - 1ULL;
-    const uint64_t doe = yoe * 365ULL + yoe / 4ULL - yoe / 100ULL + doy;
-    return era * 146097LL + static_cast<int64_t>(doe) - 719468LL;
-}
-
-__device__ __forceinline__ bool MatchCiWordExactDev(const uint8_t *p, uint32_t pos, uint32_t len,
-                                                    const char *word, uint32_t wlen) {
-    if (pos + wlen > len) return false;
-    for (uint32_t i = 0u; i < wlen; ++i) {
-        if (ToLowerAsciiDev(p[pos + i]) != static_cast<uint8_t>(word[i])) return false;
-    }
-    uint32_t tail = pos + wlen;
-    while (tail < len && IsAsciiSpaceDev(p[tail])) ++tail;
-    return tail == len;
-}
-
-__device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const uint8_t *p,
-                                                    uint32_t len, int64_t &ts_out) {
-    int32_t year = 1900, month = 1, day = 1, hour = 0, minute = 0, sec = 0, sub_ns = 0;
-    int32_t ampm = 0; // 0=none, 1=AM, 2=PM
-    int32_t doy_val = 0;
-    bool has_numeric_md = false;
-    int32_t tz_off_sec = 0;
-    uint32_t pos = 0u;
-    while (pos < len && IsAsciiSpaceDev(p[pos])) ++pos;
-
-    // DuckDB 1.3.0 StrpTimeFormat::Parse skips leading ASCII whitespace unconditionally, then
-    // checks 'infinity', '-infinity', 'epoch' before format-token matching; strptime returns
-    // special value while try_strptime's TryToTimestamp returns default {1900,1,1,0,0,0}.
-    {
-        int32_t special_kind = 0; // 1=inf, 2=-inf, 3=epoch
-        if (MatchCiWordExactDev(p, pos, len, "infinity", 8u)) special_kind = 1;
-        else if (MatchCiWordExactDev(p, pos, len, "-infinity", 9u)) special_kind = 2;
-        else if (MatchCiWordExactDev(p, pos, len, "epoch", 5u)) special_kind = 3;
-        if (special_kind != 0) {
-            if (prog.try_mode == 1u) {
-                const int64_t d1900 = CivilToDaysStrpDev(1900, 1, 1);
-                ts_out = prog.ns_mode ? (d1900 * 86400000000000LL) : (d1900 * 86400000000LL);
-                return true;
-            }
-            if (special_kind == 1) ts_out = INT64_MAX;
-            else if (special_kind == 2) ts_out = -INT64_MAX;
-            else ts_out = 0LL;
-            return true;
-        }
-    }
-
-    static constexpr const char *kMonAbbr[12] = {
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
-    };
-    static constexpr const char *kMonFull[12] = {
-        "january", "february", "march", "april", "may", "june",
-        "july", "august", "september", "october", "november", "december"
-    };
-    static constexpr uint8_t kMonFullLen[12] = {7, 8, 5, 5, 3, 4, 4, 6, 9, 7, 8, 8};
-    static constexpr const char *kWdayAbbr[7] = {
-        "sun", "mon", "tue", "wed", "thu", "fri", "sat"
-    };
-    static constexpr const char *kWdayFull[7] = {
-        "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"
-    };
-    static constexpr uint8_t kWdayFullLen[7] = {6, 6, 7, 9, 8, 6, 8};
-
-    for (uint8_t t = 0u; t < prog.num_toks; ++t) {
-        const StrpTok tok = prog.toks[t];
-        if (tok.kind == kSpLit) {
-            uint8_t l = 0u;
-            while (l < tok.lit_len) {
-                const uint8_t lc = prog.lits[tok.lit_off + l];
-                if (IsAsciiSpaceDev(lc)) {
-                    if (pos >= len || !IsAsciiSpaceDev(p[pos])) return false;
-                    while (pos < len && IsAsciiSpaceDev(p[pos])) ++pos;
-                    while (l < tok.lit_len && IsAsciiSpaceDev(prog.lits[tok.lit_off + l])) ++l;
-                } else {
-                    if (pos >= len || p[pos] != lc) return false;
-                    ++pos;
-                    ++l;
-                }
-            }
-            continue;
-        }
-        if (tok.kind == kSpAmPm) {
-            if (pos + 2u > len) return false;
-            const uint8_t c0 = ToLowerAsciiDev(p[pos]);
-            const uint8_t c1 = ToLowerAsciiDev(p[pos + 1u]);
-            if (c1 != 'm' || (c0 != 'a' && c0 != 'p')) return false;
-            ampm = (c0 == 'p') ? 2 : 1;
-            pos += 2u;
-            continue;
-        }
-        if (tok.kind == kSpMonthAbbr) {
-            if (pos + 3u > len) return false;
-            int32_t found = -1;
-            for (int32_t m = 0; m < 12; ++m) {
-                if (ToLowerAsciiDev(p[pos]) == static_cast<uint8_t>(kMonAbbr[m][0]) &&
-                    ToLowerAsciiDev(p[pos + 1u]) == static_cast<uint8_t>(kMonAbbr[m][1]) &&
-                    ToLowerAsciiDev(p[pos + 2u]) == static_cast<uint8_t>(kMonAbbr[m][2])) {
-                    found = m + 1;
-                    break;
-                }
-            }
-            if (found < 0) return false;
-            month = found;
-            pos += 3u;
-            continue;
-        }
-        if (tok.kind == kSpMonthFull) {
-            int32_t found = -1;
-            for (int32_t m = 0; m < 12; ++m) {
-                const uint32_t ml = kMonFullLen[m];
-                if (pos + ml <= len) {
-                    bool eq = true;
-                    for (uint32_t k = 0u; k < ml; ++k) {
-                        if (ToLowerAsciiDev(p[pos + k]) != static_cast<uint8_t>(kMonFull[m][k])) {
-                            eq = false; break;
-                        }
-                    }
-                    if (eq) { found = m + 1; pos += ml; break; }
-                }
-            }
-            if (found < 0) return false;
-            month = found;
-            continue;
-        }
-        if (tok.kind == kSpWdayAbbr) {
-            if (pos + 3u > len) return false;
-            bool ok_w = false;
-            for (int32_t w = 0; w < 7; ++w) {
-                if (ToLowerAsciiDev(p[pos]) == static_cast<uint8_t>(kWdayAbbr[w][0]) &&
-                    ToLowerAsciiDev(p[pos + 1u]) == static_cast<uint8_t>(kWdayAbbr[w][1]) &&
-                    ToLowerAsciiDev(p[pos + 2u]) == static_cast<uint8_t>(kWdayAbbr[w][2])) {
-                    ok_w = true;
-                    break;
-                }
-            }
-            if (!ok_w) return false;
-            pos += 3u;
-            continue;
-        }
-        if (tok.kind == kSpWdayFull) {
-            bool ok_w = false;
-            for (int32_t w = 0; w < 7; ++w) {
-                const uint32_t wl = kWdayFullLen[w];
-                if (pos + wl <= len) {
-                    bool eq = true;
-                    for (uint32_t k = 0u; k < wl; ++k) {
-                        if (ToLowerAsciiDev(p[pos + k]) != static_cast<uint8_t>(kWdayFull[w][k])) {
-                            eq = false; break;
-                        }
-                    }
-                    if (eq) { ok_w = true; pos += wl; break; }
-                }
-            }
-            if (!ok_w) return false;
-            continue;
-        }
-        if (tok.kind == kSpUtcOff) {
-            if (!tenzza::common::text::utc_offset::ParseUtcOffset(p, len, pos, tz_off_sec)) return false;
-            continue;
-        }
-        // Numeric specifier
-        uint64_t val = 0ULL;
-        uint32_t digs = 0u;
-        while (pos < len && digs < tok.max_w && p[pos] >= '0' && p[pos] <= '9') {
-            val = val * 10ULL + static_cast<uint64_t>(p[pos] - '0');
-            ++pos;
-            ++digs;
-        }
-        if (digs == 0u) return false;
-        switch (tok.kind) {
-        case kSpYear4: year = static_cast<int32_t>(val); break;
-        case kSpYear2:
-            if (val >= 100ULL) return false;
-            year = (val >= 69ULL) ? (1900 + static_cast<int32_t>(val)) : (2000 + static_cast<int32_t>(val));
-            break;
-        case kSpMonth:
-            if (val < 1ULL || val > 12ULL) return false;
-            month = static_cast<int32_t>(val);
-            has_numeric_md = true;
-            break;
-        case kSpDay:
-            if (val < 1ULL || val > 31ULL) return false;
-            day = static_cast<int32_t>(val);
-            has_numeric_md = true;
-            break;
-        case kSpHour24:
-            if (val >= 24ULL) return false;
-            hour = static_cast<int32_t>(val);
-            break;
-        case kSpHour12:
-            if (val < 1ULL || val > 12ULL) return false;
-            hour = static_cast<int32_t>(val);
-            break;
-        case kSpMin:
-            if (val >= 60ULL) return false;
-            minute = static_cast<int32_t>(val);
-            break;
-        case kSpSec:
-            if (val >= 60ULL) return false;
-            sec = static_cast<int32_t>(val);
-            break;
-        case kSpMicros:
-            for (; digs < 6u; ++digs) val *= 10ULL;
-            sub_ns = static_cast<int32_t>(val * 1000ULL);
-            break;
-        case kSpMillis:
-            for (; digs < 3u; ++digs) val *= 10ULL;
-            sub_ns = static_cast<int32_t>(val * 1000000ULL);
-            break;
-        case kSpNanos:
-            for (; digs < 9u; ++digs) val *= 10ULL;
-            sub_ns = static_cast<int32_t>(val);
-            break;
-        case kSpDoy:
-            if (val < 1ULL || val > 366ULL) return false;
-            // Numeric month/day takes precedence. Named months do not
-            // suppress an ordinal day, and two active ordinals conflict.
-            if (!has_numeric_md && doy_val != 0) return false;
-            doy_val = static_cast<int32_t>(val);
-            break;
-        case kSpWday06:
-            if (val > 6ULL) return false;
-            break;
-        case kSpWday17:
-            if (val < 1ULL || val > 7ULL) return false;
-            break;
-        default:
-            return false;
-        }
-    }
-    while (pos < len && IsAsciiSpaceDev(p[pos])) ++pos;
-    if (pos != len) return false;
-    if (ampm != 0) {
-        if (hour < 0 || hour > 12) return false;
-        if (ampm == 1) {
-            if (hour == 12) hour = 0;
-        } else {
-            if (hour != 12) hour += 12;
-        }
-    }
-    int64_t days = 0LL;
-    if (!has_numeric_md && doy_val > 0) {
-        // DuckDB 1.3.0 allows %j == 366 even in non-leap years (rolls over to next Jan 1).
-        days = CivilToDaysStrpDev(year, 1, 1) + static_cast<int64_t>(doy_val - 1);
-    } else {
-        if (day > DaysInMonthStrpDev(year, month)) return false;
-        days = CivilToDaysStrpDev(year, month, day);
-    }
-    if (prog.ns_mode != 0u) {
-        // DuckDB checks the midnight timestamp before adding the time.
-        // TRY_STRPTIME also rejects a finite parse that hits an infinity sentinel.
-        const int64_t seconds = hour * 3600LL + minute * 60LL + sec - tz_off_sec;
-        int64_t midnight = 0LL;
-        if (!tenzza::runtime::semantics::CheckedMulI64(days, 86400000000000LL, midnight) ||
-            !tenzza::runtime::semantics::CheckedAddI64(midnight, seconds * 1000000000LL + sub_ns, ts_out)) {
-            return false;
-        }
-        if (prog.try_mode == 1u && (ts_out == INT64_MAX || ts_out == -INT64_MAX)) return false;
-    } else {
-        ts_out = days * 86400000000LL + static_cast<int64_t>(hour) * 3600000000LL +
-                 static_cast<int64_t>(minute) * 60000000LL + static_cast<int64_t>(sec) * 1000000LL +
-                 static_cast<int64_t>((sub_ns + 500) / 1000) - static_cast<int64_t>(tz_off_sec) * 1000000LL;
-    }
-    return true;
-}
+namespace time_parse = tenzza::common::text::temporal;
 
 struct StrptimeDictOp {
-    StrpProg prog;
+    time_parse::StrpProg prog;
     __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, int64_t &out_v,
                                                uint8_t &err_m) const {
         // 1-symbol FSST leading-byte early reject for numeric-leading formats (e.g. %Y-%m-%d):
         // rejects non-date strings like URLs after reading 1 FSST symbol instead of full decode.
         if (sp.is_fsst != 0u && prog.num_toks > 0u) {
             const uint8_t k0 = prog.toks[0].kind;
-            const bool num0 = (k0 >= kSpYear4 && k0 <= kSpNanos) || k0 == kSpDoy ||
-                              k0 == kSpWday06 || k0 == kSpWday17;
+            const bool num0 = (k0 >= time_parse::kSpYear4 && k0 <= time_parse::kSpNanos) || k0 == time_parse::kSpDoy ||
+                              k0 == time_parse::kSpWday06 || k0 == time_parse::kSpWday17;
             if (num0) {
                 ExtFsstCursor cur{};
                 uint8_t b = 0u;
                 bool got = false;
                 while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
-                    if (!IsAsciiSpaceDev(b)) { got = true; break; }
+                    if (!time_parse::IsAsciiSpace(b)) { got = true; break; }
                 }
                 if (!got || !((b >= '0' && b <= '9') || b == '-' || b == 'i' || b == 'I' ||
                               b == 'e' || b == 'E')) {
@@ -977,14 +544,14 @@ struct StrptimeDictOp {
             err_m |= kDictEntryStateOvf;
             return false;
         }
-        if (ParseStrptimeRowDev(prog, ptr, slen, out_v)) return true;
+        if (time_parse::ParseStrptimeRow(prog, ptr, slen, out_v)) return true;
         if (prog.try_mode == 0u) err_m |= static_cast<uint8_t>(kDynFlagRangeErr);
         return false;
     }
 };
 
 template <bool SrcFsst>
-__global__ void StrptimeKernel(ExtStrInputDev src, StrpProg prog,
+__global__ void StrptimeKernel(ExtStrInputDev src, time_parse::StrpProg prog,
                                const uint64_t *__restrict__ d_filter_bits, uint64_t row_count,
                                int64_t *__restrict__ dst_i64, uint64_t *__restrict__ dst_valid,
                                uint32_t *__restrict__ d_flags) {
@@ -1014,7 +581,7 @@ __global__ void StrptimeKernel(ExtStrInputDev src, StrpProg prog,
                                              SrcFsst ? kDynFsstStackBuf : 0u, ptr, slen)) {
                     l_err |= kExtFlagUnsup;
                     l_null = 1u;
-                } else if (ParseStrptimeRowDev(prog, ptr, slen, ts_v)) {
+                } else if (time_parse::ParseStrptimeRow(prog, ptr, slen, ts_v)) {
                     vf = 1u;
                 } else if (prog.try_mode != 0u) {
                     l_null = 1u;
@@ -1137,13 +704,10 @@ inline int32_t EvalDecompPathAccentsStrptimeHost(const TenzzaColumnView *inputs,
 
     // 2. STRPTIME / TRY_STRPTIME / TRY(STRPTIME)
     if (mode == TENZZA_STR_DYN_STRPTIME) {
-        const uint8_t try_mode = ((dst_out->_reserved_m2 & 4ULL) != 0ULL)
-                                     ? 2u
-                                     : (((dst_out->_reserved_m2 & 1ULL) != 0ULL) ? 1u : 0u);
-        const uint8_t ns_mode = ((dst_out->_reserved_m2 & 2ULL) != 0ULL) ? 1u : 0u;
+        const uint64_t flags = dst_out->_reserved_m2;
         ResetOutView(dst_out, TENZZA_DTYPE_I64);
-        StrpProg prog{};
-        if (!CompileStrptimeFormatHost(h_sep_or_null, sep_len, try_mode, ns_mode, prog)) {
+        time_parse::StrpProg prog{};
+        if (!time_parse::CompileStrptimeFormat(h_sep_or_null, sep_len, flags, prog)) {
             return TENZZA_STRING_ERR_UNSUPPORTED_OP;
         }
         if (src.row_count == 0ULL || nrows == 0ULL) return TENZZA_STRING_OK;

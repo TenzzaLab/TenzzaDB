@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Extended GPU Temporal Operators (TENZZA_STR_DYN_TEMPORAL_EXT = 78):
 //   1. AGE(ts1, ts2) -> INTERVAL
 //   2. MAKE_TIME(h, m, s_f64) -> TIME
@@ -17,6 +18,7 @@
 #include "string/string_extended_ops_common.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "common/semantics/interval_micros.hpp"
+#include "common/semantics/datetime_calendar.hpp"
 
 #include <cmath>
 
@@ -148,62 +150,16 @@ __device__ __forceinline__ bool ComputeAgeDev(int64_t ts1, int64_t ts2, TenzzaI1
     return true;
 }
 
-__device__ __forceinline__ bool FitsInt32Dev(int64_t v) {
-    return v >= INT32_MIN && v <= INT32_MAX;
-}
+namespace calendar = tenzza::common::calendar;
 
-__device__ __forceinline__ uint32_t MakeTimeDev(int64_t h, int64_t m, double s, int64_t &time_us_out) {
-    if (!FitsInt32Dev(h) || !FitsInt32Dev(m) || !isfinite(s) ||
-        nearbyint(s) < INT32_MIN || nearbyint(s) > INT32_MAX) return kTempFlagInvalidInput;
-    // DuckDB truncates seconds in [0,60], otherwise uses a checked integer cast.
-    const int64_t sec = static_cast<int64_t>((s < 0.0 || s > 60.0) ? nearbyint(s) : s);
-    const int64_t us = llround((s - static_cast<double>(sec)) * 1000000.0);
-    if (h < 0 || h > 24 || m < 0 || m >= 60 || sec < 0 || sec > 60 || us < 0 || us > 1000000 ||
-        (h == 24 && (m || sec || us))) return kTempFlagConvErr;
-    time_us_out = h * 3600000000LL + m * 60000000LL + sec * 1000000LL + us;
-    return 0u;
-}
-
-__device__ __forceinline__ int64_t FloorDivDev(int64_t a, int64_t b) {
-    int64_t q = a / b;
-    int64_t r = a % b;
-    if (r < 0LL) --q;
-    return q;
-}
-
-// ICU sets calendar fields leniently. Normalize the month before converting
-// the first of the month, then let day and time carry across civil boundaries.
-__device__ __forceinline__ uint32_t MakeTimestampTzDev(
-    int64_t year, int64_t month, int64_t day, int64_t hour, int64_t minute,
-    double seconds, int32_t offset_minutes, int64_t &utc_us) {
-    if (month == INT64_MIN) return kDynFlagRangeErr;
-    if (year < 0) ++year;
-    --month;
-    const double sec = nearbyint(seconds);
-    if (!FitsInt32Dev(year) || !FitsInt32Dev(month) || !FitsInt32Dev(day) ||
-        !FitsInt32Dev(hour) || !FitsInt32Dev(minute) || !isfinite(sec) ||
-        sec < INT32_MIN || sec > INT32_MAX) return kTempFlagInvalidInput;
-    const int64_t years = FloorDivDev(month, 12LL);
-    if (!FitsInt32Dev(year + years)) return kTempFlagConvErr;
-    const auto y = static_cast<int32_t>(year + years);
-    const auto mo = static_cast<int32_t>(month - years * 12LL + 1LL);
-    const int64_t days = CivilToDaysR8Dev(y, mo, 1) + day - 1LL;
-    const double fraction_ms = (seconds - sec) * 1000.0;
-    const int64_t ms = static_cast<int64_t>(fraction_ms);
-    const int64_t us = llround((fraction_ms - static_cast<double>(ms)) * 1000.0);
-    const __int128 millis = static_cast<__int128>(days) * 86400000LL + hour * 3600000LL +
-        (minute - offset_minutes) * 60000LL + static_cast<int64_t>(sec) * 1000LL + ms;
-    // ICU's UDate stores milliseconds in a double. Match its rounding before
-    // restoring sub-millisecond precision and range-checking the date floor.
-    if (millis < INT64_MIN / 1000LL || millis > INT64_MAX / 1000LL) return kTempFlagConvErr;
-    const double udate = static_cast<double>(static_cast<int64_t>(millis));
-    const __int128 base = static_cast<__int128>(static_cast<int64_t>(udate)) * 1000LL;
-    const __int128 result = base + us;
-    constexpr int64_t day_us = 86400000000LL;
-    if (base < INT64_MIN || base > INT64_MAX || result < (INT64_MIN / day_us) * day_us ||
-        result > INT64_MAX) return kTempFlagConvErr;
-    utc_us = static_cast<int64_t>(result);
-    return 0u;
+__device__ __forceinline__ uint32_t TemporalErrorFlag(calendar::TemporalStatus status) {
+    switch (status) {
+    case calendar::TemporalStatus::InvalidInput: return kTempFlagInvalidInput;
+    case calendar::TemporalStatus::Conversion: return kTempFlagConvErr;
+    case calendar::TemporalStatus::Range: return kDynFlagRangeErr;
+    case calendar::TemporalStatus::Ok: return 0u;
+    }
+    return kTempFlagInvalidInput;
 }
 
 __device__ __forceinline__ int64_t ConvertTsResToUsDev(int64_t raw, uint8_t res_kind) {
@@ -218,7 +174,7 @@ __device__ __forceinline__ int64_t ConvertTsResToUsDev(int64_t raw, uint8_t res_
     }
     if (res_kind == 3u) {
         if (raw == INT64_MAX || raw == -INT64_MAX || raw == INT64_MIN) return raw;
-        return FloorDivDev(raw, 1000LL);
+        return calendar::FloorDivI64(raw, 1000LL);
     }
     return raw;
 }
@@ -250,12 +206,12 @@ __device__ __forceinline__ bool EvalExtractTsResDev(int64_t raw, uint8_t res_kin
     if (unit == 18u) {
         if (res_kind == 1u) f64_out = static_cast<double>(raw);
         else if (res_kind == 2u) f64_out = static_cast<double>(raw) / 1000.0;
-        else if (res_kind == 3u) f64_out = static_cast<double>(FloorDivDev(raw, 1000LL)) / 1000000.0;
+        else if (res_kind == 3u) f64_out = static_cast<double>(calendar::FloorDivI64(raw, 1000LL)) / 1000000.0;
         else f64_out = static_cast<double>(raw) / 1000000.0;
         return true;
     }
     const int64_t ts_us = ConvertTsResToUsDev(raw, res_kind);
-    if (unit == 19u) { i64_out = FloorDivDev(ts_us, 1000LL); return true; }
+    if (unit == 19u) { i64_out = calendar::FloorDivI64(ts_us, 1000LL); return true; }
     if (unit == 20u) { i64_out = ts_us; return true; }
     if (unit == 21u) { i64_out = (res_kind == 3u) ? raw : (ts_us * 1000LL); return true; }
     int32_t y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0, us = 0;
@@ -327,12 +283,12 @@ __device__ __forceinline__ int64_t EvalDateDiffTsUsDev(int64_t ts1_us, int64_t t
         else if (unit == 8u) div = 1000000LL;
         else if (unit == 9u) div = 1000LL;
         if (is_sub != 0u) return (ts2_us - ts1_us) / div;
-        return FloorDivDev(ts2_us, div) - FloorDivDev(ts1_us, div);
+        return calendar::FloorDivI64(ts2_us, div) - calendar::FloorDivI64(ts1_us, div);
     }
     if (unit == 4u) {
         if (is_sub != 0u) return (ts2_us - ts1_us) / (7LL * 86400000000LL);
-        const int64_t d1 = FloorDivDev(ts1_us, 86400000000LL);
-        const int64_t d2 = FloorDivDev(ts2_us, 86400000000LL);
+        const int64_t d1 = calendar::FloorDivI64(ts1_us, 86400000000LL);
+        const int64_t d2 = calendar::FloorDivI64(ts2_us, 86400000000LL);
         return (d2 - d1) / 7LL;
     }
     int32_t y1 = 0, mo1 = 0, d1 = 0, h1 = 0, mi1 = 0, s1 = 0, u1 = 0;
@@ -436,7 +392,7 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     const double sv = (dt2 == TENZZA_DTYPE_F64)
                                           ? static_cast<const double *>(d2)[s2]
                                           : static_cast<double>(read_i64(d2, dt2, s2));
-                    const uint32_t err = MakeTimeDev(h, m, sv, t_us);
+                    const uint32_t err = TemporalErrorFlag(calendar::MakeTimeStatus(h, m, sv, t_us));
                     l_err |= err;
                     vf = (err == 0u);
                 }
@@ -447,8 +403,9 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     static_cast<int64_t *>(dst)[row] = 0LL;
                 } else {
                     const int64_t value = read_i64(d0, dt0, s0);
-                    if (value == INT64_MAX || value == -INT64_MAX) l_err |= kTempFlagConvErr;
-                    else vf = 1u;
+                    const uint32_t err = TemporalErrorFlag(calendar::MakeTimestampNsStatus(value));
+                    l_err |= err;
+                    vf = (err == 0u);
                     static_cast<int64_t *>(dst)[row] = value;
                 }
             } else if (subop == kTempOpMakeTstz6) {
@@ -471,7 +428,8 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     const int64_t h = static_cast<const int64_t *>(d3)[s3];
                     const int64_t mi = static_cast<const int64_t *>(d4)[s4];
                     const double sec_d = static_cast<const double *>(d5)[s5];
-                    const uint32_t err = MakeTimestampTzDev(y, mo, dd, h, mi, sec_d, p0, utc_us);
+                    const uint32_t err = TemporalErrorFlag(
+                        calendar::MakeTimestampTzStatus(y, mo, dd, h, mi, sec_d, p0, utc_us));
                     l_err |= err;
                     vf = (err == 0u);
                 }
@@ -602,7 +560,7 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     int32_t d_out = 0;
                     if (out_us == INT64_MAX) d_out = INT32_MAX;
                     else if (out_us == -INT64_MAX) d_out = -INT32_MAX;
-                    else d_out = static_cast<int32_t>(FloorDivDev(out_us, 86400000000LL));
+                    else d_out = static_cast<int32_t>(calendar::FloorDivI64(out_us, 86400000000LL));
                     static_cast<int32_t *>(dst)[row] = d_out;
                 } else {
                     static_cast<int64_t *>(dst)[row] = out_us;

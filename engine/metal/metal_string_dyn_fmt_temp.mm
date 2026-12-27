@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Math, Interval, Strptime, Printf/Format, Temporal-Ext,
 // and Cast-Ext Operators (TenzzaStringDynamicMode 37..40, 63, 65, 77..79).
 // Backed by single-source engine/common/ semantics, calendar, float, and printf/cast headers.
@@ -6,6 +7,8 @@
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
 #include "common/semantics/datetime_calendar.hpp"
+#include "common/semantics/interval_micros.hpp"
+#include "common/text_and_format/temporal_parsing.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "common/semantics/soft_f64_i128.hpp"
 #include "common/text_and_format/float_format.hpp"
@@ -26,6 +29,7 @@ namespace {
 
 using namespace tenzza::common::calendar;
 namespace sem = tenzza::common::semantics;
+namespace time_parse = tenzza::common::text::temporal;
 namespace pf = tenzza::common::text::printf_cast;
 
 constexpr double kDuckDbPi = 3.14159265358979323846;
@@ -313,244 +317,11 @@ inline int64_t gcdI64(int64_t a, int64_t b, bool &ovf) {
 }
 
 inline bool isSpaceByte(uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
-inline uint8_t toLowerByte(uint8_t c) { return (c >= 'A' && c <= 'Z') ? uint8_t(c + 32u) : c; }
 inline int32_t hexVal(uint8_t c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
-}
-
-// ---------------------------------------------------------------------------
-// STRPTIME Compiler & Evaluator (Mode 63)
-// ---------------------------------------------------------------------------
-
-enum StrpTokKind : uint8_t {
-    kSpLit = 0u, kSpYear4 = 1u, kSpYear2 = 2u, kSpMonth = 3u, kSpDay = 4u,
-    kSpHour24 = 5u, kSpHour12 = 6u, kSpMin = 7u, kSpSec = 8u,
-    kSpMicros = 9u, kSpMillis = 10u, kSpNanos = 11u, kSpAmPm = 12u,
-    kSpMonthAbbr = 13u, kSpMonthFull = 14u, kSpDoy = 15u, kSpUtcOff = 16u,
-    kSpWdayAbbr = 17u, kSpWdayFull = 18u, kSpWday06 = 19u, kSpWday17 = 20u
-};
-struct StrpTok { uint8_t kind, litOff, litLen, maxW; };
-struct StrpProg {
-    uint8_t numToks = 0u, hasTz = 0u, tryMode = 0u, nsMode = 0u;
-    uint8_t lits[128]{};
-    StrpTok toks[48]{};
-};
-
-inline bool compileStrptimeFmt(const char *fmt, uint32_t fmtLen, uint8_t tryMode,
-                               uint8_t nsMode, StrpProg &out) {
-    out = StrpProg{}; out.tryMode = tryMode; out.nsMode = nsMode;
-    if (!fmt || fmtLen == 0u || fmtLen > 128u) return false;
-    uint8_t litUsed = 0u, ntoks = 0u, cs = 0u, cl = 0u;
-    auto pushLitByte = [&](uint8_t b) {
-        if (litUsed >= 128u) return false;
-        if (cl == 0u) cs = litUsed;
-        out.lits[litUsed++] = b; ++cl; return true;
-    };
-    auto flushLit = [&]() {
-        if (cl == 0u) return true;
-        if (ntoks >= 48u) return false;
-        out.toks[ntoks++] = StrpTok{kSpLit, cs, cl, 0u}; cl = 0u; return true;
-    };
-    auto pushTok = [&](uint8_t k, uint8_t mw) {
-        if (ntoks >= 48u) return false;
-        out.toks[ntoks++] = StrpTok{k, 0u, 0u, mw}; return true;
-    };
-    auto pushCh = [&](uint8_t ch) {
-        if (litUsed >= 128u || ntoks >= 48u) return false;
-        out.lits[litUsed] = ch; out.toks[ntoks++] = StrpTok{kSpLit, litUsed++, 1u, 0u}; return true;
-    };
-    for (uint32_t i = 0u; i < fmtLen; ++i) {
-        if (fmt[i] != '%') { if (!pushLitByte(uint8_t(fmt[i]))) return false; continue; }
-        if (i + 1u >= fmtLen) return false;
-        char c = fmt[++i];
-        if (c == '%') { if (!pushLitByte('%')) return false; continue; }
-        if (!flushLit()) return false;
-        if (c == '-') { if (i + 1u >= fmtLen) return false; c = fmt[++i]; }
-        if (c == 'T' || c == 'X') {
-            if (!pushTok(kSpHour24, 2u) || !pushCh(':') || !pushTok(kSpMin, 2u) ||
-                !pushCh(':') || !pushTok(kSpSec, 2u)) return false;
-            continue;
-        }
-        if (c == 'x' || c == 'c') {
-            if (!pushTok(kSpYear4, 4u) || !pushCh('-') || !pushTok(kSpMonth, 2u) ||
-                !pushCh('-') || !pushTok(kSpDay, 2u)) return false;
-            if (c == 'c' && (!pushCh(' ') || !pushTok(kSpHour24, 2u) || !pushCh(':') ||
-                             !pushTok(kSpMin, 2u) || !pushCh(':') || !pushTok(kSpSec, 2u))) return false;
-            continue;
-        }
-        uint8_t kind = 0u, mw = 0u;
-        switch (c) {
-        case 'Y': kind = kSpYear4; mw = 4u; break;     case 'y': kind = kSpYear2; mw = 2u; break;
-        case 'm': kind = kSpMonth; mw = 2u; break;     case 'd': kind = kSpDay; mw = 2u; break;
-        case 'H': kind = kSpHour24; mw = 2u; break;    case 'I': kind = kSpHour12; mw = 2u; break;
-        case 'M': kind = kSpMin; mw = 2u; break;       case 'S': kind = kSpSec; mw = 2u; break;
-        case 'f': kind = kSpMicros; mw = 6u; break;    case 'g': kind = kSpMillis; mw = 3u; break;
-        case 'n': kind = kSpNanos; mw = 9u; break;     case 'p': kind = kSpAmPm; mw = 2u; break;
-        case 'b': case 'h': kind = kSpMonthAbbr; mw = 3u; break;
-        case 'B': kind = kSpMonthFull; mw = 9u; break; case 'j': kind = kSpDoy; mw = 3u; break;
-        case 'z': kind = kSpUtcOff; mw = 9u; out.hasTz = 1u; break;
-        case 'a': kind = kSpWdayAbbr; mw = 3u; break;  case 'A': kind = kSpWdayFull; mw = 9u; break;
-        case 'w': kind = kSpWday06; mw = 1u; break;    case 'u': kind = kSpWday17; mw = 1u; break;
-        default: return false;
-        }
-        if (!pushTok(kind, mw)) return false;
-    }
-    if (!flushLit()) return false;
-    out.numToks = ntoks;
-    return true;
-}
-
-inline int32_t matchCiList(const uint8_t *p, uint32_t &pos, uint32_t len,
-                           const char *const *names, const uint8_t *lens, int32_t count) {
-    for (int32_t i = 0; i < count; ++i) {
-        const uint32_t nl = lens ? uint32_t(lens[i]) : 3u;
-        if (pos + nl > len) continue;
-        bool eq = true;
-        for (uint32_t k = 0u; k < nl; ++k) {
-            if (toLowerByte(p[pos + k]) != uint8_t(names[i][k])) { eq = false; break; }
-        }
-        if (eq) { pos += nl; return i; }
-    }
-    return -1;
-}
-
-inline bool matchCiWordTail(const uint8_t *p, uint32_t pos, uint32_t len, const char *w, uint32_t wl) {
-    if (pos + wl > len) return false;
-    for (uint32_t i = 0u; i < wl; ++i) if (toLowerByte(p[pos + i]) != uint8_t(w[i])) return false;
-    uint32_t tail = pos + wl;
-    while (tail < len && isSpaceByte(p[tail])) ++tail;
-    return tail == len;
-}
-
-inline bool parseStrptimeRow(const StrpProg &prog, const uint8_t *p, uint32_t len, int64_t &tsOut) {
-    int32_t year = 1900, month = 1, day = 1, hour = 0, minute = 0, sec = 0, subNs = 0;
-    int32_t ampm = 0, doyVal = 0, tzOffSec = 0;
-    bool hasMd = false; uint32_t pos = 0u;
-    {
-        uint32_t sp = 0u; while (sp < len && isSpaceByte(p[sp])) ++sp;
-        int32_t spec = matchCiWordTail(p, sp, len, "infinity", 8u) ? 1
-                     : (matchCiWordTail(p, sp, len, "-infinity", 9u) ? 2
-                     : (matchCiWordTail(p, sp, len, "epoch", 5u) ? 3 : 0));
-        if (spec != 0) {
-            if (prog.tryMode != 0u) {
-                const int64_t d1900 = DaysFromCivil(1900, 1, 1);
-                tsOut = prog.nsMode ? (d1900 * 86400000000000ll) : (d1900 * 86400000000ll);
-                return true;
-            }
-            tsOut = (spec == 1) ? INT64_MAX : ((spec == 2) ? -INT64_MAX : 0ll);
-            return true;
-        }
-    }
-    static constexpr const char *kMonA[12] = {"jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"};
-    static constexpr const char *kMonF[12] = {"january","february","march","april","may","june","july","august","september","october","november","december"};
-    static constexpr uint8_t kMonFL[12] = {7,8,5,5,3,4,4,6,9,7,8,8};
-    static constexpr const char *kDayA[7] = {"sun","mon","tue","wed","thu","fri","sat"};
-    static constexpr const char *kDayF[7] = {"sunday","monday","tuesday","wednesday","thursday","friday","saturday"};
-    static constexpr uint8_t kDayFL[7] = {6,6,7,9,8,6,8};
-
-    for (uint8_t t = 0u; t < prog.numToks; ++t) {
-        const StrpTok tok = prog.toks[t];
-        if (tok.kind == kSpLit) {
-            for (uint8_t l = 0u; l < tok.litLen; ) {
-                const uint8_t lc = prog.lits[tok.litOff + l];
-                if (isSpaceByte(lc)) {
-                    if (pos >= len || !isSpaceByte(p[pos])) return false;
-                    while (pos < len && isSpaceByte(p[pos])) ++pos;
-                    while (l < tok.litLen && isSpaceByte(prog.lits[tok.litOff + l])) ++l;
-                } else {
-                    if (pos >= len || p[pos] != lc) return false;
-                    ++pos; ++l;
-                }
-            }
-            continue;
-        }
-        if (tok.kind == kSpAmPm) {
-            if (pos + 2u > len) return false;
-            const uint8_t c0 = toLowerByte(p[pos]), c1 = toLowerByte(p[pos + 1u]);
-            if (c1 != 'm' || (c0 != 'a' && c0 != 'p')) return false;
-            ampm = (c0 == 'p') ? 2 : 1; pos += 2u; continue;
-        }
-        if (tok.kind == kSpMonthAbbr || tok.kind == kSpMonthFull) {
-            const int32_t m = (tok.kind == kSpMonthAbbr)
-                ? matchCiList(p, pos, len, kMonA, nullptr, 12) : matchCiList(p, pos, len, kMonF, kMonFL, 12);
-            if (m < 0) return false;
-            month = m + 1; hasMd = true; continue;
-        }
-        if (tok.kind == kSpWdayAbbr || tok.kind == kSpWdayFull) {
-            const int32_t w = (tok.kind == kSpWdayAbbr)
-                ? matchCiList(p, pos, len, kDayA, nullptr, 7) : matchCiList(p, pos, len, kDayF, kDayFL, 7);
-            if (w < 0) return false;
-            continue;
-        }
-        if (tok.kind == kSpUtcOff) {
-            if (pos >= len) return false;
-            if (p[pos] == 'Z' || p[pos] == 'z') { tzOffSec = 0; ++pos; continue; }
-            int32_t sgn = (p[pos] == '+') ? 1 : ((p[pos] == '-') ? -1 : 0);
-            if (sgn == 0) return false;
-            ++pos;
-            auto d2 = [&](int32_t &v) {
-                if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' || p[pos + 1u] < '0' || p[pos + 1u] > '9') return false;
-                v = (p[pos] - '0') * 10 + (p[pos + 1u] - '0'); pos += 2u; return true;
-            };
-            int32_t hh = 0, mm = 0, ss = 0;
-            if (!d2(hh)) return false;
-            if (pos < len && p[pos] == ':') ++pos;
-            if (d2(mm)) { if (pos < len && p[pos] == ':') ++pos; (void)d2(ss); }
-            if (hh > 23 || mm > 59 || ss > 59) return false;
-            tzOffSec = sgn * (hh * 3600 + mm * 60 + ss); continue;
-        }
-        uint64_t val = 0ull; uint32_t digs = 0u;
-        while (pos < len && digs < tok.maxW && p[pos] >= '0' && p[pos] <= '9') {
-            val = val * 10ull + uint64_t(p[pos++] - '0'); ++digs;
-        }
-        if (digs == 0u) return false;
-        switch (tok.kind) {
-        case kSpYear4: year = int32_t(val); break;
-        case kSpYear2: if (val >= 100ull) return false; year = (val >= 69ull) ? (1900 + int32_t(val)) : (2000 + int32_t(val)); break;
-        case kSpMonth: if (val < 1ull || val > 12ull) return false; month = int32_t(val); hasMd = true; break;
-        case kSpDay: if (val < 1ull || val > 31ull) return false; day = int32_t(val); hasMd = true; break;
-        case kSpHour24: if (val >= 24ull) return false; hour = int32_t(val); break;
-        case kSpHour12: if (val < 1ull || val > 12ull) return false; hour = int32_t(val); break;
-        case kSpMin: if (val >= 60ull) return false; minute = int32_t(val); break;
-        case kSpSec: if (val >= 60ull) return false; sec = int32_t(val); break;
-        case kSpMicros: for (; digs < 6u; ++digs) val *= 10ull; subNs = int32_t(val * 1000ull); break;
-        case kSpMillis: for (; digs < 3u; ++digs) val *= 10ull; subNs = int32_t(val * 1000000ull); break;
-        case kSpNanos: for (; digs < 9u; ++digs) val *= 10ull; subNs = int32_t(val); break;
-        case kSpDoy: if (val < 1ull || val > 366ull) return false; doyVal = int32_t(val); break;
-        case kSpWday06: if (val > 6ull) return false; break;
-        case kSpWday17: if (val < 1ull || val > 7ull) return false; break;
-        default: return false;
-        }
-    }
-    while (pos < len && isSpaceByte(p[pos])) ++pos;
-    if (pos != len) return false;
-    if (ampm != 0) {
-        if (hour < 0 || hour > 12) return false;
-        if (ampm == 1) { if (hour == 12) hour = 0; }
-        else if (hour != 12) hour += 12;
-    }
-    int64_t days = 0ll;
-    if (!hasMd && doyVal > 0) {
-        if (doyVal > DaysInYearGregorian(year)) return false;
-        days = DaysFromCivil(year, 1, 1) + int64_t(doyVal - 1);
-    } else {
-        if (day > DaysInMonthGregorian(year, month)) return false;
-        days = DaysFromCivil(year, month, day);
-    }
-    if (prog.nsMode != 0u) {
-        const __int128 totalS = static_cast<__int128>(days) * 86400 + static_cast<__int128>(hour) * 3600 +
-                                static_cast<__int128>(minute) * 60 + static_cast<__int128>(sec) - static_cast<__int128>(tzOffSec);
-        const __int128 totalNs = totalS * 1000000000 + static_cast<__int128>(subNs);
-        if (totalNs >= static_cast<__int128>(INT64_MAX) || totalNs <= static_cast<__int128>(-INT64_MAX)) return false;
-        tsOut = static_cast<int64_t>(totalNs);
-    } else {
-        tsOut = days * kMicrosPerDay + int64_t(hour) * kMicrosPerHour + int64_t(minute) * kMicrosPerMin +
-                int64_t(sec) * kMicrosPerSec + int64_t(subNs / 1000) - int64_t(tzOffSec) * kMicrosPerSec;
-    }
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -683,33 +454,6 @@ inline uint32_t formatIntervalBuf(const TenzzaI128 &packed, uint8_t buf[96]) {
     return len;
 }
 
-inline bool parseTimeStr(const uint8_t *p, uint32_t len, int64_t &usOut) {
-    uint32_t i = 0u;
-    while (i < len && isSpaceByte(p[i])) ++i;
-    while (len > i && isSpaceByte(p[len - 1u])) --len;
-    if (i >= len) return false;
-    auto parseU = [&](uint32_t maxD, uint32_t &outV) {
-        uint32_t d = 0u, v = 0u;
-        while (i < len && d < maxD && p[i] >= '0' && p[i] <= '9') { v = v * 10u + uint32_t(p[i++] - '0'); ++d; }
-        outV = v; return d > 0u;
-    };
-    uint32_t hh = 0u, mm = 0u, ss = 0u, us = 0u;
-    if (!parseU(2u, hh) || i >= len || p[i++] != ':' || !parseU(2u, mm)) return false;
-    if (i < len && p[i] == ':') {
-        ++i; if (!parseU(2u, ss)) return false;
-        if (i < len && p[i] == '.') {
-            ++i; uint32_t fd = 0u;
-            while (i < len && p[i] >= '0' && p[i] <= '9') { if (fd < 6u) us = us * 10u + uint32_t(p[i] - '0'); ++fd; ++i; }
-            if (fd == 0u) return false;
-            while (fd < 6u) { us *= 10u; ++fd; }
-        }
-    }
-    if (i != len || hh > 24u || mm >= 60u || ss >= 60u) return false;
-    if (hh == 24u && (mm != 0u || ss != 0u || us != 0u)) return false;
-    usOut = int64_t(hh) * kMicrosPerHour + int64_t(mm) * kMicrosPerMin + int64_t(ss) * kMicrosPerSec + int64_t(us);
-    return true;
-}
-
 inline bool parseUuidStr(const uint8_t *p, uint32_t len, TenzzaI128 &out) {
     if (len == 0u) return false;
     uint32_t start = 0u, end = len;
@@ -752,65 +496,6 @@ inline bool parseUhugeintStr(const uint8_t *p, uint32_t len, TenzzaI128 &out) {
     }
     if (!anyD) return false;
     out.lo = uint64_t(acc); out.hi = int64_t(uint64_t(acc >> 64u) ^ (1ull << 63u)); return true;
-}
-
-inline bool parseTsResStr(const uint8_t *p, uint32_t len, uint8_t resKind, int64_t &outVal) {
-    uint32_t i = 0u;
-    while (i < len && isSpaceByte(p[i])) ++i;
-    while (len > i && isSpaceByte(p[len - 1u])) --len;
-    if (i >= len) return false;
-    const uint32_t sl = len - i;
-    auto eqCi = [&](const char *w, uint32_t wl) {
-        if (sl != wl) return false;
-        for (uint32_t k = 0u; k < wl; ++k) if (toLowerByte(p[i + k]) != uint8_t(w[k])) return false;
-        return true;
-    };
-    if (eqCi("infinity", 8u)) { outVal = INT64_MAX; return true; }
-    if (eqCi("-infinity", 9u)) { outVal = -INT64_MAX; return true; }
-    if (eqCi("epoch", 5u)) { outVal = 0ll; return true; }
-    bool negY = false;
-    if (p[i] == '-') { negY = true; ++i; }
-    auto parseU = [&](uint32_t maxD, uint32_t &v) {
-        uint32_t d = 0u; v = 0u;
-        while (i < len && d < maxD && p[i] >= '0' && p[i] <= '9') { v = v * 10u + uint32_t(p[i++] - '0'); ++d; }
-        return d > 0u;
-    };
-    uint32_t yy = 0u, mo = 0u, dd = 0u;
-    if (!parseU(6u, yy) || i >= len || (p[i] != '-' && p[i] != '/')) return false;
-    const uint8_t sep = p[i++];
-    if (!parseU(2u, mo) || i >= len || p[i++] != sep || !parseU(2u, dd)) return false;
-    const int32_t year = negY ? -int32_t(yy) : int32_t(yy);
-    if (mo < 1u || mo > 12u || dd < 1u || dd > uint32_t(DaysInMonthGregorian(year, int32_t(mo)))) return false;
-    uint32_t hh = 0u, mi = 0u, ss = 0u, ns = 0u;
-    if (i < len) {
-        if (p[i] != ' ' && p[i] != 'T' && p[i] != 't') return false;
-        ++i; while (i < len && p[i] == ' ') ++i;
-        if (!parseU(2u, hh) || i >= len || p[i++] != ':' || !parseU(2u, mi)) return false;
-        if (i < len && p[i] == ':') {
-            ++i; if (!parseU(2u, ss)) return false;
-            if (i < len && p[i] == '.') {
-                ++i; uint32_t fd = 0u;
-                while (i < len && p[i] >= '0' && p[i] <= '9') { if (fd < 9u) ns = ns * 10u + uint32_t(p[i] - '0'); ++fd; ++i; }
-                if (fd == 0u) return false;
-                while (fd < 9u) { ns *= 10u; ++fd; }
-            }
-        }
-    }
-    if (i != len || hh > 24u || mi >= 60u || ss >= 60u) return false;
-    if (hh == 24u && (mi != 0u || ss != 0u || ns != 0u)) return false;
-    const __int128 totalS = static_cast<__int128>(DaysFromCivil(year, int32_t(mo), int32_t(dd))) * 86400 +
-                            static_cast<__int128>(hh) * 3600 + static_cast<__int128>(mi) * 60 + static_cast<__int128>(ss);
-    if (resKind == 1u || resKind == 2u) {
-        const __int128 us128 = totalS * 1000000 + static_cast<__int128>(ns / 1000u);
-        if (us128 >= static_cast<__int128>(INT64_MAX) || us128 <= static_cast<__int128>(-INT64_MAX)) return false;
-        int64_t uv = static_cast<int64_t>(us128) / ((resKind == 1u) ? 500000ll : 500ll);
-        outVal = ((uv < 0ll) ? (uv - 1ll) : (uv + 1ll)) / 2ll;
-        return true;
-    }
-    const __int128 scaled = totalS * 1000000000 + static_cast<__int128>(ns);
-    if (scaled >= static_cast<__int128>(INT64_MAX) || scaled <= static_cast<__int128>(-INT64_MAX)) return false;
-    outVal = static_cast<int64_t>(scaled);
-    return true;
 }
 
 inline bool measureBlobParse(const uint8_t *p, uint32_t len, uint32_t &outLen) {
@@ -959,12 +644,11 @@ int32_t evalIntervalEpochOrDiff(const TenzzaColumnView *inputs, uint32_t opIn, u
 
 int32_t evalStrptime(const TenzzaColumnView *inputs, uint32_t opIn, const char *fmt, uint32_t fmtLen,
                      const uint64_t *fb, uint64_t fr, TenzzaColumnView *dstOut) {
-    const uint8_t tryMode = ((dstOut->_reserved_m2 & 1ull) != 0ull) ? 1u : 0u;
-    const uint8_t nsMode = ((dstOut->_reserved_m2 & 2ull) != 0ull) ? 1u : 0u;
+    const uint64_t flags = dstOut->_reserved_m2;
     resetOut(dstOut, TENZZA_DTYPE_I64);
     if (opIn != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
-    StrpProg prog{};
-    if (!compileStrptimeFmt(fmt, fmtLen, tryMode, nsMode, prog)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    time_parse::StrpProg prog{};
+    if (!time_parse::CompileStrptimeFormat(fmt, fmtLen, flags, prog)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     bool anyPending = fb && ::m8::isPtrPending(fb);
     StrReader src;
     if (!src.init(inputs[0], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
@@ -978,8 +662,8 @@ int32_t evalStrptime(const TenzzaColumnView *inputs, uint32_t opIn, const char *
         const uint8_t *sp = nullptr; uint32_t slen = 0u;
         if (!bitValid(fb, r) || !src.read(r, sp, slen)) { fo.anyNull = true; continue; }
         int64_t tsV = 0ll;
-        if (parseStrptimeRow(prog, sp, slen, tsV)) { fo.setValid(r); fo.as<int64_t>()[r] = tsV; }
-        else if (prog.tryMode != 0u) fo.anyNull = true;
+        if (time_parse::ParseStrptimeRow(prog, sp, slen, tsV)) { fo.setValid(r); fo.as<int64_t>()[r] = tsV; }
+        else if (prog.try_mode != 0u) fo.anyNull = true;
         else { dstOut->has_nulls = 3u; return TENZZA_STRING_ERR_INVALID_ARG; }
     }
     return fo.finish(dstOut, rows);
@@ -1194,9 +878,10 @@ int32_t evalMathExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *p
                     int64_t deltaUs = 0ll;
                     if (dt1 == TENZZA_DTYPE_F64) {
                         const double dv = in1.at<double>(s1);
-                        const double u = dv * ((p0 == 8) ? 1000000.0 : ((p0 == 9) ? 1000.0 : 1.0));
-                        if (!std::isfinite(dv) || u > 9e18 || u < -9e18) { dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG; }
-                        deltaUs = int64_t(std::llrint(u));
+                        if (!sem::TryIntervalMicros(dv, p0, deltaUs)) {
+                            dstOut->has_nulls = 2u;
+                            return TENZZA_STRING_ERR_INVALID_ARG;
+                        }
                     } else {
                         const int64_t n = (dt1 == TENZZA_DTYPE_I32) ? int64_t(in1.at<int32_t>(s1)) : in1.at<int64_t>(s1);
                         static constexpr int64_t kMul[7] = {7ll*kMicrosPerDay, kMicrosPerDay, kMicrosPerHour, kMicrosPerMin, kMicrosPerSec, 1000ll, 1ll};
@@ -1321,31 +1006,38 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
             if (opIn < 3u || !ok[0] || !ok[1] || !ok[2]) { fo.anyNull = true; continue; }
             const double sv = (ins[2].view.dtype == TENZZA_DTYPE_F64) ? ins[2].at<double>(s[2]) : double(ins[2].readI64(s[2]));
             int64_t tUs = 0ll;
-            if (!MakeTimeChecked(ins[0].readI64(s[0]), ins[1].readI64(s[1]), sv, tUs)) { dstOut->has_nulls = 3u; return TENZZA_STRING_ERR_INVALID_ARG; }
+            const auto status = MakeTimeStatus(ins[0].readI64(s[0]), ins[1].readI64(s[1]), sv, tUs);
+            if (status != TemporalStatus::Ok) {
+                dstOut->has_nulls = static_cast<uint8_t>(status);
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
             fo.setValid(r); fo.as<int64_t>()[r] = tUs;
         } else if (subop == 3u) {
             if (!ok[0]) { fo.anyNull = true; continue; }
-            fo.setValid(r); fo.as<int64_t>()[r] = ins[0].readI64(s[0]);
+            const int64_t ns = ins[0].readI64(s[0]);
+            const auto status = MakeTimestampNsStatus(ns);
+            if (status != TemporalStatus::Ok) {
+                dstOut->has_nulls = static_cast<uint8_t>(status);
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            fo.setValid(r); fo.as<int64_t>()[r] = ns;
         } else if (subop == 4u) {
             if (opIn < 6u || !ok[0] || !ok[1] || !ok[2] || !ok[3] || !ok[4] || !ok[5]) { fo.anyNull = true; continue; }
-            const int64_t y = ins[0].at<int64_t>(s[0]), mo = ins[1].at<int64_t>(s[1]), dd = ins[2].at<int64_t>(s[2]);
-            int64_t tUs = 0ll;
-            if (y < -300000ll || y > 300000ll) { dstOut->has_nulls = 7u; return TENZZA_STRING_ERR_INVALID_ARG; }
-            if (mo < 1ll || mo > 12ll || dd < 1ll || dd > int64_t(DaysInMonthGregorian(y, int32_t(mo))) ||
-                !MakeTimeChecked(ins[3].at<int64_t>(s[3]), ins[4].at<int64_t>(s[4]), ins[5].at<double>(s[5]), tUs)) {
-                dstOut->has_nulls = 3u; return TENZZA_STRING_ERR_INVALID_ARG;
+            int64_t utcUs = 0ll;
+            const auto status = MakeTimestampTzStatus(
+                ins[0].at<int64_t>(s[0]), ins[1].at<int64_t>(s[1]), ins[2].at<int64_t>(s[2]),
+                ins[3].at<int64_t>(s[3]), ins[4].at<int64_t>(s[4]), ins[5].at<double>(s[5]), p0, utcUs);
+            if (status != TemporalStatus::Ok) {
+                dstOut->has_nulls = static_cast<uint8_t>(status);
+                return TENZZA_STRING_ERR_INVALID_ARG;
             }
-            const __int128 totUs = static_cast<__int128>(DaysFromCivil(y, int32_t(mo), int32_t(dd))) * kMicrosPerDay +
-                                   static_cast<__int128>(tUs) - static_cast<__int128>(p0) * kMicrosPerMin;
-            if (totUs >= static_cast<__int128>(INT64_MAX) || totUs <= static_cast<__int128>(-INT64_MAX)) { dstOut->has_nulls = 7u; return TENZZA_STRING_ERR_INVALID_ARG; }
-            fo.setValid(r); fo.as<int64_t>()[r] = int64_t(totUs);
+            fo.setValid(r); fo.as<int64_t>()[r] = utcUs;
         } else if (subop == 5u) {
             if (!ok[0]) { fo.anyNull = true; continue; }
             int32_t months = 0, days = 0; int64_t micros = 0ll; bool bad = false;
             if (ins[0].view.dtype == TENZZA_DTYPE_F64) {
                 const double dv = ins[0].at<double>(s[0]);
-                const double u = dv * ((p0 == 8) ? 1000000.0 : ((p0 == 9) ? 1000.0 : 1.0));
-                if (!std::isfinite(dv) || u > 9e18 || u < -9e18) bad = true; else micros = int64_t(std::llrint(u));
+                bad = !sem::TryIntervalMicros(dv, p0, micros);
             } else {
                 const int64_t n = ins[0].readI64(s[0]);
                 if (p0 >= 1 && p0 <= 5) {
@@ -1497,8 +1189,8 @@ int32_t evalCastExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *h
                 for (uint32_t k = 0u; k < cl; ++k) raw[15u - k] = sp[k];
                 uint64_t lo = 0ull, hi = 0ull; std::memcpy(&lo, raw, 8u); std::memcpy(&hi, raw + 8u, 8u);
                 fo.as<TenzzaI128>()[r] = TenzzaI128{lo, int64_t(hi)}; ok = true;
-            } else if (subop == 2u) { int64_t v = 0ll; ok = parseTimeStr(sp, sl, v); if (ok) fo.as<int64_t>()[r] = v; }
-            else if (subop == 6u) { int64_t v = 0ll; ok = parseTsResStr(sp, sl, p1, v); if (ok) fo.as<int64_t>()[r] = v; }
+            } else if (subop == 2u) { int64_t v = 0ll; ok = time_parse::ParseTime(sp, sl, v); if (ok) fo.as<int64_t>()[r] = v; }
+            else if (subop == 6u) { int64_t v = 0ll; ok = time_parse::ParseTimestampResolution(sp, sl, p1, v); if (ok) fo.as<int64_t>()[r] = v; }
             else if (subop == 3u) { TenzzaI128 v{0ull, 0ll}; ok = parseUuidStr(sp, sl, v); if (ok) fo.as<TenzzaI128>()[r] = v; }
             else { TenzzaI128 v{0ull, 0ll}; ok = parseUhugeintStr(sp, sl, v); if (ok) fo.as<TenzzaI128>()[r] = v; }
             if (ok) fo.setValid(r);
