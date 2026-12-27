@@ -20,6 +20,10 @@ bool EvalExtendedTemporalFunctionOnGpu(ExecRuntimeState &state, const DeviceTabl
                                        const BoundFunctionExpression &fn, const std::string &lname,
                                        ExprLoweringSite site, DeviceColumn &out_col,
                                        const CompiledExprNode *compiled_opt = nullptr);
+bool EvalKeyEncodedTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                    const BoundFunctionExpression &fn, const std::string &lname,
+                                    ExprLoweringSite site, DeviceColumn &out_col,
+                                    const CompiledExprNode &node);
 
 } // namespace tenzza
 } // namespace duckdb

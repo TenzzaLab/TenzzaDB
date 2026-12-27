@@ -3,7 +3,6 @@
 // evaluator over pre-compiled `PhysicalExprPlan` / `CompiledExprNode` trees.
 // Strict -std=c++11; zero Try* definitions; zero static estimates.
 
-#include "abi/nested_column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
@@ -13,7 +12,6 @@
 #include "executor/expr_eval_ext.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/expr_eval_try_op.hpp"
-#include "executor/gpu_micro_ops.hpp"
 #include "executor/gpu_nested_expr.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_chunked_filter_proj.hpp"
@@ -27,9 +25,7 @@
 #include "plan/substring_slice.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
-#include "planner/expr_text_format.hpp"
 #include "planner/fd_strip_and_rewriters.hpp"
-#include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -39,7 +35,6 @@
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -83,22 +78,6 @@ inline const std::string &ResolveNodeFuncName(const BoundFunctionExpression &fn,
     if (!node.canonical_name.empty()) return node.canonical_name;
     scratch = CanonicalFuncName(fn);
     return scratch;
-}
-inline DeviceColumn MakeI32ArangeCol(uint64_t n, int32_t dev) {
-    DeviceColumn c; c.logical_type = LogicalType::INTEGER; c.dtype = TENZZA_DTYPE_I32;
-    c.row_count = n; c.has_nulls = false; c.device_id = dev; c.storage_kind = TENZZA_STORAGE_FLAT;
-    c.data = MakeArangeI32OnGpu(0LL, n, dev);
-    return c;
-}
-inline DeviceColumn WrapFixedArrayFlatElems(const DeviceColumn &arr, const LogicalType &elem_t, uint64_t total_elems, int32_t dev) {
-    DeviceColumn c; c.logical_type = elem_t; c.dtype = arr.fixed_vec_elem_dtype; c.row_count = total_elems;
-    c.device_id = dev; c.storage_kind = TENZZA_STORAGE_FLAT; c.data = arr.data.Share();
-    if (!arr.nested_children.empty() && arr.nested_children[0].has_nulls &&
-        arr.nested_children[0].ValidBitsPtr() != nullptr && arr.nested_children[0].row_count == total_elems) {
-        c.has_nulls = true; c.valid_bits = arr.nested_children[0].valid_bits.Share();
-        c.borrowed_valid_bits = arr.nested_children[0].borrowed_valid_bits;
-    }
-    return c;
 }
 TenzzaLikePatternDesc MakeSingleSegPatternDesc(const std::string &s, bool a_start, bool a_end) {
     TenzzaLikePatternDesc pd; std::memset(&pd, 0, sizeof(pd));
@@ -393,320 +372,6 @@ bool EvalNumericArithOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
     return false;
 }
 
-bool ExtractListOrArrayElementOnGpu(ExecRuntimeState &state, const DeviceColumn &col, int64_t idx_1based, bool idx_is_null,
-                                    const LogicalType &elem_type, const DeviceColumn *parent_null_opt, DeviceColumn &out_col) {
-    const LogicalTypeId cid = col.logical_type.id();
-    if (cid != LogicalTypeId::ARRAY && cid != LogicalTypeId::LIST) return false;
-    const LogicalType &col_elem_t = (cid == LogicalTypeId::ARRAY) ? ArrayType::GetChildType(col.logical_type) : ListType::GetChildType(col.logical_type);
-    if (col_elem_t.IsNested() || col_elem_t != elem_type) return false;
-    const uint64_t rows = col.row_count; const int32_t dev = state.device_id;
-    if (rows == 0ULL) {
-        TenzzaDType edt = TENZZA_DTYPE_I64; if (!TryMapLogicalTypeToBridgeDType(elem_type, edt)) return false;
-        out_col = AllocateDeviceColumn(elem_type, edt, 0ULL, 0ULL, true, dev); return true;
-    }
-    if (idx_is_null || idx_1based == 0LL || idx_1based == std::numeric_limits<int64_t>::min()) {
-        out_col = MakeAllNullColumnOnGpu(elem_type, rows, dev); return true;
-    }
-    const uint64_t max_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-    const bool has_pnull = col.has_nulls && col.ValidBitsPtr() != nullptr;
-    DeviceColumn local_pnull; const DeviceColumn *pnull = nullptr;
-    if (has_pnull) {
-        if (parent_null_opt) pnull = parent_null_opt;
-        else { local_pnull = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, col, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL); pnull = &local_pnull; }
-    }
-    if (col.storage_kind == TENZZA_STORAGE_FIXED_VECTOR) {
-        if (cid != LogicalTypeId::ARRAY) return false;
-        const uint64_t dim = static_cast<uint64_t>(ArrayType::GetSize(col.logical_type));
-        if (dim == 0ULL) return false;
-        const uint64_t abs_k = static_cast<uint64_t>(idx_1based > 0LL ? idx_1based : -idx_1based);
-        if (abs_k > dim) { out_col = MakeAllNullColumnOnGpu(elem_type, rows, dev); return true; }
-        const int64_t idx0 = (idx_1based > 0LL) ? (idx_1based - 1LL) : (static_cast<int64_t>(dim) + idx_1based);
-        if (rows > max_i32 / dim) return false;
-        const uint64_t elem_bytes = DTypeElementBytes(col.fixed_vec_elem_dtype);
-        if (elem_bytes == 0ULL || col.data.Empty() || col.data.SizeBytes() < rows * dim * elem_bytes) return false;
-        DeviceColumn flat_view = WrapFixedArrayFlatElems(col, elem_type, rows * dim, dev);
-        DeviceColumn arange_col = MakeI32ArangeCol(rows, dev);
-        DeviceColumn idx_col;
-        if (pnull) {
-            fused_stage_op::ExprProgBuilder b(2u, TENZZA_DTYPE_I32);
-            const uint8_t r0 = b.Col(0u, 0u, TENZZA_DTYPE_I32), r1 = b.Col(1u, 1u, TENZZA_DTYPE_BOOL);
-            const uint8_t r2 = b.ConstI64(2u, TENZZA_DTYPE_I32, static_cast<int64_t>(dim));
-            const uint8_t r3 = b.Emit(TENZZA_EOP_MULTIPLY, 3u, r0, r2, 0u, TENZZA_DTYPE_I32);
-            const uint8_t r4 = b.ConstI64(4u, TENZZA_DTYPE_I32, idx0);
-            const uint8_t r5 = b.Emit(TENZZA_EOP_ADD, 5u, r3, r4, 0u, TENZZA_DTYPE_I32);
-            const uint8_t r6 = b.ConstI64(6u, TENZZA_DTYPE_I32, -1LL);
-            b.Emit(TENZZA_EOP_CASE_WHEN, 7u, r1, r6, r5, TENZZA_DTYPE_I32);
-            idx_col = RunCompiledProgramOnGpu(state, b.prog, {&arange_col, pnull}, LogicalType::INTEGER);
-        } else {
-            fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I32);
-            const uint8_t r0 = b.Col(0u, 0u, TENZZA_DTYPE_I32), r1 = b.ConstI64(1u, TENZZA_DTYPE_I32, static_cast<int64_t>(dim));
-            const uint8_t r2 = b.Emit(TENZZA_EOP_MULTIPLY, 2u, r0, r1, 0u, TENZZA_DTYPE_I32);
-            const uint8_t r3 = b.ConstI64(3u, TENZZA_DTYPE_I32, idx0);
-            b.Emit(TENZZA_EOP_ADD, 4u, r2, r3, 0u, TENZZA_DTYPE_I32);
-            idx_col = RunCompiledProgramOnGpu(state, b.prog, {&arange_col}, LogicalType::INTEGER);
-        }
-        out_col = GatherColumn(flat_view, idx_col.data.As<int32_t>(), rows, true, dev); state.RecordKernelLaunch(1ULL); return true;
-    }
-    if (col.storage_kind == TENZZA_STORAGE_NESTED_LIST) {
-        if (col.nested_children.empty() || col.nested_children[0].row_count == 0ULL) { out_col = MakeAllNullColumnOnGpu(elem_type, rows, dev); return true; }
-        const DeviceColumn &child = col.nested_children[0];
-        const uint64_t abs_k = static_cast<uint64_t>(idx_1based > 0LL ? idx_1based : -idx_1based);
-        if (abs_k > child.row_count) { out_col = MakeAllNullColumnOnGpu(elem_type, rows, dev); return true; }
-        if (child.row_count > max_i32 || col.offsets.Empty() || col.offsets.SizeBytes() < (rows + 1ULL) * sizeof(uint32_t)) return false;
-        std::shared_ptr<DeviceBuffer> offs_owner(new DeviceBuffer(col.offsets.Share()));
-        auto wrap_off = [&](uint32_t delta) {
-            DeviceColumn o; o.logical_type = LogicalType::INTEGER; o.dtype = TENZZA_DTYPE_I32; o.row_count = rows; o.has_nulls = false;
-            o.device_id = dev; o.storage_kind = TENZZA_STORAGE_FLAT;
-            o.data = DeviceBuffer::Borrow(offs_owner->As<uint32_t>() + delta, rows * sizeof(uint32_t), dev, offs_owner);
-            return o;
-        };
-        DeviceColumn offs_start = wrap_off(0u), offs_end = wrap_off(1u);
-        fused_stage_op::ExprProgBuilder b(pnull ? 3u : 2u, TENZZA_DTYPE_I32);
-        const uint8_t r_st = b.Col(0u, 0u, TENZZA_DTYPE_I32), r_en = b.Col(1u, 1u, TENZZA_DTYPE_I32);
-        const uint8_t r_len = b.Emit(TENZZA_EOP_SUBTRACT, 2u, r_en, r_st, 0u, TENZZA_DTYPE_I32);
-        const uint8_t r_ak = b.ConstI64(3u, TENZZA_DTYPE_I32, static_cast<int64_t>(abs_k));
-        const uint8_t r_ib = b.Emit(TENZZA_EOP_LESS_THAN_OR_EQUAL, 4u, r_ak, r_len, 0u, TENZZA_DTYPE_BOOL);
-        const uint8_t r_off = b.ConstI64(5u, TENZZA_DTYPE_I32, idx_1based > 0LL ? (idx_1based - 1LL) : idx_1based);
-        const uint8_t r_tgt = b.Emit(TENZZA_EOP_ADD, 6u, idx_1based > 0LL ? r_st : r_en, r_off, 0u, TENZZA_DTYPE_I32);
-        const uint8_t r_neg1 = b.ConstI64(7u, TENZZA_DTYPE_I32, -1LL);
-        const uint8_t r_sel = b.Emit(TENZZA_EOP_CASE_WHEN, 8u, r_ib, r_tgt, r_neg1, TENZZA_DTYPE_I32);
-        std::vector<const DeviceColumn *> ins = {&offs_start, &offs_end};
-        if (pnull) { const uint8_t r_pn = b.Col(9u, 2u, TENZZA_DTYPE_BOOL); b.Emit(TENZZA_EOP_CASE_WHEN, 10u, r_pn, r_neg1, r_sel, TENZZA_DTYPE_I32); ins.push_back(pnull); }
-        DeviceColumn idx_col = RunCompiledProgramOnGpu(state, b.prog, ins, LogicalType::INTEGER);
-        out_col = GatherColumn(child, idx_col.data.As<int32_t>(), rows, true, dev); state.RecordKernelLaunch(1ULL); return true;
-    }
-    return false;
-}
-
-bool EvalListOrArrayExtractOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                                 const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode &node) {
-    if ((lname != "array_extract" && lname != "list_extract") || fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) return false;
-    const Expression *src_expr = plan::detail::UnwrapFixedArrayArg(*fn.children[0]);
-    if (!src_expr) src_expr = fn.children[0].get();
-    const LogicalType &arg_t = src_expr->return_type; LogicalType elem_t;
-    if (arg_t.id() == LogicalTypeId::ARRAY) { if (ArrayType::GetSize(arg_t) == 0u) return false; elem_t = ArrayType::GetChildType(arg_t); }
-    else if (arg_t.id() == LogicalTypeId::LIST) elem_t = ListType::GetChildType(arg_t);
-    else return false;
-    if (elem_t.IsNested() || elem_t != fn.return_type) return false;
-    bool idx_null = false; int64_t idx_val = 0LL;
-    if (fn.children[1]->return_type.id() == LogicalTypeId::SQLNULL) idx_null = true;
-    else if (!ExtractConstInt64Value(*fn.children[1], idx_null, idx_val, &state.exec_ctx.client)) return false;
-    const CompiledExprNode *src_cc = (src_expr == fn.children[0].get()) ? GetChildCompiled(node, 0u, *src_expr) : nullptr;
-    DeviceColumn col = EvaluateExprOnGpu(state, input, *src_expr, site, src_cc);
-    return (col.storage_kind == TENZZA_STORAGE_FIXED_VECTOR || col.storage_kind == TENZZA_STORAGE_NESTED_LIST) &&
-           ExtractListOrArrayElementOnGpu(state, col, idx_val, idx_null, elem_t, nullptr, out_col);
-}
-
-bool CastFixedArrayToListOnGpu(ExecRuntimeState &state, const DeviceColumn &arr, const LogicalType &dst, DeviceColumn &out_col) {
-    if (arr.logical_type.id() != LogicalTypeId::ARRAY || dst.id() != LogicalTypeId::LIST) return false;
-    const uint64_t dim = static_cast<uint64_t>(ArrayType::GetSize(arr.logical_type));
-    const LogicalType &elem_t = ArrayType::GetChildType(arr.logical_type);
-    if (dim == 0ULL || elem_t.IsNested() || elem_t != ListType::GetChildType(dst)) return false;
-    const uint64_t rows = arr.row_count; const int32_t dev = state.device_id;
-    if (arr.storage_kind == TENZZA_STORAGE_NESTED_LIST) {
-        DeviceColumn res = ShareColumn(arr); res.logical_type = dst; res.dtype = TENZZA_DTYPE_LIST;
-        res.nested_schema_hash = ComputeNestedSchemaHash(dst); out_col = std::move(res); return true;
-    }
-    if (arr.storage_kind != TENZZA_STORAGE_FIXED_VECTOR) return false;
-    if (rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) / dim) return false;
-    const uint64_t elem_bytes = DTypeElementBytes(arr.fixed_vec_elem_dtype);
-    if (rows > 0ULL && (elem_bytes == 0ULL || arr.data.Empty() || arr.data.SizeBytes() < rows * dim * elem_bytes)) return false;
-    DeviceColumn res; res.logical_type = dst; res.dtype = TENZZA_DTYPE_LIST; res.row_count = rows;
-    res.has_nulls = arr.has_nulls; res.device_id = dev; res.storage_kind = TENZZA_STORAGE_NESTED_LIST;
-    res.nested_schema_hash = ComputeNestedSchemaHash(dst);
-    if (arr.has_nulls) { res.valid_bits = arr.valid_bits.Share(); res.borrowed_valid_bits = arr.borrowed_valid_bits; }
-    if (rows == 0ULL) {
-        res.offsets.Allocate(sizeof(uint32_t), dev); res.offsets.Memset(0, sizeof(uint32_t));
-        res.nested_children.push_back(AllocateDeviceColumn(elem_t, arr.fixed_vec_elem_dtype, 0ULL, 0ULL, true, dev));
-        out_col = std::move(res); return true;
-    }
-    DeviceColumn arange_col = MakeI32ArangeCol(rows + 1ULL, dev);
-    fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I32);
-    const uint8_t r0 = b.Col(0u, 0u, TENZZA_DTYPE_I32), r1 = b.ConstI64(1u, TENZZA_DTYPE_I32, static_cast<int64_t>(dim));
-    b.Emit(TENZZA_EOP_MULTIPLY, 2u, r0, r1, 0u, TENZZA_DTYPE_I32);
-    res.offsets = std::move(RunCompiledProgramOnGpu(state, b.prog, {&arange_col}, LogicalType::INTEGER).data);
-    res.nested_children.push_back(WrapFixedArrayFlatElems(arr, elem_t, rows * dim, dev));
-    out_col = std::move(res); return true;
-}
-
-bool CastFixedArrayToVarcharOnGpu(ExecRuntimeState &state, const DeviceColumn &arr, const LogicalType &target_type, DeviceColumn &out_col) {
-    if (arr.storage_kind != TENZZA_STORAGE_FIXED_VECTOR || arr.logical_type.id() != LogicalTypeId::ARRAY || target_type.id() != LogicalTypeId::VARCHAR) return false;
-    const LogicalType &elem_t = ArrayType::GetChildType(arr.logical_type);
-    const uint64_t dim = static_cast<uint64_t>(ArrayType::GetSize(arr.logical_type));
-    if (dim < 1ULL || dim > 16ULL || elem_t.IsNested() || elem_t.id() == LogicalTypeId::VARCHAR ||
-        elem_t.id() == LogicalTypeId::BLOB || elem_t.id() == LogicalTypeId::INTERVAL || !plan::detail::IsNativeGpuCastPair(elem_t, target_type)) return false;
-    const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
-    if (!sapi.library_loaded || !sapi.string_concat) return false;
-    const int32_t dev = state.device_id;
-    if (arr.row_count == 0ULL) { out_col = AllocateDeviceColumn(target_type, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true, dev); return true; }
-    const bool has_pnull = arr.has_nulls && arr.ValidBitsPtr() != nullptr;
-    DeviceColumn parent_null;
-    if (has_pnull) parent_null = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, arr, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
-    std::vector<DeviceColumn> elem_strs; elem_strs.reserve(static_cast<size_t>(dim));
-    for (uint64_t j = 0ULL; j < dim; ++j) {
-        DeviceColumn elem, estr;
-        if (!ExtractListOrArrayElementOnGpu(state, arr, static_cast<int64_t>(j + 1ULL), false, elem_t, has_pnull ? &parent_null : nullptr, elem) ||
-            !FormatTextOnGpu(state, elem, LogicalType::VARCHAR, estr)) return false;
-        if (estr.IsIndexedStoreRef() || estr.IsTransientDict()) EnsureFlatOnGpu(estr, dev);
-        if (estr.has_nulls || estr.IsStoreRef()) {
-            DeviceColumn en = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, estr, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
-            estr = EvalCaseWhenVarcharLitVmOp(state, en, &estr, true, false, "NULL", false, false, std::string(), LogicalType::VARCHAR);
-        }
-        elem_strs.push_back(std::move(estr));
-    }
-    DeviceColumn inner;
-    if (dim == 1ULL) inner = std::move(elem_strs[0]);
-    else {
-        std::vector<TenzzaColumnView> ivs; ivs.reserve(elem_strs.size());
-        for (size_t j = 0u; j < elem_strs.size(); ++j) ivs.push_back(elem_strs[j].MakeView());
-        fused_stage_op::ScopedRawViewGuard irg(dev);
-        const int32_t irc = sapi.string_concat(ivs.data(), static_cast<uint32_t>(ivs.size()), 2u, ", ", 2u, 0u, &irg.view, dev);
-        if (irc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL) throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: array cast output exceeds 32-bit offset limit");
-        if (irc != TENZZA_STRING_OK) MapStringEngineStatusToDuckDBException(irc, "tenzza_string_concat(array_inner)");
-        inner = fused_stage_op::AdoptRawViewToOwnedColumnOnGpu(irg, LogicalType::VARCHAR, TENZZA_DTYPE_VARCHAR, dev); state.RecordKernelLaunch(1ULL);
-    }
-    DeviceColumn lb = MakeConstantColumnOnGpu(Value("["), LogicalType::VARCHAR, 1ULL, dev);
-    DeviceColumn rb = MakeConstantColumnOnGpu(Value("]"), LogicalType::VARCHAR, 1ULL, dev);
-    TenzzaColumnView wvs[3] = {lb.MakeView(), inner.MakeView(), rb.MakeView()};
-    fused_stage_op::ScopedRawViewGuard wrg(dev);
-    const int32_t wrc = sapi.string_concat(wvs, 3u, 0u, nullptr, 0u, 0u, &wrg.view, dev);
-    if (wrc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL) throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: array cast output exceeds 32-bit offset limit");
-    if (wrc != TENZZA_STRING_OK) MapStringEngineStatusToDuckDBException(wrc, "tenzza_string_concat(array_wrap)");
-    DeviceColumn wrapped = fused_stage_op::AdoptRawViewToOwnedColumnOnGpu(wrg, target_type, TENZZA_DTYPE_VARCHAR, dev);
-    state.RecordVariant("str.concat", "string_concat"); state.RecordKernelLaunch(1ULL);
-    if (has_pnull) wrapped = EvalCaseWhenVarcharLitVmOp(state, parent_null, &wrapped, true, true, std::string(), false, false, std::string(), target_type);
-    out_col = std::move(wrapped); return true;
-}
-
-DeviceColumn UnpackIntervalMicrosOnGpu(ExecRuntimeState &state, const DeviceColumn &iv_in) {
-    DeviceColumn iv = ShareColumn(iv_in); EnsureFlatOnGpu(iv, state.device_id);
-    const uint64_t n = iv.row_count;
-    if (n == 0ULL) return AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL, 0ULL, false, state.device_id);
-    DeviceColumn flat_i64; flat_i64.logical_type = LogicalType::BIGINT; flat_i64.dtype = TENZZA_DTYPE_I64;
-    flat_i64.row_count = n * 2ULL; flat_i64.byte_count = n * 2ULL * sizeof(int64_t);
-    flat_i64.device_id = state.device_id; flat_i64.data = iv.data.Share();
-    DeviceColumn arange = MakeI32ArangeCol(n, state.device_id);
-    DeviceColumn c2 = MakeConstantColumnOnGpu(Value::INTEGER(2), LogicalType::INTEGER, n, state.device_id);
-    DeviceColumn even_ids = EvalBinaryVmOp(state, TENZZA_EOP_MULTIPLY, arange, c2, LogicalType::INTEGER, TENZZA_DTYPE_I32);
-    DeviceColumn lo_col = GatherColumn(flat_i64, even_ids.data.As<int32_t>(), n, false, state.device_id);
-    if (iv.has_nulls && !iv.valid_bits.Empty()) { lo_col.has_nulls = true; lo_col.valid_bits = iv.valid_bits.Share(); }
-    fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I64);
-    b.Col(0, 0, TENZZA_DTYPE_I64); b.ConstI64(1, TENZZA_DTYPE_I64, std::numeric_limits<int64_t>::min());
-    b.Emit(TENZZA_EOP_BIT_XOR, 2, 0, 1, 0, TENZZA_DTYPE_I64);
-    return RunCompiledProgramOnGpu(state, b.prog, {&lo_col}, LogicalType::BIGINT);
-}
-
-std::string NormalizeTimeTzUnit(const std::string &raw) {
-    const std::string lu = StringUtil::Lower(raw);
-    if (lu == "hours") return "hour";
-    if (lu == "minutes") return "minute";
-    if (lu == "seconds") return "second";
-    if (lu == "msecs" || lu == "msec") return "millisecond";
-    if (lu == "usecs" || lu == "usec") return "microsecond";
-    return lu;
-}
-
-bool EvalTimeTzOrTstzUnitOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                               const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col,
-                               const CompiledExprNode *node_opt = nullptr) {
-    if (fn.return_type.IsNested()) return false;
-    std::string unit; const Expression *src_e = nullptr; size_t src_idx = 0u;
-    if (fn.children.size() == 1u && fn.children[0]) { unit = NormalizeTimeTzUnit(lname); src_e = fn.children[0].get(); }
-    else if ((lname == "extract" || lname == "date_part" || lname == "datepart") && fn.children.size() == 2u &&
-             fn.children[0] && fn.children[1] && fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
-        bool un = false; std::string us;
-        if (!ExtractConstVarcharValue(*fn.children[0], un, us)) return false;
-        if (un) {
-            if (fn.children[1]->return_type.id() == LogicalTypeId::TIME_TZ) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-            return false;
-        }
-        unit = NormalizeTimeTzUnit(us); src_e = fn.children[1].get(); src_idx = 1u;
-    } else return false;
-    const CompiledExprNode *src_cc = node_opt ? GetChildCompiled(*node_opt, src_idx, *src_e) : nullptr;
-    const LogicalTypeId sid = src_e->return_type.id();
-    if (sid == LogicalTypeId::TIMESTAMP_TZ && (unit == "timezone" || unit == "timezone_hour" || unit == "timezone_minute")) {
-        if (input.has_filter_bitmask && !input.filter_bitmask.Empty() && input.row_count > 0ULL) {
-            DeviceBuffer owned_ids; const uint32_t *ids_ptr = nullptr; uint64_t surv = input.row_count;
-            if (ResolveFilterSurvivingRowsOnGpu(state, input, owned_ids, ids_ptr, surv) && surv < input.row_count) {
-                if (surv == 0ULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-                DeviceTable sub; sub.row_count = surv; sub.device_id = state.device_id; sub.bindings = input.bindings;
-                sub.columns.reserve(input.columns.size());
-                for (size_t ci = 0u; ci < input.columns.size(); ++ci)
-                    sub.columns.push_back(GatherColumn(input.columns[ci], reinterpret_cast<const int32_t *>(ids_ptr), surv, false, state.device_id));
-                state.RecordKernelLaunch(1ULL); owned_ids.Reset();
-                DeviceColumn sub_out;
-                if (!EvalTimeTzOrTstzUnitOnGpu(state, sub, fn, lname, site, sub_out, node_opt)) return false;
-                out_col = ScatterCompactedColumnToMaskOnGpu(state, sub_out, input.filter_bitmask, input.row_count); return true;
-            }
-        }
-        DeviceColumn src = EvaluateExprOnGpu(state, input, *src_e, site, src_cc), safe_src, local_ts;
-        const int64_t kMaxInf = std::numeric_limits<int64_t>::max(), kMinInf = -kMaxInf, kShiftUs = 3LL * 86400000000LL;
-        {
-            fused_stage_op::ExprProgBuilder sb(1u, TENZZA_DTYPE_I64);
-            sb.Col(0, 0, TENZZA_DTYPE_I64); sb.ConstI64(1, TENZZA_DTYPE_I64, kMaxInf); sb.ConstI64(2, TENZZA_DTYPE_I64, kMinInf);
-            sb.Emit(TENZZA_EOP_EQUAL, 3, 0, 1, 0, TENZZA_DTYPE_BOOL); sb.Emit(TENZZA_EOP_EQUAL, 4, 0, 2, 0, TENZZA_DTYPE_BOOL);
-            sb.Emit(TENZZA_EOP_OR, 5, 3, 4, 0, TENZZA_DTYPE_BOOL); sb.ConstI64(6, TENZZA_DTYPE_I64, 0LL);
-            sb.Emit(TENZZA_EOP_CASE_WHEN, 7, 5, 6, 0, TENZZA_DTYPE_I64);
-            sb.ConstI64(8, TENZZA_DTYPE_I64, kMaxInf - kShiftUs); sb.ConstI64(9, TENZZA_DTYPE_I64, kMinInf + kShiftUs); sb.ConstI64(10, TENZZA_DTYPE_I64, kShiftUs);
-            sb.Emit(TENZZA_EOP_GREATER_THAN, 11, 7, 8, 0, TENZZA_DTYPE_BOOL); sb.Emit(TENZZA_EOP_SUBTRACT, 12, 7, 10, 0, TENZZA_DTYPE_I64);
-            sb.Emit(TENZZA_EOP_CASE_WHEN, 13, 11, 12, 7, TENZZA_DTYPE_I64); sb.Emit(TENZZA_EOP_LESS_THAN, 14, 13, 9, 0, TENZZA_DTYPE_BOOL);
-            sb.Emit(TENZZA_EOP_ADD, 15, 13, 10, 0, TENZZA_DTYPE_I64); sb.Emit(TENZZA_EOP_CASE_WHEN, 16, 14, 15, 13, TENZZA_DTYPE_I64);
-            safe_src = RunCompiledProgramOnGpu(state, sb.prog, {&src}, LogicalType::TIMESTAMP_TZ);
-        }
-        if (!dyn_dispatch::EvalExtendedCastOnGpu(state, input, safe_src, LogicalType::TIMESTAMP, false, local_ts)) return false;
-        fused_stage_op::ExprProgBuilder b(3u, TENZZA_DTYPE_I64);
-        b.Col(0, 0, TENZZA_DTYPE_I64); b.Col(1, 1, TENZZA_DTYPE_I64); b.Col(2, 2, TENZZA_DTYPE_I64);
-        b.ConstI64(3, TENZZA_DTYPE_I64, kMaxInf); b.ConstI64(4, TENZZA_DTYPE_I64, kMinInf);
-        b.Emit(TENZZA_EOP_EQUAL, 5, 0, 3, 0, TENZZA_DTYPE_BOOL); b.Emit(TENZZA_EOP_EQUAL, 6, 0, 4, 0, TENZZA_DTYPE_BOOL);
-        b.Emit(TENZZA_EOP_OR, 7, 5, 6, 0, TENZZA_DTYPE_BOOL); b.Emit(TENZZA_EOP_SUBTRACT, 8, 2, 1, 0, TENZZA_DTYPE_I64);
-        b.ConstI64(9, TENZZA_DTYPE_I64, 1000000LL); b.Emit(TENZZA_EOP_DIVIDE, 10, 8, 9, 0, TENZZA_DTYPE_I64);
-        uint8_t val_reg = 10u;
-        if (unit == "timezone_hour") { b.ConstI64(11, TENZZA_DTYPE_I64, 3600LL); b.Emit(TENZZA_EOP_DIVIDE, 12, 10, 11, 0, TENZZA_DTYPE_I64); val_reg = 12u; }
-        else if (unit == "timezone_minute") {
-            b.ConstI64(11, TENZZA_DTYPE_I64, 3600LL); b.Emit(TENZZA_EOP_MOD, 12, 10, 11, 0, TENZZA_DTYPE_I64);
-            b.ConstI64(13, TENZZA_DTYPE_I64, 60LL); b.Emit(TENZZA_EOP_DIVIDE, 14, 12, 13, 0, TENZZA_DTYPE_I64); val_reg = 14u;
-        }
-        const uint8_t nreg = static_cast<uint8_t>(val_reg + 1u), oreg = static_cast<uint8_t>(val_reg + 2u);
-        b.ConstI64(nreg, TENZZA_DTYPE_I64, 0LL, TENZZA_EXPR_INSTR_FLAG_CONST_NULL); b.Emit(TENZZA_EOP_CASE_WHEN, oreg, 7, nreg, val_reg, TENZZA_DTYPE_I64);
-        DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src, &safe_src, &local_ts}, LogicalType::BIGINT);
-        out_col = (fn.return_type == LogicalType::BIGINT) ? std::move(res) : CastColumnOnGpu(state, res, fn.return_type); return true;
-    }
-    if (sid != LogicalTypeId::TIME_TZ) return false;
-    const bool is_tz = (unit == "timezone" || unit == "timezone_hour" || unit == "timezone_minute");
-    const bool is_time = (unit == "hour" || unit == "minute" || unit == "second" || unit == "millisecond" ||
-                          unit == "milliseconds" || unit == "microsecond" || unit == "microseconds" || unit == "epoch");
-    if (!is_tz && !is_time) return false;
-    DeviceColumn src = EvaluateExprOnGpu(state, input, *src_e, site, src_cc);
-    if (unit == "epoch") {
-        fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_F64);
-        b.Col(0, 0, TENZZA_DTYPE_I64); b.ConstI64(1, TENZZA_DTYPE_I64, 24LL); b.Emit(TENZZA_EOP_BIT_SHR, 2, 0, 1, 0, TENZZA_DTYPE_I64);
-        b.ConstI64(3, TENZZA_DTYPE_I64, 0xFFFFFFFFFFLL); b.Emit(TENZZA_EOP_BIT_AND, 4, 2, 3, 0, TENZZA_DTYPE_I64);
-        b.Emit(TENZZA_EOP_CAST, 5, 4, 0, 0, TENZZA_DTYPE_F64); b.ConstF64(6, 1000000.0); b.Emit(TENZZA_EOP_DIVIDE, 7, 5, 6, 0, TENZZA_DTYPE_F64);
-        DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src}, LogicalType::DOUBLE);
-        out_col = (fn.return_type == LogicalType::DOUBLE) ? std::move(res) : CastColumnOnGpu(state, res, fn.return_type); return true;
-    }
-    fused_stage_op::ExprProgBuilder b(1u, TENZZA_DTYPE_I64); b.Col(0, 0, TENZZA_DTYPE_I64);
-    if (is_tz) {
-        b.ConstI64(1, TENZZA_DTYPE_I64, 0xFFFFFFLL); b.Emit(TENZZA_EOP_BIT_AND, 2, 0, 1, 0, TENZZA_DTYPE_I64);
-        b.ConstI64(3, TENZZA_DTYPE_I64, 57599LL); b.Emit(TENZZA_EOP_SUBTRACT, 4, 3, 2, 0, TENZZA_DTYPE_I64);
-        if (unit == "timezone_hour") { b.ConstI64(5, TENZZA_DTYPE_I64, 3600LL); b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64); }
-        else if (unit == "timezone_minute") {
-            b.ConstI64(5, TENZZA_DTYPE_I64, 3600LL); b.Emit(TENZZA_EOP_MOD, 6, 4, 5, 0, TENZZA_DTYPE_I64);
-            b.ConstI64(7, TENZZA_DTYPE_I64, 60LL); b.Emit(TENZZA_EOP_DIVIDE, 8, 6, 7, 0, TENZZA_DTYPE_I64);
-        }
-    } else {
-        b.ConstI64(1, TENZZA_DTYPE_I64, 24LL); b.Emit(TENZZA_EOP_BIT_SHR, 2, 0, 1, 0, TENZZA_DTYPE_I64);
-        b.ConstI64(3, TENZZA_DTYPE_I64, 0xFFFFFFFFFFLL); b.Emit(TENZZA_EOP_BIT_AND, 4, 2, 3, 0, TENZZA_DTYPE_I64);
-        if (unit == "hour") { b.ConstI64(5, TENZZA_DTYPE_I64, 3600000000LL); b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64); }
-        else if (unit == "minute") { b.ConstI64(5, TENZZA_DTYPE_I64, 60000000LL); b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64); b.ConstI64(7, TENZZA_DTYPE_I64, 60LL); b.Emit(TENZZA_EOP_MOD, 8, 6, 7, 0, TENZZA_DTYPE_I64); }
-        else if (unit == "second") { b.ConstI64(5, TENZZA_DTYPE_I64, 1000000LL); b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64); b.ConstI64(7, TENZZA_DTYPE_I64, 60LL); b.Emit(TENZZA_EOP_MOD, 8, 6, 7, 0, TENZZA_DTYPE_I64); }
-        else if (unit == "millisecond" || unit == "milliseconds") { b.ConstI64(5, TENZZA_DTYPE_I64, 1000LL); b.Emit(TENZZA_EOP_DIVIDE, 6, 4, 5, 0, TENZZA_DTYPE_I64); b.ConstI64(7, TENZZA_DTYPE_I64, 60000LL); b.Emit(TENZZA_EOP_MOD, 8, 6, 7, 0, TENZZA_DTYPE_I64); }
-        else { b.ConstI64(5, TENZZA_DTYPE_I64, 60000000LL); b.Emit(TENZZA_EOP_MOD, 6, 4, 5, 0, TENZZA_DTYPE_I64); }
-    }
-    DeviceColumn res = RunCompiledProgramOnGpu(state, b.prog, {&src}, LogicalType::BIGINT);
-    out_col = (fn.return_type == LogicalType::BIGINT) ? std::move(res) : CastColumnOnGpu(state, res, fn.return_type); return true;
-}
-
 bool EvalKeyEncodedGreatestLeastOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                                       const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode &node) {
     if (fn.children.size() < 2u || fn.children.size() > 255u) return false;
@@ -752,44 +417,6 @@ bool EvalKeyEncodedGreatestLeastOnGpu(ExecRuntimeState &state, const DeviceTable
     return false;
 }
 
-bool EvalKeyEncodedTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                                    const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode &node) {
-    if ((lname == "-" || lname == "negate") && fn.children.size() == 1u && fn.children[0] &&
-        fn.children[0]->return_type.id() == LogicalTypeId::INTERVAL && fn.return_type.id() == LogicalTypeId::INTERVAL) {
-        vector<unique_ptr<Expression>> ch; interval_t zero_iv = {0, 0, 0LL};
-        ch.push_back(make_uniq<BoundConstantExpression>(Value::INTERVAL(zero_iv))); ch.push_back(fn.children[0]->Copy());
-        BoundFunctionExpression synth(fn.return_type, fn.function, std::move(ch), nullptr, true);
-        return EvalExtendedTemporalFunctionOnGpu(state, input, synth, "-", site, out_col);
-    }
-    if ((lname == "+" || lname == "-") && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
-        (fn.return_type.id() == LogicalTypeId::TIME || fn.return_type.id() == LogicalTypeId::TIME_TZ)) {
-        const LogicalTypeId rid = fn.return_type.id(), id0 = fn.children[0]->return_type.id(), id1 = fn.children[1]->return_type.id();
-        const Expression *te = nullptr, *ive = nullptr; size_t ti = 0u, ivi = 1u;
-        if (id0 == rid && id1 == LogicalTypeId::INTERVAL) { te = fn.children[0].get(); ive = fn.children[1].get(); }
-        else if (lname == "+" && id0 == LogicalTypeId::INTERVAL && id1 == rid) { te = fn.children[1].get(); ive = fn.children[0].get(); ti = 1u; ivi = 0u; }
-        if (te && ive) {
-            DeviceColumn tcol = EvaluateExprOnGpu(state, input, *te, site, GetChildCompiled(node, ti, *te));
-            DeviceColumn iv_us = UnpackIntervalMicrosOnGpu(state, EvaluateExprOnGpu(state, input, *ive, site, GetChildCompiled(node, ivi, *ive)));
-            fused_stage_op::ExprProgBuilder b(2u, TENZZA_DTYPE_I64);
-            b.Col(0, 0, TENZZA_DTYPE_I64); b.Col(1, 1, TENZZA_DTYPE_I64); b.ConstI64(2, TENZZA_DTYPE_I64, 86400000000LL);
-            uint8_t tus_reg = 0u;
-            if (rid == LogicalTypeId::TIME_TZ) {
-                b.ConstI64(3, TENZZA_DTYPE_I64, 24LL); b.Emit(TENZZA_EOP_BIT_SHR, 4, 0, 3, 0, TENZZA_DTYPE_I64);
-                b.ConstI64(5, TENZZA_DTYPE_I64, 0xFFFFFFFFFFLL); b.Emit(TENZZA_EOP_BIT_AND, 6, 4, 5, 0, TENZZA_DTYPE_I64); tus_reg = 6u;
-            }
-            b.Emit(TENZZA_EOP_MOD, 7, tus_reg, 2, 0, TENZZA_DTYPE_I64); b.Emit(TENZZA_EOP_MOD, 8, 1, 2, 0, TENZZA_DTYPE_I64);
-            b.Emit(lname == "+" ? TENZZA_EOP_ADD : TENZZA_EOP_SUBTRACT, 9, 7, 8, 0, TENZZA_DTYPE_I64);
-            b.Emit(TENZZA_EOP_ADD, 10, 9, 2, 0, TENZZA_DTYPE_I64); b.Emit(TENZZA_EOP_MOD, 11, 10, 2, 0, TENZZA_DTYPE_I64);
-            if (rid == LogicalTypeId::TIME_TZ) {
-                b.Emit(TENZZA_EOP_BIT_SHL, 12, 11, 3, 0, TENZZA_DTYPE_I64); b.ConstI64(13, TENZZA_DTYPE_I64, 0xFFFFFFLL);
-                b.Emit(TENZZA_EOP_BIT_AND, 14, 0, 13, 0, TENZZA_DTYPE_I64); b.Emit(TENZZA_EOP_BIT_OR, 15, 12, 14, 0, TENZZA_DTYPE_I64);
-            }
-            out_col = RunCompiledProgramOnGpu(state, b.prog, {&tcol, &iv_us}, fn.return_type); return true;
-        }
-    }
-    return EvalTimeTzOrTstzUnitOnGpu(state, input, fn, lname, site, out_col, &node);
-}
-
 bool IsPostKeyEncodedNativeGpuFunc(const BoundFunctionExpression &fn, const std::string &lname) {
     if (lname == "sign" && fn.children.size() == 1u && fn.children[0] && fn.children[0]->return_type.id() == LogicalTypeId::UHUGEINT) return true;
     if ((lname == "+" || lname == "-") && fn.children.size() == 2u && fn.children[0] && fn.children[1]) {
@@ -819,44 +446,6 @@ bool NeedsKeyEncodedHostFallback(const BoundFunctionExpression &fn, const std::s
     if (IsPostKeyEncodedNativeGpuFunc(fn, lname)) return false;
     for (const auto &arg : fn.children) if (arg && ResolveColumnType(arg->return_type).UsesKeyEncoding()) return true;
     return ResolveColumnType(fn.return_type).UsesKeyEncoding();
-}
-
-uint32_t BoundListSortFlags(ClientContext &client, const BoundFunctionExpression &fn) {
-    for (bool desc : {false, true}) {
-        for (bool first : {false, true}) {
-            auto func = fn.function; vector<unique_ptr<Expression>> args;
-            args.push_back(make_uniq<BoundReferenceExpression>(fn.return_type, 0));
-            args.push_back(make_uniq<BoundConstantExpression>(Value(desc ? "DESC" : "ASC")));
-            args.push_back(make_uniq<BoundConstantExpression>(Value(first ? "NULLS_FIRST" : "NULLS_LAST")));
-            auto candidate = func.bind(client, func, args);
-            if (candidate && fn.bind_info->Equals(*candidate)) return gpu_micro::EncodeSortFlags(desc, first);
-        }
-    }
-    throw NotImplementedException("Unsupported bound list_sort ordering");
-}
-
-DeviceColumn EvalListSortOnGpu(ExecRuntimeState &state, DeviceColumn lists, uint32_t flags) {
-    const auto dev = state.device_id; gpu_micro::EnsureFlatIfRef(lists, dev);
-    if (!lists.row_count) return lists;
-    if (lists.storage_kind != TENZZA_STORAGE_NESTED_LIST || lists.nested_children.size() != 1u ||
-        lists.row_count > INT32_MAX || lists.offsets.SizeBytes() < (lists.row_count + 1ULL) * sizeof(uint32_t))
-        throw NotImplementedException("list_sort requires native list offsets");
-    auto &child = lists.nested_children[0]; const auto count = child.row_count;
-    if (count < 2ULL) return lists;
-    if (count > INT32_MAX) throw OutOfRangeException("list_sort exceeds GPU gather index range");
-    gpu_micro::EnsureFlatIfRef(child, dev);
-    auto starts = gpu_micro::WrapI32Buf(lists.offsets.Share(), lists.row_count, dev);
-    auto positions = gpu_micro::MakeArangeI32(state, count);
-    auto segments = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, count, 0ULL, false, dev);
-    auto offsets = starts.MakeView(), indices = positions.MakeView();
-    const auto search = GetPrimitivesApi().binary_search;
-    if (!search || search(&offsets, &indices, TENZZA_BSEARCH_UPPER_BOUND, segments.data.As<uint32_t>(), dev) != TENZZA_PRIM_OK)
-        throw InternalException("[OWNER:EXECUTOR_EXEC] GPU list_sort segment lookup failed");
-    state.RecordKernelLaunch(1ULL);
-    std::vector<DeviceColumn> keys; keys.push_back(std::move(segments)); keys.push_back(ShareColumn(child));
-    uint64_t sorted = 0ULL; gpu_micro::SortKeysToPerm(state, keys, {0u, flags}, count, positions.data.As<uint32_t>(), sorted);
-    if (sorted != count) throw InternalException("[OWNER:EXECUTOR_EXEC] GPU list_sort permutation length mismatch");
-    child = GatherColumn(child, positions.data.As<int32_t>(), count, false, dev); state.RecordKernelLaunch(1ULL); return lists;
 }
 
 bool ExprCanThrowInCaseBranch(const Expression &expr) {
@@ -981,8 +570,8 @@ DeviceColumn EvalCastCommonOp(ExecRuntimeState &state, const DeviceTable &input,
         const uint8_t fl = (meta ? expr_cast::kLogicalCast : 0u) | (is_try_cast ? static_cast<uint8_t>(0u) : static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW));
         return EvalUnaryVmOp(state, is_try_cast ? TENZZA_EOP_TRY_CAST : TENZZA_EOP_CAST, ch, dst, dst_dt, fl, 0u, meta);
     }
-    if (src.id() == LogicalTypeId::ARRAY && dst.id() == LogicalTypeId::LIST && CastFixedArrayToListOnGpu(state, ch, dst, r)) return r;
-    if (src.id() == LogicalTypeId::ARRAY && dst.id() == LogicalTypeId::VARCHAR && CastFixedArrayToVarcharOnGpu(state, ch, dst, r)) return r;
+    if (src.id() == LogicalTypeId::ARRAY && dst.id() == LogicalTypeId::LIST && nested_expr::CastFixedArrayToListOnGpu(state, ch, dst, r)) return r;
+    if (src.id() == LogicalTypeId::ARRAY && dst.id() == LogicalTypeId::VARCHAR && nested_expr::CastFixedArrayToVarcharOnGpu(state, ch, dst, r)) return r;
     if (dst.id() == LogicalTypeId::VARCHAR && FormatTextOnGpu(state, ch, dst, r)) return r;
     return EvaluateLeafNodeViaDuckDBMasked(state, input, ce, {&ch}, {src});
 }
@@ -1656,13 +1245,13 @@ DeviceColumn EvalNestedListStructMapOp(ExecRuntimeState &state, const DeviceTabl
         return nested_expr::Extract(state, std::move(parent), 0, &lookup);
     }
     if (plan::detail::IsNativeListSort(fn, lname)) {
-        return EvalListSortOnGpu(state, EvaluateExprOnGpu(state, input, *fn.children[0], csite, GetChildCompiled(node, 0u, *fn.children[0])),
-                                 BoundListSortFlags(state.exec_ctx.client, fn));
+        return nested_expr::EvalListSortOnGpu(state, EvaluateExprOnGpu(state, input, *fn.children[0], csite, GetChildCompiled(node, 0u, *fn.children[0])),
+                                              nested_expr::BoundListSortFlags(state.exec_ctx.client, fn));
     }
     if (lname == "constant_or_null" && fn.children.size() >= 2u && fn.children[0]) return EvalConstantOrNullOnGpu(state, input, fn, csite, node);
     DeviceColumn r;
     if (dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node) ||
-        EvalListOrArrayExtractOnGpu(state, input, fn, lname, csite, r, node)) return r;
+        nested_expr::EvalListOrArrayExtractOnGpu(state, input, fn, lname, csite, r, node)) return r;
     return EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
 }
 
