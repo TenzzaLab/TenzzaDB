@@ -38,8 +38,12 @@ inline bool LowerStrictConversions(Expression &expr) {
     bool changed = false;
     const bool interval = HasIntervalOperand(expr);
     auto lower = [&](unique_ptr<Expression> &child) {
-        if (child->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-            (interval || HasIntervalOperand(*child)) && child->CanThrow()) {
+        // Isolate the whole input at a strict interval boundary, including
+        // a selected CASE arm or COALESCE tail. Splitting a failed vector
+        // into single rows would repeat the selection for every input.
+        if ((interval || HasIntervalOperand(*child)) &&
+            child->GetExpressionType() != ExpressionType::OPERATOR_TRY &&
+            condition_policy::NeedsActiveRows(*child)) {
             child = Unary(ExpressionType::OPERATOR_TRY, std::move(child));
             changed = true;
         } else {
