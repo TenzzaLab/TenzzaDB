@@ -216,7 +216,7 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
     sub.output_types.push_back(ba.return_type); sub.output_bindings.push_back(ColumnBinding(sub.aggregate_index, 0));
     DeviceTable sub_out;
     if (NodeHasM4GeneralAggregates(sub)) sub_out = ExecuteM4GeneralAggregateNode(state, sub, &dedup_tbl);
-    else if (!TryExecuteExtendedOrGroupingSetsAggregate(state, sub, sub_out, &dedup_tbl))
+    else if (!ExecuteExtendedOrGroupingSetsAggregate(state, sub, sub_out, &dedup_tbl))
         throw NotImplementedException("GPU execution failed for deduplicated DISTINCT agg");
     EnsureHostTableUploadedToGpu(state, sub_out);
     if (is_ungrouped) {
@@ -263,7 +263,7 @@ void ExecuteCustomDistinctGroupingSet(ExecRuntimeState &state, const ExecNode &n
         const idx_t stbl = PickNextSyntheticTableIndex(input.bindings, 1000000ULL, 17ULL);
         DeviceTable base_in = ShareTable(input);
         ExecNode base; base.kind = ExecNodeKind::AGGREGATE; base.group_index = node.group_index;
-        base.aggregate_index = node.aggregate_index; base.has_estimated_cardinality = true; base.estimated_cardinality = total_groups;
+        base.aggregate_index = node.aggregate_index;
         if (!is_ungrouped) {
             base_in.columns.push_back(ShareColumn(dense_gid)); base_in.bindings.push_back(ColumnBinding(stbl, 0));
             base.groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(stbl, 0)));
@@ -284,7 +284,7 @@ void ExecuteCustomDistinctGroupingSet(ExecRuntimeState &state, const ExecNode &n
         base.has_extended_aggs = true; base.has_agg_filters = any_flt;
         DeviceTable base_out;
         if (NodeHasM4GeneralAggregates(base)) base_out = ExecuteM4GeneralAggregateNode(state, base, &base_in);
-        else if (!TryExecuteExtendedOrGroupingSetsAggregate(state, base, base_out, &base_in))
+        else if (!ExecuteExtendedOrGroupingSetsAggregate(state, base, base_out, &base_in, total_groups))
             throw NotImplementedException("GPU execution failed for sibling non-custom aggregates");
         EnsureHostTableUploadedToGpu(state, base_out);
         for (size_t i = 0u; i < non_custom.size(); ++i) {
@@ -395,16 +395,16 @@ DeviceColumn AlignColumnByDenseGroupIdOnGpu(ExecRuntimeState &state, const Devic
     return aligned;
 }
 
-bool TryExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode &node,
-                                           DeviceTable &out_table, DeviceTable *precomputed_input_or_null) {
+bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode &node,
+                                        DeviceTable &out_table, DeviceTable *precomputed_input_or_null) {
     if (!NeedsCustomDistinctAggExec(node)) return false;
     CheckQueryCancelled(state.exec_ctx.client);
-    if (TryExecuteFastNativeHllExtNode(state, node, out_table, precomputed_input_or_null)) return true;
+    if (ExecuteFastNativeHllExtNode(state, node, out_table, precomputed_input_or_null)) return true;
 
     if (!NeedsFullCustomDistinctExec(node)) {
         ExecNode rw = RewriteNormalizedDistinctAggNode(node);
         if (NodeHasM4GeneralAggregates(rw)) { out_table = ExecuteM4GeneralAggregateNode(state, rw, precomputed_input_or_null); return true; }
-        if (!TryExecuteExtendedOrGroupingSetsAggregate(state, rw, out_table, precomputed_input_or_null))
+        if (!ExecuteExtendedOrGroupingSetsAggregate(state, rw, out_table, precomputed_input_or_null))
             throw NotImplementedException("Normalized DISTINCT/ORDER BY aggregate failed on GPU");
         return true;
     }
@@ -416,11 +416,11 @@ bool TryExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNo
     if (!node.has_grouping_sets && G > 0u) {
         auto run_part = [&](DeviceTable &part_in) -> DeviceTable {
             DeviceTable pout;
-            if (!TryExecuteCustomDistinctAggregateNode(state, node, pout, &part_in))
+            if (!ExecuteCustomDistinctAggregateNode(state, node, pout, &part_in))
                 throw NotImplementedException("Partitioned custom DISTINCT aggregate slice failed");
             return pout;
         };
-        if (ops_detail::TryExecutePartitionedDistinctAggOnInput(state, node, input, nullptr, run_part, out_table)) return true;
+        if (ops_detail::ExecutePartitionedDistinctAggOnInput(state, node, input, nullptr, run_part, out_table)) return true;
     }
 
     if (!node.has_grouping_sets) {

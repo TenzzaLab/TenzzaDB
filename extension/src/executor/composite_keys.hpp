@@ -5,6 +5,7 @@
 
 #include "plan/func_alias_canonical.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/nested_column_bridge.hpp"
@@ -22,7 +23,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -125,8 +125,8 @@ inline void CompactWideSortKeys(ExecRuntimeState &state, DeviceTable &keys, std:
     keys.columns = std::move(projected); specs = std::move(reduced);
 }
 
-inline bool TryPackTwoFieldStructToU64OnGpu(ExecRuntimeState &state, const DeviceColumn &c0,
-                                            const DeviceColumn &c1, DeviceColumn &packed_out) {
+inline bool PackTwoFieldStructToU64OnGpu(ExecRuntimeState &state, const DeviceColumn &c0,
+                                         const DeviceColumn &c1, DeviceColumn &packed_out) {
     auto is_pack_u32 = [](const DeviceColumn &col, bool &le16) -> bool {
         le16 = false;
         const LogicalTypeId lid = col.logical_type.id();
@@ -149,30 +149,31 @@ inline bool TryPackTwoFieldStructToU64OnGpu(ExecRuntimeState &state, const Devic
     }
     gpu_micro::GpuProg p;
     const uint8_t r0 = p.In(c0), r1 = p.In(c1), u0 = p.Cast(r0, TENZZA_DTYPE_U64), u1 = p.Cast(r1, TENZZA_DTYPE_U64);
+    const uint8_t sh = p.U64(32ULL);
     uint8_t out_r = 0u;
     if (both_nn) {
-        const uint8_t m32 = p.U64(0xFFFFFFFFULL), sh = p.U64(32ULL);
+        const uint8_t m32 = p.U64(0xFFFFFFFFULL);
         p.Bin(TENZZA_EOP_BIT_AND, u0, m32, TENZZA_DTYPE_U64, 0u, 0u, u0);
         p.Bin(TENZZA_EOP_BIT_AND, u1, m32, TENZZA_DTYPE_U64, 0u, 0u, u1);
         p.Bin(TENZZA_EOP_BIT_SHL, u0, sh, TENZZA_DTYPE_U64, 0u, 0u, u0);
         out_r = p.Bin(TENZZA_EOP_BIT_OR, u0, u1, TENZZA_DTYPE_U64);
     } else {
         const uint8_t m16 = p.U64(0xFFFFULL), vbit = p.U64(0x10000ULL), zero = p.U64(0ULL);
-        const uint8_t nn0 = p.Un(TENZZA_EOP_IS_NOT_NULL, r0, TENZZA_DTYPE_BOOL);
-        p.Bin(TENZZA_EOP_BIT_AND, u0, m16, TENZZA_DTYPE_U64, 0u, 0u, u0);
-        p.Bin(TENZZA_EOP_BIT_OR, u0, vbit, TENZZA_DTYPE_U64, 0u, 0u, u0);
-        const uint8_t e0 = p.Sel(nn0, u0, zero, TENZZA_DTYPE_U64);
-        const uint8_t nn1 = p.Un(TENZZA_EOP_IS_NOT_NULL, r1, TENZZA_DTYPE_BOOL);
-        p.Bin(TENZZA_EOP_BIT_AND, u1, m16, TENZZA_DTYPE_U64, 0u, 0u, u1);
-        p.Bin(TENZZA_EOP_BIT_OR, u1, vbit, TENZZA_DTYPE_U64, 0u, 0u, u1);
-        const uint8_t e1 = p.Sel(nn1, u1, zero, TENZZA_DTYPE_U64);
-        const uint8_t sh = p.U64(32ULL);
+        auto enc = [&](uint8_t raw, uint8_t u) -> uint8_t {
+            const uint8_t nn = p.Un(TENZZA_EOP_IS_NOT_NULL, raw, TENZZA_DTYPE_BOOL);
+            p.Bin(TENZZA_EOP_BIT_AND, u, m16, TENZZA_DTYPE_U64, 0u, 0u, u);
+            p.Bin(TENZZA_EOP_BIT_OR, u, vbit, TENZZA_DTYPE_U64, 0u, 0u, u);
+            return p.Sel(nn, u, zero, TENZZA_DTYPE_U64);
+        };
+        const uint8_t e0 = enc(r0, u0), e1 = enc(r1, u1);
         p.Bin(TENZZA_EOP_BIT_SHL, e0, sh, TENZZA_DTYPE_U64, 0u, 0u, e0);
         out_r = p.Bin(TENZZA_EOP_BIT_OR, e0, e1, TENZZA_DTYPE_U64);
     }
     packed_out = p.Run(state, out_r, TENZZA_DTYPE_U64, LogicalType::UBIGINT, true);
     return true;
 }
+
+inline bool TryPackTwoFieldStructToU64OnGpu(ExecRuntimeState &s, const DeviceColumn &c0, const DeviceColumn &c1, DeviceColumn &out) { return PackTwoFieldStructToU64OnGpu(s, c0, c1, out); } // ZT-TEMP-ALIAS
 
 // Shared NULL-safe hash-join + histogram_scatter dense-GID mapper used by both
 // composite hash grouping and `AssignDenseGroupIdsOnGpu`.
@@ -217,8 +218,8 @@ inline bool HashJoinScatterGroupIds(ExecRuntimeState &st, const std::vector<Devi
     return true;
 }
 
-inline bool TryAssignChunkGroupIdsHash(ExecRuntimeState &state, const std::vector<DeviceColumn> &chunk_cols,
-                                       uint64_t rows, DeviceColumn &gid_out) {
+inline bool AssignChunkGroupIdsHash(ExecRuntimeState &state, const std::vector<DeviceColumn> &chunk_cols,
+                                    uint64_t rows, DeviceColumn &gid_out) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (!api.HasGroupedAgg() || !api.HasHashJoin() || !papi.HasCorePrimitives() ||
@@ -244,8 +245,7 @@ inline bool TryAssignChunkGroupIdsHash(ExecRuntimeState &state, const std::vecto
     TenzzaAggPlanDesc plan{}; plan.variant_hint = TENZZA_AGG_VARIANT_AUTO; plan.num_keys = static_cast<uint32_t>(K);
     plan.num_aggs = 1u; plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max(); plan.keys = key_specs.data(); plan.aggs = &agg_spec;
 
-    uint64_t cap = std::min<uint64_t>(rows, 262144ULL);
-    if (cap < 64ULL) cap = std::min<uint64_t>(rows, 64ULL);
+    uint64_t cap = std::max<uint64_t>(std::min<uint64_t>(rows, 64ULL), std::min<uint64_t>(rows, 262144ULL));
     DeviceBuffer d_rep; uint64_t num_groups = 0ULL; bool ok = false;
     for (int att = 0; att < 10; ++att) {
         DeviceColumn dummy = AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, cap, 0ULL, true, state.device_id);
@@ -287,7 +287,7 @@ inline DeviceColumn AssignCompositeGroupIdsHash(ExecRuntimeState &state, const s
             std::vector<DeviceColumn> chunk; chunk.reserve(len);
             for (size_t i = 0u; i < len; ++i) chunk.push_back(std::move(cur[off + i]));
             DeviceColumn gid;
-            if (!TryAssignChunkGroupIdsHash(state, chunk, rows, gid)) return RankCompositeKeys(state, cols, {});
+            if (!AssignChunkGroupIdsHash(state, chunk, rows, gid)) return RankCompositeKeys(state, cols, {});
             next.push_back(std::move(gid));
         }
         cur = std::move(next); produced = true;
@@ -295,36 +295,21 @@ inline DeviceColumn AssignCompositeGroupIdsHash(ExecRuntimeState &state, const s
     return std::move(cur[0]);
 }
 
-inline bool TryMatchRowStructPackExpr(const Expression &expr, std::vector<const Expression *> &fields_out) {
-    fields_out.clear();
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || expr.return_type.id() != LogicalTypeId::STRUCT) return false;
-    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-    const std::string fn_name = CanonicalFuncName(fn);
-    if ((fn_name != "row" && fn_name != "struct_pack") || fn.children.size() < 2u) return false;
-    fields_out.reserve(fn.children.size());
-    for (size_t i = 0u; i < fn.children.size(); ++i) {
-        if (!fn.children[i]) return false;
-        CheckNonBinaryCollationOrThrow(*fn.children[i]);
-        TenzzaDType dt = TENZZA_DTYPE_I64;
-        if (!TryMapLogicalTypeToBridgeDType(fn.children[i]->return_type, dt)) return false;
-        fields_out.push_back(fn.children[i].get());
-    }
-    return true;
-}
-
-inline bool TryEvalCompositeDistinctArgOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                             const Expression &val_expr, DeviceColumn &encoded_out) {
+inline bool EvalCompositeDistinctArgOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                          const Expression &val_expr, DeviceColumn &encoded_out) {
     std::vector<const Expression *> fields;
-    if (!TryMatchRowStructPackExpr(val_expr, fields)) return false;
+    if (!MatchRowStructPackExpr(val_expr, fields)) return false;
     std::vector<DeviceColumn> fcols; fcols.reserve(fields.size());
     for (size_t i = 0u; i < fields.size(); ++i) {
         DeviceColumn fc = EvaluateExprOnGpu(state, input, *fields[i], ExprLoweringSite::AGG_INPUT);
         fcols.push_back(MakeTemporalComparisonKey(state, fc));
     }
-    if (fcols.size() == 2u && TryPackTwoFieldStructToU64OnGpu(state, fcols[0], fcols[1], encoded_out)) return true;
+    if (fcols.size() == 2u && PackTwoFieldStructToU64OnGpu(state, fcols[0], fcols[1], encoded_out)) return true;
     encoded_out = AssignCompositeGroupIdsHash(state, fcols);
     return true;
 }
+
+inline bool TryEvalCompositeDistinctArgOnGpu(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, DeviceColumn &out) { return EvalCompositeDistinctArgOnGpu(s, in, e, out); } // ZT-TEMP-ALIAS
 
 struct TinyHostRollupAggSpec {
     int32_t orig_op, rollup_op0;
@@ -335,12 +320,12 @@ struct TinyHostRollupAggSpec {
 };
 
 template <typename KeyT>
-inline bool TryFinishTinyRollupOnHost(ExecRuntimeState &state, const DeviceTable &finest_tbl, size_t k_finest,
-                                      size_t total_groups, const std::unordered_map<KeyT, size_t> &finest_group_pos,
-                                      const vector<GroupingSet> &eff_sets, const std::vector<TinyHostRollupAggSpec> &specs,
-                                      const std::vector<std::vector<int64_t>> &gfunc_vals,
-                                      const vector<LogicalType> &output_types, const vector<ColumnBinding> &output_bindings,
-                                      DeviceTable &out_table) {
+inline bool FinishTinyRollupOnHost(ExecRuntimeState &state, const DeviceTable &finest_tbl, size_t k_finest,
+                                   size_t total_groups, const std::unordered_map<KeyT, size_t> &finest_group_pos,
+                                   const vector<GroupingSet> &eff_sets, const std::vector<TinyHostRollupAggSpec> &specs,
+                                   const std::vector<std::vector<int64_t>> &gfunc_vals,
+                                   const vector<LogicalType> &output_types, const vector<ColumnBinding> &output_bindings,
+                                   DeviceTable &out_table) {
     if (finest_tbl.row_count == 0ULL || finest_tbl.row_count > 4096ULL || eff_sets.size() < 2u) return false;
     for (size_t k = 0u; k < k_finest; ++k) {
         const LogicalTypeId kid = finest_tbl.columns[k].logical_type.id();

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Per-query Adaptive Query Execution (AQE) runtime driver implementation.
+// Strictly measured runtime signals only (`SC-19b`); zero `Try*` probes (`SC-19a`).
 // Strict -std=c++11; ZERO includes of optimizer/; ZERO global mutable statics.
 
 #include "executor/aqe_runtime.hpp"
 
 #include "abi/primitives_loader.hpp"
+#include "plan/memory_bounded_policy.hpp"
 
 #include "duckdb/common/exception.hpp"
 
@@ -20,42 +22,27 @@ namespace {
 
 const char *JoinStrategyLabel(JoinStrategy s) {
     switch (s) {
-    case JoinStrategy::HashJoinMaterialized:
-        return "HashJoinMaterialized";
-    case JoinStrategy::HashJoinZeroMatStar:
-        return "HashJoinZeroMatStar";
-    case JoinStrategy::HashJoinPartitioned:
-        return "HashJoinPartitioned";
-    case JoinStrategy::HashJoinSipPushdown:
-        return "HashJoinSipPushdown";
-    case JoinStrategy::NestedLoopOrRangeJoin:
-        return "NestedLoopOrRangeJoin";
-    case JoinStrategy::AsofJoin:
-        return "AsofJoin";
-    case JoinStrategy::DelimJoin:
-        return "DelimJoin";
+    case JoinStrategy::HashJoinMaterialized: return "HashJoinMaterialized";
+    case JoinStrategy::HashJoinZeroMatStar: return "HashJoinZeroMatStar";
+    case JoinStrategy::HashJoinPartitioned: return "HashJoinPartitioned";
+    case JoinStrategy::HashJoinSipPushdown: return "HashJoinSipPushdown";
+    case JoinStrategy::NestedLoopOrRangeJoin: return "NestedLoopOrRangeJoin";
+    case JoinStrategy::AsofJoin: return "AsofJoin";
+    case JoinStrategy::DelimJoin: return "DelimJoin";
     }
     return "HashJoinMaterialized";
 }
 
 const char *AggStrategyLabel(AggStrategy s) {
     switch (s) {
-    case AggStrategy::UngroupedFast:
-        return "UngroupedFast";
-    case AggStrategy::HashGroupedGlobal:
-        return "HashGroupedGlobal";
-    case AggStrategy::HashGroupedPartitioned:
-        return "HashGroupedPartitioned";
-    case AggStrategy::DictLiftedGrouped:
-        return "DictLiftedGrouped";
-    case AggStrategy::SubtreeMultiAgg:
-        return "SubtreeMultiAgg";
-    case AggStrategy::TwoStageCompressed:
-        return "TwoStageCompressed";
-    case AggStrategy::RollupFromCachedProducer:
-        return "RollupFromCachedProducer";
-    case AggStrategy::ChunkedVarcharGrouped:
-        return "ChunkedVarcharGrouped";
+    case AggStrategy::UngroupedFast: return "UngroupedFast";
+    case AggStrategy::HashGroupedGlobal: return "HashGroupedGlobal";
+    case AggStrategy::HashGroupedPartitioned: return "HashGroupedPartitioned";
+    case AggStrategy::DictLiftedGrouped: return "DictLiftedGrouped";
+    case AggStrategy::SubtreeMultiAgg: return "SubtreeMultiAgg";
+    case AggStrategy::TwoStageCompressed: return "TwoStageCompressed";
+    case AggStrategy::RollupFromCachedProducer: return "RollupFromCachedProducer";
+    case AggStrategy::ChunkedVarcharGrouped: return "ChunkedVarcharGrouped";
     }
     return "HashGroupedGlobal";
 }
@@ -71,23 +58,56 @@ bool IsTier2OnlyAggStrategy(AggStrategy s) {
 
 uint64_t RoundDownToRowGroup(uint64_t rows, uint64_t min_rows) {
     const uint64_t floor_rows = (min_rows >= kAqeRowGroupRows) ? min_rows : kAqeRowGroupRows;
-    if (rows <= floor_rows) {
-        return floor_rows;
-    }
-    const uint64_t rg_count = rows / kAqeRowGroupRows;
-    const uint64_t aligned = rg_count * kAqeRowGroupRows;
+    if (rows <= floor_rows) return floor_rows;
+    const uint64_t aligned = (rows / kAqeRowGroupRows) * kAqeRowGroupRows;
     return (aligned >= floor_rows) ? aligned : floor_rows;
 }
 
-void TryReclaimNativeVram(DeviceId device_id, uint64_t target_bytes) {
-    if (!IsPrimitivesEngineLoadedNow()) {
-        return;
-    }
+void ReclaimNativeVram(DeviceId device_id, uint64_t target_bytes) {
+    if (!IsPrimitivesEngineLoadedNow()) return;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (papi.mem_reclaim != nullptr) {
         uint64_t reclaimed = 0ULL;
         (void)papi.mem_reclaim(device_id, target_bytes, &reclaimed);
     }
+}
+
+uint32_t SnapPow2Parts(uint32_t want, uint32_t max_pow2) {
+    uint32_t p = 4u;
+    while (p < want && p < max_pow2) p <<= 1u;
+    return std::min<uint32_t>(p, max_pow2);
+}
+
+uint32_t ComputeSlicePartsPow2(uint64_t scratch_bytes, uint64_t headroom_bytes,
+                               uint64_t harness_bytes, uint32_t max_pow2) {
+    const uint64_t slice = (headroom_bytes > harness_bytes) ? ((headroom_bytes - harness_bytes) / 3ULL) : 0ULL;
+    uint32_t p = 4u;
+    while (p < max_pow2 && (scratch_bytes / p + ((scratch_bytes % p) != 0ULL)) > slice) p <<= 1u;
+    return p;
+}
+
+AqeTriggerRecord MakeAqeTrigger(uint32_t stage_id, const std::string &kind,
+                                const std::string &from_s, const std::string &to_s,
+                                uint64_t ref_rows, uint64_t actual_rows,
+                                const std::string &reason) {
+    AqeTriggerRecord rec;
+    rec.stage_id = stage_id;
+    rec.trigger_kind = kind;
+    rec.from_strategy = from_s;
+    rec.to_strategy = to_s;
+    rec.estimated_rows = ref_rows;
+    rec.actual_rows = actual_rows;
+    rec.reason = std::string(OwnerTag(OwnerComponent::AqeRuntime)) + " " + reason;
+    return rec;
+}
+
+void EmitProfileAqeTrigger(GpuProfileCollector *profile_opt, uint32_t stage_id,
+                           const char *kind, const char *from_s, const char *to_s,
+                           uint64_t actual_rows, const std::string &detail) {
+    if (!profile_opt) return;
+    profile_opt->RecordAqeTrigger(
+        MakeAqeTrigger(stage_id, kind, from_s ? from_s : "", to_s ? to_s : "",
+                       actual_rows, actual_rows, detail));
 }
 
 } // namespace
@@ -99,22 +119,16 @@ AqeRuntimeDriver::AqeRuntimeDriver(IRuntimeStatsSink *stats_feedback_sink,
       profile_opt_(profile_opt),
       execution_tier_(execution_tier) {}
 
-bool AqeRuntimeDriver::IsJoinStrategyAuthorized(const AqeFallbackPolicy &policy,
-                                                JoinStrategy target) {
+bool AqeRuntimeDriver::IsJoinStrategyAuthorized(const AqeFallbackPolicy &policy, JoinStrategy target) {
     for (size_t i = 0u; i < policy.allowed_join_strategies.size(); ++i) {
-        if (policy.allowed_join_strategies[i] == target) {
-            return true;
-        }
+        if (policy.allowed_join_strategies[i] == target) return true;
     }
     return false;
 }
 
-bool AqeRuntimeDriver::IsAggStrategyAuthorized(const AqeFallbackPolicy &policy,
-                                               AggStrategy target) {
+bool AqeRuntimeDriver::IsAggStrategyAuthorized(const AqeFallbackPolicy &policy, AggStrategy target) {
     for (size_t i = 0u; i < policy.allowed_agg_strategies.size(); ++i) {
-        if (policy.allowed_agg_strategies[i] == target) {
-            return true;
-        }
+        if (policy.allowed_agg_strategies[i] == target) return true;
     }
     return false;
 }
@@ -138,13 +152,10 @@ bool AqeRuntimeDriver::IsAuthorizedTransition(const AqeFallbackPolicy &policy,
         violation_out = "enabling runtime SIP Bloom is disallowed under Tier1Base";
         return false;
     }
-    if (proposed.join_strategy_changed &&
-        proposed.target_join_strategy != obs.current_join_strategy) {
-        if (tier == ExecutionTier::Tier1Base &&
-            IsTier2OnlyJoinStrategy(proposed.target_join_strategy)) {
+    if (proposed.join_strategy_changed && proposed.target_join_strategy != obs.current_join_strategy) {
+        if (tier == ExecutionTier::Tier1Base && IsTier2OnlyJoinStrategy(proposed.target_join_strategy)) {
             violation_out = std::string("Tier-2-only join strategy '") +
-                            JoinStrategyLabel(proposed.target_join_strategy) +
-                            "' disallowed under Tier1Base";
+                            JoinStrategyLabel(proposed.target_join_strategy) + "' disallowed under Tier1Base";
             return false;
         }
         if (!IsJoinStrategyAuthorized(policy, proposed.target_join_strategy)) {
@@ -154,13 +165,10 @@ bool AqeRuntimeDriver::IsAuthorizedTransition(const AqeFallbackPolicy &policy,
             return false;
         }
     }
-    if (proposed.agg_strategy_changed &&
-        proposed.target_agg_strategy != obs.current_agg_strategy) {
-        if (tier == ExecutionTier::Tier1Base &&
-            IsTier2OnlyAggStrategy(proposed.target_agg_strategy)) {
+    if (proposed.agg_strategy_changed && proposed.target_agg_strategy != obs.current_agg_strategy) {
+        if (tier == ExecutionTier::Tier1Base && IsTier2OnlyAggStrategy(proposed.target_agg_strategy)) {
             violation_out = std::string("Tier-2-only agg strategy '") +
-                            AggStrategyLabel(proposed.target_agg_strategy) +
-                            "' disallowed under Tier1Base";
+                            AggStrategyLabel(proposed.target_agg_strategy) + "' disallowed under Tier1Base";
             return false;
         }
         if (!IsAggStrategyAuthorized(policy, proposed.target_agg_strategy)) {
@@ -179,27 +187,190 @@ bool AqeRuntimeDriver::IsAuthorizedTransition(const AqeFallbackPolicy &policy,
 
 uint64_t AqeRuntimeDriver::HalveMorselRowsAligned(uint64_t current_rows, uint64_t min_rows) {
     const uint64_t floor_rows = (min_rows >= kAqeRowGroupRows) ? min_rows : kAqeRowGroupRows;
-    if (current_rows <= floor_rows) {
-        return floor_rows;
+    if (current_rows <= floor_rows) return floor_rows;
+    return RoundDownToRowGroup(current_rows / 2ULL, floor_rows);
+}
+
+AqeAggModeDecision AqeRuntimeDriver::SelectAqeAggMode(
+    uint64_t observed_rows, uint64_t bytes_per_group, uint64_t live_headroom_bytes,
+    bool allow_hash_partition_slices, uint64_t slice_scratch_bytes,
+    uint32_t stage_id, GpuProfileCollector *profile_opt,
+    const char *from_label, const char *to_label) {
+    AqeAggModeDecision dec;
+    const bool hr_known = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    if (bytes_per_group > 0ULL && hr_known &&
+        observed_rows > (live_headroom_bytes / 2ULL) / bytes_per_group) {
+        dec.use_radix_partition = true;
     }
-    const uint64_t halved = current_rows / 2ULL;
-    return RoundDownToRowGroup(halved, floor_rows);
+    if (allow_hash_partition_slices) {
+        dec.estimated_scratch_bytes =
+            (slice_scratch_bytes > 0ULL) ? slice_scratch_bytes : (observed_rows * bytes_per_group);
+        if (hr_known && observed_rows >= 4096ULL &&
+            dec.estimated_scratch_bytes > live_headroom_bytes / 2ULL) {
+            dec.use_hash_partition_slices = true;
+            dec.num_partitions = ComputeSlicePartsPow2(
+                dec.estimated_scratch_bytes, live_headroom_bytes, observed_rows * 5ULL, 64u);
+            EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", from_label, to_label,
+                                  observed_rows,
+                                  "AqeReason::LiveVramHeadroom (parts=" +
+                                      std::to_string(dec.num_partitions) + ")");
+        }
+    } else if (dec.use_radix_partition) {
+        EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", from_label,
+                              "HashGroupedPartitioned", observed_rows,
+                              "AqeReason::LiveVramHeadroom (radix_partition)");
+    }
+    return dec;
+}
+
+AqeDistinctPartitionDecision AqeRuntimeDriver::SelectAqeDistinctPartitions(
+    uint64_t observed_rows, uint64_t scratch_bytes, uint64_t live_headroom_bytes,
+    bool is_tier1, bool has_varchar_xform, bool is_topn_over_agg,
+    uint32_t stage_id, GpuProfileCollector *profile_opt,
+    const char *from_label, const char *to_label) {
+    AqeDistinctPartitionDecision dec;
+    const bool hr_known = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    const uint64_t eff_hr = hr_known ? live_headroom_bytes : (4ULL << 30);
+    dec.chunk_cap_rows = (eff_hr < plan::MemoryBoundedPolicy::kTightHeadroom2GiB)
+                             ? 524288ULL
+                             : ((eff_hr < plan::MemoryBoundedPolicy::kTightHeadroom3_5GiB)
+                                    ? 1048576ULL : 2097152ULL);
+    dec.skew_sub_partitions = (observed_rows > 16000000ULL || eff_hr < (3ULL << 30)) ? 16u : 8u;
+    dec.merge_cap_bytes = hr_known
+                              ? std::min<uint64_t>(256ULL << 20, std::max<uint64_t>(48ULL << 20, eff_hr / 8ULL))
+                              : (256ULL << 20);
+    if (observed_rows < 4096ULL) return dec;
+    const bool tight_for_rows =
+        hr_known && live_headroom_bytes < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
+        (observed_rows > 16000000ULL ||
+         (observed_rows <= (std::numeric_limits<uint64_t>::max() / 256ULL) &&
+          observed_rows * 256ULL > live_headroom_bytes));
+    const bool need_vx_part =
+        has_varchar_xform &&
+        (!is_topn_over_agg ||
+         (observed_rows > 4000000ULL &&
+          (is_tier1 || tight_for_rows ||
+           (hr_known && observed_rows <= (std::numeric_limits<uint64_t>::max() / 192ULL) &&
+            observed_rows * 192ULL > live_headroom_bytes))));
+    if (!need_vx_part && (!hr_known || scratch_bytes <= live_headroom_bytes)) return dec;
+
+    dec.should_partition = true;
+    const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, eff_hr / 3ULL);
+    uint32_t raw_parts = static_cast<uint32_t>((scratch_bytes + safe_slice - 1ULL) / safe_slice);
+    if (is_topn_over_agg) {
+        raw_parts = std::max<uint32_t>(
+            raw_parts, plan::MemoryBoundedPolicy::ComputeTopNOverAggPartitions(eff_hr, !is_tier1));
+        if (need_vx_part) {
+            const uint64_t target_rows =
+                (eff_hr < plan::MemoryBoundedPolicy::kTightHeadroom6GiB) ? 2500000ULL : 4000000ULL;
+            raw_parts = std::max<uint32_t>(
+                raw_parts, static_cast<uint32_t>((observed_rows + target_rows - 1ULL) / target_rows));
+        }
+    }
+    dec.num_partitions = SnapPow2Parts(raw_parts, (eff_hr < (3ULL << 30)) ? 32u : 16u);
+    EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", from_label, to_label,
+                          observed_rows,
+                          "AqeReason::LiveVramHeadroom (parts=" +
+                              std::to_string(dec.num_partitions) + ")");
+    return dec;
+}
+
+AqeMadModeDecision AqeRuntimeDriver::SelectAqeMadMode(
+    uint64_t observed_rows, uint64_t scratch_bytes, uint64_t live_headroom_bytes,
+    uint32_t num_keys, bool has_filter_bitmask, bool has_varchar_xform,
+    uint32_t stage_id, GpuProfileCollector *profile_opt) {
+    AqeMadModeDecision dec;
+    const bool hr_known = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    if (has_filter_bitmask || observed_rows < 4096ULL || num_keys == 0u ||
+        num_keys >= TENZZA_AGG_MAX_KEYS) {
+        return dec;
+    }
+    if (!has_varchar_xform && (!hr_known || scratch_bytes <= live_headroom_bytes)) return dec;
+    dec.use_weighted_chunked_mad = true;
+    EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", "HashGroupedGlobal",
+                          "WeightedChunkedMad", observed_rows,
+                          "AqeReason::LiveVramHeadroom (weighted_chunked_mad)");
+    return dec;
+}
+
+AqePartitionModeDecision AqeRuntimeDriver::SelectAqeWindowMode(
+    uint64_t observed_rows, uint64_t scratch_bytes, uint64_t live_headroom_bytes,
+    uint64_t harness_bytes, bool planner_partitioned, bool retry_sort, bool mapped_spill,
+    uint32_t stage_id, GpuProfileCollector *profile_opt,
+    const char *from_label, const char *to_label) {
+    AqePartitionModeDecision dec;
+    if (observed_rows < 4096ULL) return dec;
+    const bool hr_known = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    if (!retry_sort && !mapped_spill && !planner_partitioned &&
+        !plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(
+            live_headroom_bytes, observed_rows, scratch_bytes)) {
+        return dec;
+    }
+    dec.use_partitioned = true;
+    const uint64_t eff_hr = hr_known ? live_headroom_bytes : (256ULL << 20);
+    dec.num_partitions = ComputeSlicePartsPow2(scratch_bytes, eff_hr, harness_bytes, 64u);
+    EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", from_label, to_label,
+                          observed_rows,
+                          "AqeReason::LiveVramHeadroom (parts=" +
+                              std::to_string(dec.num_partitions) + ")");
+    return dec;
+}
+
+AqePartitionModeDecision AqeRuntimeDriver::SelectAqeSetOpMode(
+    uint64_t total_rows, uint64_t scratch_bytes, uint64_t live_headroom_bytes,
+    uint32_t stage_id, GpuProfileCollector *profile_opt) {
+    AqePartitionModeDecision dec;
+    const bool hr_known = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    if (!hr_known || total_rows < 4096ULL || scratch_bytes <= live_headroom_bytes / 2ULL) return dec;
+    dec.use_partitioned = true;
+    const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, live_headroom_bytes / 3ULL);
+    dec.num_partitions = SnapPow2Parts(
+        static_cast<uint32_t>((scratch_bytes + safe_slice - 1ULL) / safe_slice),
+        (live_headroom_bytes < (3ULL << 30)) ? 32u : 16u);
+    EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", "StandardSetOp",
+                          "PartitionedSetOp", total_rows,
+                          "AqeReason::LiveVramHeadroom (parts=" +
+                              std::to_string(dec.num_partitions) + ")");
+    return dec;
+}
+
+AqePartitionModeDecision AqeRuntimeDriver::SelectAqeSortTopKMode(
+    uint64_t observed_rows, uint64_t limit_plus_offset, uint64_t scratch_bytes,
+    uint64_t live_headroom_bytes, bool has_limit, bool has_varchar_col,
+    uint32_t stage_id, GpuProfileCollector *profile_opt) {
+    AqePartitionModeDecision dec;
+    const bool hr_known = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    dec.chunk_rows = hr_known
+                         ? plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(
+                               live_headroom_bytes, observed_rows)
+                         : std::min<uint64_t>(plan::MemoryBoundedPolicy::kDefaultChunkRows, observed_rows);
+    if (!has_limit || observed_rows < 4096ULL || limit_plus_offset == 0ULL ||
+        limit_plus_offset >= observed_rows) {
+        return dec;
+    }
+    const bool pressure = hr_known && (scratch_bytes > live_headroom_bytes / 2ULL ||
+                                       (has_varchar_col &&
+                                        live_headroom_bytes < plan::MemoryBoundedPolicy::kTightHeadroom4_5GiB));
+    if (!pressure) return dec;
+    dec.use_partitioned = true;
+    dec.num_partitions = SnapPow2Parts(
+        static_cast<uint32_t>((observed_rows + dec.chunk_rows - 1ULL) / std::max<uint64_t>(1ULL, dec.chunk_rows)),
+        32u);
+    EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", "RadixTopK",
+                          "StreamingChunkedTopK", observed_rows,
+                          "AqeReason::LiveVramHeadroom (chunk_rows=" +
+                              std::to_string(dec.chunk_rows) + ")");
+    return dec;
 }
 
 void AqeRuntimeDriver::RecordTrigger(const AqeTriggerRecord &rec) {
     triggers_.push_back(rec);
-    if (profile_opt_ != nullptr) {
-        profile_opt_->RecordAqeTrigger(rec);
-    }
+    if (profile_opt_ != nullptr) profile_opt_->RecordAqeTrigger(rec);
 }
 
 void AqeRuntimeDriver::EmitStatsFeedback(const AqeBreakerObservation &actual) {
-    if (!actual.is_measured_actual || stats_feedback_sink_ == nullptr) {
-        return;
-    }
-    if (actual.table_hash == 0ULL && actual.stage_fingerprint == 0ULL) {
-        return;
-    }
+    if (!actual.is_measured_actual || stats_feedback_sink_ == nullptr) return;
+    if (actual.table_hash == 0ULL && actual.stage_fingerprint == 0ULL) return;
     const BreakerStatsKey key(actual.table_hash, actual.committed_epoch, actual.stage_fingerprint);
     ObservedBreakerStats obs;
     obs.actual_rows = actual.base.actual_rows;
@@ -219,20 +390,25 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
     outcome_out.target_agg_strategy = actual.current_agg_strategy;
     outcome_out.target_use_sip_bloom = actual.current_use_sip_bloom;
 
-    // Step 1: Feed MEASURED breaker actuals back into RuntimeStatsCache strictly via
-    // `IRuntimeStatsSink *` (zero `optimizer/` includes in `executor/`).
     EmitStatsFeedback(actual);
 
     const uint64_t live_free = (actual.live_free_vram_bytes > 0ULL)
                                    ? actual.live_free_vram_bytes
                                    : actual.base.live_vram_headroom_bytes;
+    const char *cur_label = (breaker.kind == PipelineBreakerKind::HashJoinBuild)
+                                ? JoinStrategyLabel(actual.current_join_strategy)
+                                : AggStrategyLabel(actual.current_agg_strategy);
+    auto push_trig = [&](const char *kind, const std::string &from_s, const std::string &to_s,
+                         uint64_t ref_rows, uint64_t act_rows, const std::string &reason) {
+        const AqeTriggerRecord rec = MakeAqeTrigger(
+            breaker.producer_stage_id, kind, from_s, to_s, ref_rows, act_rows, reason);
+        RecordTrigger(rec);
+        outcome_out.triggers.push_back(rec);
+    };
 
-    // Step 2: Validate explicit caller-proposed transitions fail-closed against `policy` & tier.
-    const bool has_explicit_proposal = actual.has_proposed_join_strategy ||
-                                       actual.has_proposed_agg_strategy ||
-                                       actual.propose_side_swap ||
-                                       actual.propose_runtime_sip_toggle;
-    if (has_explicit_proposal) {
+    // Step 1: Validate explicit caller-proposed transitions fail-closed against `policy` & tier.
+    if (actual.has_proposed_join_strategy || actual.has_proposed_agg_strategy ||
+        actual.propose_side_swap || actual.propose_runtime_sip_toggle) {
         AqeReplanOutcome candidate = outcome_out;
         if (actual.propose_side_swap) {
             candidate.decision.swap_join_build_side = true;
@@ -265,82 +441,50 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
 
         std::string violation;
         if (!IsAuthorizedTransition(policy, actual, candidate, violation, execution_tier_)) {
-            AqeTriggerRecord rej;
-            rej.stage_id = breaker.producer_stage_id;
-            rej.trigger_kind = "unauthorized_transition_rejected";
-            rej.from_strategy = (breaker.kind == PipelineBreakerKind::HashJoinBuild)
-                                    ? JoinStrategyLabel(actual.current_join_strategy)
-                                    : AggStrategyLabel(actual.current_agg_strategy);
-            rej.to_strategy = rej.from_strategy;
-            rej.estimated_rows = breaker.estimated_rows;
-            rej.actual_rows = actual.base.actual_rows;
-            rej.reason = violation;
-            RecordTrigger(rej);
-            outcome_out.triggers.push_back(rej);
+            push_trig("unauthorized_transition_rejected", cur_label, cur_label,
+                      0ULL, actual.base.actual_rows, violation);
             outcome_out.authorization_rejected = true;
             outcome_out.decision.replan_required = false;
             outcome_out.decision.reason = violation;
             if (actual.strict_invariant_check) {
-                throw InternalException("[AqeRuntime] unauthorized strategy transition: %s",
-                                        violation);
+                throw InternalException("[AqeRuntime] unauthorized strategy transition: %s", violation);
             }
             return false;
         }
 
-        // Shape-First VRAM/memory-bounded guard: gate HashAggregate -> HashGroupedPartitioned
-        // proposals strictly on real physical VRAM pressure (tight headroom or vram_trigger_bytes
-        // breach), never blind input-row overrides (`observed_rows >= 8M`) or static NDV guesses.
+        // Gate HashAggregate -> HashGroupedPartitioned strictly on live measured VRAM pressure.
         if (breaker.kind == PipelineBreakerKind::HashAggregate &&
             candidate.agg_strategy_changed &&
             candidate.target_agg_strategy == AggStrategy::HashGroupedPartitioned) {
-            static const uint64_t kTightHeadroomBytes = 4ULL << 30;
             const bool known_free =
                 (live_free > 0ULL && live_free != std::numeric_limits<uint64_t>::max());
-            const uint64_t mem_bytes =
-                actual.is_measured_actual
-                    ? actual.base.actual_bytes
-                    : (breaker.estimated_bytes > 0ULL ? breaker.estimated_bytes
-                                                      : actual.base.actual_bytes);
+            const uint64_t mem_bytes = actual.base.actual_bytes;
             const bool tight_headroom =
-                known_free &&
-                (live_free < kTightHeadroomBytes ||
-                 (mem_bytes > live_free / 2ULL));
+                known_free && (live_free < plan::MemoryBoundedPolicy::kTightHeadroom4GiB ||
+                               mem_bytes > live_free / 2ULL);
             const bool vram_trigger_hit =
                 (policy.vram_trigger_bytes > 0ULL && mem_bytes > policy.vram_trigger_bytes);
-            if (!tight_headroom && !vram_trigger_hit) {
-                return false;
-            }
+            if (!tight_headroom && !vram_trigger_hit) return false;
         }
 
         outcome_out = candidate;
         if (outcome_out.decision.replan_required) {
-            AqeTriggerRecord rec;
-            rec.stage_id = breaker.producer_stage_id;
-            rec.trigger_kind = "authorized_replan";
-            rec.from_strategy = (breaker.kind == PipelineBreakerKind::HashJoinBuild)
-                                    ? JoinStrategyLabel(actual.current_join_strategy)
-                                    : AggStrategyLabel(actual.current_agg_strategy);
-            rec.to_strategy = (breaker.kind == PipelineBreakerKind::HashJoinBuild)
-                                  ? JoinStrategyLabel(outcome_out.target_join_strategy)
-                                  : AggStrategyLabel(outcome_out.target_agg_strategy);
-            rec.estimated_rows = breaker.estimated_rows;
-            rec.actual_rows = actual.base.actual_rows;
-            rec.reason = "policy_authorized_transition";
-            RecordTrigger(rec);
-            outcome_out.triggers.push_back(rec);
-            outcome_out.decision.reason = rec.reason;
+            const char *to_lbl = (breaker.kind == PipelineBreakerKind::HashJoinBuild)
+                                     ? JoinStrategyLabel(outcome_out.target_join_strategy)
+                                     : AggStrategyLabel(outcome_out.target_agg_strategy);
+            outcome_out.decision.reason = "policy_authorized_transition";
+            push_trig("authorized_replan", cur_label, to_lbl, 0ULL, actual.base.actual_rows,
+                      outcome_out.decision.reason);
         }
         return outcome_out.decision.replan_required;
     }
 
-    // Step 3: Data-driven breaker-localized adaptation strictly within `policy` & tier.
-    const uint64_t row_trigger = std::max<uint64_t>(
-        policy.row_count_trigger,
-        (breaker.estimated_rows > 0ULL) ? (breaker.estimated_rows * 4ULL) : 65536ULL);
+    // Step 2: Measured-only breaker-localized adaptation strictly within `policy` & tier.
+    const uint64_t row_trigger = std::max<uint64_t>(policy.row_count_trigger, 65536ULL);
     const bool card_blowup = (actual.base.actual_rows > row_trigger);
     const bool vram_pressure =
-        (live_free > 0ULL && actual.base.actual_bytes > 0ULL &&
-         actual.base.actual_bytes * 2ULL > live_free) ||
+        (live_free > 0ULL && live_free != std::numeric_limits<uint64_t>::max() &&
+         actual.base.actual_bytes > 0ULL && actual.base.actual_bytes * 2ULL > live_free) ||
         (policy.vram_trigger_bytes > 0ULL && actual.base.actual_bytes > policy.vram_trigger_bytes);
     const bool heavy_skew = (actual.skew_ratio >= 8.0);
 
@@ -350,19 +494,9 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             outcome_out.decision.swap_join_build_side = true;
             outcome_out.decision.replan_required = true;
             outcome_out.decision.reason = "join_build_cardinality_or_skew_side_swap";
-
-            AqeTriggerRecord rec;
-            rec.stage_id = breaker.producer_stage_id;
-            rec.trigger_kind = "join_side_swap";
-            rec.from_strategy = JoinStrategyLabel(actual.current_join_strategy);
-            rec.to_strategy = JoinStrategyLabel(actual.current_join_strategy);
-            rec.estimated_rows = breaker.estimated_rows;
-            rec.actual_rows = actual.base.actual_rows;
-            rec.reason = outcome_out.decision.reason;
-            RecordTrigger(rec);
-            outcome_out.triggers.push_back(rec);
+            push_trig("join_side_swap", cur_label, cur_label, 0ULL, actual.base.actual_rows,
+                      outcome_out.decision.reason);
         }
-
         if ((vram_pressure || heavy_skew) &&
             actual.current_join_strategy != JoinStrategy::HashJoinPartitioned &&
             policy.allow_hash_partition_fallback &&
@@ -373,63 +507,34 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             outcome_out.decision.replan_required = true;
             outcome_out.decision.reason =
                 vram_pressure ? "join_vram_pressure_partition" : "join_skew_partition";
-
-            AqeTriggerRecord rec;
-            rec.stage_id = breaker.producer_stage_id;
-            rec.trigger_kind = "join_strategy_switch";
-            rec.from_strategy = JoinStrategyLabel(actual.current_join_strategy);
-            rec.to_strategy = JoinStrategyLabel(JoinStrategy::HashJoinPartitioned);
-            rec.estimated_rows = breaker.estimated_rows;
-            rec.actual_rows = actual.base.actual_rows;
-            rec.reason = outcome_out.decision.reason;
-            RecordTrigger(rec);
-            outcome_out.triggers.push_back(rec);
+            push_trig("join_strategy_switch", cur_label,
+                      JoinStrategyLabel(JoinStrategy::HashJoinPartitioned),
+                      0ULL, actual.base.actual_rows, outcome_out.decision.reason);
         }
-
         if (policy.allow_runtime_sip && execution_tier_ == ExecutionTier::Tier2Spec) {
-            if (actual.current_use_sip_bloom && actual.bloom_selectivity > 0.85) {
+            if (actual.current_use_sip_bloom && actual.measured_bloom_pass_ratio > 0.85) {
                 outcome_out.toggle_runtime_sip = true;
                 outcome_out.target_use_sip_bloom = false;
                 outcome_out.decision.replan_required = true;
-                outcome_out.decision.reason = "sip_bloom_selectivity_too_high_disable";
-
-                AqeTriggerRecord rec;
-                rec.stage_id = breaker.producer_stage_id;
-                rec.trigger_kind = "runtime_sip_toggle";
-                rec.from_strategy = "sip_enabled";
-                rec.to_strategy = "sip_disabled";
-                rec.estimated_rows = breaker.estimated_rows;
-                rec.actual_rows = actual.base.actual_rows;
-                rec.reason = outcome_out.decision.reason;
-                RecordTrigger(rec);
-                outcome_out.triggers.push_back(rec);
+                outcome_out.decision.reason = "sip_bloom_pass_ratio_too_high_disable";
+                push_trig("runtime_sip_toggle", "sip_enabled", "sip_disabled",
+                          0ULL, actual.base.actual_rows, outcome_out.decision.reason);
             } else if (!actual.current_use_sip_bloom && actual.base.actual_rows > 0ULL &&
-                       actual.base.actual_rows <= 262144ULL && actual.bloom_selectivity > 0.0 &&
-                       actual.bloom_selectivity <= 0.35) {
+                       actual.base.actual_rows <= 262144ULL &&
+                       actual.measured_bloom_pass_ratio > 0.0 &&
+                       actual.measured_bloom_pass_ratio <= 0.35) {
                 outcome_out.toggle_runtime_sip = true;
                 outcome_out.target_use_sip_bloom = true;
                 outcome_out.decision.replan_required = true;
                 outcome_out.decision.reason = "sip_bloom_compact_build_enable";
-
-                AqeTriggerRecord rec;
-                rec.stage_id = breaker.producer_stage_id;
-                rec.trigger_kind = "runtime_sip_toggle";
-                rec.from_strategy = "sip_disabled";
-                rec.to_strategy = "sip_enabled";
-                rec.estimated_rows = breaker.estimated_rows;
-                rec.actual_rows = actual.base.actual_rows;
-                rec.reason = outcome_out.decision.reason;
-                RecordTrigger(rec);
-                outcome_out.triggers.push_back(rec);
+                push_trig("runtime_sip_toggle", "sip_disabled", "sip_enabled",
+                          0ULL, actual.base.actual_rows, outcome_out.decision.reason);
             }
         }
     } else if (breaker.kind == PipelineBreakerKind::HashAggregate) {
-        const uint64_t est_ndv =
-            (actual.estimated_ndv > 0ULL) ? actual.estimated_ndv : breaker.estimated_rows;
         const bool ndv_blowup =
             (actual.actual_ndv > 65536ULL) &&
-            (est_ndv == 0ULL || actual.actual_ndv > est_ndv * 4ULL);
-
+            (policy.row_count_trigger == 0ULL || actual.actual_ndv > policy.row_count_trigger);
         if ((vram_pressure || ndv_blowup || heavy_skew) && policy.allow_hash_partition_fallback) {
             AggStrategy target = actual.current_agg_strategy;
             if (vram_pressure &&
@@ -447,23 +552,13 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
                 outcome_out.decision.replan_required = true;
                 outcome_out.decision.reason =
                     ndv_blowup ? "agg_ndv_blowup_escalate" : "agg_vram_pressure_escalate";
-
-                AqeTriggerRecord rec;
-                rec.stage_id = breaker.producer_stage_id;
-                rec.trigger_kind = "agg_strategy_escalation";
-                rec.from_strategy = AggStrategyLabel(actual.current_agg_strategy);
-                rec.to_strategy = AggStrategyLabel(target);
-                rec.estimated_rows = breaker.estimated_rows;
-                rec.actual_rows = actual.base.actual_rows;
-                rec.reason = outcome_out.decision.reason;
-                RecordTrigger(rec);
-                outcome_out.triggers.push_back(rec);
+                push_trig("agg_strategy_escalation", cur_label, AggStrategyLabel(target),
+                          0ULL, actual.base.actual_rows, outcome_out.decision.reason);
             }
         }
     }
 
-    if (vram_pressure && policy.allow_morsel_chunking &&
-        actual.current_morsel_rows > kAqeRowGroupRows) {
+    if (vram_pressure && policy.allow_morsel_chunking && actual.current_morsel_rows > kAqeRowGroupRows) {
         const uint64_t next_morsel = HalveMorselRowsAligned(actual.current_morsel_rows);
         if (next_morsel < actual.current_morsel_rows) {
             outcome_out.decision.recommended_morsel_rows = next_morsel;
@@ -471,17 +566,10 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             if (outcome_out.decision.reason.empty()) {
                 outcome_out.decision.reason = "vram_pressure_morsel_shrink";
             }
-
-            AqeTriggerRecord rec;
-            rec.stage_id = breaker.producer_stage_id;
-            rec.trigger_kind = "vram_pressure_morsel_shrink";
-            rec.from_strategy = "morsel_" + std::to_string(actual.current_morsel_rows);
-            rec.to_strategy = "morsel_" + std::to_string(next_morsel);
-            rec.estimated_rows = actual.current_morsel_rows;
-            rec.actual_rows = next_morsel;
-            rec.reason = "vram_pressure_morsel_shrink";
-            RecordTrigger(rec);
-            outcome_out.triggers.push_back(rec);
+            push_trig("vram_pressure_morsel_shrink",
+                      "morsel_" + std::to_string(actual.current_morsel_rows),
+                      "morsel_" + std::to_string(next_morsel),
+                      actual.current_morsel_rows, next_morsel, "vram_pressure_morsel_shrink");
         }
     }
 
@@ -493,12 +581,10 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
         outcome_out.agg_strategy_changed = false;
         outcome_out.toggle_runtime_sip = false;
         if (actual.strict_invariant_check) {
-            throw InternalException("[AqeRuntime] unauthorized strategy transition: %s",
-                                    final_violation);
+            throw InternalException("[AqeRuntime] unauthorized strategy transition: %s", final_violation);
         }
         return false;
     }
-
     return outcome_out.decision.replan_required;
 }
 
@@ -513,7 +599,6 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
     obs.is_measured_actual = is_measured_actual;
     obs.live_free_vram_bytes = actual.live_vram_headroom_bytes;
     obs.actual_ndv = actual.actual_rows;
-
     if (breaker_node_opt != nullptr) {
         policy = breaker_node_opt->phys_plan.aqe_fallback;
         obs.current_join_strategy = breaker_node_opt->phys_plan.join_strategy;
@@ -525,10 +610,8 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             obs.table_hash = breaker_node_opt->est_stats.source_table_hash;
             obs.committed_epoch = breaker_node_opt->est_stats.source_committed_epoch;
             obs.stage_fingerprint = breaker_node_opt->est_stats.stage_fingerprint;
-            obs.estimated_ndv = breaker_node_opt->est_stats.est_ndv;
         }
     }
-
     AqeReplanOutcome outcome;
     const bool replanned = EvaluateBreakerReplan(breaker, policy, obs, outcome);
     decision_out = outcome.decision;
@@ -553,10 +636,31 @@ AqeOverflowRetryResult AqeRuntimeDriver::ExecuteWithOverflowRetry(
         (cfg.min_morsel_rows >= kAqeRowGroupRows) ? cfg.min_morsel_rows : kAqeRowGroupRows;
     const uint32_t max_retries =
         (cfg.max_retries <= kAqeMaxOverflowRetries) ? cfg.max_retries : kAqeMaxOverflowRetries;
-    uint64_t cur_morsel_rows =
-        (cfg.initial_morsel_rows > 0ULL)
-            ? RoundDownToRowGroup(cfg.initial_morsel_rows, min_rows)
-            : min_rows;
+    uint64_t cur_morsel_rows = (cfg.initial_morsel_rows > 0ULL)
+                                   ? RoundDownToRowGroup(cfg.initial_morsel_rows, min_rows)
+                                   : min_rows;
+
+    auto handle_overflow = [&](uint32_t attempt, uint64_t req_bytes, uint64_t budget_bytes,
+                               const std::string &reason, const std::string &abort_msg,
+                               const std::string &fallback_what) {
+        if (cleanup_temp_bufs_fn) cleanup_temp_bufs_fn();
+        res.last_required_bytes = req_bytes;
+        ReclaimNativeVram(cfg.device_id, req_bytes);
+        const uint64_t next_rows = HalveMorselRowsAligned(cur_morsel_rows, min_rows);
+        const bool can_retry =
+            !cfg.is_indivisible_breaker && (attempt < max_retries) && (next_rows < cur_morsel_rows);
+        const AqeTriggerRecord rec = MakeAqeTrigger(
+            cfg.stage_id, can_retry ? "vram_overflow_morsel_halve" : "vram_budget_exceeded",
+            "morsel_" + std::to_string(cur_morsel_rows),
+            can_retry ? ("morsel_" + std::to_string(next_rows)) : "abort_fail_fast",
+            cur_morsel_rows, next_rows, reason);
+        RecordTrigger(rec);
+        if (!can_retry) {
+            if (profile_opt_ != nullptr) profile_opt_->RecordHostFallbackReason(fallback_what);
+            throw GpuVramBudgetExceeded(req_bytes, budget_bytes, abort_msg);
+        }
+        cur_morsel_rows = next_rows;
+    };
 
     for (uint32_t attempt = 0u; attempt <= max_retries; ++attempt) {
         res.attempts = attempt + 1u;
@@ -566,87 +670,29 @@ AqeOverflowRetryResult AqeRuntimeDriver::ExecuteWithOverflowRetry(
             res.succeeded = true;
             return res;
         } catch (const InterruptException &) {
-            if (cleanup_temp_bufs_fn) {
-                cleanup_temp_bufs_fn();
-            }
+            if (cleanup_temp_bufs_fn) cleanup_temp_bufs_fn();
             throw;
         } catch (const GpuVramBudgetExceeded &vram_ex) {
-            if (cleanup_temp_bufs_fn) {
-                cleanup_temp_bufs_fn();
-            }
-            res.last_required_bytes = vram_ex.RequiredBytes();
-            const uint64_t budget = (vram_ex.BudgetBytes() > 0ULL)
-                                        ? vram_ex.BudgetBytes()
-                                        : cfg.effective_budget_bytes;
-
-            TryReclaimNativeVram(cfg.device_id, vram_ex.RequiredBytes());
-
-            const uint64_t next_rows = HalveMorselRowsAligned(cur_morsel_rows, min_rows);
-            const bool can_retry =
-                !cfg.is_indivisible_breaker && (attempt < max_retries) &&
-                (next_rows < cur_morsel_rows);
-
-            AqeTriggerRecord rec;
-            rec.stage_id = cfg.stage_id;
-            rec.trigger_kind = can_retry ? "vram_overflow_morsel_halve" : "vram_budget_exceeded";
-            rec.from_strategy = "morsel_" + std::to_string(cur_morsel_rows);
-            rec.to_strategy = can_retry ? ("morsel_" + std::to_string(next_rows)) : "abort_fail_fast";
-            rec.estimated_rows = cur_morsel_rows;
-            rec.actual_rows = next_rows;
-            rec.reason = cfg.is_indivisible_breaker
-                             ? "indivisible_pipeline_breaker_exceeds_vram_budget"
-                             : (can_retry ? "rowgroup_aligned_morsel_halve_retry"
-                                          : "morsel_floor_or_max_retries_exhausted");
-            RecordTrigger(rec);
-
-            if (!can_retry) {
-                if (profile_opt_ != nullptr) {
-                    profile_opt_->RecordHostFallbackReason(vram_ex.what());
-                }
-                throw GpuVramBudgetExceeded(vram_ex.RequiredBytes(), budget,
-                                            cfg.stage_label.empty() ? rec.reason : cfg.stage_label);
-            }
-            cur_morsel_rows = next_rows;
+            const uint64_t budget =
+                (vram_ex.BudgetBytes() > 0ULL) ? vram_ex.BudgetBytes() : cfg.effective_budget_bytes;
+            const bool can_r = !cfg.is_indivisible_breaker && (attempt < max_retries) &&
+                               (HalveMorselRowsAligned(cur_morsel_rows, min_rows) < cur_morsel_rows);
+            const std::string rsn = cfg.is_indivisible_breaker
+                                        ? "indivisible_pipeline_breaker_exceeds_vram_budget"
+                                        : (can_r ? "rowgroup_aligned_morsel_halve_retry"
+                                                 : "morsel_floor_or_max_retries_exhausted");
+            handle_overflow(attempt, vram_ex.RequiredBytes(), budget, rsn,
+                            cfg.stage_label.empty() ? rsn : cfg.stage_label, vram_ex.what());
         } catch (const OutOfMemoryException &oom_ex) {
-            if (cleanup_temp_bufs_fn) {
-                cleanup_temp_bufs_fn();
-            }
-            const uint64_t req_bytes =
+            const uint64_t req =
                 (cfg.effective_budget_bytes > 0ULL) ? (cfg.effective_budget_bytes + 1ULL) : 1ULL;
-            res.last_required_bytes = req_bytes;
-
-            TryReclaimNativeVram(cfg.device_id, req_bytes);
-
-            const uint64_t next_rows = HalveMorselRowsAligned(cur_morsel_rows, min_rows);
-            const bool can_retry =
-                !cfg.is_indivisible_breaker && (attempt < max_retries) &&
-                (next_rows < cur_morsel_rows);
-
-            AqeTriggerRecord rec;
-            rec.stage_id = cfg.stage_id;
-            rec.trigger_kind = can_retry ? "vram_overflow_morsel_halve" : "vram_budget_exceeded";
-            rec.from_strategy = "morsel_" + std::to_string(cur_morsel_rows);
-            rec.to_strategy = can_retry ? ("morsel_" + std::to_string(next_rows)) : "abort_fail_fast";
-            rec.estimated_rows = cur_morsel_rows;
-            rec.actual_rows = next_rows;
-            rec.reason = oom_ex.what();
-            RecordTrigger(rec);
-
-            if (!can_retry) {
-                if (profile_opt_ != nullptr) {
-                    profile_opt_->RecordHostFallbackReason(oom_ex.what());
-                }
-                throw GpuVramBudgetExceeded(req_bytes, cfg.effective_budget_bytes, oom_ex.what());
-            }
-            cur_morsel_rows = next_rows;
+            handle_overflow(attempt, req, cfg.effective_budget_bytes, oom_ex.what(),
+                            oom_ex.what(), oom_ex.what());
         } catch (...) {
-            if (cleanup_temp_bufs_fn) {
-                cleanup_temp_bufs_fn();
-            }
+            if (cleanup_temp_bufs_fn) cleanup_temp_bufs_fn();
             throw;
         }
     }
-
     throw GpuVramBudgetExceeded(res.last_required_bytes, cfg.effective_budget_bytes,
                                 "AqeOverflowRetry exhausted");
 }
