@@ -643,19 +643,34 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
             };
             if (!tree_proto) batch_aligned = reduce(std::move(ba), exp_in);
             else {
-                // Small partitions can fail the FrameStats bound even
-                // when the rest of this input uses the ascending skip list.
+                // Select the physical rows before evaluating either
+                // aggregate. A discarded direction can otherwise convert
+                // an out-of-range endpoint or evaluate a volatile input.
+                auto mask = is_full ? ShareColumn(use_tree) : GatherColumn(
+                    use_tree, b_rids.As<int32_t>(), b_rows, false, state.device_id);
+                auto tree_rows = GatherColumn(mask, os32.data.As<int32_t>(), b_pairs, false, state.device_id);
+                auto skip_rows = EvalUnaryOp(state, tree_rows, TENZZA_EOP_NOT, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+                auto select_rows = [&](DeviceTable &tbl, const DeviceColumn &selected) {
+                    std::vector<DeviceColumn *> cols;
+                    for (auto &col : tbl.columns) cols.push_back(&col);
+                    CompactByMask(state, selected, cols, tbl.row_count);
+                };
                 auto other = ShareTable(exp_in);
+                select_rows(exp_in, skip_rows);
+                select_rows(other, tree_rows);
                 auto tree = unique_ptr<BoundAggregateExpression>(static_cast<BoundAggregateExpression *>(tree_proto->Copy().release()));
                 std::vector<DeviceTable> both(2);
                 for (auto &t : both) { t.row_count = b_rows; t.device_id = state.device_id; t.bindings = out_one_bind; }
-                both[0].columns.push_back(reduce(std::move(ba), exp_in));
-                both[1].columns.push_back(reduce(std::move(tree), other));
-                auto all = ConcatDeviceTablesOnGpu(state, both, out_one_type, out_one_bind);
-                auto mask = is_full ? ShareColumn(use_tree) : GatherColumn(use_tree, b_rids.As<int32_t>(), b_rows, false, state.device_id);
-                auto second = RunUnaryI32OpWin(state, local_ar, TENZZA_EOP_ADD, b_rows);
-                auto ids = RunI32SelectWin(state, mask, second, local_ar);
-                batch_aligned = GatherColumn(all.columns[0], ids.data.As<int32_t>(), b_rows, false, state.device_id);
+                if (!other.row_count) batch_aligned = reduce(std::move(ba), exp_in);
+                else if (!exp_in.row_count) batch_aligned = reduce(std::move(tree), other);
+                else {
+                    both[0].columns.push_back(reduce(std::move(ba), exp_in));
+                    both[1].columns.push_back(reduce(std::move(tree), other));
+                    auto all = ConcatDeviceTablesOnGpu(state, both, out_one_type, out_one_bind);
+                    auto second = RunUnaryI32OpWin(state, local_ar, TENZZA_EOP_ADD, b_rows);
+                    auto ids = RunI32SelectWin(state, mask, second, local_ar);
+                    batch_aligned = GatherColumn(all.columns[0], ids.data.As<int32_t>(), b_rows, false, state.device_id);
+                }
             }
         }
         if (batches.size() == 1u) single_batch = std::move(batch_aligned);

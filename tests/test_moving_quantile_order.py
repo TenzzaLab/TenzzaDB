@@ -25,6 +25,9 @@ def _setup(cpu):
         CASE WHEN i=3 THEN 'NaN'::DOUBLE ELSE i::DOUBLE END AS x FROM range(7)t(i)""")
     cpu.execute("""CREATE TABLE tail AS SELECT i,
         CASE WHEN i=11 THEN 'NaN'::DOUBLE ELSE i::DOUBLE END AS x FROM range(12)t(i)""")
+    cpu.execute("""CREATE TABLE dates AS SELECT g,i,
+        IF(g=0 AND i=1,DATE '500000-01-01',DATE '2000-01-01') d
+        FROM range(2)a(g),range(9)b(i) WHERE g=1 OR i<2""")
     cpu.execute("CHECKPOINT")
 
 
@@ -51,6 +54,11 @@ def _queries():
                 "g::INTEGER,struct_pack(inner_key:=struct_pack(x:=g%3),k:=g)", wide]:
         yield (f"SELECT g,i,quantile_disc(x,-0.25) OVER (PARTITION BY {key} ORDER BY i "
                "ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) FROM trials ORDER BY g,i")
+    # The small partition selects its earliest date. The larger one
+    # uses ascending selection for the same negative probability.
+    yield ("SELECT g,i,quantile_cont(d,-1) OVER w, quantile_cont(d,[-1.0]) OVER w, "
+           "quantile_cont(i,-1) OVER w FROM dates WINDOW w AS "
+           "(PARTITION BY g ORDER BY i ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) ORDER BY g,i")
     for width in [1, 2, 3]:
         for end in ["CURRENT ROW", "1 PRECEDING"]:
             for exclude in ["GROUP", "TIES"]:
@@ -86,6 +94,10 @@ def test_moving_quantile_order(tmp_path, monkeypatch, disabled):
         expected = [cpu.execute(q).fetchall() for q in queries]
         assert expected[0][15] == (15, 14.0, 11.0, 10.0)
         assert repr(expected[-3][10][1]) == "[-0.0, -0.0, -0.0]"
+        invalid_date = ("SELECT quantile_cont(d,1) OVER (PARTITION BY g ORDER BY i "
+                        "ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) FROM dates")
+        with pytest.raises(duckdb.InvalidInputException):
+            cpu.execute(invalid_date).fetchall()
         with pytest.raises(duckdb.Error):
             cpu.execute(_ACTIVE_NAN).fetchall()
     monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(disabled))
@@ -96,5 +108,7 @@ def test_moving_quantile_order(tmp_path, monkeypatch, disabled):
             assert repr(gpu.execute(q).fetchall()) == repr(ref), q
             status = tenzza.status(gpu)
             assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
+        with pytest.raises(duckdb.InvalidInputException):
+            gpu.execute(invalid_date).fetchall()
         with pytest.raises(duckdb.Error, match="NaN"):
             gpu.execute(_ACTIVE_NAN).fetchall()
