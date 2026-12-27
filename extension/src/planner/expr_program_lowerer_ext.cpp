@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
+// Calendar interval arithmetic and cancellation mapping changes are licensed under LicenseRef-MITNAR-1.0.
 // Extended DuckDB 1.3.0 C++11 expression lowering (temporal/interval, math,
 // scale-aware DECIMAL ROUND/TRUNC, checked TRY_CAST, SQL boolean tests,
 // delimited-capture parser, LIKE parser, and DuckDB status-to-exception mapping).
@@ -8,6 +8,7 @@
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/expr_cast_policy.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "tenzza_version.h"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -2158,6 +2159,7 @@ void MapExprEngineStatusToDuckDBException(int32_t status, const std::string &con
 
 void MapStringEngineStatusToDuckDBException(int32_t status, const std::string &context) {
     if (status == static_cast<int32_t>(TENZZA_STRING_OK)) return;
+    if (status == TENZZA_ERR_CANCELLED) throw InterruptException();
     const std::string sfx = context.empty() ? std::string() : (" (" + context + ")");
     switch (static_cast<TenzzaStringStatus>(status)) {
     case TENZZA_STRING_ERR_NON_BINARY_COLLATION:

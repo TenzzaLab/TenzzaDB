@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tuple hash continuation changes are licensed under LicenseRef-MITNAR-1.0.
+// Tuple hash continuation and nested sequence changes are licensed under LicenseRef-MITNAR-1.0.
 // The Unicode replacement, escape, assertion and accent normalization changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Text, Grapheme, Hash, Encode, Path, Glob, Regex-Unicode,
 // and Similarity Operators (TenzzaStringDynamicMode 19..36, 41..62, 64, 66..76).
@@ -1309,6 +1309,7 @@ int32_t evalHashMulti(const TenzzaColumnView *inputs, uint32_t opIn, const char 
     if (tags && tagLen < opIn) return TENZZA_STRING_ERR_INVALID_ARG;
     bool anyPending = fb && ::m8::isPtrPending(fb);
     std::vector<uint8_t> tagVec(opIn); std::vector<StrReader> strR(opIn); std::vector<FlatReader> flatR(opIn);
+    std::vector<chash::SequenceHashes> sequences(opIn);
     uint64_t rows = fr; bool anyZero = false;
     for (uint32_t i = 0u; i < opIn; ++i) {
         tagVec[i] = tags ? uint8_t(tags[i]) : (inputs[i].dtype == TENZZA_DTYPE_VARCHAR ? 1u : 0u);
@@ -1316,6 +1317,11 @@ int32_t evalHashMulti(const TenzzaColumnView *inputs, uint32_t opIn, const char 
         rows = std::max(rows, inputs[i].row_count);
         if (tagVec[i] == chash::kTupleHashPrefix && (i || inputs[i].dtype != TENZZA_DTYPE_U64))
             return TENZZA_STRING_ERR_INVALID_ARG;
+        if (tagVec[i] == chash::kTupleHashSequence) {
+            if (!sequences[i].Bind(inputs[i])) return TENZZA_STRING_ERR_INVALID_ARG;
+            anyPending = true;
+            continue;
+        }
         if (tagVec[i] == 4u) continue;
         if (tagVec[i] == 1u) { if (!strR[i].init(inputs[i], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG; }
         else if (!flatR[i].init(inputs[i], anyPending)) return TENZZA_STRING_ERR_INVALID_ARG;
@@ -1371,8 +1377,18 @@ int32_t evalHashMulti(const TenzzaColumnView *inputs, uint32_t opIn, const char 
     };
     for (uint64_t r = 0ull; r < rows; ++r) {
         if (!bitValid(fb, r)) { out[r] = 0ull; continue; }
-        uint64_t h = hashOne(0u, r);
-        for (uint32_t k = 1u; k < opIn; ++k) h = chash::DuckDbCombineHash64(h, hashOne(k, r));
+        uint64_t h = 0;
+        for (uint32_t k = 0; k < opIn; ++k) {
+            if (tagVec[k] == chash::kTupleHashSequence) {
+                if (!sequences[k].Fold(inputs[k].row_count == 1u ? 0u : r, !k, h, ::m8::cancelled)) {
+                    if (::m8::cancelled()) return TENZZA_ERR_CANCELLED;
+                    return TENZZA_STRING_ERR_INVALID_ARG;
+                }
+            } else {
+                const uint64_t value = hashOne(k, r);
+                h = k ? chash::DuckDbCombineHash64(h, value) : value;
+            }
+        }
         out[r] = h;
     }
     dstOut->d_data = data.release(); dstOut->row_count = rows;

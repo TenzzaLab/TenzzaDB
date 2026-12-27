@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tuple hash continuation changes are licensed under LicenseRef-MITNAR-1.0.
+// Tuple hash continuation and nested sequence changes are licensed under LicenseRef-MITNAR-1.0.
 // General Multi-Arg HASH (ALL types matching DuckDB 1.3.0), SHA256, MD5_NUMBER,
 // HEX/TO_HEX, UNHEX/FROM_HEX, BASE64/FROM_BASE64, BIN/TO_BINARY, URL_ENCODE/DECODE,
 // and DECODE (UTF-8 validation) GPU kernels (CUDA & AMD ROCm HIP portable).
@@ -7,6 +7,8 @@
 
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/hash_and_keys/hash_chain.hpp"
+#include "runtime/cancellation.hpp"
+#include "tenzza_version.h"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "string/string_extended_ops_common.hpp"
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
@@ -29,6 +31,7 @@ constexpr uint32_t kHashMaxArgs = tenzza::common::hash::kTupleHashInputs;
 //   6 = DECIMAL physical I32 (stored widened as I64)
 struct HashArgDev {
     ExtStrInputDev str{};
+    tenzza::common::hash::SequenceHashes sequence{};
     const void *d_data = nullptr;
     const uint64_t *d_valid_bits = nullptr;
     uint64_t row_count = 0ULL;
@@ -151,9 +154,14 @@ __device__ __forceinline__ uint64_t HashOneArgDev(const HashArgDev &arg, uint64_
     }
 }
 
+struct HashCancelled {
+    const volatile uint32_t *flag;
+    __device__ bool operator()() const { return tenzza::runtime::DeviceCancelFlagTripped(flag); }
+};
+
 __global__ void MultiArgHashKernel(const HashArgDev *__restrict__ args, uint32_t num_args,
                                    const uint64_t *__restrict__ d_filter_bits, uint64_t row_count,
-                                   uint64_t *__restrict__ dst_u64) {
+                                   uint64_t *__restrict__ dst_u64, uint32_t *invalid, HashCancelled cancelled) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          row < row_count; row += stride) {
@@ -162,9 +170,18 @@ __global__ void MultiArgHashKernel(const HashArgDev *__restrict__ args, uint32_t
             dst_u64[row] = 0ULL;
             continue;
         }
-        uint64_t h = HashOneArgDev(args[0], row);
-        for (uint32_t k = 1u; k < num_args; ++k) {
-            h = tenzza::common::hash::DuckDbCombineHash64(h, HashOneArgDev(args[k], row));
+        uint64_t h = 0;
+        for (uint32_t k = 0; k < num_args; ++k) {
+            const auto &arg = args[k];
+            if (arg.tag == tenzza::common::hash::kTupleHashSequence) {
+                if (!arg.sequence.Fold(arg.row_count == 1u ? 0u : row, !k, h, cancelled)) {
+                    atomicOr(invalid, 1u);
+                    return;
+                }
+            } else {
+                const uint64_t value = HashOneArgDev(arg, row);
+                h = k ? tenzza::common::hash::DuckDbCombineHash64(h, value) : value;
+            }
         }
         dst_u64[row] = h;
     }
@@ -1187,7 +1204,7 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
         if (h_sep_or_null != nullptr && sep_len < op_in) return TENZZA_STRING_ERR_INVALID_ARG;
         std::vector<std::shared_ptr<GpuColEntry>> pinned;
         std::vector<HashArgDev> h_args(op_in);
-        bool any_zero = false;
+        bool any_zero = false, sequences = false;
         uint64_t nrows = has_fv ? fr : 0ULL;
         for (uint32_t i = 0u; i < op_in; ++i) {
             const uint8_t tag = (h_sep_or_null != nullptr)
@@ -1200,7 +1217,10 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
             h_args[i].row_count = inputs[i].row_count;
             if (inputs[i].row_count == 0ULL) any_zero = true;
             if (inputs[i].row_count > nrows) nrows = inputs[i].row_count;
-            if (tag == 4u) {
+            if (tag == tenzza::common::hash::kTupleHashSequence) {
+                if (!h_args[i].sequence.Bind(inputs[i])) return TENZZA_STRING_ERR_INVALID_ARG;
+                sequences = true;
+            } else if (tag == 4u) {
                 h_args[i].const_null = 1u;
             } else if (tag == 1u) {
                 const int32_t rrc = ResolveStringInput(inputs[i], h_args[i].str, pinned);
@@ -1227,7 +1247,7 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
         }
         ScopedDeviceBuf b_data(device_id);
         if (!b_data.Alloc(nrows * sizeof(uint64_t))) return TENZZA_STRING_ERR_DEVICE_ALLOC;
-        const size_t arg_bytes = AlignUp(op_in * sizeof(HashArgDev));
+        const size_t arg_bytes = AlignUp(op_in * sizeof(HashArgDev)) + (sequences ? kScratchAlign : 0u);
         DefaultStreamFence fence;
         auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
             tenzza::runtime::arena_pool::ExecLane::FAST, arg_bytes, device_id);
@@ -1240,17 +1260,30 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
         BumpAlloc ba(sc.d_base(), sc.d_cap());
         auto *d_args = ba.Alloc<HashArgDev>(op_in);
         if (!d_args) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        auto *invalid = sequences ? ba.Alloc<uint32_t>(1u) : nullptr;
+        if (sequences && !invalid) return TENZZA_STRING_ERR_DEVICE_ALLOC;
         guard.dirty = true;
+        if (sequences && HipFail(hipMemsetAsync(invalid, 0, sizeof(uint32_t), stream)))
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         if (HipFail(hipMemcpyAsync(d_args, h_args.data(), op_in * sizeof(HashArgDev),
                                    hipMemcpyHostToDevice, stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         MultiArgHashKernel<<<GridBlocksFor(nrows), kBlockThreads, 0, stream>>>(
-            d_args, op_in, d_fb, nrows, b_data.As<uint64_t>());
-        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            d_args, op_in, d_fb, nrows, b_data.As<uint64_t>(), invalid,
+            HashCancelled{sequences ? tenzza::runtime::GetActiveThreadCancelFlag() : nullptr});
+        if (HipFail(hipGetLastError()) ||
+            (sequences && HipFail(hipMemcpyAsync(sc.h_meta(), invalid, sizeof(uint32_t), hipMemcpyDeviceToHost, stream))) ||
+            HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         guard.dirty = false;
+        if (sequences) {
+            if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+            uint32_t bad = 0;
+            std::memcpy(&bad, sc.h_meta(), sizeof(bad));
+            if (bad) return TENZZA_STRING_ERR_INVALID_ARG;
+        }
         dst_out->d_data = b_data.Release();
         dst_out->row_count = nrows;
         return TENZZA_STRING_OK;

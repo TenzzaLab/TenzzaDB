@@ -215,40 +215,93 @@ DeviceColumn ComputeWindowPermutation(ExecRuntimeState &state, const DeviceTable
     return permutation;
 }
 
-// DuckDB StructLoopHash folds fields into the same running hash as
-// top-level partition keys, in field order, including nested structs.
-static void AppendWindowHashFields(const DeviceColumn &col, std::vector<char> &tags,
-                                   std::vector<const DeviceColumn *> &values) {
+static DeviceColumn WindowTupleHash(ExecRuntimeState &state, const DeviceTable &input,
+                                    const std::vector<DeviceColumn> &columns);
+
+// Hash each list element independently. A MAP stores key and value columns
+// at the element level, exactly the fields of DuckDB's entry STRUCT.
+static DeviceColumn WindowSequenceHashes(ExecRuntimeState &state, const DeviceColumn &col) {
+    DeviceTable elements;
+    elements.device_id = state.device_id;
+    auto result = ShareColumn(col);
+    result.nested_children.clear();
+    result.nested_schema_hash = 0;
+    if (col.storage_kind == TENZZA_STORAGE_FIXED_VECTOR) {
+        const uint32_t dim = col.fixed_vec_dim;
+        if (!dim || col.row_count > std::numeric_limits<uint64_t>::max() / sizeof(uint64_t) / dim)
+            throw OutOfRangeException("Invalid array partition size");
+        elements.row_count = col.row_count * dim;
+        // Fixed vectors keep their data on the parent and optional
+        // per-element validity on a flat child.
+        auto child = col.nested_children.empty() ? DeviceColumn() : ShareColumn(col.nested_children[0]);
+        child.logical_type = ArrayType::GetChildType(col.logical_type);
+        child.dtype = col.fixed_vec_elem_dtype;
+        child.data = col.data.Share();
+        child.row_count = elements.row_count;
+        child.device_id = state.device_id;
+        elements.columns.push_back(std::move(child));
+        auto hashes = WindowTupleHash(state, elements, elements.columns);
+        result.logical_type = LogicalType::ARRAY(LogicalType::UBIGINT, dim);
+        result.fixed_vec_elem_dtype = TENZZA_DTYPE_U64;
+        result.data = std::move(hashes.data);
+    } else {
+        if (col.nested_children.empty() || col.offsets.Empty())
+            throw InternalException("Missing list or map partition buffers");
+        elements.row_count = col.nested_children[0].row_count;
+        for (const auto &child : col.nested_children)
+            if (child.row_count != elements.row_count) throw InternalException("Unaligned map entry columns");
+        result.dtype = TENZZA_DTYPE_LIST;
+        result.storage_kind = TENZZA_STORAGE_NESTED_LIST;
+        result.logical_type = LogicalType::LIST(LogicalType::UBIGINT);
+        result.nested_children.push_back(WindowTupleHash(state, elements, col.nested_children));
+    }
+    return result;
+}
+
+// Struct fields continue the outer tuple. A sequence continues it once
+// per child hash, rather than once for the entire sequence.
+static void AppendWindowHashFields(ExecRuntimeState &state, const DeviceColumn &col,
+                                   std::vector<char> &tags, std::vector<DeviceColumn> &values) {
     if (col.logical_type.id() == LogicalTypeId::STRUCT && !col.nested_children.empty()) {
-        for (const auto &field : col.nested_children) AppendWindowHashFields(field, tags, values);
+        for (const auto &field : col.nested_children) AppendWindowHashFields(state, field, tags, values);
+        return;
+    }
+    if (col.logical_type.id() == LogicalTypeId::LIST || col.logical_type.id() == LogicalTypeId::ARRAY ||
+        col.logical_type.id() == LogicalTypeId::MAP) {
+        tags.push_back(static_cast<char>(::tenzza::common::hash::kTupleHashSequence));
+        values.push_back(WindowSequenceHashes(state, col));
         return;
     }
     uint8_t tag = 0;
     if (!ResolveHashArgTag(col.logical_type, tag))
         throw NotImplementedException("[OWNER:PLAN_ADMIT] Unsupported window partition hash type: " + col.logical_type.ToString());
     tags.push_back(static_cast<char>(tag));
-    values.push_back(&col);
+    values.push_back(ShareColumn(col));
 }
 
-// WindowHashGroup passes the radix bucket cardinality to every partition
-// in that bucket. Use the original partition expressions, before dense IDs.
-static DeviceColumn WindowPayloadRows(ExecRuntimeState &state, const DeviceTable &input,
-                                      const BoundWindowExpression &w, const DeviceColumn &perm,
-                                      const std::vector<DeviceColumn> &partitions) {
+static DeviceColumn WindowTupleHash(ExecRuntimeState &state, const DeviceTable &input,
+                                    const std::vector<DeviceColumn> &columns) {
+    if (!input.row_count)
+        return AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, 0, 0, false, state.device_id);
+    CheckQueryCancelled(state.exec_ctx.client);
     std::vector<char> tags;
-    std::vector<const DeviceColumn *> values;
-    for (const auto &col : partitions) AppendWindowHashFields(col, tags, values);
+    std::vector<DeviceColumn> values;
+    for (const auto &col : columns) AppendWindowHashFields(state, col, tags, values);
     // Continue wide tuples from the previous accumulator. A pair of
     // independently hashed tuples would have a different association.
     DeviceColumn hash;
     for (size_t first = 0; first < values.size();) {
         const size_t count = std::min<size_t>(values.size() - first,
             ::tenzza::common::hash::kTupleHashInputs - (first ? 1u : 0u));
-        std::vector<const DeviceColumn *> cols(values.begin() + first, values.begin() + first + count);
-        std::vector<char> codes(tags.begin() + first, tags.begin() + first + count);
+        std::vector<const DeviceColumn *> cols;
+        std::vector<char> codes;
         if (first) {
-            cols.insert(cols.begin(), &hash);
-            codes.insert(codes.begin(), static_cast<char>(::tenzza::common::hash::kTupleHashPrefix));
+            cols.push_back(&hash);
+            codes.push_back(static_cast<char>(::tenzza::common::hash::kTupleHashPrefix));
+        }
+        for (size_t i = first; i < first + count; ++i) {
+            cols.push_back(&values[i]);
+            codes.push_back(tags[i]);
         }
         DeviceColumn next;
         if (!dyn_dispatch::ExecDynOpOnGpu(state, input, TENZZA_STR_DYN_HASH_MULTI, cols, codes.data(),
@@ -257,6 +310,16 @@ static DeviceColumn WindowPayloadRows(ExecRuntimeState &state, const DeviceTable
         hash = std::move(next);
         first += count;
     }
+    if (hash.row_count != input.row_count) throw InternalException("Window hash count mismatch");
+    return hash;
+}
+
+// WindowHashGroup passes the radix bucket cardinality to every partition
+// in that bucket. Use the original partition expressions, before dense IDs.
+static DeviceColumn WindowPayloadRows(ExecRuntimeState &state, const DeviceTable &input,
+                                      const BoundWindowExpression &w, const DeviceColumn &perm,
+                                      const std::vector<DeviceColumn> &partitions) {
+    auto hash = WindowTupleHash(state, input, partitions);
     const auto layout = WindowPayloadLayout(state.exec_ctx.client, w, input.row_count);
     GpuProg p;
     const auto masked = p.Bin(TENZZA_EOP_BIT_AND, p.In(hash), p.Const(TENZZA_DTYPE_U64, layout.mask), TENZZA_DTYPE_U64);
@@ -291,8 +354,6 @@ void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &
 
     std::vector<DeviceColumn> orig_ords, sort_ords;
     out_frame.perm_i32 = ComputeWindowPermutation(state, input, wexpr, dense_pid, orig_ords, sort_ords);
-    if (!part_cols.empty() && PlanMovingQuantile(wexpr, n).max_rows)
-        out_frame.payload_rows = WindowPayloadRows(state, input, wexpr, out_frame.perm_i32, part_cols);
 
     DeviceColumn arange_i32 = MakeArangeI32(state, n);
     DeviceColumn sk_u32 = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, n, 0ULL, false, state.device_id);
@@ -323,6 +384,20 @@ void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &
         if (ends_out) *ends_out = std::move(ends);
     };
     compute_run_bounds(out_frame.s_pid, out_frame.part_lo, out_frame.part_hi, nullptr, nullptr, nullptr);
+
+    const auto moving = PlanMovingQuantile(wexpr, n);
+    if (!part_cols.empty() && moving.max_rows) {
+        // Each radix bucket contains at least the entire SQL partition and
+        // at most all input rows. Hash only if that interval crosses a bound.
+        bool need_hash = static_cast<uint64_t>(moving.max_rows) < n;
+        if (!need_hash) {
+            auto size = RunBinaryI32OpWin(state, out_frame.part_hi, out_frame.part_lo, TENZZA_EOP_SUBTRACT);
+            need_hash = AnyTrueOnGpu(state, EvalConstOrCastOp(state, size, TENZZA_EOP_LESS_THAN,
+                TENZZA_DTYPE_I32, moving.min_rows, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN, true));
+        }
+        if (need_hash)
+            out_frame.payload_rows = WindowPayloadRows(state, input, wexpr, out_frame.perm_i32, part_cols);
+    }
 
     DeviceColumn peer_gid, peer_starts, peer_ends;
     const bool need_grp = IsGroupsBoundaryWindow(wexpr.start) || IsGroupsBoundaryWindow(wexpr.end);
