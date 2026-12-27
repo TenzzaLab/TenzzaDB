@@ -224,24 +224,8 @@ bool LateMaterializeStoreRowsAndReplayProjs(ExecRuntimeState &state, const Store
 #endif
 
 void GpuMorselSinkBase::ConsumeMorsel(DeviceId device_id, TenzzaStream, uint32_t slot, GpuMorsel &&m) {
-    last_stream_slot_ = slot; const int32_t dev = static_cast<int32_t>(device_id);
-    DeviceTable t; t.device_id = dev; t.bindings = m.bindings.empty() ? node_.output_bindings : std::move(m.bindings); t.columns.reserve(m.columns.size());
-    if ((m.has_filter_bitmask || m.has_row_ids) && m.surviving_rows == 0ULL) {
-        t.row_count = 0ULL;
-        for (size_t i = 0u; i < m.columns.size(); ++i) t.columns.push_back(AllocateDeviceColumn(m.columns[i].column.logical_type, m.columns[i].column.dtype, 0ULL, 0ULL, true, dev));
-        morsels_.push_back(std::move(t)); return;
-    }
-    t.row_count = m.row_count; for (size_t i = 0u; i < m.columns.size(); ++i) t.columns.push_back(std::move(m.columns[i].column));
-    if (m.has_filter_bitmask && !m.filter_bitmask.Empty()) {
-        t.has_filter_bitmask = true; t.filter_bitmask = m.filter_bitmask.Buffer().Share();
-        if (m.surviving_rows <= m.row_count) { t.has_filter_surviving_count = true; t.filter_surviving_count = m.surviving_rows; }
-        if (m.has_row_ids && !m.row_ids.Empty()) t.filter_surviving_row_ids = m.row_ids.Buffer().Share();
-    } else if (m.has_row_ids && !m.row_ids.Empty()) {
-        DeviceTable c; c.row_count = m.surviving_rows; c.device_id = dev; c.bindings = std::move(t.bindings); c.columns.reserve(t.columns.size());
-        for (size_t i = 0u; i < t.columns.size(); ++i) c.columns.push_back(GatherColumn(t.columns[i], m.row_ids.As<int32_t>(), m.surviving_rows, false, dev));
-        morsels_.push_back(std::move(c)); return;
-    }
-    morsels_.push_back(std::move(t));
+    last_stream_slot_ = slot;
+    morsels_.push_back(ConvertMorselToDeviceTable(std::move(m), device_id, &node_.output_bindings));
 }
 DeviceTable GpuMorselSinkBase::DrainMorselsToTable() {
     if (morsels_.empty()) return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id);
@@ -301,18 +285,6 @@ bool GpuMorselSinkBase::EvalAqeBreaker(const AqeBreakerObservation &obs, AqeRunt
 
 namespace {
 
-bool PackShortStringKey128OnGpu(ExecRuntimeState &state, const PhysicalNodePlan &plan, const DeviceColumn &sc, DeviceColumn &hi_out, DeviceColumn &lo_out) {
-    if (IsWssTier1Base(state, &plan) || sc.dtype != TENZZA_DTYPE_VARCHAR || !sc.row_count || sc.IsIndexedStoreRef() || sc.IsTransientDict()) return false;
-    const auto pack_fn = GetStringPackShortKey128Fn(); if (!pack_fn) return false;
-    CheckNonBinaryCollationInTypeOrThrow(sc.logical_type);
-    if (!sc.IsStoreRef() && sc.byte_count > SaturatingMulU64(sc.row_count, 15ULL)) return false;
-    DeviceColumn hi = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, sc.row_count, 0ULL, false, state.device_id);
-    DeviceColumn lo = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64, sc.row_count, 0ULL, false, state.device_id);
-    const TenzzaColumnView sv = sc.MakeView(); uint8_t all_s = 0u;
-    if (pack_fn(&sv, nullptr, hi.data.As<uint64_t>(), lo.data.As<uint64_t>(), &all_s, state.device_id) != TENZZA_OK || !all_s) return false;
-    hi.has_nulls = lo.has_nulls = false; state.RecordVariant("str.short_key128", "string_short_key128"); state.RecordKernelLaunch(1ULL);
-    hi_out = std::move(hi); lo_out = std::move(lo); return true;
-}
 const ExecNode *PeelUnaryProjFilter(const ExecNode *n) {
     for (size_t d = 0u; n && (n->kind == ExecNodeKind::PROJECTION || n->kind == ExecNodeKind::FILTER) && d < 6u; ++d)
         n = (n->children.size() == 1u) ? n->children[0].get() : nullptr;
@@ -539,7 +511,7 @@ bool ExecuteTinyAluTopNOnTable(ExecRuntimeState &state, const ExecNode &node, co
 }
 
 void EvalSortKeysIntoTable(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &in, DeviceTable &ktbl, std::vector<TenzzaSortKeySpec> &ksp) {
-    ScopedWssActivePlanGuard kp_guard(state, nullptr);
+    ScopedActivePlanGuard kp_guard(state, nullptr);
     ktbl = DeviceTable(); ktbl.row_count = in.row_count; ktbl.device_id = state.device_id; ksp.clear();
     for (size_t i = 0u; i < node.orders.size(); ++i) {
         CheckNonBinaryCollationOrThrow(*node.orders[i].expression);
@@ -572,8 +544,8 @@ bool ExecuteLimitOverAggregate(ExecRuntimeState &state, const ExecNode &ln, cons
     GroupedAggExecOptions a8{}; a8.has_limit = true; a8.limit_k = static_cast<uint64_t>(ln.limit_val);
     a8.offset_m = (ln.has_offset && ln.offset_val > 0LL) ? static_cast<uint64_t>(ln.offset_val) : 0ULL; a8.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
     if (!a8.limit_k) { RecordEmptyGroupedAggVariant(state, &a8); out_table = MakeEmptyTableFromSchema(ln.output_types, ln.output_bindings, state.device_id); return true; }
-    DeviceTable sg; { ScopedWssActivePlanGuard rp(state, nullptr); sg = ExecuteAggregateNodeImpl(state, *agg, &a8); }
-    for (size_t p = pc.size(); p > 0u; --p) { ScopedWssActivePlanGuard pg(state, pc[p - 1u]->phys_plan.cost_selected ? &pc[p - 1u]->phys_plan : nullptr); sg = ApplyProjectionOnTable(state, *pc[p - 1u], sg); }
+    DeviceTable sg; { ScopedActivePlanGuard rp(state, nullptr); sg = ExecuteAggregateNodeImpl(state, *agg, &a8); }
+    for (size_t p = pc.size(); p > 0u; --p) { ScopedActivePlanGuard pg(state, pc[p - 1u]->phys_plan.cost_selected ? &pc[p - 1u]->phys_plan : nullptr); sg = ApplyProjectionOnTable(state, *pc[p - 1u], sg); }
     out_table = std::move(sg); out_table.bindings = ln.output_bindings; return true;
 }
 
@@ -644,7 +616,7 @@ bool ExecuteLocalDictTopNOverDistinct(ExecRuntimeState &state, const ExecNode &t
     if (!p0 || !p1 || !p2) return false;
     std::memcpy(&ld_prep, &p0, sizeof(ld_prep)); std::memcpy(&ld_mat, &p1, sizeof(ld_mat)); std::memcpy(&ld_dest, &p2, sizeof(ld_dest));
 
-    DeviceTable scan_tbl; { ScopedWssActivePlanGuard rp(state, nullptr); scan_tbl = ExecuteExecNode(state, *leaf_ptr); }
+    DeviceTable scan_tbl; { ScopedActivePlanGuard rp(state, nullptr); scan_tbl = ExecuteExecNode(state, *leaf_ptr); }
     if (IsHostBackedTable(scan_tbl) || scan_tbl.has_filter_bitmask || !scan_tbl.filter_surviving_row_ids.Empty() || scan_tbl.columns.size() != 1u) return false;
     const DeviceColumn &col = scan_tbl.columns[0];
     if (!col.IsDirectStoreRef() || col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF || col.row_count < 100000ULL || col.row_count != col.ref_table_rows || col.device_id != state.device_id) return false;
@@ -698,7 +670,7 @@ bool ExecutePlainDistinctAsFusedAgg(ExecRuntimeState &state, const ExecNode &nod
     agg.est_stats = node.est_stats; agg.phys_plan.execution_tier = EffectiveWssTier(state, &plan);
     agg.opt_fusion_boundary = node.opt_fusion_boundary; agg.opt_dict_output_mask = node.opt_dict_output_mask;
     for (size_t c = 0u; c < nout; ++c) agg.groups.push_back(make_uniq<BoundColumnRefExpression>(ch.output_types[c], ch.output_bindings[c]));
-    ScopedWssActivePlanGuard rp(state, nullptr); DeviceTable out;
+    ScopedActivePlanGuard rp(state, nullptr); DeviceTable out;
     if (t1 || !ExecuteFusedExprAggregate(state, agg, nullptr, nullptr, out)) out = ExecuteAggregateNodeImpl(state, agg, nullptr);
     out.bindings = node.output_bindings; out_table = std::move(out); return true;
 }
@@ -789,7 +761,7 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
     const bool can_t2 = !t1 && state.forced_variant != "sort.tiny_alu_topn" && state.forced_variant != "str.short_key128";
     if (node.kind == ExecNodeKind::TOP_N && node.has_limit && node.limit_val >= 0LL && node.children.size() == 1u && node.children[0]) {
         const ExecNode *inner = PeelUnaryProjFilter(node.children[0].get());
-        ScopedWssActivePlanGuard rp(state, nullptr);
+        ScopedActivePlanGuard rp(state, nullptr);
         switch (inner ? inner->kind : ExecNodeKind::PROJECTION) {
         case ExecNodeKind::DISTINCT:
 #ifdef TENZZA_PACKED_VARCHAR_130
@@ -814,7 +786,7 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
         }
     }
     if (allow_fused_expr && !t1 && state.forced_variant != "sort.tiny_alu_topn") {
-        ScopedWssActivePlanGuard rp(state, nullptr);
+        ScopedActivePlanGuard rp(state, nullptr);
         try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
     }
     if (node.kind == ExecNodeKind::TOP_N && !has_fb && !node.children.empty() && node.children[0]) {
@@ -828,7 +800,7 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
             try {
                 DeviceTable st = ShareTable(btbl); for (size_t p = peeled.size(); p > 0u; --p) st = ExecuteWssProjWithInput(state, *peeled[p - 1u], std::move(st));
                 out_table = GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, node, std::move(st), &plan); return true;
-            } catch (const FlatVarcharOverflowException &) { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteChunkedVarcharTopNOnBase(state, node, peeled, btbl, out_table)) return true; throw; }
+            } catch (const FlatVarcharOverflowException &) { ScopedActivePlanGuard rp(state, nullptr); if (ExecuteChunkedVarcharTopNOnBase(state, node, peeled, btbl, out_table)) return true; throw; }
         }
     }
     return false;
@@ -853,7 +825,7 @@ AqePartitionModeDecision GpuSortTopNSink::SelectNextMode(const DeviceTable &in, 
 DeviceTable GpuSortTopNSink::FinalizeToTable() { return ExecuteOnTable(DrainMorselsToTable()); }
 void GpuSortTopNSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &reg) { PublishIfNeeded(dev, FinalizeToTable(), reg); }
 DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
-    ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
+    ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     const bool t1 = IsWssTier1Base(state_, &phys_plan_);
     active_dispatch_ = ResolveSortDispatch(state_, node_, phys_plan_);
     if (IsHostBackedTable(in)) { DeviceTable hs; if (ExecuteTinyHostSortOrTopN(state_, node_, in, hs)) return hs; EnsureHostTableUploadedToGpu(state_, in); }
@@ -953,7 +925,7 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     if (!t1 && (state_.forced_variant.empty() || fshort) && ksp.size() == 1u && ktbl.columns.size() == 1u && ktbl.columns[0].dtype == TENZZA_DTYPE_VARCHAR && (ktbl.row_count >= 1024ULL || fshort)) {
         const uint32_t fl = ksp[0].order_flags; const bool d = (fl & TENZZA_ORDER_DESC) != 0u, nl = (fl & TENZZA_ORDER_NULLS_LAST) != 0u;
         DeviceColumn hi, lo;
-        if ((!ktbl.columns[0].has_nulls || (!d && nl) || (d && !nl)) && PackShortStringKey128OnGpu(state_, phys_plan_, ktbl.columns[0], hi, lo)) {
+        if ((!ktbl.columns[0].has_nulls || (!d && nl) || (d && !nl)) && ops_detail::PackShortStringKey128OnGpu(state_, ktbl.columns[0], nullptr, hi, lo)) {
             ktbl.columns.clear(); ktbl.columns.push_back(std::move(hi)); ktbl.columns.push_back(std::move(lo));
             ksp.assign(2u, TenzzaSortKeySpec{}); ksp[0].col_idx = 0u; ksp[0].order_flags = fl; ksp[1].col_idx = 1u; ksp[1].order_flags = fl;
         }
@@ -975,7 +947,7 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
 
 // Single exhaustive switch over plan::SortTopNDispatchKind.
 DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
-    ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
+    ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     const bool t1 = IsWssTier1Base(state_, &phys_plan_);
     if (t1 && IsTier2OnlySortForcedVariant(state_.forced_variant))
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant + " (disabled by Tier1Base)");
@@ -988,7 +960,7 @@ DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
         if (node_.kind == ExecNodeKind::TOP_N) {
             if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, !t1 && state_.forced_variant.empty(), out, fb_child, has_fb)) return out;
         } else if (!t1 && state_.forced_variant.empty()) {
-            ScopedWssActivePlanGuard rp(state_, nullptr);
+            ScopedActivePlanGuard rp(state_, nullptr);
             try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
         }
         break;
@@ -1014,25 +986,25 @@ LimitOperatorDescriptor GpuLimitOp::Describe(const ExecNode &node) {
 
 DeviceTable GpuLimitOp::ExecuteLimit(ExecRuntimeState &state, const ExecNode &node, const PipelineNodeExecCallback *ccb, const PhysicalNodePlan *plan_opt) {
     const PhysicalNodePlan &plan = plan_opt ? *plan_opt : node.phys_plan;
-    ScopedWssActivePlanGuard plan_guard(state, &plan);
-    if (!node.expressions.empty()) { ScopedWssActivePlanGuard rp(state, nullptr); return ExecuteLimitPercentNode(state, node); }
+    ScopedActivePlanGuard plan_guard(state, &plan);
+    if (!node.expressions.empty()) { ScopedActivePlanGuard rp(state, nullptr); return ExecuteLimitPercentNode(state, node); }
     const bool t1 = IsWssTier1Base(state, &plan);
     if (t1 && IsTier2OnlyLimitForcedVariant(state.forced_variant))
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant + " (disabled by Tier1Base)");
     if (node.children.size() == 1u && node.children[0]) {
         const ExecNode *inner = PeelUnaryProjFilter(node.children[0].get()); DeviceTable fo;
         switch (inner ? inner->kind : ExecNodeKind::PROJECTION) {
-        case ExecNodeKind::ORDER_BY: { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteLimitOverOrderBy(state, node, plan, ccb, fo)) return fo; } break;
+        case ExecNodeKind::ORDER_BY: { ScopedActivePlanGuard rp(state, nullptr); if (ExecuteLimitOverOrderBy(state, node, plan, ccb, fo)) return fo; } break;
         case ExecNodeKind::DISTINCT:
 #ifdef TENZZA_PACKED_VARCHAR_130
-            { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteTopNOrLimitOverOrderedDistinctOn(state, node, fo)) return fo; }
+            { ScopedActivePlanGuard rp(state, nullptr); if (ExecuteTopNOrLimitOverOrderedDistinctOn(state, node, fo)) return fo; }
 #endif
-            { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
+            { ScopedActivePlanGuard rp(state, nullptr); if (ExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
         case ExecNodeKind::AGGREGATE:
             try { if (ExecuteLimitOverAggregate(state, node, plan, fo)) return fo; } catch (const FlatVarcharOverflowException &) {}
-            { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecutePartitionedChunkedTopNOverAgg(state, node, fo) || ExecutePartitionedTopNOverDistinctAgg(state, node, fo) || ExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
+            { ScopedActivePlanGuard rp(state, nullptr); if (ExecutePartitionedChunkedTopNOverAgg(state, node, fo) || ExecutePartitionedTopNOverDistinctAgg(state, node, fo) || ExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
         case ExecNodeKind::SEQ_SCAN:
-            if (!t1) { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteEarlyStopScanLimit(state, node, fo)) return fo; } break;
+            if (!t1) { ScopedActivePlanGuard rp(state, nullptr); if (ExecuteEarlyStopScanLimit(state, node, fo)) return fo; } break;
         default: break;
         }
     }
@@ -1073,11 +1045,11 @@ int32_t GpuDistinctSink::SelectNextMode(const DeviceTable &ktbl, uint64_t eff, A
 }
 void GpuDistinctSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &reg) { PublishIfNeeded(dev, ExecuteOnTable(DrainMorselsToTable()), reg); }
 DeviceTable GpuDistinctSink::ExecuteOnTable(DeviceTable in) {
-    ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
+    ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     const bool hord = !node_.orders.empty(); EnsureHostTableUploadedToGpu(state_, in);
     if (!in.row_count) return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id);
     ScopedStoreRefPinGuard dist_pin_guard(in, nullptr);
-    if (hord) { DeviceTable ao; ScopedWssActivePlanGuard rp(state_, nullptr); if (ExecuteOrderedDistinctOnAsArgMinMax(state_, node_, in, ao)) return ao; }
+    if (hord) { DeviceTable ao; ScopedActivePlanGuard rp(state_, nullptr); if (ExecuteOrderedDistinctOnAsArgMinMax(state_, node_, in, ao)) return ao; }
     if (hord) {
         if (in.has_filter_bitmask) { EnsureCompactedOnGpu(in, state_.device_id); if (!in.row_count) return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
         if (in.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) throw NotImplementedException("DISTINCT ON with ORDER BY exceeds 2B rows on GPU");
@@ -1094,7 +1066,7 @@ DeviceTable GpuDistinctSink::ExecuteOnTable(DeviceTable in) {
     DeviceTable ktbl; std::vector<TenzzaAggKeySpec> ksp;
     for (int pass = 0; pass < 2; ++pass) {
         try {
-            ScopedWssActivePlanGuard kp(state_, nullptr); ktbl = DeviceTable(); ktbl.row_count = in.row_count; ktbl.device_id = state_.device_id; ShareFilterBitmaskMeta(in, ktbl); ksp.clear();
+            ScopedActivePlanGuard kp(state_, nullptr); ktbl = DeviceTable(); ktbl.row_count = in.row_count; ktbl.device_id = state_.device_id; ShareFilterBitmaskMeta(in, ktbl); ksp.clear();
             for (size_t i = 0u; i < node_.expressions.size(); ++i) { CheckNonBinaryCollationOrThrow(*node_.expressions[i]); TenzzaAggKeySpec ks{}; ks.col_idx = static_cast<uint32_t>(ktbl.columns.size()); ktbl.columns.push_back(EvaluateExprOnGpu(state_, in, *node_.expressions[i], ExprLoweringSite::GROUP_BY_KEY)); ksp.push_back(ks); }
             break;
         } catch (const OutOfRangeException &) { if (pass != 0 || !in.has_filter_bitmask) throw; EnsureCompactedOnGpu(in, state_.device_id); if (!in.row_count) return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id); }
@@ -1115,7 +1087,7 @@ DeviceTable GpuDistinctSink::ExecuteOnTable(DeviceTable in) {
 
 // Single exhaustive switch over plan::DistinctDispatchKind.
 DeviceTable GpuDistinctSink::Execute(const PipelineNodeExecCallback *ccb) {
-    ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
+    ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     active_dispatch_ = ResolveDistinctDispatch(node_, phys_plan_);
     bool ok = false; DeviceTable po;
     switch (active_dispatch_) {
@@ -1123,7 +1095,7 @@ DeviceTable GpuDistinctSink::Execute(const PipelineNodeExecCallback *ccb) {
         if (node_.orders.empty()) {
             if (ExecutePlainDistinctAsFusedAgg(state_, node_, phys_plan_, po)) return po;
 #ifdef TENZZA_PACKED_VARCHAR_130
-            { ScopedWssActivePlanGuard rp(state_, nullptr); if (ExecuteDistinctOnOverStoreScan(state_, node_, phys_plan_, aqe_force_partitioned_, po)) return po; }
+            { ScopedActivePlanGuard rp(state_, nullptr); if (ExecuteDistinctOnOverStoreScan(state_, node_, phys_plan_, aqe_force_partitioned_, po)) return po; }
 #endif
         }
         ok = true; break;
@@ -1131,12 +1103,12 @@ DeviceTable GpuDistinctSink::Execute(const PipelineNodeExecCallback *ccb) {
     case DistinctDispatchKind::ArgMaxDistinctOn:
         if (node_.orders.empty()) throw InternalException("[OWNER:OPTIMIZER_ROUTE] Ordered/ArgMax distinct dispatch requires non-empty ORDER BY");
 #ifdef TENZZA_PACKED_VARCHAR_130
-        { ScopedWssActivePlanGuard rp(state_, nullptr); if (ExecuteOrderedDistinctOnOverStoreScan(state_, node_, po)) return po; }
+        { ScopedActivePlanGuard rp(state_, nullptr); if (ExecuteOrderedDistinctOnOverStoreScan(state_, node_, po)) return po; }
 #endif
         ok = true; break;
     case DistinctDispatchKind::DistinctLimitStream:
         if (node_.kind == ExecNodeKind::LIMIT) {
-            ScopedWssActivePlanGuard rp(state_, nullptr);
+            ScopedActivePlanGuard rp(state_, nullptr);
             if (ExecuteEarlyStopDistinctLimit(state_, node_, po)) return po;
             throw InternalException("[OWNER:PLANNER_LOWER] DistinctLimitStream static preconditions failed on LIMIT node");
         }
@@ -1146,7 +1118,6 @@ DeviceTable GpuDistinctSink::Execute(const PipelineNodeExecCallback *ccb) {
     if (!ok) throw InternalException("[OWNER:OPTIMIZER_ROUTE] Unhandled DistinctDispatchKind in GpuDistinctSink");
     return ExecuteOnTable(ExecuteWssChildNode(state_, *node_.children[0], ccb));
 }
-DeviceTable GpuDistinctSink::ExecuteDistinctOnTable(ExecRuntimeState &s, const ExecNode &n, DeviceTable in, const PhysicalNodePlan *p) { return GpuDistinctSink(s, n, 0u, 0u, nullptr, p).ExecuteOnTable(std::move(in)); }
 DeviceTable GpuDistinctSink::ExecuteDistinct(ExecRuntimeState &s, const ExecNode &n, const PipelineNodeExecCallback *ccb, const PhysicalNodePlan *p) { return GpuDistinctSink(s, n, 0u, 0u, nullptr, p).Execute(ccb); }
 
 // --- 3-Facet GpuWindowSink ---
@@ -1165,7 +1136,7 @@ AqePartitionModeDecision GpuWindowSink::SelectNextMode(const DeviceTable &in, ui
 }
 void GpuWindowSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &reg) { DeviceTable in = DrainMorselsToTable(); PublishIfNeeded(dev, ExecuteOnTable(in), reg); }
 DeviceTable GpuWindowSink::ExecuteOnTable(DeviceTable &in) {
-    ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
+    ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     active_dispatch_ = ResolveWindowDispatch(state_, node_, phys_plan_);
     if (node_.kind != ExecNodeKind::WINDOW) throw InternalException("[OWNER:OPTIMIZER_ROUTE] Window dispatch requires WINDOW node");
     EnsureHostTableUploadedToGpu(state_, in); EnsureCompactedOnGpu(in, state_.device_id);
@@ -1179,19 +1150,19 @@ DeviceTable GpuWindowSink::ExecuteOnTable(DeviceTable &in) {
     case WindowDispatchKind::HashFastWindow:
     case WindowDispatchKind::PartitionedWindow:
     case WindowDispatchKind::FramedDistinctWindow:
-        { ScopedWssActivePlanGuard rp(state_, nullptr); return ExecuteWindowExtNodeWithInput(state_, node_, in, &phys_plan_, aqe_force_part); }
+        { ScopedActivePlanGuard rp(state_, nullptr); return ExecuteWindowExtNodeWithInput(state_, node_, in, &phys_plan_, aqe_force_part); }
     }
     throw InternalException("[OWNER:OPTIMIZER_ROUTE] Unhandled WindowDispatchKind in GpuWindowSink");
 }
 // Single exhaustive switch over plan::WindowDispatchKind.
 DeviceTable GpuWindowSink::Execute(const PipelineNodeExecCallback *ccb) {
-    ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
+    ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     active_dispatch_ = ResolveWindowDispatch(state_, node_, phys_plan_);
     bool ok_win = false;
     switch (active_dispatch_) {
     case WindowDispatchKind::QualifyTopK:
         if (node_.kind == ExecNodeKind::FILTER) {
-            DeviceTable qout; ScopedWssActivePlanGuard rp(state_, nullptr);
+            DeviceTable qout; ScopedActivePlanGuard rp(state_, nullptr);
             if (ExecuteQualifyTopKFilter(state_, node_, qout, &phys_plan_)) return qout;
             throw InternalException("[OWNER:PLANNER_LOWER] QualifyTopK static preconditions failed on FILTER node");
         }
@@ -1439,7 +1410,7 @@ void GpuSetOpSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &
 
 // Single exhaustive switch over plan::SetOpDispatchKind.
 DeviceTable GpuSetOpSink::Execute(const PipelineNodeExecCallback *ccb) {
-    ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
+    ScopedActivePlanGuard plan_guard(state_, &phys_plan_);
     DeviceTable lhs = ExecuteWssChildNode(state_, *node_.children[0], ccb), rhs = ExecuteWssChildNode(state_, *node_.children[1], ccb);
     EnsureHostTableUploadedToGpu(state_, lhs); EnsureHostTableUploadedToGpu(state_, rhs);
     ScopedStoreRefPinGuard setop_pin_l(lhs, nullptr), setop_pin_r(rhs, nullptr);
@@ -1509,6 +1480,16 @@ DeviceTable GpuSetOpSink::Execute(const PipelineNodeExecCallback *ccb) {
 }
 
 DeviceTable GpuSetOpSink::ExecuteSetOp(ExecRuntimeState &s, const ExecNode &n, const PipelineNodeExecCallback *ccb, const PhysicalNodePlan *p) { return GpuSetOpSink(s, n, 0u, 0u, nullptr, p).Execute(ccb); }
+
+namespace ops_detail {
+DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &node, DeviceTable input) {
+    return GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, node, std::move(input));
+}
+} // namespace ops_detail
+
+DeviceTable ExecuteSortOrTopNNodeOnTable(ExecRuntimeState &state, const ExecNode &node, DeviceTable input) {
+    return GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, node, std::move(input));
+}
 
 } // namespace tenzza
 } // namespace duckdb

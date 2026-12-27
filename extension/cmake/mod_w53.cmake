@@ -24,7 +24,6 @@ list(
   src/executor/ops_agg_dispatch.cpp
   src/executor/ops_topn_agg.cpp
   src/executor/ops_topn_store_scan.cpp
-  src/executor/ops_sort_limit.cpp
   src/executor/ops_join_exec.cpp
   src/executor/ops_join_delim_setop.cpp
   src/executor/fragment_executor.cpp)

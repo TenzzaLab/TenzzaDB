@@ -70,18 +70,6 @@ inline uint64_t SaturatingMulU64(uint64_t a, uint64_t b) { return (a == 0ULL || 
 inline uint64_t SaturatingAddU64(uint64_t a, uint64_t b) { return (a > std::numeric_limits<uint64_t>::max() - b) ? std::numeric_limits<uint64_t>::max() : (a + b); }
 inline bool IsHeadroomKnown(uint64_t hr) { return hr != plan::MemoryBoundedPolicy::kHeadroomUnknown; }
 
-// Stack-local RAII guard guaranteeing StreamRing sync runs strictly before GPU buffer destructors.
-class ScopedAggStreamSyncFirstGuard {
-public:
-    explicit ScopedAggStreamSyncFirstGuard(PipelineStreamContext &ctx) : ctx_(ctx) {}
-    ~ScopedAggStreamSyncFirstGuard() noexcept { ctx_.SyncAllNoThrow(); }
-    ScopedAggStreamSyncFirstGuard(const ScopedAggStreamSyncFirstGuard &) = delete;
-    ScopedAggStreamSyncFirstGuard &operator=(const ScopedAggStreamSyncFirstGuard &) = delete;
-
-private:
-    PipelineStreamContext &ctx_;
-};
-
 inline ExecutionTier EffectiveAggTier(const ExecRuntimeState &state, const PhysicalNodePlan *plan_opt = nullptr) {
     return (plan_opt != nullptr && plan_opt->execution_tier == ExecutionTier::Tier1Base) ? ExecutionTier::Tier1Base : state.EffectiveExecutionTier();
 }
@@ -284,8 +272,6 @@ inline void PeelProjectionsBelow(const ExecNode &parent, size_t max_depth,
     }
 }
 
-bool SubstituteExprThroughProjInPlace(unique_ptr<Expression> &expr_ptr, const ExecNode &proj);
-bool ComposeExprThroughProjections(const Expression &expr, const std::vector<const ExecNode *> &projs, unique_ptr<Expression> &out_expr);
 uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl);
 bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var, ops_detail::PreparedAggItem &item_out, std::string *err_out = nullptr, bool typed_avg = false);
 struct SmallDomainExtractSpec {
@@ -323,7 +309,6 @@ public:
 
     // Descriptor Facet (pure declarative metadata).
     static AggOperatorDescriptor Describe(const ExecNode &node, const PhysicalNodePlan *plan_opt = nullptr);
-    AggOperatorDescriptor Descriptor() const { return Describe(agg_node_, &phys_plan_); }
 
     // Optional AQE Facet (IAqeAdaptable — strictly measured runtime observations).
     PipelineBreakerKind AqeBreakerKind() const override { return PipelineBreakerKind::HashAggregate; }
@@ -345,9 +330,7 @@ public:
                               DeviceTable *precomputed_input_or_null);
 
     uint64_t TotalRowsSeen() const { return total_rows_seen_; }
-    uint64_t TotalGroupsProduced() const { return total_groups_produced_; }
     uint32_t MorselsConsumed() const { return morsels_consumed_; }
-    int PartitionDepth() const { return partition_depth_; }
     void SetPublishConfig(uint32_t buffer_id, uint32_t consumer_ref_count) {
         publish_buffer_id_ = buffer_id;
         publish_ref_count_ = consumer_ref_count;
@@ -382,9 +365,9 @@ private:
     const ops_detail::GroupedAggExecOptions *override_opts_;
     AqeRuntimeDriver *aqe_driver_opt_;
     int partition_depth_;
-    uint64_t total_rows_seen_, total_groups_produced_;
+    uint64_t total_rows_seen_;
     uint32_t morsels_consumed_, last_stream_slot_, publish_buffer_id_, publish_ref_count_;
-    bool decomposable_checked_, decomposable_ready_, has_whole_table_result_, finalized_;
+    bool decomposable_checked_, decomposable_ready_, has_whole_table_result_;
     std::unique_ptr<ExecNode> partial_agg_node_, merge_agg_node_;
     std::vector<DecompAggSpec> decomp_specs_;
     std::vector<uint8_t> merge_cast_i64_;

@@ -28,7 +28,7 @@
 #include "executor/ops_window_framed_distinct.hpp"
 #include "executor/temporal_eval_extended.hpp"
 #include "planner/regexp_literal.hpp"
-#include "executor/morsel_executor.hpp"
+#include "executor/operators/scan_source.hpp"
 #include "executor/pipeline_executor.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_post_optimizer.hpp"

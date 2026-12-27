@@ -14,6 +14,8 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -59,7 +61,55 @@ uint64_t SmallExtractDomainBound(TenzzaExprOp op) {
     }
 }
 
+DeviceColumn ComputeAvgDivOnGpu(ExecRuntimeState &state, const DeviceColumn &sum_f64,
+                                const DeviceColumn &cnt_i64) {
+    DeviceColumn cnt_f64 = CastColumnOnGpu(state, cnt_i64, LogicalType::DOUBLE);
+    fused_stage_op::ExprProgBuilder pb(2u, TENZZA_DTYPE_F64);
+    const double dz = 0.0, d1 = 1.0;
+    int64_t zb = 0LL, ob = 0LL;
+    std::memcpy(&zb, &dz, 8u);
+    std::memcpy(&ob, &d1, 8u);
+    pb.Emit(TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_F64);
+    pb.Emit(TENZZA_EOP_COLUMN, 1u, 1u, 0u, 0u, TENZZA_DTYPE_F64);
+    pb.Emit(TENZZA_EOP_CONSTANT, 2u, 0u, 0u, 0u, TENZZA_DTYPE_F64, 0u, 0u, zb);
+    pb.Emit(TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_F64, 0u, 0u, ob);
+    pb.Emit(TENZZA_EOP_GREATER_THAN, 4u, 1u, 2u, 0u, TENZZA_DTYPE_BOOL);
+    pb.Emit(TENZZA_EOP_CASE_WHEN, 5u, 4u, 1u, 3u, TENZZA_DTYPE_F64);
+    pb.Emit(TENZZA_EOP_DIVIDE, 6u, 0u, 5u, 0u, TENZZA_DTYPE_F64);
+    std::vector<const DeviceColumn *> ins = {&sum_f64, &cnt_f64};
+    return RunCompiledProgramOnGpu(state, pb.prog, ins, LogicalType::DOUBLE);
+}
+
+DeviceColumn ComputeAvgI128DivExact(ExecRuntimeState &state, const DeviceColumn &sum_col,
+                                    const DeviceColumn &cnt_col, uint8_t avg_mode,
+                                    uint8_t dec_scale) {
+    if (sum_col.dtype != TENZZA_DTYPE_I128 || cnt_col.dtype != TENZZA_DTYPE_I64 ||
+        sum_col.row_count != cnt_col.row_count || dec_scale > 38u)
+        throw InternalException("[OWNER:EXECUTOR_EXEC] Invalid integer AVG partial state");
+    const double factor = dec_scale ? Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[dec_scale]) : 1.0;
+    uint64_t scale_bits;
+    std::memcpy(&scale_bits, &factor, sizeof(scale_bits));
+    fused_stage_op::ExprProgBuilder pb(2u, TENZZA_DTYPE_F64, TENZZA_EXPR_PROG_FLAG_USES_INT128);
+    pb.Col(0u, 0u, TENZZA_DTYPE_I128);
+    pb.Col(1u, 1u, TENZZA_DTYPE_I64);
+    pb.Emit(TENZZA_EOP_DECIMAL128_DIV, 2u, 0u, 1u, 0u, TENZZA_DTYPE_F64, 0u, avg_mode, 0LL, scale_bits);
+    return RunCompiledProgramOnGpu(state, pb.prog, {&sum_col, &cnt_col}, LogicalType::DOUBLE,
+                                   TENZZA_EXPR_VARIANT_E4_MICROTILE);
+}
+
 } // namespace
+
+DeviceColumn FinalizeMorselAvg(ExecRuntimeState &state, const DeviceColumn &sum_col,
+                               const DeviceColumn &cnt_col, const LogicalType &input_type) {
+    if (sum_col.dtype == TENZZA_DTYPE_F64) return ComputeAvgDivOnGpu(state, sum_col, cnt_col);
+    if (sum_col.dtype != TENZZA_DTYPE_I128 || sum_col.row_count != cnt_col.row_count)
+        throw InternalException("[OWNER:EXECUTOR_EXEC] Invalid AVG partial state");
+    const bool decimal = input_type.id() == LogicalTypeId::DECIMAL;
+    const uint8_t scale = decimal ? DecimalType::GetScale(input_type) : 0u;
+    const bool narrow = decimal ? DecimalType::GetWidth(input_type) <= 4u : input_type.id() == LogicalTypeId::SMALLINT;
+    DeviceColumn count = cnt_col.dtype == TENZZA_DTYPE_I64 ? ShareColumn(cnt_col) : CastColumnOnGpu(state, cnt_col, LogicalType::BIGINT);
+    return ComputeAvgI128DivExact(state, sum_col, count, narrow ? 2u : 1u, scale);
+}
 
 bool MatchSmallDomainExtractExprForExec(const Expression &expr, SmallDomainExtractSpec &spec_out) {
     spec_out = SmallDomainExtractSpec();

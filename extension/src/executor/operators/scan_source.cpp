@@ -23,7 +23,6 @@
 #include "executor/fragment_executor.hpp"
 #include "executor/gpu_micro_ops.hpp"
 #include "executor/join_runtime_aqe.hpp"
-#include "executor/morsel_executor.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/window_sort_setop_sink.hpp"
 #include "executor/ops_agg_ext.hpp"
@@ -99,15 +98,6 @@ enum StoreFilterColEnc : uint8_t {
     STORE_FENC_FIXED_FLAT = 3u, STORE_FENC_VARCHAR_DICT = 4u, STORE_FENC_VARCHAR_RAW_FSST = 5u
 };
 
-struct ScopedScanActivePlanGuard {
-    ExecRuntimeState &s_;
-    const PhysicalNodePlan *prev_;
-    ScopedScanActivePlanGuard(ExecRuntimeState &s, const PhysicalNodePlan *p) : s_(s), prev_(s.active_node_plan) { s_.active_node_plan = p; }
-    ~ScopedScanActivePlanGuard() noexcept { s_.active_node_plan = prev_; }
-    ScopedScanActivePlanGuard(const ScopedScanActivePlanGuard &) = delete;
-    ScopedScanActivePlanGuard &operator=(const ScopedScanActivePlanGuard &) = delete;
-};
-
 struct ScopedStoreFilterEncHints {
     const std::vector<uint8_t> *prev_;
     bool active_;
@@ -122,12 +112,6 @@ struct ScopedScanMorselRecursionGuard {
     ExecRuntimeState &s_; bool pm_; DagCteCache *pd_;
     explicit ScopedScanMorselRecursionGuard(ExecRuntimeState &s) : s_(s), pm_(s.use_morsel_pipeline), pd_(s.dag_cte_cache) { s_.use_morsel_pipeline = false; s_.dag_cte_cache = nullptr; }
     ~ScopedScanMorselRecursionGuard() { s_.use_morsel_pipeline = pm_; s_.dag_cte_cache = pd_; }
-};
-
-struct ScopedStreamSyncFirstGuard {
-    PipelineStreamContext &c_;
-    explicit ScopedStreamSyncFirstGuard(PipelineStreamContext &c) : c_(c) {}
-    ~ScopedStreamSyncFirstGuard() { c_.SyncAllNoThrow(); }
 };
 
 bool IsScanTier1Base(const ExecRuntimeState &state, const PhysicalNodePlan *plan) {
@@ -315,7 +299,7 @@ void ConvertDeviceTableToGpuMorsel(DeviceTable &&tbl, uint64_t mid, uint64_t rof
 }
 
 DeviceTable ExecuteChildNodeResetPlan(ExecRuntimeState &state, const ExecNode &child, const PipelineNodeExecCallback *child_cb) {
-    ScopedScanActivePlanGuard cg(state, nullptr);
+    ScopedActivePlanGuard cg(state, nullptr);
     return (child_cb != nullptr && static_cast<bool>(*child_cb)) ? (*child_cb)(child) : ExecuteExecNode(state, child);
 }
 
@@ -568,13 +552,13 @@ DeviceTable ExecuteFusedFilterDispatch(ExecRuntimeState &state, const ExecNode &
             if (mc > 1ULL) {
                 GroupedAggExecOptions opts; opts.min_group_count = mc;
                 {
-                    ScopedScanActivePlanGuard ag(state, &ac->phys_plan);
+                    ScopedActivePlanGuard ag(state, &ac->phys_plan);
                     ScopedGpuProfileNode ap(state.profiler, "AGGREGATE", 0ULL);
                     in = ExecuteAggregateNodeImpl(state, *ac, &opts);
                     ap.SetRowsOut(in.row_count);
                 }
                 if (mp) {
-                    ScopedScanActivePlanGuard mg(state, &mp->phys_plan);
+                    ScopedActivePlanGuard mg(state, &mp->phys_plan);
                     ScopedGpuProfileNode pp(state.profiler, "PROJECTION", in.row_count);
                     in = scan_source_detail::ExecuteUnifiedProjectionNodeWithInput(state, *mp, std::move(in));
                     pp.SetRowsOut(in.row_count);
@@ -609,12 +593,12 @@ DeviceTable ExecuteFusedProjectionDispatch(ExecRuntimeState &state, const ExecNo
         if (pcomp) {
             const ExecNode *ch = node.children[0].get(); DeviceTable sin; bool got = false;
             if (ch->kind == ExecNodeKind::SEQ_SCAN && ch->table_function.function) {
-                ScopedScanActivePlanGuard cg(state, &ch->phys_plan);
+                ScopedActivePlanGuard cg(state, &ch->phys_plan);
                 got = scan_source_detail::ExecuteStoreScanOrFilterCore(state, *ch, nullptr, sin, false, &ch->phys_plan);
             } else if (ch->kind == ExecNodeKind::FILTER && ch->children.size() == 1u && ch->children[0] &&
                        ch->children[0]->kind == ExecNodeKind::SEQ_SCAN && ch->children[0]->table_function.function &&
                        !(state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(*ch->children[0]) != nullptr)) {
-                ScopedScanActivePlanGuard cg(state, &ch->phys_plan);
+                ScopedActivePlanGuard cg(state, &ch->phys_plan);
                 got = scan_source_detail::ExecuteStoreScanOrFilterCore(state, *ch->children[0], ch, sin, false, &ch->children[0]->phys_plan);
             }
             if (got) return scan_source_detail::ExecuteUnifiedProjectionNodeWithInput(state, node, std::move(sin));
@@ -677,7 +661,7 @@ DeviceTable GpuScanSource::ExecuteDispatch(ExecRuntimeState &state, const ExecNo
                                            const PipelineNodeExecCallback *child_cb,
                                            const PhysicalNodePlan *plan_opt) {
     const PhysicalNodePlan &plan = (plan_opt != nullptr) ? *plan_opt : node.phys_plan;
-    ScopedScanActivePlanGuard plan_guard(state, &plan);
+    ScopedActivePlanGuard plan_guard(state, &plan);
     auto run_topn_fb = [&]() -> DeviceTable {
         if (node.children.empty() || !node.children[0]) throw InternalException(std::string(OwnerTag(OwnerComponent::PlannerLower)) + " TOP_N node missing child");
         return ExecuteSortOrTopNOnTable(state, node, ExecuteChildNodeResetPlan(state, *node.children[0], child_cb));
@@ -766,7 +750,7 @@ bool GpuScanSource::NextDuckDbMvccMorsel(DeviceId dev_id, uint64_t target_rows, 
     if (!batch) { tout = DeviceTable(); tout.row_count = acc; tout.device_id = dev; tout.bindings = node_.output_bindings; return true; }
     DeviceTable tbl; { ScopedGpuProfileSpan hs(state_.profiler, TENZZA_PROF_SPAN_H2D); tbl = UploadCollectionToTable(*batch, mvcc_scan_bindings_, dev); }
     if (!node_.expressions.empty() && tbl.row_count > 0ULL) {
-        ScopedScanActivePlanGuard pg(state_, &phys_plan_);
+        ScopedActivePlanGuard pg(state_, &phys_plan_);
         DeviceColumn pr = EvaluateConjunctionOnGpu(state_, tbl, node_.expressions, ExprLoweringSite::WHERE_FILTER);
         if (pr.IsStoreRef()) EnsureFlatOnGpu(pr, dev);
         DeviceBuffer ids; const uint64_t on = SelectBoolPredU32OnGpu(state_, pr, tbl.row_count, tbl.row_count, ids, "GpuScanSource:select_nonzero");
@@ -833,7 +817,7 @@ bool GpuScanSource::NextSingleShotTable(DeviceId dev_id, DeviceTable &tout, bool
     case GpuScanSourceKind::RESIDENT_STORE: {
 #ifdef TENZZA_PACKED_VARCHAR_130
         {
-            ScopedScanActivePlanGuard rg(state_, stacked_filter_opt_ ? &stacked_filter_opt_->phys_plan : &phys_plan_);
+            ScopedActivePlanGuard rg(state_, stacked_filter_opt_ ? &stacked_filter_opt_->phys_plan : &phys_plan_);
             if (scan_source_detail::ExecuteStoreScanOrFilterCore(state_, node_, stacked_filter_opt_, tout, allow_lazy_varchar_mask_, &phys_plan_)) { is_res = true; return true; }
         }
         StoreScanSource fb;
@@ -876,7 +860,7 @@ bool GpuScanSource::NextDeviceTableMorsel(DeviceId dev_id, TenzzaStream, uint32_
         return false;
     }
     if (stacked_filter_opt_ && mt.row_count > 0ULL) {
-        ScopedScanActivePlanGuard fg(state_, &stacked_filter_opt_->phys_plan);
+        ScopedActivePlanGuard fg(state_, &stacked_filter_opt_->phys_plan);
         mt = scan_source_detail::ApplyFilterNodeOnMorselCore(state_, *stacked_filter_opt_, std::move(mt));
     }
     tout = std::move(mt); emitted_rows_ += tout.row_count; ++next_morsel_id_; return true;
@@ -1044,7 +1028,7 @@ DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode 
 
 DeviceTable ApplyLinearUnaryOpsOnMorsel(ExecRuntimeState &state, const std::vector<const ExecNode *> &ops_bu, DeviceTable m) {
     for (size_t i = 0u; i < ops_bu.size() && m.row_count > 0ULL; ++i) {
-        ScopedScanActivePlanGuard og(state, &ops_bu[i]->phys_plan);
+        ScopedActivePlanGuard og(state, &ops_bu[i]->phys_plan);
         if (ops_bu[i]->kind == ExecNodeKind::FILTER) m = ApplyFilterNodeOnMorselCore(state, *ops_bu[i], std::move(m));
         else if (ops_bu[i]->kind == ExecNodeKind::PROJECTION) { m = ExecuteUnifiedProjectionNodeWithInput(state, *ops_bu[i], std::move(m)); EnsureHostTableUploadedToGpu(state, m); EnsureCompactedOnGpu(m, state.device_id); }
     }
@@ -1086,7 +1070,7 @@ bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNod
     std::vector<DeviceTable> outs; uint32_t midx = 0u;
     const FusedStageOp stage_op(state, &root_plan);
     try {
-        DeviceTable m; ScopedStreamSyncFirstGuard sg(*eff_sctx); bool sr = false;
+        DeviceTable m; pipeline_detail::ScopedStreamSyncFirstGuard sg(*eff_sctx); bool sr = false;
         while (source.NextDeviceTableMorsel(dev, eff_sctx->GetStream(midx % eff_sctx->NumStreams()), midx % eff_sctx->NumStreams(), cmr, m, sr)) {
             CheckScanCancelled(state, papi); const uint32_t sl = midx % eff_sctx->NumStreams();
             if (sr && rem.empty()) { out = std::move(m); out.bindings = root.output_bindings; eff_sctx->SyncSlot(sl); return true; }
@@ -1482,6 +1466,23 @@ bool ExecuteStoreScanOrFilterCore(ExecRuntimeState &state, const ExecNode &sn, c
 #endif
 
 } // namespace scan_source_detail
+
+uint64_t GetConfiguredMorselRows(ClientContext &context) {
+    return scan_source_detail::ReadConfiguredMorselRows(context);
+}
+
+bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node,
+                                         DeviceTable &out_table) {
+    if (!state.use_morsel_pipeline) return false;
+    std::vector<const ExecNode *> ops;
+    const ExecNode *leaf = nullptr;
+    if (!scan_source_detail::UnwindLinearScanFilterProjChain(root_node, ops, leaf) ||
+        !leaf || leaf->kind != ExecNodeKind::SEQ_SCAN) return false;
+    MorselMode mode = MorselMode::WholeResident; uint64_t mrows = 0ULL; uint32_t ns = 2u;
+    if (!scan_source_detail::ResolveUnifiedMorselPlan(state, *leaf, mode, mrows, ns)) return false;
+    PipelineStreamContext stream_ctx(static_cast<DeviceId>(state.device_id), ns, state.cancel_token_handle);
+    return scan_source_detail::ExecuteScanFilterProjStageOnPipeline(state, root_node, stream_ctx, out_table);
+}
 
 } // namespace tenzza
 } // namespace duckdb

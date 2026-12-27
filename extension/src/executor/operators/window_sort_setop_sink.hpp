@@ -44,25 +44,8 @@ typedef WssOperatorDescriptor<SetOpDispatchKind, uint8_t> SetOpOperatorDescripto
 
 namespace window_sort_setop_detail {
 
-// Stack-local RAII guard: StreamRing sync runs strictly BEFORE GPU buffer destructors.
-class ScopedWssStreamSyncFirstGuard {
-    const PipelineStreamContext &ctx_;
-public:
-    explicit ScopedWssStreamSyncFirstGuard(const PipelineStreamContext &ctx) : ctx_(ctx) {}
-    ~ScopedWssStreamSyncFirstGuard() noexcept { ctx_.SyncAllNoThrow(); }
-    ScopedWssStreamSyncFirstGuard(const ScopedWssStreamSyncFirstGuard &) = delete;
-    ScopedWssStreamSyncFirstGuard &operator=(const ScopedWssStreamSyncFirstGuard &) = delete;
-};
-
-// RAII guard scoping `state.active_node_plan` so child calls never inherit parent plan.
-class ScopedWssActivePlanGuard {
-    ExecRuntimeState &state_; const PhysicalNodePlan *prev_;
-public:
-    ScopedWssActivePlanGuard(ExecRuntimeState &s, const PhysicalNodePlan *p) : state_(s), prev_(s.active_node_plan) { state_.active_node_plan = p; }
-    ~ScopedWssActivePlanGuard() noexcept { state_.active_node_plan = prev_; }
-    ScopedWssActivePlanGuard(const ScopedWssActivePlanGuard &) = delete;
-    ScopedWssActivePlanGuard &operator=(const ScopedWssActivePlanGuard &) = delete;
-};
+// Alias for cross-TU operator helpers; implementation unified in `expr_eval.hpp::ScopedActivePlanGuard`.
+using ScopedWssActivePlanGuard = ScopedActivePlanGuard;
 
 inline uint64_t SaturatingMulU64(uint64_t a, uint64_t b) {
     if (!a || !b) return 0ULL;
@@ -99,11 +82,11 @@ inline void EmitWssAqeTrigger(GpuProfileCollector *prof, uint32_t stage_id, cons
     prof->RecordAqeTrigger(rec);
 }
 inline DeviceTable ExecuteWssChildNode(ExecRuntimeState &s, const ExecNode &c, const PipelineNodeExecCallback *ccb = nullptr) {
-    ScopedWssActivePlanGuard g(s, nullptr);
+    ScopedActivePlanGuard g(s, nullptr);
     return (ccb && static_cast<bool>(*ccb)) ? (*ccb)(c) : ExecuteExecNode(s, c);
 }
 inline DeviceTable ExecuteWssProjWithInput(ExecRuntimeState &s, const ExecNode &pn, DeviceTable &&in) {
-    ScopedWssActivePlanGuard g(s, pn.phys_plan.cost_selected ? &pn.phys_plan : nullptr);
+    ScopedActivePlanGuard g(s, pn.phys_plan.cost_selected ? &pn.phys_plan : nullptr);
     return ExecuteProjectionNodeWithInput(s, pn, std::move(in));
 }
 
@@ -201,7 +184,6 @@ public:
     void Finalize(DeviceId dev, TenzzaStream stream, PipelineBufferRegistry &reg) override;
     DeviceTable ExecuteOnTable(DeviceTable in);
     DeviceTable Execute(const PipelineNodeExecCallback *ccb = nullptr);
-    static DeviceTable ExecuteDistinctOnTable(ExecRuntimeState &s, const ExecNode &n, DeviceTable in, const PhysicalNodePlan *p = nullptr);
     static DeviceTable ExecuteDistinct(ExecRuntimeState &s, const ExecNode &n, const PipelineNodeExecCallback *ccb = nullptr, const PhysicalNodePlan *p = nullptr);
 };
 
