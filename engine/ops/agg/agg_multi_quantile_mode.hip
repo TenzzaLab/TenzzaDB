@@ -9,6 +9,7 @@
 
 #include "ops/agg/agg_multi_quantile_mode.hpp"
 #include "ops/agg/quantile_selection.hpp"
+#include "ops/agg/streaming_quantile.hpp"
 #include "common/semantics/quantile_list.hpp"
 #include "runtime/memory_arbitrator.hpp"
 
@@ -575,7 +576,7 @@ __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val
                                              uint64_t *__restrict__ d_active_mask,
                                              unsigned long long *__restrict__ d_active_count,
                                              uint32_t *__restrict__ d_flags, bool check_float,
-                                             const volatile uint32_t *d_abort_flag) {
+                                             bool streaming, const volatile uint32_t *d_abort_flag) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_cnt[kBlockThreads];
     __shared__ uint32_t s_cancel;
@@ -583,6 +584,7 @@ __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint64_t local_cnt = 0ULL;
     uint8_t flags = 0u;
+    uint32_t tail = 0u;
     uint32_t cancel_iter = 0u;
 
     for (uint64_t blk = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; blk < row_count;
@@ -619,7 +621,14 @@ __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val
             }
         }
         PackBlockValidBits(s_valid, active, blk, row_count, d_active_mask, nullptr);
+        // Only the leading empty prefixes are NULL. Retain the number of
+        // nonempty output rows together with the existing status metadata.
+        if (streaming && tid < 4u && !tail && blk + tid * 64u < row_count) {
+            const uint64_t bits = d_active_mask[(blk >> 6u) + tid];
+            if (bits) tail = static_cast<uint32_t>(row_count - (blk + tid * 64u + __ffsll(bits) - 1u));
+        }
     }
+    if (tail) atomicMax(d_flags + 1, tail);
 
     s_valid[tid] = flags;
     s_cnt[tid] = local_cnt;
@@ -1026,6 +1035,8 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     const int32_t list_child_dtype = plan.child;
     const bool single_output = plan.child == TENZZA_DTYPE_F32;
     if (num_groups == 0ULL || row_count == 0ULL) {
+        if (plan.streaming) return plan.scalar ? EmitEmptyOrAllNullScalar(src_dtype, row_count, dst_out, device_id)
+                                              : EmitEmptyOrAllNullQuantileList(src_dtype, row_count, dst_out, device_id);
         return is_mode ? EmitEmptyOrAllNullScalar(src_dtype, num_groups, dst_out, device_id)
                        : EmitEmptyOrAllNullQuantileList(list_child_dtype, num_groups, dst_out,
                                                         device_id);
@@ -1059,13 +1070,14 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     ScopedDevBuf d_active_mask(device_id);
     ScopedDevBuf d_active_cnt_buf(device_id);
     ScopedDevBuf d_flags(device_id);
+    const size_t status_bytes = (plan.streaming ? 2u : 1u) * sizeof(uint32_t);
     if (!d_active_mask.Alloc(mask_bytes) || !d_active_cnt_buf.Alloc(sizeof(unsigned long long)) ||
-        !d_flags.Alloc(sizeof(uint32_t))) {
+        !d_flags.Alloc(status_bytes)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
     if (tenzza_device_memset(d_active_cnt_buf.ptr, 0, sizeof(unsigned long long), device_id) !=
             TENZZA_PRIM_OK ||
-        tenzza_device_memset(d_flags.ptr, 0, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
+        tenzza_device_memset(d_flags.ptr, 0, status_bytes, device_id) != TENZZA_PRIM_OK) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
@@ -1073,22 +1085,25 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     BuildNonNullActiveMaskKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
         d_val_col.As<AggColDev>(), spec->d_group_ids_or_null, spec->d_filter_bits_or_null,
         row_count, num_groups, d_active_mask.As<uint64_t>(),
-        d_active_cnt_buf.As<unsigned long long>(), d_flags.As<uint32_t>(), check_float, d_abort_flag);
+        d_active_cnt_buf.As<unsigned long long>(), d_flags.As<uint32_t>(), check_float, plan.streaming, d_abort_flag);
     if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     int32_t wrc = SyncDefaultCooperative();
     if (wrc != TENZZA_AGG_OK) return wrc;
 
     unsigned long long h_active_ull = 0ULL;
-    uint32_t h_flags = 0u;
+    uint32_t status[2]{};
     if (tenzza_memcpy_d2h(&h_active_ull, d_active_cnt_buf.ptr, sizeof(unsigned long long),
                           device_id) != TENZZA_PRIM_OK ||
-        tenzza_memcpy_d2h(&h_flags, d_flags.ptr, sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
+        tenzza_memcpy_d2h(status, d_flags.ptr, status_bytes, device_id) != TENZZA_PRIM_OK) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    const uint32_t h_flags = status[0];
     if ((h_flags & 1u) != 0u) return TENZZA_AGG_ERR_INVALID_ARG;
     const bool select = tenzza::common::quantile::NeedsSelection(h_flags >> 1u);
     const uint64_t active_cnt = static_cast<uint64_t>(h_active_ull);
     if (active_cnt == 0ULL) {
+        if (plan.streaming) return plan.scalar ? EmitEmptyOrAllNullScalar(src_dtype, row_count, dst_out, device_id)
+                                              : EmitEmptyOrAllNullQuantileList(src_dtype, row_count, dst_out, device_id);
         return is_mode ? EmitEmptyOrAllNullScalar(src_dtype, num_groups, dst_out, device_id)
                        : EmitEmptyOrAllNullQuantileList(list_child_dtype, num_groups, dst_out,
                                                         device_id);
@@ -1153,6 +1168,14 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         if (src == TENZZA_SORT_ERR_DEVICE_ALLOC) return TENZZA_AGG_ERR_DEVICE_ALLOC;
         if (src == TENZZA_SORT_ERR_UNSUPPORTED) return TENZZA_AGG_ERR_UNSUPPORTED;
         if (src != TENZZA_SORT_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+
+    if (plan.streaming) {
+        const tenzza::agg::selection::Column col{val_col_h.data, val_col_h.indexed_row_ids,
+                                                 src_dtype == TENZZA_DTYPE_F32, plan.descending};
+        return running::Run(plan, col, static_cast<uint32_t>(row_count), status[1], d_active_mask.As<uint64_t>(),
+                            d_sorted_rows.As<uint32_t>(), static_cast<uint32_t>(sorted_cnt), select,
+                            d_abort_flag, device_id, *dst_out);
     }
 
     // Branch A: MODE(x) -> run-head compaction -> block-reduced segmented argmax -> gather.

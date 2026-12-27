@@ -19,6 +19,8 @@ namespace quantile {
 constexpr int32_t kBoundListV1 = 1 << 8;
 constexpr int32_t kDescendingList = 1 << 9;
 constexpr int32_t kWindowList = 1 << 10;
+constexpr int32_t kStreaming = 1 << 11;
+constexpr int32_t kScalarResult = 1 << 12;
 constexpr uint32_t kFieldsPerPoint = 3u;
 
 inline int32_t BoundListKind(int32_t kind, bool descending, const TenzzaAggExtSpec &spec) {
@@ -49,6 +51,8 @@ struct ListPlan {
     bool continuous = false;
     bool descending = false;
     bool window = false;
+    bool streaming = false;
+    bool scalar = false;
     int32_t child = TENZZA_DTYPE_F64;
     uint32_t count = 0;
     uint64_t overflow = uint64_t(1) << 32u;
@@ -61,7 +65,12 @@ struct ListPlan {
         const bool bound = (kind & kBoundListV1) != 0;
         descending = (kind & kDescendingList) != 0;
         window = (kind & kWindowList) != 0;
-        const int32_t mode = bound ? kind & ~(kBoundListV1 | kDescendingList | kWindowList) : kind;
+        streaming = (kind & kStreaming) != 0;
+        scalar = (kind & kScalarResult) != 0;
+        if (scalar && !streaming) return false;
+        if (streaming && (window || spec.num_groups != 1u || spec.d_group_ids_or_null)) return false;
+        const int32_t mode = bound ? kind & ~(kBoundListV1 | kDescendingList | kWindowList |
+                                               kStreaming | kScalarResult) : kind;
         continuous = mode == TENZZA_MQM_QUANTILE_CONT_LIST;
         if (!continuous && mode != TENZZA_MQM_QUANTILE_DISC_LIST) return false;
         if (bound && dtype != TENZZA_DTYPE_F32 && dtype != TENZZA_DTYPE_F64) return false;
@@ -69,6 +78,7 @@ struct ListPlan {
         const uint32_t width = bound ? kFieldsPerPoint : 1u;
         if (!spec.num_quantiles || spec.num_quantiles % width || !spec.h_quantiles_or_null) return false;
         count = spec.num_quantiles / width;
+        if (scalar && count != 1u) return false;
         ranks.assign(count, TenzzaAggExtSpec{});
         order.resize(count);
         std::vector<uint8_t> seen(bound ? count : 0u);

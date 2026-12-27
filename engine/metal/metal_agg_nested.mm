@@ -1061,6 +1061,123 @@ extern "C" int32_t tenzza_agg_string_list_eval(const TenzzaStringListAggSpec *sp
     return TENZZA_AGG_ERR_DEVICE_ALLOC;
 }
 
+namespace {
+
+int32_t runningQuantile(const TenzzaMultiQuantileModeSpec &spec, const ResolvedScalar &col,
+                        const tenzza::common::quantile::ListPlan &plan, TenzzaColumnView &dst) {
+    namespace q = tenzza::common::quantile;
+    if (spec.row_count > INT32_MAX || spec.value_col->row_count != spec.row_count)
+        return TENZZA_AGG_ERR_INVALID_ARG;
+    if (m8::cancelled()) return TENZZA_ERR_CANCELLED;
+    const auto n = uint32_t(spec.row_count);
+    auto value = [&](uint32_t row) {
+        double result = 0;
+        col.readF64(row, result);
+        return result;
+    };
+    auto less = [&](uint32_t a, uint32_t b) {
+        return plan.descending ? value(a) > value(b) : value(a) < value(b);
+    };
+    auto active = [&](uint32_t row) {
+        uint64_t physical = 0;
+        return bitValid(spec.d_filter_bits_or_null, row) && col.resolveRow(row, physical);
+    };
+    std::vector<uint32_t> rows;
+    uint32_t flags = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(i & 1023u) && m8::cancelled()) return TENZZA_ERR_CANCELLED;
+        if (!active(i)) continue;
+        rows.push_back(i);
+        flags |= q::SelectionFlags(value(i));
+    }
+    const uint32_t first = rows.empty() ? n : rows.front();
+    const uint64_t total = plan.scalar ? n : uint64_t(n - first) * plan.count;
+    if (rows.size() >= plan.overflow || total > UINT32_MAX) return TENZZA_AGG_ERR_OVERFLOW;
+    const bool mutate = q::NeedsSelection(flags);
+    std::vector<uint32_t> positions, counts;
+    if (mutate) {
+        rows.clear();
+    } else {
+        // Maintain active counts over the value order in a Fenwick tree.
+        if (m8::cancelled()) return TENZZA_ERR_CANCELLED;
+        std::sort(rows.begin(), rows.end(), less);
+        if (m8::cancelled()) return TENZZA_ERR_CANCELLED;
+        counts.resize(rows.size() + 1u);
+        positions.resize(n);
+        for (uint32_t k = 0; k < rows.size(); ++k) {
+            if (!(k & 1023u) && m8::cancelled()) return TENZZA_ERR_CANCELLED;
+            positions[rows[k]] = k + 1u;
+        }
+    }
+    auto select = [&](uint32_t rank) {
+        if (mutate) return rows[rank];
+        uint32_t k = 0u;
+        for (uint32_t step = 1u << 30u; step; step >>= 1u) {
+            if (k + step < counts.size() && counts[k + step] <= rank) {
+                k += step;
+                rank -= counts[k];
+            }
+        }
+        return rows[k];
+    };
+    const auto freeDevice = [](void *ptr) { tenzza_device_free(ptr, 0); };
+    using Buffer = std::unique_ptr<void, decltype(freeDevice)>;
+    auto children = std::make_unique<TenzzaColumnView[]>(plan.scalar ? 0u : 1u);
+    const size_t width = fixedWidth(plan.child);
+    Buffer data(total ? devAlloc(total * width) : nullptr, freeDevice);
+    Buffer offsets(plan.scalar ? nullptr : devAlloc((size_t(n) + 1u) * 4u), freeDevice);
+    Buffer mask(first ? devAlloc(((size_t(n) + 63u) / 64u) * 8u) : nullptr, freeDevice);
+    if ((total && !data) || (!plan.scalar && !offsets) || (first && !mask))
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    if (mask) std::memset(mask.get(), 0, ((size_t(n) + 63u) / 64u) * 8u);
+    if (first && plan.scalar) std::memset(data.get(), 0, first * width);
+    auto *offs = static_cast<uint32_t *>(offsets.get());
+    if (offs) std::fill_n(offs, first + 1u, 0u);
+    uint32_t size = 0;
+    for (uint32_t i = first; i < n; ++i) {
+        if (m8::cancelled()) return TENZZA_ERR_CANCELLED;
+        if (active(i)) {
+            ++size;
+            if (mutate) rows.push_back(i);
+            else for (uint32_t k = positions[i]; k < counts.size(); k += k & -k) ++counts[k];
+        }
+        if (mask) static_cast<uint64_t *>(mask.get())[i / 64u] |= uint64_t(1) << (i % 64u);
+        if (offs) offs[i + 1u] = (i + 1u - first) * plan.count;
+        uint32_t begin = 0u;
+        for (uint32_t j = 0; j < plan.count; ++j) {
+            if (j && (mutate || !(j & 255u)) && m8::cancelled()) return TENZZA_ERR_CANCELLED;
+            const auto point = plan.order[j];
+            const auto rank = q::Ranks(size, plan.continuous, plan.ranks[point]);
+            if (mutate) q::SelectHost(rows, begin <= rank.lo ? begin : 0u, rank, less);
+            const double result = q::InterpolateFloating(value(select(rank.lo)), value(select(rank.hi)),
+                                                         rank.fraction, plan.child == TENZZA_DTYPE_F32);
+            const uint32_t index = plan.scalar ? i : offs[i] + point;
+            if (plan.child == TENZZA_DTYPE_F32) static_cast<float *>(data.get())[index] = float(result);
+            else static_cast<double *>(data.get())[index] = result;
+            begin = rank.lo;
+        }
+    }
+    if (m8::cancelled()) return TENZZA_ERR_CANCELLED;
+    auto &payload = plan.scalar ? dst : children[0];
+    payload.dtype = plan.child;
+    payload.storage_kind = TENZZA_STORAGE_FLAT;
+    payload.row_count = total;
+    payload.d_data = data.release();
+    if (!plan.scalar) {
+        dst.dtype = TENZZA_DTYPE_LIST;
+        dst.storage_kind = TENZZA_STORAGE_NESTED_LIST;
+        dst.row_count = n;
+        dst.d_offs = static_cast<uint32_t *>(offsets.release());
+        dst.nested_num_children = 1u;
+        dst.nested_children = children.release();
+    }
+    dst.d_valid_bits = static_cast<uint64_t *>(mask.release());
+    dst.has_nulls = first != 0;
+    return TENZZA_AGG_OK;
+}
+
+} // namespace
+
 extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantileModeSpec *spec,
                                                        TenzzaColumnView *dstOut, int32_t dev) try {
     if (dev || !spec || !dstOut || !spec->value_col) return TENZZA_AGG_ERR_INVALID_ARG;
@@ -1076,6 +1193,7 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
 
     ResolvedScalar vc;
     if (!vc.init(*spec->value_col)) return TENZZA_AGG_ERR_UNSUPPORTED;
+    if (plan.streaming) return runningQuantile(*spec, vc, plan, *dstOut);
     const uint64_t N = spec->row_count;
     const uint64_t G = spec->num_groups;
 

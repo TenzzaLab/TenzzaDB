@@ -287,6 +287,36 @@ ExecExtendedAggSpec BuildExecExtendedAggSpecFromDesc(const ExtendedAggItemDesc &
     return sp;
 }
 
+static bool IsStreamingWindow(const BoundWindowExpression &w) {
+    return w.orders.empty() && w.partitions.empty() && w.arg_orders.empty() && !w.ignore_nulls &&
+           w.exclude_clause == WindowExcludeMode::NO_OTHER && w.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+           w.end == WindowBoundary::CURRENT_ROW_ROWS;
+}
+
+int32_t StreamingQuantileKind(const BoundWindowExpression &w, std::vector<double> &params) {
+    namespace q = ::tenzza::common::quantile;
+    if (!w.aggregate || w.distinct || !IsStreamingWindow(w) || w.children.size() != 1u || !w.children[0])
+        return 0;
+    const auto type = w.children[0]->return_type.id();
+    if (type != LogicalTypeId::DOUBLE && type != LogicalTypeId::FLOAT) return 0;
+    ExtendedAggItemDesc cls;
+    if (!TryClassifyExtendedAggregate(*BuildWindowBoundAggExpr(w), cls, true) || !cls.is_quantile) return 0;
+    const bool scalar = w.return_type.id() != LogicalTypeId::LIST;
+    const bool continuous = cls.agg_op == TENZZA_AGG_OP_QUANTILE_CONT ||
+                            cls.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT;
+    if (scalar) {
+        const std::vector<TenzzaAggExtSpec> rank(1u, cls.ext_spec);
+        if (!q::EncodeList(rank, std::vector<uint32_t>(1u, 0u), params))
+            throw InternalException("Invalid streaming quantile rank");
+    } else {
+        if (!cls.is_m4_general_agg) return 0;
+        params.swap(cls.multi_quantiles);
+    }
+    const auto kind = continuous ? TENZZA_MQM_QUANTILE_CONT_LIST : TENZZA_MQM_QUANTILE_DISC_LIST;
+    return q::BoundListKind(kind, scalar ? cls.quantile_desc : cls.multi_quantile_desc, cls.ext_spec) |
+           q::kStreaming | (scalar ? q::kScalarResult : 0);
+}
+
 void BuildWindowGroupedAggExecNode(unique_ptr<BoundAggregateExpression> ba, const LogicalType &ret_type,
                                    idx_t synth_tbl, uint64_t num_groups, bool ungrouped,
                                    const char *err_prefix, ExecNode &out_node,
@@ -296,9 +326,7 @@ void BuildWindowGroupedAggExecNode(unique_ptr<BoundAggregateExpression> ba, cons
     if (cls.is_quantile && !ba->IsDistinct() && !ba->children.empty() && ba->children[0]) {
         // StreamingWindow accepts running totals only, before redundant
         // argument ordering is removed by the ordinary window executor.
-        const bool streaming = frame && frame->orders.empty() && frame->partitions.empty() &&
-            frame->arg_orders.empty() && !frame->ignore_nulls && frame->exclude_clause == WindowExcludeMode::NO_OTHER &&
-            frame->start == WindowBoundary::UNBOUNDED_PRECEDING && frame->end == WindowBoundary::CURRENT_ROW_ROWS;
+        const bool streaming = frame && IsStreamingWindow(*frame);
         if (ba->function.order_dependent == AggregateOrderDependent::NOT_ORDER_DEPENDENT)
             ba->order_bys.reset();
         const auto input = ba->children[0]->return_type.id();

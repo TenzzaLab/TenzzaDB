@@ -57,6 +57,7 @@ struct CreateSortKeyItem {
 void CollectExprColumnBindings(const Expression &expr, std::unordered_set<uint64_t> &keys_out);
 idx_t PickNextSyntheticTableIndex(const vector<ColumnBinding> &bindings, idx_t floor_idx, idx_t offset);
 ExecExtendedAggSpec BuildExecExtendedAggSpecFromDesc(const ExtendedAggItemDesc &cls, bool force_extended_op);
+int32_t StreamingQuantileKind(const BoundWindowExpression &w, std::vector<double> &params);
 void BuildWindowGroupedAggExecNode(unique_ptr<BoundAggregateExpression> ba, const LogicalType &ret_type,
                                    idx_t synth_tbl, uint64_t num_groups, bool ungrouped,
                                    const char *err_prefix, ExecNode &out_node,

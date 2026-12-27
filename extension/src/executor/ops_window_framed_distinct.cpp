@@ -19,6 +19,7 @@
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_m4_general.hpp"
+#include "executor/ops_m4_internal.hpp"
 #include "executor/ops_window_distinct.hpp"
 #include "executor/ops_window_frame_bounds.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -455,6 +456,23 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
 DeviceColumn ExecuteFramedWindowOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundWindowExpression &wexpr) {
     CheckQueryCancelled(state.exec_ctx.client);
     if (input.row_count == 0ULL) { state.RecordVariant("window.native_gpu", "native_window"); return MakeEmptyColForWinType(wexpr.return_type, state.device_id); }
+    std::vector<double> params;
+    const int32_t kind = StreamingQuantileKind(wexpr, params);
+    if (kind) {
+        auto col = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
+        EnsureFlatForAgg(col, state.device_id);
+        DeviceBuffer mask;
+        if (wexpr.filter_expr)
+            mask = m4_detail::PackFilterExprToBitmaskOnGpu(state, input, *wexpr.filter_expr, ExprLoweringSite::AGG_FILTER);
+        const auto value = col.MakeView();
+        const TenzzaMultiQuantileModeSpec spec{input.row_count, 1u, nullptr, mask.As<uint64_t>(),
+            &value, kind, static_cast<uint32_t>(params.size()), params.data()};
+        TenzzaColumnView raw{};
+        DispatchAggMultiQuantileMode(spec, raw, state.device_id);
+        auto result = AdoptNativeNestedColumn(raw, wexpr.return_type, state.device_id, GetNativeAnalyticalApi().agg_free_nested_output);
+        state.RecordVariant("window.native_gpu", "streaming_quantile"); state.RecordKernelLaunch(1ULL);
+        return result;
+    }
     unique_ptr<Expression> stripped; const BoundWindowExpression *eff = &wexpr;
     if (wexpr.type == ExpressionType::WINDOW_AGGREGATE && wexpr.aggregate && !wexpr.ignore_nulls &&
         wexpr.children.size() == 1u && (wexpr.distinct || !wexpr.arg_orders.empty())) {

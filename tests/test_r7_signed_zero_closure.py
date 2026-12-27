@@ -1635,3 +1635,61 @@ def test_float_quantile_window_order(tmp_path: Path, monkeypatch: pytest.MonkeyP
     # At this rank the frame contains -Inf, +0, -0, +Inf in index order.
     assert math.copysign(1.0, expected["prefix"][3][2]) > 0.0
     assert expected["sliding"][-1][2:] == (None, None, None)
+
+
+def test_streaming_float_quantile_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PhysicalStreamingWindow reuses its aggregate state after every finalize."""
+    path = tmp_path / "running_rank.duckdb"
+    with duckdb.connect(str(path), config={"threads": 2}) as db:
+        db.execute("PRAGMA force_compression=uncompressed")
+        db.execute(
+            """
+            CREATE TABLE running AS
+            SELECT i::INTEGER i,
+                   CASE WHEN i = 320 THEN 1.0::DOUBLE
+                        WHEN i % 2 = 0 THEN '-0.0'::DOUBLE ELSE 0.0::DOUBLE END z,
+                   CASE WHEN i = 0 THEN 2.0::DOUBLE
+                        WHEN i = 1 THEN 1.0::DOUBLE
+                        WHEN i = 2 THEN 'NaN'::DOUBLE
+                        WHEN i = 3 THEN 2.0::DOUBLE
+                        WHEN i % 11 = 0 THEN NULL
+                        WHEN i % 3 = 0 THEN '-0.0'::DOUBLE ELSE (i%9-4)::DOUBLE END x,
+                   CASE WHEN i < 5 OR i%17 = 0 THEN NULL ELSE ((i*53)%29-13)::DOUBLE END v
+            FROM range(321) t(i) ORDER BY i
+            """
+        )
+        db.execute("CHECKPOINT")
+    queries = [
+        (
+            "mutating_prefix",
+            """
+            SELECT i, QUANTILE_DISC(z, 0.5) OVER w, MEDIAN(x) OVER w,
+                   QUANTILE_CONT(z::FLOAT, -0.75) OVER w,
+                   QUANTILE_DISC(z, [0.75,0.25,0.5,0.25]) OVER w
+            FROM running WINDOW w AS (ROWS UNBOUNDED PRECEDING) ORDER BY i
+            """,
+        ),
+        (
+            "filtered_prefix",
+            """
+            SELECT i, MEDIAN(x) FILTER (WHERE i%3=1) OVER w,
+                   QUANTILE_CONT(x, [-0.5,-0.25,-0.1]) FILTER (WHERE i%4>0) OVER w,
+                   QUANTILE_DISC(z, 0.45) FILTER (WHERE i>70) OVER w
+            FROM running WINDOW w AS (ROWS UNBOUNDED PRECEDING) ORDER BY i
+            """,
+        ),
+        (
+            "ordered_prefix",
+            """
+            SELECT i, QUANTILE_DISC(v, -0.55) OVER w, MEDIAN(v::FLOAT) OVER w,
+                   QUANTILE_CONT(v, [0.5,0.0,0.125,1.0]) FILTER (WHERE i%4>0) OVER w,
+                   QUANTILE_DISC(v, [0.4,0.5]) FILTER (WHERE i=90) OVER w,
+                   MEDIAN(v) FILTER (WHERE i<2) OVER w
+            FROM running WINDOW w AS (ROWS UNBOUNDED PRECEDING) ORDER BY i
+            """,
+        ),
+    ]
+    expected = _run_parity_matrix(path, queries, monkeypatch)
+    assert expected["ordered_prefix"][0][1:] == (None, None, None, None, None)
+    assert expected["filtered_prefix"][70][-1] is None
+    assert expected["filtered_prefix"][71][-1] == 0.0
