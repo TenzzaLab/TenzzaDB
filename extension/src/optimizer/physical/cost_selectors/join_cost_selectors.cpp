@@ -770,7 +770,8 @@ void RunSelector2Recursive(ExecNode &node,
     aqe.allow_runtime_sip = false;
 
     const uint64_t l2 = (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : kDefaultL2Bytes;
-    const DataFeatureTrust build_trust = ResolveDataFeatureTrust(node);
+    uint64_t proven_build_bound = 0ULL;
+    const DataFeatureTrust build_trust = ResolveDataFeatureTrust(node, &proven_build_bound);
     const bool build_trusted = (build_trust != DataFeatureTrust::UnverifiedEstimate);
 
     // 0. LOGICAL_POSITIONAL_JOIN (Tier-1 positional alignment)
@@ -882,6 +883,13 @@ void RunSelector2Recursive(ExecNode &node,
     const uint64_t probe_rows = build_is_left ? right_rows : left_rows;
     const uint32_t build_bpr = build_is_left ? left_bpr : right_bpr;
     const uint32_t probe_bpr = build_is_left ? right_bpr : left_bpr;
+    // Law 3 Conservative Gate: for static Class-B SIP / SMEM gating, never let heuristic
+    // filter selectivity shrink build_rows below exact_row_upper_bound unless BuildSideMeasured.
+    const uint64_t checked_build_rows =
+        (build_trusted && build_trust != DataFeatureTrust::BuildSideMeasured &&
+         proven_build_bound > 0ULL)
+            ? std::max<uint64_t>(build_rows, proven_build_bound)
+            : build_rows;
     const uint32_t num_keys =
         std::max<uint32_t>(1u, static_cast<uint32_t>(node.join_conditions.size()));
     const bool scalar_fixed_equi = HasScalarFixedWidthEquiKey(node);
@@ -893,13 +901,17 @@ void RunSelector2Recursive(ExecNode &node,
     const uint64_t build_ht_bytes = cost_detail::ScaleBytesU64(
         cost_detail::SaturatingMulU64(std::max<uint64_t>(1ULL, build_rows), build_entry_bytes),
         2.2);
+    const uint64_t checked_build_ht_bytes = cost_detail::ScaleBytesU64(
+        cost_detail::SaturatingMulU64(std::max<uint64_t>(1ULL, checked_build_rows),
+                                      build_entry_bytes),
+        2.2);
 
     const uint64_t smem_cap =
         std::max<uint64_t>(static_cast<uint64_t>(hw.max_shared_mem_bytes), kDefaultSmemBytes);
     const bool smem_broadcast_ok =
         (tier == ExecutionTier::Tier2Spec) && !semi_anti_dedup && !has_residual &&
-        build_rows > 0ULL && build_rows <= 4096ULL &&
-        build_ht_bytes <= cost_detail::SaturatingMulU64(smem_cap, 4ULL);
+        checked_build_rows > 0ULL && checked_build_rows <= 4096ULL &&
+        checked_build_ht_bytes <= cost_detail::SaturatingMulU64(smem_cap, 4ULL);
 
     const bool part_zeromat_ok =
         ShouldUsePartitionedZeroMatJoin(hw, build_rows, build_bpr, probe_rows);
@@ -921,15 +933,16 @@ void RunSelector2Recursive(ExecNode &node,
     uint64_t eff_probe_rows = probe_rows;
     double zm_rg_keep_ratio = 1.0;
     if (forced_variant.empty() && (tier == ExecutionTier::Tier2Spec) && sip_type_ok &&
-        (unfiltered_l2_inner_build || build_rows == 0ULL)) {
+        (unfiltered_l2_inner_build || checked_build_rows == 0ULL)) {
         zm_rg_keep_ratio = EstimateMultiRgTzdbZoneMapKeepRatio(
-            node, build_is_left, build_rows, build_child_ptr, probe_child_ptr, eff_probe_rows);
+            node, build_is_left, checked_build_rows, build_child_ptr, probe_child_ptr,
+            eff_probe_rows);
     }
 
     // Unified latency-cost evaluation: compare SIP (ZoneMap RG Pruning + Bloom) + Probe vs
     // Direct Probe on the same millisecond scale (preserving conservative L2-unfiltered guards).
     const UnifiedJoinSipCost sip_cost = EvaluateUnifiedJoinSipCostMs(
-        hw, build_rows, eff_probe_rows, build_bpr, probe_bpr, num_keys, sip_type_ok,
+        hw, checked_build_rows, eff_probe_rows, build_bpr, probe_bpr, num_keys, sip_type_ok,
         unfiltered_l2_inner_build, zm_rg_keep_ratio);
 
     const bool zm_rg_pruning_wins = (zm_rg_keep_ratio < 0.85) && sip_cost.sip_cheaper;
@@ -937,11 +950,12 @@ void RunSelector2Recursive(ExecNode &node,
 
     const bool bloom_sip_beneficial =
         scalar_fixed_equi &&
-        !ShouldBypassHeavyJoinSetupForSmallBranch(hw, build_rows, eff_probe_rows, num_keys) &&
-        EvaluateSipPushdownBenefit(hw, build_rows, eff_probe_rows);
+        !ShouldBypassHeavyJoinSetupForSmallBranch(hw, checked_build_rows, eff_probe_rows,
+                                                  num_keys) &&
+        EvaluateSipPushdownBenefit(hw, checked_build_rows, eff_probe_rows);
 
     // Law 3 Conservative Gate: static HashJoinSipPushdown is Class B (DataFeatureDependent)
-    // and MUST NOT activate on UnverifiedEstimate build counts.
+    // and MUST NOT activate on UnverifiedEstimate or unverified filter-shrunk build counts.
     const bool sip_beneficial =
         forced_variant.empty() && (tier == ExecutionTier::Tier2Spec) && sip_type_ok &&
         build_trusted && !suppress_unfiltered_l2_sip && sip_cost.sip_cheaper &&

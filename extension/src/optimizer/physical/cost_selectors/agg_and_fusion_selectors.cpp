@@ -12,6 +12,7 @@
 #include "plan/memory_bounded_policy.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_fusion_boundary_planner.hpp"
+#include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <unordered_set>
 
@@ -432,18 +434,26 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
         for (size_t i = 0u; i < build_child->output_bindings.size(); ++i) {
             build_bindings.insert(PackAggBindingKey(build_child->output_bindings[i]));
         }
-        if (stage_build_bound == 0ULL) {
+        const uint64_t checked_stage_build_rows =
+            (stage_trust != DataFeatureTrust::UnverifiedEstimate &&
+             stage_trust != DataFeatureTrust::BuildSideMeasured && stage_build_bound > 0ULL)
+                ? std::max<uint64_t>(stage_build_rows, stage_build_bound)
+                : stage_build_rows;
+        if (stage_build_bound == 0ULL || stage_build_bound > 1048576ULL ||
+            checked_stage_build_rows > 1048576ULL) {
             dim_domain_valid = false;
         } else if (dim_domain_valid) {
-            const uint64_t cap_b = std::min<uint64_t>(stage_build_bound, 1048576ULL);
-            if (dim_domain_bound > 1048576ULL / std::max<uint64_t>(1ULL, cap_b)) {
+            if (dim_domain_bound > 1048576ULL / checked_stage_build_rows) {
                 dim_domain_valid = false;
             } else {
-                dim_domain_bound *= cap_b;
+                dim_domain_bound *= checked_stage_build_rows;
             }
         }
         star_joins_out.push_back(cur);
-        total_build_rows += stage_build_rows;
+        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        total_build_rows = (checked_stage_build_rows > max_u64 - total_build_rows)
+                               ? max_u64
+                               : (total_build_rows + checked_stage_build_rows);
         ++dim_joins;
         ExecNode *next_probe = build_is_left ? rhs : lhs;
         probe_leaf = next_probe;
@@ -513,18 +523,31 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
     zm.all_keys_bounded_by_dim = all_dim && all_dims_row_trusted;
     zm.ndv_is_verified = trust_ok;
     if (!agg_node.groups.empty()) {
-        uint64_t est_ndv =
-            (agg_node.est_stats.populated && agg_node.est_stats.est_ndv > 0ULL)
-                ? agg_node.est_stats.est_ndv
-                : std::max<uint64_t>(1ULL, NodeEstRows(agg_node));
-        if (agg_key_trust != DataFeatureTrust::UnverifiedEstimate && agg_proven_bound > 0ULL) {
-            est_ndv = std::min<uint64_t>(est_ndv, agg_proven_bound);
+        const bool agg_measured =
+            agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe;
+        if (agg_measured) {
+            zm.est_ndv = (agg_node.est_stats.est_ndv > 0ULL)
+                             ? agg_node.est_stats.est_ndv
+                             : std::max<uint64_t>(1ULL, NodeEstRows(agg_node));
+        } else {
+            uint64_t proven_ndv = 0ULL;
+            if (agg_key_trust != DataFeatureTrust::UnverifiedEstimate && agg_proven_bound > 0ULL) {
+                proven_ndv = agg_proven_bound;
+            }
+            if (dim_bounded_trusted && dim_domain_bound > 0ULL) {
+                proven_ndv = (proven_ndv > 0ULL)
+                                 ? std::min<uint64_t>(proven_ndv, dim_domain_bound)
+                                 : dim_domain_bound;
+            }
+            if (proven_ndv > 0ULL) {
+                zm.est_ndv = proven_ndv;
+            } else {
+                zm.ndv_is_verified = false;
+                zm.est_ndv = (agg_node.est_stats.populated && agg_node.est_stats.est_ndv > 0ULL)
+                                 ? agg_node.est_stats.est_ndv
+                                 : std::max<uint64_t>(1ULL, NodeEstRows(agg_node));
+            }
         }
-        if (dim_bounded_trusted &&
-            !(agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe)) {
-            est_ndv = std::min<uint64_t>(est_ndv, dim_domain_bound);
-        }
-        zm.est_ndv = est_ndv;
     }
 
     UnifiedStarZeroMatEval local_eval;
@@ -534,7 +557,7 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
     // Law 3 Conservative Gate + Monotonic Non-Overwrite Invariant:
     // HashJoinZeroMatStar is Class B (DataFeatureDependent): NEVER activate on UnverifiedEstimate.
     const bool safety_ok =
-        trust_ok && !upstream_blocks_zeromat && EvaluateStarZeroMatBenefit(hw, zm);
+        zm.ndv_is_verified && !upstream_blocks_zeromat && EvaluateStarZeroMatBenefit(hw, zm);
     const bool cost_ok = (local_eval.cost_fused_ms < local_eval.cost_mat_agg_ms);
     local_eval.approved = safety_ok && cost_ok;
     if (eval_out != nullptr) {
@@ -659,10 +682,16 @@ void StampAggDispatchAndGate(ExecNode &node,
     } else if (tier == ExecutionTier::Tier2Spec && IsPureCountStarUngrouped(node) &&
                !node.children.empty() && node.children[0]) {
         const ExecNode &ch = *node.children[0];
-        if (ch.kind == ExecNodeKind::SEQ_SCAN &&
-            (!ch.table_filters || ch.table_filters->filters.empty())) {
+        const bool is_tzdb_scan =
+            (ch.kind == ExecNodeKind::SEQ_SCAN && ch.bind_data &&
+             GetTzdbHandleFromBindData(ch.bind_data.get()) != nullptr);
+        const bool has_scan_filter =
+            !ch.expressions.empty() || (ch.table_filters && !ch.table_filters->filters.empty());
+        if (is_tzdb_scan && !has_scan_filter) {
             node.phys_plan.agg_dispatch = AggDispatchKind::TzdbMetadataCountStar;
-        } else if (ch.kind == ExecNodeKind::FILTER || ch.kind == ExecNodeKind::SEQ_SCAN) {
+        } else if (ch.kind == ExecNodeKind::FILTER ||
+                   ((is_tzdb_scan || ch.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) &&
+                    has_scan_filter)) {
             node.phys_plan.agg_dispatch = AggDispatchKind::StoreFilteredCountStar;
         } else {
             node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
@@ -1542,11 +1571,42 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
                 cost_approved =
                     ShouldMarkStarZeroMatOnAgg(hw, node, peeled_star_joins, true, &peeled_eval);
                 if (cost_approved) {
+                    node.opt_prefer_zeromat_star = true;
+                    node.phys_plan.agg_dispatch = AggDispatchKind::StarJoinAgg;
+                    node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
                     node.phys_plan.shape_encoding_policy = "zeromat_shape";
                     node.phys_plan.distribution_policy = "zeromat_dim_bounded";
                     node.phys_plan.unified_cost_selected_ms = peeled_eval.cost_fused_ms;
                     node.phys_plan.unified_cost_alt_ms = peeled_eval.cost_mat_agg_ms;
                     node.phys_plan.unified_cost_alt_strategy = peeled_eval.mat_strategy_label;
+                    for (size_t i = 0u; i < peeled_star_joins.size(); ++i) {
+                        if (peeled_star_joins[i] != nullptr) {
+                            peeled_star_joins[i]->opt_prefer_zeromat_star = true;
+                            peeled_star_joins[i]->phys_plan.join_strategy =
+                                JoinStrategy::HashJoinZeroMatStar;
+                            peeled_star_joins[i]->phys_plan.join_dispatch =
+                                JoinDispatchKind::ZeroMatStar;
+                            peeled_star_joins[i]->phys_plan.aot_gate_class =
+                                AotGateClass::DataFeatureDependent;
+                            peeled_star_joins[i]->phys_plan.data_feature_trust =
+                                ResolveDataFeatureTrust(*peeled_star_joins[i]);
+                            peeled_star_joins[i]->phys_plan.shape_encoding_policy = "zeromat_shape";
+                            peeled_star_joins[i]->phys_plan.distribution_policy =
+                                "zeromat_dim_bounded";
+                            peeled_star_joins[i]->phys_plan.unified_cost_selected_ms =
+                                peeled_eval.cost_fused_ms;
+                            peeled_star_joins[i]->phys_plan.unified_cost_alt_ms =
+                                peeled_eval.cost_mat_agg_ms;
+                            peeled_star_joins[i]->phys_plan.unified_cost_alt_strategy =
+                                peeled_eval.mat_strategy_label;
+                        }
+                    }
+                    if (node.phys_plan.data_feature_trust ==
+                            DataFeatureTrust::UnverifiedEstimate &&
+                        !peeled_star_joins.empty() && peeled_star_joins[0] != nullptr) {
+                        node.phys_plan.data_feature_trust =
+                            peeled_star_joins[0]->phys_plan.data_feature_trust;
+                    }
                 }
             }
             if (upside_down || !cost_approved) {

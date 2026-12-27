@@ -31,6 +31,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -424,37 +425,113 @@ bool HasCompressedScanChild(const ExecNode &node) {
     return ck == ExecNodeKind::SEQ_SCAN || ck == ExecNodeKind::DIRECT_STORAGE_SCAN;
 }
 
-bool HasExactStorageDictMetadata(const ExecNode &node) {
-    auto any_exact_dict = [](const std::vector<ColumnStatSummary> &cols) -> bool {
-        for (size_t i = 0u; i < cols.size(); ++i) {
-            if (cols[i].has_exact_storage_dict_bound &&
-                cols[i].ndv_trust == DataFeatureTrust::StorageMetadataExact) {
-                return true;
+const ColumnStatSummary *ResolveChildColStatForRef(const Expression &expr, const ExecNode &child) {
+    const size_t n = child.est_stats.col_stats.size();
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            return nullptr;
+        }
+        for (size_t i = 0u; i < child.output_bindings.size() && i < n; ++i) {
+            if (child.output_bindings[i] == cr.binding) {
+                return &child.est_stats.col_stats[i];
             }
         }
-        return false;
-    };
-    if (any_exact_dict(node.est_stats.col_stats)) {
-        return true;
+    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr.Cast<BoundReferenceExpression>().index;
+        if (idx < n) {
+            return &child.est_stats.col_stats[static_cast<size_t>(idx)];
+        }
     }
-    if (!node.children.empty() && node.children[0] &&
-        any_exact_dict(node.children[0]->est_stats.col_stats)) {
-        return true;
-    }
-    return false;
+    return nullptr;
 }
 
-bool HasVerifiedRleInput(const ExecNode &node) {
+void CollectReferencedChildColStatsRec(const Expression &expr,
+                                       const ExecNode &child,
+                                       bool varchar_only,
+                                       bool &all_resolved_out,
+                                       std::vector<const ColumnStatSummary *> &out,
+                                       int depth) {
+    if (depth > 64) {
+        all_resolved_out = false;
+        return;
+    }
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF) {
+        if (!varchar_only || expr.return_type.id() == LogicalTypeId::VARCHAR) {
+            const ColumnStatSummary *cs = ResolveChildColStatForRef(expr, child);
+            if (cs == nullptr) {
+                all_resolved_out = false;
+            } else {
+                out.push_back(cs);
+            }
+        }
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &ch) {
+        CollectReferencedChildColStatsRec(ch, child, varchar_only, all_resolved_out, out,
+                                          depth + 1);
+    });
+}
+
+bool HasExactStorageDictMetadata(const ExecNode &node) {
     if (node.children.empty() || !node.children[0]) {
         return false;
     }
-    const std::vector<ColumnStatSummary> &cols = node.children[0]->est_stats.col_stats;
-    for (size_t i = 0u; i < cols.size(); ++i) {
-        if (cols[i].is_rle_encoded_verified) {
-            return true;
+    const ExecNode &child = *node.children[0];
+    bool all_resolved = true;
+    std::vector<const ColumnStatSummary *> refs;
+    if (node.kind == ExecNodeKind::AGGREGATE) {
+        for (size_t g = 0u; g < node.groups.size(); ++g) {
+            if (node.groups[g]) {
+                CollectReferencedChildColStatsRec(*node.groups[g], child, true, all_resolved, refs,
+                                                  0);
+            }
+        }
+    } else if (node.kind == ExecNodeKind::FILTER || node.kind == ExecNodeKind::PROJECTION) {
+        for (size_t e = 0u; e < node.expressions.size(); ++e) {
+            if (node.expressions[e]) {
+                CollectReferencedChildColStatsRec(*node.expressions[e], child, true, all_resolved,
+                                                  refs, 0);
+            }
+        }
+    } else {
+        return false;
+    }
+    if (!all_resolved || refs.empty()) {
+        return false;
+    }
+    for (size_t i = 0u; i < refs.size(); ++i) {
+        if (!refs[i]->has_exact_storage_dict_bound ||
+            refs[i]->ndv_trust != DataFeatureTrust::StorageMetadataExact) {
+            return false;
         }
     }
-    return false;
+    return true;
+}
+
+bool HasVerifiedRleInput(const ExecNode &node) {
+    if (node.children.empty() || !node.children[0] || node.expressions.empty()) {
+        return false;
+    }
+    const ExecNode &child = *node.children[0];
+    bool all_resolved = true;
+    std::vector<const ColumnStatSummary *> refs;
+    for (size_t e = 0u; e < node.expressions.size(); ++e) {
+        if (node.expressions[e]) {
+            CollectReferencedChildColStatsRec(*node.expressions[e], child, false, all_resolved,
+                                              refs, 0);
+        }
+    }
+    if (!all_resolved || refs.empty()) {
+        return false;
+    }
+    for (size_t i = 0u; i < refs.size(); ++i) {
+        if (!refs[i]->is_rle_encoded_verified) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool HasWindowDistinctExpr(const ExecNode &node) {

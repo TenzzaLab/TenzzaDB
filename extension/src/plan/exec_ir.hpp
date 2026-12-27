@@ -1239,6 +1239,33 @@ inline void MergePlanAttributionFromNode(PlanAttributionMeta &dst, const ExecNod
     }
 }
 
+inline void AppendJsonEscapedInline(std::string &out, const char *s) {
+    if (s == nullptr) {
+        return;
+    }
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p != '\0'; ++p) {
+        const unsigned char c = *p;
+        if (c == '"') {
+            out.append("\\\"");
+        } else if (c == '\\') {
+            out.append("\\\\");
+        } else if (c == '\n') {
+            out.append("\\n");
+        } else if (c == '\r') {
+            out.append("\\r");
+        } else if (c == '\t') {
+            out.append("\\t");
+        } else if (c < 0x20u) {
+            static const char kHex[] = "0123456789abcdef";
+            out.append("\\u00");
+            out.push_back(kHex[(c >> 4u) & 0x0Fu]);
+            out.push_back(kHex[c & 0x0Fu]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+}
+
 // Idempotently appends additive Law 3 & Law 4 attribution fields into a top-level profile
 // JSON object without altering any existing AC-M2.3 / white-box keys.
 inline std::string AugmentProfileJsonWithAttribution(std::string json,
@@ -1248,16 +1275,26 @@ inline std::string AugmentProfileJsonWithAttribution(std::string json,
         json.find("\"aot_gate_class\"") != std::string::npos) {
         return json;
     }
+    size_t prev = close_pos;
+    while (prev > 0u && (json[prev - 1u] == ' ' || json[prev - 1u] == '\t' ||
+                         json[prev - 1u] == '\n' || json[prev - 1u] == '\r')) {
+        --prev;
+    }
+    const bool is_empty_obj = (prev > 0u && json[prev - 1u] == '{');
     std::string extra;
     extra.reserve(160u);
-    extra.append(",\"aot_gate_class\":\"");
+    if (!is_empty_obj) {
+        extra.push_back(',');
+    }
+    extra.append("\"aot_gate_class\":\"");
     extra.append(ToString(meta.aot_gate_class));
     extra.append("\",\"data_feature_trust\":\"");
     extra.append(ToString(meta.data_feature_trust));
     extra.append("\",\"owner_component\":\"");
     extra.append(OwnerTag(meta.owner_component));
     extra.append("\",\"dispatch\":\"");
-    extra.append(meta.dispatch_name != nullptr ? meta.dispatch_name : "Standard");
+    AppendJsonEscapedInline(extra,
+                            meta.dispatch_name != nullptr ? meta.dispatch_name : "Standard");
     extra.push_back('"');
     if (json.find("\"aqe_triggers\"") == std::string::npos) {
         extra.append(",\"aqe_triggers\":[]");

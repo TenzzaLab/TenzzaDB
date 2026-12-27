@@ -174,6 +174,22 @@ uint64_t MaxColNdvOrRows(const std::vector<ColumnStatSummary> &cols, uint64_t es
     return (max_ndv > 0ULL) ? max_ndv : est_rows;
 }
 
+bool IsBoundedCalendarClockType(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::TIME_TZ:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+    case LogicalTypeId::TIMESTAMP_TZ:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void ProjectChildColStats(const ExecNode &child,
                           const vector<idx_t> &proj_map,
                           const vector<LogicalType> &out_types,
@@ -188,6 +204,8 @@ void ProjectChildColStats(const ExecNode &child,
                                : i;
         if (src < child.est_stats.col_stats.size()) {
             dst[i] = child.est_stats.col_stats[src];
+            // Row-filtering, reordering, deduplication, or slicing destroys raw storage RLE runs.
+            dst[i].is_rle_encoded_verified = false;
             if (scale_ndv) {
                 // Preserve exact mathematical upper bound before applying heuristic Yao scaling.
                 if (dst[i].exact_ndv_upper_bound == 0ULL &&
@@ -197,7 +215,6 @@ void ProjectChildColStats(const ExecNode &child,
                     dst[i].exact_ndv_upper_bound = dst[i].distinct_count;
                 }
                 dst[i].distinct_count = ScaleNdvYao(dst[i].distinct_count, in_rows, out_rows);
-                dst[i].is_rle_encoded_verified = false;
             }
         } else {
             dst[i] = MakeDefaultColumnStat(out_types[i], out_rows);
@@ -602,7 +619,8 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
     if (sc.logical_type == TZDB_TYPE_BOOL ||
         sc.logical_type == TZDB_TYPE_INT8 ||
         sc.logical_type == TZDB_TYPE_UINT8) {
-        const uint64_t dom = (sc.logical_type == TZDB_TYPE_BOOL) ? 2ULL : 256ULL;
+        const uint64_t dom =
+            ((sc.logical_type == TZDB_TYPE_BOOL) ? 2ULL : 256ULL) + null_slot;
         out.ndv_trust = DataFeatureTrust::HardDomainBound;
         out.exact_ndv_upper_bound = (exact_ub > 0ULL) ? std::min<uint64_t>(dom, exact_ub) : dom;
         out.has_distinct_count = true;
@@ -1446,7 +1464,8 @@ void PropagateJoinStats(const ExecNode &node, EstimatedNodeStats &st) {
     const bool left_nullable_outer =
         (node.join_type == JoinType::RIGHT || node.join_type == JoinType::OUTER);
     const bool right_nullable_outer =
-        (node.join_type == JoinType::LEFT || node.join_type == JoinType::OUTER);
+        (node.join_type == JoinType::LEFT || node.join_type == JoinType::OUTER ||
+         node.join_type == JoinType::SINGLE);
     if (node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::RIGHT_ANTI) {
         AppendJoinSideColStats(lhs, node.left_projection_map, left_nullable_outer, st.col_stats);
     }
@@ -1678,6 +1697,34 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                 const ColumnStatSummary *cs = ResolveExprColStat(*node.expressions[i], child);
                 if (cs != nullptr) {
                     st.col_stats[i] = *cs;
+                    if (node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+                        st.col_stats[i].is_rle_encoded_verified = false;
+                        st.col_stats[i].has_exact_storage_dict_bound = false;
+                        st.col_stats[i].is_dict_encoded_hint = false;
+                        bool has_try_cast = false;
+                        const Expression *cur_e = node.expressions[i].get();
+                        for (int d = 0; d < 4 && cur_e != nullptr &&
+                                        cur_e->GetExpressionClass() == ExpressionClass::BOUND_CAST;
+                             ++d) {
+                            const BoundCastExpression &bc = cur_e->Cast<BoundCastExpression>();
+                            if (bc.try_cast) has_try_cast = true;
+                            cur_e = bc.child.get();
+                        }
+                        if (has_try_cast) {
+                            st.col_stats[i].can_have_null = true;
+                            if (st.col_stats[i].exact_ndv_upper_bound == 0ULL &&
+                                st.col_stats[i].ndv_trust != DataFeatureTrust::UnverifiedEstimate &&
+                                st.col_stats[i].has_distinct_count &&
+                                st.col_stats[i].distinct_count > 0ULL) {
+                                st.col_stats[i].exact_ndv_upper_bound =
+                                    st.col_stats[i].distinct_count;
+                            }
+                            if (st.col_stats[i].exact_ndv_upper_bound > 0ULL) {
+                                st.col_stats[i].exact_ndv_upper_bound =
+                                    SaturatingAdd(st.col_stats[i].exact_ndv_upper_bound, 1ULL);
+                            }
+                        }
+                    }
                     uint64_t dom = 0ULL;
                     if (TryResolveHardDomainTypeBound(node.output_types[i], dom)) {
                         st.col_stats[i].ndv_trust = DataFeatureTrust::HardDomainBound;
@@ -1746,25 +1793,35 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                     const BoundFunctionExpression &fn =
                         node.expressions[i]->Cast<BoundFunctionExpression>();
                     const std::string cname = CanonicalFuncName(fn);
-                    std::string part = cname;
-                    if ((cname == "extract" || cname == "date_part") && fn.children.size() == 2u &&
-                        fn.children[0] &&
-                        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                    std::string part;
+                    bool temporal_ok = false;
+                    if (cname != "extract" && cname != "date_part" && fn.children.size() == 1u &&
+                        fn.children[0] && IsBoundedCalendarClockType(fn.children[0]->return_type)) {
+                        part = cname;
+                        temporal_ok = true;
+                    } else if ((cname == "extract" || cname == "date_part") &&
+                               fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+                               IsBoundedCalendarClockType(fn.children[1]->return_type) &&
+                               fn.children[0]->GetExpressionClass() ==
+                                   ExpressionClass::BOUND_CONSTANT) {
                         const Value &pv = fn.children[0]->Cast<BoundConstantExpression>().value;
                         if (!pv.IsNull() && pv.type().id() == LogicalTypeId::VARCHAR) {
                             part = StringUtil::Lower(pv.ToString());
+                            temporal_ok = true;
                         }
                     }
                     uint64_t pb = 0ULL;
-                    if (part == "quarter" || part == "qtr" || part == "quarters") pb = 5ULL;
-                    else if (part == "dow" || part == "dayofweek" || part == "isodow") pb = 8ULL;
-                    else if (part == "month" || part == "mon" || part == "months") pb = 13ULL;
-                    else if (part == "hour" || part == "hours") pb = 25ULL;
-                    else if (part == "day" || part == "days" || part == "dayofmonth") pb = 32ULL;
-                    else if (part == "week" || part == "wk" || part == "weeks" || part == "weekofyear") pb = 55ULL;
-                    else if (part == "minute" || part == "min" || part == "minutes" ||
-                             part == "second" || part == "sec" || part == "seconds") pb = 61ULL;
-                    else if (part == "doy" || part == "dayofyear") pb = 367ULL;
+                    if (temporal_ok) {
+                        if (part == "quarter" || part == "qtr" || part == "quarters") pb = 5ULL;
+                        else if (part == "dow" || part == "dayofweek" || part == "isodow") pb = 8ULL;
+                        else if (part == "month" || part == "mon" || part == "months") pb = 13ULL;
+                        else if (part == "hour" || part == "hours") pb = 26ULL;
+                        else if (part == "day" || part == "days" || part == "dayofmonth") pb = 32ULL;
+                        else if (part == "week" || part == "wk" || part == "weeks" || part == "weekofyear") pb = 55ULL;
+                        else if (part == "minute" || part == "min" || part == "minutes" ||
+                                 part == "second" || part == "sec" || part == "seconds") pb = 61ULL;
+                        else if (part == "doy" || part == "dayofyear") pb = 367ULL;
+                    }
                     if (pb > 0ULL) {
                         ColumnStatSummary s = MakeDefaultColumnStat(node.output_types[i], st.est_rows);
                         s.has_stats = true;
@@ -1840,6 +1897,8 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                                               : nullptr;
             if (cs != nullptr) {
                 st.col_stats[i] = *cs;
+                st.col_stats[i].is_rle_encoded_verified = false;
+                st.col_stats[i].has_exact_storage_dict_bound = false;
                 st.col_stats[i].distinct_count = std::min<uint64_t>(st.col_stats[i].distinct_count, st.est_rows);
             } else {
                 st.col_stats[i] = MakeDefaultColumnStat(node.output_types[i], st.est_rows);
@@ -1865,6 +1924,7 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         st.est_ndv = st.est_rows;
         ProjectChildColStats(child, vector<idx_t>(), node.output_types, in_rows, st.est_rows, false, st.col_stats);
         for (size_t i = 0u; i < st.col_stats.size(); ++i) {
+            st.col_stats[i].has_exact_storage_dict_bound = false;
             st.col_stats[i].distinct_count = std::min<uint64_t>(st.col_stats[i].distinct_count, st.est_rows);
         }
         break;
@@ -1906,6 +1966,9 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         st.exact_row_upper_bound = child.est_stats.exact_row_upper_bound;
         ProjectChildColStats(child, node.projection_map, node.output_types,
                              st.est_rows, st.est_rows, false, st.col_stats);
+        for (size_t i = 0u; i < st.col_stats.size(); ++i) {
+            st.col_stats[i].has_exact_storage_dict_bound = false;
+        }
         break;
     }
     case ExecNodeKind::SET_OP: {
@@ -1952,6 +2015,9 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         st.est_ndv = std::min<uint64_t>(out_rows, child.est_stats.est_ndv);
         ProjectChildColStats(child, vector<idx_t>(), node.output_types,
                              in_rows, out_rows, out_rows < in_rows, st.col_stats);
+        for (size_t i = 0u; i < st.col_stats.size(); ++i) {
+            st.col_stats[i].has_exact_storage_dict_bound = false;
+        }
         break;
     }
     case ExecNodeKind::MATERIALIZED_CTE: {
@@ -2295,11 +2361,11 @@ bool ColumnStatsProvider::QueryScanColumnStats(ClientContext *ctx,
 bool TryResolveHardDomainTypeBound(const LogicalType &col_type, uint64_t &domain_bound_out) {
     switch (col_type.id()) {
     case LogicalTypeId::BOOLEAN:
-        domain_bound_out = 2ULL;
+        domain_bound_out = 3ULL; // false, true, NULL
         return true;
     case LogicalTypeId::TINYINT:
     case LogicalTypeId::UTINYINT:
-        domain_bound_out = 256ULL;
+        domain_bound_out = 257ULL; // 256 values + NULL
         return true;
     default:
         return false;

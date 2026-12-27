@@ -206,6 +206,22 @@ void AppendUniqueStr(std::vector<std::string> &dst, const std::string &val) {
     dst.push_back(val);
 }
 
+bool IsBoundedCalendarClockType(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::TIME_TZ:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+    case LogicalTypeId::TIMESTAMP_TZ:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool TryResolveSmallBoundedExtractBound(const std::string &part_lower, uint64_t &bound_out) {
     if (part_lower == "quarter" || part_lower == "qtr" || part_lower == "quarters") {
         bound_out = 5ULL; // 4 quarters + NULL
@@ -220,7 +236,7 @@ bool TryResolveSmallBoundedExtractBound(const std::string &part_lower, uint64_t 
         return true;
     }
     if (part_lower == "hour" || part_lower == "hours") {
-        bound_out = 25ULL; // 24 hours + NULL
+        bound_out = 26ULL; // 0..24 (TIME '24:00:00' == 24) + NULL
         return true;
     }
     if (part_lower == "day" || part_lower == "days" || part_lower == "dayofmonth") {
@@ -279,11 +295,15 @@ DataFeatureTrust CombineNonUnverifiedTrust(DataFeatureTrust a, DataFeatureTrust 
 bool IsDataFeatureDependentPlan(const PhysicalNodePlan &plan) {
     if (plan.selected_variant == "agg.a1_smem_direct" ||
         plan.selected_variant == "agg.a2_smem_spill" ||
-        plan.selected_variant == "agg.a7_bloom_topk") {
+        plan.selected_variant == "agg.a7_bloom_topk" ||
+        plan.agg_dispatch == AggDispatchKind::StarJoinAgg ||
+        plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg) {
         return true;
     }
     if (plan.join_strategy == JoinStrategy::HashJoinZeroMatStar ||
         plan.join_strategy == JoinStrategy::HashJoinSipPushdown ||
+        plan.join_dispatch == JoinDispatchKind::ZeroMatStar ||
+        plan.join_dispatch == JoinDispatchKind::SipHash ||
         plan.use_sip_bloom) {
         return true;
     }
@@ -302,17 +322,22 @@ DataFeatureTrust ResolveExprDataFeatureTrust(const Expression &expr,
                                              uint64_t *proven_bound_out) {
     if (proven_bound_out != nullptr) *proven_bound_out = 0ULL;
 
-    // 1. Exact finite mathematical SQL type domains (BOOL, TINYINT, UTINYINT).
-    uint64_t type_dom = 0ULL;
-    if (TryResolveHardDomainTypeBound(expr.return_type, type_dom)) {
-        if (proven_bound_out != nullptr) *proven_bound_out = type_dom;
+    const ExpressionClass cls = expr.GetExpressionClass();
+    // 1. Literal constant expression (domain cardinality <= 1).
+    if (cls == ExpressionClass::BOUND_CONSTANT) {
+        if (proven_bound_out != nullptr) *proven_bound_out = 1ULL;
         return DataFeatureTrust::HardDomainBound;
     }
 
-    const ExpressionClass cls = expr.GetExpressionClass();
-    // 2. Literal constant expression (domain cardinality <= 1).
-    if (cls == ExpressionClass::BOUND_CONSTANT) {
-        if (proven_bound_out != nullptr) *proven_bound_out = 1ULL;
+    // 2. Exact finite mathematical SQL type domains (BOOL -> 3, TINYINT/UTINYINT -> 257).
+    uint64_t type_dom = 0ULL;
+    if (TryResolveHardDomainTypeBound(expr.return_type, type_dom)) {
+        const ColumnStatSummary *cs = FindColStatForExpr(expr, child);
+        if (cs != nullptr && cs->ndv_trust != DataFeatureTrust::UnverifiedEstimate &&
+            cs->exact_ndv_upper_bound > 0ULL && cs->exact_ndv_upper_bound < type_dom) {
+            type_dom = cs->exact_ndv_upper_bound;
+        }
+        if (proven_bound_out != nullptr) *proven_bound_out = type_dom;
         return DataFeatureTrust::HardDomainBound;
     }
 
@@ -340,16 +365,20 @@ DataFeatureTrust ResolveExprDataFeatureTrust(const Expression &expr,
     }
 
     // 4. Small bounded EXTRACT / date_part functions (SC-08 CanonicalFuncName compliant).
+    //    Require exact arity AND bounded calendar/clock temporal operand (explicitly excluding INTERVAL).
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         const std::string cname = CanonicalFuncName(fn);
         uint64_t part_bound = 0ULL;
-        if (TryResolveSmallBoundedExtractBound(cname, part_bound)) {
+        if (cname != "extract" && cname != "date_part" && fn.children.size() == 1u &&
+            fn.children[0] && IsBoundedCalendarClockType(fn.children[0]->return_type) &&
+            TryResolveSmallBoundedExtractBound(cname, part_bound)) {
             if (proven_bound_out != nullptr) *proven_bound_out = part_bound;
             return DataFeatureTrust::HardDomainBound;
         }
         if ((cname == "extract" || cname == "date_part") && fn.children.size() == 2u &&
-            fn.children[0] &&
+            fn.children[0] && fn.children[1] &&
+            IsBoundedCalendarClockType(fn.children[1]->return_type) &&
             fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
             const BoundConstantExpression &part_ce =
                 fn.children[0]->Cast<BoundConstantExpression>();
