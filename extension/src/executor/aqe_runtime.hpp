@@ -232,10 +232,6 @@ public:
                                AqeRuntimeDecision &decision_out,
                                bool is_measured_actual = true);
 
-    // Produces a `plan/pipeline_ir.hpp::AqeReplanHook` bound to this per-query driver.
-    AqeReplanHook MakeReplanHook(const PipelineBreaker &breaker,
-                                 const ExecNode *breaker_node_opt);
-
     // Executes `attempt_fn(morsel_rows, attempt)` with RowGroup-aligned morsel halving on
     // VRAM budget overflow, calling `cleanup_temp_bufs_fn()` before each retry or unwind.
     AqeOverflowRetryResult ExecuteWithOverflowRetry(

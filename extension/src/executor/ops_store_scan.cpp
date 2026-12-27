@@ -48,9 +48,6 @@ bool CollectStoreScanFilterSpecsAndPreds(const StoreScanSource &src, const ExecN
 bool EvalStoreScanFiltersToSelection(ExecRuntimeState &state, const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, std::unordered_map<uint32_t, DeviceColumn> &resident_refs, bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null, bool skip_select_nonzero, bool allow_varchar_lazy_mask, bool defer_select_nonzero_for_lazy_mask, DeviceBuffer *bitmask_out_or_null, const PhysicalNodePlan *plan_opt) {
     return scan_source_detail::EvalStoreScanFiltersToSelectionCore(state, src, scan_node, extra_filter_or_null, scan_out_specs, resident_refs, has_selection_out, d_surv_ids_out, surviving_out, pred_out_or_null, skip_select_nonzero, allow_varchar_lazy_mask, defer_select_nonzero_for_lazy_mask, bitmask_out_or_null, plan_opt);
 }
-bool ExecuteStoreScanOrFilter(ExecRuntimeState &state, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, DeviceTable &out_table, bool allow_lazy_varchar_mask, const PhysicalNodePlan *plan_opt) {
-    return scan_source_detail::ExecuteStoreScanOrFilterCore(state, scan_node, extra_filter_or_null, out_table, allow_lazy_varchar_mask, plan_opt);
-}
 
 void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state, DeviceColumn &gathered_col,
                                            const DeviceColumn &cond_col, bool col_on_then) {

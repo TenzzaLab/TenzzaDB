@@ -629,9 +629,6 @@ bool ExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &fn
 DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, const PhysicalNodePlan *plan_opt, bool force_partitioned) {
     EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id); return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true, 0, plan_opt, force_partitioned);
 }
-DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan *plan_opt) {
-    DeviceTable input = ExecuteWssChildNode(state, *node.children[0]); return ExecuteWindowExtNodeWithInput(state, node, input, plan_opt);
-}
 
 bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, DeviceTable &out_table, const PhysicalNodePlan *plan_opt) {
     if (fn.kind != ExecNodeKind::FILTER || fn.children.size() != 1u || !fn.children[0]) return false;

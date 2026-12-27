@@ -652,15 +652,6 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
     return replanned;
 }
 
-AqeReplanHook AqeRuntimeDriver::MakeReplanHook(const PipelineBreaker &breaker,
-                                               const ExecNode *breaker_node_opt) {
-    return [this, breaker, breaker_node_opt](const AqeBreakerMetrics &metrics) -> AqeRuntimeDecision {
-        AqeRuntimeDecision dec;
-        (void)this->EvaluateBreakerReplan(breaker, breaker_node_opt, metrics, dec, true);
-        return dec;
-    };
-}
-
 AqeOverflowRetryResult AqeRuntimeDriver::ExecuteWithOverflowRetry(
     const AqeOverflowRetryConfig &cfg,
     const std::function<void(uint64_t morsel_rows, uint32_t attempt)> &attempt_fn,

@@ -1110,16 +1110,6 @@ bool ShouldProactivelyChunkAggInput(const ExecNode &an, const DeviceTable &in, b
     return false;
 }
 
-bool ExecuteChunkedVarcharAggWithLimitOpts(ExecRuntimeState &state, const ExecNode &an, const std::vector<const ExecNode *> &pc,
-                                           const DeviceTable &base, const ops_detail::GroupedAggExecOptions *o, DeviceTable &out) {
-    if (t_chunked_agg_depth > 0) return false;
-    const bool hlim = o && o->has_limit && fused_stage_op::FusedStageExecContext(state).EffectiveTier() != ExecutionTier::Tier1Base;
-    if (hlim && o->min_group_count > 1ULL) throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
-    DeviceTable co; if (!ExecuteChunkedVarcharAggregateOnBase(state, an, pc, base, co)) return false;
-    out = hlim ? ops_detail::ApplyDeferredDictTopKOnGpu(state, std::move(co), an, *o, an.groups.size(), an.expressions.size()) : std::move(co);
-    return true;
-}
-
 bool ExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &state, const ExecNode &tn, const std::vector<const ExecNode *> &pc,
                                         const DeviceTable &base, DeviceTable &out_table) {
     if (tn.kind != ExecNodeKind::TOP_N || !tn.has_limit || tn.limit_val < 0LL) return false;

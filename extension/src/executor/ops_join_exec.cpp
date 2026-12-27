@@ -271,15 +271,6 @@ void MarkNullKeyCandidatesOnGpu(ExecRuntimeState &state, const ExecNode &node, c
 } // namespace
 
 namespace join_sink_detail {
-bool IsTrivialProjNode(const ExecNode &pn) {
-    if (pn.kind != ExecNodeKind::PROJECTION) return false;
-    for (size_t i = 0u; i < pn.expressions.size(); ++i) {
-        if (!pn.expressions[i]) return false;
-        const ExpressionClass cls = pn.expressions[i]->GetExpressionClass();
-        if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) return false;
-    }
-    return true;
-}
 bool InlineProjLayerIntoExpr(unique_ptr<Expression> &expr_ptr, const ExecNode &proj) {
     if (!expr_ptr) return false;
     const ExpressionClass cls = expr_ptr->GetExpressionClass();
