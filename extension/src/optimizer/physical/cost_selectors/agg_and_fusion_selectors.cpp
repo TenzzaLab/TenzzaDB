@@ -377,6 +377,9 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
     uint64_t dim_domain_bound = 1ULL;
     bool dim_domain_valid = true;
 
+    bool all_dims_row_trusted = true;
+    DataFeatureTrust dim_trust = DataFeatureTrust::HardDomainBound;
+
     while (cur != nullptr && dim_joins < 8u && IsStarEquiJoinNode(*cur)) {
         ExecNode *lhs = cur->children[0].get();
         ExecNode *rhs = cur->children[1].get();
@@ -407,13 +410,32 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
             star_joins_out.clear();
             return false;
         }
+        DataFeatureTrust stage_trust = DataFeatureTrust::UnverifiedEstimate;
+        uint64_t stage_build_bound = stage_build_rows;
+        if (build_child->est_stats.populated && build_child->est_stats.from_runtime_aqe) {
+            stage_trust = DataFeatureTrust::BuildSideMeasured;
+            stage_build_bound = build_child->est_stats.est_rows;
+        } else if (build_child->est_stats.populated &&
+                   build_child->est_stats.row_count_trust != DataFeatureTrust::UnverifiedEstimate) {
+            stage_trust = build_child->est_stats.row_count_trust;
+            stage_build_bound = (build_child->est_stats.exact_row_upper_bound > 0ULL)
+                                    ? build_child->est_stats.exact_row_upper_bound
+                                    : stage_build_rows;
+        }
+        if (stage_trust == DataFeatureTrust::UnverifiedEstimate) {
+            all_dims_row_trusted = false;
+        } else if (stage_trust == DataFeatureTrust::BuildSideMeasured ||
+                   (stage_trust == DataFeatureTrust::StorageMetadataExact &&
+                    dim_trust == DataFeatureTrust::HardDomainBound)) {
+            dim_trust = stage_trust;
+        }
         for (size_t i = 0u; i < build_child->output_bindings.size(); ++i) {
             build_bindings.insert(PackAggBindingKey(build_child->output_bindings[i]));
         }
-        if (stage_build_rows == 0ULL) {
+        if (stage_build_bound == 0ULL) {
             dim_domain_valid = false;
         } else if (dim_domain_valid) {
-            const uint64_t cap_b = std::min<uint64_t>(stage_build_rows, 1048576ULL);
+            const uint64_t cap_b = std::min<uint64_t>(stage_build_bound, 1048576ULL);
             if (dim_domain_bound > 1048576ULL / std::max<uint64_t>(1ULL, cap_b)) {
                 dim_domain_valid = false;
             } else {
@@ -479,16 +501,26 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
         }
     }
 
-    zm.all_keys_bounded_by_dim = all_dim;
-    zm.ndv_is_verified =
-        (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe) ||
-        (all_dim && dim_domain_valid);
+    uint64_t agg_proven_bound = 0ULL;
+    const DataFeatureTrust agg_key_trust = ResolveDataFeatureTrust(agg_node, &agg_proven_bound);
+    const bool dim_bounded_trusted = all_dim && dim_domain_valid && all_dims_row_trusted;
+    const bool trust_ok =
+        agg_node.groups.empty()
+            ? all_dims_row_trusted
+            : ((agg_key_trust != DataFeatureTrust::UnverifiedEstimate && all_dims_row_trusted) ||
+               dim_bounded_trusted);
+
+    zm.all_keys_bounded_by_dim = all_dim && all_dims_row_trusted;
+    zm.ndv_is_verified = trust_ok;
     if (!agg_node.groups.empty()) {
         uint64_t est_ndv =
             (agg_node.est_stats.populated && agg_node.est_stats.est_ndv > 0ULL)
                 ? agg_node.est_stats.est_ndv
                 : std::max<uint64_t>(1ULL, NodeEstRows(agg_node));
-        if (all_dim && dim_domain_valid &&
+        if (agg_key_trust != DataFeatureTrust::UnverifiedEstimate && agg_proven_bound > 0ULL) {
+            est_ndv = std::min<uint64_t>(est_ndv, agg_proven_bound);
+        }
+        if (dim_bounded_trusted &&
             !(agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe)) {
             est_ndv = std::min<uint64_t>(est_ndv, dim_domain_bound);
         }
@@ -499,10 +531,10 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
     local_eval.is_star_candidate = true;
     EvaluateUnifiedStarZeroMatCostMs(hw, zm, agg_node.phys_plan.agg_strategy,
                                      agg_node.phys_plan.selected_variant, local_eval);
-    // Monotonic Non-Overwrite Invariant: never overwrite a lower-cost upstream strategy
-    // or a blocked partitioned/chunked/rollup strategy; adopt ZeroMat ONLY when BOTH
-    // unified latency cost favors fusion AND conservative safety checks pass.
-    const bool safety_ok = !upstream_blocks_zeromat && EvaluateStarZeroMatBenefit(hw, zm);
+    // Law 3 Conservative Gate + Monotonic Non-Overwrite Invariant:
+    // HashJoinZeroMatStar is Class B (DataFeatureDependent): NEVER activate on UnverifiedEstimate.
+    const bool safety_ok =
+        trust_ok && !upstream_blocks_zeromat && EvaluateStarZeroMatBenefit(hw, zm);
     const bool cost_ok = (local_eval.cost_fused_ms < local_eval.cost_mat_agg_ms);
     local_eval.approved = safety_ok && cost_ok;
     if (eval_out != nullptr) {
@@ -512,6 +544,7 @@ bool ShouldMarkStarZeroMatOnAgg(const GpuHardwareCostProfile &hw,
         star_joins_out.clear();
         return false;
     }
+    (void)dim_trust;
     return true;
 }
 
@@ -537,10 +570,17 @@ void ClearStarZeroMatSpineRecursive(ExecNode &node, uint32_t stage_id, int depth
     }
     if (node.phys_plan.join_strategy == JoinStrategy::HashJoinZeroMatStar) {
         node.phys_plan.join_strategy = JoinStrategy::HashJoinMaterialized;
+        if (node.phys_plan.join_dispatch == JoinDispatchKind::ZeroMatStar) {
+            node.phys_plan.join_dispatch = JoinDispatchKind::StandardHashJoin;
+        }
         if (node.phys_plan.selected_variant == "join.partitioned_zeromat") {
             node.phys_plan.selected_variant = "join.j2_chained";
         }
     }
+    if (node.phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+    }
+    node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c] && node.children[c]->opt_pipeline_stage_id == stage_id) {
             ClearStarZeroMatSpineRecursive(*node.children[c], stage_id, depth + 1);
@@ -564,41 +604,77 @@ void CollectApprovedStarAggNodesRec(const ExecNode &node,
     }
 }
 
-bool HasVerifiedOrBoundedGroupNdv(const ExecNode &agg_node, uint64_t input_rows) {
-    if (agg_node.est_stats.populated && agg_node.est_stats.from_runtime_aqe) {
-        return true;
-    }
-    if (input_rows <= 65536ULL) {
-        return true;
-    }
-    bool all_cols_have_ndv = !agg_node.groups.empty();
-    for (size_t g = 0u; g < agg_node.groups.size(); ++g) {
-        if (g >= agg_node.est_stats.col_stats.size() ||
-            !agg_node.est_stats.col_stats[g].has_stats ||
-            !agg_node.est_stats.col_stats[g].has_distinct_count) {
-            all_cols_have_ndv = false;
-            break;
-        }
-    }
-    if (all_cols_have_ndv) {
-        return true;
-    }
-    // Single-table linear Scan -> [Filter/Proj] -> Agg without post-join cardinality blowup.
-    const ExecNode *cur =
-        (!agg_node.children.empty() && agg_node.children[0]) ? agg_node.children[0].get() : nullptr;
-    for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
-        if (cur->kind == ExecNodeKind::SEQ_SCAN ||
-            cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
-            return true;
-        }
-        if ((cur->kind == ExecNodeKind::FILTER || cur->kind == ExecNodeKind::PROJECTION) &&
-            cur->children.size() == 1u && cur->children[0]) {
-            cur = cur->children[0].get();
-            continue;
-        }
+// Law 3 Conservative Gate: Class-B fixed-capacity agg fast paths (`agg.a1_smem_direct`,
+// `agg.a2_smem_spill`, `agg.a7_bloom_topk`, `LocalDictTopN`) require a proven trust source
+// (`HardDomainBound`, `StorageMetadataExact`, or `BuildSideMeasured`) — NEVER UnverifiedEstimate.
+bool HasVerifiedOrBoundedGroupNdv(const ExecNode &agg_node,
+                                  DataFeatureTrust &trust_out,
+                                  uint64_t &proven_bound_out) {
+    proven_bound_out = 0ULL;
+    trust_out = ResolveDataFeatureTrust(agg_node, &proven_bound_out);
+    return trust_out != DataFeatureTrust::UnverifiedEstimate;
+}
+
+bool IsSingleCaseLiteralGroupKey(const ExecNode &agg_node) {
+    if (agg_node.groups.size() != 1u || !agg_node.groups[0] ||
+        agg_node.groups[0]->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
         return false;
     }
-    return false;
+    uint64_t bound = 0ULL;
+    return ResolveExprDataFeatureTrust(*agg_node.groups[0], nullptr, &bound) ==
+           DataFeatureTrust::HardDomainBound;
+}
+
+bool IsPureCountStarUngrouped(const ExecNode &agg_node) {
+    if (!agg_node.groups.empty() || agg_node.has_grouping_sets || agg_node.expressions.size() != 1u ||
+        !agg_node.expressions[0] ||
+        agg_node.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+        return false;
+    }
+    const BoundAggregateExpression &ba =
+        agg_node.expressions[0]->Cast<BoundAggregateExpression>();
+    if (ba.IsDistinct() || ba.filter != nullptr) return false;
+    const std::string cname = CanonicalFuncName(ba);
+    return cname == "count_star" || (cname == "count" && ba.children.empty());
+}
+
+void StampAggDispatchAndGate(ExecNode &node,
+                             ExecutionTier tier,
+                             bool has_distinct,
+                             bool has_extended_agg,
+                             bool has_m4_general,
+                             DataFeatureTrust trust) {
+    if (node.opt_prefer_zeromat_star) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::StarJoinAgg;
+    } else if (node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::SubtreeMultiAgg;
+    } else if (node.has_grouping_sets || has_extended_agg || has_m4_general) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::ExtendedOrGroupingSets;
+    } else if (has_distinct) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::CompositeCountDistinct;
+    } else if (!node.phys_plan.fd_stripped_group_indices.empty()) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::FdStrippedAgg;
+    } else if (node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::DictLiftedAgg;
+    } else if (tier == ExecutionTier::Tier2Spec && IsPureCountStarUngrouped(node) &&
+               !node.children.empty() && node.children[0]) {
+        const ExecNode &ch = *node.children[0];
+        if (ch.kind == ExecNodeKind::SEQ_SCAN &&
+            (!ch.table_filters || ch.table_filters->filters.empty())) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::TzdbMetadataCountStar;
+        } else if (ch.kind == ExecNodeKind::FILTER || ch.kind == ExecNodeKind::SEQ_SCAN) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::StoreFilteredCountStar;
+        } else {
+            node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+        }
+    } else if (tier == ExecutionTier::Tier2Spec && IsSingleCaseLiteralGroupKey(node)) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
+    } else {
+        node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+    }
+    node.phys_plan.data_feature_trust = trust;
+    node.phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+    node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
 }
 
 bool HasUpsideDownFixedDirStarJoin(const ExecNode &agg_node, bool &peeled_filter_out) {
@@ -983,6 +1059,12 @@ void RunSelector3Recursive(ExecNode &node,
         if (tier == ExecutionTier::Tier2Spec && has_varchar && all_binary_varchar) {
             aqe.allowed_agg_strategies.push_back(AggStrategy::DictLiftedGrouped);
         }
+        node.phys_plan.distinct_dispatch =
+            !node.orders.empty() ? DistinctDispatchKind::OrderedDistinctOn
+                                 : DistinctDispatchKind::StandardDistinct;
+        node.phys_plan.data_feature_trust = ResolveDataFeatureTrust(node);
+        node.phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+        node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
         return;
     }
 
@@ -1086,6 +1168,8 @@ void RunSelector3Recursive(ExecNode &node,
             }
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
             node.phys_plan.distribution_policy = "tier1_general";
+            StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general,
+                                    DataFeatureTrust::HardDomainBound);
             return;
         }
         node.phys_plan.agg_strategy = AggStrategy::UngroupedFast;
@@ -1120,6 +1204,10 @@ void RunSelector3Recursive(ExecNode &node,
                 for (size_t i = 0u; i < star_joins.size(); ++i) {
                     if (star_joins[i] != nullptr) {
                         star_joins[i]->phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
+                        star_joins[i]->phys_plan.join_dispatch = JoinDispatchKind::ZeroMatStar;
+                        star_joins[i]->phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
+                        star_joins[i]->phys_plan.data_feature_trust =
+                            ResolveDataFeatureTrust(*star_joins[i]);
                         star_joins[i]->phys_plan.shape_encoding_policy = "zeromat_shape";
                         star_joins[i]->phys_plan.distribution_policy = "zeromat_dim_bounded";
                         star_joins[i]->phys_plan.unified_cost_selected_ms = star_eval.cost_fused_ms;
@@ -1134,6 +1222,11 @@ void RunSelector3Recursive(ExecNode &node,
                 node.phys_plan.unified_cost_alt_ms = star_eval.cost_fused_ms;
                 node.phys_plan.unified_cost_alt_strategy = "fused_zeromat_star";
             }
+        }
+        StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general,
+                                DataFeatureTrust::HardDomainBound);
+        if (node.opt_prefer_zeromat_star) {
+            node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
         }
         aqe.allowed_agg_strategies.push_back(AggStrategy::UngroupedFast);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
@@ -1193,13 +1286,24 @@ void RunSelector3Recursive(ExecNode &node,
             node.phys_plan.unified_cost_alt_strategy = "radix_partitioned_a5";
         }
 
+        DataFeatureTrust t1_trust = DataFeatureTrust::UnverifiedEstimate;
+        uint64_t t1_bound = 0ULL;
+        (void)HasVerifiedOrBoundedGroupNdv(node, t1_trust, t1_bound);
+        StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general,
+                                t1_trust);
+
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedPartitioned);
         aqe.allowed_agg_strategies.push_back(AggStrategy::ChunkedVarcharGrouped);
         return;
     }
 
-    const bool ndv_grounded_for_smem = HasVerifiedOrBoundedGroupNdv(node, input_rows);
+    DataFeatureTrust agg_trust = DataFeatureTrust::UnverifiedEstimate;
+    uint64_t proven_ndv_bound = 0ULL;
+    const bool ndv_grounded_for_smem =
+        HasVerifiedOrBoundedGroupNdv(node, agg_trust, proven_ndv_bound);
+    const uint64_t checked_smem_ndv =
+        (proven_ndv_bound > 0ULL) ? proven_ndv_bound : est_ndv;
 
     // Tier2Spec grouped aggregation selection
     if (is_rollup_consumer) {
@@ -1223,22 +1327,28 @@ void RunSelector3Recursive(ExecNode &node,
     } else if (dict_lift_ok) {
         node.phys_plan.agg_strategy = AggStrategy::DictLiftedGrouped;
         node.phys_plan.selected_variant =
-            (ndv_grounded_for_smem && est_ndv <= 4096ULL) ? "agg.a1_smem_direct"
-                                                          : "agg.a4_global_hash";
+            (ndv_grounded_for_smem && checked_smem_ndv > 0ULL && checked_smem_ndv <= 4096ULL)
+                ? "agg.a1_smem_direct"
+                : "agg.a4_global_hash";
     } else if (node.is_two_stage_gpu_agg && !has_varchar_key) {
         node.phys_plan.agg_strategy = AggStrategy::TwoStageCompressed;
         node.phys_plan.selected_variant =
-            (ndv_grounded_for_smem && est_ndv <= 4096ULL) ? "agg.a1_smem_direct"
-                                                          : "agg.a2_smem_spill";
+            (ndv_grounded_for_smem && checked_smem_ndv > 0ULL && checked_smem_ndv <= 4096ULL)
+                ? "agg.a1_smem_direct"
+                : ((ndv_grounded_for_smem && checked_smem_ndv > 4096ULL &&
+                    checked_smem_ndv <= 32768ULL)
+                       ? "agg.a2_smem_spill"
+                       : "agg.a4_global_hash");
     } else if (has_varchar_key && input_rows >= varchar_chunk_thresh) {
         node.phys_plan.agg_strategy = AggStrategy::ChunkedVarcharGrouped;
         node.phys_plan.selected_variant = "agg.a4_global_hash";
     } else if (!has_varchar_key && !has_hll_ext && !node.has_grouping_sets &&
-               ndv_grounded_for_smem && est_ndv > 0ULL && est_ndv <= 4096ULL) {
+               ndv_grounded_for_smem && checked_smem_ndv > 0ULL && checked_smem_ndv <= 4096ULL) {
         node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
         node.phys_plan.selected_variant = "agg.a1_smem_direct";
     } else if (!has_varchar_key && !has_hll_ext && !node.has_grouping_sets &&
-               ndv_grounded_for_smem && est_ndv > 4096ULL && est_ndv <= 32768ULL && !use_l2_radix) {
+               ndv_grounded_for_smem && checked_smem_ndv > 4096ULL &&
+               checked_smem_ndv <= 32768ULL && !use_l2_radix) {
         node.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
         node.phys_plan.selected_variant = "agg.a2_smem_spill";
     } else if (use_l2_radix) {
@@ -1303,6 +1413,10 @@ void RunSelector3Recursive(ExecNode &node,
             for (size_t i = 0u; i < star_joins.size(); ++i) {
                 if (star_joins[i] != nullptr) {
                     star_joins[i]->phys_plan.join_strategy = JoinStrategy::HashJoinZeroMatStar;
+                    star_joins[i]->phys_plan.join_dispatch = JoinDispatchKind::ZeroMatStar;
+                    star_joins[i]->phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
+                    star_joins[i]->phys_plan.data_feature_trust =
+                        ResolveDataFeatureTrust(*star_joins[i]);
                     star_joins[i]->phys_plan.shape_encoding_policy = "zeromat_shape";
                     star_joins[i]->phys_plan.distribution_policy = "zeromat_dim_bounded";
                     star_joins[i]->phys_plan.unified_cost_selected_ms = star_eval.cost_fused_ms;
@@ -1311,12 +1425,21 @@ void RunSelector3Recursive(ExecNode &node,
                         star_eval.mat_strategy_label;
                 }
             }
+            if (agg_trust == DataFeatureTrust::UnverifiedEstimate && !star_joins.empty() &&
+                star_joins[0] != nullptr) {
+                agg_trust = star_joins[0]->phys_plan.data_feature_trust;
+            }
         } else if (star_eval.is_star_candidate) {
             node.phys_plan.distribution_policy = "zeromat_rejected_high_ndv";
             node.phys_plan.unified_cost_selected_ms = star_eval.cost_mat_agg_ms;
             node.phys_plan.unified_cost_alt_ms = star_eval.cost_fused_ms;
             node.phys_plan.unified_cost_alt_strategy = "fused_zeromat_star";
         }
+    }
+
+    StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general, agg_trust);
+    if (node.opt_prefer_zeromat_star) {
+        node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
     }
 
     // Populate Tier2Spec AQE agg candidates.
@@ -1512,6 +1635,17 @@ void SyncFusionAndStageFieldsRecursive(ExecNode &node,
             ++classified_count;
         }
         }
+    }
+
+    if (node.kind == ExecNodeKind::AGGREGATE &&
+        node.phys_plan.agg_dispatch == AggDispatchKind::StandardAgg &&
+        (node.phys_plan.aot_template == AotTemplateId::AggTinyAlu ||
+         node.phys_plan.expr_tier == ExprExecTier::E5WholeStageJit)) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::FusedExprAgg;
+    }
+    node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+    if (node.opt_prefer_zeromat_star) {
+        node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
     }
 
     for (size_t c = 0u; c < node.children.size(); ++c) {

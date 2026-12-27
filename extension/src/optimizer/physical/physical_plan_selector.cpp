@@ -9,10 +9,21 @@
 
 #include "optimizer/physical/physical_plan_selector.hpp"
 
+#include "plan/func_alias_canonical.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -98,6 +109,8 @@ void CollectStagesAndMarkSelectedRecursive(ExecNode &node,
     }
 
     node.phys_plan.cost_selected = true;
+    node.phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+    node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
     const uint32_t sid =
         (node.phys_plan.pipeline_stage_id > 0u) ? node.phys_plan.pipeline_stage_id : 1u;
 
@@ -193,7 +206,321 @@ void AppendUniqueStr(std::vector<std::string> &dst, const std::string &val) {
     dst.push_back(val);
 }
 
+bool TryResolveSmallBoundedExtractBound(const std::string &part_lower, uint64_t &bound_out) {
+    if (part_lower == "quarter" || part_lower == "qtr" || part_lower == "quarters") {
+        bound_out = 5ULL; // 4 quarters + NULL
+        return true;
+    }
+    if (part_lower == "dow" || part_lower == "dayofweek" || part_lower == "isodow") {
+        bound_out = 8ULL; // 7 days + NULL
+        return true;
+    }
+    if (part_lower == "month" || part_lower == "mon" || part_lower == "months") {
+        bound_out = 13ULL; // 12 months + NULL
+        return true;
+    }
+    if (part_lower == "hour" || part_lower == "hours") {
+        bound_out = 25ULL; // 24 hours + NULL
+        return true;
+    }
+    if (part_lower == "day" || part_lower == "days" || part_lower == "dayofmonth") {
+        bound_out = 32ULL; // 31 days + NULL
+        return true;
+    }
+    if (part_lower == "week" || part_lower == "wk" || part_lower == "weeks" ||
+        part_lower == "weekofyear") {
+        bound_out = 55ULL; // up to 54 weeks + NULL
+        return true;
+    }
+    if (part_lower == "minute" || part_lower == "min" || part_lower == "minutes" ||
+        part_lower == "second" || part_lower == "sec" || part_lower == "seconds") {
+        bound_out = 61ULL; // 60 units + NULL
+        return true;
+    }
+    if (part_lower == "doy" || part_lower == "dayofyear") {
+        bound_out = 367ULL; // 366 days + NULL
+        return true;
+    }
+    return false;
+}
+
+const ColumnStatSummary *FindColStatForExpr(const Expression &expr, const ExecNode *child) {
+    if (child == nullptr) return nullptr;
+    const size_t n = child->est_stats.col_stats.size();
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) return nullptr;
+        for (size_t i = 0u; i < child->output_bindings.size() && i < n; ++i) {
+            if (child->output_bindings[i] == cr.binding) return &child->est_stats.col_stats[i];
+        }
+    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr.Cast<BoundReferenceExpression>().index;
+        if (idx < n) return &child->est_stats.col_stats[static_cast<size_t>(idx)];
+    }
+    return nullptr;
+}
+
+DataFeatureTrust CombineNonUnverifiedTrust(DataFeatureTrust a, DataFeatureTrust b) {
+    if (a == DataFeatureTrust::UnverifiedEstimate || b == DataFeatureTrust::UnverifiedEstimate) {
+        return DataFeatureTrust::UnverifiedEstimate;
+    }
+    if (a == DataFeatureTrust::BuildSideMeasured || b == DataFeatureTrust::BuildSideMeasured) {
+        return DataFeatureTrust::BuildSideMeasured;
+    }
+    if (a == DataFeatureTrust::StorageMetadataExact ||
+        b == DataFeatureTrust::StorageMetadataExact) {
+        return DataFeatureTrust::StorageMetadataExact;
+    }
+    return DataFeatureTrust::HardDomainBound;
+}
+
 } // namespace
+
+bool IsDataFeatureDependentPlan(const PhysicalNodePlan &plan) {
+    if (plan.selected_variant == "agg.a1_smem_direct" ||
+        plan.selected_variant == "agg.a2_smem_spill" ||
+        plan.selected_variant == "agg.a7_bloom_topk") {
+        return true;
+    }
+    if (plan.join_strategy == JoinStrategy::HashJoinZeroMatStar ||
+        plan.join_strategy == JoinStrategy::HashJoinSipPushdown ||
+        plan.use_sip_bloom) {
+        return true;
+    }
+    return false;
+}
+
+AotGateClass ClassifyAotGateClass(const PhysicalNodePlan &plan) {
+    if (IsDataFeatureDependentPlan(plan)) {
+        return AotGateClass::DataFeatureDependent;
+    }
+    return ClassifyAotTemplateGateClass(plan.aot_template);
+}
+
+DataFeatureTrust ResolveExprDataFeatureTrust(const Expression &expr,
+                                             const ExecNode *child,
+                                             uint64_t *proven_bound_out) {
+    if (proven_bound_out != nullptr) *proven_bound_out = 0ULL;
+
+    // 1. Exact finite mathematical SQL type domains (BOOL, TINYINT, UTINYINT).
+    uint64_t type_dom = 0ULL;
+    if (TryResolveHardDomainTypeBound(expr.return_type, type_dom)) {
+        if (proven_bound_out != nullptr) *proven_bound_out = type_dom;
+        return DataFeatureTrust::HardDomainBound;
+    }
+
+    const ExpressionClass cls = expr.GetExpressionClass();
+    // 2. Literal constant expression (domain cardinality <= 1).
+    if (cls == ExpressionClass::BOUND_CONSTANT) {
+        if (proven_bound_out != nullptr) *proven_bound_out = 1ULL;
+        return DataFeatureTrust::HardDomainBound;
+    }
+
+    // 3. CASE expression whose THEN/ELSE results are all literal constants.
+    if (cls == ExpressionClass::BOUND_CASE) {
+        const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
+        bool all_const = !ce.case_checks.empty();
+        for (size_t i = 0u; all_const && i < ce.case_checks.size(); ++i) {
+            if (!ce.case_checks[i].then_expr ||
+                ce.case_checks[i].then_expr->GetExpressionClass() !=
+                    ExpressionClass::BOUND_CONSTANT) {
+                all_const = false;
+            }
+        }
+        if (all_const && ce.else_expr &&
+            ce.else_expr->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+            all_const = false;
+        }
+        if (all_const) {
+            if (proven_bound_out != nullptr) {
+                *proven_bound_out = static_cast<uint64_t>(ce.case_checks.size()) + 1ULL;
+            }
+            return DataFeatureTrust::HardDomainBound;
+        }
+    }
+
+    // 4. Small bounded EXTRACT / date_part functions (SC-08 CanonicalFuncName compliant).
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string cname = CanonicalFuncName(fn);
+        uint64_t part_bound = 0ULL;
+        if (TryResolveSmallBoundedExtractBound(cname, part_bound)) {
+            if (proven_bound_out != nullptr) *proven_bound_out = part_bound;
+            return DataFeatureTrust::HardDomainBound;
+        }
+        if ((cname == "extract" || cname == "date_part") && fn.children.size() == 2u &&
+            fn.children[0] &&
+            fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            const BoundConstantExpression &part_ce =
+                fn.children[0]->Cast<BoundConstantExpression>();
+            if (!part_ce.value.IsNull() && part_ce.value.type().id() == LogicalTypeId::VARCHAR) {
+                const std::string pl = StringUtil::Lower(part_ce.value.ToString());
+                if (TryResolveSmallBoundedExtractBound(pl, part_bound)) {
+                    if (proven_bound_out != nullptr) *proven_bound_out = part_bound;
+                    return DataFeatureTrust::HardDomainBound;
+                }
+            }
+        }
+    }
+
+    // 5. Cast over an already bounded expression preserves an upper bound (+1 for TRY_CAST NULL).
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
+        if (bc.child) {
+            uint64_t sub_bound = 0ULL;
+            const DataFeatureTrust sub_t =
+                ResolveExprDataFeatureTrust(*bc.child, child, &sub_bound);
+            if (sub_t != DataFeatureTrust::UnverifiedEstimate) {
+                if (proven_bound_out != nullptr) {
+                    *proven_bound_out =
+                        (bc.try_cast && sub_bound < std::numeric_limits<uint64_t>::max())
+                            ? (sub_bound + 1ULL)
+                            : sub_bound;
+                }
+                return sub_t;
+            }
+        }
+    }
+
+    // 6. Direct column reference inheriting ColumnStatSummary trust.
+    const ColumnStatSummary *cs = FindColStatForExpr(expr, child);
+    if (cs != nullptr && cs->ndv_trust != DataFeatureTrust::UnverifiedEstimate) {
+        uint64_t ub = cs->exact_ndv_upper_bound;
+        if (ub == 0ULL && cs->has_exact_storage_dict_bound && cs->exact_storage_dict_size > 0ULL) {
+            ub = cs->exact_storage_dict_size;
+        }
+        if (ub == 0ULL && cs->has_distinct_count) {
+            ub = cs->distinct_count;
+        }
+        if (proven_bound_out != nullptr) *proven_bound_out = ub;
+        return cs->ndv_trust;
+    }
+
+    return DataFeatureTrust::UnverifiedEstimate;
+}
+
+DataFeatureTrust ResolveDataFeatureTrust(const ExecNode &node, uint64_t *proven_bound_out) {
+    if (proven_bound_out != nullptr) *proven_bound_out = 0ULL;
+
+    // Measured runtime AQE breaker feedback is always BuildSideMeasured.
+    if (node.est_stats.populated && node.est_stats.from_runtime_aqe) {
+        if (proven_bound_out != nullptr) {
+            *proven_bound_out = (node.est_stats.est_ndv > 0ULL) ? node.est_stats.est_ndv
+                                                                : node.est_stats.est_rows;
+        }
+        return DataFeatureTrust::BuildSideMeasured;
+    }
+
+    const ExecNode *child0 =
+        (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr;
+
+    if (node.kind == ExecNodeKind::AGGREGATE) {
+        if (node.groups.empty() && !node.has_grouping_sets) {
+            if (proven_bound_out != nullptr) *proven_bound_out = 1ULL;
+            return DataFeatureTrust::HardDomainBound;
+        }
+        if (node.groups.empty()) {
+            return DataFeatureTrust::UnverifiedEstimate;
+        }
+        DataFeatureTrust combined = DataFeatureTrust::HardDomainBound;
+        uint64_t prod_bound = 1ULL;
+        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        for (size_t g = 0u; g < node.groups.size(); ++g) {
+            if (!node.groups[g]) return DataFeatureTrust::UnverifiedEstimate;
+            uint64_t key_bound = 0ULL;
+            DataFeatureTrust kt =
+                ResolveExprDataFeatureTrust(*node.groups[g], child0, &key_bound);
+            if (kt == DataFeatureTrust::UnverifiedEstimate &&
+                g < node.est_stats.col_stats.size() &&
+                node.est_stats.col_stats[g].ndv_trust != DataFeatureTrust::UnverifiedEstimate) {
+                kt = node.est_stats.col_stats[g].ndv_trust;
+                key_bound = (node.est_stats.col_stats[g].exact_ndv_upper_bound > 0ULL)
+                                ? node.est_stats.col_stats[g].exact_ndv_upper_bound
+                                : node.est_stats.col_stats[g].distinct_count;
+            }
+            if (kt == DataFeatureTrust::UnverifiedEstimate) {
+                return DataFeatureTrust::UnverifiedEstimate;
+            }
+            combined = CombineNonUnverifiedTrust(combined, kt);
+            if (key_bound == 0ULL) {
+                prod_bound = 0ULL;
+            } else if (prod_bound > 0ULL) {
+                if (prod_bound > max_u64 / key_bound) {
+                    return DataFeatureTrust::UnverifiedEstimate;
+                }
+                prod_bound *= key_bound;
+            }
+        }
+        if (proven_bound_out != nullptr) *proven_bound_out = prod_bound;
+        return combined;
+    }
+
+    if (node.kind == ExecNodeKind::DISTINCT) {
+        if (node.expressions.empty()) {
+            return DataFeatureTrust::UnverifiedEstimate;
+        }
+        DataFeatureTrust combined = DataFeatureTrust::HardDomainBound;
+        uint64_t prod_bound = 1ULL;
+        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0u; i < node.expressions.size(); ++i) {
+            if (!node.expressions[i]) return DataFeatureTrust::UnverifiedEstimate;
+            uint64_t key_bound = 0ULL;
+            const DataFeatureTrust kt =
+                ResolveExprDataFeatureTrust(*node.expressions[i], child0, &key_bound);
+            if (kt == DataFeatureTrust::UnverifiedEstimate) {
+                return DataFeatureTrust::UnverifiedEstimate;
+            }
+            combined = CombineNonUnverifiedTrust(combined, kt);
+            if (key_bound > 0ULL && prod_bound > 0ULL) {
+                if (prod_bound > max_u64 / key_bound) {
+                    return DataFeatureTrust::UnverifiedEstimate;
+                }
+                prod_bound *= key_bound;
+            }
+        }
+        if (proven_bound_out != nullptr) *proven_bound_out = prod_bound;
+        return combined;
+    }
+
+    if (node.kind == ExecNodeKind::COMPARISON_JOIN || node.kind == ExecNodeKind::ANY_JOIN ||
+        node.kind == ExecNodeKind::CROSS_PRODUCT || node.kind == ExecNodeKind::DELIM_JOIN ||
+        node.kind == ExecNodeKind::ASOF_JOIN) {
+        if (node.children.size() < 2u || !node.children[0] || !node.children[1]) {
+            return DataFeatureTrust::UnverifiedEstimate;
+        }
+        const bool build_is_left =
+            node.phys_plan.swap_join_sides ||
+            node.join_type == JoinType::RIGHT ||
+            node.join_type == JoinType::RIGHT_SEMI ||
+            node.join_type == JoinType::RIGHT_ANTI;
+        const ExecNode &build_child = build_is_left ? *node.children[0] : *node.children[1];
+        if (build_child.est_stats.populated && build_child.est_stats.from_runtime_aqe) {
+            if (proven_bound_out != nullptr) *proven_bound_out = build_child.est_stats.est_rows;
+            return DataFeatureTrust::BuildSideMeasured;
+        }
+        if (build_child.est_stats.populated &&
+            build_child.est_stats.row_count_trust != DataFeatureTrust::UnverifiedEstimate) {
+            if (proven_bound_out != nullptr) {
+                *proven_bound_out = (build_child.est_stats.exact_row_upper_bound > 0ULL)
+                                        ? build_child.est_stats.exact_row_upper_bound
+                                        : build_child.est_stats.est_rows;
+            }
+            return build_child.est_stats.row_count_trust;
+        }
+        return DataFeatureTrust::UnverifiedEstimate;
+    }
+
+    if (node.est_stats.populated &&
+        node.est_stats.row_count_trust != DataFeatureTrust::UnverifiedEstimate) {
+        if (proven_bound_out != nullptr) {
+            *proven_bound_out = (node.est_stats.exact_row_upper_bound > 0ULL)
+                                    ? node.est_stats.exact_row_upper_bound
+                                    : node.est_stats.est_rows;
+        }
+        return node.est_stats.row_count_trust;
+    }
+    return DataFeatureTrust::UnverifiedEstimate;
+}
 
 bool PhysicalPlanSelector::Select(ExecNode &root,
                                   const PhysicalSelectorInput &in,

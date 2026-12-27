@@ -1,5 +1,7 @@
 #include "plan/plan_json_serializer.hpp"
 
+#include "plan/exec_ir.hpp"
+
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enums/logical_operator_type.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
@@ -369,6 +371,102 @@ void AppendExpression(JsonWriter &out, const Expression &expr, const string *ali
 	out << "}";
 }
 
+static const char *DefaultLogicalDispatchName(LogicalOperatorType type) {
+	switch (type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		return ToString(ScanDispatchKind::StandardScan);
+	case LogicalOperatorType::LOGICAL_LIMIT:
+		return ToString(ScanDispatchKind::EarlyStopLimit);
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return ToString(AggDispatchKind::StandardAgg);
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		return ToString(JoinDispatchKind::StandardHashJoin);
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+		return ToString(JoinDispatchKind::DelimJoin);
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+		return ToString(JoinDispatchKind::AsofJoin);
+	case LogicalOperatorType::LOGICAL_WINDOW:
+		return ToString(WindowDispatchKind::StandardWindow);
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+		return ToString(SortTopNDispatchKind::StandardSort);
+	case LogicalOperatorType::LOGICAL_TOP_N:
+		return ToString(SortTopNDispatchKind::RadixTopK);
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		return ToString(DistinctDispatchKind::StandardDistinct);
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+		return ToString(SetOpDispatchKind::StandardSetOp);
+	default:
+		return "Standard";
+	}
+}
+
+static const char *ExecNodeKindJsonName(ExecNodeKind kind) {
+	switch (kind) {
+	case ExecNodeKind::SEQ_SCAN: return "SEQ_SCAN";
+	case ExecNodeKind::DIRECT_STORAGE_SCAN: return "DIRECT_STORAGE_SCAN";
+	case ExecNodeKind::CHUNK_GET: return "CHUNK_GET";
+	case ExecNodeKind::DUMMY_SCAN: return "DUMMY_SCAN";
+	case ExecNodeKind::EMPTY_RESULT: return "EMPTY_RESULT";
+	case ExecNodeKind::FILTER: return "FILTER";
+	case ExecNodeKind::PROJECTION: return "PROJECTION";
+	case ExecNodeKind::AGGREGATE: return "AGGREGATE";
+	case ExecNodeKind::COMPARISON_JOIN: return "COMPARISON_JOIN";
+	case ExecNodeKind::ANY_JOIN: return "ANY_JOIN";
+	case ExecNodeKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
+	case ExecNodeKind::DELIM_JOIN: return "DELIM_JOIN";
+	case ExecNodeKind::DELIM_GET: return "DELIM_GET";
+	case ExecNodeKind::MATERIALIZED_CTE: return "MATERIALIZED_CTE";
+	case ExecNodeKind::CTE_REF: return "CTE_REF";
+	case ExecNodeKind::ORDER_BY: return "ORDER_BY";
+	case ExecNodeKind::TOP_N: return "TOP_N";
+	case ExecNodeKind::LIMIT: return "LIMIT";
+	case ExecNodeKind::DISTINCT: return "DISTINCT";
+	case ExecNodeKind::WINDOW: return "WINDOW";
+	case ExecNodeKind::SET_OP: return "SET_OP";
+	case ExecNodeKind::EXPRESSION_GET: return "EXPRESSION_GET";
+	case ExecNodeKind::ASOF_JOIN: return "ASOF_JOIN";
+	}
+	return "UNKNOWN";
+}
+
+void AppendExecNodeJson(JsonWriter &out, const ExecNode &node, int depth) {
+	if (depth > 128) {
+		out << "{}";
+		return;
+	}
+	const PhysicalNodePlan &pp = node.phys_plan;
+	const char *dispatch_val = ActiveDispatchName(node.kind, pp);
+	const char *dispatch_key = ActiveDispatchFieldKey(node.kind);
+	out << "{";
+	out << "\"op\":" << JsonString(ExecNodeKindJsonName(node.kind));
+	out << ",\"dispatch\":" << JsonString(dispatch_val);
+	if (std::strcmp(dispatch_key, "dispatch") != 0) {
+		out << ",\"" << dispatch_key << "\":" << JsonString(dispatch_val);
+	}
+	out << ",\"aot_gate_class\":" << JsonString(ToString(pp.aot_gate_class));
+	out << ",\"data_feature_trust\":" << JsonString(ToString(pp.data_feature_trust));
+	out << ",\"owner_component\":" << JsonString(OwnerTag(pp.owner_component));
+	if (!pp.selected_variant.empty()) {
+		out << ",\"selected_variant\":" << JsonString(pp.selected_variant);
+	}
+	out << ",\"children\":[";
+	for (size_t i = 0u; i < node.children.size(); ++i) {
+		if (i > 0u) {
+			out << ",";
+		}
+		if (node.children[i]) {
+			AppendExecNodeJson(out, *node.children[i], depth + 1);
+		} else {
+			out << "null";
+		}
+	}
+	out << "]}";
+}
+
 void AppendOperator(JsonWriter &out, const LogicalOperator &op) {
 	out << "{";
 	out << "\"op\":" << JsonString(TenzzaOperatorName(op.type));
@@ -514,6 +612,10 @@ void AppendOperator(JsonWriter &out, const LogicalOperator &op) {
 		break;
 	}
 
+	out << ",\"aot_gate_class\":" << JsonString(ToString(AotGateClass::None));
+	out << ",\"data_feature_trust\":" << JsonString(ToString(DataFeatureTrust::UnverifiedEstimate));
+	out << ",\"owner_component\":" << JsonString(OwnerTag(OwnerComponent::PlanAdmit));
+	out << ",\"dispatch\":" << JsonString(DefaultLogicalDispatchName(op.type));
 	out << ",\"children\":[";
 	for (idx_t i = 0; i < op.children.size(); i++) {
 		if (i > 0) {
@@ -539,6 +641,14 @@ string PlanJsonSerializer::CreatePlanJson(const LogicalOperator &root) {
 	output.reserve(1024);
 	JsonWriter writer(output);
 	AppendOperator(writer, root);
+	return output;
+}
+
+std::string SerializeExecNodePlanJson(const ExecNode &root) {
+	std::string output;
+	output.reserve(1024u);
+	JsonWriter writer(output);
+	AppendExecNodeJson(writer, root, 0);
 	return output;
 }
 

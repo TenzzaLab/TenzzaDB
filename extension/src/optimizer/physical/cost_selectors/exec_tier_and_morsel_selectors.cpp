@@ -424,6 +424,109 @@ bool HasCompressedScanChild(const ExecNode &node) {
     return ck == ExecNodeKind::SEQ_SCAN || ck == ExecNodeKind::DIRECT_STORAGE_SCAN;
 }
 
+bool HasExactStorageDictMetadata(const ExecNode &node) {
+    auto any_exact_dict = [](const std::vector<ColumnStatSummary> &cols) -> bool {
+        for (size_t i = 0u; i < cols.size(); ++i) {
+            if (cols[i].has_exact_storage_dict_bound &&
+                cols[i].ndv_trust == DataFeatureTrust::StorageMetadataExact) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (any_exact_dict(node.est_stats.col_stats)) {
+        return true;
+    }
+    if (!node.children.empty() && node.children[0] &&
+        any_exact_dict(node.children[0]->est_stats.col_stats)) {
+        return true;
+    }
+    return false;
+}
+
+bool HasVerifiedRleInput(const ExecNode &node) {
+    if (node.children.empty() || !node.children[0]) {
+        return false;
+    }
+    const std::vector<ColumnStatSummary> &cols = node.children[0]->est_stats.col_stats;
+    for (size_t i = 0u; i < cols.size(); ++i) {
+        if (cols[i].is_rle_encoded_verified) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasWindowDistinctExpr(const ExecNode &node) {
+    for (size_t i = 0u; i < node.expressions.size(); ++i) {
+        if (node.expressions[i] &&
+            node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_WINDOW &&
+            node.expressions[i]->Cast<BoundWindowExpression>().distinct) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ScanDispatchKind ResolveScanDispatch(const ExecNode &node) {
+    if (node.kind == ExecNodeKind::LIMIT) {
+        return (node.has_limit && node.limit_val >= 0) ? ScanDispatchKind::EarlyStopLimit
+                                                       : ScanDispatchKind::StandardScan;
+    }
+    if (node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
+        return (node.phys_plan.scan_strategy == ScanStrategy::DirectStorageGpuResident)
+                   ? ScanDispatchKind::DirectResidentScan
+                   : ScanDispatchKind::StandardScan;
+    }
+    if (node.kind == ExecNodeKind::SEQ_SCAN) {
+        if ((node.table_filters && !node.table_filters->filters.empty()) ||
+            !node.expressions.empty()) {
+            return ScanDispatchKind::FusedStoreScanFilterProj;
+        }
+        if (node.phys_plan.scan_strategy == ScanStrategy::DuckDbResidentCompressed ||
+            node.phys_plan.scan_strategy == ScanStrategy::TzdbNativeCpuOrGpu) {
+            return ScanDispatchKind::DirectResidentScan;
+        }
+    }
+    return ScanDispatchKind::StandardScan;
+}
+
+SortTopNDispatchKind ResolveSortDispatch(SortStrategy s) {
+    switch (s) {
+    case SortStrategy::TinyAluFusedTopN: return SortTopNDispatchKind::FusedExprSortTopN;
+    case SortStrategy::ChunkedVarcharTopN: return SortTopNDispatchKind::StreamingChunkedTopK;
+    case SortStrategy::TopNHeapOrPartial: return SortTopNDispatchKind::RadixTopK;
+    case SortStrategy::FullRadixOrMergeSort:
+    default: return SortTopNDispatchKind::StandardSort;
+    }
+}
+
+WindowDispatchKind ResolveWindowDispatch(const ExecNode &node) {
+    switch (node.phys_plan.window_strategy) {
+    case WindowStrategy::QualifyTopK: return WindowDispatchKind::QualifyTopK;
+    case WindowStrategy::ScratchPartitioned: return WindowDispatchKind::PartitionedWindow;
+    case WindowStrategy::BoundedRowsFrame:
+        return HasWindowDistinctExpr(node) ? WindowDispatchKind::FramedDistinctWindow
+                                           : WindowDispatchKind::StandardWindow;
+    case WindowStrategy::GeneralPartitioned:
+    default: return WindowDispatchKind::StandardWindow;
+    }
+}
+
+void FinalizeNodeGateAndOwner(ExecNode &node, bool prefer_storage_exact_trust = false) {
+    node.phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+    node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+    if (node.kind != ExecNodeKind::AGGREGATE && node.kind != ExecNodeKind::COMPARISON_JOIN &&
+        node.kind != ExecNodeKind::ANY_JOIN && node.kind != ExecNodeKind::CROSS_PRODUCT &&
+        node.kind != ExecNodeKind::DELIM_JOIN && node.kind != ExecNodeKind::ASOF_JOIN) {
+        DataFeatureTrust t = ResolveDataFeatureTrust(node);
+        if (t == DataFeatureTrust::UnverifiedEstimate && prefer_storage_exact_trust) {
+            t = DataFeatureTrust::StorageMetadataExact;
+        }
+        node.phys_plan.data_feature_trust = t;
+    }
+}
+
 bool HasChainedComputeChild(const ExecNode &node) {
     if (node.children.empty() || !node.children[0]) {
         return false;
@@ -566,11 +669,13 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 node.phys_plan.selected_variant = "sort.v2_topn_gpu";
             }
             node.phys_plan.aqe_fallback.allow_tier1_downgrade = true;
+            node.phys_plan.sort_dispatch = ResolveSortDispatch(node.phys_plan.sort_strategy);
             node.phys_plan.cost_selected = true;
             break;
         }
         case ExecNodeKind::ORDER_BY:
             node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
+            node.phys_plan.sort_dispatch = SortTopNDispatchKind::StandardSort;
             node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
             node.phys_plan.cost_selected = true;
             break;
@@ -579,6 +684,9 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 (t1_has_varchar && est_rows > plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold)
                     ? AggStrategy::ChunkedVarcharGrouped
                     : AggStrategy::HashGroupedGlobal;
+            node.phys_plan.distinct_dispatch =
+                !node.orders.empty() ? DistinctDispatchKind::OrderedDistinctOn
+                                     : DistinctDispatchKind::StandardDistinct;
             node.phys_plan.selected_variant =
                 (forced_variant == "agg.a5_radix_partitioned") ? "agg.a5_radix_partitioned"
                                                                : "agg.a4_global_hash";
@@ -587,6 +695,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
         case ExecNodeKind::FILTER:
         case ExecNodeKind::PROJECTION:
         case ExecNodeKind::EXPRESSION_GET:
+            node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant =
                 (forced_variant == "expr.e4_microtile") ? "expr.e4_microtile"
                                                         : "expr.e3_bytecode_vm";
@@ -605,6 +714,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             } else {
                 node.phys_plan.window_strategy = WindowStrategy::GeneralPartitioned;
             }
+            node.phys_plan.window_dispatch = ResolveWindowDispatch(node);
             node.phys_plan.selected_variant = "window.general_t1";
             node.phys_plan.cost_selected = true;
             break;
@@ -614,19 +724,25 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 (node.bind_data && GetTzdbHandleFromBindData(node.bind_data.get()) != nullptr)
                     ? ScanStrategy::TzdbNativeCpuOrGpu
                     : ScanStrategy::DuckDbChunkUpload;
+            node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant = "scan.filtered";
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::DIRECT_STORAGE_SCAN:
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageCpuDecode;
+            node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant = "scan.filtered";
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::SET_OP:
+            node.phys_plan.setop_dispatch = node.setop_all
+                                                ? SetOpDispatchKind::UnionAllIndexedPreserve
+                                                : SetOpDispatchKind::StandardSetOp;
             node.phys_plan.selected_variant = "setop.native";
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::LIMIT:
+            node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
             node.phys_plan.selected_variant = "limit.slice";
             node.phys_plan.cost_selected = true;
             break;
@@ -648,6 +764,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
         default:
             break;
         }
+        FinalizeNodeGateAndOwner(node);
         return;
     }
 
@@ -690,6 +807,8 @@ void RunSelector4NodeRecursive(ExecNode &node,
         node.phys_plan.distribution_policy = "tier1_general";
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
+        FinalizeNodeGateAndOwner(node);
         return;
     }
 
@@ -758,6 +877,8 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.selected_variant = "sort.radix_topn";
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         }
+        node.phys_plan.sort_dispatch = ResolveSortDispatch(node.phys_plan.sort_strategy);
+        FinalizeNodeGateAndOwner(node);
         return;
     }
 
@@ -765,6 +886,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
         const bool short_ord =
             IsSingleShortVarcharSortKeyEligible(node, est_rows, forced_variant);
         node.phys_plan.sort_strategy = SortStrategy::FullRadixOrMergeSort;
+        node.phys_plan.sort_dispatch = SortTopNDispatchKind::StandardSort;
         node.phys_plan.string_strategy =
             short_ord ? StringStrategy::ShortStrKey128 : StringStrategy::FlatMaterialized;
         node.phys_plan.shape_encoding_policy =
@@ -774,6 +896,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.selected_variant = "sort.v2_multi_key_gpu";
         node.phys_plan.cost_selected = true;
+        FinalizeNodeGateAndOwner(node);
         return;
     }
 
@@ -797,11 +920,13 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.window_strategy = WindowStrategy::GeneralPartitioned;
             node.phys_plan.selected_variant = force_general_t1 ? "window.general_t1" : "window.native";
         }
+        node.phys_plan.window_dispatch = ResolveWindowDispatch(node);
         node.phys_plan.shape_encoding_policy = "scan_filter_proj";
         node.phys_plan.distribution_policy = "tier1_general";
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.cost_selected = true;
+        FinalizeNodeGateAndOwner(node);
         return;
     }
 
@@ -831,17 +956,20 @@ void RunSelector4NodeRecursive(ExecNode &node,
         if (forced_variant == "expr.e3_bytecode_vm" || forced_variant == "expr.e4_microtile") {
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
+            FinalizeNodeGateAndOwner(node);
             return;
         }
         if (forced_variant == "expr.e5_jit") {
             node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
             node.phys_plan.aot_template = AotTemplateId::None;
+            FinalizeNodeGateAndOwner(node);
             return;
         }
 
         const bool dict_lift =
             node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped ||
             node.phys_plan.dict_meta.can_lift_agg_on_codes;
+        const bool exact_storage_dict = HasExactStorageDictMetadata(node);
         if (forced_variant == "str.s2_flat") {
             node.phys_plan.string_strategy = StringStrategy::FlatMaterialized;
         } else if (dict_lift || node.phys_plan.dict_meta.dict_output_mask != 0ULL) {
@@ -864,7 +992,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
                    shape.all_fixed_width && !shape.has_nested_or_complex) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::LinearSumLift;
-        } else if (dict_lift) {
+        } else if (dict_lift && exact_storage_dict) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::DictDomainLift;
         } else if (!node.has_grouping_sets && !node.has_extended_aggs &&
@@ -899,6 +1027,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
         if (node.phys_plan.distribution_policy.empty()) {
             node.phys_plan.distribution_policy = "tier1_general";
         }
+        FinalizeNodeGateAndOwner(node);
         return;
     }
 
@@ -940,24 +1069,28 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 node.phys_plan.selected_variant = "expr.tiny_alu";
                 node.phys_plan.shape_encoding_policy = "tiny_alu";
             }
+            FinalizeNodeGateAndOwner(node);
             return;
         }
         if (forced_variant == "expr.e5_jit") {
             node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "expr.e5_jit";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
         if (forced_variant == "expr.e4_microtile") {
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "expr.e4_microtile";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
         if (forced_variant == "expr.e3_bytecode_vm") {
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "expr.e3_bytecode_vm";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
 
@@ -967,6 +1100,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.aot_template = AotTemplateId::CondAffineSum;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
             node.phys_plan.shape_encoding_policy = "tiny_alu";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
         if (shape.has_decimal_mul_affine && !shape.has_nested_or_complex) {
@@ -974,6 +1108,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.aot_template = AotTemplateId::DecimalDiscountRevenue;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
             node.phys_plan.shape_encoding_policy = "tiny_alu";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
         if (shape.has_extract_year && !shape.has_nested_or_complex) {
@@ -981,6 +1116,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.aot_template = AotTemplateId::ExtractYear;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
             node.phys_plan.shape_encoding_policy = "tiny_alu";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
         if (shape.has_date_trunc_min && !shape.has_nested_or_complex) {
@@ -988,13 +1124,16 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.aot_template = AotTemplateId::DateTruncMin;
             node.phys_plan.selected_variant = "expr.e2_tilelang_aot";
             node.phys_plan.shape_encoding_policy = "tiny_alu";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
-        if (shape.has_varchar && node.phys_plan.dict_meta.can_lift_filter_on_codes) {
+        if (shape.has_varchar && node.phys_plan.dict_meta.can_lift_filter_on_codes &&
+            HasExactStorageDictMetadata(node)) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::DictDomainLift;
             node.phys_plan.selected_variant = "expr.e1_lift";
             node.phys_plan.shape_encoding_policy = "local_dict";
+            FinalizeNodeGateAndOwner(node, true);
             return;
         }
         const uint64_t eval_rows =
@@ -1002,13 +1141,15 @@ void RunSelector4NodeRecursive(ExecNode &node,
                 ? NodeEstRows(*node.children[0])
                 : est_rows;
 
-        if (HasCompressedScanChild(node) && shape.distinct_col_refs == 1u &&
-            shape.compute_ops == 1u && shape.all_fixed_width && !shape.has_nested_or_complex &&
+        if (HasCompressedScanChild(node) && HasVerifiedRleInput(node) &&
+            shape.distinct_col_refs == 1u && shape.compute_ops == 1u &&
+            shape.all_fixed_width && !shape.has_nested_or_complex &&
             node.kind == ExecNodeKind::FILTER && eval_rows >= kE4MicrotileMinRows) {
             node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
             node.phys_plan.aot_template = AotTemplateId::RleEvalLift;
             node.phys_plan.selected_variant = "expr.e1_lift";
             node.phys_plan.shape_encoding_policy = "fixed_comp";
+            FinalizeNodeGateAndOwner(node, true);
             return;
         }
 
@@ -1026,6 +1167,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "expr.e5_jit";
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
 
@@ -1035,6 +1177,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.aot_template = AotTemplateId::TinyAlu;
             node.phys_plan.selected_variant = "expr.tiny_alu";
             node.phys_plan.shape_encoding_policy = "tiny_alu";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
 
@@ -1044,12 +1187,14 @@ void RunSelector4NodeRecursive(ExecNode &node,
             node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
             node.phys_plan.aot_template = AotTemplateId::None;
             node.phys_plan.selected_variant = "expr.e4_microtile";
+            FinalizeNodeGateAndOwner(node);
             return;
         }
 
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.selected_variant = "expr.e3_bytecode_vm";
+        FinalizeNodeGateAndOwner(node);
         return;
     }
 
@@ -1067,6 +1212,9 @@ void RunSelector4NodeRecursive(ExecNode &node,
             (dist_has_varchar && est_rows > plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold)
                 ? AggStrategy::ChunkedVarcharGrouped
                 : AggStrategy::HashGroupedGlobal;
+        node.phys_plan.distinct_dispatch =
+            !node.orders.empty() ? DistinctDispatchKind::OrderedDistinctOn
+                                 : DistinctDispatchKind::StandardDistinct;
         node.phys_plan.string_strategy =
             dist_has_varchar ? StringStrategy::CompressedNative : StringStrategy::FlatMaterialized;
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
@@ -1081,11 +1229,15 @@ void RunSelector4NodeRecursive(ExecNode &node,
     } else if (node.kind == ExecNodeKind::SET_OP) {
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.setop_dispatch = node.setop_all
+                                            ? SetOpDispatchKind::UnionAllIndexedPreserve
+                                            : SetOpDispatchKind::ZeroUnpackVNativeSetOp;
         node.phys_plan.selected_variant = "setop.native";
         node.phys_plan.cost_selected = true;
     } else if (node.kind == ExecNodeKind::LIMIT) {
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
+        node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
         if (forced_variant == "agg.a8_unordered_limit") {
             node.phys_plan.selected_variant = "agg.a8_unordered_limit";
         } else if (forced_variant == "limit.slice") {
@@ -1113,6 +1265,7 @@ void RunSelector4NodeRecursive(ExecNode &node,
         node.phys_plan.selected_variant = "delim.get_scan";
         node.phys_plan.cost_selected = true;
     }
+    FinalizeNodeGateAndOwner(node);
 }
 
 struct VramScanAccum {
@@ -1368,6 +1521,10 @@ void StampMorselDecisionRecursive(ExecNode &node,
     node.phys_plan.initial_morsel_rows =
         use_morsel_streaming ? initial_morsel_rows : NodeEstRows(node);
     node.phys_plan.use_morsel_streaming = use_morsel_streaming;
+    if (node.kind == ExecNodeKind::AGGREGATE && use_morsel_streaming &&
+        node.phys_plan.agg_dispatch == AggDispatchKind::StandardAgg) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::MorselAgg;
+    }
     if (any_breaker_skipped && depth == 0) {
         node.phys_plan.skip_gpu_over_vram = true;
     }

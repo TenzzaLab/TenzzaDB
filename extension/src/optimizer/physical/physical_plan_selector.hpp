@@ -116,6 +116,31 @@ public:
 };
 
 // ============================================================================
+// Law 3 Conservative AOT Gate & DataFeatureTrust Centralization
+// ============================================================================
+
+// Returns true iff `plan` uses a Class-B (DataFeatureDependent) operator strategy
+// or fixed-capacity variant (`agg.a1_smem_direct`, `agg.a2_smem_spill`, `agg.a7_bloom_topk`,
+// `HashJoinZeroMatStar`, or static `HashJoinSipPushdown`).
+bool IsDataFeatureDependentPlan(const PhysicalNodePlan &plan);
+
+// Centralized Law 3 classification for any PhysicalNodePlan:
+// Class-B strategies/variants -> DataFeatureDependent; else ClassifyAotTemplateGateClass().
+AotGateClass ClassifyAotGateClass(const PhysicalNodePlan &plan);
+
+// Resolves mathematical/metadata trust and optional proven upper bound for a single expression
+// (`HardDomainBound` for BOOL/TINYINT/UTINYINT, literal CASE, small bounded EXTRACT, constants;
+// `StorageMetadataExact` for exact `.tzdb` dict/range metadata; `BuildSideMeasured` for runtime
+// AQE actuals; otherwise `UnverifiedEstimate`).
+DataFeatureTrust ResolveExprDataFeatureTrust(const Expression &expr,
+                                             const ExecNode *child,
+                                             uint64_t *proven_bound_out = nullptr);
+
+// Resolves node-level DataFeatureTrust and optional proven cardinality/NDV upper bound.
+DataFeatureTrust ResolveDataFeatureTrust(const ExecNode &node,
+                                         uint64_t *proven_bound_out = nullptr);
+
+// ============================================================================
 // White-box enum label helpers (strict -std=c++11)
 // ============================================================================
 
