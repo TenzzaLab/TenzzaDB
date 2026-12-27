@@ -546,6 +546,8 @@ bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vec
         const bool discrete = CanonicalFuncName(agg_expr) != "quantile_cont";
         const auto &child = ListType::GetChildType(agg_expr.return_type);
         const bool narrow = !discrete && child.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(child) <= 18u;
+        const bool date = !discrete && child.id() == LogicalTypeId::TIMESTAMP && !agg_expr.children.empty() &&
+                          agg_expr.children[0] && agg_expr.children[0]->return_type.id() == LogicalTypeId::DATE;
         for (size_t i = 0u; i < raw_quantiles.size(); ++i) {
             if (raw_quantiles[i].IsNull()) { quantiles_out.push_back(std::numeric_limits<double>::quiet_NaN()); continue; }
             const double q = raw_quantiles[i].DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
@@ -556,6 +558,7 @@ bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vec
                 rank.quantile_desc = desc ? 1u : 0u;
                 if (discrete) LowerDiscreteQuantileRank(raw_quantiles[i], rank);
                 else if (narrow) ::tenzza::common::quantile::BindNarrowDecimal(rank);
+                else if (date) ::tenzza::common::quantile::BindDate(rank);
             }
             quantiles_out.push_back(q);
         }
@@ -1012,7 +1015,7 @@ bool PrepareNonDoubleMultiQuantileContPlan(const BoundAggregateExpression &ba,
     if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) return false;
     const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
     const LogicalTypeId vid = ba.children[0]->return_type.id();
-    needs_ts_cast_out = (vid == LogicalTypeId::DATE || vid == LogicalTypeId::TIMESTAMP_SEC ||
+    needs_ts_cast_out = (vid == LogicalTypeId::TIMESTAMP_SEC ||
                          vid == LogicalTypeId::TIMESTAMP_MS || vid == LogicalTypeId::TIMESTAMP_NS) &&
                         child_ret.id() == LogicalTypeId::TIMESTAMP;
     if (!TryMapLogicalTypeToBridgeDType(child_ret, kernel_dt_out))

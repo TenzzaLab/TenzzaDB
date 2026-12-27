@@ -374,22 +374,35 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
     UngroupedQuantileWriteBatch wbatch{};
     wbatch.count = q_count;
     wbatch.src_dtype = ad.val_col.dtype;
+    bool check_date = false;
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         TenzzaColumnView &dst = destinations[orig];
+        check_date |= tenzza::common::quantile::IsDate(ext_specs[orig]);
         wbatch.items[qi] = UngroupedQuantileWriteItem{
             dst.d_data,
             dst.d_valid_bits,
             dst.dtype,
             (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? uint8_t{1u} : uint8_t{0u},
-            tenzza::common::quantile::IsNarrowDecimal(ext_specs[orig]),
+            ext_specs[orig],
             targets[q_lo_t[qi]].resolved_key,
             targets[q_hi_t[qi]].resolved_key,
             q_frac[qi]};
     }
-    ExtWriteUngroupedQuantilesKernel<<<1u, 32u, 0, stream>>>(wbatch);
-    if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    // The pass-zero histogram is dead once all target ranks are known.
+    auto *status = d_pass0.As<uint32_t>();
+    if (check_date && HipFail(hipMemsetAsync(status, 0, sizeof(uint32_t), stream)))
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    ExtWriteUngroupedQuantilesKernel<<<1u, 32u, 0, stream>>>(wbatch, status);
+    if (HipFail(hipGetLastError()) ||
+        (check_date && HipFail(hipMemcpyAsync(h_meta, status, sizeof(uint32_t), hipMemcpyDeviceToHost, stream))) ||
+        !SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     sync_guard.Disarm();
+    if (check_date) {
+        uint32_t flag = 0u;
+        std::memcpy(&flag, h_meta, sizeof(flag));
+        if (flag & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
+    }
 
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
@@ -505,7 +518,7 @@ __global__ void ExtFinalizeQuantilePackedKernel(const PackedT *d_sorted,
                 const uint64_t k_lo = static_cast<uint64_t>(d_sorted[start + lo_i]) & kValMask;
                 const uint64_t k_hi = static_cast<uint64_t>(d_sorted[start + hi_i]) & kValMask;
                 WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac,
-                                    tenzza::common::quantile::IsNarrowDecimal(spec));
+                                    spec, d_any_null);
                 vf = 1u;
             }
         }
@@ -655,6 +668,7 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         destinations[orig].row_count = out_groups;
+        if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
         destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
         finished[orig] = true;
     }
@@ -938,6 +952,7 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         destinations[orig].row_count = out_groups;
+        if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
         destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
         finished[orig] = true;
     }

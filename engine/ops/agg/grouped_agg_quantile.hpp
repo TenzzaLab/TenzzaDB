@@ -6,6 +6,7 @@
 // 100% AMD ROCm HIP + NVIDIA CUDA portable (pure __syncthreads(), wave32/wave64 safe).
 #pragma once
 
+#include "common/semantics/quantile_date.hpp"
 #include "common/semantics/quantile_wide.hpp"
 
 #include "ops/agg/grouped_agg_internal.hpp"
@@ -197,30 +198,35 @@ __device__ __forceinline__ bool InterpolateInt64QuantileContDev(
     if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
         const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
         const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
-        const volatile double t0 = static_cast<double>(v_lo) * (1.0 - frac);
-        const volatile double t1 = static_cast<double>(v_hi) * frac;
-        const double interp = t0 + t1;
-        const int64_t res = (interp >= -9223372036854775808.0 && interp < 9223372036854775808.0)
-                                ? static_cast<int64_t>(llround(interp))
-                                : INT64_MIN;
+        const int64_t res = tenzza::common::quantile::InterpolateTimestamp(v_lo, v_hi, frac);
         WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
         return true;
     }
     if (src_dtype == TENZZA_DTYPE_U64 && dst_dtype == TENZZA_DTYPE_U64) {
-        const uint64_t res =
-            (k_hi >= k_lo)
-                ? (k_lo + static_cast<uint64_t>(llround(static_cast<double>(k_hi - k_lo) * frac)))
-                : (k_lo - static_cast<uint64_t>(llround(static_cast<double>(k_lo - k_hi) * frac)));
+        const uint64_t res = tenzza::common::quantile::InterpolateDistance(k_lo, k_hi, frac);
         static_cast<uint64_t *>(dst)[idx] = res;
         return true;
     }
     return false;
 }
 
+// PackBlockValidBits atomically ORs bit zero for NULLs. A failed endpoint
+// conversion uses a separate bit in the same per-result status word.
+constexpr uint32_t kInvalidDateEndpoint = 2u;
+
 __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_t idx,
                                            int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
-                                           double frac, bool narrow_decimal) {
-    if (narrow_decimal) {
+                                           double frac, const TenzzaAggExtSpec &spec, uint32_t *status) {
+    if (tenzza::common::quantile::IsDate(spec)) {
+        const int32_t lo = static_cast<int32_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
+        const int32_t hi = static_cast<int32_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
+        int64_t micros = 0;
+        if (!tenzza::common::quantile::InterpolateDate(lo, hi, frac, micros))
+            atomicOr(status, kInvalidDateEndpoint);
+        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(micros));
+        return;
+    }
+    if (tenzza::common::quantile::IsNarrowDecimal(spec)) {
         const int64_t lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
         const int64_t hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
         const int64_t v = tenzza::common::quantile::InterpolateDecimal(lo, hi, frac);
@@ -262,7 +268,9 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
     }
     const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
     const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-    const double interp = d_lo + frac * (d_hi - d_lo);
+    const volatile double diff = d_hi - d_lo;
+    const volatile double prod = frac * diff;
+    const double interp = d_lo + prod;
     if (IsUnsignedIntDType(dst_dtype)) {
         const uint64_t ures = (interp <= 0.0) ? 0ULL : static_cast<uint64_t>(llround(interp));
         WriteRawBitsIntDst(dst, dst_dtype, idx, ures);
@@ -643,7 +651,7 @@ struct UngroupedQuantileWriteItem {
     uint64_t *dst_valid;
     int32_t dst_dtype;
     uint8_t is_cont;
-    bool narrow_decimal;
+    TenzzaAggExtSpec spec;
     uint64_t k_lo;
     uint64_t k_hi;
     double frac;
@@ -655,13 +663,13 @@ struct UngroupedQuantileWriteBatch {
     UngroupedQuantileWriteItem items[TENZZA_AGG_MAX_AGGS];
 };
 
-__global__ void ExtWriteUngroupedQuantilesKernel(UngroupedQuantileWriteBatch batch) {
+__global__ void ExtWriteUngroupedQuantilesKernel(UngroupedQuantileWriteBatch batch, uint32_t *status) {
     const uint32_t i = threadIdx.x;
     if (i >= batch.count) return;
     const auto &it = batch.items[i];
     if (it.is_cont != 0u) {
         WriteQuantileCont64(it.dst_data, it.dst_dtype, 0ULL, batch.src_dtype, it.k_lo, it.k_hi,
-                            it.frac, it.narrow_decimal);
+                            it.frac, it.spec, status);
     } else {
         WriteDecodedValueConverted(it.dst_data, it.dst_dtype, 0ULL, batch.src_dtype, it.k_lo);
     }
@@ -1004,7 +1012,7 @@ __global__ void ExtFinalizeQuantileGroupedKernel(const KeyT *d_sorted_keys,
                     WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype,
                                         static_cast<uint64_t>(d_sorted_keys[start + lo_i]),
                                         static_cast<uint64_t>(d_sorted_keys[start + hi_i]), frac,
-                                        tenzza::common::quantile::IsNarrowDecimal(spec));
+                                        spec, d_any_null);
                     vf = 1u;
                 }
             }

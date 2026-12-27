@@ -1005,11 +1005,12 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         }
         const LogicalTypeId q_in_id = agg_expr.children[0]->return_type.id();
         const bool allow_order_preserving_q_key =
-            (lname != "quantile_cont") &&
-            (q_in_id == LogicalTypeId::INTERVAL || q_in_id == LogicalTypeId::TIME_TZ ||
-             ((lname == "quantile_disc" || lname == "quantile") &&
-              q_in_id == LogicalTypeId::UHUGEINT) ||
-             q_in_id == LogicalTypeId::UUID || q_in_id == LogicalTypeId::BLOB);
+            q_in_id == LogicalTypeId::TIME_TZ ||
+            ((lname != "quantile_cont") &&
+             (q_in_id == LogicalTypeId::INTERVAL ||
+              ((lname == "quantile_disc" || lname == "quantile") &&
+               q_in_id == LogicalTypeId::UHUGEINT) ||
+              q_in_id == LogicalTypeId::UUID || q_in_id == LogicalTypeId::BLOB));
         if (ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding() &&
             !allow_order_preserving_q_key) {
             out_item.fail_reason = "quantile requires a supported native value domain";
@@ -1031,7 +1032,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                     (child_ret == in_t &&
                      (in_t.id() == LogicalTypeId::DECIMAL || in_t.id() == LogicalTypeId::FLOAT ||
                       in_t.id() == LogicalTypeId::DATE || in_t.id() == LogicalTypeId::TIME ||
-                      in_t.id() == LogicalTypeId::TIMESTAMP ||
+                      in_t.id() == LogicalTypeId::TIMESTAMP || in_t.id() == LogicalTypeId::TIME_TZ ||
                       in_t.id() == LogicalTypeId::TIMESTAMP_TZ || is_sub_ts ||
                       in_t.id() == LogicalTypeId::HUGEINT)) ||
                     ((in_t.id() == LogicalTypeId::DATE || is_sub_ts) &&
@@ -1098,6 +1099,9 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         if (out_item.agg_op == TENZZA_AGG_OP_QUANTILE_CONT &&
             agg_expr.return_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(agg_expr.return_type) <= 18u)
             ::tenzza::common::quantile::BindNarrowDecimal(out_item.ext_spec);
+        if (out_item.agg_op == TENZZA_AGG_OP_QUANTILE_CONT && q_in_id == LogicalTypeId::DATE &&
+            agg_expr.return_type.id() == LogicalTypeId::TIMESTAMP)
+            ::tenzza::common::quantile::BindDate(out_item.ext_spec);
         out_item.supported = true;
         return true;
     }
@@ -1252,7 +1256,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
               rid == LogicalTypeId::DECIMAL));
         const bool ok_temp =
             ((iid == LogicalTypeId::DATE || iid == LogicalTypeId::TIMESTAMP ||
-              iid == LogicalTypeId::TIMESTAMP_TZ || iid == LogicalTypeId::TIME) &&
+              iid == LogicalTypeId::TIMESTAMP_TZ || iid == LogicalTypeId::TIME || iid == LogicalTypeId::TIME_TZ) &&
              rid == LogicalTypeId::INTERVAL);
         if (!ok_num && !ok_temp) {
             out_item.fail_reason = "MAD unsupported for " + it.ToString() + " -> " +

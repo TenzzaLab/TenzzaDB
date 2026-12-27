@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// The decimal and date quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Header-only fluent GPU micro-op builders, dense-GID batched aggregate runner,
 // compaction/sort/RLE/TZDB helpers shared across executor TUs.
 // Strict -std=c++11; zero optimizer/ includes; all helpers inline in gpu_micro.
 #pragma once
 
+#include "../../../engine/common/semantics/quantile_rank.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/m6_longtail_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
@@ -263,6 +264,10 @@ struct BatchedDenseGidAgg {
             if (rc == TENZZA_ERR_CANCELLED) throw InterruptException();
             if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL && res.out_num_groups > cap) { cap = res.out_num_groups; continue; }
             if (rc == TENZZA_AGG_ERR_OVERFLOW) throw OutOfRangeException("GPU extended aggregate out of range");
+            if (rc == TENZZA_AGG_ERR_INVALID_ARG && !es.empty() &&
+                std::all_of(es.begin(), es.end(), [](const TenzzaAggExtSpec &spec) {
+                    return ::tenzza::common::quantile::IsDate(spec);
+                })) throw InvalidInputException("[OWNER:ENGINE_KERNEL] DATE quantile endpoint exceeds TIMESTAMP range");
             if (rc != TENZZA_AGG_OK) throw NotImplementedException("GPU extended agg batch failed (status=" + std::to_string(rc) + ")");
             if (tag) st.RecordVariant(tag, "grouped_agg_ext");
             st.RecordKernelLaunch(1ULL);

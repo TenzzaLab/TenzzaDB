@@ -5,6 +5,7 @@
 // PRODUCT, ENTROPY, Welford VAR/STDDEV/CORR/COVAR, Kahan FSUM/FAVG, QUANTILE_CONT/DISC,
 // ARG_MIN/MAX[_NULL], SUM/AVG_DISTINCT, AVG_DISCRETE, AVG_TIMETZ, AVG_INTERVAL).
 #include "common/semantics/quantile_wide.hpp"
+#include "common/semantics/quantile_date.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
@@ -1349,8 +1350,16 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 const uint32_t loOff = (frnD <= 0.0) ? 0u : ((frnD >= maxPos) ? (n - 1u) : uint32_t(frnD));
                 const uint32_t hiOff = (crnD <= 0.0) ? 0u : ((crnD >= maxPos) ? (n - 1u) : uint32_t(crnD));
                 const double frac = rn - double(loOff);
-                if (vc.view.dtype == TENZZA_DTYPE_I128 &&
-                    (dst.dtype == TENZZA_DTYPE_I128 || isFloatDType(dst.dtype))) {
+                if (tenzza::common::quantile::IsDate(extSpecs[a])) {
+                    __int128 lo = 0, hi = 0;
+                    int64_t micros = 0;
+                    if (!vc.readI128(vals[loOff], lo) || !vc.readI128(vals[hiOff], hi) ||
+                        !tenzza::common::quantile::InterpolateDate(static_cast<int32_t>(lo),
+                                                                   static_cast<int32_t>(hi), frac, micros))
+                        return TENZZA_AGG_ERR_INVALID_ARG;
+                    writeIntOut(dst.d_data, dst.dtype, g, micros);
+                } else if (vc.view.dtype == TENZZA_DTYPE_I128 &&
+                           (dst.dtype == TENZZA_DTYPE_I128 || isFloatDType(dst.dtype))) {
                     SemI128 lo{}, hi{};
                     if (!vc.readRaw16(vals[loOff], lo.lo, lo.hi) ||
                         !vc.readRaw16(vals[hiOff], hi.lo, hi.hi)) return TENZZA_AGG_ERR_INVALID_ARG;
@@ -1393,6 +1402,14 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                         if (tenzza::common::quantile::IsNarrowDecimal(extSpecs[a])) {
                             const auto v = tenzza::common::quantile::InterpolateDecimal(
                                 static_cast<int64_t>(loV), static_cast<int64_t>(hiV), frac);
+                            writeIntOut(dst.d_data, dst.dtype, g, v);
+                        } else if (vc.view.dtype == TENZZA_DTYPE_I64 && dst.dtype == TENZZA_DTYPE_I64) {
+                            const auto v = tenzza::common::quantile::InterpolateTimestamp(
+                                static_cast<int64_t>(loV), static_cast<int64_t>(hiV), frac);
+                            writeIntOut(dst.d_data, dst.dtype, g, v);
+                        } else if (vc.view.dtype == TENZZA_DTYPE_U64 && dst.dtype == TENZZA_DTYPE_U64) {
+                            const auto v = tenzza::common::quantile::InterpolateDistance(
+                                static_cast<uint64_t>(loV), static_cast<uint64_t>(hiV), frac);
                             writeIntOut(dst.d_data, dst.dtype, g, v);
                         } else {
                             double interp = double(loV) + frac * double(hiV - loV);

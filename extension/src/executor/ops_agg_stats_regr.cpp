@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// The decimal quantile and temporal MAD changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU executors for SKEWNESS / KURTOSIS / KURTOSIS_POP / MAD and all 9 REGR_*
 // regression aggregates, plus shared grouped-by-dense-GID helper bridges.
 // Strict -std=c++11.
@@ -18,6 +18,7 @@
 #include "planner/column_type.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -234,7 +235,15 @@ DeviceColumn RunMadOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     };
 
     if (ret_t.id() == LogicalTypeId::INTERVAL) {
-        if (x_col.logical_type.id() == LogicalTypeId::DATE) x_col = CastColumnOnGpu(state, x_col, LogicalType::TIMESTAMP);
+        // MAD measures each selected date's distance to the median.
+        // DuckDB's aggregate accessor reports an invalid input when a
+        // participating day cannot be represented in microseconds.
+        if (x_col.logical_type.id() == LogicalTypeId::DATE) {
+            try { x_col = CastColumnOnGpu(state, x_col, LogicalType::TIMESTAMP); }
+            catch (const ConversionException &) {
+                throw InvalidInputException("DATE value outside the timestamp range in MAD");
+            }
+        }
         DeviceColumn m1 = run_median(x_col, x_col.logical_type, TENZZA_DTYPE_I64);
         DeviceColumn row_med = BroadcastGroupCol(state, m1, gid_cur, cur_rows, is_ungrouped);
         GpuProg absp;
@@ -248,8 +257,18 @@ DeviceColumn RunMadOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         DeviceColumn zero_iv = MakeConstantColumnOnGpu(Value::INTERVAL(Interval::FromMicro(0LL)), LogicalType::INTERVAL, total_groups, state.device_id);
         GpuProg packp;
         const uint8_t p0 = packp.In(zero_iv), p1 = packp.In(m2);
-        const uint8_t p2 = packp.Cast(p1, TENZZA_DTYPE_I128);
-        DeviceColumn iv_out = packp.Run(state, packp.Bin(TENZZA_EOP_ADD, p0, p2, TENZZA_DTYPE_I128), TENZZA_DTYPE_I128, LogicalType::INTERVAL);
+        // Interval::FromMicro splits whole days from the sub-day remainder.
+        // The packed zero interval already contains both ordering biases.
+        const uint8_t per_day = packp.I64(Interval::MICROS_PER_DAY);
+        const uint8_t days = packp.Bin(TENZZA_EOP_INT_DIV, p1, per_day, TENZZA_DTYPE_I64);
+        const uint8_t micros = packp.Bin(TENZZA_EOP_MOD, p1, per_day, TENZZA_DTYPE_I64);
+        const uint8_t day_unit = packp.Emit(TENZZA_EOP_CONSTANT, 0xFFu, 0u, 0u, 0u, TENZZA_DTYPE_I128,
+                                            0LL, 0u, 0u, 1ULL);
+        const uint8_t high = packp.Bin(TENZZA_EOP_MULTIPLY, packp.Cast(days, TENZZA_DTYPE_I128),
+                                       day_unit, TENZZA_DTYPE_I128);
+        const uint8_t value = packp.Bin(TENZZA_EOP_ADD, high, packp.Cast(micros, TENZZA_DTYPE_I128), TENZZA_DTYPE_I128);
+        DeviceColumn iv_out = packp.Run(state, packp.Bin(TENZZA_EOP_ADD, p0, value, TENZZA_DTYPE_I128),
+                                        TENZZA_DTYPE_I128, LogicalType::INTERVAL);
         iv_out.logical_type = LogicalType::INTERVAL;
         state.RecordVariant("agg.mad_gpu", "grouped_agg_ext");
         return iv_out;

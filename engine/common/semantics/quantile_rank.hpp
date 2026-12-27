@@ -32,6 +32,18 @@ TENZZA_RANK_HD inline double InterpolateFloating(double lo, double hi, double fr
     return left + right;
 }
 
+// Keep DATE comparisons in the native day domain. TIMESTAMP is the
+// result type, and only selected order statistics require conversion.
+template <class Spec>
+inline void BindDate(Spec &s) {
+    s._pad[0] = 3u;
+}
+
+template <class Spec>
+TENZZA_RANK_HD inline bool IsDate(const Spec &s) {
+    return s._pad[0] == 3u;
+}
+
 // A continuous quantile over DECIMAL(1..18,s) and a temporal quantile
 // can both have an I64 physical result. Preserve the bound interpolation
 // rule in the private descriptor rather than inferring it from the width.

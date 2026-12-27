@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// The decimal and date quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Header-only GPU helpers for temporal QUANTILE_DISC / MEDIAN / QUANTILE_CONT
 // (normalized INTERVAL rank ordering preserving original calendar components,
-// DATE / TIMESTAMP_{S,MS,NS} -> TIMESTAMP widening).
+// TIMESTAMP_{S,MS,NS} -> TIMESTAMP widening).
 // Strict -std=c++11.
 #pragma once
 
@@ -25,7 +25,8 @@ namespace duckdb {
 namespace tenzza {
 
 inline bool IsTemporalTypeCastToTsForQuantileCont(LogicalTypeId tid) {
-    return tid == LogicalTypeId::DATE || tid == LogicalTypeId::TIMESTAMP_SEC ||
+    // DATE order statistics stay in days until the engine selects endpoints.
+    return tid == LogicalTypeId::TIMESTAMP_SEC ||
            tid == LogicalTypeId::TIMESTAMP_MS || tid == LogicalTypeId::TIMESTAMP_NS;
 }
 

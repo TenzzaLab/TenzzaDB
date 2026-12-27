@@ -24,61 +24,6 @@ constexpr uint32_t kGroupedQHistZoomTotalThresh = 4194304u;
 constexpr uint32_t kGroupedQHistMaxCandRows = 8388608u;
 constexpr int32_t kQuantileHistFallback = 1;
 
-// DuckDB 1.3.0 FMA-free continuous quantile linear interpolation (volatile intermediates,
-// zero __dmul_rn, 100% NVIDIA CUDA & AMD ROCm HIP portable).
-__device__ __forceinline__ void WriteQuantileCont64NoFma(
-    void *dst, int32_t dst_dtype, uint64_t idx, int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
-    double frac, bool narrow_decimal) {
-    if (narrow_decimal) {
-        WriteQuantileCont64(dst, dst_dtype, idx, src_dtype, k_lo, k_hi, frac, true);
-        return;
-    }
-    if (frac <= 0.0) {
-        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
-        return;
-    }
-    if (frac >= 1.0) {
-        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_hi);
-        return;
-    }
-    if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
-        const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
-        const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-        // Interpolate in the bound result type even for integer inputs.
-        const double res = tenzza::common::quantile::InterpolateFloating(
-            d_lo, d_hi, frac, dst_dtype == TENZZA_DTYPE_F32);
-        WriteF64Dst(dst, dst_dtype, idx, res);
-        return;
-    }
-    if (InterpolateInt64QuantileContDev(src_dtype, dst_dtype, k_lo, k_hi, frac, dst, idx)) {
-        return;
-    }
-    if (dst_dtype == TENZZA_DTYPE_I128) {
-        const auto s_lo = DecodeOrderKey64AsI128(src_dtype, k_lo);
-        const auto s_hi = DecodeOrderKey64AsI128(src_dtype, k_hi);
-        tenzza::common::semantics::SignedI128 res{};
-        // Endpoints decoded from at most 64 bits cannot exceed the I128 range.
-        (void)tenzza::common::quantile::InterpolateWideDecimal(s_lo, s_hi, frac, res);
-        static_cast<TenzzaI128 *>(dst)[idx] = TenzzaI128{res.lo, res.hi};
-        return;
-    }
-    if (k_lo == k_hi) {
-        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
-        return;
-    }
-    const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
-    const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-    const volatile double diff = d_hi - d_lo;
-    const volatile double prod = frac * diff;
-    const double interp = d_lo + prod;
-    if (IsUnsignedIntDType(dst_dtype)) {
-        const uint64_t ures = (interp <= 0.0) ? 0ULL : static_cast<uint64_t>(llround(interp));
-        WriteRawBitsIntDst(dst, dst_dtype, idx, ures);
-    } else {
-        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(llround(interp)));
-    }
-}
-
 struct GroupedQHistZoomDesc {
     uint64_t prefix_mask;
     uint64_t prefix_val;
@@ -110,7 +55,7 @@ struct GroupedQHistDstDesc {
     void *data;
     uint64_t *valid;
     int32_t dtype;
-    bool narrow_decimal;
+    TenzzaAggExtSpec spec;
 };
 
 template <bool kUseSmem>
@@ -399,7 +344,7 @@ __global__ void ExtQuantileGroupedHistFinalizeKernel(const KeyT *d_sorted_keys,
                 const uint64_t k_hi = it.hi_direct
                                           ? it.hi_key
                                           : static_cast<uint64_t>(d_sorted_keys[it.hi_cand_idx]);
-                WriteQuantileCont64NoFma(dst.data, dst.dtype, tid, src_dtype, k_lo, k_hi, it.frac, dst.narrow_decimal);
+                WriteQuantileCont64(dst.data, dst.dtype, tid, src_dtype, k_lo, k_hi, it.frac, dst.spec, d_any_null);
             }
             vf = 1u;
         }
@@ -527,8 +472,8 @@ __global__ void ExtFinalizeQuantilePackedDeltaKernel(
                     min_base + (static_cast<uint64_t>(d_sorted[start + lo_i]) & val_mask);
                 const uint64_t k_hi =
                     min_base + (static_cast<uint64_t>(d_sorted[start + hi_i]) & val_mask);
-                WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac,
-                                         tenzza::common::quantile::IsNarrowDecimal(spec));
+                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac,
+                                         spec, d_any_null);
                 vf = 1u;
             }
         }
@@ -676,6 +621,7 @@ inline int32_t TryRunCompactPackedQuantileSort(
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         destinations[orig].row_count = out_groups;
+        if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
         destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
         finished[orig] = true;
     }
@@ -1304,8 +1250,7 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         TenzzaColumnView &dst = destinations[orig];
-        GroupedQHistDstDesc dd{dst.d_data, dst.d_valid_bits, dst.dtype,
-                               tenzza::common::quantile::IsNarrowDecimal(ext_specs[orig])};
+        GroupedQHistDstDesc dd{dst.d_data, dst.d_valid_bits, dst.dtype, ext_specs[orig]};
         ExtQuantileGroupedHistFinalizeKernel<KeyT><<<1u, kBlockThreads, 0, stream>>>(
             d_sorted_keys.As<KeyT>(), d_items.As<GroupedQHistFinalItem>() + static_cast<size_t>(qi) * ng,
             ng, ad.val_col.dtype, dd, d_any_nulls.As<uint32_t>() + qi);
@@ -1324,6 +1269,7 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         destinations[orig].row_count = out_groups;
+        if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
         destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
         finished[orig] = true;
     }
@@ -1503,9 +1449,9 @@ __global__ void ExtFinalizeQuantileSorted64Kernel(const uint64_t *d_sorted_keys,
                 uint32_t hi_i = 0u;
                 double frac = 0.0;
                 ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
-                WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype,
+                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype,
                                          d_sorted_keys[start + lo_i], d_sorted_keys[start + hi_i],
-                                         frac, tenzza::common::quantile::IsNarrowDecimal(spec));
+                                         frac, spec, d_any_null);
                 vf = 1u;
             }
         }
@@ -1660,6 +1606,7 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
         for (uint32_t qi = 0u; qi < q_count; ++qi) {
             const uint32_t orig = q_indices[qi];
             destinations[orig].row_count = out_groups;
+            if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
             destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
             finished[orig] = true;
         }
@@ -1739,6 +1686,7 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
                     for (uint32_t qi = 0u; qi < q_count; ++qi) {
                         const uint32_t orig = q_indices[qi];
                         destinations[orig].row_count = out_groups;
+                        if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
                         destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
                         finished[orig] = true;
                     }
@@ -1812,6 +1760,7 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
             for (uint32_t qi = 0u; qi < q_count; ++qi) {
                 const uint32_t orig = q_indices[qi];
                 destinations[orig].row_count = out_groups;
+                if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
                 destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
                 finished[orig] = true;
             }
@@ -1900,6 +1849,7 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         destinations[orig].row_count = out_groups;
+        if (h_nulls[qi] & kInvalidDateEndpoint) return TENZZA_AGG_ERR_INVALID_ARG;
         destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
         finished[orig] = true;
     }
