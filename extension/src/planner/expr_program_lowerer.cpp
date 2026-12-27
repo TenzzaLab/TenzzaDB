@@ -971,6 +971,37 @@ bool ExprLoweringBuilder::LowerStringFunction(const BoundFunctionExpression &fn,
     return true;
 }
 
+// DuckDB selects rows for WHEN rather than projecting the condition.
+// Keep three-valued AND/OR opcodes but mask errors in unselected operands
+// using the VM's existing CASE dependency rule. Non-boolean wrappers such
+// as NOT and IS TRUE evaluate their children as ordinary strict values.
+static bool LowerWhenCondition(ExprLoweringBuilder &builder, const Expression &expr, uint8_t &out) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
+        return builder.LowerNodeOrTypedNull(expr, LogicalType::BOOLEAN, out);
+    }
+    const auto &conj = expr.Cast<BoundConjunctionExpression>();
+    const bool is_and = expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+    if (conj.children.empty()) return builder.Fail(TENZZA_EXPR_ERR_UNSUPPORTED, "empty WHEN condition");
+    uint8_t acc = 0;
+    for (size_t i = 0; i < conj.children.size(); ++i) {
+        const auto &child = conj.children[i];
+        uint8_t rhs = 0;
+        if (!child || !LowerWhenCondition(builder, *child, rhs)) return false;
+        if (builder.RegDType(rhs) != TENZZA_DTYPE_BOOL)
+            return builder.Fail(TENZZA_EXPR_ERR_UNSUPPORTED, "non-boolean WHEN operand");
+        if (!i) { acc = rhs; continue; }
+        // AND visits the next child on TRUE, OR on FALSE or NULL. Returning
+        // acc for a skipped child preserves whether the row is selected.
+        if (condition_policy::NeedsActiveRows(*child) &&
+            !builder.EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, TENZZA_DTYPE_BOOL, acc,
+                                             is_and ? rhs : acc, is_and ? acc : rhs), rhs)) return false;
+        if (!builder.EmitInstr(MakeExprInstr(is_and ? TENZZA_EOP_AND : TENZZA_EOP_OR,
+                                            TENZZA_DTYPE_BOOL, acc, rhs), acc)) return false;
+    }
+    out = acc;
+    return true;
+}
+
 bool ExprLoweringBuilder::LowerCase(const BoundCaseExpression &ce, uint8_t &out_reg) {
     TenzzaDType dst_dt = TENZZA_DTYPE_I64;
     uint8_t dec_w = 0, dec_s = 0;
@@ -1028,13 +1059,8 @@ bool ExprLoweringBuilder::LowerCase(const BoundCaseExpression &ce, uint8_t &out_
         if (!chk.when_expr || !chk.then_expr) {
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "malformed CASE branch");
         }
-        // WHEN consumes a selection. Eager VM boolean opcodes cannot hide
-        // failures in skipped operands, even inside a projected CASE.
-        if (chk.when_expr->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
-            condition_policy::NeedsActiveRows(*chk.when_expr))
-            return Fail(TENZZA_EXPR_ERR_UNSUPPORTED, "CASE condition requires selected rows");
         uint8_t cond_r = 0, then_r = 0;
-        if (!LowerNodeOrTypedNull(*chk.when_expr, LogicalType::BOOLEAN, cond_r) ||
+        if (!LowerWhenCondition(*this, *chk.when_expr, cond_r) ||
             !LowerNodeOrTypedNull(*chk.then_expr, ce.return_type, then_r)) {
             return false;
         }

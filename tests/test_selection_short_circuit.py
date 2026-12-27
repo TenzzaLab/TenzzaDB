@@ -26,11 +26,23 @@ _SELECTIONS = [
     "SELECT count(*) FROM operands WHERE b OR x+1>1",
     "SELECT count(*) FROM operands WHERE i%3<>0 AND x+1>1",
     "SELECT count(*) FROM operands WHERE (b OR s::INTEGER>1) AND i>0",
+    # A column RHS prevents constant-bound simplification of the checked sum.
+    "SELECT i, CASE WHEN b OR x+1>i::INT THEN x ELSE 0 END FROM operands ORDER BY i",
+    "SELECT sum(CASE WHEN i%3<>0 AND x+1>i::INT THEN 1 ELSE 0 END) FROM operands",
+    "SELECT sum(CASE WHEN (b OR x+1>i::INT) AND i%2=0 THEN 1 ELSE 0 END) FROM operands",
+    "SELECT i, CASE WHEN b OR x+1>1 THEN x ELSE 0 END FROM operands ORDER BY i",
+    "SELECT i, CASE WHEN i%3<>0 AND x+1>1 THEN x ELSE -1 END FROM operands ORDER BY i",
+    "SELECT i, CASE WHEN (b OR x+1>1) AND i%2=0 THEN x ELSE -1 END FROM operands ORDER BY i",
     "SELECT i, CASE WHEN b OR s::INTEGER>1 THEN 1 ELSE 0 END FROM operands ORDER BY i",
     "SELECT i, CASE WHEN i%7=0 THEN '-' WHEN b OR s::INTEGER>1 THEN 'y' ELSE 'n' END "
     "FROM operands ORDER BY i",
     "SELECT i, b OR try_cast(s AS INTEGER)>1, b AND try_cast(s AS INTEGER)>1 "
     "FROM operands ORDER BY i",
+]
+
+_OVERFLOW = [
+    "SELECT sum(CASE WHEN i%3=1 OR x+1>i::INT THEN 1 ELSE 0 END) FROM operands",
+    "SELECT sum(CASE WHEN (b OR x+1>i::INT) IS TRUE THEN 1 ELSE 0 END) FROM operands",
 ]
 
 _STRICT = [
@@ -56,6 +68,9 @@ def test_selected_and_eager_conjunctions(tmp_path, monkeypatch, disabled):
         for sql in _STRICT:
             with pytest.raises(duckdb.ConversionException):
                 cpu.execute(sql).fetchall()
+        for sql in _OVERFLOW:
+            with pytest.raises(duckdb.OutOfRangeException):
+                cpu.execute(sql).fetchall()
 
     monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
     monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disabled)))
@@ -69,6 +84,9 @@ def test_selected_and_eager_conjunctions(tmp_path, monkeypatch, disabled):
             assert not re.search(r"host_scalar_rows=[1-9]", st["support_message"] or ""), st
         for sql in _STRICT:
             with pytest.raises(duckdb.ConversionException):
+                gpu.execute(sql).fetchall()
+        for sql in _OVERFLOW:
+            with pytest.raises(duckdb.OutOfRangeException):
                 gpu.execute(sql).fetchall()
 
 
