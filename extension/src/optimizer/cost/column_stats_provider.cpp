@@ -914,7 +914,8 @@ bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
         out.distinct_count = DefaultNdvForRows(est_rows);
     }
     // DuckDB HLL / BaseStatistics distinct_count guesses are ALWAYS UnverifiedEstimate
-    // unless the SQL column type itself carries a hard finite mathematical domain.
+    // unless the SQL column type itself carries a hard finite mathematical domain or
+    // the exact integer storage zonemap [min, max] span itself proves NDV <= 32768.
     uint64_t duck_dom = 0ULL;
     if (TryResolveHardDomainTypeBound(bs->GetType(), duck_dom)) {
         out.ndv_trust = DataFeatureTrust::HardDomainBound;
@@ -924,6 +925,37 @@ bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
             out.distinct_count > 0ULL ? out.distinct_count : est_rows, duck_dom);
     } else {
         out.ndv_trust = DataFeatureTrust::UnverifiedEstimate;
+        if (out.has_min_max && !out.is_floating_min_max) {
+            static const uint64_t kExactZonemapNdvCap = 32768ULL;
+            const uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+            uint64_t diff = kMaxU64;
+            bool valid_range = false;
+            if (out.is_unsigned_min_max) {
+                uint64_t lo = 0ULL;
+                uint64_t hi = 0ULL;
+                std::memcpy(&lo, &out.min_i64, sizeof(lo));
+                std::memcpy(&hi, &out.max_i64, sizeof(hi));
+                if (hi >= lo) {
+                    diff = hi - lo;
+                    valid_range = true;
+                }
+            } else if (out.max_i64 >= out.min_i64) {
+                diff = static_cast<uint64_t>(out.max_i64) - static_cast<uint64_t>(out.min_i64);
+                valid_range = true;
+            }
+            if (valid_range) {
+                const uint64_t span = (diff < kMaxU64) ? (diff + 1ULL) : kMaxU64;
+                const uint64_t bound =
+                    (span < kMaxU64 && out.can_have_null) ? (span + 1ULL) : span;
+                if (bound > 0ULL && bound <= kExactZonemapNdvCap) {
+                    out.ndv_trust = DataFeatureTrust::StorageMetadataExact;
+                    out.exact_ndv_upper_bound = bound;
+                    if (out.distinct_count > bound) {
+                        out.distinct_count = bound;
+                    }
+                }
+            }
+        }
     }
     return true;
 }

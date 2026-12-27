@@ -32,6 +32,11 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/in_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -604,6 +609,144 @@ void FinalizeNodeGateAndOwner(ExecNode &node, bool prefer_storage_exact_trust = 
     }
 }
 
+static const uint32_t kSeqScanTinyAluMaxLeafFilters = 8u;
+static const int kMaxTableFilterDepth = 16;
+
+bool CanStampScanExprVariant(const std::string &sv) {
+    return sv.empty() || sv == "scan.compressed_fixed" || sv == "scan.filtered" ||
+           sv == "expr.e3_bytecode_vm" || sv == "expr.e4_microtile" ||
+           sv == "expr.tiny_alu" || sv == "expr.e5_jit";
+}
+
+bool ResolveSeqScanFilterColType(const ExecNode &node, idx_t filter_key, LogicalType &type_out) {
+    if (filter_key < node.column_ids.size()) {
+        const ColumnIndex &cid = node.column_ids[filter_key];
+        if (cid.IsRowIdColumn()) {
+            type_out = LogicalType::BIGINT;
+            return true;
+        }
+        if (!cid.IsVirtualColumn() && !cid.IsEmptyColumn()) {
+            const idx_t phys_col = cid.GetPrimaryIndex();
+            if (phys_col < node.scan_returned_types.size()) {
+                type_out = node.scan_returned_types[phys_col];
+                return true;
+            }
+        }
+    }
+    if (!node.projection_ids.empty()) {
+        for (size_t i = 0u; i < node.projection_ids.size() && i < node.output_types.size(); ++i) {
+            if (node.projection_ids[i] == filter_key) {
+                type_out = node.output_types[i];
+                return true;
+            }
+        }
+    } else if (filter_key < node.output_types.size()) {
+        type_out = node.output_types[filter_key];
+        return true;
+    }
+    return false;
+}
+
+bool InspectTableFilterForTinyAluRec(const TableFilter &tf,
+                                     bool have_col_type,
+                                     const LogicalType &col_type,
+                                     uint32_t &leaf_count,
+                                     int depth) {
+    if (depth > kMaxTableFilterDepth) {
+        return false;
+    }
+    switch (tf.filter_type) {
+    case TableFilterType::CONSTANT_COMPARISON: {
+        const ConstantFilter &cf = tf.Cast<ConstantFilter>();
+        if (!IsFixedWidthScalar64(cf.constant.type())) {
+            return false;
+        }
+        if (have_col_type && !IsFixedWidthScalar64(col_type)) {
+            return false;
+        }
+        ++leaf_count;
+        return leaf_count <= kSeqScanTinyAluMaxLeafFilters;
+    }
+    case TableFilterType::IS_NULL:
+    case TableFilterType::IS_NOT_NULL: {
+        if (!have_col_type || !IsFixedWidthScalar64(col_type)) {
+            return false;
+        }
+        ++leaf_count;
+        return leaf_count <= kSeqScanTinyAluMaxLeafFilters;
+    }
+    case TableFilterType::CONJUNCTION_AND: {
+        const ConjunctionAndFilter &af = tf.Cast<ConjunctionAndFilter>();
+        for (size_t i = 0u; i < af.child_filters.size(); ++i) {
+            if (af.child_filters[i] &&
+                !InspectTableFilterForTinyAluRec(*af.child_filters[i], have_col_type, col_type,
+                                                 leaf_count, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TableFilterType::CONJUNCTION_OR: {
+        const ConjunctionOrFilter &of = tf.Cast<ConjunctionOrFilter>();
+        for (size_t i = 0u; i < of.child_filters.size(); ++i) {
+            if (of.child_filters[i] &&
+                !InspectTableFilterForTinyAluRec(*of.child_filters[i], have_col_type, col_type,
+                                                 leaf_count, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TableFilterType::OPTIONAL_FILTER: {
+        const OptionalFilter &opt = tf.Cast<OptionalFilter>();
+        if (!opt.child_filter) {
+            return true;
+        }
+        return InspectTableFilterForTinyAluRec(*opt.child_filter, have_col_type, col_type,
+                                               leaf_count, depth + 1);
+    }
+    case TableFilterType::IN_FILTER:
+    case TableFilterType::EXPRESSION_FILTER:
+    default:
+        return false;
+    }
+}
+
+bool IsSeqScanTableFiltersTinyAluEligible(const ExecNode &node) {
+    if (!node.table_filters || node.table_filters->filters.empty()) {
+        return false;
+    }
+    uint32_t leaf_count = 0u;
+    for (map<idx_t, unique_ptr<TableFilter>>::const_iterator it =
+             node.table_filters->filters.begin();
+         it != node.table_filters->filters.end(); ++it) {
+        if (!it->second) {
+            continue;
+        }
+        LogicalType col_type(LogicalTypeId::INVALID);
+        const bool have_col_type = ResolveSeqScanFilterColType(node, it->first, col_type);
+        if (!InspectTableFilterForTinyAluRec(*it->second, have_col_type, col_type, leaf_count, 0)) {
+            return false;
+        }
+    }
+    if (leaf_count == 0u || leaf_count > kSeqScanTinyAluMaxLeafFilters) {
+        return false;
+    }
+    if (!node.expressions.empty()) {
+        ExprCostShape expr_shape;
+        for (size_t i = 0u; i < node.expressions.size(); ++i) {
+            if (node.expressions[i]) {
+                InspectExprRecursive(*node.expressions[i], expr_shape, 0);
+            }
+        }
+        if (!expr_shape.IsTinyAluEligible() ||
+            (leaf_count * 3u + expr_shape.est_instrs) > kTinyAluMaxInstrs) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool HasChainedComputeChild(const ExecNode &node) {
     if (node.children.empty() || !node.children[0]) {
         return false;
@@ -802,7 +945,14 @@ void RunSelector4NodeRecursive(ExecNode &node,
                     ? ScanStrategy::TzdbNativeCpuOrGpu
                     : ScanStrategy::DuckDbChunkUpload;
             node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
-            node.phys_plan.selected_variant = "scan.filtered";
+            if (node.table_filters && !node.table_filters->filters.empty() &&
+                (forced_variant == "expr.e4_microtile" ||
+                 forced_variant == "expr.e3_bytecode_vm") &&
+                CanStampScanExprVariant(node.phys_plan.selected_variant)) {
+                node.phys_plan.selected_variant = forced_variant;
+            } else if (CanStampScanExprVariant(node.phys_plan.selected_variant)) {
+                node.phys_plan.selected_variant = "scan.filtered";
+            }
             node.phys_plan.cost_selected = true;
             break;
         case ExecNodeKind::DIRECT_STORAGE_SCAN:
@@ -854,12 +1004,12 @@ void RunSelector4NodeRecursive(ExecNode &node,
     if (node.kind == ExecNodeKind::SEQ_SCAN || node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
         if (node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
             node.phys_plan.scan_strategy = ScanStrategy::DirectStorageGpuResident;
-            node.phys_plan.selected_variant = "scan.compressed_fixed";
         } else if (node.bind_data && GetTzdbHandleFromBindData(node.bind_data.get()) != nullptr) {
             node.phys_plan.scan_strategy = ScanStrategy::TzdbNativeCpuOrGpu;
-            node.phys_plan.selected_variant = "scan.compressed_fixed";
         } else {
             node.phys_plan.scan_strategy = ScanStrategy::DuckDbResidentCompressed;
+        }
+        if (CanStampScanExprVariant(node.phys_plan.selected_variant)) {
             node.phys_plan.selected_variant = "scan.compressed_fixed";
         }
 
@@ -885,6 +1035,61 @@ void RunSelector4NodeRecursive(ExecNode &node,
         node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
         node.phys_plan.aot_template = AotTemplateId::None;
         node.phys_plan.scan_dispatch = ResolveScanDispatch(node);
+
+        if (node.kind == ExecNodeKind::SEQ_SCAN && node.table_filters &&
+            !node.table_filters->filters.empty()) {
+            const bool can_stamp_variant =
+                CanStampScanExprVariant(node.phys_plan.selected_variant);
+            if (forced_variant == "expr.e3_bytecode_vm") {
+                node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+                node.phys_plan.aot_template = AotTemplateId::None;
+                if (can_stamp_variant) {
+                    node.phys_plan.selected_variant = "expr.e3_bytecode_vm";
+                }
+            } else if (forced_variant == "expr.e4_microtile") {
+                node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+                node.phys_plan.aot_template = AotTemplateId::None;
+                if (can_stamp_variant) {
+                    node.phys_plan.selected_variant = "expr.e4_microtile";
+                }
+            } else if (forced_variant == "expr.e5_jit") {
+                node.phys_plan.expr_tier = ExprExecTier::E5WholeStageJit;
+                node.phys_plan.aot_template = AotTemplateId::None;
+                if (can_stamp_variant) {
+                    node.phys_plan.selected_variant = "expr.e5_jit";
+                }
+            } else if (forced_variant == "expr.tiny_alu") {
+                ExprCostShape scan_expr_shape;
+                for (size_t i = 0u; i < node.expressions.size(); ++i) {
+                    if (node.expressions[i]) {
+                        InspectExprRecursive(*node.expressions[i], scan_expr_shape, 0);
+                    }
+                }
+                if (scan_expr_shape.has_scaled_decimal_to_f64) {
+                    node.phys_plan.expr_tier = ExprExecTier::E3BytecodeVM;
+                    node.phys_plan.aot_template = AotTemplateId::None;
+                    if (can_stamp_variant) {
+                        node.phys_plan.selected_variant = "expr.e3_bytecode_vm";
+                    }
+                } else {
+                    node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
+                    node.phys_plan.aot_template = AotTemplateId::TinyAlu;
+                    if (can_stamp_variant) {
+                        node.phys_plan.selected_variant = "expr.tiny_alu";
+                    }
+                    node.phys_plan.shape_encoding_policy = "tiny_alu";
+                }
+            } else if (forced_variant.compare(0u, 5u, "scan.") != 0 &&
+                       IsSeqScanTableFiltersTinyAluEligible(node)) {
+                node.phys_plan.expr_tier = ExprExecTier::AotCompiled;
+                node.phys_plan.aot_template = AotTemplateId::TinyAlu;
+                if (can_stamp_variant) {
+                    node.phys_plan.selected_variant = "expr.tiny_alu";
+                }
+                node.phys_plan.shape_encoding_policy = "tiny_alu";
+            }
+        }
+
         FinalizeNodeGateAndOwner(node);
         return;
     }
