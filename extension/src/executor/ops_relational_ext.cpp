@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and ordered ARG_MIN/MAX changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU executors for POSITIONAL JOIN, LIMIT PERCENT, ASOF JOIN residual predicate,
 // top-k MIN(x, k) / MAX(x, k) / ARG_MIN(v, o, k) / ARG_MAX(v, o, k), ordered ARG_MIN/MAX,
 // descending / NULL-entry multi-point QUANTILE_*, and MODE(INTERVAL).
 // Strict -std=c++11.
 
 #include "executor/ops_relational_ext.hpp"
+#include "../../../engine/common/semantics/ordered_arg_topk.hpp"
 
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -89,15 +90,63 @@ void SortRelColsToPerm(ExecRuntimeState &state, std::vector<DeviceColumn> &scols
 // 4d. Top-K LIST Aggregates: MIN(x, k) / MAX(x, k) / ARG_MIN(v, o, k) / ARG_MAX(v, o, k)
 // ============================================================================
 
+// keys = [optional group id, primary key, explicit ORDER BY expressions].
+// Separate the rank used in comparisons from the order of heap insertion.
+void OrderedArgTopK(ExecRuntimeState &state, std::vector<DeviceColumn> &keys,
+                    const std::vector<uint32_t> &flags, bool ungrouped, int64_t k,
+                    uint64_t n, DeviceBuffer &perm, uint64_t &kept) {
+    if (n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw NotImplementedException("Ordered arg top-k exceeds native row-id capacity");
+    CheckQueryCancelled(state.exec_ctx.client);
+    const uint32_t primary = ungrouped ? 0u : 1u;
+    DeviceTable block; block.row_count = n; block.device_id = state.device_id;
+    TenzzaWindowSpec spec{};
+    spec.func_kind = TENZZA_WIN_DENSE_RANK;
+    spec.frame_kind = TENZZA_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT;
+    spec.num_partition_keys = primary;
+    spec.partition_col_idxs[0] = 0u;
+    spec.num_order_keys = 1u;
+    spec.order_col_idxs[0] = primary;
+    spec.order_flags[0] = flags[primary];
+    for (uint32_t i = 0; i <= primary; ++i) block.columns.push_back(std::move(keys[i]));
+    EnsureTableFlatOnGpu(block, state.device_id);
+    std::vector<TenzzaColumnView> views;
+    DeviceColumn rank = AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, n, 0ULL, false, state.device_id);
+    auto result = rank.MakeMutableView();
+    DispatchWindow(block.BuildTableDesc(views), spec, result, state.device_id);
+    state.RecordKernelLaunch(1ULL);
+    if (result.row_count != n || result.has_nulls) throw InternalException("Invalid primary rank in ordered arg top-k");
+    block.columns[primary] = std::move(rank);
+
+    spec.func_kind = ::tenzza::common::arg_topk::OrderedHeapRank;
+    spec.frame_kind = TENZZA_WIN_FRAME_FULL_PARTITION;
+    spec.value_col_idx = primary;
+    const size_t first = primary + 1u;
+    const CompositeKeyLayout layout(keys.size() - first, TENZZA_WINDOW_MAX_KEYS);
+    auto col_at = [&](size_t i) -> DeviceColumn { return ShareColumn(keys[first + i]); };
+    auto fl_at = [&](size_t i) -> uint32_t { return flags[first + i]; };
+    spec.num_order_keys = static_cast<uint32_t>(layout.Size());
+    for (uint32_t i = 0; i < spec.num_order_keys; ++i) {
+        spec.order_col_idxs[i] = static_cast<uint32_t>(block.columns.size());
+        spec.order_flags[i] = layout.Flags(i, fl_at(layout.Begin(i)));
+        block.columns.push_back(ProjectCompositeKey(state, n, layout, i, col_at, fl_at));
+    }
+    EnsureTableFlatOnGpu(block, state.device_id);
+    perm.Allocate(n * sizeof(uint32_t), state.device_id);
+    CheckQueryCancelled(state.exec_ctx.client);
+    DispatchWindowQualifyTopK(block.BuildTableDesc(views), spec, k, 0u, perm.As<uint32_t>(), &kept, nullptr, state.device_id);
+    state.RecordKernelLaunch(1ULL);
+}
+
 DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                  const DeviceColumn &dense_gid, uint64_t total_groups,
                                  bool is_ungrouped, const BoundAggregateExpression &ba, const std::string &lname) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasAggStringList()) throw NotImplementedException("tenzza_agg_string_list_eval unavailable for top-k LIST agg");
-    bool is_minmax = false, is_max = false, allow_null_val = false; int64_t k_val = 0LL;
-    ParseTopKListAggParams(state.exec_ctx.client, ba, lname, is_minmax, is_max, allow_null_val, k_val);
-
-    if (input.row_count == 0ULL || (!allow_null_val && ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) ||
+    if (!input.row_count) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
+    const auto params = ParseTopKListAggParams(state.exec_ctx.client, ba, lname);
+    const bool is_minmax = params.is_minmax, is_max = params.is_max, allow_null_val = params.allow_null_val;
+    if ((!allow_null_val && ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) ||
         (!is_minmax && ba.children[1]->return_type.id() == LogicalTypeId::SQLNULL))
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
@@ -120,19 +169,22 @@ DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &inp
     else { if (!allow_null_val) CompactByNotNull(state, val_col, cols, cur_rows); CompactByNotNull(state, key_col, cols, cur_rows); }
     if (cur_rows == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
+    const int64_t k_val = params.ValidatedLength();
     std::vector<DeviceColumn> scols; std::vector<uint32_t> sflags;
     if (!is_ungrouped) { scols.push_back(ShareColumn(gid_cur)); sflags.push_back(EncodeSortFlags(false, false)); }
     scols.push_back(PrepareRankValue(state, key_col)); sflags.push_back(EncodeSortFlags(is_max, false));
     for (size_t o = 0u; o < extra_ords.size(); ++o) { scols.push_back(PrepareSortColRel(state, extra_ords[o])); sflags.push_back(extra_flags[o]); }
     DeviceBuffer d_perm; uint64_t sn = 0ULL;
-    SortRelColsToPerm(state, scols, sflags, cur_rows, d_perm, sn);
+    const bool ordered_arg = !is_minmax && !extra_ords.empty();
+    if (ordered_arg) OrderedArgTopK(state, scols, sflags, is_ungrouped, k_val, cur_rows, d_perm, sn);
+    else SortRelColsToPerm(state, scols, sflags, cur_rows, d_perm, sn);
 
     DeviceColumn s_val = GatherColumn(val_col, d_perm.As<int32_t>(), sn, false, state.device_id);
     DeviceColumn s_gid, rank_i32;
     if (is_ungrouped) {
         const uint64_t keep_n = std::min<uint64_t>(sn, static_cast<uint64_t>(k_val));
         rank_i32 = MakeArangeI32(state, keep_n);
-        s_val = GatherColumn(s_val, rank_i32.data.As<int32_t>(), keep_n, false, state.device_id);
+        if (keep_n < sn) s_val = GatherColumn(s_val, rank_i32.data.As<int32_t>(), keep_n, false, state.device_id);
     } else {
         s_gid = GatherColumn(gid_cur, d_perm.As<int32_t>(), sn, false, state.device_id);
         EnsureFlatOnGpu(s_gid, state.device_id); s_gid.has_nulls = false;
@@ -144,10 +196,12 @@ DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &inp
         state.RecordKernelLaunch(1ULL);
         DeviceColumn ar = MakeArangeI32(state, sn);
         rank_i32 = EvalBinaryOp(state, ar, grp_start, TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I32, LogicalType::INTEGER);
-        DeviceColumn keep_mask = EvalConstOrCastOp(state, rank_i32, TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_I32, k_val, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
-        std::vector<DeviceColumn *> kcols{&s_gid, &s_val, &rank_i32}; uint64_t kept = sn;
-        CompactByMask(state, keep_mask, kcols, kept);
-        if (kept == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
+        if (!ordered_arg) {
+            DeviceColumn keep_mask = EvalConstOrCastOp(state, rank_i32, TENZZA_EOP_LESS_THAN, TENZZA_DTYPE_I32, k_val, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN);
+            std::vector<DeviceColumn *> kcols{&s_gid, &s_val, &rank_i32}; uint64_t kept = sn;
+            CompactByMask(state, keep_mask, kcols, kept);
+            if (kept == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
+        }
     }
 
     const LogicalType &child_ret = ListType::GetChildType(ba.return_type);

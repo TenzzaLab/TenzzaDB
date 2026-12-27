@@ -1,5 +1,6 @@
-// Dynamic window dispatch changes are licensed under LicenseRef-MITNAR-1.0.
+// Dynamic window dispatch and ordered ARG_MIN/MAX changes are licensed under LicenseRef-MITNAR-1.0.
 #include "metal_context.hpp"
+#include "../common/semantics/ordered_arg_topk.hpp"
 #include "metal_memory.hpp"
 #include "metal_window_avg.hpp"
 #include "tenzza_primitives_api.h"
@@ -474,10 +475,47 @@ extern "C" int32_t tenzza_window_eval_batch(const Table *table, const Spec *spec
     return tenzza_window_eval_frames(table, specs, nullptr, count, out, device);
 }
 
+static int32_t orderedArgTopK(const Table &table, const Spec &spec, uint32_t k,
+                              uint32_t *ids, uint64_t *count) {
+    const uint32_t n = static_cast<uint32_t>(table.row_count);
+    *count = 0;
+    if (!n) return TENZZA_WIN_OK;
+    Temp order(size_t(n) * sizeof(uint32_t)), heads(n);
+    if (!order.data || !heads.data) return TENZZA_WIN_ERR_DEVICE_ALLOC;
+    int rc = m8::orderGroups(table, nullptr, spec.num_partition_keys, spec.num_order_keys,
+                              spec.partition_col_idxs, spec.order_col_idxs, spec.order_flags,
+                              order.data, heads.data);
+    if (rc) return rc;
+    if (!m8::flush()) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    auto *rows = static_cast<uint32_t *>(order.data);
+    const auto *flags = static_cast<const uint8_t *>(heads.data);
+    const auto *rank = static_cast<const int64_t *>(table.cols[spec.value_col_idx].d_data);
+    uint32_t start = 0;
+    while (start < n) {
+        uint32_t end = start + 1u;
+        while (end < n && !(flags[end] & 2u)) {
+            if (!(end & 255u) && m8::cancelled()) return TENZZA_ERR_CANCELLED;
+            ++end;
+        }
+        const tenzza::common::arg_topk::Heap heap{rows + start, rank};
+        if (m8::cancelled() || !heap.Select(end - start, k, m8::cancelled)) return TENZZA_ERR_CANCELLED;
+        const uint32_t kept = std::min(k, end - start);
+        std::memcpy(ids + *count, rows + start, kept * sizeof(uint32_t));
+        *count += kept;
+        start = end;
+    }
+    return TENZZA_WIN_OK;
+}
+
 extern "C" int32_t tenzza_window_qualify_topk(const Table *table, const Spec *spec, int64_t limit,
                                               uint8_t strict, uint32_t *ids, uint64_t *count,
                                               Column *out, int32_t device) {
     if (!table || !spec || !count || device || (table->row_count && !ids)) return -1;
+    if (spec->func_kind == tenzza::common::arg_topk::OrderedHeapRank) {
+        if (!tenzza::common::arg_topk::Valid(*table, *spec, limit, strict, out))
+            return TENZZA_WIN_ERR_INVALID_ARG;
+        return orderedArgTopK(*table, *spec, static_cast<uint32_t>(limit), ids, count);
+    }
     if (uint32_t(spec->func_kind) > 2 || table->row_count > INT32_MAX ||
         (out && (out->storage_kind || !integer(out->dtype)))) return -2;
     *count = 0;

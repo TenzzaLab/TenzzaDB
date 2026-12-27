@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Ordered ARG_MIN/MAX changes are licensed under LicenseRef-MITNAR-1.0.
 // Native native GPU GPU Extended Window Operations:
 //   - tenzza_window_eval_bounded:
 //       * Full support for all 14 window functions (ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD,
@@ -17,6 +18,9 @@
 
 
 #include "ops/window/window_bounded_internal.hpp"
+#include "common/semantics/ordered_arg_topk.hpp"
+#include "runtime/cancellation.hpp"
+#include "tenzza_version.h"
 
 namespace tenzza::window::ext {
 
@@ -312,6 +316,40 @@ __device__ __forceinline__ uint64_t QualifyRank(int32_t fn, uint64_t s,
     return peers[s] - peers[first] + 1ULL;
 }
 
+// A dense rank equal to the partition length proves all keys distinct.
+// Save the permutation before scattering such partitions in parallel.
+__global__ void MarkStrictOrdersKernel(const uint32_t *rows, const uint32_t *parts,
+                                       const uint32_t *starts, const int64_t *rank, uint64_t n,
+                                       uint32_t *saved, uint8_t *unique) {
+    TENZZA_WIN_GRID_STRIDE(i, n) {
+        const uint32_t p = parts[i];
+        saved[i] = rows[i];
+        if (rank[rows[i]] == starts[p + 1u] - starts[p]) unique[p] = 1u;
+    }
+}
+
+struct HeapCancelled {
+    const volatile uint32_t *flag;
+    __device__ bool operator()() const { return tenzza::runtime::DeviceCancelFlagTripped(flag); }
+};
+
+__global__ void OrderedArgTopKKernel(uint32_t *rows, const uint32_t *parts, const uint32_t *starts,
+                                     const int64_t *rank, uint64_t n, uint32_t k,
+                                     const uint32_t *saved, const uint8_t *unique, HeapCancelled cancelled) {
+    TENZZA_WIN_GRID_STRIDE(i, n) {
+        const uint32_t p = parts[i], start = starts[p], size = starts[p + 1u] - start;
+        if (unique[p]) {
+            const uint32_t row = saved[i];
+            const int64_t r = rank[row];
+            if (r > 0 && r <= k && r <= size) rows[start + r - 1] = row;
+        } else if (i == start) {
+            // Rows in each partition are already in aggregate ORDER BY order.
+            const tenzza::common::arg_topk::Heap heap{rows + start, rank};
+            if (!heap.Select(size, k, cancelled)) return;
+        }
+    }
+}
+
 __global__ void EvalQualifyRankFlagsKernel(int32_t fn, uint64_t limit, const uint32_t *parts,
                                            const uint32_t *peers, const uint32_t *starts,
                                            const uint32_t *peer_starts, uint64_t n,
@@ -450,7 +488,12 @@ extern "C" int32_t tenzza_window_qualify_topk(
     }
 
     const int32_t fn = spec->func_kind;
-    if (fn != TENZZA_WIN_ROW_NUMBER && fn != TENZZA_WIN_RANK && fn != TENZZA_WIN_DENSE_RANK) {
+    const bool ordered_arg = fn == tenzza::common::arg_topk::OrderedHeapRank;
+    if (ordered_arg) {
+        if (!tenzza::common::arg_topk::Valid(*input_table, *spec, qualify_k, strict_lt, out_rank_col_or_null))
+            return TENZZA_WIN_ERR_INVALID_ARG;
+        if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+    } else if (fn != TENZZA_WIN_ROW_NUMBER && fn != TENZZA_WIN_RANK && fn != TENZZA_WIN_DENSE_RANK) {
         return TENZZA_WIN_ERR_UNSUPPORTED_OP;
     }
     if (spec->num_partition_keys > TENZZA_WINDOW_MAX_KEYS ||
@@ -627,6 +670,7 @@ extern "C" int32_t tenzza_window_qualify_topk(
     }
     max_temp = std::max(max_temp, t);
 
+    if (ordered_arg) max_temp = std::max(max_temp, n_sz * sizeof(uint32_t));
     const size_t temp_alloc = AlignUp(max_temp + kTempHeadroomBytes);
     size_t need_dev = 0u;
     if (!AddRegion(need_dev, n_sz, sizeof(uint8_t)) ||
@@ -647,9 +691,22 @@ extern "C" int32_t tenzza_window_qualify_topk(
     if (!d_keep_flags || (emit_rank && !d_positions) || !d_num_out || !d_temp)
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
 
+    if (ordered_arg) {
+        // The flag buffer and select workspace are free until compaction.
+        const auto *rank = static_cast<const int64_t *>(input_table->cols[spec->value_col_idx].d_data);
+        auto *saved = static_cast<uint32_t *>(d_temp);
+        if (HipFail(hipMemsetAsync(d_keep_flags, 0, n_sz, stream))) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        MarkStrictOrdersKernel<<<GridBlocksFor(n), kBlockThreads, 0, stream>>>(
+            order.rows, order.parts, order.part_starts, rank, n, saved, d_keep_flags);
+        if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+        OrderedArgTopKKernel<<<GridBlocksFor(n), kBlockThreads, 0, stream>>>(
+            order.rows, order.parts, order.part_starts, rank, n, static_cast<uint32_t>(qualify_k),
+            saved, d_keep_flags, HeapCancelled{tenzza::runtime::GetActiveThreadCancelFlag()});
+        if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
+    }
     EvalQualifyRankFlagsKernel<<<GridBlocksFor(n), kBlockThreads, 0, stream>>>(
-        fn, max_rank_incl, order.parts, order.peers, order.part_starts, order.peer_starts, n,
-        d_keep_flags, d_positions);
+        ordered_arg ? static_cast<int32_t>(TENZZA_WIN_ROW_NUMBER) : fn, max_rank_incl,
+        order.parts, order.peers, order.part_starts, order.peer_starts, n, d_keep_flags, d_positions);
     if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     size_t exec_temp = temp_alloc;
     if (HipFail(tenzza::runtime::prim::SelectFlagged(d_temp, exec_temp,
@@ -659,6 +716,7 @@ extern "C" int32_t tenzza_window_qualify_topk(
     uint64_t surviving = 0;
     const int32_t crc = CopyScalarToHostSync(stream, d_num_out, order.host_scalar, surviving);
     if (crc != TENZZA_WIN_OK) return crc;
+    if (ordered_arg && tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     *h_out_count = surviving;
     if (!emit_rank) return TENZZA_WIN_OK;
     if (rank_cap && rank_cap < surviving) return TENZZA_WIN_ERR_BUFFER_TOO_SMALL;

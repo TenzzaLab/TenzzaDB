@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and top-k changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure planner-side extended operator classifiers, window frame/range/default AST
 // extractors, aggregate capability/distinct/HLL/relational-ext/temporal validators,
 // and ExecNode IR builders (Slice S-5B1d).
@@ -1166,21 +1166,29 @@ bool IsRelationalExtAggregate(const BoundAggregateExpression &ba) {
     return l == "mode" && ba.children.size() == 1u && ba.children[0] && ba.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
 }
 
-void ParseTopKListAggParams(ClientContext &client, const BoundAggregateExpression &ba, const std::string &lname,
-                            bool &is_minmax_out, bool &is_max_out, bool &allow_null_val_out, int64_t &k_val_out) {
-    is_minmax_out = (lname == "min" || lname == "max");
-    is_max_out = (lname == "max" || lname == "arg_max" || lname == "argmax" || lname == "max_by" || lname == "arg_max_null");
-    allow_null_val_out = (lname == "arg_min_null" || lname == "arg_max_null");
-    const size_t k_idx = is_minmax_out ? 1u : 2u;
-    if (ba.children.size() <= k_idx || !ba.children[0] || !ba.children[k_idx])
+TopKListAggParams ParseTopKListAggParams(ClientContext &client, const BoundAggregateExpression &ba,
+                                         const std::string &lname) {
+    const bool is_minmax = lname == "min" || lname == "max";
+    const bool is_max = lname == "max" || lname == "arg_max" || lname == "argmax" || lname == "max_by" || lname == "arg_max_null";
+    const bool allow_null_val = lname == "arg_min_null" || lname == "arg_max_null";
+    const size_t k_idx = is_minmax ? 1u : 2u;
+    if (ba.children.size() <= k_idx || !ba.children[0] || !ba.children[k_idx] || (!is_minmax && !ba.children[1]))
         throw InternalException(lname + " top-k LIST aggregate missing required arguments");
-    Value kv;
-    if (!ExpressionExecutor::TryEvaluateScalar(client, *ba.children[k_idx], kv))
+    const auto &k = *ba.children[k_idx];
+    if (!k.IsFoldable() || !k.IsScalar())
         throw NotImplementedException(lname + " top-k requires constant/scalar k on GPU");
-    if (kv.IsNull()) throw InvalidInputException("Invalid Input Error: NULL k is not supported for " + lname);
-    k_val_out = kv.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
-    if (k_val_out <= 0LL) throw InvalidInputException("Invalid Input Error: k must be greater than 0");
-    if (k_val_out >= 1000000LL) throw InvalidInputException("Invalid Input Error: k must be less than 1000000");
+    return {is_minmax, is_max, allow_null_val, ExpressionExecutor::EvaluateScalar(client, k)};
+}
+
+// DuckDB evaluates scalar inputs before FILTER, then checks n only on
+// initialization of the first heap that has a non-NULL candidate.
+int64_t TopKListAggParams::ValidatedLength() const {
+    const char *family = is_minmax ? "MIN/MAX" : "arg_min/arg_max";
+    if (length.IsNull()) throw InvalidInputException("Invalid input for %s: n value cannot be NULL", family);
+    const int64_t n = length.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+    if (n <= 0LL) throw InvalidInputException("Invalid input for %s: n value must be > 0", family);
+    if (n >= 1000000LL) throw InvalidInputException("Invalid input for %s: n value must be < 1000000", family);
+    return n;
 }
 
 void ParseLimitPercentParams(ClientContext &client, const ExecNode &node, bool &has_pct_out, double &pct_val_out,

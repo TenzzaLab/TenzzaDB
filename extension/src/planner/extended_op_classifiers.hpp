@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// The decimal quantile and top-k changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure planner-side extended operator classifiers, window frame/range/default AST
 // extractors, aggregate capability/distinct/HLL/relational-ext/temporal validators,
 // and ExecNode IR builders (Slice S-5B1d).
@@ -16,6 +16,7 @@
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/planner/column_binding.hpp"
@@ -143,9 +144,13 @@ void ClassifyCustomDistinctAggLayout(const BoundAggregateExpression &ba, bool &i
 // 6. Relational-Ext Pure Classifiers & Scalar Param Validators
 bool IsRegrAggName(const std::string &lname);
 bool IsRelationalExtAggregate(const BoundAggregateExpression &ba);
-void ParseTopKListAggParams(ClientContext &client, const BoundAggregateExpression &ba,
-                            const std::string &lname, bool &is_minmax_out, bool &is_max_out,
-                            bool &allow_null_val_out, int64_t &k_val_out);
+struct TopKListAggParams {
+    bool is_minmax, is_max, allow_null_val;
+    Value length;
+    int64_t ValidatedLength() const;
+};
+TopKListAggParams ParseTopKListAggParams(ClientContext &client, const BoundAggregateExpression &ba,
+                                         const std::string &lname);
 void ParseLimitPercentParams(ClientContext &client, const ExecNode &node, bool &has_pct_out,
                              double &pct_val_out, bool &has_expr_cnt_out, uint64_t &expr_cnt_out,
                              uint64_t &offset_out);
