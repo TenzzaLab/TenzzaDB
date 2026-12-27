@@ -225,7 +225,7 @@ bool EvalLoweredNonAsciiLikeHelper(ExecRuntimeState &state, const DeviceColumn &
             desc.arg0_len = static_cast<uint32_t>(fused_arg.size());
             desc.slice_mode = slice_mode;
             desc.negated = (cs_op.op_kind == TENZZA_STR_OP_NEQ || cs_op.like_desc.negated != 0u) ? 1u : 0u;
-            if (TryRunFusedChainDescOnGpu(state, hay, desc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL,
+            if (RunFusedChainDescOnGpu(state, hay, desc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL,
                                           "str.fused_lower_like", out_col)) {
                 return true;
             }
@@ -244,7 +244,7 @@ bool IsEligibleForTransientDictUnaryLut(const ExecRuntimeState &state, const Dev
     if (dict_col.dict_cardinality > kMaxDictLutCard) return false;
     return dict_col.row_count > static_cast<uint64_t>(dict_col.dict_cardinality) * 4ULL;
 }
-bool TryEvalUnaryStringOpOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
+bool EvalUnaryStringOpOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
                                          const LoweredStringOp &op, const LogicalType &out_ltype, TenzzaDType out_dtype, DeviceColumn &out_col) {
     if (!IsEligibleForTransientDictUnaryLut(state, dict_col)) return false;
     if (out_dtype != TENZZA_DTYPE_BOOL && out_dtype != TENZZA_DTYPE_I64) return false;
@@ -254,7 +254,7 @@ bool TryEvalUnaryStringOpOnTransientDict(ExecRuntimeState &state, const DeviceCo
     out_col = GatherLutByTransientDictCodesOnGpu(state, lut, dict_col); out_col.logical_type = out_ltype;
     return true;
 }
-bool TryEvalStringCmpConstOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
+bool EvalStringCmpConstOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
                                           TenzzaExprOp cmp_op, const Value &rhs_const, bool dict_on_lhs, DeviceColumn &out_col) {
     if (!IsEligibleForTransientDictUnaryLut(state, dict_col)) return false;
     if (cmp_op != TENZZA_EOP_EQUAL && cmp_op != TENZZA_EOP_NOT_EQUAL && cmp_op != TENZZA_EOP_LESS_THAN && cmp_op != TENZZA_EOP_LESS_THAN_OR_EQUAL &&
@@ -270,7 +270,7 @@ bool TryEvalStringCmpConstOnTransientDict(ExecRuntimeState &state, const DeviceC
     out_col = GatherLutByTransientDictCodesOnGpu(state, lut, dict_col);
     return true;
 }
-bool TryEvalInListOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
+bool EvalInListOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
                                   const TenzzaColumnView *list_view_ptr, uint8_t list_has_null, bool is_not_in, DeviceColumn &out_col) {
     if (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base || !dict_col.IsTransientDict() || !dict_col.DictCodesPtr()) return false;
     if (list_view_ptr == nullptr && list_has_null == 0u) {
@@ -295,7 +295,7 @@ bool TryEvalInListOnTransientDict(ExecRuntimeState &state, const DeviceColumn &d
     state.RecordKernelLaunch(1ULL); out_col = GatherLutByTransientDictCodesOnGpu(state, lut, dict_col);
     return true;
 }
-bool TryBindSharedDictJoinKeyAsU32(ExecRuntimeState &state, const DeviceColumn &build_key,
+bool BindSharedDictJoinKeyAsU32(ExecRuntimeState &state, const DeviceColumn &build_key,
                                    const DeviceColumn &probe_key, uint8_t cmp_op, DeviceColumn &u32_build_out, DeviceColumn &u32_probe_out) {
     if (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base || cmp_op != TENZZA_JOIN_CMP_EQ ||
         build_key.dtype != TENZZA_DTYPE_VARCHAR || probe_key.dtype != TENZZA_DTYPE_VARCHAR ||
@@ -462,18 +462,18 @@ bool EvaluateUnicodeLowerOnGpu(ExecRuntimeState &state, const DeviceColumn &src_
     }
     DeviceTable dummy; dummy.row_count = src_col.row_count; dummy.device_id = state.device_id;
     const bool prefer_2pass = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base) || (state.forced_variant == "str.unicode_case_2pass");
-    if (prefer_2pass && dyn_dispatch::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col)) return true;
-    if (TryEvalExtendedStringTransformOnGpu(state, TENZZA_STR_OP_LOWER_UTF8_BMP, "lower", src_col,
+    if (prefer_2pass && dyn_dispatch::EvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col)) return true;
+    if (EvalExtendedStringTransformOnGpu(state, TENZZA_STR_OP_LOWER_UTF8_BMP, "lower", src_col,
                                             nullptr, nullptr, LogicalType::VARCHAR, out_col)) { return true; }
-    return dyn_dispatch::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col);
+    return dyn_dispatch::EvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col);
 }
-bool TryEvalNonAsciiIlikeOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const std::string &pat, bool is_neg, DeviceColumn &out_col) {
+bool EvalNonAsciiIlikeOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const std::string &pat, bool is_neg, DeviceColumn &out_col) {
     if (!PatternHasNonAsciiBytes(pat)) return false;
     const std::string lower_pat = Utf8LowerPattern(pat); LoweredStringOp cs_sop; int32_t pfail = 0; std::string perr;
     if (!ExprProgramLowerer::ParseLikePattern(lower_pat, is_neg, false, cs_sop, pfail, perr, false)) return false;
     return EvalLoweredNonAsciiLikeHelper(state, hay, cs_sop, out_col);
 }
-bool TryEvalNonAsciiIlikeLoweredOpOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const LoweredStringOp &op, DeviceColumn &out_col) {
+bool EvalNonAsciiIlikeLoweredOpOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const LoweredStringOp &op, DeviceColumn &out_col) {
     if (!op.has_like_desc || op.like_desc.case_insensitive == 0u || !PatternHasNonAsciiBytes(op.pattern_storage)) return false;
     const bool has_wc = ((op.has_wildcard || !op.wildcard_storage.empty()) &&
                          op.wildcard_storage.size() == op.pattern_storage.size());
