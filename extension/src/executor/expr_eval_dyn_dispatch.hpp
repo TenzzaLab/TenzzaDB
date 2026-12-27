@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Unified table-driven dynamic GPU scalar/string/temporal dispatcher,
 // active-mask & masked-try scopes, and shared filter/conjunction helpers.
 // Strict -std=c++11.
@@ -105,7 +106,7 @@ bool EvalDynamicStringOpOnGpu(ExecRuntimeState &, const DeviceTable &, const Bou
 bool EvalIntervalExtractAllUnitsOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &);
 bool EvalStringSimilarityOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
 bool EvalStripAccentsOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
-bool EvalPrintfFormatOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &);
+bool EvalPrintfFormatOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const CompiledExprNode &, ExprLoweringSite, DeviceColumn &);
 bool EvalPreKeyEncodedScalarExtOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
 bool EvalPostKeyEncodedScalarExtOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
 

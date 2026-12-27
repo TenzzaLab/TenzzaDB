@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic single-pass O(N) planner pre-compiler for `PhysicalExprPlan`.
 // Strict -std=c++11; ZERO includes of executor/ or optimizer/; ZERO regex compilation;
 // ZERO SC-07 policy-flag references; SC-08 CanonicalFuncName throughout.
@@ -736,6 +737,9 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         // 5. PrintfFormat (`printf`, `format`).
         if (cname == "printf" || cname == "format") {
             node->kind = ExprOpDispatchKind::PrintfFormat;
+            auto pieces = std::make_shared<CompiledFormatPlan>();
+            if (plan::detail::IsKeyEncodedPrintfOrFormatHandledNatively(fn, cname, pieces.get()))
+                node->format_plan = std::move(pieces);
             if (!fn.children.empty() && fn.children[0] &&
                 IsNonNullConstVarcharExpr(*fn.children[0])) {
                 node->const_arg_idx = 0;

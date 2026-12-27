@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Pure backend-agnostic PRINTF / FORMAT specifier parser, Dragon4 + Grisu fixed/scientific
 // float & integer formatters, logical cast-spec codec, and DuckDB 1.3.0 string-to-number /
 // string-to-bool parsing rules.
@@ -10,145 +11,13 @@
 #include "common/port/gpu_qualifiers.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "common/text_and_format/float_format.hpp"
+#include "common/text_and_format/printf_spec.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
 namespace tenzza::common::text::printf_cast {
-
-// ============================================================================
-// 1. PRINTF / FORMAT Specifier Descriptor & Pure Specifier Parsers
-// ============================================================================
-
-inline constexpr uint8_t kFmtFlagZeroPad = 0x01u;
-inline constexpr uint8_t kFmtFlagPlus = 0x02u;
-inline constexpr uint8_t kFmtFlagSpace = 0x04u;
-inline constexpr uint8_t kFmtFlagAlt = 0x08u;
-inline constexpr uint8_t kFmtFlagHasPrec = 0x10u;
-inline constexpr uint8_t kFmtFlagUnsignedIn = 0x20u;
-
-inline constexpr uint8_t kFmtAlignDefault = 0u;
-inline constexpr uint8_t kFmtAlignLeft = 1u;
-inline constexpr uint8_t kFmtAlignRight = 2u;
-inline constexpr uint8_t kFmtAlignCenter = 3u;
-
-// Packed 8-byte descriptor matching TENZZA_STR_DYN_PRINTF_FMT ABI layout.
-struct FmtSpecDesc {
-    uint8_t is_fmt;  // 0 = printf (%...), 1 = format ({:...})
-    uint8_t conv;    // 'd','u','x','X','o','b','f','F','e','E','g','G','s'
-    uint8_t align;   // 0=default, 1='<', 2='>', 3='^'
-    uint8_t fill_ch; // ASCII fill character (default ' ')
-    uint8_t flags;   // bit0=zero_pad, bit1=plus, bit2=space, bit3=alt(#), bit4=has_prec, bit5=unsigned_in
-    uint8_t width;   // 0..255
-    uint8_t prec;    // 0..64
-    uint8_t pad;
-};
-static_assert(sizeof(FmtSpecDesc) == 8u, "FmtSpecDesc must be 8 bytes");
-
-TENZZA_HD TENZZA_FORCEINLINE bool IsSupportedFmtConv(uint8_t ch) {
-    return ch == 'd' || ch == 'u' || ch == 'x' || ch == 'X' || ch == 'o' || ch == 'b' ||
-           ch == 'f' || ch == 'F' || ch == 'e' || ch == 'E' || ch == 'g' || ch == 'G' || ch == 's';
-}
-
-// Parses a single printf conversion specifier `%[flags][width][.prec][length]conv`.
-TENZZA_HD TENZZA_FORCEINLINE bool ParsePrintfSpec(const uint8_t *pat, uint32_t len,
-                                                  FmtSpecDesc &out) {
-    out = FmtSpecDesc{0u, 0u, kFmtAlignDefault, static_cast<uint8_t>(' '), 0u, 0u, 0u, 0u};
-    if (!pat || len < 2u || pat[0] != static_cast<uint8_t>('%')) return false;
-    uint32_t p = 1u;
-    while (p < len) {
-        const uint8_t c = pat[p];
-        if (c == static_cast<uint8_t>('-')) { out.align = kFmtAlignLeft; ++p; }
-        else if (c == static_cast<uint8_t>('+')) { out.flags |= kFmtFlagPlus; ++p; }
-        else if (c == static_cast<uint8_t>(' ')) { out.flags |= kFmtFlagSpace; ++p; }
-        else if (c == static_cast<uint8_t>('#')) { out.flags |= kFmtFlagAlt; ++p; }
-        else if (c == static_cast<uint8_t>('0')) { out.flags |= kFmtFlagZeroPad; ++p; }
-        else { break; }
-    }
-    if (out.align == kFmtAlignLeft) out.flags &= static_cast<uint8_t>(~kFmtFlagZeroPad);
-    uint32_t w = 0u;
-    while (p < len && pat[p] >= static_cast<uint8_t>('0') && pat[p] <= static_cast<uint8_t>('9')) {
-        w = w * 10u + static_cast<uint32_t>(pat[p++] - static_cast<uint8_t>('0'));
-        if (w > 255u) return false;
-    }
-    out.width = static_cast<uint8_t>(w);
-    if (p < len && pat[p] == static_cast<uint8_t>('.')) {
-        ++p;
-        out.flags |= kFmtFlagHasPrec;
-        uint32_t pr = 0u;
-        while (p < len && pat[p] >= static_cast<uint8_t>('0') &&
-               pat[p] <= static_cast<uint8_t>('9')) {
-            pr = pr * 10u + static_cast<uint32_t>(pat[p++] - static_cast<uint8_t>('0'));
-            if (pr > 64u) return false;
-        }
-        out.prec = static_cast<uint8_t>(pr);
-    }
-    if (p < len && (pat[p] == static_cast<uint8_t>('h') || pat[p] == static_cast<uint8_t>('l') ||
-                    pat[p] == static_cast<uint8_t>('z'))) {
-        const uint8_t lm = pat[p++];
-        if ((lm == static_cast<uint8_t>('h') || lm == static_cast<uint8_t>('l')) && p < len &&
-            pat[p] == lm) {
-            ++p;
-        }
-    }
-    if (p + 1u != len) return false;
-    uint8_t conv = pat[p];
-    if (conv == static_cast<uint8_t>('i')) conv = static_cast<uint8_t>('d');
-    if (!IsSupportedFmtConv(conv)) return false;
-    out.conv = conv;
-    return true;
-}
-
-// Parses a single fmt-style format specifier `{:[fill][align][sign][#][0][width][.prec][conv]}`.
-TENZZA_HD TENZZA_FORCEINLINE bool ParseFormatSpec(const uint8_t *pat, uint32_t len,
-                                                  uint8_t default_conv, FmtSpecDesc &out) {
-    out = FmtSpecDesc{1u, default_conv, kFmtAlignDefault, static_cast<uint8_t>(' '), 0u, 0u, 0u, 0u};
-    if (!pat && len > 0u) return false;
-    uint32_t p = 0u, end = len;
-    if (len >= 2u && pat[0] == static_cast<uint8_t>('{') && pat[len - 1u] == static_cast<uint8_t>('}')) {
-        p = 1u; end = len - 1u;
-        if (p < end && pat[p] == static_cast<uint8_t>(':')) { ++p; } else if (p != end) { return false; }
-    }
-    auto decode_align = [](uint8_t c) -> uint8_t {
-        if (c == static_cast<uint8_t>('<')) return kFmtAlignLeft;
-        if (c == static_cast<uint8_t>('>')) return kFmtAlignRight;
-        return (c == static_cast<uint8_t>('^')) ? kFmtAlignCenter : 0u;
-    };
-    if (p + 1u < end && pat[p] < 0x80u && decode_align(pat[p + 1u]) != 0u) {
-        out.fill_ch = pat[p]; out.align = decode_align(pat[p + 1u]); p += 2u;
-    } else if (p < end && decode_align(pat[p]) != 0u) {
-        out.align = decode_align(pat[p++]);
-    }
-    if (p < end) {
-        if (pat[p] == static_cast<uint8_t>('+')) { out.flags |= kFmtFlagPlus; ++p; }
-        else if (pat[p] == static_cast<uint8_t>(' ')) { out.flags |= kFmtFlagSpace; ++p; }
-        else if (pat[p] == static_cast<uint8_t>('-')) { ++p; }
-    }
-    if (p < end && pat[p] == static_cast<uint8_t>('#')) { out.flags |= kFmtFlagAlt; ++p; }
-    if (p < end && pat[p] == static_cast<uint8_t>('0')) { out.flags |= kFmtFlagZeroPad; ++p; }
-    uint32_t w = 0u;
-    while (p < end && pat[p] >= static_cast<uint8_t>('0') && pat[p] <= static_cast<uint8_t>('9')) {
-        w = w * 10u + static_cast<uint32_t>(pat[p++] - static_cast<uint8_t>('0'));
-        if (w > 255u) return false;
-    }
-    out.width = static_cast<uint8_t>(w);
-    if (p < end && pat[p] == static_cast<uint8_t>('.')) {
-        ++p; out.flags |= kFmtFlagHasPrec;
-        if (p >= end || pat[p] < static_cast<uint8_t>('0') || pat[p] > static_cast<uint8_t>('9')) return false;
-        uint32_t pr = 0u;
-        while (p < end && pat[p] >= static_cast<uint8_t>('0') && pat[p] <= static_cast<uint8_t>('9')) {
-            pr = pr * 10u + static_cast<uint32_t>(pat[p++] - static_cast<uint8_t>('0'));
-            if (pr > 64u) return false;
-        }
-        out.prec = static_cast<uint8_t>(pr);
-    }
-    if (p < end) {
-        if (p + 1u != end || !IsSupportedFmtConv(pat[p])) return false;
-        out.conv = pat[p];
-    }
-    return IsSupportedFmtConv(out.conv);
-}
 
 // ============================================================================
 // 2. Portable Dragon4 BigUInt & Grisu Fixed/Scientific Formatting Core
@@ -619,8 +488,16 @@ TENZZA_HD TENZZA_FORCEINLINE uint32_t WritePadded(const uint8_t *prefix, uint32_
 TENZZA_HD TENZZA_FORCEINLINE uint32_t FormatIntArg(uint64_t raw_u64, bool is_signed_type,
                                                    const FmtSpecDesc &sp, uint8_t *dst_or_null) {
     bool neg = false;
-    uint64_t mag = raw_u64;
     const uint8_t conv = sp.conv;
+    const bool alternate = (sp.flags & kFmtFlagAlt) && (sp.is_fmt || raw_u64);
+    // DuckDB tests '#' on the original value before narrowing the argument.
+    // Narrow as unsigned bits so signed overflow and host char signedness are irrelevant.
+    if (!sp.is_fmt && (sp.int_bits == 8u || sp.int_bits == 16u)) {
+        const uint64_t sign = 1ULL << (sp.int_bits - 1u);
+        raw_u64 &= 2u * sign - 1u;
+        if (conv == 'd') raw_u64 = (raw_u64 ^ sign) - sign;
+    }
+    uint64_t mag = raw_u64;
     const bool treat_signed = (sp.is_fmt == 0u) ? (conv == 'd') : is_signed_type;
     if (treat_signed) {
         const int64_t sv = static_cast<int64_t>(raw_u64);
@@ -641,24 +518,24 @@ TENZZA_HD TENZZA_FORCEINLINE uint32_t FormatIntArg(uint64_t raw_u64, bool is_sig
     const char *alphabet = "0123456789abcdef";
     if (conv == 'x') {
         base = 16ULL;
-        if ((sp.flags & kFmtFlagAlt) != 0u && (mag != 0ULL || sp.is_fmt != 0u)) {
+        if (alternate) {
             pfx[pfx_len++] = '0';
             pfx[pfx_len++] = 'x';
         }
     } else if (conv == 'X') {
         base = 16ULL;
         alphabet = "0123456789ABCDEF";
-        if ((sp.flags & kFmtFlagAlt) != 0u && (mag != 0ULL || sp.is_fmt != 0u)) {
+        if (alternate) {
             pfx[pfx_len++] = '0';
             pfx[pfx_len++] = 'X';
         }
     } else if (conv == 'o') {
         base = 8ULL;
-    } else if (conv == 'b') {
+    } else if (conv == 'b' || conv == 'B') {
         base = 2ULL;
-        if ((sp.flags & kFmtFlagAlt) != 0u) {
+        if (alternate) {
             pfx[pfx_len++] = '0';
-            pfx[pfx_len++] = 'b';
+            pfx[pfx_len++] = conv;
         }
     }
 
@@ -666,16 +543,16 @@ TENZZA_HD TENZZA_FORCEINLINE uint32_t FormatIntArg(uint64_t raw_u64, bool is_sig
     uint32_t nd = 0u;
     const uint64_t orig_mag = mag;
     do {
+        if ((sp.flags & kFmtFlagThousands) && nd % 4u == 3u) rev[nd++] = '.';
         rev[nd++] = static_cast<uint8_t>(alphabet[mag % base]);
         mag /= base;
     } while (mag > 0ULL);
 
-    uint32_t prec_z = 0u;
-    if (sp.is_fmt == 0u && (sp.flags & kFmtFlagHasPrec) != 0u) {
-        const uint32_t min_d = static_cast<uint32_t>(sp.prec);
-        if (min_d > nd) prec_z = min_d - nd;
-    }
-    if (conv == 'o' && (sp.flags & kFmtFlagAlt) != 0u && orig_mag != 0ULL && prec_z == 0u) {
+    // DuckDB's fmt uses width-only padding for numeric alignment. Octal
+    // still tests the requested precision before adding an alternate prefix.
+    const bool extend = !sp.is_fmt && (sp.flags & kFmtFlagHasPrec) && sp.prec > nd;
+    const uint32_t prec_z = extend && !(sp.flags & kFmtFlagZeroPad) ? sp.prec - nd : 0u;
+    if (conv == 'o' && (sp.flags & kFmtFlagAlt) != 0u && orig_mag != 0ULL && !extend) {
         pfx[pfx_len++] = '0';
     }
     uint8_t body[136];

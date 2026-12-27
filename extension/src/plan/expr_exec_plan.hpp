@@ -1,10 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Pure IR representation for pre-compiled PhysicalExprPlan execution trees
 // (deterministic switch-based expression dispatch).
 // Strict -std=c++11 compliant; ZERO includes of planner/, optimizer/, or executor/.
 #pragma once
 
 #include "duckdb/common/types.hpp"
+#include "../../../engine/common/text_and_format/printf_spec.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -113,6 +115,21 @@ inline const char *ExprOpDispatchKindToName(ExprOpDispatchKind kind) {
     return ToString(kind);
 }
 
+// A constant format is split during lowering. Argument indices refer to the
+// original children so repeated fields share their source column.
+struct CompiledFormatPlan {
+    struct Piece {
+        std::string literal;
+        size_t arg_idx = 0u; // child zero is the pattern; zero denotes a literal
+        bool has_spec = false;
+        bool reinterpret_signed = false;
+        ::tenzza::common::text::printf_cast::FmtSpecDesc spec{};
+    };
+    std::vector<Piece> pieces;
+    std::vector<bool> arg_used;
+    bool always_null = false;
+};
+
 // Single pre-lowered expression node with deterministic dispatch kind and metadata.
 struct CompiledExprNode {
     ExprOpDispatchKind kind;
@@ -122,6 +139,7 @@ struct CompiledExprNode {
     std::string canonical_name;
     LogicalType return_type;
     const Expression *source_expr;
+    std::shared_ptr<const CompiledFormatPlan> format_plan;
     std::vector<std::shared_ptr<CompiledExprNode>> children;
 
     CompiledExprNode()

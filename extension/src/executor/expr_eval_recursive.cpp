@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic flat table-driven (`kExprOpTable[node.kind]`) GPU expression
 // evaluator over pre-compiled `PhysicalExprPlan` / `CompiledExprNode` trees.
 // Strict -std=c++11; zero Try* definitions; zero static estimates.
@@ -1583,9 +1584,11 @@ DeviceColumn EvalStripAccentsOp(ExecRuntimeState &state, const DeviceTable &inpu
 }
 DeviceColumn EvalPrintfFormatOp(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr, const CompiledExprNode &node, ExprLoweringSite site) {
     const ExprLoweringSite csite = DowngradeFilterSite(site); const auto &fn = expr.Cast<BoundFunctionExpression>();
-    std::string sc; const std::string &cn = ResolveNodeFuncName(fn, node, sc); DeviceColumn r;
-    if (NeedsKeyEncodedHostFallback(fn, cn)) return EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
-    return dyn_dispatch::EvalPrintfFormatOnGpu(state, input, fn, cn, csite, r) ? std::move(r) : EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
+    if (!node.format_plan) return EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
+    DeviceColumn r;
+    if (!dyn_dispatch::EvalPrintfFormatOnGpu(state, input, fn, node, csite, r))
+        throw NotImplementedException("[OWNER:EXECUTOR_EXEC] Unable to execute compiled GPU format");
+    return r;
 }
 
 DeviceColumn EvalTemporalExtOp(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,

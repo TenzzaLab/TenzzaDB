@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic table-driven GPU scalar, string, temporal, format, cast, and
 // similarity expression evaluator consuming pre-compiled PhysicalExprPlan nodes.
 // Strict -std=c++11; zero Try* definitions; SC-08 CanonicalFuncName / CompiledExprNode.
@@ -697,24 +698,6 @@ bool EvalPathStrptimeConcatWsOnGpu(ExecRuntimeState &state, const DeviceTable &i
     return false;
 }
 
-bool IsPrintfStringArgType(LogicalTypeId id) {
-    return id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BOOLEAN || id == LogicalTypeId::DATE ||
-           id == LogicalTypeId::TIME || id == LogicalTypeId::TIME_TZ || id == LogicalTypeId::TIMESTAMP ||
-           id == LogicalTypeId::TIMESTAMP_SEC || id == LogicalTypeId::TIMESTAMP_MS || id == LogicalTypeId::TIMESTAMP_NS ||
-           id == LogicalTypeId::TIMESTAMP_TZ || id == LogicalTypeId::HUGEINT || id == LogicalTypeId::UHUGEINT ||
-           id == LogicalTypeId::INTERVAL || id == LogicalTypeId::UUID || id == LogicalTypeId::BLOB;
-}
-
-bool ParseWidthAndPrec(const std::string &s, size_t &pos, uint8_t &flags, uint32_t &w, uint32_t &p) {
-    w = p = 0u;
-    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') { w = w * 10u + static_cast<uint32_t>(s[pos++] - '0'); if (w > 255u) return false; }
-    if (pos < s.size() && s[pos] == '.') {
-        ++pos; flags |= 16u;
-        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') { p = p * 10u + static_cast<uint32_t>(s[pos++] - '0'); if (p > 64u) return false; }
-    }
-    return true;
-}
-
 bool EvalDayMonthPiDecimalRoundOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                                      const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col) {
     if ((lname == "dayname" || lname == "monthname") && fn.children.size() == 1u && fn.children[0] && fn.return_type.id() == LogicalTypeId::VARCHAR) {
@@ -943,100 +926,20 @@ bool EvalStripAccentsOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
 }
 
 bool EvalPrintfFormatOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                           const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col) {
-    if ((lname != "printf" && lname != "format") || fn.children.empty() || !fn.children[0] ||
-        fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR || fn.return_type.id() != LogicalTypeId::VARCHAR) return false;
+                           const CompiledExprNode &node, ExprLoweringSite site, DeviceColumn &out_col) {
     CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
     const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
-    bool fmt_null = false; std::string fmt;
-    if (!sapi.library_loaded || !sapi.string_concat || !ExtractConstVarcharValue(*fn.children[0], fmt_null, fmt, &state.exec_ctx.client)) return false;
-    if (fmt_null) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-
-    struct Piece { bool is_lit, has_fmt_spec; std::string lit; size_t arg_idx; uint8_t sb[8]; Piece() : is_lit(true), has_fmt_spec(false), arg_idx(0u) { std::memset(sb, 0, sizeof(sb)); } };
-    std::vector<Piece> pieces; const size_t num_args = fn.children.size() - 1u;
-    std::vector<bool> arg_used(num_args, false), arg_re_i64(num_args, false);
-    auto push_lit = [&](std::string &s) { if (s.empty()) return; if (!pieces.empty() && pieces.back().is_lit) pieces.back().lit.append(s); else { Piece p; p.lit = s; pieces.push_back(p); } s.clear(); };
-    auto set_spec = [](Piece &p, uint8_t k, char cv, uint8_t al, uint8_t fi, uint8_t fl, uint32_t w, uint32_t pr) {
-        p.has_fmt_spec = true; p.sb[0]=k; p.sb[1]=static_cast<uint8_t>(cv); p.sb[2]=al; p.sb[3]=fi; p.sb[4]=fl; p.sb[5]=static_cast<uint8_t>(w); p.sb[6]=static_cast<uint8_t>(pr); p.sb[7]=0u;
-    };
-    auto is_flt = [](char ch) { return ch == 'f' || ch == 'F' || ch == 'e' || ch == 'E' || ch == 'g' || ch == 'G'; };
-    auto is_sint = [](const LogicalType &t) { return t.IsIntegral() && t.id() != LogicalTypeId::HUGEINT && t.id() != LogicalTypeId::UHUGEINT; };
-    auto is_fdec = [](const LogicalType &t) { return t.id() == LogicalTypeId::FLOAT || t.id() == LogicalTypeId::DOUBLE || t.id() == LogicalTypeId::DECIMAL; };
-
-    std::string cur_lit;
-    if (lname == "printf") {
-        size_t next_arg = 0u;
-        for (size_t i = 0u; i < fmt.size(); ++i) {
-            if (fmt[i] != '%') { cur_lit.push_back(fmt[i]); continue; }
-            if (i + 1u >= fmt.size()) return false;
-            if (fmt[i + 1u] == '%') { cur_lit.push_back('%'); ++i; continue; }
-            size_t j = i + 1u; uint8_t fl = 0u, al = 0u;
-            while (j < fmt.size()) {
-                const char fc = fmt[j];
-                if (fc == '-') { al = 1u; ++j; } else if (fc == '+') { fl |= 2u; ++j; } else if (fc == ' ') { fl |= 4u; ++j; } else if (fc == '0') { fl |= 1u; ++j; } else if (fc == '#') { fl |= 8u; ++j; } else break;
-            }
-            uint32_t w = 0u, pr = 0u; if (!ParseWidthAndPrec(fmt, j, fl, w, pr)) return false;
-            const size_t ls = j; while (j < fmt.size() && fmt[j] == 'l') ++j;
-            if (j >= fmt.size() || j - ls > 2u || next_arg >= num_args || !fn.children[1u + next_arg]) return false;
-            const char sp = fmt[j]; const bool is_isp = (sp == 'd' || sp == 'i' || sp == 'u' || sp == 'x' || sp == 'X' || sp == 'o');
-            if (sp != 's' && !is_isp && !is_flt(sp)) return false;
-            const LogicalType &at = fn.children[1u + next_arg]->return_type;
-            if (at.id() == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-            if ((sp == 's' && (j != ls || !IsPrintfStringArgType(at.id()))) || (is_isp && !is_sint(at)) || (is_flt(sp) && !is_fdec(at))) return false;
-            const bool is_u = (at.id() == LogicalTypeId::UTINYINT || at.id() == LogicalTypeId::USMALLINT || at.id() == LogicalTypeId::UINTEGER || at.id() == LogicalTypeId::UBIGINT);
-            const bool plain = (fl == 0u && al == 0u && w == 0u && (sp == 's' || sp == 'd' || sp == 'i' || (sp == 'u' && is_u)));
-            if (plain && (sp == 'd' || sp == 'i') && at.id() == LogicalTypeId::UBIGINT) arg_re_i64[next_arg] = true;
-            push_lit(cur_lit); Piece p; p.is_lit = false; p.arg_idx = 1u + next_arg;
-            if (!plain) set_spec(p, 0u, (sp == 'i') ? 'd' : sp, al, ' ', fl, w, pr);
-            pieces.push_back(p); arg_used[next_arg++] = true; i = j;
-        }
-    } else {
-        size_t auto_idx = 0u; bool saw_auto = false, saw_man = false;
-        for (size_t i = 0u; i < fmt.size(); ++i) {
-            const char c = fmt[i];
-            if (c == '{') {
-                if (i + 1u < fmt.size() && fmt[i + 1u] == '{') { cur_lit.push_back('{'); ++i; continue; }
-                const size_t close = fmt.find('}', i + 1u); if (close == std::string::npos) return false;
-                const std::string in = fmt.substr(i + 1u, close - i - 1u); const size_t col = in.find(':');
-                const std::string ip = (col == std::string::npos) ? in : in.substr(0u, col);
-                const std::string sp = (col == std::string::npos) ? std::string() : in.substr(col + 1u);
-                size_t idx = 0u;
-                if (ip.empty()) { if (saw_man) return false; saw_auto = true; idx = auto_idx++; }
-                else { if (saw_auto) return false; saw_man = true; for (size_t k = 0u; k < ip.size(); ++k) if (ip[k] < '0' || ip[k] > '9') return false; idx = static_cast<size_t>(std::strtoull(ip.c_str(), nullptr, 10)); }
-                if (idx >= num_args || !fn.children[1u + idx]) return false;
-                const LogicalType &at = fn.children[1u + idx]->return_type;
-                if (at.id() == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-                Piece p; p.is_lit = false; p.arg_idx = 1u + idx;
-                if (col != std::string::npos && !sp.empty()) {
-                    size_t k = 0u; uint8_t fill = ' ', al = 0u, fl = 0u;
-                    auto map_al = [](char ch) -> uint8_t { return ch == '<' ? 1u : (ch == '>' ? 2u : (ch == '^' ? 3u : 0u)); };
-                    if (sp.size() >= 2u && map_al(sp[1]) != 0u) { if (static_cast<unsigned char>(sp[0]) >= 0x80u) return false; fill = static_cast<uint8_t>(sp[0]); al = map_al(sp[1]); k = 2u; }
-                    else if (map_al(sp[0]) != 0u) { al = map_al(sp[0]); k = 1u; }
-                    if (k < sp.size() && (sp[k] == '+' || sp[k] == '-' || sp[k] == ' ')) { if (sp[k] == '+') fl |= 2u; else if (sp[k] == ' ') fl |= 4u; ++k; }
-                    if (k < sp.size() && sp[k] == '#') { fl |= 8u; ++k; }
-                    if (k < sp.size() && sp[k] == '0') { fl |= 1u; ++k; }
-                    uint32_t w = 0u, pr = 0u; if (!ParseWidthAndPrec(sp, k, fl, w, pr)) return false;
-                    char cv = (k < sp.size()) ? sp[k++] : 0; if (k != sp.size()) return false;
-                    if (cv == 0) { if (is_sint(at)) cv = 'd'; else if (is_fdec(at)) return false; else cv = 's'; }
-                    const bool is_ic = (cv == 'd' || cv == 'b' || cv == 'o' || cv == 'x' || cv == 'X');
-                    if ((!is_ic && !is_flt(cv) && cv != 's') || (cv == 's' && !IsPrintfStringArgType(at.id())) || (is_ic && ((fl & 16u) || !is_sint(at))) || (is_flt(cv) && !is_fdec(at))) return false;
-                    set_spec(p, 1u, cv, al, fill, fl, w, pr);
-                }
-                push_lit(cur_lit); pieces.push_back(p); arg_used[idx] = true; i = close;
-            } else if (c == '}') { if (i + 1u < fmt.size() && fmt[i + 1u] == '}') { cur_lit.push_back('}'); ++i; continue; } return false; }
-            else cur_lit.push_back(c);
-        }
-    }
-    push_lit(cur_lit);
-
+    if (!sapi.library_loaded || !sapi.string_concat || !node.format_plan) return false;
+    const auto &plan = *node.format_plan;
+    if (plan.always_null) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
+    const auto &pieces = plan.pieces;
+    const auto &arg_used = plan.arg_used;
+    const size_t num_args = arg_used.size();
+    const auto &lname = node.canonical_name;
     bool has_unused_null = false; DeviceColumn unused_null_mask;
     for (size_t a = 0u; a < num_args; ++a) {
         if (arg_used[a]) continue;
-        if (!fn.children[1u + a] || fn.children[1u + a]->return_type.IsNested()) return false;
-        if (fn.children[1u + a]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-            if (fn.children[1u + a]->Cast<BoundConstantExpression>().value.IsNull()) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-            continue;
-        }
+        if (fn.children[1u + a]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) continue;
         if (input.row_count == 0ULL) continue;
         DeviceColumn ua = EvaluateExprOnGpu(state, input, *fn.children[1u + a], site);
         if (ua.IsStoreRef() || ua.has_nulls) {
@@ -1054,20 +957,20 @@ bool EvalPrintfFormatOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
     for (size_t i = 0u; i < num_args; ++i) if (arg_used[i]) raw_args[i] = EvaluateExprOnGpu(state, input, *fn.children[1u + i], site);
     std::vector<const DeviceColumn *> seq; seq.reserve(pieces.size()); bool any_full = false;
     for (size_t pi = 0u; pi < pieces.size(); ++pi) {
-        const Piece &p = pieces[pi];
-        if (p.is_lit) { pcols[pi] = MakeConstantColumnOnGpu(Value(p.lit), LogicalType::VARCHAR, 1ULL, state.device_id); seq.push_back(&pcols[pi]); continue; }
+        const auto &p = pieces[pi];
+        if (!p.arg_idx) { pcols[pi] = MakeConstantColumnOnGpu(Value(p.literal), LogicalType::VARCHAR, 1ULL, state.device_id); seq.push_back(&pcols[pi]); continue; }
         const size_t aidx = p.arg_idx - 1u; DeviceColumn c = ShareColumn(raw_args[aidx]);
-        if (p.has_fmt_spec) {
-            const char cv = static_cast<char>(p.sb[1]);
+        if (p.has_spec) {
+            const char cv = static_cast<char>(p.spec.conv);
             if (cv == 's' && c.logical_type.id() != LogicalTypeId::VARCHAR) { DeviceColumn txt; if (!format_to_str(c, txt)) return false; c = std::move(txt); }
-            else if (is_flt(cv) && c.logical_type.id() != LogicalTypeId::DOUBLE) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
+            else if (::tenzza::common::text::printf_cast::IsFloatConv(cv) && c.logical_type.id() != LogicalTypeId::DOUBLE) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
             if ((c.IsStoreRef() || c.IsIndexedStoreRef() || c.IsTransientDict()) && c.dtype != TENZZA_DTYPE_VARCHAR) c = MaterializeStoreRefToFlatOnGpu(c, state.device_id);
             DeviceColumn formatted;
-            if (!ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_PRINTF_FMT), {&c}, reinterpret_cast<const char *>(p.sb), 8u, LogicalType::VARCHAR, TENZZA_DTYPE_VARCHAR, "str.printf_fmt_spec", formatted)) return false;
+            if (!ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_PRINTF_FMT), {&c}, reinterpret_cast<const char *>(&p.spec), sizeof(p.spec), LogicalType::VARCHAR, TENZZA_DTYPE_VARCHAR, "str.printf_fmt_spec", formatted)) return false;
             c = std::move(formatted);
         } else {
             if (lname == "format" && c.logical_type.id() == LogicalTypeId::DECIMAL) c = CastColumnOnGpu(state, c, LogicalType::DOUBLE);
-            if (arg_re_i64[aidx]) {
+            if (p.reinterpret_signed) {
                 if (c.IsStoreRef() || c.IsIndexedStoreRef()) c = MaterializeStoreRefToFlatOnGpu(c, state.device_id);
                 if (c.dtype != TENZZA_DTYPE_U64) return false;
                 c.dtype = TENZZA_DTYPE_I64; c.logical_type = LogicalType::BIGINT;
@@ -1079,11 +982,11 @@ bool EvalPrintfFormatOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
         pcols[pi] = std::move(c); seq.push_back(&pcols[pi]);
     }
     if (pieces.size() == 1u) {
-        out_col = pieces[0].is_lit ? MakeConstantColumnOnGpu(Value(pieces[0].lit), fn.return_type, input.row_count, state.device_id) : std::move(pcols[0]);
+        out_col = !pieces[0].arg_idx ? MakeConstantColumnOnGpu(Value(pieces[0].literal), fn.return_type, input.row_count, state.device_id) : std::move(pcols[0]);
         out_col.logical_type = fn.return_type; out_col = apply_unused_null(std::move(out_col)); return true;
     }
     DeviceColumn first_exp;
-    if (!any_full && input.row_count > 1ULL && pieces[0].is_lit) { first_exp = MakeConstantColumnOnGpu(Value(pieces[0].lit), LogicalType::VARCHAR, input.row_count, state.device_id); seq[0] = &first_exp; }
+    if (!any_full && input.row_count > 1ULL && !pieces[0].arg_idx) { first_exp = MakeConstantColumnOnGpu(Value(pieces[0].literal), LogicalType::VARCHAR, input.row_count, state.device_id); seq[0] = &first_exp; }
     size_t pos = 0u; DeviceColumn acc; bool have_acc = false;
     while (pos < seq.size()) {
         std::vector<TenzzaColumnView> views; views.reserve(16u); if (have_acc) views.push_back(acc.MakeView());
@@ -1362,7 +1265,7 @@ bool EvalPostKeyEncodedScalarExtOnGpu(ExecRuntimeState &state, const DeviceTable
         const std::string &cname = cn->canonical_name.empty() ? lname : cn->canonical_name;
         switch (cn->kind) {
         case ExprOpDispatchKind::StripAccents: return EvalStripAccentsOnGpu(state, input, fn, cname, site, out_col, cn);
-        case ExprOpDispatchKind::PrintfFormat: return EvalPrintfFormatOnGpu(state, input, fn, cname, site, out_col);
+        case ExprOpDispatchKind::PrintfFormat: return EvalPrintfFormatOnGpu(state, input, fn, *cn, site, out_col);
         case ExprOpDispatchKind::RegexNfa: return expr_eval_detail::EvalSimilarToOnGpu(state, input, fn, cname, site, out_col, cn);
         case ExprOpDispatchKind::GreatestLeast: return EvalGreatestLeastExtendedOnGpu(state, input, fn, cname, site, out_col);
         case ExprOpDispatchKind::DynamicString:
@@ -1377,7 +1280,7 @@ bool EvalPostKeyEncodedScalarExtOnGpu(ExecRuntimeState &state, const DeviceTable
     }
     return DispatchDynScalarOpOnGpu(state, input, fn, lname, site, true, out_col) || expr_eval_detail::EvalSimilarToOnGpu(state, input, fn, lname, site, out_col) ||
            EvalGreatestLeastExtendedOnGpu(state, input, fn, lname, site, out_col) || EvalPathStrptimeConcatWsOnGpu(state, input, fn, lname, site, out_col) ||
-           EvalPrintfFormatOnGpu(state, input, fn, lname, site, out_col) || EvalDayMonthPiDecimalRoundOnGpu(state, input, fn, lname, site, out_col) ||
+           EvalDayMonthPiDecimalRoundOnGpu(state, input, fn, lname, site, out_col) ||
            expr_eval_detail::EvalDynamicScalarFuncOnGpu(state, input, fn, lname, site, out_col);
 }
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Single source of truth for GPU expression capability classification shared across
 // planner aggregate-filter validation, fragment expression admission, and fail-loud
@@ -730,26 +731,10 @@ inline bool MatchZeroMatListVarcharFusion(const BoundFunctionExpression &fn,
     return true;
 }
 
-inline bool ParsePrintfWidthAndPrecLocal(const std::string &s, size_t &pos, uint8_t &flags,
-                                         uint32_t &w, uint32_t &p) {
-    w = p = 0u;
-    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
-        w = w * 10u + static_cast<uint32_t>(s[pos++] - '0');
-        if (w > 255u) return false;
-    }
-    if (pos < s.size() && s[pos] == '.') {
-        ++pos;
-        flags |= 16u;
-        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
-            p = p * 10u + static_cast<uint32_t>(s[pos++] - '0');
-            if (p > 64u) return false;
-        }
-    }
-    return true;
-}
-
 inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpression &fn,
-                                                      const std::string &name) {
+                                                      const std::string &name,
+                                                      CompiledFormatPlan *out = nullptr) {
+    namespace fmt_rules = ::tenzza::common::text::printf_cast;
     if ((name != "printf" && name != "format") || fn.children.empty() || !fn.children[0] ||
         fn.return_type.id() != LogicalTypeId::VARCHAR) {
         return false;
@@ -769,18 +754,27 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
             return false;
         }
     }
-    if (f0_id == LogicalTypeId::SQLNULL) {
+    if (f0_id == LogicalTypeId::SQLNULL || fn.children[0]->Cast<BoundConstantExpression>().value.IsNull()) {
+        if (out) out->always_null = true;
         return true;
     }
-    const Value &fv = fn.children[0]->Cast<BoundConstantExpression>().value;
-    if (fv.IsNull()) {
-        return true;
-    }
-    const std::string fmt = StringValue::Get(fv);
+    const auto &fmt = StringValue::Get(fn.children[0]->Cast<BoundConstantExpression>().value);
     const size_t num_args = fn.children.size() - 1u;
-    std::vector<bool> arg_used(num_args, false);
-    auto is_flt = [](char ch) {
-        return ch == 'f' || ch == 'F' || ch == 'e' || ch == 'E' || ch == 'g' || ch == 'G';
+    std::vector<bool> used(num_args, false);
+    auto literal = [&](char c) {
+        if (!out) return;
+        if (out->pieces.empty() || out->pieces.back().arg_idx) out->pieces.emplace_back();
+        out->pieces.back().literal.push_back(c);
+    };
+    auto field = [&](size_t idx, const fmt_rules::FmtSpecDesc &spec, bool plain, bool signed_view) {
+        used[idx] = true;
+        if (!out) return;
+        out->pieces.emplace_back();
+        auto &piece = out->pieces.back();
+        piece.arg_idx = idx + 1u;
+        piece.has_spec = !plain;
+        piece.reinterpret_signed = signed_view;
+        piece.spec = spec;
     };
     auto is_sint = [](const LogicalType &t) {
         return t.IsIntegral() && t.id() != LogicalTypeId::HUGEINT &&
@@ -801,41 +795,28 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
                id == LogicalTypeId::BLOB;
     };
     if (name == "printf") {
-        size_t next_arg = 0u;
-        for (size_t i = 0u; i < fmt.size(); ++i) {
-            if (fmt[i] != '%') continue;
-            if (i + 1u >= fmt.size()) return false;
-            if (fmt[i + 1u] == '%') { ++i; continue; }
-            size_t j = i + 1u;
-            uint8_t fl = 0u;
-            while (j < fmt.size()) {
-                const char fc = fmt[j];
-                if (fc == '-' || fc == '+' || fc == ' ' || fc == '0' || fc == '#') {
-                    ++j;
-                } else {
-                    break;
-                }
-            }
-            uint32_t w = 0u, pr = 0u;
-            if (!ParsePrintfWidthAndPrecLocal(fmt, j, fl, w, pr)) return false;
-            const size_t ls = j;
-            while (j < fmt.size() && fmt[j] == 'l') ++j;
-            if (j >= fmt.size() || j - ls > 2u || next_arg >= num_args ||
-                !fn.children[1u + next_arg]) {
+        if (fmt.size() > UINT32_MAX) return false;
+        size_t next = 0u;
+        const auto *bytes = reinterpret_cast<const uint8_t *>(fmt.data());
+        for (uint32_t i = 0u; i < fmt.size();) {
+            if (fmt[i] != '%') { literal(fmt[i++]); continue; }
+            if (i + 1u < fmt.size() && fmt[i + 1u] == '%') { literal('%'); i += 2u; continue; }
+            fmt_rules::FmtSpecDesc spec{};
+            if (next >= num_args || !fmt_rules::ReadPrintfSpec(bytes, static_cast<uint32_t>(fmt.size()), i, spec))
                 return false;
+            const LogicalType &at = fn.children[1u + next]->return_type;
+            if (at.id() == LogicalTypeId::SQLNULL) {
+                if (out) out->always_null = true;
+                return true;
             }
-            const char sp = fmt[j];
-            const bool is_isp = (sp == 'd' || sp == 'i' || sp == 'u' || sp == 'x' ||
-                                 sp == 'X' || sp == 'o');
-            if (sp != 's' && !is_isp && !is_flt(sp)) return false;
-            const LogicalType &at = fn.children[1u + next_arg]->return_type;
-            if (at.id() == LogicalTypeId::SQLNULL) return true;
-            if ((sp == 's' && (j != ls || !is_str_arg(at.id()))) ||
-                (is_isp && !is_sint(at)) || (is_flt(sp) && !is_fdec(at))) {
-                return false;
-            }
-            arg_used[next_arg++] = true;
-            i = j;
+            if (spec.conv == 's' ? !is_str_arg(at.id()) :
+                (fmt_rules::IsFloatConv(spec.conv) ? !is_fdec(at) : !is_sint(at))) return false;
+            const auto id = at.id();
+            const bool is_u = id == LogicalTypeId::UTINYINT || id == LogicalTypeId::USMALLINT ||
+                              id == LogicalTypeId::UINTEGER || id == LogicalTypeId::UBIGINT;
+            const bool plain = !spec.int_bits && !spec.flags && !spec.width && !spec.align &&
+                               (spec.conv == 's' || spec.conv == 'd' || (spec.conv == 'u' && is_u));
+            field(next++, spec, plain, plain && spec.conv == 'd' && id == LogicalTypeId::UBIGINT);
         }
     } else {
         size_t auto_idx = 0u;
@@ -843,7 +824,7 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
         for (size_t i = 0u; i < fmt.size(); ++i) {
             const char c = fmt[i];
             if (c == '{') {
-                if (i + 1u < fmt.size() && fmt[i + 1u] == '{') { ++i; continue; }
+                if (i + 1u < fmt.size() && fmt[i + 1u] == '{') { literal('{'); ++i; continue; }
                 const size_t close = fmt.find('}', i + 1u);
                 if (close == std::string::npos) return false;
                 const std::string in = fmt.substr(i + 1u, close - i - 1u);
@@ -867,54 +848,41 @@ inline bool IsKeyEncodedPrintfOrFormatHandledNatively(const BoundFunctionExpress
                 }
                 if (idx >= num_args || !fn.children[1u + idx]) return false;
                 const LogicalType &at = fn.children[1u + idx]->return_type;
-                if (at.id() == LogicalTypeId::SQLNULL) return true;
-                if (col != std::string::npos && !sp.empty()) {
-                    size_t k = 0u;
-                    uint8_t fl = 0u;
-                    auto is_al = [](char ch) { return ch == '<' || ch == '>' || ch == '^'; };
-                    if (sp.size() >= 2u && is_al(sp[1])) {
-                        if (static_cast<unsigned char>(sp[0]) >= 0x80u) return false;
-                        k = 2u;
-                    } else if (is_al(sp[0])) {
-                        k = 1u;
-                    }
-                    if (k < sp.size() && (sp[k] == '+' || sp[k] == '-' || sp[k] == ' ')) ++k;
-                    if (k < sp.size() && sp[k] == '#') ++k;
-                    if (k < sp.size() && sp[k] == '0') ++k;
-                    uint32_t w = 0u, pr = 0u;
-                    if (!ParsePrintfWidthAndPrecLocal(sp, k, fl, w, pr)) return false;
-                    char cv = (k < sp.size()) ? sp[k++] : 0;
-                    if (k != sp.size()) return false;
-                    if (cv == 0) {
-                        if (is_sint(at)) cv = 'd';
-                        else if (is_fdec(at)) return false;
-                        else cv = 's';
-                    }
-                    const bool is_ic = (cv == 'd' || cv == 'b' || cv == 'o' ||
-                                        cv == 'x' || cv == 'X');
-                    if ((!is_ic && !is_flt(cv) && cv != 's') ||
-                        (cv == 's' && !is_str_arg(at.id())) ||
-                        (is_ic && ((fl & 16u) || !is_sint(at))) ||
-                        (is_flt(cv) && !is_fdec(at))) {
+                if (at.id() == LogicalTypeId::SQLNULL) {
+                    if (out) out->always_null = true;
+                    return true;
+                }
+                fmt_rules::FmtSpecDesc spec{};
+                if (!sp.empty()) {
+                    const uint8_t fallback = is_sint(at) ? 'd' : (is_fdec(at) ? 0u : 's');
+                    if (sp.size() > UINT32_MAX || !fmt_rules::ParseFormatSpec(
+                            reinterpret_cast<const uint8_t *>(sp.data()), static_cast<uint32_t>(sp.size()),
+                            fallback, spec)) return false;
+                    const uint8_t cv = spec.conv;
+                    if (cv == 's') {
+                        if (!is_str_arg(at.id())) return false;
+                    } else if (fmt_rules::IsFloatConv(cv)) {
+                        if (!is_fdec(at)) return false;
+                    } else if (cv == 'u' || !is_sint(at) || (spec.flags & fmt_rules::kFmtFlagHasPrec)) {
                         return false;
                     }
                 }
-                arg_used[idx] = true;
+                field(idx, spec, sp.empty(), false);
                 i = close;
             } else if (c == '}') {
-                if (i + 1u < fmt.size() && fmt[i + 1u] == '}') { ++i; continue; }
+                if (i + 1u < fmt.size() && fmt[i + 1u] == '}') { literal('}'); ++i; continue; }
                 return false;
-            }
+            } else literal(c);
         }
     }
     for (size_t a = 0u; a < num_args; ++a) {
-        if (!arg_used[a]) {
-            if (!fn.children[1u + a] || fn.children[1u + a]->return_type.IsNested() ||
-                !ResolveColumnType(fn.children[1u + a]->return_type).Supported()) {
-                return false;
-            }
-        }
+        if (used[a]) continue;
+        const auto &arg = *fn.children[1u + a];
+        if (arg.return_type.IsNested() || !ResolveColumnType(arg.return_type).Supported()) return false;
+        if (out && arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+            arg.Cast<BoundConstantExpression>().value.IsNull()) out->always_null = true;
     }
+    if (out) out->arg_used = std::move(used);
     return true;
 }
 
