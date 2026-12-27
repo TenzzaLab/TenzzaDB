@@ -9,7 +9,6 @@
 #include "plan/gpu_capability_contract.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_join_api.h"
-#include "tenzza_string_api.h"
 #include "tenzza_window_api.h"
 
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -17,15 +16,12 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace duckdb {
 namespace tenzza {
 
 // 1. Unified GPU NFA Regex
-bool ValidateRegexNfaWithEngine(const std::string &pattern, const std::string *rewrite_or_null,
-                                const std::string &options, TenzzaRegexNfaMode mode, int32_t group_idx);
 bool EvalM4RegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                          ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt = nullptr);
 
