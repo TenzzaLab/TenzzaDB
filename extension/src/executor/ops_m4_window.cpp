@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Window status handling: MITNAR-1.0, TenzzaLab 2026.
 // M4 Tier-1 General Standard SQL Window GPU Executor (strict -std=c++11).
 // Implements bounded RANGE/GROUPS, EXCLUDE {CURRENT ROW, GROUP, TIES},
 // IGNORE NULLS, and Window FILTER (WHERE ...) over tenzza_window_eval_general.
@@ -306,7 +307,7 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
                 continue;
             }
         }
-        ThrowOnWindowStatus(rc);
+        ThrowOnWindowStatus(rc, &spec);
         dst.row_count = dst_view.row_count;
         dst.byte_count = dst_view.byte_count;
         dst.has_nulls = (dst_view.has_nulls != 0u);

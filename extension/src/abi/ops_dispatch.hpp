@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Window status handling: MITNAR-1.0, TenzzaLab 2026.
 // Lazy dlsym runtime bridge for native GPU Grouped Aggregation (A0..A8),
 // Hash/Range/NLJ Join (J1..J6), Multi-Key Sort/TopN, and Window/SetOps C ABIs
 // in libtenzza_engine.{so,dylib}, plus idempotent KernelRegistry variant registration
@@ -366,6 +367,7 @@ void ThrowOnJoinStatus(int32_t status);
 void ThrowOnAggStatus(int32_t status);
 void ThrowOnSortStatus(int32_t status);
 void ThrowOnWindowStatus(int32_t status);
+void ThrowOnWindowStatus(int32_t status, const TenzzaWindowSpec *specs, uint32_t count = 1u);
 void ThrowOnSetOpStatus(int32_t status);
 
 // Checked dispatch wrappers invoking resolved libtenzza_engine C ABI symbols.

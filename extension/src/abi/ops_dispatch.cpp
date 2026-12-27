@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Window status handling: MITNAR-1.0, TenzzaLab 2026.
 // Lazy runtime dlsym bridge for native GPU Grouped Aggregation (A0..A8),
 // Hash/Range/NLJ Join (J1..J6), Multi-Key Sort/TopN, and Window/SetOps C ABIs
 // in libtenzza_engine.{so,dylib}, plus idempotent KernelRegistry variant registration
@@ -852,8 +853,25 @@ void ThrowOnSortStatus(int32_t status) {
 }
 
 void ThrowOnWindowStatus(int32_t status) {
+    ThrowOnWindowStatus(status, nullptr, 0u);
+}
+
+void ThrowOnWindowStatus(int32_t status, const TenzzaWindowSpec *specs, uint32_t count) {
+    // The frozen ABI assigns -11 to both cancellation and invalid NTILE
+    // buckets. Only a batch containing NTILE can raise the latter. A real
+    // interruption still takes precedence at the query cancellation bridge,
+    // which checks the client and token on every exceptional pipeline exit.
     if (status == TENZZA_ERR_CANCELLED) {
-        throw InterruptException();
+        bool may_be_bucket_error = false;
+        if (status == TENZZA_WIN_ERR_BUCKET_COUNT && specs) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (specs[i].func_kind == TENZZA_WIN_NTILE) {
+                    may_be_bucket_error = true;
+                    break;
+                }
+            }
+        }
+        if (!may_be_bucket_error) throw InterruptException();
     }
     switch (static_cast<TenzzaWindowStatus>(status)) {
     case TENZZA_WIN_OK:
@@ -1153,7 +1171,7 @@ void DispatchWindow(const TenzzaTableDesc &input_table,
     }
     const int32_t status =
         api.window_eval(&input_table, &spec, &dst_out, device_id);
-    ThrowOnWindowStatus(status);
+    ThrowOnWindowStatus(status, &spec);
 }
 
 void DispatchWindowBounded(const TenzzaTableDesc &input_table,
@@ -1167,7 +1185,7 @@ void DispatchWindowBounded(const TenzzaTableDesc &input_table,
     }
     const int32_t status = api.window_eval_bounded(
         &input_table, &spec, bounds_or_null, &dst_out, device_id);
-    ThrowOnWindowStatus(status);
+    ThrowOnWindowStatus(status, &spec);
 }
 
 void DispatchWindowQualifyTopK(const TenzzaTableDesc &input_table,
@@ -1184,7 +1202,7 @@ void DispatchWindowQualifyTopK(const TenzzaTableDesc &input_table,
     const int32_t status = api.window_qualify_topk(
         &input_table, &spec, qualify_k, strict_lt, d_out_row_ids, h_out_count,
         out_rank_col_or_null, device_id);
-    ThrowOnWindowStatus(status);
+    ThrowOnWindowStatus(status, &spec);
 }
 
 void DispatchSetOp(const TenzzaTableDesc &lhs_table,
@@ -1229,7 +1247,7 @@ void DispatchWindowGeneral(const TenzzaTableDesc &input_table,
     }
     const int32_t status = api.window_eval_general(
         &input_table, &spec, &ext_frame, &dst_out, device_id);
-    ThrowOnWindowStatus(status);
+    ThrowOnWindowStatus(status, &spec);
 }
 
 void DispatchAggStringList(const TenzzaStringListAggSpec &spec,

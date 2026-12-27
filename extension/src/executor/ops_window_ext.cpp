@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Window status handling: MITNAR-1.0, TenzzaLab 2026.
 // Native GPU Extended Window Execution: bounded ROWS frames, FIRST/LAST_VALUE,
 // QUALIFY Top-K (`tenzza_window_qualify_topk`), lazy-payload QUALIFY, and
 // memory-bounded partitioned execution (zero TLS, explicit partition_depth).
@@ -117,10 +118,10 @@ DeviceColumn RunBoundedWin(ExecRuntimeState &st, const DeviceTable &work, const 
     for (int att = 0; att < 2; ++att) {
         TenzzaColumnView dv = dst.MakeMutableView(); dv.byte_count = cap; const int32_t rc = api.window_eval_bounded(&wd, &spec, bnds, &dv, st.device_id);
         if (rc == TENZZA_WIN_ERR_BUFFER_TOO_SMALL && att == 0) {
-            if (dv.byte_count > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) ThrowOnWindowStatus(rc);
+            if (dv.byte_count > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) ThrowOnWindowStatus(rc, &spec);
             cap = std::max<uint64_t>(64ULL, dv.byte_count); dst.data.Allocate(cap, st.device_id); dst.byte_count = cap; continue;
         }
-        ThrowOnWindowStatus(rc); st.RecordVariant("window.native_gpu", "native_window"); st.RecordKernelLaunch(1ULL);
+        ThrowOnWindowStatus(rc, &spec); st.RecordVariant("window.native_gpu", "native_window"); st.RecordKernelLaunch(1ULL);
         dst.row_count = dv.row_count; dst.byte_count = dv.byte_count; dst.has_nulls = (dv.has_nulls != 0u); return dst;
     }
     throw InternalException("Bounded VARCHAR window evaluation exhausted buffer retry attempts");
@@ -282,9 +283,15 @@ struct WindowBatch {
         const auto desc = use_frames ? WinDescIndexed(work, ins) : work.BuildTableDesc(ins);
         for (const auto &spec : specs) BindWindowAverageScale(work, spec, ins);
         for (auto &c : outputs) dest.push_back(c.MakeMutableView());
-        if (use_frames) ThrowOnWindowStatus(GetNativeAnalyticalApi().window_eval_frames(&desc, specs.data(), bounds.data(), static_cast<uint32_t>(specs.size()), dest.data(), st.device_id));
-        else if (specs.size() == 1u) DispatchWindow(desc, specs[0], dest[0], st.device_id);
-        else ThrowOnWindowStatus(GetNativeAnalyticalApi().window_eval_batch(&desc, specs.data(), static_cast<uint32_t>(specs.size()), dest.data(), st.device_id));
+        if (!use_frames && specs.size() == 1u) DispatchWindow(desc, specs[0], dest[0], st.device_id);
+        else {
+            const uint32_t count = static_cast<uint32_t>(specs.size());
+            const auto &api = GetNativeAnalyticalApi();
+            const int32_t rc = use_frames
+                ? api.window_eval_frames(&desc, specs.data(), bounds.data(), count, dest.data(), st.device_id)
+                : api.window_eval_batch(&desc, specs.data(), count, dest.data(), st.device_id);
+            ThrowOnWindowStatus(rc, specs.data(), count);
+        }
         st.RecordVariant("window.native_gpu", "native_window"); st.RecordKernelLaunch(1ULL);
         for (size_t i = 0u; i < outputs.size(); ++i) { outputs[i].row_count = dest[i].row_count; outputs[i].has_nulls = dest[i].has_nulls != 0; AppendWinOut(st, out, std::move(outputs[i]), exprs[i]->return_type); }
         work = DeviceTable(); specs.clear(); bounds.clear(); outputs.clear(); exprs.clear(); val_bytes = 0ULL; use_frames = false;
