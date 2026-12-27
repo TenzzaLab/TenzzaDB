@@ -272,6 +272,25 @@ inline void PeelProjectionsBelow(const ExecNode &parent, size_t max_depth,
     }
 }
 
+inline DeviceTable ApplyProjChain(ExecRuntimeState &state, const std::vector<const ExecNode *> &projs,
+                                  DeviceTable &&tbl) {
+    DeviceTable cur = std::move(tbl);
+    for (size_t p = projs.size(); p > 0u; --p) {
+        ScopedActivePlanGuard proj_guard(state, &projs[p - 1u]->phys_plan);
+        cur = ExecuteProjectionNodeWithInput(state, *projs[p - 1u], std::move(cur));
+    }
+    return cur;
+}
+
+void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_table,
+                           const std::vector<TenzzaAggKeySpec> &key_specs,
+                           const std::vector<TenzzaAggSpec> &agg_specs,
+                           const std::vector<LogicalType> &out_agg_types,
+                           const std::vector<TenzzaDType> &out_agg_dtypes,
+                           const std::vector<uint64_t> &out_agg_vcaps,
+                           int32_t variant_hint, const ops_detail::GroupedAggExecOptions &eff_opts,
+                           bool *vt_ptr, std::vector<DeviceColumn> &out_key_cols,
+                           std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &res_desc);
 uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl);
 bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var, ops_detail::PreparedAggItem &item_out, std::string *err_out = nullptr, bool typed_avg = false);
 struct SmallDomainExtractSpec {
@@ -285,6 +304,7 @@ DeviceColumn RestoreStrftimeKeyColumnOnGpu(ExecRuntimeState &state, const Device
 bool PrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &input_out, std::vector<int32_t> &narrowed_slot_for_key, std::vector<std::string> &narrowed_strftime_fmt_for_key, bool &empty_result_out);
 DeviceTable ExecuteAggregateViaGpuAggSink(ExecRuntimeState &state, const ExecNode &node, const ops_detail::GroupedAggExecOptions *override_opts, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null, int partition_depth = 0);
 DeviceTable ExecuteAggregateNodeOnTableAtDepth(ExecRuntimeState &state, const ExecNode &node, DeviceTable input, int partition_depth);
+bool ExecuteStreamingMorselAggDirect(ExecRuntimeState &state, const ExecNode &agg_node, AqeRuntimeDriver *aqe_driver_opt, const ops_detail::GroupedAggExecOptions *override_opts, DeviceTable &out_table);
 bool ExecuteScanFilterAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out, const ops_detail::GroupedAggExecOptions *override_opts = nullptr, bool require_streaming = false);
 bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out);
 

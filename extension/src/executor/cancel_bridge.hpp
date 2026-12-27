@@ -62,9 +62,7 @@ public:
 private:
     int32_t device_id_;
     uint64_t grant_id_;
-    uint64_t granted_vram_bytes_;
     uint64_t recommended_morsel_rows_;
-    uint8_t lane_;
     bool use_morsel_pipeline_;
 };
 

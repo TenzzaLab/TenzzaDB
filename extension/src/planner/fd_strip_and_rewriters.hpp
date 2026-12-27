@@ -18,8 +18,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -55,8 +57,27 @@ bool RemapBoundRefsAllowColRefInPlace(Expression &expr,
 
 // Pure AST analyzer & reduced-plan builder for FD & constant group-key stripping.
 // Returns true iff at least one redundant key can be stripped safely.
+bool TryBuildFdStrippedAggPlan(ClientContext *client_or_null, const ExecNode &node,
+                               bool groups_can_be_pruned, FdStrippedAggPlan &plan_out);
+
 bool TryBuildFdStrippedAggPlan(ClientContext &client, const ExecNode &node,
                                bool groups_can_be_pruned, FdStrippedAggPlan &plan_out);
+
+struct PrebuiltFdStrippedAggPlan {
+    std::shared_ptr<FdStrippedAggPlan> unpruned;
+    std::shared_ptr<FdStrippedAggPlan> pruned;
+};
+
+inline std::shared_ptr<const PrebuiltFdStrippedAggPlan>
+GetPrebuiltFdStrippedAggPlan(const PhysicalNodePlan &plan) {
+    return std::static_pointer_cast<const PrebuiltFdStrippedAggPlan>(
+        plan.prebuilt_fd_stripped_plan);
+}
+
+inline void SetPrebuiltFdStrippedAggPlan(PhysicalNodePlan &plan,
+                                         std::shared_ptr<PrebuiltFdStrippedAggPlan> payload) {
+    plan.prebuilt_fd_stripped_plan = std::static_pointer_cast<void>(std::move(payload));
+}
 
 // ---------------------------------------------------------------------------
 // 2. Constant-String CASE Enum-Key & Compressed-String CASE Rewriter
@@ -80,6 +101,25 @@ bool TryBuildCaseEnumRewrittenAggNode(const ExecNode &node, bool has_precomputed
                                       ExecNode &rewritten_agg_out,
                                       std::vector<CaseEnumKeyDict> &key_dicts_out,
                                       ClientContext *context_or_null = nullptr);
+
+struct PrebuiltCaseEnumAggPlan {
+    ExecNode rewritten_agg;
+    std::vector<CaseEnumKeyDict> key_dicts;
+    bool requires_uncomputed_child;
+    std::shared_ptr<PrebuiltCaseEnumAggPlan> direct_only_for_precomp;
+
+    PrebuiltCaseEnumAggPlan() : requires_uncomputed_child(false) {}
+};
+
+inline std::shared_ptr<const PrebuiltCaseEnumAggPlan>
+GetPrebuiltCaseEnumAggPlan(const PhysicalNodePlan &plan) {
+    return std::static_pointer_cast<const PrebuiltCaseEnumAggPlan>(plan.prebuilt_case_enum_plan);
+}
+
+inline void SetPrebuiltCaseEnumAggPlan(PhysicalNodePlan &plan,
+                                       std::shared_ptr<PrebuiltCaseEnumAggPlan> payload) {
+    plan.prebuilt_case_enum_plan = std::static_pointer_cast<void>(std::move(payload));
+}
 
 // ---------------------------------------------------------------------------
 // 3. Conditional Zero-Literal VARCHAR CASE & Composite COUNT(DISTINCT) Matchers

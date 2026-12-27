@@ -3,6 +3,7 @@
 // Strict -std=c++11; ZERO SC-07 tier-flag tokens; ZERO SC-08 raw function.name lowering;
 // Planner-selected AotTemplateId::AggTinyAlu C ABI steering via TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS.
 
+#include "executor/expr_eval.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_e5_sip_helper.hpp"
@@ -44,12 +45,6 @@ using namespace ops_detail;
 namespace {
 
 using ast_analysis::InlineE3SlotProgram;
-
-struct ScopedNullPlanGuard {
-    ExecRuntimeState &st; const PhysicalNodePlan *prev;
-    explicit ScopedNullPlanGuard(ExecRuntimeState &s) : st(s), prev(s.active_node_plan) { st.active_node_plan = nullptr; }
-    ~ScopedNullPlanGuard() { st.active_node_plan = prev; }
-};
 
 void MarkActiveBaseSlots(const InlineE3SlotProgram *filt, const std::vector<InlineE3SlotProgram> &kprogs,
                          const std::vector<idx_t> &pkslots, const std::vector<PreparedAggItem> &items,
@@ -452,12 +447,12 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             else for (size_t bi = 0u; bi < base_node->output_types.size(); ++bi) b2f[bi] = bi;
             for (size_t i = 0u; i < nslots; ++i) { if (needed[i] == 0u) continue; auto it = b2f.find(generic_base_col_indices[i]); if (it == b2f.end()) return false; s2f[i] = static_cast<int64_t>(it->second); }
         }
-        DeviceTable ctbl; { ScopedNullPlanGuard g(state); ctbl = ExecuteExecNode(state, *froot); }
+        DeviceTable ctbl; { ScopedActivePlanGuard g(state, nullptr); ctbl = ExecuteExecNode(state, *froot); }
         EnsureHostTableUploadedToGpu(state, ctbl); if (ctbl.row_count == 0ULL) return (num_keys > 0u) ? emit_empty() : false;
         base_table.row_count = ctbl.row_count; base_table.device_id = state.device_id; ShareFilterBitmaskMeta(ctbl, base_table); base_table.columns.resize(nslots);
         for (size_t i = 0u; i < nslots; ++i) { if (s2f[i] < 0LL) continue; if (static_cast<size_t>(s2f[i]) >= ctbl.columns.size()) return false; base_table.columns[i] = ShareColumn(ctbl.columns[static_cast<size_t>(s2f[i])]); }
     } else {
-        DeviceTable ctbl; { ScopedNullPlanGuard g(state); ctbl = ExecuteExecNode(state, *base_node); }
+        DeviceTable ctbl; { ScopedActivePlanGuard g(state, nullptr); ctbl = ExecuteExecNode(state, *base_node); }
         EnsureHostTableUploadedToGpu(state, ctbl); if (num_keys > 0u && ctbl.row_count == 0ULL) return emit_empty();
         base_table.row_count = ctbl.row_count; base_table.device_id = state.device_id; ShareFilterBitmaskMeta(ctbl, base_table);
         base_table.columns.reserve(generic_base_col_indices.size());

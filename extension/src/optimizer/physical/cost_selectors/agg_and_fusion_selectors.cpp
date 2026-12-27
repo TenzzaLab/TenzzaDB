@@ -14,14 +14,20 @@
 #include "planner/gpu_fusion_boundary_planner.hpp"
 #include "storage/tzdb_table_function.hpp"
 
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace duckdb {
@@ -638,14 +644,90 @@ bool HasVerifiedOrBoundedGroupNdv(const ExecNode &agg_node,
     return trust_out != DataFeatureTrust::UnverifiedEstimate;
 }
 
-bool IsSingleCaseLiteralGroupKey(const ExecNode &agg_node) {
-    if (agg_node.groups.size() != 1u || !agg_node.groups[0] ||
-        agg_node.groups[0]->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+bool IsVarcharCaseEnumCandidate(const Expression &expr) {
+    if (expr.IsVolatile() || expr.HasSubquery()) {
         return false;
     }
-    uint64_t bound = 0ULL;
-    return ResolveExprDataFeatureTrust(*agg_node.groups[0], nullptr, &bound) ==
-           DataFeatureTrust::HardDomainBound;
+    const Expression *case_expr = &expr;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.children.size() != 1u || !fn.children[0] || !fn.PropagatesNullValues() ||
+            fn.HasParameter() ||
+            !StringUtil::StartsWith(CanonicalFuncName(fn), "__internal_compress_string_")) {
+            return false;
+        }
+        case_expr = fn.children[0].get();
+    }
+    if (case_expr->GetExpressionClass() != ExpressionClass::BOUND_CASE ||
+        case_expr->return_type.id() != LogicalTypeId::VARCHAR ||
+        !IsBinaryVarcharType(case_expr->return_type) ||
+        case_expr->IsVolatile() || case_expr->HasSubquery()) {
+        return false;
+    }
+    const BoundCaseExpression &ce = case_expr->Cast<BoundCaseExpression>();
+    if (ce.case_checks.empty() || ce.case_checks.size() > 63u) {
+        return false;
+    }
+    auto branch_ok = [](const Expression *br) -> bool {
+        if (br == nullptr) return true;
+        if (br->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
+        const Value &v = br->Cast<BoundConstantExpression>().value;
+        return v.IsNull() ||
+               (v.type().id() == LogicalTypeId::VARCHAR && IsBinaryVarcharType(br->return_type));
+    };
+    for (size_t i = 0u; i < ce.case_checks.size(); ++i) {
+        if (!ce.case_checks[i].when_expr || !ce.case_checks[i].then_expr ||
+            !branch_ok(ce.case_checks[i].then_expr.get())) {
+            return false;
+        }
+    }
+    return branch_ok(ce.else_expr.get());
+}
+
+bool HasCaseEnumVarcharGroupKey(const ExecNode &agg_node) {
+    if (agg_node.groups.empty() || agg_node.is_two_stage_gpu_agg) {
+        return false;
+    }
+    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
+        if (agg_node.groups[k] && IsVarcharCaseEnumCandidate(*agg_node.groups[k])) {
+            return true;
+        }
+    }
+    if (agg_node.children.size() != 1u || !agg_node.children[0]) {
+        return false;
+    }
+    const ExecNode &ch = *agg_node.children[0];
+    if (ch.kind != ExecNodeKind::PROJECTION || ch.is_scalar_subquery_error_guard ||
+        !ch.projection_map.empty() || ch.children.size() != 1u || !ch.children[0] ||
+        ch.expressions.empty() || ch.expressions.size() != ch.output_bindings.size() ||
+        ch.output_types.size() != ch.expressions.size()) {
+        return false;
+    }
+    std::unordered_map<uint64_t, size_t> proj_bmap;
+    proj_bmap.reserve(ch.output_bindings.size());
+    for (size_t s = 0u; s < ch.output_bindings.size(); ++s) {
+        proj_bmap[PackAggBindingKey(ch.output_bindings[s])] = s;
+    }
+    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
+        if (!agg_node.groups[k]) continue;
+        const Expression &ke = *agg_node.groups[k];
+        size_t ps = ch.expressions.size();
+        if (ke.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            const BoundColumnRefExpression &cr = ke.Cast<BoundColumnRefExpression>();
+            if (cr.depth == 0) {
+                auto it = proj_bmap.find(PackAggBindingKey(cr.binding));
+                if (it != proj_bmap.end()) ps = it->second;
+            }
+        } else if (ke.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            ps = static_cast<size_t>(ke.Cast<BoundReferenceExpression>().index);
+        }
+        if (ps < ch.expressions.size() && ch.expressions[ps] &&
+            ch.expressions[ps]->return_type == ke.return_type &&
+            IsVarcharCaseEnumCandidate(*ch.expressions[ps])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool IsPureCountStarUngrouped(const ExecNode &agg_node) {
@@ -663,6 +745,7 @@ bool IsPureCountStarUngrouped(const ExecNode &agg_node) {
 
 void StampAggDispatchAndGate(ExecNode &node,
                              ExecutionTier tier,
+                             bool has_forced_variant,
                              bool has_distinct,
                              bool has_extended_agg,
                              bool has_m4_general,
@@ -671,11 +754,15 @@ void StampAggDispatchAndGate(ExecNode &node,
         node.phys_plan.agg_dispatch = AggDispatchKind::StarJoinAgg;
     } else if (node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg) {
         node.phys_plan.agg_dispatch = AggDispatchKind::SubtreeMultiAgg;
+    } else if (tier == ExecutionTier::Tier2Spec && !has_forced_variant &&
+               HasCaseEnumVarcharGroupKey(node)) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
     } else if (node.has_grouping_sets || has_extended_agg || has_m4_general) {
         node.phys_plan.agg_dispatch = AggDispatchKind::ExtendedOrGroupingSets;
     } else if (has_distinct) {
         node.phys_plan.agg_dispatch = AggDispatchKind::CompositeCountDistinct;
-    } else if (!node.phys_plan.fd_stripped_group_indices.empty()) {
+    } else if (tier == ExecutionTier::Tier2Spec && !has_forced_variant &&
+               !node.phys_plan.fd_stripped_group_indices.empty()) {
         node.phys_plan.agg_dispatch = AggDispatchKind::FdStrippedAgg;
     } else if (node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped) {
         node.phys_plan.agg_dispatch = AggDispatchKind::DictLiftedAgg;
@@ -696,8 +783,6 @@ void StampAggDispatchAndGate(ExecNode &node,
         } else {
             node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
         }
-    } else if (tier == ExecutionTier::Tier2Spec && IsSingleCaseLiteralGroupKey(node)) {
-        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
     } else {
         node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
     }
@@ -1197,7 +1282,8 @@ void RunSelector3Recursive(ExecNode &node,
             }
             node.phys_plan.shape_encoding_policy = "scan_filter_proj";
             node.phys_plan.distribution_policy = "tier1_general";
-            StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general,
+            StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct,
+                                    has_extended_agg, has_m4_general,
                                     DataFeatureTrust::HardDomainBound);
             return;
         }
@@ -1252,7 +1338,8 @@ void RunSelector3Recursive(ExecNode &node,
                 node.phys_plan.unified_cost_alt_strategy = "fused_zeromat_star";
             }
         }
-        StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general,
+        StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct,
+                                has_extended_agg, has_m4_general,
                                 DataFeatureTrust::HardDomainBound);
         if (node.opt_prefer_zeromat_star) {
             node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
@@ -1318,8 +1405,8 @@ void RunSelector3Recursive(ExecNode &node,
         DataFeatureTrust t1_trust = DataFeatureTrust::UnverifiedEstimate;
         uint64_t t1_bound = 0ULL;
         (void)HasVerifiedOrBoundedGroupNdv(node, t1_trust, t1_bound);
-        StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general,
-                                t1_trust);
+        StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct,
+                                has_extended_agg, has_m4_general, t1_trust);
 
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedGlobal);
         aqe.allowed_agg_strategies.push_back(AggStrategy::HashGroupedPartitioned);
@@ -1466,7 +1553,8 @@ void RunSelector3Recursive(ExecNode &node,
         }
     }
 
-    StampAggDispatchAndGate(node, tier, has_distinct, has_extended_agg, has_m4_general, agg_trust);
+    StampAggDispatchAndGate(node, tier, !forced_variant.empty(), has_distinct, has_extended_agg,
+                            has_m4_general, agg_trust);
     if (node.opt_prefer_zeromat_star) {
         node.phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
     }

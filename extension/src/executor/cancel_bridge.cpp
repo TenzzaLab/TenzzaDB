@@ -215,9 +215,7 @@ ScopedGpuAdmission::ScopedGpuAdmission(const ClientContext &client,
                                        bool allow_morsel_spill)
     : device_id_(device_id),
       grant_id_(0ULL),
-      granted_vram_bytes_(0ULL),
       recommended_morsel_rows_(0ULL),
-      lane_(static_cast<uint8_t>(TENZZA_ADMISSION_LANE_FAST)),
       use_morsel_pipeline_(false) {
     if (client.interrupted) {
         throw InterruptException();
@@ -251,9 +249,7 @@ ScopedGpuAdmission::ScopedGpuAdmission(const ClientContext &client,
         return;
     }
     grant_id_ = grant.grant_id;
-    granted_vram_bytes_ = grant.granted_vram_bytes;
     recommended_morsel_rows_ = grant.recommended_morsel_rows;
-    lane_ = grant.lane;
     use_morsel_pipeline_ = (grant.use_morsel_pipeline != 0u);
 }
 
