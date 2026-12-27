@@ -323,13 +323,20 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
         }
 
         const uint32_t batch_row_base = h_part_off[p_base];
-        const size_t row_buf_bytes = static_cast<size_t>(batch_rows) * sizeof(uint32_t);
+        size_t row_buf_bytes = 0u;
+        size_t row_buf_total = 0u;
+        if (!CheckedMul(static_cast<size_t>(batch_rows), sizeof(uint32_t), row_buf_bytes) ||
+            !CheckedMul(row_buf_bytes, static_cast<size_t>(3u), row_buf_total)) {
+            return TENZZA_AGG_OK;
+        }
         if (d_p_row_slots.bytes < row_buf_bytes) {
             if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             d_p_row_slots.Reset();
             d_p_row_gids.Reset();
             d_p_rep.Reset();
-            if (!d_p_row_slots.Alloc(row_buf_bytes, &tracker) ||
+            const uint64_t row_headroom = QueryL2RadixLiveHeadroomBytes(device_id, tracker);
+            if (static_cast<uint64_t>(row_buf_total) > row_headroom ||
+                !d_p_row_slots.Alloc(row_buf_bytes, &tracker) ||
                 !d_p_row_gids.Alloc(row_buf_bytes, &tracker) ||
                 !d_p_rep.Alloc(row_buf_bytes, &tracker)) {
                 return TENZZA_AGG_OK;
@@ -362,6 +369,8 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
                 if (!fits_batch ||
                     !d_p_entries.Alloc(need_entries, &tracker) ||
                     !d_p_slot_gid.Alloc(need_sgid, &tracker)) {
+                    d_p_entries.Reset();
+                    d_p_slot_gid.Reset();
                     if (cur_b > 1u) {
                         // Retry from the same p_base with a smaller single-partition batch.
                         cur_b = 1u;
@@ -370,11 +379,13 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
                         max_p_cap = NextPow2(
                             std::max<uint64_t>(256ULL, static_cast<uint64_t>(batch_max_p_rows) * 2ULL));
                         cur_ht_cap = std::min<uint64_t>(cur_ht_cap, max_p_cap);
-                        const size_t single_e = static_cast<size_t>(cur_ht_cap) * sizeof(uint64_t);
-                        const size_t single_s = static_cast<size_t>(cur_ht_cap) * sizeof(uint32_t);
+                        size_t single_e = 0u;
+                        size_t single_s = 0u;
                         const uint64_t single_headroom =
                             QueryL2RadixLiveHeadroomBytes(device_id, tracker);
-                        if (static_cast<uint64_t>(single_e) + static_cast<uint64_t>(single_s) >
+                        if (!CheckedMul(static_cast<size_t>(cur_ht_cap), sizeof(uint64_t), single_e) ||
+                            !CheckedMul(static_cast<size_t>(cur_ht_cap), sizeof(uint32_t), single_s) ||
+                            static_cast<uint64_t>(single_e) + static_cast<uint64_t>(single_s) >
                                 single_headroom ||
                             !d_p_entries.Alloc(single_e, &tracker) ||
                             !d_p_slot_gid.Alloc(single_s, &tracker)) {
@@ -999,7 +1010,13 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
             use_packed16 = false;
         }
         if (!use_packed16) {
-            if (!d_part_rows.Alloc(static_cast<size_t>(total_passing) * sizeof(uint32_t), &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+            size_t part_rows_bytes = 0u;
+            const uint64_t rows_headroom = QueryL2RadixLiveHeadroomBytes(device_id, tracker);
+            if (!CheckedMul(static_cast<size_t>(total_passing), sizeof(uint32_t), part_rows_bytes) ||
+                static_cast<uint64_t>(part_rows_bytes) > rows_headroom ||
+                !d_part_rows.Alloc(part_rows_bytes, &tracker)) {
+                return TENZZA_AGG_ERR_UNSUPPORTED;
+            }
             BmRadixPartKernel<true><<<hist_blocks, kBlockThreads, 0, stream>>>(
                 d_plan_ptr, n, num_parts, d_boff.As<uint32_t>(), d_part_rows.As<uint32_t>(), d_flags.As<uint32_t>());
             if (HipFail(hipGetLastError()) || !SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
