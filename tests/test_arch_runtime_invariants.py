@@ -2341,3 +2341,145 @@ def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
             _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
     finally:
         con_gpu.close()
+def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Law 4: exact 26-col tenzza_status(), profile/EXPLAIN attribution, & [OWNER:AQE_RUNTIME] triggers."""
+    device = _GPU_DEVICE
+    assert device is not None
+    monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    setup_sql = (
+        "CREATE TEMP TABLE law4_t AS SELECT i::INTEGER AS id, (i % 16)::TINYINT AS tiny_k, "
+        "(i * 3 + 7)::BIGINT AS val, ('str_' || (i % 1000)::VARCHAR) AS s FROM range(100000) t(i)"
+    )
+    sql_a1 = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law4_t WHERE val > 0 GROUP BY tiny_k"
+    sql_mad = "SELECT LOWER(s) AS ls, MAD(val) AS m FROM law4_t GROUP BY LOWER(s) ORDER BY ls LIMIT 8"
+
+    oracle = duckdb.connect(":memory:", config={"threads": "2"})
+    try:
+        oracle.execute(setup_sql)
+        exp_a1 = sorted(oracle.execute(sql_a1).fetchall())
+        exp_mad = oracle.execute(sql_mad).fetchall()
+    finally:
+        oracle.close()
+
+    con = tenzza.connect(":memory:", mode="gpu", device=device, require_native=True, cpu_threads=2)
+    try:
+        con.execute(setup_sql)
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET explain_output = 'all'")
+        con.execute("SET tenzza_disable_specializations = false")
+        con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
+
+        phys_text = "\n".join(
+            str(v)
+            for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql_a1).fetchall()
+            if k == "physical_plan"
+        )
+        for tok in ("physical_strategies", "stages", "agg.a1_smem_direct", "distribution_policy"):
+            assert tok in phys_text, f"Missing {tok!r} in EXPLAIN (FORMAT JSON):\n{phys_text}"
+
+        _assert_rows_equal(sorted(con.execute(sql_a1).fetchall()), exp_a1, "law4_a1_hard_domain")
+
+        cur = con.execute("SELECT * FROM tenzza_status()")
+        cols = [d[0] for d in cur.description]
+        assert len(cols) == 26, f"Expected locked 26-column tenzza_status(), got {len(cols)}: {cols}"
+        st = dict(zip(cols, cur.fetchone()))
+        assert st.get("selected_engine") == "tenzza" and int(st.get("cpu_fallback_executions", 0)) == 0, st
+        assert _extract_host_scalar_rows(st) == 0, st
+        plan_json = json.loads(str(st["last_plan_json"]))
+        for k in ("dispatch", "aot_gate_class", "data_feature_trust", "owner_component"):
+            assert k in plan_json, f"Missing {k!r} in last_plan_json: {plan_json}"
+        assert str(plan_json["owner_component"]).startswith("[OWNER:"), plan_json
+
+        prof = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        assert prof.get("dispatch") and prof.get("aot_gate_class") == "DataFeatureDependent", prof
+        assert prof.get("data_feature_trust") == "HardDomainBound", prof
+        assert str(prof.get("owner_component", "")).startswith("[OWNER:"), prof
+        assert isinstance(prof.get("aqe_triggers"), list), prof
+
+        # DS=1 partitioned/chunked MAD must emit [OWNER:AQE_RUNTIME] trigger with 0 self-transitions
+        con.execute("SET tenzza_disable_rule = ''")
+        con.execute("SET tenzza_disable_specializations = true")
+        _assert_rows_equal(con.execute(sql_mad).fetchall(), exp_mad, "law4_ds1_aqe_mad")
+        st_mad = tenzza.status(con)
+        assert int(st_mad.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_mad) == 0, st_mad
+        prof_mad = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        triggers = prof_mad.get("aqe_triggers", [])
+        assert len(triggers) >= 1, f"Expected [OWNER:AQE_RUNTIME] trigger under DS=1: {prof_mad}"
+        for tr in triggers:
+            assert "[OWNER:AQE_RUNTIME]" in str(tr.get("reason", "")), tr
+            assert tr.get("from_strategy") != tr.get("to_strategy"), f"Self-transition AQE trigger: {tr}"
+    finally:
+        con.close()
+
+
+def test_law3_conservative_aot_runtime_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Law 3: UnverifiedEstimate refuses Class-B AOT; HardDomainBound & ShapeOrEncodingOnly succeed."""
+    device = _GPU_DEVICE
+    assert device is not None
+    monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    setup_sql = (
+        "CREATE TEMP TABLE law3_t AS SELECT i::INTEGER AS id, (i % 16)::TINYINT AS tiny_k, "
+        "(i % 2 = 0)::BOOLEAN AS bool_k, (i % 50000)::INTEGER AS hi_k, (i * 3 + 7)::BIGINT AS val "
+        "FROM range(100000) t(i)"
+    )
+    sql_unv = "SELECT hi_k, SUM(val)::BIGINT AS sv FROM law3_t WHERE (val % 11) < 6 GROUP BY hi_k"
+    sql_bool = "SELECT bool_k, SUM(val)::BIGINT AS sv FROM law3_t GROUP BY bool_k"
+    sql_alu = "SELECT id, (val * 2 + 5)::BIGINT AS x FROM law3_t WHERE val > 100"
+    sql_sagg = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law3_t GROUP BY tiny_k"
+
+    oracle = duckdb.connect(":memory:", config={"threads": "2"})
+    try:
+        oracle.execute(setup_sql)
+        exp_unv = sorted(oracle.execute(sql_unv).fetchall())
+        exp_bool = sorted(oracle.execute(sql_bool).fetchall())
+        exp_alu = oracle.execute(sql_alu + " ORDER BY id LIMIT 64").fetchall()
+        exp_sagg = sorted(oracle.execute(sql_sagg).fetchall())
+    finally:
+        oracle.close()
+
+    con = tenzza.connect(":memory:", mode="gpu", device=device, require_native=True, cpu_threads=2)
+    try:
+        con.execute(setup_sql)
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET explain_output = 'all'")
+        con.execute("SET tenzza_disable_specializations = false")
+
+        # 1. Unverified post-filter selectivity refuses Class-B DataFeatureDependent AOT (no cliff)
+        con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
+        exp_unv_plan = "\n".join(
+            str(v)
+            for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql_unv).fetchall()
+            if k == "physical_plan"
+        )
+        assert "agg.a1_smem_direct" not in exp_unv_plan, exp_unv_plan
+        _assert_rows_equal(sorted(con.execute(sql_unv).fetchall()), exp_unv, "law3_unverified_post_filter")
+        prof_unv = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_unv = tenzza.status(con)
+        assert prof_unv.get("data_feature_trust") == "UnverifiedEstimate", prof_unv
+        assert prof_unv.get("aot_gate_class") != "DataFeatureDependent", prof_unv
+        assert int(st_unv.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_unv) == 0, st_unv
+
+        # 2. HardDomainBound (BOOLEAN) & ShapeOrEncodingOnly (TinyAlu, AggTinyAlu) pass with parity
+        _assert_rows_equal(sorted(con.execute(sql_bool).fetchall()), exp_bool, "law3_hard_domain_bool")
+        prof_bool = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_bool = tenzza.status(con)
+        assert prof_bool.get("data_feature_trust") == "HardDomainBound", prof_bool
+        assert int(st_bool.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_bool) == 0, st_bool
+
+        con.execute("SET tenzza_disable_rule = ''")
+        _assert_rows_equal(sorted(con.execute(sql_alu).fetchall())[:64], exp_alu, "law3_shape_tiny_alu")
+        st_alu = tenzza.status(con)
+        assert st_alu.get("physical_variant") == "expr.tiny_alu", st_alu
+        assert int(st_alu.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_alu) == 0, st_alu
+
+        _assert_rows_equal(sorted(con.execute(sql_sagg).fetchall()), exp_sagg, "law3_shape_agg_tiny_alu")
+        prof_sagg = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_sagg = tenzza.status(con)
+        assert prof_sagg.get("aot_gate_class") == "ShapeOrEncodingOnly", prof_sagg
+        assert int(st_sagg.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_sagg) == 0, st_sagg
+    finally:
+        con.close()

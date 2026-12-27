@@ -73,90 +73,60 @@ void CheckTrue(bool cond, const std::string &msg, int line) {
 
 #define CHECK_TRUE(cond, msg) CheckTrue((cond), (msg), __LINE__)
 
-void LoadTenzzaStatic(DuckDB &db) {
-    TenzzaExtension ext;
-    ext.Load(db);
-}
-
+void LoadTenzzaStatic(DuckDB &db) { TenzzaExtension ext; ext.Load(db); }
 void DummyScalarFn(DataChunk & /*args*/, ExpressionState & /*state*/, Vector & /*result*/) {}
 
-unique_ptr<BoundFunctionExpression> MakeFuncExpr(const std::string &name,
-                                                 const LogicalType &ret_type,
+unique_ptr<BoundFunctionExpression> MakeFuncExpr(const std::string &name, const LogicalType &ret_type,
                                                  vector<unique_ptr<Expression>> args) {
     vector<LogicalType> arg_types;
-    for (size_t i = 0u; i < args.size(); ++i) {
-        arg_types.push_back(args[i]->return_type);
-    }
+    for (size_t i = 0u; i < args.size(); ++i) arg_types.push_back(args[i]->return_type);
     ScalarFunction sf(name, arg_types, ret_type, DummyScalarFn);
     return make_uniq<BoundFunctionExpression>(ret_type, sf, std::move(args), nullptr);
 }
 
-unique_ptr<BoundAggregateExpression> MakeAggExpr(const std::string &name,
-                                                 const LogicalType &ret_type,
+unique_ptr<BoundAggregateExpression> MakeAggExpr(const std::string &name, const LogicalType &ret_type,
                                                  vector<unique_ptr<Expression>> args) {
     vector<LogicalType> arg_types;
-    for (size_t i = 0u; i < args.size(); ++i) {
-        arg_types.push_back(args[i]->return_type);
-    }
+    for (size_t i = 0u; i < args.size(); ++i) arg_types.push_back(args[i]->return_type);
     AggregateFunction af(name, std::move(arg_types), ret_type, nullptr, nullptr, nullptr, nullptr, nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING);
-    return make_uniq<BoundAggregateExpression>(
-        af, std::move(args), nullptr, nullptr, AggregateType::NON_DISTINCT);
+    return make_uniq<BoundAggregateExpression>(af, std::move(args), nullptr, nullptr, AggregateType::NON_DISTINCT);
 }
 
 shared_ptr<ExecNode> LowerSqlToExecTree(Connection &con, const std::string &sql) {
     con.BeginTransaction();
-    Parser parser;
-    parser.ParseQuery(sql);
+    Parser parser; parser.ParseQuery(sql);
     CHECK_TRUE(!parser.statements.empty(), "parsed SQL statement: " + sql);
-    Planner planner(*con.context);
-    planner.CreatePlan(std::move(parser.statements[0]));
+    Planner planner(*con.context); planner.CreatePlan(std::move(parser.statements[0]));
     unique_ptr<LogicalOperator> plan = std::move(planner.plan);
-    Optimizer optimizer(*planner.binder, *con.context);
-    plan = optimizer.Optimize(std::move(plan));
+    Optimizer optimizer(*planner.binder, *con.context); plan = optimizer.Optimize(std::move(plan));
     std::string fail_reason;
     shared_ptr<ExecNode> root = LowerLogicalPlanToExecTree(*con.context, *plan, fail_reason);
     con.Commit();
-    if (!root) {
-        std::cerr << "[INFO] LowerLogicalPlanToExecTree failed for SQL (" << sql
-                  << "): " << fail_reason << std::endl;
-    }
+    if (!root) std::cerr << "[INFO] LowerLogicalPlanToExecTree failed for SQL (" << sql << "): " << fail_reason << std::endl;
     return root;
 }
 
 const ExecNode *FindFirstNodeOfKind(const ExecNode &node, ExecNodeKind kind) {
-    if (node.kind == kind) {
-        return &node;
-    }
+    if (node.kind == kind) return &node;
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c]) {
             const ExecNode *found = FindFirstNodeOfKind(*node.children[c], kind);
-            if (found != nullptr) {
-                return found;
-            }
+            if (found != nullptr) return found;
         }
     }
     return nullptr;
 }
 
-shared_ptr<ExecNode> MakeSyntheticScan(idx_t table_idx,
-                                       uint64_t est_rows,
-                                       const vector<LogicalType> &types,
+shared_ptr<ExecNode> MakeSyntheticScan(idx_t table_idx, uint64_t est_rows, const vector<LogicalType> &types,
                                        const std::vector<ColumnStatSummary> *preset_stats = nullptr) {
     shared_ptr<ExecNode> scan = make_shared_ptr<ExecNode>();
-    scan->kind = ExecNodeKind::SEQ_SCAN;
-    scan->original_type = LogicalOperatorType::LOGICAL_GET;
-    scan->table_index = table_idx;
-    scan->estimated_cardinality = est_rows;
-    scan->has_estimated_cardinality = true;
-    scan->output_types = types;
-    for (size_t i = 0u; i < types.size(); ++i) {
-        scan->output_bindings.push_back(ColumnBinding(table_idx, static_cast<idx_t>(i)));
-    }
+    scan->kind = ExecNodeKind::SEQ_SCAN; scan->original_type = LogicalOperatorType::LOGICAL_GET;
+    scan->table_index = table_idx; scan->estimated_cardinality = est_rows;
+    scan->has_estimated_cardinality = true; scan->output_types = types;
+    for (size_t i = 0u; i < types.size(); ++i) scan->output_bindings.push_back(ColumnBinding(table_idx, static_cast<idx_t>(i)));
     if (preset_stats != nullptr) {
-        scan->est_stats.populated = true;
-        scan->est_stats.est_rows = est_rows;
-        scan->est_stats.est_ndv = est_rows;
-        scan->est_stats.col_stats = *preset_stats;
+        scan->est_stats.populated = true; scan->est_stats.est_rows = est_rows;
+        scan->est_stats.est_ndv = est_rows; scan->est_stats.col_stats = *preset_stats;
     }
     return scan;
 }
@@ -2240,6 +2210,14 @@ void TestZt01ConservativeAotGateAndAttribution() {
     const GpuHardwareCostProfile hw8 = MakeTestDiscreteGpuHw(8ULL);
     PhysicalSelectorInput in; in.hw = hw8; in.hw_explicit = true; in.execution_tier = ExecutionTier::Tier2Spec;
     in.disabled_rules.push_back("SubtreeMultiAggRecognize");
+    auto mk_flt = [](const shared_ptr<ExecNode> &ch, size_t ci, ExpressionType cmp, int64_t v) {
+        auto f = make_shared_ptr<ExecNode>(); f->kind = ExecNodeKind::FILTER; f->children.push_back(ch);
+        f->output_bindings = ch->output_bindings; f->output_types = ch->output_types;
+        f->expressions.push_back(make_uniq<BoundComparisonExpression>(cmp,
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ch->output_bindings[ci]),
+            make_uniq<BoundConstantExpression>(Value::BIGINT(v))));
+        return f;
+    };
 
     // 1. Class-A ShapeOrEncodingOnly AOT (AggTinyAlu) activates on UnverifiedEstimate; A1 refuses.
     {
@@ -2258,13 +2236,7 @@ void TestZt01ConservativeAotGateAndAttribution() {
     {
         vector<LogicalType> tiny_t = {LogicalType::TINYINT, LogicalType::BIGINT}, bool_t = {LogicalType::BOOLEAN, LogicalType::BIGINT},
                             v_t = {LogicalType::VARCHAR, LogicalType::BIGINT}, i_t = {LogicalType::INTEGER, LogicalType::BIGINT};
-        auto s_tiny = MakeSyntheticScan(710, 500000ULL, tiny_t), f_tiny = make_shared_ptr<ExecNode>();
-        f_tiny->kind = ExecNodeKind::FILTER; f_tiny->children.push_back(s_tiny);
-        f_tiny->output_bindings = s_tiny->output_bindings; f_tiny->output_types = s_tiny->output_types;
-        f_tiny->expressions.push_back(make_uniq<BoundComparisonExpression>(
-            ExpressionType::COMPARE_GREATERTHAN,
-            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, s_tiny->output_bindings[1]),
-            make_uniq<BoundConstantExpression>(Value::BIGINT(0))));
+        auto s_tiny = MakeSyntheticScan(710, 500000ULL, tiny_t), f_tiny = mk_flt(s_tiny, 1u, ExpressionType::COMPARE_GREATERTHAN, 0);
         auto a_tiny = MakeSyntheticGroupedAgg(711, 712, f_tiny, 0u, 1u, 128ULL);
         PhysicalPlanSelectionReport r_tiny, r_bool, r_dict, r_aqe;
         CHECK_TRUE(PhysicalPlanSelector::Select(*a_tiny, in, r_tiny) && r_tiny.ok &&
@@ -2334,11 +2306,7 @@ void TestZt01ConservativeAotGateAndAttribution() {
         auto probe = MakeSyntheticScan(740, 2000000ULL, b2), build_s = MakeSyntheticScan(741, 10000000ULL, b2);
         build_s->est_stats.populated = true; build_s->est_stats.row_count_trust = DataFeatureTrust::StorageMetadataExact;
         build_s->est_stats.exact_row_upper_bound = 10000000ULL;
-        auto bf = make_shared_ptr<ExecNode>(); bf->kind = ExecNodeKind::FILTER; bf->children.push_back(build_s);
-        bf->output_bindings = build_s->output_bindings; bf->output_types = build_s->output_types;
-        bf->expressions.push_back(make_uniq<BoundComparisonExpression>(ExpressionType::COMPARE_EQUAL,
-            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, build_s->output_bindings[1]),
-            make_uniq<BoundConstantExpression>(Value::BIGINT(7))));
+        auto bf = mk_flt(build_s, 1u, ExpressionType::COMPARE_EQUAL, 7);
         bf->est_stats.populated = true; bf->est_stats.est_rows = 2000ULL;
         bf->est_stats.row_count_trust = DataFeatureTrust::StorageMetadataExact; bf->est_stats.exact_row_upper_bound = 10000000ULL;
         auto j_p01 = MakeSyntheticEquiJoin(JoinType::INNER, probe, bf);
@@ -2398,11 +2366,7 @@ void TestZt01ConservativeAotGateAndAttribution() {
         cs_iso[1].ndv_trust = DataFeatureTrust::StorageMetadataExact; cs_iso[1].is_rle_encoded_verified = true;
         auto s_iso = MakeSyntheticScan(750, 200000ULL, vv, &cs_iso);
         auto a_iso = MakeSyntheticGroupedAgg(751, 752, s_iso, 0u, 2u, 32ULL);
-        auto f_iso = make_shared_ptr<ExecNode>(); f_iso->kind = ExecNodeKind::FILTER; f_iso->children.push_back(s_iso);
-        f_iso->output_bindings = s_iso->output_bindings; f_iso->output_types = s_iso->output_types;
-        f_iso->expressions.push_back(make_uniq<BoundComparisonExpression>(ExpressionType::COMPARE_GREATERTHAN,
-            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, s_iso->output_bindings[2]),
-            make_uniq<BoundConstantExpression>(Value::BIGINT(5))));
+        auto f_iso = mk_flt(s_iso, 2u, ExpressionType::COMPARE_GREATERTHAN, 5);
         PhysicalPlanSelectionReport r_iso_a, r_iso_f;
         CHECK_TRUE(PhysicalPlanSelector::Select(*a_iso, in, r_iso_a) && r_iso_a.ok &&
                        a_iso->phys_plan.aot_template != AotTemplateId::DictDomainLift &&
@@ -2435,12 +2399,7 @@ void TestZt01ConservativeAotGateAndAttribution() {
         auto fp = MakeSyntheticScan(756, 2000000ULL, b2), dp = MakeSyntheticScan(757, 365ULL, b2);
         dp->est_stats.populated = true; dp->est_stats.row_count_trust = DataFeatureTrust::StorageMetadataExact;
         dp->est_stats.exact_row_upper_bound = 365ULL;
-        auto jp = MakeSyntheticEquiJoin(JoinType::INNER, fp, dp), fltp = make_shared_ptr<ExecNode>();
-        fltp->kind = ExecNodeKind::FILTER; fltp->children.push_back(jp);
-        fltp->output_bindings = jp->output_bindings; fltp->output_types = jp->output_types;
-        fltp->expressions.push_back(make_uniq<BoundComparisonExpression>(ExpressionType::COMPARE_GREATERTHAN,
-            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, jp->output_bindings[1]),
-            make_uniq<BoundConstantExpression>(Value::BIGINT(0))));
+        auto jp = MakeSyntheticEquiJoin(JoinType::INNER, fp, dp), fltp = mk_flt(jp, 1u, ExpressionType::COMPARE_GREATERTHAN, 0);
         auto ap = MakeSyntheticGroupedAgg(758, 759, fltp, 3u, 1u, 100ULL);
         PhysicalPlanSelectionReport rp;
         CHECK_TRUE(PhysicalPlanSelector::Select(*ap, in, rp) && rp.ok && ap->opt_prefer_zeromat_star &&
@@ -2459,27 +2418,70 @@ void TestZt01ConservativeAotGateAndAttribution() {
     }
 }
 
+void TestZt09DispatchEnumsAndConservativeGateInvariants() {
+    PhysicalNodePlan p;
+    p.scan_dispatch = ScanDispatchKind::TopNStoreScan; p.agg_dispatch = AggDispatchKind::FusedExprAgg;
+    p.join_dispatch = JoinDispatchKind::PartitionedHash; p.window_dispatch = WindowDispatchKind::QualifyTopK;
+    p.sort_dispatch = SortTopNDispatchKind::StreamingChunkedTopK; p.distinct_dispatch = DistinctDispatchKind::OrderedDistinctOn;
+    p.setop_dispatch = SetOpDispatchKind::ZeroUnpackVNativeSetOp;
+    CHECK_TRUE(std::string(ActiveDispatchName(ExecNodeKind::SEQ_SCAN, p)) == "TopNStoreScan" &&
+                   std::string(ActiveDispatchFieldKey(ExecNodeKind::SEQ_SCAN)) == "scan_dispatch" &&
+                   std::string(ActiveDispatchName(ExecNodeKind::AGGREGATE, p)) == "FusedExprAgg" &&
+                   std::string(ActiveDispatchFieldKey(ExecNodeKind::AGGREGATE)) == "agg_dispatch" &&
+                   std::string(ActiveDispatchName(ExecNodeKind::COMPARISON_JOIN, p)) == "PartitionedHash" &&
+                   std::string(ActiveDispatchFieldKey(ExecNodeKind::COMPARISON_JOIN)) == "join_dispatch" &&
+                   std::string(ActiveDispatchName(ExecNodeKind::WINDOW, p)) == "QualifyTopK" &&
+                   std::string(ActiveDispatchFieldKey(ExecNodeKind::WINDOW)) == "window_dispatch" &&
+                   std::string(ActiveDispatchName(ExecNodeKind::TOP_N, p)) == "StreamingChunkedTopK" &&
+                   std::string(ActiveDispatchFieldKey(ExecNodeKind::TOP_N)) == "sort_dispatch" &&
+                   std::string(ActiveDispatchName(ExecNodeKind::DISTINCT, p)) == "OrderedDistinctOn" &&
+                   std::string(ActiveDispatchFieldKey(ExecNodeKind::DISTINCT)) == "distinct_dispatch" &&
+                   std::string(ActiveDispatchName(ExecNodeKind::SET_OP, p)) == "ZeroUnpackVNativeSetOp" &&
+                   std::string(ActiveDispatchFieldKey(ExecNodeKind::SET_OP)) == "setop_dispatch",
+               "ZT-09: all 7 concrete dispatch enums + ActiveDispatchName/FieldKey");
+    CHECK_TRUE(std::string(ToString(AotGateClass::None)) == "None" &&
+                   std::string(ToString(AotGateClass::ShapeOrEncodingOnly)) == "ShapeOrEncodingOnly" &&
+                   std::string(ToString(AotGateClass::DataFeatureDependent)) == "DataFeatureDependent" &&
+                   std::string(ToString(DataFeatureTrust::UnverifiedEstimate)) == "UnverifiedEstimate" &&
+                   std::string(ToString(DataFeatureTrust::HardDomainBound)) == "HardDomainBound" &&
+                   std::string(ToString(DataFeatureTrust::StorageMetadataExact)) == "StorageMetadataExact" &&
+                   std::string(ToString(DataFeatureTrust::BuildSideMeasured)) == "BuildSideMeasured",
+               "ZT-09: AotGateClass & DataFeatureTrust ToString coverage");
+    PhysicalSelectorInput in; in.hw = MakeTestDiscreteGpuHw(8ULL); in.hw_explicit = true;
+    vector<LogicalType> t2 = {LogicalType::BIGINT, LogicalType::BIGINT};
+    auto s1 = MakeSyntheticScan(780, 50000ULL, t2), s2 = MakeSyntheticScan(781, 50000ULL, t2);
+    auto mk_op = [&](ExecNodeKind k, const shared_ptr<ExecNode> &c1, const shared_ptr<ExecNode> &c2) {
+        auto n = make_shared_ptr<ExecNode>(); n->kind = k; n->children.push_back(c1);
+        if (c2) n->children.push_back(c2);
+        n->output_bindings = c1->output_bindings; n->output_types = c1->output_types;
+        return n;
+    };
+    auto wn = mk_op(ExecNodeKind::WINDOW, s1, nullptr), tn = mk_op(ExecNodeKind::TOP_N, s1, nullptr);
+    auto dn = mk_op(ExecNodeKind::DISTINCT, s1, nullptr), sn = mk_op(ExecNodeKind::SET_OP, s1, s2);
+    tn->limit_val = 32LL; tn->has_limit = true; sn->original_type = LogicalOperatorType::LOGICAL_UNION;
+    PhysicalPlanSelectionReport rw, rt, rd, rs;
+    CHECK_TRUE(PhysicalPlanSelector::Select(*wn, in, rw) && rw.ok && wn->phys_plan.owner_component == OwnerComponent::OptimizerRoute &&
+                   PhysicalPlanSelector::Select(*tn, in, rt) && rt.ok && tn->phys_plan.sort_dispatch == SortTopNDispatchKind::RadixTopK &&
+                   PhysicalPlanSelector::Select(*dn, in, rd) && rd.ok && dn->phys_plan.distinct_dispatch == DistinctDispatchKind::StandardDistinct &&
+                   PhysicalPlanSelector::Select(*sn, in, rs) && rs.ok && sn->phys_plan.setop_dispatch == SetOpDispatchKind::ZeroUnpackVNativeSetOp &&
+                   wn->phys_plan.aot_gate_class != AotGateClass::DataFeatureDependent &&
+                   tn->phys_plan.aot_gate_class != AotGateClass::DataFeatureDependent,
+               "ZT-09: selector stamps Window/TopN/Distinct/SetOp dispatch & refuses Class-B on UnverifiedEstimate");
+}
+
 } // namespace
 
 int main() {
-    TestColumnStatsProviderAndCostHelpers();
-    TestPropagatePlanStatsAllOperators();
-    TestRuntimeStatsCacheAndAqeOverride();
-    TestPhysicalPassManagerAndFourRules();
-    TestVerifyPhysicalPlanInvariants();
-    TestTier1BaseVsTier2SpecSeparation();
-    TestPlannerSelectedAotAndFailClosedForcedVariant();
-    TestPlanningLatencyAndVramPrecheckAndMorselSizing();
-    TestAqePolicyOptimizerPipelineAndWhiteBoxJson();
-    TestReviewRegressionsP1AndP2();
-    TestZt01ConservativeAotGateAndAttribution();
-
+    TestColumnStatsProviderAndCostHelpers(); TestPropagatePlanStatsAllOperators();
+    TestRuntimeStatsCacheAndAqeOverride(); TestPhysicalPassManagerAndFourRules();
+    TestVerifyPhysicalPlanInvariants(); TestTier1BaseVsTier2SpecSeparation();
+    TestPlannerSelectedAotAndFailClosedForcedVariant(); TestPlanningLatencyAndVramPrecheckAndMorselSizing();
+    TestAqePolicyOptimizerPipelineAndWhiteBoxJson(); TestReviewRegressionsP1AndP2();
+    TestZt01ConservativeAotGateAndAttribution(); TestZt09DispatchEnumsAndConservativeGateInvariants();
     if (g_failures == 0) {
-        std::cout << "[PASS] tenzza_physical_plan_selector_test (Part 1 + Part 2 + ZT-01: all 11 suites passed)"
-                  << std::endl;
+        std::cout << "[PASS] tenzza_physical_plan_selector_test (Part 1 + Part 2 + ZT-01 + ZT-09: all 12 suites passed)" << std::endl;
         return 0;
     }
-    std::cerr << "[FAIL] tenzza_physical_plan_selector_test: " << g_failures << " failure(s)"
-              << std::endl;
+    std::cerr << "[FAIL] tenzza_physical_plan_selector_test: " << g_failures << " failure(s)" << std::endl;
     return 1;
 }

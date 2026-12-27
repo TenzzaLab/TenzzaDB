@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-CPU architectural invariants (SC-01, SC-02, SC-04, SC-07, SC-08, SC-09, SC-12, SC-18c).
+"""Pure-CPU architectural invariants (SC-01, SC-02, SC-04, SC-07, SC-08, SC-09, SC-12, SC-18c, SC-19a-d).
 
 Zero GPU imports or runtime initialization; runs purely over repository sources
 (and optionally inspects an already-built libtenzza_engine shared library via nm).
@@ -1025,4 +1025,662 @@ def test_pipeline_concurrency_and_stream0_sync_hygiene_sc18c() -> None:
     assert not tl_violations, (
         "SC-18c violation: thread_local mutable static in pipeline/aqe/operators:\n"
         + "\n".join(tl_violations)
+    )
+# ---------------------------------------------------------------------------
+# SC-19a: Zero Try[A-Z]* Definitions/Declarations & Zero ZT-TEMP-ALIAS in executor/
+# ---------------------------------------------------------------------------
+
+_SC19A_COMMENT_STR_RE = re.compile(
+    r'R"([^\s()\\]{0,16})\(.*?\)\1"'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|\'(?:\\.|[^\'\\])*\'"
+    r'|//[^\n]*'
+    r'|/\*.*?\*/',
+    re.DOTALL,
+)
+_SC19A_TOK_RE = re.compile(
+    r'""|\'\''
+    r'|::|->|&&|\|\||==|!=|<=|>=|<<|>>'
+    r'|[A-Za-z_][A-Za-z0-9_]*'
+    r'|[0-9][A-Za-z0-9_.]*'
+    r'|[^\s]',
+)
+_SC19A_TRY_NAME_RE = re.compile(r"^Try[A-Z][A-Za-z0-9_]*$")
+_SC19A_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SC19A_MACRO_TRY_DEF_RE = re.compile(r"^\s*#\s*define\s+(Try[A-Z][A-Za-z0-9_]*)\b", re.M)
+_SC19A_CTRL_FLOW_KW = frozenset(
+    {
+        "return",
+        "co_return",
+        "if",
+        "else",
+        "while",
+        "for",
+        "switch",
+        "case",
+        "do",
+        "throw",
+        "goto",
+        "new",
+        "delete",
+        "sizeof",
+        "alignof",
+        "typeid",
+    }
+)
+_SC19A_EXPR_ONLY_OPS = frozenset(
+    {
+        "||",
+        "=",
+        "==",
+        "!=",
+        "<=",
+        ">=",
+        "+",
+        "-",
+        "/",
+        "%",
+        "^",
+        "|",
+        "!",
+        "~",
+        "?",
+        ",",
+        "<<",
+        ">>",
+        ".",
+        "->",
+    }
+)
+_SC19A_TRAILING_QUAL_KW = frozenset({"const", "volatile", "override", "final", "mutable"})
+_SC19A_DECLTYPE_KW = frozenset({"decltype", "typeof", "__typeof__", "__attribute__"})
+
+
+def _strip_comments_and_mask_strings(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        nl = "\n" * tok.count("\n")
+        if tok.startswith("/"):
+            return nl
+        if tok.startswith("'"):
+            return "''" + nl
+        return '""' + nl
+
+    return _SC19A_COMMENT_STR_RE.sub(_repl, text)
+
+
+def _tokenize_cpp_without_preprocessor(cleaned: str) -> list[tuple[str, int]]:
+    out_lines: list[str] = []
+    in_pp = False
+    for line in cleaned.splitlines():
+        if in_pp:
+            out_lines.append("")
+            in_pp = line.rstrip().endswith("\\")
+            continue
+        if line.lstrip().startswith("#"):
+            out_lines.append("")
+            in_pp = line.rstrip().endswith("\\")
+            continue
+        out_lines.append(line)
+    tokens: list[tuple[str, int]] = []
+    for lineno, line in enumerate(out_lines, start=1):
+        for m in _SC19A_TOK_RE.finditer(line):
+            tokens.append((m.group(0), lineno))
+    return tokens
+
+
+def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
+    """Return (lineno, kind, name) for C++ Try[A-Z]* function defs/decls/macros (0 call FPs)."""
+    cleaned = _strip_comments_and_mask_strings(text)
+    hits: list[tuple[int, str, str]] = []
+    for m in _SC19A_MACRO_TRY_DEF_RE.finditer(cleaned):
+        hits.append((_line_number(cleaned, m.start()), "macro", m.group(1)))
+
+    toks = _tokenize_cpp_without_preprocessor(cleaned)
+    n = len(toks)
+    pdepth = 0
+    bdepth = 0
+    for i, (tok, lineno) in enumerate(toks):
+        if tok == "(":
+            pdepth += 1
+            continue
+        if tok == ")":
+            pdepth = max(0, pdepth - 1)
+            continue
+        if tok == "[":
+            bdepth += 1
+            continue
+        if tok == "]":
+            bdepth = max(0, bdepth - 1)
+            continue
+        if pdepth != 0 or bdepth != 0 or not _SC19A_TRY_NAME_RE.match(tok):
+            continue
+
+        # Optional template args <...> followed by '('
+        j = i + 1
+        if j < n and toks[j][0] == "<":
+            ad = 0
+            while j < n:
+                t = toks[j][0]
+                if t == "<":
+                    ad += 1
+                elif t == ">":
+                    ad -= 1
+                    if ad == 0:
+                        j += 1
+                        break
+                elif t in (";", "{", "}"):
+                    break
+                j += 1
+        if j >= n or toks[j][0] != "(":
+            continue
+
+        # Match balanced parameter list (...)
+        pd = 0
+        k = j
+        while k < n:
+            if toks[k][0] == "(":
+                pd += 1
+            elif toks[k][0] == ")":
+                pd -= 1
+                if pd == 0:
+                    break
+            k += 1
+        if k >= n or toks[k][0] != ")":
+            continue
+        rparen = k
+
+        # Skip trailing cv/ref/noexcept/override/final/attribute/trailing-return specifiers
+        m = rparen + 1
+        while m < n:
+            t = toks[m][0]
+            if t in _SC19A_TRAILING_QUAL_KW or t in ("&", "&&"):
+                m += 1
+            elif t in ("noexcept", "throw", "__attribute__"):
+                m += 1
+                if m < n and toks[m][0] == "(":
+                    pd2 = 0
+                    while m < n:
+                        if toks[m][0] == "(":
+                            pd2 += 1
+                        elif toks[m][0] == ")":
+                            pd2 -= 1
+                            if pd2 == 0:
+                                m += 1
+                                break
+                        m += 1
+            elif t == "[":
+                bd2 = 0
+                while m < n:
+                    if toks[m][0] == "[":
+                        bd2 += 1
+                    elif toks[m][0] == "]":
+                        bd2 -= 1
+                        if bd2 == 0:
+                            m += 1
+                            break
+                    m += 1
+            elif t == "->":
+                m += 1
+                ad2 = 0
+                pd2 = 0
+                while m < n:
+                    tt = toks[m][0]
+                    if tt == "(":
+                        pd2 += 1
+                    elif tt == ")":
+                        pd2 = max(0, pd2 - 1)
+                    elif tt == "<":
+                        ad2 += 1
+                    elif tt == ">":
+                        ad2 = max(0, ad2 - 1)
+                    elif pd2 == 0 and ad2 == 0 and tt in ("{", ";", "="):
+                        break
+                    m += 1
+            else:
+                break
+
+        if m >= n:
+            continue
+        term = toks[m][0]
+        if term == "{":
+            kind = "def"
+        elif term == ";":
+            kind = "decl"
+        elif (
+            term == "="
+            and m + 2 < n
+            and toks[m + 1][0] in ("0", "delete", "default")
+            and toks[m + 2][0] == ";"
+        ):
+            kind = "decl"
+        else:
+            continue
+
+        # Walk back over optional Scope<T>:: qualifier chain before TryName
+        name_start = i
+        while name_start >= 2 and toks[name_start - 1][0] == "::":
+            q = name_start - 2
+            if toks[q][0] == ">":
+                ad = 0
+                while q >= 0:
+                    if toks[q][0] == ">":
+                        ad += 1
+                    elif toks[q][0] == "<":
+                        ad -= 1
+                        if ad == 0:
+                            q -= 1
+                            break
+                    q -= 1
+            if q >= 0 and _SC19A_IDENT_RE.match(toks[q][0]):
+                name_start = q
+            else:
+                break
+        if name_start >= 1 and toks[name_start - 1][0] == "::":
+            name_start -= 1
+
+        # Reject member calls obj.TryFoo(...) or ptr->TryFoo(...)
+        if name_start >= 1 and toks[name_start - 1][0] in (".", "->"):
+            continue
+
+        # Collect prefix tokens back to statement boundary at depth 0
+        s = name_start - 1
+        pd_b = 0
+        bd_b = 0
+        ad_b = 0
+        while s >= 0:
+            t = toks[s][0]
+            if t == ")":
+                pd_b += 1
+            elif t == "(":
+                if pd_b == 0:
+                    break
+                pd_b -= 1
+            elif t == "]":
+                bd_b += 1
+            elif t == "[":
+                if bd_b == 0:
+                    break
+                bd_b -= 1
+            elif t == ">":
+                ad_b += 1
+            elif t == "<":
+                if ad_b > 0:
+                    ad_b -= 1
+            elif pd_b == 0 and bd_b == 0 and ad_b == 0 and t in (";", "{", "}", ":"):
+                break
+            s -= 1
+
+        prefix = [toks[idx][0] for idx in range(s + 1, name_start)]
+        if not prefix:
+            continue
+
+        # Skip leading template<...> or [[...]] attributes
+        pi = 0
+        while pi < len(prefix):
+            if prefix[pi] == "template" and pi + 1 < len(prefix) and prefix[pi + 1] == "<":
+                pi += 1
+                ad2 = 0
+                while pi < len(prefix):
+                    if prefix[pi] == "<":
+                        ad2 += 1
+                    elif prefix[pi] == ">":
+                        ad2 -= 1
+                        if ad2 == 0:
+                            pi += 1
+                            break
+                    pi += 1
+            elif prefix[pi] == "[":
+                bd2 = 0
+                while pi < len(prefix):
+                    if prefix[pi] == "[":
+                        bd2 += 1
+                    elif prefix[pi] == "]":
+                        bd2 -= 1
+                        if bd2 == 0:
+                            pi += 1
+                            break
+                    pi += 1
+            else:
+                break
+
+        ret_toks = prefix[pi:]
+        if not ret_toks:
+            continue
+
+        # Reject expression/control-flow prefixes
+        bad = False
+        pd2 = 0
+        ad2 = 0
+        last_top: str | None = None
+        for rt in ret_toks:
+            if rt == "(":
+                pd2 += 1
+                continue
+            if rt == ")":
+                pd2 = max(0, pd2 - 1)
+                if pd2 == 0:
+                    last_top = ")"
+                continue
+            if rt == "<":
+                ad2 += 1
+                continue
+            if rt == ">":
+                ad2 = max(0, ad2 - 1)
+                if ad2 == 0:
+                    last_top = ">"
+                continue
+            if pd2 > 0 or ad2 > 0:
+                continue
+            if rt in _SC19A_CTRL_FLOW_KW or rt in _SC19A_EXPR_ONLY_OPS:
+                bad = True
+                break
+            if rt[0].isdigit():
+                bad = True
+                break
+            last_top = rt
+        if bad or last_top is None:
+            continue
+
+        # Reject C-style cast prefix like (void)TryFoo(...), keeping decltype(...)/__attribute__(...)
+        if ret_toks[-1] == ")":
+            pd3 = 0
+            lp = len(ret_toks) - 1
+            while lp >= 0:
+                if ret_toks[lp] == ")":
+                    pd3 += 1
+                elif ret_toks[lp] == "(":
+                    pd3 -= 1
+                    if pd3 == 0:
+                        break
+                lp -= 1
+            if lp <= 0 or ret_toks[lp - 1] not in _SC19A_DECLTYPE_KW:
+                continue
+
+        if last_top not in (">", "*", "&", "&&", ")") and not _SC19A_IDENT_RE.match(last_top):
+            continue
+
+        # Distinguish short-circuit `cond && TryFoo(x);` from rvalue-ref decl `T &&TryFoo(int x);`
+        if kind == "decl" and last_top == "&&" and len(ret_toks) == 2:
+            param_toks = [toks[idx][0] for idx in range(j + 1, rparen)]
+            has_type_like_param = any(pt in ("const", "*", "&", "::") for pt in param_toks)
+            if not has_type_like_param:
+                continue
+
+        hits.append((lineno, kind, tok))
+    return hits
+
+
+def test_zero_try_route_probing_in_executor_sc19a() -> None:
+    """Enforce SC-19a: 0 Try[A-Z]* function defs/decls and 0 ZT-TEMP-ALIAS lines in executor/."""
+    exec_dir = REPO_ROOT / "extension" / "src" / "executor"
+    assert exec_dir.is_dir(), "extension/src/executor directory is missing"
+    files = list(_iter_source_files(exec_dir, frozenset({".hpp", ".cpp"})))
+    assert files, "No .hpp/.cpp files found under extension/src/executor/**"
+
+    try_violations: list[str] = []
+    alias_violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        raw = _read_text_cached(path)
+        if "ZT-TEMP-ALIAS" in raw:
+            for lineno, line in enumerate(raw.splitlines(), start=1):
+                if "ZT-TEMP-ALIAS" in line:
+                    alias_violations.append(f"{rel}:{lineno}: {line.strip()}")
+        if "Try" not in raw:
+            continue
+        for lineno, kind, name in _find_try_func_defs_and_decls(raw):
+            try_violations.append(f"{rel}:{lineno}: [{kind}] {name}")
+
+    assert not try_violations, (
+        "SC-19a violation: Try[A-Z]* function definitions/declarations forbidden in "
+        "extension/src/executor/**:\n" + "\n".join(try_violations)
+    )
+    assert not alias_violations, (
+        "SC-19a violation: ZT-TEMP-ALIAS lines forbidden in extension/src/executor/**:\n"
+        + "\n".join(alias_violations)
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-19b: Zero Static Estimates in extension/src/executor/
+# ---------------------------------------------------------------------------
+
+_SC19B_STATIC_ESTIMATE_RE = re.compile(
+    r"\b(?:estimated_cardinality|has_estimated_cardinality|est_ndv|est_max_ndv|selectivity)\b"
+)
+_SC19B_EXEMPT_FILENAMES = frozenset({"explain_analyze.hpp", "explain_analyze.cpp"})
+
+
+def _find_static_estimate_hits(text: str) -> list[tuple[int, str]]:
+    cleaned = _strip_c_comments(text)
+    hits: list[tuple[int, str]] = []
+    for m in _SC19B_STATIC_ESTIMATE_RE.finditer(cleaned):
+        hits.append((_line_number(cleaned, m.start()), m.group(0)))
+    return hits
+
+
+def test_zero_static_estimates_in_executor_sc19b() -> None:
+    """Enforce SC-19b: 0 static planner estimate reads in extension/src/executor/ (excl. explain_analyze)."""
+    exec_dir = REPO_ROOT / "extension" / "src" / "executor"
+    assert exec_dir.is_dir(), "extension/src/executor directory is missing"
+    files = list(_iter_source_files(exec_dir, frozenset({".hpp", ".cpp"})))
+    assert files, "No .hpp/.cpp files found under extension/src/executor/**"
+
+    violations: list[str] = []
+    for path in files:
+        if path.name in _SC19B_EXEMPT_FILENAMES:
+            continue
+        raw = _read_text_cached(path)
+        if not any(tok in raw for tok in ("estimated_cardinality", "est_ndv", "est_max_ndv", "selectivity")):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        cleaned = _read_cleaned_cached(path)
+        for m in _SC19B_STATIC_ESTIMATE_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, m.start())
+            violations.append(f"{rel}:{lineno}: {m.group(0)}")
+
+    assert not violations, (
+        "SC-19b violation: static estimate identifiers forbidden in extension/src/executor/** "
+        "(excluding explain_analyze.{hpp,cpp}):\n" + "\n".join(violations)
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-19c: Conservative Data-Feature AOT Gate, 6-Layer Attribution, & ExprOp Table
+# ---------------------------------------------------------------------------
+
+
+def _extract_enum_body(cleaned: str, enum_name: str) -> str:
+    m = re.search(rf"\benum\s+class\s+{re.escape(enum_name)}\b[^{{]*\{{([^}}]*)\}}", cleaned, re.S)
+    assert m is not None, f"SC-19c violation: missing `enum class {enum_name}`"
+    return m.group(1)
+
+
+def test_conservative_data_feature_aot_gate_sc19c() -> None:
+    """Enforce SC-19c: AotGateClass/DataFeatureTrust/OwnerComponent IR, conservative Class-B gating, & kExprOpTable."""
+    exec_ir_path = REPO_ROOT / "extension" / "src" / "plan" / "exec_ir.hpp"
+    assert exec_ir_path.is_file(), "Missing extension/src/plan/exec_ir.hpp"
+    ir_clean = _read_cleaned_cached(exec_ir_path)
+
+    gate_body = _extract_enum_body(ir_clean, "AotGateClass")
+    for enumerator in ("None", "ShapeOrEncodingOnly", "DataFeatureDependent"):
+        assert re.search(rf"\b{enumerator}\b", gate_body), (
+            f"SC-19c violation: AotGateClass missing enumerator {enumerator}"
+        )
+
+    trust_body = _extract_enum_body(ir_clean, "DataFeatureTrust")
+    for enumerator in (
+        "UnverifiedEstimate",
+        "HardDomainBound",
+        "StorageMetadataExact",
+        "BuildSideMeasured",
+    ):
+        assert re.search(rf"\b{enumerator}\b", trust_body), (
+            f"SC-19c violation: DataFeatureTrust missing enumerator {enumerator}"
+        )
+
+    owner_body = _extract_enum_body(ir_clean, "OwnerComponent")
+    for enumerator in (
+        "PlanAdmit",
+        "OptimizerRoute",
+        "PlannerLower",
+        "AqeRuntime",
+        "ExecutorExec",
+        "EngineKernel",
+    ):
+        assert re.search(rf"\b{enumerator}\b", owner_body), (
+            f"SC-19c violation: OwnerComponent missing enumerator {enumerator}"
+        )
+    assert re.search(r"\bOwnerTag\s*\(\s*OwnerComponent\b", ir_clean), (
+        "SC-19c violation: missing OwnerTag(OwnerComponent) in extension/src/plan/exec_ir.hpp"
+    )
+    for tag in (
+        "[OWNER:PLAN_ADMIT]",
+        "[OWNER:OPTIMIZER_ROUTE]",
+        "[OWNER:PLANNER_LOWER]",
+        "[OWNER:AQE_RUNTIME]",
+        "[OWNER:EXECUTOR_EXEC]",
+        "[OWNER:ENGINE_KERNEL]",
+    ):
+        assert tag in ir_clean, f"SC-19c violation: missing {tag} in OwnerTag()"
+
+    # Verify conservative Class-B gating in physical_plan_selector.cpp and cost_selectors/*.cpp
+    opt_phys = REPO_ROOT / "extension" / "src" / "optimizer" / "physical"
+    selector_cpp = opt_phys / "physical_plan_selector.cpp"
+    cost_selectors_dir = opt_phys / "cost_selectors"
+    assert selector_cpp.is_file(), "Missing physical_plan_selector.cpp"
+    cost_selector_files = sorted(_iter_source_files(cost_selectors_dir, frozenset({".cpp"})))
+    assert cost_selector_files, "No .cpp files found under optimizer/physical/cost_selectors/"
+
+    for path in [selector_cpp, *cost_selector_files]:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        cleaned = _read_cleaned_cached(path)
+        assert "AotGateClass" in cleaned, f"SC-19c violation: {rel} must reference AotGateClass"
+        assert "DataFeatureTrust" in cleaned, (
+            f"SC-19c violation: {rel} must reference DataFeatureTrust"
+        )
+        assert "DataFeatureTrust::UnverifiedEstimate" in cleaned, (
+            f"SC-19c violation: {rel} must explicitly guard DataFeatureTrust::UnverifiedEstimate"
+        )
+
+    # Specifically verify Class-B refusal of UnverifiedEstimate in agg & join selectors
+    agg_sel = _read_cleaned_cached(cost_selectors_dir / "agg_and_fusion_selectors.cpp")
+    assert re.search(r"!=\s*DataFeatureTrust::UnverifiedEstimate", agg_sel), (
+        "SC-19c violation: agg_and_fusion_selectors.cpp must refuse UnverifiedEstimate for Class B"
+    )
+    join_sel = _read_cleaned_cached(cost_selectors_dir / "join_cost_selectors.cpp")
+    assert re.search(r"!=\s*DataFeatureTrust::UnverifiedEstimate", join_sel), (
+        "SC-19c violation: join_cost_selectors.cpp must refuse UnverifiedEstimate for Class B"
+    )
+
+    # Verify flat table-driven kExprOpTable dispatch and PhysicalExprPlan IR
+    expr_plan_path = REPO_ROOT / "extension" / "src" / "plan" / "expr_exec_plan.hpp"
+    assert expr_plan_path.is_file(), "Missing extension/src/plan/expr_exec_plan.hpp"
+    expr_plan_clean = _read_cleaned_cached(expr_plan_path)
+    _extract_enum_body(expr_plan_clean, "ExprOpDispatchKind")
+    assert re.search(r"\bstruct\s+PhysicalExprPlan\b", expr_plan_clean), (
+        "SC-19c violation: missing `struct PhysicalExprPlan` in expr_exec_plan.hpp"
+    )
+
+    expr_eval_path = REPO_ROOT / "extension" / "src" / "executor" / "expr_eval_recursive.cpp"
+    assert expr_eval_path.is_file(), "Missing extension/src/executor/expr_eval_recursive.cpp"
+    expr_eval_clean = _read_cleaned_cached(expr_eval_path)
+    assert re.search(r"\bkExprOpTable\s*\[", expr_eval_clean), (
+        "SC-19c violation: missing flat `kExprOpTable[...]` table-driven dispatch in expr_eval_recursive.cpp"
+    )
+
+
+# ---------------------------------------------------------------------------
+# SC-19d: Engine SSOT Semantics, Single VRAM Truth, & DoubleBuffer Radix Sorts
+# ---------------------------------------------------------------------------
+
+_SC19D_MEMINFO_RE = re.compile(r"\b(?:hip|cuda)MemGetInfo\b")
+_SC19D_WINDIV_RE = re.compile(r"\bWinDivI128[A-Za-z0-9_]*\b")
+_SC19D_OLD_EXACT_AVG_INC_RE = re.compile(r'^\s*#\s*include\s+[<"](?:[^>"]*/)?ops/agg/exact_avg\.hpp[>"]', re.M)
+_SC19D_RAW_RADIX_SORT_RE = re.compile(
+    r"\b(?:cub::DeviceRadixSort|hipcub::DeviceRadixSort|rocprim::radix_sort)\b"
+)
+_SC19D_DOUBLEBUFFER_RADIX_TARGETS = (
+    "engine/ops/agg/grouped_agg_quantile_hist.hpp",
+    "engine/ops/agg/grouped_agg_mode_mad.hpp",
+    "engine/ops/window/window_order.hip",
+    "engine/expr/expr_in_list.hip",
+)
+
+
+def test_engine_ssot_and_single_vram_truth_sc19d() -> None:
+    """Enforce SC-19d: 0 raw MemGetInfo / WinDivI128 clones, SSOT exact_avg.hpp, & DoubleBuffer sorts."""
+    engine_exts = frozenset({".h", ".hpp", ".cpp", ".cc", ".hip", ".cu"})
+    meminfo_hits: list[str] = []
+    windiv_hits: list[str] = []
+
+    for sub in ("ops", "expr", "string"):
+        sub_dir = ENGINE_DIR / sub
+        assert sub_dir.is_dir(), f"Missing engine/{sub} directory"
+        for path in _iter_source_files(sub_dir, engine_exts):
+            raw = _read_text_cached(path)
+            has_mi = "MemGetInfo" in raw
+            has_wd = "WinDivI128" in raw
+            if not has_mi and not has_wd:
+                continue
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            cleaned = _read_cleaned_cached(path)
+            if has_mi:
+                for m in _SC19D_MEMINFO_RE.finditer(cleaned):
+                    meminfo_hits.append(f"{rel}:{_line_number(cleaned, m.start())}: {m.group(0)}")
+            if has_wd:
+                for m in _SC19D_WINDIV_RE.finditer(cleaned):
+                    windiv_hits.append(f"{rel}:{_line_number(cleaned, m.start())}: {m.group(0)}")
+
+    old_exact_avg = ENGINE_DIR / "ops" / "agg" / "exact_avg.hpp"
+    assert not old_exact_avg.exists(), (
+        "SC-19d violation: duplicated engine/ops/agg/exact_avg.hpp must not exist"
+    )
+    ssot_exact_avg = ENGINE_DIR / "common" / "semantics" / "exact_avg.hpp"
+    assert ssot_exact_avg.is_file(), (
+        "SC-19d violation: SSOT engine/common/semantics/exact_avg.hpp is missing"
+    )
+    common_hpp = list(_iter_source_files(ENGINE_DIR / "common", frozenset({".hpp"})))
+    assert ssot_exact_avg in common_hpp, (
+        "SC-19d violation: engine/common/semantics/exact_avg.hpp must be included in SC-12 common sweep"
+    )
+
+    old_inc_hits: list[str] = []
+    inc_exts = frozenset({".h", ".hpp", ".cpp", ".cc", ".hip", ".cu", ".mm", ".metal"})
+    for root_dir in (ENGINE_DIR, REPO_ROOT / "extension"):
+        for path in _iter_source_files(root_dir, inc_exts):
+            raw = _read_text_cached(path)
+            if "exact_avg.hpp" not in raw:
+                continue
+            cleaned = _read_cleaned_cached(path)
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            for m in _SC19D_OLD_EXACT_AVG_INC_RE.finditer(cleaned):
+                old_inc_hits.append(
+                    f"{rel}:{_line_number(cleaned, m.start())}: {m.group(0).strip()}"
+                )
+
+    raw_radix_hits: list[str] = []
+    for rel in _SC19D_DOUBLEBUFFER_RADIX_TARGETS:
+        p = REPO_ROOT / rel
+        assert p.is_file(), f"SC-19d missing DoubleBuffer radix-sort target: {rel}"
+        cleaned = _read_cleaned_cached(p)
+        for m in _SC19D_RAW_RADIX_SORT_RE.finditer(cleaned):
+            raw_radix_hits.append(f"{rel}:{_line_number(cleaned, m.start())}: {m.group(0)}")
+
+    assert not meminfo_hits, (
+        "SC-19d violation: raw hipMemGetInfo/cudaMemGetInfo forbidden in engine/{ops,expr,string}:\n"
+        + "\n".join(meminfo_hits)
+    )
+    assert not windiv_hits, (
+        "SC-19d violation: duplicated WinDivI128 clones forbidden in engine/{ops,expr,string}:\n"
+        + "\n".join(windiv_hits)
+    )
+    assert not old_inc_hits, (
+        "SC-19d violation: stale #include of ops/agg/exact_avg.hpp found:\n"
+        + "\n".join(old_inc_hits)
+    )
+    assert not raw_radix_hits, (
+        "SC-19d violation: raw DeviceRadixSort/radix_sort forbidden in DoubleBuffer-converted files:\n"
+        + "\n".join(raw_radix_hits)
     )
