@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic single-pass O(N) planner pre-compiler for `PhysicalExprPlan`.
@@ -6,6 +7,7 @@
 // ZERO SC-07 policy-flag references; SC-08 CanonicalFuncName throughout.
 
 #include "planner/expr_compiler/physical_expr_planner.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
 
 #include "plan/dynamic_scalar_specs.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -360,6 +362,17 @@ uint32_t ComputeCastFlags(const BoundCastExpression &ce) {
     return flags;
 }
 
+// The filter executor can flatten AND into its operands. Only roots and
+// those operands are candidates for reordering. No stamp means no proof.
+void StampPredicateOrder(CompiledExprNode &node) {
+    if (!node.source_expr || node.kind == ExprOpDispatchKind::Unset ||
+        node.return_type.id() != LogicalTypeId::BOOLEAN || node.source_expr->HasSubquery()) return;
+    const bool checked = node.kind == ExprOpDispatchKind::Conjunction || node.kind == ExprOpDispatchKind::CaseWhen;
+    const bool sensitive = checked ? (node.flags & expr_plan_flags::kNeedsActiveRows) != 0u
+                                   : condition_policy::NeedsActiveRows(*node.source_expr);
+    if (!sensitive) node.flags |= expr_plan_flags::kPredicateReorderSafe;
+}
+
 std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
                                                        bool inside_sql_try,
                                                        int depth,
@@ -423,6 +436,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
     case ExpressionClass::BOUND_CONJUNCTION: {
         const BoundConjunctionExpression &conj = expr.Cast<BoundConjunctionExpression>();
         node->kind = ExprOpDispatchKind::Conjunction;
+        if (condition_policy::NeedsActiveRows(expr)) node->flags |= expr_plan_flags::kNeedsActiveRows;
         if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
             node->flags |= expr_plan_flags::kConjunctionOr;
         }
@@ -431,6 +445,8 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             if (conj.children[i]) {
                 node->children.push_back(
                     CompileExprRecursive(*conj.children[i], inside_sql_try, depth + 1, error_out));
+                if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND)
+                    StampPredicateOrder(*node->children.back());
             }
         }
         return node;
@@ -485,6 +501,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
     case ExpressionClass::BOUND_CASE: {
         const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
         node->kind = ExprOpDispatchKind::CaseWhen;
+        if (condition_policy::NeedsActiveRows(expr)) node->flags |= expr_plan_flags::kNeedsActiveRows;
         bool all_lit_varchar = (ce.return_type.id() == LogicalTypeId::VARCHAR &&
                                 !ce.case_checks.empty());
         node->children.reserve(ce.case_checks.size() * 2u + (ce.else_expr ? 1u : 0u));
@@ -1108,7 +1125,9 @@ bool VerifyTreeRecursive(const ExecNode &node, int depth, std::string *error_out
 
 std::shared_ptr<CompiledExprNode> CompilePhysicalExprNode(const Expression &expr,
                                                           std::string *error_out) {
-    return CompileExprRecursive(expr, false, 0, error_out);
+    auto node = CompileExprRecursive(expr, false, 0, error_out);
+    StampPredicateOrder(*node);
+    return node;
 }
 
 bool CompiledExprTreeHasUnset(const CompiledExprNode &node) {

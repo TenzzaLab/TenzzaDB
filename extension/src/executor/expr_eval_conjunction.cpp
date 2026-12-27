@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Selectivity-ordered conjunction evaluation (bool column & direct compacted row IDs)
 // and shared filter/conjunction predicate classification helpers. Strict -std=c++11.
 
@@ -9,6 +10,7 @@
 #include "executor/expr_eval_internal.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/ops_internal.hpp"
+#include "planner/expr_compiler/physical_expr_planner.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -208,15 +210,20 @@ bool ExprContainsBoundFunction(const Expression &expr) {
 
 struct RankedConjunctionPred { int tier, sub_rank; size_t orig_idx; const Expression *expr; };
 
-bool RankAndSortConjunctionPreds(const DeviceTable &input, const std::vector<const Expression *> &flat_preds,
+bool RankAndSortConjunctionPreds(const ExecRuntimeState &state, const DeviceTable &input,
+                                 const std::vector<const Expression *> &flat_preds,
                                  ExprLoweringSite site, std::vector<RankedConjunctionPred> &ranked) {
+    if (!state.active_node_plan || !state.active_node_plan->expr_plan ||
+        !state.active_node_plan->expr_plan->compiled) return false;
+    const auto &plan = *state.active_node_plan->expr_plan;
     ExprLoweringOptions opts; opts.site = site; opts.external_input_types.reserve(input.columns.size());
     for (size_t c = 0u; c < input.columns.size(); ++c) opts.external_input_types.push_back(input.columns[c].logical_type);
     ranked.clear(); ranked.reserve(flat_preds.size());
     for (size_t i = 0u; i < flat_preds.size(); ++i) {
         const Expression *p = flat_preds[i];
+        const auto *cn = FindCompiledExpr(plan, p);
+        if (!cn || !(cn->flags & expr_plan_flags::kPredicateReorderSafe)) return false;
         CheckNonBinaryCollationOrThrow(*p);
-        if (p->IsVolatile() || p->HasSubquery() || ContainsErrorFunction(*p)) return false;
         RankedConjunctionPred r = {2, 0, i, p};
         const bool has_fn = ExprContainsBoundFunction(*p);
         if (dyn_dispatch::ExprTouchesVarcharType(*p)) {
@@ -275,7 +282,7 @@ DeviceColumn EvaluatePredListDirectOnGpu(ExecRuntimeState &state, const DeviceTa
     DeviceColumn acc = EvaluateExprOnGpu(state, input, *preds[0], site);
     if (acc.dtype != TENZZA_DTYPE_BOOL) acc = CastColumnOnGpu(state, acc, LogicalType::BOOLEAN);
     const bool mask_and = input.row_count > 0ULL && input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
-                          (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER || site == ExprLoweringSite::AGG_FILTER);
+                          (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER);
     for (size_t i = 1u; i < preds.size(); ++i) {
         DeviceColumn rhs = mask_and ? EvaluateExprOnGpu(state, dyn_dispatch::MakeMaskedTableViewOnGpu(input, acc, state.device_id), *preds[i], site)
                                     : EvaluateExprOnGpu(state, input, *preds[i], site);
@@ -392,7 +399,7 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
     std::vector<RankedConjunctionPred> ranked;
     if (site == ExprLoweringSite::WHERE_FILTER && state.forced_variant.empty() && input.row_count >= 100000ULL &&
         input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
-        RankAndSortConjunctionPreds(input, flat, site, ranked)) {
+        RankAndSortConjunctionPreds(state, input, flat, site, ranked)) {
         if (input.row_count >= 262144ULL && ranked[0].tier == 0 && ranked.size() >= 2u && RestReadsExtraColOrVarchar(input, ranked)) {
             DeviceColumn fm = EvaluateExprOnGpu(state, input, *ranked[0].expr, site);
             DeviceBuffer dids; uint64_t surv = 0ULL;
@@ -459,7 +466,7 @@ bool EvalConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTable &in
     if (!has_init && (input.row_count < 100000ULL || flat.size() < 2u)) return false;
     if (has_init && init_row_count == 0ULL) return true;
     std::vector<RankedConjunctionPred> ranked;
-    if (!RankAndSortConjunctionPreds(input, flat, site, ranked)) return false;
+    if (!RankAndSortConjunctionPreds(state, input, flat, site, ranked)) return false;
 
     if (has_init) {
         DeviceBuffer cids = d_init_row_ids_or_null->Share(); uint64_t ccnt = init_row_count;

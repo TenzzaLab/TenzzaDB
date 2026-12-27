@@ -1,10 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // DuckDB 1.3.0 C++11 expression DAG lowerer into compact <2 KB TenzzaExprProgramDesc,
 // extracted LoweredStringOp descriptors, mandatory binary-collation guard,
 // and E1..E4 / S1..S5 variant recommendation.
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/substring_slice.hpp"
 #include "planner/scalar_value.hpp"
@@ -1026,6 +1028,11 @@ bool ExprLoweringBuilder::LowerCase(const BoundCaseExpression &ce, uint8_t &out_
         if (!chk.when_expr || !chk.then_expr) {
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "malformed CASE branch");
         }
+        // WHEN consumes a selection. Eager VM boolean opcodes cannot hide
+        // failures in skipped operands, even inside a projected CASE.
+        if (chk.when_expr->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+            condition_policy::NeedsActiveRows(*chk.when_expr))
+            return Fail(TENZZA_EXPR_ERR_UNSUPPORTED, "CASE condition requires selected rows");
         uint8_t cond_r = 0, then_r = 0;
         if (!LowerNodeOrTypedNull(*chk.when_expr, LogicalType::BOOLEAN, cond_r) ||
             !LowerNodeOrTypedNull(*chk.then_expr, ce.return_type, then_r)) {
@@ -1439,6 +1446,9 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
         return EmitInstr(MakeExprInstr(TENZZA_EOP_AND, TENZZA_DTYPE_BOOL, c1, c2), out_reg);
     }
     case ExpressionClass::BOUND_CONJUNCTION: {
+        if ((opts.site == ExprLoweringSite::WHERE_FILTER || opts.site == ExprLoweringSite::HAVING_FILTER) &&
+            condition_policy::NeedsActiveRows(expr))
+            return Fail(TENZZA_EXPR_ERR_UNSUPPORTED, "conjunction requires selected rows");
         const BoundConjunctionExpression &conj = expr.Cast<BoundConjunctionExpression>();
         if (conj.children.empty()) {
             return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED), "empty conjunction");
@@ -2102,6 +2112,12 @@ LoweredExprProgram ExprProgramLowerer::LowerConjunction(
             return result;
         }
         if (FailIfNonBinaryCollation(*predicates[i], result)) return result;
+        if (i && (options.site == ExprLoweringSite::WHERE_FILTER || options.site == ExprLoweringSite::HAVING_FILTER) &&
+            condition_policy::NeedsActiveRows(*predicates[i])) {
+            result.fail_code = TENZZA_EXPR_ERR_UNSUPPORTED;
+            result.error = "predicate requires selected rows";
+            return result;
+        }
     }
     expr_lower_detail::ExprLoweringBuilder builder(options, result);
     uint8_t cur_reg = 0;

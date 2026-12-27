@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Deterministic single-pass O(N) planner pre-compiler that lowers every Expression
 // inside an ExecNode tree into a complete `PhysicalExprPlan` (`CompiledExprNode` DAG)
@@ -54,6 +55,8 @@ static const uint32_t kAggOrWindowContainer = (1u << 26);
 static const uint32_t kSimConstCutoff = (1u << 27);
 static const uint32_t kSimHasNullConst = (1u << 28);
 static const uint32_t kStructConstructor = (1u << 29);
+static const uint32_t kNeedsActiveRows = (1u << 30);
+static const uint32_t kPredicateReorderSafe = (1u << 31);
 
 } // namespace expr_plan_flags
 

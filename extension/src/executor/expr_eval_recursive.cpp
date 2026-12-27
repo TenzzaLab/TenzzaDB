@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic flat table-driven (`kExprOpTable[node.kind]`) GPU expression
@@ -861,27 +862,6 @@ DeviceColumn EvalListSortOnGpu(ExecRuntimeState &state, DeviceColumn lists, uint
     child = GatherColumn(child, positions.data.As<int32_t>(), count, false, dev); state.RecordKernelLaunch(1ULL); return lists;
 }
 
-bool ExprCanThrowInCaseBranch(const Expression &expr) {
-    if (expr.CanThrow()) return true;
-    const ExpressionClass cls = expr.GetExpressionClass();
-    if (cls == ExpressionClass::BOUND_FUNCTION) {
-        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>(); const std::string n = CanonicalFuncName(fn);
-        static const char *const kT[] = {
-            "error", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "chr", "lpad",
-            "rpad", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "degrees", "radians", "epoch_ms"};
-        for (size_t i = 0u; i < sizeof(kT) / sizeof(kT[0]); ++i) if (n == kT[i]) return true;
-        if (n == "-" && (fn.return_type.id() == LogicalTypeId::INTERVAL || fn.return_type.id() == LogicalTypeId::TIMESTAMP || fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ)) return true;
-    }
-    if (cls == ExpressionClass::BOUND_FUNCTION || cls == ExpressionClass::BOUND_CAST || cls == ExpressionClass::BOUND_CASE ||
-        cls == ExpressionClass::BOUND_OPERATOR || cls == ExpressionClass::BOUND_COMPARISON ||
-        cls == ExpressionClass::BOUND_CONJUNCTION || cls == ExpressionClass::BOUND_BETWEEN) {
-        bool found = false;
-        ExpressionIterator::EnumerateChildren(expr, [&](const Expression &c) { if (!found && ExprCanThrowInCaseBranch(c)) found = true; });
-        return found;
-    }
-    return false;
-}
-
 DeviceColumn EvaluateSelectedBranch(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
                                     const DeviceColumn &selected, const LogicalType &target, ExprLoweringSite site,
                                     const CompiledExprNode *compiled_opt = nullptr) {
@@ -1014,13 +994,21 @@ DeviceColumn EvalConjunctionOp(ExecRuntimeState &state, const DeviceTable &input
     const TenzzaExprOp op = is_or ? TENZZA_EOP_OR : TENZZA_EOP_AND;
     if (conj.children.empty()) return MakeConstantColumnOnGpu(Value::BOOLEAN(!is_or), LogicalType::BOOLEAN, input.row_count, state.device_id);
     DeviceColumn acc = CoerceToBoolColumn(state, EvaluateExprOnGpu(state, input, *conj.children[0], site, GetChildCompiled(node, 0u, *conj.children[0])), input.row_count);
-    const bool mask_and = !is_or && conj.children.size() > 1u && input.row_count > 0ULL &&
-                          input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
-                          (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER || site == ExprLoweringSite::AGG_FILTER);
+    // DuckDB Select evaluates OR only where the prefix was not true
+    // (including NULL), and AND only where the prefix was true. Projected
+    // booleans and aggregate FILTER values use eager three-valued Execute.
+    const bool selective = (node.flags & expr_plan_flags::kNeedsActiveRows) &&
+        (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER);
     for (size_t i = 1u; i < conj.children.size(); ++i) {
         const CompiledExprNode *cc = GetChildCompiled(node, i, *conj.children[i]);
-        DeviceColumn rhs = mask_and ? EvaluateExprOnGpu(state, dyn_dispatch::MakeMaskedTableViewOnGpu(input, acc, state.device_id), *conj.children[i], site, cc)
-                                    : EvaluateExprOnGpu(state, input, *conj.children[i], site, cc);
+        DeviceColumn rhs;
+        if (selective) {
+            DeviceColumn active = EvalUnaryVmOp(state, is_or ? TENZZA_EOP_IS_NOT_TRUE : TENZZA_EOP_IS_TRUE,
+                                                acc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+            rhs = EvaluateSelectedBranch(state, input, *conj.children[i], active, LogicalType::BOOLEAN, site, cc);
+        } else {
+            rhs = EvaluateExprOnGpu(state, input, *conj.children[i], site, cc);
+        }
         acc = EvalBinaryVmOp(state, op, acc, CoerceToBoolColumn(state, std::move(rhs), input.row_count), LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
     }
     return acc;
@@ -1121,13 +1109,8 @@ DeviceColumn EvalCaseWhenOp(ExecRuntimeState &state, const DeviceTable &input, c
     const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
     const size_t nchk = ce.case_checks.size();
     const CompiledExprNode *else_cn = ce.else_expr ? GetChildCompiled(node, nchk * 2u, *ce.else_expr) : nullptr;
-    bool sel = dyn_dispatch::IsInsideAllowedMaskedTryHostScope(state) || ce.IsVolatile() ||
-               (ce.else_expr && (ContainsErrorFunction(*ce.else_expr) || ExprCanThrowInCaseBranch(*ce.else_expr)));
-    for (size_t i = 0u; !sel && i < nchk; ++i) {
-        const BoundCaseCheck &chk = ce.case_checks[i];
-        if ((chk.then_expr && (ContainsErrorFunction(*chk.then_expr) || ExprCanThrowInCaseBranch(*chk.then_expr))) ||
-            ((i > 0u || input.has_filter_bitmask) && chk.when_expr && ExprCanThrowInCaseBranch(*chk.when_expr))) sel = true;
-    }
+    const bool sel = dyn_dispatch::IsInsideAllowedMaskedTryHostScope(state) ||
+                     (node.flags & expr_plan_flags::kNeedsActiveRows);
     if (sel) {
         DeviceColumn rem = MakeConstantColumnOnGpu(Value::BOOLEAN(true), LogicalType::BOOLEAN, input.row_count, state.device_id);
         DeviceColumn acc = MakeAllNullColumnOnGpu(ce.return_type, input.row_count, state.device_id);
@@ -1136,8 +1119,8 @@ DeviceColumn EvalCaseWhenOp(ExecRuntimeState &state, const DeviceTable &input, c
             const CompiledExprNode *w_cn = GetChildCompiled(node, i * 2u, *chk.when_expr);
             const CompiledExprNode *t_cn = GetChildCompiled(node, i * 2u + 1u, *chk.then_expr);
             DeviceColumn cond = (i == 0u && !input.has_filter_bitmask)
-                                    ? EvaluateExprOnGpu(state, input, *chk.when_expr, csite, w_cn)
-                                    : EvaluateSelectedBranch(state, input, *chk.when_expr, rem, LogicalType::BOOLEAN, csite, w_cn);
+                                    ? EvaluateExprOnGpu(state, input, *chk.when_expr, ExprLoweringSite::WHERE_FILTER, w_cn)
+                                    : EvaluateSelectedBranch(state, input, *chk.when_expr, rem, LogicalType::BOOLEAN, ExprLoweringSite::WHERE_FILTER, w_cn);
             if (cond.dtype != TENZZA_DTYPE_BOOL) cond = CastColumnOnGpu(state, cond, LogicalType::BOOLEAN);
             DeviceColumn act = EvalUnaryVmOp(state, TENZZA_EOP_IS_TRUE, cond, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
             acc = EvalCaseWhenVmOp(state, act, EvaluateSelectedBranch(state, input, *chk.then_expr, act, ce.return_type, csite, t_cn), acc, ce.return_type);
