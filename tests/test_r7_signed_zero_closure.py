@@ -1446,7 +1446,7 @@ def test_r8_rank4_groupby_distinct_float_key_first_seen_parity(
 def test_float_quantile_selection_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A list advances one partitioned suffix, independent scalars start afresh."""
     path = tmp_path / "float_selection.duckdb"
-    with duckdb.connect(str(path)) as db:
+    with duckdb.connect(str(path), config={"threads": 2}) as db:
         db.execute("PRAGMA force_compression=uncompressed")
         db.execute(
             """
