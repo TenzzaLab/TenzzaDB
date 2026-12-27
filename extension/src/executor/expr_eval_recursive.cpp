@@ -1224,6 +1224,27 @@ DeviceColumn EvalGreatestLeastOp(ExecRuntimeState &state, const DeviceTable &inp
     return EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
 }
 
+DeviceColumn EvalConstantOrNullOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
+                                     ExprLoweringSite csite, const CompiledExprNode &node) {
+    auto eval_c = [&](size_t i) { return EvaluateExprOnGpu(state, input, *fn.children[i], csite, GetChildCompiled(node, i, *fn.children[i])); };
+    auto null_ret = [&]() { return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); };
+    if (fn.return_type.id() == LogicalTypeId::SQLNULL) return null_ret();
+    DeviceColumn val = (fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) ? null_ret() : eval_c(0u);
+    if (val.logical_type != fn.return_type) val = CastColumnOnGpu(state, val, fn.return_type);
+    bool has_an = false; DeviceColumn any_n;
+    for (size_t i = 1u; i < fn.children.size(); ++i) {
+        if (!fn.children[i]) continue;
+        if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) return null_ret();
+        DeviceColumn arg = eval_c(i);
+        if (!arg.IsStoreRef() && !arg.has_nulls) continue;
+        if (arg.IsStoreRef() && arg.dtype == TENZZA_DTYPE_VARCHAR) { LoweredStringOp sop; sop.op_kind = TENZZA_STR_OP_STRLEN_BYTES; arg = EvaluateStringOpOnGpu(state, sop, arg); }
+        DeviceColumn is_n = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, arg, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+        any_n = has_an ? EvalBinaryVmOp(state, TENZZA_EOP_OR, any_n, is_n, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL) : std::move(is_n);
+        has_an = true;
+    }
+    return has_an ? EvalCaseWhenVmOp(state, any_n, null_ret(), val, fn.return_type) : std::move(val);
+}
+
 DeviceColumn EvalVmProgramOp(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
                              const CompiledExprNode &node, ExprLoweringSite site) {
     const ExprLoweringSite csite = DowngradeFilterSite(site);
@@ -1240,28 +1261,14 @@ DeviceColumn EvalVmProgramOp(ExecRuntimeState &state, const DeviceTable &input, 
         if (ch.IsStoreRef() && ch.dtype == TENZZA_DTYPE_VARCHAR) { LoweredStringOp sop; sop.op_kind = TENZZA_STR_OP_STRLEN_BYTES; ch = EvaluateStringOpOnGpu(state, sop, ch); }
         return EvalUnaryVmOp(state, is_null ? TENZZA_EOP_IS_NULL : TENZZA_EOP_IS_NOT_NULL, ch, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
     }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        throw NotImplementedException("[OWNER:PLANNER_LOWER] Unsupported expression class in GPU evaluator: " + expr.ToString());
+    }
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
     std::string scratch; const std::string &cname = ResolveNodeFuncName(fn, node, scratch);
     auto eval_c = [&](size_t i) { return EvaluateExprOnGpu(state, input, *fn.children[i], csite, GetChildCompiled(node, i, *fn.children[i])); };
-    auto null_ret = [&]() { return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); };
 
-    if (cname == "constant_or_null" && fn.children.size() >= 2u && fn.children[0]) {
-        if (fn.return_type.id() == LogicalTypeId::SQLNULL) return null_ret();
-        DeviceColumn val = (fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) ? null_ret() : eval_c(0u);
-        if (val.logical_type != fn.return_type) val = CastColumnOnGpu(state, val, fn.return_type);
-        bool has_an = false; DeviceColumn any_n;
-        for (size_t i = 1u; i < fn.children.size(); ++i) {
-            if (!fn.children[i]) continue;
-            if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) return null_ret();
-            DeviceColumn arg = eval_c(i);
-            if (!arg.IsStoreRef() && !arg.has_nulls) continue;
-            if (arg.IsStoreRef() && arg.dtype == TENZZA_DTYPE_VARCHAR) { LoweredStringOp sop; sop.op_kind = TENZZA_STR_OP_STRLEN_BYTES; arg = EvaluateStringOpOnGpu(state, sop, arg); }
-            DeviceColumn is_n = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, arg, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
-            any_n = has_an ? EvalBinaryVmOp(state, TENZZA_EOP_OR, any_n, is_n, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL) : std::move(is_n);
-            has_an = true;
-        }
-        return has_an ? EvalCaseWhenVmOp(state, any_n, null_ret(), val, fn.return_type) : std::move(val);
-    }
+    if (cname == "constant_or_null" && fn.children.size() >= 2u && fn.children[0]) return EvalConstantOrNullOnGpu(state, input, fn, csite, node);
     DeviceColumn r;
     if (dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, cname, csite, r, &node)) return r;
     if (cname == "abs" && fn.children.size() == 1u && fn.children[0] &&
@@ -1274,7 +1281,7 @@ DeviceColumn EvalVmProgramOp(ExecRuntimeState &state, const DeviceTable &input, 
         DeviceColumn sd = eval_c(0u); TenzzaDType odt = TENZZA_DTYPE_I64; bool dn = false; int64_t dv = 0LL;
         if ((fn.children.size() == 1u || (fn.children[1] && ExtractConstInt64Value(*fn.children[1], dn, dv, &state.exec_ctx.client))) &&
             TryMapLogicalTypeToBridgeDType(fn.return_type, odt) && sd.dtype == odt) {
-            if (dn) return null_ret();
+            if (dn) return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
             fused_stage_op::ExprProgBuilder b(1u, odt, odt == TENZZA_DTYPE_I128 ? static_cast<uint32_t>(TENZZA_EXPR_PROG_FLAG_USES_INT128) : 0u);
             b.Col(0u, 0u, static_cast<uint8_t>(sd.dtype));
             b.Emit(static_cast<uint8_t>(cname == "round" ? TENZZA_EOP_DECIMAL_ROUND : TENZZA_EOP_DECIMAL_TRUNC),
@@ -1521,9 +1528,18 @@ DeviceColumn EvalRegexUnicodeOp(ExecRuntimeState &state, const DeviceTable &inpu
     const ExprLoweringSite csite = DowngradeFilterSite(site);
     const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
     std::string scratch; const std::string &lname = ResolveNodeFuncName(fn, node, scratch);
+    const fused_stage_op::FusedStageExecContext sc(state);
+    const fused_stage_op::StringExecPolicy sp = fused_stage_op::ResolveStringExecPolicy(sc);
     DeviceColumn r;
-    if ((lname == "regexp_matches" || lname == "regexp_full_match" || lname == "regexp_extract") &&
-        (dyn_dispatch::EvalRegexUnicodeExprOnGpu(state, input, fn, csite, r, &node) || EvalStringRegexpOnGpu(state, input, fn, csite, r, &node))) return r;
+    if (sp.force_regex_nfa && GetStringRegexNfaEvalFn() && EvalM4RegexNfaOnGpu(state, input, fn, csite, r, &node)) return r;
+    if (lname == "regexp_matches" || lname == "regexp_full_match" || lname == "regexp_extract") {
+        if ((node.flags & expr_plan_flags::kRegexHasNonAscii) == 0u) {
+            if (EvalStringRegexpOnGpu(state, input, fn, csite, r, &node)) return r;
+        } else if (dyn_dispatch::EvalRegexUnicodeExprOnGpu(state, input, fn, csite, r, &node) ||
+                   EvalStringRegexpOnGpu(state, input, fn, csite, r, &node, false)) {
+            return r;
+        }
+    }
     return EvaluateBoundFunctionLeaf(state, input, fn, csite, &node);
 }
 
@@ -1551,7 +1567,7 @@ DeviceColumn EvalRegexReplaceOp(ExecRuntimeState &state, const DeviceTable &inpu
     if (!has_non_ascii && EvalGeneralRegexpReplaceOnGpu(state, input, fn, csite, r)) return r;
     if (dyn_dispatch::EvalRegexReplaceOnGpu(state, input, fn, csite, r, &node)) return r;
     // ZT-04 P2 fallback: when Unicode PikeVM rejects (e.g. rew.size() > 256u), allow NFA fallback with zero double-work on success.
-    if (has_non_ascii && (EvalGeneralRegexpReplaceOnGpu(state, input, fn, csite, r) || EvalM4RegexNfaOnGpu(state, input, fn, csite, r, &node))) return r;
+    if (has_non_ascii && (EvalGeneralRegexpReplaceOnGpu(state, input, fn, csite, r, false) || EvalM4RegexNfaOnGpu(state, input, fn, csite, r, &node))) return r;
     throw NotImplementedException("UNSUPPORTED_REGEXP_REPLACE: unsupported pattern or rewrite");
 }
 
@@ -1643,6 +1659,7 @@ DeviceColumn EvalNestedListStructMapOp(ExecRuntimeState &state, const DeviceTabl
         return EvalListSortOnGpu(state, EvaluateExprOnGpu(state, input, *fn.children[0], csite, GetChildCompiled(node, 0u, *fn.children[0])),
                                  BoundListSortFlags(state.exec_ctx.client, fn));
     }
+    if (lname == "constant_or_null" && fn.children.size() >= 2u && fn.children[0]) return EvalConstantOrNullOnGpu(state, input, fn, csite, node);
     DeviceColumn r;
     if (dyn_dispatch::EvalPreKeyEncodedScalarExtOnGpu(state, input, fn, lname, csite, r, &node) ||
         EvalListOrArrayExtractOnGpu(state, input, fn, lname, csite, r, node)) return r;

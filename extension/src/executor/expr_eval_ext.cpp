@@ -521,7 +521,8 @@ bool EvalSplitPartCoalesceOnGpu(ExecRuntimeState &state, const DeviceTable &inpu
 }
 
 bool EvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                           ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt) {
+                           ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt,
+                           bool allow_unicode_fallback) {
     const std::string lname = CanonicalFuncName(fn);
     if (fn.children.size() < 2u || !fn.children[0] || !fn.children[1] ||
         fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR || fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR) return false;
@@ -557,7 +558,7 @@ bool EvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
     if (gv < 0LL || gv > std::numeric_limits<int32_t>::max()) return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(), "capture group out of range");
     auto fallbacks = [&]() {
         return (GetStringRegexNfaEvalFn() && EvalM4RegexNfaOnGpu(state, input, fn, site, out_col, compiled_opt)) ||
-               dyn_dispatch::EvalRegexUnicodeExprOnGpu(state, input, fn, site, out_col, compiled_opt);
+               (allow_unicode_fallback && dyn_dispatch::EvalRegexUnicodeExprOnGpu(state, input, fn, site, out_col, compiled_opt));
     };
     std::string err;
     if (!ValidateExtendedRegexpPatternAndOptions(ps, os, err)) return fallbacks() || HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(), err);
@@ -687,7 +688,7 @@ bool RunGeneralRegexpReplaceSliceOnGpu(ExecRuntimeState &state, const DeviceColu
 }
 
 bool EvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                                      ExprLoweringSite site, DeviceColumn &out_col) {
+                                      ExprLoweringSite site, DeviceColumn &out_col, bool allow_unicode_fallback) {
     std::string p, r, o, err; bool nr = false;
     if (!ExtractRegexpReplaceConstArgs(&state.exec_ctx.client, fn, true, p, r, o, nr) || !GetStringRegexpReplaceFn()) return false;
     if (nr) {
@@ -697,7 +698,8 @@ bool EvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &i
     if (!ValidateGeneralRegexpReplace(p, r, o, err)) return false;
     DeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
     return RunGeneralRegexpReplaceSliceOnGpu(state, src, p, r, o, 0ULL, 0ULL, fn.return_type, out_col) ||
-           dyn_dispatch::EvalRegexUnicodeOnGpu(state, input, 3u, 0u, 0u, p, o, r, src, nullptr, fn.return_type, TENZZA_DTYPE_VARCHAR, "str.regex_unicode", out_col);
+           (allow_unicode_fallback &&
+            dyn_dispatch::EvalRegexUnicodeOnGpu(state, input, 3u, 0u, 0u, p, o, r, src, nullptr, fn.return_type, TENZZA_DTYPE_VARCHAR, "str.regex_unicode", out_col));
 }
 
 bool EvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,

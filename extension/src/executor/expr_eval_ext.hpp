@@ -95,7 +95,8 @@ bool EvalSplitPartCoalesceOnGpu(ExecRuntimeState &state, const DeviceTable &inpu
 // `regexp_matches`, `regexp_full_match`, and `regexp_extract` via `tenzza_string_regexp`.
 bool EvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                            const BoundFunctionExpression &fn, ExprLoweringSite site,
-                           DeviceColumn &out_col, const CompiledExprNode *compiled_opt = nullptr);
+                           DeviceColumn &out_col, const CompiledExprNode *compiled_opt = nullptr,
+                           bool allow_unicode_fallback = true);
 
 // Multi-branch VARCHAR `CASE WHEN ... THEN ... ELSE ... END` via `tenzza_string_case_when`.
 bool EvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -105,7 +106,7 @@ bool EvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &input,
 // General GPU Thompson-NFA `REGEXP_REPLACE(s, pat, rew[, opts])`.
 bool EvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                    const BoundFunctionExpression &fn, ExprLoweringSite site,
-                                   DeviceColumn &out_col);
+                                   DeviceColumn &out_col, bool allow_unicode_fallback = true);
 
 // Fused zero-intermediate string chains and comparisons via `tenzza_string_fused_chain`.
 bool EvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input,
