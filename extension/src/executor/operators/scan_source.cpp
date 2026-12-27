@@ -293,7 +293,7 @@ void ConvertDeviceTableToGpuMorsel(DeviceTable &&tbl, uint64_t mid, uint64_t rof
     for (size_t c = 0u; c < tbl.columns.size(); ++c) { ColumnSlice sl; sl.column = std::move(tbl.columns[c]); sl.row_count = tbl.row_count; sl.device_id = dev; m.columns.push_back(std::move(sl)); }
     if (tbl.has_filter_bitmask && !tbl.filter_bitmask.Empty()) {
         m.filter_bitmask = StreamScopedDeviceBuf(std::move(tbl.filter_bitmask), 0ULL, slot, 0ULL, dev);
-        m.has_filter_bitmask = true; m.surviving_rows = tbl.has_filter_surviving_count ? tbl.filter_surviving_count : tbl.row_count;
+        m.has_filter_bitmask = true; m.surviving_rows = tbl.has_filter_surviving_count ? tbl.filter_surviving_count : std::numeric_limits<uint64_t>::max();
     } else m.surviving_rows = tbl.row_count;
     if (!tbl.filter_surviving_row_ids.Empty()) { m.row_ids = StreamScopedDeviceBuf(std::move(tbl.filter_surviving_row_ids), 0ULL, slot, 0ULL, dev); m.has_row_ids = true; }
 }

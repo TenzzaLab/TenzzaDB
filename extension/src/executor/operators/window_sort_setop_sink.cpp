@@ -7,7 +7,6 @@
 #include "executor/operators/window_sort_setop_sink.hpp"
 
 #include "abi/nested_column_bridge.hpp"
-#include "abi/string_expr_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/dag_cte_cache.hpp"
