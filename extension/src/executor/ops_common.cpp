@@ -811,9 +811,6 @@ bool PackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &sc,
     hi_out = std::move(hi); lo_out = std::move(lo); return true;
 }
 
-bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &s, const DeviceTable &w, const std::vector<TenzzaAggKeySpec> &ks, const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &oat, const std::vector<TenzzaDType> &oad, const std::vector<uint64_t> &oavc, const std::vector<TenzzaBitmaskDistinctHint> &h, const GroupedAggExecOptions &o, DeviceBuffer &dr, std::vector<DeviceColumn> &okc, std::vector<DeviceColumn> &oac, TenzzaAggResultDesc &fr) { return RunL2RadixBitmaskAggWithRetry(s, w, ks, as, oat, oad, oavc, h, o, dr, okc, oac, fr); } // ZT-TEMP-ALIAS
-bool TryPackShortStringKey128OnGpu(ExecRuntimeState &s, const DeviceColumn &sc, const uint64_t *fb, DeviceColumn &hi, DeviceColumn &lo) { return PackShortStringKey128OnGpu(s, sc, fb, hi, lo); } // ZT-TEMP-ALIAS
-
 } // namespace ops_detail
 
 } // namespace tenzza

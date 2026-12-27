@@ -372,7 +372,6 @@ bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTa
     return input.row_count > 0ULL && fused_stage_op::ResolveStringExecPolicy(sc).allow_compressed_empty_bitmask &&
            EvalVNativeEmptyPredCore(state, input, expr, nullptr, bitmask_out);
 }
-bool TryEvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, DeviceBuffer &b) { return EvalSingleVNativeEmptyPredToBitmask(s, in, e, b); } // ZT-TEMP-ALIAS
 
 bool EvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates, DeviceBuffer &bitmask_out) {
     if (input.row_count == 0ULL || predicates.empty()) return false;

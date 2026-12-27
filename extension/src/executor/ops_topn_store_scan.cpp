@@ -580,7 +580,6 @@ bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn,
     if (urids && ocnt > 0ULL) { MapLocalRowIdsThroughSelection(state, d_surv, surv, dpos, ocnt, dfinal, "ExecuteTopNOverStoreScan:map_rids"); rp = dfinal.As<int32_t>(); rb = &dfinal; }
     return mat_win(rp, rb, ocnt, "ExecuteTopNOverStoreScan:host_direct_rids2_d2h", out_table);
 }
-bool TryExecuteTopNOverStoreScan(ExecRuntimeState &s, const ExecNode &t, DeviceTable &o) { return ExecuteTopNOverStoreScan(s, t, o, nullptr); } // ZT-TEMP-ALIAS
 } // namespace ops_detail
 #endif
 } // namespace tenzza

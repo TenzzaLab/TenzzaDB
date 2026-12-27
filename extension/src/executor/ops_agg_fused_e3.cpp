@@ -601,8 +601,6 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     out_table = std::move(out); return true;
 }
 
-bool TryExecuteFusedExprAggregate(ExecRuntimeState &s, const ExecNode &n, const GroupedAggExecOptions *o, CapturedAggWorkTable *c, DeviceTable &out) { return ExecuteFusedExprAggregate(s, n, o, c, out); } // ZT-TEMP-ALIAS
-
 } // namespace ops_detail
 } // namespace tenzza
 } // namespace duckdb

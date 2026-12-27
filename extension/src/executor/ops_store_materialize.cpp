@@ -70,7 +70,6 @@ namespace ops_detail {
 bool ResolveStoreScanSource(ExecRuntimeState &state, const ExecNode &scan_node, StoreScanSource &out) {
     return scan_source_detail::ResolveStoreScanSourceCore(state, scan_node, out);
 }
-bool TryResolveStoreScanSource(ExecRuntimeState &s, const ExecNode &n, StoreScanSource &o) { return ResolveStoreScanSource(s, n, o); } // ZT-TEMP-ALIAS
 
 bool ResolveStoreColSpec(const StoreScanSource &src, const ColumnIndex &ci, StoreColSpec &out) {
     if (ci.IsRowIdColumn()) {
@@ -105,12 +104,10 @@ bool ResolveStoreColSpec(const StoreScanSource &src, const ColumnIndex &ci, Stor
     }
     return false;
 }
-bool TryResolveStoreColSpec(const StoreScanSource &s, const ColumnIndex &ci, StoreColSpec &o) { return ResolveStoreColSpec(s, ci, o); } // ZT-TEMP-ALIAS
 
 bool ResolveStoreColByPrimaryIdx(const StoreScanSource &src, idx_t primary_idx, StoreColSpec &out) {
     return ResolveStoreColSpec(src, ColumnIndex(primary_idx), out);
 }
-bool TryResolveStoreColByPrimaryIdx(const StoreScanSource &s, idx_t p, StoreColSpec &o) { return ResolveStoreColByPrimaryIdx(s, p, o); } // ZT-TEMP-ALIAS
 
 bool MapStoreLayoutToStorageKind(int32_t layout, bool is_varchar, TenzzaColumnStorageKind &out_kind) { return MapTzdbStoreLayoutToStorageKind(layout, is_varchar, out_kind); }
 bool EnsureStoreBaseColumnRefs(ExecRuntimeState &state, const StoreScanSource &src, const std::vector<StoreColSpec> &specs, std::unordered_map<uint32_t, DeviceColumn> &refs_out) {
@@ -270,7 +267,6 @@ bool PruneTzdbRowGroupsFromGpuPreds(const TzdbTableHandle &tz,
     }
     return pruner_helpers::PruneTzdbRowGroupsRecursive(tz, cols, filter_bindings, all_preds, pr_out);
 }
-bool TryPruneTzdbRowGroupsFromGpuPreds(const TzdbTableHandle &tz, const std::vector<StoreColSpec> &fs, const vector<ColumnBinding> &fb, const vector<unique_ptr<Expression>> &p, RowGroupPruneResult &pr) { return PruneTzdbRowGroupsFromGpuPreds(tz, fs, fb, p, pr); } // ZT-TEMP-ALIAS
 
 void PruneTautologicalTzdbPreds(const TzdbTableHandle &tz, const std::vector<StoreColSpec> &col_specs,
                                 const vector<ColumnBinding> &col_bindings,
@@ -309,7 +305,6 @@ bool MaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &state, const StoreScan
     out_table = MakeHostBackedTable(state, host_coll, out_bindings);
     return true;
 }
-bool TryMaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &s, const StoreScanSource &src, const std::vector<StoreColSpec> &fs, const vector<LogicalType> &ot, const vector<ColumnBinding> &ob, const void *ids, uint64_t cnt, const char *lbl, DeviceTable &o) { return MaterializeTinyTzdbRowsToHostTable(s, src, fs, ot, ob, ids, cnt, lbl, o); } // ZT-TEMP-ALIAS
 
 } // namespace ops_detail
 

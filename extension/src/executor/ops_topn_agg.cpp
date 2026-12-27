@@ -629,7 +629,6 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
     if (stage.row_count == 0ULL) return return_empty();
     out_table = ExecuteSortOrTopNOnTable(state, topn_node, std::move(stage)); return true;
 }
-bool TryExecuteTopNOverAggregate(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o) { return ExecuteTopNOverAggregate(s, n, o); } // ZT-TEMP-ALIAS
 
 } // namespace ops_detail
 } // namespace tenzza

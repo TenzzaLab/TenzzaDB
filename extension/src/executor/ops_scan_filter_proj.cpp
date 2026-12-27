@@ -131,8 +131,6 @@ bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &
     return true;
 }
 
-bool TryExecuteHostProjectionOnCollection(ExecRuntimeState &s, const ExecNode &n, const ColumnDataCollection &ic, const vector<ColumnBinding> &ib, ColumnDataCollection &oc) { return ExecuteHostProjectionOnCollection(s, n, ic, ib, oc); } // ZT-TEMP-ALIAS
-
 bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &in, ColumnDataCollection &out_coll) {
     if (IsHostBackedTable(in)) { auto c = GetHostBackedCollection(state, in); return c && ExecuteHostProjectionOnCollection(state, node, *c, in.bindings, out_coll); }
     size_t nt = 0u;

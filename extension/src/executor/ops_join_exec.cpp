@@ -651,6 +651,5 @@ bool ExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, Dev
     out_table = std::move(res);
     return true;
 }
-bool TryExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table) { return ExecuteTopNOverJoin(state, topn_node, out_table); } // ZT-TEMP-ALIAS
 } // namespace tenzza
 } // namespace duckdb

@@ -1119,7 +1119,6 @@ bool ExecuteChunkedVarcharAggWithLimitOpts(ExecRuntimeState &state, const ExecNo
     out = hlim ? ops_detail::ApplyDeferredDictTopKOnGpu(state, std::move(co), an, *o, an.groups.size(), an.expressions.size()) : std::move(co);
     return true;
 }
-bool TryExecuteChunkedVarcharAggWithLimitOpts(ExecRuntimeState &s, const ExecNode &a, const std::vector<const ExecNode *> &pc, const DeviceTable &b, const ops_detail::GroupedAggExecOptions *o, DeviceTable &out) { return ExecuteChunkedVarcharAggWithLimitOpts(s, a, pc, b, o, out); } // ZT-TEMP-ALIAS
 
 bool ExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &state, const ExecNode &tn, const std::vector<const ExecNode *> &pc,
                                         const DeviceTable &base, DeviceTable &out_table) {
