@@ -7,6 +7,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -1332,7 +1333,8 @@ bool TryMatchNativeTransientDictChain(const Expression &ke, std::vector<TenzzaTr
         else if (c == "rtrim" && fn.children.size() == 1u) d.op_kind = TENZZA_TDICT_OP_RTRIM_WS;
         else if (c == "substring" && (fn.children.size() == 2u || fn.children.size() == 3u) && fn.children[1]) {
             int64_t sp = 1LL, sl = -1LL; if (!expr_lower_detail::TryExtractConstInt64(*fn.children[1], sp)) return false;
-            if (fn.children.size() == 3u && (!fn.children[2] || !expr_lower_detail::TryExtractConstInt64(*fn.children[2], sl) || sl < 0LL)) return false;
+            if (fn.children.size() == 3u && (!fn.children[2] || !expr_lower_detail::TryExtractConstInt64(*fn.children[2], sl))) return false;
+            if (!NormalizeSubstringSlice(fn, sp, sl)) return false;
             d.op_kind = TENZZA_TDICT_OP_SUBSTRING_UTF8; d.param0 = sp; d.param1 = (fn.children.size() == 2u) ? -1LL : sl;
         } else if (c == "left" && fn.children.size() == 2u && fn.children[1]) {
             int64_t kl = 0LL; if (!expr_lower_detail::TryExtractConstInt64(*fn.children[1], kl) || kl < 0LL) return false;
@@ -1485,6 +1487,25 @@ uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_nod
                     zm_k = std::min<uint64_t>(input_row_count, ze);
                 }
                 if (all_mm && gmin <= gmax) { const uint64_t sp = static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin); if (tdiv > 0ULL) upd_u((sp / tdiv) + 3ULL); else if (sp < std::numeric_limits<uint64_t>::max() - 2ULL) upd_u(sp + 2ULL); }
+            }
+        } else if (cur && (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) &&
+                   cur->est_stats.populated && ke && IsBareColOrBoundRef(*ke)) {
+            size_t slot = 0u;
+            if (ResolveExprColSlotAst(*ke, cur->output_bindings, cur->est_stats.col_stats.size(), slot) &&
+                slot < cur->est_stats.col_stats.size()) {
+                const ColumnStatSummary &cs = cur->est_stats.col_stats[slot];
+                if ((cs.ndv_trust == DataFeatureTrust::StorageMetadataExact ||
+                     cs.ndv_trust == DataFeatureTrust::HardDomainBound) &&
+                    cs.exact_ndv_upper_bound > 0ULL) {
+                    uint64_t bound = cs.exact_ndv_upper_bound;
+                    if (tdiv > 0ULL && cs.has_min_max && !cs.is_floating_min_max &&
+                        !cs.is_unsigned_min_max && cs.max_i64 >= cs.min_i64) {
+                        const uint64_t sp = static_cast<uint64_t>(cs.max_i64) - static_cast<uint64_t>(cs.min_i64);
+                        const uint64_t q = sp / tdiv;
+                        if (q <= std::numeric_limits<uint64_t>::max() - 3ULL) bound = std::min<uint64_t>(bound, q + 3ULL);
+                    }
+                    upd_u(bound);
+                }
             }
         }
         max_zm = std::max(max_zm, zm_k);

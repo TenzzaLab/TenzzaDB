@@ -22,34 +22,21 @@
 namespace duckdb {
 namespace tenzza {
 
-// Matches DuckDB's `create_sort_key(k0, '<dir0>', [k1, '<dir1>', ...])` scalar expression.
-bool TryMatchCreateSortKeyArg(const Expression &expr, std::vector<CreateSortKeyItem> &out_items);
-
-// Returns true iff `ba` is a multi-point QUANTILE_CONT returning a non-DOUBLE/special LIST
-// (DECIMAL, DATE, TIMESTAMP, TIMESTAMP_TZ, TIME, FLOAT, HUGEINT) handled via batched
-// `TENZZA_AGG_OP_QUANTILE_CONT` + GPU list packing.
 bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba);
-
-// Returns true iff `ba` returns 0 / 0.0 (non-NULL) instead of NULL on empty/all-NULL groups
-// (COUNT, COUNT_STAR, APPROX_COUNT_DISTINCT, HLL, ENTROPY).
 bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba);
 
-// Allocates a `row_count`-row GPU column containing the empty-group default for `ba`
-// (`0` BIGINT for COUNT/HLL, `0.0` DOUBLE for ENTROPY, or all-NULL otherwise).
+// Allocates a `row_count`-row GPU column containing the empty-group default for `ba`.
 DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state,
                                             const BoundAggregateExpression &ba,
                                             uint64_t row_count);
 
-// Returns true iff `ba` is executed by `ops_agg_hll_ext` (HLL, PRODUCT, ENTROPY,
-// `create_sort_key` ARG_MIN/ARG_MAX, ordered ANY_VALUE/ARBITRARY/FIRST/LAST,
-// ordered MODE / WITHIN GROUP, or non-DOUBLE multi-point QUANTILE_CONT).
 bool IsHllExtAggregate(const BoundAggregateExpression &ba);
 
 // Fast single-pass `tenzza_agg_eval_ext` path for pure native HLL/PRODUCT/ENTROPY
 // aggregate nodes without grouping sets, custom DISTINCT, or >16 keys.
-bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &node,
-                                    DeviceTable &out_table,
-                                    DeviceTable *precomputed_input_or_null);
+bool ExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &node,
+                                 DeviceTable &out_table,
+                                 DeviceTable *precomputed_input_or_null);
 
 // Executes a single `IsHllExtAggregate` expression over compacted `input` grouped by
 // 0-based `dense_gid` in `[0 .. total_groups - 1]` (or ungrouped when `is_ungrouped`).

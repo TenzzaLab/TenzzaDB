@@ -12,11 +12,6 @@
 #include "planner/column_type.hpp"
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/common/types/value.hpp"
-#include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/main/client_context.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include <algorithm>
 #include <cstdint>
 
@@ -24,15 +19,8 @@ namespace duckdb {
 namespace tenzza {
 namespace m4_detail {
 
-inline bool TryExtractConstInt64Local(ClientContext &client, const Expression &expr, bool &is_null, int64_t &val) {
-    is_null = false; val = 0LL; Value v;
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) v = expr.Cast<BoundConstantExpression>().value;
-    else if (!expr.IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(client, expr, v)) return false;
-    if (v.IsNull()) { is_null = true; return true; }
-    if (!v.type().IsIntegral()) return false;
-    try { val = v.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>(); return true; } catch (...) { return false; }
-}
 inline uint32_t EncodeOrderFlagsM4(OrderType ot, OrderByNullType nt) { return gpu_micro::EncodeOrderFlags(ot, nt); }
+
 inline DeviceBuffer PackFilterExprToBitmaskOnGpu(ExecRuntimeState &st, const DeviceTable &in,
                                                  const Expression &flt, ExprLoweringSite site) {
     CheckNonBinaryCollationOrThrow(flt);
@@ -50,27 +38,15 @@ inline DeviceBuffer PackFilterExprToBitmaskOnGpu(ExecRuntimeState &st, const Dev
     }
     return bits;
 }
-inline const Expression *UnwrapSafeCastM4(const Expression *e) {
-    for (int d = 0; e && d < 8 && e->GetExpressionClass() == ExpressionClass::BOUND_CAST; ++d) {
-        const BoundCastExpression &bc = e->Cast<BoundCastExpression>();
-        if (bc.try_cast || !bc.child) break;
-        e = bc.child.get();
-    }
-    return e;
-}
-inline bool TryExtractConstValueNoClient(const Expression &expr, Value &out_val) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) { out_val = expr.Cast<BoundConstantExpression>().value; return true; }
-    const Expression *u = UnwrapSafeCastM4(&expr);
-    if (!u || u->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
-    const Value &raw = u->Cast<BoundConstantExpression>().value;
-    if (raw.IsNull()) { out_val = raw; return true; }
-    try { out_val = raw.DefaultCastAs(expr.return_type); } catch (...) { out_val = raw; }
-    return true;
-}
+
 inline bool IsNativeNestedOrArrayType(const LogicalType &lt) {
-    TenzzaDType dt = TENZZA_DTYPE_I64; return TryMapLogicalTypeToBridgeDType(lt, dt) && IsNativeNestedDType(dt);
+    TenzzaDType dt = TENZZA_DTYPE_I64;
+    const bool mapped = TryMapLogicalTypeToBridgeDType(lt, dt);
+    return mapped && IsNativeNestedDType(dt);
 }
+
 inline DeviceColumn MakeEmptyColumnForType(const LogicalType &lt, int32_t dev) { return gpu_micro::MakeEmptyColumn(lt, dev, true); }
+
 inline DeviceTable MakeEmptyM4SchemaTable(const vector<LogicalType> &types, const vector<ColumnBinding> &bindings, int32_t dev) {
     return gpu_micro::MakeEmptySchemaTable(types, bindings, dev, true);
 }

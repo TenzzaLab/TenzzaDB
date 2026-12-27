@@ -959,7 +959,9 @@ inline int64_t countItems(const Prog &prog, const uint8_t *s, uint32_t len, bool
     const uint32_t nslots = uint32_t(prog.numGroups) * 2u; int32_t slots[kMaxCaps * 2u];
     for (uint32_t sp = 0u; sp <= len; ) {
         if (!findMatch(prog, s, len, sp, false, slots, nslots, ovf) || ovf) break;
-        const uint32_t me = uint32_t(slots[1]); ++cnt;
+        const uint32_t me = uint32_t(slots[1]);
+        const uint32_t g = 2u * prog.groupIdx;
+        if (prog.subOp != 3u || (g + 1u < nslots && slots[g] >= 0 && slots[g + 1u] >= slots[g])) ++cnt;
         if (me > sp) sp = me;
         else { if (me >= len) break; uint32_t st = 1u; (void)decodeUtf8Loose(s, me, len, st); sp = me + st; }
     }
@@ -1000,12 +1002,12 @@ inline bool extractItem(const Prog &prog, const uint8_t *s, uint32_t len, bool i
     for (uint32_t sp = 0u; sp <= len; ) {
         if (!findMatch(prog, s, len, sp, false, slots, nslots, ovf) || ovf) break;
         const uint32_t me = uint32_t(slots[1]);
-        if (curIdx == tgt) {
+        if (curIdx == tgt || prog.subOp == 3u) {
             const uint32_t g = prog.groupIdx;
             if (g * 2u + 1u < nslots && slots[g * 2u] >= 0 && slots[g * 2u + 1u] >= slots[g * 2u]) {
                 relOff = uint32_t(slots[g * 2u]); outLen = uint32_t(slots[g * 2u + 1u] - slots[g * 2u]); return true;
             }
-            return false;
+            if (prog.subOp != 3u) return false;
         }
         ++curIdx;
         if (me > sp) sp = me;
@@ -1435,7 +1437,7 @@ int32_t evalRegexUnicode(const TenzzaColumnView *inputs, uint32_t opIn, const ch
     return runVarcharOp(rows, dstOut,
         [&](uint64_t r, uint32_t &outLen, bool &valid) -> int32_t {
             const uint8_t *sp = nullptr; uint32_t sl = 0u;
-            int64_t iv = (subOp == 1u) ? 1ll : ((subOp == 2u) ? -1ll : 0ll); bool hi = false;
+            int64_t iv = (subOp == 1u || subOp == 3u) ? 1ll : ((subOp == 2u) ? -1ll : 0ll); bool hi = false;
             if (!bitValid(fb, r) || (needIdx && (!idxR.readInt(r, iv, hi) || hi)) || !src.read(r, sp, sl)) {
                 valid = false; return TENZZA_STRING_OK;
             }
@@ -1834,10 +1836,15 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
                 const bool dOk = s1.read(r, p1, l1);
                 fo.setValid(r); fo.as<int64_t>()[r] = countSplitTokens(p0, l0, !dOk, p1, l1); continue;
             }
-            if (mode == TENZZA_STR_DYN_SPLIT_CONTAINS) {
+            if (mode == TENZZA_STR_DYN_SPLIT_CONTAINS || mode == TENZZA_STR_DYN_SPLIT_POSITION) {
                 if (!ok0 || !s2.read(r, p2, l2)) { fo.anyNull = true; continue; }
                 const bool dOk = s1.read(r, p1, l1);
-                fo.setValid(r); fo.as<uint8_t>()[r] = (findSplitTokenPos(p0, l0, !dOk, p1, l1, p2, l2) > 0ll) ? 1u : 0u; continue;
+                const int64_t found = findSplitTokenPos(p0, l0, !dOk, p1, l1, p2, l2);
+                if (mode == TENZZA_STR_DYN_SPLIT_CONTAINS) fo.as<uint8_t>()[r] = found > 0ll ? 1u : 0u;
+                else if (found > 0ll) fo.as<int64_t>()[r] = found;
+                else { fo.anyNull = true; continue; }
+                fo.setValid(r);
+                continue;
             }
             if (!ok0 || (hasS1 && !s1.read(r, p1, l1)) || (hasS2 && !s2.read(r, p2, l2))) { fo.anyNull = true; continue; }
             if (isLike) {
@@ -1862,10 +1869,6 @@ int32_t evalDynamicStringTextOp(const TenzzaColumnView *inputs, uint32_t numInpu
                 Md5Ctx ctx{}; uint64_t lo = 0ull, hi = 0ull; ctx.finishWords(p0, l0, lo, hi);
                 if (sepLen == 0u) fo.as<TenzzaI128>()[r] = TenzzaI128{lo, int64_t(hi ^ (1ull << 63u))};
                 else fo.as<uint64_t>()[r] = (sepLen == 1u) ? hi : lo;
-            } else if (mode == TENZZA_STR_DYN_SPLIT_POSITION) {
-                const int64_t found = findSplitTokenPos(p0, l0, false, p1, l1, p2, l2);
-                if (found <= 0ll) { fo.anyNull = true; continue; }
-                fo.as<int64_t>()[r] = found;
             } else if (isPathLen) {
                 fo.as<int64_t>()[r] = int64_t(countPathParts(p0, l0, (sepLen >> 2u) & 3u));
             }

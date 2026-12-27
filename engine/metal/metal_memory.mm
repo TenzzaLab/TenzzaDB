@@ -1,3 +1,4 @@
+#include "common/runtime_utils/memory_arbitrator_core.hpp"
 #include "metal_memory.hpp"
 #include "metal_context.hpp"
 #include "../include/tenzza_primitives_api.h"
@@ -150,19 +151,20 @@ void residencyRemoveLocked(Buffer buf) {
 
 struct Query { uint64_t quota, live; };
 uint64_t envU64(const char *name) {
-    const char *v = std::getenv(name);
-    if (!v || !v[0]) return 0ull;
-    char *end = nullptr;
-    unsigned long long parsed = std::strtoull(v, &end, 10);
-    return (end && end != v) ? static_cast<uint64_t>(parsed) : 0ull;
+    return tenzza::common::runtime_utils::ParseEnvU64OrZero(name);
 }
 
 struct MetalMemoryArbitrator : MetalBufferRegistry {
     mutable std::shared_mutex mutex;
     TenzzaMemoryArbitratorStats stats{};
     uint64_t live = 0, peak = 0, committed = 0, limit = 0;
+    struct IdleEntry {
+        Buffer buffer;
+        uint64_t lruTick;
+    };
+    uint64_t idleClock = 0;
     std::map<uint64_t, Query> queries;
-    std::multimap<uint64_t, Buffer> idle;
+    std::multimap<uint64_t, IdleEntry> idle;
     std::map<uint64_t, Buffer> spills;
     std::vector<ResidentSlab> slabs;
     std::array<std::vector<SubFreeSlot>, kNumSubClasses> subFree;
@@ -174,7 +176,7 @@ struct MetalMemoryArbitrator : MetalBufferRegistry {
         // pipelines, uniform rings, shader validation, and Apple Silicon UMA host pages.
         uint64_t ceil = (total * 90ull) / 100ull;
         if (uint64_t forceMb = envU64("TENZZA_GPU_VRAM_LIMIT_MB")) {
-            ceil = std::min<uint64_t>(ceil, forceMb << 20u);
+            ceil = std::min<uint64_t>(ceil, tenzza::common::runtime_utils::MiBToBytesClamped(forceMb));
         }
         if (uint64_t forceB = envU64("TENZZA_TEST_FORCE_GPU_OOM_BYTES")) {
             ceil = std::min<uint64_t>(ceil, forceB);
@@ -264,8 +266,15 @@ struct MetalMemoryArbitrator : MetalBufferRegistry {
         auto before = cached;
         @autoreleasepool {
             while (cached > keep && !idle.empty()) {
-                auto iter = std::prev(idle.end());
-                residencyRemoveLocked(iter->second);
+                auto iter = idle.begin();
+                if (keep > 0ull) {
+                    auto oldest = idle.begin();
+                    for (auto it = std::next(idle.begin()); it != idle.end(); ++it) {
+                        if (it->second.lruTick < oldest->second.lruTick) oldest = it;
+                    }
+                    iter = oldest;
+                }
+                residencyRemoveLocked(iter->second.buffer);
                 cached = cached >= iter->first ? (cached - iter->first) : 0;
                 idle.erase(iter);
             }
@@ -386,6 +395,7 @@ bool m8::resolveSpan(const void *ptr, size_t bytes, uint64_t &gpuAddress) {
         std::shared_lock lock(memory.mutex);
         if (!memory.lookupAlloc(ptr, r, bytes)) return false;
     }
+    m8::trackPendingBuffer(r.buffer);
     m8::trackPendingRange(r.gpuStart, r.gpuEnd);
     gpuAddress = r.buffer.gpuAddress + r.offset;
     return true;
@@ -447,7 +457,7 @@ void m8::retireDeferredBuffers(const DeferredBuffer *items, size_t count) {
                 needCommit = true;
             } else {
                 try {
-                    memory.idle.emplace(capacity, items[i].buffer);
+                    memory.idle.emplace(capacity, MetalMemoryArbitrator::IdleEntry{items[i].buffer, ++memory.idleClock});
                     memory.stats.query_pool_cached_bytes += capacity;
                 } catch (...) {
                     residencyRemoveLocked(items[i].buffer);
@@ -689,7 +699,7 @@ int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
         auto iter = memory.idle.lower_bound(minCap);
         if (iter != memory.idle.end() && iter->first <= maxReuse && memory.committed < hardCeil && iter->first <= hardCeil - memory.committed) {
             capacity = iter->first;
-            buffer = iter->second;
+            buffer = iter->second.buffer;
             memory.idle.erase(iter);
             stats.query_pool_cached_bytes =
                 stats.query_pool_cached_bytes >= capacity ? (stats.query_pool_cached_bytes - capacity) : 0;
@@ -701,12 +711,12 @@ int32_t tenzza_mem_alloc_for_query(uint64_t query, uint64_t bytes, int32_t pool,
                     rounded = 4096ull;
                 } else if (minCap <= (4ULL << 20)) {
                     rounded = std::bit_ceil(minCap);
-                } else if (minCap <= (64ULL << 20)) {
+                } else if (minCap <= (512ULL << 20)) {
                     uint64_t step = std::bit_floor(minCap) >> 2u;
                     rounded = (minCap + step - 1ull) & ~(step - 1ull);
                 }
             }
-            if (!quotaTight && memory.committed < budget && rounded <= budget / 16 && rounded <= budget - memory.committed) capacity = rounded;
+            if (!quotaTight && memory.committed < budget && rounded <= budget / 4 && rounded <= budget - memory.committed) capacity = rounded;
             uint64_t avail = budget > (memory.committed + capacity) ? (budget - memory.committed - capacity) : 0ull;
             uint64_t room = quotaTight ? 0ull : std::min<uint64_t>(avail, memory.maxIdleKeepLocked(budget));
             if ([gpu currentAllocatedSize] + capacity > hardCeil) room = 0ull;
@@ -792,7 +802,7 @@ int32_t tenzza_mem_free_for_query(uint64_t query, void *ptr, int32_t dev) { @aut
             needCommit = true;
         } else {
             try {
-                memory.idle.emplace(capacity, block.buffer);
+                memory.idle.emplace(capacity, MetalMemoryArbitrator::IdleEntry{block.buffer, ++memory.idleClock});
                 memory.stats.query_pool_cached_bytes += capacity;
                 uint64_t trimmed = memory.trim(memory.maxIdleKeepLocked(b));
                 if (trimmed >= (64ULL << 20)) needCommit = true;

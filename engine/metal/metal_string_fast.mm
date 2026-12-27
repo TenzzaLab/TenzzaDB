@@ -1,3 +1,4 @@
+#include "common/text_and_format/unicode_case_strip_lut.hpp"
 #include "metal_context.hpp"
 #include "metal_varchar_store.hpp"
 #include "tenzza_agg_api.h"
@@ -141,10 +142,6 @@ bool buildCaptureArgsLocal(const Capture &c, StrCaptureArgs &out) {
     return true;
 }
 
-inline bool hostIsWs(uint8_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-}
-
 void hostComputeSliceSpan(const uint8_t *data, U32 beg, U32 len, const StrSliceAggArgs &args,
                           U32 &outOff, U32 &outLen) {
     if (args.xformOp == TENZZA_STR_OP_HOST_EXTRACT) {
@@ -226,15 +223,14 @@ void hostComputeSliceSpan(const uint8_t *data, U32 beg, U32 len, const StrSliceA
         outLen = right - left;
         return;
     }
-    U32 l = 0u, r = len;
-    if (args.xformOp == TENZZA_STR_OP_TRIM_WS || args.xformOp == TENZZA_STR_OP_LTRIM_WS) {
-        while (l < r && hostIsWs(data[beg + l])) ++l;
+    U32 relOff = 0u, resLen = len;
+    const bool trimL = (args.xformOp == TENZZA_STR_OP_TRIM_WS || args.xformOp == TENZZA_STR_OP_LTRIM_WS);
+    const bool trimR = (args.xformOp == TENZZA_STR_OP_TRIM_WS || args.xformOp == TENZZA_STR_OP_RTRIM_WS);
+    if (trimL || trimR) {
+        tenzza::common::text::utf8_case::ComputeTrimWsSpan(data + beg, len, trimL, trimR, relOff, resLen);
     }
-    if (args.xformOp == TENZZA_STR_OP_TRIM_WS || args.xformOp == TENZZA_STR_OP_RTRIM_WS) {
-        while (r > l && hostIsWs(data[beg + r - 1u])) --r;
-    }
-    outOff = beg + l;
-    outLen = r - l;
+    outOff = beg + relOff;
+    outLen = resLen;
 }
 
 bool packVarcharSpansToOwned(const uint8_t *srcData, const std::vector<U32> &spanOffs,

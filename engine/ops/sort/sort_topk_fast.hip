@@ -4,6 +4,7 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero spin-locks).
 
 #include "ops/sort/sort_internal.hpp"
+#include "runtime/memory_arbitrator.hpp"
 
 namespace tenzza::sort {
 namespace {
@@ -839,17 +840,21 @@ TopKFastResult TryTopKFastAndCascade(
     uint64_t n, const uint64_t *d_filter_mask, uint64_t offset_m, uint64_t limit_k,
     uint8_t stable_tiebreak, int32_t device_id, tenzza::runtime::arena_pool::ExecSlotLease &sc_out) {
     TopKFastResult res{};
-    const uint64_t target_window = offset_m + limit_k;
-    if (target_window == 0ULL || target_window > kTopKMaxTargetK || n <= kTopKMinRows ||
+    if (!FitsTopKWindow(n, offset_m, limit_k) ||
         num_keys == 0u || keys_host[0].dtype == TENZZA_DTYPE_I128) {
         return res;
     }
+    const uint64_t target_window = offset_m + limit_k;
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-    const uint64_t soft_cap = prof.ScratchSoftCapBytes(prof.total_vram_bytes);
-    const uint64_t cap_vram = std::max<uint64_t>(
-        target_window * 2ULL, std::min<uint64_t>(kTopKMaxCompactCap, soft_cap / 64ULL));
-    const uint64_t compact_cap = std::min<uint64_t>(n, std::min<uint64_t>(kTopKMaxCompactCap, cap_vram));
+    const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(device_id);
+    const uint64_t soft_cap =
+        (eff_free == 0ULL)
+            ? 0ULL
+            : std::min<uint64_t>(eff_free, std::max<uint64_t>(prof.ScratchSoftCapBytes(eff_free),
+                                                              eff_free / 4ULL));
+    if (soft_cap <= (4ULL << 20)) return res;
+    const uint64_t compact_cap = std::min<uint64_t>({n, kTopKMaxCompactCap, soft_cap / 64ULL});
     if (compact_cap < target_window) return res;
 
     const uint32_t sm_grid = std::clamp<uint32_t>(prof.multiprocessor_count * 16u, 128u, 4096u);

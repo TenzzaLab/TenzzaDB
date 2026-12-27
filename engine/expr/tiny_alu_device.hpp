@@ -584,9 +584,7 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
                 const int64_t res = (ins.aux == 0u) ? (-sv) : ((sv < 0LL) ? (-sv) : sv);
                 out = static_cast<uint64_t>(res);
             } else if (ins.aux == 2u) {
-                const double dv = -tenzza::runtime::semantics::BitsToDouble(a);
-                out = tenzza::runtime::semantics::DoubleToBits(
-                    tenzza::runtime::semantics::CanonicalizeNaNF64(dv));
+                out = a ^ 0x8000000000000000ULL;
             } else if (ins.aux == 3u) {
                 const double dv = fabs(tenzza::runtime::semantics::BitsToDouble(a));
                 out = tenzza::runtime::semantics::DoubleToBits(

@@ -30,7 +30,8 @@ inline ProbeReduction PlanProbeReduction(int32_t variant, const TenzzaJoinPlanDe
                                         const std::vector<MultiTableColDev> &cols,
                                         const std::vector<JoinKeyColumnDevice> &keys,
                                         uint64_t brows, uint64_t prows, uint64_t ht_cap,
-                                        const JoinDeviceLimits &device, size_t slot_cap, size_t &need) {
+                                        const JoinDeviceLimits &device, int32_t dev,
+                                        size_t slot_cap, size_t &need) {
     if ((variant != TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE && variant != TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST) ||
         !z.enabled || z.num_tables != 2u || !brows || !prows ||
         plan.join_kind != TENZZA_JOIN_INNER || plan.residual_expr_or_null || plan.bloom_pushdown_or_null ||
@@ -107,9 +108,12 @@ inline ProbeReduction PlanProbeReduction(int32_t variant, const TenzzaJoinPlanDe
             // Consider one unstriped allocation even when the current slot is
             // small. Do not make pressure worse by growing a budgeted cache.
             if (stripes > 1u || !device.l2_bytes || std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES")) continue;
-            size_t free_bytes = 0u, total_bytes = 0u;
-            if (HipFail(hipMemGetInfo(&free_bytes, &total_bytes)) ||
-                total > free_bytes / (active + 1u)) continue;
+            uint64_t arb_rem = UINT64_MAX;
+            uint64_t total_vram = 0ULL;
+            const uint64_t eff_free =
+                tenzza::runtime::QueryEffectiveFreeVramBytes(dev, &arb_rem, &total_vram);
+            if (total_vram == 0ULL || eff_free == 0ULL || total > eff_free / (active + 1u) ||
+                (arb_rem < (4ULL << 30) && total > eff_free / 4ULL)) continue;
         }
         r.stripes = stripes;
         need = total;

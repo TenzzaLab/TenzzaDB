@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -39,61 +40,25 @@ using namespace subtree_multi_agg_detail;
 // ============================================================================
 
 bool FixedCountRowCmp(const TenzzaFixedCountRow &a, const TenzzaFixedCountRow &b) {
-    if (a.count != b.count) {
-        return a.count > b.count;
-    }
-    if (a.is_null != b.is_null) {
-        return !a.is_null;
-    }
+    if (a.count != b.count) return a.count > b.count;
+    if (a.is_null != b.is_null) return !a.is_null;
     return a.key < b.key;
 }
 
 // Merge GPU output rows where a CASE_MAP key column had SQL NULLs (key_null==1 -> key==0).
 // Returns false if merging is impossible (CASE_MAP saw NULLs AND COUNT(DISTINCT) is present).
-bool FixupCaseMapNullGroups(const FragmentSubtreeMultiAggSpec &spec,
-                            SubtreeMaterializedResult &res) {
-    const size_t nk = spec.keys.size();
-    const size_t na = spec.aggs.size();
-    if (nk == 0 || res.num_rows == 0) {
-        return true;
-    }
-    bool has_case_key = false;
-    for (size_t k = 0; k < nk; ++k) {
-        if (spec.keys[k].wrapper_kind == SubtreeMultiAggKeyWrapperKind::CASE_MAP) {
-            has_case_key = true;
-            break;
-        }
-    }
-    if (!has_case_key) {
-        return true;
-    }
-
+bool FixupCaseMapNullGroups(const FragmentSubtreeMultiAggSpec &spec, SubtreeMaterializedResult &res) {
+    const size_t nk = spec.keys.size(), na = spec.aggs.size();
+    if (nk == 0 || res.num_rows == 0) return true;
     const size_t stride = res.col_stride;
     bool any_case_null = false;
-    for (size_t k = 0; k < nk; ++k) {
-        if (spec.keys[k].wrapper_kind != SubtreeMultiAggKeyWrapperKind::CASE_MAP) {
-            continue;
-        }
+    for (size_t k = 0; k < nk && !any_case_null; ++k) {
+        if (spec.keys[k].wrapper_kind != SubtreeMultiAggKeyWrapperKind::CASE_MAP) continue;
         const uint8_t *nulls = res.key_nulls_buf.get() + k * stride;
-        for (size_t g = 0; g < res.num_rows; ++g) {
-            if (nulls[g] != 0u) {
-                any_case_null = true;
-                break;
-            }
-        }
-        if (any_case_null) {
-            break;
-        }
+        for (size_t g = 0; g < res.num_rows; ++g) { if (nulls[g] != 0u) { any_case_null = true; break; } }
     }
-    if (!any_case_null) {
-        return true;
-    }
-
-    for (size_t a = 0; a < na; ++a) {
-        if (spec.aggs[a].gpu_agg.kind == TENZZA_MA_AGG_COUNT_DISTINCT_I64) {
-            return false;
-        }
-    }
+    if (!any_case_null) return true;
+    for (size_t a = 0; a < na; ++a) if (spec.aggs[a].gpu_agg.kind == TENZZA_MA_AGG_COUNT_DISTINCT_I64) return false;
 
     struct MergedAcc {
         uint64_t lo[TENZZA_RES_MULTI_AGG_MAX_AGGS];
@@ -230,7 +195,7 @@ std::vector<int> BuildMaxOutLadder(const FragmentSubtreeMultiAggSpec &spec, uint
         if (ub == 0ULL) {
             all_small = false;
         } else if (domain_prod <= 65536ULL) {
-            domain_prod *= ub;
+            domain_prod = (ub > 65536ULL / domain_prod) ? 65537ULL : (domain_prod * ub);
         }
         if (spec.keys[k].gpu_key.transform == TENZZA_MA_KEY_IDENTITY) {
             const auto tid = spec.keys[k].col_type.id();
@@ -241,7 +206,7 @@ std::vector<int> BuildMaxOutLadder(const FragmentSubtreeMultiAggSpec &spec, uint
         }
     }
 
-    const uint64_t max_possible = std::min<uint64_t>(total_rows + 1ULL, 36000000ULL);
+    const uint64_t max_possible = (total_rows >= 36000000ULL) ? 36000000ULL : (total_rows + 1ULL);
     if (all_small && domain_prod <= 65536ULL) {
         const int cap = static_cast<int>(
             std::min<uint64_t>(max_possible, std::max<uint64_t>(domain_prod, 64ULL)));
@@ -311,8 +276,10 @@ bool ExecuteGpuSubtree(ClientContext &ctx, DuckTableEntry &dt,
     const uint64_t table_hash = ComputeSubtreeGpuTableHash(dt);
 
     // Pattern B fast path: tenzza_agg_res_fixed_count_topn
-    if (spec.is_topn_count && HasAggResFixedCountTopNApi()) {
-        const unsigned window = spec.topn_offset + spec.topn_limit;
+    const uint64_t topn_window64 = static_cast<uint64_t>(spec.topn_offset) + static_cast<uint64_t>(spec.topn_limit);
+    if (spec.is_topn_count && HasAggResFixedCountTopNApi() &&
+        topn_window64 > 0ULL && topn_window64 <= static_cast<uint64_t>(std::numeric_limits<unsigned>::max())) {
+        const unsigned window = static_cast<unsigned>(topn_window64);
         std::vector<TenzzaFixedCountRow> buf(window);
         unsigned written = 0;
         const int rc = DispatchAggResFixedCountTopN(
@@ -607,33 +574,20 @@ void WriteCaseMapKeyColumn(DataChunk &chunk, idx_t col_idx, const SubtreeMultiAg
     if (k.output_type.id() == LogicalTypeId::VARCHAR) {
         auto *dst = FlatVector::GetData<string_t>(vec);
         auto &validity = FlatVector::Validity(vec);
-        const bool t_null = k.case_true_val.IsNull();
-        const bool f_null = k.case_false_val.IsNull();
-        const string t_str = t_null ? string() : StringValue::Get(k.case_true_val);
-        const string f_str = f_null ? string() : StringValue::Get(k.case_false_val);
+        const bool tn = k.case_true_val.IsNull(), fn = k.case_false_val.IsNull();
+        const string ts = tn ? string() : StringValue::Get(k.case_true_val);
+        const string fs = fn ? string() : StringValue::Get(k.case_false_val);
         for (idx_t r = 0; r < count; ++r) {
             const size_t idx = start + static_cast<size_t>(r);
-            const bool is_true = (!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL;
-            if (is_true) {
-                if (t_null) {
-                    validity.SetInvalid(r);
-                } else {
-                    dst[r] = StringVector::AddString(vec, t_str);
-                }
-            } else {
-                if (f_null) {
-                    validity.SetInvalid(r);
-                } else {
-                    dst[r] = StringVector::AddString(vec, f_str);
-                }
-            }
+            const bool is_t = (!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL;
+            if (is_t ? tn : fn) validity.SetInvalid(r);
+            else dst[r] = StringVector::AddString(vec, is_t ? ts : fs);
         }
         return;
     }
     for (idx_t r = 0; r < count; ++r) {
         const size_t idx = start + static_cast<size_t>(r);
-        const bool is_true = (!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL;
-        chunk.SetValue(col_idx, r, is_true ? k.case_true_val : k.case_false_val);
+        chunk.SetValue(col_idx, r, ((!src_nulls || src_nulls[idx] == 0u) && src_vals[idx] != 0LL) ? k.case_true_val : k.case_false_val);
     }
 }
 
@@ -647,9 +601,7 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
     if (kind == TENZZA_MA_AGG_COUNT_STAR || kind == TENZZA_MA_AGG_COUNT_NONNULL ||
         kind == TENZZA_MA_AGG_COUNT_DISTINCT_I64) {
         auto *dst = FlatVector::GetData<int64_t>(vec);
-        for (idx_t r = 0; r < count; ++r) {
-            dst[r] = static_cast<int64_t>(lo[start + static_cast<size_t>(r)]);
-        }
+        for (idx_t r = 0; r < count; ++r) dst[r] = static_cast<int64_t>(lo[start + static_cast<size_t>(r)]);
         return;
     }
 
@@ -660,24 +612,15 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
             auto *dst = FlatVector::GetData<hugeint_t>(vec);
             for (idx_t r = 0; r < count; ++r) {
                 const size_t idx = start + static_cast<size_t>(r);
-                if (null_if_empty && cnt[idx] == 0) {
-                    validity.SetInvalid(r);
-                    dst[r] = hugeint_t(0);
-                } else {
-                    dst[r].lower = lo[idx];
-                    dst[r].upper = use_hi ? hi[idx] : 0LL;
-                }
+                if (null_if_empty && cnt[idx] == 0) { validity.SetInvalid(r); dst[r] = hugeint_t(0); }
+                else { dst[r].lower = lo[idx]; dst[r].upper = use_hi ? hi[idx] : 0LL; }
             }
         } else {
             auto *dst = FlatVector::GetData<int64_t>(vec);
             for (idx_t r = 0; r < count; ++r) {
                 const size_t idx = start + static_cast<size_t>(r);
-                if (null_if_empty && cnt[idx] == 0) {
-                    validity.SetInvalid(r);
-                    dst[r] = 0LL;
-                } else {
-                    dst[r] = static_cast<int64_t>(lo[idx]);
-                }
+                if (null_if_empty && cnt[idx] == 0) { validity.SetInvalid(r); dst[r] = 0LL; }
+                else dst[r] = static_cast<int64_t>(lo[idx]);
             }
         }
         return;
@@ -685,19 +628,13 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
 
     if (kind == TENZZA_MA_AGG_AVG_I64) {
         auto *dst = FlatVector::GetData<double>(vec);
+        const bool use_f64 = (a.col_type.id() == LogicalTypeId::SMALLINT);
         for (idx_t r = 0; r < count; ++r) {
             const size_t idx = start + static_cast<size_t>(r);
-            if (cnt[idx] == 0) {
-                validity.SetInvalid(r);
-                dst[r] = 0.0;
-            } else {
-                const int64_t h = hi ? hi[idx] : 0LL;
-                const unsigned __int128 u128 =
-                    (static_cast<unsigned __int128>(static_cast<uint64_t>(h)) << 64) |
-                    static_cast<unsigned __int128>(lo[idx]);
-                const __int128 s128 = static_cast<__int128>(u128);
-                dst[r] = static_cast<double>(s128) / static_cast<double>(cnt[idx]);
-            }
+            if (cnt[idx] == 0) { validity.SetInvalid(r); dst[r] = 0.0; continue; }
+            const int64_t h = hi ? hi[idx] : 0LL;
+            dst[r] = use_f64 ? (static_cast<double>(static_cast<__int128>((static_cast<unsigned __int128>(static_cast<uint64_t>(h)) << 64) | lo[idx])) / static_cast<double>(cnt[idx]))
+                             : static_cast<double>(Hugeint::Cast<long double>(hugeint_t(h, lo[idx])) / cnt[idx]);
         }
         return;
     }
@@ -709,7 +646,7 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
         return;
     }
 
-    throw InternalException("Unsupported aggregate kind in FragmentSubtreeMultiAgg");
+    throw InternalException("[OWNER:EXECUTOR_EXEC] Unsupported aggregate kind in FragmentSubtreeMultiAgg");
 }
 
 void MaterializeResultIntoCollection(ClientContext &ctx,
@@ -757,11 +694,11 @@ void ExecuteFragmentSubtreeMultiAgg(ExecutionContext &exec_ctx,
     tenzza::SetStorageBackend("duckdb");
 
     if (!spec.bind_data) {
-        throw InternalException("FragmentSubtreeMultiAgg missing table scan bind data");
+        throw InternalException("[OWNER:EXECUTOR_EXEC] FragmentSubtreeMultiAgg missing table scan bind data");
     }
     auto &bind = spec.bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable()) {
-        throw InternalException("FragmentSubtreeMultiAgg requires DuckDB table storage");
+        throw InternalException("[OWNER:EXECUTOR_EXEC] FragmentSubtreeMultiAgg requires DuckDB table storage");
     }
     auto &dt = bind.table.Cast<DuckTableEntry>();
 

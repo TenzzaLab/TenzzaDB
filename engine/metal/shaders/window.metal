@@ -3,7 +3,7 @@ struct WinArgs {
     long shift;
     ulong fallback;
     uint startKind, endKind, excludeKind, floatOffset, orderType, orderWidth, orderFlags, reserved;
-    ulong startOffset, endOffset;
+    ulong startOffset, endOffset, avgScaleBits;
 };
 
 inline ulong win_read(device const uchar *data, uint row, uint width) {
@@ -24,6 +24,15 @@ inline MetalI128 win_integer(ulong raw, uint type, uint width) {
 
 inline SoftF64 win_float(ulong raw, uint type) {
     return type == 9 ? SoftF64{raw} : f64_from_f32(as_type<float>(uint(raw)));
+}
+
+// Mirror the binary64 conversion of the signed sum used by Apple DuckDB.
+inline SoftF64 win_integer_average(MetalI128 total, uint seen, ulong scaleBits) {
+    SoftF64 numerator = total.hi == -1L
+        ? f64_sub(SoftF64{f64_from_u64(~total.lo).bits | sf64_sign}, f64_from_u64(1ul))
+        : f64_add(f64_from_u64(total.lo), f64_mul(f64_from_i64(total.hi), SoftF64{0x43f0000000000000ul}));
+    SoftF64 count = f64_from_u64(seen);
+    return f64_div(numerator, scaleBits ? f64_mul(count, SoftF64{scaleBits}) : count);
 }
 
 struct WinPosition {
@@ -115,6 +124,7 @@ kernel void win_eval(device const uint *ids [[buffer(0)]], device const uchar *h
     ulong extreme = 0;
     uint previousLower = begin;
     uint func = cfg.func;
+    bool integerAvg = func == 7 && cfg.type < 8;
     for (uint pos = begin; pos < stop; ++pos) {
         if (pos == peerEnd) {
             peer = pos;
@@ -182,7 +192,7 @@ kernel void win_eval(device const uint *ids [[buffer(0)]], device const uchar *h
                 }
                 uint shift = 64 - 8 * cfg.width;
                 long number = as_type<long>(raw << shift) >> shift;
-                if (func == 5) total = i128_add(total, cfg.type < 4 ? i128_from_i64(number) : i128_from_u64(raw));
+                if (func == 5 || integerAvg) total = i128_add(total, cfg.type < 4 ? i128_from_i64(number) : i128_from_u64(raw));
                 else {
                     SoftF64 value = cfg.type == 9 ? SoftF64{raw} : cfg.type == 8 ? f64_from_f32(as_type<float>(uint(raw))) :
                                     cfg.type < 4 ? f64_from_i64(number) : f64_from_u64(raw);
@@ -191,6 +201,7 @@ kernel void win_eval(device const uint *ids [[buffer(0)]], device const uchar *h
             }
             present = seen || func == 10 || func == 11;
             if (func == 5) { bits = total.lo; high = ulong(total.hi); }
+            else if (integerAvg && seen) bits = win_integer_average(total, seen, cfg.avgScaleBits).bits;
             else if (func == 6 || func == 7) bits = func == 7 && seen ? f64_div(sum, f64_from_u64(seen)).bits : sum.bits;
             else if (func == 8 || func == 9) bits = extreme;
             else bits = seen;
@@ -417,16 +428,23 @@ kernel void win_part_rank(device const uint *partOff [[buffer(0)]],
     const bool nullsLast = (cfg.orderFlags & 2u) != 0u;
 
     while (true) {
-        if (tid == 0u) sPart = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+        if (tid == 0u) {
+            uint np = cfg.numParts;
+            if (atomic_load_explicit(&overflow[0], memory_order_relaxed) == 0u) {
+                while (true) {
+                    uint cand = atomic_fetch_add_explicit(&nextPart[0], 1u, memory_order_relaxed);
+                    if (cand >= cfg.numParts || partOff[cand + 1u] > partOff[cand]) { np = cand; break; }
+                }
+            }
+            sPart = np;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint p = sPart;
         if (p >= cfg.numParts) break;
-        if (atomic_load_explicit(&overflow[0], memory_order_relaxed) != 0u) break;
 
         uint pStart = partOff[p];
         uint pEnd = partOff[p + 1u];
         uint pCnt = pEnd - pStart;
-        if (pCnt == 0u) continue;
 
         for (uint s = tid; s < htCap; s += 256u) {
             atomic_store_explicit(&wHeads[s], 0u, memory_order_relaxed);
@@ -474,6 +492,6 @@ kernel void win_part_rank(device const uint *partOff [[buffer(0)]],
             }
             outVals[t.rowId] = ulong(lessCnt + 1u);
         }
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }

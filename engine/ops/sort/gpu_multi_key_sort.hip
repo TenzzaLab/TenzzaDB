@@ -1656,10 +1656,7 @@ int32_t tenzza_sort_multi_key_filtered(const TenzzaTableDesc *input_table,
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_SORT_OK) return drc;
 
-    const bool topk_window_ok =
-        (plan->has_limit != 0u) && (plan->limit_k > 0ULL) &&
-        (plan->offset_m <= kTopKMaxTargetK) &&
-        (plan->limit_k <= kTopKMaxTargetK - plan->offset_m) && (n > kTopKMinRows);
+    const bool topk_window_ok = plan->has_limit != 0u && FitsTopKWindow(n, plan->offset_m, plan->limit_k);
 
     std::vector<std::shared_ptr<void>> pins;
     SortKeyColDev keys_host[TENZZA_SORT_MAX_KEYS]{};
@@ -1805,10 +1802,7 @@ int32_t tenzza_sort_multi_key_expr_filtered(
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_SORT_OK) return drc;
 
-    const bool topk_window_ok =
-        (plan->has_limit != 0u) && (plan->limit_k > 0ULL) &&
-        (plan->offset_m <= kTopKMaxTargetK) &&
-        (plan->limit_k <= kTopKMaxTargetK - plan->offset_m) && (n > kTopKMinRows);
+    const bool topk_window_ok = plan->has_limit != 0u && FitsTopKWindow(n, plan->offset_m, plan->limit_k);
 
     std::vector<std::shared_ptr<void>> pins;
     SortKeyColDev keys_host[TENZZA_SORT_MAX_KEYS]{};

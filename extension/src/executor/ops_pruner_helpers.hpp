@@ -4,7 +4,8 @@
 //   2. Sibling cheap fixed predicate fusion & direct-to-bitmask E3/TinyAlu/E5 dispatch (F1).
 //   3. Recursive span-native .tzdb RowGroup ZoneMap pruning (AND/OR/BETWEEN/IN) + span bitmask.
 //   4. F9 RG ZoneMap Top-K pruning helpers & non-throwing payload expression guard.
-// ZERO optimizer/ includes; ZERO SC-07 tier-flag tokens; ZERO SC-08 violations.
+// ZERO optimizer/ includes; ZERO SC-07 tier-flag tokens; ZERO SC-08 violations;
+// ZERO static estimates (SC-19b); ZERO Try* defs/decls (SC-19a).
 #pragma once
 
 #include "abi/column_bridge.hpp"
@@ -13,6 +14,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "executor/dict_propagation.hpp"
 #include "executor/expr_eval.hpp"
+#include "executor/ops_internal.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "storage/row_group_pruner.hpp"
@@ -33,18 +35,16 @@
 
 namespace duckdb {
 namespace tenzza {
-
-namespace ops_detail {
-bool TryCountBitmaskSetBitsOnGpu(ExecRuntimeState &state, const DeviceBuffer &bitmask,
-                                 uint64_t row_count, uint64_t &count_out);
-} // namespace ops_detail
-
 namespace pruner_helpers {
 
 inline uint64_t PackBindingKeyLocal(const ColumnBinding &b) {
     return (static_cast<uint64_t>(b.table_index) << 32) ^ static_cast<uint64_t>(b.column_index);
 }
 inline ExpressionType FlipComparisonTypeLocal(ExpressionType et) { return ast_analysis::FlipComparisonType(et); }
+inline bool IsPrunerTier1Base(const ExecRuntimeState &state) {
+    return (state.active_node_plan != nullptr && state.active_node_plan->execution_tier == ExecutionTier::Tier1Base) ||
+           (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base);
+}
 inline bool InvertStringPredOpKind(LoweredStringOp &op) {
     switch (op.op_kind) {
     case TENZZA_STR_OP_EQ: op.op_kind = TENZZA_STR_OP_NEQ; op.like_desc.negated = 1u; return true;
@@ -60,9 +60,9 @@ inline bool InvertStringPredOpKind(LoweredStringOp &op) {
 }
 
 // 1. Direct String Predicate Extraction & Fused Masked Bitmask Dispatch (F3)
-inline bool TryExtractDirectStringPredOp(const Expression &expr, const DeviceTable &input,
-                                         const std::unordered_map<uint64_t, size_t> &bind_to_slot,
-                                         size_t &slot_out, LoweredStringOp &op_out) {
+inline bool ExtractDirectStringPredOp(const Expression &expr, const DeviceTable &input,
+                                      const std::unordered_map<uint64_t, size_t> &bind_to_slot,
+                                      size_t &slot_out, LoweredStringOp &op_out) {
     if (expr.return_type.id() != LogicalTypeId::BOOLEAN) return false;
     CheckNonBinaryCollationOrThrow(expr);
     ExprLoweringOptions opts; opts.site = ExprLoweringSite::WHERE_FILTER;
@@ -98,15 +98,15 @@ inline bool TryExtractDirectStringPredOp(const Expression &expr, const DeviceTab
     slot_out = slot; op_out = std::move(op); return true;
 }
 
-inline bool TryEvalMaskedStringPredsOnGpu(ExecRuntimeState &state, const DeviceColumn &str_col,
-                                          const std::vector<LoweredStringOp> &ops,
-                                          const DeviceBuffer *in_mask_or_null,
-                                          DeviceBuffer &out_mask_io, bool intersect) {
+inline bool EvalMaskedStringPredsOnGpu(ExecRuntimeState &state, const DeviceColumn &str_col,
+                                       const std::vector<LoweredStringOp> &ops,
+                                       const DeviceBuffer *in_mask_or_null,
+                                       DeviceBuffer &out_mask_io, bool intersect) {
     if (ops.empty() || ops.size() > TENZZA_STRING_MASK_PRED_MAX_OPS || str_col.dtype != TENZZA_DTYPE_VARCHAR || str_col.host_source) return false;
     for (size_t k = 0u; k < ops.size(); ++k)
         if (ops[k].has_like_desc && ops[k].like_desc.case_insensitive != 0u && PatternHasNonAsciiBytes(ops[k].pattern_storage)) return false;
     TenzzaStringEvalPredBitmaskFn fn = GetStringEvalPredBitmaskFn();
-    if (fn == nullptr || (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base && str_col.IsStoreRef())) return false;
+    if (fn == nullptr || (IsPrunerTier1Base(state) && str_col.IsStoreRef())) return false;
     CheckNonBinaryCollationInTypeOrThrow(str_col.logical_type);
     const uint64_t n = str_col.row_count, words = BitmaskWordCount(n);
     if (n == 0ULL) { out_mask_io.Reset(); return true; }
@@ -141,15 +141,15 @@ inline bool SameFixedDTypeAndScale(const LogicalType &a, const LogicalType &b) {
 inline bool IsSafeDirectBitmaskFixedExpr(const Expression &expr) { return ast_analysis::IsSafeDirectBitmaskFixedExpr(expr); }
 inline bool IsCheapFusableFixedPred(const Expression &expr) { return ast_analysis::IsCheapFusableFixedPred(expr); }
 
-inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                                  const std::vector<const Expression *> &preds,
-                                                  ExprLoweringSite site, DeviceBuffer &bitmask_out,
-                                                  const DeviceBuffer *in_bits_or_null = nullptr,
-                                                  uint64_t *popcount_out_or_null = nullptr,
-                                                  bool *has_popcount_out_or_null = nullptr) {
+inline bool EvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                               const std::vector<const Expression *> &preds,
+                                               ExprLoweringSite site, DeviceBuffer &bitmask_out,
+                                               const DeviceBuffer *in_bits_or_null = nullptr,
+                                               uint64_t *popcount_out_or_null = nullptr,
+                                               bool *has_popcount_out_or_null = nullptr) {
     if (has_popcount_out_or_null != nullptr) *has_popcount_out_or_null = false;
     if (preds.empty() || input.row_count == 0ULL) return false;
-    const bool is_tier1 = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base);
+    const bool is_tier1 = IsPrunerTier1Base(state);
     if (is_tier1 && state.forced_variant == "expr.tiny_alu")
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: expr.tiny_alu (disabled by Tier1Base)");
     if (state.forced_variant == "expr.e4_microtile" || state.forced_variant == "expr.e5_jit") return false;
@@ -192,7 +192,7 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state, const
         bitmask_out = std::move(bits);
         if (popcount_out_or_null != nullptr) {
             if (precomputed) { *popcount_out_or_null = pre_val; if (has_popcount_out_or_null != nullptr) *has_popcount_out_or_null = true; }
-            else { const bool ok = ops_detail::TryCountBitmaskSetBitsOnGpu(state, bitmask_out, n, *popcount_out_or_null); if (has_popcount_out_or_null != nullptr) *has_popcount_out_or_null = ok; }
+            else { const bool ok = ops_detail::CountBitmaskSetBitsOnGpu(state, bitmask_out, n, *popcount_out_or_null); if (has_popcount_out_or_null != nullptr) *has_popcount_out_or_null = ok; }
         }
     };
     if (!is_tier1 && state.forced_variant.empty() && HasExprEvalBitmaskSip()) {
@@ -225,9 +225,9 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state, const
 
 // 3. Recursive .tzdb Row-Group ZoneMap Pruning (AND/OR/BETWEEN/IN) + Spans
 using ast_analysis::TzdbPruneColMeta;
-inline bool TryPruneTzdbRowGroupsRecursive(const TzdbTableHandle &tz, const std::vector<TzdbPruneColMeta> &cols,
-                                           const vector<ColumnBinding> &filter_bindings,
-                                           const vector<unique_ptr<Expression>> &all_preds, RowGroupPruneResult &pr_out) {
+inline bool PruneTzdbRowGroupsRecursive(const TzdbTableHandle &tz, const std::vector<TzdbPruneColMeta> &cols,
+                                        const vector<ColumnBinding> &filter_bindings,
+                                        const vector<unique_ptr<Expression>> &all_preds, RowGroupPruneResult &pr_out) {
     return ast_analysis::TryPruneTzdbRowGroupsRecursive(tz, cols, filter_bindings, all_preds, pr_out);
 }
 inline DeviceBuffer BuildCompactSpanBitmaskOnGpu(const std::vector<std::pair<uint64_t, uint64_t>> &spans,

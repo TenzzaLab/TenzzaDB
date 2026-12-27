@@ -340,13 +340,14 @@ def test_connect_accepts_documented_modes(mode):
     connection.close()
 
 
-@pytest.mark.parametrize("device", ["auto", "cpu", "gpu", "cuda:0", "CUDA:2", "gpu:0"])
+@pytest.mark.parametrize("device", ["auto", "cpu", "gpu", "cuda:0", "CUDA:2", "gpu:0", "metal:0", "METAL:1"])
 def test_connect_accepts_documented_devices(device):
     import tenzza
 
     connection = tenzza.connect(mode="duckdb", device=device)
     try:
-        expected = device.lower()
+        norm = device.lower()
+        expected = f"gpu:{norm.split(':', 1)[1]}" if norm.startswith("metal:") else norm
         assert connection.execute("SELECT current_setting('tenzza_device')").fetchone()[0] == expected
     finally:
         connection.close()
@@ -355,7 +356,7 @@ def test_connect_accepts_documented_devices(device):
 def test_connect_rejects_invalid_device_before_opening_connection():
     import tenzza
 
-    with pytest.raises(ValueError, match="auto, cpu, gpu, cuda:N, or gpu:N"):
+    with pytest.raises(ValueError, match="auto, cpu, gpu, cuda:N, gpu:N, or metal:N"):
         tenzza.connect(mode="duckdb", device="tpu:0")
 
 

@@ -93,6 +93,12 @@ public:
     // Estimates base row count of a scan node using strictly O(1) metadata.
     uint64_t EstimateScanRowCount(ClientContext *ctx, const ExecNode &scan) const;
 
+    // Returns true iff the scan has an exact storage-metadata base row count
+    // (`.tzdb` superblock, DuckDB storage table row count, or cached Parquet/Vortex metadata).
+    bool HasExactScanRowCount(ClientContext *ctx,
+                              const ExecNode &scan,
+                              uint64_t &exact_rows_out) const;
+
     // Resolves `(table_hash, committed_epoch)` identity for a scan node (O(1)).
     void ResolveScanIdentity(ClientContext *ctx,
                              const ExecNode &scan,
@@ -146,6 +152,10 @@ private:
     mutable ColLruList cache_lru_;
     mutable ColEntryMap cache_map_;
 };
+
+// Returns true when `col_type` has an exact small mathematical finite domain
+// (`BOOL` -> 2, `TINYINT`/`UTINYINT` -> 256).
+bool TryResolveHardDomainTypeBound(const LogicalType &col_type, uint64_t &domain_bound_out);
 
 // Single O(N) post-order DFS (`depth <= 64`) populating `node.est_stats` and
 // mirroring `estimated_rows`/`estimated_vram_bytes`/`is_pipeline_breaker` onto

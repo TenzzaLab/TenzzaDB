@@ -4,6 +4,8 @@
 #pragma once
 
 #include "ops/window/window_bounded_common.hpp"
+#include "common/semantics/exact_avg.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "tenzza_expr_api.h"
 
@@ -57,6 +59,10 @@ inline bool HipFail(hipError_t err) {
     if (err == hipSuccess) return false;
     (void)hipGetLastError();
     return true;
+}
+
+inline uint64_t ComputeWinEffectiveFreeVram(int32_t device_id) {
+    return tenzza::runtime::QueryEffectiveFreeVramBytes(device_id);
 }
 
 inline uint32_t GridBlocksFor(uint64_t items) {
@@ -118,11 +124,24 @@ inline bool IsIntLikeDType(int32_t dt) {
     return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) || dt == TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_I128;
 }
 
+// As in DuckDB, SMALLINT and its DECIMAL representation use binary64
+// division. Wider integers divide with a 64-bit significand before narrowing.
+__device__ inline double FinalizeWindowAverage(TenzzaI128 sum, uint64_t count,
+                                              int32_t dtype, uint64_t scale_bits) {
+    if (!scale_bits) scale_bits = tenzza::runtime::semantics::DoubleToBits(1.0);
+    if (dtype == TENZZA_DTYPE_I16) {
+        return static_cast<double>(static_cast<int64_t>(sum.lo)) /
+               (static_cast<double>(count) * tenzza::runtime::semantics::BitsToDouble(scale_bits));
+    }
+    return tenzza::common::semantics::DivI128ByU64ScaleToDoubleExact({sum.lo, sum.hi}, count, scale_bits);
+}
+
 inline int32_t ResolveWinCol(const TenzzaColumnView &v, uint64_t expected_rows, int32_t device_id,
                              std::vector<std::shared_ptr<void>> &pins, WinDeviceCol &out) {
     out = WinDeviceCol{};
     if (!IsValidDType(v.dtype) || v.row_count != expected_rows) return TENZZA_WIN_ERR_INVALID_ARG;
     out.dtype = v.dtype;
+    out.avg_scale_bits = v._reserved_m2;
 
     if (v.storage_kind == TENZZA_STORAGE_FLAT) {
         if (expected_rows > 0ULL) {
@@ -327,13 +346,13 @@ int32_t TryEvalUnorderedFullPartitionFast(const TenzzaWindowSpec *specs,
                                           const WinDeviceCol *key_cols,
                                           const WinDeviceCol *val_cols, uint32_t count, uint64_t n,
                                           TenzzaColumnView *outputs, int32_t device_id,
-                                          bool &used_fast);
+                                          bool &used_fast, uint64_t fallback_budget);
 
 int32_t TryQualifyPartitionedTop1Hash(const TenzzaWindowSpec *spec, const WinDeviceCol *h_key_cols,
                                       uint64_t n, uint64_t max_rank_incl, uint32_t *d_out_row_ids,
                                       uint64_t *h_out_count,
                                       TenzzaColumnView *out_rank_col_or_null, uint64_t rank_cap,
-                                      int32_t device_id, bool &used_fast);
+                                      int32_t device_id, bool &used_fast, uint64_t fallback_budget);
 
 constexpr uint32_t kWinHashMaxBatch = 8u;
 

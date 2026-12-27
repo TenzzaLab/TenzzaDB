@@ -50,15 +50,17 @@ inline bool aggHostBit(const uint64_t *bits, U32 row) {
     return !bits || (((bits[row >> 6u] >> (row & 63u)) & 1ull) != 0ull);
 }
 
-int tryUmaSmallAgg(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, TenzzaAggResultDesc &out) {
+int tryUmaSmallAggWithLimit(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
+                            TenzzaAggResultDesc &out, uint32_t maxGroupedRows) {
     if (m8::shaderValidationEnabled()) return 1;
     U32 rows = U32(input.row_count);
-    const U32 maxRows = (plan.num_keys == 0u) ? 16384u : 4096u;
+    const U32 maxRows = (plan.num_keys == 0u) ? 16384u : maxGroupedRows;
     if (rows > maxRows || plan.has_limit) return 1;
     if (plan.variant_hint != TENZZA_AGG_VARIANT_AUTO &&
         plan.variant_hint != TENZZA_AGG_VARIANT_A0_TREE_RLE &&
         plan.variant_hint != TENZZA_AGG_VARIANT_A1_SMEM_DIRECT &&
-        plan.variant_hint != TENZZA_AGG_VARIANT_A4_GLOBAL_HASH) return 1;
+        plan.variant_hint != TENZZA_AGG_VARIANT_A4_GLOBAL_HASH &&
+        plan.variant_hint != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) return 1;
     for (U32 k = 0; k < plan.num_keys; ++k) {
         const auto &kc = input.cols[plan.keys[k].col_idx];
         if (kc.dtype == TENZZA_DTYPE_I128 ||
@@ -158,7 +160,9 @@ int tryUmaSmallAgg(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, 
     std::vector<U32> repRows;
     std::vector<U32> rowGroup(rows, 0xffffffffu);
     if (!plan.num_keys) {
-        out.executed_variant = TENZZA_AGG_VARIANT_A0_TREE_RLE;
+        out.executed_variant = (plan.variant_hint != TENZZA_AGG_VARIANT_AUTO)
+                                   ? plan.variant_hint
+                                   : TENZZA_AGG_VARIANT_A0_TREE_RLE;
         if (!out.capacity_groups) { out.out_num_groups = 1; return capacity; }
         repRows.push_back(0u);
         for (U32 r = 0; r < rows; ++r) {
@@ -167,7 +171,9 @@ int tryUmaSmallAgg(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, 
     } else {
         int type0 = input.cols[plan.keys[0].col_idx].dtype;
         bool direct = plan.num_keys == 1 && (type0 == TENZZA_DTYPE_I8 || type0 == TENZZA_DTYPE_U8 || type0 == TENZZA_DTYPE_BOOL);
-        out.executed_variant = direct ? TENZZA_AGG_VARIANT_A1_SMEM_DIRECT : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+        out.executed_variant = (plan.variant_hint != TENZZA_AGG_VARIANT_AUTO)
+                                   ? plan.variant_hint
+                                   : (direct ? TENZZA_AGG_VARIANT_A1_SMEM_DIRECT : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH);
         U32 cap = U32(std::bit_ceil(std::max<size_t>(32u, size_t(rows) * 2u)));
         U32 mask = cap - 1u;
         std::vector<U32> ht(cap, 0xffffffffu);
@@ -478,6 +484,10 @@ int tryUmaSmallAgg(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, 
         dst.has_nulls = anyNull ? 1u : 0u;
     }
     return 0;
+}
+
+int tryUmaSmallAgg(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan, TenzzaAggResultDesc &out) {
+    return tryUmaSmallAggWithLimit(input, plan, out, 4096u);
 }
 
 } // namespace m8

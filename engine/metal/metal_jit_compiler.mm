@@ -189,6 +189,7 @@ bool canJitProgram(const TenzzaExprProgramDesc &prog, const int *colTypes, U32 n
         case TENZZA_EOP_CEIL:
         case TENZZA_EOP_TRUNC:
         case TENZZA_EOP_ROUND:
+            if (op == TENZZA_EOP_ROUND && (ins.imm_i64 != 0 || ins.src1_reg != 0xFFu)) return false;
             if (ins.src0_reg >= 64u || regTypes[ins.src0_reg] < 0) return false;
             if (regTypes[ins.src0_reg] == TENZZA_DTYPE_F64 || regTypes[ins.src0_reg] == TENZZA_DTYPE_F32) {
                 needsSoftF64 = true;
@@ -842,8 +843,11 @@ void emitProgramMslImpl(std::ostringstream &os,
                    << dr << " = ulong(as_type<uint>(_rf));";
             } else if (op == TENZZA_EOP_DIVIDE || op == TENZZA_EOP_INT_DIV || op == TENZZA_EOP_MOD) {
                 if (rt == TENZZA_DTYPE_U64) {
-                    os << "if (" << R(s1) << " == 0ul) { " << dv << " = false; " << dr << " = 0ul; } else { "
-                       << dr << " = " << R(s0) << (op == TENZZA_EOP_MOD ? " % " : " / ") << R(s1) << "; }";
+                    os << "ulong _ua = " << R(s0) << ", _ub = " << R(s1) << "; "
+                       << "if (_ub == 0ul) { " << dv << " = false; " << dr << " = 0ul; } "
+                       << "else if ((_ub & (_ub - 1ul)) == 0ul) { "
+                       << dr << (op == TENZZA_EOP_MOD ? " = _ua & (_ub - 1ul); } " : " = _ua >> ctz(_ub); } ")
+                       << "else { " << dr << " = _ua " << (op == TENZZA_EOP_MOD ? "% " : "/ ") << "_ub; }";
                 } else {
                     os << "long _a = long(" << R(s0) << "), _b = long(" << R(s1) << "); "
                        << "if (_b == 0l) { " << dv << " = false; " << dr << " = 0ul; } "
@@ -1240,15 +1244,39 @@ int jitEvalExpr(const TenzzaExprProgramDesc *prog,
         if (inputs[i].d_valid_bits != nullptr) anyInputNullable = true;
     }
     int regType[64];
+    U64 regMaxU64[64];
+    bool regNonZeroConst[64]{};
     std::fill_n(regType, 64, -1);
+    std::fill_n(regMaxU64, 64, UINT64_MAX);
     for (U32 pc = 0; pc < prog->num_instructions; ++pc) {
         const auto &ins = prog->instructions[pc];
         const int op = ins.opcode;
         const int dt = ins.result_type;
         const bool isFp = (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64);
         const int s0t = (ins.src0_reg < 64u) ? regType[ins.src0_reg] : -1;
-        if (ins.dst_reg < 64u) regType[ins.dst_reg] = dt;
-        const bool safeCast = (op == TENZZA_EOP_CAST && (ins.flags & 8u) == 0u && s0t >= 0 &&
+        const U64 s0Max = (ins.src0_reg < 64u) ? regMaxU64[ins.src0_reg] : UINT64_MAX;
+        const U64 s1Max = (ins.src1_reg < 64u) ? regMaxU64[ins.src1_reg] : UINT64_MAX;
+        const bool s1Nz = (ins.src1_reg < 64u) ? regNonZeroConst[ins.src1_reg] : false;
+        const bool safeU64DivMod = (dt == TENZZA_DTYPE_U64 && s1Nz &&
+                                    (op == TENZZA_EOP_MOD || op == TENZZA_EOP_DIVIDE || op == TENZZA_EOP_INT_DIV));
+        const bool safeBoundedCast = (op == TENZZA_EOP_CAST && (ins.flags & 8u) == 0u &&
+                                      s0t == TENZZA_DTYPE_U64 &&
+                                      ((dt == TENZZA_DTYPE_U8 && s0Max <= 255ull) ||
+                                       (dt == TENZZA_DTYPE_U16 && s0Max <= 65535ull) ||
+                                       (dt == TENZZA_DTYPE_U32 && s0Max <= 4294967295ull)));
+        if (ins.dst_reg < 64u) {
+            regType[ins.dst_reg] = dt;
+            regMaxU64[ins.dst_reg] = UINT64_MAX;
+            regNonZeroConst[ins.dst_reg] = false;
+            if (op == TENZZA_EOP_CONSTANT && !(ins.flags & 1u) && dt == TENZZA_DTYPE_U64) {
+                const U64 cv = static_cast<U64>(ins.imm_i64);
+                regMaxU64[ins.dst_reg] = cv;
+                regNonZeroConst[ins.dst_reg] = (cv != 0ull);
+            } else if (op == TENZZA_EOP_MOD && dt == TENZZA_DTYPE_U64 && s1Nz && s1Max > 0ull) {
+                regMaxU64[ins.dst_reg] = s1Max - 1ull;
+            }
+        }
+        const bool safeCast = safeBoundedCast || (op == TENZZA_EOP_CAST && (ins.flags & 8u) == 0u && s0t >= 0 &&
             (isFp || (s0t <= TENZZA_DTYPE_I32 && dt == TENZZA_DTYPE_I64) ||
              (s0t >= TENZZA_DTYPE_U8 && s0t <= TENZZA_DTYPE_U32 && (dt == TENZZA_DTYPE_I64 || dt == TENZZA_DTYPE_U64)) ||
              (s0t == TENZZA_DTYPE_BOOL && dt <= TENZZA_DTYPE_U64)));
@@ -1263,7 +1291,7 @@ int jitEvalExpr(const TenzzaExprProgramDesc *prog,
             (op >= TENZZA_EOP_BIT_AND && op <= TENZZA_EOP_BIT_NOT) ||
             (op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) ||
             (op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE) ||
-            op == TENZZA_EOP_TRY_CAST || safeCast ||
+            op == TENZZA_EOP_TRY_CAST || safeCast || safeU64DivMod ||
             (isFp && op == TENZZA_EOP_DIVIDE) ||
             ((isFp || (ins.flags & 2u) == 0u) && (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_MULTIPLY || op == TENZZA_EOP_NEG || op == TENZZA_EOP_ABS))) {
             continue;

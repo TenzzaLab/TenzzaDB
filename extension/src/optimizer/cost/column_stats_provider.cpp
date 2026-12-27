@@ -40,6 +40,7 @@
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
+#include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -144,9 +145,16 @@ inline size_t SampledRgIndex(size_t sample_idx, size_t sample_count, size_t tota
 inline ColumnStatSummary MakeDefaultColumnStat(const LogicalType &col_type, uint64_t est_rows) {
     ColumnStatSummary s;
     s.can_have_no_null = (est_rows > 0ULL);
-    s.distinct_count = (col_type.id() == LogicalTypeId::BOOLEAN)
-                           ? std::min<uint64_t>(est_rows, 2ULL)
-                           : DefaultNdvForRows(est_rows);
+    uint64_t dom = 0ULL;
+    if (TryResolveHardDomainTypeBound(col_type, dom)) {
+        s.has_distinct_count = true;
+        s.distinct_count = std::min<uint64_t>(est_rows, dom);
+        s.exact_ndv_upper_bound = dom;
+        s.ndv_trust = DataFeatureTrust::HardDomainBound;
+    } else {
+        s.distinct_count = DefaultNdvForRows(est_rows);
+        s.ndv_trust = DataFeatureTrust::UnverifiedEstimate;
+    }
     return s;
 }
 
@@ -167,6 +175,22 @@ uint64_t MaxColNdvOrRows(const std::vector<ColumnStatSummary> &cols, uint64_t es
     return (max_ndv > 0ULL) ? max_ndv : est_rows;
 }
 
+bool IsBoundedCalendarClockType(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::TIME_TZ:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+    case LogicalTypeId::TIMESTAMP_TZ:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void ProjectChildColStats(const ExecNode &child,
                           const vector<idx_t> &proj_map,
                           const vector<LogicalType> &out_types,
@@ -181,7 +205,16 @@ void ProjectChildColStats(const ExecNode &child,
                                : i;
         if (src < child.est_stats.col_stats.size()) {
             dst[i] = child.est_stats.col_stats[src];
+            // Row-filtering, reordering, deduplication, or slicing destroys raw storage RLE runs.
+            dst[i].is_rle_encoded_verified = false;
             if (scale_ndv) {
+                // Preserve exact mathematical upper bound before applying heuristic Yao scaling.
+                if (dst[i].exact_ndv_upper_bound == 0ULL &&
+                    (dst[i].ndv_trust == DataFeatureTrust::HardDomainBound ||
+                     dst[i].ndv_trust == DataFeatureTrust::StorageMetadataExact) &&
+                    dst[i].has_distinct_count && dst[i].distinct_count > 0ULL) {
+                    dst[i].exact_ndv_upper_bound = dst[i].distinct_count;
+                }
                 dst[i].distinct_count = ScaleNdvYao(dst[i].distinct_count, in_rows, out_rows);
             }
         } else {
@@ -192,16 +225,28 @@ void ProjectChildColStats(const ExecNode &child,
 
 void AppendJoinSideColStats(const ExecNode &side,
                             const vector<idx_t> &proj_map,
+                            bool nullable_outer_side,
                             std::vector<ColumnStatSummary> &dst) {
+    auto push_col = [&](ColumnStatSummary c) {
+        c.is_rle_encoded_verified = false;
+        c.has_exact_storage_dict_bound = false;
+        if (nullable_outer_side) {
+            c.can_have_null = true;
+            if (c.exact_ndv_upper_bound > 0ULL) {
+                c.exact_ndv_upper_bound = SaturatingAdd(c.exact_ndv_upper_bound, 1ULL);
+            }
+        }
+        dst.push_back(c);
+    };
     if (proj_map.empty()) {
         for (size_t i = 0u; i < side.est_stats.col_stats.size(); ++i) {
-            dst.push_back(side.est_stats.col_stats[i]);
+            push_col(side.est_stats.col_stats[i]);
         }
         return;
     }
     for (size_t i = 0u; i < proj_map.size(); ++i) {
         const size_t idx = static_cast<size_t>(proj_map[i]);
-        if (idx < side.est_stats.col_stats.size()) dst.push_back(side.est_stats.col_stats[idx]);
+        if (idx < side.est_stats.col_stats.size()) push_col(side.est_stats.col_stats[idx]);
     }
 }
 
@@ -362,14 +407,17 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
         out.null_ratio = 0.0;
         out.has_distinct_count = true;
         out.distinct_count = 0ULL;
+        out.ndv_trust = DataFeatureTrust::StorageMetadataExact;
         return true;
     }
 
-    const size_t sample_count = (rg_count > 64u) ? 32u : static_cast<size_t>(rg_count);
+    const bool scan_all_rgs = (rg_count <= 4096u);
+    const size_t sample_count = scan_all_rgs ? static_cast<size_t>(rg_count) : 32u;
     uint64_t sampled_rows = 0ULL;
     uint64_t sampled_nulls = 0ULL;
     uint64_t max_rg_ndv = 0ULL;
     uint64_t sum_rg_ndv = 0ULL;
+    uint64_t sum_dict_entries = 0ULL;
     uint64_t varchar_uncomp_bytes = 0ULL;
     bool saw_ndv = false;
     bool have_mm = false;
@@ -382,6 +430,11 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
     double min_f = std::numeric_limits<double>::max();
     double max_f = -std::numeric_limits<double>::max();
     size_t dict_rgs = 0u;
+    size_t rle_rgs = 0u;
+    bool all_rgs_dict = scan_all_rgs;
+    bool all_rgs_rle = scan_all_rgs;
+    bool all_rgs_exact_int_mm = scan_all_rgs && (sc.logical_type != TZDB_TYPE_VARCHAR);
+    bool all_rgs_have_ndv = scan_all_rgs;
     bool all_ascii = (sc.logical_type == TZDB_TYPE_VARCHAR);
 
     for (size_t s = 0u; s < sample_count; ++s) {
@@ -395,16 +448,48 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
         const TzdbRgZoneMap &zm = cd.zone_map;
         sampled_rows += cd.row_count;
         sampled_nulls += std::min<uint64_t>(zm.null_count, cd.row_count);
-        if (zm.distinct_count > 0ULL) {
+        const bool is_dict_rg =
+            (cd.inner_codec == TZDB_INNER_DICT_BP ||
+             cd.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT ||
+             cd.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
+             cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM);
+        const bool is_const_or_null_rg =
+            (cd.inner_codec == TZDB_INNER_CONSTANT ||
+             cd.inner_codec == TZDB_INNER_VARCHAR_CONSTANT ||
+             cd.row_count == 0u || zm.null_count >= cd.row_count);
+        const bool is_rle_rg = (cd.inner_codec == TZDB_INNER_RLE);
+        const uint64_t eff_rg_ndv =
+            (zm.distinct_count > 0ULL)
+                ? zm.distinct_count
+                : ((is_const_or_null_rg && cd.row_count > zm.null_count) ? 1ULL : 0ULL);
+        if (eff_rg_ndv > 0ULL) {
             saw_ndv = true;
-            max_rg_ndv = std::max<uint64_t>(max_rg_ndv, zm.distinct_count);
-            sum_rg_ndv = SaturatingAdd(sum_rg_ndv, zm.distinct_count);
+            max_rg_ndv = std::max<uint64_t>(max_rg_ndv, eff_rg_ndv);
+            sum_rg_ndv = SaturatingAdd(sum_rg_ndv, eff_rg_ndv);
+        } else if (cd.row_count > zm.null_count) {
+            all_rgs_have_ndv = false;
         }
-        if (cd.inner_codec == TZDB_INNER_DICT_BP ||
-            cd.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT ||
-            cd.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
-            cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+        if (is_dict_rg) {
             ++dict_rgs;
+            const uint64_t rg_dict_sz =
+                (zm.distinct_count > 0ULL) ? zm.distinct_count
+                                           : static_cast<uint64_t>(cd.extra_u32_0);
+            if (rg_dict_sz > 0ULL) {
+                sum_dict_entries = SaturatingAdd(sum_dict_entries, rg_dict_sz);
+            } else {
+                all_rgs_dict = false;
+            }
+        } else if (is_const_or_null_rg) {
+            if (cd.row_count > zm.null_count) {
+                sum_dict_entries = SaturatingAdd(sum_dict_entries, 1ULL);
+            }
+        } else {
+            all_rgs_dict = false;
+        }
+        if (is_rle_rg) {
+            ++rle_rgs;
+        } else if (!is_const_or_null_rg) {
+            all_rgs_rle = false;
         }
         if (sc.logical_type == TZDB_TYPE_VARCHAR) {
             if (cd.row_count > zm.null_count && (zm.reserved[0] & TZDB_ZM_FLAG_ALL_ASCII) == 0u) {
@@ -413,6 +498,7 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
             varchar_uncomp_bytes += cd.uncompressed_bytes;
         } else if (zm.has_min_max != 0u) {
             if (zm.is_floating != 0u) {
+                all_rgs_exact_int_mm = false;
                 if (std::isfinite(zm.min_f64) && std::isfinite(zm.max_f64)) {
                     mm_float = true;
                     min_f = have_mm ? std::min(min_f, zm.min_f64) : zm.min_f64;
@@ -433,6 +519,8 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
                 max_i = have_mm ? std::max(max_i, zm.max_i64) : zm.max_i64;
                 have_mm = true;
             }
+        } else if (cd.row_count > zm.null_count) {
+            all_rgs_exact_int_mm = false;
         }
     }
 
@@ -445,7 +533,12 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
     out.can_have_null = (sc.nullable != 0u) && (sampled_nulls > 0ULL || rg_count > sample_count);
     out.can_have_no_null = (non_null > 0ULL);
     out.is_dict_encoded_hint = (dict_rgs * 2u >= sample_count);
+    out.is_rle_encoded_verified = scan_all_rgs && all_rgs_rle && (rle_rgs > 0u);
     out.is_all_ascii_hint = all_ascii;
+    if (scan_all_rgs && all_rgs_dict && dict_rgs > 0u) {
+        out.has_exact_storage_dict_bound = true;
+        out.exact_storage_dict_size = sum_dict_entries;
+    }
 
     if (have_mm) {
         out.has_min_max = true;
@@ -497,6 +590,55 @@ bool TryPopulateFromTzdb(const std::shared_ptr<TzdbTableHandle> &tz,
         out.distinct_count = 0ULL;
     } else {
         out.distinct_count = DefaultNdvForRows(total_rows);
+    }
+
+    // Compute exact mathematical upper bound on global NDV across all verified RGs.
+    uint64_t exact_ub = 0ULL;
+    auto tighten_ub = [&](uint64_t cand) {
+        if (cand == 0ULL) return;
+        const uint64_t capped = std::min<uint64_t>(total_rows, cand);
+        if (exact_ub == 0ULL || capped < exact_ub) exact_ub = capped;
+    };
+    const uint64_t null_slot = out.can_have_null ? 1ULL : 0ULL;
+    if (all_rgs_exact_int_mm && have_mm && !mm_float) {
+        uint64_t diff = std::numeric_limits<uint64_t>::max();
+        if (mm_unsigned && max_u >= min_u) {
+            diff = max_u - min_u;
+        } else if (!mm_unsigned && max_i >= min_i) {
+            diff = static_cast<uint64_t>(max_i) - static_cast<uint64_t>(min_i);
+        }
+        const uint64_t span = (diff == std::numeric_limits<uint64_t>::max()) ? diff : (diff + 1ULL);
+        tighten_ub(SaturatingAdd(span, null_slot));
+    }
+    if (out.has_exact_storage_dict_bound && sum_dict_entries > 0ULL) {
+        tighten_ub(SaturatingAdd(sum_dict_entries, null_slot));
+    }
+    if (all_rgs_have_ndv && sum_rg_ndv > 0ULL) {
+        tighten_ub(SaturatingAdd(sum_rg_ndv, null_slot));
+    }
+
+    if (sc.logical_type == TZDB_TYPE_BOOL ||
+        sc.logical_type == TZDB_TYPE_INT8 ||
+        sc.logical_type == TZDB_TYPE_UINT8) {
+        const uint64_t dom =
+            ((sc.logical_type == TZDB_TYPE_BOOL) ? 2ULL : 256ULL) + null_slot;
+        out.ndv_trust = DataFeatureTrust::HardDomainBound;
+        out.exact_ndv_upper_bound = (exact_ub > 0ULL) ? std::min<uint64_t>(dom, exact_ub) : dom;
+        out.has_distinct_count = true;
+        out.distinct_count = std::min<uint64_t>(
+            out.distinct_count > 0ULL ? out.distinct_count : total_rows, out.exact_ndv_upper_bound);
+    } else if (scan_all_rgs && !out.can_have_no_null) {
+        out.ndv_trust = DataFeatureTrust::StorageMetadataExact;
+        out.exact_ndv_upper_bound = 1ULL;
+    } else if (scan_all_rgs && (out.has_exact_storage_dict_bound || exact_ub > 0ULL)) {
+        out.ndv_trust = DataFeatureTrust::StorageMetadataExact;
+        out.exact_ndv_upper_bound =
+            (exact_ub > 0ULL) ? exact_ub : out.exact_storage_dict_size;
+        if (out.exact_ndv_upper_bound > 0ULL && out.distinct_count > out.exact_ndv_upper_bound) {
+            out.distinct_count = out.exact_ndv_upper_bound;
+        }
+    } else {
+        out.ndv_trust = DataFeatureTrust::UnverifiedEstimate;
     }
 
     if (sc.logical_type == TZDB_TYPE_VARCHAR && non_null > 0ULL && varchar_uncomp_bytes > 0ULL) {
@@ -646,6 +788,15 @@ bool TryPopulateFromCachedParquetOrVortex(const ExecNode &scan,
     out.has_distinct_count = saw_ndv;
     out.distinct_count = saw_ndv ? std::min<uint64_t>(meta->total_row_count, max_ndv)
                                  : DefaultNdvForRows(meta->total_row_count);
+    uint64_t pq_dom = 0ULL;
+    if (TryResolveHardDomainTypeBound(col_type, pq_dom)) {
+        out.has_distinct_count = true;
+        out.ndv_trust = DataFeatureTrust::HardDomainBound;
+        out.exact_ndv_upper_bound = pq_dom;
+        out.distinct_count = std::min<uint64_t>(out.distinct_count > 0ULL ? out.distinct_count : meta->total_row_count, pq_dom);
+    } else {
+        out.ndv_trust = DataFeatureTrust::UnverifiedEstimate;
+    }
     if (col_type.id() == LogicalTypeId::VARCHAR && sampled_rows > sampled_nulls &&
         uncomp_bytes > 0ULL) {
         out.avg_str_len = ClampU32(
@@ -658,6 +809,15 @@ bool TryPopulateFromCachedParquetOrVortex(const ExecNode &scan,
     (void)scan; (void)phys_col; (void)col_type; (void)out;
     return false;
 #endif
+}
+
+bool HasUncommittedLocalStorage(ClientContext *ctx, DuckTableEntry &dt) {
+    if (ctx == nullptr) return false;
+    try {
+        return LocalStorage::Get(*ctx, dt.catalog).Find(dt.GetStorage());
+    } catch (...) {
+        return false;
+    }
 }
 
 bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
@@ -674,11 +834,10 @@ bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
         } catch (...) {
             bs.reset();
         }
-    }
-    if (!bs) {
+    } else {
         TableScanBindData *ts = dynamic_cast<TableScanBindData *>(scan.bind_data.get());
         DuckTableEntry *dt = (ts != nullptr) ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
-        if (dt != nullptr) {
+        if (dt != nullptr && !HasUncommittedLocalStorage(ctx, *dt)) {
             try {
                 bs = dt->GetStatistics(*ctx, phys_col);
             } catch (...) {
@@ -762,6 +921,50 @@ bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
         out.distinct_count = (est_rows > 0ULL) ? std::min<uint64_t>(est_rows, span) : 0ULL;
     } else {
         out.distinct_count = DefaultNdvForRows(est_rows);
+    }
+    // DuckDB HLL / BaseStatistics distinct_count guesses are ALWAYS UnverifiedEstimate
+    // unless the SQL column type itself carries a hard finite mathematical domain or
+    // the exact integer storage zonemap [min, max] span itself proves NDV <= 32768.
+    uint64_t duck_dom = 0ULL;
+    if (TryResolveHardDomainTypeBound(bs->GetType(), duck_dom)) {
+        out.ndv_trust = DataFeatureTrust::HardDomainBound;
+        out.exact_ndv_upper_bound = duck_dom;
+        out.has_distinct_count = true;
+        out.distinct_count = std::min<uint64_t>(
+            out.distinct_count > 0ULL ? out.distinct_count : est_rows, duck_dom);
+    } else {
+        out.ndv_trust = DataFeatureTrust::UnverifiedEstimate;
+        if (out.has_min_max && !out.is_floating_min_max) {
+            static const uint64_t kExactZonemapNdvCap = 32768ULL;
+            const uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+            uint64_t diff = kMaxU64;
+            bool valid_range = false;
+            if (out.is_unsigned_min_max) {
+                uint64_t lo = 0ULL;
+                uint64_t hi = 0ULL;
+                std::memcpy(&lo, &out.min_i64, sizeof(lo));
+                std::memcpy(&hi, &out.max_i64, sizeof(hi));
+                if (hi >= lo) {
+                    diff = hi - lo;
+                    valid_range = true;
+                }
+            } else if (out.max_i64 >= out.min_i64) {
+                diff = static_cast<uint64_t>(out.max_i64) - static_cast<uint64_t>(out.min_i64);
+                valid_range = true;
+            }
+            if (valid_range) {
+                const uint64_t span = (diff < kMaxU64) ? (diff + 1ULL) : kMaxU64;
+                const uint64_t bound =
+                    (span < kMaxU64 && out.can_have_null) ? (span + 1ULL) : span;
+                if (bound > 0ULL && bound <= kExactZonemapNdvCap) {
+                    out.ndv_trust = DataFeatureTrust::StorageMetadataExact;
+                    out.exact_ndv_upper_bound = bound;
+                    if (out.distinct_count > bound) {
+                        out.distinct_count = bound;
+                    }
+                }
+            }
+        }
     }
     return true;
 }
@@ -1299,12 +1502,17 @@ void PropagateJoinStats(const ExecNode &node, EstimatedNodeStats &st) {
                      : std::max<uint64_t>(1ULL, std::min<uint64_t>(st.est_rows, std::max(ndv_l, ndv_r)));
 
     st.col_stats.reserve(node.output_types.size());
+    const bool left_nullable_outer =
+        (node.join_type == JoinType::RIGHT || node.join_type == JoinType::OUTER);
+    const bool right_nullable_outer =
+        (node.join_type == JoinType::LEFT || node.join_type == JoinType::OUTER ||
+         node.join_type == JoinType::SINGLE);
     if (node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::RIGHT_ANTI) {
-        AppendJoinSideColStats(lhs, node.left_projection_map, st.col_stats);
+        AppendJoinSideColStats(lhs, node.left_projection_map, left_nullable_outer, st.col_stats);
     }
     if (node.join_type != JoinType::SEMI && node.join_type != JoinType::ANTI &&
         node.join_type != JoinType::MARK) {
-        AppendJoinSideColStats(rhs, node.right_projection_map, st.col_stats);
+        AppendJoinSideColStats(rhs, node.right_projection_map, right_nullable_outer, st.col_stats);
     }
     if (node.join_type == JoinType::MARK) {
         st.col_stats.push_back(MakeDefaultColumnStat(LogicalType::BOOLEAN, st.est_rows));
@@ -1327,6 +1535,9 @@ void PropagateStatsPostOrder(ClientContext *ctx,
 
     const uint64_t pre_table_hash = node.est_stats.source_table_hash;
     const uint64_t pre_epoch = node.est_stats.source_committed_epoch;
+    const bool pre_populated = node.est_stats.populated;
+    const DataFeatureTrust pre_row_trust = node.est_stats.row_count_trust;
+    const uint64_t pre_exact_row_ub = node.est_stats.exact_row_upper_bound;
     EstimatedNodeStats st;
     uint64_t table_hash = 0ULL;
     uint64_t committed_epoch = 0ULL;
@@ -1338,10 +1549,16 @@ void PropagateStatsPostOrder(ClientContext *ctx,
             committed_epoch = pre_epoch;
         }
     } else if (!node.children.empty()) {
+        bool any_unidentified_child = false;
         for (size_t c = 0u; c < node.children.size(); ++c) {
             if (!node.children[c]) continue;
             const uint64_t ch_th = node.children[c]->est_stats.source_table_hash;
             const uint64_t ch_ep = node.children[c]->est_stats.source_committed_epoch;
+            if (ch_th == 0ULL && ch_ep == 0ULL &&
+                node.children[c]->est_stats.row_count_trust ==
+                    DataFeatureTrust::UnverifiedEstimate) {
+                any_unidentified_child = true;
+            }
             if (table_hash == 0ULL) {
                 table_hash = ch_th;
                 committed_epoch = ch_ep;
@@ -1349,6 +1566,10 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                 FnvMixU64(table_hash, ch_th);
                 FnvMixU64(committed_epoch, ch_ep);
             }
+        }
+        if (any_unidentified_child) {
+            table_hash = 0ULL;
+            committed_epoch = 0ULL;
         }
     } else {
         table_hash = pre_table_hash;
@@ -1363,11 +1584,15 @@ void PropagateStatsPostOrder(ClientContext *ctx,
     case ExecNodeKind::EMPTY_RESULT:
         st.est_rows = 0ULL;
         st.est_ndv = 0ULL;
+        st.row_count_trust = DataFeatureTrust::HardDomainBound;
+        st.exact_row_upper_bound = 0ULL;
         FillDefaultColStats(st.col_stats, node.output_types, 0ULL);
         break;
     case ExecNodeKind::DUMMY_SCAN:
         st.est_rows = 1ULL;
         st.est_ndv = 1ULL;
+        st.row_count_trust = DataFeatureTrust::HardDomainBound;
+        st.exact_row_upper_bound = 1ULL;
         FillDefaultColStats(st.col_stats, node.output_types, 1ULL);
         break;
     case ExecNodeKind::CHUNK_GET:
@@ -1375,11 +1600,17 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                                     ? static_cast<uint64_t>(node.inline_collection->Count())
                                     : (node.has_estimated_cardinality ? node.estimated_cardinality : 1ULL));
         st.est_ndv = st.est_rows;
+        if (node.inline_collection) {
+            st.row_count_trust = DataFeatureTrust::StorageMetadataExact;
+            st.exact_row_upper_bound = st.est_rows;
+        }
         FillDefaultColStats(st.col_stats, node.output_types, st.est_rows);
         break;
     case ExecNodeKind::EXPRESSION_GET:
         st.est_rows = ClampRows(std::max<uint64_t>(1ULL, static_cast<uint64_t>(node.expression_rows.size())));
         st.est_ndv = st.est_rows;
+        st.row_count_trust = DataFeatureTrust::HardDomainBound;
+        st.exact_row_upper_bound = st.est_rows;
         FillDefaultColStats(st.col_stats, node.output_types, st.est_rows);
         break;
     case ExecNodeKind::DELIM_GET:
@@ -1390,10 +1621,24 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         break;
     case ExecNodeKind::SEQ_SCAN:
     case ExecNodeKind::DIRECT_STORAGE_SCAN: {
-        const uint64_t base_rows = ClampRows(provider.EstimateScanRowCount(ctx, node));
+        uint64_t exact_scan_rows = 0ULL;
+        const bool has_exact_rows = provider.HasExactScanRowCount(ctx, node, exact_scan_rows);
+        const uint64_t base_rows =
+            ClampRows(has_exact_rows ? exact_scan_rows : provider.EstimateScanRowCount(ctx, node));
+        if (has_exact_rows) {
+            st.row_count_trust = DataFeatureTrust::StorageMetadataExact;
+            st.exact_row_upper_bound = base_rows;
+        } else if (pre_populated && pre_row_trust != DataFeatureTrust::UnverifiedEstimate) {
+            st.row_count_trust = pre_row_trust;
+            st.exact_row_upper_bound = (pre_exact_row_ub > 0ULL) ? pre_exact_row_ub : base_rows;
+        }
         st.col_stats.resize(node.output_types.size());
         for (size_t i = 0u; i < node.output_types.size(); ++i) {
-            provider.QueryScanColumnStats(ctx, node, i, st.col_stats[i]);
+            if (!provider.QueryScanColumnStats(ctx, node, i, st.col_stats[i]) &&
+                pre_populated && i < node.est_stats.col_stats.size() &&
+                node.est_stats.col_stats[i].has_stats) {
+                st.col_stats[i] = node.est_stats.col_stats[i];
+            }
         }
         double sel = 1.0;
         const TableFilterSet *tfs =
@@ -1464,6 +1709,12 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         st.est_rows = ScaleRowsBySelectivity(base_rows, sel);
         if (sel < 1.0) {
             for (size_t i = 0u; i < st.col_stats.size(); ++i) {
+                if (st.col_stats[i].exact_ndv_upper_bound == 0ULL &&
+                    (st.col_stats[i].ndv_trust == DataFeatureTrust::HardDomainBound ||
+                     st.col_stats[i].ndv_trust == DataFeatureTrust::StorageMetadataExact) &&
+                    st.col_stats[i].has_distinct_count && st.col_stats[i].distinct_count > 0ULL) {
+                    st.col_stats[i].exact_ndv_upper_bound = st.col_stats[i].distinct_count;
+                }
                 st.col_stats[i].distinct_count = ScaleNdvYao(st.col_stats[i].distinct_count, base_rows, st.est_rows);
             }
         }
@@ -1478,6 +1729,8 @@ void PropagateStatsPostOrder(ClientContext *ctx,
             if (node.expressions[e]) sel *= EstimateFilterExprSelectivity(*node.expressions[e], child, 0);
         }
         st.est_rows = ScaleRowsBySelectivity(child.est_stats.est_rows, ClampDouble(sel, 0.0, 1.0));
+        st.row_count_trust = child.est_stats.row_count_trust;
+        st.exact_row_upper_bound = child.est_stats.exact_row_upper_bound;
         ProjectChildColStats(child, node.projection_map, node.output_types,
                              child.est_stats.est_rows, st.est_rows, true, st.col_stats);
         st.est_ndv = MaxColNdvOrRows(st.col_stats, st.est_rows);
@@ -1487,12 +1740,53 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         if (node.children.empty() || !node.children[0]) break;
         const ExecNode &child = *node.children[0];
         st.est_rows = child.est_stats.est_rows;
+        st.row_count_trust = child.est_stats.row_count_trust;
+        st.exact_row_upper_bound = child.est_stats.exact_row_upper_bound;
         st.col_stats.resize(node.output_types.size());
         for (size_t i = 0u; i < node.output_types.size(); ++i) {
             if (i < node.expressions.size() && node.expressions[i]) {
                 const ColumnStatSummary *cs = ResolveExprColStat(*node.expressions[i], child);
                 if (cs != nullptr) {
                     st.col_stats[i] = *cs;
+                    if (node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+                        st.col_stats[i].is_rle_encoded_verified = false;
+                        st.col_stats[i].has_exact_storage_dict_bound = false;
+                        st.col_stats[i].is_dict_encoded_hint = false;
+                        bool has_try_cast = false;
+                        const Expression *cur_e = node.expressions[i].get();
+                        for (int d = 0; d < 4 && cur_e != nullptr &&
+                                        cur_e->GetExpressionClass() == ExpressionClass::BOUND_CAST;
+                             ++d) {
+                            const BoundCastExpression &bc = cur_e->Cast<BoundCastExpression>();
+                            if (bc.try_cast) has_try_cast = true;
+                            cur_e = bc.child.get();
+                        }
+                        if (has_try_cast) {
+                            st.col_stats[i].can_have_null = true;
+                            if (st.col_stats[i].exact_ndv_upper_bound == 0ULL &&
+                                st.col_stats[i].ndv_trust != DataFeatureTrust::UnverifiedEstimate &&
+                                st.col_stats[i].has_distinct_count &&
+                                st.col_stats[i].distinct_count > 0ULL) {
+                                st.col_stats[i].exact_ndv_upper_bound =
+                                    st.col_stats[i].distinct_count;
+                            }
+                            if (st.col_stats[i].exact_ndv_upper_bound > 0ULL) {
+                                st.col_stats[i].exact_ndv_upper_bound =
+                                    SaturatingAdd(st.col_stats[i].exact_ndv_upper_bound, 1ULL);
+                            }
+                        }
+                    }
+                    uint64_t dom = 0ULL;
+                    if (TryResolveHardDomainTypeBound(node.output_types[i], dom)) {
+                        st.col_stats[i].ndv_trust = DataFeatureTrust::HardDomainBound;
+                        st.col_stats[i].exact_ndv_upper_bound =
+                            (st.col_stats[i].exact_ndv_upper_bound > 0ULL)
+                                ? std::min<uint64_t>(st.col_stats[i].exact_ndv_upper_bound, dom)
+                                : dom;
+                        st.col_stats[i].has_distinct_count = true;
+                        st.col_stats[i].distinct_count =
+                            std::min<uint64_t>(st.col_stats[i].distinct_count, dom);
+                    }
                     continue;
                 }
                 if (node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
@@ -1504,6 +1798,8 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                     s.null_ratio = v.IsNull() ? 1.0 : 0.0;
                     s.has_distinct_count = true;
                     s.distinct_count = v.IsNull() ? 0ULL : (st.est_rows > 0ULL ? 1ULL : 0ULL);
+                    s.ndv_trust = DataFeatureTrust::HardDomainBound;
+                    s.exact_ndv_upper_bound = 1ULL;
                     double num_d = 0.0;
                     if (ExtractNumericValueAsDouble(v, num_d)) {
                         s.has_min_max = true;
@@ -1518,6 +1814,76 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                     st.col_stats[i] = s;
                     continue;
                 }
+                if (node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+                    const BoundCaseExpression &ce = node.expressions[i]->Cast<BoundCaseExpression>();
+                    bool all_lit = !ce.case_checks.empty();
+                    for (size_t k = 0u; all_lit && k < ce.case_checks.size(); ++k) {
+                        if (!ce.case_checks[k].then_expr ||
+                            ce.case_checks[k].then_expr->GetExpressionClass() !=
+                                ExpressionClass::BOUND_CONSTANT) {
+                            all_lit = false;
+                        }
+                    }
+                    if (all_lit && ce.else_expr &&
+                        ce.else_expr->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                        all_lit = false;
+                    }
+                    if (all_lit) {
+                        ColumnStatSummary s = MakeDefaultColumnStat(node.output_types[i], st.est_rows);
+                        const uint64_t b = static_cast<uint64_t>(ce.case_checks.size()) + 1ULL;
+                        s.has_stats = true;
+                        s.has_distinct_count = true;
+                        s.ndv_trust = DataFeatureTrust::HardDomainBound;
+                        s.exact_ndv_upper_bound = b;
+                        s.distinct_count = std::min<uint64_t>(st.est_rows, b);
+                        st.col_stats[i] = s;
+                        continue;
+                    }
+                }
+                if (node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+                    const BoundFunctionExpression &fn =
+                        node.expressions[i]->Cast<BoundFunctionExpression>();
+                    const std::string cname = CanonicalFuncName(fn);
+                    std::string part;
+                    bool temporal_ok = false;
+                    if (cname != "extract" && cname != "date_part" && fn.children.size() == 1u &&
+                        fn.children[0] && IsBoundedCalendarClockType(fn.children[0]->return_type)) {
+                        part = cname;
+                        temporal_ok = true;
+                    } else if ((cname == "extract" || cname == "date_part") &&
+                               fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+                               IsBoundedCalendarClockType(fn.children[1]->return_type) &&
+                               fn.children[0]->GetExpressionClass() ==
+                                   ExpressionClass::BOUND_CONSTANT) {
+                        const Value &pv = fn.children[0]->Cast<BoundConstantExpression>().value;
+                        if (!pv.IsNull() && pv.type().id() == LogicalTypeId::VARCHAR) {
+                            part = StringUtil::Lower(pv.ToString());
+                            temporal_ok = true;
+                        }
+                    }
+                    uint64_t pb = 0ULL;
+                    if (temporal_ok) {
+                        if (part == "quarter" || part == "qtr" || part == "quarters") pb = 5ULL;
+                        else if (part == "dow" || part == "dayofweek" || part == "isodow") pb = 8ULL;
+                        else if (part == "month" || part == "mon" || part == "months") pb = 13ULL;
+                        else if (part == "hour" || part == "hours") pb = 26ULL;
+                        else if (part == "day" || part == "days" || part == "dayofmonth") pb = 32ULL;
+                        else if (part == "week" || part == "wk" || part == "weeks" || part == "weekofyear") pb = 55ULL;
+                        else if (part == "minute" || part == "min" || part == "minutes" ||
+                                 part == "second" || part == "sec" || part == "seconds") pb = 61ULL;
+                        else if (part == "doy" || part == "dayofyear") pb = 367ULL;
+                    }
+                    if (pb > 0ULL) {
+                        ColumnStatSummary s = MakeDefaultColumnStat(node.output_types[i], st.est_rows);
+                        s.has_stats = true;
+                        s.has_distinct_count = true;
+                        s.ndv_trust = DataFeatureTrust::HardDomainBound;
+                        s.exact_ndv_upper_bound = pb;
+                        s.distinct_count = std::min<uint64_t>(st.est_rows, pb);
+                        st.col_stats[i] = s;
+                        continue;
+                    }
+                }
             }
             st.col_stats[i] = MakeDefaultColumnStat(node.output_types[i], st.est_rows);
         }
@@ -1529,8 +1895,8 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         const uint64_t r = (node.children.size() > 1u && node.children[1]) ? node.children[1]->est_stats.est_rows : 0ULL;
         st.est_rows = ClampRows(SaturatingMul(l, r));
         st.est_ndv = st.est_rows;
-        if (node.children.size() > 0u && node.children[0]) AppendJoinSideColStats(*node.children[0], vector<idx_t>(), st.col_stats);
-        if (node.children.size() > 1u && node.children[1]) AppendJoinSideColStats(*node.children[1], vector<idx_t>(), st.col_stats);
+        if (node.children.size() > 0u && node.children[0]) AppendJoinSideColStats(*node.children[0], vector<idx_t>(), false, st.col_stats);
+        if (node.children.size() > 1u && node.children[1]) AppendJoinSideColStats(*node.children[1], vector<idx_t>(), false, st.col_stats);
         while (st.col_stats.size() < node.output_types.size()) {
             st.col_stats.push_back(MakeDefaultColumnStat(node.output_types[st.col_stats.size()], st.est_rows));
         }
@@ -1582,6 +1948,8 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                                               : nullptr;
             if (cs != nullptr) {
                 st.col_stats[i] = *cs;
+                st.col_stats[i].is_rle_encoded_verified = false;
+                st.col_stats[i].has_exact_storage_dict_bound = false;
                 st.col_stats[i].distinct_count = std::min<uint64_t>(st.col_stats[i].distinct_count, st.est_rows);
             } else {
                 st.col_stats[i] = MakeDefaultColumnStat(node.output_types[i], st.est_rows);
@@ -1607,6 +1975,7 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         st.est_ndv = st.est_rows;
         ProjectChildColStats(child, vector<idx_t>(), node.output_types, in_rows, st.est_rows, false, st.col_stats);
         for (size_t i = 0u; i < st.col_stats.size(); ++i) {
+            st.col_stats[i].has_exact_storage_dict_bound = false;
             st.col_stats[i].distinct_count = std::min<uint64_t>(st.col_stats[i].distinct_count, st.est_rows);
         }
         break;
@@ -1621,7 +1990,17 @@ void PropagateStatsPostOrder(ClientContext *ctx,
             rows = (rows > off) ? (rows - off) : 0ULL;
         }
         if (node.has_limit && node.limit_val >= 0) {
-            rows = std::min<uint64_t>(rows, static_cast<uint64_t>(node.limit_val));
+            const uint64_t lim = static_cast<uint64_t>(node.limit_val);
+            rows = std::min<uint64_t>(rows, lim);
+            st.row_count_trust = DataFeatureTrust::HardDomainBound;
+            st.exact_row_upper_bound =
+                (child.est_stats.row_count_trust != DataFeatureTrust::UnverifiedEstimate &&
+                 child.est_stats.exact_row_upper_bound > 0ULL)
+                    ? std::min<uint64_t>(child.est_stats.exact_row_upper_bound, lim)
+                    : lim;
+        } else {
+            st.row_count_trust = child.est_stats.row_count_trust;
+            st.exact_row_upper_bound = child.est_stats.exact_row_upper_bound;
         }
         st.est_rows = rows;
         st.est_ndv = std::min<uint64_t>(rows, child.est_stats.est_ndv);
@@ -1634,8 +2013,13 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         const ExecNode &child = *node.children[0];
         st.est_rows = child.est_stats.est_rows;
         st.est_ndv = child.est_stats.est_ndv;
+        st.row_count_trust = child.est_stats.row_count_trust;
+        st.exact_row_upper_bound = child.est_stats.exact_row_upper_bound;
         ProjectChildColStats(child, node.projection_map, node.output_types,
                              st.est_rows, st.est_rows, false, st.col_stats);
+        for (size_t i = 0u; i < st.col_stats.size(); ++i) {
+            st.col_stats[i].has_exact_storage_dict_bound = false;
+        }
         break;
     }
     case ExecNodeKind::SET_OP: {
@@ -1682,6 +2066,9 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         st.est_ndv = std::min<uint64_t>(out_rows, child.est_stats.est_ndv);
         ProjectChildColStats(child, vector<idx_t>(), node.output_types,
                              in_rows, out_rows, out_rows < in_rows, st.col_stats);
+        for (size_t i = 0u; i < st.col_stats.size(); ++i) {
+            st.col_stats[i].has_exact_storage_dict_bound = false;
+        }
         break;
     }
     case ExecNodeKind::MATERIALIZED_CTE: {
@@ -1712,6 +2099,8 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         if (rt_cache.Lookup(BreakerStatsKey(st.source_table_hash, st.source_committed_epoch,
                                             st.stage_fingerprint), obs)) {
             st.from_runtime_aqe = true;
+            st.row_count_trust = DataFeatureTrust::BuildSideMeasured;
+            st.exact_row_upper_bound = ClampRows(obs.actual_rows);
             st.est_rows = ClampRows(obs.actual_rows);
             st.est_ndv = (obs.actual_ndv > 0ULL) ? std::min<uint64_t>(st.est_rows, obs.actual_ndv)
                                                  : std::min<uint64_t>(st.est_rows, st.est_ndv);
@@ -1757,6 +2146,7 @@ void RuntimeStatsCache::EvictExcessLocked() {
 
 void RuntimeStatsCache::RecordObservedBreakerStats(const BreakerStatsKey &key,
                                                    const ObservedBreakerStats &stats) {
+    if (key.table_hash == 0ULL) return;
     std::lock_guard<std::mutex> lk(mu_);
     if (max_entries_ == 0u) return;
     EntryMap::iterator it = map_.find(key);
@@ -1779,6 +2169,7 @@ void RuntimeStatsCache::RecordObservedBreakerStats(const BreakerStatsKey &key,
 }
 
 bool RuntimeStatsCache::Lookup(const BreakerStatsKey &key, ObservedBreakerStats &out) const {
+    if (key.table_hash == 0ULL) return false;
     std::lock_guard<std::mutex> lk(mu_);
     EntryMap::iterator it = map_.find(key);
     if (it == map_.end()) return false;
@@ -1874,7 +2265,6 @@ void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx,
                                               const ExecNode &scan,
                                               uint64_t &table_hash_out,
                                               uint64_t &committed_epoch_out) const {
-    (void)ctx;
     table_hash_out = 0ULL;
     committed_epoch_out = 0ULL;
     const FunctionData *bind_ptr = ActiveScanBindData(scan);
@@ -1895,6 +2285,9 @@ void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx,
     if (ts != nullptr) {
         DuckTableEntry *dt = dynamic_cast<DuckTableEntry *>(&ts->table);
         if (dt != nullptr) {
+            if (HasUncommittedLocalStorage(ctx, *dt)) {
+                return;
+            }
             uint64_t th = kFnvOffsetBasis;
             FnvMixString(th, dt->name);
             FnvMixU64(th, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dt->GetStorage())));
@@ -1922,12 +2315,16 @@ void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx,
 #endif
 }
 
-uint64_t ColumnStatsProvider::EstimateScanRowCount(ClientContext *ctx,
-                                                   const ExecNode &scan) const {
+bool ColumnStatsProvider::HasExactScanRowCount(ClientContext *ctx,
+                                               const ExecNode &scan,
+                                               uint64_t &exact_rows_out) const {
+    exact_rows_out = 0ULL;
     const FunctionData *bind_ptr = ActiveScanBindData(scan);
     const std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(bind_ptr);
-    if (tz) return tz->total_rows();
-
+    if (tz) {
+        exact_rows_out = tz->total_rows();
+        return true;
+    }
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
     std::string local_path;
     struct stat st;
@@ -1936,24 +2333,40 @@ uint64_t ColumnStatsProvider::EstimateScanRowCount(ClientContext *ctx,
         const std::shared_ptr<const ParquetCachedMetadata> pmeta =
             LocalFileMetadataCache::Instance().LookupParquet(
                 MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::PARQUET));
-        if (pmeta) return pmeta->total_row_count;
+        if (pmeta) {
+            exact_rows_out = pmeta->total_row_count;
+            return true;
+        }
         const std::shared_ptr<const VortexCachedMetadata> vmeta =
             LocalFileMetadataCache::Instance().LookupVortex(
                 MakeFileMetaCacheKeyFromStat(st, StorageBackendKind::VORTEX));
-        if (vmeta) return vmeta->total_row_count;
+        if (vmeta) {
+            exact_rows_out = vmeta->total_row_count;
+            return true;
+        }
     }
 #endif
-
     if (bind_ptr != nullptr) {
         const TableScanBindData *ts = dynamic_cast<const TableScanBindData *>(bind_ptr);
         DuckTableEntry *dt = (ts != nullptr) ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
-        if (dt != nullptr) return static_cast<uint64_t>(dt->GetStorage().GetTotalRows());
-        if (ctx != nullptr && scan.table_function.cardinality != nullptr) {
-            try {
-                unique_ptr<NodeStatistics> ns = scan.table_function.cardinality(*ctx, bind_ptr);
-                if (ns && ns->has_estimated_cardinality) return static_cast<uint64_t>(ns->estimated_cardinality);
-            } catch (...) {
-            }
+        if (dt != nullptr && !HasUncommittedLocalStorage(ctx, *dt)) {
+            exact_rows_out = static_cast<uint64_t>(dt->GetStorage().GetTotalRows());
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t ColumnStatsProvider::EstimateScanRowCount(ClientContext *ctx,
+                                                   const ExecNode &scan) const {
+    uint64_t exact_rows = 0ULL;
+    if (HasExactScanRowCount(ctx, scan, exact_rows)) return exact_rows;
+    const FunctionData *bind_ptr = ActiveScanBindData(scan);
+    if (bind_ptr != nullptr && ctx != nullptr && scan.table_function.cardinality != nullptr) {
+        try {
+            unique_ptr<NodeStatistics> ns = scan.table_function.cardinality(*ctx, bind_ptr);
+            if (ns && ns->has_estimated_cardinality) return static_cast<uint64_t>(ns->estimated_cardinality);
+        } catch (...) {
         }
     }
     return scan.has_estimated_cardinality ? scan.estimated_cardinality : kDefaultUnknownScanRows;
@@ -1997,6 +2410,20 @@ bool ColumnStatsProvider::QueryScanColumnStats(ClientContext *ctx,
         return false;
     }
     return QueryScanPhysicalColumnStats(ctx, scan, phys_col, col_type, out);
+}
+
+bool TryResolveHardDomainTypeBound(const LogicalType &col_type, uint64_t &domain_bound_out) {
+    switch (col_type.id()) {
+    case LogicalTypeId::BOOLEAN:
+        domain_bound_out = 3ULL; // false, true, NULL
+        return true;
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::UTINYINT:
+        domain_bound_out = 257ULL; // 256 values + NULL
+        return true;
+    default:
+        return false;
+    }
 }
 
 void PropagatePlanStats(ClientContext *ctx,

@@ -5,10 +5,12 @@
 // registers in L2-resident tile register banks), and multi-stage VARCHAR streaming.
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "common/try_evaluation.hpp"
 #include "expr/expr_bytecode_vm.hpp"
 #include "expr/expr_compressed_reader.hpp"
 #include "expr/expr_wide_cast.hpp"
 #include "expr/expr_row_errors.hpp"
+#include "common/semantics/exact_avg.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
@@ -303,6 +305,21 @@ __device__ __noinline__ void EvalTileDecimalRoundTruncI128(
     bool &overflow) {
     tenzza::expr::EvalDecimalRoundTruncI128(op, s1_dt, aux_u8, imm_i64, imm_u64, a, b, has_reg_b, out,
                                          overflow);
+}
+
+__device__ __noinline__ void EvalTileBitwiseI128(
+    uint8_t op, tenzza::runtime::semantics::SignedI128 a,
+    tenzza::runtime::semantics::SignedI128 b, tenzza::runtime::semantics::SignedI128 &out,
+    bool &overflow) {
+    tenzza::expr::EvalBitwiseOpI128(op, a, b, out, overflow);
+}
+
+__device__ __noinline__ void EvalTileRoundI128(
+    uint8_t s1_dt, tenzza::runtime::semantics::SignedI128 a,
+    tenzza::runtime::semantics::SignedI128 b128, uint64_t b64, int64_t imm_i64, bool has_reg_b,
+    tenzza::runtime::semantics::SignedI128 &out) {
+    const int64_t digits = tenzza::expr::ResolveRoundDigitsI128(s1_dt, b128, b64, imm_i64, has_reg_b);
+    out = tenzza::expr::EvalRoundI128(a, digits);
 }
 
 // Liveness-based physical bank compaction for up to 64 virtual registers.
@@ -732,6 +749,19 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
                     } else if (!get_valid(s0) || !get_valid(s1)) {
                         write_u64(dst, 0ULL);
                         set_valid(dst, false);
+                    } else if (op == TENZZA_EOP_DECIMAL128_DIV) {
+                        const auto sum = read_i128_any(s0, s0_dt);
+                        const int64_t count = static_cast<int64_t>(read_u64(s1));
+                        double result = 0.0;
+                        if (count > 0) {
+                            result = ins.aux_u8 == 2u
+                                ? static_cast<double>(static_cast<int64_t>(sum.lo)) /
+                                      (static_cast<double>(count) * tenzza::runtime::semantics::BitsToDouble(ins.imm_u64))
+                                : tenzza::agg::DivI128ByU64ScaleToDoubleExact(
+                                      sum, static_cast<uint64_t>(count), ins.imm_u64);
+                        }
+                        write_u64(dst, tenzza::runtime::semantics::DoubleToBits(result));
+                        set_valid(dst, count > 0);
                     } else {
                         uint64_t res = 0ULL;
                         bool rv = true;
@@ -1042,14 +1072,49 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
                         (op == TENZZA_EOP_POW) ||
                         (op == TENZZA_EOP_ROUND && s1 != tenzza::expr::kExprUnusedReg);
                     if (!get_valid(s0) || (has_reg_b && !get_valid(s1))) {
-                        write_u64(dst, 0ULL);
+                        if (ins.result_type == TENZZA_DTYPE_I128) {
+                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
+                        } else {
+                            write_u64(dst, 0ULL);
+                        }
                         set_valid(dst, false);
+                    } else if (op == TENZZA_EOP_ROUND && ins.result_type == TENZZA_DTYPE_I128) {
+                        const tenzza::runtime::semantics::SignedI128 b128 =
+                            (has_reg_b && s1_dt == TENZZA_DTYPE_I128)
+                                ? UnpackI128(read_slot16(s1))
+                                : tenzza::runtime::semantics::SignedI128{0ULL, 0LL};
+                        const uint64_t b64 =
+                            (has_reg_b && s1_dt != TENZZA_DTYPE_I128) ? read_u64(s1) : 0ULL;
+                        tenzza::runtime::semantics::SignedI128 res{0ULL, 0LL};
+                        EvalTileRoundI128(s1_dt, UnpackI128(read_slot16(s0)), b128, b64,
+                                          ins.imm_i64, has_reg_b, res);
+                        write_slot16(dst, PackI128(res));
+                        set_valid(dst, true);
                     } else {
                         uint64_t res = 0ULL;
                         bool ov = false;
-                        EvalTileMathOp64(op, ins.result_type, s0_dt, s1_dt, read_u64(s0),
-                                         has_reg_b ? read_u64(s1) : 0ULL, ins.imm_i64, has_reg_b,
-                                         res, ov);
+                        uint64_t b_val = 0ULL;
+                        if (has_reg_b) {
+                            if (s1_dt == TENZZA_DTYPE_I128) {
+                                const auto b128 = UnpackI128(read_slot16(s1));
+                                b_val = static_cast<uint64_t>(
+                                    (b128.hi > 0LL || (b128.hi == 0LL && b128.lo > 400ULL))
+                                        ? 400LL
+                                        : ((b128.hi < -1LL ||
+                                            (b128.hi == -1LL &&
+                                             b128.lo < static_cast<uint64_t>(-400LL)))
+                                               ? -400LL
+                                               : static_cast<int64_t>(b128.lo)));
+                            } else {
+                                b_val = read_u64(s1);
+                            }
+                        }
+                        const uint8_t eff_s1_dt =
+                            (has_reg_b && s1_dt == TENZZA_DTYPE_I128)
+                                ? static_cast<uint8_t>(TENZZA_DTYPE_I64)
+                                : s1_dt;
+                        EvalTileMathOp64(op, ins.result_type, s0_dt, eff_s1_dt, read_u64(s0),
+                                         b_val, ins.imm_i64, has_reg_b, res, ov);
                         if (ov) overflow = true;
                         write_u64(dst, res);
                         set_valid(dst, !ov);
@@ -1110,8 +1175,20 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
                 case TENZZA_EOP_BIT_SHL:
                 case TENZZA_EOP_BIT_SHR: {
                     if (!get_valid(s0) || !get_valid(s1)) {
-                        write_u64(dst, 0ULL);
+                        if (ins.result_type == TENZZA_DTYPE_I128) {
+                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
+                        } else {
+                            write_u64(dst, 0ULL);
+                        }
                         set_valid(dst, false);
+                    } else if (ins.result_type == TENZZA_DTYPE_I128) {
+                        tenzza::runtime::semantics::SignedI128 res{0ULL, 0LL};
+                        bool ov = false;
+                        EvalTileBitwiseI128(op, UnpackI128(read_slot16(s0)),
+                                            UnpackI128(read_slot16(s1)), res, ov);
+                        if (ov) overflow = true;
+                        write_slot16(dst, ov ? TileSlot16{0ULL, 0ULL} : PackI128(res));
+                        set_valid(dst, !ov);
                     } else {
                         uint64_t res = 0ULL;
                         bool ov = false;
@@ -1125,8 +1202,20 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
                 }
                 case TENZZA_EOP_BIT_NOT: {
                     if (!get_valid(s0)) {
-                        write_u64(dst, 0ULL);
+                        if (ins.result_type == TENZZA_DTYPE_I128) {
+                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
+                        } else {
+                            write_u64(dst, 0ULL);
+                        }
                         set_valid(dst, false);
+                    } else if (ins.result_type == TENZZA_DTYPE_I128) {
+                        tenzza::runtime::semantics::SignedI128 res{0ULL, 0LL};
+                        bool ov = false;
+                        EvalTileBitwiseI128(op, UnpackI128(read_slot16(s0)),
+                                            tenzza::runtime::semantics::SignedI128{0ULL, 0LL}, res,
+                                            ov);
+                        write_slot16(dst, PackI128(res));
+                        set_valid(dst, true);
                     } else {
                         uint64_t res = 0ULL;
                         bool ov = false;
@@ -1680,9 +1769,13 @@ int32_t DispatchMicroTileImpl(const TenzzaExprProgramDesc *prog,
         comp_fallback_out = true;
         return TENZZA_EXPR_OK;
     }
-    if (h_status->overflow != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+    // Only a completed fixed-width pass has a full output bitmap. The kernel
+    // clears validity for errors reaching the result register, including CASE
+    // and COALESCE selection. All other failures retain their original status.
+    const bool try_rows = (prog->flags & try_evaluation::kExprNullOnError) && dst_out->d_valid_bits;
+    if (h_status->overflow && !try_rows) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
     dst_out->row_count = row_count;
-    dst_out->has_nulls = (h_status->any_null != 0u) ? 1u : 0u;
+    dst_out->has_nulls = (h_status->any_null || h_status->overflow) ? 1u : 0u;
     return TENZZA_EXPR_OK;
 }
 

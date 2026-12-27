@@ -1231,7 +1231,7 @@ bool TryResolveAggregate(ClientContext &ctx, const SubtreeChainResolver &resolve
         }
         out_needs_col = true;
         out_agg.null_on_empty = true;
-        out_agg.col_type = out_col.logical_type;
+        out_agg.col_type = agg.children[0]->return_type;
         out_agg.gpu_agg.kind = TENZZA_MA_AGG_AVG_I64;
         out_agg.gpu_agg.col_id = out_col.storage_oid;
         return true;

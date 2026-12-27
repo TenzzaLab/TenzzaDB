@@ -848,6 +848,9 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                 }
             } catch (...) {
             }
+            if (plan_json_captured) {
+                state->UpdateLastPlanJsonExecAttribution(*frag_res.plan->exec_root);
+            }
         }
         StampPlanningTelemetry(*frag_target, planning_telemetry);
         state->RecordPlanningTelemetry(frag_res.plan.get(), planning_telemetry);

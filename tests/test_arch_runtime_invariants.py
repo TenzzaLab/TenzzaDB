@@ -1719,3 +1719,766 @@ def test_wave4_five_distribution_no_cliff_matrix(
         print("WAVE4_5DIST_TIMINGS: " + " | ".join(timings))
     finally:
         con.close()
+
+
+def test_sparse_column_chunked_distinct_preserve_pruned(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for GatherTablePreservePruned on sparse chunks (ops_agg_partitioned_distinct & chunked_varchar_ops).
+
+    Uses >4M skewed rows with a WHERE-only filter column and sibling decomposable agg column so
+    GatherCompactTableSubset / EvalProjectedChunkOnGpu leave unreferenced columns as 0-row
+    placeholders before FILTER, non-NULL, and sub-partition gathers in BOTH DS=0 and DS=1.
+    """
+    device = _GPU_DEVICE
+    assert device is not None
+    db_path = tmp_path / "sparse_chunked_distinct.duckdb"
+    init_con = duckdb.connect(str(db_path), config={"threads": "4"})
+    try:
+        init_con.execute(
+            """
+            CREATE TABLE sparse_dist AS
+            SELECT
+                (CASE WHEN i % 100000 = 0 THEN 1 ELSE 0 END)::INTEGER AS grp,
+                (i % 10)::INTEGER AS filt_col,
+                (i % 5)::INTEGER AS flag_col,
+                (i % 17)::BIGINT AS extra_i,
+                (CASE WHEN i % 7 = 0 THEN NULL ELSE 'K_' || (i % 512)::VARCHAR END)::VARCHAR AS s
+            FROM range(0, 4150000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        init_con.close()
+
+    queries = [
+        (
+            "grouped_skewed_distinct_filter_nulls_sparse",
+            """
+            SELECT grp,
+                   COUNT(*)::BIGINT AS cnt,
+                   SUM(extra_i)::BIGINT AS s_extra,
+                   COUNT(DISTINCT lower(s)) FILTER (WHERE flag_col <> 0)::BIGINT AS cd_s
+            FROM sparse_dist
+            WHERE filt_col >= 0
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+        (
+            "ungrouped_chunked_distinct_filter_nulls_sparse",
+            """
+            SELECT COUNT(*)::BIGINT AS cnt,
+                   SUM(extra_i)::BIGINT AS s_extra,
+                   COUNT(DISTINCT lower(s)) FILTER (WHERE flag_col = 1)::BIGINT AS cd_s
+            FROM sparse_dist
+            WHERE filt_col >= 0
+            """,
+        ),
+        (
+            "topn_partitioned_distinct_unmasked_below_proj_sparse",
+            """
+            SELECT UPPER(TRIM(s)) AS s_norm,
+                   COUNT(*)::BIGINT AS cnt,
+                   COUNT(DISTINCT extra_i)::BIGINT AS d_extra
+            FROM sparse_dist
+            GROUP BY s_norm
+            ORDER BY cnt DESC, s_norm ASC
+            LIMIT 10
+            """,
+        ),
+    ]
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected_map = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    for disable_spec in (False, True):
+        _configure_mode_env(monkeypatch, disable_spec)
+        con_gpu = tenzza.connect(
+            str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+        )
+        try:
+            con_gpu.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            for name, sql in queries:
+                actual = con_gpu.execute(sql).fetchall()
+                st = tenzza.status(con_gpu)
+                assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+                assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+        finally:
+            con_gpu.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_equi_plus_non_equi_join_parity_and_null_semantics(
+    tmp_path: Path,
+    disable_spec: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for 1-equi + 1..3 non-equi (<, <=, >, >=, <>) INNER/LEFT/RIGHT/FULL/SEMI/ANTI joins.
+
+    Exercises both forward hash-probe and reverse-probe L2-Bloom SEMI/ANTI (builds >> probes),
+    verifies exact probe-vs-build operand order, NULL-as-UNKNOWN semantics on equi & non-equi keys,
+    and zero Metal Shader Validation / CPU fallback issues in BOTH DS=0 and DS=1.
+    """
+    _configure_mode_env(monkeypatch, disable_spec)
+    device = _GPU_DEVICE
+    assert device is not None
+    db_path = tmp_path / f"equi_nonequi_ds{int(disable_spec)}.duckdb"
+
+    init_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        init_con.execute(
+            """
+            CREATE TABLE j_probe AS
+            SELECT
+                i::INTEGER AS id,
+                (CASE WHEN i % 19 = 0 THEN NULL ELSE (i % 60)::INTEGER END) AS k,
+                (CASE WHEN i % 13 = 0 THEN NULL ELSE ((i % 15) - 7)::INTEGER END) AS v,
+                (CASE WHEN i % 17 = 0 THEN NULL ELSE ((i % 9) * 1.5 - 4.5)::DOUBLE END) AS dv
+            FROM range(0, 400) t(i);
+
+            CREATE TABLE j_build AS
+            SELECT
+                i::INTEGER AS bid,
+                (CASE WHEN i % 23 = 0 THEN NULL ELSE (i % 60)::INTEGER END) AS k,
+                (CASE WHEN i % 11 = 0 THEN NULL ELSE ((i % 15) - 7)::INTEGER END) AS v,
+                (CASE WHEN i % 29 = 0 THEN NULL ELSE ((i % 9) * 1.5 - 4.5)::DOUBLE END) AS dv
+            FROM range(0, 600) t(i);
+
+            -- Large build table (builds > 4 * probes) to trigger reverse-probe L2-Bloom SEMI/ANTI
+            CREATE TABLE j_big_build AS
+            SELECT
+                i::INTEGER AS bid,
+                (CASE WHEN i % 31 = 0 THEN NULL ELSE (i % 60)::INTEGER END) AS k,
+                (CASE WHEN i % 17 = 0 THEN NULL ELSE ((i % 15) - 7)::INTEGER END) AS v
+            FROM range(0, 4000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        init_con.close()
+
+    queries = [
+        (
+            "inner_lt",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v < b.v",
+        ),
+        (
+            "inner_le",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v <= b.v",
+        ),
+        (
+            "inner_gt",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v > b.v",
+        ),
+        (
+            "inner_ge",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v >= b.v",
+        ),
+        (
+            "inner_neq",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v <> b.v",
+        ),
+        (
+            "inner_multi_nonequi_mixed_types",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p INNER JOIN j_build b ON p.k = b.k AND p.v < b.v AND p.dv >= b.dv AND p.id <> b.bid",
+        ),
+        (
+            "left_lt_nulls",
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(p.id), 0)::BIGINT, COUNT(b.bid)::BIGINT "
+            "FROM j_probe p LEFT JOIN j_build b ON p.k = b.k AND p.v < b.v",
+        ),
+        (
+            "right_gt_nulls",
+            "SELECT COUNT(*)::BIGINT, COUNT(p.id)::BIGINT, COALESCE(SUM(b.bid), 0)::BIGINT "
+            "FROM j_probe p RIGHT JOIN j_build b ON p.k = b.k AND p.v > b.v",
+        ),
+        (
+            "full_neq_nulls",
+            "SELECT COUNT(*)::BIGINT, COUNT(p.id)::BIGINT, COUNT(b.bid)::BIGINT "
+            "FROM j_probe p FULL OUTER JOIN j_build b ON p.k = b.k AND p.v <> b.v",
+        ),
+        (
+            "semi_fwd_lt",
+            "SELECT p.id FROM j_probe p "
+            "WHERE EXISTS (SELECT 1 FROM j_build b WHERE b.k = p.k AND p.v < b.v) ORDER BY p.id",
+        ),
+        (
+            "semi_fwd_gt",
+            "SELECT p.id FROM j_probe p "
+            "WHERE EXISTS (SELECT 1 FROM j_build b WHERE b.k = p.k AND p.v > b.v) ORDER BY p.id",
+        ),
+        (
+            "anti_fwd_neq",
+            "SELECT p.id FROM j_probe p "
+            "WHERE NOT EXISTS (SELECT 1 FROM j_build b WHERE b.k = p.k AND b.v <> p.v) ORDER BY p.id",
+        ),
+        (
+            "semi_rev_bloom_neq_q21_shape",
+            "SELECT p.id FROM j_probe p "
+            "WHERE EXISTS (SELECT 1 FROM j_big_build b WHERE b.k = p.k AND b.v <> p.v) ORDER BY p.id",
+        ),
+        (
+            "anti_rev_bloom_lt_q21_shape",
+            "SELECT p.id FROM j_probe p "
+            "WHERE NOT EXISTS (SELECT 1 FROM j_big_build b WHERE b.k = p.k AND p.v < b.v) ORDER BY p.id",
+        ),
+        (
+            "anti_rev_bloom_gt_nulls",
+            "SELECT p.id FROM j_probe p "
+            "WHERE NOT EXISTS (SELECT 1 FROM j_big_build b WHERE b.k = p.k AND p.v > b.v) ORDER BY p.id",
+        ),
+    ]
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected_map = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    con_gpu = tenzza.connect(
+        str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+    )
+    try:
+        con_gpu.execute(
+            f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+        )
+        for name, sql in queries:
+            actual = con_gpu.execute(sql).fetchall()
+            st = tenzza.status(con_gpu)
+            assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+            assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+    finally:
+        con_gpu.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_outer_join_window_over_vnative_indexed_null_sentinel(
+    tmp_path: Path,
+    disable_spec: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for P0-1: Metal ColReader::resolveRow OOB segfault on IndexedStoreRef -1 NULL sentinel.
+
+    Creates both a persistent DuckDB resident-store VARCHAR_NATIVE_REF table (`r` joined with `l`)
+    and a persistent `.tzdb` VARCHAR_NATIVE_REF table (`r_tz` self-outer-joined), runs LEFT JOIN
+    and FULL OUTER JOIN into ROW_NUMBER / FIRST_VALUE / COUNT window functions over unmatched
+    NULL-sentinel rows, and asserts exact DuckDB parity with zero CPU fallbacks or host-scalar rows
+    in BOTH DS=0 and DS=1.
+    """
+    _configure_mode_env(monkeypatch, disable_spec)
+    device = _GPU_DEVICE
+    assert device is not None
+
+    # 1. Persistent DuckDB DB with two tables: l (left) and r (resident compressed VARCHAR_NATIVE_REF)
+    db_path = tmp_path / f"outer_join_win_vnative_ds{int(disable_spec)}.duckdb"
+    init_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        init_con.execute(
+            """
+            CREATE TABLE r AS
+            SELECT
+                i::INTEGER AS id,
+                CASE
+                    WHEN i % 11 = 0 THEN NULL
+                    ELSE 'val_' || CAST((i % 37) AS VARCHAR) || '_tag'
+                END AS s
+            FROM range(0, 4096) t(i);
+
+            CREATE TABLE l AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 13)::INTEGER AS grp,
+                CASE
+                    WHEN i % 3 = 0 THEN (i + 50000)::INTEGER   -- unmatched in r -> -1 sentinel
+                    WHEN i % 17 = 0 THEN NULL                  -- NULL join key -> -1 sentinel
+                    ELSE (i * 2)::INTEGER                      -- matches even ids in r
+                END AS rk
+            FROM range(0, 400) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        init_con.close()
+
+    # 2. Companion .tzdb table guaranteeing TENZZA_STORAGE_VARCHAR_NATIVE_REF on both CUDA and Metal
+    tz_src_db = tmp_path / f"outer_join_win_tz_src_ds{int(disable_spec)}.duckdb"
+    tz_view_db = tmp_path / f"outer_join_win_tz_view_ds{int(disable_spec)}.duckdb"
+    tz_file = tz_view_db.with_suffix(".tzdb")
+    con_src = duckdb.connect(str(tz_src_db), config={"threads": "2"})
+    try:
+        con_src.execute(
+            """
+            CREATE TABLE r_tz AS
+            SELECT
+                i::INTEGER AS id,
+                (i % 9)::INTEGER AS grp,
+                CASE
+                    WHEN i % 3 = 0 THEN (i + 20000)::INTEGER
+                    WHEN i % 19 = 0 THEN NULL
+                    ELSE (i % 500)::INTEGER
+                END AS rk,
+                CASE
+                    WHEN i % 13 = 0 THEN NULL
+                    ELSE 'tz_str_' || CAST((i % 29) AS VARCHAR)
+                END AS s
+            FROM range(0, 4096) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con_src.close()
+
+    con_sh = duckdb.connect(str(tz_view_db), config={"threads": "2"})
+    try:
+        con_sh.execute(
+            "CREATE TABLE r_tz (id INTEGER, grp INTEGER, rk INTEGER, s VARCHAR)"
+        )
+        con_sh.execute("CHECKPOINT")
+    finally:
+        con_sh.close()
+
+    con_exp = tenzza.connect(str(tz_src_db), mode="auto", device=device, read_only=True, cpu_threads=2)
+    try:
+        con_exp.execute(
+            f"COPY (SELECT * FROM r_tz) TO '{tz_file}' (FORMAT tenzza, RG_SIZE 1024)"
+        )
+    finally:
+        con_exp.close()
+
+    lr_queries = [
+        (
+            "left_join_win_vnative",
+            """
+            SELECT
+                l.id,
+                r.s,
+                ROW_NUMBER() OVER (PARTITION BY r.s ORDER BY l.id) AS rn,
+                FIRST_VALUE(r.s) OVER (PARTITION BY l.grp ORDER BY l.id) AS fv,
+                COUNT(r.s) OVER (PARTITION BY l.grp ORDER BY l.id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cnt_s
+            FROM l
+            LEFT JOIN r ON l.rk = r.id
+            ORDER BY l.id
+            """,
+        ),
+        (
+            "full_outer_join_win_vnative",
+            """
+            SELECT
+                COALESCE(l.id, -1000000 - r.id) AS sort_k,
+                r.s,
+                ROW_NUMBER() OVER (PARTITION BY r.s ORDER BY l.id NULLS LAST, r.id NULLS LAST) AS rn,
+                FIRST_VALUE(r.s) OVER (PARTITION BY COALESCE(l.grp, -1) ORDER BY l.id NULLS LAST, r.id NULLS LAST) AS fv,
+                COUNT(r.s) OVER (PARTITION BY COALESCE(l.grp, -1)) AS cnt_s
+            FROM l
+            FULL OUTER JOIN (SELECT id, s FROM r WHERE id < 320) r ON l.rk = r.id
+            ORDER BY sort_k
+            """,
+        ),
+    ]
+
+    tz_queries = [
+        (
+            "tzdb_left_join_win_vnative",
+            """
+            SELECT
+                a.id,
+                b.s,
+                ROW_NUMBER() OVER (PARTITION BY a.grp ORDER BY a.id) AS rn,
+                FIRST_VALUE(b.s) OVER (PARTITION BY a.grp ORDER BY a.id) AS fv_grp,
+                FIRST_VALUE(b.s IGNORE NULLS) OVER (PARTITION BY b.s ORDER BY a.id) AS fv_bs_ign,
+                FIRST_VALUE(b.s IGNORE NULLS) OVER (PARTITION BY a.grp ORDER BY a.id) AS fv_grp_ign,
+                COUNT(b.s) OVER (PARTITION BY a.grp ORDER BY a.id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cnt_grp,
+                COUNT(b.s) OVER (PARTITION BY b.s ORDER BY a.id) AS cnt_bs,
+                MIN(b.s) OVER (PARTITION BY a.grp) AS min_s,
+                MAX(b.s) OVER (PARTITION BY b.s) AS max_bs,
+                LAG(b.s, 1) OVER (PARTITION BY a.grp ORDER BY a.id) AS lag_s
+            FROM (SELECT id, grp, rk FROM r_tz WHERE id < 350) a
+            LEFT JOIN r_tz b ON a.rk = b.id
+            ORDER BY a.id
+            """,
+        ),
+        (
+            "tzdb_full_outer_join_win_vnative",
+            """
+            SELECT
+                COALESCE(a.id, -1000000 - b.id) AS sort_k,
+                b.s,
+                ROW_NUMBER() OVER (PARTITION BY COALESCE(a.grp, -1) ORDER BY a.id NULLS LAST, b.id NULLS LAST) AS rn,
+                FIRST_VALUE(b.s) OVER (PARTITION BY COALESCE(a.grp, -1) ORDER BY a.id NULLS LAST, b.id NULLS LAST) AS fv_grp,
+                FIRST_VALUE(b.s IGNORE NULLS) OVER (PARTITION BY b.s ORDER BY a.id NULLS LAST, b.id NULLS LAST) AS fv_bs_ign,
+                COUNT(b.s) OVER (PARTITION BY COALESCE(a.grp, -1)) AS cnt_grp,
+                COUNT(b.s) OVER (PARTITION BY b.s) AS cnt_bs
+            FROM (SELECT id, grp, rk FROM r_tz WHERE id < 250) a
+            FULL OUTER JOIN (SELECT id, s FROM r_tz WHERE id < 300) b ON a.rk = b.id
+            ORDER BY sort_k
+            """,
+        ),
+        (
+            "tzdb_left_join_row_number_part_vnative",
+            """
+            SELECT
+                a.id,
+                ROW_NUMBER() OVER (PARTITION BY b.s ORDER BY a.id) AS rn,
+                FIRST_VALUE(b.s) OVER (PARTITION BY b.s ORDER BY a.id) AS fv_bs
+            FROM (SELECT id, rk FROM r_tz WHERE id < 350) a
+            LEFT JOIN r_tz b ON a.rk = b.id
+            ORDER BY a.id
+            """,
+        ),
+        (
+            "tzdb_direct_scan_row_number_part_vnative",
+            """
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY s ORDER BY id) AS rn
+            FROM r_tz
+            ORDER BY id
+            """,
+        ),
+        (
+            "tzdb_direct_scan_first_value_part_fixed_comp",
+            """
+            SELECT id, FIRST_VALUE(s) OVER (PARTITION BY grp ORDER BY id) AS fv
+            FROM r_tz
+            ORDER BY id
+            """,
+        ),
+        (
+            "tzdb_qualify_topk_part_vnative",
+            """
+            SELECT id, s
+            FROM r_tz
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY s ORDER BY id) <= 2
+            ORDER BY id
+            """,
+        ),
+    ]
+
+    for ref_path, gpu_path, qlist in (
+        (db_path, db_path, lr_queries),
+        (tz_src_db, tz_view_db, tz_queries),
+    ):
+        oracle = duckdb.connect(str(ref_path), read_only=True, config={"threads": "2"})
+        try:
+            expected_map = {name: oracle.execute(sql).fetchall() for name, sql in qlist}
+        finally:
+            oracle.close()
+
+        con_gpu = tenzza.connect(
+            str(gpu_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
+        )
+        try:
+            con_gpu.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            for name, sql in qlist:
+                actual = con_gpu.execute(sql).fetchall()
+                st = tenzza.status(con_gpu)
+                assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+                assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+                _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+        finally:
+            con_gpu.close()
+
+
+@pytest.mark.parametrize("disable_spec", [False, True], ids=["DS0", "DS1"])
+def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
+    tmp_path: Path,
+    disable_spec: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for P0-2: Metal evalChainBool slice_mode dispatch (CONTAINS/PREFIX/SUFFIX) + Kelvin ILIKE.
+
+    Verifies CONTAINS/PREFIX/SUFFIX over LOWER(s)/UPPER(s), literal '%' and '_' inside CONTAINS,
+    and s ILIKE '%\u212a%' (Kelvin sign U+212A folding to 'k') with NULLs and mixed ASCII/Unicode
+    strings across both flat and dict-pushdown tables in BOTH DS=0 and DS=1.
+    """
+    _configure_mode_env(monkeypatch, disable_spec)
+    device = _GPU_DEVICE
+    assert device is not None
+    db_path = tmp_path / f"fused_str_slice_mode_ds{int(disable_spec)}.duckdb"
+
+    base_rows = [
+        (0, None), (1, ""), (2, "Hello World"), (3, "HELLO_WORLD"), (4, "prefix_HELLO_suffix"),
+        (5, "say hello to the WORLD!"), (6, "100% legit"), (7, "no_percent_here"),
+        (8, "plain text without symbols"), (9, "hello k world"), (10, "hello K world"),
+        (11, "hello \u212a world"), (12, "Caf\u00e9 WORLD"), (13, "\u00dcber_test%"), (14, "hello"),
+        (15, "world"), (16, "  Hello World  "), (17, "a_b"), (18, "axb"), (19, "%"),
+    ]
+    # Also populate a 512-row ASCII-only dict-friendly table so Metal O(|dict|) fused chain path executes.
+    ascii_seed = [
+        None, "", "Hello World", "HELLO_WORLD", "100% legit", "say hello to the WORLD!",
+        "hello k world", "hello K world", "plain text", "  Hello World  ", "world", "hello",
+    ]
+
+    init_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        init_con.execute("CREATE TABLE s_mix (id INTEGER, s VARCHAR)")
+        init_con.executemany("INSERT INTO s_mix VALUES (?, ?)", base_rows)
+        init_con.execute("CREATE TABLE s_ascii (id INTEGER, s VARCHAR)")
+        init_con.executemany("INSERT INTO s_ascii VALUES (?, ?)", [(i, ascii_seed[i % len(ascii_seed)]) for i in range(512)])
+        init_con.execute("CHECKPOINT")
+    finally:
+        init_con.close()
+
+    queries = [
+        ("mix_contains_prefix_suffix_pct_underscore",
+         "SELECT id, CONTAINS(LOWER(s), 'world') AS c_world, PREFIX(LOWER(s), 'hello') AS p_hello, "
+         "SUFFIX(LOWER(s), 'world') AS s_world, CONTAINS(LOWER(s), '%') AS c_pct, CONTAINS(UPPER(s), '_') AS c_und, "
+         "PREFIX(UPPER(s), 'HELLO') AS pu_hello, SUFFIX(UPPER(s), 'WORLD') AS su_world, "
+         "CONTAINS(LOWER(TRIM(s)), 'world') AS ct_world, s ILIKE '%\u212a%' AS ilike_kelvin FROM s_mix ORDER BY id"),
+        ("ascii_contains_prefix_suffix_pct_underscore",
+         "SELECT id, CONTAINS(LOWER(s), 'world') AS c_world, PREFIX(LOWER(s), 'hello') AS p_hello, "
+         "SUFFIX(LOWER(s), 'world') AS s_world, CONTAINS(LOWER(s), '%') AS c_pct, CONTAINS(UPPER(s), '_') AS c_und, "
+         "CONTAINS(LOWER(s), '') AS c_empty, PREFIX(LOWER(s), '') AS p_empty, SUFFIX(LOWER(s), '') AS s_empty, "
+         "s ILIKE '%world%' AS ilike_world FROM s_ascii WHERE id < 32 ORDER BY id"),
+        ("ascii_filter_contains_pct_and_suffix",
+         "SELECT COUNT(*)::BIGINT, COALESCE(SUM(id), 0)::BIGINT FROM s_ascii "
+         "WHERE CONTAINS(LOWER(s), '%') OR SUFFIX(LOWER(s), 'world') OR PREFIX(LOWER(s), 'hello')"),
+        ("mix_filter_kelvin", "SELECT id FROM s_mix WHERE s ILIKE '%\u212a%' ORDER BY id"),
+    ]
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected_map = {name: oracle.execute(sql).fetchall() for name, sql in queries}
+    finally:
+        oracle.close()
+
+    con_gpu = tenzza.connect(str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2)
+    try:
+        con_gpu.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
+        for name, sql in queries:
+            actual = con_gpu.execute(sql).fetchall()
+            st = tenzza.status(con_gpu)
+            assert st.get("selected_engine") == "tenzza", f"[DS={int(disable_spec)}] {name}: {st}"
+            assert int(st.get("cpu_fallback_executions", 0)) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            assert _extract_host_scalar_rows(st) == 0, f"[DS={int(disable_spec)}] {name}: {st}"
+            _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
+    finally:
+        con_gpu.close()
+
+
+def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Law 4: locked 26-col status, all-4-surface attribution, 0 phantom join triggers, & AQE direction."""
+    device = _GPU_DEVICE
+    assert device is not None
+    monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    setup_sql = (
+        "CREATE TEMP TABLE law4_t AS SELECT i::INTEGER AS id, (i % 16)::TINYINT AS tiny_k, "
+        "(i * 3 + 7)::BIGINT AS val, ('str_' || (i % 1000)::VARCHAR) AS s FROM range(100000) t(i); "
+        "CREATE TEMP TABLE dim_t AS SELECT i::TINYINT AS dk, (i * 10 + 1)::BIGINT AS dv FROM range(16) t(i)"
+    )
+    sql_a1 = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law4_t WHERE val > 0 GROUP BY tiny_k"
+    sql_topn = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law4_t WHERE val > 0 GROUP BY tiny_k ORDER BY sv DESC, tiny_k ASC LIMIT 5"
+    sql_scan = "SELECT id, (val * 2 + 5)::BIGINT AS x FROM law4_t WHERE val > 100 LIMIT 16"
+    sql_join = "SELECT t.tiny_k, SUM(t.val + d.dv)::BIGINT AS sv FROM law4_t t JOIN dim_t d ON t.tiny_k = d.dk GROUP BY t.tiny_k"
+    sql_mad = "SELECT LOWER(s) AS ls, MAD(val) AS m FROM law4_t GROUP BY LOWER(s) ORDER BY ls LIMIT 8"
+
+    oracle = duckdb.connect(":memory:", config={"threads": "2"})
+    try:
+        oracle.execute(setup_sql)
+        exp_a1 = sorted(oracle.execute(sql_a1).fetchall())
+        exp_topn = oracle.execute(sql_topn).fetchall()
+        exp_join = sorted(oracle.execute(sql_join).fetchall())
+        exp_mad = oracle.execute(sql_mad).fetchall()
+    finally:
+        oracle.close()
+
+    def _find_plan_op(node: dict[str, Any], target_op: str) -> dict[str, Any] | None:
+        if node.get("op") == target_op:
+            return node
+        for ch in node.get("children") or []:
+            found = _find_plan_op(ch, target_op)
+            if found is not None:
+                return found
+        return None
+
+    def _extract_gpu_extra(phys_json: str) -> dict[str, Any]:
+        def _walk(obj: Any) -> dict[str, Any] | None:
+            if isinstance(obj, list):
+                for it in obj:
+                    got = _walk(it)
+                    if got is not None:
+                        return got
+            elif isinstance(obj, dict):
+                if "TENZZA_GPU_FRAGMENT" in str(obj.get("name", "")) and isinstance(obj.get("extra_info"), dict):
+                    return obj["extra_info"]
+                return _walk(obj.get("children") or [])
+            return None
+        res = _walk(json.loads(phys_json))
+        assert res is not None, f"Missing TENZZA_GPU_FRAGMENT extra_info in {phys_json}"
+        return res
+
+    con = tenzza.connect(":memory:", mode="gpu", device=device, require_native=True, cpu_threads=2)
+    try:
+        con.execute(setup_sql)
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET explain_output = 'all'")
+        con.execute("SET tenzza_disable_specializations = false")
+        con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
+
+        def _assert_4surfaces(sql: str, label: str) -> tuple[list[Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+            phys_text = "\n".join(str(v) for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql).fetchall() if k == "physical_plan")
+            ex_info = _extract_gpu_extra(phys_text)
+            ea_text = "\n".join(str(v) for _, v in con.execute("EXPLAIN ANALYZE " + sql).fetchall())
+            st0 = tenzza.status(con)
+            rows = con.execute(sql).fetchall()
+            cur = con.execute("SELECT * FROM tenzza_status()")
+            cols = [d[0] for d in cur.description]
+            assert len(cols) == 26, f"Expected locked 26-column tenzza_status(), got {len(cols)}: {cols}"
+            st = dict(zip(cols, cur.fetchone()))
+            assert int(st["captured_plans"]) == int(st0["captured_plans"]) + 1, f"{label}: captured_plans delta != 1"
+            assert st.get("selected_engine") == "tenzza" and int(st.get("cpu_fallback_executions", 0)) == 0, st
+            assert _extract_host_scalar_rows(st) == 0, st
+            lp = json.loads(str(st["last_plan_json"]))
+            prof = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+            for k in ("dispatch", "aot_gate_class", "data_feature_trust", "owner_component"):
+                assert ex_info.get(k) and ex_info.get(k) == lp.get(k) == prof.get(k), (
+                    f"{label}: 4-surface mismatch on {k}: ex={ex_info.get(k)!r} lp={lp.get(k)!r} prof={prof.get(k)!r}"
+                )
+                assert str(ex_info[k]) in ea_text, f"{label}: missing {k}={ex_info[k]!r} in EXPLAIN ANALYZE"
+            dkeys = [k for k in ex_info if k.endswith("_dispatch")]
+            for dk in dkeys:
+                assert ex_info[dk] == lp.get(dk) == prof.get(dk) == ex_info["dispatch"], (
+                    f"{label}: 4-surface mismatch on {dk}: ex={ex_info.get(dk)!r} lp={lp.get(dk)!r} prof={prof.get(dk)!r}"
+                )
+                assert dk in ea_text, f"{label}: missing {dk!r} in EXPLAIN ANALYZE"
+            return rows, ex_info, lp, prof
+
+        # 1. Core A1 HardDomainBound query across ALL 4 surfaces + HASH_GROUP_BY child
+        rows_a1, ex_a1, lp_a1, prof_a1 = _assert_4surfaces(sql_a1, "law4_a1")
+        _assert_rows_equal(sorted(rows_a1), exp_a1, "law4_a1_hard_domain")
+        for tok in ("agg.a1_smem_direct",):
+            assert tok in str(ex_a1.get("physical_strategies", "")) and ex_a1.get("stages") and ex_a1.get("distribution_policy"), ex_a1
+        agg_node = _find_plan_op(lp_a1, "HASH_GROUP_BY")
+        assert agg_node is not None, lp_a1
+        for obj in (lp_a1, agg_node, prof_a1):
+            assert obj.get("agg_dispatch") and obj.get("dispatch") == obj.get("agg_dispatch"), obj
+            assert obj.get("aot_gate_class") == "DataFeatureDependent" and obj.get("data_feature_trust") == "HardDomainBound", obj
+            assert obj.get("owner_component") == "[OWNER:OPTIMIZER_ROUTE]", obj
+        assert isinstance(prof_a1.get("aqe_triggers"), list), prof_a1
+
+        # 2. Fast-stage pipelines (TopN-over-Agg & Filtered Scan TinyAlu): exact 4-surface agreement
+        rows_topn, _, _, _ = _assert_4surfaces(sql_topn, "law4_fast_topn_agg")
+        _assert_rows_equal(rows_topn, exp_topn, "law4_fast_topn_agg")
+        con.execute("SET tenzza_disable_rule = ''")
+        rows_scan, _, _, _ = _assert_4surfaces(sql_scan, "law4_fast_scan_alu")
+        assert len(rows_scan) == 16 and all(x == (rid * 3 + 7) * 2 + 5 for rid, x in rows_scan), rows_scan[:4]
+
+        # 3. P1-1 live check + 4-surface agreement on 16-row dim_t JOIN 100K law4_t in BOTH DS=0 and DS=1
+        _assert_rows_equal(sorted(con.execute(sql_join).fetchall()), exp_join, "law4_dim16_join_100k_cold")
+        for ds_flag in (False, True):
+            con.execute(f"SET tenzza_disable_specializations = {'true' if ds_flag else 'false'}")
+            rows_j, _, lp_j, prof_j = _assert_4surfaces(sql_join, f"law4_join_ds{int(ds_flag)}")
+            _assert_rows_equal(sorted(rows_j), exp_join, f"law4_dim16_join_100k_ds{int(ds_flag)}")
+            assert prof_j.get("agg_dispatch") == lp_j.get("agg_dispatch"), (prof_j, lp_j)
+            for tr in prof_j.get("aqe_triggers", []):
+                assert int(tr.get("actual_rows", 0)) != 88889, f"Phantom static-estimate AQE trigger: {tr}"
+                assert tr.get("trigger_kind") != "join_side_swap", f"Bogus join_side_swap on 16-row dim_t: {tr}"
+                assert tr.get("from_strategy") != tr.get("to_strategy"), f"Self-transition AQE trigger: {tr}"
+
+        # 4. DS=1 partitioned/chunked MAD must emit [OWNER:AQE_RUNTIME] trigger with 0 self-transitions
+        _assert_rows_equal(con.execute(sql_mad).fetchall(), exp_mad, "law4_ds1_aqe_mad")
+        st_mad = tenzza.status(con)
+        assert int(st_mad.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_mad) == 0, st_mad
+        prof_mad = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        triggers = prof_mad.get("aqe_triggers", [])
+        assert len(triggers) >= 1, f"Expected [OWNER:AQE_RUNTIME] trigger under DS=1: {prof_mad}"
+        for tr in triggers:
+            assert "[OWNER:AQE_RUNTIME]" in str(tr.get("reason", "")), tr
+            assert tr.get("from_strategy") != tr.get("to_strategy"), f"Self-transition AQE trigger: {tr}"
+    finally:
+        con.close()
+
+
+def test_law3_conservative_aot_runtime_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Law 3: low-NDV UnverifiedEstimate refuses Class-B (A1/A2) while Class-A & HardDomainBound activate."""
+    device = _GPU_DEVICE
+    assert device is not None
+    monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    setup_sql = (
+        "CREATE TEMP TABLE law3_t AS SELECT i::INTEGER AS id, (i % 16)::TINYINT AS tiny_k, "
+        "((i % 16) * 100000)::INTEGER AS low_i32_k, (i * 3 + 7)::BIGINT AS val FROM range(100000) t(i)"
+    )
+    sql_unv_leaf = "SELECT low_i32_k, SUM(val)::BIGINT AS sv FROM law3_t GROUP BY low_i32_k"
+    sql_unv_flt = "SELECT low_i32_k, SUM(val)::BIGINT AS sv FROM law3_t WHERE (val % 11) < 6 GROUP BY low_i32_k"
+    sql_tiny_flt = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law3_t WHERE (val % 11) < 6 GROUP BY tiny_k"
+    sql_alu = "SELECT id, (val * 2 + 5)::BIGINT AS x FROM law3_t WHERE val > 100"
+
+    oracle = duckdb.connect(":memory:", config={"threads": "2"})
+    try:
+        oracle.execute(setup_sql)
+        exp_ul = sorted(oracle.execute(sql_unv_leaf).fetchall())
+        exp_uf = sorted(oracle.execute(sql_unv_flt).fetchall())
+        exp_tf = sorted(oracle.execute(sql_tiny_flt).fetchall())
+        exp_alu = oracle.execute(sql_alu + " ORDER BY id LIMIT 64").fetchall()
+    finally:
+        oracle.close()
+
+    con = tenzza.connect(":memory:", mode="gpu", device=device, require_native=True, cpu_threads=2)
+    try:
+        con.execute(setup_sql)
+        con.execute("SET tenzza_profile = true")
+        con.execute("SET explain_output = 'all'")
+        con.execute("SET tenzza_disable_specializations = false")
+        con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
+
+        def _explain_phys(sql: str) -> str:
+            return "\n".join(str(v) for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql).fetchall() if k == "physical_plan")
+
+        # 1. Low-NDV (16 <= 4096) wide INTEGER on UnverifiedEstimate: Class-B (A1/A2) refused,
+        #    general agg.a4_global_hash selected, AND Class-A ShapeOrEncodingOnly (AggTinyAlu) activates.
+        p_ul = _explain_phys(sql_unv_leaf)
+        assert "agg.a1_smem_direct" not in p_ul and "agg.a2_smem_spill" not in p_ul, p_ul
+        assert "agg.a4_global_hash" in p_ul and "AOT:AggTinyAlu" in p_ul, p_ul
+        _assert_rows_equal(sorted(con.execute(sql_unv_leaf).fetchall()), exp_ul, "law3_low_ndv_unv_leaf")
+        prof_ul = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_ul = tenzza.status(con)
+        assert prof_ul.get("data_feature_trust") == "UnverifiedEstimate" and prof_ul.get("aot_gate_class") == "ShapeOrEncodingOnly", prof_ul
+        assert int(st_ul.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_ul) == 0, st_ul
+
+        # 2. Low-NDV (16 <= 4096) post-filter INTEGER also refuses Class-B (A1/A2) and runs agg.a4_global_hash.
+        p_uf = _explain_phys(sql_unv_flt)
+        assert "agg.a1_smem_direct" not in p_uf and "agg.a2_smem_spill" not in p_uf and "agg.a4_global_hash" in p_uf, p_uf
+        _assert_rows_equal(sorted(con.execute(sql_unv_flt).fetchall()), exp_uf, "law3_low_ndv_unv_filter")
+        prof_uf = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_uf = tenzza.status(con)
+        assert prof_uf.get("data_feature_trust") == "UnverifiedEstimate" and prof_uf.get("aot_gate_class") != "DataFeatureDependent", prof_uf
+        assert int(st_uf.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_uf) == 0, st_uf
+
+        # 3. Same post-filter on HardDomainBound (TINYINT) activates Class-B A1 SMEM; TinyAlu runs cleanly.
+        p_tf = _explain_phys(sql_tiny_flt)
+        assert "agg.a1_smem_direct" in p_tf, p_tf
+        _assert_rows_equal(sorted(con.execute(sql_tiny_flt).fetchall()), exp_tf, "law3_hard_domain_tinyint")
+        prof_tf = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_tf = tenzza.status(con)
+        assert prof_tf.get("data_feature_trust") == "HardDomainBound" and prof_tf.get("aot_gate_class") == "DataFeatureDependent", prof_tf
+        assert int(st_tf.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_tf) == 0, st_tf
+
+        con.execute("SET tenzza_disable_rule = ''")
+        _assert_rows_equal(sorted(con.execute(sql_alu).fetchall())[:64], exp_alu, "law3_shape_tiny_alu")
+        st_alu = tenzza.status(con)
+        assert st_alu.get("physical_variant") == "expr.tiny_alu", st_alu
+        assert int(st_alu.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_alu) == 0, st_alu
+    finally:
+        con.close()

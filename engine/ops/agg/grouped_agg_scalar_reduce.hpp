@@ -367,8 +367,9 @@ __global__ void ExtFinalizeFoldKernel(ExtFoldOutputs outputs, const ExtFoldState
                 break;
             case TENZZA_AGG_OP_AVG:
             case TENZZA_AGG_OP_AVG_CHECKED_I128:
-                static_cast<double *>(dst.data)[g] = s.count ? SignedI128ToDouble({s.lo, hi}) /
-                                                                  static_cast<double>(s.count) : 0.0;
+                static_cast<double *>(dst.data)[g] =
+                    s.count ? DivI128ByU64ToDoubleExact({s.lo, hi}, static_cast<uint64_t>(s.count))
+                            : 0.0;
                 break;
             default: {
                 const uint64_t bits = (dst.op == TENZZA_AGG_OP_BIT_AND || dst.op == TENZZA_AGG_OP_BOOL_AND)

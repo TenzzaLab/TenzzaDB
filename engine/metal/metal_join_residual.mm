@@ -283,6 +283,8 @@ struct JrCfg {
     uint32_t hasInMask;
     uint32_t numBoolOps;
     uint32_t outBoolReg;
+    uint32_t useBloom;
+    uint32_t pad0;
     uint64_t capPairs;
     JrColDesc buildKey;
     JrColDesc probeKey;
@@ -302,7 +304,7 @@ struct JrIndCfg {
 static_assert(sizeof(JrColDesc) == 32u);
 static_assert(sizeof(JrPred) == 56u);
 static_assert(sizeof(JrBoolOp) == 16u);
-static_assert(sizeof(JrCfg) == 776u);
+static_assert(sizeof(JrCfg) == 784u);
 static_assert(sizeof(JrIndCfg) == 24u);
 
 inline int jrCmpClass(int32_t dt) {
@@ -740,12 +742,21 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
 
     const uint64_t htCap = std::clamp<uint64_t>(std::bit_ceil(uint64_t(builds) * 2ull), 1024ull, 1ull << 24);
     cfg.htMask = uint32_t(htCap - 1ull);
+    const bool useBloom = (builds <= 4194304u && probes >= 65536u);
+    const bool useInlineKey = (!isLeft && !isRight && !isSemi && !isAnti && !isSingle &&
+                               !maskOut && builds <= 4194304u && probes >= 65536u);
+    cfg.useBloom = (useBloom ? 1u : 0u) | (useInlineKey ? 2u : 0u);
+    constexpr size_t kBloomBytes = 2u * 1024u * 1024u; // 16M-bit single-word blocked 2-hash L2 Bloom
 
-    DevBuf htHead, htNext, statsBuf, inMaskCopy;
+    DevBuf htHead, htNext, bloomBuf, htKeyBuf, statsBuf, inMaskCopy;
     if (!htHead.alloc(size_t(htCap) * 4u) || !htNext.alloc(size_t(builds) * 4u) ||
+        (useBloom && !bloomBuf.alloc(kBloomBytes)) ||
+        (useInlineKey && !htKeyBuf.alloc(size_t(builds) * 8u)) ||
         !statsBuf.alloc(16u)) {
         return TENZZA_JOIN_ERR_DEVICE_ALLOC;
     }
+    void *bloomPtr = useBloom ? bloomBuf.ptr : htHead.ptr;
+    void *htKeyPtr = useInlineKey ? htKeyBuf.ptr : htHead.ptr;
 
     const uint64_t *inMaskPtr = filtered ? out->d_mark_valid_bits_out : nullptr;
     const uint32_t maskWords = uint32_t((uint64_t(probes) + 63ull) / 64ull);
@@ -764,15 +775,16 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
                 }
             }
             if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+                (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
                 !m8::fillZero(statsBuf.ptr, 16u)) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
-            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr}, &cfg, sizeof(cfg))) {
+            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
             const size_t maskGrid = size_t(maskWords) * 64u;
             if (!m8::dispatch("jr_probe_semi_anti_mask", maskGrid,
-                              {htHead.ptr, htNext.ptr, filtered ? inMaskCopy.ptr : nullptr,
+                              {htHead.ptr, htNext.ptr, bloomPtr, filtered ? inMaskCopy.ptr : nullptr,
                                out->d_mark_valid_bits_out, statsBuf.ptr},
                               &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
@@ -802,15 +814,16 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
         {
             m8::BatchScope batch;
             if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+                (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
                 !m8::fillZero(statsBuf.ptr, 16u)) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
-            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr}, &cfg, sizeof(cfg))) {
+            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
             const size_t simdProbes = ((size_t(probes) + 31u) / 32u) * 32u;
             if (!m8::dispatch("jr_probe_semi_anti_single_ids", simdProbes,
-                              {htHead.ptr, htNext.ptr, inMaskPtr, keepFlag.ptr, firstBuild.ptr, statsBuf.ptr},
+                              {htHead.ptr, htNext.ptr, bloomPtr, inMaskPtr, keepFlag.ptr, firstBuild.ptr, statsBuf.ptr},
                               &cfg, sizeof(cfg))) {
                 return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
             }
@@ -851,7 +864,50 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
         return TENZZA_JOIN_OK;
     }
 
-    // INNER / LEFT / RIGHT / FULL
+    // INNER: 1-pass L2-Bloom + SIMD-coalesced direct atomic-append (0 counts/offs scratch, 0 prefix sum!)
+    if (!isLeft && !isRight && emitCap <= 0xFFFFFFFFull && builds <= (1u << 26)) {
+        DevBuf outCount64;
+        if (!outCount64.alloc(8u)) return TENZZA_JOIN_ERR_DEVICE_ALLOC;
+        cfg.capPairs = emitCap;
+        void *dstP = outPtrsReady ? static_cast<void *>(out->d_probe_row_ids_out) : statsBuf.ptr;
+        void *dstB = outPtrsReady ? static_cast<void *>(out->d_build_row_ids_out) : statsBuf.ptr;
+        {
+            m8::BatchScope batch;
+            if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+                (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
+                !m8::fillZero(statsBuf.ptr, 16u) ||
+                !m8::fillZero(outCount64.ptr, 8u)) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+            if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+            const size_t simdProbes = ((size_t(probes) + 31u) / 32u) * 32u;
+            if (!m8::dispatch("jr_probe_inner_append", simdProbes,
+                              {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr, inMaskPtr,
+                               outCount64.ptr, dstP, dstB, statsBuf.ptr},
+                              &cfg, sizeof(cfg))) {
+                return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+            }
+        }
+        if (m8::hasPendingWork() && !m8::flush()) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        const uint64_t total = static_cast<const uint64_t *>(outCount64.ptr)[0];
+        const auto *st = static_cast<const uint32_t *>(statsBuf.ptr);
+        out->executed_variant = execVariant;
+        out->max_chain_len_observed = st[1];
+        out->bloom_pruned_rows = 0ull;
+        out->out_match_count = total;
+        if (!total) return TENZZA_JOIN_OK;
+        if (total > out->capacity_pairs || (plan->max_output_pairs && total > plan->max_output_pairs)) {
+            return TENZZA_JOIN_ERR_BUFFER_TOO_SMALL;
+        }
+        if (!outPtrsReady) return TENZZA_JOIN_ERR_INVALID_ARG;
+        m8::markValidRowIds(out->d_probe_row_ids_out, total, probes);
+        m8::markValidRowIds(out->d_build_row_ids_out, total, builds);
+        return TENZZA_JOIN_OK;
+    }
+
+    // LEFT / RIGHT / FULL
     const uint64_t countN = uint64_t(probes) + (isRight ? uint64_t(builds) : 0ull);
     DevBuf buildMatched, countsBuf, offsBuf, indProbe, indRight;
     if ((isRight && !buildMatched.alloc(size_t(builds) * 4u)) ||
@@ -864,17 +920,18 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
     {
         m8::BatchScope batch;
         if (!m8::fillByte(htHead.ptr, 0xFFu, size_t(htCap) * 4u) ||
+            (useBloom && !m8::fillZero(bloomBuf.ptr, kBloomBytes)) ||
             !m8::fillZero(statsBuf.ptr, 16u) ||
             !m8::fillZero(countsBuf.ptr, size_t(countN + 1ull) * 8u) ||
             (isRight && !m8::fillZero(buildMatched.ptr, size_t(builds) * 4u))) {
             return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         }
-        if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr}, &cfg, sizeof(cfg))) {
+        if (!m8::dispatch("jr_hash_build", builds, {htHead.ptr, htNext.ptr, bloomPtr, htKeyPtr}, &cfg, sizeof(cfg))) {
             return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         }
         const size_t simdProbes = ((size_t(probes) + 31u) / 32u) * 32u;
         if (!m8::dispatch("jr_probe_pairs_count", simdProbes,
-                          {htHead.ptr, htNext.ptr, inMaskPtr, buildMatched.ptr, countsBuf.ptr, statsBuf.ptr},
+                          {htHead.ptr, htNext.ptr, bloomPtr, inMaskPtr, buildMatched.ptr, countsBuf.ptr, statsBuf.ptr},
                           &cfg, sizeof(cfg))) {
             return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
         }
@@ -933,6 +990,160 @@ int32_t tryFusedGpuResidualJoin(const TenzzaTableDesc *build,
     return TENZZA_JOIN_OK;
 }
 } // namespace
+
+int32_t tryFastEquiPlusNonEquiResidualJoin(const TenzzaTableDesc *build,
+                                           const TenzzaTableDesc *probe,
+                                           const TenzzaJoinPlanDesc *plan,
+                                           TenzzaJoinResultDesc *out,
+                                           int32_t dev) try {
+    if (dev != 0 || !build || !probe || !plan || !out || !build->cols || !probe->cols) return 1;
+    if (build->row_count == 0ull || probe->row_count == 0ull ||
+        build->row_count > uint64_t(INT32_MAX) || probe->row_count > uint64_t(INT32_MAX)) {
+        return 1;
+    }
+    if ((plan->plan_flags & ~7u) != 0u || plan->bloom_pushdown_or_null != nullptr) return 1;
+    const uint32_t kind = uint32_t(plan->join_kind);
+    if (kind > 7u || kind == TENZZA_JOIN_MARK) return 1;
+    const bool isSemi = (kind == TENZZA_JOIN_SEMI);
+    const bool isAnti = (kind == TENZZA_JOIN_ANTI);
+    if ((plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_BUILD_DEDUP) && !isSemi && !isAnti) return 1;
+    const bool maskOut = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT) != 0u;
+    const bool filtered = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK) != 0u;
+    if ((maskOut && !(isSemi || isAnti)) || (maskOut && !out->d_mark_valid_bits_out) ||
+        (filtered && !out->d_mark_valid_bits_out)) {
+        return 1;
+    }
+    if (plan->num_keys < 2u || plan->num_keys > 5u || !plan->keys) return 1;
+    if (build->num_cols > 128u || probe->num_cols > 128u ||
+        build->num_cols + probe->num_cols > 128u) {
+        return 1;
+    }
+    if (plan->variant_hint == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE ||
+        plan->variant_hint == TENZZA_JOIN_VARIANT_J5_RANGE_NLJ) {
+        return 1;
+    }
+
+    uint32_t eqIdx = UINT32_MAX;
+    uint32_t nonEqIdx[4]{};
+    uint32_t numNonEq = 0u;
+    for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+        const auto &ks = plan->keys[k];
+        if (ks.collation_is_non_binary || ks.has_expr_key ||
+            ks.build_expr_or_null || ks.probe_expr_or_null) {
+            return 1;
+        }
+        if (ks.is_not_distinct_from || (plan->is_not_distinct_from_mask & (1u << k)) != 0u) {
+            return 1;
+        }
+        if (ks.build_col_idx >= build->num_cols || ks.probe_col_idx >= probe->num_cols) return 1;
+        const int32_t bDt = build->cols[ks.build_col_idx].dtype;
+        const int32_t pDt = probe->cols[ks.probe_col_idx].dtype;
+        if (bDt != pDt) return 1;
+        if (ks.cmp_op == TENZZA_JOIN_CMP_EQ) {
+            if (eqIdx != UINT32_MAX || !isJrKeyDtype(bDt)) return 1;
+            eqIdx = k;
+        } else if (ks.cmp_op >= TENZZA_JOIN_CMP_LT && ks.cmp_op <= TENZZA_JOIN_CMP_NEQ) {
+            if (numNonEq >= 4u || jrCmpClass(bDt) < 0) return 1;
+            nonEqIdx[numNonEq++] = k;
+        } else {
+            return 1;
+        }
+    }
+    if (eqIdx == UINT32_MAX || numNonEq == 0u) return 1;
+
+    const uint32_t totalCols = build->num_cols + probe->num_cols;
+    std::vector<ResolvedCol> allCols(totalCols);
+    bool colInit[128]{};
+    for (uint32_t i = 0u; i < numNonEq; ++i) {
+        const auto &ks = plan->keys[nonEqIdx[i]];
+        const uint32_t bc = ks.build_col_idx;
+        const uint32_t pcIdx = build->num_cols + ks.probe_col_idx;
+        if (!colInit[bc]) {
+            if (!allCols[bc].init(build->cols[bc])) return 1;
+            colInit[bc] = true;
+        }
+        if (!colInit[pcIdx]) {
+            if (!allCols[pcIdx].init(probe->cols[ks.probe_col_idx])) return 1;
+            colInit[pcIdx] = true;
+        }
+    }
+
+    TenzzaExprProgramDesc prog{};
+    prog.output_dtype = TENZZA_DTYPE_BOOL;
+    prog.num_inputs = uint8_t(totalCols);
+    uint16_t pc = 0u;
+    uint8_t nextReg = 0u;
+    uint8_t accReg = 0u;
+    for (uint32_t i = 0u; i < numNonEq; ++i) {
+        const auto &ks = plan->keys[nonEqIdx[i]];
+        uint8_t cmpOp = 0u;
+        switch (ks.cmp_op) {
+            case TENZZA_JOIN_CMP_LT:  cmpOp = TENZZA_EOP_LESS_THAN; break;
+            case TENZZA_JOIN_CMP_LE:  cmpOp = TENZZA_EOP_LESS_THAN_OR_EQUAL; break;
+            case TENZZA_JOIN_CMP_GT:  cmpOp = TENZZA_EOP_GREATER_THAN; break;
+            case TENZZA_JOIN_CMP_GE:  cmpOp = TENZZA_EOP_GREATER_THAN_OR_EQUAL; break;
+            case TENZZA_JOIN_CMP_NEQ: cmpOp = TENZZA_EOP_NOT_EQUAL; break;
+            default: return 1;
+        }
+        const uint8_t pReg = nextReg++;
+        auto &insP = prog.instructions[pc++];
+        insP.opcode = TENZZA_EOP_COLUMN;
+        insP.dst_reg = pReg;
+        insP.src0_reg = uint8_t(build->num_cols + ks.probe_col_idx);
+        insP.result_type = uint8_t(probe->cols[ks.probe_col_idx].dtype);
+
+        const uint8_t bReg = nextReg++;
+        auto &insB = prog.instructions[pc++];
+        insB.opcode = TENZZA_EOP_COLUMN;
+        insB.dst_reg = bReg;
+        insB.src0_reg = uint8_t(ks.build_col_idx);
+        insB.result_type = uint8_t(build->cols[ks.build_col_idx].dtype);
+
+        const uint8_t cmpReg = nextReg++;
+        auto &insC = prog.instructions[pc++];
+        insC.opcode = cmpOp;
+        insC.dst_reg = cmpReg;
+        insC.src0_reg = pReg; // PROBE <cmp_op> BUILD
+        insC.src1_reg = bReg;
+        insC.result_type = TENZZA_DTYPE_BOOL;
+
+        if (i == 0u) {
+            accReg = cmpReg;
+        } else {
+            const uint8_t andReg = nextReg++;
+            auto &insA = prog.instructions[pc++];
+            insA.opcode = TENZZA_EOP_AND;
+            insA.dst_reg = andReg;
+            insA.src0_reg = accReg;
+            insA.src1_reg = cmpReg;
+            insA.result_type = TENZZA_DTYPE_BOOL;
+            accReg = andReg;
+        }
+    }
+    prog.num_instructions = pc;
+    prog.output_reg = accReg;
+    prog.max_live_regs = nextReg;
+
+    TenzzaJoinKeySpec eqKey = plan->keys[eqIdx];
+    TenzzaJoinPlanDesc subPlan = *plan;
+    subPlan.num_keys = 1u;
+    subPlan.keys = &eqKey;
+    subPlan.is_not_distinct_from_mask = 0u;
+    subPlan.residual_expr_or_null = &prog;
+
+    const int32_t execVariant =
+        (plan->variant_hint != TENZZA_JOIN_VARIANT_AUTO)
+            ? plan->variant_hint
+            : ((isSemi || isAnti) ? TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM
+                                  : (build->row_count <= 4096ull
+                                         ? TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST
+                                         : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE));
+    const int32_t gpuRc =
+        tryFusedGpuResidualJoin(build, probe, &subPlan, prog, allCols, out, execVariant);
+    return (gpuRc <= 0) ? gpuRc : 1;
+} catch (...) {
+    return 1;
+}
 
 int32_t evalJoinWithResidual(const TenzzaTableDesc *build, const TenzzaTableDesc *probe,
                              const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc *out, int32_t dev) try {

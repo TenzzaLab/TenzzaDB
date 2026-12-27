@@ -326,7 +326,7 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
                     if (ticks < 0 || ticks >= tenzza::runtime::semantics::kMicrosPerDay) atomicOr(flags + 1u, 1u);
                     static_cast<uint64_t *>(dst)[g] = tenzza::runtime::temporal::EncodeTimeTzUtc(ticks);
                 } else if (ad.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
-                    static_cast<double *>(dst)[g] = n ? SignedI128ToDouble(total) / static_cast<double>(n) : 0.0;
+                    static_cast<double *>(dst)[g] = n ? DivI128ByU64ToDoubleExact(total, n) : 0.0;
                 } else {
                     if (n && ad.agg_op == TENZZA_AGG_OP_AVG_INTERVAL &&
                         !tenzza::runtime::temporal::AverageInterval(interval, n, total)) atomicOr(flags + 1u, 1u);

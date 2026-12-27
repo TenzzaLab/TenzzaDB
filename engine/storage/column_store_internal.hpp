@@ -506,7 +506,7 @@ struct GpuStoreManager {
             const uint64_t mb = std::strtoull(env_mb, nullptr, 10);
             if (mb > 0ULL) {
                 const uint64_t total_b_lim = mb << 20u;
-                const uint64_t share = (total_b_lim * 90ULL) / 100ULL;
+                const uint64_t share = (total_b_lim * 76ULL) / 100ULL;
                 budget_bytes = static_cast<size_t>(
                     std::min<uint64_t>(total_b_lim, std::max<uint64_t>(16ULL << 20, share)));
                 return budget_bytes;
@@ -718,13 +718,17 @@ struct GpuStoreManager {
         return true;
     }
 
-    // Evicts entries until used_bytes + need <= Budget() (or nothing evictable remains).
+    // Only replaceable base columns may borrow unused execution capacity.
+    // Pins and optional materializations retain the original store share.
+    size_t BaseAdmissionLimit(size_t incoming_bytes);
+
     // Caller MUST hold mu and MUST destroy `garbage` strictly AFTER unlocking mu.
     void EvictForLocked(size_t need, std::vector<std::shared_ptr<void>> &garbage,
-                        const void *protect = nullptr) {
-        const size_t limit = Budget();
+                        size_t admission_limit) {
+        const size_t share = Budget();
+        const size_t limit = arbitrator_budget_override ? share : std::max(share, admission_limit);
         while (need > limit || used_bytes > limit - need) {
-            if (!EvictOneOldestLocked(garbage, protect)) break;
+            if (!EvictOneOldestLocked(garbage)) break;
         }
     }
 
@@ -840,6 +844,7 @@ struct GpuStoreManager {
 
     void Insert(const TenzzaColKey &key, std::shared_ptr<GpuColEntry> entry,
                 uint64_t compressed_segs_delta = 0) {
+        const size_t limit = BaseAdmissionLimit(entry->vram_bytes);
         std::vector<std::shared_ptr<void>> garbage;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
@@ -854,7 +859,7 @@ struct GpuStoreManager {
                 garbage.push_back(std::move(it->second));
                 cols.erase(it);
             }
-            EvictForLocked(entry->vram_bytes, garbage);
+            EvictForLocked(entry->vram_bytes, garbage, limit);
             if (preserve_pin && PinnedBytesLocked() + entry->vram_bytes <= PinBudgetLocked()) {
                 entry->pinned = true;
             }
@@ -879,6 +884,7 @@ struct GpuStoreManager {
 
     void InsertSparseRg(const SparseRgKey &key, std::shared_ptr<GpuSparseRgSlice> slice,
                         uint64_t compressed_segs_delta = 0) {
+        const size_t limit = BaseAdmissionLimit(slice->vram_bytes);
         std::vector<std::shared_ptr<void>> garbage;
         {
             tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
@@ -893,7 +899,7 @@ struct GpuStoreManager {
                 garbage.push_back(std::move(it->second));
                 sparse_rgs.erase(it);
             }
-            EvictForLocked(slice->vram_bytes, garbage);
+            EvictForLocked(slice->vram_bytes, garbage, limit);
             if (preserve_pin && PinnedBytesLocked() + slice->vram_bytes <= PinBudgetLocked()) {
                 slice->pinned = true;
             }

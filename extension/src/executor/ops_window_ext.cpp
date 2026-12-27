@@ -22,6 +22,8 @@
 #include "executor/ops_pruner_helpers.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include <cstring>
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -42,19 +44,31 @@ using namespace ops_detail;
 using namespace window_sort_setop_detail;
 using namespace gpu_micro;
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
+
+// Carry DuckDB's bound binary64 scale on the local value view. The kernel
+// divides the integer sum by (count * scale) before rounding to binary64.
+void BindWindowAverageScale(const DeviceTable &work, const TenzzaWindowSpec &spec,
+                            std::vector<TenzzaColumnView> &views) {
+    if (spec.func_kind != TENZZA_WIN_AVG) return;
+    const auto &type = work.columns.at(spec.value_col_idx).logical_type;
+    if (type.id() != LogicalTypeId::DECIMAL) return;
+    const double scale = Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[DecimalType::GetScale(type)]);
+    std::memcpy(&views.at(spec.value_col_idx)._reserved_m2, &scale, sizeof(scale));
+}
+
 namespace {
 
 inline bool IsNullConst(const unique_ptr<Expression> &e) {
     return e && e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && e->Cast<BoundConstantExpression>().value.IsNull();
 }
-bool TryConstI64(const Expression &expr, int64_t &out) {
+bool ExtractConstI64(const Expression &expr, int64_t &out) {
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
     const auto &c = expr.Cast<BoundConstantExpression>(); const LogicalTypeId id = c.return_type.id();
     if (c.value.IsNull() || !c.return_type.IsIntegral() || id == LogicalTypeId::HUGEINT || id == LogicalTypeId::UHUGEINT ||
         (id == LogicalTypeId::UBIGINT && UBigIntValue::Get(c.value) > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))) return false;
     uint64_t hi = 0ULL; return ExtractFixedConstant(c.value, out, hi);
 }
-bool TryWinDefBits(const Expression &expr, const LogicalType &vt, TenzzaDType vdt, int64_t &bits) {
+bool ExtractWinDefBits(const Expression &expr, const LogicalType &vt, TenzzaDType vdt, int64_t &bits) {
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT || vdt == TENZZA_DTYPE_I128 || vdt == TENZZA_DTYPE_VARCHAR) return false;
     const auto &c = expr.Cast<BoundConstantExpression>(); if (c.value.IsNull()) return false;
     uint64_t hi = 0ULL; return ExtractFixedConstant((c.value.type() != vt) ? c.value.DefaultCastAs(vt) : c.value, bits, hi);
@@ -93,6 +107,7 @@ DeviceColumn RunBoundedWin(ExecRuntimeState &st, const DeviceTable &work, const 
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasWindowBounded()) throw NotImplementedException("Native GPU bounded window symbol is unavailable");
     std::vector<TenzzaColumnView> wv; const TenzzaTableDesc wd = WinDescIndexed(work, wv);
+    BindWindowAverageScale(work, spec, wv);
     if (kdt != TENZZA_DTYPE_VARCHAR) {
         DeviceColumn dst = AllocateDeviceColumn(rt, kdt, work.row_count, 0ULL, true, st.device_id); TenzzaColumnView dv = dst.MakeMutableView();
         DispatchWindowBounded(wd, spec, bnds, dv, st.device_id); st.RecordVariant("window.native_gpu", "native_window"); st.RecordKernelLaunch(1ULL);
@@ -111,11 +126,6 @@ DeviceColumn RunBoundedWin(ExecRuntimeState &st, const DeviceTable &work, const 
     throw InternalException("Bounded VARCHAR window evaluation exhausted buffer retry attempts");
 }
 
-void CollectBinds(const Expression &e, std::unordered_set<uint64_t> &ob, std::unordered_set<idx_t> &orr) {
-    if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) { const auto &r = e.Cast<BoundColumnRefExpression>(); if (r.depth == 0) ob.insert(PackBindingKey(r.binding)); return; }
-    if (e.GetExpressionClass() == ExpressionClass::BOUND_REF) { orr.insert(e.Cast<BoundReferenceExpression>().index); return; }
-    ExpressionIterator::EnumerateChildren(e, [&](const Expression &ch) { CollectBinds(ch, ob, orr); });
-}
 void FlattenAnd(const Expression &e, std::vector<const Expression *> &out) {
     if (e.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION && e.Cast<BoundConjunctionExpression>().type == ExpressionType::CONJUNCTION_AND) {
         for (const auto &ch : e.Cast<BoundConjunctionExpression>().children) if (ch) FlattenAnd(*ch, out);
@@ -150,7 +160,7 @@ bool PeelIntConst(const Expression &expr, int64_t &val) {
         const auto &c = e->Cast<BoundCastExpression>(); if (c.try_cast || !c.child || !e->return_type.IsIntegral() || !c.child->return_type.IsIntegral()) return false;
         e = c.child.get();
     }
-    return e && e->return_type.IsIntegral() && TryConstI64(*e, val);
+    return e && e->return_type.IsIntegral() && ExtractConstI64(*e, val);
 }
 bool MatchQualifyCmp(const BoundComparisonExpression &cmp, const std::vector<const ExecNode *> &projs, const ExecNode &wn, idx_t &wi, ExpressionType &nc, int64_t &kv) {
     if (!cmp.left || !cmp.right) return false;
@@ -208,8 +218,7 @@ bool SameWinKeys(const BoundWindowExpression &a, const BoundWindowExpression &b)
         if (WinOrdFlags(a.orders[i]) != WinOrdFlags(b.orders[i]) || !SameWinInput(*a.orders[i].expression, *b.orders[i].expression)) return false;
     return true;
 }
-void AppendWinOut(ExecRuntimeState &st, DeviceTable &out, DeviceColumn dst, const LogicalType &rt, uint8_t scale) {
-    if (scale > 0u) dst = ScaleDecimalF64OnGpu(st, dst, scale);
+void AppendWinOut(ExecRuntimeState &st, DeviceTable &out, DeviceColumn dst, const LogicalType &rt) {
     TenzzaDType edt = dst.dtype;
     if (!TryMapLogicalTypeToBridgeDType(rt, edt)) throw NotImplementedException("Unsupported GPU window result type: " + rt.ToString());
     if (dst.dtype != edt) { dst = CastColumnOnGpu(st, dst, rt); if (dst.dtype != edt) throw InternalException("GPU window output has incompatible storage for " + rt.ToString()); }
@@ -222,7 +231,7 @@ inline bool WinUsesVal(int32_t fn) {
 
 struct WindowBatch {
     DeviceTable work; std::vector<TenzzaWindowSpec> specs; std::vector<TenzzaWindowBoundedFrameSpec> bounds;
-    std::vector<DeviceColumn> outputs; std::vector<const BoundWindowExpression *> exprs; std::vector<uint8_t> scales;
+    std::vector<DeviceColumn> outputs; std::vector<const BoundWindowExpression *> exprs;
     uint64_t val_bytes = 0ULL; bool use_frames = false;
     size_t SharedIdx(const Expression &expr, const TenzzaDType *dt = nullptr) const {
         for (size_t i = 0u; i < specs.size(); ++i) {
@@ -252,27 +261,33 @@ struct WindowBatch {
         for (uint32_t i = 0u; i < src.num_order_keys; ++i) { spec.order_col_idxs[i] = src.order_col_idxs[i]; spec.order_flags[i] = src.order_flags[i]; }
         for (uint32_t i = 0u; i < src.num_partition_keys + src.num_order_keys; ++i) target.columns.push_back(ShareColumn(work.columns[i]));
     }
-    void Append(DeviceTable &src, TenzzaWindowSpec sp, bool nv, DeviceColumn out, const BoundWindowExpression &e, uint8_t sc, const TenzzaWindowBoundedFrameSpec &fr, bool ext) {
+    void Append(DeviceTable &src, TenzzaWindowSpec sp, bool nv, DeviceColumn out, const BoundWindowExpression &e, const TenzzaWindowBoundedFrameSpec &fr, bool ext) {
         if (specs.empty()) { work = std::move(src); if (nv) val_bytes = DTypeElementBytes(work.columns[sp.value_col_idx].dtype); }
         else if (nv) {
             auto &v = src.columns[sp.value_col_idx]; const size_t idx = SharedIdx(*e.children[0], &v.dtype);
             if (idx == work.columns.size()) { val_bytes += DTypeElementBytes(v.dtype); work.columns.push_back(std::move(v)); }
             sp.value_col_idx = static_cast<uint32_t>(idx);
         }
-        specs.push_back(sp); bounds.push_back(fr); use_frames = use_frames || ext; outputs.push_back(std::move(out)); exprs.push_back(&e); scales.push_back(sc);
+        specs.push_back(sp); bounds.push_back(fr); use_frames = use_frames || ext; outputs.push_back(std::move(out)); exprs.push_back(&e);
     }
     void Flush(ExecRuntimeState &st, DeviceTable &out) {
         if (specs.empty()) return;
+        if (!use_frames && GetNativeAnalyticalApi().window_eval_frames != nullptr) {
+            for (const auto &c : work.columns) {
+                if (c.IsGpuColumnStoreRef()) { use_frames = true; break; }
+            }
+        }
         PrepWinWork(work, st.device_id, !use_frames);
         std::vector<TenzzaColumnView> ins, dest; dest.reserve(outputs.size());
         const auto desc = use_frames ? WinDescIndexed(work, ins) : work.BuildTableDesc(ins);
+        for (const auto &spec : specs) BindWindowAverageScale(work, spec, ins);
         for (auto &c : outputs) dest.push_back(c.MakeMutableView());
         if (use_frames) ThrowOnWindowStatus(GetNativeAnalyticalApi().window_eval_frames(&desc, specs.data(), bounds.data(), static_cast<uint32_t>(specs.size()), dest.data(), st.device_id));
         else if (specs.size() == 1u) DispatchWindow(desc, specs[0], dest[0], st.device_id);
         else ThrowOnWindowStatus(GetNativeAnalyticalApi().window_eval_batch(&desc, specs.data(), static_cast<uint32_t>(specs.size()), dest.data(), st.device_id));
         st.RecordVariant("window.native_gpu", "native_window"); st.RecordKernelLaunch(1ULL);
-        for (size_t i = 0u; i < outputs.size(); ++i) { outputs[i].row_count = dest[i].row_count; outputs[i].has_nulls = dest[i].has_nulls != 0; AppendWinOut(st, out, std::move(outputs[i]), exprs[i]->return_type, scales[i]); }
-        work = DeviceTable(); specs.clear(); bounds.clear(); outputs.clear(); exprs.clear(); scales.clear(); val_bytes = 0ULL; use_frames = false;
+        for (size_t i = 0u; i < outputs.size(); ++i) { outputs[i].row_count = dest[i].row_count; outputs[i].has_nulls = dest[i].has_nulls != 0; AppendWinOut(st, out, std::move(outputs[i]), exprs[i]->return_type); }
+        work = DeviceTable(); specs.clear(); bounds.clear(); outputs.clear(); exprs.clear(); val_bytes = 0ULL; use_frames = false;
     }
 };
 
@@ -336,7 +351,7 @@ bool PropagateDemand(const ExecNode &fn, const std::vector<const ExecNode *> &pr
         mark(tb, tr, projs[0]->output_bindings, 0u, n0, pn[0]);
         for (size_t p = 0u; p < np; ++p) {
             std::unordered_set<uint64_t> lb; std::unordered_set<idx_t> lr;
-            for (size_t i = 0u; i < projs[p]->expressions.size(); ++i) if (pn[p][i]) CollectBinds(*projs[p]->expressions[i], lb, lr);
+            for (size_t i = 0u; i < projs[p]->expressions.size(); ++i) if (pn[p][i]) CollectBindsQualLocal(*projs[p]->expressions[i], lb, lr);
             if (p + 1u < np) mark(lb, lr, projs[p + 1u]->output_bindings, 0u, projs[p + 1u]->expressions.size(), pn[p + 1u]);
             else { mark(lb, lr, wn.output_bindings, 0u, bc, bn); mark(lb, lr, wn.output_bindings, bc, nw, wn_out); }
         }
@@ -356,13 +371,64 @@ DeviceTable ProjectByFilterMap(DeviceTable &&stage, const ExecNode &fn, int32_t 
     return res;
 }
 
+DeviceTable ExecuteWindowBatch(ExecRuntimeState &, const ExecNode &, DeviceTable &, const std::vector<uint8_t> *, bool);
+
 DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
-                                            const std::vector<uint8_t> *win_needed, bool share_input_cols, int partition_depth = 0) {
-    {
-        DeviceTable part_out;
-        auto run_slice = [&](DeviceTable &slice_in, int next_depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, slice_in, win_needed, false, next_depth); };
-        if (ops_detail::TryExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth)) return part_out;
+                                            const std::vector<uint8_t> *win_needed, bool share_input_cols,
+                                            int partition_depth = 0, const PhysicalNodePlan *plan_opt = nullptr,
+                                            bool force_partitioned = false) {
+    ops_detail::ScopedStoreRefPinGuard win_pin_guard(input, nullptr);
+    DeviceTable part_out;
+    auto run_slice = [&](DeviceTable &si, int depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, si, win_needed, false, depth, plan_opt, false); };
+    auto partition = [&](bool retry) -> bool {
+        return ops_detail::ExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth, retry, plan_opt, force_partitioned);
+    };
+    if (partition(false)) return part_out;
+    if (partition_depth == 0 && node.expressions.size() > 1u && input.row_count >= 4096ULL) {
+        const size_t ne0 = node.expressions.size(); std::vector<std::vector<size_t>> pgroups; bool any_pg = false;
+        for (size_t w = 0u; w < ne0; ++w) {
+            if (win_needed && w < win_needed->size() && !(*win_needed)[w]) continue;
+            if (!node.expressions[w] || node.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) { pgroups.clear(); break; }
+            const auto &we = node.expressions[w]->Cast<BoundWindowExpression>(); any_pg = any_pg || !we.partitions.empty();
+            size_t mg = pgroups.size();
+            for (size_t g = 0u; g < pgroups.size(); ++g) {
+                const auto &rep = node.expressions[pgroups[g][0]]->Cast<BoundWindowExpression>();
+                if (rep.partitions.size() != we.partitions.size()) continue;
+                bool eq = true; for (size_t p = 0u; eq && p < rep.partitions.size(); ++p) eq = rep.partitions[p] && we.partitions[p] && rep.partitions[p]->Equals(*we.partitions[p]);
+                if (eq) { mg = g; break; }
+            }
+            if (mg == pgroups.size()) pgroups.push_back(std::vector<size_t>(1u, w)); else pgroups[mg].push_back(w);
+        }
+        if (any_pg && pgroups.size() >= 2u) {
+            DeviceTable out; out.row_count = input.row_count; out.device_id = state.device_id;
+            const size_t boff = share_input_cols ? input.columns.size() : 0u;
+            if (share_input_cols) { out.bindings = node.output_bindings; out.columns.reserve(boff + ne0); for (const auto &c : input.columns) out.columns.push_back(ShareColumn(c)); }
+            out.columns.resize(boff + ne0);
+            for (size_t g = 0u; g < pgroups.size(); ++g) {
+                std::vector<uint8_t> gn(ne0, 0u); for (size_t idx : pgroups[g]) gn[idx] = 1u;
+                DeviceTable gout = ExecuteWindowExtOnPreparedInput(state, node, input, &gn, false, 0, plan_opt, force_partitioned);
+                for (size_t idx : pgroups[g]) out.columns[boff + idx] = std::move(gout.columns[idx]);
+            }
+            return out;
+        }
     }
+    // Release batch outputs before retrying with the general sort footprint.
+    try { return ExecuteWindowBatch(state, node, input, win_needed, share_input_cols); }
+    catch (const OutOfMemoryException &) {
+        if (partition_depth || !state.forced_variant.empty()) throw;
+        for (size_t w = 0; w < node.expressions.size(); ++w) {
+            if (win_needed && w < win_needed->size() && !(*win_needed)[w]) continue;
+            const auto &e = node.expressions[w];
+            if (!e || e->IsVolatile() || e->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
+                !e->Cast<BoundWindowExpression>().orders.empty()) throw;
+        }
+        if (!partition(true)) throw;
+        return part_out;
+    }
+}
+
+DeviceTable ExecuteWindowBatch(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
+                               const std::vector<uint8_t> *win_needed, bool share_input_cols) {
     DeviceTable out; out.row_count = input.row_count; out.device_id = state.device_id;
     if (share_input_cols) { out.bindings = node.output_bindings; out.columns.reserve(input.columns.size() + node.expressions.size()); for (const auto &c : input.columns) out.columns.push_back(ShareColumn(c)); }
     else out.columns.reserve(node.expressions.size());
@@ -401,7 +467,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
         if (batch.CanAppend(wexpr)) batch.ShareKeys(work, spec); else { batch.Flush(state, out); PopulateWindowKeyColumns(state, input, wexpr, work, spec); }
 
         const bool needs_val = WinUsesVal(fnk);
-        uint8_t dec_scale = 0u; TenzzaDType vdt = TENZZA_DTYPE_I64; LogicalType vlt = LogicalType::BIGINT;
+        TenzzaDType vdt = TENZZA_DTYPE_I64; LogicalType vlt = LogicalType::BIGINT;
         uint64_t init_vcap = 0ULL; DeviceColumn indirect; bool select_src = false;
         auto set_arange = [&]() { spec.has_default_value = 1u; spec.default_i64_or_bits = -1LL; return MakeArangeI32(state, input.row_count); };
         auto emit_null = [&]() { batch.Flush(state, out); state.RecordVariant("window.native_gpu", "native_window"); out.columns.push_back(MakeAllNullColumnOnGpu(wexpr.return_type, input.row_count, state.device_id)); };
@@ -415,8 +481,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
                  fnk == TENZZA_WIN_MAX || fnk == TENZZA_WIN_SUM_I128 || fnk == TENZZA_WIN_SUM_F64 || fnk == TENZZA_WIN_AVG)) { emit_null(); continue; }
             if (vlt.id() == LogicalTypeId::DECIMAL) {
                 const uint8_t ds = DecimalType::GetScale(vlt);
-                if (fnk == TENZZA_WIN_AVG && ds > 0u) dec_scale = ds;
-                else if (fnk == TENZZA_WIN_SUM_F64 && ds > 0u) { vc = CastColumnOnGpu(state, vc, LogicalType::DOUBLE); vlt = LogicalType::DOUBLE; }
+                if (fnk == TENZZA_WIN_SUM_F64 && ds > 0u) { vc = CastColumnOnGpu(state, vc, LogicalType::DOUBLE); vlt = LogicalType::DOUBLE; }
             }
             vdt = vc.dtype;
             if (vdt == TENZZA_DTYPE_VARCHAR) init_vcap = vc.IsFlat() ? std::max<uint64_t>(256ULL, vc.byte_count * 2ULL) : std::max<uint64_t>(256ULL, input.row_count * 16ULL);
@@ -424,14 +489,14 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             else if (fnk == TENZZA_WIN_LAG || fnk == TENZZA_WIN_LEAD) {
                 spec.lag_lead_offset = 1LL;
                 if (IsNullConst(wexpr.offset_expr)) { emit_null(); continue; }
-                const bool dyn = wexpr.offset_expr && !TryConstI64(*wexpr.offset_expr, spec.lag_lead_offset);
+                const bool dyn = wexpr.offset_expr && !ExtractConstI64(*wexpr.offset_expr, spec.lag_lead_offset);
                 const bool ndef = !wexpr.default_expr || IsNullConst(wexpr.default_expr); int64_t bits = 0;
                 if (dyn) {
                     DeviceColumn offs = EvaluateExprOnGpu(state, input, *wexpr.offset_expr, ExprLoweringSite::PROJECTION);
                     if (offs.logical_type != LogicalType::BIGINT) offs = CastColumnOnGpu(state, offs, LogicalType::BIGINT);
                     spec.func_kind = (fnk == TENZZA_WIN_LAG) ? TENZZA_WIN_LAG_ROW_ID : TENZZA_WIN_LEAD_ROW_ID;
                     select_src = true; indirect = std::move(vc); vc = std::move(offs);
-                } else if (vdt != TENZZA_DTYPE_VARCHAR && !vc.IsNativeNested() && (ndef || TryWinDefBits(*wexpr.default_expr, vlt, vdt, bits))) {
+                } else if (vdt != TENZZA_DTYPE_VARCHAR && !vc.IsNativeNested() && (ndef || ExtractWinDefBits(*wexpr.default_expr, vlt, vdt, bits))) {
                     spec.has_default_value = ndef ? 0u : 1u; spec.default_i64_or_bits = bits;
                 } else { select_src = true; indirect = std::move(vc); vc = set_arange(); }
             } else if ((fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX) && (vlt.id() == LogicalTypeId::INTERVAL || vc.IsNativeNested())) {
@@ -447,10 +512,14 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
         if (work.columns.empty()) work.columns.push_back(MakeConstantColumnOnGpu(Value::TINYINT(0), LogicalType::TINYINT, input.row_count, state.device_id));
 
         if (select_src) {
-            batch.Flush(state, out); PrepWinWork(work, state.device_id, true);
+            batch.Flush(state, out);
+            const bool use_bnd_sel = has_bnd && (fk != TENZZA_WIN_FRAME_UNSUPPORTED);
+            PrepWinWork(work, state.device_id, !use_bnd_sel);
             DeviceColumn sr = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, input.row_count, 0ULL, true, state.device_id);
-            std::vector<TenzzaColumnView> wv; const TenzzaTableDesc wd = work.BuildTableDesc(wv); TenzzaColumnView rv = sr.MakeMutableView();
-            if (has_bnd && (fk == TENZZA_WIN_FRAME_ROWS_BOUNDED || spec.func_kind != fnk || fnk == TENZZA_WIN_NTH_ROW_ID || fnk == TENZZA_WIN_FIRST_VALUE || fnk == TENZZA_WIN_LAST_VALUE))
+            std::vector<TenzzaColumnView> wv;
+            const TenzzaTableDesc wd = use_bnd_sel ? WinDescIndexed(work, wv) : work.BuildTableDesc(wv);
+            TenzzaColumnView rv = sr.MakeMutableView();
+            if (use_bnd_sel)
                 DispatchWindowBounded(wd, spec, (fk == TENZZA_WIN_FRAME_ROWS_BOUNDED) ? &bounds : nullptr, rv, state.device_id);
             else DispatchWindow(wd, spec, rv, state.device_id);
             state.RecordVariant("window.native_gpu", "native_window"); state.RecordKernelLaunch(1ULL);
@@ -465,7 +534,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
                 EnsureFlatIfRef(dc, state.device_id); EnsureFlatIfRef(gath, state.device_id);
                 dst = MuxColumnsOnBoolOnGpu(state, EvalConstOrCastOp(state, sr, TENZZA_EOP_NOT_EQUAL, TENZZA_DTYPE_I32, -1LL, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN), gath, dc, gath.logical_type);
             }
-            AppendWinOut(state, out, std::move(dst), wexpr.return_type, 0u); continue;
+            AppendWinOut(state, out, std::move(dst), wexpr.return_type); continue;
         }
 
         const LogicalTypeId rtid = wexpr.return_type.id();
@@ -474,29 +543,30 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             : (fnk == TENZZA_WIN_SUM_F64 || fnk == TENZZA_WIN_AVG) ? ((rtid == LogicalTypeId::TIME || rtid == LogicalTypeId::TIMESTAMP || rtid == LogicalTypeId::TIMESTAMP_TZ) ? TENZZA_DTYPE_I64 : TENZZA_DTYPE_F64)
             : (fnk == TENZZA_WIN_LAG || fnk == TENZZA_WIN_LEAD || fnk == TENZZA_WIN_AVG_TIME_TZ || fnk == TENZZA_WIN_AVG_INTERVAL ||
                fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX || fnk == TENZZA_WIN_FIRST_VALUE || fnk == TENZZA_WIN_LAST_VALUE) ? vdt : TENZZA_DTYPE_I64;
-        const bool needs_ext = fk == TENZZA_WIN_FRAME_ROWS_BOUNDED || has_bounded || fnk == TENZZA_WIN_FIRST_VALUE || fnk == TENZZA_WIN_LAST_VALUE || fnk == TENZZA_WIN_AVG_TIME_TZ || fnk == TENZZA_WIN_AVG_INTERVAL;
+        const bool exact_avg = fnk == TENZZA_WIN_AVG && (vlt.id() == LogicalTypeId::DECIMAL || vlt.IsIntegral());
+        const bool needs_ext = exact_avg || fk == TENZZA_WIN_FRAME_ROWS_BOUNDED || has_bounded || fnk == TENZZA_WIN_FIRST_VALUE || fnk == TENZZA_WIN_LAST_VALUE || fnk == TENZZA_WIN_AVG_TIME_TZ || fnk == TENZZA_WIN_AVG_INTERVAL;
         const bool unord_fp = has_fbatch && spec.num_order_keys == 0u && fk == TENZZA_WIN_FRAME_FULL_PARTITION &&
                               (fnk == TENZZA_WIN_COUNT_STAR || fnk == TENZZA_WIN_COUNT || fnk == TENZZA_WIN_SUM_I128 || fnk == TENZZA_WIN_SUM_F64 || fnk == TENZZA_WIN_AVG || fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX);
         const bool use_bnd = has_bnd && (needs_ext || unord_fp || ((fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX || fnk == TENZZA_WIN_COUNT) && vdt == TENZZA_DTYPE_VARCHAR));
         if (use_bnd && (!has_fbatch || kdt == TENZZA_DTYPE_VARCHAR)) {
             batch.Flush(state, out); PrepWinWork(work, state.device_id, false);
-            AppendWinOut(state, out, RunBoundedWin(state, work, spec, (fk == TENZZA_WIN_FRAME_ROWS_BOUNDED) ? &bounds : nullptr, wexpr.return_type, kdt, init_vcap), wexpr.return_type, dec_scale);
+            AppendWinOut(state, out, RunBoundedWin(state, work, spec, (fk == TENZZA_WIN_FRAME_ROWS_BOUNDED) ? &bounds : nullptr, wexpr.return_type, kdt, init_vcap), wexpr.return_type);
         } else {
             if (needs_ext && !has_fbatch) throw NotImplementedException("Extended native GPU window evaluator is unavailable");
             DeviceColumn dst = AllocateDeviceColumn(wexpr.return_type, kdt, input.row_count, 0ULL, true, state.device_id);
             const bool rr = has_fbatch && (fnk == TENZZA_WIN_ROW_NUMBER || fnk == TENZZA_WIN_RANK || fnk == TENZZA_WIN_DENSE_RANK);
-            batch.Append(work, spec, needs_val, std::move(dst), wexpr, dec_scale, bounds, use_bnd || needs_ext || rr);
+            batch.Append(work, spec, needs_val, std::move(dst), wexpr, bounds, use_bnd || needs_ext || rr);
         }
     }
     batch.Flush(state, out); return out;
 }
 
-bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &fn, const std::vector<const ExecNode *> &projs,
+bool ExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &fn, const std::vector<const ExecNode *> &projs,
                                         const ExecNode &wn, DeviceTable &out_table, DeviceTable *pre_in = nullptr) {
     if (fn.expressions.empty() || wn.output_bindings.size() < wn.expressions.size()) return false;
     const size_t nw = wn.expressions.size(), bc = wn.output_bindings.size() - nw, np = projs.size();
     std::unordered_set<uint64_t> fb, eb; std::unordered_set<idx_t> fr, er;
-    for (const auto &fe : fn.expressions) { if (!fe) continue; if (ExprContainsErrorFunction(*fe)) return false; CheckNonBinaryCollationOrThrow(*fe); CollectBinds(*fe, fb, fr); }
+    for (const auto &fe : fn.expressions) { if (!fe) continue; if (ExprContainsErrorFunction(*fe)) return false; CheckNonBinaryCollationOrThrow(*fe); CollectBindsQualLocal(*fe, fb, fr); }
     std::vector<std::vector<uint8_t>> pf(np), po(np);
     std::vector<uint8_t> bf(bc, 0u), bo(bc, 0u), wf(nw, 0u), wo(nw, 0u), wneed(nw, 0u), early(bc, 0u);
     if (!PropagateDemand(fn, projs, wn, bc, nw, fb, fr, false, pf, bf, wf) || !PropagateDemand(fn, projs, wn, bc, nw, eb, er, true, po, bo, wo)) return false;
@@ -508,20 +578,21 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
         wneed[w] = 1u;
         if (!wn.expressions[w] || wn.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) return false;
         const auto &we = wn.expressions[w]->Cast<BoundWindowExpression>();
-        for (const auto &c : we.children) if (c) CollectBinds(*c, wb, wr);
-        for (const auto &p : we.partitions) if (p) CollectBinds(*p, wb, wr);
-        for (const auto &o : we.orders) if (o.expression) CollectBinds(*o.expression, wb, wr);
-        for (const auto &o : we.arg_orders) if (o.expression) CollectBinds(*o.expression, wb, wr);
+        for (const auto &c : we.children) if (c) CollectBindsQualLocal(*c, wb, wr);
+        for (const auto &p : we.partitions) if (p) CollectBindsQualLocal(*p, wb, wr);
+        for (const auto &o : we.orders) if (o.expression) CollectBindsQualLocal(*o.expression, wb, wr);
+        for (const auto &o : we.arg_orders) if (o.expression) CollectBindsQualLocal(*o.expression, wb, wr);
         const unique_ptr<Expression> *opt_e[5] = {&we.filter_expr, &we.start_expr, &we.end_expr, &we.offset_expr, &we.default_expr};
-        for (int k = 0; k < 5; ++k) if (*opt_e[k]) CollectBinds(**opt_e[k], wb, wr);
+        for (int k = 0; k < 5; ++k) if (*opt_e[k]) CollectBindsQualLocal(**opt_e[k], wb, wr);
     }
     for (size_t c = 0u; c < bc; ++c) if (bf[c] || wr.count(static_cast<idx_t>(c)) || wb.count(PackBindingKey(wn.output_bindings[c]))) early[c] = 1u;
 
     DeviceTable base_in = pre_in ? std::move(*pre_in) : ExecuteWssChildNode(state, *wn.children[0]); EnsureHostTableUploadedToGpu(state, base_in);
+    ops_detail::ScopedStoreRefPinGuard qpin_lazy(base_in, nullptr);
     if (base_in.columns.size() != bc) return false;
     auto empty = [&]() { out_table = MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id); return true; };
     if (base_in.row_count == 0ULL) return empty();
-    LazyQualifyMask lm; lm.Resolve(state, base_in, "TryExecuteQualifyLazyPayloadFilter:lazy_mask_select_nonzero");
+    LazyQualifyMask lm; lm.Resolve(state, base_in, "ExecuteQualifyLazyPayloadFilter:lazy_mask_select_nonzero");
     if (lm.act_rows == 0ULL) return empty();
 
     DeviceTable slim; lm.GatherSubset(state, base_in, early, slim, false);
@@ -532,7 +603,7 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
     EvalPeeledProjs(state, ev, projs, pf, false);
 
     DeviceColumn pred = EvaluateConjunctionOnGpu(state, ev, fn.expressions, ExprLoweringSite::WHERE_FILTER);
-    DeviceBuffer qids; const uint64_t fcnt = SelectNonZeroRowIds(state, pred, lm.act_rows, qids, "TryExecuteQualifyLazyPayloadFilter:qualify_select_nonzero");
+    DeviceBuffer qids; const uint64_t fcnt = SelectNonZeroRowIds(state, pred, lm.act_rows, qids, "ExecuteQualifyLazyPayloadFilter:qualify_select_nonzero");
     if (fcnt == 0ULL) return empty();
     DeviceBuffer bsurv; const int32_t *bp = qids.As<int32_t>();
     if (lm.used_lazy) { bsurv = lm.MapToBase(state, base_in, qids.As<int32_t>(), fcnt); bp = bsurv.As<int32_t>(); }
@@ -555,14 +626,14 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
 
 } // namespace
 
-DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input) {
-    EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id); return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true, 0);
+DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, const PhysicalNodePlan *plan_opt, bool force_partitioned) {
+    EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id); return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true, 0, plan_opt, force_partitioned);
 }
-DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) {
-    DeviceTable input = ExecuteWssChildNode(state, *node.children[0]); return ExecuteWindowExtNodeWithInput(state, node, input);
+DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan *plan_opt) {
+    DeviceTable input = ExecuteWssChildNode(state, *node.children[0]); return ExecuteWindowExtNodeWithInput(state, node, input, plan_opt);
 }
 
-bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, DeviceTable &out_table) {
+bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, DeviceTable &out_table, const PhysicalNodePlan *plan_opt) {
     if (fn.kind != ExecNodeKind::FILTER || fn.children.size() != 1u || !fn.children[0]) return false;
     std::vector<const ExecNode *> projs; const ExecNode *cur = fn.children[0].get();
     while (cur && cur->kind == ExecNodeKind::PROJECTION && projs.size() < 4u) {
@@ -572,18 +643,19 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     }
     if (!cur || cur->kind != ExecNodeKind::WINDOW || (state.dag_cte_cache && state.dag_cte_cache->FindBinding(*cur))) return false;
     const ExecNode &wn = *cur;
-    const bool tier1 = IsWssTier1Base(state, &fn.phys_plan) || IsWssTier1Base(state, &wn.phys_plan);
+    const PhysicalNodePlan &fplan = plan_opt ? *plan_opt : fn.phys_plan;
+    const bool tier1 = IsWssTier1Base(state, &fplan) || IsWssTier1Base(state, &wn.phys_plan);
     if (tier1 && state.forced_variant.empty()) {
         if (plan::MemoryBoundedPolicy::ShouldPrecheckPartitionedQualify(QueryLiveArbitratorHeadroomBytes(state.device_id), false)) {
             auto rp = [&](DeviceTable &si, int d) -> DeviceTable { ScopedWssActivePlanGuard wp(state, nullptr); return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d); };
-            if (ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0)) return true;
+            if (ops_detail::ExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0)) return true;
         }
         return false;
     }
     if (tier1 || (!state.forced_variant.empty() && state.forced_variant != "window.native_gpu" && state.forced_variant != "window.general_t1")) return false;
     if (wn.children.size() != 1u || !wn.children[0] || wn.expressions.empty()) return false;
 
-    auto lazy_fb = [&]() -> bool { return TryExecuteQualifyLazyPayloadFilter(state, fn, projs, wn, out_table); };
+    auto lazy_fb = [&]() -> bool { return ExecuteQualifyLazyPayloadFilter(state, fn, projs, wn, out_table); };
     if (!GetNativeAnalyticalApi().HasWindowQualifyTopK() || state.forced_variant == "window.general_t1") return lazy_fb();
 
     idx_t qw = fn.qualify_window_expr_idx, qf = fn.qualify_filter_expr_idx;
@@ -610,7 +682,7 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
             if (!ce) continue;
             if (ExprContainsErrorFunction(*ce)) return false;
             if (QualifySatisfied(*ce, projs, wn, qw, qk, qslt)) continue;
-            CollectBinds(*ce, rb, rr); residual.push_back(ce->Copy());
+            CollectBindsQualLocal(*ce, rb, rr); residual.push_back(ce->Copy());
         }
     }
     const bool has_res = !residual.empty();
@@ -627,48 +699,85 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     }
 
     DeviceTable base_in = ExecuteWssChildNode(state, *wn.children[0]); EnsureHostTableUploadedToGpu(state, base_in);
+    ops_detail::ScopedStoreRefPinGuard qpin_topk(base_in, nullptr);
     if (base_in.columns.size() != bc) return false;
     auto empty = [&](bool rec) { if (rec) state.RecordVariant("window.native_gpu", "native_window"); out_table = MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id); return true; };
     if (base_in.row_count == 0ULL) return empty(true);
-    LazyQualifyMask lm; lm.Resolve(state, base_in, "TryExecuteQualifyTopKFilter:lazy_mask_select_nonzero");
+    LazyQualifyMask lm; lm.Resolve(state, base_in, "ExecuteQualifyTopKFilter:lazy_mask_select_nonzero");
     if (lm.act_rows == 0ULL) return empty(true);
-    if (state.forced_variant.empty() && plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(QueryLiveArbitratorHeadroomBytes(state.device_id), lm.act_rows, lm.act_rows * 48ULL) &&
-        TryExecuteQualifyLazyPayloadFilter(state, fn, projs, wn, out_table, &base_in)) return true;
+    auto exec_qualify_topk_core = [&](const DeviceTable &ksrc, uint64_t rows_n, DeviceBuffer &rids_out, DeviceColumn &rcol_out, uint64_t &surv_out) {
+        DeviceTable sw; sw.row_count = rows_n; sw.device_id = state.device_id;
+        TenzzaWindowSpec sspec{}; sspec.func_kind = static_cast<int32_t>(qfn); sspec.frame_kind = static_cast<int32_t>(fkind);
+        { ScopedWssActivePlanGuard wp(state, nullptr); PopulateWindowKeyColumns(state, ksrc, wexpr, sw, sspec); }
+        if (sw.columns.empty()) sw.columns.push_back(MakeConstantColumnOnGpu(Value::TINYINT(0), LogicalType::TINYINT, rows_n, state.device_id));
+        PrepWinWork(sw, state.device_id, false);
+        std::vector<TenzzaColumnView> swv; const TenzzaTableDesc swd = WinDescIndexed(sw, swv);
+        rids_out.Allocate(rows_n * sizeof(uint32_t), state.device_id); surv_out = 0ULL;
+        const bool c1 = need_rank && ((qk == 1LL && !qslt) || (qk == 2LL && qslt)), emit_r = need_rank && !c1;
+        TenzzaColumnView rview{};
+        if (emit_r) {
+            TenzzaDType m = TENZZA_DTYPE_I64, rdt = TENZZA_DTYPE_I64;
+            if (TryMapLogicalTypeToBridgeDType(wexpr.return_type, m) && (m == TENZZA_DTYPE_I64 || m == TENZZA_DTYPE_U64 || m == TENZZA_DTYPE_I32 || m == TENZZA_DTYPE_U32)) rdt = m;
+            rcol_out = AllocateDeviceColumn(wexpr.return_type, rdt, rows_n, 0ULL, false, state.device_id); rview = rcol_out.MakeMutableView();
+        }
+        DispatchWindowQualifyTopK(swd, sspec, qk, qslt ? 1u : 0u, rids_out.As<uint32_t>(), &surv_out, emit_r ? &rview : nullptr, state.device_id);
+        state.RecordVariant("window.native_gpu", "native_window"); state.RecordKernelLaunch(1ULL);
+        if (!surv_out) return;
+        if (c1) rcol_out = MakeConstantColumnOnGpu(Value::BIGINT(1), wexpr.return_type, surv_out, state.device_id);
+        else if (emit_r) {
+            rcol_out.row_count = surv_out; rcol_out.has_nulls = false; TenzzaDType edt = rcol_out.dtype; TryMapLogicalTypeToBridgeDType(wexpr.return_type, edt);
+            if (rcol_out.dtype != edt) rcol_out = CastColumnOnGpu(state, rcol_out, wexpr.return_type); else rcol_out.logical_type = wexpr.return_type;
+        }
+    };
+    const bool is_top1 = qfn == TENZZA_WIN_ROW_NUMBER && ((qk == 1LL && !qslt) || (qk == 2LL && qslt));
+    auto partition = [&](bool retry) -> bool {
+        if (!state.forced_variant.empty()) return false;
+        const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+        const uint64_t est_sc = ops_detail::EstimateWindowScratchBytes(wn, &base_in, nullptr, lm.act_rows, is_top1, tier1);
+        if (retry || plan::MemoryBoundedPolicy::ShouldPartitionWindowScratch(hr, lm.act_rows, est_sc)) {
+            if (np == 0u && !has_res && nw == 1u) {
+                auto rq = [&](DeviceTable &si, int) -> DeviceTable {
+                    if (!si.row_count) return MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id);
+                    DeviceBuffer srids; DeviceColumn srcol; uint64_t ssurv = 0ULL;
+                    exec_qualify_topk_core(si, si.row_count, srids, srcol, ssurv);
+                    if (!ssurv) return MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id);
+                    DeviceTable sout; sout.row_count = ssurv; sout.device_id = state.device_id; sout.bindings = fn.output_bindings;
+                    const size_t nout = fn.projection_map.empty() ? (bc + nw) : fn.projection_map.size(); sout.columns.reserve(nout);
+                    for (size_t i = 0u; i < nout; ++i) {
+                        const idx_t s = fn.projection_map.empty() ? static_cast<idx_t>(i) : fn.projection_map[i];
+                        sout.columns.push_back((s < bc) ? GatherColumn(si.columns[s], srids.As<int32_t>(), ssurv, false, state.device_id) : ShareColumn(srcol));
+                    }
+                    return sout;
+                };
+                if (ops_detail::ExecutePartitionedQualifyFilter(state, fn, projs, wn, rq, out_table, 0, &base_in, true, retry)) return true;
+            }
+            auto rp = [&](DeviceTable &si, int d) -> DeviceTable { ScopedWssActivePlanGuard wp(state, nullptr); return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d); };
+            return ops_detail::ExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0, &base_in, false, retry);
+        }
+        return false;
+    };
+    if (partition(false)) return true;
 
     DeviceTable ks_st; const DeviceTable *ks = &base_in;
     if (base_in.has_filter_bitmask && lm.act_rows < base_in.row_count) {
         std::unordered_set<uint64_t> kb; std::unordered_set<idx_t> kr;
-        for (const auto &p : wexpr.partitions) if (p) CollectBinds(*p, kb, kr);
-        for (const auto &o : wexpr.orders) if (o.expression) CollectBinds(*o.expression, kb, kr);
+        for (const auto &p : wexpr.partitions) if (p) CollectBindsQualLocal(*p, kb, kr);
+        for (const auto &o : wexpr.orders) if (o.expression) CollectBindsQualLocal(*o.expression, kb, kr);
         std::vector<uint8_t> km(base_in.columns.size(), 0u);
         for (size_t c = 0u; c < km.size(); ++c) if (kr.count(static_cast<idx_t>(c)) || (c < base_in.bindings.size() && kb.count(PackBindingKey(base_in.bindings[c])))) km[c] = 1u;
         lm.GatherSubset(state, base_in, km, ks_st, true); ks = &ks_st;
     } else if (base_in.has_filter_bitmask) { base_in.has_filter_bitmask = false; base_in.filter_bitmask.Reset(); }
 
-    DeviceTable work; work.row_count = lm.act_rows; work.device_id = state.device_id;
-    TenzzaWindowSpec spec{}; spec.func_kind = static_cast<int32_t>(qfn); spec.frame_kind = static_cast<int32_t>(fkind);
-    { ScopedWssActivePlanGuard wp(state, nullptr); PopulateWindowKeyColumns(state, *ks, wexpr, work, spec); }
-    if (work.columns.empty()) work.columns.push_back(MakeConstantColumnOnGpu(Value::TINYINT(0), LogicalType::TINYINT, lm.act_rows, state.device_id));
-    PrepWinWork(work, state.device_id, false);
-    std::vector<TenzzaColumnView> wv; const TenzzaTableDesc wdesc = WinDescIndexed(work, wv);
-
-    DeviceBuffer rids(lm.act_rows * sizeof(uint32_t), state.device_id); uint64_t surv = 0ULL;
-    const bool c1 = need_rank && ((qk == 1LL && !qslt) || (qk == 2LL && qslt)), emit_r = need_rank && !c1;
-    DeviceColumn rcol; TenzzaColumnView rview{};
-    if (emit_r) {
-        TenzzaDType m = TENZZA_DTYPE_I64, rdt = TENZZA_DTYPE_I64;
-        if (TryMapLogicalTypeToBridgeDType(wexpr.return_type, m) && (m == TENZZA_DTYPE_I64 || m == TENZZA_DTYPE_U64 || m == TENZZA_DTYPE_I32 || m == TENZZA_DTYPE_U32)) rdt = m;
-        rcol = AllocateDeviceColumn(wexpr.return_type, rdt, lm.act_rows, 0ULL, false, state.device_id); rview = rcol.MakeMutableView();
+    DeviceBuffer rids; DeviceColumn rcol; uint64_t surv = 0ULL;
+    try { exec_qualify_topk_core(*ks, lm.act_rows, rids, rcol, surv); }
+    catch (const OutOfMemoryException &) {
+        if (!is_top1 || wexpr.partitions.empty() || wexpr.IsVolatile()) throw;
+        rids.Reset(); rcol = DeviceColumn(); ks_st = DeviceTable(); lm.owned.Reset();
+        if (!partition(true)) throw;
+        return true;
     }
-    DispatchWindowQualifyTopK(wdesc, spec, qk, qslt ? 1u : 0u, rids.As<uint32_t>(), &surv, emit_r ? &rview : nullptr, state.device_id);
-    state.RecordVariant("window.native_gpu", "native_window"); state.RecordKernelLaunch(1ULL);
     if (surv == 0ULL) return empty(false);
     if (lm.used_lazy) rids = lm.MapToBase(state, base_in, rids.As<int32_t>(), surv);
-    if (c1) rcol = MakeConstantColumnOnGpu(Value::BIGINT(1), wexpr.return_type, surv, state.device_id);
-    else if (emit_r) {
-        rcol.row_count = surv; rcol.has_nulls = false; TenzzaDType edt = rcol.dtype; TryMapLogicalTypeToBridgeDType(wexpr.return_type, edt);
-        if (rcol.dtype != edt) rcol = CastColumnOnGpu(state, rcol, wexpr.return_type); else rcol.logical_type = wexpr.return_type;
-    }
 
     if (np == 0u && !has_res) {
         out_table = DeviceTable(); out_table.row_count = surv; out_table.device_id = state.device_id; out_table.bindings = fn.output_bindings;
@@ -677,7 +786,7 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
             const idx_t s = fn.projection_map.empty() ? static_cast<idx_t>(i) : fn.projection_map[i];
             if (s < bc) out_table.columns.push_back(GatherColumn(base_in.columns[s], rids.As<int32_t>(), surv, false, state.device_id));
             else if (s - bc < nw && (fn.projection_map.empty() || wneed[s - bc])) out_table.columns.push_back(ShareColumn(rcol));
-            else throw InternalException("TryExecuteQualifyTopKFilter encountered unexpected sibling window slot");
+            else throw InternalException("[OWNER:EXECUTOR_EXEC] ExecuteQualifyTopKFilter encountered unexpected sibling window slot");
         }
         return true;
     }
@@ -687,7 +796,7 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     EvalPeeledProjs(state, cs, projs, pneed, true);
     if (!has_res) { out_table = ProjectByFilterMap(std::move(cs), fn, state.device_id); return true; }
     DeviceColumn pred = EvaluateConjunctionOnGpu(state, cs, residual, ExprLoweringSite::WHERE_FILTER); DeviceBuffer fids;
-    const uint64_t fcnt = SelectNonZeroRowIds(state, pred, cs.row_count, fids, np > 0u ? "TryExecuteQualifyTopKFilter:peeled_proj_residual_select" : "TryExecuteQualifyTopKFilter:residual_select_nonzero");
+    const uint64_t fcnt = SelectNonZeroRowIds(state, pred, cs.row_count, fids, np > 0u ? "ExecuteQualifyTopKFilter:peeled_proj_residual_select" : "ExecuteQualifyTopKFilter:residual_select_nonzero");
     out_table = (fcnt == 0ULL) ? MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id) : GatherProjectedTable(cs, fids.As<int32_t>(), fcnt, fn.projection_map, fn.output_bindings, state.device_id);
     return true;
 }

@@ -384,13 +384,34 @@ void *DictBuilderCreate(TenzzaColKey key, uint64_t total_rows) {
 
     size_t free_b = 0, total_b = 0;
     const uint64_t desired_pool = (total_rows >= 25000000ULL) ? (3900ULL << 20) : (512ULL << 20);
-    uint64_t pool_avail = desired_pool;
+    uint64_t eff_headroom = 0ULL;
+    bool have_headroom = false;
     if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
-        const uint64_t headroom = (total_b >= (8ULL << 30)) ? (512ULL << 20) : (256ULL << 20);
-        const uint64_t sc_avail = static_cast<uint64_t>(free_b);
-        pool_avail = (sc_avail > headroom + fixed_need)
-                         ? (sc_avail - headroom - fixed_need)
-                         : (64ULL << 20);
+        eff_headroom = static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(0);
+        have_headroom = true;
+    } else {
+        (void)hipGetLastError();
+    }
+    TenzzaMemoryArbitratorStats mst{};
+    if (tenzza_mem_arbitrator_stats(0, &mst) == TENZZA_PRIM_OK &&
+        mst.effective_budget_bytes > 0ULL) {
+        const uint64_t used_b =
+            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
+        const uint64_t arb_headroom =
+            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
+        eff_headroom = have_headroom ? std::min<uint64_t>(eff_headroom, arb_headroom) : arb_headroom;
+        have_headroom = true;
+    }
+    uint64_t pool_avail = desired_pool;
+    if (have_headroom) {
+        const uint64_t eff_total =
+            (mst.effective_budget_bytes > 0ULL && total_b > 0)
+                ? std::min<uint64_t>(static_cast<uint64_t>(total_b), mst.effective_budget_bytes)
+                : static_cast<uint64_t>(total_b);
+        const uint64_t reserve = (eff_total >= (8ULL << 30)) ? (512ULL << 20) : (256ULL << 20);
+        const uint64_t after_fixed =
+            (eff_headroom > reserve + fixed_need) ? (eff_headroom - reserve - fixed_need) : (64ULL << 20);
+        pool_avail = std::min<uint64_t>(after_fixed, eff_headroom / 2ULL);
     }
     // Keep pool_cap <= 3950 MiB so all 4B-aligned byte offsets fit safely in uint32_t!
     uint64_t pool_cap = std::min<uint64_t>(desired_pool, std::min<uint64_t>(3950ULL << 20, pool_avail));

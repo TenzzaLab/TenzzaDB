@@ -8,6 +8,7 @@
 #include "executor/ops_m4_general.hpp"
 #include "executor/temporal_eval_extended.hpp"
 #include "plan/gpu_capability_contract.hpp"
+#include "plan/regex_unicode_policy.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/func_alias_canonical.hpp"
 #include "planner/regexp_literal.hpp"
@@ -50,84 +51,30 @@ inline bool ValidateSupportedTypesAndCollation(const vector<LogicalType> &types,
     return true;
 }
 
-inline bool CanValidateUniRegexFallbackLocal(const std::string &pat, const std::string *rew,
-                                             const std::string &opts) {
-    bool has_non_ascii = false;
-    for (size_t i = 0u; i < pat.size(); ++i) {
-        if (static_cast<unsigned char>(pat[i]) >= 0x80u) {
-            has_non_ascii = true;
-            break;
-        }
+inline bool ValidateSimilarToPatternLocal(const std::string &sim_pat, std::string &fail_reason) {
+    std::string re2; re2.reserve(sim_pat.size() * 2u);
+    bool in_cls = false, saw_caret = false; size_t cls_len = 0u;
+    for (size_t i = 0u; i < sim_pat.size(); ++i) {
+        const char c = sim_pat[i];
+        if (c == '\\') {
+            if (i + 1u >= sim_pat.size()) { fail_reason = "UNSUPPORTED_SIMILAR_TO: trailing escape"; return false; }
+            re2.push_back('\\'); re2.push_back(sim_pat[++i]);
+            if (in_cls) ++cls_len;
+        } else if (in_cls) {
+            if (c == ']' && cls_len > 0u) in_cls = false;
+            else if (c == '^' && cls_len == 0u && !saw_caret) saw_caret = true;
+            else ++cls_len;
+            re2.push_back(c);
+        } else if (c == '[') { in_cls = true; cls_len = 0u; saw_caret = false; re2.push_back(c); }
+        else if (c == '%') re2.append(".*");
+        else if (c == '_') re2.push_back('.');
+        else if (c == '.') re2.append("\\.");
+        else re2.push_back(c);
     }
-    if (!has_non_ascii || pat.size() > 255u) return false;
-    if (rew != nullptr && rew->size() > 255u) return false;
-    for (size_t i = 0u; i < opts.size(); ++i) {
-        const char ch = opts[i];
-        if (ch != 'i' && ch != 'c' && ch != 's' && ch != 'p' && ch != 'm' && ch != 'g' &&
-            ch != 'l') {
-            return false;
-        }
-    }
-    for (size_t i = 0u; i + 1u < pat.size(); ++i) {
-        if (pat[i] == '(' && pat[i + 1u] == '?') {
-            if (i + 2u < pat.size() && (pat[i + 2u] == '=' || pat[i + 2u] == '!' || pat[i + 2u] == '<')) {
-                return false;
-            }
-        }
-        if (pat[i] == '\\') {
-            const char nx = pat[i + 1u];
-            if (nx >= '1' && nx <= '9') return false;
-            ++i;
-        }
+    if (in_cls || !ValidateRegexNfaWithEngine(re2, nullptr, std::string(), TENZZA_REGEX_NFA_FULL_MATCH, 0)) {
+        fail_reason = "UNSUPPORTED_SIMILAR_TO: pattern outside GPU NFA grammar"; return false;
     }
     return true;
-}
-
-inline bool IsAssertZeroUnexpectedHostScalarEnvEnabled() {
-    const char *env = std::getenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-}
-
-inline bool IsOnlyNestedFuncCapabilityGap(const Expression &expr,
-                                          const plan::ExprCapabilityOptions &opts) {
-    if (expr.HasSubquery() || expr.HasParameter()) {
-        return false;
-    }
-    std::string bad_coll;
-    if (plan::HasNonBinaryVarcharCollationInType(expr.return_type, bad_coll) ||
-        !ResolveColumnType(expr.return_type).Supported()) {
-        return false;
-    }
-    if (plan::ClassifyExprGpuCapability(expr, nullptr, opts) !=
-        plan::ExprGpuCapability::UNSUPPORTED) {
-        return true;
-    }
-    if (plan::ClassifyExprLeafCapability(expr, nullptr, opts) ==
-        plan::ExprGpuCapability::UNSUPPORTED) {
-        if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-            return false;
-        }
-        const auto &fn = expr.Cast<BoundFunctionExpression>();
-        bool touches_nested = fn.return_type.IsNested();
-        for (size_t i = 0u; i < fn.children.size(); ++i) {
-            if (!fn.children[i]) {
-                return false;
-            }
-            if (fn.children[i]->return_type.IsNested()) {
-                touches_nested = true;
-            }
-        }
-        if (!touches_nested) {
-            return false;
-        }
-    }
-    bool ok = true;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        if (ok && !IsOnlyNestedFuncCapabilityGap(child, opts)) {
-            ok = false;
-        }
-    });
-    return ok;
 }
 
 inline bool ValidateExprDetailsRecursive(const Expression &expr, std::string &fail_reason) {
@@ -252,143 +199,125 @@ inline bool ValidateExprDetailsRecursive(const Expression &expr, std::string &fa
                     }
                 }
             }
-        } else if ((lname == "regexp_matches" || lname == "regexp_full_match" ||
-                    lname == "regexp_extract") &&
-                   fn.children.size() >= 2 && fn.children[1] &&
-                   fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                   fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
-            const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
-            if (!pc.value.IsNull() && pc.value.type().id() == LogicalTypeId::VARCHAR) {
-                std::string opts_str;
-                int32_t grp_val = 0;
-                const Expression *opts_child = nullptr;
-                if ((lname == "regexp_matches" || lname == "regexp_full_match") &&
-                    fn.children.size() == 3) {
-                    opts_child = fn.children[2].get();
-                } else if (lname == "regexp_extract") {
-                    if (fn.children.size() >= 3 && fn.children[2] &&
-                        fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                        fn.children[2]->return_type.IsIntegral()) {
-                        const auto &gc = fn.children[2]->Cast<BoundConstantExpression>();
-                        if (!gc.value.IsNull()) {
-                            const int64_t gv = gc.value.GetValue<int64_t>();
-                            grp_val = (gv >= 0 && gv <= 9) ? static_cast<int32_t>(gv) : -1;
-                        }
-                    }
-                    if (fn.children.size() == 4) {
-                        opts_child = fn.children[3].get();
-                    }
-                }
-                if (opts_child != nullptr &&
-                    opts_child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                    opts_child->return_type.id() == LogicalTypeId::VARCHAR) {
-                    const auto &oc = opts_child->Cast<BoundConstantExpression>();
-                    if (!oc.value.IsNull() && oc.value.type().id() == LogicalTypeId::VARCHAR) {
-                        opts_str = StringValue::Get(oc.value);
-                    }
-                }
-                const TenzzaRegexNfaMode nfa_mode =
-                    (lname == "regexp_full_match")
-                        ? TENZZA_REGEX_NFA_FULL_MATCH
-                        : ((lname == "regexp_extract") ? TENZZA_REGEX_NFA_EXTRACT
-                                                       : TENZZA_REGEX_NFA_MATCHES);
-                const std::string pat_str = StringValue::Get(pc.value);
-                const bool nfa_ok =
-                    (grp_val >= 0) &&
-                    ValidateRegexNfaWithEngine(pat_str, nullptr, opts_str, nfa_mode, grp_val);
-                if (!nfa_ok &&
-                    !CanValidateUniRegexFallbackLocal(pat_str, nullptr, opts_str) &&
-                    !ValidateExtendedRegexpPatternAndOptions(pat_str, opts_str, fail_reason)) {
-                    return false;
-                }
+        } else if (lname == "regexp_matches" || lname == "regexp_full_match" || lname == "regexp_extract") {
+            const size_t max_args = (lname == "regexp_extract") ? 4u : 3u;
+            if (fn.children.size() < 2u || fn.children.size() > max_args || !fn.children[0] || !fn.children[1] ||
+                fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+                fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                (fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR &&
+                 fn.children[1]->return_type.id() != LogicalTypeId::SQLNULL)) {
+                fail_reason = "UNSUPPORTED_REGEXP: non-constant or invalid pattern"; return false;
             }
+            const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
+            bool any_null = pc.value.IsNull(); std::string opts_str; int32_t grp_val = 0;
+            const Expression *opts_child = nullptr;
+            if (lname == "regexp_extract") {
+                if (fn.children.size() >= 3u) {
+                    if (!fn.children[2] || fn.children[2]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                        (!fn.children[2]->return_type.IsIntegral() && fn.children[2]->return_type.id() != LogicalTypeId::SQLNULL)) {
+                        fail_reason = "UNSUPPORTED_REGEXP: non-constant capture group"; return false;
+                    }
+                    const auto &gc = fn.children[2]->Cast<BoundConstantExpression>();
+                    if (gc.value.IsNull()) any_null = true;
+                    else {
+                        const int64_t gv = gc.value.GetValue<int64_t>();
+                        if (gv < 0 || gv > 9) { fail_reason = "UNSUPPORTED_REGEXP: capture group out of GPU range"; return false; }
+                        grp_val = static_cast<int32_t>(gv);
+                    }
+                }
+                if (fn.children.size() == 4u) opts_child = fn.children[3].get();
+            } else if (fn.children.size() == 3u) opts_child = fn.children[2].get();
+            if (opts_child != nullptr) {
+                if (opts_child->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                    (opts_child->return_type.id() != LogicalTypeId::VARCHAR && opts_child->return_type.id() != LogicalTypeId::SQLNULL)) {
+                    fail_reason = "UNSUPPORTED_REGEXP: non-constant options"; return false;
+                }
+                const auto &oc = opts_child->Cast<BoundConstantExpression>();
+                if (oc.value.IsNull()) any_null = true; else opts_str = StringValue::Get(oc.value);
+            }
+            if (!any_null) {
+                const TenzzaRegexNfaMode nfa_mode = (lname == "regexp_full_match") ? TENZZA_REGEX_NFA_FULL_MATCH
+                    : ((lname == "regexp_extract") ? TENZZA_REGEX_NFA_EXTRACT : TENZZA_REGEX_NFA_MATCHES);
+                const std::string pat_str = StringValue::Get(pc.value);
+                const bool nfa_ok = (nfa_mode != TENZZA_REGEX_NFA_EXTRACT || pat_str.size() <= 120u) &&
+                                    ValidateRegexNfaWithEngine(pat_str, nullptr, opts_str, nfa_mode, grp_val);
+                if (!nfa_ok && !plan::CanCompileUnicodeRegex(pat_str, nullptr, opts_str) &&
+                    !ValidateExtendedRegexpPatternAndOptions(pat_str, opts_str, fail_reason)) return false;
+            }
+        } else if (lname == "similar_to" || lname == "not_similar_to") {
+            if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
+                fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+                fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                (fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR && fn.children[1]->return_type.id() != LogicalTypeId::SQLNULL)) {
+                fail_reason = "UNSUPPORTED_SIMILAR_TO: requires constant VARCHAR pattern"; return false;
+            }
+            const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
+            if (!pc.value.IsNull() && !ValidateSimilarToPatternLocal(StringValue::Get(pc.value), fail_reason)) return false;
         }
         if (lname == "date_trunc" || lname == "datetrunc") {
-            if (!ValidateDateTruncForExec(fn, fail_reason)) {
-                return false;
-            }
+            if (!ValidateDateTruncForExec(fn, fail_reason)) return false;
         } else if (lname == "regexp_replace") {
             bool supported = false;
-            if ((fn.children.size() == 3 || fn.children.size() == 4) && fn.children[0] &&
-                fn.children[1] && fn.children[2] &&
-                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-                fn.return_type.id() == LogicalTypeId::VARCHAR &&
-                StringType::GetCollation(fn.children[0]->return_type).empty() &&
-                StringType::GetCollation(fn.return_type).empty() &&
-                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-                fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
+            if ((fn.children.size() == 3 || fn.children.size() == 4) && fn.children[0] && fn.children[1] && fn.children[2] &&
+                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR && fn.return_type.id() == LogicalTypeId::VARCHAR &&
+                StringType::GetCollation(fn.children[0]->return_type).empty() && StringType::GetCollation(fn.return_type).empty() &&
+                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
                 const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
                 const auto &rc = fn.children[2]->Cast<BoundConstantExpression>();
-                bool opts_ok = true;
-                bool opts_null = false;
-                std::string opts_str;
+                bool opts_ok = true, opts_null = false; std::string opts_str;
                 if (fn.children.size() == 4) {
-                    if (!fn.children[3] ||
-                        fn.children[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-                        fn.children[3]->return_type.id() != LogicalTypeId::VARCHAR) {
-                        opts_ok = false;
-                    } else {
-                        const auto &oc = fn.children[3]->Cast<BoundConstantExpression>();
-                        opts_null = oc.value.IsNull();
-                        if (!opts_null) {
-                            opts_str = StringValue::Get(oc.value);
-                        }
-                    }
+                    if (!fn.children[3] || fn.children[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                        fn.children[3]->return_type.id() != LogicalTypeId::VARCHAR) opts_ok = false;
+                    else { const auto &oc = fn.children[3]->Cast<BoundConstantExpression>(); opts_null = oc.value.IsNull(); if (!opts_null) opts_str = StringValue::Get(oc.value); }
                 }
                 if (opts_ok) {
-                    if (pc.value.IsNull() || rc.value.IsNull() || opts_null) {
-                        supported = true;
-                    } else {
-                        const std::string pat_s = StringValue::Get(pc.value);
-                        const std::string rew_s = StringValue::Get(rc.value);
-                        std::string dummy_err;
-                        if (ValidateRegexNfaWithEngine(pat_s, &rew_s, opts_str,
-                                                       TENZZA_REGEX_NFA_REPLACE, 0) ||
+                    if (pc.value.IsNull() || rc.value.IsNull() || opts_null) supported = true;
+                    else {
+                        const std::string pat_s = StringValue::Get(pc.value), rew_s = StringValue::Get(rc.value); std::string dummy_err;
+                        if ((pat_s.size() <= 120u && ValidateRegexNfaWithEngine(pat_s, &rew_s, opts_str, TENZZA_REGEX_NFA_REPLACE, 0)) ||
                             ValidateGeneralRegexpReplace(pat_s, rew_s, opts_str, dummy_err) ||
-                            CanValidateUniRegexFallbackLocal(pat_s, &rew_s, opts_str)) {
-                            supported = true;
-                        } else if (fn.children.size() == 3) {
-                            TenzzaDelimitedCaptureSpec cap_spec;
-                            supported = ParseAnchoredDelimitedCapture(pat_s, rew_s, cap_spec);
-                        }
+                            plan::CanCompileUnicodeRegex(pat_s, &rew_s, opts_str)) supported = true;
+                        else if (fn.children.size() == 3) { TenzzaDelimitedCaptureSpec cap_spec; supported = ParseAnchoredDelimitedCapture(pat_s, rew_s, cap_spec); }
                     }
                 }
             }
             supported = supported || CanEvalLiteralRegexpReplace(fn);
-            if (!supported) {
-                fail_reason =
-                    "UNSUPPORTED_REGEXP_REPLACE: pattern or replacement is outside GPU NFA regex grammar";
-                return false;
-            }
+            if (!supported) { fail_reason = "UNSUPPORTED_REGEXP_REPLACE: pattern or replacement is outside GPU NFA regex grammar"; return false; }
         }
     }
     bool ok = true;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-        if (ok && !ValidateExprDetailsRecursive(child, fail_reason)) {
-            ok = false;
-        }
-    });
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { if (ok && !ValidateExprDetailsRecursive(child, fail_reason)) ok = false; });
     return ok;
 }
 
+inline bool IsAssertZeroUnexpectedHostScalarEnvEnabled() {
+    const char *e = std::getenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
+inline bool IsZeroMatListValueExtractLocal(const Expression &expr, const plan::ExprCapabilityOptions &opts) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const auto &fn = expr.Cast<BoundFunctionExpression>();
+    const std::string name = CanonicalizeDuckDbFuncName(fn.function.name);
+    if ((name != "list_extract" && name != "array_extract") || fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
+        fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        !plan::detail::IsListOrFixedArrayConstExtract(fn, name) || !ResolveColumnType(fn.return_type).Supported()) return false;
+    const auto &lv = fn.children[0]->Cast<BoundFunctionExpression>();
+    if (CanonicalizeDuckDbFuncName(lv.function.name) != "list_value" || !plan::detail::CheckCommonHeader(lv, nullptr, opts) ||
+        plan::ClassifyExprGpuCapability(*fn.children[1], nullptr, opts) != plan::ExprGpuCapability::NATIVE_GPU) return false;
+    for (size_t i = 0u; i < lv.children.size(); ++i)
+        if (!lv.children[i] || plan::ClassifyExprGpuCapability(*lv.children[i], nullptr, opts) != plan::ExprGpuCapability::NATIVE_GPU) return false;
+    return true;
+}
+
 inline bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_reason) {
-    if (!ValidateExprDetailsRecursive(expr, fail_reason)) {
-        return false;
-    }
-    plan::ExprCapabilityOptions cap_opts;
-    cap_opts.reject_volatile = false;
-    std::string cap_reason;
-    const plan::ExprGpuCapability cap =
-        plan::ClassifyExprGpuCapability(expr, &cap_reason, cap_opts);
+    if (!ValidateExprDetailsRecursive(expr, fail_reason)) return false;
+    plan::ExprCapabilityOptions cap_opts; cap_opts.reject_volatile = false; std::string cap_reason;
+    const plan::ExprGpuCapability cap = plan::ClassifyExprGpuCapability(expr, &cap_reason, cap_opts);
     if (cap == plan::ExprGpuCapability::UNSUPPORTED) {
-        if (!IsAssertZeroUnexpectedHostScalarEnvEnabled() &&
-            IsOnlyNestedFuncCapabilityGap(expr, cap_opts)) {
-            return true;
-        }
-        fail_reason =
-            cap_reason.empty() ? ("Unsupported GPU expression: " + expr.ToString()) : cap_reason;
+        if (!IsAssertZeroUnexpectedHostScalarEnvEnabled() && IsZeroMatListValueExtractLocal(expr, cap_opts)) return true;
+        fail_reason = cap_reason.empty() ? ("Unsupported GPU expression: " + expr.ToString()) : cap_reason;
         return false;
     }
     return true;

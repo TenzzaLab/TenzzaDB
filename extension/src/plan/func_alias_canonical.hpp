@@ -48,6 +48,8 @@ inline std::string CanonicalizeDuckDbFuncName(const std::string &raw_name) {
     if (s == "array_has") return "list_contains";
     if (s == "mismatches") return "hamming";
     if (s == "from_binary") return "unbin";
+    if (s == "mean") return "avg";
+    if (s == "editdist3") return "levenshtein";
     return s;
 }
 

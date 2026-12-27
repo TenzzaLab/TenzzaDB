@@ -1034,13 +1034,11 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
     const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
 
-    size_t free_b = 0u;
-    size_t total_b = 0u;
-    uint64_t scratch_cap =
-        (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-        scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
-    }
+    int cur_dev = 0;
+    if (HipFail(hipGetDevice(&cur_dev))) cur_dev = 0;
+    uint64_t eff_free = 0ULL;
+    uint64_t scratch_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+    if (eff_free == 0ULL) scratch_cap = 0ULL;
     if (tracker.budget_bytes > 0ULL) {
         const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
                                  ? (tracker.budget_bytes - tracker.current_bytes)

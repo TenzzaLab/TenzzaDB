@@ -17,6 +17,10 @@ int evalZeroMatJoinAgg(const TenzzaTableDesc *builds, uint32_t numStages,
                        TenzzaAggResultDesc *aggOut);
 int32_t evalJoinWithResidual(const TenzzaTableDesc *build, const TenzzaTableDesc *probe,
                              const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc *out, int32_t dev);
+int32_t tryFastEquiPlusNonEquiResidualJoin(const TenzzaTableDesc *build,
+                                           const TenzzaTableDesc *probe,
+                                           const TenzzaJoinPlanDesc *plan,
+                                           TenzzaJoinResultDesc *out, int32_t dev);
 }
 #include "tenzza_primitives_api.h"
 #include "tenzza_sort_api.h"
@@ -364,6 +368,11 @@ int join(const Table *build, const Table *probe, const Plan *plan, Result *out, 
     if (plan->num_keys == 0u) {
         if (asof || multiplicity) return -2;
         return runCrossProduct(cfg.builds, cfg.probes, plan, out);
+    }
+    if (!asof && !multiplicity && plan->num_keys >= 2u && plan->num_keys <= 5u &&
+        plan->join_kind != TENZZA_JOIN_MARK) {
+        const int32_t resRc = m8::tryFastEquiPlusNonEquiResidualJoin(build, probe, plan, out, dev);
+        if (resRc <= 0) return resRc;
     }
     const void *probeMaskPtr = filtered
         ? (mark ? static_cast<const void *>(out->d_probe_row_ids_out)

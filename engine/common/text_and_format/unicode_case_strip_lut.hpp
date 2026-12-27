@@ -223,6 +223,78 @@ TENZZA_HD TENZZA_FORCEINLINE uint32_t LookupUnicodeCase(uint32_t cp) {
     return cp;
 }
 
+// Exact RE2 simple Unicode case-folding canonical representative (0 mismatches across U+0000..U+10FFFF).
+TENZZA_HD TENZZA_FORCEINLINE uint32_t Re2CaseFoldCanon(uint32_t cp) {
+    if (cp < 0x80u) {
+        return (cp >= static_cast<uint32_t>('A') && cp <= static_cast<uint32_t>('Z')) ? (cp + 32u)
+                                                                                      : cp;
+    }
+    switch (cp) {
+    case 0x00B5u: return 0x03BCu;
+    case 0x0130u: return 0x0130u;
+    case 0x017Fu: return 0x0073u;
+    case 0x0345u: case 0x1FBEu: return 0x03B9u;
+    case 0x03C2u: return 0x03C3u;
+    case 0x03D0u: return 0x03B2u;
+    case 0x03D1u: return 0x03B8u;
+    case 0x03D5u: return 0x03C6u;
+    case 0x03D6u: return 0x03C0u;
+    case 0x03F0u: return 0x03BAu;
+    case 0x03F1u: return 0x03C1u;
+    case 0x03F5u: return 0x03B5u;
+    case 0x1C80u: return 0x0432u;
+    case 0x1C81u: return 0x0434u;
+    case 0x1C82u: return 0x043Eu;
+    case 0x1C83u: return 0x0441u;
+    case 0x1C84u: case 0x1C85u: return 0x0442u;
+    case 0x1C86u: return 0x044Au;
+    case 0x1C87u: return 0x0463u;
+    case 0x1C88u: return 0xA64Bu;
+    case 0x1E9Bu: return 0x1E61u;
+    default: return LookupUnicodeCase<false>(cp);
+    }
+}
+
+// Returns true iff any member of `cp`'s RE2 simple case-folding equivalence class lies in [lo, hi].
+TENZZA_HD TENZZA_FORCEINLINE bool Re2CaseFoldMatchesRange(uint32_t cp, uint32_t lo, uint32_t hi) {
+    if (cp >= lo && cp <= hi) return true;
+    const uint32_t c = Re2CaseFoldCanon(cp);
+    if (c >= lo && c <= hi) return true;
+    if (c == 0x0130u || c == 0x0131u) return false;
+    const uint32_t u = LookupUnicodeCase<true>(c);
+    if (u >= lo && u <= hi) return true;
+    switch (c) {
+    case 0x006Bu: return 0x212Au >= lo && 0x212Au <= hi;
+    case 0x0073u: return 0x017Fu >= lo && 0x017Fu <= hi;
+    case 0x00E5u: return 0x212Bu >= lo && 0x212Bu <= hi;
+    case 0x01C6u: return 0x01C5u >= lo && 0x01C5u <= hi;
+    case 0x01C9u: return 0x01C8u >= lo && 0x01C8u <= hi;
+    case 0x01CCu: return 0x01CBu >= lo && 0x01CBu <= hi;
+    case 0x01F3u: return 0x01F2u >= lo && 0x01F2u <= hi;
+    case 0x03B2u: return 0x03D0u >= lo && 0x03D0u <= hi;
+    case 0x03B5u: return 0x03F5u >= lo && 0x03F5u <= hi;
+    case 0x03B8u: return (0x03D1u >= lo && 0x03D1u <= hi) || (0x03F4u >= lo && 0x03F4u <= hi);
+    case 0x03B9u: return (0x0345u >= lo && 0x0345u <= hi) || (0x1FBEu >= lo && 0x1FBEu <= hi);
+    case 0x03BAu: return 0x03F0u >= lo && 0x03F0u <= hi;
+    case 0x03BCu: return 0x00B5u >= lo && 0x00B5u <= hi;
+    case 0x03C0u: return 0x03D6u >= lo && 0x03D6u <= hi;
+    case 0x03C1u: return 0x03F1u >= lo && 0x03F1u <= hi;
+    case 0x03C3u: return 0x03C2u >= lo && 0x03C2u <= hi;
+    case 0x03C6u: return 0x03D5u >= lo && 0x03D5u <= hi;
+    case 0x03C9u: return 0x2126u >= lo && 0x2126u <= hi;
+    case 0x0432u: return 0x1C80u >= lo && 0x1C80u <= hi;
+    case 0x0434u: return 0x1C81u >= lo && 0x1C81u <= hi;
+    case 0x043Eu: return 0x1C82u >= lo && 0x1C82u <= hi;
+    case 0x0441u: return 0x1C83u >= lo && 0x1C83u <= hi;
+    case 0x0442u: return (0x1C84u >= lo && 0x1C84u <= hi) || (0x1C85u >= lo && 0x1C85u <= hi);
+    case 0x044Au: return 0x1C86u >= lo && 0x1C86u <= hi;
+    case 0x0463u: return 0x1C87u >= lo && 0x1C87u <= hi;
+    case 0x1E61u: return 0x1E9Bu >= lo && 0x1E9Bu <= hi;
+    case 0xA64Bu: return 0x1C88u >= lo && 0x1C88u <= hi;
+    default: return false;
+    }
+}
+
 TENZZA_HD TENZZA_FORCEINLINE uint32_t Utf8CodepointBytes(uint32_t cp) {
     if (cp <= 0x7Fu) return 1u;
     if (cp <= 0x7FFu) return 2u;
@@ -1196,13 +1268,10 @@ TENZZA_DEV_CONST CpPair kMapEntriesDev[kNumMapEntries] = { TENZZA_STRIP_ACCENTS_
 #undef TENZZA_STRIP_ACCENTS_MAP_ENTRIES_DATA
 
 // Returns: 0 if deleted (mark), mapped codepoint if replaced, or cp unchanged.
-// Sets unsupported=true on Hangul Jamo (0x1100..0x11FF) or multi-cp decompositions.
+// Hangul Jamo composition (0x1100..0x11FF) is handled by the caller's streaming combiner.
 TENZZA_HD TENZZA_FORCEINLINE uint32_t StripAccentCp(uint32_t cp, bool &unsupported) {
+    (void)unsupported;
     if (cp < 0x80u) return cp;
-    if (cp >= 0x1100u && cp <= 0x11FFu) {
-        unsupported = true;
-        return cp;
-    }
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     const CpRange *del_ranges = kDelRangesDev;
     const CpPair *map_entries = kMapEntriesDev;

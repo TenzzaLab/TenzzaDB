@@ -7,9 +7,562 @@
 // + gather. Portable across NVIDIA CUDA and AMD ROCm HIP (zero CUB/rocPRIM headers).
 
 #include "ops/agg/agg_multi_quantile_mode.hpp"
+#include "runtime/memory_arbitrator.hpp"
 
 namespace tenzza::agg::t1 {
 namespace {
+
+constexpr uint32_t kModeHistSmemBins = 4096u;
+constexpr uint32_t kModeHistCombSlots = 2048u;
+constexpr uint64_t kModeHistMaxSpan = 65536ULL;
+constexpr uint64_t kModeHistMaxGroups = 131072ULL;
+
+int32_t EmitEmptyOrAllNullScalar(int32_t dtype,
+                                 uint64_t num_groups,
+                                 TenzzaColumnView *dst_out,
+                                 int32_t device_id);
+
+inline bool IsFixedIntModeDType(int32_t dt) {
+    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 ||
+           dt == TENZZA_DTYPE_I64 || dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 ||
+           dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64;
+}
+
+__host__ __device__ __forceinline__ bool IsSignedIntModeDType(int32_t dt) {
+    return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 ||
+           dt == TENZZA_DTYPE_I64;
+}
+
+__device__ __forceinline__ uint64_t ReadAggIntOrderKeyDev(const AggColDev &col, uint64_t eff_row) {
+    if (IsSignedIntModeDType(col.dtype)) {
+        return static_cast<uint64_t>(ReadAggSignedI64Dev(col, eff_row)) ^ (1ULL << 63u);
+    }
+    return ReadAggUnsignedU64Dev(col, eff_row);
+}
+
+__device__ __forceinline__ void StoreAggIntOrderKeyDev(int32_t dtype,
+                                                       void *dst,
+                                                       uint64_t idx,
+                                                       uint64_t key) {
+    switch (dtype) {
+    case TENZZA_DTYPE_I8:
+        static_cast<int8_t *>(dst)[idx] = static_cast<int8_t>(static_cast<int64_t>(key ^ (1ULL << 63u)));
+        break;
+    case TENZZA_DTYPE_I16:
+        static_cast<int16_t *>(dst)[idx] = static_cast<int16_t>(static_cast<int64_t>(key ^ (1ULL << 63u)));
+        break;
+    case TENZZA_DTYPE_I32:
+        static_cast<int32_t *>(dst)[idx] = static_cast<int32_t>(static_cast<int64_t>(key ^ (1ULL << 63u)));
+        break;
+    case TENZZA_DTYPE_I64:
+        static_cast<int64_t *>(dst)[idx] = static_cast<int64_t>(key ^ (1ULL << 63u));
+        break;
+    case TENZZA_DTYPE_U8:
+        static_cast<uint8_t *>(dst)[idx] = static_cast<uint8_t>(key);
+        break;
+    case TENZZA_DTYPE_U16:
+        static_cast<uint16_t *>(dst)[idx] = static_cast<uint16_t>(key);
+        break;
+    case TENZZA_DTYPE_U32:
+        static_cast<uint32_t *>(dst)[idx] = static_cast<uint32_t>(key);
+        break;
+    case TENZZA_DTYPE_U64:
+        static_cast<uint64_t *>(dst)[idx] = key;
+        break;
+    default:
+        break;
+    }
+}
+
+__global__ void ModeIntMinMaxKernel(const AggColDev *__restrict__ d_val_col,
+                                    const uint32_t *__restrict__ d_group_ids_or_null,
+                                    const uint64_t *__restrict__ d_filter_bits_or_null,
+                                    uint64_t row_count,
+                                    uint64_t num_groups,
+                                    unsigned long long *__restrict__ d_min_k,
+                                    unsigned long long *__restrict__ d_max_k,
+                                    uint32_t *__restrict__ d_any_valid,
+                                    uint32_t *__restrict__ d_oob_flag,
+                                    const volatile uint32_t *d_abort_flag) {
+    __shared__ uint64_t s_min[kBlockThreads];
+    __shared__ uint64_t s_max[kBlockThreads];
+    __shared__ uint32_t s_any[kBlockThreads];
+    __shared__ uint32_t s_cancel;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint64_t l_min = ~0ULL;
+    uint64_t l_max = 0ULL;
+    uint32_t l_any = 0u;
+    uint32_t l_oob = 0u;
+    uint32_t cancel_iter = 0u;
+
+    for (uint64_t blk = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; blk < row_count;
+         blk += block_stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 511u) == 0u) {
+            if (tid == 0u) {
+                s_cancel = tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_cancel != 0u) return;
+        }
+        const uint64_t row = blk + tid;
+        if (row < row_count) {
+            if (d_group_ids_or_null != nullptr &&
+                static_cast<uint64_t>(d_group_ids_or_null[row]) >= num_groups) {
+                l_oob = 1u;
+            } else if ((d_filter_bits_or_null == nullptr ||
+                        BitmaskValid(d_filter_bits_or_null, row)) &&
+                       AggColRowIsValidDev(*d_val_col, row)) {
+                uint64_t eff = row;
+                if (RemapAggRow(d_val_col->indexed_row_ids, eff)) {
+                    const uint64_t k = ReadAggIntOrderKeyDev(*d_val_col, eff);
+                    if (k < l_min) l_min = k;
+                    if (k > l_max) l_max = k;
+                    l_any = 1u;
+                }
+            }
+        }
+    }
+
+    s_min[tid] = l_min;
+    s_max[tid] = l_max;
+    s_any[tid] = l_any;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (s_any[tid + s] != 0u) {
+                if (s_any[tid] == 0u) {
+                    s_min[tid] = s_min[tid + s];
+                    s_max[tid] = s_max[tid + s];
+                    s_any[tid] = 1u;
+                } else {
+                    if (s_min[tid + s] < s_min[tid]) s_min[tid] = s_min[tid + s];
+                    if (s_max[tid + s] > s_max[tid]) s_max[tid] = s_max[tid + s];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u && s_any[0] != 0u) {
+        atomicMin(d_min_k, static_cast<unsigned long long>(s_min[0]));
+        atomicMax(d_max_k, static_cast<unsigned long long>(s_max[0]));
+        atomicOr(d_any_valid, 1u);
+    }
+    if (l_oob != 0u) atomicOr(d_oob_flag, 1u);
+}
+
+__global__ void ModeIntHistSmallSmemKernel(const AggColDev *__restrict__ d_val_col,
+                                           const uint32_t *__restrict__ d_group_ids_or_null,
+                                           const uint64_t *__restrict__ d_filter_bits_or_null,
+                                           uint64_t row_count,
+                                           uint64_t min_k,
+                                           uint32_t span,
+                                           uint32_t hist_elems,
+                                           uint32_t *__restrict__ d_hist,
+                                           const volatile uint32_t *d_abort_flag) {
+    __shared__ uint32_t s_hist[kModeHistSmemBins];
+    __shared__ uint32_t s_cancel;
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t b = tid; b < hist_elems; b += kBlockThreads) s_hist[b] = 0u;
+    __syncthreads();
+
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t cancel_iter = 0u;
+    for (uint64_t blk = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; blk < row_count;
+         blk += block_stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 511u) == 0u) {
+            if (tid == 0u) {
+                s_cancel = tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_cancel != 0u) return;
+        }
+        const uint64_t row = blk + tid;
+        if (row < row_count &&
+            (d_filter_bits_or_null == nullptr || BitmaskValid(d_filter_bits_or_null, row)) &&
+            AggColRowIsValidDev(*d_val_col, row)) {
+            uint64_t eff = row;
+            if (RemapAggRow(d_val_col->indexed_row_ids, eff)) {
+                const uint32_t gid = (d_group_ids_or_null != nullptr) ? d_group_ids_or_null[row] : 0u;
+                const uint32_t bin =
+                    static_cast<uint32_t>(ReadAggIntOrderKeyDev(*d_val_col, eff) - min_k);
+                atomicAdd(&s_hist[gid * span + bin], 1u);
+            }
+        }
+    }
+    __syncthreads();
+    for (uint32_t b = tid; b < hist_elems; b += kBlockThreads) {
+        const uint32_t c = s_hist[b];
+        if (c != 0u) atomicAdd(&d_hist[b], c);
+    }
+}
+
+__global__ void ModeIntHistScatterKernel(const AggColDev *__restrict__ d_val_col,
+                                         const uint32_t *__restrict__ d_group_ids_or_null,
+                                         const uint64_t *__restrict__ d_filter_bits_or_null,
+                                         uint64_t row_count,
+                                         uint64_t min_k,
+                                         uint64_t span,
+                                         uint32_t *__restrict__ d_hist,
+                                         const volatile uint32_t *d_abort_flag) {
+    __shared__ uint32_t s_key[kModeHistCombSlots];
+    __shared__ uint32_t s_cnt[kModeHistCombSlots];
+    __shared__ uint32_t s_cancel;
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t b = tid; b < kModeHistCombSlots; b += kBlockThreads) {
+        s_key[b] = 0xFFFFFFFFu;
+        s_cnt[b] = 0u;
+    }
+    __syncthreads();
+
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t cancel_iter = 0u;
+    for (uint64_t blk = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; blk < row_count;
+         blk += block_stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 511u) == 0u) {
+            if (tid == 0u) {
+                s_cancel = tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_cancel != 0u) return;
+        }
+        const uint64_t row = blk + tid;
+        if (row < row_count &&
+            (d_filter_bits_or_null == nullptr || BitmaskValid(d_filter_bits_or_null, row)) &&
+            AggColRowIsValidDev(*d_val_col, row)) {
+            uint64_t eff = row;
+            if (RemapAggRow(d_val_col->indexed_row_ids, eff)) {
+                const uint32_t gid =
+                    (d_group_ids_or_null != nullptr) ? d_group_ids_or_null[row] : 0u;
+                const uint32_t idx = static_cast<uint32_t>(
+                    static_cast<uint64_t>(gid) * span +
+                    (ReadAggIntOrderKeyDev(*d_val_col, eff) - min_k));
+                const uint32_t h = (idx * 2654435761u) >> 21u;
+                const uint32_t prev = atomicCAS(&s_key[h], 0xFFFFFFFFu, idx);
+                if (prev == 0xFFFFFFFFu || prev == idx) {
+                    atomicAdd(&s_cnt[h], 1u);
+                } else {
+                    atomicAdd(&d_hist[idx], 1u);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (uint32_t b = tid; b < kModeHistCombSlots; b += kBlockThreads) {
+        const uint32_t c = s_cnt[b];
+        if (c != 0u) atomicAdd(&d_hist[s_key[b]], c);
+    }
+}
+
+__global__ void ModeIntArgmaxHistKernel(const uint32_t *__restrict__ d_hist,
+                                        uint64_t num_groups,
+                                        uint64_t min_k,
+                                        uint64_t span,
+                                        int32_t dtype,
+                                        void *__restrict__ d_out_data,
+                                        uint8_t *__restrict__ d_valid_u8,
+                                        uint32_t *__restrict__ d_tied_cnt,
+                                        uint32_t *__restrict__ d_any_null,
+                                        uint32_t *__restrict__ d_any_tie) {
+    __shared__ uint32_t s_cnt[kBlockThreads];
+    __shared__ uint32_t s_bin[kBlockThreads];
+    __shared__ uint8_t s_tie[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+
+    for (uint64_t g = static_cast<uint64_t>(blockIdx.x); g < num_groups; g += gridDim.x) {
+        const uint32_t *row_hist = d_hist + g * span;
+        uint32_t best_c = 0u;
+        uint32_t best_b = 0u;
+        uint8_t tied = 0u;
+        for (uint64_t b = tid; b < span; b += kBlockThreads) {
+            const uint32_t c = row_hist[b];
+            if (c > best_c) {
+                best_c = c;
+                best_b = static_cast<uint32_t>(b);
+                tied = 0u;
+            } else if (c == best_c && best_c > 0u) {
+                tied = 1u;
+                if (static_cast<uint32_t>(b) < best_b) best_b = static_cast<uint32_t>(b);
+            }
+        }
+        s_cnt[tid] = best_c;
+        s_bin[tid] = best_b;
+        s_tie[tid] = tied;
+        __syncthreads();
+
+        for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                const uint32_t cb = s_cnt[tid + s];
+                const uint32_t ca = s_cnt[tid];
+                if (cb > ca) {
+                    s_cnt[tid] = cb;
+                    s_bin[tid] = s_bin[tid + s];
+                    s_tie[tid] = s_tie[tid + s];
+                } else if (cb == ca && ca > 0u) {
+                    s_tie[tid] = 1u;
+                    if (s_bin[tid + s] < s_bin[tid]) s_bin[tid] = s_bin[tid + s];
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0u) {
+            if (s_cnt[0] == 0u) {
+                StoreAggIntOrderKeyDev(dtype, d_out_data, g,
+                                       IsSignedIntModeDType(dtype) ? (1ULL << 63u) : 0ULL);
+                d_valid_u8[g] = 0u;
+                d_tied_cnt[g] = 0u;
+                atomicOr(d_any_null, 1u);
+            } else {
+                StoreAggIntOrderKeyDev(dtype, d_out_data, g,
+                                       min_k + static_cast<uint64_t>(s_bin[0]));
+                d_valid_u8[g] = 1u;
+                d_tied_cnt[g] = (s_tie[0] != 0u) ? s_cnt[0] : 0u;
+                if (s_tie[0] != 0u) atomicOr(d_any_tie, 1u);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void ModeIntTieBreakScanKernel(const AggColDev *__restrict__ d_val_col,
+                                          const uint32_t *__restrict__ d_group_ids_or_null,
+                                          const uint64_t *__restrict__ d_filter_bits_or_null,
+                                          uint64_t row_count,
+                                          uint64_t min_k,
+                                          uint64_t span,
+                                          const uint32_t *__restrict__ d_hist,
+                                          const uint32_t *__restrict__ d_tied_cnt,
+                                          uint32_t *__restrict__ d_win_row,
+                                          const volatile uint32_t *d_abort_flag) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t cancel_iter = 0u;
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         row < row_count; row += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u &&
+            tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
+        const uint32_t gid = (d_group_ids_or_null != nullptr) ? d_group_ids_or_null[row] : 0u;
+        const uint32_t tc = d_tied_cnt[gid];
+        if (tc == 0u) continue;
+        if (d_filter_bits_or_null != nullptr && !BitmaskValid(d_filter_bits_or_null, row)) {
+            continue;
+        }
+        if (!AggColRowIsValidDev(*d_val_col, row)) continue;
+        uint64_t eff = row;
+        if (!RemapAggRow(d_val_col->indexed_row_ids, eff)) continue;
+        const uint64_t bin = ReadAggIntOrderKeyDev(*d_val_col, eff) - min_k;
+        if (d_hist[static_cast<uint64_t>(gid) * span + bin] == tc) {
+            atomicMin(&d_win_row[gid], static_cast<uint32_t>(row));
+        }
+    }
+}
+
+__global__ void ModeIntTieBreakFixupKernel(const AggColDev *__restrict__ d_val_col,
+                                           const uint32_t *__restrict__ d_tied_cnt,
+                                           const uint32_t *__restrict__ d_win_row,
+                                           uint64_t num_groups,
+                                           int32_t dtype,
+                                           void *__restrict__ d_out_data) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         g < num_groups; g += stride) {
+        if (d_tied_cnt[g] == 0u) continue;
+        const uint32_t r = d_win_row[g];
+        if (r == 0xFFFFFFFFu) continue;
+        uint64_t eff = static_cast<uint64_t>(r);
+        if (RemapAggRow(d_val_col->indexed_row_ids, eff)) {
+            StoreAggIntOrderKeyDev(dtype, d_out_data, g, ReadAggIntOrderKeyDev(*d_val_col, eff));
+        }
+    }
+}
+
+__global__ void PackModeValidBitsKernel(const uint8_t *__restrict__ d_valid_u8,
+                                        uint64_t num_groups,
+                                        uint64_t *__restrict__ d_valid_bits) {
+    const uint64_t num_words = NumBitmaskWords(num_groups);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         w < num_words; w += stride) {
+        const uint64_t base = w << 6u;
+        const uint64_t rem = num_groups - base;
+        const uint32_t lim = (rem < 64ULL) ? static_cast<uint32_t>(rem) : 64u;
+        uint64_t word = 0ULL;
+        for (uint32_t b = 0u; b < lim; ++b) {
+            if (d_valid_u8[base + b] != 0u) word |= (1ULL << b);
+        }
+        d_valid_bits[w] = word;
+    }
+}
+
+int32_t TryRunModeIntHistFastPath(const TenzzaMultiQuantileModeSpec *spec,
+                                  const AggColDev *d_val_col,
+                                  const volatile uint32_t *d_abort_flag,
+                                  TenzzaColumnView *dst_out,
+                                  int32_t device_id,
+                                  bool &handled_out) {
+    handled_out = false;
+    const uint64_t row_count = spec->row_count;
+    const uint64_t num_groups = spec->num_groups;
+    const int32_t dtype = spec->value_col->dtype;
+    if (num_groups == 0ULL || num_groups > kModeHistMaxGroups || row_count > 0xFFFFFFFEULL ||
+        !IsFixedIntModeDType(dtype)) {
+        return TENZZA_AGG_OK;
+    }
+    const uint32_t width = FixedScalarWidth(dtype);
+    if (width == 0u) return TENZZA_AGG_OK;
+
+    // Pass 1: O(N) min/max order-key reduction + OOB check over active non-NULL rows.
+    ScopedDevBuf d_minmax(device_id);
+    ScopedDevBuf d_flags(device_id);
+    if (!d_minmax.Alloc(2u * sizeof(unsigned long long)) ||
+        !d_flags.Alloc(2u * sizeof(uint32_t))) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    const unsigned long long h_init_mm[2] = {~0ULL, 0ULL};
+    if (tenzza_memcpy_h2d(d_minmax.ptr, h_init_mm, sizeof(h_init_mm), device_id) !=
+            TENZZA_PRIM_OK ||
+        tenzza_device_memset(d_flags.ptr, 0, 2u * sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    auto *d_mm_ptr = d_minmax.As<unsigned long long>();
+    auto *d_fl_ptr = d_flags.As<uint32_t>();
+    ModeIntMinMaxKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
+        d_val_col, spec->d_group_ids_or_null, spec->d_filter_bits_or_null, row_count, num_groups,
+        d_mm_ptr, d_mm_ptr + 1, d_fl_ptr, d_fl_ptr + 1, d_abort_flag);
+    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    int32_t wrc = SyncDefaultCooperative();
+    if (wrc != TENZZA_AGG_OK) return wrc;
+
+    unsigned long long h_mm[2] = {~0ULL, 0ULL};
+    uint32_t h_fl[2] = {0u, 0u};
+    if (tenzza_memcpy_d2h(h_mm, d_minmax.ptr, sizeof(h_mm), device_id) != TENZZA_PRIM_OK ||
+        tenzza_memcpy_d2h(h_fl, d_flags.ptr, sizeof(h_fl), device_id) != TENZZA_PRIM_OK) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    if (h_fl[1] != 0u) {
+        handled_out = true;
+        return TENZZA_AGG_ERR_INVALID_ARG;
+    }
+    if (h_fl[0] == 0u) {
+        handled_out = true;
+        return EmitEmptyOrAllNullScalar(dtype, num_groups, dst_out, device_id);
+    }
+
+    const uint64_t min_k = static_cast<uint64_t>(h_mm[0]);
+    const uint64_t max_k = static_cast<uint64_t>(h_mm[1]);
+    const uint64_t diff = max_k - min_k; // overflow-safe unsigned difference
+    if (diff >= kModeHistMaxSpan) return TENZZA_AGG_OK;
+    const uint64_t span = diff + 1ULL;
+
+    uint64_t hist_elems = 0ULL;
+    uint64_t hist_bytes = 0ULL;
+    if (MulOverflowU64(num_groups, span, &hist_elems) ||
+        MulOverflowU64(hist_elems, sizeof(uint32_t), &hist_bytes)) {
+        return TENZZA_AGG_OK;
+    }
+    const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(device_id);
+    const uint64_t hard_cap = (span <= 256ULL) ? (128ULL << 20) : (64ULL << 20);
+    const uint64_t budget_cap = std::min<uint64_t>(hard_cap, eff_free / 4ULL);
+    const uint64_t aux_bytes =
+        num_groups * (static_cast<uint64_t>(width) + sizeof(uint32_t) + sizeof(uint8_t)) +
+        NumBitmaskWords(num_groups) * sizeof(uint64_t);
+    if (eff_free == 0ULL || hist_bytes > budget_cap || hist_bytes + aux_bytes > eff_free / 2ULL) {
+        return TENZZA_AGG_OK;
+    }
+
+    // Pass 2: Allocate and populate O(N) dense [num_groups x span] histogram.
+    ScopedDevBuf d_hist(device_id);
+    ScopedDevBuf d_out_data(device_id);
+    ScopedDevBuf d_valid_u8(device_id);
+    ScopedDevBuf d_tied_cnt(device_id);
+    if (!d_hist.Alloc(hist_bytes) ||
+        !d_out_data.Alloc(num_groups * static_cast<uint64_t>(width)) ||
+        !d_valid_u8.Alloc(num_groups) ||
+        !d_tied_cnt.Alloc(num_groups * sizeof(uint32_t))) {
+        return TENZZA_AGG_OK; // gracefully fall back to sort path if alloc fails
+    }
+    if (tenzza_device_memset(d_hist.ptr, 0, hist_bytes, device_id) != TENZZA_PRIM_OK ||
+        tenzza_device_memset(d_flags.ptr, 0, 2u * sizeof(uint32_t), device_id) != TENZZA_PRIM_OK) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+
+    if (hist_elems <= kModeHistSmemBins) {
+        ModeIntHistSmallSmemKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
+            d_val_col, spec->d_group_ids_or_null, spec->d_filter_bits_or_null, row_count, min_k,
+            static_cast<uint32_t>(span), static_cast<uint32_t>(hist_elems), d_hist.As<uint32_t>(),
+            d_abort_flag);
+    } else {
+        ModeIntHistScatterKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
+            d_val_col, spec->d_group_ids_or_null, spec->d_filter_bits_or_null, row_count, min_k,
+            span, d_hist.As<uint32_t>(), d_abort_flag);
+    }
+    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+
+    // Pass 3: Per-group argmax over [0, span) + tie detection.
+    const uint32_t argmax_grid = static_cast<uint32_t>(
+        std::min<uint64_t>(num_groups, static_cast<uint64_t>(kMaxGridBlocks)));
+    ModeIntArgmaxHistKernel<<<argmax_grid, kBlockThreads, 0, nullptr>>>(
+        d_hist.As<uint32_t>(), num_groups, min_k, span, dtype, d_out_data.ptr,
+        d_valid_u8.As<uint8_t>(), d_tied_cnt.As<uint32_t>(), d_fl_ptr, d_fl_ptr + 1);
+    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    wrc = SyncDefaultCooperative();
+    if (wrc != TENZZA_AGG_OK) return wrc;
+
+    uint32_t h_post[2] = {0u, 0u}; // [0]=any_null, [1]=any_tie
+    if (tenzza_memcpy_d2h(h_post, d_flags.ptr, sizeof(h_post), device_id) != TENZZA_PRIM_OK) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+
+    // Pass 4 (only when >=1 group has a max-count tie): exact earliest-row tie-break
+    // matching DuckDB 1.3.0 mode.cpp and MODE(x ORDER BY ...) bit-for-bit.
+    if (h_post[1] != 0u) {
+        ScopedDevBuf d_win_row(device_id);
+        const uint64_t win_bytes = num_groups * sizeof(uint32_t);
+        if (!d_win_row.Alloc(win_bytes)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (tenzza_device_memset(d_win_row.ptr, 0xFF, win_bytes, device_id) != TENZZA_PRIM_OK) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        ModeIntTieBreakScanKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
+            d_val_col, spec->d_group_ids_or_null, spec->d_filter_bits_or_null, row_count, min_k,
+            span, d_hist.As<uint32_t>(), d_tied_cnt.As<uint32_t>(), d_win_row.As<uint32_t>(),
+            d_abort_flag);
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        ModeIntTieBreakFixupKernel<<<GridBlocksFor(num_groups), kBlockThreads, 0, nullptr>>>(
+            d_val_col, d_tied_cnt.As<uint32_t>(), d_win_row.As<uint32_t>(), num_groups, dtype,
+            d_out_data.ptr);
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        wrc = SyncDefaultCooperative();
+        if (wrc != TENZZA_AGG_OK) return wrc;
+    }
+
+    ScopedDevBuf d_valid_bits(device_id);
+    if (h_post[0] != 0u) {
+        const uint64_t valid_bytes = NumBitmaskWords(num_groups) * sizeof(uint64_t);
+        if (!d_valid_bits.Alloc(valid_bytes)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        PackModeValidBitsKernel<<<GridBlocksFor(NumBitmaskWords(num_groups)), kBlockThreads, 0,
+                                  nullptr>>>(d_valid_u8.As<uint8_t>(), num_groups,
+                                             d_valid_bits.As<uint64_t>());
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        wrc = SyncDefaultCooperative();
+        if (wrc != TENZZA_AGG_OK) return wrc;
+    }
+
+    *dst_out = TenzzaColumnView{};
+    dst_out->dtype = dtype;
+    dst_out->storage_kind = TENZZA_STORAGE_FLAT;
+    dst_out->row_count = num_groups;
+    dst_out->d_data = d_out_data.Release();
+    if (h_post[0] != 0u) {
+        dst_out->d_valid_bits = static_cast<uint64_t *>(d_valid_bits.Release());
+        dst_out->has_nulls = 1u;
+    } else {
+        dst_out->has_nulls = 0u;
+    }
+    handled_out = true;
+    return TENZZA_AGG_OK;
+}
 
 __global__ void BuildNonNullActiveMaskKernel(const AggColDev *__restrict__ d_val_col,
                                              const uint32_t *__restrict__ d_group_ids_or_null,
@@ -493,6 +1046,16 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
+    const volatile uint32_t *d_abort_flag = tenzza::runtime::GetActiveThreadCancelFlag();
+
+    // Fast path: general O(N) small-domain range histogram for grouped/ungrouped MODE(int).
+    if (is_mode && val_col_h.mode == 0u && IsFixedIntModeDType(src_dtype)) {
+        bool hist_handled = false;
+        const int32_t hrc = TryRunModeIntHistFastPath(spec, d_val_col.As<AggColDev>(), d_abort_flag,
+                                                      dst_out, device_id, hist_handled);
+        if (hist_handled || hrc != TENZZA_AGG_OK) return hrc;
+    }
+
     // Step 1: Compact mask of non-null, filter-passing rows.
     const uint64_t mask_bytes = NumBitmaskWords(row_count) * sizeof(uint64_t);
     ScopedDevBuf d_active_mask(device_id);
@@ -508,7 +1071,6 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
-    const volatile uint32_t *d_abort_flag = tenzza::runtime::GetActiveThreadCancelFlag();
     BuildNonNullActiveMaskKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
         d_val_col.As<AggColDev>(), spec->d_group_ids_or_null, spec->d_filter_bits_or_null,
         row_count, num_groups, d_active_mask.As<uint64_t>(),

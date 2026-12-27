@@ -8,6 +8,7 @@
 #pragma once
 
 #include "common/telemetry_and_profile.hpp"
+#include "plan/exec_ir.hpp"
 #include "tenzza_primitives_api.h"
 
 #include "duckdb/common/common.hpp"
@@ -84,6 +85,7 @@ public:
     void AttachPlanTelemetry(const GpuPlanWhiteBoxTelemetry &telemetry);
     void RecordAqeTrigger(const AqeTriggerRecord &record);
     void RecordHostFallbackReason(const std::string &reason);
+    void RecordNodeAttribution(const ExecNode &node);
 
     uint32_t BeginGpuSpanOnActiveNode(TenzzaProfilerSpanKind kind, TenzzaStream stream = nullptr);
     void EndGpuSpan(uint32_t span_id, TenzzaStream stream = nullptr);
@@ -142,6 +144,7 @@ private:
     GpuPlanWhiteBoxTelemetry plan_telemetry_;
     std::vector<AqeTriggerRecord> aqe_triggers_;
     std::vector<std::string> host_fallback_reasons_;
+    PlanAttributionMeta attr_meta_;
 };
 
 // Lightweight RAII operator node scope: single nullptr check when profiling is off.
@@ -155,6 +158,7 @@ public:
             active_ = true;
         }
     }
+    ScopedGpuProfileNode(GpuProfileCollector *collector, const char *op_name, const ExecNode &node);
 
     void SetRowsOut(uint64_t rows) { rows_out_ = rows; }
     void SetFallbackReason(const std::string &reason) { fallback_reason_ = reason; }

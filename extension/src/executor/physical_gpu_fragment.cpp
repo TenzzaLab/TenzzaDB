@@ -200,7 +200,7 @@ void ExecuteLimitStage(ClientContext &ctx, const ColumnDataCollection &in, const
         const idx_t n = ic.size(); if (!n) continue;
         if (seen + n <= skip) { seen += n; continue; }
         const idx_t s0 = seen < skip ? (skip - seen) : 0; idx_t tk = n - s0;
-        if (hlim && em + tk > max_e) tk = max_e - em; seen += n; if (!tk) break;
+        if (hlim && em + tk > max_e) { tk = max_e - em; } seen += n; if (!tk) break;
         oc.Reset();
         if (!s0 && tk == n) for (idx_t c = 0; c < ic.ColumnCount(); ++c) oc.data[c].Reference(ic.data[c]);
         else { SelectionVector sel(tk); for (idx_t i = 0; i < tk; ++i) sel.set_index(i, s0 + i); for (idx_t c = 0; c < ic.ColumnCount(); ++c) oc.data[c].Slice(ic.data[c], sel, tk); }
@@ -233,7 +233,7 @@ void ExecuteOrderOrTopNStage(ClientContext &ctx, const ColumnDataCollection &in,
     ColumnDataScanState ss; in.InitializeScan(ss); DataChunk ic, kc; in.InitializeScanChunk(ic); if (no) kc.Initialize(ctx, kt);
     std::vector<std::vector<Value>> rows, keys; const bool hp = !st.order_projections.empty(); const idx_t ocols = hp ? st.order_projections.size() : in.ColumnCount();
     while (in.Scan(ss, ic)) {
-        if (!ic.size()) continue; if (no) { kc.Reset(); kex.Execute(ic, kc); }
+        if (!ic.size()) { continue; } if (no) { kc.Reset(); kex.Execute(ic, kc); }
         for (idx_t r = 0; r < ic.size(); ++r) {
             std::vector<Value> row, kr;
             for (idx_t c = 0; c < ocols; ++c) row.push_back(ic.GetValue(hp ? st.order_projections[c] : c, r));
@@ -248,7 +248,7 @@ void ExecuteOrderOrTopNStage(ClientContext &ctx, const ColumnDataCollection &in,
             for (size_t k = 0; k < no; ++k) {
                 const Value &a = keys[l][k], &b = keys[r][k]; const bool an = a.IsNull(), bn = b.IsNull();
                 if (an || bn) { if (an && bn) continue; return (st.orders[k].null_order == OrderByNullType::NULLS_FIRST) ? an : bn; }
-                if (a == b) continue; return (st.orders[k].type == OrderType::DESCENDING) ? (b < a) : (a < b);
+                if (a == b) { continue; } return (st.orders[k].type == OrderType::DESCENDING) ? (b < a) : (a < b);
             }
             return false;
         });
@@ -373,7 +373,9 @@ uint64_t QueryLiveVramBudgetZeroAlloc(int32_t device_id, uint64_t &live_out) {
 
 bool HasSelectiveDescendantFast(const ExecNode &n, int depth) {
     if (depth > 32) return false;
-    if (n.kind == ExecNodeKind::FILTER || n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::DISTINCT || n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N) return true;
+    if (n.kind == ExecNodeKind::FILTER || n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::DISTINCT ||
+        n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::DELIM_JOIN ||
+        n.kind == ExecNodeKind::DELIM_GET || n.kind == ExecNodeKind::MATERIALIZED_CTE || n.kind == ExecNodeKind::CTE_REF) return true;
     if ((n.kind == ExecNodeKind::SEQ_SCAN || n.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) && (!n.expressions.empty() || (n.table_filters && !n.table_filters->filters.empty()))) return true;
     for (size_t i = 0u; i < n.children.size(); ++i) if (n.children[i] && HasSelectiveDescendantFast(*n.children[i], depth + 1)) return true;
     return false;
@@ -381,10 +383,10 @@ bool HasSelectiveDescendantFast(const ExecNode &n, int depth) {
 
 bool CheckSelectorVramPrecheckRecursive(const ExecNode &n, uint64_t budget, bool under_lim, int depth, uint64_t &req_out, std::string &reason_out) {
     if (depth > 48) return false;
-    const uint64_t est = std::max<uint64_t>(n.phys_plan.estimated_vram_bytes, n.est_stats.est_vram_bytes);
+    const uint64_t est = (n.phys_plan.estimated_vram_bytes > 0ULL) ? n.phys_plan.estimated_vram_bytes : n.est_stats.est_vram_bytes;
     if (n.phys_plan.skip_gpu_over_vram) { req_out = std::max<uint64_t>(est, budget + 1ULL); reason_out = "VRAM_PRECHECK_BREAKER_EXCEEDS_BUDGET (selector skip_gpu_over_vram)"; return true; }
     const bool next_lim = under_lim || ((n.kind == ExecNodeKind::LIMIT || n.kind == ExecNodeKind::TOP_N) && n.has_limit && n.limit_val >= 0);
-    bool indiv = (n.kind == ExecNodeKind::ORDER_BY && !under_lim) || n.kind == ExecNodeKind::CROSS_PRODUCT || n.kind == ExecNodeKind::SET_OP ||
+    bool indiv = (n.kind == ExecNodeKind::ORDER_BY && !under_lim) || n.kind == ExecNodeKind::CROSS_PRODUCT ||
                  n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::ASOF_JOIN;
     if (!indiv && n.kind == ExecNodeKind::WINDOW && !n.has_qualify_topk && !n.expressions.empty()) {
         indiv = true;
@@ -500,13 +502,13 @@ bool IsFragmentForceCpuFallbackEnabled() {
 LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> ob, vector<LogicalType> ot, idx_t er,
                                        shared_ptr<FragmentPlan> fp, shared_ptr<FragmentLeafSourceSpec> ls, shared_ptr<TenzzaClientContextState> hs)
     : output_bindings(std::move(ob)), output_types(std::move(ot)), estimated_rows(er), fragment_plan(std::move(fp)), leaf_spec(std::move(ls)), hook_state(std::move(hs)) {
-    types = output_types; has_estimated_cardinality = true; estimated_cardinality = estimated_rows;
+    types = output_types; InitDuckDbLogicalOpCardinality(*this, estimated_rows);
 }
 
 LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> ob, vector<LogicalType> ot, idx_t er,
                                        shared_ptr<FragmentPlan> fp, shared_ptr<FragmentStreamingOpSpec> ss, unique_ptr<LogicalOperator> ch, shared_ptr<TenzzaClientContextState> hs)
     : output_bindings(std::move(ob)), output_types(std::move(ot)), estimated_rows(er), fragment_plan(std::move(fp)), streaming_spec(std::move(ss)), hook_state(std::move(hs)) {
-    types = output_types; has_estimated_cardinality = true; estimated_cardinality = estimated_rows;
+    types = output_types; InitDuckDbLogicalOpCardinality(*this, estimated_rows);
     if (ch) children.push_back(std::move(ch));
 }
 
@@ -614,18 +616,14 @@ const char *ExplainPhysicalStrategyName(const ExecNode &n) {
     if (n.kind == ExecNodeKind::SEQ_SCAN || n.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) return kScan[static_cast<size_t>(p.scan_strategy) % 5u];
     return ExplainExprTierLabel(p.expr_tier, p.selected_variant);
 }
-void CollectExecWhiteBoxRecursive(const ExecNode &n, int depth, std::string &so, const ExecNode *&po, int &bs) {
+void CollectExecWhiteBoxRecursive(const ExecNode &n, int depth, std::string &so) {
     if (depth > 64) return;
     const auto &p = n.phys_plan;
     if (p.cost_selected) {
         if (!so.empty()) so.append("; ");
         so.append(ExplainNodeKindName(n.kind)).append(":").append(ExplainPhysicalStrategyName(n)).append("(").append(p.selected_variant.empty() ? "default" : p.selected_variant).append("|").append(ExplainExprTierLabel(p.expr_tier, p.selected_variant)).append(")");
-        const bool hc = p.unified_cost_selected_ms > 0.0 || p.unified_cost_alt_ms > 0.0 || !p.unified_cost_alt_strategy.empty();
-        const bool br = (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN || n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY || n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT);
-        const int sc = (hc ? 100 : 0) + (br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) + (!p.distribution_policy.empty() ? 5 : 0) + (!p.shape_encoding_policy.empty() ? 3 : 0);
-        if (sc > bs) { bs = sc; po = &n; }
     }
-    for (size_t i = 0u; i < n.children.size(); ++i) if (n.children[i]) CollectExecWhiteBoxRecursive(*n.children[i], depth + 1, so, po, bs);
+    for (size_t i = 0u; i < n.children.size(); ++i) if (n.children[i]) CollectExecWhiteBoxRecursive(*n.children[i], depth + 1, so);
 }
 void AppendWhiteBoxExplainParams(const shared_ptr<FragmentPlan> &plan, const shared_ptr<TenzzaClientContextState> &hs,
                                  ExecutionTier compiled_tier, const std::string &compiled_disabled_rules,
@@ -636,18 +634,28 @@ void AppendWhiteBoxExplainParams(const shared_ptr<FragmentPlan> &plan, const sha
     pt.disabled_rules = compiled_disabled_rules;
     FormatLogicalFragmentExplainParams(pt, r);
     if (plan && plan->exec_root) {
-        std::string strats; const ExecNode *pri = nullptr; int bs = -1;
-        CollectExecWhiteBoxRecursive(*plan->exec_root, 0, strats, pri, bs);
+        std::string strats;
+        CollectExecWhiteBoxRecursive(*plan->exec_root, 0, strats);
         if (!strats.empty()) r["physical_strategies"] = strats;
+        const ExecNode *pri = SelectPrimaryExecNodeInTree(*plan->exec_root);
         if (pri) {
             const auto &pp = pri->phys_plan;
-            if (!pp.shape_encoding_policy.empty()) r["shape_encoding_policy"] = pp.shape_encoding_policy;
-            if (!pp.distribution_policy.empty()) r["distribution_policy"] = pp.distribution_policy;
-            if (pp.unified_cost_selected_ms > 0.0 || pp.unified_cost_alt_ms > 0.0 || !pp.unified_cost_alt_strategy.empty()) {
-                r["unified_cost_selected_ms"] = FormatMs3(pp.unified_cost_selected_ms);
-                if (pp.unified_cost_alt_ms > 0.0 || !pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_ms"] = FormatMs3(pp.unified_cost_alt_ms);
-                if (!pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_strategy"] = pp.unified_cost_alt_strategy;
+            if (pp.cost_selected) {
+                if (!pp.shape_encoding_policy.empty()) r["shape_encoding_policy"] = pp.shape_encoding_policy;
+                if (!pp.distribution_policy.empty()) r["distribution_policy"] = pp.distribution_policy;
+                if (pp.unified_cost_selected_ms > 0.0 || pp.unified_cost_alt_ms > 0.0 || !pp.unified_cost_alt_strategy.empty()) {
+                    r["unified_cost_selected_ms"] = FormatMs3(pp.unified_cost_selected_ms);
+                    if (pp.unified_cost_alt_ms > 0.0 || !pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_ms"] = FormatMs3(pp.unified_cost_alt_ms);
+                    if (!pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_strategy"] = pp.unified_cost_alt_strategy;
+                }
             }
+            const char *dkey = ActiveDispatchFieldKey(pri->kind);
+            const char *dval = ActiveDispatchName(pri->kind, pp);
+            r["dispatch"] = dval;
+            if (std::strcmp(dkey, "dispatch") != 0) r[dkey] = dval;
+            r["aot_gate_class"] = ToString(pp.aot_gate_class);
+            r["data_feature_trust"] = ToString(pp.data_feature_trust);
+            r["owner_component"] = OwnerTag(pp.owner_component);
         }
     }
     auto aqe = pt.aqe_triggers; auto fb = pt.host_fallback_reasons;
@@ -792,7 +800,7 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                     runtime_telemetry.executed_variant = fb ? string("cpu_fallback") : fragment_plan->selected_variant; runtime_telemetry.storage_backend = "duckdb";
                     if (ShouldProfileQueryExecution(context.client)) {
                         auto sn = BuildSingleNodeProfileSnapshot("SUBTREE_MULTI_AGG", fb ? "cpu_fallback" : fragment_plan->selected_variant.c_str(), fb ? "subtree_cpu_fallback" : nullptr, ms, 0ULL, static_cast<uint64_t>(gstate.output.Count()), stats_state);
-                        if (hook_state) hook_state->SetLastProfile(sn.json, sn.text); runtime_telemetry.profile_compact_tree = sn.compact_tree;
+                        if (hook_state) { hook_state->SetLastProfile(sn.json, sn.text); } runtime_telemetry.profile_compact_tree = sn.compact_tree;
                     }
                     if (stats_state) { runtime_telemetry.rg_pruned = stats_state->rg_pruned.load(std::memory_order_relaxed); runtime_telemetry.rg_loaded = stats_state->rg_loaded.load(std::memory_order_relaxed); }
                 } else if (leaf_spec) {
@@ -806,7 +814,7 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                         runtime_telemetry.storage_backend = StorageBackendKindToName(leaf_spec->storage_backend);
                         if (ShouldProfileQueryExecution(context.client)) {
                             auto sn = BuildSingleNodeProfileSnapshot("LEAF_SOURCE", fcpu ? "cpu_fallback" : "leaf_source", nullptr, ms, static_cast<uint64_t>(scanned.Count()), static_cast<uint64_t>(gstate.output.Count()), shared_ptr<TenzzaStorageStatsState>());
-                            if (hook_state) hook_state->SetLastProfile(sn.json, sn.text); runtime_telemetry.profile_compact_tree = sn.compact_tree;
+                            if (hook_state) { hook_state->SetLastProfile(sn.json, sn.text); } runtime_telemetry.profile_compact_tree = sn.compact_tree;
                         }
                     }
                     if (hook_state) {

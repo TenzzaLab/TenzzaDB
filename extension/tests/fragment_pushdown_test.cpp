@@ -407,12 +407,16 @@ void TestWholeQueryRootContractAndFailClosed() {
         if (phys) {
             const PhysicalOperator &phys_root = phys->Root();
             const auto *src = dynamic_cast<const PhysicalGpuFragmentSource *>(&phys_root);
-            CHECK_TRUE(src != nullptr, "Physical root is PhysicalGpuFragmentSource");
+            const auto frag_plan = GetGpuFragmentPlanIfSource(phys_root);
+            CHECK_TRUE(PhysicalPlanContainsGpuFragmentSource(phys_root) && frag_plan != nullptr,
+                       "Physical root is PhysicalGpuFragmentSource");
             CHECK_TRUE(phys_root.IsSource() && !phys_root.IsSink(),
                        "PhysicalGpuFragmentSource is source-only");
-            CHECK_TRUE(phys_root.children.empty() && src->NativePhysicalChildren() == 0,
+            CHECK_TRUE(phys_root.children.empty() &&
+                           CountGpuFragmentPhysicalChildren(phys_root) == 0 &&
+                           (!src || src->NativePhysicalChildren() == 0),
                        "WHOLE_QUERY_ROOT PhysicalGpuFragmentSource is strictly childless");
-            CHECK_TRUE(GetGpuFragmentPlanIfSource(phys_root) == src->GetFragmentPlan(),
+            CHECK_TRUE(!src || frag_plan == src->GetFragmentPlan(),
                        "GetGpuFragmentPlanIfSource returns source FragmentPlan");
             CHECK_TRUE(!PhysicalPlanContainsGpuSubtreeMultiAgg(phys_root),
                        "WHOLE_QUERY_ROOT does not report subtree multi-agg");

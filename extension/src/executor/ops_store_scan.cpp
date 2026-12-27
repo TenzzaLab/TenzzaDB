@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Thin cross-TU store-scan forwarders into `executor/operators/scan_source.{hpp,cpp}` plus
-// fused conditional zero-literal VARCHAR store-scan projection (Slice S-4C2).
-// Strict -std=c++11; ZERO optimizer/ includes; Tier-2 policy via PhysicalNodePlan/ExecutionTier.
+// fused conditional zero-literal VARCHAR store-scan projection.
+// Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b);
+// ZERO non-alias Try* defs (SC-19a).
 
 #include "executor/ops_internal.hpp"
+#include "executor/chunked_varchar_ops.hpp"
 #include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "abi/column_bridge.hpp"
@@ -29,13 +31,6 @@ namespace tenzza {
 
 namespace {
 
-struct CondZeroLitVarcharCaseSpec {
-    bool active, col_on_then, lit_is_null;
-    const Expression *when_expr;
-    size_t src_slot;
-    CondZeroLitVarcharCaseSpec() : active(false), col_on_then(true), lit_is_null(false), when_expr(nullptr), src_slot(0u) {}
-};
-
 TenzzaColumnView MakeValidMaskView(uint64_t *bits, uint64_t n) {
     TenzzaColumnView v; std::memset(&v, 0, sizeof(v));
     v.d_valid_bits = bits; v.row_count = n; v.dtype = TENZZA_DTYPE_U8;
@@ -47,37 +42,14 @@ TenzzaColumnView MakeValidMaskView(uint64_t *bits, uint64_t n) {
 
 namespace ops_detail {
 
-bool CollectStoreScanFilterSpecsAndPreds(const StoreScanSource &src, const ExecNode &scan_node,
-                                         const ExecNode *extra_filter_or_null,
-                                         const std::vector<StoreColSpec> &scan_out_specs,
-                                         std::vector<StoreColSpec> &filter_specs,
-                                         vector<ColumnBinding> &filter_bindings,
-                                         vector<unique_ptr<Expression>> &all_preds,
-                                         std::vector<uint8_t> &filter_slot_used) {
-    return scan_source_detail::CollectStoreScanFilterSpecsAndPredsCore(
-        src, scan_node, extra_filter_or_null, scan_out_specs, filter_specs, filter_bindings, all_preds, filter_slot_used);
+bool CollectStoreScanFilterSpecsAndPreds(const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, std::vector<StoreColSpec> &filter_specs, vector<ColumnBinding> &filter_bindings, vector<unique_ptr<Expression>> &all_preds, std::vector<uint8_t> &filter_slot_used) {
+    return scan_source_detail::CollectStoreScanFilterSpecsAndPredsCore(src, scan_node, extra_filter_or_null, scan_out_specs, filter_specs, filter_bindings, all_preds, filter_slot_used);
 }
-
-bool TryEvalStoreScanFiltersToSelection(ExecRuntimeState &state, const StoreScanSource &src,
-                                        const ExecNode &scan_node, const ExecNode *extra_filter_or_null,
-                                        const std::vector<StoreColSpec> &scan_out_specs,
-                                        std::unordered_map<uint32_t, DeviceColumn> &resident_refs,
-                                        bool &has_selection_out, DeviceBuffer &d_surv_ids_out,
-                                        uint64_t &surviving_out, DeviceColumn *pred_out_or_null,
-                                        bool skip_select_nonzero, bool allow_varchar_lazy_mask,
-                                        bool defer_select_nonzero_for_lazy_mask,
-                                        DeviceBuffer *bitmask_out_or_null) {
-    return scan_source_detail::TryEvalStoreScanFiltersToSelectionCore(
-        state, src, scan_node, extra_filter_or_null, scan_out_specs, resident_refs, has_selection_out,
-        d_surv_ids_out, surviving_out, pred_out_or_null, skip_select_nonzero, allow_varchar_lazy_mask,
-        defer_select_nonzero_for_lazy_mask, bitmask_out_or_null);
+bool EvalStoreScanFiltersToSelection(ExecRuntimeState &state, const StoreScanSource &src, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, const std::vector<StoreColSpec> &scan_out_specs, std::unordered_map<uint32_t, DeviceColumn> &resident_refs, bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null, bool skip_select_nonzero, bool allow_varchar_lazy_mask, bool defer_select_nonzero_for_lazy_mask, DeviceBuffer *bitmask_out_or_null, const PhysicalNodePlan *plan_opt) {
+    return scan_source_detail::EvalStoreScanFiltersToSelectionCore(state, src, scan_node, extra_filter_or_null, scan_out_specs, resident_refs, has_selection_out, d_surv_ids_out, surviving_out, pred_out_or_null, skip_select_nonzero, allow_varchar_lazy_mask, defer_select_nonzero_for_lazy_mask, bitmask_out_or_null, plan_opt);
 }
-
-bool TryExecuteStoreScanOrFilter(ExecRuntimeState &state, const ExecNode &scan_node,
-                                 const ExecNode *extra_filter_or_null, DeviceTable &out_table,
-                                 bool allow_lazy_varchar_mask) {
-    return scan_source_detail::TryExecuteStoreScanOrFilterCore(
-        state, scan_node, extra_filter_or_null, out_table, allow_lazy_varchar_mask);
+bool ExecuteStoreScanOrFilter(ExecRuntimeState &state, const ExecNode &scan_node, const ExecNode *extra_filter_or_null, DeviceTable &out_table, bool allow_lazy_varchar_mask, const PhysicalNodePlan *plan_opt) {
+    return scan_source_detail::ExecuteStoreScanOrFilterCore(state, scan_node, extra_filter_or_null, out_table, allow_lazy_varchar_mask, plan_opt);
 }
 
 void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state, DeviceColumn &gathered_col,
@@ -90,7 +62,7 @@ void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state, DeviceColumn
     state.RecordKernelLaunch(1ULL);
     DeviceBuffer lit_bits;
     if (col_on_then) {
-        lit_bits.Allocate(words * sizeof(uint64_t), state.device_id);
+        lit_bits.Allocate(fused_stage_op::SaturatingMulU64(words, sizeof(uint64_t)), state.device_id);
         TenzzaColumnView vi = MakeValidMaskView(cond_bits.As<uint64_t>(), n),
                          vn = MakeValidMaskView(lit_bits.As<uint64_t>(), n);
         CheckPrimStatus(papi.elementwise_where(TENZZA_EW_VALIDITY_NOT, nullptr, &vi, nullptr, 0LL, 0LL, &vn, state.device_id),
@@ -99,7 +71,7 @@ void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state, DeviceColumn
     } else {
         lit_bits = std::move(cond_bits);
     }
-    DeviceBuffer out_valid(words * sizeof(uint64_t), state.device_id);
+    DeviceBuffer out_valid(fused_stage_op::SaturatingMulU64(words, sizeof(uint64_t)), state.device_id);
     TenzzaColumnView vg = MakeValidMaskView(gathered_col.valid_bits.As<uint64_t>(), n),
                      vl = MakeValidMaskView(lit_bits.As<uint64_t>(), n),
                      vo = MakeValidMaskView(out_valid.As<uint64_t>(), n);
@@ -111,7 +83,14 @@ void UnionValidBitmaskForCondEmptyStrOnGpu(ExecRuntimeState &state, DeviceColumn
     else gathered_col.valid_bits.Reset();
 }
 
-bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
+bool ExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &node,
+                                     DeviceTable &out_table, const PhysicalNodePlan *plan_opt) {
+    const PhysicalNodePlan &plan = (plan_opt != nullptr) ? *plan_opt : node.phys_plan;
+    struct ScopedProjPlan {
+        ExecRuntimeState &st; const PhysicalNodePlan *prev;
+        ScopedProjPlan(ExecRuntimeState &s, const PhysicalNodePlan *p) : st(s), prev(s.active_node_plan) { st.active_node_plan = p; }
+        ~ScopedProjPlan() noexcept { st.active_node_plan = prev; }
+    } proj_plan_guard(state, &plan);
     if (!state.forced_variant.empty() || node.children.size() != 1u || !node.children[0] ||
         node.expressions.empty() || node.expressions.size() != node.output_bindings.size()) return false;
     const ExecNode *ch = node.children[0].get();
@@ -123,7 +102,7 @@ bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode 
     } else return false;
 
     StoreScanSource src;
-    if (!TryResolveStoreScanSource(state, *scan_node, src) || src.total_rows == 0ULL ||
+    if (!ResolveStoreScanSource(state, *scan_node, src) || src.total_rows == 0ULL ||
         src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     std::vector<StoreColSpec> scan_out_specs, final_out_specs;
     if (!ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) return false;
@@ -140,7 +119,7 @@ bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode 
 
     std::unordered_map<uint64_t, size_t> bind_to_slot;
     for (size_t i = 0u; i < final_bindings.size(); ++i) bind_to_slot[PackBindingKey(final_bindings[i])] = i;
-    auto try_zero_lit = [](const Expression *ex, bool &is_null) -> bool {
+    auto match_zero_lit = [](const Expression *ex, bool &is_null) -> bool {
         if (!ex) { is_null = true; return true; }
         if (ex->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
         const Value &v = ex->Cast<BoundConstantExpression>().value;
@@ -148,7 +127,7 @@ bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode 
         if (v.type().id() == LogicalTypeId::VARCHAR && StringValue::Get(v).empty()) { is_null = false; return true; }
         return false;
     };
-    auto try_vslot = [&](const Expression *ex, const LogicalType &exp_t, size_t &slot) -> bool {
+    auto resolve_vslot = [&](const Expression *ex, const LogicalType &exp_t, size_t &slot) -> bool {
         if (!ex) return false;
         size_t idx = final_out_specs.size();
         if (ex->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
@@ -192,10 +171,10 @@ bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode 
             if (ce.case_checks.size() == 1u && ce.case_checks[0].when_expr && ce.case_checks[0].then_expr &&
                 !ce.case_checks[0].when_expr->IsVolatile() && !ce.case_checks[0].when_expr->HasSubquery()) {
                 size_t vs = 0u; bool ln = false;
-                if (try_vslot(ce.case_checks[0].then_expr.get(), ce.return_type, vs) && try_zero_lit(ce.else_expr.get(), ln)) {
+                if (resolve_vslot(ce.case_checks[0].then_expr.get(), ce.return_type, vs) && match_zero_lit(ce.else_expr.get(), ln)) {
                     cspecs[i] = CondZeroLitVarcharCaseSpec(); cspecs[i].active = true; cspecs[i].when_expr = ce.case_checks[0].when_expr.get();
                     cspecs[i].src_slot = vs; cspecs[i].col_on_then = true; cspecs[i].lit_is_null = ln; matched = true;
-                } else if (try_zero_lit(ce.case_checks[0].then_expr.get(), ln) && try_vslot(ce.else_expr.get(), ce.return_type, vs)) {
+                } else if (match_zero_lit(ce.case_checks[0].then_expr.get(), ln) && resolve_vslot(ce.else_expr.get(), ce.return_type, vs)) {
                     cspecs[i] = CondZeroLitVarcharCaseSpec(); cspecs[i].active = true; cspecs[i].when_expr = ce.case_checks[0].when_expr.get();
                     cspecs[i].src_slot = vs; cspecs[i].col_on_then = false; cspecs[i].lit_is_null = ln; matched = true;
                 }
@@ -216,15 +195,21 @@ bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode 
     bool has_sel = false;
     DeviceBuffer d_ids, dbits;
     uint64_t surv = src.total_rows;
-    if (!TryEvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, refs,
-                                            has_sel, d_ids, surv, nullptr, false, false, true, &dbits)) return false;
+    bool flt_ok = false;
+    {
+        ScopedProjPlan fg(state, extra_filter ? &extra_filter->phys_plan : &scan_node->phys_plan);
+        flt_ok = EvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, refs,
+                                                 has_sel, d_ids, surv, nullptr, false, false, true, &dbits,
+                                                 &scan_node->phys_plan);
+    }
+    if (!flt_ok) return false;
     if (has_sel && surv == 0ULL) {
         out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
         return true;
     }
     if (has_sel && d_ids.Empty() && surv > 0ULL) {
         if (dbits.Empty()) return false;
-        d_ids.Allocate(std::min<uint64_t>(surv, src.total_rows) * sizeof(uint32_t), state.device_id);
+        d_ids.Allocate(fused_stage_op::SaturatingMulU64(std::min<uint64_t>(surv, src.total_rows), sizeof(uint32_t)), state.device_id);
         CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, dbits.As<uint64_t>(), src.total_rows,
                                                           d_ids.As<uint32_t>(), &surv, state.device_id),
                         "FusedCondVarcharProj:select_nonzero");
@@ -247,6 +232,7 @@ bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode 
     std::vector<StoreColSpec> ensure_specs;
     std::unordered_set<uint32_t> fseen;
     const uint64_t budget = EstimateCoordinatedStoreBudgetBytes(), cur_res = GetStoreResidentBytesSafe(src);
+    const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     for (size_t i = 0u; i < cspecs.size(); ++i) {
         if (!cspecs[i].active) continue;
         const StoreColSpec &sp = final_out_specs[cspecs[i].src_slot];
@@ -255,6 +241,7 @@ bool TryExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode 
         if (MapStoreLayoutToStorageKind(src.store->has_col(TenzzaColKey{src.table_hash, src.total_rows, sp.cidx, 0u}), true, sk)) {
             refs[sp.cidx] = MakeStoreRefColumn(sp.logical_type, sp.dtype, sk, src.table_hash, src.total_rows, sp.cidx, true, state.device_id);
         } else {
+            if (live_hr == 0ULL) return finish_std();
             uint64_t eb = 0ULL;
             if (has_sel && src.tz && ShouldSelectiveFetchColdTzdbCol(src, sp, out_rows, cur_res, budget, eb)) return finish_std();
             ensure_specs.push_back(sp);

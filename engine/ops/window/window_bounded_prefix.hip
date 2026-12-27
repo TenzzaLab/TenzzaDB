@@ -147,7 +147,7 @@ __global__ void EvalI128PrefixBoundedKernel(
     int32_t fn, int32_t frame_kind, TenzzaWindowBoundedFrameSpec bounds,
     const uint32_t *sorted_rows, const uint32_t *part_ids, const uint32_t *part_starts,
     const uint32_t *peer_ids, const uint32_t *peer_starts,
-    const I128SumState *inc, uint64_t n, int32_t out_dtype,
+    const I128SumState *inc, uint64_t n, int32_t input_dtype, uint64_t avg_scale_bits, int32_t out_dtype,
     void *dst_data, uint8_t *out_valid_flags, uint32_t *status) {
     TENZZA_WIN_GRID_STRIDE(s, n) {
         const uint32_t orig_row = sorted_rows[s];
@@ -187,8 +187,9 @@ __global__ void EvalI128PrefixBoundedKernel(
             static_cast<int64_t *>(dst_data)[orig_row] = fn == TENZZA_WIN_AVG_TIME_TZ
                 ? static_cast<int64_t>(tenzza::runtime::temporal::EncodeTimeTzUtc(ticks)) : ticks;
         } else {
-            double v = I128ToDouble(frame.sum);
-            if (fn == TENZZA_WIN_AVG) v /= static_cast<double>(frame.count);
+            const double v = (fn == TENZZA_WIN_AVG)
+                                 ? FinalizeWindowAverage(frame.sum, frame.count, input_dtype, avg_scale_bits)
+                                 : I128ToDouble(frame.sum);
             if (out_dtype == TENZZA_DTYPE_F32) {
                 static_cast<float *>(dst_data)[orig_row] = static_cast<float>(v);
             } else {
@@ -709,7 +710,8 @@ int32_t EvalIntegralWindow(const WindowOrder &order, const TenzzaWindowSpec &spe
     auto launch = [&](auto wide) {
         EvalI128PrefixBoundedKernel<decltype(wide)::value><<<grid, kBlockThreads, 0, stream>>>(
             spec.func_kind, spec.frame_kind, bounds, order.rows, order.parts, order.part_starts,
-            order.peers, order.peer_starts, prefix, n, dst.dtype, dst.d_data, valid, status);
+            order.peers, order.peer_starts, prefix, n, value.dtype, value.avg_scale_bits,
+            dst.dtype, dst.d_data, valid, status);
     };
     if (value.dtype == TENZZA_DTYPE_I128) launch(std::true_type{});
     else launch(std::false_type{});

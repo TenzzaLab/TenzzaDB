@@ -539,6 +539,8 @@ struct ScanTzdbLocalState : public LocalTableFunctionState {
 
     DataChunk filter_chunk;
     bool has_filter_chunk;
+    DataChunk pending_out;
+    bool has_pending_out;
     unique_ptr<Expression> filter_expr;
     unique_ptr<ExpressionExecutor> filter_executor;
     SelectionVector sel;
@@ -550,6 +552,7 @@ struct ScanTzdbLocalState : public LocalTableFunctionState {
           rg_row_count(0u),
           row_in_rg(0u),
           has_filter_chunk(false),
+          has_pending_out(false),
           sel(STANDARD_VECTOR_SIZE) {}
 };
 
@@ -1077,10 +1080,41 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
                                   : shared_ptr<TenzzaStorageStatsState>();
     ScopedStorageStatsContext scoped_stats(stats_state.get());
 
+    auto emit_or_coalesce_filtered = [&](idx_t sel_cnt) -> bool {
+        // DuckDB 1.3.0 list_extract (used by split_part) converts size==1 outputs into
+        // CONSTANT_VECTOR, corrupting multi-threaded RadixPartitionedHashTable hashing.
+        // Coalesce 1-row filtered chunks with subsequent matches so no non-final chunk has size 1.
+        const idx_t cur_pending = lstate.has_pending_out ? lstate.pending_out.size() : 0u;
+        if (cur_pending == 0u && sel_cnt >= 2u) {
+            output.SetCardinality(sel_cnt);
+            return true;
+        }
+        output.SetCardinality(sel_cnt);
+        output.Flatten();
+        if (!lstate.has_pending_out) {
+            lstate.pending_out.Initialize(context, output.GetTypes());
+            lstate.has_pending_out = true;
+        }
+        lstate.pending_out.Append(output, true);
+        if (lstate.pending_out.size() < 2u) {
+            return false;
+        }
+        output.Reset();
+        output.Append(lstate.pending_out, true);
+        lstate.pending_out.Reset();
+        return true;
+    };
+
     for (;;) {
         if (!lstate.has_rg || lstate.row_in_rg >= lstate.rg_row_count) {
             const size_t pos = gstate.next_rg_cursor.fetch_add(1u, std::memory_order_relaxed);
             if (pos >= gstate.active_rgs.size()) {
+                if (lstate.has_pending_out && lstate.pending_out.size() > 0u) {
+                    output.Reset();
+                    output.Append(lstate.pending_out, true);
+                    lstate.pending_out.Reset();
+                    return;
+                }
                 output.SetCardinality(0);
                 return;
             }
@@ -1097,8 +1131,12 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
         }
 
         const uint32_t remaining = lstate.rg_row_count - lstate.row_in_rg;
+        const idx_t pending_rows = lstate.has_pending_out ? lstate.pending_out.size() : 0u;
+        const idx_t max_emit = (pending_rows < STANDARD_VECTOR_SIZE)
+                                   ? (STANDARD_VECTOR_SIZE - pending_rows)
+                                   : static_cast<idx_t>(1);
         const idx_t emit_count = static_cast<idx_t>(
-            std::min<uint32_t>(remaining, static_cast<uint32_t>(STANDARD_VECTOR_SIZE)));
+            std::min<uint32_t>(remaining, static_cast<uint32_t>(max_emit)));
         if (emit_count == 0u) {
             lstate.has_rg = false;
             continue;
@@ -1140,8 +1178,10 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
                                                    lstate.decoded_cols[i], lstate.rg_row_start,
                                                    cur_row_in_rg, row_sel, sel_cnt, output.data[i]);
                 }
-                output.SetCardinality(sel_cnt);
-                return;
+                if (emit_or_coalesce_filtered(sel_cnt)) {
+                    return;
+                }
+                continue;
             }
 
             output.Reset();
@@ -1181,8 +1221,10 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
                                                lstate.decoded_cols[in_i], lstate.rg_row_start,
                                                cur_row_in_rg, row_sel, sel_cnt, output.data[out_i]);
             }
-            output.SetCardinality(sel_cnt);
-            return;
+            if (emit_or_coalesce_filtered(sel_cnt)) {
+                return;
+            }
+            continue;
         }
 
         // Path 3: Projection pruning without filters.

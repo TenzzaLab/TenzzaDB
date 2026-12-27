@@ -1231,7 +1231,7 @@ bool TryScatterBoolMaskOnGpu(const DeviceColumn &src_bool, const uint32_t *d_row
     return true;
 }
 
-bool TryEvalVNativeEmptyPredToBitmaskOnGpu(const DeviceColumn &col, bool want_non_empty,
+bool EvalVNativeEmptyPredToBitmaskOnGpu(const DeviceColumn &col, bool want_non_empty,
                                            int32_t device_id, DeviceBuffer &bitmask_out) {
     if (col.dtype != TENZZA_DTYPE_VARCHAR || !col.IsDirectStoreRef() ||
         col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
@@ -1288,7 +1288,7 @@ bool TryEvalVNativeEmptyPredToBitmaskOnGpu(const DeviceColumn &col, bool want_no
                            : api.string_eval_compressed(&src_view, op_kind, &pat, nullptr,
                                                         &dst_view, device_id);
     if (rc == TENZZA_STRING_ERR_NON_BINARY_COLLATION) {
-        MapStringEngineStatusToDuckDBException(rc, "TryEvalVNativeEmptyPredToBitmaskOnGpu");
+        MapStringEngineStatusToDuckDBException(rc, "EvalVNativeEmptyPredToBitmaskOnGpu");
     }
     if (rc != TENZZA_STRING_OK) {
         return false;

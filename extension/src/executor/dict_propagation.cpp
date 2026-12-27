@@ -68,16 +68,22 @@ DeviceColumn GatherLutByTransientDictCodesOnGpu(ExecRuntimeState &state, const D
     }
     return out;
 }
-bool LiftDictRefToIdentityTransientDict(const DeviceColumn &src, int32_t device_id, DeviceColumn &dst_out) {
-    if (src.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_REF || src.dtype != TENZZA_DTYPE_VARCHAR || src.device_id != device_id || device_id != 0) {
+bool LiftStoreRefToIdentityTransientDict(const DeviceColumn &src, int32_t device_id,
+                                         bool canonicalize, DeviceColumn &dst_out) {
+    if ((src.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_REF &&
+         src.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF) ||
+        src.dtype != TENZZA_DTYPE_VARCHAR || src.device_id != device_id || device_id != 0) {
         return false;
     }
     const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
     if (!sapi.HasTransientDictApi()) return false;
     TenzzaTransientDictOpDesc id_op{};
-    id_op.op_kind = TENZZA_TDICT_OP_IDENTITY; const TenzzaColumnView src_view = src.MakeViewAllowIndexed();
+    id_op.op_kind = TENZZA_TDICT_OP_IDENTITY;
+    const TenzzaColumnView src_view = src.MakeViewAllowIndexed();
     TenzzaColumnView dst_view{};
-    uint8_t owns_codes = 0u; const int32_t rc = sapi.expr_eval_transient_dict_string(&src_view, &id_op, 1u, 0u, &dst_view, &owns_codes, device_id);
+    uint8_t owns_codes = 0u;
+    const int32_t rc = sapi.expr_eval_transient_dict_string(
+        &src_view, &id_op, 1u, canonicalize ? 1u : 0u, &dst_view, &owns_codes, device_id);
     if (rc != TENZZA_EXPR_OK) return false;
     return AdoptIdentityTransientDictView(src, src_view, dst_view, owns_codes, src.row_count, device_id, dst_out);
 }
@@ -141,6 +147,59 @@ size_t Utf8SeqLenFromLeadByte(unsigned char lead) {
     if ((lead & 0xF8u) == 0xF0u) return 4u;
     return 1u;
 }
+bool BuildFusedLowerLikeDescArg(const LoweredStringOp &cs_op, std::string &arg_out, uint8_t &slice_mode_out) {
+    arg_out.clear();
+    slice_mode_out = 0xFFu;
+    if (!cs_op.has_like_desc || cs_op.like_desc.collation_is_non_binary != 0u) return false;
+    const uint32_t num_segs = cs_op.like_desc.num_segments;
+    if (num_segs > static_cast<uint32_t>(TENZZA_STRING_LIKE_MAX_SEGMENTS)) return false;
+    const bool has_wc = cs_op.has_wildcard || !cs_op.wildcard_storage.empty();
+    if (!has_wc && num_segs == 1u &&
+        (cs_op.op_kind == TENZZA_STR_OP_CONTAINS || cs_op.op_kind == TENZZA_STR_OP_PREFIX ||
+         cs_op.op_kind == TENZZA_STR_OP_SUFFIX)) {
+        const uint32_t off = cs_op.like_desc.seg_offsets[0];
+        const uint32_t len = cs_op.like_desc.seg_lengths[0];
+        if (static_cast<size_t>(off) + static_cast<size_t>(len) > cs_op.pattern_storage.size()) return false;
+        arg_out.assign(reinterpret_cast<const char *>(cs_op.pattern_storage.data() + off), static_cast<size_t>(len));
+        slice_mode_out = (cs_op.op_kind == TENZZA_STR_OP_CONTAINS)
+                             ? 1u
+                             : ((cs_op.op_kind == TENZZA_STR_OP_PREFIX) ? 2u : 3u);
+        return true;
+    }
+    if (cs_op.op_kind != TENZZA_STR_OP_EQ && cs_op.op_kind != TENZZA_STR_OP_NEQ &&
+        cs_op.op_kind != TENZZA_STR_OP_CONTAINS && cs_op.op_kind != TENZZA_STR_OP_PREFIX &&
+        cs_op.op_kind != TENZZA_STR_OP_SUFFIX && cs_op.op_kind != TENZZA_STR_OP_LIKE_MULTI_PERCENT) {
+        return false;
+    }
+    if (has_wc && cs_op.wildcard_storage.size() != cs_op.pattern_storage.size()) return false;
+    if (num_segs == 0u) {
+        arg_out = (cs_op.like_desc.anchored_start != 0u && cs_op.like_desc.anchored_end != 0u) ? "" : "%";
+        slice_mode_out = 0u;
+        return true;
+    }
+    if (cs_op.like_desc.anchored_start == 0u) arg_out.push_back('%');
+    for (uint32_t s = 0u; s < num_segs; ++s) {
+        if (s > 0u) arg_out.push_back('%');
+        const uint32_t off = cs_op.like_desc.seg_offsets[s];
+        const uint32_t len = cs_op.like_desc.seg_lengths[s];
+        if (static_cast<size_t>(off) + static_cast<size_t>(len) > cs_op.pattern_storage.size()) return false;
+        for (uint32_t i = 0u; i < len; ++i) {
+            const size_t idx = static_cast<size_t>(off) + static_cast<size_t>(i);
+            const bool is_wc = has_wc && (cs_op.wildcard_storage[idx] != 0u);
+            if (is_wc) {
+                arg_out.push_back('_');
+            } else {
+                const uint8_t b = cs_op.pattern_storage[idx];
+                if (b == static_cast<uint8_t>('%') || b == static_cast<uint8_t>('_')) return false;
+                arg_out.push_back(static_cast<char>(b));
+            }
+        }
+    }
+    if (cs_op.like_desc.anchored_end == 0u) arg_out.push_back('%');
+    slice_mode_out = 0u;
+    return true;
+}
+
 bool EvalLoweredNonAsciiLikeHelper(ExecRuntimeState &state, const DeviceColumn &hay, const LoweredStringOp &cs_op, DeviceColumn &out_col) {
     if (hay.row_count == 0ULL) {
         out_col = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, 0ULL, 0ULL, true, state.device_id);
@@ -153,6 +212,24 @@ bool EvalLoweredNonAsciiLikeHelper(ExecRuntimeState &state, const DeviceColumn &
         DeviceColumn lut = expr_eval_detail::EvaluateStringOpOnGpu(state, cs_op, lowered_dict);
         out_col = GatherLutByTransientDictCodesOnGpu(state, lut, hay);
         return true;
+    }
+    if (state.EffectiveExecutionTier() != ExecutionTier::Tier1Base && state.forced_variant.empty() &&
+        (hay.IsStoreRef() || hay.IsFlat())) {
+        std::string fused_arg;
+        uint8_t slice_mode = 0xFFu;
+        if (BuildFusedLowerLikeDescArg(cs_op, fused_arg, slice_mode)) {
+            TenzzaFusedStringChainDesc desc;
+            std::memset(&desc, 0, sizeof(desc));
+            desc.chain_kind = TENZZA_STR_CHAIN_LOWER_LIKE;
+            desc.arg0_bytes = fused_arg.empty() ? nullptr : reinterpret_cast<const uint8_t *>(fused_arg.data());
+            desc.arg0_len = static_cast<uint32_t>(fused_arg.size());
+            desc.slice_mode = slice_mode;
+            desc.negated = (cs_op.op_kind == TENZZA_STR_OP_NEQ || cs_op.like_desc.negated != 0u) ? 1u : 0u;
+            if (RunFusedChainDescOnGpu(state, hay, desc, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL,
+                                          "str.fused_lower_like", out_col)) {
+                return true;
+            }
+        }
     }
     DeviceColumn lowered_hay;
     if (!EvaluateUnicodeLowerOnGpu(state, hay, lowered_hay)) return false;
@@ -167,7 +244,7 @@ bool IsEligibleForTransientDictUnaryLut(const ExecRuntimeState &state, const Dev
     if (dict_col.dict_cardinality > kMaxDictLutCard) return false;
     return dict_col.row_count > static_cast<uint64_t>(dict_col.dict_cardinality) * 4ULL;
 }
-bool TryEvalUnaryStringOpOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
+bool EvalUnaryStringOpOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
                                          const LoweredStringOp &op, const LogicalType &out_ltype, TenzzaDType out_dtype, DeviceColumn &out_col) {
     if (!IsEligibleForTransientDictUnaryLut(state, dict_col)) return false;
     if (out_dtype != TENZZA_DTYPE_BOOL && out_dtype != TENZZA_DTYPE_I64) return false;
@@ -177,7 +254,7 @@ bool TryEvalUnaryStringOpOnTransientDict(ExecRuntimeState &state, const DeviceCo
     out_col = GatherLutByTransientDictCodesOnGpu(state, lut, dict_col); out_col.logical_type = out_ltype;
     return true;
 }
-bool TryEvalStringCmpConstOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
+bool EvalStringCmpConstOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
                                           TenzzaExprOp cmp_op, const Value &rhs_const, bool dict_on_lhs, DeviceColumn &out_col) {
     if (!IsEligibleForTransientDictUnaryLut(state, dict_col)) return false;
     if (cmp_op != TENZZA_EOP_EQUAL && cmp_op != TENZZA_EOP_NOT_EQUAL && cmp_op != TENZZA_EOP_LESS_THAN && cmp_op != TENZZA_EOP_LESS_THAN_OR_EQUAL &&
@@ -193,9 +270,9 @@ bool TryEvalStringCmpConstOnTransientDict(ExecRuntimeState &state, const DeviceC
     out_col = GatherLutByTransientDictCodesOnGpu(state, lut, dict_col);
     return true;
 }
-bool TryEvalInListOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
+bool EvalInListOnTransientDict(ExecRuntimeState &state, const DeviceColumn &dict_col,
                                   const TenzzaColumnView *list_view_ptr, uint8_t list_has_null, bool is_not_in, DeviceColumn &out_col) {
-    if (!IsEligibleForTransientDictUnaryLut(state, dict_col)) return false;
+    if (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base || !dict_col.IsTransientDict() || !dict_col.DictCodesPtr()) return false;
     if (list_view_ptr == nullptr && list_has_null == 0u) {
         out_col = MakeConstantColumnOnGpu(Value::BOOLEAN(is_not_in), LogicalType::BOOLEAN, dict_col.row_count, state.device_id);
         state.RecordVariant("expr.in_list", "expr_in_list"); state.RecordKernelLaunch(1ULL);
@@ -218,7 +295,7 @@ bool TryEvalInListOnTransientDict(ExecRuntimeState &state, const DeviceColumn &d
     state.RecordKernelLaunch(1ULL); out_col = GatherLutByTransientDictCodesOnGpu(state, lut, dict_col);
     return true;
 }
-bool TryBindSharedDictJoinKeyAsU32(ExecRuntimeState &state, const DeviceColumn &build_key,
+bool BindSharedDictJoinKeyAsU32(ExecRuntimeState &state, const DeviceColumn &build_key,
                                    const DeviceColumn &probe_key, uint8_t cmp_op, DeviceColumn &u32_build_out, DeviceColumn &u32_probe_out) {
     if (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base || cmp_op != TENZZA_JOIN_CMP_EQ ||
         build_key.dtype != TENZZA_DTYPE_VARCHAR || probe_key.dtype != TENZZA_DTYPE_VARCHAR ||
@@ -246,16 +323,32 @@ bool TryBindSharedDictJoinKeyAsU32(ExecRuntimeState &state, const DeviceColumn &
         build_key.ref_table_rows == probe_key.ref_table_rows && build_key.ref_col_idx == probe_key.ref_col_idx) {
         DeviceColumn b_holder, p_holder; const DeviceColumn *b_ptr = &build_key; const DeviceColumn *p_ptr = &probe_key;
         if (b_ref) {
-            if (!LiftDictRefToIdentityTransientDict(build_key, state.device_id, b_holder)) return false;
+            if (!LiftStoreRefToIdentityTransientDict(build_key, state.device_id, false, b_holder)) return false;
             b_ptr = &b_holder;
         }
         if (p_ref) {
-            if (!LiftDictRefToIdentityTransientDict(probe_key, state.device_id, p_holder)) return false;
+            if (!LiftStoreRefToIdentityTransientDict(probe_key, state.device_id, false, p_holder)) return false;
             p_ptr = &p_holder;
         }
         if (!b_ptr->dict_is_canonical || !p_ptr->dict_is_canonical || b_ptr->dict_cardinality != p_ptr->dict_cardinality) return false;
         return WrapTransientDictAsExactNullU32OnGpu(state, *b_ptr, u32_build_out) &&
                WrapTransientDictAsExactNullU32OnGpu(state, *p_ptr, u32_probe_out);
+    }
+    if (build_key.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF &&
+        probe_key.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF &&
+        build_key.ref_table_hash != 0ULL && build_key.ref_table_hash == probe_key.ref_table_hash &&
+        build_key.ref_table_rows == probe_key.ref_table_rows && build_key.ref_col_idx == probe_key.ref_col_idx) {
+        DeviceColumn b_holder, p_holder;
+        if (!LiftStoreRefToIdentityTransientDict(build_key, state.device_id, true, b_holder) ||
+            !LiftStoreRefToIdentityTransientDict(probe_key, state.device_id, true, p_holder)) {
+            return false;
+        }
+        if (!b_holder.dict_is_canonical || !p_holder.dict_is_canonical ||
+            b_holder.dict_cardinality != p_holder.dict_cardinality) {
+            return false;
+        }
+        return WrapTransientDictAsExactNullU32OnGpu(state, b_holder, u32_build_out) &&
+               WrapTransientDictAsExactNullU32OnGpu(state, p_holder, u32_probe_out);
     }
     return false;
 }
@@ -331,13 +424,16 @@ bool EnsureLexSortedTransientDictOnGpu(DeviceColumn &col, int32_t device_id) {
 }
 bool PatternHasNonAsciiBytes(const std::string &pat) {
     for (size_t i = 0u; i < pat.size(); ++i) {
-        if (static_cast<uint8_t>(pat[i]) >= 0x80u) return true;
+        const uint8_t b = static_cast<uint8_t>(pat[i]);
+        // U+0130 ('İ' -> 'i') and U+212A ('K' -> 'k') fold to ASCII under Unicode lowercasing.
+        if (b >= 0x80u || b == 'i' || b == 'I' || b == 'k' || b == 'K') return true;
     }
     return false;
 }
 bool PatternHasNonAsciiBytes(const std::vector<uint8_t> &pat_bytes) {
     for (size_t i = 0u; i < pat_bytes.size(); ++i) {
-        if (pat_bytes[i] >= 0x80u) return true;
+        const uint8_t b = pat_bytes[i];
+        if (b >= 0x80u || b == 'i' || b == 'I' || b == 'k' || b == 'K') return true;
     }
     return false;
 }
@@ -366,29 +462,56 @@ bool EvaluateUnicodeLowerOnGpu(ExecRuntimeState &state, const DeviceColumn &src_
     }
     DeviceTable dummy; dummy.row_count = src_col.row_count; dummy.device_id = state.device_id;
     const bool prefer_2pass = (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base) || (state.forced_variant == "str.unicode_case_2pass");
-    if (prefer_2pass && dyn_dispatch::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col)) return true;
-    if (TryEvalExtendedStringTransformOnGpu(state, TENZZA_STR_OP_LOWER_UTF8_BMP, "lower", src_col,
+    if (prefer_2pass && dyn_dispatch::EvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col)) return true;
+    if (EvalExtendedStringTransformOnGpu(state, TENZZA_STR_OP_LOWER_UTF8_BMP, "lower", src_col,
                                             nullptr, nullptr, LogicalType::VARCHAR, out_col)) { return true; }
-    return dyn_dispatch::TryEvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col);
+    return dyn_dispatch::EvalUnicodeCase2PassMaskedOnGpu(state, dummy, src_col, false, LogicalType::VARCHAR, out_col);
 }
-bool TryEvalNonAsciiIlikeOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const std::string &pat, bool is_neg, DeviceColumn &out_col) {
+bool EvalNonAsciiIlikeOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const std::string &pat, bool is_neg, DeviceColumn &out_col) {
     if (!PatternHasNonAsciiBytes(pat)) return false;
     const std::string lower_pat = Utf8LowerPattern(pat); LoweredStringOp cs_sop; int32_t pfail = 0; std::string perr;
     if (!ExprProgramLowerer::ParseLikePattern(lower_pat, is_neg, false, cs_sop, pfail, perr, false)) return false;
     return EvalLoweredNonAsciiLikeHelper(state, hay, cs_sop, out_col);
 }
-bool TryEvalNonAsciiIlikeLoweredOpOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const LoweredStringOp &op, DeviceColumn &out_col) {
+bool EvalNonAsciiIlikeLoweredOpOnGpu(ExecRuntimeState &state, const DeviceColumn &hay, const LoweredStringOp &op, DeviceColumn &out_col) {
     if (!op.has_like_desc || op.like_desc.case_insensitive == 0u || !PatternHasNonAsciiBytes(op.pattern_storage)) return false;
-    LoweredStringOp cs_op = op; cs_op.pattern_storage.clear(); cs_op.like_desc.case_insensitive = 0u;
+    const bool has_wc = ((op.has_wildcard || !op.wildcard_storage.empty()) &&
+                         op.wildcard_storage.size() == op.pattern_storage.size());
+    LoweredStringOp cs_op = op;
+    cs_op.pattern_storage.clear();
+    cs_op.wildcard_storage.clear();
+    cs_op.like_desc.case_insensitive = 0u;
     const uint32_t num_segs = std::min<uint32_t>(op.like_desc.num_segments, static_cast<uint32_t>(TENZZA_STRING_LIKE_MAX_SEGMENTS));
     for (uint32_t s = 0u; s < num_segs; ++s) {
         const uint32_t off = op.like_desc.seg_offsets[s], len = op.like_desc.seg_lengths[s];
         if (static_cast<size_t>(off) + static_cast<size_t>(len) > op.pattern_storage.size()) return false;
-        const std::string low_seg = Utf8LowerPattern(std::string(
-            reinterpret_cast<const char *>(op.pattern_storage.data() + off), static_cast<size_t>(len)));
         cs_op.like_desc.seg_offsets[s] = static_cast<uint32_t>(cs_op.pattern_storage.size());
-        cs_op.like_desc.seg_lengths[s] = static_cast<uint32_t>(low_seg.size());
-        cs_op.pattern_storage.insert(cs_op.pattern_storage.end(), low_seg.begin(), low_seg.end());
+        if (!has_wc) {
+            const std::string low_seg = Utf8LowerPattern(std::string(
+                reinterpret_cast<const char *>(op.pattern_storage.data() + off), static_cast<size_t>(len)));
+            cs_op.pattern_storage.insert(cs_op.pattern_storage.end(), low_seg.begin(), low_seg.end());
+        } else {
+            uint32_t i = 0u;
+            while (i < len) {
+                const size_t idx = static_cast<size_t>(off) + static_cast<size_t>(i);
+                if (op.wildcard_storage[idx] != 0u) {
+                    cs_op.pattern_storage.push_back(op.pattern_storage[idx]);
+                    cs_op.wildcard_storage.push_back(1u);
+                    ++i;
+                    continue;
+                }
+                uint32_t j = i;
+                while (j < len && op.wildcard_storage[static_cast<size_t>(off) + static_cast<size_t>(j)] == 0u) ++j;
+                const std::string low_run = Utf8LowerPattern(std::string(
+                    reinterpret_cast<const char *>(op.pattern_storage.data() + off + i),
+                    static_cast<size_t>(j - i)));
+                cs_op.pattern_storage.insert(cs_op.pattern_storage.end(), low_run.begin(), low_run.end());
+                cs_op.wildcard_storage.insert(cs_op.wildcard_storage.end(), low_run.size(), 0u);
+                i = j;
+            }
+        }
+        cs_op.like_desc.seg_lengths[s] =
+            static_cast<uint32_t>(cs_op.pattern_storage.size()) - cs_op.like_desc.seg_offsets[s];
     }
     cs_op.SyncPointers();
     return EvalLoweredNonAsciiLikeHelper(state, hay, cs_op, out_col);

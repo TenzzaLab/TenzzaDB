@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-DEVICE_PATTERN = re.compile(r"^(?:auto|cpu|gpu|(?:cuda|gpu):\d+)$")
+DEVICE_PATTERN = re.compile(r"^(?:auto|cpu|gpu|(?:cuda|gpu|metal):\d+)$")
 PACKAGE_DIR = Path(__file__).resolve().parent
 _RESOLVED_PARENTS = Path(__file__).resolve().parents
 PROJECT_ROOT = _RESOLVED_PARENTS[2] if len(_RESOLVED_PARENTS) > 2 else _RESOLVED_PARENTS[-1]
@@ -557,7 +557,7 @@ def detect_gpu_device() -> str | None:
 
 
 def resolve_device(preferred: str | None = None) -> str:
-    """Normalize and resolve a device preference (``auto``, ``cpu``, ``gpu``, ``cuda:N``, ``gpu:N``)."""
+    """Normalize and resolve a device preference (``auto``, ``cpu``, ``gpu``, ``cuda:N``, ``gpu:N``, ``metal:N``)."""
 
     raw = preferred
     if raw is None:
@@ -566,12 +566,12 @@ def resolve_device(preferred: str | None = None) -> str:
 
     if not isinstance(raw, str):
         raise ValueError(
-            f"device must be auto, cpu, gpu, cuda:N, or gpu:N; got {raw!r}"
+            f"device must be auto, cpu, gpu, cuda:N, gpu:N, or metal:N; got {raw!r}"
         )
     normalized = raw.strip().lower()
     if not DEVICE_PATTERN.fullmatch(normalized):
         raise ValueError(
-            f"device must be auto, cpu, gpu, cuda:N, or gpu:N; got {raw!r}"
+            f"device must be auto, cpu, gpu, cuda:N, gpu:N, or metal:N; got {raw!r}"
         )
 
     if normalized == "cpu":

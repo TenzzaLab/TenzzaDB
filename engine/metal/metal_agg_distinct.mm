@@ -67,8 +67,19 @@ int tryL2PartitionedCountDistinct(const TenzzaColumnView &src,
     DistL2Cfg cfg{};
     cfg.rows = rows;
     cfg.groups = groups;
-    cfg.numParts = (rows >= 1048576u) ? 256u : 128u;
-    cfg.logParts = (cfg.numParts == 256u) ? 8u : 7u;
+    if (rows >= 8388608u) {
+        cfg.numParts = 1024u;
+        cfg.logParts = 10u;
+    } else if (rows >= 4194304u) {
+        cfg.numParts = 512u;
+        cfg.logParts = 9u;
+    } else if (rows >= 1048576u) {
+        cfg.numParts = 256u;
+        cfg.logParts = 8u;
+    } else {
+        cfg.numParts = 128u;
+        cfg.logParts = 7u;
+    }
     cfg.numHistBlocks = std::min<U32>(256u, std::max<U32>(1u, (rows + 255u) / 256u));
     cfg.dtype = U32(src.dtype);
     cfg.flags = (src.d_valid_bits ? 1u : 0u) |
@@ -233,8 +244,19 @@ int tryL2PartitionedCountDistinctBatch(const TenzzaTableDesc &input,
         it.isCanonDict = isCanonDict;
         it.cfg.rows = rows;
         it.cfg.groups = groups;
-        it.cfg.numParts = (rows >= 1048576u) ? 256u : 128u;
-        it.cfg.logParts = (it.cfg.numParts == 256u) ? 8u : 7u;
+        if (rows >= 8388608u) {
+            it.cfg.numParts = 1024u;
+            it.cfg.logParts = 10u;
+        } else if (rows >= 4194304u) {
+            it.cfg.numParts = 512u;
+            it.cfg.logParts = 9u;
+        } else if (rows >= 1048576u) {
+            it.cfg.numParts = 256u;
+            it.cfg.logParts = 8u;
+        } else {
+            it.cfg.numParts = 128u;
+            it.cfg.logParts = 7u;
+        }
         it.cfg.numHistBlocks = std::min<U32>(256u, std::max<U32>(1u, (rows + 255u) / 256u));
         it.cfg.dtype = U32(src.dtype);
         it.cfg.flags = (src.d_valid_bits ? 1u : 0u) |

@@ -208,9 +208,10 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
             const uint32_t cap = run_off;
             DeviceBuf d_cands(stream), d_sorted(stream), d_cnt(stream), d_sort_tmp(stream);
             size_t stmp_bytes = 0u;
-            if (HipFail(tenzza::runtime::prim::RadixSortKeys(
-                    nullptr, stmp_bytes, static_cast<const uint64_t *>(nullptr),
-                    static_cast<uint64_t *>(nullptr), cap, false, nullptr))) {
+            int ksel = 0;
+            if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer(
+                    nullptr, stmp_bytes, static_cast<uint64_t *>(nullptr),
+                    static_cast<uint64_t *>(nullptr), ksel, cap, false, 0u, 64u, nullptr))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             if (!d_cands.Alloc(static_cast<size_t>(cap) * sizeof(uint64_t), &tracker) ||
@@ -226,14 +227,16 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
                 ad.val_col, aggs.global_filter, agg_filter, d_row_gids_or_null, num_rows, cset,
                 d_cands.As<uint64_t>(), cap, d_cnt.As<uint32_t>());
             size_t run_tmp = d_sort_tmp.bytes;
+            ksel = 0;
             if (HipFail(hipGetLastError()) ||
-                HipFail(tenzza::runtime::prim::RadixSortKeys(d_sort_tmp.ptr, run_tmp,
-                                                     d_cands.As<uint64_t>(),
-                                                     d_sorted.As<uint64_t>(), cap, false, stream))) {
+                HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer(
+                    d_sort_tmp.ptr, run_tmp, d_cands.As<uint64_t>(), d_sorted.As<uint64_t>(), ksel,
+                    cap, false, 0u, 64u, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
+            const void *d_sorted_ptr = (ksel == 0) ? d_cands.ptr : d_sorted.ptr;
             std::vector<uint64_t> h_sorted(cap);
-            if (HipFail(hipMemcpyAsync(h_sorted.data(), d_sorted.ptr,
+            if (HipFail(hipMemcpyAsync(h_sorted.data(), d_sorted_ptr,
                                        static_cast<size_t>(cap) * sizeof(uint64_t),
                                        hipMemcpyDeviceToHost, stream)) ||
                 !SyncExtStream(stream)) {
@@ -404,13 +407,16 @@ inline hipError_t QuantileRadixSortKeysBits(void *d_temp, size_t &temp_bytes,
                                             const KeyT *d_keys_in, KeyT *d_keys_out,
                                             size_t num_items, unsigned int end_bit,
                                             hipStream_t stream) {
-#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-    return rocprim::radix_sort_keys(d_temp, temp_bytes, d_keys_in, d_keys_out, num_items, 0u,
-                                    end_bit, stream);
-#else
-    return cub::DeviceRadixSort::SortKeys(d_temp, temp_bytes, d_keys_in, d_keys_out, num_items, 0,
-                                          static_cast<int>(end_bit), stream);
-#endif
+    int ksel = 0;
+    KeyT *keys_0 = const_cast<KeyT *>(d_keys_in);
+    const hipError_t rc = tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer(
+        d_temp, temp_bytes, keys_0, d_keys_out, ksel, num_items, false, 0u, end_bit, stream);
+    if (d_temp != nullptr && rc == hipSuccess && num_items > 0u && ksel == 0 &&
+        d_keys_out != nullptr && keys_0 != nullptr && d_keys_out != keys_0) {
+        return hipMemcpyAsync(d_keys_out, keys_0, num_items * sizeof(KeyT),
+                              hipMemcpyDeviceToDevice, stream);
+    }
+    return rc;
 }
 
 template <typename PackedT, uint32_t kValShift>
@@ -519,26 +525,30 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
         kValShift + static_cast<unsigned int>(QuantileBitsForCount(out_groups)));
 
     size_t rtmp_est = 0u;
-    if (HipFail(QuantileRadixSortKeysBits<PackedT>(
-            nullptr, rtmp_est, static_cast<const PackedT *>(nullptr),
-            static_cast<PackedT *>(nullptr), static_cast<size_t>(num_rows), end_bit, nullptr))) {
+    int ksel_est = 0;
+    if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer<PackedT>(
+            nullptr, rtmp_est, static_cast<PackedT *>(nullptr), static_cast<PackedT *>(nullptr),
+            ksel_est, static_cast<size_t>(num_rows), false, 0u, end_bit, nullptr))) {
         return TENZZA_AGG_OK;
     }
     const uint64_t need_bytes = static_cast<uint64_t>(num_rows) * sizeof(PackedT) * 2ULL +
                                 static_cast<uint64_t>(rtmp_est) +
                                 out_groups * 2ULL * sizeof(uint32_t) + (16ULL << 20);
     int32_t cur_dev = 0;
-    (void)hipGetDevice(&cur_dev);
+    if (hipGetDevice(&cur_dev) != hipSuccess || cur_dev < 0) {
+        (void)hipGetLastError();
+        cur_dev = 0;
+    }
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(cur_dev);
-    size_t free_b = 0u, total_b = 0u;
-    uint64_t soft_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
-        const uint64_t eff_free =
-            static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(cur_dev);
-        if (eff_free > 0ULL) {
-            const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
-            soft_cap = (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
-        }
+    uint64_t eff_free = 0ULL;
+    (void)ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+    const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
+    uint64_t soft_cap = (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
+    if (tracker.budget_bytes > 0ULL) {
+        const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                 ? (tracker.budget_bytes - tracker.current_bytes)
+                                 : 0ULL;
+        soft_cap = std::min<uint64_t>(soft_cap, rem);
     }
     if (need_bytes > soft_cap || (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_bytes))) {
         return TENZZA_AGG_OK;
@@ -586,9 +596,10 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
     }
 
     size_t rtmp_bytes = 0u;
-    if (HipFail(QuantileRadixSortKeysBits<PackedT>(
-            nullptr, rtmp_bytes, d_in.As<PackedT>(), static_cast<PackedT *>(nullptr),
-            static_cast<size_t>(vcnt), end_bit, nullptr))) {
+    int ksel = 0;
+    if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer<PackedT>(
+            nullptr, rtmp_bytes, static_cast<PackedT *>(nullptr), static_cast<PackedT *>(nullptr),
+            ksel, static_cast<size_t>(vcnt), false, 0u, end_bit, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     const size_t g = static_cast<size_t>(out_groups);
@@ -600,11 +611,13 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
         return TENZZA_AGG_OK;
     }
     size_t run_rtmp = d_rtmp.bytes;
-    if (HipFail(QuantileRadixSortKeysBits<PackedT>(d_rtmp.ptr, run_rtmp, d_in.As<PackedT>(),
-                                                   d_out.As<PackedT>(), static_cast<size_t>(vcnt),
-                                                   end_bit, stream))) {
+    ksel = 0;
+    if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer<PackedT>(
+            d_rtmp.ptr, run_rtmp, d_in.As<PackedT>(), d_out.As<PackedT>(), ksel,
+            static_cast<size_t>(vcnt), false, 0u, end_bit, stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
+    const PackedT *d_sorted_packed = (ksel == 0) ? d_in.As<PackedT>() : d_out.As<PackedT>();
     if (HipFail(hipMemsetAsync(d_grp_start.ptr, 0, g * sizeof(uint32_t), stream)) ||
         HipFail(hipMemsetAsync(d_grp_end.ptr, 0, g * sizeof(uint32_t), stream)) ||
         HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, static_cast<size_t>(q_count) * sizeof(uint32_t),
@@ -613,7 +626,7 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
     }
     const uint32_t fgrid = std::max<uint32_t>(1u, GridBlocksFor(vcnt));
     ExtFindPackedGroupRangesKernel<PackedT, kValShift><<<fgrid, kBlockThreads, 0, stream>>>(
-        d_out.As<PackedT>(), vcnt, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>());
+        d_sorted_packed, vcnt, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>());
     if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
     const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
@@ -623,7 +636,7 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
         TenzzaColumnView &dst = destinations[orig];
         const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
         ExtFinalizeQuantilePackedKernel<PackedT, kValShift><<<ggrid, kBlockThreads, 0, stream>>>(
-            d_out.As<PackedT>(), d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
+            d_sorted_packed, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
             ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc, dst.d_data, dst.dtype,
             dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
@@ -795,10 +808,12 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
             d_large_desc.Reset();
             d_large_cnt.Reset();
 
+            constexpr unsigned int kKeyBits = static_cast<unsigned int>(sizeof(KeyT) * 8u);
             size_t rtmp_bytes = 0u;
-            if (HipFail(tenzza::runtime::prim::RadixSortKeys(
-                    nullptr, rtmp_bytes, static_cast<const KeyT *>(nullptr),
-                    static_cast<KeyT *>(nullptr), stats.max_grp_cnt, false, nullptr))) {
+            int ksel_est = 0;
+            if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer<KeyT>(
+                    nullptr, rtmp_bytes, static_cast<KeyT *>(nullptr), static_cast<KeyT *>(nullptr),
+                    ksel_est, stats.max_grp_cnt, false, 0u, kKeyBits, nullptr))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             DeviceBuf d_slice_out(stream), d_rtmp(stream);
@@ -809,13 +824,15 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
             }
             for (const auto &lg : h_large) {
                 size_t run_rtmp = d_rtmp.bytes;
+                int ksel = 0;
                 KeyT *slice_ptr = d_keys.As<KeyT>() + lg.start;
-                if (HipFail(tenzza::runtime::prim::RadixSortKeys(d_rtmp.ptr, run_rtmp, slice_ptr,
-                                                         d_slice_out.As<KeyT>(), lg.len, false,
-                                                         stream)) ||
-                    HipFail(hipMemcpyAsync(slice_ptr, d_slice_out.ptr,
-                                           static_cast<size_t>(lg.len) * sizeof(KeyT),
-                                           hipMemcpyDeviceToDevice, stream))) {
+                if (HipFail(tenzza::runtime::prim::RadixSortKeysBitsDoubleBuffer<KeyT>(
+                        d_rtmp.ptr, run_rtmp, slice_ptr, d_slice_out.As<KeyT>(), ksel, lg.len,
+                        false, 0u, kKeyBits, stream)) ||
+                    (ksel != 0 &&
+                     HipFail(hipMemcpyAsync(slice_ptr, d_slice_out.ptr,
+                                            static_cast<size_t>(lg.len) * sizeof(KeyT),
+                                            hipMemcpyDeviceToDevice, stream)))) {
                     return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 }
             }
@@ -824,16 +841,18 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
             const size_t lr = static_cast<size_t>(stats.large_rows);
             const unsigned int gid_end_bit =
                 static_cast<unsigned int>(QuantileBitsForCount(out_groups));
+            constexpr unsigned int kKeyBits = static_cast<unsigned int>(sizeof(KeyT) * 8u);
             size_t t1 = 0u;
             size_t t2 = 0u;
-            if (HipFail(tenzza::runtime::prim::RadixSortPairs(
-                    nullptr, t1, static_cast<const KeyT *>(nullptr), static_cast<KeyT *>(nullptr),
-                    static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), lr,
-                    false, nullptr)) ||
-                HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-                    nullptr, t2, static_cast<const uint32_t *>(nullptr),
-                    static_cast<uint32_t *>(nullptr), static_cast<const KeyT *>(nullptr),
-                    static_cast<KeyT *>(nullptr), lr, false, gid_end_bit, nullptr))) {
+            int ksel1 = 0, vsel1 = 0, ksel2 = 0, vsel2 = 0;
+            if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer<KeyT, uint32_t>(
+                    nullptr, t1, static_cast<KeyT *>(nullptr), static_cast<KeyT *>(nullptr),
+                    static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), ksel1,
+                    vsel1, lr, false, 0u, kKeyBits, nullptr)) ||
+                HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer<uint32_t, KeyT>(
+                    nullptr, t2, static_cast<uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                    static_cast<KeyT *>(nullptr), static_cast<KeyT *>(nullptr), ksel2, vsel2, lr,
+                    false, 0u, gid_end_bit, nullptr))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             DeviceBuf d_lg_gids_a(stream), d_lg_gids_b(stream), d_lg_keys_a(stream),
@@ -855,25 +874,34 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
                 kSmemLimit, d_lg_gids_a.As<uint32_t>(), d_lg_keys_a.As<KeyT>(),
                 d_cur.As<uint32_t>());
             size_t s1 = d_rtmp.bytes;
+            ksel1 = 0;
+            vsel1 = 0;
             if (HipFail(hipGetLastError()) ||
-                HipFail(tenzza::runtime::prim::RadixSortPairs(
+                HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer<KeyT, uint32_t>(
                     d_rtmp.ptr, s1, d_lg_keys_a.As<KeyT>(), d_lg_keys_b.As<KeyT>(),
-                    d_lg_gids_a.As<uint32_t>(), d_lg_gids_b.As<uint32_t>(), lr, false, stream))) {
+                    d_lg_gids_a.As<uint32_t>(), d_lg_gids_b.As<uint32_t>(), ksel1, vsel1, lr, false,
+                    0u, kKeyBits, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             size_t s2 = d_rtmp.bytes;
-            if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
-                    d_rtmp.ptr, s2, d_lg_gids_b.As<uint32_t>(), d_lg_gids_a.As<uint32_t>(),
-                    d_lg_keys_b.As<KeyT>(), d_lg_keys_a.As<KeyT>(), lr, false, gid_end_bit,
-                    stream))) {
+            ksel2 = vsel1;
+            vsel2 = ksel1;
+            if (HipFail(tenzza::runtime::prim::RadixSortPairsBitsDoubleBuffer<uint32_t, KeyT>(
+                    d_rtmp.ptr, s2, d_lg_gids_a.As<uint32_t>(), d_lg_gids_b.As<uint32_t>(),
+                    d_lg_keys_a.As<KeyT>(), d_lg_keys_b.As<KeyT>(), ksel2, vsel2, lr, false, 0u,
+                    gid_end_bit, stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
+            const uint32_t *d_sorted_lg_gids =
+                (ksel2 == 0) ? d_lg_gids_a.As<uint32_t>() : d_lg_gids_b.As<uint32_t>();
+            const KeyT *d_sorted_lg_keys =
+                (vsel2 == 0) ? d_lg_keys_a.As<KeyT>() : d_lg_keys_b.As<KeyT>();
             const uint32_t lgrid = std::max<uint32_t>(1u, GridBlocksFor(lr));
             ExtFindLargeGroupBaseKernel<<<lgrid, kBlockThreads, 0, stream>>>(
-                d_lg_gids_a.As<uint32_t>(), stats.large_rows, d_lbase.As<uint32_t>());
+                d_sorted_lg_gids, stats.large_rows, d_lbase.As<uint32_t>());
             ExtScatterSortedLargeRowsKernel<KeyT><<<lgrid, kBlockThreads, 0, stream>>>(
-                d_lg_gids_a.As<uint32_t>(), d_lg_keys_a.As<KeyT>(), stats.large_rows,
-                d_grp_start.As<uint32_t>(), d_lbase.As<uint32_t>(), d_keys.As<KeyT>());
+                d_sorted_lg_gids, d_sorted_lg_keys, stats.large_rows, d_grp_start.As<uint32_t>(),
+                d_lbase.As<uint32_t>(), d_keys.As<KeyT>());
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
     }

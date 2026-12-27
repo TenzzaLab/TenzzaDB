@@ -16,6 +16,8 @@
 #include "optimizer/logical/logical_pass_manager.hpp"
 #include "optimizer/physical/physical_plan_selector.hpp"
 #include "plan/exec_ir.hpp"
+#include "plan/gpu_capability_contract.hpp"
+#include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -477,6 +479,7 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
                                            std::string *error_out) {
     GpuPostOptStats local_stats;
     if (IsPostOptDisabledByEnv()) {
+        (void)CompilePhysicalExprPlansForTree(root);
         if (stats_out != nullptr) {
             *stats_out = local_stats;
         }
@@ -582,6 +585,47 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
     local_stats.dict_demand_nodes_annotated = report.dict_demand_nodes_annotated;
     CollectPostOptCseAndDagStatsRecursive(root, report.dag_summary, local_stats, 0);
 
+    // Pre-compile PhysicalExprPlan once AFTER all logical/structural rewrites complete
+    // so every ExecNode carries a 1:1 deterministic expression dispatch plan.
+    std::string expr_plan_err;
+    const bool expr_plan_ok = CompilePhysicalExprPlansForTree(root, &expr_plan_err);
+    bool final_ok = ok;
+    if (ok && !expr_plan_ok) {
+        struct AdmittedUncompiledChecker {
+            static bool Check(const ExecNode &n, int depth) {
+                if (depth > 128) return false;
+                for (size_t i = 0u; i < n.children.size(); ++i) {
+                    if (n.children[i] && Check(*n.children[i], depth + 1)) return true;
+                }
+                if (n.phys_plan.expr_plan && !n.phys_plan.expr_plan->compiled) {
+                    for (size_t i = 0u; i < n.phys_plan.expr_plan->root_exprs.size(); ++i) {
+                        const auto &cn = n.phys_plan.expr_plan->root_exprs[i];
+                        if (cn && CompiledExprTreeHasUnset(*cn) && cn->source_expr != nullptr) {
+                            plan::ExprCapabilityOptions cap_opts;
+                            cap_opts.reject_volatile = false;
+                            if (plan::ClassifyExprGpuCapability(*cn->source_expr, nullptr,
+                                                                cap_opts) !=
+                                plan::ExprGpuCapability::UNSUPPORTED) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        };
+        if (AdmittedUncompiledChecker::Check(root, 0)) {
+            root.phys_plan.owner_component = OwnerComponent::PlannerLower;
+            final_ok = false;
+            if (error_out != nullptr) {
+                *error_out = expr_plan_err.empty()
+                                 ? std::string("[OWNER:PLANNER_LOWER] Admitted expression failed "
+                                               "PhysicalExprPlan pre-compilation")
+                                 : expr_plan_err;
+            }
+        }
+    }
+
     if (stats_out != nullptr) {
         *stats_out = local_stats;
     }
@@ -622,7 +666,7 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
     if (!ok && error_out != nullptr) {
         *error_out = report.error;
     }
-    return ok;
+    return final_ok;
 }
 
 void RunExecTreePostOptimizer(ExecNode &root,

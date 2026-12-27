@@ -53,6 +53,7 @@ bool Lower(const TenzzaExprProgramDesc &program, const TenzzaColumnView *inputs,
         if (op.dst_reg >= 64 || !Scalar(op.result_type) || !op.opcode ||
             op.opcode > TENZZA_EOP_DECIMAL128_DIV || op.opcode == TENZZA_EOP_STRING_SUBSTR ||
             op.opcode == TENZZA_EOP_STRING_SLICE_LIT ||
+            (op.opcode == TENZZA_EOP_DECIMAL128_DIV && op.result_type == TENZZA_DTYPE_F64) ||
             ((op.opcode == TENZZA_EOP_ADD || op.opcode == TENZZA_EOP_SUBTRACT) && op.aux_u8 != 0u)) {
             return false;
         }

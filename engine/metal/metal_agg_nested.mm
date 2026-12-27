@@ -4,6 +4,7 @@
 //     tenzza_prim_nested_encode_sort_key, tenzza_prim_hash_nested_column
 //   - Tier-1 extended aggregates: tenzza_agg_free_nested_output, tenzza_agg_string_list_eval,
 //     tenzza_agg_multi_quantile_mode_eval
+#include "common/semantics/duckdb_semantics.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
@@ -1182,7 +1183,8 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
             auto &rows = grpRows[g];
             if (rows.empty()) continue;
             std::sort(rows.begin(), rows.end(), [&](uint32_t r0, uint32_t r1) {
-                return cmpScalarNonNull(vc, r0, r1) < 0;
+                int c = cmpScalarNonNull(vc, r0, r1);
+                return c != 0 ? (c < 0) : (r0 < r1);
             });
             const uint32_t n = uint32_t(rows.size());
             const double maxPos = double(n - 1u);
@@ -1192,16 +1194,44 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
                 const double frnD = std::floor(rn), crnD = std::ceil(rn);
                 const uint32_t loOff = (frnD <= 0.0) ? 0u : ((frnD >= maxPos) ? (n - 1u) : uint32_t(frnD));
                 const uint32_t hiOff = (crnD <= 0.0) ? 0u : ((crnD >= maxPos) ? (n - 1u) : uint32_t(crnD));
+                const double frac = rn - double(loOff);
                 double loV = 0.0, hiV = 0.0;
                 vc.readF64(rows[loOff], loV);
-                if (loOff == hiOff) {
+                loV = (vc.view.dtype == TENZZA_DTYPE_F32)
+                          ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(loV)))
+                          : tenzza::common::semantics::CanonicalizeNaNF64(loV);
+                if (loOff == hiOff || frac <= 0.0) {
                     outF64[pos++] = loV;
                 } else {
                     vc.readF64(rows[hiOff], hiV);
-                    const double frac = rn - double(loOff);
-                    volatile double tLo = loV * (1.0 - frac);
-                    volatile double tHi = hiV * frac;
-                    outF64[pos++] = (loV == hiV) ? loV : (tLo + tHi);
+                    hiV = (vc.view.dtype == TENZZA_DTYPE_F32)
+                              ? double(tenzza::common::semantics::CanonicalizeNaNF32(float(hiV)))
+                              : tenzza::common::semantics::CanonicalizeNaNF64(hiV);
+                    if (frac >= 1.0) {
+                        outF64[pos++] = hiV;
+                    } else {
+                        // Exact DuckDB 1.3.0 CastInterpolation::Interpolate parity:
+                        // DOUBLE: lo*(1-d) + hi*d (preserves -0.0 iff both -0.0);
+                        // FLOAT:  lo + (hi - lo)*d (all +/-0.0 pairs with 0 < d < 1 yield +0.0f).
+                        double res = loV;
+                        const bool bothZero = (loV == 0.0 && hiV == 0.0);
+                        if (bothZero ||
+                            tenzza::common::semantics::DoubleToBits(loV) !=
+                                tenzza::common::semantics::DoubleToBits(hiV)) {
+                            if (vc.view.dtype == TENZZA_DTYPE_F32) {
+                                const volatile float flo = float(loV);
+                                const volatile float fhi = float(hiV);
+                                const volatile float fdelta = fhi - flo;
+                                const volatile double prod = double(fdelta) * frac;
+                                res = double(flo) + prod;
+                            } else {
+                                const volatile double tLo = loV * (1.0 - frac);
+                                const volatile double tHi = hiV * frac;
+                                res = tLo + tHi;
+                            }
+                        }
+                        outF64[pos++] = res;
+                    }
                 }
             }
         }

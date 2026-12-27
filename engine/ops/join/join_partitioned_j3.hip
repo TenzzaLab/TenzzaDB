@@ -3,6 +3,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_probe_internal.hpp"
+#include "runtime/memory_arbitrator.hpp"
 
 namespace tenzza::join::core {
 namespace {
@@ -1310,9 +1311,8 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
     uint32_t *d_batch_dup = nullptr;
 
     if (!act_parts.empty()) {
-        size_t free_b = 0u, tot_b = 0u;
-        (void)hipMemGetInfo(&free_b, &tot_b);
-        const uint64_t soft_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+        const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(dev);
+        const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
         const size_t fin_reserve = ZeroMatFinalizeReserveBytes(za);
         const size_t avail_ba = (ba.cap > ba.off + fin_reserve) ? (ba.cap - ba.off - fin_reserve) : 0u;
         const uint64_t min_wave_slots = std::max<uint64_t>(64ULL, max_part_slots);
@@ -1321,9 +1321,14 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
                                         static_cast<uint64_t>(total_dup_rows) * sizeof(uint32_t);
         const uint64_t min_wave_bytes =
             min_wave_slots * sizeof(J3ChainSlot8) + min_wave_dup * sizeof(uint32_t);
-        const uint64_t l2_wave_cap = std::min<uint64_t>(
+        uint64_t l2_wave_cap = std::min<uint64_t>(
             prof.L2PartitionTargetBytes(),
             std::max<uint64_t>(min_wave_bytes, soft_cap / 3ULL));
+        const size_t ba_slack = kScratchAlign * 2u;
+        if (avail_ba > min_wave_bytes + ba_slack) {
+            const uint64_t ba_cap = static_cast<uint64_t>(avail_ba - ba_slack);
+            l2_wave_cap = std::min<uint64_t>(l2_wave_cap, ba_cap);
+        }
         const uint64_t wave_cap_bytes = std::max<uint64_t>(
             min_wave_bytes, std::min<uint64_t>(total_ht_bytes, l2_wave_cap));
 

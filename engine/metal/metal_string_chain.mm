@@ -3,6 +3,7 @@
 // Implements all 46 TenzzaFusedStringChainKind operations (I64, BOOL, VARCHAR)
 // with zero-copy UMA access and O(|dict|) evaluation on DictPacked / Dict32 / LocalDict columns.
 
+#include "common/text_and_format/unicode_case_strip_lut.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
@@ -50,10 +51,6 @@ inline bool isBoolKind(int32_t k) {
 inline bool isVarcharKind(int32_t k) {
     return (k >= TENZZA_STR_CHAIN_LOWER_TRIM_WS && k <= TENZZA_STR_CHAIN_LEFT_TRIM_CHARS) ||
            (k >= TENZZA_STR_CHAIN_SLICE_LOWER && k <= TENZZA_STR_CHAIN_SLICE_SPLIT_PART);
-}
-
-inline bool isAsciiWs(uint8_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
 inline uint8_t toLowerAscii(uint8_t c) { return (c >= 'A' && c <= 'Z') ? uint8_t(c + 32u) : c; }
@@ -141,15 +138,7 @@ struct TrimCharSet {
 };
 
 void computeTrimWs(const uint8_t *p, U32 len, bool tLeft, bool tRight, U32 &ro, U32 &rl) {
-    U32 b = 0u, e = len;
-    if (tLeft) {
-        while (b < e && isAsciiWs(p[b])) ++b;
-    }
-    if (tRight) {
-        while (e > b && isAsciiWs(p[e - 1u])) --e;
-    }
-    ro = b;
-    rl = e - b;
+    tenzza::common::text::utf8_case::ComputeTrimWsSpan(p, len, tLeft, tRight, ro, rl);
 }
 
 void computeTrimChars(const uint8_t *p, U32 len, const TrimCharSet &ts, bool tLeft, bool tRight,
@@ -399,7 +388,35 @@ bool evalChainBool(const TenzzaFusedStringChainDesc &d, const uint8_t *p, U32 le
     const bool toUp = (d.chain_kind == TENZZA_STR_CHAIN_UPPER_LIKE);
     std::vector<uint8_t> folded(len);
     for (U32 i = 0u; i < len; ++i) folded[i] = toUp ? toUpperAscii(p[i]) : toLowerAscii(p[i]);
-    bool hit = evalLikeBytes(folded.data(), len, d.arg0_bytes, d.arg0_len);
+    bool hit = false;
+    switch (d.slice_mode) {
+    case 0u:
+        hit = evalLikeBytes(folded.data(), len, d.arg0_bytes, d.arg0_len);
+        break;
+    case 1u:
+        if (d.arg0_len == 0u) {
+            hit = true;
+        } else if (len >= d.arg0_len) {
+            for (U32 i = 0u; i + d.arg0_len <= len; ++i) {
+                if (folded[i] == d.arg0_bytes[0] &&
+                    (d.arg0_len == 1u || std::memcmp(folded.data() + i, d.arg0_bytes, d.arg0_len) == 0)) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        break;
+    case 2u:
+        hit = (len >= d.arg0_len) &&
+              (d.arg0_len == 0u || std::memcmp(folded.data(), d.arg0_bytes, d.arg0_len) == 0);
+        break;
+    case 3u:
+        hit = (len >= d.arg0_len) &&
+              (d.arg0_len == 0u || std::memcmp(folded.data() + (len - d.arg0_len), d.arg0_bytes, d.arg0_len) == 0);
+        break;
+    default:
+        return false;
+    }
     outVal = (d.negated ? !hit : hit) ? 1u : 0u;
     return true;
 }
@@ -517,6 +534,7 @@ extern "C" int32_t tenzza_string_fused_chain(const TenzzaColumnView *src_col,
         const bool outBool = isBoolKind(kind);
         const bool outVc = isVarcharKind(kind);
         if (!outI64 && !outBool && !outVc) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+        if (outBool && desc->slice_mode > 3u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
         if (desc->arg0_len > 0u && !desc->arg0_bytes) return TENZZA_STRING_ERR_INVALID_ARG;
         if (desc->arg1_len > 0u && !desc->arg1_bytes) return TENZZA_STRING_ERR_INVALID_ARG;
         if (src_col->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_STRING_ERR_INVALID_ARG;

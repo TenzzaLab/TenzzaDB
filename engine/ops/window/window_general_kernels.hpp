@@ -1015,7 +1015,7 @@ __global__ void EvalI128GeneralKernel(
     int32_t fn, int32_t exclude_kind, const uint32_t *rows, const uint32_t *parts,
     const uint32_t *part_starts, const uint32_t *peers, const uint32_t *peer_starts,
     const uint32_t *win_lo_arr, const uint32_t *win_hi_arr, const I128SumState *inc, uint64_t n,
-    int32_t out_dtype, void *dst_data, uint8_t *out_valid, uint32_t *err_status,
+    int32_t input_dtype, uint64_t avg_scale_bits, int32_t out_dtype, void *dst_data, uint8_t *out_valid, uint32_t *err_status,
     const volatile uint32_t *d_abort) {
     uint32_t iter = 0u;
     TENZZA_WIN_GRID_STRIDE(s, n) {
@@ -1049,8 +1049,9 @@ __global__ void EvalI128GeneralKernel(
                     ? static_cast<int64_t>(tenzza::runtime::temporal::EncodeTimeTzUtc(ticks))
                     : ticks;
         } else {
-            double v = I128ToDouble(frame.sum);
-            if (fn == TENZZA_WIN_AVG) v /= static_cast<double>(frame.count);
+            const double v = (fn == TENZZA_WIN_AVG)
+                                 ? ext::FinalizeWindowAverage(frame.sum, frame.count, input_dtype, avg_scale_bits)
+                                 : I128ToDouble(frame.sum);
             if (out_dtype == TENZZA_DTYPE_F32) {
                 static_cast<float *>(dst_data)[orig_row] = static_cast<float>(v);
             } else {

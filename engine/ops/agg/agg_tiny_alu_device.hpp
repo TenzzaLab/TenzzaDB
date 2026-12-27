@@ -954,9 +954,9 @@ __device__ __forceinline__ tenzza::expr::inlined::InlineEvalResult64 EvalTinyAlu
             } break;
         case TINY_UNARY_S:
             if (va) {
-                if (ins.aux == 2u) { res = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeNaNF64(-tenzza::runtime::semantics::BitsToDouble(a))); rv = true; }
+                if (ins.aux == 2u) { res = a ^ 0x8000000000000000ULL; rv = true; }
                 else if (ins.aux == 3u) { res = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeNaNF64(fabs(tenzza::runtime::semantics::BitsToDouble(a)))); rv = true; }
-                else if (ins.aux == 6u) { res = static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(tenzza::runtime::semantics::CanonicalizeNaNF32(-tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(a))))); rv = true; }
+                else if (ins.aux == 6u) { res = static_cast<uint32_t>(a) ^ 0x80000000u; rv = true; }
                 else if (ins.aux == 7u) { res = static_cast<uint64_t>(tenzza::runtime::semantics::FloatToBits(tenzza::runtime::semantics::CanonicalizeNaNF32(fabsf(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(a)))))); rv = true; }
                 else if (ins.aux == 4u) {
                     const int64_t sv = static_cast<int64_t>(a);

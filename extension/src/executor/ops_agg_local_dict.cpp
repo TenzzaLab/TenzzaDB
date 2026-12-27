@@ -226,7 +226,7 @@ bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_nod
     return true;
 }
 
-bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &agg_node,
+bool ExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode &agg_node,
                                          const LocalDictPreAggPlan &plan,
                                          const DeviceTable &base_input,
                                          const GroupedAggExecOptions *override_opts,
@@ -319,7 +319,8 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
             int64_t total_cnt = 0LL;
             while (true) {
                 DeviceTable cdict; DeviceColumn dw; const int32_t st = fetch_filtered_chunk(cdict, dw);
-                if (st == 1) break; if (st < 0) return false;
+                if (st == 1) break;
+                if (st < 0) return false;
                 int64_t psum = 0LL; if (!SumI64WeightsScalarOnGpu(state, std::move(dw), psum)) return false;
                 total_cnt += psum;
             }
@@ -366,7 +367,8 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
             };
             while (true) {
                 DeviceTable cdict; DeviceColumn dw; const int32_t st = fetch_filtered_chunk(cdict, dw);
-                if (st == 1) break; if (st < 0) return false;
+                if (st == 1) break;
+                if (st < 0) return false;
                 replay_projs(cdict); DeviceColumn kcol = EvaluateExprOnGpu(state, cdict, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); cdict = DeviceTable();
                 if (cidx == 0ULL && can_htopk && kcol.row_count >= 131072ULL && kcol.byte_count >= (64ULL << 20)) {
                     const uint64_t nk = override_opts->limit_k + override_opts->offset_m;
@@ -378,8 +380,8 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
                             std::sort(hc.begin(), hc.end(), std::greater<int64_t>());
                             if (hc[nk - 1u] >= 2LL) {
                                 tau_lb = hc[nk - 1u]; hash_mode = true;
-                                const uint64_t hb = ld_plan.out_rows * sizeof(uint32_t), hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
-                                if (!plan.below_filter && ld_plan.out_rows <= 67108864ULL && hb <= (384ULL << 20) && (hr == 0ULL || hb * 3ULL < hr) && papi.elementwise_where) {
+                                const uint64_t hb = agg_sink_detail::SaturatingMulU64(ld_plan.out_rows, sizeof(uint32_t)), hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+                                if (!plan.below_filter && ld_plan.out_rows <= 67108864ULL && hb <= (384ULL << 20) && (!agg_sink_detail::IsHeadroomKnown(hr) || agg_sink_detail::SaturatingMulU64(hb, 3ULL) < hr) && papi.elementwise_where) {
                                     all_h32 = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, ld_plan.out_rows, 0ULL, false, state.device_id);
                                     rec_h32 = true; h32_cur = 0ULL;
                                 }
@@ -450,7 +452,8 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
                 std::vector<DeviceTable> cparts;
                 while (true) {
                     DeviceTable cdict; DeviceColumn dw; const int32_t st = fetch_filtered_chunk(cdict, dw);
-                    if (st == 1) break; if (st < 0) return false;
+                    if (st == 1) break;
+                    if (st < 0) return false;
                     replay_projs(cdict); DeviceColumn kc = EvaluateExprOnGpu(state, cdict, *agg_node.groups[0], ExprLoweringSite::GROUP_BY_KEY); cdict = DeviceTable();
                     DeviceColumn hc; DeviceBuffer dcids; uint64_t ccnt = 0ULL;
                     if (!HashVarcharColU64(state, kc, hc) || !EvalInListAndSelectIds(state, hc, set_v, dcids, ccnt)) return false;
@@ -575,7 +578,7 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
     out_table = std::move(out); return true;
 }
 
-bool TryCountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col, const Expression &pred_expr_ref0, uint64_t &count_out) {
+bool CountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceColumn &base_col, const Expression &pred_expr_ref0, uint64_t &count_out) {
     count_out = 0ULL; const LocalDictWeightsApi &ld_api = GetLocalDictWeightsApi(); const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (agg_sink_detail::IsAggTier1Base(state, state.active_node_plan) || base_col.device_id != state.device_id || !base_col.IsDirectStoreRef() ||
         base_col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF || base_col.dtype != TENZZA_DTYPE_VARCHAR || base_col.row_count < 100000ULL ||
@@ -597,7 +600,8 @@ bool TryCountSingleVarcharDictExprFilter(ExecRuntimeState &state, const DeviceCo
         if (sc == 0ULL) return true;
         DeviceColumn sw = (sc < nr) ? GatherColumn(dw, dids.As<int32_t>(), sc, false, state.device_id) : std::move(dw);
         int64_t psum = 0LL; if (!SumI64WeightsScalarOnGpu(state, std::move(sw), psum)) return false;
-        if (psum > 0LL) acc += static_cast<uint64_t>(psum); return true;
+        if (psum > 0LL) acc += static_cast<uint64_t>(psum);
+        return true;
     };
     uint64_t total = 0ULL;
     if (ld_plan._pad[0] == 1u) {

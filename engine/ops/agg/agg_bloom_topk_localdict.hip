@@ -624,14 +624,25 @@ __global__ void A7DictFsstWinKeyCopyKernel(tenzza::storage::internal::VNativeCol
 }
 
 __global__ void A7DictFsstCollectTopWeightsKernel(
-    const uint32_t *__restrict__ d_w, uint32_t n, uint32_t t_gt, uint32_t t_eq, uint32_t rem_eq,
-    uint32_t max_out, uint32_t *__restrict__ d_out_codes, uint32_t *__restrict__ d_out_weights,
+    const uint32_t *__restrict__ d_w, uint32_t n, uint8_t is_asc, uint8_t inclusive_bound,
+    uint32_t t_bound, uint32_t t_eq, uint32_t rem_eq, uint32_t max_out,
+    uint32_t *__restrict__ d_out_codes, uint32_t *__restrict__ d_out_weights,
     uint32_t *__restrict__ d_out_cnt, uint32_t *__restrict__ d_eq_cnt) {
+    const bool asc_eq_only = (is_asc != 0u && inclusive_bound == 0u && t_bound <= 1u);
     uint64_t b0 = 0ULL, b1 = 0ULL;
     ComputeBlockRowChunk(static_cast<uint64_t>(n), b0, b1);
     for (uint64_t i = b0 + threadIdx.x; i < b1; i += kBlockThreads) {
+        if (asc_eq_only &&
+            *reinterpret_cast<const volatile uint32_t *>(d_eq_cnt) >= rem_eq) {
+            break;
+        }
         const uint32_t w = StreamLoadU32(&d_w[i]);
-        bool keep = (w > t_gt);
+        bool keep = false;
+        if (is_asc == 0u) {
+            keep = (inclusive_bound != 0u) ? (w >= t_bound) : (w > t_bound);
+        } else {
+            keep = (w > 0u) && ((inclusive_bound != 0u) ? (w <= t_bound) : (w < t_bound));
+        }
         if (!keep && rem_eq > 0u && w == t_eq) {
             if (*reinterpret_cast<const volatile uint32_t *>(d_eq_cnt) < rem_eq) {
                 keep = (atomicAdd(d_eq_cnt, 1u) < rem_eq);
@@ -643,6 +654,44 @@ __global__ void A7DictFsstCollectTopWeightsKernel(
                 d_out_codes[p] = static_cast<uint32_t>(i);
                 d_out_weights[p] = w;
             }
+        }
+    }
+}
+
+__global__ void A7DictFsstCompactWinRowsKernel(
+    tenzza::storage::internal::VNativeColView vn, const uint64_t *__restrict__ d_ht,
+    uint32_t tbl_cap, uint32_t tbl_mask, uint64_t num_rows, uint64_t max_out,
+    uint32_t *__restrict__ d_match_rows, uint32_t *__restrict__ d_match_gids,
+    uint32_t *__restrict__ d_sel_reps, uint32_t *__restrict__ d_out_cnt) {
+    __shared__ uint64_t s_ht[4096u];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < tbl_cap; i += kBlockThreads) s_ht[i] = d_ht[i];
+    __syncthreads();
+    const auto seg = vn.d_segs[0];
+    const auto sv = tenzza::storage::VNativeDictSegView::FromColView(vn, seg);
+    uint64_t b0 = 0ULL, b1 = 0ULL;
+    ComputeBlockRowChunk(num_rows, b0, b1);
+    for (uint64_t r64 = b0 + tid; r64 < b1; r64 += kBlockThreads) {
+        const uint32_t r = static_cast<uint32_t>(r64);
+        uint32_t code = 0u;
+        if (!sv.ReadCode(r, code)) code = 0u;
+        uint32_t sl = static_cast<uint32_t>(SplitMix64(static_cast<uint64_t>(code))) & tbl_mask;
+        for (uint32_t p = 0u; p < tbl_cap; ++p) {
+            const uint64_t entry = s_ht[sl];
+            if (entry == 0xFFFFFFFFFFFFFFFFULL) break;
+            if (static_cast<uint32_t>(entry >> 32u) == code) {
+                const uint32_t gid = static_cast<uint32_t>(entry);
+                const uint32_t pos = atomicAdd(d_out_cnt, 1u);
+                if (static_cast<uint64_t>(pos) < max_out) {
+                    d_match_rows[pos] = r;
+                    d_match_gids[pos] = gid;
+                }
+                if (*reinterpret_cast<const volatile uint32_t *>(&d_sel_reps[gid]) == kEmptyRowId) {
+                    atomicCAS(&d_sel_reps[gid], kEmptyRowId, r);
+                }
+                break;
+            }
+            sl = (sl + 1u) & tbl_mask;
         }
     }
 }
@@ -675,12 +724,19 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
             break;
         }
     }
+    const bool order_is_unfiltered_cstar =
+        (st.order_idx < ctx.aggs.num_aggs &&
+         ctx.aggs.aggs[st.order_idx].agg_op == TENZZA_AGG_OP_COUNT_STAR &&
+         ctx.aggs.aggs[st.order_idx].has_filter == 0u &&
+         ctx.inline_exprs.inline_key_mask == 0u);
     bool &deferred_ld_hashes_computed = st.deferred_ld_hashes_computed;
     deferred_ld_hashes_computed = false;
-    if (all_unfiltered_cstar && plan->d_global_filter_bitmask_or_null == nullptr &&
+    const bool order_desc = ((plan->order_desc & 0x01u) != 0u);
+    if ((all_unfiltered_cstar || order_is_unfiltered_cstar) &&
+        plan->d_global_filter_bitmask_or_null == nullptr &&
         ctx.aggs.global_filter == nullptr && d_act_rows == nullptr &&
         active_rows == ctx.row_count && limit_sum_safe && needed_window >= 1ULL &&
-        needed_window <= 2048ULL && ((plan->order_desc & 0x01u) != 0u) && active_rows >= 262144ULL &&
+        needed_window <= 2048ULL && active_rows >= 262144ULL &&
         (plan->vram_budget_bytes == 0ULL || plan->vram_budget_bytes >= (64ULL << 20))) {
         int32_t k_ld = -1;
         bool is_single_unique_df = false;
@@ -700,7 +756,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                 }
                 k_ld = static_cast<int32_t>(k);
                 is_single_unique_df = true;
-            } else if (vn != nullptr && ctx.key_ephemeral_dict_h64[k] != nullptr &&
+            } else if (order_desc && vn != nullptr && ctx.key_ephemeral_dict_h64[k] != nullptr &&
                        ctx.key_ephemeral_ld_prefix[k] != nullptr &&
                        ctx.key_ephemeral_total_entries[k] > 0u) {
                 if (k_ld >= 0 || vn->d_local_weights == nullptr || vn->total_rows != ctx.row_count ||
@@ -808,23 +864,35 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                         return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A7_BLOOM_TOPK,
                                                    result);
                     }
-                    uint64_t gt_cnt = 0ULL;
+                    uint64_t prefix_cnt = 0ULL;
                     uint64_t bin_cnt = 0ULL;
                     uint32_t b_cut = 0u;
-                    for (int32_t b = 31; b >= 0; --b) {
-                        const uint64_t c = h_hist32[b];
-                        if (gt_cnt + c >= needed_window || b == 0) {
-                            b_cut = static_cast<uint32_t>(b);
-                            bin_cnt = c;
-                            break;
+                    if (order_desc) {
+                        for (int32_t b = 31; b >= 0; --b) {
+                            const uint64_t c = h_hist32[b];
+                            if (prefix_cnt + c >= needed_window || b == 0) {
+                                b_cut = static_cast<uint32_t>(b);
+                                bin_cnt = c;
+                                break;
+                            }
+                            prefix_cnt += c;
                         }
-                        gt_cnt += c;
+                    } else {
+                        for (uint32_t b = 0u; b < 32u; ++b) {
+                            const uint64_t c = h_hist32[b];
+                            if (prefix_cnt + c >= needed_window || b == 31u) {
+                                b_cut = b;
+                                bin_cnt = c;
+                                break;
+                            }
+                            prefix_cnt += c;
+                        }
                     }
                     uint32_t r_lo = (1u << b_cut);
                     uint32_t r_hi =
                         (b_cut == 31u) ? 0xFFFFFFFFu : ((1u << (b_cut + 1u)) - 1u);
                     bool refine_ok = true;
-                    while (refine_ok && r_lo < r_hi && gt_cnt + bin_cnt > kMaxCand) {
+                    while (refine_ok && r_lo < r_hi && prefix_cnt + bin_cnt > kMaxCand) {
                         const uint32_t step = static_cast<uint32_t>(
                             (static_cast<uint64_t>(r_hi - r_lo) >> 8u) + 1ULL);
                         if (HipFail(hipMemsetAsync(d_hist_buf.ptr, 0, 256u * sizeof(uint32_t),
@@ -844,14 +912,26 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                         }
                         std::memcpy(h_sub, h_meta, sizeof(h_sub));
                         uint32_t cut_bi = 0u;
-                        for (int32_t bi = 255; bi >= 0; --bi) {
-                            const uint64_t c = h_sub[bi];
-                            if (gt_cnt + c >= needed_window || bi == 0) {
-                                cut_bi = static_cast<uint32_t>(bi);
-                                bin_cnt = c;
-                                break;
+                        if (order_desc) {
+                            for (int32_t bi = 255; bi >= 0; --bi) {
+                                const uint64_t c = h_sub[bi];
+                                if (prefix_cnt + c >= needed_window || bi == 0) {
+                                    cut_bi = static_cast<uint32_t>(bi);
+                                    bin_cnt = c;
+                                    break;
+                                }
+                                prefix_cnt += c;
                             }
-                            gt_cnt += c;
+                        } else {
+                            for (uint32_t bi = 0u; bi < 256u; ++bi) {
+                                const uint64_t c = h_sub[bi];
+                                if (prefix_cnt + c >= needed_window || bi == 255u) {
+                                    cut_bi = bi;
+                                    bin_cnt = c;
+                                    break;
+                                }
+                                prefix_cnt += c;
+                            }
                         }
                         const uint64_t new_lo =
                             static_cast<uint64_t>(r_lo) + static_cast<uint64_t>(cut_bi) * step;
@@ -863,16 +943,18 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                     d_hist_buf.Reset();
 
                     if (refine_ok) {
-                        const bool exact_tie_cut = (gt_cnt + bin_cnt > kMaxCand);
-                        const uint32_t t_gt = exact_tie_cut ? r_lo : (r_lo - 1u);
+                        const bool exact_tie_cut = (prefix_cnt + bin_cnt > kMaxCand);
+                        const uint8_t is_asc = order_desc ? 0u : 1u;
+                        const uint8_t inclusive_bound = exact_tie_cut ? 0u : 1u;
+                        const uint32_t t_bound = order_desc ? r_lo : (exact_tie_cut ? r_lo : r_hi);
                         const uint32_t t_eq = exact_tie_cut ? r_lo : 0u;
                         const uint32_t rem_eq =
-                            (exact_tie_cut && needed_window > gt_cnt)
-                                ? static_cast<uint32_t>(needed_window - gt_cnt)
+                            (exact_tie_cut && needed_window > prefix_cnt)
+                                ? static_cast<uint32_t>(needed_window - prefix_cnt)
                                 : 0u;
                         const uint32_t cand_cap = static_cast<uint32_t>(std::min<uint64_t>(
                             static_cast<uint64_t>(kMaxCand),
-                            exact_tie_cut ? needed_window : (gt_cnt + bin_cnt)));
+                            exact_tie_cut ? needed_window : (prefix_cnt + bin_cnt)));
                         DeviceBuf d_c_codes, d_c_weights, d_c_meta;
                         if (cand_cap > 0u &&
                             d_c_codes.Alloc(static_cast<size_t>(cand_cap) * sizeof(uint32_t),
@@ -883,8 +965,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                             !HipFail(hipMemsetAsync(d_c_meta.ptr, 0, 2u * sizeof(uint32_t),
                                                     stream))) {
                             A7DictFsstCollectTopWeightsKernel<<<egrid, kBlockThreads, 0, stream>>>(
-                                d_w, num_entries, t_gt, t_eq, rem_eq, cand_cap,
-                                d_c_codes.As<uint32_t>(), d_c_weights.As<uint32_t>(),
+                                d_w, num_entries, is_asc, inclusive_bound, t_bound, t_eq, rem_eq,
+                                cand_cap, d_c_codes.As<uint32_t>(), d_c_weights.As<uint32_t>(),
                                 d_c_meta.As<uint32_t>(), d_c_meta.As<uint32_t>() + 1u);
                             uint32_t h_cc[2] = {0u, 0u};
                             if (!HipFail(hipGetLastError()) &&
@@ -916,7 +998,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                         ord.begin(), ord.begin() + static_cast<ptrdiff_t>(keep_n),
                                         ord.end(), [&](uint32_t a, uint32_t b) {
                                             if (h_weights[a] != h_weights[b]) {
-                                                return h_weights[a] > h_weights[b];
+                                                return order_desc ? (h_weights[a] > h_weights[b])
+                                                                  : (h_weights[a] < h_weights[b]);
                                             }
                                             return h_codes[a] < h_codes[b];
                                         });
@@ -971,10 +1054,17 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                              result->out_key_cols != nullptr &&
                                              (ctx.inline_exprs.inline_key_mask & (1u << k_idx)) == 0u &&
                                              ctx.keys.cols[k_idx].dtype == TENZZA_DTYPE_VARCHAR);
+                                        TenzzaColumnView *kdst_direct =
+                                            direct_code_decode ? &result->out_key_cols[k_idx]
+                                                               : nullptr;
+                                        const uint64_t orig_kdst_cap =
+                                            kdst_direct ? kdst_direct->byte_count : 0ULL;
+                                        bool kdst_mutated = false;
+                                        StreamSyncGuard sg_direct;
                                         uint32_t h_miss = 1u;
                                         int32_t direct_skip_key = -1;
                                         if (direct_code_decode) {
-                                            TenzzaColumnView *kdst = &result->out_key_cols[k_idx];
+                                            TenzzaColumnView *kdst = kdst_direct;
                                             if (kdst->d_offs != nullptr && kdst->d_lens != nullptr &&
                                                 !HipFail(hipMemsetAsync(
                                                     d_sel_reps.ptr, 0,
@@ -1022,6 +1112,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                     kdst->row_count = out_groups;
                                                     kdst->byte_count = static_cast<uint64_t>(total_b);
                                                     kdst->has_nulls = (any_null != 0u) ? 1u : 0u;
+                                                    kdst_mutated = true;
                                                     if (avail_b > 0ULL &&
                                                         static_cast<uint64_t>(total_b) > avail_b) {
                                                         result->out_num_groups = out_groups;
@@ -1033,6 +1124,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                         if (!kdst->d_data) {
                                                             copy_ok = false;
                                                         } else {
+                                                            sg_direct.Arm(stream);
                                                             A7DictFsstWinKeyCopyKernel<<<
                                                                 wgrid, kBlockThreads, 0, stream>>>(
                                                                 vn_view, d_win_eids.As<uint32_t>(),
@@ -1050,7 +1142,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                 }
                                             }
                                         }
-                                        if (h_miss != 0u) {
+                                        if (h_miss != 0u && all_unfiltered_cstar) {
                                             if (!HipFail(hipMemsetAsync(d_miss.ptr, 0,
                                                                         sizeof(uint32_t),
                                                                         stream))) {
@@ -1071,8 +1163,9 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                 }
                                             }
                                         }
-                                        if (h_miss == 0u) {
+                                        if (all_unfiltered_cstar && h_miss == 0u) {
                                             DeviceBuf d_ld_soa_buf;
+                                            StreamSyncGuard sg_cstar;
                                             AggSoaSet ld_soa{};
                                             const size_t ld_soa_bytes =
                                                 EstimateAggSoaBytes(ctx.aggs, out_groups, false);
@@ -1081,6 +1174,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                               d_ld_soa_buf.bytes);
                                                 if (AllocAndInitAggSoa(ctx.aggs, out_groups, lba,
                                                                        stream, ld_soa, false)) {
+                                                    sg_cstar.Arm(stream);
                                                     bool cp_ok = true;
                                                     for (uint32_t a = 0u; a < ctx.aggs.num_aggs;
                                                          ++a) {
@@ -1102,6 +1196,8 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                             nullptr, nullptr, direct_skip_key);
                                                         handled_out = true;
                                                         if (mrc != TENZZA_AGG_OK) return mrc;
+                                                        sg_cstar.Disarm();
+                                                        sg_direct.Disarm();
                                                         result->executed_variant =
                                                             TENZZA_AGG_VARIANT_A7_BLOOM_TOPK;
                                                         result->spill_triggered = 0u;
@@ -1110,6 +1206,196 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
                                                     }
                                                 }
                                             }
+                                        } else if (!all_unfiltered_cstar) {
+                                            uint64_t total_match_rows = 0ULL;
+                                            for (uint64_t j = 0ULL; j < out_groups; ++j) {
+                                                total_match_rows += h_win_cnts[j];
+                                            }
+                                            const uint64_t match_bytes =
+                                                total_match_rows * (2ULL * sizeof(uint32_t));
+                                            if (total_match_rows > 0ULL &&
+                                                total_match_rows <= active_rows &&
+                                                match_bytes <= (256ULL << 20) &&
+                                                (tracker.budget_bytes == 0ULL ||
+                                                 tracker.CanReserve(match_bytes + (32ULL << 20)))) {
+                                                const uint32_t tbl_cap = static_cast<uint32_t>(
+                                                    NextPow2(std::max<uint64_t>(16ULL,
+                                                                                out_groups * 2ULL)));
+                                                if (tbl_cap <= 4096u) {
+                                                    const uint32_t tbl_mask = tbl_cap - 1u;
+                                                    std::vector<uint64_t> h_ht(
+                                                        tbl_cap, 0xFFFFFFFFFFFFFFFFULL);
+                                                    for (uint64_t j = 0ULL; j < out_groups; ++j) {
+                                                        const uint32_t code = h_win_eids[j];
+                                                        uint32_t sl = static_cast<uint32_t>(
+                                                                          SplitMix64(code)) &
+                                                                      tbl_mask;
+                                                        while (h_ht[sl] != 0xFFFFFFFFFFFFFFFFULL) {
+                                                            sl = (sl + 1u) & tbl_mask;
+                                                        }
+                                                        h_ht[sl] = (static_cast<uint64_t>(code)
+                                                                    << 32u) |
+                                                                   static_cast<uint64_t>(j);
+                                                    }
+                                                    DeviceBuf d_ht, d_mrows, d_mgids, d_mcnt,
+                                                        d_id_map, d_ld_soa_buf;
+                                                    StreamSyncGuard sg;
+                                                    const size_t ld_soa_bytes = EstimateAggSoaBytes(
+                                                        ctx.aggs, out_groups, false);
+                                                    if (d_ht.Alloc(tbl_cap * sizeof(uint64_t),
+                                                                   &tracker) &&
+                                                        d_mrows.Alloc(
+                                                            static_cast<size_t>(total_match_rows) *
+                                                                sizeof(uint32_t),
+                                                            &tracker) &&
+                                                        d_mgids.Alloc(
+                                                            static_cast<size_t>(total_match_rows) *
+                                                                sizeof(uint32_t),
+                                                            &tracker) &&
+                                                        d_mcnt.Alloc(sizeof(uint32_t), &tracker) &&
+                                                        d_id_map.Alloc(
+                                                            static_cast<size_t>(out_groups) *
+                                                                sizeof(uint32_t),
+                                                            &tracker) &&
+                                                        d_ld_soa_buf.Alloc(ld_soa_bytes, &tracker) &&
+                                                        !HipFail(hipMemcpyAsync(
+                                                            d_ht.ptr, h_ht.data(),
+                                                            tbl_cap * sizeof(uint64_t),
+                                                            hipMemcpyHostToDevice, stream)) &&
+                                                        !HipFail(hipMemsetAsync(
+                                                            d_mcnt.ptr, 0, sizeof(uint32_t),
+                                                            stream)) &&
+                                                        !HipFail(hipMemsetAsync(
+                                                            d_sel_reps.ptr, 0xFF,
+                                                            static_cast<size_t>(out_groups) *
+                                                                sizeof(uint32_t),
+                                                            stream))) {
+                                                        sg.Arm(stream);
+                                                        const uint32_t sgrid = std::min<uint32_t>(
+                                                            kInsertMaxBlocks,
+                                                            std::max<uint32_t>(
+                                                                1u, GridBlocksFor(active_rows)));
+                                                        A7DictFsstCompactWinRowsKernel<<<
+                                                            sgrid, kBlockThreads, 0, stream>>>(
+                                                            vn_view, d_ht.As<uint64_t>(), tbl_cap,
+                                                            tbl_mask, active_rows, total_match_rows,
+                                                            d_mrows.As<uint32_t>(),
+                                                            d_mgids.As<uint32_t>(),
+                                                            d_sel_reps.As<uint32_t>(),
+                                                            d_mcnt.As<uint32_t>());
+                                                        uint32_t h_written = 0u;
+                                                        if (!HipFail(hipGetLastError()) &&
+                                                            !HipFail(hipMemcpyAsync(
+                                                                h_meta, d_mcnt.ptr,
+                                                                sizeof(uint32_t),
+                                                                hipMemcpyDeviceToHost, stream)) &&
+                                                            SyncStream(stream)) {
+                                                            std::memcpy(&h_written, h_meta,
+                                                                        sizeof(uint32_t));
+                                                        }
+                                                        sg.Disarm();
+                                                        if (static_cast<uint64_t>(h_written) ==
+                                                            total_match_rows) {
+                                                            AggSoaSet ld_soa{};
+                                                            BumpAlloc lba(
+                                                                d_ld_soa_buf.As<uint8_t>(),
+                                                                d_ld_soa_buf.bytes);
+                                                            if (AllocAndInitAggSoa(
+                                                                    ctx.aggs, out_groups, lba,
+                                                                    stream, ld_soa, false) &&
+                                                                LaunchFillArangeU32(
+                                                                    stream,
+                                                                    std::max<uint32_t>(
+                                                                        1u,
+                                                                        GridBlocksFor(out_groups)),
+                                                                    d_id_map.As<uint32_t>(),
+                                                                    out_groups)) {
+                                                                sg.Arm(stream);
+                                                                const uint32_t mgrid =
+                                                                    std::min<uint32_t>(
+                                                                        kInsertMaxBlocks,
+                                                                        std::max<uint32_t>(
+                                                                            1u,
+                                                                            GridBlocksFor(
+                                                                                total_match_rows)));
+                                                                bool agg_ok = true;
+                                                                if (HasAnyNonDistinctAgg(ctx.aggs)) {
+                                                                    agg_ok = LaunchA4AggregateRows(
+                                                                        stream, mgrid, ctx.aggs,
+                                                                        d_mrows.As<uint32_t>(),
+                                                                        d_mgids.As<uint32_t>(),
+                                                                        d_id_map.As<uint32_t>(),
+                                                                        total_match_rows,
+                                                                        out_groups, ld_soa);
+                                                                }
+                                                                if (agg_ok && ctx.has_any_var) {
+                                                                    agg_ok = LaunchA4VariancePass2(
+                                                                        stream, mgrid, ctx.aggs,
+                                                                        d_mrows.As<uint32_t>(),
+                                                                        d_mgids.As<uint32_t>(),
+                                                                        d_id_map.As<uint32_t>(),
+                                                                        total_match_rows, ld_soa);
+                                                                }
+                                                                if (agg_ok && ctx.has_any_distinct) {
+                                                                    for (uint32_t a = 0u;
+                                                                         a < ctx.aggs.num_aggs;
+                                                                         ++a) {
+                                                                        if (ctx.aggs.aggs[a]
+                                                                                .agg_op !=
+                                                                            TENZZA_AGG_OP_COUNT_DISTINCT) {
+                                                                            continue;
+                                                                        }
+                                                                        const int32_t drc =
+                                                                            ComputeCountDistinctForGroups(
+                                                                                stream, h_meta,
+                                                                                ctx.aggs.aggs[a],
+                                                                                nullptr,
+                                                                                d_mrows.As<uint32_t>(),
+                                                                                d_mgids.As<uint32_t>(),
+                                                                                total_match_rows,
+                                                                                out_groups,
+                                                                                ld_soa.ptrs[a].u64_a,
+                                                                                tracker);
+                                                                        if (drc != TENZZA_AGG_OK) {
+                                                                            agg_ok = false;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if (agg_ok) {
+                                                                    const int32_t mrc =
+                                                                        MaterializeFinalOutputs(
+                                                                            stream, h_meta, ctx,
+                                                                            out_groups,
+                                                                            d_sel_reps
+                                                                                .As<uint32_t>(),
+                                                                            ld_soa, nullptr, false,
+                                                                            result, tracker,
+                                                                            nullptr, nullptr,
+                                                                            direct_skip_key);
+                                                                    handled_out = true;
+                                                                    if (mrc != TENZZA_AGG_OK) {
+                                                                        return mrc;
+                                                                    }
+                                                                    sg.Disarm();
+                                                                    sg_direct.Disarm();
+                                                                    result->executed_variant =
+                                                                        TENZZA_AGG_VARIANT_A7_BLOOM_TOPK;
+                                                                    result->spill_triggered = 0u;
+                                                                    result->partitions_processed =
+                                                                        0u;
+                                                                    return TENZZA_AGG_OK;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (kdst_mutated && kdst_direct != nullptr) {
+                                            kdst_direct->byte_count = orig_kdst_cap;
+                                            kdst_direct->row_count = 0ULL;
+                                            kdst_direct->has_nulls = 0u;
                                         }
                                     }
                                 }
@@ -1120,7 +1406,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
             }
             return TENZZA_AGG_OK;
         }
-        if (ld_eligible) {
+        if (ld_eligible && all_unfiltered_cstar && order_desc) {
             const uint32_t k_idx = static_cast<uint32_t>(k_ld);
             const auto *vn_host = ctx.key_host_vnative[k_idx];
             const auto vn_view = tenzza::storage::internal::MakeVNativeColView(*vn_host);

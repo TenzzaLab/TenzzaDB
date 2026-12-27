@@ -415,6 +415,7 @@ void TenzzaClientContextState::CapturePlan(const LogicalOperator &plan) {
     {
         lock_guard<mutex> guard(state_lock);
         if (plan_json_fingerprint_valid && fingerprint == last_plan_fingerprint) {
+            state.last_plan_json = last_logical_plan_json;
             state.last_error.clear();
             state.captured_plans++;
             return;
@@ -433,11 +434,36 @@ void TenzzaClientContextState::CapturePlan(const LogicalOperator &plan) {
         return;
     }
     lock_guard<mutex> guard(state_lock);
+    last_logical_plan_json = plan_json;
     state.last_plan_json = std::move(plan_json);
     last_plan_fingerprint = fingerprint;
     plan_json_fingerprint_valid = true;
     state.last_error.clear();
     state.captured_plans++;
+}
+
+void TenzzaClientContextState::UpdateLastPlanJsonExecAttribution(const ExecNode &exec_root) {
+    string base_json;
+    {
+        lock_guard<mutex> guard(state_lock);
+        if (last_logical_plan_json.empty()) {
+            return;
+        }
+        base_json = last_logical_plan_json;
+    }
+    string overlaid;
+    try {
+        overlaid = PlanJsonSerializer::OverlayExecAttribution(base_json, exec_root);
+    } catch (...) {
+        return;
+    }
+    if (overlaid.empty()) {
+        return;
+    }
+    lock_guard<mutex> guard(state_lock);
+    if (last_logical_plan_json == base_json) {
+        state.last_plan_json = std::move(overlaid);
+    }
 }
 
 void TenzzaClientContextState::RecordCpuFallbackExecution() {

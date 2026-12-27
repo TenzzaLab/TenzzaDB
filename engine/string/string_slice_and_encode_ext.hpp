@@ -4,6 +4,9 @@
 #pragma once
 
 #include "string/string_extended_ops_common.hpp"
+#define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
+#include "string/string_dict_transforms.hpp"
+#undef TENZZA_DICT_TRANSFORMS_CORE_ONLY
 #include "runtime/duckdb_semantics.hpp"
 
 namespace tenzza::string::ext {
@@ -179,8 +182,10 @@ __global__ void ArraySliceStrMeasureKernel(ExtStrInputDev src, DynIntInputDev be
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ int64_t SplitPositionDev(const uint8_t *s, uint32_t slen,
-                                                    const uint8_t *d, uint32_t dlen,
+                                                    bool d_is_null, const uint8_t *d, uint32_t dlen,
                                                     const uint8_t *ndl, uint32_t nlen) {
+    // A NULL delimiter leaves the source intact. The empty delimiter splits UTF-8 codepoints.
+    if (d_is_null) return (slen == nlen && (slen == 0u || BytesEqDev(s, ndl, slen))) ? 1LL : 0LL;
     if (dlen == 0u) {
         if (slen == 0u) return (nlen == 0u) ? 1LL : 0LL;
         int64_t idx = 1LL;
@@ -255,10 +260,10 @@ __global__ void SplitPositionKernel(ExtStrInputDev s0, ExtStrInputDev s1, ExtStr
             const bool active = (d_fb == nullptr) || tenzza::runtime::prim::BitmaskRowValid(d_fb, row);
             ExtStrRowRawOrFsst sp0{}, sp1{}, sp2{};
             if (!active || !ReadExtStrRowSpanCachedDev(s0, row, nullptr, sp0) ||
-                !ReadExtStrRowSpanCachedDev(s1, row, nullptr, sp1) ||
                 !ReadExtStrRowSpanCachedDev(s2, row, nullptr, sp2)) {
                 l_null = 1u;
             } else {
+                const bool d_ok = ReadExtStrRowSpanCachedDev(s1, row, nullptr, sp1);
                 uint8_t b0[AnyFsst ? kDynFsstStackBuf : 1u];
                 uint8_t b1[AnyFsst ? 256u : 1u];
                 uint8_t b2[AnyFsst ? 512u : 1u];
@@ -266,14 +271,14 @@ __global__ void SplitPositionKernel(ExtStrInputDev s0, ExtStrInputDev s1, ExtStr
                 uint32_t l0 = 0u, l1 = 0u, l2 = 0u;
                 if (!DecodeRawOrFsstToBufDev(sp0, AnyFsst ? b0 : nullptr,
                                              AnyFsst ? kDynFsstStackBuf : 0u, p0, l0) ||
-                    !DecodeRawOrFsstToBufDev(sp1, AnyFsst ? b1 : nullptr,
-                                             AnyFsst ? 256u : 0u, p1, l1) ||
+                    (d_ok && !DecodeRawOrFsstToBufDev(sp1, AnyFsst ? b1 : nullptr,
+                                                      AnyFsst ? 256u : 0u, p1, l1)) ||
                     !DecodeRawOrFsstToBufDev(sp2, AnyFsst ? b2 : nullptr,
                                              AnyFsst ? 512u : 0u, p2, l2)) {
                     l_err |= kExtFlagUnsup;
                     l_null = 1u;
                 } else {
-                    pos_out = SplitPositionDev(p0, l0, p1, l1, p2, l2);
+                    pos_out = SplitPositionDev(p0, l0, !d_ok, p1, l1, p2, l2);
                     if (pos_out > 0LL) vf = 1u;
                     else l_null = 1u; // DuckDB list_position returns NULL when element is absent.
                 }
@@ -355,6 +360,31 @@ __device__ __forceinline__ bool ExtractParsePathPartDev(const uint8_t *p, uint32
     }
     return false;
 }
+
+__device__ __forceinline__ uint32_t CountParsePathPartsFsstDev(const ExtStrRowRawOrFsst &sp,
+                                                               uint32_t sep_kind) {
+    if (!sp.is_fsst) return CountParsePathPartsDev(sp.ptr, sp.len, sep_kind);
+    ExtFsstCursor cur{};
+    uint8_t b = 0u;
+    if (!cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) return 0u;
+    uint32_t count = 1u;
+    bool in_sep = IsPathSepR8Dev(b, sep_kind);
+    while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+        const bool is_s = IsPathSepR8Dev(b, sep_kind);
+        if (in_sep && !is_s) ++count;
+        in_sep = is_s;
+    }
+    return count;
+}
+
+struct ParsePathLenDictOp {
+    uint32_t sep_kind;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, int64_t &out_v,
+                                               uint8_t & /*err_m*/) const {
+        out_v = static_cast<int64_t>(CountParsePathPartsFsstDev(sp, sep_kind));
+        return true;
+    }
+};
 
 template <bool SrcFsst>
 __global__ void ParsePathLenKernel(ExtStrInputDev src, uint32_t sep_kind,
@@ -913,12 +943,20 @@ inline int32_t EvalSlicePathEncodeExtHost(const TenzzaColumnView *inputs, uint32
     if (mode == TENZZA_STR_DYN_PARSE_PATH_LIST_OP && (sep_len & 3u) == 0u) {
         ResetOutView(dst_out, TENZZA_DTYPE_I64);
         if (op_in != 1u) return TENZZA_STRING_ERR_INVALID_ARG;
+        std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+        std::shared_ptr<GpuVarcharDictCol> vdict;
         ExtStrInputDev src{};
-        const int32_t rc = ResolveStringInput(inputs[0], src, pinned);
+        const int32_t rc = ResolveStringInput(inputs[0], src, pinned, &vnative, &vdict);
         if (rc != TENZZA_STRING_OK) return rc;
         uint64_t nrows = src.row_count;
         if (has_fv && fr > nrows) nrows = fr;
         if (src.row_count == 0ULL || nrows == 0ULL) return TENZZA_STRING_OK;
+        const uint32_t sep_kind = (sep_len >> 2u) & 3u;
+        uint32_t dict_err = 0u;
+        const int32_t drc_dict = TryEvalUnaryFixedOpOnVNativeDict<int64_t>(
+            src, vnative, vdict, d_fb, nrows, ParsePathLenDictOp{sep_kind}, dict_err, dst_out,
+            device_id);
+        if (drc_dict != kDictPushdownFallback) return drc_dict;
         ScopedDeviceBuf b_data(device_id), b_valid(device_id);
         if (!b_data.Alloc(nrows * sizeof(int64_t)) ||
             !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
@@ -941,7 +979,6 @@ inline int32_t EvalSlicePathEncodeExtHost(const TenzzaColumnView *inputs, uint32
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         const uint32_t grid = GridBlocksFor(nrows);
-        const uint32_t sep_kind = (sep_len >> 2u) & 3u;
         if (src.kind == kInVNativeFsst) {
             ParsePathLenKernel<true><<<grid, kBlockThreads, 0, stream>>>(
                 src, sep_kind, d_fb, nrows, b_data.As<int64_t>(), b_valid.As<uint64_t>(), d_meta->flags);

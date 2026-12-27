@@ -7,6 +7,9 @@
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "string/string_extended_ops_common.hpp"
+#define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
+#include "string/string_dict_transforms.hpp"
+#undef TENZZA_DICT_TRANSFORMS_CORE_ONLY
 
 namespace tenzza::string::ext {
 namespace r7_hash_enc {
@@ -242,7 +245,7 @@ struct Sha256Dev {
         }
     }
 
-    __device__ __forceinline__ void FinishHex64(uint8_t *out64) {
+    __device__ __forceinline__ void FinishWords8(uint32_t out8[8]) {
         const uint64_t bit_len = total_len << 3u;
         blk[filled++] = 0x80u;
         if (filled > 56u) {
@@ -255,9 +258,15 @@ struct Sha256Dev {
             blk[56u + i] = static_cast<uint8_t>((bit_len >> ((7u - i) << 3u)) & 0xFFu);
         }
         Transform(blk);
+        for (uint32_t w = 0u; w < 8u; ++w) out8[w] = st[w];
+    }
+
+    __device__ __forceinline__ void FinishHex64(uint8_t *out64) {
+        uint32_t dig[8];
+        FinishWords8(dig);
         static constexpr char kHex[17] = "0123456789abcdef";
         for (uint32_t w = 0u; w < 8u; ++w) {
-            const uint32_t v = st[w];
+            const uint32_t v = dig[w];
             for (uint32_t i = 0u; i < 8u; ++i) {
                 out64[(w << 3u) + i] = static_cast<uint8_t>(kHex[(v >> ((7u - i) << 2u)) & 0xFu]);
             }
@@ -378,6 +387,156 @@ __global__ void Sha256MeasureKernel(ExtStrInputDev src, const uint64_t *__restri
     if (l_null) atomicOr(&d_flags[0], 1u);
 }
 
+__global__ void DictSha256MeasureKernel(DictPushdownDev dp,
+                                        const uint64_t *__restrict__ d_filter_bits,
+                                        uint64_t row_count, uint32_t *__restrict__ d_row_len,
+                                        uint32_t *__restrict__ dst_offsets,
+                                        uint64_t *__restrict__ dst_valid,
+                                        uint32_t *__restrict__ d_flags,
+                                        unsigned long long *__restrict__ d_total_bytes) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    __shared__ BlockVNativeSegCache s_cache;
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
+    uint32_t l_null = 0u;
+    uint64_t tbytes = 0ULL;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        LoadDictBlockSegCache(dp, br, row_count, s_cache);
+        const uint64_t row = br + tid;
+        uint8_t vf = 0u;
+        uint32_t out_len = 0u;
+        if (row < row_count) {
+            const bool active = (d_filter_bits == nullptr) ||
+                                tenzza::runtime::prim::BitmaskRowValid(d_filter_bits, row);
+            uint32_t eid = 0u;
+            if (!active || !LookupRowDictEntryDev(dp, row, &s_cache, eid)) {
+                l_null = 1u;
+            } else {
+                vf = 1u;
+                out_len = 64u;
+            }
+            d_row_len[row] = out_len;
+            tbytes += static_cast<uint64_t>(out_len);
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+    BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
+    if (l_null) atomicOr(&d_flags[0], 1u);
+}
+
+__global__ void DictSha256EvalChunkKernel(DictPushdownDev dp, uint32_t e_lo, uint32_t e_cnt,
+                                          uint32_t *__restrict__ d_digests) {
+    __shared__ tenzza::storage::BlockFsstSymCache s_fsst;
+    __shared__ uint32_t s_seg_uniform;
+    __shared__ uint32_t s_seg_base;
+    __shared__ VarcharNativeSegDesc s_seg_desc;
+    uint32_t loaded_fsst_seg = tenzza::storage::BlockFsstSymCache::kUnloadedSeg;
+    const uint32_t tid = threadIdx.x;
+    const bool check_fsst = (dp.is_global_dict == 0u && dp.has_dict_fsst != 0u);
+    const uint32_t nsegs = dp.seg_hi - dp.seg_lo;
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    for (uint32_t br = blockIdx.x * kBlockThreads; br < e_cnt; br += stride) {
+        const uint32_t base_eid = e_lo + br;
+        if (check_fsst) {
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t lo = 0u, hi = nsegs;
+                while (lo + 1u < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (dp.d_seg_entry_base[mid] <= base_eid) lo = mid;
+                    else hi = mid;
+                }
+                const uint32_t bend = (br + kBlockThreads < e_cnt) ? (e_lo + br + kBlockThreads)
+                                                                   : (e_lo + e_cnt);
+                const VarcharNativeSegDesc seg = dp.d_segs[dp.seg_lo + lo];
+                if (bend <= dp.d_seg_entry_base[lo + 1u] &&
+                    tenzza::storage::IsDictFsstSeg(seg) && seg.has_symtable) {
+                    s_seg_uniform = 1u;
+                    s_seg_base = dp.d_seg_entry_base[lo];
+                    s_seg_desc = seg;
+                } else {
+                    s_seg_uniform = 0u;
+                }
+            }
+            __syncthreads();
+            if (s_seg_uniform != 0u) {
+                s_fsst.Load(dp.d_fsst_syms, dp.d_fsst_slens, s_seg_desc.fsst_seg_id,
+                            loaded_fsst_seg);
+            }
+        }
+        const uint32_t rel = br + tid;
+        if (rel < e_cnt) {
+            const uint32_t eid = e_lo + rel;
+            ExtStrRowRawOrFsst sp{};
+            bool has_val = false;
+            if (check_fsst && s_seg_uniform != 0u) {
+                const uint32_t code = eid - s_seg_base;
+                const auto sv = tenzza::storage::VNativeDictSegView::FromSeg(
+                    s_seg_desc, nullptr, dp.d_idx, dp.d_bytes, dp.d_local_weights, nullptr,
+                    dp.d_fsst_syms, dp.d_fsst_slens);
+                if (!sv.IsNullCode(code) && !sv.IsUnreferenced(code)) {
+                    const auto rsp = sv.ReadEntryRaw(code);
+                    if (!rsp.is_null) {
+                        sp.ptr = rsp.ptr;
+                        sp.len = rsp.len;
+                        if (rsp.is_fsst != 0u) {
+                            sp.is_fsst = 1u;
+                            sp.fsst_syms = s_fsst.sym;
+                            sp.fsst_slens = s_fsst.slen;
+                        }
+                        has_val = true;
+                    }
+                }
+            } else {
+                has_val = ReadDictEntrySpanDev(dp, eid, sp);
+            }
+            uint32_t *dst8 = d_digests + static_cast<uint64_t>(rel) * 8ULL;
+            if (has_val) {
+                Sha256Dev ctx{};
+                ctx.Init();
+                ctx.UpdateSpan(sp);
+                ctx.FinishWords8(dst8);
+            } else {
+                for (uint32_t w = 0u; w < 8u; ++w) dst8[w] = 0u;
+            }
+        }
+    }
+}
+
+__global__ void DictSha256BroadcastChunkKernel(DictPushdownDev dp, uint32_t e_lo, uint32_t e_hi,
+                                               const uint32_t *__restrict__ d_digests,
+                                               const uint32_t *__restrict__ dst_offsets,
+                                               const uint32_t *__restrict__ d_row_len,
+                                               uint64_t row_count,
+                                               uint8_t *__restrict__ dst_chars) {
+    __shared__ BlockVNativeSegCache s_cache;
+    static constexpr char kHex[17] = "0123456789abcdef";
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride) {
+        LoadDictBlockSegCache(dp, br, row_count, s_cache);
+        const uint64_t row = br + tid;
+        if (row < row_count && d_row_len[row] == 64u) {
+            uint32_t eid = 0u;
+            if (LookupRowDictEntryDev(dp, row, &s_cache, eid) && eid >= e_lo && eid < e_hi) {
+                const uint32_t *dig = d_digests + static_cast<uint64_t>(eid - e_lo) * 8ULL;
+                uint8_t *out64 = dst_chars + dst_offsets[row];
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    const uint32_t v = dig[w];
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        out64[(w << 3u) + i] =
+                            static_cast<uint8_t>(kHex[(v >> ((7u - i) << 2u)) & 0xFu]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void Sha256WriteKernel(ExtStrInputDev src, const uint32_t *__restrict__ dst_offsets,
                                   const uint32_t *__restrict__ d_row_len, uint64_t row_count,
                                   uint8_t *__restrict__ dst_chars) {
@@ -400,6 +559,49 @@ __global__ void Sha256WriteKernel(ExtStrInputDev src, const uint32_t *__restrict
         }
     }
 }
+
+struct Md5NumDictI128Op {
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, TenzzaI128 &out_v,
+                                               uint8_t & /*err_m*/) const {
+        Md5NumDev md5{};
+        md5.Init();
+        if (!sp.is_fsst) {
+            for (uint32_t i = 0u; i < sp.len; ++i) md5.UpdateByte(sp.ptr[i]);
+        } else {
+            ExtFsstCursor cur{};
+            uint8_t b = 0u;
+            while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+                md5.UpdateByte(b);
+            }
+        }
+        uint64_t lo_le = 0ULL, hi_le = 0ULL;
+        md5.Finish(lo_le, hi_le);
+        out_v = TenzzaI128{lo_le, static_cast<int64_t>(hi_le ^ (1ULL << 63u))};
+        return true;
+    }
+};
+
+struct Md5NumDictU64Op {
+    uint32_t submode;
+    __device__ __forceinline__ bool operator()(const ExtStrRowRawOrFsst &sp, uint64_t &out_v,
+                                               uint8_t & /*err_m*/) const {
+        Md5NumDev md5{};
+        md5.Init();
+        if (!sp.is_fsst) {
+            for (uint32_t i = 0u; i < sp.len; ++i) md5.UpdateByte(sp.ptr[i]);
+        } else {
+            ExtFsstCursor cur{};
+            uint8_t b = 0u;
+            while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
+                md5.UpdateByte(b);
+            }
+        }
+        uint64_t lo_le = 0ULL, hi_le = 0ULL;
+        md5.Finish(lo_le, hi_le);
+        out_v = (submode == 1u) ? hi_le : lo_le;
+        return true;
+    }
+};
 
 __global__ void Md5NumberKernel(ExtStrInputDev src, uint32_t submode,
                                 const uint64_t *__restrict__ d_filter_bits, uint64_t row_count,
@@ -1178,8 +1380,10 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
 
     // 3. String/Blob input ops: SHA256, MD5_NUMBER, HEX/UNHEX/BASE64/FROM_BASE64/URL/DECODE
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
+    std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+    std::shared_ptr<GpuVarcharDictCol> vdict;
     ExtStrInputDev src{};
-    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned);
+    const int32_t s_rc = ResolveStringInput(inputs[0], src, pinned, &vnative, &vdict);
     if (s_rc != TENZZA_STRING_OK) return s_rc;
     uint64_t nrows = src.row_count;
     if (has_fv && fr > nrows) nrows = fr;
@@ -1194,6 +1398,16 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
     if (mode == TENZZA_STR_DYN_MD5_NUMBER) {
         const int32_t out_dt = (sep_len == 0u) ? TENZZA_DTYPE_I128 : TENZZA_DTYPE_U64;
         ResetOutView(dst_out, out_dt);
+        uint32_t dict_err = 0u;
+        const int32_t drc_dict =
+            (sep_len == 0u)
+                ? TryEvalUnaryFixedOpOnVNativeDict<TenzzaI128>(
+                      src, vnative, vdict, d_fb, nrows, Md5NumDictI128Op{}, dict_err, dst_out,
+                      device_id)
+                : TryEvalUnaryFixedOpOnVNativeDict<uint64_t>(
+                      src, vnative, vdict, d_fb, nrows, Md5NumDictU64Op{sep_len}, dict_err,
+                      dst_out, device_id);
+        if (drc_dict != kDictPushdownFallback) return drc_dict;
         const size_t esz = (sep_len == 0u) ? sizeof(TenzzaI128) : sizeof(uint64_t);
         ScopedDeviceBuf b_data(device_id), b_valid(device_id);
         if (!b_data.Alloc(nrows * esz) || !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
@@ -1235,6 +1449,94 @@ inline int32_t EvalHashAndEncodeOpsHost(const TenzzaColumnView *inputs, uint32_t
 
     // String output ops (SHA256 + encodings)
     ResetOutView(dst_out, TENZZA_DTYPE_VARCHAR);
+    if (mode == TENZZA_STR_DYN_SHA256 && src.row_count == nrows) {
+        const size_t scan_count_d = static_cast<size_t>(nrows);
+        size_t temp_bytes_d = 0u;
+        if (!HipFail(tenzza::runtime::prim::InclusiveSum(
+                nullptr, temp_bytes_d, static_cast<const uint32_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), scan_count_d, nullptr))) {
+            const size_t need_d = AlignUp(sizeof(DynStringMeasureMeta)) +
+                                  AlignUp(temp_bytes_d == 0u ? kScratchAlign : temp_bytes_d);
+            DefaultStreamFence fence_d;
+            auto sc_d = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need_d),
+                                                                         need_d, device_id);
+            if (sc_d && sc_d.Ensure(need_d, kScratchAlign, device_id) &&
+                fence_d.Wait(sc_d.stream())) {
+                hipStream_t st_d = sc_d.stream();
+                DictPushdownHost dph(device_id);
+                ScopedDeviceBuf b_offs_d(device_id), b_lens_d(device_id), b_valid_d(device_id),
+                    b_data_d(device_id), b_dig(device_id);
+                StreamSyncGuard guard_d(st_d);
+                if (PrepareDictPushdownHost(src, vnative, vdict, nrows, false, device_id, st_d, dph,
+                                            true)) {
+                    const uint32_t n_ent = dph.dev.total_entries;
+                    const uint32_t max_chunk_ent = std::max<uint32_t>(
+                        4u << 20u,
+                        static_cast<uint32_t>(MaxDictMaterializeBytes(device_id) / 32ULL));
+                    const uint32_t chunk_cap = std::min<uint32_t>(n_ent, max_chunk_ent);
+                    BumpAlloc ba_d(sc_d.d_base(), sc_d.d_cap());
+                    auto *d_meta_d = ba_d.Alloc<DynStringMeasureMeta>(1u);
+                    void *d_temp_d = ba_d.AllocBytes(temp_bytes_d == 0u ? kScratchAlign : temp_bytes_d);
+                    if (d_meta_d && d_temp_d &&
+                        b_offs_d.Alloc((nrows + 1ULL) * sizeof(uint32_t)) &&
+                        b_lens_d.Alloc(nrows * sizeof(uint32_t)) &&
+                        b_valid_d.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
+                        guard_d.dirty = true;
+                        if (HipFail(hipMemsetAsync(d_meta_d, 0, sizeof(*d_meta_d), st_d))) {
+                            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                        }
+                        DictSha256MeasureKernel<<<grid, kBlockThreads, 0, st_d>>>(
+                            dph.dev, d_fb, nrows, b_lens_d.As<uint32_t>(), b_offs_d.As<uint32_t>(),
+                            b_valid_d.As<uint64_t>(), d_meta_d->flags, &d_meta_d->total_bytes);
+                        auto *hm_d = reinterpret_cast<DynStringMeasureMeta *>(sc_d.h_meta());
+                        if (!FinishDynStringMeasure(st_d, d_temp_d, temp_bytes_d,
+                                                    b_lens_d.As<uint32_t>(),
+                                                    b_offs_d.As<uint32_t>(), scan_count_d, d_meta_d,
+                                                    hm_d)) {
+                            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                        }
+                        guard_d.dirty = false;
+                        if (hm_d->total_bytes > kMaxU32) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+                        const uint64_t total_b = static_cast<uint64_t>(hm_d->total_bytes);
+                        if (total_b > 0ULL) {
+                            if (!b_data_d.Alloc(total_b) ||
+                                !b_dig.Alloc(static_cast<uint64_t>(chunk_cap) * 8ULL *
+                                             sizeof(uint32_t))) {
+                                return TENZZA_STRING_ERR_DEVICE_ALLOC;
+                            }
+                            for (uint32_t e_lo = 0u; e_lo < n_ent; e_lo += chunk_cap) {
+                                const uint32_t e_cnt =
+                                    std::min<uint32_t>(chunk_cap, n_ent - e_lo);
+                                guard_d.dirty = true;
+                                DictSha256EvalChunkKernel<<<GridBlocksFor(e_cnt), kBlockThreads, 0,
+                                                            st_d>>>(
+                                    dph.dev, e_lo, e_cnt, b_dig.As<uint32_t>());
+                                DictSha256BroadcastChunkKernel<<<grid, kBlockThreads, 0, st_d>>>(
+                                    dph.dev, e_lo, e_lo + e_cnt, b_dig.As<uint32_t>(),
+                                    b_offs_d.As<uint32_t>(), b_lens_d.As<uint32_t>(), nrows,
+                                    b_data_d.As<uint8_t>());
+                                if (HipFail(hipGetLastError()) ||
+                                    HipFail(hipStreamSynchronize(st_d))) {
+                                    return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                                }
+                                guard_d.dirty = false;
+                            }
+                        }
+                        dst_out->d_data = b_data_d.Release();
+                        dst_out->d_offs = b_offs_d.As<uint32_t>(); b_offs_d.Release();
+                        dst_out->d_lens = b_lens_d.As<uint32_t>(); b_lens_d.Release();
+                        if (hm_d->flags[0] != 0u) {
+                            dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid_d.Release());
+                            dst_out->has_nulls = 1u;
+                        }
+                        dst_out->row_count = nrows;
+                        dst_out->byte_count = total_b;
+                        return TENZZA_STRING_OK;
+                    }
+                }
+            }
+        }
+    }
     const size_t scan_count = static_cast<size_t>(nrows);
     size_t temp_bytes = 0u;
     if (HipFail(tenzza::runtime::prim::InclusiveSum(

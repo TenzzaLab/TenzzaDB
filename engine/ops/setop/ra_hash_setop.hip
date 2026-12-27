@@ -8,6 +8,7 @@
 #include "ops/setop/ra_hash_setop.hpp"
 #include "runtime/gpu_compat.hpp"
 #include "runtime/gpu_device_profile.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -620,9 +621,13 @@ bool TryExecuteHashSetOp(const TenzzaColumnView *lhs_cols, uint64_t lhs_n,
         return false;
     }
 
-    size_t free_vram = 0u, total_vram = 0u;
-    if (HipFail(hipMemGetInfo(&free_vram, &total_vram))) return false;
-    if (need_dev > kMaxHashScratchBytes || need_dev > free_vram / 2u) return false;
+    uint64_t total_vram = 0ULL;
+    const uint64_t eff_free =
+        tenzza::runtime::QueryEffectiveFreeVramBytes(device_id, nullptr, &total_vram);
+    if (total_vram == 0ULL || need_dev > kMaxHashScratchBytes || eff_free == 0ULL ||
+        need_dev > eff_free / 2ULL) {
+        return false;
+    }
 
     const size_t h_col_bytes = static_cast<size_t>(num_cols) * sizeof(SetOpFixedColDev);
     const size_t h_rhs_off = AlignUp(h_col_bytes, 64u);

@@ -220,6 +220,15 @@ CompiledExprPlan ExprCompiler::CompileExpression(const Expression &expr,
                                  opts.site == ExprLoweringSite::JOIN_RESIDUAL ||
                                  opts.site == ExprLoweringSite::AGG_FILTER);
     FinalizeCompiledPlan(std::move(lowered), phys_plan, is_filter_site, out);
+    if (phys_plan.expr_plan && phys_plan.expr_plan->compiled) {
+        out.physical_expr_plan = phys_plan.expr_plan;
+        if (const CompiledExprNode *existing = FindCompiledExpr(*phys_plan.expr_plan, &expr)) {
+            out.compiled_expr_node = std::make_shared<CompiledExprNode>(*existing);
+        }
+    }
+    if (!out.compiled_expr_node) {
+        out.compiled_expr_node = CompilePhysicalExprNode(expr);
+    }
     return out;
 }
 
@@ -242,6 +251,9 @@ CompiledExprPlan ExprCompiler::CompileNodeExpressions(const ExecNode &node,
     CompiledExprPlan out;
     const PhysicalNodePlan &pp = node.phys_plan;
     out.fallback_tier = pp.fallback_expr_tier;
+    if (pp.expr_plan && pp.expr_plan->compiled) {
+        out.physical_expr_plan = pp.expr_plan;
+    }
 
     if (node.kind == ExecNodeKind::FILTER) {
         ExprLoweringOptions fopts = opts;
@@ -404,6 +416,15 @@ CompiledExprPlan ExprCompiler::CompileNodeExpressions(const ExecNode &node,
     out.ok = true;
     out.active_tier = ExprExecTier::E3BytecodeVM;
     return out;
+}
+
+std::shared_ptr<CompiledExprNode> ExprCompiler::CompilePhysicalNode(const Expression &expr,
+                                                                    std::string *error_out) {
+    return CompilePhysicalExprNode(expr, error_out);
+}
+
+bool ExprCompiler::CompilePhysicalPlansForTree(ExecNode &root, std::string *error_out) {
+    return CompilePhysicalExprPlansForTree(root, error_out);
 }
 
 } // namespace tenzza

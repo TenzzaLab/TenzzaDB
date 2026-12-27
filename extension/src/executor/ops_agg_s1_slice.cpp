@@ -9,6 +9,8 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "plan/substring_slice.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/allocator.hpp"
@@ -94,19 +96,19 @@ struct HostVarcharColumn {
     }
 };
 
-bool TryExtractConstExactInt64Local(const Expression &expr, int64_t &out_val) {
+bool ExtractConstExactInt64Local(const Expression &expr, int64_t &out_val) {
     bool is_null = false;
-    if (fused_stage_op::TryExtractConstInt64Opt(nullptr, expr, is_null, out_val) && !is_null) return true;
+    if (ExtractConstInt64Value(expr, is_null, out_val) && !is_null) return true;
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
     const BoundConstantExpression &ce = expr.Cast<BoundConstantExpression>();
     return !ce.value.IsNull() && ce.value.type().id() == LogicalTypeId::HUGEINT &&
            Hugeint::TryCast<int64_t>(HugeIntValue::Get(ce.value), out_val);
 }
 
-bool TryExtractConstNumericOffsetLocal(const Expression &expr, int64_t &int_out, double &f64_out,
+bool ExtractConstNumericOffsetLocal(const Expression &expr, int64_t &int_out, double &f64_out,
                                        bool &exact_int_out) {
     int64_t iv = 0LL;
-    if (TryExtractConstExactInt64Local(expr, iv)) {
+    if (ExtractConstExactInt64Local(expr, iv)) {
         if (iv < -(1LL << 40) || iv > (1LL << 40)) return false;
         int_out = iv; f64_out = static_cast<double>(iv); exact_int_out = true;
         return true;
@@ -193,31 +195,21 @@ DeviceColumn MaskColByKeyValidityOnGpu(ExecRuntimeState &state, const DeviceColu
                                        const DeviceColumn &val_col, bool else_zero_i64) {
     if (!key_col.has_nulls) return ShareColumn(val_col);
     const uint8_t vdt = static_cast<uint8_t>(val_col.dtype);
-    fused_stage_op::ExprProgBuilder b(
-        2u, val_col.dtype, (val_col.dtype == TENZZA_DTYPE_I128) ? TENZZA_EXPR_PROG_FLAG_USES_INT128 : 0u);
-    b.Col(0u, 0u, static_cast<uint8_t>(key_col.dtype));
-    b.Emit(TENZZA_EOP_IS_NOT_NULL, 1u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
-    b.Col(2u, 1u, vdt);
-    b.ConstI64(3u, vdt, 0LL, else_zero_i64 ? 0u : TENZZA_EXPR_INSTR_FLAG_CONST_NULL);
-    b.Emit(TENZZA_EOP_CASE_WHEN, 4u, 1u, 2u, 3u, vdt);
-    std::vector<const DeviceColumn *> ins;
-    ins.push_back(&key_col);
-    ins.push_back(&val_col);
+    const uint32_t pf = (val_col.dtype == TENZZA_DTYPE_I128) ? static_cast<uint32_t>(TENZZA_EXPR_PROG_FLAG_USES_INT128) : 0u;
+    const uint32_t cf = else_zero_i64 ? 0u : static_cast<uint32_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL);
+    fused_stage_op::ExprProgBuilder b(2u, val_col.dtype, pf);
+    b.Col(0u, 0u, static_cast<uint8_t>(key_col.dtype)); b.Emit(TENZZA_EOP_IS_NOT_NULL, 1u, 0u, 0u, 0u, TENZZA_DTYPE_BOOL);
+    b.Col(2u, 1u, vdt); b.ConstI64(3u, vdt, 0LL, cf); b.Emit(TENZZA_EOP_CASE_WHEN, 4u, 1u, 2u, 3u, vdt);
+    std::vector<const DeviceColumn *> ins(2u); ins[0] = &key_col; ins[1] = &val_col;
     return RunCompiledProgramOnGpu(state, b.prog, ins, val_col.logical_type);
 }
 
-DeviceColumn AddTwoColsOnGpu(ExecRuntimeState &state, const DeviceColumn &a,
-                             const DeviceColumn &b_col, TenzzaDType dt,
-                             const LogicalType &out_ltype) {
+DeviceColumn AddTwoColsOnGpu(ExecRuntimeState &state, const DeviceColumn &a, const DeviceColumn &b_col, TenzzaDType dt, const LogicalType &out_ltype) {
     const uint8_t udt = static_cast<uint8_t>(dt);
-    fused_stage_op::ExprProgBuilder pb(
-        2u, dt, (dt == TENZZA_DTYPE_I128) ? TENZZA_EXPR_PROG_FLAG_USES_INT128 : 0u);
-    pb.Col(0u, 0u, udt);
-    pb.Col(1u, 1u, udt);
-    pb.Emit(TENZZA_EOP_ADD, 2u, 0u, 1u, 0u, udt);
-    std::vector<const DeviceColumn *> ins;
-    ins.push_back(&a);
-    ins.push_back(&b_col);
+    const uint32_t pf = (dt == TENZZA_DTYPE_I128) ? static_cast<uint32_t>(TENZZA_EXPR_PROG_FLAG_USES_INT128) : 0u;
+    fused_stage_op::ExprProgBuilder pb(2u, dt, pf);
+    pb.Col(0u, 0u, udt); pb.Col(1u, 1u, udt); pb.Emit(TENZZA_EOP_ADD, 2u, 0u, 1u, 0u, udt);
+    std::vector<const DeviceColumn *> ins(2u); ins[0] = &a; ins[1] = &b_col;
     return RunCompiledProgramOnGpu(state, pb.prog, ins, out_ltype);
 }
 
@@ -237,7 +229,7 @@ namespace ops_detail {
 // Zero-copy S1 LocalDict fused slice/capture + grouped aggregation directly over compressed
 // `VARCHAR_NATIVE_REF` columns (arbitrary subsets/orders of COUNT/SUM/AVG(length+c), MIN/MAX(col),
 // HAVING COUNT(*) >= min_group_count pushdown, and single-column S1 filters).
-bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNode &agg_node,
+bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNode &agg_node,
                                               const GroupedAggExecOptions *override_opts,
                                               DeviceTable &out_table) {
     if (agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan)) return false;
@@ -281,7 +273,7 @@ bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const Exe
 
     StoreScanSource src;
     std::vector<StoreColSpec> scan_out_specs;
-    if (!TryResolveStoreScanSource(state, *scan_node, src) || (!forced_a3 && src.total_rows < 100000ULL) ||
+    if (!ResolveStoreScanSource(state, *scan_node, src) || (!forced_a3 && src.total_rows < 100000ULL) ||
         !ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) {
         return false;
     }
@@ -347,8 +339,8 @@ bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const Exe
         std::string pat, rep;
         bool is_null_p = false, is_null_r = false;
         if (!resolve_base_col(key_fn.children[0].get(), key_p, base_sp) || !base_sp.is_varchar ||
-            !expr_lower_detail::TryExtractConstVarchar(*key_fn.children[1], is_null_p, pat) || is_null_p ||
-            !expr_lower_detail::TryExtractConstVarchar(*key_fn.children[2], is_null_r, rep) || is_null_r ||
+            !ExtractConstVarcharValue(*key_fn.children[1], is_null_p, pat) || is_null_p ||
+            !ExtractConstVarcharValue(*key_fn.children[2], is_null_r, rep) || is_null_r ||
             !ParseAnchoredDelimitedCapture(pat, rep, cap_spec)) {
             return false;
         }
@@ -359,11 +351,12 @@ bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const Exe
                key_fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
         int64_t start_pos = 1LL, slice_len = -1LL;
         if (!resolve_base_col(key_fn.children[0].get(), key_p, base_sp) || !base_sp.is_varchar ||
-            !TryExtractConstExactInt64Local(*key_fn.children[1], start_pos) ||
+            !ExtractConstExactInt64Local(*key_fn.children[1], start_pos) ||
             (key_fn.children.size() == 3u &&
-             (!key_fn.children[2] || !TryExtractConstExactInt64Local(*key_fn.children[2], slice_len)))) {
+             (!key_fn.children[2] || !ExtractConstExactInt64Local(*key_fn.children[2], slice_len)))) {
             return false;
         }
+        if (!NormalizeSubstringSlice(key_fn, start_pos, slice_len)) return false;
         slice_desc.start_pos = start_pos;
         slice_desc.slice_len = slice_len;
         slice_desc.is_utf8 = 1u;
@@ -374,7 +367,7 @@ bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const Exe
     CheckNonBinaryCollationInTypeOrThrow(base_sp.logical_type);
 
     SingleVarcharS1FilterInfo finfo;
-    if (!TryExtractSingleVarcharS1Filter(src, *scan_node, mid_filter, scan_out_specs, &base_sp,
+    if (!ExtractSingleVarcharS1Filter(src, *scan_node, mid_filter, scan_out_specs, &base_sp,
                                          false, finfo)) {
         return false;
     }
@@ -438,10 +431,10 @@ bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const Exe
             double cf = 0.0;
             bool c_exact = false;
             const Expression *other = nullptr;
-            if (TryExtractConstNumericOffsetLocal(*fn.children[1], ci, cf, c_exact)) {
+            if (ExtractConstNumericOffsetLocal(*fn.children[1], ci, cf, c_exact)) {
                 other = fn.children[0].get();
                 if (is_sub) { ci = -ci; cf = -cf; }
-            } else if (!is_sub && TryExtractConstNumericOffsetLocal(*fn.children[0], ci, cf, c_exact)) {
+            } else if (!is_sub && ExtractConstNumericOffsetLocal(*fn.children[0], ci, cf, c_exact)) {
                 other = fn.children[1].get();
             } else {
                 return false;

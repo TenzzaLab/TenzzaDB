@@ -10,6 +10,7 @@
 #include "string/unicode_case.hpp"
 #include "runtime/cancellation.hpp"
 #include "runtime/prim_compat.hpp"
+#include "storage/vnative_dict_view.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -437,7 +438,153 @@ int32_t LaunchUnicodeCase2Pass(const ExtStrInputDev &src_dev, uint64_t rows,
     return TENZZA_STRING_OK;
 }
 
+template <bool ToUpper, bool Write>
+__device__ __forceinline__ bool ConvertDictFsst(ExtStrRowRawOrFsst span, const uint32_t *widths,
+                                                const uint64_t *folded, uint8_t *dst, uint32_t &length) {
+    uint32_t pos = 0u;
+    uint64_t produced = 0ULL;
+    while (pos < span.len) {
+        const uint8_t code = span.ptr[pos];
+        uint32_t width;
+        uint64_t word = 0ULL;
+        if (code == 255u) {
+            if (span.len - pos < 2u) return false;
+            word = span.ptr[pos + 1u];
+            if (word >= 128u) break;
+            if constexpr (Write) word = FoldAsciiWord8<ToUpper>(word);
+            width = 1u;
+            pos += 2u;
+        } else {
+            width = widths[code];
+            if (!width) break;
+            if constexpr (Write) word = folded[code];
+            ++pos;
+        }
+        if constexpr (Write) {
+            uint8_t *target = dst + produced;
+            if (width == 8u) {
+                __builtin_memcpy(target, &word, 8u);
+            } else {
+                if (width & 4u) {
+                    __builtin_memcpy(target, &word, 4u);
+                    target += 4u;
+                    word >>= 32u;
+                }
+                if (width & 2u) {
+                    __builtin_memcpy(target, &word, 2u);
+                    target += 2u;
+                    word >>= 16u;
+                }
+                if (width & 1u) *target = static_cast<uint8_t>(word);
+            }
+        }
+        produced += width;
+    }
+    if (pos < span.len) {
+        span.ptr += pos;
+        span.len -= pos;
+        if constexpr (Write) {
+            CopyUtf8CaseFsst<ToUpper>(dst + produced, span);
+        } else {
+            uint32_t suffix = 0u;
+            bool overflow = false;
+            if (!MeasureUtf8CaseFsst<ToUpper>(span, suffix, overflow)) return false;
+            produced += suffix;
+        }
+    }
+    if constexpr (!Write) length = static_cast<uint32_t>(produced);
+    return produced <= kMaxU32;
+}
+
+template <bool ToUpper, bool Write>
+__global__ void DictCaseKernel(tenzza::storage::internal::VNativeColView source,
+                               const uint32_t *prefix, uint32_t count, uint32_t *lengths,
+                               unsigned long long *meta, const uint32_t *offsets, uint8_t *data) {
+    __shared__ uint32_t widths[256];
+    __shared__ uint64_t folded[Write ? 256 : 1];
+    const bool shared_table = source.num_segs == 1u && source.d_fsst_syms && source.d_fsst_slens &&
+                              tenzza::storage::VNativeDictSegView::FromColView(
+                                  source, source.d_segs[0]).HasGlobalFsstTables();
+    if (shared_table) {
+        const auto table = tenzza::storage::VNativeDictSegView::FromColView(source, source.d_segs[0]);
+        for (uint32_t code = threadIdx.x; code < 255u; code += blockDim.x) {
+            const uint32_t width = table.fsst_slens[code];
+            uint64_t word = 0ULL;
+            if (width && width <= 8u) {
+                word = table.fsst_syms[code] & (~0ULL >> ((8u - width) * 8u));
+            }
+            widths[code] = width <= 8u && !(word & 0x8080808080808080ULL) ? width : 0u;
+            if constexpr (Write) folded[code] = FoldAsciiWord8<ToUpper>(word & 0x7F7F7F7F7F7F7F7FULL);
+        }
+        __syncthreads();
+    }
+    unsigned long long bytes = 0;
+    for (uint32_t id = blockIdx.x * blockDim.x + threadIdx.x; id < count;
+         id += gridDim.x * blockDim.x) {
+        uint32_t seg = 0, end = source.num_segs;
+        while (seg + 1 < end) {
+            const uint32_t mid = seg + (end - seg) / 2;
+            if (prefix[mid] <= id) seg = mid;
+            else end = mid;
+        }
+        const auto dict = tenzza::storage::VNativeDictSegView::FromColView(source, source.d_segs[seg]);
+        const auto raw = dict.ReadEntryRaw(id - prefix[seg] + 1u);
+        ExtStrRowRawOrFsst span{};
+        span.ptr = raw.ptr;
+        span.len = raw.len;
+        span.is_fsst = raw.is_fsst;
+        span.fsst_syms = dict.fsst_syms;
+        span.fsst_slens = dict.fsst_slens;
+        if constexpr (Write) {
+            if (!span.len) continue;
+            if (span.is_fsst && shared_table) {
+                uint32_t unused = 0u;
+                ConvertDictFsst<ToUpper, true>(span, widths, folded, data + offsets[id], unused);
+            } else if (span.is_fsst) CopyUtf8CaseFsst<ToUpper>(data + offsets[id], span);
+            else CopyUtf8CaseSpanFast<ToUpper>(data + offsets[id], span.ptr, span.len);
+        } else {
+            uint32_t len = 0;
+            bool overflow = false;
+            bool valid = !raw.is_null && (!span.len || span.ptr);
+            if (valid && span.len && span.is_fsst && shared_table) {
+                valid = ConvertDictFsst<ToUpper, false>(span, widths, folded, nullptr, len);
+            } else if (valid && span.len) {
+                valid = span.is_fsst ? dict.HasGlobalFsstTables() && MeasureUtf8CaseFsst<ToUpper>(span, len, overflow)
+                                     : tenzza::string::utf8_case::MeasureUtf8CaseSpan<ToUpper>(span.ptr, span.len, len);
+            }
+            if (!valid) {
+                atomicExch(meta + 1, 1ULL);
+                len = 0;
+            }
+            lengths[id] = len;
+            bytes += len;
+        }
+    }
+    if constexpr (!Write) {
+        __shared__ uint64_t sums[kBlockThreads];
+        BlockAccumBytes(sums, bytes, meta);
+        if (!blockIdx.x && !threadIdx.x) lengths[count] = 0;
+    }
+}
+
 } // namespace
+
+void LaunchDictCase(tenzza::storage::internal::VNativeColView source, const uint32_t *prefix,
+                    uint32_t count, bool upper, uint32_t *lengths, unsigned long long *meta,
+                    const uint32_t *offsets, uint8_t *data, hipStream_t stream) {
+    const uint32_t grid = ext::GridBlocksFor(count);
+    auto launch = [&]<bool Upper, bool Write>() {
+        DictCaseKernel<Upper, Write><<<grid, ext::kBlockThreads, 0, stream>>>(
+            source, prefix, count, lengths, meta, offsets, data);
+    };
+    if (upper) {
+        if (data) launch.operator()<true, true>();
+        else launch.operator()<true, false>();
+    } else {
+        if (data) launch.operator()<false, true>();
+        else launch.operator()<false, false>();
+    }
+}
 } // namespace tenzza::string::ucase
 
 extern "C" int32_t tenzza_string_unicode_case_2pass(const TenzzaColumnView *src_col,

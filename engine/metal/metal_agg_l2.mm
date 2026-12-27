@@ -15,6 +15,11 @@
 #include <utility>
 #include <vector>
 
+namespace m8 {
+int tryUmaSmallAggWithLimit(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
+                            TenzzaAggResultDesc &out, uint32_t maxGroupedRows);
+} // namespace m8
+
 namespace {
 using Column = TenzzaColumnView;
 using U32 = uint32_t;
@@ -267,6 +272,69 @@ inline U32 matchSimpleKeyXform(const TenzzaExprProgramDesc *prog, U32 numCols, U
     return xop;
 }
 
+inline int64_t hostFloorDiv(int64_t a, int64_t b) {
+    int64_t q = a / b, r = a % b;
+    return (r != 0 && ((r < 0) != (b < 0))) ? (q - 1) : q;
+}
+
+inline void hostCivilFromDays32(int64_t days, int32_t &y, int32_t &m, int32_t &d) {
+    int32_t z = int32_t(days) + 719468;
+    int32_t era = (z >= 0 ? z : z - 146096) / 146097;
+    uint32_t doe = uint32_t(z - era * 146097);
+    uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int32_t yr = int32_t(yoe) + era * 400;
+    uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    uint32_t mp = (5u * doy + 2u) / 153u;
+    d = int32_t(doy - (153u * mp + 2u) / 5u + 1u);
+    uint32_t mo = mp + (mp < 10u ? 3u : uint32_t(-9));
+    m = int32_t(mo);
+    y = yr + int32_t(mo <= 2u);
+}
+
+inline U64 hostApplyKeyXform(U64 raw, U32 srcDtype, U32 xformOp, bool &outNull) {
+    int ik = 0;
+    if (srcDtype == TENZZA_DTYPE_I32) {
+        int32_t d32 = int32_t(U32(raw));
+        if (d32 == 2147483647) ik = 1;
+        else if (d32 == -2147483647) ik = -1;
+        else if (d32 == (-2147483647 - 1)) ik = -2;
+    } else {
+        int64_t r64 = int64_t(raw);
+        if (r64 == 9223372036854775807ll) ik = 1;
+        else if (r64 == -9223372036854775807ll) ik = -1;
+        else if (r64 == (-9223372036854775807ll - 1ll)) ik = -2;
+    }
+    if (ik != 0) {
+        if (xformOp >= 6u && xformOp <= 9u) {
+            return U64(ik == 1 ? 9223372036854775807ll : (ik == -1 ? -9223372036854775807ll : (-9223372036854775807ll - 1ll)));
+        }
+        if (xformOp == 10u) {
+            return U64(int64_t(ik == 1 ? 2147483647 : (ik == -1 ? -2147483647 : (-2147483647 - 1))));
+        }
+        outNull = true;
+        return 0ull;
+    }
+    int64_t days = (srcDtype == TENZZA_DTYPE_I32) ? int64_t(int32_t(U32(raw))) : hostFloorDiv(int64_t(raw), 86400000000ll);
+    int64_t us = (srcDtype == TENZZA_DTYPE_I32) ? (days * 86400000000ll) : int64_t(raw);
+    int64_t secs = (us - days * 86400000000ll) / 1000000ll;
+    int32_t cy = 0, cm = 0, cd = 0;
+    if (xformOp >= 1u && xformOp <= 3u) hostCivilFromDays32(days, cy, cm, cd);
+    switch (xformOp) {
+        case 1u: return U64(int64_t(cy));
+        case 2u: return U64(int64_t(cm));
+        case 3u: return U64(int64_t(cd));
+        case 4u: return U64(secs / 3600ll);
+        case 5u: return U64((secs / 60ll) % 60ll);
+        case 6u: return U64(hostFloorDiv(us, 1000000ll) * 1000000ll);
+        case 7u: return U64(hostFloorDiv(us, 60000000ll) * 60000000ll);
+        case 8u: return U64(hostFloorDiv(us, 3600000000ll) * 3600000000ll);
+        case 9u: return U64(days * 86400000000ll);
+        case 10u: return U64(days);
+        case 11u: return U64(secs % 60ll);
+        default: return raw;
+    }
+}
+
 int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
                    const TenzzaAggFusedExprInput *fusion,
                    const TenzzaBitmaskDistinctHint *hints, U32 numHints,
@@ -310,6 +378,8 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
     U32 flatStrCount = 0u;
     bool allKeysScalar = true;
     bool keyIsXform[3]{};
+    U32 keyXformOp[3]{};
+    const Column *keyXformSrcPtr[3]{};
     int keyOutDtype[3]{};
     std::vector<std::shared_ptr<const void>> pins;
     for (U32 k = 0u; k < plan.num_keys; ++k) {
@@ -335,6 +405,8 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
             U32 effW = (xop <= 5u || xop == 10u || xop == 11u) ? 4u : U32(elemWidth(outDt));
             cfg.keys[k].width = effW | (U32(outDt + 1) << 8u);
             keyIsXform[k] = true;
+            keyXformOp[k] = xop;
+            keyXformSrcPtr[k] = &kSrcCols[sCol];
             keyOutDtype[k] = outDt;
             continue;
         }
@@ -470,7 +542,13 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
         cfg.flags |= (128u | 32u);
     } else if (tiny1SumAvg) {
         cfg.flags |= 16u;
-        if (tiny1RunSum) cfg.flags |= 32u;
+        if (tiny1RunSum) {
+            cfg.flags |= 32u;
+            cfg.stdAggs[0].narrowSum = 2u;
+            cfg.stdWords = 2u;
+            cfg.totalAccWords = 2u;
+            totalAccWords = 2u;
+        }
     } else if (two64NonNull && useTiny) {
         cfg.flags |= 4u;
     }
@@ -673,6 +751,137 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
             return 0;
         }
     }
+    // Selective global-filter fast path: when effRows <= 16384 out of a large table, extract active
+    // row IDs directly on UMA and evaluate via tryUmaSmallAggWithLimit (0 GPU radix passes!).
+    if (plan.d_global_filter_bitmask_or_null && rows >= 262144ull && effRows > 0ull && effRows <= 16384ull &&
+        !topKMode && !distinctLimitOnly && numHints == 0u && allKeysScalar &&
+        !out.d_rep_row_ids_out && !m8::shaderValidationEnabled()) {
+        bool canUmaFiltered = true;
+        for (U32 a = 0u; a < plan.num_aggs && canUmaFiltered; ++a) {
+            if (plan.aggs[a].has_filter_mask) canUmaFiltered = false;
+            if (plan.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR &&
+                input.cols[plan.aggs[a].value_col_idx].d_indexed_row_ids != nullptr) {
+                canUmaFiltered = false;
+            }
+        }
+        for (U32 k = 0u; k < plan.num_keys && canUmaFiltered; ++k) {
+            const Column &kc = keyIsXform[k] ? *keyXformSrcPtr[k] : input.cols[plan.keys[k].col_idx];
+            if (kc.d_indexed_row_ids != nullptr) canUmaFiltered = false;
+        }
+        if (canUmaFiltered) {
+            L2Buf activeIdsBuf, xformData[3], xformValid[3];
+            if (activeIdsBuf.alloc(size_t(effRows) * 4u)) {
+                auto *rids = static_cast<int32_t *>(activeIdsBuf.ptr);
+                const auto *gm = plan.d_global_filter_bitmask_or_null;
+                const size_t totalW = size_t((rows + 63ull) >> 6u);
+                const size_t fullW = size_t(rows >> 6u);
+                U64 outPos = 0ull;
+                for (size_t w = 0u; w < totalW; ++w) {
+                    U64 bits = gm[w];
+                    if (w == fullW && (rows & 63ull)) bits &= ((1ull << (rows & 63ull)) - 1ull);
+                    const U32 baseR = U32(w << 6u);
+                    while (bits) {
+                        rids[outPos++] = int32_t(baseR + U32(__builtin_ctzll(bits)));
+                        bits &= (bits - 1ull);
+                    }
+                }
+                if (outPos == effRows) {
+                    std::vector<Column> subCols(input.cols, input.cols + input.num_cols);
+                    TenzzaAggKeySpec subKeys[3]{};
+                    for (U32 k = 0u; k < plan.num_keys; ++k) subKeys[k] = plan.keys[k];
+                    bool prepOk = true;
+                    for (U32 k = 0u; k < plan.num_keys && prepOk; ++k) {
+                        if (keyIsXform[k]) {
+                            Column src = *keyXformSrcPtr[k];
+                            if (src.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+                                auto p = m8::pinFixed(src);
+                                if (!p) { prepOk = false; break; }
+                                pins.push_back(std::move(p));
+                            }
+                            if (src.storage_kind != TENZZA_STORAGE_FLAT || !src.d_data) { prepOk = false; break; }
+                            if ((m8::isPtrPending(src.d_data) || m8::isPtrPending(src.d_valid_bits)) && !m8::flush()) {
+                                return kLaunch;
+                            }
+                            const int outDt = keyOutDtype[k];
+                            const size_t outW = elemWidth(outDt);
+                            const size_t vBytes = ((size_t(effRows) + 63u) / 64u) * 8u;
+                            if (!xformData[k].alloc(size_t(effRows) * outW) || !xformValid[k].alloc(vBytes)) {
+                                prepOk = false;
+                                break;
+                            }
+                            std::memset(xformValid[k].ptr, 0, vBytes);
+                            auto *dp = static_cast<uint8_t *>(xformData[k].ptr);
+                            auto *dv = xformValid[k].u64();
+                            const auto *sp = static_cast<const uint8_t *>(src.d_data);
+                            bool anyN = false;
+                            for (U32 i = 0u; i < U32(effRows); ++i) {
+                                const U32 phy = U32(rids[i]);
+                                bool ok = !src.d_valid_bits || (((src.d_valid_bits[phy >> 6u] >> (phy & 63u)) & 1ull) != 0ull);
+                                U64 raw = 0ull;
+                                if (ok) {
+                                    if (src.dtype == TENZZA_DTYPE_I32) {
+                                        int32_t v; std::memcpy(&v, sp + size_t(phy) * 4u, 4u); raw = U64(int64_t(v));
+                                    } else {
+                                        int64_t v; std::memcpy(&v, sp + size_t(phy) * 8u, 8u); raw = U64(v);
+                                    }
+                                    bool xNull = false;
+                                    U64 xv = hostApplyKeyXform(raw, U32(src.dtype), keyXformOp[k], xNull);
+                                    if (xNull) ok = false;
+                                    else raw = xv;
+                                }
+                                if (ok) {
+                                    if (outW == 4u) { U32 v32 = U32(raw); std::memcpy(dp + size_t(i) * 4u, &v32, 4u); }
+                                    else if (outW == 8u) { std::memcpy(dp + size_t(i) * 8u, &raw, 8u); }
+                                    else if (outW == 2u) { uint16_t v16 = uint16_t(raw); std::memcpy(dp + size_t(i) * 2u, &v16, 2u); }
+                                    else { dp[i] = uint8_t(raw); }
+                                    dv[i >> 6u] |= (1ull << (i & 63u));
+                                } else {
+                                    std::memset(dp + size_t(i) * outW, 0, outW);
+                                    anyN = true;
+                                }
+                            }
+                            Column xCol{};
+                            xCol.dtype = outDt;
+                            xCol.storage_kind = TENZZA_STORAGE_FLAT;
+                            xCol.row_count = effRows;
+                            xCol.d_data = xformData[k].ptr;
+                            xCol.d_valid_bits = anyN ? dv : nullptr;
+                            xCol.has_nulls = anyN ? 1u : 0u;
+                            subKeys[k].col_idx = U32(subCols.size());
+                            subKeys[k].is_expr = 0u;
+                            subCols.push_back(xCol);
+                        } else {
+                            auto &kc = subCols[plan.keys[k].col_idx];
+                            if (kc.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+                                auto p = m8::pinFixed(kc);
+                                if (!p) { prepOk = false; break; }
+                                pins.push_back(std::move(p));
+                            }
+                            kc.d_indexed_row_ids = rids;
+                            kc.row_count = effRows;
+                        }
+                    }
+                    for (U32 a = 0u; a < plan.num_aggs && prepOk; ++a) {
+                        if (plan.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_STAR) continue;
+                        auto &vc = subCols[plan.aggs[a].value_col_idx];
+                        vc.d_indexed_row_ids = rids;
+                        vc.row_count = effRows;
+                    }
+                    if (prepOk) {
+                        TenzzaTableDesc subTable{U32(subCols.size()), 0u, effRows, subCols.data()};
+                        TenzzaAggPlanDesc subPlan = plan;
+                        subPlan.keys = subKeys;
+                        subPlan.d_global_filter_bitmask_or_null = nullptr;
+                        subPlan.variant_hint = (plan.variant_hint != TENZZA_AGG_VARIANT_AUTO)
+                                                   ? plan.variant_hint
+                                                   : TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+                        int uRc = m8::tryUmaSmallAggWithLimit(subTable, subPlan, out, 16384u);
+                        if (uRc <= 0) return uRc;
+                    }
+                }
+            }
+        }
+    }
     const U64 estNdv0 = (plan.ndv_hint > 0ull) ? std::min<U64>(effRows, plan.ndv_hint) : effRows;
     const bool preSizeRuns = ((cfg.flags & 32u) != 0u) && (effRows >= 4000000ull);
     bool use2Level = (effRows >= 2000000ull && estNdv0 >= 1000000ull) &&
@@ -686,9 +895,15 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
                 cfg.numParts = 2048u;
                 cfg.logParts = 11u;
             }
+        } else if (effRows <= 16384ull) {
+            cfg.numParts = 16u;
+            cfg.logParts = 4u;
+        } else if (effRows < 65536ull) {
+            cfg.numParts = 64u;
+            cfg.logParts = 6u;
         } else if (effRows <= 4000000ull && estNdv0 <= 262144ull) {
-            cfg.numParts = 128u;
-            cfg.logParts = 7u;
+            cfg.numParts = (estNdv0 <= 8192ull && effRows <= 1048576ull) ? 64u : 128u;
+            cfg.logParts = (cfg.numParts == 64u) ? 6u : 7u;
         }
     } else {
         // Defer final numParts & use2Level decision until exact post-SIMD-run count `allocTuplesN` is known!
@@ -841,11 +1056,11 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
     U64 perPartEst = (avgPerPart <= 3072ull)
                          ? std::max<U64>(512ull, (avgPerPart * 5ull) / 2ull)
                          : ((avgPerPart * 3ull) / 2ull);
-    U32 htCap = U32(std::clamp<U64>(std::bit_ceil(perPartEst), 2048ull, 32768ull));
+    U32 htCap = U32(std::clamp<U64>(std::bit_ceil(perPartEst), (effRows < 65536ull) ? 512ull : 2048ull, 32768ull));
     // Scale persistent worker threadgroups to keep total HT well inside M5's 16 MB L2 while saturating all 10 cores!
     const size_t bytesPerSlot = 4u + size_t(totalAccWords) * 4u;
     const size_t maxL2Workers = std::max<size_t>(16u, (8ull << 20) / std::max<size_t>(1u, size_t(htCap) * bytesPerSlot));
-    cfg.numWorkers = U32(std::clamp<size_t>(maxL2Workers, 20u, 28u));
+    cfg.numWorkers = U32(std::clamp<size_t>(maxL2Workers, std::min<size_t>(20u, cfg.numParts), std::min<size_t>(28u, cfg.numParts)));
 
     L2Buf htRep, htAcc, nextPart, outCount, globalCut, statusBuf, fullReps, avgBufs[8];
     if (!nextPart.alloc(4u) || !outCount.alloc(4u) || !globalCut.alloc(4u) || !statusBuf.alloc(8u)) {
@@ -883,7 +1098,9 @@ int runL2RadixCore(const TenzzaTableDesc &input, const TenzzaAggPlanDesc &plan,
         // Keep worker arena within M5 L2 (~14 MB cap) while saturating all 10 Apple GPU cores!
         cfg.htCap = htCap;
         const size_t perWorkerBytes = size_t(htCap) * size_t(1u + totalAccWords) * 4u;
-        cfg.numWorkers = U32(std::clamp<size_t>((14u * 1024u * 1024u) / std::max<size_t>(1u, perWorkerBytes), 12u, 32u));
+        const size_t maxW = std::min<size_t>(32u, cfg.numParts);
+        const size_t minW = std::min<size_t>(12u, maxW);
+        cfg.numWorkers = U32(std::clamp<size_t>((14u * 1024u * 1024u) / std::max<size_t>(1u, perWorkerBytes), minW, maxW));
         const size_t repBytes = size_t(cfg.numWorkers) * size_t(htCap) * 4u;
         const size_t accBytes = size_t(cfg.numWorkers) * size_t(htCap) * size_t(totalAccWords) * 4u;
         if (!htRep.alloc(repBytes) || !htAcc.alloc(accBytes)) return kAlloc;

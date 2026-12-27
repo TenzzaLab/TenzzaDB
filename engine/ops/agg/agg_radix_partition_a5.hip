@@ -1155,8 +1155,11 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                                       : (256ULL << 20);
         uint64_t eff_free = 0ULL;
         const uint64_t arb_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
-        if (eff_free > 0ULL && arb_cap > 0ULL) {
-            eff_budget = std::min<uint64_t>(eff_budget, std::max<uint64_t>(128ULL << 20, arb_cap / 2ULL));
+        // A zero soft allowance can mean the reserve consumes all free bytes.
+        // Keep partition buffers inside measured capacity even in that case.
+        if (eff_free || !arb_cap) {
+            const uint64_t target = arb_cap ? std::max<uint64_t>(128ULL << 20, arb_cap / 2ULL) : eff_free;
+            eff_budget = std::min({eff_budget, eff_free, target});
         }
     }
 

@@ -5,6 +5,7 @@
 
 #include "string/string_extended_ops_common.hpp"
 #include "runtime/duckdb_semantics.hpp"
+#include "common/semantics/interval_micros.hpp"
 
 #include <cmath>
 #include <math.h>
@@ -513,14 +514,8 @@ __global__ void MathExtBinaryKernel(const void *src0, const uint64_t *v0, uint64
                             int64_t delta_us = 0LL;
                             if (dt1 == TENZZA_DTYPE_F64) {
                                 const double dv = static_cast<const double *>(src1)[s1];
-                                if (!isfinite(dv)) {
+                                if (!tenzza::common::semantics::TryIntervalMicros(dv, p0, delta_us))
                                     l_err |= kDynFlagRangeErr;
-                                } else {
-                                    const double scale = (p0 == 8) ? 1000000.0 : ((p0 == 9) ? 1000.0 : 1.0);
-                                    const double us_d = dv * scale;
-                                    if (us_d > 9e18 || us_d < -9e18) l_err |= kDynFlagRangeErr;
-                                    else delta_us = static_cast<int64_t>(llrint(us_d));
-                                }
                             } else {
                                 int64_t n = 0LL;
                                 if (dt1 == TENZZA_DTYPE_I32) n = static_cast<const int32_t *>(src1)[s1];

@@ -7,7 +7,7 @@
 //      regexp_split_to_array, string_split_regex, regexp_extract_all, parse_path) into parent
 //      PROJECTION / AGGREGATE / FILTER / ORDER_BY / TOP_N chains whenever every consumer is a
 //      fusable scalar extractor (array_extract/list_extract/len/length/array_length/list_contains/
-//      array_has/list_position/list_first/list_last/list_aggr('first'|'last')).
+//      array_has/list_position/list_first/list_last/list_aggr('count'|'first'|'last')).
 //   3. Inlines CSE-hoisted create_sort_key(k0, mod0, ...) into parent supported ordered
 //      BOUND_AGGREGATE children (arg_min/arg_max/arg_min_null/arg_max_null and aliases)
 //      so create_sort_key never remains in a child PROJECTION while preserving strict
@@ -16,6 +16,7 @@
 #pragma once
 
 #include "plan/func_alias_canonical.hpp"
+#include "plan/gpu_capability_contract.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
@@ -31,7 +32,6 @@
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
-#include "re2/re2.h"
 
 #include <cstdint>
 #include <limits>
@@ -100,14 +100,6 @@ inline unique_ptr<Expression> MakeCseDeadSlotReplacement(CseCandidateKind kind,
         return make_uniq<BoundConstantExpression>(Value(slot_type));
     }
     return make_uniq<BoundConstantExpression>(Value::INTEGER(0));
-}
-
-inline bool IsConstFirstOrLastStr(const Expression &expr) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
-    const Value &v = expr.Cast<BoundConstantExpression>().value;
-    if (v.IsNull() || v.type().id() != LogicalTypeId::VARCHAR) return false;
-    const std::string s = StringUtil::Lower(StringValue::Get(v));
-    return s == "first" || s == "last";
 }
 
 inline bool ExprSafeForCseInline(const Expression &expr) {
@@ -369,54 +361,6 @@ inline CseCandidateKind ClassifyCseInnerExpr(const Expression &expr) {
     return kCseNone;
 }
 
-inline bool IsFusableScalarConsumerOfList(const BoundFunctionExpression &parent_fn,
-                                          CseCandidateKind kind) {
-    const std::string lname = CanonicalizeDuckDbFuncName(parent_fn.function.name);
-    // Extract / indexing: array_extract / list_extract / list_element(list, idx)
-    if ((lname == "list_extract" || lname == "array_extract") &&
-        parent_fn.children.size() == 2u && parent_fn.children[1] &&
-        parent_fn.children[1]->return_type.IsIntegral() &&
-        parent_fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        return true;
-    }
-    // Length: len / length / array_length / list_count(list[, 1])
-    if ((lname == "length" || lname == "array_length" || lname == "list_count") &&
-        (parent_fn.children.size() == 1u || parent_fn.children.size() == 2u) &&
-        parent_fn.return_type.IsIntegral()) {
-        return true;
-    }
-    // First / last: list_first(list), list_last(list), or DuckDB's list_aggr(list, 'first'|'last')
-    if ((lname == "list_first" || lname == "list_last") && parent_fn.children.size() == 1u &&
-        parent_fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        return true;
-    }
-    if ((lname == "list_aggr" || lname == "list_aggregate" || lname == "array_aggr" ||
-         lname == "array_aggregate") &&
-        parent_fn.children.size() == 2u && parent_fn.children[1] &&
-        IsConstFirstOrLastStr(*parent_fn.children[1]) &&
-        parent_fn.return_type.id() == LogicalTypeId::VARCHAR) {
-        return true;
-    }
-    if (kind == kCseStringSplitList) {
-        // Contains / has: list_contains / array_contains / list_has / array_has
-        if ((lname == "list_contains" || lname == "array_contains" || lname == "list_has") &&
-            parent_fn.children.size() == 2u && parent_fn.children[1] &&
-            parent_fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-            parent_fn.return_type.id() == LogicalTypeId::BOOLEAN) {
-            return true;
-        }
-        // Position: list_position / array_position / list_indexof / array_indexof
-        if ((lname == "list_position" || lname == "array_position" || lname == "list_indexof" ||
-             lname == "array_indexof") &&
-            parent_fn.children.size() == 2u && parent_fn.children[1] &&
-            parent_fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-            parent_fn.return_type.IsIntegral()) {
-            return true;
-        }
-    }
-    return false;
-}
-
 inline bool IsBindingRefToSlot(const Expression &e, idx_t tbl_idx, idx_t col_idx) {
     if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return false;
     const BoundColumnRefExpression &cr = e.Cast<BoundColumnRefExpression>();
@@ -424,14 +368,15 @@ inline bool IsBindingRefToSlot(const Expression &e, idx_t tbl_idx, idx_t col_idx
 }
 
 struct SlotConsumerAnalysis {
+    const Expression &producer;
     uint32_t total_refs;
     uint32_t unconditional_refs;
     uint32_t bit_cast_refs;
     bool all_fusable_list_consumers;
     bool all_create_sort_key_agg_consumers;
     bool any_unsafe_depth;
-    SlotConsumerAnalysis()
-        : total_refs(0u),
+    explicit SlotConsumerAnalysis(const Expression &source)
+        : producer(source), total_refs(0u),
           unconditional_refs(0u),
           bit_cast_refs(0u),
           all_fusable_list_consumers(true),
@@ -463,8 +408,10 @@ inline void AnalyzeSlotConsumersInExpr(const Expression &expr, idx_t inner_tbl, 
                 bool fusable = false;
                 if (child_pos == 0u && parent != nullptr &&
                     parent->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-                    fusable = IsFusableScalarConsumerOfList(
-                        parent->Cast<BoundFunctionExpression>(), kind);
+                    const auto &fn = parent->Cast<BoundFunctionExpression>();
+                    plan::detail::ListVarcharFusion fusion;
+                    fusable = plan::detail::MatchZeroMatListVarcharFusion(
+                        fn, CanonicalFuncName(fn), fusion, &out.producer);
                 }
                 if (!fusable) out.all_fusable_list_consumers = false;
             }
@@ -596,115 +543,6 @@ inline void VisitOperatorExpressionsMut(LogicalOperator &op, Fn &&fn) {
     }
 }
 
-inline bool ParseRegexOptionsForCse(const std::string &opts,
-                                     duckdb_re2::RE2::Options &re_opts_out) {
-    for (size_t i = 0u; i < opts.size(); ++i) {
-        switch (opts[i]) {
-        case 'c':
-            re_opts_out.set_case_sensitive(true);
-            break;
-        case 'i':
-            re_opts_out.set_case_sensitive(false);
-            break;
-        case 'l':
-            re_opts_out.set_literal(true);
-            break;
-        case 'm':
-        case 'n':
-        case 'p':
-            re_opts_out.set_dot_nl(false);
-            break;
-        case 's':
-            re_opts_out.set_dot_nl(true);
-            break;
-        case ' ':
-        case '\t':
-        case '\n':
-            break;
-        default:
-            return false;
-        }
-    }
-    return true;
-}
-
-// Validates that all config arguments children[1..N-1] of a kCseRegexOrPathList expression are
-// compile-time constants AND valid/infallible (valid RE2 pattern, valid options, in-bounds group).
-inline bool IsInfallibleRegexOrPathConfigForCse(const Expression &expr) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-    const std::string lname = CanonicalizeDuckDbFuncName(fn.function.name);
-    for (size_t i = 1u; i < fn.children.size(); ++i) {
-        if (!fn.children[i] ||
-            fn.children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-            return false;
-        }
-    }
-    if (lname == "parse_path") {
-        if (fn.children.size() == 1u) return true;
-        if (fn.children.size() != 2u) return false;
-        const Value &sv = fn.children[1]->Cast<BoundConstantExpression>().value;
-        return sv.IsNull() || sv.type().id() == LogicalTypeId::VARCHAR;
-    }
-
-    duckdb_re2::RE2::Options re_opts;
-    re_opts.set_log_errors(false);
-    const bool is_split_re = (lname == "string_split_regex" || lname == "str_split_regex" ||
-                              lname == "regexp_split_to_array");
-    const bool is_ext_all = (lname == "regexp_extract_all");
-    if (!is_split_re && !is_ext_all) return false;
-
-    if (is_split_re) {
-        if (fn.children.size() != 2u && fn.children.size() != 3u) return false;
-        if (fn.children.size() == 3u) {
-            const Value &ov = fn.children[2]->Cast<BoundConstantExpression>().value;
-            if (ov.IsNull() || ov.type().id() != LogicalTypeId::VARCHAR) return false;
-            if (!ParseRegexOptionsForCse(StringValue::Get(ov), re_opts)) return false;
-        }
-        const Value &pv = fn.children[1]->Cast<BoundConstantExpression>().value;
-        if (pv.IsNull()) return true;
-        if (pv.type().id() != LogicalTypeId::VARCHAR) return false;
-        const std::string pat = StringValue::Get(pv);
-        duckdb_re2::RE2 re(duckdb_re2::StringPiece(pat.data(), pat.size()), re_opts);
-        return re.ok() && re.NumberOfCapturingGroups() >= 0;
-    }
-
-    // regexp_extract_all(s, pattern[, group[, options]])
-    if (fn.children.size() < 2u || fn.children.size() > 4u) return false;
-    if (fn.children.size() == 4u) {
-        const Value &ov = fn.children[3]->Cast<BoundConstantExpression>().value;
-        if (ov.IsNull() || ov.type().id() != LogicalTypeId::VARCHAR) return false;
-        if (!ParseRegexOptionsForCse(StringValue::Get(ov), re_opts)) return false;
-    }
-    bool has_grp = false;
-    int64_t grp_val = 0LL;
-    if (fn.children.size() >= 3u) {
-        const Value &gv = fn.children[2]->Cast<BoundConstantExpression>().value;
-        if (!gv.IsNull()) {
-            if (!gv.type().IsIntegral()) return false;
-            try {
-                grp_val = gv.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
-            } catch (...) {
-                return false;
-            }
-            if (grp_val < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
-                grp_val > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-                return false;
-            }
-            has_grp = true;
-        }
-    }
-    const Value &pv = fn.children[1]->Cast<BoundConstantExpression>().value;
-    if (pv.IsNull()) return true;
-    if (pv.type().id() != LogicalTypeId::VARCHAR) return false;
-    const std::string pat = StringValue::Get(pv);
-    duckdb_re2::RE2 re(duckdb_re2::StringPiece(pat.data(), pat.size()), re_opts);
-    const int ngroups = re.NumberOfCapturingGroups();
-    if (!re.ok() || ngroups < 0) return false;
-    if (has_grp && grp_val > static_cast<int64_t>(ngroups)) return false;
-    return true;
-}
-
 inline bool CseInnerExprMayThrow(const Expression &expr, CseCandidateKind kind) {
     if (kind == kCseBitWrapper) {
         return ExprMayThrowForCse(expr);
@@ -731,7 +569,7 @@ inline bool CseInnerExprMayThrow(const Expression &expr, CseCandidateKind kind) 
         return true;
     }
     if (kind == kCseRegexOrPathList) {
-        return !IsInfallibleRegexOrPathConfigForCse(expr);
+        return !plan::IsInfallibleRegexOrPathConfig(expr);
     }
     return false;
 }
@@ -943,7 +781,7 @@ inline void InlineGpuCseHoistedExprsImpl(unique_ptr<LogicalOperator> &op,
         std::vector<CseChainHop> chain;
         std::vector<ColumnBinding> live;
         live.push_back(ColumnBinding(inner.table_index, static_cast<idx_t>(s)));
-        SlotConsumerAnalysis analysis;
+        SlotConsumerAnalysis analysis(*inner.expressions[s]);
         bool found_closing_barrier = false;
         bool crossed_row_reducing = false;
         LogicalOperator *prev = op.get();

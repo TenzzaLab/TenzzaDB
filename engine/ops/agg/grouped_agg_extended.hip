@@ -384,6 +384,14 @@ __global__ void ExtFinalizeSumAvgDistinctKernel(uint64_t out_groups, uint8_t is_
                 if (!is_float_in && dst_dtype == TENZZA_DTYPE_I64) {
                     static_cast<int64_t *>(dst_data)[i] =
                         tenzza::runtime::temporal::AverageTicks(d_lo[i], d_hi[i], cnt);
+                } else if (!is_float_in &&
+                           d_ext[i] == ((static_cast<int64_t>(d_hi[i]) < 0) ? ~0ULL : 0ULL)) {
+                    WriteF64Dst(dst_data, dst_dtype, i,
+                                tenzza::runtime::semantics::CanonicalizeF64(
+                                    DivI128ByU64ToDoubleExact(
+                                        tenzza::runtime::semantics::SignedI128{
+                                            d_lo[i], static_cast<int64_t>(d_hi[i])},
+                                        cnt)));
                 } else {
                     const double sum_d = is_float_in
                                              ? d_fsum[i]
@@ -934,17 +942,18 @@ int32_t TryRunL2PartitionedSumAvgDistinct(hipStream_t stream, uint8_t *h_meta,
     const uint64_t item_bytes = mode0 ? sizeof(uint64_t) : (sizeof(uint64_t) + sizeof(uint32_t));
     const uint64_t slot_bytes = mode0 ? sizeof(uint64_t) : (2ULL * sizeof(uint64_t));
 
-    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+    int32_t cur_dev = 0;
+    if (hipGetDevice(&cur_dev) != hipSuccess || cur_dev < 0) {
+        (void)hipGetLastError();
+        cur_dev = 0;
+    }
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(cur_dev);
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
     const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
 
-    size_t free_b = 0u;
-    size_t total_b = 0u;
-    uint64_t scratch_cap =
-        (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-        scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
-    }
+    uint64_t eff_free = 0ULL;
+    uint64_t scratch_cap = ComputeAggEffectiveFreeVram(cur_dev, prof, eff_free);
+    if (eff_free == 0ULL) scratch_cap = 0ULL;
     if (tracker.budget_bytes > 0ULL) {
         const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
                                  ? (tracker.budget_bytes - tracker.current_bytes)
@@ -1546,14 +1555,16 @@ void PrepareEphemeralKeyLocalDictHashes(
     ScratchBudgetTracker &tracker) {
     if (h_flex.empty() || num_keys == 0u || ctx.row_count == 0ULL) return;
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-    size_t free_vram = 0u;
-    size_t total_vram = 0u;
-    (void)hipMemGetInfo(&free_vram, &total_vram);
-    uint64_t max_eph_bytes =
-        std::min<uint64_t>(256ULL << 20u, prof.ScratchSoftCapBytes(free_vram) / 8ULL);
+    uint64_t eff_free = 0ULL;
+    uint64_t scratch_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
+    if (eff_free == 0ULL) scratch_cap = 0ULL;
     if (tracker.budget_bytes > 0ULL) {
-        max_eph_bytes = std::min<uint64_t>(max_eph_bytes, tracker.budget_bytes / 8ULL);
+        const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                 ? (tracker.budget_bytes - tracker.current_bytes)
+                                 : 0ULL;
+        scratch_cap = std::min<uint64_t>(scratch_cap, rem);
     }
+    const uint64_t max_eph_bytes = std::min<uint64_t>(256ULL << 20u, scratch_cap / 8ULL);
     if (max_eph_bytes == 0ULL) return;
 
     for (uint32_t k = 0u; k < num_keys; ++k) {

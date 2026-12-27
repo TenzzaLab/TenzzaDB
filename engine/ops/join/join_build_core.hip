@@ -5,6 +5,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_build_probe_internal.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "storage/vnative_dict_view.hpp"
 
 namespace tenzza::join::core {
@@ -509,9 +510,11 @@ int32_t PrepareStageKeysHost(const TenzzaTableDesc *btbls, uint32_t sidx, uint32
                     (nbuilds > 1u && !AddAligned(bytes, plan.num_keys, sizeof(uint8_t))) ||
                     (plan.vram_budget_bytes && bytes > plan.vram_budget_bytes), TENZZA_JOIN_ERR_DEVICE_ALLOC);
         if (bytes > tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes) {
-            size_t available = 0u, total = 0u;
-            TENZZA_HJ_CHK(HipFail(hipMemGetInfo(&available, &total)) || bytes > available,
-                        TENZZA_JOIN_ERR_DEVICE_ALLOC);
+            uint64_t total_vram = 0ULL;
+            const uint64_t eff_free =
+                tenzza::runtime::QueryEffectiveFreeVramBytes(dev, nullptr, &total_vram);
+            TENZZA_HJ_CHK(total_vram == 0ULL || eff_free == 0ULL || bytes > eff_free,
+                          TENZZA_JOIN_ERR_DEVICE_ALLOC);
         }
         for (uint32_t k = 0; k < plan.num_keys; ++k) {
             const auto op = plan.keys[k].cmp_op;

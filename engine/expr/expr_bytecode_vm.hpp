@@ -521,11 +521,8 @@ TENZZA_SEM_HD inline void EvalUnary64(uint8_t opcode, uint8_t dt, uint64_t a, ui
         if (dt == TENZZA_DTYPE_F32) { out = a & 0x7FFFFFFFULL; return; }
         if (IsUnsignedIntDType(dt) || static_cast<int64_t>(a) >= 0LL) { out = a; return; }
     } else {
-        if (dt == TENZZA_DTYPE_F64) { out = tenzza::runtime::semantics::DoubleToBits(-tenzza::runtime::semantics::BitsToDouble(a)); return; }
-        if (dt == TENZZA_DTYPE_F32) {
-            out = tenzza::runtime::semantics::FloatToBits(-tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(a)));
-            return;
-        }
+        if (dt == TENZZA_DTYPE_F64) { out = a ^ 0x8000000000000000ULL; return; }
+        if (dt == TENZZA_DTYPE_F32) { out = static_cast<uint32_t>(a) ^ 0x80000000u; return; }
     }
     const int64_t sa = static_cast<int64_t>(a);
     int64_t sr = 0LL;
@@ -993,6 +990,165 @@ TENZZA_SEM_HD inline void EvalBitwiseOp64(uint8_t op, uint8_t dt, uint64_t a, ui
         out = 0ULL;
         return;
     }
+}
+
+TENZZA_SEM_HD inline void MulU64WideI128(uint64_t a, uint64_t b, uint64_t &lo_out,
+                                         uint64_t &hi_out) {
+    const uint64_t a0 = a & 0xFFFFFFFFULL;
+    const uint64_t a1 = a >> 32u;
+    const uint64_t b0 = b & 0xFFFFFFFFULL;
+    const uint64_t b1 = b >> 32u;
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32u) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    lo_out = (p00 & 0xFFFFFFFFULL) | (mid << 32u);
+    hi_out = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);
+}
+
+// Exact DuckDB 1.3.0 HUGEINT (signed 128-bit) bitwise & shift semantics.
+TENZZA_SEM_HD inline void EvalBitwiseOpI128(uint8_t op, tenzza::runtime::semantics::SignedI128 a,
+                                            tenzza::runtime::semantics::SignedI128 b,
+                                            tenzza::runtime::semantics::SignedI128 &out,
+                                            bool &overflow) {
+    using tenzza::runtime::semantics::SignedI128;
+    const uint64_t a_hi = static_cast<uint64_t>(a.hi);
+    const uint64_t b_hi = static_cast<uint64_t>(b.hi);
+    switch (op) {
+    case TENZZA_EOP_BIT_AND:
+        out = SignedI128{a.lo & b.lo, static_cast<int64_t>(a_hi & b_hi)};
+        return;
+    case TENZZA_EOP_BIT_OR:
+        out = SignedI128{a.lo | b.lo, static_cast<int64_t>(a_hi | b_hi)};
+        return;
+    case TENZZA_EOP_BIT_XOR:
+        out = SignedI128{a.lo ^ b.lo, static_cast<int64_t>(a_hi ^ b_hi)};
+        return;
+    case TENZZA_EOP_BIT_NOT:
+        out = SignedI128{~a.lo, static_cast<int64_t>(~a_hi)};
+        return;
+    case TENZZA_EOP_BIT_SHL: {
+        if (a.hi < 0LL || b.hi < 0LL) {
+            overflow = true;
+            out = SignedI128{0ULL, 0LL};
+            return;
+        }
+        if (b.hi > 0LL || b.lo >= 128ULL) {
+            if (a.lo == 0ULL && a.hi == 0LL) {
+                out = SignedI128{0ULL, 0LL};
+                return;
+            }
+            overflow = true;
+            out = SignedI128{0ULL, 0LL};
+            return;
+        }
+        const uint32_t s = static_cast<uint32_t>(b.lo);
+        if (s == 0u) {
+            out = a;
+            return;
+        }
+        const uint32_t k = 127u - s; // 0 .. 126; max_value = 1 << (127 - s)
+        const uint64_t mv_hi = (k >= 64u) ? (1ULL << (k - 64u)) : 0ULL;
+        const uint64_t mv_lo = (k >= 64u) ? 0ULL : (1ULL << k);
+        if (a_hi > mv_hi || (a_hi == mv_hi && a.lo >= mv_lo)) {
+            overflow = true;
+            out = SignedI128{0ULL, 0LL};
+            return;
+        }
+        if (s >= 64u) {
+            out = SignedI128{0ULL, static_cast<int64_t>(a.lo << (s - 64u))};
+        } else {
+            out = SignedI128{a.lo << s,
+                             static_cast<int64_t>((a_hi << s) | (a.lo >> (64u - s)))};
+        }
+        return;
+    }
+    case TENZZA_EOP_BIT_SHR: {
+        if (b.hi != 0LL || b.lo >= 128ULL) {
+            out = SignedI128{0ULL, 0LL};
+            return;
+        }
+        const uint32_t s = static_cast<uint32_t>(b.lo);
+        if (s == 0u) {
+            out = a;
+            return;
+        }
+        const uint64_t sign_fill = (a.hi < 0LL) ? ~0ULL : 0ULL;
+        if (s >= 64u) {
+            const uint32_t s64 = s - 64u;
+            const uint64_t lo_res =
+                (s64 == 0u) ? a_hi : ((a_hi >> s64) | (sign_fill << (64u - s64)));
+            out = SignedI128{lo_res, static_cast<int64_t>(sign_fill)};
+        } else {
+            const uint64_t lo_res = (a.lo >> s) | (a_hi << (64u - s));
+            const uint64_t hi_res = (a_hi >> s) | (sign_fill << (64u - s));
+            out = SignedI128{lo_res, static_cast<int64_t>(hi_res)};
+        }
+        return;
+    }
+    default:
+        out = SignedI128{0ULL, 0LL};
+        return;
+    }
+}
+
+TENZZA_SEM_HD inline int64_t ResolveRoundDigitsI128(
+    uint8_t src1_dt, tenzza::runtime::semantics::SignedI128 reg_b_128, uint64_t reg_b_64,
+    int64_t imm_i64, bool has_reg_b) {
+    if (!has_reg_b) return imm_i64;
+    if (src1_dt == TENZZA_DTYPE_I128) {
+        if (reg_b_128.hi >= 0LL) return 0LL;
+        if (reg_b_128.hi < -1LL || reg_b_128.lo <= static_cast<uint64_t>(-39LL)) return -39LL;
+        return static_cast<int64_t>(reg_b_128.lo);
+    }
+    if (IsUnsignedIntDType(src1_dt)) return 0LL;
+    return static_cast<int64_t>(reg_b_64);
+}
+
+// Exact DuckDB 1.3.0 RoundIntegerOperator for HUGEINT (signed 128-bit):
+//   digits >= 0  -> identity
+//   digits <= -39 -> 0 (beyond Hugeint::CACHED_POWERS_OF_TEN == 39)
+//   -38..-1 -> wrapping two's-complement (val +/- 10^(-digits)/2) / 10^(-digits) * 10^(-digits).
+TENZZA_SEM_HD inline tenzza::runtime::semantics::SignedI128 EvalRoundI128(
+    tenzza::runtime::semantics::SignedI128 val, int64_t digits) {
+    using tenzza::runtime::semantics::SignedI128;
+    if (digits >= 0LL) return val;
+    if (digits <= -39LL) return SignedI128{0ULL, 0LL};
+    const uint32_t exp_u = static_cast<uint32_t>(-digits);
+    uint64_t p_lo = 0ULL;
+    uint64_t p_hi = 0ULL;
+    tenzza::runtime::semantics::Pow10U128(exp_u, p_lo, p_hi);
+    const uint64_t half_lo = (p_lo >> 1u) | (p_hi << 63u);
+    const uint64_t half_hi = p_hi >> 1u;
+    uint64_t adj_lo = half_lo;
+    uint64_t adj_hi = half_hi;
+    if (val.hi < 0LL) {
+        adj_lo = 0ULL - half_lo;
+        adj_hi = ~half_hi + ((adj_lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    const uint64_t sum_lo = val.lo + adj_lo;
+    const uint64_t sum_carry = (sum_lo < val.lo) ? 1ULL : 0ULL;
+    const uint64_t sum_hi_u = static_cast<uint64_t>(val.hi) + adj_hi + sum_carry;
+    const bool sum_neg = (static_cast<int64_t>(sum_hi_u) < 0LL);
+    uint64_t mag_lo = sum_lo;
+    uint64_t mag_hi = sum_hi_u;
+    if (sum_neg) {
+        mag_lo = 0ULL - mag_lo;
+        mag_hi = ~mag_hi + ((mag_lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    uint64_t q_lo = 0ULL, q_hi = 0ULL, r_lo = 0ULL, r_hi = 0ULL;
+    tenzza::runtime::semantics::DivModU128(mag_lo, mag_hi, p_lo, p_hi, q_lo, q_hi, r_lo, r_hi);
+    if (q_lo == 0ULL && q_hi == 0ULL) return SignedI128{0ULL, 0LL};
+    uint64_t prod_lo = 0ULL;
+    uint64_t prod_hi = 0ULL;
+    MulU64WideI128(q_lo, p_lo, prod_lo, prod_hi);
+    prod_hi += q_lo * p_hi + q_hi * p_lo;
+    if (sum_neg) {
+        prod_lo = 0ULL - prod_lo;
+        prod_hi = ~prod_hi + ((prod_lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    return SignedI128{prod_lo, static_cast<int64_t>(prod_hi)};
 }
 
 TENZZA_SEM_HD inline void EvalMathOp64Common(uint8_t op, uint8_t dst_dt, uint8_t src0_dt,
@@ -1633,13 +1789,18 @@ inline int32_t ValidateAndAnalyzeProgram(const TenzzaExprProgramDesc *prog,
         case TENZZA_EOP_DECIMAL128_DIV: {
             meta.uses_int128 = 1u;
             if (!allow_int128) return TENZZA_EXPR_ERR_UNSUPPORTED;
-            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
-                ins.result_type != TENZZA_DTYPE_I128 || ins.aux_u8 > 38u) {
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) || ins.aux_u8 > 38u) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }
             const uint8_t d0 = reg_dtype[ins.src0_reg], d1 = reg_dtype[ins.src1_reg];
-            if ((d0 != TENZZA_DTYPE_I128 && d0 != TENZZA_DTYPE_I64) ||
-                (d1 != TENZZA_DTYPE_I128 && d1 != TENZZA_DTYPE_I64)) {
+            if (ins.opcode == TENZZA_EOP_DECIMAL128_DIV && ins.result_type == TENZZA_DTYPE_F64) {
+                if (d0 != TENZZA_DTYPE_I128 || d1 != TENZZA_DTYPE_I64 ||
+                    (ins.aux_u8 != 1u && ins.aux_u8 != 2u) || ins.imm_i64 != 0LL ||
+                    ins.imm_u64 < 0x3FF0000000000000ULL || ins.imm_u64 >= (1150ULL << 52u))
+                    return TENZZA_EXPR_ERR_INVALID_ARG;
+            } else if (ins.result_type != TENZZA_DTYPE_I128 ||
+                       (d0 != TENZZA_DTYPE_I128 && d0 != TENZZA_DTYPE_I64) ||
+                       (d1 != TENZZA_DTYPE_I128 && d1 != TENZZA_DTYPE_I64)) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }
             meta.src0_dtype[pc] = d0;
@@ -1829,14 +1990,17 @@ inline int32_t ValidateAndAnalyzeProgram(const TenzzaExprProgramDesc *prog,
             break;
         case TENZZA_EOP_ROUND:
             if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != ins.result_type ||
-                !IsNumeric64DType(ins.result_type)) {
+                (!IsNumeric64DType(ins.result_type) && ins.result_type != TENZZA_DTYPE_I128)) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }
             meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
             if (ins.src1_reg != kExprUnusedReg) {
-                if (!has_reg(ins.src1_reg) || !IsIntegerDType(reg_dtype[ins.src1_reg])) {
+                if (!has_reg(ins.src1_reg) ||
+                    (!IsIntegerDType(reg_dtype[ins.src1_reg]) &&
+                     reg_dtype[ins.src1_reg] != TENZZA_DTYPE_I128)) {
                     return TENZZA_EXPR_ERR_INVALID_ARG;
                 }
+                if (reg_dtype[ins.src1_reg] == TENZZA_DTYPE_I128) meta.uses_int128 = 1u;
                 meta.src1_dtype[pc] = reg_dtype[ins.src1_reg];
             }
             break;
@@ -1876,7 +2040,7 @@ inline int32_t ValidateAndAnalyzeProgram(const TenzzaExprProgramDesc *prog,
             if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
                 reg_dtype[ins.src0_reg] != ins.result_type ||
                 reg_dtype[ins.src1_reg] != ins.result_type ||
-                !IsIntegerDType(ins.result_type)) {
+                (!IsIntegerDType(ins.result_type) && ins.result_type != TENZZA_DTYPE_I128)) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }
             meta.src0_dtype[pc] = ins.result_type;
@@ -1884,7 +2048,7 @@ inline int32_t ValidateAndAnalyzeProgram(const TenzzaExprProgramDesc *prog,
             break;
         case TENZZA_EOP_BIT_NOT:
             if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != ins.result_type ||
-                !IsIntegerDType(ins.result_type)) {
+                (!IsIntegerDType(ins.result_type) && ins.result_type != TENZZA_DTYPE_I128)) {
                 return TENZZA_EXPR_ERR_INVALID_ARG;
             }
             meta.src0_dtype[pc] = ins.result_type;

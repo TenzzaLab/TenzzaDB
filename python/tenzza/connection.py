@@ -272,16 +272,16 @@ def normalize_mode(mode: str) -> str:
 
 
 def normalize_device(device: str) -> str:
-    """Validate and normalize device specifier (``auto``, ``cpu``, ``gpu``, ``cuda:N``, ``gpu:N``)."""
+    """Validate and normalize device specifier (``auto``, ``cpu``, ``gpu``, ``cuda:N``, ``gpu:N``, ``metal:N``)."""
 
     if not isinstance(device, str):
         raise ValueError(
-            f"device must be auto, cpu, gpu, cuda:N, or gpu:N; got {device!r}"
+            f"device must be auto, cpu, gpu, cuda:N, gpu:N, or metal:N; got {device!r}"
         )
     normalized = device.strip().lower()
     if not DEVICE_PATTERN.fullmatch(normalized):
         raise ValueError(
-            f"device must be auto, cpu, gpu, cuda:N, or gpu:N; got {device!r}"
+            f"device must be auto, cpu, gpu, cuda:N, gpu:N, or metal:N; got {device!r}"
         )
     return normalized
 
@@ -423,7 +423,12 @@ def load(
                 _export_duckdb_symbols()
             raw.execute(f"LOAD '{quoted_extension}'")
     raw.execute(f"SET tenzza_execution_mode='{canonical_mode}'")
-    raw.execute(f"SET tenzza_device='{device_norm}'")
+    sql_device = (
+        f"gpu:{device_norm.split(':', 1)[1]}"
+        if device_norm.startswith("metal:")
+        else device_norm
+    )
+    raw.execute(f"SET tenzza_device='{sql_device}'")
     raw.execute(f"SET tenzza_required={'true' if is_required else 'false'}")
     raw.execute(f"SET tenzza_expression_fusion='{fusion_norm}'")
     if sys.platform == "darwin" and canonical_mode == "auto" and find_engine_library():

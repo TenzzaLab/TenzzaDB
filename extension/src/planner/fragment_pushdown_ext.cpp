@@ -991,11 +991,14 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             return false;
         }
         const LogicalTypeId q_in_id = agg_expr.children[0]->return_type.id();
-        const bool allow_temporal_q_key =
+        const bool allow_order_preserving_q_key =
             (lname != "quantile_cont") &&
-            (q_in_id == LogicalTypeId::INTERVAL || q_in_id == LogicalTypeId::TIME_TZ);
+            (q_in_id == LogicalTypeId::INTERVAL || q_in_id == LogicalTypeId::TIME_TZ ||
+             ((lname == "quantile_disc" || lname == "quantile") &&
+              q_in_id == LogicalTypeId::UHUGEINT) ||
+             q_in_id == LogicalTypeId::UUID || q_in_id == LogicalTypeId::BLOB);
         if (ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding() &&
-            !allow_temporal_q_key) {
+            !allow_order_preserving_q_key) {
             out_item.fail_reason = "quantile requires a supported native value domain";
             return false;
         }
@@ -1133,9 +1136,13 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         }
         const LogicalTypeId cid = agg_expr.children[0]->return_type.id();
         const bool is_interval = (cid == LogicalTypeId::INTERVAL);
+        const bool is_direct_key_eq =
+            (cid == LogicalTypeId::UHUGEINT || cid == LogicalTypeId::UUID ||
+             cid == LogicalTypeId::BLOB || cid == LogicalTypeId::TIME_TZ);
         if (cid == LogicalTypeId::LIST || cid == LogicalTypeId::STRUCT ||
             cid == LogicalTypeId::MAP || cid == LogicalTypeId::ARRAY ||
-            (!is_interval && ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding())) {
+            (!is_interval && !is_direct_key_eq &&
+             ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding())) {
             out_item.fail_reason = "MODE input type unsupported on GPU: " +
                                    agg_expr.children[0]->return_type.ToString();
             return false;

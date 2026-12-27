@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // GpuColumnStore column materialization and thin delegates into
 // `storage/tzdb_gpu_rg_loader.hpp` and `executor/operators/scan_source.{hpp,cpp}`.
-// Strict -std=c++11; ZERO optimizer/ includes.
+// Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b);
+// ZERO non-alias Try* defs (SC-19a).
 
 #include "executor/ops_internal.hpp"
 #include "executor/operators/scan_source.hpp"
@@ -35,58 +36,42 @@ namespace tenzza {
 
 namespace {
 
-bool IsStoreColResidentLocal(const ops_detail::StoreScanSource &src,
-                             const ops_detail::StoreColSpec &sp,
-                             TenzzaColumnStorageKind *sk_out = nullptr) {
+bool IsStoreColResidentLocal(const ops_detail::StoreScanSource &src, const ops_detail::StoreColSpec &sp, TenzzaColumnStorageKind *sk_out = nullptr) {
     if (!src.store) return false;
-    const TenzzaColKey key{src.table_hash, src.total_rows, sp.cidx, 0u};
     TenzzaColumnStorageKind sk = TENZZA_STORAGE_FLAT;
-    if (!MapTzdbStoreLayoutToStorageKind(src.store->has_col(key), sp.is_varchar, sk)) return false;
+    if (!MapTzdbStoreLayoutToStorageKind(src.store->has_col(TenzzaColKey{src.table_hash, src.total_rows, sp.cidx, 0u}), sp.is_varchar, sk)) return false;
     if (sk_out != nullptr) *sk_out = sk;
     return true;
 }
-
 std::vector<TzdbGpuColSpec> ToTzdbColSpecs(const std::vector<ops_detail::StoreColSpec> &specs) {
     std::vector<TzdbGpuColSpec> out; out.reserve(specs.size());
-    for (size_t i = 0u; i < specs.size(); ++i) {
-        out.emplace_back(specs[i].storage_idx, specs[i].cidx, specs[i].logical_type,
-                         specs[i].dtype, specs[i].is_varchar, specs[i].is_row_id);
-    }
+    for (size_t i = 0u; i < specs.size(); ++i) out.emplace_back(specs[i].storage_idx, specs[i].cidx, specs[i].logical_type, specs[i].dtype, specs[i].is_varchar, specs[i].is_row_id);
     return out;
 }
-
-DeviceColumn BuildStoreRowIdColumnOnGpu(ExecRuntimeState &state, const DeviceBuffer *d_ids_opt,
-                                        uint64_t out_rows) {
-    if (out_rows == 0ULL) {
-        return AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL, 0ULL, false, state.device_id);
-    }
+DeviceColumn BuildStoreRowIdColumnOnGpu(ExecRuntimeState &state, const DeviceBuffer *d_ids_opt, uint64_t out_rows) {
+    if (out_rows == 0ULL) return AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, 0ULL, 0ULL, false, state.device_id);
     if (d_ids_opt != nullptr) {
-        DeviceColumn u32;
-        u32.logical_type = LogicalType::UINTEGER; u32.dtype = TENZZA_DTYPE_U32;
+        DeviceColumn u32; u32.logical_type = LogicalType::UINTEGER; u32.dtype = TENZZA_DTYPE_U32;
         u32.row_count = out_rows; u32.byte_count = out_rows * sizeof(uint32_t);
-        u32.has_nulls = false; u32.device_id = state.device_id;
-        u32.storage_kind = TENZZA_STORAGE_FLAT; u32.data = d_ids_opt->Share();
+        u32.has_nulls = false; u32.device_id = state.device_id; u32.storage_kind = TENZZA_STORAGE_FLAT; u32.data = d_ids_opt->Share();
         return CastColumnOnGpu(state, u32, LogicalType::BIGINT);
     }
     DeviceColumn ones = MakeConstantColumnOnGpu(Value::BIGINT(1), LogicalType::BIGINT, out_rows, state.device_id);
     DeviceColumn dst = AllocateDeviceColumn(LogicalType::BIGINT, TENZZA_DTYPE_I64, out_rows, 0ULL, false, state.device_id);
     TenzzaColumnView sv = ones.MakeView(), dv = dst.MakeMutableView();
-    CheckPrimStatus(GetPrimitivesApi().prefix_sum(&sv, nullptr, 1u, &dv, state.device_id),
-                    "BuildStoreRowIdColumnOnGpu:prefix_sum");
-    state.RecordKernelLaunch(1ULL);
-    dst.has_nulls = false; dst.row_count = out_rows;
-    return dst;
+    CheckPrimStatus(GetPrimitivesApi().prefix_sum(&sv, nullptr, 1u, &dv, state.device_id), "BuildStoreRowIdColumnOnGpu:prefix_sum");
+    state.RecordKernelLaunch(1ULL); dst.has_nulls = false; dst.row_count = out_rows; return dst;
 }
 
 } // namespace
 
 namespace ops_detail {
 
-bool TryResolveStoreScanSource(ExecRuntimeState &state, const ExecNode &scan_node, StoreScanSource &out) {
+bool ResolveStoreScanSource(ExecRuntimeState &state, const ExecNode &scan_node, StoreScanSource &out) {
     return scan_source_detail::ResolveStoreScanSourceCore(state, scan_node, out);
 }
 
-bool TryResolveStoreColSpec(const StoreScanSource &src, const ColumnIndex &ci, StoreColSpec &out) {
+bool ResolveStoreColSpec(const StoreScanSource &src, const ColumnIndex &ci, StoreColSpec &out) {
     if (ci.IsRowIdColumn()) {
         out = StoreColSpec();
         out.cidx = 0xFFFFFFFFu; out.logical_type = LogicalType::BIGINT;
@@ -120,42 +105,21 @@ bool TryResolveStoreColSpec(const StoreScanSource &src, const ColumnIndex &ci, S
     return false;
 }
 
-bool TryResolveStoreColByPrimaryIdx(const StoreScanSource &src, idx_t primary_idx, StoreColSpec &out) {
-    return TryResolveStoreColSpec(src, ColumnIndex(primary_idx), out);
+bool ResolveStoreColByPrimaryIdx(const StoreScanSource &src, idx_t primary_idx, StoreColSpec &out) {
+    return ResolveStoreColSpec(src, ColumnIndex(primary_idx), out);
 }
 
-bool MapStoreLayoutToStorageKind(int32_t layout, bool is_varchar, TenzzaColumnStorageKind &out_kind) {
-    return MapTzdbStoreLayoutToStorageKind(layout, is_varchar, out_kind);
+bool MapStoreLayoutToStorageKind(int32_t layout, bool is_varchar, TenzzaColumnStorageKind &out_kind) { return MapTzdbStoreLayoutToStorageKind(layout, is_varchar, out_kind); }
+bool EnsureStoreBaseColumnRefs(ExecRuntimeState &state, const StoreScanSource &src, const std::vector<StoreColSpec> &specs, std::unordered_map<uint32_t, DeviceColumn> &refs_out) {
+    return EnsureStoreBaseColumnRefsStorage(state.exec_ctx.client, state.device_id, src.tz.get(), src.dt, src.store, src.table_hash, src.total_rows, ToTzdbColSpecs(specs), refs_out);
 }
-
-bool EnsureStoreBaseColumnRefs(ExecRuntimeState &state, const StoreScanSource &src,
-                               const std::vector<StoreColSpec> &specs,
-                               std::unordered_map<uint32_t, DeviceColumn> &refs_out) {
-    return EnsureStoreBaseColumnRefsStorage(state.exec_ctx.client, state.device_id, src.tz.get(),
-                                            src.dt, src.store, src.table_hash, src.total_rows,
-                                            ToTzdbColSpecs(specs), refs_out);
-}
-
-bool IsVramTightForColdCol(uint64_t running_resident_bytes, uint64_t est_col_bytes, uint64_t budget_bytes) {
-    return IsVramTightForColdColStorage(running_resident_bytes, est_col_bytes, budget_bytes);
-}
-
+bool IsVramTightForColdCol(uint64_t running_resident_bytes, uint64_t est_col_bytes, uint64_t budget_bytes) { return IsVramTightForColdColStorage(running_resident_bytes, est_col_bytes, budget_bytes); }
 uint64_t EstimateCoordinatedStoreBudgetBytes() { return EstimateCoordinatedStoreBudgetBytesStorage(); }
-
 uint64_t GetStoreResidentBytesSafe(const StoreScanSource &src) { return GetStoreResidentBytesSafeStorage(src.store); }
-
-uint64_t EstimateTzdbFullColGpuBytes(const TzdbTableHandle &tz, const StoreColSpec &sp) {
-    return EstimateTzdbFullColGpuBytesStorage(tz, sp.cidx, sp.is_varchar, sp.is_row_id);
-}
-
-bool ShouldSelectiveFetchColdTzdbCol(const StoreScanSource &src, const StoreColSpec &sp,
-                                     uint64_t surviving_rows, uint64_t running_resident_bytes,
-                                     uint64_t budget_bytes, uint64_t &est_col_bytes_out) {
+uint64_t EstimateTzdbFullColGpuBytes(const TzdbTableHandle &tz, const StoreColSpec &sp) { return EstimateTzdbFullColGpuBytesStorage(tz, sp.cidx, sp.is_varchar, sp.is_row_id); }
+bool ShouldSelectiveFetchColdTzdbCol(const StoreScanSource &src, const StoreColSpec &sp, uint64_t surviving_rows, uint64_t running_resident_bytes, uint64_t budget_bytes, uint64_t &est_col_bytes_out) {
     est_col_bytes_out = 0ULL;
-    if (!src.tz) return false;
-    return ShouldSelectiveFetchColdTzdbColStorage(*src.tz, sp.cidx, sp.is_varchar, sp.is_row_id,
-                                                  src.total_rows, surviving_rows,
-                                                  running_resident_bytes, budget_bytes, est_col_bytes_out);
+    return src.tz && ShouldSelectiveFetchColdTzdbColStorage(*src.tz, sp.cidx, sp.is_varchar, sp.is_row_id, src.total_rows, surviving_rows, running_resident_bytes, budget_bytes, est_col_bytes_out);
 }
 
 bool MaterializeSelectedStoreColsOnGpu(ExecRuntimeState &state, const StoreScanSource &src,
@@ -290,18 +254,18 @@ bool MaterializeSelectedStoreColsOnGpu(ExecRuntimeState &state, const StoreScanS
     return true;
 }
 
-bool TryPruneTzdbRowGroupsFromGpuPreds(const TzdbTableHandle &tz,
-                                       const std::vector<StoreColSpec> &filter_specs,
-                                       const vector<ColumnBinding> &filter_bindings,
-                                       const vector<unique_ptr<Expression>> &all_preds,
-                                       RowGroupPruneResult &pr_out) {
+bool PruneTzdbRowGroupsFromGpuPreds(const TzdbTableHandle &tz,
+                                    const std::vector<StoreColSpec> &filter_specs,
+                                    const vector<ColumnBinding> &filter_bindings,
+                                    const vector<unique_ptr<Expression>> &all_preds,
+                                    RowGroupPruneResult &pr_out) {
     std::vector<pruner_helpers::TzdbPruneColMeta> cols(filter_specs.size());
     for (size_t i = 0u; i < filter_specs.size(); ++i) {
         cols[i].cidx = filter_specs[i].cidx;
         cols[i].logical_type = filter_specs[i].logical_type;
         cols[i].is_row_id = filter_specs[i].is_row_id;
     }
-    return pruner_helpers::TryPruneTzdbRowGroupsRecursive(tz, cols, filter_bindings, all_preds, pr_out);
+    return pruner_helpers::PruneTzdbRowGroupsRecursive(tz, cols, filter_bindings, all_preds, pr_out);
 }
 
 void PruneTautologicalTzdbPreds(const TzdbTableHandle &tz, const std::vector<StoreColSpec> &col_specs,
@@ -319,19 +283,19 @@ bool ResolveScanOutputSpecs(const StoreScanSource &src, const ExecNode &scan_nod
         if (use_proj && i >= scan_node.projection_ids.size()) return false;
         const idx_t rel = use_proj ? scan_node.projection_ids[i] : static_cast<idx_t>(i);
         StoreColSpec sp;
-        if (rel >= scan_node.column_ids.size() || !TryResolveStoreColSpec(src, scan_node.column_ids[rel], sp)) return false;
+        if (rel >= scan_node.column_ids.size() || !ResolveStoreColSpec(src, scan_node.column_ids[rel], sp)) return false;
         if (i < scan_node.output_types.size()) sp.logical_type = scan_node.output_types[i];
         scan_out_specs.push_back(sp);
     }
     return true;
 }
 
-bool TryMaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &state, const StoreScanSource &src,
-                                           const std::vector<StoreColSpec> &final_specs,
-                                           const vector<LogicalType> &out_types,
-                                           const vector<ColumnBinding> &out_bindings,
-                                           const void *d_row_ids_u32, uint64_t out_count,
-                                           const char *d2h_label, DeviceTable &out_table) {
+bool MaterializeTinyTzdbRowsToHostTable(ExecRuntimeState &state, const StoreScanSource &src,
+                                        const std::vector<StoreColSpec> &final_specs,
+                                        const vector<LogicalType> &out_types,
+                                        const vector<ColumnBinding> &out_bindings,
+                                        const void *d_row_ids_u32, uint64_t out_count,
+                                        const char *d2h_label, DeviceTable &out_table) {
     if (!src.tz) return false;
     shared_ptr<ColumnDataCollection> host_coll;
     if (!TryFetchTinyTzdbRowsToHostCollection(

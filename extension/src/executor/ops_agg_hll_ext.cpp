@@ -326,8 +326,8 @@ DeviceColumn MakeEmptyAggDefaultColumnOnGpu(ExecRuntimeState &state, const Bound
     return MakeAllNullColumnOnGpu(ba.return_type, row_count, state.device_id);
 }
 
-bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table,
-                                    DeviceTable *precomputed_input_or_null) {
+bool ExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table,
+                                 DeviceTable *precomputed_input_or_null) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasGroupedAggExt() || !IsFastNativeHllExtNodeEligible(node)) return false;
 
@@ -383,10 +383,10 @@ bool TryExecuteFastNativeHllExtNode(ExecRuntimeState &state, const ExecNode &nod
     TenzzaTableDesc tdesc{}; tdesc.num_cols = static_cast<uint32_t>(work_views.size()); tdesc.row_count = input.row_count; tdesc.cols = work_views.data();
     TenzzaAggPlanDesc plan{}; plan.variant_hint = TENZZA_AGG_VARIANT_AUTO; plan.num_keys = static_cast<uint32_t>(K);
     plan.num_aggs = static_cast<uint32_t>(A); plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
-    plan.ndv_hint = node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL;
+    plan.ndv_hint = 0ULL;
     plan.keys = (K > 0u) ? key_specs.data() : nullptr; plan.aggs = agg_specs.data();
 
-    uint64_t cap = ComputeFastHllInitGroupCap(node, input.row_count);
+    uint64_t cap = (K == 0u) ? 1ULL : std::max<uint64_t>(1ULL, std::min<uint64_t>(input.row_count, 65536ULL));
     for (int att = 0; att < 12; ++att) {
         CheckQueryCancelled(state.exec_ctx.client);
         std::vector<DeviceColumn> out_keys, out_aggs;

@@ -7,6 +7,7 @@
 #include "tenzza_agg_api.h"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "common/semantics/tzdb_zone_table.hpp"
+#include "common/text_and_format/unicode_case_strip_lut.hpp"
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -15,6 +16,19 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+namespace m8 {
+int32_t evalJson(const TenzzaColumnView *, const TenzzaJsonEvalSpec *, TenzzaColumnView *, int32_t);
+int32_t vectorDistanceEval(const TenzzaColumnView *, const TenzzaColumnView *,
+                           const TenzzaVectorSearchSpec *, TenzzaColumnView *, int32_t);
+int32_t vectorTopkEval(const TenzzaColumnView *, const TenzzaVectorSearchSpec *,
+                       uint32_t *, float *, uint64_t *, int32_t);
+int32_t vectorIvfPqBuild(const TenzzaColumnView *, const TenzzaIvfPqParams *,
+                         TenzzaIvfPqHandle *, int32_t);
+int32_t vectorIvfPqSearch(TenzzaIvfPqHandle, const TenzzaVectorSearchSpec *, uint32_t,
+                          uint32_t *, float *, uint64_t *, int32_t);
+void vectorIvfPqDestroy(TenzzaIvfPqHandle);
+} // namespace m8
 
 int32_t tenzza_expr_eval_lift(
     const TenzzaExprProgramDesc *,
@@ -316,10 +330,6 @@ int32_t tenzza_expr_eval_strftime(const TenzzaColumnView *temporal_col, const ch
 }
 
 namespace {
-bool isAsciiWs(uint8_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-}
-
 int32_t buildCanonicalDict(const std::vector<std::string> &entries, const uint64_t *dictValidIn,
                            const uint32_t *srcCodes, uint64_t rowCount, uint64_t *srcValidBits,
                            bool srcHasNulls, bool canBorrowCodes, const int32_t *indexedRowIds,
@@ -587,7 +597,7 @@ int32_t tenzza_expr_eval_transient_dict_string(
     }
     if (!resolved.d_dict_codes || !resolved.d_offs) return TENZZA_EXPR_ERR_INVALID_ARG;
     uint32_t d = resolved.dict_cardinality;
-    if (d > 65536u) return TENZZA_EXPR_ERR_UNSUPPORTED;
+    if (d > (1u << 20)) return TENZZA_EXPR_ERR_UNSUPPORTED;
 
     const auto *bytes = static_cast<const uint8_t *>(resolved.d_data);
     bool allAscii = true;
@@ -624,16 +634,18 @@ int32_t tenzza_expr_eval_transient_dict_string(
                 break;
             case TENZZA_TDICT_OP_TRIM_WS:
             case TENZZA_TDICT_OP_LTRIM_WS:
-            case TENZZA_TDICT_OP_RTRIM_WS:
+            case TENZZA_TDICT_OP_RTRIM_WS: {
+                const bool trimL = (op.op_kind != TENZZA_TDICT_OP_RTRIM_WS);
+                const bool trimR = (op.op_kind != TENZZA_TDICT_OP_LTRIM_WS);
                 for (auto &s : entries) {
-                    size_t b = 0, e = s.size();
-                    if (op.op_kind != TENZZA_TDICT_OP_RTRIM_WS)
-                        while (b < e && isAsciiWs(uint8_t(s[b]))) ++b;
-                    if (op.op_kind != TENZZA_TDICT_OP_LTRIM_WS)
-                        while (e > b && isAsciiWs(uint8_t(s[e - 1]))) --e;
-                    if (b || e != s.size()) s = s.substr(b, e - b);
+                    uint32_t relOff = 0u, outLen = uint32_t(s.size());
+                    tenzza::common::text::utf8_case::ComputeTrimWsSpan(
+                        reinterpret_cast<const uint8_t *>(s.data()), uint32_t(s.size()),
+                        trimL, trimR, relOff, outLen);
+                    if (relOff != 0u || outLen != s.size()) s = s.substr(relOff, outLen);
                 }
                 break;
+            }
             case TENZZA_TDICT_OP_SUBSTRING_UTF8:
             case TENZZA_TDICT_OP_SUBSTRING_ASCII: {
                 // Delegate exact UTF-8/ASCII DuckDB substring semantics to tenzza_string_eval_flat on D entries!
@@ -793,10 +805,12 @@ int32_t tenzza_dict_materialize_flat(
     return rc ? TENZZA_EXPR_ERR_KERNEL_LAUNCH : TENZZA_EXPR_OK;
 }
 int32_t tenzza_expr_eval_json(
-    const TenzzaColumnView *,
-    const TenzzaJsonEvalSpec *,
-    TenzzaColumnView *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
+    const TenzzaColumnView *src_json_col,
+    const TenzzaJsonEvalSpec *spec,
+    TenzzaColumnView *dst_out,
+    int32_t device_id) {
+    return m8::evalJson(src_json_col, spec, dst_out, device_id);
+}
 int32_t tenzza_expr_eval_tzdb_zone(
     const TenzzaColumnView *src_ts_col,
     const TenzzaTzdbEvalSpec *spec,
@@ -963,33 +977,43 @@ int32_t tenzza_expr_eval_tzdb_zone(
     }
 }
 int32_t tenzza_vector_distance_eval(
-    const TenzzaColumnView *,
-    const TenzzaColumnView *,
-    const TenzzaVectorSearchSpec *,
-    TenzzaColumnView *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
+    const TenzzaColumnView *left,
+    const TenzzaColumnView *right,
+    const TenzzaVectorSearchSpec *spec,
+    TenzzaColumnView *output,
+    int32_t device) {
+    return m8::vectorDistanceEval(left, right, spec, output, device);
+}
 int32_t tenzza_vector_topk_eval(
-    const TenzzaColumnView *,
-    const TenzzaVectorSearchSpec *,
-    uint32_t *,
-    float *,
-    uint64_t *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
+    const TenzzaColumnView *column,
+    const TenzzaVectorSearchSpec *spec,
+    uint32_t *ids,
+    float *scores,
+    uint64_t *count,
+    int32_t device) {
+    return m8::vectorTopkEval(column, spec, ids, scores, count, device);
+}
 int32_t tenzza_vector_ivfpq_build(
-    const TenzzaColumnView *,
-    const TenzzaIvfPqParams *,
-    TenzzaIvfPqHandle *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
+    const TenzzaColumnView *column,
+    const TenzzaIvfPqParams *params,
+    TenzzaIvfPqHandle *output,
+    int32_t device) {
+    return m8::vectorIvfPqBuild(column, params, output, device);
+}
 int32_t tenzza_vector_ivfpq_search(
-    TenzzaIvfPqHandle,
-    const TenzzaVectorSearchSpec *,
-    uint32_t,
-    uint32_t *,
-    float *,
-    uint64_t *,
-    int32_t) { return TENZZA_ERR_UNSUPPORTED; }
+    TenzzaIvfPqHandle handle,
+    const TenzzaVectorSearchSpec *spec,
+    uint32_t probes,
+    uint32_t *ids,
+    float *scores,
+    uint64_t *count,
+    int32_t device) {
+    return m8::vectorIvfPqSearch(handle, spec, probes, ids, scores, count, device);
+}
 void tenzza_vector_ivfpq_destroy(
-    TenzzaIvfPqHandle) {}
+    TenzzaIvfPqHandle handle) {
+    m8::vectorIvfPqDestroy(handle);
+}
 int32_t tenzza_agg_res_fixed_count_topn(
     uint64_t,
     uint64_t,

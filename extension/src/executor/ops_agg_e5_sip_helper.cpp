@@ -8,6 +8,7 @@
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "executor/chunked_varchar_ops.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
@@ -92,7 +93,7 @@ bool PeelInterleavedProjFilterChain(const ExecNode &agg_node, const std::vector<
     out.peeled_preds = std::move(ast.peeled_preds); out.has_proj_below_filter = ast.has_proj_below_filter;
     return true;
 }
-bool TryFindMatchingActiveSipBloom(const ExecRuntimeState &state, const ExecNode &agg_node,
+bool FindMatchingActiveSipBloom(const ExecRuntimeState &state, const ExecNode &agg_node,
                                    const ExecNode *base_node, bool use_store_scan, const std::vector<size_t> &generic_base_col_indices,
                                    const std::vector<uint8_t> &key_is_plain, const std::vector<idx_t> &plain_key_slots,
                                    const std::vector<LogicalType> &base_types, const std::vector<TenzzaAggKeySpec> *key_specs_or_null,
@@ -227,6 +228,9 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         if (out_agg_dtypes[a] == TENZZA_DTYPE_VARCHAR) all_fixed_out = false;
         out_bpg += E5EstimateFixedDTypeOutBytes(out_agg_dtypes[a]);
     }
+    if (plan.num_keys && !limit_bounds_output && all_fixed_out && out_bpg && state.forced_variant.empty() &&
+        eff_input_rows >
+            QueryLiveArbitratorHeadroomBytes(state.device_id) / 2 / out_bpg) return false;
     uint64_t cap_groups = 1ULL;
     if (plan.num_keys > 0u) {
         if (limit_bounds_output) {
@@ -323,7 +327,7 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                 if (max_vcap < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) { varchar_out_boost *= 2ULL; continue; }
                 throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit capacity");
             }
-            uint64_t next_cap = std::max<uint64_t>(cap_groups * 2ULL, final_res.out_num_groups);
+            uint64_t next_cap = std::max<uint64_t>(agg_sink_detail::SaturatingMulU64(cap_groups, 2ULL), final_res.out_num_groups);
             if (next_cap <= cap_groups) next_cap = cap_groups + 1024ULL;
             if (next_cap > max_possible_groups && max_possible_groups > cap_groups) next_cap = max_possible_groups;
             if (next_cap <= cap_groups) {
@@ -332,6 +336,11 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                 }
                 ThrowOnAggStatus(rc);
             }
+            // Release the failed attempt before sizing the next one. A fused
+            // retry must leave room for the hash table and its referenced input.
+            out_key_cols.clear(); out_agg_cols.clear();
+            if (all_fixed_out && out_bpg && state.forced_variant.empty() &&
+                next_cap > QueryLiveArbitratorHeadroomBytes(state.device_id) / 2 / out_bpg) return false;
             cap_groups = next_cap;
             continue;
         }

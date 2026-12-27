@@ -78,7 +78,7 @@ bool IsLosslessWideningCast(const LogicalType &src, const LogicalType &dst, bool
     return d == LogicalTypeId::TIMESTAMP && s == LogicalTypeId::DATE;
 }
 
-bool TryExtractSimpleFixedColType(const Expression &expr, LogicalType &col_type_out, bool require_safe_widening) {
+bool ExtractSimpleFixedColType(const Expression &expr, LogicalType &col_type_out, bool require_safe_widening) {
     const Expression *cur = &expr;
     for (int depth = 0; cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST; ++depth) {
         if (require_safe_widening && depth >= 4) return false;
@@ -109,9 +109,9 @@ void ClassifyFixedPredTierAndRank(const Expression &expr, bool require_safe_wide
         const ExpressionType et = cmp.GetExpressionType();
         LogicalType col_t; const Expression *const_side = nullptr; bool is_cc = false;
         if (cmp.left && cmp.right) {
-            if (TryExtractSimpleFixedColType(*cmp.left, col_t, require_safe_widening) && IsNonNullBoundConst(*cmp.right)) {
+            if (ExtractSimpleFixedColType(*cmp.left, col_t, require_safe_widening) && IsNonNullBoundConst(*cmp.right)) {
                 is_cc = true; const_side = cmp.right.get();
-            } else if (TryExtractSimpleFixedColType(*cmp.right, col_t, require_safe_widening) && IsNonNullBoundConst(*cmp.left)) {
+            } else if (ExtractSimpleFixedColType(*cmp.right, col_t, require_safe_widening) && IsNonNullBoundConst(*cmp.left)) {
                 is_cc = true; const_side = cmp.left.get();
             }
         }
@@ -139,7 +139,7 @@ void ClassifyFixedPredTierAndRank(const Expression &expr, bool require_safe_wide
         const ExpressionType et = op.GetExpressionType();
         if (et == ExpressionType::COMPARE_IN && op.children.size() >= 2u && op.children.size() <= 9u && op.children[0]) {
             LogicalType col_t;
-            if (TryExtractSimpleFixedColType(*op.children[0], col_t, require_safe_widening) && !IsLowCardFlagTypeId(col_t.id())) {
+            if (ExtractSimpleFixedColType(*op.children[0], col_t, require_safe_widening) && !IsLowCardFlagTypeId(col_t.id())) {
                 bool all_c = true, any_nf = false;
                 for (size_t i = 1u; i < op.children.size(); ++i) {
                     if (!op.children[i] || !IsNonNullBoundConst(*op.children[i])) { all_c = false; break; }
@@ -322,11 +322,11 @@ bool FilterSubsetInPlace(ExecRuntimeState &state, const DeviceTable &input, cons
     if (!GatherAndEvalSubset(state, input, sub_preds, cur_ids, cur_count, site, sm)) return false;
     dyn_dispatch::SelectNonzeroAndRemapRowIdsOnGpu(
         state, cur_ids, cur_count, sm.data.As<uint8_t>(), sm.has_nulls ? sm.valid_bits.As<uint64_t>() : nullptr,
-        "TryEvaluateConjunctionToRowIdsOnGpu:select_nonzero", "TryEvaluateConjunctionToRowIdsOnGpu:map_ids");
+        "EvalConjunctionToRowIdsOnGpu:select_nonzero", "EvalConjunctionToRowIdsOnGpu:map_ids");
     return true;
 }
 
-bool TryGatherEvalAndScatterMask(ExecRuntimeState &state, const DeviceTable &input, const std::vector<const Expression *> &sub_preds,
+bool GatherEvalAndScatterMask(ExecRuntimeState &state, const DeviceTable &input, const std::vector<const Expression *> &sub_preds,
                                  const DeviceBuffer &d_ids, uint64_t surv, ExprLoweringSite site, DeviceColumn &out_mask) {
     DeviceColumn sm;
     if (!GatherAndEvalSubset(state, input, sub_preds, d_ids, surv, site, sm) ||
@@ -340,7 +340,7 @@ DeviceColumn EvalVarcharAfterMask(ExecRuntimeState &state, const DeviceTable &in
                                   ExprLoweringSite site) {
     if (surv == 0ULL) return MakeConstantColumnOnGpu(Value::BOOLEAN(false), LogicalType::BOOLEAN, input.row_count, state.device_id);
     DeviceColumn out_mask;
-    if (surv < input.row_count / 4ULL && TryGatherEvalAndScatterMask(state, input, vc, d_ids, surv, site, out_mask)) return out_mask;
+    if (surv < input.row_count / 4ULL && GatherEvalAndScatterMask(state, input, vc, d_ids, surv, site, out_mask)) return out_mask;
     DeviceTable mi = dyn_dispatch::MakeMaskedTableViewOnGpu(input, base_mask, state.device_id);
     return EvalBinaryVmOp(state, TENZZA_EOP_AND, base_mask, EvaluatePredListDirectOnGpu(state, mi, vc, site), LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
 }
@@ -355,7 +355,7 @@ void EvalVarcharAfterMaskToIds(ExecRuntimeState &state, const DeviceTable &input
     DeviceTable mi = dyn_dispatch::MakeMaskedTableViewOnGpu(input, base_mask, state.device_id);
     DeviceColumn fm = EvalBinaryVmOp(state, TENZZA_EOP_AND, base_mask, EvaluatePredListDirectOnGpu(state, mi, vc, site),
                                      LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
-    SelectMaskRowIds(state, input, fm, d_surv_out, surv_out, "TryEvaluateConjunctionToRowIdsOnGpu:select_nonzero");
+    SelectMaskRowIds(state, input, fm, d_surv_out, surv_out, "EvalConjunctionToRowIdsOnGpu:select_nonzero");
 }
 
 bool RestReadsExtraColOrVarchar(const DeviceTable &input, const std::vector<RankedConjunctionPred> &ranked) {
@@ -402,7 +402,7 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
             if (surv * 8ULL < input.row_count) {
                 DeviceColumn om;
                 if (rv.empty() || rf.empty()) {
-                    if (TryGatherEvalAndScatterMask(state, input, rv.empty() ? rf : rv, dids, surv, site, om)) return om;
+                    if (GatherEvalAndScatterMask(state, input, rv.empty() ? rf : rv, dids, surv, site, om)) return om;
                 } else {
                     DeviceColumn sfm;
                     if (GatherAndEvalSubset(state, input, rf, dids, surv, site, sfm)) {
@@ -411,7 +411,7 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
                             state, d2, s2, sfm.data.As<uint8_t>(), sfm.has_nulls ? sfm.valid_bits.As<uint64_t>() : nullptr,
                             "EvaluateConjunctionOnGpu:prewhere_stage2_select", "EvaluateConjunctionOnGpu:prewhere_stage2_map_ids");
                         if (s2 == 0ULL) return MakeConstantColumnOnGpu(Value::BOOLEAN(false), LogicalType::BOOLEAN, input.row_count, state.device_id);
-                        if (TryGatherEvalAndScatterMask(state, input, rv, d2, s2, site, om)) return om;
+                        if (GatherEvalAndScatterMask(state, input, rv, d2, s2, site, om)) return om;
                         DeviceColumn ffm;
                         if (TryScatterBoolMaskOnGpu(sfm, dids.As<uint32_t>(), surv, input.row_count, state.device_id, ffm)) {
                             state.RecordKernelLaunch(1ULL);
@@ -444,7 +444,7 @@ DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable
     return EvaluatePredListDirectOnGpu(state, input, flat, site);
 }
 
-bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+bool EvalConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                          const vector<unique_ptr<Expression>> &predicates, ExprLoweringSite site,
                                          const DeviceBuffer *d_init_row_ids_or_null, uint64_t init_row_count,
                                          DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out) {
@@ -483,7 +483,7 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
     if (input.row_count >= 262144ULL && ranked[0].tier == 0 && ranked.size() >= 2u && RestReadsExtraColOrVarchar(input, ranked)) {
         DeviceColumn fm = EvaluateExprOnGpu(state, input, *ranked[0].expr, site);
         DeviceBuffer cids; uint64_t csurv = 0ULL;
-        SelectMaskRowIds(state, input, fm, cids, csurv, "TryEvaluateConjunctionToRowIdsOnGpu:select_nonzero");
+        SelectMaskRowIds(state, input, fm, cids, csurv, "EvalConjunctionToRowIdsOnGpu:select_nonzero");
         if (csurv == 0ULL) return true;
         std::vector<const Expression *> rf, rv; SplitFixedAndVarchar(ranked, 1u, rf, rv);
         if (csurv * 8ULL < input.row_count && FilterSubsetInPlace(state, input, rf, site, cids, csurv)) {
@@ -495,9 +495,9 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
         if (rf.empty()) { EvalVarcharAfterMaskToIds(state, input, fm, cids, csurv, rv, site, d_surv_ids_out, surviving_out); return true; }
         DeviceColumn cm = EvalBinaryVmOp(state, TENZZA_EOP_AND, fm, EvaluatePredListDirectOnGpu(state, input, rf, site),
                                          LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
-        if (rv.empty()) { SelectMaskRowIds(state, input, cm, d_surv_ids_out, surviving_out, "TryEvaluateConjunctionToRowIdsOnGpu:select_nonzero"); return true; }
+        if (rv.empty()) { SelectMaskRowIds(state, input, cm, d_surv_ids_out, surviving_out, "EvalConjunctionToRowIdsOnGpu:select_nonzero"); return true; }
         DeviceBuffer chids; uint64_t chsurv = 0ULL;
-        SelectMaskRowIds(state, input, cm, chids, chsurv, "TryEvaluateConjunctionToRowIdsOnGpu:select_nonzero");
+        SelectMaskRowIds(state, input, cm, chids, chsurv, "EvalConjunctionToRowIdsOnGpu:select_nonzero");
         EvalVarcharAfterMaskToIds(state, input, cm, chids, chsurv, rv, site, d_surv_ids_out, surviving_out);
         return true;
     }
@@ -505,7 +505,7 @@ bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTa
     if (!cp.empty() && !ep.empty()) {
         DeviceColumn cm = EvaluatePredListDirectOnGpu(state, input, cp, site);
         DeviceBuffer chids; uint64_t chsurv = 0ULL;
-        SelectMaskRowIds(state, input, cm, chids, chsurv, "TryEvaluateConjunctionToRowIdsOnGpu:select_nonzero");
+        SelectMaskRowIds(state, input, cm, chids, chsurv, "EvalConjunctionToRowIdsOnGpu:select_nonzero");
         EvalVarcharAfterMaskToIds(state, input, cm, chids, chsurv, ep, site, d_surv_ids_out, surviving_out);
         return true;
     }

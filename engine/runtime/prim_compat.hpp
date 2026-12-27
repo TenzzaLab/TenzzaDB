@@ -167,6 +167,84 @@ inline hipError_t RadixSortPairsBits(void *d_temp, size_t &temp_bytes, const Key
 #endif
 }
 
+template <typename KeyT>
+inline hipError_t RadixSortKeysBitsDoubleBuffer(void *d_temp, size_t &temp_bytes,
+                                                KeyT *d_keys_0, KeyT *d_keys_1,
+                                                int &key_selector, size_t num_items,
+                                                bool descending, unsigned int begin_bit,
+                                                unsigned int end_bit, hipStream_t stream) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    rocprim::double_buffer<KeyT> d_keys(key_selector ? d_keys_1 : d_keys_0,
+                                        key_selector ? d_keys_0 : d_keys_1);
+    hipError_t rc = descending
+        ? rocprim::radix_sort_keys_desc(d_temp, temp_bytes, d_keys, num_items, begin_bit,
+                                        end_bit, stream)
+        : rocprim::radix_sort_keys(d_temp, temp_bytes, d_keys, num_items, begin_bit,
+                                   end_bit, stream);
+    if (d_temp != nullptr && rc == hipSuccess) {
+        key_selector = (d_keys.current() == d_keys_1) ? 1 : 0;
+    }
+    return rc;
+#else
+    cub::DoubleBuffer<KeyT> d_keys(key_selector ? d_keys_1 : d_keys_0,
+                                   key_selector ? d_keys_0 : d_keys_1);
+    hipError_t rc = descending
+        ? cub::DeviceRadixSort::SortKeysDescending(d_temp, temp_bytes, d_keys, num_items,
+                                                   static_cast<int>(begin_bit),
+                                                   static_cast<int>(end_bit), stream)
+        : cub::DeviceRadixSort::SortKeys(d_temp, temp_bytes, d_keys, num_items,
+                                         static_cast<int>(begin_bit),
+                                         static_cast<int>(end_bit), stream);
+    if (d_temp != nullptr && rc == hipSuccess) {
+        key_selector = (d_keys.Current() == d_keys_1) ? 1 : 0;
+    }
+    return rc;
+#endif
+}
+
+template <typename KeyT, typename ValueT>
+inline hipError_t RadixSortPairsBitsDoubleBuffer(void *d_temp, size_t &temp_bytes,
+                                                 KeyT *d_keys_0, KeyT *d_keys_1,
+                                                 ValueT *d_vals_0, ValueT *d_vals_1,
+                                                 int &key_selector, int &val_selector,
+                                                 size_t num_items, bool descending,
+                                                 unsigned int begin_bit, unsigned int end_bit,
+                                                 hipStream_t stream) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    rocprim::double_buffer<KeyT> d_keys(key_selector ? d_keys_1 : d_keys_0,
+                                        key_selector ? d_keys_0 : d_keys_1);
+    rocprim::double_buffer<ValueT> d_vals(val_selector ? d_vals_1 : d_vals_0,
+                                          val_selector ? d_vals_0 : d_vals_1);
+    hipError_t rc = descending
+        ? rocprim::radix_sort_pairs_desc(d_temp, temp_bytes, d_keys, d_vals, num_items,
+                                         begin_bit, end_bit, stream)
+        : rocprim::radix_sort_pairs(d_temp, temp_bytes, d_keys, d_vals, num_items,
+                                    begin_bit, end_bit, stream);
+    if (d_temp != nullptr && rc == hipSuccess) {
+        key_selector = (d_keys.current() == d_keys_1) ? 1 : 0;
+        val_selector = (d_vals.current() == d_vals_1) ? 1 : 0;
+    }
+    return rc;
+#else
+    cub::DoubleBuffer<KeyT> d_keys(key_selector ? d_keys_1 : d_keys_0,
+                                   key_selector ? d_keys_0 : d_keys_1);
+    cub::DoubleBuffer<ValueT> d_vals(val_selector ? d_vals_1 : d_vals_0,
+                                     val_selector ? d_vals_0 : d_vals_1);
+    hipError_t rc = descending
+        ? cub::DeviceRadixSort::SortPairsDescending(d_temp, temp_bytes, d_keys, d_vals,
+                                                    num_items, static_cast<int>(begin_bit),
+                                                    static_cast<int>(end_bit), stream)
+        : cub::DeviceRadixSort::SortPairs(d_temp, temp_bytes, d_keys, d_vals, num_items,
+                                          static_cast<int>(begin_bit),
+                                          static_cast<int>(end_bit), stream);
+    if (d_temp != nullptr && rc == hipSuccess) {
+        key_selector = (d_keys.Current() == d_keys_1) ? 1 : 0;
+        val_selector = (d_vals.Current() == d_vals_1) ? 1 : 0;
+    }
+    return rc;
+#endif
+}
+
 template <typename KeyT, typename ValueT>
 inline hipError_t RadixSortPairs(void *d_temp, size_t &temp_bytes, const KeyT *d_keys_in,
                                  KeyT *d_keys_out, const ValueT *d_vals_in, ValueT *d_vals_out,

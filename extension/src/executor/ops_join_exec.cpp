@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Thin cross-TU core join forwarder into `GpuJoinProbeOp`, post-filter non-inner join
-// completion, and bounded TOP_N-over-JOIN late materialization (Slice S-4E).
-// Strict -std=c++11; ZERO optimizer/ includes; ZERO TLS; ZERO SC-07/SC-08 hits.
+// completion, and bounded TOP_N-over-JOIN late materialization.
+// Strict -std=c++11; ZERO optimizer/ includes; ZERO TLS; ZERO SC-07/SC-08/SC-19b hits.
 
 #include "executor/ops_internal.hpp"
 #include "executor/operators/join_sink_probe.hpp"
@@ -361,10 +361,10 @@ DeviceBuffer MapCompactedJoinRowIdsOnGpu(ExecRuntimeState &state, const DeviceBu
     tmp.data = std::move(d_mapped); tmp.valid_bits = std::move(d_valid);
     return std::move(EvalColConstOpOnGpu(state, tmp, TENZZA_EOP_COALESCE, -1LL, TENZZA_DTYPE_I32, TENZZA_DTYPE_I32, LogicalType::INTEGER).data);
 }
-bool TryCaptureJoinLateMatOutput(JoinLateMatContext *ctx, const ExecNode &node, const DeviceTable &lhs_src, const DeviceTable &rhs_src,
-                                 const DeviceBuffer &lhs_ids_buf, const int32_t *lhs_ids_ptr,
-                                 const DeviceBuffer &rhs_ids_buf, const int32_t *rhs_ids_ptr,
-                                 uint64_t out_n, bool lhs_nullable, bool rhs_nullable, int32_t device_id, DeviceTable &out_key_tbl) {
+bool CaptureJoinLateMatOutput(JoinLateMatContext *ctx, const ExecNode &node, const DeviceTable &lhs_src, const DeviceTable &rhs_src,
+                              const DeviceBuffer &lhs_ids_buf, const int32_t *lhs_ids_ptr,
+                              const DeviceBuffer &rhs_ids_buf, const int32_t *rhs_ids_ptr,
+                              uint64_t out_n, bool lhs_nullable, bool rhs_nullable, int32_t device_id, DeviceTable &out_key_tbl) {
     if (!ctx || ctx->target_join_node != &node || ctx->captured || out_n == 0ULL ||
         out_n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) || lhs_ids_buf.Empty() || rhs_ids_buf.Empty() ||
         lhs_ids_buf.As<int32_t>() != lhs_ids_ptr || rhs_ids_buf.As<int32_t>() != rhs_ids_ptr) { return false; }
@@ -397,8 +397,8 @@ DeviceTable AssembleJoinOutputWithLateMat(ExecRuntimeState &state, const ExecNod
                                           const DeviceBuffer &rhs_ids_buf, const int32_t *rhs_ids_ptr,
                                           uint64_t out_n, bool lhs_nullable, bool rhs_nullable) {
     DeviceTable late_out;
-    if (TryCaptureJoinLateMatOutput(late_mat_opt, node, lhs_src, rhs_src, lhs_ids_buf, lhs_ids_ptr,
-                                    rhs_ids_buf, rhs_ids_ptr, out_n, lhs_nullable, rhs_nullable, state.device_id, late_out)) { return late_out; }
+    if (CaptureJoinLateMatOutput(late_mat_opt, node, lhs_src, rhs_src, lhs_ids_buf, lhs_ids_ptr,
+                                 rhs_ids_buf, rhs_ids_ptr, out_n, lhs_nullable, rhs_nullable, state.device_id, late_out)) { return late_out; }
     DeviceTable out; out.row_count = out_n; out.device_id = state.device_id; out.bindings = node.output_bindings;
     AppendProjectedGatheredCols(lhs_src, node.left_projection_map, lhs_ids_ptr, out_n, lhs_nullable, state.device_id, out);
     AppendProjectedGatheredCols(rhs_src, node.right_projection_map, rhs_ids_ptr, out_n, rhs_nullable, state.device_id, out);
@@ -533,9 +533,10 @@ DeviceTable FinishPostFilterNonInnerJoinOnGpu(ExecRuntimeState &state, const Exe
                                          !dmr.Empty() ? dmr : d_fr, eri, final_n, emit_unm_r, emit_unm_l);
 }
 } // namespace join_sink_detail
+
 void RecordExecutedJoinVariant(ExecRuntimeState &state, int32_t executed_variant) {
     const TenzzaJoinVariant variant = static_cast<TenzzaJoinVariant>(executed_variant); const char *id = JoinVariantToRegistryId(variant);
-    if (!*id) throw InternalException("Native join returned an unknown physical variant");
+    if (!*id) throw InternalException("[OWNER:EXECUTOR_EXEC] Native join returned an unknown physical variant");
     state.RecordVariant(id, JoinVariantToFamily(variant));
 }
 DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs_table, const DeviceTable &rhs_table,
@@ -544,7 +545,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node, c
     JoinExecOptions opts; opts.late_override = late_override; opts.sip_bloom = sip_bloom; opts.sip_bloom_on_lhs = sip_bloom_on_lhs;
     return GpuJoinProbeOp::ExecuteJoinOnTables(state, node, lhs_table, rhs_table, opts);
 }
-bool TryExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table) {
+bool ExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table) {
     CheckQueryCancelled(state.exec_ctx.client);
     if (topn_node.kind != ExecNodeKind::TOP_N || !state.forced_variant.empty() ||
         !topn_node.has_limit || topn_node.limit_val <= 0LL || topn_node.orders.empty() ||

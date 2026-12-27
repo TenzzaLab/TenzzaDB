@@ -131,6 +131,14 @@ All GPU compute compiles into a single self-contained native library (`libtenzza
 | **E4** | `microtile` | 64K-row `< 4 MiB` L2-resident micro-tile engine (`INT128`/`DECIMAL(38,s)`, 64 virtual regs, multi-stage `VARCHAR`, 2-pass Unicode case, GPU `JSON`, IANA TZDB `TIMESTAMPTZ`). |
 | **E5** | `jit_codegen` | Pure-C++ `libnvrtc`/`libhiprtc` async Whole-Stage JIT (0 ms E3/E4 cold fallback, literal-free structural signature, strictly disabled under `Tier1Base`). |
 
+**Expression semantics under optimization**
+
+- For fixed-width `TRY`, the CUDA and ROCm microtile evaluator can return a validity mask for a completed pass. A conversion failure produces a null result even when a surrounding `COALESCE` would consume an ordinary input null. Errors outside `TRY` still propagate. Operators without row-level error reporting can use bounded retries followed by counted DuckDB evaluation.
+- LIST admission, common subexpression elimination and execution use the same producer and consumer checks. For `regexp_extract_all`, `array_length` includes unmatched groups, `list_count` skips nulls and `any_value` returns the first participating capture. An empty capture counts as a value. Substring lowering preserves DuckDB's distinct ASCII and Unicode rules for clipping a slice.
+- Window `AVG` keeps the scale of decimal inputs through final division. If hash execution declines a partitioned window, the executor checks sort and frame storage against available memory before retrying on smaller partitions.
+- For wide `COUNT(DISTINCT expression)`, measured key bytes determine when to split a partition. A hash selects candidate rows. Exact key equality determines the result. The executor remaps selected rows through any preceding filter.
+- Inspect `host_scalar_rows` in the status message when checking residency. Masked DuckDB evaluation includes connection-local random generators when volatile evaluation is permitted. A native fragment can contain host scalar work.
+
 ### 5. Observability & White-Box `EXPLAIN`: `tenzza_status()`, `tenzza_storage_stats()`, `tenzza_last_profile_json()`
 
 All telemetry functions are strictly **read-only / non-mutating**:

@@ -26,7 +26,7 @@ constexpr uint8_t kHybridErrUnsup = 1u;
 constexpr uint8_t kHybridErrOvf = 2u;
 constexpr uint8_t kHybridErrFsstLong = 4u;
 constexpr uint32_t kFsstFastStackBytes = 512u;
-constexpr uint32_t kRegexMultiReqLitMax = 16u;
+constexpr uint32_t kRegexMultiReqLitMax = 64u;
 
 struct RegexMultiReqLit {
     RegexReqLit lits[kRegexMultiReqLitMax]{};
@@ -800,6 +800,7 @@ __device__ __forceinline__ bool ReadHybridLdEntryDev(const ExtStrInputDev &src,
     return ReadHybridLdEntryWithSegDev(src, seg, d_local_weights, code, ptr_out, len_out);
 }
 
+#ifndef TENZZA_HYBRID_SEG_SYMNFA_ONLY
 template <typename T>
 __global__ void HybridFillNullSlicesKernel(const HybridSegSlice *__restrict__ d_null,
                                            uint32_t num_null, T *__restrict__ dst) {
@@ -1898,5 +1899,6 @@ __global__ void HybridUncompBoolKernel(ExtStrInputDev src,
     if (l_null != 0u) atomicOr(&d_flags[0], 1u);
     if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
 }
+#endif // TENZZA_HYBRID_SEG_SYMNFA_ONLY
 
 } // namespace tenzza::string::ext

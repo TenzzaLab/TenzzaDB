@@ -33,9 +33,15 @@ inline constexpr uint64_t kRadix257Mask57 = (1ULL << 57u) - 1ULL;
 inline constexpr uint64_t kValMask62 = (1ULL << 62u) - 1ULL;
 inline constexpr uint64_t kValidTag62 = (1ULL << 62u);
 inline constexpr uint64_t kFlexNullSentinel = (1ULL << 63u);
-inline constexpr uint64_t kTopKMaxTargetK = 65536ULL;
 inline constexpr uint64_t kTopKMinRows = 65536ULL;
 inline constexpr uint64_t kTopKMaxCompactCap = 1048576ULL;
+inline constexpr uint64_t kTopKMaxTargetK = kTopKMaxCompactCap / 2ULL;
+
+inline bool FitsTopKWindow(uint64_t rows, uint64_t offset, uint64_t limit) {
+    const uint64_t capacity = std::min<uint64_t>(kTopKMaxTargetK, rows / 2ULL);
+    return rows > kTopKMinRows && limit > 0ULL && offset < capacity && limit <= capacity - offset;
+}
+
 inline constexpr int kTopKHistBits = 16;
 inline constexpr uint32_t kTopKHistBins = 1u << kTopKHistBits;
 

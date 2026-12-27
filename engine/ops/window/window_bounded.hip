@@ -601,12 +601,14 @@ extern "C" int32_t tenzza_window_qualify_topk(
         if (src != TENZZA_SORT_ERR_UNSUPPORTED) return MapSortV2StatusToRa(src);
     }
 
+    WindowOrder order;
     // 4b. Single-pass hash ARG_MIN/ARG_MAX fast path for partitioned QUALIFY ROW_NUMBER() = 1.
     if (spec->num_partition_keys > 0u && fn == TENZZA_WIN_ROW_NUMBER && max_rank_incl == 1ULL) {
+        if (n >= 4096ULL) order.hash_fallback_budget = ComputeWinEffectiveFreeVram(device_id);
         bool used_hash_top1 = false;
         const int32_t hrc = TryQualifyPartitionedTop1Hash(
             spec, h_key_cols, n, max_rank_incl, d_out_row_ids, h_out_count,
-            out_rank_col_or_null, rank_cap, device_id, used_hash_top1);
+            out_rank_col_or_null, rank_cap, device_id, used_hash_top1, order.hash_fallback_budget);
         if (used_hash_top1 || hrc != TENZZA_WIN_OK) return hrc;
     }
 
@@ -633,7 +635,6 @@ extern "C" int32_t tenzza_window_qualify_topk(
         !AddRegion(need_dev, temp_alloc, 1u)) {
         return TENZZA_WIN_ERR_DEVICE_ALLOC;
     }
-    WindowOrder order;
     const int32_t order_rc = order.Build(input_table, spec, h_key_cols, device_id, need_peer,
                                          false, need_dev);
     if (order_rc != TENZZA_WIN_OK) return order_rc;

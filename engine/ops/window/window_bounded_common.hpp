@@ -54,6 +54,7 @@ struct WinDeviceCol {
     const uint64_t *valid_bits;
     const uint8_t *valid_u8;
     uint64_t byte_count;
+    uint64_t avg_scale_bits; // decimal AVG divisor multiplier, zero for unscaled inputs
     int32_t dtype;
     uint8_t fixed_width; // 0 = native flat dtype width, else 1/2/4/8 for GpuFixedCol
     uint8_t valid_is_u8; // 1 iff valid_u8 is active instead of valid_bits
@@ -94,6 +95,9 @@ using ScopedDeviceRaw = tenzza::runtime::StreamScopedDeviceBuf;
 // A single permutation, valid only for one call on one input. Adjacent starts
 // delimit half-open runs. The last start is the terminal row count.
 struct WindowOrder {
+    // A hash candidate can decline after observing the partition cardinality.
+    // Its fallback must fit in the same remaining budget, including frame scratch.
+    uint64_t hash_fallback_budget = std::numeric_limits<uint64_t>::max();
     ScopedDeviceRaw presorted;
     tenzza::runtime::arena_pool::ExecSlotLease lease;
     uint32_t *rows = nullptr;
