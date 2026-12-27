@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,7 @@ struct AqeJoinProbeChunkDecision { bool should_chunk = false; uint64_t chunk_row
 
 // Strictly measured runtime signals for Star-Join ZeroMat gating (zero static estimates).
 struct AqeStarZeroMatObservation {
-    uint64_t probe_rows = 0ULL, total_build_rows = 0ULL, measured_group_bound = 0ULL, live_headroom_bytes = 0ULL;
+    uint64_t probe_rows = 0ULL, total_build_rows = 0ULL, measured_group_bound = 0ULL, live_headroom_bytes = std::numeric_limits<uint64_t>::max();
     uint32_t num_dimension_joins = 0u, num_group_keys = 0u, num_aggs = 1u, agg_slot_bytes = 32u;
     bool has_varchar_group_key = false, all_keys_from_builds = false, domain_cap_known = false;
 };

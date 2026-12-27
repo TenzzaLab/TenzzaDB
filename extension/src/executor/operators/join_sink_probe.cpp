@@ -253,12 +253,16 @@ JoinStrategy VariantHintToJoinStrategy(int32_t vh, JoinStrategy fallback) {
     default: return fallback;
     }
 }
-JoinDispatchKind ResolveJoinDispatch(ExecRuntimeState &state, const ExecNode &node) {
+JoinDispatchKind ResolveJoinDispatch(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan &phys_plan) {
     if (node.kind == ExecNodeKind::ASOF_JOIN) return JoinDispatchKind::AsofJoin;
     if (node.kind == ExecNodeKind::DELIM_JOIN) return JoinDispatchKind::DelimJoin;
-    const JoinDispatchKind stamped = node.phys_plan.join_dispatch;
-    if (stamped != JoinDispatchKind::StandardHashJoin) return stamped;
-    if (IsRowIdPointLookupCandidate(state, node)) return JoinDispatchKind::RowIdPointLookup;
+    const JoinDispatchKind stamped = phys_plan.join_dispatch;
+    if ((stamped == JoinDispatchKind::StandardHashJoin || stamped == JoinDispatchKind::SipHash ||
+         stamped == JoinDispatchKind::PartitionedHash || stamped == JoinDispatchKind::ZeroMatStar ||
+         stamped == JoinDispatchKind::ResidualRewrite || stamped == JoinDispatchKind::SemiAntiExtremal) &&
+        IsRowIdPointLookupCandidate(state, node)) {
+        return JoinDispatchKind::RowIdPointLookup;
+    }
     return stamped;
 }
 } // namespace
@@ -297,8 +301,10 @@ void GpuHashBuildSink::EvaluateBreakerAqeAndFeedback(const DeviceTable &build_ta
     JoinSinkProbeOperator op(state_, join_node_, &phys_plan_);
     decision_ = op.SelectNextMode(build_table, observed_probe_rows_, probe_row_bytes_, both_sides_materialized_,
                                   aqe_driver_opt_, stats_sink_opt_, replan_hook_ ? &replan_hook_ : nullptr);
-    if (!both_sides_materialized_ && decision_.use_sip_bloom && !sip_bloom_.active && decision_.actual_build_rows > 0ULL) {
-        (void)BuildEquiSipBloomOnTable(state_, join_node_, build_table, -1, sip_bloom_, static_cast<int32_t>(device_id_));
+    if (!both_sides_materialized_ && decision_.use_sip_bloom && !sip_bloom_.active && decision_.actual_build_rows > 0ULL &&
+        BuildEquiSipBloomOnTable(state_, join_node_, build_table, -1, sip_bloom_, static_cast<int32_t>(device_id_)) &&
+        decision_.aqe_sip_activated) {
+        EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "runtime_sip_activate", "HashJoinMaterialized", "HashJoinSipPushdown", decision_.actual_build_rows, "build_side_measured_sink_sip_bloom");
     }
 }
 DeviceTable GpuHashBuildSink::FinalizeBuildTable(DeviceId device_id, TenzzaStream stream, PipelineBufferRegistry *registry_opt,
@@ -470,16 +476,10 @@ JoinAqeBreakerDecision JoinSinkProbeOperator::SelectNextMode(const DeviceTable &
         decision_.selected_variant_hint = auth ? cand_vh : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
         decision_.effective_strategy = auth ? cand_strat : JoinStrategy::HashJoinMaterialized;
     }
-    if (decision_.effective_strategy == JoinStrategy::HashJoinPartitioned && phys_plan_.join_strategy != JoinStrategy::HashJoinPartitioned && !aqe_out.join_strategy_changed) {
-        EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "join_strategy_switch", "HashJoinMaterialized", "HashJoinPartitioned", actual_rows, "measured_build_exceeds_l2_partition_switch");
-    }
     if (!is_tier1 && state_.forced_variant.empty() && (!phys_plan_.cost_selected || policy.allow_runtime_sip) &&
         ShouldEnableRuntimeSipBloom(hw, actual_rows, measured_probe_rows) && !(aqe_out.toggle_runtime_sip && !aqe_out.target_use_sip_bloom)) {
         decision_.use_sip_bloom = true;
-        if (!phys_plan_.use_sip_bloom) {
-            decision_.aqe_sip_activated = true;
-            EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "runtime_sip_activate", "HashJoinMaterialized", "HashJoinSipPushdown", actual_rows, "build_side_measured_sip_bloom_enable");
-        }
+        if (!phys_plan_.use_sip_bloom) decision_.aqe_sip_activated = true;
     }
     if (!is_tier1 && (!phys_plan_.cost_selected || IsJoinStrategyAuthorizedByPolicy(policy, JoinStrategy::HashJoinZeroMatStar)) &&
         ShouldUsePartitionedZeroMatJoin(hw, actual_rows, build_bpr, measured_probe_rows)) {
@@ -491,12 +491,12 @@ JoinAqeBreakerDecision JoinSinkProbeOperator::SelectNextMode(const DeviceTable &
 }
 
 DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table, const DeviceTable &rhs_table, const JoinExecOptions &opts) {
-    CheckQueryCancelled(state_.exec_ctx.client); ScopedJoinActivePlanGuard plan_guard(state_, &node_.phys_plan);
+    CheckQueryCancelled(state_.exec_ctx.client); ScopedJoinActivePlanGuard plan_guard(state_, &phys_plan_);
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasHashJoin()) throw NotImplementedException("Native GPU hash_join_v2 symbols unavailable in libtenzza_engine.so");
     TenzzaJoinKind join_kind = TENZZA_JOIN_INNER; bool flipped_sides = false;
     if (!TryMapDuckDbJoinType(node_.join_type, join_kind, flipped_sides)) throw NotImplementedException("Unsupported SQL JoinType in GPU executor");
-    const bool is_tier1 = IsJoinTier1Base(state_, &node_.phys_plan); int32_t forced_join_hint = TENZZA_JOIN_VARIANT_AUTO;
+    const bool is_tier1 = IsJoinTier1Base(state_, &phys_plan_); int32_t forced_join_hint = TENZZA_JOIN_VARIANT_AUTO;
     const bool has_forced_join = TryParseForcedJoinVariant(state_.forced_variant, forced_join_hint);
     if (is_tier1 && IsTier2OnlyJoinForcedVariantId(state_.forced_variant)) {
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state_.forced_variant);
@@ -506,8 +506,8 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         if (ExecuteJoinAlgebraicRewriteWithDepth(state_, node_, lhs_table, rhs_table, opts.late_override, opts.rewrite_depth,
                                                  opts.late_mat_opt, rewrite_out)) { return rewrite_out; }
     }
-    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state_.device_id); const AqeFallbackPolicy &policy = node_.phys_plan.aqe_fallback;
-    const bool side_swap_allowed = (join_kind == TENZZA_JOIN_INNER) && (!node_.phys_plan.cost_selected || policy.allow_side_swap) &&
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state_.device_id); const AqeFallbackPolicy &policy = phys_plan_.aqe_fallback;
+    const bool side_swap_allowed = (join_kind == TENZZA_JOIN_INNER) && (!phys_plan_.cost_selected || policy.allow_side_swap) &&
         (opts.breaker_decision_opt == nullptr || opts.breaker_decision_opt->swap_sides_authorized);
     const TenzzaJoinBloomFilterHandle *sip_bloom = opts.sip_bloom; bool inner_swapped = false;
     if (side_swap_allowed && !flipped_sides && !lhs_table.has_filter_bitmask) {
@@ -519,8 +519,8 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
                                           static_cast<uint32_t>(node_.join_conditions.size())) &&
             (!has_forced_join || IsCoreJoinVariant(forced_join_hint))) {
             inner_swapped = true;
-            if (!node_.phys_plan.swap_join_sides) {
-                EmitJoinAqeTrigger(state_.profiler, node_.phys_plan.pipeline_stage_id, "join_side_swap",
+            if (!phys_plan_.swap_join_sides) {
+                EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "join_side_swap",
                                    "HashJoinMaterialized", "HashJoinMaterialized", EffectiveObservedRows(lhs_table),
                                    "measured_inner_build_probe_swap");
             }
@@ -570,7 +570,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
             if ((has_inline_residual ? pred_probe : probe_src).columns[c].dtype == TENZZA_DTYPE_VARCHAR) any_pv = true;
         const AqeJoinProbeChunkDecision cdec = SelectAqeJoinProbeChunkRows(
             probe_src.row_count, base_probe_cols, key_count, any_pv,
-            QueryLiveArbitratorHeadroomBytes(state_.device_id), node_.phys_plan.pipeline_stage_id, state_.profiler);
+            QueryLiveArbitratorHeadroomBytes(state_.device_id), phys_plan_.pipeline_stage_id, state_.profiler);
         if (cdec.should_chunk && cdec.chunk_rows > 0ULL) {
             pred_probe = DeviceTable(); pred_build = DeviceTable(); JoinExecOptions copts = opts; copts.sip_bloom = nullptr;
             std::vector<DeviceTable> parts;
@@ -644,27 +644,33 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     } else {
         const bool mark_needs_spec = (exec_join_kind == TENZZA_JOIN_MARK) && (!ordinary_equality || has_inline_residual);
         use_spec = !wide_keys && (needs_wide_registers || num_equi == 0u || num_non_equi > 0u || mark_needs_spec);
+        const bool breaker_hint_valid = (opts.breaker_decision_opt != nullptr) && opts.breaker_decision_opt->aqe_replan_applied &&
+            (opts.breaker_decision_opt->actual_build_rows == obs_build_rows) &&
+            exec_join_kind != TENZZA_JOIN_SEMI && exec_join_kind != TENZZA_JOIN_ANTI && exec_join_kind != TENZZA_JOIN_MARK;
         if (is_tier1) {
             if (!use_spec) {
                 const uint64_t min_j3 = std::max<uint64_t>(obs_build_rows / 4ULL, 65536ULL);
-                const bool want_j3 = ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, num_equi) &&
-                    obs_probe_rows >= min_j3 && (!node_.phys_plan.cost_selected ||
-                     IsJoinStrategyAuthorizedByPolicy(policy, JoinStrategy::HashJoinPartitioned));
+                const bool aqe_j3 = breaker_hint_valid && (opts.breaker_decision_opt->selected_variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED);
+                const bool want_j3 = (aqe_j3 || (ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, num_equi) && obs_probe_rows >= min_j3)) &&
+                    (!phys_plan_.cost_selected || IsJoinStrategyAuthorizedByPolicy(policy, JoinStrategy::HashJoinPartitioned));
                 variant_hint = want_j3 ? TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
             } else { variant_hint = (num_equi == 0u) ? TENZZA_JOIN_VARIANT_J5_RANGE_NLJ : TENZZA_JOIN_VARIANT_J6_SKEW_COOP; }
         } else if (!use_spec && num_equi > 0u && !wide_keys) {
             int32_t cand_vh = SelectJoinVariantAtRuntimeBreaker(
                 hw, obs_build_rows, obs_build_bytes, obs_probe_rows, obs_probe_bytes, num_equi, has_breaker_child, exec_join_kind);
-            if (opts.breaker_decision_opt != nullptr && opts.breaker_decision_opt->aqe_replan_applied &&
-                opts.breaker_decision_opt->selected_variant_hint != TENZZA_JOIN_VARIANT_AUTO &&
-                exec_join_kind != TENZZA_JOIN_SEMI && exec_join_kind != TENZZA_JOIN_ANTI && exec_join_kind != TENZZA_JOIN_MARK) {
+            if (breaker_hint_valid && opts.breaker_decision_opt->selected_variant_hint != TENZZA_JOIN_VARIANT_AUTO) {
                 cand_vh = opts.breaker_decision_opt->selected_variant_hint;
             }
-            if (node_.phys_plan.cost_selected) {
-                const JoinStrategy cs = VariantHintToJoinStrategy(cand_vh, node_.phys_plan.join_strategy);
+            if (phys_plan_.cost_selected) {
+                const JoinStrategy cs = VariantHintToJoinStrategy(cand_vh, phys_plan_.join_strategy);
                 if (!IsJoinStrategyAuthorizedByPolicy(policy, cs)) cand_vh = TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
             }
             variant_hint = cand_vh;
+        }
+        if (!use_spec && variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED && phys_plan_.join_strategy != JoinStrategy::HashJoinPartitioned &&
+            !(breaker_hint_valid && opts.breaker_decision_opt->effective_strategy == JoinStrategy::HashJoinPartitioned)) {
+            EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "join_strategy_switch",
+                               "HashJoinMaterialized", "HashJoinPartitioned", obs_build_rows, "measured_build_exceeds_l2_partition_switch");
         }
     }
     bool lowered_shared_dict_u32 = false;
@@ -699,7 +705,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     if (sip_bloom && (sip_bloom->device_id != state_.device_id ||
          sip_bloom->build_row_count != build_src.row_count || sip_bloom->bloom_fp_pct > 50u ||
          (opts.sip_bloom_on_lhs != swapped) || num_equi == 0u || wide_keys)) { sip_bloom = nullptr; }
-    ScopedSipBloomFilter bloom; const bool sip_policy_ok = !is_tier1 && (!node_.phys_plan.cost_selected || policy.allow_runtime_sip);
+    ScopedSipBloomFilter bloom; const bool sip_policy_ok = !is_tier1 && (!phys_plan_.cost_selected || policy.allow_runtime_sip);
     const bool want_spec_bloom = !is_tier1 && use_spec && num_equi > 0u && !wide_keys &&
         (variant_hint == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM || (variant_hint == TENZZA_JOIN_VARIANT_AUTO &&
           (exec_join_kind == TENZZA_JOIN_SEMI || exec_join_kind == TENZZA_JOIN_ANTI || exec_join_kind == TENZZA_JOIN_MARK)));
@@ -721,6 +727,10 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         active_bloom = sip_bloom;
     } else if (bloom.active && (variant_hint == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM || bloom.handle.bloom_fp_pct <= 50u)) {
         active_bloom = &bloom.handle;
+        if (want_opt_sip_bloom && !phys_plan_.use_sip_bloom) {
+            EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "runtime_sip_activate",
+                               "HashJoinMaterialized", "HashJoinSipPushdown", obs_build_rows, "build_side_measured_sip_bloom_enable");
+        }
     }
     const bool is_mark = (exec_join_kind == TENZZA_JOIN_MARK);
     const bool is_semi_anti = (exec_join_kind == TENZZA_JOIN_SEMI || exec_join_kind == TENZZA_JOIN_ANTI);
@@ -785,8 +795,8 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     };
     const bool use_j7_range = !is_tier1 && api.HasJoinRangeSortMerge() && !wide_keys && !is_mark && !use_bitmask_out &&
         !has_inline_residual && !probe_src.has_filter_bitmask && all_non_equi_range &&
-        (node_.phys_plan.join_dispatch == JoinDispatchKind::RangeSortMerge ||
-         variant_hint == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE || (!has_forced_join && num_equi == 0u));
+        (variant_hint == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE ||
+         (!has_forced_join && (phys_plan_.join_dispatch == JoinDispatchKind::RangeSortMerge || num_equi == 0u)));
     bool j7_ran = false;
     if (use_j7_range) {
         if (has_transient_dict_key) flatten_transient_dict_keys();
@@ -933,7 +943,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteMaterializedJoin(const JoinExecOptions
         EnsureHostTableUploadedToGpu(state_, lhs); EnsureHostTableUploadedToGpu(state_, rhs);
     }
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state_.device_id);
-    const bool allow_swap = (node_.join_type == JoinType::INNER) && (!node_.phys_plan.cost_selected || node_.phys_plan.aqe_fallback.allow_side_swap);
+    const bool allow_swap = (node_.join_type == JoinType::INNER) && (!phys_plan_.cost_selected || phys_plan_.aqe_fallback.allow_side_swap);
     size_t probe_side = 0u;
     if (node_.join_type == JoinType::RIGHT_SEMI || node_.join_type == JoinType::RIGHT_ANTI) {
         probe_side = 1u;
@@ -941,7 +951,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteMaterializedJoin(const JoinExecOptions
                                                            static_cast<uint32_t>(node_.join_conditions.size()))) { probe_side = 1u; }
     const size_t build_side = 1u - probe_side;
     DeviceTable &probe_cand = (probe_side == 0u) ? lhs : rhs; DeviceTable &build_cand = (build_side == 0u) ? lhs : rhs;
-    GpuHashBuildSink build_sink(state_, node_, node_.phys_plan, static_cast<DeviceId>(state_.device_id),
+    GpuHashBuildSink build_sink(state_, node_, phys_plan_, static_cast<DeviceId>(state_.device_id),
                                 state_.active_stream, base_opts.aqe_driver_opt, base_opts.stats_sink_opt, 0ULL);
     build_sink.SetProbeContext(EffectiveObservedRows(probe_cand), EstimateObservedRowBytes(probe_cand), true);
     build_sink.ConsumeTable(static_cast<DeviceId>(state_.device_id), state_.active_stream, base_opts.stream_slot, std::move(build_cand));
@@ -977,7 +987,8 @@ DeviceTable JoinSinkProbeOperator::ExecuteMaterializedJoin(const JoinExecOptions
 DeviceTable JoinSinkProbeOperator::Execute(const JoinExecOptions *opts_opt) {
     ScopedJoinActivePlanGuard plan_guard(state_, &phys_plan_);
     const JoinExecOptions base_opts = (opts_opt != nullptr) ? *opts_opt : JoinExecOptions();
-    switch (ResolveJoinDispatch(state_, node_)) {
+    DeviceTable sq_out;
+    switch (ResolveJoinDispatch(state_, node_, phys_plan_)) {
     case JoinDispatchKind::AsofJoin:
         if (node_.kind != ExecNodeKind::ASOF_JOIN) throw InternalException("[OWNER:OPTIMIZER_ROUTE] AsofJoin dispatch requires ASOF_JOIN node");
         { ScopedJoinActivePlanGuard rp(state_, nullptr); return ExecuteAsofJoinNode(state_, node_); }
@@ -990,31 +1001,32 @@ DeviceTable JoinSinkProbeOperator::Execute(const JoinExecOptions *opts_opt) {
         if (phys_plan_.join_dispatch == JoinDispatchKind::RowIdPointLookup) throw InternalException("[OWNER:PLANNER_LOWER] RowIdPointLookup static preconditions failed");
         return ExecuteMaterializedJoin(base_opts, true);
     }
-    case JoinDispatchKind::SipHash: {
-        if (node_.has_scalar_subquery_rhs) { DeviceTable sq_out; if (ExecuteScalarSubqueryJoinRhs(state_, node_, sq_out)) return sq_out; }
+    case JoinDispatchKind::SipHash:
+        if (node_.has_scalar_subquery_rhs && ExecuteScalarSubqueryJoinRhs(state_, node_, sq_out)) return sq_out;
         if (!IsJoinTier1Base(state_, &phys_plan_) && state_.forced_variant.empty() && CanExecuteSipHashJoin(state_, node_)) {
             DeviceTable sip_out; if (ExecuteSipHashJoinWithOpts(state_, node_, &base_opts, sip_out)) return sip_out;
         }
         return ExecuteMaterializedJoin(base_opts, false);
-    }
     case JoinDispatchKind::DisjunctiveEqui:
     case JoinDispatchKind::RangeSortMerge:
+        if (node_.has_scalar_subquery_rhs && ExecuteScalarSubqueryJoinRhs(state_, node_, sq_out)) return sq_out;
         return ExecuteMaterializedJoin(base_opts, false);
     case JoinDispatchKind::SemiAntiExtremal:
     case JoinDispatchKind::ResidualRewrite:
+        if (node_.has_scalar_subquery_rhs && ExecuteScalarSubqueryJoinRhs(state_, node_, sq_out)) return sq_out;
         return ExecuteMaterializedJoin(base_opts, true);
     case JoinDispatchKind::ZeroMatStar:
     case JoinDispatchKind::PartitionedHash:
     case JoinDispatchKind::StandardHashJoin:
         if (node_.original_type == LogicalOperatorType::LOGICAL_POSITIONAL_JOIN) { ScopedJoinActivePlanGuard rp(state_, nullptr); return ExecutePositionalJoinNode(state_, node_); }
-        if (node_.has_scalar_subquery_rhs) { DeviceTable sq_out; if (ExecuteScalarSubqueryJoinRhs(state_, node_, sq_out)) return sq_out; }
+        if (node_.has_scalar_subquery_rhs && ExecuteScalarSubqueryJoinRhs(state_, node_, sq_out)) return sq_out;
         return ExecuteMaterializedJoin(base_opts, true);
     }
     throw InternalException("[OWNER:OPTIMIZER_ROUTE] Unhandled JoinDispatchKind in JoinSinkProbeOperator");
 }
 
 DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_opt) {
-    ScopedJoinActivePlanGuard plan_guard(state_, &node_.phys_plan);
+    ScopedJoinActivePlanGuard plan_guard(state_, &phys_plan_);
     const JoinExecOptions base_opts = (opts_opt != nullptr) ? *opts_opt : JoinExecOptions();
     {
         DeviceTable flat_out;
@@ -1083,7 +1095,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
         }
     }
     ScopedSipBloomFilter delim_bloom; const TenzzaJoinBloomFilterHandle *pass_bloom = nullptr;
-    const bool is_tier1 = IsJoinTier1Base(state_, &node_.phys_plan);
+    const bool is_tier1 = IsJoinTier1Base(state_, &phys_plan_);
     const bool consumer_is_build = (!node_.delim_flipped && (node_.join_type == JoinType::INNER || node_.join_type == JoinType::SEMI ||
           node_.join_type == JoinType::ANTI || node_.join_type == JoinType::LEFT || node_.join_type == JoinType::RIGHT)) || (node_.delim_flipped &&
          (node_.join_type == JoinType::RIGHT_SEMI || node_.join_type == JoinType::RIGHT_ANTI));
@@ -1092,7 +1104,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteDelimJoin(const JoinExecOptions *opts_
         BuildEquiSipBloomOnTable(state_, node_, consumer_table, static_cast<int>(consumer_idx),
                                  delim_bloom, state_.device_id) && delim_bloom.handle.bloom_fp_pct <= 50u) {
         pass_bloom = &delim_bloom.handle;
-        EmitJoinAqeTrigger(state_.profiler, node_.phys_plan.pipeline_stage_id, "runtime_sip_activate",
+        EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "runtime_sip_activate",
                            "DelimJoin", "HashJoinSipPushdown", consumer_table.row_count,
                            "build_side_measured_delim_sip_bloom");
     }

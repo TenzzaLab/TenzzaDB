@@ -153,9 +153,9 @@ void ResolveBuildFirstSipSides(const ExecNode &node, bool has_tz0, const SipProb
         swap_to_p1 = true;
     } else if (has_tz0 && has_tz1) {
         const uint64_t r0 = tz0.tz->total_rows(), r1 = tz1.tz->total_rows();
-        swap_to_p1 = (r1 > r0) || (r1 == r0 && (red0 > red1 || (red0 == red1 && node.phys_plan.swap_join_sides)));
+        swap_to_p1 = (r1 > r0) || (r1 == r0 && (node.phys_plan.cost_selected ? node.phys_plan.swap_join_sides : (red0 > red1)));
     } else if (!has_tz0 && !has_tz1) {
-        swap_to_p1 = (red0 > red1) || (red0 == red1 && node.phys_plan.swap_join_sides);
+        swap_to_p1 = node.phys_plan.cost_selected ? node.phys_plan.swap_join_sides : (red0 > red1);
     }
     if (swap_to_p1) { probe_side_out = 1u; build_side_out = 0u; }
 }
@@ -576,12 +576,8 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
         }
     }
     const uint64_t obs_build_rows = EffectiveObservedRows(build_table), obs_probe_rows = EffectiveObservedRows(probe_table);
-    const bool drop_bloom_for_runtime_swap = (node.join_type == JoinType::INNER) && !live_sip_applied && (obs_build_rows > obs_probe_rows);
-    if (drop_bloom_for_runtime_swap) {
-        EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "join_side_swap",
-                           "HashJoinSipPushdown", "HashJoinMaterialized", obs_build_rows,
-                           "measured_build_exceeds_probe_swap_sides");
-    }
+    const bool allow_sip_side_swap = !node.phys_plan.cost_selected || node.phys_plan.aqe_fallback.allow_side_swap;
+    const bool drop_bloom_for_runtime_swap = (node.join_type == JoinType::INNER) && allow_sip_side_swap && !live_sip_applied && (obs_build_rows > obs_probe_rows);
     const bool small_branch_direct = ShouldBypassHeavyJoinSetupForSmallBranch(
         hw, obs_build_rows, obs_probe_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool large_build_l2_miss = ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size()));

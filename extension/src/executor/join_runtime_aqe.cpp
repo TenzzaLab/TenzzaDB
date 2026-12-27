@@ -39,6 +39,7 @@ static const uint64_t kDefaultL2CacheBytes = (4ULL << 20), kDefaultVramBytes = (
 static const uint64_t kJ1MaxBuildRowsAqe = 4096ULL, kJ1OpenAddrMaxRowsAqe = 1024ULL, kJ1SmemChainedSlotsAqe = 2048ULL;
 static const uint64_t kJoinHashSlotBytes = 16ULL, kJ1SmemFixedOverheadBytes = (256ULL + 17ULL) * 4ULL + 256ULL * 8ULL + 80ULL, kJ3MinProbeFloorRows = 65536ULL;
 uint64_t NextPow2U64(uint64_t v) { uint64_t p = 1ULL; while (p < v && p < (1ULL << 62)) p <<= 1u; return p; }
+uint64_t SaturatingAddU64(uint64_t a, uint64_t b) { const uint64_t m = std::numeric_limits<uint64_t>::max(); return (a > m - b) ? m : (a + b); }
 uint64_t SaturatingMulU64(uint64_t a, uint64_t b) {
     if (a == 0ULL || b == 0ULL) return 0ULL;
     const uint64_t max_v = std::numeric_limits<uint64_t>::max();
@@ -181,7 +182,8 @@ AqeJoinProbeChunkDecision SelectAqeJoinProbeChunkRows(uint64_t probe_rows, size_
                                                       uint64_t live_headroom_bytes, uint32_t stage_id, GpuProfileCollector *profile_opt) {
     AqeJoinProbeChunkDecision dec;
     if (probe_rows <= 16777216ULL || live_headroom_bytes == plan::MemoryBoundedPolicy::kHeadroomUnknown) return dec;
-    const uint64_t res_bpr = 32ULL + SaturatingMulU64(any_probe_varchar ? 64ULL : 24ULL, std::max<uint64_t>(1ULL, static_cast<uint64_t>(base_probe_cols + key_count)));
+    const uint64_t tot_cols = SaturatingAddU64(static_cast<uint64_t>(base_probe_cols), static_cast<uint64_t>(key_count));
+    const uint64_t res_bpr = SaturatingAddU64(32ULL, SaturatingMulU64(any_probe_varchar ? 64ULL : 24ULL, std::max<uint64_t>(1ULL, tot_cols)));
     if (SaturatingMulU64(probe_rows, res_bpr) <= live_headroom_bytes / 3ULL) return dec;
     const uint64_t raw_cn = (live_headroom_bytes / 4ULL) / std::max<uint64_t>(1ULL, res_bpr);
     dec.should_chunk = true;
@@ -200,7 +202,7 @@ bool SelectAqeStarZeroMatMode(const GpuHardwareCostProfile &hw, const AqeStarZer
     if (obs.probe_rows == 0ULL || obs.total_build_rows == 0ULL || obs.num_dimension_joins == 0u) return false;
     const uint64_t vram = (hw.total_vram_bytes > 0ULL) ? hw.total_vram_bytes : kDefaultVramBytes;
     const uint64_t l2 = (hw.l2_cache_bytes > 0ULL) ? hw.l2_cache_bytes : kDefaultL2CacheBytes, hw_cap = vram / 3ULL;
-    const uint64_t vram_budget = (obs.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown && obs.live_headroom_bytes > 0ULL)
+    const uint64_t vram_budget = (obs.live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown)
                                      ? std::min<uint64_t>(hw_cap, obs.live_headroom_bytes / 2ULL) : hw_cap;
     const uint64_t build_ht_bytes = SaturatingMulU64(obs.total_build_rows, 40ULL);
     auto reject = [&](const char *kind, uint64_t rows, const char *why) -> bool {
@@ -219,7 +221,8 @@ bool SelectAqeStarZeroMatMode(const GpuHardwareCostProfile &hw, const AqeStarZer
     const uint64_t eff_groups = std::max<uint64_t>(1ULL, obs.measured_group_bound);
     const uint64_t ht_slot_bytes = 48ULL + static_cast<uint64_t>(std::max<uint32_t>(32u, obs.agg_slot_bytes));
     const uint64_t agg_ht_bytes = SaturatingMulU64(SaturatingMulU64(eff_groups, 2ULL), ht_slot_bytes);
-    if (agg_ht_bytes > std::max<uint64_t>(1ULL, l2 / 2ULL) || ShouldUseL2RadixAgg(hw, eff_groups, static_cast<uint32_t>(ht_slot_bytes)) || eff_groups > 16384ULL)
+    const uint32_t ht_slot_u32 = static_cast<uint32_t>(std::min<uint64_t>(ht_slot_bytes, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+    if (agg_ht_bytes > std::max<uint64_t>(1ULL, l2 / 2ULL) || ShouldUseL2RadixAgg(hw, eff_groups, ht_slot_u32) || eff_groups > 16384ULL)
         return reject("zeromat_fail_closed", eff_groups, "zeromat_group_table_exceeds_l2_cap");
     const double p_rows = static_cast<double>(std::max<uint64_t>(1ULL, obs.probe_rows));
     const double saved = p_rows * (24.0 + 16.0 * static_cast<double>(obs.num_dimension_joins - 1u));

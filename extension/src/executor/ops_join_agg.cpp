@@ -692,11 +692,6 @@ bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node,
                 part_zm_plan.partition_bits = SelectAdaptiveL2RadixPartBits(hw_prof, build_tables[0].row_count, build_row_bytes, 4u, 8u);
             }
             use_part_zeromat = true;
-            if (!forced_part_zeromat) {
-                EmitJoinAqeTrigger(state.profiler, agg_node.phys_plan.pipeline_stage_id, "join_strategy_switch",
-                                   "HashJoinZeroMatStar", "PartitionedZeroMat", build_tables[0].row_count,
-                                   "measured_build_partitioned_zeromat");
-            }
         } else if (stage_plans[0].join_kind == TENZZA_JOIN_MARK) { use_part_zeromat = true; }
     }
     std::vector<uint64_t> key_vcaps(nk, 4096ULL); std::vector<DeviceColumn> out_key_cols, out_agg_cols;
@@ -759,7 +754,14 @@ bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node,
         break;
     }
     if (!dispatched_ok) return false;
-    if (used_part_zeromat) state.RecordVariant("join.partitioned_zeromat", "hash_join_partitioned_zeromat");
+    if (used_part_zeromat) {
+        state.RecordVariant("join.partitioned_zeromat", "hash_join_partitioned_zeromat");
+        if (!forced_part_zeromat && (part_zm_plan.plan_flags & TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT) != 0u) {
+            EmitJoinAqeTrigger(state.profiler, agg_node.phys_plan.pipeline_stage_id, "join_strategy_switch",
+                               "HashJoinZeroMatStar", "PartitionedZeroMat", build_tables[0].row_count,
+                               "measured_build_partitioned_zeromat");
+        }
+    }
     else RecordExecutedJoinVariant(state, join_res.executed_variant);
     if (nk == 0u) state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
     else if (agg_res.executed_variant == TENZZA_AGG_VARIANT_L2_RADIX) state.RecordVariant("agg.l2_radix", "grouped_agg_l2_radix");

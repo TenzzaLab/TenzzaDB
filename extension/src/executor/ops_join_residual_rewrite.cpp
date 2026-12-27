@@ -195,12 +195,14 @@ bool ExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode 
     if (vt != rbe->return_type || !IsExtremalValueType(vt) || !TryMapLogicalTypeToBridgeDType(vt, vdt) ||
         (vdt == TENZZA_DTYPE_VARCHAR && is_mark && rcmp == ExpressionType::COMPARE_NOTEQUAL) ||
         (psrc.has_filter_bitmask && (is_mark || vdt == TENZZA_DTYPE_I128 || vdt == TENZZA_DTYPE_VARCHAR))) return false;
-    if (node.phys_plan.join_dispatch != JoinDispatchKind::SemiAntiExtremal &&
-        node.phys_plan.join_dispatch != JoinDispatchKind::ResidualRewrite) {
-        EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "join_skew_residual_rewrite",
-                           "HashJoinMaterialized", "SemiAntiExtremal", bsrc.row_count,
-                           "measured_build_skew_extremal_rewrite");
-    }
+    auto emit_extremal_trigger = [&]() {
+        if (node.phys_plan.join_dispatch != JoinDispatchKind::SemiAntiExtremal &&
+            node.phys_plan.join_dispatch != JoinDispatchKind::ResidualRewrite) {
+            EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "join_skew_residual_rewrite",
+                               "HashJoinMaterialized", "SemiAntiExtremal", bsrc.row_count,
+                               "measured_build_skew_extremal_rewrite");
+        }
+    };
 
     const size_t nk = ekeys.size(); DeviceTable ain; ain.row_count = bsrc.row_count; ain.device_id = state.device_id; ain.columns.reserve(nk + 1u);
     std::vector<LogicalType> ekt; ekt.reserve(nk);
@@ -323,7 +325,9 @@ bool ExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode 
                 auto br = make_uniq<BoundColumnRefExpression>(vt, b == 0u ? e0b : e1b); auto pc = epv->Copy();
                 rc.left = flipped ? std::move(br) : std::move(pc); rc.right = flipped ? std::move(pc) : std::move(br); vb[b].equi_conds.push_back(std::move(rc));
             }
-            return EvalDisjunctiveSemiAntiOnGpu(state, sn, flipped ? rb : ep, flipped ? ep : rb, jkind == TENZZA_JOIN_SEMI, flipped, vb, {}, late_ov, rdepth + 1, out_table);
+            const bool ok = EvalDisjunctiveSemiAntiOnGpu(state, sn, flipped ? rb : ep, flipped ? ep : rb, jkind == TENZZA_JOIN_SEMI, flipped, vb, {}, late_ov, rdepth + 1, out_table);
+            if (ok) emit_extremal_trigger();
+            return ok;
         }
         ExecJoinCondSpec rc; rc.comparison = flipped ? ast_analysis::FlipComparisonType(rcmp) : rcmp;
         auto br = make_uniq<BoundColumnRefExpression>(vt, e0b);
@@ -341,6 +345,7 @@ bool ExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode 
     }
     JoinExecOptions so; so.late_override = late_ov; so.late_mat_opt = lmat_opt; so.rewrite_depth = rdepth + 1;
     out_table = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, rb, ep, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, ep, rb, so);
+    emit_extremal_trigger();
     return true;
 }
 
