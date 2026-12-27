@@ -35,8 +35,5 @@ bool ExecuteMorselAggregatePipeline(ExecRuntimeState &state, const ExecNode &agg
                                     DeviceTable &out_table,
                                     const ops_detail::GroupedAggExecOptions *override_opts = nullptr);
 
-inline bool TryExecuteMorselScanFilterProjPipeline(ExecRuntimeState &s, const ExecNode &r, DeviceTable &o) { return ExecuteMorselScanFilterProjPipeline(s, r, o); } // ZT-TEMP-ALIAS
-inline bool TryExecuteMorselAggregatePipeline(ExecRuntimeState &s, const ExecNode &a, DeviceTable &o, const ops_detail::GroupedAggExecOptions *opt = nullptr) { return ExecuteMorselAggregatePipeline(s, a, o, opt); } // ZT-TEMP-ALIAS
-
 } // namespace tenzza
 } // namespace duckdb

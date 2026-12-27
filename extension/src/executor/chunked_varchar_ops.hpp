@@ -54,11 +54,5 @@ uint64_t QueryLiveArbitratorHeadroomBytes(int32_t device_id);
 bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNode &topn_node,
                                           DeviceTable &out_table);
 
-inline bool TryEvalChunkedFixedExprOnGpu(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, ExprLoweringSite si, DeviceColumn &o) { return EvalChunkedFixedExprOnGpu(s, in, e, si, o); } // ZT-TEMP-ALIAS
-inline bool TryEvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, ExprLoweringSite si, DeviceColumn &o) { return EvalChunkedFixedExprOnGpuFallback(s, in, e, si, o); } // ZT-TEMP-ALIAS
-inline bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &s, const ExecNode &a, const std::vector<const ExecNode *> &pc, const DeviceTable &b, DeviceTable &o) { return ExecuteChunkedVarcharAggregateOnBase(s, a, pc, b, o); } // ZT-TEMP-ALIAS
-inline bool TryExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &s, const ExecNode &t, const std::vector<const ExecNode *> &pc, const DeviceTable &b, DeviceTable &o) { return ExecuteChunkedVarcharTopNOnBase(s, t, pc, b, o); } // ZT-TEMP-ALIAS
-inline bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &s, const ExecNode &t, DeviceTable &o) { return ExecutePartitionedChunkedTopNOverAgg(s, t, o); } // ZT-TEMP-ALIAS
-
 } // namespace tenzza
 } // namespace duckdb

@@ -300,9 +300,7 @@ bool PrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNode 
 DeviceTable ExecuteAggregateViaGpuAggSink(ExecRuntimeState &state, const ExecNode &node, const ops_detail::GroupedAggExecOptions *override_opts, ops_detail::CapturedAggWorkTable *captured_work_out, DeviceTable *precomputed_input_or_null, int partition_depth = 0);
 DeviceTable ExecuteAggregateNodeOnTableAtDepth(ExecRuntimeState &state, const ExecNode &node, DeviceTable input, int partition_depth);
 bool ExecuteScanFilterAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out, const ops_detail::GroupedAggExecOptions *override_opts = nullptr, bool require_streaming = false);
-inline bool TryExecuteScanFilterAggStageOnPipeline(ExecRuntimeState &s, const ExecNode &r, PipelineStreamContext &sc, AqeRuntimeDriver *aqe, DeviceTable &out, uint64_t &oi, uint64_t &og, const ops_detail::GroupedAggExecOptions *oo = nullptr, bool rs = false) { return ExecuteScanFilterAggStageOnPipeline(s, r, sc, aqe, out, oi, og, oo, rs); } // ZT-TEMP-ALIAS
 bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_input_rows_out, uint64_t &observed_groups_out);
-inline bool TryExecuteTopNAggStageOnPipeline(ExecRuntimeState &s, const ExecNode &r, PipelineStreamContext &sc, AqeRuntimeDriver *aqe, DeviceTable &out, uint64_t &oi, uint64_t &og) { return ExecuteTopNAggStageOnPipeline(s, r, sc, aqe, out, oi, og); } // ZT-TEMP-ALIAS
 
 } // namespace agg_sink_detail
 

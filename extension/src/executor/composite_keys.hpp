@@ -173,8 +173,6 @@ inline bool PackTwoFieldStructToU64OnGpu(ExecRuntimeState &state, const DeviceCo
     return true;
 }
 
-inline bool TryPackTwoFieldStructToU64OnGpu(ExecRuntimeState &s, const DeviceColumn &c0, const DeviceColumn &c1, DeviceColumn &out) { return PackTwoFieldStructToU64OnGpu(s, c0, c1, out); } // ZT-TEMP-ALIAS
-
 // Shared NULL-safe hash-join + histogram_scatter dense-GID mapper used by both
 // composite hash grouping and `AssignDenseGroupIdsOnGpu`.
 inline bool HashJoinScatterGroupIds(ExecRuntimeState &st, const std::vector<DeviceColumn> &norm,
@@ -308,8 +306,6 @@ inline bool EvalCompositeDistinctArgOnGpu(ExecRuntimeState &state, const DeviceT
     encoded_out = AssignCompositeGroupIdsHash(state, fcols);
     return true;
 }
-
-inline bool TryEvalCompositeDistinctArgOnGpu(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, DeviceColumn &out) { return EvalCompositeDistinctArgOnGpu(s, in, e, out); } // ZT-TEMP-ALIAS
 
 struct TinyHostRollupAggSpec {
     int32_t orig_op, rollup_op0;

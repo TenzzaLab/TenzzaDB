@@ -646,10 +646,6 @@ inline bool ExtractConstInt64Opt(ClientContext *client_opt, const Expression &ex
     }
 }
 
-inline bool TryEvalConstScalarOpt(ClientContext *c, const Expression &e, Value &v) { return EvalConstScalarOpt(c, e, v); } // ZT-TEMP-ALIAS
-inline bool TryExtractConstVarcharOpt(ClientContext *c, const Expression &e, bool &n, std::string &o) { return ExtractConstVarcharOpt(c, e, n, o); } // ZT-TEMP-ALIAS
-inline bool TryExtractConstInt64Opt(ClientContext *c, const Expression &e, bool &n, int64_t &o) { return ExtractConstInt64Opt(c, e, n, o); } // ZT-TEMP-ALIAS
-
 inline bool ResolveBoundColSlot(const DeviceTable &tbl, const Expression &expr, size_t &slot_out) {
     idx_t ci = 0;
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {

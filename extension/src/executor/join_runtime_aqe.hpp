@@ -69,7 +69,6 @@ private:
 bool EvalBitmaskWithLiveSipOnGpu(ExecRuntimeState &state, const DeviceTable &filter_table, const vector<unique_ptr<Expression>> &preds,
                                  const DeviceColumn &sip_key_col, ActiveSipBloomBinding &sip_entry, ExprLoweringSite site,
                                  const DeviceBuffer *d_in_bits_or_null, DeviceBuffer &bitmask_out, uint64_t &popcount_out);
-inline bool TryEvalBitmaskWithLiveSipOnGpu(ExecRuntimeState &s, const DeviceTable &ft, const vector<unique_ptr<Expression>> &p, const DeviceColumn &k, ActiveSipBloomBinding &e, ExprLoweringSite si, const DeviceBuffer *ib, DeviceBuffer &bm, uint64_t &pc) { return EvalBitmaskWithLiveSipOnGpu(s, ft, p, k, e, si, ib, bm, pc); } // ZT-TEMP-ALIAS
 void FinalizeLiveSipBitmaskSelection(ExecRuntimeState &state, uint64_t total_rows, DeviceBuffer &&direct_bits, uint64_t popcnt_surv,
                                      bool skip_select_nonzero, bool allow_varchar_lazy_mask, bool defer_select_nonzero_for_lazy_mask,
                                      uint64_t lazy_varchar_min_rows, bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out,

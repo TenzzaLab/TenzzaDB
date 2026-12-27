@@ -67,7 +67,6 @@ inline bool PropagateDictOnGpu(ExecRuntimeState &state, const DeviceColumn &buil
     return BindSharedDictJoinKeyAsU32(state, build_key, probe_key, cmp_op, u32_build_out,
                                       u32_probe_out);
 }
-inline bool TryBindSharedDictJoinKeyAsU32(ExecRuntimeState &s, const DeviceColumn &bk, const DeviceColumn &pk, uint8_t op, DeviceColumn &bo, DeviceColumn &po) { return BindSharedDictJoinKeyAsU32(s, bk, pk, op, bo, po); } // ZT-TEMP-ALIAS
 
 // For a low-cardinality VARCHAR_DICT_TRANSIENT column (`M <= 65536 && N > 4 * M`), sorts the
 // M-entry flat dictionary once in binary UTF-8 lexicographical order, builds the inverse rank

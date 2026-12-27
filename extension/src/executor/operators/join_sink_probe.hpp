@@ -118,7 +118,6 @@ bool ExecuteJoinAlgebraicRewriteWithDepth(ExecRuntimeState &state, const ExecNod
     const LateProbePayloadOverride *late_override, int rewrite_depth, JoinLateMatContext *late_mat_opt, DeviceTable &out_table);
 bool ExecuteJoinStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx, PipelineBufferRegistry &registry,
                                 AqeRuntimeDriver *aqe_driver_opt, DeviceTable &out_table, uint64_t &observed_build_rows_out, uint64_t &observed_out_rows_out);
-inline bool TryExecuteJoinStageOnPipeline(ExecRuntimeState &s, const ExecNode &r, PipelineStreamContext &sc, PipelineBufferRegistry &reg, AqeRuntimeDriver *aqe, DeviceTable &out, uint64_t &ob, uint64_t &oo) { return ExecuteJoinStageOnPipeline(s, r, sc, reg, aqe, out, ob, oo); } // ZT-TEMP-ALIAS
 } // namespace join_sink_detail
 
 bool ExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table);

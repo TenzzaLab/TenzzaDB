@@ -59,7 +59,6 @@ bool EvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input, const Bo
                      const CompiledExprNode *compiled_opt = nullptr);
 bool EvalDictCaseIn(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
                     ExprLoweringSite site, DeviceColumn &out);
-inline bool TryEvalDictCaseIn(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, ExprLoweringSite si, DeviceColumn &o) { return EvalDictCaseIn(s, in, e, si, o); } // ZT-TEMP-ALIAS
 
 // `STRFTIME(temporal, fmt)` on GPU.
 bool EvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -134,10 +133,6 @@ bool CanEvalFusedStringChainOnStoreRef(const DeviceTable &base_table,
                                        const BoundFunctionExpression &fn,
                                        size_t &src_col_idx_out);
 
-inline bool TryRunFusedChainDescOnGpu(ExecRuntimeState &s, const DeviceColumn &sc, const TenzzaFusedStringChainDesc &d, const LogicalType &ol, TenzzaDType od, const char *vt, DeviceColumn &o) { return RunFusedChainDescOnGpu(s, sc, d, ol, od, vt, o); } // ZT-TEMP-ALIAS
-inline bool TryRunGeneralRegexpReplaceSliceOnGpu(ExecRuntimeState &s, const DeviceColumn &sc, const std::string &p, const std::string &r, const std::string &op, uint64_t ro, uint64_t rc, const LogicalType &ol, DeviceColumn &o) { return RunGeneralRegexpReplaceSliceOnGpu(s, sc, p, r, op, ro, rc, ol, o); } // ZT-TEMP-ALIAS
-inline bool TryEvalFusedStringChainSliceOnGpu(ExecRuntimeState &s, const DeviceTable &bt, const BoundFunctionExpression &fn, uint64_t ro, uint64_t rc, DeviceColumn &o) { return EvalFusedStringChainSliceOnGpu(s, bt, fn, ro, rc, o); } // ZT-TEMP-ALIAS
-
 // Single-pass E3 VM helpers eliminating multi-pass 400-800 MB constant-column allocations.
 DeviceColumn EvalFusedScaleDecimalF64OnGpu(ExecRuntimeState &state,
                                            const DeviceColumn &src_f64, uint8_t scale);
@@ -154,7 +149,6 @@ DeviceColumn EvalFusedSelectedBranchIndexOnGpu(ExecRuntimeState &state,
 namespace expr_eval_detail {
 bool FormatTextOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
                      const LogicalType &target, DeviceColumn &out);
-inline bool TryFormatTextOnGpu(ExecRuntimeState &s, const DeviceColumn &src, const LogicalType &t, DeviceColumn &o) { return FormatTextOnGpu(s, src, t, o); } // ZT-TEMP-ALIAS
 } // namespace expr_eval_detail
 
 } // namespace tenzza

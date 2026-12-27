@@ -163,7 +163,6 @@ bool EvalConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTable &in
                                   uint64_t init_row_count,
                                   DeviceBuffer &d_surv_ids_out,
                                   uint64_t &surviving_out);
-inline bool TryEvaluateConjunctionToRowIdsOnGpu(ExecRuntimeState &s, const DeviceTable &in, const vector<unique_ptr<Expression>> &p, ExprLoweringSite si, const DeviceBuffer *init, uint64_t icnt, DeviceBuffer &out, uint64_t &surv) { return EvalConjunctionToRowIdsOnGpu(s, in, p, si, init, icnt, out, surv); } // ZT-TEMP-ALIAS
 
 // Casts a GPU column to `target_type` (including exact DECIMAL scale rescaling on GPU).
 DeviceColumn CastColumnOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
@@ -192,7 +191,6 @@ inline DeviceColumn EvalExprVmOnGpu(ExecRuntimeState &state, const TenzzaExprPro
 bool LowerJoinResidualProgram(const Expression &predicate, const DeviceTable &build_table,
                               const DeviceTable &probe_table,
                               TenzzaExprProgramDesc &prog_out);
-inline bool TryLowerJoinResidualProgram(const Expression &p, const DeviceTable &b, const DeviceTable &pr, TenzzaExprProgramDesc &o) { return LowerJoinResidualProgram(p, b, pr, o); } // ZT-TEMP-ALIAS
 
 // Recursive tree entrypoint (implemented in fragment_executor.cpp).
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node);
