@@ -3,6 +3,7 @@
 // and STRPTIME / TRY_STRPTIME (CUDA & AMD ROCm HIP portable).
 #pragma once
 
+#include "common/text_and_format/utc_offset.hpp"
 #include "string/string_extended_ops_common.hpp"
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
 #include "string/string_dict_transforms.hpp"
@@ -700,7 +701,7 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
     int32_t year = 1900, month = 1, day = 1, hour = 0, minute = 0, sec = 0, sub_ns = 0;
     int32_t ampm = 0; // 0=none, 1=AM, 2=PM
     int32_t doy_val = 0;
-    bool has_md = false;
+    bool has_numeric_md = false;
     int32_t tz_off_sec = 0;
     uint32_t pos = 0u;
     while (pos < len && IsAsciiSpaceDev(p[pos])) ++pos;
@@ -782,7 +783,6 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
             }
             if (found < 0) return false;
             month = found;
-            has_md = true;
             pos += 3u;
             continue;
         }
@@ -802,7 +802,6 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
             }
             if (found < 0) return false;
             month = found;
-            has_md = true;
             continue;
         }
         if (tok.kind == kSpWdayAbbr) {
@@ -838,35 +837,7 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
             continue;
         }
         if (tok.kind == kSpUtcOff) {
-            if (pos >= len) return false;
-            if (p[pos] == 'Z' || p[pos] == 'z') {
-                tz_off_sec = 0;
-                ++pos;
-                continue;
-            }
-            int32_t sgn = 1;
-            if (p[pos] == '+') { sgn = 1; ++pos; }
-            else if (p[pos] == '-') { sgn = -1; ++pos; }
-            else return false;
-            if (pos + 2u > len || p[pos] < '0' || p[pos] > '9' ||
-                p[pos + 1u] < '0' || p[pos + 1u] > '9') return false;
-            const int32_t hh = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-            pos += 2u;
-            int32_t mm = 0, ss = 0;
-            if (pos < len && p[pos] == ':') ++pos;
-            if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' &&
-                p[pos + 1u] >= '0' && p[pos + 1u] <= '9') {
-                mm = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-                pos += 2u;
-                if (pos < len && p[pos] == ':') ++pos;
-                if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' &&
-                    p[pos + 1u] >= '0' && p[pos + 1u] <= '9') {
-                    ss = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-                    pos += 2u;
-                }
-            }
-            if (hh > 23 || mm > 59 || ss > 59) return false;
-            tz_off_sec = sgn * (hh * 3600 + mm * 60 + ss);
+            if (!tenzza::common::text::utc_offset::ParseUtcOffset(p, len, pos, tz_off_sec)) return false;
             continue;
         }
         // Numeric specifier
@@ -887,12 +858,12 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
         case kSpMonth:
             if (val < 1ULL || val > 12ULL) return false;
             month = static_cast<int32_t>(val);
-            has_md = true;
+            has_numeric_md = true;
             break;
         case kSpDay:
             if (val < 1ULL || val > 31ULL) return false;
             day = static_cast<int32_t>(val);
-            has_md = true;
+            has_numeric_md = true;
             break;
         case kSpHour24:
             if (val >= 24ULL) return false;
@@ -924,6 +895,9 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
             break;
         case kSpDoy:
             if (val < 1ULL || val > 366ULL) return false;
+            // Numeric month/day takes precedence. Named months do not
+            // suppress an ordinal day, and two active ordinals conflict.
+            if (!has_numeric_md && doy_val != 0) return false;
             doy_val = static_cast<int32_t>(val);
             break;
         case kSpWday06:
@@ -947,7 +921,7 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
         }
     }
     int64_t days = 0LL;
-    if (!has_md && doy_val > 0) {
+    if (!has_numeric_md && doy_val > 0) {
         // DuckDB 1.3.0 allows %j == 366 even in non-leap years (rolls over to next Jan 1).
         days = CivilToDaysStrpDev(year, 1, 1) + static_cast<int64_t>(doy_val - 1);
     } else {
@@ -955,20 +929,19 @@ __device__ __forceinline__ bool ParseStrptimeRowDev(const StrpProg &prog, const 
         days = CivilToDaysStrpDev(year, month, day);
     }
     if (prog.ns_mode != 0u) {
-        const __int128 total_s = static_cast<__int128>(days) * 86400 +
-                                 static_cast<__int128>(hour) * 3600 +
-                                 static_cast<__int128>(minute) * 60 +
-                                 static_cast<__int128>(sec) - static_cast<__int128>(tz_off_sec);
-        const __int128 total_ns = total_s * 1000000000 + static_cast<__int128>(sub_ns);
-        if (total_ns >= static_cast<__int128>(INT64_MAX) ||
-            total_ns <= static_cast<__int128>(-INT64_MAX)) {
+        // DuckDB checks the midnight timestamp before adding the time.
+        // TRY_STRPTIME also rejects a finite parse that hits an infinity sentinel.
+        const int64_t seconds = hour * 3600LL + minute * 60LL + sec - tz_off_sec;
+        int64_t midnight = 0LL;
+        if (!tenzza::runtime::semantics::CheckedMulI64(days, 86400000000000LL, midnight) ||
+            !tenzza::runtime::semantics::CheckedAddI64(midnight, seconds * 1000000000LL + sub_ns, ts_out)) {
             return false;
         }
-        ts_out = static_cast<int64_t>(total_ns);
+        if (prog.try_mode == 1u && (ts_out == INT64_MAX || ts_out == -INT64_MAX)) return false;
     } else {
         ts_out = days * 86400000000LL + static_cast<int64_t>(hour) * 3600000000LL +
                  static_cast<int64_t>(minute) * 60000000LL + static_cast<int64_t>(sec) * 1000000LL +
-                 static_cast<int64_t>(sub_ns / 1000) - static_cast<int64_t>(tz_off_sec) * 1000000LL;
+                 static_cast<int64_t>((sub_ns + 500) / 1000) - static_cast<int64_t>(tz_off_sec) * 1000000LL;
     }
     return true;
 }

@@ -3,6 +3,7 @@
 // (CUDA & AMD ROCm HIP portable, zero UB).
 #pragma once
 
+#include "common/text_and_format/utc_offset.hpp"
 #include "tenzza_types.h"
 
 #include <cstdint>
@@ -216,33 +217,9 @@ __device__ __forceinline__ bool ParseDecimal128Dev(const uint8_t *p, uint32_t le
     return true;
 }
 
-__device__ __forceinline__ bool ParseDigits2Dev(const uint8_t *p, uint32_t pos, uint32_t end,
-                                                int32_t &out) {
-    if (end - pos < 2u || !IsDigitDev(p[pos]) || !IsDigitDev(p[pos + 1u])) {
-        return false;
-    }
-    out = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-    return true;
-}
-
 __device__ __forceinline__ bool ParseUtcOffsetDev(const uint8_t *text, uint32_t len, uint32_t &pos,
                                                  int32_t &seconds) {
-    if (pos >= len || (text[pos] != '+' && text[pos] != '-')) return false;
-    const int sign = text[pos] == '-' ? -1 : 1;
-    int32_t hours = 0, minutes = 0, secs = 0;
-    if (!ParseDigits2Dev(text, pos + 1u, len, hours)) return false;
-    pos += 3u;
-    const bool colon = pos < len && text[pos] == ':';
-    if (colon) ++pos;
-    if (ParseDigits2Dev(text, pos, len, minutes)) {
-        pos += 2u;
-        if (colon && pos < len && text[pos] == ':') {
-            ++pos;
-            if (ParseDigits2Dev(text, pos, len, secs)) pos += 2u;
-        }
-    }
-    seconds = sign * (hours * 3600 + minutes * 60 + secs);
-    return true;
+    return tenzza::common::text::utc_offset::ParseUtcOffset(text, len, pos, seconds);
 }
 
 } // namespace tenzza::expr::vcast

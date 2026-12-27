@@ -15,6 +15,7 @@
 
 #include "common/semantics/soft_f64_i128.hpp"
 #include "common/text_and_format/printf_and_cast_rules.hpp"
+#include "common/text_and_format/utc_offset.hpp"
 #include "string/string_extended_ops_common.hpp"
 #define TENZZA_DICT_TRANSFORMS_CORE_ONLY 1
 #include "string/string_dict_transforms.hpp"
@@ -282,34 +283,10 @@ __device__ __forceinline__ bool ParseTimestampFullR8Dev(const uint8_t *p, uint32
     if (pos < len) {
         if (p[pos] == 'Z') {
             ++pos;
-        } else if (pos + 3u <= len && (p[pos] == '+' || p[pos] == '-') && p[pos + 1u] >= '0' &&
-                   p[pos + 1u] <= '9' && p[pos + 2u] >= '0' && p[pos + 2u] <= '9') {
-            // Exact mirror of DuckDB 1.3.0 Timestamp::TryParseUTCOffset
-            const bool neg_o = (p[pos++] == '-');
-            const int32_t oh = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-            pos += 2u;
-            int32_t om = 0, os = 0;
-            if (pos < len) {
-                const bool colons = (p[pos] == ':');
-                if (colons) ++pos;
-                if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' && p[pos + 1u] >= '0' &&
-                    p[pos + 1u] <= '9') {
-                    om = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-                    pos += 2u;
-                    if (pos < len && colons && p[pos] == ':') {
-                        ++pos;
-                        if (pos + 2u <= len && p[pos] >= '0' && p[pos] <= '9' &&
-                            p[pos + 1u] >= '0' && p[pos + 1u] <= '9') {
-                            os = (p[pos] - '0') * 10 + (p[pos + 1u] - '0');
-                            pos += 2u;
-                        }
-                    }
-                }
-            }
-            int64_t delta = (static_cast<int64_t>(oh) * 3600LL + static_cast<int64_t>(om) * 60LL +
-                             static_cast<int64_t>(os)) *
-                            1000000LL;
-            if (neg_o) delta = -delta;
+        } else if (p[pos] == '+' || p[pos] == '-') {
+            int32_t seconds = 0;
+            if (!tenzza::common::text::utc_offset::ParseUtcOffset(p, len, pos, seconds)) return false;
+            const int64_t delta = static_cast<int64_t>(seconds) * 1000000LL;
             if (!tenzza::runtime::semantics::CheckedSubI64(total_us, delta, total_us)) return false;
         } else if (p[pos] == ' ') {
             ++pos;
