@@ -40,6 +40,7 @@
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
+#include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -810,6 +811,15 @@ bool TryPopulateFromCachedParquetOrVortex(const ExecNode &scan,
 #endif
 }
 
+bool HasUncommittedLocalStorage(ClientContext *ctx, DuckTableEntry &dt) {
+    if (ctx == nullptr) return false;
+    try {
+        return LocalStorage::Get(*ctx, dt.catalog).Find(dt.GetStorage());
+    } catch (...) {
+        return false;
+    }
+}
+
 bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
                                     const ExecNode &scan,
                                     column_t phys_col,
@@ -824,11 +834,10 @@ bool TryPopulateFromDuckDbBaseStats(ClientContext *ctx,
         } catch (...) {
             bs.reset();
         }
-    }
-    if (!bs) {
+    } else {
         TableScanBindData *ts = dynamic_cast<TableScanBindData *>(scan.bind_data.get());
         DuckTableEntry *dt = (ts != nullptr) ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
-        if (dt != nullptr) {
+        if (dt != nullptr && !HasUncommittedLocalStorage(ctx, *dt)) {
             try {
                 bs = dt->GetStatistics(*ctx, phys_col);
             } catch (...) {
@@ -2244,7 +2253,6 @@ void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx,
                                               const ExecNode &scan,
                                               uint64_t &table_hash_out,
                                               uint64_t &committed_epoch_out) const {
-    (void)ctx;
     table_hash_out = 0ULL;
     committed_epoch_out = 0ULL;
     const FunctionData *bind_ptr = ActiveScanBindData(scan);
@@ -2265,6 +2273,9 @@ void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx,
     if (ts != nullptr) {
         DuckTableEntry *dt = dynamic_cast<DuckTableEntry *>(&ts->table);
         if (dt != nullptr) {
+            if (HasUncommittedLocalStorage(ctx, *dt)) {
+                return;
+            }
             uint64_t th = kFnvOffsetBasis;
             FnvMixString(th, dt->name);
             FnvMixU64(th, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dt->GetStorage())));
@@ -2295,7 +2306,6 @@ void ColumnStatsProvider::ResolveScanIdentity(ClientContext *ctx,
 bool ColumnStatsProvider::HasExactScanRowCount(ClientContext *ctx,
                                                const ExecNode &scan,
                                                uint64_t &exact_rows_out) const {
-    (void)ctx;
     exact_rows_out = 0ULL;
     const FunctionData *bind_ptr = ActiveScanBindData(scan);
     const std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(bind_ptr);
@@ -2327,7 +2337,7 @@ bool ColumnStatsProvider::HasExactScanRowCount(ClientContext *ctx,
     if (bind_ptr != nullptr) {
         const TableScanBindData *ts = dynamic_cast<const TableScanBindData *>(bind_ptr);
         DuckTableEntry *dt = (ts != nullptr) ? dynamic_cast<DuckTableEntry *>(&ts->table) : nullptr;
-        if (dt != nullptr) {
+        if (dt != nullptr && !HasUncommittedLocalStorage(ctx, *dt)) {
             exact_rows_out = static_cast<uint64_t>(dt->GetStorage().GetTotalRows());
             return true;
         }
