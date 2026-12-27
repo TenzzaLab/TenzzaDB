@@ -2,10 +2,25 @@
 #pragma once
 
 #include "common/port/gpu_qualifiers.hpp"
+#include "common/text_and_format/unicode_case_strip_lut.hpp"
 
 #include <cstdint>
 
 namespace tenzza::common::text {
+
+// Byte captures can cut a UTF-8 sequence. An incomplete sequence takes
+// one search step but cannot satisfy a rune instruction, even a negated
+// class or dot. A literal U+FFFD remains a regular three-byte character.
+inline constexpr uint32_t kInvalidRegexRune = UINT32_MAX;
+
+TENZZA_HD TENZZA_FORCEINLINE uint32_t DecodeRegexRune(const uint8_t *s, uint32_t pos,
+                                                       uint32_t len, uint32_t &step) {
+    uint32_t cp = 0u;
+    step = utf8_case::DecodeUtf8CodepointForward(s + pos, len - pos, cp);
+    if (step) return cp;
+    step = 1u;
+    return kInvalidRegexRune;
+}
 
 // RE2 uses ASCII word boundaries. Case-insensitive character classes
 // additionally match the two non-ASCII folds that become ASCII letters.
@@ -17,6 +32,23 @@ TENZZA_HD TENZZA_FORCEINLINE bool RegexWord(uint32_t cp, bool fold = false) {
 
 TENZZA_HD TENZZA_FORCEINLINE bool RegexSpace(uint32_t cp) {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f';
+}
+
+// A program containing \C advances one byte per round. A matched rune
+// keeps its position in the priority queue until all of its bytes have
+// passed. Only then can its successor save captures or test assertions.
+template <class Thread, unsigned Capacity>
+TENZZA_HD TENZZA_FORCEINLINE bool HoldRegexRune(const Thread &active, uint32_t width,
+                                                Thread (&next)[Capacity], uint32_t &count, bool &overflow) {
+    const uint32_t remaining = active.remaining ? active.remaining : width;
+    if (remaining <= 1u) return false;
+    if (count >= Capacity) {
+        overflow = true;
+        return true;
+    }
+    next[count] = active;
+    next[count++].remaining = static_cast<uint8_t>(remaining - 1u);
+    return true;
 }
 
 // DuckDB 1.3 ExtractAll advances from the previous search offset. An
@@ -60,7 +92,7 @@ inline void PrepareRegexRewrite(uint8_t (&rewrite)[Capacity], uint16_t &length,
     length = prefix;
 }
 
-// The matcher supplies absolute byte positions in a valid UTF-8 string.
+// The matcher supplies absolute byte positions, including partial UTF-8 captures.
 // The same cursor drives measurement and writing, including dictionary entries.
 struct RegexReplaceWriter {
     const uint8_t *input;
@@ -105,13 +137,11 @@ struct RegexReplaceWriter {
         after_nonempty = begin != end;
         if (!after_nonempty) {
             if (pos == size) return false;
-            // A repeat at this exact position would be another empty match.
-            // RE2 GlobalReplace copies one rune, or one byte if this offset
-            // is itself inside a rune. ExtractAll has different progress rules.
-            ++pos;
-            if ((input[end] & 0xC0u) != 0x80u) {
-                while (pos < size && (input[pos] & 0xC0u) == 0x80u) ++pos;
-            }
+            // GlobalReplace copies a full rune or one malformed byte.
+            // ExtractAll and split have independent zero-progress rules.
+            uint32_t step = 0u;
+            (void)DecodeRegexRune(input, end, size, step);
+            pos += step;
             Copy(end, pos);
         }
         return true;

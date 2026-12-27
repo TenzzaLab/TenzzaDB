@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Strict rune matching changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Unified Tier-1 General GPU NFA Regex Compiler, Rewrite Parser & Thompson/PikeVM Engine.
 // Supports standard RE2/POSIX/DuckDB regex syntax in <= 256 NFA instructions and up to 10
 // capture groups (\0..\9 = 20 Save slots), with automatic SWAR literal prefiltering and
@@ -7,6 +8,7 @@
 #pragma once
 
 #include "tenzza_string_api.h"
+#include "common/text_and_format/regex_replace.hpp"
 #include "string/regex_swar_prefilter.hpp"
 #include "string/string_unicode_case_lut.hpp"
 
@@ -95,47 +97,9 @@ TENZZA_NFA_HD bool NfaIsWordByte(uint8_t c) {
            (c == static_cast<uint8_t>('_'));
 }
 
-// Decodes one UTF-8 codepoint at text[pos..len-1], falling back to 1 byte on malformed bytes.
 TENZZA_NFA_HD void NfaDecodeUtf8Next(const uint8_t *text, uint32_t len, uint32_t pos,
                                      uint32_t &cp_out, uint32_t &step_out) {
-    const uint8_t b0 = text[pos];
-    if (b0 < 0x80u) {
-        cp_out = static_cast<uint32_t>(b0);
-        step_out = 1u;
-        return;
-    }
-    if (b0 >= 0xC2u && b0 <= 0xDFu && pos + 1u < len && (text[pos + 1u] & 0xC0u) == 0x80u) {
-        cp_out = (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) |
-                 static_cast<uint32_t>(text[pos + 1u] & 0x3Fu);
-        step_out = 2u;
-        return;
-    }
-    if (b0 >= 0xE0u && b0 <= 0xEFu && pos + 2u < len) {
-        const uint8_t b1 = text[pos + 1u];
-        const uint8_t b2 = text[pos + 2u];
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u &&
-            !(b0 == 0xE0u && b1 < 0xA0u) && !(b0 == 0xEDu && b1 >= 0xA0u)) {
-            cp_out = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
-                     (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) | static_cast<uint32_t>(b2 & 0x3Fu);
-            step_out = 3u;
-            return;
-        }
-    }
-    if (b0 >= 0xF0u && b0 <= 0xF4u && pos + 3u < len) {
-        const uint8_t b1 = text[pos + 1u];
-        const uint8_t b2 = text[pos + 2u];
-        const uint8_t b3 = text[pos + 3u];
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u &&
-            !(b0 == 0xF0u && b1 < 0x90u) && !(b0 == 0xF4u && b1 >= 0x90u)) {
-            cp_out = (static_cast<uint32_t>(b0 & 0x07u) << 18u) |
-                     (static_cast<uint32_t>(b1 & 0x3Fu) << 12u) |
-                     (static_cast<uint32_t>(b2 & 0x3Fu) << 6u) | static_cast<uint32_t>(b3 & 0x3Fu);
-            step_out = 4u;
-            return;
-        }
-    }
-    cp_out = static_cast<uint32_t>(b0);
-    step_out = 1u;
+    cp_out = tenzza::common::text::DecodeRegexRune(text, pos, len, step_out);
 }
 
 TENZZA_NFA_HD uint32_t NfaCountUtf8Cps(const uint8_t *p, uint32_t len) {
@@ -1333,6 +1297,7 @@ TENZZA_NFA_HD bool NfaCheckZeroWidth(uint8_t op, const uint8_t *text, uint32_t l
 }
 
 TENZZA_NFA_HD bool NfaInstMatchesCp(const NfaProgramDev &prog, const NfaInst &ins, uint32_t cp) {
+    if (cp == tenzza::common::text::kInvalidRegexRune) return false;
     switch (ins.op) {
     case kNfaOpByte:
         return cp == ins.arg;

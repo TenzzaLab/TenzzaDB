@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The Unicode replacement, assertion matching and accent normalization changes are licensed under LicenseRef-MITNAR-1.0.
+// The Unicode replacement, escape, assertion and accent normalization changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Text, Grapheme, Hash, Encode, Path, Glob, Regex-Unicode,
 // and Similarity Operators (TenzzaStringDynamicMode 19..36, 41..62, 64, 66..76).
 // Backed by single-source engine/common/ LUTs, hash primitives, and DuckDB semantics.
@@ -8,6 +8,7 @@
 #include "metal_varchar_store.hpp"
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
+#include "common/text_and_format/regex_escape.hpp"
 #include "common/text_and_format/regex_fragment.hpp"
 #include "common/text_and_format/regex_replace.hpp"
 #include "common/text_and_format/strip_accents_writer.hpp"
@@ -558,9 +559,9 @@ struct Sha1Ctx {
 
 namespace uni_re {
 constexpr uint32_t kMaxInst = 128u, kMaxClasses = 16u, kMaxRanges = 32u;
-constexpr uint32_t kMaxCaps = 10u, kMaxThreads = 48u, kMaxRewrite = 256u;
+constexpr uint32_t kMaxCaps = 10u, kMaxThreads = kMaxInst, kMaxRewrite = 256u;
 enum OpMode : uint8_t { kMatches = 0u, kFullMatch = 1u, kExtract = 2u, kReplace = 3u, kExtractAllLen = 4u, kExtractAllExtract = 5u, kSplitLen = 6u, kSplitExtract = 7u };
-enum InstOp : uint8_t { kMatch = 0u, kChar = 1u, kAny = 2u, kClass = 3u, kSplit = 4u, kJmp = 5u, kSave = 6u, kBol = 7u, kEol = 8u, kBot = 9u, kEot = 10u, kWordB = 11u, kNotWordB = 12u };
+enum InstOp : uint8_t { kMatch = 0u, kChar = 1u, kAny = 2u, kClass = 3u, kSplit = 4u, kJmp = 5u, kSave = 6u, kBol = 7u, kEol = 8u, kBot = 9u, kEot = 10u, kWordB = 11u, kNotWordB = 12u, kByte = 13u };
 struct CpRange { uint32_t lo, hi; };
 struct CharClass { uint8_t neg, numRanges, asciiFlags, pad; CpRange ranges[kMaxRanges]; };
 struct Inst { uint8_t op, out1, out2, arg; uint32_t cp; };
@@ -568,7 +569,7 @@ struct Prog {
     uint16_t numInst = 0u, rewriteLen = 0u;
     uint8_t numClasses = 0u, numGroups = 1u, opMode = 0u, subOp = 0u;
     uint8_t globalRep = 0u, ci = 0u, dotNl = 0u, multiline = 0u, emptyPat = 0u, groupIdx = 0u;
-    bool hasNotWordBoundary = false;
+    bool hasNotWordBoundary = false, hasByte = false;
     Inst inst[kMaxInst]{}; CharClass classes[kMaxClasses]{}; uint8_t rewrite[kMaxRewrite]{};
 };
 
@@ -592,6 +593,7 @@ struct Compiler {
     Prog &prog; bool ok = true, litMode; uint8_t nextGroup = 1u;
     Compiler(const uint8_t *p, uint32_t l, Prog &pr, bool lm) : pat(p), len(l), prog(pr), litMode(lm) {}
     using Frag = tenzza::common::text::RegexFragment;
+    bool quoted = false;
 
     uint8_t emit(uint8_t op, uint8_t o1 = 255u, uint8_t o2 = 255u, uint8_t arg = 0u, uint32_t cp = 0u) {
         if (!ok || prog.numInst >= kMaxInst) { ok = false; return 0u; }
@@ -601,7 +603,7 @@ struct Compiler {
 
     Frag single(uint8_t pc) {
         const uint8_t op = prog.inst[pc].op;
-        return Frag::Single(pc, op != kChar && op != kAny && op != kClass);
+        return Frag::Single(pc, op != kChar && op != kAny && op != kClass && op != kByte);
     }
 
     Frag concat(const Frag &a, const Frag &b) { return a.Concat(prog.inst, b); }
@@ -616,31 +618,24 @@ struct Compiler {
         if (prog.numClasses >= kMaxClasses) { ok = false; return 0; }
         const int idx = prog.numClasses++; prog.classes[idx] = cls; return idx;
     }
-    uint32_t parseEsc(bool &isCls, uint8_t &cfl, bool &isAss, uint8_t &aop) {
-        isCls = false; isAss = false; cfl = 0u; aop = 0u;
-        if (pos >= len) { ok = false; return 0u; }
-        const uint8_t c = pat[pos++];
-        switch (c) {
-        case 'd': isCls = true; cfl = 1u; return 0u; case 'w': isCls = true; cfl = 2u; return 0u;
-        case 's': isCls = true; cfl = 4u; return 0u; case 'D': isCls = true; cfl = 8u; return 0u;
-        case 'W': isCls = true; cfl = 16u; return 0u; case 'S': isCls = true; cfl = 32u; return 0u;
-        case 'n': return '\n'; case 'r': return '\r'; case 't': return '\t'; case 'f': return '\f'; case 'v': return '\v';
-        case 'A': isAss = true; aop = kBot; return 0u; case 'z': isAss = true; aop = kEot; return 0u;
-        case 'b': isAss = true; aop = kWordB; return 0u; case 'B': isAss = true; aop = kNotWordB; return 0u;
-        case 'p': case 'P': ok = false; return 0u;
-        case 'x': {
-            if (pos + 2u > len) { ok = false; return 0u; }
-            auto hv = [](uint8_t ch) { return (ch >= '0' && ch <= '9') ? (ch - '0') : ((ch >= 'a' && ch <= 'f') ? (ch - 'a' + 10) : ((ch >= 'A' && ch <= 'F') ? (ch - 'A' + 10) : -1)); };
-            const int h0 = hv(pat[pos]), h1 = hv(pat[pos + 1u]);
-            if (h0 < 0 || h1 < 0) { ok = false; return 0u; }
-            pos += 2u; return uint32_t((h0 << 4) | h1);
+    uint32_t parseEsc(bool &is_class, uint8_t &mask, bool &is_op, uint8_t &op) {
+        using E = tenzza::common::text::RegexEscape;
+        const auto esc = tenzza::common::text::ReadRegexEscape(pat, len, pos);
+        if (esc.kind == E::Invalid) ok = false;
+        is_class = esc.kind == E::PerlClass;
+        mask = is_class ? static_cast<uint8_t>(esc.value) : 0u;
+        is_op = true;
+        switch (esc.kind) {
+        case E::BeginText: op = kBot; break;
+        case E::EndText: op = kEot; break;
+        case E::WordBoundary: op = kWordB; break;
+        case E::NotWordBoundary: op = kNotWordB; break;
+        case E::AnyByte: op = kByte; break;
+        default: is_op = false; break;
         }
-        default:
-            if (c >= '1' && c <= '9') { ok = false; return 0u; }
-            if (c >= 0x80u) { --pos; uint32_t st = 1u; const uint32_t cp = decodeUtf8Loose(pat, pos, len, st); pos += st; return cp; }
-            return c;
-        }
+        return esc.value;
     }
+
     Frag parseClass() {
         CharClass cls{};
         if (pos < len && pat[pos] == '^') { cls.neg = 1u; ++pos; }
@@ -659,7 +654,7 @@ struct Compiler {
                 const uint32_t nl = ep - (pos + 2u); const char *nm = reinterpret_cast<const char *>(pat + pos + 2u);
                 auto eq = [&](const char *s, uint32_t sl) { return nl == sl && std::memcmp(nm, s, sl) == 0; };
                 if (eq("digit", 5u)) cls.asciiFlags |= 1u;
-                else if (eq("space", 5u)) cls.asciiFlags |= 4u;
+                else if (eq("space", 5u)) { cls.asciiFlags |= 4u; pushR('\v', '\v'); }
                 else if (eq("word", 4u)) cls.asciiFlags |= 2u;
                 else if (eq("lower", 5u)) pushR('a', 'z');
                 else if (eq("upper", 5u)) pushR('A', 'Z');
@@ -697,6 +692,12 @@ struct Compiler {
     }
     Frag parseAtom() {
         if (!ok || pos >= len) return Frag{};
+        if (quoted) {
+            uint32_t step = 1u;
+            const uint32_t cp = decodeUtf8Loose(pat, pos, len, step);
+            pos += step;
+            return single(emit(kChar, 255u, 255u, 0u, prog.ci ? ucase::Re2CaseFoldCanon(cp) : cp));
+        }
         const uint8_t c = pat[pos];
         if (c == '(') {
             ++pos; bool cap = true;
@@ -731,7 +732,8 @@ struct Compiler {
         const uint8_t b0 = uint8_t(prog.numInst); Frag f = parseAtom();
         if (!ok) return f;
         const uint8_t a0 = uint8_t(prog.numInst);
-        if (pos >= len) return f;
+        tenzza::common::text::SkipRegexQuotes(pat, len, pos, quoted);
+        if (quoted || pos >= len) return f;
         const uint8_t q = pat[pos];
         if (q == '*' || q == '+' || q == '?') {
             ++pos; const bool lazy = (pos < len && pat[pos] == '?'); if (lazy) ++pos;
@@ -760,7 +762,9 @@ struct Compiler {
     }
     Frag parseSeq() {
         Frag acc{};
-        while (ok && pos < len && pat[pos] != '|' && pat[pos] != ')') {
+        while (ok && pos < len) {
+            tenzza::common::text::SkipRegexQuotes(pat, len, pos, quoted);
+            if (pos == len || (!quoted && (pat[pos] == '|' || pat[pos] == ')'))) break;
             Frag item = parseQuant();
             if (!ok) return Frag{};
             if (item.num_out != 0u) acc = concat(acc, item);
@@ -816,6 +820,7 @@ inline bool compileProg(const char *pat, uint32_t patLen, const char *opts, uint
     if (!Compiler(reinterpret_cast<const uint8_t *>(pat), patLen, out, lit).compile()) return false;
     for (uint32_t i = 0; i < out.numInst; ++i) {
         if (out.inst[i].op == kNotWordB) out.hasNotWordBoundary = true;
+        if (out.inst[i].op == kByte) out.hasByte = true;
     }
     if (opMode == kReplace) {
         tenzza::common::text::PrepareRegexRewrite(out.rewrite, out.rewriteLen, out.numGroups, out.globalRep != 0u);
@@ -823,7 +828,7 @@ inline bool compileProg(const char *pat, uint32_t patLen, const char *opts, uint
     return true;
 }
 
-struct Thread { uint8_t pc; int32_t slots[kMaxCaps * 2u]; };
+struct Thread { uint8_t pc, remaining; int32_t slots[kMaxCaps * 2u]; };
 
 inline bool evalAssert(uint8_t op, const uint8_t *s, uint32_t pos, uint32_t len, uint8_t ml) {
     if (op == kBot) return pos == 0u;
@@ -836,7 +841,8 @@ inline bool evalAssert(uint8_t op, const uint8_t *s, uint32_t pos, uint32_t len,
 
 inline void addThread(const Prog &prog, const uint8_t *s, uint32_t pos, uint32_t len, uint8_t startPc,
                       const int32_t *baseSlots, uint32_t nslots, Thread *list, uint32_t &cnt, uint64_t vis[2], bool &ovf) {
-    uint8_t stkPc[64]; int8_t stkSl[64]; int32_t stkOld[64]; uint32_t sp = 0u;
+    constexpr uint32_t kDfsCap = 2u * kMaxInst;
+    uint8_t stkPc[kDfsCap]; int8_t stkSl[kDfsCap]; int32_t stkOld[kDfsCap]; uint32_t sp = 0u;
     int32_t curS[kMaxCaps * 2u]; std::memcpy(curS, baseSlots, nslots * sizeof(int32_t));
     auto push = [&](uint8_t pc, int8_t sl, int32_t oldV) { stkPc[sp] = pc; stkSl[sp] = sl; stkOld[sp] = oldV; ++sp; };
     push(startPc, -1, -1);
@@ -849,16 +855,18 @@ inline void addThread(const Prog &prog, const uint8_t *s, uint32_t pos, uint32_t
         if (vis[pc >> 6u] & bit) continue;
         vis[pc >> 6u] |= bit;
         const Inst ins = prog.inst[pc];
-        if (ins.op == kJmp) { if (sp < 64u) push(ins.out1, -1, -1); else ovf = true; }
-        else if (ins.op == kSplit) { if (sp + 2u <= 64u) { push(ins.out2, -1, -1); push(ins.out1, -1, -1); } else ovf = true; }
+        if (ins.op == kJmp) { if (sp < kDfsCap) push(ins.out1, -1, -1); else ovf = true; }
+        else if (ins.op == kSplit) { if (sp + 2u <= kDfsCap) { push(ins.out2, -1, -1); push(ins.out1, -1, -1); } else ovf = true; }
         else if (ins.op == kSave) {
-            if (sp + 2u <= 64u) {
+            if (sp + 2u <= kDfsCap) {
                 if (ins.arg < nslots) { push(0u, int8_t(ins.arg), curS[ins.arg]); curS[ins.arg] = int32_t(pos); }
                 push(ins.out1, -1, -1);
             } else ovf = true;
         } else if (ins.op >= kBol && ins.op <= kNotWordB) {
-            if (evalAssert(ins.op, s, pos, len, prog.multiline)) { if (sp < 64u) push(ins.out1, -1, -1); else ovf = true; }
-        } else if (cnt < kMaxThreads) { list[cnt].pc = pc; std::memcpy(list[cnt].slots, curS, nslots * sizeof(int32_t)); ++cnt; }
+            if (evalAssert(ins.op, s, pos, len, prog.multiline)) { if (sp < kDfsCap) push(ins.out1, -1, -1); else ovf = true; }
+        } else if (ins.op != kByte && ins.op != kMatch && pos < len && !isUtf8Lead(s[pos])) {
+            continue;
+        } else if (cnt < kMaxThreads) { list[cnt].pc = pc; list[cnt].remaining = 0; std::memcpy(list[cnt].slots, curS, nslots * sizeof(int32_t)); ++cnt; }
         else ovf = true;
     }
 }
@@ -870,8 +878,10 @@ inline bool findMatch(const Prog &prog, const uint8_t *s, uint32_t len, uint32_t
     bool found = false; uint32_t pos = searchFrom; uint64_t vis[2]{};
     addThread(prog, s, pos, len, 0u, initS, nslots, cur, curN, vis, ovf);
     for (;;) {
-        uint32_t step = 0u, cp = 0u; const bool atEnd = (pos >= len);
-        if (!atEnd) cp = decodeUtf8Loose(s, pos, len, step);
+        uint32_t width = 0u;
+        const bool atEnd = pos >= len;
+        const uint32_t cp = atEnd ? 0u : tenzza::common::text::DecodeRegexRune(s, pos, len, width);
+        const uint32_t step = prog.hasByte ? 1u : width;
         uint32_t nxtN = 0u; uint64_t nvis[2]{};
         for (uint32_t t = 0u; t < curN; ++t) {
             const Inst ins = prog.inst[cur[t].pc];
@@ -879,11 +889,17 @@ inline bool findMatch(const Prog &prog, const uint8_t *s, uint32_t len, uint32_t
                 if (!fullMatch || atEnd) { std::memcpy(outSlots, cur[t].slots, nslots * sizeof(int32_t)); found = true; break; }
                 continue;
             }
-            if (atEnd || !isUtf8Lead(s[pos])) continue;
-            const bool ok = (ins.op == kChar) ? ((prog.ci ? ucase::Re2CaseFoldCanon(cp) : cp) == ins.cp)
-                          : ((ins.op == kAny) ? (prog.dotNl || cp != '\n')
-                          : (ins.op == kClass && matchClass(prog.classes[ins.arg], cp, prog.ci)));
-            if (ok) addThread(prog, s, pos + step, len, ins.out1, cur[t].slots, nslots, nxt, nxtN, nvis, ovf);
+            if (atEnd) continue;
+            bool ok = cur[t].remaining || ins.op == kByte;
+            if (!ok && cp != tenzza::common::text::kInvalidRegexRune) {
+                if (ins.op == kChar) ok = (prog.ci ? ucase::Re2CaseFoldCanon(cp) : cp) == ins.cp;
+                else if (ins.op == kAny) ok = prog.dotNl || cp != '\n';
+                else if (ins.op == kClass) ok = matchClass(prog.classes[ins.arg], cp, prog.ci);
+            }
+            if (!ok) continue;
+            if (prog.hasByte && ins.op != kByte &&
+                tenzza::common::text::HoldRegexRune(cur[t], width, nxt, nxtN, ovf)) continue;
+            addThread(prog, s, pos + step, len, ins.out1, cur[t].slots, nslots, nxt, nxtN, nvis, ovf);
         }
         if (atEnd) break;
         // A byte-based \B can match inside the codepoint after a word.

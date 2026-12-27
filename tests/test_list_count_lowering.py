@@ -103,22 +103,32 @@ def test_list_regex_admission(tmp_path, monkeypatch, disable_spec):
     monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
     monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disable_spec)))
     path = str(tmp_path / "regex.duckdb")
+    admitted = (r"\Qx\E", r"\a", r"[\a]", r"\141")
+    unsupported = (r"\p{L}+", "(?i)ss", "x{01}", "x{17}")
     queries = [
         f"SELECT id, list_count(regexp_extract_all(s, '{pattern}')), "
         f"list_count(string_split_regex(s, '{pattern}')) FROM tokens ORDER BY id"
-        for pattern in (r"\Qx\E", r"\a", r"[\a]", r"\p{L}+", "(?i)ss", r"\141", "x{01}", "x{17}")
+        for pattern in admitted + unsupported
     ]
     bad_group = "SELECT list_aggr(regexp_extract_all(s, 'x', 2), 'arbitrary') FROM tokens"
     with duckdb.connect(path, config={"threads": 2}) as oracle:
         oracle.execute(_SETUP)
         expected = [oracle.execute(sql).fetchall() for sql in queries]
         assert expected[0][10] == (11, 2, 3)
-        assert expected[1][12] == (13, 1, 2)
+        assert expected[1][12] == expected[2][12] == (13, 1, 2)
+        assert expected[3][2] == (3, 1, 2)
         with pytest.raises(duckdb.InvalidInputException, match="Cannot access group 2"):
             oracle.execute(bad_group).fetchall()
 
     with tenzza.connect(path, mode="gpu", device=device, require_native=True, read_only=True) as gpu:
-        for sql in [*queries, bad_group]:
+        gpu.execute(f"SET tenzza_disable_specializations = {str(disable_spec).lower()}")
+        for sql, rows in zip(queries[:len(admitted)], expected):
+            assert gpu.execute(sql).fetchall() == rows, sql
+            status = tenzza.status(gpu)
+            assert status["selected_engine"] == "tenzza" and status["support_code"] == "SUPPORTED", status
+            assert status["cpu_fallback_executions"] == 0, status
+            assert not re.search(r"host_scalar_rows=[1-9]", str(status.get("support_message") or "")), status
+        for sql in [*queries[len(admitted):], bad_group]:
             with pytest.raises(duckdb.NotImplementedException, match="NATIVE_PLAN_UNAVAILABLE"):
                 gpu.execute(sql).fetchall()
 

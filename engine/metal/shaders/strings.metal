@@ -4,19 +4,35 @@ struct StrArgs {
     uint offsets[16], lengths[16];
 };
 
-inline uint strDecode(device const uchar *text, uint size, thread uint &pos) {
+// A regex may be evaluating bytes sliced by an earlier byte capture.
+// Pass invalid input through one byte at a time without matching a rune.
+inline uint strDecodeImpl(device const uchar *text, uint size, thread uint &pos, bool strictRune) {
+    const uint invalid = strictRune ? ~0u : 0xfffdu;
+    const uint begin = pos;
     uint lead = text[pos++];
     if (lead < 128) return lead;
     uint extra = lead < 224 ? 1 : lead < 240 ? 2 : 3;
-    if (lead < 194 || lead > 244 || extra > size - pos) return 0xfffd;
+    if (lead < 194 || lead > 244 || extra > size - pos) return invalid;
     uint code = lead & (63u >> extra);
     for (uint step = 0; step < extra; ++step) {
         uint next = text[pos];
-        if ((next & 192) != 128) return 0xfffd;
+        if ((next & 192) != 128) {
+            if (strictRune) pos = begin + 1u;
+            return invalid;
+        }
         code = (code << 6) | (next & 63);
         ++pos;
     }
-    return code > 0x10ffff ? 0xfffd : code;
+    if (strictRune && ((extra == 2 && code < 0x800u) || (extra == 3 && code < 0x10000u) ||
+                  (code >= 0xd800u && code <= 0xdfffu) || code > 0x10ffffu)) {
+        pos = begin + 1u;
+        return invalid;
+    }
+    return code > 0x10ffffu ? invalid : code;
+}
+
+inline uint strDecode(device const uchar *text, uint size, thread uint &pos) {
+    return strDecodeImpl(text, size, pos, false);
 }
 
 inline uint strEncode(device uchar *dst, uint code) {
@@ -628,6 +644,7 @@ inline bool strAnchor(uint op, device const uchar *text, uint size, uint pos) {
 }
 
 inline bool strAccept(device const StrProgram &prog, StrInst inst, uint code, device const uint *lut) {
+    if (code == ~0u) return false;
     if (inst.op == 1 || inst.op == 3) return inst.arg == code;
     if (inst.op == 2) return code < 128 && strFold(code) == inst.arg;
     if (inst.op == 4) return code == inst.arg || (code < 0x110000u && lut[code] == inst.arg);
@@ -649,7 +666,7 @@ inline bool strFind(device const StrProgram &prog, device const uchar *text, uin
     uint active = 0;
     while (pos <= size) {
         uint seen[8] = {};
-        uint after = pos, code = pos < size ? strDecode(text, size, after) : 0;
+        uint after = pos, code = pos < size ? strDecodeImpl(text, size, after, true) : 0;
         uint queued = 0;
         bool seed = !found && (!pos || !(prog.anchored || prog.full));
         for (uint index = 0; index < active + uint(seed); ++index) {
@@ -748,7 +765,7 @@ kernel void str_regex(device const uchar *data [[buffer(0)]], device const uint 
             if (cap[0] == last && cap[1] == last) {
                 if (pos == size) break;
                 uint begin = pos;
-                strDecode(text, size, pos);
+                strDecodeImpl(text, size, pos, true);
                 strAppend(dst, written, text, begin, pos);
                 continue;
             }

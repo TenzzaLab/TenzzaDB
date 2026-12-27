@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The Unicode replacement and assertion matching changes are licensed under LicenseRef-MITNAR-1.0.
+// The Unicode replacement, escape and assertion matching changes are licensed under LicenseRef-MITNAR-1.0.
 // UTF-8 Codepoint-Aware GPU PikeVM / Thompson NFA Regex Engine & Fused List Ops:
 //   - Full Unicode character class ranges (e.g. Cyrillic, Greek, Latin-Extended)
 //   - REGEXP_MATCHES, REGEXP_FULL_MATCH, REGEXP_EXTRACT, REGEXP_REPLACE
@@ -7,6 +7,7 @@
 // Portable NVIDIA CUDA & AMD ROCm HIP (zero warp-width assumptions).
 #pragma once
 
+#include "common/text_and_format/regex_escape.hpp"
 #include "common/text_and_format/regex_fragment.hpp"
 #include "common/text_and_format/regex_replace.hpp"
 #include "common/text_and_format/unicode_case_strip_lut.hpp"
@@ -50,7 +51,8 @@ enum UniInstOp : uint8_t {
     kUiBot = 9u,        // '\A'
     kUiEot = 10u,       // '\z'
     kUiWordB = 11u,     // '\b'
-    kUiNotWordB = 12u   // '\B'
+    kUiNotWordB = 12u,  // '\B'
+    kUiByte = 13u       // '\C' consumes one byte, including UTF-8 continuation bytes
 };
 
 struct UniCpRange {
@@ -90,6 +92,7 @@ struct UniRegexProg {
     uint8_t fast_class_plus; // 1 iff pattern is pure greedy <kUiClass>+
     uint8_t fast_class_idx;  // class index for fast_class_plus
     uint8_t has_not_word_boundary;
+    uint8_t has_byte;
     UniInst inst[kUniMaxInst];
     UniCharClass classes[kUniMaxClasses];
     uint8_t rewrite[kUniMaxRewrite];
@@ -100,36 +103,8 @@ __host__ __device__ __forceinline__ uint32_t FoldUniLower(uint32_t cp) {
     return tenzza::common::text::utf8_case::Re2CaseFoldCanon(cp);
 }
 
-__host__ __device__ __forceinline__ uint32_t DecodeUtf8Step(const uint8_t *p, uint32_t pos,
-                                                            uint32_t len, uint32_t &step_out) {
-    const uint8_t b0 = p[pos];
-    if (b0 < 0x80u) {
-        step_out = 1u;
-        return static_cast<uint32_t>(b0);
-    }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 1u < len && (p[pos + 1u] & 0xC0u) == 0x80u) {
-        step_out = 2u;
-        return ((static_cast<uint32_t>(b0 & 0x1Fu) << 6u) |
-                static_cast<uint32_t>(p[pos + 1u] & 0x3Fu));
-    }
-    if ((b0 & 0xF0u) == 0xE0u && pos + 2u < len && (p[pos + 1u] & 0xC0u) == 0x80u &&
-        (p[pos + 2u] & 0xC0u) == 0x80u) {
-        step_out = 3u;
-        return ((static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
-                (static_cast<uint32_t>(p[pos + 1u] & 0x3Fu) << 6u) |
-                static_cast<uint32_t>(p[pos + 2u] & 0x3Fu));
-    }
-    if ((b0 & 0xF8u) == 0xF0u && pos + 3u < len && (p[pos + 1u] & 0xC0u) == 0x80u &&
-        (p[pos + 2u] & 0xC0u) == 0x80u && (p[pos + 3u] & 0xC0u) == 0x80u) {
-        step_out = 4u;
-        return ((static_cast<uint32_t>(b0 & 0x07u) << 18u) |
-                (static_cast<uint32_t>(p[pos + 1u] & 0x3Fu) << 12u) |
-                (static_cast<uint32_t>(p[pos + 2u] & 0x3Fu) << 6u) |
-                static_cast<uint32_t>(p[pos + 3u] & 0x3Fu));
-    }
-    step_out = 1u;
-    return static_cast<uint32_t>(b0);
-}
+using tenzza::common::text::DecodeRegexRune;
+using tenzza::common::text::kInvalidRegexRune;
 
 __device__ __forceinline__ bool MatchUniClassDev(const UniCharClass &cls, uint32_t cp, uint8_t ci) {
     bool hit = false;
@@ -173,6 +148,7 @@ struct UniCompiler {
         : pat(p), len(l), pos(0u), prog(pr), ok(true), next_group(1u), literal_mode(lit) {}
 
     using Frag = tenzza::common::text::RegexFragment;
+    bool quoted = false;
 
     uint8_t Emit(uint8_t op, uint8_t o1 = 255u, uint8_t o2 = 255u, uint8_t arg = 0u,
                  uint32_t cp = 0u) {
@@ -189,7 +165,7 @@ struct UniCompiler {
 
     Frag MakeSingle(uint8_t pc) {
         const uint8_t op = prog.inst[pc].op;
-        return Frag::Single(pc, op != kUiChar && op != kUiAny && op != kUiClass);
+        return Frag::Single(pc, op != kUiChar && op != kUiAny && op != kUiClass && op != kUiByte);
     }
 
     Frag Concat(const Frag &a, const Frag &b) { return a.Concat(prog.inst, b); }
@@ -207,55 +183,22 @@ struct UniCompiler {
         return idx;
     }
 
-    uint32_t ParseEscapeCp(bool &is_special_cls, uint8_t &cls_flag, bool &is_assert,
-                           uint8_t &assert_op) {
-        is_special_cls = false;
-        is_assert = false;
-        cls_flag = 0u;
-        assert_op = 0u;
-        if (pos >= len) { ok = false; return 0u; }
-        const uint8_t c = pat[pos++];
-        switch (c) {
-        case 'd': is_special_cls = true; cls_flag = 1u; return 0u;
-        case 'w': is_special_cls = true; cls_flag = 2u; return 0u;
-        case 's': is_special_cls = true; cls_flag = 4u; return 0u;
-        case 'D': is_special_cls = true; cls_flag = 8u; return 0u;
-        case 'W': is_special_cls = true; cls_flag = 16u; return 0u;
-        case 'S': is_special_cls = true; cls_flag = 32u; return 0u;
-        case 'n': return '\n';
-        case 'r': return '\r';
-        case 't': return '\t';
-        case 'f': return '\f';
-        case 'v': return '\v';
-        case 'A': is_assert = true; assert_op = kUiBot; return 0u;
-        case 'z': is_assert = true; assert_op = kUiEot; return 0u;
-        case 'b': is_assert = true; assert_op = kUiWordB; return 0u;
-        case 'B': is_assert = true; assert_op = kUiNotWordB; return 0u;
-        case 'p': case 'P': ok = false; return 0u;
-        case 'x': {
-            if (pos + 2u > len) { ok = false; return 0u; }
-            auto hv = [](uint8_t ch) -> int {
-                if (ch >= '0' && ch <= '9') return ch - '0';
-                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-                return -1;
-            };
-            const int h0 = hv(pat[pos]), h1 = hv(pat[pos + 1u]);
-            if (h0 < 0 || h1 < 0) { ok = false; return 0u; }
-            pos += 2u;
-            return static_cast<uint32_t>((h0 << 4) | h1);
+    uint32_t ParseEscapeCp(bool &is_class, uint8_t &mask, bool &is_op, uint8_t &op) {
+        using E = tenzza::common::text::RegexEscape;
+        const auto esc = tenzza::common::text::ReadRegexEscape(pat, len, pos);
+        if (esc.kind == E::Invalid) ok = false;
+        is_class = esc.kind == E::PerlClass;
+        mask = is_class ? static_cast<uint8_t>(esc.value) : 0u;
+        is_op = true;
+        switch (esc.kind) {
+        case E::BeginText: op = kUiBot; break;
+        case E::EndText: op = kUiEot; break;
+        case E::WordBoundary: op = kUiWordB; break;
+        case E::NotWordBoundary: op = kUiNotWordB; break;
+        case E::AnyByte: op = kUiByte; break;
+        default: is_op = false; break;
         }
-        default:
-            if (c >= '1' && c <= '9') { ok = false; return 0u; } // backrefs unsupported
-            if (c >= 0x80u) {
-                --pos;
-                uint32_t st = 0u;
-                const uint32_t cp = DecodeUtf8Step(pat, pos, len, st);
-                pos += st;
-                return cp;
-            }
-            return static_cast<uint32_t>(c);
-        }
+        return esc.value;
     }
 
     Frag ParseCharClass() {
@@ -308,7 +251,7 @@ struct UniCompiler {
                 if (is_cls) { cls.ascii_flags |= cfl; continue; }
             } else {
                 uint32_t st = 0u;
-                cp1 = DecodeUtf8Step(pat, pos, len, st);
+                cp1 = DecodeRegexRune(pat, pos, len, st);
                 pos += st;
             }
             if (pos + 1u < len && pat[pos] == '-' && pat[pos + 1u] != ']') {
@@ -322,7 +265,7 @@ struct UniCompiler {
                     if (!ok || is_cls2 || is_ass2) { ok = false; break; }
                 } else {
                     uint32_t st = 0u;
-                    cp2 = DecodeUtf8Step(pat, pos, len, st);
+                    cp2 = DecodeRegexRune(pat, pos, len, st);
                     pos += st;
                 }
                 push_range(cp1, cp2);
@@ -360,6 +303,12 @@ struct UniCompiler {
 
     Frag ParseAtom() {
         if (!ok || pos >= len) return Frag{};
+        if (quoted) {
+            uint32_t step = 1u;
+            const uint32_t cp = DecodeRegexRune(pat, pos, len, step);
+            pos += step;
+            return MakeSingle(Emit(kUiChar, 255u, 255u, 0u, prog.ci ? FoldUniLower(cp) : cp));
+        }
         const uint8_t c = pat[pos];
         if (c == '(') {
             ++pos;
@@ -423,7 +372,7 @@ struct UniCompiler {
             return MakeSingle(Emit(kUiChar, 255u, 255u, 0u, prog.ci ? FoldUniLower(cp) : cp));
         }
         uint32_t st = 0u;
-        const uint32_t cp = DecodeUtf8Step(pat, pos, len, st);
+        const uint32_t cp = DecodeRegexRune(pat, pos, len, st);
         pos += st;
         return MakeSingle(Emit(kUiChar, 255u, 255u, 0u, prog.ci ? FoldUniLower(cp) : cp));
     }
@@ -433,7 +382,8 @@ struct UniCompiler {
         Frag f = ParseAtom();
         if (!ok) return f;
         const uint8_t inst_after = static_cast<uint8_t>(prog.num_inst);
-        if (pos >= len) return f;
+        tenzza::common::text::SkipRegexQuotes(pat, len, pos, quoted);
+        if (quoted || pos >= len) return f;
         const uint8_t q = pat[pos];
         if (q == '*' || q == '+' || q == '?') {
             ++pos;
@@ -487,7 +437,9 @@ struct UniCompiler {
 
     Frag ParseSeq() {
         Frag acc{};
-        while (ok && pos < len && pat[pos] != '|' && pat[pos] != ')') {
+        while (ok && pos < len) {
+            tenzza::common::text::SkipRegexQuotes(pat, len, pos, quoted);
+            if (pos == len || (!quoted && (pat[pos] == '|' || pat[pos] == ')'))) break;
             Frag item = ParseQuant();
             if (!ok) return Frag{};
             if (item.num_out != 0u) acc = Concat(acc, item);
@@ -523,7 +475,7 @@ struct UniCompiler {
             uint32_t p = 0u;
             while (ok && p < len) {
                 uint32_t st = 0u;
-                const uint32_t cp = DecodeUtf8Step(pat, p, len, st);
+                const uint32_t cp = DecodeRegexRune(pat, p, len, st);
                 p += st;
                 acc = Concat(acc, MakeSingle(Emit(kUiChar, 255u, 255u, 0u,
                                                   prog.ci ? FoldUniLower(cp) : cp)));
@@ -581,6 +533,7 @@ inline bool CompileUniRegexHost(const char *pat, uint32_t pat_len, const char *o
     if (!comp.Compile()) return false;
     for (uint32_t i = 0; i < prog_out.num_inst; ++i) {
         if (prog_out.inst[i].op == kUiNotWordB) prog_out.has_not_word_boundary = 1u;
+        if (prog_out.inst[i].op == kUiByte) prog_out.has_byte = 1u;
     }
     if (group_idx >= kUniMaxCaptures) return false;
     if (op_mode == kUniModeReplace) {
@@ -618,7 +571,7 @@ inline bool CompileUniRegexHost(const char *pat, uint32_t pat_len, const char *o
 
 template <uint32_t kMaxSlots>
 struct UniThreadT {
-    uint8_t pc;
+    uint8_t pc, remaining;
     int32_t slots[kMaxSlots];
 };
 
@@ -696,8 +649,10 @@ __device__ __forceinline__ void AddUniThreadDev(const UniRegexProg &prog, const 
                 } else { ovf = true; }
             }
         } else {
+            if (ins.op != kUiByte && ins.op != kUiMatch && pos < len && (s[pos] & 0xC0u) == 0x80u) continue;
             if (count < kUniMaxThreads) {
                 list[count].pc = pc;
+                list[count].remaining = 0u;
                 for (uint32_t i = 0u; i < nslots; ++i) list[count].slots[i] = cur_slots[i];
                 ++count;
             } else {
@@ -725,10 +680,10 @@ __device__ __noinline__ bool FindUniRegexMatchDev(const UniRegexProg &prog, cons
     AddUniThreadDev<kMaxSlots>(prog, s, pos, len, 0u, init_slots, nslots, cur, cur_n, vis, ovf);
 
     while (true) {
-        uint32_t step = 0u;
-        uint32_t cp = 0u;
-        const bool at_end = (pos >= len);
-        if (!at_end) cp = DecodeUtf8Step(s, pos, len, step);
+        uint32_t width = 0u;
+        const bool at_end = pos >= len;
+        const uint32_t cp = at_end ? 0u : DecodeRegexRune(s, pos, len, width);
+        const uint32_t step = prog.has_byte ? 1u : width;
 
         uint32_t nxt_n = 0u;
         uint64_t nvis[2] = {0ULL, 0ULL};
@@ -742,11 +697,13 @@ __device__ __noinline__ bool FindUniRegexMatchDev(const UniRegexProg &prog, cons
                 }
                 continue;
             }
-            // RE2 assertions are byte based, but a consuming instruction
-            // can never start inside a UTF-8 codepoint.
-            if (at_end || (s[pos] & 0xC0u) == 0x80u) continue;
+            if (at_end) continue;
             bool ok_ch = false;
-            if (ins.op == kUiChar) {
+            if (cur[t].remaining || ins.op == kUiByte) {
+                ok_ch = true;
+            } else if (cp == kInvalidRegexRune) {
+                continue;
+            } else if (ins.op == kUiChar) {
                 const uint32_t mcp = (prog.ci != 0u) ? FoldUniLower(cp) : cp;
                 ok_ch = (mcp == ins.cp);
             } else if (ins.op == kUiAny) {
@@ -755,6 +712,8 @@ __device__ __noinline__ bool FindUniRegexMatchDev(const UniRegexProg &prog, cons
                 ok_ch = MatchUniClassDev(prog.classes[ins.arg], cp, prog.ci);
             }
             if (ok_ch) {
+                if (prog.has_byte && ins.op != kUiByte &&
+                    tenzza::common::text::HoldRegexRune(cur[t], width, nxt, nxt_n, ovf)) continue;
                 AddUniThreadDev<kMaxSlots>(prog, s, pos + step, len, ins.out1, cur[t].slots, nslots,
                                            nxt, nxt_n, nvis, ovf);
             }
@@ -836,9 +795,8 @@ __device__ __forceinline__ int64_t CountExtractAllOrSplitDev(const UniRegexProg 
         uint32_t p = 0u;
         while (p < len) {
             uint32_t st = 1u;
-            const uint32_t cp =
-                (s[p] < 0x80u) ? static_cast<uint32_t>(s[p]) : DecodeUtf8Step(s, p, len, st);
-            const bool m = MatchUniClassDev(cls, cp, prog.ci);
+            const uint32_t cp = DecodeRegexRune(s, p, len, st);
+            const bool m = cp != kInvalidRegexRune && MatchUniClassDev(cls, cp, prog.ci);
             if (m && !in_run) ++runs;
             in_run = m;
             p += st;

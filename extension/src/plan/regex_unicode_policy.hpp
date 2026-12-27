@@ -1,8 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Escape validation changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Eligibility for the Unicode PikeVM used by fused string-list operations.
 #pragma once
 
 #include "plan/func_alias_canonical.hpp"
+#include "../../../engine/common/text_and_format/regex_escape.hpp"
 #include "re2/re2.h"
 
 #include <algorithm>
@@ -24,15 +26,8 @@ inline bool CanCompileUnicodeRegex(const std::string &pat, const std::string *re
     }
     if (lit_mode) return pat.size() <= 120u;
     // Conservatively bound UniRegexProg (128 insts, 16 classes, 32 ranges/class, 10 captures, 32 outs).
-    // The Unicode VM treats unknown escaped letters as ordinary letters. RE2
-    // assigns meaning to quoting, octal, bell, byte escapes and properties.
-    auto supported_escape = [](char c) {
-        if (c >= '0' && c <= '9') return false;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
-            return std::strchr("dDwWsSnrtfvAzbBx", c) != nullptr;
-        return c != 0;
-    };
-    auto hx = [](char h) -> int { return (h >= '0' && h <= '9') ? (h - '0') : ((h >= 'a' && h <= 'f') ? (h - 'a' + 10) : ((h >= 'A' && h <= 'F') ? (h - 'A' + 10) : -1)); };
+    using E = ::tenzza::common::text::RegexEscape;
+    bool quoted = false;
     auto dec = [&](size_t &p) -> uint32_t {
         unsigned char b = static_cast<unsigned char>(pat[p++]);
         uint32_t cp = (b < 0x80u) ? b : ((b >= 0xF0u) ? (b & 7u) : ((b >= 0xE0u) ? (b & 15u) : (b & 31u)));
@@ -41,14 +36,18 @@ inline bool CanCompileUnicodeRegex(const std::string &pat, const std::string *re
     };
     uint32_t est = 3u, grps = 1u, clss = 0u, outs = 1u, last = 1u; std::vector<uint32_t> gs;
     for (size_t i = 0u; i < pat.size(); ++i) {
+        ::tenzza::common::text::SkipRegexQuotes(pat.data(), pat.size(), i, quoted);
+        if (i == pat.size()) break;
         if ((static_cast<unsigned char>(pat[i]) & 0xC0u) == 0x80u) continue;
         const char c = pat[i];
-        if (c == '\\') {
-            if (++i >= pat.size()) return false;
-            const char nx = pat[i];
-            if (!supported_escape(nx)) return false;
-            if (nx == 'x') { if (i + 2u >= pat.size() || hx(pat[i + 1u]) < 0 || hx(pat[i + 2u]) < 0) return false; i += 2u; }
-            if (std::strchr("dDwWsS", nx)) ++clss;
+        if (quoted) {
+            ++est; last = 1u;
+        } else if (c == '\\') {
+            ++i;
+            const auto esc = ::tenzza::common::text::ReadRegexEscape(pat.data(), pat.size(), i);
+            if (esc.kind == E::Invalid) return false;
+            if (esc.kind == E::PerlClass) ++clss;
+            --i;
             ++est; last = 1u;
         } else if (c == '[') {
             ++clss; ++i; uint32_t rngs = 0u; bool first = true, cl = false;
@@ -56,12 +55,11 @@ inline bool CanCompileUnicodeRegex(const std::string &pat, const std::string *re
             auto cc_cp = [&](bool &is_cls, bool allow_cls, uint32_t &cp) -> bool {
                 is_cls = false; if (i >= pat.size()) return false;
                 if (pat[i] != '\\') { cp = dec(i); return true; }
-                if (++i >= pat.size()) return false;
-                const char nx = pat[i++];
-                if (!supported_escape(nx) || std::strchr("AzbB", nx)) return false;
-                if (std::strchr("dDwWsS", nx)) { is_cls = true; return allow_cls; }
-                if (nx == 'x') { if (i + 2u > pat.size() || hx(pat[i]) < 0 || hx(pat[i + 1u]) < 0) return false; cp = static_cast<uint32_t>((hx(pat[i]) << 4) | hx(pat[i + 1u])); i += 2u; return true; }
-                cp = (nx == 'n') ? '\n' : (nx == 'r') ? '\r' : (nx == 't') ? '\t' : (nx == 'f') ? '\f' : (nx == 'v') ? '\v' : (--i, dec(i));
+                ++i;
+                const auto esc = ::tenzza::common::text::ReadRegexEscape(pat.data(), pat.size(), i);
+                if (esc.kind == E::PerlClass) { is_cls = true; return allow_cls; }
+                if (esc.kind != E::Literal) return false;
+                cp = esc.value;
                 return true;
             };
             while (i < pat.size()) {

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Strict rune matching changes are licensed under MITNAR-1.0. Original terms are preserved.
 // GPU device helpers, Thompson-NFA / PikeVM evaluators, and row/dict pushdown
 // kernels for the Tier-1 General GPU NFA Regex Operator (MATCHES, FULL_MATCH,
 // EXTRACT, REPLACE). Included by engine/string/regex_nfa.hip.
@@ -222,6 +223,7 @@ inline bool PostProcessNfaProgHost(const TenzzaRegexNfaSpec &spec, NfaProgramDev
 
 __device__ __forceinline__ bool NfaInstMatchesCpExact(const NfaProgramDev &prog, const NfaInst &ins,
                                                       uint32_t cp) {
+    if (cp == tenzza::common::text::kInvalidRegexRune) return false;
     switch (ins.op) {
     case kNfaOpByte:
     case kNfaOpUtf8Lit: return cp == ins.arg;
