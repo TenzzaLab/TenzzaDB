@@ -1320,6 +1320,15 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             return ExprGpuCapability::NATIVE_GPU;
         }
         const std::string name = CanonicalizeDuckDbFuncName(fn.function.name);
+        // These zero-input generators draw from DuckDB's connection-local RNG.
+        // Keep the volatile admission veto and account for every selected row.
+        if (!opts.reject_volatile && fn.children.empty() && fn.function.init_local_state &&
+            fn.function.stability == FunctionStability::VOLATILE &&
+            ((fn.return_type.id() == LogicalTypeId::DOUBLE && name == "random") ||
+             (fn.return_type.id() == LogicalTypeId::UUID &&
+              (name == "uuid" || name == "gen_random_uuid" || name == "uuidv4" || name == "uuidv7")))) {
+            return ExprGpuCapability::ALLOWED_MASKED_HOST;
+        }
         if (name == "levenshtein") {
             for (size_t i = 0u; i < fn.children.size(); ++i) {
                 std::string ccoll;
