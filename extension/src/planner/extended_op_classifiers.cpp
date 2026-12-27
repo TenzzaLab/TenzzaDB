@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking and top-k changes are licensed under LicenseRef-MITNAR-1.0.
+// Aggregate semantics and ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure planner-side extended operator classifiers, window frame/range/default AST
 // extractors, aggregate capability/distinct/HLL/relational-ext/temporal validators,
 // and ExecNode IR builders (Slice S-5B1d).
@@ -900,7 +900,23 @@ bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba) {
            l == "entropy" || l == "regr_count";
 }
 
+::tenzza::common::ordered_float::Kind OrderedFloatOp(const BoundAggregateExpression &ba) {
+    namespace fp = ::tenzza::common::ordered_float;
+    if (!ba.order_bys || ba.order_bys->orders.empty() || ba.children.size() != 1u ||
+        !ba.children[0] || ba.return_type.id() != LogicalTypeId::DOUBLE) return fp::None;
+    const LogicalTypeId type = ba.children[0]->return_type.id();
+    if (type != LogicalTypeId::FLOAT && type != LogicalTypeId::DOUBLE) return fp::None;
+    const std::string name = CanonicalFuncName(ba);
+    if (name == "sum" || name == "sum_no_overflow") return fp::Sum;
+    if (name == "avg") return fp::Avg;
+    if (name == "fsum" || name == "kahan_sum" || name == "sumkahan") return fp::FSum;
+    if (name == "favg") return fp::FAvg;
+    if (name == "product") return fp::Product;
+    return fp::None;
+}
+
 bool IsHllExtAggregate(const BoundAggregateExpression &ba) {
+    if (OrderedFloatOp(ba)) return !ba.IsDistinct();
     if (IsRelationalExtAggregate(ba)) return true;
     const std::string l = CanonicalFuncName(ba);
     if (l == "approx_count_distinct" || l == "hll") return true;
@@ -927,7 +943,7 @@ bool IsFastNativeHllExtNodeEligible(const ExecNode &node) {
         const BoundAggregateExpression &ba = node.expressions[a]->Cast<BoundAggregateExpression>();
         const std::string l = CanonicalFuncName(ba);
         const bool is_hll = (l == "approx_count_distinct" || l == "hll"), is_pe = (l == "product" || l == "entropy");
-        if ((!is_hll && !is_pe) || (is_pe && ba.IsDistinct()) || ba.children.size() != 1u || !ba.children[0] ||
+        if (OrderedFloatOp(ba) || (!is_hll && !is_pe) || (is_pe && ba.IsDistinct()) || ba.children.size() != 1u || !ba.children[0] ||
             ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) return false;
     }
     return true;
@@ -982,6 +998,8 @@ HllExtScalarOpKind ClassifyHllExtScalarOp(const std::string &lname, TenzzaAggOpK
 
 HllExtDispatchInfo ClassifyHllExtAggDispatch(const BoundAggregateExpression &ba, std::vector<CreateSortKeyItem> &sort_items_out) {
     HllExtDispatchInfo info; sort_items_out.clear();
+    info.ordered_float_op = OrderedFloatOp(ba);
+    if (info.ordered_float_op) { info.kind = HllExtDispatchKind::ORDERED_FLOAT; return info; }
     if (IsRelationalExtAggregate(ba)) { info.kind = HllExtDispatchKind::RELATIONAL_EXT; return info; }
     const std::string l = CanonicalFuncName(ba);
     if (l == "approx_count_distinct" || l == "hll" || l == "product" || l == "entropy") {
@@ -1045,6 +1063,7 @@ bool IsIdempotentDistinctAggName(const std::string &l) {
 
 bool IsCustomDistinctAggregate(const BoundAggregateExpression &ba) {
     if (!ba.IsDistinct() || IsHllExtAggregate(ba)) return false;
+    if (OrderedFloatOp(ba)) return true;
     const std::string l = CanonicalFuncName(ba);
     if (l == "count" && ba.children.size() >= 2u) return true;
     if ((l == "min" || l == "max") && ba.children.size() == 2u && ba.return_type.id() == LogicalTypeId::LIST) return true;
@@ -1135,7 +1154,7 @@ void ClassifyCustomDistinctAggLayout(const BoundAggregateExpression &ba, bool &i
     const bool is_two_arg = (l == "corr" || l == "covar_pop" || l == "covar_samp" || IsArgMinMaxAggName(l) || IsRegrAggName(l));
     allow_null0_out = (l == "arg_min_null" || l == "arg_max_null");
     nval_out = is_multi_cnt_out ? ba.children.size() : (is_two_arg ? 2u : 1u);
-    has_ord_out = (ba.order_bys && !ba.order_bys->orders.empty() && !IsOrderInsensitiveAggName(l));
+    has_ord_out = OrderedFloatOp(ba) || (ba.order_bys && !ba.order_bys->orders.empty() && !IsOrderInsensitiveAggName(l));
 }
 
 // 6. Relational-Ext Pure Classifiers & Scalar Param Validators

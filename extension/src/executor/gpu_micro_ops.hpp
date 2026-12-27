@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal and date quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// Aggregate semantics and ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Header-only fluent GPU micro-op builders, dense-GID batched aggregate runner,
 // compaction/sort/RLE/TZDB helpers shared across executor TUs.
 // Strict -std=c++11; zero optimizer/ includes; all helpers inline in gpu_micro.
 #pragma once
 
 #include "../../../engine/common/semantics/quantile_rank.hpp"
+#include "../../../engine/common/semantics/ordered_float.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/m6_longtail_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
@@ -216,12 +217,16 @@ inline DeviceColumn BroadcastGroupCol(ExecRuntimeState &st, const DeviceColumn &
 }
 
 struct BatchedDenseGidAgg {
-    struct Item { TenzzaAggOpKind op; const DeviceColumn *val, *ord; const uint64_t *fmask; TenzzaAggExtSpec ext; LogicalType lt; TenzzaDType dt; bool zero; };
+    struct Item { int32_t op; const DeviceColumn *val, *ord; const uint64_t *fmask; TenzzaAggExtSpec ext; LogicalType lt; TenzzaDType dt; bool zero; };
     std::vector<Item> items;
     BatchedDenseGidAgg &Add(TenzzaAggOpKind op, const DeviceColumn *v, const LogicalType &lt, TenzzaDType dt,
                             bool zero = false, const DeviceColumn *o = nullptr, const uint64_t *fm = nullptr, const TenzzaAggExtSpec *ex = nullptr) {
-        Item it{op, v, o, fm, TenzzaAggExtSpec{}, lt, dt, zero}; if (ex) it.ext = *ex;
+        Item it{static_cast<int32_t>(op), v, o, fm, TenzzaAggExtSpec{}, lt, dt, zero}; if (ex) it.ext = *ex;
         items.push_back(std::move(it)); return *this;
+    }
+    BatchedDenseGidAgg &AddOrderedFloat(::tenzza::common::ordered_float::Kind op, const DeviceColumn &v) {
+        items.push_back(Item{op, &v, nullptr, nullptr, TenzzaAggExtSpec{}, LogicalType::DOUBLE, TENZZA_DTYPE_F64, false});
+        return *this;
     }
     std::vector<DeviceColumn> Run(ExecRuntimeState &st, const DeviceColumn &gid, uint64_t total_groups, bool ungrp, const char *tag = nullptr) const {
         const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
@@ -242,7 +247,7 @@ struct BatchedDenseGidAgg {
         if (!ungrp) (void)push_c(gid);
         std::vector<TenzzaAggSpec> as(A); std::vector<TenzzaAggExtSpec> es(A);
         for (size_t a = 0u; a < A; ++a) {
-            as[a] = TenzzaAggSpec{}; as[a].agg_op = static_cast<int32_t>(items[a].op); es[a] = items[a].ext;
+            as[a] = TenzzaAggSpec{}; as[a].agg_op = items[a].op; es[a] = items[a].ext;
             if (items[a].val) as[a].value_col_idx = push_c(*items[a].val);
             if (items[a].ord) es[a].order_col_idx = push_c(*items[a].ord);
             if (items[a].fmask) { as[a].has_filter_mask = 1u; as[a].d_filter_bitmask_or_null = items[a].fmask; }

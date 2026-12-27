@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and ordered reduction changes are licensed under LicenseRef-MITNAR-1.0.
 // Extended planner admission & pattern recognition for unified GPU FragmentPushdown:
 //   - Extended aggregates (ARG_MIN/ARG_MAX, BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR,
 //     SUM/AVG(DISTINCT), scalar QUANTILE_CONT/QUANTILE_DISC/MEDIAN, CORR/COVAR_POP/COVAR_SAMP;
@@ -16,6 +16,7 @@
 
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/expr_text_format.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -570,14 +571,15 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
     const bool allow_m4_order_by =
         (lname_pre == "string_agg" || lname_pre == "group_concat" || lname_pre == "listagg" ||
          lname_pre == "list" || lname_pre == "array_agg" || lname_pre == "list_agg");
-    const bool allow_sort_order_by =
+    const bool ordered_float = OrderedFloatOp(agg_expr) != ::tenzza::common::ordered_float::None;
+    const bool allow_sort_order_by = ordered_float ||
         (lname_pre == "mode" || lname_pre == "any_value" || lname_pre == "arbitrary" ||
          lname_pre == "first" || lname_pre == "last" || lname_pre == "arg_min" ||
          lname_pre == "argmin" || lname_pre == "min_by" || lname_pre == "arg_max" ||
          lname_pre == "argmax" || lname_pre == "max_by" || lname_pre == "arg_min_null" ||
          lname_pre == "arg_max_null");
     const bool allow_order_by = allow_m4_order_by || allow_sort_order_by;
-    const bool allow_noop_order_by =
+    const bool allow_noop_order_by = !ordered_float &&
         (lname_pre == "count" || lname_pre == "count_star" || lname_pre == "sum" ||
          lname_pre == "sum_no_overflow" || lname_pre == "fsum" || lname_pre == "kahan_sum" ||
          lname_pre == "sumkahan" || lname_pre == "avg" || lname_pre == "favg" ||
@@ -595,7 +597,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
          lname_pre == "regr_count" || lname_pre == "regr_avgx" || lname_pre == "regr_avgy" ||
          lname_pre == "regr_sxx" || lname_pre == "regr_syy" || lname_pre == "regr_sxy" ||
          lname_pre == "regr_slope" || lname_pre == "regr_intercept" || lname_pre == "regr_r2");
-    bool has_noop_order_by = false;
+    bool has_extended_order_by = false;
     if (agg_expr.order_bys && !agg_expr.order_bys->orders.empty()) {
         if (!allow_order_by && !allow_noop_order_by) {
             out_item.fail_reason =
@@ -625,8 +627,8 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                 return false;
             }
         }
-        if (allow_noop_order_by) {
-            has_noop_order_by = true;
+        if (allow_noop_order_by || ordered_float) {
+            has_extended_order_by = true;
         }
     }
 
@@ -705,7 +707,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             return false;
         }
         out_item.agg_op = TENZZA_AGG_OP_COUNT_STAR;
-        out_item.is_extended_op = has_noop_order_by;
+        out_item.is_extended_op = has_extended_order_by;
         out_item.supported = true;
         return true;
     }
@@ -722,7 +724,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         }
         out_item.agg_op = is_distinct ? TENZZA_AGG_OP_COUNT_DISTINCT : TENZZA_AGG_OP_COUNT;
         out_item.is_extended_op =
-            has_noop_order_by ||
+            has_extended_order_by ||
             (is_distinct && agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL);
         out_item.supported = true;
         return true;
@@ -761,7 +763,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.agg_op = (rid == LogicalTypeId::FLOAT || rid == LogicalTypeId::DOUBLE)
                                   ? TENZZA_AGG_OP_SUM_F64
                                   : TENZZA_AGG_OP_SUM_I128;
-            if (has_noop_order_by) {
+            if (has_extended_order_by) {
                 out_item.is_extended_op = true;
             }
         }
@@ -808,7 +810,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.is_extended_op = true;
         } else {
             out_item.agg_op = TENZZA_AGG_OP_AVG;
-            if (has_noop_order_by) {
+            if (has_extended_order_by) {
                 out_item.is_extended_op = true;
             }
         }
@@ -838,7 +840,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         }
         out_item.agg_op = (lname == "min") ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX;
         out_item.is_extended_op =
-            is_distinct || has_noop_order_by ||
+            is_distinct || has_extended_order_by ||
             agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
         out_item.supported = true;
         return true;
@@ -879,7 +881,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         } else {
             out_item.agg_op = TENZZA_AGG_OP_STDDEV_POP;
         }
-        if (is_distinct || has_noop_order_by) {
+        if (is_distinct || has_extended_order_by) {
             out_item.is_extended_op = true;
         }
         out_item.supported = true;

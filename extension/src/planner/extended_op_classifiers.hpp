@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal quantile and top-k changes are licensed under LicenseRef-MITNAR-1.0.
+// Aggregate semantics and ranking changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure planner-side extended operator classifiers, window frame/range/default AST
 // extractors, aggregate capability/distinct/HLL/relational-ext/temporal validators,
 // and ExecNode IR builders (Slice S-5B1d).
 // Strict -std=c++11; ZERO executor/ or optimizer/ includes (SC-12); ZERO SC-08 violations.
 #pragma once
 
+#include "../../../engine/common/semantics/ordered_float.hpp"
 #include "plan/exec_ir.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/fragment_pushdown.hpp"
@@ -100,10 +101,11 @@ void CollectFramedAggNeededBindings(const BoundAggregateExpression &ba_proto,
 enum class HllExtScalarOpKind : uint8_t { NONE = 0, HLL = 1, PRODUCT = 2, ENTROPY = 3 };
 enum class HllExtDispatchKind : uint8_t {
     UNSUPPORTED = 0, RELATIONAL_EXT = 1, SCALAR_HLL_PROD_ENTROPY = 2,
-    SORT_KEY_ARG_MIN_MAX = 3, ORDERED_PICK = 4, ORDERED_MODE = 5, NON_DOUBLE_MULTI_QUANTILE_CONT = 6
+    SORT_KEY_ARG_MIN_MAX = 3, ORDERED_PICK = 4, ORDERED_MODE = 5, NON_DOUBLE_MULTI_QUANTILE_CONT = 6, ORDERED_FLOAT = 7
 };
 struct HllExtDispatchInfo {
     HllExtDispatchKind kind;
+    ::tenzza::common::ordered_float::Kind ordered_float_op = ::tenzza::common::ordered_float::None;
     bool flip_direction, pick_last, keep_null_x;
     HllExtDispatchInfo() : kind(HllExtDispatchKind::UNSUPPORTED), flip_direction(false), pick_last(false), keep_null_x(false) {}
 };
@@ -112,6 +114,7 @@ bool IsOrderedPickAggName(const std::string &lname);
 bool TryMatchCreateSortKeyArg(const Expression &expr, std::vector<CreateSortKeyItem> &out_items);
 bool IsNonDoubleMultiQuantileCont(const BoundAggregateExpression &ba);
 bool IsZeroOnEmptyAggregate(const BoundAggregateExpression &ba);
+::tenzza::common::ordered_float::Kind OrderedFloatOp(const BoundAggregateExpression &ba);
 bool IsHllExtAggregate(const BoundAggregateExpression &ba);
 bool IsFastNativeHllExtNodeEligible(const ExecNode &node);
 uint64_t ComputeFastHllInitGroupCap(const ExecNode &node, uint64_t input_rows);

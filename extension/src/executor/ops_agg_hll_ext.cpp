@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// The decimal quantile and ordered reduction changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for bit-exact DuckDB 1.3.0 HLL (APPROX_COUNT_DISTINCT),
 // PRODUCT, ENTROPY, native create_sort_key ordered ARG_MIN/ARG_MAX, ordered
 // ANY_VALUE/ARBITRARY/FIRST/LAST, ordered MODE / WITHIN GROUP, and non-DOUBLE
@@ -193,16 +193,18 @@ DeviceColumn RunOrderedArgPickOnGpu(ExecRuntimeState &state, const DeviceTable &
     return (out.logical_type != ba.return_type) ? CastColumnOnGpu(state, out, ba.return_type) : std::move(out);
 }
 
-DeviceColumn RunOrderedModeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                 const DeviceColumn &dense_gid, uint64_t total_groups,
-                                 bool is_ungrouped, const BoundAggregateExpression &ba) {
+DeviceColumn RunOrderedUnaryOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                   const DeviceColumn &dense_gid, uint64_t total_groups,
+                                   bool is_ungrouped, const BoundAggregateExpression &ba,
+                                   const HllExtDispatchInfo &disp) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
-    if (!api.HasAggMultiQuantileMode()) throw NotImplementedException("tenzza_agg_multi_quantile_mode_eval unavailable");
-    if (ba.children.empty() || !ba.children[0]) throw InternalException("Ordered MODE missing value child expression");
+    const bool numeric = disp.kind == HllExtDispatchKind::ORDERED_FLOAT;
+    if (!numeric && !api.HasAggMultiQuantileMode()) throw NotImplementedException("tenzza_agg_multi_quantile_mode_eval unavailable");
+    if (ba.children.empty() || !ba.children[0]) throw InternalException("Ordered unary aggregate missing value");
     if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL)
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
-    if (ba.IsDistinct()) {
+    if (!numeric && ba.IsDistinct()) {
         std::vector<CreateSortKeyItem> items;
         ExtractOrderBySortKeyItems(*ba.order_bys, items);
         return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, items, false, false, false);
@@ -226,12 +228,25 @@ DeviceColumn RunOrderedModeOnGpu(ExecRuntimeState &state, const DeviceTable &inp
     ApplyFilterMaskIfPresent(state, input, ba.filter.get(), all_cols, cur_rows);
     if (cur_rows == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
+    if (cur_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw NotImplementedException("Ordered aggregate exceeds signed row-id capacity");
     DeviceBuffer d_perm; uint64_t sorted_n = 0ULL;
     BuildOrderSortPerm(state, nullptr, ord_cols, ord_flags, cur_rows, d_perm, sorted_n);
     if (sorted_n == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
     DeviceColumn sorted_val = GatherColumn(val_col, d_perm.As<int32_t>(), sorted_n, false, state.device_id);
     EnsureFlatIfRef(sorted_val, state.device_id);
+    if (numeric) {
+        // Sorting the active input once gives each group its requested row
+        // order. The grouped reducer preserves that order within each group.
+        if (sorted_val.logical_type.id() != LogicalTypeId::DOUBLE)
+            sorted_val = CastColumnOnGpu(state, sorted_val, LogicalType::DOUBLE);
+        DeviceColumn sorted_gid;
+        if (!is_ungrouped)
+            sorted_gid = GatherColumn(gid_cur, d_perm.As<int32_t>(), sorted_n, false, state.device_id);
+        return BatchedDenseGidAgg().AddOrderedFloat(disp.ordered_float_op, sorted_val)
+            .RunOne(state, sorted_gid, total_groups, is_ungrouped, "agg.ordered_float");
+    }
     DeviceColumn sorted_gid_u32;
     if (!is_ungrouped) {
         sorted_gid_u32 = CastColumnOnGpu(state, GatherColumn(gid_cur, d_perm.As<int32_t>(), sorted_n, false, state.device_id),
@@ -439,7 +454,8 @@ DeviceColumn RunSingleHllExtAggOnGpu(ExecRuntimeState &state, const DeviceTable 
     }
     if (disp.kind == HllExtDispatchKind::SORT_KEY_ARG_MIN_MAX || disp.kind == HllExtDispatchKind::ORDERED_PICK)
         return RunOrderedArgPickOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, items, disp.flip_direction, disp.pick_last, disp.keep_null_x);
-    if (disp.kind == HllExtDispatchKind::ORDERED_MODE) return RunOrderedModeOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
+    if (disp.kind == HllExtDispatchKind::ORDERED_MODE || disp.kind == HllExtDispatchKind::ORDERED_FLOAT)
+        return RunOrderedUnaryOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba, disp);
     if (disp.kind == HllExtDispatchKind::NON_DOUBLE_MULTI_QUANTILE_CONT) return RunNonDoubleMultiQuantileContOnGpu(state, input, dense_gid, total_groups, is_ungrouped, ba);
     throw NotImplementedException("Unsupported HLL/extended aggregate: " + ba.function.name);
 }

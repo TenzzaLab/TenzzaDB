@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Ordered DISTINCT changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for general DISTINCT aggregates (STDDEV/VAR/MEDIAN/QUANTILE/
 // MODE/BIT_XOR/FSUM/FAVG, multi-argument COUNT(DISTINCT a, b, ...)), idempotent DISTINCT
 // normalization, and order-insensitive ORDER BY normalization.
@@ -158,17 +159,21 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
         } else { scols = std::move(prep); sflags = ord_flags; }
         DeviceBuffer d_perm(cur_rows * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
         SortKeysToPerm(state, scols, sflags, cur_rows, d_perm.As<uint32_t>(), sn);
-        ord_cols.clear();
-        for (size_t c = 0u; c < cols.size(); ++c) cols[c] = GatherColumn(cols[c], d_perm.As<int32_t>(), sn, false, state.device_id);
+        for (auto *col : all_ptrs) *col = GatherColumn(*col, d_perm.As<int32_t>(), sn, false, state.device_id);
         cur_rows = sn;
-    } else ord_cols.clear();
+    }
 
-    std::vector<DeviceColumn> dkeys; dkeys.reserve((is_ungrouped ? 0u : 1u) + nval);
+    // DuckDB binds sort expressions as additional arguments of a sorted
+    // aggregate. Equal values can yield different keys, e.g. signbit(±0).
+    // Keep the minimum sorted position of each complete DISTINCT tuple.
+    std::vector<DeviceColumn> dkeys; dkeys.reserve((is_ungrouped ? 0u : 1u) + nval + ord_cols.size());
     if (!is_ungrouped) dkeys.push_back(ShareColumn(cols[0]));
     for (size_t i = 0u; i < nval; ++i) dkeys.push_back(ShareColumn(cols[1u + i]));
+    for (auto &col : ord_cols) dkeys.push_back(std::move(col));
     DeviceBuffer d_rep; DeviceColumn dedup_ord_pos; uint64_t dedup_rows = 0ULL;
     if (!RunRepRowDedupInternal(state, dkeys, cur_rows, d_rep, dedup_rows, has_ord ? &dedup_ord_pos : nullptr))
         throw NotImplementedException("GPU deduplication failed for custom DISTINCT aggregate");
+    dkeys.clear();
     const int32_t *rep_ids = has_ord ? dedup_ord_pos.data.As<int32_t>() : d_rep.As<int32_t>();
 
     if (is_multi_cnt) {

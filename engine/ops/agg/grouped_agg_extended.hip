@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
+// Floating mean and ordered reduction changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure native GPU Extended GPU Grouped & Ungrouped Aggregation Engine:
 //   - Public C ABI entrypoint: tenzza_agg_eval_ext
 //   - Mixed standard and extended aggregate batches with checked, ordered,
@@ -35,12 +35,14 @@ namespace {
 
 inline bool IsExtendedAggOp(int32_t op) {
     return (op >= TENZZA_AGG_OP_ARG_MIN && op <= TENZZA_AGG_OP_AVG_INTERVAL) ||
-           (op >= TENZZA_AGG_OP_APPROX_COUNT_DISTINCT && op <= TENZZA_AGG_OP_ENTROPY);
+           (op >= TENZZA_AGG_OP_APPROX_COUNT_DISTINCT && op <= TENZZA_AGG_OP_ENTROPY) ||
+           ordered_float::Supported(op);
 }
 
 inline bool IsValidExtAggOp(int32_t op) {
     return (op >= TENZZA_AGG_OP_COUNT_STAR && op <= TENZZA_AGG_OP_AVG_INTERVAL) ||
-           (op >= TENZZA_AGG_OP_APPROX_COUNT_DISTINCT && op <= TENZZA_AGG_OP_ENTROPY);
+           (op >= TENZZA_AGG_OP_APPROX_COUNT_DISTINCT && op <= TENZZA_AGG_OP_ENTROPY) ||
+           ordered_float::Supported(op);
 }
 
 inline bool IsBitwiseIntDType(int32_t dt) {
@@ -1843,6 +1845,11 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
             }
             const int32_t vdt = ad.val_col.dtype;
             switch (as.agg_op) {
+            case ordered_float::Sum:
+            case ordered_float::Avg:
+            case ordered_float::FSum:
+            case ordered_float::FAvg:
+            case ordered_float::Product:
             case TENZZA_AGG_OP_FSUM:
             case TENZZA_AGG_OP_FAVG:
                 if (vdt != TENZZA_DTYPE_F64) return TENZZA_AGG_ERR_UNSUPPORTED;
@@ -2244,6 +2251,11 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
             arc = EvalOrdinalAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr, num_rows,
                                  out_groups, dst, tracker);
             break;
+        case ordered_float::Sum:
+        case ordered_float::Avg:
+        case ordered_float::FSum:
+        case ordered_float::FAvg:
+        case ordered_float::Product:
         case TENZZA_AGG_OP_FSUM:
         case TENZZA_AGG_OP_FAVG:
         case TENZZA_AGG_OP_AVG_CHECKED_I128:

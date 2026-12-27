@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Ordered floating-point changes are licensed under LicenseRef-MITNAR-1.0.
 // Order-sensitive aggregates over the row-to-group mapping of the current
 // batch. The group id already represents the full, null-aware key tuple.
 #pragma once
@@ -6,6 +7,9 @@
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/grouped_agg_bivariate.hpp"
 #include "runtime/temporal_average.hpp"
+#include "common/semantics/ordered_float.hpp"
+#include "runtime/cancellation.hpp"
+#include "tenzza_version.h"
 
 namespace tenzza::agg {
 namespace {
@@ -114,25 +118,7 @@ __device__ inline uint64_t ExtGroupBegin(const uint64_t *order, uint64_t n, uint
     return lo;
 }
 
-struct ExtKahanState {
-    double sum, error;
-
-    __device__ void Add(double value) {
-        const double diff = value - error;
-        const double next = sum + diff;
-        error = (next - sum) - diff;
-        sum = next;
-    }
-
-    __device__ double Finalize(bool average, double count) const {
-        // Both fields form part of DuckDB's partial state. In particular,
-        // dropping a nonfinite correction can turn NaN into signed infinity.
-        ExtKahanState merged{};
-        merged.Add(sum);
-        merged.Add(error);
-        return average ? merged.sum / count + merged.error / count : merged.sum;
-    }
-};
+namespace ordered_float = tenzza::common::ordered_float;
 
 struct ExtKahanPeer {
     double *data;
@@ -259,8 +245,10 @@ template <bool kWide>
 __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                        const uint32_t *gids, const uint64_t *order,
                                        uint64_t rows, uint64_t groups, void *dst,
-                                       uint64_t *valid, uint32_t *flags, ExtKahanPeer peer) {
+                                       uint64_t *valid, uint32_t *flags, ExtKahanPeer peer,
+                                       const volatile uint32_t *cancel) {
     __shared__ uint64_t begin, end;
+    __shared__ uint32_t stop;
     __shared__ uint64_t lo[kBlockThreads];
     __shared__ int64_t hi[kWide ? kBlockThreads : 1u];
     __shared__ uint8_t seen[kBlockThreads];
@@ -273,9 +261,10 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
         __syncthreads();
         tenzza::runtime::semantics::SignedI128 total{0ULL, 0LL};
         tenzza::runtime::temporal::IntervalSum interval{};
-        ExtKahanState compensated{};
+        ordered_float::State fp{ad.agg_op == ordered_float::Product ? 1.0 : 0.0, 0.0};
         uint64_t n = 0ULL;
         for (uint64_t base = begin; base < end; base += kBlockThreads) {
+            if (tid == 0u) stop = tenzza::runtime::DeviceCancelFlagTripped(cancel);
             const uint64_t i = base + tid;
             seen[tid] = 0u;
             if (i < end) {
@@ -295,6 +284,7 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
                 }
             }
             __syncthreads();
+            if (stop) return;
             if (tid == 0u) {
                 for (uint32_t j = 0u; j < kBlockThreads; ++j) {
                     if (!seen[j]) continue;
@@ -309,7 +299,7 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
                                 atomicOr(flags + 1u, 1u);
                         }
                     } else {
-                        compensated.Add(tenzza::runtime::semantics::BitsToDouble(lo[j]));
+                        fp.Update(ad.agg_op, tenzza::runtime::semantics::BitsToDouble(lo[j]));
                     }
                     ++n;
                 }
@@ -333,11 +323,13 @@ __global__ void ExtOrderedReduceKernel(GaggAggDesc ad, const uint64_t *global_fi
                     static_cast<TenzzaI128 *>(dst)[g] = TenzzaI128{total.lo, total.hi};
                 }
             } else {
-                const double answer = n ? compensated.Finalize(ad.agg_op == TENZZA_AGG_OP_FAVG,
-                                                                static_cast<double>(n)) : 0.0;
-                static_cast<double *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF64(answer);
+                const bool direct = ordered_float::Supported(ad.agg_op);
+                const double count = static_cast<double>(n);
+                const double answer = !n ? 0.0 : direct ? fp.FinalizeOrdered(ad.agg_op, count)
+                                                        : fp.Finalize(ad.agg_op == TENZZA_AGG_OP_FAVG, count);
+                static_cast<double *>(dst)[g] = direct ? answer : tenzza::runtime::semantics::CanonicalizeF64(answer);
                 if (peer.data) {
-                    const double other = n ? compensated.Finalize(ad.agg_op == TENZZA_AGG_OP_FSUM,
+                    const double other = n ? fp.Finalize(ad.agg_op == TENZZA_AGG_OP_FSUM,
                                                                    static_cast<double>(n)) : 0.0;
                     peer.data[g] = tenzza::runtime::semantics::CanonicalizeF64(other);
                     if (n && peer.valid) AtomicOrU64(peer.valid + (g >> 6u), 1ULL << (g & 63u));
@@ -434,11 +426,13 @@ inline int32_t EvalOrderedAgg(hipStream_t stream, uint8_t *meta, const GaggAggSe
     if (wide_result || timetz || ad.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
         ExtOrderedReduceKernel<true><<<grid, kBlockThreads, 0, stream>>>(
             ad, global_filter, gids, order.As<uint64_t>(), rows, groups,
-            dst->d_data, dst->d_valid_bits, flags.As<uint32_t>(), peer);
+            dst->d_data, dst->d_valid_bits, flags.As<uint32_t>(), peer,
+            tenzza::runtime::GetActiveThreadCancelFlag());
     } else {
         ExtOrderedReduceKernel<false><<<grid, kBlockThreads, 0, stream>>>(
             ad, global_filter, gids, order.As<uint64_t>(), rows, groups,
-            dst->d_data, dst->d_valid_bits, flags.As<uint32_t>(), peer);
+            dst->d_data, dst->d_valid_bits, flags.As<uint32_t>(), peer,
+            tenzza::runtime::GetActiveThreadCancelFlag());
     }
     uint32_t status[2]{};
     if (HipFail(hipGetLastError()) ||
@@ -446,6 +440,7 @@ inline int32_t EvalOrderedAgg(hipStream_t stream, uint8_t *meta, const GaggAggSe
         !SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     guard.Disarm();
     std::memcpy(status, meta, sizeof(status));
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     if (status[1]) return TENZZA_AGG_ERR_OVERFLOW;
     publish(status[0] != 0u);
     return TENZZA_AGG_OK;

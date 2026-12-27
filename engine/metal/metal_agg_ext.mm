@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking and interpolation changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile and ordered reduction changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Apple Silicon UMA implementation of tenzza_agg_eval_ext covering all 47
 // TenzzaAggOpKind operations (including bit-exact DuckDB 1.3.0 HLL++ APPROX_COUNT_DISTINCT,
 // PRODUCT, ENTROPY, Welford VAR/STDDEV/CORR/COVAR, Kahan FSUM/FAVG, QUANTILE_CONT/DISC,
 // ARG_MIN/MAX[_NULL], SUM/AVG_DISTINCT, AVG_DISCRETE, AVG_TIMETZ, AVG_INTERVAL).
+#include "common/semantics/ordered_float.hpp"
 #include "common/semantics/quantile_wide.hpp"
 #include "common/semantics/quantile_date.hpp"
 #include "metal_context.hpp"
@@ -29,6 +30,7 @@
 namespace m8 {
 namespace {
 
+namespace ordered_float = tenzza::common::ordered_float;
 using SemI128 = tenzza::common::semantics::SignedI128;
 
 inline bool bitValid(const uint64_t *bits, uint64_t r) {
@@ -587,7 +589,8 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
         const auto &as = plan->aggs[a];
         const int32_t op = as.agg_op;
         if ((op < TENZZA_AGG_OP_COUNT_STAR || op > TENZZA_AGG_OP_AVG_INTERVAL) &&
-            (op < TENZZA_AGG_OP_APPROX_COUNT_DISTINCT || op > TENZZA_AGG_OP_ENTROPY)) {
+            (op < TENZZA_AGG_OP_APPROX_COUNT_DISTINCT || op > TENZZA_AGG_OP_ENTROPY) &&
+            !ordered_float::Supported(op)) {
             return TENZZA_AGG_ERR_INVALID_ARG;
         }
         if (as.collation_is_non_binary) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
@@ -1147,29 +1150,26 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                     }
                 }
             }
-        } else if (op == TENZZA_AGG_OP_FSUM || op == TENZZA_AGG_OP_FAVG) {
+        } else if (ordered_float::Supported(op) || op == TENZZA_AGG_OP_FSUM || op == TENZZA_AGG_OP_FAVG) {
+            const bool direct = ordered_float::Supported(op);
+            if (direct && (vc.effDType() != TENZZA_DTYPE_F64 || dst.dtype != TENZZA_DTYPE_F64 ||
+                           as.val_transform != TENZZA_AGG_VAL_IDENTITY)) return TENZZA_AGG_ERR_UNSUPPORTED;
             for (uint64_t g = 0; g < G; ++g) {
-                double sum = 0.0, comp = 0.0;
+                ordered_float::State fp{op == ordered_float::Product ? 1.0 : 0.0, 0.0};
                 uint64_t cnt = 0ull;
                 for (uint32_t i = grpOffsets[g]; i < grpOffsets[g + 1u]; ++i) {
+                    if (!(i & 1023u) && m8::cancelled()) return TENZZA_ERR_CANCELLED;
                     const uint32_t r = grpRows[i];
                     double x = 0.0;
                     if (!rowActive(r) || !vc.readF64(r, x)) continue;
+                    fp.Update(op, x);
                     ++cnt;
-                    double t = sum + x;
-                    if (std::isfinite(t)) {
-                        if (std::fabs(sum) >= std::fabs(x)) comp += (sum - t) + x;
-                        else comp += (x - t) + sum;
-                    } else {
-                        comp = 0.0;
-                    }
-                    sum = t;
                 }
                 if (!cnt) { anyNull = true; zeroOutSlot(dst.d_data, dst.dtype, g); }
                 else {
-                    double res = sum + comp;
-                    if (op == TENZZA_AGG_OP_FAVG) res /= double(cnt);
-                    writeF64Out(dst.d_data, dst.dtype, g, tenzza::common::semantics::CanonicalizeF64(res));
+                    const double res = direct ? fp.FinalizeOrdered(op, double(cnt))
+                                              : fp.Finalize(op == TENZZA_AGG_OP_FAVG, double(cnt));
+                    writeF64Out(dst.d_data, dst.dtype, g, direct ? res : tenzza::common::semantics::CanonicalizeF64(res));
                     setOutBit(dst.d_valid_bits, g);
                 }
             }
