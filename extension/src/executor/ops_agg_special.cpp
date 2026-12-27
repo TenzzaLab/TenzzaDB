@@ -4,6 +4,7 @@
 // Strict -std=c++11; ZERO SC-08 violations (canonical function naming via CanonicalFuncName).
 
 #include "executor/ops_internal.hpp"
+#include "executor/operators/agg_sink.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/composite_keys.hpp"
@@ -39,7 +40,7 @@ namespace ops_detail {
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 
-bool TryPrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_node,
+bool PrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_node,
                                      DeviceTable &input_out, std::vector<DeviceColumn> &pre_eval_keys_out,
                                      std::vector<uint8_t> &has_pre_eval_key_out, bool &empty_result_out) {
     empty_result_out = false; pre_eval_keys_out.clear(); has_pre_eval_key_out.clear();
@@ -51,7 +52,7 @@ bool TryPrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &ag
     StoreScanSource src;
     std::vector<StoreColSpec> scan_out_specs, final_out_specs;
     if (!TryPeelCondCaseScanChain(agg_node, proj_chain, extra_filter, scan_node) ||
-        !TryResolveStoreScanSource(state, *scan_node, src) || src.total_rows == 0ULL ||
+        !ResolveStoreScanSource(state, *scan_node, src) || src.total_rows == 0ULL ||
         src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
         !ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) return false;
 
@@ -75,8 +76,8 @@ bool TryPrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &ag
     const size_t num_keys = agg_node.groups.size();
     std::unordered_map<uint32_t, DeviceColumn> resident_refs;
     bool has_sel = false; DeviceBuffer d_surv_ids, direct_bm; uint64_t surviving = src.total_rows;
-    if (!TryEvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, resident_refs,
-                                            has_sel, d_surv_ids, surviving, nullptr, false, false, true, &direct_bm)) return false;
+    if (!EvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, resident_refs,
+                                         has_sel, d_surv_ids, surviving, nullptr, false, false, true, &direct_bm, nullptr)) return false;
     if (has_sel && surviving == 0ULL) { empty_result_out = true; return true; }
     if (has_sel && !direct_bm.Empty() && surviving > src.total_rows / 4ULL && surviving > kMaxDirectRowIdsCompactVarcharRows) {
         std::vector<DeviceColumn> fcols;
@@ -235,7 +236,7 @@ uint64_t EffectiveSurvivingRows(const DeviceTable &t) {
 }
 } // namespace
 
-bool TryExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &node,
+bool ExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &node,
                                          const DeviceTable *precomputed_input_or_null,
                                          const GroupedAggExecOptions *override_opts, DeviceTable &out_table) {
     CompositeCountDistinctPlan cp;
@@ -285,7 +286,7 @@ bool TryExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode
     std::vector<DeviceColumn> efields; efields.reserve(M);
     for (size_t i = 0u; i < M; ++i)
         efields.push_back(MakeTemporalComparisonKey(state, EvaluateExprOnGpu(state, fsrc, *cp.comp_fields[i], ExprLoweringSite::GROUP_BY_KEY)));
-    if (!cp.comp_via_proj && M == 2u) { DeviceColumn packed; if (TryPackTwoFieldStructToU64OnGpu(state, efields[0], efields[1], packed)) return false; }
+    if (!cp.comp_via_proj && M == 2u) { DeviceColumn packed; if (PackTwoFieldStructToU64OnGpu(state, efields[0], efields[1], packed)) return false; }
 
     DeviceTable s1; s1.row_count = agg_in.row_count; s1.device_id = state.device_id; ShareFilterBitmaskMeta(agg_in, s1);
     s1.columns.reserve(num_keys + M + num_aggs);

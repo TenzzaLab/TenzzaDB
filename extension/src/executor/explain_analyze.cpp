@@ -35,7 +35,7 @@ void CopyCStringFixed(char *dst, size_t dst_cap, const std::string &src) {
     dst[n] = '\0';
 }
 
-bool TryQueryMemArbitratorStats(int32_t device_id, TenzzaMemoryArbitratorStats &out) {
+bool QueryMemArbitratorStats(int32_t device_id, TenzzaMemoryArbitratorStats &out) {
     std::memset(&out, 0, sizeof(out));
     const bool any_loaded = NativeEngineBackend::IsEngineLoadedNow() ||
                             IsPrimitivesEngineLoadedNow() ||
@@ -55,7 +55,7 @@ void TenzzaLastProfileJsonScalar(DataChunk &args, ExpressionState &state, Vector
     (void)args;
     std::string json_str, text_str;
     GetLastProfileFromContext(state.GetContext(), json_str, text_str);
-    if (json_str.empty()) json_str = EmptyGpuProfileJson();
+    json_str = AugmentProfileJsonWithAttribution(json_str.empty() ? EmptyGpuProfileJson() : std::move(json_str), PlanAttributionMeta());
     result.Reference(Value(json_str));
 }
 
@@ -101,7 +101,7 @@ void TenzzaMemoryStatsFunction(ClientContext & /*context*/, TableFunctionInput &
     auto &gstate = input.global_state->Cast<TenzzaMemoryStatsGlobalState>();
     if (gstate.finished) return;
     TenzzaMemoryArbitratorStats st;
-    (void)TryQueryMemArbitratorStats(0, st);
+    (void)QueryMemArbitratorStats(0, st);
 
     const uint64_t u64_vals[17] = {
         st.total_vram_bytes,        st.effective_budget_bytes,  st.store_live_bytes,
@@ -178,7 +178,7 @@ GpuProfileCollector::GpuProfileCollector(int32_t device_id)
         if (papi.profiler_begin_query(&h) == TENZZA_OK) handle_ = h;
     }
     TenzzaMemoryArbitratorStats st;
-    if (TryQueryMemArbitratorStats(device_id_, st)) {
+    if (QueryMemArbitratorStats(device_id_, st)) {
         query_start_spill_total_ = st.spill_out_bytes_total;
     }
 }
@@ -220,7 +220,7 @@ uint32_t GpuProfileCollector::PushNode(const char *op_name, uint64_t est_ndv) {
         frame.start_rg_loaded = ss->rg_loaded.load(std::memory_order_relaxed);
     }
     TenzzaMemoryArbitratorStats mst;
-    if (TryQueryMemArbitratorStats(device_id_, mst)) {
+    if (QueryMemArbitratorStats(device_id_, mst)) {
         frame.start_spill_total = mst.spill_out_bytes_total;
         frame.start_scratch_live = mst.scratch_live_bytes;
     }
@@ -272,7 +272,7 @@ void GpuProfileCollector::PopNode(uint64_t rows_out, const std::string &fallback
     uint64_t peak_scratch = 0ULL;
     uint64_t spill_delta = frame.spill_bytes;
     TenzzaMemoryArbitratorStats mst;
-    if (TryQueryMemArbitratorStats(device_id_, mst)) {
+    if (QueryMemArbitratorStats(device_id_, mst)) {
         peak_scratch = std::max(mst.scratch_live_bytes, mst.query_peak_bytes);
         if (mst.spill_out_bytes_total > frame.start_spill_total) {
             spill_delta = std::max(spill_delta, mst.spill_out_bytes_total - frame.start_spill_total);
@@ -357,6 +357,8 @@ void GpuProfileCollector::RecordHostFallbackReason(const std::string &reason) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!reason.empty()) host_fallback_reasons_.push_back(reason);
 }
+void GpuProfileCollector::RecordNodeAttribution(const ExecNode &node) { std::lock_guard<std::mutex> lk(mu_); MergePlanAttributionFromNode(attr_meta_, node); }
+ScopedGpuProfileNode::ScopedGpuProfileNode(GpuProfileCollector *c, const char *op, const ExecNode &n) : ScopedGpuProfileNode(c, op, n.has_estimated_cardinality ? n.estimated_cardinality : 0ULL) { if (c != nullptr) c->RecordNodeAttribution(n); }
 
 uint32_t GpuProfileCollector::BeginGpuSpanOnActiveNode(TenzzaProfilerSpanKind kind,
                                                        TenzzaStream stream) {
@@ -421,7 +423,7 @@ GpuProfileSnapshot GpuProfileCollector::Finalize() {
         total_spill += snap.nodes[i].spill_bytes;
     }
     TenzzaMemoryArbitratorStats mst;
-    if (TryQueryMemArbitratorStats(device_id_, mst)) {
+    if (QueryMemArbitratorStats(device_id_, mst)) {
         peak_scratch = std::max(peak_scratch, std::max(mst.query_peak_bytes, mst.scratch_live_bytes));
         if (mst.spill_out_bytes_total > query_start_spill_total_) {
             total_spill = std::max(total_spill, mst.spill_out_bytes_total - query_start_spill_total_);
@@ -433,7 +435,7 @@ GpuProfileSnapshot GpuProfileCollector::Finalize() {
     snap.plan_telemetry = plan_telemetry_;
     snap.aqe_triggers = aqe_triggers_;
     snap.host_fallback_reasons = host_fallback_reasons_;
-    snap.json = FormatGpuProfileJson(snap);
+    snap.json = AugmentProfileJsonWithAttribution(FormatGpuProfileJson(snap), attr_meta_);
     snap.text = FormatGpuProfileText(snap);
     snap.compact_tree = FormatGpuProfileCompactSummary(snap);
     snap.valid = true;

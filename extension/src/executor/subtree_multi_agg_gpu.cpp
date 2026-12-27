@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -39,61 +40,25 @@ using namespace subtree_multi_agg_detail;
 // ============================================================================
 
 bool FixedCountRowCmp(const TenzzaFixedCountRow &a, const TenzzaFixedCountRow &b) {
-    if (a.count != b.count) {
-        return a.count > b.count;
-    }
-    if (a.is_null != b.is_null) {
-        return !a.is_null;
-    }
+    if (a.count != b.count) return a.count > b.count;
+    if (a.is_null != b.is_null) return !a.is_null;
     return a.key < b.key;
 }
 
 // Merge GPU output rows where a CASE_MAP key column had SQL NULLs (key_null==1 -> key==0).
 // Returns false if merging is impossible (CASE_MAP saw NULLs AND COUNT(DISTINCT) is present).
-bool FixupCaseMapNullGroups(const FragmentSubtreeMultiAggSpec &spec,
-                            SubtreeMaterializedResult &res) {
-    const size_t nk = spec.keys.size();
-    const size_t na = spec.aggs.size();
-    if (nk == 0 || res.num_rows == 0) {
-        return true;
-    }
-    bool has_case_key = false;
-    for (size_t k = 0; k < nk; ++k) {
-        if (spec.keys[k].wrapper_kind == SubtreeMultiAggKeyWrapperKind::CASE_MAP) {
-            has_case_key = true;
-            break;
-        }
-    }
-    if (!has_case_key) {
-        return true;
-    }
-
+bool FixupCaseMapNullGroups(const FragmentSubtreeMultiAggSpec &spec, SubtreeMaterializedResult &res) {
+    const size_t nk = spec.keys.size(), na = spec.aggs.size();
+    if (nk == 0 || res.num_rows == 0) return true;
     const size_t stride = res.col_stride;
     bool any_case_null = false;
-    for (size_t k = 0; k < nk; ++k) {
-        if (spec.keys[k].wrapper_kind != SubtreeMultiAggKeyWrapperKind::CASE_MAP) {
-            continue;
-        }
+    for (size_t k = 0; k < nk && !any_case_null; ++k) {
+        if (spec.keys[k].wrapper_kind != SubtreeMultiAggKeyWrapperKind::CASE_MAP) continue;
         const uint8_t *nulls = res.key_nulls_buf.get() + k * stride;
-        for (size_t g = 0; g < res.num_rows; ++g) {
-            if (nulls[g] != 0u) {
-                any_case_null = true;
-                break;
-            }
-        }
-        if (any_case_null) {
-            break;
-        }
+        for (size_t g = 0; g < res.num_rows; ++g) { if (nulls[g] != 0u) { any_case_null = true; break; } }
     }
-    if (!any_case_null) {
-        return true;
-    }
-
-    for (size_t a = 0; a < na; ++a) {
-        if (spec.aggs[a].gpu_agg.kind == TENZZA_MA_AGG_COUNT_DISTINCT_I64) {
-            return false;
-        }
-    }
+    if (!any_case_null) return true;
+    for (size_t a = 0; a < na; ++a) if (spec.aggs[a].gpu_agg.kind == TENZZA_MA_AGG_COUNT_DISTINCT_I64) return false;
 
     struct MergedAcc {
         uint64_t lo[TENZZA_RES_MULTI_AGG_MAX_AGGS];
@@ -230,7 +195,7 @@ std::vector<int> BuildMaxOutLadder(const FragmentSubtreeMultiAggSpec &spec, uint
         if (ub == 0ULL) {
             all_small = false;
         } else if (domain_prod <= 65536ULL) {
-            domain_prod *= ub;
+            domain_prod = (ub > 65536ULL / domain_prod) ? 65537ULL : (domain_prod * ub);
         }
         if (spec.keys[k].gpu_key.transform == TENZZA_MA_KEY_IDENTITY) {
             const auto tid = spec.keys[k].col_type.id();
@@ -241,7 +206,7 @@ std::vector<int> BuildMaxOutLadder(const FragmentSubtreeMultiAggSpec &spec, uint
         }
     }
 
-    const uint64_t max_possible = std::min<uint64_t>(total_rows + 1ULL, 36000000ULL);
+    const uint64_t max_possible = (total_rows >= 36000000ULL) ? 36000000ULL : (total_rows + 1ULL);
     if (all_small && domain_prod <= 65536ULL) {
         const int cap = static_cast<int>(
             std::min<uint64_t>(max_possible, std::max<uint64_t>(domain_prod, 64ULL)));
@@ -311,8 +276,10 @@ bool ExecuteGpuSubtree(ClientContext &ctx, DuckTableEntry &dt,
     const uint64_t table_hash = ComputeSubtreeGpuTableHash(dt);
 
     // Pattern B fast path: tenzza_agg_res_fixed_count_topn
-    if (spec.is_topn_count && HasAggResFixedCountTopNApi()) {
-        const unsigned window = spec.topn_offset + spec.topn_limit;
+    const uint64_t topn_window64 = static_cast<uint64_t>(spec.topn_offset) + static_cast<uint64_t>(spec.topn_limit);
+    if (spec.is_topn_count && HasAggResFixedCountTopNApi() &&
+        topn_window64 > 0ULL && topn_window64 <= static_cast<uint64_t>(std::numeric_limits<unsigned>::max())) {
+        const unsigned window = static_cast<unsigned>(topn_window64);
         std::vector<TenzzaFixedCountRow> buf(window);
         unsigned written = 0;
         const int rc = DispatchAggResFixedCountTopN(
@@ -679,7 +646,7 @@ void WriteAggColumn(Vector &vec, const SubtreeMultiAggAggOutput &a,
         return;
     }
 
-    throw InternalException("Unsupported aggregate kind in FragmentSubtreeMultiAgg");
+    throw InternalException("[OWNER:EXECUTOR_EXEC] Unsupported aggregate kind in FragmentSubtreeMultiAgg");
 }
 
 void MaterializeResultIntoCollection(ClientContext &ctx,
@@ -727,11 +694,11 @@ void ExecuteFragmentSubtreeMultiAgg(ExecutionContext &exec_ctx,
     tenzza::SetStorageBackend("duckdb");
 
     if (!spec.bind_data) {
-        throw InternalException("FragmentSubtreeMultiAgg missing table scan bind data");
+        throw InternalException("[OWNER:EXECUTOR_EXEC] FragmentSubtreeMultiAgg missing table scan bind data");
     }
     auto &bind = spec.bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable()) {
-        throw InternalException("FragmentSubtreeMultiAgg requires DuckDB table storage");
+        throw InternalException("[OWNER:EXECUTOR_EXEC] FragmentSubtreeMultiAgg requires DuckDB table storage");
     }
     auto &dt = bind.table.Cast<DuckTableEntry>();
 

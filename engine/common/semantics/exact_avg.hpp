@@ -1,9 +1,17 @@
-#ifndef TENZZA_OPS_AGG_EXACT_AVG_HPP
-#define TENZZA_OPS_AGG_EXACT_AVG_HPP
+// SPDX-License-Identifier: Apache-2.0
+// Pure C++20 single-source-of-truth 80-bit extended-precision integer AVG division
+// matching DuckDB 1.3.0 AVG(BIGINT/HUGEINT/DECIMAL) 0-ULP bit-for-bit across
+// host C++20, NVIDIA CUDA, AMD ROCm HIP, and Apple Metal.
+#ifndef TENZZA_COMMON_SEMANTICS_EXACT_AVG_HPP
+#define TENZZA_COMMON_SEMANTICS_EXACT_AVG_HPP
 
-#include "runtime/duckdb_semantics.hpp"
+#include "common/port/gpu_qualifiers.hpp"
+#include "common/semantics/duckdb_semantics.hpp"
 
-namespace tenzza::agg {
+#include <cstdint>
+
+namespace tenzza::common::semantics {
+
 // Portable count-leading-zeros for non-zero uint64_t (CUDA, ROCm HIP, and Host C++).
 TENZZA_HD inline int ClzU64Portable(uint64_t x) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -24,7 +32,7 @@ TENZZA_HD inline int ClzU64Portable(uint64_t x) {
 
 // Exact 128-by-64 unsigned division for normalized divisor v >= 2^63 and u1 < v (Knuth Alg. D).
 TENZZA_HD inline uint64_t DivMod128By64Norm(uint64_t u1, uint64_t u0, uint64_t v,
-                                                      uint64_t &rem_out) {
+                                            uint64_t &rem_out) {
     constexpr uint64_t kBase32 = 1ULL << 32u;
     const uint64_t v1 = v >> 32u;
     const uint64_t v0 = v & 0xFFFFFFFFULL;
@@ -55,7 +63,7 @@ TENZZA_HD inline uint64_t DivMod128By64Norm(uint64_t u1, uint64_t u0, uint64_t v
 // division: round |sum| to 64-bit significand RNE -> 64-bit significand divide RNE ->
 // 53-bit IEEE-754 binary64 RNE. Matches DuckDB 1.3.0 AVG(BIGINT/HUGEINT) 0-ULP bit-for-bit.
 TENZZA_HD inline double DivI128ByU64ScaleToDoubleExact(
-    tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt, uint64_t scale_bits) {
+    SignedI128 sum, uint64_t cnt, uint64_t scale_bits) {
     if (cnt == 0ULL || (sum.hi == 0LL && sum.lo == 0ULL)) return 0.0;
 
     const bool neg = (sum.hi < 0LL);
@@ -104,7 +112,7 @@ TENZZA_HD inline double DivI128ByU64ScaleToDoubleExact(
         constexpr uint64_t half = 1ULL << 63u;
         const uint64_t factor = half | (scale_bits << 11u);
         uint64_t tail, mantissa;
-        tenzza::runtime::semantics::MulU64Wide(d_norm, factor, tail, mantissa);
+        MulU64Wide(d_norm, factor, tail, mantissa);
         d_msb += static_cast<int>(scale_bits >> 52u) - 1023;
         if (mantissa & half) {
             ++d_msb;
@@ -158,23 +166,40 @@ TENZZA_HD inline double DivI128ByU64ScaleToDoubleExact(
     const int biased = exp_q + 1023;
     const uint64_t sign_bits = neg ? (1ULL << 63u) : 0ULL;
     if (biased >= 2047) {
-        return tenzza::runtime::semantics::BitsToDouble(sign_bits | 0x7FF0000000000000ULL);
+        return BitsToDouble(sign_bits | 0x7FF0000000000000ULL);
     }
     if (biased <= 0) {
         const int rshift = 1 - biased;
-        if (rshift >= 54) return tenzza::runtime::semantics::BitsToDouble(sign_bits);
-        return tenzza::runtime::semantics::BitsToDouble(
-            sign_bits | (sig53 >> static_cast<uint32_t>(rshift)));
+        if (rshift >= 54) return BitsToDouble(sign_bits);
+        return BitsToDouble(sign_bits | (sig53 >> static_cast<uint32_t>(rshift)));
     }
     const uint64_t bits =
         sign_bits | (static_cast<uint64_t>(biased) << 52u) | (sig53 & 0x000FFFFFFFFFFFFFULL);
-    return tenzza::runtime::semantics::BitsToDouble(bits);
+    return BitsToDouble(bits);
 }
 
+} // namespace tenzza::common::semantics
+
+namespace tenzza::agg {
+
+using tenzza::common::semantics::ClzU64Portable;
+using tenzza::common::semantics::DivMod128By64Norm;
+using tenzza::common::semantics::DivI128ByU64ScaleToDoubleExact;
+
+// Defined in tenzza::agg to satisfy the forward declaration in agg_local_combiner.hpp
+// and re-exported into tenzza::common::semantics with zero ADL ambiguity.
 TENZZA_HD inline double DivI128ByU64ToDoubleExact(
-    tenzza::runtime::semantics::SignedI128 sum, uint64_t cnt) {
-    return DivI128ByU64ScaleToDoubleExact(sum, cnt, 0x3FF0000000000000ULL);
-}
+    tenzza::common::semantics::SignedI128 sum, uint64_t cnt) {
+    return tenzza::common::semantics::DivI128ByU64ScaleToDoubleExact(
+        sum, cnt, 0x3FF0000000000000ULL);
 }
 
-#endif // TENZZA_OPS_AGG_EXACT_AVG_HPP
+} // namespace tenzza::agg
+
+namespace tenzza::common::semantics {
+
+using tenzza::agg::DivI128ByU64ToDoubleExact;
+
+} // namespace tenzza::common::semantics
+
+#endif // TENZZA_COMMON_SEMANTICS_EXACT_AVG_HPP

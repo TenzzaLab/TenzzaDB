@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native GPU evaluator for DuckDB 1.3.0 BoundOperatorExpression(OPERATOR_TRY).
+// Native GPU evaluator for DuckDB 1.3.0 SQL TRY(...) (`BoundOperatorExpression::OPERATOR_TRY`).
 // Specialize null-propagating conversions, evaluate checked expressions with
 // row validity, then isolate residual execution errors on the active input.
-// Strict -std=c++11.
+// Strict -std=c++11; zero speculative Try* route-probing helpers.
 #pragma once
 
 #include "abi/column_bridge.hpp"
@@ -10,6 +10,7 @@
 #include "executor/expr_eval_dyn_dispatch.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "plan/expr_exec_plan.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "plan/gpu_capability_contract.hpp"
 
@@ -39,33 +40,35 @@ DeviceColumn ScatterCompactedColumnToMaskOnGpu(ExecRuntimeState &state,
                                                uint64_t total_rows);
 } // namespace expr_eval_detail
 
-namespace try_op_detail {
+namespace sql_try_op_detail {
 
-inline bool IsTryCatchableExecutionError(const std::exception &ex) {
+inline bool IsSqlTryCatchableExecutionError(const std::exception &ex) {
     ErrorData err(ex);
     return Exception::IsExecutionError(err.Type());
 }
 
-inline bool TryEvalGpuCatchable(ExecRuntimeState &state, const DeviceTable &tbl,
-                                const Expression &expr, const LogicalType &target_type,
-                                ExprLoweringSite site, DeviceColumn &out_col, bool isolate = false) {
+inline bool EvalSqlTryGpuCatchable(ExecRuntimeState &state, const DeviceTable &tbl,
+                                   const Expression &expr, const LogicalType &target_type,
+                                   ExprLoweringSite site, DeviceColumn &out_col,
+                                   bool isolate = false,
+                                   const CompiledExprNode *compiled_opt = nullptr) {
     try {
 #ifndef __APPLE__
         if (isolate) {
-            if (expr_eval_detail::TryEvalViaExprProgramLowerer(state, tbl, expr, site, out_col, true)) return true;
+            if (expr_eval_detail::EvalViaExprProgramLowerer(state, tbl, expr, site, out_col, true)) return true;
             if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-                dyn_dispatch::TryEvalNullableTemporalOnGpu(state, tbl, expr.Cast<BoundFunctionExpression>(),
-                                                           site, out_col)) return true;
+                dyn_dispatch::EvalNullableTemporalOnGpu(state, tbl, expr.Cast<BoundFunctionExpression>(),
+                                                        site, out_col)) return true;
         }
 #else
         (void)isolate;
 #endif
-        DeviceColumn res = EvaluateExprOnGpu(state, tbl, expr, site);
+        DeviceColumn res = EvaluateExprOnGpu(state, tbl, expr, site, compiled_opt);
         if (res.logical_type != target_type) res = CastColumnOnGpu(state, res, target_type);
         out_col = std::move(res);
         return true;
     } catch (const std::exception &ex) {
-        if (!IsTryCatchableExecutionError(ex)) throw;
+        if (!IsSqlTryCatchableExecutionError(ex)) throw;
         return false;
     }
 }
@@ -94,7 +97,7 @@ inline void LowerStrictConversions(Expression &expr) {
 
 // A failed cast must stay NULL even when a parent consumes ordinary NULLs.
 // Branch on the original input before conversion to keep COALESCE lazy.
-inline unique_ptr<Expression> LowerTryNullConsumer(const Expression &expr) {
+inline unique_ptr<Expression> LowerSqlTryNullConsumer(const Expression &expr) {
     const auto type = expr.GetExpressionType();
     const bool coalesce = type == ExpressionType::OPERATOR_COALESCE;
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
@@ -142,7 +145,7 @@ inline void RewriteExprRefsToDense(unique_ptr<Expression> &expr_ptr, const Devic
     if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF) {
         size_t slot = 0u;
         if (!fused_stage_op::ResolveBoundColSlot(input, *expr_ptr, slot) || col_to_dense[slot] < 0)
-            throw InternalException("OPERATOR_TRY failed to resolve column reference");
+            throw InternalException("[OWNER:EXECUTOR_EXEC] OPERATOR_TRY failed to resolve column reference");
         expr_ptr = make_uniq<BoundReferenceExpression>(expr_ptr->return_type, static_cast<idx_t>(col_to_dense[slot]));
         return;
     }
@@ -151,7 +154,7 @@ inline void RewriteExprRefsToDense(unique_ptr<Expression> &expr_ptr, const Devic
     });
 }
 
-inline DeviceColumn EvalTrySlab(ExecRuntimeState &state, const DeviceTable &tbl, const Expression &op) {
+inline DeviceColumn EvalSqlTrySlab(ExecRuntimeState &state, const DeviceTable &tbl, const Expression &op) {
     std::vector<const DeviceColumn *> cols;
     std::vector<LogicalType> types;
     for (const auto &col : tbl.columns) {
@@ -162,11 +165,11 @@ inline DeviceColumn EvalTrySlab(ExecRuntimeState &state, const DeviceTable &tbl,
     return dyn_dispatch::ExecuteHostExprSlabsOnDuckDb(state, op, cols, types, tbl.row_count);
 }
 
-inline DeviceColumn EvalTryRangeBinarySplit(ExecRuntimeState &state,
-                                            const DeviceTable &active_dense_tbl,
-                                            const BoundOperatorExpression &rewritten_op,
-                                            ExprLoweringSite site, uint64_t lo, uint64_t hi,
-                                            bool root_already_failed, uint32_t &splits_left) {
+inline DeviceColumn EvalSqlTryRangeBinarySplit(ExecRuntimeState &state,
+                                               const DeviceTable &active_dense_tbl,
+                                               const BoundOperatorExpression &rewritten_op,
+                                               ExprLoweringSite site, uint64_t lo, uint64_t hi,
+                                               bool root_already_failed, uint32_t &splits_left) {
     const uint64_t len = hi - lo;
     if (len == 0ULL) {
         return MakeAllNullColumnOnGpu(rewritten_op.return_type, 0ULL, state.device_id);
@@ -176,8 +179,8 @@ inline DeviceColumn EvalTryRangeBinarySplit(ExecRuntimeState &state,
                           : SliceTable(active_dense_tbl, lo, len, state.device_id);
     DeviceColumn gpu_res;
     if (!root_already_failed &&
-        TryEvalGpuCatchable(state, sub, *rewritten_op.children[0], rewritten_op.return_type, site,
-                            gpu_res)) {
+        EvalSqlTryGpuCatchable(state, sub, *rewritten_op.children[0], rewritten_op.return_type, site,
+                               gpu_res)) {
         return gpu_res;
     }
     if (len == 1ULL) {
@@ -185,7 +188,7 @@ inline DeviceColumn EvalTryRangeBinarySplit(ExecRuntimeState &state,
     }
     // Operators without a per-row error channel must not launch a kernel per
     // invalid value on dense failures. Count any remaining slab work explicitly.
-    if (!splits_left) return EvalTrySlab(state, sub, rewritten_op);
+    if (!splits_left) return EvalSqlTrySlab(state, sub, rewritten_op);
     --splits_left;
     const uint64_t mid = lo + len / 2ULL;
     vector<LogicalType> one_type(1, rewritten_op.return_type);
@@ -195,27 +198,33 @@ inline DeviceColumn EvalTryRangeBinarySplit(ExecRuntimeState &state,
         auto &part = parts[i];
         part.device_id = state.device_id;
         part.bindings = one_binding;
-        part.columns.push_back(EvalTryRangeBinarySplit(state, active_dense_tbl, rewritten_op, site,
-                                                       i ? mid : lo, i ? hi : mid, false, splits_left));
+        part.columns.push_back(EvalSqlTryRangeBinarySplit(state, active_dense_tbl, rewritten_op, site,
+                                                          i ? mid : lo, i ? hi : mid, false, splits_left));
         part.row_count = part.columns[0].row_count;
     }
     DeviceTable merged = ConcatDeviceTablesOnGpu(state, parts, one_type, one_binding);
     return std::move(merged.columns[0]);
 }
 
-} // namespace try_op_detail
+} // namespace sql_try_op_detail
 
-inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
+inline DeviceColumn EvalSqlTryOperatorOnGpu(
     ExecRuntimeState &state, const DeviceTable &input, const BoundOperatorExpression &op,
-    ExprLoweringSite site = ExprLoweringSite::PROJECTION) {
+    ExprLoweringSite site = ExprLoweringSite::PROJECTION,
+    const CompiledExprNode *compiled_opt = nullptr) {
     if (op.children.size() != 1u || !op.children[0]) {
-        throw InternalException("OPERATOR_TRY requires exactly 1 child expression");
+        throw InternalException("[OWNER:PLANNER_LOWER] OPERATOR_TRY requires exactly 1 child expression");
     }
     if (input.row_count == 0ULL) {
         return MakeAllNullColumnOnGpu(op.return_type, 0ULL, state.device_id);
     }
 
     const Expression &child = *op.children[0];
+    const CompiledExprNode *child_compiled =
+        (compiled_opt != nullptr && !compiled_opt->children.empty() && compiled_opt->children[0] &&
+         compiled_opt->children[0]->source_expr == &child)
+            ? compiled_opt->children[0].get()
+            : nullptr;
     plan::ExprCapabilityOptions opts;
     opts.reject_volatile = false;
     const bool masked_host = plan::ClassifyExprGpuCapability(child, nullptr, opts) == plan::ExprGpuCapability::UNSUPPORTED &&
@@ -229,9 +238,9 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
             (child.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
              CanonicalFuncName(child.Cast<BoundFunctionExpression>()) == "strptime")) {
             auto copy = child.Copy();
-            try_op_detail::LowerStrictConversions(*copy);
-            if (try_op_detail::TryEvalGpuCatchable(state, input, *copy, op.return_type, site, fast_res)) return fast_res;
-        } else if (try_op_detail::TryEvalGpuCatchable(state, input, child, op.return_type, site, fast_res)) {
+            sql_try_op_detail::LowerStrictConversions(*copy);
+            if (sql_try_op_detail::EvalSqlTryGpuCatchable(state, input, *copy, op.return_type, site, fast_res)) return fast_res;
+        } else if (sql_try_op_detail::EvalSqlTryGpuCatchable(state, input, child, op.return_type, site, fast_res, false, child_compiled)) {
             return fast_res;
         }
     }
@@ -241,7 +250,7 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
     bool all_resolved = true;
     expr_eval_detail::CollectReferencedInputCols(op, input, col_needed, all_resolved);
     if (!all_resolved) {
-        throw InternalException("OPERATOR_TRY references unresolved input column");
+        throw InternalException("[OWNER:EXECUTOR_EXEC] OPERATOR_TRY references unresolved input column");
     }
     std::vector<size_t> ref_cols;
     std::vector<int32_t> col_to_dense(input.columns.size(), -1);
@@ -252,7 +261,7 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
         }
     }
     unique_ptr<Expression> rewritten_ptr = op.Copy();
-    try_op_detail::RewriteExprRefsToDense(rewritten_ptr, input, col_to_dense);
+    sql_try_op_detail::RewriteExprRefsToDense(rewritten_ptr, input, col_to_dense);
     const BoundOperatorExpression &rewritten_op = rewritten_ptr->Cast<BoundOperatorExpression>();
 
     DeviceBuffer owned_ids;
@@ -286,18 +295,18 @@ inline DeviceColumn TryEvalBoundOperatorTryOnGpu(
 
     DeviceColumn active_res;
     if (masked_cast) {
-        active_res = try_op_detail::EvalTrySlab(state, active_dense, rewritten_op);
+        active_res = sql_try_op_detail::EvalSqlTrySlab(state, active_dense, rewritten_op);
     } else if (ref_cols.empty() && !rewritten_op.IsVolatile()) {
         active_res = MakeAllNullColumnOnGpu(op.return_type, active_dense.row_count, state.device_id);
     } else {
-        auto retry = try_op_detail::LowerTryNullConsumer(*rewritten_op.children[0]);
+        auto retry = sql_try_op_detail::LowerSqlTryNullConsumer(*rewritten_op.children[0]);
         if (!retry) {
             retry = rewritten_op.children[0]->Copy();
-            if (!masked_host) try_op_detail::LowerStrictConversions(*retry);
+            if (!masked_host) sql_try_op_detail::LowerStrictConversions(*retry);
         }
-        if (!try_op_detail::TryEvalGpuCatchable(state, active_dense, *retry, op.return_type, site, active_res, true)) {
+        if (!sql_try_op_detail::EvalSqlTryGpuCatchable(state, active_dense, *retry, op.return_type, site, active_res, true)) {
             uint32_t splits_left = 32u;
-            active_res = try_op_detail::EvalTryRangeBinarySplit(
+            active_res = sql_try_op_detail::EvalSqlTryRangeBinarySplit(
                 state, active_dense, rewritten_op, site, 0ULL, active_dense.row_count, true, splits_left);
         }
     }

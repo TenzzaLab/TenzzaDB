@@ -8,7 +8,8 @@
 #include "tenzza_expr_api.h"
 #include "tenzza_primitives_api.h"
 #include "../expr/expr_cast_spec.hpp"
-#include "../ops/agg/exact_avg.hpp"
+#include "../common/semantics/exact_avg.hpp"
+#include "../runtime/duckdb_semantics.hpp"
 #include <algorithm>
 #include <cstring>
 

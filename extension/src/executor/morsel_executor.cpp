@@ -118,7 +118,7 @@ DeviceColumn ComputeAvgI128DivExact(ExecRuntimeState &state, const DeviceColumn 
                                     const DeviceColumn &cnt_col, uint8_t avg_mode, uint8_t dec_scale) {
     if (sum_col.dtype != TENZZA_DTYPE_I128 || cnt_col.dtype != TENZZA_DTYPE_I64 ||
         sum_col.row_count != cnt_col.row_count || dec_scale > 38u)
-        throw InternalException("Invalid integer AVG partial state");
+        throw InternalException("[OWNER:EXECUTOR_EXEC] Invalid integer AVG partial state");
     const double factor = dec_scale ? Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[dec_scale]) : 1.0;
     uint64_t scale_bits;
     std::memcpy(&scale_bits, &factor, sizeof(scale_bits));
@@ -136,7 +136,7 @@ DeviceColumn agg_sink_detail::FinalizeMorselAvg(ExecRuntimeState &state, const D
                                                const DeviceColumn &cnt_col, const LogicalType &input_type) {
     if (sum_col.dtype == TENZZA_DTYPE_F64) return ComputeAvgDivOnGpu(state, sum_col, cnt_col);
     if (sum_col.dtype != TENZZA_DTYPE_I128 || sum_col.row_count != cnt_col.row_count)
-        throw InternalException("Invalid AVG partial state");
+        throw InternalException("[OWNER:EXECUTOR_EXEC] Invalid AVG partial state");
     const bool decimal = input_type.id() == LogicalTypeId::DECIMAL;
     const uint8_t scale = decimal ? DecimalType::GetScale(input_type) : 0u;
     const bool narrow = decimal ? DecimalType::GetWidth(input_type) <= 4u : input_type.id() == LogicalTypeId::SMALLINT;
@@ -148,7 +148,7 @@ uint64_t GetConfiguredMorselRows(ClientContext &context) {
     return scan_source_detail::ReadConfiguredMorselRows(context);
 }
 
-bool TryExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node, DeviceTable &out_table) {
+bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node, DeviceTable &out_table) {
     if (!state.use_morsel_pipeline) return false;
     std::vector<const ExecNode *> ops;
     const ExecNode *leaf = nullptr;
@@ -157,10 +157,10 @@ bool TryExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecN
     MorselMode mode = MorselMode::WholeResident; uint64_t mrows = 0ULL; uint32_t ns = 2u;
     if (!scan_source_detail::ResolveUnifiedMorselPlan(state, *leaf, mode, mrows, ns)) return false;
     PipelineStreamContext stream_ctx(static_cast<DeviceId>(state.device_id), ns, state.cancel_token_handle);
-    return scan_source_detail::TryExecuteScanFilterProjStageOnPipeline(state, root_node, stream_ctx, out_table);
+    return scan_source_detail::ExecuteScanFilterProjStageOnPipeline(state, root_node, stream_ctx, out_table);
 }
 
-bool TryExecuteMorselAggregatePipeline(ExecRuntimeState &state, const ExecNode &agg_node,
+bool ExecuteMorselAggregatePipeline(ExecRuntimeState &state, const ExecNode &agg_node,
                                        DeviceTable &out_table, const GroupedAggExecOptions *override_opts) {
     if (!state.use_morsel_pipeline || !state.forced_variant.empty() || agg_node.kind != ExecNodeKind::AGGREGATE ||
         agg_node.children.size() != 1u || !agg_node.children[0]) return false;

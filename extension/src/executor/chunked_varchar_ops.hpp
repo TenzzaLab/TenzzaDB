@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Morsel/row-chunked Native GPU execution for large VARCHAR pipelines whose
 // intermediate flat VARCHAR bytes could exceed 32-bit offset capacity (0xF0000000) or
-// trigger GpuColumnStore VRAM evictions.
-// Strict -std=c++11.
+// trigger GpuColumnStore VRAM evictions. Strict -std=c++11.
 #pragma once
 
 #include "abi/column_bridge.hpp"
@@ -14,61 +13,46 @@
 namespace duckdb {
 namespace tenzza {
 
-// Table-level operator entrypoints defined in ops_agg.cpp.
-DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNode &node,
-                                              DeviceTable input);
-DeviceTable ExecuteAggregateNodeOnTable(ExecRuntimeState &state, const ExecNode &node,
-                                           DeviceTable input);
-DeviceTable ExecuteSortOrTopNNodeOnTable(ExecRuntimeState &state, const ExecNode &node,
-                                        DeviceTable input);
+// Table-level operator entrypoints defined in ops_agg.cpp / agg_sink.cpp.
+DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable input);
+DeviceTable ExecuteAggregateNodeOnTable(ExecRuntimeState &state, const ExecNode &node, DeviceTable input);
+DeviceTable ExecuteSortOrTopNNodeOnTable(ExecRuntimeState &state, const ExecNode &node, DeviceTable input);
 
-// Returns true iff `expr` contains a computed VARCHAR-returning subexpression (function, cast,
-// case, or operator) referencing at least one column (and optionally requires a non-shrinking or
-// nested transform when `require_non_shrinking_or_nested` is true).
+// True iff `expr` contains a computed VARCHAR-returning subexpression referencing a column.
 bool ExprHasComputedVarcharTransform(const Expression &expr, bool require_non_shrinking_or_nested,
                                      bool force_tier1_chunked = false);
 
-// Proactively evaluates a fixed-width expression (e.g., BOOL predicate or integer length) over
-// a large table (>4M rows) containing a VARCHAR StoreRef column referenced by a computed VARCHAR
-// subexpression in bounded 4M-row chunks (auto-halving on overflow).
-bool TryEvalChunkedFixedExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                  const Expression &expr, ExprLoweringSite site,
-                                  DeviceColumn &out_col);
+// Proactively evaluates a fixed-width expression over large VARCHAR StoreRef tables in bounded chunks.
+bool EvalChunkedFixedExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                               const Expression &expr, ExprLoweringSite site,
+                               DeviceColumn &out_col);
 
-// Fallback variant invoked after catching FlatVarcharOverflowException on any fixed-width
-// expression over >65K rows.
-bool TryEvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &state, const DeviceTable &input,
-                                          const Expression &expr, ExprLoweringSite site,
-                                          DeviceColumn &out_col);
+// Overflow-recovery variant invoked after catching FlatVarcharOverflowException over >65K rows.
+bool EvalChunkedFixedExprOnGpuFallback(ExecRuntimeState &state, const DeviceTable &input,
+                                       const Expression &expr, ExprLoweringSite site,
+                                       DeviceColumn &out_col);
 
-// Returns true iff an AGGREGATE node (plus peeled `proj_chain`) has a decomposable aggregate set
-// and a computed VARCHAR transform (or any VARCHAR input under DS=1) eligible for chunked execution.
+// True iff an AGGREGATE node (+ peeled `proj_chain`) is eligible for chunked VARCHAR execution.
 bool IsAggregateEligibleForChunkedVarchar(const ExecNode &agg_node,
                                           const std::vector<const ExecNode *> &proj_chain,
                                           bool require_non_shrinking_or_nested,
                                           bool force_tier1_chunked = false);
 
-// Executes an AGGREGATE (ungrouped or grouped) + `proj_chain` over `base_table` in bounded row
-// chunks (<=4M rows, auto-halving on overflow) with rolling partial merge so peak temporary flat
-// VARCHAR stays well under 1 GiB with zero store evictions.
-bool TryExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state,
-                                             const ExecNode &agg_node,
-                                             const std::vector<const ExecNode *> &proj_chain,
-                                             const DeviceTable &base_table,
-                                             DeviceTable &out_table);
+// Executes an AGGREGATE + `proj_chain` over `base_table` in bounded chunks with rolling partial merge.
+bool ExecuteChunkedVarcharAggregateOnBase(ExecRuntimeState &state, const ExecNode &agg_node,
+                                          const std::vector<const ExecNode *> &proj_chain,
+                                          const DeviceTable &base_table, DeviceTable &out_table);
 
-// Executes a TOP_N node + `proj_chain` over `base_table` in bounded row chunks when sorting on
-// or projecting large computed VARCHAR columns.
-bool TryExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &state, const ExecNode &topn_node,
-                                        const std::vector<const ExecNode *> &proj_chain,
-                                        const DeviceTable &base_table,
-                                        DeviceTable &out_table);
+// Executes a TOP_N node + `proj_chain` over `base_table` in bounded row chunks.
+bool ExecuteChunkedVarcharTopNOnBase(ExecRuntimeState &state, const ExecNode &topn_node,
+                                     const std::vector<const ExecNode *> &proj_chain,
+                                     const DeviceTable &base_table, DeviceTable &out_table);
 
-// Queries live remaining VRAM headroom from the GPU MemoryArbitrator (0 when unavailable).
+// Queries live remaining VRAM headroom from the GPU MemoryArbitrator (kHeadroomUnknown when unavailable).
 uint64_t QueryLiveArbitratorHeadroomBytes(int32_t device_id);
 
-bool TryExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNode &topn_node,
-                                             DeviceTable &out_table);
+bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNode &topn_node,
+                                          DeviceTable &out_table);
 
 } // namespace tenzza
 } // namespace duckdb

@@ -108,23 +108,11 @@ inline ProbeReduction PlanProbeReduction(int32_t variant, const TenzzaJoinPlanDe
             // Consider one unstriped allocation even when the current slot is
             // small. Do not make pressure worse by growing a budgeted cache.
             if (stripes > 1u || !device.l2_bytes || std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES")) continue;
-            size_t free_bytes = 0u, total_bytes = 0u;
-            if (HipFail(hipMemGetInfo(&free_bytes, &total_bytes))) continue;
-            TenzzaMemoryArbitratorStats mst{};
-            const bool have_arb = (tenzza_mem_arbitrator_stats(dev, &mst) == TENZZA_PRIM_OK);
-            const uint64_t idle_pool =
-                have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
-            uint64_t eff_free = static_cast<uint64_t>(free_bytes) + idle_pool;
             uint64_t arb_rem = UINT64_MAX;
-            if (have_arb && mst.effective_budget_bytes > 0ULL) {
-                const uint64_t used_b =
-                    mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-                arb_rem = (mst.effective_budget_bytes > used_b)
-                              ? (mst.effective_budget_bytes - used_b)
-                              : 0ULL;
-                eff_free = std::min<uint64_t>(eff_free, arb_rem);
-            }
-            if (eff_free == 0ULL || total > eff_free / (active + 1u) ||
+            uint64_t total_vram = 0ULL;
+            const uint64_t eff_free =
+                tenzza::runtime::QueryEffectiveFreeVramBytes(dev, &arb_rem, &total_vram);
+            if (total_vram == 0ULL || eff_free == 0ULL || total > eff_free / (active + 1u) ||
                 (arb_rem < (4ULL << 30) && total > eff_free / 4ULL)) continue;
         }
         r.stripes = stripes;

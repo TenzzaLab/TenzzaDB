@@ -10,6 +10,7 @@
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
+#include "executor/aqe_runtime.hpp"
 #include "executor/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/ops_agg_ext.hpp"
@@ -123,7 +124,7 @@ DeviceBuffer ComputePerRowGroupIdsOnGpu(ExecRuntimeState &state,
 
 DeviceTable ExecuteM4GeneralAggregateOnInputAtDepth(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, int partition_depth);
 
-bool TryExecutePartitionedM4GeneralAggregate(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, DeviceTable &out_table) {
+bool ExecutePartitionedM4GeneralAggregate(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, DeviceTable &out_table) {
     const size_t nk = node.groups.size(); const PrimitivesApiTable &papi = GetPrimitivesApi();
     const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     if (!nk || nk > 32u || input.row_count < 4096ULL || input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
@@ -136,8 +137,11 @@ bool TryExecutePartitionedM4GeneralAggregate(ExecRuntimeState &state, const Exec
     }
     for (size_t a = 0u; !any_v && a < node.expressions.size(); ++a) if (node.expressions[a] && ops_detail::ExprTouchesVarcharWin(*node.expressions[a])) any_v = true;
     const uint64_t est = input.row_count * ((any_v ? 176ULL : 80ULL) + static_cast<uint64_t>(node.expressions.size()) * 24ULL);
-    if (est <= hr / 2ULL) return false;
-    const uint32_t num_parts = ops_detail::ComputeWindowPartitionCount(est, hr, input.row_count * 5ULL);
+    const AqeAggModeDecision part_dec = AqeRuntimeDriver::SelectAqeAggMode(
+        input.row_count, 0ULL, hr, true, est, node.phys_plan.pipeline_stage_id,
+        state.profiler, "M4GeneralAgg", "PartitionedM4Agg");
+    if (!part_dec.use_hash_partition_slices) return false;
+    const uint32_t num_parts = part_dec.num_partitions;
     std::vector<uint8_t> used(input.columns.size(), 0u);
     for (size_t k = 0u; k < nk; ++k) ops_detail::CollectWinInputColsLocal(input, *node.groups[k], used);
     for (size_t a = 0u; a < node.expressions.size(); ++a) if (node.expressions[a]) ops_detail::CollectWinInputColsLocal(input, *node.expressions[a], used);
@@ -211,7 +215,7 @@ DeviceTable ExecuteM4GeneralAggregateOnInputAtDepth(ExecRuntimeState &state, con
 
     if (partition_depth == 0) {
         DeviceTable part_out;
-        if (TryExecutePartitionedM4GeneralAggregate(state, node, input, part_out)) return part_out;
+        if (ExecutePartitionedM4GeneralAggregate(state, node, input, part_out)) return part_out;
     }
 
     // Partition aggregates into non-M4 (standard/extended) vs M4 general.
@@ -232,8 +236,8 @@ DeviceTable ExecuteM4GeneralAggregateOnInputAtDepth(ExecRuntimeState &state, con
         DeviceTable input_share = ShareTable(input);
         DeviceTable base_out;
         if (base_node.has_extended_aggs) {
-            if (!TryExecuteExtendedOrGroupingSetsAggregate(state, base_node, base_out,
-                                                           &input_share)) {
+            if (!ExecuteExtendedOrGroupingSetsAggregate(state, base_node, base_out,
+                                                        &input_share)) {
                 throw NotImplementedException(
                     "Mixed extended + M4 aggregate base execution failed");
             }

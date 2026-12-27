@@ -14,7 +14,17 @@
 #include "abi/ops_dispatch.hpp"
 #include "executor/fragment_executor.hpp"
 #include "abi/primitives_loader.hpp"
+#include "executor/aqe_runtime.hpp"
+#include "plan/exec_ir.hpp"
+#include "plan/expr_exec_plan.hpp"
+#include "plan/plan_json_serializer.hpp"
+#include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/gpu_cost_model.hpp"
+#include "duckdb/function/cast/default_casts.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -1035,6 +1045,332 @@ void VerifyEngineProcessMaps() {
 #endif
 }
 
+
+void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
+    using namespace duckdb::tenzza;
+
+    // 1. All 6 Law-4 OwnerComponent layers & OwnerTag(...) formatting.
+    CHECK_TRUE(std::string(OwnerTag(OwnerComponent::PlanAdmit)) == "[OWNER:PLAN_ADMIT]", "OwnerTag PlanAdmit");
+    CHECK_TRUE(std::string(OwnerTag(OwnerComponent::OptimizerRoute)) == "[OWNER:OPTIMIZER_ROUTE]", "OwnerTag OptimizerRoute");
+    CHECK_TRUE(std::string(OwnerTag(OwnerComponent::PlannerLower)) == "[OWNER:PLANNER_LOWER]", "OwnerTag PlannerLower");
+    CHECK_TRUE(std::string(OwnerTag(OwnerComponent::AqeRuntime)) == "[OWNER:AQE_RUNTIME]", "OwnerTag AqeRuntime");
+    CHECK_TRUE(std::string(OwnerTag(OwnerComponent::ExecutorExec)) == "[OWNER:EXECUTOR_EXEC]", "OwnerTag ExecutorExec");
+    CHECK_TRUE(std::string(OwnerTag(OwnerComponent::EngineKernel)) == "[OWNER:ENGINE_KERNEL]", "OwnerTag EngineKernel");
+    CHECK_TRUE(std::string(ToString(OwnerComponent::AqeRuntime)) == "[OWNER:AQE_RUNTIME]", "ToString(OwnerComponent)");
+
+    // 2. AqeRuntimeDriver fail-closed behavior at exhausted headroom (live_hr == 0ULL & 1ULL).
+    const uint64_t exhausted_hrs[2] = {0ULL, 1ULL};
+    for (size_t i = 0u; i < 2u; ++i) {
+        const uint64_t hr = exhausted_hrs[i];
+        const AqeAggModeDecision agg_d =
+            AqeRuntimeDriver::SelectAqeAggMode(100000ULL, 32ULL, hr, true, 3200000ULL);
+        CHECK_TRUE(agg_d.use_radix_partition && agg_d.use_hash_partition_slices &&
+                       agg_d.num_partitions == 64u,
+                   "SelectAqeAggMode fail-closed partitioning at exhausted headroom");
+
+        const AqeDistinctPartitionDecision dist_d =
+            AqeRuntimeDriver::SelectAqeDistinctPartitions(100000ULL, 16ULL << 20, hr, true, false, false);
+        CHECK_TRUE(dist_d.should_partition && dist_d.num_partitions >= 4u && dist_d.num_partitions <= 32u &&
+                       dist_d.chunk_cap_rows == 524288ULL && dist_d.merge_cap_bytes == (48ULL << 20),
+                   "SelectAqeDistinctPartitions fail-closed partitioning at exhausted headroom");
+
+        const AqeMadModeDecision mad_d =
+            AqeRuntimeDriver::SelectAqeMadMode(100000ULL, 16ULL << 20, hr, 1u, false, false);
+        CHECK_TRUE(mad_d.use_weighted_chunked_mad,
+                   "SelectAqeMadMode switches to WeightedChunkedMad at exhausted headroom");
+
+        const AqePartitionModeDecision win_d =
+            AqeRuntimeDriver::SelectAqeWindowMode(100000ULL, 16ULL << 20, hr, 1ULL << 20, false, false, false);
+        CHECK_TRUE(win_d.use_partitioned && win_d.num_partitions == 64u,
+                   "SelectAqeWindowMode zero-underflow partitioning at exhausted headroom");
+
+        const AqePartitionModeDecision set_d =
+            AqeRuntimeDriver::SelectAqeSetOpMode(100000ULL, 16ULL << 20, hr);
+        CHECK_TRUE(set_d.use_partitioned && set_d.num_partitions >= 4u && set_d.num_partitions <= 32u,
+                   "SelectAqeSetOpMode fail-closed partitioning at exhausted headroom");
+
+        const AqePartitionModeDecision sort_d =
+            AqeRuntimeDriver::SelectAqeSortTopKMode(100000ULL, 64ULL, 16ULL << 20, hr, true, true);
+        CHECK_TRUE(sort_d.use_partitioned && sort_d.num_partitions >= 4u &&
+                       sort_d.num_partitions <= 32u && sort_d.chunk_rows > 0ULL,
+                   "SelectAqeSortTopKMode fail-closed streaming TopK at exhausted headroom");
+    }
+
+    // 3. AqeRuntimeDriver unauthorized transition fail-closed + [OWNER:AQE_RUNTIME] trigger attribution.
+    {
+        AqeRuntimeDriver drv(nullptr, nullptr, ExecutionTier::Tier1Base);
+        PipelineBreaker br;
+        br.breaker_id = 1u;
+        br.producer_stage_id = 2u;
+        br.kind = PipelineBreakerKind::HashJoinBuild;
+        AqeFallbackPolicy pol;
+        pol.allow_side_swap = false;
+        pol.allowed_join_strategies.push_back(JoinStrategy::HashJoinMaterialized);
+        AqeBreakerObservation obs;
+        obs.base.actual_rows = 50000ULL;
+        obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+        obs.has_proposed_join_strategy = true;
+        obs.proposed_join_strategy = JoinStrategy::HashJoinZeroMatStar;
+        obs.strict_invariant_check = false;
+        AqeReplanOutcome out;
+        CHECK_TRUE(!drv.EvaluateBreakerReplan(br, pol, obs, out) && out.authorization_rejected &&
+                       !out.triggers.empty() &&
+                       out.triggers[0].reason.find("[OWNER:AQE_RUNTIME]") == 0u,
+                   "AqeRuntimeDriver rejects unauthorized Tier-2 transition with [OWNER:AQE_RUNTIME]");
+
+        obs.strict_invariant_check = true;
+        bool threw_strict = false;
+        try {
+            (void)drv.EvaluateBreakerReplan(br, pol, obs, out);
+        } catch (const duckdb::InternalException &) {
+            threw_strict = true;
+        }
+        CHECK_TRUE(threw_strict, "AqeRuntimeDriver strict_invariant_check throws InternalException");
+
+        // Under Tier1Base, misconfigured allow_runtime_sip=true must NOT inject unauthorized SIP-enable
+        // or block co-occurring valid join_side_swap; with allow_side_swap=false, 0 triggers are emitted.
+        {
+            AqeRuntimeDriver t1_drv(nullptr, nullptr, ExecutionTier::Tier1Base);
+            AqeFallbackPolicy t1_pol;
+            t1_pol.allow_side_swap = true;
+            t1_pol.allow_runtime_sip = true;
+            t1_pol.allow_hash_partition_fallback = false;
+            t1_pol.allow_morsel_chunking = false;
+            AqeBreakerObservation t1_obs;
+            t1_obs.base.actual_rows = 100000ULL;
+            t1_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+            t1_obs.current_use_sip_bloom = false;
+            t1_obs.current_swap_join_sides = false;
+            t1_obs.measured_bloom_pass_ratio = 0.2;
+            AqeReplanOutcome t1_out;
+            CHECK_TRUE(t1_drv.EvaluateBreakerReplan(br, t1_pol, t1_obs, t1_out) &&
+                           !t1_out.authorization_rejected && !t1_out.toggle_runtime_sip &&
+                           !t1_out.target_use_sip_bloom && t1_out.decision.swap_join_build_side &&
+                           t1_out.triggers.size() == 1u &&
+                           t1_out.triggers[0].trigger_kind == "join_side_swap" &&
+                           t1_out.triggers[0].from_strategy == "HashJoinMaterialized:rhs_build" &&
+                           t1_out.triggers[0].to_strategy == "HashJoinMaterialized:lhs_build",
+                       "Tier1Base Step-2 skips SIP-enable and preserves valid join_side_swap");
+
+            AqeRuntimeDriver t1_noswap_drv(nullptr, nullptr, ExecutionTier::Tier1Base);
+            t1_pol.allow_side_swap = false;
+            AqeReplanOutcome t1_noswap_out;
+            CHECK_TRUE(!t1_noswap_drv.EvaluateBreakerReplan(br, t1_pol, t1_obs, t1_noswap_out) &&
+                           !t1_noswap_out.toggle_runtime_sip && t1_noswap_out.triggers.empty() &&
+                           t1_noswap_drv.RecordedTriggers().empty(),
+                       "Tier1Base Step-2 without side swap leaks 0 triggers when SIP-enable is gated");
+        }
+
+        // Step-1 SIP-only authorized toggle emits directional sip_disabled->sip_enabled labels.
+        {
+            AqeRuntimeDriver sip_drv(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            AqeFallbackPolicy sip_pol;
+            sip_pol.allow_runtime_sip = true;
+            AqeBreakerObservation sip_obs;
+            sip_obs.base.actual_rows = 4096ULL;
+            sip_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+            sip_obs.current_use_sip_bloom = false;
+            sip_obs.propose_runtime_sip_toggle = true;
+            AqeReplanOutcome sip_out;
+            CHECK_TRUE(sip_drv.EvaluateBreakerReplan(br, sip_pol, sip_obs, sip_out) &&
+                           sip_out.toggle_runtime_sip && sip_out.target_use_sip_bloom &&
+                           sip_out.triggers.size() == 1u &&
+                           sip_out.triggers[0].from_strategy == "sip_disabled" &&
+                           sip_out.triggers[0].to_strategy == "sip_enabled",
+                       "Step-1 SIP-only toggle emits directional sip_disabled->sip_enabled");
+        }
+
+        // Authorized Step-2 join_side_swap emits directional from_strategy != to_strategy.
+        {
+            AqeRuntimeDriver step2_ok_drv(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            AqeFallbackPolicy ok_pol;
+            ok_pol.allow_side_swap = true;
+            ok_pol.allow_runtime_sip = false;
+            ok_pol.allow_hash_partition_fallback = false;
+            ok_pol.allow_morsel_chunking = false;
+            AqeBreakerObservation ok_obs;
+            ok_obs.base.actual_rows = 100000ULL;
+            ok_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+            ok_obs.current_swap_join_sides = false;
+            AqeReplanOutcome ok_out;
+            CHECK_TRUE(step2_ok_drv.EvaluateBreakerReplan(br, ok_pol, ok_obs, ok_out) &&
+                           !ok_out.authorization_rejected && ok_out.decision.swap_join_build_side &&
+                           ok_out.triggers.size() == 1u &&
+                           step2_ok_drv.RecordedTriggers().size() == 1u &&
+                           ok_out.triggers[0].trigger_kind == "join_side_swap" &&
+                           ok_out.triggers[0].from_strategy == "HashJoinMaterialized:rhs_build" &&
+                           ok_out.triggers[0].to_strategy == "HashJoinMaterialized:lhs_build" &&
+                           ok_out.triggers[0].from_strategy != ok_out.triggers[0].to_strategy,
+                       "Authorized Step-2 join_side_swap emits directional rhs_build->lhs_build trigger");
+        }
+
+        // PlanJsonSerializer::OverlayExecAttribution + SSOT PlanAttributionMeta checks.
+        {
+            auto join = duckdb::make_shared_ptr<ExecNode>();
+            join->kind = ExecNodeKind::COMPARISON_JOIN;
+            join->original_type = duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+            join->phys_plan.cost_selected = true;
+            join->phys_plan.join_dispatch = JoinDispatchKind::StandardHashJoin;
+            join->phys_plan.aot_gate_class = AotGateClass::None;
+            join->phys_plan.data_feature_trust = DataFeatureTrust::UnverifiedEstimate;
+            join->phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+
+            auto agg = duckdb::make_shared_ptr<ExecNode>();
+            agg->kind = ExecNodeKind::AGGREGATE;
+            agg->original_type = duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+            agg->phys_plan.cost_selected = true;
+            agg->phys_plan.agg_dispatch = AggDispatchKind::FusedExprAgg;
+            agg->phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
+            agg->phys_plan.data_feature_trust = DataFeatureTrust::HardDomainBound;
+            agg->phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+            agg->children.push_back(join);
+
+            auto proj = duckdb::make_shared_ptr<ExecNode>();
+            proj->kind = ExecNodeKind::PROJECTION;
+            proj->original_type = duckdb::LogicalOperatorType::LOGICAL_PROJECTION;
+            proj->phys_plan.cost_selected = true;
+            proj->children.push_back(agg);
+
+            // Seeded primary AGGREGATE must not be overwritten by descendant COMPARISON_JOIN,
+            // and AugmentProfileJsonWithAttribution must emit both "dispatch" and "agg_dispatch".
+            PlanAttributionMeta meta;
+            MergePlanAttributionFromNode(meta, *SelectPrimaryExecNodeInTree(*proj));
+            MergePlanAttributionFromNode(meta, *join);
+            const std::string pjson = AugmentProfileJsonWithAttribution("{\"nodes\":[]}", meta);
+            CHECK_TRUE(pjson.find("\"dispatch\":\"FusedExprAgg\"") != std::string::npos &&
+                           pjson.find("\"agg_dispatch\":\"FusedExprAgg\"") != std::string::npos &&
+                           pjson.find("\"aot_gate_class\":\"DataFeatureDependent\"") != std::string::npos &&
+                           pjson.find("\"data_feature_trust\":\"HardDomainBound\"") != std::string::npos,
+                       "MergePlanAttributionFromNode keeps primary AGGREGATE over descendant JOIN & emits agg_dispatch");
+
+            const std::string raw =
+                "{\"op\":\"PROJECTION\",\"params\":{\"lit\":\"{\\\"aot_gate_class\\\":\\\"None\\\"}\"},"
+                "\"aot_gate_class\":\"None\",\"data_feature_trust\":\"UnverifiedEstimate\","
+                "\"owner_component\":\"[OWNER:PLAN_ADMIT]\",\"dispatch\":\"Standard\","
+                "\"children\":[{\"op\":\"HASH_GROUP_BY\",\"params\":{\"groups\":[]},"
+                "\"aot_gate_class\":\"None\",\"data_feature_trust\":\"UnverifiedEstimate\","
+                "\"owner_component\":\"[OWNER:PLAN_ADMIT]\",\"dispatch\":\"StandardAgg\",\"children\":[]}]}";
+            const std::string out_json = PlanJsonSerializer::OverlayExecAttribution(raw, *proj);
+            CHECK_TRUE(out_json.find("\"lit\":\"{\\\"aot_gate_class\\\":\\\"None\\\"}\"") != std::string::npos &&
+                           out_json.find("\"agg_dispatch\":\"FusedExprAgg\"") != std::string::npos &&
+                           out_json.find("\"aot_gate_class\":\"DataFeatureDependent\"") != std::string::npos &&
+                           out_json.find("\"data_feature_trust\":\"HardDomainBound\"") != std::string::npos &&
+                           out_json.find("\"owner_component\":\"[OWNER:OPTIMIZER_ROUTE]\"") != std::string::npos &&
+                           out_json.find("[OWNER:PLAN_ADMIT]") == std::string::npos,
+                       "OverlayExecAttribution preserves params literals and overlays root+child Law 4 fields");
+
+            // Truncated/malformed JSON must fall back safely to input unchanged.
+            CHECK_TRUE(PlanJsonSerializer::OverlayExecAttribution("{", *proj) == "{" &&
+                           PlanJsonSerializer::OverlayExecAttribution("{\"op\":\"PROJECTION\",", *proj) ==
+                               "{\"op\":\"PROJECTION\"," &&
+                           PlanJsonSerializer::OverlayExecAttribution("{\"op\":\"PROJECTION\",\"b\":\"\\x\"}", *proj) ==
+                               "{\"op\":\"PROJECTION\",\"b\":\"\\x\"}",
+                       "OverlayExecAttribution returns malformed/truncated JSON unchanged");
+        }
+
+        // Overflow retry halves morsel rows aligned to RowGroup and cleans up on every unwind.
+        AqeOverflowRetryConfig rcfg;
+        rcfg.initial_morsel_rows = kAqeRowGroupRows * 4ULL;
+        rcfg.min_morsel_rows = kAqeRowGroupRows;
+        rcfg.max_retries = 3u;
+        uint32_t cleanups = 0u;
+        std::vector<uint64_t> observed_morsels;
+        bool exhausted_rethrow = false;
+        try {
+            (void)drv.ExecuteWithOverflowRetry(
+                rcfg,
+                [&](uint64_t morsel_rows, uint32_t) {
+                    observed_morsels.push_back(morsel_rows);
+                    throw GpuVramBudgetExceeded(64ULL << 20, 1ULL, "exhausted");
+                },
+                [&]() { ++cleanups; });
+        } catch (const GpuVramBudgetExceeded &) {
+            exhausted_rethrow = true;
+        }
+        CHECK_TRUE(exhausted_rethrow && cleanups == 3u && observed_morsels.size() == 3u &&
+                       observed_morsels[0] == kAqeRowGroupRows * 4ULL &&
+                       observed_morsels[1] == kAqeRowGroupRows * 2ULL &&
+                       observed_morsels[2] == kAqeRowGroupRows &&
+                       !drv.RecordedTriggers().empty(),
+                   "ExecuteWithOverflowRetry halves morsels (4*RG->2*RG->1*RG), cleans up temp buffers, and fails closed");
+    }
+
+    // 4. Zero-Try* dispatch enums + PhysicalExprPlan compilation & fail-closed completeness sanity.
+    {
+        auto no_try_prefix = [](const char *s) {
+            return s != nullptr && s[0] != '\0' && std::strncmp(s, "Try", 3u) != 0;
+        };
+        CHECK_TRUE(no_try_prefix(ToString(ScanDispatchKind::FusedStoreScanFilterProj)) &&
+                       no_try_prefix(ToString(AggDispatchKind::FusedExprAgg)) &&
+                       no_try_prefix(ToString(JoinDispatchKind::StandardHashJoin)) &&
+                       no_try_prefix(ToString(WindowDispatchKind::HashFastWindow)) &&
+                       no_try_prefix(ToString(SortTopNDispatchKind::RadixTopK)) &&
+                       no_try_prefix(ToString(DistinctDispatchKind::ArgMaxDistinctOn)) &&
+                       no_try_prefix(ToString(SetOpDispatchKind::PartitionedSetOp)),
+                   "All 7 dispatch enum labels are non-empty and free of Try* prefixes");
+
+        auto scan = duckdb::make_shared_ptr<ExecNode>();
+        scan->kind = ExecNodeKind::SEQ_SCAN;
+        scan->output_bindings.push_back(duckdb::ColumnBinding(10, 0));
+        scan->output_types.push_back(duckdb::LogicalType::BIGINT);
+
+        auto flt = duckdb::make_shared_ptr<ExecNode>();
+        flt->kind = ExecNodeKind::FILTER;
+        flt->children.push_back(scan);
+        flt->output_bindings = scan->output_bindings;
+        flt->output_types = scan->output_types;
+        flt->expressions.push_back(duckdb::make_uniq<duckdb::BoundComparisonExpression>(
+            duckdb::ExpressionType::COMPARE_GREATERTHAN,
+            duckdb::make_uniq<duckdb::BoundColumnRefExpression>(duckdb::LogicalType::BIGINT,
+                                                                scan->output_bindings[0]),
+            duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(42))));
+
+        auto proj = duckdb::make_shared_ptr<ExecNode>();
+        proj->kind = ExecNodeKind::PROJECTION;
+        proj->children.push_back(flt);
+        proj->output_bindings.push_back(duckdb::ColumnBinding(11, 0));
+        proj->output_bindings.push_back(duckdb::ColumnBinding(11, 1));
+        proj->output_types.push_back(duckdb::LogicalType::DOUBLE);
+        proj->output_types.push_back(duckdb::LogicalType::INTEGER);
+        proj->expressions.push_back(duckdb::make_uniq<duckdb::BoundCastExpression>(
+            duckdb::make_uniq<duckdb::BoundColumnRefExpression>(duckdb::LogicalType::BIGINT,
+                                                                scan->output_bindings[0]),
+            duckdb::LogicalType::DOUBLE, duckdb::BoundCastInfo(duckdb::DefaultCasts::NopCast), false));
+        proj->expressions.push_back(duckdb::make_uniq<duckdb::BoundCastExpression>(
+            duckdb::make_uniq<duckdb::BoundColumnRefExpression>(duckdb::LogicalType::BIGINT,
+                                                                scan->output_bindings[0]),
+            duckdb::LogicalType::INTEGER, duckdb::BoundCastInfo(duckdb::DefaultCasts::NopCast), true));
+
+        std::string err;
+        CHECK_TRUE(CompilePhysicalExprPlansForTree(*proj, &err) && err.empty(),
+                   "CompilePhysicalExprPlansForTree succeeded: " + err);
+        CHECK_TRUE(VerifyExecTreePhysicalExprPlans(*proj, &err) && err.empty(),
+                   "VerifyExecTreePhysicalExprPlans succeeded: " + err);
+        const CompiledExprNode *cmp_cn = FindCompiledExprInNode(*flt, flt->expressions[0].get());
+        const CompiledExprNode *cast_cn = FindCompiledExprInNode(*proj, proj->expressions[0].get());
+        const CompiledExprNode *tcast_cn = FindCompiledExprInNode(*proj, proj->expressions[1].get());
+        CHECK_TRUE(cmp_cn != nullptr && cmp_cn->kind == ExprOpDispatchKind::Comparison &&
+                       cmp_cn->children.size() == 2u &&
+                       cmp_cn->children[0]->kind == ExprOpDispatchKind::ColumnRef &&
+                       cmp_cn->children[1]->kind == ExprOpDispatchKind::Constant &&
+                       cast_cn != nullptr && cast_cn->kind == ExprOpDispatchKind::Cast &&
+                       tcast_cn != nullptr && tcast_cn->kind == ExprOpDispatchKind::TryCast,
+                   "PhysicalExprPlan deterministically compiles Comparison/ColumnRef/Constant/Cast/TryCast");
+
+        // Fail-closed completeness check on uncompiled / Unset plan.
+        PhysicalExprPlan bad_plan;
+        auto unset_node = std::make_shared<CompiledExprNode>();
+        unset_node->kind = ExprOpDispatchKind::Unset;
+        bad_plan.compiled = true;
+        bad_plan.root_exprs.push_back(unset_node);
+        std::string bad_err;
+        CHECK_TRUE(!VerifyPhysicalExprPlanComplete(bad_plan, &bad_err) &&
+                       bad_err.find("[OWNER:PLANNER_LOWER]") == 0u,
+                   "VerifyPhysicalExprPlanComplete fails closed with [OWNER:PLANNER_LOWER]");
+    }
+    std::cout << "[PASS] ZT-09 OwnerTag + AqeRuntimeDriver + PhysicalExprPlan unit tests" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -1078,6 +1414,7 @@ int main() {
                    "Low-CU discrete GPU (<24 SMs) must skip L2-spilling 6M build-side GROUP BY");
     }
 
+    RunZt09OwnerTagAqeAndExprPlanUnitTests();
     RunWindowSetOpSingleAndForcedSuite();
     RunTpch22Suite();
     VerifyEngineProcessMaps();

@@ -231,7 +231,7 @@ DeviceColumn MakeAllNullColumnOnGpu(const LogicalType &logical_type, uint64_t ro
 // Produces an I32 sequence [start, start + 1, ..., start + count - 1] on GPU.
 DeviceBuffer MakeArangeI32OnGpu(int64_t start, uint64_t count, int32_t device_id);
 
-shared_ptr<ColumnDataCollection> TryProjectHostCollectionByMap(
+shared_ptr<ColumnDataCollection> ProjectHostCollectionByMap(
     ClientContext &client, const shared_ptr<ColumnDataCollection> &in_coll,
     const vector<idx_t> &proj_map, const vector<LogicalType> &expected_types);
 
@@ -351,6 +351,9 @@ bool TryCompressStringColumnOnGpu(const DeviceColumn &src, const LogicalType &ta
 bool TryScatterBoolMaskOnGpu(const DeviceColumn &src_bool, const uint32_t *d_row_ids,
                              uint64_t src_count, uint64_t dst_rows, int32_t device_id,
                              DeviceColumn &dst_out);
+
+bool EvalVNativeEmptyPredToBitmaskOnGpu(const DeviceColumn &col, bool want_non_empty,
+                                        int32_t device_id, DeviceBuffer &bitmask_out);
 
 // Adopts an identity-transformed VARCHAR_DICT_TRANSIENT column view produced by
 // the native string expression engine into an owning/borrowing DeviceColumn.

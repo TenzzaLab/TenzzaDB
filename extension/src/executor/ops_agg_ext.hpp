@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native GPU execution for extended aggregates,
-// mixed standard + extended aggregates, universal per-aggregate FILTER (WHERE ...),
-// GROUPING SETS / ROLLUP / CUBE + GROUPING(...) bitmask materialization, and
-// reusable multi-table GPU concatenation.
+// Native GPU execution for extended aggregates, mixed standard + extended aggregates,
+// universal per-aggregate FILTER (WHERE ...), GROUPING SETS / ROLLUP / CUBE + GROUPING(...)
+// bitmask materialization, and reusable multi-table GPU concatenation.
 // Strict -std=c++11.
 #pragma once
 
@@ -14,28 +13,25 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/planner/column_binding.hpp"
 
+#include <cstdint>
 #include <vector>
 
 namespace duckdb {
 namespace tenzza {
 
 // Concatenates zero or more flat/ref GPU tables vertically on GPU VRAM without CPU round-trips.
-// Supports arbitrary column counts and all native dtypes (fixed, I128, VARCHAR, nullable).
 DeviceTable ConcatDeviceTablesOnGpu(ExecRuntimeState &state,
                                     std::vector<DeviceTable> &tables,
                                     const vector<LogicalType> &output_types,
                                     const vector<ColumnBinding> &output_bindings);
 
-// Executes LogicalAggregate nodes containing extended aggregate ops,
-// mixed standard + extended aggregates with universal per-aggregate FILTER, and/or
-// GROUPING SETS / ROLLUP / CUBE / GROUPING(...).
-// A plain aggregate can opt into shared integer reduction before child execution.
-// A declined aggregate leaves its supplied child untouched. Once consumed,
-// any failure propagates to the caller without evaluating the child again.
-bool TryExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state,
-                                               const ExecNode &node,
-                                               DeviceTable &out_table,
-                                               DeviceTable *precomputed_input_or_null = nullptr);
+// Executes LogicalAggregate nodes containing extended aggregate ops, mixed standard +
+// extended aggregates with universal per-aggregate FILTER, and/or GROUPING SETS / ROLLUP / CUBE.
+bool ExecuteExtendedOrGroupingSetsAggregate(ExecRuntimeState &state,
+                                            const ExecNode &node,
+                                            DeviceTable &out_table,
+                                            DeviceTable *precomputed_input_or_null = nullptr,
+                                            uint64_t measured_group_hint = 0ULL);
 
 } // namespace tenzza
 } // namespace duckdb

@@ -10,10 +10,15 @@
 #include "abi/m6_longtail_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_program_lowerer.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/fragment_tpch_ops.hpp"
+#include "storage/tzdb_store.hpp"
+#include "storage/tzdb_table_function.hpp"
 #include "tenzza_sort_api.h"
 
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -22,15 +27,18 @@
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/string_type.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/function/create_sort_key.hpp"
+#include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
@@ -1319,6 +1327,474 @@ bool ShouldKeepConstTemporalChild(const BoundFunctionExpression &fn, const std::
         return true;
     }
     return false;
+}
+
+// ============================================================================
+// 8. Pure Static AST Matchers & SIP/Hash/Row/SmallDomain Classifiers (ZT-02)
+// ============================================================================
+
+namespace {
+
+inline uint64_t PackPlannerSipBindingKey(const ColumnBinding &b) {
+    return (static_cast<uint64_t>(b.table_index) << 32u) |
+           static_cast<uint64_t>(static_cast<uint32_t>(b.column_index));
+}
+
+bool PlannerExprContainsErrorFunc(const Expression &expr) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        CanonicalFuncName(expr.Cast<BoundFunctionExpression>()) == "error") {
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && PlannerExprContainsErrorFunc(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+bool MatchSmallDomainTemporalUnit(const std::string &u, TenzzaExprOp &op_out, bool &is_doy_out,
+                                  bool &is_year_out, uint64_t &max_ndv_out) {
+    is_doy_out = false;
+    is_year_out = false;
+    if (u == "year" || u == "yr" || u == "years" || u == "yrs") {
+        op_out = TENZZA_EOP_EXTRACT_YEAR; is_year_out = true; max_ndv_out = 256ULL; return true;
+    }
+    if (u == "quarter" || u == "quarters") {
+        op_out = TENZZA_EOP_EXTRACT_QUARTER; max_ndv_out = 5ULL; return true;
+    }
+    if (u == "month" || u == "mon" || u == "months" || u == "mons") {
+        op_out = TENZZA_EOP_EXTRACT_MONTH; max_ndv_out = 13ULL; return true;
+    }
+    if (u == "day" || u == "dayofmonth" || u == "days") {
+        op_out = TENZZA_EOP_EXTRACT_DAY; max_ndv_out = 32ULL; return true;
+    }
+    if (u == "hour" || u == "hr" || u == "hours" || u == "hrs") {
+        op_out = TENZZA_EOP_EXTRACT_HOUR; max_ndv_out = 25ULL; return true;
+    }
+    if (u == "minute" || u == "min" || u == "minutes" || u == "mins") {
+        op_out = TENZZA_EOP_EXTRACT_MINUTE; max_ndv_out = 61ULL; return true;
+    }
+    if (u == "second" || u == "sec" || u == "seconds" || u == "secs") {
+        op_out = TENZZA_EOP_EXTRACT_SECOND; max_ndv_out = 61ULL; return true;
+    }
+    if (u == "dow" || u == "dayofweek") {
+        op_out = TENZZA_EOP_EXTRACT_DOW; max_ndv_out = 8ULL; return true;
+    }
+    if (u == "week" || u == "weeks") {
+        op_out = TENZZA_EOP_EXTRACT_WEEK; max_ndv_out = 55ULL; return true;
+    }
+    if (u == "doy" || u == "dayofyear") {
+        op_out = TENZZA_EOP_EXTRACT_DOY; is_doy_out = true; max_ndv_out = 367ULL; return true;
+    }
+    return false;
+}
+
+std::shared_ptr<TzdbTableHandle> ResolvePlannerTzdbForScan(const ExecNode &scan_node,
+                                                           ClientContext *client_opt) {
+    if (scan_node.kind != ExecNodeKind::SEQ_SCAN || !scan_node.bind_data) {
+        return std::shared_ptr<TzdbTableHandle>();
+    }
+    if (client_opt != nullptr) {
+        return ast_analysis::ResolveTzdbHandleForScan(*client_opt, scan_node);
+    }
+    std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan_node.bind_data.get());
+    if (!tz) {
+        const TableScanBindData *ts =
+            dynamic_cast<const TableScanBindData *>(scan_node.bind_data.get());
+        if (ts != nullptr && ts->table.IsDuckTable()) {
+            DuckTableEntry &dt =
+                const_cast<TableCatalogEntry &>(ts->table).Cast<DuckTableEntry>();
+            tz = TzdbRegistry::Instance().FindForDuckTable(dt);
+        }
+    }
+    return tz;
+}
+
+} // namespace
+
+bool AnalyzeSipProbeTzdbPlan(const ExecNode &probe_root, PlannerSipProbeTzdbPlan &out,
+                             ClientContext *client_opt) {
+    out = PlannerSipProbeTzdbPlan();
+    const ExecNode *cur = &probe_root;
+    while (cur && cur->kind == ExecNodeKind::PROJECTION && out.proj_chain.size() < 2u &&
+           cur->children.size() == 1u && cur->children[0]) {
+        out.proj_chain.push_back(cur);
+        cur = cur->children[0].get();
+    }
+    while (cur && cur->kind == ExecNodeKind::FILTER && out.filter_chain.size() < 2u &&
+           cur->children.size() == 1u && cur->children[0]) {
+        out.filter_chain.push_back(cur);
+        cur = cur->children[0].get();
+    }
+    if (!cur || cur->kind != ExecNodeKind::SEQ_SCAN || !cur->bind_data ||
+        !cur->table_function.projection_pushdown) {
+        return false;
+    }
+    std::shared_ptr<TzdbTableHandle> tz = ResolvePlannerTzdbForScan(*cur, client_opt);
+    if (!tz || tz->rg_count() == 0u || tz->total_rows() == 0ULL) {
+        return false;
+    }
+    const ExecNode &scan_node = *cur;
+    const bool use_proj_ids = !scan_node.projection_ids.empty();
+    const size_t n_scan_out = scan_node.output_bindings.size();
+    if (n_scan_out == 0u) {
+        return false;
+    }
+    out.scan_out_rel_cols.reserve(n_scan_out);
+    for (size_t i = 0u; i < n_scan_out; ++i) {
+        const idx_t rel_col = use_proj_ids ? scan_node.projection_ids[i] : static_cast<idx_t>(i);
+        if (rel_col >= scan_node.column_ids.size()) {
+            return false;
+        }
+        out.scan_out_rel_cols.push_back(rel_col);
+    }
+    auto register_rel_col = [&](idx_t rel_col) -> bool {
+        if (out.rel_to_batch_slot.find(rel_col) != out.rel_to_batch_slot.end()) {
+            return true;
+        }
+        if (rel_col >= scan_node.column_ids.size()) {
+            return false;
+        }
+        const ColumnIndex &ci = scan_node.column_ids[rel_col];
+        PlannerSipTzdbColSpec sp;
+        sp.rel_col_idx = rel_col;
+        if (ci.IsRowIdColumn()) {
+            sp.is_row_id = true;
+            sp.tzdb_col_idx = 0xFFFFFFFFu;
+        } else if (ci.IsVirtualColumn()) {
+            return false;
+        } else {
+            const uint32_t cidx = static_cast<uint32_t>(ci.GetPrimaryIndex());
+            if (cidx >= tz->num_cols() || tz->col_schema(cidx).logical_type == TZDB_TYPE_HUGEINT) {
+                return false;
+            }
+            const LogicalType &lt = tz->duckdb_types()[cidx];
+            std::string coll;
+            TenzzaDType dt = TENZZA_DTYPE_I64;
+            if (HasNonBinaryVarcharCollationInType(lt, coll) ||
+                !TryMapLogicalTypeToBridgeDType(lt, dt) || dt == TENZZA_DTYPE_I128) {
+                return false;
+            }
+            sp.tzdb_col_idx = cidx;
+            sp.logical_type = lt;
+            sp.dtype = dt;
+            sp.is_varchar = (tz->col_schema(cidx).logical_type == TZDB_TYPE_VARCHAR ||
+                             dt == TENZZA_DTYPE_VARCHAR);
+        }
+        out.rel_to_batch_slot[rel_col] = out.batch_cols.size();
+        out.batch_cols.push_back(sp);
+        return true;
+    };
+    if (scan_node.table_filters) {
+        for (const auto &entry : scan_node.table_filters->filters) {
+            if (entry.second && !register_rel_col(entry.first)) {
+                return false;
+            }
+        }
+    }
+    for (size_t i = 0u; i < n_scan_out; ++i) {
+        if (!register_rel_col(out.scan_out_rel_cols[i])) {
+            return false;
+        }
+    }
+    out.scan_out_specs.reserve(n_scan_out);
+    for (size_t i = 0u; i < n_scan_out; ++i) {
+        out.scan_out_specs.push_back(out.batch_cols[out.rel_to_batch_slot[out.scan_out_rel_cols[i]]]);
+    }
+    std::unordered_map<uint64_t, uint32_t> cur_bcol;
+    std::unordered_map<uint64_t, LogicalType> cur_btype;
+    std::vector<int64_t> cur_scol(n_scan_out, -1LL);
+    std::vector<LogicalType> cur_stype(n_scan_out, LogicalType::INVALID);
+    for (size_t i = 0u; i < n_scan_out; ++i) {
+        if (!out.scan_out_specs[i].is_row_id) {
+            const uint64_t bk = PackPlannerSipBindingKey(scan_node.output_bindings[i]);
+            cur_bcol[bk] = out.scan_out_specs[i].tzdb_col_idx;
+            cur_btype[bk] = out.scan_out_specs[i].logical_type;
+            cur_scol[i] = static_cast<int64_t>(out.scan_out_specs[i].tzdb_col_idx);
+            cur_stype[i] = out.scan_out_specs[i].logical_type;
+        }
+    }
+    for (size_t f = out.filter_chain.size(); f > 0u; --f) {
+        const ExecNode &flt = *out.filter_chain[f - 1u];
+        if (flt.projection_map.empty()) {
+            continue;
+        }
+        std::vector<int64_t> nsc(flt.projection_map.size(), -1LL);
+        std::vector<LogicalType> nst(flt.projection_map.size(), LogicalType::INVALID);
+        std::unordered_map<uint64_t, uint32_t> nbc;
+        std::unordered_map<uint64_t, LogicalType> nbt;
+        for (size_t i = 0u; i < flt.projection_map.size() && i < flt.output_bindings.size(); ++i) {
+            const idx_t src = flt.projection_map[i];
+            if (src < cur_scol.size() && cur_scol[src] >= 0LL) {
+                nsc[i] = cur_scol[src];
+                nst[i] = cur_stype[src];
+                const uint64_t bk = PackPlannerSipBindingKey(flt.output_bindings[i]);
+                nbc[bk] = static_cast<uint32_t>(nsc[i]);
+                nbt[bk] = nst[i];
+            }
+        }
+        cur_scol = std::move(nsc);
+        cur_stype = std::move(nst);
+        cur_bcol = std::move(nbc);
+        cur_btype = std::move(nbt);
+    }
+    for (size_t p = out.proj_chain.size(); p > 0u; --p) {
+        const ExecNode &proj = *out.proj_chain[p - 1u];
+        std::vector<int64_t> nsc(proj.expressions.size(), -1LL);
+        std::vector<LogicalType> nst(proj.expressions.size(), LogicalType::INVALID);
+        std::unordered_map<uint64_t, uint32_t> nbc;
+        std::unordered_map<uint64_t, LogicalType> nbt;
+        for (size_t i = 0u; i < proj.expressions.size() && i < proj.output_bindings.size(); ++i) {
+            if (!proj.expressions[i]) {
+                continue;
+            }
+            const Expression &e = *proj.expressions[i];
+            int64_t tc = -1LL;
+            LogicalType tt = LogicalType::INVALID;
+            if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &cr = e.Cast<BoundColumnRefExpression>();
+                const uint64_t sk = PackPlannerSipBindingKey(cr.binding);
+                auto it = cur_bcol.find(sk);
+                if (cr.depth == 0 && it != cur_bcol.end() && cur_btype[sk] == e.return_type) {
+                    tc = static_cast<int64_t>(it->second);
+                    tt = cur_btype[sk];
+                }
+            } else if (e.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                const idx_t slot = e.Cast<BoundReferenceExpression>().index;
+                if (slot < cur_scol.size() && cur_scol[slot] >= 0LL &&
+                    cur_stype[slot] == e.return_type) {
+                    tc = cur_scol[slot];
+                    tt = cur_stype[slot];
+                }
+            }
+            if (tc >= 0LL) {
+                nsc[i] = tc;
+                nst[i] = tt;
+                const uint64_t bk = PackPlannerSipBindingKey(proj.output_bindings[i]);
+                nbc[bk] = static_cast<uint32_t>(tc);
+                nbt[bk] = tt;
+            }
+        }
+        cur_scol = std::move(nsc);
+        cur_stype = std::move(nst);
+        cur_bcol = std::move(nbc);
+        cur_btype = std::move(nbt);
+    }
+    out.scan_node = &scan_node;
+    out.tz = std::move(tz);
+    out.root_bind_to_tzdb_col = std::move(cur_bcol);
+    out.root_bind_to_type = std::move(cur_btype);
+    out.valid = true;
+    return true;
+}
+
+bool ResolvePathSepKind(ClientContext *client_opt, const Expression &sep_expr,
+                        uint32_t &sep_kind_out) {
+    if (sep_expr.return_type.id() == LogicalTypeId::SQLNULL) {
+        sep_kind_out = 0u;
+        return true;
+    }
+    bool sn = false;
+    std::string sep;
+    if (!ExtractConstVarcharValue(sep_expr, sn, sep, client_opt)) {
+        return false;
+    }
+    sep_kind_out = sn ? 0u
+                      : ((sep == "system" || sep == "forward_slash")
+                             ? 1u
+                             : (sep == "backslash" ? 2u : 0u));
+    return true;
+}
+
+bool ResolveHashArgTag(const LogicalType &t, uint8_t &tag_out) {
+    switch (t.id()) {
+    case LogicalTypeId::SQLNULL:
+        tag_out = 4u;
+        return true;
+    case LogicalTypeId::VARCHAR:
+        if (!StringType::GetCollation(t).empty()) {
+            return false;
+        }
+        tag_out = 1u;
+        return true;
+    case LogicalTypeId::BLOB:
+        tag_out = 1u;
+        return true;
+    case LogicalTypeId::UHUGEINT:
+        tag_out = 2u;
+        return true;
+    case LogicalTypeId::INTERVAL:
+        tag_out = 3u;
+        return true;
+    case LogicalTypeId::DECIMAL: {
+        const uint8_t w = DecimalType::GetWidth(t);
+        tag_out = (w <= 4u) ? 5u : ((w <= 9u) ? 6u : 0u);
+        return true;
+    }
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::TIME_TZ:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+    case LogicalTypeId::TIMESTAMP_TZ:
+    case LogicalTypeId::HUGEINT:
+    case LogicalTypeId::UUID:
+        tag_out = 0u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool MatchRowStructPackExpr(const Expression &expr, std::vector<const Expression *> &fields_out) {
+    fields_out.clear();
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        expr.return_type.id() != LogicalTypeId::STRUCT) {
+        return false;
+    }
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    const std::string fn_name = CanonicalFuncName(fn);
+    if ((fn_name != "row" && fn_name != "struct_pack") || fn.children.size() < 2u) {
+        return false;
+    }
+    fields_out.reserve(fn.children.size());
+    for (size_t i = 0u; i < fn.children.size(); ++i) {
+        if (!fn.children[i]) {
+            return false;
+        }
+        std::string coll;
+        if (ExprProgramLowerer::HasNonBinaryVarcharCollation(*fn.children[i], coll)) {
+            throw NotImplementedException("NON_BINARY_COLLATION: " + coll);
+        }
+        TenzzaDType dt = TENZZA_DTYPE_I64;
+        if (!TryMapLogicalTypeToBridgeDType(fn.children[i]->return_type, dt)) {
+            return false;
+        }
+        fields_out.push_back(fn.children[i].get());
+    }
+    return true;
+}
+
+bool MatchSmallDomainExtractExpr(const Expression &expr, PlannerSmallDomainExtractSpec &spec_out) {
+    spec_out = PlannerSmallDomainExtractSpec();
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        return false;
+    }
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    const LogicalTypeId rid = fn.return_type.id();
+    const std::string cname = CanonicalFuncName(fn);
+
+    if (rid == LogicalTypeId::VARCHAR && cname == "strftime" && fn.children.size() == 2u &&
+        fn.children[0] && fn.children[1] &&
+        fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        const Value &fv = fn.children[1]->Cast<BoundConstantExpression>().value;
+        const Expression *sarg = fn.children[0].get();
+        const LogicalTypeId cid = sarg->return_type.id();
+        if (fv.IsNull() || fv.type().id() != LogicalTypeId::VARCHAR ||
+            (cid != LogicalTypeId::DATE && cid != LogicalTypeId::TIMESTAMP) ||
+            sarg->IsVolatile() || sarg->HasSubquery() || PlannerExprContainsErrorFunc(*sarg)) {
+            return false;
+        }
+        const std::string fmt = StringValue::Get(fv);
+        TenzzaExprOp op = TENZZA_EOP_DATE_TRUNC_DAY;
+        LogicalType ntype = LogicalType::DATE;
+        TenzzaDType ndt = TENZZA_DTYPE_I32;
+        uint64_t ndv = 0ULL;
+        if (fmt == "%Y-%m-%d" || fmt == "%F" || fmt == "%Y/%m/%d") {
+            ndv = 16384ULL;
+        } else if (fmt == "%Y-%m") {
+            op = TENZZA_EOP_DATE_TRUNC_MONTH; ndv = 2048ULL;
+        } else if (fmt == "%Y") {
+            op = TENZZA_EOP_DATE_TRUNC_YEAR; ndv = 256ULL;
+        } else if (fmt == "%Y-%m-%d %H") {
+            op = TENZZA_EOP_DATE_TRUNC_HOUR; ntype = LogicalType::TIMESTAMP;
+            ndt = TENZZA_DTYPE_I64; ndv = 65536ULL;
+        } else if (fmt == "%Y-%m-%d %H:%M") {
+            op = TENZZA_EOP_DATE_TRUNC_MINUTE; ntype = LogicalType::TIMESTAMP;
+            ndt = TENZZA_DTYPE_I64; ndv = 262144ULL;
+        } else if (fmt == "%Y-%m-%d %H:%M:%S" || fmt == "%F %T") {
+            op = TENZZA_EOP_DATE_TRUNC_SECOND; ntype = LogicalType::TIMESTAMP;
+            ndt = TENZZA_DTYPE_I64; ndv = 1048576ULL;
+        } else {
+            return false;
+        }
+        spec_out.active = true;
+        spec_out.is_strftime = true;
+        spec_out.extract_op = op;
+        spec_out.arg_expr = sarg;
+        spec_out.narrow_type = ntype;
+        spec_out.narrow_dtype = ndt;
+        spec_out.strftime_fmt = fmt;
+        spec_out.est_max_ndv = ndv;
+        return true;
+    }
+
+    if (rid != LogicalTypeId::BIGINT && rid != LogicalTypeId::INTEGER) {
+        return false;
+    }
+    TenzzaExprOp op = TENZZA_EOP_EXTRACT_MINUTE;
+    bool is_doy = false;
+    bool is_year = false;
+    bool matched = false;
+    uint64_t max_ndv = 0ULL;
+    const Expression *arg = nullptr;
+    if (fn.children.size() == 1u && fn.children[0]) {
+        matched = MatchSmallDomainTemporalUnit(cname, op, is_doy, is_year, max_ndv);
+        if (matched) {
+            arg = fn.children[0].get();
+        }
+    } else if ((cname == "date_part" || cname == "extract") && fn.children.size() == 2u &&
+               fn.children[0] && fn.children[1] &&
+               fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
+        if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
+            matched = MatchSmallDomainTemporalUnit(StringUtil::Lower(StringValue::Get(uv)), op,
+                                                   is_doy, is_year, max_ndv);
+            if (matched) {
+                arg = fn.children[1].get();
+            }
+        }
+    }
+    if (!matched || arg == nullptr) {
+        return false;
+    }
+    const LogicalTypeId cid = arg->return_type.id();
+    if (cid != LogicalTypeId::DATE && cid != LogicalTypeId::TIMESTAMP &&
+        cid != LogicalTypeId::TIME && cid != LogicalTypeId::TIMESTAMP_TZ) {
+        return false;
+    }
+    if (cid == LogicalTypeId::TIME && op != TENZZA_EOP_EXTRACT_HOUR &&
+        op != TENZZA_EOP_EXTRACT_MINUTE && op != TENZZA_EOP_EXTRACT_SECOND) {
+        return false;
+    }
+    if (arg->IsVolatile() || arg->HasSubquery() || PlannerExprContainsErrorFunc(*arg)) {
+        return false;
+    }
+
+    spec_out.active = true;
+    spec_out.extract_op = op;
+    spec_out.arg_expr = arg;
+    spec_out.est_max_ndv = max_ndv;
+    spec_out.narrow_type = is_year ? LogicalType::INTEGER
+                                   : (is_doy ? LogicalType::USMALLINT : LogicalType::UTINYINT);
+    spec_out.narrow_dtype =
+        is_year ? TENZZA_DTYPE_I32 : (is_doy ? TENZZA_DTYPE_U16 : TENZZA_DTYPE_U8);
+    return true;
 }
 
 } // namespace tenzza

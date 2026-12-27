@@ -9,6 +9,7 @@
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "tenzza_agg_api.h"
+#include "tenzza_expr_api.h"
 #include "tenzza_primitives_api.h"
 #include "tenzza_window_api.h"
 
@@ -24,7 +25,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -34,6 +37,8 @@ class BoundOrderModifier;
 class ClientContext;
 
 namespace tenzza {
+
+class TzdbTableHandle;
 
 struct CreateSortKeyItem {
     const Expression *expr;
@@ -158,6 +163,76 @@ bool ValidateTimeBucketForExec(const BoundFunctionExpression &fn, bool &matched,
 bool IsSupportedExtendedTemporalAddSubExpr(const BoundFunctionExpression &fn, const std::string &lname);
 bool ShouldKeepConstTemporalChild(const BoundFunctionExpression &fn, const std::string &lname,
                                   size_t child_idx, bool &invalid_out);
+
+// 8. Pure Static AST Matchers & SIP/Hash/Row/SmallDomain Classifiers (ZT-02)
+struct PlannerSipTzdbColSpec {
+    idx_t rel_col_idx;
+    uint32_t tzdb_col_idx;
+    bool is_row_id;
+    bool is_varchar;
+    LogicalType logical_type;
+    TenzzaDType dtype;
+    PlannerSipTzdbColSpec()
+        : rel_col_idx(0),
+          tzdb_col_idx(0u),
+          is_row_id(false),
+          is_varchar(false),
+          logical_type(LogicalType::BIGINT),
+          dtype(TENZZA_DTYPE_I64) {}
+};
+
+struct PlannerSipProbeTzdbPlan {
+    bool valid;
+    const ExecNode *scan_node;
+    std::shared_ptr<TzdbTableHandle> tz;
+    std::vector<const ExecNode *> proj_chain;   // top-down
+    std::vector<const ExecNode *> filter_chain; // top-down
+    std::vector<idx_t> scan_out_rel_cols;
+    std::vector<PlannerSipTzdbColSpec> batch_cols;
+    std::unordered_map<idx_t, size_t> rel_to_batch_slot;
+    std::vector<PlannerSipTzdbColSpec> scan_out_specs;
+    std::unordered_map<uint64_t, uint32_t> root_bind_to_tzdb_col;
+    std::unordered_map<uint64_t, LogicalType> root_bind_to_type;
+    PlannerSipProbeTzdbPlan() : valid(false), scan_node(nullptr) {}
+};
+
+// Pure planner-side SIP probe TZDB plan analyzer (SC-12: zero executor/ dependency).
+// Resolves `.tzdb` handles via `GetTzdbHandleFromBindData` / `TzdbRegistry::Instance().FindForDuckTable`.
+bool AnalyzeSipProbeTzdbPlan(const ExecNode &probe_root, PlannerSipProbeTzdbPlan &out,
+                             ClientContext *client_opt = nullptr);
+
+// Parses `parse_path`/`parse_dirname`/`parse_filename` separator argument into engine sep_kind
+// (0 = null/default, 1 = system/forward_slash, 2 = backslash).
+bool ResolvePathSepKind(ClientContext *client_opt, const Expression &sep_expr,
+                        uint32_t &sep_kind_out);
+
+// Resolves DuckDB LogicalType to the GPU multi-arg `hash(...)` argument tag byte.
+bool ResolveHashArgTag(const LogicalType &t, uint8_t &tag_out);
+
+// Matches `row(a, b, ...)` / `struct_pack(...)` composite-key pack expressions.
+bool MatchRowStructPackExpr(const Expression &expr, std::vector<const Expression *> &fields_out);
+
+// Pure AST descriptor for bounded-domain temporal extract / strftime group-key narrowing.
+struct PlannerSmallDomainExtractSpec {
+    bool active;
+    bool is_strftime;
+    TenzzaExprOp extract_op;
+    const Expression *arg_expr;
+    LogicalType narrow_type;
+    TenzzaDType narrow_dtype;
+    std::string strftime_fmt;
+    uint64_t est_max_ndv;
+    PlannerSmallDomainExtractSpec()
+        : active(false),
+          is_strftime(false),
+          extract_op(TENZZA_EOP_EXTRACT_MINUTE),
+          arg_expr(nullptr),
+          narrow_type(LogicalType::UTINYINT),
+          narrow_dtype(TENZZA_DTYPE_U8),
+          est_max_ndv(0ULL) {}
+};
+
+bool MatchSmallDomainExtractExpr(const Expression &expr, PlannerSmallDomainExtractSpec &spec_out);
 
 } // namespace tenzza
 } // namespace duckdb

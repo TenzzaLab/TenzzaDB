@@ -1488,6 +1488,25 @@ uint64_t EstimateKeyExprsNdvAst(ClientContext &client, const ExecNode *child_nod
                 }
                 if (all_mm && gmin <= gmax) { const uint64_t sp = static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin); if (tdiv > 0ULL) upd_u((sp / tdiv) + 3ULL); else if (sp < std::numeric_limits<uint64_t>::max() - 2ULL) upd_u(sp + 2ULL); }
             }
+        } else if (cur && (cur->kind == ExecNodeKind::SEQ_SCAN || cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) &&
+                   cur->est_stats.populated && ke && IsBareColOrBoundRef(*ke)) {
+            size_t slot = 0u;
+            if (ResolveExprColSlotAst(*ke, cur->output_bindings, cur->est_stats.col_stats.size(), slot) &&
+                slot < cur->est_stats.col_stats.size()) {
+                const ColumnStatSummary &cs = cur->est_stats.col_stats[slot];
+                if ((cs.ndv_trust == DataFeatureTrust::StorageMetadataExact ||
+                     cs.ndv_trust == DataFeatureTrust::HardDomainBound) &&
+                    cs.exact_ndv_upper_bound > 0ULL) {
+                    uint64_t bound = cs.exact_ndv_upper_bound;
+                    if (tdiv > 0ULL && cs.has_min_max && !cs.is_floating_min_max &&
+                        !cs.is_unsigned_min_max && cs.max_i64 >= cs.min_i64) {
+                        const uint64_t sp = static_cast<uint64_t>(cs.max_i64) - static_cast<uint64_t>(cs.min_i64);
+                        const uint64_t q = sp / tdiv;
+                        if (q <= std::numeric_limits<uint64_t>::max() - 3ULL) bound = std::min<uint64_t>(bound, q + 3ULL);
+                    }
+                    upd_u(bound);
+                }
+            }
         }
         max_zm = std::max(max_zm, zm_k);
         if (up_k == 0ULL) all_up = false; else if (!up_ovf) { if (prod_up > std::numeric_limits<uint64_t>::max() / up_k) up_ovf = true; else prod_up *= up_k; }

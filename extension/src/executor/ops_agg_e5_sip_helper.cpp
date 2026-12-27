@@ -93,7 +93,7 @@ bool PeelInterleavedProjFilterChain(const ExecNode &agg_node, const std::vector<
     out.peeled_preds = std::move(ast.peeled_preds); out.has_proj_below_filter = ast.has_proj_below_filter;
     return true;
 }
-bool TryFindMatchingActiveSipBloom(const ExecRuntimeState &state, const ExecNode &agg_node,
+bool FindMatchingActiveSipBloom(const ExecRuntimeState &state, const ExecNode &agg_node,
                                    const ExecNode *base_node, bool use_store_scan, const std::vector<size_t> &generic_base_col_indices,
                                    const std::vector<uint8_t> &key_is_plain, const std::vector<idx_t> &plain_key_slots,
                                    const std::vector<LogicalType> &base_types, const std::vector<TenzzaAggKeySpec> *key_specs_or_null,
@@ -327,7 +327,7 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                 if (max_vcap < kMaxFlatVarcharCap && varchar_out_boost < 4096ULL) { varchar_out_boost *= 2ULL; continue; }
                 throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: grouped aggregation flat VARCHAR output exceeded 32-bit capacity");
             }
-            uint64_t next_cap = std::max<uint64_t>(cap_groups * 2ULL, final_res.out_num_groups);
+            uint64_t next_cap = std::max<uint64_t>(agg_sink_detail::SaturatingMulU64(cap_groups, 2ULL), final_res.out_num_groups);
             if (next_cap <= cap_groups) next_cap = cap_groups + 1024ULL;
             if (next_cap > max_possible_groups && max_possible_groups > cap_groups) next_cap = max_possible_groups;
             if (next_cap <= cap_groups) {

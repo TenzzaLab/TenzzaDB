@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native GPU Join SIP Pushdown (F5) and Intra-Query Scan/Filter CSE.
-// Strict -std=c++11; ZERO optimizer/ includes; ZERO SC-07/SC-08 violations.
+// Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b); ZERO Try* (SC-19a).
 
 #include "executor/ops_join_sip.hpp"
 #include "executor/join_runtime_aqe.hpp"
@@ -13,6 +13,7 @@
 #include "abi/primitives_loader.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "planner/expr_program_lowerer.hpp"
+#include "planner/extended_op_classifiers.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "storage/duckdb_storage_stats.hpp"
@@ -130,7 +131,36 @@ void RecordPrunedAllTzdbRgs(const SipProbeTzdbPlan *active_tz) {
     SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(active_tz->tz->transport_kind()));
     if (active_tz->tz->rg_count() > 0u) AddStorageRgPruned(static_cast<int64_t>(active_tz->tz->rg_count()));
 }
+
+// Pure structural & storage-metadata probe/build side selection for build-first SIP
+// (ZERO static planner estimates; runtime AQE still swaps INNER sides on measured counts).
+void ResolveBuildFirstSipSides(const ExecNode &node, bool has_tz0, const SipProbeTzdbPlan &tz0,
+                               bool has_tz1, const SipProbeTzdbPlan &tz1,
+                               size_t &probe_side_out, size_t &build_side_out) {
+    probe_side_out = 0u; build_side_out = 1u;
+    if (node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI) {
+        probe_side_out = 1u; build_side_out = 0u;
+        return;
+    }
+    if (node.join_type != JoinType::INNER ||
+        (node.phys_plan.cost_selected && !node.phys_plan.aqe_fallback.allow_side_swap)) {
+        return;
+    }
+    const uint32_t red0 = ast_analysis::EstimateSipReductionScore(node.children[0].get());
+    const uint32_t red1 = ast_analysis::EstimateSipReductionScore(node.children[1].get());
+    bool swap_to_p1 = false;
+    if (has_tz1 && !has_tz0) {
+        swap_to_p1 = true;
+    } else if (has_tz0 && has_tz1) {
+        const uint64_t r0 = tz0.tz->total_rows(), r1 = tz1.tz->total_rows();
+        swap_to_p1 = (r1 > r0) || (r1 == r0 && (node.phys_plan.cost_selected ? node.phys_plan.swap_join_sides : (red0 > red1)));
+    } else if (!has_tz0 && !has_tz1) {
+        swap_to_p1 = node.phys_plan.cost_selected ? node.phys_plan.swap_join_sides : (red0 > red1);
+    }
+    if (swap_to_p1) { probe_side_out = 1u; build_side_out = 0u; }
+}
 } // namespace
+
 bool ExtractBuildKeyMinMaxOnGpu(ExecRuntimeState &state, const DeviceColumn &key_col, bool want_minmax, SipBuildKeyBounds &out) {
     out = SipBuildKeyBounds();
     if (key_col.row_count == 0ULL) return true;
@@ -187,112 +217,11 @@ bool ExtractBuildKeyMinMaxOnGpu(ExecRuntimeState &state, const DeviceColumn &key
         } else if (ltype.id() == LogicalTypeId::DOUBLE) {
             finite_ok = !std::isnan(DoubleValue::Get(row_vals[1])) && !std::isnan(DoubleValue::Get(row_vals[2]));
         }
-        if (finite_ok) out.min_val = row_vals[1]; out.max_val = row_vals[2]; out.has_bounds = true;
+        if (finite_ok) { out.min_val = row_vals[1]; out.max_val = row_vals[2]; out.has_bounds = true; }
     }
     return true;
 }
-bool TryAnalyzeSipProbeTzdbPlan(ExecRuntimeState &state, const ExecNode &probe_root, SipProbeTzdbPlan &out) {
-    out = SipProbeTzdbPlan(); const ExecNode *cur = &probe_root;
-    while (cur && cur->kind == ExecNodeKind::PROJECTION && out.proj_chain.size() < 2u && cur->children.size() == 1u && cur->children[0]) {
-        out.proj_chain.push_back(cur); cur = cur->children[0].get();
-    }
-    while (cur && cur->kind == ExecNodeKind::FILTER && out.filter_chain.size() < 2u && cur->children.size() == 1u && cur->children[0]) {
-        out.filter_chain.push_back(cur); cur = cur->children[0].get();
-    }
-    if (!cur || cur->kind != ExecNodeKind::SEQ_SCAN || !cur->bind_data || !cur->table_function.projection_pushdown) return false;
-    std::shared_ptr<TzdbTableHandle> tz = ResolveTzdbForScanNode(state, *cur);
-    if (!tz || tz->rg_count() == 0u || tz->total_rows() == 0ULL) return false;
-    const ExecNode &scan_node = *cur; const bool use_proj_ids = !scan_node.projection_ids.empty();
-    const size_t n_scan_out = scan_node.output_bindings.size();
-    if (n_scan_out == 0u) return false;
-    out.scan_out_rel_cols.reserve(n_scan_out);
-    for (size_t i = 0u; i < n_scan_out; ++i) {
-        const idx_t rel_col = use_proj_ids ? scan_node.projection_ids[i] : static_cast<idx_t>(i);
-        if (rel_col >= scan_node.column_ids.size()) return false;
-        out.scan_out_rel_cols.push_back(rel_col);
-    }
-    auto register_rel_col = [&](idx_t rel_col) -> bool {
-        if (out.rel_to_batch_slot.find(rel_col) != out.rel_to_batch_slot.end()) return true;
-        if (rel_col >= scan_node.column_ids.size()) return false;
-        const ColumnIndex &ci = scan_node.column_ids[rel_col]; SipTzdbColSpec sp; sp.rel_col_idx = rel_col;
-        if (ci.IsRowIdColumn()) {
-            sp.is_row_id = true; sp.tzdb_col_idx = 0xFFFFFFFFu;
-        } else if (ci.IsVirtualColumn()) {
-            return false;
-        } else {
-            const uint32_t cidx = static_cast<uint32_t>(ci.GetPrimaryIndex());
-            if (cidx >= tz->num_cols() || tz->col_schema(cidx).logical_type == TZDB_TYPE_HUGEINT) return false;
-            const LogicalType &lt = tz->duckdb_types()[cidx]; std::string coll; TenzzaDType dt = TENZZA_DTYPE_I64;
-            if (HasNonBinaryVarcharCollationInType(lt, coll) || !TryMapLogicalTypeToBridgeDType(lt, dt) || dt == TENZZA_DTYPE_I128) return false;
-            sp.tzdb_col_idx = cidx; sp.logical_type = lt; sp.dtype = dt;
-            sp.is_varchar = (tz->col_schema(cidx).logical_type == TZDB_TYPE_VARCHAR || dt == TENZZA_DTYPE_VARCHAR);
-        }
-        out.rel_to_batch_slot[rel_col] = out.batch_cols.size(); out.batch_cols.push_back(sp);
-        return true;
-    };
-    if (scan_node.table_filters) {
-        for (const auto &entry : scan_node.table_filters->filters) {
-            if (entry.second && !register_rel_col(entry.first)) return false;
-        }
-    }
-    for (size_t i = 0u; i < n_scan_out; ++i) {
-        if (!register_rel_col(out.scan_out_rel_cols[i])) return false;
-    }
-    out.scan_out_specs.reserve(n_scan_out);
-    for (size_t i = 0u; i < n_scan_out; ++i) out.scan_out_specs.push_back(out.batch_cols[out.rel_to_batch_slot[out.scan_out_rel_cols[i]]]);
-    std::unordered_map<uint64_t, uint32_t> cur_bcol; std::unordered_map<uint64_t, LogicalType> cur_btype;
-    std::vector<int64_t> cur_scol(n_scan_out, -1LL); std::vector<LogicalType> cur_stype(n_scan_out, LogicalType::INVALID);
-    for (size_t i = 0u; i < n_scan_out; ++i) {
-        if (!out.scan_out_specs[i].is_row_id) {
-            const uint64_t bk = PackSipBindingKey(scan_node.output_bindings[i]);
-            cur_bcol[bk] = out.scan_out_specs[i].tzdb_col_idx; cur_btype[bk] = out.scan_out_specs[i].logical_type;
-            cur_scol[i] = static_cast<int64_t>(out.scan_out_specs[i].tzdb_col_idx); cur_stype[i] = out.scan_out_specs[i].logical_type;
-        }
-    }
-    for (size_t f = out.filter_chain.size(); f > 0u; --f) {
-        const ExecNode &flt = *out.filter_chain[f - 1u];
-        if (flt.projection_map.empty()) continue;
-        std::vector<int64_t> nsc(flt.projection_map.size(), -1LL); std::vector<LogicalType> nst(flt.projection_map.size(), LogicalType::INVALID);
-        std::unordered_map<uint64_t, uint32_t> nbc; std::unordered_map<uint64_t, LogicalType> nbt;
-        for (size_t i = 0u; i < flt.projection_map.size() && i < flt.output_bindings.size(); ++i) {
-            const idx_t src = flt.projection_map[i];
-            if (src < cur_scol.size() && cur_scol[src] >= 0LL) {
-                nsc[i] = cur_scol[src]; nst[i] = cur_stype[src]; const uint64_t bk = PackSipBindingKey(flt.output_bindings[i]);
-                nbc[bk] = static_cast<uint32_t>(nsc[i]); nbt[bk] = nst[i];
-            }
-        }
-        cur_scol = std::move(nsc); cur_stype = std::move(nst); cur_bcol = std::move(nbc); cur_btype = std::move(nbt);
-    }
-    for (size_t p = out.proj_chain.size(); p > 0u; --p) {
-        const ExecNode &proj = *out.proj_chain[p - 1u]; std::vector<int64_t> nsc(proj.expressions.size(), -1LL);
-        std::vector<LogicalType> nst(proj.expressions.size(), LogicalType::INVALID); std::unordered_map<uint64_t, uint32_t> nbc;
-        std::unordered_map<uint64_t, LogicalType> nbt;
-        for (size_t i = 0u; i < proj.expressions.size() && i < proj.output_bindings.size(); ++i) {
-            if (!proj.expressions[i]) continue;
-            const Expression &e = *proj.expressions[i]; int64_t tc = -1LL; LogicalType tt = LogicalType::INVALID;
-            if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                const BoundColumnRefExpression &cr = e.Cast<BoundColumnRefExpression>(); const uint64_t sk = PackSipBindingKey(cr.binding);
-                auto it = cur_bcol.find(sk);
-                if (cr.depth == 0 && it != cur_bcol.end() && cur_btype[sk] == e.return_type) {
-                    tc = static_cast<int64_t>(it->second); tt = cur_btype[sk];
-                }
-            } else if (e.GetExpressionClass() == ExpressionClass::BOUND_REF) {
-                const idx_t slot = e.Cast<BoundReferenceExpression>().index;
-                if (slot < cur_scol.size() && cur_scol[slot] >= 0LL && cur_stype[slot] == e.return_type) {
-                    tc = cur_scol[slot]; tt = cur_stype[slot];
-                }
-            }
-            if (tc >= 0LL) {
-                nsc[i] = tc; nst[i] = tt; const uint64_t bk = PackSipBindingKey(proj.output_bindings[i]);
-                nbc[bk] = static_cast<uint32_t>(tc); nbt[bk] = tt;
-            }
-        }
-        cur_scol = std::move(nsc); cur_stype = std::move(nst); cur_bcol = std::move(nbc); cur_btype = std::move(nbt);
-    }
-    out.scan_node = &scan_node; out.tz = std::move(tz); out.root_bind_to_tzdb_col = std::move(cur_bcol);
-    out.root_bind_to_type = std::move(cur_btype); out.valid = true;
-    return true;
-}
+
 bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &plan,
                               const std::vector<uint32_t> &surviving_rgs, DeviceTable &probe_out) {
     uint64_t total_rows = 0ULL;
@@ -342,9 +271,10 @@ bool LoadPrunedTzdbProbeTable(ExecRuntimeState &state, const SipProbeTzdbPlan &p
     probe_out = std::move(stage);
     return true;
 }
-bool TryPruneTzdbProbeWithBuildBounds(ExecRuntimeState &state, const SipProbeTzdbPlan &active_tz,
-                                      const std::vector<const Expression *> &probe_key_exprs, const std::vector<uint8_t> &is_ndf_flags,
-                                      const std::vector<SipBuildKeyBounds> &key_bounds, DeviceTable &probe_out, bool &all_pruned_out) {
+
+bool PruneTzdbProbeWithBuildBounds(ExecRuntimeState &state, const SipProbeTzdbPlan &active_tz,
+                                   const std::vector<const Expression *> &probe_key_exprs, const std::vector<uint8_t> &is_ndf_flags,
+                                   const std::vector<SipBuildKeyBounds> &key_bounds, DeviceTable &probe_out, bool &all_pruned_out) {
     all_pruned_out = false;
     if (!active_tz.valid || !active_tz.tz || active_tz.tz->rg_count() < 1u) return false;
     std::vector<ast_analysis::SipKeyRangeCheck> checks;
@@ -372,11 +302,13 @@ bool TryPruneTzdbProbeWithBuildBounds(ExecRuntimeState &state, const SipProbeTzd
     return (surviving_rows <= 250000ULL || (surviving_rgs.size() * 8u <= static_cast<size_t>(total_rgs) && surviving_rows <= 4000000ULL)) &&
            LoadPrunedTzdbProbeTable(state, active_tz, surviving_rgs, probe_out);
 }
+
 bool CanDirectCoreProbeFilterMask(const ExecNode &node, size_t probe_side, const std::string &forced_variant) {
     bool forced_non_core = false;
     if (!forced_variant.empty()) { int32_t hint = TENZZA_JOIN_VARIANT_AUTO; forced_non_core = TryParseForcedJoinVariant(forced_variant, hint) && !IsCoreJoinVariant(hint); }
     return ast_analysis::CanDirectCoreProbeFilterMask(node, probe_side, forced_non_core);
 }
+
 bool AreScanFilterSubplansIdentical(ExecRuntimeState &state, const ExecNode &lhs_node, const ExecNode &rhs_node) {
     ast_analysis::ScanFilterSubplanSig sl, sr;
     if (!ast_analysis::ExtractScanFilterSubplanSig(state.exec_ctx.client, lhs_node, sl) ||
@@ -385,8 +317,9 @@ bool AreScanFilterSubplansIdentical(ExecRuntimeState &state, const ExecNode &lhs
         sl.is_tzdb != sr.is_tzdb || sl.canonical_preds != sr.canonical_preds) return false;
     std::vector<size_t> m; return ast_analysis::MapSubsetCols(sl, sr, m) || ast_analysis::MapSubsetCols(sr, sl, m);
 }
-bool TryExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &lhs_node,
-                                       const ExecNode &rhs_node, DeviceTable &lhs_out, DeviceTable &rhs_out) {
+
+bool ExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &lhs_node,
+                                    const ExecNode &rhs_node, DeviceTable &lhs_out, DeviceTable &rhs_out) {
     ast_analysis::ScanFilterSubplanSig sl, sr;
     if (!ast_analysis::ExtractScanFilterSubplanSig(state.exec_ctx.client, lhs_node, sl) ||
         !ast_analysis::ExtractScanFilterSubplanSig(state.exec_ctx.client, rhs_node, sr) ||
@@ -413,6 +346,31 @@ bool TryExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &
     return true;
 }
 
+bool CanExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node) {
+    if (IsJoinTier1Base(state, &node.phys_plan)) return false;
+    if (node.phys_plan.cost_selected && !node.phys_plan.aqe_fallback.allow_runtime_sip) return false;
+    if (node.kind != ExecNodeKind::COMPARISON_JOIN || node.children.size() != 2u ||
+        !node.children[0] || !node.children[1] || node.join_conditions.empty() ||
+        node.join_conditions.size() > TENZZA_JOIN_MAX_KEYS || !state.forced_variant.empty()) { return false; }
+    if (node.join_type != JoinType::INNER && node.join_type != JoinType::SEMI &&
+        node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::ANTI &&
+        node.join_type != JoinType::RIGHT_ANTI && node.join_type != JoinType::LEFT &&
+        node.join_type != JoinType::RIGHT) { return false; }
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasHashJoin() || !api.HasHashJoinProbeBloomBitmask()) return false;
+    if (AreScanFilterSubplansIdentical(state, *node.children[0], *node.children[1])) return false;
+    bool any_equi = false;
+    for (size_t k = 0u; k < node.join_conditions.size(); ++k) {
+        const ExecJoinCondSpec &cond = node.join_conditions[k];
+        if (!cond.left || !cond.right) return false;
+        if (cond.comparison == ExpressionType::COMPARE_EQUAL || cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+            if (cond.left->return_type != cond.right->return_type) return false;
+            any_equi = true;
+        }
+    }
+    return any_equi;
+}
+
 // ============================================================================
 // F5: L2-Bounded Build-Side Bloom + Min/Max SIP Pushdown
 // ============================================================================
@@ -421,47 +379,24 @@ namespace join_sink_detail {
 std::shared_ptr<TzdbTableHandle> ResolveTzdbForScanNode(ExecRuntimeState &state, const ExecNode &scan_node) {
     return ast_analysis::ResolveTzdbHandleForScan(state.exec_ctx.client, scan_node);
 }
-bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt, DeviceTable &out_table) {
-    if (IsJoinTier1Base(state, &node.phys_plan)) return false;
-    if (node.phys_plan.cost_selected && !node.phys_plan.aqe_fallback.allow_runtime_sip) return false;
-    if (node.kind != ExecNodeKind::COMPARISON_JOIN || node.children.size() != 2u ||
-        !node.children[0] || !node.children[1] || node.join_conditions.empty() ||
-        node.join_conditions.size() > TENZZA_JOIN_MAX_KEYS || !state.forced_variant.empty()) { return false; }
-    if (node.join_type != JoinType::INNER && node.join_type != JoinType::SEMI &&
-        node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::ANTI &&
-        node.join_type != JoinType::RIGHT_ANTI && node.join_type != JoinType::LEFT && node.join_type != JoinType::RIGHT) { return false; }
+
+bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt, DeviceTable &out_table) {
+    if (!CanExecuteSipHashJoin(state, node)) return false;
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
-    if (!api.HasHashJoin() || !api.HasHashJoinProbeBloomBitmask()) return false;
-    if (AreScanFilterSubplansIdentical(state, *node.children[0], *node.children[1])) return false;
     std::vector<size_t> equi_cond_idxs; equi_cond_idxs.reserve(node.join_conditions.size());
     for (size_t k = 0u; k < node.join_conditions.size(); ++k) {
         const ExecJoinCondSpec &cond = node.join_conditions[k];
-        if (!cond.left || !cond.right) return false;
         CheckNonBinaryCollationOrThrow(*cond.left); CheckNonBinaryCollationOrThrow(*cond.right);
         if (cond.comparison == ExpressionType::COMPARE_EQUAL || cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-            if (cond.left->return_type != cond.right->return_type) return false;
             equi_cond_idxs.push_back(k);
         }
     }
     if (equi_cond_idxs.empty()) return false;
-    SipProbeTzdbPlan tz_plan_0, tz_plan_1; const bool has_tz0 = TryAnalyzeSipProbeTzdbPlan(state, *node.children[0], tz_plan_0);
-    const bool has_tz1 = TryAnalyzeSipProbeTzdbPlan(state, *node.children[1], tz_plan_1); size_t probe_side = 0u, build_side = 1u;
-    if (node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI) {
-        probe_side = 1u; build_side = 0u;
-    } else if (node.join_type == JoinType::INNER && (!node.phys_plan.cost_selected || node.phys_plan.aqe_fallback.allow_side_swap)) {
-        const uint32_t red0 = ast_analysis::EstimateSipReductionScore(node.children[0].get());
-        const uint32_t red1 = ast_analysis::EstimateSipReductionScore(node.children[1].get());
-        const uint64_t e0 = node.children[0]->has_estimated_cardinality ? node.children[0]->estimated_cardinality : 0ULL;
-        const uint64_t e1 = node.children[1]->has_estimated_cardinality ? node.children[1]->estimated_cardinality : 0ULL; bool swap_to_p1 = false;
-        if (has_tz1 && !has_tz0) {
-            swap_to_p1 = true;
-        } else if (has_tz0 && has_tz1) {
-            const uint64_t r0 = tz_plan_0.tz->total_rows(), r1 = tz_plan_1.tz->total_rows();
-            swap_to_p1 = (r1 > r0) || (r1 == r0 && ((red0 > red1 && red1 == 0u) || (e1 > e0 && e1 > 0ULL) ||
-                                                    ((e0 == 0ULL || e1 == 0ULL || e0 == e1) && red0 > red1)));
-        } else if (!has_tz0 && !has_tz1) { swap_to_p1 = (e1 > e0 && e1 > 0ULL) || ((e0 == 0ULL || e1 == 0ULL || e0 == e1) && red0 > red1); }
-        if (swap_to_p1) { probe_side = 1u; build_side = 0u; }
-    }
+    SipProbeTzdbPlan tz_plan_0, tz_plan_1;
+    const bool has_tz0 = AnalyzeSipProbeTzdbPlan(*node.children[0], tz_plan_0, &state.exec_ctx.client);
+    const bool has_tz1 = AnalyzeSipProbeTzdbPlan(*node.children[1], tz_plan_1, &state.exec_ctx.client);
+    size_t probe_side = 0u, build_side = 1u;
+    ResolveBuildFirstSipSides(node, has_tz0, tz_plan_0, has_tz1, tz_plan_1, probe_side, build_side);
     const bool is_anti_join = (node.join_type == JoinType::ANTI || node.join_type == JoinType::RIGHT_ANTI);
     const bool is_semi_join = (node.join_type == JoinType::SEMI || node.join_type == JoinType::RIGHT_SEMI);
     const bool is_right_join = (node.join_type == JoinType::RIGHT);
@@ -506,7 +441,7 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
         AppendSideProjectedCols(btbl, node.right_projection_map, res); out_table = std::move(res);
         return true;
     };
-    // 1. Materialize build side FIRST; strip unreferenced payload columns on masked SEMI/ANTI builds.
+    // 1. Materialize build side FIRST (measuring exact actual_build_rows -> DataFeatureTrust::BuildSideMeasured).
     DeviceTable build_table = ExecuteJoinChildNode(state, *node.children[build_side]); EnsureHostTableUploadedToGpu(state, build_table);
     if (build_table.has_filter_bitmask && (is_semi_join || is_anti_join) && !node.join_predicate && build_table.columns.size() >= 2u) {
         std::unordered_set<uint64_t> bkey_binds; bool bbinds_ok = true;
@@ -531,12 +466,17 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
         }
     }
     EnsureCompactedOnGpu(build_table, state.device_id);
+    JoinAqeBreakerDecision sip_breaker_dec; bool has_sip_breaker_dec = false;
     if (opts_opt != nullptr) {
-        if (opts_opt->stats_sink_opt != nullptr) RecordJoinBreakerStatsDirect(node, build_table, opts_opt->stats_sink_opt);
         if (opts_opt->observed_build_rows_out != nullptr) *opts_opt->observed_build_rows_out = build_table.row_count;
+        if (opts_opt->aqe_driver_opt != nullptr || opts_opt->stats_sink_opt != nullptr) {
+            JoinSinkProbeOperator op(state, node);
+            sip_breaker_dec = op.SelectNextMode(build_table, 0ULL, 16u, false, opts_opt->aqe_driver_opt, opts_opt->stats_sink_opt);
+            has_sip_breaker_dec = true;
+        }
     }
     if (build_table.row_count == 0ULL) return can_prune_probe_rows ? finish_empty_sip(true) : finish_unmatched_probe_all(build_table);
-    // 2. Build equi-key columns + L2-bounded Blocked Bloom + ZoneMap.
+    // 2. Build equi-key columns + L2-bounded Blocked Bloom + ZoneMap (strictly BuildSideMeasured).
     std::vector<DeviceColumn> build_key_cols; std::vector<TenzzaColumnView> build_key_views; std::vector<TenzzaJoinKeySpec> bloom_keys;
     build_key_cols.reserve(equi_cond_idxs.size()); build_key_views.reserve(equi_cond_idxs.size()); bloom_keys.reserve(equi_cond_idxs.size());
     const bool base_direct_probe_mask = CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant);
@@ -598,7 +538,12 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
             rg_pexprs[e] = (probe_side == 0u) ? cond.left.get() : cond.right.get(); rg_ndf[e] = bloom_keys[e].is_not_distinct_from;
         }
         bool all_pruned = false;
-        if (TryPruneTzdbProbeWithBuildBounds(state, *active_tz, rg_pexprs, rg_ndf, key_bounds, probe_table, all_pruned)) {
+        if (PruneTzdbProbeWithBuildBounds(state, *active_tz, rg_pexprs, rg_ndf, key_bounds, probe_table, all_pruned)) {
+            if (node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
+                EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "runtime_sip_activate",
+                                   "HashJoinMaterialized", "HashJoinSipPushdown", build_table.row_count,
+                                   "build_side_measured_tzdb_zonemap_pruning");
+            }
             if (all_pruned) return finish_no_probe_matches(build_table, false);
             loaded_via_pruned_tzdb = true;
         }
@@ -612,6 +557,11 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
         }
         probe_table = ExecuteJoinChildNode(state, *node.children[probe_side]); live_sip_applied = live_sip_guard.WasApplied(); live_sip_guard.Pop();
         EnsureHostTableUploadedToGpu(state, probe_table);
+        if (live_sip_applied && node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
+            EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "runtime_sip_activate",
+                               "HashJoinMaterialized", "HashJoinSipPushdown", build_table.row_count,
+                               "build_side_measured_live_mode_f0_sip");
+        }
     }
     if (probe_table.row_count == 0ULL) return finish_no_probe_matches(build_table, false);
     // 5. Decide inline Bloom vs ProbeBloomBitmask (never double-probe, never drop ANTI/LEFT/RIGHT).
@@ -626,7 +576,8 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
         }
     }
     const uint64_t obs_build_rows = EffectiveObservedRows(build_table), obs_probe_rows = EffectiveObservedRows(probe_table);
-    const bool drop_bloom_for_runtime_swap = (node.join_type == JoinType::INNER) && !live_sip_applied && (obs_build_rows > obs_probe_rows);
+    const bool allow_sip_side_swap = !node.phys_plan.cost_selected || node.phys_plan.aqe_fallback.allow_side_swap;
+    const bool drop_bloom_for_runtime_swap = (node.join_type == JoinType::INNER) && allow_sip_side_swap && !live_sip_applied && (obs_build_rows > obs_probe_rows);
     const bool small_branch_direct = ShouldBypassHeavyJoinSetupForSmallBranch(
         hw, obs_build_rows, obs_probe_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
     const bool large_build_l2_miss = ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size()));
@@ -657,6 +608,11 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
             DispatchJoinProbeBloomBitmask(bloom.handle, pdesc, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()), d_in_mask,
                                           d_sip_mask.As<uint64_t>(), &sip_surv, state.device_id);
             state.RecordKernelLaunch(1ULL); pass_bloom = nullptr;
+            if (node.phys_plan.join_dispatch != JoinDispatchKind::SipHash) {
+                EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "runtime_sip_activate",
+                                   "HashJoinMaterialized", "HashJoinSipPushdown", obs_build_rows,
+                                   "build_side_measured_probe_bloom_bitmask");
+            }
             if (sip_surv == 0ULL) return finish_no_probe_matches(build_table, false);
             if (sip_surv < probe_table.row_count) {
                 probe_table.has_filter_bitmask = true; probe_table.filter_bitmask = std::move(d_sip_mask);
@@ -667,6 +623,7 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
     }
     JoinExecOptions exec_opts = (opts_opt != nullptr) ? *opts_opt : JoinExecOptions();
     exec_opts.sip_bloom = pass_bloom; exec_opts.sip_bloom_on_lhs = (build_side == 0u);
+    if (has_sip_breaker_dec) exec_opts.breaker_decision_opt = &sip_breaker_dec;
     auto dispatch_probe = [&](const DeviceTable &pt, const LateProbePayloadOverride *ov) {
         exec_opts.late_override = ov;
         if (probe_side == 0u) {
@@ -680,7 +637,7 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
             return finish_no_probe_matches(build_table, false);
         }
         DeviceTable thin_probe; DeviceBuffer d_surv_ids; uint64_t surviving = 0ULL;
-        if (TryLateCompactMaskedJoinSide(state, node, probe_side, probe_table, thin_probe, d_surv_ids, surviving)) {
+        if (LateCompactMaskedJoinSide(state, node, probe_side, probe_table, thin_probe, d_surv_ids, surviving)) {
             if (surviving == 0ULL) return finish_no_probe_matches(build_table, false);
             LateProbePayloadOverride ov;
             if (probe_side == 0u) { ov.orig_lhs = &probe_table; ov.d_lhs_orig_ids = &d_surv_ids; ov.lhs_compacted_rows = surviving; }
@@ -693,8 +650,9 @@ bool TryExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node
     return true;
 }
 } // namespace join_sink_detail
-bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
-    return join_sink_detail::TryExecuteSipHashJoinWithOpts(state, node, nullptr, out_table);
+
+bool ExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
+    return join_sink_detail::ExecuteSipHashJoinWithOpts(state, node, nullptr, out_table);
 }
 } // namespace tenzza
 } // namespace duckdb

@@ -846,7 +846,7 @@ DeviceBuffer MakeArangeI32OnGpu(int64_t start, uint64_t count, int32_t device_id
 // Bidirectional DuckDB <-> GPU VRAM Transfer
 // ============================================================================
 
-shared_ptr<ColumnDataCollection> TryProjectHostCollectionByMap(
+shared_ptr<ColumnDataCollection> ProjectHostCollectionByMap(
     ClientContext &client, const shared_ptr<ColumnDataCollection> &in_coll,
     const vector<idx_t> &proj_map, const vector<LogicalType> &expected_types) {
     if (!in_coll) {

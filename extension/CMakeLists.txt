@@ -44,6 +44,7 @@ set(EXTENSION_SOURCES
     src/storage/gpu_upload_lock.cpp
     src/storage/duckdb_storage_stats.cpp
     src/planner/semantic_filter_provenance.cpp
+    src/planner/expr_compiler/physical_expr_planner.cpp
     src/plan/plan_json_serializer.cpp
     src/tenzza_optimizer_hook.cpp)
 

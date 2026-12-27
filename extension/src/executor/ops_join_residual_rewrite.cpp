@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Algebraic join rewrites for skewed residual SEMI/ANTI/MARK joins and
 // disjunctive OR equi-joins (eliminating O(P * chain_len) and O(P * B) scans).
-// Strict -std=c++11; ZERO TLS; ZERO optimizer/ includes; ZERO SC-07/SC-08 violations.
+// Strict -std=c++11; ZERO TLS; ZERO optimizer/ includes; ZERO Try* defs (SC-19a).
 
 #include "executor/ops_join_residual_rewrite.hpp"
 #include "executor/expr_eval.hpp"
@@ -130,11 +130,12 @@ unique_ptr<Expression> BuildConjunctionFromList(std::vector<unique_ptr<Expressio
     if (terms.size() == 1u) return std::move(terms[0]);
     auto conj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
     for (size_t i = 0u; i < terms.size(); ++i) conj->children.push_back(std::move(terms[i]));
-    return std::move(conj);
+    return unique_ptr<Expression>(std::move(conj));
 }
 
 ExecNode MakeSynthJoinNode(const ExecNode &tpl, JoinType jt, bool copy_maps = true) {
     ExecNode n; n.kind = ExecNodeKind::COMPARISON_JOIN; n.join_type = jt; n.phys_plan = tpl.phys_plan;
+    n.phys_plan.join_dispatch = JoinDispatchKind::StandardHashJoin;
     if (copy_maps) { n.output_bindings = tpl.output_bindings; n.output_types = tpl.output_types; n.left_projection_map = tpl.left_projection_map; n.right_projection_map = tpl.right_projection_map; n.mark_index = tpl.mark_index; }
     return n;
 }
@@ -145,9 +146,9 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
                                   int rdepth, DeviceTable &out_table);
 
 // Deliverable 1A: Algebraic Extremal / Distinct-2 Rewrite for Residual SEMI/ANTI/MARK Joins
-bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
-                                           TenzzaJoinKind jkind, bool flipped, const LateProbePayloadOverride *late_ov,
-                                           int rdepth, JoinLateMatContext *lmat_opt, DeviceTable &out_table) {
+bool ExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
+                                        TenzzaJoinKind jkind, bool flipped, const LateProbePayloadOverride *late_ov,
+                                        int rdepth, JoinLateMatContext *lmat_opt, DeviceTable &out_table) {
     if (jkind != TENZZA_JOIN_SEMI && jkind != TENZZA_JOIN_ANTI && jkind != TENZZA_JOIN_MARK) return false;
     const DeviceTable &psrc = flipped ? rhs : lhs, &bsrc = flipped ? lhs : rhs;
     if (bsrc.row_count < 2ULL || !psrc.row_count || bsrc.has_filter_bitmask) return false;
@@ -194,6 +195,14 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
     if (vt != rbe->return_type || !IsExtremalValueType(vt) || !TryMapLogicalTypeToBridgeDType(vt, vdt) ||
         (vdt == TENZZA_DTYPE_VARCHAR && is_mark && rcmp == ExpressionType::COMPARE_NOTEQUAL) ||
         (psrc.has_filter_bitmask && (is_mark || vdt == TENZZA_DTYPE_I128 || vdt == TENZZA_DTYPE_VARCHAR))) return false;
+    auto emit_extremal_trigger = [&]() {
+        if (node.phys_plan.join_dispatch != JoinDispatchKind::SemiAntiExtremal &&
+            node.phys_plan.join_dispatch != JoinDispatchKind::ResidualRewrite) {
+            EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "join_skew_residual_rewrite",
+                               "HashJoinMaterialized", "SemiAntiExtremal", bsrc.row_count,
+                               "measured_build_skew_extremal_rewrite");
+        }
+    };
 
     const size_t nk = ekeys.size(); DeviceTable ain; ain.row_count = bsrc.row_count; ain.device_id = state.device_id; ain.columns.reserve(nk + 1u);
     std::vector<LogicalType> ekt; ekt.reserve(nk);
@@ -215,7 +224,7 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
         add_nn(ain.columns[nk]); for (size_t k = 0u; k < nk; ++k) if (!ekeys[k].ndf) add_nn(ain.columns[k]);
         if (hpm) {
             uint64_t surv = 0ULL;
-            if (TryCountBitmaskSetBitsOnGpu(state, pm, ain.row_count, surv)) {
+            if (CountBitmaskSetBitsOnGpu(state, pm, ain.row_count, surv)) {
                 if (!surv) emp_pre = true; else if (surv < ain.row_count) { ain.has_filter_bitmask = ain.has_filter_surviving_count = true; ain.filter_bitmask = std::move(pm); ain.filter_surviving_count = surv; }
             } else { ain.has_filter_bitmask = true; ain.filter_bitmask = std::move(pm); }
         }
@@ -316,7 +325,9 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
                 auto br = make_uniq<BoundColumnRefExpression>(vt, b == 0u ? e0b : e1b); auto pc = epv->Copy();
                 rc.left = flipped ? std::move(br) : std::move(pc); rc.right = flipped ? std::move(pc) : std::move(br); vb[b].equi_conds.push_back(std::move(rc));
             }
-            return EvalDisjunctiveSemiAntiOnGpu(state, sn, flipped ? rb : ep, flipped ? ep : rb, jkind == TENZZA_JOIN_SEMI, flipped, vb, {}, late_ov, rdepth + 1, out_table);
+            const bool ok = EvalDisjunctiveSemiAntiOnGpu(state, sn, flipped ? rb : ep, flipped ? ep : rb, jkind == TENZZA_JOIN_SEMI, flipped, vb, {}, late_ov, rdepth + 1, out_table);
+            if (ok) emit_extremal_trigger();
+            return ok;
         }
         ExecJoinCondSpec rc; rc.comparison = flipped ? ast_analysis::FlipComparisonType(rcmp) : rcmp;
         auto br = make_uniq<BoundColumnRefExpression>(vt, e0b);
@@ -334,13 +345,14 @@ bool TryExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNo
     }
     JoinExecOptions so; so.late_override = late_ov; so.late_mat_opt = lmat_opt; so.rewrite_depth = rdepth + 1;
     out_table = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, rb, ep, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, sn, ep, rb, so);
+    emit_extremal_trigger();
     return true;
 }
 
 // Deliverable 1B: Build-Tuple Deduplication for Multi-Term Residual SEMI/ANTI/MARK
-bool TryExecuteSemiAntiBuildTupleDedup(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
-                                       TenzzaJoinKind jkind, bool flipped, const LateProbePayloadOverride *late_ov,
-                                       int rdepth, JoinLateMatContext *lmat_opt, DeviceTable &out_table) {
+bool ExecuteSemiAntiBuildTupleDedup(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
+                                    TenzzaJoinKind jkind, bool flipped, const LateProbePayloadOverride *late_ov,
+                                    int rdepth, JoinLateMatContext *lmat_opt, DeviceTable &out_table) {
     if (jkind != TENZZA_JOIN_SEMI && jkind != TENZZA_JOIN_ANTI && jkind != TENZZA_JOIN_MARK) return false;
     const DeviceTable &psrc = flipped ? rhs : lhs, &bsrc = flipped ? lhs : rhs;
     if (bsrc.row_count < 32768ULL || !psrc.row_count || bsrc.has_filter_bitmask ||
@@ -359,18 +371,23 @@ bool TryExecuteSemiAntiBuildTupleDedup(ExecRuntimeState &state, const ExecNode &
         ki.push_back(static_cast<idx_t>(sb.columns.size())); sb.bindings.push_back(bsrc.bindings[c]); sb.columns.push_back(ShareColumn(bsrc.columns[c]));
     }
     if (sb.columns.empty()) return false;
+    if (node.phys_plan.join_dispatch != JoinDispatchKind::ResidualRewrite) {
+        EmitJoinAqeTrigger(state.profiler, node.phys_plan.pipeline_stage_id, "join_skew_residual_rewrite",
+                           "HashJoinMaterialized", "ResidualRewrite", bsrc.row_count,
+                           "measured_build_skew_tuple_dedup");
+    }
     DeviceTable dd = DeduplicateTableOnGpu(state, sb, ki); JoinExecOptions so; so.late_override = late_ov; so.late_mat_opt = lmat_opt; so.rewrite_depth = rdepth + 1;
     out_table = flipped ? GpuJoinProbeOp::ExecuteJoinOnTables(state, node, dd, psrc, so) : GpuJoinProbeOp::ExecuteJoinOnTables(state, node, psrc, dd, so);
     return true;
 }
 
 // Deliverable 2: Disjunctive OR Equi-Join Decomposition (O(P + B) Hash Branches)
-unique_ptr<Expression> TryMakeNotTrueExpr(const Expression &expr) {
+unique_ptr<Expression> MakeNotTrueExpr(const Expression &expr) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
         const auto &conj = expr.Cast<BoundConjunctionExpression>(); if (conj.GetExpressionType() != ExpressionType::CONJUNCTION_AND) return nullptr;
         auto d = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
-        for (size_t i = 0u; i < conj.children.size(); ++i) { unique_ptr<Expression> s = conj.children[i] ? TryMakeNotTrueExpr(*conj.children[i]) : nullptr; if (!s) return nullptr; d->children.push_back(std::move(s)); }
-        return std::move(d);
+        for (size_t i = 0u; i < conj.children.size(); ++i) { unique_ptr<Expression> s = conj.children[i] ? MakeNotTrueExpr(*conj.children[i]) : nullptr; if (!s) return nullptr; d->children.push_back(std::move(s)); }
+        return unique_ptr<Expression>(std::move(d));
     }
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) return nullptr;
     const auto &bc = expr.Cast<BoundComparisonExpression>(); if (!bc.left || !bc.right) return nullptr;
@@ -391,7 +408,7 @@ unique_ptr<Expression> TryMakeNotTrueExpr(const Expression &expr) {
     auto d = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
     d->children.push_back(mk_n(*bc.left)); d->children.push_back(mk_n(*bc.right));
     d->children.push_back(make_uniq<BoundComparisonExpression>(neg, bc.left->Copy(), bc.right->Copy()));
-    return std::move(d);
+    return unique_ptr<Expression>(std::move(d));
 }
 
 bool ParseDisjunctiveEquiBranches(const Expression &pred, const std::unordered_set<uint64_t> &lb, const std::unordered_set<uint64_t> &rb,
@@ -479,7 +496,7 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
     DeviceBuffer bmask = is_semi ? std::move(umask) : BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_NOT, umask, nullptr, prows, "JoinAlgebraicRewrite:VALIDITY_NOT");
     DeviceBuffer fmask = psrc.has_filter_bitmask ? IntersectBitmasksOnGpu(bmask, psrc.filter_bitmask, prows, state.device_id) : std::move(bmask);
     uint64_t surv = 0ULL;
-    if (!TryCountBitmaskSetBitsOnGpu(state, fmask, prows, surv)) {
+    if (!CountBitmaskSetBitsOnGpu(state, fmask, prows, surv)) {
         DeviceBuffer tmp(prows * sizeof(uint32_t), state.device_id);
         CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, tmp.As<uint32_t>(), &surv, state.device_id), "JoinAlgebraicRewrite:semi_anti_count");
         state.RecordKernelLaunch(1ULL);
@@ -499,8 +516,8 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
     out_table = std::move(out); return true;
 }
 
-bool TryExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
-                                         TenzzaJoinKind jkind, bool flipped, const LateProbePayloadOverride *late_ov, int rdepth, DeviceTable &out_table) {
+bool ExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
+                                      TenzzaJoinKind jkind, bool flipped, const LateProbePayloadOverride *late_ov, int rdepth, DeviceTable &out_table) {
     if (!node.join_conditions.empty() || !node.join_predicate || !lhs.row_count || !rhs.row_count) return false;
     const bool sa = (jkind == TENZZA_JOIN_SEMI || jkind == TENZZA_JOIN_ANTI), mk = (jkind == TENZZA_JOIN_MARK);
     const bool io = (node.join_type == JoinType::INNER || node.join_type == JoinType::LEFT || node.join_type == JoinType::RIGHT);
@@ -524,10 +541,10 @@ bool TryExecuteDisjunctiveEquiJoinRewrite(ExecRuntimeState &state, const ExecNod
     std::vector<unique_ptr<Expression>> ntp(branches.size());
     for (size_t b = 0u; b + 1u < branches.size(); ++b) {
         const auto &bp = branches[b];
-        if (bp.all_conjuncts.size() == 1u) ntp[b] = TryMakeNotTrueExpr(*bp.all_conjuncts[0]);
+        if (bp.all_conjuncts.size() == 1u) ntp[b] = MakeNotTrueExpr(*bp.all_conjuncts[0]);
         else {
             auto d = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
-            for (size_t c = 0u; c < bp.all_conjuncts.size(); ++c) { unique_ptr<Expression> s = TryMakeNotTrueExpr(*bp.all_conjuncts[c]); if (!s) return false; d->children.push_back(std::move(s)); }
+            for (size_t c = 0u; c < bp.all_conjuncts.size(); ++c) { unique_ptr<Expression> s = MakeNotTrueExpr(*bp.all_conjuncts[c]); if (!s) return false; d->children.push_back(std::move(s)); }
             ntp[b] = std::move(d);
         }
         if (!ntp[b]) return false;
@@ -578,8 +595,8 @@ DeviceTable BuildCountStarResultTable(ExecRuntimeState &state, const ExecNode &a
     return out;
 }
 
-bool TryEvalEquiJoinCountStarZeroMat(ExecRuntimeState &state, const DeviceTable &btbl, const DeviceTable &ptbl, bool bil,
-                                     const std::vector<const ExecJoinCondSpec *> &conds, int64_t &cnt_out) {
+bool EvalEquiJoinCountStarZeroMat(ExecRuntimeState &state, const DeviceTable &btbl, const DeviceTable &ptbl, bool bil,
+                                  const std::vector<const ExecJoinCondSpec *> &conds, int64_t &cnt_out) {
     cnt_out = 0LL;
     if (conds.empty() || conds.size() > TENZZA_JOIN_MAX_KEYS || !GetNativeAnalyticalApi().HasHashJoin()) return false;
     DeviceTable bw, pw; bw.row_count = btbl.row_count; bw.device_id = pw.device_id = state.device_id; pw.row_count = ptbl.row_count; ShareFilterBitmaskMeta(ptbl, pw);
@@ -614,23 +631,32 @@ bool TryEvalEquiJoinCountStarZeroMat(ExecRuntimeState &state, const DeviceTable 
 
 namespace join_sink_detail {
 
-bool TryExecuteJoinAlgebraicRewriteWithDepth(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
-                                             const LateProbePayloadOverride *late_ov, int rdepth, JoinLateMatContext *lmat_opt, DeviceTable &out_table) {
+bool ExecuteJoinAlgebraicRewriteWithDepth(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
+                                          const LateProbePayloadOverride *late_ov, int rdepth, JoinLateMatContext *lmat_opt, DeviceTable &out_table) {
     int32_t fh = TENZZA_JOIN_VARIANT_AUTO; TenzzaJoinKind jk = TENZZA_JOIN_INNER; bool fl = false;
     if (rdepth > 0 || TryParseForcedJoinVariant(state.forced_variant, fh) || !TryMapDuckDbJoinType(node.join_type, jk, fl)) return false;
-    if (node.join_conditions.empty() && node.join_predicate && TryExecuteDisjunctiveEquiJoinRewrite(state, node, lhs, rhs, jk, fl, late_ov, rdepth, out_table)) return true;
-    if (TryExecuteSemiAntiMarkExtremalRewrite(state, node, lhs, rhs, jk, fl, late_ov, rdepth, lmat_opt, out_table)) return true;
-    return TryExecuteSemiAntiBuildTupleDedup(state, node, lhs, rhs, jk, fl, late_ov, rdepth, lmat_opt, out_table);
+    switch (node.phys_plan.join_dispatch) {
+    case JoinDispatchKind::DisjunctiveEqui:
+        return ExecuteDisjunctiveEquiJoinRewrite(state, node, lhs, rhs, jk, fl, late_ov, rdepth, out_table);
+    case JoinDispatchKind::SemiAntiExtremal:
+        return ExecuteSemiAntiMarkExtremalRewrite(state, node, lhs, rhs, jk, fl, late_ov, rdepth, lmat_opt, out_table) ||
+               ExecuteSemiAntiBuildTupleDedup(state, node, lhs, rhs, jk, fl, late_ov, rdepth, lmat_opt, out_table);
+    default:
+        break;
+    }
+    if (node.join_conditions.empty() && node.join_predicate && ExecuteDisjunctiveEquiJoinRewrite(state, node, lhs, rhs, jk, fl, late_ov, rdepth, out_table)) return true;
+    if (ExecuteSemiAntiMarkExtremalRewrite(state, node, lhs, rhs, jk, fl, late_ov, rdepth, lmat_opt, out_table)) return true;
+    return ExecuteSemiAntiBuildTupleDedup(state, node, lhs, rhs, jk, fl, late_ov, rdepth, lmat_opt, out_table);
 }
 
 } // namespace join_sink_detail
 
-bool TryExecuteJoinAlgebraicRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
-                                    const LateProbePayloadOverride *late_ov, DeviceTable &out_table) {
-    return TryExecuteJoinAlgebraicRewriteWithDepth(state, node, lhs, rhs, late_ov, 0, nullptr, out_table);
+bool ExecuteJoinAlgebraicRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
+                                 const LateProbePayloadOverride *late_ov, DeviceTable &out_table) {
+    return ExecuteJoinAlgebraicRewriteWithDepth(state, node, lhs, rhs, late_ov, 0, nullptr, out_table);
 }
 
-bool TryExecuteDisjunctiveInnerCountStarOnGpu(ExecRuntimeState &state, const ExecNode &agg, DeviceTable &out_table) {
+bool ExecuteDisjunctiveInnerCountStarOnGpu(ExecRuntimeState &state, const ExecNode &agg, DeviceTable &out_table) {
     if (IsJoinTier1Base(state, &agg.phys_plan) || !state.forced_variant.empty() || agg.kind != ExecNodeKind::AGGREGATE ||
         agg.has_extended_aggs || agg.has_grouping_sets || agg.has_agg_filters || !ast_analysis::IsAllCountStarAggNode(agg, false) ||
         !GetNativeAnalyticalApi().HasHashJoin()) return false;
@@ -673,7 +699,7 @@ bool TryExecuteDisjunctiveInnerCountStarOnGpu(ExecRuntimeState &state, const Exe
         }
         int64_t sub = 0LL; bool ok = false;
         for (int pass = 0; pass < 2; ++pass) {
-            try { ok = TryEvalEquiJoinCountStarZeroMat(state, btbl, ptbl, bil, sc, sub); break; }
+            try { ok = EvalEquiJoinCountStarZeroMat(state, btbl, ptbl, bil, sc, sub); break; }
             catch (const OutOfRangeException &) { if (pass == 0 && ptbl.has_filter_bitmask) { EnsureCompactedOnGpu(ptbl, state.device_id); if (!ptbl.row_count) { out_table = BuildCountStarResultTable(state, agg, 0LL); return true; } continue; } throw; }
             catch (const ConversionException &) { if (pass == 0 && ptbl.has_filter_bitmask) { EnsureCompactedOnGpu(ptbl, state.device_id); if (!ptbl.row_count) { out_table = BuildCountStarResultTable(state, agg, 0LL); return true; } continue; } throw; }
         }

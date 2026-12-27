@@ -141,7 +141,7 @@ bool ClassifyAggregateForExec(const BoundAggregateExpression &ba,
     if (ba.IsDistinct() && (item.agg_op == TENZZA_AGG_OP_MODE ||
                             item.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_CONT ||
                             item.agg_op == TENZZA_AGG_OP_MULTI_QUANTILE_DISC)) {
-        // Route DISTINCT MODE / multi-point QUANTILE through TryExecuteCustomDistinctAggregateNode
+        // Route DISTINCT MODE / multi-point QUANTILE through ExecuteCustomDistinctAggregateNode
         // rather than letting NodeHasM4GeneralAggregates bypass GPU deduplication.
         spec_out.agg_op = TENZZA_AGG_OP_COUNT_DISTINCT;
         spec_out.is_extended_op = true;
@@ -348,8 +348,7 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
     node->original_type = op.type;
     node->output_types = mut_op.types;
     node->output_bindings = mut_op.GetColumnBindings();
-    node->has_estimated_cardinality = op.has_estimated_cardinality;
-    node->estimated_cardinality = static_cast<uint64_t>(op.estimated_cardinality);
+    CopyDuckDbLogicalOpCardinality(*node, op);
 
     switch (op.type) {
     case LogicalOperatorType::LOGICAL_GET: {
@@ -1507,7 +1506,7 @@ shared_ptr<ColumnDataCollection> GetHostBackedCollection(const ExecRuntimeState 
         ids.push_back(col.ref_col_idx);
         projected.push_back(col.logical_type);
     }
-    return TryProjectHostCollectionByMap(state.exec_ctx.client, source, ids, projected);
+    return ProjectHostCollectionByMap(state.exec_ctx.client, source, ids, projected);
 }
 
 DeviceTable MakeHostBackedTable(ExecRuntimeState &state,
@@ -1565,9 +1564,9 @@ void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl) {
     }
 }
 
-bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state,
-                                         const DeviceTable &tbl,
-                                         ColumnDataCollection &dst) {
+bool DrainHostBackedTableToCollection(const ExecRuntimeState &state,
+                                      const DeviceTable &tbl,
+                                      ColumnDataCollection &dst) {
     if (!IsHostBackedTable(tbl)) {
         return false;
     }
@@ -1661,8 +1660,7 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
             ? GpuFusionBoundaryKind::FUSION_NONE : node.opt_fusion_boundary;
     const size_t kidx = static_cast<size_t>(node.kind);
     ScopedGpuProfileNode prof_node(
-        state.profiler, (kidx < sizeof(kNodeNames) / sizeof(kNodeNames[0])) ? kNodeNames[kidx] : "UNKNOWN",
-        node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
+        state.profiler, (kidx < sizeof(kNodeNames) / sizeof(kNodeNames[0])) ? kNodeNames[kidx] : "UNKNOWN", node);
     auto vis_rows = [](const DeviceTable &t) -> uint64_t {
         return (t.has_filter_bitmask && t.has_filter_surviving_count) ? t.filter_surviving_count : t.row_count;
     };
@@ -1671,11 +1669,11 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
             ? state.dag_cte_cache->FindBinding(node) : nullptr;
     if (dag_b != nullptr) {
         DeviceTable hit;
-        bool ok = state.dag_cte_cache->TryFetchShared(*dag_b, node, hit);
+        bool ok = state.dag_cte_cache->FetchShared(*dag_b, node, hit);
         if (!ok && (dag_b->is_rollup_consumer || dag_b->superset_template != nullptr)) {
             ok = dag_b->is_rollup_consumer
-                     ? TryExecuteRollupAggFromCachedProducer(state, node, *dag_b, *state.dag_cte_cache, hit)
-                     : TryExecuteSubsumedAggSuperset(state, node, *dag_b, *state.dag_cte_cache, hit);
+                     ? ExecuteRollupAggFromCachedProducer(state, node, *dag_b, *state.dag_cte_cache, hit)
+                     : ExecuteSubsumedAggSuperset(state, node, *dag_b, *state.dag_cte_cache, hit);
         }
         if (ok) {
             if (hit.bindings != node.output_bindings) hit.bindings = node.output_bindings;
@@ -1696,7 +1694,7 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
         case ExecNodeKind::FILTER: res = scan_source_detail::ExecuteUnifiedFilterNode(state, node); break;
         case ExecNodeKind::PROJECTION: res = scan_source_detail::ExecuteUnifiedProjectionNode(state, node); break;
         case ExecNodeKind::AGGREGATE:
-            if (!TryExecuteCustomDistinctAggregateNode(state, node, res, nullptr))
+            if (!ExecuteCustomDistinctAggregateNode(state, node, res, nullptr))
                 res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, node, nullptr, nullptr, nullptr, 0);
             break;
         case ExecNodeKind::COMPARISON_JOIN:
@@ -1834,6 +1832,9 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     }
     if (profiler_owner) {
         profiler_owner->AttachPlanTelemetry(plan_tel);
+        if (const ExecNode *pri = SelectPrimaryExecNodeInTree(root)) {
+            profiler_owner->RecordNodeAttribution(*pri);
+        }
     }
 
     const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
@@ -1890,7 +1891,7 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
             DeviceTable res_tbl = ExecuteExecNode(rt, cb_root);
             dag_cache.Clear();
             cb_stats.executed_on_gpu = true;
-            if (!TryDrainHostBackedTableToCollection(rt, res_tbl, cb_out)) {
+            if (!DrainHostBackedTableToCollection(rt, res_tbl, cb_out)) {
                 EnsureHostTableUploadedToGpu(rt, res_tbl);
                 ScopedGpuProfileSpan d2h_span(rt.profiler, TENZZA_PROF_SPAN_D2H);
                 FastDownloadTableToCollection(cb_ctx.client, res_tbl, static_cast<int32_t>(cb_dev),

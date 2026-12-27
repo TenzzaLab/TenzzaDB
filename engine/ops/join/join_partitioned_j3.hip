@@ -3,6 +3,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_probe_internal.hpp"
+#include "runtime/memory_arbitrator.hpp"
 
 namespace tenzza::join::core {
 namespace {
@@ -1310,22 +1311,7 @@ int32_t ExecuteCoreJ3Partitioned(const TenzzaJoinPlanDesc *plan, uint64_t brows,
     uint32_t *d_batch_dup = nullptr;
 
     if (!act_parts.empty()) {
-        size_t free_b = 0u, tot_b = 0u;
-        const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &tot_b));
-        TenzzaMemoryArbitratorStats mst{};
-        const bool have_arb = (tenzza_mem_arbitrator_stats(dev, &mst) == TENZZA_PRIM_OK);
-        const uint64_t idle_pool =
-            have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
-        const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
-        uint64_t eff_free = phys_avail;
-        if (have_arb && mst.effective_budget_bytes > 0ULL) {
-            const uint64_t used_b =
-                mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-            const uint64_t arb_rem = (mst.effective_budget_bytes > used_b)
-                                         ? (mst.effective_budget_bytes - used_b)
-                                         : 0ULL;
-            eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
-        }
+        const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(dev);
         const uint64_t soft_cap = (eff_free > 0ULL) ? prof.ScratchSoftCapBytes(eff_free) : 0ULL;
         const size_t fin_reserve = ZeroMatFinalizeReserveBytes(za);
         const size_t avail_ba = (ba.cap > ba.off + fin_reserve) ? (ba.cap - ba.off - fin_reserve) : 0u;

@@ -58,7 +58,7 @@ DeviceColumn ExecuteWholePartitionDistinctWindowOnGpu(ExecRuntimeState &state, c
     }
     if (IsWholePartCountDistinctSingleArg(wexpr)) {
         DeviceColumn comp_vcol;
-        if (TryEvalCompositeDistinctArgOnGpu(state, input, *wexpr.children[0], comp_vcol)) {
+        if (EvalCompositeDistinctArgOnGpu(state, input, *wexpr.children[0], comp_vcol)) {
             const LogicalType clt = comp_vcol.logical_type;
             agg_in.columns.push_back(std::move(comp_vcol)); agg_in.bindings.push_back(ColumnBinding(synth_tbl, 1ULL));
             ba->children[0] = make_uniq<BoundColumnRefExpression>(clt, ColumnBinding(synth_tbl, 1ULL));
@@ -68,9 +68,9 @@ DeviceColumn ExecuteWholePartitionDistinctWindowOnGpu(ExecRuntimeState &state, c
     BuildWindowGroupedAggExecNode(std::move(ba), wexpr.return_type, synth_tbl, num_parts, ungrouped, "Unsupported whole-partition window aggregate: ", agg_node);
 
     DeviceTable agg_out;
-    if (!TryExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &agg_in)) {
+    if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &agg_in)) {
         if (NodeHasM4GeneralAggregates(agg_node)) agg_out = ExecuteM4GeneralAggregateNode(state, agg_node, &agg_in);
-        else if (!TryExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &agg_in))
+        else if (!ExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &agg_in))
             throw NotImplementedException("GPU whole-partition window aggregate execution failed");
     }
     EnsureHostTableUploadedToGpu(state, agg_out);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // RowId point-lookup join, correlated SEMI/ANTI delim flattening, and legacy
 // MaterializedCte/CteRef forwarders used by fragment_executor.cpp.
-// Strict -std=c++11; ZERO optimizer/ includes; ZERO SC-07/SC-08 violations.
+// Strict -std=c++11; ZERO optimizer/ includes; ZERO Try* defs (SC-19a); ZERO SC-07/SC-08 hits.
 
 #include "executor/ops_internal.hpp"
 #include "executor/gpu_micro_ops.hpp"
@@ -98,7 +98,7 @@ bool ReadDuckTableRowsByRowIds(ClientContext &ctx, DuckTableEntry &dt, const std
     return true;
 }
 
-bool TryMatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &jn, size_t pside, RowIdProbeCandidate &cand) {
+bool MatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &jn, size_t pside, RowIdProbeCandidate &cand) {
     if (pside >= jn.children.size() || !jn.children[pside]) return false;
     const ExecNode *pr = jn.children[pside].get(), *pn = nullptr, *sn = pr;
     if (pr->kind == ExecNodeKind::PROJECTION) {
@@ -164,20 +164,20 @@ bool TryMatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &jn, size_t 
     return false;
 }
 
-bool TrySelectRowIdProbeCandidate(ExecRuntimeState &state, const ExecNode &node, RowIdProbeCandidate &cand) {
+bool SelectRowIdProbeCandidate(ExecRuntimeState &state, const ExecNode &node, RowIdProbeCandidate &cand) {
     if (node.kind != ExecNodeKind::COMPARISON_JOIN || node.children.size() != 2u || node.join_conditions.empty()) return false;
-    if (node.join_type == JoinType::SEMI) return TryMatchRowIdProbeSide(state, node, 0u, cand) || TryMatchRowIdProbeSide(state, node, 1u, cand);
-    if (node.join_type == JoinType::RIGHT_SEMI) return TryMatchRowIdProbeSide(state, node, 1u, cand) || TryMatchRowIdProbeSide(state, node, 0u, cand);
+    if (node.join_type == JoinType::SEMI) return MatchRowIdProbeSide(state, node, 0u, cand) || MatchRowIdProbeSide(state, node, 1u, cand);
+    if (node.join_type == JoinType::RIGHT_SEMI) return MatchRowIdProbeSide(state, node, 1u, cand) || MatchRowIdProbeSide(state, node, 0u, cand);
     if (node.join_type != JoinType::INNER) return false;
     RowIdProbeCandidate c0, c1;
-    const bool m0 = TryMatchRowIdProbeSide(state, node, 0u, c0), m1 = TryMatchRowIdProbeSide(state, node, 1u, c1);
+    const bool m0 = MatchRowIdProbeSide(state, node, 0u, c0), m1 = MatchRowIdProbeSide(state, node, 1u, c1);
     if (!m0 && !m1) return false;
     cand = (!m0 || (m1 && (c1.total_rows > c0.total_rows || (c1.total_rows == c0.total_rows && c1.scan_col_indices.size() > c0.scan_col_indices.size())))) ? std::move(c1) : std::move(c0);
     return true;
 }
 
-bool TryExtractUniqueBuildRowIds(ExecRuntimeState &state, const DeviceTable &btbl, const Expression &bexpr,
-                                 uint64_t total_rows, std::vector<uint64_t> &rids) {
+bool ExtractUniqueBuildRowIds(ExecRuntimeState &state, const DeviceTable &btbl, const Expression &bexpr,
+                              uint64_t total_rows, std::vector<uint64_t> &rids) {
     rids.clear(); if (btbl.row_count == 0ULL) return true;
     CheckNonBinaryCollationOrThrow(bexpr);
     DeviceColumn kc = EvaluateExprOnGpu(state, btbl, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
@@ -256,10 +256,15 @@ void RemapDelimGetRefsRecursive(unique_ptr<Expression> &expr, const std::unorder
 
 namespace join_sink_detail {
 
-bool TryExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
-                                    const JoinExecOptions *opts_opt, DeviceTable &out_table) {
+bool IsRowIdPointLookupCandidate(ExecRuntimeState &state, const ExecNode &node) {
     RowIdProbeCandidate cand;
-    if (!TrySelectRowIdProbeCandidate(state, node, cand)) return false;
+    return SelectRowIdProbeCandidate(state, node, cand);
+}
+
+bool ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
+                                 const JoinExecOptions *opts_opt, DeviceTable &out_table) {
+    RowIdProbeCandidate cand;
+    if (!SelectRowIdProbeCandidate(state, node, cand)) return false;
     DeviceTable btbl = ExecuteJoinChildNode(state, *node.children[cand.build_side]);
     EnsureHostTableUploadedToGpu(state, btbl); EnsureCompactedOnGpu(btbl, state.device_id);
     const JoinExecOptions eopts = opts_opt ? *opts_opt : JoinExecOptions();
@@ -281,7 +286,7 @@ bool TryExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &nod
     if (btbl.row_count == 0ULL) { out_table = finish_empty(); return true; }
     if (btbl.row_count <= kRowIdPointLookupMaxBuildRows) {
         const auto &cond = node.join_conditions[cand.cond_idx]; std::vector<uint64_t> rids;
-        if (TryExtractUniqueBuildRowIds(state, btbl, (cand.probe_side == 0u) ? *cond.right : *cond.left, cand.total_rows, rids)) {
+        if (ExtractUniqueBuildRowIds(state, btbl, (cand.probe_side == 0u) ? *cond.right : *cond.left, cand.total_rows, rids)) {
             if (rids.empty()) { out_table = finish_empty(); return true; }
             auto pcoll = make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client, cand.scan_node->output_types);
             std::string err;
@@ -295,10 +300,10 @@ bool TryExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &nod
                     shared_ptr<ColumnDataCollection> cc = pcoll; bool hok = true;
                     if (cand.proj_node) {
                         auto pc = make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client, cand.proj_node->output_types);
-                        if (TryExecuteHostProjectionOnCollection(state, *cand.proj_node, *cc, cand.scan_node->output_bindings, *pc)) cc = pc; else hok = false;
+                        if (ExecuteHostProjectionOnCollection(state, *cand.proj_node, *cc, cand.scan_node->output_bindings, *pc)) cc = pc; else hok = false;
                     }
                     if (hok) {
-                        auto oc = TryProjectHostCollectionByMap(state.exec_ctx.client, cc, (cand.probe_side == 0u) ? node.left_projection_map : node.right_projection_map, node.output_types);
+                        auto oc = ProjectHostCollectionByMap(state.exec_ctx.client, cc, (cand.probe_side == 0u) ? node.left_projection_map : node.right_projection_map, node.output_types);
                         if (oc && oc->ColumnCount() == node.output_bindings.size()) { out_table = MakeHostBackedTable(state, oc, node.output_bindings); return true; }
                     }
                 }
@@ -317,8 +322,8 @@ bool TryExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &nod
     out_table = finish(ptbl); return true;
 }
 
-bool TryFlattenCorrelatedSemiAntiDelimJoinWithOpts(ExecRuntimeState &state, const ExecNode &node,
-                                                   const JoinExecOptions *opts_opt, DeviceTable &out_table) {
+bool FlattenCorrelatedSemiAntiDelimJoinWithOpts(ExecRuntimeState &state, const ExecNode &node,
+                                                const JoinExecOptions *opts_opt, DeviceTable &out_table) {
     if (!state.forced_variant.empty() || IsJoinTier1Base(state, &node.phys_plan) || node.children.size() != 2u ||
         !node.children[0] || !node.children[1] || node.join_predicate || node.join_conditions.empty() || node.duplicate_eliminated_columns.empty()) return false;
     const bool pr = node.delim_flipped;
@@ -409,7 +414,7 @@ DeviceTable ExecuteMaterializedCteNode(ExecRuntimeState &state, const ExecNode &
 }
 DeviceTable ExecuteCteRefNode(ExecRuntimeState &state, const ExecNode &node) {
     auto it = state.cte_tables.find(node.cte_index);
-    if (it == state.cte_tables.end()) throw InternalException("CTE_REF references unmaterialized CTE index");
+    if (it == state.cte_tables.end()) throw InternalException("[OWNER:EXECUTOR_EXEC] CTE_REF references unmaterialized CTE index");
     DeviceTable out = ShareTable(it->second); out.bindings = node.output_bindings; return out;
 }
 

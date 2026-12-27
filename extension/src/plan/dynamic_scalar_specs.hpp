@@ -1,6 +1,11 @@
 #pragma once
 #include "tenzza_string_api.h"
+#include "duckdb/common/types.hpp"
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
 
 namespace duckdb { namespace tenzza { namespace dyn_dispatch {
 enum MathExtSubOp : uint32_t {
@@ -178,5 +183,312 @@ static const DynScalarOpSpec kPostKeyDynOps[] = {
 };
 
 #undef DYN_OP
+
+// Stable spec ID bases:
+//   0u                                       -> invalid / not found
+//   kPreKeyDynSpecIdBase  + idx              -> kPreKeyDynOps[idx]
+//   kPostKeyDynSpecIdBase + idx              -> kPostKeyDynOps[idx]
+static const uint32_t kPreKeyDynSpecIdBase = 1u;
+static const uint32_t kPostKeyDynSpecIdBase = 1001u;
+
+inline size_t PreKeyDynOpsCount() {
+    return sizeof(kPreKeyDynOps) / sizeof(kPreKeyDynOps[0]);
+}
+
+inline size_t PostKeyDynOpsCount() {
+    return sizeof(kPostKeyDynOps) / sizeof(kPostKeyDynOps[0]);
+}
+
+inline const DynScalarOpSpec *GetDynamicScalarSpecById(uint32_t spec_id,
+                                                       bool *is_post_key_out = nullptr) {
+    const size_t pre_n = PreKeyDynOpsCount();
+    if (spec_id >= kPreKeyDynSpecIdBase && spec_id < kPreKeyDynSpecIdBase + pre_n) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = false;
+        }
+        return &kPreKeyDynOps[spec_id - kPreKeyDynSpecIdBase];
+    }
+    const size_t post_n = PostKeyDynOpsCount();
+    if (spec_id >= kPostKeyDynSpecIdBase && spec_id < kPostKeyDynSpecIdBase + post_n) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = true;
+        }
+        return &kPostKeyDynOps[spec_id - kPostKeyDynSpecIdBase];
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecInTable(
+    const DynScalarOpSpec *table, size_t count, uint32_t base_id, const char *canon_name,
+    size_t num_args = static_cast<size_t>(-1), uint32_t *spec_id_out = nullptr,
+    bool prefer_int_overload = false) {
+    if (table == nullptr || canon_name == nullptr || canon_name[0] == '\0') {
+        return nullptr;
+    }
+    const char c0 = canon_name[0];
+    const bool wildcard_arity = (num_args == static_cast<size_t>(-1));
+    const DynScalarOpSpec *fallback_match = nullptr;
+    uint32_t fallback_id = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const DynScalarOpSpec &s = table[i];
+        if (s.name[0] != c0 || std::strcmp(s.name, canon_name) != 0) {
+            continue;
+        }
+        if (!wildcard_arity &&
+            (num_args < static_cast<size_t>(s.min_args) ||
+             num_args > static_cast<size_t>(s.max_args))) {
+            continue;
+        }
+        const uint32_t id = base_id + static_cast<uint32_t>(i);
+        if (prefer_int_overload) {
+            const uint8_t a0 = s.arg_kinds[0];
+            const bool is_str_arg0 =
+                (a0 == DYN_ARG_VARCHAR || a0 == DYN_ARG_VARCHAR_OR_BLOB || a0 == DYN_ARG_BLOB);
+            if (is_str_arg0) {
+                if (fallback_match == nullptr) {
+                    fallback_match = &s;
+                    fallback_id = id;
+                }
+                continue;
+            }
+        }
+        if (spec_id_out != nullptr) {
+            *spec_id_out = id;
+        }
+        return &s;
+    }
+    if (fallback_match != nullptr) {
+        if (spec_id_out != nullptr) {
+            *spec_id_out = fallback_id;
+        }
+        return fallback_match;
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecByCanonicalName(
+    const char *canon_name, size_t num_args = static_cast<size_t>(-1),
+    uint32_t *spec_id_out = nullptr, bool *is_post_key_out = nullptr,
+    bool prefer_int_overload = false) {
+    if (const DynScalarOpSpec *pre = LookupDynamicScalarSpecInTable(
+            kPreKeyDynOps, PreKeyDynOpsCount(), kPreKeyDynSpecIdBase, canon_name, num_args,
+            spec_id_out, prefer_int_overload)) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = false;
+        }
+        return pre;
+    }
+    if (const DynScalarOpSpec *post = LookupDynamicScalarSpecInTable(
+            kPostKeyDynOps, PostKeyDynOpsCount(), kPostKeyDynSpecIdBase, canon_name, num_args,
+            spec_id_out, prefer_int_overload)) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = true;
+        }
+        return post;
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecByCanonicalName(
+    const std::string &canon_name, size_t num_args = static_cast<size_t>(-1),
+    uint32_t *spec_id_out = nullptr, bool *is_post_key_out = nullptr,
+    bool prefer_int_overload = false) {
+    return LookupDynamicScalarSpecByCanonicalName(canon_name.c_str(), num_args, spec_id_out,
+                                                  is_post_key_out, prefer_int_overload);
+}
+
+// ---------------------------------------------------------------------------
+// Type-checked single-source spec validation mirroring executor CheckDynArgType,
+// ResolveDynRetType, and DYN_FLAG_NULL_SC (pure plan/ leaf, zero heap churn).
+// ---------------------------------------------------------------------------
+
+inline bool IsDynScalarIntArgType(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool IsDynScalarIntOrHugeTypeId(LogicalTypeId id) {
+    switch (id) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::HUGEINT:
+    case LogicalTypeId::UHUGEINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool CheckDynScalarArgType(const LogicalType &ct, const LogicalType &rt, uint8_t kind) {
+    const LogicalTypeId id = ct.id();
+    switch (static_cast<DynArgKind>(kind)) {
+    case DYN_ARG_NONE:
+    case DYN_ARG_ANY_TO_F64:
+    case DYN_ARG_ANY_PASSTHROUGH:
+        return true;
+    case DYN_ARG_VARCHAR:
+        return id == LogicalTypeId::VARCHAR;
+    case DYN_ARG_VARCHAR_OR_BLOB:
+        return id == LogicalTypeId::VARCHAR || id == LogicalTypeId::BLOB;
+    case DYN_ARG_BLOB:
+        return id == LogicalTypeId::BLOB;
+    case DYN_ARG_DYN_INT:
+        return IsDynScalarIntArgType(ct);
+    case DYN_ARG_INT_ANY:
+    case DYN_ARG_INT_TO_I32_OR_I64:
+        return ct.IsIntegral();
+    case DYN_ARG_INT_OR_HUGE:
+        return IsDynScalarIntOrHugeTypeId(id);
+    case DYN_ARG_UINT_OR_HUGE:
+        return id == LogicalTypeId::UTINYINT || id == LogicalTypeId::USMALLINT ||
+               id == LogicalTypeId::UINTEGER || id == LogicalTypeId::UBIGINT ||
+               id == LogicalTypeId::HUGEINT || id == LogicalTypeId::UHUGEINT;
+    case DYN_ARG_INT_NO_HUGE:
+        return ct.IsIntegral() && id != LogicalTypeId::HUGEINT && id != LogicalTypeId::UHUGEINT;
+    case DYN_ARG_F64:
+        return id == LogicalTypeId::DOUBLE;
+    case DYN_ARG_FLOAT_OR_F64:
+        return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE;
+    case DYN_ARG_SAME_AS_RET:
+        return ct == rt;
+    case DYN_ARG_SIGN_ANY:
+        return id == LogicalTypeId::DECIMAL || id == LogicalTypeId::HUGEINT ||
+               id == LogicalTypeId::UHUGEINT || ct.IsIntegral() ||
+               id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE;
+    case DYN_ARG_TEMPORAL_FINITE:
+        return id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
+               id == LogicalTypeId::TIMESTAMP_TZ;
+    default:
+        return false;
+    }
+}
+
+inline bool CheckDynScalarRetType(const LogicalType &rt, uint8_t ret_kind) {
+    const LogicalTypeId rid = rt.id();
+    switch (static_cast<DynRetKind>(ret_kind)) {
+    case DYN_RET_VARCHAR: return rid == LogicalTypeId::VARCHAR;
+    case DYN_RET_BLOB:    return rid == LogicalTypeId::BLOB;
+    case DYN_RET_BOOL:    return rid == LogicalTypeId::BOOLEAN;
+    case DYN_RET_I8:      return rid == LogicalTypeId::TINYINT;
+    case DYN_RET_I32:     return rid == LogicalTypeId::INTEGER;
+    case DYN_RET_U64:     return rid == LogicalTypeId::UBIGINT;
+    case DYN_RET_U128:    return rid == LogicalTypeId::UHUGEINT;
+    case DYN_RET_I128:    return rid == LogicalTypeId::HUGEINT;
+    case DYN_RET_F64:     return rid == LogicalTypeId::DOUBLE;
+    case DYN_RET_TIME:    return rid == LogicalTypeId::TIME;
+    case DYN_RET_TS_NS:   return rid == LogicalTypeId::TIMESTAMP_NS;
+    case DYN_RET_TS_TZ:   return rid == LogicalTypeId::TIMESTAMP_TZ;
+    case DYN_RET_I64_CAST_INT:
+        return rt.IsIntegral();
+    case DYN_RET_INT_NO_HUGE_I64:
+        return rt.IsIntegral() && rid != LogicalTypeId::HUGEINT && rid != LogicalTypeId::UHUGEINT;
+    case DYN_RET_FLOAT_OR_F64:
+        return rid == LogicalTypeId::FLOAT || rid == LogicalTypeId::DOUBLE;
+    case DYN_RET_ROUND_DYN_TYPE:
+        return rid == LogicalTypeId::FLOAT || rid == LogicalTypeId::DOUBLE ||
+               rid == LogicalTypeId::TINYINT || rid == LogicalTypeId::SMALLINT ||
+               rid == LogicalTypeId::INTEGER || rid == LogicalTypeId::BIGINT;
+    default:
+        return false;
+    }
+}
+
+inline bool MatchDynScalarOpSpecTyped(const DynScalarOpSpec &sp, const LogicalType &ret_type,
+                                      const LogicalType *arg_types, size_t arity) {
+    if (arity < static_cast<size_t>(sp.min_args) || arity > static_cast<size_t>(sp.max_args) ||
+        arity > 3u) {
+        return false;
+    }
+    if (!CheckDynScalarRetType(ret_type, sp.ret_kind)) {
+        return false;
+    }
+    for (size_t a = 0u; a < arity; ++a) {
+        if (arg_types == nullptr) {
+            return false;
+        }
+        if (arg_types[a].id() == LogicalTypeId::SQLNULL) {
+            if ((sp.flags & DYN_FLAG_NULL_SC) != 0u) {
+                continue;
+            }
+            return false;
+        }
+        if (!CheckDynScalarArgType(arg_types[a], ret_type, sp.arg_kinds[a])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecInTableTyped(
+    const DynScalarOpSpec *table, size_t count, uint32_t base_id, const char *canon_name,
+    const LogicalType &ret_type, const LogicalType *arg_types, size_t arity,
+    uint32_t *spec_id_out = nullptr) {
+    if (table == nullptr || canon_name == nullptr || canon_name[0] == '\0' || arity > 3u) {
+        return nullptr;
+    }
+    const char c0 = canon_name[0];
+    for (size_t i = 0u; i < count; ++i) {
+        const DynScalarOpSpec &s = table[i];
+        if (s.name[0] != c0 || std::strcmp(s.name, canon_name) != 0) {
+            continue;
+        }
+        if (!MatchDynScalarOpSpecTyped(s, ret_type, arg_types, arity)) {
+            continue;
+        }
+        if (spec_id_out != nullptr) {
+            *spec_id_out = base_id + static_cast<uint32_t>(i);
+        }
+        return &s;
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecTyped(
+    const char *canon_name, const LogicalType &ret_type, const LogicalType *arg_types,
+    size_t arity, uint32_t *spec_id_out = nullptr, bool *is_post_key_out = nullptr) {
+    if (const DynScalarOpSpec *pre = LookupDynamicScalarSpecInTableTyped(
+            kPreKeyDynOps, PreKeyDynOpsCount(), kPreKeyDynSpecIdBase, canon_name, ret_type,
+            arg_types, arity, spec_id_out)) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = false;
+        }
+        return pre;
+    }
+    if (const DynScalarOpSpec *post = LookupDynamicScalarSpecInTableTyped(
+            kPostKeyDynOps, PostKeyDynOpsCount(), kPostKeyDynSpecIdBase, canon_name, ret_type,
+            arg_types, arity, spec_id_out)) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = true;
+        }
+        return post;
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecTyped(
+    const std::string &canon_name, const LogicalType &ret_type,
+    const std::vector<LogicalType> &arg_types, uint32_t *spec_id_out = nullptr,
+    bool *is_post_key_out = nullptr) {
+    return LookupDynamicScalarSpecTyped(canon_name.c_str(), ret_type,
+                                        arg_types.empty() ? nullptr : &arg_types[0],
+                                        arg_types.size(), spec_id_out, is_post_key_out);
+}
 
 }}}

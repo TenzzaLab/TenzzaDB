@@ -5,6 +5,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_probe_internal.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "storage/block_fsst_sym_cache.hpp"
 #include "storage/vnative_dict_view.hpp"
 #include "ops/join/join_semi_dedup_hashset.hpp"
@@ -1132,28 +1133,6 @@ int32_t RunEmptyCoreJoin(int32_t variant, const TenzzaJoinPlanDesc *plan, uint64
 
 #include "ops/join/join_probe_reduce.hpp"
 
-inline uint64_t ComputeJoinEffectiveFreeVram(int32_t dev, uint64_t *arb_rem_out = nullptr) {
-    size_t free_b = 0u, tot_b = 0u;
-    const bool have_hip = !HipFail(hipMemGetInfo(&free_b, &tot_b));
-    TenzzaMemoryArbitratorStats mst{};
-    const bool have_arb = (tenzza_mem_arbitrator_stats(dev, &mst) == TENZZA_PRIM_OK);
-    const uint64_t idle_pool =
-        have_arb ? mst.query_pool_cached_bytes : tenzza_pool_idle_bytes(dev);
-    const uint64_t phys_avail = have_hip ? (static_cast<uint64_t>(free_b) + idle_pool) : 0ULL;
-    uint64_t eff_free = phys_avail;
-    uint64_t arb_rem = UINT64_MAX;
-    if (have_arb && mst.effective_budget_bytes > 0ULL) {
-        const uint64_t used_b =
-            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-        arb_rem = (mst.effective_budget_bytes > used_b)
-                      ? (mst.effective_budget_bytes - used_b)
-                      : 0ULL;
-        eff_free = have_hip ? std::min<uint64_t>(phys_avail, arb_rem) : arb_rem;
-    }
-    if (arb_rem_out) *arb_rem_out = arb_rem;
-    return eff_free;
-}
-
 int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
                           uint64_t max_cap, const std::vector<JoinKeyColumnDevice> &hb,
                           const std::vector<JoinKeyColumnDevice> &hp, const std::vector<uint8_t> &tail_ops,
@@ -1207,7 +1186,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     }
     const auto &german_prof = tenzza::runtime::hw::GetGpuDeviceProfile(dev);
     uint64_t arb_rem = UINT64_MAX;
-    const uint64_t eff_free = ComputeJoinEffectiveFreeVram(dev, &arb_rem);
+    const uint64_t eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(dev, &arb_rem);
     const bool tight_arb = (arb_rem < (4ULL << 30)) || (eff_free < (4ULL << 30));
     const uint64_t german_b_bytes =
         brows * static_cast<uint64_t>(sizeof(tenzza::string::german::TenzzaGermanStr16));

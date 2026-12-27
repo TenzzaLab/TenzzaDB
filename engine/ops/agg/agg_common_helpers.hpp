@@ -10,6 +10,7 @@
 #include "ops/agg/grouped_agg_variance.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/gpu_device_profile.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -192,30 +193,9 @@ struct ScratchBudgetTracker {
     }
 };
 
-// Cached per-device total VRAM lookup (eliminates per-query hipMemGetInfo driver thunks when
-// tracker.budget_bytes == 0; calls hipMemGetInfo at most once per device ID).
+// Cached per-device total VRAM lookup (delegates to MemoryArbitrator / GpuDeviceProfile).
 inline uint64_t CachedDeviceTotalVramBytes(int32_t device_id = -1) {
-    static std::atomic<uint64_t> s_total_bytes[64]{};
-    int32_t dev = device_id;
-    if (dev < 0) {
-        int cur = 0;
-        if (HipFail(hipGetDevice(&cur))) cur = 0;
-        dev = cur;
-    }
-    if (dev >= 0 && dev < 64) {
-        const uint64_t cached = s_total_bytes[dev].load(std::memory_order_relaxed);
-        if (cached > 0ULL) return cached;
-    }
-    size_t free_b = 0u;
-    size_t total_b = 0u;
-    if (HipFail(hipMemGetInfo(&free_b, &total_b)) || total_b == 0u) {
-        return 0ULL;
-    }
-    const uint64_t tb = static_cast<uint64_t>(total_b);
-    if (dev >= 0 && dev < 64) {
-        s_total_bytes[dev].store(tb, std::memory_order_relaxed);
-    }
-    return tb;
+    return tenzza::runtime::QueryDeviceTotalVramBytesCached(device_id);
 }
 
 // Cached per-device L2 cache size lookup (calls hipDeviceGetAttribute at most once per device ID).

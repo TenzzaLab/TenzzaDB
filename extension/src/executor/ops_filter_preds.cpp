@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cost-ordered predicate classification, shared filter/conjunction helpers, StoreRef empty-string
-// predicates, and staged conjunction evaluation. Strict -std=c++11.
+// predicates, and staged conjunction evaluation. Strict -std=c++11; ZERO static estimates (SC-19b);
+// ZERO non-alias Try* defs (SC-19a).
 
 #include "abi/column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_dyn_dispatch.hpp"
 #include "executor/operators/fused_stage_op.hpp"
+#include "executor/operators/scan_source.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_pruner_helpers.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -40,6 +42,9 @@ namespace tenzza {
 using namespace ops_detail;
 
 namespace {
+
+using fused_stage_op::SaturatingAddU64;
+using fused_stage_op::SaturatingMulU64;
 
 TenzzaColumnView MakeFlatView(void *data, uint64_t *valid, uint64_t rows, TenzzaDType dt,
                               bool has_nulls = false) {
@@ -130,12 +135,12 @@ uint8_t ResolveFilterSlotEncoding(size_t slot, const DeviceTable &input, const s
         return (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
                 col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT ||
                 (col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF && col.IsDirectStoreRef() &&
-                 sb > 0ULL && input.row_count > 0ULL && sb <= input.row_count * 4ULL))
+                 sb > 0ULL && input.row_count > 0ULL && sb <= SaturatingMulU64(input.row_count, 4ULL)))
                    ? FENC_VARCHAR_DICT : FENC_VARCHAR_RAW_FSST;
     }
     if (col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
-        const uint64_t flat_b = input.row_count * DTypeElementBytes(col.dtype);
-        return (sb > 0ULL && flat_b > 0ULL && sb * 16ULL <= flat_b) ? FENC_FIXED_CONST_RLE : FENC_FIXED_BITPACKED;
+        const uint64_t flat_b = SaturatingMulU64(input.row_count, DTypeElementBytes(col.dtype));
+        return (sb > 0ULL && flat_b > 0ULL && SaturatingMulU64(sb, 16ULL) <= flat_b) ? FENC_FIXED_CONST_RLE : FENC_FIXED_BITPACKED;
     }
     return FENC_FIXED_FLAT;
 }
@@ -172,12 +177,12 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
             if (input.columns[s].IsDirectStoreRef() &&
                 (sk == TENZZA_STORAGE_VARCHAR_NATIVE_REF || sk == TENZZA_STORAGE_VARCHAR_DICT_REF)) has_comp_vc = true;
             if (enc != FENC_VARCHAR_DICT) all_vc_dict = false;
-            vc_b += sb;
+            vc_b = SaturatingAddU64(vc_b, sb);
         } else {
             any_fx = true;
             if (enc == FENC_FIXED_FLAT) worst_fx = FENC_FIXED_FLAT;
             else if (enc == FENC_FIXED_BITPACKED && worst_fx < FENC_FIXED_BITPACKED) worst_fx = FENC_FIXED_BITPACKED;
-            fx_b += sb;
+            fx_b = SaturatingAddU64(fx_b, sb);
         }
     }
     if (!any_fx) worst_fx = FENC_FIXED_FLAT;
@@ -228,9 +233,9 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
 enum StoreVarcharZeroLenPredKind { SVZ_NONE = 0, SVZ_NONEMPTY = 1, SVZ_EMPTY = 2, SVZ_IS_NOT_NULL = 3, SVZ_IS_NULL = 4 };
 struct StoreVarcharZeroLenPredSpec { StoreVarcharZeroLenPredKind kind; size_t slot; StoreVarcharZeroLenPredSpec() : kind(SVZ_NONE), slot(0u) {} };
 
-bool TryMatchStoreVarcharZeroLenOrNullPred(const Expression &expr, const DeviceTable &input,
-                                           const std::unordered_map<uint64_t, size_t> *b2s,
-                                           bool req_direct_vnative, StoreVarcharZeroLenPredSpec &out) {
+bool MatchStoreVarcharZeroLenOrNullPred(const Expression &expr, const DeviceTable &input,
+                                        const std::unordered_map<uint64_t, size_t> *b2s,
+                                        bool req_direct_vnative, StoreVarcharZeroLenPredSpec &out) {
     out = StoreVarcharZeroLenPredSpec();
     auto res_slot = [&](const Expression &ex, size_t &slot_out) -> bool {
         size_t slot = 0u;
@@ -290,34 +295,34 @@ bool TryMatchStoreVarcharZeroLenOrNullPred(const Expression &expr, const DeviceT
 }
 
 template <typename Fn>
-bool TryCatchingOverflowOrConv(Fn &&fn) {
+bool RunCatchingOverflowOrConv(Fn &&fn) {
     try { return fn(); }
     catch (const OutOfRangeException &) { return false; }
     catch (const ConversionException &) { return false; }
 }
 
-bool TryEvalVNativeEmptyPredCore(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
-                                 const std::unordered_map<uint64_t, size_t> *b2s, DeviceBuffer &bitmask_out) {
+bool EvalVNativeEmptyPredCore(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
+                              const std::unordered_map<uint64_t, size_t> *b2s, DeviceBuffer &bitmask_out) {
     StoreVarcharZeroLenPredSpec svz;
-    if (!TryMatchStoreVarcharZeroLenOrNullPred(expr, input, b2s, true, svz)) return false;
+    if (!MatchStoreVarcharZeroLenOrNullPred(expr, input, b2s, true, svz)) return false;
     CheckNonBinaryCollationOrThrow(expr);
     CheckNonBinaryCollationInTypeOrThrow(input.columns[svz.slot].logical_type);
-    if (!TryEvalVNativeEmptyPredToBitmaskOnGpu(input.columns[svz.slot], svz.kind == SVZ_NONEMPTY,
+    if (!EvalVNativeEmptyPredToBitmaskOnGpu(input.columns[svz.slot], svz.kind == SVZ_NONEMPTY,
                                                state.device_id, bitmask_out)) return false;
     state.RecordVariant("str.s1_compressed", "filtered_string_contains_count");
     state.RecordKernelLaunch(1ULL);
     return true;
 }
 
-bool TryEvalIndexedStoreVarcharZeroLenOrNullPred(ExecRuntimeState &state, const DeviceColumn &col,
-                                                 StoreVarcharZeroLenPredKind kind,
-                                                 DeviceBuffer &cur_ids, uint64_t &cur_surv) {
+bool EvalIndexedStoreVarcharZeroLenOrNullPred(ExecRuntimeState &state, const DeviceColumn &col,
+                                              StoreVarcharZeroLenPredKind kind,
+                                              DeviceBuffer &cur_ids, uint64_t &cur_surv) {
     if (cur_surv == 0ULL) return true;
     if (col.dtype != TENZZA_DTYPE_VARCHAR || !col.IsDirectStoreRef() || cur_ids.Empty()) return false;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
-    DeviceBuffer d_lens(cur_surv * sizeof(uint32_t), state.device_id);
+    DeviceBuffer d_lens(SaturatingMulU64(cur_surv, sizeof(uint32_t)), state.device_id);
     const uint64_t words = BitmaskWordCount(cur_surv);
-    DeviceBuffer d_valid(words * sizeof(uint64_t), state.device_id);
+    DeviceBuffer d_valid(SaturatingMulU64(words, sizeof(uint64_t)), state.device_id);
     const TenzzaColumnView sv = col.MakeView();
     TenzzaColumnView pv = MakeFlatView(nullptr, d_valid.As<uint64_t>(), cur_surv, TENZZA_DTYPE_VARCHAR);
     pv.d_lens = d_lens.As<uint32_t>();
@@ -328,7 +333,7 @@ bool TryEvalIndexedStoreVarcharZeroLenOrNullPred(ExecRuntimeState &state, const 
         if (!has_nulls) { if (kind == SVZ_IS_NULL) { cur_ids.Reset(); cur_surv = 0ULL; } return true; }
         DeviceBuffer d_inv; const uint64_t *bits = d_valid.As<uint64_t>();
         if (kind == SVZ_IS_NULL) {
-            d_inv.Allocate(words * sizeof(uint64_t), state.device_id);
+            d_inv.Allocate(SaturatingMulU64(words, sizeof(uint64_t)), state.device_id);
             TenzzaColumnView vi = MakeFlatView(nullptr, d_valid.As<uint64_t>(), cur_surv, TENZZA_DTYPE_U8, true);
             TenzzaColumnView vo = MakeFlatView(nullptr, d_inv.As<uint64_t>(), cur_surv, TENZZA_DTYPE_U8, true);
             CheckPrimStatus(papi.elementwise_where(TENZZA_EW_VALIDITY_NOT, nullptr, &vi, nullptr, 0LL, 0LL, &vo, state.device_id),
@@ -362,23 +367,17 @@ bool TryEvalIndexedStoreVarcharZeroLenOrNullPred(ExecRuntimeState &state, const 
 
 namespace ops_detail {
 
-bool TryEvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input,
-                                            const Expression &expr, DeviceBuffer &bitmask_out) {
+bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr, DeviceBuffer &bitmask_out) {
     const fused_stage_op::FusedStageExecContext sc(state);
     return input.row_count > 0ULL && fused_stage_op::ResolveStringExecPolicy(sc).allow_compressed_empty_bitmask &&
-           TryEvalVNativeEmptyPredCore(state, input, expr, nullptr, bitmask_out);
+           EvalVNativeEmptyPredCore(state, input, expr, nullptr, bitmask_out);
 }
 
-bool TryEvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &state, const DeviceTable &input,
-                                                const vector<unique_ptr<Expression>> &predicates,
-                                                DeviceBuffer &bitmask_out) {
+bool EvalSingleVNativeEmptyPredListToBitmask(ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates, DeviceBuffer &bitmask_out) {
     if (input.row_count == 0ULL || predicates.empty()) return false;
     std::vector<const Expression *> flat; flat.reserve(predicates.size());
-    for (size_t i = 0u; i < predicates.size(); ++i) {
-        if (!predicates[i]) return false;
-        FlattenConjunctionAndExprs(*predicates[i], flat);
-    }
-    return flat.size() == 1u && flat[0] && TryEvalSingleVNativeEmptyPredToBitmask(state, input, *flat[0], bitmask_out);
+    for (size_t i = 0u; i < predicates.size(); ++i) { if (!predicates[i]) return false; FlattenConjunctionAndExprs(*predicates[i], flat); }
+    return flat.size() == 1u && flat[0] && EvalSingleVNativeEmptyPredToBitmask(state, input, *flat[0], bitmask_out);
 }
 
 const std::vector<uint8_t> *SwapFilterColEncHintsTls(const std::vector<uint8_t> *next) {
@@ -401,7 +400,7 @@ const std::vector<uint8_t> *SwapFilterColEncHintsTls(const std::vector<uint8_t> 
     return nullptr;
 }
 
-CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
+CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
     ExecRuntimeState &state, const DeviceTable &input, const vector<unique_ptr<Expression>> &predicates,
     ExprLoweringSite site, const std::vector<uint64_t> &col_est_bytes,
     const DeviceBuffer *d_init_ids_or_null, uint64_t init_ids_count,
@@ -489,7 +488,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
     while (idx < ranked.size()) {
         const CostOrderedPred &rp = ranked[idx++];
         size_t s_slot = 0u; LoweredStringOp s_op;
-        if (!rp.may_throw && pruner_helpers::TryExtractDirectStringPredOp(*rp.expr, input, bind_to_slot, s_slot, s_op)) {
+        if (!rp.may_throw && pruner_helpers::ExtractDirectStringPredOp(*rp.expr, input, bind_to_slot, s_slot, s_op)) {
             size_t mu_i = units.size();
             for (size_t ui = 0u; ui < units.size(); ++ui) {
                 if (units[ui].has_fused_str_ops && !units[ui].may_throw && units[ui].str_slot == s_slot &&
@@ -546,28 +545,30 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         have_cur_surv = has_init_bitmask_surv && init_bitmask_surv <= n;
         cur_surv = have_cur_surv ? init_bitmask_surv : n;
         if ((have_cur_surv && cur_surv == 0ULL) ||
-            (!have_cur_surv && TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv) && ((have_cur_surv = true), cur_surv == 0ULL))) {
+            (!have_cur_surv && CountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv) && ((have_cur_surv = true), cur_surv == 0ULL))) {
             return make_empty();
         }
         if (have_cur_surv && init_cached_ids_or_null && !init_cached_ids_or_null->Empty() &&
-            cur_surv * sizeof(uint32_t) <= init_cached_ids_or_null->SizeBytes()) avail_cached_ids = init_cached_ids_or_null;
+            SaturatingMulU64(cur_surv, sizeof(uint32_t)) <= init_cached_ids_or_null->SizeBytes()) {
+            avail_cached_ids = init_cached_ids_or_null;
+        }
     }
 
     auto should_subset = [&](const StageUnit &u, uint64_t surv) {
         if (surv == 0ULL || surv >= n) return false;
-        if (!u.touches_varchar) return surv <= 8000000ULL && surv * 8ULL < n;
+        if (!u.touches_varchar) return surv <= 8000000ULL && SaturatingMulU64(surv, 8ULL) < n;
         if (u.has_compressed_varchar) {
-            return (u.tier >= 4 ? (surv <= 1500000ULL) : (surv <= kDirectVarcharPredMinFixedRows)) && surv * 50ULL < n;
+            return (u.tier >= 4 ? (surv <= 1500000ULL) : (surv <= kDirectVarcharPredMinFixedRows)) && SaturatingMulU64(surv, 50ULL) < n;
         }
-        return surv <= 300000ULL && surv * 8ULL < n;
+        return surv <= 300000ULL && SaturatingMulU64(surv, 8ULL) < n;
     };
     auto can_svz = [&](const StageUnit &u, uint64_t surv, StoreVarcharZeroLenPredSpec &svz_out) {
         return u.preds.size() == 1u && u.has_compressed_varchar && surv > 0ULL && surv <= 16000000ULL &&
-               surv * 4ULL < n && TryMatchStoreVarcharZeroLenOrNullPred(*u.preds[0], input, &bind_to_slot, false, svz_out);
+               SaturatingMulU64(surv, 4ULL) < n && MatchStoreVarcharZeroLenOrNullPred(*u.preds[0], input, &bind_to_slot, false, svz_out);
     };
-    auto try_empty_bits = [&](const StageUnit &u, DeviceBuffer &bo) {
+    auto eval_empty_bits = [&](const StageUnit &u, DeviceBuffer &bo) {
         return sp.allow_compressed_empty_bitmask && u.preds.size() == 1u && u.has_compressed_varchar && u.preds[0] &&
-               TryEvalVNativeEmptyPredCore(state, input, *u.preds[0], &bind_to_slot, bo);
+               EvalVNativeEmptyPredCore(state, input, *u.preds[0], &bind_to_slot, bo);
     };
     auto eval_unit = [&](const DeviceTable &tbl, const StageUnit &u) -> DeviceColumn {
         DeviceColumn m;
@@ -585,7 +586,8 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         if (avail_cached_ids && have_cur_surv) {
             cur_ids = avail_cached_ids->Share(); avail_cached_ids = nullptr; cur_bits.Reset(); cur_mode = MODE_ROW_IDS; return;
         }
-        cur_ids.Allocate(((have_cur_surv && cur_surv <= n) ? std::max<uint64_t>(1ULL, cur_surv) : n) * sizeof(uint32_t), state.device_id);
+        const uint64_t alloc_n = (have_cur_surv && cur_surv <= n) ? std::max<uint64_t>(1ULL, cur_surv) : n;
+        cur_ids.Allocate(SaturatingMulU64(alloc_n, sizeof(uint32_t)), state.device_id);
         uint64_t sel = 0ULL;
         CheckPrimStatus(papi.select_nonzero(nullptr, cur_bits.As<uint64_t>(), n, cur_ids.As<uint32_t>(), &sel, state.device_id),
                         "CostOrderedConj:bitmask_to_ids");
@@ -609,7 +611,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
     auto finish_bits = [&](bool is_last, bool have_pop, uint64_t pop, bool reset_full) -> int {
         avail_cached_ids = nullptr;
         if (is_last && skip_final_popcnt) { have_cur_surv = false; return 1; }
-        if (have_pop || TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+        if (have_pop || CountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
             if (have_pop) cur_surv = pop;
             have_cur_surv = true;
             if (cur_surv == 0ULL) return 2;
@@ -628,21 +630,21 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         if (cur_mode == MODE_NONE) {
             DeviceBuffer dbits; uint64_t dpop = 0ULL; bool hdpop = false;
             const bool want_pop = !(is_last && skip_final_popcnt);
-            if (try_empty_bits(u, dbits) ||
-                (u.has_fused_str_ops && pruner_helpers::TryEvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, nullptr, dbits, false)) ||
-                (!u.touches_varchar && pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(
+            if (eval_empty_bits(u, dbits) ||
+                (u.has_fused_str_ops && pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, nullptr, dbits, false)) ||
+                (!u.touches_varchar && pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(
                                            state, input, u.preds, site, dbits, nullptr, want_pop ? &dpop : nullptr, want_pop ? &hdpop : nullptr))) {
                 cur_bits = std::move(dbits);
             } else {
                 DeviceColumn mask = eval_unit(input, u);
                 if (!is_last && u.tier == 0) {
                     uint64_t cnt = 0ULL;
-                    if (TryCountBoolTrueOnGpu(state, mask, cnt)) {
+                    if (CountBoolTrueOnGpu(state, mask, cnt)) {
                         if (cnt == 0ULL) return make_empty();
                         if (cnt == n) { cur_mode = MODE_NONE; cur_surv = n; have_cur_surv = true; continue; }
                         StoreVarcharZeroLenPredSpec nsvz;
                         if (should_subset(units[u_idx + 1u], cnt) || can_svz(units[u_idx + 1u], cnt, nsvz)) {
-                            cur_ids.Allocate(cnt * sizeof(uint32_t), state.device_id);
+                            cur_ids.Allocate(SaturatingMulU64(cnt, sizeof(uint32_t)), state.device_id);
                             uint64_t sel = 0ULL;
                             CheckPrimStatus(papi.select_nonzero(mask.data.As<uint8_t>(), mask.has_nulls ? mask.valid_bits.As<uint64_t>() : nullptr,
                                                                 n, cur_ids.As<uint32_t>(), &sel, state.device_id),
@@ -671,15 +673,16 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         bool tried_svz = false;
         if (cur_mode == MODE_BITMASK) {
             if (u.may_throw) {
-                if (!have_cur_surv && TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) have_cur_surv = true;
+                if (!have_cur_surv && CountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) have_cur_surv = true;
                 if (have_cur_surv && cur_surv == 0ULL) return make_empty();
                 if (!have_cur_surv || cur_surv < n) {
                     to_ids(); if (cur_surv == 0ULL) return make_empty();
                     if (eval_subset_ids(u)) { if (cur_surv == 0ULL) return make_empty(); continue; }
+                    return result;
                 }
             }
             if (u.has_fused_str_ops &&
-                pruner_helpers::TryEvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, true)) {
+                pruner_helpers::EvalMaskedStringPredsOnGpu(state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, true)) {
                 const int act = finish_bits(is_last, false, 0ULL, false);
                 if (act == 2) return make_empty(); else if (act == 1) break; else continue;
             }
@@ -691,7 +694,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                                     cur_surv <= 1000000ULL);
             if (allow_svz) {
                 tried_svz = true; to_ids(); if (cur_surv == 0ULL) return make_empty();
-                if (TryEvalIndexedStoreVarcharZeroLenOrNullPred(state, input.columns[svz.slot], svz.kind, cur_ids, cur_surv)) {
+                if (EvalIndexedStoreVarcharZeroLenOrNullPred(state, input.columns[svz.slot], svz.kind, cur_ids, cur_surv)) {
                     have_cur_surv = true; if (cur_surv == 0ULL) return make_empty(); continue;
                 }
             } else if (have_cur_surv && should_subset(u, cur_surv)) {
@@ -699,7 +702,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                 if (eval_subset_ids(u)) { if (cur_surv == 0ULL) return make_empty(); continue; }
             } else {
                 DeviceBuffer ubits;
-                if (try_empty_bits(u, ubits)) {
+                if (eval_empty_bits(u, ubits)) {
                     cur_bits = IntersectBitmasksOnGpu(cur_bits, ubits, n, state.device_id); state.RecordKernelLaunch(1ULL);
                     const int act = finish_bits(is_last, false, 0ULL, false);
                     if (act == 2) return make_empty(); else if (act == 1) break; else continue;
@@ -707,8 +710,8 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                 if (!u.touches_varchar) {
                     DeviceBuffer obits; uint64_t opop = 0ULL; bool hopop = false, fx_ok = false, fx_threw = false;
                     const bool wp = !(is_last && skip_final_popcnt);
-                    if (!TryCatchingOverflowOrConv([&]() {
-                            fx_ok = pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(
+                    if (!RunCatchingOverflowOrConv([&]() {
+                            fx_ok = pruner_helpers::EvalFixedPredsDirectToBitmaskOnGpu(
                                 state, input, u.preds, site, obits, &cur_bits, wp ? &opop : nullptr, wp ? &hopop : nullptr);
                             return true;
                         })) { fx_threw = true; }
@@ -724,7 +727,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                 mi.has_filter_surviving_count = have_cur_surv; mi.filter_surviving_count = cur_surv;
                 if (avail_cached_ids && have_cur_surv) mi.filter_surviving_row_ids = avail_cached_ids->Share();
                 DeviceColumn mask;
-                if (TryCatchingOverflowOrConv([&]() { mask = eval_unit(mi, u); return true; })) {
+                if (RunCatchingOverflowOrConv([&]() { mask = eval_unit(mi, u); return true; })) {
                     cur_bits = PackAndIntersectBoolWithBitmaskOnGpu(state, mask, cur_bits);
                     const int act = finish_bits(is_last, false, 0ULL, false);
                     if (act == 2) return make_empty(); else if (act == 1) break; else continue;
@@ -737,13 +740,13 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         if (!tried_svz) {
             StoreVarcharZeroLenPredSpec svz;
             if (can_svz(u, cur_surv, svz) &&
-                TryEvalIndexedStoreVarcharZeroLenOrNullPred(state, input.columns[svz.slot], svz.kind, cur_ids, cur_surv)) {
+                EvalIndexedStoreVarcharZeroLenOrNullPred(state, input.columns[svz.slot], svz.kind, cur_ids, cur_surv)) {
                 have_cur_surv = true; if (cur_surv == 0ULL) return make_empty(); continue;
             }
         }
         if (u.has_compressed_varchar && !should_subset(u, cur_surv)) {
             DeviceColumn fm;
-            if (TryCatchingOverflowOrConv([&]() { fm = eval_unit(input, u); return true; })) {
+            if (RunCatchingOverflowOrConv([&]() { fm = eval_unit(input, u); return true; })) {
                 DeviceColumn sm = GatherColumn(fm, cur_ids.As<int32_t>(), cur_surv, false, state.device_id);
                 state.RecordKernelLaunch(1ULL); compact_sub(sm);
                 if (cur_surv == 0ULL) return make_empty();

@@ -3,7 +3,8 @@
 #pragma once
 
 #include "ops/agg/agg_local_combiner.hpp"
-#include "ops/agg/exact_avg.hpp"
+#include "common/semantics/exact_avg.hpp"
+#include "runtime/memory_arbitrator.hpp"
 
 namespace tenzza::agg {
 
@@ -256,42 +257,19 @@ int32_t LaunchInline128VarPass2(hipStream_t stream, const GaggKeySet &keys, cons
                                 const uint64_t *d_k1, uint64_t ht_cap,
                                 const AggSoaSet &slot_soa);
 
-// Query effective free VRAM for grouped-agg scratch sizing, respecting both physical free VRAM
-// (plus reusable idle query-pool slabs) and any active MemoryArbitrator effective budget ceiling.
+// Query effective free VRAM for grouped-agg scratch sizing via the centralized
+// MemoryArbitrator headroom helper.
 inline uint64_t ComputeAggEffectiveFreeVram(int32_t device_id,
                                             const tenzza::runtime::hw::GpuDeviceProfile &prof,
                                             uint64_t &eff_free_out) {
-    if (device_id < 0) {
-        int cur = 0;
-        if (hipGetDevice(&cur) == hipSuccess && cur >= 0) device_id = static_cast<int32_t>(cur);
-        else { (void)hipGetLastError(); device_id = 0; }
-    }
-    size_t free_b = 0u;
-    size_t total_b = 0u;
-    uint64_t eff_free = 0ULL;
     bool have_free = false;
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
-        eff_free = static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(device_id);
-        have_free = true;
-    }
-    TenzzaMemoryArbitratorStats mst{};
-    if (tenzza_mem_arbitrator_stats(device_id, &mst) == TENZZA_PRIM_OK &&
-        mst.effective_budget_bytes > 0ULL) {
-        const uint64_t used_b =
-            mst.store_live_bytes + mst.query_live_bytes + mst.scratch_live_bytes;
-        const uint64_t arb_rem =
-            (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
-        eff_free = have_free ? std::min<uint64_t>(eff_free, arb_rem) : arb_rem;
-        have_free = true;
-    }
+    const uint64_t eff_free =
+        tenzza::runtime::QueryEffectiveFreeVramBytes(device_id, nullptr, nullptr, &have_free);
     eff_free_out = eff_free;
     if (!have_free) {
         return (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
     }
-    if (eff_free == 0ULL) {
-        return 0ULL;
-    }
-    return prof.ScratchSoftCapBytes(eff_free);
+    return (eff_free == 0ULL) ? 0ULL : prof.ScratchSoftCapBytes(eff_free);
 }
 
 // Estimate total HT + SoA working-set bytes for a single-table hash aggregation of `ht_cap` slots.

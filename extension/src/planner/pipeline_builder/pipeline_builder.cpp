@@ -4,6 +4,8 @@
 
 #include "planner/pipeline_builder/pipeline_builder.hpp"
 
+#include "planner/expr_compiler/physical_expr_planner.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <unordered_map>
@@ -206,6 +208,17 @@ struct BuildState {
     }
 
     void AttachNodeToStage(uint32_t sid, const ExecNode &node) {
+        // Ensure PhysicalExprPlan & node back-pointer are stamped even when invoked
+        // directly (e.g., via OptimizerPipeline::RunPhysicalStage).
+        if (!node.phys_plan.expr_plan) {
+            (void)CompilePhysicalExprPlanForNode(const_cast<ExecNode &>(node));
+        }
+        if (node.phys_plan.exec_node == nullptr) {
+            const_cast<ExecNode &>(node).phys_plan.exec_node = &node;
+        }
+        if (node.phys_plan.pipeline_stage_id == 0u) {
+            const_cast<ExecNode &>(node).phys_plan.pipeline_stage_id = sid;
+        }
         GpuPipelineStage &st = StageById(sid);
         st.nodes.push_back(&node);
         st.physical_nodes.push_back(&node.phys_plan);
@@ -664,6 +677,22 @@ std::string FormatStageDescription(const GpuPipelineStage &stage,
         desc += ",sip=";
         desc += scan_desc_opt->allow_sip_bloom ? "1" : "0";
         desc += "]";
+    }
+    if (!stage.nodes.empty() && !stage.physical_nodes.empty() &&
+        stage.nodes.back() != nullptr && stage.physical_nodes.back() != nullptr) {
+        const ExecNode &sink = *stage.nodes.back();
+        const PhysicalNodePlan &pp = *stage.physical_nodes.back();
+        desc += "{dispatch=";
+        desc += ActiveDispatchName(sink.kind, pp);
+        desc += ",aot=";
+        desc += ToString(pp.aot_gate_class);
+        desc += ",trust=";
+        desc += ToString(pp.data_feature_trust);
+        desc += ",owner=";
+        desc += OwnerTag(pp.owner_component);
+        desc += ",expr=";
+        desc += (pp.expr_plan && pp.expr_plan->compiled) ? "1" : "0";
+        desc += "}";
     }
     return desc;
 }

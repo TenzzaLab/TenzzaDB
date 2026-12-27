@@ -16,6 +16,7 @@
 #include "executor/ops_m4_temporal_helpers.hpp"
 #include "planner/column_type.hpp"
 #include "planner/extended_op_classifiers.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 
@@ -149,8 +150,8 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
             if (wexpr.offset_expr) {
                 bool off_null = false;
                 int64_t off_val = 1LL;
-                if (!m4_detail::TryExtractConstInt64Local(state.exec_ctx.client, *wexpr.offset_expr, off_null,
-                                               off_val)) {
+                if (!ExtractConstInt64Value(*wexpr.offset_expr, off_null, off_val,
+                                            &state.exec_ctx.client)) {
                     dyn_off_col = EvaluateExprOnGpu(state, input, *wexpr.offset_expr,
                                                     ExprLoweringSite::PROJECTION);
                     if (dyn_off_col.logical_type != LogicalType::BIGINT) {

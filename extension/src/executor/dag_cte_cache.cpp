@@ -60,11 +60,11 @@ DeviceColumn ComputeRollupAvgDivOnGpu(ExecRuntimeState &state, const DeviceColum
 DeviceTable ExecuteAggregateProducerIsolated(ExecRuntimeState &state, const ExecNode &agg_node) {
     ScopedSuppressDagCteCache sup(state); ScopedSuppressActiveSipBlooms ssip(state);
     cte_delim_detail::ScopedCteActivePlanGuard rp(state, nullptr);
-    DeviceTable res; if (!TryExecuteCustomDistinctAggregateNode(state, agg_node, res, nullptr)) res = ExecuteAggregateNode(state, agg_node);
+    DeviceTable res; if (!ExecuteCustomDistinctAggregateNode(state, agg_node, res, nullptr)) res = ExecuteAggregateNode(state, agg_node);
     return res;
 }
 
-bool TryExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state, const ExecNode &node,
+bool ExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state, const ExecNode &node,
                                                 const DagSubtreeBinding &binding, DagCteCache &cache,
                                                 DeviceTable &out_table, int depth) {
     if (depth > 16 || !state.forced_variant.empty() || !binding.is_rollup_consumer ||
@@ -77,10 +77,10 @@ bool TryExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state, const E
     if (!pb) return false;
 
     DeviceTable ptbl;
-    bool have = (pb->group_key != 0ULL && cache.TryFetchShared(*pb, prod, ptbl));
+    bool have = (pb->group_key != 0ULL && cache.FetchShared(*pb, prod, ptbl));
     if (!have) {
-        if (pb->is_rollup_consumer) have = TryExecuteRollupAggFromCachedProducerDepth(state, prod, *pb, cache, ptbl, depth + 1);
-        else if (pb->superset_template) have = TryExecuteSubsumedAggSuperset(state, prod, *pb, cache, ptbl);
+        if (pb->is_rollup_consumer) have = ExecuteRollupAggFromCachedProducerDepth(state, prod, *pb, cache, ptbl, depth + 1);
+        else if (pb->superset_template) have = ExecuteSubsumedAggSuperset(state, prod, *pb, cache, ptbl);
         else if (pb->group_key != 0ULL) have = cte_delim_detail::PublishDagTableViaRegistry(state, pb->group_key, cache, ExecuteAggregateProducerIsolated(state, prod), ptbl);
     }
     if (!have) return false;
@@ -108,8 +108,7 @@ bool TryExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state, const E
 
     ExecNode ragg; ragg.kind = ExecNodeKind::AGGREGATE; ragg.original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
     ragg.group_index = node.group_index; ragg.aggregate_index = node.aggregate_index; ragg.groupings_index = node.groupings_index;
-    ragg.has_estimated_cardinality = true;
-    ragg.estimated_cardinality = node.has_estimated_cardinality ? std::min<uint64_t>(node.estimated_cardinality, ptbl.row_count) : ptbl.row_count;
+    ragg.phys_plan.execution_tier = (node.phys_plan.execution_tier == ExecutionTier::Tier1Base) ? ExecutionTier::Tier1Base : state.EffectiveExecutionTier();
     for (size_t g = 0u; g < ng; ++g) {
         ragg.groups.push_back(make_uniq<BoundReferenceExpression>(node.output_types[g], static_cast<idx_t>(binding.rollup_group_cols[g])));
         ragg.output_types.push_back(node.output_types[g]); ragg.output_bindings.push_back(ColumnBinding(ragg.group_index, static_cast<idx_t>(g)));
@@ -161,14 +160,14 @@ DagCteCache::~DagCteCache() { Clear(); }
 const DagSubtreeBinding *DagCteCache::FindBinding(const ExecNode &node) const {
     auto it = summary_.bindings.find(&node); return (it == summary_.bindings.end()) ? nullptr : &it->second;
 }
-bool DagCteCache::TryFetchShared(const DagSubtreeBinding &binding, const ExecNode &node, DeviceTable &out_table) {
+bool DagCteCache::FetchShared(const DagSubtreeBinding &binding, const ExecNode &node, DeviceTable &out_table) {
     if (binding.group_key == 0ULL) return false;
     auto it = cached_tables_.find(binding.group_key);
     if (it == cached_tables_.end() || !cte_delim_detail::ProjectSharedTableForConsumer(it->second, binding, node, out_table)) { ++misses_; return false; }
     ++hits_; return true;
 }
 void DagCteCache::StoreShared(uint64_t group_key, const DeviceTable &table) { if (group_key != 0ULL) cached_tables_[group_key] = ShareDeviceTableZeroCopy(table); }
-bool DagCteCache::TryFetchCseColumn(uint64_t sk, uint64_t ek, DeviceColumn &out_col, const Expression *vexpr) {
+bool DagCteCache::FetchCseColumn(uint64_t sk, uint64_t ek, DeviceColumn &out_col, const Expression *vexpr) {
     if (!sk || !ek) return false;
     auto sit = cse_cols_.find(sk); if (sit == cse_cols_.end()) return false;
     auto cit = sit->second.find(ek); if (cit == sit->second.end()) return false;
@@ -182,10 +181,10 @@ void DagCteCache::StoreCseColumn(uint64_t sk, uint64_t ek, const DeviceColumn &c
 void DagCteCache::Clear() { cached_tables_.clear(); cse_cols_.clear(); }
 DeviceTable DagCteCache::ShareDeviceTableZeroCopy(const DeviceTable &src) { return ShareTable(src); }
 
-bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state, const ExecNode &node,
-                                   const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table) {
+bool ExecuteSubsumedAggSuperset(ExecRuntimeState &state, const ExecNode &node,
+                                const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table) {
     if (binding.group_key == 0ULL || !binding.superset_template || node.kind != ExecNodeKind::AGGREGATE) return false;
-    if (cache.TryFetchShared(binding, node, out_table)) return true;
+    if (cache.FetchShared(binding, node, out_table)) return true;
     const ExecNode &tpl = *binding.superset_template;
     if (tpl.kind != ExecNodeKind::AGGREGATE) return false;
 
@@ -195,11 +194,10 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state, const ExecNode &node
         if (it->second.group_key == binding.group_key) members.push_back(Member{it->first, &it->second});
     if (members.empty()) return false;
 
-    const size_t ng = tpl.groups.size(); size_t max_c = ng; uint64_t max_card = 0ULL; bool has_card = false;
+    const size_t ng = tpl.groups.size(); size_t max_c = ng;
     for (size_t m = 0u; m < members.size(); ++m) {
         const ExecNode *mn = members[m].node; const auto *mb = members[m].binding;
         if (!mn || mn->kind != ExecNodeKind::AGGREGATE || mn->groups.size() != ng || mb->output_col_map.size() != ng + mn->expressions.size()) return false;
-        if (mn->has_estimated_cardinality) { has_card = true; max_card = std::max<uint64_t>(max_card, mn->estimated_cardinality); }
         for (size_t i = 0u; i < mb->output_col_map.size(); ++i) max_c = std::max<size_t>(max_c, static_cast<size_t>(mb->output_col_map[i]) + 1u);
     }
 
@@ -224,14 +222,14 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state, const ExecNode &node
     for (size_t u = 0u; u < srcs.size(); ++u) if (!srcs[u].owner) return false;
 
     ExecNode sup_agg;
-    if (!ast_analysis::BuildSynthesizedBaseScanSuperset(tpl, srcs, max_card, has_card, sup_agg) &&
-        !ast_analysis::BuildSynthesizedChildSharedSuperset(tpl, srcs, max_card, has_card, sup_agg)) return false;
+    if (!ast_analysis::BuildSynthesizedBaseScanSuperset(tpl, srcs, 0ULL, false, sup_agg) &&
+        !ast_analysis::BuildSynthesizedChildSharedSuperset(tpl, srcs, 0ULL, false, sup_agg)) return false;
     return cte_delim_detail::PublishDagTableViaRegistry(state, binding.group_key, cache, ExecuteAggregateProducerIsolated(state, sup_agg), out_table, &binding, &node);
 }
 
-bool TryExecuteRollupAggFromCachedProducer(ExecRuntimeState &state, const ExecNode &node,
-                                           const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table) {
-    return TryExecuteRollupAggFromCachedProducerDepth(state, node, binding, cache, out_table, 0);
+bool ExecuteRollupAggFromCachedProducer(ExecRuntimeState &state, const ExecNode &node,
+                                        const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table) {
+    return ExecuteRollupAggFromCachedProducerDepth(state, node, binding, cache, out_table, 0);
 }
 
 } // namespace tenzza

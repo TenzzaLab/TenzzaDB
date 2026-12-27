@@ -22,25 +22,18 @@ struct GroupedAggExecOptions;
 }
 
 // Returns configured morsel row target from `SET tenzza_morsel_rows` or `TENZZA_MORSEL_ROWS`
-// environment variable (0 = automatic / adaptive VRAM-resident fast path).
+// (0 = automatic / adaptive VRAM-resident fast path).
 uint64_t GetConfiguredMorselRows(ClientContext &context);
 
-// Streams a linear unary pipeline (`[PROJECTION | FILTER]* -> SEQ_SCAN`) in bounded morsels
-// over a multi-stream StreamRing with per-morsel cancellation checkpoints.
-// Immediately returns false (zero overhead) when `state.use_morsel_pipeline == false`.
-bool TryExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state,
-                                            const ExecNode &root_node,
-                                            DeviceTable &out_table);
+// Streams a linear unary pipeline (`[PROJECTION | FILTER]* -> SEQ_SCAN`) in bounded morsels.
+bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node,
+                                         DeviceTable &out_table);
 
 // Streams an `AGGREGATE -> [PROJECTION | FILTER]* -> SEQ_SCAN` pipeline in bounded morsels
-// using partial GPU aggregation per morsel + rolling GPU merge aggregation for constant
-// scratch VRAM (supporting 1B-row simulated & tight-VRAM workloads with bit-exact results).
-// Immediately returns false (zero overhead) when `state.use_morsel_pipeline == false`.
-bool TryExecuteMorselAggregatePipeline(
-    ExecRuntimeState &state,
-    const ExecNode &agg_node,
-    DeviceTable &out_table,
-    const ops_detail::GroupedAggExecOptions *override_opts = nullptr);
+// with partial GPU aggregation per morsel + rolling GPU merge aggregation.
+bool ExecuteMorselAggregatePipeline(ExecRuntimeState &state, const ExecNode &agg_node,
+                                    DeviceTable &out_table,
+                                    const ops_detail::GroupedAggExecOptions *override_opts = nullptr);
 
 } // namespace tenzza
 } // namespace duckdb

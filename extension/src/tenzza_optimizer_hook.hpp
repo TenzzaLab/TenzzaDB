@@ -18,6 +18,7 @@
 namespace duckdb {
 namespace tenzza {
 
+struct ExecNode;
 struct FragmentPlan;
 
 struct TenzzaHookSnapshot {
@@ -166,6 +167,7 @@ public:
                                       RebindQueryInfo current_rebind) override;
 
     void CapturePlan(const LogicalOperator &plan);
+    void UpdateLastPlanJsonExecAttribution(const ExecNode &exec_root);
     void RecordCpuFallbackExecution();
     void RecordNativeError(string error);
     void ClearLastError();
@@ -258,6 +260,7 @@ private:
     bool hook_opted_in = false;
     uint64_t last_plan_fingerprint = 0;
     bool plan_json_fingerprint_valid = false;
+    string last_logical_plan_json;
     TenzzaSupportDecision pending_plan_decision;
     bool pending_reject_duckdb_fallback = false;
     TenzzaSemanticFilterCapture pending_semantic_filters;

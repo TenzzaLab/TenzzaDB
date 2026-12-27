@@ -6,6 +6,7 @@
 #pragma once
 
 #include "common/config_flags.hpp"
+#include "plan/expr_exec_plan.hpp"
 #include "storage/compressed_storage_source.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_primitives_api.h"
@@ -200,6 +201,227 @@ enum class GpuFusionBoundaryKind : uint8_t {
 struct ExecNode;
 
 // ============================================================================
+// Law 3 & Law 4: AOT Gate Classification, Data-Feature Trust, 6-Layer Component
+// Attribution, & Concrete Per-Operator Physical Dispatch Enums
+// ============================================================================
+
+enum class AotGateClass : uint8_t {
+    None = 0,
+    ShapeOrEncodingOnly = 1,
+    DataFeatureDependent = 2,
+};
+
+enum class DataFeatureTrust : uint8_t {
+    UnverifiedEstimate = 0,
+    HardDomainBound = 1,
+    StorageMetadataExact = 2,
+    BuildSideMeasured = 3,
+};
+
+enum class OwnerComponent : uint8_t {
+    PlanAdmit = 0,
+    OptimizerRoute = 1,
+    PlannerLower = 2,
+    AqeRuntime = 3,
+    ExecutorExec = 4,
+    EngineKernel = 5,
+};
+
+enum class ScanDispatchKind : uint8_t {
+    StandardScan = 0,
+    FusedStoreScanFilterProj = 1,
+    EarlyStopLimit = 2,
+    DistinctLimitStream = 3,
+    TopNStoreScan = 4,
+    DirectResidentScan = 5,
+};
+
+enum class AggDispatchKind : uint8_t {
+    StandardAgg = 0,
+    StarJoinAgg = 1,
+    CaseEnumAgg = 2,
+    FdStrippedAgg = 3,
+    TzdbMetadataCountStar = 4,
+    StoreFilteredCountStar = 5,
+    CompositeCountDistinct = 6,
+    ExtendedOrGroupingSets = 7,
+    FusedExprAgg = 8,
+    MorselAgg = 9,
+    LocalDictPreAgg = 10,
+    DictLiftedAgg = 11,
+    SubtreeMultiAgg = 12,
+    TopNAgg = 13,
+};
+
+enum class JoinDispatchKind : uint8_t {
+    StandardHashJoin = 0,
+    RowIdPointLookup = 1,
+    DisjunctiveEqui = 2,
+    SemiAntiExtremal = 3,
+    ZeroMatStar = 4,
+    SipHash = 5,
+    PartitionedHash = 6,
+    ResidualRewrite = 7,
+    RangeSortMerge = 8,
+    AsofJoin = 9,
+    DelimJoin = 10,
+};
+
+enum class WindowDispatchKind : uint8_t {
+    StandardWindow = 0,
+    HashFastWindow = 1,
+    QualifyTopK = 2,
+    PartitionedWindow = 3,
+    FramedDistinctWindow = 4,
+};
+
+enum class SortTopNDispatchKind : uint8_t {
+    StandardSort = 0,
+    RadixTopK = 1,
+    FusedExprSortTopN = 2,
+    StreamingChunkedTopK = 3,
+};
+
+enum class DistinctDispatchKind : uint8_t {
+    StandardDistinct = 0,
+    OrderedDistinctOn = 1,
+    ArgMaxDistinctOn = 2,
+    DistinctLimitStream = 3,
+};
+
+enum class SetOpDispatchKind : uint8_t {
+    StandardSetOp = 0,
+    ZeroUnpackVNativeSetOp = 1,
+    PartitionedSetOp = 2,
+    UnionAllIndexedPreserve = 3,
+};
+
+inline const char *OwnerTag(OwnerComponent c) {
+    switch (c) {
+    case OwnerComponent::PlanAdmit: return "[OWNER:PLAN_ADMIT]";
+    case OwnerComponent::OptimizerRoute: return "[OWNER:OPTIMIZER_ROUTE]";
+    case OwnerComponent::PlannerLower: return "[OWNER:PLANNER_LOWER]";
+    case OwnerComponent::AqeRuntime: return "[OWNER:AQE_RUNTIME]";
+    case OwnerComponent::ExecutorExec: return "[OWNER:EXECUTOR_EXEC]";
+    case OwnerComponent::EngineKernel: return "[OWNER:ENGINE_KERNEL]";
+    }
+    return "[OWNER:OPTIMIZER_ROUTE]";
+}
+
+inline const char *ToString(AotGateClass g) {
+    switch (g) {
+    case AotGateClass::None: return "None";
+    case AotGateClass::ShapeOrEncodingOnly: return "ShapeOrEncodingOnly";
+    case AotGateClass::DataFeatureDependent: return "DataFeatureDependent";
+    }
+    return "None";
+}
+
+inline const char *ToString(DataFeatureTrust t) {
+    switch (t) {
+    case DataFeatureTrust::UnverifiedEstimate: return "UnverifiedEstimate";
+    case DataFeatureTrust::HardDomainBound: return "HardDomainBound";
+    case DataFeatureTrust::StorageMetadataExact: return "StorageMetadataExact";
+    case DataFeatureTrust::BuildSideMeasured: return "BuildSideMeasured";
+    }
+    return "UnverifiedEstimate";
+}
+
+inline const char *ToString(OwnerComponent c) {
+    return OwnerTag(c);
+}
+
+inline const char *ToString(ScanDispatchKind d) {
+    switch (d) {
+    case ScanDispatchKind::StandardScan: return "StandardScan";
+    case ScanDispatchKind::FusedStoreScanFilterProj: return "FusedStoreScanFilterProj";
+    case ScanDispatchKind::EarlyStopLimit: return "EarlyStopLimit";
+    case ScanDispatchKind::DistinctLimitStream: return "DistinctLimitStream";
+    case ScanDispatchKind::TopNStoreScan: return "TopNStoreScan";
+    case ScanDispatchKind::DirectResidentScan: return "DirectResidentScan";
+    }
+    return "StandardScan";
+}
+
+inline const char *ToString(AggDispatchKind d) {
+    switch (d) {
+    case AggDispatchKind::StandardAgg: return "StandardAgg";
+    case AggDispatchKind::StarJoinAgg: return "StarJoinAgg";
+    case AggDispatchKind::CaseEnumAgg: return "CaseEnumAgg";
+    case AggDispatchKind::FdStrippedAgg: return "FdStrippedAgg";
+    case AggDispatchKind::TzdbMetadataCountStar: return "TzdbMetadataCountStar";
+    case AggDispatchKind::StoreFilteredCountStar: return "StoreFilteredCountStar";
+    case AggDispatchKind::CompositeCountDistinct: return "CompositeCountDistinct";
+    case AggDispatchKind::ExtendedOrGroupingSets: return "ExtendedOrGroupingSets";
+    case AggDispatchKind::FusedExprAgg: return "FusedExprAgg";
+    case AggDispatchKind::MorselAgg: return "MorselAgg";
+    case AggDispatchKind::LocalDictPreAgg: return "LocalDictPreAgg";
+    case AggDispatchKind::DictLiftedAgg: return "DictLiftedAgg";
+    case AggDispatchKind::SubtreeMultiAgg: return "SubtreeMultiAgg";
+    case AggDispatchKind::TopNAgg: return "TopNAgg";
+    }
+    return "StandardAgg";
+}
+
+inline const char *ToString(JoinDispatchKind d) {
+    switch (d) {
+    case JoinDispatchKind::StandardHashJoin: return "StandardHashJoin";
+    case JoinDispatchKind::RowIdPointLookup: return "RowIdPointLookup";
+    case JoinDispatchKind::DisjunctiveEqui: return "DisjunctiveEqui";
+    case JoinDispatchKind::SemiAntiExtremal: return "SemiAntiExtremal";
+    case JoinDispatchKind::ZeroMatStar: return "ZeroMatStar";
+    case JoinDispatchKind::SipHash: return "SipHash";
+    case JoinDispatchKind::PartitionedHash: return "PartitionedHash";
+    case JoinDispatchKind::ResidualRewrite: return "ResidualRewrite";
+    case JoinDispatchKind::RangeSortMerge: return "RangeSortMerge";
+    case JoinDispatchKind::AsofJoin: return "AsofJoin";
+    case JoinDispatchKind::DelimJoin: return "DelimJoin";
+    }
+    return "StandardHashJoin";
+}
+
+inline const char *ToString(WindowDispatchKind d) {
+    switch (d) {
+    case WindowDispatchKind::StandardWindow: return "StandardWindow";
+    case WindowDispatchKind::HashFastWindow: return "HashFastWindow";
+    case WindowDispatchKind::QualifyTopK: return "QualifyTopK";
+    case WindowDispatchKind::PartitionedWindow: return "PartitionedWindow";
+    case WindowDispatchKind::FramedDistinctWindow: return "FramedDistinctWindow";
+    }
+    return "StandardWindow";
+}
+
+inline const char *ToString(SortTopNDispatchKind d) {
+    switch (d) {
+    case SortTopNDispatchKind::StandardSort: return "StandardSort";
+    case SortTopNDispatchKind::RadixTopK: return "RadixTopK";
+    case SortTopNDispatchKind::FusedExprSortTopN: return "FusedExprSortTopN";
+    case SortTopNDispatchKind::StreamingChunkedTopK: return "StreamingChunkedTopK";
+    }
+    return "StandardSort";
+}
+
+inline const char *ToString(DistinctDispatchKind d) {
+    switch (d) {
+    case DistinctDispatchKind::StandardDistinct: return "StandardDistinct";
+    case DistinctDispatchKind::OrderedDistinctOn: return "OrderedDistinctOn";
+    case DistinctDispatchKind::ArgMaxDistinctOn: return "ArgMaxDistinctOn";
+    case DistinctDispatchKind::DistinctLimitStream: return "DistinctLimitStream";
+    }
+    return "StandardDistinct";
+}
+
+inline const char *ToString(SetOpDispatchKind d) {
+    switch (d) {
+    case SetOpDispatchKind::StandardSetOp: return "StandardSetOp";
+    case SetOpDispatchKind::ZeroUnpackVNativeSetOp: return "ZeroUnpackVNativeSetOp";
+    case SetOpDispatchKind::PartitionedSetOp: return "PartitionedSetOp";
+    case SetOpDispatchKind::UnionAllIndexedPreserve: return "UnionAllIndexedPreserve";
+    }
+    return "StandardSetOp";
+}
+
+// ============================================================================
 // Cost-Model Column/Node Statistics & Executor-Decoupled Runtime Stats Sink
 // ============================================================================
 
@@ -214,12 +436,17 @@ struct ColumnStatSummary {
     bool has_max_str_len;
     bool is_dict_encoded_hint;
     bool is_all_ascii_hint;
+    bool has_exact_storage_dict_bound;
+    bool is_rle_encoded_verified;
+    DataFeatureTrust ndv_trust;
     int64_t min_i64;
     int64_t max_i64;
     double min_f64;
     double max_f64;
     double null_ratio;
     uint64_t distinct_count;
+    uint64_t exact_storage_dict_size;
+    uint64_t exact_ndv_upper_bound;
     uint32_t avg_str_len;
     uint32_t max_str_len;
     uint64_t compressed_bytes;
@@ -235,12 +462,17 @@ struct ColumnStatSummary {
           has_max_str_len(false),
           is_dict_encoded_hint(false),
           is_all_ascii_hint(false),
+          has_exact_storage_dict_bound(false),
+          is_rle_encoded_verified(false),
+          ndv_trust(DataFeatureTrust::UnverifiedEstimate),
           min_i64(0),
           max_i64(0),
           min_f64(0.0),
           max_f64(0.0),
           null_ratio(0.05),
           distinct_count(0ULL),
+          exact_storage_dict_size(0ULL),
+          exact_ndv_upper_bound(0ULL),
           avg_str_len(16u),
           max_str_len(64u),
           compressed_bytes(0ULL) {}
@@ -249,6 +481,8 @@ struct ColumnStatSummary {
 struct EstimatedNodeStats {
     bool populated;
     bool from_runtime_aqe;
+    DataFeatureTrust row_count_trust;
+    uint64_t exact_row_upper_bound;
     uint64_t est_rows;
     uint64_t est_ndv;
     uint32_t est_row_bytes;
@@ -261,6 +495,8 @@ struct EstimatedNodeStats {
     EstimatedNodeStats()
         : populated(false),
           from_runtime_aqe(false),
+          row_count_trust(DataFeatureTrust::UnverifiedEstimate),
+          exact_row_upper_bound(0ULL),
           est_rows(0ULL),
           est_ndv(0ULL),
           est_row_bytes(0u),
@@ -356,6 +592,28 @@ enum class AotTemplateId : uint8_t {
     RleEvalLift = 10,
     DictDomainLift = 11,
 };
+
+// All 11 expression/encoding AOT templates depend solely on AST shape or verified
+// physical encoding (Class A: ShapeOrEncodingOnly); None maps to AotGateClass::None.
+inline AotGateClass ClassifyAotTemplateGateClass(AotTemplateId id) {
+    switch (id) {
+    case AotTemplateId::None:
+        return AotGateClass::None;
+    case AotTemplateId::TinyAlu:
+    case AotTemplateId::SortTinyAluTopN:
+    case AotTemplateId::AggTinyAlu:
+    case AotTemplateId::StringDictLift:
+    case AotTemplateId::CondAffineSum:
+    case AotTemplateId::ExtractYear:
+    case AotTemplateId::DateTruncMin:
+    case AotTemplateId::DecimalDiscountRevenue:
+    case AotTemplateId::LinearSumLift:
+    case AotTemplateId::RleEvalLift:
+    case AotTemplateId::DictDomainLift:
+        return AotGateClass::ShapeOrEncodingOnly;
+    }
+    return AotGateClass::None;
+}
 
 enum class ScanStrategy : uint8_t {
     DuckDbChunkUpload = 0,
@@ -460,6 +718,17 @@ struct PhysicalNodePlan {
     ExprExecTier expr_tier;
     ExprExecTier fallback_expr_tier;
     AotTemplateId aot_template;
+    AotGateClass aot_gate_class;
+    DataFeatureTrust data_feature_trust;
+    OwnerComponent owner_component;
+    ScanDispatchKind scan_dispatch;
+    AggDispatchKind agg_dispatch;
+    JoinDispatchKind join_dispatch;
+    WindowDispatchKind window_dispatch;
+    SortTopNDispatchKind sort_dispatch;
+    DistinctDispatchKind distinct_dispatch;
+    SetOpDispatchKind setop_dispatch;
+    std::shared_ptr<PhysicalExprPlan> expr_plan;
     ScanStrategy scan_strategy;
     AggStrategy agg_strategy;
     JoinStrategy join_strategy;
@@ -502,6 +771,16 @@ struct PhysicalNodePlan {
           expr_tier(ExprExecTier::E3BytecodeVM),
           fallback_expr_tier(ExprExecTier::E3BytecodeVM),
           aot_template(AotTemplateId::None),
+          aot_gate_class(AotGateClass::None),
+          data_feature_trust(DataFeatureTrust::UnverifiedEstimate),
+          owner_component(OwnerComponent::OptimizerRoute),
+          scan_dispatch(ScanDispatchKind::StandardScan),
+          agg_dispatch(AggDispatchKind::StandardAgg),
+          join_dispatch(JoinDispatchKind::StandardHashJoin),
+          window_dispatch(WindowDispatchKind::StandardWindow),
+          sort_dispatch(SortTopNDispatchKind::StandardSort),
+          distinct_dispatch(DistinctDispatchKind::StandardDistinct),
+          setop_dispatch(SetOpDispatchKind::StandardSetOp),
           scan_strategy(ScanStrategy::DuckDbChunkUpload),
           agg_strategy(AggStrategy::HashGroupedGlobal),
           join_strategy(JoinStrategy::HashJoinMaterialized),
@@ -674,6 +953,16 @@ struct ExecNode {
           opt_is_pipeline_breaker(false),
           opt_dict_output_mask(0ULL) {}
 };
+
+inline void CopyDuckDbLogicalOpCardinality(ExecNode &node, const LogicalOperator &op) {
+    node.has_estimated_cardinality = op.has_estimated_cardinality;
+    node.estimated_cardinality = static_cast<uint64_t>(op.estimated_cardinality);
+}
+
+inline void InitDuckDbLogicalOpCardinality(LogicalOperator &op, idx_t rows) {
+    op.has_estimated_cardinality = true;
+    op.estimated_cardinality = rows;
+}
 
 struct ExecutionStats {
     std::string primary_variant;
@@ -858,6 +1147,226 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
 DagCtePlanSummary AnalyzeExecTreeForDagCte(const ExecNode &root);
 
 uint64_t ComputePlanScopedExprCseKey(const Expression &expr);
+
+// ============================================================================
+// Pure-IR Dispatch & Attribution JSON Helpers (0 executor/ LOC cost)
+// ============================================================================
+
+inline const char *ActiveDispatchName(ExecNodeKind kind, const PhysicalNodePlan &plan) {
+    switch (kind) {
+    case ExecNodeKind::SEQ_SCAN:
+    case ExecNodeKind::DIRECT_STORAGE_SCAN:
+    case ExecNodeKind::CHUNK_GET:
+    case ExecNodeKind::DUMMY_SCAN:
+    case ExecNodeKind::EMPTY_RESULT:
+    case ExecNodeKind::EXPRESSION_GET:
+    case ExecNodeKind::LIMIT:
+        return ToString(plan.scan_dispatch);
+    case ExecNodeKind::AGGREGATE:
+        return ToString(plan.agg_dispatch);
+    case ExecNodeKind::COMPARISON_JOIN:
+    case ExecNodeKind::ANY_JOIN:
+    case ExecNodeKind::CROSS_PRODUCT:
+    case ExecNodeKind::DELIM_JOIN:
+    case ExecNodeKind::ASOF_JOIN:
+        return ToString(plan.join_dispatch);
+    case ExecNodeKind::WINDOW:
+        return ToString(plan.window_dispatch);
+    case ExecNodeKind::ORDER_BY:
+    case ExecNodeKind::TOP_N:
+        return ToString(plan.sort_dispatch);
+    case ExecNodeKind::DISTINCT:
+        return ToString(plan.distinct_dispatch);
+    case ExecNodeKind::SET_OP:
+        return ToString(plan.setop_dispatch);
+    default:
+        return "Standard";
+    }
+}
+
+inline const char *ActiveDispatchFieldKey(ExecNodeKind kind) {
+    switch (kind) {
+    case ExecNodeKind::SEQ_SCAN:
+    case ExecNodeKind::DIRECT_STORAGE_SCAN:
+    case ExecNodeKind::CHUNK_GET:
+    case ExecNodeKind::DUMMY_SCAN:
+    case ExecNodeKind::EMPTY_RESULT:
+    case ExecNodeKind::EXPRESSION_GET:
+    case ExecNodeKind::LIMIT:
+        return "scan_dispatch";
+    case ExecNodeKind::AGGREGATE:
+        return "agg_dispatch";
+    case ExecNodeKind::COMPARISON_JOIN:
+    case ExecNodeKind::ANY_JOIN:
+    case ExecNodeKind::CROSS_PRODUCT:
+    case ExecNodeKind::DELIM_JOIN:
+    case ExecNodeKind::ASOF_JOIN:
+        return "join_dispatch";
+    case ExecNodeKind::WINDOW:
+        return "window_dispatch";
+    case ExecNodeKind::ORDER_BY:
+    case ExecNodeKind::TOP_N:
+        return "sort_dispatch";
+    case ExecNodeKind::DISTINCT:
+        return "distinct_dispatch";
+    case ExecNodeKind::SET_OP:
+        return "setop_dispatch";
+    default:
+        return "dispatch";
+    }
+}
+
+inline int PrimaryExecNodeScore(const ExecNode &n) {
+    const PhysicalNodePlan &p = n.phys_plan;
+    const bool hc = p.unified_cost_selected_ms > 0.0 || p.unified_cost_alt_ms > 0.0 ||
+                    !p.unified_cost_alt_strategy.empty();
+    const bool br =
+        (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN ||
+         n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::CROSS_PRODUCT ||
+         n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ASOF_JOIN ||
+         n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY ||
+         n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT ||
+         n.kind == ExecNodeKind::SET_OP);
+    return (hc ? 100 : 0) + (br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) +
+           (static_cast<int>(p.aot_gate_class) * 4) +
+           (!p.distribution_policy.empty() ? 5 : 0) +
+           (!p.shape_encoding_policy.empty() ? 3 : 0);
+}
+
+inline void SelectPrimaryExecNodeInTreeImpl(const ExecNode &n, int depth,
+                                            const ExecNode *&best, int &best_score) {
+    if (depth > 64) {
+        return;
+    }
+    if (n.phys_plan.cost_selected) {
+        const int sc = PrimaryExecNodeScore(n);
+        if (sc > best_score) {
+            best_score = sc;
+            best = &n;
+        }
+    }
+    for (size_t i = 0u; i < n.children.size(); ++i) {
+        if (n.children[i]) {
+            SelectPrimaryExecNodeInTreeImpl(*n.children[i], depth + 1, best, best_score);
+        }
+    }
+}
+
+inline const ExecNode *SelectPrimaryExecNodeInTree(const ExecNode &root) {
+    const ExecNode *best = nullptr;
+    int best_score = -1;
+    SelectPrimaryExecNodeInTreeImpl(root, 0, best, best_score);
+    return (best != nullptr) ? best : &root;
+}
+
+struct PlanAttributionMeta {
+    AotGateClass aot_gate_class;
+    DataFeatureTrust data_feature_trust;
+    OwnerComponent owner_component;
+    const char *dispatch_name;
+    const char *dispatch_field_key;
+    int primary_score;
+    bool populated;
+
+    PlanAttributionMeta()
+        : aot_gate_class(AotGateClass::None),
+          data_feature_trust(DataFeatureTrust::UnverifiedEstimate),
+          owner_component(OwnerComponent::OptimizerRoute),
+          dispatch_name("Standard"),
+          dispatch_field_key("dispatch"),
+          primary_score(-2),
+          populated(false) {}
+};
+
+inline void MergePlanAttributionFromNode(PlanAttributionMeta &dst, const ExecNode &node) {
+    const PhysicalNodePlan &p = node.phys_plan;
+    const int sc = p.cost_selected ? PrimaryExecNodeScore(node) : -1;
+    if (!dst.populated || sc > dst.primary_score) {
+        dst.aot_gate_class = p.aot_gate_class;
+        dst.data_feature_trust = p.data_feature_trust;
+        dst.owner_component = p.owner_component;
+        dst.dispatch_name = ActiveDispatchName(node.kind, p);
+        dst.dispatch_field_key = ActiveDispatchFieldKey(node.kind);
+        dst.primary_score = sc;
+        dst.populated = true;
+    }
+}
+
+inline void AppendJsonEscapedInline(std::string &out, const char *s) {
+    if (s == nullptr) {
+        return;
+    }
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p != '\0'; ++p) {
+        const unsigned char c = *p;
+        if (c == '"') {
+            out.append("\\\"");
+        } else if (c == '\\') {
+            out.append("\\\\");
+        } else if (c == '\n') {
+            out.append("\\n");
+        } else if (c == '\r') {
+            out.append("\\r");
+        } else if (c == '\t') {
+            out.append("\\t");
+        } else if (c < 0x20u) {
+            static const char kHex[] = "0123456789abcdef";
+            out.append("\\u00");
+            out.push_back(kHex[(c >> 4u) & 0x0Fu]);
+            out.push_back(kHex[c & 0x0Fu]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+}
+
+// Idempotently appends additive Law 3 & Law 4 attribution fields into a top-level profile
+// JSON object without altering any existing AC-M2.3 / white-box keys.
+inline std::string AugmentProfileJsonWithAttribution(std::string json,
+                                                     const PlanAttributionMeta &meta) {
+    const size_t close_pos = json.rfind('}');
+    if (close_pos == std::string::npos ||
+        json.find("\"aot_gate_class\"") != std::string::npos) {
+        return json;
+    }
+    size_t prev = close_pos;
+    while (prev > 0u && (json[prev - 1u] == ' ' || json[prev - 1u] == '\t' ||
+                         json[prev - 1u] == '\n' || json[prev - 1u] == '\r')) {
+        --prev;
+    }
+    const bool is_empty_obj = (prev > 0u && json[prev - 1u] == '{');
+    std::string extra;
+    extra.reserve(200u);
+    if (!is_empty_obj) {
+        extra.push_back(',');
+    }
+    const char *dname = meta.dispatch_name != nullptr ? meta.dispatch_name : "Standard";
+    extra.append("\"aot_gate_class\":\"");
+    extra.append(ToString(meta.aot_gate_class));
+    extra.append("\",\"data_feature_trust\":\"");
+    extra.append(ToString(meta.data_feature_trust));
+    extra.append("\",\"owner_component\":\"");
+    extra.append(OwnerTag(meta.owner_component));
+    extra.append("\",\"dispatch\":\"");
+    AppendJsonEscapedInline(extra, dname);
+    extra.push_back('"');
+    if (meta.dispatch_field_key != nullptr &&
+        std::strcmp(meta.dispatch_field_key, "dispatch") != 0) {
+        extra.append(",\"");
+        AppendJsonEscapedInline(extra, meta.dispatch_field_key);
+        extra.append("\":\"");
+        AppendJsonEscapedInline(extra, dname);
+        extra.push_back('"');
+    }
+    if (json.find("\"aqe_triggers\"") == std::string::npos) {
+        extra.append(",\"aqe_triggers\":[]");
+    }
+    json.insert(close_pos, extra);
+    return json;
+}
+
+// Serializes an ExecNode + PhysicalNodePlan tree with concrete <op>_dispatch,
+// aot_gate_class, data_feature_trust, and [OWNER:*] attribution fields.
+std::string SerializeExecNodePlanJson(const ExecNode &root);
 
 } // namespace tenzza
 } // namespace duckdb
