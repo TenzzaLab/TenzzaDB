@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Math, Interval, Strptime, Printf/Format, Temporal-Ext,
@@ -8,7 +9,7 @@
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
 #include "common/semantics/datetime_calendar.hpp"
-#include "common/semantics/interval_micros.hpp"
+#include "common/semantics/interval_add.hpp"
 #include "common/semantics/interval_scale.hpp"
 #include "common/try_evaluation.hpp"
 #include "common/text_and_format/temporal_parsing.hpp"
@@ -968,7 +969,7 @@ int32_t evalPrintfFmt(const TenzzaColumnView *inputs, uint32_t opIn, const char 
 int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *hParams,
                         uint32_t subop, const uint64_t *fb, uint64_t fr, TenzzaColumnView *dstOut) {
     const bool tryRows = (dstOut->_reserved_m2 & try_evaluation::kTemporalNullOnError) != 0u;
-    if (opIn == 0u || opIn > 6u || subop < 1u || subop > kTempOpScaleInterval)
+    if (opIn == 0u || opIn > 6u || subop < 1u || subop > kTempOpCalendarAdd)
         return TENZZA_STRING_ERR_INVALID_ARG;
     if (subop == kTempOpScaleInterval &&
         (opIn != 2u || !IsIntervalScaleSignature(inputs[0].dtype, inputs[1].dtype)))
@@ -979,6 +980,9 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
         else { p0 = uint8_t(hParams[0]); p1 = uint8_t(hParams[1]); p2 = uint8_t(hParams[2]); }
     }
     int32_t outDt = TENZZA_DTYPE_I64;
+    if (subop == kTempOpCalendarAdd &&
+        (opIn != 2u || !IsCalendarAddSignature(inputs[0].dtype, inputs[1].dtype, p0, p2 != 0)))
+        return TENZZA_STRING_ERR_INVALID_ARG;
     if (subop == 1u || subop == 5u || subop == kTempOpScaleInterval) outDt = TENZZA_DTYPE_I128;
     else if (subop == 6u && p2 != 0) outDt = TENZZA_DTYPE_I32;
     else if ((subop == 7u && p0 == 6) || (subop == 8u && p0 == 18)) outDt = TENZZA_DTYPE_F64;
@@ -1053,27 +1057,29 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
                 return TENZZA_STRING_ERR_INVALID_ARG;
             }
             fo.setValid(r); fo.as<int64_t>()[r] = utcUs;
-        } else if (subop == 5u) {
-            if (!ok[0]) { fo.anyNull = true; continue; }
-            int32_t months = 0, days = 0; int64_t micros = 0ll; bool bad = false;
-            if (ins[0].view.dtype == TENZZA_DTYPE_F64) {
-                const double dv = ins[0].at<double>(s[0]);
-                bad = !sem::TryIntervalMicros(dv, p0, micros);
-            } else {
-                const int64_t n = ins[0].readI64(s[0]);
-                if (p0 >= 1 && p0 <= 5) {
-                    static constexpr int64_t kScale[5] = {12ll, 1ll, 3ll, 7ll, 1ll};
-                    const __int128 v = static_cast<__int128>(n) * kScale[p0 - 1];
-                    if (v > INT32_MAX || v < INT32_MIN) bad = true;
-                    else if (p0 <= 3) months = int32_t(v); else days = int32_t(v);
-                } else {
-                    static constexpr int64_t kMu[5] = {kMicrosPerHour, kMicrosPerMin, kMicrosPerSec, 1000ll, 1ll};
-                    const int64_t mult = (p0 >= 6 && p0 <= 10) ? kMu[p0 - 6] : 1ll;
-                    if (!checkedMulI64(n, mult, micros)) bad = true;
-                }
+        } else if (subop == 5u || subop == kTempOpCalendarAdd) {
+            const bool add = subop == kTempOpCalendarAdd;
+            const unsigned arg = add ? 1u : 0u;
+            if (!ok[arg]) { fo.anyNull = true; continue; }
+            IntervalFields iv{};
+            TemporalStatus status = TemporalStatus::Ok;
+            if (add && p0 == 0)
+                iv = CalendarIntervalFields(ins[arg].at<TenzzaI128>(s[arg]));
+            else if (ins[arg].view.dtype == TENZZA_DTYPE_F64)
+                status = MakeIntervalUnit(p0, ins[arg].at<double>(s[arg]), iv);
+            else
+                status = MakeIntervalUnit(p0, ins[arg].readI64(s[arg]), iv);
+            int64_t result = 0ll;
+            if (add && ok[0] && status == TemporalStatus::Ok)
+                status = AddCalendarInterval(ins[0].readI64(s[0]), p2 != 0, iv, p1 != 0, result);
+            if (status != TemporalStatus::Ok && !tryRows) {
+                dstOut->has_nulls = static_cast<uint8_t>(status);
+                return TENZZA_STRING_ERR_INVALID_ARG;
             }
-            if (bad) { dstOut->has_nulls = 2u; return TENZZA_STRING_ERR_INVALID_ARG; }
-            fo.setValid(r); fo.as<TenzzaI128>()[r] = packInterval(months, days, micros);
+            if (!ok[0] || status != TemporalStatus::Ok) { fo.anyNull = true; continue; }
+            fo.setValid(r);
+            if (add) fo.as<int64_t>()[r] = result;
+            else fo.as<TenzzaI128>()[r] = packInterval(iv.months, iv.days, iv.micros);
         } else if (subop == 6u) {
             if (opIn < 2u || !ok[0] || !ok[1]) { fo.anyNull = true; continue; }
             const bool isSubF = (p0 & 1) != 0, onlyMd = (p0 & 2) != 0, onlyUs = (p0 & 4) != 0;

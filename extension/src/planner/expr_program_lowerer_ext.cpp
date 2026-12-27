@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
 // Extended DuckDB 1.3.0 C++11 expression lowering (temporal/interval, math,
 // scale-aware DECIMAL ROUND/TRUNC, checked TRY_CAST, SQL boolean tests,
 // delimited-capture parser, LIKE parser, and DuckDB status-to-exception mapping).
@@ -592,6 +593,21 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
             if (iv_null) {
                 handled = true;
                 return EmitNullConst(fn.return_type, out_reg);
+            }
+            // Months and a later displacement can cancel outside the
+            // TIMESTAMP domain. Keep the combined calculation in DATE
+            // space unless the separate shifts are monotone. Subtraction
+            // also inverts each component at its original integer width.
+            const bool positive = iv.months > 0 || iv.days > 0 || iv.micros > 0;
+            const bool negative = iv.months < 0 || iv.days < 0 || iv.micros < 0;
+            const bool invert_min = lname == "-" &&
+                (iv.months == std::numeric_limits<int32_t>::min() ||
+                 iv.days == std::numeric_limits<int32_t>::min() ||
+                 iv.micros == std::numeric_limits<int64_t>::min());
+            if (ret_id == LogicalTypeId::TIMESTAMP && ((positive && negative) || invert_min)) {
+                handled = true;
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "timestamp interval arithmetic requires calendar evaluation");
             }
             int64_t total_micros = 0LL;
             if (!TryIntervalFixedMicros(iv.days, iv.micros, total_micros)) {

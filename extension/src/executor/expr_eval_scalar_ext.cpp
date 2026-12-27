@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic table-driven GPU scalar, string, temporal, format, cast, and
@@ -136,30 +137,15 @@ uint8_t ResolveTemporalUnitCode(const std::string &u_raw, TemporalUnitDomain dom
     return 0u;
 }
 
-uint8_t MapToIntervalUnit(const std::string &fn_name, int64_t *year_scale_out = nullptr) {
-    if (year_scale_out) *year_scale_out = 1LL;
+uint8_t MapToIntervalUnit(const std::string &fn_name) {
     const std::string s = CanonicalizeDuckDbFuncName(fn_name);
-    if (s == "to_decades") { if (year_scale_out) *year_scale_out = 10LL; return 1u; }
-    if (s == "to_centuries") { if (year_scale_out) *year_scale_out = 100LL; return 1u; }
-    if (s == "to_millennia") { if (year_scale_out) *year_scale_out = 1000LL; return 1u; }
-    static const char *const kNames[] = {"to_years","to_months","to_quarters","to_weeks","to_days","to_hours","to_minutes","to_seconds","to_milliseconds","to_microseconds"};
-    for (uint8_t i = 0u; i < 10u; ++i) if (s == kNames[i]) return static_cast<uint8_t>(i + 1u);
+    static const char *const names[] = {
+        "to_years", "to_months", "to_quarters", "to_weeks", "to_days", "to_hours", "to_minutes",
+        "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia"
+    };
+    for (uint8_t i = 0u; i < sizeof(names) / sizeof(names[0]); ++i)
+        if (s == names[i]) return static_cast<uint8_t>(i + 1u);
     return 0u;
-}
-
-DeviceColumn EvalIntervalScaleOnGpu(ExecRuntimeState &state, const DeviceTable &input, DeviceColumn nc, int64_t scale) {
-    if (scale <= 1LL) return nc;
-    if (input.has_filter_bitmask && !input.filter_bitmask.Empty() && nc.row_count > 0ULL && nc.row_count == input.row_count) {
-        if (nc.IsStoreRef() || nc.IsTransientDict()) EnsureFlatOnGpu(nc, state.device_id);
-        nc.valid_bits = (nc.has_nulls && !nc.valid_bits.Empty())
-                            ? IntersectBitmasksOnGpu(nc.valid_bits, input.filter_bitmask, nc.row_count, state.device_id)
-                            : input.filter_bitmask.Share();
-        nc.has_nulls = true;
-    }
-    if (nc.dtype == TENZZA_DTYPE_F64)
-        return EvalBinaryVmOp(state, TENZZA_EOP_MULTIPLY, nc, MakeConstantColumnOnGpu(Value::DOUBLE(static_cast<double>(scale)), LogicalType::DOUBLE, nc.row_count, state.device_id), LogicalType::DOUBLE, TENZZA_DTYPE_F64);
-    if (nc.dtype != TENZZA_DTYPE_I64) nc = CastColumnOnGpu(state, nc, LogicalType::BIGINT);
-    return EvalBinaryVmOp(state, TENZZA_EOP_MULTIPLY, nc, MakeConstantColumnOnGpu(Value::BIGINT(scale), LogicalType::BIGINT, nc.row_count, state.device_id), LogicalType::BIGINT, TENZZA_DTYPE_I64, TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
 }
 
 uint8_t MapTsResKind(LogicalTypeId id) {
@@ -309,37 +295,6 @@ bool EvalListProducerFusionOnGpu(ExecRuntimeState &state, const DeviceTable &inp
     return EvalRegexUnicodeOnGpu(state, input, is_ext_all ? 5u : 7u, sub_op, static_cast<uint8_t>(grp), pat, opts, std::string(), src, kind == ListConsumer::Extract ? &idx_h : nullptr, fn.return_type, TENZZA_DTYPE_VARCHAR, "str.regex_list_extract", out_col);
 }
 
-bool EvalTsAddDynIntervalOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                               const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col) {
-    if ((lname != "+" && lname != "-") || fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
-        (fn.return_type.id() != LogicalTypeId::TIMESTAMP && fn.return_type.id() != LogicalTypeId::TIMESTAMP_TZ)) return false;
-    auto is_dt = [](LogicalTypeId id) { return id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP_TZ; };
-    const Expression *te = nullptr, *ive = nullptr;
-    const LogicalTypeId lid = fn.children[0]->return_type.id(), rid = fn.children[1]->return_type.id();
-    if (is_dt(lid) && rid == LogicalTypeId::INTERVAL) { te = fn.children[0].get(); ive = fn.children[1].get(); }
-    else if (lname == "+" && lid == LogicalTypeId::INTERVAL && is_dt(rid)) { te = fn.children[1].get(); ive = fn.children[0].get(); }
-    else return false;
-    if (ive->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &iv_fn = ive->Cast<BoundFunctionExpression>();
-    if (iv_fn.children.size() != 1u || !iv_fn.children[0]) return false;
-    int64_t year_scale = 1LL; const uint8_t uc = MapToIntervalUnit(CanonicalFuncName(iv_fn), &year_scale);
-    const LogicalTypeId tid = te->return_type.id();
-    if (uc == 0u || (tid == LogicalTypeId::TIMESTAMP_TZ && uc < 6u)) return false;
-    const LogicalType &at = iv_fn.children[0]->return_type;
-    if (at.id() == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
-    if (!at.IsIntegral() && at.id() != LogicalTypeId::DOUBLE && at.id() != LogicalTypeId::FLOAT) return false;
-    DeviceColumn tc = EvaluateExprOnGpu(state, input, *te, site), nc = EvaluateExprOnGpu(state, input, *iv_fn.children[0], site);
-    if (nc.dtype == TENZZA_DTYPE_F32) nc = CastColumnOnGpu(state, nc, LogicalType::DOUBLE);
-    else if (nc.dtype != TENZZA_DTYPE_I32 && nc.dtype != TENZZA_DTYPE_I64 && nc.dtype != TENZZA_DTYPE_F64) {
-        if (nc.dtype == TENZZA_DTYPE_I8 || nc.dtype == TENZZA_DTYPE_I16 || nc.dtype == TENZZA_DTYPE_U8 || nc.dtype == TENZZA_DTYPE_U16 || nc.dtype == TENZZA_DTYPE_U32)
-            nc = CastColumnOnGpu(state, nc, LogicalType::BIGINT);
-        else return false;
-    }
-    nc = EvalIntervalScaleOnGpu(state, input, std::move(nc), year_scale);
-    char params[3] = {static_cast<char>(uc), static_cast<char>(lname == "-" ? 1 : 0), static_cast<char>(tid == LogicalTypeId::DATE ? 1 : 0)};
-    return ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_MATH_EXT), {&tc, &nc}, params, kMathTsAddDynInterval, fn.return_type, TENZZA_DTYPE_I64, "temporal.ts_add_dyn_interval", out_col);
-}
-
 bool ShiftTimestampMicrosByMinutesOnGpu(ExecRuntimeState &state, const DeviceColumn &src_ts, int32_t offset_min,
                                         bool subtract, const LogicalType &dst_type, DeviceColumn &out_col) {
     if (offset_min == 0) { out_col = ShareColumn(src_ts); out_col.logical_type = dst_type; return true; }
@@ -475,14 +430,13 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
         }
     }
     if (fn.children.size() == 1u && fn.children[0] && fn.return_type.id() == LogicalTypeId::INTERVAL) {
-        int64_t year_scale = 1LL; const uint8_t uc = MapToIntervalUnit(lname, &year_scale);
+        const uint8_t uc = MapToIntervalUnit(lname);
         if (uc != 0u) {
             const LogicalType &at = fn.children[0]->return_type;
             if (at.id() == LogicalTypeId::SQLNULL) { out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id); return true; }
             if (at.IsIntegral() || at.id() == LogicalTypeId::FLOAT || at.id() == LogicalTypeId::DOUBLE) {
                 DeviceColumn nc = EvaluateExprOnGpu(state, input, *fn.children[0], site);
                 if (nc.dtype == TENZZA_DTYPE_F32) nc = CastColumnOnGpu(state, nc, LogicalType::DOUBLE);
-                nc = EvalIntervalScaleOnGpu(state, input, std::move(nc), year_scale);
                 char params[3] = {static_cast<char>(uc), 0, 0};
                 return run_te({&nc}, params, 5u, fn.return_type, TENZZA_DTYPE_I128, "temporal.to_interval", out_col);
             }
@@ -497,8 +451,55 @@ bool EvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input, con
         else if (lname == "+" && lid == LogicalTypeId::INTERVAL && is_dt(rid)) { te = fn.children[1].get(); ive = fn.children[0].get(); }
         if (te && ive) {
             const LogicalTypeId tid = te->return_type.id();
-            DeviceColumn tc = EvaluateExprOnGpu(state, input, *te, site), ivc = EvaluateExprOnGpu(state, input, *ive, site);
+            DeviceColumn tc = EvaluateExprOnGpu(state, input, *te, site);
             const char sub_b = (lname == "-") ? 1 : 0;
+            const bool calendar_add = tid != LogicalTypeId::TIMESTAMP_TZ &&
+                                      fn.return_type.id() == LogicalTypeId::TIMESTAMP;
+            if (calendar_add || (tid == LogicalTypeId::TIMESTAMP_TZ && !try_rows)) {
+                // A fused constructor carries the same unit and field bounds as
+                // a materialized INTERVAL. Zoned calendar units use TZDB below.
+                uint8_t unit = 0u;
+                const Expression *arg = ive;
+                if (ive->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+                    const auto &ctor = ive->Cast<BoundFunctionExpression>();
+                    if (ctor.children.size() == 1u && ctor.children[0]) {
+                        unit = MapToIntervalUnit(CanonicalFuncName(ctor));
+                        const auto count_id = ctor.children[0]->return_type.id();
+                        const bool total = unit == 10u || ((unit == 2u || unit == 5u) &&
+                                                         count_id == LogicalTypeId::INTEGER);
+                        // Outside TRY, complete fallible constructors before
+                        // checking the parent. Otherwise a failed timestamp
+                        // can hide a constructor error in a later row.
+                        if (calendar_add && !try_rows && !total) unit = 0u;
+                        if (unit) arg = ctor.children[0].get();
+                    }
+                }
+                if (calendar_add || (unit >= 6u && unit <= 10u)) {
+                    const LogicalType &type = arg->return_type;
+                    if (type.id() == LogicalTypeId::SQLNULL) {
+                        out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+                        return true;
+                    }
+                    const bool broadcast = tc.row_count == input.row_count && input.row_count > 1ULL &&
+                                           arg->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+                    DeviceColumn val = broadcast
+                        ? MakeConstantColumnOnGpu(arg->Cast<BoundConstantExpression>().value, type, 1ULL, state.device_id)
+                        : EvaluateExprOnGpu(state, input, *arg, site);
+                    if (unit) {
+                        if (val.dtype == TENZZA_DTYPE_F32) val = CastColumnOnGpu(state, val, LogicalType::DOUBLE);
+                        else if (val.dtype != TENZZA_DTYPE_F64 && val.dtype != TENZZA_DTYPE_I32 &&
+                                 val.dtype != TENZZA_DTYPE_I64) val = CastColumnOnGpu(state, val, LogicalType::BIGINT);
+                    }
+                    char params[3] = {static_cast<char>(unit), sub_b, static_cast<char>(tid == LogicalTypeId::DATE)};
+                    if (calendar_add)
+                        return run_te({&tc, &val}, params, 12u, fn.return_type, TENZZA_DTYPE_I64,
+                                      "temporal.add_calendar_interval", out_col);
+                    return ExecDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_MATH_EXT),
+                                          {&tc, &val}, params, kMathTsAddDynInterval, fn.return_type,
+                                          TENZZA_DTYPE_I64, "temporal.ts_add_dyn_interval", out_col);
+                }
+            }
+            DeviceColumn ivc = EvaluateExprOnGpu(state, input, *ive, site);
             if (tid == LogicalTypeId::TIMESTAMP_TZ) {
                 int32_t off_min = 0; uint8_t tz_id = 0u; std::string tz_name;
                 const bool utc = QueryFixedSessionTz(state.exec_ctx.client, off_min, tz_id, tz_name) && off_min == 0;
@@ -1249,13 +1250,13 @@ bool EvalPreKeyEncodedScalarExtOnGpu(ExecRuntimeState &state, const DeviceTable 
         case ExprOpDispatchKind::DynamicString: return (cn->spec_id != 0u) ? DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn) : EvalBitLenEncodeSliceOnGpu(state, input, fn, cname, site, out_col);
         case ExprOpDispatchKind::TemporalExt:
             if (cn->spec_id != 0u && DispatchDynScalarOpOnGpu(state, input, fn, cname, site, false, out_col, cn)) return true;
-            return EvalIntervalExtractAllUnitsOnGpu(state, input, fn, cname, site, out_col) || EvalTsAddDynIntervalOnGpu(state, input, fn, cname, site, out_col) || EvalTemporalExtOnGpu(state, input, fn, cname, site, out_col);
+            return EvalIntervalExtractAllUnitsOnGpu(state, input, fn, cname, site, out_col) || EvalTemporalExtOnGpu(state, input, fn, cname, site, out_col);
         case ExprOpDispatchKind::VmProgram: return (cname == "hash") ? EvalGeneralHashOnGpu(state, input, fn, cname, site, out_col) : EvalHugeintBitwiseOrRoundOnGpu(state, input, fn, cname, site, out_col);
         default: return false;
         }
     }
     return EvalListProducerFusionOnGpu(state, input, fn, lname, site, out_col) || EvalBitLenEncodeSliceOnGpu(state, input, fn, lname, site, out_col) ||
-           EvalIntervalExtractAllUnitsOnGpu(state, input, fn, lname, site, out_col) || EvalTsAddDynIntervalOnGpu(state, input, fn, lname, site, out_col) ||
+           EvalIntervalExtractAllUnitsOnGpu(state, input, fn, lname, site, out_col) ||
            EvalGeneralHashOnGpu(state, input, fn, lname, site, out_col) || DispatchDynScalarOpOnGpu(state, input, fn, lname, site, false, out_col) ||
            EvalTemporalExtOnGpu(state, input, fn, lname, site, out_col) || EvalHugeintBitwiseOrRoundOnGpu(state, input, fn, lname, site, out_col);
 }

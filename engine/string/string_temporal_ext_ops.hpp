@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Calendar interval arithmetic changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Extended GPU Temporal Operators (TENZZA_STR_DYN_TEMPORAL_EXT = 78):
@@ -13,13 +14,14 @@
 //   9. DATE_DIFF / DATE_SUB on TIME
 //  10. DATE_DIFF / DATE_SUB on TIMESTAMP_S / TIMESTAMP_MS / TIMESTAMP_NS / TIMESTAMPTZ
 //  11. BIGINT * INTERVAL, INTERVAL * DOUBLE -> INTERVAL
+//  12. DATE/TIMESTAMP +/- packed INTERVAL or unit constructor -> TIMESTAMP
 // Portable NVIDIA CUDA & AMD ROCm HIP.
 #pragma once
 
 #include "common/try_evaluation.hpp"
 #include "string/string_extended_ops_common.hpp"
 #include "runtime/duckdb_semantics.hpp"
-#include "common/semantics/interval_micros.hpp"
+#include "common/semantics/interval_add.hpp"
 #include "common/semantics/interval_scale.hpp"
 #include "common/semantics/datetime_calendar.hpp"
 
@@ -443,53 +445,34 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     vf = (status == calendar::TemporalStatus::Ok);
                 }
                 static_cast<int64_t *>(dst)[row] = utc_us;
-            } else if (subop == kTempOpToInterval) {
-                // p0 = unit (1=years,2=months,3=quarters,4=weeks,5=days,6=hours,7=minutes,8=seconds,9=ms,10=us)
-                TenzzaI128 iv{};
-                if (!ok0) {
-                    l_null = 1u;
-                } else {
-                    int32_t months = 0, days = 0;
-                    int64_t micros = 0LL;
-                    bool bad = false;
-                    if (dt0 == TENZZA_DTYPE_F64) {
-                        const double dv = static_cast<const double *>(d0)[s0];
-                        bad = !tenzza::common::semantics::TryIntervalMicros(dv, p0, micros);
-                    } else {
-                        const int64_t n = read_i64(d0, dt0, s0);
-                        if (p0 == 1) {
-                            const __int128 m = static_cast<__int128>(n) * 12;
-                            if (m > INT32_MAX || m < INT32_MIN) bad = true;
-                            else months = static_cast<int32_t>(m);
-                        } else if (p0 == 2) {
-                            if (n > INT32_MAX || n < INT32_MIN) bad = true;
-                            else months = static_cast<int32_t>(n);
-                        } else if (p0 == 3) {
-                            const __int128 m = static_cast<__int128>(n) * 3;
-                            if (m > INT32_MAX || m < INT32_MIN) bad = true;
-                            else months = static_cast<int32_t>(m);
-                        } else if (p0 == 4) {
-                            const __int128 dd = static_cast<__int128>(n) * 7;
-                            if (dd > INT32_MAX || dd < INT32_MIN) bad = true;
-                            else days = static_cast<int32_t>(dd);
-                        } else if (p0 == 5) {
-                            if (n > INT32_MAX || n < INT32_MIN) bad = true;
-                            else days = static_cast<int32_t>(n);
-                        } else {
-                            int64_t mult = 1LL;
-                            if (p0 == 6) mult = 3600000000LL;
-                            else if (p0 == 7) mult = 60000000LL;
-                            else if (p0 == 8) mult = 1000000LL;
-                            else if (p0 == 9) mult = 1000LL;
-                            const __int128 prod = static_cast<__int128>(n) * static_cast<__int128>(mult);
-                            if (prod > INT64_MAX || prod < INT64_MIN) bad = true;
-                            else micros = static_cast<int64_t>(prod);
-                        }
-                    }
-                    if (bad) status = calendar::TemporalStatus::Range;
-                    else { iv = PackIntervalR8Dev(months, days, micros); vf = 1u; }
+            } else if (subop == kTempOpToInterval || subop == calendar::kTempOpCalendarAdd) {
+                const bool add = subop == calendar::kTempOpCalendarAdd;
+                const bool arg_ok = add ? active && d1 && tenzza::runtime::prim::BitmaskRowValid(v1, s1) : ok0;
+                calendar::IntervalFields iv{};
+                if (arg_ok) {
+                    // Evaluate a fused constructor before applying the parent's NULL rule.
+                    const void *arg = add ? d1 : d0;
+                    const uint64_t idx = add ? s1 : s0;
+                    const uint8_t dt = add ? dt1 : dt0;
+                    if (add && p0 == 0)
+                        iv = calendar::CalendarIntervalFields(static_cast<const TenzzaI128 *>(arg)[idx]);
+                    else if (dt == TENZZA_DTYPE_F64)
+                        status = calendar::MakeIntervalUnit(p0, static_cast<const double *>(arg)[idx], iv);
+                    else
+                        status = calendar::MakeIntervalUnit(p0, read_i64(arg, dt, idx), iv);
                 }
-                static_cast<TenzzaI128 *>(dst)[row] = iv;
+                if (!ok0 || !arg_ok) l_null = 1u;
+                if (add) {
+                    int64_t result = 0LL;
+                    if (ok0 && arg_ok && status == calendar::TemporalStatus::Ok) {
+                        status = calendar::AddCalendarInterval(read_i64(d0, dt0, s0), p2 != 0, iv, p1 != 0, result);
+                        vf = (status == calendar::TemporalStatus::Ok);
+                    }
+                    static_cast<int64_t *>(dst)[row] = result;
+                } else {
+                    vf = ok0 && status == calendar::TemporalStatus::Ok;
+                    static_cast<TenzzaI128 *>(dst)[row] = PackIntervalR8Dev(iv.months, iv.days, iv.micros);
+                }
             } else if (subop == kTempOpAddIntervalCol) {
                 // p0: bit0=(0=add,1=sub), bit1=only_months_days, bit2=only_micros
                 // p1: 0=TS_US, 1=DATE(I32); p2: 0=out TS_US(I64), 1=out DATE(I32)
@@ -694,6 +677,9 @@ inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t n
 
     int32_t out_dt = TENZZA_DTYPE_I64;
     size_t esz = sizeof(int64_t);
+    if (subop == calendar::kTempOpCalendarAdd &&
+        (op_in != 2u || !calendar::IsCalendarAddSignature(inputs[0].dtype, inputs[1].dtype, p0, p2 != 0)))
+        return TENZZA_STRING_ERR_INVALID_ARG;
     if (subop == calendar::kTempOpScaleInterval &&
         (op_in != 2u || !calendar::IsIntervalScaleSignature(inputs[0].dtype, inputs[1].dtype)))
         return TENZZA_STRING_ERR_INVALID_ARG;
