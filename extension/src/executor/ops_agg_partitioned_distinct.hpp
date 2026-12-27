@@ -329,7 +329,7 @@ inline bool ExecuteSkewedDistinctSliceChunkedOnGpu(
         base_agg.output_bindings.push_back(ColumnBinding(0, nk + i));
     }
     DeviceTable base_res;
-    if (!TryExecuteChunkedVarcharAggregateOnBase(state, base_agg, below_projs, slice_in, base_res)) return false;
+    if (!ExecuteChunkedVarcharAggregateOnBase(state, base_agg, below_projs, slice_in, base_res)) return false;
     if (base_res.row_count == 0ULL) { out_table = MakeEmptyTableFromSchema(agg_node.output_types, agg_node.output_bindings, state.device_id); return true; }
 
     DeviceBuffer d_act_owned; const int32_t *d_act_ptr = nullptr; uint64_t arows = slice_in.row_count; bool aemp = false;
@@ -647,7 +647,7 @@ inline bool ExecutePartitionedDistinctAggOnInput(
              (eff_rows <= (std::numeric_limits<uint64_t>::max() / 256ULL) && eff_rows * 256ULL > headroom));
         if (!any_vx && !(any_v && tight_for_rows)) return false;
         std::vector<const ExecNode *> no_projs;
-        return TryExecuteChunkedVarcharAggregateOnBase(state, agg_node, no_projs, input, out_table);
+        return ExecuteChunkedVarcharAggregateOnBase(state, agg_node, no_projs, input, out_table);
     }
     if (eff_rows < 4096ULL || input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
 

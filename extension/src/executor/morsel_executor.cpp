@@ -157,7 +157,7 @@ bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode
     MorselMode mode = MorselMode::WholeResident; uint64_t mrows = 0ULL; uint32_t ns = 2u;
     if (!scan_source_detail::ResolveUnifiedMorselPlan(state, *leaf, mode, mrows, ns)) return false;
     PipelineStreamContext stream_ctx(static_cast<DeviceId>(state.device_id), ns, state.cancel_token_handle);
-    return scan_source_detail::TryExecuteScanFilterProjStageOnPipeline(state, root_node, stream_ctx, out_table);
+    return scan_source_detail::ExecuteScanFilterProjStageOnPipeline(state, root_node, stream_ctx, out_table);
 }
 
 bool ExecuteMorselAggregatePipeline(ExecRuntimeState &state, const ExecNode &agg_node,

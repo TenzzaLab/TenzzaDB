@@ -1046,7 +1046,7 @@ DeviceColumn EvalComparisonOp(ExecRuntimeState &state, const DeviceTable &input,
         if (eval_td(*cmp.left, GetChildCompiled(node, 0u, *cmp.left), *cmp.right, true, fast_c) ||
             eval_td(*cmp.right, GetChildCompiled(node, 1u, *cmp.right), *cmp.left, false, fast_c)) return fast_c;
     }
-    if (ops_detail::TryEvalDirect2ColVarcharCmpOnGpu(state, input, cmp, fast_c)) return fast_c;
+    if (ops_detail::EvalDirect2ColVarcharCmpOnGpu(state, input, cmp, fast_c)) return fast_c;
     DeviceColumn l = EvaluateExprOnGpu(state, input, *cmp.left, csite, GetChildCompiled(node, 0u, *cmp.left));
     DeviceColumn r = EvaluateExprOnGpu(state, input, *cmp.right, csite, GetChildCompiled(node, 1u, *cmp.right));
     const bool is_dist = et == ExpressionType::COMPARE_DISTINCT_FROM || et == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
@@ -1803,13 +1803,13 @@ DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input
         }
     }
     DeviceColumn cr;
-    if (TryEvalChunkedFixedExprOnGpu(state, input, expr, site, cr)) return cr;
+    if (EvalChunkedFixedExprOnGpu(state, input, expr, site, cr)) return cr;
     try {
         DeviceColumn fr;
         if (CanLowerRootViaVmProgram(cn->kind) && EvalViaExprProgramLowerer(state, input, expr, site, fr)) return fr;
         return kExprOpTable[kidx](state, input, expr, *cn, site);
     } catch (const FlatVarcharOverflowException &) {
-        if (TryEvalChunkedFixedExprOnGpuFallback(state, input, expr, site, cr)) return cr;
+        if (EvalChunkedFixedExprOnGpuFallback(state, input, expr, site, cr)) return cr;
         throw;
     }
 }

@@ -223,12 +223,12 @@ bool MatchSingleOpDirectSlice(ClientContext *cli, const BoundFunctionExpression 
         if (nc == 1u) { o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_TRIM_WS; return true; }
         bool cn = false;
         if (fn.children[1] && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR && ast_analysis::HasBinaryVarcharCollation(fn.children[1]->return_type) &&
-            fused_stage_op::TryExtractConstVarcharOpt(cli, *fn.children[1], cn, o.arg0)) { o.const_null = cn; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_TRIM_CHARS; o.Sync(); return true; }
+            fused_stage_op::ExtractConstVarcharOpt(cli, *fn.children[1], cn, o.arg0)) { o.const_null = cn; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_TRIM_CHARS; o.Sync(); return true; }
         return false;
     }
     if (ln == "substring" && (nc == 2u || nc == 3u) && fn.children[1]) {
         bool sn = false, ln_n = false; int64_t sp = 1LL, sl = -1LL;
-        if (fused_stage_op::TryExtractConstInt64Opt(cli, *fn.children[1], sn, sp) && (nc == 2u || (fn.children[2] && fused_stage_op::TryExtractConstInt64Opt(cli, *fn.children[2], ln_n, sl)))) {
+        if (fused_stage_op::ExtractConstInt64Opt(cli, *fn.children[1], sn, sp) && (nc == 2u || (fn.children[2] && fused_stage_op::ExtractConstInt64Opt(cli, *fn.children[2], ln_n, sl)))) {
             if (!sn && !ln_n && !NormalizeSubstringSlice(fn, sp, sl)) return false;
             o.const_null = sn || ln_n; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SUBSTR; o.desc.slice_mode = 0u; o.desc.start_pos = sp; o.desc.slice_len = sl; return true;
         }
@@ -236,17 +236,17 @@ bool MatchSingleOpDirectSlice(ClientContext *cli, const BoundFunctionExpression 
     }
     if ((ln == "left" || ln == "right") && nc == 2u && fn.children[1]) {
         bool nn = false; int64_t nv = 0LL;
-        if (fused_stage_op::TryExtractConstInt64Opt(cli, *fn.children[1], nn, nv)) { o.const_null = nn; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SUBSTR; o.desc.slice_mode = (ln == "left") ? 1u : 2u; o.desc.slice_len = nv; return true; }
+        if (fused_stage_op::ExtractConstInt64Opt(cli, *fn.children[1], nn, nv)) { o.const_null = nn; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SUBSTR; o.desc.slice_mode = (ln == "left") ? 1u : 2u; o.desc.slice_len = nv; return true; }
         return false;
     }
     if (ln == "replace" && nc == 3u && fn.children[1] && fn.children[2] && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR && fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
         bool n1 = false, n2 = false;
-        if (fused_stage_op::TryExtractConstVarcharOpt(cli, *fn.children[1], n1, o.arg0) && fused_stage_op::TryExtractConstVarcharOpt(cli, *fn.children[2], n2, o.arg1)) { o.const_null = n1 || n2; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_REPLACE; o.Sync(); return true; }
+        if (fused_stage_op::ExtractConstVarcharOpt(cli, *fn.children[1], n1, o.arg0) && fused_stage_op::ExtractConstVarcharOpt(cli, *fn.children[2], n2, o.arg1)) { o.const_null = n1 || n2; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_REPLACE; o.Sync(); return true; }
         return false;
     }
     if (ln == "split_part" && nc == 3u && fn.children[1] && fn.children[2] && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
         bool dn = false, in = false; int64_t iv = 0LL;
-        if (fused_stage_op::TryExtractConstVarcharOpt(cli, *fn.children[1], dn, o.arg0) && fused_stage_op::TryExtractConstInt64Opt(cli, *fn.children[2], in, iv) && (dn || in || iv != 0LL)) { o.const_null = dn || in; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SPLIT_PART; o.desc.start_pos = iv; o.Sync(); return true; }
+        if (fused_stage_op::ExtractConstVarcharOpt(cli, *fn.children[1], dn, o.arg0) && fused_stage_op::ExtractConstInt64Opt(cli, *fn.children[2], in, iv) && (dn || in || iv != 0LL)) { o.const_null = dn || in; o.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SPLIT_PART; o.desc.start_pos = iv; o.Sync(); return true; }
     }
     return false;
 }
@@ -259,7 +259,7 @@ bool MatchOrEvalDirectSliceExpr(ExecRuntimeState *st, const DeviceTable &base, c
         if (IsSplitPartCoalescePattern(expr, &se, &de, &ie) && se && de && ie &&
             fused_stage_op::ResolveDirectStoreRefVarcharCol(base, *se, cidx) && !base.columns[cidx].has_nulls) {
             SingleOpSliceSpec sp; bool dn = false, in = false; int64_t iv = 0LL;
-            if (fused_stage_op::TryExtractConstVarcharOpt(cli, *de, dn, sp.arg0) && fused_stage_op::TryExtractConstInt64Opt(cli, *ie, in, iv) && !dn && !in && iv != 0LL) {
+            if (fused_stage_op::ExtractConstVarcharOpt(cli, *de, dn, sp.arg0) && fused_stage_op::ExtractConstInt64Opt(cli, *ie, in, iv) && !dn && !in && iv != 0LL) {
                 if (!st) return true;
                 sp.desc.chain_kind = TENZZA_STR_CHAIN_SLICE_SPLIT_PART; sp.desc.start_pos = iv; sp.desc.slice_row_offset = off; sp.desc.slice_row_count = cnt; sp.Sync();
                 return RunFusedChainDescOnGpu(*st, base.columns[cidx], sp.desc, expr.return_type, TENZZA_DTYPE_VARCHAR, "str.slice_stream", *out_col);
@@ -281,7 +281,7 @@ bool MatchOrEvalDirectSliceExpr(ExecRuntimeState *st, const DeviceTable &base, c
         std::string pat, rew, opts, ferr; bool nr = false, ok = true;
         for (size_t i = 0u; i < fn.children.size() && ok; ++i) {
             if (!fn.children[i] || fn.children[i]->return_type.id() != LogicalTypeId::VARCHAR || !ast_analysis::HasBinaryVarcharCollation(fn.children[i]->return_type)) ok = false;
-            else if (i > 0u) { bool is_n = false; if (!fused_stage_op::TryExtractConstVarcharOpt(cli, *fn.children[i], is_n, i == 1u ? pat : (i == 2u ? rew : opts))) ok = false; else nr = nr || is_n; }
+            else if (i > 0u) { bool is_n = false; if (!fused_stage_op::ExtractConstVarcharOpt(cli, *fn.children[i], is_n, i == 1u ? pat : (i == 2u ? rew : opts))) ok = false; else nr = nr || is_n; }
         }
         if (ok && (nr || ValidateGeneralRegexpReplace(pat, rew, opts, ferr)) && fused_stage_op::ResolveDirectStoreRefVarcharCol(base, *fn.children[0], cidx)) {
             if (!st) return true;

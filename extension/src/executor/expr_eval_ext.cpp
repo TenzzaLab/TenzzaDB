@@ -326,7 +326,7 @@ bool EvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input, const Bo
         if (!op.children[i]) return false;
         CheckNonBinaryCollationInTypeOrThrow(op.children[i]->return_type);
         Value v;
-        if (!fused_stage_op::TryEvalConstScalarOpt(&state.exec_ctx.client, *op.children[i], v)) return false;
+        if (!fused_stage_op::EvalConstScalarOpt(&state.exec_ctx.client, *op.children[i], v)) return false;
         if (v.IsNull()) { has_null = 1u; continue; }
         if (v.type() != lt) {
             Value cv; string em;

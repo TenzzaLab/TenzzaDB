@@ -1049,7 +1049,7 @@ bool EvalPrintfFormatOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
     auto apply_unused_null = [&](DeviceColumn col) { return has_unused_null ? EvalCaseWhenVmOp(state, unused_null_mask, MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id), col, fn.return_type) : std::move(col); };
     if (input.row_count == 0ULL) { out_col = AllocateDeviceColumn(fn.return_type, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true, state.device_id); return true; }
     if (pieces.empty()) { out_col = apply_unused_null(MakeConstantColumnOnGpu(Value(""), fn.return_type, input.row_count, state.device_id)); return true; }
-    auto format_to_str = [&](const DeviceColumn &col, DeviceColumn &dst) { return TryFormatTextOnGpu(state, col, LogicalType::VARCHAR, dst) || EvalExtendedCastOnGpu(state, input, col, LogicalType::VARCHAR, false, dst); };
+    auto format_to_str = [&](const DeviceColumn &col, DeviceColumn &dst) { return FormatTextOnGpu(state, col, LogicalType::VARCHAR, dst) || EvalExtendedCastOnGpu(state, input, col, LogicalType::VARCHAR, false, dst); };
     std::vector<DeviceColumn> raw_args(num_args), pcols(pieces.size());
     for (size_t i = 0u; i < num_args; ++i) if (arg_used[i]) raw_args[i] = EvaluateExprOnGpu(state, input, *fn.children[1u + i], site);
     std::vector<const DeviceColumn *> seq; seq.reserve(pieces.size()); bool any_full = false;
@@ -1195,7 +1195,7 @@ bool EvalExtendedCastOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
         auto bi64 = [&](TenzzaExprOp op, const DeviceColumn &a, const DeviceColumn &b, const LogicalType &lt = LogicalType::BIGINT) { return EvalBinaryVmOp(state, op, a, b, lt, TENZZA_DTYPE_I64); };
         DeviceColumn c0 = ci64(0LL), c3600 = ci64(3600LL), c60 = ci64(60LL);
         DeviceColumn t_us = bi64(TENZZA_EOP_BIT_AND, bi64(TENZZA_EOP_BIT_SHR, src, ci64(24LL)), ci64(0xFFFFFFFFFFLL), LogicalType::TIME);
-        DeviceColumn t_str; if (!TryFormatTextOnGpu(state, t_us, LogicalType::VARCHAR, t_str)) return false;
+        DeviceColumn t_str; if (!FormatTextOnGpu(state, t_us, LogicalType::VARCHAR, t_str)) return false;
         DeviceColumn off_s = bi64(TENZZA_EOP_SUBTRACT, ci64(57599LL), bi64(TENZZA_EOP_BIT_AND, src, ci64(0xFFFFFFLL)));
         DeviceColumn sign_s = EvalCaseWhenVarcharLitVmOp(state, EvalBinaryVmOp(state, TENZZA_EOP_LESS_THAN, off_s, c0, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL), nullptr, true, false, "-", true, false, "+", LogicalType::VARCHAR);
         DeviceColumn ab = EvalUnaryVmOp(state, TENZZA_EOP_ABS, off_s, LogicalType::BIGINT, TENZZA_DTYPE_I64);

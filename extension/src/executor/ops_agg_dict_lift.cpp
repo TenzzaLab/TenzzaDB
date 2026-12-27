@@ -91,7 +91,7 @@ bool CheckVNativeLowCardMetadata(ExecRuntimeState &state, const ExecNode &agg_no
     for (int h = 0; sc && h < 16 && (sc->kind == ExecNodeKind::PROJECTION || sc->kind == ExecNodeKind::FILTER); ++h)
         sc = sc->children.empty() ? nullptr : sc->children[0].get();
     StoreScanSource src; bool verified = false;
-    if (sc && sc->kind == ExecNodeKind::SEQ_SCAN && TryResolveStoreScanSource(state, *sc, src) && src.tz &&
+    if (sc && sc->kind == ExecNodeKind::SEQ_SCAN && ResolveStoreScanSource(state, *sc, src) && src.tz &&
         src_col.ref_table_hash == src.table_hash && src_col.ref_col_idx < src.tz->num_cols()) {
         if (!ast_analysis::IsTzdbVarcharColLowCardLocalDict(*src.tz, src_col.ref_col_idx, is_bare)) return false;
         verified = true;
@@ -395,7 +395,7 @@ bool ShouldYieldMorselAggToDictLift(ExecRuntimeState &state, const ExecNode &agg
 #ifdef TENZZA_PACKED_VARCHAR_130
     StoreScanSource src; std::vector<StoreColSpec> bspecs;
     if (agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan) || !state.forced_variant.empty() || agg_node.groups.empty() ||
-        !GetStringExprEngineApi().HasTransientDictApi() || !TryResolveStoreScanSource(state, leaf_scan, src) ||
+        !GetStringExprEngineApi().HasTransientDictApi() || !ResolveStoreScanSource(state, leaf_scan, src) ||
         src.total_rows < kMinDictLiftRows || !ResolveScanOutputSpecs(src, leaf_scan, bspecs) || bspecs.size() != leaf_scan.output_bindings.size()) return false;
     size_t pstart = ops_bu.size();
     while (pstart > 0u && ops_bu[pstart - 1u] && ops_bu[pstart - 1u]->kind == ExecNodeKind::PROJECTION && (ops_bu.size() - pstart) < 4u) --pstart;

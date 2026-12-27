@@ -152,7 +152,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     bool use_store_scan = false;
 #ifdef TENZZA_PACKED_VARCHAR_130
     StoreScanSource store_src; std::vector<StoreColSpec> base_store_specs; vector<ColumnBinding> base_store_bindings;
-    if (base_node->kind == ExecNodeKind::SEQ_SCAN && TryResolveStoreScanSource(state, *base_node, store_src)) use_store_scan = true;
+    if (base_node->kind == ExecNodeKind::SEQ_SCAN && ResolveStoreScanSource(state, *base_node, store_src)) use_store_scan = true;
 #endif
     std::vector<LogicalType> base_types; std::vector<size_t> generic_base_col_indices; vector<unique_ptr<Expression>> all_preds;
 
@@ -175,7 +175,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 if (!it->second || IsTableFilterNoOpOptional(*it->second, 0)) continue;
                 StoreColSpec sp; idx_t slot = 0;
                 if (!IsTableFilterGpuExprSafe(*it->second, 0) || it->first >= base_node->column_ids.size() ||
-                    !TryResolveStoreColSpec(store_src, base_node->column_ids[it->first], sp) || !get_or_add(sp, slot)) return false;
+                    !ResolveStoreColSpec(store_src, base_node->column_ids[it->first], sp) || !get_or_add(sp, slot)) return false;
                 auto ref = make_uniq<BoundReferenceExpression>(sp.logical_type, slot); bool noop = false;
                 unique_ptr<Expression> fe = TableFilterToGpuExpression(*it->second, *ref, 0, noop);
                 if (noop) continue;
@@ -190,10 +190,10 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             std::unordered_map<idx_t, idx_t> remap;
             for (auto it = ridxs.begin(); it != ridxs.end(); ++it) {
                 StoreColSpec sp; idx_t slot = 0; bool ok = false;
-                if (!base_node->table_function.projection_pushdown) ok = TryResolveStoreColByPrimaryIdx(store_src, *it, sp);
+                if (!base_node->table_function.projection_pushdown) ok = ResolveStoreColByPrimaryIdx(store_src, *it, sp);
                 else {
                     const idx_t rel = base_node->projection_ids.empty() ? *it : ((*it < base_node->projection_ids.size()) ? base_node->projection_ids[*it] : base_node->column_ids.size());
-                    ok = (rel < base_node->column_ids.size() && TryResolveStoreColSpec(store_src, base_node->column_ids[rel], sp));
+                    ok = (rel < base_node->column_ids.size() && ResolveStoreColSpec(store_src, base_node->column_ids[rel], sp));
                 }
                 if (!ok || !get_or_add(sp, slot)) return false;
                 remap[*it] = slot;
@@ -318,7 +318,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         }
         uint32_t vslot = 0u; uint8_t vvt = static_cast<uint8_t>(TENZZA_AGG_VAL_IDENTITY);
         if (state.forced_variant.compare(0, 4, "str.") != 0 && IsAggOpEligibleForVarcharLenTransform(items[a].agg_op) &&
-            TryExtractVarcharLenAggInput(ae, empty_vbinds, base_types, vslot, vvt)) {
+            ExtractVarcharLenAggInput(ae, empty_vbinds, base_types, vslot, vvt)) {
             plain_agg_slots[a] = static_cast<idx_t>(vslot);
             if (items[a].agg_op != TENZZA_AGG_OP_COUNT) { agg_vts[a] = vvt; if (items[a].agg_op == TENZZA_AGG_OP_MIN || items[a].agg_op == TENZZA_AGG_OP_MAX) items[a].kernel_out_dtype = TENZZA_DTYPE_I64; }
             any_vt_agg = true; continue;
@@ -391,7 +391,7 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     if (use_store_scan && !deferred_non_e3_store_filter) {
 #ifdef TENZZA_PACKED_VARCHAR_130
         RowGroupPruneResult zm_pr; bool have_zm = false;
-        if (store_src.tz && !all_preds.empty() && TryPruneTzdbRowGroupsFromGpuPreds(*store_src.tz, base_store_specs, base_store_bindings, all_preds, zm_pr)) {
+        if (store_src.tz && !all_preds.empty() && PruneTzdbRowGroupsFromGpuPreds(*store_src.tz, base_store_specs, base_store_bindings, all_preds, zm_pr)) {
             have_zm = true;
             if (zm_pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
             if (zm_pr.surviving.empty()) { SetStorageBackend("tzdb"); SetStorageIoTransport(IoTransportKindToName(store_src.tz->transport_kind())); return (num_keys > 0u) ? emit_empty() : false; }
@@ -427,7 +427,11 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             BuildZoneMapBitmaskOnTable(store_src, zm_pr, state.device_id, base_table);
 #endif
     } else if ((use_store_scan && deferred_non_e3_store_filter) || (deferred_non_e3_generic_filter && mid_filter)) {
+#ifdef TENZZA_PACKED_VARCHAR_130
         const size_t nslots = use_store_scan ? base_store_specs.size() : generic_base_col_indices.size();
+#else
+        const size_t nslots = generic_base_col_indices.size();
+#endif
         std::vector<uint8_t> needed(nslots, 0u);
         MarkActiveBaseSlots(nullptr, key_progs, plain_key_slots, items, agg_progs, plain_agg_slots, needed);
         std::vector<int64_t> s2f(nslots, -1LL); const ExecNode *froot = mid_filter ? mid_filter : base_node;

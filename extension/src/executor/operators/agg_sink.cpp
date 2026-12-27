@@ -52,11 +52,6 @@ namespace tenzza {
 bool IsInsideChunkedVarcharAgg();
 bool ShouldProactivelyChunkAggInput(const ExecNode &agg_node, const DeviceTable &input, bool is_tier1 = true);
 bool IsDirectCompressedUngroupedDistinctFastPath(const ExecNode &agg_node, const DeviceTable &input, bool is_tier1);
-namespace ops_detail {
-// External helpers defined in ops_common.cpp.
-extern bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_table, const std::vector<TenzzaAggKeySpec> &key_specs, const std::vector<TenzzaAggSpec> &agg_specs, const std::vector<LogicalType> &out_agg_types, const std::vector<TenzzaDType> &out_agg_dtypes, const std::vector<uint64_t> &out_agg_varchar_caps, const std::vector<TenzzaBitmaskDistinctHint> &hints, const GroupedAggExecOptions &opts, DeviceBuffer &d_rep_row_ids_out, std::vector<DeviceColumn> &out_key_cols, std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &final_res);
-extern bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &str_col, const uint64_t *d_filter_bits_or_null, DeviceColumn &out_hi_col, DeviceColumn &out_lo_col);
-} // namespace ops_detail
 
 using namespace ops_detail;
 
@@ -135,7 +130,7 @@ bool ExecuteChunkedVarcharAggWithLimitOpts(ExecRuntimeState &state, const ExecNo
         throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
     }
     DeviceTable co;
-    if (!TryExecuteChunkedVarcharAggregateOnBase(state, agg_node, proj_chain, base_table, co)) return false;
+    if (!ExecuteChunkedVarcharAggregateOnBase(state, agg_node, proj_chain, base_table, co)) return false;
     out_table = hlim ? ApplyDeferredDictTopKOnGpu(state, std::move(co), agg_node, *override_opts,
                                                   agg_node.groups.size(), agg_node.expressions.size())
                      : std::move(co);
@@ -518,7 +513,7 @@ DeviceTable ExecuteSingleShotWithHints(
 
     const bool synthetic_count = (num_aggs == 0u);
     int32_t variant_hint = TENZZA_AGG_VARIANT_AUTO, parsed_hint = TENZZA_AGG_VARIANT_AUTO;
-    if (TryParseForcedAggVariant(state.forced_variant, parsed_hint) &&
+    if (ParseForcedAggVariant(state.forced_variant, parsed_hint) &&
         ((parsed_hint == TENZZA_AGG_VARIANT_A0_TREE_RLE) ? (num_keys == 0u) : (num_keys > 0u))) {
         variant_hint = parsed_hint;
     }
@@ -757,7 +752,7 @@ DeviceTable ExecuteSingleShotWithHints(
                                 ve.return_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(ve.return_type) > 0u;
                             uint32_t vsrc = 0u; uint8_t vvt = static_cast<uint8_t>(TENZZA_AGG_VAL_IDENTITY);
                             if (allow_inline_vlen && !need_dec_f64 && IsAggOpEligibleForVarcharLenTransform(item.agg_op) &&
-                                TryExtractVarcharLenAggInput(ve, input.bindings, in_types, vsrc, vvt)) {
+                                ExtractVarcharLenAggInput(ve, input.bindings, in_types, vsrc, vvt)) {
                                 auto vit = vlen_cache.find(vsrc);
                                 uint32_t ec = (vit != vlen_cache.end()) ? vit->second : static_cast<uint32_t>(work_table.columns.size());
                                 if (vit == vlen_cache.end()) { work_table.columns.push_back(ShareColumn(input.columns[vsrc])); vlen_cache[vsrc] = ec; }
@@ -796,7 +791,7 @@ DeviceTable ExecuteSingleShotWithHints(
                                 item.filter_bitmask = items[fit->second].filter_bitmask.Share(); item.has_filter_mask = true;
                             } else {
                                 DeviceBuffer dbits;
-                                if (TryEvalSingleVNativeEmptyPredToBitmask(state, input, fe, dbits)) {
+                                if (EvalSingleVNativeEmptyPredToBitmask(state, input, fe, dbits)) {
                                     item.filter_bitmask = std::move(dbits);
                                 } else {
                                     DeviceColumn fcol = EvaluateExprOnGpu(state, input, fe, ExprLoweringSite::AGG_FILTER);
@@ -877,7 +872,7 @@ DeviceTable ExecuteSingleShotWithHints(
                     std::vector<TenzzaBitmaskDistinctHint> bm_hints; DeviceTable bm_work;
                     std::vector<TenzzaAggSpec> bm_specs; bool use_bm = false;
                     if (BuildBitmaskDistinctHints(state, agg_node, work_table, agg_specs, bm_hints, bm_work, bm_specs, use_bm)) {
-                        bitmask_ran = TryRunL2RadixBitmaskAggWithRetry(
+                        bitmask_ran = RunL2RadixBitmaskAggWithRetry(
                             state, use_bm ? bm_work : work_table, key_specs, use_bm ? bm_specs : agg_specs,
                             out_agg_types, out_agg_dtypes, out_agg_vcaps, bm_hints, run_opts,
                             d_rep_row_ids, out_key_cols, out_agg_cols, res_desc);
@@ -897,7 +892,7 @@ DeviceTable ExecuteSingleShotWithHints(
                     const uint32_t okc = key_specs[0].col_idx;
                     DeviceColumn hi, lo;
                     const uint64_t *fb = work_table.has_filter_bitmask ? work_table.filter_bitmask.As<uint64_t>() : nullptr;
-                    if (TryPackShortStringKey128OnGpu(state, work_table.columns[okc], fb, hi, lo)) {
+                    if (PackShortStringKey128OnGpu(state, work_table.columns[okc], fb, hi, lo)) {
                         DeviceTable pw = ShareTable(work_table);
                         std::vector<TenzzaAggKeySpec> pks(2u); std::memset(&pks[0], 0, 2u * sizeof(TenzzaAggKeySpec));
                         pks[0].col_idx = static_cast<uint32_t>(pw.columns.size()); pw.columns.push_back(std::move(hi));
@@ -1035,7 +1030,7 @@ uint64_t ComputeEffectiveRowCount(ExecRuntimeState &state, DeviceTable &tbl) {
     if (!tbl.has_filter_bitmask) return tbl.row_count;
     if (tbl.has_filter_surviving_count && tbl.filter_surviving_count <= tbl.row_count) return tbl.filter_surviving_count;
     uint64_t surv = tbl.row_count;
-    if (TryCountBitmaskSetBitsOnGpu(state, tbl.filter_bitmask, tbl.row_count, surv)) {
+    if (CountBitmaskSetBitsOnGpu(state, tbl.filter_bitmask, tbl.row_count, surv)) {
         tbl.has_filter_surviving_count = true; tbl.filter_surviving_count = surv; return surv;
     }
     return tbl.row_count;
@@ -1663,7 +1658,7 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
         if (run_child([&]() { return ExecuteStarJoinAggFusion(state_, agg_node_, fast); })) return RetDirectResult(std::move(fast), true, cap_out);
         return ExecuteDirectByDispatch(tried_mask | kTriedStar, eff_ov, cap_out, precomp);
     case AggDispatchKind::MorselAgg:
-        if (TryExecuteMorselAggregatePipeline(state_, agg_node_, fast, eff_ov)) return RetDirectResult(std::move(fast), true, cap_out);
+        if (ExecuteMorselAggregatePipeline(state_, agg_node_, fast, eff_ov)) return RetDirectResult(std::move(fast), true, cap_out);
         return ExecuteDirectByDispatch(tried_mask | kTriedMorsel, eff_ov, cap_out, precomp);
     case AggDispatchKind::CaseEnumAgg: {
         DeviceTable res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state_, ce_agg, override_opts_, nullptr, precomp, partition_depth_);
@@ -1793,7 +1788,7 @@ bool ShouldYieldStreamingAggToFastDirect(ExecRuntimeState &state, const ExecNode
     }
 #ifdef TENZZA_PACKED_VARCHAR_130
     StoreScanSource tmp_src;
-    if (TryResolveStoreScanSource(state, leaf_scan, tmp_src)) {
+    if (ResolveStoreScanSource(state, leaf_scan, tmp_src)) {
         auto any_vx = [](const std::vector<unique_ptr<Expression>> &es) {
             for (size_t i = 0u; i < es.size(); ++i) if (es[i] && ExprHasComputedVarcharTransform(*es[i], true, false)) return true;
             return false;
@@ -1957,8 +1952,8 @@ bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root
     bool handled = false;
     {
         ScopedAggActivePlanGuard clear_plan_guard(state, nullptr);
-        handled = (!is_tier1 && TryExecuteTopNOverAggregate(state, *topn_node, stage_out)) ||
-                  TryExecutePartitionedChunkedTopNOverAgg(state, *topn_node, stage_out) ||
+        handled = (!is_tier1 && ExecuteTopNOverAggregate(state, *topn_node, stage_out)) ||
+                  ExecutePartitionedChunkedTopNOverAgg(state, *topn_node, stage_out) ||
                   ExecutePartitionedTopNOverDistinctAgg(state, *topn_node, stage_out, 0);
     }
     if (!handled) return false;

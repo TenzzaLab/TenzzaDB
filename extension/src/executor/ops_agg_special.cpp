@@ -52,7 +52,7 @@ bool PrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_n
     StoreScanSource src;
     std::vector<StoreColSpec> scan_out_specs, final_out_specs;
     if (!TryPeelCondCaseScanChain(agg_node, proj_chain, extra_filter, scan_node) ||
-        !TryResolveStoreScanSource(state, *scan_node, src) || src.total_rows == 0ULL ||
+        !ResolveStoreScanSource(state, *scan_node, src) || src.total_rows == 0ULL ||
         src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
         !ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) return false;
 
@@ -76,8 +76,8 @@ bool PrepareFusedCondCaseAggInput(ExecRuntimeState &state, const ExecNode &agg_n
     const size_t num_keys = agg_node.groups.size();
     std::unordered_map<uint32_t, DeviceColumn> resident_refs;
     bool has_sel = false; DeviceBuffer d_surv_ids, direct_bm; uint64_t surviving = src.total_rows;
-    if (!TryEvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, resident_refs,
-                                            has_sel, d_surv_ids, surviving, nullptr, false, false, true, &direct_bm)) return false;
+    if (!EvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, resident_refs,
+                                         has_sel, d_surv_ids, surviving, nullptr, false, false, true, &direct_bm, nullptr)) return false;
     if (has_sel && surviving == 0ULL) { empty_result_out = true; return true; }
     if (has_sel && !direct_bm.Empty() && surviving > src.total_rows / 4ULL && surviving > kMaxDirectRowIdsCompactVarcharRows) {
         std::vector<DeviceColumn> fcols;

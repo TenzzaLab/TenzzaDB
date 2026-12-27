@@ -76,6 +76,7 @@ bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node,
     if (!scan_node.table_filters || scan_node.table_filters->filters.empty()) {
         matched = tz->total_rows();
     } else if (scan_node.table_filters->filters.size() == 1u) {
+#ifdef TENZZA_PACKED_VARCHAR_130
         const auto &tf_entry = *scan_node.table_filters->filters.begin();
         if (tf_entry.first >= scan_node.column_ids.size() ||
             scan_node.column_ids[tf_entry.first].IsVirtualColumn()) {
@@ -95,6 +96,9 @@ bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node,
                                                       rg_op, cmp_val, matched, pruned_rgs)) {
             return false;
         }
+#else
+        return false;
+#endif
     } else {
         return false;
     }
@@ -209,7 +213,7 @@ bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node
     } else return false;
 
     StoreScanSource src; std::vector<StoreColSpec> scan_out_specs;
-    if (!TryResolveStoreScanSource(state, *scan_node, src) || !ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) return false;
+    if (!ResolveStoreScanSource(state, *scan_node, src) || !ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) return false;
 
     // 1. Zero-copy S1 LocalDict predicate-count fast path.
     const S1LocalDictAggApi &s1_api = GetS1LocalDictAggApi();
@@ -259,7 +263,7 @@ bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node
         StoreColSpec col_spec;
         if (tf_kv.second && tf_kv.second->filter_type == TableFilterType::EXPRESSION_FILTER &&
             tf_kv.first < scan_node->column_ids.size() &&
-            TryResolveStoreColSpec(src, scan_node->column_ids[tf_kv.first], col_spec) &&
+            ResolveStoreColSpec(src, scan_node->column_ids[tf_kv.first], col_spec) &&
             !col_spec.is_row_id && col_spec.dtype == TENZZA_DTYPE_VARCHAR) {
             const ExpressionFilter &ef = tf_kv.second->Cast<ExpressionFilter>();
             if (ef.expr && !IsZeroIntermediateFusedVarcharExpr(*ef.expr) &&
@@ -283,13 +287,13 @@ bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node
     if (!GetNativeAnalyticalApi().HasGroupedAgg()) return false;
     std::unordered_map<uint32_t, DeviceColumn> resident_refs; bool has_sel = false;
     DeviceBuffer d_surv, direct_bitmask; uint64_t surviving = src.total_rows; DeviceColumn pred_col;
-    if (!TryEvalStoreScanFiltersToSelection(state, src, *scan_node, mid_filter, scan_out_specs, resident_refs,
-                                            has_sel, d_surv, surviving, &pred_col, true, false, false, &direct_bitmask)) return false;
+    if (!EvalStoreScanFiltersToSelection(state, src, *scan_node, mid_filter, scan_out_specs, resident_refs,
+                                         has_sel, d_surv, surviving, &pred_col, true, false, false, &direct_bitmask, nullptr)) return false;
     uint64_t matched = src.total_rows;
     if (has_sel) {
-        if (!direct_bitmask.Empty()) { if (!TryCountBitmaskSetBitsOnGpu(state, direct_bitmask, src.total_rows, matched)) return false; }
+        if (!direct_bitmask.Empty()) { if (!CountBitmaskSetBitsOnGpu(state, direct_bitmask, src.total_rows, matched)) return false; }
         else if (pred_col.row_count == 0ULL) matched = surviving;
-        else if (!TryCountBoolTrueOnGpu(state, pred_col, matched)) return false;
+        else if (!CountBoolTrueOnGpu(state, pred_col, matched)) return false;
     }
     out_table = MakeCountStarHostTable(state, node, matched); return true;
 }

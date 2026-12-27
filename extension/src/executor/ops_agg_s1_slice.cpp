@@ -273,7 +273,7 @@ bool ExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state, const ExecNo
 
     StoreScanSource src;
     std::vector<StoreColSpec> scan_out_specs;
-    if (!TryResolveStoreScanSource(state, *scan_node, src) || (!forced_a3 && src.total_rows < 100000ULL) ||
+    if (!ResolveStoreScanSource(state, *scan_node, src) || (!forced_a3 && src.total_rows < 100000ULL) ||
         !ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) {
         return false;
     }
