@@ -11,17 +11,21 @@
 
 #include "executor/pipeline_executor.hpp"
 
-#include "executor/cancel_bridge.hpp"
 #include "executor/dag_cte_cache.hpp"
+#include "executor/expr_eval.hpp"
+#include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
-#include "executor/ops_window_ext.hpp"
+#include "executor/ops_agg_partitioned_distinct.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/cte_delim_sink.hpp"
+#include "executor/operators/fused_stage_op.hpp"
 #include "executor/operators/join_sink_probe.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/operators/window_sort_setop_sink.hpp"
 #include "executor/result_emit.hpp"
 #include "plan/exec_ir.hpp"
+#include "planner/expr_ast_analysis.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -29,6 +33,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -137,6 +143,45 @@ struct ScopedPipelineFusionBoundary {
     ~ScopedPipelineFusionBoundary() noexcept { state.active_fusion_boundary = saved; }
 };
 
+class ScopedPipelineRuntimeContext {
+public:
+    ScopedPipelineRuntimeContext(ExecRuntimeState &state,
+                                 PipelineStreamContext *stream_ctx,
+                                 PipelineBufferRegistry *buffer_registry,
+                                 cte_delim_detail::CteRegistryState *cte_registry,
+                                 AqeRuntimeDriver *aqe_driver,
+                                 uint32_t active_stream_slot)
+        : state_(state),
+          prev_stream_ctx_(state.stream_ctx),
+          prev_buffer_registry_(state.buffer_registry),
+          prev_cte_registry_(state.cte_registry),
+          prev_aqe_driver_(state.aqe_driver),
+          prev_stream_slot_(state.active_stream_slot) {
+        state_.stream_ctx = stream_ctx;
+        state_.buffer_registry = buffer_registry;
+        state_.cte_registry = cte_registry;
+        state_.aqe_driver = aqe_driver;
+        state_.active_stream_slot = active_stream_slot;
+    }
+    ~ScopedPipelineRuntimeContext() noexcept {
+        state_.stream_ctx = prev_stream_ctx_;
+        state_.buffer_registry = prev_buffer_registry_;
+        state_.cte_registry = prev_cte_registry_;
+        state_.aqe_driver = prev_aqe_driver_;
+        state_.active_stream_slot = prev_stream_slot_;
+    }
+    ScopedPipelineRuntimeContext(const ScopedPipelineRuntimeContext &) = delete;
+    ScopedPipelineRuntimeContext &operator=(const ScopedPipelineRuntimeContext &) = delete;
+
+private:
+    ExecRuntimeState &state_;
+    PipelineStreamContext *prev_stream_ctx_;
+    PipelineBufferRegistry *prev_buffer_registry_;
+    cte_delim_detail::CteRegistryState *prev_cte_registry_;
+    AqeRuntimeDriver *prev_aqe_driver_;
+    uint32_t prev_stream_slot_;
+};
+
 const char *PipelineNodeKindName(ExecNodeKind kind) {
     static const char *const kNames[] = {
         "SEQ_SCAN", "DIRECT_STORAGE_SCAN", "CHUNK_GET", "DUMMY_SCAN", "EMPTY_RESULT",
@@ -151,11 +196,10 @@ inline uint64_t TableVisibleRows(const DeviceTable &t) {
     return (t.has_filter_bitmask && t.has_filter_surviving_count) ? t.filter_surviving_count : t.row_count;
 }
 
-// Native recursive dispatcher covering ALL 23 ExecNodeKinds (0..22) via unified push-based operators.
-DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &node,
-                                      PipelineStreamContext &stream_ctx, PipelineBufferRegistry &registry,
-                                      cte_delim_detail::CteRegistryState &cte_reg_state,
-                                      AqeRuntimeDriver *aqe_driver_opt, uint32_t stream_slot) {
+} // namespace
+
+// Single unified recursive dispatcher covering ALL 23 ExecNodeKinds (0..22).
+DeviceTable ExecutePipelineNode(ExecRuntimeState &state, const ExecNode &node) {
     CheckQueryCancelled(state.exec_ctx.client);
     ScopedPipelineFusionBoundary fusion_scope(state, node);
     ScopedGpuProfileNode prof_node(state.profiler, PipelineNodeKindName(node.kind), node);
@@ -179,14 +223,14 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
     }
 
     PipelineNodeExecCallback child_cb = [&](const ExecNode &child) -> DeviceTable {
-        window_sort_setop_detail::ScopedWssActivePlanGuard reset_plan(state, nullptr);
-        return ExecutePipelineNodeNative(state, child, stream_ctx, registry, cte_reg_state, aqe_driver_opt, stream_slot);
+        ScopedActivePlanGuard reset_plan(state, nullptr);
+        return ExecutePipelineNode(state, child);
     };
 
     DeviceTable res;
     {
         ScopedSuppressActiveSipBlooms suppress_sip(state, dag_binding != nullptr);
-        window_sort_setop_detail::ScopedWssActivePlanGuard plan_guard(
+        ScopedActivePlanGuard plan_guard(
             state, node.phys_plan.cost_selected ? &node.phys_plan : nullptr);
         switch (node.kind) {
         case ExecNodeKind::SEQ_SCAN:
@@ -202,7 +246,7 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
             res = scan_source_detail::ExecuteUnifiedProjectionNodeWithCb(state, node, &child_cb); break;
         case ExecNodeKind::AGGREGATE: {
             bool custom_ok = false;
-            { window_sort_setop_detail::ScopedWssActivePlanGuard rp(state, nullptr); custom_ok = ExecuteCustomDistinctAggregateNode(state, node, res, nullptr); }
+            { ScopedActivePlanGuard rp(state, nullptr); custom_ok = ExecuteCustomDistinctAggregateNode(state, node, res, nullptr); }
             if (!custom_ok) res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, node, nullptr, nullptr, nullptr, 0);
             break;
         }
@@ -212,18 +256,53 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
         case ExecNodeKind::ASOF_JOIN:
         case ExecNodeKind::DELIM_JOIN: {
             join_sink_detail::JoinExecOptions jopts;
-            jopts.aqe_driver_opt = aqe_driver_opt; jopts.stream_ctx_opt = &stream_ctx;
-            jopts.registry_opt = &registry; jopts.stream_slot = stream_slot;
+            jopts.aqe_driver_opt = state.aqe_driver;
+            jopts.stream_ctx_opt = state.stream_ctx;
+            jopts.registry_opt = state.buffer_registry;
+            jopts.stream_slot = state.active_stream_slot;
             res = (node.kind == ExecNodeKind::DELIM_JOIN) ? GpuJoinProbeOp::ExecuteDelimJoinNode(state, node, &jopts)
                                                           : GpuJoinProbeOp::ExecuteJoinNode(state, node, &jopts);
             break;
         }
         case ExecNodeKind::DELIM_GET:
             res = DelimGetSource::ExecuteDelimGet(state, node); break;
-        case ExecNodeKind::MATERIALIZED_CTE:
-            res = MaterializedCteSink::ExecuteMaterializedCte(state, node, stream_ctx, registry, cte_reg_state, stream_slot, child_cb); break;
+        case ExecNodeKind::MATERIALIZED_CTE: {
+            std::unique_ptr<PipelineStreamContext> local_ctx;
+            std::unique_ptr<PipelineBufferRegistry> local_reg;
+            std::unique_ptr<cte_delim_detail::CteRegistryState> local_cte;
+            PipelineStreamContext *eff_ctx = state.stream_ctx;
+            PipelineBufferRegistry *eff_reg = state.buffer_registry;
+            cte_delim_detail::CteRegistryState *eff_cte = state.cte_registry;
+            if (eff_ctx == nullptr) {
+                local_ctx.reset(new PipelineStreamContext(
+                    static_cast<DeviceId>(state.device_id), 1u, state.cancel_token_handle));
+                eff_ctx = local_ctx.get();
+            }
+            if (eff_reg == nullptr) {
+                local_reg.reset(new PipelineBufferRegistry());
+                eff_reg = local_reg.get();
+            }
+            if (eff_cte == nullptr) {
+                local_cte.reset(new cte_delim_detail::CteRegistryState());
+                eff_cte = local_cte.get();
+            }
+            struct LocalRegDrain {
+                PipelineBufferRegistry *reg;
+                const PipelineStreamContext *ctx;
+                ~LocalRegDrain() noexcept {
+                    if (reg != nullptr && ctx != nullptr) reg->DrainAllOnAbort(*ctx);
+                }
+            } local_drain{local_reg.get(), eff_ctx};
+            ScopedPipelineRuntimeContext bind_cte_ctx(
+                state, eff_ctx, eff_reg, eff_cte, state.aqe_driver, state.active_stream_slot);
+            res = MaterializedCteSink::ExecuteMaterializedCte(
+                state, node, *eff_ctx, *eff_reg, *eff_cte, state.active_stream_slot, child_cb);
+            break;
+        }
         case ExecNodeKind::CTE_REF:
-            res = CteRefSource::ExecuteCteRef(state, node, &stream_ctx, &registry, &cte_reg_state, stream_slot); break;
+            res = CteRefSource::ExecuteCteRef(
+                state, node, state.stream_ctx, state.buffer_registry, state.cte_registry, state.active_stream_slot);
+            break;
         case ExecNodeKind::ORDER_BY:
         case ExecNodeKind::TOP_N:
             res = GpuSortTopNSink::ExecuteSortOrTopN(state, node, &child_cb); break;
@@ -246,8 +325,6 @@ DeviceTable ExecutePipelineNodeNative(ExecRuntimeState &state, const ExecNode &n
     prof_node.SetRowsOut(TableVisibleRows(res));
     return res;
 }
-
-} // namespace
 
 // ============================================================================
 // PipelineStreamContext
@@ -345,11 +422,6 @@ const PipelineBufferRegistry::Entry *PipelineBufferRegistry::AcquireReadOnly(uin
     auto it = entries_.find(id); return (it == entries_.end()) ? nullptr : &it->second;
 }
 bool PipelineBufferRegistry::HasBuffer(uint32_t id) const { return entries_.find(id) != entries_.end(); }
-uint32_t PipelineBufferRegistry::RemainingConsumers(uint32_t id) const { auto it = entries_.find(id); return (it == entries_.end()) ? 0u : it->second.remaining_consumers; }
-uint32_t PipelineBufferRegistry::TouchedStreamMask(uint32_t id) const { auto it = entries_.find(id); return (it == entries_.end()) ? 0u : it->second.touched_stream_mask; }
-uint64_t PipelineBufferRegistry::LiveApproxBytes() const {
-    uint64_t total = 0ULL; for (auto it = entries_.begin(); it != entries_.end(); ++it) total += it->second.approx_bytes; return total;
-}
 
 bool PipelineBufferRegistry::ReleaseConsumer(uint32_t buffer_id, const PipelineStreamContext &stream_ctx, uint32_t consumer_stream_slot) {
     auto it = entries_.find(buffer_id); if (it == entries_.end()) return false;
@@ -377,7 +449,7 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
     ExecutionContext &exec_ctx, const GpuPipelineGraph &graph, const ExecNode *root_opt,
     TenzzaExecutionMode exec_mode, DeviceId device_id, ColumnDataCollection &out_collection,
     ExecutionStats &stats_out, TenzzaClientContextState *hook_state,
-    GpuProfileCollector *profile_opt, const LegacyStageExecCallback *override_cb_opt) {
+    GpuProfileCollector *profile_opt, const PipelineExecOptions &opts) {
     GpuPipelineExecOutcome outcome;
     const bool allow_auto_cpu = (exec_mode == TenzzaExecutionMode::AUTO && !IsTenzzaRequired(exec_ctx.client));
 
@@ -389,8 +461,9 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
         throw GpuVramBudgetExceeded(req_bytes, 0ULL, "GpuVramBudgetExceeded / GPU_VRAM_OOM: " + skip_reason);
     }
 
-    const bool need_stream_ring = NeedsMultiStreamRing(exec_ctx.client, graph, root_opt);
-    PipelineStreamContext stream_ctx(device_id, need_stream_ring ? 3u : 1u, 0ULL);
+    const bool need_stream_ring = opts.use_morsel_pipeline || opts.morsel_rows > 0ULL ||
+                                  NeedsMultiStreamRing(exec_ctx.client, graph, root_opt);
+    PipelineStreamContext stream_ctx(device_id, need_stream_ring ? 3u : 1u, opts.cancel_token_handle);
     PipelineBufferRegistry registry;
     ScopedRegistryDrain abort_guard(registry, stream_ctx);
     cte_delim_detail::CteRegistryState cte_reg_state;
@@ -405,27 +478,25 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
     bool root_executed = false;
 
     auto execute_root_native = [&](uint32_t slot, uint64_t &obs_build_rows_out, bool &measured_out) {
-        if (override_cb_opt != nullptr && static_cast<bool>(*override_cb_opt)) {
-            (*override_cb_opt)(exec_ctx, *root_opt, std::string(), device_id, out_collection, stats_out, hook_state);
-            root_executed = true; measured_out = stats_out.executed_on_gpu; return;
-        }
-        ExecRuntimeState rt(exec_ctx, static_cast<int32_t>(device_id), std::string(), stats_out, hook_state);
+        ExecRuntimeState rt(exec_ctx, static_cast<int32_t>(device_id), opts.forced_variant, stats_out, hook_state);
         rt.execution_tier = graph.execution_tier; rt.profiler = profile_opt;
-        rt.cancel_token_handle = stream_ctx.CancelTokenHandle(); rt.active_stream = stream_ctx.GetStream(slot);
-        rt.active_node_plan = nullptr;
+        rt.cancel_token_handle = stream_ctx.CancelTokenHandle();
+        rt.use_morsel_pipeline = opts.use_morsel_pipeline; rt.morsel_rows = opts.morsel_rows;
+        rt.active_stream = stream_ctx.GetStream(slot); rt.active_node_plan = nullptr;
+        ScopedPipelineRuntimeContext bind_ctx(rt, &stream_ctx, &registry, &cte_reg_state, &aqe_driver, slot);
         DagCteCache dag_cache(AnalyzeExecTreeForDagCte(*root_opt));
         rt.dag_cte_cache = &dag_cache;
 
         // Declare GPU `stage_out` strictly BEFORE stack-local sync guard so StreamRing ALWAYS
         // syncs before GPU buffer destructors on normal exit or exception unwind.
         DeviceTable stage_out;
-        window_sort_setop_detail::ScopedWssStreamSyncFirstGuard stage_sync_guard(stream_ctx);
+        pipeline_detail::ScopedStreamSyncFirstGuard stage_sync_guard(stream_ctx);
 
         bool fast_handled = false; uint64_t obs_in = 0ULL, obs_grp = 0ULL, obs_bld = 0ULL;
         auto set_default_var = [&](const char *v, const char *fam) {
             if (stats_out.primary_variant.empty()) { stats_out.primary_variant = v; stats_out.primary_operator_family = fam; }
         };
-        if (IsPrimitivesEngineLoadedNow()) {
+        if (!opts.skip_fast_stage_shortcuts && IsPrimitivesEngineLoadedNow()) {
             std::vector<const ExecNode *> ops_bu; const ExecNode *leaf_scan = nullptr;
             if (scan_source_detail::UnwindLinearScanFilterProjChain(*root_opt, ops_bu, leaf_scan) && leaf_scan &&
                 scan_source_detail::ExecuteScanFilterProjStageOnPipeline(rt, *root_opt, stream_ctx, stage_out)) {
@@ -443,12 +514,13 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
                 fast_handled = true; obs_build_rows_out = obs_bld; set_default_var("join.j2_chained", "gpu_join_pipeline");
             }
         }
-        if (!fast_handled) stage_out = ExecutePipelineNodeNative(rt, *root_opt, stream_ctx, registry, cte_reg_state, &aqe_driver, slot);
+        if (!fast_handled) stage_out = ExecutePipelineNode(rt, *root_opt);
         if (stream_ctx.HasActiveRing()) stream_ctx.SyncAll();
         dag_cache.Clear(); stats_out.executed_on_gpu = true;
         if (!DrainHostBackedTableToCollection(rt, stage_out, out_collection)) {
             EnsureHostTableUploadedToGpu(rt, stage_out);
-            FastDownloadTableToCollection(exec_ctx.client, stage_out, static_cast<int32_t>(device_id), stream_ctx.CancelTokenHandle(), out_collection);
+            ScopedGpuProfileSpan d2h_span(rt.profiler, TENZZA_PROF_SPAN_D2H);
+            FastDownloadTableToCollection(exec_ctx.client, stage_out, static_cast<int32_t>(device_id), rt.cancel_token_handle, out_collection);
         }
         root_executed = true; measured_out = true;
     };
@@ -511,6 +583,305 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
         registry.DrainAllOnAbort(stream_ctx); throw;
     }
 }
+
+namespace agg_sink_detail {
+
+namespace {
+
+const ExecNode *PeelOuterProjs(const ExecNode &root, std::vector<const ExecNode *> &outer_projs) {
+    outer_projs.clear();
+    const ExecNode *cur = &root;
+    while (cur && cur->kind == ExecNodeKind::PROJECTION && outer_projs.size() < 4u &&
+           cur->children.size() == 1u && cur->children[0]) {
+        outer_projs.push_back(cur);
+        cur = cur->children[0].get();
+    }
+    return cur;
+}
+
+bool UnwindOuterProjsToTopNOverAgg(const ExecNode &root,
+                                   std::vector<const ExecNode *> &outer_projs,
+                                   const ExecNode *&topn_out, const ExecNode *&agg_out) {
+    const ExecNode *cur = PeelOuterProjs(root, outer_projs);
+    if (!cur || cur->kind != ExecNodeKind::TOP_N || cur->children.size() != 1u || !cur->children[0]) {
+        return false;
+    }
+    topn_out = cur;
+    auto skip_p = [](const ExecNode *n) -> const ExecNode * {
+        for (int h = 0; h < 6 && n && n->kind == ExecNodeKind::PROJECTION &&
+                        n->children.size() == 1u && n->children[0];
+             ++h) {
+            n = n->children[0].get();
+        }
+        return n;
+    };
+    const ExecNode *inner = skip_p(cur->children[0].get());
+    if (inner && inner->kind == ExecNodeKind::FILTER && inner->children.size() == 1u &&
+        inner->children[0]) {
+        inner = skip_p(inner->children[0].get());
+    }
+    if (!inner || inner->kind != ExecNodeKind::AGGREGATE) return false;
+    agg_out = inner;
+    return true;
+}
+
+struct ScopedMorselStageRecursionGuard {
+    ExecRuntimeState &st;
+    bool prev_morsel;
+    DagCteCache *prev_dag;
+    explicit ScopedMorselStageRecursionGuard(ExecRuntimeState &s)
+        : st(s), prev_morsel(s.use_morsel_pipeline), prev_dag(s.dag_cte_cache) {
+        st.use_morsel_pipeline = false;
+        st.dag_cte_cache = nullptr;
+    }
+    ~ScopedMorselStageRecursionGuard() {
+        st.use_morsel_pipeline = prev_morsel;
+        st.dag_cte_cache = prev_dag;
+    }
+    ScopedMorselStageRecursionGuard(const ScopedMorselStageRecursionGuard &) = delete;
+    ScopedMorselStageRecursionGuard &operator=(const ScopedMorselStageRecursionGuard &) = delete;
+};
+
+void PackDeviceTableAsGpuMorsel(DeviceTable &&tbl, uint64_t mid, DeviceId dev, TenzzaStream stream,
+                                uint32_t slot, bool single_res, GpuMorsel &out) {
+    out = GpuMorsel();
+    out.morsel_id = mid;
+    out.device_id = dev;
+    out.stream = stream;
+    out.stream_slot = slot;
+    out.row_count = tbl.row_count;
+    out.is_single_resident_morsel = single_res;
+    out.bindings = std::move(tbl.bindings);
+    out.columns.reserve(tbl.columns.size());
+    for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+        ColumnSlice sl;
+        sl.column = std::move(tbl.columns[c]);
+        sl.row_count = tbl.row_count;
+        sl.device_id = dev;
+        out.columns.push_back(std::move(sl));
+    }
+    if (tbl.has_filter_bitmask && !tbl.filter_bitmask.Empty()) {
+        out.filter_bitmask = StreamScopedDeviceBuf(std::move(tbl.filter_bitmask), 0ULL, slot, 0ULL, dev);
+        out.has_filter_bitmask = true;
+        out.surviving_rows = tbl.has_filter_surviving_count ? tbl.filter_surviving_count
+                                                            : std::numeric_limits<uint64_t>::max();
+    } else {
+        out.surviving_rows = tbl.row_count;
+    }
+    if (!tbl.filter_surviving_row_ids.Empty()) {
+        out.row_ids = StreamScopedDeviceBuf(std::move(tbl.filter_surviving_row_ids), 0ULL, slot, 0ULL, dev);
+        out.has_row_ids = true;
+    }
+}
+
+bool ShouldYieldStreamingAggToFastDirect(ExecRuntimeState &state, const ExecNode &agg_node,
+                                         const std::vector<const ExecNode *> &inner_ops,
+                                         const ExecNode &leaf_scan,
+                                         const ops_detail::GroupedAggExecOptions *override_opts) {
+    if (IsAggTier1Base(state, &agg_node.phys_plan) || !state.forced_variant.empty() ||
+        leaf_scan.kind != ExecNodeKind::SEQ_SCAN ||
+        scan_source_detail::ReadConfiguredMorselRows(state.exec_ctx.client) != 0ULL) {
+        return false;
+    }
+    if (ops_detail::ShouldYieldMorselAggToDictLift(state, agg_node, inner_ops, leaf_scan, override_opts)) {
+        return true;
+    }
+    if (ast_analysis::IsAllCountStarAggNode(agg_node, false)) return true;
+    ops_detail::LocalDictPreAggPlan tmp_ld;
+    if (ops_detail::AnalyzeLocalDictPreAggPlan(state, agg_node, tmp_ld)) return true;
+    const bool no_sec_tb = (!override_opts || (override_opts->sec_tiebreak_flags & 0x01u) == 0u);
+    if (!agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && no_sec_tb) {
+        const bool pruned = (override_opts && (override_opts->has_limit || override_opts->min_group_count > 1ULL));
+        const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd_bundle =
+            GetPrebuiltFdStrippedAggPlan(agg_node.phys_plan);
+        if (fd_bundle && (pruned ? (fd_bundle->pruned != nullptr) : (fd_bundle->unpruned != nullptr))) {
+            return true;
+        }
+    }
+#ifdef TENZZA_PACKED_VARCHAR_130
+    ops_detail::StoreScanSource tmp_src;
+    if (ops_detail::ResolveStoreScanSource(state, leaf_scan, tmp_src)) {
+        auto any_vx = [](const std::vector<unique_ptr<Expression>> &es) {
+            for (size_t i = 0u; i < es.size(); ++i) {
+                if (es[i] && ExprHasComputedVarcharTransform(*es[i], true, false)) return true;
+            }
+            return false;
+        };
+        bool has_vx = any_vx(agg_node.groups) || any_vx(agg_node.expressions);
+        for (size_t i = 0u; !has_vx && i < inner_ops.size(); ++i) {
+            if (inner_ops[i] && any_vx(inner_ops[i]->expressions)) has_vx = true;
+        }
+        if (!has_vx) return true;
+    }
+#endif
+    return false;
+}
+
+} // namespace
+
+bool ExecuteStreamingMorselAggDirect(ExecRuntimeState &state, const ExecNode &agg_node,
+                                     AqeRuntimeDriver *aqe_driver_opt,
+                                     const ops_detail::GroupedAggExecOptions *override_opts,
+                                     DeviceTable &out_table) {
+    if (!state.use_morsel_pipeline || !state.forced_variant.empty() ||
+        agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
+        !agg_node.children[0] || agg_node.has_extended_aggs || agg_node.has_grouping_sets) {
+        return false;
+    }
+    std::vector<const ExecNode *> inner_ops;
+    const ExecNode *leaf_scan = nullptr;
+    if (!scan_source_detail::UnwindLinearScanFilterProjChain(*agg_node.children[0], inner_ops, leaf_scan) ||
+        !leaf_scan) {
+        return false;
+    }
+    MorselMode mode = MorselMode::WholeResident;
+    uint64_t mrows = 0ULL;
+    uint32_t nstreams = 2u;
+    if (ShouldYieldStreamingAggToFastDirect(state, agg_node, inner_ops, *leaf_scan, override_opts) ||
+        !scan_source_detail::ResolveUnifiedMorselPlan(state, *leaf_scan, mode, mrows, nstreams) ||
+        mode != MorselMode::StreamingRowGroup) {
+        return false;
+    }
+    PipelineStreamContext stream_ctx(static_cast<DeviceId>(state.device_id), nstreams, state.cancel_token_handle);
+    uint64_t obs_in = 0ULL, obs_g = 0ULL;
+    return ExecuteScanFilterAggStageOnPipeline(state, agg_node, stream_ctx, aqe_driver_opt, out_table,
+                                               obs_in, obs_g, override_opts, true);
+}
+
+bool ExecuteScanFilterAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node,
+                                         PipelineStreamContext &stream_ctx,
+                                         AqeRuntimeDriver *aqe_driver_opt,
+                                         DeviceTable &out_table,
+                                         uint64_t &observed_input_rows_out,
+                                         uint64_t &observed_groups_out,
+                                         const ops_detail::GroupedAggExecOptions *override_opts,
+                                         bool require_streaming) {
+    std::vector<const ExecNode *> outer_projs;
+    const ExecNode *agg_node = PeelOuterProjs(root_node, outer_projs);
+    if (!agg_node || agg_node->kind != ExecNodeKind::AGGREGATE || agg_node->children.size() != 1u ||
+        !agg_node->children[0]) {
+        return false;
+    }
+    std::vector<const ExecNode *> inner_ops;
+    const ExecNode *leaf_scan = nullptr;
+    if (!scan_source_detail::UnwindLinearScanFilterProjChain(*agg_node->children[0], inner_ops, leaf_scan) ||
+        !leaf_scan) {
+        return false;
+    }
+
+    ScopedActivePlanGuard plan_guard(state, &agg_node->phys_plan);
+    MorselMode mode = MorselMode::WholeResident;
+    uint64_t mrows = 0ULL;
+    uint32_t nstreams = 2u;
+    (void)scan_source_detail::ResolveUnifiedMorselPlan(state, *leaf_scan, mode, mrows, nstreams);
+    const DeviceId dev = static_cast<DeviceId>(state.device_id);
+    const int32_t dev_i32 = static_cast<int32_t>(dev);
+    // GPU locals declared strictly BEFORE sync_guard so SyncAllNoThrow runs before GPU frees.
+    DeviceTable agg_out, morsel;
+    GpuAggSink sink(state, *agg_node, agg_node->phys_plan, dev, stream_ctx.GetStream(0u),
+                    override_opts, aqe_driver_opt, 0);
+    pipeline_detail::ScopedStreamSyncFirstGuard sync_guard(stream_ctx);
+
+    const bool yield_fast = !require_streaming &&
+                            ShouldYieldStreamingAggToFastDirect(state, *agg_node, inner_ops, *leaf_scan, override_opts);
+    const bool can_stream = (!yield_fast && mode == MorselMode::StreamingRowGroup && sink.CanDecomposeRollingMerge() &&
+                             !agg_node->has_extended_aggs && !agg_node->has_grouping_sets);
+    if (require_streaming && !can_stream) return false;
+
+    if (can_stream) {
+        // Construct GpuScanSource BEFORE clearing use_morsel_pipeline (keeps StreamingRowGroup);
+        // pass stacked_filter_opt=nullptr and keep ALL inner_ops intact for non-SEQ_SCAN leaves too.
+        GpuScanSource src(state, *leaf_scan, nullptr, &leaf_scan->phys_plan, true);
+        pipeline_detail::ScopedStreamSyncFirstGuard scan_sync_guard(stream_ctx);
+        ScopedMorselStageRecursionGuard rec_guard(state);
+        const fused_stage_op::FusedStageExecContext fctx(state, &agg_node->phys_plan);
+        uint64_t cur_mrows = (mrows > 0ULL) ? mrows : 1966080ULL;
+        const uint64_t kAlign = 16384ULL, kFloor = 16384ULL;
+        uint32_t midx = 0u;
+        bool single_res = false;
+        while (src.NextDeviceTableMorsel(dev, stream_ctx.GetStream(midx % stream_ctx.NumStreams()),
+                                         midx % stream_ctx.NumStreams(), cur_mrows, morsel, single_res)) {
+            CheckQueryCancelled(state.exec_ctx.client);
+            const uint32_t slot = midx % stream_ctx.NumStreams();
+            TenzzaStream strm = stream_ctx.GetStream(slot);
+            bool overflow_consumed = false;
+            if (morsel.row_count > 0ULL && !inner_ops.empty()) {
+                try {
+                    ScopedActivePlanGuard inner_plan_guard(state, nullptr);
+                    DeviceTable next = scan_source_detail::ApplyLinearUnaryOpsOnMorsel(state, inner_ops, ShareTable(morsel));
+                    morsel = std::move(next);
+                } catch (const FlatVarcharOverflowException &) {
+                    EnsureHostTableUploadedToGpu(state, morsel);
+                    EnsureCompactedOnGpu(morsel, dev_i32);
+                    const uint64_t total_m = morsel.row_count;
+                    const uint64_t init_sub = std::max<uint64_t>(kFloor, ((total_m / 2ULL) / kAlign) * kAlign);
+                    fused_stage_op::StreamChunkedRowsWithOverflowRetry(
+                        fctx, total_m, init_sub, kFloor, kAlign, "scan_filter_agg_morsel",
+                        [&](uint64_t pos, uint64_t chunk_n) {
+                            ScopedActivePlanGuard inner_plan_guard(state, nullptr);
+                            DeviceTable sub = scan_source_detail::ApplyLinearUnaryOpsOnMorsel(
+                                state, inner_ops, SliceTable(morsel, pos, chunk_n, dev_i32));
+                            if (sub.row_count > 0ULL) {
+                                GpuMorsel gm;
+                                PackDeviceTableAsGpuMorsel(std::move(sub), midx, dev, strm, slot, false, gm);
+                                sink.ConsumeMorsel(dev, strm, slot, std::move(gm));
+                            }
+                        });
+                    if (cur_mrows > kFloor) cur_mrows = std::max<uint64_t>(kFloor, ((cur_mrows / 2ULL) / kAlign) * kAlign);
+                    morsel = DeviceTable();
+                    overflow_consumed = true;
+                }
+            }
+            if (!overflow_consumed && morsel.row_count > 0ULL) {
+                GpuMorsel gm;
+                PackDeviceTableAsGpuMorsel(std::move(morsel), midx, dev, strm, slot, single_res && src.IsExhausted(), gm);
+                sink.ConsumeMorsel(dev, strm, slot, std::move(gm));
+            }
+            morsel = DeviceTable();
+            stream_ctx.SyncSlot(slot);
+            ++midx;
+        }
+        stream_ctx.SyncAll();
+        agg_out = sink.FinalizeTable(dev, stream_ctx.GetStream(0u), nullptr, 0u, 0u);
+    } else {
+        agg_out = sink.ExecuteDirect(nullptr, nullptr);
+    }
+    agg_out = ApplyProjChain(state, outer_projs, std::move(agg_out));
+    observed_input_rows_out = sink.TotalRowsSeen();
+    observed_groups_out = agg_out.row_count;
+    out_table = std::move(agg_out);
+    return true;
+}
+
+bool ExecuteTopNAggStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node,
+                                   PipelineStreamContext &stream_ctx,
+                                   AqeRuntimeDriver *aqe_driver_opt,
+                                   DeviceTable &out_table,
+                                   uint64_t &observed_input_rows_out,
+                                   uint64_t &observed_groups_out) {
+    (void)aqe_driver_opt;
+    std::vector<const ExecNode *> outer_projs;
+    const ExecNode *topn_node = nullptr, *agg_node = nullptr;
+    if (!UnwindOuterProjsToTopNOverAgg(root_node, outer_projs, topn_node, agg_node)) return false;
+    const bool is_tier1 = IsAggTier1Base(state, &topn_node->phys_plan) || IsAggTier1Base(state, &agg_node->phys_plan);
+    DeviceTable stage_out;
+    pipeline_detail::ScopedStreamSyncFirstGuard sync_guard(stream_ctx);
+    bool handled = false;
+    {
+        ScopedActivePlanGuard clear_plan_guard(state, nullptr);
+        handled = (!is_tier1 && ops_detail::ExecuteTopNOverAggregate(state, *topn_node, stage_out)) ||
+                  ExecutePartitionedChunkedTopNOverAgg(state, *topn_node, stage_out) ||
+                  ops_detail::ExecutePartitionedTopNOverDistinctAgg(state, *topn_node, stage_out, 0);
+    }
+    if (!handled) return false;
+    stage_out = ApplyProjChain(state, outer_projs, std::move(stage_out));
+    observed_input_rows_out = stage_out.row_count;
+    observed_groups_out = stage_out.row_count;
+    out_table = std::move(stage_out);
+    return true;
+}
+
+} // namespace agg_sink_detail
 
 } // namespace tenzza
 } // namespace duckdb

@@ -3,10 +3,11 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #pragma once
 
-#include "runtime/gpu_compat.hpp"
+#include "common/port/gpu_qualifiers.hpp"
+#include "common/storage_views/fixed_comp_codec.hpp"
 #include "storage/column_store_internal.hpp"
-#include "tenzza_types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -26,15 +27,7 @@ struct FixedCompCursorView {
     uint8_t _pad = 0u;
 };
 
-struct FixedCompBpGroupHeader {
-    uint8_t mode = 0u;
-    uint8_t bit_width = 0u;
-    uint16_t _pad = 0u;
-    uint32_t payload_off = 0u;
-    uint64_t frame_raw = 0ULL;
-    uint64_t const_raw = 0ULL;
-    uint64_t delta_raw = 0ULL;
-};
+using FixedCompBpGroupHeader = tenzza::common::storage_views::fixed_comp::BpGroupHeader;
 
 // Per-thread stateful cursor caching segment, RLE run, and BP group header for O(1)
 // amortized sequential or clustered random access without materializing a flat copy.
@@ -48,7 +41,7 @@ struct FixedCompSegmentCursor {
     uint32_t bp_group = 0xFFFFFFFFu;
     FixedCompBpGroupHeader bp_hdr{};
 
-    __host__ __device__ __forceinline__ void Reset() {
+    TENZZA_HD TENZZA_FORCEINLINE void Reset() {
         seg_idx = 0xFFFFFFFFu;
         seg_row_start = 0ULL;
         seg_row_end = 0ULL;
@@ -62,37 +55,22 @@ struct FixedCompSegmentCursor {
 
 namespace cursor_detail {
 
-constexpr uint32_t kCursorBpGroupSize = 2048u;
+inline constexpr uint32_t kCursorBpGroupSize =
+    tenzza::common::storage_views::fixed_comp::kBpGroupSize;
 
-__host__ __device__ __forceinline__ uint32_t ReadU32Unaligned(const uint8_t *p) {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
-           (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+TENZZA_HD TENZZA_FORCEINLINE uint64_t ReadRawWidth(const uint8_t *p, uint8_t width) {
+    return tenzza::common::storage_views::fixed_comp::ReadUnalignedRawU(p, width);
 }
 
-__host__ __device__ __forceinline__ uint64_t ReadRawWidth(const uint8_t *p, uint8_t width) {
-    if (width == 1u) return static_cast<uint64_t>(p[0]);
-    if (width == 2u) return static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 8u);
-    if (width == 4u) return static_cast<uint64_t>(ReadU32Unaligned(p));
-    return static_cast<uint64_t>(ReadU32Unaligned(p)) |
-           (static_cast<uint64_t>(ReadU32Unaligned(p + 4u)) << 32u);
-}
-
-__host__ __device__ __forceinline__ uint64_t MaskWidthBits(uint64_t raw, uint8_t width) {
+TENZZA_HD TENZZA_FORCEINLINE uint64_t MaskWidthBits(uint64_t raw, uint8_t width) {
     if (width == 1u) return raw & 0xFFULL;
     if (width == 2u) return raw & 0xFFFFULL;
     if (width == 4u) return raw & 0xFFFFFFFFULL;
     return raw;
 }
 
-__host__ __device__ __forceinline__ int64_t SignExtendWidth(uint64_t raw, uint8_t width) {
-    if (width == 1u) return static_cast<int64_t>(static_cast<int8_t>(raw & 0xFFULL));
-    if (width == 2u) return static_cast<int64_t>(static_cast<int16_t>(raw & 0xFFFFULL));
-    if (width == 4u) return static_cast<int64_t>(static_cast<int32_t>(raw & 0xFFFFFFFFULL));
-    return static_cast<int64_t>(raw);
-}
-
-__host__ __device__ __forceinline__ uint32_t FindSegmentBinary(const FixedCompSegDesc *d_segs,
-                                                               uint32_t num_segs, uint64_t row) {
+TENZZA_HD TENZZA_FORCEINLINE uint32_t FindSegmentBinary(const FixedCompSegDesc *d_segs,
+                                                        uint32_t num_segs, uint64_t row) {
     uint32_t lo = 0u;
     uint32_t hi = num_segs;
     while (lo + 1u < hi) {
@@ -106,9 +84,8 @@ __host__ __device__ __forceinline__ uint32_t FindSegmentBinary(const FixedCompSe
     return lo;
 }
 
-__host__ __device__ __forceinline__ uint32_t FindRleRunBinary(const uint32_t *prefix,
-                                                              uint32_t entry_count,
-                                                              uint32_t local_row) {
+TENZZA_HD TENZZA_FORCEINLINE uint32_t FindRleRunBinary(const uint32_t *prefix,
+                                                       uint32_t entry_count, uint32_t local_row) {
     uint32_t lo = 1u;
     uint32_t hi = entry_count;
     while (lo < hi) {
@@ -122,62 +99,22 @@ __host__ __device__ __forceinline__ uint32_t FindRleRunBinary(const uint32_t *pr
     return (lo > 0u) ? (lo - 1u) : 0u;
 }
 
-__host__ __device__ __forceinline__ FixedCompBpGroupHeader DecodeBpGroupHeader(
+TENZZA_HD TENZZA_FORCEINLINE FixedCompBpGroupHeader DecodeBpGroupHeader(
     const uint8_t *seg_base, const FixedCompSegDesc &seg, uint32_t g) {
-    FixedCompBpGroupHeader h{};
-    const uint32_t enc = ReadU32Unaligned(seg_base + (seg.aux_off - (g + 1u) * 4u));
-    h.mode = static_cast<uint8_t>(enc >> 24u);
-    const uint32_t off = enc & 0x00FFFFFFu;
-    const uint8_t *gptr = seg_base + off;
-    const uint8_t w = seg.src_width;
-    const uint32_t max_bits = static_cast<uint32_t>(w) * 8u;
-    if (h.mode == TENZZA_BP_CONSTANT) {
-        h.const_raw = ReadRawWidth(gptr, w);
-        h.payload_off = off + w;
-    } else if (h.mode == TENZZA_BP_CONSTANT_DELTA) {
-        h.frame_raw = ReadRawWidth(gptr, w);
-        h.const_raw = ReadRawWidth(gptr + w, w);
-        h.payload_off = off + 2u * w;
-    } else if (h.mode == TENZZA_BP_FOR) {
-        h.frame_raw = ReadRawWidth(gptr, w);
-        uint32_t bw = static_cast<uint32_t>(ReadRawWidth(gptr + w, w));
-        h.bit_width = static_cast<uint8_t>(bw > max_bits ? max_bits : bw);
-        h.payload_off = off + 2u * w;
-    } else if (h.mode == TENZZA_BP_DELTA_FOR) {
-        h.frame_raw = ReadRawWidth(gptr, w);
-        uint32_t bw = static_cast<uint32_t>(ReadRawWidth(gptr + w, w));
-        h.bit_width = static_cast<uint8_t>(bw > max_bits ? max_bits : bw);
-        h.delta_raw = ReadRawWidth(gptr + 2u * w, w);
-        h.payload_off = off + 3u * w;
-    } else {
-        h.payload_off = off;
-    }
-    return h;
+    return tenzza::common::storage_views::fixed_comp::DecodeBpGroupHeader(seg_base, seg, g);
 }
 
-__host__ __device__ __forceinline__ uint64_t ExtractBpU64(const uint8_t *packed, uint32_t gi,
-                                                          uint32_t bw) {
-    if (bw == 0u) return 0ULL;
-    const uint8_t *sub_ptr = packed + static_cast<size_t>(gi >> 5u) * 4u * bw;
-    const uint32_t bit_pos = (gi & 31u) * bw;
-    const uint32_t widx = bit_pos >> 5u;
-    const uint32_t shift = bit_pos & 31u;
-    uint64_t val = static_cast<uint64_t>(ReadU32Unaligned(sub_ptr + widx * 4u)) >> shift;
-    if (shift + bw > 32u) {
-        val |= static_cast<uint64_t>(ReadU32Unaligned(sub_ptr + (widx + 1u) * 4u)) << (32u - shift);
-    }
-    if (shift + bw > 64u) {
-        val |= static_cast<uint64_t>(ReadU32Unaligned(sub_ptr + (widx + 2u) * 4u)) << (64u - shift);
-    }
-    if (bw < 64u) val &= (1ULL << bw) - 1ULL;
-    return val;
+TENZZA_HD TENZZA_FORCEINLINE uint64_t ExtractBpU64(const uint8_t *packed, uint32_t gi,
+                                                   uint32_t bw) {
+    return tenzza::common::storage_views::fixed_comp::ExtractBpU64FromBytes(
+        packed, gi >> 5u, gi & 31u, bw);
 }
 
 } // namespace cursor_detail
 
 // Reads raw width-masked bits for `row` directly from compressed FixedComp segments.
 // Returns true iff row is valid (non-NULL); returns false on NULL or out-of-range row.
-__host__ __device__ __forceinline__ bool ReadFixedCompRawWithCursor(
+TENZZA_HD TENZZA_FORCEINLINE bool ReadFixedCompRawWithCursor(
     const FixedCompCursorView &fc, uint64_t row, FixedCompSegmentCursor *cur, uint64_t &raw_out,
     uint8_t *seg_width_out = nullptr) {
     raw_out = 0ULL;
@@ -199,14 +136,10 @@ __host__ __device__ __forceinline__ bool ReadFixedCompRawWithCursor(
     }
     const auto &seg = fc.d_segs[sidx];
     if (seg_width_out != nullptr) *seg_width_out = seg.src_width;
-    if (seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL ||
-        seg.valid_kind == TENZZA_VALID_ALL_NULL) {
-        return false;
-    }
+    if (seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL) return false;
     const uint32_t lr = static_cast<uint32_t>(row - seg.row_start);
-    if (seg.valid_kind == TENZZA_VALID_BITMASK) {
-        const uint64_t *vw = fc.d_valid_bits + (seg.valid_off >> 3u);
-        if (((vw[lr >> 6u] >> (lr & 63u)) & 1ULL) == 0ULL) return false;
+    if (!tenzza::common::storage_views::fixed_comp::SegRowValid(seg, fc.d_valid_bits, lr)) {
+        return false;
     }
     const uint8_t w = seg.src_width;
     if (seg.encoding == TENZZA_FIXED_SEG_CONST_VAL) {
@@ -281,7 +214,7 @@ __host__ __device__ __forceinline__ bool ReadFixedCompRawWithCursor(
 }
 
 // Reads a sign- or zero-extended 64-bit integer value using FixedCompSegmentCursor.
-__host__ __device__ __forceinline__ bool ReadFixedCompI64WithCursor(
+TENZZA_HD TENZZA_FORCEINLINE bool ReadFixedCompI64WithCursor(
     const FixedCompCursorView &fc, uint64_t row, FixedCompSegmentCursor *cur, int64_t &val_out) {
     uint64_t raw = 0ULL;
     uint8_t sw = fc.src_width;
@@ -289,8 +222,7 @@ __host__ __device__ __forceinline__ bool ReadFixedCompI64WithCursor(
         val_out = 0LL;
         return false;
     }
-    val_out = (fc.is_signed != 0u) ? cursor_detail::SignExtendWidth(raw, sw)
-                                   : static_cast<int64_t>(raw);
+    val_out = tenzza::common::storage_views::fixed_comp::ExtendFixedRaw(raw, sw, fc.is_signed);
     return true;
 }
 

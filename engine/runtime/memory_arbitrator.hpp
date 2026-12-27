@@ -54,7 +54,6 @@ public:
     uint64_t ExplicitBudgetBytes() const noexcept;
     uint64_t CachedIdleBytes() const noexcept;
     uint64_t TrimIdleByBytes(uint64_t target_free_bytes);
-    uint64_t TrimIdleToKeepBytes(uint64_t keep_bytes);
     uint64_t ColdUploadHeadroomBytes() const noexcept;
 
 private:

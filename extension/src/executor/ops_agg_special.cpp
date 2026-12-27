@@ -6,6 +6,7 @@
 #include "executor/ops_internal.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/expr_eval.hpp"
@@ -20,6 +21,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
@@ -352,6 +354,231 @@ bool ExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode &n
     return true;
 }
 
+// Thin GPU executor for Functional-Dependency & Constant Group-Key Stripping;
+// consumes the plan-time pre-built `PrebuiltFdStrippedAggPlan` attached onto
+// `PhysicalNodePlan` by `planner/gpu_post_optimizer.cpp` (zero runtime AST probing).
+bool ExecuteAggregateWithStrippedGroupKeys(ExecRuntimeState &state, const ExecNode &node,
+                                           const GroupedAggExecOptions *override_opts,
+                                           CapturedAggWorkTable *captured_work_out,
+                                           DeviceTable &out_table) {
+    const bool pruned = (override_opts && (override_opts->has_limit || override_opts->min_group_count > 1ULL));
+    const std::shared_ptr<const PrebuiltFdStrippedAggPlan> fd_bundle =
+        GetPrebuiltFdStrippedAggPlan(node.phys_plan);
+    const FdStrippedAggPlan *plan =
+        fd_bundle ? (pruned ? fd_bundle->pruned.get() : fd_bundle->unpruned.get()) : nullptr;
+    if (plan == nullptr) return false;
+
+    DeviceTable reduced_out = ExecuteAggregateNodeImpl(state, plan->reduced_agg, override_opts, nullptr);
+    if (captured_work_out) captured_work_out->valid = false;
+    const uint64_t g_rows = reduced_out.row_count;
+    if (g_rows == 0ULL) {
+        out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+        return true;
+    }
+
+    const size_t num_keys = node.groups.size(), num_aggs = node.expressions.size();
+    const idx_t kDummy = std::numeric_limits<idx_t>::max();
+    DeviceTable eval_tbl;
+    eval_tbl.row_count = g_rows;
+    eval_tbl.device_id = state.device_id;
+    std::unordered_map<idx_t, idx_t> ref_to_slot;
+    for (size_t i = 0u; i < plan->kept_orig_indices.size(); ++i) {
+        const size_t ok = plan->kept_orig_indices[i];
+        if (!plan->is_canonical_bare[ok]) continue;
+        const Expression &ek = *plan->resolved_keys[ok];
+        if (ek.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            eval_tbl.bindings.push_back(ek.Cast<BoundColumnRefExpression>().binding);
+            eval_tbl.columns.push_back(ShareColumn(reduced_out.columns[i]));
+        } else if (ek.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const idx_t slot = static_cast<idx_t>(eval_tbl.columns.size());
+            ref_to_slot[ek.Cast<BoundReferenceExpression>().index] = slot;
+            eval_tbl.bindings.push_back(ColumnBinding(kDummy, slot));
+            eval_tbl.columns.push_back(ShareColumn(reduced_out.columns[i]));
+        }
+    }
+    if (eval_tbl.columns.empty() && !reduced_out.columns.empty()) {
+        eval_tbl.bindings.push_back(ColumnBinding(kDummy, 0u));
+        eval_tbl.columns.push_back(ShareColumn(reduced_out.columns[0]));
+    }
+
+    DeviceTable out;
+    out.row_count = g_rows;
+    out.device_id = state.device_id;
+    out.bindings = node.output_bindings;
+    out.columns.reserve(num_keys + num_aggs);
+    for (size_t k = 0u; k < num_keys; ++k) {
+        if (plan->strip_kinds[k] == FdStripKeyKind::KEEP_KEY) {
+            out.columns.push_back(std::move(reduced_out.columns[plan->orig_k_to_kept_pos[k]]));
+            continue;
+        }
+        const Expression &ek = *plan->resolved_keys[k];
+        DeviceColumn scol;
+        if (ek.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            scol = MakeConstantColumnOnGpu(ek.Cast<BoundConstantExpression>().value,
+                                           node.output_types[k], g_rows, state.device_id);
+        } else if (ek.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            auto bit = plan->canonical_bare_bind_to_orig_k.find(
+                PackBindingKey(ek.Cast<BoundColumnRefExpression>().binding));
+            if (bit != plan->canonical_bare_bind_to_orig_k.end()) {
+                const size_t bk = bit->second;
+                scol = ShareColumn(bk < out.columns.size()
+                                       ? out.columns[bk]
+                                       : reduced_out.columns[plan->orig_k_to_kept_pos[bk]]);
+            } else {
+                unique_ptr<Expression> ev = ek.Copy();
+                if (!ref_to_slot.empty()) (void)RemapBoundRefsAllowColRefInPlace(*ev, ref_to_slot);
+                scol = EvaluateExprOnGpu(state, eval_tbl, *ev, ExprLoweringSite::GROUP_BY_KEY);
+            }
+        } else {
+            unique_ptr<Expression> ev = ek.Copy();
+            if (!ref_to_slot.empty()) (void)RemapBoundRefsAllowColRefInPlace(*ev, ref_to_slot);
+            scol = EvaluateExprOnGpu(state, eval_tbl, *ev, ExprLoweringSite::GROUP_BY_KEY);
+        }
+        if (scol.logical_type != node.output_types[k]) {
+            TenzzaDType dt = scol.dtype;
+            TryMapLogicalTypeToBridgeDType(node.output_types[k], dt);
+            if (scol.dtype != dt) scol = CastColumnOnGpu(state, scol, node.output_types[k]);
+            else scol.logical_type = node.output_types[k];
+        }
+        out.columns.push_back(std::move(scol));
+    }
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        out.columns.push_back(std::move(reduced_out.columns[plan->kept_orig_indices.size() + a]));
+    }
+    out_table = std::move(out);
+    return true;
+}
+
 } // namespace ops_detail
+
+namespace agg_sink_detail {
+
+void RunMultiBatchAggSplit(ExecRuntimeState &state, const DeviceTable &work_table,
+                           const std::vector<TenzzaAggKeySpec> &key_specs,
+                           const std::vector<TenzzaAggSpec> &agg_specs,
+                           const std::vector<LogicalType> &out_agg_types,
+                           const std::vector<TenzzaDType> &out_agg_dtypes,
+                           const std::vector<uint64_t> &out_agg_vcaps,
+                           int32_t variant_hint, const GroupedAggExecOptions &eff_opts,
+                           bool *vt_ptr, std::vector<DeviceColumn> &out_key_cols,
+                           std::vector<DeviceColumn> &out_agg_cols, TenzzaAggResultDesc &res_desc) {
+    const size_t num_keys = key_specs.size();
+    GroupedAggExecOptions bopts = eff_opts;
+    if (num_keys > 0u) ClearAggLimitOptions(bopts);
+    std::vector<TenzzaSortKeySpec> aks;
+    const TenzzaSortPlanDesc aplan = BuildAscAlignSortPlan(num_keys, aks);
+
+    out_agg_cols.reserve(agg_specs.size());
+    uint64_t expected_g = 0ULL;
+    for (size_t off = 0u; off < agg_specs.size(); off += TENZZA_AGG_MAX_AGGS) {
+        CheckQueryCancelled(state.exec_ctx.client);
+        const size_t end = std::min(off + static_cast<size_t>(TENZZA_AGG_MAX_AGGS), agg_specs.size());
+        std::vector<TenzzaAggSpec> ss(agg_specs.begin() + off, agg_specs.begin() + end);
+        std::vector<LogicalType> st(out_agg_types.begin() + off, out_agg_types.begin() + end);
+        std::vector<TenzzaDType> sd(out_agg_dtypes.begin() + off, out_agg_dtypes.begin() + end);
+        std::vector<uint64_t> sv(out_agg_vcaps.begin() + off, out_agg_vcaps.begin() + end);
+        DeviceBuffer srep;
+        std::vector<DeviceColumn> skc, sac;
+        TenzzaAggResultDesc sdesc;
+        RunGroupedAggWithRetry(state, work_table, key_specs, ss, st, sd, sv, variant_hint, true,
+                               &bopts, srep, skc, sac, sdesc, nullptr, nullptr, nullptr, vt_ptr);
+        if (vt_ptr && *vt_ptr) return;
+        if (num_keys == 0u) {
+            res_desc = sdesc;
+            for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i]));
+            continue;
+        }
+        if (off == 0u) {
+            expected_g = sdesc.out_num_groups;
+            res_desc = sdesc;
+            bopts.estimated_ndv = std::max<uint64_t>(1ULL, expected_g);
+        } else if (sdesc.out_num_groups != expected_g) {
+            throw InternalException("Multi-batch grouped agg group count mismatch");
+        }
+        if (expected_g <= 1ULL) {
+            if (off == 0u) out_key_cols = std::move(skc);
+            for (size_t i = 0u; i < sac.size(); ++i) out_agg_cols.push_back(std::move(sac[i]));
+            continue;
+        }
+        DeviceTable skt;
+        skt.row_count = expected_g;
+        skt.device_id = state.device_id;
+        for (size_t k = 0u; k < num_keys; ++k) skt.columns.push_back(ShareColumn(skc[k]));
+        std::vector<TenzzaColumnView> skv;
+        const TenzzaTableDesc skd = BuildSortOrKeyTableDescFlexSafe(skt, state.device_id, skv);
+        DeviceBuffer doids(expected_g * sizeof(uint32_t), state.device_id);
+        uint64_t scnt = 0ULL;
+        DispatchSortMultiKey(skd, aplan, doids.As<uint32_t>(), &scnt, state.device_id);
+        state.RecordKernelLaunch(1ULL);
+        if (scnt != expected_g) throw InternalException("Multi-batch grouped agg key alignment failed");
+        if (off == 0u) {
+            for (size_t k = 0u; k < num_keys; ++k) {
+                out_key_cols.push_back(GatherColumn(skc[k], doids.As<int32_t>(), expected_g, false, state.device_id));
+            }
+        }
+        for (size_t i = 0u; i < sac.size(); ++i) {
+            out_agg_cols.push_back(GatherColumn(sac[i], doids.As<int32_t>(), expected_g, false, state.device_id));
+        }
+    }
+}
+
+bool ParseStandardAggOp(const BoundAggregateExpression &agg, bool allow_distinct, bool allow_var,
+                        PreparedAggItem &item_out, std::string *err_out, bool typed_avg) {
+    const std::string c = CanonicalFuncName(agg);
+    const bool dist = agg.IsDistinct();
+    item_out = PreparedAggItem();
+    item_out.return_type = agg.return_type;
+    if (c == "count_star" || (c == "count" && agg.children.empty())) {
+        if (dist) { if (err_out) *err_out = "COUNT(*) DISTINCT unsupported"; return false; }
+        item_out.agg_op = TENZZA_AGG_OP_COUNT_STAR;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_I64;
+        return true;
+    }
+    if (c == "count") {
+        if (dist && !allow_distinct) { if (err_out) *err_out = "COUNT(DISTINCT) unsupported on this path"; return false; }
+        item_out.agg_op = dist ? TENZZA_AGG_OP_COUNT_DISTINCT : TENZZA_AGG_OP_COUNT;
+        item_out.has_value_col = true;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_I64;
+        return true;
+    }
+    if (c == "sum" || c == "sum_no_overflow") {
+        if (dist) { if (err_out) *err_out = "SUM(DISTINCT) is unsupported on GPU"; return false; }
+        const bool flt = (agg.return_type.id() == LogicalTypeId::DOUBLE || agg.return_type.id() == LogicalTypeId::FLOAT);
+        item_out.has_value_col = true;
+        item_out.agg_op = flt ? TENZZA_AGG_OP_SUM_F64 : TENZZA_AGG_OP_SUM_I128;
+        item_out.kernel_out_dtype = flt ? TENZZA_DTYPE_F64 : TENZZA_DTYPE_I128;
+        return true;
+    }
+    if (c == "avg") {
+        if (!typed_avg && !agg.children.empty() && NeedsTypedAvg(agg.children[0]->return_type)) return false;
+        if (dist) { if (err_out) *err_out = "AVG(DISTINCT) is unsupported on GPU"; return false; }
+        item_out.agg_op = TENZZA_AGG_OP_AVG;
+        item_out.has_value_col = true;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_F64;
+        return true;
+    }
+    if (c == "min" || c == "max") {
+        item_out.agg_op = (c == "min") ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX;
+        item_out.has_value_col = true;
+        if (!TryMapLogicalTypeToBridgeDType(agg.return_type, item_out.kernel_out_dtype)) {
+            if (err_out) *err_out = "Unsupported MIN/MAX return type: " + agg.return_type.ToString();
+            return false;
+        }
+        return true;
+    }
+    if (allow_var && (c == "var_samp" || c == "variance" || c == "var_pop" ||
+                      c == "stddev_samp" || c == "stddev" || c == "stddev_pop")) {
+        item_out.agg_op = (c == "var_samp" || c == "variance") ? TENZZA_AGG_OP_VAR_SAMP
+                          : (c == "var_pop" ? TENZZA_AGG_OP_VAR_POP
+                             : ((c == "stddev_samp" || c == "stddev") ? TENZZA_AGG_OP_STDDEV_SAMP : TENZZA_AGG_OP_STDDEV_POP));
+        item_out.has_value_col = true;
+        item_out.kernel_out_dtype = TENZZA_DTYPE_F64;
+        return true;
+    }
+    if (err_out) *err_out = "Unsupported GPU aggregate function: " + agg.function.name;
+    return false;
+}
+
+} // namespace agg_sink_detail
 } // namespace tenzza
 } // namespace duckdb

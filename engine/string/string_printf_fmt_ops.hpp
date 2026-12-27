@@ -7,7 +7,6 @@
 // Portable NVIDIA CUDA & AMD ROCm HIP.
 #pragma once
 
-#include "common/text_and_format/float_format.hpp"
 #include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "string/string_extended_ops_common.hpp"
 #include "runtime/duckdb_semantics.hpp"
@@ -18,35 +17,6 @@ namespace tenzza::string::ext {
 namespace r8_printf_fmt {
 
 using FmtSpecDesc = tenzza::common::text::printf_cast::FmtSpecDesc;
-using BigUIntDev = tenzza::common::text::printf_cast::BigUInt;
-
-__device__ __forceinline__ int32_t ExtractExactDoubleDigitsDev(double v, bool fixed_mode,
-                                                               int32_t req_param, uint8_t *digs,
-                                                               int32_t max_digs, int32_t &exp10_out,
-                                                               bool &unsup) {
-    return tenzza::common::text::printf_cast::ExtractExactDoubleDigits(
-        v, fixed_mode, req_param, digs, max_digs, exp10_out, unsup);
-}
-
-__device__ __forceinline__ uint64_t GrisuMul64Dev(uint64_t lhs, uint64_t rhs) {
-    return tenzza::common::text::flt::GrisuMul(lhs, rhs);
-}
-
-__device__ __forceinline__ bool TryGrisuFixedDigitsDev(double v, bool fixed_mode,
-                                                       int32_t req_param, uint8_t *digs,
-                                                       int32_t max_digs, int32_t &nd_out,
-                                                       int32_t &exp10_out) {
-    return tenzza::common::text::printf_cast::TryGrisuFixedDigits(
-        v, fixed_mode, req_param, digs, max_digs, nd_out, exp10_out);
-}
-
-__device__ __forceinline__ uint32_t WritePaddedDev(const uint8_t *prefix, uint32_t pfx_len,
-                                                   const uint8_t *body, uint32_t body_len,
-                                                   uint32_t display_w, const FmtSpecDesc &sp,
-                                                   bool is_num, uint8_t *dst_or_null) {
-    return tenzza::common::text::printf_cast::WritePadded(
-        prefix, pfx_len, body, body_len, display_w, sp, is_num, dst_or_null);
-}
 
 __device__ __forceinline__ uint32_t FormatIntArgDev(uint64_t raw_u64, bool is_signed_type,
                                                     const FmtSpecDesc &sp, uint8_t *dst_or_null) {

@@ -185,6 +185,10 @@ bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &
 bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node,
                                            const DeviceTable &in, ColumnDataCollection &out_coll);
 
+uint64_t GetConfiguredMorselRows(ClientContext &context);
+bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node,
+                                         DeviceTable &out_table);
+
 namespace ops_detail {
 bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input,
                                          const Expression &expr, DeviceBuffer &bitmask_out);
@@ -213,8 +217,6 @@ bool EvalStoreScanFiltersToSelection(
     bool &has_selection_out, DeviceBuffer &d_surv_ids_out, uint64_t &surviving_out, DeviceColumn *pred_out_or_null = nullptr,
     bool skip_select_nonzero = false, bool allow_varchar_lazy_mask = false, bool defer_select_nonzero_for_lazy_mask = false,
     DeviceBuffer *bitmask_out_or_null = nullptr, const PhysicalNodePlan *plan_opt = nullptr);
-bool ExecuteStoreScanOrFilter(ExecRuntimeState &state, const ExecNode &scan_node, const ExecNode *extra_filter_or_null,
-                              DeviceTable &out_table, bool allow_lazy_varchar_mask = true, const PhysicalNodePlan *plan_opt = nullptr);
 bool ExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table,
                                      const PhysicalNodePlan *plan_opt = nullptr);
 bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table,

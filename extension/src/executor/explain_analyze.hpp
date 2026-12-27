@@ -56,7 +56,6 @@ public:
     ScopedMemArbitratorQuery &operator=(const ScopedMemArbitratorQuery &) = delete;
 
     uint64_t QueryId() const { return query_id_; }
-    bool Active() const { return active_; }
 
 private:
     uint64_t query_id_;
@@ -78,9 +77,6 @@ public:
 
     void RecordVariantOnActiveNode(const std::string &variant);
     void RecordNdvOnActiveNode(uint64_t est_ndv, uint64_t actual_ndv);
-    void RecordSpillOnActiveNode(uint64_t spill_bytes);
-    void RecordFallbackReasonOnActiveNode(const std::string &reason);
-    void RecordHostMsOnActiveNode(double extra_host_ms);
 
     void AttachPlanTelemetry(const GpuPlanWhiteBoxTelemetry &telemetry);
     void RecordAqeTrigger(const AqeTriggerRecord &record);
@@ -92,26 +88,21 @@ public:
 
     GpuProfileSnapshot Finalize();
 
-    uint64_t NativeHandle() const { return handle_; }
-
 private:
     struct ActiveFrame {
         uint32_t node_id;
         uint32_t parent_node_id;
         std::string op_name;
         std::string chosen_variant;
-        std::string fallback_reason;
         uint64_t rows_in;
         uint64_t est_ndv;
         uint64_t actual_ndv;
-        uint64_t spill_bytes;
         uint64_t start_spill_total;
         uint64_t start_scratch_live;
         int64_t start_rg_pruned;
         int64_t start_rg_loaded;
         uint32_t kernel_span_id;
         double children_wall_ms;
-        double extra_host_ms;
         std::chrono::steady_clock::time_point start_time;
 
         ActiveFrame()
@@ -120,14 +111,12 @@ private:
               rows_in(0ULL),
               est_ndv(0ULL),
               actual_ndv(0ULL),
-              spill_bytes(0ULL),
               start_spill_total(0ULL),
               start_scratch_live(0ULL),
               start_rg_pruned(0),
               start_rg_loaded(0),
               kernel_span_id(0u),
-              children_wall_ms(0.0),
-              extra_host_ms(0.0) {}
+              children_wall_ms(0.0) {}
     };
 
     int32_t device_id_;
@@ -161,11 +150,10 @@ public:
     ScopedGpuProfileNode(GpuProfileCollector *collector, const char *op_name, const ExecNode &node);
 
     void SetRowsOut(uint64_t rows) { rows_out_ = rows; }
-    void SetFallbackReason(const std::string &reason) { fallback_reason_ = reason; }
 
     ~ScopedGpuProfileNode() {
         if (active_ && collector_ != nullptr) {
-            collector_->PopNode(rows_out_, fallback_reason_);
+            collector_->PopNode(rows_out_);
         }
     }
 
@@ -175,7 +163,6 @@ public:
 private:
     GpuProfileCollector *collector_;
     uint64_t rows_out_;
-    std::string fallback_reason_;
     bool active_;
 };
 

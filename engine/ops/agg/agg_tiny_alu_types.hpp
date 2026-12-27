@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Shared host/device plan descriptors and cross-TU launch declarations for
-// Tiny ALU and Fast16 inline E3 fused aggregate kernels.
+// Tiny ALU and inline E3 fused aggregate kernels.
 #pragma once
 
 #include "expr/expr_compressed_reader.hpp"
@@ -88,34 +88,16 @@ struct EmptyFilterSmemFast {
     uint32_t unused;
 };
 
-// Cross-TU entry points implemented in agg_tiny_alu_a0.hip, agg_tiny_alu_a4.hip,
-// agg_fast16_a0.hip, and agg_fast16_a4.hip.
+// Cross-TU entry points implemented in agg_tiny_alu_a0.hip and agg_tiny_alu_a4.hip.
 bool TryLaunchA0TinyAluMultiAgg(hipStream_t stream, const GaggResolvedContext &ctx,
                                 const TinyAluA0Plan *h_plan, uint32_t nblocks,
                                 GaggPartialAggState *d_part, uint32_t *d_overflow,
                                 void *d_stage_buf, size_t stage_cap,
                                 uint32_t *d_need_fb = nullptr);
 
-void LaunchA4TinyAluInline64Kernel(
-    hipStream_t stream, uint32_t igrid, const TinyAluA4Plan &h_plan, const TinyAluA4Plan *d_plan,
-    const uint64_t *global_filter, const uint32_t *d_act_rows, uint64_t n, uint64_t *d_inline_keys,
-    uint32_t *d_inline_rep, const AggSoaSet *d_slot_soa, uint64_t ht_cap, uint64_t max_probe,
-    uint32_t *d_need_grow, uint32_t *d_overflow);
-
 int32_t RunA4TinyAluInline64Direct(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                                    const TinyAluA4Plan &h_plan, TenzzaAggResultDesc *result,
                                    int32_t device_id, ScratchBudgetTracker &tracker);
-
-bool TryLaunchA0FusedMultiAggFast(hipStream_t stream, const GaggResolvedContext &ctx,
-                                  uint32_t nblocks, GaggPartialAggState *d_part,
-                                  uint32_t *d_overflow, void *d_stage_buf, size_t stage_cap,
-                                  uint8_t max_fast_mode);
-
-int32_t TryRunA4Inline64MultiAggFusedFast16(const GaggResolvedContext &ctx,
-                                            const TenzzaAggPlanDesc *plan,
-                                            TenzzaAggResultDesc *result, int32_t device_id,
-                                            ScratchBudgetTracker &tracker, uint8_t max_fast_mode,
-                                            const TinyAluA4Plan *tiny_a4_or_null = nullptr);
 
 int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TenzzaAggResultDesc *result,
                             int32_t device_id, ScratchBudgetTracker &tracker,

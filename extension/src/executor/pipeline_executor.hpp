@@ -3,8 +3,9 @@
 //   - Per-query `PipelineStreamContext` (2..3 stream ring; zero default-stream stalls)
 //   - Per-query `PipelineBufferRegistry` (ref-counted intermediate buffers + multi-slot sync
 //     + 0-leak abort drain)
+//   - Shared `pipeline_detail::ScopedStreamSyncFirstGuard` RAII sync-before-free guard
 //   - Phase-4 multi-GPU ready `GpuSource` / `GpuOperator` / `GpuSink` interfaces
-//   - Single isolated `LegacyExecNodeStageAdapter` hook (retired when operator migration finishes)
+//   - Unified `ExecutePipelineNode` dispatcher & `PipelineExecOptions`
 //   - Fail-fast 0-leak `GpuVramBudgetExceeded` (reused from `common/error_and_cancel.hpp`)
 // Strict -std=c++11; ZERO includes of optimizer/; ZERO global mutable statics.
 #pragma once
@@ -24,9 +25,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/execution_context.hpp"
 
-#include <climits>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -35,6 +34,7 @@ namespace duckdb {
 namespace tenzza {
 
 class TenzzaClientContextState;
+struct ExecRuntimeState;
 
 // Per-query RAII stream ring owning 2..3 asynchronous compute streams on `device_id`.
 // Gracefully degrades to a no-op when `libtenzza_engine` is not loaded (CPU-only tests).
@@ -50,7 +50,6 @@ public:
 
     DeviceId GetDeviceId() const { return device_id_; }
     uint32_t NumStreams() const { return num_streams_; }
-    uint64_t RingHandle() const { return stream_ring_handle_; }
     uint64_t CancelTokenHandle() const { return cancel_token_handle_; }
     bool HasActiveRing() const { return stream_ring_handle_ != 0ULL; }
 
@@ -147,10 +146,6 @@ public:
 
     const Entry *AcquireReadOnly(uint32_t buffer_id) const;
     bool HasBuffer(uint32_t buffer_id) const;
-    uint32_t RemainingConsumers(uint32_t buffer_id) const;
-    uint32_t TouchedStreamMask(uint32_t buffer_id) const;
-    size_t LiveBufferCount() const { return entries_.size(); }
-    uint64_t LiveApproxBytes() const;
 
     // Records `consumer_stream_slot` in `touched_stream_mask` (or all slots when
     // `consumer_stream_slot == kAnyStreamSlot`), decrements `remaining_consumers`, and
@@ -201,28 +196,40 @@ public:
                           PipelineBufferRegistry &registry) = 0;
 };
 
-// Single isolated Strangler Fig adapter delegating unmigrated ExecNode trees to
-// `ExecuteExecTreeOnGpu` (scheduled for removal once all operator families migrate).
-typedef std::function<void(ExecutionContext &,
-                           const ExecNode &,
-                           const std::string &,
-                           DeviceId,
-                           ColumnDataCollection &,
-                           ExecutionStats &,
-                           TenzzaClientContextState *)>
-    LegacyStageExecCallback;
+namespace pipeline_detail {
 
-class LegacyExecNodeStageAdapter {
+// Stack-local RAII sync-first guard: ALWAYS declare strictly AFTER GPU locals so
+// StreamRing synchronizes before GPU buffer destructors run on normal exit or unwind.
+class ScopedStreamSyncFirstGuard {
 public:
-    static void Execute(ExecutionContext &exec_ctx,
-                        const ExecNode &root,
-                        const std::string &forced_variant,
-                        DeviceId device_id,
-                        ColumnDataCollection &out_collection,
-                        ExecutionStats &stats_out,
-                        TenzzaClientContextState *hook_state,
-                        const LegacyStageExecCallback *override_cb_opt = nullptr);
+    explicit ScopedStreamSyncFirstGuard(const PipelineStreamContext &ctx) : ctx_(ctx) {}
+    ~ScopedStreamSyncFirstGuard() noexcept { ctx_.SyncAllNoThrow(); }
+    ScopedStreamSyncFirstGuard(const ScopedStreamSyncFirstGuard &) = delete;
+    ScopedStreamSyncFirstGuard &operator=(const ScopedStreamSyncFirstGuard &) = delete;
+
+private:
+    const PipelineStreamContext &ctx_;
 };
+
+} // namespace pipeline_detail
+
+struct PipelineExecOptions {
+    std::string forced_variant;
+    bool use_morsel_pipeline;
+    uint64_t morsel_rows;
+    uint64_t cancel_token_handle;
+    bool skip_fast_stage_shortcuts;
+
+    PipelineExecOptions()
+        : forced_variant(),
+          use_morsel_pipeline(false),
+          morsel_rows(0ULL),
+          cancel_token_handle(0ULL),
+          skip_fast_stage_shortcuts(false) {}
+};
+
+// Single unified 23-case ExecNodeKind dispatcher backed by `ExecRuntimeState`'s pipeline context.
+DeviceTable ExecutePipelineNode(ExecRuntimeState &state, const ExecNode &node);
 
 struct GpuPipelineExecOutcome {
     bool executed_on_gpu;
@@ -244,14 +251,14 @@ public:
     static GpuPipelineExecOutcome Execute(
         ExecutionContext &exec_ctx,
         const GpuPipelineGraph &graph,
-        const ExecNode *legacy_root_opt,
+        const ExecNode *root_opt,
         TenzzaExecutionMode exec_mode,
         DeviceId device_id,
         ColumnDataCollection &out_collection,
         ExecutionStats &stats_out,
         TenzzaClientContextState *hook_state,
         GpuProfileCollector *profile_opt = nullptr,
-        const LegacyStageExecCallback *legacy_override_opt = nullptr);
+        const PipelineExecOptions &opts = PipelineExecOptions());
 };
 
 } // namespace tenzza

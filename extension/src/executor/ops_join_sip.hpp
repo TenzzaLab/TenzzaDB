@@ -77,7 +77,6 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node, c
 
 // F5: Build-side Bloom + Min/Max SIP Pushdown (ops_join_sip.cpp).
 bool CanExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node);
-bool ExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table);
 
 // F6: Star-Join `Hash Join Probe -> Grouped/Ungrouped Agg` zero-mat fusion (ops_join_agg.cpp).
 bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node, DeviceTable &out_table);

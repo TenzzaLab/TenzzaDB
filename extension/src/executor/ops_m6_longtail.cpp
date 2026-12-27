@@ -412,46 +412,5 @@ bool EvalM6VectorOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     return output.Finish(status, state, fn.return_type, input.row_count, TENZZA_DTYPE_F32, "vector_distance", out);
 }
 
-bool ExecuteM6VectorSearchOnGpu(const DeviceColumn &vectors, const TenzzaVectorSearchSpec &spec,
-                                const TenzzaIvfPqParams *ann, M6VectorMatches &matches) {
-    if (!spec.h_query_vec || !spec.top_k || spec.descending > 1 || !spec.vector_dim ||
-        spec.metric_kind < TENZZA_VEC_METRIC_L2 || spec.metric_kind > TENZZA_VEC_METRIC_INNER_PROD) return false;
-    const auto &api = GetM6LongTailApi();
-    if (ann) {
-        if (!api.HasIvfPq() || ann->vector_dim != spec.vector_dim || !ann->num_lists || !ann->nprobe ||
-            ann->nprobe > ann->num_lists || !ann->pq_m || ann->vector_dim % ann->pq_m ||
-            ann->pq_ksub != 256) return false;
-    } else if (!api.vector_topk_eval) return false;
-    VectorInput prepared;
-    if (!prepared.Prepare(vectors, spec.vector_dim)) return false;
-    M6VectorMatches result;
-    if (!vectors.row_count) { matches = std::move(result); return true; }
-    const uint64_t capacity = std::min<uint64_t>(vectors.row_count, spec.top_k);
-    const auto device = vectors.device_id;
-    result.row_ids.Allocate(capacity * sizeof(uint32_t), device);
-    result.scores.Allocate(capacity * sizeof(float), device);
-    auto *ids = result.row_ids.As<uint32_t>();
-    auto *scores = result.scores.As<float>();
-    auto request = spec;
-    request.top_k = static_cast<uint32_t>(capacity);
-    int32_t status;
-    if (ann) {
-        TenzzaIvfPqHandle handle = nullptr;
-        status = api.vector_ivfpq_build(&prepared.view, ann, &handle, device);
-        std::unique_ptr<void, decltype(api.vector_ivfpq_destroy)> owner(handle, api.vector_ivfpq_destroy);
-        if (!status) {
-            if (!handle) throw InternalException("[OWNER:EXECUTOR_EXEC] Missing IVF-PQ index after successful build");
-            status = api.vector_ivfpq_search(handle, &request, ann->nprobe, ids, scores, &result.count, device);
-        }
-    } else {
-        status = api.vector_topk_eval(&prepared.view, &request, ids, scores, &result.count, device);
-    }
-    if (status == TENZZA_SETOP_ERR_UNSUPPORTED_OP) return false;
-    if (status) throw InvalidInputException("Vector search failed (engine status %d)", status);
-    if (result.count > capacity) throw InternalException("[OWNER:EXECUTOR_EXEC] Invalid vector search result count");
-    matches = std::move(result);
-    return true;
-}
-
 }
 }

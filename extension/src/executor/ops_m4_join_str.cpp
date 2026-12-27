@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// M4 Tier-1 String (2-Pass Unicode Case, Unified NFA Regex) & Join
+// M4 Tier-1 String (Unified NFA Regex) & Join
 // (Sort-Merge Range Join J7, ASOF JOIN J8) GPU Executors (strict -std=c++11).
 // SC-08 compliant (CanonicalFuncName / CompiledExprNode; zero Try* defs).
 
@@ -58,67 +58,8 @@ DeviceColumn PrepareAsofKeyCol(ExecRuntimeState &st, const DeviceTable &tbl, con
 } // namespace
 
 // ============================================================================
-// 1. 2-Pass Variable-Length Unicode UPPER / LOWER
+// 1. Unified GPU NFA Regex (MATCHES / FULL_MATCH / EXTRACT / REPLACE)
 // ============================================================================
-
-bool EvalUnicodeCase2PassOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, bool to_upper,
-                               const LogicalType &out_ltype, DeviceColumn &out_col) {
-    CheckNonBinaryCollationInTypeOrThrow(src_col.logical_type); CheckNonBinaryCollationInTypeOrThrow(out_ltype);
-    TenzzaStringUnicodeCase2PassAccessorFn fn = GetStringUnicodeCase2PassFn();
-    if (!fn || src_col.dtype != TENZZA_DTYPE_VARCHAR) return false;
-    if (src_col.row_count == 0ULL) {
-        out_col = AllocateDeviceColumn(out_ltype, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true, state.device_id);
-        state.RecordVariant("str.unicode_case_2pass", "string_unicode_case"); return true;
-    }
-    DeviceColumn flat_holder; const DeviceColumn *eff = &src_col;
-    if (src_col.IsStoreRef() || src_col.IsTransientDict()) { flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id); eff = &flat_holder; }
-    const TenzzaColumnView sv = eff->MakeView();
-
-    ScopedRawViewGuard raw_guard(state.device_id);
-    int32_t rc = fn(&sv, to_upper ? 1u : 0u, &raw_guard.view, state.device_id);
-    if (rc == TENZZA_STRING_OK) {
-        out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard, out_ltype, TENZZA_DTYPE_VARCHAR, state.device_id);
-        state.RecordVariant("str.unicode_case_2pass", "string_unicode_case"); state.RecordKernelLaunch(1ULL); return true;
-    }
-    if (rc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL || rc == TENZZA_STRING_ERR_INVALID_ARG) {
-        const uint64_t kMaxCap = 0xF0000000ULL;
-        uint64_t cap = (raw_guard.view.byte_count > 0ULL) ? raw_guard.view.byte_count : std::max<uint64_t>(64ULL, eff->byte_count * 2ULL + 64ULL);
-        for (int att = 0; att < 4; ++att) {
-            if (cap > kMaxCap) throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: tenzza_string_unicode_case_2pass exceeds 32-bit offset limit");
-            DeviceColumn dst = AllocateDeviceColumn(out_ltype, TENZZA_DTYPE_VARCHAR, eff->row_count, cap, true, state.device_id);
-            TenzzaColumnView dv = dst.MakeMutableView();
-            rc = fn(&sv, to_upper ? 1u : 0u, &dv, state.device_id);
-            if (rc == TENZZA_STRING_OK) {
-                dst.row_count = dv.row_count; dst.byte_count = dv.byte_count; dst.has_nulls = (dv.has_nulls != 0u);
-                EnsureVarcharLengthsOnGpu(dst, state.device_id); out_col = std::move(dst);
-                state.RecordVariant("str.unicode_case_2pass", "string_unicode_case"); state.RecordKernelLaunch(1ULL); return true;
-            }
-            if (rc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL && att < 3) {
-                uint64_t nxt = std::max<uint64_t>(dv.byte_count, cap * 2ULL);
-                if (nxt > kMaxCap) nxt = (dv.byte_count > cap) ? dv.byte_count : kMaxCap;
-                if (nxt > cap) { cap = nxt; continue; }
-            }
-            break;
-        }
-    }
-    if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return false;
-    MapStringEngineStatusToDuckDBException(rc, "tenzza_string_unicode_case_2pass");
-    return false;
-}
-
-// ============================================================================
-// 2. Unified GPU NFA Regex (MATCHES / FULL_MATCH / EXTRACT / REPLACE)
-// ============================================================================
-
-bool ValidateRegexNfaWithEngine(const std::string &pat, const std::string *rew, const std::string &opts,
-                                TenzzaRegexNfaMode mode, int32_t group_idx) {
-    TenzzaStringRegexNfaValidateAccessorFn vfn = GetStringRegexNfaValidateFn();
-    if (!vfn) return false;
-    return vfn(pat.empty() ? "" : pat.data(), static_cast<uint32_t>(pat.size()),
-               rew ? (rew->empty() ? "" : rew->data()) : nullptr, rew ? static_cast<uint32_t>(rew->size()) : 0u,
-               opts.empty() ? nullptr : opts.data(), static_cast<uint32_t>(opts.size()),
-               static_cast<uint8_t>(mode), group_idx) == TENZZA_STRING_OK;
-}
 
 bool EvalM4RegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                          ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt) {

@@ -3,6 +3,7 @@
 // resident GPU grouped fixed multi-agg (split from tenzza_gpu_grouped_multi_agg.hip).
 #pragma once
 
+#include "common/semantics/datetime_calendar.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "storage/column_store_internal.hpp"
 #include "tenzza_agg_api.h"
@@ -72,24 +73,15 @@ inline uint64_t NextPow2U64(uint64_t v) {
 // 1. Portable Calendar, Transform, Predicate & 128-bit Signed Sum Primitives
 // ============================================================================
 
-// Howard Hinnant's exact branchless civil_from_days (proleptic Gregorian calendar,
-// z_in = signed days since 1970-01-01).
+// Delegates to SSOT Howard Hinnant civil-from-days in common/semantics/datetime_calendar.hpp.
 __host__ __device__ __forceinline__ void CivilFromDays(int64_t z_in,
                                                        int64_t &y_out,
                                                        int64_t &m_out,
                                                        int64_t &d_out) {
-    const int64_t z = z_in + 719468LL;
-    const int64_t era = (z >= 0LL ? z : z - 146096LL) / 146097LL;
-    const uint64_t doe = static_cast<uint64_t>(z - era * 146097LL);
-    const uint64_t yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
-    const int64_t y = static_cast<int64_t>(yoe) + era * 400LL;
-    const uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
-    const uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
-    const uint64_t d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
-    const uint64_t m = (mp < 10ULL) ? (mp + 3ULL) : (mp - 9ULL);
-    y_out = y + (m <= 2ULL ? 1LL : 0LL);
-    m_out = static_cast<int64_t>(m);
-    d_out = static_cast<int64_t>(d);
+    const auto c = tenzza::common::calendar::CivilFromDays(z_in);
+    y_out = c.year;
+    m_out = static_cast<int64_t>(c.month);
+    d_out = static_cast<int64_t>(c.day);
 }
 
 __host__ __device__ __forceinline__ bool EvalMultiCmpVal(int64_t v, int32_t op, int64_t cmp) {

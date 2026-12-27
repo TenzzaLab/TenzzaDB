@@ -2,7 +2,6 @@
 // A0 ungrouped fused Tiny ALU and inline-E3 block-reduction GPU kernels and host driver.
 // Portable across NVIDIA CUDA and AMD ROCm HIP.
 
-#include "ops/agg/agg_fast16_eval.hpp"
 #include "ops/agg/agg_tiny_alu_device.hpp"
 
 namespace tenzza::agg {
@@ -302,8 +301,6 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
     constexpr uint32_t kMaxFusedA0 = 4u;
     __shared__ GaggPartialAggState s_part[kBlockThreads];
     __shared__ std::conditional_t<kInlineFilter, FilterProgSmemFast, EmptyFilterSmemFast> s_filt;
-    __shared__ std::conditional_t<kInlineAggExpr, CompactInlineProgSmem, EmptyCompactProgSmem>
-        s_agg[kInlineAggExpr ? kMaxFusedA0 : 1u];
     if constexpr (kInlineFilter) {
         tenzza::expr::inlined::LoadInlineProgramToShared(inline_exprs.filter_prog, s_filt.prog,
                                                     s_filt.meta, s_filt.inputs);
@@ -311,17 +308,6 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
 
     const uint32_t tid = threadIdx.x;
     const uint32_t na = aggs.num_aggs;
-    uint8_t fast_filt_mode = 0u;
-    if constexpr (kInlineFilter) {
-        fast_filt_mode = ClassifyFastInlineProgram(s_filt.prog);
-    }
-    if constexpr (kInlineAggExpr) {
-        for (uint32_t a = 0u; a < na && a < kMaxFusedA0; ++a) {
-            if ((inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
-                LoadCompactInlineProgToShared(inline_exprs.agg_progs[a], s_agg[a]);
-            }
-        }
-    }
     GaggPartialAggState acc[kMaxFusedA0];
     for (uint32_t a = 0u; a < na; ++a) acc[a] = IdentityPartial(aggs.aggs[a]);
 
@@ -333,8 +319,8 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
             d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         if constexpr (kInlineFilter) {
-            const auto fres = EvalInlineProgFastDispatch(fast_filt_mode, s_filt.prog, s_filt.meta,
-                                                         s_filt.inputs, r);
+            const auto fres = tenzza::expr::inlined::EvalFixedExprRow64Call(
+                &s_filt.prog, &s_filt.meta, s_filt.inputs, r);
             if (fres.overflow != 0u) {
                 atomicOr(d_overflow, 1u);
                 aborted = true;
@@ -348,7 +334,8 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
             if constexpr (kInlineAggExpr) {
                 if ((inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
                     const auto &aref = inline_exprs.agg_progs[a];
-                    const auto ares = EvalCompactInlineProg(s_agg[a], aref, r);
+                    const auto ares = tenzza::expr::inlined::EvalFixedExprRow64Call(
+                        aref.d_prog, aref.d_meta, aref.d_inputs, r);
                     if (ares.overflow != 0u) {
                         atomicOr(d_overflow, 1u);
                         aborted = true;
@@ -420,7 +407,7 @@ bool TryLaunchA0TinyAluMultiAgg(hipStream_t stream, const GaggResolvedContext &c
 
 int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TenzzaAggResultDesc *result,
                             int32_t device_id, ScratchBudgetTracker &tracker,
-                            uint8_t max_fast_mode,
+                            uint8_t /*max_fast_mode*/,
                             const TinyAluA0Plan *tiny_a0_or_null,
                             uint32_t num_tiny_batches) {
     if (result->capacity_groups < 1ULL) {
@@ -449,9 +436,9 @@ int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TenzzaAggResultDesc 
     const size_t part_slots = static_cast<size_t>(nblocks) * std::max<uint32_t>(1u, max_batch_aggs);
     const size_t part_bytes = AlignUp(part_slots * sizeof(GaggPartialAggState));
     const size_t tiny_slot_bytes = AlignUp(sizeof(TinyAluA0Plan));
-    const size_t fast_stage_bytes = std::max<size_t>(
-        AlignUp(sizeof(GaggAggDesc) * 4u) + AlignUp(sizeof(GaggInlineAggExprSet)),
-        tiny_slot_bytes * (use_tiny_batches ? static_cast<size_t>(num_tiny_batches) : 1u));
+    const size_t fast_stage_bytes =
+        use_tiny_batches ? (tiny_slot_bytes * static_cast<size_t>(num_tiny_batches))
+                         : kScratchAlign;
     const size_t need_dev = soa_bytes + part_bytes + fast_stage_bytes + kScratchAlign * 4u;
 
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, need_dev,
@@ -515,23 +502,15 @@ int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TenzzaAggResultDesc 
             std::memcpy(&h_fb, sc.h_meta(), sizeof(uint32_t));
             if (h_fb != 0u) return TENZZA_AGG_ERR_UNSUPPORTED;
         } else if (ctx.aggs.num_aggs <= 4u) {
-            bool launched_fast = false;
-            if (max_fast_mode != 0u) {
-                launched_fast = TryLaunchA0FusedMultiAggFast(stream, ctx, nblocks, d_part,
-                                                             d_overflow, d_fast_stage,
-                                                             fast_stage_bytes, max_fast_mode);
-            }
-            if (!launched_fast) {
-                if (has_filt && has_agg) {
-                    A0FusedMultiAggBlockReduceKernel<true, true><<<nblocks, kBlockThreads, 0, stream>>>(
-                        ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
-                } else if (has_filt) {
-                    A0FusedMultiAggBlockReduceKernel<true, false><<<nblocks, kBlockThreads, 0, stream>>>(
-                        ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
-                } else {
-                    A0FusedMultiAggBlockReduceKernel<false, true><<<nblocks, kBlockThreads, 0, stream>>>(
-                        ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
-                }
+            if (has_filt && has_agg) {
+                A0FusedMultiAggBlockReduceKernel<true, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+            } else if (has_filt) {
+                A0FusedMultiAggBlockReduceKernel<true, false><<<nblocks, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+            } else {
+                A0FusedMultiAggBlockReduceKernel<false, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
             }
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {

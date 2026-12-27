@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
 // Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
-// RowId point-lookup join, correlated SEMI/ANTI delim flattening, and legacy
-// MaterializedCte/CteRef forwarders used by fragment_executor.cpp.
+// RowId point-lookup join and correlated SEMI/ANTI delim flattening.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO Try* defs (SC-19a); ZERO SC-07/SC-08 hits.
 
 #include "executor/ops_internal.hpp"
@@ -20,7 +19,6 @@
 #include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
-#include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -372,22 +370,6 @@ bool FlattenCorrelatedSemiAntiDelimJoinWithOpts(ExecRuntimeState &state, const E
 }
 
 } // namespace join_sink_detail
-
-DeviceTable ExecuteMaterializedCteNode(ExecRuntimeState &state, const ExecNode &node) {
-    DeviceTable body;
-    { ScopedSuppressActiveSipBlooms suppress_sip(state); body = ExecuteJoinChildNode(state, *node.children[0]); }
-    EnsureHostTableUploadedToGpu(state, body);
-    auto it = state.cte_tables.find(node.cte_index); const bool had = (it != state.cte_tables.end());
-    DeviceTable prev = had ? std::move(it->second) : DeviceTable(); state.cte_tables[node.cte_index] = std::move(body);
-    auto restore = [&]() { if (had) state.cte_tables[node.cte_index] = std::move(prev); else state.cte_tables.erase(node.cte_index); };
-    try { DeviceTable res = ExecuteJoinChildNode(state, *node.children[1]); restore(); return res; }
-    catch (...) { restore(); throw; }
-}
-DeviceTable ExecuteCteRefNode(ExecRuntimeState &state, const ExecNode &node) {
-    auto it = state.cte_tables.find(node.cte_index);
-    if (it == state.cte_tables.end()) throw InternalException("[OWNER:EXECUTOR_EXEC] CTE_REF references unmaterialized CTE index");
-    DeviceTable out = ShareTable(it->second); out.bindings = node.output_bindings; return out;
-}
 
 } // namespace tenzza
 } // namespace duckdb

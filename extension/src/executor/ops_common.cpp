@@ -653,7 +653,6 @@ unique_ptr<Expression> TableFilterToGpuExpression(const TableFilter &tf, const E
 }
 
 void FlattenConjunctionAndExprs(const Expression &expr, std::vector<const Expression *> &out) { ast_analysis::FlattenConjunctionAnd(expr, out); }
-void FlattenAndExprsForPrune(const Expression &expr, std::vector<const Expression *> &out) { ast_analysis::FlattenConjunctionAnd(expr, out); }
 
 const Expression *UnwrapStrictColArg(const Expression &expr) {
     const Expression *cur = &expr;
@@ -693,8 +692,6 @@ void PruneRedundantIsNotNullPreds(vector<unique_ptr<Expression>> &preds_io, cons
     for (size_t i = 0u; i < kept.size(); ++i) reb.push_back(kept[i]->Copy());
     preds_io = std::move(reb);
 }
-
-ExpressionType FlipGpuComparisonType(ExpressionType et) { return ast_analysis::FlipComparisonType(et); }
 
 void RecordEmptyGroupedAggVariant(ExecRuntimeState &state, const GroupedAggExecOptions *o) {
     if (!state.forced_variant.empty()) return;

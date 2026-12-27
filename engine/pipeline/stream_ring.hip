@@ -282,19 +282,6 @@ int32_t StreamRing::WaitSlot(uint32_t slot, uint64_t cancel_token_handle) noexce
     return rc;
 }
 
-int32_t StreamRing::WaitSlotOnStream(uint32_t dst_slot, uint32_t src_slot) noexcept {
-    if (!initialized_ || dst_slot >= num_streams_ || src_slot >= num_streams_) {
-        return TENZZA_PRIM_ERR_INVALID_ARG;
-    }
-    if (dst_slot == src_slot || !slots_[src_slot].event_pending) return TENZZA_PRIM_OK;
-    ScopedDeviceGuard dev_guard(device_id_);
-    if (hipStreamWaitEvent(slots_[dst_slot].stream, slots_[src_slot].done_event, 0u) != hipSuccess) {
-        (void)hipGetLastError();
-        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
-    }
-    return TENZZA_PRIM_OK;
-}
-
 int32_t StreamRing::RecordAndWait(uint32_t slot, uint64_t cancel_token_handle) noexcept {
     if (!initialized_ || slot >= num_streams_) return TENZZA_PRIM_ERR_INVALID_ARG;
     const uint64_t eff_tok = (cancel_token_handle != 0ULL)

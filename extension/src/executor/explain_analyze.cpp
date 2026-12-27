@@ -251,7 +251,7 @@ void GpuProfileCollector::PopNode(uint64_t rows_out, const std::string &fallback
     const auto now = std::chrono::steady_clock::now();
     const double total_wall_ms =
         std::chrono::duration<double, std::milli>(now - frame.start_time).count();
-    double self_host_ms = total_wall_ms - frame.children_wall_ms + frame.extra_host_ms;
+    double self_host_ms = total_wall_ms - frame.children_wall_ms;
     if (self_host_ms < 0.0) self_host_ms = 0.0;
 
     if (!stack_.empty()) {
@@ -270,7 +270,7 @@ void GpuProfileCollector::PopNode(uint64_t rows_out, const std::string &fallback
     }
 
     uint64_t peak_scratch = 0ULL;
-    uint64_t spill_delta = frame.spill_bytes;
+    uint64_t spill_delta = 0ULL;
     TenzzaMemoryArbitratorStats mst;
     if (QueryMemArbitratorStats(device_id_, mst)) {
         peak_scratch = std::max(mst.scratch_live_bytes, mst.query_peak_bytes);
@@ -288,8 +288,7 @@ void GpuProfileCollector::PopNode(uint64_t rows_out, const std::string &fallback
     rec.parent_node_id = frame.parent_node_id;
     CopyCStringFixed(rec.op_name, sizeof(rec.op_name), frame.op_name);
     CopyCStringFixed(rec.chosen_variant, sizeof(rec.chosen_variant), frame.chosen_variant);
-    const std::string eff_fb = !fallback_reason.empty() ? fallback_reason : frame.fallback_reason;
-    CopyCStringFixed(rec.fallback_or_miss_reason, sizeof(rec.fallback_or_miss_reason), eff_fb);
+    CopyCStringFixed(rec.fallback_or_miss_reason, sizeof(rec.fallback_or_miss_reason), fallback_reason);
     rec.host_ms = self_host_ms;
     rec.rows_in = frame.rows_in;
     rec.rows_out = rows_out;
@@ -326,21 +325,6 @@ void GpuProfileCollector::RecordNdvOnActiveNode(uint64_t est_ndv, uint64_t actua
         if (est_ndv > 0ULL) stack_.back().est_ndv = est_ndv;
         if (actual_ndv > 0ULL) stack_.back().actual_ndv = actual_ndv;
     }
-}
-
-void GpuProfileCollector::RecordSpillOnActiveNode(uint64_t spill_bytes) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!stack_.empty()) stack_.back().spill_bytes += spill_bytes;
-}
-
-void GpuProfileCollector::RecordFallbackReasonOnActiveNode(const std::string &reason) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!stack_.empty() && !reason.empty()) stack_.back().fallback_reason = reason;
-}
-
-void GpuProfileCollector::RecordHostMsOnActiveNode(double extra_host_ms) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!stack_.empty() && extra_host_ms > 0.0) stack_.back().extra_host_ms += extra_host_ms;
 }
 
 void GpuProfileCollector::AttachPlanTelemetry(const GpuPlanWhiteBoxTelemetry &telemetry) {

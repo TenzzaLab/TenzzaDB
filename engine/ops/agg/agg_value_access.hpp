@@ -2,6 +2,7 @@
 // Portable math, bitmask, VARCHAR prefix/hash/compare, numeric loads, and total-order encoding.
 #pragma once
 
+#include "common/hash_and_keys/hash_primitives.hpp"
 #include "ops/agg/agg_descriptors.hpp"
 #include "storage/vnative_dict_view.hpp"
 
@@ -207,16 +208,8 @@ __host__ __device__ inline double SignedI128ToDouble(tenzza::runtime::semantics:
     return static_cast<double>(static_cast<uint64_t>(v.hi)) * kTwo64 + static_cast<double>(v.lo);
 }
 
-__host__ __device__ inline uint64_t SplitMix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31u);
-}
-
-__host__ __device__ inline uint64_t CombineHash64(uint64_t seed, uint64_t v) {
-    return SplitMix64(seed ^ (v + 0x9E3779B97F4A7C15ULL + (seed << 6u) + (seed >> 2u)));
-}
+using tenzza::common::hash::CombineHash64;
+using tenzza::common::hash::SplitMix64;
 
 __host__ __device__ inline void GetVarcharSpan(const GaggDeviceCol &col, uint64_t row,
                                                const uint8_t *&ptr_out, uint32_t &len_out) {
@@ -531,13 +524,6 @@ __device__ inline bool ReadVarcharBe128PrefixWithCursor(const GaggDeviceCol &col
         return true;
     }
     return ReadVarcharBe128PrefixAndValid(col, row, p0_out, p1_out);
-}
-
-__device__ inline bool ReadVarcharBe64PrefixWithCursor(const GaggDeviceCol &col, uint64_t row,
-                                                       VNativePrefCursor &cur,
-                                                       uint64_t &pref_out) {
-    uint64_t p1_unused = 0ULL;
-    return ReadVarcharBe128PrefixWithCursor(col, row, cur, pref_out, p1_unused);
 }
 #endif
 
@@ -962,14 +948,6 @@ __device__ inline uint32_t ReadOnlyLoadU32(const uint32_t *ptr) {
 }
 
 __device__ inline uint64_t ReadOnlyLoadU64(const uint64_t *ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
-    return __ldg(ptr);
-#else
-    return *ptr;
-#endif
-}
-
-__device__ __forceinline__ uint4 ReadOnlyLoadU4(const uint4 *ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
     return __ldg(ptr);
 #else
@@ -1442,19 +1420,6 @@ __host__ __device__ inline uint64_t EncodeSignPreservingOrderKey64(const GaggDev
     return EncodeSignPreservingOrderKey64Fixed(col, row);
 }
 
-__device__ inline uint64_t EncodeInlineScalarSignPreservingOrderKey64(uint8_t dtype,
-                                                                               uint64_t raw) {
-    if (dtype == TENZZA_DTYPE_F32) {
-        return static_cast<uint64_t>(tenzza::runtime::semantics::FloatSignPreservingOrderKey(
-            tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw))));
-    }
-    if (dtype == TENZZA_DTYPE_F64) {
-        return tenzza::runtime::semantics::DoubleSignPreservingOrderKey(
-            tenzza::runtime::semantics::BitsToDouble(raw));
-    }
-    return tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dtype, raw);
-}
-
 __host__ __device__ inline void DecodeTotalOrderKey64(void *dst, int32_t dtype, uint64_t idx,
                                                       uint64_t key) {
     switch (dtype) {
@@ -1505,10 +1470,6 @@ __host__ __device__ __forceinline__ bool KeysHaveFloatDType(const GaggKeySet &ke
         if (IsFloatKeyDType(keys.cols[k].dtype)) return true;
     }
     return false;
-}
-
-__host__ __device__ __forceinline__ uint64_t MakeMinMaxZeroTag(uint64_t row_id, bool is_neg_zero) {
-    return tenzza::runtime::semantics::MinMaxZeroTag::Make(row_id, is_neg_zero);
 }
 
 __host__ __device__ __forceinline__ uint64_t EncodeMinMaxRowTagFixed(const GaggDeviceCol &col,

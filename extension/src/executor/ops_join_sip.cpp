@@ -650,9 +650,5 @@ bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, c
     return true;
 }
 } // namespace join_sink_detail
-
-bool ExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
-    return join_sink_detail::ExecuteSipHashJoinWithOpts(state, node, nullptr, out_table);
-}
 } // namespace tenzza
 } // namespace duckdb

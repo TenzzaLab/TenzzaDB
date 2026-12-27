@@ -40,26 +40,9 @@ struct JoinOperatorDescriptor {
 
 namespace join_sink_detail {
 
-// Stack-local RAII guard: StreamRing sync runs strictly BEFORE GPU buffer frees.
-class ScopedJoinStreamSyncFirstGuard {
-public:
-    explicit ScopedJoinStreamSyncFirstGuard(PipelineStreamContext &ctx) : ctx_(ctx) {}
-    ~ScopedJoinStreamSyncFirstGuard() noexcept { ctx_.SyncAllNoThrow(); }
-    ScopedJoinStreamSyncFirstGuard(const ScopedJoinStreamSyncFirstGuard &) = delete;
-    ScopedJoinStreamSyncFirstGuard &operator=(const ScopedJoinStreamSyncFirstGuard &) = delete;
-private:
-    PipelineStreamContext &ctx_;
-};
-class ScopedJoinActivePlanGuard {
-public:
-    ScopedJoinActivePlanGuard(ExecRuntimeState &state, const PhysicalNodePlan *plan_opt) : state_(state), prev_(state.active_node_plan) { state_.active_node_plan = plan_opt; }
-    ~ScopedJoinActivePlanGuard() { state_.active_node_plan = prev_; }
-    ScopedJoinActivePlanGuard(const ScopedJoinActivePlanGuard &) = delete;
-    ScopedJoinActivePlanGuard &operator=(const ScopedJoinActivePlanGuard &) = delete;
-private:
-    ExecRuntimeState &state_; const PhysicalNodePlan *prev_;
-};
-inline DeviceTable ExecuteJoinChildNode(ExecRuntimeState &state, const ExecNode &child) { ScopedJoinActivePlanGuard reset_plan(state, nullptr); return ExecuteExecNode(state, child); }
+// Alias for cross-TU join helpers; implementation unified in `expr_eval.hpp::ScopedActivePlanGuard`.
+using ScopedJoinActivePlanGuard = ScopedActivePlanGuard;
+inline DeviceTable ExecuteJoinChildNode(ExecRuntimeState &state, const ExecNode &child) { ScopedActivePlanGuard reset_plan(state, nullptr); return ExecuteExecNode(state, child); }
 inline ExecutionTier EffectiveJoinTier(const ExecRuntimeState &state, const PhysicalNodePlan *plan_opt = nullptr) {
     return (plan_opt != nullptr && plan_opt->execution_tier == ExecutionTier::Tier1Base) ? ExecutionTier::Tier1Base : state.EffectiveExecutionTier();
 }
@@ -96,7 +79,6 @@ inline TenzzaTableDesc BuildTableDescAllowIndexed(const DeviceTable &tbl, std::v
     TenzzaTableDesc d{}; d.num_cols = static_cast<uint32_t>(views_out.size()); d.row_count = tbl.row_count; d.cols = views_out.empty() ? nullptr : &views_out[0];
     return d;
 }
-bool IsTrivialProjNode(const ExecNode &pn);
 bool InlineProjLayerIntoExpr(unique_ptr<Expression> &expr_ptr, const ExecNode &proj);
 bool LateCompactMaskedJoinSide(ExecRuntimeState &state, const ExecNode &node, size_t side_idx, DeviceTable &orig_tbl, DeviceTable &thin_out, DeviceBuffer &d_orig_ids_out, uint64_t &surviving_out);
 DeviceColumn EvalColConstOpOnGpu(ExecRuntimeState &state, const DeviceColumn &col, uint8_t opcode, int64_t imm_i64, uint8_t const_dt, uint8_t out_dt, const LogicalType &out_lt);
@@ -137,18 +119,15 @@ public:
     DeviceTable FinalizeBuildTable(DeviceId device_id, TenzzaStream stream, PipelineBufferRegistry *registry_opt = nullptr, PipelineStreamContext *stream_ctx_opt = nullptr);
     void SetProbeContext(uint64_t observed_probe_rows, uint32_t probe_row_bytes, bool both_sides_materialized) { observed_probe_rows_ = observed_probe_rows; probe_row_bytes_ = probe_row_bytes; both_sides_materialized_ = both_sides_materialized; }
     void SetPublishConfig(uint32_t buffer_id, uint32_t consumer_ref_count) { publish_buffer_id_ = buffer_id; publish_ref_count_ = consumer_ref_count; }
-    void SetAqeReplanHook(AqeReplanHook hook) { replan_hook_ = std::move(hook); }
     const join_sink_detail::JoinAqeBreakerDecision &Decision() const { return decision_; }
     const TenzzaJoinBloomFilterHandle *SipBloomOrNull() const { return sip_bloom_.active ? &sip_bloom_.handle : nullptr; }
-    uint64_t TotalRowsConsumed() const { return total_rows_seen_; }
     uint32_t MorselsConsumed() const { return morsels_consumed_; }
-    bool IsFinalized() const { return finalized_; }
 private:
     void CheckVramBudgetOrThrow(); void EvaluateBreakerAqeAndFeedback(const DeviceTable &build_table);
     ExecRuntimeState &state_; const ExecNode &join_node_; const PhysicalNodePlan &phys_plan_; DeviceId device_id_; TenzzaStream stream_;
-    AqeRuntimeDriver *aqe_driver_opt_; IRuntimeStatsSink *stats_sink_opt_; uint64_t vram_budget_bytes_, observed_probe_rows_, total_rows_seen_, approx_build_bytes_;
-    uint32_t probe_row_bytes_, morsels_consumed_, last_stream_slot_, publish_buffer_id_, publish_ref_count_; bool both_sides_materialized_, finalized_;
-    std::vector<DeviceTable> build_tables_; ScopedSipBloomFilter sip_bloom_; AqeReplanHook replan_hook_; join_sink_detail::JoinAqeBreakerDecision decision_;
+    AqeRuntimeDriver *aqe_driver_opt_; IRuntimeStatsSink *stats_sink_opt_; uint64_t vram_budget_bytes_, observed_probe_rows_, approx_build_bytes_;
+    uint32_t probe_row_bytes_, morsels_consumed_, last_stream_slot_, publish_buffer_id_, publish_ref_count_; bool both_sides_materialized_;
+    std::vector<DeviceTable> build_tables_; ScopedSipBloomFilter sip_bloom_; join_sink_detail::JoinAqeBreakerDecision decision_;
 };
 
 // Correlated Delim-Distinct GPU Sink publishing deduplicated keys into PipelineBufferRegistry.
@@ -160,12 +139,9 @@ public:
     void Finalize(DeviceId device_id, TenzzaStream stream, PipelineBufferRegistry &registry) override;
     void ConsumeProducerTable(DeviceId device_id, TenzzaStream stream, uint32_t stream_slot, const DeviceTable &producer_table);
     void SetPublishConfig(uint32_t buffer_id, uint32_t consumer_ref_count) { publish_buffer_id_ = buffer_id; publish_ref_count_ = consumer_ref_count; }
-    uint32_t BufferId() const { return publish_buffer_id_; }
     uint64_t DistinctRowCount() const { return distinct_rows_; }
     static uint32_t CountDelimGetConsumers(const ExecNode &subtree);
     static DeviceTable MaterializeDelimTableFromEntry(ExecRuntimeState &state, const ExecNode &delim_get_node, const DeviceTable &active_delim);
-    static DeviceTable AcquireDelimTableFromRegistry(ExecRuntimeState &state, const ExecNode &delim_get_node, PipelineBufferRegistry &registry, uint32_t buffer_id,
-                                                     const PipelineStreamContext *stream_ctx_opt, uint32_t stream_slot, bool release_consumer = true);
 private:
     ExecRuntimeState &state_; const ExecNode &delim_node_; DeviceId device_id_; TenzzaStream stream_; PipelineStreamContext *stream_ctx_opt_;
     uint32_t publish_buffer_id_, publish_ref_count_, last_stream_slot_; uint64_t distinct_rows_; DeviceTable producer_table_; bool has_producer_;

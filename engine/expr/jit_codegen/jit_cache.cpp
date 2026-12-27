@@ -9,8 +9,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -21,14 +21,7 @@ namespace {
 constexpr std::size_t kCapacity = 64;
 constexpr std::size_t kMaxPending = 16;
 
-struct Key {
-    std::uint64_t lo;
-    std::uint64_t hi;
-    int device;
-    std::string arch;
-
-    bool operator==(const Key &) const = default;
-};
+using Key = tenzza::common::runtime_utils::JitCacheKey;
 
 struct Entry {
     int status = TENZZA_EXPR_JIT_MISS_ENQUEUED;
@@ -43,13 +36,7 @@ struct Job {
 
 using Completed = LruCache<Key, Entry>;
 using Clock = std::chrono::steady_clock;
-
-std::string FormatSignatureHex(std::uint64_t hi, std::uint64_t lo) {
-    char buf[33];
-    std::snprintf(buf, sizeof(buf), "%016llx%016llx", static_cast<unsigned long long>(hi),
-                  static_cast<unsigned long long>(lo));
-    return std::string(buf);
-}
+using tenzza::common::runtime_utils::FormatSignatureHex;
 
 class ModuleCache {
 public:

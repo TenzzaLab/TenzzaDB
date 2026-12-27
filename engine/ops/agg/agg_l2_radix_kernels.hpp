@@ -10,7 +10,7 @@
 #include "tenzza_agg_api.h"
 #include "expr/tiny_alu_device.hpp"
 #include "ops/agg/grouped_agg_internal.hpp"
-#include "ops/fusion_axes.hpp"
+#include "common/fusion_and_vm/fusion_axes.hpp"
 #include "runtime/device_context.hpp"
 
 #include <algorithm>
@@ -185,17 +185,17 @@ __device__ __forceinline__ bool BmComputeDistinctOffset(const BmDistinctHintDev 
 }
 
 __device__ __forceinline__ bool BmTryPackGaggVarcharShort128(const GaggDeviceCol &col, uint64_t row,
-                                                             tenzza::fusion::ShortStrKey128 &out,
+                                                             tenzza::common::fusion::ShortStrKey128 &out,
                                                              uint32_t *d_str_overflow) {
     if (col.is_flex_varchar == 0u) {
         if (col.has_nulls != 0u && !RowIsValid(col.valid_bits, row)) {
-            out = tenzza::fusion::MakeShortStrNull();
+            out = tenzza::common::fusion::MakeShortStrNull();
             return true;
         }
         const uint8_t *ptr = nullptr;
         uint32_t len = 0u;
         GetVarcharSpan(col, row, ptr, len);
-        if (!tenzza::fusion::PackShortStrKey128(ptr, len, true, out)) {
+        if (!tenzza::common::fusion::PackShortStrKey128(ptr, len, true, out)) {
             if (d_str_overflow) atomicOr(d_str_overflow, 1u);
             return false;
         }
@@ -204,9 +204,9 @@ __device__ __forceinline__ bool BmTryPackGaggVarcharShort128(const GaggDeviceCol
     const uint64_t *sym = nullptr;
     const uint8_t *slen = nullptr;
     const auto sp = ReadGaggFlexStrRowDev(*col.d_flex, row, sym, slen);
-    if (sp.is_null != 0u) { out = tenzza::fusion::MakeShortStrNull(); return true; }
+    if (sp.is_null != 0u) { out = tenzza::common::fusion::MakeShortStrNull(); return true; }
     if (sp.is_fsst == 0u) {
-        if (!tenzza::fusion::PackShortStrKey128(sp.ptr, sp.len, true, out)) {
+        if (!tenzza::common::fusion::PackShortStrKey128(sp.ptr, sp.len, true, out)) {
             if (d_str_overflow) atomicOr(d_str_overflow, 1u);
             return false;
         }
@@ -218,21 +218,21 @@ __device__ __forceinline__ bool BmTryPackGaggVarcharShort128(const GaggDeviceCol
         const uint8_t c = sp.ptr[i];
         if (c == 0xFFu) {
             if (i + 1u >= sp.len) break;
-            if (filled >= tenzza::fusion::kShortStrMaxBytes) { if (d_str_overflow) atomicOr(d_str_overflow, 1u); return false; }
+            if (filled >= tenzza::common::fusion::kShortStrMaxBytes) { if (d_str_overflow) atomicOr(d_str_overflow, 1u); return false; }
             buf[filled++] = sp.ptr[i + 1u];
             i += 2u;
         } else {
             const uint32_t L = static_cast<uint32_t>(slen[c]);
             uint64_t w = sym[c];
             for (uint32_t k = 0u; k < L; ++k) {
-                if (filled >= tenzza::fusion::kShortStrMaxBytes) { if (d_str_overflow) atomicOr(d_str_overflow, 1u); return false; }
+                if (filled >= tenzza::common::fusion::kShortStrMaxBytes) { if (d_str_overflow) atomicOr(d_str_overflow, 1u); return false; }
                 buf[filled++] = static_cast<uint8_t>(w & 0xFFULL);
                 w >>= 8u;
             }
             i += 1u;
         }
     }
-    (void)tenzza::fusion::PackShortStrKey128(buf, filled, true, out);
+    (void)tenzza::common::fusion::PackShortStrKey128(buf, filled, true, out);
     return true;
 }
 
@@ -263,11 +263,11 @@ __device__ __forceinline__ bool BmExtractRowKey(const BmPlanDev &p, uint64_t row
         h = CombineHash64(h, v1 ? SplitMix64(k1) : 0x94D049BB133111EBULL);
         h64 = (h == 0ULL) ? 1ULL : h;
     } else if (p.key_mode == 3) {
-        tenzza::fusion::ShortStrKey128 sk{};
+        tenzza::common::fusion::ShortStrKey128 sk{};
         if (!BmTryPackGaggVarcharShort128(p.str_key_col, row, sk, d_str_ovf)) return false;
         k0 = sk.hi; k1 = sk.lo;
-        nmask = tenzza::fusion::ShortStrKey128IsNull(sk) ? 1u : 0u;
-        h64 = tenzza::fusion::ShortStrKey128Hash(sk);
+        nmask = tenzza::common::fusion::ShortStrKey128IsNull(sk) ? 1u : 0u;
+        h64 = tenzza::common::fusion::ShortStrKey128Hash(sk);
         if (h64 == 0ULL) h64 = 1ULL;
     } else {
         h64 = 1ULL;
@@ -321,8 +321,8 @@ __device__ __forceinline__ void BmAccumDistinctToSlot(const BmPlanDev &p, uint64
         if (!BmLoadVal64(hd.has_expr, hd.tiny_expr, hd.col, row, raw, valid, d_comp_fb, d_expr_ovf) || !valid) continue;
         uint32_t off = 0u;
         if (!BmComputeDistinctOffset(hd, raw, off, d_oor)) continue;
-        if (hd.max_span == 64u) tenzza::fusion::BitmaskDistinctSet64(bm_base + hd.word_offset, off);
-        else tenzza::fusion::BitmaskDistinctSet256(bm_base + hd.word_offset, off);
+        if (hd.max_span == 64u) tenzza::common::fusion::BitmaskDistinctSet64(bm_base + hd.word_offset, off);
+        else tenzza::common::fusion::BitmaskDistinctSet256(bm_base + hd.word_offset, off);
     }
 }
 
@@ -388,15 +388,15 @@ __global__ void BmUngroupedKernel(const BmPlanDev *d_plan, uint64_t row_count, B
             if (!BmComputeDistinctOffset(hd, raw, off, &d_flags[0])) continue;
             const uint32_t widx = hd.word_offset + (off >> 6u);
             if (widx < kBmMaxWordsPerGroup) loc_bm[widx] |= (1ULL << (off & 63u));
-            else tenzza::fusion::AtomicOrU64(d_bm_out + widx, 1ULL << (off & 63u));
+            else tenzza::common::fusion::AtomicOrU64(d_bm_out + widx, 1ULL << (off & 63u));
         }
     }
     for (uint32_t w = 0u; w < p.total_bm_words && w < kBmMaxWordsPerGroup; ++w) {
-        if (loc_bm[w] != 0ULL) tenzza::fusion::AtomicOrU64(&s_bm[w], loc_bm[w]);
+        if (loc_bm[w] != 0ULL) tenzza::common::fusion::AtomicOrU64(&s_bm[w], loc_bm[w]);
     }
     __syncthreads();
     for (uint32_t w = tid; w < p.total_bm_words && w < kBmMaxWordsPerGroup; w += kBlockThreads) {
-        if (s_bm[w] != 0ULL) tenzza::fusion::AtomicOrU64(&d_bm_out[w], s_bm[w]);
+        if (s_bm[w] != 0ULL) tenzza::common::fusion::AtomicOrU64(&d_bm_out[w], s_bm[w]);
     }
     for (uint32_t s = 0u; s < p.num_std_aggs; ++s) {
         if (loc_std[s].count == 0ULL) continue;
@@ -630,7 +630,7 @@ __global__ void BmGroupedInsertPackedKernel(const BmPlanDev *d_plan,
 
         const uint32_t bm_off = static_cast<uint32_t>(pay & 0x7FULL);
         if (bm_off < 64u) {
-            tenzza::fusion::BitmaskDistinctSet64(&bm_base[slot], bm_off);
+            tenzza::common::fusion::BitmaskDistinctSet64(&bm_base[slot], bm_off);
         }
         if (std_base != nullptr) {
             const bool sv_ok = ((pay >> 7u) & 1ULL) != 0ULL;
@@ -721,7 +721,7 @@ __global__ void BmCompactBatchPackedKernel(const BmPlanDev *d_plan, BmOutViewsDe
             }
         }
         const uint32_t bai = p.hints[0].agg_index;
-        const uint64_t cnt = tenzza::fusion::BitmaskDistinctCount64(bm_base[s]);
+        const uint64_t cnt = tenzza::common::fusion::BitmaskDistinctCount64(bm_base[s]);
         if (ov.out_agg_dtype[bai] == TENZZA_DTYPE_U64) {
             static_cast<uint64_t *>(ov.out_agg_data[bai])[g] = cnt;
         } else {
@@ -953,8 +953,8 @@ __device__ __forceinline__ void BmFinalizeOneGroup(const BmPlanDev &p, const BmO
         const BmDistinctHintDev &hd = p.hints[h];
         const uint32_t ai = hd.agg_index;
         const uint64_t cnt = (hd.max_span == 64u)
-            ? tenzza::fusion::BitmaskDistinctCount64(bm_words[hd.word_offset])
-            : tenzza::fusion::BitmaskDistinctCount256(bm_words + hd.word_offset);
+            ? tenzza::common::fusion::BitmaskDistinctCount64(bm_words[hd.word_offset])
+            : tenzza::common::fusion::BitmaskDistinctCount256(bm_words + hd.word_offset);
         void *dst = ov.out_agg_data[ai];
         uint64_t *vb = ov.out_agg_valid[ai];
         if (ov.out_agg_dtype[ai] == TENZZA_DTYPE_U64) static_cast<uint64_t *>(dst)[g] = cnt;
@@ -1012,10 +1012,10 @@ __global__ void BmShortStrLenKernel(GaggDeviceCol str_col, const uint32_t *d_rep
         uint64_t vm = 0ULL, wb = 0ULL; bool hn = false;
         const uint64_t b = w << 6u, lim = (b + 64ULL < num_groups) ? (b + 64ULL) : num_groups;
         for (uint64_t g = b; g < lim; ++g) {
-            tenzza::fusion::ShortStrKey128 sk{};
+            tenzza::common::fusion::ShortStrKey128 sk{};
             (void)BmTryPackGaggVarcharShort128(str_col, d_rep_rows[g], sk, d_str_ovf);
-            if (tenzza::fusion::ShortStrKey128IsNull(sk)) { d_lens[g] = 0u; hn = true; }
-            else { const uint32_t len = tenzza::fusion::ShortStrKey128Len(sk); d_lens[g] = len; wb += len; vm |= (1ULL << (g - b)); }
+            if (tenzza::common::fusion::ShortStrKey128IsNull(sk)) { d_lens[g] = 0u; hn = true; }
+            else { const uint32_t len = tenzza::common::fusion::ShortStrKey128Len(sk); d_lens[g] = len; wb += len; vm |= (1ULL << (g - b)); }
         }
         if (d_valid != nullptr) d_valid[w] = vm;
         if (hn && d_any_null != nullptr) atomicOr(d_any_null, 1u);
@@ -1028,12 +1028,12 @@ __global__ void BmShortStrUnpackKernel(GaggDeviceCol str_col, const uint32_t *d_
                                        const uint32_t *d_offs, uint8_t *d_chars, uint32_t *d_str_ovf) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < num_groups; g += stride) {
-        tenzza::fusion::ShortStrKey128 sk{};
+        tenzza::common::fusion::ShortStrKey128 sk{};
         (void)BmTryPackGaggVarcharShort128(str_col, d_rep_rows[g], sk, d_str_ovf);
-        if (tenzza::fusion::ShortStrKey128IsNull(sk)) continue;
-        const uint32_t len = tenzza::fusion::ShortStrKey128Len(sk);
+        if (tenzza::common::fusion::ShortStrKey128IsNull(sk)) continue;
+        const uint32_t len = tenzza::common::fusion::ShortStrKey128Len(sk);
         uint8_t buf[15];
-        tenzza::fusion::UnpackShortStrKey128(sk, buf);
+        tenzza::common::fusion::UnpackShortStrKey128(sk, buf);
         uint8_t *dst = d_chars + d_offs[g];
         for (uint32_t i = 0u; i < len; ++i) dst[i] = buf[i];
     }
@@ -1071,10 +1071,10 @@ __global__ void L2DistPartKernel(GaggKeySet keys, InlineKeyPackPlan kp, int key_
             LoadInlineFixed128KeyWithPlan(keys, kp, r, k0, k1);
             h64 = CombineHash64(CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0)), SplitMix64(k1));
         } else if (key_mode == 3) {
-            tenzza::fusion::ShortStrKey128 sk{};
+            tenzza::common::fusion::ShortStrKey128 sk{};
             if (!BmTryPackGaggVarcharShort128(keys.cols[0], r, sk, d_str_ovf)) continue;
             k0 = sk.hi; k1 = sk.lo;
-            h64 = tenzza::fusion::ShortStrKey128Hash(sk);
+            h64 = tenzza::common::fusion::ShortStrKey128Hash(sk);
         } else {
             h64 = HashKeyTuple(keys, r);
         }
@@ -1118,10 +1118,10 @@ __global__ void L2DistBatchPartInsertKernel(GaggKeySet keys, InlineKeyPackPlan k
         }
         const uint32_t r = d_part_rows[p_start + i];
         uint64_t h64 = 0ULL, k0 = 0ULL, k1 = 0ULL;
-        tenzza::fusion::ShortStrKey128 sk{};
+        tenzza::common::fusion::ShortStrKey128 sk{};
         if (key_mode == 1) { k0 = LoadInlineFixed64KeyWithPlan(keys, kp, r); h64 = SplitMix64(k0); }
         else if (key_mode == 2) { LoadInlineFixed128KeyWithPlan(keys, kp, r, k0, k1); h64 = CombineHash64(CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0)), SplitMix64(k1)); }
-        else if (key_mode == 3) { (void)BmTryPackGaggVarcharShort128(keys.cols[0], r, sk, nullptr); h64 = tenzza::fusion::ShortStrKey128Hash(sk); }
+        else if (key_mode == 3) { (void)BmTryPackGaggVarcharShort128(keys.cols[0], r, sk, nullptr); h64 = tenzza::common::fusion::ShortStrKey128Hash(sk); }
         else { h64 = HashKeyTuple(keys, r); }
         if (h64 == 0ULL) h64 = 1ULL;
         const uint32_t tag31 = static_cast<uint32_t>(h64 >> 33u);
@@ -1141,7 +1141,7 @@ __global__ void L2DistBatchPartInsertKernel(GaggKeySet keys, InlineKeyPackPlan k
                 if (!eq) {
                     if (key_mode == 1) eq = (LoadInlineFixed64KeyWithPlan(keys, kp, rep) == k0);
                     else if (key_mode == 2) { uint64_t rk0 = 0ULL, rk1 = 0ULL; LoadInlineFixed128KeyWithPlan(keys, kp, rep, rk0, rk1); eq = (rk0 == k0 && rk1 == k1); }
-                    else if (key_mode == 3) { tenzza::fusion::ShortStrKey128 rsk{}; (void)BmTryPackGaggVarcharShort128(keys.cols[0], rep, rsk, nullptr); eq = tenzza::fusion::ShortStrKey128Equal(sk, rsk); }
+                    else if (key_mode == 3) { tenzza::common::fusion::ShortStrKey128 rsk{}; (void)BmTryPackGaggVarcharShort128(keys.cols[0], rep, rsk, nullptr); eq = tenzza::common::fusion::ShortStrKey128Equal(sk, rsk); }
                     else eq = KeyTuplesEqual(keys, rep, r);
                 }
                 if (eq) {

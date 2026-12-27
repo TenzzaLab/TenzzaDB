@@ -14,7 +14,6 @@
 #include "abi/primitives_loader.hpp"
 #include "common/error_and_cancel.hpp"
 #include "executor/expr_eval.hpp"
-#include "executor/fragment_executor.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
 #include "executor/ops_join_sip.hpp"
@@ -71,12 +70,6 @@ bool EvalDirectParquetBloomOnTableFilter(const OpenedDirectStorageSource &opened
     return EvalParquetBloomOnTableFilter(
         ParquetGpuSourceRef(opened.parquet_single.get(), opened.parquet_multi.get()), blk, phys_col,
         tf, col_type);
-}
-
-void PushFilterExpressionsToDirectStorageScan(ExecNode &scan_node,
-                                              const vector<unique_ptr<Expression>> &expressions) {
-    PushExpressionsToDirectStorageTableFilters(scan_node.output_bindings, scan_node.direct_storage,
-                                               expressions);
 }
 
 bool ScanDirectExternalStorageToDeviceTable(ExecRuntimeState &state, const ExecNode &scan_node,

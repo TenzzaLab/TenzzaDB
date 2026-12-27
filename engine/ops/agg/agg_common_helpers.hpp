@@ -18,7 +18,6 @@
 #include "runtime/device_table.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -135,10 +134,6 @@ __host__ __device__ inline bool IsMinMaxOp(int32_t op) {
     return op == TENZZA_AGG_OP_MIN || op == TENZZA_AGG_OP_MAX;
 }
 
-__host__ __device__ inline bool IsRowIdMinMaxDType(int32_t dt) {
-    return dt == TENZZA_DTYPE_VARCHAR || dt == TENZZA_DTYPE_I128;
-}
-
 __host__ __device__ inline bool IsFixed64EncodableDType(int32_t dt) {
     return dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_I64 ||
            dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 || dt == TENZZA_DTYPE_U32 || dt == TENZZA_DTYPE_U64 ||
@@ -196,31 +191,6 @@ struct ScratchBudgetTracker {
 // Cached per-device total VRAM lookup (delegates to MemoryArbitrator / GpuDeviceProfile).
 inline uint64_t CachedDeviceTotalVramBytes(int32_t device_id = -1) {
     return tenzza::runtime::QueryDeviceTotalVramBytesCached(device_id);
-}
-
-// Cached per-device L2 cache size lookup (calls hipDeviceGetAttribute at most once per device ID).
-inline uint64_t CachedDeviceL2CacheBytes(int32_t device_id = -1) {
-    static std::atomic<uint64_t> s_l2_bytes[64]{};
-    int32_t dev = device_id;
-    if (dev < 0) {
-        int cur = 0;
-        if (HipFail(hipGetDevice(&cur))) cur = 0;
-        dev = cur;
-    }
-    if (dev >= 0 && dev < 64) {
-        const uint64_t cached = s_l2_bytes[dev].load(std::memory_order_relaxed);
-        if (cached > 0ULL) return cached;
-    }
-    int l2_val = 0;
-    if (HipFail(hipDeviceGetAttribute(&l2_val, hipDeviceAttributeL2CacheSize, dev)) ||
-        l2_val <= 0) {
-        return 0ULL;
-    }
-    const uint64_t l2b = static_cast<uint64_t>(l2_val);
-    if (dev >= 0 && dev < 64) {
-        s_l2_bytes[dev].store(l2b, std::memory_order_relaxed);
-    }
-    return l2b;
 }
 
 struct DeviceBuf : private tenzza::runtime::StreamScopedDeviceBuf {

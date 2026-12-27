@@ -651,11 +651,6 @@ bool ExecuteJoinAlgebraicRewriteWithDepth(ExecRuntimeState &state, const ExecNod
 
 } // namespace join_sink_detail
 
-bool ExecuteJoinAlgebraicRewrite(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs, const DeviceTable &rhs,
-                                 const LateProbePayloadOverride *late_ov, DeviceTable &out_table) {
-    return ExecuteJoinAlgebraicRewriteWithDepth(state, node, lhs, rhs, late_ov, 0, nullptr, out_table);
-}
-
 bool ExecuteDisjunctiveInnerCountStarOnGpu(ExecRuntimeState &state, const ExecNode &agg, DeviceTable &out_table) {
     if (IsJoinTier1Base(state, &agg.phys_plan) || !state.forced_variant.empty() || agg.kind != ExecNodeKind::AGGREGATE ||
         agg.has_extended_aggs || agg.has_grouping_sets || agg.has_agg_filters || !ast_analysis::IsAllCountStarAggNode(agg, false) ||

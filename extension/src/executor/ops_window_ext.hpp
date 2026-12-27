@@ -18,8 +18,6 @@ void BindWindowAverageScale(const DeviceTable &work, const TenzzaWindowSpec &spe
 
 DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
                                           const PhysicalNodePlan *plan_opt = nullptr, bool force_partitioned = false);
-DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node,
-                                 const PhysicalNodePlan *plan_opt = nullptr);
 
 // F9 Fused QUALIFY Top-K: intercepts `FILTER -> WINDOW` without wide-payload materialization.
 bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter_node, DeviceTable &out_table,

@@ -7,6 +7,9 @@
 #include "tenzza_expr_api.h"
 #include "tenzza_string_api.h"
 
+#include <cstdint>
+#include <string>
+
 namespace duckdb {
 namespace tenzza {
 
@@ -82,6 +85,18 @@ TenzzaExprJitEvalAccessorFn GetExprJitEvalFn();
 TenzzaExprJitStatsAccessorFn GetExprJitStatsFn();
 TenzzaExprJitClearCacheAccessorFn GetExprJitClearCacheFn();
 TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn();
+
+inline bool ValidateRegexNfaWithEngine(const std::string &pat, const std::string *rew,
+                                       const std::string &opts, TenzzaRegexNfaMode mode,
+                                       int32_t group_idx) {
+    TenzzaStringRegexNfaValidateAccessorFn vfn = GetStringRegexNfaValidateFn();
+    if (!vfn) return false;
+    return vfn(pat.empty() ? "" : pat.data(), static_cast<uint32_t>(pat.size()),
+               rew ? (rew->empty() ? "" : rew->data()) : nullptr,
+               rew ? static_cast<uint32_t>(rew->size()) : 0u,
+               opts.empty() ? nullptr : opts.data(), static_cast<uint32_t>(opts.size()),
+               static_cast<uint8_t>(mode), group_idx) == TENZZA_STRING_OK;
+}
 
 } // namespace tenzza
 } // namespace duckdb

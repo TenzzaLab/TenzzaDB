@@ -19,6 +19,7 @@
 #include "plan/exec_ir.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
+#include "planner/fd_strip_and_rewriters.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -397,6 +398,199 @@ void CollectPostOptCseAndDagStatsRecursive(const ExecNode &node,
     }
 }
 
+void ClearPrebuiltAggRewritesRecursive(ExecNode &node, int depth) {
+    if (depth > 128) return;
+    node.phys_plan.prebuilt_case_enum_plan.reset();
+    node.phys_plan.prebuilt_fd_stripped_plan.reset();
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i]) {
+            ClearPrebuiltAggRewritesRecursive(*node.children[i], depth + 1);
+        }
+    }
+}
+
+void InitDerivedRewriteNodePlan(ExecNode &derived, const ExecNode &orig) {
+    derived.phys_plan.execution_tier = orig.phys_plan.execution_tier;
+    derived.phys_plan.aqe_fallback = orig.phys_plan.aqe_fallback;
+    derived.phys_plan.pipeline_stage_id = orig.phys_plan.pipeline_stage_id;
+    derived.phys_plan.agg_strategy = AggStrategy::HashGroupedGlobal;
+    derived.phys_plan.cost_selected = false;
+    derived.phys_plan.prebuilt_case_enum_plan.reset();
+    derived.phys_plan.prebuilt_fd_stripped_plan.reset();
+    (void)CompilePhysicalExprPlanForNode(derived);
+    if (!derived.children.empty() && derived.children[0] &&
+        (orig.children.empty() || derived.children[0].get() != orig.children[0].get())) {
+        (void)CompilePhysicalExprPlanForNode(*derived.children[0]);
+    }
+}
+
+std::shared_ptr<PrebuiltFdStrippedAggPlan> BuildPrebuiltFdBundle(ClientContext *context,
+                                                                 const ExecNode &node) {
+    if (node.kind != ExecNodeKind::AGGREGATE || node.is_two_stage_gpu_agg ||
+        node.groups.size() < 2u) {
+        return nullptr;
+    }
+    std::shared_ptr<FdStrippedAggPlan> unpruned(new FdStrippedAggPlan());
+    bool ok_unpruned = false;
+    try {
+        ok_unpruned = TryBuildFdStrippedAggPlan(context, node, false, *unpruned);
+    } catch (const Exception &) {
+        ok_unpruned = false;
+    }
+    std::shared_ptr<FdStrippedAggPlan> pruned(new FdStrippedAggPlan());
+    bool ok_pruned = false;
+    try {
+        ok_pruned = TryBuildFdStrippedAggPlan(context, node, true, *pruned);
+    } catch (const Exception &) {
+        ok_pruned = false;
+    }
+    if (!ok_unpruned && !ok_pruned) {
+        return nullptr;
+    }
+    std::shared_ptr<PrebuiltFdStrippedAggPlan> bundle(new PrebuiltFdStrippedAggPlan());
+    if (ok_unpruned) {
+        InitDerivedRewriteNodePlan(unpruned->reduced_agg, node);
+        bundle->unpruned = unpruned;
+    }
+    if (ok_pruned) {
+        if (ok_unpruned && pruned->strip_kinds == unpruned->strip_kinds) {
+            bundle->pruned = unpruned;
+        } else {
+            InitDerivedRewriteNodePlan(pruned->reduced_agg, node);
+            bundle->pruned = pruned;
+        }
+    }
+    return bundle;
+}
+
+void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
+                                        ExecutionTier eff_tier,
+                                        const std::string &forced_variant,
+                                        bool fd_strip_disabled,
+                                        bool under_pruned_parent, int depth) {
+    if (depth > 128) return;
+    bool child_under_pruned = false;
+    if (node.kind == ExecNodeKind::TOP_N || node.kind == ExecNodeKind::LIMIT ||
+        node.kind == ExecNodeKind::FILTER) {
+        child_under_pruned = true;
+    } else if (node.kind == ExecNodeKind::PROJECTION) {
+        child_under_pruned = under_pruned_parent;
+    }
+    for (size_t i = 0u; i < node.children.size(); ++i) {
+        if (node.children[i]) {
+            AttachPrebuiltAggRewritesRecursive(context, *node.children[i], eff_tier,
+                                               forced_variant, fd_strip_disabled,
+                                               child_under_pruned, depth + 1);
+        }
+    }
+    node.phys_plan.prebuilt_case_enum_plan.reset();
+    node.phys_plan.prebuilt_fd_stripped_plan.reset();
+    if (node.kind != ExecNodeKind::AGGREGATE || eff_tier != ExecutionTier::Tier2Spec ||
+        !forced_variant.empty()) {
+        if (node.kind == ExecNodeKind::AGGREGATE &&
+            (node.phys_plan.agg_dispatch == AggDispatchKind::CaseEnumAgg ||
+             node.phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg)) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+            node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+        }
+        return;
+    }
+
+    auto reset_dispatch_to_fallback = [&]() {
+        if (node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::DictLiftedAgg;
+        } else if (node.phys_plan.aot_template == AotTemplateId::AggTinyAlu ||
+                   node.phys_plan.expr_tier == ExprExecTier::E5WholeStageJit) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::FusedExprAgg;
+        } else if (node.phys_plan.use_morsel_streaming) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::MorselAgg;
+        } else {
+            node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+        }
+    };
+
+    const AggDispatchKind prev_disp = node.phys_plan.agg_dispatch;
+    const bool ce_allowed_over_dispatch = (prev_disp != AggDispatchKind::StarJoinAgg);
+    std::shared_ptr<PrebuiltCaseEnumAggPlan> ce_plan;
+    if (ce_allowed_over_dispatch && !node.is_two_stage_gpu_agg && !node.groups.empty()) {
+        std::shared_ptr<PrebuiltCaseEnumAggPlan> cand(new PrebuiltCaseEnumAggPlan());
+        bool ok_ce = false;
+        try {
+            ok_ce = TryBuildCaseEnumRewrittenAggNode(node, false, cand->rewritten_agg,
+                                                     cand->key_dicts, context);
+        } catch (const Exception &) {
+            ok_ce = false;
+        }
+        if (ok_ce) {
+            cand->requires_uncomputed_child =
+                !cand->rewritten_agg.children.empty() && !node.children.empty() &&
+                cand->rewritten_agg.children[0].get() != node.children[0].get();
+            InitDerivedRewriteNodePlan(cand->rewritten_agg, node);
+            const bool allow_nested_fd =
+                !fd_strip_disabled && prev_disp != AggDispatchKind::ExtendedOrGroupingSets &&
+                prev_disp != AggDispatchKind::CompositeCountDistinct;
+            if (allow_nested_fd) {
+                auto ce_fd = BuildPrebuiltFdBundle(context, cand->rewritten_agg);
+                if (ce_fd) {
+                    SetPrebuiltFdStrippedAggPlan(cand->rewritten_agg.phys_plan, std::move(ce_fd));
+                }
+            }
+            if (cand->requires_uncomputed_child) {
+                std::shared_ptr<PrebuiltCaseEnumAggPlan> direct(new PrebuiltCaseEnumAggPlan());
+                bool ok_dir = false;
+                try {
+                    ok_dir = TryBuildCaseEnumRewrittenAggNode(node, true, direct->rewritten_agg,
+                                                              direct->key_dicts, context);
+                } catch (const Exception &) {
+                    ok_dir = false;
+                }
+                if (ok_dir) {
+                    direct->requires_uncomputed_child = false;
+                    InitDerivedRewriteNodePlan(direct->rewritten_agg, node);
+                    cand->direct_only_for_precomp = std::move(direct);
+                }
+            }
+            ce_plan = std::move(cand);
+            SetPrebuiltCaseEnumAggPlan(node.phys_plan, ce_plan);
+        }
+    }
+
+    if (ce_plan) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
+    } else if (prev_disp == AggDispatchKind::CaseEnumAgg) {
+        reset_dispatch_to_fallback();
+    }
+
+    const AggDispatchKind after_ce = node.phys_plan.agg_dispatch;
+    const bool fd_allowed_over_dispatch =
+        (after_ce == AggDispatchKind::FdStrippedAgg ||
+         after_ce == AggDispatchKind::SubtreeMultiAgg ||
+         after_ce == AggDispatchKind::TopNAgg ||
+         after_ce == AggDispatchKind::StandardAgg ||
+         after_ce == AggDispatchKind::FusedExprAgg ||
+         after_ce == AggDispatchKind::DictLiftedAgg ||
+         after_ce == AggDispatchKind::MorselAgg);
+    std::shared_ptr<PrebuiltFdStrippedAggPlan> fd_bundle;
+    if (!fd_strip_disabled && fd_allowed_over_dispatch) {
+        fd_bundle = BuildPrebuiltFdBundle(context, node);
+        if (fd_bundle) {
+            SetPrebuiltFdStrippedAggPlan(node.phys_plan, fd_bundle);
+        }
+    }
+    const bool promote_fd_dispatch =
+        fd_bundle && (under_pruned_parent ? (fd_bundle->pruned != nullptr)
+                                          : (fd_bundle->unpruned != nullptr));
+    if (promote_fd_dispatch) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::FdStrippedAgg;
+    } else if (after_ce == AggDispatchKind::FdStrippedAgg) {
+        reset_dispatch_to_fallback();
+    }
+
+    if (node.phys_plan.agg_dispatch != prev_disp) {
+        node.phys_plan.aot_gate_class = ClassifyAotGateClass(node.phys_plan);
+    }
+}
+
 } // namespace
 
 void RunGpuPostOptimizerWithTelemetryForDevice(ClientContext &context,
@@ -480,6 +674,7 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
                                            std::string *error_out) {
     GpuPostOptStats local_stats;
     if (IsPostOptDisabledByEnv()) {
+        ClearPrebuiltAggRewritesRecursive(root, 0);
         (void)CompilePhysicalExprPlansForTree(root);
         if (stats_out != nullptr) {
             *stats_out = local_stats;
@@ -578,6 +773,14 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
                 reasons.end());
         }
     }
+
+    // Pre-build & attach CaseEnumAgg and FdStrippedAgg rewrite plans once at plan time
+    // so executor/ consumes them directly without runtime AST probing.
+    const bool fd_strip_disabled =
+        std::find(sel_in.disabled_rules.begin(), sel_in.disabled_rules.end(),
+                  std::string("FunctionalDependencyStrip")) != sel_in.disabled_rules.end();
+    AttachPrebuiltAggRewritesRecursive(context, root, report.effective_tier, forced_variant,
+                                       fd_strip_disabled, false, 0);
 
     // Pre-compile PhysicalExprPlan once AFTER all logical/structural rewrites complete
     // so every ExecNode carries a 1:1 deterministic expression dispatch plan.

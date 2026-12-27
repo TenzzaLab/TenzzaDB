@@ -15,10 +15,8 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/planner/expression.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 struct TenzzaJoinBloomFilterHandle;
@@ -28,6 +26,12 @@ namespace tenzza {
 
 class GpuProfileCollector;
 class DagCteCache;
+class PipelineStreamContext;
+class PipelineBufferRegistry;
+class AqeRuntimeDriver;
+namespace cte_delim_detail {
+struct CteRegistryState;
+} // namespace cte_delim_detail
 
 // Live Join-build SIP Bloom filter pushed down along the probe spine into Scan / E5 Agg.
 struct ActiveSipBloomBinding {
@@ -58,8 +62,12 @@ struct ExecRuntimeState {
     ExecutionTier execution_tier;
     const PhysicalNodePlan *active_node_plan;
     TenzzaStream active_stream;
+    PipelineStreamContext *stream_ctx;
+    PipelineBufferRegistry *buffer_registry;
+    cte_delim_detail::CteRegistryState *cte_registry;
+    AqeRuntimeDriver *aqe_driver;
+    uint32_t active_stream_slot;
     std::vector<const DeviceTable *> delim_stack;
-    std::unordered_map<idx_t, DeviceTable> cte_tables;
     GpuFusionBoundaryKind active_fusion_boundary;
     std::vector<ActiveSipBloomBinding> active_sip_blooms;
 
@@ -78,6 +86,11 @@ struct ExecRuntimeState {
           execution_tier(ExecutionTier::Tier2Spec),
           active_node_plan(nullptr),
           active_stream(nullptr),
+          stream_ctx(nullptr),
+          buffer_registry(nullptr),
+          cte_registry(nullptr),
+          aqe_driver(nullptr),
+          active_stream_slot(0u),
           active_fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE) {}
 
     ExecutionTier EffectiveExecutionTier() const {
@@ -90,6 +103,22 @@ struct ExecRuntimeState {
 
     void RecordVariant(const std::string &variant_id, const std::string &operator_family);
     void RecordKernelLaunch(uint64_t count = 1ULL);
+};
+
+// RAII guard scoping `state.active_node_plan` so child calls never inherit a parent plan.
+class ScopedActivePlanGuard {
+public:
+    ScopedActivePlanGuard(ExecRuntimeState &state, const PhysicalNodePlan *plan_opt)
+        : state_(state), prev_(state.active_node_plan) {
+        state_.active_node_plan = plan_opt;
+    }
+    ~ScopedActivePlanGuard() noexcept { state_.active_node_plan = prev_; }
+    ScopedActivePlanGuard(const ScopedActivePlanGuard &) = delete;
+    ScopedActivePlanGuard &operator=(const ScopedActivePlanGuard &) = delete;
+
+private:
+    ExecRuntimeState &state_;
+    const PhysicalNodePlan *prev_;
 };
 
 // RAII guard suppressing live SIP Bloom pushdown while executing shared/cached producer
@@ -131,29 +160,10 @@ DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input
                                ExprLoweringSite site = ExprLoweringSite::PROJECTION,
                                const CompiledExprNode *compiled_opt = nullptr);
 
-inline DeviceColumn EvalExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                  const Expression &expr,
-                                  ExprLoweringSite site = ExprLoweringSite::PROJECTION,
-                                  const CompiledExprNode *compiled_opt = nullptr) {
-    return EvaluateExprOnGpu(state, input, expr, site, compiled_opt);
-}
-
-// Evaluates a root expression at `root_idx` inside an explicit pre-compiled `PhysicalExprPlan`.
-DeviceColumn EvalExprFromPlanOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                   const PhysicalExprPlan *expr_plan, size_t root_idx,
-                                   const Expression &expr,
-                                   ExprLoweringSite site = ExprLoweringSite::PROJECTION);
-
 // Evaluates a conjunction of predicates (empty list -> all-true BOOL column) on GPU.
 DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                       const vector<unique_ptr<Expression>> &predicates,
                                       ExprLoweringSite site = ExprLoweringSite::WHERE_FILTER);
-
-inline DeviceColumn EvalConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                         const vector<unique_ptr<Expression>> &predicates,
-                                         ExprLoweringSite site = ExprLoweringSite::WHERE_FILTER) {
-    return EvaluateConjunctionOnGpu(state, input, predicates, site);
-}
 
 // Evaluates a WHERE conjunction directly into compacted surviving row IDs on GPU.
 bool EvalConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -179,34 +189,19 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
                                      const LogicalType &out_logical_type,
                                      TenzzaExprVariantHint hint = TENZZA_EXPR_VARIANT_AUTO);
 
-inline DeviceColumn EvalExprVmOnGpu(ExecRuntimeState &state, const TenzzaExprProgramDesc &prog,
-                                    const std::vector<const DeviceColumn *> &inputs,
-                                    const LogicalType &out_logical_type,
-                                    TenzzaExprVariantHint hint = TENZZA_EXPR_VARIANT_AUTO) {
-    return RunCompiledProgramOnGpu(state, prog, inputs, out_logical_type, hint);
-}
-
 // Lowers a join residual predicate into an inline TenzzaExprProgramDesc over
 // combined inputs [0..B-1] = build_table, [B..B+P-1] = probe_table.
 bool LowerJoinResidualProgram(const Expression &predicate, const DeviceTable &build_table,
                               const DeviceTable &probe_table,
                               TenzzaExprProgramDesc &prog_out);
 
-// Recursive tree entrypoint (implemented in fragment_executor.cpp).
+// Recursive tree entrypoint (delegates to unified ExecutePipelineNode in pipeline_executor.cpp).
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node);
 
-// Aggregate, sort/limit/distinct, and deduplication entrypoints
-// (implemented in ops_agg_dispatch.cpp, ops_sort_limit.cpp, and ops_common.cpp).
+// Aggregate and deduplication entrypoints (implemented in ops_agg_dispatch.cpp and ops_common.cpp).
 DeviceTable ExecuteAggregateNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable DeduplicateTableOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                   const std::vector<idx_t> &key_col_indices);
-
-// CTE operators (implemented in ops_join_delim_setop.cpp).
-DeviceTable ExecuteMaterializedCteNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteCteRefNode(ExecRuntimeState &state, const ExecNode &node);
 
 } // namespace tenzza
 } // namespace duckdb

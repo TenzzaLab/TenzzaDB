@@ -6,6 +6,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/setop/ra_hash_setop.hpp"
+#include "common/hash_and_keys/hash_primitives.hpp"
 #include "runtime/gpu_compat.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/memory_arbitrator.hpp"
@@ -127,16 +128,8 @@ struct BumpAlloc {
 // Device Hash / Equality Primitives (SQL IS NOT DISTINCT FROM: NULL == NULL)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ uint64_t SplitMix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31u);
-}
-
-__device__ __forceinline__ uint64_t CombineHash64(uint64_t seed, uint64_t v) {
-    return SplitMix64(seed ^ (v + 0x9E3779B97F4A7C15ULL + (seed << 6u) + (seed >> 2u)));
-}
+using tenzza::common::hash::CombineHash64;
+using tenzza::common::hash::SplitMix64;
 
 __device__ __forceinline__ uint64_t LoadFixedColCanon(const SetOpFixedColDev &col, uint32_t row,
                                                       bool &valid_out) {

@@ -761,6 +761,11 @@ struct PhysicalNodePlan {
     bool cost_selected;
     std::vector<uint32_t> fd_stripped_group_indices;
     std::vector<uint32_t> fd_passthrough_agg_indices;
+    // Plan-time pre-built rewrite payloads attached by planner/gpu_post_optimizer.cpp
+    // (type-erased via shared_ptr<void> to keep plan/ SC-12 acyclic; typed accessors
+    // live in planner/fd_strip_and_rewriters.hpp).
+    std::shared_ptr<void> prebuilt_case_enum_plan;
+    std::shared_ptr<void> prebuilt_fd_stripped_plan;
     DictPropagationMeta dict_meta;
     AqeFallbackPolicy aqe_fallback;
     std::string selected_variant;

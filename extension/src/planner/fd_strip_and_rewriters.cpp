@@ -251,7 +251,7 @@ bool IsLosslessWideningOrSafeCast(const LogicalType &src, const LogicalType &dst
 }
 
 void CollectBaseIntBoundsFromScanTree(
-    ClientContext &client, const ExecNode &base_node,
+    ClientContext *client_or_null, const ExecNode &base_node,
     std::unordered_map<uint64_t, IntIntervalBound> &bounds_by_bind,
     std::unordered_map<idx_t, IntIntervalBound> &bounds_by_ref) {
     bounds_by_bind.clear();
@@ -272,17 +272,17 @@ void CollectBaseIntBoundsFromScanTree(
     if (auto handle = GetTzdbHandleFromBindData(cur->bind_data.get())) {
         tz = handle;
         total_rows = tz->total_rows();
-    } else if (IsTableFunctionName(cur->table_function, "seq_scan")) {
+    } else if (client_or_null != nullptr && IsTableFunctionName(cur->table_function, "seq_scan")) {
         TableScanBindData &bind = cur->bind_data->Cast<TableScanBindData>();
         if (!bind.table.IsDuckTable()) return;
         DuckTableEntry &dte = bind.table.Cast<DuckTableEntry>();
-        if (CheckTableMvccForResidentCache(client, dte).status != TableMvccCacheStatus::CLEAN_COMMITTED) return;
-        if (auto comp = TzdbRegistry::Instance().FindForDuckTable(client, dte)) {
+        if (CheckTableMvccForResidentCache(*client_or_null, dte).status != TableMvccCacheStatus::CLEAN_COMMITTED) return;
+        if (auto comp = TzdbRegistry::Instance().FindForDuckTable(*client_or_null, dte)) {
             tz = comp;
             total_rows = comp->total_rows();
         } else {
             dt = &dte;
-            total_rows = TenzzaGetTableTotalRows(client, dte);
+            total_rows = TenzzaGetTableTotalRows(*client_or_null, dte);
         }
     } else return;
     if (total_rows == 0ULL || total_rows > (1ULL << 30)) return;
@@ -359,8 +359,8 @@ void CollectBaseIntBoundsFromScanTree(
                     bnd.has_minmax = true; bnd.lo = summary.min_val; bnd.hi = summary.max_val;
                 }
             }
-        } else if (dt) {
-            auto stats = dt->GetStatistics(client, NumericCast<column_t>(sp.cidx));
+        } else if (dt && client_or_null != nullptr) {
+            auto stats = dt->GetStatistics(*client_or_null, NumericCast<column_t>(sp.cidx));
             if (stats) {
                 if (!stats->CanHaveNoNull()) bnd.all_null = true;
                 else if (NumericStats::HasMinMax(*stats)) {
@@ -379,7 +379,7 @@ void CollectBaseIntBoundsFromScanTree(
         }
     }
 #else
-    (void)client; (void)base_node;
+    (void)client_or_null; (void)base_node;
 #endif
 }
 
@@ -659,7 +659,7 @@ bool RemapBoundRefsAllowColRefInPlace(Expression &expr,
     return ok;
 }
 
-bool TryBuildFdStrippedAggPlan(ClientContext &client, const ExecNode &node,
+bool TryBuildFdStrippedAggPlan(ClientContext *client_or_null, const ExecNode &node,
                                bool groups_can_be_pruned, FdStrippedAggPlan &plan_out) {
     plan_out = FdStrippedAggPlan();
     const size_t num_keys = node.groups.size(), num_aggs = node.expressions.size();
@@ -746,7 +746,7 @@ bool TryBuildFdStrippedAggPlan(ClientContext &client, const ExecNode &node,
     auto is_non_throwing = [&](const Expression &e) -> bool {
         if (!groups_can_be_pruned) return true;
         if (!loaded_base_bounds) {
-            CollectBaseIntBoundsFromScanTree(client, base_node, base_bounds_by_bind, base_bounds_by_ref);
+            CollectBaseIntBoundsFromScanTree(client_or_null, base_node, base_bounds_by_bind, base_bounds_by_ref);
             loaded_base_bounds = true;
         }
         return IsExprGuaranteedNonThrowing(e, base_bounds_by_bind, base_bounds_by_ref);
@@ -878,6 +878,11 @@ bool TryBuildFdStrippedAggPlan(ClientContext &client, const ExecNode &node,
     plan_out.resolved_keys = std::move(resolved_keys);
     plan_out.canonical_bare_bind_to_orig_k = std::move(canonical_bare_bind_to_orig_k);
     return true;
+}
+
+bool TryBuildFdStrippedAggPlan(ClientContext &client, const ExecNode &node,
+                               bool groups_can_be_pruned, FdStrippedAggPlan &plan_out) {
+    return TryBuildFdStrippedAggPlan(&client, node, groups_can_be_pruned, plan_out);
 }
 
 // ===========================================================================

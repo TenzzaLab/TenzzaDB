@@ -8,7 +8,7 @@
 } // namespace tenzza::join::core
 
 #include "expr/tiny_alu_device.hpp"
-#include "ops/fusion_axes.hpp"
+#include "common/fusion_and_vm/fusion_axes.hpp"
 
 namespace tenzza::join::core {
 
@@ -115,20 +115,6 @@ __device__ __forceinline__ bool ZmIsFloatDType(uint8_t dt) {
     return dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64;
 }
 
-__device__ __forceinline__ uint64_t ZmCanonOrderKey(uint8_t dt, uint64_t k) {
-    return tenzza::runtime::semantics::CanonicalizeSignPreservingOrderKey64(
-        static_cast<int32_t>(dt), k);
-}
-
-__device__ __forceinline__ bool ZmIsZeroOrderKey(uint8_t dt, uint64_t k) {
-    return tenzza::runtime::semantics::IsZeroOrderKey64(static_cast<int32_t>(dt), k);
-}
-
-__device__ __forceinline__ uint64_t ZmZeroOrderKeyFromTag(uint8_t dt, uint64_t tag) {
-    return tenzza::runtime::semantics::SignPreservingZeroOrderKey64(
-        static_cast<int32_t>(dt), tenzza::runtime::semantics::MinMaxZeroTag::IsNegZero(tag));
-}
-
 __device__ __forceinline__ uint64_t ZmMakeZeroTag(uint8_t dt, uint64_t sv, const int32_t *rids,
                                                   uint32_t num_tables) {
     if (dt == TENZZA_DTYPE_F32) {
@@ -220,9 +206,9 @@ __device__ inline bool EvalZeroMatTinyExpr64(const tenzza::expr::tiny::TinyAluPr
 }
 
 __device__ __forceinline__ bool TryPackJoinKeyStrShort128(const JoinKeyColumnDevice &kc, int32_t r,
-                                                          tenzza::fusion::ShortStrKey128 &out) {
+                                                          tenzza::common::fusion::ShortStrKey128 &out) {
     if (r < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r))) {
-        out = tenzza::fusion::MakeShortStrNull();
+        out = tenzza::common::fusion::MakeShortStrNull();
         return true;
     }
     JoinStringByteCursor cur;
@@ -231,10 +217,10 @@ __device__ __forceinline__ bool TryPackJoinKeyStrShort128(const JoinKeyColumnDev
     uint32_t len = 0u;
     uint8_t b = 0u;
     while (cur.NextByte(b)) {
-        if (len >= tenzza::fusion::kShortStrMaxBytes) return false;
+        if (len >= tenzza::common::fusion::kShortStrMaxBytes) return false;
         buf[len++] = b;
     }
-    return tenzza::fusion::PackShortStrKey128(buf, len, true, out);
+    return tenzza::common::fusion::PackShortStrKey128(buf, len, true, out);
 }
 
 static __device__ __noinline__ uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids) {
@@ -778,9 +764,9 @@ static __device__ __noinline__ bool LookupOrInsertZeroMatGeneral(
     uint32_t gid = 0u;
     bool found = false;
     if (c.use_short_str_key0 != 0u && c.gslot_key1 != nullptr) {
-        tenzza::fusion::ShortStrKey128 sk{};
+        tenzza::common::fusion::ShortStrKey128 sk{};
         const bool is_short = TryPackJoinKeyStrShort128(c.raw_kcols[0], rids[c.raw_ktbl[0]], sk);
-        uint64_t h = is_short ? tenzza::fusion::ShortStrKey128Hash(sk) : HashZeroMatRow(c, rids);
+        uint64_t h = is_short ? tenzza::common::fusion::ShortStrKey128Hash(sk) : HashZeroMatRow(c, rids);
         if (h == 0ULL) h = 1ULL;
         const uint8_t tag = is_short ? 1u : 2u;
         uint64_t pos = h & c.ht_mask, probes = 0ULL;
