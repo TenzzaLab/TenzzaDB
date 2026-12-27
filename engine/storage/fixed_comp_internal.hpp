@@ -4,6 +4,7 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero external framework).
 #pragma once
 
+#include "common/storage_views/fixed_comp_codec.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "storage/column_store_internal.hpp"
 
@@ -30,111 +31,31 @@ void FreeViaOptionalDevicePool(void *ptr);
 
 namespace fixed_comp_detail {
 
-constexpr uint32_t kBpGroupSize = 2048u;
+using tenzza::common::storage_views::fixed_comp::BpGroupHeader;
+using tenzza::common::storage_views::fixed_comp::ExtendFixedRaw;
+using tenzza::common::storage_views::fixed_comp::kBpGroupSize;
+using tenzza::common::storage_views::fixed_comp::ReadAlignedRawU;
+using tenzza::common::storage_views::fixed_comp::ReadUnalignedRawU;
+using tenzza::common::storage_views::fixed_comp::ReadUnalignedU16;
+using tenzza::common::storage_views::fixed_comp::ReadUnalignedU32;
+using tenzza::common::storage_views::fixed_comp::ReadUnalignedU64;
+using tenzza::common::storage_views::fixed_comp::ResolveTzdbFixedType;
+using tenzza::common::storage_views::fixed_comp::TzdbDecodedSegMeta;
 
 // ============================================================================
 // 1. Unaligned-Safe Device Helpers, Validity Bitmasks & BitPacking Unpacker
 // ============================================================================
 
-__device__ __forceinline__ uint16_t ReadUnalignedU16(const uint8_t *p) {
-    return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
-}
-
-__device__ __forceinline__ uint32_t ReadUnalignedU32(const uint8_t *p) {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-__device__ __forceinline__ uint64_t ReadUnalignedU64(const uint8_t *p) {
-    return static_cast<uint64_t>(ReadUnalignedU32(p)) |
-           (static_cast<uint64_t>(ReadUnalignedU32(p + 4)) << 32);
-}
-
-__device__ __forceinline__ uint64_t ReadUnalignedRawU(const uint8_t *p, uint8_t width) {
-    if (width == 1u) return static_cast<uint64_t>(p[0]);
-    if (width == 2u) return static_cast<uint64_t>(ReadUnalignedU16(p));
-    if (width == 4u) return static_cast<uint64_t>(ReadUnalignedU32(p));
-    return ReadUnalignedU64(p);
-}
-
-// Aligned fixed-width load for payloads guaranteed aligned to `width` bytes
-// (e.g., 256B-aligned uncompressed segments or 8B-aligned RLE value arrays at payload_off + 8).
-__device__ __forceinline__ uint64_t ReadAlignedRawU(const uint8_t *p, uint8_t width) {
-    if (width == 1u) return static_cast<uint64_t>(p[0]);
-    if (width == 2u) return static_cast<uint64_t>(*reinterpret_cast<const uint16_t *>(p));
-    if (width == 4u) return static_cast<uint64_t>(*reinterpret_cast<const uint32_t *>(p));
-    return *reinterpret_cast<const uint64_t *>(p);
-}
-
-__host__ __device__ __forceinline__ int64_t ExtendFixedRaw(uint64_t raw, uint8_t width,
-                                                           uint8_t is_signed) {
-    if (width == 1u) {
-        return is_signed ? static_cast<int64_t>(static_cast<int8_t>(raw))
-                         : static_cast<int64_t>(static_cast<uint8_t>(raw));
-    }
-    if (width == 2u) {
-        return is_signed ? static_cast<int64_t>(static_cast<int16_t>(raw))
-                         : static_cast<int64_t>(static_cast<uint16_t>(raw));
-    }
-    if (width == 4u) {
-        return is_signed ? static_cast<int64_t>(static_cast<int32_t>(raw))
-                         : static_cast<int64_t>(static_cast<uint32_t>(raw));
-    }
-    return static_cast<int64_t>(raw);
-}
-
 __device__ __forceinline__ bool SegRowValidDev(const FixedCompSegDesc &seg,
                                                const uint64_t *__restrict__ d_valid_bits,
                                                uint32_t local_row) {
-    if (seg.valid_kind == TENZZA_VALID_ALL_VALID) return true;
-    if (seg.valid_kind == TENZZA_VALID_ALL_NULL) return false;
-    const uint64_t *words = d_valid_bits + (seg.valid_off >> 3);
-    return ((words[local_row >> 6] >> (local_row & 63u)) & 1ULL) != 0ULL;
+    return tenzza::common::storage_views::fixed_comp::SegRowValid(seg, d_valid_bits, local_row);
 }
-
-struct BpGroupHeader {
-    uint8_t mode;
-    uint8_t bit_width;
-    uint32_t payload_off;
-    uint64_t frame_raw;
-    uint64_t const_raw;
-    uint64_t delta_raw;
-};
 
 __device__ __forceinline__ BpGroupHeader DecodeBpGroupHeaderDev(const uint8_t *seg_base,
                                                                 const FixedCompSegDesc &seg,
                                                                 uint32_t group_idx) {
-    BpGroupHeader h{};
-    const uint32_t meta_pos = seg.aux_off - (group_idx + 1u) * 4u;
-    const uint32_t enc = ReadUnalignedU32(seg_base + meta_pos);
-    h.mode = static_cast<uint8_t>(enc >> 24);
-    const uint32_t off = enc & 0x00FFFFFFu;
-    const uint8_t *gptr = seg_base + off;
-    const uint8_t w = seg.src_width;
-    const uint8_t max_bits = static_cast<uint8_t>(w * 8u);
-
-    if (h.mode == TENZZA_BP_CONSTANT) {
-        h.const_raw = ReadUnalignedRawU(gptr, w);
-        h.payload_off = off + w;
-    } else if (h.mode == TENZZA_BP_CONSTANT_DELTA) {
-        h.frame_raw = ReadUnalignedRawU(gptr, w);
-        h.const_raw = ReadUnalignedRawU(gptr + w, w);
-        h.payload_off = off + 2u * w;
-    } else if (h.mode == TENZZA_BP_FOR) {
-        h.frame_raw = ReadUnalignedRawU(gptr, w);
-        uint32_t bw = static_cast<uint32_t>(ReadUnalignedRawU(gptr + w, w));
-        if (bw > max_bits) bw = max_bits;
-        h.bit_width = static_cast<uint8_t>(bw);
-        h.payload_off = off + 2u * w;
-    } else if (h.mode == TENZZA_BP_DELTA_FOR) {
-        h.frame_raw = ReadUnalignedRawU(gptr, w);
-        uint32_t bw = static_cast<uint32_t>(ReadUnalignedRawU(gptr + w, w));
-        if (bw > max_bits) bw = max_bits;
-        h.bit_width = static_cast<uint8_t>(bw);
-        h.delta_raw = ReadUnalignedRawU(gptr + 2u * w, w);
-        h.payload_off = off + 3u * w;
-    }
-    return h;
+    return tenzza::common::storage_views::fixed_comp::DecodeBpGroupHeader(seg_base, seg, group_idx);
 }
 
 // Cooperatively loads `slice_subblocks` (1..8) 32-element bitpacked sub-blocks from unaligned
@@ -157,22 +78,7 @@ __device__ __forceinline__ void LoadBpSliceToSmem(const uint8_t *__restrict__ sr
 // Exact LSB-first FastPFor bit order across 1B/2B/4B/8B and all bit widths 0..64.
 __device__ __forceinline__ uint64_t ExtractBpU64FromSmem(const uint32_t *__restrict__ s_bp,
                                                          uint32_t sb, uint32_t lane, uint32_t bw) {
-    if (bw == 0u) return 0ULL;
-    const uint32_t *__restrict__ words = s_bp + sb * bw;
-    const uint32_t bit_pos = lane * bw;
-    const uint32_t widx = bit_pos >> 5;
-    const uint32_t shift = bit_pos & 31u;
-    uint64_t val = static_cast<uint64_t>(words[widx]) >> shift;
-    if (shift + bw > 32u) {
-        val |= static_cast<uint64_t>(words[widx + 1u]) << (32u - shift);
-    }
-    if (shift + bw > 64u) {
-        val |= static_cast<uint64_t>(words[widx + 2u]) << (64u - shift);
-    }
-    if (bw < 64u) {
-        val &= (1ULL << bw) - 1ULL;
-    }
-    return val;
+    return tenzza::common::storage_views::fixed_comp::ExtractBpU64FromWords(s_bp, sb, lane, bw);
 }
 
 // Wave32/wave64-portable block-wide inclusive prefix sum over 256 uint64_t values in SMEM.
@@ -219,78 +125,6 @@ inline size_t GetDeviceL2BytesFixedComp() {
     return kCached;
 }
 
-// Lightweight reusable host memcpy worker pool (up to 5 background threads + caller = 6 threads)
-// used strictly for pure CPU staging of large (>= 16 MiB) segment payloads into ping-pong pinned
-// half-buffers so PCIe DMA is never starved by single-thread memcpy throughput.
-
-inline bool ResolveTzdbFixedType(int32_t col_type, uint8_t &src_width_out, bool &is_signed_out,
-                                 bool &is_floating_out) {
-    is_floating_out = false;
-    switch (static_cast<::TzdbLogicalType>(col_type)) {
-    case TZDB_TYPE_BOOL:
-    case TZDB_TYPE_UINT8:
-        src_width_out = 1u;
-        is_signed_out = false;
-        return true;
-    case TZDB_TYPE_INT8:
-        src_width_out = 1u;
-        is_signed_out = true;
-        return true;
-    case TZDB_TYPE_UINT16:
-        src_width_out = 2u;
-        is_signed_out = false;
-        return true;
-    case TZDB_TYPE_INT16:
-    case TZDB_TYPE_DECIMAL_16:
-        src_width_out = 2u;
-        is_signed_out = true;
-        return true;
-    case TZDB_TYPE_UINT32:
-        src_width_out = 4u;
-        is_signed_out = false;
-        return true;
-    case TZDB_TYPE_INT32:
-    case TZDB_TYPE_DATE:
-    case TZDB_TYPE_DECIMAL_32:
-        src_width_out = 4u;
-        is_signed_out = true;
-        return true;
-    case TZDB_TYPE_UINT64:
-        src_width_out = 8u;
-        is_signed_out = false;
-        return true;
-    case TZDB_TYPE_INT64:
-    case TZDB_TYPE_TIMESTAMP:
-    case TZDB_TYPE_TIMESTAMP_S:
-    case TZDB_TYPE_TIMESTAMP_MS:
-    case TZDB_TYPE_TIMESTAMP_NS:
-    case TZDB_TYPE_DECIMAL_64:
-        src_width_out = 8u;
-        is_signed_out = true;
-        return true;
-    case TZDB_TYPE_FLOAT:
-        src_width_out = 4u;
-        is_signed_out = true;
-        is_floating_out = true;
-        return true;
-    case TZDB_TYPE_DOUBLE:
-        src_width_out = 8u;
-        is_signed_out = true;
-        is_floating_out = true;
-        return true;
-    default:
-        return false;
-    }
-}
-
-struct TzdbDecodedSegMeta {
-    uint64_t payload_off;
-    uint64_t valid_off;
-    uint32_t row_count;
-    uint8_t valid_kind;
-    uint8_t _pad[3];
-};
-
 void LaunchComputeTzdbDecodedSegMinMax(uint32_t grid, const TzdbDecodedSegMeta *d_meta,
                                        uint32_t num_dec, const uint8_t *d_payload,
                                        const uint64_t *d_valid_bits, uint8_t src_width,
@@ -299,26 +133,10 @@ void LaunchComputeTzdbDecodedSegMinMax(uint32_t grid, const TzdbDecodedSegMeta *
                                        hipStream_t stream);
 
 inline bool IsExactDenseFlatForFixedCol(const GpuFixedCompCol &fc, uint8_t dst_w) {
-    if (fc.total_rows == 0ULL || fc.num_segs == 0u || !fc.d_payload || fc.has_null) {
-        return false;
-    }
-    if (dst_w != fc.src_width) return false;
-    if (!fc.is_signed) {
-        if (!fc.has_minmax || fc.min_val < 0LL) return false;
-        if (dst_w == 1u && fc.max_val > 127LL) return false;
-        if (dst_w == 2u && fc.max_val > 32767LL) return false;
-        if (dst_w == 4u && fc.max_val > INT32_MAX) return false;
-    }
-    for (uint32_t s = 0u; s < fc.num_segs; ++s) {
-        const FixedCompSegDesc &seg = fc.h_segs[s];
-        if (seg.encoding != TENZZA_FIXED_SEG_UNCOMPRESSED ||
-            seg.valid_kind != TENZZA_VALID_ALL_VALID ||
-            seg.src_width != dst_w ||
-            seg.payload_off != seg.row_start * static_cast<uint64_t>(dst_w)) {
-            return false;
-        }
-    }
-    return true;
+    if (!fc.d_payload || fc.h_segs.size() < fc.num_segs) return false;
+    return tenzza::common::storage_views::fixed_comp::IsExactDenseFlatSegs(
+        fc.h_segs.data(), fc.num_segs, fc.total_rows, fc.src_width, fc.is_signed, fc.has_null,
+        fc.has_minmax, fc.min_val, fc.max_val, dst_w);
 }
 
 inline std::shared_ptr<GpuFixedCol> WrapAliasedFlatPin(

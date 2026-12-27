@@ -40,12 +40,13 @@ struct FixedCompSegDesc {
 };
 
 struct BpGroupHeader {
-    uint8_t mode;
-    uint8_t bit_width;
-    uint32_t payload_off;
-    uint64_t frame_raw;
-    uint64_t const_raw;
-    uint64_t delta_raw;
+    uint8_t mode = 0u;
+    uint8_t bit_width = 0u;
+    uint16_t _pad = 0u;
+    uint32_t payload_off = 0u;
+    uint64_t frame_raw = 0ULL;
+    uint64_t const_raw = 0ULL;
+    uint64_t delta_raw = 0ULL;
 };
 
 struct TzdbDecodedSegMeta {
@@ -115,8 +116,9 @@ TENZZA_HD TENZZA_FORCEINLINE int64_t ExtendFixedRaw(uint64_t raw, uint8_t width,
     return static_cast<int64_t>(raw);
 }
 
-TENZZA_HD TENZZA_FORCEINLINE bool SegRowValid(const FixedCompSegDesc &seg,
-                                              const uint64_t *valid_bits, uint32_t local_row) {
+template <typename SegDesc = FixedCompSegDesc>
+TENZZA_HD TENZZA_FORCEINLINE bool SegRowValid(const SegDesc &seg, const uint64_t *valid_bits,
+                                              uint32_t local_row) {
     if (seg.valid_kind == TENZZA_VALID_ALL_VALID) return true;
     if (seg.valid_kind == TENZZA_VALID_ALL_NULL) return false;
     if (!valid_bits) return true;
@@ -128,8 +130,9 @@ TENZZA_HD TENZZA_FORCEINLINE bool SegRowValid(const FixedCompSegDesc &seg,
 // 2. FastPFor BitPacking Group Header & Word-Level Element Extraction
 // ============================================================================
 
+template <typename SegDesc = FixedCompSegDesc>
 TENZZA_HD TENZZA_FORCEINLINE BpGroupHeader DecodeBpGroupHeader(const uint8_t *seg_base,
-                                                               const FixedCompSegDesc &seg,
+                                                               const SegDesc &seg,
                                                                uint32_t group_idx) {
     BpGroupHeader h{};
     const uint32_t meta_pos = seg.aux_off - (group_idx + 1u) * 4u;
@@ -160,6 +163,8 @@ TENZZA_HD TENZZA_FORCEINLINE BpGroupHeader DecodeBpGroupHeader(const uint8_t *se
         h.bit_width = static_cast<uint8_t>(bw);
         h.delta_raw = ReadUnalignedRawU(gptr + 2u * w, w);
         h.payload_off = off + 3u * w;
+    } else {
+        h.payload_off = off;
     }
     return h;
 }
@@ -276,10 +281,10 @@ inline bool ResolveTzdbFixedType(int32_t col_type, uint8_t &src_width_out, bool 
     }
 }
 
-inline bool IsExactDenseFlatSegs(const FixedCompSegDesc *segs, uint32_t num_segs,
-                                 uint64_t total_rows, uint8_t src_width, bool is_signed,
-                                 bool has_null, bool has_minmax, int64_t min_val, int64_t max_val,
-                                 uint8_t dst_w) {
+template <typename SegDesc = FixedCompSegDesc>
+inline bool IsExactDenseFlatSegs(const SegDesc *segs, uint32_t num_segs, uint64_t total_rows,
+                                 uint8_t src_width, bool is_signed, bool has_null, bool has_minmax,
+                                 int64_t min_val, int64_t max_val, uint8_t dst_w) {
     if (total_rows == 0ULL || num_segs == 0u || segs == nullptr || has_null) {
         return false;
     }
@@ -291,7 +296,7 @@ inline bool IsExactDenseFlatSegs(const FixedCompSegDesc *segs, uint32_t num_segs
         if (dst_w == 4u && max_val > std::numeric_limits<int32_t>::max()) return false;
     }
     for (uint32_t s = 0u; s < num_segs; ++s) {
-        const FixedCompSegDesc &seg = segs[s];
+        const SegDesc &seg = segs[s];
         if (seg.encoding != TENZZA_FIXED_SEG_UNCOMPRESSED ||
             seg.valid_kind != TENZZA_VALID_ALL_VALID || seg.src_width != dst_w ||
             seg.payload_off != seg.row_start * static_cast<uint64_t>(dst_w)) {
