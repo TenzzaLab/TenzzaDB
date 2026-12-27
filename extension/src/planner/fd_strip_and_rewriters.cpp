@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Temporal cast safety in group-key rewrites: MITNAR-1.0, TenzzaLab 2026.
 // Consolidated pure planner AST rewriters and plan-time expression validators:
 //   1. Functional-Dependency & Constant Group-Key Stripping (ZoneMap interval proofs)
 //   2. Constant-String CASE Enum-Key & Compressed-Materialization CASE Rewriting
@@ -11,6 +12,7 @@
 
 #include "plan/func_alias_canonical.hpp"
 #include "planner/column_type.hpp"
+#include "planner/expr_cast_policy.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/regexp_literal.hpp"
@@ -232,8 +234,8 @@ bool IsValidFdBaseType(const LogicalType &t) {
 
 bool IsLosslessWideningOrSafeCast(const LogicalType &src, const LogicalType &dst) {
     if (src == dst || dst.id() == LogicalTypeId::VARCHAR) return true;
-    if ((src.id() == LogicalTypeId::DATE && dst.id() == LogicalTypeId::TIMESTAMP) ||
-        (src.id() == LogicalTypeId::TIMESTAMP && dst.id() == LogicalTypeId::DATE) ||
+    // A DATE can exceed the finite microsecond range of a TIMESTAMP.
+    if ((src.id() == LogicalTypeId::TIMESTAMP && dst.id() == LogicalTypeId::DATE) ||
         (src.id() == LogicalTypeId::FLOAT && dst.id() == LogicalTypeId::DOUBLE)) return true;
     const LogicalTypeId d = dst.id();
     const bool to_f_or_hi = (d == LogicalTypeId::HUGEINT || d == LogicalTypeId::FLOAT || d == LogicalTypeId::DOUBLE);
@@ -502,7 +504,10 @@ bool IsExprGuaranteedNonThrowing(
     }
     case ExpressionClass::BOUND_CAST: {
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
-        if (!ce.child || (!ce.try_cast && !IsLosslessWideningOrSafeCast(ce.child->return_type, ce.return_type))) return false;
+        // A stripped key may be evaluated only after HAVING or LIMIT.
+        // Keep all checked conversions on the original input rows.
+        if (!ce.child || TimestampCastMayThrow(ce.child->return_type, ce.return_type) ||
+            (!ce.try_cast && !IsLosslessWideningOrSafeCast(ce.child->return_type, ce.return_type))) return false;
         return IsExprGuaranteedNonThrowing(*ce.child, bounds_by_bind, bounds_by_ref, depth + 1);
     }
     case ExpressionClass::BOUND_FUNCTION: {
@@ -1827,7 +1832,7 @@ bool IsLosslessWideningCastType(const LogicalType &src, const LogicalType &dst, 
                s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER ||
                s == LogicalTypeId::UBIGINT;
     }
-    return d == LogicalTypeId::TIMESTAMP && s == LogicalTypeId::DATE;
+    return false;
 }
 
 bool ExtractSimpleFixedColType(const Expression &expr, LogicalType &col_type_out,
