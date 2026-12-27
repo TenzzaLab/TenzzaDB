@@ -1025,7 +1025,9 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
                 !SameQuantileInputCol(ad.val_col, other.val_col)) {
                 continue;
             }
-            if (is_float && ext_specs[first].quantile_desc != ext_specs[j].quantile_desc) {
+            if (is_float && (ext_specs[first].quantile_desc != ext_specs[j].quantile_desc ||
+                             tenzza::common::quantile::IsWindowFrame(ext_specs[first]) !=
+                             tenzza::common::quantile::IsWindowFrame(ext_specs[j]))) {
                 continue;
             }
         }

@@ -18,10 +18,12 @@ namespace quantile {
 
 constexpr int32_t kBoundListV1 = 1 << 8;
 constexpr int32_t kDescendingList = 1 << 9;
+constexpr int32_t kWindowList = 1 << 10;
 constexpr uint32_t kFieldsPerPoint = 3u;
 
-inline int32_t BoundListKind(int32_t kind, bool descending) {
-    return kind | kBoundListV1 | (descending ? kDescendingList : 0);
+inline int32_t BoundListKind(int32_t kind, bool descending, const TenzzaAggExtSpec &spec) {
+    return kind | kBoundListV1 | (descending ? kDescendingList : 0) |
+           (IsWindowFrame(spec) ? kWindowList : 0);
 }
 
 template <class Order>
@@ -46,6 +48,7 @@ inline bool EncodeList(const std::vector<TenzzaAggExtSpec> &ranks, const Order &
 struct ListPlan {
     bool continuous = false;
     bool descending = false;
+    bool window = false;
     int32_t child = TENZZA_DTYPE_F64;
     uint32_t count = 0;
     uint64_t overflow = uint64_t(1) << 32u;
@@ -57,7 +60,8 @@ struct ListPlan {
         const int32_t dtype = spec.value_col->dtype;
         const bool bound = (kind & kBoundListV1) != 0;
         descending = (kind & kDescendingList) != 0;
-        const int32_t mode = bound ? kind & ~(kBoundListV1 | kDescendingList) : kind;
+        window = (kind & kWindowList) != 0;
+        const int32_t mode = bound ? kind & ~(kBoundListV1 | kDescendingList | kWindowList) : kind;
         continuous = mode == TENZZA_MQM_QUANTILE_CONT_LIST;
         if (!continuous && mode != TENZZA_MQM_QUANTILE_DISC_LIST) return false;
         if (bound && dtype != TENZZA_DTYPE_F32 && dtype != TENZZA_DTYPE_F64) return false;

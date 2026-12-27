@@ -1165,18 +1165,20 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
     }
     offs[G] = uint32_t(totalChild);
 
-    const bool floating = vc.view.dtype == TENZZA_DTYPE_F32 || vc.view.dtype == TENZZA_DTYPE_F64;
+    const bool select = !plan.window &&
+        (vc.view.dtype == TENZZA_DTYPE_F32 || vc.view.dtype == TENZZA_DTYPE_F64);
     auto selectList = [&](std::vector<uint32_t> &rows, auto emit) {
-        if (!floating) {
+        if (!select) {
             std::sort(rows.begin(), rows.end(), [&](uint32_t r0, uint32_t r1) {
                 int c = cmpScalarNonNull(vc, r0, r1);
+                if (plan.descending) c = -c;
                 return c != 0 ? (c < 0) : (r0 < r1);
             });
         }
         uint32_t begin = 0u;
         for (const uint32_t q : plan.order) {
             const auto rank = tenzza::common::quantile::Ranks(uint32_t(rows.size()), isQCont, plan.ranks[q]);
-            if (floating) {
+            if (select) {
                 tenzza::common::quantile::SelectHost(rows, begin <= rank.lo ? begin : 0u, rank, [&](uint32_t r0, uint32_t r1) {
                     double l = 0.0, r = 0.0;
                     vc.readF64(r0, l);

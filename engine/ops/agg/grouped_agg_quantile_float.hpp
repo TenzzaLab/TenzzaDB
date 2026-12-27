@@ -122,6 +122,7 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
     if (num_rows > 0xFFFFFFFFULL) return TENZZA_AGG_ERR_UNSUPPORTED;
     if (out_groups > 1ULL && d_row_gids_or_null == nullptr) return TENZZA_AGG_ERR_INVALID_ARG;
     const uint8_t desc = ext_specs[q_indices[0]].quantile_desc;
+    const bool window = tenzza::common::quantile::IsWindowFrame(ext_specs[q_indices[0]]);
 
     // Declare all DeviceBufs before StreamSyncGuard so early returns sync before freeing.
     DeviceBuf d_cnt_dev, d_in_gids, d_in_rows;
@@ -144,7 +145,7 @@ inline int32_t EvalFloatQuantileBatch(hipStream_t stream, uint8_t *h_meta, const
     ExtCompactValidRowsIdKernel<<<rgrid, kBlockThreads, 0, stream>>>(
         ad.val_col, aggs.global_filter, ad.has_filter ? ad.filter_bits : nullptr,
         d_row_gids_or_null, num_rows, d_in_gids.As<uint32_t>(), d_in_rows.As<uint32_t>(),
-        d_cnt_dev.As<uint32_t>(), d_cnt_dev.As<uint32_t>() + 1u);
+        d_cnt_dev.As<uint32_t>(), window ? nullptr : d_cnt_dev.As<uint32_t>() + 1u);
     uint32_t vcnt = 0u;
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(h_meta, d_cnt_dev.ptr, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost,

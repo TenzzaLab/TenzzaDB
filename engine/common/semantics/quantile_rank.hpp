@@ -80,12 +80,27 @@ TENZZA_RANK_HD inline uint32_t FloatingIndex(uint32_t n, double q) {
     return skipped >= n ? 0 : n - skipped - 1;
 }
 
+// DuckDB's window index orders frames by the SQL sort key and row
+// position. Whole-partition aggregation still uses the aggregate selector.
+// Keep the frame bit separate from the decimal rank tag and scale.
+constexpr uint8_t kWindowFrame = 0x80u;
+
+template <class Spec>
+inline void BindWindowFrame(Spec &s) {
+    s._pad[0] |= kWindowFrame;
+}
+
+template <class Spec>
+TENZZA_RANK_HD inline bool IsWindowFrame(const Spec &s) {
+    return (s._pad[0] & kWindowFrame) != 0u;
+}
+
 // QUANTILE_DISC has no order column. The internal tagged variant of its
 // descriptor uses that slot for an exact rank denominator and keeps q in
 // [0,1]. Ordinary untagged C callers retain the binary64 convention.
 template <class Spec>
 TENZZA_RANK_HD inline bool IsDecimal(const Spec &s) {
-    return s._pad[0] == 1u && s._pad[1] <= 38u && s.order_col_idx != 0u;
+    return (s._pad[0] & ~kWindowFrame) == 1u && s._pad[1] <= 38u && s.order_col_idx != 0u;
 }
 
 template <class Spec>

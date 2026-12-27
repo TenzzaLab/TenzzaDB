@@ -1537,3 +1537,101 @@ def test_float_quantile_selection_order(tmp_path: Path, monkeypatch: pytest.Monk
     assert rows["scalar_and_list"][0][0] == 50
     assert rows["grouped_scalar"][-1] == (4, None, None, None, None, None)
     assert rows["grouped_list"][-1] == (4, None, None, None, None)
+
+
+def test_float_quantile_window_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordered frames use a value index. A constant partition uses the aggregate selector."""
+    path = tmp_path / "window_order.duckdb"
+    with duckdb.connect(str(path), config={"threads": 2}) as db:
+        db.execute("PRAGMA force_compression=uncompressed")
+        db.execute(
+            """
+            CREATE TABLE frames AS
+            SELECT g::INTEGER g, i::INTEGER i, (i // 3)::INTEGER peer, d, d::FLOAT f FROM (
+                SELECT g, i,
+                       CASE WHEN g = 3 THEN NULL
+                            WHEN i = 0 THEN 0::DOUBLE
+                            WHEN i = 1 THEN '-0.0'::DOUBLE
+                            WHEN i = 2 THEN 'Infinity'::DOUBLE
+                            WHEN i = 3 THEN '-Infinity'::DOUBLE
+                            WHEN i % 7 = 4 THEN 'NaN'::DOUBLE
+                            WHEN i % 13 = 6 THEN NULL
+                            WHEN (i+g) % 5 = 1 THEN -2::DOUBLE
+                            WHEN (i+g) % 3 = 2 THEN '-0.0'::DOUBLE
+                            ELSE 0::DOUBLE END d
+                FROM range(4) a(g), range(21) b(i)
+            ) ORDER BY g, i
+            """
+        )
+        db.execute("CREATE TABLE peers (i INTEGER, x DOUBLE)")
+        db.execute("INSERT INTO peers VALUES (1, 'NaN'), (2, 2), (3, 1)")
+        db.execute("CHECKPOINT")
+
+    queries = [
+        (
+            "all_peers",
+            """
+            SELECT i, MEDIAN(x) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW),
+                   QUANTILE_DISC(x, [0.25,0.5,0.75]) OVER (RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+            FROM peers ORDER BY i
+            """,
+        ),
+        (
+            "argument_order",
+            """
+            SELECT i, MEDIAN(x ORDER BY i DESC) OVER w, QUANTILE_DISC(x, 0.5 ORDER BY i) OVER w
+            FROM peers WINDOW w AS (ORDER BY i ROWS UNBOUNDED PRECEDING) ORDER BY i
+            """,
+        ),
+        (
+            "streaming",
+            """
+            SELECT i, MEDIAN(x) OVER w, QUANTILE_DISC(x, 0.5) OVER w, QUANTILE_CONT(x, [0.2,0.5]) OVER w
+            FROM peers WINDOW w AS (ROWS UNBOUNDED PRECEDING) ORDER BY i
+            """,
+        ),
+        (
+            "prefix",
+            """
+            SELECT g, i, QUANTILE_DISC(d, 0.5) OVER w, MEDIAN(f) OVER w,
+                   QUANTILE_CONT(d, 0.75) OVER w, QUANTILE_DISC(f, -0.25) OVER w
+            FROM frames
+            WINDOW w AS (PARTITION BY g ORDER BY i ROWS UNBOUNDED PRECEDING)
+            ORDER BY g, i
+            """,
+        ),
+        (
+            "sliding",
+            """
+            SELECT g, i, MEDIAN(d) OVER w, QUANTILE_DISC(f, 0.45) FILTER (WHERE i%3 <> 0) OVER w,
+                   QUANTILE_DISC(d, [-0.75,-0.25,-0.5]) OVER w
+            FROM frames
+            WINDOW w AS (PARTITION BY g ORDER BY i DESC ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING)
+            ORDER BY g, i
+            """,
+        ),
+        (
+            "peers",
+            """
+            SELECT g, i, QUANTILE_CONT(f, [0.5,0.25,0.75]) OVER w, QUANTILE_DISC(d, 0.5) OVER w
+            FROM frames
+            WINDOW w AS (PARTITION BY g ORDER BY peer RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+            ORDER BY g, i
+            """,
+        ),
+        (
+            "constant",
+            """
+            SELECT g, i, MEDIAN(d) OVER w, QUANTILE_DISC(f, -0.25) FILTER (WHERE i%2=1) OVER w,
+                   QUANTILE_DISC(d, [0.75,0.5,0.0]) OVER w
+            FROM frames
+            WINDOW w AS (PARTITION BY g ORDER BY i DESC
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+            ORDER BY g, i
+            """,
+        ),
+    ]
+    expected = _run_parity_matrix(path, queries, monkeypatch)
+    # At this rank the frame contains -Inf, +0, -0, +Inf in index order.
+    assert math.copysign(1.0, expected["prefix"][3][2]) > 0.0
+    assert expected["sliding"][-1][2:] == (None, None, None)

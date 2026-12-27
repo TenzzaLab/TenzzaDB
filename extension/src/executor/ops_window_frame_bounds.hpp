@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Window quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Internal GPU window frame-bounds engine for framed/sliding DISTINCT & extended windows
 // and calendar-month/year & wide-DECIMAL bounded RANGE windows (strict -std=c++11).
 #pragma once
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 namespace tenzza {
@@ -64,6 +66,9 @@ DeviceColumn RunI32SelectWin(ExecRuntimeState &state, const DeviceColumn &cond_b
 DeviceColumn ComputePaddedExclusivePrefixSumWin(ExecRuntimeState &state, const DeviceColumn &src,
                                                 uint64_t *total_u64_out = nullptr);
 
+DeviceColumn ComputeWindowPermutation(ExecRuntimeState &state, const DeviceTable &input,
+                                      const BoundWindowExpression &wexpr, const DeviceColumn &dense_pid,
+                                      std::vector<DeviceColumn> &orig_ords, std::vector<DeviceColumn> &sort_ords);
 void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &input,
                                     const BoundWindowExpression &wexpr,
                                     SortedWindowFrame &out_frame);

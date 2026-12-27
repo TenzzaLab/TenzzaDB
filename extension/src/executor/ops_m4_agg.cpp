@@ -375,7 +375,7 @@ DeviceTable ExecuteM4GeneralAggregateOnInputAtDepth(ExecRuntimeState &state, con
             }
             TenzzaColumnView raw_out{};
             if (mspec.mode_kind != TENZZA_MQM_MODE && (val_view.dtype == TENZZA_DTYPE_F32 || val_view.dtype == TENZZA_DTYPE_F64))
-                mspec.mode_kind = ::tenzza::common::quantile::BoundListKind(mspec.mode_kind, espec.multi_quantile_desc);
+                mspec.mode_kind = ::tenzza::common::quantile::BoundListKind(mspec.mode_kind, espec.multi_quantile_desc, espec.ext_spec);
             DispatchAggMultiQuantileMode(mspec, raw_out, state.device_id);
             DeviceColumn adopted = AdoptNativeNestedColumn(raw_out, ret_type, state.device_id, api.agg_free_nested_output);
             if (!m4_detail::IsNativeNestedOrArrayType(ret_type)) {

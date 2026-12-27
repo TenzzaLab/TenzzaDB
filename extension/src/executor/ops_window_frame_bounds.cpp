@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Window quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU window frame-bounds engine for framed/sliding DISTINCT & extended windows,
 // calendar-month/year RANGE BETWEEN INTERVAL (DATE/TIMESTAMP/TIMESTAMPTZ),
 // wide DECIMAL(19..38, s) bounded RANGE, and dynamic RANGE boundary windows.
@@ -169,25 +170,12 @@ static DeviceColumn ResolveRangeBoundViaAsofOnGpu(ExecRuntimeState &state, const
     return RunI32SelectWin(state, is_n, peer_edge, raw);
 }
 
-void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &input,
-                                    const BoundWindowExpression &wexpr, SortedWindowFrame &out_frame) {
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
+DeviceColumn ComputeWindowPermutation(ExecRuntimeState &state, const DeviceTable &input,
+                                      const BoundWindowExpression &wexpr, const DeviceColumn &dense_pid,
+                                      std::vector<DeviceColumn> &orig_ords, std::vector<DeviceColumn> &sort_ords) {
     const uint64_t n = input.row_count;
     if (n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
-        throw OutOfRangeException("Framed GPU window exceeds 32-bit row-ID limit");
-    out_frame.n = n;
-
-    std::vector<DeviceColumn> part_cols; part_cols.reserve(wexpr.partitions.size());
-    for (size_t p = 0u; p < wexpr.partitions.size(); ++p) {
-        CheckNonBinaryCollationOrThrow(*wexpr.partitions[p]);
-        part_cols.push_back(EvaluateExprOnGpu(state, input, *wexpr.partitions[p], ExprLoweringSite::GROUP_BY_KEY));
-    }
-    DeviceColumn dense_pid; std::vector<DeviceColumn> unused_u; uint64_t num_parts = 0ULL;
-    if (!AssignDenseGroupIdsOnGpu(state, part_cols, n, dense_pid, unused_u, num_parts))
-        throw NotImplementedException("Failed to assign GPU partition IDs for framed window");
-    EnsureFlatOnGpu(dense_pid, state.device_id);
-
-    std::vector<DeviceColumn> orig_ords, sort_ords;
+        throw OutOfRangeException("GPU window exceeds 32-bit row-ID limit");
     orig_ords.reserve(wexpr.orders.size()); sort_ords.reserve(wexpr.orders.size());
     for (size_t o = 0u; o < wexpr.orders.size(); ++o) {
         CheckNonBinaryCollationOrThrow(*wexpr.orders[o].expression);
@@ -216,11 +204,34 @@ void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &
         sk_cols.push_back(std::move(r)); sk_flags.push_back(EncodeSortFlags(false, false));
     }
 
-    out_frame.perm_i32 = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, n, 0ULL, false, state.device_id);
+    DeviceColumn permutation = AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, n, 0ULL, false, state.device_id);
     uint64_t sorted_out_n = 0ULL;
-    SortKeysToPerm(state, sk_cols, sk_flags, n, out_frame.perm_i32.data.As<uint32_t>(), sorted_out_n);
+    SortKeysToPerm(state, sk_cols, sk_flags, n, permutation.data.As<uint32_t>(), sorted_out_n);
     if (sorted_out_n != n) throw InternalException("GPU window multi-key sort returned unexpected row count");
-    out_frame.perm_i32.has_nulls = false;
+    permutation.has_nulls = false;
+    return permutation;
+}
+
+void ComputeSortedWindowFrameBounds(ExecRuntimeState &state, const DeviceTable &input,
+                                    const BoundWindowExpression &wexpr, SortedWindowFrame &out_frame) {
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    const uint64_t n = input.row_count;
+    if (n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw OutOfRangeException("Framed GPU window exceeds 32-bit row-ID limit");
+    out_frame.n = n;
+
+    std::vector<DeviceColumn> part_cols; part_cols.reserve(wexpr.partitions.size());
+    for (size_t p = 0u; p < wexpr.partitions.size(); ++p) {
+        CheckNonBinaryCollationOrThrow(*wexpr.partitions[p]);
+        part_cols.push_back(EvaluateExprOnGpu(state, input, *wexpr.partitions[p], ExprLoweringSite::GROUP_BY_KEY));
+    }
+    DeviceColumn dense_pid; std::vector<DeviceColumn> unused_u; uint64_t num_parts = 0ULL;
+    if (!AssignDenseGroupIdsOnGpu(state, part_cols, n, dense_pid, unused_u, num_parts))
+        throw NotImplementedException("Failed to assign GPU partition IDs for framed window");
+    EnsureFlatOnGpu(dense_pid, state.device_id);
+
+    std::vector<DeviceColumn> orig_ords, sort_ords;
+    out_frame.perm_i32 = ComputeWindowPermutation(state, input, wexpr, dense_pid, orig_ords, sort_ords);
 
     DeviceColumn arange_i32 = MakeArangeI32(state, n);
     DeviceColumn sk_u32 = AllocateDeviceColumn(LogicalType::UINTEGER, TENZZA_DTYPE_U32, n, 0ULL, false, state.device_id);

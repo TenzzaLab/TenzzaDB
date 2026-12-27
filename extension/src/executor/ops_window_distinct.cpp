@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// Window quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for whole-partition window DISTINCT aggregates (with optional
 // FILTER) and whole-partition extended window aggregates.
 // Strict -std=c++11; ZERO SC-08 violations.
 
 #include "executor/ops_window_distinct.hpp"
+#include "executor/ops_window_frame_bounds.hpp"
 
 #include "executor/cancel_bridge.hpp"
 #include "executor/composite_keys.hpp"
@@ -66,6 +68,20 @@ DeviceColumn ExecuteWholePartitionDistinctWindowOnGpu(ExecRuntimeState &state, c
     }
     ExecNode agg_node;
     BuildWindowGroupedAggExecNode(std::move(ba), wexpr.return_type, synth_tbl, num_parts, ungrouped, "Unsupported whole-partition window aggregate: ", agg_node);
+
+    // Constant partition quantiles use aggregate selection, with input
+    // gathered in the window's order. Broadcast using original partition IDs.
+    if (!wexpr.orders.empty()) {
+        auto slots = WholePartitionOrderSlots(agg_node, input.bindings);
+        if (!slots.empty()) {
+            if (!ungrouped) slots.insert(input.columns.size());
+            EnsureFlatOnGpu(dense_pid, state.device_id);
+            std::vector<DeviceColumn> raw, keys;
+            auto perm = ComputeWindowPermutation(state, input, wexpr, dense_pid, raw, keys);
+            for (size_t i : slots)
+                agg_in.columns[i] = GatherColumn(agg_in.columns[i], perm.data.As<int32_t>(), input.row_count, false, state.device_id);
+        }
+    }
 
     DeviceTable agg_out;
     if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &agg_in)) {

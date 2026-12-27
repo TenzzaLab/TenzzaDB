@@ -289,9 +289,22 @@ ExecExtendedAggSpec BuildExecExtendedAggSpecFromDesc(const ExtendedAggItemDesc &
 
 void BuildWindowGroupedAggExecNode(unique_ptr<BoundAggregateExpression> ba, const LogicalType &ret_type,
                                    idx_t synth_tbl, uint64_t num_groups, bool ungrouped,
-                                   const char *err_prefix, ExecNode &out_node) {
+                                   const char *err_prefix, ExecNode &out_node,
+                                   const BoundWindowExpression *frame) {
     ExtendedAggItemDesc cls;
     if (!TryClassifyExtendedAggregate(*ba, cls, true)) throw NotImplementedException(std::string(err_prefix) + cls.fail_reason);
+    if (cls.is_quantile && !ba->IsDistinct() && !ba->children.empty() && ba->children[0]) {
+        // StreamingWindow accepts running totals only, before redundant
+        // argument ordering is removed by the ordinary window executor.
+        const bool streaming = frame && frame->orders.empty() && frame->partitions.empty() &&
+            frame->arg_orders.empty() && !frame->ignore_nulls && frame->exclude_clause == WindowExcludeMode::NO_OTHER &&
+            frame->start == WindowBoundary::UNBOUNDED_PRECEDING && frame->end == WindowBoundary::CURRENT_ROW_ROWS;
+        if (ba->function.order_dependent == AggregateOrderDependent::NOT_ORDER_DEPENDENT)
+            ba->order_bys.reset();
+        const auto input = ba->children[0]->return_type.id();
+        if (frame && !streaming && !ba->order_bys && (input == LogicalTypeId::FLOAT || input == LogicalTypeId::DOUBLE))
+            ::tenzza::common::quantile::BindWindowFrame(cls.ext_spec);
+    }
     out_node = ExecNode();
     out_node.kind = ExecNodeKind::AGGREGATE; out_node.has_extended_aggs = true;
     out_node.has_agg_filters = (ba->filter != nullptr);
@@ -695,6 +708,21 @@ unique_ptr<BoundAggregateExpression> BuildWholePartBoundAgg(const BoundWindowExp
     return ba;
 }
 
+std::unordered_set<size_t> WholePartitionOrderSlots(const ExecNode &node, const vector<ColumnBinding> &bindings) {
+    std::unordered_set<size_t> slots;
+    if (node.extended_agg_specs.empty() || !node.extended_agg_specs[0].is_quantile) return slots;
+    const auto &agg = node.expressions[0]->Cast<BoundAggregateExpression>();
+    if (agg.children.empty() || !agg.children[0]) return slots;
+    const auto type = agg.children[0]->return_type.id();
+    if (type != LogicalTypeId::FLOAT && type != LogicalTypeId::DOUBLE) return slots;
+    // Includes positional references, FILTER and argument ORDER BY. Keep
+    // the input's slot numbers intact when gathering the projected values.
+    if (!ast_analysis::CollectExprReferencedSlots(bindings, bindings.size(), agg, true, slots)) {
+        for (size_t i = 0; i < bindings.size(); ++i) slots.insert(i);
+    }
+    return slots;
+}
+
 bool IsWholePartNullArgEmptyDefault(const BoundWindowExpression &wexpr) {
     if (!wexpr.aggregate || wexpr.children.size() != 1u || !wexpr.children[0] ||
         wexpr.children[0]->return_type.id() != LogicalTypeId::SQLNULL) return false;
@@ -765,15 +793,17 @@ bool IsUtcTimezoneName(const std::string &zone) {
 bool IsWholePartitionAggViaGroupedExec(const BoundWindowExpression &wexpr, std::string &fail_out) {
     if (wexpr.type != ExpressionType::WINDOW_AGGREGATE || !wexpr.aggregate ||
         wexpr.exclude_clause != WindowExcludeMode::NO_OTHER || wexpr.ignore_nulls) return false;
-    const bool unbounded_full = (wexpr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
-                                 wexpr.end == WindowBoundary::UNBOUNDED_FOLLOWING && !wexpr.start_expr && !wexpr.end_expr);
-    const bool default_no_ord = (wexpr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
-                                 wexpr.end == WindowBoundary::CURRENT_ROW_RANGE && !wexpr.start_expr && !wexpr.end_expr && wexpr.orders.empty());
-    if (!unbounded_full && !default_no_ord) return false;
+    // WindowConstantAggregator: without ORDER BY, all rows are peers.
+    // CURRENT ROW in RANGE mode therefore reaches either partition edge.
+    const bool start = wexpr.start == WindowBoundary::UNBOUNDED_PRECEDING ||
+                       (wexpr.orders.empty() && wexpr.start == WindowBoundary::CURRENT_ROW_RANGE);
+    const bool end = wexpr.end == WindowBoundary::UNBOUNDED_FOLLOWING ||
+                     (wexpr.orders.empty() && wexpr.end == WindowBoundary::CURRENT_ROW_RANGE);
+    if (!start || !end || wexpr.start_expr || wexpr.end_expr) return false;
 
     const std::string lname = CanonicalizeDuckDbFuncName(wexpr.aggregate->name);
     if (!wexpr.orders.empty()) {
-        if (!unbounded_full || (!IsOrderInsensitiveAggName(lname) && !wexpr.arg_orders.empty())) return false;
+        if (!IsOrderInsensitiveAggName(lname) && !wexpr.arg_orders.empty()) return false;
         for (size_t o = 0u; o < wexpr.orders.size(); ++o)
             if (!wexpr.orders[o].expression || !ResolveColumnType(wexpr.orders[o].expression->return_type).Supported()) {
                 fail_out = "unsupported ORDER BY expression type in whole-partition window"; return false;

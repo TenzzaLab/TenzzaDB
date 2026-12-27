@@ -59,7 +59,8 @@ idx_t PickNextSyntheticTableIndex(const vector<ColumnBinding> &bindings, idx_t f
 ExecExtendedAggSpec BuildExecExtendedAggSpecFromDesc(const ExtendedAggItemDesc &cls, bool force_extended_op);
 void BuildWindowGroupedAggExecNode(unique_ptr<BoundAggregateExpression> ba, const LogicalType &ret_type,
                                    idx_t synth_tbl, uint64_t num_groups, bool ungrouped,
-                                   const char *err_prefix, ExecNode &out_node);
+                                   const char *err_prefix, ExecNode &out_node,
+                                   const BoundWindowExpression *frame = nullptr);
 
 // 1. M4 General Window Pure Classifiers (NeedsM4GeneralWindow / ClassifyM4GeneralWindowFrame in gpu_capability_contract.hpp)
 bool TryExtractWindowDefaultBitsM4(const Expression &expr, const LogicalType &val_ltype,
@@ -83,6 +84,7 @@ bool IsGroupsBoundaryWindow(WindowBoundary b);
 bool IsCoreDirectWindowAggName(const std::string &lname, size_t nargs, const LogicalType &ret_type);
 unique_ptr<BoundAggregateExpression> BuildWindowBoundAggExpr(const BoundWindowExpression &wexpr);
 unique_ptr<BoundAggregateExpression> BuildWholePartBoundAgg(const BoundWindowExpression &wexpr);
+std::unordered_set<size_t> WholePartitionOrderSlots(const ExecNode &node, const vector<ColumnBinding> &bindings);
 bool IsWholePartNullArgEmptyDefault(const BoundWindowExpression &wexpr);
 bool IsWholePartCountDistinctSingleArg(const BoundWindowExpression &wexpr);
 bool ValidateWindowKeysAndFrameSpec(const BoundWindowExpression &wexpr, std::string &fail_out);

@@ -955,7 +955,7 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
         // Independent scalar quantiles start in original row order.
         auto orderQuantile = [&](std::vector<uint32_t> &vals) {
             const bool desc = extSpecs[a].quantile_desc != 0u;
-            if (!isFloatDType(vc.effDType())) {
+            if (!isFloatDType(vc.effDType()) || tenzza::common::quantile::IsWindowFrame(extSpecs[a])) {
                 std::sort(vals.begin(), vals.end(), [&](uint32_t r0, uint32_t r1) {
                     int c = cmpRowsNonNull(vc, r0, r1);
                     if (desc) c = -c;

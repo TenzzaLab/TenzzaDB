@@ -1069,7 +1069,7 @@ extern "C" int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantile
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
 
-    const bool check_float = !is_mode && (src_dtype == TENZZA_DTYPE_F32 || src_dtype == TENZZA_DTYPE_F64);
+    const bool check_float = !is_mode && !plan.window && (src_dtype == TENZZA_DTYPE_F32 || src_dtype == TENZZA_DTYPE_F64);
     BuildNonNullActiveMaskKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, nullptr>>>(
         d_val_col.As<AggColDev>(), spec->d_group_ids_or_null, spec->d_filter_bits_or_null,
         row_count, num_groups, d_active_mask.As<uint64_t>(),
