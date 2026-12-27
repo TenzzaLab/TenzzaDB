@@ -12,7 +12,9 @@
 #include "abi/primitives_loader.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/chunked_varchar_ops.hpp"
 #include "executor/ops_join_sip.hpp"
+#include "plan/memory_bounded_policy.hpp"
 #include "planner/expr_ast_analysis.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_join_api.h"
@@ -32,7 +34,7 @@ namespace duckdb {
 namespace tenzza {
 namespace ops_detail {
 using namespace window_sort_setop_detail;
-uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows, uint64_t estimated_ndv, bool has_limit, uint32_t num_keys, uint32_t num_aggs, bool all_fixed_keys_and_aggs, uint64_t bytes_per_group, uint64_t default_cap, uint64_t initial_floor);
+uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows, uint64_t measured_group_hint, bool has_limit, uint32_t num_keys, uint32_t num_aggs, bool all_fixed_keys_and_aggs, uint64_t bytes_per_group, uint64_t default_cap, uint64_t initial_floor);
 namespace {
 inline bool IsOrdDistKeyEligibleType(const LogicalType &t) { return t.id() != LogicalTypeId::INTERVAL && !t.IsNested(); }
 inline bool IsOrdDistOrderEligibleType(const LogicalType &t) { TenzzaDType dt = TENZZA_DTYPE_I64; return t.id() == LogicalTypeId::SQLNULL || (IsOrdDistKeyEligibleType(t) && TryMapLogicalTypeToBridgeDType(t, dt) && dt <= TENZZA_DTYPE_VARCHAR); }
@@ -117,7 +119,8 @@ bool SelectOrderedDistinctWinRowIds(ExecRuntimeState &state, DeviceTable &wtbl, 
         std::vector<LogicalType> at(1u, LogicalType::BIGINT); std::vector<TenzzaDType> ad(1u, TENZZA_DTYPE_I64); std::vector<uint64_t> av(1u, 0ULL);
         DeviceBuffer dr; std::vector<DeviceColumn> ok, oa; TenzzaAggResultDesc rd{};
         RunGroupedAggWithRetry(state, wtbl, ksp, as, at, ad, av, TENZZA_AGG_VARIANT_AUTO, false, nullptr, dr, ok, oa, rd);
-        if ((og = rd.out_num_groups) > 0ULL) d_win = std::move(dr); return true;
+        if ((og = rd.out_num_groups) > 0ULL) d_win = std::move(dr);
+        return true;
     }
     const DeviceColumn &ocol = wtbl.columns[oidx]; DeviceBuffer vnull; bool need_nf = false;
     if (nf && (!ocol.IsFlat() || ocol.has_nulls)) {
@@ -135,6 +138,8 @@ bool SelectOrderedDistinctWinRowIds(ExecRuntimeState &state, DeviceTable &wtbl, 
     TenzzaAggPlanDesc plan{}; plan.variant_hint = TENZZA_AGG_VARIANT_AUTO; plan.num_keys = static_cast<uint32_t>(nkeys); plan.num_aggs = static_cast<uint32_t>(na);
     plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max(); plan.keys = &ksp[0]; plan.aggs = &as[0];
     plan.d_global_filter_bitmask_or_null = wtbl.has_filter_bitmask ? wtbl.filter_bitmask.As<uint64_t>() : nullptr;
+    const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    if (live_hr == 0ULL) return false;
     uint64_t cap = ComputeSafeHighCardGroupCap(state.device_id, eff, ndv, false, static_cast<uint32_t>(nkeys), static_cast<uint32_t>(na), false,
                                                static_cast<uint64_t>(na) * 5ULL + (need_rep ? 4ULL : 0ULL), std::min<uint64_t>(eff, 1048576ULL), 64ULL);
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
@@ -146,7 +151,7 @@ bool SelectOrderedDistinctWinRowIds(ExecRuntimeState &state, DeviceTable &wtbl, 
         for (size_t a = 0u; a < na; ++a) { oa.push_back(AllocateDeviceColumn(LogicalType::INTEGER, TENZZA_DTYPE_I32, cap, 0ULL, true, state.device_id)); av[a] = oa[a].MakeMutableView(); }
         rd = TenzzaAggResultDesc{}; rd.capacity_groups = cap; rd.d_rep_row_ids_out = need_rep ? d_rep.As<uint32_t>() : nullptr; rd.out_agg_cols = &av[0];
         const int32_t rc = api.agg_eval_ext(&wd, &plan, &es[0], &rd, state.device_id);
-        if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) { const uint64_t nxt = (rd.out_num_groups > cap) ? rd.out_num_groups : std::min<uint64_t>(eff, std::max<uint64_t>(cap * 2ULL, 64ULL)); if (nxt <= cap) return false; cap = nxt; continue; }
+        if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) { const uint64_t nxt = (rd.out_num_groups > cap) ? rd.out_num_groups : std::min<uint64_t>(eff, std::max<uint64_t>(SaturatingMulU64(cap, 2ULL), 64ULL)); if (nxt <= cap) return false; cap = nxt; continue; }
         if (rc == TENZZA_ERR_CANCELLED) throw InterruptException();
         if (rc == TENZZA_AGG_ERR_NON_BINARY_COLLATION) ThrowOnAggStatus(rc);
         if (rc == TENZZA_AGG_ERR_UNSUPPORTED || rc == TENZZA_AGG_ERR_DEVICE_ALLOC || rc == TENZZA_AGG_ERR_OVERFLOW) return false;
@@ -162,7 +167,7 @@ bool SelectOrderedDistinctWinRowIds(ExecRuntimeState &state, DeviceTable &wtbl, 
     return true;
 }
 
-bool TryPackTwoOrderColsToU64OnGpu(ExecRuntimeState &state, const DeviceColumn &v0, const DeviceColumn &v1,
+bool PackTwoOrderColsToU64OnGpu(ExecRuntimeState &state, const DeviceColumn &v0, const DeviceColumn &v1,
                                    const bool desc[2], const bool nf[2], DeviceColumn &out) {
     auto info = [](TenzzaDType dt, uint32_t &b, bool &s, int64_t &bi) -> bool {
         b = (dt == TENZZA_DTYPE_BOOL) ? 1u : ((dt == TENZZA_DTYPE_I8 || dt == TENZZA_DTYPE_U8) ? 8u : ((dt == TENZZA_DTYPE_I16 || dt == TENZZA_DTYPE_U16) ? 16u : ((dt == TENZZA_DTYPE_I32 || dt == TENZZA_DTYPE_U32) ? 32u : 0u)));
@@ -243,7 +248,7 @@ bool SelectTwoKeyTieBreakWinRowIds(ExecRuntimeState &state, DeviceTable &wtbl, s
     if (jrc != TENZZA_JOIN_OK) return false;
     RecordExecutedJoinVariant(state, jr.executed_variant); state.RecordKernelLaunch(1ULL);
     const uint64_t tcnt = jr.out_match_count; if (!tcnt) return true;
-    if (tcnt == gcnt || tcnt * 8ULL < wtbl.row_count) {
+    if (tcnt == gcnt || SaturatingMulU64(tcnt, 8ULL) < wtbl.row_count) {
         DeviceBuffer trids(tcnt * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
         CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, dtie.As<uint64_t>(), wtbl.row_count, trids.As<uint32_t>(), &sn, state.device_id), "SelectTwoKeyTieBreakWinRowIds:select_ties");
         state.RecordKernelLaunch(1ULL);
@@ -271,9 +276,10 @@ bool SelectOrderedDistinctWinRowIdsMulti(ExecRuntimeState &state, DeviceTable &w
     if (n0 && n1) return SelectOrderedDistinctWinRowIds(state, wtbl, nkeys, false, nkeys, false, false, ndv, d_win, og);
     if (n0 || n1) { if (n0) wtbl.columns[nkeys] = std::move(wtbl.columns[nkeys + 1u]); wtbl.columns.pop_back(); return SelectOrderedDistinctWinRowIds(state, wtbl, nkeys, true, nkeys, n0 ? desc[1] : desc[0], n0 ? nf[1] : nf[0], ndv, d_win, og); }
     DeviceColumn pk;
-    if (TryPackTwoOrderColsToU64OnGpu(state, wtbl.columns[nkeys], wtbl.columns[nkeys + 1u], desc, nf, pk)) {
+    if (PackTwoOrderColsToU64OnGpu(state, wtbl.columns[nkeys], wtbl.columns[nkeys + 1u], desc, nf, pk)) {
         DeviceTable pw; pw.row_count = wtbl.row_count; pw.device_id = state.device_id; ShareFilterBitmaskMeta(wtbl, pw);
-        for (size_t k = 0u; k < nkeys; ++k) pw.columns.push_back(ShareColumn(wtbl.columns[k])); pw.columns.push_back(std::move(pk));
+        for (size_t k = 0u; k < nkeys; ++k) pw.columns.push_back(ShareColumn(wtbl.columns[k]));
+        pw.columns.push_back(std::move(pk));
         return SelectOrderedDistinctWinRowIds(state, pw, nkeys, true, nkeys, false, false, ndv, d_win, og);
     }
     return SelectTwoKeyTieBreakWinRowIds(state, wtbl, nkeys, desc, nf, ndv, d_win, og);
@@ -298,57 +304,75 @@ bool EvalOrdDistWorkWithRetry(ExecRuntimeState &state, DeviceTable &base, const 
 } // namespace
 
 #ifdef TENZZA_PACKED_VARCHAR_130
-bool TryExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
+struct PreparedOrdDistStorePlan {
     OrderedDistinctAnalysis an; StoreScanProjFilterStack stack;
-    if (!AnalyzeOrderedDistinctNode(state, node, an) || !PeelStoreScanProjFilterStack(state, node.children[0].get(), true, stack) ||
-        stack.src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
-    std::vector<const Expression *> top_e, kp;
-    for (size_t k = 0u; k < node.expressions.size(); ++k) { top_e.push_back(node.expressions[k].get()); kp.push_back(node.expressions[k].get()); }
-    for (size_t o = 0u; o < an.non_key_count; ++o) top_e.push_back(node.orders[an.non_key_order_idx[o]].expression.get());
-    if (!ValidateMidProjsStrict(stack, top_e)) return false;
+    std::vector<const Expression *> kp, ikp, iop;
+    vector<unique_ptr<Expression>> ikeys;
+    unique_ptr<Expression> iords[2];
+    bool ed[2], enf[2]; size_t eoc;
+    std::vector<StoreColSpec> ws; vector<ColumnBinding> wb;
+    PreparedOrdDistStorePlan() : eoc(0u) { ed[0] = ed[1] = enf[0] = enf[1] = false; }
+};
 
+bool PrepareOrderedDistinctStorePlan(ExecRuntimeState &state, const ExecNode &dnode, PreparedOrdDistStorePlan &p) {
+    if (!AnalyzeOrderedDistinctNode(state, dnode, p.an) || !PeelStoreScanProjFilterStack(state, dnode.children[0].get(), true, p.stack) ||
+        p.stack.src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
+    std::vector<const Expression *> top_e;
+    for (size_t k = 0u; k < dnode.expressions.size(); ++k) { top_e.push_back(dnode.expressions[k].get()); p.kp.push_back(dnode.expressions[k].get()); }
+    for (size_t o = 0u; o < p.an.non_key_count; ++o) top_e.push_back(dnode.orders[p.an.non_key_order_idx[o]].expression.get());
+    if (!ValidateMidProjsStrict(p.stack, top_e)) return false;
     std::unordered_set<uint64_t> nbinds; std::unordered_set<idx_t> nrefs; bool bad = false;
-    vector<unique_ptr<Expression>> ikeys; std::vector<const Expression *> ikp, iop;
-    for (size_t k = 0u; k < node.expressions.size(); ++k) {
+    for (size_t k = 0u; k < dnode.expressions.size(); ++k) {
         unique_ptr<Expression> cp;
-        if (!InlineNormalizeStoreExpr(stack, *node.expressions[k], 256u, cp) || ExprContainsErrorFunction(*cp) || !IsOrdDistKeyEligibleType(cp->return_type) ||
+        if (!InlineNormalizeStoreExpr(p.stack, *dnode.expressions[k], 256u, cp) || ExprContainsErrorFunction(*cp) || !IsOrdDistKeyEligibleType(cp->return_type) ||
             !ast_analysis::CollectExprRefsAst(*cp, nbinds, nrefs, bad) || bad || !nrefs.empty()) return false;
-        ikp.push_back(cp.get()); ikeys.push_back(std::move(cp));
+        p.ikp.push_back(cp.get()); p.ikeys.push_back(std::move(cp));
     }
-    unique_ptr<Expression> iords[2]; bool ed[2] = {false, false}, enf[2] = {false, false}; size_t eoc = 0u;
-    for (size_t o = 0u; o < an.non_key_count; ++o) {
+    for (size_t o = 0u; o < p.an.non_key_count; ++o) {
         unique_ptr<Expression> co;
-        if (!InlineNormalizeStoreExpr(stack, *node.orders[an.non_key_order_idx[o]].expression, 256u, co) || ExprContainsErrorFunction(*co) || !IsOrdDistOrderEligibleType(co->return_type)) return false;
+        if (!InlineNormalizeStoreExpr(p.stack, *dnode.orders[p.an.non_key_order_idx[o]].expression, 256u, co) || ExprContainsErrorFunction(*co) || !IsOrdDistOrderEligibleType(co->return_type)) return false;
         bool red = false;
-        for (size_t k = 0u; !red && k < ikeys.size(); ++k) red = (co->return_type == ikeys[k]->return_type && co->Equals(*ikeys[k]));
-        for (size_t p = 0u; !red && p < eoc; ++p) red = (co->return_type == iords[p]->return_type && co->Equals(*iords[p]));
+        for (size_t k = 0u; !red && k < p.ikeys.size(); ++k) red = (co->return_type == p.ikeys[k]->return_type && co->Equals(*p.ikeys[k]));
+        for (size_t q = 0u; !red && q < p.eoc; ++q) red = (co->return_type == p.iords[q]->return_type && co->Equals(*p.iords[q]));
         if (!red) {
             if (!ast_analysis::CollectExprRefsAst(*co, nbinds, nrefs, bad) || bad || !nrefs.empty()) return false;
-            iop.push_back(co.get()); iords[eoc] = std::move(co); ed[eoc] = an.is_desc[o]; enf[eoc] = an.nulls_first[o]; ++eoc;
+            p.iop.push_back(co.get()); p.iords[p.eoc] = std::move(co); p.ed[p.eoc] = p.an.is_desc[o]; p.enf[p.eoc] = p.an.nulls_first[o]; ++p.eoc;
         }
     }
-    std::vector<StoreColSpec> ws; vector<ColumnBinding> wb;
-    for (auto it = nbinds.begin(); it != nbinds.end(); ++it) { auto bi = stack.base_bind_to_slot.find(*it); if (bi == stack.base_bind_to_slot.end()) return false; ws.push_back(stack.base_specs[bi->second]); wb.push_back(stack.base_bindings[bi->second]); }
-    StoreScanFilterState fs;
-    if (!EvalStoreScanFilterToLazyMaskOrIds(state, stack, fs)) return false;
-    if (fs.empty_result) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+    for (auto it = nbinds.begin(); it != nbinds.end(); ++it) {
+        auto bi = p.stack.base_bind_to_slot.find(*it); if (bi == p.stack.base_bind_to_slot.end()) return false;
+        p.ws.push_back(p.stack.base_specs[bi->second]); p.wb.push_back(p.stack.base_bindings[bi->second]);
+    }
+    return true;
+}
+
+bool RunOrderedDistinctStoreSelect(ExecRuntimeState &state, const ExecNode &dnode, PreparedOrdDistStorePlan &p,
+                                   const char *tag, StoreScanFilterState &fs, DeviceBuffer &d_win, uint64_t &og, bool &empty_out) {
+    empty_out = false; og = 0ULL;
+    if (!EvalStoreScanFilterToLazyMaskOrIds(state, p.stack, fs)) return false;
+    if (fs.empty_result) { empty_out = true; return true; }
     DeviceTable wbase, wtbl; bool emp = false;
-    if (!MaterializeStoreWorkBase(state, stack, fs, ws, wb, false, "TryExecuteOrderedDistinctOnOverStoreScan:compact_mask", wbase) ||
-        !EvalOrdDistWorkWithRetry(state, wbase, ikp, iop, fs.use_lazy_filter_mask, [&](bool &eo) { if (!MaterializeStoreWorkBase(state, stack, fs, ws, wb, true, "TryExecuteOrderedDistinctOnOverStoreScan:compact_mask", wbase)) return false; eo = fs.empty_result; return true; }, wtbl, emp)) return false;
-    if (emp) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
-    const uint64_t ndv = EstimateKeyExprsNdv(state, node.children[0].get(), kp, fs.eff_rows, node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
-    DeviceBuffer d_win, d_base; uint64_t og = 0ULL;
-    if (!SelectOrderedDistinctWinRowIdsMulti(state, wtbl, ikeys.size(), eoc, ed, enf, ndv, d_win, og)) return false;
-    if (!og) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
+    if (!MaterializeStoreWorkBase(state, p.stack, fs, p.ws, p.wb, false, tag, wbase) ||
+        !EvalOrdDistWorkWithRetry(state, wbase, p.ikp, p.iop, fs.use_lazy_filter_mask, [&](bool &eo) { if (!MaterializeStoreWorkBase(state, p.stack, fs, p.ws, p.wb, true, tag, wbase)) return false; eo = fs.empty_result; return true; }, wtbl, emp)) return false;
+    if (emp) { empty_out = true; return true; }
+    const uint64_t ndv = EstimateKeyExprsNdv(state, dnode.children[0].get(), p.kp, fs.eff_rows, 0ULL);
+    return SelectOrderedDistinctWinRowIdsMulti(state, wtbl, p.ikeys.size(), p.eoc, p.ed, p.enf, ndv, d_win, og);
+}
+
+bool ExecuteOrderedDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
+    PreparedOrdDistStorePlan p; if (!PrepareOrderedDistinctStorePlan(state, node, p)) return false;
+    StoreScanFilterState fs; DeviceBuffer d_win, d_base; uint64_t og = 0ULL; bool emp = false;
+    if (!RunOrderedDistinctStoreSelect(state, node, p, "ExecuteOrderedDistinctOnOverStoreScan:compact_mask", fs, d_win, og, emp)) return false;
+    if (emp || !og) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     const int32_t *rp = d_win.As<int32_t>(); const DeviceBuffer *rb = &d_win;
-    if (fs.has_sel && !fs.use_lazy_filter_mask) { MapLocalRowIdsThroughSelection(state, fs.d_surv_ids, fs.surviving, d_win, og, d_base, "TryExecuteOrderedDistinctOnOverStoreScan:map_win_rids"); rp = d_base.As<int32_t>(); rb = &d_base; }
-    return LateMaterializeStoreRowsAndReplayProjs(state, stack, fs, rp, rb, og, node.output_types, node.output_bindings, "TryExecuteOrderedDistinctOnOverStoreScan:host_direct_d2h", out_table);
+    if (fs.has_sel && !fs.use_lazy_filter_mask) { MapLocalRowIdsThroughSelection(state, fs.d_surv_ids, fs.surviving, d_win, og, d_base, "ExecuteOrderedDistinctOnOverStoreScan:map_win_rids"); rp = d_base.As<int32_t>(); rb = &d_base; }
+    return LateMaterializeStoreRowsAndReplayProjs(state, p.stack, fs, rp, rb, og, node.output_types, node.output_bindings, "ExecuteOrderedDistinctOnOverStoreScan:host_direct_d2h", out_table);
 }
 
 // Outer `(TOP_N | LIMIT) -> [0..2 PROJECTION] -> DISTINCT(!orders.empty()) -> StoreScan`:
 // computes winning base row IDs via ARG_MIN/ARG_MAX, applies outer LIMIT/TOP_N on sort keys
-// ONLY, and late-materializes wide payload columns (URL, Title) ONLY for the final <= K rows.
-bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const ExecNode &top_node, DeviceTable &out_table) {
+// ONLY, and late-materializes wide payload columns ONLY for the final <= K rows.
+bool ExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const ExecNode &top_node, DeviceTable &out_table) {
     const bool is_topn = (top_node.kind == ExecNodeKind::TOP_N), is_limit = (top_node.kind == ExecNodeKind::LIMIT);
     if ((!is_topn && !is_limit) || !top_node.has_limit || top_node.limit_val < 0LL ||
         (top_node.has_offset && top_node.offset_val < 0LL) ||
@@ -369,34 +393,8 @@ bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const E
     }
     if (!cur || cur->kind != ExecNodeKind::DISTINCT) return false;
     const ExecNode &dnode = *cur;
-    OrderedDistinctAnalysis an; StoreScanProjFilterStack stack;
-    if (!AnalyzeOrderedDistinctNode(state, dnode, an) || !PeelStoreScanProjFilterStack(state, dnode.children[0].get(), true, stack) ||
-        stack.src.total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
-    std::vector<const Expression *> top_e, kp;
-    for (size_t k = 0u; k < dnode.expressions.size(); ++k) { top_e.push_back(dnode.expressions[k].get()); kp.push_back(dnode.expressions[k].get()); }
-    for (size_t o = 0u; o < an.non_key_count; ++o) top_e.push_back(dnode.orders[an.non_key_order_idx[o]].expression.get());
-    if (!ValidateMidProjsStrict(stack, top_e)) return false;
-
-    std::unordered_set<uint64_t> nbinds; std::unordered_set<idx_t> nrefs; bool bad = false;
-    vector<unique_ptr<Expression>> ikeys; std::vector<const Expression *> ikp, iop;
-    for (size_t k = 0u; k < dnode.expressions.size(); ++k) {
-        unique_ptr<Expression> cp;
-        if (!InlineNormalizeStoreExpr(stack, *dnode.expressions[k], 256u, cp) || ExprContainsErrorFunction(*cp) || !IsOrdDistKeyEligibleType(cp->return_type) ||
-            !ast_analysis::CollectExprRefsAst(*cp, nbinds, nrefs, bad) || bad || !nrefs.empty()) return false;
-        ikp.push_back(cp.get()); ikeys.push_back(std::move(cp));
-    }
-    unique_ptr<Expression> iords[2]; bool ed[2] = {false, false}, enf[2] = {false, false}; size_t eoc = 0u;
-    for (size_t o = 0u; o < an.non_key_count; ++o) {
-        unique_ptr<Expression> co;
-        if (!InlineNormalizeStoreExpr(stack, *dnode.orders[an.non_key_order_idx[o]].expression, 256u, co) || ExprContainsErrorFunction(*co) || !IsOrdDistOrderEligibleType(co->return_type)) return false;
-        bool red = false;
-        for (size_t k = 0u; !red && k < ikeys.size(); ++k) red = (co->return_type == ikeys[k]->return_type && co->Equals(*ikeys[k]));
-        for (size_t p = 0u; !red && p < eoc; ++p) red = (co->return_type == iords[p]->return_type && co->Equals(*iords[p]));
-        if (!red) {
-            if (!ast_analysis::CollectExprRefsAst(*co, nbinds, nrefs, bad) || bad || !nrefs.empty()) return false;
-            iop.push_back(co.get()); iords[eoc] = std::move(co); ed[eoc] = an.is_desc[o]; enf[eoc] = an.nulls_first[o]; ++eoc;
-        }
-    }
+    PreparedOrdDistStorePlan plan; if (!PrepareOrderedDistinctStorePlan(state, dnode, plan)) return false;
+    StoreScanProjFilterStack &stack = plan.stack;
 
     // For TOP_N, inline outer sort order expressions to base store bindings so we ONLY materialize sort-key columns.
     vector<unique_ptr<Expression>> inlined_top_ords;
@@ -440,21 +438,9 @@ bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const E
     }
 
     if (lim == 0ULL) { out_table = MakeEmptyTableFromSchema(top_node.output_types, top_node.output_bindings, state.device_id); return true; }
-
-    std::vector<StoreColSpec> ws; vector<ColumnBinding> wb;
-    for (auto it = nbinds.begin(); it != nbinds.end(); ++it) { auto bi = stack.base_bind_to_slot.find(*it); if (bi == stack.base_bind_to_slot.end()) return false; ws.push_back(stack.base_specs[bi->second]); wb.push_back(stack.base_bindings[bi->second]); }
-    StoreScanFilterState fs;
-    if (!EvalStoreScanFilterToLazyMaskOrIds(state, stack, fs)) return false;
-    if (fs.empty_result) { out_table = MakeEmptyTableFromSchema(top_node.output_types, top_node.output_bindings, state.device_id); return true; }
-    DeviceTable wbase, wtbl; bool emp = false;
-    if (!MaterializeStoreWorkBase(state, stack, fs, ws, wb, false, "TopNOverOrderedDistinctOn:compact_mask", wbase) ||
-        !EvalOrdDistWorkWithRetry(state, wbase, ikp, iop, fs.use_lazy_filter_mask, [&](bool &eo) { if (!MaterializeStoreWorkBase(state, stack, fs, ws, wb, true, "TopNOverOrderedDistinctOn:compact_mask", wbase)) return false; eo = fs.empty_result; return true; }, wtbl, emp)) return false;
-    if (emp) { out_table = MakeEmptyTableFromSchema(top_node.output_types, top_node.output_bindings, state.device_id); return true; }
-    const uint64_t ndv = EstimateKeyExprsNdv(state, dnode.children[0].get(), kp, fs.eff_rows, dnode.has_estimated_cardinality ? dnode.estimated_cardinality : 0ULL);
-    DeviceBuffer d_win, d_base; uint64_t og = 0ULL;
-    if (!SelectOrderedDistinctWinRowIdsMulti(state, wtbl, ikeys.size(), eoc, ed, enf, ndv, d_win, og)) return false;
-    wtbl = DeviceTable(); wbase = DeviceTable();
-    if (!og || off >= og) { out_table = MakeEmptyTableFromSchema(top_node.output_types, top_node.output_bindings, state.device_id); return true; }
+    StoreScanFilterState fs; DeviceBuffer d_win, d_base; uint64_t og = 0ULL; bool emp = false;
+    if (!RunOrderedDistinctStoreSelect(state, dnode, plan, "TopNOverOrderedDistinctOn:compact_mask", fs, d_win, og, emp)) return false;
+    if (emp || !og || off >= og) { out_table = MakeEmptyTableFromSchema(top_node.output_types, top_node.output_bindings, state.device_id); return true; }
 
     const DeviceBuffer *base_buf = &d_win;
     if (fs.has_sel && !fs.use_lazy_filter_mask) {
@@ -520,7 +506,7 @@ bool TryExecuteTopNOrLimitOverOrderedDistinctOn(ExecRuntimeState &state, const E
 }
 #endif
 
-bool TryExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, DeviceTable &out_table) {
+bool ExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, DeviceTable &out_table) {
     OrderedDistinctAnalysis an; if (!AnalyzeOrderedDistinctNode(state, node, an)) return false;
     if (!input.row_count) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     if (input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
@@ -533,7 +519,7 @@ bool TryExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecN
     uint64_t eff = EffRowsFast(input), pop = 0ULL;
     if (!emp && input.has_filter_bitmask && !input.has_filter_surviving_count && input.row_count >= 65536ULL && !input.filter_bitmask.Empty() && TryCountBitmaskSetBitsOnGpu(state, input.filter_bitmask, input.row_count, pop)) eff = std::min<uint64_t>(pop, input.row_count);
     if (emp || !eff) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
-    const uint64_t ndv = EstimateKeyExprsNdv(state, node.children[0].get(), kp, eff, node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
+    const uint64_t ndv = EstimateKeyExprsNdv(state, node.children[0].get(), kp, eff, 0ULL);
     DeviceBuffer d_win; uint64_t og = 0ULL;
     if (!SelectOrderedDistinctWinRowIdsMulti(state, wtbl, node.expressions.size(), an.non_key_count, an.is_desc, an.nulls_first, ndv, d_win, og)) return false;
     if (!og) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }

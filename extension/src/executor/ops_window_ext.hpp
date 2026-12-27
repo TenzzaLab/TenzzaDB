@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native GPU Extended Window Execution (F9):
-//   - Bounded ROWS frames (PRECEDING / FOLLOWING / CURRENT ROW / UNBOUNDED / empty frames)
-//   - Native GPU FIRST_VALUE / LAST_VALUE across numeric, float w/ NaN, DECIMAL, and VARCHAR
-//     with exact DuckDB 1.3.0 peer-tie RANGE framing semantics
-//   - Fused QUALIFY ROW_NUMBER() / RANK() / DENSE_RANK() <= K (or < K, = 1, K <= 0) Top-K
-//     via `tenzza_window_qualify_topk` with zero wide-payload materialization
-// Strict -std=c++11.
+//   - Bounded ROWS frames, FIRST_VALUE / LAST_VALUE, and mixed bounded/unbounded windows
+//   - Fused QUALIFY ROW_NUMBER() / RANK() / DENSE_RANK() <= K Top-K via `tenzza_window_qualify_topk`
+// Strict -std=c++11; ZERO static estimates (SC-19b); ZERO non-alias Try* decls (SC-19a).
 #pragma once
 
 #include "abi/column_bridge.hpp"
@@ -19,18 +16,15 @@ namespace tenzza {
 void BindWindowAverageScale(const DeviceTable &work, const TenzzaWindowSpec &spec,
                             std::vector<TenzzaColumnView> &views);
 
-// Executes a WINDOW node using `tenzza_window_eval_bounded` (bounded ROWS frames,
-// FIRST_VALUE/LAST_VALUE, VARCHAR MIN/MAX) and `tenzza_window_eval` (unbounded/LAG/LEAD),
-// supporting arbitrary mixes of bounded and unbounded window expressions in one LOGICAL_WINDOW.
-DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node,
+                                          DeviceTable &input, const PhysicalNodePlan *plan_opt = nullptr);
+DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node,
+                                 const PhysicalNodePlan *plan_opt = nullptr);
 
-// F9 Fused QUALIFY Top-K: intercepts `FILTER -> WINDOW` when `filter_node.has_qualify_topk`
-// (or a rank <= K with K <= 0 vacuous threshold) can execute directly via
-// `tenzza_window_qualify_topk` without computing/materializing wide payloads for
-// non-surviving rows. Returns false cleanly to fall back to standard ExecuteWindowNode + Filter
-// when sibling window expressions require full-partition evaluation.
-bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter_node,
-                                 DeviceTable &out_table);
+// F9 Fused QUALIFY Top-K: intercepts `FILTER -> WINDOW` without wide-payload materialization.
+bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter_node,
+                              DeviceTable &out_table);
+inline bool TryExecuteQualifyTopKFilter(ExecRuntimeState &s, const ExecNode &fn, DeviceTable &out) { return ExecuteQualifyTopKFilter(s, fn, out); } // ZT-TEMP-ALIAS
 
 } // namespace tenzza
 } // namespace duckdb

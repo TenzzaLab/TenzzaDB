@@ -61,14 +61,14 @@ namespace {
 inline bool IsNullConst(const unique_ptr<Expression> &e) {
     return e && e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && e->Cast<BoundConstantExpression>().value.IsNull();
 }
-bool TryConstI64(const Expression &expr, int64_t &out) {
+bool ExtractConstI64(const Expression &expr, int64_t &out) {
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
     const auto &c = expr.Cast<BoundConstantExpression>(); const LogicalTypeId id = c.return_type.id();
     if (c.value.IsNull() || !c.return_type.IsIntegral() || id == LogicalTypeId::HUGEINT || id == LogicalTypeId::UHUGEINT ||
         (id == LogicalTypeId::UBIGINT && UBigIntValue::Get(c.value) > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))) return false;
     uint64_t hi = 0ULL; return ExtractFixedConstant(c.value, out, hi);
 }
-bool TryWinDefBits(const Expression &expr, const LogicalType &vt, TenzzaDType vdt, int64_t &bits) {
+bool ExtractWinDefBits(const Expression &expr, const LogicalType &vt, TenzzaDType vdt, int64_t &bits) {
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT || vdt == TENZZA_DTYPE_I128 || vdt == TENZZA_DTYPE_VARCHAR) return false;
     const auto &c = expr.Cast<BoundConstantExpression>(); if (c.value.IsNull()) return false;
     uint64_t hi = 0ULL; return ExtractFixedConstant((c.value.type() != vt) ? c.value.DefaultCastAs(vt) : c.value, bits, hi);
@@ -160,7 +160,7 @@ bool PeelIntConst(const Expression &expr, int64_t &val) {
         const auto &c = e->Cast<BoundCastExpression>(); if (c.try_cast || !c.child || !e->return_type.IsIntegral() || !c.child->return_type.IsIntegral()) return false;
         e = c.child.get();
     }
-    return e && e->return_type.IsIntegral() && TryConstI64(*e, val);
+    return e && e->return_type.IsIntegral() && ExtractConstI64(*e, val);
 }
 bool MatchQualifyCmp(const BoundComparisonExpression &cmp, const std::vector<const ExecNode *> &projs, const ExecNode &wn, idx_t &wi, ExpressionType &nc, int64_t &kv) {
     if (!cmp.left || !cmp.right) return false;
@@ -374,12 +374,13 @@ DeviceTable ProjectByFilterMap(DeviceTable &&stage, const ExecNode &fn, int32_t 
 DeviceTable ExecuteWindowBatch(ExecRuntimeState &, const ExecNode &, DeviceTable &, const std::vector<uint8_t> *, bool);
 
 DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
-                                            const std::vector<uint8_t> *win_needed, bool share_input_cols, int partition_depth = 0) {
+                                            const std::vector<uint8_t> *win_needed, bool share_input_cols,
+                                            int partition_depth = 0, const PhysicalNodePlan *plan_opt = nullptr) {
     ops_detail::ScopedStoreRefPinGuard win_pin_guard(input, nullptr);
     DeviceTable part_out;
-    auto run_slice = [&](DeviceTable &si, int depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, si, win_needed, false, depth); };
+    auto run_slice = [&](DeviceTable &si, int depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, si, win_needed, false, depth, plan_opt); };
     auto partition = [&](bool retry) -> bool {
-        return ops_detail::TryExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth, retry);
+        return ops_detail::ExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth, retry, plan_opt);
     };
     if (partition(false)) return part_out;
     if (partition_depth == 0 && node.expressions.size() > 1u && input.row_count >= 4096ULL) {
@@ -404,7 +405,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             out.columns.resize(boff + ne0);
             for (size_t g = 0u; g < pgroups.size(); ++g) {
                 std::vector<uint8_t> gn(ne0, 0u); for (size_t idx : pgroups[g]) gn[idx] = 1u;
-                DeviceTable gout = ExecuteWindowExtOnPreparedInput(state, node, input, &gn, false, 0);
+                DeviceTable gout = ExecuteWindowExtOnPreparedInput(state, node, input, &gn, false, 0, plan_opt);
                 for (size_t idx : pgroups[g]) out.columns[boff + idx] = std::move(gout.columns[idx]);
             }
             return out;
@@ -487,14 +488,14 @@ DeviceTable ExecuteWindowBatch(ExecRuntimeState &state, const ExecNode &node, De
             else if (fnk == TENZZA_WIN_LAG || fnk == TENZZA_WIN_LEAD) {
                 spec.lag_lead_offset = 1LL;
                 if (IsNullConst(wexpr.offset_expr)) { emit_null(); continue; }
-                const bool dyn = wexpr.offset_expr && !TryConstI64(*wexpr.offset_expr, spec.lag_lead_offset);
+                const bool dyn = wexpr.offset_expr && !ExtractConstI64(*wexpr.offset_expr, spec.lag_lead_offset);
                 const bool ndef = !wexpr.default_expr || IsNullConst(wexpr.default_expr); int64_t bits = 0;
                 if (dyn) {
                     DeviceColumn offs = EvaluateExprOnGpu(state, input, *wexpr.offset_expr, ExprLoweringSite::PROJECTION);
                     if (offs.logical_type != LogicalType::BIGINT) offs = CastColumnOnGpu(state, offs, LogicalType::BIGINT);
                     spec.func_kind = (fnk == TENZZA_WIN_LAG) ? TENZZA_WIN_LAG_ROW_ID : TENZZA_WIN_LEAD_ROW_ID;
                     select_src = true; indirect = std::move(vc); vc = std::move(offs);
-                } else if (vdt != TENZZA_DTYPE_VARCHAR && !vc.IsNativeNested() && (ndef || TryWinDefBits(*wexpr.default_expr, vlt, vdt, bits))) {
+                } else if (vdt != TENZZA_DTYPE_VARCHAR && !vc.IsNativeNested() && (ndef || ExtractWinDefBits(*wexpr.default_expr, vlt, vdt, bits))) {
                     spec.has_default_value = ndef ? 0u : 1u; spec.default_i64_or_bits = bits;
                 } else { select_src = true; indirect = std::move(vc); vc = set_arange(); }
             } else if ((fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX) && (vlt.id() == LogicalTypeId::INTERVAL || vc.IsNativeNested())) {
@@ -559,7 +560,7 @@ DeviceTable ExecuteWindowBatch(ExecRuntimeState &state, const ExecNode &node, De
     batch.Flush(state, out); return out;
 }
 
-bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &fn, const std::vector<const ExecNode *> &projs,
+bool ExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &fn, const std::vector<const ExecNode *> &projs,
                                         const ExecNode &wn, DeviceTable &out_table, DeviceTable *pre_in = nullptr) {
     if (fn.expressions.empty() || wn.output_bindings.size() < wn.expressions.size()) return false;
     const size_t nw = wn.expressions.size(), bc = wn.output_bindings.size() - nw, np = projs.size();
@@ -590,7 +591,7 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
     if (base_in.columns.size() != bc) return false;
     auto empty = [&]() { out_table = MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id); return true; };
     if (base_in.row_count == 0ULL) return empty();
-    LazyQualifyMask lm; lm.Resolve(state, base_in, "TryExecuteQualifyLazyPayloadFilter:lazy_mask_select_nonzero");
+    LazyQualifyMask lm; lm.Resolve(state, base_in, "ExecuteQualifyLazyPayloadFilter:lazy_mask_select_nonzero");
     if (lm.act_rows == 0ULL) return empty();
 
     DeviceTable slim; lm.GatherSubset(state, base_in, early, slim, false);
@@ -601,7 +602,7 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
     EvalPeeledProjs(state, ev, projs, pf, false);
 
     DeviceColumn pred = EvaluateConjunctionOnGpu(state, ev, fn.expressions, ExprLoweringSite::WHERE_FILTER);
-    DeviceBuffer qids; const uint64_t fcnt = SelectNonZeroRowIds(state, pred, lm.act_rows, qids, "TryExecuteQualifyLazyPayloadFilter:qualify_select_nonzero");
+    DeviceBuffer qids; const uint64_t fcnt = SelectNonZeroRowIds(state, pred, lm.act_rows, qids, "ExecuteQualifyLazyPayloadFilter:qualify_select_nonzero");
     if (fcnt == 0ULL) return empty();
     DeviceBuffer bsurv; const int32_t *bp = qids.As<int32_t>();
     if (lm.used_lazy) { bsurv = lm.MapToBase(state, base_in, qids.As<int32_t>(), fcnt); bp = bsurv.As<int32_t>(); }
@@ -624,14 +625,14 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
 
 } // namespace
 
-DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input) {
-    EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id); return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true, 0);
+DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, const PhysicalNodePlan *plan_opt) {
+    EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id); return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true, 0, plan_opt);
 }
-DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) {
-    DeviceTable input = ExecuteWssChildNode(state, *node.children[0]); return ExecuteWindowExtNodeWithInput(state, node, input);
+DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan *plan_opt) {
+    DeviceTable input = ExecuteWssChildNode(state, *node.children[0]); return ExecuteWindowExtNodeWithInput(state, node, input, plan_opt);
 }
 
-bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, DeviceTable &out_table) {
+bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, DeviceTable &out_table) {
     if (fn.kind != ExecNodeKind::FILTER || fn.children.size() != 1u || !fn.children[0]) return false;
     std::vector<const ExecNode *> projs; const ExecNode *cur = fn.children[0].get();
     while (cur && cur->kind == ExecNodeKind::PROJECTION && projs.size() < 4u) {
@@ -645,14 +646,14 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     if (tier1 && state.forced_variant.empty()) {
         if (plan::MemoryBoundedPolicy::ShouldPrecheckPartitionedQualify(QueryLiveArbitratorHeadroomBytes(state.device_id), false)) {
             auto rp = [&](DeviceTable &si, int d) -> DeviceTable { ScopedWssActivePlanGuard wp(state, nullptr); return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d); };
-            if (ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0)) return true;
+            if (ops_detail::ExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0)) return true;
         }
         return false;
     }
     if (tier1 || (!state.forced_variant.empty() && state.forced_variant != "window.native_gpu" && state.forced_variant != "window.general_t1")) return false;
     if (wn.children.size() != 1u || !wn.children[0] || wn.expressions.empty()) return false;
 
-    auto lazy_fb = [&]() -> bool { return TryExecuteQualifyLazyPayloadFilter(state, fn, projs, wn, out_table); };
+    auto lazy_fb = [&]() -> bool { return ExecuteQualifyLazyPayloadFilter(state, fn, projs, wn, out_table); };
     if (!GetNativeAnalyticalApi().HasWindowQualifyTopK() || state.forced_variant == "window.general_t1") return lazy_fb();
 
     idx_t qw = fn.qualify_window_expr_idx, qf = fn.qualify_filter_expr_idx;
@@ -700,7 +701,7 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     if (base_in.columns.size() != bc) return false;
     auto empty = [&](bool rec) { if (rec) state.RecordVariant("window.native_gpu", "native_window"); out_table = MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id); return true; };
     if (base_in.row_count == 0ULL) return empty(true);
-    LazyQualifyMask lm; lm.Resolve(state, base_in, "TryExecuteQualifyTopKFilter:lazy_mask_select_nonzero");
+    LazyQualifyMask lm; lm.Resolve(state, base_in, "ExecuteQualifyTopKFilter:lazy_mask_select_nonzero");
     if (lm.act_rows == 0ULL) return empty(true);
     auto exec_qualify_topk_core = [&](const DeviceTable &ksrc, uint64_t rows_n, DeviceBuffer &rids_out, DeviceColumn &rcol_out, uint64_t &surv_out) {
         DeviceTable sw; sw.row_count = rows_n; sw.device_id = state.device_id;
@@ -746,10 +747,10 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
                     }
                     return sout;
                 };
-                if (ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rq, out_table, 0, &base_in, true, retry)) return true;
+                if (ops_detail::ExecutePartitionedQualifyFilter(state, fn, projs, wn, rq, out_table, 0, &base_in, true, retry)) return true;
             }
             auto rp = [&](DeviceTable &si, int d) -> DeviceTable { ScopedWssActivePlanGuard wp(state, nullptr); return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d); };
-            return ops_detail::TryExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0, &base_in, false, retry);
+            return ops_detail::ExecutePartitionedQualifyFilter(state, fn, projs, wn, rp, out_table, 0, &base_in, false, retry);
         }
         return false;
     };
@@ -783,7 +784,7 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
             const idx_t s = fn.projection_map.empty() ? static_cast<idx_t>(i) : fn.projection_map[i];
             if (s < bc) out_table.columns.push_back(GatherColumn(base_in.columns[s], rids.As<int32_t>(), surv, false, state.device_id));
             else if (s - bc < nw && (fn.projection_map.empty() || wneed[s - bc])) out_table.columns.push_back(ShareColumn(rcol));
-            else throw InternalException("TryExecuteQualifyTopKFilter encountered unexpected sibling window slot");
+            else throw InternalException("[OWNER:EXECUTOR_EXEC] ExecuteQualifyTopKFilter encountered unexpected sibling window slot");
         }
         return true;
     }
@@ -793,7 +794,7 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     EvalPeeledProjs(state, cs, projs, pneed, true);
     if (!has_res) { out_table = ProjectByFilterMap(std::move(cs), fn, state.device_id); return true; }
     DeviceColumn pred = EvaluateConjunctionOnGpu(state, cs, residual, ExprLoweringSite::WHERE_FILTER); DeviceBuffer fids;
-    const uint64_t fcnt = SelectNonZeroRowIds(state, pred, cs.row_count, fids, np > 0u ? "TryExecuteQualifyTopKFilter:peeled_proj_residual_select" : "TryExecuteQualifyTopKFilter:residual_select_nonzero");
+    const uint64_t fcnt = SelectNonZeroRowIds(state, pred, cs.row_count, fids, np > 0u ? "ExecuteQualifyTopKFilter:peeled_proj_residual_select" : "ExecuteQualifyTopKFilter:residual_select_nonzero");
     out_table = (fcnt == 0ULL) ? MakeEmptyTableFromSchema(fn.output_types, fn.output_bindings, state.device_id) : GatherProjectedTable(cs, fids.As<int32_t>(), fcnt, fn.projection_map, fn.output_bindings, state.device_id);
     return true;
 }

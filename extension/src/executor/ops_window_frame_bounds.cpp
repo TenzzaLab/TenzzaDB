@@ -56,24 +56,18 @@ static DeviceColumn RunClampI32(ExecRuntimeState &st, const DeviceColumn &val, c
 
 DeviceColumn ComputePaddedExclusivePrefixSumWin(ExecRuntimeState &state, const DeviceColumn &src, uint64_t *total_u64_out) {
     const PrimitivesApiTable &papi = GetPrimitivesApi(); const uint64_t n = src.row_count;
-    const Value zv = (src.dtype == TENZZA_DTYPE_U64) ? Value::UBIGINT(0ULL)
-                   : ((src.dtype == TENZZA_DTYPE_F64) ? Value::DOUBLE(0.0) : Value::BIGINT(0LL));
-    std::vector<DeviceTable> pieces(2u);
-    vector<LogicalType> types(1u, src.logical_type); vector<ColumnBinding> binds(1u, ColumnBinding(0, 0));
-    pieces[0].row_count = n; pieces[0].device_id = state.device_id; pieces[0].bindings = binds; pieces[0].columns.push_back(ShareColumn(src));
-    pieces[1].row_count = 1ULL; pieces[1].device_id = state.device_id; pieces[1].bindings = binds;
-    pieces[1].columns.push_back(MakeConstantColumnOnGpu(zv, src.logical_type, 1ULL, state.device_id));
-    DeviceTable padded = ConcatDeviceTablesOnGpu(state, pieces, types, binds);
-    EnsureFlatOnGpu(padded.columns[0], state.device_id);
-
     DeviceColumn psum = AllocateDeviceColumn(src.logical_type, src.dtype, n + 1ULL, 0ULL, false, state.device_id);
-    TenzzaColumnView iv = padded.columns[0].MakeView(), ov = psum.MakeMutableView();
-    CheckPrimStatus(papi.prefix_sum(&iv, nullptr, 1u, &ov, state.device_id), "ComputePaddedExclusivePrefixSum:prefix_sum");
-    state.RecordKernelLaunch(1ULL); psum.has_nulls = false;
+    TenzzaColumnView pv = psum.MakeMutableView(); pv.row_count = n + 1ULL;
+    const uint64_t elem_bytes = DTypeElementBytes(src.dtype);
+    DeviceColumn padded = AllocateDeviceColumn(src.logical_type, src.dtype, n + 1ULL, 0ULL, false, state.device_id);
+    if (n > 0ULL) CheckPrimStatus(DeviceMemcpyD2D(papi, padded.data.Data(), src.data.Data(), n * elem_bytes, state.device_id), "ComputePaddedExclusivePrefixSum:copy");
+    uint8_t zero[16] = {0};
+    CheckPrimStatus(papi.memcpy_h2d(static_cast<uint8_t *>(padded.data.Data()) + n * elem_bytes, zero, elem_bytes, state.device_id), "ComputePaddedExclusivePrefixSum:zero_tail");
+    TenzzaColumnView in_v = padded.MakeView(); in_v.row_count = n + 1ULL; in_v.d_valid_bits = nullptr; in_v.has_nulls = 0u;
+    CheckPrimStatus(papi.prefix_sum(&in_v, nullptr, 1u, &pv, state.device_id), "ComputePaddedExclusivePrefixSum:prefix_sum");
+    state.RecordKernelLaunch(1ULL); psum.row_count = n + 1ULL; psum.has_nulls = false;
     if (total_u64_out && src.dtype == TENZZA_DTYPE_U64) {
-        uint64_t tot = 0ULL;
-        CheckPrimStatus(papi.memcpy_d2h(&tot, psum.data.As<uint64_t>() + n, sizeof(uint64_t), state.device_id),
-                        "ComputePaddedExclusivePrefixSum:d2h_total");
+        uint64_t tot = 0ULL; CheckPrimStatus(papi.memcpy_d2h(&tot, psum.data.As<uint64_t>() + n, sizeof(uint64_t), state.device_id), "ComputePaddedExclusivePrefixSum:d2h_total");
         *total_u64_out = tot;
     }
     return psum;
@@ -92,7 +86,7 @@ static DeviceColumn RunAddMonthsAndMicrosI64(ExecRuntimeState &st, const DeviceC
     return p.Run(st, cur, TENZZA_DTYPE_I64, out_lt);
 }
 
-static bool TryEvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, const DeviceColumn &tz_col,
+static bool EvalTimestamptzAddIntervalOnGpu(ExecRuntimeState &state, const DeviceColumn &tz_col,
                                                bool is_add, const interval_t &iv, DeviceColumn &out_col) {
     const int64_t sign = is_add ? 1LL : -1LL, eff_m = sign * static_cast<int64_t>(iv.months);
     const int64_t eff_d = sign * static_cast<int64_t>(iv.days), eff_us = sign * iv.micros;
@@ -136,7 +130,7 @@ static DeviceColumn EvalRangeTargetColumnOnGpu(ExecRuntimeState &state, const De
         if (TryMatchRangeOrderArithInterval(bound_expr, &order_expr, is_add, iv, iv_null)) {
             if (iv_null) return MakeAllNullColumnOnGpu(tt, input.row_count, state.device_id);
             DeviceColumn tz_res;
-            if (TryEvalTimestamptzAddIntervalOnGpu(state, orig_order_col, is_add, iv, tz_res)) return tz_res;
+            if (EvalTimestamptzAddIntervalOnGpu(state, orig_order_col, is_add, iv, tz_res)) return tz_res;
         }
     }
     DeviceColumn col = EvaluateExprOnGpu(state, input, bound_expr, ExprLoweringSite::PROJECTION);

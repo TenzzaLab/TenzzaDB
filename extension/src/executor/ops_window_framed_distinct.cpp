@@ -65,7 +65,7 @@ bool HasNonFiniteOrLargeF64Win(ExecRuntimeState &state, const DeviceColumn &col,
 }
 
 // O(N) zero-expansion core evaluator over precomputed SortedWindowFrame.
-bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &input,
+bool EvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &input,
                                     const BoundWindowExpression &wexpr, const SortedWindowFrame &frame, DeviceColumn &out_orig) {
     const uint64_t n = frame.n;
     auto finish = [&](DeviceColumn sr) -> bool {
@@ -202,7 +202,7 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
 }
 
 // Tier-1 O(N log N) zero-expansion GPU cumulative DISTINCT for COUNT / SUM / AVG(DISTINCT x).
-bool TryExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTable &input,
+bool ExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTable &input,
                                          const BoundWindowExpression &wexpr, DeviceColumn &out_orig) {
     if (wexpr.type != ExpressionType::WINDOW_AGGREGATE || !wexpr.aggregate || !wexpr.distinct ||
         wexpr.start != WindowBoundary::UNBOUNDED_PRECEDING || wexpr.start_expr ||
@@ -220,7 +220,7 @@ bool TryExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTa
     if (!api.HasGroupedAgg()) return false;
 
     DeviceColumn val_orig;
-    if (!(is_cnt && TryEvalCompositeDistinctArgOnGpu(state, input, *wexpr.children[0], val_orig))) {
+    if (!(is_cnt && EvalCompositeDistinctArgOnGpu(state, input, *wexpr.children[0], val_orig))) {
         CheckNonBinaryCollationOrThrow(*wexpr.children[0]);
         val_orig = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
     }
@@ -317,7 +317,7 @@ bool TryExecuteCumulativeDistinctO_NlogN(ExecRuntimeState &state, const DeviceTa
     if (ClassifyM4GeneralWindowFrame(wn, fk, ext, m4f) && TryMapWindowFunctionKind(wn, fnk, m4f)) {
         out_orig = ExecuteM4GeneralWindowExprOnGpu(state, work_in, wn, fnk, fk, ext); return true;
     }
-    return TryEvalZeroExpansionCoreWindow(state, work_in, wn, frame, out_orig);
+    return EvalZeroExpansionCoreWindow(state, work_in, wn, frame, out_orig);
 }
 
 DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -341,7 +341,7 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
 
     const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const uint64_t pair_budget =
-        (hr < (2ULL << 30)) ? 2000000ULL : ((hr < (4ULL << 30)) ? 4000000ULL : ((hr < (6ULL << 30)) ? 8000000ULL : kPairBatchBudget));
+        (hr == 0ULL) ? 524288ULL : ((hr < (2ULL << 30)) ? 2000000ULL : ((hr < (4ULL << 30)) ? 4000000ULL : ((hr < (6ULL << 30)) ? 8000000ULL : kPairBatchBudget)));
     std::vector<std::pair<uint64_t, uint64_t>> batches;
     if (total_pairs <= pair_budget) batches.push_back(std::make_pair(0ULL, n));
     else {
@@ -422,7 +422,7 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
             }
             if (lname == "count" && ba->IsDistinct() && ba->children.size() == 1u && ba->children[0]) {
                 DeviceColumn cv;
-                if (TryEvalCompositeDistinctArgOnGpu(state, exp_in, *ba->children[0], cv)) {
+                if (EvalCompositeDistinctArgOnGpu(state, exp_in, *ba->children[0], cv)) {
                     const LogicalType clt = cv.logical_type; exp_in.columns.push_back(std::move(cv)); exp_in.bindings.push_back(ColumnBinding(stbl, 2));
                     ba->children[0] = make_uniq<BoundColumnRefExpression>(clt, ColumnBinding(stbl, 2));
                 }
@@ -431,9 +431,9 @@ DeviceColumn ExecuteViaFrameExpansionOnGpu(ExecRuntimeState &state, const Device
             BuildWindowGroupedAggExecNode(std::move(ba), wexpr.return_type, stbl, b_rows, false,
                                           "Unsupported framed window aggregate: ", agg_node);
             DeviceTable agg_out;
-            if (!TryExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &exp_in)) {
+            if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &exp_in)) {
                 if (NodeHasM4GeneralAggregates(agg_node)) agg_out = ExecuteM4GeneralAggregateNode(state, agg_node, &exp_in);
-                else if (!TryExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &exp_in))
+                else if (!ExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &exp_in))
                     throw NotImplementedException("GPU framed window grouped execution failed");
             }
             EnsureHostTableUploadedToGpu(state, agg_out);
@@ -468,9 +468,9 @@ DeviceColumn ExecuteFramedWindowOnGpu(ExecRuntimeState &state, const DeviceTable
         }
     }
     DeviceColumn fast_res;
-    if (TryExecuteCumulativeDistinctO_NlogN(state, input, *eff, fast_res)) return fast_res;
+    if (ExecuteCumulativeDistinctO_NlogN(state, input, *eff, fast_res)) return fast_res;
     SortedWindowFrame frame; ComputeSortedWindowFrameBounds(state, input, *eff, frame);
-    if (TryEvalZeroExpansionCoreWindow(state, input, *eff, frame, fast_res)) return fast_res;
+    if (EvalZeroExpansionCoreWindow(state, input, *eff, frame, fast_res)) return fast_res;
     return ExecuteViaFrameExpansionOnGpu(state, input, *eff, frame);
 }
 

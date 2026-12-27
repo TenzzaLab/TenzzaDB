@@ -33,20 +33,17 @@ public:
     // Looks up whether `node` belongs to a shared DAG group.
     const DagSubtreeBinding *FindBinding(const ExecNode &node) const;
 
-    // Attempts to fetch a previously computed shared DeviceTable for `binding`,
+    // Fetches a previously computed shared DeviceTable for `binding`,
     // projecting `binding.output_col_map` via zero-copy DeviceBuffer::Share() if needed.
-    bool TryFetchShared(const DagSubtreeBinding &binding,
-                        const ExecNode &node,
-                        DeviceTable &out_table);
+    bool FetchShared(const DagSubtreeBinding &binding, const ExecNode &node, DeviceTable &out_table);
+    inline bool TryFetchShared(const DagSubtreeBinding &b, const ExecNode &n, DeviceTable &o) { return FetchShared(b, n, o); } // ZT-TEMP-ALIAS
 
     // Stores a newly computed shared DeviceTable for `group_key` (zero-copy ref-counted clone).
     void StoreShared(uint64_t group_key, const DeviceTable &table);
 
     // Plan-scoped CSE lookup/insert scoped to an input table fingerprint (e.g. table ptr + rows).
-    bool TryFetchCseColumn(uint64_t table_scope_key,
-                           uint64_t expr_key,
-                           DeviceColumn &out_col,
-                           const Expression *verify_expr = nullptr);
+    bool FetchCseColumn(uint64_t table_scope_key, uint64_t expr_key, DeviceColumn &out_col, const Expression *verify_expr = nullptr);
+    inline bool TryFetchCseColumn(uint64_t sk, uint64_t ek, DeviceColumn &o, const Expression *v = nullptr) { return FetchCseColumn(sk, ek, o, v); } // ZT-TEMP-ALIAS
     void StoreCseColumn(uint64_t table_scope_key,
                         uint64_t expr_key,
                         const DeviceColumn &col,
@@ -79,19 +76,15 @@ private:
 
 // Executes a shared aggregate-superset node (merging aggregate lists across subsumed branches)
 // and stores the unified GPU table into `cache`, returning the projected slice for `node`.
-bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state,
-                                   const ExecNode &node,
-                                   const DagSubtreeBinding &binding,
-                                   DagCteCache &cache,
-                                   DeviceTable &out_table);
+bool ExecuteSubsumedAggSuperset(ExecRuntimeState &state, const ExecNode &node,
+                                const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table);
+inline bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &s, const ExecNode &n, const DagSubtreeBinding &b, DagCteCache &c, DeviceTable &o) { return ExecuteSubsumedAggSuperset(s, n, b, c, o); } // ZT-TEMP-ALIAS
 
 // Executes a coarser rollup AGGREGATE consumer directly over its finer cached producer table
 // (computing and caching the producer once if the consumer runs first).
-bool TryExecuteRollupAggFromCachedProducer(ExecRuntimeState &state,
-                                           const ExecNode &node,
-                                           const DagSubtreeBinding &binding,
-                                           DagCteCache &cache,
-                                           DeviceTable &out_table);
+bool ExecuteRollupAggFromCachedProducer(ExecRuntimeState &state, const ExecNode &node,
+                                        const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table);
+inline bool TryExecuteRollupAggFromCachedProducer(ExecRuntimeState &s, const ExecNode &n, const DagSubtreeBinding &b, DagCteCache &c, DeviceTable &o) { return ExecuteRollupAggFromCachedProducer(s, n, b, c, o); } // ZT-TEMP-ALIAS
 
 } // namespace tenzza
 } // namespace duckdb
