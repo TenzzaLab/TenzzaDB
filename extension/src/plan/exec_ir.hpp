@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Relational key, representative and scalar dictionary changes: MITNAR-1.0, TenzzaLab 2026.
 // Canonical Execution IR (`ExecNode`, `PhysicalNodePlan`, DAG-CTE plan summary,
 // direct storage scan spec, window lowering descriptor, leaf subtree multi-agg
 // spec, and plan-time lowering declarations).
@@ -766,6 +766,9 @@ struct PhysicalNodePlan {
     // live in planner/fd_strip_and_rewriters.hpp).
     std::shared_ptr<void> prebuilt_case_enum_plan;
     std::shared_ptr<void> prebuilt_fd_stripped_plan;
+    // Scalar dictionary eligibility and projection layout. The owner is
+    // ast_analysis::LocalDictPreAggPlanAst, with references into this tree.
+    std::shared_ptr<const void> prebuilt_scalar_dict_plan;
     DictPropagationMeta dict_meta;
     AqeFallbackPolicy aqe_fallback;
     std::string selected_variant;

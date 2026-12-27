@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Relational key and cast range changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Relational key, scalar dictionary and cast range changes: MITNAR-1.0, TenzzaLab 2026.
 // Unified Pure-AST Expression Analysis, Projection Inlining, ZoneMap Pruning,
 // Inline E3/E5 Validation, LocalDict/DictLift Analysis, Star-Join Shape, and
 // DAG Superset Synthesis (Slice S-5B1f). Strict -std=c++11; ZERO executor/ or optimizer/ includes.
@@ -12,6 +12,8 @@
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
+#include "planner/fragment_expr_validation.hpp"
 #include "planner/subtree_multi_agg_internal.hpp"
 #include "storage/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
@@ -1318,10 +1320,32 @@ bool IsDirectCompressedStringFilterExpr(const Expression &expr, int depth) {
 bool AllFilterExprsDirectCompressed(const vector<unique_ptr<Expression>> &exprs) {
     if (exprs.empty()) return false; for (size_t i = 0u; i < exprs.size(); ++i) if (!exprs[i] || !IsDirectCompressedStringFilterExpr(*exprs[i])) return false; return true;
 }
+// DuckDB marks regexp_matches as potentially throwing because a pattern
+// supplied by a row is compiled at execution time. A bound constant
+// predicate uses one validated pattern for every dictionary entry.
+static bool ScalarDictOperandSafe(const Expression &e) {
+    if (e.HasSubquery() || e.IsVolatile() || condition_policy::NeedsDeviceCheck(e)) return false;
+    if (!e.CanThrow()) return true;
+    if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const auto &fn = e.Cast<BoundFunctionExpression>();
+    const auto name = CanonicalFuncName(fn);
+    if ((name != "regexp_matches" && name != "regexp_full_match") || !fn.bind_info ||
+        fn.children.size() < 2u || !fn.children[0] || condition_policy::NeedsActiveRows(*fn.children[0]))
+        return false;
+    std::string reason;
+    return ValidateExprDetailsRecursive(fn, reason);
+}
+
 bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, LocalDictPreAggPlanAst &out) {
     out = LocalDictPreAggPlanAst();
     if (agg_node.groups.size() > TENZZA_AGG_MAX_KEYS || agg_node.children.size() != 1u || !agg_node.children[0] || (agg_node.groups.empty() && agg_node.expressions.empty())) return false;
-    auto pure = [](const Expression &e) { return !e.IsVolatile() && !ExprContainsErrorFunc(e); };
+    const bool scalar = agg_node.groups.empty();
+    bool scalar_safe = !agg_node.has_grouping_sets && !agg_node.is_two_stage_gpu_agg;
+    bool has_filter = false;
+    auto pure = [&](const Expression &e) {
+        if (scalar && !ScalarDictOperandSafe(e)) scalar_safe = false;
+        return !e.IsVolatile() && !ExprContainsErrorFunc(e);
+    };
     const size_t nk = agg_node.groups.size(), na = agg_node.expressions.size(); out.synthetic_count = (na == 0u);
     std::unordered_set<uint64_t> cb; std::unordered_set<idx_t> cr; bool bad = false;
     for (size_t k = 0u; k < nk; ++k) {
@@ -1334,7 +1358,12 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
         for (size_t a = 0u; a < na; ++a) {
             if (!agg_node.expressions[a] || agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
             const auto &agg = agg_node.expressions[a]->Cast<BoundAggregateExpression>();
-            if ((agg.order_bys && !agg.order_bys->orders.empty()) || agg.filter) return false;
+            if (agg.order_bys && !agg.order_bys->orders.empty()) return false;
+            if (agg.filter) {
+                if (!scalar || !pure(*agg.filter) || !CollectExprRefsAst(*agg.filter, cb, cr, bad) || bad) return false;
+                has_filter = true;
+                out.has_computed_expr = true;
+            }
             const std::string c = CanonicalFuncName(agg); const bool dist = agg.IsDistinct(); int kind = 0; size_t slots = 1u; bool hv = false; TenzzaDType mmdt = TENZZA_DTYPE_I64;
             if (c == "count_star" || (c == "count" && agg.children.empty())) { if (dist) return false; kind = 0; }
             else if (c == "count") { kind = dist ? 2 : 1; hv = true; }
@@ -1347,6 +1376,21 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
                 if (kind == 3 || kind == 4 || kind == 5) {
                     TenzzaDType cdt = TENZZA_DTYPE_I64;
                     if (!TryMapLogicalTypeToBridgeDType(agg.children[0]->return_type, cdt) || (kind == 3 && !IsLocalDictIntDType(cdt)) || ((kind == 4 || kind == 5) && !IsLocalDictIntDType(cdt) && cdt != TENZZA_DTYPE_F32 && cdt != TENZZA_DTYPE_F64)) return false;
+                }
+                if (scalar) {
+                    // Weighted multiplication is exact for <=64-bit integers
+                    // and a native row count. Floating sums/averages change
+                    // order, and 128-bit products may overflow before SUM.
+                    const auto &t = agg.children[0]->return_type;
+                    if (kind == 4 || kind == 5 || t.IsNested()) scalar_safe = false;
+                    // DISTINCT in these domains needs the normal executor's
+                    // temporal comparison key instead of raw physical values.
+                    if (kind == 2 && (t.id() == LogicalTypeId::INTERVAL || t.id() == LogicalTypeId::TIME_TZ))
+                        scalar_safe = false;
+                    if (kind == 3 && (t.id() == LogicalTypeId::HUGEINT || t.id() == LogicalTypeId::UHUGEINT ||
+                        (t.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(t) > 18u))) scalar_safe = false;
+                    if ((kind == 6 || kind == 7) && !(t.IsIntegral() || t.id() == LogicalTypeId::VARCHAR))
+                        scalar_safe = false;
                 }
                 if (!CollectExprRefsAst(*agg.children[0], cb, cr, bad) || bad) return false;
                 if (!IsTrivialPassThroughOrCompressExpr(*agg.children[0])) out.has_computed_expr = true;
@@ -1382,7 +1426,9 @@ bool AnalyzeLocalDictPreAggPlanAst(const ExecNode &agg_node, bool forced_a3, Loc
         for (size_t fi = 0u; fok && fi < cur->expressions.size(); ++fi) { bool fbad = false; if (!cur->expressions[fi] || !pure(*cur->expressions[fi]) || !CollectExprRefsAst(*cur->expressions[fi], fb, fr, fbad) || fbad) fok = false; }
         if (fok) { out.below_filter = cur; out.has_computed_expr = true; cb = std::move(fb); cr = std::move(fr); cur = cur->children[0].get(); }
     }
-    if ((agg_node.groups.empty() && !out.below_filter) || !cur) return false;
+    if (!cur || (has_filter && out.below_filter)) return false;
+    if (scalar && !out.below_filter &&
+        (!scalar_safe || !out.has_computed_expr || cur->kind != ExecNodeKind::SEQ_SCAN)) return false;
     std::unordered_map<uint64_t, size_t> bb2i; for (size_t i = 0u; i < cur->output_bindings.size(); ++i) bb2i[PackBindingKey(cur->output_bindings[i])] = i;
     std::unordered_set<size_t> bcols;
     for (auto it = cb.begin(); it != cb.end(); ++it) { auto bit = bb2i.find(*it); if (bit == bb2i.end()) return false; bcols.insert(bit->second); }

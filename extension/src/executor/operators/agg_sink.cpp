@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Observation identity and scalar dictionary changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet Push-Based GPU Aggregate Sink (`GpuAggSink` / `GpuAggSinkOperator`) with Single
 // `switch (agg_dispatch)`, `IAqeAdaptable`, zero `Try*` waterfalls, and zero static estimates (ZT-05).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO mutable statics;
@@ -1037,6 +1037,7 @@ void GpuAggSink::InitDecomposablePlanIfEligible() {
         n.kind = ExecNodeKind::AGGREGATE; n.original_type = agg_node_.original_type;
         n.group_index = agg_node_.group_index; n.aggregate_index = agg_node_.aggregate_index; n.phys_plan = phys_plan_;
         n.phys_plan.prebuilt_case_enum_plan.reset(); n.phys_plan.prebuilt_fd_stripped_plan.reset();
+        n.phys_plan.prebuilt_scalar_dict_plan.reset();
     };
     init_node(*partial_agg_node_); init_node(*merge_agg_node_);
     partial_agg_node_->has_agg_filters = agg_node_.has_agg_filters;
@@ -1297,7 +1298,8 @@ DeviceTable GpuAggSink::ExecuteStandardAggDirect(const GroupedAggExecOptions *ef
 namespace {
 enum AggTriedMask : uint32_t {
     kTriedStar = 1u << 0,
-    kTriedComposite = 1u << 1
+    kTriedComposite = 1u << 1,
+    kTriedScalarDict = 1u << 2
 };
 bool NodeHasAnyDistinctAgg(const ExecNode &n) {
     for (size_t i = 0u; i < n.expressions.size(); ++i)
@@ -1318,7 +1320,8 @@ const FdStrippedAggPlan *ResolvePrebuiltFdStrip(const PhysicalNodePlan &phys_pla
 }
 AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_node, const PhysicalNodePlan &phys_plan,
                                    const GroupedAggExecOptions *orig_opts, CapturedAggWorkTable *cap_out, DeviceTable *precomp,
-                                   uint32_t tried, bool is_tier1, bool typed_avg, bool block_a3, bool no_sec_tb) {
+                                   uint32_t tried, bool is_tier1, bool typed_avg, bool block_a3, bool no_sec_tb,
+                                   LocalDictPreAggPlan &scalar_dict) {
     const bool has_fv = !state.forced_variant.empty(), has_lim = (orig_opts && orig_opts->has_limit);
     const bool mandatory_ext = (!agg_node.has_grouping_sets && NodeHasM4GeneralAggregates(agg_node)) || agg_node.has_extended_aggs || agg_node.has_grouping_sets;
     const bool star_ok = !(tried & kTriedStar) && !typed_avg && !is_tier1 && !precomp && !agg_node.has_extended_aggs && !agg_node.has_grouping_sets && !has_lim;
@@ -1348,6 +1351,12 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
     if (star_ok && (phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg || phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg || agg_node.opt_prefer_zeromat_star)) return AggDispatchKind::StarJoinAgg;
     if (phys_plan.agg_dispatch == AggDispatchKind::SubtreeMultiAgg) return AggDispatchKind::SubtreeMultiAgg;
     if (no_sec_tb && ResolvePrebuiltCaseEnum(phys_plan, precomp != nullptr) != nullptr) return AggDispatchKind::CaseEnumAgg;
+    // Use dictionary weights only after the planner proves single-source
+    // multiplicity and storage confirms the physical dictionary encoding.
+    if (!(tried & kTriedScalarDict) && !typed_avg && !precomp && !block_a3 && !cap_out && !has_lim &&
+        phys_plan.prebuilt_scalar_dict_plan && agg_node.groups.empty() &&
+        AnalyzeLocalDictPreAggPlan(state, agg_node, scalar_dict) && !scalar_dict.below_filter)
+        return AggDispatchKind::LocalDictPreAgg;
     if (mandatory_ext) return AggDispatchKind::ExtendedOrGroupingSets;
     if (!precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::TzdbMetadataCountStar || pure_tzdb_cs)) return AggDispatchKind::TzdbMetadataCountStar;
     if (star_ok && (IsDisjunctiveCountStarCandidate(agg_node) || (!phys_plan.cost_selected && IsStarJoinChildShape(agg_node)))) return AggDispatchKind::StarJoinAgg;
@@ -1374,8 +1383,9 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
         const auto &a = e->Cast<BoundAggregateExpression>(); return CanonicalFuncName(a) == "avg" && !a.children.empty() && agg_sink_detail::NeedsTypedAvg(a.children[0]->return_type);
     });
     const bool block_a3 = (state_.forced_variant != "agg.a3_compressed_preagg" && has_lim && override_opts_->order_by_agg_idx == std::numeric_limits<uint32_t>::max());
-    const bool allow_ld_fb = !typed_avg && !is_tier1 && !precomp && !block_a3 && (!has_fv || state_.forced_variant == "agg.a3_compressed_preagg");
-    const AggDispatchKind dispatch = ResolveAggDispatch(state_, agg_node_, phys_plan_, override_opts_, cap_out, precomp, tried_mask, is_tier1, typed_avg, block_a3, no_sec_tb);
+    LocalDictPreAggPlan scalar_dict;
+    const bool allow_ld_fb = !(tried_mask & kTriedScalarDict) && !typed_avg && !is_tier1 && !precomp && !block_a3 && (!has_fv || state_.forced_variant == "agg.a3_compressed_preagg");
+    const AggDispatchKind dispatch = ResolveAggDispatch(state_, agg_node_, phys_plan_, override_opts_, cap_out, precomp, tried_mask, is_tier1, typed_avg, block_a3, no_sec_tb, scalar_dict);
     DeviceTable fast;
     auto run_child = [&](const std::function<bool()> &fn) -> bool { ScopedActivePlanGuard g(state_, nullptr); return fn(); };
     switch (dispatch) {
@@ -1420,6 +1430,15 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
         if (!has_lim && !cap_out && !has_fv && run_child([&]() { return ExecuteExtendedOrGroupingSetsAggregate(state_, agg_node_, fast); })) return RetDirectResult(std::move(fast), false, cap_out);
         return allow_ld_fb ? ExecuteLocalDictOrFallback(eff_ov, cap_out) : ExecuteStandardAggDirect(eff_ov, cap_out, nullptr);
     case AggDispatchKind::LocalDictPreAgg:
+        if (scalar_dict.base_child && !scalar_dict.below_filter) {
+            if (run_child([&]() {
+                    auto base = ExecuteExecNode(state_, *scalar_dict.base_child);
+                    EnsureHostTableUploadedToGpu(state_, base);
+                    ScopedStoreRefPinGuard pin(base);
+                    return ExecuteLocalDictCompressedPreAgg(state_, agg_node_, scalar_dict, base, eff_ov, fast);
+                })) return RetDirectResult(std::move(fast), true, cap_out);
+            return ExecuteDirectByDispatch(tried_mask | kTriedScalarDict, eff_ov, cap_out, precomp);
+        }
 #ifdef TENZZA_PACKED_VARCHAR_130
         if (!typed_avg && !is_tier1 && !precomp && !block_a3 && agg_node_.groups.size() == 1u && no_sec_tb && ExecuteZeroCopyLocalDictSliceGroupAgg(state_, agg_node_, eff_ov, fast)) return RetDirectResult(std::move(fast), true, cap_out);
 #endif
