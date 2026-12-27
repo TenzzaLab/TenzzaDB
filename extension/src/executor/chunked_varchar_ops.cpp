@@ -778,8 +778,6 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
     if (np == 1u) { count_out = single_cnt; return true; }
     const auto &sapi = GetStringExprEngineApi();
     if (!sapi.library_loaded || !sapi.string_concat) return false;
-    EmitChunkedAqeTrigger(state, 0u, "ChunkedCountDistinct", "PartitionedCountDistinct", arows,
-                          "AqeReason::LiveVramHeadroom (parts=" + std::to_string(np) + ")");
 
     // Hash each active key once. Only row IDs cross partitions, and exact keys
     // still decide equality. FILTER may suppress errors in a computed argument.
@@ -824,6 +822,8 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
                 pending.push_back(Bucket{bucket.modulus * split, bucket.residue + k * bucket.modulus});
         }
     }
+    EmitChunkedAqeTrigger(state, 0u, "ChunkedCountDistinct", "PartitionedCountDistinct", arows,
+                          "AqeReason::LiveVramHeadroom (parts=" + std::to_string(np) + ")");
     count_out = total_cnt;
     return true;
 }
@@ -1236,8 +1236,10 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
     bool hvgk = false; uint64_t key_bpr = 0ULL;
     for (size_t k = 0u; k < an.groups.size(); ++k) {
         if (!an.groups[k]) return false;
-        if (an.groups[k]->return_type.id() == LogicalTypeId::VARCHAR || ExprRefsAnyVarcharCol(*an.groups[k])) { hvgk = true; key_bpr += 64ULL; }
-        else key_bpr += (an.groups[k]->return_type.id() == LogicalTypeId::HUGEINT || an.groups[k]->return_type.id() == LogicalTypeId::UHUGEINT) ? 16ULL : 8ULL;
+        const LogicalType &gt = an.groups[k]->return_type;
+        if (gt.IsNested() || gt.id() == LogicalTypeId::SQLNULL || gt.id() == LogicalTypeId::TIME_TZ || gt.id() == LogicalTypeId::BIT) return false;
+        if (gt.id() == LogicalTypeId::VARCHAR || ExprRefsAnyVarcharCol(*an.groups[k])) { hvgk = true; key_bpr += 64ULL; }
+        else key_bpr += (gt.id() == LogicalTypeId::HUGEINT || gt.id() == LogicalTypeId::UHUGEINT) ? 16ULL : 8ULL;
     }
     const LogicalTypeId k0id = (an.groups.size() == 1u && an.groups[0]) ? an.groups[0]->return_type.id() : LogicalTypeId::INVALID;
     const bool small_domain_1key = (k0id == LogicalTypeId::BOOLEAN || k0id == LogicalTypeId::TINYINT ||
@@ -1248,14 +1250,22 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
     const uint64_t off = (tn.has_offset && tn.offset_val > 0LL) ? static_cast<uint64_t>(tn.offset_val) : 0ULL, lim = static_cast<uint64_t>(tn.limit_val);
     if (!lim) { out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id); return true; }
     if (lim > (1ULL << 20) || off > (1ULL << 20)) return false;
+    const uint64_t bpr = std::max<uint64_t>(160ULL, key_bpr * 2ULL + static_cast<uint64_t>(an.expressions.size()) * 40ULL + 64ULL);
+#ifdef TENZZA_PACKED_VARCHAR_130
     if (bch->kind == ExecNodeKind::SEQ_SCAN) {
         ops_detail::StoreScanSource src;
-        if (scan_source_detail::ResolveStoreScanSourceCore(state, *bch, src) && src.total_rows <= kProactiveChunkThreshold) return false;
+        if (scan_source_detail::ResolveStoreScanSourceCore(state, *bch, src) &&
+            src.total_rows <= kProactiveChunkThreshold &&
+            (hr == plan::MemoryBoundedPolicy::kHeadroomUnknown || src.total_rows < 4096ULL ||
+             SaturatingMulU64(src.total_rows, bpr) <= hr / 2ULL)) return false;
     }
+#endif
 
     DeviceTable base = ExecuteExecNode(state, *bch); EnsureHostTableUploadedToGpu(state, base);
-    if (base.row_count <= kProactiveChunkThreshold) return false;
     const uint64_t phr = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const bool phr_known = (phr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    if (base.row_count <= kProactiveChunkThreshold &&
+        (!phr_known || base.row_count < 4096ULL || SaturatingMulU64(base.row_count, bpr) <= phr / 2ULL)) return false;
     if (!plan::MemoryBoundedPolicy::ShouldConsiderPartitionedTopNOverAgg(phr, t2_ok)) return false;
 
     const ExecNode &in_schema = *tn.children[0];
@@ -1273,12 +1283,10 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
     ExtractActiveIdsOnce(state, base, owned_act, d_act, arows);
     if (!arows) { out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id); return true; }
 
-    const bool phr_known = (phr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
     uint32_t np = plan::MemoryBoundedPolicy::ComputeTopNOverAggPartitions(phr, t2_ok);
     const uint64_t harness = SaturatingMulU64(arows, 5ULL);
     const uint64_t reserve = 256ULL << 20;
     const uint64_t net_hr = phr_known ? ((phr > reserve && phr - reserve > harness) ? (phr - reserve - harness) : 0ULL) : reserve;
-    const uint64_t bpr = std::max<uint64_t>(160ULL, key_bpr * 2ULL + static_cast<uint64_t>(an.expressions.size()) * 40ULL + 64ULL);
     const uint64_t safe_sl = std::max<uint64_t>(64ULL << 20, net_hr / 3ULL);
     const uint32_t raw_np = CeilDivClampU32(SaturatingMulU64(arows, bpr), safe_sl);
     uint32_t scaled_np = (t1 && arows > 32000000ULL && (an.groups.size() >= 2u || key_bpr >= 8ULL)) ? 32u : 4u;
@@ -1286,8 +1294,6 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
     np = std::max<uint32_t>(np, scaled_np);
     if (phr_known && phr < (2560ULL << 20)) np = std::max<uint32_t>(np, 32u);
     else if (is_limit) np = std::max<uint32_t>(np, 16u);
-    EmitChunkedAqeTrigger(state, an.phys_plan.pipeline_stage_id, "TopNOverAgg", "PartitionedChunkedTopNOverAgg", arows,
-                          "AqeReason::LiveVramHeadroom (parts=" + std::to_string(np) + ")");
 
     DeviceColumn part_u8;
     const bool use_pre_part = ((!phr_known || harness <= phr / 2ULL) &&
@@ -1325,15 +1331,16 @@ bool ExecutePartitionedChunkedTopNOverAgg(ExecRuntimeState &state, const ExecNod
         }
     }
     part_u8 = DeviceColumn(); d_local_rids.Reset();
-    if (pks.empty()) { out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id); return true; }
-    DeviceTable cat = (pks.size() == 1u) ? std::move(pks[0]) : ConcatDeviceTablesOnGpu(state, pks, in_schema.output_types, in_schema.output_bindings);
-    pks.clear();
-    if (is_topn) {
-        out_table = ExecuteSortOrTopNNodeOnTable(state, tn, std::move(cat));
+    if (pks.empty()) {
+        out_table = gpu_micro::MakeEmptySchemaTable(tn.output_types, tn.output_bindings, state.device_id);
     } else {
-        out_table = SliceTable(cat, off, lim, state.device_id);
-        out_table.bindings = tn.output_bindings;
+        DeviceTable cat = (pks.size() == 1u) ? std::move(pks[0]) : ConcatDeviceTablesOnGpu(state, pks, in_schema.output_types, in_schema.output_bindings);
+        pks.clear();
+        if (is_topn) out_table = ExecuteSortOrTopNNodeOnTable(state, tn, std::move(cat));
+        else { out_table = SliceTable(cat, off, lim, state.device_id); out_table.bindings = tn.output_bindings; }
     }
+    EmitChunkedAqeTrigger(state, an.phys_plan.pipeline_stage_id, "TopNOverAgg", "PartitionedChunkedTopNOverAgg", arows,
+                          "AqeReason::LiveVramHeadroom (parts=" + std::to_string(np) + ")");
     return true;
 }
 

@@ -480,6 +480,7 @@ bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNod
         }
     }
     uint64_t exact_leaf_rows = 0ULL;
+#ifdef TENZZA_PACKED_VARCHAR_130
     const ExecNode *rc = agg_node.children[0].get();
     for (size_t rd = 0u; rc && rd < 8u; ++rd) {
         if (rc->kind == ExecNodeKind::SEQ_SCAN) {
@@ -491,6 +492,7 @@ bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNod
             rc->children.size() != 1u || !rc->children[0]) break;
         rc = rc->children[0].get();
     }
+#endif
     const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const bool hr_known = (live_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
     const bool tight_for_rows =
