@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU Tenzza Composable Relational Algebra:
 //   - WindowEngine (14 window functions x 3 non-bounded framing modes + fail-closed checks)
 //   - SetOpEngine (UNION/INTERSECT/EXCEPT [ALL], multi-column mixed types)
 //   - Composable filter/projection stage (E3 bytecode VM + select_nonzero)
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe) via hip* & tenzza::runtime::prim::*.
 
+#include "common/semantics/floating_mean.hpp"
 #include "tenzza_setop_api.h"
 #include "tenzza_window_api.h"
 #include "tenzza_expr_api.h"
@@ -283,12 +285,12 @@ struct StoreAvgFn {
     __device__ __forceinline__ void operator()(const AvgState &st, void *dst, int32_t dt,
                                                uint32_t row, uint8_t *vf) const {
         if (st.count != 0ULL) {
-            const double avg = st.sum / static_cast<double>(st.count);
+            const double avg = tenzza::common::semantics::FloatingMean(st.sum, st.count);
             if (dt == TENZZA_DTYPE_F32) {
                 static_cast<float *>(dst)[row] =
-                    tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(avg));
+                    tenzza::runtime::semantics::CanonicalizeNaNF32(static_cast<float>(avg));
             } else {
-                static_cast<double *>(dst)[row] = tenzza::runtime::semantics::CanonicalizeF64(avg);
+                static_cast<double *>(dst)[row] = tenzza::runtime::semantics::CanonicalizeNaNF64(avg);
             }
             vf[row] = 1u;
         } else {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // Zero-sort GPU fast paths for unordered FULL_PARTITION windows and partitioned
 // QUALIFY ROW_NUMBER() = 1 single-pass hash ARG_MIN/ARG_MAX.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "common/semantics/floating_mean.hpp"
 #include "ops/window/window_bounded_internal.hpp"
 #include "runtime/temporal_average.hpp"
 
@@ -637,13 +639,13 @@ __device__ __forceinline__ uint8_t WriteWinHashAggOutput(const WinHashAggItem &i
         } else if ((s.special & kWinF64NInf) != 0u) {
             res = NegInfF64();
         } else {
-            res = (it.fn == TENZZA_WIN_AVG) ? (s.f0 / static_cast<double>(s.cnt)) : s.f0;
+            res = (it.fn == TENZZA_WIN_AVG) ? tenzza::common::semantics::FloatingMean(s.f0, s.cnt) : s.f0;
         }
         if (it.out_dtype == TENZZA_DTYPE_F32)
             static_cast<float *>(dst_data)[out_row] =
-                tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(res));
+                tenzza::runtime::semantics::CanonicalizeNaNF32(static_cast<float>(res));
         else static_cast<double *>(dst_data)[out_row] =
-            tenzza::runtime::semantics::CanonicalizeF64(res);
+            tenzza::runtime::semantics::CanonicalizeNaNF64(res);
         return 1u;
     }
     if (it.is_float_minmax != 0u &&

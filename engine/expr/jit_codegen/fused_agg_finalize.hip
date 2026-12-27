@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // AOT GPU kernels for Whole-Stage E5 JIT:
 //   - Mode A0 final block reduction & scalar/INT128 output materialization
 //   - Mode B occupied slot count, compaction, and universal 1..8 key bijective unpack + finalize
@@ -6,6 +7,7 @@
 //   - 8,192-row multi-CTA strided N-key NDV sampler into an L2-resident 16K scratch table
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe, zero stack/spill).
 
+#include "common/semantics/floating_mean.hpp"
 #include "fused_agg_finalize.hpp"
 
 #include "expr/expr_compressed_reader.hpp"
@@ -52,9 +54,9 @@ __device__ __forceinline__ void WriteU64IntDst(void *dst, uint8_t dt, uint64_t i
 
 __device__ __forceinline__ void WriteF64Dst(void *dst, uint8_t dt, uint64_t idx, double v) {
     if (dt == TENZZA_DTYPE_F32) {
-        static_cast<float *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(v));
+        static_cast<float *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeNaNF32(static_cast<float>(v));
     } else if (dt == TENZZA_DTYPE_F64) {
-        static_cast<double *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeF64(v);
+        static_cast<double *>(dst)[idx] = tenzza::runtime::semantics::CanonicalizeNaNF64(v);
     }
 }
 
@@ -165,7 +167,11 @@ __device__ __forceinline__ uint8_t FinalizeAggValueDev(
         return 0u;
     }
     case TENZZA_AGG_OP_SUM_F64:
-        if (cnt > 0ULL) { WriteF64Dst(d.dst_data, d.dst_dtype, dst_i, f64_sum); return 1u; }
+        if (cnt > 0ULL) {
+            WriteF64Dst(d.dst_data, d.dst_dtype, dst_i,
+                        tenzza::runtime::semantics::CanonicalizeSignedZeroDev(f64_sum));
+            return 1u;
+        }
         WriteF64Dst(d.dst_data, d.dst_dtype, dst_i, 0.0);
         return 0u;
     case TENZZA_AGG_OP_AVG:
@@ -174,8 +180,8 @@ __device__ __forceinline__ uint8_t FinalizeAggValueDev(
                               d.input_dtype == TENZZA_DTYPE_I128;
             const double avg = d.is_int_avg && wide
                 ? tenzza::agg::DivI128ByU64ToDoubleExact({u0, static_cast<int64_t>(u1)}, cnt)
-                : (d.is_int_avg ? SignedI128ToDoubleDev(u0, static_cast<int64_t>(u1)) : f64_sum) /
-                      static_cast<double>(cnt);
+                : tenzza::common::semantics::FloatingMean(
+                      d.is_int_avg ? SignedI128ToDoubleDev(u0, static_cast<int64_t>(u1)) : f64_sum, cnt);
             WriteF64Dst(d.dst_data, d.dst_dtype, dst_i, avg);
             return 1u;
         }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure native GPU Extended GPU Grouped & Ungrouped Aggregation Engine:
 //   - Public C ABI entrypoint: tenzza_agg_eval_ext
 //   - Mixed standard and extended aggregate batches with checked, ordered,
@@ -6,6 +7,7 @@
 //   - Full global + per-aggregate FILTER bitmask parity (DuckDB 1.3.0 semantics)
 // Portable across NVIDIA CUDA (CUB) and AMD ROCm HIP (rocPRIM), wave32/wave64 safe.
 
+#include "common/semantics/floating_mean.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/grouped_agg_bivariate.hpp"
@@ -398,7 +400,7 @@ __global__ void ExtFinalizeSumAvgDistinctKernel(uint64_t out_groups, uint8_t is_
                                              : SignedI192ToDouble(d_lo[i], d_hi[i], d_ext[i]);
                     WriteF64Dst(
                         dst_data, dst_dtype, i,
-                        tenzza::runtime::semantics::CanonicalizeF64(sum_d / static_cast<double>(cnt)));
+                        tenzza::common::semantics::FloatingMean(sum_d, cnt));
                 }
                 vf = 1u;
             } else {

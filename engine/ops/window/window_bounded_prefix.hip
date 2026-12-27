@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // Prefix-sum (I64, I128, Float, Interval) and 2-level Block Sparse Table RMQ (MIN/MAX)
 // GPU window kernels and evaluators. Portable across NVIDIA CUDA and AMD ROCm HIP.
 
+#include "common/semantics/floating_mean.hpp"
 #include "ops/window/window_bounded_internal.hpp"
 #include "ops/window/window_interval.hpp"
 
@@ -287,14 +289,14 @@ __global__ void EvalFloatPrefixBoundedKernel(
                     }
                 }
             }
-            res = is_avg ? (sum / static_cast<double>(cnt_valid)) : sum;
+            res = is_avg ? tenzza::common::semantics::FloatingMean(sum, cnt_valid) : sum;
         }
         if (out_dtype == TENZZA_DTYPE_F32) {
             static_cast<float *>(dst_data)[orig_row] =
-                tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(res));
+                tenzza::runtime::semantics::CanonicalizeNaNF32(static_cast<float>(res));
         } else {
             static_cast<double *>(dst_data)[orig_row] =
-                tenzza::runtime::semantics::CanonicalizeF64(res);
+                tenzza::runtime::semantics::CanonicalizeNaNF64(res);
         }
         out_valid_flags[orig_row] = 1u;
     }

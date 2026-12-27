@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // GPU device kernels, packed payload structs, and scalar helpers for
 // L2-Radix Partitioned Aggregation + 64-bit/256-bit Bitmask Distinct.
 // Included exclusively by engine/ops/agg/agg_l2_radix_bitmask.hip.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe, zero spin-locks).
 #pragma once
 
+#include "common/semantics/floating_mean.hpp"
 #include "tenzza_agg_api.h"
 #include "expr/tiny_alu_device.hpp"
 #include "ops/agg/grouped_agg_internal.hpp"
@@ -940,9 +942,8 @@ __device__ __forceinline__ void BmFinalizeOneGroup(const BmPlanDev &p, const BmO
         } else if (sa.agg_op == TENZZA_AGG_OP_AVG) {
             const double dv = (sa.is_int_avg != 0u)
                 ? DivI128ByU64ToDoubleExact(tenzza::runtime::semantics::SignedI128{st.lo, st.hi}, st.count)
-                : (tenzza::runtime::semantics::BitsToDouble(st.lo) / static_cast<double>(st.count));
-            if (odt == TENZZA_DTYPE_F32) static_cast<float *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(dv));
-            else static_cast<double *>(dst)[g] = tenzza::runtime::semantics::CanonicalizeF64(dv);
+                : tenzza::common::semantics::FloatingMean(tenzza::runtime::semantics::BitsToDouble(st.lo), st.count);
+            WriteF64Dst(dst, odt, g, dv);
         } else {
             BmStoreScalarOut(dst, odt, g, BmMinMaxOrderKey64ToScalar(sa.in_dtype, st.lo, static_cast<uint64_t>(st.hi)));
         }

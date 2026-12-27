@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // Narrow-sum local multi-agg combiner, SoA slot copy, Welford/variance helpers, and finalizers.
 #pragma once
 
+#include "common/semantics/floating_mean.hpp"
 #include "ops/agg/agg_smem_combiner.hpp"
 
 namespace tenzza::agg {
@@ -1014,8 +1016,7 @@ __device__ inline uint8_t FinalizeSingleAggToDst(const GaggAggDesc &ad, const Ag
             }
         } else if (p.u64_b[g] > 0ULL) {
             WriteF64Dst(dst_data, dst_dtype, dst_i,
-                        tenzza::runtime::semantics::CanonicalizeF64(
-                            p.f64_a[g] / static_cast<double>(p.u64_b[g])));
+                        tenzza::common::semantics::FloatingMean(p.f64_a[g], p.u64_b[g]));
             return 1u;
         }
         WriteF64Dst(dst_data, dst_dtype, dst_i, 0.0);

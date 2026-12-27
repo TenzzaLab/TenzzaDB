@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
 // Device kernels and O(log N)/O(1) primitives for Tier-1 General Standard SQL Window Execution:
 //   - Parallel O(log P) binary-search RANGE bounds (ASC/DESC, NULLS FIRST/LAST, I8..U64/I128/F32/F64)
 //   - O(1) GROUPS peer-group bounds and O(1) ROWS bounds
@@ -14,6 +15,7 @@
 
 #pragma once
 
+#include "common/semantics/floating_mean.hpp"
 #include "ops/window/window_bounded_internal.hpp"
 #include "ops/window/window_general_t1.hpp"
 #include "runtime/cancellation.hpp"
@@ -1180,14 +1182,14 @@ __global__ void EvalFloatSegTreeKernel(
             res = NegInfF64();
         } else {
             const double sum = acc.finite_sum + acc.correction;
-            res = is_avg ? (sum / static_cast<double>(acc.cnt_valid)) : sum;
+            res = is_avg ? tenzza::common::semantics::FloatingMean(sum, acc.cnt_valid) : sum;
         }
         if (out_dtype == TENZZA_DTYPE_F32) {
             static_cast<float *>(dst_data)[orig_row] =
-                tenzza::runtime::semantics::CanonicalizeF32(static_cast<float>(res));
+                tenzza::runtime::semantics::CanonicalizeNaNF32(static_cast<float>(res));
         } else {
             static_cast<double *>(dst_data)[orig_row] =
-                tenzza::runtime::semantics::CanonicalizeF64(res);
+                tenzza::runtime::semantics::CanonicalizeNaNF64(res);
         }
         out_valid[orig_row] = 1u;
     }
