@@ -76,7 +76,6 @@ inline const CompiledExprNode *ResolveCompiledExprNode(const ExecRuntimeState &s
                ? FindCompiledExpr(*state.active_node_plan->expr_plan, &expr) : nullptr;
 }
 inline bool IsDynamicIntArgType(const LogicalType &t) { return IsDynScalarIntArgType(t); }
-inline bool IsIntOrHugeIntLogicalType(LogicalTypeId id) { return IsDynScalarIntOrHugeTypeId(id); }
 void MapDynInvalidArgOrThrow(int32_t rc, const TenzzaColumnView &view);
 
 bool ExecDynOpOnGpu(ExecRuntimeState &state, const DeviceTable &input, uint8_t mode,
@@ -101,7 +100,6 @@ bool EvalDynamicStrftimeOnGpu(ExecRuntimeState &, const DeviceColumn &, const De
 bool EvalRegexUnicodeOnGpu(ExecRuntimeState &, const DeviceTable &, uint8_t, uint8_t, uint8_t, const std::string &, const std::string &, const std::string &, const DeviceColumn &, const DeviceColumn *, const LogicalType &, TenzzaDType, const char *, DeviceColumn &);
 bool EvalRegexUnicodeExprOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
 bool EvalRegexReplaceOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
-bool EvalDynamicStringOpOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
 bool EvalIntervalExtractAllUnitsOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &);
 bool EvalStringSimilarityOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);
 bool EvalStripAccentsOnGpu(ExecRuntimeState &, const DeviceTable &, const BoundFunctionExpression &, const std::string &, ExprLoweringSite, DeviceColumn &, const CompiledExprNode * = nullptr);

@@ -637,31 +637,6 @@ bool EvalRegexReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input, co
            EvalRegexUnicodeExprOnGpu(state, input, fn, site, out_col, cn);
 }
 
-bool EvalDynamicStringOpOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
-                              const std::string &lname, ExprLoweringSite site, DeviceColumn &out_col,
-                              const CompiledExprNode *compiled_opt) {
-    const CompiledExprNode *cn = ResolveCompiledExprNode(state, fn, compiled_opt);
-    const std::string &cname = (cn && !cn->canonical_name.empty()) ? cn->canonical_name : lname;
-    if (cn) {
-        switch (cn->kind) {
-        case ExprOpDispatchKind::RegexNfa:
-            return (cname == "similar_to" || cname == "not_similar_to")
-                       ? expr_eval_detail::EvalSimilarToOnGpu(state, input, fn, cname, site, out_col, cn)
-                       : EvalM4RegexNfaOnGpu(state, input, fn, site, out_col, cn);
-        case ExprOpDispatchKind::RegexUnicode: return EvalRegexUnicodeExprOnGpu(state, input, fn, site, out_col, cn);
-        case ExprOpDispatchKind::RegexReplace: return EvalRegexReplaceOnGpu(state, input, fn, site, out_col, cn);
-        case ExprOpDispatchKind::DynamicString:
-            if (cn->spec_id != 0u) return DispatchDynScalarOpOnGpu(state, input, fn, cname, site, (cn->flags & expr_plan_flags::kDynSpecPostKey) != 0u, out_col, cn);
-            return (cname == "replace") ? expr_eval_detail::EvalDynamicReplaceOnGpu(state, input, fn, site, out_col)
-                                        : expr_eval_detail::EvalDynamicLikeOnGpu(state, input, fn, cname, site, out_col);
-        default: return false;
-        }
-    }
-    if (cname == "similar_to" || cname == "not_similar_to") return expr_eval_detail::EvalSimilarToOnGpu(state, input, fn, cname, site, out_col);
-    return (cname == "replace") ? expr_eval_detail::EvalDynamicReplaceOnGpu(state, input, fn, site, out_col)
-                                : expr_eval_detail::EvalDynamicLikeOnGpu(state, input, fn, cname, site, out_col);
-}
-
 } // namespace dyn_dispatch
 } // namespace tenzza
 } // namespace duckdb

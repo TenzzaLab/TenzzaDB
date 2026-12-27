@@ -131,29 +131,10 @@ DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input
                                ExprLoweringSite site = ExprLoweringSite::PROJECTION,
                                const CompiledExprNode *compiled_opt = nullptr);
 
-inline DeviceColumn EvalExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                  const Expression &expr,
-                                  ExprLoweringSite site = ExprLoweringSite::PROJECTION,
-                                  const CompiledExprNode *compiled_opt = nullptr) {
-    return EvaluateExprOnGpu(state, input, expr, site, compiled_opt);
-}
-
-// Evaluates a root expression at `root_idx` inside an explicit pre-compiled `PhysicalExprPlan`.
-DeviceColumn EvalExprFromPlanOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                   const PhysicalExprPlan *expr_plan, size_t root_idx,
-                                   const Expression &expr,
-                                   ExprLoweringSite site = ExprLoweringSite::PROJECTION);
-
 // Evaluates a conjunction of predicates (empty list -> all-true BOOL column) on GPU.
 DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                       const vector<unique_ptr<Expression>> &predicates,
                                       ExprLoweringSite site = ExprLoweringSite::WHERE_FILTER);
-
-inline DeviceColumn EvalConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                         const vector<unique_ptr<Expression>> &predicates,
-                                         ExprLoweringSite site = ExprLoweringSite::WHERE_FILTER) {
-    return EvaluateConjunctionOnGpu(state, input, predicates, site);
-}
 
 // Evaluates a WHERE conjunction directly into compacted surviving row IDs on GPU.
 bool EvalConjunctionToRowIdsOnGpu(ExecRuntimeState &state, const DeviceTable &input,
@@ -178,13 +159,6 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
                                      const std::vector<const DeviceColumn *> &inputs,
                                      const LogicalType &out_logical_type,
                                      TenzzaExprVariantHint hint = TENZZA_EXPR_VARIANT_AUTO);
-
-inline DeviceColumn EvalExprVmOnGpu(ExecRuntimeState &state, const TenzzaExprProgramDesc &prog,
-                                    const std::vector<const DeviceColumn *> &inputs,
-                                    const LogicalType &out_logical_type,
-                                    TenzzaExprVariantHint hint = TENZZA_EXPR_VARIANT_AUTO) {
-    return RunCompiledProgramOnGpu(state, prog, inputs, out_logical_type, hint);
-}
 
 // Lowers a join residual predicate into an inline TenzzaExprProgramDesc over
 // combined inputs [0..B-1] = build_table, [B..B+P-1] = probe_table.

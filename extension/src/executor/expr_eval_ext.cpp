@@ -407,11 +407,6 @@ bool EvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input, const 
            HandleExtendedOpUnsupportedOrThrow(state, "strftime", "unsupported STRFTIME format or temporal type");
 }
 
-bool EvalSafeCastVarcharOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, const LogicalType &target_type, DeviceColumn &out_col) {
-    DeviceTable d; d.row_count = src_col.row_count; d.device_id = state.device_id;
-    return dyn_dispatch::EvalCastOrTryCastVarcharOnGpu(state, d, src_col, target_type, true, out_col);
-}
-
 bool EvalStringConcatOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                               ExprLoweringSite site, DeviceColumn &out_col) {
     const StringExprEngineApiTable &api = GetStringExprEngineApi();
@@ -511,13 +506,6 @@ bool EvalSplitPartFuncOnGpu(ExecRuntimeState &state, const DeviceTable &input, c
            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
            fn.children[2]->return_type.IsIntegral() && fn.return_type.id() == LogicalTypeId::VARCHAR &&
            EvalSplitPartCoreOnGpu(state, input, *fn.children[0], *fn.children[1], *fn.children[2], fn.return_type, false, site, out_col);
-}
-
-bool EvalSplitPartCoalesceOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundOperatorExpression &op,
-                                   ExprLoweringSite site, DeviceColumn &out_col) {
-    const Expression *s = nullptr, *d = nullptr, *ix = nullptr;
-    return IsSplitPartCoalescePattern(op, &s, &d, &ix) &&
-           EvalSplitPartCoreOnGpu(state, input, *s, *d, *ix, op.return_type, true, site, out_col);
 }
 
 bool EvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,

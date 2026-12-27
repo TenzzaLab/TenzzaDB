@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native GPU executors for SKEWNESS / KURTOSIS / KURTOSIS_POP / MAD and all 9 REGR_*
-// regression aggregates, plus shared grouped-by-dense-GID helper bridges.
+// regression aggregates.
 // Strict -std=c++11.
 
 #include "executor/ops_agg_stats_regr.hpp"
@@ -30,33 +30,6 @@ namespace duckdb {
 namespace tenzza {
 
 using namespace gpu_micro;
-
-DeviceTable MakeEmptyRelSchemaTable(const vector<LogicalType> &types,
-                                    const vector<ColumnBinding> &bindings, int32_t device_id) {
-    return MakeEmptySchemaTable(types, bindings, device_id);
-}
-DeviceColumn MakeArangeI32ColRel(ExecRuntimeState &state, uint64_t n, int64_t start) {
-    return MakeArangeI32(state, n, start);
-}
-void CompactColumnsByMaskRel(ExecRuntimeState &state, const DeviceColumn &bool_mask,
-                             std::vector<DeviceColumn *> &cols, uint64_t &row_count_inout) {
-    CompactByMask(state, bool_mask, cols, row_count_inout);
-}
-void CompactColumnsByNotNullRel(ExecRuntimeState &state, DeviceColumn &check_col,
-                                std::vector<DeviceColumn *> &cols, uint64_t &row_count_inout) {
-    CompactByNotNull(state, check_col, cols, row_count_inout);
-}
-std::vector<DeviceColumn> RunBatchedScalarAggsByDenseGidRel(
-    ExecRuntimeState &state, const DeviceColumn &dense_gid, uint64_t total_groups, bool is_ungrouped,
-    const std::vector<const DeviceColumn *> &val_cols,
-    const std::vector<const DeviceColumn *> &ord_cols_or_null,
-    const std::vector<TenzzaAggOpKind> &agg_ops, const std::vector<TenzzaAggExtSpec> &ext_specs_in,
-    const std::vector<LogicalType> &out_types, const std::vector<TenzzaDType> &out_dtypes,
-    const std::vector<bool> &zero_fill_flags) {
-    return RunBatchedScalarAggsByDenseGid(state, dense_gid, total_groups, is_ungrouped, val_cols,
-                                          ord_cols_or_null, agg_ops, ext_specs_in, out_types,
-                                          out_dtypes, zero_fill_flags);
-}
 
 namespace {
 

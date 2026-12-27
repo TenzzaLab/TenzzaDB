@@ -23,9 +23,7 @@
 namespace duckdb {
 namespace tenzza {
 
-// 1. 2-Pass Variable-Length Unicode Case & 2. Unified GPU NFA Regex
-bool EvalUnicodeCase2PassOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, bool to_upper,
-                               const LogicalType &out_ltype, DeviceColumn &out_col);
+// 1. Unified GPU NFA Regex
 bool ValidateRegexNfaWithEngine(const std::string &pattern, const std::string *rewrite_or_null,
                                 const std::string &options, TenzzaRegexNfaMode mode, int32_t group_idx);
 bool EvalM4RegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,

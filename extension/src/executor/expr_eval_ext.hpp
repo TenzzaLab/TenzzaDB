@@ -65,10 +65,6 @@ bool EvalStrftimeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                        const BoundFunctionExpression &fn, ExprLoweringSite site,
                        DeviceColumn &out_col);
 
-// Safe VARCHAR cast (`TRY_CAST(varchar_col AS target_type)`) via `tenzza_expr_eval_try_cast_varchar`.
-bool EvalSafeCastVarcharOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col,
-                              const LogicalType &target_type, DeviceColumn &out_col);
-
 // `concat`, `||`, or `concat_ws` via `tenzza_string_concat`.
 bool EvalStringConcatOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                            const BoundFunctionExpression &fn, ExprLoweringSite site,
@@ -87,9 +83,6 @@ bool EvalSplitPartArgsOnGpu(ExecRuntimeState &state, const DeviceTable &input,
 bool EvalSplitPartFuncOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                             const BoundFunctionExpression &fn, ExprLoweringSite site,
                             DeviceColumn &out_col);
-bool EvalSplitPartCoalesceOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                const BoundOperatorExpression &op, ExprLoweringSite site,
-                                DeviceColumn &out_col);
 
 // `regexp_matches`, `regexp_full_match`, and `regexp_extract` via `tenzza_string_regexp`.
 bool EvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,

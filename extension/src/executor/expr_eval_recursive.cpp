@@ -1767,16 +1767,6 @@ bool EvalDictCaseIn(ExecRuntimeState &state, const DeviceTable &input, const Exp
     return EvalTransientDictStringChainOnGpu(state, input, fn, site, dict) && dict.IsTransientDict() && EvalInListOnGpu(state, input, op, site, out, &dict);
 }
 
-DeviceColumn EvalExprFromPlanOnGpu(ExecRuntimeState &state, const DeviceTable &input, const PhysicalExprPlan *expr_plan,
-                                   size_t root_idx, const Expression &expr, ExprLoweringSite site) {
-    const CompiledExprNode *cn = nullptr;
-    if (expr_plan) {
-        const CompiledExprNode *cand = GetCompiledExprAt(*expr_plan, root_idx);
-        cn = (cand && cand->source_expr == &expr) ? cand : FindCompiledExpr(*expr_plan, &expr);
-    }
-    return EvaluateExprOnGpu(state, input, expr, site, cn);
-}
-
 DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
                                ExprLoweringSite site, const CompiledExprNode *compiled_opt) {
     CheckNonBinaryCollationOrThrow(expr);

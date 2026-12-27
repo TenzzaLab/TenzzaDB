@@ -33,27 +33,12 @@ struct SortedWindowFrame {
     DeviceColumn span_hi[3];
 };
 
-inline void InitWindowExprInstr(TenzzaExprInstr &ins, uint8_t opcode, uint8_t dst, uint8_t s0,
-                                uint8_t s1, uint8_t dtype, int64_t imm_i64 = 0LL,
-                                uint8_t flags = 0u, uint8_t s2 = 0u) {
-    std::memset(&ins, 0, sizeof(ins));
-    ins.opcode = opcode;
-    ins.dst_reg = dst;
-    ins.src0_reg = s0;
-    ins.src1_reg = s1;
-    ins.src2_reg = s2;
-    ins.result_type = dtype;
-    ins.flags = flags;
-    ins.imm_i64 = imm_i64;
-}
-
 bool IsRangeOffsetBoundaryWindow(WindowBoundary b);
 bool IsCoreDirectWindowAggName(const std::string &lname, size_t nargs,
                                const LogicalType &ret_type);
 unique_ptr<BoundAggregateExpression> BuildWindowBoundAggExpr(const BoundWindowExpression &wexpr);
 bool ValidateWindowKeysAndFrameSpec(const BoundWindowExpression &wexpr, std::string &fail_out);
 
-DeviceColumn MakeArangeI32ColWin(ExecRuntimeState &state, uint64_t n);
 DeviceColumn MakeEmptyColForWinType(const LogicalType &ltype, int32_t device_id);
 DeviceColumn RunUnaryI32OpWin(ExecRuntimeState &state, const DeviceColumn &a, uint8_t op,
                               int64_t imm_i64);

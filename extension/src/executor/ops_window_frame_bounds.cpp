@@ -36,7 +36,6 @@ namespace tenzza {
 
 using namespace gpu_micro;
 
-DeviceColumn MakeArangeI32ColWin(ExecRuntimeState &st, uint64_t n) { return MakeArangeI32(st, n); }
 DeviceColumn MakeEmptyColForWinType(const LogicalType &lt, int32_t dev) { return MakeEmptyColumn(lt, dev, true); }
 DeviceColumn RunUnaryI32OpWin(ExecRuntimeState &st, const DeviceColumn &a, uint8_t op, int64_t imm) {
     return EvalConstOrCastOp(st, a, op, TENZZA_DTYPE_I32, imm, TENZZA_DTYPE_I32, LogicalType::INTEGER, true);
