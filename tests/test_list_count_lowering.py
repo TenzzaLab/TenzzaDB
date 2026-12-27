@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# The regression harness changes are licensed under LicenseRef-MITNAR-1.0.
 """DuckDB 1.3 list_count lowers to list_aggr and counts only valid elements."""
 
 import os
@@ -71,7 +72,7 @@ def test_list_count_lowering(tmp_path, monkeypatch, disable_spec):
     monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
     monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disable_spec)))
     path = str(tmp_path / "tokens.duckdb")
-    with duckdb.connect(path) as oracle:
+    with duckdb.connect(path, config={"threads": 2}) as oracle:
         oracle.execute(_SETUP)
         expected = [oracle.execute(sql).fetchall() for sql in _NATIVE]
         nullable = oracle.execute(_NULLABLE).fetchall()
@@ -108,7 +109,7 @@ def test_list_regex_admission(tmp_path, monkeypatch, disable_spec):
         for pattern in (r"\Qx\E", r"\a", r"[\a]", r"\p{L}+", "(?i)ss", r"\141", "x{01}", "x{17}")
     ]
     bad_group = "SELECT list_aggr(regexp_extract_all(s, 'x', 2), 'arbitrary') FROM tokens"
-    with duckdb.connect(path) as oracle:
+    with duckdb.connect(path, config={"threads": 2}) as oracle:
         oracle.execute(_SETUP)
         expected = [oracle.execute(sql).fetchall() for sql in queries]
         assert expected[0][10] == (11, 2, 3)

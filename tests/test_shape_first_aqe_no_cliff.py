@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# The regression harness changes are licensed under LicenseRef-MITNAR-1.0.
 """End-to-end GPU tests for Wave 1 (Slice S-4F1b):
 Shape-First AOT, AQE RuntimeStatsCache Feedback Loop, & DS=0 <= DS=1 No-Cliff Gate.
 
@@ -157,7 +158,7 @@ def test_aqe_runtime_stats_cache_run1_to_run2_feedback(tmp_path: Path) -> None:
     """Run-1 measured aggregate actuals flow via RuntimeStatsCache::Instance() into Run-2 plan."""
     dev = _require_gpu()
     db_path = tmp_path / "aqe_feedback.duckdb"
-    init_con = duckdb.connect(str(db_path))
+    init_con = duckdb.connect(str(db_path), config={"threads": 2})
     init_con.execute(
         """
         CREATE TABLE aqe_src AS
@@ -171,7 +172,7 @@ def test_aqe_runtime_stats_cache_run1_to_run2_feedback(tmp_path: Path) -> None:
     )
     init_con.close()
 
-    cpu_con = duckdb.connect(str(db_path), read_only=True)
+    cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": 2})
     sql_a1_switch = (
         "SELECT gk, SUM(vd) AS s, COUNT(*) AS c FROM ("
         "  SELECT ((id * 7) % 10)::INT AS gk, val::DOUBLE AS vd FROM aqe_src "
@@ -275,7 +276,7 @@ def test_star_join_high_ndv_fact_key_and_small_dim_key(tmp_path: Path) -> None:
     """Star-Join + High-NDV Fact-Key fails closed (no cliff); Small-NDV Dim-Key triggers ZeroMat."""
     dev = _require_gpu()
     db_path = tmp_path / "star_join_no_cliff.duckdb"
-    init_con = duckdb.connect(str(db_path))
+    init_con = duckdb.connect(str(db_path), config={"threads": 2})
     init_con.execute(
         """
         CREATE TABLE dim_d AS
@@ -310,7 +311,7 @@ def test_star_join_high_ndv_fact_key_and_small_dim_key(tmp_path: Path) -> None:
         WHERE d.active_flag = 1
         GROUP BY d.d_grp
     """
-    cpu_con = duckdb.connect(str(db_path), read_only=True)
+    cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": 2})
     ref_high = cpu_con.execute(sql_high_fact).fetchall()
     ref_dim = cpu_con.execute(sql_small_dim).fetchall()
     cpu_con.close()
@@ -369,7 +370,7 @@ def test_multi_shape_distribution_no_cliff_guard(tmp_path: Path) -> None:
     """DS=0 <= 1.25 * DS=1 (5 ms floor) + 3-way parity across low/med/high NDV, skew & VARCHAR."""
     dev = _require_gpu()
     db_path = tmp_path / "multi_dist_guard.duckdb"
-    init_con = duckdb.connect(str(db_path))
+    init_con = duckdb.connect(str(db_path), config={"threads": 2})
     init_con.execute(
         """
         CREATE TABLE dim_s AS
@@ -400,7 +401,7 @@ def test_multi_shape_distribution_no_cliff_guard(tmp_path: Path) -> None:
         ("varchar_dim_key", "SELECT d.str_g, SUM(f.val), COUNT(*) FROM fact_m f JOIN dim_s d ON f.dk = d.dk GROUP BY d.str_g"),
         ("multi_key_dim_fact", "SELECT d.low_g, f.k_med, SUM(f.val) FROM fact_m f JOIN dim_s d ON f.dk = d.dk GROUP BY d.low_g, f.k_med"),
     ]
-    cpu_con = duckdb.connect(str(db_path), read_only=True)
+    cpu_con = duckdb.connect(str(db_path), read_only=True, config={"threads": 2})
     refs = {label: cpu_con.execute(sql).fetchall() for label, sql in queries}
     cpu_con.close()
 

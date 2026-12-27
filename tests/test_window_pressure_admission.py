@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# The regression harness changes are licensed under LicenseRef-MITNAR-1.0.
 """Exercise GPU hash-window declines with a live budget below the radix/frame peak."""
 
 import json
@@ -21,7 +22,7 @@ def test_partitioned_window_sort_retry(tmp_path, monkeypatch):
     monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
     rows = 4 << 20
     shell = tmp_path / "window_pressure.db"
-    with duckdb.connect(str(shell)) as empty:
+    with duckdb.connect(str(shell), config={"threads": 2}) as empty:
         empty.execute("CREATE TABLE w (k BIGINT, v BIGINT)")
     # Nonmonotone wide keys, eight rows per group and deterministic extrema.
     # A compressed resident table makes eviction of the inputs observable.
@@ -80,7 +81,7 @@ def test_qualify_high_survival_nullable_payload(tmp_path, monkeypatch):
     monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
     rows = 4 << 20
     shell = tmp_path / "survivors.db"
-    with duckdb.connect(str(shell)) as empty:
+    with duckdb.connect(str(shell), config={"threads": 2}) as empty:
         empty.execute("CREATE TABLE events (payload BIGINT, seq BIGINT, grp BIGINT)")
     with tenzza.connect(":memory:", device=device, cpu_threads=2) as writer:
         writer.execute(f"""
@@ -100,7 +101,7 @@ def test_qualify_high_survival_nullable_payload(tmp_path, monkeypatch):
         ) t
         GROUP BY payload ORDER BY payload NULLS FIRST
     """
-    with duckdb.connect() as cpu:
+    with duckdb.connect(config={"threads": 2}) as cpu:
         expected = cpu.execute(f"""
             SELECT payload, count(*), count(payload), sum(i) FROM (
                 SELECT i, CASE WHEN i % 7 <> 0 THEN i % 31 END AS payload

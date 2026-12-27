@@ -309,6 +309,9 @@ def test_internal_query_boundary_preserves_outer_optimizer_epoch():
                 f"-I{PROJECT_ROOT / 'third_party' / 'duckdb' / 'src' / 'include'}",
                 str(source_path),
                 str(OPTIMIZER_EXTENSION_ARCHIVE),
+                # DuckDB hides its bundled RE2 symbols in the shared library.
+                # The static extension archive also uses these for admission.
+                str(DUCKDB_SHARED_LIBRARY.parent / "third_party" / "re2" / "libduckdb_re2.a"),
                 f"-L{DUCKDB_SHARED_LIBRARY}",
                 "-lduckdb",
                 "-ldl",
