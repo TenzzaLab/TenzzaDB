@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // Native GPU Star-Join `Hash Join Probe -> Grouped/Ungrouped Agg` Zero-Mat Fusion (F6)
 // and Scalar Subquery Folding + VRAM-Resident 2-Stage GPU Agg (F13).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO static estimates (SC-19b); ZERO Try* (SC-19a).
@@ -80,7 +81,7 @@ DeviceTable MakeEmptyStarUngroupedRow(ExecRuntimeState &state, const ExecNode &a
     return out;
 }
 void RecordStarAggObservedStats(const ExecNode &agg_node, uint64_t out_num_groups) {
-    if (!agg_node.est_stats.populated || (agg_node.est_stats.source_table_hash == 0ULL && agg_node.est_stats.stage_fingerprint == 0ULL)) return;
+    if (!agg_node.est_stats.populated || (!agg_node.est_stats.source_table_hash || !agg_node.est_stats.stage_fingerprint)) return;
     IRuntimeStatsSink *sink = GetDefaultRuntimeStatsSink();
     if (!sink) return;
     const BreakerStatsKey key(agg_node.est_stats.source_table_hash, agg_node.est_stats.source_committed_epoch, agg_node.est_stats.stage_fingerprint);

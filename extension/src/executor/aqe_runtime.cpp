@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // Per-query Adaptive Query Execution (AQE) runtime driver implementation.
 // Strictly measured runtime signals only (`SC-19b`); zero `Try*` probes (`SC-19a`).
 // Strict -std=c++11; ZERO includes of optimizer/; ZERO global mutable statics.
@@ -377,7 +378,7 @@ void AqeRuntimeDriver::RecordTrigger(const AqeTriggerRecord &rec) {
 
 void AqeRuntimeDriver::EmitStatsFeedback(const AqeBreakerObservation &actual) {
     if (!actual.is_measured_actual || stats_feedback_sink_ == nullptr) return;
-    if (actual.table_hash == 0ULL && actual.stage_fingerprint == 0ULL) return;
+    if (!actual.table_hash || !actual.stage_fingerprint) return;
     const BreakerStatsKey key(actual.table_hash, actual.committed_epoch, actual.stage_fingerprint);
     ObservedBreakerStats obs;
     obs.actual_rows = actual.base.actual_rows;

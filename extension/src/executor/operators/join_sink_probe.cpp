@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet GPU Join Sink & Probe Operator (`JoinSinkProbeOperator`, `GpuHashBuildSink`,
 // `DelimDistinctSink`, `GpuJoinProbeOp`) with Single `switch (join_dispatch)` and `IAqeAdaptable`.
@@ -131,21 +132,6 @@ DeviceTable ConvertMorselToDeviceTable(GpuMorsel &&morsel, DeviceId device_id) {
         return compacted;
     }
     return tbl;
-}
-void ResolveJoinStatsKey(const ExecNode &node, uint64_t &table_hash_out, uint64_t &committed_epoch_out, uint64_t &stage_fp_out, uint32_t depth = 0u) {
-    if (depth == 0u) { table_hash_out = 0ULL; committed_epoch_out = 0ULL; stage_fp_out = 0ULL; }
-    if (depth > 8u) return;
-    if (node.est_stats.populated && (node.est_stats.source_table_hash != 0ULL || node.est_stats.stage_fingerprint != 0ULL)) {
-        if (table_hash_out == 0ULL) { table_hash_out = node.est_stats.source_table_hash; committed_epoch_out = node.est_stats.source_committed_epoch; }
-        if (stage_fp_out == 0ULL) stage_fp_out = node.est_stats.stage_fingerprint;
-        if (table_hash_out != 0ULL && stage_fp_out != 0ULL) return;
-    }
-    for (size_t c = 0u; c < node.children.size(); ++c) {
-        if (node.children[c]) {
-            ResolveJoinStatsKey(*node.children[c], table_hash_out, committed_epoch_out, stage_fp_out, depth + 1u);
-            if (table_hash_out != 0ULL && stage_fp_out != 0ULL) return;
-        }
-    }
 }
 bool ApplyJoinAqeReplanToDecision(const PhysicalNodePlan &phys_plan, const AqeReplanOutcome &outcome, JoinAqeBreakerDecision &decision) {
     if (outcome.authorization_rejected || !outcome.decision.replan_required) return false;
@@ -401,13 +387,18 @@ JoinOperatorDescriptor JoinSinkProbeOperator::Describe(const ExecNode &node) {
 bool JoinSinkProbeOperator::ApplyAqeReplan(const AqeReplanOutcome &outcome) { return ApplyJoinAqeReplanToDecision(phys_plan_, outcome, decision_); }
 AqeBreakerObservation JoinSinkProbeOperator::ObserveRuntime(const DeviceTable &build_table, uint64_t live_headroom_bytes) const {
     const uint64_t actual_rows = EffectiveObservedRows(build_table), actual_bytes = EstimateTableApproxBytes(build_table);
-    uint64_t table_hash = 0ULL, committed_epoch = 0ULL, stage_fp = 0ULL;
-    ResolveJoinStatsKey(node_, table_hash, committed_epoch, stage_fp);
     AqeBreakerObservation obs; obs.base.breaker_id = phys_plan_.pipeline_stage_id;
     obs.base.actual_rows = actual_rows; obs.base.actual_bytes = actual_bytes;
     obs.base.live_vram_headroom_bytes = (live_headroom_bytes != plan::MemoryBoundedPolicy::kHeadroomUnknown) ? live_headroom_bytes : 0ULL;
     obs.live_free_vram_bytes = obs.base.live_vram_headroom_bytes; obs.actual_ndv = actual_rows; obs.is_measured_actual = true;
-    obs.table_hash = table_hash; obs.committed_epoch = committed_epoch; obs.stage_fingerprint = stage_fp;
+    // A build count describes this join. Borrowing a child identity would
+    // overwrite that child's output cardinality with a different measurement.
+    const auto &stats = node_.est_stats;
+    if (stats.populated && stats.source_table_hash && stats.stage_fingerprint) {
+        obs.table_hash = stats.source_table_hash;
+        obs.committed_epoch = stats.source_committed_epoch;
+        obs.stage_fingerprint = stats.stage_fingerprint;
+    }
     obs.current_join_strategy = phys_plan_.join_strategy; obs.current_swap_join_sides = phys_plan_.swap_join_sides;
     obs.current_use_sip_bloom = phys_plan_.use_sip_bloom;
     return obs;
@@ -428,10 +419,11 @@ JoinAqeBreakerDecision JoinSinkProbeOperator::SelectNextMode(const DeviceTable &
     PipelineBreaker br; br.breaker_id = phys_plan_.pipeline_stage_id; br.producer_stage_id = phys_plan_.pipeline_stage_id;
     br.kind = PipelineBreakerKind::HashJoinBuild; br.estimated_rows = actual_rows; br.estimated_bytes = actual_bytes; br.aqe_checkpoint_enabled = true;
     AqeReplanOutcome aqe_out;
+    const bool cacheable = obs.table_hash && obs.stage_fingerprint;
     if (aqe_driver_opt != nullptr) {
         (void)aqe_driver_opt->EvaluateBreakerReplan(br, policy, obs, aqe_out); (void)ApplyAqeReplan(aqe_out);
-        decision_.stats_feedback_recorded = (obs.table_hash != 0ULL || obs.stage_fingerprint != 0ULL);
-    } else if (stats_sink_opt != nullptr && (obs.table_hash != 0ULL || obs.stage_fingerprint != 0ULL)) {
+        decision_.stats_feedback_recorded = cacheable && aqe_driver_opt->HasStatsFeedbackSink();
+    } else if (stats_sink_opt && cacheable) {
         ObservedBreakerStats s; s.actual_rows = actual_rows; s.actual_ndv = actual_rows; s.actual_vram_bytes = actual_bytes; s.observation_count = 1ULL;
         stats_sink_opt->RecordObservedBreakerStats(BreakerStatsKey(obs.table_hash, obs.committed_epoch, obs.stage_fingerprint), s);
         decision_.stats_feedback_recorded = true;

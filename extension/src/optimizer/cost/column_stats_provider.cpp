@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // The floating-point metadata changes are licensed under LicenseRef-MITNAR-1.0.
 // O(1) Plan-Time Column Statistics Provider, Epoch-Invalidated Bounded LRU
 // RuntimeStatsCache, and O(N) bottom-up cardinality/NDV/VRAM propagation.
@@ -32,6 +33,8 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
@@ -1190,104 +1193,85 @@ double EstimateFilterExprSelectivity(const Expression &expr, const ExecNode &chi
     return 0.25;
 }
 
-void HashExpressionFingerprint(uint64_t &h, const Expression &expr, int depth) {
-    if (depth > 16) { FnvMixU64(h, 0xDEADu); return; }
+// A cache hit is eligible for BuildSideMeasured. Stop at an input whose
+// semantics we cannot identify cheaply, including opaque bound configuration.
+bool HashExpressionFingerprint(uint64_t &h, const Expression &expr, int depth) {
+    if (depth > 16 || expr.return_type.id() == LogicalTypeId::TIMESTAMP_TZ) return false;
     FnvMixU64(h, static_cast<uint64_t>(expr.GetExpressionClass()));
     FnvMixU64(h, static_cast<uint64_t>(expr.GetExpressionType()));
     FnvMixU64(h, static_cast<uint64_t>(expr.return_type.id()));
+    if (expr.return_type.id() == LogicalTypeId::DECIMAL || expr.return_type.IsNested())
+        FnvMixString(h, expr.return_type.ToString());
     switch (expr.GetExpressionClass()) {
     case ExpressionClass::BOUND_FUNCTION: {
-        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.function.stability != FunctionStability::CONSISTENT || fn.bind_info) return false;
         FnvMixString(h, CanonicalFuncName(fn));
-        for (size_t i = 0u; i < fn.children.size(); ++i) {
-            if (fn.children[i]) HashExpressionFingerprint(h, *fn.children[i], depth + 1);
-        }
         break;
     }
     case ExpressionClass::BOUND_AGGREGATE: {
-        const BoundAggregateExpression &ba = expr.Cast<BoundAggregateExpression>();
+        const auto &ba = expr.Cast<BoundAggregateExpression>();
+        if (ba.function.stability != FunctionStability::CONSISTENT || ba.bind_info) return false;
         FnvMixString(h, CanonicalFuncName(ba));
-        FnvMixU64(h, ba.IsDistinct() ? 1ULL : 0ULL);
-        for (size_t i = 0u; i < ba.children.size(); ++i) {
-            if (ba.children[i]) HashExpressionFingerprint(h, *ba.children[i], depth + 1);
+        FnvMixU64(h, ba.IsDistinct());
+        FnvMixU64(h, ba.children.size());
+        FnvMixU64(h, ba.filter ? 1ULL : 0ULL);
+        if (ba.order_bys) {
+            for (const auto &order : ba.order_bys->orders) {
+                FnvMixU64(h, static_cast<uint64_t>(order.type));
+                FnvMixU64(h, static_cast<uint64_t>(order.null_order));
+            }
         }
         break;
     }
     case ExpressionClass::BOUND_CONSTANT: {
         const Value &v = expr.Cast<BoundConstantExpression>().value;
-        FnvMixU64(h, v.IsNull() ? 1ULL : 0ULL);
-        FnvMixU64(h, static_cast<uint64_t>(v.type().id()));
+        FnvMixU64(h, v.IsNull());
         if (!v.IsNull()) {
+            if (v.type().IsNested()) return false;
             FnvMixString(h, v.ToString());
         }
-        break;
+        return true;
     }
     case ExpressionClass::BOUND_COLUMN_REF: {
-        const BoundColumnRefExpression &ref = expr.Cast<BoundColumnRefExpression>();
-        FnvMixU64(h, static_cast<uint64_t>(ref.binding.column_index));
-        FnvMixU64(h, static_cast<uint64_t>(ref.depth));
-        break;
+        const auto &ref = expr.Cast<BoundColumnRefExpression>();
+        FnvMixU64(h, ref.binding.table_index);
+        FnvMixU64(h, ref.binding.column_index);
+        FnvMixU64(h, ref.depth);
+        return true;
     }
+    case ExpressionClass::BOUND_REF:
+        FnvMixU64(h, expr.Cast<BoundReferenceExpression>().index);
+        return true;
     case ExpressionClass::BOUND_BETWEEN: {
-        const BoundBetweenExpression &b = expr.Cast<BoundBetweenExpression>();
-        FnvMixU64(h, b.lower_inclusive ? 1ULL : 0ULL);
-        FnvMixU64(h, b.upper_inclusive ? 1ULL : 0ULL);
-        if (b.input) HashExpressionFingerprint(h, *b.input, depth + 1);
-        if (b.lower) HashExpressionFingerprint(h, *b.lower, depth + 1);
-        if (b.upper) HashExpressionFingerprint(h, *b.upper, depth + 1);
-        break;
-    }
-    case ExpressionClass::BOUND_CASE: {
-        const BoundCaseExpression &c = expr.Cast<BoundCaseExpression>();
-        FnvMixU64(h, static_cast<uint64_t>(c.case_checks.size()));
-        for (size_t i = 0u; i < c.case_checks.size(); ++i) {
-            if (c.case_checks[i].when_expr) {
-                HashExpressionFingerprint(h, *c.case_checks[i].when_expr, depth + 1);
-            }
-            if (c.case_checks[i].then_expr) {
-                HashExpressionFingerprint(h, *c.case_checks[i].then_expr, depth + 1);
-            }
-        }
-        if (c.else_expr) {
-            HashExpressionFingerprint(h, *c.else_expr, depth + 1);
-        }
-        break;
-    }
-    case ExpressionClass::BOUND_COMPARISON: {
-        const BoundComparisonExpression &c = expr.Cast<BoundComparisonExpression>();
-        if (c.left) HashExpressionFingerprint(h, *c.left, depth + 1);
-        if (c.right) HashExpressionFingerprint(h, *c.right, depth + 1);
-        break;
-    }
-    case ExpressionClass::BOUND_CONJUNCTION: {
-        const BoundConjunctionExpression &c = expr.Cast<BoundConjunctionExpression>();
-        for (size_t i = 0u; i < c.children.size(); ++i) {
-            if (c.children[i]) HashExpressionFingerprint(h, *c.children[i], depth + 1);
-        }
-        break;
-    }
-    case ExpressionClass::BOUND_OPERATOR: {
-        const BoundOperatorExpression &o = expr.Cast<BoundOperatorExpression>();
-        for (size_t i = 0u; i < o.children.size(); ++i) {
-            if (o.children[i]) HashExpressionFingerprint(h, *o.children[i], depth + 1);
-        }
+        const auto &b = expr.Cast<BoundBetweenExpression>();
+        FnvMixU64(h, b.lower_inclusive);
+        FnvMixU64(h, b.upper_inclusive);
         break;
     }
     case ExpressionClass::BOUND_CAST:
-        if (expr.Cast<BoundCastExpression>().child) {
-            HashExpressionFingerprint(h, *expr.Cast<BoundCastExpression>().child, depth + 1);
-        }
+        FnvMixU64(h, expr.Cast<BoundCastExpression>().try_cast);
+        break;
+    case ExpressionClass::BOUND_CASE:
+    case ExpressionClass::BOUND_COMPARISON:
+    case ExpressionClass::BOUND_CONJUNCTION:
+    case ExpressionClass::BOUND_OPERATOR:
         break;
     default:
-        break;
+        return false;
     }
+    bool ok = true;
+    size_t n = 0;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (ok) ok = HashExpressionFingerprint(h, child, depth + 1);
+        ++n;
+    });
+    FnvMixU64(h, n);
+    return ok;
 }
 
-void HashTableFilterFingerprint(uint64_t &h, const TableFilter &tf, int depth) {
-    if (depth > 16) {
-        FnvMixU64(h, 0xF117u);
-        return;
-    }
+bool HashTableFilterFingerprint(uint64_t &h, const TableFilter &tf, int depth) {
+    if (depth > 16) return false;
     FnvMixU64(h, static_cast<uint64_t>(tf.filter_type));
     switch (tf.filter_type) {
     case TableFilterType::CONSTANT_COMPARISON: {
@@ -1316,7 +1300,7 @@ void HashTableFilterFingerprint(uint64_t &h, const TableFilter &tf, int depth) {
         const ConjunctionAndFilter &af = tf.Cast<ConjunctionAndFilter>();
         FnvMixU64(h, static_cast<uint64_t>(af.child_filters.size()));
         for (size_t i = 0u; i < af.child_filters.size(); ++i) {
-            if (af.child_filters[i]) HashTableFilterFingerprint(h, *af.child_filters[i], depth + 1);
+            if (!af.child_filters[i] || !HashTableFilterFingerprint(h, *af.child_filters[i], depth + 1)) return false;
         }
         break;
     }
@@ -1324,21 +1308,28 @@ void HashTableFilterFingerprint(uint64_t &h, const TableFilter &tf, int depth) {
         const ConjunctionOrFilter &of = tf.Cast<ConjunctionOrFilter>();
         FnvMixU64(h, static_cast<uint64_t>(of.child_filters.size()));
         for (size_t i = 0u; i < of.child_filters.size(); ++i) {
-            if (of.child_filters[i]) HashTableFilterFingerprint(h, *of.child_filters[i], depth + 1);
+            if (!of.child_filters[i] || !HashTableFilterFingerprint(h, *of.child_filters[i], depth + 1)) return false;
         }
         break;
     }
     case TableFilterType::OPTIONAL_FILTER: {
         const OptionalFilter &opt = tf.Cast<OptionalFilter>();
-        if (opt.child_filter) HashTableFilterFingerprint(h, *opt.child_filter, depth + 1);
-        break;
+        return opt.child_filter && HashTableFilterFingerprint(h, *opt.child_filter, depth + 1);
     }
+    case TableFilterType::IS_NULL:
+    case TableFilterType::IS_NOT_NULL:
+        break;
     default:
-        break;
+        return false;
     }
+    return true;
 }
 
 uint64_t ComputeNodeStageFingerprint(const ExecNode &node, uint64_t table_hash) {
+    // Zero propagates through parents. Chunk payloads have no cheap content
+    // identity and a correlated/CTE scan depends on state outside this subtree.
+    if (node.kind == ExecNodeKind::CHUNK_GET || node.kind == ExecNodeKind::CTE_REF ||
+        node.kind == ExecNodeKind::DELIM_GET || node.kind == ExecNodeKind::DELIM_JOIN) return 0ULL;
     uint64_t h = kFnvOffsetBasis;
     FnvMixU64(h, static_cast<uint64_t>(node.kind));
     FnvMixU64(h, static_cast<uint64_t>(node.original_type));
@@ -1373,7 +1364,7 @@ uint64_t ComputeNodeStageFingerprint(const ExecNode &node, uint64_t table_hash) 
             for (map<idx_t, unique_ptr<TableFilter>>::const_iterator it = tfs->filters.begin();
                  it != tfs->filters.end(); ++it) {
                 FnvMixU64(h, static_cast<uint64_t>(it->first));
-                if (it->second) HashTableFilterFingerprint(h, *it->second, 0);
+                if (!it->second || !HashTableFilterFingerprint(h, *it->second, 0)) return 0ULL;
             }
         } else {
             FnvMixU64(h, 0ULL);
@@ -1387,19 +1378,36 @@ uint64_t ComputeNodeStageFingerprint(const ExecNode &node, uint64_t table_hash) 
     for (size_t i = 0u; i < node.output_types.size(); ++i) {
         FnvMixU64(h, static_cast<uint64_t>(node.output_types[i].id()));
     }
-    for (size_t c = 0u; c < node.children.size(); ++c) {
-        if (node.children[c]) FnvMixU64(h, node.children[c]->est_stats.stage_fingerprint);
+    FnvMixU64(h, node.children.size());
+    for (const auto &child : node.children) {
+        if (!child || !child->est_stats.stage_fingerprint) return 0ULL;
+        FnvMixU64(h, child->est_stats.stage_fingerprint);
     }
-    for (size_t g = 0u; g < node.groups.size(); ++g) {
-        if (node.groups[g]) HashExpressionFingerprint(h, *node.groups[g], 0);
+    auto hash_exprs = [&](const vector<unique_ptr<Expression>> &items) {
+        FnvMixU64(h, items.size());
+        for (const auto &e : items) if (!e || !HashExpressionFingerprint(h, *e, 0)) return false;
+        return true;
+    };
+    if (!hash_exprs(node.groups) || !hash_exprs(node.expressions)) return 0ULL;
+    FnvMixU64(h, node.expression_rows.size());
+    for (const auto &row : node.expression_rows) if (!hash_exprs(row)) return 0ULL;
+    FnvMixU64(h, node.orders.size());
+    for (const auto &order : node.orders) {
+        FnvMixU64(h, static_cast<uint64_t>(order.type));
+        FnvMixU64(h, static_cast<uint64_t>(order.null_order));
+        if (!order.expression || !HashExpressionFingerprint(h, *order.expression, 0)) return 0ULL;
     }
-    for (size_t e = 0u; e < node.expressions.size(); ++e) {
-        if (node.expressions[e]) HashExpressionFingerprint(h, *node.expressions[e], 0);
+    FnvMixU64(h, node.join_conditions.size());
+    for (const auto &cond : node.join_conditions) {
+        FnvMixU64(h, static_cast<uint64_t>(cond.comparison));
+        if (!cond.left || !cond.right || !HashExpressionFingerprint(h, *cond.left, 0) ||
+            !HashExpressionFingerprint(h, *cond.right, 0)) return 0ULL;
     }
-    for (size_t j = 0u; j < node.join_conditions.size(); ++j) {
-        FnvMixU64(h, static_cast<uint64_t>(node.join_conditions[j].comparison));
-        if (node.join_conditions[j].left) HashExpressionFingerprint(h, *node.join_conditions[j].left, 0);
-        if (node.join_conditions[j].right) HashExpressionFingerprint(h, *node.join_conditions[j].right, 0);
+    FnvMixU64(h, node.join_predicate ? 1ULL : 0ULL);
+    if (node.join_predicate && !HashExpressionFingerprint(h, *node.join_predicate, 0)) return 0ULL;
+    for (const auto *map : {&node.left_projection_map, &node.right_projection_map}) {
+        FnvMixU64(h, map->size());
+        for (idx_t col : *map) FnvMixU64(h, col);
     }
     if (node.kind == ExecNodeKind::COMPARISON_JOIN || node.kind == ExecNodeKind::ANY_JOIN ||
         node.kind == ExecNodeKind::DELIM_JOIN || node.kind == ExecNodeKind::ASOF_JOIN) {
@@ -1410,7 +1418,16 @@ uint64_t ComputeNodeStageFingerprint(const ExecNode &node, uint64_t table_hash) 
         FnvMixU64(h, node.has_offset ? static_cast<uint64_t>(node.offset_val) : 0ULL);
     }
     if (node.kind == ExecNodeKind::SET_OP) FnvMixU64(h, node.setop_all ? 1ULL : 0ULL);
-    if (node.has_grouping_sets) FnvMixU64(h, static_cast<uint64_t>(node.grouping_sets.size()));
+    FnvMixU64(h, node.grouping_sets.size());
+    for (const auto &keys : node.grouping_sets) {
+        FnvMixU64(h, keys.size());
+        for (idx_t key : keys) FnvMixU64(h, key);
+    }
+    FnvMixU64(h, node.grouping_functions.size());
+    for (const auto &keys : node.grouping_functions) {
+        FnvMixU64(h, keys.size());
+        for (idx_t key : keys) FnvMixU64(h, key);
+    }
     return (h == 0ULL) ? 1ULL : h;
 }
 
@@ -1550,7 +1567,7 @@ void PropagateStatsPostOrder(ClientContext *ctx,
 
     if (node.kind == ExecNodeKind::SEQ_SCAN || node.kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
         provider.ResolveScanIdentity(ctx, node, table_hash, committed_epoch);
-        if (table_hash == 0ULL && pre_table_hash != 0ULL) {
+        if (table_hash == 0ULL && pre_table_hash != 0ULL && !ActiveScanBindData(node)) {
             table_hash = pre_table_hash;
             committed_epoch = pre_epoch;
         }
@@ -1634,14 +1651,14 @@ void PropagateStatsPostOrder(ClientContext *ctx,
         if (has_exact_rows) {
             st.row_count_trust = DataFeatureTrust::StorageMetadataExact;
             st.exact_row_upper_bound = base_rows;
-        } else if (pre_populated && pre_row_trust != DataFeatureTrust::UnverifiedEstimate) {
+        } else if (!ActiveScanBindData(node) && pre_populated && pre_row_trust != DataFeatureTrust::UnverifiedEstimate) {
             st.row_count_trust = pre_row_trust;
             st.exact_row_upper_bound = (pre_exact_row_ub > 0ULL) ? pre_exact_row_ub : base_rows;
         }
         st.col_stats.resize(node.output_types.size());
         for (size_t i = 0u; i < node.output_types.size(); ++i) {
             if (!provider.QueryScanColumnStats(ctx, node, i, st.col_stats[i]) &&
-                pre_populated && i < node.est_stats.col_stats.size() &&
+                !ActiveScanBindData(node) && pre_populated && i < node.est_stats.col_stats.size() &&
                 node.est_stats.col_stats[i].has_stats) {
                 st.col_stats[i] = node.est_stats.col_stats[i];
             }
@@ -2152,7 +2169,7 @@ void RuntimeStatsCache::EvictExcessLocked() {
 
 void RuntimeStatsCache::RecordObservedBreakerStats(const BreakerStatsKey &key,
                                                    const ObservedBreakerStats &stats) {
-    if (key.table_hash == 0ULL) return;
+    if (!key.table_hash || !key.stage_fingerprint) return;
     std::lock_guard<std::mutex> lk(mu_);
     if (max_entries_ == 0u) return;
     EntryMap::iterator it = map_.find(key);
@@ -2175,7 +2192,7 @@ void RuntimeStatsCache::RecordObservedBreakerStats(const BreakerStatsKey &key,
 }
 
 bool RuntimeStatsCache::Lookup(const BreakerStatsKey &key, ObservedBreakerStats &out) const {
-    if (key.table_hash == 0ULL) return false;
+    if (!key.table_hash || !key.stage_fingerprint) return false;
     std::lock_guard<std::mutex> lk(mu_);
     EntryMap::iterator it = map_.find(key);
     if (it == map_.end()) return false;

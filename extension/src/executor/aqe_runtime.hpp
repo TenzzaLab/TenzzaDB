@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // Per-query Adaptive Query Execution (AQE) runtime driver & optional `IAqeAdaptable` facet:
 //   - Strictly measured runtime observations (live `MemoryArbitrator` headroom, measured
 //     row/byte/group counts, measured bloom pass ratio, SMEM/hash/VRAM overflow signals)
@@ -171,6 +172,8 @@ public:
     explicit AqeRuntimeDriver(IRuntimeStatsSink *stats_feedback_sink = nullptr,
                               GpuProfileCollector *profile_opt = nullptr,
                               ExecutionTier execution_tier = ExecutionTier::Tier2Spec);
+
+    bool HasStatsFeedbackSink() const { return stats_feedback_sink_ != nullptr; }
 
     // Fail-closed policy & execution-tier authorization predicates.
     static bool IsJoinStrategyAuthorized(const AqeFallbackPolicy &policy, JoinStrategy target);

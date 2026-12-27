@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Observation identity changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet Push-Based GPU Aggregate Sink (`GpuAggSink` / `GpuAggSinkOperator`) with Single
 // `switch (agg_dispatch)`, `IAqeAdaptable`, zero `Try*` waterfalls, and zero static estimates (ZT-05).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO mutable statics;
@@ -376,7 +377,7 @@ void RecordMeasuredAggBreakerStats(const ExecNode &agg_node, const PhysicalNodeP
                                    AqeRuntimeDriver *aqe_driver_opt, uint64_t actual_groups,
                                    uint64_t approx_bytes) {
     if (!agg_node.est_stats.populated) return;
-    if (agg_node.est_stats.source_table_hash == 0ULL && agg_node.est_stats.stage_fingerprint == 0ULL) return;
+    if (!agg_node.est_stats.source_table_hash || !agg_node.est_stats.stage_fingerprint) return;
     if (!aqe_driver_opt) {
         IRuntimeStatsSink *default_sink = GetDefaultRuntimeStatsSink();
         if (!default_sink) return;
