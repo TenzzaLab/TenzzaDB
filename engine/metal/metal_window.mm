@@ -1,3 +1,4 @@
+// Dynamic window dispatch changes are licensed under LicenseRef-MITNAR-1.0.
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_window_avg.hpp"
@@ -195,6 +196,8 @@ int evaluate(const Table *table, const Spec *spec, const Ext *ext, Column *out, 
     }
     const bool needsExt =
         earlyIgnoreNulls || earlyDiscreteAvg || nonFlatOrIndexedKeyOrVal ||
+        // Row-ID variants read a per-row offset, not the constant shader shift.
+        earlyFunc == TENZZA_WIN_LAG_ROW_ID || earlyFunc == TENZZA_WIN_LEAD_ROW_ID ||
         ((earlyFunc == TENZZA_WIN_MIN || earlyFunc == TENZZA_WIN_MAX) &&
          (earlyValDt == TENZZA_DTYPE_F32 || earlyValDt == TENZZA_DTYPE_F64)) ||
         earlyFunc == TENZZA_WIN_MIN_ROW_ID || earlyFunc == TENZZA_WIN_MAX_ROW_ID ||

@@ -1,3 +1,4 @@
+// Indirect window changes are licensed under LicenseRef-MITNAR-1.0.
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_window_avg.hpp"
@@ -781,18 +782,18 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
             continue;
         }
 
-        // Non-null index inside partition for IGNORE NULLS on LAG/LEAD.
-        std::vector<uint32_t> nnPositions;
-        std::vector<int32_t> posToNnIdx;
-        if (ignoreNulls && (func == TENZZA_WIN_LAG || func == TENZZA_WIN_LEAD ||
-                            func == TENZZA_WIN_LAG_ROW_ID || func == TENZZA_WIN_LEAD_ROW_ID)) {
-            posToNnIdx.assign(partSize, -1);
+        // For indirect windows val holds the offset or ordinal. The separate
+        // mask describes payload validity in input order, even without FILTER.
+        const uint64_t *payloadBits = ignoreNulls && ext ? ext->d_filter_valid_bits_or_null : nullptr;
+        const bool offsetRows = func == TENZZA_WIN_LAG_ROW_ID || func == TENZZA_WIN_LEAD_ROW_ID;
+        std::vector<uint32_t> nnPositions, nnBefore;
+        if (offsetRows && payloadBits) {
+            nnBefore.reserve(size_t(partSize) + 1u);
             for (uint32_t p = begin; p < stop; ++p) {
-                if (!val.isNull(idPtr[p])) {
-                    posToNnIdx[p - begin] = int32_t(nnPositions.size());
-                    nnPositions.push_back(p);
-                }
+                nnBefore.push_back(uint32_t(nnPositions.size()));
+                if (wBit(payloadBits, idPtr[p])) nnPositions.push_back(p);
             }
+            nnBefore.push_back(uint32_t(nnPositions.size()));
         }
 
         // O(P) partition precomputations & monotonic accumulators when excludeKind == 0.
@@ -1001,19 +1002,33 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
             } else if (func == TENZZA_WIN_LAG || func == TENZZA_WIN_LEAD ||
                        func == TENZZA_WIN_LAG_ROW_ID || func == TENZZA_WIN_LEAD_ROW_ID) {
                 const bool isLead = (func == TENZZA_WIN_LEAD || func == TENZZA_WIN_LEAD_ROW_ID);
-                const bool isRowId = (func == TENZZA_WIN_LAG_ROW_ID || func == TENZZA_WIN_LEAD_ROW_ID);
-                int64_t shift = spec->lag_lead_offset;
-                bool shiftNull = false;
-                if (isRowId && val.valid) {
-                    if (val.isNull(row)) shiftNull = true;
-                    else shift = int64_t(val.readU64Raw(row));
-                }
-                if (shiftNull) {
-                    if (isRowId) { present = true; outLo = uint64_t(int64_t(-1)); }
+                if (offsetRows && val.isNull(row)) {
+                    // Only -1 selects the default. -2 preserves a NULL offset.
+                    present = true;
+                    outLo = uint64_t(int64_t(-2));
                 } else {
-                    int64_t signedStep = isLead ? shift : -shift;
+                    const int64_t shift = offsetRows ? int64_t(val.readU64Raw(row)) : spec->lag_lead_offset;
                     int64_t targetPos = -1;
-                    if (ignoreNulls && !isRowId) {
+                    if (offsetRows) {
+                        const int64_t local = pos - begin;
+                        int64_t target = 0;
+                        const bool ok = isLead
+                            ? tenzza::common::semantics::CheckedAddI64(local, shift, target)
+                            : tenzza::common::semantics::CheckedSubI64(local, shift, target);
+                        if (!ok) return TENZZA_WIN_ERR_OFFSET_OVERFLOW;
+                        if (!payloadBits || shift == 0) {
+                            if (target >= 0 && target < int64_t(partSize)) targetPos = int64_t(begin) + target;
+                        } else {
+                            const bool forward = (shift > 0) == isLead;
+                            const uint64_t steps = shift > 0 ? uint64_t(shift) : 0ull - uint64_t(shift);
+                            const uint64_t cursor = nnBefore[size_t(local) + uint32_t(forward)];
+                            if (forward && steps <= nnPositions.size() - cursor)
+                                targetPos = nnPositions[cursor + steps - 1u];
+                            if (!forward && steps <= cursor)
+                                targetPos = nnPositions[cursor - steps];
+                        }
+                    } else if (ignoreNulls) {
+                        const int64_t signedStep = isLead ? shift : -shift;
                         if (signedStep == 0) {
                             targetPos = int64_t(pos);
                         } else if (signedStep > 0) {
@@ -1028,11 +1043,11 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                             }
                         }
                     } else {
-                        int64_t tp = int64_t(pos) + signedStep;
+                        int64_t tp = int64_t(pos) + (isLead ? shift : -shift);
                         if (tp >= int64_t(begin) && tp < int64_t(stop)) targetPos = tp;
                     }
                     if (targetPos < 0) {
-                        if (isRowId) {
+                        if (offsetRows) {
                             present = true;
                             outLo = uint64_t(int64_t(-1));
                         } else if (spec->has_default_value && !outIsVarchar) {
@@ -1041,7 +1056,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                         }
                     } else {
                         uint32_t src = idPtr[uint32_t(targetPos)];
-                        if (isRowId) {
+                        if (offsetRows) {
                             present = true;
                             outLo = uint64_t(int64_t(int32_t(src)));
                         } else if (!val.isNull(src)) {
@@ -1129,6 +1144,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                         int64_t seen = 0;
                         for (uint32_t k = lower; k < limit; ++k) {
                             if (isExcluded(k, excludeKind, pos, peer, peerEnd)) continue;
+                            if (!wBit(payloadBits, idPtr[k])) continue;
                             if (++seen == nth) {
                                 outLo = uint64_t(int64_t(int32_t(idPtr[k])));
                                 break;
