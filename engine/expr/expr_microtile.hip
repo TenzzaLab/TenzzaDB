@@ -10,7 +10,7 @@
 #include "expr/expr_compressed_reader.hpp"
 #include "expr/expr_wide_cast.hpp"
 #include "expr/expr_row_errors.hpp"
-#include "ops/agg/exact_avg.hpp"
+#include "common/semantics/exact_avg.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"

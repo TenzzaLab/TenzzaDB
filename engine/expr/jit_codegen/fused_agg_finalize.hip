@@ -9,7 +9,7 @@
 #include "fused_agg_finalize.hpp"
 
 #include "expr/expr_compressed_reader.hpp"
-#include "ops/agg/exact_avg.hpp"
+#include "common/semantics/exact_avg.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/prim_compat.hpp"
 #include "storage/column_store_internal.hpp"
