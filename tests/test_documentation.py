@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+# Original code: Apache-2.0. License test changes: MITNAR-1.0, TenzzaLab 2026.
 """Documentation, ABI header coverage, packaging metadata, and CLI help contract tests."""
 
 from __future__ import annotations
@@ -276,8 +277,21 @@ def test_release_security_and_ci_metadata_are_consistent():
     assert "scripts/ci/check_code_hygiene.py" in workflow
 
 
+def test_project_license_and_metadata():
+    license_text = (PROJECT_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "SPDX-License-Identifier: LicenseRef-MITNAR-1.0" in license_text
+    for section in ("No AI training", "No AI replication", "Permitted AI assistance"):
+        assert section in license_text
+    for path in ("README.md", "README.zh-CN.md", "NOTICE", "CONTRIBUTING.md", "docs/README.md"):
+        assert "MITNAR-1.0" in (PROJECT_ROOT / path).read_text(encoding="utf-8")
+    metadata = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'license = {file = "LICENSE"}' in metadata
+    assert "OSI Approved" not in metadata
+    assert "license-url:" in (PROJECT_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+
+
 def test_apache_license_is_canonical_system_copy():
-    project_license = (PROJECT_ROOT / "LICENSE").read_bytes()
+    project_license = (PROJECT_ROOT / "LICENSE-Apache-2.0").read_bytes()
     system_license = Path("/usr/share/common-licenses/Apache-2.0")
     if system_license.is_file():
         assert project_license == system_license.read_bytes()

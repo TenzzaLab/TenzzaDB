@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for contributing to **TenzzaDB**. By submitting a contribution, you agree that it is licensed under the [Apache License 2.0](LICENSE).
+Thanks for contributing to **TenzzaDB**. By submitting a contribution, you agree to license your original contribution under [MITNAR-1.0](LICENSE). For new files, use `SPDX-License-Identifier: LicenseRef-MITNAR-1.0`. Preserve existing notices and mark modifications to separately licensed files as described in [NOTICE](NOTICE).
 
 ---
 

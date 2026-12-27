@@ -9,7 +9,7 @@
 **Speed up DuckDB SQL 10x+ with 1 line of Python — no rewrite, no migration.**<br/>
 Millisecond Parquet & local analytics for analysts and AI agents using your idle **NVIDIA**, **AMD**, or *(upcoming)* **Apple** GPU — pure native C++, exact DuckDB results.
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-0ea5e9.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNAR--1.0-0ea5e9.svg)](LICENSE)
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
 [![GPUs](https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD%20%7C%20Apple%20Silicon-10b981.svg)](docs/architecture.md)
@@ -267,7 +267,7 @@ make verify-packaging   # portable $ORIGIN RPATH, zero-heavy-dependency, and C A
   author  = {{TenzzaLab}},
   year    = {2026},
   url     = {https://github.com/TenzzaLab/TenzzaDB},
-  license = {Apache-2.0}
+  license = {MITNAR-1.0}
 }
 ```
 
@@ -275,4 +275,4 @@ make verify-packaging   # portable $ORIGIN RPATH, zero-heavy-dependency, and C A
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). Copyright TenzzaLab.
+Original material is available under [MITNAR-1.0](LICENSE). AI-assisted development is allowed. Training models on the work and AI replication require separate permission. See [NOTICE](NOTICE) for prior grants and exceptions. Copyright TenzzaLab.

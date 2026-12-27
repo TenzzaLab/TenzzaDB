@@ -9,7 +9,7 @@
 **一行 Python 让 DuckDB SQL 提速 10x+ ——零改写、零迁移。**<br/>
 顺手用起你闲置的 **NVIDIA**、**AMD** 或*（即将支持的）***Apple** GPU，为分析师与本地 AI Agent 提供毫秒级 Parquet 与本地数据分析——纯原生 C++、与 DuckDB 结果完全一致。
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-0ea5e9.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNAR--1.0-0ea5e9.svg)](LICENSE)
 [![CI](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TenzzaDB/actions/workflows/ci.yml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-facc15.svg)](pyproject.toml)
 [![GPUs](https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD%20%7C%20Apple%20Silicon-10b981.svg)](docs/architecture.md)
@@ -269,7 +269,7 @@ make verify-packaging   # 可移植 $ORIGIN RPATH、零重型依赖隔离与 C A
   author  = {{TenzzaLab}},
   year    = {2026},
   url     = {https://github.com/TenzzaLab/TenzzaDB},
-  license = {Apache-2.0}
+  license = {MITNAR-1.0}
 }
 ```
 
@@ -277,4 +277,4 @@ make verify-packaging   # 可移植 $ORIGIN RPATH、零重型依赖隔离与 C A
 
 ## 许可证
 
-采用 [Apache License 2.0](LICENSE) 开源许可。Copyright TenzzaLab.
+原创部分采用 [MITNAR-1.0](LICENSE) 源码可用许可。允许 AI 辅助开发，未经授权禁止用本项目训练模型或借助 AI 复刻项目。已有授权及例外见 [NOTICE](NOTICE)。Copyright TenzzaLab.

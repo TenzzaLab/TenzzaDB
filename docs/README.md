@@ -39,6 +39,6 @@ SQL is the only public query interface. Benchmark query IDs only select bundled 
 - [Security Policy](../SECURITY.md)
 - [Code of Conduct](../CODE_OF_CONDUCT.md)
 - [Citation](../CITATION.cff)
-- [Apache License 2.0](../LICENSE)
+- [MITNAR-1.0](../LICENSE)
 
 English documentation is authoritative. [README.zh-CN.md](../README.zh-CN.md) provides a Chinese overview without duplicating volatile per-query tables.

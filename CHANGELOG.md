@@ -4,6 +4,8 @@ All notable project changes will be documented here. The current package version
 
 ## Unreleased
 
+- Adopted MITNAR-1.0 for original material. See NOTICE for earlier Apache-2.0 grants.
+
 - Introduced the DuckDB-first public `tenzza` Python package (`tenzza.enable()`, `tenzza.disable()`,
   `tenzza.load()`, `tenzza.connect()`, `tenzza.status()`, `tenzza.storage_stats()`, `tenzza.pin()`,
   `tenzza.unpin()`) and `tenzza sql` CLI accepting `auto`, `gpu`, `hybrid`, and `duckdb` modes
