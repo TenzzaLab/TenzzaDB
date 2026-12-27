@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet GPU Join Sink & Probe Operator (`JoinSinkProbeOperator`, `GpuHashBuildSink`,
 // `DelimDistinctSink`, `GpuJoinProbeOp`) with Single `switch (join_dispatch)` and `IAqeAdaptable`.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO TLS;
@@ -111,8 +112,8 @@ DeviceTable FinishPostFilterNonInnerJoinOnGpu(ExecRuntimeState &state, const Exe
     const std::vector<DeviceColumn> &extra_probe_keys, const std::vector<DeviceColumn> &extra_build_keys, const std::vector<TenzzaJoinKeySpec> &key_specs,
     const LateProbePayloadOverride *late_override, JoinLateMatContext *late_mat_opt, const DeviceBuffer &d_cand_probe_ids, const DeviceBuffer &d_cand_build_ids, uint64_t cand_n);
 bool ExecuteSipHashJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt, DeviceTable &out_table);
-bool IsRowIdPointLookupCandidate(ExecRuntimeState &state, const ExecNode &node);
-bool ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt, DeviceTable &out_table);
+DeviceTable ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
+                                       const RowIdLookupPlan &lookup, const JoinExecOptions &opts);
 bool FlattenCorrelatedSemiAntiDelimJoinWithOpts(ExecRuntimeState &state, const ExecNode &node, const JoinExecOptions *opts_opt, DeviceTable &out_table);
 bool ExecuteJoinAlgebraicRewriteWithDepth(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &lhs_table, const DeviceTable &rhs_table,
     const LateProbePayloadOverride *late_override, int rewrite_depth, JoinLateMatContext *late_mat_opt, DeviceTable &out_table);

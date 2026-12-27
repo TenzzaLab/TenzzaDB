@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet GPU Join Sink & Probe Operator (`JoinSinkProbeOperator`, `GpuHashBuildSink`,
 // `DelimDistinctSink`, `GpuJoinProbeOp`) with Single `switch (join_dispatch)` and `IAqeAdaptable`.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO TLS;
@@ -252,18 +253,6 @@ JoinStrategy VariantHintToJoinStrategy(int32_t vh, JoinStrategy fallback) {
     case TENZZA_JOIN_VARIANT_J6_SKEW_COOP: return JoinStrategy::HashJoinMaterialized;
     default: return fallback;
     }
-}
-JoinDispatchKind ResolveJoinDispatch(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan &phys_plan) {
-    if (node.kind == ExecNodeKind::ASOF_JOIN) return JoinDispatchKind::AsofJoin;
-    if (node.kind == ExecNodeKind::DELIM_JOIN) return JoinDispatchKind::DelimJoin;
-    const JoinDispatchKind stamped = phys_plan.join_dispatch;
-    if ((stamped == JoinDispatchKind::StandardHashJoin || stamped == JoinDispatchKind::SipHash ||
-         stamped == JoinDispatchKind::PartitionedHash || stamped == JoinDispatchKind::ZeroMatStar ||
-         stamped == JoinDispatchKind::ResidualRewrite || stamped == JoinDispatchKind::SemiAntiExtremal) &&
-        IsRowIdPointLookupCandidate(state, node)) {
-        return JoinDispatchKind::RowIdPointLookup;
-    }
-    return stamped;
 }
 } // namespace
 
@@ -989,19 +978,15 @@ DeviceTable JoinSinkProbeOperator::Execute(const JoinExecOptions *opts_opt) {
     ScopedJoinActivePlanGuard plan_guard(state_, &phys_plan_);
     const JoinExecOptions base_opts = (opts_opt != nullptr) ? *opts_opt : JoinExecOptions();
     DeviceTable sq_out;
-    switch (ResolveJoinDispatch(state_, node_, phys_plan_)) {
+    switch (phys_plan_.join_dispatch) {
     case JoinDispatchKind::AsofJoin:
         if (node_.kind != ExecNodeKind::ASOF_JOIN) throw InternalException("[OWNER:OPTIMIZER_ROUTE] AsofJoin dispatch requires ASOF_JOIN node");
         { ScopedJoinActivePlanGuard rp(state_, nullptr); return ExecuteAsofJoinNode(state_, node_); }
     case JoinDispatchKind::DelimJoin:
         if (node_.kind != ExecNodeKind::DELIM_JOIN) throw InternalException("[OWNER:OPTIMIZER_ROUTE] DelimJoin dispatch requires DELIM_JOIN node");
         return ExecuteDelimJoin(&base_opts);
-    case JoinDispatchKind::RowIdPointLookup: {
-        DeviceTable rid_out;
-        if (ExecuteRowIdPointLookupJoin(state_, node_, &base_opts, rid_out)) return rid_out;
-        if (phys_plan_.join_dispatch == JoinDispatchKind::RowIdPointLookup) throw InternalException("[OWNER:PLANNER_LOWER] RowIdPointLookup static preconditions failed");
-        return ExecuteMaterializedJoin(base_opts, true);
-    }
+    case JoinDispatchKind::RowIdPointLookup:
+        return ExecuteRowIdPointLookupJoin(state_, node_, phys_plan_.row_id_lookup, base_opts);
     case JoinDispatchKind::SipHash:
         if (node_.has_scalar_subquery_rhs && ExecuteScalarSubqueryJoinRhs(state_, node_, sq_out)) return sq_out;
         if (!IsJoinTier1Base(state_, &phys_plan_) && state_.forced_variant.empty() && CanExecuteSipHashJoin(state_, node_)) {

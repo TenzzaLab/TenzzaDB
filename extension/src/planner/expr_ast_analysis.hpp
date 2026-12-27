@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // Unified Pure-AST Expression Analysis, Projection Inlining, ZoneMap Pruning,
 // Inline E3/E5 Validation, LocalDict/DictLift Analysis, Star-Join Shape, and
 // DAG Superset Synthesis (Slice S-5B1f). Strict -std=c++11; ZERO executor/ or optimizer/ includes.
@@ -57,6 +58,8 @@ bool IsLosslessIntWidening(const LogicalType &src, const LogicalType &dst, bool 
 bool TryNarrowConstValue(const Value &in_val, const LogicalType &dst_type, Value &out_val);
 void FlattenConjunctionAnd(const Expression &expr, std::vector<const Expression *> &out);
 bool ExprContainsErrorFunc(const Expression &expr);
+bool JoinKeysAreReplayable(const ExecNode &join);
+bool LowerRowIdLookup(const ExecNode &join, RowIdLookupPlan &out);
 bool NodeSubtreeContainsErrorFunc(const ExecNode &node);
 void CheckNonBinaryCollationOrThrowAst(const Expression &expr);
 void CheckNonBinaryCollationTypeOrThrowAst(const LogicalType &lt);

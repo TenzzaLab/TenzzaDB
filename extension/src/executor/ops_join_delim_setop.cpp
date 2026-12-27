@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // RowId point-lookup join, correlated SEMI/ANTI delim flattening, and legacy
 // MaterializedCte/CteRef forwarders used by fragment_executor.cpp.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO Try* defs (SC-19a); ZERO SC-07/SC-08 hits.
@@ -57,14 +58,6 @@ struct RowIdProbeCandidate {
                             scan_node(nullptr), dt(nullptr), total_rows(0ULL) {}
 };
 
-bool MatchesAnyRidExpr(const Expression &e, const std::vector<ColumnBinding> &binds, const std::vector<idx_t> &slots) {
-    if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF)
-        return std::find(binds.begin(), binds.end(), e.Cast<BoundColumnRefExpression>().binding) != binds.end();
-    if (e.GetExpressionClass() == ExpressionClass::BOUND_REF)
-        return std::find(slots.begin(), slots.end(), e.Cast<BoundReferenceExpression>().index) != slots.end();
-    return false;
-}
-
 bool ReadDuckTableRowsByRowIds(ClientContext &ctx, DuckTableEntry &dt, const std::vector<uint32_t> &col_indices,
                                const std::vector<StorageIndex> &storage_indices, const vector<LogicalType> &out_types,
                                const std::vector<uint64_t> &unique_rids, ColumnDataCollection &out_coll) {
@@ -98,18 +91,10 @@ bool ReadDuckTableRowsByRowIds(ClientContext &ctx, DuckTableEntry &dt, const std
     return true;
 }
 
-bool MatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &jn, size_t pside, RowIdProbeCandidate &cand) {
-    if (pside >= jn.children.size() || !jn.children[pside]) return false;
-    const ExecNode *pr = jn.children[pside].get(), *pn = nullptr, *sn = pr;
-    if (pr->kind == ExecNodeKind::PROJECTION) {
-        if (pr->children.size() != 1u || !pr->children[0] || pr->expressions.size() != pr->output_bindings.size() ||
-            pr->expressions.size() != pr->output_types.size()) return false;
-        for (size_t i = 0u; i < pr->expressions.size(); ++i)
-            if (!pr->expressions[i] || pr->expressions[i]->IsVolatile() || ExprContainsErrorFunction(*pr->expressions[i])) return false;
-        pn = pr; sn = pr->children[0].get();
-    }
-    if (!sn || sn->kind != ExecNodeKind::SEQ_SCAN || !sn->table_function.projection_pushdown ||
-        (sn->table_filters && !sn->table_filters->filters.empty()) || !sn->expressions.empty() || sn->column_ids.empty()) return false;
+// The planner resolved the binding and proved that pruning cannot replay
+// volatile expressions. Only the storage snapshot can change between runs.
+bool BindRowIdStorage(ExecRuntimeState &state, RowIdProbeCandidate &cand) {
+    const auto *sn = cand.scan_node;
     std::shared_ptr<TzdbTableHandle> tz = ResolveTzdbForScanNode(state, *sn);
     DuckTableEntry *dt = nullptr; uint64_t tot = 0ULL;
     if (tz) tot = tz->total_rows();
@@ -123,7 +108,7 @@ bool MatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &jn, size_t psi
     const bool up = !sn->projection_ids.empty();
     const size_t sc = up ? sn->projection_ids.size() : sn->column_ids.size();
     if ((!tz && !dt) || !sc || sn->output_bindings.size() != sc || sn->output_types.size() != sc) return false;
-    std::vector<uint32_t> cidx; std::vector<StorageIndex> sidx; std::vector<ColumnBinding> rb; std::vector<idx_t> rs;
+    std::vector<uint32_t> cidx; std::vector<StorageIndex> sidx;
     for (size_t i = 0u; i < sc; ++i) {
         const idx_t ri = up ? sn->projection_ids[i] : static_cast<idx_t>(i);
         if (ri >= sn->column_ids.size()) return false;
@@ -132,7 +117,6 @@ bool MatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &jn, size_t psi
         if (ci.IsRowIdColumn()) {
             if (sn->output_types[i].id() != LogicalTypeId::BIGINT && sn->output_types[i].id() != LogicalTypeId::UBIGINT) return false;
             cidx.push_back(TzdbTableHandle::kRowIdColSentinel); sidx.push_back(StorageIndex(0));
-            rb.push_back(sn->output_bindings[i]); rs.push_back(static_cast<idx_t>(i));
         } else if (ci.IsEmptyColumn()) { cidx.push_back(TzdbTableHandle::kEmptyColSentinel); sidx.push_back(StorageIndex(0)); }
         else if (ci.IsVirtualColumn()) return false;
         else if (tz) {
@@ -145,34 +129,11 @@ bool MatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &jn, size_t psi
             cidx.push_back(static_cast<uint32_t>(pi)); sidx.push_back(si);
         }
     }
-    if (rb.empty()) return false;
-    std::vector<ColumnBinding> prb = rb; std::vector<idx_t> prs = rs;
-    if (pn) {
-        prb.clear(); prs.clear();
-        for (size_t i = 0u; i < pn->expressions.size(); ++i)
-            if (MatchesAnyRidExpr(*pn->expressions[i], rb, rs)) { prb.push_back(pn->output_bindings[i]); prs.push_back(static_cast<idx_t>(i)); }
-        if (prb.empty()) return false;
-    }
-    for (size_t k = 0u; k < jn.join_conditions.size(); ++k) {
-        const auto &c = jn.join_conditions[k];
-        if (c.comparison == ExpressionType::COMPARE_EQUAL && c.left && c.right && MatchesAnyRidExpr(pside == 0u ? *c.left : *c.right, prb, prs)) {
-            cand.probe_side = pside; cand.build_side = 1u - pside; cand.cond_idx = k; cand.proj_node = pn; cand.scan_node = sn;
-            cand.tz = std::move(tz); cand.dt = dt; cand.total_rows = tot;
-            cand.scan_col_indices = std::move(cidx); cand.dt_storage_indices = std::move(sidx); return true;
-        }
-    }
-    return false;
-}
-
-bool SelectRowIdProbeCandidate(ExecRuntimeState &state, const ExecNode &node, RowIdProbeCandidate &cand) {
-    if (node.kind != ExecNodeKind::COMPARISON_JOIN || node.children.size() != 2u || node.join_conditions.empty()) return false;
-    if (node.join_type == JoinType::SEMI) return MatchRowIdProbeSide(state, node, 0u, cand) || MatchRowIdProbeSide(state, node, 1u, cand);
-    if (node.join_type == JoinType::RIGHT_SEMI) return MatchRowIdProbeSide(state, node, 1u, cand) || MatchRowIdProbeSide(state, node, 0u, cand);
-    if (node.join_type != JoinType::INNER) return false;
-    RowIdProbeCandidate c0, c1;
-    const bool m0 = MatchRowIdProbeSide(state, node, 0u, c0), m1 = MatchRowIdProbeSide(state, node, 1u, c1);
-    if (!m0 && !m1) return false;
-    cand = (!m0 || (m1 && (c1.total_rows > c0.total_rows || (c1.total_rows == c0.total_rows && c1.scan_col_indices.size() > c0.scan_col_indices.size())))) ? std::move(c1) : std::move(c0);
+    cand.tz = std::move(tz);
+    cand.dt = dt;
+    cand.total_rows = tot;
+    cand.scan_col_indices = std::move(cidx);
+    cand.dt_storage_indices = std::move(sidx);
     return true;
 }
 
@@ -256,18 +217,27 @@ void RemapDelimGetRefsRecursive(unique_ptr<Expression> &expr, const std::unorder
 
 namespace join_sink_detail {
 
-bool IsRowIdPointLookupCandidate(ExecRuntimeState &state, const ExecNode &node) {
+DeviceTable ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
+                                       const RowIdLookupPlan &lookup, const JoinExecOptions &eopts) {
+    if (node.children.size() != 2u || !node.children[0] || !node.children[1] ||
+        lookup.probe_side > 1u || lookup.condition_index >= node.join_conditions.size())
+        throw InternalException("[OWNER:PLANNER_LOWER] Invalid row-id lookup binding");
     RowIdProbeCandidate cand;
-    return SelectRowIdProbeCandidate(state, node, cand);
-}
-
-bool ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
-                                 const JoinExecOptions *opts_opt, DeviceTable &out_table) {
-    RowIdProbeCandidate cand;
-    if (!SelectRowIdProbeCandidate(state, node, cand)) return false;
+    cand.probe_side = lookup.probe_side;
+    cand.build_side = 1u - lookup.probe_side;
+    cand.cond_idx = lookup.condition_index;
+    cand.scan_node = node.children[cand.probe_side].get();
+    if (lookup.projected) {
+        cand.proj_node = cand.scan_node;
+        if (cand.proj_node->kind != ExecNodeKind::PROJECTION ||
+            cand.proj_node->children.size() != 1u || !cand.proj_node->children[0])
+            throw InternalException("[OWNER:PLANNER_LOWER] Invalid row-id lookup projection");
+        cand.scan_node = cand.proj_node->children[0].get();
+    }
+    if (cand.scan_node->kind != ExecNodeKind::SEQ_SCAN)
+        throw InternalException("[OWNER:PLANNER_LOWER] Invalid row-id lookup scan");
     DeviceTable btbl = ExecuteJoinChildNode(state, *node.children[cand.build_side]);
     EnsureHostTableUploadedToGpu(state, btbl); EnsureCompactedOnGpu(btbl, state.device_id);
-    const JoinExecOptions eopts = opts_opt ? *opts_opt : JoinExecOptions();
     auto finish = [&](DeviceTable &ptbl) {
         return (cand.probe_side == 0u) ? GpuJoinProbeOp::ExecuteJoinOnTables(state, node, ptbl, btbl, eopts)
                                        : GpuJoinProbeOp::ExecuteJoinOnTables(state, node, btbl, ptbl, eopts);
@@ -283,11 +253,11 @@ bool ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
         DeviceTable ep = MakeEmptyTableFromSchema(pr.output_types, pr.output_bindings, state.device_id);
         return finish(ep);
     };
-    if (btbl.row_count == 0ULL) { out_table = finish_empty(); return true; }
-    if (btbl.row_count <= kRowIdPointLookupMaxBuildRows) {
+    if (btbl.row_count == 0ULL) return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    if (btbl.row_count <= kRowIdPointLookupMaxBuildRows && BindRowIdStorage(state, cand)) {
         const auto &cond = node.join_conditions[cand.cond_idx]; std::vector<uint64_t> rids;
         if (ExtractUniqueBuildRowIds(state, btbl, (cand.probe_side == 0u) ? *cond.right : *cond.left, cand.total_rows, rids)) {
-            if (rids.empty()) { out_table = finish_empty(); return true; }
+            if (rids.empty()) return finish_empty();
             auto pcoll = make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client, cand.scan_node->output_types);
             std::string err;
             const bool rok = cand.tz ? cand.tz->ReadRowsByRowIds(cand.scan_col_indices, cand.scan_node->output_types, rids, *pcoll, err)
@@ -304,7 +274,8 @@ bool ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
                     }
                     if (hok) {
                         auto oc = ProjectHostCollectionByMap(state.exec_ctx.client, cc, (cand.probe_side == 0u) ? node.left_projection_map : node.right_projection_map, node.output_types);
-                        if (oc && oc->ColumnCount() == node.output_bindings.size()) { out_table = MakeHostBackedTable(state, oc, node.output_bindings); return true; }
+                        if (oc && oc->ColumnCount() == node.output_bindings.size())
+                            return MakeHostBackedTable(state, oc, node.output_bindings);
                     }
                 }
                 DeviceTable ptbl = UploadCollectionToTable(*pcoll, cand.scan_node->output_bindings, state.device_id);
@@ -313,13 +284,13 @@ bool ExecuteRowIdPointLookupJoin(ExecRuntimeState &state, const ExecNode &node,
                     for (size_t i = 0u; i < cand.proj_node->expressions.size(); ++i) pt.columns.push_back(EvaluateExprOnGpu(state, ptbl, *cand.proj_node->expressions[i], ExprLoweringSite::PROJECTION));
                     ptbl = std::move(pt);
                 }
-                out_table = finish(ptbl); return true;
+                return finish(ptbl);
             }
         }
     }
     DeviceTable ptbl = ExecuteJoinChildNode(state, *node.children[cand.probe_side]);
     EnsureHostTableUploadedToGpu(state, ptbl); EnsureCompactedOnGpu(ptbl, state.device_id);
-    out_table = finish(ptbl); return true;
+    return finish(ptbl);
 }
 
 bool FlattenCorrelatedSemiAntiDelimJoinWithOpts(ExecRuntimeState &state, const ExecNode &node,

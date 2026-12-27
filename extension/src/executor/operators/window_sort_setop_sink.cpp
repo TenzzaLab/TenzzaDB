@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // 3-Facet GPU Sort/TopN, Limit, Distinct, Window, and SetOp Sinks with Single
 // `switch (<op>_dispatch)`, `IAqeAdaptable`, & Shared Store-Scan Late-Materialization.
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO stream-0 syncs; ZERO TLS;
@@ -1337,8 +1338,9 @@ bool ExecuteZeroUnpackVNativeSetOp(ExecRuntimeState &state, const ExecNode &node
         }
     }
     const uint64_t eff_hr = (hr == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (4ULL << 30) : hr;
-    const bool swap_int = (kind == TENZZA_SETOP_INTERSECT && lhs.row_count < rhs.row_count);
-    const DeviceTable &pt = swap_int ? rhs : lhs, &bt = swap_int ? lhs : rhs;
+    // Equality can collapse different payloads, including opposite signed zeros.
+    // INTERSECT and EXCEPT must gather representatives from the left input.
+    const DeviceTable &pt = lhs, &bt = rhs;
     if (!any_vn || !all_ok || bt.row_count > 32000000ULL || SaturatingMulU64(bt.row_count, 40ULL) > eff_hr / 2ULL) return false;
     if (!pt.row_count || (kind == TENZZA_SETOP_INTERSECT && !bt.row_count)) { state.RecordVariant("setop.native_gpu", "native_set_op"); out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     DeviceTable surv = ShareTable(pt); bool ok_dedup = (bt.row_count == 0ULL); uint64_t match_n = pt.row_count;

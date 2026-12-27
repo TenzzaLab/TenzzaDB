@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // Canonical Execution IR (`ExecNode`, `PhysicalNodePlan`, DAG-CTE plan summary,
 // direct storage scan spec, window lowering descriptor, leaf subtree multi-agg
 // spec, and plan-time lowering declarations).
@@ -712,6 +713,12 @@ struct DictPropagationMeta {
           can_lift_filter_on_codes(false) {}
 };
 
+struct RowIdLookupPlan {
+    idx_t condition_index = 0;
+    uint8_t probe_side = 0;
+    bool projected = false;
+};
+
 struct PhysicalNodePlan {
     const ExecNode *exec_node;
     ExecutionTier execution_tier;
@@ -724,6 +731,7 @@ struct PhysicalNodePlan {
     ScanDispatchKind scan_dispatch;
     AggDispatchKind agg_dispatch;
     JoinDispatchKind join_dispatch;
+    RowIdLookupPlan row_id_lookup;
     WindowDispatchKind window_dispatch;
     SortTopNDispatchKind sort_dispatch;
     DistinctDispatchKind distinct_dispatch;

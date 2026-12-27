@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // Unified Pure-AST Expression Analysis, Projection Inlining, ZoneMap Pruning,
 // Inline E3/E5 Validation, LocalDict/DictLift Analysis, Star-Join Shape, and
 // DAG Superset Synthesis (Slice S-5B1f). Strict -std=c++11; ZERO executor/ or optimizer/ includes.
@@ -530,6 +531,85 @@ bool ResolveExprColSlotAst(const Expression &expr, const vector<ColumnBinding> &
     }
     return false;
 }
+// Both point lookups and SIP evaluate keys before the actual join. A second
+// evaluation must produce the same values for the same materialized input.
+bool JoinKeysAreReplayable(const ExecNode &join) {
+    for (const auto &cond : join.join_conditions) {
+        if (!cond.left || !cond.right || cond.left->IsVolatile() || cond.right->IsVolatile()) return false;
+    }
+    return true;
+}
+
+bool LowerRowIdLookup(const ExecNode &join, RowIdLookupPlan &out) {
+    if (join.kind != ExecNodeKind::COMPARISON_JOIN || join.children.size() != 2u ||
+        !join.children[0] || !join.children[1] || join.has_scalar_subquery_rhs ||
+        (join.join_type != JoinType::INNER && join.join_type != JoinType::SEMI &&
+         join.join_type != JoinType::RIGHT_SEMI)) return false;
+    // Prefer the emitted side for semi joins. The chosen binding is a proof of
+    // identity, independent of estimated input sizes or cardinalities.
+    const uint8_t first = join.join_type == JoinType::RIGHT_SEMI ? 1u : 0u;
+    for (uint8_t order = 0; order < 2u; ++order) {
+        const uint8_t side = first ^ order;
+        const auto &child = *join.children[side];
+        const bool projected = child.kind == ExecNodeKind::PROJECTION;
+        if (projected) {
+            if (child.children.size() != 1u || !child.children[0] ||
+                child.expressions.size() != child.output_bindings.size() ||
+                child.expressions.size() != child.output_types.size()) continue;
+            bool safe = true;
+            for (const auto &expr : child.expressions) {
+                if (!expr || expr->IsVolatile() || expr->CanThrow() || ExprContainsErrorFunc(*expr)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (!safe) continue;
+        }
+        const auto &scan = projected ? *child.children[0] : child;
+        if (scan.kind != ExecNodeKind::SEQ_SCAN || !scan.table_function.projection_pushdown ||
+            (scan.table_filters && !scan.table_filters->filters.empty()) || !scan.expressions.empty() ||
+            scan.column_ids.empty()) continue;
+        const auto width = scan.projection_ids.empty() ? scan.column_ids.size() : scan.projection_ids.size();
+        if (scan.output_types.size() != width || scan.output_bindings.size() != width) continue;
+        bool has_row_id = false, valid = true;
+        for (size_t i = 0; i < width; ++i) {
+            const auto slot = scan.projection_ids.empty() ? i : scan.projection_ids[i];
+            TenzzaDType dtype = TENZZA_DTYPE_I64;
+            if (slot >= scan.column_ids.size() || !TryMapLogicalTypeToBridgeDType(scan.output_types[i], dtype)) {
+                valid = false;
+                break;
+            }
+            const auto &column = scan.column_ids[slot];
+            if (!column.GetChildIndexes().empty() ||
+                (column.IsVirtualColumn() && !column.IsRowIdColumn() && !column.IsEmptyColumn())) {
+                valid = false;
+                break;
+            }
+            if (column.IsRowIdColumn()) has_row_id = true;
+        }
+        if (!valid || !has_row_id) continue;
+        for (idx_t k = 0; k < join.join_conditions.size(); ++k) {
+            const auto &cond = join.join_conditions[k];
+            if (cond.comparison != ExpressionType::COMPARE_EQUAL) continue;
+            const auto *key = side ? cond.right.get() : cond.left.get();
+            size_t slot = 0;
+            if (!key || (key->return_type.id() != LogicalTypeId::BIGINT &&
+                         key->return_type.id() != LogicalTypeId::UBIGINT)) continue;
+            if (projected) {
+                if (!ResolveExprColSlotAst(*key, child.output_bindings, child.expressions.size(), slot)) continue;
+                key = child.expressions[slot].get();
+            }
+            if (!ResolveExprColSlotAst(*key, scan.output_bindings, width, slot)) continue;
+            if (!scan.column_ids[scan.projection_ids.empty() ? slot : scan.projection_ids[slot]].IsRowIdColumn()) continue;
+            out.probe_side = side;
+            out.condition_index = k;
+            out.projected = projected;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool CollectExprRefsAst(const Expression &expr, std::unordered_set<uint64_t> &binds, std::unordered_set<idx_t> &refs, bool &bad_ref) {
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_COLUMN_REF) { const auto &cr = expr.Cast<BoundColumnRefExpression>(); if (cr.depth != 0) { bad_ref = true; return false; } binds.insert(PackBindingKey(cr.binding)); return true; }

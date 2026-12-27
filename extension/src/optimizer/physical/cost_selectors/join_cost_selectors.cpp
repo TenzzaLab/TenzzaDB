@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
 // Phase-2 Cost-Based Selectors 1 & 2 (strict -std=c++11; ZERO executor/ includes):
 //   - Selector 1: JoinOrder (build-side swap) & ResidualBuildGroup grouping
 //   - Selector 2: JoinStrategy, ZeroMat Join-Agg / SIP / Delim / Residual / Dict-Key
@@ -9,6 +10,7 @@
 
 #include "common/duckdb_type_bridge.hpp"
 #include "optimizer/cost/gpu_cost_profile.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -894,7 +896,10 @@ void RunSelector2Recursive(ExecNode &node,
         std::max<uint32_t>(1u, static_cast<uint32_t>(node.join_conditions.size()));
     const bool scalar_fixed_equi = HasScalarFixedWidthEquiKey(node);
     const bool semi_anti_dedup = IsSemiAntiDedupType(node.join_type);
-    const bool sip_type_ok = IsSipEligibleJoinType(node.join_type);
+    const bool replayable = ast_analysis::JoinKeysAreReplayable(node);
+    const bool row_id_lookup = replayable && forced_variant.empty() &&
+                               ast_analysis::LowerRowIdLookup(node, node.phys_plan.row_id_lookup);
+    const bool sip_type_ok = replayable && !row_id_lookup && IsSipEligibleJoinType(node.join_type);
     const bool has_residual = HasNonEquiOrResidualPredicate(node);
 
     const uint64_t build_entry_bytes = static_cast<uint64_t>(build_bpr) + 16ULL;
@@ -1125,6 +1130,7 @@ void RunSelector2Recursive(ExecNode &node,
         }
     }
     StampJoinDispatchAndGate(node, build_trust);
+    if (row_id_lookup) node.phys_plan.join_dispatch = JoinDispatchKind::RowIdPointLookup;
 }
 
 } // namespace
