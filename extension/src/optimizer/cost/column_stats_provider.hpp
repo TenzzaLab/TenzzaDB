@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Metadata cache documentation updates are licensed under LicenseRef-MITNAR-1.0.
 // O(1) Plan-Time Column Statistics Provider, Epoch-Invalidated Bounded LRU
 // RuntimeStatsCache (inheriting plan/exec_ir.hpp IRuntimeStatsSink), and O(N)
 // bottom-up cardinality/NDV/VRAM propagation across ExecNode trees.
@@ -60,10 +61,9 @@ private:
     mutable EntryMap map_;
 };
 
-// Strictly O(1) metadata-only column statistics provider (ZERO cold disk I/O
-// or RowGroup scans at plan time).
+// Bounded metadata-only column statistics provider. No row data is scanned.
 // Priority order:
-//   1. `.tzdb` footer zone maps (sampling <= 32 evenly-spaced RGs if rg_count > 64)
+//   1. `.tzdb` footer zone maps (all through 4096 row groups, then 32 samples)
 //      + bounded per-(table_hash, epoch, phys_col) cache
 //   2. Already-in-memory Parquet / Vortex metadata cache (`LocalFileMetadataCache`)
 //   3. DuckDB 1.3.0 `BaseStatistics` (`table_function.statistics` / `DuckTableEntry::GetStatistics`)

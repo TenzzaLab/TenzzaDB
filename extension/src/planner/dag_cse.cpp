@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and unary pipeline changes are licensed under LicenseRef-MITNAR-1.0.
 // Plan-Scoped DAG CTE Structural Subtree Analysis, Aggregate-Superset Subsumption,
 // and Deterministic Cross-Projection Expression CSE Hashing.
 // Zero table/column/query hardcoding — 100% general relational AST equivalence.
@@ -1842,6 +1842,11 @@ uint64_t ComputePlanScopedExprCseKey(const Expression &expr) {
 }
 
 DagCtePlanSummary AnalyzeExecTreeForDagCte(const ExecNode &root) {
+    // Sharing requires two branches. In a unary pipeline every ancestor
+    // contains its sole input, and no two aggregates have the same input domain.
+    const ExecNode *node = &root;
+    while (node->children.size() == 1u && node->children[0]) node = node->children[0].get();
+    if (node->children.empty()) return DagCtePlanSummary{};
     DagCtePlanSummary summary;
     std::unordered_map<const ExecNode *, NodeSigInfo> sig_map;
     std::vector<const ExecNode *> preorder;

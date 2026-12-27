@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Optional statistics collection changes are licensed under LicenseRef-MITNAR-1.0.
 // Post-DuckDB GPU Optimizer Pass:
 //   1. Runs the Rule-Based LogicalPassManager (CanonicalizeFuncAliases Once batch +
 //      FixedPoint(4) batch of StripCompressShells, FoldSmallChunkGetToIn,
@@ -578,13 +579,6 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
         }
     }
 
-    local_stats.star_zeromat_marked = report.star_zeromat_marked;
-    local_stats.sip_pushdowns_marked = report.sip_blooms_selected;
-    local_stats.pipeline_stages_sliced = report.pipeline_stages_sliced;
-    local_stats.fusion_boundaries_classified = report.fusion_boundaries_classified;
-    local_stats.dict_demand_nodes_annotated = report.dict_demand_nodes_annotated;
-    CollectPostOptCseAndDagStatsRecursive(root, report.dag_summary, local_stats, 0);
-
     // Pre-compile PhysicalExprPlan once AFTER all logical/structural rewrites complete
     // so every ExecNode carries a 1:1 deterministic expression dispatch plan.
     std::string expr_plan_err;
@@ -627,6 +621,12 @@ bool RunExecTreePostOptimizerWithTelemetry(ClientContext *context,
     }
 
     if (stats_out != nullptr) {
+        local_stats.star_zeromat_marked = report.star_zeromat_marked;
+        local_stats.sip_pushdowns_marked = report.sip_blooms_selected;
+        local_stats.pipeline_stages_sliced = report.pipeline_stages_sliced;
+        local_stats.fusion_boundaries_classified = report.fusion_boundaries_classified;
+        local_stats.dict_demand_nodes_annotated = report.dict_demand_nodes_annotated;
+        CollectPostOptCseAndDagStatsRecursive(root, report.dag_summary, local_stats, 0);
         *stats_out = local_stats;
     }
     if (telemetry_out != nullptr) {

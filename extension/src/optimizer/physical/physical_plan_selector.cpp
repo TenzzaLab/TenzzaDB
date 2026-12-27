@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Metadata cache sizing changes are licensed under LicenseRef-MITNAR-1.0.
 // Phase-2 Single-Pass O(N) PhysicalPlanSelector driver:
 //   (1) Bottom-up statistics propagation (`PropagatePlanStats`)
 //   (2) Rule-Based PhysicalPassManager (4 canonical physical rules)
@@ -589,7 +590,9 @@ bool PhysicalPlanSelector::Select(ExecNode &root,
     // ------------------------------------------------------------------------
     {
         const std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
-        static const ColumnStatsProvider kDefaultStatsProvider(64u);
+        // Share the provider's bounded capacity. A smaller per-selector
+        // limit can evict an entire wide projection on each sequential pass.
+        static const ColumnStatsProvider kDefaultStatsProvider;
         const ColumnStatsProvider &provider =
             (in.stats_provider != nullptr) ? *in.stats_provider : kDefaultStatsProvider;
         if (in.runtime_stats_cache == nullptr) {
