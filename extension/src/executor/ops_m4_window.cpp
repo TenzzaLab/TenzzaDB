@@ -6,6 +6,7 @@
 
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_m4_internal.hpp"
+#include "executor/ops_window_ext.hpp"
 
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
@@ -110,7 +111,6 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
 
     const bool needs_val = M4WindowFuncNeedsValueArg(func_kind);
 
-    uint8_t decimal_post_scale = 0u;
     TenzzaDType val_dtype = TENZZA_DTYPE_I64;
     uint64_t init_varchar_cap = 0ULL;
     DeviceColumn indirect_payload;
@@ -130,9 +130,7 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
         }
         if (val_ltype.id() == LogicalTypeId::DECIMAL) {
             const uint8_t dec_s = DecimalType::GetScale(val_ltype);
-            if (func_kind == TENZZA_WIN_AVG && dec_s > 0u) {
-                decimal_post_scale = dec_s;
-            } else if (func_kind == TENZZA_WIN_SUM_F64 && dec_s > 0u) {
+            if (func_kind == TENZZA_WIN_SUM_F64 && dec_s > 0u) {
                 vcol = CastColumnOnGpu(state, vcol, LogicalType::DOUBLE);
                 val_ltype = LogicalType::DOUBLE;
             }
@@ -272,6 +270,7 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
     for (size_t c = 0u; c < work.columns.size(); ++c) {
         work_views.push_back(work.columns[c].MakeViewAllowIndexed());
     }
+    BindWindowAverageScale(work, spec, work_views);
     TenzzaTableDesc work_desc{};
     work_desc.num_cols = static_cast<uint32_t>(work_views.size());
     work_desc.row_count = work.row_count;
@@ -325,9 +324,6 @@ DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const Devi
                 dst = m4_temporal_detail::MuxLagLeadDefault(state, input, wexpr, eff_rids,
                                                             std::move(dst));
             }
-        }
-        if (decimal_post_scale > 0u) {
-            dst = ScaleDecimalF64OnGpu(state, dst, decimal_post_scale);
         }
         TenzzaDType target_dt = dst.dtype;
         if (TryMapLogicalTypeToBridgeDType(wexpr.return_type, target_dt) &&

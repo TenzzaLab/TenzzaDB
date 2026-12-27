@@ -54,6 +54,7 @@ struct WinDeviceCol {
     const uint64_t *valid_bits;
     const uint8_t *valid_u8;
     uint64_t byte_count;
+    uint64_t avg_scale_bits; // decimal AVG divisor multiplier, zero for unscaled inputs
     int32_t dtype;
     uint8_t fixed_width; // 0 = native flat dtype width, else 1/2/4/8 for GpuFixedCol
     uint8_t valid_is_u8; // 1 iff valid_u8 is active instead of valid_bits

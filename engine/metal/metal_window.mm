@@ -1,5 +1,6 @@
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
+#include "metal_window_avg.hpp"
 #include "tenzza_primitives_api.h"
 #include "tenzza_window_api.h"
 #include <algorithm>
@@ -257,6 +258,8 @@ int evaluate(const Table *table, const Spec *spec, const Ext *ext, Column *out, 
     }
     if (copying ? out->dtype != value.dtype : func == 5 ? (out->dtype != 12 || value.dtype > 7) :
         (func == 6 || func == 7 || func >= 20) ? out->dtype != 9 : !integer(out->dtype)) return -2;
+    const bool integerAvg = func == TENZZA_WIN_AVG && value.dtype <= TENZZA_DTYPE_U64;
+    const uint64_t avgScale = integerAvg ? table->cols[spec->value_col_idx]._reserved_m2 : 0ull;
     const bool filtered = ext && ext->has_filter;
     if ((spec->has_filter_clause && !filtered) || (filtered && (!ext->d_filter_valid_bits_or_null ||
         func < 5 || func > 11))) return -2;
@@ -375,7 +378,7 @@ int evaluate(const Table *table, const Spec *spec, const Ext *ext, Column *out, 
                             } else {
                                 if (seen == 1u || (func == 8u ? raw < extreme : raw > extreme)) extreme = raw;
                             }
-                        } else if (func == 5u) {
+                        } else if (func == 5u || integerAvg) {
                             total += (vt < 4u) ? static_cast<__int128>(snum) : static_cast<__int128>(raw);
                         } else {
                             double dv = 0.0;
@@ -387,7 +390,10 @@ int evaluate(const Table *table, const Spec *spec, const Ext *ext, Column *out, 
                     }
                     present = (seen > 0u) || func == 10u || func == 11u;
                     if (func == 5u) { lo = uint64_t(static_cast<unsigned __int128>(total)); hi = uint64_t(total >> 64); }
-                    else if (func == 6u || func == 7u) {
+                    else if (integerAvg && seen) {
+                        lo = std::bit_cast<uint64_t>(m8::windowIntegerAverage(
+                            uint64_t(total), int64_t(total >> 64), seen, avgScale));
+                    } else if (func == 6u || func == 7u) {
                         double rv = (func == 7u && seen) ? (dsum / double(seen)) : dsum;
                         std::memcpy(&lo, &rv, 8u);
                     } else if (func == 8u || func == 9u) {
@@ -413,13 +419,13 @@ int evaluate(const Table *table, const Spec *spec, const Ext *ext, Column *out, 
         uint32_t count, func, frame, width, outputWidth, type, hasDefault, filterEnabled;
         int64_t shift, fallback;
         uint32_t startKind, endKind, excludeKind, floatOffset, orderType, orderWidth, orderFlags, reserved;
-        uint64_t startOffset, endOffset;
+        uint64_t startOffset, endOffset, avgScaleBits;
     } args{count, func, uint32_t(spec->frame_kind), width(value.dtype), width(out->dtype),
            uint32_t(value.dtype), spec->has_default_value, filtered, spec->lag_lead_offset, spec->default_i64_or_bits,
            frame >= 4 ? uint32_t(ext->start_kind) : 0u, frame >= 4 ? uint32_t(ext->end_kind) : 0u,
            ext ? uint32_t(ext->exclude_kind) : 0u, frame >= 4 && ext->offset_is_float,
-           uint32_t(order.dtype), width(order.dtype), frame == 5 ? spec->order_flags[0] : 0u, 0, start, end};
-    static_assert(sizeof(Args) == 96);
+           uint32_t(order.dtype), width(order.dtype), frame == 5 ? spec->order_flags[0] : 0u, 0, start, end, avgScale};
+    static_assert(sizeof(Args) == 104);
     if (!m8::dispatch("win_eval", count, {ids.data, heads.data, value.d_data, value.d_valid_bits,
         filtered ? ext->d_filter_valid_bits_or_null : nullptr, out->d_data, flags.data,
         order.d_data, order.d_valid_bits}, &args, sizeof(args))) return -6;

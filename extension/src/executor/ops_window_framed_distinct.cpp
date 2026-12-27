@@ -12,6 +12,7 @@
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/gpu_micro_ops.hpp"
+#include "executor/operators/agg_sink.hpp"
 #include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_agg_hll_ext.hpp"
@@ -118,11 +119,16 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
         return finish(EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, BuildSortedActiveFlagI64Win(state, input, frame, &sv, wexpr.filter_expr.get()))));
     }
 
-    // F64 SUM(x) / AVG(x)
-    if ((lname == "sum" || lname == "sum_no_overflow" || lname == "avg") && wexpr.children.size() == 1u && wexpr.children[0] &&
-        (wexpr.return_type.id() == LogicalTypeId::DOUBLE || wexpr.return_type.id() == LogicalTypeId::FLOAT)) {
-        const LogicalType &in_t = wexpr.children[0]->return_type;
-        if (in_t.id() == LogicalTypeId::SQLNULL) { out_orig = MakeAllNullColumnOnGpu(wexpr.return_type, n, state.device_id); state.RecordVariant("window.general_t1", "window_general_t1"); return true; }
+    const bool sum = lname == "sum" || lname == "sum_no_overflow";
+    if ((!sum && lname != "avg") || wexpr.children.size() != 1u || !wexpr.children[0]) return false;
+    const auto &in_t = wexpr.children[0]->return_type;
+    const auto rt = wexpr.return_type.id();
+    if (in_t.id() == LogicalTypeId::SQLNULL) { out_orig = MakeAllNullColumnOnGpu(wexpr.return_type, n, state.device_id); state.RecordVariant("window.general_t1", "window_general_t1"); return true; }
+    const bool exact_avg = !sum && rt == LogicalTypeId::DOUBLE && (in_t.IsIntegral() || in_t.id() == LogicalTypeId::DECIMAL);
+
+    // Floating inputs keep a floating prefix. For scaled integers the prefix
+    // difference must be taken before conversion, even for a one-row frame.
+    if (!exact_avg && (rt == LogicalTypeId::DOUBLE || rt == LogicalTypeId::FLOAT)) {
         if (in_t.id() == LogicalTypeId::HUGEINT || in_t.id() == LogicalTypeId::UHUGEINT || (in_t.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(in_t) > 18u)) return false;
         DeviceColumn v = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
         if (v.logical_type.id() != LogicalTypeId::DOUBLE) v = CastColumnOnGpu(state, v, LogicalType::DOUBLE);
@@ -150,12 +156,11 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
         return finish(std::move(sr));
     }
 
-    // Exact zero-overflow O(N) 3-limb I128 prefix-sum for SUM(I8..I64 / DECIMAL(1..18, s))
-    if ((lname == "sum" || lname == "sum_no_overflow") && wexpr.children.size() == 1u && wexpr.children[0] &&
-        (wexpr.return_type.id() == LogicalTypeId::HUGEINT || (wexpr.return_type.id() == LogicalTypeId::DECIMAL && wexpr.return_type.InternalType() == PhysicalType::INT128))) {
-        const LogicalType &in_t = wexpr.children[0]->return_type;
-        if (in_t.id() == LogicalTypeId::SQLNULL) { out_orig = MakeAllNullColumnOnGpu(wexpr.return_type, n, state.device_id); state.RecordVariant("window.general_t1", "window_general_t1"); return true; }
-        const bool is_dec = (in_t.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(in_t) <= 18u && wexpr.return_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(in_t) == DecimalType::GetScale(wexpr.return_type));
+    // Three signed limbs suffice for any 64-bit value over a 32-bit row domain.
+    if (exact_avg || (sum && (rt == LogicalTypeId::HUGEINT ||
+        (rt == LogicalTypeId::DECIMAL && wexpr.return_type.InternalType() == PhysicalType::INT128)))) {
+        const bool is_dec = in_t.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(in_t) <= 18u &&
+            (exact_avg || (rt == LogicalTypeId::DECIMAL && DecimalType::GetScale(in_t) == DecimalType::GetScale(wexpr.return_type)));
         const bool is_i64 = (in_t.id() == LogicalTypeId::TINYINT || in_t.id() == LogicalTypeId::SMALLINT || in_t.id() == LogicalTypeId::INTEGER || in_t.id() == LogicalTypeId::BIGINT);
         if (!is_dec && !is_i64) return false;
         DeviceColumn v = EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT); EnsureFlatIfRef(v, state.device_id);
@@ -169,25 +174,29 @@ bool TryEvalZeroExpansionCoreWindow(ExecRuntimeState &state, const DeviceTable &
         GpuProg mp; const uint8_t ra = mp.In(act), rv = mp.In(sv), c0 = mp.I64(0LL);
         DeviceColumn mv = mp.Run(state, mp.Sel(mp.Bin(TENZZA_EOP_GREATER_THAN, ra, c0, TENZZA_DTYPE_BOOL), rv, c0, TENZZA_DTYPE_I64), TENZZA_DTYPE_I64, LogicalType::BIGINT, true);
 
+        v = DeviceColumn(); vi = DeviceColumn(); sv = DeviceColumn(); act = DeviceColumn();
         static const int64_t kB = (1LL << 21);
         auto split = [&](const DeviceColumn &x, DeviceColumn &q, DeviceColumn &r) {
             q = EvalConstOrCastOp(state, x, TENZZA_EOP_INT_DIV, TENZZA_DTYPE_I64, kB, TENZZA_DTYPE_I64, LogicalType::BIGINT, true);
             GpuProg rp; const uint8_t rx = rp.In(x), rq = rp.In(q);
             r = rp.Run(state, rp.Bin(TENZZA_EOP_SUBTRACT, rx, rp.Bin(TENZZA_EOP_MULTIPLY, rq, rp.I64(kB), TENZZA_DTYPE_I64), TENZZA_DTYPE_I64), TENZZA_DTYPE_I64, LogicalType::BIGINT, true);
         };
-        DeviceColumn q0, l0, l2, l1; split(mv, q0, l0); split(q0, l2, l1);
-        DeviceColumn sl0 = EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, l0));
-        DeviceColumn sl1 = EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, l1));
-        DeviceColumn sl2 = EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, l2));
-        GpuProg rec; const uint8_t rc = rec.In(s_cnt), r0 = rec.In(sl0), r1 = rec.In(sl1), r2 = rec.In(sl2);
+        DeviceColumn q0, l0, l2, l1; split(mv, q0, l0); split(q0, l2, l1); mv = DeviceColumn(); q0 = DeviceColumn();
+        auto span_sum = [&](const DeviceColumn &x) { return EvalSpanSumFromPrefixWin(state, frame, ComputePaddedExclusivePrefixSumWin(state, x)); };
+        l0 = span_sum(l0); l1 = span_sum(l1); l2 = span_sum(l2);
+        GpuProg rec; const uint8_t rc = rec.In(s_cnt), r0 = rec.In(l0), r1 = rec.In(l1), r2 = rec.In(l2);
         const uint8_t b128 = rec.Cast(rec.I64(kB), TENZZA_DTYPE_I128), acc = rec.Cast(r2, TENZZA_DTYPE_I128);
         rec.Bin(TENZZA_EOP_MULTIPLY, acc, b128, TENZZA_DTYPE_I128, 0u, 0u, acc);
         rec.Bin(TENZZA_EOP_ADD, acc, rec.Cast(r1, TENZZA_DTYPE_I128), TENZZA_DTYPE_I128, 0u, 0u, acc);
         rec.Bin(TENZZA_EOP_MULTIPLY, acc, b128, TENZZA_DTYPE_I128, 0u, 0u, acc);
         rec.Bin(TENZZA_EOP_ADD, acc, rec.Cast(r0, TENZZA_DTYPE_I128), TENZZA_DTYPE_I128, 0u, 0u, acc);
-        DeviceColumn sr = rec.Run(state, rec.Sel(rec.Bin(TENZZA_EOP_GREATER_THAN, rc, rec.I64(0LL), TENZZA_DTYPE_BOOL), acc, rec.ConstNull(TENZZA_DTYPE_I128), TENZZA_DTYPE_I128),
-                                  TENZZA_DTYPE_I128, wexpr.return_type);
-        sr.logical_type = wexpr.return_type; return finish(std::move(sr));
+        if (exact_avg) {
+            auto partial = rec.Run(state, acc, TENZZA_DTYPE_I128, LogicalType::HUGEINT);
+            return finish(agg_sink_detail::FinalizeMorselAvg(state, partial, s_cnt, in_t));
+        }
+        const uint8_t valid = rec.Bin(TENZZA_EOP_GREATER_THAN, rc, rec.I64(0LL), TENZZA_DTYPE_BOOL);
+        return finish(rec.Run(state, rec.Sel(valid, acc, rec.ConstNull(TENZZA_DTYPE_I128), TENZZA_DTYPE_I128),
+                              TENZZA_DTYPE_I128, wexpr.return_type));
     }
     return false;
 }

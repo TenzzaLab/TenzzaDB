@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ops/window/window_bounded_common.hpp"
+#include "ops/agg/exact_avg.hpp"
 #include "runtime/stream_scoped_buf.hpp"
 #include "tenzza_expr_api.h"
 
@@ -118,11 +119,24 @@ inline bool IsIntLikeDType(int32_t dt) {
     return (dt >= TENZZA_DTYPE_I8 && dt <= TENZZA_DTYPE_U64) || dt == TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_I128;
 }
 
+// As in DuckDB, SMALLINT and its DECIMAL representation use binary64
+// division. Wider integers divide with a 64-bit significand before narrowing.
+__device__ inline double FinalizeWindowAverage(TenzzaI128 sum, uint64_t count,
+                                              int32_t dtype, uint64_t scale_bits) {
+    if (!scale_bits) scale_bits = tenzza::runtime::semantics::DoubleToBits(1.0);
+    if (dtype == TENZZA_DTYPE_I16) {
+        return static_cast<double>(static_cast<int64_t>(sum.lo)) /
+               (static_cast<double>(count) * tenzza::runtime::semantics::BitsToDouble(scale_bits));
+    }
+    return tenzza::agg::DivI128ByU64ScaleToDoubleExact({sum.lo, sum.hi}, count, scale_bits);
+}
+
 inline int32_t ResolveWinCol(const TenzzaColumnView &v, uint64_t expected_rows, int32_t device_id,
                              std::vector<std::shared_ptr<void>> &pins, WinDeviceCol &out) {
     out = WinDeviceCol{};
     if (!IsValidDType(v.dtype) || v.row_count != expected_rows) return TENZZA_WIN_ERR_INVALID_ARG;
     out.dtype = v.dtype;
+    out.avg_scale_bits = v._reserved_m2;
 
     if (v.storage_kind == TENZZA_STORAGE_FLAT) {
         if (expected_rows > 0ULL) {

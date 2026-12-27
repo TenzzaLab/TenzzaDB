@@ -11,9 +11,13 @@
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "tenzza_window_api.h"
 
 namespace duckdb {
 namespace tenzza {
+
+void BindWindowAverageScale(const DeviceTable &work, const TenzzaWindowSpec &spec,
+                            std::vector<TenzzaColumnView> &views);
 
 // Executes a WINDOW node using `tenzza_window_eval_bounded` (bounded ROWS frames,
 // FIRST_VALUE/LAST_VALUE, VARCHAR MIN/MAX) and `tenzza_window_eval` (unbounded/LAG/LEAD),

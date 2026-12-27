@@ -729,13 +729,13 @@ int32_t EvalWindowGeneral(const TenzzaTableDesc *input_table,
         if (val_col.dtype == TENZZA_DTYPE_I128) {
             EvalI128GeneralKernel<true><<<grid, kBlockThreads, 0, stream>>>(
                 fn, cfg.exclude_kind, order.rows, order.parts, order.part_starts, order.peers,
-                order.peer_starts, d_win_lo, d_win_hi, d_i128_inc, n, dst_out->dtype,
-                dst_out->d_data, d_out_valid_flags, &d_meta_flags->err_status, d_abort);
+                order.peer_starts, d_win_lo, d_win_hi, d_i128_inc, n, val_col.dtype,
+                val_col.avg_scale_bits, dst_out->dtype, dst_out->d_data, d_out_valid_flags, &d_meta_flags->err_status, d_abort);
         } else {
             EvalI128GeneralKernel<false><<<grid, kBlockThreads, 0, stream>>>(
                 fn, cfg.exclude_kind, order.rows, order.parts, order.part_starts, order.peers,
-                order.peer_starts, d_win_lo, d_win_hi, d_i128_inc, n, dst_out->dtype,
-                dst_out->d_data, d_out_valid_flags, &d_meta_flags->err_status, d_abort);
+                order.peer_starts, d_win_lo, d_win_hi, d_i128_inc, n, val_col.dtype,
+                val_col.avg_scale_bits, dst_out->dtype, dst_out->d_data, d_out_valid_flags, &d_meta_flags->err_status, d_abort);
         }
         if (HipFail(hipGetLastError())) return TENZZA_WIN_ERR_KERNEL_LAUNCH;
     } else if (use_interval_prefix) {

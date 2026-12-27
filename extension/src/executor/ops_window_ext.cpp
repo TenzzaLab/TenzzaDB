@@ -22,6 +22,8 @@
 #include "executor/ops_pruner_helpers.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include <cstring>
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -42,6 +44,18 @@ using namespace ops_detail;
 using namespace window_sort_setop_detail;
 using namespace gpu_micro;
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
+
+// Carry DuckDB's bound binary64 scale on the local value view. The kernel
+// divides the integer sum by (count * scale) before rounding to binary64.
+void BindWindowAverageScale(const DeviceTable &work, const TenzzaWindowSpec &spec,
+                            std::vector<TenzzaColumnView> &views) {
+    if (spec.func_kind != TENZZA_WIN_AVG) return;
+    const auto &type = work.columns.at(spec.value_col_idx).logical_type;
+    if (type.id() != LogicalTypeId::DECIMAL) return;
+    const double scale = Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[DecimalType::GetScale(type)]);
+    std::memcpy(&views.at(spec.value_col_idx)._reserved_m2, &scale, sizeof(scale));
+}
+
 namespace {
 
 inline bool IsNullConst(const unique_ptr<Expression> &e) {
@@ -93,6 +107,7 @@ DeviceColumn RunBoundedWin(ExecRuntimeState &st, const DeviceTable &work, const 
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasWindowBounded()) throw NotImplementedException("Native GPU bounded window symbol is unavailable");
     std::vector<TenzzaColumnView> wv; const TenzzaTableDesc wd = WinDescIndexed(work, wv);
+    BindWindowAverageScale(work, spec, wv);
     if (kdt != TENZZA_DTYPE_VARCHAR) {
         DeviceColumn dst = AllocateDeviceColumn(rt, kdt, work.row_count, 0ULL, true, st.device_id); TenzzaColumnView dv = dst.MakeMutableView();
         DispatchWindowBounded(wd, spec, bnds, dv, st.device_id); st.RecordVariant("window.native_gpu", "native_window"); st.RecordKernelLaunch(1ULL);
@@ -208,8 +223,7 @@ bool SameWinKeys(const BoundWindowExpression &a, const BoundWindowExpression &b)
         if (WinOrdFlags(a.orders[i]) != WinOrdFlags(b.orders[i]) || !SameWinInput(*a.orders[i].expression, *b.orders[i].expression)) return false;
     return true;
 }
-void AppendWinOut(ExecRuntimeState &st, DeviceTable &out, DeviceColumn dst, const LogicalType &rt, uint8_t scale) {
-    if (scale > 0u) dst = ScaleDecimalF64OnGpu(st, dst, scale);
+void AppendWinOut(ExecRuntimeState &st, DeviceTable &out, DeviceColumn dst, const LogicalType &rt) {
     TenzzaDType edt = dst.dtype;
     if (!TryMapLogicalTypeToBridgeDType(rt, edt)) throw NotImplementedException("Unsupported GPU window result type: " + rt.ToString());
     if (dst.dtype != edt) { dst = CastColumnOnGpu(st, dst, rt); if (dst.dtype != edt) throw InternalException("GPU window output has incompatible storage for " + rt.ToString()); }
@@ -222,7 +236,7 @@ inline bool WinUsesVal(int32_t fn) {
 
 struct WindowBatch {
     DeviceTable work; std::vector<TenzzaWindowSpec> specs; std::vector<TenzzaWindowBoundedFrameSpec> bounds;
-    std::vector<DeviceColumn> outputs; std::vector<const BoundWindowExpression *> exprs; std::vector<uint8_t> scales;
+    std::vector<DeviceColumn> outputs; std::vector<const BoundWindowExpression *> exprs;
     uint64_t val_bytes = 0ULL; bool use_frames = false;
     size_t SharedIdx(const Expression &expr, const TenzzaDType *dt = nullptr) const {
         for (size_t i = 0u; i < specs.size(); ++i) {
@@ -252,14 +266,14 @@ struct WindowBatch {
         for (uint32_t i = 0u; i < src.num_order_keys; ++i) { spec.order_col_idxs[i] = src.order_col_idxs[i]; spec.order_flags[i] = src.order_flags[i]; }
         for (uint32_t i = 0u; i < src.num_partition_keys + src.num_order_keys; ++i) target.columns.push_back(ShareColumn(work.columns[i]));
     }
-    void Append(DeviceTable &src, TenzzaWindowSpec sp, bool nv, DeviceColumn out, const BoundWindowExpression &e, uint8_t sc, const TenzzaWindowBoundedFrameSpec &fr, bool ext) {
+    void Append(DeviceTable &src, TenzzaWindowSpec sp, bool nv, DeviceColumn out, const BoundWindowExpression &e, const TenzzaWindowBoundedFrameSpec &fr, bool ext) {
         if (specs.empty()) { work = std::move(src); if (nv) val_bytes = DTypeElementBytes(work.columns[sp.value_col_idx].dtype); }
         else if (nv) {
             auto &v = src.columns[sp.value_col_idx]; const size_t idx = SharedIdx(*e.children[0], &v.dtype);
             if (idx == work.columns.size()) { val_bytes += DTypeElementBytes(v.dtype); work.columns.push_back(std::move(v)); }
             sp.value_col_idx = static_cast<uint32_t>(idx);
         }
-        specs.push_back(sp); bounds.push_back(fr); use_frames = use_frames || ext; outputs.push_back(std::move(out)); exprs.push_back(&e); scales.push_back(sc);
+        specs.push_back(sp); bounds.push_back(fr); use_frames = use_frames || ext; outputs.push_back(std::move(out)); exprs.push_back(&e);
     }
     void Flush(ExecRuntimeState &st, DeviceTable &out) {
         if (specs.empty()) return;
@@ -271,13 +285,14 @@ struct WindowBatch {
         PrepWinWork(work, st.device_id, !use_frames);
         std::vector<TenzzaColumnView> ins, dest; dest.reserve(outputs.size());
         const auto desc = use_frames ? WinDescIndexed(work, ins) : work.BuildTableDesc(ins);
+        for (const auto &spec : specs) BindWindowAverageScale(work, spec, ins);
         for (auto &c : outputs) dest.push_back(c.MakeMutableView());
         if (use_frames) ThrowOnWindowStatus(GetNativeAnalyticalApi().window_eval_frames(&desc, specs.data(), bounds.data(), static_cast<uint32_t>(specs.size()), dest.data(), st.device_id));
         else if (specs.size() == 1u) DispatchWindow(desc, specs[0], dest[0], st.device_id);
         else ThrowOnWindowStatus(GetNativeAnalyticalApi().window_eval_batch(&desc, specs.data(), static_cast<uint32_t>(specs.size()), dest.data(), st.device_id));
         st.RecordVariant("window.native_gpu", "native_window"); st.RecordKernelLaunch(1ULL);
-        for (size_t i = 0u; i < outputs.size(); ++i) { outputs[i].row_count = dest[i].row_count; outputs[i].has_nulls = dest[i].has_nulls != 0; AppendWinOut(st, out, std::move(outputs[i]), exprs[i]->return_type, scales[i]); }
-        work = DeviceTable(); specs.clear(); bounds.clear(); outputs.clear(); exprs.clear(); scales.clear(); val_bytes = 0ULL; use_frames = false;
+        for (size_t i = 0u; i < outputs.size(); ++i) { outputs[i].row_count = dest[i].row_count; outputs[i].has_nulls = dest[i].has_nulls != 0; AppendWinOut(st, out, std::move(outputs[i]), exprs[i]->return_type); }
+        work = DeviceTable(); specs.clear(); bounds.clear(); outputs.clear(); exprs.clear(); val_bytes = 0ULL; use_frames = false;
     }
 };
 
@@ -435,7 +450,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
         if (batch.CanAppend(wexpr)) batch.ShareKeys(work, spec); else { batch.Flush(state, out); PopulateWindowKeyColumns(state, input, wexpr, work, spec); }
 
         const bool needs_val = WinUsesVal(fnk);
-        uint8_t dec_scale = 0u; TenzzaDType vdt = TENZZA_DTYPE_I64; LogicalType vlt = LogicalType::BIGINT;
+        TenzzaDType vdt = TENZZA_DTYPE_I64; LogicalType vlt = LogicalType::BIGINT;
         uint64_t init_vcap = 0ULL; DeviceColumn indirect; bool select_src = false;
         auto set_arange = [&]() { spec.has_default_value = 1u; spec.default_i64_or_bits = -1LL; return MakeArangeI32(state, input.row_count); };
         auto emit_null = [&]() { batch.Flush(state, out); state.RecordVariant("window.native_gpu", "native_window"); out.columns.push_back(MakeAllNullColumnOnGpu(wexpr.return_type, input.row_count, state.device_id)); };
@@ -449,8 +464,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
                  fnk == TENZZA_WIN_MAX || fnk == TENZZA_WIN_SUM_I128 || fnk == TENZZA_WIN_SUM_F64 || fnk == TENZZA_WIN_AVG)) { emit_null(); continue; }
             if (vlt.id() == LogicalTypeId::DECIMAL) {
                 const uint8_t ds = DecimalType::GetScale(vlt);
-                if (fnk == TENZZA_WIN_AVG && ds > 0u) dec_scale = ds;
-                else if (fnk == TENZZA_WIN_SUM_F64 && ds > 0u) { vc = CastColumnOnGpu(state, vc, LogicalType::DOUBLE); vlt = LogicalType::DOUBLE; }
+                if (fnk == TENZZA_WIN_SUM_F64 && ds > 0u) { vc = CastColumnOnGpu(state, vc, LogicalType::DOUBLE); vlt = LogicalType::DOUBLE; }
             }
             vdt = vc.dtype;
             if (vdt == TENZZA_DTYPE_VARCHAR) init_vcap = vc.IsFlat() ? std::max<uint64_t>(256ULL, vc.byte_count * 2ULL) : std::max<uint64_t>(256ULL, input.row_count * 16ULL);
@@ -503,7 +517,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
                 EnsureFlatIfRef(dc, state.device_id); EnsureFlatIfRef(gath, state.device_id);
                 dst = MuxColumnsOnBoolOnGpu(state, EvalConstOrCastOp(state, sr, TENZZA_EOP_NOT_EQUAL, TENZZA_DTYPE_I32, -1LL, TENZZA_DTYPE_BOOL, LogicalType::BOOLEAN), gath, dc, gath.logical_type);
             }
-            AppendWinOut(state, out, std::move(dst), wexpr.return_type, 0u); continue;
+            AppendWinOut(state, out, std::move(dst), wexpr.return_type); continue;
         }
 
         const LogicalTypeId rtid = wexpr.return_type.id();
@@ -512,18 +526,19 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             : (fnk == TENZZA_WIN_SUM_F64 || fnk == TENZZA_WIN_AVG) ? ((rtid == LogicalTypeId::TIME || rtid == LogicalTypeId::TIMESTAMP || rtid == LogicalTypeId::TIMESTAMP_TZ) ? TENZZA_DTYPE_I64 : TENZZA_DTYPE_F64)
             : (fnk == TENZZA_WIN_LAG || fnk == TENZZA_WIN_LEAD || fnk == TENZZA_WIN_AVG_TIME_TZ || fnk == TENZZA_WIN_AVG_INTERVAL ||
                fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX || fnk == TENZZA_WIN_FIRST_VALUE || fnk == TENZZA_WIN_LAST_VALUE) ? vdt : TENZZA_DTYPE_I64;
-        const bool needs_ext = fk == TENZZA_WIN_FRAME_ROWS_BOUNDED || has_bounded || fnk == TENZZA_WIN_FIRST_VALUE || fnk == TENZZA_WIN_LAST_VALUE || fnk == TENZZA_WIN_AVG_TIME_TZ || fnk == TENZZA_WIN_AVG_INTERVAL;
+        const bool exact_avg = fnk == TENZZA_WIN_AVG && (vlt.id() == LogicalTypeId::DECIMAL || vlt.IsIntegral());
+        const bool needs_ext = exact_avg || fk == TENZZA_WIN_FRAME_ROWS_BOUNDED || has_bounded || fnk == TENZZA_WIN_FIRST_VALUE || fnk == TENZZA_WIN_LAST_VALUE || fnk == TENZZA_WIN_AVG_TIME_TZ || fnk == TENZZA_WIN_AVG_INTERVAL;
         const bool unord_fp = has_fbatch && spec.num_order_keys == 0u && fk == TENZZA_WIN_FRAME_FULL_PARTITION &&
                               (fnk == TENZZA_WIN_COUNT_STAR || fnk == TENZZA_WIN_COUNT || fnk == TENZZA_WIN_SUM_I128 || fnk == TENZZA_WIN_SUM_F64 || fnk == TENZZA_WIN_AVG || fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX);
         const bool use_bnd = has_bnd && (needs_ext || unord_fp || ((fnk == TENZZA_WIN_MIN || fnk == TENZZA_WIN_MAX || fnk == TENZZA_WIN_COUNT) && vdt == TENZZA_DTYPE_VARCHAR));
         if (use_bnd && (!has_fbatch || kdt == TENZZA_DTYPE_VARCHAR)) {
             batch.Flush(state, out); PrepWinWork(work, state.device_id, false);
-            AppendWinOut(state, out, RunBoundedWin(state, work, spec, (fk == TENZZA_WIN_FRAME_ROWS_BOUNDED) ? &bounds : nullptr, wexpr.return_type, kdt, init_vcap), wexpr.return_type, dec_scale);
+            AppendWinOut(state, out, RunBoundedWin(state, work, spec, (fk == TENZZA_WIN_FRAME_ROWS_BOUNDED) ? &bounds : nullptr, wexpr.return_type, kdt, init_vcap), wexpr.return_type);
         } else {
             if (needs_ext && !has_fbatch) throw NotImplementedException("Extended native GPU window evaluator is unavailable");
             DeviceColumn dst = AllocateDeviceColumn(wexpr.return_type, kdt, input.row_count, 0ULL, true, state.device_id);
             const bool rr = has_fbatch && (fnk == TENZZA_WIN_ROW_NUMBER || fnk == TENZZA_WIN_RANK || fnk == TENZZA_WIN_DENSE_RANK);
-            batch.Append(work, spec, needs_val, std::move(dst), wexpr, dec_scale, bounds, use_bnd || needs_ext || rr);
+            batch.Append(work, spec, needs_val, std::move(dst), wexpr, bounds, use_bnd || needs_ext || rr);
         }
     }
     batch.Flush(state, out); return out;

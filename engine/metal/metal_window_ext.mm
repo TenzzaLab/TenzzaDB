@@ -1,5 +1,6 @@
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
+#include "metal_window_avg.hpp"
 #include "metal_varchar_store.hpp"
 #include "common/hash_and_keys/hash_primitives.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
@@ -400,6 +401,9 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
         if (!val.init(table->cols[spec->value_col_idx], count)) return TENZZA_WIN_ERR_UNSUPPORTED_OP;
     }
 
+    const bool integerAvg = func == TENZZA_WIN_AVG && out->dtype == TENZZA_DTYPE_F64 &&
+                            wIsIntLike(val.col.dtype);
+    const uint64_t avgScale = integerAvg ? table->cols[spec->value_col_idx]._reserved_m2 : 0ull;
     // Validate output dtype contract.
     const bool outIsVarchar = (out->dtype == TENZZA_DTYPE_VARCHAR);
     if (func == TENZZA_WIN_MIN_ROW_ID || func == TENZZA_WIN_MAX_ROW_ID ||
@@ -1241,7 +1245,17 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                 }
                 present = true;
                 outLo = cnt;
-            } else if (func == TENZZA_WIN_SUM_I128) {
+            } else if (func == TENZZA_WIN_SUM_I128 || integerAvg) {
+                auto emitSum = [&](SemI128 sum, uint64_t cnt) {
+                    if (!cnt) return;
+                    present = true;
+                    if (integerAvg) {
+                        outLo = std::bit_cast<uint64_t>(windowIntegerAverage(sum.lo, sum.hi, cnt, avgScale));
+                    } else {
+                        outLo = sum.lo;
+                        outHi = uint64_t(sum.hi);
+                    }
+                };
                 if (excludeKind == 0u && lower == begin) {
                     if (limit < runHi) { runHi = begin; runI128 = {0ull, 0ll}; runCnt = 0ull; }
                     while (runHi < limit) {
@@ -1255,7 +1269,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                         runI128 = next;
                         ++runCnt;
                     }
-                    if (runCnt > 0ull) { present = true; outLo = runI128.lo; outHi = uint64_t(runI128.hi); }
+                    emitSum(runI128, runCnt);
                 } else {
                     SemI128 sum{0ull, 0ll};
                     uint64_t cnt = 0ull;
@@ -1271,7 +1285,7 @@ int32_t evalWindowExtended(const Table *table, const Spec *spec, const Ext *ext,
                         sum = next;
                         ++cnt;
                     }
-                    if (cnt > 0ull) { present = true; outLo = sum.lo; outHi = uint64_t(sum.hi); }
+                    emitSum(sum, cnt);
                 }
             } else if (func == TENZZA_WIN_SUM_F64 || func == TENZZA_WIN_AVG) {
                 const bool discreteAvg = (func == TENZZA_WIN_AVG && out->dtype == TENZZA_DTYPE_I64);
