@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// The ASOF partition lowering change is licensed under LicenseRef-MITNAR-1.0.
 // Native GPU relational fragment executor:
 //   - CanLowerLogicalPlanToExec
 //   - LowerLogicalPlanToExecTree
@@ -8,6 +9,7 @@
 
 #include "executor/fragment_executor.hpp"
 
+#include "planner/asof_partition_policy.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
 #include "planner/func_alias_canonical.hpp"
@@ -751,6 +753,7 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->join_conditions.push_back(std::move(spec));
         }
         if (n_asof_ineq != 1u) { fail_reason = "ASOF JOIN requires exactly 1 inequality condition"; return nullptr; }
+        BindAsofPartitionNulls(context, join, node->join_conditions);
         return FinishLowerChildren(context, op, std::move(node), 2u,
                                    "LogicalAsofJoin must have exactly 2 children", fail_reason);
     }
