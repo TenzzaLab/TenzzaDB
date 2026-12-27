@@ -5,6 +5,7 @@
 // registers in L2-resident tile register banks), and multi-stage VARCHAR streaming.
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "common/try_evaluation.hpp"
 #include "expr/expr_bytecode_vm.hpp"
 #include "expr/expr_compressed_reader.hpp"
 #include "expr/expr_wide_cast.hpp"
@@ -1768,9 +1769,13 @@ int32_t DispatchMicroTileImpl(const TenzzaExprProgramDesc *prog,
         comp_fallback_out = true;
         return TENZZA_EXPR_OK;
     }
-    if (h_status->overflow != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+    // Only a completed fixed-width pass has a full output bitmap. The kernel
+    // clears validity for errors reaching the result register, including CASE
+    // and COALESCE selection. All other failures retain their original status.
+    const bool try_rows = (prog->flags & try_evaluation::kExprNullOnError) && dst_out->d_valid_bits;
+    if (h_status->overflow && !try_rows) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
     dst_out->row_count = row_count;
-    dst_out->has_nulls = (h_status->any_null != 0u) ? 1u : 0u;
+    dst_out->has_nulls = (h_status->any_null || h_status->overflow) ? 1u : 0u;
     return TENZZA_EXPR_OK;
 }
 

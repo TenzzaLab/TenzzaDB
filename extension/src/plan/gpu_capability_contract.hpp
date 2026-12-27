@@ -1501,19 +1501,9 @@ inline ExprGpuCapability ClassifyExprLeafCapability(
             return ExprGpuCapability::UNSUPPORTED;
         }
         const ExprGpuCapability child_cap = detail::ClassifyNodeOnly(*op.children[0], nullptr, opts);
-        if (child_cap == ExprGpuCapability::NATIVE_GPU) {
-            return ExprGpuCapability::NATIVE_GPU;
-        }
-        if (child_cap == ExprGpuCapability::ALLOWED_MASKED_HOST) {
-            return ExprGpuCapability::ALLOWED_MASKED_HOST;
-        }
-        std::string ccoll;
-        if (!detail::HasNonBinaryCollationRecursive(op.children[0]->return_type, ccoll) &&
-            ResolveColumnType(op.children[0]->return_type).Supported()) {
-            return ExprGpuCapability::ALLOWED_MASKED_HOST;
-        }
-        detail::SetReason(reason_out, "Unsupported OPERATOR_TRY child type/collation");
-        return ExprGpuCapability::UNSUPPORTED;
+        if (child_cap != ExprGpuCapability::UNSUPPORTED) return child_cap;
+        return detail::AllSubtreeTypesBridgeSupportedBinary(*op.children[0], opts, reason_out)
+                   ? ExprGpuCapability::ALLOWED_MASKED_HOST : ExprGpuCapability::UNSUPPORTED;
     }
     return detail::ClassifyNodeOnly(expr, reason_out, opts);
 }

@@ -84,7 +84,7 @@ bool ExecuteLoweredProgramOnGpu(ExecRuntimeState &state, const DeviceTable &inpu
 
 bool TryEvalViaExprProgramLowerer(ExecRuntimeState &state, const DeviceTable &input,
                                   const Expression &expr, ExprLoweringSite site,
-                                  DeviceColumn &out_col);
+                                  DeviceColumn &out_col, bool isolate_errors = false);
 
 bool ExprContainsColumnOrBoundRef(const Expression &expr);
 bool ContainsErrorFunction(const Expression &expr);

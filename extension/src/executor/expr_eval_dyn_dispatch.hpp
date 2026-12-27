@@ -53,25 +53,18 @@ private:
     ScopedActiveFilterMaskGuard &operator=(const ScopedActiveFilterMaskGuard &);
 };
 
-void EnterAllowedMaskedTryHostScope(const ExecRuntimeState &state);
-void LeaveAllowedMaskedTryHostScope(const ExecRuntimeState &state);
+bool SwapMaskedTryScope(const ExecRuntimeState &state, bool enabled);
 bool IsInsideAllowedMaskedTryHostScope(const ExecRuntimeState &state);
 
 class ScopedAllowMaskedTryHostGuard {
+    const ExecRuntimeState &state;
+    bool entered;
 public:
-    ScopedAllowMaskedTryHostGuard(const ExecRuntimeState &state, bool enable)
-        : state_(state), active_(enable) {
-        if (active_) EnterAllowedMaskedTryHostScope(state_);
-    }
-    ~ScopedAllowMaskedTryHostGuard() {
-        if (active_) LeaveAllowedMaskedTryHostScope(state_);
-    }
-
-private:
-    const ExecRuntimeState &state_;
-    bool active_;
-    ScopedAllowMaskedTryHostGuard(const ScopedAllowMaskedTryHostGuard &);
-    ScopedAllowMaskedTryHostGuard &operator=(const ScopedAllowMaskedTryHostGuard &);
+    ScopedAllowMaskedTryHostGuard(const ExecRuntimeState &s, bool enable)
+        : state(s), entered(enable && !SwapMaskedTryScope(s, true)) {}
+    ~ScopedAllowMaskedTryHostGuard() { if (entered) SwapMaskedTryScope(state, false); }
+    ScopedAllowMaskedTryHostGuard(const ScopedAllowMaskedTryHostGuard &) = delete;
+    ScopedAllowMaskedTryHostGuard &operator=(const ScopedAllowMaskedTryHostGuard &) = delete;
 };
 
 // ---------------------------------------------------------------------------
@@ -91,13 +84,16 @@ bool TryRunDynOpOnGpu(ExecRuntimeState &state, const DeviceTable &input, uint8_t
 bool TryDispatchDynScalarOpTableOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                       const BoundFunctionExpression &fn, const std::string &lname,
                                       ExprLoweringSite site, const DynScalarOpSpec *table,
-                                      size_t count, DeviceColumn &out_col);
+                                      size_t count, DeviceColumn &out_col, bool try_temporal = false);
 
 // ---------------------------------------------------------------------------
 // 3. Compiled Scalar, String, Temporal, Cast & Regex Extension Entrypoints
 //    (implemented in expr_eval_scalar_ext.cpp)
 // ---------------------------------------------------------------------------
 
+bool TryEvalNullableTemporalOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                  const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                  DeviceColumn &out_col);
 bool TryQueryFixedSessionTz(ClientContext &client, int32_t &offset_min_out, uint8_t &tz_id_out,
                             std::string &tz_name_out);
 bool RunTzdbZoneEvalOnGpu(ExecRuntimeState &state, const DeviceColumn &src, int32_t op_kind,

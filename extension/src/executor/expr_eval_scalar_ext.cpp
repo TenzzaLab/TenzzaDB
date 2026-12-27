@@ -4,6 +4,7 @@
 // Strict -std=c++11.
 
 #include "executor/expr_eval_dyn_dispatch.hpp"
+#include "../../../engine/common/try_evaluation.hpp"
 
 #include "abi/column_bridge.hpp"
 #include "abi/m6_longtail_loader.hpp"
@@ -87,19 +88,10 @@ struct StateSlotMap {
         if (next_v != empty_v) { entries.push_back(std::make_pair(&s, next_v)); active.fetch_add(1u, std::memory_order_release); }
         return empty_v;
     }
-    void AddDelta(const ExecRuntimeState &s, int delta) {
-        std::lock_guard<std::mutex> lk(mu);
-        for (size_t i = 0u; i < entries.size(); ++i) {
-            if (entries[i].first != &s) continue;
-            if ((entries[i].second += delta) <= 0) { entries[i] = entries.back(); entries.pop_back(); active.fetch_sub(1u, std::memory_order_release); }
-            return;
-        }
-        if (delta > 0) { entries.push_back(std::make_pair(&s, delta)); active.fetch_add(1u, std::memory_order_release); }
-    }
 };
 
 StateSlotMap<const DeviceTable *> g_active_masks;
-StateSlotMap<int> g_try_host_depths;
+StateSlotMap<bool> g_try_host;
 
 bool FinishCastIfNeeded(ExecRuntimeState &state, DeviceColumn &res, const LogicalType &target,
                         DeviceColumn &out_col) {
@@ -697,11 +689,12 @@ bool TryEvalTemporalExtractUnifiedOnGpu(ExecRuntimeState &state, const DeviceTab
 
 bool TryEvalTemporalExtOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                              const BoundFunctionExpression &fn, const std::string &lname,
-                             ExprLoweringSite site, DeviceColumn &out_col) {
+                             ExprLoweringSite site, DeviceColumn &out_col, bool try_rows = false) {
     auto run_te = [&](const std::vector<const DeviceColumn *> &args, const char *p, uint32_t sub,
                       const LogicalType &lt, TenzzaDType dt, const char *tag, DeviceColumn &out) {
         return TryRunDynOpOnGpu(state, input, static_cast<uint8_t>(TENZZA_STR_DYN_TEMPORAL_EXT),
-                                args, p, sub, lt, dt, tag, out);
+                                args, p, sub, lt, dt, tag, out, true,
+                                try_rows ? ::tenzza::try_evaluation::kTemporalNullOnError : 0ULL);
     };
 
     // 1. age(ts1, ts2) -> INTERVAL
@@ -1427,9 +1420,9 @@ bool TryEvalDayMonthPiDecimalRoundOnGpu(ExecRuntimeState &state, const DeviceTab
 const DeviceTable *PushActiveFilterMask(const ExecRuntimeState &s, const DeviceTable &t) { return g_active_masks.Swap(s, &t, nullptr); }
 void PopActiveFilterMask(const ExecRuntimeState &s, const DeviceTable *prev) { (void)g_active_masks.Swap(s, prev, nullptr); }
 const DeviceTable *GetActiveFilterMaskTable(const ExecRuntimeState &s) { return g_active_masks.Get(s, nullptr); }
-void EnterAllowedMaskedTryHostScope(const ExecRuntimeState &s) { g_try_host_depths.AddDelta(s, 1); }
-void LeaveAllowedMaskedTryHostScope(const ExecRuntimeState &s) { g_try_host_depths.AddDelta(s, -1); }
-bool IsInsideAllowedMaskedTryHostScope(const ExecRuntimeState &s) { return g_try_host_depths.Get(s, 0) > 0; }
+
+bool SwapMaskedTryScope(const ExecRuntimeState &s, bool enabled) { return g_try_host.Swap(s, enabled, false); }
+bool IsInsideAllowedMaskedTryHostScope(const ExecRuntimeState &s) { return g_try_host.Get(s, false); }
 
 bool IsDynamicIntArgType(const LogicalType &t) {
     const LogicalTypeId id = t.id();
@@ -1534,10 +1527,11 @@ bool TryRunDynOpOnGpu(ExecRuntimeState &state, const DeviceTable &input, uint8_t
 bool TryDispatchDynScalarOpTableOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                       const BoundFunctionExpression &fn, const std::string &lname,
                                       ExprLoweringSite site, const DynScalarOpSpec *table,
-                                      size_t count, DeviceColumn &out_col) {
+                                      size_t count, DeviceColumn &out_col, bool try_temporal) {
     const size_t arity = fn.children.size();
     for (size_t i = 0u; i < count; ++i) {
         const DynScalarOpSpec &sp = table[i];
+        if (try_temporal && sp.mode != TENZZA_STR_DYN_TEMPORAL_EXT) continue;
         if (arity < sp.min_args || arity > sp.max_args || lname != sp.name) continue;
         LogicalType gpu_lt; TenzzaDType gpu_dt = TENZZA_DTYPE_I64;
         if (!ResolveDynRetType(fn.return_type, sp.ret_kind, gpu_lt, gpu_dt)) continue;
@@ -1597,7 +1591,8 @@ bool TryDispatchDynScalarOpTableOnGpu(ExecRuntimeState &state, const DeviceTable
 
         DeviceColumn res;
         return TryRunDynOpOnGpu(state, input, sp.mode, args, h_sep, sep_len, gpu_lt, gpu_dt,
-                                sp.variant_tag, res) &&
+                                sp.variant_tag, res, true,
+                                try_temporal ? ::tenzza::try_evaluation::kTemporalNullOnError : 0ULL) &&
                FinishCastIfNeeded(state, res, fn.return_type, out_col);
     }
     return false;
@@ -1909,6 +1904,15 @@ bool TryEvalDynamicStrftimeOnGpu(ExecRuntimeState &state, const DeviceColumn &te
     out_col = AdoptRawViewToOwnedColumnOnGpu(rg, out_ltype, TENZZA_DTYPE_VARCHAR, state.device_id);
     state.RecordVariant("expr.strftime_dyn", "expr_strftime"); state.RecordKernelLaunch(1ULL);
     return true;
+}
+
+bool TryEvalNullableTemporalOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                  const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                  DeviceColumn &out_col) {
+    const auto name = CanonicalFuncName(fn);
+    return TryDispatchDynScalarOpTableOnGpu(state, input, fn, name, site, kPreKeyDynOps,
+                                            sizeof(kPreKeyDynOps) / sizeof(kPreKeyDynOps[0]), out_col, true) ||
+           TryEvalTemporalExtOnGpu(state, input, fn, name, site, out_col, true);
 }
 
 bool TryEvalIntervalExtractAllUnitsOnGpu(ExecRuntimeState &state, const DeviceTable &input,

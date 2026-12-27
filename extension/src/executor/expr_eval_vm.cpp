@@ -2,6 +2,7 @@
 // Native GPU expression VM, string op runners, runtime state helpers,
 // cast/decimal scaling, and join residual lowering. Strict -std=c++11.
 
+#include "../../../engine/common/try_evaluation.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/primitives_loader.hpp"
 #include "abi/string_expr_loader.hpp"
@@ -68,6 +69,20 @@ void CheckNonBinaryCollationOrThrow(const Expression &e) {
 
 namespace dyn_dispatch {
 
+// DuckDB 1.3.0 replays failed TRY children into a one-row vector at the
+// original selection index. COALESCE scatters to that index, and CASE can
+// forward its result vector directly to an arm. Rebase only those replays.
+static bool NeedsRebasedTryReplay(const Expression &expr, bool replay_output = false) {
+    if (replay_output && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) return true;
+    const bool forwards = expr.GetExpressionType() == ExpressionType::OPERATOR_TRY ||
+        (replay_output && expr.GetExpressionClass() == ExpressionClass::BOUND_CASE);
+    bool needed = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!needed) needed = NeedsRebasedTryReplay(child, forwards);
+    });
+    return needed;
+}
+
 DeviceColumn ExecuteHostExprSlabsOnDuckDb(ExecRuntimeState &state, const Expression &leaf_expr,
                                           const std::vector<const DeviceColumn *> &child_cols,
                                           const std::vector<LogicalType> &child_types,
@@ -84,7 +99,9 @@ DeviceColumn ExecuteHostExprSlabsOnDuckDb(ExecRuntimeState &state, const Express
     if (!in_types.empty()) in_chunk.Initialize(Allocator::Get(state.exec_ctx.client), in_types);
     out_chunk.Initialize(Allocator::Get(state.exec_ctx.client), out_types);
 
-    const uint64_t batch_cap = static_cast<uint64_t>(STANDARD_VECTOR_SIZE), slab_cap = batch_cap * 64ULL;
+    const uint64_t slab_cap = static_cast<uint64_t>(STANDARD_VECTOR_SIZE) * 64ULL;
+    const bool rebase = leaf_expr.GetExpressionType() == ExpressionType::OPERATOR_TRY && NeedsRebasedTryReplay(leaf_expr);
+    const uint64_t batch_cap = rebase ? 1ULL : static_cast<uint64_t>(STANDARD_VECTOR_SIZE);
     std::vector<HostColumnSlab> slabs(child_cols.size());
     for (uint64_t soff = 0ULL; soff < total_rows; soff += slab_cap) {
         const uint64_t srows = std::min<uint64_t>(slab_cap, total_rows - soff);
@@ -725,7 +742,7 @@ bool ExecuteLoweredProgramOnGpu(ExecRuntimeState &state, const DeviceTable &inpu
 }
 
 bool TryEvalViaExprProgramLowerer(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
-                                  ExprLoweringSite site, DeviceColumn &out_col) {
+                                  ExprLoweringSite site, DeviceColumn &out_col, bool isolate_errors) {
     if (RequiresRecursiveGpuEval(expr)) return false;
     ExprLoweringOptions opts; opts.site = site;
     for (size_t c = 0u; c < input.columns.size(); ++c) opts.external_input_types.push_back(input.columns[c].logical_type);
@@ -733,6 +750,10 @@ bool TryEvalViaExprProgramLowerer(ExecRuntimeState &state, const DeviceTable &in
     if (!lowered.ok) {
         if (lowered.fail_code == TENZZA_EXPR_ERR_NON_BINARY_COLLATION) throw NotImplementedException("NON_BINARY_COLLATION: " + lowered.error);
         return false;
+    }
+    if (isolate_errors) {
+        if (lowered.produces_varchar || lowered.inputs.empty() || !lowered.string_ops.empty()) return false;
+        lowered.program.flags |= ::tenzza::try_evaluation::kExprNullOnError;
     }
     return ExecuteLoweredProgramOnGpu(state, input, lowered, expr.return_type, out_col);
 }
@@ -903,8 +924,14 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state, const TenzzaExprPr
     DeviceColumn dst = AllocateDeviceColumn(out_logical_type, out_dt, n, max_vc, true, state.device_id);
     TenzzaColumnView dv = dst.MakeMutableView();
     const fused_stage_op::FusedStageExecContext sc(state);
-    const fused_stage_op::RuntimeExprDispatchPlan dp = fused_stage_op::ResolveRuntimeExprDispatchPlan(
+    auto dp = fused_stage_op::ResolveRuntimeExprDispatchPlan(
         sc, eff, wide, fused_stage_op::HasScaledDecimalToF64Cast(eff), allow_e5, tiny_ok, n, hint);
+    if (eff.flags & ::tenzza::try_evaluation::kExprNullOnError) {
+        // Only E4 publishes a complete bitmap for checked failures. Keep the
+        // tier flag, input remapping and compressed-column retry of this stage.
+        dp.expr_tier = ExprExecTier::E3BytecodeVM;
+        dp.use_e4_microtile = true;
+    }
     const fused_stage_op::CompiledExprStageResult sr =
         fused_stage_op::ExecuteCompiledExprStage(sc, dp, api, eff, cins, ivs, any_fx_ref, dst, dv);
 

@@ -1753,11 +1753,6 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
             return acc;
         }
         if (et == ExpressionType::OPERATOR_TRY && op.children.size() == 1u) {
-            plan::ExprCapabilityOptions to; to.reject_volatile = false;
-            const bool allow_th = op.children[0] &&
-                                  plan::ClassifyExprGpuCapability(*op.children[0], nullptr, to) == plan::ExprGpuCapability::UNSUPPORTED &&
-                                  plan::ClassifyExprGpuCapability(op, nullptr, to) == plan::ExprGpuCapability::ALLOWED_MASKED_HOST;
-            dyn_dispatch::ScopedAllowMaskedTryHostGuard g(state, allow_th);
             return TryEvalBoundOperatorTryOnGpu(state, input, op, csite);
         }
         throw NotImplementedException("Unsupported BoundOperatorExpression: " + op.ToString());
@@ -1827,7 +1822,8 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
     }
     case ExpressionClass::BOUND_CASE: {
         const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
-        bool sel = ce.IsVolatile() || (ce.else_expr && (ContainsErrorFunction(*ce.else_expr) || ExprCanThrowInCaseBranch(*ce.else_expr)));
+        bool sel = dyn_dispatch::IsInsideAllowedMaskedTryHostScope(state) || ce.IsVolatile() ||
+                   (ce.else_expr && (ContainsErrorFunction(*ce.else_expr) || ExprCanThrowInCaseBranch(*ce.else_expr)));
         for (size_t i = 0u; !sel && i < ce.case_checks.size(); ++i) {
             const BoundCaseCheck &chk = ce.case_checks[i];
             if ((chk.then_expr && (ContainsErrorFunction(*chk.then_expr) || ExprCanThrowInCaseBranch(*chk.then_expr))) ||
