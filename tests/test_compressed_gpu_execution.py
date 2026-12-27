@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Concurrent cursor configuration changes are licensed under LicenseRef-MITNAR-1.0.
 """AC-C4 compressed GPU execution, sparse-RG pruner, concurrency & eviction test suite.
 
 Exercises all 6 mandatory AC-C4 verification areas on fast, deterministic synthetic
@@ -1543,7 +1544,7 @@ def test_item5_concurrent_four_way_execution(tmp_path: Path):
     workload: list[tuple[str, bool]] = [
         ("SELECT SUM(c_rle), COUNT(c_rle) FROM synth_conc", True),
         ("SELECT COUNT(*) FROM synth_conc WHERE s_fsst LIKE '%/item/001%'", True),
-        ("SELECT k_cat, AVG(STRLEN(s_fsst)), COUNT(*) FROM synth_conc WHERE s_fsst <> '' GROUP BY k_cat HAVING COUNT(*) > 100 ORDER BY 2 DESC LIMIT 10", True),
+        ("SELECT k_cat, AVG(STRLEN(s_fsst)), COUNT(*) FROM synth_conc WHERE s_fsst <> '' GROUP BY k_cat HAVING COUNT(*) > 100 ORDER BY 2 DESC, k_cat LIMIT 10", True),
         ("SELECT k_cat, s_dict, COUNT(*) AS c FROM synth_conc WHERE k_rg >= 230000 AND k_rg <= 240000 AND s_dict <> '' GROUP BY k_cat, s_dict ORDER BY c DESC LIMIT 10", False),
         ("SELECT rid, ts_col, s_dict FROM synth_conc WHERE s_dict <> '' ORDER BY ts_col DESC LIMIT 10", True),
         ("SELECT rid, k_rg, s_dict FROM synth_conc WHERE k_rg = 450000", True),
@@ -1571,6 +1572,10 @@ def test_item5_concurrent_four_way_execution(tmp_path: Path):
         def worker(tid: int) -> None:
             cur = shared_conn.cursor()
             try:
+                # DuckDB cursors own independent client settings. Opt each
+                # worker into the same execution mode as its parent.
+                cur.execute("SET tenzza_execution_mode='auto'")
+                cur.execute(f"SET tenzza_device='{_GPU_DEVICE}'")
                 barrier.wait(timeout=15.0)
                 for round_idx in range(3):
                     for step in range(len(workload)):
@@ -1598,6 +1603,8 @@ def test_item5_concurrent_four_way_execution(tmp_path: Path):
                                     f"Thread {tid} round {round_idx} count mismatch on {sql}: "
                                     f"act={actual[:3]} exp={expected[:3]}"
                                 )
+                status = tenzza.status(cur)
+                assert status["native_query_executions"] > 0, (tid, status)
             except Exception as exc:
                 with err_lock:
                     errors.append(f"worker-{tid}: {type(exc).__name__}: {exc}")
