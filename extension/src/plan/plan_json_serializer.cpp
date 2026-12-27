@@ -27,7 +27,9 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 
+#include <cstring>
 #include <type_traits>
+#include <vector>
 
 namespace duckdb {
 namespace tenzza {
@@ -642,6 +644,596 @@ string PlanJsonSerializer::CreatePlanJson(const LogicalOperator &root) {
 	JsonWriter writer(output);
 	AppendOperator(writer, root);
 	return output;
+}
+
+namespace {
+
+void SelectPrimaryExecNodeImpl(const ExecNode &n, int depth, const ExecNode *&best, int &best_score) {
+	if (depth > 64) {
+		return;
+	}
+	const PhysicalNodePlan &p = n.phys_plan;
+	if (p.cost_selected) {
+		const bool hc = p.unified_cost_selected_ms > 0.0 || p.unified_cost_alt_ms > 0.0 ||
+		                !p.unified_cost_alt_strategy.empty();
+		const bool br = (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN ||
+		                 n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::CROSS_PRODUCT ||
+		                 n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ASOF_JOIN ||
+		                 n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY ||
+		                 n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT ||
+		                 n.kind == ExecNodeKind::SET_OP);
+		const int sc = (hc ? 100 : 0) + (br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) +
+		               (static_cast<int>(p.aot_gate_class) * 4) + (!p.distribution_policy.empty() ? 5 : 0) +
+		               (!p.shape_encoding_policy.empty() ? 3 : 0);
+		if (sc > best_score) {
+			best_score = sc;
+			best = &n;
+		}
+	}
+	for (size_t i = 0u; i < n.children.size(); ++i) {
+		if (n.children[i]) {
+			SelectPrimaryExecNodeImpl(*n.children[i], depth + 1, best, best_score);
+		}
+	}
+}
+
+void CollectExecPreorder(const ExecNode &n, int depth, std::vector<const ExecNode *> &out) {
+	if (depth > 128) {
+		return;
+	}
+	out.push_back(&n);
+	for (size_t i = 0u; i < n.children.size(); ++i) {
+		if (n.children[i]) {
+			CollectExecPreorder(*n.children[i], depth + 1, out);
+		}
+	}
+}
+
+bool ExecSubtreeContains(const ExecNode *root, const ExecNode *target, int depth) {
+	if (root == nullptr || target == nullptr || depth > 128) {
+		return false;
+	}
+	if (root == target) {
+		return true;
+	}
+	for (size_t i = 0u; i < root->children.size(); ++i) {
+		if (root->children[i] && ExecSubtreeContains(root->children[i].get(), target, depth + 1)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool ExecNodeMatchesLogicalOp(const string &op_name, const ExecNode &node) {
+	if (op_name.empty()) {
+		return false;
+	}
+	if (TenzzaOperatorName(node.original_type) == op_name) {
+		return true;
+	}
+	switch (node.kind) {
+	case ExecNodeKind::SEQ_SCAN:
+	case ExecNodeKind::DIRECT_STORAGE_SCAN:
+		return op_name == "TABLE_SCAN";
+	case ExecNodeKind::AGGREGATE:
+		return op_name == "HASH_GROUP_BY" || op_name == "AGGREGATE";
+	case ExecNodeKind::FILTER:
+		return op_name == "FILTER";
+	case ExecNodeKind::PROJECTION:
+		return op_name == "PROJECTION";
+	case ExecNodeKind::ORDER_BY:
+		return op_name == "ORDER_BY";
+	case ExecNodeKind::TOP_N:
+		return op_name == "TOP_N";
+	case ExecNodeKind::LIMIT:
+		return op_name == "LIMIT";
+	case ExecNodeKind::COMPARISON_JOIN:
+	case ExecNodeKind::DELIM_JOIN:
+	case ExecNodeKind::ANY_JOIN:
+		return op_name == "JOIN";
+	case ExecNodeKind::ASOF_JOIN:
+		return op_name == "JOIN" || op_name == "ASOF_JOIN";
+	case ExecNodeKind::CROSS_PRODUCT:
+		return op_name == "CROSS_PRODUCT" || op_name == "JOIN";
+	case ExecNodeKind::WINDOW:
+		return op_name == "WINDOW";
+	case ExecNodeKind::DISTINCT:
+		return op_name == "DISTINCT";
+	case ExecNodeKind::SET_OP:
+		return op_name == "UNION" || op_name == "EXCEPT" || op_name == "INTERSECT" || op_name == "SET_OP";
+	case ExecNodeKind::DELIM_GET:
+		return op_name == "COLUMN_DATA_SCAN" || op_name == "DELIM_GET";
+	case ExecNodeKind::MATERIALIZED_CTE:
+		return op_name == "MATERIALIZED_CTE";
+	case ExecNodeKind::CTE_REF:
+		return op_name == "CTE_REF";
+	case ExecNodeKind::CHUNK_GET:
+		return op_name == "CHUNK_GET";
+	case ExecNodeKind::DUMMY_SCAN:
+		return op_name == "DUMMY_SCAN";
+	case ExecNodeKind::EMPTY_RESULT:
+		return op_name == "EMPTY_RESULT";
+	case ExecNodeKind::EXPRESSION_GET:
+		return op_name == "EXPRESSION_GET";
+	}
+	return false;
+}
+
+bool IsOverlayAttrKey(const string &k) {
+	return k == "aot_gate_class" || k == "data_feature_trust" || k == "owner_component" ||
+	       k == "dispatch" || k == "scan_dispatch" || k == "agg_dispatch" ||
+	       k == "join_dispatch" || k == "window_dispatch" || k == "sort_dispatch" ||
+	       k == "distinct_dispatch" || k == "setop_dispatch";
+}
+
+void SkipJsonWs(const string &s, size_t &pos) {
+	while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) {
+		++pos;
+	}
+}
+
+int HexDigitValue(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+	if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+	return -1;
+}
+
+bool ParseJsonStringToken(const string &s, size_t &pos, string *decoded_out) {
+	if (pos >= s.size() || s[pos] != '"') {
+		return false;
+	}
+	++pos;
+	if (decoded_out) {
+		decoded_out->clear();
+	}
+	while (pos < s.size()) {
+		const char c = s[pos++];
+		if (c == '"') {
+			return true;
+		}
+		if (c == '\\') {
+			if (pos >= s.size()) {
+				return false;
+			}
+			const char esc = s[pos++];
+			if (esc == 'u') {
+				if (pos + 4u > s.size()) {
+					return false;
+				}
+				int code = 0;
+				for (size_t i = 0u; i < 4u; ++i) {
+					const int d = HexDigitValue(s[pos + i]);
+					if (d < 0) {
+						return false;
+					}
+					code = (code << 4) | d;
+				}
+				pos += 4u;
+				if (decoded_out) {
+					decoded_out->push_back(code < 0x80 ? static_cast<char>(code) : '?');
+				}
+			} else if (decoded_out) {
+				switch (esc) {
+				case '"': decoded_out->push_back('"'); break;
+				case '\\': decoded_out->push_back('\\'); break;
+				case '/': decoded_out->push_back('/'); break;
+				case 'b': decoded_out->push_back('\b'); break;
+				case 'f': decoded_out->push_back('\f'); break;
+				case 'n': decoded_out->push_back('\n'); break;
+				case 'r': decoded_out->push_back('\r'); break;
+				case 't': decoded_out->push_back('\t'); break;
+				default: decoded_out->push_back(esc); break;
+				}
+			}
+		} else if (decoded_out) {
+			decoded_out->push_back(c);
+		}
+	}
+	return false;
+}
+
+bool SkipJsonValueToken(const string &s, size_t &pos, int depth) {
+	if (depth > 256) {
+		return false;
+	}
+	SkipJsonWs(s, pos);
+	if (pos >= s.size()) {
+		return false;
+	}
+	const char c = s[pos];
+	if (c == '"') {
+		return ParseJsonStringToken(s, pos, nullptr);
+	}
+	if (c == '{') {
+		++pos;
+		SkipJsonWs(s, pos);
+		if (pos < s.size() && s[pos] == '}') {
+			++pos;
+			return true;
+		}
+		while (pos < s.size()) {
+			SkipJsonWs(s, pos);
+			if (!ParseJsonStringToken(s, pos, nullptr)) {
+				return false;
+			}
+			SkipJsonWs(s, pos);
+			if (pos >= s.size() || s[pos] != ':') {
+				return false;
+			}
+			++pos;
+			if (!SkipJsonValueToken(s, pos, depth + 1)) {
+				return false;
+			}
+			SkipJsonWs(s, pos);
+			if (pos >= s.size()) {
+				return false;
+			}
+			if (s[pos] == ',') {
+				++pos;
+				continue;
+			}
+			if (s[pos] == '}') {
+				++pos;
+				return true;
+			}
+			return false;
+		}
+		return false;
+	}
+	if (c == '[') {
+		++pos;
+		SkipJsonWs(s, pos);
+		if (pos < s.size() && s[pos] == ']') {
+			++pos;
+			return true;
+		}
+		while (pos < s.size()) {
+			if (!SkipJsonValueToken(s, pos, depth + 1)) {
+				return false;
+			}
+			SkipJsonWs(s, pos);
+			if (pos >= s.size()) {
+				return false;
+			}
+			if (s[pos] == ',') {
+				++pos;
+				continue;
+			}
+			if (s[pos] == ']') {
+				++pos;
+				return true;
+			}
+			return false;
+		}
+		return false;
+	}
+	if (c == 't') {
+		if (s.compare(pos, 4u, "true") == 0) {
+			pos += 4u;
+			return true;
+		}
+		return false;
+	}
+	if (c == 'f') {
+		if (s.compare(pos, 5u, "false") == 0) {
+			pos += 5u;
+			return true;
+		}
+		return false;
+	}
+	if (c == 'n') {
+		if (s.compare(pos, 4u, "null") == 0) {
+			pos += 4u;
+			return true;
+		}
+		return false;
+	}
+	if (c == '-' || (c >= '0' && c <= '9')) {
+		if (c == '-') {
+			++pos;
+		}
+		if (pos >= s.size()) {
+			return false;
+		}
+		if (s[pos] == '0') {
+			++pos;
+		} else if (s[pos] >= '1' && s[pos] <= '9') {
+			while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+				++pos;
+			}
+		} else {
+			return false;
+		}
+		if (pos < s.size() && s[pos] == '.') {
+			++pos;
+			if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+				return false;
+			}
+			while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+				++pos;
+			}
+		}
+		if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+			++pos;
+			if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
+				++pos;
+			}
+			if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+				return false;
+			}
+			while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+				++pos;
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
+struct JsonMemberSpan {
+	string key;
+	size_t val_start;
+	size_t val_end;
+};
+
+struct ExecOverlayContext {
+	const ExecNode &exec_root;
+	const ExecNode *primary_exec;
+	std::vector<const ExecNode *> preorder;
+	std::vector<bool> used;
+
+	explicit ExecOverlayContext(const ExecNode &root)
+	    : exec_root(root), primary_exec(PlanJsonSerializer::SelectPrimaryExecNode(root)) {
+		CollectExecPreorder(root, 0, preorder);
+		used.assign(preorder.size(), false);
+	}
+
+	size_t FindIndex(const ExecNode *ptr) const {
+		for (size_t i = 0u; i < preorder.size(); ++i) {
+			if (preorder[i] == ptr) {
+				return i;
+			}
+		}
+		return preorder.size();
+	}
+
+	const ExecNode *MatchChild(const string &op_name, const ExecNode *parent_nav, size_t child_idx) {
+		if (parent_nav != nullptr && child_idx < parent_nav->children.size() &&
+		    parent_nav->children[child_idx] &&
+		    ExecNodeMatchesLogicalOp(op_name, *parent_nav->children[child_idx])) {
+			const size_t idx = FindIndex(parent_nav->children[child_idx].get());
+			if (idx < used.size() && !used[idx]) {
+				used[idx] = true;
+				return preorder[idx];
+			}
+		}
+		if (parent_nav != nullptr) {
+			for (size_t i = 0u; i < preorder.size(); ++i) {
+				if (!used[i] && ExecNodeMatchesLogicalOp(op_name, *preorder[i]) &&
+				    ExecSubtreeContains(parent_nav, preorder[i], 0)) {
+					used[i] = true;
+					return preorder[i];
+				}
+			}
+		}
+		for (size_t i = 0u; i < preorder.size(); ++i) {
+			if (!used[i] && ExecNodeMatchesLogicalOp(op_name, *preorder[i])) {
+				used[i] = true;
+				return preorder[i];
+			}
+		}
+		return nullptr;
+	}
+};
+
+bool RewritePlanOperatorObject(const string &src, size_t &pos, bool is_root, size_t child_idx,
+                               const ExecNode *parent_nav, ExecOverlayContext &ctx, int depth,
+                               string &out) {
+	if (depth > 128) {
+		return false;
+	}
+	SkipJsonWs(src, pos);
+	if (pos >= src.size() || src[pos] != '{') {
+		return false;
+	}
+	++pos;
+	SkipJsonWs(src, pos);
+
+	std::vector<JsonMemberSpan> members;
+	if (pos < src.size() && src[pos] == '}') {
+		++pos;
+	} else {
+		while (pos < src.size()) {
+			SkipJsonWs(src, pos);
+			JsonMemberSpan mem;
+			if (!ParseJsonStringToken(src, pos, &mem.key)) {
+				return false;
+			}
+			SkipJsonWs(src, pos);
+			if (pos >= src.size() || src[pos] != ':') {
+				return false;
+			}
+			++pos;
+			SkipJsonWs(src, pos);
+			mem.val_start = pos;
+			if (!SkipJsonValueToken(src, pos, 0)) {
+				return false;
+			}
+			mem.val_end = pos;
+			members.push_back(std::move(mem));
+			SkipJsonWs(src, pos);
+			if (pos >= src.size()) {
+				return false;
+			}
+			if (src[pos] == ',') {
+				++pos;
+				continue;
+			}
+			if (src[pos] == '}') {
+				++pos;
+				break;
+			}
+			return false;
+		}
+	}
+
+	string op_name;
+	for (size_t i = 0u; i < members.size(); ++i) {
+		if (members[i].key == "op") {
+			size_t op_pos = members[i].val_start;
+			(void)ParseJsonStringToken(src, op_pos, &op_name);
+			break;
+		}
+	}
+
+	const ExecNode *nav_node = nullptr;
+	if (is_root) {
+		if (ExecNodeMatchesLogicalOp(op_name, ctx.exec_root)) {
+			nav_node = &ctx.exec_root;
+			if (!ctx.used.empty()) {
+				ctx.used[0] = true;
+			}
+		}
+	} else {
+		nav_node = ctx.MatchChild(op_name, parent_nav, child_idx);
+	}
+	const ExecNode *attr_node =
+	    is_root ? ctx.primary_exec : (nav_node != nullptr ? nav_node : (parent_nav != nullptr ? parent_nav : ctx.primary_exec));
+
+	JsonWriter writer(out);
+	out.push_back('{');
+	bool wrote_any = false;
+	bool wrote_attr = false;
+	auto emit_attr_fields = [&]() {
+		if (attr_node == nullptr) {
+			return;
+		}
+		const PhysicalNodePlan &pp = attr_node->phys_plan;
+		const char *dkey = ActiveDispatchFieldKey(attr_node->kind);
+		const char *dval = ActiveDispatchName(attr_node->kind, pp);
+		auto emit_kv = [&](const char *k, const char *v) {
+			if (wrote_any) {
+				out.push_back(',');
+			}
+			wrote_any = true;
+			writer << JsonString(string(k)) << ":" << JsonString(string(v));
+		};
+		emit_kv("aot_gate_class", ToString(pp.aot_gate_class));
+		emit_kv("data_feature_trust", ToString(pp.data_feature_trust));
+		emit_kv("owner_component", OwnerTag(pp.owner_component));
+		emit_kv("dispatch", dval);
+		if (std::strcmp(dkey, "dispatch") != 0) {
+			emit_kv(dkey, dval);
+		}
+	};
+
+	const ExecNode *child_parent_nav = (nav_node != nullptr) ? nav_node : parent_nav;
+	for (size_t i = 0u; i < members.size(); ++i) {
+		const JsonMemberSpan &m = members[i];
+		if (IsOverlayAttrKey(m.key)) {
+			if (!wrote_attr) {
+				emit_attr_fields();
+				wrote_attr = true;
+			}
+			continue;
+		}
+		if (m.key == "children") {
+			if (!wrote_attr) {
+				emit_attr_fields();
+				wrote_attr = true;
+			}
+			if (wrote_any) {
+				out.push_back(',');
+			}
+			wrote_any = true;
+			writer << "\"children\":[";
+			size_t cpos = m.val_start;
+			SkipJsonWs(src, cpos);
+			if (cpos >= m.val_end || src[cpos] != '[') {
+				return false;
+			}
+			++cpos;
+			SkipJsonWs(src, cpos);
+			size_t ci = 0u;
+			if (cpos < m.val_end && src[cpos] == ']') {
+				++cpos;
+			} else {
+				while (cpos < m.val_end) {
+					if (ci > 0u) {
+						out.push_back(',');
+					}
+					SkipJsonWs(src, cpos);
+					if (cpos < m.val_end && src[cpos] == '{') {
+						if (!RewritePlanOperatorObject(src, cpos, false, ci, child_parent_nav, ctx,
+						                               depth + 1, out)) {
+							return false;
+						}
+					} else {
+						const size_t el_start = cpos;
+						if (!SkipJsonValueToken(src, cpos, 0)) {
+							return false;
+						}
+						out.append(src, el_start, cpos - el_start);
+					}
+					++ci;
+					SkipJsonWs(src, cpos);
+					if (cpos >= m.val_end) {
+						return false;
+					}
+					if (src[cpos] == ',') {
+						++cpos;
+						continue;
+					}
+					if (src[cpos] == ']') {
+						++cpos;
+						break;
+					}
+					return false;
+				}
+			}
+			out.push_back(']');
+			continue;
+		}
+		if (wrote_any) {
+			out.push_back(',');
+		}
+		wrote_any = true;
+		writer << JsonString(m.key) << ":";
+		out.append(src, m.val_start, m.val_end - m.val_start);
+	}
+	if (!wrote_attr) {
+		emit_attr_fields();
+	}
+	out.push_back('}');
+	return true;
+}
+
+} // namespace
+
+const ExecNode *PlanJsonSerializer::SelectPrimaryExecNode(const ExecNode &exec_root) {
+	const ExecNode *best = nullptr;
+	int best_score = -1;
+	SelectPrimaryExecNodeImpl(exec_root, 0, best, best_score);
+	return best != nullptr ? best : &exec_root;
+}
+
+string PlanJsonSerializer::OverlayExecAttribution(const string &logical_plan_json, const ExecNode &exec_root) {
+	if (logical_plan_json.empty()) {
+		return logical_plan_json;
+	}
+	ExecOverlayContext ctx(exec_root);
+	string out;
+	out.reserve(logical_plan_json.size() + 256u);
+	size_t pos = 0u;
+	if (!RewritePlanOperatorObject(logical_plan_json, pos, true, 0u, nullptr, ctx, 0, out)) {
+		return logical_plan_json;
+	}
+	SkipJsonWs(logical_plan_json, pos);
+	if (pos != logical_plan_json.size()) {
+		return logical_plan_json;
+	}
+	return out;
 }
 
 std::string SerializeExecNodePlanJson(const ExecNode &root) {

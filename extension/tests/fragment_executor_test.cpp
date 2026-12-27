@@ -17,6 +17,7 @@
 #include "executor/aqe_runtime.hpp"
 #include "plan/exec_ir.hpp"
 #include "plan/expr_exec_plan.hpp"
+#include "plan/plan_json_serializer.hpp"
 #include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
@@ -1125,6 +1126,84 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
             threw_strict = true;
         }
         CHECK_TRUE(threw_strict, "AqeRuntimeDriver strict_invariant_check throws InternalException");
+
+        // Step-2 AQE rejection by IsAuthorizedTransition must leak 0 triggers into drv or out.
+        {
+            AqeRuntimeDriver step2_rej_drv(nullptr, nullptr, ExecutionTier::Tier1Base);
+            AqeFallbackPolicy rej_pol;
+            rej_pol.allow_side_swap = true;
+            rej_pol.allow_runtime_sip = true;
+            rej_pol.allow_hash_partition_fallback = false;
+            rej_pol.allow_morsel_chunking = false;
+            AqeBreakerObservation rej_obs;
+            rej_obs.base.actual_rows = 100000ULL;
+            rej_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+            rej_obs.current_use_sip_bloom = false;
+            rej_obs.current_swap_join_sides = false;
+            rej_obs.measured_bloom_pass_ratio = 0.2;
+            rej_obs.strict_invariant_check = false;
+            AqeReplanOutcome rej_out;
+            CHECK_TRUE(!step2_rej_drv.EvaluateBreakerReplan(br, rej_pol, rej_obs, rej_out) &&
+                           rej_out.authorization_rejected && rej_out.triggers.empty() &&
+                           step2_rej_drv.RecordedTriggers().empty(),
+                       "Step-2 rejected AQE transition leaks 0 triggers into driver or outcome");
+        }
+
+        // Authorized Step-2 join_side_swap emits directional from_strategy != to_strategy.
+        {
+            AqeRuntimeDriver step2_ok_drv(nullptr, nullptr, ExecutionTier::Tier2Spec);
+            AqeFallbackPolicy ok_pol;
+            ok_pol.allow_side_swap = true;
+            ok_pol.allow_runtime_sip = false;
+            ok_pol.allow_hash_partition_fallback = false;
+            ok_pol.allow_morsel_chunking = false;
+            AqeBreakerObservation ok_obs;
+            ok_obs.base.actual_rows = 100000ULL;
+            ok_obs.current_join_strategy = JoinStrategy::HashJoinMaterialized;
+            ok_obs.current_swap_join_sides = false;
+            AqeReplanOutcome ok_out;
+            CHECK_TRUE(step2_ok_drv.EvaluateBreakerReplan(br, ok_pol, ok_obs, ok_out) &&
+                           !ok_out.authorization_rejected && ok_out.decision.swap_join_build_side &&
+                           ok_out.triggers.size() == 1u &&
+                           step2_ok_drv.RecordedTriggers().size() == 1u &&
+                           ok_out.triggers[0].trigger_kind == "join_side_swap" &&
+                           ok_out.triggers[0].from_strategy == "HashJoinMaterialized:rhs_build" &&
+                           ok_out.triggers[0].to_strategy == "HashJoinMaterialized:lhs_build" &&
+                           ok_out.triggers[0].from_strategy != ok_out.triggers[0].to_strategy,
+                       "Authorized Step-2 join_side_swap emits directional rhs_build->lhs_build trigger");
+        }
+
+        // PlanJsonSerializer::OverlayExecAttribution preserves op/params/children & stamps real attribution.
+        {
+            auto agg = duckdb::make_shared_ptr<ExecNode>();
+            agg->kind = ExecNodeKind::AGGREGATE;
+            agg->original_type = duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+            agg->phys_plan.cost_selected = true;
+            agg->phys_plan.agg_dispatch = AggDispatchKind::FusedExprAgg;
+            agg->phys_plan.aot_gate_class = AotGateClass::DataFeatureDependent;
+            agg->phys_plan.data_feature_trust = DataFeatureTrust::HardDomainBound;
+            agg->phys_plan.owner_component = OwnerComponent::OptimizerRoute;
+            auto proj = duckdb::make_shared_ptr<ExecNode>();
+            proj->kind = ExecNodeKind::PROJECTION;
+            proj->original_type = duckdb::LogicalOperatorType::LOGICAL_PROJECTION;
+            proj->phys_plan.cost_selected = true;
+            proj->children.push_back(agg);
+            const std::string raw =
+                "{\"op\":\"PROJECTION\",\"params\":{\"lit\":\"{\\\"aot_gate_class\\\":\\\"None\\\"}\"},"
+                "\"aot_gate_class\":\"None\",\"data_feature_trust\":\"UnverifiedEstimate\","
+                "\"owner_component\":\"[OWNER:PLAN_ADMIT]\",\"dispatch\":\"Standard\","
+                "\"children\":[{\"op\":\"HASH_GROUP_BY\",\"params\":{\"groups\":[]},"
+                "\"aot_gate_class\":\"None\",\"data_feature_trust\":\"UnverifiedEstimate\","
+                "\"owner_component\":\"[OWNER:PLAN_ADMIT]\",\"dispatch\":\"StandardAgg\",\"children\":[]}]}";
+            const std::string out_json = PlanJsonSerializer::OverlayExecAttribution(raw, *proj);
+            CHECK_TRUE(out_json.find("\"lit\":\"{\\\"aot_gate_class\\\":\\\"None\\\"}\"") != std::string::npos &&
+                           out_json.find("\"agg_dispatch\":\"FusedExprAgg\"") != std::string::npos &&
+                           out_json.find("\"aot_gate_class\":\"DataFeatureDependent\"") != std::string::npos &&
+                           out_json.find("\"data_feature_trust\":\"HardDomainBound\"") != std::string::npos &&
+                           out_json.find("\"owner_component\":\"[OWNER:OPTIMIZER_ROUTE]\"") != std::string::npos &&
+                           out_json.find("[OWNER:PLAN_ADMIT]") == std::string::npos,
+                       "OverlayExecAttribution preserves params literals and overlays root+child Law 4 fields");
+        }
 
         // Overflow retry halves morsel rows aligned to RowGroup and cleans up on every unwind.
         AqeOverflowRetryConfig rcfg;

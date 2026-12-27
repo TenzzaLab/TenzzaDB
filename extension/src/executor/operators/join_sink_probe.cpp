@@ -521,7 +521,8 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
             inner_swapped = true;
             if (!phys_plan_.swap_join_sides) {
                 EmitJoinAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "join_side_swap",
-                                   "HashJoinMaterialized", "HashJoinMaterialized", EffectiveObservedRows(lhs_table),
+                                   "HashJoinMaterialized:rhs_build", "HashJoinMaterialized:lhs_build",
+                                   EffectiveObservedRows(lhs_table),
                                    "measured_inner_build_probe_swap");
             }
         }

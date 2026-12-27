@@ -1558,6 +1558,9 @@ def test_zero_try_route_probing_in_executor_sc19a() -> None:
 _SC19B_STATIC_ESTIMATE_RE = re.compile(
     r"\b(?:estimated_cardinality|has_estimated_cardinality|est_ndv|est_max_ndv|selectivity)\b"
 )
+_SC19B_BREAKER_ESTIMATE_READ_RE = re.compile(
+    r"(?:\b(?:br|breaker)(?:\.|->)estimated_(?:rows|bytes)\b|(?:\.|->)estimated_bytes\b)(?!\s*=(?!=))"
+)
 _SC19B_EXEMPT_RELPATHS = frozenset(
     {
         "extension/src/executor/explain_analyze.hpp",
@@ -1571,11 +1574,23 @@ def _find_static_estimate_hits(text: str) -> list[tuple[int, str]]:
     hits: list[tuple[int, str]] = []
     for m in _SC19B_STATIC_ESTIMATE_RE.finditer(cleaned):
         hits.append((_line_number(cleaned, m.start()), m.group(0)))
+    for m in _SC19B_BREAKER_ESTIMATE_READ_RE.finditer(cleaned):
+        hits.append((_line_number(cleaned, m.start()), m.group(0)))
     return hits
 
 
 def test_zero_static_estimates_in_executor_sc19b() -> None:
     """Enforce SC-19b: 0 static planner estimate reads in extension/src/executor/ (excl. explain_analyze)."""
+    # Adversarial positive/negative self-check on breaker estimate read guard.
+    pos_hits = _find_static_estimate_hits(
+        "uint64_t r = ok ? x : br.estimated_rows; uint64_t b = br.estimated_bytes;\n"
+    )
+    assert len(pos_hits) == 2, f"SC-19b breaker estimate read guard failed positive check: {pos_hits}"
+    neg_hits = _find_static_estimate_hits(
+        "br.estimated_rows = actual_rows; br.estimated_bytes = actual_bytes; rec.estimated_rows = 0ULL;\n"
+    )
+    assert not neg_hits, f"SC-19b breaker estimate read guard false positive on writes: {neg_hits}"
+
     exec_dir = REPO_ROOT / "extension" / "src" / "executor"
     assert exec_dir.is_dir(), "extension/src/executor directory is missing"
     files = list(_iter_source_files(exec_dir, _SC19_EXECUTOR_SUFFIXES))
@@ -1587,10 +1602,23 @@ def test_zero_static_estimates_in_executor_sc19b() -> None:
         if rel in _SC19B_EXEMPT_RELPATHS:
             continue
         raw = _read_text_cached(path)
-        if not any(tok in raw for tok in ("estimated_cardinality", "est_ndv", "est_max_ndv", "selectivity")):
+        if not any(
+            tok in raw
+            for tok in (
+                "estimated_cardinality",
+                "est_ndv",
+                "est_max_ndv",
+                "selectivity",
+                "estimated_rows",
+                "estimated_bytes",
+            )
+        ):
             continue
         cleaned = _read_cleaned_cached(path)
         for m in _SC19B_STATIC_ESTIMATE_RE.finditer(cleaned):
+            lineno = _line_number(cleaned, m.start())
+            violations.append(f"{rel}:{lineno}: {m.group(0)}")
+        for m in _SC19B_BREAKER_ESTIMATE_READ_RE.finditer(cleaned):
             lineno = _line_number(cleaned, m.start())
             violations.append(f"{rel}:{lineno}: {m.group(0)}")
 

@@ -2215,41 +2215,16 @@ def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
     db_path = tmp_path / f"fused_str_slice_mode_ds{int(disable_spec)}.duckdb"
 
     base_rows = [
-        (0, None),
-        (1, ""),
-        (2, "Hello World"),
-        (3, "HELLO_WORLD"),
-        (4, "prefix_HELLO_suffix"),
-        (5, "say hello to the WORLD!"),
-        (6, "100% legit"),
-        (7, "no_percent_here"),
-        (8, "plain text without symbols"),
-        (9, "hello k world"),
-        (10, "hello K world"),
-        (11, "hello \u212a world"),
-        (12, "Caf\u00e9 WORLD"),
-        (13, "\u00dcber_test%"),
-        (14, "hello"),
-        (15, "world"),
-        (16, "  Hello World  "),
-        (17, "a_b"),
-        (18, "axb"),
-        (19, "%"),
+        (0, None), (1, ""), (2, "Hello World"), (3, "HELLO_WORLD"), (4, "prefix_HELLO_suffix"),
+        (5, "say hello to the WORLD!"), (6, "100% legit"), (7, "no_percent_here"),
+        (8, "plain text without symbols"), (9, "hello k world"), (10, "hello K world"),
+        (11, "hello \u212a world"), (12, "Caf\u00e9 WORLD"), (13, "\u00dcber_test%"), (14, "hello"),
+        (15, "world"), (16, "  Hello World  "), (17, "a_b"), (18, "axb"), (19, "%"),
     ]
     # Also populate a 512-row ASCII-only dict-friendly table so Metal O(|dict|) fused chain path executes.
     ascii_seed = [
-        None,
-        "",
-        "Hello World",
-        "HELLO_WORLD",
-        "100% legit",
-        "say hello to the WORLD!",
-        "hello k world",
-        "hello K world",
-        "plain text",
-        "  Hello World  ",
-        "world",
-        "hello",
+        None, "", "Hello World", "HELLO_WORLD", "100% legit", "say hello to the WORLD!",
+        "hello k world", "hello K world", "plain text", "  Hello World  ", "world", "hello",
     ]
 
     init_con = duckdb.connect(str(db_path), config={"threads": "2"})
@@ -2257,66 +2232,26 @@ def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
         init_con.execute("CREATE TABLE s_mix (id INTEGER, s VARCHAR)")
         init_con.executemany("INSERT INTO s_mix VALUES (?, ?)", base_rows)
         init_con.execute("CREATE TABLE s_ascii (id INTEGER, s VARCHAR)")
-        init_con.executemany(
-            "INSERT INTO s_ascii VALUES (?, ?)",
-            [(i, ascii_seed[i % len(ascii_seed)]) for i in range(512)],
-        )
+        init_con.executemany("INSERT INTO s_ascii VALUES (?, ?)", [(i, ascii_seed[i % len(ascii_seed)]) for i in range(512)])
         init_con.execute("CHECKPOINT")
     finally:
         init_con.close()
 
     queries = [
-        (
-            "mix_contains_prefix_suffix_pct_underscore",
-            """
-            SELECT
-                id,
-                CONTAINS(LOWER(s), 'world') AS c_world,
-                PREFIX(LOWER(s), 'hello') AS p_hello,
-                SUFFIX(LOWER(s), 'world') AS s_world,
-                CONTAINS(LOWER(s), '%') AS c_pct,
-                CONTAINS(UPPER(s), '_') AS c_und,
-                PREFIX(UPPER(s), 'HELLO') AS pu_hello,
-                SUFFIX(UPPER(s), 'WORLD') AS su_world,
-                CONTAINS(LOWER(TRIM(s)), 'world') AS ct_world,
-                s ILIKE '%\u212a%' AS ilike_kelvin
-            FROM s_mix
-            ORDER BY id
-            """,
-        ),
-        (
-            "ascii_contains_prefix_suffix_pct_underscore",
-            """
-            SELECT
-                id,
-                CONTAINS(LOWER(s), 'world') AS c_world,
-                PREFIX(LOWER(s), 'hello') AS p_hello,
-                SUFFIX(LOWER(s), 'world') AS s_world,
-                CONTAINS(LOWER(s), '%') AS c_pct,
-                CONTAINS(UPPER(s), '_') AS c_und,
-                CONTAINS(LOWER(s), '') AS c_empty,
-                PREFIX(LOWER(s), '') AS p_empty,
-                SUFFIX(LOWER(s), '') AS s_empty,
-                s ILIKE '%world%' AS ilike_world
-            FROM s_ascii
-            WHERE id < 32
-            ORDER BY id
-            """,
-        ),
-        (
-            "ascii_filter_contains_pct_and_suffix",
-            """
-            SELECT COUNT(*)::BIGINT, COALESCE(SUM(id), 0)::BIGINT
-            FROM s_ascii
-            WHERE CONTAINS(LOWER(s), '%') OR SUFFIX(LOWER(s), 'world') OR PREFIX(LOWER(s), 'hello')
-            """,
-        ),
-        (
-            "mix_filter_kelvin",
-            """
-            SELECT id FROM s_mix WHERE s ILIKE '%\u212a%' ORDER BY id
-            """,
-        ),
+        ("mix_contains_prefix_suffix_pct_underscore",
+         "SELECT id, CONTAINS(LOWER(s), 'world') AS c_world, PREFIX(LOWER(s), 'hello') AS p_hello, "
+         "SUFFIX(LOWER(s), 'world') AS s_world, CONTAINS(LOWER(s), '%') AS c_pct, CONTAINS(UPPER(s), '_') AS c_und, "
+         "PREFIX(UPPER(s), 'HELLO') AS pu_hello, SUFFIX(UPPER(s), 'WORLD') AS su_world, "
+         "CONTAINS(LOWER(TRIM(s)), 'world') AS ct_world, s ILIKE '%\u212a%' AS ilike_kelvin FROM s_mix ORDER BY id"),
+        ("ascii_contains_prefix_suffix_pct_underscore",
+         "SELECT id, CONTAINS(LOWER(s), 'world') AS c_world, PREFIX(LOWER(s), 'hello') AS p_hello, "
+         "SUFFIX(LOWER(s), 'world') AS s_world, CONTAINS(LOWER(s), '%') AS c_pct, CONTAINS(UPPER(s), '_') AS c_und, "
+         "CONTAINS(LOWER(s), '') AS c_empty, PREFIX(LOWER(s), '') AS p_empty, SUFFIX(LOWER(s), '') AS s_empty, "
+         "s ILIKE '%world%' AS ilike_world FROM s_ascii WHERE id < 32 ORDER BY id"),
+        ("ascii_filter_contains_pct_and_suffix",
+         "SELECT COUNT(*)::BIGINT, COALESCE(SUM(id), 0)::BIGINT FROM s_ascii "
+         "WHERE CONTAINS(LOWER(s), '%') OR SUFFIX(LOWER(s), 'world') OR PREFIX(LOWER(s), 'hello')"),
+        ("mix_filter_kelvin", "SELECT id FROM s_mix WHERE s ILIKE '%\u212a%' ORDER BY id"),
     ]
 
     oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
@@ -2325,13 +2260,9 @@ def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
     finally:
         oracle.close()
 
-    con_gpu = tenzza.connect(
-        str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2
-    )
+    con_gpu = tenzza.connect(str(db_path), mode="gpu", device=device, require_native=True, read_only=True, cpu_threads=2)
     try:
-        con_gpu.execute(
-            f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
-        )
+        con_gpu.execute(f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}")
         for name, sql in queries:
             actual = con_gpu.execute(sql).fetchall()
             st = tenzza.status(con_gpu)
@@ -2346,24 +2277,37 @@ def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
 def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Law 4: exact 26-col tenzza_status(), profile/EXPLAIN attribution, & [OWNER:AQE_RUNTIME] triggers."""
+    """Law 4: locked 26-col status, all-4-surface attribution, 0 phantom join triggers, & AQE direction."""
     device = _GPU_DEVICE
     assert device is not None
     monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
     monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
     setup_sql = (
         "CREATE TEMP TABLE law4_t AS SELECT i::INTEGER AS id, (i % 16)::TINYINT AS tiny_k, "
-        "(i * 3 + 7)::BIGINT AS val, ('str_' || (i % 1000)::VARCHAR) AS s FROM range(100000) t(i)"
+        "(i * 3 + 7)::BIGINT AS val, ('str_' || (i % 1000)::VARCHAR) AS s FROM range(100000) t(i); "
+        "CREATE TEMP TABLE dim_t AS SELECT i::TINYINT AS dk, (i * 10 + 1)::BIGINT AS dv FROM range(16) t(i)"
     )
     sql_a1 = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law4_t WHERE val > 0 GROUP BY tiny_k"
+    sql_join = "SELECT t.tiny_k, SUM(t.val + d.dv)::BIGINT AS sv FROM law4_t t JOIN dim_t d ON t.tiny_k = d.dk GROUP BY t.tiny_k"
     sql_mad = "SELECT LOWER(s) AS ls, MAD(val) AS m FROM law4_t GROUP BY LOWER(s) ORDER BY ls LIMIT 8"
 
     oracle = duckdb.connect(":memory:", config={"threads": "2"})
     try:
         oracle.execute(setup_sql)
-        exp_a1, exp_mad = sorted(oracle.execute(sql_a1).fetchall()), oracle.execute(sql_mad).fetchall()
+        exp_a1 = sorted(oracle.execute(sql_a1).fetchall())
+        exp_join = sorted(oracle.execute(sql_join).fetchall())
+        exp_mad = oracle.execute(sql_mad).fetchall()
     finally:
         oracle.close()
+
+    def _find_plan_op(node: dict[str, Any], target_op: str) -> dict[str, Any] | None:
+        if node.get("op") == target_op:
+            return node
+        for ch in node.get("children") or []:
+            found = _find_plan_op(ch, target_op)
+            if found is not None:
+                return found
+        return None
 
     con = tenzza.connect(":memory:", mode="gpu", device=device, require_native=True, cpu_threads=2)
     try:
@@ -2373,30 +2317,58 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
         con.execute("SET tenzza_disable_specializations = false")
         con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
 
+        # Surface 1: EXPLAIN (FORMAT JSON)
         phys_text = "\n".join(str(v) for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql_a1).fetchall() if k == "physical_plan")
-        for tok in ("physical_strategies", "stages", "agg.a1_smem_direct", "distribution_policy"):
+        for tok in ("physical_strategies", "stages", "agg.a1_smem_direct", "distribution_policy",
+                    "agg_dispatch", "dispatch", "DataFeatureDependent", "HardDomainBound", "[OWNER:OPTIMIZER_ROUTE]"):
             assert tok in phys_text, f"Missing {tok!r} in EXPLAIN (FORMAT JSON):\n{phys_text}"
 
+        # Surface 2: EXPLAIN ANALYZE
+        ea_text = "\n".join(str(v) for _, v in con.execute("EXPLAIN ANALYZE " + sql_a1).fetchall())
+        for tok in ("agg_dispatch", "dispatch", "DataFeatureDependent", "HardDomainBound", "[OWNER:OPTIMIZER_ROUTE]"):
+            assert tok in ea_text, f"Missing {tok!r} in EXPLAIN ANALYZE:\n{ea_text}"
+
+        # Observe status once so subsequent query captures plan JSON, then verify captured_plans += 1
+        st0 = tenzza.status(con)
+        cap_before = int(st0.get("captured_plans", 0))
         _assert_rows_equal(sorted(con.execute(sql_a1).fetchall()), exp_a1, "law4_a1_hard_domain")
 
+        # Surface 3: locked 26-column tenzza_status()["last_plan_json"] (root + HASH_GROUP_BY child)
         cur = con.execute("SELECT * FROM tenzza_status()")
         cols = [d[0] for d in cur.description]
         assert len(cols) == 26, f"Expected locked 26-column tenzza_status(), got {len(cols)}: {cols}"
         st = dict(zip(cols, cur.fetchone()))
+        assert int(st["captured_plans"]) == cap_before + 1, f"Expected captured_plans+=1, got {st['captured_plans']} vs {cap_before}"
         assert st.get("selected_engine") == "tenzza" and int(st.get("cpu_fallback_executions", 0)) == 0, st
         assert _extract_host_scalar_rows(st) == 0, st
         plan_json = json.loads(str(st["last_plan_json"]))
-        for k in ("dispatch", "aot_gate_class", "data_feature_trust", "owner_component"):
-            assert k in plan_json, f"Missing {k!r} in last_plan_json: {plan_json}"
-        assert str(plan_json["owner_component"]).startswith("[OWNER:"), plan_json
+        agg_node = _find_plan_op(plan_json, "HASH_GROUP_BY")
+        assert agg_node is not None, f"Missing HASH_GROUP_BY node in last_plan_json: {plan_json}"
+        for target_obj in (plan_json, agg_node):
+            assert target_obj.get("agg_dispatch") and target_obj.get("dispatch") == target_obj.get("agg_dispatch"), target_obj
+            assert target_obj.get("aot_gate_class") == "DataFeatureDependent", target_obj
+            assert target_obj.get("data_feature_trust") == "HardDomainBound", target_obj
+            assert target_obj.get("owner_component") == "[OWNER:OPTIMIZER_ROUTE]", target_obj
 
+        # Surface 4: tenzza_last_profile_json() agrees 100% with EXPLAIN & last_plan_json
         prof = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
-        assert prof.get("dispatch") and prof.get("aot_gate_class") == "DataFeatureDependent", prof
+        assert prof.get("dispatch") == plan_json.get("dispatch") == plan_json.get("agg_dispatch"), (prof, plan_json)
+        assert prof.get("aot_gate_class") == "DataFeatureDependent", prof
         assert prof.get("data_feature_trust") == "HardDomainBound", prof
-        assert str(prof.get("owner_component", "")).startswith("[OWNER:") and isinstance(prof.get("aqe_triggers"), list), prof
+        assert prof.get("owner_component") == "[OWNER:OPTIMIZER_ROUTE]" and isinstance(prof.get("aqe_triggers"), list), prof
+
+        # P1-1 live check: 16-row dim_t JOIN 100K law4_t emits 0 phantom/static-estimate AQE triggers
+        con.execute("SET tenzza_disable_rule = ''")
+        _assert_rows_equal(sorted(con.execute(sql_join).fetchall()), exp_join, "law4_dim16_join_100k")
+        st_j = tenzza.status(con)
+        assert int(st_j.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_j) == 0, st_j
+        prof_j = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        for tr in prof_j.get("aqe_triggers", []):
+            assert int(tr.get("actual_rows", 0)) != 88889, f"Phantom static-estimate AQE trigger: {tr}"
+            assert tr.get("trigger_kind") != "join_side_swap", f"Bogus join_side_swap on 16-row dim_t: {tr}"
+            assert tr.get("from_strategy") != tr.get("to_strategy"), f"Self-transition AQE trigger: {tr}"
 
         # DS=1 partitioned/chunked MAD must emit [OWNER:AQE_RUNTIME] trigger with 0 self-transitions
-        con.execute("SET tenzza_disable_rule = ''")
         con.execute("SET tenzza_disable_specializations = true")
         _assert_rows_equal(con.execute(sql_mad).fetchall(), exp_mad, "law4_ds1_aqe_mad")
         st_mad = tenzza.status(con)

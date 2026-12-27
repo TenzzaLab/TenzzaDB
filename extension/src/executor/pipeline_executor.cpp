@@ -480,11 +480,13 @@ GpuPipelineExecOutcome GpuPipelineExecutor::Execute(
             if (bit != stage_breakers.end()) {
                 const ExecNode *sink = stage.nodes.empty() ? nullptr : stage.nodes.back();
                 for (size_t b = 0u; b < bit->second.size(); ++b) {
-                    const PipelineBreaker &br = *bit->second[b]; AqeBreakerMetrics m; m.breaker_id = br.breaker_id;
+                    const PipelineBreaker &br = *bit->second[b];
                     const bool use_b = (br.kind == PipelineBreakerKind::HashJoinBuild && obs_bld > 0ULL);
-                    m.actual_rows = use_b ? obs_bld : (measured ? static_cast<uint64_t>(out_collection.Count()) : br.estimated_rows);
-                    m.actual_bytes = measured ? stats_out.peak_scratch_bytes : br.estimated_bytes;
-                    AqeRuntimeDecision dec; (void)aqe_driver.EvaluateBreakerReplan(br, sink, m, dec, measured || use_b);
+                    if (!measured && !use_b) continue;
+                    AqeBreakerMetrics m; m.breaker_id = br.breaker_id;
+                    m.actual_rows = use_b ? obs_bld : static_cast<uint64_t>(out_collection.Count());
+                    m.actual_bytes = measured ? stats_out.peak_scratch_bytes : 0ULL;
+                    AqeRuntimeDecision dec; (void)aqe_driver.EvaluateBreakerReplan(br, sink, m, dec, true);
                     ++outcome.breakers_evaluated;
                 }
             }

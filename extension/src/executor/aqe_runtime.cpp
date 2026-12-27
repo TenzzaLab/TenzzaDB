@@ -476,17 +476,29 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
 
         outcome_out = candidate;
         if (outcome_out.decision.replan_required) {
-            const char *to_lbl = (breaker.kind == PipelineBreakerKind::HashJoinBuild)
-                                     ? JoinStrategyLabel(outcome_out.target_join_strategy)
-                                     : AggStrategyLabel(outcome_out.target_agg_strategy);
+            std::string from_lbl(cur_label);
+            std::string to_lbl((breaker.kind == PipelineBreakerKind::HashJoinBuild)
+                                   ? JoinStrategyLabel(outcome_out.target_join_strategy)
+                                   : AggStrategyLabel(outcome_out.target_agg_strategy));
+            if (breaker.kind == PipelineBreakerKind::HashJoinBuild &&
+                outcome_out.decision.swap_join_build_side && !outcome_out.join_strategy_changed) {
+                from_lbl = std::string(cur_label) + (actual.current_swap_join_sides ? ":lhs_build" : ":rhs_build");
+                to_lbl = std::string(cur_label) + (actual.current_swap_join_sides ? ":rhs_build" : ":lhs_build");
+            }
             outcome_out.decision.reason = "policy_authorized_transition";
-            push_trig("authorized_replan", cur_label, to_lbl, 0ULL, actual.base.actual_rows,
+            push_trig("authorized_replan", from_lbl, to_lbl, 0ULL, actual.base.actual_rows,
                       outcome_out.decision.reason);
         }
         return outcome_out.decision.replan_required;
     }
 
     // Step 2: Measured-only breaker-localized adaptation strictly within `policy` & tier.
+    std::vector<AqeTriggerRecord> pending_triggers;
+    auto defer_trig = [&](const char *kind, const std::string &from_s, const std::string &to_s,
+                          uint64_t ref_rows, uint64_t act_rows, const std::string &reason) {
+        pending_triggers.push_back(MakeAqeTrigger(
+            breaker.producer_stage_id, kind, from_s, to_s, ref_rows, act_rows, reason));
+    };
     const uint64_t row_trigger = std::max<uint64_t>(policy.row_count_trigger, 65536ULL);
     const bool card_blowup = (actual.base.actual_rows > row_trigger);
     const bool vram_pressure =
@@ -501,8 +513,10 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             outcome_out.decision.swap_join_build_side = true;
             outcome_out.decision.replan_required = true;
             outcome_out.decision.reason = "join_build_cardinality_or_skew_side_swap";
-            push_trig("join_side_swap", cur_label, cur_label, 0ULL, actual.base.actual_rows,
-                      outcome_out.decision.reason);
+            defer_trig("join_side_swap",
+                       std::string(cur_label) + ":rhs_build",
+                       std::string(cur_label) + ":lhs_build",
+                       0ULL, actual.base.actual_rows, outcome_out.decision.reason);
         }
         if ((vram_pressure || heavy_skew) &&
             actual.current_join_strategy != JoinStrategy::HashJoinPartitioned &&
@@ -514,18 +528,18 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             outcome_out.decision.replan_required = true;
             outcome_out.decision.reason =
                 vram_pressure ? "join_vram_pressure_partition" : "join_skew_partition";
-            push_trig("join_strategy_switch", cur_label,
-                      JoinStrategyLabel(JoinStrategy::HashJoinPartitioned),
-                      0ULL, actual.base.actual_rows, outcome_out.decision.reason);
+            defer_trig("join_strategy_switch", cur_label,
+                       JoinStrategyLabel(JoinStrategy::HashJoinPartitioned),
+                       0ULL, actual.base.actual_rows, outcome_out.decision.reason);
         }
-        if (policy.allow_runtime_sip && execution_tier_ == ExecutionTier::Tier2Spec) {
+        if (policy.allow_runtime_sip) {
             if (actual.current_use_sip_bloom && actual.measured_bloom_pass_ratio > 0.85) {
                 outcome_out.toggle_runtime_sip = true;
                 outcome_out.target_use_sip_bloom = false;
                 outcome_out.decision.replan_required = true;
                 outcome_out.decision.reason = "sip_bloom_pass_ratio_too_high_disable";
-                push_trig("runtime_sip_toggle", "sip_enabled", "sip_disabled",
-                          0ULL, actual.base.actual_rows, outcome_out.decision.reason);
+                defer_trig("runtime_sip_toggle", "sip_enabled", "sip_disabled",
+                           0ULL, actual.base.actual_rows, outcome_out.decision.reason);
             } else if (!actual.current_use_sip_bloom && actual.base.actual_rows > 0ULL &&
                        actual.base.actual_rows <= 262144ULL &&
                        actual.measured_bloom_pass_ratio > 0.0 &&
@@ -534,8 +548,8 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
                 outcome_out.target_use_sip_bloom = true;
                 outcome_out.decision.replan_required = true;
                 outcome_out.decision.reason = "sip_bloom_compact_build_enable";
-                push_trig("runtime_sip_toggle", "sip_disabled", "sip_enabled",
-                          0ULL, actual.base.actual_rows, outcome_out.decision.reason);
+                defer_trig("runtime_sip_toggle", "sip_disabled", "sip_enabled",
+                           0ULL, actual.base.actual_rows, outcome_out.decision.reason);
             }
         }
     } else if (breaker.kind == PipelineBreakerKind::HashAggregate) {
@@ -559,8 +573,8 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
                 outcome_out.decision.replan_required = true;
                 outcome_out.decision.reason =
                     ndv_blowup ? "agg_ndv_blowup_escalate" : "agg_vram_pressure_escalate";
-                push_trig("agg_strategy_escalation", cur_label, AggStrategyLabel(target),
-                          0ULL, actual.base.actual_rows, outcome_out.decision.reason);
+                defer_trig("agg_strategy_escalation", cur_label, AggStrategyLabel(target),
+                           0ULL, actual.base.actual_rows, outcome_out.decision.reason);
             }
         }
     }
@@ -573,10 +587,10 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             if (outcome_out.decision.reason.empty()) {
                 outcome_out.decision.reason = "vram_pressure_morsel_shrink";
             }
-            push_trig("vram_pressure_morsel_shrink",
-                      "morsel_" + std::to_string(actual.current_morsel_rows),
-                      "morsel_" + std::to_string(next_morsel),
-                      actual.current_morsel_rows, next_morsel, "vram_pressure_morsel_shrink");
+            defer_trig("vram_pressure_morsel_shrink",
+                       "morsel_" + std::to_string(actual.current_morsel_rows),
+                       "morsel_" + std::to_string(next_morsel),
+                       actual.current_morsel_rows, next_morsel, "vram_pressure_morsel_shrink");
         }
     }
 
@@ -591,6 +605,10 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
             throw InternalException("[AqeRuntime] unauthorized strategy transition: %s", final_violation);
         }
         return false;
+    }
+    for (size_t i = 0u; i < pending_triggers.size(); ++i) {
+        RecordTrigger(pending_triggers[i]);
+        outcome_out.triggers.push_back(pending_triggers[i]);
     }
     return outcome_out.decision.replan_required;
 }

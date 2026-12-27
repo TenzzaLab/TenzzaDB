@@ -340,7 +340,9 @@ bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node,
         stages[0].build_is_left = !stages[0].build_is_left; pre_probe_blooms[0].reset(); pre_probe_bloom_applied[0] = 0u;
         pre_probe_bloom_bcol[0] = std::numeric_limits<uint32_t>::max();
         EmitJoinAqeTrigger(state.profiler, agg_node.phys_plan.pipeline_stage_id, "join_side_swap",
-                           "HashJoinZeroMatStar", "HashJoinZeroMatStar", build_tables[0].row_count,
+                           stages[0].build_is_left ? "HashJoinZeroMatStar:rhs_build" : "HashJoinZeroMatStar:lhs_build",
+                           stages[0].build_is_left ? "HashJoinZeroMatStar:lhs_build" : "HashJoinZeroMatStar:rhs_build",
+                           build_tables[0].row_count,
                            "measured_star_inner_side_swap");
     }
     const uint64_t eff_probe_rows = EffectiveObservedRows(probe_table); uint64_t total_build_rows = 0ULL;

@@ -16,6 +16,7 @@
 #include "executor/fragment_subtree_multi_agg.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "executor/table_cache_invalidation.hpp"
+#include "plan/plan_json_serializer.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_execution_mode.hpp"
 
@@ -623,8 +624,8 @@ void CollectExecWhiteBoxRecursive(const ExecNode &n, int depth, std::string &so,
         if (!so.empty()) so.append("; ");
         so.append(ExplainNodeKindName(n.kind)).append(":").append(ExplainPhysicalStrategyName(n)).append("(").append(p.selected_variant.empty() ? "default" : p.selected_variant).append("|").append(ExplainExprTierLabel(p.expr_tier, p.selected_variant)).append(")");
         const bool hc = p.unified_cost_selected_ms > 0.0 || p.unified_cost_alt_ms > 0.0 || !p.unified_cost_alt_strategy.empty();
-        const bool br = (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN || n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY || n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT);
-        const int sc = (hc ? 100 : 0) + (br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) + (!p.distribution_policy.empty() ? 5 : 0) + (!p.shape_encoding_policy.empty() ? 3 : 0);
+        const bool br = (n.kind == ExecNodeKind::AGGREGATE || n.kind == ExecNodeKind::COMPARISON_JOIN || n.kind == ExecNodeKind::ANY_JOIN || n.kind == ExecNodeKind::CROSS_PRODUCT || n.kind == ExecNodeKind::DELIM_JOIN || n.kind == ExecNodeKind::ASOF_JOIN || n.kind == ExecNodeKind::TOP_N || n.kind == ExecNodeKind::ORDER_BY || n.kind == ExecNodeKind::WINDOW || n.kind == ExecNodeKind::DISTINCT || n.kind == ExecNodeKind::SET_OP);
+        const int sc = (hc ? 100 : 0) + (br ? 20 : 0) + (n.kind == ExecNodeKind::AGGREGATE ? 4 : 0) + (static_cast<int>(p.aot_gate_class) * 4) + (!p.distribution_policy.empty() ? 5 : 0) + (!p.shape_encoding_policy.empty() ? 3 : 0);
         if (sc > bs) { bs = sc; po = &n; }
     }
     for (size_t i = 0u; i < n.children.size(); ++i) if (n.children[i]) CollectExecWhiteBoxRecursive(*n.children[i], depth + 1, so, po, bs);
@@ -650,6 +651,17 @@ void AppendWhiteBoxExplainParams(const shared_ptr<FragmentPlan> &plan, const sha
                 if (pp.unified_cost_alt_ms > 0.0 || !pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_ms"] = FormatMs3(pp.unified_cost_alt_ms);
                 if (!pp.unified_cost_alt_strategy.empty()) r["unified_cost_alt_strategy"] = pp.unified_cost_alt_strategy;
             }
+        }
+        const ExecNode *attr_node = pri ? pri : PlanJsonSerializer::SelectPrimaryExecNode(*plan->exec_root);
+        if (attr_node) {
+            const auto &app = attr_node->phys_plan;
+            const char *dkey = ActiveDispatchFieldKey(attr_node->kind);
+            const char *dval = ActiveDispatchName(attr_node->kind, app);
+            r["dispatch"] = dval;
+            if (std::strcmp(dkey, "dispatch") != 0) r[dkey] = dval;
+            r["aot_gate_class"] = ToString(app.aot_gate_class);
+            r["data_feature_trust"] = ToString(app.data_feature_trust);
+            r["owner_component"] = OwnerTag(app.owner_component);
         }
     }
     auto aqe = pt.aqe_triggers; auto fb = pt.host_fallback_reasons;
