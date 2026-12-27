@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Temporal TRY routing changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU evaluator for DuckDB 1.3.0 SQL TRY(...) (`BoundOperatorExpression::OPERATOR_TRY`).
 // Specialize null-propagating conversions, evaluate checked expressions with
 // row validity, then isolate residual execution errors on the active input.
@@ -53,16 +54,14 @@ inline bool EvalSqlTryGpuCatchable(ExecRuntimeState &state, const DeviceTable &t
                                    bool isolate = false,
                                    const CompiledExprNode *compiled_opt = nullptr) {
     try {
-#ifndef __APPLE__
         if (isolate) {
+#ifndef __APPLE__
             if (expr_eval_detail::EvalViaExprProgramLowerer(state, tbl, expr, site, out_col, true)) return true;
+#endif
             if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
                 dyn_dispatch::EvalNullableTemporalOnGpu(state, tbl, expr.Cast<BoundFunctionExpression>(),
                                                         site, out_col)) return true;
         }
-#else
-        (void)isolate;
-#endif
         DeviceColumn res = EvaluateExprOnGpu(state, tbl, expr, site, compiled_opt);
         if (res.logical_type != target_type) res = CastColumnOnGpu(state, res, target_type);
         out_col = std::move(res);

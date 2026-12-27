@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Deterministic table-driven GPU scalar, string, temporal, format, cast, and
 // similarity expression evaluator consuming pre-compiled PhysicalExprPlan nodes.
@@ -97,6 +98,7 @@ bool ResolveDynRetType(const LogicalType &rt, uint8_t ret_kind, LogicalType &gpu
     case DYN_RET_I8:   gpu_lt = rt; gpu_dt = TENZZA_DTYPE_I8;   return true;
     case DYN_RET_I32:  gpu_lt = rt; gpu_dt = TENZZA_DTYPE_I32;  return true;
     case DYN_RET_U64:  gpu_lt = rt; gpu_dt = TENZZA_DTYPE_U64;  return true;
+    case DYN_RET_INTERVAL:
     case DYN_RET_U128: case DYN_RET_I128: gpu_lt = rt; gpu_dt = TENZZA_DTYPE_I128; return true;
     case DYN_RET_F64:  gpu_lt = rt; gpu_dt = TENZZA_DTYPE_F64;  return true;
     case DYN_RET_TIME: case DYN_RET_TS_NS: case DYN_RET_TS_TZ: gpu_lt = rt; gpu_dt = TENZZA_DTYPE_I64; return true;

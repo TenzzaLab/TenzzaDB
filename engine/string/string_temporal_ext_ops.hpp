@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Extended GPU Temporal Operators (TENZZA_STR_DYN_TEMPORAL_EXT = 78):
 //   1. AGE(ts1, ts2) -> INTERVAL
@@ -11,6 +12,7 @@
 //   8. EXTRACT / DATE_PART on TIMESTAMP_S / TIMESTAMP_MS / TIMESTAMP_NS
 //   9. DATE_DIFF / DATE_SUB on TIME
 //  10. DATE_DIFF / DATE_SUB on TIMESTAMP_S / TIMESTAMP_MS / TIMESTAMP_NS / TIMESTAMPTZ
+//  11. BIGINT * INTERVAL, INTERVAL * DOUBLE -> INTERVAL
 // Portable NVIDIA CUDA & AMD ROCm HIP.
 #pragma once
 
@@ -18,6 +20,7 @@
 #include "string/string_extended_ops_common.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "common/semantics/interval_micros.hpp"
+#include "common/semantics/interval_scale.hpp"
 #include "common/semantics/datetime_calendar.hpp"
 
 #include <cmath>
@@ -36,8 +39,13 @@ constexpr uint32_t kTempOpExtractTsRes = 8u;
 constexpr uint32_t kTempOpDateDiffTime = 9u;
 constexpr uint32_t kTempOpDateDiffTsRes = 10u;
 
-constexpr uint32_t kTempFlagInvalidInput = 8u; // Maps to InvalidInputException
-constexpr uint32_t kTempFlagConvErr = 16u;     // Maps to ConversionException
+// Fixed-width temporal outputs do not need a variable-length byte count.
+// Use the same scratch space for a single ordered execution diagnostic.
+struct TemporalExtMeta {
+    uint32_t any_null;
+    unsigned long long first_error;
+};
+static_assert(sizeof(TemporalExtMeta) <= sizeof(DynStringMeasureMeta), "temporal scratch size");
 
 __device__ __forceinline__ TenzzaI128 PackIntervalR8Dev(int32_t months, int32_t days, int64_t micros) {
     const uint64_t hi_u =
@@ -151,16 +159,6 @@ __device__ __forceinline__ bool ComputeAgeDev(int64_t ts1, int64_t ts2, TenzzaI1
 }
 
 namespace calendar = tenzza::common::calendar;
-
-__device__ __forceinline__ uint32_t TemporalErrorFlag(calendar::TemporalStatus status) {
-    switch (status) {
-    case calendar::TemporalStatus::InvalidInput: return kTempFlagInvalidInput;
-    case calendar::TemporalStatus::Conversion: return kTempFlagConvErr;
-    case calendar::TemporalStatus::Range: return kDynFlagRangeErr;
-    case calendar::TemporalStatus::Ok: return 0u;
-    }
-    return kTempFlagInvalidInput;
-}
 
 __device__ __forceinline__ int64_t ConvertTsResToUsDev(int64_t raw, uint8_t res_kind) {
     // res_kind: 0=TS_US/TSTZ, 1=TS_S, 2=TS_MS, 3=TS_NS
@@ -341,10 +339,11 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                                   const void *d5, const uint64_t *v5, uint64_t r5,
                                   const uint64_t *__restrict__ d_fb, uint64_t row_count,
                                   void *__restrict__ dst, uint64_t *__restrict__ dst_valid,
-                                  uint32_t *__restrict__ d_flags) {
+                                  TemporalExtMeta *__restrict__ meta) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
-    uint32_t l_null = 0u, l_err = 0u;
+    uint32_t l_null = 0u;
+    unsigned long long first_error = 0ULL;
     auto read_i64 = [](const void *ptr, uint8_t dt, uint64_t idx) -> int64_t {
         switch (dt) {
         case TENZZA_DTYPE_I8: return static_cast<int64_t>(static_cast<const int8_t *>(ptr)[idx]);
@@ -363,6 +362,7 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
         const uint64_t row = br + tid;
         uint8_t vf = 0u;
         if (row < row_count) {
+            calendar::TemporalStatus status = calendar::TemporalStatus::Ok;
             const bool active = (d_fb == nullptr) || tenzza::runtime::prim::BitmaskRowValid(d_fb, row);
             const uint64_t s0 = (r0 == 1ULL) ? 0ULL : row;
             const uint64_t s1 = (r1 == 1ULL) ? 0ULL : row;
@@ -380,6 +380,19 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     static_cast<TenzzaI128 *>(dst)[row] = TenzzaI128{0ULL, 0LL};
                     l_null = 1u;
                 }
+            } else if (subop == calendar::kTempOpScaleInterval) {
+                TenzzaI128 iv{};
+                if (ok0 && d1 && tenzza::runtime::prim::BitmaskRowValid(v1, s1)) {
+                    status = dt0 == TENZZA_DTYPE_I64
+                        ? calendar::ScaleInterval(static_cast<const int64_t *>(d0)[s0],
+                                                  static_cast<const TenzzaI128 *>(d1)[s1], iv)
+                        : calendar::ScaleInterval(static_cast<const TenzzaI128 *>(d0)[s0],
+                                                  static_cast<const double *>(d1)[s1], iv);
+                    vf = (status == calendar::TemporalStatus::Ok);
+                } else {
+                    l_null = 1u;
+                }
+                static_cast<TenzzaI128 *>(dst)[row] = iv;
             } else if (subop == kTempOpMakeTime) {
                 const bool ok1 = (d1 != nullptr) && tenzza::runtime::prim::BitmaskRowValid(v1, s1);
                 const bool ok2 = (d2 != nullptr) && tenzza::runtime::prim::BitmaskRowValid(v2, s2);
@@ -392,9 +405,8 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     const double sv = (dt2 == TENZZA_DTYPE_F64)
                                           ? static_cast<const double *>(d2)[s2]
                                           : static_cast<double>(read_i64(d2, dt2, s2));
-                    const uint32_t err = TemporalErrorFlag(calendar::MakeTimeStatus(h, m, sv, t_us));
-                    l_err |= err;
-                    vf = (err == 0u);
+                    status = calendar::MakeTimeStatus(h, m, sv, t_us);
+                    vf = (status == calendar::TemporalStatus::Ok);
                 }
                 static_cast<int64_t *>(dst)[row] = t_us;
             } else if (subop == kTempOpMakeTsNs) {
@@ -403,9 +415,8 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     static_cast<int64_t *>(dst)[row] = 0LL;
                 } else {
                     const int64_t value = read_i64(d0, dt0, s0);
-                    const uint32_t err = TemporalErrorFlag(calendar::MakeTimestampNsStatus(value));
-                    l_err |= err;
-                    vf = (err == 0u);
+                    status = calendar::MakeTimestampNsStatus(value);
+                    vf = (status == calendar::TemporalStatus::Ok);
                     static_cast<int64_t *>(dst)[row] = value;
                 }
             } else if (subop == kTempOpMakeTstz6) {
@@ -428,10 +439,8 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                     const int64_t h = static_cast<const int64_t *>(d3)[s3];
                     const int64_t mi = static_cast<const int64_t *>(d4)[s4];
                     const double sec_d = static_cast<const double *>(d5)[s5];
-                    const uint32_t err = TemporalErrorFlag(
-                        calendar::MakeTimestampTzStatus(y, mo, dd, h, mi, sec_d, p0, utc_us));
-                    l_err |= err;
-                    vf = (err == 0u);
+                    status = calendar::MakeTimestampTzStatus(y, mo, dd, h, mi, sec_d, p0, utc_us);
+                    vf = (status == calendar::TemporalStatus::Ok);
                 }
                 static_cast<int64_t *>(dst)[row] = utc_us;
             } else if (subop == kTempOpToInterval) {
@@ -477,7 +486,7 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                             else micros = static_cast<int64_t>(prod);
                         }
                     }
-                    if (bad) l_err |= kDynFlagRangeErr;
+                    if (bad) status = calendar::TemporalStatus::Range;
                     else { iv = PackIntervalR8Dev(months, days, micros); vf = 1u; }
                 }
                 static_cast<TenzzaI128 *>(dst)[row] = iv;
@@ -532,7 +541,7 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                         eff_mi = neg_first ? 0LL : mi;
                     }
                     if (!date_in_range) {
-                        l_err |= kDynFlagRangeErr;
+                        status = calendar::TemporalStatus::Range;
                     } else if (!TsUsFiniteDev(ts_us)) {
                         out_us = ts_us;
                         vf = 1u;
@@ -552,7 +561,7 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                                 out_us = static_cast<int64_t>(sum);
                             }
                         }
-                        if (!ok_a) l_err |= kDynFlagRangeErr;
+                        if (!ok_a) status = calendar::TemporalStatus::Range;
                         else vf = 1u;
                     }
                 }
@@ -647,11 +656,16 @@ __global__ void TemporalExtKernel(uint32_t subop, int32_t p0, int32_t p1, int32_
                 }
                 static_cast<int64_t *>(dst)[row] = res;
             }
+            // Each lane visits rows in order. The highest reversed index
+            // selects the first active failure, independent of block order.
+            // The three low bits hold the DuckDB temporal error category.
+            if (status != calendar::TemporalStatus::Ok && first_error == 0ULL)
+                first_error = ((row_count - 1ULL - row) << 3u) | static_cast<uint8_t>(status);
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
     }
-    if (l_null) atomicOr(&d_flags[0], 1u);
-    if (l_err) atomicOr(&d_flags[1], l_err);
+    if (l_null) atomicOr(&meta->any_null, 1u);
+    if (first_error) atomicMax(&meta->first_error, first_error);
 }
 
 inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t num_inputs,
@@ -680,7 +694,10 @@ inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t n
 
     int32_t out_dt = TENZZA_DTYPE_I64;
     size_t esz = sizeof(int64_t);
-    if (subop == kTempOpAge || subop == kTempOpToInterval) {
+    if (subop == calendar::kTempOpScaleInterval &&
+        (op_in != 2u || !calendar::IsIntervalScaleSignature(inputs[0].dtype, inputs[1].dtype)))
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    if (subop == kTempOpAge || subop == kTempOpToInterval || subop == calendar::kTempOpScaleInterval) {
         out_dt = TENZZA_DTYPE_I128; esz = sizeof(TenzzaI128);
     } else if (subop == kTempOpAddIntervalCol && p2 != 0) {
         out_dt = TENZZA_DTYPE_I32; esz = sizeof(int32_t);
@@ -698,6 +715,11 @@ inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t n
     }
     if (has_fv && fr > nrows) nrows = fr;
     if (nrows == 0ULL) return TENZZA_STRING_OK;
+    if (has_fv && fr != nrows) return TENZZA_STRING_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < op_in; ++i) {
+        if (inputs[i].row_count != 1ULL && inputs[i].row_count != nrows)
+            return TENZZA_STRING_ERR_INVALID_ARG;
+    }
 
     ScopedDeviceBuf b_data(device_id), b_valid(device_id);
     if (!b_data.Alloc(nrows * esz) || !b_valid.Alloc(NumBitmaskWords(nrows) * sizeof(uint64_t))) {
@@ -713,7 +735,7 @@ inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t n
     StreamSyncGuard guard(stream);
     if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    auto *d_meta = ba.Alloc<DynStringMeasureMeta>(1u);
+    auto *d_meta = ba.Alloc<TemporalExtMeta>(1u);
     if (!d_meta) return TENZZA_STRING_ERR_DEVICE_ALLOC;
     guard.dirty = true;
     if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream))) {
@@ -729,35 +751,22 @@ inline int32_t EvalTemporalExtOpsHost(const TenzzaColumnView *inputs, uint32_t n
         subop, p0, p1, p2, in_ptr(0), in_val(0), in_rows(0), in_dt(0), in_ptr(1), in_val(1),
         in_rows(1), in_dt(1), in_ptr(2), in_val(2), in_rows(2), in_dt(2), in_ptr(3), in_val(3),
         in_rows(3), in_ptr(4), in_val(4), in_rows(4), in_ptr(5), in_val(5), in_rows(5), d_fb,
-        nrows, b_data.ptr, b_valid.As<uint64_t>(), d_meta->flags);
+        nrows, b_data.ptr, b_valid.As<uint64_t>(), d_meta);
 
-    auto *hm = reinterpret_cast<DynStringMeasureMeta *>(sc.h_meta());
+    auto *hm = reinterpret_cast<TemporalExtMeta *>(sc.h_meta());
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(hm, d_meta, sizeof(*hm), hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TENZZA_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
-    // Failed rows have vf=0. Keep their bitmap only for an explicit TRY
-    // and only for errors raised by the scalar operation itself.
-    if (try_rows && hm->flags[1]) {
-        hm->flags[0] = 1u;
-        hm->flags[1] &= ~(kTempFlagConvErr | kTempFlagInvalidInput | kDynFlagRangeErr);
-    }
-    if ((hm->flags[1] & kTempFlagConvErr) != 0u) {
-        dst_out->has_nulls = 7u;
+    if (hm->first_error && !try_rows) {
+        dst_out->has_nulls = static_cast<uint8_t>(hm->first_error & 7ULL);
         return TENZZA_STRING_ERR_INVALID_ARG;
     }
-    if ((hm->flags[1] & kTempFlagInvalidInput) != 0u) {
-        dst_out->has_nulls = 3u;
-        return TENZZA_STRING_ERR_INVALID_ARG;
-    }
-    if ((hm->flags[1] & kDynFlagRangeErr) != 0u) {
-        dst_out->has_nulls = 2u;
-        return TENZZA_STRING_ERR_INVALID_ARG;
-    }
+    // Explicit TRY keeps the per-row validity bitmap, including failed rows.
     dst_out->d_data = b_data.Release();
-    if (hm->flags[0] != 0u) {
+    if (hm->any_null || hm->first_error) {
         dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
         dst_out->has_nulls = 1u;
     }

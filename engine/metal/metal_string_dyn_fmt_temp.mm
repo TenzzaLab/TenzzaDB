@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // The temporal handling and synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Metal UMA Dynamic Math, Interval, Strptime, Printf/Format, Temporal-Ext,
 // and Cast-Ext Operators (TenzzaStringDynamicMode 37..40, 63, 65, 77..79).
@@ -8,6 +9,8 @@
 #include "metal_varchar_store.hpp"
 #include "common/semantics/datetime_calendar.hpp"
 #include "common/semantics/interval_micros.hpp"
+#include "common/semantics/interval_scale.hpp"
+#include "common/try_evaluation.hpp"
 #include "common/text_and_format/temporal_parsing.hpp"
 #include "common/semantics/duckdb_semantics.hpp"
 #include "common/semantics/soft_f64_i128.hpp"
@@ -964,14 +967,19 @@ int32_t evalPrintfFmt(const TenzzaColumnView *inputs, uint32_t opIn, const char 
 
 int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const char *hParams,
                         uint32_t subop, const uint64_t *fb, uint64_t fr, TenzzaColumnView *dstOut) {
-    if (opIn == 0u || opIn > 6u || subop < 1u || subop > 10u) return TENZZA_STRING_ERR_INVALID_ARG;
+    const bool tryRows = (dstOut->_reserved_m2 & try_evaluation::kTemporalNullOnError) != 0u;
+    if (opIn == 0u || opIn > 6u || subop < 1u || subop > kTempOpScaleInterval)
+        return TENZZA_STRING_ERR_INVALID_ARG;
+    if (subop == kTempOpScaleInterval &&
+        (opIn != 2u || !IsIntervalScaleSignature(inputs[0].dtype, inputs[1].dtype)))
+        return TENZZA_STRING_ERR_INVALID_ARG;
     int32_t p0 = 0, p1 = 0, p2 = 0;
     if (hParams) {
         if (subop == 4u) std::memcpy(&p0, hParams, sizeof(int32_t));
         else { p0 = uint8_t(hParams[0]); p1 = uint8_t(hParams[1]); p2 = uint8_t(hParams[2]); }
     }
     int32_t outDt = TENZZA_DTYPE_I64;
-    if (subop == 1u || subop == 5u) outDt = TENZZA_DTYPE_I128;
+    if (subop == 1u || subop == 5u || subop == kTempOpScaleInterval) outDt = TENZZA_DTYPE_I128;
     else if (subop == 6u && p2 != 0) outDt = TENZZA_DTYPE_I32;
     else if ((subop == 7u && p0 == 6) || (subop == 8u && p0 == 18)) outDt = TENZZA_DTYPE_F64;
     resetOut(dstOut, outDt);
@@ -997,7 +1005,20 @@ int32_t evalTemporalExt(const TenzzaColumnView *inputs, uint32_t opIn, const cha
         uint64_t s[6]{}; bool ok[6]{};
         for (uint32_t i = 0u; i < opIn; ++i) ok[i] = active && ins[i].resolveRow(r, s[i]);
 
-        if (subop == 1u) {
+        if (subop == kTempOpScaleInterval) {
+            if (!ok[0] || !ok[1]) { fo.anyNull = true; continue; }
+            TenzzaI128 iv{};
+            const auto status = ins[0].view.dtype == TENZZA_DTYPE_I64
+                ? ScaleInterval(ins[0].at<int64_t>(s[0]), ins[1].at<TenzzaI128>(s[1]), iv)
+                : ScaleInterval(ins[0].at<TenzzaI128>(s[0]), ins[1].at<double>(s[1]), iv);
+            if (status != TemporalStatus::Ok) {
+                if (tryRows) { fo.anyNull = true; continue; }
+                dstOut->has_nulls = static_cast<uint8_t>(status);
+                return TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            fo.setValid(r);
+            fo.as<TenzzaI128>()[r] = iv;
+        } else if (subop == 1u) {
             IntervalFields age{};
             if (opIn >= 2u && ok[0] && ok[1] && ComputeAgeInterval(ins[0].at<int64_t>(s[0]), ins[1].at<int64_t>(s[1]), age)) {
                 fo.setValid(r); fo.as<TenzzaI128>()[r] = packInterval(age.months, age.days, age.micros);

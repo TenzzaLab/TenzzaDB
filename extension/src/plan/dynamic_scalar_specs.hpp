@@ -1,3 +1,4 @@
+// Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 #pragma once
 #include "tenzza_string_api.h"
 #include "duckdb/common/types.hpp"
@@ -35,7 +36,8 @@ enum DynArgKind : uint8_t {
     DYN_ARG_SIGN_ANY,
     DYN_ARG_TEMPORAL_FINITE,
     DYN_ARG_ANY_PASSTHROUGH,
-    DYN_ARG_INT_TO_I32_OR_I64
+    DYN_ARG_INT_TO_I32_OR_I64,
+    DYN_ARG_I64
 };
 
 enum DynRetKind : uint8_t {
@@ -54,7 +56,8 @@ enum DynRetKind : uint8_t {
     DYN_RET_TS_NS,
     DYN_RET_TS_TZ,
     DYN_RET_INT_NO_HUGE_I64,
-    DYN_RET_ROUND_DYN_TYPE
+    DYN_RET_ROUND_DYN_TYPE,
+    DYN_RET_INTERVAL
 };
 
 enum DynSubOpKind : uint8_t {
@@ -126,6 +129,8 @@ static const DynScalarOpSpec kPreKeyDynOps[] = {
     DYN_OP("make_time", 3, 3, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_TIME, DYN_ARG_ANY_PASSTHROUGH, DYN_ARG_ANY_PASSTHROUGH, DYN_ARG_ANY_TO_F64, DYN_SUBOP_CONST, 2u, DYN_FLAG_NONE, "temporal.make_time"),
     DYN_OP("make_timestamp_ns", 1, 1, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_TS_NS, DYN_ARG_INT_ANY, 0, 0, DYN_SUBOP_CONST, 3u, DYN_FLAG_NONE, "temporal.make_ts_ns"),
     DYN_OP("make_timestamptz", 1, 1, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_TS_TZ, DYN_ARG_INT_ANY, 0, 0, DYN_SUBOP_CONST, 3u, DYN_FLAG_NONE, "temporal.make_tstz_us"),
+    DYN_OP("*", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_I64, DYN_ARG_SAME_AS_RET, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.scale_interval"),
+    DYN_OP("*", 2, 2, TENZZA_STR_DYN_TEMPORAL_EXT, DYN_RET_INTERVAL, DYN_ARG_SAME_AS_RET, DYN_ARG_F64, 0, DYN_SUBOP_CONST, 11u, DYN_FLAG_NONE, "temporal.scale_interval"),
 };
 
 static const DynScalarOpSpec kPostKeyDynOps[] = {
@@ -362,6 +367,8 @@ inline bool CheckDynScalarArgType(const LogicalType &ct, const LogicalType &rt, 
                id == LogicalTypeId::HUGEINT || id == LogicalTypeId::UHUGEINT;
     case DYN_ARG_INT_NO_HUGE:
         return ct.IsIntegral() && id != LogicalTypeId::HUGEINT && id != LogicalTypeId::UHUGEINT;
+    case DYN_ARG_I64:
+        return id == LogicalTypeId::BIGINT;
     case DYN_ARG_F64:
         return id == LogicalTypeId::DOUBLE;
     case DYN_ARG_FLOAT_OR_F64:
@@ -391,6 +398,7 @@ inline bool CheckDynScalarRetType(const LogicalType &rt, uint8_t ret_kind) {
     case DYN_RET_U64:     return rid == LogicalTypeId::UBIGINT;
     case DYN_RET_U128:    return rid == LogicalTypeId::UHUGEINT;
     case DYN_RET_I128:    return rid == LogicalTypeId::HUGEINT;
+    case DYN_RET_INTERVAL: return rid == LogicalTypeId::INTERVAL;
     case DYN_RET_F64:     return rid == LogicalTypeId::DOUBLE;
     case DYN_RET_TIME:    return rid == LogicalTypeId::TIME;
     case DYN_RET_TS_NS:   return rid == LogicalTypeId::TIMESTAMP_NS;

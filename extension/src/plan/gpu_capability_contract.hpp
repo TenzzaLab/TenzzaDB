@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
@@ -9,6 +10,7 @@
 #pragma once
 
 #include "plan/column_type.hpp"
+#include "plan/dynamic_scalar_specs.hpp"
 #include "plan/exec_ir.hpp"
 #include "plan/expr_cast_policy.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -969,6 +971,11 @@ inline bool IsKeyEncodedFuncHandledNatively(const BoundFunctionExpression &fn,
         const LogicalTypeId id1 = fn.children[1]->return_type.id();
         return (id0 == LogicalTypeId::TIMESTAMP || id0 == LogicalTypeId::TIMESTAMP_TZ) &&
                id0 == id1;
+    }
+    if (name == "*" && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+        fn.return_type.id() == LogicalTypeId::INTERVAL) {
+        const LogicalType args[] = {fn.children[0]->return_type, fn.children[1]->return_type};
+        return dyn_dispatch::LookupDynamicScalarSpecTyped(name.c_str(), fn.return_type, args, 2u) != nullptr;
     }
     if (name == "*" && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
         fn.return_type.id() == LogicalTypeId::UHUGEINT && fn.children[0]->return_type == fn.return_type &&
