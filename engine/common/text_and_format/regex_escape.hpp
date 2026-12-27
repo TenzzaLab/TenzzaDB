@@ -16,7 +16,7 @@ struct RegexEscape {
 };
 
 // Quotation is lexical. A quantifier after \E binds to the last literal
-// alone. Keep the original byte offsets so \0\Q12\E cannot become \012.
+// alone. Keep byte offsets so quoted digits never extend an octal escape.
 template <class Char, class Index>
 inline void SkipRegexQuotes(const Char *pattern, Index size, Index &pos, bool &quoted) {
     while (pos + 1u < size && pattern[pos] == '\\' && pattern[pos + 1u] == (quoted ? 'E' : 'Q')) {
