@@ -9,6 +9,7 @@
 #include "planner/expr_compiler/condition_policy.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 
 namespace duckdb {
 namespace tenzza {
@@ -88,10 +89,32 @@ inline unique_ptr<Expression> InputNulls(const Expression &expr, vector<unique_p
                                          bool root, bool &has_interval) {
     const auto cls = expr.GetExpressionClass();
     if (expr.return_type.id() == LogicalTypeId::INTERVAL) has_interval = true;
-    if (!root && !condition_policy::NeedsActiveRows(expr))
+    if ((!root || has_interval) && !condition_policy::NeedsActiveRows(expr))
         return Unary(ExpressionType::OPERATOR_IS_NULL, expr.Copy());
     unique_ptr<Expression> nulls;
     bool nullable_result = false;
+    if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+        // COALESCE is genuinely NULL only if every operand is genuinely
+        // NULL. These probes contain their own error guards, so an unused
+        // tail cannot raise an exception.
+        for (const auto &arg : expr.Cast<BoundOperatorExpression>().children) {
+            vector<unique_ptr<Expression>> inner;
+            auto arg_null = InputNulls(*arg, inner, false, has_interval);
+            if (!arg_null) return nullptr;
+            for (auto &guard : inner)
+                arg_null = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+                                                                std::move(arg_null), std::move(guard));
+            if (!nulls) nulls = std::move(arg_null);
+            else nulls = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+                                                              std::move(nulls), std::move(arg_null));
+        }
+        // A non-NULL result proves success even if an unselected tail
+        // could have failed. Never export the tail's guards on their own.
+        if (!root && nulls)
+            guards.push_back(make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR,
+                nulls->Copy(), NullableTest(expr, ExpressionType::OPERATOR_IS_NOT_NULL)));
+        return nulls;
+    }
     if (cls == ExpressionClass::BOUND_CAST) {
         const auto &cast = expr.Cast<BoundCastExpression>();
         nullable_result = cast.try_cast && !TimestampCastMayThrow(cast.child->return_type, cast.return_type);
@@ -184,6 +207,63 @@ inline unique_ptr<Expression> LowerSqlTryNullConsumer(const Expression &expr) {
     return make_uniq<BoundCaseExpression>(std::move(original_null), std::move(on_null), std::move(result));
 }
 
+// A strict comparison propagates SQL NULL. DISTINCT and boolean
+// conjunctions can consume one, so require the operand to have succeeded
+// before using its nullable value in an eager predicate.
+inline bool IsolatePredicate(unique_ptr<Expression> &expr, vector<unique_ptr<Expression>> &guards,
+                             bool consumes_null) {
+    const auto cls = expr->GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+        bool changed = false;
+        for (auto &arg : expr->Cast<BoundConjunctionExpression>().children)
+            if (IsolatePredicate(arg, guards, true)) changed = true;
+        return changed;
+    }
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        auto &cmp = expr->Cast<BoundComparisonExpression>();
+        const auto type = cmp.GetExpressionType();
+        const bool guard = consumes_null || type == ExpressionType::COMPARE_DISTINCT_FROM ||
+                           type == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+        const bool left = IsolatePredicate(cmp.left, guards, guard);
+        const bool right = IsolatePredicate(cmp.right, guards, guard);
+        return left || right;
+    }
+    if (!condition_policy::NeedsActiveRows(*expr) || expr->IsVolatile()) return false;
+    if (consumes_null) {
+        auto genuine = GenuineIntervalNull(*expr);
+        if (!genuine) return false;
+        guards.push_back(make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR,
+            std::move(genuine), NullableTest(*expr, ExpressionType::OPERATOR_IS_NOT_NULL)));
+    }
+    expr = Unary(ExpressionType::OPERATOR_TRY, std::move(expr));
+    return true;
+}
+
+inline unique_ptr<Expression> PlanPredicate(const Expression &child) {
+    auto retry = child.Copy();
+    vector<unique_ptr<Expression>> guards;
+    if (!IsolatePredicate(retry, guards, false)) return nullptr;
+    for (auto &ok : guards) {
+        retry = make_uniq<BoundCaseExpression>(std::move(ok), std::move(retry),
+                                             make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
+    }
+    return retry;
+}
+
+inline unique_ptr<Expression> PlanCaseResults(const Expression &child) {
+    auto retry = child.Copy();
+    auto &selection = retry->Cast<BoundCaseExpression>();
+    // Leave predicates strict. An erroneous condition must never select
+    // the ELSE arm. Each selected result has its own error boundary.
+    auto wrap = [](unique_ptr<Expression> &arm) {
+        if (condition_policy::NeedsActiveRows(*arm))
+            arm = Unary(ExpressionType::OPERATOR_TRY, std::move(arm));
+    };
+    for (auto &check : selection.case_checks) wrap(check.then_expr);
+    wrap(selection.else_expr);
+    return retry;
+}
+
 // Store the alternate tree once. Compiling it recursively here would
 // plan every nested TRY even when the ordinary expression always succeeds.
 inline unique_ptr<Expression> PlanRetry(const Expression &child, bool &nullable_first, uint64_t &cast_spec) {
@@ -196,6 +276,9 @@ inline unique_ptr<Expression> PlanRetry(const Expression &child, bool &nullable_
             PlanGpuCast(cast.child->return_type, child.return_type, cast_spec))
             return Unary(ExpressionType::OPERATOR_TRY, cast.child->Copy());
     }
+    if (cls == ExpressionClass::BOUND_COMPARISON || cls == ExpressionClass::BOUND_CONJUNCTION)
+        return PlanPredicate(child);
+    if (cls == ExpressionClass::BOUND_CASE) return PlanCaseResults(child);
     if (cls == ExpressionClass::BOUND_OPERATOR) return LowerSqlTryNullConsumer(child);
     if (cls != ExpressionClass::BOUND_CAST && cls != ExpressionClass::BOUND_FUNCTION) return nullptr;
     auto retry = child.Copy();

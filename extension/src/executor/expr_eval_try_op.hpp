@@ -105,7 +105,7 @@ inline DeviceColumn EvalSqlTryRangeBinarySplit(ExecRuntimeState &state,
                                                const DeviceTable &active_dense_tbl,
                                                const BoundOperatorExpression &rewritten_op,
                                                ExprLoweringSite site, uint64_t lo, uint64_t hi,
-                                               bool root_already_failed, uint32_t &splits_left) {
+                                               bool root_already_failed, bool allow_host, uint32_t &splits_left) {
     const uint64_t len = hi - lo;
     if (len == 0ULL) {
         return MakeAllNullColumnOnGpu(rewritten_op.return_type, 0ULL, state.device_id);
@@ -122,10 +122,10 @@ inline DeviceColumn EvalSqlTryRangeBinarySplit(ExecRuntimeState &state,
     if (len == 1ULL) {
         return MakeAllNullColumnOnGpu(rewritten_op.return_type, 1ULL, state.device_id);
     }
-    // Operators without a per-row error channel must not launch a kernel per
-    // invalid value on dense failures. Count any remaining slab work explicitly.
-    if (!splits_left) return EvalSqlTrySlab(state, sub, rewritten_op);
-    --splits_left;
+    // A subdivision budget cannot authorize host execution. Native
+    // residuals stay on device down to the individual failing row.
+    if (allow_host && !splits_left) return EvalSqlTrySlab(state, sub, rewritten_op);
+    if (splits_left) --splits_left;
     const uint64_t mid = lo + len / 2ULL;
     vector<LogicalType> one_type(1, rewritten_op.return_type);
     vector<ColumnBinding> one_binding(1, ColumnBinding(0, 0));
@@ -135,7 +135,7 @@ inline DeviceColumn EvalSqlTryRangeBinarySplit(ExecRuntimeState &state,
         part.device_id = state.device_id;
         part.bindings = one_binding;
         part.columns.push_back(EvalSqlTryRangeBinarySplit(state, active_dense_tbl, rewritten_op, site,
-                                                          i ? mid : lo, i ? hi : mid, false, splits_left));
+                                                          i ? mid : lo, i ? hi : mid, false, allow_host, splits_left));
         part.row_count = part.columns[0].row_count;
     }
     DeviceTable merged = ConcatDeviceTablesOnGpu(state, parts, one_type, one_binding);
@@ -253,7 +253,7 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
         if (!sql_try_op_detail::EvalSqlTryGpuCatchable(state, active_dense, operand, op.return_type, site, active_res, true)) {
             uint32_t splits_left = 32u;
             active_res = sql_try_op_detail::EvalSqlTryRangeBinarySplit(
-                state, active_dense, rewritten_op, site, 0ULL, active_dense.row_count, true, splits_left);
+                state, active_dense, rewritten_op, site, 0ULL, active_dense.row_count, true, masked_host, splits_left);
         }
     }
     return compacted_by_mask

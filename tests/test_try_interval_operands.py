@@ -35,6 +35,12 @@ _EXPRESSIONS = (
     "try_cast(d_inf+n*iv AS TIME) IS NULL",
     "try_cast(DATE '2500-01-01'+n*iv AS TIMESTAMP_NS) IS NULL",
     "coalesce(try_cast(DATE '2500-01-01'+n*iv AS TIMESTAMP_NS), TIMESTAMP_NS '2000-01-01')",
+    "d+n*iv>d", "d+n*iv IS DISTINCT FROM d", "d+n*iv IS NOT DISTINCT FROM d",
+    "CASE WHEN i%8<>1 THEN d+n*iv ELSE d END", "(d+n*iv>d) AND i%8<>0",
+    "(d+n*iv>d) OR i%8=0", "day(n*iv)=1", "epoch_us(n*iv)>0",
+    "coalesce(n*iv,iv) IS NULL",
+    "(d+coalesce(iv,to_years(n))) IS NULL",
+    "coalesce(d+coalesce(iv,to_years(n)),TIMESTAMP '2001-01-01')",
     "d+to_years(n)", "d+to_months(n)", "d+to_seconds(n*1e15)",
 )
 
