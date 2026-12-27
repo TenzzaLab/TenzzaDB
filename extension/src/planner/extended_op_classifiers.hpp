@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure planner-side extended operator classifiers, window frame/range/default AST
 // extractors, aggregate capability/distinct/HLL/relational-ext/temporal validators,
 // and ExecNode IR builders (Slice S-5B1d).
@@ -66,7 +67,7 @@ bool M4WindowReturnsAllNullOnSqlNullArg(TenzzaWindowFunc func_kind);
 bool TryResolveM4WindowKernelOutDType(TenzzaWindowFunc func_kind, LogicalTypeId ret_type_id,
                                       TenzzaDType val_dtype, TenzzaDType &out_dtype);
 
-// 2. M4 General Aggregate Pure Classifiers (TryExtractStringAggSeparator / TryExtractMultiQuantileParams in gpu_capability_contract.hpp)
+// 2. M4 General Aggregate Pure Classifiers (TryExtractStringAggSeparator / LowerMultiQuantileParams in gpu_capability_contract.hpp)
 bool IsM4GeneralAggOp(TenzzaAggOpKind op);
 bool NodeHasM4GeneralAggregates(const ExecNode &node);
 void PartitionM4GeneralAggIndices(const ExecNode &node, std::vector<size_t> &non_m4_indices,
@@ -121,8 +122,8 @@ HllExtScalarOpKind ClassifyHllExtScalarOp(const std::string &lname, TenzzaAggOpK
                                           TenzzaDType &out_dtype, bool &zero_fill_out, const char *&tag_out);
 HllExtDispatchInfo ClassifyHllExtAggDispatch(const BoundAggregateExpression &ba,
                                              std::vector<CreateSortKeyItem> &sort_items_out);
-bool PrepareNonDoubleMultiQuantileContPlan(const BoundAggregateExpression &ba, std::vector<double> &qs_out,
-                                           bool &q_desc_out, bool &needs_ts_cast_out, bool &narrow_dec_out,
+bool PrepareNonDoubleMultiQuantileContPlan(const BoundAggregateExpression &ba,
+                                           std::vector<TenzzaAggExtSpec> &ranks, bool &needs_ts_cast_out,
                                            TenzzaDType &kernel_dt_out, LogicalType &kernel_lt_out);
 
 // 5. Distinct Aggregate Pure Classifiers & AST Normalizers

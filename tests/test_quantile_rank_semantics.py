@@ -24,7 +24,22 @@ SELECT g, i, CASE WHEN g=0 THEN 'Infinity'::FLOAT WHEN g=1 THEN '-Infinity'::FLO
                  WHEN g=2 THEN CASE WHEN i=0 THEN '-Infinity'::FLOAT ELSE 'Infinity'::FLOAT END
                  WHEN g=3 THEN CASE WHEN i=0 THEN -3.4e38::FLOAT ELSE 3.4e38::FLOAT END
                  ELSE '-0.0'::FLOAT END AS x
-FROM range(5) a(g) CROSS JOIN range(3) b(i)
+FROM range(5) a(g) CROSS JOIN range(3) b(i);
+CREATE TABLE amounts AS SELECT g, x::DECIMAL(18,0) AS x, y::DECIMAL(18,2) AS y,
+       z::DECIMAL(9,3) AS z, z::DECIMAL(4,1) AS small_amount FROM (VALUES
+       (0, 9007199254740993, 90071992547409.93, 1.1),
+       (0, 9007199254740995, 90071992547409.95, 1.8),
+       (1,-9007199254740993,-90071992547409.93,-1.1),
+       (1,-9007199254740995,-90071992547409.95,-1.8),
+       (2, 9007199254740993, 90071992547409.93, 0.0),
+       (2, 9007199254740993, 90071992547409.93, 0.0),
+       (3,-9007199254740995,-90071992547409.95,-1.1),
+       (3, 9007199254740993, 90071992547409.93, 1.8),
+       (4, NULL,NULL,NULL),
+       (5, 9007199254740991, 90071992547409.91, 1.1),
+       (5, 9007199254740993, 90071992547409.93, 1.2),
+       (5, 9007199254740997, 90071992547409.97, 1.8)
+) a(g,x,y,z)
 """
 
 # Keep DECIMAL and binary64 literal tests in separate statements. The
@@ -50,6 +65,14 @@ _QUERIES = [
     "SELECT quantile_disc(x, 0.55::DECIMAL(38,38)) FILTER (WHERE x IS NULL) FROM points",
     "SELECT (SELECT quantile_disc(x,0.55) FROM points WHERE g=1), "
     "(SELECT quantile_disc(x,0.55::DOUBLE) FROM points WHERE g=1)",
+    "SELECT quantile_cont(x,0.5), median(x), quantile_cont(x,[0,0.25,0.5,0.75,1]), mad(x) "
+    "FROM amounts WHERE g=0",
+    "SELECT g, quantile_cont(x,0.5), median(x), median(y), quantile_cont(x,0), "
+    "quantile_cont(x,1), quantile_cont(x,-0.25), quantile_cont(y,0.75) FROM amounts GROUP BY g ORDER BY g",
+    "SELECT g, quantile_cont(x,[0,0.25,0.5,0.75,1]), quantile_cont(y,[-0.25,-0.5,-0.75]), "
+    "quantile_cont(z,0.25), median(small_amount), mad(x) FROM amounts GROUP BY g ORDER BY g",
+    "SELECT g, median(x) FILTER (WHERE x>0), quantile_cont(y,[0.25,0.5,0.75]) FILTER (WHERE y<0) "
+    "FROM amounts GROUP BY g ORDER BY g",
 ]
 
 
@@ -71,6 +94,9 @@ def test_quantile_rank_semantics(tmp_path: Path, monkeypatch, disabled: bool):
         expected = [ref.execute(sql).fetchall() for sql in _QUERIES]
         assert expected[0][0] == (0, 6, 86, 55)
         assert expected[1][0] == (0, 6, 86, 54)
+        assert expected[-4][0][0] == 9007199254740992
+        assert expected[-4][0][2][0] == 9007199254740993
+        assert expected[-4][0][3] == 2
         with pytest.raises(duckdb.OutOfRangeException):
             ref.execute(overflow).fetchall()
     monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", str(int(disabled)))

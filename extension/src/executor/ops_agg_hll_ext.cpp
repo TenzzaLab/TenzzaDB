@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for bit-exact DuckDB 1.3.0 HLL (APPROX_COUNT_DISTINCT),
 // PRODUCT, ENTROPY, native create_sort_key ordered ARG_MIN/ARG_MAX, ordered
 // ANY_VALUE/ARBITRARY/FIRST/LAST, ordered MODE / WITHIN GROUP, and non-DOUBLE
@@ -262,9 +263,10 @@ DeviceColumn RunNonDoubleMultiQuantileContOnGpu(ExecRuntimeState &state, const D
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasGroupedAggExt() || !api.HasAggStringList())
         throw NotImplementedException("GPU multi-point QUANTILE_CONT requires agg_eval_ext and agg_string_list_eval");
-    std::vector<double> qs; bool q_desc = false, needs_ts_cast = false, narrow_dec = false;
+    std::vector<TenzzaAggExtSpec> ranks;
+    bool needs_ts_cast = false;
     TenzzaDType kernel_dt = TENZZA_DTYPE_F64; LogicalType kernel_lt = LogicalType::DOUBLE;
-    if (!PrepareNonDoubleMultiQuantileContPlan(ba, qs, q_desc, needs_ts_cast, narrow_dec, kernel_dt, kernel_lt))
+    if (!PrepareNonDoubleMultiQuantileContPlan(ba, ranks, needs_ts_cast, kernel_dt, kernel_lt))
         return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
     const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
 
@@ -274,17 +276,14 @@ DeviceColumn RunNonDoubleMultiQuantileContOnGpu(ExecRuntimeState &state, const D
     EnsureFlatForAgg(val_col, state.device_id);
     DeviceBuffer fmask; const uint64_t *fmask_ptr = EvalFilterBitmaskOpt(state, input, ba.filter.get(), fmask);
 
-    std::vector<DeviceColumn> q_cols; q_cols.reserve(qs.size());
-    for (size_t base = 0u; base < qs.size(); base += static_cast<size_t>(TENZZA_AGG_MAX_AGGS)) {
-        const size_t chunk = std::min<size_t>(qs.size() - base, static_cast<size_t>(TENZZA_AGG_MAX_AGGS));
+    std::vector<DeviceColumn> q_cols; q_cols.reserve(ranks.size());
+    for (size_t base = 0u; base < ranks.size(); base += static_cast<size_t>(TENZZA_AGG_MAX_AGGS)) {
+        const size_t chunk = std::min<size_t>(ranks.size() - base, static_cast<size_t>(TENZZA_AGG_MAX_AGGS));
         BatchedDenseGidAgg b;
-        for (size_t i = 0u; i < chunk; ++i) {
-            TenzzaAggExtSpec es{}; es.quantile_q = qs[base + i]; es.quantile_desc = q_desc ? 1u : 0u;
-            b.Add(TENZZA_AGG_OP_QUANTILE_CONT, &val_col, kernel_lt, kernel_dt, false, nullptr, fmask_ptr, &es);
-        }
-        std::vector<DeviceColumn> batch = b.Run(state, dense_gid, total_groups, is_ungrouped);
         for (size_t i = 0u; i < chunk; ++i)
-            q_cols.push_back(narrow_dec ? TruncF64ToNarrowDecimal(state, batch[i], child_ret) : std::move(batch[i]));
+            b.Add(TENZZA_AGG_OP_QUANTILE_CONT, &val_col, kernel_lt, kernel_dt, false, nullptr, fmask_ptr, &ranks[base + i]);
+        auto batch = b.Run(state, dense_gid, total_groups, is_ungrouped);
+        for (auto &col : batch) q_cols.push_back(std::move(col));
     }
 
     DeviceColumn grp_u32 = CastColumnOnGpu(state, MakeArangeI32(state, total_groups), LogicalType::UINTEGER);

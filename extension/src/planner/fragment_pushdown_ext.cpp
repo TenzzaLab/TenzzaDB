@@ -12,6 +12,7 @@
 // Strict -std=c++11.
 
 #include "planner/fragment_pushdown.hpp"
+#include "../../../engine/common/semantics/quantile_rank.hpp"
 
 #include "plan/gpu_capability_contract.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -1094,6 +1095,9 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         out_item.quantile_desc = q_desc;
         out_item.ext_spec.quantile_q = q;
         out_item.ext_spec.quantile_desc = q_desc ? 1u : 0u;
+        if (out_item.agg_op == TENZZA_AGG_OP_QUANTILE_CONT &&
+            agg_expr.return_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(agg_expr.return_type) <= 18u)
+            ::tenzza::common::quantile::BindNarrowDecimal(out_item.ext_spec);
         out_item.supported = true;
         return true;
     }

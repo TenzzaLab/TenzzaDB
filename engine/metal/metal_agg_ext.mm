@@ -1376,8 +1376,14 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                         writeIntOut(dst.d_data, dst.dtype, g, hiV);
                     } else {
                         vc.readI128(vals[hiOff], hiV);
-                        double interp = double(loV) + frac * double(hiV - loV);
-                        writeIntOut(dst.d_data, dst.dtype, g, __int128(std::llround(interp)));
+                        if (tenzza::common::quantile::IsNarrowDecimal(extSpecs[a])) {
+                            const auto v = tenzza::common::quantile::InterpolateDecimal(
+                                static_cast<int64_t>(loV), static_cast<int64_t>(hiV), frac);
+                            writeIntOut(dst.d_data, dst.dtype, g, v);
+                        } else {
+                            double interp = double(loV) + frac * double(hiV - loV);
+                            writeIntOut(dst.d_data, dst.dtype, g, __int128(std::llround(interp)));
+                        }
                     }
                 }
                 setOutBit(dst.d_valid_bits, g);

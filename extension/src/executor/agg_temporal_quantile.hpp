@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Header-only GPU helpers for temporal QUANTILE_DISC / MEDIAN / QUANTILE_CONT
 // (normalized INTERVAL rank ordering preserving original calendar components,
-// DATE / TIMESTAMP_{S,MS,NS} -> TIMESTAMP widening, and narrow DECIMAL truncation).
+// DATE / TIMESTAMP_{S,MS,NS} -> TIMESTAMP widening).
 // Strict -std=c++11.
 #pragma once
 
@@ -26,44 +27,6 @@ namespace tenzza {
 inline bool IsTemporalTypeCastToTsForQuantileCont(LogicalTypeId tid) {
     return tid == LogicalTypeId::DATE || tid == LogicalTypeId::TIMESTAMP_SEC ||
            tid == LogicalTypeId::TIMESTAMP_MS || tid == LogicalTypeId::TIMESTAMP_NS;
-}
-
-// Truncates an F64 GPU column toward zero and casts to the underlying signed integer storage
-// of a narrow DECIMAL(width <= 18, scale), matching DuckDB 1.3.0 CastInterpolation semantics.
-inline DeviceColumn TruncF64ToNarrowDecimalOnGpu(ExecRuntimeState &state,
-                                                 const DeviceColumn &src_f64,
-                                                 const LogicalType &decimal_type) {
-    TenzzaDType target_dt = TENZZA_DTYPE_I64;
-    if (!TryMapLogicalTypeToBridgeDType(decimal_type, target_dt)) {
-        throw NotImplementedException("Unsupported DECIMAL quantile_cont type: " +
-                                      decimal_type.ToString());
-    }
-    if (src_f64.row_count == 0ULL) {
-        return AllocateDeviceColumn(decimal_type, target_dt, 0ULL, 0ULL, true, state.device_id);
-    }
-    TenzzaExprProgramDesc prog;
-    std::memset(&prog, 0, sizeof(prog));
-    prog.num_instructions = 3u;
-    prog.output_reg = 2u;
-    prog.output_dtype = static_cast<uint8_t>(target_dt);
-    prog.num_inputs = 1u;
-    prog.max_live_regs = 3u;
-    prog.instructions[0].opcode = TENZZA_EOP_COLUMN;
-    prog.instructions[0].dst_reg = 0u;
-    prog.instructions[0].src0_reg = 0u;
-    prog.instructions[0].result_type = TENZZA_DTYPE_F64;
-    prog.instructions[1].opcode = TENZZA_EOP_TRUNC;
-    prog.instructions[1].dst_reg = 1u;
-    prog.instructions[1].src0_reg = 0u;
-    prog.instructions[1].result_type = TENZZA_DTYPE_F64;
-    prog.instructions[2].opcode = TENZZA_EOP_CAST;
-    prog.instructions[2].dst_reg = 2u;
-    prog.instructions[2].src0_reg = 1u;
-    prog.instructions[2].result_type = static_cast<uint8_t>(target_dt);
-    std::vector<const DeviceColumn *> ins(1u, &src_f64);
-    DeviceColumn out = RunCompiledProgramOnGpu(state, prog, ins, decimal_type);
-    out.logical_type = decimal_type;
-    return out;
 }
 
 // Builds a globally order-preserving I32 rank column for an INTERVAL column using

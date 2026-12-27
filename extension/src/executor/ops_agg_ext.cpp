@@ -115,7 +115,7 @@ struct PreparedExtAggItem {
     TenzzaDType kernel_out_dtype = TENZZA_DTYPE_I64;
     uint64_t varchar_out_cap = 0ULL;
     bool typed_avg = false;
-    bool decimal_cont_quantile_trunc = false, has_interval_quantile_gather = false;
+    bool has_interval_quantile_gather = false;
     DeviceColumn interval_quantile_sorted_src;
     PreparedExtAggItem() : ext_spec() { ext_spec.order_col_idx = std::numeric_limits<uint32_t>::max(); ext_spec.quantile_q = 0.5; }
 };
@@ -671,8 +671,6 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
                 it.has_value_col = true;
                 if (!ba.children.empty() && IsTemporalTypeCastToTsForQuantileCont(ba.children[0]->return_type.id()) && ba.return_type.id() == LogicalTypeId::TIMESTAMP) {
                     need_d2ts = true; it.kernel_out_type = LogicalType::TIMESTAMP; it.kernel_out_dtype = TENZZA_DTYPE_I64;
-                } else if (ba.return_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(ba.return_type) <= 18u) {
-                    it.kernel_out_type = LogicalType::DOUBLE; it.kernel_out_dtype = TENZZA_DTYPE_F64; it.decimal_cont_quantile_trunc = true;
                 } else if (!TryMapLogicalTypeToBridgeDType(ba.return_type, it.kernel_out_dtype)) throw NotImplementedException("Unsupported QUANTILE_CONT return type"); break;
             case TENZZA_AGG_OP_CORR: case TENZZA_AGG_OP_COVAR_POP: case TENZZA_AGG_OP_COVAR_SAMP:
                 it.has_value_col = it.has_order_col = true; if (ba.children.size() != 2u) throw NotImplementedException("CORR/COVAR requires 2 args");
@@ -685,7 +683,7 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
             const bool is_biv = (it.agg_op == TENZZA_AGG_OP_CORR || it.agg_op == TENZZA_AGG_OP_COVAR_POP || it.agg_op == TENZZA_AGG_OP_COVAR_SAMP);
             if (it.has_value_col) {
                 if (ba.children.empty() || !ba.children[0]) throw InternalException("Aggregate missing required value child");
-                const bool peel_v = !need_dec_f64 && !need_d2ts && !cast_to_ret && !it.decimal_cont_quantile_trunc &&
+                const bool peel_v = !need_dec_f64 && !need_d2ts && !cast_to_ret &&
                     (is_biv || it.agg_op == TENZZA_AGG_OP_VAR_SAMP || it.agg_op == TENZZA_AGG_OP_VAR_POP || it.agg_op == TENZZA_AGG_OP_STDDEV_SAMP ||
                      it.agg_op == TENZZA_AGG_OP_STDDEV_POP || it.agg_op == TENZZA_AGG_OP_QUANTILE_CONT || it.agg_op == TENZZA_AGG_OP_QUANTILE_DISC);
                 const Expression &ev = peel_v ? PeelLosslessFloatCast(*ba.children[0]) : *ba.children[0];
@@ -781,7 +779,6 @@ void ExecuteSingleGroupingSetAgg(ExecRuntimeState &state, const ExecNode &node, 
                 col = agg_sink_detail::FinalizeMorselAvg(state, col, ra[count_slot++], arg->return_type);
             }
             if (items[a].has_interval_quantile_gather) col = GatherIntervalFromRankOnGpu(state, items[a].interval_quantile_sorted_src, col);
-            else if (items[a].decimal_cont_quantile_trunc) col = TruncF64ToNarrowDecimal(state, col, items[a].return_type);
             else col = agg_sink_detail::CastAggColToReturnType(state, std::move(col), items[a].return_type);
             out_a_final.push_back(std::move(col));
         }

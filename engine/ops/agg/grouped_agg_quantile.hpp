@@ -248,7 +248,14 @@ __device__ __forceinline__ bool InterpolateInt64QuantileContDev(
 
 __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_t idx,
                                            int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
-                                           double frac) {
+                                           double frac, bool narrow_decimal) {
+    if (narrow_decimal) {
+        const int64_t lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
+        const int64_t hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
+        const int64_t v = tenzza::common::quantile::InterpolateDecimal(lo, hi, frac);
+        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(v));
+        return;
+    }
     if (frac <= 0.0) {
         WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
@@ -671,6 +678,7 @@ struct UngroupedQuantileWriteItem {
     uint64_t *dst_valid;
     int32_t dst_dtype;
     uint8_t is_cont;
+    bool narrow_decimal;
     uint64_t k_lo;
     uint64_t k_hi;
     double frac;
@@ -688,7 +696,7 @@ __global__ void ExtWriteUngroupedQuantilesKernel(UngroupedQuantileWriteBatch bat
     const auto &it = batch.items[i];
     if (it.is_cont != 0u) {
         WriteQuantileCont64(it.dst_data, it.dst_dtype, 0ULL, batch.src_dtype, it.k_lo, it.k_hi,
-                            it.frac);
+                            it.frac, it.narrow_decimal);
     } else {
         WriteDecodedValueConverted(it.dst_data, it.dst_dtype, 0ULL, batch.src_dtype, it.k_lo);
     }
@@ -1030,7 +1038,8 @@ __global__ void ExtFinalizeQuantileGroupedKernel(const KeyT *d_sorted_keys,
                     ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                     WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype,
                                         static_cast<uint64_t>(d_sorted_keys[start + lo_i]),
-                                        static_cast<uint64_t>(d_sorted_keys[start + hi_i]), frac);
+                                        static_cast<uint64_t>(d_sorted_keys[start + hi_i]), frac,
+                                        tenzza::common::quantile::IsNarrowDecimal(spec));
                     vf = 1u;
                 }
             }

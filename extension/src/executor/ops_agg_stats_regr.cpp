@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU executors for SKEWNESS / KURTOSIS / KURTOSIS_POP / MAD and all 9 REGR_*
 // regression aggregates, plus shared grouped-by-dense-GID helper bridges.
 // Strict -std=c++11.
 
 #include "executor/ops_agg_stats_regr.hpp"
+#include "../../../engine/common/semantics/quantile_rank.hpp"
 
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
@@ -259,12 +261,9 @@ DeviceColumn RunMadOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     if (is_dec && !TryMapLogicalTypeToBridgeDType(ret_t, work_dt)) {
         throw NotImplementedException("Unsupported DECIMAL MAD type: " + ret_t.ToString());
     }
-    const bool narrow_dec = (is_dec && DecimalType::GetWidth(ret_t) <= 18u);
-    const LogicalType q_lt = narrow_dec ? LogicalType::DOUBLE : ret_t;
-    const TenzzaDType q_dt = narrow_dec ? TENZZA_DTYPE_F64 : work_dt;
-
-    DeviceColumn m1 = run_median(work_x, q_lt, q_dt);
-    DeviceColumn med_col = narrow_dec ? TruncF64ToNarrowDecimal(state, m1, ret_t) : std::move(m1);
+    if (is_dec && DecimalType::GetWidth(ret_t) <= 18u)
+        ::tenzza::common::quantile::BindNarrowDecimal(qspec);
+    DeviceColumn med_col = run_median(work_x, ret_t, work_dt);
     DeviceColumn row_med = BroadcastGroupCol(state, med_col, gid_cur, cur_rows, is_ungrouped);
 
     GpuProg dp;
@@ -273,8 +272,7 @@ DeviceColumn RunMadOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     DeviceColumn dev_col = dp.Run(state, dp.Un(TENZZA_EOP_ABS, d2, wdt), wdt, ret_t);
     dev_col.logical_type = ret_t;
 
-    DeviceColumn m2 = run_median(dev_col, q_lt, q_dt);
-    DeviceColumn res = narrow_dec ? TruncF64ToNarrowDecimal(state, m2, ret_t) : std::move(m2);
+    DeviceColumn res = run_median(dev_col, ret_t, work_dt);
     state.RecordVariant("agg.mad_gpu", "grouped_agg_ext");
     return res;
 }

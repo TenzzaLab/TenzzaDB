@@ -28,7 +28,11 @@ constexpr int32_t kQuantileHistFallback = 1;
 // zero __dmul_rn, 100% NVIDIA CUDA & AMD ROCm HIP portable).
 __device__ __forceinline__ void WriteQuantileCont64NoFma(
     void *dst, int32_t dst_dtype, uint64_t idx, int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
-    double frac) {
+    double frac, bool narrow_decimal) {
+    if (narrow_decimal) {
+        WriteQuantileCont64(dst, dst_dtype, idx, src_dtype, k_lo, k_hi, frac, true);
+        return;
+    }
     if (frac <= 0.0) {
         WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
@@ -114,6 +118,7 @@ struct GroupedQHistDstDesc {
     void *data;
     uint64_t *valid;
     int32_t dtype;
+    bool narrow_decimal;
 };
 
 template <bool kUseSmem>
@@ -402,7 +407,7 @@ __global__ void ExtQuantileGroupedHistFinalizeKernel(const KeyT *d_sorted_keys,
                 const uint64_t k_hi = it.hi_direct
                                           ? it.hi_key
                                           : static_cast<uint64_t>(d_sorted_keys[it.hi_cand_idx]);
-                WriteQuantileCont64NoFma(dst.data, dst.dtype, tid, src_dtype, k_lo, k_hi, it.frac);
+                WriteQuantileCont64NoFma(dst.data, dst.dtype, tid, src_dtype, k_lo, k_hi, it.frac, dst.narrow_decimal);
             }
             vf = 1u;
         }
@@ -530,7 +535,8 @@ __global__ void ExtFinalizeQuantilePackedDeltaKernel(
                     min_base + (static_cast<uint64_t>(d_sorted[start + lo_i]) & val_mask);
                 const uint64_t k_hi =
                     min_base + (static_cast<uint64_t>(d_sorted[start + hi_i]) & val_mask);
-                WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac);
+                WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac,
+                                         tenzza::common::quantile::IsNarrowDecimal(spec));
                 vf = 1u;
             }
         }
@@ -1306,7 +1312,8 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         TenzzaColumnView &dst = destinations[orig];
-        GroupedQHistDstDesc dd{dst.d_data, dst.d_valid_bits, dst.dtype};
+        GroupedQHistDstDesc dd{dst.d_data, dst.d_valid_bits, dst.dtype,
+                               tenzza::common::quantile::IsNarrowDecimal(ext_specs[orig])};
         ExtQuantileGroupedHistFinalizeKernel<KeyT><<<1u, kBlockThreads, 0, stream>>>(
             d_sorted_keys.As<KeyT>(), d_items.As<GroupedQHistFinalItem>() + static_cast<size_t>(qi) * ng,
             ng, ad.val_col.dtype, dd, d_any_nulls.As<uint32_t>() + qi);
@@ -1506,7 +1513,7 @@ __global__ void ExtFinalizeQuantileSorted64Kernel(const uint64_t *d_sorted_keys,
                 ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                 WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype,
                                          d_sorted_keys[start + lo_i], d_sorted_keys[start + hi_i],
-                                         frac);
+                                         frac, tenzza::common::quantile::IsNarrowDecimal(spec));
                 vf = 1u;
             }
         }

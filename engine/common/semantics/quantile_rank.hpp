@@ -32,6 +32,32 @@ TENZZA_RANK_HD inline double InterpolateFloating(double lo, double hi, double fr
     return left + right;
 }
 
+// A continuous quantile over DECIMAL(1..18,s) and a temporal quantile
+// can both have an I64 physical result. Preserve the bound interpolation
+// rule in the private descriptor rather than inferring it from the width.
+template <class Spec>
+inline void BindNarrowDecimal(Spec &s) {
+    s._pad[0] = 2u;
+}
+
+template <class Spec>
+TENZZA_RANK_HD inline bool IsNarrowDecimal(const Spec &s) {
+    return s._pad[0] == 2u;
+}
+
+// DuckDB returns an exact order statistic at integer ranks. Between ranks,
+// it subtracts the two unscaled integers before conversion to binary64,
+// multiplies, adds the lower endpoint and truncates toward zero. Even equal
+// values at two distinct ranks must go through the interpolation step.
+TENZZA_RANK_HD inline int64_t InterpolateDecimal(int64_t lo, int64_t hi, double frac) {
+    if (frac <= 0.0) return lo;
+    if (frac >= 1.0) return hi;
+    const auto a = static_cast<uint64_t>(lo), b = static_cast<uint64_t>(hi);
+    const double delta = hi >= lo ? static_cast<double>(b - a) : -static_cast<double>(a - b);
+    const volatile double product = delta * frac;
+    return static_cast<int64_t>(static_cast<double>(lo) + product);
+}
+
 TENZZA_RANK_HD inline uint32_t FloatingIndex(uint32_t n, double q) {
     if (n <= 1 || q <= 0) return 0;
     if (q >= 1) return n - 1;

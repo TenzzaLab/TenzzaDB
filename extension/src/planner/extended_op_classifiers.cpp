@@ -544,6 +544,8 @@ bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vec
         quantiles_out.reserve(raw_quantiles.size());
         if (ranks) ranks->resize(raw_quantiles.size());
         const bool discrete = CanonicalFuncName(agg_expr) != "quantile_cont";
+        const auto &child = ListType::GetChildType(agg_expr.return_type);
+        const bool narrow = !discrete && child.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(child) <= 18u;
         for (size_t i = 0u; i < raw_quantiles.size(); ++i) {
             if (raw_quantiles[i].IsNull()) { quantiles_out.push_back(std::numeric_limits<double>::quiet_NaN()); continue; }
             const double q = raw_quantiles[i].DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
@@ -553,6 +555,7 @@ bool LowerMultiQuantileParams(const BoundAggregateExpression &agg_expr, std::vec
                 rank.quantile_q = q;
                 rank.quantile_desc = desc ? 1u : 0u;
                 if (discrete) LowerDiscreteQuantileRank(raw_quantiles[i], rank);
+                else if (narrow) ::tenzza::common::quantile::BindNarrowDecimal(rank);
             }
             quantiles_out.push_back(q);
         }
@@ -998,11 +1001,13 @@ HllExtDispatchInfo ClassifyHllExtAggDispatch(const BoundAggregateExpression &ba,
     return info;
 }
 
-bool PrepareNonDoubleMultiQuantileContPlan(const BoundAggregateExpression &ba, std::vector<double> &qs_out,
-                                           bool &q_desc_out, bool &needs_ts_cast_out, bool &narrow_dec_out,
+bool PrepareNonDoubleMultiQuantileContPlan(const BoundAggregateExpression &ba,
+                                           std::vector<TenzzaAggExtSpec> &ranks, bool &needs_ts_cast_out,
                                            TenzzaDType &kernel_dt_out, LogicalType &kernel_lt_out) {
     std::string fail_reason;
-    if (!LowerMultiQuantileParams(ba, qs_out, q_desc_out, fail_reason) || qs_out.empty())
+    std::vector<double> qs;
+    bool desc = false;
+    if (!LowerMultiQuantileParams(ba, qs, desc, fail_reason, &ranks) || ranks.empty())
         throw NotImplementedException("Unsupported multi-point QUANTILE_CONT params: " + fail_reason);
     if (ba.children[0]->return_type.id() == LogicalTypeId::SQLNULL) return false;
     const LogicalType &child_ret = ListType::GetChildType(ba.return_type);
@@ -1010,13 +1015,9 @@ bool PrepareNonDoubleMultiQuantileContPlan(const BoundAggregateExpression &ba, s
     needs_ts_cast_out = (vid == LogicalTypeId::DATE || vid == LogicalTypeId::TIMESTAMP_SEC ||
                          vid == LogicalTypeId::TIMESTAMP_MS || vid == LogicalTypeId::TIMESTAMP_NS) &&
                         child_ret.id() == LogicalTypeId::TIMESTAMP;
-    narrow_dec_out = (child_ret.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(child_ret) <= 18u);
-    kernel_dt_out = TENZZA_DTYPE_F64; kernel_lt_out = LogicalType::DOUBLE;
-    if (!narrow_dec_out) {
-        if (!TryMapLogicalTypeToBridgeDType(child_ret, kernel_dt_out))
-            throw NotImplementedException("Unsupported multi-point QUANTILE_CONT child type: " + child_ret.ToString());
-        kernel_lt_out = child_ret;
-    }
+    if (!TryMapLogicalTypeToBridgeDType(child_ret, kernel_dt_out))
+        throw NotImplementedException("Unsupported multi-point QUANTILE_CONT child type: " + child_ret.ToString());
+    kernel_lt_out = child_ret;
     return true;
 }
 

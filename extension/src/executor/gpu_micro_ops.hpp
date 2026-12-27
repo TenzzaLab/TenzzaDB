@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The decimal quantile changes are licensed under LicenseRef-MITNAR-1.0.
 // Header-only fluent GPU micro-op builders, dense-GID batched aggregate runner,
 // compaction/sort/RLE/TZDB helpers shared across executor TUs.
 // Strict -std=c++11; zero optimizer/ includes; all helpers inline in gpu_micro.
@@ -134,14 +135,6 @@ inline DeviceColumn EvalSelectOp(ExecRuntimeState &st, const DeviceColumn &cond,
 }
 inline DeviceColumn CoalesceNullToNegOneI32(ExecRuntimeState &st, const DeviceColumn &col) {
     return col.has_nulls ? EvalConstOrCastOp(st, col, TENZZA_EOP_COALESCE, TENZZA_DTYPE_I32, -1LL, TENZZA_DTYPE_I32, LogicalType::INTEGER, true) : ShareColumn(col);
-}
-inline DeviceColumn TruncF64ToNarrowDecimal(ExecRuntimeState &st, const DeviceColumn &src_f64, const LogicalType &dec_t) {
-    TenzzaDType dt = TENZZA_DTYPE_I64;
-    if (!TryMapLogicalTypeToBridgeDType(dec_t, dt)) throw NotImplementedException("Unsupported DECIMAL quantile_cont type: " + dec_t.ToString());
-    if (src_f64.row_count == 0ULL) return AllocateDeviceColumn(dec_t, dt, 0ULL, 0ULL, true, st.device_id);
-    GpuProg p; const uint8_t r0 = p.In(src_f64), tr = p.Un(TENZZA_EOP_TRUNC, r0, TENZZA_DTYPE_F64);
-    DeviceColumn out = p.Run(st, p.Cast(tr, static_cast<uint8_t>(dt)), static_cast<uint8_t>(dt), dec_t);
-    out.logical_type = dec_t; return out;
 }
 
 inline bool AnyTrueOnGpu(ExecRuntimeState &st, const DeviceColumn &cond_bool) {

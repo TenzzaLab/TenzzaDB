@@ -382,6 +382,7 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
             dst.d_valid_bits,
             dst.dtype,
             (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? uint8_t{1u} : uint8_t{0u},
+            tenzza::common::quantile::IsNarrowDecimal(ext_specs[orig]),
             targets[q_lo_t[qi]].resolved_key,
             targets[q_hi_t[qi]].resolved_key,
             q_frac[qi]};
@@ -503,7 +504,8 @@ __global__ void ExtFinalizeQuantilePackedKernel(const PackedT *d_sorted,
                 ComputeQuantileContBounds(n, spec.quantile_q, spec.quantile_desc, lo_i, hi_i, frac);
                 const uint64_t k_lo = static_cast<uint64_t>(d_sorted[start + lo_i]) & kValMask;
                 const uint64_t k_hi = static_cast<uint64_t>(d_sorted[start + hi_i]) & kValMask;
-                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac);
+                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac,
+                                    tenzza::common::quantile::IsNarrowDecimal(spec));
                 vf = 1u;
             }
         }

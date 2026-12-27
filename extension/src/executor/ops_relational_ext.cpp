@@ -251,10 +251,9 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
                                           val_col.dtype == TENZZA_DTYPE_VARCHAR);
     DeviceColumn sorted_values;
     if (gather_rank) BuildNormalizedIntervalRankColumnOnGpu(state, val_col, sorted_values, val_col);
-    const bool narrow_dec = (is_cont && child_ret.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(child_ret) <= 18u);
     TenzzaDType kdt = gather_rank ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_F64;
     LogicalType klt = gather_rank ? LogicalType::INTEGER : LogicalType::DOUBLE;
-    if (!gather_rank && !narrow_dec) {
+    if (!gather_rank) {
         if (!TryMapLogicalTypeToBridgeDType(child_ret, kdt))
             throw NotImplementedException("Unsupported multi-quantile child type: " + child_ret.ToString());
         klt = child_ret;
@@ -286,7 +285,6 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
                 c = GatherColumn(sorted_values, ids.data.As<int32_t>(), ids.row_count, true, state.device_id);
                 state.RecordKernelLaunch(1ULL);
             }
-            else if (narrow_dec) c = TruncF64ToNarrowDecimal(state, c, child_ret);
             q_cols[valid_q[base + i]] = std::move(c);
         }
     }
