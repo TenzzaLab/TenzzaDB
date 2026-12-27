@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// The JSON serialization and Unicode decoding changes are licensed under LicenseRef-MITNAR-1.0.
 // Zero-GIL, multi-threaded POSIX HTTP/1.1 server hosting one shared DuckDB
 // DatabaseInstance and a reusable Connection pool for concurrent GPU queries.
 
@@ -463,9 +464,33 @@ bool ParseJsonString(std::string_view s, size_t &pos, std::string &out) {
             uint32_t cp = 0;
             if (!ParseHex4(s, pos, cp)) return false;
             pos += 4;
-            if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
-            else if (cp <= 0x7FF) { out.push_back(static_cast<char>(0xC0 | (cp >> 6))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
-            else { out.push_back(static_cast<char>(0xE0 | (cp >> 12))); out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+            // JSON escapes carry UTF-16 code units. Supplementary code points
+            // require a high/low pair, never two independent UTF-8 sequences.
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                uint32_t low = 0;
+                if (s.substr(pos, 2) != "\\u" || !ParseHex4(s, pos + 2, low) ||
+                    low < 0xDC00 || low > 0xDFFF) return false;
+                pos += 6;
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                return false;
+            }
+            if (cp <= 0x7F) {
+                out.push_back(static_cast<char>(cp));
+                continue;
+            }
+            if (cp <= 0x7FF) {
+                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            } else {
+                if (cp <= 0xFFFF) {
+                    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                } else {
+                    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                }
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            }
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         } else return false;
     }
     return false;

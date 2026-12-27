@@ -53,6 +53,8 @@ Run a UTF-8 SQL file (or `--file -` for stdin) and emit machine-readable JSON:
 
 Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-status` prints the **26-column** `tenzza_status()` JSON snapshot merged with live storage telemetry (`storage_backend`, `io_transport`, `rg_pruned`, `rg_loaded`) from **`tenzza_storage_stats()`** to `stderr`, keeping `stdout` clean and parseable.
 
+The CLI writes one JSON object per row in a JSON array. Repeated column names receive the first available numeric suffix while preserving all original names. For example, `amount, amount, amount_1` becomes `amount, amount_2, amount_1`. Non-finite numbers use the strings `"NaN"`, `"inf"` and `"-inf"`, including inside nested values. SQL `NULL` stays JSON `null`.
+
 ### Consequential Defaults
 
 | Flag / Argument | Default | Effect & Semantics |

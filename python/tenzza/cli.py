@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -58,9 +59,40 @@ def _write_csv(headers: Sequence[str], rows: Iterable[Sequence[object]]) -> None
     writer.writerows(rows)
 
 
+def _json_headers(headers: Sequence[str]) -> list[str]:
+    # Reserve every original name before assigning suffixes to duplicates.
+    reserved = set(headers)
+    next_suffix: dict[str, int] = {}
+    names = []
+    for name in headers:
+        if name not in next_suffix:
+            names.append(name)
+            next_suffix[name] = 1
+            continue
+        suffix = next_suffix[name]
+        while f"{name}_{suffix}" in reserved:
+            suffix += 1
+        alias = f"{name}_{suffix}"
+        next_suffix[name] = suffix + 1
+        reserved.add(alias)
+        names.append(alias)
+    return names
+
+
+def _json_value(value: object) -> object:
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else str(value)
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {_json_value(key): _json_value(item) for key, item in value.items()}
+    return value
+
+
 def _write_json(headers: Sequence[str], rows: Iterable[Sequence[object]]) -> None:
-    payload = [dict(zip(headers, row)) for row in rows]
-    json.dump(payload, sys.stdout, default=str, ensure_ascii=False)
+    names = _json_headers(headers)
+    payload = [dict(zip(names, map(_json_value, row), strict=True)) for row in rows]
+    json.dump(payload, sys.stdout, default=str, ensure_ascii=False, allow_nan=False)
     sys.stdout.write("\n")
 
 
