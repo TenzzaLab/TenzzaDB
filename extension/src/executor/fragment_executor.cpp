@@ -17,12 +17,10 @@
 #include "planner/kernel_registry.hpp"
 #include "abi/column_bridge.hpp"
 #include "executor/cancel_bridge.hpp"
-#include "executor/dag_cte_cache.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "executor/fragment_expr_validation.hpp"
-#include "executor/ops_agg_distinct_ext.hpp"
 #include "executor/ops_agg_hll_ext.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_relational_ext.hpp"
@@ -31,13 +29,7 @@
 #include "executor/temporal_eval_extended.hpp"
 #include "planner/regexp_literal.hpp"
 #include "executor/morsel_executor.hpp"
-#include "executor/operators/agg_sink.hpp"
-#include "executor/operators/cte_delim_sink.hpp"
-#include "executor/operators/join_sink_probe.hpp"
-#include "executor/operators/scan_source.hpp"
-#include "executor/operators/window_sort_setop_sink.hpp"
 #include "executor/pipeline_executor.hpp"
-#include "executor/result_emit.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_post_optimizer.hpp"
 #include "planner/pipeline_builder/pipeline_builder.hpp"
@@ -1611,7 +1603,7 @@ static bool TreeHasScalarSubqueryErrorGuard(const ExecNode &node, int depth = 0)
     return false;
 }
 
-static bool NeedsProfiledFastStageCallback(const ExecNode &root) {
+static bool NeedsProfiledNodeDispatch(const ExecNode &root) {
     const ExecNode *cur = &root;
     for (int d = 0; d < 2 && cur != nullptr && cur->kind == ExecNodeKind::PROJECTION &&
                     cur->children.size() == 1u && cur->children[0]; ++d) {
@@ -1643,83 +1635,7 @@ static bool NeedsProfiledFastStageCallback(const ExecNode &root) {
 }
 
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
-    static const char *const kNodeNames[] = {
-        "SEQ_SCAN", "DIRECT_STORAGE_SCAN", "CHUNK_GET", "DUMMY_SCAN", "EMPTY_RESULT",
-        "FILTER", "PROJECTION", "AGGREGATE", "COMPARISON_JOIN", "ANY_JOIN", "CROSS_PRODUCT",
-        "DELIM_JOIN", "DELIM_GET", "MATERIALIZED_CTE", "CTE_REF", "ORDER_BY", "TOP_N",
-        "LIMIT", "DISTINCT", "WINDOW", "SET_OP", "EXPRESSION_GET", "ASOF_JOIN"};
-    CheckQueryCancelled(state.exec_ctx.client);
-    const GpuFusionBoundaryKind saved_fb = state.active_fusion_boundary;
-    const PhysicalNodePlan *saved_plan = state.active_node_plan;
-    struct ScopeRestore {
-        ExecRuntimeState &st; GpuFusionBoundaryKind fb; const PhysicalNodePlan *pl;
-        ~ScopeRestore() { st.active_fusion_boundary = fb; st.active_node_plan = pl; }
-    } scope_guard{state, saved_fb, saved_plan};
-    state.active_fusion_boundary =
-        (state.EffectiveExecutionTier() == ExecutionTier::Tier1Base || !state.forced_variant.empty())
-            ? GpuFusionBoundaryKind::FUSION_NONE : node.opt_fusion_boundary;
-    const size_t kidx = static_cast<size_t>(node.kind);
-    ScopedGpuProfileNode prof_node(
-        state.profiler, (kidx < sizeof(kNodeNames) / sizeof(kNodeNames[0])) ? kNodeNames[kidx] : "UNKNOWN", node);
-    auto vis_rows = [](const DeviceTable &t) -> uint64_t {
-        return (t.has_filter_bitmask && t.has_filter_surviving_count) ? t.filter_surviving_count : t.row_count;
-    };
-    const DagSubtreeBinding *dag_b =
-        (state.dag_cte_cache != nullptr && state.dag_cte_cache->Summary().shared_groups > 0u)
-            ? state.dag_cte_cache->FindBinding(node) : nullptr;
-    if (dag_b != nullptr) {
-        DeviceTable hit;
-        bool ok = state.dag_cte_cache->FetchShared(*dag_b, node, hit);
-        if (!ok && (dag_b->is_rollup_consumer || dag_b->superset_template != nullptr)) {
-            ok = dag_b->is_rollup_consumer
-                     ? ExecuteRollupAggFromCachedProducer(state, node, *dag_b, *state.dag_cte_cache, hit)
-                     : ExecuteSubsumedAggSuperset(state, node, *dag_b, *state.dag_cte_cache, hit);
-        }
-        if (ok) {
-            if (hit.bindings != node.output_bindings) hit.bindings = node.output_bindings;
-            prof_node.SetRowsOut(vis_rows(hit));
-            return hit;
-        }
-    }
-    DeviceTable res;
-    {
-        ScopedSuppressActiveSipBlooms suppress_sip(state, dag_b != nullptr);
-        switch (node.kind) {
-        case ExecNodeKind::SEQ_SCAN:
-        case ExecNodeKind::DIRECT_STORAGE_SCAN:
-        case ExecNodeKind::CHUNK_GET:
-        case ExecNodeKind::DUMMY_SCAN:
-        case ExecNodeKind::EMPTY_RESULT:
-        case ExecNodeKind::EXPRESSION_GET: res = scan_source_detail::ExecuteUnifiedScanNode(state, node); break;
-        case ExecNodeKind::FILTER: res = scan_source_detail::ExecuteUnifiedFilterNode(state, node); break;
-        case ExecNodeKind::PROJECTION: res = scan_source_detail::ExecuteUnifiedProjectionNode(state, node); break;
-        case ExecNodeKind::AGGREGATE:
-            if (!ExecuteCustomDistinctAggregateNode(state, node, res, nullptr))
-                res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state, node, nullptr, nullptr, nullptr, 0);
-            break;
-        case ExecNodeKind::COMPARISON_JOIN:
-        case ExecNodeKind::ANY_JOIN:
-        case ExecNodeKind::CROSS_PRODUCT:
-        case ExecNodeKind::ASOF_JOIN: res = GpuJoinProbeOp::ExecuteJoinNode(state, node, nullptr); break;
-        case ExecNodeKind::DELIM_JOIN: res = GpuJoinProbeOp::ExecuteDelimJoinNode(state, node, nullptr); break;
-        case ExecNodeKind::DELIM_GET: res = DelimGetSource::ExecuteDelimGet(state, node); break;
-        case ExecNodeKind::MATERIALIZED_CTE: res = ExecuteMaterializedCteNode(state, node); break;
-        case ExecNodeKind::CTE_REF: res = ExecuteCteRefNode(state, node); break;
-        case ExecNodeKind::ORDER_BY:
-        case ExecNodeKind::TOP_N: res = GpuSortTopNSink::ExecuteSortOrTopN(state, node, nullptr); break;
-        case ExecNodeKind::LIMIT: res = GpuLimitOp::ExecuteLimit(state, node, nullptr); break;
-        case ExecNodeKind::DISTINCT: res = GpuDistinctSink::ExecuteDistinct(state, node, nullptr); break;
-        case ExecNodeKind::WINDOW: res = GpuWindowSink::ExecuteWindow(state, node, nullptr); break;
-        case ExecNodeKind::SET_OP: res = GpuSetOpSink::ExecuteSetOp(state, node, nullptr); break;
-        default: throw NotImplementedException("Unknown ExecNodeKind in GPU pipeline executor");
-        }
-    }
-    if (dag_b != nullptr && dag_b->group_key != 0ULL && !dag_b->is_rollup_consumer &&
-        dag_b->superset_template == nullptr && dag_b->output_col_map.empty()) {
-        state.dag_cte_cache->StoreShared(dag_b->group_key, res);
-    }
-    prof_node.SetRowsOut(vis_rows(res));
-    return res;
+    return ExecutePipelineNode(state, node);
 }
 
 bool CanLowerLogicalPlanToExec(ClientContext &context, const LogicalOperator &root,
@@ -1868,44 +1784,24 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     GpuPipelineGraph graph;
     (void)BuildGpuPipelineGraph(root, &hints, graph);
 
-    // Standard whole-DAG cutover executes directly inside GpuPipelineExecutor::Execute(nullptr).
-    // Forced-variant, explicit morsel streaming, profiled runs (needing root-operator profiler
-    // spans across fused stages), and scalar-subquery error-guard trees still run inside
-    // GpuPipelineExecutor::Execute via a thin unified-operator callback.
-    const bool need_param_cb = !forced_variant.empty() || use_morsel ||
-                               (profiler_owner != nullptr && NeedsProfiledFastStageCallback(root)) ||
-                               TreeHasScalarSubqueryErrorGuard(root);
-    LegacyStageExecCallback param_cb;
-    if (need_param_cb) {
-        param_cb = [&](ExecutionContext &cb_ctx, const ExecNode &cb_root, const std::string &,
-                       DeviceId cb_dev, ColumnDataCollection &cb_out, ExecutionStats &cb_stats,
-                       TenzzaClientContextState *cb_hs) {
-            DagCteCache dag_cache(AnalyzeExecTreeForDagCte(cb_root));
-            ExecRuntimeState rt(cb_ctx, static_cast<int32_t>(cb_dev), forced_variant, cb_stats, cb_hs);
-            rt.profiler = profiler_owner.get();
-            rt.dag_cte_cache = &dag_cache;
-            rt.cancel_token_handle = cancel_bridge.TokenHandle();
-            rt.use_morsel_pipeline = use_morsel;
-            rt.morsel_rows = effective_morsel_rows;
-            rt.execution_tier = effective_tier;
-            DeviceTable res_tbl = ExecuteExecNode(rt, cb_root);
-            dag_cache.Clear();
-            cb_stats.executed_on_gpu = true;
-            if (!DrainHostBackedTableToCollection(rt, res_tbl, cb_out)) {
-                EnsureHostTableUploadedToGpu(rt, res_tbl);
-                ScopedGpuProfileSpan d2h_span(rt.profiler, TENZZA_PROF_SPAN_D2H);
-                FastDownloadTableToCollection(cb_ctx.client, res_tbl, static_cast<int32_t>(cb_dev),
-                                              rt.cancel_token_handle, cb_out);
-            }
-        };
-    }
+    // Whole-DAG execution runs directly through GpuPipelineExecutor::Execute with
+    // explicit PipelineExecOptions (skipping fused stage shortcuts for forced variants,
+    // explicit morsel streaming, profiled root-operator spans, and scalar-subquery guards).
+    PipelineExecOptions pipe_opts;
+    pipe_opts.forced_variant = forced_variant;
+    pipe_opts.use_morsel_pipeline = use_morsel;
+    pipe_opts.morsel_rows = effective_morsel_rows;
+    pipe_opts.cancel_token_handle = cancel_bridge.TokenHandle();
+    pipe_opts.skip_fast_stage_shortcuts =
+        !forced_variant.empty() || use_morsel ||
+        (profiler_owner != nullptr && NeedsProfiledNodeDispatch(root)) ||
+        TreeHasScalarSubqueryErrorGuard(root);
 
     GpuPipelineExecOutcome outcome;
     try {
         outcome = GpuPipelineExecutor::Execute(
             exec_ctx, graph, &root, TenzzaExecutionMode::GPU, static_cast<DeviceId>(device_id),
-            out_collection, stats_out, hook_state, profiler_owner.get(),
-            need_param_cb ? &param_cb : nullptr);
+            out_collection, stats_out, hook_state, profiler_owner.get(), pipe_opts);
         cancel_bridge.CheckOrThrow();
     } catch (const InterruptException &) {
         throw;

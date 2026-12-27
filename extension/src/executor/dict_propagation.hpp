@@ -61,13 +61,6 @@ bool BindSharedDictJoinKeyAsU32(ExecRuntimeState &state,
                                 DeviceColumn &u32_build_out,
                                 DeviceColumn &u32_probe_out);
 
-inline bool PropagateDictOnGpu(ExecRuntimeState &state, const DeviceColumn &build_key,
-                               const DeviceColumn &probe_key, uint8_t cmp_op,
-                               DeviceColumn &u32_build_out, DeviceColumn &u32_probe_out) {
-    return BindSharedDictJoinKeyAsU32(state, build_key, probe_key, cmp_op, u32_build_out,
-                                      u32_probe_out);
-}
-
 // For a low-cardinality VARCHAR_DICT_TRANSIENT column (`M <= 65536 && N > 4 * M`), sorts the
 // M-entry flat dictionary once in binary UTF-8 lexicographical order, builds the inverse rank
 // LUT `rank[old_code] = new_sorted_code`, remaps `dict_codes` on GPU, and stamps

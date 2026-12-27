@@ -56,10 +56,7 @@ public:
     ScopedGpuAdmission(const ScopedGpuAdmission &) = delete;
     ScopedGpuAdmission &operator=(const ScopedGpuAdmission &) = delete;
 
-    uint64_t GrantId() const { return grant_id_; }
-    uint64_t GrantedVramBytes() const { return granted_vram_bytes_; }
     uint64_t RecommendedMorselRows() const { return recommended_morsel_rows_; }
-    uint8_t Lane() const { return lane_; }
     bool UseMorselPipeline() const { return use_morsel_pipeline_; }
 
 private:

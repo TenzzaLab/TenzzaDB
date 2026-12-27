@@ -826,11 +826,6 @@ public:
     }
     const fused_stage_op::FusedStageExecContext &Context() const { return ctx_; }
     ExecutionTier EffectiveTier() const { return ctx_.EffectiveTier(); }
-    fused_stage_op::RuntimeExprDispatchPlan ResolveDispatch(
-        const TenzzaExprProgramDesc &prog, bool wide, bool dec_f64, bool e5_ok,
-        bool tiny_ok = true, uint64_t rows = 0ULL, TenzzaExprVariantHint hint = TENZZA_EXPR_VARIANT_AUTO) const {
-        return fused_stage_op::ResolveRuntimeExprDispatchPlan(ctx_, prog, wide, dec_f64, e5_ok, tiny_ok, rows, hint);
-    }
     fused_stage_op::CompiledExprStageResult Execute(
         const fused_stage_op::RuntimeExprDispatchPlan &dispatch, const StringExprEngineApiTable &api,
         const TenzzaExprProgramDesc &prog, const std::vector<const DeviceColumn *> &compact_inputs,

@@ -50,13 +50,7 @@ public:
     // Releases all cached GPU buffers immediately (called on query completion or cancellation).
     void Clear();
 
-    uint64_t HitCount() const { return hits_; }
-    uint64_t MissCount() const { return misses_; }
-    uint64_t CseHitCount() const { return cse_hits_; }
     const DagCtePlanSummary &Summary() const { return summary_; }
-
-    // Clones a DeviceTable sharing all owned GPU buffers zero-copy (ref-counted DeviceBuffer::Share).
-    static DeviceTable ShareDeviceTableZeroCopy(const DeviceTable &src);
 
 private:
     DagCtePlanSummary summary_;
@@ -67,9 +61,6 @@ private:
         CseEntry() : expr(nullptr) {}
     };
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, CseEntry>> cse_cols_;
-    uint64_t hits_;
-    uint64_t misses_;
-    uint64_t cse_hits_;
 };
 
 // Executes a shared aggregate-superset node (merging aggregate lists across subsumed branches)

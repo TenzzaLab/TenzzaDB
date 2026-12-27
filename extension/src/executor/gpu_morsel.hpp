@@ -112,13 +112,6 @@ public:
         buf_.Reset();
     }
 
-    // Replaces the underlying allocation while preserving the existing stream-ring binding.
-    void AdoptBuffer(DeviceBuffer &&buf_p, DeviceId device_id_p) {
-        SyncAndResetBuffer();
-        buf_ = std::move(buf_p);
-        device_id_ = device_id_p;
-    }
-
     // Synchronizes this query's bound stream-ring slot, frees the buffer, and detaches
     // the ring handle (used on destruction, move-assignment, and abort drain).
     void ReleaseAsync() noexcept {
@@ -139,8 +132,6 @@ public:
 
     uint64_t SizeBytes() const { return buf_.SizeBytes(); }
     DeviceId GetDeviceId() const { return device_id_; }
-    uint64_t StreamRingHandle() const { return stream_ring_handle_; }
-    uint32_t StreamSlot() const { return stream_slot_; }
     uint64_t CancelTokenHandle() const { return cancel_token_handle_; }
 
     DeviceBuffer &Buffer() { return buf_; }
@@ -191,20 +182,6 @@ struct ColumnSlice {
     ColumnSlice(const ColumnSlice &) = delete;
     ColumnSlice &operator=(const ColumnSlice &) = delete;
 
-    static ColumnSlice FromSharedColumn(const DeviceColumn &src,
-                                        uint64_t offset,
-                                        uint64_t count,
-                                        DeviceId dev_id) {
-        ColumnSlice out;
-        out.column = ShareColumn(src);
-        out.row_offset = offset;
-        out.row_count = count;
-        out.device_id = dev_id;
-        return out;
-    }
-
-    TenzzaColumnStorageKind StorageKind() const { return column.storage_kind; }
-    bool IsCompressedOrDictRef() const { return column.IsStoreRef(); }
     bool IsFlat() const { return column.IsFlat(); }
 };
 
@@ -298,15 +275,57 @@ struct GpuMorsel {
         row_ids.BindStreamRing(ring_handle, slot, cancel_token);
         filter_bitmask.BindStreamRing(ring_handle, slot, cancel_token);
     }
-
-    // Resets temporary device buffers while preserving their bound stream-ring slots.
-    void ReleaseTempBuffers() noexcept {
-        row_ids.SyncAndResetBuffer();
-        filter_bitmask.SyncAndResetBuffer();
-        has_row_ids = false;
-        has_filter_bitmask = false;
-    }
 };
+
+// Converts a `GpuMorsel` into an owned `DeviceTable` on `device_id`, preserving filter
+// bitmasks or compacting via surviving row IDs when only row IDs are present.
+inline DeviceTable ConvertMorselToDeviceTable(GpuMorsel &&morsel,
+                                              DeviceId device_id,
+                                              const vector<ColumnBinding> *fallback_bindings) {
+    const int32_t dev = static_cast<int32_t>(device_id);
+    DeviceTable tbl;
+    tbl.device_id = dev;
+    tbl.bindings = (!morsel.bindings.empty() || !fallback_bindings)
+                       ? std::move(morsel.bindings)
+                       : *fallback_bindings;
+    tbl.columns.reserve(morsel.columns.size());
+    if ((morsel.has_filter_bitmask || morsel.has_row_ids) && morsel.surviving_rows == 0ULL) {
+        tbl.row_count = 0ULL;
+        for (size_t c = 0u; c < morsel.columns.size(); ++c) {
+            const DeviceColumn &src = morsel.columns[c].column;
+            tbl.columns.push_back(
+                AllocateDeviceColumn(src.logical_type, src.dtype, 0ULL, 0ULL, true, dev));
+        }
+        return tbl;
+    }
+    tbl.row_count = morsel.row_count;
+    for (size_t c = 0u; c < morsel.columns.size(); ++c) {
+        tbl.columns.push_back(std::move(morsel.columns[c].column));
+    }
+    if (morsel.has_filter_bitmask && !morsel.filter_bitmask.Empty()) {
+        tbl.has_filter_bitmask = true;
+        tbl.filter_bitmask = morsel.filter_bitmask.Buffer().Share();
+        if (morsel.surviving_rows <= morsel.row_count) {
+            tbl.has_filter_surviving_count = true;
+            tbl.filter_surviving_count = morsel.surviving_rows;
+        }
+        if (morsel.has_row_ids && !morsel.row_ids.Empty()) {
+            tbl.filter_surviving_row_ids = morsel.row_ids.Buffer().Share();
+        }
+    } else if (morsel.has_row_ids && !morsel.row_ids.Empty()) {
+        DeviceTable compacted;
+        compacted.row_count = morsel.surviving_rows;
+        compacted.device_id = dev;
+        compacted.bindings = std::move(tbl.bindings);
+        compacted.columns.reserve(tbl.columns.size());
+        for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+            compacted.columns.push_back(GatherColumn(
+                tbl.columns[c], morsel.row_ids.As<int32_t>(), morsel.surviving_rows, false, dev));
+        }
+        return compacted;
+    }
+    return tbl;
+}
 
 } // namespace tenzza
 } // namespace duckdb

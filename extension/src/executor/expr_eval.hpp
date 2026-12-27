@@ -17,7 +17,6 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 struct TenzzaJoinBloomFilterHandle;
@@ -27,6 +26,12 @@ namespace tenzza {
 
 class GpuProfileCollector;
 class DagCteCache;
+class PipelineStreamContext;
+class PipelineBufferRegistry;
+class AqeRuntimeDriver;
+namespace cte_delim_detail {
+struct CteRegistryState;
+} // namespace cte_delim_detail
 
 // Live Join-build SIP Bloom filter pushed down along the probe spine into Scan / E5 Agg.
 struct ActiveSipBloomBinding {
@@ -57,8 +62,12 @@ struct ExecRuntimeState {
     ExecutionTier execution_tier;
     const PhysicalNodePlan *active_node_plan;
     TenzzaStream active_stream;
+    PipelineStreamContext *stream_ctx;
+    PipelineBufferRegistry *buffer_registry;
+    cte_delim_detail::CteRegistryState *cte_registry;
+    AqeRuntimeDriver *aqe_driver;
+    uint32_t active_stream_slot;
     std::vector<const DeviceTable *> delim_stack;
-    std::unordered_map<idx_t, DeviceTable> cte_tables;
     GpuFusionBoundaryKind active_fusion_boundary;
     std::vector<ActiveSipBloomBinding> active_sip_blooms;
 
@@ -77,6 +86,11 @@ struct ExecRuntimeState {
           execution_tier(ExecutionTier::Tier2Spec),
           active_node_plan(nullptr),
           active_stream(nullptr),
+          stream_ctx(nullptr),
+          buffer_registry(nullptr),
+          cte_registry(nullptr),
+          aqe_driver(nullptr),
+          active_stream_slot(0u),
           active_fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE) {}
 
     ExecutionTier EffectiveExecutionTier() const {
@@ -89,6 +103,22 @@ struct ExecRuntimeState {
 
     void RecordVariant(const std::string &variant_id, const std::string &operator_family);
     void RecordKernelLaunch(uint64_t count = 1ULL);
+};
+
+// RAII guard scoping `state.active_node_plan` so child calls never inherit a parent plan.
+class ScopedActivePlanGuard {
+public:
+    ScopedActivePlanGuard(ExecRuntimeState &state, const PhysicalNodePlan *plan_opt)
+        : state_(state), prev_(state.active_node_plan) {
+        state_.active_node_plan = plan_opt;
+    }
+    ~ScopedActivePlanGuard() noexcept { state_.active_node_plan = prev_; }
+    ScopedActivePlanGuard(const ScopedActivePlanGuard &) = delete;
+    ScopedActivePlanGuard &operator=(const ScopedActivePlanGuard &) = delete;
+
+private:
+    ExecRuntimeState &state_;
+    const PhysicalNodePlan *prev_;
 };
 
 // RAII guard suppressing live SIP Bloom pushdown while executing shared/cached producer
@@ -165,21 +195,13 @@ bool LowerJoinResidualProgram(const Expression &predicate, const DeviceTable &bu
                               const DeviceTable &probe_table,
                               TenzzaExprProgramDesc &prog_out);
 
-// Recursive tree entrypoint (implemented in fragment_executor.cpp).
+// Recursive tree entrypoint (delegates to unified ExecutePipelineNode in pipeline_executor.cpp).
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node);
 
-// Aggregate, sort/limit/distinct, and deduplication entrypoints
-// (implemented in ops_agg_dispatch.cpp, ops_sort_limit.cpp, and ops_common.cpp).
+// Aggregate and deduplication entrypoints (implemented in ops_agg_dispatch.cpp and ops_common.cpp).
 DeviceTable ExecuteAggregateNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable DeduplicateTableOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                   const std::vector<idx_t> &key_col_indices);
-
-// CTE operators (implemented in ops_join_delim_setop.cpp).
-DeviceTable ExecuteMaterializedCteNode(ExecRuntimeState &state, const ExecNode &node);
-DeviceTable ExecuteCteRefNode(ExecRuntimeState &state, const ExecNode &node);
 
 } // namespace tenzza
 } // namespace duckdb

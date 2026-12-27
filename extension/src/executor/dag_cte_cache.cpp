@@ -59,7 +59,7 @@ DeviceColumn ComputeRollupAvgDivOnGpu(ExecRuntimeState &state, const DeviceColum
 
 DeviceTable ExecuteAggregateProducerIsolated(ExecRuntimeState &state, const ExecNode &agg_node) {
     ScopedSuppressDagCteCache sup(state); ScopedSuppressActiveSipBlooms ssip(state);
-    cte_delim_detail::ScopedCteActivePlanGuard rp(state, nullptr);
+    ScopedActivePlanGuard rp(state, nullptr);
     DeviceTable res; if (!ExecuteCustomDistinctAggregateNode(state, agg_node, res, nullptr)) res = ExecuteAggregateNode(state, agg_node);
     return res;
 }
@@ -141,7 +141,7 @@ bool ExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state, const Exec
     }
 
     DeviceTable merged;
-    { ScopedSuppressDagCteCache sup(state); ScopedSuppressActiveSipBlooms ssip(state); cte_delim_detail::ScopedCteActivePlanGuard rp(state, nullptr); merged = ExecuteAggregateNodeOnTable(state, ragg, std::move(ptbl)); }
+    { ScopedSuppressDagCteCache sup(state); ScopedSuppressActiveSipBlooms ssip(state); ScopedActivePlanGuard rp(state, nullptr); merged = ExecuteAggregateNodeOnTable(state, ragg, std::move(ptbl)); }
     DeviceTable ft; ft.row_count = merged.row_count; ft.device_id = state.device_id; ft.bindings = node.output_bindings; ft.columns.reserve(ng + na);
     for (size_t g = 0u; g < ng; ++g) ft.columns.push_back(std::move(merged.columns[g]));
     for (size_t a = 0u; a < na; ++a) {
@@ -155,7 +155,7 @@ bool ExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state, const Exec
 
 } // namespace
 
-DagCteCache::DagCteCache(DagCtePlanSummary summary) : summary_(std::move(summary)), hits_(0ULL), misses_(0ULL), cse_hits_(0ULL) {}
+DagCteCache::DagCteCache(DagCtePlanSummary summary) : summary_(std::move(summary)) {}
 DagCteCache::~DagCteCache() { Clear(); }
 const DagSubtreeBinding *DagCteCache::FindBinding(const ExecNode &node) const {
     auto it = summary_.bindings.find(&node); return (it == summary_.bindings.end()) ? nullptr : &it->second;
@@ -163,23 +163,22 @@ const DagSubtreeBinding *DagCteCache::FindBinding(const ExecNode &node) const {
 bool DagCteCache::FetchShared(const DagSubtreeBinding &binding, const ExecNode &node, DeviceTable &out_table) {
     if (binding.group_key == 0ULL) return false;
     auto it = cached_tables_.find(binding.group_key);
-    if (it == cached_tables_.end() || !cte_delim_detail::ProjectSharedTableForConsumer(it->second, binding, node, out_table)) { ++misses_; return false; }
-    ++hits_; return true;
+    if (it == cached_tables_.end() || !cte_delim_detail::ProjectSharedTableForConsumer(it->second, binding, node, out_table)) return false;
+    return true;
 }
-void DagCteCache::StoreShared(uint64_t group_key, const DeviceTable &table) { if (group_key != 0ULL) cached_tables_[group_key] = ShareDeviceTableZeroCopy(table); }
+void DagCteCache::StoreShared(uint64_t group_key, const DeviceTable &table) { if (group_key != 0ULL) cached_tables_[group_key] = ShareTable(table); }
 bool DagCteCache::FetchCseColumn(uint64_t sk, uint64_t ek, DeviceColumn &out_col, const Expression *vexpr) {
     if (!sk || !ek) return false;
     auto sit = cse_cols_.find(sk); if (sit == cse_cols_.end()) return false;
     auto cit = sit->second.find(ek); if (cit == sit->second.end()) return false;
     if (vexpr && (!cit->second.expr || !cit->second.expr->Equals(*vexpr))) return false;
-    out_col = ShareColumn(cit->second.col); ++cse_hits_; return true;
+    out_col = ShareColumn(cit->second.col); return true;
 }
 void DagCteCache::StoreCseColumn(uint64_t sk, uint64_t ek, const DeviceColumn &col, const Expression *vexpr) {
     if (!sk || !ek) return;
     CseEntry &e = cse_cols_[sk][ek]; e.expr = vexpr; e.col = ShareColumn(col);
 }
 void DagCteCache::Clear() { cached_tables_.clear(); cse_cols_.clear(); }
-DeviceTable DagCteCache::ShareDeviceTableZeroCopy(const DeviceTable &src) { return ShareTable(src); }
 
 bool ExecuteSubsumedAggSuperset(ExecRuntimeState &state, const ExecNode &node,
                                 const DagSubtreeBinding &binding, DagCteCache &cache, DeviceTable &out_table) {
