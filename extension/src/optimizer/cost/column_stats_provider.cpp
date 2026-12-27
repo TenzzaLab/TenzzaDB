@@ -1549,10 +1549,16 @@ void PropagateStatsPostOrder(ClientContext *ctx,
             committed_epoch = pre_epoch;
         }
     } else if (!node.children.empty()) {
+        bool any_unidentified_child = false;
         for (size_t c = 0u; c < node.children.size(); ++c) {
             if (!node.children[c]) continue;
             const uint64_t ch_th = node.children[c]->est_stats.source_table_hash;
             const uint64_t ch_ep = node.children[c]->est_stats.source_committed_epoch;
+            if (ch_th == 0ULL && ch_ep == 0ULL &&
+                node.children[c]->est_stats.row_count_trust ==
+                    DataFeatureTrust::UnverifiedEstimate) {
+                any_unidentified_child = true;
+            }
             if (table_hash == 0ULL) {
                 table_hash = ch_th;
                 committed_epoch = ch_ep;
@@ -1560,6 +1566,10 @@ void PropagateStatsPostOrder(ClientContext *ctx,
                 FnvMixU64(table_hash, ch_th);
                 FnvMixU64(committed_epoch, ch_ep);
             }
+        }
+        if (any_unidentified_child) {
+            table_hash = 0ULL;
+            committed_epoch = 0ULL;
         }
     } else {
         table_hash = pre_table_hash;
@@ -2136,6 +2146,7 @@ void RuntimeStatsCache::EvictExcessLocked() {
 
 void RuntimeStatsCache::RecordObservedBreakerStats(const BreakerStatsKey &key,
                                                    const ObservedBreakerStats &stats) {
+    if (key.table_hash == 0ULL) return;
     std::lock_guard<std::mutex> lk(mu_);
     if (max_entries_ == 0u) return;
     EntryMap::iterator it = map_.find(key);
@@ -2158,6 +2169,7 @@ void RuntimeStatsCache::RecordObservedBreakerStats(const BreakerStatsKey &key,
 }
 
 bool RuntimeStatsCache::Lookup(const BreakerStatsKey &key, ObservedBreakerStats &out) const {
+    if (key.table_hash == 0ULL) return false;
     std::lock_guard<std::mutex> lk(mu_);
     EntryMap::iterator it = map_.find(key);
     if (it == map_.end()) return false;
