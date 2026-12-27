@@ -1042,8 +1042,8 @@ int32_t tenzza_memcpy_h2d(void *dst, const void *src, uint64_t bytes, int32_t de
     if (!bytes) return 0;
     m8::ResolvedAlloc r{};
     if (dev || !src || !checkedAlloc(dst, bytes, r)) return invalid;
+    if (m8::isRangePending(r.gpuStart, r.gpuEnd) && !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     m8::clearValidRowIds(dst);
-    if (m8::isRangePending(r.gpuStart, r.gpuEnd)) m8::flush();
     std::memmove(dst, src, bytes);
     return 0;
 }
@@ -1051,7 +1051,7 @@ int32_t tenzza_memcpy_d2h(void *dst, const void *src, uint64_t bytes, int32_t de
     if (!bytes) return 0;
     m8::ResolvedAlloc r{};
     if (dev || !dst || !checkedAlloc(src, bytes, r)) return invalid;
-    if (m8::isRangePending(r.gpuStart, r.gpuEnd)) m8::flush();
+    if (m8::isRangePending(r.gpuStart, r.gpuEnd) && !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     std::memmove(dst, src, bytes);
     return 0;
 }
@@ -1079,7 +1079,7 @@ int32_t tenzza_memcpy_d2h_batch(const TenzzaD2HSpan *spans, uint32_t count, int3
 int32_t tenzza_host_spill_out(const void *src, uint64_t bytes, int32_t dev,
                               TenzzaSpillHandle *out) try {
     if (!out || dev || !bytes || !checked(src, bytes)) return invalid;
-    if (m8::hasPendingWork()) m8::flush();
+    if (m8::hasPendingWork() && !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     Buffer backing = [m8::device() newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];
     if (!backing) return oom;
     std::lock_guard lock(memory.mutex);
@@ -1095,7 +1095,7 @@ int32_t tenzza_host_spill_out(const void *src, uint64_t bytes, int32_t dev,
 
 int32_t tenzza_host_spill_in(const TenzzaSpillHandle *handle, void *dst, int32_t dev) {
     if (!handle || dev || handle->device_id || !checked(dst, handle->bytes)) return invalid;
-    if (m8::hasPendingWork()) m8::flush();
+    if (m8::hasPendingWork() && !m8::flush()) return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
     std::lock_guard lock(memory.mutex);
     auto iter = memory.spills.find(handle->id);
     if (iter == memory.spills.end() || [iter->second length] != handle->bytes) return invalid;
