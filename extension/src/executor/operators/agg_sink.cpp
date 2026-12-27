@@ -932,26 +932,34 @@ DeviceTable ExecuteSingleShotWithHints(
                     }
                 }
                 if (!bitmask_ran && !short_str_ran) {
-                    bool has_vref = false, any_nested = false;
+                    bool has_vref = false, any_nested = false; uint64_t key_width = 0;
                     for (size_t k = 0u; k < key_specs.size(); ++k) {
                         if (key_specs[k].col_idx < work_table.columns.size()) {
                             const DeviceColumn &kc = work_table.columns[key_specs[k].col_idx];
+                            key_width += DTypeElementBytes(kc.dtype);
                             if (kc.IsNativeNested()) any_nested = true;
                             else if (kc.dtype == TENZZA_DTYPE_VARCHAR && kc.IsGpuColumnStoreRef()) has_vref = true;
                         }
                     }
-                    const bool defer_vref =
-                        has_vref && !any_nested && !run_opts.has_limit && !any_dict_lifted_key &&
+                    // A pure grouping needs key values only for the actual groups.
+                    // Keep representative row IDs during hash-table growth instead.
+                    const uint64_t free_bytes = QueryLiveArbitratorHeadroomBytes(state.device_id);
+                    const bool wide_keys = synthetic_count && key_width > sizeof(uint32_t) &&
+                        work_table.row_count > free_bytes / 2 / key_width;
+                    const bool defer_keys =
+                        (has_vref || wide_keys) && !any_nested && !run_opts.has_limit && !any_dict_lifted_key &&
                         !any_narrowed_group_key && !key_specs.empty() && !IsInsideChunkedVarcharAgg() &&
                         work_table.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
                         (synthetic_count ||
                          plan::MemoryBoundedPolicy::ShouldDeferVarcharKeyMaterialization(
-                             QueryLiveArbitratorHeadroomBytes(state.device_id), eff_opts.estimated_ndv));
+                             free_bytes, eff_opts.estimated_ndv));
                     RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
-                                           out_agg_dtypes, out_agg_vcaps, variant_hint, !defer_vref,
+                                           out_agg_dtypes, out_agg_vcaps,
+                                           wide_keys && defer_keys && state.forced_variant.empty() ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED : variant_hint, !defer_keys,
                                            &run_opts, d_rep_row_ids, out_key_cols, out_agg_cols,
                                            res_desc, nullptr, nullptr, nullptr, vt_ptr);
-                    if (defer_vref && !vt_unsupported) {
+                    if (defer_keys && !vt_unsupported) {
+                        if (synthetic_count) out_agg_cols.clear();
                         out_key_cols.clear(); out_key_cols.reserve(key_specs.size());
                         for (size_t k = 0u; k < key_specs.size(); ++k) {
                             out_key_cols.push_back(GatherRepOrEmptyCol(

@@ -8,6 +8,7 @@
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "executor/chunked_varchar_ops.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
@@ -227,6 +228,9 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         if (out_agg_dtypes[a] == TENZZA_DTYPE_VARCHAR) all_fixed_out = false;
         out_bpg += E5EstimateFixedDTypeOutBytes(out_agg_dtypes[a]);
     }
+    if (plan.num_keys && !limit_bounds_output && all_fixed_out && out_bpg && state.forced_variant.empty() &&
+        eff_input_rows >
+            QueryLiveArbitratorHeadroomBytes(state.device_id) / 2 / out_bpg) return false;
     uint64_t cap_groups = 1ULL;
     if (plan.num_keys > 0u) {
         if (limit_bounds_output) {
@@ -332,6 +336,11 @@ bool RunFusedE5AggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                 }
                 ThrowOnAggStatus(rc);
             }
+            // Release the failed attempt before sizing the next one. A fused
+            // retry must leave room for the hash table and its referenced input.
+            out_key_cols.clear(); out_agg_cols.clear();
+            if (all_fixed_out && out_bpg && state.forced_variant.empty() &&
+                next_cap > QueryLiveArbitratorHeadroomBytes(state.device_id) / 2 / out_bpg) return false;
             cap_groups = next_cap;
             continue;
         }

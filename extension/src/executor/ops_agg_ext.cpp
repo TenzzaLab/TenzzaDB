@@ -204,9 +204,14 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
                                   ? work_table.filter_surviving_count : work_table.row_count;
     const uint64_t max_grps = (plan.num_keys == 0u) ? 1ULL : std::max<uint64_t>(1ULL, eff_rows);
     const uint64_t init_floor = (batch_ext && plan.num_keys > 1u) ? 256ULL : 64ULL;
-    bool need_rep = false; uint64_t dummy_bpg = 0ULL;
+    bool need_rep = false; uint64_t bytes_per_group = 0ULL;
     uint64_t cap = agg_sink_detail::ComputeInitialAggGroupCap(state.device_id, eff_rows, ndv_hint, false, 0ULL, false, materialize_keys,
-        reps_out != nullptr, key_specs, key_specs, enc_nested, eff_cols, eff_dts, nullptr, nullptr, init_floor, false, need_rep, dummy_bpg);
+        reps_out != nullptr, key_specs, key_specs, enc_nested, eff_cols, eff_dts, nullptr, nullptr, init_floor, false, need_rep, bytes_per_group);
+    // The full input can be distinct. Price a global table plus its output
+    // before dispatch, since the output capacity alone omits hash scratch.
+    if (!batch_ext && plan.num_keys && state.forced_variant.empty() && bytes_per_group &&
+        eff_rows > QueryLiveArbitratorHeadroomBytes(state.device_id) / 2 / bytes_per_group)
+        plan.variant_hint = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
     uint64_t vboost = 1ULL; DeviceBuffer d_rep;
 
     for (int att = 0; att < 24; ++att) {
