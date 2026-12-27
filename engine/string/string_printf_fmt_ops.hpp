@@ -7,7 +7,6 @@
 // Portable NVIDIA CUDA & AMD ROCm HIP.
 #pragma once
 
-#include "common/text_and_format/float_format.hpp"
 #include "common/text_and_format/printf_and_cast_rules.hpp"
 #include "string/string_extended_ops_common.hpp"
 #include "runtime/duckdb_semantics.hpp"

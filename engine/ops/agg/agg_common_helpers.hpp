@@ -18,7 +18,6 @@
 #include "runtime/device_table.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
