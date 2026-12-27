@@ -33,6 +33,9 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -44,6 +47,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -2002,6 +2006,62 @@ void TestPhysicalExprPlannerDispatchKinds() {
                        plan::ClassifyExprGpuCapability(*lev_fn) == plan::ExprGpuCapability::ALLOWED_MASKED_HOST &&
                        plan::ClassifyExprGpuCapability(*ed3_fn) == plan::ExprGpuCapability::ALLOWED_MASKED_HOST,
                    "levenshtein & editdist3 strictly AllowedMaskedHost");
+
+        // P1-1: Type-checked dynamic scalar spec matching (reject incompatible arg/ret types -> VmProgram)
+        auto isfin_d = MakeSyntheticFn("isfinite", LogicalType::BOOLEAN, mk_args1(mk_col(LogicalType::DOUBLE, 0)));
+        auto isinf_f = MakeSyntheticFn("isinf", LogicalType::BOOLEAN, mk_args1(mk_col(LogicalType::FLOAT, 0)));
+        auto isfin_tsms = MakeSyntheticFn("isfinite", LogicalType::BOOLEAN, mk_args1(mk_col(LogicalType::TIMESTAMP_MS, 0)));
+        auto isfin_ts = MakeSyntheticFn("isfinite", LogicalType::BOOLEAN, mk_args1(mk_col(LogicalType::TIMESTAMP, 0)));
+        auto rnd_hi = MakeSyntheticFn("round", LogicalType::HUGEINT,
+                                      mk_args2(mk_col(LogicalType::HUGEINT, 0), mk_const(Value::INTEGER(2))));
+        auto rnd_u64 = MakeSyntheticFn("round", LogicalType::UBIGINT,
+                                       mk_args2(mk_col(LogicalType::UBIGINT, 0), mk_const(Value::INTEGER(2))));
+        auto hex_s = MakeSyntheticFn("hex", LogicalType::VARCHAR, mk_args1(mk_col(LogicalType::VARCHAR, 0)));
+        auto hex_i = MakeSyntheticFn("hex", LogicalType::VARCHAR, mk_args1(mk_col(LogicalType::INTEGER, 0)));
+        auto p_fd = CompilePhysicalExprNode(*isfin_d), p_if = CompilePhysicalExprNode(*isinf_f);
+        auto p_fms = CompilePhysicalExprNode(*isfin_tsms), p_fts = CompilePhysicalExprNode(*isfin_ts);
+        auto p_rhi = CompilePhysicalExprNode(*rnd_hi), p_ru64 = CompilePhysicalExprNode(*rnd_u64);
+        auto p_hs = CompilePhysicalExprNode(*hex_s), p_hi = CompilePhysicalExprNode(*hex_i);
+        CHECK_TRUE(p_fd->kind == ExprOpDispatchKind::VmProgram && p_fd->spec_id == 0u &&
+                       p_if->kind == ExprOpDispatchKind::VmProgram && p_if->spec_id == 0u &&
+                       p_fms->kind == ExprOpDispatchKind::VmProgram && p_fms->spec_id == 0u &&
+                       p_fts->kind == ExprOpDispatchKind::TemporalExt && p_fts->spec_id != 0u,
+                   "P1-1: isfinite/isinf(FLOAT|DOUBLE|TS_MS)->VmProgram, isfinite(TIMESTAMP)->TemporalExt+spec_id");
+        CHECK_TRUE(p_rhi->kind == ExprOpDispatchKind::VmProgram && p_rhi->spec_id == 0u &&
+                       p_ru64->kind == ExprOpDispatchKind::VmProgram && p_ru64->spec_id == 0u,
+                   "P1-1: round(HUGEINT|UBIGINT, 2) -> VmProgram (spec_id=0)");
+        CHECK_TRUE(p_hs->kind == ExprOpDispatchKind::DynamicString && p_hi->kind == ExprOpDispatchKind::DynamicString &&
+                       p_hs->spec_id != 0u && p_hi->spec_id != 0u && p_hs->spec_id != p_hi->spec_id &&
+                       dyn_dispatch::GetDynamicScalarSpecById(p_hs->spec_id)->arg_kinds[0] == dyn_dispatch::DYN_ARG_VARCHAR_OR_BLOB &&
+                       dyn_dispatch::GetDynamicScalarSpecById(p_hi->spec_id)->arg_kinds[0] == dyn_dispatch::DYN_ARG_INT_OR_HUGE,
+                   "P1-1: hex(VARCHAR) vs hex(INT) resolve distinct typed spec_ids");
+
+        // P1-2: StringSimilarity (const, col), (col, const), (const, const), (col, 'c', 0.5), (NULL, 'c')
+        auto sim_cc = MakeSyntheticFn("jaro_similarity", LogicalType::DOUBLE,
+                                      mk_args2(mk_const(Value("a")), mk_const(Value("b"))));
+        auto sim_cut = MakeSyntheticFn("jaro_winkler_similarity", LogicalType::DOUBLE,
+                                       mk_args3(mk_col(LogicalType::VARCHAR, 0), mk_const(Value("c")),
+                                                mk_const(Value::DOUBLE(0.5))));
+        auto sim_nul = MakeSyntheticFn("jaro_similarity", LogicalType::DOUBLE,
+                                       mk_args2(mk_const(Value(LogicalType::VARCHAR)), mk_const(Value("c"))));
+        auto p_scc = CompilePhysicalExprNode(*sim_cc), p_scut = CompilePhysicalExprNode(*sim_cut);
+        auto p_snul = CompilePhysicalExprNode(*sim_nul);
+        CHECK_TRUE(p_scc->const_arg_idx == -1 && (p_scc->flags & expr_plan_flags::kHasConstArg) == 0u &&
+                       p_scut->const_arg_idx == 1 && (p_scut->flags & expr_plan_flags::kSimConstCutoff) != 0u &&
+                       (p_snul->flags & expr_plan_flags::kSimHasNullConst) != 0u,
+                   "P1-2: StringSimilarity broadcast const_arg_idx, kSimConstCutoff, kSimHasNullConst");
+
+        // P1-5: similar_to / not_similar_to ALWAYS RegexNfa even with non-ASCII pattern
+        auto sim_utf8 = MakeSyntheticFn("similar_to", LogicalType::BOOLEAN,
+                                        mk_args2(mk_col(LogicalType::VARCHAR, 0), mk_const(Value("caf\xC3\xA9%"))));
+        auto nsim_utf8 = MakeSyntheticFn("not_similar_to", LogicalType::BOOLEAN,
+                                         mk_args2(mk_col(LogicalType::VARCHAR, 0), mk_const(Value("caf\xC3\xA9%"))));
+        auto p_su8 = CompilePhysicalExprNode(*sim_utf8), p_nsu8 = CompilePhysicalExprNode(*nsim_utf8);
+        CHECK_TRUE(p_su8->kind == ExprOpDispatchKind::RegexNfa && p_su8->const_arg_idx == 1 &&
+                       (p_su8->flags & expr_plan_flags::kRegexHasNonAscii) != 0u &&
+                       p_nsu8->kind == ExprOpDispatchKind::RegexNfa &&
+                       (p_nsu8->flags & expr_plan_flags::kRegexNegated) != 0u,
+                   "P1-5: similar_to/not_similar_to with UTF-8 pattern -> RegexNfa");
     }
 
     std::cout << "[PASS] ZT-02 PhysicalExprPlan 26-kind dispatch classification" << std::endl;
@@ -2107,6 +2167,24 @@ void TestTreeCompilationPipelinePropagationAndMatchers() {
                        bad_node.phys_plan.owner_component == OwnerComponent::PlannerLower &&
                        bad_err.find("[OWNER:PLANNER_LOWER]") != std::string::npos,
                    "Unclassified expr stamps OwnerComponent::PlannerLower");
+
+        // P1-4: Nested CONJUNCTION_AND(IS_NOT_NULL, EXPRESSION_FILTER) inside TableFilterSet
+        ExecNode tf_scan;
+        tf_scan.kind = ExecNodeKind::SEQ_SCAN;
+        tf_scan.table_filters = make_uniq<TableFilterSet>();
+        auto conj_and = make_uniq<ConjunctionAndFilter>();
+        conj_and->child_filters.push_back(make_uniq<IsNotNullFilter>());
+        auto embedded_expr = make_uniq<BoundComparisonExpression>(
+            ExpressionType::COMPARE_EQUAL,
+            make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+            make_uniq<BoundConstantExpression>(Value::INTEGER(99)));
+        const Expression *embedded_ptr = embedded_expr.get();
+        conj_and->child_filters.push_back(make_uniq<ExpressionFilter>(std::move(embedded_expr)));
+        tf_scan.table_filters->filters[0] = std::move(conj_and);
+        CHECK_TRUE(CompilePhysicalExprPlanForNode(tf_scan) &&
+                       FindCompiledExprInNode(tf_scan, embedded_ptr) != nullptr &&
+                       FindCompiledExprInNode(tf_scan, embedded_ptr)->kind == ExprOpDispatchKind::Comparison,
+                   "P1-4: nested CONJUNCTION_AND(IS_NOT_NULL, EXPRESSION_FILTER) compiled & found");
     }
 
     // 2. Relocated pure-planner static AST matchers
@@ -2155,6 +2233,24 @@ void TestTreeCompilationPipelinePropagationAndMatchers() {
         CHECK_TRUE(ExtractConstInt64Value(*cast_i64, is_n, iv) && !is_n && iv == 77LL,
                    "ExtractConstInt64Value unwraps CAST(77 AS BIGINT)");
 
+        // P1-3: UBIGINT bounds, narrowing/sign-changing cast rejection, and foldable CAST('42' AS INT)
+        CHECK_TRUE(ExtractConstInt64Value(*make_uniq<BoundConstantExpression>(Value::UBIGINT(123456ULL)), is_n, iv) &&
+                       !is_n && iv == 123456LL,
+                   "P1-3: ExtractConstInt64Value accepts in-range UBIGINT");
+        CHECK_TRUE(!ExtractConstInt64Value(*make_uniq<BoundConstantExpression>(
+                                               Value::UBIGINT(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)),
+                                           is_n, iv),
+                   "P1-3: ExtractConstInt64Value rejects UBIGINT > INT64_MAX");
+        auto bad_sign_cast = make_uniq<BoundCastExpression>(
+            make_uniq<BoundConstantExpression>(Value::INTEGER(-1)), LogicalType::UBIGINT,
+            BoundCastInfo(nullptr), false);
+        auto bad_narrow_cast = make_uniq<BoundCastExpression>(
+            make_uniq<BoundConstantExpression>(Value::INTEGER(1000)), LogicalType::TINYINT,
+            BoundCastInfo(nullptr), false);
+        CHECK_TRUE(!ExtractConstInt64Value(*bad_sign_cast, is_n, iv) &&
+                       !ExtractConstInt64Value(*bad_narrow_cast, is_n, iv),
+                   "P1-3: ExtractConstInt64Value rejects sign-changing & narrowing casts");
+
         std::string sv;
         CHECK_TRUE(ExtractConstVarcharValue(*make_uniq<BoundConstantExpression>(Value("hello")), is_n, sv) &&
                        !is_n && sv == "hello",
@@ -2170,12 +2266,16 @@ void TestTreeCompilationPipelinePropagationAndMatchers() {
                                               fixed_t, true),
                    "ExtractSimpleFixedColType rejects VARCHAR");
 
-        // ExtractDirectStringPredOp via real bound DuckDB expression
+        // ExtractDirectStringPredOp & P1-3 foldable CAST('42' AS INTEGER) via bound DuckDB context
         DuckDB db(nullptr);
         Connection con(db);
         CHECK_TRUE(!con.Query("CREATE TABLE t_spred (s VARCHAR, n INTEGER)")->HasError(), "create t_spred");
         con.BeginTransaction();
         {
+            auto fold_cast = BoundCastExpression::AddCastToType(
+                *con.context, make_uniq<BoundConstantExpression>(Value("42")), LogicalType::INTEGER, false);
+            CHECK_TRUE(ExtractConstInt64Value(*fold_cast, is_n, iv, con.context.get()) && !is_n && iv == 42LL,
+                       "P1-3: ExtractConstInt64Value folds CAST('42' AS INTEGER) via ClientContext");
             auto plan = PlanSql(con, "SELECT s FROM t_spred WHERE s LIKE '%hello%'", false);
             const LogicalOperator *flt_op = FindFirstOp(plan.get(), LogicalOperatorType::LOGICAL_FILTER);
             CHECK_TRUE(flt_op != nullptr && !flt_op->expressions.empty(), "found filter for string pred");

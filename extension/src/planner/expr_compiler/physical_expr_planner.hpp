@@ -50,6 +50,8 @@ static const uint32_t kSplitPartCoalesceMacro = (1u << 23);
 static const uint32_t kListVarcharFusion = (1u << 24);
 static const uint32_t kHasConstArg = (1u << 25);
 static const uint32_t kAggOrWindowContainer = (1u << 26);
+static const uint32_t kSimConstCutoff = (1u << 27);
+static const uint32_t kSimHasNullConst = (1u << 28);
 
 } // namespace expr_plan_flags
 

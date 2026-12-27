@@ -1629,6 +1629,14 @@ bool ExtractInt64FromValue(const Value &v, bool &is_null, int64_t &out_val) {
     case LogicalTypeId::UTINYINT: out_val = UTinyIntValue::Get(v); return true;
     case LogicalTypeId::USMALLINT: out_val = USmallIntValue::Get(v); return true;
     case LogicalTypeId::UINTEGER: out_val = UIntegerValue::Get(v); return true;
+    case LogicalTypeId::UBIGINT: {
+        const uint64_t u = UBigIntValue::Get(v);
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return false;
+        }
+        out_val = static_cast<int64_t>(u);
+        return true;
+    }
     default: return false;
     }
 }
@@ -1668,7 +1676,16 @@ bool ExtractConstInt64Value(const Expression &expr, bool &is_null, int64_t &out_
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
         if (ce.child && !ce.try_cast && IsNarrowIntegralConstType(ce.return_type.id())) {
-            return ExtractConstInt64Value(*ce.child, is_null, out_val, client_opt);
+            if (ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                ce.child->Cast<BoundConstantExpression>().value.IsNull()) {
+                is_null = true;
+                out_val = 0LL;
+                return true;
+            }
+            if (IsLosslessWideningCastType(ce.child->return_type, ce.return_type, true) &&
+                ExtractConstInt64Value(*ce.child, is_null, out_val, client_opt)) {
+                return true;
+            }
         }
     }
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {

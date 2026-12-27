@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Deterministic single-pass O(N) planner pre-compiler for `PhysicalExprPlan`.
 // Strict -std=c++11; ZERO includes of executor/ or optimizer/; ZERO regex compilation;
-// ZERO SC-07 disable_specializations references; SC-08 CanonicalFuncName throughout.
+// ZERO SC-07 policy-flag references; SC-08 CanonicalFuncName throughout.
 
 #include "planner/expr_compiler/physical_expr_planner.hpp"
 
@@ -20,7 +20,10 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
+#include "duckdb/planner/filter/struct_filter.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
 #include <algorithm>
@@ -253,10 +256,35 @@ bool IsTemporalExtFuncName(const BoundFunctionExpression &fn, const std::string 
         return true;
     }
     if ((canon_name == "isfinite" || canon_name == "isinf") && fn.children.size() == 1u &&
-        fn.children[0] && IsTemporalOrIntervalTypeId(fn.children[0]->return_type.id())) {
-        return true;
+        fn.children[0]) {
+        const LogicalTypeId cid = fn.children[0]->return_type.id();
+        if (cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP ||
+            cid == LogicalTypeId::TIMESTAMP_TZ) {
+            return true;
+        }
     }
     return false;
+}
+
+const dyn_dispatch::DynScalarOpSpec *LookupDynSpecForBoundFn(
+    const BoundFunctionExpression &fn, const std::string &cname, uint32_t &spec_id_out,
+    bool &is_post_out) {
+    spec_id_out = 0u;
+    is_post_out = false;
+    const size_t arity = fn.children.size();
+    if (arity > 3u) {
+        return nullptr;
+    }
+    LogicalType arg_types[3];
+    for (size_t i = 0u; i < arity; ++i) {
+        if (!fn.children[i]) {
+            return nullptr;
+        }
+        arg_types[i] = fn.children[i]->return_type;
+    }
+    return dyn_dispatch::LookupDynamicScalarSpecTyped(
+        cname.c_str(), fn.return_type, arity > 0u ? arg_types : nullptr, arity, &spec_id_out,
+        &is_post_out);
 }
 
 bool IsDirectDynamicStringFuncName(const BoundFunctionExpression &fn,
@@ -364,8 +392,10 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             node->canonical_name = md5_is_lower ? "md5_number_lower" : "md5_number_upper";
             uint32_t spec_id = 0u;
             bool is_post = false;
-            if (dyn_dispatch::LookupDynamicScalarSpecByCanonicalName(
-                    node->canonical_name, 1u, &spec_id, &is_post) != nullptr) {
+            const LogicalType md5_arg_t = md5_arg->return_type;
+            if (dyn_dispatch::LookupDynamicScalarSpecTyped(
+                    node->canonical_name.c_str(), expr.return_type, &md5_arg_t, 1u, &spec_id,
+                    &is_post) != nullptr) {
                 node->spec_id = spec_id;
                 if (is_post) {
                     node->flags |= expr_plan_flags::kDynSpecPostKey;
@@ -689,13 +719,12 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             return node;
         }
 
-        // 4. StripAccents (with `spec_id` stamped from dynamic_scalar_specs).
+        // 4. StripAccents (with typed `spec_id` stamped from dynamic_scalar_specs).
         if (cname == "strip_accents") {
             node->kind = ExprOpDispatchKind::StripAccents;
             uint32_t spec_id = 0u;
             bool is_post = false;
-            if (dyn_dispatch::LookupDynamicScalarSpecByCanonicalName(
-                    cname, fn.children.size(), &spec_id, &is_post) != nullptr) {
+            if (LookupDynSpecForBoundFn(fn, cname, spec_id, is_post) != nullptr) {
                 node->spec_id = spec_id;
                 if (is_post) {
                     node->flags |= expr_plan_flags::kDynSpecPostKey;
@@ -716,26 +745,55 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         }
 
         // 6. StringSimilarity (`jaro_similarity`, `jaro_winkler_similarity`, `hamming`, `jaccard`).
+        // Matches executor broadcast contract `sc[0] != sc[1]`, 3-arg const cutoff `sc[2]`,
+        // and NULL-constant short-circuit detection across `children[0..arity-1]`.
         if (cname == "jaro_similarity" || cname == "jaro_winkler_similarity" ||
             cname == "hamming" || cname == "jaccard") {
             node->kind = ExprOpDispatchKind::StringSimilarity;
             uint32_t spec_id = 0u;
             bool is_post = false;
-            if (dyn_dispatch::LookupDynamicScalarSpecByCanonicalName(
-                    cname, fn.children.size(), &spec_id, &is_post) != nullptr) {
+            if (LookupDynSpecForBoundFn(fn, cname, spec_id, is_post) != nullptr) {
                 node->spec_id = spec_id;
                 if (is_post) {
                     node->flags |= expr_plan_flags::kDynSpecPostKey;
                 }
             }
-            if (!fn.children.empty() && fn.children[0] &&
-                IsNonNullConstVarcharExpr(*fn.children[0])) {
+            bool sn[3] = {false, false, false};
+            bool sc[3] = {false, false, false};
+            const size_t sim_arity = fn.children.size();
+            for (size_t a = 0u; a < sim_arity && a < 3u; ++a) {
+                if (!fn.children[a]) {
+                    continue;
+                }
+                if (fn.children[a]->return_type.id() == LogicalTypeId::SQLNULL) {
+                    sn[a] = true;
+                    continue;
+                }
+                if (fn.children[a]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                    continue;
+                }
+                const BoundConstantExpression &ce =
+                    fn.children[a]->Cast<BoundConstantExpression>();
+                if (ce.value.IsNull()) {
+                    sn[a] = true;
+                } else {
+                    sc[a] = (a >= 2u || ce.return_type.id() == LogicalTypeId::VARCHAR);
+                }
+            }
+            if (sn[0] || sn[1] || sn[2]) {
+                node->flags |= expr_plan_flags::kSimHasNullConst;
+            }
+            if (sc[0] && !sc[1]) {
                 node->const_arg_idx = 0;
                 node->flags |= expr_plan_flags::kHasConstArg;
-            } else if (fn.children.size() >= 2u && fn.children[1] &&
-                       IsNonNullConstVarcharExpr(*fn.children[1])) {
+            } else if (sc[1] && !sc[0]) {
                 node->const_arg_idx = 1;
                 node->flags |= expr_plan_flags::kHasConstArg;
+            } else {
+                node->const_arg_idx = -1;
+            }
+            if (sc[2] && !(sc[0] && sc[1])) {
+                node->flags |= expr_plan_flags::kSimConstCutoff;
             }
             return node;
         }
@@ -784,6 +842,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         }
         if (cname == "regexp_matches" || cname == "regexp_full_match" ||
             cname == "regexp_extract" || cname == "similar_to" || cname == "not_similar_to") {
+            const bool is_similar_to = (cname == "similar_to" || cname == "not_similar_to");
             std::string pat, opts;
             if (fn.children.size() >= 2u && fn.children[1] &&
                 IsNonNullConstVarcharExpr(*fn.children[1], &pat)) {
@@ -791,8 +850,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
                 node->flags |= expr_plan_flags::kHasConstArg;
             }
             const size_t opts_idx = (cname == "regexp_extract") ? 3u : 2u;
-            if ((cname == "regexp_matches" || cname == "regexp_full_match" ||
-                 cname == "regexp_extract") &&
+            if (!is_similar_to &&
                 fn.children.size() > opts_idx && fn.children[opts_idx]) {
                 (void)IsNonNullConstVarcharExpr(*fn.children[opts_idx], &opts);
             }
@@ -800,8 +858,10 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             bool ci = false;
             const bool need_unicode =
                 PatternOrOptionsRequireUnicodeRegex(pat, opts, has_non_ascii, ci);
-            node->kind =
-                need_unicode ? ExprOpDispatchKind::RegexUnicode : ExprOpDispatchKind::RegexNfa;
+            // `similar_to` / `not_similar_to` ALWAYS route through RegexNfa (Unicode PikeVM
+            // does not accept SQL SIMILAR TO syntax).
+            node->kind = (!is_similar_to && need_unicode) ? ExprOpDispatchKind::RegexUnicode
+                                                          : ExprOpDispatchKind::RegexNfa;
             if (cname == "not_similar_to") {
                 node->flags |= expr_plan_flags::kRegexNegated;
             }
@@ -838,8 +898,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             node->kind = ExprOpDispatchKind::TemporalExt;
             uint32_t spec_id = 0u;
             bool is_post = false;
-            if (dyn_dispatch::LookupDynamicScalarSpecByCanonicalName(
-                    cname, fn.children.size(), &spec_id, &is_post) != nullptr) {
+            if (LookupDynSpecForBoundFn(fn, cname, spec_id, is_post) != nullptr) {
                 node->spec_id = spec_id;
                 if (is_post) {
                     node->flags |= expr_plan_flags::kDynSpecPostKey;
@@ -848,18 +907,10 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
             return node;
         }
 
-        // 12. DynamicString (table-driven dynamic scalar specs + direct dynamic string ops).
-        const bool prefer_int_overload =
-            !fn.children.empty() && fn.children[0] &&
-            fn.children[0]->return_type.IsIntegral();
-        const bool is_decimal_round =
-            (cname == "round" && fn.return_type.id() == LogicalTypeId::DECIMAL);
+        // 12. DynamicString (type-checked table-driven dynamic scalar specs + direct string ops).
         uint32_t dyn_spec_id = 0u;
         bool dyn_is_post = false;
-        if (!is_decimal_round &&
-            dyn_dispatch::LookupDynamicScalarSpecByCanonicalName(
-                cname, fn.children.size(), &dyn_spec_id, &dyn_is_post,
-                prefer_int_overload) != nullptr) {
+        if (LookupDynSpecForBoundFn(fn, cname, dyn_spec_id, dyn_is_post) != nullptr) {
             node->kind = ExprOpDispatchKind::DynamicString;
             node->spec_id = dyn_spec_id;
             if (dyn_is_post) {
@@ -928,6 +979,63 @@ const CompiledExprNode *FindInSubtree(const CompiledExprNode &node, const Expres
     return nullptr;
 }
 
+void AppendTableFilterRecursive(const TableFilter &tf,
+                                std::vector<std::shared_ptr<CompiledExprNode>> &out,
+                                bool &all_ok,
+                                std::string *error_out,
+                                int depth) {
+    if (depth > kMaxExprCompileDepth) {
+        return;
+    }
+    switch (tf.filter_type) {
+    case TableFilterType::EXPRESSION_FILTER: {
+        const ExpressionFilter &ef = tf.Cast<ExpressionFilter>();
+        if (ef.expr) {
+            auto cn = CompilePhysicalExprNode(*ef.expr, error_out);
+            if (!cn || CompiledExprTreeHasUnset(*cn)) {
+                all_ok = false;
+            }
+            out.push_back(std::move(cn));
+        }
+        break;
+    }
+    case TableFilterType::CONJUNCTION_AND: {
+        const ConjunctionAndFilter &cf = tf.Cast<ConjunctionAndFilter>();
+        for (size_t i = 0u; i < cf.child_filters.size(); ++i) {
+            if (cf.child_filters[i]) {
+                AppendTableFilterRecursive(*cf.child_filters[i], out, all_ok, error_out, depth + 1);
+            }
+        }
+        break;
+    }
+    case TableFilterType::CONJUNCTION_OR: {
+        const ConjunctionOrFilter &cf = tf.Cast<ConjunctionOrFilter>();
+        for (size_t i = 0u; i < cf.child_filters.size(); ++i) {
+            if (cf.child_filters[i]) {
+                AppendTableFilterRecursive(*cf.child_filters[i], out, all_ok, error_out, depth + 1);
+            }
+        }
+        break;
+    }
+    case TableFilterType::OPTIONAL_FILTER: {
+        const OptionalFilter &of = tf.Cast<OptionalFilter>();
+        if (of.child_filter) {
+            AppendTableFilterRecursive(*of.child_filter, out, all_ok, error_out, depth + 1);
+        }
+        break;
+    }
+    case TableFilterType::STRUCT_EXTRACT: {
+        const StructFilter &sf = tf.Cast<StructFilter>();
+        if (sf.child_filter) {
+            AppendTableFilterRecursive(*sf.child_filter, out, all_ok, error_out, depth + 1);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 void AppendTableFilterExprs(const TableFilterSet *filters,
                             std::vector<std::shared_ptr<CompiledExprNode>> &out,
                             bool &all_ok,
@@ -939,7 +1047,7 @@ void AppendTableFilterExprs(const TableFilterSet *filters,
     std::vector<idx_t> col_keys;
     col_keys.reserve(filters->filters.size());
     for (const auto &entry : filters->filters) {
-        if (entry.second && entry.second->filter_type == TableFilterType::EXPRESSION_FILTER) {
+        if (entry.second) {
             col_keys.push_back(entry.first);
         }
     }
@@ -949,17 +1057,8 @@ void AppendTableFilterExprs(const TableFilterSet *filters,
     std::sort(col_keys.begin(), col_keys.end());
     for (size_t i = 0u; i < col_keys.size(); ++i) {
         const auto it = filters->filters.find(col_keys[i]);
-        if (it == filters->filters.end() || !it->second ||
-            it->second->filter_type != TableFilterType::EXPRESSION_FILTER) {
-            continue;
-        }
-        const ExpressionFilter &ef = it->second->Cast<ExpressionFilter>();
-        if (ef.expr) {
-            auto cn = CompilePhysicalExprNode(*ef.expr, error_out);
-            if (!cn || CompiledExprTreeHasUnset(*cn)) {
-                all_ok = false;
-            }
-            out.push_back(std::move(cn));
+        if (it != filters->filters.end() && it->second) {
+            AppendTableFilterRecursive(*it->second, out, all_ok, error_out, 0);
         }
     }
 }
