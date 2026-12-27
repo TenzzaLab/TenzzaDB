@@ -47,12 +47,19 @@ void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 
 namespace {
 
-DeviceColumn PrepareSortColRel(ExecRuntimeState &state, const DeviceColumn &raw) {
+// DuckDB 1.3.0 uses the value type's physical comparator to rank the
+// primary MIN/MAX and ARG_MIN/ARG_MAX arguments. Additional ORDER BY
+// expressions instead use SQL ordering (UTC and normalized intervals).
+DeviceColumn PrepareRankValue(ExecRuntimeState &state, const DeviceColumn &raw) {
     if (raw.IsNativeNested()) return EncodeNativeNestedSortKeyOnGpu(raw, state.device_id);
-    if (raw.logical_type.id() == LogicalTypeId::INTERVAL || raw.logical_type.id() == LogicalTypeId::TIME_TZ)
-        return MakeTemporalComparisonKey(state, raw);
     DeviceColumn out = ShareColumn(raw); EnsureFlatIfRef(out, state.device_id);
     return out;
+}
+
+DeviceColumn PrepareSortColRel(ExecRuntimeState &state, const DeviceColumn &raw) {
+    if (raw.logical_type.id() == LogicalTypeId::INTERVAL || raw.logical_type.id() == LogicalTypeId::TIME_TZ)
+        return MakeTemporalComparisonKey(state, raw);
+    return PrepareRankValue(state, raw);
 }
 
 void EvalExtraOrderBys(ExecRuntimeState &state, const DeviceTable &input, const BoundOrderModifier *obm,
@@ -115,7 +122,7 @@ DeviceColumn RunTopKListAggOnGpu(ExecRuntimeState &state, const DeviceTable &inp
 
     std::vector<DeviceColumn> scols; std::vector<uint32_t> sflags;
     if (!is_ungrouped) { scols.push_back(ShareColumn(gid_cur)); sflags.push_back(EncodeSortFlags(false, false)); }
-    scols.push_back(PrepareSortColRel(state, key_col)); sflags.push_back(EncodeSortFlags(is_max, false));
+    scols.push_back(PrepareRankValue(state, key_col)); sflags.push_back(EncodeSortFlags(is_max, false));
     for (size_t o = 0u; o < extra_ords.size(); ++o) { scols.push_back(PrepareSortColRel(state, extra_ords[o])); sflags.push_back(extra_flags[o]); }
     DeviceBuffer d_perm; uint64_t sn = 0ULL;
     SortRelColsToPerm(state, scols, sflags, cur_rows, d_perm, sn);
@@ -194,7 +201,7 @@ DeviceColumn RunOrderedArgMinMaxOnGpu(ExecRuntimeState &state, const DeviceTable
 
     std::vector<DeviceColumn> scols; std::vector<uint32_t> sflags;
     if (!is_ungrouped) { scols.push_back(ShareColumn(gid_cur)); sflags.push_back(EncodeSortFlags(false, false)); }
-    scols.push_back(PrepareSortColRel(state, arg_ord)); sflags.push_back(EncodeSortFlags(is_max, false));
+    scols.push_back(PrepareRankValue(state, arg_ord)); sflags.push_back(EncodeSortFlags(is_max, false));
     for (size_t o = 0u; o < extra_ords.size(); ++o) { scols.push_back(PrepareSortColRel(state, extra_ords[o])); sflags.push_back(extra_flags[o]); }
     DeviceBuffer d_perm; uint64_t sn = 0ULL;
     SortRelColsToPerm(state, scols, sflags, cur_rows, d_perm, sn);
@@ -245,9 +252,9 @@ DeviceColumn RunDescMultiQuantileOnGpu(ExecRuntimeState &state, const DeviceTabl
     ApplyFilterMaskIfPresent(state, input, ba.filter.get(), cols, cur_rows);
     if (cur_rows == 0ULL) return MakeAllNullColumnOnGpu(ba.return_type, total_groups, state.device_id);
 
-    // Rank variable-width values first so the dense batch only emits row IDs.
+    // INTERVAL uses normalized order for discrete quantiles. TIME_TZ
+    // quantiles retain the physical I64 order used by the scalar kernel.
     const bool gather_rank = !is_cont && (child_ret.id() == LogicalTypeId::INTERVAL ||
-                                          child_ret.id() == LogicalTypeId::TIME_TZ ||
                                           val_col.dtype == TENZZA_DTYPE_VARCHAR);
     DeviceColumn sorted_values;
     if (gather_rank) BuildNormalizedIntervalRankColumnOnGpu(state, val_col, sorted_values, val_col);
