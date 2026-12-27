@@ -8,6 +8,7 @@
 #include "executor/ops_pruner_helpers.hpp"
 #include "executor/operators/agg_sink.hpp"
 #include "executor/operators/fused_stage_op.hpp"
+#include "executor/operators/scan_source.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/primitives_loader.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -84,7 +85,7 @@ struct GroupKeyTupleEqual {
     }
 };
 
-bool TryBindSingletonSecSortColumn(const DeviceTable &work_table, const std::vector<PreparedAggItem> &items,
+bool BindSingletonSecSortColumn(const DeviceTable &work_table, const std::vector<PreparedAggItem> &items,
                                    const ast_analysis::SingletonSecOrderTarget &tgt, DeviceColumn &col_out, bool &needs_f64_cast_out) {
     needs_f64_cast_out = false;
     if (tgt.is_group_key) { if (tgt.index >= work_table.columns.size()) return false; col_out = ShareColumn(work_table.columns[tgt.index]); return true; }
@@ -114,7 +115,7 @@ Value EvalSingleRowAggValue(const PreparedAggItem &item, const Value &input_val,
     return (input_val.type() == target_type) ? input_val : input_val.DefaultCastAs(target_type);
 }
 
-bool TryResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn_node, const std::vector<const ExecNode *> &proj_chain,
+bool ResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn_node, const std::vector<const ExecNode *> &proj_chain,
                                    const ExecNode &agg_node, uint32_t order_agg_idx, uint64_t need_top,
                                    const std::vector<ast_analysis::SingletonSecOrderTarget> &sec_targets,
                                    const DeviceTable &agg_out, CapturedAggWorkTable &captured_work, DeviceTable &out_table) {
@@ -155,7 +156,7 @@ bool TryResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn
     for (size_t i = 0u; i < sec_targets.size(); ++i) {
         if (sec_targets[i].is_constant_one) continue;
         DeviceColumn scol; bool need_f64 = false;
-        if (!TryBindSingletonSecSortColumn(work_table, captured_work.items, sec_targets[i], scol, need_f64)) return false;
+        if (!BindSingletonSecSortColumn(work_table, captured_work.items, sec_targets[i], scol, need_f64)) return false;
         ExecOrderSpec dummy_ord; dummy_ord.type = sec_targets[i].order_type; dummy_ord.null_order = sec_targets[i].null_order;
         raw_sec_cols.push_back(std::move(scol)); sec_needs_f64.push_back(need_f64 ? 1u : 0u); sec_order_flags.push_back(BuildSortOrderFlags(dummy_ord));
     }
@@ -184,7 +185,7 @@ bool TryResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn
     if (work_table.has_filter_bitmask) {
         d_surv_ids.Allocate(work_table.row_count * sizeof(uint32_t), state.device_id);
         CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, work_table.filter_bitmask.As<uint64_t>(), work_table.row_count, d_surv_ids.As<uint32_t>(), &total_surviving, state.device_id),
-                        "TryResolveSingletonTiePlateau:select_nonzero");
+                        "ResolveSingletonTiePlateau:select_nonzero");
         state.RecordKernelLaunch(1ULL); if (total_surviving == 0ULL) return false;
         filtered_subset = (total_surviving < work_table.row_count);
     }
@@ -227,7 +228,7 @@ bool TryResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn
             d_win_base_rids.Allocate(win_count * sizeof(uint32_t), state.device_id);
             TenzzaColumnView sv{}, mv{}; sv.d_data = d_surv_ids.Data(); sv.row_count = total_surviving; sv.dtype = TENZZA_DTYPE_U32;
             mv.d_data = d_win_base_rids.Data(); mv.row_count = win_count; mv.dtype = TENZZA_DTYPE_U32;
-            CheckPrimStatus(GetPrimitivesApi().gather(&sv, d_topn_pos.As<int32_t>(), win_count, 0u, &mv, state.device_id), "TryResolveSingletonTiePlateau:map_rids");
+            CheckPrimStatus(GetPrimitivesApi().gather(&sv, d_topn_pos.As<int32_t>(), win_count, 0u, &mv, state.device_id), "ResolveSingletonTiePlateau:map_rids");
             state.RecordKernelLaunch(1ULL);
         } else d_win_base_rids = std::move(d_topn_pos);
     }
@@ -478,25 +479,23 @@ bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNod
             }
         }
     }
-    uint64_t upper_rows = 0ULL;
+    uint64_t exact_leaf_rows = 0ULL;
     const ExecNode *rc = agg_node.children[0].get();
     for (size_t rd = 0u; rc && rd < 8u; ++rd) {
-        if (rc->has_estimated_cardinality) {
-            upper_rows = std::max<uint64_t>(upper_rows, rc->estimated_cardinality);
-        }
-        if ((rc->kind != ExecNodeKind::PROJECTION && rc->kind != ExecNodeKind::FILTER) ||
-            rc->children.size() != 1u || !rc->children[0]) {
+        if (rc->kind == ExecNodeKind::SEQ_SCAN) {
+            StoreScanSource src;
+            if (scan_source_detail::ResolveStoreScanSourceCore(state, *rc, src)) exact_leaf_rows = src.total_rows;
             break;
         }
+        if ((rc->kind != ExecNodeKind::PROJECTION && rc->kind != ExecNodeKind::FILTER) ||
+            rc->children.size() != 1u || !rc->children[0]) break;
         rc = rc->children[0].get();
     }
     const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const bool hr_known = (live_hr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
     const bool tight_for_rows =
         hr_known && live_hr < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
-        (upper_rows == 0ULL || upper_rows > 16000000ULL ||
-         (upper_rows <= (std::numeric_limits<uint64_t>::max() / 256ULL) &&
-          upper_rows * 256ULL > live_hr));
+        (exact_leaf_rows == 0ULL || exact_leaf_rows > 16000000ULL || exact_leaf_rows > live_hr / 256ULL);
     return (has_vx && (agg_tier1 || tight_for_rows)) || (touches_v && tight_for_rows);
 }
 
@@ -504,7 +503,7 @@ bool ShouldYieldDistinctTopNToPartitioned(ExecRuntimeState &state, const ExecNod
 
 namespace ops_detail {
 
-bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table) {
+bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node, DeviceTable &out_table) {
     if (agg_sink_detail::IsAggTier1Base(state, &topn_node.phys_plan) || topn_node.kind != ExecNodeKind::TOP_N ||
         !topn_node.has_limit || topn_node.limit_val < 0LL || topn_node.orders.empty() || topn_node.children.size() != 1u ||
         !topn_node.children[0] || state.forced_variant == "sort.v2_multi_key_gpu" || state.forced_variant == "sort.v2_topn_gpu") return false;
@@ -547,12 +546,12 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
     if (ast_analysis::ResolveOrderExprToAggSlot(ord0.expression.get(), upper_projs, having_filter, lower_projs, *agg_node, 1, resolved_slot) && resolved_slot >= num_keys)
         order_agg_idx = static_cast<uint32_t>(resolved_slot - num_keys);
 
-    auto try_residual_having = [&]() -> bool {
+    auto exec_residual_having = [&]() -> bool {
         return (having_filter && forced_agg != TENZZA_AGG_VARIANT_A7_BLOOM_TOPK) &&
                ExecuteHavingResidualTopNFused(state, topn_node, upper_projs, *having_filter, lower_projs, *agg_node, having_min_cnt, out_table);
     };
     const bool having_case_a_exact = !having_filter || having_filter->expressions.empty() || (having_subsumed && order_agg_idx == having_cs_idx && ord0.type == OrderType::DESCENDING);
-    if ((having_filter && !having_case_a_exact) || order_agg_idx == std::numeric_limits<uint32_t>::max()) return try_residual_having();
+    if ((having_filter && !having_case_a_exact) || order_agg_idx == std::numeric_limits<uint32_t>::max()) return exec_residual_having();
 
     bool order_agg_never_null = false;
     if (agg_node->expressions[order_agg_idx] && agg_node->expressions[order_agg_idx]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
@@ -560,14 +559,14 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         order_agg_never_null = (oc == "count_star" || oc == "count");
     }
     if ((!order_agg_never_null && ord0.null_order != OrderByNullType::NULLS_LAST && ord0.null_order != OrderByNullType::ORDER_DEFAULT) ||
-        agg_node->expressions[order_agg_idx]->return_type.id() == LogicalTypeId::FLOAT) return try_residual_having();
+        agg_node->expressions[order_agg_idx]->return_type.id() == LogicalTypeId::FLOAT) return exec_residual_having();
 
     const uint64_t limit_k = static_cast<uint64_t>(topn_node.limit_val);
     const uint64_t offset_m = (topn_node.has_offset && topn_node.offset_val > 0LL) ? static_cast<uint64_t>(topn_node.offset_val) : 0ULL;
     auto return_empty = [&]() -> bool { out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings, state.device_id); return true; };
     if (limit_k == 0ULL) return return_empty();
     const bool multi_key = (topn_node.orders.size() > 1u);
-    if (multi_key && (offset_m > 16384ULL || limit_k > 16384ULL)) return try_residual_having();
+    if (multi_key && (offset_m > 16384ULL || limit_k > 16384ULL)) return exec_residual_having();
 
     bool sec_tiebreak_exact = false; uint8_t sec_tb_flags = 0u, sec_tb_key_idx = 0u;
     if (topn_node.orders.size() == 2u && topn_node.orders[1].expression && num_keys <= 255u) {
@@ -582,7 +581,8 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
 
     GroupedAggExecOptions a7_opts; a7_opts.has_limit = true; a7_opts.order_by_agg_idx = order_agg_idx;
     a7_opts.order_desc = (ord0.type == OrderType::DESCENDING); a7_opts.min_group_count = having_min_cnt;
-    const uint64_t need_top = limit_k + offset_m; const bool use_direct_a7_limit = !multi_key || sec_tiebreak_exact;
+    const uint64_t need_top = (limit_k <= std::numeric_limits<uint64_t>::max() - offset_m) ? (limit_k + offset_m) : std::numeric_limits<uint64_t>::max();
+    const bool use_direct_a7_limit = !multi_key || sec_tiebreak_exact;
     const uint64_t cand_k = use_direct_a7_limit ? limit_k : std::max<uint64_t>(need_top + 256ULL, need_top * 4ULL);
     a7_opts.limit_k = cand_k; a7_opts.offset_m = use_direct_a7_limit ? offset_m : 0ULL;
     a7_opts.sec_tiebreak_flags = sec_tiebreak_exact ? sec_tb_flags : 0u; a7_opts.sec_tiebreak_key_idx = sec_tiebreak_exact ? sec_tb_key_idx : 0u;
@@ -616,7 +616,7 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         const bool plateau_excluded = (having_filter && having_min_cnt > 1ULL && !cut_val.IsNull() && cut_val.GetValue<int64_t>() < static_cast<int64_t>(having_min_cnt));
         if (!plateau_excluded && ast_analysis::ValuesOrderEqual(cut_val, v_last.GetValue(0))) {
             if (singleton_eligible && captured_work.valid && !cut_val.IsNull() && cut_val.GetValue<int64_t>() == 1LL &&
-                TryResolveSingletonTiePlateau(state, topn_node, upper_projs, *agg_node, order_agg_idx, need_top, singleton_sec_targets, agg_out, captured_work, out_table)) return true;
+                ResolveSingletonTiePlateau(state, topn_node, upper_projs, *agg_node, order_agg_idx, need_top, singleton_sec_targets, agg_out, captured_work, out_table)) return true;
             captured_work = CapturedAggWorkTable();
             state.stats.executed_variants = prev_variants; state.stats.primary_variant = prev_primary; state.stats.primary_operator_family = prev_family;
             return false;
@@ -627,6 +627,7 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
     if (stage.row_count == 0ULL) return return_empty();
     out_table = ExecuteSortOrTopNOnTable(state, topn_node, std::move(stage)); return true;
 }
+bool TryExecuteTopNOverAggregate(ExecRuntimeState &s, const ExecNode &n, DeviceTable &o) { return ExecuteTopNOverAggregate(s, n, o); } // ZT-TEMP-ALIAS
 
 } // namespace ops_detail
 } // namespace tenzza
