@@ -1455,213 +1455,56 @@ __global__ void DynamicChrCopyKernel(ScalarIntInputDev cp_col,
     }
 }
 
-__device__ __constant__ static const uint32_t kMd5KDev[64] = {
-    0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu, 0x4787c62au,
-    0xa8304613u, 0xfd469501u, 0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
-    0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u, 0xf61e2562u, 0xc040b340u,
-    0x265e5a51u, 0xe9b6c7aau, 0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
-    0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u,
-    0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
-    0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u, 0x289b7ec6u, 0xeaa127fau,
-    0xd4ef3085u, 0x04881d05u, 0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
-    0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u,
-    0xffeff47du, 0x85845dd1u, 0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
-    0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u,
-};
-__device__ __constant__ static const uint8_t kMd5SDev[16] = {
-    7u, 12u, 17u, 22u, 5u, 9u, 14u, 20u, 4u, 11u, 16u, 23u, 6u, 10u, 15u, 21u,
-};
-
-// RFC 1321 MD5 device implementation (streaming raw + FSST, zero unaligned UB).
-struct Md5DevState {
-    uint32_t st[4];
-    uint8_t blk[64];
-    uint32_t filled;
-    uint64_t total_len;
-
-    __device__ __forceinline__ void Init() {
-        st[0] = 0x67452301u;
-        st[1] = 0xefcdab89u;
-        st[2] = 0x98badcfeu;
-        st[3] = 0x10325476u;
-        filled = 0u;
-        total_len = 0ULL;
-    }
-
-    __device__ __forceinline__ static uint32_t RotL(uint32_t x, uint32_t s) {
-        return (x << s) | (x >> (32u - s));
-    }
-
-    __device__ __forceinline__ void TransformBlock(const uint8_t *b64) {
-        uint32_t m[16];
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            const uint32_t off = i << 2u;
-            m[i] = static_cast<uint32_t>(b64[off]) |
-                   (static_cast<uint32_t>(b64[off + 1u]) << 8u) |
-                   (static_cast<uint32_t>(b64[off + 2u]) << 16u) |
-                   (static_cast<uint32_t>(b64[off + 3u]) << 24u);
-        }
-        uint32_t a = st[0];
-        uint32_t b = st[1];
-        uint32_t c = st[2];
-        uint32_t d = st[3];
-        for (uint32_t i = 0u; i < 64u; ++i) {
-            uint32_t f = 0u;
-            uint32_t g = 0u;
-            if (i < 16u) {
-                f = d ^ (b & (c ^ d));
-                g = i;
-            } else if (i < 32u) {
-                f = c ^ (d & (b ^ c));
-                g = (5u * i + 1u) & 15u;
-            } else if (i < 48u) {
-                f = b ^ c ^ d;
-                g = (3u * i + 5u) & 15u;
-            } else {
-                f = c ^ (b | ~d);
-                g = (7u * i) & 15u;
-            }
-            const uint32_t sh = kMd5SDev[((i >> 4u) << 2u) | (i & 3u)];
-            const uint32_t nxt = b + RotL(a + f + kMd5KDev[i] + m[g], sh);
-            a = d;
-            d = c;
-            c = b;
-            b = nxt;
-        }
-        st[0] += a;
-        st[1] += b;
-        st[2] += c;
-        st[3] += d;
-    }
-
-    __device__ __forceinline__ void UpdateByte(uint8_t b) {
-        blk[filled++] = b;
-        ++total_len;
-        if (filled == 64u) {
-            TransformBlock(blk);
-            filled = 0u;
-        }
-    }
-
-    __device__ __forceinline__ void UpdateRaw(const uint8_t *p, uint32_t len) {
-        uint32_t pos = 0u;
-        total_len += static_cast<uint64_t>(len);
-        if (filled > 0u) {
-            while (pos < len && filled < 64u) blk[filled++] = p[pos++];
-            if (filled == 64u) {
-                TransformBlock(blk);
-                filled = 0u;
-            }
-        }
-        while (pos + 64u <= len) {
-            TransformBlock(p + pos);
-            pos += 64u;
-        }
-        while (pos < len) blk[filled++] = p[pos++];
-    }
-
-    __device__ __forceinline__ void FinishHex32(uint8_t *out32) {
-        const uint64_t bit_len = total_len << 3u;
-        blk[filled++] = 0x80u;
-        if (filled > 56u) {
-            while (filled < 64u) blk[filled++] = 0u;
-            TransformBlock(blk);
-            filled = 0u;
-        }
-        while (filled < 56u) blk[filled++] = 0u;
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            blk[56u + k] = static_cast<uint8_t>((bit_len >> (k << 3u)) & 0xFFULL);
-        }
-        TransformBlock(blk);
-        const char *hex = "0123456789abcdef";
-        for (uint32_t w = 0u; w < 4u; ++w) {
-            const uint32_t v = st[w];
-            for (uint32_t b = 0u; b < 4u; ++b) {
-                const uint8_t byte_v = static_cast<uint8_t>((v >> (b << 3u)) & 0xFFu);
-                const uint32_t o = (w << 3u) + (b << 1u);
-                out32[o] = static_cast<uint8_t>(hex[byte_v >> 4u]);
-                out32[o + 1u] = static_cast<uint8_t>(hex[byte_v & 0x0Fu]);
-            }
-        }
-    }
-};
-
-__global__ void DynamicMd5MeasureKernel(ExtStrInputDev src,
-                                        const uint64_t *__restrict__ d_filter_bits,
-                                        uint64_t row_count, uint32_t *__restrict__ d_row_len,
-                                        uint32_t *__restrict__ dst_offsets,
-                                        uint64_t *__restrict__ dst_valid,
-                                        uint32_t *__restrict__ d_flags,
-                                        unsigned long long *__restrict__ d_total_bytes) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    __shared__ uint64_t s_bytes[kBlockThreads];
-    __shared__ BlockVNativeSegCache s_src_cache;
-    const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
-
-    uint32_t l_null = 0u;
-    uint64_t tbytes = 0ULL;
-    const bool cache_src = (src.row_count > 1ULL);
-
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
-         br += block_stride) {
-        if (cache_src) LoadBlockVNativeSegCache(src, br, row_count, s_src_cache);
-        const uint64_t row = br + tid;
-        uint8_t vf = 0u;
-        uint32_t out_len = 0u;
-        if (row < row_count) {
-            const bool active =
-                (d_filter_bits == nullptr) ||
-                tenzza::runtime::prim::BitmaskRowValid(d_filter_bits, row);
-            if (!active) {
-                l_null = 1u;
-            } else {
-                ExtStrRowRawOrFsst sp{};
-                if (!ReadExtStrRowSpanCachedDev(src, row, cache_src ? &s_src_cache : nullptr, sp)) {
-                    l_null = 1u;
-                } else {
-                    vf = 1u;
-                    out_len = 32u;
-                }
-            }
-            d_row_len[row] = out_len;
-            tbytes += static_cast<uint64_t>(out_len);
-        }
-        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
-    }
-    BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
-    if (l_null) atomicOr(&d_flags[0], 1u);
+__device__ __forceinline__ uint8_t HexNibbleLowerDev(uint8_t n) {
+    return static_cast<uint8_t>((n < 10u) ? ('0' + n) : ('a' + (n - 10u)));
 }
 
-__global__ void DynamicMd5WriteKernel(ExtStrInputDev src,
-                                      const uint32_t *__restrict__ dst_offsets,
-                                      const uint32_t *__restrict__ d_row_len, uint64_t row_count,
-                                      uint8_t *__restrict__ dst_chars) {
-    __shared__ BlockVNativeSegCache s_src_cache;
+// Formats a biased UHUGEINT MD5 digest from TENZZA_STR_DYN_MD5_NUMBER (lo_le, hi_le ^ (1<<63))
+// into 32 lowercase ASCII hex bytes matching RFC 1321 byte order bit-for-bit.
+__device__ __forceinline__ void WriteMd5DigestHex32Dev(TenzzaI128 dig, uint8_t *out32) {
+    const uint64_t lo = dig.lo;
+    const uint64_t hi = static_cast<uint64_t>(dig.hi) ^ (1ULL << 63u);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint8_t b = static_cast<uint8_t>((lo >> (i << 3u)) & 0xFFULL);
+        out32[i << 1u] = HexNibbleLowerDev(b >> 4u);
+        out32[(i << 1u) | 1u] = HexNibbleLowerDev(b & 0x0Fu);
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint8_t b = static_cast<uint8_t>((hi >> (i << 3u)) & 0xFFULL);
+        out32[16u + (i << 1u)] = HexNibbleLowerDev(b >> 4u);
+        out32[16u + ((i << 1u) | 1u)] = HexNibbleLowerDev(b & 0x0Fu);
+    }
+}
+
+__global__ void DynamicMd5DigestMeasureHexKernel(const uint64_t *__restrict__ d_valid,
+                                                 uint64_t row_count,
+                                                 uint32_t *__restrict__ d_row_len,
+                                                 uint32_t *__restrict__ dst_offsets,
+                                                 unsigned long long *__restrict__ d_total_bytes) {
+    __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
-    const bool cache_src = (src.row_count > 1ULL);
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
-         br += block_stride) {
-        if (cache_src) LoadBlockVNativeSegCache(src, br, row_count, s_src_cache);
-        const uint64_t row = br + tid;
-        if (row < row_count && d_row_len[row] == 32u) {
-            ExtStrRowRawOrFsst sp{};
-            if (ReadExtStrRowSpanCachedDev(src, row, cache_src ? &s_src_cache : nullptr, sp)) {
-                Md5DevState md5;
-                md5.Init();
-                if (!sp.is_fsst) {
-                    if (sp.len > 0u) md5.UpdateRaw(sp.ptr, sp.len);
-                } else {
-                    ExtFsstCursor cur{};
-                    uint8_t b = 0u;
-                    while (cur.NextByte(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, b)) {
-                        md5.UpdateByte(b);
-                    }
-                }
-                md5.FinishHex32(dst_chars + dst_offsets[row]);
-            }
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
+    uint64_t tbytes = 0ULL;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid; row < row_count;
+         row += stride) {
+        const uint32_t len = tenzza::runtime::prim::BitmaskRowValid(d_valid, row) ? 32u : 0u;
+        d_row_len[row] = len;
+        tbytes += static_cast<uint64_t>(len);
+    }
+    BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
+}
+
+__global__ void DynamicMd5DigestWriteHexKernel(const TenzzaI128 *__restrict__ d_digests,
+                                               const uint32_t *__restrict__ dst_offsets,
+                                               const uint32_t *__restrict__ d_row_len,
+                                               uint64_t row_count,
+                                               uint8_t *__restrict__ dst_chars) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         row < row_count; row += stride) {
+        if (d_row_len[row] == 32u) {
+            WriteMd5DigestHex32Dev(d_digests[row], dst_chars + dst_offsets[row]);
         }
     }
 }
@@ -1881,6 +1724,11 @@ __global__ void DynamicMathBinaryF64Kernel(ScalarF64InputDev lhs, ScalarF64Input
 }
 
 } // namespace
+
+// Defined in string_dynamic_ops.hip (delegates RFC 1321 MD5 digest computation to SSOT Md5NumDev).
+int32_t EvalDynamicStringOpHost(const TenzzaColumnView *inputs, uint32_t num_inputs, uint8_t mode,
+                                const char *h_sep_or_null, uint32_t sep_len, uint8_t sep_is_null,
+                                TenzzaColumnView *dst_out, int32_t device_id);
 
 // ---------------------------------------------------------------------------
 // Host Dispatcher for Extended Dynamic Scalar & String Modes (20..38)
@@ -2182,6 +2030,25 @@ int32_t EvalDynamicScalarStringOpHost(const TenzzaColumnView *inputs, uint32_t n
         return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
     }
 
+    const bool is_md5 = (mode == TENZZA_STR_DYN_MD5);
+    ScopedDeviceBuf b_md5_dig(device_id);
+    ScopedDeviceBuf b_md5_valid(device_id);
+    uint8_t md5_has_nulls = 0u;
+    if (is_md5) {
+        pinned.clear();
+        TenzzaColumnView md5_num{};
+        const int32_t mrc = EvalDynamicStringOpHost(inputs, num_inputs, TENZZA_STR_DYN_MD5_NUMBER,
+                                                    nullptr, 0u, sep_is_null, &md5_num, device_id);
+        b_md5_dig = ScopedDeviceBuf::Adopt(md5_num.d_data, device_id);
+        b_md5_valid = ScopedDeviceBuf::Adopt(md5_num.d_valid_bits, device_id);
+        md5_has_nulls = md5_num.has_nulls;
+        if (mrc != TENZZA_STRING_OK) return mrc;
+        if (md5_num.row_count == 0ULL) return TENZZA_STRING_OK;
+        if (md5_num.row_count != total_rows || !b_md5_dig.ptr) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+    }
+
     const uint64_t valid_words = NumBitmaskWords(total_rows);
     ScopedDeviceBuf b_offsets(device_id);
     ScopedDeviceBuf b_lengths(device_id);
@@ -2189,7 +2056,7 @@ int32_t EvalDynamicScalarStringOpHost(const TenzzaColumnView *inputs, uint32_t n
     ScopedDeviceBuf b_data(device_id);
     if (!b_offsets.Alloc((total_rows + 1ULL) * sizeof(uint32_t)) ||
         !b_lengths.Alloc(total_rows * sizeof(uint32_t)) ||
-        !b_valid.Alloc(valid_words * sizeof(uint64_t))) {
+        (!is_md5 && !b_valid.Alloc(valid_words * sizeof(uint64_t)))) {
         return TENZZA_STRING_ERR_DEVICE_ALLOC;
     }
     const size_t scan_count = static_cast<size_t>(total_rows);
@@ -2232,10 +2099,10 @@ int32_t EvalDynamicScalarStringOpHost(const TenzzaColumnView *inputs, uint32_t n
         DynamicChrMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
             int1_dev, d_filter_bits, total_rows, b_lengths.As<uint32_t>(), b_offsets.As<uint32_t>(),
             b_valid.As<uint64_t>(), d_meta->flags, &d_meta->total_bytes);
-    } else if (mode == TENZZA_STR_DYN_MD5) {
-        DynamicMd5MeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_filter_bits, total_rows, b_lengths.As<uint32_t>(), b_offsets.As<uint32_t>(),
-            b_valid.As<uint64_t>(), d_meta->flags, &d_meta->total_bytes);
+    } else if (is_md5) {
+        DynamicMd5DigestMeasureHexKernel<<<grid, kBlockThreads, 0, stream>>>(
+            b_md5_valid.As<uint64_t>(), total_rows, b_lengths.As<uint32_t>(),
+            b_offsets.As<uint32_t>(), &d_meta->total_bytes);
     } else if (mode == TENZZA_STR_DYN_SPLIT_PART) {
         const uint8_t coal = (sep_len != 0u) ? 1u : 0u;
         if (!any_fsst) {
@@ -2322,10 +2189,10 @@ int32_t EvalDynamicScalarStringOpHost(const TenzzaColumnView *inputs, uint32_t n
             DynamicChrCopyKernel<<<grid, kBlockThreads, 0, stream>>>(
                 int1_dev, b_offsets.As<uint32_t>(), b_lengths.As<uint32_t>(), total_rows,
                 b_data.As<uint8_t>());
-        } else if (mode == TENZZA_STR_DYN_MD5) {
-            DynamicMd5WriteKernel<<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, b_offsets.As<uint32_t>(), b_lengths.As<uint32_t>(), total_rows,
-                b_data.As<uint8_t>());
+        } else if (is_md5) {
+            DynamicMd5DigestWriteHexKernel<<<grid, kBlockThreads, 0, stream>>>(
+                b_md5_dig.As<TenzzaI128>(), b_offsets.As<uint32_t>(), b_lengths.As<uint32_t>(),
+                total_rows, b_data.As<uint8_t>());
         } else if (needs_rel_off) {
             DynamicSliceRowCopyKernel<<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, d_rel_off, b_offsets.As<uint32_t>(), b_lengths.As<uint32_t>(), total_rows,
@@ -2371,7 +2238,12 @@ int32_t EvalDynamicScalarStringOpHost(const TenzzaColumnView *inputs, uint32_t n
     dst_out->d_data = b_data.Release();
     dst_out->d_offs = static_cast<uint32_t *>(b_offsets.Release());
     dst_out->d_lens = static_cast<uint32_t *>(b_lengths.Release());
-    if (hm->flags[0] != 0u) {
+    if (is_md5) {
+        if (md5_has_nulls != 0u && b_md5_valid.ptr) {
+            dst_out->d_valid_bits = static_cast<uint64_t *>(b_md5_valid.Release());
+            dst_out->has_nulls = 1u;
+        }
+    } else if (hm->flags[0] != 0u) {
         dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
         dst_out->has_nulls = 1u;
     }

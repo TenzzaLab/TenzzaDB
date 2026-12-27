@@ -698,42 +698,6 @@ __device__ __forceinline__ void FastExtractDelimitedCapture(const uint8_t *bytes
     out_len = byte_len;
 }
 
-// Exact DuckDB 1.3.0 default 1-arg trim/ltrim/rtrim whitespace matchers (all 17 Unicode Zs
-// codepoints: U+0020, U+00A0, U+1680, U+2000..U+200A, U+202F, U+205F, U+3000).
-__device__ __forceinline__ uint32_t MatchUtf8ZsLeft(const uint8_t *p, uint32_t len) {
-    const uint8_t b0 = p[0];
-    if (b0 == 0x20u) return 1u;
-    if (b0 < 0xC2u || b0 > 0xE3u) return 0u;
-    if (b0 == 0xC2u) return (len >= 2u && p[1] == 0xA0u) ? 2u : 0u;
-    if (len < 3u) return 0u;
-    const uint8_t b1 = p[1], b2 = p[2];
-    if (b0 == 0xE1u) return (b1 == 0x9Au && b2 == 0x80u) ? 3u : 0u;
-    if (b0 == 0xE2u) {
-        if (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xAFu)) return 3u;
-        if (b1 == 0x81u && b2 == 0x9Fu) return 3u;
-        return 0u;
-    }
-    if (b0 == 0xE3u) return (b1 == 0x80u && b2 == 0x80u) ? 3u : 0u;
-    return 0u;
-}
-
-__device__ __forceinline__ uint32_t MatchUtf8ZsRight(const uint8_t *p, uint32_t end_pos) {
-    const uint8_t bl = p[end_pos - 1u];
-    if (bl == 0x20u) return 1u;
-    if (bl < 0x80u) return 0u;
-    if (bl == 0xA0u && end_pos >= 2u && p[end_pos - 2u] == 0xC2u) return 2u;
-    if (end_pos < 3u) return 0u;
-    const uint8_t b0 = p[end_pos - 3u], b1 = p[end_pos - 2u];
-    if (b0 == 0xE1u && b1 == 0x9Au && bl == 0x80u) return 3u;
-    if (b0 == 0xE2u) {
-        if (b1 == 0x80u && ((bl >= 0x80u && bl <= 0x8Au) || bl == 0xAFu)) return 3u;
-        if (b1 == 0x81u && bl == 0x9Fu) return 3u;
-        return 0u;
-    }
-    if (b0 == 0xE3u && b1 == 0x80u && bl == 0x80u) return 3u;
-    return 0u;
-}
-
 __device__ __forceinline__ bool HasNonAsciiSwar(const uint8_t *p, uint32_t len) {
     uint32_t i = 0u;
     for (; i + 8u <= len; i += 8u) {
@@ -826,23 +790,9 @@ __device__ __forceinline__ void FlatTransformSlice(int32_t op_kind, const uint8_
     }
     if (op_kind == TENZZA_STR_OP_TRIM_WS || op_kind == TENZZA_STR_OP_LTRIM_WS ||
         op_kind == TENZZA_STR_OP_RTRIM_WS) {
-        uint32_t s = 0u, e = byte_len;
-        if (op_kind == TENZZA_STR_OP_TRIM_WS || op_kind == TENZZA_STR_OP_LTRIM_WS) {
-            while (s < e) {
-                const uint32_t adv = MatchUtf8ZsLeft(bytes + s, e - s);
-                if (adv == 0u) break;
-                s += adv;
-            }
-        }
-        if (op_kind == TENZZA_STR_OP_TRIM_WS || op_kind == TENZZA_STR_OP_RTRIM_WS) {
-            while (e > s) {
-                const uint32_t dec = MatchUtf8ZsRight(bytes + s, e - s);
-                if (dec == 0u) break;
-                e -= dec;
-            }
-        }
-        rel_off = s;
-        out_len = e - s;
+        tenzza::string::utf8_case::ComputeTrimWsSpan(
+            bytes, byte_len, op_kind != TENZZA_STR_OP_RTRIM_WS,
+            op_kind != TENZZA_STR_OP_LTRIM_WS, rel_off, out_len);
         return;
     }
     if (op_kind == TENZZA_STR_OP_TRIM_CHARS || op_kind == TENZZA_STR_OP_LTRIM_CHARS ||
@@ -1337,16 +1287,6 @@ __device__ __forceinline__ void UpdateCachedVNativeSeg(const NativeS1View &v, ui
     } else {
         seg_end = 0ULL;
     }
-}
-
-__device__ __forceinline__ uint32_t UnpackCodeFast(const uint8_t *packed, uint32_t r, uint8_t bw) {
-    if (bw == 8u) return static_cast<uint32_t>(packed[r]);
-    if (bw == 16u) {
-        uint16_t u = 0u;
-        __builtin_memcpy(&u, packed + (static_cast<uint64_t>(r) << 1u), 2u);
-        return static_cast<uint32_t>(u);
-    }
-    return UnpackBitpackedU32(packed, r, bw);
 }
 
 inline int32_t HandleEmptyOutput(int32_t op_kind, TenzzaColumnView *dst_out, int32_t device_id) {

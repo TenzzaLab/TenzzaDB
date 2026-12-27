@@ -323,7 +323,6 @@ struct FusedColBounds {
 };
 
 // Host codegen / cache helpers implemented in fused_agg_jit.cpp.
-bool IsFusedAggJitDisabledByEnv();
 uint64_t FusedAggMinRowsThreshold();
 
 using FusedColResolveFn = bool (*)(void *ctx, uint32_t orig_col_idx, uint8_t want_dtype,
@@ -332,10 +331,6 @@ using FusedColResolveFn = bool (*)(void *ctx, uint32_t orig_col_idx, uint8_t wan
 bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_cols,
                         bool is_filter_stage, FusedColResolveFn resolve_fn, void *resolve_ctx,
                         FusedAggLiteralPack &literals, FusedExprIR &expr_out);
-
-uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr,
-                                       const std::vector<FusedColDesc> &cols,
-                                       const std::vector<FusedColBounds> &bounds);
 
 bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
                             uint32_t max_smem_per_block = 49152u, uint32_t warp_size = 32u);

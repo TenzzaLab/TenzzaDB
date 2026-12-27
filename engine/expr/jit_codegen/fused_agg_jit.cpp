@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <condition_variable>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -1332,10 +1331,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
 // Permanent Process-Lifetime Immortal Synchronous Module Cache + Persistent Disk Cache
 // ---------------------------------------------------------------------------
 
-struct CacheKey {
-    uint64_t lo = 0ULL, hi = 0ULL; int device = -1; string arch;
-    bool operator==(const CacheKey &) const = default;
-};
+using CacheKey = tenzza::common::runtime_utils::JitCacheKey;
 struct CachedEntry { bool ready = false, ok = false; std::shared_ptr<CompiledJitModule> module; };
 
 class FusedAggModuleCache {
@@ -1357,10 +1353,7 @@ public:
         }
         std::shared_ptr<CompiledJitModule> compiled;
         try {
-            char sfx[33];
-            std::snprintf(sfx, sizeof(sfx), "%016llx%016llx",
-                          static_cast<unsigned long long>(ir.sig_hi),
-                          static_cast<unsigned long long>(ir.sig_lo));
+            const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(ir.sig_hi, ir.sig_lo);
             const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
             const string expected_entry = string(is_f0 ? "tenzza_e5_filt_" : "tenzza_e5_agg_") + sfx;
             const string disk_hash = string(is_f0 ? "e5filt_" : "e5agg_") + sfx;
@@ -1408,10 +1401,6 @@ FusedAggModuleCache &GlobalFusedAggCache() {
 // ---------------------------------------------------------------------------
 // Public Internal Host Entrypoints
 // ---------------------------------------------------------------------------
-
-bool IsFusedAggJitDisabledByEnv() {
-    return tenzza::runtime::IsSpecializationsDisabledEffective(nullptr);
-}
 
 uint64_t FusedAggMinRowsThreshold() {
     const char *v = std::getenv("TENZZA_E5_FUSED_AGG_MIN_ROWS");
@@ -1817,11 +1806,6 @@ uint64_t EstimateExprStaticDomainBoundWithLiterals(const FusedExprIR &expr,
     return out;
 }
 
-uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr, const std::vector<FusedColDesc> &cols,
-                                       const std::vector<FusedColBounds> &bounds) {
-    return EstimateExprStaticDomainBoundWithLiterals(expr, cols, bounds, nullptr);
-}
-
 bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
                             uint32_t max_smem_per_block, uint32_t warp_size) {
     if (ir.num_keys == 0u || ir.num_keys > kFusedMaxGroupedKeys || ir.num_aggs == 0u || ir.num_aggs > kFusedMaxGroupedAggs) return false;
@@ -1953,10 +1937,7 @@ void FinalizeFusedAggIRSignature(FusedAggStructuralIR &ir) {
 
 bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out, string &entry_out, string &error_out) {
     source_out.clear(); entry_out.clear(); error_out.clear();
-    char sfx[33];
-    std::snprintf(sfx, sizeof(sfx), "%016llx%016llx",
-                  static_cast<unsigned long long>(ir.sig_hi),
-                  static_cast<unsigned long long>(ir.sig_lo));
+    const string sfx = tenzza::common::runtime_utils::FormatSignatureHex(ir.sig_hi, ir.sig_lo);
     const bool is_f0 = (ir.mode == FusedAggMode::BitmaskFilterF0);
     const bool is_a0 = (ir.mode == FusedAggMode::UngroupedA0);
     const bool is_b  = !is_a0 && !is_f0;

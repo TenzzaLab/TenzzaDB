@@ -4,6 +4,7 @@
 #pragma once
 
 #include "tenzza_primitives_api.h"
+#include "common/hash_and_keys/hash_primitives.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -149,16 +150,8 @@ __device__ __forceinline__ uint64_t UpperBoundRowIdx(const uint32_t *offs, uint6
     return (lo > 0ULL) ? (lo - 1ULL) : 0ULL;
 }
 
-__device__ __forceinline__ uint64_t SplitMix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31u);
-}
-
-__device__ __forceinline__ uint64_t CombineHash64(uint64_t h, uint64_t v) {
-    return SplitMix64(h ^ (v + 0x9E3779B97F4A7C15ULL + (h << 6u) + (h >> 2u)));
-}
+using tenzza::common::hash::CombineHash64;
+using tenzza::common::hash::SplitMix64;
 
 __device__ __forceinline__ uint64_t HashBytes64Dev(const uint8_t *ptr, uint32_t len) {
     uint64_t h = SplitMix64(0x243F6A8885A308D3ULL ^ static_cast<uint64_t>(len));

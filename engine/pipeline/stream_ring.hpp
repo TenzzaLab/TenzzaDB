@@ -50,9 +50,6 @@ public:
     // Cooperatively waits for slot's previously recorded event (aborts <2ms on cancel).
     int32_t WaitSlot(uint32_t slot, uint64_t cancel_token_handle) noexcept;
 
-    // Inserts a GPU-side dependency: dst_slot waits for src_slot's recorded event.
-    int32_t WaitSlotOnStream(uint32_t dst_slot, uint32_t src_slot) noexcept;
-
     // Records completion event on slot and waits cooperatively.
     int32_t RecordAndWait(uint32_t slot, uint64_t cancel_token_handle) noexcept;
 
