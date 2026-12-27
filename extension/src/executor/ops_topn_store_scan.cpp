@@ -536,7 +536,7 @@ bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn,
 
     if (try_fd && has_sel && (!dbm.Empty() || (pcol.row_count == src.total_rows && pcol.dtype == TENZZA_DTYPE_BOOL))) {
         const bool hbm = !dbm.Empty(); DeviceBuffer fb = hbm ? std::move(dbm) : PackBoolColumnToBitmaskOnGpu(pcol, state.device_id); if (!hbm) state.RecordKernelLaunch(1ULL);
-        uint64_t ps = 0ULL; const bool hpop = !fb.Empty() && TryCountBitmaskSetBitsOnGpu(state, fb, src.total_rows, ps);
+        uint64_t ps = 0ULL; const bool hpop = !fb.Empty() && CountBitmaskSetBitsOnGpu(state, fb, src.total_rows, ps);
         if (hpop && (ps == 0ULL || off >= ps || lim == 0ULL)) return (ps > 0ULL && throw_o) ? false : ret_empty();
         std::vector<DeviceColumn> oic;
         if (!(hpop && !ord_vc && !any_eo && !fet && ps <= 4194304ULL && SaturatingMulU64(ps, 16ULL) < src.total_rows) && MaterializeSelectedStoreColsOnGpu(state, src, ospecs, nullptr, src.total_rows, rrefs, oic)) {

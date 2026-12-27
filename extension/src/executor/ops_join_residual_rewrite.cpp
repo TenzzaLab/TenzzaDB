@@ -224,7 +224,7 @@ bool ExecuteSemiAntiMarkExtremalRewrite(ExecRuntimeState &state, const ExecNode 
         add_nn(ain.columns[nk]); for (size_t k = 0u; k < nk; ++k) if (!ekeys[k].ndf) add_nn(ain.columns[k]);
         if (hpm) {
             uint64_t surv = 0ULL;
-            if (TryCountBitmaskSetBitsOnGpu(state, pm, ain.row_count, surv)) {
+            if (CountBitmaskSetBitsOnGpu(state, pm, ain.row_count, surv)) {
                 if (!surv) emp_pre = true; else if (surv < ain.row_count) { ain.has_filter_bitmask = ain.has_filter_surviving_count = true; ain.filter_bitmask = std::move(pm); ain.filter_surviving_count = surv; }
             } else { ain.has_filter_bitmask = true; ain.filter_bitmask = std::move(pm); }
         }
@@ -496,7 +496,7 @@ bool EvalDisjunctiveSemiAntiOnGpu(ExecRuntimeState &state, const ExecNode &node,
     DeviceBuffer bmask = is_semi ? std::move(umask) : BuildValidityBitmaskOpOnGpu(state, TENZZA_EW_VALIDITY_NOT, umask, nullptr, prows, "JoinAlgebraicRewrite:VALIDITY_NOT");
     DeviceBuffer fmask = psrc.has_filter_bitmask ? IntersectBitmasksOnGpu(bmask, psrc.filter_bitmask, prows, state.device_id) : std::move(bmask);
     uint64_t surv = 0ULL;
-    if (!TryCountBitmaskSetBitsOnGpu(state, fmask, prows, surv)) {
+    if (!CountBitmaskSetBitsOnGpu(state, fmask, prows, surv)) {
         DeviceBuffer tmp(prows * sizeof(uint32_t), state.device_id);
         CheckPrimStatus(GetPrimitivesApi().select_nonzero(nullptr, fmask.As<uint64_t>(), prows, tmp.As<uint32_t>(), &surv, state.device_id), "JoinAlgebraicRewrite:semi_anti_count");
         state.RecordKernelLaunch(1ULL);

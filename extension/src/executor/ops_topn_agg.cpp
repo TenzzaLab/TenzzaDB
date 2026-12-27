@@ -322,7 +322,7 @@ bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &top
     if (!having_filter.expressions.empty()) {
         DeviceColumn pred = EvalFilterPredBoolOnGpu(state, stage, having_filter.expressions);
         d_having_bits = PackBoolColumnToBitmaskOnGpu(pred, state.device_id); state.RecordKernelLaunch(1ULL); has_having_mask = true;
-        have_surv_cnt = TryCountBitmaskSetBitsOnGpu(state, d_having_bits, stage.row_count, surv_groups);
+        have_surv_cnt = CountBitmaskSetBitsOnGpu(state, d_having_bits, stage.row_count, surv_groups);
         if (have_surv_cnt && surv_groups == 0ULL) return return_empty();
     }
     for (size_t i = 0u; i < having_filter.projection_map.size(); ++i) if (having_filter.projection_map[i] >= stage.columns.size()) return false;
@@ -510,7 +510,7 @@ bool ExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node
         !topn_node.has_limit || topn_node.limit_val < 0LL || topn_node.orders.empty() || topn_node.children.size() != 1u ||
         !topn_node.children[0] || state.forced_variant == "sort.v2_multi_key_gpu" || state.forced_variant == "sort.v2_topn_gpu") return false;
     int32_t forced_agg = TENZZA_AGG_VARIANT_AUTO;
-    if (TryParseForcedAggVariant(state.forced_variant, forced_agg) && forced_agg != TENZZA_AGG_VARIANT_A7_BLOOM_TOPK) return false;
+    if (ParseForcedAggVariant(state.forced_variant, forced_agg) && forced_agg != TENZZA_AGG_VARIANT_A7_BLOOM_TOPK) return false;
 
     std::vector<const ExecNode *> upper_projs, lower_projs; const ExecNode *having_filter = nullptr, *cur_node = topn_node.children[0].get();
     auto peel_projs = [&](std::vector<const ExecNode *> &dst) -> bool {

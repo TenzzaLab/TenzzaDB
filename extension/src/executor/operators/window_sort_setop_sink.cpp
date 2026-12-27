@@ -133,7 +133,7 @@ bool PeelStoreScanProjFilterStack(ExecRuntimeState &state, const ExecNode *rc, b
     }
     if (!cur || cur->kind != ExecNodeKind::SEQ_SCAN || cached(*cur)) return false;
     out.scan_node = cur;
-    if (!TryResolveStoreScanSource(state, *out.scan_node, out.src) || !ResolveScanOutputSpecs(out.src, *out.scan_node, out.scan_out_specs)) return false;
+    if (!ResolveStoreScanSource(state, *out.scan_node, out.src) || !ResolveScanOutputSpecs(out.src, *out.scan_node, out.scan_out_specs)) return false;
     const vector<ColumnBinding> *binds = out.mid_filter ? &out.mid_filter->output_bindings : &out.scan_node->output_bindings;
     if (out.mid_filter && !out.mid_filter->projection_map.empty()) {
         for (size_t i = 0u; i < out.mid_filter->projection_map.size(); ++i) {
@@ -178,7 +178,7 @@ bool EvalStoreScanFilterToLazyMaskOrIds(ExecRuntimeState &state, const StoreScan
     if (!st.src.total_rows) { out.empty_result = true; return true; }
     DeviceColumn pcol; DeviceBuffer dbm;
     const bool hf = (st.scan_node->table_filters && !st.scan_node->table_filters->filters.empty()) || !st.scan_node->expressions.empty() || (st.mid_filter && !st.mid_filter->expressions.empty());
-    if (!TryEvalStoreScanFiltersToSelection(state, st.src, *st.scan_node, st.mid_filter, st.scan_out_specs, out.resident_refs, out.has_sel, out.d_surv_ids, out.surviving, &pcol, hf, true, false, &dbm)) return false;
+    if (!EvalStoreScanFiltersToSelection(state, st.src, *st.scan_node, st.mid_filter, st.scan_out_specs, out.resident_refs, out.has_sel, out.d_surv_ids, out.surviving, &pcol, hf, true, false, &dbm, nullptr)) return false;
     out.eff_rows = out.surviving;
     if (out.has_sel) {
         if (!dbm.Empty()) { out.d_filter_bits = std::move(dbm); out.use_lazy_filter_mask = true; }
@@ -187,7 +187,7 @@ bool EvalStoreScanFilterToLazyMaskOrIds(ExecRuntimeState &state, const StoreScan
         }
         if (out.use_lazy_filter_mask) {
             uint64_t pop = 0ULL;
-            if (TryCountBitmaskSetBitsOnGpu(state, out.d_filter_bits, st.src.total_rows, pop)) { out.eff_rows = pop; if (!pop) out.empty_result = true; }
+            if (CountBitmaskSetBitsOnGpu(state, out.d_filter_bits, st.src.total_rows, pop)) { out.eff_rows = pop; if (!pop) out.empty_result = true; }
             else out.eff_rows = st.src.total_rows;
         } else if (!out.surviving) out.empty_result = true;
     }
@@ -215,7 +215,7 @@ bool MaterializeStoreWorkBase(ExecRuntimeState &state, const StoreScanProjFilter
 bool LateMaterializeStoreRowsAndReplayProjs(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs,
                                             const int32_t *rp, const DeviceBuffer *rb, uint64_t ocnt, const vector<LogicalType> &ot,
                                             const vector<ColumnBinding> &ob, const char *tag, DeviceTable &out_table) {
-    if (st.mid_projs.empty() && TryMaterializeTinyTzdbRowsToHostTable(state, st.src, st.base_specs, ot, ob, rp, ocnt, tag, out_table)) return true;
+    if (st.mid_projs.empty() && MaterializeTinyTzdbRowsToHostTable(state, st.src, st.base_specs, ot, ob, rp, ocnt, tag, out_table)) return true;
     std::vector<DeviceColumn> bc; if (!MaterializeSelectedStoreColsOnGpu(state, st.src, st.base_specs, rp, ocnt, fs.resident_refs, bc, rb)) return false;
     DeviceTable sg; sg.row_count = ocnt; sg.device_id = state.device_id; sg.bindings = st.base_bindings; sg.columns = std::move(bc);
     for (size_t p = st.mid_projs.size(); p > 0u; --p) sg = ExecuteWssProjWithInput(state, *st.mid_projs[p - 1u], std::move(sg));
@@ -266,7 +266,7 @@ static uint64_t ObserveEffectiveRowsWss(ExecRuntimeState &state, const DeviceTab
     if (!in.has_filter_bitmask) return in.row_count;
     if (in.has_filter_surviving_count && in.filter_surviving_count <= in.row_count) return in.filter_surviving_count;
     uint64_t cnt = 0ULL;
-    if (in.row_count >= 65536ULL && !in.filter_bitmask.Empty() && TryCountBitmaskSetBitsOnGpu(state, in.filter_bitmask, in.row_count, cnt)) return std::min<uint64_t>(cnt, in.row_count);
+    if (in.row_count >= 65536ULL && !in.filter_bitmask.Empty() && CountBitmaskSetBitsOnGpu(state, in.filter_bitmask, in.row_count, cnt)) return std::min<uint64_t>(cnt, in.row_count);
     return in.row_count;
 }
 static AqeBreakerObservation MakeMeasuredBreakerObsWss(const ExecNode &node, const PhysicalNodePlan &plan, uint64_t rows, uint64_t bytes, uint64_t hr) {
@@ -357,7 +357,7 @@ bool ShouldUseTopKModeAqe(ExecRuntimeState &state, const ExecNode &node, const P
 
 int32_t SelectDistinctVariantMeasured(ExecRuntimeState &state, const PhysicalNodePlan &plan, const DeviceTable &ktbl, uint64_t eff, bool force_part) {
     int32_t fh = TENZZA_AGG_VARIANT_AUTO;
-    if (!state.forced_variant.empty()) return TryParseForcedAggVariant(state.forced_variant, fh) ? fh : TENZZA_AGG_VARIANT_AUTO;
+    if (!state.forced_variant.empty()) return ParseForcedAggVariant(state.forced_variant, fh) ? fh : TENZZA_AGG_VARIANT_AUTO;
     const bool t1 = IsWssTier1Base(state, &plan); bool any_vc = false; uint64_t bpr = 24ULL;
     for (size_t c = 0u; c < ktbl.columns.size(); ++c) {
         const DeviceColumn &col = ktbl.columns[c];
@@ -677,7 +677,7 @@ bool ExecuteLocalDictTopNOverDistinct(ExecRuntimeState &state, const ExecNode &t
 
 bool ExecutePlainDistinctAsFusedAgg(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan &plan, DeviceTable &out_table) {
     int32_t fa = TENZZA_AGG_VARIANT_AUTO;
-    if (node.children.size() != 1u || !node.children[0] || (!state.forced_variant.empty() && !TryParseForcedAggVariant(state.forced_variant, fa))) return false;
+    if (node.children.size() != 1u || !node.children[0] || (!state.forced_variant.empty() && !ParseForcedAggVariant(state.forced_variant, fa))) return false;
     const ExecNode &ch = *node.children[0]; const size_t nout = node.output_bindings.size();
     if (!nout || nout > TENZZA_AGG_MAX_KEYS || node.output_types.size() != nout || ch.output_bindings.size() != nout || ch.output_types.size() != nout) return false;
     for (size_t c = 0u; c < nout; ++c) { if (!IsDistinctAggEligibleType(node.output_types[c]) || node.output_types[c] != ch.output_types[c]) return false; CheckNonBinaryCollationInTypeOrThrow(node.output_types[c]); }
@@ -699,7 +699,7 @@ bool ExecutePlainDistinctAsFusedAgg(ExecRuntimeState &state, const ExecNode &nod
     agg.opt_fusion_boundary = node.opt_fusion_boundary; agg.opt_dict_output_mask = node.opt_dict_output_mask;
     for (size_t c = 0u; c < nout; ++c) agg.groups.push_back(make_uniq<BoundColumnRefExpression>(ch.output_types[c], ch.output_bindings[c]));
     ScopedWssActivePlanGuard rp(state, nullptr); DeviceTable out;
-    if (t1 || !TryExecuteFusedExprAggregate(state, agg, nullptr, nullptr, out)) out = ExecuteAggregateNodeImpl(state, agg, nullptr);
+    if (t1 || !ExecuteFusedExprAggregate(state, agg, nullptr, nullptr, out)) out = ExecuteAggregateNodeImpl(state, agg, nullptr);
     out.bindings = node.output_bindings; out_table = std::move(out); return true;
 }
 
@@ -708,7 +708,7 @@ bool ExecuteDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &nod
                                     bool force_part, DeviceTable &out_table) {
     int32_t fa = TENZZA_AGG_VARIANT_AUTO; StoreScanProjFilterStack stack;
     if (node.expressions.empty() || node.expressions.size() > TENZZA_AGG_MAX_KEYS ||
-        node.children.size() != 1u || !node.children[0] || (!state.forced_variant.empty() && !TryParseForcedAggVariant(state.forced_variant, fa)) ||
+        node.children.size() != 1u || !node.children[0] || (!state.forced_variant.empty() && !ParseForcedAggVariant(state.forced_variant, fa)) ||
         !PeelStoreScanProjFilterStack(state, node.children[0].get(), true, stack)) return false;
     std::vector<const Expression *> te; for (size_t k = 0u; k < node.expressions.size(); ++k) te.push_back(node.expressions[k].get());
     if (!ValidateMidProjsStrict(stack, te)) return false;
@@ -799,12 +799,12 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
             break;
         case ExecNodeKind::AGGREGATE:
             if (!t1 && state.forced_variant.empty() && ExecuteLocalDictTopNOverDistinct(state, node, plan, out_table)) return true;
-            if (can_t2) { try { if (TryExecuteTopNOverAggregate(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
-            if (TryExecutePartitionedChunkedTopNOverAgg(state, node, out_table) || ExecutePartitionedTopNOverDistinctAgg(state, node, out_table)) return true;
+            if (can_t2) { try { if (ExecuteTopNOverAggregate(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
+            if (ExecutePartitionedChunkedTopNOverAgg(state, node, out_table) || ExecutePartitionedTopNOverDistinctAgg(state, node, out_table)) return true;
             break;
         case ExecNodeKind::SEQ_SCAN:
 #ifdef TENZZA_PACKED_VARCHAR_130
-            if (can_t2) { try { if (TryExecuteTopNOverStoreScan(state, node, out_table)) return true; } catch (const FlatVarcharOverflowException &) {} }
+            if (can_t2) { try { if (ExecuteTopNOverStoreScan(state, node, out_table, nullptr)) return true; } catch (const FlatVarcharOverflowException &) {} }
 #endif
             break;
         case ExecNodeKind::COMPARISON_JOIN: case ExecNodeKind::DELIM_JOIN: case ExecNodeKind::ASOF_JOIN:
@@ -815,7 +815,7 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
     }
     if (allow_fused_expr && !t1 && state.forced_variant != "sort.tiny_alu_topn") {
         ScopedWssActivePlanGuard rp(state, nullptr);
-        try { if (TryExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
+        try { if (ExecuteFusedExprSortTopN(state, node, out_table, &fb_child, &has_fb)) return true; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
     }
     if (node.kind == ExecNodeKind::TOP_N && !has_fb && !node.children.empty() && node.children[0]) {
         std::vector<const ExecNode *> peeled; const ExecNode *bc = node.children[0].get();
@@ -828,7 +828,7 @@ bool ExecuteTopNChildRoute(ExecRuntimeState &state, const ExecNode &node, const 
             try {
                 DeviceTable st = ShareTable(btbl); for (size_t p = peeled.size(); p > 0u; --p) st = ExecuteWssProjWithInput(state, *peeled[p - 1u], std::move(st));
                 out_table = GpuSortTopNSink::ExecuteSortOrTopNOnTable(state, node, std::move(st), &plan); return true;
-            } catch (const FlatVarcharOverflowException &) { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteChunkedVarcharTopNOnBase(state, node, peeled, btbl, out_table)) return true; throw; }
+            } catch (const FlatVarcharOverflowException &) { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteChunkedVarcharTopNOnBase(state, node, peeled, btbl, out_table)) return true; throw; }
         }
     }
     return false;
@@ -864,7 +864,7 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     const bool use_topn = ShouldUseTopKModeAqe(state_, node_, phys_plan_, eff, alim, aoff);
     const bool ptiny = !t1 && (active_dispatch_ == SortTopNDispatchKind::FusedExprSortTopN || phys_plan_.sort_strategy == SortStrategy::TinyAluFusedTopN || phys_plan_.aot_template == AotTemplateId::SortTinyAluTopN);
     if (!t1 && (ptiny || use_topn || state_.forced_variant == "sort.tiny_alu_topn")) { DeviceTable ts; if (ExecuteTinyAluTopNOnTable(state_, node_, phys_plan_, in, ts)) return ts; }
-    if (!t1 && state_.forced_variant != "sort.v2_multi_key_gpu") { DeviceTable es; if (TryExecuteFusedExprSortOnTable(state_, node_, in, es)) return es; }
+    if (!t1 && state_.forced_variant != "sort.v2_multi_key_gpu") { DeviceTable es; if (ExecuteFusedExprSortOnTable(state_, node_, in, es)) return es; }
     auto rec_emp = [&]() {
         if (!state_.forced_variant.empty()) {
             if (state_.forced_variant == "sort.v2_topn_gpu" && is_topn) state_.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
@@ -989,7 +989,7 @@ DeviceTable GpuSortTopNSink::Execute(const PipelineNodeExecCallback *ccb) {
             if (ExecuteTopNChildRoute(state_, node_, phys_plan_, ccb, !t1 && state_.forced_variant.empty(), out, fb_child, has_fb)) return out;
         } else if (!t1 && state_.forced_variant.empty()) {
             ScopedWssActivePlanGuard rp(state_, nullptr);
-            try { if (TryExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
+            try { if (ExecuteFusedExprSortTopN(state_, node_, out, &fb_child, &has_fb)) return out; } catch (const FlatVarcharOverflowException &) { has_fb = false; }
         }
         break;
     case SortTopNDispatchKind::FusedExprSortTopN:
@@ -1027,12 +1027,12 @@ DeviceTable GpuLimitOp::ExecuteLimit(ExecRuntimeState &state, const ExecNode &no
 #ifdef TENZZA_PACKED_VARCHAR_130
             { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteTopNOrLimitOverOrderedDistinctOn(state, node, fo)) return fo; }
 #endif
-            { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
+            { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
         case ExecNodeKind::AGGREGATE:
             try { if (ExecuteLimitOverAggregate(state, node, plan, fo)) return fo; } catch (const FlatVarcharOverflowException &) {}
-            { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecutePartitionedChunkedTopNOverAgg(state, node, fo) || ExecutePartitionedTopNOverDistinctAgg(state, node, fo) || TryExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
+            { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecutePartitionedChunkedTopNOverAgg(state, node, fo) || ExecutePartitionedTopNOverDistinctAgg(state, node, fo) || ExecuteEarlyStopDistinctLimit(state, node, fo)) return fo; } break;
         case ExecNodeKind::SEQ_SCAN:
-            if (!t1) { ScopedWssActivePlanGuard rp(state, nullptr); if (TryExecuteEarlyStopScanLimit(state, node, fo)) return fo; } break;
+            if (!t1) { ScopedWssActivePlanGuard rp(state, nullptr); if (ExecuteEarlyStopScanLimit(state, node, fo)) return fo; } break;
         default: break;
         }
     }
@@ -1137,7 +1137,7 @@ DeviceTable GpuDistinctSink::Execute(const PipelineNodeExecCallback *ccb) {
     case DistinctDispatchKind::DistinctLimitStream:
         if (node_.kind == ExecNodeKind::LIMIT) {
             ScopedWssActivePlanGuard rp(state_, nullptr);
-            if (TryExecuteEarlyStopDistinctLimit(state_, node_, po)) return po;
+            if (ExecuteEarlyStopDistinctLimit(state_, node_, po)) return po;
             throw InternalException("[OWNER:PLANNER_LOWER] DistinctLimitStream static preconditions failed on LIMIT node");
         }
         if (node_.orders.empty() && ExecutePlainDistinctAsFusedAgg(state_, node_, phys_plan_, po)) return po;

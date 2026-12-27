@@ -192,7 +192,7 @@ inline bool EvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state, const De
         bitmask_out = std::move(bits);
         if (popcount_out_or_null != nullptr) {
             if (precomputed) { *popcount_out_or_null = pre_val; if (has_popcount_out_or_null != nullptr) *has_popcount_out_or_null = true; }
-            else { const bool ok = ops_detail::TryCountBitmaskSetBitsOnGpu(state, bitmask_out, n, *popcount_out_or_null); if (has_popcount_out_or_null != nullptr) *has_popcount_out_or_null = ok; }
+            else { const bool ok = ops_detail::CountBitmaskSetBitsOnGpu(state, bitmask_out, n, *popcount_out_or_null); if (has_popcount_out_or_null != nullptr) *has_popcount_out_or_null = ok; }
         }
     };
     if (!is_tier1 && state.forced_variant.empty() && HasExprEvalBitmaskSip()) {

@@ -116,7 +116,7 @@ bool ExecuteLazyFilterForTopN(ExecRuntimeState &state, const ExecNode &flt_node,
         for (size_t i = 0u; i < flt_node.projection_map.size(); ++i) out_table.columns.push_back(std::move(scan_tbl.columns[flt_node.projection_map[i]]));
     }
     uint64_t surv_cnt = 0ULL;
-    const bool counted = (out_table.row_count >= 65536ULL) && ops_detail::TryCountBitmaskSetBitsOnGpu(state, fbits, out_table.row_count, surv_cnt);
+    const bool counted = (out_table.row_count >= 65536ULL) && ops_detail::CountBitmaskSetBitsOnGpu(state, fbits, out_table.row_count, surv_cnt);
     out_table.has_filter_bitmask = true; out_table.filter_bitmask = std::move(fbits);
     out_table.has_filter_surviving_count = counted; out_table.filter_surviving_count = counted ? surv_cnt : 0ULL;
     out_table.filter_surviving_row_ids.Reset();
@@ -191,7 +191,7 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node, con
     const uint64_t *d_filter = base_table.has_filter_bitmask ? base_table.filter_bitmask.As<uint64_t>() : nullptr;
     if (base_table.has_filter_bitmask && base_table.row_count > 0ULL) {
         bool has_surv_cnt = base_table.has_filter_surviving_count; uint64_t surv_cnt = base_table.filter_surviving_count;
-        if (!has_surv_cnt && base_table.row_count >= 65536ULL) has_surv_cnt = ops_detail::TryCountBitmaskSetBitsOnGpu(state, base_table.filter_bitmask, base_table.row_count, surv_cnt);
+        if (!has_surv_cnt && base_table.row_count >= 65536ULL) has_surv_cnt = ops_detail::CountBitmaskSetBitsOnGpu(state, base_table.filter_bitmask, base_table.row_count, surv_cnt);
         if (has_surv_cnt && surv_cnt == 0ULL) { record_sort_variant(); out_table = ops_detail::MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
         if (has_surv_cnt && SaturatingMulU64(surv_cnt, 8ULL) < base_table.row_count) {
             uint64_t actual_surv = 0ULL;

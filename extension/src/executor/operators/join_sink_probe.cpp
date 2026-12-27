@@ -544,7 +544,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
         const Expression &pred = *node_.join_predicate; CheckNonBinaryCollationOrThrow(pred); std::unordered_set<uint64_t> used;
         if (CollectJoinColRefBindings(pred, used) && ProjectJoinInputs(build_src, used, pred_build) &&
             ProjectJoinInputs(probe_src, used, pred_probe)) {
-            has_inline_residual = TryLowerJoinResidualProgram(pred, pred_build, pred_probe, residual_prog);
+            has_inline_residual = LowerJoinResidualProgram(pred, pred_build, pred_probe, residual_prog);
             if (!has_inline_residual && (!has_forced_join || !IsCoreJoinVariant(forced_join_hint))) {
                 needs_wide_registers = LowerWideJoinComparison(pred, pred_build, pred_probe, residual_prog);
                 has_inline_residual = needs_wide_registers;
@@ -676,7 +676,7 @@ DeviceTable JoinSinkProbeOperator::ExecuteOnTables(const DeviceTable &lhs_table,
     bool lowered_shared_dict_u32 = false;
     for (size_t k = 0u; k < extra_probe_keys.size() && k < extra_build_keys.size(); ++k) {
         DeviceColumn u32_b, u32_p;
-        if (TryBindSharedDictJoinKeyAsU32(state_, extra_build_keys[k], extra_probe_keys[k], key_specs[k].cmp_op, u32_b, u32_p)) {
+        if (BindSharedDictJoinKeyAsU32(state_, extra_build_keys[k], extra_probe_keys[k], key_specs[k].cmp_op, u32_b, u32_p)) {
             extra_build_keys[k] = std::move(u32_b); extra_probe_keys[k] = std::move(u32_p); lowered_shared_dict_u32 = true;
         }
     }

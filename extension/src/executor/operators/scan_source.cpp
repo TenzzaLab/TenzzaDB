@@ -1006,7 +1006,7 @@ DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode 
     DeviceBuffer d_ids, cbits; bool hids = false, hcb = false; uint64_t surv = 0ULL; DeviceColumn pred;
     auto resolve_b = [&](const char *tag) {
         hcb = true;
-        if (!try_pop || !TryCountBitmaskSetBitsOnGpu(state, cbits, in.row_count, surv)) { surv = SelectNonzeroU32OnGpu(state, nullptr, cbits.As<uint64_t>(), in.row_count, in.row_count, d_ids, tag); hids = true; }
+        if (!try_pop || !CountBitmaskSetBitsOnGpu(state, cbits, in.row_count, surv)) { surv = SelectNonzeroU32OnGpu(state, nullptr, cbits.As<uint64_t>(), in.row_count, in.row_count, d_ids, tag); hids = true; }
     };
     if (co.kind == PC_ROW_IDS) {
         surv = co.surviving; d_ids = std::move(co.d_ids); hids = true;
@@ -1153,7 +1153,7 @@ DeviceTable ExecuteUnifiedProjectionNodeWithInput(ExecRuntimeState &state, const
         if (!nc && (hcv || hcf) && in.row_count >= 262144ULL) {
             uint64_t surv = 0ULL; bool hs = (in.has_filter_surviving_count && in.filter_surviving_count <= in.row_count);
             if (hs) surv = in.filter_surviving_count;
-            else if (TryCountBitmaskSetBitsOnGpu(state, in.filter_bitmask, in.row_count, surv)) { in.has_filter_surviving_count = true; in.filter_surviving_count = surv; hs = true; }
+            else if (CountBitmaskSetBitsOnGpu(state, in.filter_bitmask, in.row_count, surv)) { in.has_filter_surviving_count = true; in.filter_surviving_count = surv; hs = true; }
             if (hs && surv < in.row_count) {
                 if (hcv) nc = (SaturatingMulU64(surv, 100ULL) < SaturatingMulU64(in.row_count, 50ULL) && surv <= 33554432ULL);
                 else if (SaturatingMulU64(surv, 100ULL) < SaturatingMulU64(in.row_count, 35ULL)) { bool av = false; for (size_t c = 0u; c < in.columns.size(); ++c) if (in.columns[c].dtype == TENZZA_DTYPE_VARCHAR) { av = true; break; } nc = (!av || surv <= kLazyVarcharBitmaskMinRows); }
@@ -1326,7 +1326,7 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
     auto fin_bits = [&](DeviceBuffer &&bits, bool hs, uint64_t ks, bool tpop, const char *tag) -> bool {
         if (skip_snz && bm_out) { hsel = true; surv = hs ? ks : src.total_rows; d_surv.Reset(); *bm_out = std::move(bits); return true; }
         if (skip_snz && pout && !bm_out && hs) { hsel = true; surv = ks; d_surv.Reset(); *pout = DeviceColumn(); return true; }
-        uint64_t pop = ks; const bool hp = hs || (tpop && TryCountBitmaskSetBitsOnGpu(state, bits, src.total_rows, pop));
+        uint64_t pop = ks; const bool hp = hs || (tpop && CountBitmaskSetBitsOnGpu(state, bits, src.total_rows, pop));
         if (hp) {
             if (!pop) return emit_ids(DeviceBuffer(), 0ULL);
             if (pop == src.total_rows) { hsel = false; surv = src.total_rows; d_surv.Reset(); return true; }
@@ -1423,7 +1423,7 @@ bool EvalStoreScanFiltersToSelectionCore(ExecRuntimeState &state, const StoreSca
         if (bm_out) { DeviceBuffer pk = PackBoolColumnToBitmaskOnGpu(pred, state.device_id); state.RecordKernelLaunch(1ULL); return fin_bits(std::move(pk), false, 0ULL, true, "StoreScanLateMat:select_packed"); }
         if (pout) {
             uint64_t pop = 0ULL;
-            if (TryCountBoolTrueOnGpu(state, pred, pop)) {
+            if (CountBoolTrueOnGpu(state, pred, pop)) {
                 if (!pop) return emit_ids(DeviceBuffer(), 0ULL);
                 if (pop == src.total_rows || pop > src.total_rows / 16ULL || (alvm && pop > kLazyVarcharBitmaskMinRows)) { hsel = (pop < src.total_rows); surv = pop; d_surv.Reset(); *pout = std::move(pred); return true; }
             }

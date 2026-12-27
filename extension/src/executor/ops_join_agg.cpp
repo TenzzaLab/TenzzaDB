@@ -419,7 +419,7 @@ bool ExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node,
     bool domain_cap_known = (nk > 0u), all_keys_from_builds = (nk > 0u), all_keys_from_probe = (nk > 0u); LoweredExprProgram post_filter_lowered;
     TenzzaExprProgramDesc post_filter_prog_desc{};
     if (post_filter_expr) {
-        bool lowered_res = (S == 1u) && TryLowerJoinResidualProgram(*post_filter_expr, build_tables[0], probe_table, post_filter_prog_desc);
+        bool lowered_res = (S == 1u) && LowerJoinResidualProgram(*post_filter_expr, build_tables[0], probe_table, post_filter_prog_desc);
         if (!lowered_res) {
             if (!ast_analysis::LowerExprToCombinedMultiTableProg(*post_filter_expr, combined_bind_map, total_combined_cols,
                                                                  ExprLoweringSite::WHERE_FILTER, post_filter_lowered) ||

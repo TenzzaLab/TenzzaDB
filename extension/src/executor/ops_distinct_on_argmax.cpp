@@ -125,7 +125,7 @@ bool SelectOrderedDistinctWinRowIds(ExecRuntimeState &state, DeviceTable &wtbl, 
     const DeviceColumn &ocol = wtbl.columns[oidx]; DeviceBuffer vnull; bool need_nf = false;
     if (nf && (!ocol.IsFlat() || ocol.has_nulls)) {
         vnull = BuildIsNullBitmaskOnGpu(state, ocol); uint64_t nc = 0ULL;
-        if (!TryCountBitmaskSetBitsOnGpu(state, vnull, wtbl.row_count, nc) || nc > 0ULL) need_nf = true; else vnull.Reset();
+        if (!CountBitmaskSetBitsOnGpu(state, vnull, wtbl.row_count, nc) || nc > 0ULL) need_nf = true; else vnull.Reset();
     }
     const uint32_t ri = static_cast<uint32_t>(wtbl.columns.size()); wtbl.columns.push_back(gpu_micro::MakeArangeI32(state, wtbl.row_count));
     const bool need_rep = !need_nf && !nf; const size_t na = need_nf ? 2u : 1u, ai = need_nf ? 1u : 0u;
@@ -177,8 +177,8 @@ bool PackTwoOrderColsToU64OnGpu(ExecRuntimeState &state, const DeviceColumn &v0,
     if (!info(v0.dtype, w0, s0, b0) || !info(v1.dtype, w1, s1, b1) || w0 + w1 > 64u) return false;
     bool nn0 = (!v0.IsFlat() || v0.has_nulls), nn1 = (!v1.IsFlat() || v1.has_nulls); uint64_t nc = 0ULL;
     if (w0 + (nn0 ? 1u : 0u) + w1 + (nn1 ? 1u : 0u) > 64u) {
-        if (nn0 && TryCountBitmaskSetBitsOnGpu(state, BuildIsNullBitmaskOnGpu(state, v0), v0.row_count, nc) && nc == 0ULL) nn0 = false;
-        if (nn1 && (w0 + (nn0 ? 1u : 0u) + w1 + 1u > 64u) && TryCountBitmaskSetBitsOnGpu(state, BuildIsNullBitmaskOnGpu(state, v1), v1.row_count, nc) && nc == 0ULL) nn1 = false;
+        if (nn0 && CountBitmaskSetBitsOnGpu(state, BuildIsNullBitmaskOnGpu(state, v0), v0.row_count, nc) && nc == 0ULL) nn0 = false;
+        if (nn1 && (w0 + (nn0 ? 1u : 0u) + w1 + 1u > 64u) && CountBitmaskSetBitsOnGpu(state, BuildIsNullBitmaskOnGpu(state, v1), v1.row_count, nc) && nc == 0ULL) nn1 = false;
         if (w0 + (nn0 ? 1u : 0u) + w1 + (nn1 ? 1u : 0u) > 64u) return false;
     }
     gpu_micro::GpuProg p;
@@ -219,7 +219,7 @@ bool SelectTwoKeyTieBreakWinRowIds(ExecRuntimeState &state, DeviceTable &wtbl, s
     if (tnf0) {
         DeviceBuffer dnn = PackBoolColumnToBitmaskOnGpu(gpu_micro::EvalCmpOp(state, p1oa[1], p1oa[2], TENZZA_EOP_EQUAL), state.device_id); state.RecordKernelLaunch(1ULL);
         uint64_t nng = 0ULL;
-        if (!TryCountBitmaskSetBitsOnGpu(state, dnn, gcnt, nng) || nng < gcnt) {
+        if (!CountBitmaskSetBitsOnGpu(state, dnn, gcnt, nng) || nng < gcnt) {
             EnsureFlatOnGpu(v0w, state.device_id);
             v0w.valid_bits = (v0w.has_nulls && !v0w.valid_bits.Empty()) ? IntersectBitmasksOnGpu(v0w.valid_bits, dnn, gcnt, state.device_id) : std::move(dnn);
             v0w.has_nulls = true;
@@ -517,7 +517,7 @@ bool ExecuteOrderedDistinctOnAsArgMinMax(ExecRuntimeState &state, const ExecNode
     DeviceTable wtbl; bool emp = false;
     if (!EvalOrdDistWorkWithRetry(state, input, kp, op, input.has_filter_bitmask, [&](bool &eo) { EnsureCompactedOnGpu(input, state.device_id); eo = !input.row_count; return true; }, wtbl, emp)) return false;
     uint64_t eff = EffRowsFast(input), pop = 0ULL;
-    if (!emp && input.has_filter_bitmask && !input.has_filter_surviving_count && input.row_count >= 65536ULL && !input.filter_bitmask.Empty() && TryCountBitmaskSetBitsOnGpu(state, input.filter_bitmask, input.row_count, pop)) eff = std::min<uint64_t>(pop, input.row_count);
+    if (!emp && input.has_filter_bitmask && !input.has_filter_surviving_count && input.row_count >= 65536ULL && !input.filter_bitmask.Empty() && CountBitmaskSetBitsOnGpu(state, input.filter_bitmask, input.row_count, pop)) eff = std::min<uint64_t>(pop, input.row_count);
     if (emp || !eff) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     const uint64_t ndv = EstimateKeyExprsNdv(state, node.children[0].get(), kp, eff, 0ULL);
     DeviceBuffer d_win; uint64_t og = 0ULL;

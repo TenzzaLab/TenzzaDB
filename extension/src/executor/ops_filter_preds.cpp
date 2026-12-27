@@ -307,7 +307,7 @@ bool EvalVNativeEmptyPredCore(ExecRuntimeState &state, const DeviceTable &input,
     if (!MatchStoreVarcharZeroLenOrNullPred(expr, input, b2s, true, svz)) return false;
     CheckNonBinaryCollationOrThrow(expr);
     CheckNonBinaryCollationInTypeOrThrow(input.columns[svz.slot].logical_type);
-    if (!TryEvalVNativeEmptyPredToBitmaskOnGpu(input.columns[svz.slot], svz.kind == SVZ_NONEMPTY,
+    if (!EvalVNativeEmptyPredToBitmaskOnGpu(input.columns[svz.slot], svz.kind == SVZ_NONEMPTY,
                                                state.device_id, bitmask_out)) return false;
     state.RecordVariant("str.s1_compressed", "filtered_string_contains_count");
     state.RecordKernelLaunch(1ULL);
@@ -546,7 +546,7 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         have_cur_surv = has_init_bitmask_surv && init_bitmask_surv <= n;
         cur_surv = have_cur_surv ? init_bitmask_surv : n;
         if ((have_cur_surv && cur_surv == 0ULL) ||
-            (!have_cur_surv && TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv) && ((have_cur_surv = true), cur_surv == 0ULL))) {
+            (!have_cur_surv && CountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv) && ((have_cur_surv = true), cur_surv == 0ULL))) {
             return make_empty();
         }
         if (have_cur_surv && init_cached_ids_or_null && !init_cached_ids_or_null->Empty() &&
@@ -612,7 +612,7 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
     auto finish_bits = [&](bool is_last, bool have_pop, uint64_t pop, bool reset_full) -> int {
         avail_cached_ids = nullptr;
         if (is_last && skip_final_popcnt) { have_cur_surv = false; return 1; }
-        if (have_pop || TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+        if (have_pop || CountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
             if (have_pop) cur_surv = pop;
             have_cur_surv = true;
             if (cur_surv == 0ULL) return 2;
@@ -640,7 +640,7 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
                 DeviceColumn mask = eval_unit(input, u);
                 if (!is_last && u.tier == 0) {
                     uint64_t cnt = 0ULL;
-                    if (TryCountBoolTrueOnGpu(state, mask, cnt)) {
+                    if (CountBoolTrueOnGpu(state, mask, cnt)) {
                         if (cnt == 0ULL) return make_empty();
                         if (cnt == n) { cur_mode = MODE_NONE; cur_surv = n; have_cur_surv = true; continue; }
                         StoreVarcharZeroLenPredSpec nsvz;
@@ -674,7 +674,7 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
         bool tried_svz = false;
         if (cur_mode == MODE_BITMASK) {
             if (u.may_throw) {
-                if (!have_cur_surv && TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) have_cur_surv = true;
+                if (!have_cur_surv && CountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) have_cur_surv = true;
                 if (have_cur_surv && cur_surv == 0ULL) return make_empty();
                 if (!have_cur_surv || cur_surv < n) {
                     to_ids(); if (cur_surv == 0ULL) return make_empty();
