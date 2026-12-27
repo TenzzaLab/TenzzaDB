@@ -1373,16 +1373,6 @@ inline bool TryLaunchTinyA4SmemPreAgg(
 
 } // namespace
 
-void LaunchA4TinyAluInline64Kernel(
-    hipStream_t stream, uint32_t igrid, const TinyAluA4Plan &h_plan, const TinyAluA4Plan *d_plan,
-    const uint64_t *global_filter, const uint32_t *d_act_rows, uint64_t n, uint64_t *d_inline_keys,
-    uint32_t *d_inline_rep, const AggSoaSet *d_slot_soa, uint64_t ht_cap, uint64_t max_probe,
-    uint32_t *d_need_grow, uint32_t *d_overflow) {
-    LaunchA4TinyAluInline64Impl(stream, igrid, h_plan, d_plan, global_filter, d_act_rows, n,
-                                d_inline_keys, d_inline_rep, d_slot_soa, ht_cap, max_probe,
-                                d_need_grow, d_overflow, nullptr);
-}
-
 int32_t RunA4TinyAluInline64Direct(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                                    const TinyAluA4Plan &h_plan, TenzzaAggResultDesc *result,
                                    int32_t device_id, ScratchBudgetTracker &tracker) {

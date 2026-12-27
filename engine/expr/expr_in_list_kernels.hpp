@@ -11,9 +11,9 @@
 #pragma once
 
 #include "common/text_and_format/printf_and_cast_rules.hpp"
+#include "common/text_and_format/utc_offset.hpp"
 #include "expr/expr_bytecode_vm.hpp"
 #include "expr/expr_interval_parse.hpp"
-#include "expr/expr_varchar_cast_helpers.hpp"
 #include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "storage/block_fsst_sym_cache.hpp"
@@ -584,73 +584,11 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVarcharInListKernel(
 // 3. GPU `TRY_CAST(VARCHAR AS target)` (DuckDB 1.3.0 Parsing Semantics)
 // ===========================================================================
 
-__device__ __forceinline__ bool IsAsciiSpace(uint8_t c) {
-    return c == static_cast<uint8_t>(' ') ||
-           (c >= static_cast<uint8_t>(0x09u) && c <= static_cast<uint8_t>(0x0Du));
-}
-
-__device__ __forceinline__ bool IsAsciiDigit(uint8_t c) {
-    return c >= static_cast<uint8_t>('0') && c <= static_cast<uint8_t>('9');
-}
-
-__device__ __forceinline__ uint8_t AsciiLower(uint8_t c) {
-    return (c >= static_cast<uint8_t>('A') && c <= static_cast<uint8_t>('Z'))
-               ? static_cast<uint8_t>(c | 0x20u)
-               : c;
-}
-
-__device__ __forceinline__ bool MatchCiLiteral(const uint8_t *s, uint32_t len, uint32_t pos,
-                                               const char *lit, uint32_t lit_len) {
-    if (pos + lit_len > len) return false;
-    for (uint32_t i = 0u; i < lit_len; ++i) {
-        if (AsciiLower(s[pos + i]) != static_cast<uint8_t>(lit[i])) return false;
-    }
-    return true;
-}
-
-// Exact DuckDB 1.3.0 TryCastStringBool(data, len, result, strict=false): no whitespace trimming.
-__device__ inline bool ParseBoolDuckDB(const uint8_t *s, uint32_t len, uint64_t &out) {
-    switch (len) {
-    case 1u: {
-        const uint8_t c = AsciiLower(s[0]);
-        if (c == 't' || c == 'y' || c == '1') {
-            out = 1ULL;
-            return true;
-        }
-        if (c == 'f' || c == 'n' || c == '0') {
-            out = 0ULL;
-            return true;
-        }
-        return false;
-    }
-    case 2u:
-        if (AsciiLower(s[0]) == 'n' && AsciiLower(s[1]) == 'o') {
-            out = 0ULL;
-            return true;
-        }
-        return false;
-    case 3u:
-        if (AsciiLower(s[0]) == 'y' && AsciiLower(s[1]) == 'e' && AsciiLower(s[2]) == 's') {
-            out = 1ULL;
-            return true;
-        }
-        return false;
-    case 4u:
-        if (MatchCiLiteral(s, len, 0u, "true", 4u)) {
-            out = 1ULL;
-            return true;
-        }
-        return false;
-    case 5u:
-        if (MatchCiLiteral(s, len, 0u, "false", 5u)) {
-            out = 0ULL;
-            return true;
-        }
-        return false;
-    default:
-        return false;
-    }
-}
+using tenzza::common::text::printf_cast::AsciiLower;
+using tenzza::common::text::printf_cast::IsAsciiDigit;
+using tenzza::common::text::printf_cast::IsAsciiSpace;
+using tenzza::common::text::printf_cast::MatchCiLiteral;
+using tenzza::common::text::printf_cast::ParseBoolDuckDB;
 
 // Shared exact decimal-digit-stream parser used by DECIMAL64 and integer decimal fallback.
 // Parses [+-]? digits [._digits]* [eE [+-]? digits] (already trimmed).
@@ -961,7 +899,7 @@ __device__ inline bool ParseTimestampDuckDB(const uint8_t *s, uint32_t len, uint
             ++pos;
             offset = 0;
         } else if (s[pos] == '+' || s[pos] == '-') {
-            if (!tenzza::expr::vcast::ParseUtcOffsetDev(s, len, pos, offset)) return false;
+            if (!tenzza::common::text::utc_offset::ParseUtcOffset(s, len, pos, offset)) return false;
         } else if (s[pos] == static_cast<uint8_t>(' ')) {
             ++pos;
             const uint32_t tz_start = pos;
@@ -998,7 +936,7 @@ __device__ inline bool ParseTimeTzDuckDB(const uint8_t *text, uint32_t len, int3
     int64_t micros = 0;
     if (ParseClockDuckDB(text, len, pos, micros)) {
         while (pos < len && IsAsciiSpace(text[pos])) ++pos;
-        if (pos < len && !tenzza::expr::vcast::ParseUtcOffsetDev(text, len, pos, offset)) return false;
+        if (pos < len && !tenzza::common::text::utc_offset::ParseUtcOffset(text, len, pos, offset)) return false;
     } else {
         uint64_t stamp = 0;
         if (!ParseTimestampDuckDB(text, len, stamp)) return false;

@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 list(APPEND _tenzza_mod_gpu_sources
-    ops/agg/agg_fast16_a4.hip
     ops/agg/agg_tiny_alu_a4.hip
     ops/agg/agg_tiny_alu_a0.hip
-    ops/agg/agg_fast16_a0.hip
     ops/agg/agg_distinct_tiers.hip
     ops/agg/agg_distinct_localdict.hip
     ops/agg/agg_distinct_partitioned.hip

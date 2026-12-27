@@ -4,7 +4,7 @@
 
 #include "pipeline/morsel_scheduler.hpp"
 #include "runtime/device_context.hpp"
-#include "runtime/gpu_compat.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/primitives_internal.hpp"
 
 #include <algorithm>
@@ -44,44 +44,6 @@ inline uint64_t PercentOf(uint64_t value, uint64_t pct) noexcept {
     return (value / 100ULL) * pct + ((value % 100ULL) * pct) / 100ULL;
 }
 
-class ScopedDeviceGuard {
-public:
-    explicit ScopedDeviceGuard(int32_t target_dev) noexcept : prev_dev_(-1), switched_(false) {
-        if (target_dev < 0) return;
-        int cur = -1;
-        if (hipGetDevice(&cur) == hipSuccess) {
-            prev_dev_ = cur;
-            if (cur != target_dev) {
-                if (hipSetDevice(target_dev) == hipSuccess) {
-                    switched_ = true;
-                } else {
-                    (void)hipGetLastError();
-                }
-            }
-        } else {
-            (void)hipGetLastError();
-            if (hipSetDevice(target_dev) != hipSuccess) {
-                (void)hipGetLastError();
-            }
-        }
-    }
-
-    ~ScopedDeviceGuard() noexcept {
-        if (switched_ && prev_dev_ >= 0) {
-            if (hipSetDevice(prev_dev_) != hipSuccess) {
-                (void)hipGetLastError();
-            }
-        }
-    }
-
-    ScopedDeviceGuard(const ScopedDeviceGuard &) = delete;
-    ScopedDeviceGuard &operator=(const ScopedDeviceGuard &) = delete;
-
-private:
-    int prev_dev_;
-    bool switched_;
-};
-
 uint64_t QueryAvailableVramBytes(int32_t device_id) noexcept {
     auto &ctx = runtime::GetDeviceContext(device_id);
     TenzzaMemoryArbitratorStats stats{};
@@ -94,17 +56,11 @@ uint64_t QueryAvailableVramBytes(int32_t device_id) noexcept {
     const uint64_t budget_avail =
         (effective_budget > non_reclaimable) ? (effective_budget - non_reclaimable) : 0ULL;
 
-    size_t free_b = 0u;
-    size_t total_b = 0u;
-    bool mem_ok = false;
-    {
-        ScopedDeviceGuard dev_guard(device_id);
-        mem_ok = (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u);
-        if (!mem_ok) {
-            (void)hipGetLastError();
-        }
-    }
-    if (!mem_ok) {
+    uint64_t total_vram = 0ULL;
+    bool have_free = false;
+    const uint64_t eff_free =
+        runtime::QueryEffectiveFreeVramBytes(device_id, nullptr, &total_vram, &have_free);
+    if (!have_free || total_vram == 0ULL) {
         return budget_avail;
     }
 
@@ -112,9 +68,8 @@ uint64_t QueryAvailableVramBytes(int32_t device_id) noexcept {
         (stats.store_live_bytes > stats.store_pinned_bytes)
             ? (stats.store_live_bytes - stats.store_pinned_bytes)
             : 0ULL;
-    const uint64_t phys_avail = SaturatingAdd(
-        SaturatingAdd(static_cast<uint64_t>(free_b), stats.query_pool_cached_bytes),
-        unpinned_store);
+    const uint64_t phys_avail =
+        std::min<uint64_t>(SaturatingAdd(eff_free, unpinned_store), total_vram);
     return (effective_budget > 0ULL) ? std::min<uint64_t>(budget_avail, phys_avail) : phys_avail;
 }
 
