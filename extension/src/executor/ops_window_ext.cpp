@@ -126,11 +126,6 @@ DeviceColumn RunBoundedWin(ExecRuntimeState &st, const DeviceTable &work, const 
     throw InternalException("Bounded VARCHAR window evaluation exhausted buffer retry attempts");
 }
 
-void CollectBinds(const Expression &e, std::unordered_set<uint64_t> &ob, std::unordered_set<idx_t> &orr) {
-    if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) { const auto &r = e.Cast<BoundColumnRefExpression>(); if (r.depth == 0) ob.insert(PackBindingKey(r.binding)); return; }
-    if (e.GetExpressionClass() == ExpressionClass::BOUND_REF) { orr.insert(e.Cast<BoundReferenceExpression>().index); return; }
-    ExpressionIterator::EnumerateChildren(e, [&](const Expression &ch) { CollectBinds(ch, ob, orr); });
-}
 void FlattenAnd(const Expression &e, std::vector<const Expression *> &out) {
     if (e.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION && e.Cast<BoundConjunctionExpression>().type == ExpressionType::CONJUNCTION_AND) {
         for (const auto &ch : e.Cast<BoundConjunctionExpression>().children) if (ch) FlattenAnd(*ch, out);
@@ -356,7 +351,7 @@ bool PropagateDemand(const ExecNode &fn, const std::vector<const ExecNode *> &pr
         mark(tb, tr, projs[0]->output_bindings, 0u, n0, pn[0]);
         for (size_t p = 0u; p < np; ++p) {
             std::unordered_set<uint64_t> lb; std::unordered_set<idx_t> lr;
-            for (size_t i = 0u; i < projs[p]->expressions.size(); ++i) if (pn[p][i]) CollectBinds(*projs[p]->expressions[i], lb, lr);
+            for (size_t i = 0u; i < projs[p]->expressions.size(); ++i) if (pn[p][i]) CollectBindsQualLocal(*projs[p]->expressions[i], lb, lr);
             if (p + 1u < np) mark(lb, lr, projs[p + 1u]->output_bindings, 0u, projs[p + 1u]->expressions.size(), pn[p + 1u]);
             else { mark(lb, lr, wn.output_bindings, 0u, bc, bn); mark(lb, lr, wn.output_bindings, bc, nw, wn_out); }
         }
@@ -569,7 +564,7 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
     if (fn.expressions.empty() || wn.output_bindings.size() < wn.expressions.size()) return false;
     const size_t nw = wn.expressions.size(), bc = wn.output_bindings.size() - nw, np = projs.size();
     std::unordered_set<uint64_t> fb, eb; std::unordered_set<idx_t> fr, er;
-    for (const auto &fe : fn.expressions) { if (!fe) continue; if (ExprContainsErrorFunction(*fe)) return false; CheckNonBinaryCollationOrThrow(*fe); CollectBinds(*fe, fb, fr); }
+    for (const auto &fe : fn.expressions) { if (!fe) continue; if (ExprContainsErrorFunction(*fe)) return false; CheckNonBinaryCollationOrThrow(*fe); CollectBindsQualLocal(*fe, fb, fr); }
     std::vector<std::vector<uint8_t>> pf(np), po(np);
     std::vector<uint8_t> bf(bc, 0u), bo(bc, 0u), wf(nw, 0u), wo(nw, 0u), wneed(nw, 0u), early(bc, 0u);
     if (!PropagateDemand(fn, projs, wn, bc, nw, fb, fr, false, pf, bf, wf) || !PropagateDemand(fn, projs, wn, bc, nw, eb, er, true, po, bo, wo)) return false;
@@ -581,12 +576,12 @@ bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode 
         wneed[w] = 1u;
         if (!wn.expressions[w] || wn.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) return false;
         const auto &we = wn.expressions[w]->Cast<BoundWindowExpression>();
-        for (const auto &c : we.children) if (c) CollectBinds(*c, wb, wr);
-        for (const auto &p : we.partitions) if (p) CollectBinds(*p, wb, wr);
-        for (const auto &o : we.orders) if (o.expression) CollectBinds(*o.expression, wb, wr);
-        for (const auto &o : we.arg_orders) if (o.expression) CollectBinds(*o.expression, wb, wr);
+        for (const auto &c : we.children) if (c) CollectBindsQualLocal(*c, wb, wr);
+        for (const auto &p : we.partitions) if (p) CollectBindsQualLocal(*p, wb, wr);
+        for (const auto &o : we.orders) if (o.expression) CollectBindsQualLocal(*o.expression, wb, wr);
+        for (const auto &o : we.arg_orders) if (o.expression) CollectBindsQualLocal(*o.expression, wb, wr);
         const unique_ptr<Expression> *opt_e[5] = {&we.filter_expr, &we.start_expr, &we.end_expr, &we.offset_expr, &we.default_expr};
-        for (int k = 0; k < 5; ++k) if (*opt_e[k]) CollectBinds(**opt_e[k], wb, wr);
+        for (int k = 0; k < 5; ++k) if (*opt_e[k]) CollectBindsQualLocal(**opt_e[k], wb, wr);
     }
     for (size_t c = 0u; c < bc; ++c) if (bf[c] || wr.count(static_cast<idx_t>(c)) || wb.count(PackBindingKey(wn.output_bindings[c]))) early[c] = 1u;
 
@@ -684,7 +679,7 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
             if (!ce) continue;
             if (ExprContainsErrorFunction(*ce)) return false;
             if (QualifySatisfied(*ce, projs, wn, qw, qk, qslt)) continue;
-            CollectBinds(*ce, rb, rr); residual.push_back(ce->Copy());
+            CollectBindsQualLocal(*ce, rb, rr); residual.push_back(ce->Copy());
         }
     }
     const bool has_res = !residual.empty();
@@ -763,8 +758,8 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, De
     DeviceTable ks_st; const DeviceTable *ks = &base_in;
     if (base_in.has_filter_bitmask && lm.act_rows < base_in.row_count) {
         std::unordered_set<uint64_t> kb; std::unordered_set<idx_t> kr;
-        for (const auto &p : wexpr.partitions) if (p) CollectBinds(*p, kb, kr);
-        for (const auto &o : wexpr.orders) if (o.expression) CollectBinds(*o.expression, kb, kr);
+        for (const auto &p : wexpr.partitions) if (p) CollectBindsQualLocal(*p, kb, kr);
+        for (const auto &o : wexpr.orders) if (o.expression) CollectBindsQualLocal(*o.expression, kb, kr);
         std::vector<uint8_t> km(base_in.columns.size(), 0u);
         for (size_t c = 0u; c < km.size(); ++c) if (kr.count(static_cast<idx_t>(c)) || (c < base_in.bindings.size() && kb.count(PackBindingKey(base_in.bindings[c])))) km[c] = 1u;
         lm.GatherSubset(state, base_in, km, ks_st, true); ks = &ks_st;

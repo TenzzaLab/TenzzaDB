@@ -47,7 +47,8 @@ def test_partitioned_window_sort_retry(tmp_path, monkeypatch):
     with tenzza.connect(str(shell), mode="gpu", require_native=True,
                         read_only=True, device=device, cpu_threads=2) as con:
         con.execute("SET tenzza_profile = true")
-        con.execute("SELECT max(k), max(v) FROM w").fetchall()
+        # MIN/MAX can use metadata only. Force both source columns into the store.
+        con.execute("SELECT sum(hash(k)), sum(hash(v)) FROM w").fetchall()
         for disabled in (False, True):
             con.execute(f"SET tenzza_disable_specializations = {disabled}")
             for bytes_per_row, strategy, sql in cases:
@@ -68,3 +69,60 @@ def test_partitioned_window_sort_retry(tmp_path, monkeypatch):
                 assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
                 assert tenzza.storage_stats(con)["eviction_count"] == before
                 assert any(t["to_strategy"] == strategy for t in profile["aqe_triggers"]), profile
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="CUDA/HIP mapped window staging")
+def test_qualify_high_survival_nullable_payload(tmp_path, monkeypatch):
+    device = os.environ.get("TENZZA_TEST_DEVICE") or detect_gpu_device()
+    if not device or device == "cpu":
+        pytest.skip("requires a GPU")
+    monkeypatch.delenv("TENZZA_VRAM_BUDGET_MB", raising=False)
+    monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+    rows = 4 << 20
+    shell = tmp_path / "survivors.db"
+    with duckdb.connect(str(shell)) as empty:
+        empty.execute("CREATE TABLE events (payload BIGINT, seq BIGINT, grp BIGINT)")
+    with tenzza.connect(":memory:", device=device, cpu_threads=2) as writer:
+        writer.execute(f"""
+            CREATE TABLE events AS
+            SELECT CASE WHEN i % 7 <> 0 THEN i % 31 END AS payload,
+                   i AS seq, (i % {rows - 17}) * 2147483659 AS grp
+            FROM range({rows}) AS t(i)
+        """)
+        writer.execute(f"COPY events TO '{shell.with_suffix('.tzdb')}' (FORMAT tenzza)")
+    # Exactly the final 17 rows lose their group. Compare repeated values and
+    # NULL multiplicity as well as ordering-key sums across partition boundaries.
+    query = """
+        SELECT payload, count(*), count(payload), sum(seq)
+        FROM (
+            SELECT payload, seq FROM events
+            QUALIFY row_number() OVER (PARTITION BY grp ORDER BY seq) = 1
+        ) t
+        GROUP BY payload ORDER BY payload NULLS FIRST
+    """
+    with duckdb.connect() as cpu:
+        expected = cpu.execute(f"""
+            SELECT payload, count(*), count(payload), sum(i) FROM (
+                SELECT i, CASE WHEN i % 7 <> 0 THEN i % 31 END AS payload
+                FROM range({rows - 17}) AS t(i)
+            ) t GROUP BY 1 ORDER BY 1 NULLS FIRST
+        """).fetchall()
+    with tenzza.connect(str(shell), mode="gpu", require_native=True, read_only=True,
+                        device=device, cpu_threads=2) as con:
+        con.execute("SET tenzza_profile = true")
+        con.execute("SELECT sum(hash(payload)), sum(hash(seq)), sum(hash(grp)) FROM events").fetchall()
+        for disabled in (False, True):
+            con.execute(f"SET tenzza_disable_specializations = {disabled}")
+            store, scratch = con.execute(
+                "SELECT store_live_bytes, scratch_live_bytes FROM tenzza_memory_stats()"
+            ).fetchone()
+            assert store > 0
+            budget_mb = (store + scratch + rows * 26 + (1 << 20) - 1) >> 20
+            monkeypatch.setenv("TENZZA_VRAM_BUDGET_MB", str(budget_mb))
+            before = tenzza.storage_stats(con)["eviction_count"]
+            assert con.execute(query).fetchall() == expected
+            status = tenzza.status(con)
+            profile = json.loads(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0])
+            assert status["selected_engine"] == "tenzza" and not status["cpu_fallback_executions"]
+            assert tenzza.storage_stats(con)["eviction_count"] == before
+            assert any(t["to_strategy"] == "PartitionedQualify" for t in profile["aqe_triggers"])
