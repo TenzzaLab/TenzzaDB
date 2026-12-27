@@ -9,6 +9,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval.hpp"
 #include "plan/func_alias_canonical.hpp"
+#include "planner/extended_op_classifiers.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
@@ -36,92 +37,49 @@ namespace agg_sink_detail {
 
 namespace {
 
-bool MatchTemporalExtractUnit(const std::string &u, TenzzaExprOp &op_out, bool &is_doy_out,
-                              bool &is_year_out, uint64_t &max_ndv_out) {
-    is_doy_out = is_year_out = false;
-    if (u == "year" || u == "yr" || u == "years" || u == "yrs") { op_out = TENZZA_EOP_EXTRACT_YEAR; is_year_out = true; max_ndv_out = 256ULL; return true; }
-    if (u == "quarter" || u == "quarters") { op_out = TENZZA_EOP_EXTRACT_QUARTER; max_ndv_out = 5ULL; return true; }
-    if (u == "month" || u == "mon" || u == "months" || u == "mons") { op_out = TENZZA_EOP_EXTRACT_MONTH; max_ndv_out = 13ULL; return true; }
-    if (u == "day" || u == "dayofmonth" || u == "days") { op_out = TENZZA_EOP_EXTRACT_DAY; max_ndv_out = 32ULL; return true; }
-    if (u == "hour" || u == "hr" || u == "hours" || u == "hrs") { op_out = TENZZA_EOP_EXTRACT_HOUR; max_ndv_out = 25ULL; return true; }
-    if (u == "minute" || u == "min" || u == "minutes" || u == "mins") { op_out = TENZZA_EOP_EXTRACT_MINUTE; max_ndv_out = 61ULL; return true; }
-    if (u == "second" || u == "sec" || u == "seconds" || u == "secs") { op_out = TENZZA_EOP_EXTRACT_SECOND; max_ndv_out = 61ULL; return true; }
-    if (u == "dow" || u == "dayofweek") { op_out = TENZZA_EOP_EXTRACT_DOW; max_ndv_out = 8ULL; return true; }
-    if (u == "week" || u == "weeks") { op_out = TENZZA_EOP_EXTRACT_WEEK; max_ndv_out = 55ULL; return true; }
-    if (u == "doy" || u == "dayofyear") { op_out = TENZZA_EOP_EXTRACT_DOY; is_doy_out = true; max_ndv_out = 367ULL; return true; }
-    return false;
+uint64_t SmallExtractDomainBound(TenzzaExprOp op) {
+    switch (op) {
+    case TENZZA_EOP_EXTRACT_QUARTER: return 5ULL;
+    case TENZZA_EOP_EXTRACT_DOW: return 8ULL;
+    case TENZZA_EOP_EXTRACT_MONTH: return 13ULL;
+    case TENZZA_EOP_EXTRACT_HOUR: return 25ULL;
+    case TENZZA_EOP_EXTRACT_DAY: return 32ULL;
+    case TENZZA_EOP_EXTRACT_WEEK: return 55ULL;
+    case TENZZA_EOP_EXTRACT_MINUTE:
+    case TENZZA_EOP_EXTRACT_SECOND: return 61ULL;
+    case TENZZA_EOP_EXTRACT_YEAR:
+    case TENZZA_EOP_DATE_TRUNC_YEAR: return 256ULL;
+    case TENZZA_EOP_EXTRACT_DOY: return 367ULL;
+    case TENZZA_EOP_DATE_TRUNC_MONTH: return 2048ULL;
+    case TENZZA_EOP_DATE_TRUNC_DAY: return 16384ULL;
+    case TENZZA_EOP_DATE_TRUNC_HOUR: return 65536ULL;
+    case TENZZA_EOP_DATE_TRUNC_MINUTE: return 262144ULL;
+    case TENZZA_EOP_DATE_TRUNC_SECOND: return 1048576ULL;
+    default: return 0ULL;
+    }
 }
 
 } // namespace
 
-bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSpec &spec_out) {
+bool MatchSmallDomainExtractExprForExec(const Expression &expr, SmallDomainExtractSpec &spec_out) {
     spec_out = SmallDomainExtractSpec();
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
-    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
-    const LogicalTypeId rid = fn.return_type.id();
-    const std::string cname = CanonicalFuncName(fn);
-
-    if (rid == LogicalTypeId::VARCHAR && cname == "strftime" && fn.children.size() == 2u &&
-        fn.children[0] && fn.children[1] &&
-        fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-        const Value &fv = fn.children[1]->Cast<BoundConstantExpression>().value;
-        const Expression *sarg = fn.children[0].get();
-        const LogicalTypeId cid = sarg->return_type.id();
-        if (fv.IsNull() || fv.type().id() != LogicalTypeId::VARCHAR ||
-            (cid != LogicalTypeId::DATE && cid != LogicalTypeId::TIMESTAMP) ||
-            sarg->IsVolatile() || sarg->HasSubquery() || ExprContainsErrorFunction(*sarg) ||
-            !GetStringExprEngineApi().library_loaded || !GetStringExprEngineApi().expr_eval_strftime) return false;
-        const std::string fmt = StringValue::Get(fv);
-        TenzzaExprOp op = TENZZA_EOP_DATE_TRUNC_DAY; LogicalType ntype = LogicalType::DATE;
-        TenzzaDType ndt = TENZZA_DTYPE_I32; uint64_t ndv = 0ULL;
-        if (fmt == "%Y-%m-%d" || fmt == "%F" || fmt == "%Y/%m/%d") ndv = 16384ULL;
-        else if (fmt == "%Y-%m") { op = TENZZA_EOP_DATE_TRUNC_MONTH; ndv = 2048ULL; }
-        else if (fmt == "%Y") { op = TENZZA_EOP_DATE_TRUNC_YEAR; ndv = 256ULL; }
-        else if (fmt == "%Y-%m-%d %H") { op = TENZZA_EOP_DATE_TRUNC_HOUR; ntype = LogicalType::TIMESTAMP; ndt = TENZZA_DTYPE_I64; ndv = 65536ULL; }
-        else if (fmt == "%Y-%m-%d %H:%M") { op = TENZZA_EOP_DATE_TRUNC_MINUTE; ntype = LogicalType::TIMESTAMP; ndt = TENZZA_DTYPE_I64; ndv = 262144ULL; }
-        else if (fmt == "%Y-%m-%d %H:%M:%S" || fmt == "%F %T") { op = TENZZA_EOP_DATE_TRUNC_SECOND; ntype = LogicalType::TIMESTAMP; ndt = TENZZA_DTYPE_I64; ndv = 1048576ULL; }
-        else return false;
-        spec_out.active = spec_out.is_strftime = true; spec_out.extract_op = op;
-        spec_out.arg_expr = sarg; spec_out.narrow_type = ntype; spec_out.narrow_dtype = ndt;
-        spec_out.strftime_fmt = fmt; spec_out.est_max_ndv = ndv;
-        return true;
-    }
-
-    if (rid != LogicalTypeId::BIGINT && rid != LogicalTypeId::INTEGER) return false;
-    TenzzaExprOp op = TENZZA_EOP_EXTRACT_MINUTE;
-    bool is_doy = false, is_year = false, matched = false;
-    uint64_t max_ndv = 0ULL;
-    const Expression *arg = nullptr;
-    if (fn.children.size() == 1u && fn.children[0]) {
-        matched = MatchTemporalExtractUnit(cname, op, is_doy, is_year, max_ndv);
-        if (matched) arg = fn.children[0].get();
-    } else if ((cname == "date_part" || cname == "extract") && fn.children.size() == 2u &&
-               fn.children[0] && fn.children[1] &&
-               fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-        const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
-        if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
-            matched = MatchTemporalExtractUnit(StringUtil::Lower(StringValue::Get(uv)), op,
-                                               is_doy, is_year, max_ndv);
-            if (matched) arg = fn.children[1].get();
-        }
-    }
-    if (!matched || arg == nullptr) return false;
-    const LogicalTypeId cid = arg->return_type.id();
-    if (cid != LogicalTypeId::DATE && cid != LogicalTypeId::TIMESTAMP &&
-        cid != LogicalTypeId::TIME && cid != LogicalTypeId::TIMESTAMP_TZ) return false;
-    if (cid == LogicalTypeId::TIME && op != TENZZA_EOP_EXTRACT_HOUR &&
-        op != TENZZA_EOP_EXTRACT_MINUTE && op != TENZZA_EOP_EXTRACT_SECOND) return false;
-    if (arg->IsVolatile() || arg->HasSubquery() || ExprContainsErrorFunction(*arg)) return false;
-
-    spec_out.active = true; spec_out.extract_op = op; spec_out.arg_expr = arg;
-    spec_out.est_max_ndv = max_ndv;
-    spec_out.narrow_type = is_year ? LogicalType::INTEGER
-                                   : (is_doy ? LogicalType::USMALLINT : LogicalType::UTINYINT);
-    spec_out.narrow_dtype = is_year ? TENZZA_DTYPE_I32 : (is_doy ? TENZZA_DTYPE_U16 : TENZZA_DTYPE_U8);
+    PlannerSmallDomainExtractSpec pspec;
+    if (!MatchSmallDomainExtractExpr(expr, pspec) || !pspec.active || pspec.arg_expr == nullptr) return false;
+    if (pspec.is_strftime &&
+        (!GetStringExprEngineApi().library_loaded || !GetStringExprEngineApi().expr_eval_strftime)) return false;
+    if (ExprContainsErrorFunction(*pspec.arg_expr)) return false;
+    spec_out.active = true;
+    spec_out.is_strftime = pspec.is_strftime;
+    spec_out.extract_op = pspec.extract_op;
+    spec_out.arg_expr = pspec.arg_expr;
+    spec_out.narrow_type = pspec.narrow_type;
+    spec_out.narrow_dtype = pspec.narrow_dtype;
+    spec_out.strftime_fmt = pspec.strftime_fmt;
+    spec_out.domain_bound = SmallExtractDomainBound(pspec.extract_op);
     return true;
 }
 
-bool TryEvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &tbl,
+bool EvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &tbl,
                                     const SmallDomainExtractSpec &spec, ExprLoweringSite site,
                                     DeviceColumn &out_col) {
     if (!spec.active || spec.arg_expr == nullptr) return false;
@@ -181,7 +139,7 @@ DeviceColumn RestoreStrftimeKeyColumnOnGpu(ExecRuntimeState &state,
     throw NotImplementedException("RestoreStrftimeKeyColumnOnGpu: output buffer size exceeded");
 }
 
-bool TryPrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNode &agg_node,
+bool PrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNode &agg_node,
                                            DeviceTable &input_out,
                                            std::vector<int32_t> &narrowed_slot_for_key,
                                            std::vector<std::string> &narrowed_strftime_fmt_for_key,
@@ -203,7 +161,7 @@ bool TryPrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNo
     for (size_t s = 0u; s < nslots; ++s) {
         if (!proj.expressions[s]) return false;
         proj_bmap[PackBindingKey(proj.output_bindings[s])] = s;
-        if (TryMatchSmallDomainExtractExpr(*proj.expressions[s], slot_specs[s])) any_cand = true;
+        if (MatchSmallDomainExtractExprForExec(*proj.expressions[s], slot_specs[s])) any_cand = true;
     }
     if (!any_cand) return false;
 
@@ -281,7 +239,7 @@ bool TryPrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNo
             const Expression &e = *proj.expressions[s];
             if (narrow_slot[s]) {
                 CheckNonBinaryCollationOrThrow(e); DeviceColumn ncol;
-                if (TryEvalNarrowedExtractKeyOnGpu(state, proj_base, slot_specs[s], ExprLoweringSite::PROJECTION, ncol)) {
+                if (EvalNarrowedExtractKeyOnGpu(state, proj_base, slot_specs[s], ExprLoweringSite::PROJECTION, ncol)) {
                     out.columns.push_back(std::move(ncol)); actual_narrow[s] = 1u; continue;
                 }
             }

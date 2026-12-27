@@ -25,7 +25,7 @@ namespace ops_detail {
 
 // Resolves verified integer/date/bool [min_val, max_val] bounds for a COUNT(DISTINCT col) input
 // using type bounds, .tzdb RG zone maps, or DuckDB column NumericStats (zero hardcoding).
-inline bool TryExtractVerifiedColMinMaxForBitmask(ExecRuntimeState &state, const ExecNode &agg_node,
+inline bool ExtractVerifiedColMinMaxForBitmask(ExecRuntimeState &state, const ExecNode &agg_node,
                                                   const Expression &val_expr,
                                                   const DeviceColumn &val_col, int64_t &min_out,
                                                   int64_t &max_out, bool &is_signed_out) {
@@ -34,7 +34,7 @@ inline bool TryExtractVerifiedColMinMaxForBitmask(ExecRuntimeState &state, const
                                                max_out, is_signed_out);
 }
 
-inline bool TryLiftLowCardDictForBitmaskDistinct(ExecRuntimeState &state,
+inline bool LiftLowCardDictForBitmaskDistinct(ExecRuntimeState &state,
                                                  const DeviceColumn &val_col,
                                                  DeviceColumn &u32_out, int64_t &min_out,
                                                  int64_t &max_out, bool &is_signed_out) {
@@ -50,69 +50,8 @@ inline bool TryLiftLowCardDictForBitmaskDistinct(ExecRuntimeState &state,
         }
         td = ShareColumn(val_col);
     } else if (val_col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
-        const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
-        if (!sapi.HasTransientDictApi()) return false;
-        TenzzaTransientDictOpDesc id_op;
-        std::memset(&id_op, 0, sizeof(id_op));
-        id_op.op_kind = static_cast<int32_t>(TENZZA_TDICT_OP_IDENTITY);
-        id_op.param0 = 256LL;
-        const TenzzaColumnView src_view = val_col.MakeViewAllowIndexed();
-        TenzzaColumnView dv;
-        std::memset(&dv, 0, sizeof(dv));
-        uint8_t owns = 0u;
-        if (sapi.expr_eval_transient_dict_string(&src_view, &id_op, 1u, 0u, &dv, &owns,
-                                                 state.device_id) != TENZZA_EXPR_OK) {
-            return false;
-        }
-        const uint64_t c64 = static_cast<uint64_t>(dv.dict_cardinality);
-        td.logical_type = val_col.logical_type;
-        td.dtype = TENZZA_DTYPE_VARCHAR;
-        td.row_count = (dv.row_count > 0ULL) ? dv.row_count : val_col.row_count;
-        td.byte_count = dv.byte_count;
-        td.has_nulls = (dv.has_nulls != 0u);
-        td.device_id = state.device_id;
-        td.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
-        td.dict_cardinality = dv.dict_cardinality;
-        td.dict_is_canonical = (dv.dict_is_canonical != 0u);
-        td.dict_is_sorted_lex = (dv.dict_is_sorted_lex != 0u);
-        if (dv.d_data) {
-            td.data = DeviceBuffer::Adopt(dv.d_data, std::max<uint64_t>(16ULL, dv.byte_count),
-                                          state.device_id);
-        }
-        if (dv.d_offs) {
-            td.offsets = DeviceBuffer::Adopt(dv.d_offs, (c64 + 1ULL) * sizeof(uint32_t),
-                                             state.device_id);
-        }
-        if (dv.d_lens && c64 > 0ULL) {
-            td.lengths = DeviceBuffer::Adopt(dv.d_lens, c64 * sizeof(uint32_t), state.device_id);
-        }
-        if (dv.d_dict_valid_bits && c64 > 0ULL) {
-            td.dict_valid_bits = DeviceBuffer::Adopt(
-                const_cast<uint64_t *>(dv.d_dict_valid_bits),
-                BitmaskWordCount(c64) * sizeof(uint64_t), state.device_id);
-        }
-        if (dv.d_dict_codes) {
-            if (owns) {
-                td.dict_codes = DeviceBuffer::Adopt(const_cast<uint32_t *>(dv.d_dict_codes),
-                                                    td.row_count * sizeof(uint32_t),
-                                                    state.device_id);
-            } else {
-                td.borrowed_dict_codes = dv.d_dict_codes;
-            }
-        }
-        if (dv.d_valid_bits) {
-            if (dv.d_valid_bits == src_view.d_valid_bits && !val_col.valid_bits.Empty()) {
-                td.valid_bits = val_col.valid_bits.Share();
-            } else if (owns && dv.d_valid_bits != src_view.d_valid_bits) {
-                td.valid_bits = DeviceBuffer::Adopt(dv.d_valid_bits,
-                                                    BitmaskWordCount(td.row_count) *
-                                                        sizeof(uint64_t),
-                                                    state.device_id);
-            } else {
-                td.borrowed_valid_bits = dv.d_valid_bits;
-            }
-        }
-        if (!td.dict_is_canonical || !td.dict_valid_bits.Empty() || td.dict_cardinality > 256u) {
+        if (!EvalIdentityTransientDictOnGpu(val_col, 256LL, 0u, state.device_id, td) ||
+            !td.dict_is_canonical || !td.dict_valid_bits.Empty() || td.dict_cardinality > 256u) {
             return false;
         }
     } else {
@@ -184,7 +123,7 @@ inline bool BuildBitmaskDistinctHints(ExecRuntimeState &state, const ExecNode &a
                 is_signed = false;
             } else {
                 DeviceColumn u32_col;
-                if (!TryLiftLowCardDictForBitmaskDistinct(state, val_col, u32_col, min_v, max_v,
+                if (!LiftLowCardDictForBitmaskDistinct(state, val_col, u32_col, min_v, max_v,
                                                           is_signed)) {
                     hints_out.clear();
                     return false;
@@ -195,7 +134,7 @@ inline bool BuildBitmaskDistinctHints(ExecRuntimeState &state, const ExecNode &a
                 lifted_map[orig_c] = std::make_pair(new_c, max_v);
                 eff_specs[a].value_col_idx = new_c;
             }
-        } else if (!TryExtractVerifiedColMinMaxForBitmask(state, agg_node, *ba.children[0], val_col,
+        } else if (!ExtractVerifiedColMinMaxForBitmask(state, agg_node, *ba.children[0], val_col,
                                                           min_v, max_v, is_signed)) {
             hints_out.clear();
             return false;

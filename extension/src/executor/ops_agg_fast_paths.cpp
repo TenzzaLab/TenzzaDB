@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Fast-path ungrouped COUNT(*) (TZDB metadata & filtered store + S1 LocalDict count_pred),
-// S1 VARCHAR filter extraction, and PhysicalNodePlan-backed NDV estimation (Slice S-4D).
+// S1 VARCHAR filter extraction, and metadata/domain-backed NDV estimation (ZT-05).
 // Strict -std=c++11; ZERO optimizer/ includes; ZERO SC-07 tokens; ZERO SC-08 violations.
 
 #include "executor/ops_internal.hpp"
@@ -63,7 +63,7 @@ inline bool IsConstEmptyVarchar(const Expression &e) {
 
 namespace ops_detail {
 
-bool TryTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
+bool ExecuteTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
     if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan) || !ast_analysis::IsAllCountStarAggNode(node, true) ||
         (!state.forced_variant.empty() && state.forced_variant != "agg.a0_tree_rle")) return false;
     const ExecNode &scan_node = *node.children[0];
@@ -105,7 +105,7 @@ bool TryTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node, Dev
 }
 
 #ifdef TENZZA_PACKED_VARCHAR_130
-bool TryExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode &scan_node,
+bool ExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode &scan_node,
                                      const ExecNode *mid_filter_or_null,
                                      const std::vector<StoreColSpec> &scan_out_specs,
                                      const StoreColSpec *required_col_or_null, bool allow_order_ops,
@@ -194,7 +194,7 @@ bool TryExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode 
     return !(saw_is_not_null && !out.has_neq_empty && !out.has_s1_pred);
 }
 
-bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
+bool ExecuteStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, DeviceTable &out_table) {
     if (agg_sink_detail::IsAggTier1Base(state, &node.phys_plan) || !ast_analysis::IsAllCountStarAggNode(node, false) ||
         (!state.forced_variant.empty() && state.forced_variant != "agg.a0_tree_rle")) return false;
 
@@ -215,7 +215,7 @@ bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, De
     const S1LocalDictAggApi &s1_api = GetS1LocalDictAggApi();
     SingleVarcharS1FilterInfo finfo;
     if (s1_api.HasCountPred() &&
-        TryExtractSingleVarcharS1Filter(src, *scan_node, mid_filter, scan_out_specs, nullptr, true, finfo) &&
+        ExtractSingleVarcharS1Filter(src, *scan_node, mid_filter, scan_out_specs, nullptr, true, finfo) &&
         finfo.has_col && (finfo.has_s1_pred != finfo.has_neq_empty)) {
         std::unordered_map<uint32_t, DeviceColumn> s1_refs;
         std::vector<StoreColSpec> one_spec(1u, finfo.col_spec);
@@ -270,7 +270,7 @@ bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node, De
                     auto rit = d_refs.find(col_spec.cidx);
                     uint64_t dict_matched = 0ULL;
                     if (rit != d_refs.end() &&
-                        TryCountSingleVarcharDictExprFilter(state, rit->second, *ef.expr, dict_matched)) {
+                        CountSingleVarcharDictExprFilter(state, rit->second, *ef.expr, dict_matched)) {
                         out_table = MakeCountStarHostTable(state, node, dict_matched,
                                                            "agg.a3_compressed_preagg");
                         return true;
@@ -310,9 +310,8 @@ uint64_t EstimateGroupedAggNdv(ExecRuntimeState &state, const ExecNode &agg_node
     std::vector<const Expression *> key_exprs; key_exprs.reserve(agg_node.groups.size());
     for (size_t k = 0u; k < agg_node.groups.size(); ++k) key_exprs.push_back(agg_node.groups[k].get());
     const ExecNode *child = (!agg_node.children.empty() && agg_node.children[0]) ? agg_node.children[0].get() : nullptr;
-    const uint64_t opt_hint = (agg_node.has_estimated_cardinality && agg_node.estimated_cardinality > 0ULL)
-                                  ? agg_node.estimated_cardinality : 0ULL;
-    return ops_detail::EstimateKeyExprsNdv(state, child, key_exprs, input_row_count, opt_hint);
+    // SC-19b: strictly domain/storage-metadata bounds + measured input_row_count (zero static cardinality).
+    return ops_detail::EstimateKeyExprsNdv(state, child, key_exprs, input_row_count, 0ULL);
 }
 
 } // namespace tenzza

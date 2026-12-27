@@ -201,7 +201,7 @@ bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td
     return true;
 }
 
-bool TryLiftDictGroupKeyFastOnGpu(ExecRuntimeState &state, const ExecNode &agg_node, const DeviceTable &input, const Expression &ke,
+bool LiftDictGroupKeyFastOnGpu(ExecRuntimeState &state, const ExecNode &agg_node, const DeviceTable &input, const Expression &ke,
                                   DeviceColumn &key_col_out, DeviceColumn &dict_values_out, uint32_t &dict_card_out, bool &has_restore_out) {
     has_restore_out = false; dict_card_out = 0u; size_t c_slot = 0u;
     if (ke.IsVolatile() || ke.HasSubquery() || ExprContainsErrorFunction(ke) || !ast_analysis::HasBinaryVarcharCollation(ke.return_type) ||
@@ -266,7 +266,7 @@ bool TryLiftDictGroupKeyFastOnGpu(ExecRuntimeState &state, const ExecNode &agg_n
     return LiftCanonicalTransientDictToU32Key(state, std::move(td), key_col_out, dict_values_out, dict_card_out, has_restore_out);
 }
 
-bool TryPrepareDictLiftedAggInputOnBase(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *override_opts,
+bool PrepareDictLiftedAggInputOnBase(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *override_opts,
                                         const std::vector<const ExecNode *> &peeled_projs, DeviceTable &base_table, DeviceTable &input_out,
                                         PreparedDictLiftedAgg &out) {
     out.prepared = false; out.empty_result = false; out.lifted_input_slot_for_key.clear(); out.lifted_restore_for_key.clear();
@@ -303,7 +303,7 @@ bool TryPrepareDictLiftedAggInputOnBase(ExecRuntimeState &state, const ExecNode 
         }
         CheckNonBinaryCollationOrThrow(*pa.comp_keys[k]);
         DeviceColumn kc; LiftedDictKeyRestore r;
-        if (TryLiftDictGroupKeyFastOnGpu(state, agg_node, base_table, *pa.comp_keys[k], kc, r.dict_values, r.dict_card, r.active)) {
+        if (LiftDictGroupKeyFastOnGpu(state, agg_node, base_table, *pa.comp_keys[k], kc, r.dict_values, r.dict_card, r.active)) {
             lcols[k] = std::move(kc); lrest[k] = std::move(r); lok[k] = 1u; any_lifted = true;
             if (has_projs && pa.ktop[k] >= 0) slot_own[static_cast<size_t>(pa.ktop[k])] = k;
         }
@@ -350,14 +350,14 @@ bool TryPrepareDictLiftedAggInputOnBase(ExecRuntimeState &state, const ExecNode 
     input_out = std::move(ptbl); out.prepared = true; return true;
 }
 
-bool TryPrepareDictLiftedAggInput(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *override_opts,
+bool PrepareDictLiftedAggInput(ExecRuntimeState &state, const ExecNode &agg_node, const GroupedAggExecOptions *override_opts,
                                   const std::vector<const ExecNode *> &peeled_projs, const ExecNode *base_child,
                                   DeviceTable &input_out, PreparedDictLiftedAgg &out) {
     out = PreparedDictLiftedAgg();
     if (agg_sink_detail::IsAggTier1Base(state, &agg_node.phys_plan) || !state.forced_variant.empty() || agg_node.groups.empty() || !base_child ||
         !ast_analysis::StaticHasDictLiftCandidate(agg_node, HasSecTb(override_opts), SecTbIdx(override_opts), peeled_projs, *base_child)) return false;
     DeviceTable btbl = ExecuteExecNode(state, *base_child); EnsureHostTableUploadedToGpu(state, btbl);
-    if (TryPrepareDictLiftedAggInputOnBase(state, agg_node, override_opts, peeled_projs, btbl, input_out, out)) return true;
+    if (PrepareDictLiftedAggInputOnBase(state, agg_node, override_opts, peeled_projs, btbl, input_out, out)) return true;
     out.has_base_table = true; out.base_table = std::move(btbl); return false;
 }
 
@@ -448,7 +448,17 @@ bool ShouldYieldMorselAggToDictLift(ExecRuntimeState &state, const ExecNode &agg
 #endif
 }
 
-bool TryLiftVNativeToCanonicalTransientDictOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, uint32_t max_card, DeviceColumn &td_out) {
+bool EvalIdentityTransientDictOnGpu(const DeviceColumn &src, int64_t param0, uint32_t flags, int32_t dev_id, DeviceColumn &dst_out) {
+    const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
+    if (!sapi.HasTransientDictApi()) return false;
+    TenzzaTransientDictOpDesc id_op; std::memset(&id_op, 0, sizeof(id_op));
+    id_op.op_kind = static_cast<int32_t>(TENZZA_TDICT_OP_IDENTITY); id_op.param0 = param0;
+    const TenzzaColumnView sv = src.MakeViewAllowIndexed(); TenzzaColumnView dv; std::memset(&dv, 0, sizeof(dv)); uint8_t owns = 0u;
+    if (sapi.expr_eval_transient_dict_string(&sv, &id_op, 1u, flags, &dv, &owns, dev_id) != TENZZA_EXPR_OK) return false;
+    AdoptTransientDictView(src, sv, dv, owns, src.logical_type, dev_id, dst_out); return true;
+}
+
+bool LiftVNativeToCanonicalTransientDictOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, uint32_t max_card, DeviceColumn &td_out) {
     if (src_col.dtype != TENZZA_DTYPE_VARCHAR || src_col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
         src_col.row_count == 0ULL || !ast_analysis::HasBinaryVarcharCollation(src_col.logical_type)) return false;
     TenzzaTransientDictOpDesc id_op; std::memset(&id_op, 0, sizeof(id_op)); id_op.op_kind = TENZZA_TDICT_OP_IDENTITY;

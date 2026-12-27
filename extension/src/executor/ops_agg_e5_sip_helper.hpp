@@ -56,7 +56,7 @@ bool PeelInterleavedProjFilterChain(const ExecNode &agg_node,
 // Matches an unapplied live Join SIP Bloom binding in `state.active_sip_blooms` against a
 // plain scalar non-VARCHAR group key binding with exact dtype equality.
 // When `work_table_or_null == nullptr`, performs a static pre-materialization eligibility check.
-bool TryFindMatchingActiveSipBloom(const ExecRuntimeState &state,
+bool FindMatchingActiveSipBloom(const ExecRuntimeState &state,
                                    const ExecNode &agg_node,
                                    const ExecNode *base_node,
                                    bool use_store_scan,
