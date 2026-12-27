@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Direct 2-column VARCHAR comparison (zero-decompression VARCHAR_NATIVE_REF),
 // UTF-8 `_`-wildcard LIKE routing, and chunked wide-VARCHAR Filter-to-bitmask.
-// Strict -std=c++11.
+// Strict -std=c++11; ZERO static estimates (SC-19b); ZERO non-alias Try* decls (SC-19a).
 #pragma once
 
 #include "abi/primitives_loader.hpp"
@@ -77,8 +77,8 @@ inline bool PrepareDirect2ColVarcharCmp(const ExecRuntimeState &state, const Dev
     return true;
 }
 
-inline bool TryEvalDirect2ColVarcharCmpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                             const Expression &expr, DeviceColumn &out_col) {
+inline bool EvalDirect2ColVarcharCmpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                          const Expression &expr, DeviceColumn &out_col) {
     TenzzaExprProgramDesc prog; TenzzaColumnView in_views[2];
     if (!PrepareDirect2ColVarcharCmp(state, input, expr, prog, in_views)) return false;
     DeviceColumn dst = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, input.row_count, 0ULL, true, state.device_id);
@@ -88,10 +88,11 @@ inline bool TryEvalDirect2ColVarcharCmpOnGpu(ExecRuntimeState &state, const Devi
     state.RecordVariant("expr.e3_bytecode_vm", "expr_bytecode_vm"); state.RecordKernelLaunch(1ULL);
     out_col = std::move(dst); return true;
 }
+inline bool TryEvalDirect2ColVarcharCmpOnGpu(ExecRuntimeState &s, const DeviceTable &in, const Expression &e, DeviceColumn &o) { return EvalDirect2ColVarcharCmpOnGpu(s, in, e, o); } // ZT-TEMP-ALIAS
 
-inline bool TryEvalDirect2ColVarcharCmpBitmaskOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                                    const vector<unique_ptr<Expression>> &preds,
-                                                    DeviceBuffer &out_bits) {
+inline bool EvalDirect2ColVarcharCmpBitmaskOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                                 const vector<unique_ptr<Expression>> &preds,
+                                                 DeviceBuffer &out_bits) {
     if (preds.size() != 1u || !preds[0]) return false;
     TenzzaExprProgramDesc prog; TenzzaColumnView in_views[2];
     if (!PrepareDirect2ColVarcharCmp(state, input, *preds[0], prog, in_views)) return false;
@@ -103,8 +104,8 @@ inline bool TryEvalDirect2ColVarcharCmpBitmaskOnGpu(ExecRuntimeState &state, con
     out_bits = std::move(bits); return true;
 }
 
-inline bool TryEvalUtf8WildcardLikeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                         const Expression &expr, ExprLoweringSite site, DeviceColumn &out_col) {
+inline bool EvalUtf8WildcardLikeOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                      const Expression &expr, ExprLoweringSite site, DeviceColumn &out_col) {
     const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
     if (expr.return_type.id() != LogicalTypeId::BOOLEAN || !sapi.library_loaded || !sapi.string_eval_compressed) return false;
     bool outer_not = false; const Expression *inner = &expr;
@@ -155,8 +156,8 @@ inline bool TryEvalUtf8WildcardLikeOnGpu(ExecRuntimeState &state, const DeviceTa
     if (!any_under || (case_ins && non_ascii)) return false;
     CheckNonBinaryCollationOrThrow(*fn.children[0]);
 
-    const fused_stage_op::FusedStageExecContext ctx(state);
-    const auto sp = fused_stage_op::ResolveStringExecPolicy(ctx);
+    const FusedStageOp stage_op(state);
+    const auto sp = stage_op.ResolveStringPolicy();
     DeviceColumn str_col = EvaluateExprOnGpu(state, input, *fn.children[0], site);
     if (str_col.dtype != TENZZA_DTYPE_VARCHAR) return false;
     if (str_col.IsIndexedStoreRef() || str_col.IsTransientDict() || (sp.tier1_bounded_chunking && str_col.IsStoreRef()))
@@ -190,12 +191,12 @@ inline bool TryEvalUtf8WildcardLikeOnGpu(ExecRuntimeState &state, const DeviceTa
     state.RecordKernelLaunch(1ULL); out_col = std::move(dst); return true;
 }
 
-inline bool TryEvalChunkedVarcharFilterToBitmask(ExecRuntimeState &state, const DeviceTable &input,
-                                                 const vector<unique_ptr<Expression>> &preds, DeviceBuffer &out_bits) {
+inline bool EvalChunkedVarcharFilterToBitmask(ExecRuntimeState &state, const DeviceTable &input,
+                                              const vector<unique_ptr<Expression>> &preds, DeviceBuffer &out_bits) {
     if (input.row_count <= plan::MemoryBoundedPolicy::kProactiveChunkRowThreshold || preds.empty() ||
         input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
-    const fused_stage_op::FusedStageExecContext ctx(state);
-    const auto sp = fused_stage_op::ResolveStringExecPolicy(ctx);
+    const FusedStageOp stage_op(state);
+    const auto sp = stage_op.ResolveStringPolicy();
     std::vector<uint8_t> used(input.columns.size(), 0u); bool any_xform = false;
     for (size_t i = 0u; i < preds.size(); ++i) {
         if (!preds[i]) continue;
@@ -207,38 +208,51 @@ inline bool TryEvalChunkedVarcharFilterToBitmask(ExecRuntimeState &state, const 
     for (size_t c = 0u; c < input.columns.size(); ++c)
         if (used[c] && input.columns[c].dtype == TENZZA_DTYPE_VARCHAR && input.columns[c].IsStoreRef()) { any_vref = true; break; }
     const uint64_t headroom = QueryLiveArbitratorHeadroomBytes(state.device_id);
+    const bool hr_known = (headroom != plan::MemoryBoundedPolicy::kHeadroomUnknown);
+    const bool tight_vram = hr_known && headroom < plan::MemoryBoundedPolicy::kTightHeadroom4GiB;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (!any_vref || (!sp.tier1_bounded_chunking && !any_xform && headroom >= plan::MemoryBoundedPolicy::kTightHeadroom4GiB) ||
+    if (!any_vref || (!sp.tier1_bounded_chunking && !any_xform && !tight_vram) ||
         !papi.library_loaded || !papi.elementwise_where) return false;
 
-    const uint64_t init_chunk = std::min<uint64_t>(2097152ULL, plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(headroom, input.row_count));
+    const uint64_t init_chunk =
+        (hr_known && headroom == 0ULL)
+            ? plan::MemoryBoundedPolicy::kMinChunkRows
+            : std::min<uint64_t>(2097152ULL, plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(headroom, input.row_count));
     ScopedStoreRefPinGuard pin_guard(input, used);
     DeviceColumn membership;
-    if (sp.allow_transient_dict && preds.size() == 1u && preds[0] && TryEvalDictCaseIn(state, input, *preds[0], ExprLoweringSite::WHERE_FILTER, membership)) {
+    if (sp.allow_transient_dict && preds.size() == 1u && preds[0] && EvalDictCaseIn(state, input, *preds[0], ExprLoweringSite::WHERE_FILTER, membership)) {
         out_bits = PackBoolColumnToBitmaskOnGpu(membership, state.device_id);
         if (input.has_filter_bitmask) out_bits = IntersectBitmasksOnGpu(input.filter_bitmask, out_bits, input.row_count, state.device_id);
         return true;
     }
     DeviceBuffer combined_bits(BitmaskWordCount(input.row_count) * sizeof(uint64_t), state.device_id);
-    fused_stage_op::StreamChunkedRowsWithOverflowRetry(
-        ctx, input.row_count, init_chunk, plan::MemoryBoundedPolicy::kMinChunkRows, 64ULL,
+    stage_op.ExecuteChunked(
+        input.row_count, init_chunk, plan::MemoryBoundedPolicy::kMinChunkRows, 64ULL,
         "chunked_varchar_filter_bitmask", [&](uint64_t pos, uint64_t cur_n) {
             DeviceBuffer d_arange = MakeArangeI32OnGpu(static_cast<int64_t>(pos), cur_n, state.device_id);
             DeviceTable chunk = fused_stage_op::GatherCompactTableSubset(input, used, d_arange.As<int32_t>(), cur_n, true, state.device_id);
             DeviceColumn pred_c;
-            if (!(preds.size() == 1u && preds[0] && TryEvalUtf8WildcardLikeOnGpu(state, chunk, *preds[0], ExprLoweringSite::WHERE_FILTER, pred_c)))
+            if (!(preds.size() == 1u && preds[0] && EvalUtf8WildcardLikeOnGpu(state, chunk, *preds[0], ExprLoweringSite::WHERE_FILTER, pred_c)))
                 pred_c = EvaluateConjunctionOnGpu(state, chunk, preds, ExprLoweringSite::WHERE_FILTER);
             chunk = DeviceTable();
             gpu_micro::EnsureFlatIfRef(pred_c, state.device_id);
             DeviceBuffer chunk_bits = PackBoolColumnToBitmaskOnGpu(pred_c, state.device_id);
             CheckPrimStatus(DeviceMemcpyD2D(papi, combined_bits.As<uint64_t>() + (pos >> 6u), chunk_bits.As<uint64_t>(),
                                             BitmaskWordCount(cur_n) * sizeof(uint64_t), state.device_id),
-                            "TryEvalChunkedVarcharFilterToBitmask:memcpy_d2d");
+                            "EvalChunkedVarcharFilterToBitmask:memcpy_d2d");
         });
     if (input.has_filter_bitmask) {
         out_bits = IntersectBitmasksOnGpu(input.filter_bitmask, combined_bits, input.row_count, state.device_id);
         state.RecordKernelLaunch(1ULL);
     } else out_bits = std::move(combined_bits);
+    if (!sp.tier1_bounded_chunking && !any_xform && tight_vram) {
+        const uint32_t sid = stage_op.Context().plan ? stage_op.Context().plan->pipeline_stage_id : 0u;
+        fused_stage_op::EmitFusedAqeTrigger(state.profiler, sid, "LiveVramHeadroom",
+                                            "WholeVarcharFilter", "ChunkedVarcharFilter",
+                                            input.row_count, input.row_count,
+                                            "chunked_varchar_filter headroom=" + std::to_string(headroom) +
+                                                " init_chunk=" + std::to_string(init_chunk));
+    }
     return true;
 }
 

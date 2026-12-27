@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // HAVING COUNT lower-bound extraction, tiny host-batch projection, and
-// ExecuteProjectionNodeWithInput forwarder into scan_source. Strict -std=c++11.
+// ExecuteProjectionNodeWithInput forwarder into scan_source.
+// Strict -std=c++11; ZERO static estimates (SC-19b); ZERO non-alias Try* defs (SC-19a).
 #include "executor/ops_internal.hpp"
 #include "executor/operators/scan_source.hpp"
 #include "abi/column_bridge.hpp"
@@ -104,8 +105,8 @@ bool RewriteExprForHostBatchSchema(unique_ptr<Expression> &ep, const vector<Colu
 }
 } // namespace ops_detail
 
-bool TryExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &node, const ColumnDataCollection &in_coll,
-                                          const vector<ColumnBinding> &ib, ColumnDataCollection &out_coll) {
+bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &node, const ColumnDataCollection &in_coll,
+                                       const vector<ColumnBinding> &ib, ColumnDataCollection &out_coll) {
     const auto &ot = out_coll.Types(), &st = in_coll.Types();
     if (IsForcedGpuExprVariant(state.forced_variant) || in_coll.ColumnCount() != ib.size() || !ValidateHostProjOutputs(node, ot)) return false;
     if (!in_coll.Count()) return true;
@@ -120,7 +121,8 @@ bool TryExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNod
     ColumnDataScanState ss; in_coll.InitializeScan(ss); DataChunk sc, oc, ic, ec; in_coll.InitializeScanChunk(sc); oc.InitializeEmpty(ot);
     ColumnDataAppendState as; out_coll.InitializeAppend(as); ExpressionExecutor ex(state.exec_ctx.client);
     for (size_t i = 0u; i < rew.size(); ++i) ex.AddExpression(*rew[i]);
-    if (!ut.empty()) ic.InitializeEmpty(ut); if (!et.empty()) ec.Initialize(Allocator::Get(state.exec_ctx.client), et);
+    if (!ut.empty()) { ic.InitializeEmpty(ut); }
+    if (!et.empty()) { ec.Initialize(Allocator::Get(state.exec_ctx.client), et); }
     while (in_coll.Scan(ss, sc)) {
         if (!rew.empty()) { for (size_t i = 0u; i < used.size(); ++i) ic.data[i].Reference(sc.data[used[i]]); ic.SetCardinality(sc.size()); ec.Reset(); ex.Execute(ic, ec); state.stats.host_projection_rows += ic.size(); }
         size_t ep = 0u; for (size_t i = 0u; i < node.expressions.size(); ++i) oc.data[i].Reference(ps[i] >= 0LL ? sc.data[static_cast<idx_t>(ps[i])] : ec.data[ep++]);
@@ -129,8 +131,10 @@ bool TryExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNod
     return true;
 }
 
-bool TryExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &in, ColumnDataCollection &out_coll) {
-    if (IsHostBackedTable(in)) { auto c = GetHostBackedCollection(state, in); return c && TryExecuteHostProjectionOnCollection(state, node, *c, in.bindings, out_coll); }
+bool TryExecuteHostProjectionOnCollection(ExecRuntimeState &s, const ExecNode &n, const ColumnDataCollection &ic, const vector<ColumnBinding> &ib, ColumnDataCollection &oc) { return ExecuteHostProjectionOnCollection(s, n, ic, ib, oc); } // ZT-TEMP-ALIAS
+
+bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &in, ColumnDataCollection &out_coll) {
+    if (IsHostBackedTable(in)) { auto c = GetHostBackedCollection(state, in); return c && ExecuteHostProjectionOnCollection(state, node, *c, in.bindings, out_coll); }
     size_t nt = 0u;
     if (in.has_filter_bitmask || !in.row_count || in.row_count > static_cast<uint64_t>(STANDARD_VECTOR_SIZE) ||
         node.expressions.size() < 16u || IsForcedGpuExprVariant(state.forced_variant) || !ValidateHostProjOutputs(node, out_coll.Types(), &nt) || nt < 8u) return false;
