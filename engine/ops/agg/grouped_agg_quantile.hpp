@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and interpolation changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure native GPU O(N) Radix Histogram-Select (Ungrouped), 1-Pass Counting-Scatter +
 // SMEM Bitonic / Async Per-Group Radix Sort (Grouped), Multi-Quantile Batching,
 // and Portable Block-Prefix Compaction for QUANTILE_CONT / QUANTILE_DISC / MEDIAN.
 // 100% AMD ROCm HIP + NVIDIA CUDA portable (pure __syncthreads(), wave32/wave64 safe).
 #pragma once
 
-#include "common/semantics/quantile_rank.hpp"
+#include "common/semantics/quantile_wide.hpp"
 
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/grouped_agg_bivariate.hpp"
@@ -141,35 +141,6 @@ __device__ inline double SignedI192ToDouble(uint64_t lo, uint64_t hi_u, uint64_t
            static_cast<double>(hi_u) * kTwo64 + static_cast<double>(lo);
 }
 
-__device__ inline tenzza::runtime::semantics::SignedI128 DoubleTruncToSignedI128(double x) {
-    constexpr double kTwo64 = 18446744073709551616.0;
-    const bool neg = (x < 0.0);
-    const double ax = neg ? -x : x;
-    const double hi_d = floor(ax / kTwo64);
-    const uint64_t hi_u = static_cast<uint64_t>(hi_d);
-    const double rem = ax - static_cast<double>(hi_u) * kTwo64;
-    const uint64_t lo_u = (rem >= 0.0) ? static_cast<uint64_t>(rem) : 0ULL;
-    tenzza::runtime::semantics::SignedI128 mag{lo_u, static_cast<int64_t>(hi_u)};
-    if (neg) {
-        tenzza::runtime::semantics::SignedI128 out{};
-        (void)tenzza::runtime::semantics::CheckedNegI128(mag, out);
-        return out;
-    }
-    return mag;
-}
-
-__device__ inline tenzza::runtime::semantics::SignedI128 InterpolateI128Trunc(tenzza::runtime::semantics::SignedI128 s_lo,
-                                                                  tenzza::runtime::semantics::SignedI128 s_hi,
-                                                                  double frac) {
-    if (frac <= 0.0 || (s_lo.lo == s_hi.lo && s_lo.hi == s_hi.hi)) return s_lo;
-    if (frac >= 1.0) return s_hi;
-    // Exact DuckDB 1.3.0 CastInterpolation::Interpolate<hugeint_t>:
-    //   Hugeint::Convert(Hugeint::Cast<double>(lo) * (1.0 - d) + Hugeint::Cast<double>(hi) * d)
-    const double lo_d = SignedI128ToDouble(s_lo);
-    const double hi_d = SignedI128ToDouble(s_hi);
-    return DoubleTruncToSignedI128(lo_d * (1.0 - frac) + hi_d * frac);
-}
-
 __host__ __device__ inline void ComputeQuantileContBounds(uint32_t n, double q, uint8_t desc,
                                                           uint32_t &lo_out, uint32_t &hi_out,
                                                           double &frac_out) {
@@ -284,15 +255,17 @@ __device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_
     if (InterpolateInt64QuantileContDev(src_dtype, dst_dtype, k_lo, k_hi, frac, dst, idx)) {
         return;
     }
-    if (k_lo == k_hi) {
-        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
-        return;
-    }
     if (dst_dtype == TENZZA_DTYPE_I128) {
         const auto s_lo = DecodeOrderKey64AsI128(src_dtype, k_lo);
         const auto s_hi = DecodeOrderKey64AsI128(src_dtype, k_hi);
-        const auto res = InterpolateI128Trunc(s_lo, s_hi, frac);
+        tenzza::common::semantics::SignedI128 res{};
+        // Endpoints decoded from at most 64 bits cannot exceed the I128 range.
+        (void)tenzza::common::quantile::InterpolateWideDecimal(s_lo, s_hi, frac, res);
         static_cast<TenzzaI128 *>(dst)[idx] = TenzzaI128{res.lo, res.hi};
+        return;
+    }
+    if (k_lo == k_hi) {
+        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
     }
     const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
@@ -1053,7 +1026,8 @@ __global__ void ExtFinalizeQuantile128Kernel(GaggDeviceCol val_col, const uint32
                                              const uint32_t *d_grp_end_or_null,
                                              uint32_t single_group_n, uint64_t out_groups,
                                              uint8_t is_cont, TenzzaAggExtSpec spec, void *dst_data, int32_t dst_dtype,
-                                             uint64_t *dst_valid, uint32_t *d_any_null) {
+                                             uint64_t *dst_valid, uint32_t *d_any_null,
+                                             uint32_t *d_overflow) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -1073,7 +1047,7 @@ __global__ void ExtFinalizeQuantile128Kernel(GaggDeviceCol val_col, const uint32
                 if (dst_dtype == TENZZA_DTYPE_I128) {
                     static_cast<TenzzaI128 *>(dst_data)[g] = TenzzaI128{v.lo, v.hi};
                 } else if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
-                    WriteF64Dst(dst_data, dst_dtype, g, SignedI128ToDouble(v));
+                    WriteF64Dst(dst_data, dst_dtype, g, tenzza::common::semantics::WideToDouble(v));
                 } else {
                     WriteRawBitsIntDst(dst_data, dst_dtype, g, v.lo);
                 }
@@ -1086,20 +1060,22 @@ __global__ void ExtFinalizeQuantile128Kernel(GaggDeviceCol val_col, const uint32
                 const auto v_lo = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + lo_i]);
                 const auto v_hi = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + hi_i]);
                 if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
-                    const double d_lo = SignedI128ToDouble(v_lo);
-                    const double d_hi = SignedI128ToDouble(v_hi);
-                    const double res =
-                        (lo_i == hi_i || frac <= 0.0) ? d_lo : (d_lo + frac * (d_hi - d_lo));
-                    WriteF64Dst(dst_data, dst_dtype, g, res);
+                    WriteF64Dst(dst_data, dst_dtype, g, tenzza::common::quantile::InterpolateWide(v_lo, v_hi, frac));
+                    vf = 1u;
                 } else {
-                    const auto res = InterpolateI128Trunc(v_lo, v_hi, frac);
-                    if (dst_dtype == TENZZA_DTYPE_I128) {
-                        static_cast<TenzzaI128 *>(dst_data)[g] = TenzzaI128{res.lo, res.hi};
+                    tenzza::common::semantics::SignedI128 res{};
+                    if (!tenzza::common::quantile::InterpolateWideDecimal(v_lo, v_hi, frac, res)) {
+                        atomicExch(d_overflow, 1u);
+                        ZeroSingleDstSlot(dst_data, dst_dtype, g);
                     } else {
-                        WriteRawBitsIntDst(dst_data, dst_dtype, g, res.lo);
+                        if (dst_dtype == TENZZA_DTYPE_I128) {
+                            static_cast<TenzzaI128 *>(dst_data)[g] = TenzzaI128{res.lo, res.hi};
+                        } else {
+                            WriteRawBitsIntDst(dst_data, dst_dtype, g, res.lo);
+                        }
+                        vf = 1u;
                     }
                 }
-                vf = 1u;
             }
         }
         PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);

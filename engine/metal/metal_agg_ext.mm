@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and interpolation changes are licensed under LicenseRef-MITNAR-1.0.
 // Native Apple Silicon UMA implementation of tenzza_agg_eval_ext covering all 47
 // TenzzaAggOpKind operations (including bit-exact DuckDB 1.3.0 HLL++ APPROX_COUNT_DISTINCT,
 // PRODUCT, ENTROPY, Welford VAR/STDDEV/CORR/COVAR, Kahan FSUM/FAVG, QUANTILE_CONT/DISC,
 // ARG_MIN/MAX[_NULL], SUM/AVG_DISTINCT, AVG_DISCRETE, AVG_TIMETZ, AVG_INTERVAL).
-#include "common/semantics/quantile_rank.hpp"
+#include "common/semantics/quantile_wide.hpp"
 #include "metal_context.hpp"
 #include "metal_memory.hpp"
 #include "metal_varchar_store.hpp"
@@ -1349,7 +1349,21 @@ int32_t evalAggExt(const TenzzaTableDesc *input, const TenzzaAggPlanDesc *plan,
                 const uint32_t loOff = (frnD <= 0.0) ? 0u : ((frnD >= maxPos) ? (n - 1u) : uint32_t(frnD));
                 const uint32_t hiOff = (crnD <= 0.0) ? 0u : ((crnD >= maxPos) ? (n - 1u) : uint32_t(crnD));
                 const double frac = rn - double(loOff);
-                if (isFloatDType(dst.dtype)) {
+                if (vc.view.dtype == TENZZA_DTYPE_I128 &&
+                    (dst.dtype == TENZZA_DTYPE_I128 || isFloatDType(dst.dtype))) {
+                    SemI128 lo{}, hi{};
+                    if (!vc.readRaw16(vals[loOff], lo.lo, lo.hi) ||
+                        !vc.readRaw16(vals[hiOff], hi.lo, hi.hi)) return TENZZA_AGG_ERR_INVALID_ARG;
+                    if (dst.dtype == TENZZA_DTYPE_I128) {
+                        SemI128 result{};
+                        if (!tenzza::common::quantile::InterpolateWideDecimal(lo, hi, frac, result))
+                            return TENZZA_AGG_ERR_OVERFLOW;
+                        const TenzzaI128 raw{result.lo, result.hi};
+                        std::memcpy(static_cast<uint8_t *>(dst.d_data) + g * sizeof(raw), &raw, sizeof(raw));
+                    } else {
+                        writeF64Out(dst.d_data, dst.dtype, g, tenzza::common::quantile::InterpolateWide(lo, hi, frac));
+                    }
+                } else if (isFloatDType(dst.dtype)) {
                     double loV = 0.0, hiV = 0.0;
                     vc.readF64(vals[loOff], loV);
                     loV = (vc.view.dtype == TENZZA_DTYPE_F32)

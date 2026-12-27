@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+// The shared conversion change is licensed under LicenseRef-MITNAR-1.0.
 // Full-width variants for the E4 interpreter. Never rescale a decimal through double.
 #pragma once
 
 #include "expr/expr_logical_cast.hpp"
+#include "common/semantics/wide_numeric.hpp"
 
 namespace tenzza::expr::cast {
 
@@ -12,20 +14,8 @@ TENZZA_SEM_HD inline SignedI128 Power128(uint8_t exponent) {
     return SignedI128{lo, static_cast<int64_t>(hi)};
 }
 
-TENZZA_SEM_HD inline bool DoubleToWide(double v, SignedI128 &out) {
-    constexpr double limit = 170141183460469231731687303715884105728.0;
-    constexpr double base = 18446744073709551616.0;
-    if (!(v > -limit && v < limit)) return false;
-    const double mag = v < 0 ? -v : v;
-    const double upper = tenzza::expr::FloorF64(mag / base);
-    out = SignedI128{static_cast<uint64_t>(mag - upper * base), static_cast<int64_t>(upper)};
-    return v >= 0 || tenzza::runtime::semantics::CheckedNegI128(out, out);
-}
-
-TENZZA_SEM_HD inline double WideToDouble(SignedI128 x) {
-    if (x.hi == -1) return -static_cast<double>(~x.lo) - 1.0;
-    return static_cast<double>(x.lo) + static_cast<double>(x.hi) * 18446744073709551616.0;
-}
+using tenzza::common::semantics::DoubleToWide;
+using tenzza::common::semantics::WideToDouble;
 
 TENZZA_SEM_HD inline void DivModPositive(SignedI128 x, SignedI128 d, SignedI128 &q, SignedI128 &r) {
     uint64_t q_hi = 0, r_hi = 0;

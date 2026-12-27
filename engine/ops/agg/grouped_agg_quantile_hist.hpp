@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and interpolation changes are licensed under LicenseRef-MITNAR-1.0.
 // Grouped Small-G (2 <= G <= 64) O(N) Radix Histogram-Select Quantiles.
 // Eliminates O(N) full-table counting-scatter + 100M radix sort by computing
 // per-group 256-bin top-byte histograms, jumping directly over identical leading
@@ -63,15 +63,17 @@ __device__ __forceinline__ void WriteQuantileCont64NoFma(
     if (InterpolateInt64QuantileContDev(src_dtype, dst_dtype, k_lo, k_hi, frac, dst, idx)) {
         return;
     }
-    if (k_lo == k_hi) {
-        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
-        return;
-    }
     if (dst_dtype == TENZZA_DTYPE_I128) {
         const auto s_lo = DecodeOrderKey64AsI128(src_dtype, k_lo);
         const auto s_hi = DecodeOrderKey64AsI128(src_dtype, k_hi);
-        const auto res = InterpolateI128Trunc(s_lo, s_hi, frac);
+        tenzza::common::semantics::SignedI128 res{};
+        // Endpoints decoded from at most 64 bits cannot exceed the I128 range.
+        (void)tenzza::common::quantile::InterpolateWideDecimal(s_lo, s_hi, frac, res);
         static_cast<TenzzaI128 *>(dst)[idx] = TenzzaI128{res.lo, res.hi};
+        return;
+    }
+    if (k_lo == k_hi) {
+        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
         return;
     }
     const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);

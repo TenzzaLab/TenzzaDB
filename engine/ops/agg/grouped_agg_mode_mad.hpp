@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The quantile ranking changes are licensed under LicenseRef-MITNAR-1.0.
+// The quantile ranking and interpolation changes are licensed under LicenseRef-MITNAR-1.0.
 // Pure native GPU Ungrouped Histogram-Select, Packed-Sort, Counting-Scatter,
 // and Unified Multi-Quantile Batch Host Drivers.
 // 100% AMD ROCm HIP + NVIDIA CUDA portable (pure __syncthreads(), wave32/wave64 safe).
@@ -1184,9 +1184,11 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
         return TENZZA_AGG_OK;
     }
 
+    // One overflow flag follows the per-quantile nulls in the existing status transfer.
+    const size_t status_bytes = (static_cast<size_t>(q_count) + 1u) * sizeof(uint32_t);
     DeviceBuf d_any_nulls(stream);
-    if (!d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker) ||
-        HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, static_cast<size_t>(q_count) * sizeof(uint32_t),
+    if (!d_any_nulls.Alloc(status_bytes, &tracker) ||
+        HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, status_bytes,
                                stream))) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
@@ -1198,17 +1200,18 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
         ExtFinalizeQuantile128Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
             ad.val_col, d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups, is_cont,
             es, dst.d_data, dst.dtype, dst.d_valid_bits,
-            d_any_nulls.As<uint32_t>() + qi);
+            d_any_nulls.As<uint32_t>() + qi, d_any_nulls.As<uint32_t>() + q_count);
         if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    uint32_t h_nulls[TENZZA_AGG_MAX_AGGS]{};
+    uint32_t h_nulls[TENZZA_AGG_MAX_AGGS + 1u]{};
     if (HipFail(hipMemcpyAsync(h_meta, d_any_nulls.ptr,
-                               static_cast<size_t>(q_count) * sizeof(uint32_t),
+                               status_bytes,
                                hipMemcpyDeviceToHost, stream)) ||
         !SyncExtStream(stream)) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    std::memcpy(h_nulls, h_meta, static_cast<size_t>(q_count) * sizeof(uint32_t));
+    std::memcpy(h_nulls, h_meta, status_bytes);
+    if (h_nulls[q_count]) return TENZZA_AGG_ERR_OVERFLOW;
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         destinations[orig].row_count = out_groups;

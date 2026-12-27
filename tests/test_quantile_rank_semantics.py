@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LicenseRef-MITNAR-1.0
-"""DuckDB 1.3 discrete rank boundaries for typed probabilities and mixed aggregate plans."""
+"""DuckDB 1.3 quantile ranks and interpolation across typed and mixed aggregate plans."""
 import os
 from pathlib import Path
 
@@ -39,7 +39,18 @@ CREATE TABLE amounts AS SELECT g, x::DECIMAL(18,0) AS x, y::DECIMAL(18,2) AS y,
        (5, 9007199254740991, 90071992547409.91, 1.1),
        (5, 9007199254740993, 90071992547409.93, 1.2),
        (5, 9007199254740997, 90071992547409.97, 1.8)
-) a(g,x,y,z)
+) a(g,x,y,z);
+CREATE TABLE wide_amounts AS
+SELECT g, id, v::DECIMAL(38,0) AS x FROM (VALUES
+       (0,0,'9007199254740993'), (0,1,'9007199254740993'),
+       (1,0,'-9007199254740994'), (1,1,'-9007199254740994'),
+       (2,0,'18446744073709551617'), (2,1,'18446744073709551617'),
+       (3,0,'-18446744073709551620'), (3,1,'-18446744073709551620'),
+       (4,0,'1234567890123456789012345678901'), (4,1,'1234567890123456789012345689012'),
+       (5,0,'-15'), (5,1,'10'), (6,0,NULL),
+       (7,0,'9007199254740993'), (7,1,'9007199254740993'), (7,2,'9007199254740993'),
+       (8,0,'-9007199254740993'), (8,1,'9007199254740997')
+) a(g,id,v)
 """
 
 # Keep DECIMAL and binary64 literal tests in separate statements. The
@@ -65,6 +76,13 @@ _QUERIES = [
     "SELECT quantile_disc(x, 0.55::DECIMAL(38,38)) FILTER (WHERE x IS NULL) FROM points",
     "SELECT (SELECT quantile_disc(x,0.55) FROM points WHERE g=1), "
     "(SELECT quantile_disc(x,0.55::DOUBLE) FROM points WHERE g=1)",
+    "SELECT g, median(x), quantile_cont(x,0.5), quantile_disc(x,0.5), mad(x) "
+    "FROM wide_amounts GROUP BY g ORDER BY g",
+    "SELECT g, quantile_cont(x,[0,0.25,0.5,0.75,1]), quantile_cont(x,[-0.5,-0.75]), "
+    "quantile_disc(x,[0.25,0.5,0.75]) FROM wide_amounts GROUP BY g ORDER BY g",
+    "SELECT quantile_cont(x,0.5), quantile_cont(x,[0,0.5,1]), mad(x) FROM wide_amounts WHERE g=2",
+    "SELECT g, median(x) FILTER (WHERE id=0), quantile_cont(x::DECIMAL(38,4),0.5), "
+    "quantile_cont(x::HUGEINT,0.25) FROM wide_amounts GROUP BY g ORDER BY g",
     "SELECT quantile_cont(x,0.5), median(x), quantile_cont(x,[0,0.25,0.5,0.75,1]), mad(x) "
     "FROM amounts WHERE g=0",
     "SELECT g, quantile_cont(x,0.5), median(x), median(y), quantile_cont(x,0), "
@@ -94,6 +112,12 @@ def test_quantile_rank_semantics(tmp_path: Path, monkeypatch, disabled: bool):
         expected = [ref.execute(sql).fetchall() for sql in _QUERIES]
         assert expected[0][0] == (0, 6, 86, 55)
         assert expected[1][0] == (0, 6, 86, 54)
+        # Two equal endpoints still interpolate on a fractional rank. An
+        # integer rank selects the original value, even beyond binary64.
+        wide = expected[-8]
+        assert wide[0] == (0, 9007199254740992, 9007199254740992, 9007199254740993, 1)
+        assert wide[2][1] == 1 << 64
+        assert wide[7][1] == 9007199254740993
         assert expected[-4][0][0] == 9007199254740992
         assert expected[-4][0][2][0] == 9007199254740993
         assert expected[-4][0][3] == 2
