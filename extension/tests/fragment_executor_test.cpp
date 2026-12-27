@@ -20,7 +20,6 @@
 #include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
-#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -1133,17 +1132,25 @@ void RunZt09OwnerTagAqeAndExprPlanUnitTests() {
         rcfg.min_morsel_rows = kAqeRowGroupRows;
         rcfg.max_retries = 3u;
         uint32_t cleanups = 0u;
+        std::vector<uint64_t> observed_morsels;
         bool exhausted_rethrow = false;
         try {
             (void)drv.ExecuteWithOverflowRetry(
                 rcfg,
-                [](uint64_t, uint32_t) { throw GpuVramBudgetExceeded(64ULL << 20, 1ULL, "exhausted"); },
+                [&](uint64_t morsel_rows, uint32_t) {
+                    observed_morsels.push_back(morsel_rows);
+                    throw GpuVramBudgetExceeded(64ULL << 20, 1ULL, "exhausted");
+                },
                 [&]() { ++cleanups; });
         } catch (const GpuVramBudgetExceeded &) {
             exhausted_rethrow = true;
         }
-        CHECK_TRUE(exhausted_rethrow && cleanups >= 3u && !drv.RecordedTriggers().empty(),
-                   "ExecuteWithOverflowRetry halves morsels, cleans up temp buffers, and fails closed on exhaustion");
+        CHECK_TRUE(exhausted_rethrow && cleanups == 3u && observed_morsels.size() == 3u &&
+                       observed_morsels[0] == kAqeRowGroupRows * 4ULL &&
+                       observed_morsels[1] == kAqeRowGroupRows * 2ULL &&
+                       observed_morsels[2] == kAqeRowGroupRows &&
+                       !drv.RecordedTriggers().empty(),
+                   "ExecuteWithOverflowRetry halves morsels (4*RG->2*RG->1*RG), cleans up temp buffers, and fails closed");
     }
 
     // 4. Zero-Try* dispatch enums + PhysicalExprPlan compilation & fail-closed completeness sanity.

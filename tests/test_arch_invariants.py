@@ -57,7 +57,7 @@ def _strip_c_comments(text: str) -> str:
     def _repl(match: re.Match[str]) -> str:
         tok = match.group(0)
         if tok.startswith("/"):
-            return "\n" * tok.count("\n")
+            return " " + ("\n" * tok.count("\n"))
         return tok
 
     return _COMMENT_OR_STRING_RE.sub(_repl, text)
@@ -701,6 +701,7 @@ def test_engine_common_pure_host_cxx20_and_purity_sc12() -> None:
         [
             "c++",
             "-std=c++20",
+            "-O2",
             "-Wall",
             "-Wextra",
             "-Werror",
@@ -1048,6 +1049,7 @@ _SC19A_TOK_RE = re.compile(
 _SC19A_TRY_NAME_RE = re.compile(r"^Try[A-Z][A-Za-z0-9_]*$")
 _SC19A_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SC19A_MACRO_TRY_DEF_RE = re.compile(r"^\s*#\s*define\s+(Try[A-Z][A-Za-z0-9_]*)\b", re.M)
+_SC19A_LAMBDA_TRY_DEF_RE = re.compile(r"\b(Try[A-Z][A-Za-z0-9_]*)\s*(?<![=!<>])=\s*\[")
 _SC19A_CTRL_FLOW_KW = frozenset(
     {
         "return",
@@ -1087,13 +1089,44 @@ _SC19A_EXPR_ONLY_OPS = frozenset(
         "?",
         ",",
         "<<",
-        ">>",
         ".",
         "->",
     }
 )
 _SC19A_TRAILING_QUAL_KW = frozenset({"const", "volatile", "override", "final", "mutable"})
 _SC19A_DECLTYPE_KW = frozenset({"decltype", "typeof", "__typeof__", "__attribute__"})
+_SC19A_BUILTIN_TYPE_KW = frozenset(
+    {
+        "bool",
+        "void",
+        "char",
+        "short",
+        "int",
+        "long",
+        "float",
+        "double",
+        "signed",
+        "unsigned",
+        "auto",
+        "wchar_t",
+        "char8_t",
+        "char16_t",
+        "char32_t",
+        "size_t",
+        "ssize_t",
+        "ptrdiff_t",
+        "int8_t",
+        "uint8_t",
+        "int16_t",
+        "uint16_t",
+        "int32_t",
+        "uint32_t",
+        "int64_t",
+        "uint64_t",
+        "idx_t",
+    }
+)
+_SC19_EXECUTOR_SUFFIXES = frozenset({".hpp", ".h", ".cpp", ".cc"})
 
 
 def _strip_comments_and_mask_strings(text: str) -> str:
@@ -1101,7 +1134,7 @@ def _strip_comments_and_mask_strings(text: str) -> str:
         tok = match.group(0)
         nl = "\n" * tok.count("\n")
         if tok.startswith("/"):
-            return nl
+            return " " + nl
         if tok.startswith("'"):
             return "''" + nl
         return '""' + nl
@@ -1129,12 +1162,55 @@ def _tokenize_cpp_without_preprocessor(cleaned: str) -> list[tuple[str, int]]:
     return tokens
 
 
+def _param_list_looks_like_decl(param_toks: list[str]) -> bool:
+    """Return True if a (...) token slice resembles C++ parameter declarations rather than call args."""
+    if not param_toks:
+        return False
+    # Split on top-level commas
+    items: list[list[str]] = []
+    cur: list[str] = []
+    pd = 0
+    ad = 0
+    for pt in param_toks:
+        if pt == "(":
+            pd += 1
+        elif pt == ")":
+            pd = max(0, pd - 1)
+        elif pt == "<":
+            ad += 1
+        elif pt == ">":
+            ad = max(0, ad - 1)
+        elif pt == ">>" and ad > 0:
+            ad = max(0, ad - 2)
+        elif pt == "," and pd == 0 and ad == 0:
+            items.append(cur)
+            cur = []
+            continue
+        cur.append(pt)
+    if cur:
+        items.append(cur)
+
+    for item in items:
+        if not item:
+            continue
+        if any(tok in ("const", "volatile", "*", "&", "&&", "::") for tok in item):
+            return True
+        if item[0] in _SC19A_BUILTIN_TYPE_KW:
+            return True
+        # Two consecutive bare identifiers (e.g. `Foo x`) indicate a typed parameter declaration
+        if len(item) >= 2 and _SC19A_IDENT_RE.match(item[0]) and _SC19A_IDENT_RE.match(item[1]):
+            return True
+    return False
+
+
 def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
-    """Return (lineno, kind, name) for C++ Try[A-Z]* function defs/decls/macros (0 call FPs)."""
+    """Return (lineno, kind, name) for C++ Try[A-Z]* function defs/decls/macros/lambdas (0 call FPs)."""
     cleaned = _strip_comments_and_mask_strings(text)
     hits: list[tuple[int, str, str]] = []
     for m in _SC19A_MACRO_TRY_DEF_RE.finditer(cleaned):
         hits.append((_line_number(cleaned, m.start()), "macro", m.group(1)))
+    for m in _SC19A_LAMBDA_TRY_DEF_RE.finditer(cleaned):
+        hits.append((_line_number(cleaned, m.start()), "lambda", m.group(1)))
 
     toks = _tokenize_cpp_without_preprocessor(cleaned)
     n = len(toks)
@@ -1156,7 +1232,7 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
         if pdepth != 0 or bdepth != 0 or not _SC19A_TRY_NAME_RE.match(tok):
             continue
 
-        # Optional template args <...> followed by '('
+        # Optional template args <...> (including nested `>>`) followed by '('
         j = i + 1
         if j < n and toks[j][0] == "<":
             ad = 0
@@ -1166,6 +1242,11 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
                     ad += 1
                 elif t == ">":
                     ad -= 1
+                    if ad <= 0:
+                        j += 1
+                        break
+                elif t == ">>" and ad > 0:
+                    ad = max(0, ad - 2)
                     if ad == 0:
                         j += 1
                         break
@@ -1234,6 +1315,8 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
                         ad2 += 1
                     elif tt == ">":
                         ad2 = max(0, ad2 - 1)
+                    elif tt == ">>" and ad2 > 0:
+                        ad2 = max(0, ad2 - 2)
                     elif pd2 == 0 and ad2 == 0 and tt in ("{", ";", "="):
                         break
                     m += 1
@@ -1257,18 +1340,21 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
         else:
             continue
 
-        # Walk back over optional Scope<T>:: qualifier chain before TryName
+        # Walk back over optional Scope<T>:: qualifier chain before TryName (including nested `>>`)
         name_start = i
         while name_start >= 2 and toks[name_start - 1][0] == "::":
             q = name_start - 2
-            if toks[q][0] == ">":
+            if toks[q][0] in (">", ">>"):
                 ad = 0
                 while q >= 0:
-                    if toks[q][0] == ">":
+                    qt = toks[q][0]
+                    if qt == ">>":
+                        ad += 2
+                    elif qt == ">":
                         ad += 1
-                    elif toks[q][0] == "<":
+                    elif qt == "<":
                         ad -= 1
-                        if ad == 0:
+                        if ad <= 0:
                             q -= 1
                             break
                     q -= 1
@@ -1283,7 +1369,7 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
         if name_start >= 1 and toks[name_start - 1][0] in (".", "->"):
             continue
 
-        # Collect prefix tokens back to statement boundary at depth 0
+        # Collect prefix tokens back to statement boundary at depth 0 (handling nested `>>`)
         s = name_start - 1
         pd_b = 0
         bd_b = 0
@@ -1302,6 +1388,8 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
                 if bd_b == 0:
                     break
                 bd_b -= 1
+            elif t == ">>":
+                ad_b += 2
             elif t == ">":
                 ad_b += 1
             elif t == "<":
@@ -1315,17 +1403,23 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
         if not prefix:
             continue
 
-        # Skip leading template<...> or [[...]] attributes
+        # Skip leading template<...> (including nested `>>`) or [[...]] attributes
         pi = 0
         while pi < len(prefix):
             if prefix[pi] == "template" and pi + 1 < len(prefix) and prefix[pi + 1] == "<":
                 pi += 1
                 ad2 = 0
                 while pi < len(prefix):
-                    if prefix[pi] == "<":
+                    pt = prefix[pi]
+                    if pt == "<":
                         ad2 += 1
-                    elif prefix[pi] == ">":
+                    elif pt == ">":
                         ad2 -= 1
+                        if ad2 <= 0:
+                            pi += 1
+                            break
+                    elif pt == ">>" and ad2 > 0:
+                        ad2 = max(0, ad2 - 2)
                         if ad2 == 0:
                             pi += 1
                             break
@@ -1348,12 +1442,13 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
         if not ret_toks:
             continue
 
-        # Reject expression/control-flow prefixes
+        # Reject expression/control-flow prefixes (and chained `&&`/`&` before final token)
         bad = False
         pd2 = 0
         ad2 = 0
         last_top: str | None = None
-        for rt in ret_toks:
+        last_idx = len(ret_toks) - 1
+        for idx_r, rt in enumerate(ret_toks):
             if rt == "(":
                 pd2 += 1
                 continue
@@ -1366,13 +1461,27 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
                 ad2 += 1
                 continue
             if rt == ">":
-                ad2 = max(0, ad2 - 1)
-                if ad2 == 0:
-                    last_top = ">"
-                continue
+                if ad2 > 0:
+                    ad2 -= 1
+                    if ad2 == 0:
+                        last_top = ">"
+                    continue
+                bad = True
+                break
+            if rt == ">>":
+                if ad2 > 0:
+                    ad2 = max(0, ad2 - 2)
+                    if ad2 == 0:
+                        last_top = ">"
+                    continue
+                bad = True
+                break
             if pd2 > 0 or ad2 > 0:
                 continue
             if rt in _SC19A_CTRL_FLOW_KW or rt in _SC19A_EXPR_ONLY_OPS:
+                bad = True
+                break
+            if rt in ("&&", "&") and idx_r != last_idx:
                 bad = True
                 break
             if rt[0].isdigit():
@@ -1400,23 +1509,23 @@ def _find_try_func_defs_and_decls(text: str) -> list[tuple[int, str, str]]:
         if last_top not in (">", "*", "&", "&&", ")") and not _SC19A_IDENT_RE.match(last_top):
             continue
 
-        # Distinguish short-circuit `cond && TryFoo(x);` from rvalue-ref decl `T &&TryFoo(int x);`
-        if kind == "decl" and last_top == "&&" and len(ret_toks) == 2:
-            param_toks = [toks[idx][0] for idx in range(j + 1, rparen)]
-            has_type_like_param = any(pt in ("const", "*", "&", "::") for pt in param_toks)
-            if not has_type_like_param:
-                continue
+        # Distinguish short-circuit `cond && TryFoo(a, b);` from ref decl `int &&TryFoo(int x);`
+        if kind == "decl" and last_top in ("&", "&&") and len(ret_toks) == 2:
+            if ret_toks[0] not in _SC19A_BUILTIN_TYPE_KW:
+                param_toks = [toks[idx][0] for idx in range(j + 1, rparen)]
+                if not _param_list_looks_like_decl(param_toks):
+                    continue
 
         hits.append((lineno, kind, tok))
     return hits
 
 
 def test_zero_try_route_probing_in_executor_sc19a() -> None:
-    """Enforce SC-19a: 0 Try[A-Z]* function defs/decls and 0 ZT-TEMP-ALIAS lines in executor/."""
+    """Enforce SC-19a: 0 Try[A-Z]* function defs/decls/lambdas and 0 ZT-TEMP-ALIAS in executor/."""
     exec_dir = REPO_ROOT / "extension" / "src" / "executor"
     assert exec_dir.is_dir(), "extension/src/executor directory is missing"
-    files = list(_iter_source_files(exec_dir, frozenset({".hpp", ".cpp"})))
-    assert files, "No .hpp/.cpp files found under extension/src/executor/**"
+    files = list(_iter_source_files(exec_dir, _SC19_EXECUTOR_SUFFIXES))
+    assert files, "No .hpp/.h/.cpp/.cc files found under extension/src/executor/**"
 
     try_violations: list[str] = []
     alias_violations: list[str] = []
@@ -1433,7 +1542,7 @@ def test_zero_try_route_probing_in_executor_sc19a() -> None:
             try_violations.append(f"{rel}:{lineno}: [{kind}] {name}")
 
     assert not try_violations, (
-        "SC-19a violation: Try[A-Z]* function definitions/declarations forbidden in "
+        "SC-19a violation: Try[A-Z]* function definitions/declarations/lambdas forbidden in "
         "extension/src/executor/**:\n" + "\n".join(try_violations)
     )
     assert not alias_violations, (
@@ -1449,7 +1558,12 @@ def test_zero_try_route_probing_in_executor_sc19a() -> None:
 _SC19B_STATIC_ESTIMATE_RE = re.compile(
     r"\b(?:estimated_cardinality|has_estimated_cardinality|est_ndv|est_max_ndv|selectivity)\b"
 )
-_SC19B_EXEMPT_FILENAMES = frozenset({"explain_analyze.hpp", "explain_analyze.cpp"})
+_SC19B_EXEMPT_RELPATHS = frozenset(
+    {
+        "extension/src/executor/explain_analyze.hpp",
+        "extension/src/executor/explain_analyze.cpp",
+    }
+)
 
 
 def _find_static_estimate_hits(text: str) -> list[tuple[int, str]]:
@@ -1464,17 +1578,17 @@ def test_zero_static_estimates_in_executor_sc19b() -> None:
     """Enforce SC-19b: 0 static planner estimate reads in extension/src/executor/ (excl. explain_analyze)."""
     exec_dir = REPO_ROOT / "extension" / "src" / "executor"
     assert exec_dir.is_dir(), "extension/src/executor directory is missing"
-    files = list(_iter_source_files(exec_dir, frozenset({".hpp", ".cpp"})))
-    assert files, "No .hpp/.cpp files found under extension/src/executor/**"
+    files = list(_iter_source_files(exec_dir, _SC19_EXECUTOR_SUFFIXES))
+    assert files, "No .hpp/.h/.cpp/.cc files found under extension/src/executor/**"
 
     violations: list[str] = []
     for path in files:
-        if path.name in _SC19B_EXEMPT_FILENAMES:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in _SC19B_EXEMPT_RELPATHS:
             continue
         raw = _read_text_cached(path)
         if not any(tok in raw for tok in ("estimated_cardinality", "est_ndv", "est_max_ndv", "selectivity")):
             continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
         cleaned = _read_cleaned_cached(path)
         for m in _SC19B_STATIC_ESTIMATE_RE.finditer(cleaned):
             lineno = _line_number(cleaned, m.start())
@@ -1482,13 +1596,18 @@ def test_zero_static_estimates_in_executor_sc19b() -> None:
 
     assert not violations, (
         "SC-19b violation: static estimate identifiers forbidden in extension/src/executor/** "
-        "(excluding explain_analyze.{hpp,cpp}):\n" + "\n".join(violations)
+        "(excluding extension/src/executor/explain_analyze.{hpp,cpp}):\n" + "\n".join(violations)
     )
 
 
 # ---------------------------------------------------------------------------
 # SC-19c: Conservative Data-Feature AOT Gate, 6-Layer Attribution, & ExprOp Table
 # ---------------------------------------------------------------------------
+
+_SC19C_UNVERIFIED_GUARD_RE = re.compile(
+    r"(?:[!=]=\s*DataFeatureTrust::UnverifiedEstimate"
+    r"|DataFeatureTrust::UnverifiedEstimate\s*[!=]=)"
+)
 
 
 def _extract_enum_body(cleaned: str, enum_name: str) -> str:
@@ -1566,11 +1685,11 @@ def test_conservative_data_feature_aot_gate_sc19c() -> None:
 
     # Specifically verify Class-B refusal of UnverifiedEstimate in agg & join selectors
     agg_sel = _read_cleaned_cached(cost_selectors_dir / "agg_and_fusion_selectors.cpp")
-    assert re.search(r"!=\s*DataFeatureTrust::UnverifiedEstimate", agg_sel), (
+    assert _SC19C_UNVERIFIED_GUARD_RE.search(agg_sel), (
         "SC-19c violation: agg_and_fusion_selectors.cpp must refuse UnverifiedEstimate for Class B"
     )
     join_sel = _read_cleaned_cached(cost_selectors_dir / "join_cost_selectors.cpp")
-    assert re.search(r"!=\s*DataFeatureTrust::UnverifiedEstimate", join_sel), (
+    assert _SC19C_UNVERIFIED_GUARD_RE.search(join_sel), (
         "SC-19c violation: join_cost_selectors.cpp must refuse UnverifiedEstimate for Class B"
     )
 
@@ -1599,7 +1718,7 @@ _SC19D_MEMINFO_RE = re.compile(r"\b(?:hip|cuda)MemGetInfo\b")
 _SC19D_WINDIV_RE = re.compile(r"\bWinDivI128[A-Za-z0-9_]*\b")
 _SC19D_OLD_EXACT_AVG_INC_RE = re.compile(r'^\s*#\s*include\s+[<"](?:[^>"]*/)?ops/agg/exact_avg\.hpp[>"]', re.M)
 _SC19D_RAW_RADIX_SORT_RE = re.compile(
-    r"\b(?:cub::DeviceRadixSort|hipcub::DeviceRadixSort|rocprim::radix_sort)\b"
+    r"\b(?:cub::DeviceRadixSort|hipcub::DeviceRadixSort|rocprim::radix_sort[A-Za-z0-9_]*)\b"
 )
 _SC19D_DOUBLEBUFFER_RADIX_TARGETS = (
     "engine/ops/agg/grouped_agg_quantile_hist.hpp",

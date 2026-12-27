@@ -2341,6 +2341,8 @@ def test_fused_lower_upper_contains_prefix_suffix_and_kelvin_ilike(
             _assert_rows_equal(actual, expected_map[name], f"[DS={int(disable_spec)}] {name}")
     finally:
         con_gpu.close()
+
+
 def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2359,8 +2361,7 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
     oracle = duckdb.connect(":memory:", config={"threads": "2"})
     try:
         oracle.execute(setup_sql)
-        exp_a1 = sorted(oracle.execute(sql_a1).fetchall())
-        exp_mad = oracle.execute(sql_mad).fetchall()
+        exp_a1, exp_mad = sorted(oracle.execute(sql_a1).fetchall()), oracle.execute(sql_mad).fetchall()
     finally:
         oracle.close()
 
@@ -2372,11 +2373,7 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
         con.execute("SET tenzza_disable_specializations = false")
         con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
 
-        phys_text = "\n".join(
-            str(v)
-            for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql_a1).fetchall()
-            if k == "physical_plan"
-        )
+        phys_text = "\n".join(str(v) for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql_a1).fetchall() if k == "physical_plan")
         for tok in ("physical_strategies", "stages", "agg.a1_smem_direct", "distribution_policy"):
             assert tok in phys_text, f"Missing {tok!r} in EXPLAIN (FORMAT JSON):\n{phys_text}"
 
@@ -2396,8 +2393,7 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
         prof = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
         assert prof.get("dispatch") and prof.get("aot_gate_class") == "DataFeatureDependent", prof
         assert prof.get("data_feature_trust") == "HardDomainBound", prof
-        assert str(prof.get("owner_component", "")).startswith("[OWNER:"), prof
-        assert isinstance(prof.get("aqe_triggers"), list), prof
+        assert str(prof.get("owner_component", "")).startswith("[OWNER:") and isinstance(prof.get("aqe_triggers"), list), prof
 
         # DS=1 partitioned/chunked MAD must emit [OWNER:AQE_RUNTIME] trigger with 0 self-transitions
         con.execute("SET tenzza_disable_rule = ''")
@@ -2416,28 +2412,27 @@ def test_law4_six_layer_attribution_locked_status_and_aqe_triggers(
 
 
 def test_law3_conservative_aot_runtime_proof(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Law 3: UnverifiedEstimate refuses Class-B AOT; HardDomainBound & ShapeOrEncodingOnly succeed."""
+    """Law 3: low-NDV UnverifiedEstimate refuses Class-B (A1/A2) while Class-A & HardDomainBound activate."""
     device = _GPU_DEVICE
     assert device is not None
     monkeypatch.setenv("TENZZA_ASSERT_ZERO_UNEXPECTED_HOST_SCALAR", "1")
     monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
     setup_sql = (
         "CREATE TEMP TABLE law3_t AS SELECT i::INTEGER AS id, (i % 16)::TINYINT AS tiny_k, "
-        "(i % 2 = 0)::BOOLEAN AS bool_k, (i % 50000)::INTEGER AS hi_k, (i * 3 + 7)::BIGINT AS val "
-        "FROM range(100000) t(i)"
+        "((i % 16) * 100000)::INTEGER AS low_i32_k, (i * 3 + 7)::BIGINT AS val FROM range(100000) t(i)"
     )
-    sql_unv = "SELECT hi_k, SUM(val)::BIGINT AS sv FROM law3_t WHERE (val % 11) < 6 GROUP BY hi_k"
-    sql_bool = "SELECT bool_k, SUM(val)::BIGINT AS sv FROM law3_t GROUP BY bool_k"
+    sql_unv_leaf = "SELECT low_i32_k, SUM(val)::BIGINT AS sv FROM law3_t GROUP BY low_i32_k"
+    sql_unv_flt = "SELECT low_i32_k, SUM(val)::BIGINT AS sv FROM law3_t WHERE (val % 11) < 6 GROUP BY low_i32_k"
+    sql_tiny_flt = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law3_t WHERE (val % 11) < 6 GROUP BY tiny_k"
     sql_alu = "SELECT id, (val * 2 + 5)::BIGINT AS x FROM law3_t WHERE val > 100"
-    sql_sagg = "SELECT tiny_k, SUM(val)::BIGINT AS sv FROM law3_t GROUP BY tiny_k"
 
     oracle = duckdb.connect(":memory:", config={"threads": "2"})
     try:
         oracle.execute(setup_sql)
-        exp_unv = sorted(oracle.execute(sql_unv).fetchall())
-        exp_bool = sorted(oracle.execute(sql_bool).fetchall())
+        exp_ul = sorted(oracle.execute(sql_unv_leaf).fetchall())
+        exp_uf = sorted(oracle.execute(sql_unv_flt).fetchall())
+        exp_tf = sorted(oracle.execute(sql_tiny_flt).fetchall())
         exp_alu = oracle.execute(sql_alu + " ORDER BY id LIMIT 64").fetchall()
-        exp_sagg = sorted(oracle.execute(sql_sagg).fetchall())
     finally:
         oracle.close()
 
@@ -2447,39 +2442,44 @@ def test_law3_conservative_aot_runtime_proof(monkeypatch: pytest.MonkeyPatch) ->
         con.execute("SET tenzza_profile = true")
         con.execute("SET explain_output = 'all'")
         con.execute("SET tenzza_disable_specializations = false")
-
-        # 1. Unverified post-filter selectivity refuses Class-B DataFeatureDependent AOT (no cliff)
         con.execute("SET tenzza_disable_rule = 'SubtreeMultiAggRecognize'")
-        exp_unv_plan = "\n".join(
-            str(v)
-            for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql_unv).fetchall()
-            if k == "physical_plan"
-        )
-        assert "agg.a1_smem_direct" not in exp_unv_plan, exp_unv_plan
-        _assert_rows_equal(sorted(con.execute(sql_unv).fetchall()), exp_unv, "law3_unverified_post_filter")
-        prof_unv = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
-        st_unv = tenzza.status(con)
-        assert prof_unv.get("data_feature_trust") == "UnverifiedEstimate", prof_unv
-        assert prof_unv.get("aot_gate_class") != "DataFeatureDependent", prof_unv
-        assert int(st_unv.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_unv) == 0, st_unv
 
-        # 2. HardDomainBound (BOOLEAN) & ShapeOrEncodingOnly (TinyAlu, AggTinyAlu) pass with parity
-        _assert_rows_equal(sorted(con.execute(sql_bool).fetchall()), exp_bool, "law3_hard_domain_bool")
-        prof_bool = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
-        st_bool = tenzza.status(con)
-        assert prof_bool.get("data_feature_trust") == "HardDomainBound", prof_bool
-        assert int(st_bool.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_bool) == 0, st_bool
+        def _explain_phys(sql: str) -> str:
+            return "\n".join(str(v) for k, v in con.execute("EXPLAIN (FORMAT JSON) " + sql).fetchall() if k == "physical_plan")
+
+        # 1. Low-NDV (16 <= 4096) wide INTEGER on UnverifiedEstimate: Class-B (A1/A2) refused,
+        #    general agg.a4_global_hash selected, AND Class-A ShapeOrEncodingOnly (AggTinyAlu) activates.
+        p_ul = _explain_phys(sql_unv_leaf)
+        assert "agg.a1_smem_direct" not in p_ul and "agg.a2_smem_spill" not in p_ul, p_ul
+        assert "agg.a4_global_hash" in p_ul and "AOT:AggTinyAlu" in p_ul, p_ul
+        _assert_rows_equal(sorted(con.execute(sql_unv_leaf).fetchall()), exp_ul, "law3_low_ndv_unv_leaf")
+        prof_ul = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_ul = tenzza.status(con)
+        assert prof_ul.get("data_feature_trust") == "UnverifiedEstimate" and prof_ul.get("aot_gate_class") == "ShapeOrEncodingOnly", prof_ul
+        assert int(st_ul.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_ul) == 0, st_ul
+
+        # 2. Low-NDV (16 <= 4096) post-filter INTEGER also refuses Class-B (A1/A2) and runs agg.a4_global_hash.
+        p_uf = _explain_phys(sql_unv_flt)
+        assert "agg.a1_smem_direct" not in p_uf and "agg.a2_smem_spill" not in p_uf and "agg.a4_global_hash" in p_uf, p_uf
+        _assert_rows_equal(sorted(con.execute(sql_unv_flt).fetchall()), exp_uf, "law3_low_ndv_unv_filter")
+        prof_uf = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_uf = tenzza.status(con)
+        assert prof_uf.get("data_feature_trust") == "UnverifiedEstimate" and prof_uf.get("aot_gate_class") != "DataFeatureDependent", prof_uf
+        assert int(st_uf.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_uf) == 0, st_uf
+
+        # 3. Same post-filter on HardDomainBound (TINYINT) activates Class-B A1 SMEM; TinyAlu runs cleanly.
+        p_tf = _explain_phys(sql_tiny_flt)
+        assert "agg.a1_smem_direct" in p_tf, p_tf
+        _assert_rows_equal(sorted(con.execute(sql_tiny_flt).fetchall()), exp_tf, "law3_hard_domain_tinyint")
+        prof_tf = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
+        st_tf = tenzza.status(con)
+        assert prof_tf.get("data_feature_trust") == "HardDomainBound" and prof_tf.get("aot_gate_class") == "DataFeatureDependent", prof_tf
+        assert int(st_tf.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_tf) == 0, st_tf
 
         con.execute("SET tenzza_disable_rule = ''")
         _assert_rows_equal(sorted(con.execute(sql_alu).fetchall())[:64], exp_alu, "law3_shape_tiny_alu")
         st_alu = tenzza.status(con)
         assert st_alu.get("physical_variant") == "expr.tiny_alu", st_alu
         assert int(st_alu.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_alu) == 0, st_alu
-
-        _assert_rows_equal(sorted(con.execute(sql_sagg).fetchall()), exp_sagg, "law3_shape_agg_tiny_alu")
-        prof_sagg = json.loads(str(con.execute("SELECT tenzza_last_profile_json()").fetchone()[0]))
-        st_sagg = tenzza.status(con)
-        assert prof_sagg.get("aot_gate_class") == "ShapeOrEncodingOnly", prof_sagg
-        assert int(st_sagg.get("cpu_fallback_executions", 0)) == 0 and _extract_host_scalar_rows(st_sagg) == 0, st_sagg
     finally:
         con.close()
