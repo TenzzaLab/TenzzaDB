@@ -1080,7 +1080,23 @@ inline void BumpTzdbRegistryEpoch() {
 // A matching column layout and row count alone cannot identify the owner.
 // Recheck cached paths against the visible catalog after DDL and on reopen.
 bool IsUniqueCompanionOwner(ClientContext *ctx, DuckTableEntry &table,
-                            const TzdbTableHandle &handle, bool named) {
+                            const TzdbTableHandle &handle, const std::string &db_path,
+                            bool explicitly_named) {
+    std::string dir, db_stem, db_filename, archive;
+    SplitPathDirStem(db_path, dir, db_stem);
+    SplitPathDirStem(db_path + ".tzdb", dir, db_filename);
+    SplitPathDirStem(handle.path(), dir, archive);
+    // A dot can be part of a quoted identifier. Compare complete stems
+    // against every applicable convention instead of splitting at a dot.
+    auto names_table = [&](const std::string &name) {
+        return EqualsIgnoreCaseAscii(archive, name) ||
+               EqualsIgnoreCaseAscii(archive, db_stem + "." + name);
+    };
+    // OpenOrGet resolves symlinks. An unrelated target stem carries no
+    // table identity, so a single compatible table must own that archive.
+    const bool needs_unique_schema = EqualsIgnoreCaseAscii(archive, db_stem) ||
+                                     EqualsIgnoreCaseAscii(archive, db_filename) ||
+                                     !names_table(table.name);
     bool seen = false, ambiguous = false;
     auto inspect = [&](CatalogEntry &entry) {
         if (ambiguous || entry.internal || entry.type != CatalogType::TABLE_ENTRY) return;
@@ -1090,9 +1106,11 @@ bool IsUniqueCompanionOwner(ClientContext *ctx, DuckTableEntry &table,
             seen = true;
             return;
         }
-        // Both a bare table name and a database-qualified name omit the schema.
+        // Explicit registrations are keyed by database and table, without
+        // a schema. Discovered paths can also alias a different identifier.
         if (EqualsIgnoreCaseAscii(other->name, table.name) ||
-            (!named && handle.MatchesDuckSchema(other->GetColumns()))) ambiguous = true;
+            (!explicitly_named && (names_table(other->name) ||
+             (needs_unique_schema && handle.MatchesDuckSchema(other->GetColumns()))))) ambiguous = true;
     };
     auto &catalog = table.ParentCatalog();
     if (ctx) {
@@ -1610,16 +1628,7 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
         if (!h || !h->MatchesDuckSchema(dt.GetColumns())) {
             return false;
         }
-        std::string db_dir, db_stem, archive_dir, archive_stem;
-        SplitPathDirStem(db_path, db_dir, db_stem);
-        SplitPathDirStem(h->path(), archive_dir, archive_stem);
-        // <db>.tzdb is a database-wide candidate even when one table happens
-        // to share the database stem. A table-specific path disambiguates it.
-        const bool named = explicitly_named ||
-                           (!EqualsIgnoreCaseAscii(archive_stem, db_stem) &&
-                            EqualsIgnoreCaseAscii(archive_stem, table_name)) ||
-                           EqualsIgnoreCaseAscii(archive_stem, db_stem + "." + table_name);
-        if (!IsUniqueCompanionOwner(ctx, dt, *h, named)) return false;
+        if (!IsUniqueCompanionOwner(ctx, dt, *h, db_path, explicitly_named)) return false;
         // Strictly preserve 0-row metadata stubs (duck_rows == 0).
         if (duck_rows == 0ULL) {
             return true;

@@ -32,6 +32,10 @@ def _reader(path, mode, read_only=True):
 @pytest.mark.parametrize("mode", ["duckdb", "gpu"])
 @pytest.mark.parametrize("stem,sibling,filename", [
     ("bundle", "b", "bundle.tzdb"),
+    ("bundle", '"bundle.a"', "bundle.a.tzdb"),
+    ("multi.part", '"MULTI.part.A"', "multi.part.a.tzdb"),
+    ("bundle", "db", "bundle.db.tzdb"),
+    ("bundle", '"bundle.db"', "bundle.db.tzdb"),
     ("b", "b", "b.tzdb"),
     ("bundle", "archive.a", "bundle.a.tzdb"),
 ])
@@ -67,6 +71,32 @@ def test_unambiguous_companion_shell(tmp_path, monkeypatch, mode, named):
         assert c.execute("SELECT count(*), sum(v) FROM events").fetchone() == (_ROWS, _TOTAL)
         if named:
             assert c.execute("SELECT count(*) FROM other").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("mode", ["duckdb", "gpu"])
+def test_unique_dotted_companion(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("BENCH_TENZZA_TZDB_ENCODER", "cpu")
+    db = tmp_path / "bundle.db"
+    _write_archive(tmp_path / "bundle.raw.events.tzdb")
+    with duckdb.connect(str(db), config={"threads": 2}) as c:
+        c.execute('CREATE TABLE "raw.events"(id BIGINT, v BIGINT)')
+        c.execute("CREATE TABLE events(id BIGINT, v BIGINT)")
+    with _reader(db, mode) as c:
+        assert c.execute('SELECT sum(v) FROM "raw.events"').fetchone() == (_TOTAL,)
+        assert c.execute("SELECT count(*) FROM events").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("mode", ["duckdb", "gpu"])
+def test_single_companion_symlink(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("BENCH_TENZZA_TZDB_ENCODER", "cpu")
+    db = tmp_path / "bundle.db"
+    _write_archive(tmp_path / "snapshot.tzdb")
+    (tmp_path / "bundle.events.tzdb").symlink_to("snapshot.tzdb")
+    with duckdb.connect(str(db), config={"threads": 2}) as c:
+        c.execute("CREATE TABLE events(id BIGINT, v BIGINT)")
+    for _ in range(2):
+        with _reader(db, mode) as c:
+            assert c.execute("SELECT count(*), sum(v) FROM events").fetchone() == (_ROWS, _TOTAL)
 
 
 @pytest.mark.parametrize("mode,disabled", [("duckdb", "0"), ("gpu", "0"), ("gpu", "1")])
