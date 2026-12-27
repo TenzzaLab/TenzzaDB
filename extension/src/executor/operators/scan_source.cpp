@@ -608,12 +608,15 @@ DeviceTable ExecuteFusedProjectionDispatch(ExecRuntimeState &state, const ExecNo
         }
         if (pcomp) {
             const ExecNode *ch = node.children[0].get(); DeviceTable sin; bool got = false;
-            if (ch->kind == ExecNodeKind::SEQ_SCAN && ch->table_function.function)
+            if (ch->kind == ExecNodeKind::SEQ_SCAN && ch->table_function.function) {
+                ScopedScanActivePlanGuard cg(state, &ch->phys_plan);
                 got = scan_source_detail::ExecuteStoreScanOrFilterCore(state, *ch, nullptr, sin, false, &ch->phys_plan);
-            else if (ch->kind == ExecNodeKind::FILTER && ch->children.size() == 1u && ch->children[0] &&
-                     ch->children[0]->kind == ExecNodeKind::SEQ_SCAN && ch->children[0]->table_function.function &&
-                     !(state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(*ch->children[0]) != nullptr))
+            } else if (ch->kind == ExecNodeKind::FILTER && ch->children.size() == 1u && ch->children[0] &&
+                       ch->children[0]->kind == ExecNodeKind::SEQ_SCAN && ch->children[0]->table_function.function &&
+                       !(state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(*ch->children[0]) != nullptr)) {
+                ScopedScanActivePlanGuard cg(state, &ch->phys_plan);
                 got = scan_source_detail::ExecuteStoreScanOrFilterCore(state, *ch->children[0], ch, sin, false, &ch->children[0]->phys_plan);
+            }
             if (got) return scan_source_detail::ExecuteUnifiedProjectionNodeWithInput(state, node, std::move(sin));
         }
     }
@@ -829,7 +832,10 @@ bool GpuScanSource::NextSingleShotTable(DeviceId dev_id, DeviceTable &tout, bool
     }
     case GpuScanSourceKind::RESIDENT_STORE: {
 #ifdef TENZZA_PACKED_VARCHAR_130
-        if (scan_source_detail::ExecuteStoreScanOrFilterCore(state_, node_, stacked_filter_opt_, tout, allow_lazy_varchar_mask_, &phys_plan_)) { is_res = true; return true; }
+        {
+            ScopedScanActivePlanGuard rg(state_, stacked_filter_opt_ ? &stacked_filter_opt_->phys_plan : &phys_plan_);
+            if (scan_source_detail::ExecuteStoreScanOrFilterCore(state_, node_, stacked_filter_opt_, tout, allow_lazy_varchar_mask_, &phys_plan_)) { is_res = true; return true; }
+        }
         StoreScanSource fb;
         if (!stacked_filter_opt_ && scan_source_detail::ResolveStoreScanSourceCore(state_, node_, fb) && fb.dt && !fb.tz)
             for (size_t ci = 0u; ci < node_.column_ids.size(); ++ci) if (!node_.column_ids[ci].IsVirtualColumn()) { AddStorageRgScanFallback(1); break; }
@@ -900,10 +906,11 @@ uint64_t ReadConfiguredMorselRows(const ClientContext &client) {
 bool ResolveUnifiedMorselPlan(ExecRuntimeState &state, const ExecNode &sn, MorselMode &mode, uint64_t &mrows, uint32_t &ns) {
     mode = MorselMode::WholeResident; mrows = 0ULL; ns = 2u;
     if (IsZeroRowTzdbCompanionShell(state, sn)) return false;
-    const auto &papi = GetPrimitivesApi(); const uint64_t eo = ReadConfiguredMorselRows(state.exec_ctx.client);
-    const bool et = (eo > 0ULL); if (!et && !state.use_morsel_pipeline) return false;
     const uint64_t live_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const bool tight_hr = (live_hr == 0ULL);
+    const auto &papi = GetPrimitivesApi(); const uint64_t eo = ReadConfiguredMorselRows(state.exec_ctx.client);
+    const bool et = (eo > 0ULL);
+    if (!et && !tight_hr && !state.use_morsel_pipeline) return false;
     bool is_res = false;
     uint64_t exact_rows = ResolveExactLeafRows(state, sn);
 #ifdef TENZZA_PACKED_VARCHAR_130

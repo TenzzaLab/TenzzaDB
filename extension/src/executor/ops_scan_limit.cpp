@@ -720,8 +720,12 @@ bool ExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit_no
                 }
                 if (win_ok && (accum_rids.size() >= static_cast<size_t>(target_rows) || sp_idx >= spans.size())) return materialize_winning_rids(accum_rids, false);
                 if (win_ok && filter_chain.size() <= 1u) {
-                    bool has_sel = false; DeviceBuffer d_surv; uint64_t surv = src.total_rows;
-                    if (ops_detail::EvalStoreScanFiltersToSelection(state, src, scan_node, filter_chain.empty() ? nullptr : filter_chain[0], scan_store_specs, rrefs, has_sel, d_surv, surv, nullptr, false, false, false, nullptr, &scan_node.phys_plan)) {
+                    bool has_sel = false, s1_ok = false; DeviceBuffer d_surv; uint64_t surv = src.total_rows;
+                    {
+                        window_sort_setop_detail::ScopedWssActivePlanGuard fg(state, filter_chain.empty() ? &scan_node.phys_plan : &filter_chain[0]->phys_plan);
+                        s1_ok = ops_detail::EvalStoreScanFiltersToSelection(state, src, scan_node, filter_chain.empty() ? nullptr : filter_chain[0], scan_store_specs, rrefs, has_sel, d_surv, surv, nullptr, false, false, false, nullptr, &scan_node.phys_plan);
+                    }
+                    if (s1_ok) {
                         if (has_sel && surv == 0ULL) { state.RecordVariant("scan.filtered", "filtered_scan"); out_table = ops_detail::MakeEmptyTableFromSchema(limit_node.output_types, limit_node.output_bindings, state.device_id); return true; }
                         if (has_sel && !d_surv.Empty()) {
                             const uint64_t take = std::min<uint64_t>(surv, target_rows); std::vector<uint32_t> h_ids(static_cast<size_t>(take), 0u);

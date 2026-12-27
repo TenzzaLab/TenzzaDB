@@ -679,6 +679,7 @@ CostOrderedConjResult EvalCostOrderedConjunctionOnGpu(
                 if (!have_cur_surv || cur_surv < n) {
                     to_ids(); if (cur_surv == 0ULL) return make_empty();
                     if (eval_subset_ids(u)) { if (cur_surv == 0ULL) return make_empty(); continue; }
+                    return result;
                 }
             }
             if (u.has_fused_str_ops &&

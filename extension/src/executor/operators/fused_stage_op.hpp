@@ -731,7 +731,7 @@ inline DeviceTable GatherCompactTableSubset(const DeviceTable &src, const std::v
         if (c < used_cols.size() && used_cols[c] != 0u) {
             DeviceColumn g = GatherColumn(col, d_row_ids, out_rows, false, device_id);
             if (state_opt != nullptr) state_opt->RecordKernelLaunch(1ULL);
-            if (force_flat && g.IsStoreRef()) EnsureFlatOnGpu(g, device_id);
+            if (force_flat && g.IsIndexedStoreRef()) EnsureFlatOnGpu(g, device_id);
             dst.columns.push_back(std::move(g));
         } else {
             dst.columns.push_back(AllocateDeviceColumn(col.logical_type, col.dtype, 0ULL, 0ULL, false, device_id));

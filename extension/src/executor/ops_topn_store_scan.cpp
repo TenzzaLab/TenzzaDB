@@ -450,7 +450,8 @@ bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn,
                                 DeviceTable ftbl; ftbl.row_count = bcnt; ftbl.device_id = state.device_id; ftbl.bindings = rfb; ftbl.columns.resize(rfs.size());
                                 for (size_t fi = 0u; fi < rfs.size(); ++fi) { ftbl.columns[fi].logical_type = rfs[fi].logical_type; ftbl.columns[fi].dtype = rfs[fi].dtype; ftbl.columns[fi].row_count = bcnt; ftbl.columns[fi].device_id = state.device_id; }
                                 for (size_t ai = 0u; ai < asl.size(); ++ai) ftbl.columns[asl[ai]] = std::move(fc[ai]);
-                                DeviceColumn fp = EvaluateConjunctionOnGpu(state, ftbl, rfp, ExprLoweringSite::WHERE_FILTER);
+                                DeviceColumn fp;
+                                { ScopedWssActivePlanGuard fg(state, mflt ? &mflt->phys_plan : &snode->phys_plan); fp = EvaluateConjunctionOnGpu(state, ftbl, rfp, ExprLoweringSite::WHERE_FILTER); }
                                 DeviceBuffer sp; const uint64_t ss = SelectNonZeroRowIds(state, fp, bcnt, sp, "TopNZoneMap:batch_filter_select");
                                 if (ss == 0ULL) { bcnt = 0ULL; brids.Reset(); }
                                 else if (ss < bcnt) { DeviceBuffer mp; MapLocalRowIdsThroughSelection(state, brids, bcnt, sp, ss, mp, "TopNZoneMap:batch_filter_map"); brids = std::move(mp); bcnt = ss; }
@@ -518,14 +519,20 @@ bool ExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn,
         if (o0it != bbmap.end() && bspecs[o0it->second].logical_type == iords[0]->return_type) {
             const bool o0d = (topn.orders[0].type == OrderType::DESCENDING);
             const bool o0nf = (topn.orders[0].null_order == OrderByNullType::NULLS_FIRST);
-            thresh_ok = OrderKeyThresholdFilteredTopN(state, src, *snode, mflt, stack.scan_out_specs,
-                                                      bspecs[o0it->second], o0d, o0nf, tw, rrefs,
-                                                      d_surv, surv, has_sel);
+            {
+                ScopedWssActivePlanGuard fg(state, mflt ? &mflt->phys_plan : &snode->phys_plan);
+                thresh_ok = OrderKeyThresholdFilteredTopN(state, src, *snode, mflt, stack.scan_out_specs,
+                                                          bspecs[o0it->second], o0d, o0nf, tw, rrefs,
+                                                          d_surv, surv, has_sel);
+            }
         }
     }
     const bool try_fd = !thresh_ok && has_flt && (fapi.Available() || esa) && !ord_err && !any_rid && !cold_ov &&
                         (ord_vc || ospecs.size() > 2u || src.total_rows > 250000000ULL || (all_res && src.total_rows >= 131072ULL && off <= 65536ULL && lim <= 65536ULL - off) || ((any_eo || fet) && esa));
-    if (!thresh_ok && !EvalStoreScanFiltersToSelection(state, src, *snode, mflt, stack.scan_out_specs, rrefs, has_sel, d_surv, surv, &pcol, try_fd, ord_vc, false, &dbm, &snode->phys_plan)) return false;
+    if (!thresh_ok) {
+        ScopedWssActivePlanGuard fg(state, mflt ? &mflt->phys_plan : &snode->phys_plan);
+        if (!EvalStoreScanFiltersToSelection(state, src, *snode, mflt, stack.scan_out_specs, rrefs, has_sel, d_surv, surv, &pcol, try_fd, ord_vc, false, &dbm, &snode->phys_plan)) return false;
+    }
 
     if (try_fd && has_sel && (!dbm.Empty() || (pcol.row_count == src.total_rows && pcol.dtype == TENZZA_DTYPE_BOOL))) {
         const bool hbm = !dbm.Empty(); DeviceBuffer fb = hbm ? std::move(dbm) : PackBoolColumnToBitmaskOnGpu(pcol, state.device_id); if (!hbm) state.RecordKernelLaunch(1ULL);

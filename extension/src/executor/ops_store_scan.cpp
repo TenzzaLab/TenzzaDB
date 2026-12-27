@@ -196,9 +196,14 @@ bool ExecuteFusedStoreScanProjection(ExecRuntimeState &state, const ExecNode &no
     bool has_sel = false;
     DeviceBuffer d_ids, dbits;
     uint64_t surv = src.total_rows;
-    if (!EvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, refs,
-                                         has_sel, d_ids, surv, nullptr, false, false, true, &dbits,
-                                         &scan_node->phys_plan)) return false;
+    bool flt_ok = false;
+    {
+        ScopedProjPlan fg(state, extra_filter ? &extra_filter->phys_plan : &scan_node->phys_plan);
+        flt_ok = EvalStoreScanFiltersToSelection(state, src, *scan_node, extra_filter, scan_out_specs, refs,
+                                                 has_sel, d_ids, surv, nullptr, false, false, true, &dbits,
+                                                 &scan_node->phys_plan);
+    }
+    if (!flt_ok) return false;
     if (has_sel && surv == 0ULL) {
         out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
         return true;
