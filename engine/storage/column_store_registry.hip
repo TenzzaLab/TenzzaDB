@@ -144,11 +144,12 @@ void TrimIdlePoolsIfStoreWouldEvict(size_t incoming_bytes) {
 
 void EvictStoreForBudgetOutsideLock(size_t incoming_bytes) {
     TrimIdlePoolsIfStoreWouldEvict(incoming_bytes);
+    const size_t limit = Store().BaseAdmissionLimit(incoming_bytes);
     std::vector<std::shared_ptr<void>> garbage;
     {
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
-        Store().EvictForLocked(incoming_bytes, garbage);
+        Store().EvictForLocked(incoming_bytes, garbage, limit);
     }
     garbage.clear();
 }
@@ -211,7 +212,8 @@ static void EnsureCoordinatedStoreBudget() {
 
 // Computes effective free VRAM strictly OUTSIDE Store().mu as min(phys_free, arbitrator_headroom)
 // so explicit TENZZA_VRAM_BUDGET_MB ceilings are enforced proactively alongside physical free VRAM.
-static bool QueryEffectiveFreeVramBytes(uint64_t &eff_free_out, uint64_t &eff_total_out) {
+static bool QueryEffectiveFreeVramBytes(uint64_t &eff_free_out, uint64_t &eff_total_out,
+                                        uint64_t *store_at_sample = nullptr) {
     size_t free_b = 0u, total_b = 0u;
     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
         (void)hipGetLastError();
@@ -228,10 +230,42 @@ static bool QueryEffectiveFreeVramBytes(uint64_t &eff_free_out, uint64_t &eff_to
             (mst.effective_budget_bytes > used_b) ? (mst.effective_budget_bytes - used_b) : 0ULL;
         eff_free = std::min<uint64_t>(eff_free, arb_headroom);
         eff_total = std::min<uint64_t>(eff_total, mst.effective_budget_bytes);
+        if (store_at_sample) *store_at_sample = mst.store_live_bytes;
+    } else if (store_at_sample) {
+        return false;
     }
     eff_free_out = eff_free;
     eff_total_out = eff_total;
     return true;
+}
+
+// Sample after trimming idle pools. Use an absolute ceiling so two publishers
+// sharing a snapshot cannot both add the same free bytes to the current store.
+// Never query the arbitrator or driver under the store mutex.
+size_t GpuStoreManager::BaseAdmissionLimit(size_t incoming_bytes) {
+    if (std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES") || !std::getenv("TENZZA_VRAM_BUDGET_MB")) return 0u;
+    uint64_t resident = 0;
+    {
+        tenzza::runtime::lock_order::ScopedLockLevel guard(tenzza::runtime::lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(mu);
+        if (arbitrator_budget_override || (incoming_bytes <= budget_bytes &&
+                                          used_bytes <= budget_bytes - incoming_bytes)) return 0u;
+        resident = used_bytes;
+    }
+    auto &arb = tenzza::runtime::GetDeviceContext(0).Arbitrator();
+    const uint64_t total = arb.ExplicitBudgetBytes();
+    const uint64_t reserve = arb.ColdUploadHeadroomBytes();
+    if (total <= reserve) return 0u;
+    uint64_t available = 0, physical_cap = 0, sampled_store = 0;
+    if (!QueryEffectiveFreeVramBytes(available, physical_cap, &sampled_store) || available <= reserve)
+        return 0u;
+    // The resident bytes credited back must also be covered by the sample
+    // that deducted them. Otherwise concurrent eviction and reload can
+    // count the same bytes twice.
+    resident = std::min({resident, sampled_store, UsedBytes()});
+    const uint64_t cap = std::min(total, physical_cap) - reserve;
+    if (resident >= cap) return static_cast<size_t>(cap);
+    return static_cast<size_t>(resident + std::min(available - reserve, cap - resident));
 }
 
 // Proactive OS + Arbitrator free-VRAM headroom guard strictly OUTSIDE Store().mu.
