@@ -547,8 +547,13 @@ bool IsSingleArgCountDistinctAgg(const Expression &expr) {
     return !ct.IsNested() && ct.id() != LogicalTypeId::INTERVAL && ct.id() != LogicalTypeId::TIME_TZ;
 }
 
-bool DedupSingleColValuesOnGpu(ExecRuntimeState &state, DeviceColumn &&in_col, DeviceColumn &out_col) {
-    if (in_col.row_count == 0ULL) { out_col = std::move(in_col); return true; }
+bool DedupSingleColValuesOnGpu(ExecRuntimeState &state, DeviceColumn &&in_col, DeviceColumn &out_col,
+                               uint64_t *final_count) {
+    if (!in_col.row_count) {
+        if (final_count) *final_count = 0ULL;
+        else out_col = std::move(in_col);
+        return true;
+    }
     DeviceTable wt; wt.row_count = in_col.row_count; wt.device_id = state.device_id;
     wt.columns.push_back(std::move(in_col));
     std::vector<TenzzaAggKeySpec> ksp(1u); std::memset(&ksp[0], 0, sizeof(TenzzaAggKeySpec));
@@ -559,9 +564,19 @@ bool DedupSingleColValuesOnGpu(ExecRuntimeState &state, DeviceColumn &&in_col, D
     std::vector<uint64_t> av(1u, 0ULL);
     DeviceBuffer d_rep; std::vector<DeviceColumn> ok, oa; TenzzaAggResultDesc rd{};
     ops_detail::RunGroupedAggWithRetry(state, wt, ksp, asp, at, ad, av, TENZZA_AGG_VARIANT_AUTO,
-                                       true, nullptr, d_rep, ok, oa, rd);
-    if (ok.empty()) return false;
-    out_col = std::move(ok[0]);
+                                       false, nullptr, d_rep, ok, oa, rd);
+    const uint64_t n = rd.out_num_groups;
+    if (!n || n > wt.row_count) return false;
+    if (final_count) { *final_count = n; return true; }
+    // Input is already compact and non-NULL. There is no ordering contract
+    // between partial sets, so all-unique batches can retain the original data.
+    if (n == wt.row_count) { out_col = std::move(wt.columns[0]); return true; }
+    if (d_rep.SizeBytes() < n * sizeof(uint32_t)) return false;
+    oa.clear();
+    // Gather sizes the string payload from representative lengths after the
+    // hash table has been freed, avoiding simultaneous worst-case allocations.
+    out_col = GatherColumn(wt.columns[0], d_rep.As<int32_t>(), n, false, state.device_id);
+    state.RecordKernelLaunch(1ULL);
     return true;
 }
 
@@ -663,6 +678,7 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
             uint64_t vb = 0ULL, ab = 0ULL; TableBytesSummary(t, vb, ab);
             tab += ab; tiers.push_back(DTier{std::move(t), ab});
         };
+        uint64_t pos = 0ULL, achunk = plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(hr, rows);
         auto merge_top2 = [&]() -> bool {
             DTier r = std::move(tiers.back()); tiers.pop_back();
             DTier l = std::move(tiers.back()); tiers.pop_back();
@@ -670,11 +686,11 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
             std::vector<DeviceTable> pv; pv.push_back(std::move(l.tbl)); pv.push_back(std::move(r.tbl));
             DeviceTable cat = ConcatDeviceTablesOnGpu(state, pv, ot, ob); pv.clear();
             DeviceColumn merged_c;
-            if (!DedupSingleColValuesOnGpu(state, std::move(cat.columns[0]), merged_c)) return false;
-            push_col(std::move(merged_c));
+            const bool last = pos == rows && tiers.empty();
+            if (!DedupSingleColValuesOnGpu(state, std::move(cat.columns[0]), merged_c, last ? &out_cnt : nullptr)) return false;
+            if (!last) push_col(std::move(merged_c));
             return true;
         };
-        uint64_t pos = 0ULL, achunk = plan::MemoryBoundedPolicy::ComputeVarcharChunkInitRows(hr, rows);
         while (pos < rows) {
             CheckQueryCancelled(state.exec_ctx.client);
             uint64_t want = std::min<uint64_t>(achunk, rows - pos);
@@ -696,8 +712,9 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
                 if (vc.dtype == TENZZA_DTYPE_VARCHAR && vc.byte_count > max_single_bytes && cn > kMinChunkRows)
                     throw FlatVarcharOverflowException("DISTINCT input chunk exceeds live byte budget");
                 DeviceColumn uc;
-                if (!DedupSingleColValuesOnGpu(state, std::move(vc), uc)) { step_ok = false; return; }
-                push_col(std::move(uc));
+                const bool last = pos + cn == rows && tiers.empty();
+                if (!DedupSingleColValuesOnGpu(state, std::move(vc), uc, last ? &out_cnt : nullptr)) { step_ok = false; return; }
+                if (!last) push_col(std::move(uc));
             });
             if (!step_ok) return false;
             pos += want; achunk = std::min<uint64_t>(achunk, want);
@@ -718,7 +735,7 @@ bool CountDistinctChunkedUngroupedOnGpu(ExecRuntimeState &state, const DeviceTab
             if (pos < rows && tab >= max_single_bytes) { request_split(); return true; }
         }
         while (tiers.size() >= 2u) { if (!merge_top2()) return false; }
-        out_cnt = tiers.empty() ? 0ULL : tiers[0].tbl.row_count;
+        if (!tiers.empty()) out_cnt = tiers[0].tbl.row_count;
         return true;
     };
 

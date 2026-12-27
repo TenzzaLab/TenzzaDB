@@ -36,6 +36,14 @@ def test_distinct_expression_partitions(tmp_path: Path, monkeypatch: pytest.Monk
             FROM range(9200006) AS t(i)
         """)
         expected = [ref.execute(sql).fetchall() for sql in queries]
+        # The odd repeat period flips the prefix case for each copy. LOWER
+        # merges these pairs, preserving the distinction between NULL and ''.
+        queries.append(
+            "SELECT count(DISTINCT lower(CASE WHEN k = 0 THEN '' ELSE "
+            "(CASE WHEN seq % 2 = 0 THEN 'A' ELSE 'a' END) || k::VARCHAR || repeat('z', 96) END)) "
+            "FROM items"
+        )
+        expected.append(ref.execute("SELECT count(DISTINCT k) FROM items").fetchall())
         # Late wide keys exceed the fanout predicted by the short prefix.
         # Appending a non-digit suffix is injective, so a narrow CPU oracle
         # avoids constructing a multi-GiB reference hash table.
