@@ -486,15 +486,24 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
     }
 
     auto reset_dispatch_to_fallback = [&]() {
-        node.phys_plan.agg_dispatch =
-            (node.phys_plan.aot_template == AotTemplateId::AggTinyAlu ||
-             node.phys_plan.expr_tier == ExprExecTier::E5WholeStageJit)
-                ? AggDispatchKind::FusedExprAgg
-                : AggDispatchKind::StandardAgg;
+        if (node.phys_plan.agg_strategy == AggStrategy::DictLiftedGrouped) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::DictLiftedAgg;
+        } else if (node.phys_plan.aot_template == AotTemplateId::AggTinyAlu ||
+                   node.phys_plan.expr_tier == ExprExecTier::E5WholeStageJit) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::FusedExprAgg;
+        } else if (node.phys_plan.use_morsel_streaming) {
+            node.phys_plan.agg_dispatch = AggDispatchKind::MorselAgg;
+        } else {
+            node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
+        }
     };
 
+    const AggDispatchKind prev_disp = node.phys_plan.agg_dispatch;
+    const bool ce_allowed_over_dispatch =
+        (prev_disp != AggDispatchKind::StarJoinAgg &&
+         prev_disp != AggDispatchKind::SubtreeMultiAgg);
     std::shared_ptr<PrebuiltCaseEnumAggPlan> ce_plan;
-    if (!node.is_two_stage_gpu_agg && !node.groups.empty()) {
+    if (ce_allowed_over_dispatch && !node.is_two_stage_gpu_agg && !node.groups.empty()) {
         std::shared_ptr<PrebuiltCaseEnumAggPlan> cand(new PrebuiltCaseEnumAggPlan());
         bool ok_ce = false;
         try {
@@ -508,7 +517,10 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
                 !cand->rewritten_agg.children.empty() && !node.children.empty() &&
                 cand->rewritten_agg.children[0].get() != node.children[0].get();
             InitDerivedRewriteNodePlan(cand->rewritten_agg, node);
-            if (!fd_strip_disabled) {
+            const bool allow_nested_fd =
+                !fd_strip_disabled && prev_disp != AggDispatchKind::ExtendedOrGroupingSets &&
+                prev_disp != AggDispatchKind::CompositeCountDistinct;
+            if (allow_nested_fd) {
                 auto ce_fd = BuildPrebuiltFdBundle(context, cand->rewritten_agg);
                 if (ce_fd) {
                     SetPrebuiltFdStrippedAggPlan(cand->rewritten_agg.phys_plan, std::move(ce_fd));
@@ -534,33 +546,28 @@ void AttachPrebuiltAggRewritesRecursive(ClientContext *context, ExecNode &node,
         }
     }
 
-    std::shared_ptr<PrebuiltFdStrippedAggPlan> fd_bundle;
-    if (!fd_strip_disabled) {
-        fd_bundle = BuildPrebuiltFdBundle(context, node);
-        if (fd_bundle) {
-            SetPrebuiltFdStrippedAggPlan(node.phys_plan, fd_bundle);
-        }
-    }
-
-    const AggDispatchKind prev_disp = node.phys_plan.agg_dispatch;
     if (ce_plan) {
-        if (prev_disp != AggDispatchKind::StarJoinAgg &&
-            prev_disp != AggDispatchKind::SubtreeMultiAgg) {
-            node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
-        }
+        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
     } else if (prev_disp == AggDispatchKind::CaseEnumAgg) {
         reset_dispatch_to_fallback();
     }
 
     const AggDispatchKind after_ce = node.phys_plan.agg_dispatch;
-    if (fd_bundle) {
-        if (after_ce == AggDispatchKind::StandardAgg ||
-            after_ce == AggDispatchKind::FusedExprAgg ||
-            after_ce == AggDispatchKind::DictLiftedAgg ||
-            after_ce == AggDispatchKind::MorselAgg) {
+    const bool fd_allowed_over_dispatch =
+        (after_ce == AggDispatchKind::FdStrippedAgg ||
+         after_ce == AggDispatchKind::StandardAgg ||
+         after_ce == AggDispatchKind::FusedExprAgg ||
+         after_ce == AggDispatchKind::DictLiftedAgg ||
+         after_ce == AggDispatchKind::MorselAgg);
+    std::shared_ptr<PrebuiltFdStrippedAggPlan> fd_bundle;
+    if (!fd_strip_disabled && fd_allowed_over_dispatch) {
+        fd_bundle = BuildPrebuiltFdBundle(context, node);
+        if (fd_bundle) {
+            SetPrebuiltFdStrippedAggPlan(node.phys_plan, fd_bundle);
             node.phys_plan.agg_dispatch = AggDispatchKind::FdStrippedAgg;
         }
-    } else if (after_ce == AggDispatchKind::FdStrippedAgg) {
+    }
+    if (!fd_bundle && after_ce == AggDispatchKind::FdStrippedAgg) {
         reset_dispatch_to_fallback();
     }
 

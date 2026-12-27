@@ -754,9 +754,6 @@ void StampAggDispatchAndGate(ExecNode &node,
         node.phys_plan.agg_dispatch = AggDispatchKind::StarJoinAgg;
     } else if (node.phys_plan.agg_strategy == AggStrategy::SubtreeMultiAgg) {
         node.phys_plan.agg_dispatch = AggDispatchKind::SubtreeMultiAgg;
-    } else if (tier == ExecutionTier::Tier2Spec && !has_forced_variant &&
-               HasCaseEnumVarcharGroupKey(node)) {
-        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
     } else if (node.has_grouping_sets || has_extended_agg || has_m4_general) {
         node.phys_plan.agg_dispatch = AggDispatchKind::ExtendedOrGroupingSets;
     } else if (has_distinct) {
@@ -783,6 +780,9 @@ void StampAggDispatchAndGate(ExecNode &node,
         } else {
             node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
         }
+    } else if (tier == ExecutionTier::Tier2Spec && !has_forced_variant &&
+               HasCaseEnumVarcharGroupKey(node)) {
+        node.phys_plan.agg_dispatch = AggDispatchKind::CaseEnumAgg;
     } else {
         node.phys_plan.agg_dispatch = AggDispatchKind::StandardAgg;
     }

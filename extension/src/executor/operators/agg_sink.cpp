@@ -26,7 +26,6 @@
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
@@ -1346,19 +1345,20 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
         return AggDispatchKind::StandardAgg;
     }
     if (star_ok && (phys_plan.agg_dispatch == AggDispatchKind::StarJoinAgg || phys_plan.fusion_kind == FusionBoundaryPlanKind::JoinProbeExprAgg || agg_node.opt_prefer_zeromat_star)) return AggDispatchKind::StarJoinAgg;
+    if (phys_plan.agg_dispatch == AggDispatchKind::SubtreeMultiAgg) return AggDispatchKind::SubtreeMultiAgg;
     if (no_sec_tb && ResolvePrebuiltCaseEnum(phys_plan, precomp != nullptr) != nullptr) return AggDispatchKind::CaseEnumAgg;
     if (mandatory_ext) return AggDispatchKind::ExtendedOrGroupingSets;
     if (!precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::TzdbMetadataCountStar || pure_tzdb_cs)) return AggDispatchKind::TzdbMetadataCountStar;
     if (star_ok && (IsDisjunctiveCountStarCandidate(agg_node) || (!phys_plan.cost_selected && IsStarJoinChildShape(agg_node)))) return AggDispatchKind::StarJoinAgg;
+    if (comp_dist) return AggDispatchKind::CompositeCountDistinct;
     const bool fd_pruned = has_lim || (orig_opts && orig_opts->min_group_count > 1ULL);
     if (!precomp && !agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && no_sec_tb &&
         ResolvePrebuiltFdStrip(phys_plan, fd_pruned) != nullptr) return AggDispatchKind::FdStrippedAgg;
-    if (comp_dist) return AggDispatchKind::CompositeCountDistinct;
     if (NeedsCustomDistinctAggExec(agg_node) || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS) return AggDispatchKind::ExtendedOrGroupingSets;
     if (!precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::StoreFilteredCountStar || ast_analysis::IsAllCountStarAggNode(agg_node, false))) return AggDispatchKind::StoreFilteredCountStar;
     if (!typed_avg && !precomp && !block_a3 && (phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg || IsS1LocalDictSliceCandidate(agg_node, no_sec_tb))) return AggDispatchKind::LocalDictPreAgg;
     if (!precomp && phys_plan.agg_dispatch == AggDispatchKind::DictLiftedAgg) return AggDispatchKind::DictLiftedAgg;
-    if (phys_plan.agg_dispatch == AggDispatchKind::SubtreeMultiAgg || phys_plan.agg_dispatch == AggDispatchKind::TopNAgg) return phys_plan.agg_dispatch;
+    if (phys_plan.agg_dispatch == AggDispatchKind::TopNAgg) return phys_plan.agg_dispatch;
     if (!precomp) return AggDispatchKind::FusedExprAgg;
     return AggDispatchKind::StandardAgg;
 }
