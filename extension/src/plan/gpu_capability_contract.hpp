@@ -1198,6 +1198,27 @@ inline bool AllSubtreeTypesBridgeSupportedBinary(const Expression &expr,
     return ok;
 }
 
+inline bool IsAllowedMaskedHostFuncName(const std::string &canon_name) {
+    return canon_name == "levenshtein";
+}
+
+inline bool IsAllowedMaskedHostFunction(const BoundFunctionExpression &fn,
+                                        const std::string &canon_name,
+                                        const ExprCapabilityOptions &opts) {
+    if (IsAllowedMaskedHostFuncName(canon_name)) {
+        return true;
+    }
+    if (!opts.reject_volatile && fn.children.empty() && fn.function.init_local_state &&
+        fn.function.stability == FunctionStability::VOLATILE &&
+        ((fn.return_type.id() == LogicalTypeId::DOUBLE && canon_name == "random") ||
+         (fn.return_type.id() == LogicalTypeId::UUID &&
+          (canon_name == "uuid" || canon_name == "gen_random_uuid" ||
+           canon_name == "uuidv4" || canon_name == "uuidv7")))) {
+        return true;
+    }
+    return false;
+}
+
 inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *reason_out,
                                           const ExprCapabilityOptions &opts) {
     if (!CheckCommonHeader(expr, reason_out, opts)) {
@@ -1320,23 +1341,18 @@ inline ExprGpuCapability ClassifyNodeOnly(const Expression &expr, std::string *r
             return ExprGpuCapability::NATIVE_GPU;
         }
         const std::string name = CanonicalizeDuckDbFuncName(fn.function.name);
-        // These zero-input generators draw from DuckDB's connection-local RNG.
-        // Keep the volatile admission veto and account for every selected row.
-        if (!opts.reject_volatile && fn.children.empty() && fn.function.init_local_state &&
-            fn.function.stability == FunctionStability::VOLATILE &&
-            ((fn.return_type.id() == LogicalTypeId::DOUBLE && name == "random") ||
-             (fn.return_type.id() == LogicalTypeId::UUID &&
-              (name == "uuid" || name == "gen_random_uuid" || name == "uuidv4" || name == "uuidv7")))) {
-            return ExprGpuCapability::ALLOWED_MASKED_HOST;
-        }
-        if (name == "levenshtein") {
-            for (size_t i = 0u; i < fn.children.size(); ++i) {
-                std::string ccoll;
-                if (!fn.children[i] ||
-                    HasNonBinaryCollationRecursive(fn.children[i]->return_type, ccoll) ||
-                    !ResolveColumnType(fn.children[i]->return_type).Supported()) {
-                    SetReason(reason_out, "Unsupported levenshtein argument type/collation");
-                    return ExprGpuCapability::UNSUPPORTED;
+        // Allowed masked-host functions (`levenshtein`/`editdist3`, plus zero-input volatile
+        // RNG generators when `!opts.reject_volatile`).
+        if (IsAllowedMaskedHostFunction(fn, name, opts)) {
+            if (IsAllowedMaskedHostFuncName(name)) {
+                for (size_t i = 0u; i < fn.children.size(); ++i) {
+                    std::string ccoll;
+                    if (!fn.children[i] ||
+                        HasNonBinaryCollationRecursive(fn.children[i]->return_type, ccoll) ||
+                        !ResolveColumnType(fn.children[i]->return_type).Supported()) {
+                        SetReason(reason_out, "Unsupported levenshtein argument type/collation");
+                        return ExprGpuCapability::UNSUPPORTED;
+                    }
                 }
             }
             return ExprGpuCapability::ALLOWED_MASKED_HOST;

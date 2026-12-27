@@ -1601,5 +1601,236 @@ bool CanEvalLiteralRegexpReplace(const BoundFunctionExpression &fn) {
     return PlanLiteralRegexpReplace(fn, p, r, m, nr) || PlanGeneralRegexpReplace(fn, p, r, o, nr);
 }
 
+// ============================================================================
+// 5. Pure Static Constant & Direct-Predicate AST Extractors (ZT-02)
+// ============================================================================
+
+namespace {
+
+inline bool IsNarrowIntegralConstType(LogicalTypeId id) {
+    return id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
+           id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT ||
+           id == LogicalTypeId::UTINYINT || id == LogicalTypeId::USMALLINT ||
+           id == LogicalTypeId::UINTEGER || id == LogicalTypeId::UBIGINT;
+}
+
+bool ExtractInt64FromValue(const Value &v, bool &is_null, int64_t &out_val) {
+    if (v.IsNull()) {
+        is_null = true;
+        out_val = 0LL;
+        return true;
+    }
+    is_null = false;
+    switch (v.type().id()) {
+    case LogicalTypeId::TINYINT:  out_val = TinyIntValue::Get(v); return true;
+    case LogicalTypeId::SMALLINT: out_val = SmallIntValue::Get(v); return true;
+    case LogicalTypeId::INTEGER:  out_val = IntegerValue::Get(v); return true;
+    case LogicalTypeId::BIGINT:   out_val = BigIntValue::Get(v); return true;
+    case LogicalTypeId::UTINYINT: out_val = UTinyIntValue::Get(v); return true;
+    case LogicalTypeId::USMALLINT: out_val = USmallIntValue::Get(v); return true;
+    case LogicalTypeId::UINTEGER: out_val = UIntegerValue::Get(v); return true;
+    default: return false;
+    }
+}
+
+bool PatternBytesHaveNonAscii(const std::vector<uint8_t> &bytes) {
+    for (size_t i = 0u; i < bytes.size(); ++i) {
+        if (bytes[i] >= 0x80u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool InvertDirectStringPredOpKind(LoweredStringOp &op) {
+    switch (op.op_kind) {
+    case TENZZA_STR_OP_EQ: op.op_kind = TENZZA_STR_OP_NEQ; op.like_desc.negated = 1u; return true;
+    case TENZZA_STR_OP_NEQ: op.op_kind = TENZZA_STR_OP_EQ; op.like_desc.negated = 0u; return true;
+    case TENZZA_STR_OP_LT: op.op_kind = TENZZA_STR_OP_GE; return true;
+    case TENZZA_STR_OP_LE: op.op_kind = TENZZA_STR_OP_GT; return true;
+    case TENZZA_STR_OP_GT: op.op_kind = TENZZA_STR_OP_LE; return true;
+    case TENZZA_STR_OP_GE: op.op_kind = TENZZA_STR_OP_LT; return true;
+    case TENZZA_STR_OP_CONTAINS:
+    case TENZZA_STR_OP_PREFIX:
+    case TENZZA_STR_OP_SUFFIX:
+    case TENZZA_STR_OP_LIKE_MULTI_PERCENT:
+        op.like_desc.negated = (op.like_desc.negated != 0u) ? 0u : 1u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+bool ExtractConstInt64Value(const Expression &expr, bool &is_null, int64_t &out_val,
+                            ClientContext *client_opt) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
+        if (ce.child && !ce.try_cast && IsNarrowIntegralConstType(ce.return_type.id())) {
+            return ExtractConstInt64Value(*ce.child, is_null, out_val, client_opt);
+        }
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        return ExtractInt64FromValue(expr.Cast<BoundConstantExpression>().value, is_null, out_val);
+    }
+    if (client_opt != nullptr && expr.IsFoldable() && expr.IsScalar() && !expr.IsVolatile() &&
+        !expr.HasParameter() && !expr.HasSubquery() && !ExprHasRuntimeRefLocal(expr) &&
+        !ExprContainsErrorFunctionLocal(expr)) {
+        Value v;
+        if (ExpressionExecutor::TryEvaluateScalar(*client_opt, expr, v)) {
+            return ExtractInt64FromValue(v, is_null, out_val);
+        }
+    }
+    return false;
+}
+
+bool ExtractConstVarcharValue(const Expression &expr, bool &is_null, std::string &out_str,
+                              ClientContext *client_opt) {
+    return TryExtractConstVarcharPlanner(client_opt, expr, is_null, out_str);
+}
+
+bool ExtractDirectStringPredOp(const Expression &expr,
+                               const std::vector<LogicalType> &input_types,
+                               const std::unordered_map<uint64_t, size_t> &bind_to_slot,
+                               size_t &slot_out, LoweredStringOp &op_out,
+                               const std::vector<uint8_t> *is_host_source_opt) {
+    if (expr.return_type.id() != LogicalTypeId::BOOLEAN) {
+        return false;
+    }
+    ThrowIfNonBinaryCollation(expr);
+    ExprLoweringOptions opts;
+    opts.site = ExprLoweringSite::WHERE_FILTER;
+    opts.external_input_types = input_types;
+    LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(expr, opts);
+    if (!lowered.ok) {
+        if (lowered.fail_code == TENZZA_EXPR_ERR_NON_BINARY_COLLATION) {
+            throw NotImplementedException("NON_BINARY_COLLATION: " + lowered.error);
+        }
+        return false;
+    }
+    if (lowered.inputs.size() != 1u || lowered.string_ops.size() != 1u ||
+        lowered.program.output_dtype != TENZZA_DTYPE_BOOL) {
+        return false;
+    }
+    bool negated_wrap = false;
+    const TenzzaExprInstr &i0 = lowered.program.instructions[0];
+    if (lowered.program.num_instructions == 1u) {
+        if (i0.opcode != TENZZA_EOP_STRING_PRED_REF || i0.src0_reg != 0u ||
+            i0.dst_reg != lowered.program.output_reg) {
+            return false;
+        }
+    } else if (lowered.program.num_instructions == 2u) {
+        const TenzzaExprInstr &i1 = lowered.program.instructions[1];
+        if (i0.opcode != TENZZA_EOP_STRING_PRED_REF || i0.src0_reg != 0u ||
+            i1.opcode != TENZZA_EOP_NOT || i1.src0_reg != i0.dst_reg ||
+            i1.dst_reg != lowered.program.output_reg) {
+            return false;
+        }
+        negated_wrap = true;
+    } else {
+        return false;
+    }
+    LoweredStringOp op = std::move(lowered.string_ops[0]);
+    if (!op.has_like_desc || op.op_kind < TENZZA_STR_OP_EQ ||
+        op.op_kind > TENZZA_STR_OP_LIKE_MULTI_PERCENT) {
+        return false;
+    }
+    if (op.like_desc.case_insensitive != 0u && PatternBytesHaveNonAscii(op.pattern_storage)) {
+        return false;
+    }
+    if (negated_wrap && !InvertDirectStringPredOpKind(op)) {
+        return false;
+    }
+    const ExprInputColumn &ic = lowered.inputs[0];
+    size_t slot = input_types.size();
+    if (ic.is_bound_ref) {
+        slot = static_cast<size_t>(ic.ref_index);
+    } else {
+        auto it = bind_to_slot.find(PackBindingKeyLocal(ic.binding));
+        if (it != bind_to_slot.end()) {
+            slot = it->second;
+        }
+    }
+    if (slot >= input_types.size() || input_types[slot].id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    if (is_host_source_opt != nullptr && slot < is_host_source_opt->size() &&
+        (*is_host_source_opt)[slot] != 0u) {
+        return false;
+    }
+    ThrowIfNonBinaryCollationInType(input_types[slot]);
+    op.like_desc.collation_is_non_binary = 0u;
+    op.SyncPointers();
+    slot_out = slot;
+    op_out = std::move(op);
+    return true;
+}
+
+bool IsLosslessWideningCastType(const LogicalType &src, const LogicalType &dst, bool int_only) {
+    if (src == dst) {
+        return true;
+    }
+    const LogicalTypeId s = src.id();
+    const LogicalTypeId d = dst.id();
+    if (d == LogicalTypeId::BIGINT) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+               s == LogicalTypeId::INTEGER || s == LogicalTypeId::UTINYINT ||
+               s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER;
+    }
+    if (d == LogicalTypeId::INTEGER) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+               s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
+    }
+    if (d == LogicalTypeId::SMALLINT) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::UTINYINT;
+    }
+    if (d == LogicalTypeId::UBIGINT) {
+        return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT ||
+               s == LogicalTypeId::UINTEGER;
+    }
+    if (d == LogicalTypeId::UINTEGER) {
+        return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
+    }
+    if (d == LogicalTypeId::USMALLINT) {
+        return s == LogicalTypeId::UTINYINT;
+    }
+    if (int_only) {
+        return false;
+    }
+    if (d == LogicalTypeId::DOUBLE) {
+        return s == LogicalTypeId::FLOAT || s == LogicalTypeId::TINYINT ||
+               s == LogicalTypeId::SMALLINT || s == LogicalTypeId::INTEGER ||
+               s == LogicalTypeId::BIGINT || s == LogicalTypeId::UTINYINT ||
+               s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER ||
+               s == LogicalTypeId::UBIGINT;
+    }
+    return d == LogicalTypeId::TIMESTAMP && s == LogicalTypeId::DATE;
+}
+
+bool ExtractSimpleFixedColType(const Expression &expr, LogicalType &col_type_out,
+                               bool require_safe_widening) {
+    const Expression *cur = &expr;
+    for (int depth = 0; cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST; ++depth) {
+        if (require_safe_widening && depth >= 4) {
+            return false;
+        }
+        const BoundCastExpression &bc = cur->Cast<BoundCastExpression>();
+        if (bc.try_cast || !bc.child || bc.child->return_type.id() == LogicalTypeId::VARCHAR ||
+            (require_safe_widening &&
+             !IsLosslessWideningCastType(bc.child->return_type, bc.return_type, true))) {
+            return false;
+        }
+        cur = bc.child.get();
+    }
+    if (!cur || (cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF &&
+                 cur->GetExpressionClass() != ExpressionClass::BOUND_REF) ||
+        cur->return_type.id() == LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    col_type_out = cur->return_type;
+    return true;
+}
+
 } // namespace tenzza
 } // namespace duckdb

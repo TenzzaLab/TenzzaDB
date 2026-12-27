@@ -7,6 +7,7 @@
 #pragma once
 
 #include "plan/exec_ir.hpp"
+#include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "tenzza_expr_api.h"
 #include "tenzza_string_api.h"
@@ -92,6 +93,8 @@ struct CompiledExprPlan {
     AotExprPlan aot_plan;
     E3BytecodeProgram e3_program;
     E5JitIrSpec e5_jit_spec;
+    std::shared_ptr<CompiledExprNode> compiled_expr_node;
+    std::shared_ptr<PhysicalExprPlan> physical_expr_plan;
 
     CompiledExprPlan()
         : ok(false),
@@ -126,6 +129,12 @@ public:
     static CompiledExprPlan CompileNodeExpressions(
         const ExecNode &node,
         const ExprLoweringOptions &opts = ExprLoweringOptions());
+
+    // Deterministic single-pass O(N) PhysicalExprPlan compilation delegators.
+    static std::shared_ptr<CompiledExprNode> CompilePhysicalNode(
+        const Expression &expr, std::string *error_out = nullptr);
+
+    static bool CompilePhysicalPlansForTree(ExecNode &root, std::string *error_out = nullptr);
 };
 
 } // namespace tenzza

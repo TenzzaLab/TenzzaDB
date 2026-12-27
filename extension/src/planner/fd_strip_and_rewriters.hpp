@@ -8,6 +8,7 @@
 #pragma once
 
 #include "plan/exec_ir.hpp"
+#include "planner/expr_program_lowerer.hpp"
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unique_ptr.hpp"
@@ -170,6 +171,36 @@ bool PlanGeneralRegexpReplace(const BoundFunctionExpression &fn, std::string &pa
                               std::string &rew, std::string &opts, bool &nr);
 
 bool CanEvalLiteralRegexpReplace(const BoundFunctionExpression &fn);
+
+// ---------------------------------------------------------------------------
+// 5. Pure Static Constant & Direct-Predicate AST Extractors (ZT-02)
+// ---------------------------------------------------------------------------
+
+// Extracts a constant or foldable INT64 value (unwrapping non-try integral casts).
+// When `client_opt` is non-null, also folds scalar non-volatile foldable subexpressions.
+bool ExtractConstInt64Value(const Expression &expr, bool &is_null, int64_t &out_val,
+                            ClientContext *client_opt = nullptr);
+
+// Extracts a constant or foldable VARCHAR value (or NULL).
+// When `client_opt` is non-null, also folds scalar non-volatile foldable subexpressions.
+bool ExtractConstVarcharValue(const Expression &expr, bool &is_null, std::string &out_str,
+                              ClientContext *client_opt = nullptr);
+
+// Pure planner-side direct masked string predicate extractor (SC-12: zero DeviceTable dependency).
+bool ExtractDirectStringPredOp(const Expression &expr,
+                               const std::vector<LogicalType> &input_types,
+                               const std::unordered_map<uint64_t, size_t> &bind_to_slot,
+                               size_t &slot_out, LoweredStringOp &op_out,
+                               const std::vector<uint8_t> *is_host_source_opt = nullptr);
+
+// Returns true iff casting `src -> dst` is strictly lossless widening.
+bool IsLosslessWideningCastType(const LogicalType &src, const LogicalType &dst,
+                                bool int_only = false);
+
+// Extracts the underlying fixed-width (non-VARCHAR) column LogicalType through up to 4
+// non-try casts (optionally requiring lossless integer widening).
+bool ExtractSimpleFixedColType(const Expression &expr, LogicalType &col_type_out,
+                               bool require_safe_widening = false);
 
 } // namespace tenzza
 } // namespace duckdb

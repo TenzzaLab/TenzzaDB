@@ -1,6 +1,9 @@
 #pragma once
 #include "tenzza_string_api.h"
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 namespace duckdb { namespace tenzza { namespace dyn_dispatch {
 enum MathExtSubOp : uint32_t {
@@ -178,5 +181,118 @@ static const DynScalarOpSpec kPostKeyDynOps[] = {
 };
 
 #undef DYN_OP
+
+// Stable spec ID bases:
+//   0u                                       -> invalid / not found
+//   kPreKeyDynSpecIdBase  + idx              -> kPreKeyDynOps[idx]
+//   kPostKeyDynSpecIdBase + idx              -> kPostKeyDynOps[idx]
+static const uint32_t kPreKeyDynSpecIdBase = 1u;
+static const uint32_t kPostKeyDynSpecIdBase = 1001u;
+
+inline size_t PreKeyDynOpsCount() {
+    return sizeof(kPreKeyDynOps) / sizeof(kPreKeyDynOps[0]);
+}
+
+inline size_t PostKeyDynOpsCount() {
+    return sizeof(kPostKeyDynOps) / sizeof(kPostKeyDynOps[0]);
+}
+
+inline const DynScalarOpSpec *GetDynamicScalarSpecById(uint32_t spec_id,
+                                                       bool *is_post_key_out = nullptr) {
+    const size_t pre_n = PreKeyDynOpsCount();
+    if (spec_id >= kPreKeyDynSpecIdBase && spec_id < kPreKeyDynSpecIdBase + pre_n) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = false;
+        }
+        return &kPreKeyDynOps[spec_id - kPreKeyDynSpecIdBase];
+    }
+    const size_t post_n = PostKeyDynOpsCount();
+    if (spec_id >= kPostKeyDynSpecIdBase && spec_id < kPostKeyDynSpecIdBase + post_n) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = true;
+        }
+        return &kPostKeyDynOps[spec_id - kPostKeyDynSpecIdBase];
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecInTable(
+    const DynScalarOpSpec *table, size_t count, uint32_t base_id, const char *canon_name,
+    size_t num_args = static_cast<size_t>(-1), uint32_t *spec_id_out = nullptr,
+    bool prefer_int_overload = false) {
+    if (table == nullptr || canon_name == nullptr || canon_name[0] == '\0') {
+        return nullptr;
+    }
+    const char c0 = canon_name[0];
+    const bool wildcard_arity = (num_args == static_cast<size_t>(-1));
+    const DynScalarOpSpec *fallback_match = nullptr;
+    uint32_t fallback_id = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const DynScalarOpSpec &s = table[i];
+        if (s.name[0] != c0 || std::strcmp(s.name, canon_name) != 0) {
+            continue;
+        }
+        if (!wildcard_arity &&
+            (num_args < static_cast<size_t>(s.min_args) ||
+             num_args > static_cast<size_t>(s.max_args))) {
+            continue;
+        }
+        const uint32_t id = base_id + static_cast<uint32_t>(i);
+        if (prefer_int_overload) {
+            const uint8_t a0 = s.arg_kinds[0];
+            const bool is_str_arg0 =
+                (a0 == DYN_ARG_VARCHAR || a0 == DYN_ARG_VARCHAR_OR_BLOB || a0 == DYN_ARG_BLOB);
+            if (is_str_arg0) {
+                if (fallback_match == nullptr) {
+                    fallback_match = &s;
+                    fallback_id = id;
+                }
+                continue;
+            }
+        }
+        if (spec_id_out != nullptr) {
+            *spec_id_out = id;
+        }
+        return &s;
+    }
+    if (fallback_match != nullptr) {
+        if (spec_id_out != nullptr) {
+            *spec_id_out = fallback_id;
+        }
+        return fallback_match;
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecByCanonicalName(
+    const char *canon_name, size_t num_args = static_cast<size_t>(-1),
+    uint32_t *spec_id_out = nullptr, bool *is_post_key_out = nullptr,
+    bool prefer_int_overload = false) {
+    if (const DynScalarOpSpec *pre = LookupDynamicScalarSpecInTable(
+            kPreKeyDynOps, PreKeyDynOpsCount(), kPreKeyDynSpecIdBase, canon_name, num_args,
+            spec_id_out, prefer_int_overload)) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = false;
+        }
+        return pre;
+    }
+    if (const DynScalarOpSpec *post = LookupDynamicScalarSpecInTable(
+            kPostKeyDynOps, PostKeyDynOpsCount(), kPostKeyDynSpecIdBase, canon_name, num_args,
+            spec_id_out, prefer_int_overload)) {
+        if (is_post_key_out != nullptr) {
+            *is_post_key_out = true;
+        }
+        return post;
+    }
+    return nullptr;
+}
+
+inline const DynScalarOpSpec *LookupDynamicScalarSpecByCanonicalName(
+    const std::string &canon_name, size_t num_args = static_cast<size_t>(-1),
+    uint32_t *spec_id_out = nullptr, bool *is_post_key_out = nullptr,
+    bool prefer_int_overload = false) {
+    return LookupDynamicScalarSpecByCanonicalName(canon_name.c_str(), num_args, spec_id_out,
+                                                  is_post_key_out, prefer_int_overload);
+}
 
 }}}
