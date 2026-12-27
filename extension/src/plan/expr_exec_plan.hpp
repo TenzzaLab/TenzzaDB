@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
 // Pure IR representation for pre-compiled PhysicalExprPlan execution trees
 // (deterministic switch-based expression dispatch).
@@ -137,10 +138,16 @@ struct CompiledExprNode {
     int32_t const_arg_idx;
     uint32_t flags;
     bool regex_byte_program = false;
+    // A fused temporal operator reads the count from its interval child's
+    // sole compiled input. Zero denotes a fully evaluated interval column.
+    uint8_t interval_unit = 0u;
+    bool nullable_first = false;
+    uint64_t nullable_cast_spec = 0u;
     std::string canonical_name;
     LogicalType return_type;
     const Expression *source_expr;
     std::shared_ptr<const CompiledFormatPlan> format_plan;
+    std::shared_ptr<const Expression> nullable_retry;
     std::vector<std::shared_ptr<CompiledExprNode>> children;
 
     CompiledExprNode()

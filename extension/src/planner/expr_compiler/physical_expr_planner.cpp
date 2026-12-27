@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Selection-mask changes: MITNAR-1.0, TenzzaLab 2026. Original terms retained.
 // Byte regex planning and native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
@@ -8,6 +9,7 @@
 
 #include "planner/expr_compiler/physical_expr_planner.hpp"
 #include "planner/expr_compiler/condition_policy.hpp"
+#include "planner/expr_compiler/nullable_operands.hpp"
 
 #include "plan/dynamic_scalar_specs.hpp"
 #include "plan/func_alias_canonical.hpp"
@@ -241,6 +243,26 @@ bool IsNestedListStructMapFunc(const BoundFunctionExpression &fn, const std::str
         }
     }
     return false;
+}
+
+// A fallible calendar constructor must finish before its parent checks
+// timestamps. Only a total conversion can consume a bare count in that pass.
+uint8_t FusedIntervalUnit(const CompiledExprNode &node) {
+    if ((node.canonical_name != "+" && node.canonical_name != "-") || node.children.size() != 2u)
+        return 0u;
+    const size_t index = node.children[0]->return_type.id() == LogicalTypeId::INTERVAL ? 0u : 1u;
+    const auto &ctor = *node.children[index];
+    if (ctor.return_type.id() != LogicalTypeId::INTERVAL || ctor.children.size() != 1u ||
+        (index == 0u && node.canonical_name != "+")) return 0u;
+    const auto unit = plan::detail::IntervalConstructorUnit(ctor.canonical_name);
+    const auto base = node.children[1u - index]->return_type.id();
+    if (base == LogicalTypeId::TIMESTAMP_TZ)
+        return unit >= 6u && unit <= 10u ? unit : 0u;
+    if ((base != LogicalTypeId::DATE && base != LogicalTypeId::TIMESTAMP) ||
+        node.return_type.id() != LogicalTypeId::TIMESTAMP) return 0u;
+    if (unit == 10u || ((unit == 2u || unit == 5u) &&
+                       ctor.children[0]->return_type.id() == LogicalTypeId::INTEGER)) return unit;
+    return 0u;
 }
 
 bool IsTemporalExtFuncName(const BoundFunctionExpression &fn, const std::string &canon_name) {
@@ -552,6 +574,10 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         const ExpressionType et = op.GetExpressionType();
         if (et == ExpressionType::OPERATOR_TRY) {
             node->kind = ExprOpDispatchKind::SqlTryOperator;
+            if (op.children.size() == 1u && op.children[0]) {
+                auto retry = nullable_operands::PlanRetry(*op.children[0], node->nullable_first, node->nullable_cast_spec);
+                if (retry) node->nullable_retry.reset(retry.release());
+            }
             node->children.reserve(op.children.size());
             for (size_t i = 0u; i < op.children.size(); ++i) {
                 if (op.children[i]) {
@@ -939,6 +965,7 @@ std::shared_ptr<CompiledExprNode> CompileExprRecursive(const Expression &expr,
         //     temporal +/-, etc.).
         if (IsTemporalExtFuncName(fn, cname)) {
             node->kind = ExprOpDispatchKind::TemporalExt;
+            node->interval_unit = FusedIntervalUnit(*node);
             uint32_t spec_id = 0u;
             bool is_post = false;
             if (LookupDynSpecForBoundFn(fn, cname, spec_id, is_post) != nullptr) {

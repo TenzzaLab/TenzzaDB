@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Original cast lowering from expr_eval_try_op.hpp: Apache-2.0.
+// Interval operand planning and null-consumer changes: LicenseRef-MITNAR-1.0.
+// Lower retry copies only. Ordinary expressions keep strict error reporting.
+#pragma once
+
+#include "plan/func_alias_canonical.hpp"
+#include "plan/gpu_capability_contract.hpp"
+#include "planner/expr_compiler/condition_policy.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+
+namespace duckdb {
+namespace tenzza {
+namespace nullable_operands {
+
+inline unique_ptr<Expression> Unary(ExpressionType op, unique_ptr<Expression> input) {
+    auto result = make_uniq<BoundOperatorExpression>(op, op == ExpressionType::OPERATOR_TRY
+                                                        ? input->return_type : LogicalType::BOOLEAN);
+    result->children.push_back(std::move(input));
+    return result;
+}
+
+inline bool HasIntervalOperand(const Expression &expr) {
+    if (expr.return_type.id() == LogicalTypeId::INTERVAL) return true;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        for (const auto &arg : expr.Cast<BoundFunctionExpression>().children)
+            if (arg->return_type.id() == LogicalTypeId::INTERVAL) return true;
+    }
+    return false;
+}
+
+// An interval crosses a program boundary (the value is encoded in two
+// words). At a strict edge the child's row error can safely become NULL.
+// Each new TRY owns the whole child, preserving its internal null consumers.
+inline bool LowerStrictConversions(Expression &expr) {
+    bool changed = false;
+    const bool interval = HasIntervalOperand(expr);
+    auto lower = [&](unique_ptr<Expression> &child) {
+        if (child->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+            (interval || HasIntervalOperand(*child)) && child->CanThrow()) {
+            child = Unary(ExpressionType::OPERATOR_TRY, std::move(child));
+            changed = true;
+        } else {
+            if (LowerStrictConversions(*child)) changed = true;
+        }
+    };
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        auto &cast = expr.Cast<BoundCastExpression>();
+        cast.try_cast = true;
+        changed = true;
+        lower(cast.child);
+    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (CanonicalFuncName(fn) == "strptime" && fn.children.size() == 2u &&
+            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+            (fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
+             fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
+             fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS)) {
+            fn.function.name = "__tenzza_try_op_strptime";
+            changed = true;
+        }
+        if (fn.function.null_handling == FunctionNullHandling::DEFAULT_NULL_HANDLING)
+            for (auto &child : fn.children) lower(child);
+    }
+    return changed;
+}
+
+// The same extraction overload can be fallible on INTERVAL and total
+// on TIMESTAMP. Scaling a timestamp to nanoseconds can still overflow.
+inline bool InfallibleWrapper(const BoundFunctionExpression &fn, const std::string &name) {
+    if (fn.children.size() != 1u) return false;
+    if (plan::detail::IsIntervalExtractUnitFuncName(name)) {
+        return fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP && name != "epoch_ns";
+    }
+    return fn.function.errors == FunctionErrors::CANNOT_ERROR && !condition_policy::NeedsDeviceCheck(fn);
+}
+
+inline unique_ptr<Expression> NullableTest(const Expression &expr, ExpressionType test) {
+    return Unary(test, Unary(ExpressionType::OPERATOR_TRY, expr.Copy()));
+}
+
+// For strict arithmetic, NULL can originate at a leaf or at a failed
+// operation. A NULL sibling must not hide an error in another operand.
+// Check every inner operation against the NULLs in its own subtree.
+inline unique_ptr<Expression> InputNulls(const Expression &expr, vector<unique_ptr<Expression>> &guards,
+                                         bool root, bool &has_interval) {
+    const auto cls = expr.GetExpressionClass();
+    if (expr.return_type.id() == LogicalTypeId::INTERVAL) has_interval = true;
+    if (!root && !condition_policy::NeedsActiveRows(expr))
+        return Unary(ExpressionType::OPERATOR_IS_NULL, expr.Copy());
+    unique_ptr<Expression> nulls;
+    bool nullable_result = false;
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const auto &cast = expr.Cast<BoundCastExpression>();
+        nullable_result = cast.try_cast && !TimestampCastMayThrow(cast.child->return_type, cast.return_type);
+        nulls = InputNulls(*cast.child, guards, false, has_interval);
+    } else if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.function.null_handling != FunctionNullHandling::DEFAULT_NULL_HANDLING) return nullptr;
+        const auto name = CanonicalFuncName(fn);
+        if (name != "+" && name != "-" && name != "*" && !plan::detail::IsToIntervalFuncName(name)) {
+            if (!InfallibleWrapper(fn, name)) return nullptr;
+            nullable_result = true;
+        }
+        for (const auto &arg : fn.children) {
+            auto arg_null = InputNulls(*arg, guards, false, has_interval);
+            if (!arg_null) return nullptr;
+            if (!nulls) nulls = std::move(arg_null);
+            else nulls = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR,
+                                                              std::move(nulls), std::move(arg_null));
+        }
+    }
+    if (!nulls) return nullptr;
+    // A total wrapper can produce a genuine NULL on valid input, e.g.
+    // YEAR(infinity). Descendant guards still reject every failed child.
+    if (nullable_result) return NullableTest(expr, ExpressionType::OPERATOR_IS_NULL);
+    if (!root) {
+        auto valid = NullableTest(expr, ExpressionType::OPERATOR_IS_NOT_NULL);
+        guards.push_back(make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR,
+                                                              nulls->Copy(), std::move(valid)));
+    }
+    return nulls;
+}
+
+inline unique_ptr<Expression> GenuineIntervalNull(const Expression &expr) {
+    if (expr.IsVolatile()) return nullptr;
+    vector<unique_ptr<Expression>> guards;
+    bool has_interval = false;
+    auto nulls = InputNulls(expr, guards, true, has_interval);
+    if (!nulls || !has_interval) return nullptr;
+    for (auto &guard : guards)
+        nulls = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+                                                     std::move(nulls), std::move(guard));
+    return nulls;
+}
+
+// Preserve a failed operand as NULL even when the parent consumes an
+// ordinary input NULL. Evaluate the COALESCE tail only for a genuine NULL.
+inline unique_ptr<Expression> LowerSqlTryNullConsumer(const Expression &expr) {
+    const auto type = expr.GetExpressionType();
+    const bool coalesce = type == ExpressionType::OPERATOR_COALESCE;
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
+        (!coalesce && type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL))
+        return nullptr;
+    const auto &args = expr.Cast<BoundOperatorExpression>().children;
+    if (args.size() < (coalesce ? 2u : 1u)) return nullptr;
+    auto is_null = [](unique_ptr<Expression> arg) {
+        return Unary(ExpressionType::OPERATOR_IS_NULL, std::move(arg));
+    };
+    unique_ptr<Expression> result;
+    auto original_null = GenuineIntervalNull(*args[0]);
+    if (original_null) {
+        result = Unary(ExpressionType::OPERATOR_TRY, args[0]->Copy());
+    } else {
+        if (args[0]->GetExpressionClass() != ExpressionClass::BOUND_CAST) return nullptr;
+        result = args[0]->Copy();
+        Expression *source = result.get();
+        while (source->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+            auto &cast = source->Cast<BoundCastExpression>();
+            if (cast.try_cast || plan::ClassifyExprLeafCapability(cast) != plan::ExprGpuCapability::NATIVE_GPU) return nullptr;
+            cast.try_cast = true;
+            source = cast.child.get();
+        }
+        if (source->IsVolatile() || source->return_type.id() != LogicalTypeId::VARCHAR) return nullptr;
+        original_null = is_null(source->Copy());
+    }
+    unique_ptr<Expression> on_null;
+    if (coalesce) {
+        auto tail = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, expr.return_type);
+        auto rest = expr.Copy();
+        auto &children = rest->Cast<BoundOperatorExpression>().children;
+        children.erase(children.begin());
+        tail->children.push_back(children.size() == 1u ? std::move(children[0]) : std::move(rest));
+        on_null = std::move(tail);
+    } else {
+        const bool want_null = type == ExpressionType::OPERATOR_IS_NULL;
+        on_null = make_uniq<BoundConstantExpression>(Value::BOOLEAN(want_null));
+        result = make_uniq<BoundCaseExpression>(is_null(std::move(result)),
+            make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)),
+            make_uniq<BoundConstantExpression>(Value::BOOLEAN(!want_null)));
+    }
+    return make_uniq<BoundCaseExpression>(std::move(original_null), std::move(on_null), std::move(result));
+}
+
+// Store the alternate tree once. Compiling it recursively here would
+// plan every nested TRY even when the ordinary expression always succeeds.
+inline unique_ptr<Expression> PlanRetry(const Expression &child, bool &nullable_first, uint64_t &cast_spec) {
+    const auto cls = child.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const auto &cast = child.Cast<BoundCastExpression>();
+        // Some timestamp conversions throw even with TRY_CAST. A SQL
+        // TRY around such a conversion isolates the entire checked result.
+        if (cast.child && TimestampCastMayThrow(cast.child->return_type, child.return_type) &&
+            PlanGpuCast(cast.child->return_type, child.return_type, cast_spec))
+            return Unary(ExpressionType::OPERATOR_TRY, cast.child->Copy());
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR) return LowerSqlTryNullConsumer(child);
+    if (cls != ExpressionClass::BOUND_CAST && cls != ExpressionClass::BOUND_FUNCTION) return nullptr;
+    auto retry = child.Copy();
+    if (!LowerStrictConversions(*retry)) return nullptr;
+    nullable_first = cls == ExpressionClass::BOUND_CAST ||
+                     CanonicalFuncName(child.Cast<BoundFunctionExpression>()) == "strptime";
+    return retry;
+}
+
+} // namespace nullable_operands
+} // namespace tenzza
+} // namespace duckdb

@@ -976,6 +976,8 @@ inline VmValue vmExecute(device const VmColumn *cols, device const uchar *predic
 inline void vmWriteBallot(VmValue value, bool inRange, device uchar *output, device uint *mask,
                           device atomic_uint *status, device uint *lengths, constant VmParams &args,
                           uint row, uint tid) {
+    // Only the final selected error becomes a NULL in a SQL TRY.
+    if ((args.options & 8u) && value.error) value = VmValue{};
     bool isErr = inRange && value.error;
     bool isNull = inRange && !value.valid;
     bool isValid = inRange && value.valid;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Interval operand planning changes are licensed under LicenseRef-MITNAR-1.0.
 // Interval multiplication changes are licensed under LicenseRef-MITNAR-1.0.
 // Native struct construction changes are licensed under MITNAR-1.0. Original terms are preserved.
 // Original code: Apache-2.0. Format plan and integer conversion changes: MITNAR-1.0, TenzzaLab 2026.
@@ -428,12 +429,18 @@ inline bool IsNativeGpuCastPair(const LogicalType &src, const LogicalType &dst) 
     return false;
 }
 
+inline uint8_t IntervalConstructorUnit(const std::string &name) {
+    static const char *const names[] = {
+        "to_years", "to_months", "to_quarters", "to_weeks", "to_days", "to_hours", "to_minutes",
+        "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia"
+    };
+    for (uint8_t i = 0u; i < sizeof(names) / sizeof(names[0]); ++i)
+        if (name == names[i]) return static_cast<uint8_t>(i + 1u);
+    return 0u;
+}
+
 inline bool IsToIntervalFuncName(const std::string &name) {
-    return name == "to_years" || name == "to_months" || name == "to_days" ||
-           name == "to_hours" || name == "to_minutes" || name == "to_seconds" ||
-           name == "to_milliseconds" || name == "to_microseconds" || name == "to_weeks" ||
-           name == "to_quarters" || name == "to_decades" || name == "to_centuries" ||
-           name == "to_millennia";
+    return IntervalConstructorUnit(name) != 0u;
 }
 
 inline bool IsIntervalExtractUnitFuncName(const std::string &name) {

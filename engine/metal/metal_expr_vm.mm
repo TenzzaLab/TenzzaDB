@@ -423,11 +423,12 @@ int evaluate(const TenzzaExprProgramDesc *prog, const TenzzaColumnView *inputs, 
     if (rc) return rc;
     const auto errorLimit = (prog->flags >> tenzza::try_evaluation::kExprErrorLimitShift) &
                             tenzza::try_evaluation::kExprErrorLimitMask;
-    if (errorLimit) {
+    const bool nullOnError = (prog->flags & tenzza::try_evaluation::kExprNullOnError) && out->d_valid_bits;
+    if (errorLimit || nullOnError) {
         VmParams diagnostic{};
         diagnostic.program = *prog;
         diagnostic.rows = rows;
-        diagnostic.options = errorLimit << 8u;
+        diagnostic.options = (errorLimit << 8u) | (nullOnError ? 8u : 0u);
         return run(diagnostic, inputs, count, needed, predicates, out, true);
     }
     int avgRc = tryEvalDecimal128DivF64(*prog, inputs, count, rows, out);

@@ -6,6 +6,8 @@
 // Strict -std=c++11; zero speculative Try* route-probing helpers.
 #pragma once
 
+#include "../../../engine/common/try_evaluation.hpp"
+#include "plan/expr_cast_policy.hpp"
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_dyn_dispatch.hpp"
@@ -70,71 +72,6 @@ inline bool EvalSqlTryGpuCatchable(ExecRuntimeState &state, const DeviceTable &t
         if (!IsSqlTryCatchableExecutionError(ex)) throw;
         return false;
     }
-}
-
-// Only strict parents preserve a converted NULL. Rewriting across e.g.
-// COALESCE would let it select the next argument after a failed cast.
-inline void LowerStrictConversions(Expression &expr) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        auto &cast = expr.Cast<BoundCastExpression>();
-        cast.try_cast = true;
-        LowerStrictConversions(*cast.child);
-    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-        auto &fn = expr.Cast<BoundFunctionExpression>();
-        if (CanonicalFuncName(fn) == "strptime" && fn.children.size() == 2u &&
-            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
-            (fn.return_type.id() == LogicalTypeId::TIMESTAMP ||
-             fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
-             fn.return_type.id() == LogicalTypeId::TIMESTAMP_NS)) {
-            fn.function.name = "__tenzza_try_op_strptime";
-        }
-        if (fn.function.null_handling == FunctionNullHandling::DEFAULT_NULL_HANDLING)
-            for (auto &child : fn.children) LowerStrictConversions(*child);
-    }
-}
-
-// A failed cast must stay NULL even when a parent consumes ordinary NULLs.
-// Branch on the original input before conversion to keep COALESCE lazy.
-inline unique_ptr<Expression> LowerSqlTryNullConsumer(const Expression &expr) {
-    const auto type = expr.GetExpressionType();
-    const bool coalesce = type == ExpressionType::OPERATOR_COALESCE;
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
-        (!coalesce && type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL))
-        return nullptr;
-    const auto &args = expr.Cast<BoundOperatorExpression>().children;
-    if (args.size() < (coalesce ? 2u : 1u) || args[0]->GetExpressionClass() != ExpressionClass::BOUND_CAST) return nullptr;
-    auto result = args[0]->Copy();
-    Expression *source = result.get();
-    while (source->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        auto &cast = source->Cast<BoundCastExpression>();
-        if (cast.try_cast || plan::ClassifyExprLeafCapability(cast) != plan::ExprGpuCapability::NATIVE_GPU) return nullptr;
-        cast.try_cast = true;
-        source = cast.child.get();
-    }
-    if (source->IsVolatile() || source->return_type.id() != LogicalTypeId::VARCHAR) return nullptr;
-    auto is_null = [](unique_ptr<Expression> arg) {
-        auto check = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
-        check->children.push_back(std::move(arg));
-        return check;
-    };
-    auto original_null = is_null(source->Copy());
-    unique_ptr<Expression> on_null;
-    if (coalesce) {
-        auto tail = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, expr.return_type);
-        auto rest = expr.Copy();
-        auto &children = rest->Cast<BoundOperatorExpression>().children;
-        children.erase(children.begin());
-        tail->children.push_back(children.size() == 1u ? std::move(children[0]) : std::move(rest));
-        on_null = std::move(tail);
-    } else {
-        const bool want_null = type == ExpressionType::OPERATOR_IS_NULL;
-        on_null = make_uniq<BoundConstantExpression>(Value::BOOLEAN(want_null));
-        result = make_uniq<BoundCaseExpression>(is_null(std::move(result)),
-            make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)),
-            make_uniq<BoundConstantExpression>(Value::BOOLEAN(!want_null)));
-    }
-    return make_uniq<BoundCaseExpression>(std::move(original_null), std::move(on_null), std::move(result));
 }
 
 inline void RewriteExprRefsToDense(unique_ptr<Expression> &expr_ptr, const DeviceTable &input,
@@ -231,14 +168,21 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
     dyn_dispatch::ScopedAllowMaskedTryHostGuard scope(state, masked_host);
     const bool masked_cast = masked_host && child.GetExpressionClass() == ExpressionClass::BOUND_CAST &&
         plan::ClassifyExprLeafCapability(child, nullptr, opts) == plan::ExprGpuCapability::UNSUPPORTED;
+    const Expression *retry = !masked_host && compiled_opt ? compiled_opt->nullable_retry.get() : nullptr;
+    if (retry && compiled_opt->nullable_cast_spec) {
+        DeviceColumn source = EvaluateExprOnGpu(state, input, *retry, site);
+        const auto target = ResolveColumnType(op.return_type).dtype;
+        fused_stage_op::ExprProgBuilder cast(1u, target, ::tenzza::try_evaluation::kExprNullOnError);
+        cast.Col(0u, 0u, static_cast<uint8_t>(source.dtype));
+        cast.Emit(TENZZA_EOP_CAST, 1u, 0u, 0u, 0u, static_cast<uint8_t>(target),
+                  TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW | expr_cast::kLogicalCast,
+                  0u, 0LL, compiled_opt->nullable_cast_spec);
+        return RunCompiledProgramOnGpu(state, cast.prog, {&source}, op.return_type);
+    }
     DeviceColumn fast_res;
     if (!masked_cast) {
-        if (child.GetExpressionClass() == ExpressionClass::BOUND_CAST ||
-            (child.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-             CanonicalFuncName(child.Cast<BoundFunctionExpression>()) == "strptime")) {
-            auto copy = child.Copy();
-            sql_try_op_detail::LowerStrictConversions(*copy);
-            if (sql_try_op_detail::EvalSqlTryGpuCatchable(state, input, *copy, op.return_type, site, fast_res)) return fast_res;
+        if (retry && compiled_opt->nullable_first) {
+            if (sql_try_op_detail::EvalSqlTryGpuCatchable(state, input, *retry, op.return_type, site, fast_res)) return fast_res;
         } else if (sql_try_op_detail::EvalSqlTryGpuCatchable(state, input, child, op.return_type, site, fast_res, false, child_compiled)) {
             return fast_res;
         }
@@ -298,12 +242,15 @@ inline DeviceColumn EvalSqlTryOperatorOnGpu(
     } else if (ref_cols.empty() && !rewritten_op.IsVolatile()) {
         active_res = MakeAllNullColumnOnGpu(op.return_type, active_dense.row_count, state.device_id);
     } else {
-        auto retry = sql_try_op_detail::LowerSqlTryNullConsumer(*rewritten_op.children[0]);
-        if (!retry) {
-            retry = rewritten_op.children[0]->Copy();
-            if (!masked_host) sql_try_op_detail::LowerStrictConversions(*retry);
+        // Preserve the planner-owned expression and remap only the copy
+        // used by this retry's compacted input.
+        unique_ptr<Expression> dense_retry;
+        if (retry) {
+            dense_retry = retry->Copy();
+            sql_try_op_detail::RewriteExprRefsToDense(dense_retry, input, col_to_dense);
         }
-        if (!sql_try_op_detail::EvalSqlTryGpuCatchable(state, active_dense, *retry, op.return_type, site, active_res, true)) {
+        const auto &operand = retry ? *dense_retry : *rewritten_op.children[0];
+        if (!sql_try_op_detail::EvalSqlTryGpuCatchable(state, active_dense, operand, op.return_type, site, active_res, true)) {
             uint32_t splits_left = 32u;
             active_res = sql_try_op_detail::EvalSqlTryRangeBinarySplit(
                 state, active_dense, rewritten_op, site, 0ULL, active_dense.row_count, true, splits_left);
