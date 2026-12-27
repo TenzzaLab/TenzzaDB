@@ -18,6 +18,7 @@
 
 #include "plan/func_alias_canonical.hpp"
 #include "plan/gpu_capability_contract.hpp"
+#include "planner/expr_cast_policy.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
@@ -251,7 +252,8 @@ inline bool ExprMayThrowForCse(const Expression &expr) {
         if (!bc.child) {
             return true;
         }
-        if (!bc.try_cast && !IsInfallibleCastForCse(bc.child->return_type, bc.return_type)) {
+        if (TimestampCastMayThrow(bc.child->return_type, bc.return_type) ||
+            (!bc.try_cast && !IsInfallibleCastForCse(bc.child->return_type, bc.return_type))) {
             return true;
         }
         return ExprMayThrowForCse(*bc.child);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Original code: Apache-2.0. Relational key and representative changes: MITNAR-1.0, TenzzaLab 2026.
+// Original code: Apache-2.0. Relational key and cast range changes: MITNAR-1.0, TenzzaLab 2026.
 // Unified Pure-AST Expression Analysis, Projection Inlining, ZoneMap Pruning,
 // Inline E3/E5 Validation, LocalDict/DictLift Analysis, Star-Join Shape, and
 // DAG Superset Synthesis (Slice S-5B1f). Strict -std=c++11; ZERO executor/ or optimizer/ includes.
@@ -83,8 +83,7 @@ bool WalkNonBinaryCollation(const Expression &expr, std::string &found) {
 bool IsSafeNonThrowingCast(const LogicalType &src, const LogicalType &dst, NonThrowingProofMode mode) {
     if (src == dst || IsLosslessIntWidening(src, dst, mode == NonThrowingProofMode::SCAN_LIMIT_PROJ)) return true;
     const LogicalTypeId sid = src.id(), did = dst.id();
-    if ((sid == LogicalTypeId::DATE && did == LogicalTypeId::TIMESTAMP) ||
-        (sid == LogicalTypeId::TIMESTAMP && did == LogicalTypeId::DATE)) return true;
+    if (sid == LogicalTypeId::TIMESTAMP && did == LogicalTypeId::DATE) return true;
     const bool s_int = IsIntegralTypeId(sid) || sid == LogicalTypeId::HUGEINT || sid == LogicalTypeId::UHUGEINT;
     const bool s_num = s_int || sid == LogicalTypeId::FLOAT || sid == LogicalTypeId::DOUBLE ||
                        sid == LogicalTypeId::DECIMAL || sid == LogicalTypeId::BOOLEAN;
@@ -107,7 +106,8 @@ bool IsNonThrowingExprRec(const Expression &expr, NonThrowingProofMode mode, int
     if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_CONSTANT) return true;
     if (cls == ExpressionClass::BOUND_CAST) {
         const auto &ce = expr.Cast<BoundCastExpression>();
-        return ce.child && (ce.try_cast || IsSafeNonThrowingCast(ce.child->return_type, ce.return_type, mode)) &&
+        return ce.child && !TimestampCastMayThrow(ce.child->return_type, ce.return_type) &&
+               (ce.try_cast || IsSafeNonThrowingCast(ce.child->return_type, ce.return_type, mode)) &&
                IsNonThrowingExprRec(*ce.child, mode, depth + 1);
     }
     if (cls == ExpressionClass::BOUND_OPERATOR) {

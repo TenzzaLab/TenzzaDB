@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Checked bytecode diagnostics: MITNAR-1.0, TenzzaLab 2026.
 // Native GPU expression VM, string op runners, runtime state helpers,
 // cast/decimal scaling, and join residual lowering. Strict -std=c++11.
 
@@ -905,20 +906,51 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state, const TenzzaExprPr
         fused_stage_op::ExecuteCompiledExprStage(sc, dp, api, eff, cins, ivs, any_fx_ref, dst, dv);
 
     if (sr.rc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
-        bool c_cast = false, c_other = false, inf_time = false;
+        // E4 carries checked errors through the selected CASE/COALESCE
+        // arms. Limit where a new error may originate, never truncate the
+        // program: later instructions can discard an unselected failure.
+        auto is_cast = [](const TenzzaExprInstr &ins) {
+            return ins.opcode == TENZZA_EOP_CAST ||
+                   (ins.opcode == TENZZA_EOP_TRY_CAST && (ins.flags & expr_cast::kLogicalCast));
+        };
+        bool mixed = false;
+        const TenzzaExprInstr *failed = nullptr;
         for (uint16_t pc = 0u; pc < eff.num_instructions; ++pc) {
-            const TenzzaExprInstr &ins = eff.instructions[pc];
-            if (ins.opcode == TENZZA_EOP_CAST || ins.opcode == TENZZA_EOP_TRY_CAST) {
-                if (ins.opcode == TENZZA_EOP_CAST) c_cast = true;
-                if (ins.flags & expr_cast::kLogicalCast) {
-                    const expr_cast::Spec sp = expr_cast::Decode(ins.imm_u64);
-                    c_cast = true;
-                    inf_time = inf_time || (sp.src == expr_cast::MICROS && sp.dst == expr_cast::TIME);
-                }
-            } else if (ins.flags & TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) c_other = true;
+            const auto &ins = eff.instructions[pc];
+            if (is_cast(ins)) {
+                if (failed) mixed = true;
+                failed = &ins;
+            } else if (ins.flags & TENZZA_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) mixed = true;
         }
-        if (c_cast && !c_other) {
-            if (inf_time) throw InvalidInputException("Cannot cast an infinite timestamp to TIME");
+        if (failed && mixed) {
+            dp.expr_tier = ExprExecTier::E3BytecodeVM;
+            dp.use_e4_microtile = true;
+            uint16_t lo = 0u, hi = eff.num_instructions - 1u;
+            while (lo < hi) {
+                const uint16_t mid = lo + (hi - lo) / 2u;
+                auto diagnostic = eff;
+                diagnostic.flags |= (mid + 1u) << ::tenzza::try_evaluation::kExprErrorLimitShift;
+                // A compressed-input dispatch may substitute temporary
+                // flat views. Always start from the live owning columns.
+                std::vector<TenzzaColumnView> probe_inputs;
+                probe_inputs.reserve(cins.size());
+                for (const auto *col : cins) probe_inputs.push_back(col->MakeView());
+                auto view = dst.MakeMutableView();
+                const auto probe = fused_stage_op::ExecuteCompiledExprStage(
+                    sc, dp, api, diagnostic, cins, probe_inputs, any_fx_ref, dst, view);
+                state.RecordKernelLaunch(1ULL);
+                if (probe.rc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) hi = mid;
+                else if (probe.rc == TENZZA_EXPR_OK) lo = mid + 1u;
+                else MapExprEngineStatusToDuckDBException(probe.rc, probe.variant_id);
+            }
+            failed = &eff.instructions[lo];
+        }
+        if (failed && is_cast(*failed)) {
+            if (failed->flags & expr_cast::kLogicalCast) {
+                const auto sp = expr_cast::Decode(failed->imm_u64);
+                if (sp.src == expr_cast::MICROS && sp.dst == expr_cast::TIME)
+                    throw InvalidInputException("Cannot cast an infinite timestamp to TIME");
+            }
             throw ConversionException("Value cannot be converted to the requested SQL type");
         }
     }

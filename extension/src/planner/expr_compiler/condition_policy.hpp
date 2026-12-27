@@ -3,6 +3,8 @@
 #pragma once
 
 #include "plan/func_alias_canonical.hpp"
+#include "planner/expr_cast_policy.hpp"
+#include "planner/expr_ast_analysis.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -27,8 +29,19 @@ inline bool NeedsDeviceCheck(const Expression &expr) {
             (expr.return_type.IsIntegral() || type == LogicalTypeId::DECIMAL)) return true;
     } else if (cls == ExpressionClass::BOUND_CAST) {
         const auto &cast = expr.Cast<BoundCastExpression>();
-        if (!cast.try_cast && cast.child && (cast.child->return_type.id() == LogicalTypeId::VARCHAR ||
-                                             cast.return_type.id() == LogicalTypeId::DECIMAL)) return true;
+        if (!cast.child) return true;
+        const auto &src = cast.child->return_type;
+        const auto &dst = cast.return_type;
+        if (TimestampCastMayThrow(src, dst)) return true;
+        if (!cast.try_cast && src != dst) {
+            // A common supertype need not be either operand, notably for
+            // signed and unsigned integers with the same physical width.
+            if (src.id() == LogicalTypeId::VARCHAR || dst.id() == LogicalTypeId::DECIMAL ||
+                (dst.IsIntegral() && !ast_analysis::IsLosslessIntWidening(src, dst, true))) return true;
+            expr_cast::Domain domain;
+            if (src.id() == LogicalTypeId::DATE && GpuCastDomain(dst, domain) &&
+                domain >= expr_cast::SECONDS && domain <= expr_cast::NANOS) return true;
+        }
     }
     bool found = false;
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {

@@ -862,9 +862,13 @@ DeviceColumn EvalListSortOnGpu(ExecRuntimeState &state, DeviceColumn lists, uint
     child = GatherColumn(child, positions.data.As<int32_t>(), count, false, dev); state.RecordKernelLaunch(1ULL); return lists;
 }
 
+} // namespace
+
+namespace expr_eval_detail {
+
 DeviceColumn EvaluateSelectedBranch(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
                                     const DeviceColumn &selected, const LogicalType &target, ExprLoweringSite site,
-                                    const CompiledExprNode *compiled_opt = nullptr) {
+                                    const CompiledExprNode *compiled_opt) {
     const uint64_t n = input.row_count;
     if (n > static_cast<uint64_t>(INT32_MAX)) throw OutOfRangeException("Conditional expression exceeds the row index range");
     const PrimitivesApiTable &api = GetPrimitivesApi(); const int32_t dev = state.device_id;
@@ -899,6 +903,10 @@ DeviceColumn EvaluateSelectedBranch(ExecRuntimeState &state, const DeviceTable &
     DeviceColumn index = EvalFusedSelectedBranchIndexOnGpu(state, mask, rank);
     return GatherColumn(values, index.data.As<int32_t>(), n, true, dev);
 }
+
+} // namespace expr_eval_detail
+
+namespace {
 
 bool MapStandardCompareOp(ExpressionType et, TenzzaExprOp &op_out) {
     switch (et) {

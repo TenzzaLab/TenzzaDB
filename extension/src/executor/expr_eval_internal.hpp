@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Shared conditional selection: MITNAR-1.0, TenzzaLab 2026.
 // Shared internal declarations between expr_eval_vm.cpp, expr_eval_recursive.cpp,
 // and expr_eval_conjunction.cpp. Strict -std=c++11; zero Try* declarations.
 #pragma once
@@ -31,6 +32,10 @@ void SetInstr(TenzzaExprInstr &ins, uint8_t opcode, uint8_t dst, uint8_t s0, uin
 bool IsSignedIntOrDecimalType(const LogicalType &t);
 bool IsAnyIntOrDecimalType(const LogicalType &t);
 bool RequiresRecursiveGpuEval(const Expression &expr);
+
+DeviceColumn EvaluateSelectedBranch(ExecRuntimeState &state, const DeviceTable &input, const Expression &expr,
+                                    const DeviceColumn &selected, const LogicalType &target, ExprLoweringSite site,
+                                    const CompiledExprNode *compiled_opt = nullptr);
 
 DeviceColumn EvaluateStringOpOnGpu(ExecRuntimeState &state, const LoweredStringOp &op,
                                    const DeviceColumn &src_col);

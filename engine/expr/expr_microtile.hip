@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Expression error diagnostics: MITNAR-1.0, TenzzaLab 2026.
 // Pure native GPU GPU Expr Engine E4: 64K-row L2 micro-tile evaluator (< 4 MiB VRAM
 // workspace on ScratchArenaPool; zero full-table intermediates).
 // Supports all opcodes 1..85 including INT128/DECIMAL(38,s), wide DAGs (up to 64 virtual
@@ -1346,7 +1347,10 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
                     break;
                 }
                 if (overflow || pending != 0ULL) {
-                    pending = tenzza::expr::PropagateRowError(pending, overflow, op, dst, s0, s1, s2,
+                    const uint32_t limit = (s_prog.flags >> try_evaluation::kExprErrorLimitShift) &
+                                           try_evaluation::kExprErrorLimitMask;
+                    const bool report = overflow && (limit == 0u || pc < limit);
+                    pending = tenzza::expr::PropagateRowError(pending, report, op, dst, s0, s1, s2,
                                                            chosen, s_meta.substr_mode[pc]);
                     overflow = false;
                 }

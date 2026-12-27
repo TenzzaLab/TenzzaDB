@@ -284,8 +284,13 @@ DeviceColumn EvaluatePredListDirectOnGpu(ExecRuntimeState &state, const DeviceTa
     const bool mask_and = input.row_count > 0ULL && input.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
                           (site == ExprLoweringSite::WHERE_FILTER || site == ExprLoweringSite::HAVING_FILTER);
     for (size_t i = 1u; i < preds.size(); ++i) {
-        DeviceColumn rhs = mask_and ? EvaluateExprOnGpu(state, dyn_dispatch::MakeMaskedTableViewOnGpu(input, acc, state.device_id), *preds[i], site)
-                                    : EvaluateExprOnGpu(state, input, *preds[i], site);
+        // Flattened predicates must observe the same Select semantics as
+        // a nested AND. A table mask alone cannot guard a standalone VM.
+        const auto *plan = state.active_node_plan ? state.active_node_plan->expr_plan.get() : nullptr;
+        const auto *cn = plan && plan->compiled ? FindCompiledExpr(*plan, preds[i]) : nullptr;
+        const bool select = mask_and && (!cn || !(cn->flags & expr_plan_flags::kPredicateReorderSafe));
+        DeviceColumn rhs = select ? EvaluateSelectedBranch(state, input, *preds[i], acc, LogicalType::BOOLEAN, site, cn)
+                                  : EvaluateExprOnGpu(state, input, *preds[i], site, cn);
         if (rhs.dtype != TENZZA_DTYPE_BOOL) rhs = CastColumnOnGpu(state, rhs, LogicalType::BOOLEAN);
         acc = EvalBinaryVmOp(state, TENZZA_EOP_AND, acc, rhs, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
     }

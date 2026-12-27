@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Fused expression diagnostics: MITNAR-1.0, TenzzaLab 2026.
 // Inline E3/E5/AggTinyAlu bytecode fused filter/key/aggregate expression aggregation (F1/F2).
 // Strict -std=c++11; ZERO SC-07 tier-flag tokens; ZERO SC-08 raw function.name lowering;
 // Planner-selected AotTemplateId::AggTinyAlu C ABI steering via TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS.
@@ -44,6 +45,57 @@ using namespace ops_detail;
 namespace {
 
 using ast_analysis::InlineE3SlotProgram;
+
+// The aggregate ABI has one overflow status for both the accumulator and
+// its inputs. Only on failure, let the expression VM report conversion
+// errors from the same bytecode on the same selected rows. No SQL rebind
+// or aggregate retry is needed to diagnose an invalid cast.
+void DiagnoseFusedConversions(ExecRuntimeState &state, const DeviceTable &base,
+                              const InlineE3SlotProgram &filter,
+                              const std::vector<InlineE3SlotProgram> &keys,
+                              const std::vector<InlineE3SlotProgram> &values) {
+    auto has_cast = [](const InlineE3SlotProgram &slot) {
+        for (uint16_t pc = 0; slot.active && pc < slot.program.num_instructions; ++pc) {
+            const auto op = slot.program.instructions[pc].opcode;
+            if (op == TENZZA_EOP_CAST || op == TENZZA_EOP_TRY_CAST) return true;
+        }
+        return false;
+    };
+    const bool check_args = std::any_of(keys.begin(), keys.end(), has_cast) ||
+                            std::any_of(values.begin(), values.end(), has_cast);
+    if (!check_args && !has_cast(filter)) return;
+    DeviceTable rows;
+    rows.device_id = state.device_id;
+    rows.row_count = base.row_count;
+    ShareFilterBitmaskMeta(base, rows);
+    std::vector<idx_t> remap(base.columns.size(), DConstants::INVALID_INDEX);
+    auto bind = [&](const InlineE3SlotProgram &slot) {
+        for (auto idx : slot.input_base_slots) {
+            if (remap[idx] != DConstants::INVALID_INDEX) continue;
+            remap[idx] = rows.columns.size();
+            rows.columns.push_back(ShareColumn(base.columns[idx]));
+        }
+    };
+    if (filter.active) bind(filter);
+    for (const auto &slot : keys) if (has_cast(slot)) bind(slot);
+    for (const auto &slot : values) if (has_cast(slot)) bind(slot);
+    EnsureCompactedOnGpu(rows, state.device_id);
+    auto evaluate = [&](const InlineE3SlotProgram &slot) {
+        std::vector<const DeviceColumn *> inputs;
+        for (auto idx : slot.input_base_slots) inputs.push_back(&rows.columns[remap[idx]]);
+        return RunCompiledProgramOnGpu(state, slot.program, inputs, slot.out_logical_type);
+    };
+    if (filter.active && rows.row_count) {
+        DeviceColumn selected = evaluate(filter);
+        if (!check_args) return;
+        rows.filter_bitmask = PackBoolColumnToBitmaskOnGpu(selected, state.device_id);
+        rows.has_filter_bitmask = true;
+        EnsureCompactedOnGpu(rows, state.device_id);
+    }
+    if (!rows.row_count) return;
+    for (const auto &slot : keys) if (has_cast(slot)) evaluate(slot);
+    for (const auto &slot : values) if (has_cast(slot)) evaluate(slot);
+}
 
 struct ScopedNullPlanGuard {
     ExecRuntimeState &st; const PhysicalNodePlan *prev;
@@ -572,7 +624,11 @@ bool ExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     try {
         ran_ok = RunFusedE5AggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types, out_agg_dtypes, out_agg_vcaps, variant_hint, &dopts,
                                         has_fprog ? &fi : nullptr, has_fprog ? &fk_types : nullptr, has_fprog ? &fk_dtypes : nullptr, e5_opts, okc, oac, rdesc, &sip_applied, &agg_unsup);
-    } catch (const OutOfRangeException &) { if (num_keys > 0u && has_filt && (any_inline_key || any_inline_agg)) return false; throw; }
+    } catch (const OutOfRangeException &) {
+        DiagnoseFusedConversions(state, base_table, filter_prog, key_progs, agg_progs);
+        if (num_keys > 0u && has_filt && (any_inline_key || any_inline_agg)) return false;
+        throw;
+    }
     if (!ran_ok || agg_unsup) return false;
     if (matched_sip && sip_applied) state.active_sip_blooms[msip_idx].applied = true;
 

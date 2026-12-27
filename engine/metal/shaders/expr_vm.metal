@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Expression error diagnostics: MITNAR-1.0, TenzzaLab 2026.
 struct VmColumn {
     device const uchar *data;
     device const uchar *validity;
@@ -958,6 +960,12 @@ inline VmValue vmExecute(device const VmColumn *cols, device const uchar *predic
                             op == 17 || op == 82 ? regs[ins.third] : VmValue{},args);
             if (value.valid && !value.error && value.type != ins.type) value = vmCast(value,ins.type,0,0);
             if (value.valid && !vmFits(value.bits,ins.type)) value.error = true;
+            // Keep inherited errors, including CASE/COALESCE's selected
+            // operand. Suppress only new failures past the diagnostic limit.
+            uint limit = args.options >> 8u;
+            if (value.error && limit && pc >= limit &&
+                !regs[ins.first].error && !(binary && regs[ins.second].error) &&
+                !((op == 17 || op == 82) && regs[ins.third].error)) value = VmValue{};
         }
         value.type = ins.type;
         regs[ins.dst] = value;

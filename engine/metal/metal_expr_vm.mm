@@ -1,4 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Expression error diagnostics: MITNAR-1.0, TenzzaLab 2026.
 #include "metal_context.hpp"
+#include "../common/try_evaluation.hpp"
 #include "metal_jit_compiler.hpp"
 #include "tenzza_join_api.h"
 #include "metal_memory.hpp"
@@ -222,7 +225,7 @@ int run(VmParams &args, const TenzzaColumnView *inputs, unsigned count, const bo
             {colDesc.ptr, predicates, text ? slices.ptr : out->d_data, out->d_valid_bits,
              flags.ptr, text ? out->d_lens : nullptr}, &args, sizeof(args)))
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-    bool vmOverflowFree = (args.mode == 0u && !text);
+    bool vmOverflowFree = (args.mode == 0u && !text && (args.options >> 8u) == 0u);
     for (unsigned index = 0u; vmOverflowFree && index < count; ++index) {
         if (needed[index] && inputs[index].dtype == TENZZA_DTYPE_VARCHAR) vmOverflowFree = false;
     }
@@ -243,7 +246,7 @@ int run(VmParams &args, const TenzzaColumnView *inputs, unsigned count, const bo
                 (op >= TENZZA_EOP_BIT_AND && op <= TENZZA_EOP_BIT_NOT) ||
                 (op >= TENZZA_EOP_EXTRACT_YEAR && op <= TENZZA_EOP_EXTRACT_MINUTE) ||
                 (op >= TENZZA_EOP_DATE_TRUNC_SECOND && op <= TENZZA_EOP_TIMESTAMP_TO_DATE) ||
-                op == TENZZA_EOP_TRY_CAST ||
+                (op == TENZZA_EOP_TRY_CAST && !(ins.flags & 8u)) ||
                 (isFp && (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_MULTIPLY || op == TENZZA_EOP_DIVIDE || op == TENZZA_EOP_NEG))) {
                 continue;
             }
@@ -418,6 +421,15 @@ int evaluate(const TenzzaExprProgramDesc *prog, const TenzzaColumnView *inputs, 
     bool needed[256]{};
     int rc = validate(*prog, inputs, count, numPreds, tiled ? 64 : 16, needed);
     if (rc) return rc;
+    const auto errorLimit = (prog->flags >> tenzza::try_evaluation::kExprErrorLimitShift) &
+                            tenzza::try_evaluation::kExprErrorLimitMask;
+    if (errorLimit) {
+        VmParams diagnostic{};
+        diagnostic.program = *prog;
+        diagnostic.rows = rows;
+        diagnostic.options = errorLimit << 8u;
+        return run(diagnostic, inputs, count, needed, predicates, out, true);
+    }
     int avgRc = tryEvalDecimal128DivF64(*prog, inputs, count, rows, out);
     if (avgRc <= 0) return avgRc;
     VmParams args{};
