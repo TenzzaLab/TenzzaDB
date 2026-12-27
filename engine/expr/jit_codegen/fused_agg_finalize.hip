@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Floating mean output changes are licensed under LicenseRef-MITNAR-1.0.
+// Floating mean output and probe synchronization changes are licensed under LicenseRef-MITNAR-1.0.
 // AOT GPU kernels for Whole-Stage E5 JIT:
 //   - Mode A0 final block reduction & scalar/INT128 output materialization
 //   - Mode B occupied slot count, compaction, and universal 1..8 key bijective unpack + finalize
@@ -707,7 +707,7 @@ __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, ui
 }
 
 // Multi-CTA 8,192-row strided probe kernel into L2-resident 16K scratch table (64 KiB).
-// Uses per-CTA SMEM saturated-key filter (zero SMEM atomics) + per-thread segment cache so
+// Uses an atomic per-CTA saturation cache and a per-thread segment cache so
 // hot Zipfian keys avoid L2 CAS serialization and consecutive compressed reads hit O(1).
 __global__ void FusedSampleKeysNdvProbeKernel(const FusedSamplePlan *__restrict__ d_plan,
                                               const uint64_t *__restrict__ d_global_filter,
@@ -773,19 +773,19 @@ __global__ void FusedSampleKeysNdvProbeKernel(const FusedSamplePlan *__restrict_
         uint32_t sl = static_cast<uint32_t>(h) & kMask;
         const uint32_t s_idx = sl & 511u;
         const uint32_t sat_word = tag | 3u;
-        if (*reinterpret_cast<const volatile uint32_t *>(&s_ht[s_idx]) == sat_word) {
+        // Slots are shared across warps; a colliding publisher may replace
+        // this tag at any time. The complete cache entry is one atomic word.
+        if (atomicAdd(&s_ht[s_idx], 0u) == sat_word) {
             last_sat_h = h;
             has_last_sat = true;
             continue;
         }
         bool placed = false;
         for (uint32_t st = 0u; st < 64u; ++st) {
-            uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&d_ht[sl]);
-            if (cur == 0u) {
-                const uint32_t prev = atomicCAS(&d_ht[sl], 0u, tag | 1u);
-                if (prev == 0u) { placed = true; break; }
-                cur = prev;
-            }
+            // Read or claim a slot with the same atomic operation used by
+            // all concurrent writers to the global frequency table.
+            uint32_t cur = atomicCAS(&d_ht[sl], 0u, tag | 1u);
+            if (cur == 0u) { placed = true; break; }
             if ((cur & ~3u) == tag) {
                 while ((cur & 3u) < 3u) {
                     const uint32_t prev = atomicCAS(&d_ht[sl], cur, tag | ((cur & 3u) + 1u));
@@ -793,7 +793,7 @@ __global__ void FusedSampleKeysNdvProbeKernel(const FusedSamplePlan *__restrict_
                     cur = prev;
                 }
                 if ((cur & 3u) == 3u) {
-                    *reinterpret_cast<volatile uint32_t *>(&s_ht[s_idx]) = sat_word;
+                    atomicExch(&s_ht[s_idx], sat_word);
                     last_sat_h = h;
                     has_last_sat = true;
                 }
