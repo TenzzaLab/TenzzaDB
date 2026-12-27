@@ -9,10 +9,6 @@
 
 namespace duckdb {
 namespace tenzza {
-namespace expr_eval_detail {
-bool TryFormatTextDirectOnGpu(ExecRuntimeState &, const DeviceColumn &, const LogicalType &,
-                              const TenzzaTextFormat &, const StringExprEngineApiTable &, bool, DeviceColumn &);
-}
 namespace nested_expr {
 using namespace expr_eval_detail;
 
@@ -121,6 +117,24 @@ inline DeviceColumn Escape(ExecRuntimeState &state, const DeviceColumn &text, ch
     return Adopt(state, status, guard);
 }
 
+inline DeviceColumn FormatTypedLeafOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
+                                         const TenzzaTextFormat &fmt, const StringExprEngineApiTable &api) {
+    const int32_t dev = state.device_id;
+    DeviceColumn flat = src.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(src, dev) : ShareColumn(src);
+    const TenzzaColumnView sv = flat.MakeView();
+    DeviceColumn res = AllocateDeviceColumn(LogicalType::VARCHAR, TENZZA_DTYPE_VARCHAR, flat.row_count, 0ULL, false, dev);
+    TenzzaColumnView dv = res.MakeMutableView(); dv.d_data = nullptr;
+    const int32_t rc = api.string_cast_typed_to_varchar(&sv, &fmt, &dv, dev);
+    if (rc == TENZZA_STRING_ERR_BUFFER_TOO_SMALL) throw FlatVarcharOverflowException("NATIVE_PLAN_UNAVAILABLE: nested text exceeds flat offset limit");
+    if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) throw NotImplementedException("Unsupported GPU nested text leaf");
+    if (rc != TENZZA_STRING_OK) MapStringEngineStatusToDuckDBException(rc, "typed text conversion");
+    if (dv.d_data) { try { res.data = DeviceBuffer::Adopt(dv.d_data, dv.byte_count, dev); } catch (...) { GetPrimitivesApi().device_free(dv.d_data, dev); throw; } }
+    res.byte_count = dv.byte_count; res.has_nulls = dv.has_nulls != 0u;
+    if (res.has_nulls) res.valid_bits = flat.valid_bits.Share();
+    state.RecordVariant("str.s2_flat", "string_flat"); state.RecordKernelLaunch(2ULL);
+    return res;
+}
+
 inline DeviceColumn FormatLeaf(ExecRuntimeState &state, const DeviceColumn &child) {
     const auto dev = state.device_id;
     DeviceColumn text;
@@ -145,9 +159,9 @@ inline DeviceColumn FormatLeaf(ExecRuntimeState &state, const DeviceColumn &chil
     } else {
         TenzzaTextFormat format{};
         const auto &api = GetStringExprEngineApi();
-        if (!api.string_cast_typed_to_varchar || !ResolveTextFormat(child.logical_type, format) ||
-            !TryFormatTextDirectOnGpu(state, child, LogicalType::VARCHAR, format, api, true, text))
+        if (!api.string_cast_typed_to_varchar || !ResolveTextFormat(child.logical_type, format))
             throw NotImplementedException("Unsupported GPU nested text leaf");
+        text = FormatTypedLeafOnGpu(state, child, format, api);
     }
     if (child.has_nulls) {
         auto missing = EvalUnaryVmOp(state, TENZZA_EOP_IS_NULL, child, LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);

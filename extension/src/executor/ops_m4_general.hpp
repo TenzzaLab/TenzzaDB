@@ -1,19 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// M4 Tier-1 General GPU Operator Executors (strict -std=c++11):
-//   1. 2-Pass Variable-Length Unicode UPPER / LOWER (`tenzza_string_unicode_case_2pass`)
-//   2. Unified PikeVM / Thompson NFA Regex (`tenzza_string_regex_nfa_{validate,eval}`)
-//   3. 100% Standard SQL Window (`tenzza_window_eval_general`: bounded RANGE/GROUPS,
-//      EXCLUDE {CURRENT ROW, GROUP, TIES}, IGNORE NULLS, Window FILTER (WHERE ...))
-//   4. STRING_AGG / LIST_AGG / ARRAY_AGG (ORDER BY / DISTINCT) & Multi-Point QUANTILE / MODE
-//      (`tenzza_agg_string_list_eval`, `tenzza_agg_multi_quantile_mode_eval`,
-//       `tenzza_agg_free_nested_output`)
-//   5. O(N log N + K) Sort-Merge Range Join J7 (`tenzza_join_range_sort_merge`) &
-//      DuckDB-exact ASOF JOIN J8 (`tenzza_join_asof_eval`)
+// M4 Tier-1 General GPU Operator Executors (strict -std=c++11).
 #pragma once
 
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "plan/expr_exec_plan.hpp"
 #include "plan/gpu_capability_contract.hpp"
 #include "tenzza_agg_api.h"
 #include "tenzza_join_api.h"
@@ -31,65 +23,30 @@
 namespace duckdb {
 namespace tenzza {
 
-// ---------------------------------------------------------------------------
-// 1. 2-Pass Variable-Length Unicode Case (UPPER / LOWER)
-// ---------------------------------------------------------------------------
+// 1. 2-Pass Variable-Length Unicode Case & 2. Unified GPU NFA Regex
+bool EvalUnicodeCase2PassOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col, bool to_upper,
+                               const LogicalType &out_ltype, DeviceColumn &out_col);
+bool ValidateRegexNfaWithEngine(const std::string &pattern, const std::string *rewrite_or_null,
+                                const std::string &options, TenzzaRegexNfaMode mode, int32_t group_idx);
+bool EvalM4RegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
+                         ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt = nullptr);
+inline bool TryEvalRegexNfaOnGpu(ExecRuntimeState &s, const DeviceTable &in, const BoundFunctionExpression &fn, ExprLoweringSite si, DeviceColumn &out) { return EvalM4RegexNfaOnGpu(s, in, fn, si, out); } // ZT-TEMP-ALIAS
 
-bool TryEvalUnicodeCase2PassOnGpu(ExecRuntimeState &state, const DeviceColumn &src_col,
-                                  bool to_upper, const LogicalType &out_ltype,
-                                  DeviceColumn &out_col);
-
-// ---------------------------------------------------------------------------
-// 2. Unified GPU NFA Regex (MATCHES / FULL_MATCH / EXTRACT / REPLACE)
-// ---------------------------------------------------------------------------
-
-bool ValidateRegexNfaWithEngine(const std::string &pattern,
-                                const std::string *rewrite_or_null,
-                                const std::string &options,
-                                TenzzaRegexNfaMode mode,
-                                int32_t group_idx);
-
-bool TryEvalRegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                          const BoundFunctionExpression &fn, ExprLoweringSite site,
-                          DeviceColumn &out_col);
-
-// ---------------------------------------------------------------------------
-// 3. 100% Standard SQL Window (Bounded RANGE / GROUPS / EXCLUDE / IGNORE NULLS / FILTER)
-// ---------------------------------------------------------------------------
-
+// 3. Standard SQL Window & 4. General Aggregate
 DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
-                                             const BoundWindowExpression &wexpr,
-                                             TenzzaWindowFunc func_kind,
-                                             TenzzaWindowFrameKind frame_kind,
-                                             const TenzzaWindowExtFrameSpec &ext_frame_in);
-
-// ---------------------------------------------------------------------------
-// 4. STRING_AGG / LIST_AGG / ARRAY_AGG & Multi-Point QUANTILE / MODE
-// ---------------------------------------------------------------------------
-
+                                             const BoundWindowExpression &wexpr, TenzzaWindowFunc func_kind,
+                                             TenzzaWindowFrameKind frame_kind, const TenzzaWindowExtFrameSpec &ext_frame_in);
 bool IsM4GeneralAggOp(TenzzaAggOpKind op);
-
 bool NodeHasM4GeneralAggregates(const ExecNode &node);
+DeviceTable ExecuteM4GeneralAggregateOnInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input);
+DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNode &node, DeviceTable *precomputed_input_or_null = nullptr);
 
-DeviceTable ExecuteM4GeneralAggregateOnInput(ExecRuntimeState &state, const ExecNode &node,
-                                             DeviceTable &input);
-
-DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNode &node,
-                                          DeviceTable *precomputed_input_or_null = nullptr);
-
-// ---------------------------------------------------------------------------
 // 5. Sort-Merge Range Join (J7) & ASOF JOIN (J8)
-// ---------------------------------------------------------------------------
-
-bool TryExecuteRangeSortMergeJoinOnGpu(ExecRuntimeState &state, const DeviceTable &build_src,
-                                       const DeviceTable &probe_src,
-                                       const TenzzaTableDesc &build_desc,
-                                       const TenzzaTableDesc &probe_desc,
-                                       const TenzzaJoinPlanDesc &plan,
-                                       uint64_t init_cap_pairs, DeviceBuffer &d_probe_ids,
-                                       DeviceBuffer &d_build_ids,
-                                       TenzzaJoinResultDesc &res_out);
-
+bool ExecuteRangeSortMergeJoinOnGpu(ExecRuntimeState &state, const DeviceTable &build_src, const DeviceTable &probe_src,
+                                    const TenzzaTableDesc &build_desc, const TenzzaTableDesc &probe_desc,
+                                    const TenzzaJoinPlanDesc &plan, uint64_t init_cap_pairs,
+                                    DeviceBuffer &d_probe_ids, DeviceBuffer &d_build_ids, TenzzaJoinResultDesc &res_out);
+inline bool TryExecuteRangeSortMergeJoinOnGpu(ExecRuntimeState &s, const DeviceTable &b, const DeviceTable &p, const TenzzaTableDesc &bd, const TenzzaTableDesc &pd, const TenzzaJoinPlanDesc &pl, uint64_t cap, DeviceBuffer &pi, DeviceBuffer &bi, TenzzaJoinResultDesc &res) { return ExecuteRangeSortMergeJoinOnGpu(s, b, p, bd, pd, pl, cap, pi, bi, res); } // ZT-TEMP-ALIAS
 DeviceTable ExecuteAsofJoinNode(ExecRuntimeState &state, const ExecNode &node);
 
 } // namespace tenzza
