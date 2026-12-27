@@ -72,6 +72,17 @@ void ReclaimNativeVram(DeviceId device_id, uint64_t target_bytes) {
     }
 }
 
+uint64_t SaturatingMulU64(uint64_t a, uint64_t b) {
+    if (a == 0ULL || b == 0ULL) return 0ULL;
+    return (a > std::numeric_limits<uint64_t>::max() / b) ? std::numeric_limits<uint64_t>::max() : (a * b);
+}
+
+uint32_t CeilDivClampU32(uint64_t num, uint64_t den) {
+    if (den == 0ULL) return std::numeric_limits<uint32_t>::max();
+    const uint64_t q = num / den + ((num % den) != 0ULL ? 1ULL : 0ULL);
+    return (q > std::numeric_limits<uint32_t>::max()) ? std::numeric_limits<uint32_t>::max() : static_cast<uint32_t>(q);
+}
+
 uint32_t SnapPow2Parts(uint32_t want, uint32_t max_pow2) {
     uint32_t p = 4u;
     while (p < want && p < max_pow2) p <<= 1u;
@@ -204,18 +215,19 @@ AqeAggModeDecision AqeRuntimeDriver::SelectAqeAggMode(
     }
     if (allow_hash_partition_slices) {
         dec.estimated_scratch_bytes =
-            (slice_scratch_bytes > 0ULL) ? slice_scratch_bytes : (observed_rows * bytes_per_group);
+            (slice_scratch_bytes > 0ULL) ? slice_scratch_bytes : SaturatingMulU64(observed_rows, bytes_per_group);
         if (hr_known && observed_rows >= 4096ULL &&
             dec.estimated_scratch_bytes > live_headroom_bytes / 2ULL) {
             dec.use_hash_partition_slices = true;
             dec.num_partitions = ComputeSlicePartsPow2(
-                dec.estimated_scratch_bytes, live_headroom_bytes, observed_rows * 5ULL, 64u);
+                dec.estimated_scratch_bytes, live_headroom_bytes, SaturatingMulU64(observed_rows, 5ULL), 64u);
             EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", from_label, to_label,
                                   observed_rows,
                                   "AqeReason::LiveVramHeadroom (parts=" +
                                       std::to_string(dec.num_partitions) + ")");
         }
-    } else if (dec.use_radix_partition) {
+    }
+    if (!dec.use_hash_partition_slices && dec.use_radix_partition) {
         EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", from_label,
                               "HashGroupedPartitioned", observed_rows,
                               "AqeReason::LiveVramHeadroom (radix_partition)");
@@ -242,29 +254,25 @@ AqeDistinctPartitionDecision AqeRuntimeDriver::SelectAqeDistinctPartitions(
     if (observed_rows < 4096ULL) return dec;
     const bool tight_for_rows =
         hr_known && live_headroom_bytes < plan::MemoryBoundedPolicy::kTightHeadroom7GiB &&
-        (observed_rows > 16000000ULL ||
-         (observed_rows <= (std::numeric_limits<uint64_t>::max() / 256ULL) &&
-          observed_rows * 256ULL > live_headroom_bytes));
+        (observed_rows > 16000000ULL || observed_rows > live_headroom_bytes / 256ULL);
     const bool need_vx_part =
         has_varchar_xform &&
         (!is_topn_over_agg ||
          (observed_rows > 4000000ULL &&
           (is_tier1 || tight_for_rows ||
-           (hr_known && observed_rows <= (std::numeric_limits<uint64_t>::max() / 192ULL) &&
-            observed_rows * 192ULL > live_headroom_bytes))));
+           (hr_known && observed_rows > live_headroom_bytes / 192ULL))));
     if (!need_vx_part && (!hr_known || scratch_bytes <= live_headroom_bytes)) return dec;
 
     dec.should_partition = true;
     const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, eff_hr / 3ULL);
-    uint32_t raw_parts = static_cast<uint32_t>((scratch_bytes + safe_slice - 1ULL) / safe_slice);
+    uint32_t raw_parts = CeilDivClampU32(scratch_bytes, safe_slice);
     if (is_topn_over_agg) {
         raw_parts = std::max<uint32_t>(
             raw_parts, plan::MemoryBoundedPolicy::ComputeTopNOverAggPartitions(eff_hr, !is_tier1));
         if (need_vx_part) {
             const uint64_t target_rows =
                 (eff_hr < plan::MemoryBoundedPolicy::kTightHeadroom6GiB) ? 2500000ULL : 4000000ULL;
-            raw_parts = std::max<uint32_t>(
-                raw_parts, static_cast<uint32_t>((observed_rows + target_rows - 1ULL) / target_rows));
+            raw_parts = std::max<uint32_t>(raw_parts, CeilDivClampU32(observed_rows, target_rows));
         }
     }
     dec.num_partitions = SnapPow2Parts(raw_parts, (eff_hr < (3ULL << 30)) ? 32u : 16u);
@@ -325,7 +333,7 @@ AqePartitionModeDecision AqeRuntimeDriver::SelectAqeSetOpMode(
     dec.use_partitioned = true;
     const uint64_t safe_slice = std::max<uint64_t>(64ULL << 20, live_headroom_bytes / 3ULL);
     dec.num_partitions = SnapPow2Parts(
-        static_cast<uint32_t>((scratch_bytes + safe_slice - 1ULL) / safe_slice),
+        CeilDivClampU32(scratch_bytes, safe_slice),
         (live_headroom_bytes < (3ULL << 30)) ? 32u : 16u);
     EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", "StandardSetOp",
                           "PartitionedSetOp", total_rows,
@@ -354,8 +362,7 @@ AqePartitionModeDecision AqeRuntimeDriver::SelectAqeSortTopKMode(
     if (!pressure) return dec;
     dec.use_partitioned = true;
     dec.num_partitions = SnapPow2Parts(
-        static_cast<uint32_t>((observed_rows + dec.chunk_rows - 1ULL) / std::max<uint64_t>(1ULL, dec.chunk_rows)),
-        32u);
+        CeilDivClampU32(observed_rows, std::max<uint64_t>(1ULL, dec.chunk_rows)), 32u);
     EmitProfileAqeTrigger(profile_opt, stage_id, "LiveVramHeadroom", "RadixTopK",
                           "StreamingChunkedTopK", observed_rows,
                           "AqeReason::LiveVramHeadroom (chunk_rows=" +
@@ -484,7 +491,7 @@ bool AqeRuntimeDriver::EvaluateBreakerReplan(const PipelineBreaker &breaker,
     const bool card_blowup = (actual.base.actual_rows > row_trigger);
     const bool vram_pressure =
         (live_free > 0ULL && live_free != std::numeric_limits<uint64_t>::max() &&
-         actual.base.actual_bytes > 0ULL && actual.base.actual_bytes * 2ULL > live_free) ||
+         actual.base.actual_bytes > 0ULL && actual.base.actual_bytes > live_free / 2ULL) ||
         (policy.vram_trigger_bytes > 0ULL && actual.base.actual_bytes > policy.vram_trigger_bytes);
     const bool heavy_skew = (actual.skew_ratio >= 8.0);
 

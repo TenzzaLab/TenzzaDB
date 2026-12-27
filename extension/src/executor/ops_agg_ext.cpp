@@ -182,6 +182,8 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
     std::vector<LogicalType> eff_types = batch.types; std::vector<TenzzaDType> eff_dts = batch.dtypes;
     std::vector<int32_t> nested_orig; bool eff_ext = batch_ext;
     ops_detail::PrepareNestedExtAggRewrite(state, work_table, enc_nested, work_views, eff_aggs, eff_exts, eff_types, eff_dts, nested_orig, nested_rid_holders, eff_ext);
+    const bool has_nested_ext = (eff_ext && !batch_ext) ||
+                                std::any_of(nested_orig.begin(), nested_orig.end(), [](int32_t v) { return v >= 0; });
     if (eff_ext && !api.HasGroupedAggExt()) throw NotImplementedException("Native GPU tenzza_agg_eval_ext symbol unavailable");
 
     TenzzaTableDesc wdesc{}; wdesc.num_cols = static_cast<uint32_t>(work_views.size());
@@ -201,7 +203,7 @@ void RunExtendedAggBatchWithRetry(ExecRuntimeState &state, const DeviceTable &wo
     bool need_rep = false; uint64_t bytes_per_group = 0ULL;
     uint64_t cap = agg_sink_detail::ComputeInitialAggGroupCap(state.device_id, eff_rows, ndv_hint, false, 0ULL, false, materialize_keys,
         reps_out != nullptr, key_specs, key_specs, enc_nested, eff_cols, eff_dts, nullptr, nullptr, init_floor, false, need_rep, bytes_per_group);
-    if (!batch.has_ext && plan.num_keys && state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg()) {
+    if (!batch.has_ext && !has_nested_ext && plan.num_keys && state.forced_variant.empty() && bytes_per_group && api.HasGroupedAgg()) {
         const AqeAggModeDecision aqe_dec = AqeRuntimeDriver::SelectAqeAggMode(
             eff_rows, bytes_per_group, QueryLiveArbitratorHeadroomBytes(state.device_id),
             false, 0ULL, state.active_node_plan ? state.active_node_plan->pipeline_stage_id : 0u,

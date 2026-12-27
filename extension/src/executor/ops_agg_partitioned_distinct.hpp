@@ -663,14 +663,14 @@ inline bool ExecutePartitionedDistinctAggOnInput(
         }
     }
 
+    std::vector<const Expression *> gexprs;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (!CollectValidatedGroupKeyExprs(agg_node, gexprs) || !papi.library_loaded || !papi.select_nonzero) return false;
+
     const AqeDistinctPartitionDecision part_dec = AqeRuntimeDriver::SelectAqeDistinctPartitions(
         eff_rows, est_scratch, headroom, is_tier1, any_agg_vx, false,
         agg_node.phys_plan.pipeline_stage_id, state.profiler, "HashGroupedGlobal", "PartitionedDistinct");
     if (!part_dec.should_partition) return false;
-
-    std::vector<const Expression *> gexprs;
-    const PrimitivesApiTable &papi = GetPrimitivesApi();
-    if (!CollectValidatedGroupKeyExprs(agg_node, gexprs) || !papi.library_loaded || !papi.select_nonzero) return false;
     const uint32_t num_parts = part_dec.num_partitions;
     const uint64_t eff_hr = (headroom == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (4ULL << 30) : headroom;
 
@@ -795,15 +795,19 @@ inline bool ExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, const
     const uint64_t eff_rows = agg_sink_detail::ComputeEffectiveRowCount(state, base_in);
     const uint64_t post_hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const uint64_t est_scratch = EstimateGroupedDistinctScratchBytes(agg_node, eff_rows, is_tier1, &state, below_projs.empty() ? &base_in : nullptr, nullptr);
+    const bool can_part_exec =
+        (base_in.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
+         papi.library_loaded && papi.select_nonzero);
     const AqeDistinctPartitionDecision part_dec = AqeRuntimeDriver::SelectAqeDistinctPartitions(
         eff_rows, est_scratch, post_hr, is_tier1, has_any_varchar_xform, true,
-        agg_node.phys_plan.pipeline_stage_id, state.profiler, "TopNOverAgg", "PartitionedTopNDistinct");
+        agg_node.phys_plan.pipeline_stage_id, can_part_exec ? state.profiler : nullptr,
+        "TopNOverAgg", "PartitionedTopNDistinct");
 
     auto run_projs = [&](const std::vector<const ExecNode *> &ps, DeviceTable st) -> DeviceTable {
         for (size_t i = ps.size(); i > 0u; --i) st = ExecuteProjectionNodeWithInput(state, *ps[i - 1u], std::move(st));
         return st;
     };
-    if (!part_dec.should_partition || base_in.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    if (!can_part_exec || !part_dec.should_partition) {
         DeviceTable stage = run_projs(below_projs, std::move(base_in));
         stage = agg_sink_detail::ExecuteAggregateNodeOnTableAtDepth(state, agg_node, std::move(stage), partition_depth + 1);
         stage = run_projs(lower_projs, std::move(stage));
@@ -813,7 +817,6 @@ inline bool ExecutePartitionedTopNOverDistinctAgg(ExecRuntimeState &state, const
         else { out_table = SliceTable(stage, off, lim, state.device_id); out_table.bindings = topn_node.output_bindings; }
         return true;
     }
-    if (!papi.library_loaded || !papi.select_nonzero) return false;
     const uint32_t num_parts = part_dec.num_partitions;
     const uint64_t eff_hr = (post_hr == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (4ULL << 30) : post_hr;
 
