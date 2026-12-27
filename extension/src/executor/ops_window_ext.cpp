@@ -375,12 +375,13 @@ DeviceTable ExecuteWindowBatch(ExecRuntimeState &, const ExecNode &, DeviceTable
 
 DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
                                             const std::vector<uint8_t> *win_needed, bool share_input_cols,
-                                            int partition_depth = 0, const PhysicalNodePlan *plan_opt = nullptr) {
+                                            int partition_depth = 0, const PhysicalNodePlan *plan_opt = nullptr,
+                                            bool force_partitioned = false) {
     ops_detail::ScopedStoreRefPinGuard win_pin_guard(input, nullptr);
     DeviceTable part_out;
-    auto run_slice = [&](DeviceTable &si, int depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, si, win_needed, false, depth, plan_opt); };
+    auto run_slice = [&](DeviceTable &si, int depth) -> DeviceTable { return ExecuteWindowExtOnPreparedInput(state, node, si, win_needed, false, depth, plan_opt, false); };
     auto partition = [&](bool retry) -> bool {
-        return ops_detail::ExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth, retry, plan_opt);
+        return ops_detail::ExecutePartitionedWindowOnPreparedInput(state, node, input, win_needed, share_input_cols, run_slice, part_out, partition_depth, retry, plan_opt, force_partitioned);
     };
     if (partition(false)) return part_out;
     if (partition_depth == 0 && node.expressions.size() > 1u && input.row_count >= 4096ULL) {
@@ -405,7 +406,7 @@ DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecN
             out.columns.resize(boff + ne0);
             for (size_t g = 0u; g < pgroups.size(); ++g) {
                 std::vector<uint8_t> gn(ne0, 0u); for (size_t idx : pgroups[g]) gn[idx] = 1u;
-                DeviceTable gout = ExecuteWindowExtOnPreparedInput(state, node, input, &gn, false, 0, plan_opt);
+                DeviceTable gout = ExecuteWindowExtOnPreparedInput(state, node, input, &gn, false, 0, plan_opt, force_partitioned);
                 for (size_t idx : pgroups[g]) out.columns[boff + idx] = std::move(gout.columns[idx]);
             }
             return out;
@@ -625,14 +626,14 @@ bool ExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &fn
 
 } // namespace
 
-DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, const PhysicalNodePlan *plan_opt) {
-    EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id); return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true, 0, plan_opt);
+DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input, const PhysicalNodePlan *plan_opt, bool force_partitioned) {
+    EnsureHostTableUploadedToGpu(state, input); EnsureCompactedOnGpu(input, state.device_id); return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true, 0, plan_opt, force_partitioned);
 }
 DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node, const PhysicalNodePlan *plan_opt) {
     DeviceTable input = ExecuteWssChildNode(state, *node.children[0]); return ExecuteWindowExtNodeWithInput(state, node, input, plan_opt);
 }
 
-bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, DeviceTable &out_table) {
+bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, DeviceTable &out_table, const PhysicalNodePlan *plan_opt) {
     if (fn.kind != ExecNodeKind::FILTER || fn.children.size() != 1u || !fn.children[0]) return false;
     std::vector<const ExecNode *> projs; const ExecNode *cur = fn.children[0].get();
     while (cur && cur->kind == ExecNodeKind::PROJECTION && projs.size() < 4u) {
@@ -642,7 +643,8 @@ bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &fn, Devic
     }
     if (!cur || cur->kind != ExecNodeKind::WINDOW || (state.dag_cte_cache && state.dag_cte_cache->FindBinding(*cur))) return false;
     const ExecNode &wn = *cur;
-    const bool tier1 = IsWssTier1Base(state, &fn.phys_plan) || IsWssTier1Base(state, &wn.phys_plan);
+    const PhysicalNodePlan &fplan = plan_opt ? *plan_opt : fn.phys_plan;
+    const bool tier1 = IsWssTier1Base(state, &fplan) || IsWssTier1Base(state, &wn.phys_plan);
     if (tier1 && state.forced_variant.empty()) {
         if (plan::MemoryBoundedPolicy::ShouldPrecheckPartitionedQualify(QueryLiveArbitratorHeadroomBytes(state.device_id), false)) {
             auto rp = [&](DeviceTable &si, int d) -> DeviceTable { ScopedWssActivePlanGuard wp(state, nullptr); return ExecuteWindowExtOnPreparedInput(state, wn, si, nullptr, true, d); };

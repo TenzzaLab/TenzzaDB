@@ -280,7 +280,7 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
     ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
     const std::vector<uint8_t> *win_needed_or_null, bool share_input_cols,
     ExecWinSliceFn exec_slice_fn, DeviceTable &out_table, int partition_depth = 0,
-    bool retry_sort = false, const PhysicalNodePlan *plan_opt = nullptr) {
+    bool retry_sort = false, const PhysicalNodePlan *plan_opt = nullptr, bool force_partitioned = false) {
     if (partition_depth > 0 || input.row_count < 4096ULL || input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     std::vector<const Expression *> part_exprs;
     if (!ExtractSharedPartitionKeyExprs(node, win_needed_or_null, part_exprs)) return false;
@@ -292,9 +292,9 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
     const bool hr_known = (headroom != plan::MemoryBoundedPolicy::kHeadroomUnknown);
     const uint64_t est_scratch = EstimateWindowScratchBytes(node, &input, win_needed_or_null, input.row_count, false, is_t1 || retry_sort);
     const bool fast_fits = hr_known && headroom > 0ULL && est_scratch <= (1024ULL << 20) && est_scratch <= headroom;
-    const bool planner_part = !fast_fits && phys_plan.cost_selected &&
+    const bool planner_part = force_partitioned || (!fast_fits && phys_plan.cost_selected &&
                               (phys_plan.window_strategy == WindowStrategy::ScratchPartitioned ||
-                               phys_plan.window_dispatch == WindowDispatchKind::PartitionedWindow);
+                               phys_plan.window_dispatch == WindowDispatchKind::PartitionedWindow));
     const uint64_t total_n = input.row_count;
     const size_t n_win = node.expressions.size();
     std::vector<uint8_t> is_fixed_win(n_win, 0u);
@@ -333,7 +333,7 @@ inline bool ExecutePartitionedWindowOnPreparedInput(
 
     DeviceColumn part_u8;
     if (!ComputeChunkedPartitionIdsU8OnGpu(state, input, part_exprs, num_parts, part_u8)) return false;
-    RecordPartitionedWinAqe(state, phys_plan.pipeline_stage_id, "GeneralPartitioned", "ScratchPartitioned", input.row_count, num_parts);
+    if (!force_partitioned) RecordPartitionedWinAqe(state, phys_plan.pipeline_stage_id, "GeneralPartitioned", "ScratchPartitioned", input.row_count, num_parts);
 
     DeviceBuffer d_rids(total_n * sizeof(uint32_t), state.device_id);
     DeviceBuffer d_all_rids(total_n * sizeof(uint32_t), state.device_id);

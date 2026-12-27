@@ -112,7 +112,7 @@ uint64_t SelectNonZeroRowIds(ExecRuntimeState &state, DeviceColumn &pred, uint64
 DeviceColumn MuxColumnsOnBoolOnGpu(ExecRuntimeState &state, const DeviceColumn &cond, const DeviceColumn &tc, const DeviceColumn &fc, const LogicalType &ot);
 void MarkUncondProjRefs(const Expression &expr, const std::unordered_map<uint64_t, size_t> &bmap, std::vector<uint8_t> &used);
 bool InlineSingleProjLayer(unique_ptr<Expression> &expr_ptr, const ExecNode &pn, const std::unordered_map<uint64_t, size_t> &bmap, size_t &budget);
-bool NormalizeBaseBoundRefs(unique_ptr<Expression> &expr_ptr, const std::vector<ops_detail::StoreColSpec> &bspecs, const vector<ColumnBinding> &bbinds);
+void MapLocalRowIdsThroughSelection(ExecRuntimeState &state, const DeviceBuffer &d_surv, uint64_t surv, const DeviceBuffer &d_loc, uint64_t ocnt, DeviceBuffer &d_base, const char *tag);
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 struct StoreScanProjFilterStack {
@@ -130,6 +130,7 @@ struct StoreScanFilterState {
     DeviceBuffer d_surv_ids, d_filter_bits;
     uint64_t surviving = 0ULL, eff_rows = 0ULL;
 };
+bool NormalizeBaseBoundRefs(unique_ptr<Expression> &expr_ptr, const std::vector<ops_detail::StoreColSpec> &bspecs, const vector<ColumnBinding> &bbinds);
 bool PeelStoreScanProjFilterStack(ExecRuntimeState &state, const ExecNode *rc, bool rej_cte, StoreScanProjFilterStack &out);
 bool ValidateMidProjsStrict(const StoreScanProjFilterStack &st, const std::vector<const Expression *> &top);
 bool InlineNormalizeStoreExpr(const StoreScanProjFilterStack &st, const Expression &expr, size_t max_b, unique_ptr<Expression> &out);
@@ -137,7 +138,6 @@ bool EvalStoreScanFilterToLazyMaskOrIds(ExecRuntimeState &state, const StoreScan
 bool CompactStoreScanLazyMask(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs, const char *tag);
 bool MaterializeStoreWorkBase(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs,
                               const std::vector<ops_detail::StoreColSpec> &cs, const vector<ColumnBinding> &cb, bool comp, const char *ctag, DeviceTable &base);
-void MapLocalRowIdsThroughSelection(ExecRuntimeState &state, const DeviceBuffer &d_surv, uint64_t surv, const DeviceBuffer &d_loc, uint64_t ocnt, DeviceBuffer &d_base, const char *tag);
 bool LateMaterializeStoreRowsAndReplayProjs(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs,
                                             const int32_t *rp, const DeviceBuffer *rb, uint64_t ocnt, const vector<LogicalType> &ot,
                                             const vector<ColumnBinding> &ob, const char *tag, DeviceTable &out_table);
@@ -157,12 +157,12 @@ public:
 protected:
     DeviceTable DrainMorselsToTable();
     void PublishIfNeeded(DeviceId dev, DeviceTable &&out, PipelineBufferRegistry &reg);
-    void EvalAqeBreaker(const AqeBreakerObservation &obs, AqeRuntimeDriver *aqe_opt);
+    bool EvalAqeBreaker(const AqeBreakerObservation &obs, AqeRuntimeDriver *aqe_opt);
     ExecRuntimeState &state_; const ExecNode &node_; const PhysicalNodePlan &phys_plan_;
     uint32_t buffer_id_, consumer_ref_count_;
     const PipelineStreamContext *stream_ctx_opt_; AqeRuntimeDriver *aqe_driver_opt_;
     uint32_t last_stream_slot_; std::vector<DeviceTable> morsels_;
-    AqePartitionModeDecision aqe_decision_;
+    AqePartitionModeDecision aqe_decision_; bool aqe_breaker_triggered_ = false;
 };
 
 } // namespace window_sort_setop_detail
@@ -174,7 +174,7 @@ public:
     static SortTopNOperatorDescriptor Describe(const ExecNode &node);
     PipelineBreakerKind AqeBreakerKind() const override { return PipelineBreakerKind::SortOrTopN; }
     bool ApplyAqeReplan(const AqeReplanOutcome &outcome) override;
-    AqePartitionModeDecision SelectNextMode(const DeviceTable &in, uint64_t eff, uint64_t lim, uint64_t off, bool has_vc, AqeRuntimeDriver *aqe_opt = nullptr);
+    AqePartitionModeDecision SelectNextMode(const DeviceTable &in, uint64_t eff, uint64_t lim, uint64_t off, bool has_vc, uint64_t hr, AqeRuntimeDriver *aqe_opt = nullptr);
     DeviceTable FinalizeToTable();
     void Finalize(DeviceId dev, TenzzaStream stream, PipelineBufferRegistry &reg) override;
     DeviceTable ExecuteOnTable(DeviceTable in);
@@ -212,7 +212,7 @@ public:
     static WindowOperatorDescriptor Describe(const ExecNode &node);
     PipelineBreakerKind AqeBreakerKind() const override { return PipelineBreakerKind::WindowPartition; }
     bool ApplyAqeReplan(const AqeReplanOutcome &outcome) override;
-    AqePartitionModeDecision SelectNextMode(const DeviceTable &in, uint64_t sc, uint64_t hb, bool retry, bool spill, AqeRuntimeDriver *aqe_opt = nullptr);
+    AqePartitionModeDecision SelectNextMode(const DeviceTable &in, uint64_t sc, uint64_t hb, bool retry, bool spill, uint64_t hr, AqeRuntimeDriver *aqe_opt = nullptr);
     void Finalize(DeviceId dev, TenzzaStream stream, PipelineBufferRegistry &reg) override;
     DeviceTable ExecuteOnTable(DeviceTable &in);
     DeviceTable Execute(const PipelineNodeExecCallback *ccb = nullptr);
@@ -226,7 +226,7 @@ public:
     static SetOpOperatorDescriptor Describe(const ExecNode &node);
     PipelineBreakerKind AqeBreakerKind() const override { return PipelineBreakerKind::SetOpMaterialize; }
     bool ApplyAqeReplan(const AqeReplanOutcome &outcome) override;
-    AqePartitionModeDecision SelectNextMode(uint64_t rows, uint64_t sc, uint64_t hr, AqeRuntimeDriver *aqe_opt = nullptr);
+    AqePartitionModeDecision SelectNextMode(const DeviceTable &lhs, const DeviceTable &rhs, uint64_t sc, uint64_t hr, AqeRuntimeDriver *aqe_opt = nullptr);
     void Finalize(DeviceId dev, TenzzaStream stream, PipelineBufferRegistry &reg) override;
     DeviceTable Execute(const PipelineNodeExecCallback *ccb = nullptr);
     static DeviceTable ExecuteSetOp(ExecRuntimeState &s, const ExecNode &n, const PipelineNodeExecCallback *ccb = nullptr, const PhysicalNodePlan *p = nullptr);

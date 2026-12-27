@@ -105,13 +105,20 @@ bool InlineSingleProjLayer(unique_ptr<Expression> &expr_ptr, const ExecNode &pn,
     return ast_analysis::InlineSingleProjLayer(expr_ptr, pn, &bmap, nullptr, nullptr, &budget, false);
 }
 
+void MapLocalRowIdsThroughSelection(ExecRuntimeState &state, const DeviceBuffer &d_surv, uint64_t surv,
+                                    const DeviceBuffer &d_loc, uint64_t ocnt, DeviceBuffer &d_base, const char *tag) {
+    d_base.Allocate(ocnt * sizeof(uint32_t), state.device_id);
+    TenzzaColumnView sv{}, mv{}; sv.d_data = d_surv.Data(); sv.row_count = surv; sv.dtype = TENZZA_DTYPE_U32; sv.storage_kind = TENZZA_STORAGE_FLAT;
+    mv.d_data = d_base.Data(); mv.row_count = ocnt; mv.dtype = TENZZA_DTYPE_U32; mv.storage_kind = TENZZA_STORAGE_FLAT;
+    CheckPrimStatus(GetPrimitivesApi().gather(&sv, d_loc.As<int32_t>(), ocnt, 0u, &mv, state.device_id), tag); state.RecordKernelLaunch(1ULL);
+}
+
+#ifdef TENZZA_PACKED_VARCHAR_130
 bool NormalizeBaseBoundRefs(unique_ptr<Expression> &expr_ptr, const std::vector<StoreColSpec> &bspecs, const vector<ColumnBinding> &bbinds) {
     vector<LogicalType> ts; ts.reserve(bspecs.size());
     for (size_t i = 0u; i < bspecs.size(); ++i) ts.push_back(bspecs[i].logical_type);
     return ast_analysis::NormalizeBoundRefsToColRefs(expr_ptr, ts, bbinds);
 }
-
-#ifdef TENZZA_PACKED_VARCHAR_130
 bool PeelStoreScanProjFilterStack(ExecRuntimeState &state, const ExecNode *rc, bool rej_cte, StoreScanProjFilterStack &out) {
     out = StoreScanProjFilterStack();
     auto cached = [&](const ExecNode &n) { return rej_cte && state.dag_cte_cache && state.dag_cte_cache->FindBinding(n); };
@@ -205,14 +212,6 @@ bool MaterializeStoreWorkBase(ExecRuntimeState &state, const StoreScanProjFilter
     return true;
 }
 
-void MapLocalRowIdsThroughSelection(ExecRuntimeState &state, const DeviceBuffer &d_surv, uint64_t surv,
-                                    const DeviceBuffer &d_loc, uint64_t ocnt, DeviceBuffer &d_base, const char *tag) {
-    d_base.Allocate(ocnt * sizeof(uint32_t), state.device_id);
-    TenzzaColumnView sv{}, mv{}; sv.d_data = d_surv.Data(); sv.row_count = surv; sv.dtype = TENZZA_DTYPE_U32; sv.storage_kind = TENZZA_STORAGE_FLAT;
-    mv.d_data = d_base.Data(); mv.row_count = ocnt; mv.dtype = TENZZA_DTYPE_U32; mv.storage_kind = TENZZA_STORAGE_FLAT;
-    CheckPrimStatus(GetPrimitivesApi().gather(&sv, d_loc.As<int32_t>(), ocnt, 0u, &mv, state.device_id), tag); state.RecordKernelLaunch(1ULL);
-}
-
 bool LateMaterializeStoreRowsAndReplayProjs(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs,
                                             const int32_t *rp, const DeviceBuffer *rb, uint64_t ocnt, const vector<LogicalType> &ot,
                                             const vector<ColumnBinding> &ob, const char *tag, DeviceTable &out_table) {
@@ -284,12 +283,18 @@ AqeBreakerObservation GpuMorselSinkBase::ObserveRuntimePair(const DeviceTable &l
     return MakeMeasuredBreakerObsWss(node_, phys_plan_, SaturatingAddU64(l.row_count, r.row_count),
                                      SaturatingAddU64(MeasureTableApproxBytesWss(l), MeasureTableApproxBytesWss(r)), hr);
 }
-void GpuMorselSinkBase::EvalAqeBreaker(const AqeBreakerObservation &obs, AqeRuntimeDriver *aqe_opt) {
+bool GpuMorselSinkBase::EvalAqeBreaker(const AqeBreakerObservation &obs, AqeRuntimeDriver *aqe_opt) {
+    aqe_breaker_triggered_ = false;
     AqeRuntimeDriver *drv = aqe_opt ? aqe_opt : aqe_driver_opt_;
-    if (!drv) return;
+    if (!drv) return false;
     PipelineBreaker brk; brk.kind = AqeBreakerKind(); brk.producer_stage_id = phys_plan_.pipeline_stage_id;
     AqeReplanOutcome out;
-    if (drv->EvaluateBreakerReplan(brk, phys_plan_.aqe_fallback, obs, out)) ApplyAqeReplan(out);
+    if (drv->EvaluateBreakerReplan(brk, phys_plan_.aqe_fallback, obs, out)) {
+        const bool applied = ApplyAqeReplan(out);
+        aqe_breaker_triggered_ = applied || !out.triggers.empty();
+        return applied;
+    }
+    return false;
 }
 
 } // namespace window_sort_setop_detail
@@ -371,17 +376,20 @@ int32_t SelectDistinctVariantMeasured(ExecRuntimeState &state, const PhysicalNod
         return (!t1 && !any_vc && ktbl.columns.size() <= 4u) ? TENZZA_AGG_VARIANT_L2_RADIX : TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
     return TENZZA_AGG_VARIANT_AUTO;
 }
+inline void EmitDistinctVariantAqeTrigger(ExecRuntimeState &state, const PhysicalNodePlan &plan, int32_t h, uint64_t eff, bool emit_aqe) {
+    if (emit_aqe && h != TENZZA_AGG_VARIANT_AUTO && state.forced_variant.empty())
+        EmitWssAqeTrigger(state.profiler, plan.pipeline_stage_id, "LiveVramHeadroom", "StandardDistinct",
+                          (h == TENZZA_AGG_VARIANT_L2_RADIX) ? "L2RadixDistinct" : "A5RadixPartitionedDistinct", eff, "AqeReason::LiveVramHeadroom (distinct_radix_partition)");
+}
 void RunDistinctAggWithAqeFallback(ExecRuntimeState &state, const PhysicalNodePlan &plan, DeviceTable &ktbl, const std::vector<TenzzaAggKeySpec> &ks,
                                    const std::vector<TenzzaAggSpec> &as, const std::vector<LogicalType> &at, const std::vector<TenzzaDType> &ad,
-                                   const std::vector<uint64_t> &av, uint64_t eff, bool force_part, DeviceBuffer &dr, std::vector<DeviceColumn> &ok,
+                                   const std::vector<uint64_t> &av, uint64_t eff, int32_t h, bool emit_aqe, DeviceBuffer &dr, std::vector<DeviceColumn> &ok,
                                    std::vector<DeviceColumn> &oa, TenzzaAggResultDesc &rd) {
-    const int32_t h = SelectDistinctVariantMeasured(state, plan, ktbl, eff, force_part); bool unsup = false;
+    bool unsup = false;
     RunGroupedAggWithRetry(state, ktbl, ks, as, at, ad, av, h, false, nullptr, dr, ok, oa, rd, nullptr, nullptr, nullptr,
                            (h != TENZZA_AGG_VARIANT_AUTO && state.forced_variant.empty()) ? &unsup : nullptr);
     if (unsup) RunGroupedAggWithRetry(state, ktbl, ks, as, at, ad, av, TENZZA_AGG_VARIANT_AUTO, false, nullptr, dr, ok, oa, rd);
-    else if (h != TENZZA_AGG_VARIANT_AUTO && state.forced_variant.empty())
-        EmitWssAqeTrigger(state.profiler, plan.pipeline_stage_id, "LiveVramHeadroom", "StandardDistinct",
-                          (h == TENZZA_AGG_VARIANT_L2_RADIX) ? "L2RadixDistinct" : "A5RadixPartitionedDistinct", eff, "AqeReason::LiveVramHeadroom (distinct_radix_partition)");
+    else EmitDistinctVariantAqeTrigger(state, plan, h, eff, emit_aqe);
 }
 
 template <typename T> inline int CmpScalarHost(const Vector &v, idx_t a, idx_t b) { const T *d = FlatVector::GetData<T>(v); return (d[a] == d[b]) ? 0 : (d[a] < d[b] ? -1 : 1); }
@@ -748,7 +756,8 @@ bool ExecuteDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &nod
             std::vector<const TenzzaExprProgramDesc *> kp(nk, nullptr); std::vector<const TenzzaColumnView *> kv(nk, nullptr); std::vector<uint32_t> kc(nk, 0u);
             for (size_t k = 0u; k < nk; ++k) if (is_ek[k]) { kp[k] = &kprogs[k].program; kv[k] = pkv[k].empty() ? nullptr : &pkv[k][0]; kc[k] = static_cast<uint32_t>(pkv[k].size()); }
             TenzzaAggFusedExprInput fin{}; fin.key_progs_or_null = &kp[0]; fin.key_prog_cols_or_null = &kv[0]; fin.key_prog_num_cols_or_null = &kc[0]; bool unsup = false;
-            try { RunGroupedAggWithRetry(state, kbase, fks, as, at, ad, av, SelectDistinctVariantMeasured(state, plan, kbase, fs.eff_rows, force_part), false, nullptr, d_rep, ok, oa, rdesc, &fin, &fkt, &fkd, &unsup); if (!unsup) ran_fused = true; }
+            const int32_t fv = SelectDistinctVariantMeasured(state, plan, kbase, fs.eff_rows, force_part);
+            try { RunGroupedAggWithRetry(state, kbase, fks, as, at, ad, av, fv, false, nullptr, d_rep, ok, oa, rdesc, &fin, &fkt, &fkd, &unsup); if (!unsup) { ran_fused = true; EmitDistinctVariantAqeTrigger(state, plan, fv, fs.eff_rows, true); } }
             catch (const OutOfRangeException &) { if (!fs.use_lazy_filter_mask) throw; }
         }
     }
@@ -763,7 +772,7 @@ bool ExecuteDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &nod
             } catch (const OutOfRangeException &) { if (!rcomp(pass)) throw; if (fs.empty_result) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } }
               catch (const ConversionException &) { if (!rcomp(pass)) throw; if (fs.empty_result) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; } }
         }
-        RunDistinctAggWithAqeFallback(state, plan, ktbl, ksv, as, at, ad, av, fs.eff_rows, force_part, d_rep, ok, oa, rdesc);
+        RunDistinctAggWithAqeFallback(state, plan, ktbl, ksv, as, at, ad, av, fs.eff_rows, SelectDistinctVariantMeasured(state, plan, ktbl, fs.eff_rows, force_part), true, d_rep, ok, oa, rdesc);
     }
     const uint64_t og = rdesc.out_num_groups; if (!og) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     DeviceBuffer db; const int32_t *rp = d_rep.As<int32_t>(); const DeviceBuffer *rb = &d_rep;
@@ -836,8 +845,7 @@ bool GpuSortTopNSink::ApplyAqeReplan(const AqeReplanOutcome &o) {
     if (!o.decision.switch_to_partitioned) return false;
     aqe_decision_.use_partitioned = true; active_dispatch_ = SortTopNDispatchKind::StreamingChunkedTopK; return true;
 }
-AqePartitionModeDecision GpuSortTopNSink::SelectNextMode(const DeviceTable &in, uint64_t eff, uint64_t lim, uint64_t off, bool has_vc, AqeRuntimeDriver *aqe_opt) {
-    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state_.device_id);
+AqePartitionModeDecision GpuSortTopNSink::SelectNextMode(const DeviceTable &in, uint64_t eff, uint64_t lim, uint64_t off, bool has_vc, uint64_t hr, AqeRuntimeDriver *aqe_opt) {
     aqe_decision_ = AqeRuntimeDriver::SelectAqeSortTopKMode(eff, SaturatingAddU64(off, lim), SaturatingMulU64(eff, has_vc ? 64ULL : 32ULL),
                                                             hr, node_.kind == ExecNodeKind::TOP_N && node_.has_limit, has_vc, phys_plan_.pipeline_stage_id, nullptr);
     EvalAqeBreaker(ObserveRuntime(in, hr), aqe_opt); return aqe_decision_;
@@ -903,13 +911,16 @@ DeviceTable GpuSortTopNSink::ExecuteOnTable(DeviceTable in) {
     if (is_topn && (!use_topn || tk > 65536ULL) && state_.forced_variant.empty() && lim <= (1ULL << 20) && off <= (1ULL << 20) &&
         tk > 0ULL && SaturatingMulU64(tk, 4ULL) < in.row_count && in.row_count <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state_.device_id); const PrimitivesApiTable &papi = GetPrimitivesApi();
-        const AqePartitionModeDecision sdec = SelectNextMode(in, in.row_count, lim, off, has_vc_ord, aqe_driver_opt_);
-        const bool pressure = (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown) && (hr == 0ULL || SaturatingMulU64(in.row_count, 32ULL) > hr || sdec.use_partitioned);
+        const SortTopNDispatchKind prev_dispatch = active_dispatch_;
+        const AqePartitionModeDecision sdec = SelectNextMode(in, in.row_count, lim, off, has_vc_ord, hr, aqe_driver_opt_);
+        const bool pressure = sdec.use_partitioned || (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown && (hr == 0ULL || SaturatingMulU64(in.row_count, 32ULL) > hr));
         if (pressure && papi.library_loaded) {
-            const uint64_t chunk_n = (hr < (1ULL << 30))
-                ? std::max<uint64_t>(std::max<uint64_t>(524288ULL, SaturatingMulU64(tk, 2ULL)), std::min<uint64_t>(4194304ULL, hr / 96ULL))
-                : std::max<uint64_t>(std::max<uint64_t>(4194304ULL, SaturatingMulU64(tk, 4ULL)), std::min<uint64_t>(16777216ULL, hr / 96ULL));
-            EmitWssAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "LiveVramHeadroom", ToString(active_dispatch_), "StreamingChunkedTopK", in.row_count, "AqeReason::LiveVramHeadroom (chunk_rows=" + std::to_string(chunk_n) + ")");
+            const uint64_t eff_hr = (hr == plan::MemoryBoundedPolicy::kHeadroomUnknown) ? (4ULL << 30) : hr;
+            const uint64_t chunk_n = (eff_hr < (1ULL << 30))
+                ? std::max<uint64_t>(std::max<uint64_t>(524288ULL, SaturatingMulU64(tk, 2ULL)), std::min<uint64_t>(4194304ULL, eff_hr / 96ULL))
+                : std::max<uint64_t>(std::max<uint64_t>(4194304ULL, SaturatingMulU64(tk, 4ULL)), std::min<uint64_t>(16777216ULL, eff_hr / 96ULL));
+            if (!aqe_breaker_triggered_ && prev_dispatch != SortTopNDispatchKind::StreamingChunkedTopK)
+                EmitWssAqeTrigger(state_.profiler, phys_plan_.pipeline_stage_id, "LiveVramHeadroom", ToString(prev_dispatch), "StreamingChunkedTopK", in.row_count, "AqeReason::LiveVramHeadroom (chunk_rows=" + std::to_string(chunk_n) + ")");
             std::vector<uint8_t> kused(in.columns.size(), 0u);
             for (size_t i = 0u; i < node_.orders.size(); ++i) if (node_.orders[i].expression) CollectWinInputColsLocal(in, *node_.orders[i].expression, kused);
             DeviceBuffer best_rids; uint64_t best_n = 0ULL;
@@ -1095,8 +1106,8 @@ DeviceTable GpuDistinctSink::ExecuteOnTable(DeviceTable in) {
     else { as[0].agg_op = TENZZA_AGG_OP_COUNT_STAR; at.push_back(LogicalType::BIGINT); ad.push_back(TENZZA_DTYPE_I64); }
     std::vector<uint64_t> av(1u, 0ULL); DeviceBuffer d_rep; std::vector<DeviceColumn> ok, oa; TenzzaAggResultDesc rd{};
     const uint64_t eff = ObserveEffectiveRowsWss(state_, in);
-    (void)SelectNextMode(ktbl, eff, aqe_driver_opt_);
-    RunDistinctAggWithAqeFallback(state_, phys_plan_, ktbl, ksp, as, at, ad, av, eff, aqe_force_partitioned_, d_rep, ok, oa, rd);
+    const int32_t vh = SelectNextMode(ktbl, eff, aqe_driver_opt_);
+    RunDistinctAggWithAqeFallback(state_, phys_plan_, ktbl, ksp, as, at, ad, av, eff, vh, !aqe_breaker_triggered_, d_rep, ok, oa, rd);
     if (!rd.out_num_groups) return MakeEmptyTableFromSchema(node_.output_types, node_.output_bindings, state_.device_id);
     DeviceTable out = GatherTable(in, hord ? oa[0].data.As<int32_t>() : d_rep.As<int32_t>(), rd.out_num_groups, false, state_.device_id);
     out.bindings = node_.output_bindings; return out;
@@ -1147,8 +1158,7 @@ bool GpuWindowSink::ApplyAqeReplan(const AqeReplanOutcome &o) {
     if (!o.decision.switch_to_partitioned) return false;
     aqe_decision_.use_partitioned = true; active_dispatch_ = WindowDispatchKind::PartitionedWindow; return true;
 }
-AqePartitionModeDecision GpuWindowSink::SelectNextMode(const DeviceTable &in, uint64_t sc, uint64_t hb, bool retry, bool spill, AqeRuntimeDriver *aqe_opt) {
-    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state_.device_id);
+AqePartitionModeDecision GpuWindowSink::SelectNextMode(const DeviceTable &in, uint64_t sc, uint64_t hb, bool retry, bool spill, uint64_t hr, AqeRuntimeDriver *aqe_opt) {
     const bool pp = phys_plan_.cost_selected && (phys_plan_.window_strategy == WindowStrategy::ScratchPartitioned || phys_plan_.window_dispatch == WindowDispatchKind::PartitionedWindow);
     aqe_decision_ = AqeRuntimeDriver::SelectAqeWindowMode(in.row_count, sc, hr, hb, pp, retry, spill, phys_plan_.pipeline_stage_id, nullptr);
     EvalAqeBreaker(ObserveRuntime(in, hr), aqe_opt); return aqe_decision_;
@@ -1157,14 +1167,19 @@ void GpuWindowSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry 
 DeviceTable GpuWindowSink::ExecuteOnTable(DeviceTable &in) {
     ScopedWssActivePlanGuard plan_guard(state_, &phys_plan_);
     active_dispatch_ = ResolveWindowDispatch(state_, node_, phys_plan_);
+    if (node_.kind != ExecNodeKind::WINDOW) throw InternalException("[OWNER:OPTIMIZER_ROUTE] Window dispatch requires WINDOW node");
+    EnsureHostTableUploadedToGpu(state_, in); EnsureCompactedOnGpu(in, state_.device_id);
+    const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state_.device_id);
+    const uint64_t sc = ops_detail::EstimateWindowScratchBytes(node_, &in, nullptr, in.row_count, false, IsWssTier1Base(state_, &phys_plan_));
+    (void)SelectNextMode(in, sc, SaturatingMulU64(in.row_count, 16ULL), false, false, hr, aqe_driver_opt_);
+    const bool aqe_force_part = aqe_breaker_triggered_ && aqe_decision_.use_partitioned;
     switch (active_dispatch_) {
     case WindowDispatchKind::QualifyTopK:
     case WindowDispatchKind::StandardWindow:
     case WindowDispatchKind::HashFastWindow:
     case WindowDispatchKind::PartitionedWindow:
     case WindowDispatchKind::FramedDistinctWindow:
-        if (node_.kind != ExecNodeKind::WINDOW) throw InternalException("[OWNER:OPTIMIZER_ROUTE] Window dispatch requires WINDOW node");
-        { ScopedWssActivePlanGuard rp(state_, nullptr); return ExecuteWindowExtNodeWithInput(state_, node_, in, &phys_plan_); }
+        { ScopedWssActivePlanGuard rp(state_, nullptr); return ExecuteWindowExtNodeWithInput(state_, node_, in, &phys_plan_, aqe_force_part); }
     }
     throw InternalException("[OWNER:OPTIMIZER_ROUTE] Unhandled WindowDispatchKind in GpuWindowSink");
 }
@@ -1177,7 +1192,7 @@ DeviceTable GpuWindowSink::Execute(const PipelineNodeExecCallback *ccb) {
     case WindowDispatchKind::QualifyTopK:
         if (node_.kind == ExecNodeKind::FILTER) {
             DeviceTable qout; ScopedWssActivePlanGuard rp(state_, nullptr);
-            if (ExecuteQualifyTopKFilter(state_, node_, qout)) return qout;
+            if (ExecuteQualifyTopKFilter(state_, node_, qout, &phys_plan_)) return qout;
             throw InternalException("[OWNER:PLANNER_LOWER] QualifyTopK static preconditions failed on FILTER node");
         }
         if (node_.kind != ExecNodeKind::WINDOW) throw InternalException("[OWNER:OPTIMIZER_ROUTE] QualifyTopK dispatch requires FILTER or WINDOW node");
@@ -1190,9 +1205,8 @@ DeviceTable GpuWindowSink::Execute(const PipelineNodeExecCallback *ccb) {
         ok_win = true; break;
     }
     if (!ok_win) throw InternalException("[OWNER:OPTIMIZER_ROUTE] Unhandled WindowDispatchKind in GpuWindowSink");
-    if (!ccb || !static_cast<bool>(*ccb)) { ScopedWssActivePlanGuard rp(state_, nullptr); return ExecuteWindowExtNode(state_, node_, &phys_plan_); }
-    DeviceTable in = ExecuteWssChildNode(state_, *node_.children[0], ccb); ScopedWssActivePlanGuard rp(state_, nullptr);
-    return ExecuteWindowExtNodeWithInput(state_, node_, in, &phys_plan_);
+    DeviceTable in = ExecuteWssChildNode(state_, *node_.children[0], ccb);
+    return ExecuteOnTable(in);
 }
 DeviceTable GpuWindowSink::ExecuteWindow(ExecRuntimeState &s, const ExecNode &n, const PipelineNodeExecCallback *ccb, const PhysicalNodePlan *p) { return GpuWindowSink(s, n, 0u, 0u, nullptr, p).Execute(ccb); }
 
@@ -1354,7 +1368,7 @@ bool ExecuteZeroUnpackVNativeSetOp(ExecRuntimeState &state, const ExecNode &node
     std::vector<TenzzaAggKeySpec> aks(ncols); for (size_t c = 0u; c < ncols; ++c) { aks[c] = TenzzaAggKeySpec{}; aks[c].col_idx = static_cast<uint32_t>(c); }
     std::vector<TenzzaAggSpec> aas(1u); std::memset(&aas[0], 0, sizeof(TenzzaAggSpec)); aas[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;
     DeviceBuffer d_rep; std::vector<DeviceColumn> aok, aoa; TenzzaAggResultDesc ard{};
-    RunDistinctAggWithAqeFallback(state, plan, surv, aks, aas, std::vector<LogicalType>(1u, LogicalType::BIGINT), std::vector<TenzzaDType>(1u, TENZZA_DTYPE_I64), std::vector<uint64_t>(1u, 0ULL), match_n, false, d_rep, aok, aoa, ard);
+    RunDistinctAggWithAqeFallback(state, plan, surv, aks, aas, std::vector<LogicalType>(1u, LogicalType::BIGINT), std::vector<TenzzaDType>(1u, TENZZA_DTYPE_I64), std::vector<uint64_t>(1u, 0ULL), match_n, SelectDistinctVariantMeasured(state, plan, surv, match_n, false), true, d_rep, aok, aoa, ard);
     state.RecordVariant("setop.native_gpu", "native_set_op");
     if (!ard.out_num_groups) { out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id); return true; }
     out_table = GatherTable(pt, d_rep.As<int32_t>(), ard.out_num_groups, false, state.device_id); out_table.bindings = node.output_bindings; return true;
@@ -1364,9 +1378,9 @@ bool ExecutePartitionedVarcharSetOp(ExecRuntimeState &state, const ExecNode &nod
                                     TenzzaSetOpKind kind, const DeviceTable &lhs, const DeviceTable &rhs,
                                     DeviceTable &out_table, bool has_varchar, bool record_aqe, const char *from_strat) {
     const PrimitivesApiTable &papi = GetPrimitivesApi();
-    const uint64_t total_n = SaturatingAddU64(lhs.row_count, rhs.row_count);
-    if (!papi.library_loaded || !papi.select_nonzero || total_n < 131072ULL || total_n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     const size_t ncols = node.output_types.size();
+    const uint64_t total_n = SaturatingAddU64(lhs.row_count, rhs.row_count), max_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    if (!papi.library_loaded || !papi.select_nonzero || !ncols || ncols > 32u || !total_n || lhs.row_count > max_i32 || rhs.row_count > max_i32) return false;
     for (size_t c = 0u; c < ncols; ++c) if (lhs.columns[c].IsNativeNested() || node.output_types[c].id() == LogicalTypeId::INTERVAL) return false;
     const uint64_t hr = QueryLiveArbitratorHeadroomBytes(state.device_id);
     const uint64_t est_b = SaturatingMulU64(total_n, has_varchar ? 160ULL : 40ULL);
@@ -1417,9 +1431,9 @@ bool GpuSetOpSink::ApplyAqeReplan(const AqeReplanOutcome &o) {
     if (!o.decision.switch_to_partitioned) return false;
     aqe_decision_.use_partitioned = true; active_dispatch_ = SetOpDispatchKind::PartitionedSetOp; return true;
 }
-AqePartitionModeDecision GpuSetOpSink::SelectNextMode(uint64_t rows, uint64_t sc, uint64_t hr, AqeRuntimeDriver *aqe_opt) {
-    aqe_decision_ = AqeRuntimeDriver::SelectAqeSetOpMode(rows, sc, hr, phys_plan_.pipeline_stage_id, nullptr);
-    EvalAqeBreaker(MakeMeasuredBreakerObsWss(node_, phys_plan_, rows, sc, hr), aqe_opt); return aqe_decision_;
+AqePartitionModeDecision GpuSetOpSink::SelectNextMode(const DeviceTable &lhs, const DeviceTable &rhs, uint64_t sc, uint64_t hr, AqeRuntimeDriver *aqe_opt) {
+    aqe_decision_ = AqeRuntimeDriver::SelectAqeSetOpMode(SaturatingAddU64(lhs.row_count, rhs.row_count), sc, hr, phys_plan_.pipeline_stage_id, nullptr);
+    EvalAqeBreaker(ObserveRuntimePair(lhs, rhs, hr), aqe_opt); return aqe_decision_;
 }
 void GpuSetOpSink::Finalize(DeviceId dev, TenzzaStream, PipelineBufferRegistry &reg) { PublishIfNeeded(dev, DrainMorselsToTable(), reg); }
 
@@ -1454,20 +1468,22 @@ DeviceTable GpuSetOpSink::Execute(const PipelineNodeExecCallback *ccb) {
             else any_remaining_varchar = true;
         }
         const uint64_t cap = SaturatingAddU64(lhs.row_count, rhs.row_count);
-        const AqePartitionModeDecision sdec = SelectNextMode(cap, SaturatingMulU64(cap, any_remaining_varchar ? 160ULL : 40ULL), hr, aqe_driver_opt_);
+        const SetOpDispatchKind prev_dispatch = active_dispatch_;
+        const AqePartitionModeDecision sdec = SelectNextMode(lhs, rhs, SaturatingMulU64(cap, any_remaining_varchar ? 160ULL : 40ULL), hr, aqe_driver_opt_);
         const bool hr_known = (hr != plan::MemoryBoundedPolicy::kHeadroomUnknown);
         const bool v_part = any_remaining_varchar && cap > 2097152ULL && (cap > 4000000ULL || (hr_known && (hr == 0ULL || SaturatingMulU64(cap, 160ULL) > hr / 3ULL)));
         const bool f_part = !any_remaining_varchar && cap > 4000000ULL && hr_known && (hr == 0ULL || SaturatingMulU64(cap, 40ULL) > hr);
+        const bool emit_part_aqe = !force_part && !aqe_breaker_triggered_ && prev_dispatch != SetOpDispatchKind::PartitionedSetOp;
         if (force_part || v_part || f_part || (sdec.use_partitioned && cap > 2097152ULL)) {
             lk = DeviceTable(); rk = DeviceTable(); DeviceTable pout;
-            if (ExecutePartitionedVarcharSetOp(state_, node_, phys_plan_, kind, lhs, rhs, pout, any_input_varchar, !force_part, ToString(active_dispatch_))) return pout;
+            if (ExecutePartitionedVarcharSetOp(state_, node_, phys_plan_, kind, lhs, rhs, pout, any_input_varchar, emit_part_aqe, ToString(prev_dispatch))) return pout;
             lk = ShareTable(lhs); rk = ShareTable(rhs);
         }
         DeviceBuffer d_side, d_ids; uint64_t out_n = 0ULL;
         try { RunSingleSetOpDispatch(state_, node_, kind, lhs, rhs, lk, rk, d_side, d_ids, out_n); }
         catch (const FlatVarcharOverflowException &) {
             lk = DeviceTable(); rk = DeviceTable(); d_side.Reset(); d_ids.Reset(); DeviceTable pout;
-            if (any_remaining_varchar && ExecutePartitionedVarcharSetOp(state_, node_, phys_plan_, kind, lhs, rhs, pout, true, true, ToString(active_dispatch_))) return pout;
+            if (any_remaining_varchar && ExecutePartitionedVarcharSetOp(state_, node_, phys_plan_, kind, lhs, rhs, pout, true, !aqe_breaker_triggered_ && prev_dispatch != SetOpDispatchKind::PartitionedSetOp, ToString(prev_dispatch))) return pout;
             throw;
         }
         lk = DeviceTable(); rk = DeviceTable();
