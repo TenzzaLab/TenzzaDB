@@ -1615,9 +1615,13 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
             return (!is_tier1 && !precomp && !(tried & kTriedFused)) ? AggDispatchKind::FusedExprAgg : AggDispatchKind::StandardAgg;
         return AggDispatchKind::StandardAgg;
     }
+    const bool comp_dist = !(tried & kTriedComposite) && !cap_out && !orig_opts && !agg_node.expressions.empty() && !agg_node.has_grouping_sets &&
+                           (phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct || (!phys_plan.cost_selected && NodeHasAnyDistinctAgg(agg_node)));
     if (is_tier1) {
         if (!(tried & kTriedMorsel) && state.use_morsel_pipeline && !precomp && !agg_node.has_extended_aggs && !agg_node.has_grouping_sets) return AggDispatchKind::MorselAgg;
-        if (mandatory_ext || NeedsCustomDistinctAggExec(agg_node) || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS) return AggDispatchKind::ExtendedOrGroupingSets;
+        if (mandatory_ext) return AggDispatchKind::ExtendedOrGroupingSets;
+        if (comp_dist) return AggDispatchKind::CompositeCountDistinct;
+        if (NeedsCustomDistinctAggExec(agg_node) || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS) return AggDispatchKind::ExtendedOrGroupingSets;
         if (!precomp && !has_lim && !cap_out && !agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && agg_node.expressions.size() >= 2u) return AggDispatchKind::ExtendedOrGroupingSets;
         return AggDispatchKind::StandardAgg;
     }
@@ -1629,8 +1633,7 @@ AggDispatchKind ResolveAggDispatch(ExecRuntimeState &state, const ExecNode &agg_
     if (star_ok && (IsDisjunctiveCountStarCandidate(agg_node) || (!phys_plan.cost_selected && IsStarJoinChildShape(agg_node)))) return AggDispatchKind::StarJoinAgg;
     if (!(tried & kTriedFdStrip) && !precomp && !agg_node.is_two_stage_gpu_agg && agg_node.groups.size() >= 2u && no_sec_tb &&
         (phys_plan.agg_dispatch == AggDispatchKind::FdStrippedAgg || !phys_plan.fd_stripped_group_indices.empty() || !phys_plan.cost_selected || has_lim || (orig_opts && orig_opts->min_group_count > 1ULL))) return AggDispatchKind::FdStrippedAgg;
-    if (!(tried & kTriedComposite) && !cap_out && !orig_opts && !agg_node.expressions.empty() && !agg_node.has_grouping_sets &&
-        (phys_plan.agg_dispatch == AggDispatchKind::CompositeCountDistinct || (!phys_plan.cost_selected && NodeHasAnyDistinctAgg(agg_node)))) return AggDispatchKind::CompositeCountDistinct;
+    if (comp_dist) return AggDispatchKind::CompositeCountDistinct;
     if (NeedsCustomDistinctAggExec(agg_node) || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS) return AggDispatchKind::ExtendedOrGroupingSets;
     if (!(tried & kTriedCountStar) && !precomp && !has_lim && (phys_plan.agg_dispatch == AggDispatchKind::StoreFilteredCountStar || ast_analysis::IsAllCountStarAggNode(agg_node, false))) return AggDispatchKind::StoreFilteredCountStar;
     if (!(tried & kTriedLocalDict) && !typed_avg && !precomp && !block_a3 && (phys_plan.agg_dispatch == AggDispatchKind::LocalDictPreAgg || IsS1LocalDictSliceCandidate(agg_node, no_sec_tb))) return AggDispatchKind::LocalDictPreAgg;
@@ -1663,7 +1666,7 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
         if (TryExecuteMorselAggregatePipeline(state_, agg_node_, fast, eff_ov)) return RetDirectResult(std::move(fast), true, cap_out);
         return ExecuteDirectByDispatch(tried_mask | kTriedMorsel, eff_ov, cap_out, precomp);
     case AggDispatchKind::CaseEnumAgg: {
-        DeviceTable res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state_, ce_agg, eff_ov, nullptr, precomp, partition_depth_);
+        DeviceTable res = agg_sink_detail::ExecuteAggregateViaGpuAggSink(state_, ce_agg, override_opts_, nullptr, precomp, partition_depth_);
         EnsureHostTableUploadedToGpu(state_, res);
         for (size_t k = 0u; k < ce_dicts.size() && k < res.columns.size(); ++k)
             if (ce_dicts[k].active) res.columns[k] = RemapCaseEnumKeyColumnToVarchar(state_, res.columns[k], ce_dicts[k].dict_vals, ce_dicts[k].orig_type);
@@ -1688,10 +1691,10 @@ DeviceTable GpuAggSink::ExecuteDirectByDispatch(uint32_t tried_mask, const Group
 #endif
         return allow_ld_fb ? ExecuteLocalDictOrFallback(eff_ov, cap_out) : ExecuteStandardAggDirect(eff_ov, cap_out, nullptr);
     case AggDispatchKind::FdStrippedAgg:
-        if (ExecuteAggregateWithStrippedGroupKeys(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
+        if (ExecuteAggregateWithStrippedGroupKeys(state_, agg_node_, override_opts_, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
         return ExecuteDirectByDispatch(tried_mask | kTriedFdStrip, eff_ov, cap_out, precomp);
     case AggDispatchKind::CompositeCountDistinct:
-        if (run_child([&]() { return ExecuteCompositeCountDistinctAgg(state_, agg_node_, precomp, eff_ov, fast); })) return RetDirectResult(std::move(fast), false, cap_out);
+        if (run_child([&]() { return ExecuteCompositeCountDistinctAgg(state_, agg_node_, precomp, override_opts_, fast); })) return RetDirectResult(std::move(fast), false, cap_out);
         return ExecuteDirectByDispatch(tried_mask | kTriedComposite, eff_ov, cap_out, precomp);
     case AggDispatchKind::FusedExprAgg:
         if (ExecuteFusedExprAggregate(state_, agg_node_, eff_ov, cap_out, fast)) return RetDirectResult(std::move(fast), false, cap_out);
