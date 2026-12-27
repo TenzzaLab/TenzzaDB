@@ -5,16 +5,11 @@
 
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
-#include "tenzza_agg_api.h"
-#include "tenzza_expr_api.h"
-#include "tenzza_sort_api.h"
 
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
 #include <cstdint>
-#include <cstring>
 #include <string>
-#include <vector>
 
 namespace duckdb {
 namespace tenzza {

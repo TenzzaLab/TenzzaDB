@@ -2,7 +2,6 @@
 
 #include "executor/expr_eval.hpp"
 #include "plan/expr_exec_plan.hpp"
-#include "tenzza_setop_api.h"
 
 namespace duckdb {
 class Connection;

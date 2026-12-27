@@ -5,13 +5,11 @@
 
 #include "abi/column_bridge.hpp"
 #include "executor/expr_eval.hpp"
-#include "tenzza_expr_api.h"
 
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 
 #include <cstdint>
-#include <cstring>
 #include <string>
 
 namespace duckdb {

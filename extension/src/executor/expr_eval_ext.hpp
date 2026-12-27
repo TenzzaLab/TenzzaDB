@@ -2,7 +2,6 @@
 // Extended Native GPU expression & string operators:
 //   - Constant IN / NOT IN (`tenzza_expr_eval_in_list`)
 //   - STRFTIME (`tenzza_expr_eval_strftime`)
-//   - Safe VARCHAR cast (`tenzza_expr_eval_try_cast_varchar`)
 //   - UTF-8 BMP LOWER/UPPER, 2-arg TRIM/LTRIM/RTRIM, signed LEFT/RIGHT (ops 24..30)
 //   - CONCAT / || / CONCAT_WS (`tenzza_string_concat`)
 //   - REPLACE / SPLIT_PART (`tenzza_string_replace_split`)

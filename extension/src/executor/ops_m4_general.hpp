@@ -29,7 +29,7 @@ bool ValidateRegexNfaWithEngine(const std::string &pattern, const std::string *r
 bool EvalM4RegexNfaOnGpu(ExecRuntimeState &state, const DeviceTable &input, const BoundFunctionExpression &fn,
                          ExprLoweringSite site, DeviceColumn &out_col, const CompiledExprNode *compiled_opt = nullptr);
 
-// 3. Standard SQL Window & 4. General Aggregate
+// 2. Standard SQL Window & 3. General Aggregate
 DeviceColumn ExecuteM4GeneralWindowExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                              const BoundWindowExpression &wexpr, TenzzaWindowFunc func_kind,
                                              TenzzaWindowFrameKind frame_kind, const TenzzaWindowExtFrameSpec &ext_frame_in);
@@ -38,7 +38,7 @@ bool NodeHasM4GeneralAggregates(const ExecNode &node);
 DeviceTable ExecuteM4GeneralAggregateOnInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input);
 DeviceTable ExecuteM4GeneralAggregateNode(ExecRuntimeState &state, const ExecNode &node, DeviceTable *precomputed_input_or_null = nullptr);
 
-// 5. Sort-Merge Range Join (J7) & ASOF JOIN (J8)
+// 4. Sort-Merge Range Join (J7) & ASOF JOIN (J8)
 bool ExecuteRangeSortMergeJoinOnGpu(ExecRuntimeState &state, const DeviceTable &build_src, const DeviceTable &probe_src,
                                     const TenzzaTableDesc &build_desc, const TenzzaTableDesc &probe_desc,
                                     const TenzzaJoinPlanDesc &plan, uint64_t init_cap_pairs,

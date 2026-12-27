@@ -15,7 +15,6 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/planner/expression.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
