@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Timestamp range analysis is licensed under LicenseRef-MITNAR-1.0.
+// Temporal range analysis is licensed under LicenseRef-MITNAR-1.0.
 #pragma once
 #include "plan/expr_cast_policy.hpp"
 
@@ -14,6 +14,13 @@ inline bool TimestampCastMayThrow(const LogicalType &src, const LogicalType &dst
     if (!GpuCastDomain(src, from) || !GpuCastDomain(dst, to) || from < expr_cast::SECONDS) return false;
     return to == expr_cast::TIME || (to == expr_cast::DATE && from < expr_cast::MICROS) ||
            (from < to && to <= expr_cast::NANOS);
+}
+
+// TRY_CAST catches malformed input, but checked temporal arithmetic
+// can still raise an exception while converting a valid field.
+inline bool TryCastMayThrow(const LogicalType &src, const LogicalType &dst) {
+    return (src.id() == LogicalTypeId::VARCHAR && dst.id() == LogicalTypeId::INTERVAL) ||
+           TimestampCastMayThrow(src, dst);
 }
 
 } // namespace tenzza

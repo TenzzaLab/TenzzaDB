@@ -506,7 +506,7 @@ bool IsExprGuaranteedNonThrowing(
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
         // A stripped key may be evaluated only after HAVING or LIMIT.
         // Keep all checked conversions on the original input rows.
-        if (!ce.child || TimestampCastMayThrow(ce.child->return_type, ce.return_type) ||
+        if (!ce.child || TryCastMayThrow(ce.child->return_type, ce.return_type) ||
             (!ce.try_cast && !IsLosslessWideningOrSafeCast(ce.child->return_type, ce.return_type))) return false;
         return IsExprGuaranteedNonThrowing(*ce.child, bounds_by_bind, bounds_by_ref, depth + 1);
     }

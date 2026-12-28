@@ -252,7 +252,7 @@ inline bool ExprMayThrowForCse(const Expression &expr) {
         if (!bc.child) {
             return true;
         }
-        if (TimestampCastMayThrow(bc.child->return_type, bc.return_type) ||
+        if (TryCastMayThrow(bc.child->return_type, bc.return_type) ||
             (!bc.try_cast && !IsInfallibleCastForCse(bc.child->return_type, bc.return_type))) {
             return true;
         }

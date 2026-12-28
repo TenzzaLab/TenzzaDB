@@ -108,7 +108,7 @@ bool IsNonThrowingExprRec(const Expression &expr, NonThrowingProofMode mode, int
     if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_CONSTANT) return true;
     if (cls == ExpressionClass::BOUND_CAST) {
         const auto &ce = expr.Cast<BoundCastExpression>();
-        return ce.child && !TimestampCastMayThrow(ce.child->return_type, ce.return_type) &&
+        return ce.child && !TryCastMayThrow(ce.child->return_type, ce.return_type) &&
                (ce.try_cast || IsSafeNonThrowingCast(ce.child->return_type, ce.return_type, mode)) &&
                IsNonThrowingExprRec(*ce.child, mode, depth + 1);
     }
