@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native GPU Extended Window Execution (F9):
 //   - Bounded ROWS frames, FIRST_VALUE / LAST_VALUE, and mixed bounded/unbounded windows
-//   - Fused QUALIFY ROW_NUMBER() / RANK() / DENSE_RANK() <= K Top-K via `tenzza_window_qualify_topk`
+//   - Memory-bounded partitioned QUALIFY filter (`FILTER -> [PROJ*] -> WINDOW`)
 // Strict -std=c++11; ZERO static estimates (SC-19b); ZERO non-alias Try* decls (SC-19a).
 #pragma once
 
@@ -19,9 +19,10 @@ void BindWindowAverageScale(const DeviceTable &work, const TenzzaWindowSpec &spe
 DeviceTable ExecuteWindowExtNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable &input,
                                           const PhysicalNodePlan *plan_opt = nullptr, bool force_partitioned = false);
 
-// F9 Fused QUALIFY Top-K: intercepts `FILTER -> WINDOW` without wide-payload materialization.
-bool ExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter_node, DeviceTable &out_table,
-                              const PhysicalNodePlan *plan_opt = nullptr);
+// Memory-bounded partitioned QUALIFY filter (`FILTER -> [PROJ*] -> WINDOW`).
+bool ExecutePartitionedQualifyFilterNode(ExecRuntimeState &state, const ExecNode &filter_node,
+                                         DeviceTable &out_table,
+                                         const PhysicalNodePlan *plan_opt = nullptr);
 
 } // namespace tenzza
 } // namespace duckdb

@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -197,13 +198,12 @@ private:
 
 bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &node, const ColumnDataCollection &in_coll,
                                        const vector<ColumnBinding> &ib, ColumnDataCollection &out_coll);
-bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node,
-                                           const DeviceTable &in, ColumnDataCollection &out_coll);
 
 uint64_t GetConfiguredMorselRows(ClientContext &context);
 bool ExecuteMorselScanFilterProjPipeline(ExecRuntimeState &state, const ExecNode &root_node,
                                          DeviceTable &out_table,
-                                         const PhysicalNodePlan *plan_opt = nullptr);
+                                         const PhysicalNodePlan *plan_opt = nullptr,
+                                         uint64_t row_limit = std::numeric_limits<uint64_t>::max());
 
 namespace ops_detail {
 bool EvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state, const DeviceTable &input,
@@ -253,7 +253,8 @@ DeviceTable ApplyFilterNodeOnMorselCore(ExecRuntimeState &state, const ExecNode 
 DeviceTable ApplyLinearUnaryOpsOnMorsel(ExecRuntimeState &state, const std::vector<const ExecNode *> &ops_bottom_up,
                                         DeviceTable morsel, bool preserve_single_shot_meta = false);
 bool ExecuteScanFilterProjStageOnPipeline(ExecRuntimeState &state, const ExecNode &root_node, PipelineStreamContext &stream_ctx,
-                                          DeviceTable &out_table, const PhysicalNodePlan *plan_opt = nullptr);
+                                          DeviceTable &out_table, const PhysicalNodePlan *plan_opt = nullptr,
+                                          uint64_t row_limit = std::numeric_limits<uint64_t>::max());
 DeviceTable ExecuteUnifiedScanNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable ExecuteUnifiedFilterNode(ExecRuntimeState &state, const ExecNode &node);
 DeviceTable ExecuteUnifiedFilterNodeWithCb(ExecRuntimeState &state, const ExecNode &node, const PipelineNodeExecCallback *child_cb);

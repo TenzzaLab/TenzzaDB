@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native GPU operators for:
-//   - F11: Unsorted Scan + Filter + LIMIT [OFFSET] per-RG early-stop on multi-RG `.tzdb` tables
+// Native GPU operator for:
 //   - F12: Filter + inline E3 expression sort key + Top-N / Order-By via
 //          `tenzza_sort_multi_key_expr_filtered`
 // Strict -std=c++11; ZERO static estimates (SC-19b); ZERO non-alias Try* decls (SC-19a).
@@ -12,10 +11,6 @@
 
 namespace duckdb {
 namespace tenzza {
-
-// F11: Unsorted Scan + Filter + LIMIT [OFFSET] per-RG early-stop on multi-RG `.tzdb` tables.
-bool ExecuteEarlyStopScanLimit(ExecRuntimeState &state, const ExecNode &limit_node,
-                               DeviceTable &out_table, const PhysicalNodePlan *plan_opt = nullptr);
 
 // F12 (tree-level): `TOP_N`/`ORDER_BY` over `PROJECTION`/`FILTER` with inline E3 sort-key expressions.
 bool ExecuteFusedExprSortTopN(ExecRuntimeState &state, const ExecNode &node,

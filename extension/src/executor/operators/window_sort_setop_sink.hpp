@@ -107,23 +107,9 @@ struct StoreScanProjFilterStack {
     std::vector<std::unordered_map<uint64_t, size_t>> mid_bmaps;
     std::unordered_map<uint64_t, size_t> base_bind_to_slot;
 };
-struct StoreScanFilterState {
-    std::unordered_map<uint32_t, DeviceColumn> resident_refs;
-    bool has_sel = false, use_lazy_filter_mask = false, empty_result = false;
-    DeviceBuffer d_surv_ids, d_filter_bits;
-    uint64_t surviving = 0ULL, eff_rows = 0ULL;
-};
 bool NormalizeBaseBoundRefs(unique_ptr<Expression> &expr_ptr, const std::vector<ops_detail::StoreColSpec> &bspecs, const vector<ColumnBinding> &bbinds);
 bool PeelStoreScanProjFilterStack(ExecRuntimeState &state, const ExecNode *rc, bool rej_cte, StoreScanProjFilterStack &out);
-bool ValidateMidProjsStrict(const StoreScanProjFilterStack &st, const std::vector<const Expression *> &top);
 bool InlineNormalizeStoreExpr(const StoreScanProjFilterStack &st, const Expression &expr, size_t max_b, unique_ptr<Expression> &out);
-bool EvalStoreScanFilterToLazyMaskOrIds(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &out);
-bool CompactStoreScanLazyMask(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs, const char *tag);
-bool MaterializeStoreWorkBase(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs,
-                              const std::vector<ops_detail::StoreColSpec> &cs, const vector<ColumnBinding> &cb, bool comp, const char *ctag, DeviceTable &base);
-bool LateMaterializeStoreRowsAndReplayProjs(ExecRuntimeState &state, const StoreScanProjFilterStack &st, StoreScanFilterState &fs,
-                                            const int32_t *rp, const DeviceBuffer *rb, uint64_t ocnt, const vector<LogicalType> &ot,
-                                            const vector<ColumnBinding> &ob, const char *tag, DeviceTable &out_table);
 #endif
 
 // Shared morsel accumulation + `IAqeAdaptable` breaker base for Sort/Distinct/Window/SetOp sinks.

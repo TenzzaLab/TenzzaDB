@@ -1447,7 +1447,7 @@ def test_sc06_planner_forced_aot_variants_and_tier1_fail_closed(
     arch_runtime_db: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Journey U3 (SC-06): Forced expr.tiny_alu & sort.tiny_alu_topn run natively; DS=1 fails closed."""
+    """Journey U3 (SC-06): Forced expr.tiny_alu runs natively; retired sort.tiny_alu_topn & DS=1 fail closed."""
     device = _GPU_DEVICE
     assert device is not None
     fc_src = arch_runtime_db["fc_src"]
@@ -1465,7 +1465,6 @@ def test_sc06_planner_forced_aot_variants_and_tier1_fail_closed(
     oracle = duckdb.connect(str(fc_src), read_only=True, config={"threads": "2"})
     try:
         exp_alu = oracle.execute(sql_tiny_alu).fetchall()
-        exp_topn = oracle.execute(sql_tiny_topn).fetchall()
     finally:
         oracle.close()
 
@@ -1486,14 +1485,11 @@ def test_sc06_planner_forced_aot_variants_and_tier1_fail_closed(
         assert st_alu.get("physical_variant") == "expr.tiny_alu", st_alu
         _assert_rows_equal(got_alu, exp_alu, "U3_forced_expr_tiny_alu")
 
-        # 2. TENZZA_FORCE_VARIANT=sort.tiny_alu_topn runs natively with exact parity
+        # 2. Retired TENZZA_FORCE_VARIANT=sort.tiny_alu_topn MUST fail closed with INELIGIBLE_FORCED_VARIANT
         monkeypatch.setenv("TENZZA_FORCE_VARIANT", "sort.tiny_alu_topn")
-        got_topn = con.execute(sql_tiny_topn).fetchall()
-        st_topn = tenzza.status(con)
-        assert st_topn.get("selected_engine") == "tenzza", st_topn
-        assert int(st_topn.get("cpu_fallback_executions", 0)) == 0, st_topn
-        assert st_topn.get("physical_variant") == "sort.tiny_alu_topn", st_topn
-        _assert_rows_equal(got_topn, exp_topn, "U3_forced_sort_tiny_alu_topn")
+        with pytest.raises(duckdb.NotImplementedException) as exc_topn:
+            con.execute(sql_tiny_topn).fetchall()
+        assert "INELIGIBLE_FORCED_VARIANT" in str(exc_topn.value), str(exc_topn.value)
 
         # 3. Forcing expr.tiny_alu under DS=1 MUST fail closed with INELIGIBLE_FORCED_VARIANT
         monkeypatch.setenv("TENZZA_FORCE_VARIANT", "expr.tiny_alu")

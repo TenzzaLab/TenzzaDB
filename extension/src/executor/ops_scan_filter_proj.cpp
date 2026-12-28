@@ -42,16 +42,13 @@ const Expression *PeelCountCast(const Expression *e) {
     }
     return e;
 }
-bool ValidateHostProjOutputs(const ExecNode &node, const vector<LogicalType> &ot, size_t *nt_out = nullptr) {
+bool ValidateHostProjOutputs(const ExecNode &node, const vector<LogicalType> &ot) {
     if (ot.size() != node.expressions.size()) return false;
-    size_t nt = 0u;
     for (size_t i = 0u; i < node.expressions.size(); ++i) {
         if (!node.expressions[i]) return false;
         CheckNonBinaryCollationOrThrow(*node.expressions[i]);
         if (ot[i] != node.expressions[i]->return_type) return false;
-        if (!ast_analysis::IsBareColOrBoundRef(*node.expressions[i])) ++nt;
     }
-    if (nt_out) *nt_out = nt;
     return true;
 }
 } // namespace
@@ -129,22 +126,6 @@ bool ExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNode &
         oc.SetCardinality(sc.size()); out_coll.Append(as, oc);
     }
     return true;
-}
-
-bool ExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &in, ColumnDataCollection &out_coll) {
-    if (IsHostBackedTable(in)) { auto c = GetHostBackedCollection(state, in); return c && ExecuteHostProjectionOnCollection(state, node, *c, in.bindings, out_coll); }
-    size_t nt = 0u;
-    if (in.has_filter_bitmask || !in.row_count || in.row_count > static_cast<uint64_t>(STANDARD_VECTOR_SIZE) ||
-        node.expressions.size() < 16u || IsForcedGpuExprVariant(state.forced_variant) || !ValidateHostProjOutputs(node, out_coll.Types(), &nt) || nt < 8u) return false;
-    vector<LogicalType> it, ut; for (size_t i = 0u; i < in.columns.size(); ++i) it.push_back(in.columns[i].logical_type);
-    std::unordered_map<idx_t, idx_t> c2s; std::vector<idx_t> used; vector<unique_ptr<Expression>> rew;
-    for (size_t i = 0u; i < node.expressions.size(); ++i) { unique_ptr<Expression> cp = node.expressions[i]->Copy(); if (!RewriteExprForHostBatchSchema(cp, in.bindings, it, c2s, used)) return false; rew.push_back(std::move(cp)); }
-    for (size_t i = 0u; i < used.size(); ++i) ut.push_back(it[used[i]]);
-    DataChunk ic, oc;
-    if (!ut.empty()) { ic.Initialize(Allocator::Get(state.exec_ctx.client), ut); for (size_t i = 0u; i < used.size(); ++i) DownloadColumnToVector(in.columns[used[i]], 0ULL, in.row_count, state.device_id, ic.data[i]); }
-    ic.SetCardinality(static_cast<idx_t>(in.row_count)); ExpressionExecutor ex(state.exec_ctx.client); for (size_t i = 0u; i < rew.size(); ++i) ex.AddExpression(*rew[i]);
-    oc.Initialize(Allocator::Get(state.exec_ctx.client), out_coll.Types()); ex.Execute(ic, oc); state.stats.host_projection_rows += ic.size();
-    ColumnDataAppendState as; out_coll.InitializeAppend(as); out_coll.Append(as, oc); return true;
 }
 
 DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNode &node, DeviceTable input) {

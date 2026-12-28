@@ -266,6 +266,9 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
         throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + forced_variant +
                                       " (disabled under Tier1Base)");
     }
+    if (forced_variant == "sort.tiny_alu_topn" || forced_variant == "agg.a8_unordered_limit") {
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + forced_variant + " (retired)");
+    }
 
     const std::vector<std::string> disabled_rules = GetCanonicalDisabledRules(exec_ctx.client);
     std::unique_ptr<GpuProfileCollector> profiler_owner;
