@@ -16,6 +16,7 @@
 #include "expr/expr_fast_kernels.hpp"
 #undef TENZZA_EXPR_FAST_ONLY_STRFTIME
 #include "runtime/gpu_device_profile.hpp"
+#include "runtime/memory_arbitrator.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 #include "runtime/stream_scoped_buf.hpp"
@@ -52,6 +53,26 @@ inline bool AddOverflow(size_t a, size_t b, size_t *out) {
     if (b > (std::numeric_limits<size_t>::max() - a)) return true;
     *out = a + b;
     return false;
+}
+
+inline bool MulOverflowU64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0ULL && b > (std::numeric_limits<uint64_t>::max() / a)) return true;
+    *out = a * b;
+    return false;
+}
+
+inline bool AddOverflowU64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > (std::numeric_limits<uint64_t>::max() - a)) return true;
+    *out = a + b;
+    return false;
+}
+
+inline bool AlignUpU64(uint64_t raw, uint64_t *out,
+                       uint64_t align = static_cast<uint64_t>(kScratchAlign)) {
+    const uint64_t eff = (raw == 0ULL) ? align : raw;
+    if (eff > std::numeric_limits<uint64_t>::max() - (align - 1ULL)) return false;
+    *out = (eff + (align - 1ULL)) & ~(align - 1ULL);
+    return true;
 }
 
 inline bool AddAlignedBytes(size_t &total, size_t raw) {
@@ -275,6 +296,343 @@ using tenzza::expr::strftime::StrftimeConstWidthKernel;
 using tenzza::expr::strftime::StrftimePass1Kernel;
 using tenzza::expr::strftime::StrftimePass2Kernel;
 using tenzza::expr::strftime::StrftimeProg;
+
+// Deterministic chunked full-string decode & exact flat parse for overflowing FSST
+// rows or dictionary entries inside `tenzza_expr_eval_try_cast_varchar`.
+// Accounts for total live scratch (metadata arrays + scan temp + decode buffer)
+// against MemoryArbitrator headroom before allocating, preventing store evictions
+// for splittable work and failing with TENZZA_EXPR_ERR_DEVICE_ALLOC if a single
+// overflowing value exceeds safe live headroom.
+int32_t ResolveTryCastFsstOverflow(const VarcharSrcDev &src_dev, bool is_dict_mode,
+                                   const uint32_t *d_seg_base, uint64_t total_items,
+                                   uint64_t total_rows, uint64_t ovf_count, int32_t eff_kind,
+                                   int32_t decimal_width, int32_t decimal_scale, uint8_t out_dtype,
+                                   uint8_t strict_mode, uint8_t is_tstz, int32_t default_tz_off_sec,
+                                   const uint64_t *d_filter_bits, void *dst_or_evals,
+                                   uint64_t *dst_valid, uint8_t *d_entry_state, uint32_t *d_flags,
+                                   uint32_t *h_flags, uint32_t flag_count, hipStream_t stream,
+                                   int32_t device_id) {
+    if (ovf_count == 0ULL || total_items == 0ULL) return TENZZA_EXPR_OK;
+
+    constexpr uint64_t kAlignU64 = static_cast<uint64_t>(kScratchAlign);
+    constexpr uint64_t kAlignMaskU64 = ~(kAlignU64 - 1ULL);
+    constexpr uint64_t kMaxTileOvfItems = 262144ULL;
+    constexpr uint64_t kMaxWorkLiveBudget = 64ULL << 20;
+    constexpr uint64_t kDefaultSafeLiveBudget = 64ULL << 20;
+    constexpr uint64_t kDefaultWorkLiveBudget = 32ULL << 20;
+    // Any FSST overflow emitted > kTryCastFsstStackCap (256B), so its aligned decode buffer is >= 512B.
+    constexpr uint64_t kMinOvfDecodeBytes =
+        ((static_cast<uint64_t>(kTryCastFsstStackCap) + 1ULL) + (kAlignU64 - 1ULL)) & kAlignMaskU64;
+
+    bool have_free = false;
+    const uint64_t eff_free =
+        tenzza::runtime::QueryEffectiveFreeVramBytes(device_id, nullptr, nullptr, &have_free);
+
+    // Total live budget across ALL concurrent scratch buffers (metadata + scan temp + decode).
+    // Overflow-safe proportional reserve; never enforces a lower cap above current headroom.
+    const uint64_t safe_live_budget =
+        have_free ? ((eff_free / 4ULL) * 3ULL) : kDefaultSafeLiveBudget;
+    const uint64_t work_live_budget =
+        have_free ? std::min<uint64_t>(safe_live_budget,
+                                       std::min<uint64_t>(kMaxWorkLiveBudget, eff_free / 2ULL))
+                  : kDefaultWorkLiveBudget;
+
+    auto measure_tile_fixed = [&](uint64_t cap, uint64_t &ids_b, uint64_t &lens_b, uint64_t &offs_b,
+                                  uint64_t &scan_b, uint64_t &meta_b,
+                                  uint64_t &fixed_b) -> int32_t {
+        ids_b = lens_b = offs_b = scan_b = meta_b = fixed_b = 0ULL;
+        uint64_t raw_ids = 0ULL;
+        uint64_t raw_lens = 0ULL;
+        if (MulOverflowU64(cap, sizeof(uint64_t), &raw_ids) || !AlignUpU64(raw_ids, &ids_b) ||
+            MulOverflowU64(cap, sizeof(uint32_t), &raw_lens) || !AlignUpU64(raw_lens, &lens_b)) {
+            return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        }
+        if (cap > 1ULL) {
+            offs_b = lens_b;
+            if (cap > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            }
+            size_t raw_scan = 0u;
+            if (HipFail(tenzza::runtime::prim::ExclusiveSum(
+                    nullptr, raw_scan, static_cast<const uint32_t *>(nullptr),
+                    static_cast<uint32_t *>(nullptr), static_cast<size_t>(cap), nullptr))) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            if (!AlignUpU64(static_cast<uint64_t>(raw_scan), &scan_b)) {
+                return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            }
+        }
+        if (AddOverflowU64(ids_b, lens_b, &meta_b) || AddOverflowU64(meta_b, offs_b, &meta_b) ||
+            AddOverflowU64(meta_b, scan_b, &fixed_b)) {
+            return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        }
+        return TENZZA_EXPR_OK;
+    };
+
+    // Fail fast before allocating if even 1 item's metadata + minimum decode buffer cannot fit.
+    uint64_t ids_b = 0ULL, lens_b = 0ULL, offs_b = 0ULL, scan_b = 0ULL, meta_b = 0ULL,
+             fixed_b = 0ULL;
+    const int32_t min_rc = measure_tile_fixed(1ULL, ids_b, lens_b, offs_b, scan_b, meta_b, fixed_b);
+    if (min_rc != TENZZA_EXPR_OK) return min_rc;
+    uint64_t min_total_b = 0ULL;
+    if (AddOverflowU64(fixed_b, kMinOvfDecodeBytes, &min_total_b) ||
+        safe_live_budget < min_total_b) {
+        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    }
+
+    // Size tile capacity so metadata + scan temp consume at most 25% of work_live_budget
+    // (leaving >= 75% for decode batching) and fixed + min decode fit in work_live_budget.
+    const uint64_t max_items = std::min<uint64_t>(ovf_count, kMaxTileOvfItems);
+    const uint64_t fixed_budget = work_live_budget / 4ULL;
+    uint64_t ovf_cap = std::min<uint64_t>(max_items, std::max<uint64_t>(1ULL, fixed_budget / 16ULL));
+    for (;;) {
+        const int32_t mrc =
+            measure_tile_fixed(ovf_cap, ids_b, lens_b, offs_b, scan_b, meta_b, fixed_b);
+        if (mrc != TENZZA_EXPR_OK) return mrc;
+        if (ovf_cap == 1ULL) break;
+        uint64_t need_min = 0ULL;
+        if (fixed_b <= fixed_budget && !AddOverflowU64(fixed_b, kMinOvfDecodeBytes, &need_min) &&
+            need_min <= work_live_budget) {
+            break;
+        }
+        uint64_t next_cap = ovf_cap >> 1u;
+        if (fixed_budget > scan_b) {
+            const uint64_t meta_room = fixed_budget - scan_b;
+            const uint64_t est_cap =
+                (meta_room >= 3ULL * kAlignU64)
+                    ? std::max<uint64_t>(32ULL, (meta_room - 3ULL * kAlignU64) / 16ULL)
+                    : 1ULL;
+            if (est_cap < ovf_cap && est_cap > next_cap) next_cap = est_cap;
+        } else {
+            next_cap = 1ULL;
+        }
+        ovf_cap = std::max<uint64_t>(1ULL, next_cap);
+    }
+
+    const uint64_t raw_batch_dec =
+        (work_live_budget > fixed_b) ? (work_live_budget - fixed_b) : 0ULL;
+    const uint64_t batch_decode_cap =
+        std::min<uint64_t>(raw_batch_dec & kAlignMaskU64, kMaxU32 & kAlignMaskU64);
+    const uint64_t raw_single_dec =
+        (safe_live_budget > meta_b) ? (safe_live_budget - meta_b) : 0ULL;
+    const uint64_t max_single_decode_cap = raw_single_dec & kAlignMaskU64;
+    if (max_single_decode_cap < kMinOvfDecodeBytes) {
+        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    }
+
+    const uint64_t tile_span = (ovf_count <= ovf_cap) ? total_items : ovf_cap;
+
+    tenzza::runtime::StreamScopedDeviceBuf b_ids(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf b_lens(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf b_offs(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf b_scan_temp(device_id, stream);
+    tenzza::runtime::StreamScopedDeviceBuf b_dec_buf(device_id, stream);
+    if (!b_ids.Alloc(ids_b) || !b_lens.Alloc(lens_b) || (offs_b > 0ULL && !b_offs.Alloc(offs_b))) {
+        return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+    }
+
+    uint64_t scan_temp_alloc = 0ULL;
+    uint64_t dec_buf_alloc = 0ULL;
+    std::vector<uint32_t> h_lens;
+
+    auto run_batch = [&](uint32_t b_start, uint32_t b_cnt, uint64_t b_bytes) -> int32_t {
+        if (b_cnt == 0u) return TENZZA_EXPR_OK;
+        if (b_cnt > 1u && (b_offs.ptr == nullptr || b_bytes > kMaxU32)) {
+            return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        }
+        uint64_t need_dec = 0ULL;
+        if (!AlignUpU64(b_bytes, &need_dec)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+
+        uint64_t eff_temp = 0ULL;
+        if (b_cnt > 1u) {
+            size_t need_temp = 0u;
+            if (HipFail(tenzza::runtime::prim::ExclusiveSum(
+                    nullptr, need_temp, b_lens.As<uint32_t>() + b_start, b_offs.As<uint32_t>(),
+                    static_cast<size_t>(b_cnt), nullptr))) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            if (!AlignUpU64(static_cast<uint64_t>(need_temp), &eff_temp) ||
+                eff_temp > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            }
+        }
+
+        // Enforce total live budget across metadata + scan temp + decode buffer before
+        // allocating or growing any scratch buffer; release unused oversized scratch if needed.
+        uint64_t next_scan_alloc =
+            (b_cnt > 1u) ? std::max<uint64_t>(scan_temp_alloc, eff_temp) : scan_temp_alloc;
+        if (eff_temp < scan_temp_alloc) {
+            uint64_t check_live = 0ULL;
+            if (AddOverflowU64(meta_b, scan_temp_alloc, &check_live) ||
+                AddOverflowU64(check_live, std::max<uint64_t>(dec_buf_alloc, need_dec),
+                               &check_live) ||
+                check_live > safe_live_budget) {
+                if (HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                b_scan_temp.MarkSynced();
+                b_scan_temp.Reset();
+                scan_temp_alloc = 0ULL;
+                next_scan_alloc = eff_temp;
+            }
+        }
+        if (need_dec < dec_buf_alloc) {
+            uint64_t check_live = 0ULL;
+            if (AddOverflowU64(meta_b, next_scan_alloc, &check_live) ||
+                AddOverflowU64(check_live, dec_buf_alloc, &check_live) ||
+                check_live > safe_live_budget) {
+                if (HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                b_dec_buf.MarkSynced();
+                b_dec_buf.Reset();
+                dec_buf_alloc = 0ULL;
+            }
+        }
+        const uint64_t next_dec_alloc = std::max<uint64_t>(dec_buf_alloc, need_dec);
+        uint64_t total_live = 0ULL;
+        if (AddOverflowU64(meta_b, next_scan_alloc, &total_live) ||
+            AddOverflowU64(total_live, next_dec_alloc, &total_live) ||
+            total_live > safe_live_budget) {
+            return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+        }
+
+        if (need_dec > dec_buf_alloc) {
+            if (dec_buf_alloc > 0ULL) {
+                if (HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                b_dec_buf.MarkSynced();
+                b_dec_buf.Reset();
+                dec_buf_alloc = 0ULL;
+            }
+            if (!b_dec_buf.Alloc(need_dec)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            dec_buf_alloc = need_dec;
+        }
+
+        const uint32_t *batch_offs = nullptr;
+        if (b_cnt > 1u) {
+            if (eff_temp > scan_temp_alloc) {
+                if (scan_temp_alloc > 0ULL) {
+                    if (HipFail(hipStreamSynchronize(stream))) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    b_scan_temp.MarkSynced();
+                    b_scan_temp.Reset();
+                    scan_temp_alloc = 0ULL;
+                }
+                if (!b_scan_temp.Alloc(eff_temp)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+                scan_temp_alloc = eff_temp;
+            }
+            size_t exec_temp = static_cast<size_t>(scan_temp_alloc);
+            if (HipFail(tenzza::runtime::prim::ExclusiveSum(
+                    b_scan_temp.ptr, exec_temp, b_lens.As<uint32_t>() + b_start,
+                    b_offs.As<uint32_t>(), static_cast<size_t>(b_cnt), stream))) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            batch_offs = b_offs.As<uint32_t>();
+        }
+        const uint32_t grid = GridBlocksFor(b_cnt);
+        if (is_dict_mode) {
+            DecompressAndParseDictFsstOverflowKernel<<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_seg_base, b_ids.As<uint64_t>() + b_start, batch_offs,
+                b_lens.As<uint32_t>() + b_start, b_cnt, b_dec_buf.As<uint8_t>(), eff_kind,
+                decimal_width, decimal_scale, out_dtype, strict_mode, is_tstz, default_tz_off_sec,
+                dst_or_evals, d_entry_state);
+        } else {
+            DecompressAndParseTryCastOverflowKernel<<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, total_rows, b_ids.As<uint64_t>() + b_start, batch_offs,
+                b_lens.As<uint32_t>() + b_start, b_cnt, b_dec_buf.As<uint8_t>(), eff_kind,
+                decimal_width, decimal_scale, out_dtype, strict_mode, is_tstz, default_tz_off_sec,
+                dst_or_evals, dst_valid, d_flags);
+        }
+        return HipFail(hipGetLastError()) ? TENZZA_EXPR_ERR_KERNEL_LAUNCH : TENZZA_EXPR_OK;
+    };
+
+    for (uint64_t tile_start = 0ULL; tile_start < total_items;) {
+        const uint64_t tile_end =
+            tile_start + std::min<uint64_t>(total_items - tile_start, tile_span);
+        if (HipFail(hipMemsetAsync(d_flags + 8u, 0, sizeof(uint32_t) * 4u, stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        const uint32_t cgrid = GridBlocksFor(tile_end - tile_start);
+        if (is_dict_mode) {
+            CollectDictFsstOverflowKernel<<<cgrid, kBlockThreads, 0, stream>>>(
+                src_dev, d_seg_base, static_cast<uint32_t>(tile_start),
+                static_cast<uint32_t>(tile_end), out_dtype, dst_or_evals, d_entry_state,
+                static_cast<uint32_t>(ovf_cap), b_ids.As<uint64_t>(), b_lens.As<uint32_t>(),
+                d_flags);
+        } else {
+            CollectTryCastFsstOverflowKernel<<<cgrid, kBlockThreads, 0, stream>>>(
+                src_dev, tile_start, tile_end, eff_kind, out_dtype, d_filter_bits, dst_valid,
+                static_cast<uint32_t>(ovf_cap), b_ids.As<uint64_t>(), b_lens.As<uint32_t>(),
+                d_flags);
+        }
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * flag_count,
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        if ((h_flags[1] & 8u) != 0u) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+        const uint32_t tile_cnt = h_flags[8];
+        if (tile_cnt > ovf_cap) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+        if (tile_cnt == 0u) {
+            tile_start = tile_end;
+            continue;
+        }
+
+        uint64_t tile_bytes = 0ULL;
+        std::memcpy(&tile_bytes, h_flags + 10u, sizeof(uint64_t));
+        if (tile_cnt == 1u) {
+            uint64_t single_aligned = 0ULL;
+            if (!AlignUpU64(tile_bytes, &single_aligned) ||
+                single_aligned > max_single_decode_cap) {
+                return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+            }
+            const int32_t brc = run_batch(0u, 1u, tile_bytes);
+            if (brc != TENZZA_EXPR_OK) return brc;
+        } else if (tile_bytes <= batch_decode_cap && batch_decode_cap >= kAlignU64) {
+            const int32_t brc = run_batch(0u, tile_cnt, tile_bytes);
+            if (brc != TENZZA_EXPR_OK) return brc;
+        } else {
+            h_lens.resize(tile_cnt);
+            if (HipFail(hipMemcpyAsync(h_lens.data(), b_lens.ptr,
+                                       static_cast<size_t>(tile_cnt) * sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            uint32_t b_start = 0u;
+            while (b_start < tile_cnt) {
+                const uint64_t first_len = static_cast<uint64_t>(h_lens[b_start]);
+                uint64_t first_aligned = 0ULL;
+                if (!AlignUpU64(first_len, &first_aligned) ||
+                    first_aligned > max_single_decode_cap) {
+                    return TENZZA_EXPR_ERR_DEVICE_ALLOC;
+                }
+                uint32_t b_end = b_start + 1u;
+                uint64_t b_bytes = first_len;
+                if (first_len <= batch_decode_cap) {
+                    while (b_end < tile_cnt) {
+                        const uint64_t next_len = static_cast<uint64_t>(h_lens[b_end]);
+                        if (next_len > batch_decode_cap - b_bytes) break;
+                        b_bytes += next_len;
+                        ++b_end;
+                    }
+                }
+                const int32_t brc = run_batch(b_start, b_end - b_start, b_bytes);
+                if (brc != TENZZA_EXPR_OK) return brc;
+                b_start = b_end;
+            }
+        }
+        tile_start = tile_end;
+    }
+
+    if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * flag_count,
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    }
+    b_ids.MarkSynced();
+    b_lens.MarkSynced();
+    b_offs.MarkSynced();
+    b_scan_temp.MarkSynced();
+    b_dec_buf.MarkSynced();
+    return TENZZA_EXPR_OK;
+}
 
 } // namespace
 } // namespace tenzza::expr::ext
@@ -937,8 +1295,10 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     // [0..1] validity and parser flags, [2..3] active-row count,
-    // [4..5] reverse row index and first interval error category.
-    constexpr uint32_t flag_count = 6u;
+    // [4..5] reverse row index and first interval error category,
+    // [6..7] Pass-1 FSST overflow item count, [8..9] per-tile overflow count,
+    // [10..11] per-tile decoded byte total.
+    constexpr uint32_t flag_count = 12u;
     uint32_t *d_flags = ba.Alloc<uint32_t>(flag_count);
     if (!d_flags) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * flag_count, stream))) {
@@ -946,20 +1306,42 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
     }
 
     const auto *d_filter_bits = reinterpret_cast<const uint64_t *>(str_col->_reserved_m2);
+    auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
     bool ran_dict = false;
     const bool interval_null_test = eff_kind == kIntervalCastKind && dst_out->dtype == TENZZA_DTYPE_BOOL;
     if (!interval_null_test && dict_meta.eligible && dict_meta.total_entries > 0u) {
         const size_t val_sz = (dst_out->dtype == TENZZA_DTYPE_I128) ? sizeof(TenzzaI128)
                                                                     : sizeof(uint64_t);
-        const uint64_t dict_bytes =
-            static_cast<uint64_t>(dict_meta.total_entries) * (val_sz + sizeof(uint8_t));
-        const auto prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-        const uint64_t max_dict_b = std::min<uint64_t>(
-            384ULL << 20,
-            std::max<uint64_t>(16ULL << 20, (prof.total_vram_bytes > 0u)
-                                                ? (prof.total_vram_bytes / 32u)
-                                                : (128ULL << 20)));
-        bool use_dict = (dict_bytes <= max_dict_b);
+        const bool need_sb = (dict_meta.is_global_dict == 0u);
+        uint64_t raw_evals = 0ULL, evals_b = 0ULL, estate_b = 0ULL, raw_sbase = 0ULL,
+                 sbase_b = 0ULL, dict_need_b = 0ULL;
+        bool use_dict =
+            !MulOverflowU64(static_cast<uint64_t>(dict_meta.total_entries), val_sz, &raw_evals) &&
+            AlignUpU64(raw_evals, &evals_b) &&
+            AlignUpU64(static_cast<uint64_t>(dict_meta.total_entries), &estate_b) &&
+            (!need_sb ||
+             (!MulOverflowU64(static_cast<uint64_t>(dict_meta.h_seg_entry_base.size()),
+                              sizeof(uint32_t), &raw_sbase) &&
+              AlignUpU64(raw_sbase, &sbase_b))) &&
+            !AddOverflowU64(evals_b, estate_b, &dict_need_b) &&
+            !AddOverflowU64(dict_need_b, sbase_b, &dict_need_b);
+        if (use_dict) {
+            const auto prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+            const uint64_t max_dict_b = std::min<uint64_t>(
+                384ULL << 20,
+                std::max<uint64_t>(16ULL << 20, (prof.total_vram_bytes > 0u)
+                                                    ? (prof.total_vram_bytes / 32u)
+                                                    : (128ULL << 20)));
+            use_dict = (dict_need_b <= max_dict_b);
+        }
+        if (use_dict) {
+            bool have_dict_free = false;
+            const uint64_t dict_eff_free = tenzza::runtime::QueryEffectiveFreeVramBytes(
+                device_id, nullptr, nullptr, &have_dict_free);
+            if (have_dict_free && dict_need_b > (dict_eff_free / 4ULL)) {
+                use_dict = false;
+            }
+        }
         if (use_dict && d_filter_bits != nullptr && dict_meta.total_entries > 131072u) {
             auto *d_act = reinterpret_cast<unsigned long long *>(d_flags + 2);
             const uint64_t nw = (rows + 63ULL) >> 6u;
@@ -977,14 +1359,12 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
             }
         }
         if (use_dict) {
-            tenzza::runtime::StreamScopedDeviceBuf b_evals(device_id), b_estate(device_id),
-                b_sbase(device_id);
+            tenzza::runtime::StreamScopedDeviceBuf b_evals(device_id, stream),
+                b_estate(device_id, stream), b_sbase(device_id, stream);
             tenzza::runtime::StreamSyncGuard guard(stream);
-            const bool need_sb = (dict_meta.is_global_dict == 0u);
-            if (b_evals.Alloc(static_cast<uint64_t>(dict_meta.total_entries) * val_sz) &&
-                b_estate.Alloc(static_cast<uint64_t>(dict_meta.total_entries)) &&
+            if (b_evals.Alloc(evals_b) && b_estate.Alloc(estate_b) &&
                 (!need_sb ||
-                 (b_sbase.Alloc(dict_meta.h_seg_entry_base.size() * sizeof(uint32_t)) &&
+                 (b_sbase.Alloc(sbase_b) &&
                   !HipFail(hipMemcpyAsync(b_sbase.ptr, dict_meta.h_seg_entry_base.data(),
                                           dict_meta.h_seg_entry_base.size() * sizeof(uint32_t),
                                           hipMemcpyHostToDevice, stream))))) {
@@ -1002,12 +1382,61 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
                     static_cast<uint8_t>(dst_out->dtype), d_filter_bits, dst_out->d_data,
                     dst_out->d_valid_bits, d_flags);
                 if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-                auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * flag_count,
                                            hipMemcpyDeviceToHost, stream)) ||
                     HipFail(hipStreamSynchronize(stream))) {
                     return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
                 }
+                if (need_sb && (h_flags[1] & 4u) != 0u && (h_flags[1] & 2u) == 0u &&
+                    !(strict_mode != 0u && (h_flags[1] & 1u) != 0u)) {
+                    if (HipFail(hipMemsetAsync(d_flags + 6u, 0, sizeof(uint64_t), stream))) {
+                        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    }
+                    MarkActiveDictFsstOverflowKernel<<<GridBlocksFor(rows), kBlockThreads, 0,
+                                                       stream>>>(
+                        src_dev, b_sbase.As<uint32_t>(), dict_meta.total_entries,
+                        b_estate.As<uint8_t>(), rows, static_cast<uint8_t>(dst_out->dtype),
+                        d_filter_bits, b_evals.ptr,
+                        reinterpret_cast<unsigned long long *>(d_flags + 6u));
+                    if (HipFail(hipGetLastError()) ||
+                        HipFail(hipMemcpyAsync(h_flags + 6u, d_flags + 6u, sizeof(uint64_t),
+                                               hipMemcpyDeviceToHost, stream)) ||
+                        HipFail(hipStreamSynchronize(stream))) {
+                        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                    }
+                    uint64_t active_entry_ovf_cnt = 0ULL;
+                    std::memcpy(&active_entry_ovf_cnt, h_flags + 6u, sizeof(uint64_t));
+                    if (active_entry_ovf_cnt > 0ULL) {
+                        const int32_t orc = ResolveTryCastFsstOverflow(
+                            src_dev, /*is_dict_mode=*/true, b_sbase.As<uint32_t>(),
+                            static_cast<uint64_t>(dict_meta.total_entries), rows,
+                            active_entry_ovf_cnt, eff_kind, decimal_width, decimal_scale,
+                            static_cast<uint8_t>(dst_out->dtype), strict_mode, is_tstz,
+                            default_tz_off_sec, nullptr, b_evals.ptr, nullptr,
+                            b_estate.As<uint8_t>(), d_flags, h_flags, flag_count, stream,
+                            device_id);
+                        if (orc != TENZZA_EXPR_OK) return orc;
+                        if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 6u, stream))) {
+                            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                        }
+                        BroadcastDictTryCastKernel<<<GridBlocksFor(rows), kBlockThreads, 0,
+                                                     stream>>>(
+                            src_dev, dict_meta.is_global_dict, b_sbase.As<uint32_t>(),
+                            dict_meta.total_entries, b_evals.ptr, b_estate.As<uint8_t>(), rows,
+                            static_cast<uint8_t>(dst_out->dtype), d_filter_bits, dst_out->d_data,
+                            dst_out->d_valid_bits, d_flags);
+                        if (HipFail(hipGetLastError()) ||
+                            HipFail(hipMemcpyAsync(h_flags, d_flags,
+                                                   sizeof(uint32_t) * flag_count,
+                                                   hipMemcpyDeviceToHost, stream)) ||
+                            HipFail(hipStreamSynchronize(stream))) {
+                            return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+                        }
+                    }
+                }
+                b_evals.MarkSynced();
+                b_estate.MarkSynced();
+                b_sbase.MarkSynced();
                 guard.dirty = false;
                 ran_dict = true;
             }
@@ -1019,20 +1448,35 @@ extern "C" int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str
             static_cast<uint8_t>(dst_out->dtype), strict_mode, is_tstz, default_tz_off_sec,
             d_filter_bits, dst_out->d_data, dst_out->d_valid_bits, d_flags);
         if (HipFail(hipGetLastError())) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
-        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
-        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * flag_count, hipMemcpyDeviceToHost,
-                                   stream)) ||
+        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * flag_count,
+                                   hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
         }
+        if ((h_flags[1] & 4u) != 0u && (h_flags[1] & 2u) == 0u &&
+            !(strict_mode != 0u && (h_flags[1] & 1u) != 0u)) {
+            uint64_t row_ovf_cnt = 0ULL;
+            std::memcpy(&row_ovf_cnt, h_flags + 6u, sizeof(uint64_t));
+            if (row_ovf_cnt > 0ULL) {
+                const int32_t orc = ResolveTryCastFsstOverflow(
+                    src_dev, /*is_dict_mode=*/false, nullptr, rows, rows, row_ovf_cnt, eff_kind,
+                    decimal_width, decimal_scale, static_cast<uint8_t>(dst_out->dtype), strict_mode,
+                    is_tstz, default_tz_off_sec, d_filter_bits, dst_out->d_data,
+                    dst_out->d_valid_bits, nullptr, d_flags, h_flags, flag_count, stream,
+                    device_id);
+                if (orc != TENZZA_EXPR_OK) return orc;
+                h_flags[1] &= ~4u;
+            }
+        }
     }
-
-    auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
 
     dst_out->row_count = rows;
     dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;
     dst_out->_reserved_m2 = static_cast<uint64_t>(h_flags[1]) |
                             (static_cast<uint64_t>(h_flags[4] & 3u) << 8u);
+    if ((h_flags[1] & 8u) != 0u) {
+        return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+    }
     if ((h_flags[1] & (2u | 4u)) != 0u || (strict_mode != 0u && (h_flags[1] & 1u) != 0u)) {
         return TENZZA_EXPR_ERR_UNSUPPORTED;
     }
