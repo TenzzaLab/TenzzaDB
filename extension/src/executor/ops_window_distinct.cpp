@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Window quantile changes are licensed under LicenseRef-MITNAR-1.0.
+// Window quantile and DISTINCT changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for whole-partition window DISTINCT aggregates (with optional
 // FILTER) and whole-partition extended window aggregates.
 // Strict -std=c++11; ZERO SC-08 violations.
@@ -84,7 +84,7 @@ DeviceColumn ExecuteWholePartitionDistinctWindowOnGpu(ExecRuntimeState &state, c
     }
 
     DeviceTable agg_out;
-    if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &agg_in)) {
+    if (!ExecuteCustomDistinctAggregateNode(state, agg_node, agg_out, &agg_in, DistinctAggSemantics::Window)) {
         if (NodeHasM4GeneralAggregates(agg_node)) agg_out = ExecuteM4GeneralAggregateNode(state, agg_node, &agg_in);
         else if (!ExecuteExtendedOrGroupingSetsAggregate(state, agg_node, agg_out, &agg_in))
             throw NotImplementedException("GPU whole-partition window aggregate execution failed");

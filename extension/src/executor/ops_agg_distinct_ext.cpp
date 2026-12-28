@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Ordered DISTINCT changes are licensed under LicenseRef-MITNAR-1.0.
+// Ordered and window DISTINCT changes are licensed under LicenseRef-MITNAR-1.0.
 // Native GPU execution for general DISTINCT aggregates (STDDEV/VAR/MEDIAN/QUANTILE/
 // MODE/BIT_XOR/FSUM/FAVG, multi-argument COUNT(DISTINCT a, b, ...)), idempotent DISTINCT
 // normalization, and order-insensitive ORDER BY normalization.
@@ -111,7 +111,8 @@ bool RunRepRowDedupInternal(ExecRuntimeState &state, const std::vector<DeviceCol
 
 DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                              const DeviceColumn &dense_gid, uint64_t total_groups,
-                                             bool is_ungrouped, const BoundAggregateExpression &ba) {
+                                             bool is_ungrouped, const BoundAggregateExpression &ba,
+                                             DistinctAggSemantics distinct_semantics) {
     bool is_multi_cnt = false, allow_null0 = false, needs_sorted_rows = false; size_t nval = 1u;
     ClassifyCustomDistinctAggLayout(ba, is_multi_cnt, allow_null0, nval, needs_sorted_rows);
     if (ba.children.size() < nval) throw InternalException("Custom DISTINCT aggregate missing required child expression");
@@ -127,8 +128,11 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
         cols.push_back(EvaluateExprOnGpu(state, input, *ba.children[i], ExprLoweringSite::AGG_INPUT));
     }
     std::vector<DeviceColumn> ord_cols; std::vector<uint32_t> ord_flags;
-    // Every sort expression retained by DuckDB participates in DISTINCT,
-    // even when the reduction consumes the distinct tuples in any order.
+    const bool include_ord_in_distinct = (distinct_semantics == DistinctAggSemantics::Normal);
+    // Normal grouped/scalar DISTINCT includes every retained sort expression in the
+    // DISTINCT tuple even when the reduction consumes distinct tuples in any order.
+    // Window DISTINCT still evaluates and sorts by argument ORDER BY keys after FILTER,
+    // then deduplicates only the aggregate argument tuple.
     if (ba.order_bys) {
         ord_cols.reserve(ba.order_bys->orders.size()); ord_flags.reserve(ba.order_bys->orders.size());
         for (size_t o = 0u; o < ba.order_bys->orders.size(); ++o) {
@@ -161,17 +165,25 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
         } else { scols = std::move(prep); sflags = ord_flags; }
         DeviceBuffer d_perm(cur_rows * sizeof(uint32_t), state.device_id); uint64_t sn = 0ULL;
         SortKeysToPerm(state, scols, sflags, cur_rows, d_perm.As<uint32_t>(), sn);
-        for (auto *col : all_ptrs) *col = GatherColumn(*col, d_perm.As<int32_t>(), sn, false, state.device_id);
+        for (size_t c = 0u; c < cols.size(); ++c) cols[c] = GatherColumn(cols[c], d_perm.As<int32_t>(), sn, false, state.device_id);
+        if (include_ord_in_distinct) {
+            for (size_t o = 0u; o < ord_cols.size(); ++o) ord_cols[o] = GatherColumn(ord_cols[o], d_perm.As<int32_t>(), sn, false, state.device_id);
+        }
         cur_rows = sn;
     }
 
-    // DuckDB binds sort expressions as additional arguments of a sorted
-    // aggregate. Equal values can yield different keys, e.g. signbit(±0).
-    // Keep the minimum sorted position of each complete DISTINCT tuple.
-    std::vector<DeviceColumn> dkeys; dkeys.reserve((is_ungrouped ? 0u : 1u) + nval + ord_cols.size());
+    // Normal sorted aggregates bind sort expressions as additional arguments
+    // (equal values can yield different keys, e.g. signbit(±0)); window DISTINCT
+    // deduplicates only the aggregate argument tuple. Keep the per-group minimum
+    // sorted position of each DISTINCT tuple.
+    std::vector<DeviceColumn> dkeys;
+    dkeys.reserve((is_ungrouped ? 0u : 1u) + nval + (include_ord_in_distinct ? ord_cols.size() : 0u));
     if (!is_ungrouped) dkeys.push_back(ShareColumn(cols[0]));
     for (size_t i = 0u; i < nval; ++i) dkeys.push_back(ShareColumn(cols[1u + i]));
-    for (auto &col : ord_cols) dkeys.push_back(std::move(col));
+    if (include_ord_in_distinct) {
+        for (auto &col : ord_cols) dkeys.push_back(std::move(col));
+    }
+    ord_cols.clear();
     DeviceBuffer d_rep; DeviceColumn dedup_ord_pos; uint64_t dedup_rows = 0ULL;
     if (!RunRepRowDedupInternal(state, dkeys, cur_rows, d_rep, dedup_rows, needs_sorted_rows ? &dedup_ord_pos : nullptr))
         throw NotImplementedException("GPU deduplication failed for custom DISTINCT aggregate");
@@ -237,7 +249,8 @@ DeviceColumn RunSingleCustomDistinctAggOnGpu(ExecRuntimeState &state, const Devi
 
 void ExecuteCustomDistinctGroupingSet(ExecRuntimeState &state, const ExecNode &node, const DeviceTable &input,
                                       const std::vector<idx_t> &active_groups, std::vector<DeviceColumn> &out_keys,
-                                      std::vector<DeviceColumn> &out_aggs, uint64_t &out_rows) {
+                                      std::vector<DeviceColumn> &out_aggs, uint64_t &out_rows,
+                                      DistinctAggSemantics distinct_semantics) {
     out_keys.clear(); out_aggs.clear(); out_rows = 0ULL;
     const size_t K = active_groups.size(), A = node.expressions.size();
     const bool is_ungrouped = (K == 0u);
@@ -303,7 +316,8 @@ void ExecuteCustomDistinctGroupingSet(ExecRuntimeState &state, const ExecNode &n
     }
     for (size_t i = 0u; i < custom.size(); ++i)
         out_aggs[custom[i]] = RunSingleCustomDistinctAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped,
-                                                              node.expressions[custom[i]]->Cast<BoundAggregateExpression>());
+                                                              node.expressions[custom[i]]->Cast<BoundAggregateExpression>(),
+                                                              distinct_semantics);
     for (size_t i = 0u; i < hll_ext.size(); ++i)
         out_aggs[hll_ext[i]] = RunSingleHllExtAggOnGpu(state, input, dense_gid, total_groups, is_ungrouped,
                                                        node.expressions[hll_ext[i]]->Cast<BoundAggregateExpression>());
@@ -403,7 +417,8 @@ DeviceColumn AlignColumnByDenseGroupIdOnGpu(ExecRuntimeState &state, const Devic
 }
 
 bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode &node,
-                                        DeviceTable &out_table, DeviceTable *precomputed_input_or_null) {
+                                        DeviceTable &out_table, DeviceTable *precomputed_input_or_null,
+                                        DistinctAggSemantics distinct_semantics) {
     if (!NeedsCustomDistinctAggExec(node)) return false;
     CheckQueryCancelled(state.exec_ctx.client);
     if (ExecuteFastNativeHllExtNode(state, node, out_table, precomputed_input_or_null)) return true;
@@ -423,7 +438,7 @@ bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode 
     if (!node.has_grouping_sets && G > 0u) {
         auto run_part = [&](DeviceTable &part_in) -> DeviceTable {
             DeviceTable pout;
-            if (!ExecuteCustomDistinctAggregateNode(state, node, pout, &part_in))
+            if (!ExecuteCustomDistinctAggregateNode(state, node, pout, &part_in, distinct_semantics))
                 throw NotImplementedException("Partitioned custom DISTINCT aggregate slice failed");
             return pout;
         };
@@ -433,7 +448,7 @@ bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode 
     if (!node.has_grouping_sets) {
         std::vector<idx_t> all_g(G); for (idx_t g = 0; g < G; ++g) all_g[g] = g;
         std::vector<DeviceColumn> ok, oa; uint64_t out_rows = 0ULL;
-        ExecuteCustomDistinctGroupingSet(state, node, input, all_g, ok, oa, out_rows);
+        ExecuteCustomDistinctGroupingSet(state, node, input, all_g, ok, oa, out_rows, distinct_semantics);
         if (out_rows == 0ULL) { out_table = MakeEmptySchemaTable(node.output_types, node.output_bindings, state.device_id); return true; }
         out_table = DeviceTable(); out_table.row_count = out_rows; out_table.device_id = state.device_id;
         out_table.bindings = node.output_bindings; out_table.columns.reserve(G + A);
@@ -450,7 +465,7 @@ bool ExecuteCustomDistinctAggregateNode(ExecRuntimeState &state, const ExecNode 
         std::vector<idx_t> act; std::unordered_map<idx_t, size_t> pos;
         for (auto it = gset.begin(); it != gset.end(); ++it) { pos[*it] = act.size(); act.push_back(*it); }
         std::vector<DeviceColumn> sk, sa; uint64_t sr = 0ULL;
-        ExecuteCustomDistinctGroupingSet(state, node, input, act, sk, sa, sr);
+        ExecuteCustomDistinctGroupingSet(state, node, input, act, sk, sa, sr, distinct_semantics);
         if (sr == 0ULL) continue;
         DeviceTable gt; gt.row_count = sr; gt.device_id = state.device_id; gt.bindings = node.output_bindings; gt.columns.reserve(G + A + F);
         for (idx_t g = 0; g < G; ++g) {
