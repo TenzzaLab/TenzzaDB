@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Resident scan changes are licensed under LicenseRef-MITNAR-1.0.
 // 3-Facet Push-Based GPU Scan Source (`GpuScanSource`) & Single Exhaustive
 // `switch (ScanDispatchKind)` Linear Scan/Filter/Projection Execution:
 //   - Consolidates all 6 scan bridges (RESIDENT_STORE, DIRECT_LAKEHOUSE, DUCKDB_MVCC_STREAM,
@@ -904,6 +905,19 @@ bool ResolveUnifiedMorselPlan(ExecRuntimeState &state, const ExecNode &sn, Morse
             is_res = true;
             exact_rows = src.total_rows;
             if (!tight_hr && !HasExplicitTightVramBudget(papi, static_cast<DeviceId>(state.device_id))) { mrows = src.total_rows; return false; }
+            // Splitting an unfiltered hot scan into flat morsels only to
+            // concatenate them again duplicates the input under pressure.
+            // The ordinary resident path can pass through the store refs.
+            if (!tight_hr && sn.expressions.empty() && (!sn.table_filters || sn.table_filters->filters.empty())) {
+                std::vector<StoreColSpec> columns;
+                if (ResolveScanOutputSpecs(src, sn, columns) && !columns.empty() &&
+                    std::all_of(columns.begin(), columns.end(), [&](const StoreColSpec &col) {
+                        return !col.is_row_id && IsStoreColResident(src, col, nullptr);
+                    })) {
+                    mrows = src.total_rows;
+                    return false;
+                }
+            }
         }
     }
 #endif

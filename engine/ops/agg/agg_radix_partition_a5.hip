@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Partition workspace changes are licensed under LicenseRef-MITNAR-1.0.
 // Variant A5 bounded-VRAM streaming tile radix-partitioned group-by kernels and host orchestrator.
 
 #include "ops/agg/grouped_agg_internal.hpp"
@@ -478,7 +479,8 @@ int32_t ReduceOnePartitionDevice(
     std::vector<uint32_t> *h_all_rep_rows_or_null, uint32_t *d_agg_any_null_or_null,
     std::vector<std::vector<uint8_t>> *h_agg_valid_or_null,
     const std::vector<uint32_t *> &d_varchar_best_ptrs,
-    std::vector<std::vector<uint32_t>> *h_varchar_best_or_null, ScratchBudgetTracker &tracker) {
+    std::vector<std::vector<uint32_t>> *h_varchar_best_or_null, ScratchBudgetTracker &tracker,
+    uint64_t live_ceiling) {
     if (np == 0ULL) return TENZZA_AGG_OK;
 
     bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs);
@@ -511,6 +513,13 @@ int32_t ReduceOnePartitionDevice(
     DeviceBuf d_slot_cnt;
     DeviceBuf d_slot_soa_buf;
     AggSoaSet slot_soa{};
+    // Slot-resident aggregate state is optional. Leave room for the
+    // compact result state which can coexist with it before scatter.
+    const auto fits_slot_state = [&](uint64_t bytes) {
+        const uint64_t remaining = live_ceiling > tracker.current_bytes
+            ? live_ceiling - tracker.current_bytes : 0ULL;
+        return bytes <= remaining / 2ULL;
+    };
     uint32_t part_groups = 0u;
     for (;;) {
         if (use_inline64) {
@@ -584,7 +593,7 @@ int32_t ReduceOnePartitionDevice(
                     ma_ok = false;
                 }
             }
-            if (ma_ok && d_slot_soa_buf.Alloc(slot_soa_bytes, &tracker)) {
+            if (ma_ok && fits_slot_state(slot_soa_bytes) && d_slot_soa_buf.Alloc(slot_soa_bytes, &tracker)) {
                 BumpAlloc sba(d_slot_soa_buf.As<uint8_t>(), d_slot_soa_buf.bytes);
                 if (!AllocAndInitAggSoa(part_aggs, slot_soa_slots, sba, stream, slot_soa,
                                         /*alloc_welford=*/false, /*skip_distinct=*/true)) {
@@ -605,7 +614,8 @@ int32_t ReduceOnePartitionDevice(
         }
         if (use_fused_cstar) {
             const size_t cnt_slots = static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
-            if (!d_slot_cnt.Alloc(cnt_slots * sizeof(uint64_t), &tracker)) {
+            if (!fits_slot_state(cnt_slots * sizeof(uint64_t)) ||
+                !d_slot_cnt.Alloc(cnt_slots * sizeof(uint64_t), &tracker)) {
                 use_fused_cstar = false;
                 if (!d_row_slots.ptr &&
                     !d_row_slots.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
@@ -1020,7 +1030,8 @@ int32_t ReduceOnePartitionHostFallback(
     const std::vector<uint32_t> &part_rows, uint64_t &total_out_groups,
     TenzzaAggResultDesc *result, std::vector<uint32_t> &h_all_rep_rows,
     std::vector<std::vector<uint8_t>> &h_agg_valid,
-    std::vector<std::vector<uint32_t>> &h_varchar_best, ScratchBudgetTracker &tracker) {
+    std::vector<std::vector<uint32_t>> &h_varchar_best, ScratchBudgetTracker &tracker,
+    uint64_t live_ceiling) {
     const uint64_t np = part_rows.size();
     if (np == 0ULL) return TENZZA_AGG_OK;
     DeviceBuf d_part_rows;
@@ -1035,7 +1046,7 @@ int32_t ReduceOnePartitionHostFallback(
     std::vector<uint32_t *> no_gpu_vbest(ctx.aggs.num_aggs, nullptr);
     const int32_t rc = ReduceOnePartitionDevice(
         stream, h_meta, ctx, d_part_rows.As<uint32_t>(), np, total_out_groups, result, nullptr,
-        &h_all_rep_rows, nullptr, &h_agg_valid, no_gpu_vbest, &h_varchar_best, tracker);
+        &h_all_rep_rows, nullptr, &h_agg_valid, no_gpu_vbest, &h_varchar_best, tracker, live_ceiling);
     if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     return rc;
 }
@@ -1147,17 +1158,23 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
 
     const uint64_t n = ctx.active_row_count;
     const uint32_t *d_act_rows = ctx.d_active_rows;
+    // Snapshot free memory once, then subtract actual live partition
+    // allocations through the tracker instead of polling for every bucket.
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+    uint64_t eff_free = 0ULL;
+    const uint64_t arb_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
+    const bool measured = eff_free || !arb_cap;
+    uint64_t live_ceiling = std::numeric_limits<uint64_t>::max();
+    if (measured && eff_free <= live_ceiling - tracker.current_bytes)
+        live_ceiling = tracker.current_bytes + eff_free;
+    if (tracker.budget_bytes) live_ceiling = std::min(live_ceiling, tracker.budget_bytes);
+
     uint64_t eff_budget = plan->vram_budget_bytes;
     if (eff_budget == 0ULL) {
-        const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
         const uint64_t total_b = prof.total_vram_bytes;
         eff_budget = (total_b > 0ULL) ? std::max<uint64_t>(256ULL << 20, total_b / 8ULL)
                                       : (256ULL << 20);
-        uint64_t eff_free = 0ULL;
-        const uint64_t arb_cap = ComputeAggEffectiveFreeVram(device_id, prof, eff_free);
-        // A zero soft allowance can mean the reserve consumes all free bytes.
-        // Keep partition buffers inside measured capacity even in that case.
-        if (eff_free || !arb_cap) {
+        if (measured) {
             const uint64_t target = arb_cap ? std::max<uint64_t>(128ULL << 20, arb_cap / 2ULL) : eff_free;
             eff_budget = std::min({eff_budget, eff_free, target});
         }
@@ -1342,7 +1359,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                         (result->out_key_cols != nullptr && d_rep_gpu == nullptr) ? &h_all_rep_rows
                                                                                   : nullptr,
                         d_agg_any_null.As<uint32_t>(), nullptr, d_vbest_ptrs, &h_varchar_best,
-                        tracker);
+                        tracker, live_ceiling);
                     if (rrc != TENZZA_AGG_OK) return rrc;
                     ++partitions_processed;
                 }
@@ -1351,7 +1368,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                     stream, h_meta, ctx, d_prows, np, total_out_groups, result, d_rep_gpu,
                     (result->out_key_cols != nullptr && d_rep_gpu == nullptr) ? &h_all_rep_rows
                                                                               : nullptr,
-                    d_agg_any_null.As<uint32_t>(), nullptr, d_vbest_ptrs, &h_varchar_best, tracker);
+                    d_agg_any_null.As<uint32_t>(), nullptr, d_vbest_ptrs, &h_varchar_best, tracker, live_ceiling);
                 if (rrc != TENZZA_AGG_OK) return rrc;
                 ++partitions_processed;
             }
@@ -1524,14 +1541,14 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                 if (sb.empty()) continue;
                 const int32_t rrc = ReduceOnePartitionHostFallback(
                     stream, h_meta, ctx, sb, total_out_groups, result, h_all_rep_rows, h_agg_valid,
-                    h_varchar_best, tracker);
+                    h_varchar_best, tracker, live_ceiling);
                 if (rrc != TENZZA_AGG_OK) return rrc;
                 ++partitions_processed;
             }
         } else {
             const int32_t rrc = ReduceOnePartitionHostFallback(
                 stream, h_meta, ctx, h_buckets[p], total_out_groups, result, h_all_rep_rows,
-                h_agg_valid, h_varchar_best, tracker);
+                h_agg_valid, h_varchar_best, tracker, live_ceiling);
             if (rrc != TENZZA_AGG_OK) return rrc;
             h_buckets[p].clear();
             h_buckets[p].shrink_to_fit();
