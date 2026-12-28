@@ -189,13 +189,26 @@ NATIVE_STRPTIME_QUERIES: tuple[tuple[str, str], ...] = (
         "multi_fmt_try_is_null",
         "SELECT id, TRY(strptime(s, ['%Y/%m/%d', '%Y-%m-%d']) IS NULL) FROM strp_t ORDER BY id",
     ),
+    # Keep each distinct multi-format strptime/try_strptime pair in its own SELECT:
+    # DuckDB 1.3.0 has upstream CSE/OPERATOR_TRY quirks (StrpTimeBindData & multi-TRY
+    # replay over a nullable input column) that corrupt later columns on CPU itself.
     (
-        "multi_fmt_calendar_range_early_exit_vs_try_strptime",
+        "multi_fmt_calendar_range_early_exit_ymd_ymj",
         "SELECT id, "
         "try_strptime(s_edge, ['%Y-%m-%d', '%Y-%m-%j']), "
-        "TRY(strptime(s_edge, ['%Y-%m-%d', '%Y-%m-%j'])), "
+        "TRY(strptime(s_edge, ['%Y-%m-%d', '%Y-%m-%j'])) "
+        "FROM strp_t ORDER BY id",
+    ),
+    (
+        "multi_fmt_calendar_range_early_exit_ymd_literals",
+        "SELECT id, "
         "try_strptime(s_edge, ['%Y-%m-%d', '2023-02-30', '2023-04-31', '2023-13-01', '2023-04-32']), "
-        "TRY(strptime(s_edge, ['%Y-%m-%d', '2023-02-30', '2023-04-31', '2023-13-01', '2023-04-32'])), "
+        "TRY(strptime(s_edge, ['%Y-%m-%d', '2023-02-30', '2023-04-31', '2023-13-01', '2023-04-32'])) "
+        "FROM strp_t ORDER BY id",
+    ),
+    (
+        "multi_fmt_calendar_range_early_exit_mdy_mjy",
+        "SELECT id, "
         "try_strptime(s_edge, ['%m/%d/%Y', '%m/%j/%Y']), "
         "TRY(strptime(s_edge, ['%m/%d/%Y', '%m/%j/%Y'])) "
         "FROM strp_t ORDER BY id",
@@ -216,11 +229,17 @@ NATIVE_STRPTIME_NS_QUERIES: tuple[tuple[str, str], ...] = (
         "strptime(s_ns, ['%Y/%m/%d %H:%M:%S.%n', '%Y-%m-%d %H:%M:%S.%n', '%Y-%m-%d']) AS a "
         "FROM strp_t WHERE id <= 8 ORDER BY id",
     ),
+    # Split across separate SELECTs for the same DuckDB 1.3.0 multi-TRY/StrpTimeBindData quirk above.
     (
-        "multi_fmt_ts_ns_range_early_exit_vs_try_strptime",
+        "multi_fmt_ts_ns_range_early_exit_2500",
         "SELECT id, "
         "try_strptime(s_edge, ['%Y-%m-%d', '%Y/%m/%d %H:%M:%S.%n', '2500-01-01']) AS a, "
-        "TRY(strptime(s_edge, ['%Y-%m-%d', '%Y/%m/%d %H:%M:%S.%n', '2500-01-01'])) AS b, "
+        "TRY(strptime(s_edge, ['%Y-%m-%d', '%Y/%m/%d %H:%M:%S.%n', '2500-01-01'])) AS b "
+        "FROM strp_t ORDER BY id",
+    ),
+    (
+        "multi_fmt_ts_ns_range_early_exit_2262",
+        "SELECT id, "
         "try_strptime(s_edge, ['%Y-%m-%d %H:%M:%S.%n', '2262-04-11 23:47:16.854775807']) AS c, "
         "TRY(strptime(s_edge, ['%Y-%m-%d %H:%M:%S.%n', '2262-04-11 23:47:16.854775807'])) AS d "
         "FROM strp_t ORDER BY id",
@@ -241,14 +260,16 @@ _DEEP16_PATH = "$." + ".".join(f"k{i}" for i in range(1, 17))
 _DEEP17_PATH = "$." + ".".join(f"k{i}" for i in range(1, 18))
 
 NATIVE_JSON_QUERIES: tuple[tuple[str, str], ...] = (
+    # DuckDB constant-folds CAST(NULL AS VARCHAR) path to NULL before GPU execution.
+    ("null_path", "SELECT id, json_extract(doc, CAST(NULL AS VARCHAR)) FROM json_t ORDER BY id"),
     (
         "json_extract_variants",
         "SELECT id, "
-        "CAST(json_extract(doc, '$.a.b[2].c') AS VARCHAR), "
+        "json_extract(doc, '$.a.b[2].c'), "
         "json_extract_string(doc, '$.a.b[2].c'), "
-        "CAST(doc -> '$.a.b[2].c' AS VARCHAR), "
+        "doc -> '$.a.b[2].c', "
         "doc ->> '$.a.b[2].c', "
-        "CAST(json_extract_path(doc, 'a') AS VARCHAR), "
+        "json_extract_path(doc, 'a'), "
         "json_extract_path_text(doc, 'a') "
         "FROM json_t ORDER BY id",
     ),
@@ -271,33 +292,32 @@ NATIVE_JSON_QUERIES: tuple[tuple[str, str], ...] = (
         f"json_extract_string(doc, 'a.b'), "
         f"json_extract_string(doc, '$.\u96ea'), "
         f"json_extract_string(doc, '{_DEEP16_PATH}'), "
-        f"CAST(json_extract(doc, '$') AS VARCHAR) "
+        f"json_extract(doc, '$') "
         f"FROM json_t ORDER BY id",
     ),
 )
 
 UNSUPPORTED_JSON_QUERIES: tuple[tuple[str, str], ...] = (
-    ("ptr_root_empty", "SELECT id, CAST(json_extract(doc, '') AS VARCHAR) FROM json_t ORDER BY id"),
-    ("ptr_empty_key", "SELECT id, CAST(json_extract(doc, '/') AS VARCHAR) FROM json_t ORDER BY id"),
-    ("ptr_nested", "SELECT id, CAST(json_extract(doc, '/a/b/2/c') AS VARCHAR) FROM json_t ORDER BY id"),
-    ("ptr_index_zero", "SELECT id, CAST(json_extract(doc, '/0') AS VARCHAR) FROM json_t ORDER BY id"),
+    ("ptr_root_empty", "SELECT id, json_extract(doc, '') FROM json_t ORDER BY id"),
+    ("ptr_empty_key", "SELECT id, json_extract(doc, '/') FROM json_t ORDER BY id"),
+    ("ptr_nested", "SELECT id, json_extract(doc, '/a/b/2/c') FROM json_t ORDER BY id"),
+    ("ptr_index_zero", "SELECT id, json_extract(doc, '/0') FROM json_t ORDER BY id"),
     ("ptr_escape_slash", "SELECT id, json_extract_string(doc, '/a~1b') FROM json_t ORDER BY id"),
     ("ptr_escape_tilde", "SELECT id, json_extract_string(doc, '/m~0n') FROM json_t ORDER BY id"),
     ("ptr_json_type", "SELECT id, json_type(doc, '/0') FROM json_t ORDER BY id"),
     ("ptr_json_array_len", "SELECT id, json_array_length(doc, '/a/b') FROM json_t ORDER BY id"),
     ("ptr_json_exists", "SELECT id, json_exists(doc, '/0') FROM json_t ORDER BY id"),
-    ("dyn_path_extract", "SELECT id, CAST(json_extract(doc, p) AS VARCHAR) FROM json_t ORDER BY id"),
+    ("dyn_path_extract", "SELECT id, json_extract(doc, p) FROM json_t ORDER BY id"),
     ("dyn_path_extract_str", "SELECT id, json_extract_string(doc, p) FROM json_t ORDER BY id"),
-    ("int_idx_extract", "SELECT id, CAST(doc -> 0 AS VARCHAR) FROM json_t ORDER BY id"),
+    ("int_idx_extract", "SELECT id, doc -> 0 FROM json_t ORDER BY id"),
     ("int_idx_extract_str", "SELECT id, doc ->> 0 FROM json_t ORDER BY id"),
-    ("neg_int_idx", "SELECT id, CAST(doc -> -1 AS VARCHAR) FROM json_t ORDER BY id"),
+    ("neg_int_idx", "SELECT id, doc -> -1 FROM json_t ORDER BY id"),
     ("list_path_extract", "SELECT id, json_extract(doc, ['$.a', '$.0']) FROM json_t ORDER BY id"),
-    ("wildcard_path", "SELECT id, CAST(json_extract(doc, '$.a.*') AS VARCHAR) FROM json_t ORDER BY id"),
-    ("neg_bracket_idx", "SELECT id, CAST(json_extract(doc, '$.a.b[-1]') AS VARCHAR) FROM json_t ORDER BY id"),
-    ("end_rel_bracket_idx", "SELECT id, CAST(json_extract(doc, '$.a.b[#-1]') AS VARCHAR) FROM json_t ORDER BY id"),
-    ("recursive_descent", "SELECT id, CAST(json_extract(doc, '$..b') AS VARCHAR) FROM json_t ORDER BY id"),
+    ("wildcard_path", "SELECT id, json_extract(doc, '$.a.*') FROM json_t ORDER BY id"),
+    ("neg_bracket_idx", "SELECT id, json_extract(doc, '$.a.b[-1]') FROM json_t ORDER BY id"),
+    ("end_rel_bracket_idx", "SELECT id, json_extract(doc, '$.a.b[#-1]') FROM json_t ORDER BY id"),
+    ("recursive_descent", "SELECT id, json_extract(doc, '$..b') FROM json_t ORDER BY id"),
     ("depth_17_path", f"SELECT id, json_extract_string(doc, '{_DEEP17_PATH}') FROM json_t ORDER BY id"),
-    ("null_path", "SELECT id, CAST(json_extract(doc, CAST(NULL AS VARCHAR)) AS VARCHAR) FROM json_t ORDER BY id"),
     ("unrooted_dquoted", "SELECT id, json_extract_string(doc, '\"a\"') FROM json_t ORDER BY id"),
     ("unrooted_squoted", "SELECT id, json_extract_string(doc, '''a''') FROM json_t ORDER BY id"),
     ("rooted_squoted", "SELECT id, json_extract_string(doc, '$.''a''') FROM json_t ORDER BY id"),

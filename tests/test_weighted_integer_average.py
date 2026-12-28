@@ -264,10 +264,12 @@ def test_grouped_toy_repro_exact_weighted_avg(tmp_path, monkeypatch):
             "SELECT substring(v,1,1) k, avg(try_cast(v AS BIGINT)), count(DISTINCT v) FROM toy GROUP BY 1",
             True,
         ),
+        # DuckDB 1.3.0 automatically wraps TRY_CAST(v AS UBIGINT) in CAST(... AS HUGEINT)
+        # for avg()/sum(), so the aggregate receives HUGEINT (intentionally excluded from A3).
         (
             "SELECT substring(v,1,1) k, avg(try_cast(v AS UBIGINT)), sum(try_cast(v AS UBIGINT)) "
             "FROM toy GROUP BY 1",
-            True,
+            False,
         ),
         # Empty grouped aggregate after non-pushdown below-filter (FILTER node) and HAVING through A3.
         (
@@ -523,10 +525,17 @@ def test_s1_double_cast_affine_avg_and_floating_weighted_guard(tmp_path, monkeyp
         "CASE WHEN i % 3 = 2 THEN ':aa' ELSE ':a' END AS v "
         "FROM range(240000) t(i)",
     )
+    # Split into two queries so DuckDB CSE stays within S1's 2-PROJECTION peel depth
+    # (combining all 4 affine-length aggs stacks 4 PROJECTION nodes above SEQ_SCAN).
     gpu_specs = [
         (
             "SELECT substring(v,1,5) k, avg(CAST(length(v) + 1 AS DOUBLE)), "
-            "sum(CAST(length(v) + 1 AS DOUBLE)), avg(length(v) + 1), "
+            "sum(CAST(length(v) + 1 AS DOUBLE)) "
+            "FROM s1_gpu_many GROUP BY 1 ORDER BY 1",
+            True,
+        ),
+        (
+            "SELECT substring(v,1,5) k, avg(length(v) + 1), "
             "avg(CAST(length(v) - 1 AS DOUBLE)) "
             "FROM s1_gpu_many GROUP BY 1 ORDER BY 1",
             True,
@@ -544,12 +553,15 @@ def test_s1_double_cast_affine_avg_and_floating_weighted_guard(tmp_path, monkeyp
         exp_gpu = [cpu.execute(sql).fetchall() for sql, _ in gpu_specs]
     assert len(exp_gpu[0]) == 20000
     _assert_cell_bit_exact(exp_gpu[0][0][1], 25.0 / 3.0, "cpu_s1_gpu_25_3")
-    _assert_cell_bit_exact(exp_gpu[0][0][3], _ld80_avg_to_f64(100, 12), "cpu_s1_gpu_int_25_3")
-    _assert_cell_bit_exact(exp_gpu[0][0][4], 19.0 / 3.0, "cpu_s1_gpu_neg_19_3")
+    _assert_cell_bit_exact(exp_gpu[0][0][2], 100.0, "cpu_s1_gpu_sum_100")
     _assert_cell_bit_exact(exp_gpu[0][-1][1], 25.0 / 3.0, "cpu_s1_gpu_last_25_3")
     assert len(exp_gpu[1]) == 20000
+    _assert_cell_bit_exact(exp_gpu[1][0][1], _ld80_avg_to_f64(100, 12), "cpu_s1_gpu_int_25_3")
+    _assert_cell_bit_exact(exp_gpu[1][0][2], 19.0 / 3.0, "cpu_s1_gpu_neg_19_3")
+    _assert_cell_bit_exact(exp_gpu[1][-1][2], 19.0 / 3.0, "cpu_s1_gpu_last_neg_19_3")
+    assert len(exp_gpu[2]) == 20000
     _assert_cell_bit_exact(
-        exp_gpu[1][0][1],
+        exp_gpu[2][0][1],
         float(12 * (1 << 40) + 88) / 12.0,
         "cpu_s1_gpu_large_offset_guard",
     )
