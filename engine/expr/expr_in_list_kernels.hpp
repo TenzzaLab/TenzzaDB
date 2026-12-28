@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
+// Decimal exponent and compressed date parsing changes are licensed under MITNAR-1.0.
 // GPU device helpers and kernels for extended expression operators:
 //   - Large-list `col [NOT] IN (list_col)` (fixed-width, INT128, FLAT/compressed VARCHAR)
 //   - `TRY_CAST(VARCHAR AS target)` (FLAT, VARCHAR_NATIVE_REF, VARCHAR_DICT_REF)
@@ -727,12 +728,9 @@ __device__ inline bool ParseDecimal128DuckDB(const uint8_t *s, uint32_t len, uin
             for (int32_t i = 0; i < -e; ++i) { const __int128 m = res % 10; rup = neg ? (m <= -5) : (m >= 5); res /= 10; if (res == 0) break; }
             if (rup) res += neg ? -1 : 1;
         } else {
-            for (int32_t i = 0; i < e && res != 0; ++i) {
-                if (dig_cnt == static_cast<uint8_t>(width - scale) ||
-                    (neg ? (res <= (-limit) / 10) : (res >= limit / 10))) return false;
-                ++dig_cnt;
-                res *= 10;
-            }
+            constexpr __int128 minimum = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127u);
+            return tenzza::common::text::printf_cast::AppendDecimalExponent(
+                res, e, width - scale - dig_cnt, minimum, ~minimum);
         }
         return true;
     };
@@ -952,15 +950,18 @@ __device__ inline bool ParseTimeTzDuckDB(const uint8_t *text, uint32_t len, int3
     return true;
 }
 
-// Streaming FSST decode into a bounded 256-byte stack buffer (trimming leading spaces unless
-// `preserve_ws` is set for BOOL). Sets `may_be_valid_ovf = true` iff non-whitespace payload
+// Streaming FSST decode into a bounded stack buffer. Numeric DATE reads
+// only its date prefix. Special date names still require an exact match.
+// Sets `may_be_valid_ovf = true` iff non-whitespace payload
 // exceeds `cap` AND its first byte could begin a valid >256-byte numeric/NaN(...) literal.
 __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen,
                                             const uint64_t *sym, const uint8_t *slen,
-                                            bool preserve_ws, uint8_t *buf, uint32_t cap,
+                                            int32_t target_kind, uint8_t *buf, uint32_t cap,
                                             uint32_t &out_len, bool &may_be_valid_ovf) {
     out_len = 0u;
     may_be_valid_ovf = false;
+    const bool preserve_ws = target_kind == TENZZA_TRYCAST_BOOL || target_kind == kIntervalCastKind;
+    bool date_complete = false;
     bool skipping_lead = !preserve_ws;
     bool hit_cap = false;
     const uint32_t payload_cap = (!preserve_ws && cap > 1u) ? (cap - 1u) : cap;
@@ -969,6 +970,21 @@ __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen
         if (skipping_lead) {
             if (IsAsciiSpace(b)) return true;
             skipping_lead = false;
+        }
+        if (target_kind == TENZZA_TRYCAST_DATE) {
+            // Collapse redundant leading year zeros. The longest numeric
+            // prefix is sign + 9 year digits + two separators + MM + DD
+            // + optional " (BC)" + one byte to reject a trailing digit.
+            constexpr uint32_t date_bytes = 1u + 9u + 2u + 2u + 2u + 5u + 1u;
+            const uint32_t year = (out_len && buf[0] == '-') ? 1u : 0u;
+            if (out_len == year + 1u && buf[year] == '0' && IsAsciiDigit(b)) {
+                buf[year] = b;
+                return true;
+            }
+            if (out_len == date_bytes && IsAsciiDigit(buf[year])) {
+                date_complete = true;
+                return false;
+            }
         }
         if (!hit_cap) {
             if (out_len < payload_cap) {
@@ -1011,14 +1027,14 @@ __device__ inline bool DecodeFsstForTryCast(const uint8_t *cbytes, uint32_t clen
         const uint8_t c = cbytes[i];
         if (c == 255u) {
             if (i + 1u < clen) {
-                if (!emit_byte(cbytes[i + 1u])) return false;
+                if (!emit_byte(cbytes[i + 1u])) return date_complete;
             }
             i += 2u;
         } else {
             uint64_t w = sym[c];
             const uint32_t L = static_cast<uint32_t>(slen[c]);
             for (uint32_t k = 0u; k < L; ++k) {
-                if (!emit_byte(static_cast<uint8_t>(w & 0xFFu))) return false;
+                if (!emit_byte(static_cast<uint8_t>(w & 0xFFu))) return date_complete;
                 w >>= 8u;
             }
             i += 1u;
@@ -1075,10 +1091,8 @@ __device__ inline bool EvalTryCastRowSpanDev(const VarcharNativeRowSpan &sp,
     uint32_t plen = sp.len;
     bool dec_ok = (plen > 0u);
     if (dec_ok && sp.is_fsst != 0u) {
-        dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen,
-                                      target_kind == TENZZA_TRYCAST_BOOL || target_kind == kIntervalCastKind,
-                                      dec_buf, sizeof(dec_buf),
-                                      plen, row_fsst_ovf);
+        dec_ok = DecodeFsstForTryCast(sp.ptr, sp.len, sym, slen, target_kind, dec_buf,
+                                      sizeof(dec_buf), plen, row_fsst_ovf);
         if (!dec_ok && target_kind == kIntervalCastKind) row_fsst_ovf = true;
         p = dec_buf;
     }

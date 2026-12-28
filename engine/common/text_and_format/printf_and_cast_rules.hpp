@@ -880,10 +880,13 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseExpI16DuckDB(const uint8_t *s, uint32_t l
             if (neg) { if (res < (INT16_MIN + d) / 10) return false; res = static_cast<int16_t>(res * 10 - d); }
             else { if (res > (INT16_MAX - d) / 10) return false; res = static_cast<int16_t>(res * 10 + d); }
             if (p < len && s[p] == static_cast<uint8_t>('_')) { ++p; if (p >= len || !IsAsciiDigit(s[p])) return false; }
-        } else if (IsAsciiSpace(s[p])) {
-            while (++p < len) { if (!IsAsciiSpace(s[p])) return false; }
-            break;
-        } else { return false; }
+        } else {
+            // DuckDB parses the exponent as a standalone integer. Its
+            // optional period may only follow digits and end the number.
+            if (s[p] == '.' && p > start) ++p;
+            while (p < len && IsAsciiSpace(s[p])) ++p;
+            if (p != len) return false;
+        }
     }
     exp_out = res;
     return p > start;
@@ -981,11 +984,14 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseIntDecCore(const uint8_t *s, uint32_t len
         if (de < 0) {
             const uint32_t ne = static_cast<uint32_t>(-static_cast<int32_t>(de));
             constexpr uint32_t kDigs = IsSignedStore ? 19u : 20u;
-            if (ne < kDigs) {
-                const uint64_t pw = tenzza::common::semantics::Pow10U64(ne);
-                rem = static_cast<StoreT>(static_cast<uint64_t>(dec) % pw);
-                dec = static_cast<StoreT>(static_cast<uint64_t>(dec) / pw);
-            } else if (ne == kDigs) { rem = dec; dec = 0; } else { dec = 0; }
+            if (ne <= kDigs) {
+                // DuckDB 1.3 forms the divisor in the accumulator's width
+                // even at its final decimal digit. Build the bits unsigned
+                // so the signed 10^19 case has defined wraparound.
+                const StoreT pw = static_cast<StoreT>(tenzza::common::semantics::Pow10U64(ne));
+                rem = dec % pw;
+                dec /= pw;
+            } else { dec = 0; }
         } else {
             while (de-- > 0) {
                 if (dec > static_cast<StoreT>(kMaxStore / static_cast<StoreT>(10))) return false;
@@ -994,8 +1000,9 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseIntDecCore(const uint8_t *s, uint32_t len
         }
         dec_digs = static_cast<uint16_t>(dec_digs - static_cast<uint16_t>(exp_val));
         if constexpr (IsSignedStore) {
-            if (neg) { if (res < INT64_MIN + dec) return false; res = static_cast<StoreT>(res - dec); }
-            else { if (res > INT64_MAX - dec) return false; res = static_cast<StoreT>(res + dec); }
+            const bool ok = neg ? tenzza::common::semantics::CheckedSubI64(res, dec, res)
+                                : tenzza::common::semantics::CheckedAddI64(res, dec, res);
+            if (!ok) return false;
         } else { if (res > UINT64_MAX - dec) return false; res = static_cast<StoreT>(res + dec); }
         dec = rem; return on_fin();
     };
@@ -1041,6 +1048,21 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseIntDuckDB(const uint8_t *s, uint32_t len,
         : ParseIntDecCore<int64_t, true>(s, len, p, neg, is_signed, smin, smax, umax, out);
 }
 
+// DuckDB 1.3 finalizes the retained fraction against the decimal width
+// before appending exponent zeros. Each appended zero consumes one integral
+// digit and must fit the physical storage type (DecimalCastOperation::HandleDigit).
+template <class Integer>
+TENZZA_HD TENZZA_FORCEINLINE bool AppendDecimalExponent(Integer &result, int32_t exponent,
+                                                       int32_t digits_left, Integer minimum, Integer maximum) {
+    if (result == 0) return true;
+    if (exponent > digits_left) return false;
+    for (int32_t i = 0; i < exponent; ++i) {
+        if (result < minimum / 10 || result > maximum / 10) return false;
+        result *= 10;
+    }
+    return true;
+}
+
 TENZZA_HD TENZZA_FORCEINLINE bool ParseDecimal64DuckDB(const uint8_t *s, uint32_t len, int32_t width,
                                                        int32_t scale, uint8_t dst_dt, uint64_t &out) {
     uint32_t p = 0u;
@@ -1052,7 +1074,11 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseDecimal64DuckDB(const uint8_t *s, uint32_
     const uint32_t start = (neg || s[p] == static_cast<uint8_t>('+')) ? (p + 1u) : p;
     int64_t res = 0LL;
     const uint8_t w8 = static_cast<uint8_t>(width), sc8 = static_cast<uint8_t>(scale);
-    const uint8_t max_sw = (dst_dt == TENZZA_DTYPE_I16) ? 4u : ((dst_dt == TENZZA_DTYPE_I32) ? 9u : 18u);
+    // The bridge may widen every decimal through width 18 to I64. DuckDB
+    // chooses its accumulator precision and integer limits from the declared
+    // decimal width, regardless of the output column's transport width.
+    const uint8_t max_sw = width <= 4 ? 4u : (width <= 9 ? 9u : 18u);
+    const uint8_t store_dt = width <= 4 ? TENZZA_DTYPE_I16 : (width <= 9 ? TENZZA_DTYPE_I32 : TENZZA_DTYPE_I64);
     const int64_t limit = static_cast<int64_t>(tenzza::common::semantics::Pow10U64(w8));
     uint8_t dig_cnt = 0u, dec_cnt = 0u, exc_dec = 0u, exp_type = 0u;
     bool round_set = false, should_round = false;
@@ -1091,11 +1117,8 @@ TENZZA_HD TENZZA_FORCEINLINE bool ParseDecimal64DuckDB(const uint8_t *s, uint32_
             for (int32_t i = 0; i < -e; ++i) { const int64_t m = res % 10LL; rup = neg ? (m <= -5LL) : (m >= 5LL); res /= 10LL; if (res == 0LL) break; }
             if (rup) res += neg ? -1LL : 1LL;
         } else {
-            for (int32_t i = 0; i < e && res != 0LL; ++i) {
-                if (dig_cnt == static_cast<uint8_t>(w8 - sc8) ||
-                    (neg ? (res <= (-limit) / 10LL) : (res >= limit / 10LL))) return false;
-                ++dig_cnt; res *= 10LL;
-            }
+            return AppendDecimalExponent(res, e, width - scale - dig_cnt,
+                                         CastSignedMinFor(store_dt), CastSignedMaxFor(store_dt));
         }
         return true;
     };

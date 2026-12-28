@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNAR-1.0
-// Expression error diagnostics: MITNAR-1.0, TenzzaLab 2026.
+// Date and decimal conversion and expression error diagnostics: MITNAR-1.0, TenzzaLab 2026.
 struct VmColumn {
     device const uchar *data;
     device const uchar *validity;
@@ -387,11 +387,257 @@ inline int vmDigits(device const uchar *str, uint count) {
     }
     return number;
 }
+// Numeric DATE casts consume a prefix, including an optional BC marker.
+// The special names must consume the entire string except for whitespace.
+inline bool vmCastSpace(uchar ch) { return ch == ' ' || (ch >= 9 && ch <= 13); }
+inline bool vmCastDigit(uchar ch) { return ch >= '0' && ch <= '9'; }
+
+inline VmValue vmParseDatePrefix(device const uchar *str, uint n) {
+    uint p = 0;
+    while (p < n && vmCastSpace(str[p])) ++p;
+    const bool neg = p < n && str[p] == '-';
+    if (neg) ++p;
+    if (p == n) return VmValue{};
+    if (!vmCastDigit(str[p])) {
+        ulong word = 0;
+        const uint begin = p;
+        while (p < n && !vmCastSpace(str[p])) {
+            uchar ch = str[p++];
+            if (p - begin > 8 || !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) return VmValue{};
+            word = (word << 8) | (ch | 32);
+        }
+        while (p < n && vmCastSpace(str[p])) ++p;
+        if (p != n) return VmValue{};
+        if (word == 0x65706f6368ul) return vmInt(0); // epoch
+        if (word == 0x696e66696e697479ul) return vmInt(neg ? -2147483647l : 2147483647l); // infinity
+        return VmValue{};
+    }
+    long year = 0;
+    while (p < n && vmCastDigit(str[p])) {
+        if (year >= 100000000l) return VmValue{};
+        year = year * 10 + str[p++] - '0';
+    }
+    if (p == n) return VmValue{};
+    const uchar sep = str[p++];
+    if (sep != '-' && sep != '/' && sep != '\\' && sep != ' ') return VmValue{};
+    if (p == n || !vmCastDigit(str[p])) return VmValue{};
+    int month = str[p++] - '0';
+    if (p < n && vmCastDigit(str[p])) month = month * 10 + str[p++] - '0';
+    if (p == n || str[p++] != sep || p == n || !vmCastDigit(str[p])) return VmValue{};
+    int day = str[p++] - '0';
+    if (p < n && vmCastDigit(str[p])) day = day * 10 + str[p++] - '0';
+    if (n - p >= 5 && vmCastSpace(str[p]) && str[p + 1] == '(' &&
+        (str[p + 2] | 32) == 'b' && (str[p + 3] | 32) == 'c' && str[p + 4] == ')') {
+        if (neg || year == 0) return VmValue{};
+        year = 1 - year;
+        p += 5;
+    }
+    if (neg) year = -year;
+    if ((p < n && vmCastDigit(str[p])) || month < 1 || month > 12 || day < 1 || day > 31) return VmValue{};
+    const long days = vmDays(year, month, day);
+    if (days < -2147483646l || days > 2147483646l) return VmValue{};
+    const VmDate civil = vmCivil(days);
+    return (civil.x == year && civil.y == month && civil.z == day) ? vmInt(days) : VmValue{};
+}
+
+inline bool vmReadExponent(device const uchar *str, uint n, thread uint &p, thread int &exponent) {
+    ++p;
+    const bool decrease = p < n && str[p] == '-';
+    if (p < n && (decrease || str[p] == '+')) ++p;
+    if (p == n) return false;
+    const uint begin = p;
+    while (p < n && vmCastDigit(str[p])) {
+        exponent = exponent * 10 + str[p++] - '0';
+        if (exponent > (decrease ? 32768 : 32767)) return false;
+        if (p < n && str[p] == '_') {
+            ++p;
+            if (p == n || !vmCastDigit(str[p])) return false;
+        }
+    }
+    if (p > begin && p < n && str[p] == '.') ++p;
+    if (decrease) exponent = -exponent;
+    return true;
+}
+
+// DuckDB separates the whole and fractional accumulators for integral
+// targets. The final decimal power uses the accumulator's 64-bit width.
+inline VmValue vmParseInteger(device const uchar *str, uint n, uint type) {
+    uint p = 0;
+    while (p < n && vmCastSpace(str[p])) ++p;
+    if (p == n) return VmValue{};
+    bool neg = str[p] == '-';
+    const bool u64 = type == 7;
+    const bool isSigned = type < 4;
+    if (neg && !isSigned) {
+        ++p;
+        if (p == n) return VmValue{};
+        while (p < n) if (str[p++] != '0') return VmValue{};
+        return vmInt(0);
+    }
+    const uint bits = 8u << (type & 3u);
+    const ulong bound = isSigned ? (1ul << (bits - 1u)) - ulong(!neg) : ~0ul >> (64u - bits);
+    const ulong wholeLimit = u64 ? ~0ul : (1ul << 63u) - ulong(!neg);
+    const ulong fracLimit = u64 ? ~0ul : (~0ul >> 1u);
+    ulong value = 0, fraction = 0;
+    ushort digits = 0;
+    bool dot = false, seen = false;
+    const uint marker = n - p >= 2 && str[p] == '0' ? (str[p + 1] | 32) : 0;
+    const uint base = marker == 'x' ? 16u : marker == 'b' ? 2u : 10u;
+    if (base != 10) p += 2;
+    else if (neg || str[p] == '+') ++p;
+    bool separator = false;
+    while (p < n) {
+        const uchar ch = str[p];
+        if (!dot && !separator && base == 10 && ch == '.') { dot = true; ++p; continue; }
+        uint digit = 16u;
+        if (vmCastDigit(ch)) digit = ch - '0';
+        else if (base == 16 && (ch | 32) >= 'a' && (ch | 32) <= 'f') digit = (ch | 32) - 'a' + 10;
+        if (digit >= base) break;
+        ++p;
+        seen = true;
+        separator = p < n && str[p] == '_';
+        if (separator) ++p;
+        if (dot) {
+            if (fraction <= (fracLimit - digit) / 10) { fraction = fraction * 10 + digit; ++digits; }
+        } else {
+            if (value > (wholeLimit - digit) / base) return VmValue{};
+            value = value * base + digit;
+        }
+    }
+    if (separator || (base != 10 && (!seen || p != n))) return VmValue{};
+    if (!seen && (dot || p == n || !vmCastSpace(str[p]))) return VmValue{};
+    if (p < n && (str[p] | 32) == 'e') {
+        int exponent = 0;
+        if (!vmReadExponent(str, n, p, exponent)) return VmValue{};
+        if (exponent < 0) {
+            while (value && exponent++ < 0) { fraction = value % 10; value /= 10; }
+            digits = 1;
+        } else {
+            for (int i = 0; value && i < exponent; ++i) {
+                if (value > wholeLimit / 10) return VmValue{};
+                value *= 10;
+            }
+            if (fraction) {
+                const int shift = short(exponent - int(digits));
+                bool subtract = false;
+                ulong remainder = 0;
+                if (shift < 0) {
+                    if (-shift > (u64 ? 20 : 19)) fraction = 0;
+                    else {
+                        ulong divisor = vmPow10U64(uint(-shift - 1)) * 10ul;
+                        subtract = !u64 && (divisor >> 63u);
+                        if (subtract) divisor = 0ul - divisor;
+                        remainder = fraction % divisor;
+                        fraction /= divisor;
+                    }
+                } else {
+                    for (int i = 0; i < shift; ++i) {
+                        if (fraction > fracLimit / 10) return VmValue{};
+                        fraction *= 10;
+                    }
+                }
+                if (subtract) {
+                    if (value < fraction) { value = fraction - value; neg = !neg; }
+                    else value -= fraction;
+                } else {
+                    if (value > wholeLimit - fraction) return VmValue{};
+                    value += fraction;
+                }
+                fraction = remainder;
+                digits -= ushort(exponent);
+            }
+        }
+    }
+    while (p < n && vmCastSpace(str[p])) ++p;
+    if (p != n || value > bound || (neg && !isSigned && value)) return VmValue{};
+    while (fraction > 10) { fraction /= 10; --digits; }
+    if (digits == 1 && fraction >= 5) {
+        if (value == bound) return VmValue{};
+        ++value;
+    }
+    VmValue result = vmInt(as_type<long>(neg ? 0ul - value : value));
+    result.type = type;
+    return result;
+}
+
+// Match DecimalCastOperation's ordering: retain fractional digits up to
+// storage precision, finalize against the declared width, then shift zeros.
+inline VmValue vmParseDecimal(device const uchar *str, uint n, constant VmParams &args) {
+    uint p = 0;
+    while (p < n && vmCastSpace(str[p])) ++p;
+    if (p == n) return VmValue{};
+    const bool neg = str[p] == '-';
+    if (neg || str[p] == '+') ++p;
+    if (p == n) return VmValue{};
+    // Narrow DuckDB decimals are transported in widened output columns.
+    const uint maxDigits = args.width <= 4u ? 4u : args.width <= 9u ? 9u : 18u;
+    const uint storageBits = args.width <= 4u ? 16u : args.width <= 9u ? 32u : 64u;
+    const uint integral = args.width - args.scale;
+    bool dot = false, seen = false, extra = false, round = false;
+    uint whole = 0, fraction = 0;
+    ulong value = 0;
+    while (p < n) {
+        const uchar ch = str[p];
+        if (!dot && ch == '.') { dot = true; ++p; continue; }
+        if (!vmCastDigit(ch)) break;
+        ++p;
+        seen = true;
+        if (p < n && str[p] == '_') {
+            ++p;
+            if (p == n || !vmCastDigit(str[p])) return VmValue{};
+        }
+        if (dot) {
+            if (fraction == args.scale && !extra) { extra = true; round = ch >= '5'; }
+            if (whole + fraction == maxDigits) continue;
+            ++fraction;
+        } else {
+            if (value == 0 && ch == '0') continue;
+            if (whole == integral) return VmValue{};
+            ++whole;
+        }
+        value = value * 10 + (ch - '0');
+    }
+    if (!seen && (dot || p == n || !vmCastSpace(str[p]))) return VmValue{};
+    int exponent = 0;
+    if (p < n && (str[p] | 32) == 'e' && !vmReadExponent(str, n, p, exponent)) return VmValue{};
+    while (p < n && vmCastSpace(str[p])) ++p;
+    if (p != n) return VmValue{};
+    const uint excess = fraction > args.scale ? fraction - args.scale : 0;
+    const uint used = exponent > 0 ? min(excess, uint(exponent)) : 0;
+    bool roundExcess = false;
+    for (uint i = used; i < excess; ++i) {
+        roundExcess = value % 10 >= 5;
+        value /= 10;
+    }
+    if ((exponent == 0 && round) || (exponent > 0 && roundExcess)) ++value;
+    if (fraction < args.scale) value *= vmPow10U64(args.scale - fraction);
+    if (value >= vmPow10U64(args.width)) return VmValue{};
+    if (exponent < 0) {
+        bool roundDown = false;
+        for (int i = 0; i < -exponent && value; ++i) {
+            roundDown = value % 10 >= 5;
+            value /= 10;
+        }
+        if (roundDown) ++value;
+    } else if (value) {
+        const uint zeros = uint(exponent) - used;
+        const ulong bound = (1ul << (storageBits - 1u)) - (neg ? 0ul : 1ul);
+        if (zeros > integral - whole || value > bound / vmPow10U64(zeros)) return VmValue{};
+        value *= vmPow10U64(zeros);
+    }
+    VmValue result = vmInt(neg ? -long(value) : long(value));
+    result.type = args.output;
+    return result;
+}
+
 inline VmValue vmParse(VmValue src, constant VmParams &args) {
     if (!src.valid) return VmValue{};
     uint length = uint(src.bits.hi);
     if (!length) return VmValue{};
     device const uchar *str = reinterpret_cast<device const uchar *>(src.bits.lo);
+    if (args.target < 8) return vmParseInteger(str, length, args.target);
+    if (args.target == 11) return vmParseDatePrefix(str, length);
+    if (args.target == 13) return vmParseDecimal(str, length, args);
     while (length && str[0] <= 32) { ++str; --length; }
     while (length && str[length - 1] <= 32) --length;
     if (!length) return VmValue{};
@@ -407,13 +653,13 @@ inline VmValue vmParse(VmValue src, constant VmParams &args) {
         if (word == 'f' || word == '0' || word == 0x66616c7365ul) return vmInt(0);
         return VmValue{};
     }
-    if (args.target == 11 || args.target == 12) {
+    if (args.target == 12) {
         if (length < 10 || str[4] != '-' || str[7] != '-') return VmValue{};
         int year = vmDigits(str, 4), month = vmDigits(str + 5, 2), day = vmDigits(str + 8, 2);
         long days = vmDays(year, month, day);
         VmDate civil = vmCivil(days);
         if (year < 0 || civil.x != year || civil.y != month || civil.z != day) return VmValue{};
-        if (length == 10) return args.target == 11 ? vmInt(days) : vmInt(days * 86400000000l);
+        if (length == 10) return vmInt(days * 86400000000l);
         if (length < 19 || (str[10] != ' ' && str[10] != 'T') || str[13] != ':' || str[16] != ':') return VmValue{};
         int hour = vmDigits(str + 11, 2), minute = vmDigits(str + 14, 2), second = vmDigits(str + 17, 2);
         if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return VmValue{};
@@ -424,12 +670,12 @@ inline VmValue vmParse(VmValue src, constant VmParams &args) {
             if (fraction < 0) return VmValue{};
             micros += fraction * long(vmPower(26 - length).lo);
         }
-        return args.target == 11 ? vmInt(days) : vmInt(micros);
+        return vmInt(micros);
     }
     bool negative = *str == '-';
     if (negative || *str == '+') { ++str; --length; }
     bool decimalPoint = false, seen = false, failed = false;
-    int delta = args.target == 13 ? int(args.scale) : 0;
+    int delta = 0;
     VmValue result = vmInt(0);
     for (uint pos = 0; pos < length; ++pos) {
         uchar digit = str[pos];
@@ -465,7 +711,7 @@ inline VmValue vmParse(VmValue src, constant VmParams &args) {
         result = vmReal(number);
     } else if (delta < -38) return vmInt(0);
     else if (delta > 38) return VmValue{};
-    result = vmCast(result, args.output, delta, args.target == 13 ? args.width : 0u);
+    result = vmCast(result, args.output, delta, 0u);
     return result.error ? VmValue{} : result;
 }
 
